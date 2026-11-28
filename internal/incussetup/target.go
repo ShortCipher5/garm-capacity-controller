@@ -47,7 +47,7 @@ type Report struct {
 
 func (t Target) Valid() bool {
 	_, e := hostbootstrap.PublicKey(t.HostKey)
-	return e == nil && hostbootstrap.IP(t.Address) && t.Port != 0 && simpleUser.MatchString(t.User) && len(t.AdminFingerprint) == 50 && strings.HasPrefix(t.AdminFingerprint, "SHA256:")
+	return e == nil && len(t.HostKey) <= 16384 && t.User != "garm-inventory" && hostbootstrap.IP(t.Address) && t.Port != 0 && simpleUser.MatchString(t.User) && len(t.AdminFingerprint) == 50 && strings.HasPrefix(t.AdminFingerprint, "SHA256:")
 }
 func RecipeHash() string { return fmt.Sprintf("%x", sha256.Sum256([]byte(recipe))) }
 func (t Target) Review(r Report) string {

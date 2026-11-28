@@ -241,6 +241,11 @@ func checkStaticConfig(c configuration, provision bool) error {
 			return fail()
 		}
 	}
+	if a.EnableIncusSetup {
+		if _, _, e := loadIncusSetup(a); e != nil {
+			return fail()
+		}
+	}
 	if a.EnableRotation {
 		_, _, _, token, e := loadManagedRotation(a)
 		if e != nil || !validToken([]byte(token)) {

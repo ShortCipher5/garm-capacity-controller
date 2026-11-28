@@ -2,20 +2,27 @@ package main
 
 import (
 	"context"
+	"strings"
+
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/hostbootstrap"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/incussetup"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"golang.org/x/crypto/ssh"
 )
 
 type incusSetupConfiguration struct {
-	TokenFile   string            `json:"token_file"`
-	Credentials map[string]string `json:"admin_credential_files"`
-	Targets     map[string]struct {
-		Target  incussetup.Target `json:"target"`
-		Profile string            `json:"onboarding_profile,omitempty"`
-		Alias   string            `json:"admin_credential_alias"`
-	} `json:"targets"`
+	TokenFile   string                     `json:"token_file"`
+	Credentials map[string]string          `json:"admin_credential_files"`
+	Targets     map[string]incusSetupEntry `json:"targets"`
+}
+
+type incusSetupEntry struct {
+	Target  incussetup.Target `json:"target"`
+	Profile string            `json:"onboarding_profile,omitempty"`
+	Alias   string            `json:"admin_credential_alias"`
 }
 
 func loadIncusSetup(a *adminConfiguration) (map[string]adminview.IncusSetupTarget, string, error) {
@@ -24,18 +31,51 @@ func loadIncusSetup(a *adminConfiguration) (map[string]adminview.IncusSetupTarge
 		return nil, "", adminview.ErrConfiguration
 	}
 	token, resolve, forbidden, e := nativePreparationAccess(a, &nativePreparationConfiguration{TokenFile: c.TokenFile, Credentials: c.Credentials})
-	if e != nil {
-		return nil, "", e
+	if e != nil || !validNativeRegistrationToken(token) {
+		return nil, "", adminview.ErrConfiguration
+	}
+	var roleFiles []string
+	if a.Rotation != nil {
+		roleFiles = append(roleFiles, a.Rotation.TokenFile)
+	}
+	if a.NativePreparation != nil {
+		roleFiles = append(roleFiles, a.NativePreparation.TokenFile)
+	}
+	if a.NativePlanning != nil {
+		roleFiles = append(roleFiles, a.NativePlanning.TokenFile)
+	}
+	if a.NativeAssets != nil {
+		roleFiles = append(roleFiles, a.NativeAssets.TokenFile)
+	}
+	if a.NativeRegistration != nil {
+		roleFiles = append(roleFiles, a.NativeRegistration.PlanningTokenFile, a.NativeRegistration.PreparationTokenFile)
+	}
+	for _, p := range roleFiles {
+		if p == "" {
+			continue
+		}
+		raw, e := securefiles.Read(p, 256)
+		if e != nil || strings.TrimSpace(string(raw)) == token {
+			return nil, "", adminview.ErrConfiguration
+		}
 	}
 	out := map[string]adminview.IncusSetupTarget{}
 	seen := map[string]bool{}
 	for id, entry := range c.Targets {
 		t := entry.Target
-		k, e := resolve(context.Background(), entry.Alias)
-		if !t.Valid() || e != nil || k == nil || forbidden[t.AdminFingerprint] || ssh.FingerprintSHA256(k.PublicKey()) != t.AdminFingerprint || seen[t.HostKey] {
+		if !admission.ValidOnboardingProfileID(id) || !admission.ValidOnboardingProfileID(entry.Alias) || !t.Valid() {
 			return nil, "", adminview.ErrConfiguration
 		}
-		seen[t.HostKey] = true
+		host, err := hostbootstrap.PublicKey(t.HostKey)
+		if err != nil {
+			return nil, "", adminview.ErrConfiguration
+		}
+		hostFP := ssh.FingerprintSHA256(host)
+		k, e := resolve(context.Background(), entry.Alias)
+		if e != nil || k == nil || forbidden[t.AdminFingerprint] || ssh.FingerprintSHA256(k.PublicKey()) != t.AdminFingerprint || seen[hostFP] {
+			return nil, "", adminview.ErrConfiguration
+		}
+		seen[hostFP] = true
 		var verify func(context.Context, string, string) bool
 		if entry.Profile != "" {
 			if a.IncusOnboarding == nil {
