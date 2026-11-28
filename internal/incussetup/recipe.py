@@ -111,11 +111,22 @@ def new_distro_dependencies(changes):
                all(distro_origin(o) for o in p.candidate.origins) for p in changes)
 
 
+def mark_missing_packages(cache):
+    # Match apt-get --no-install-recommends. Debian labels dnsmasq-base as a
+    # recommendation, but upstream minimal initialization creates a DHCP bridge.
+    for name in ("incus", "dnsmasq-base"):
+        p = cache[name]
+        if not p.is_installed:
+            p.mark_install(auto_fix=False, auto_inst=True)
+
+
 def candidate():
     # python3-apt uses the existing, signed distro cache. Never add keys, edit
     # apt sources, refresh a suite, or upgrade a working daemon here.
     try:
         import apt
+        import apt_pkg
+        apt_pkg.config.set("APT::Install-Recommends", "false")
         cache = apt.Cache()
         pkg = cache["incus"]
         c = pkg.candidate
@@ -125,7 +136,7 @@ def candidate():
             return ""
         if not c.origins or not all(distro_origin(o) for o in c.origins):
             return ""
-        pkg.mark_install(auto_fix=False, auto_inst=True)
+        mark_missing_packages(cache)
         if cache.broken_count or not new_distro_dependencies(cache.get_changes()):
             return ""
         return c.version
@@ -164,7 +175,7 @@ def install(version):
     # No added repos/keys, unattended system upgrade, forced removal, or downloaded script.
     run(["/usr/bin/apt-get", "-y", "--no-remove", "--no-install-recommends",
          "-o", "APT::Get::AllowUnauthenticated=false", "-o", "Acquire::AllowInsecureRepositories=false",
-         "--no-upgrade", "install", "incus="+version])
+         "--no-upgrade", "install", "incus="+version, "dnsmasq-base"])
     # Only a newly installed package is started. Never wake a deliberately
     # stopped, pre-existing daemon while inspecting a host.
     run(["/usr/bin/systemctl", "start", "incus.socket"])

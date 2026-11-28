@@ -10,7 +10,25 @@ import subprocess
 # Run the unmodified entrypoint. If a failure is intentionally redacted, report only
 # fixture code locations/types, not exception messages, arguments or local variables.
 TRACE_ENTRYPOINT = """
-import runpy, sys
+import runpy, sys, subprocess
+# The fresh guest has no credentials. Still emit only diagnostic categories
+# from this one fixed command, never raw command output or server details.
+original_run = subprocess.run
+def observe_minimal(argv, *args, **kw):
+    if argv != ['/usr/bin/incus', 'admin', 'init', '--minimal']:
+        return original_run(argv, *args, **kw)
+    kw['stderr'] = subprocess.PIPE
+    try:
+        return original_run(argv, *args, **kw)
+    except subprocess.CalledProcessError as e:
+        stderr = (e.stderr or b'').lower()
+        print('Minimal init failure categories:',
+              [word for word in ('dnsmasq', 'bridge', 'ipv6', 'ipv4', 'apparmor', 'firewall', 'nft',
+                                 'sysctl', 'storage', 'network', 'permission denied', 'not found',
+                                 'unsupported', 'address already in use', 'profile')
+               if word.encode() in stderr], file=sys.stderr)
+        raise
+subprocess.run = observe_minimal
 seen = []
 def trace(frame, event, arg):
     if event == 'exception' and frame.f_code.co_filename == '/root/recipe.py':
@@ -48,7 +66,8 @@ def inspect_failed_install():
     # Diagnose without issuing another apply or modifying a partial installation.
     import runpy
     recipe = runpy.run_path("/root/recipe.py")
-    for cmd in (["/usr/bin/dpkg-query", "-W", "-f=${db:Status-Abbrev} ${Version}", "incus"],
+    for cmd in (["/usr/bin/dpkg-query", "-W", "-f=${db:Status-Abbrev} ${Version}", "dnsmasq-base"],
+                ["/usr/bin/dpkg-query", "-W", "-f=${db:Status-Abbrev} ${Version}", "incus"],
                 ["/usr/bin/systemctl", "is-active", "incus.socket", "incus.service"]):
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
         print("Fixture diagnostic:", cmd[1], p.returncode, p.stdout[:100].strip(), flush=True)
@@ -79,6 +98,7 @@ def qualify_stale_base():
     # Only runs in a disposable guest. Show bounded package metadata or guard labels,
     # not host configuration, package sources, command output or any credentials.
     import apt
+    import apt_pkg
     import runpy
     recipe = runpy.run_path("/root/recipe.py")
     paths = ("/var/lib/incus", "/var/lib/lxd", "/var/snap/lxd", "/usr/bin/incus",
@@ -88,12 +108,13 @@ def qualify_stale_base():
         p = subprocess.run(["/usr/bin/dpkg-query", "-W", "-f=${db:Status-Abbrev}", name],
                            capture_output=True, timeout=10, check=False)
         assert p.returncode == 1, "retained dpkg record for " + name
+    apt_pkg.config.set("APT::Install-Recommends", "false")
     cache = apt.Cache()
     pkg = cache["incus"] if "incus" in cache else None
     assert pkg is not None and pkg.candidate, "no Incus candidate"
     print("Incus candidate:", pkg.candidate.version, [(o.origin, o.codename, o.trusted)
           for o in pkg.candidate.origins], flush=True)
-    pkg.mark_install(auto_fix=False, auto_inst=True)
+    recipe["mark_missing_packages"](cache)
     rejected = [p for p in cache.get_changes() if not recipe["new_distro_dependencies"]([p])]
     assert not cache.broken_count and rejected, "unexplained refusal on this Debian image"
 

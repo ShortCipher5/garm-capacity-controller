@@ -25,6 +25,17 @@ class RecipeTests(unittest.TestCase):
         for item in (dep(installed=True), dep(installing=False), dep(sources=()), dep(sources=(signed, other))):
             self.assertFalse(recipe.new_distro_dependencies([dep(), item]))
 
+    def test_bridge_helper_and_daemon_marked_but_existing_helper_is_not_upgraded(self):
+        pending, helper = Mock(is_installed=False), Mock(is_installed=False)
+        cache = {"incus": pending, "dnsmasq-base": helper}
+        recipe.mark_missing_packages(cache)
+        for p in cache.values():
+            p.mark_install.assert_called_once_with(auto_fix=False, auto_inst=True)
+        helper.mark_install.reset_mock()
+        helper.is_installed = True
+        recipe.mark_missing_packages(cache)
+        helper.mark_install.assert_not_called()
+
     def test_fresh_install_and_verify(self):
         calls = []
         obs = Mock(side_effect=[("missing","6.0.4+deb13u1"),("pristine","6.0.4"),("configured","6.0.4")])
