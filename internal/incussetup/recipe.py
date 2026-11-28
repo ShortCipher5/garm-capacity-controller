@@ -89,6 +89,13 @@ def distro_origin(origin):
     return origin.trusted and (stable or backports)
 
 
+def new_distro_dependencies(changes):
+    # The reviewed native top-level package cannot pull upgrades, removals or
+    # packages available from a third-party or unauthenticated candidate.
+    return all(not p.is_installed and p.marked_install and p.candidate and p.candidate.origins and
+               all(distro_origin(o) for o in p.candidate.origins) for p in changes)
+
+
 def candidate():
     # python3-apt uses the existing, signed distro cache. Never add keys, edit
     # apt sources, refresh a suite, or upgrade a working daemon here.
@@ -104,7 +111,7 @@ def candidate():
         if not c.origins or not all(distro_origin(o) for o in c.origins):
             return ""
         pkg.mark_install(auto_fix=False, auto_inst=True)
-        if cache.broken_count or any(p.is_installed for p in cache.get_changes()):
+        if cache.broken_count or not new_distro_dependencies(cache.get_changes()):
             return ""
         return c.version
     except (ImportError, KeyError, SystemError):
@@ -143,6 +150,12 @@ def install(version):
     run(["/usr/bin/apt-get", "-y", "--no-remove", "--no-install-recommends",
          "-o", "APT::Get::AllowUnauthenticated=false", "-o", "Acquire::AllowInsecureRepositories=false",
          "--no-upgrade", "install", "incus="+version])
+    # Only a newly installed package is started. Never wake a deliberately
+    # stopped, pre-existing daemon while inspecting a host.
+    run(["/usr/bin/systemctl", "start", "incus.socket"])
+    with tempfile.TemporaryDirectory(prefix="incus-onboarding-") as d:
+        run(["/usr/bin/incus", "admin", "waitready", "--timeout", "30"],
+            dict(ENV, HOME=d, INCUS_CONF=d))
 
 
 def initialize():

@@ -15,6 +15,16 @@ class RecipeTests(unittest.TestCase):
         self.assertFalse(accepted("Debian Backports", "bookworm-backports"))
         self.assertFalse(accepted("Debian", "sid"))
 
+    def test_dependency_set_disallows_changes_to_installed_or_third_party_packages(self):
+        from types import SimpleNamespace as O
+        signed = O(origin="Debian", codename="trixie", trusted=True)
+        other = O(origin="Vendor", codename="trixie", trusted=True)
+        def dep(installed=False, installing=True, sources=(signed,)):
+            return O(is_installed=installed, marked_install=installing, candidate=O(origins=sources))
+        self.assertTrue(recipe.new_distro_dependencies([dep(), dep()]))
+        for item in (dep(installed=True), dep(installing=False), dep(sources=()), dep(sources=(signed, other))):
+            self.assertFalse(recipe.new_distro_dependencies([dep(), item]))
+
     def test_fresh_install_and_verify(self):
         calls = []
         obs = Mock(side_effect=[("missing","6.0.4+deb13u1"),("pristine","6.0.4"),("configured","6.0.4")])

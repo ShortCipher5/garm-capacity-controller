@@ -2,7 +2,7 @@ import React, {useEffect, useRef, useState} from "react";
 
 const states = {
   missing: "Incus is absent. Install the Debian 13 Incus package and dependencies, then initialize only if the new daemon is pristine.",
-  pristine: "Incus is installed but unconfigured. Run its local minimal initialization. This uses directory storage and default local networking, not ZFS.",
+  pristine: "Incus is installed but unconfigured. Run its local minimal initialization. This uses minimal local defaults, not a ZFS requirement. Runner networking is verified separately.",
   configured: "An existing default profile has a working root storage pool. Preserve this installation; no change is offered.",
   manual_review: "Existing or partial host state was detected. No automatic change is offered. Check the daemon, pool, profile and previous installation before continuing.",
   unsupported: "OS, init system or Incus major version is outside this recipe. No automatic change is offered."
