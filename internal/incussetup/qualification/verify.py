@@ -7,19 +7,68 @@ import re
 import subprocess
 
 
+# Run the unmodified entrypoint. If a failure is intentionally redacted, report only
+# fixture code locations/types, not exception messages, arguments or local variables.
+TRACE_ENTRYPOINT = """
+import runpy, sys
+seen = []
+def trace(frame, event, arg):
+    if event == 'exception' and frame.f_code.co_filename == '/root/recipe.py':
+        where = (frame.f_code.co_name, frame.f_lineno, arg[0].__name__)
+        if not seen or seen[-1] != where:
+            seen.append(where)
+    return trace
+sys.settrace(trace)
+try:
+    runpy.run_path('/root/recipe.py', run_name='__main__')
+except SystemExit as e:
+    if e.code:
+        print('Fixture stages:', seen[-10:], file=sys.stderr)
+    raise
+"""
+
 def call(mode, state="", version="", success=True):
     nonce = os.urandom(32).hex()
-    r = subprocess.run(["/usr/bin/python3", "-I", "/root/recipe.py"],
+    r = subprocess.run(["/usr/bin/python3", "-I", "-c", TRACE_ENTRYPOINT],
                        input=json.dumps([mode, state, version, nonce]), capture_output=True,
                        text=True, timeout=300, check=False)
     if not success:
         assert r.returncode != 0 and not r.stdout, "uncertain intent must not be replayed"
         return
     if r.returncode != 0:
-        raise RuntimeError("guest setup did not produce a verified result: " + r.stderr[:200])
+        if mode == "apply" and state == "missing":
+            inspect_failed_install()
+        raise RuntimeError("guest setup did not produce a verified result: " + r.stderr[:1800])
     data = json.loads(r.stdout)
     assert data["nonce"] == nonce and data["placement_eligible"] is False
     return data
+
+
+def inspect_failed_install():
+    # Diagnose without issuing another apply or modifying a partial installation.
+    import runpy
+    recipe = runpy.run_path("/root/recipe.py")
+    for cmd in (["/usr/bin/dpkg-query", "-W", "-f=${db:Status-Abbrev} ${Version}", "incus"],
+                ["/usr/bin/systemctl", "is-active", "incus.socket", "incus.service"]):
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        print("Fixture diagnostic:", cmd[1], p.returncode, p.stdout[:100].strip(), flush=True)
+    for path in ("", "/projects", "/profiles", "/storage-pools", "/instances?all-projects=true",
+                 "/networks?recursion=1", "/images", "/certificates", "/profiles/default"):
+        try:
+            data = recipe["api"](path)
+            if path == "":
+                data = (data.get("auth"), sorted(data.get("config", {})),
+                        {k: data.get("environment", {}).get(k) for k in
+                         ("server", "server_clustered", "server_version")})
+            elif path == "/profiles/default":
+                data = (data.get("name"), sorted(data.get("devices", {})), sorted(data.get("config", {})))
+            elif path == "/networks?recursion=1":
+                data = [(n.get("name"), n.get("managed")) for n in data]
+            elif path in ("/images", "/certificates", "/instances?all-projects=true"):
+                data = len(data)
+            print("Fixture local API:", path, str(data)[:240], flush=True)
+        except Exception as e:
+            print("Fixture local API:", path, type(e).__name__, flush=True)
 
 
 def inventory(path):
