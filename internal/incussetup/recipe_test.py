@@ -59,11 +59,32 @@ class RecipeTests(unittest.TestCase):
     def test_existing_network_only_is_not_pristine(self):
         server={"auth":"trusted","environment":{"server":"incus","server_version":"7.0.2","server_clustered":False},"config":{}}
         root={"name":"default","devices":{},"config":{}}
-        inventory={"/projects":["/1.0/projects/default"],"/profiles":["/1.0/profiles/default"],"/instances?all-projects=true":[],"/images":[],"/certificates":[],"/networks?recursion=1":[{"managed":True}]}
+        inventory={"/projects/default":{"name":"default","config":{"features.images":"true"}},"/projects":["/1.0/projects/default"],"/profiles":["/1.0/profiles/default"],"/instances?all-projects=true":[],"/images":[],"/certificates":[],"/networks?recursion=1":[{"managed":True}]}
         self.assertEqual(recipe.classify(server,[],root,inventory.__getitem__)[0],"manual_review")
         inventory["/networks?recursion=1"]=[{"managed":False}]
         self.assertEqual(recipe.classify(server,[],root,inventory.__getitem__)[0],"pristine")
 
+    def test_nil_pool_list_requires_agreeing_url_inventory_and_unrestricted_project(self):
+        server = {"auth": "trusted", "config": {}, "environment": {
+            "server": "incus", "server_version": "6.0.4", "server_clustered": False}}
+        profile = {"name": "default", "config": {}, "devices": {}}
+        paths = {"/storage-pools": None, "/projects": ["/1.0/projects/default"],
+                 "/profiles": ["/1.0/profiles/default"], "/images": [], "/certificates": [],
+                 "/instances?all-projects=true": [], "/networks?recursion=1": [],
+                 "/projects/default": {"name": "default", "config": {"features.images": "true"}}}
+        classify = lambda pools: recipe.classify(server, pools, profile, paths.__getitem__)[0]
+        self.assertEqual(classify(None), "pristine")
+        for invalid in ({}, "", ["/1.0/storage-pools/retained"]):
+            paths["/storage-pools"] = invalid
+            with self.assertRaises(recipe.Unknown):
+                classify(None)
+        paths["/storage-pools"] = []
+        for invalid in ({}, ""):
+            with self.assertRaises(recipe.Unknown):
+                classify(invalid)
+        paths["/projects/default"]["config"]["limits.disk.pool.retained"] = "0"
+        self.assertEqual(classify(None), "manual_review")
+        self.assertEqual(classify([]), "manual_review")
 
 if __name__=="__main__":
     unittest.main()
