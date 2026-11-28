@@ -26,9 +26,36 @@ def inventory(path):
     return json.loads(subprocess.check_output(["/usr/bin/incus", "query", "/1.0/" + path], timeout=20))
 
 
+def explain_refusal():
+    # Only runs in a disposable guest. Show bounded package metadata or guard labels,
+    # not host configuration, package sources, command output or any credentials.
+    import apt
+    import runpy
+    recipe = runpy.run_path("/root/recipe.py")
+    paths = ("/var/lib/incus", "/var/lib/lxd", "/var/snap/lxd", "/usr/bin/incus",
+             "/usr/local/bin/incus", "/opt/incus", "/usr/libexec/incus")
+    print("Retained install paths:", [p for p in paths if os.path.lexists(p)], flush=True)
+    for name in ("incus", "incus-base", "incus-client", "lxd"):
+        p = subprocess.run(["/usr/bin/dpkg-query", "-W", "-f=${db:Status-Abbrev}", name],
+                           capture_output=True, timeout=10, check=False)
+        print("dpkg record:", name, p.returncode, p.stdout[:3].decode("ascii", "replace"), flush=True)
+    cache = apt.Cache()
+    pkg = cache["incus"] if "incus" in cache else None
+    if not pkg or not pkg.candidate:
+        print("No Incus candidate in signed cache", flush=True)
+        return
+    print("Incus candidate:", pkg.candidate.version, [(o.origin, o.codename, o.trusted)
+          for o in pkg.candidate.origins], flush=True)
+    pkg.mark_install(auto_fix=False, auto_inst=True)
+    rejected = [p.name for p in cache.get_changes() if not recipe["new_distro_dependencies"]([p])]
+    print("APT broken count:", cache.broken_count, "rejected dependencies:", sorted(rejected)[:40], flush=True)
+
+
 def main():
     assert os.geteuid() == 0
     a = call("inspect")
+    if a["state"] == "manual_review":
+        explain_refusal()
     assert a["state"] == "missing" and a["server_version"], a["state"]
     print("Reviewed signed native candidate:", a["server_version"], flush=True)
     b = call("apply", "missing", a["server_version"])
