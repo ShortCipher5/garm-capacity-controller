@@ -54,6 +54,14 @@ def classify(server, pools, profile, fetch):
         raise Unknown()
     if version.split(".")[0] not in ("6", "7"):
         return "unsupported", version
+    # Incus 6.0.4 returns a JSON null (nil Go slice) from both storage list
+    # endpoints on a genuinely empty daemon. api() already requires a successful
+    # sync response with an explicit metadata key. Cross-check the URL-only view;
+    # never coerce a malformed payload or a disagreeing inventory to empty.
+    if pools is None:
+        if fetch("/storage-pools") not in (None, []):
+            raise Unknown()
+        pools = []
     if not isinstance(pools, list) or not isinstance(profile.get("devices"), dict):
         raise Unknown()
     roots = [v.get("pool") for v in profile["devices"].values()
@@ -69,6 +77,13 @@ def classify(server, pools, profile, fetch):
             fetch("/profiles") != ["/1.0/profiles/default"] or
             fetch("/instances?all-projects=true") != [] or fetch("/images") != [] or
             fetch("/certificates") != []):
+        return "manual_review", version
+    # The pool listing hides project-limited pools. Even the default project can
+    # have limits or other non-default settings: do not initialize in that case.
+    project = fetch("/projects/default")
+    config = project.get("config") if isinstance(project, dict) else None
+    if (not isinstance(config, dict) or project.get("name") != "default" or
+            any(not k.startswith("features.") or v != "true" for k, v in config.items())):
         return "manual_review", version
     networks = fetch("/networks?recursion=1")
     if not isinstance(networks, list) or any(n.get("managed") is not False for n in networks):
