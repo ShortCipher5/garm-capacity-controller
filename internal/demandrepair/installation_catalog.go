@@ -14,8 +14,9 @@ import (
 // candidate repository IDs that need not exist in GARM. It does not return a
 // forge registration, a credential reference, or a webhook secret.
 type InstallationCatalog struct {
-	client *GitHubClient
-	scope  map[int64]bool
+	client     *GitHubClient
+	scope      map[int64]bool
+	ownerScope bool
 }
 type InstallationRepository struct {
 	ID          int64
@@ -37,7 +38,18 @@ func NewInstallationCatalog(endpoint, authority, ref string, resolve CredentialR
 	if e != nil {
 		return nil, e
 	}
-	return &InstallationCatalog{c, scope}, nil
+	return &InstallationCatalog{client: c, scope: scope}, nil
+}
+
+// NewOwnerInstallationCatalog limits discovery to immutable GitHub account IDs
+// chosen by the deployment. Newly granted repositories require no config edit.
+func NewOwnerInstallationCatalog(endpoint, authority, ref string, resolve CredentialResolver, trust *tls.Config, owners []int64) (*InstallationCatalog, error) {
+	c, err := NewInstallationCatalog(endpoint, authority, ref, resolve, trust, owners)
+	if err != nil {
+		return nil, err
+	}
+	c.ownerScope = true
+	return c, nil
 }
 func (c *InstallationCatalog) Close() {
 	if c != nil {
@@ -51,6 +63,7 @@ type installationPage struct {
 		ID    int64 `json:"id"`
 		Owner struct {
 			Login string `json:"login"`
+			ID    int64  `json:"id"`
 		} `json:"owner"`
 		Name     string `json:"name"`
 		FullName string `json:"full_name"`
@@ -98,7 +111,10 @@ func (c *InstallationCatalog) List(ctx context.Context) ([]InstallationRepositor
 			}
 			seen[r.ID] = true
 			names[full] = true
-			if c.scope[r.ID] {
+			if c.ownerScope && r.Owner.ID <= 0 {
+				return nil, ErrObservation
+			}
+			if (!c.ownerScope && c.scope[r.ID]) || (c.ownerScope && c.scope[r.Owner.ID]) {
 				out = append(out, InstallationRepository{r.ID, r.Owner.Login, r.Name})
 			}
 		}

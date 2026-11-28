@@ -23,6 +23,7 @@ import (
 )
 
 type adminConfiguration struct {
+	RepositoryCatalog           *repositoryCatalogConfig   `json:"github_repository_discovery,omitempty"`
 	IncusSetup                  *incusSetupConfiguration   `json:"incus_host_setup,omitempty"`
 	EnableIncusSetup            bool                       `json:"-"`
 	NativeAssets                *nativeAssetsConfiguration `json:"native_assets,omitempty"`
@@ -184,6 +185,20 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 		}
 		previousCleanup := cleanup
 		cleanup = func() { service.Close(); previousCleanup() }
+	}
+	if config.RepositoryCatalog != nil {
+		catalog, err := repoCatalogFor(config)
+		if err != nil {
+			cleanup()
+			return nil, noop, err
+		}
+		if err = handler.SetRepositoryCatalog(catalog); err != nil {
+			catalog.Close()
+			cleanup()
+			return nil, noop, err
+		}
+		prev := cleanup
+		cleanup = func() { catalog.Close(); prev() }
 	}
 	if config.BrokerProfileRecipesFile != "" {
 		recipes, e := loadBrokerProfileRecipes(config.BrokerProfileRecipesFile)

@@ -201,6 +201,13 @@ func checkStaticConfig(c configuration, provision bool) error {
 			return fail()
 		}
 	}
+	if a.RepositoryCatalog != nil {
+		c, e := repoCatalogFor(a)
+		if e != nil {
+			return fail()
+		}
+		c.Close()
+	}
 	if a.BrokerProfileRecipesFile != "" {
 		if !a.EnableExperimentalManagement {
 			return fail()

@@ -65,3 +65,34 @@ func TestInstallationCatalogPinsTokenBoundsPagesAndFiltersPrivateData(t *testing
 		}
 	}
 }
+
+func TestOwnerInstallationCatalogFollowsRepositoryRenameButNotTransfer(t *testing.T) {
+	login, name, ownerID := "demo", "first", int64(99)
+	calls := 0
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		json.NewEncoder(w).Encode(map[string]any{"total_count": 1, "repositories": []any{map[string]any{"id": 23, "owner": map[string]any{"login": login, "id": ownerID}, "name": name, "full_name": login + "/" + name}}})
+	}))
+	defer s.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(s.Certificate())
+	c, e := NewOwnerInstallationCatalog(s.URL, "example.invalid", "installation", func(context.Context, string) (string, error) { return "mock", nil }, &tls.Config{RootCAs: roots}, []int64{99})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer c.Close()
+	rows, e := c.List(context.Background())
+	if e != nil || len(rows) != 1 || rows[0].ID != 23 {
+		t.Fatal(rows, e)
+	}
+	name = "renamed"
+	rows, e = c.List(context.Background())
+	if e != nil || len(rows) != 1 || rows[0].Name != "renamed" || rows[0].ID != 23 {
+		t.Fatal(rows, e)
+	}
+	ownerID = 103
+	rows, e = c.List(context.Background())
+	if e != nil || len(rows) != 0 || calls != 3 {
+		t.Fatal(rows, e)
+	}
+}

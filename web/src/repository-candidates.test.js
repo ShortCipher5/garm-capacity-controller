@@ -1,0 +1,22 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {repositoryCandidates} from "./repository-candidates.js";
+import {ReadSession,SessionEnded} from "./client.js";
+const row={github_id:"9007199254740993",owner:"demo",name:"renamed"};
+const view={registration_available:false,repositories:[row]};
+const resource={cpu_millis:0,ram_mib:0,runners:0};
+const overview={mode:"experimental-ledger",management_enabled:false,policy_revision:"f".repeat(64),experimental_provisioning_enabled:false,admission_ready:false,epoch:0,immutable_execution_plans:0,legacy_unplanned_reservations:0,legacy_source_preparations:0,observed_at:"2026-01-01T00:00:00Z",global:{budget:resource,allocated:resource},hosts:[],pools:[],states:{},events:[],repository_catalog_available:true};
+test("keeps GitHub IDs exact, rejects ambiguous rows and unexpected writer grants",()=>{
+ assert.deepEqual(repositoryCandidates(view),[row]);
+ for(const v of [{...view,registration_available:true},{...view,repositories:[row,{...row,name:"old"}]},{...view,repositories:[{...row,github_id:Number(row.github_id)}]},{...view,repositories:[{...row,github_id:"9223372036854775808"}]}])assert.throws(()=>repositoryCandidates(v));
+});
+test("candidate review reads only the fixed authorized route, and disconnect fences a late result",async()=>{
+ const key="a".repeat(64);let release,started,pause=false;const inflight=new Promise(r=>started=r);
+ const session=new ReadSession(async(url,opts)=>{
+  if(url.endsWith("/overview"))return {ok:true,status:200,json:async()=>overview};
+  assert.equal(url,"/admin/api/v1/repository-candidates");assert.equal(opts.method,"GET");assert.equal(opts.headers.Authorization,"Bearer "+key);assert.equal(opts.redirect,"error");assert.equal(opts.credentials,"omit");
+  return {ok:true,status:200,json:async()=>{if(pause){started();await new Promise(r=>release=r)}return view;}};
+ });
+ await session.connect(key);assert.deepEqual(await session.repositoryCandidatesSnapshot(),[row]);pause=true;
+ const rejected=assert.rejects(session.repositoryCandidatesSnapshot(),SessionEnded);await inflight;session.disconnect();release();await rejected;
+});

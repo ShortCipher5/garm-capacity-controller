@@ -78,6 +78,7 @@ type Overview struct {
 	ExecutionPlanCount           int64          `json:"immutable_execution_plans"`
 	UnplannedReservationCount    int64          `json:"legacy_unplanned_reservations"`
 	LegacySourcePreparationCount int64          `json:"legacy_source_preparations"`
+	RepositoryCatalogAvailable   bool           `json:"repository_catalog_available,omitempty"`
 	GarmManagementAvailable      bool           `json:"garm_management_available"`
 	CIHealthAvailable            bool           `json:"ci_health_available,omitempty"`
 	CIHealthSizingAvailable      bool           `json:"ci_health_sizing_available,omitempty"`
@@ -95,6 +96,8 @@ type Overview struct {
 	Events                       []Event        `json:"events"`
 }
 type Handler struct {
+	repositoryCatalog           RepositoryCatalogReader
+	repoCatalogGate             chan struct{}
 	incusSetup                  *setupHandler
 	nativeAssets                map[string]NativeAssetsTarget
 	nativeAssetsHash            [32]byte
@@ -307,6 +310,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveOverheadRefresh(w, r)
 		return
 	}
+	if r.URL.Path == "/admin/api/v1/repository-candidates" {
+		h.serveRepositoryCandidates(w, r)
+		return
+	}
 	if r.URL.Path == "/admin/api/v1/broker-profiles" {
 		h.serveBrokerProfiles(w, r)
 		return
@@ -364,6 +371,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		view.ManagementEnabled = h.management
 		view.GarmManagementAvailable = h.garm != nil
+		view.RepositoryCatalogAvailable = h.repositoryCatalog != nil
 		view.OnboardingPreflightAvailable = h.onboarding != nil
 		view.CIHealthAvailable = h.ciHealth.Load() != nil
 		view.CIHealthSizingAvailable = h.ciSizing.Load() != nil

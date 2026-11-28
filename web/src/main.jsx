@@ -1,3 +1,4 @@
+import {RepositoryCandidates} from "./repository-candidates.jsx";
 import {Overhead} from "./overhead.jsx";
 import {DemandObserverStatus} from "./demand-observer-status.jsx";
 import {MixPrefillProvider} from "./mix-prefill-context.jsx";
@@ -73,7 +74,7 @@ function CapacityWarnings({ data }) {
     </div>
   );
 }
-export function Dashboard({ data, busy, refresh, disconnect, readGarm, readOnboarding, readEntityInventory, readProfiles, readMix, readUsage, readBrokerPolicy, readCapacityStates, readPoolMappings, readAllocatorStatus, readDemandObserverStatus, readAllocatorPlan, readOverheadRefresh, readNativeEnrollment, readRetirementStatus, ciHealthAvailable, readCIHealth, ciHealthSizingAvailable, readCISizing }) {
+export function Dashboard({ data, busy, refresh, disconnect, readGarm, readOnboarding, readRepositoryCandidates, readEntityInventory, readProfiles, readMix, readUsage, readBrokerPolicy, readCapacityStates, readPoolMappings, readAllocatorStatus, readDemandObserverStatus, readAllocatorPlan, readOverheadRefresh, readNativeEnrollment, readRetirementStatus, ciHealthAvailable, readCIHealth, ciHealthSizingAvailable, readCISizing }) {
   const entityReaders = useMemo(() => typeof readEntityInventory === "function" ? createEntityInventoryReader(readEntityInventory) : {}, [readEntityInventory]);
   const [hostFilter, setHostFilter] = useState("all");
   const visibleHosts = filterHosts(data.hosts, hostFilter);
@@ -151,6 +152,7 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readOnboa
         {showCIHealth && <CIHealthPanel enabled={ciHealthAvailable} read={readCIHealth} />}
         {showCISizing && <CISizingPanel enabled={ciHealthSizingAvailable} read={readCISizing} />}
         <Lifecycle data={data} readRetirementStatus={readRetirementStatus} />
+        {data.repository_catalog_available === true && typeof readRepositoryCandidates === "function" && <RepositoryCandidates read={readRepositoryCandidates} />}
         {data.garm_management_available && <GarmManagement read={readGarm} {...entityReaders} />}
         {data.onboarding_preflight_available && <OnboardingPreflight read={readOnboarding} />}
         <div className="metrics">
@@ -300,6 +302,7 @@ export function App() {
     setBusy(false);
     setError("");
   }, []);
+  const readRepositoryCandidates = useCallback(async options=>{try{return await session.current.repositoryCandidatesSnapshot(options);}catch(error){if(error instanceof SessionEnded && error.message){disconnect();setError(error.message);}throw error;}},[disconnect]);
   const readEntityInventory = useCallback(async (options) => {
     try { return await session.current.entityInventorySnapshot(options); }
     catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
@@ -358,6 +361,7 @@ export function App() {
     return (
       <Dashboard
         data={data}
+        readRepositoryCandidates={readRepositoryCandidates}
         readAllocatorStatus={readAllocatorStatus}
         readDemandObserverStatus={readDemandObserverStatus}
         readRetirementStatus={readRetirementStatus}
