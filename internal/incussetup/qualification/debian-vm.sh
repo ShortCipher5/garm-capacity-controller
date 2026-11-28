@@ -17,6 +17,22 @@ sudo timeout 30 incus admin waitready --timeout 20
 ctl() { sudo timeout --kill-after=5s 90s incus "$@"; }
 ctl storage create qualification-dir dir
 ctl network create qualification0 ipv4.address=auto ipv4.nat=true ipv6.address=none
+# Docker on the GitHub runner can drop forwarded packets after Incus NAT is set up.
+# Allow only this disposable bridge's HTTP(S) egress via the default uplink and replies.
+# Do not change FORWARD's policy, stop Docker, or open inbound connections.
+if sudo iptables -w 5 -S DOCKER-USER >/dev/null 2>&1; then
+  uplink=$(ip -4 route show default | awk '$1=="default" {for (i=1;i<NF;i++) if ($i=="dev") {print $(i+1); exit}}')
+  [[ $uplink =~ ^[[:alnum:]_.-]+$ && $uplink != qualification0 ]]
+  egress=(-i qualification0 -o "$uplink" -p tcp -m multiport --dports 80,443 -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT)
+  replies=(-i "$uplink" -o qualification0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT)
+  drop_fixture_rules() {
+    sudo iptables -w 5 -D DOCKER-USER "${replies[@]}" || :
+    sudo iptables -w 5 -D DOCKER-USER "${egress[@]}" || :
+  }
+  trap drop_fixture_rules EXIT
+  sudo iptables -w 5 -I DOCKER-USER 1 "${egress[@]}"
+  sudo iptables -w 5 -I DOCKER-USER 1 "${replies[@]}"
+fi
 fingerprint=$(ctl image info --vm images:debian/13 | awk '/^Fingerprint:/ {print $2}')
 [[ $fingerprint =~ ^[a-f0-9]{64}$ ]]
 printf 'Debian 13 VM image: %s\n' "$fingerprint"
@@ -33,8 +49,13 @@ done
 [[ $available == true ]]
 ctl file push internal/incussetup/recipe.py "$vm/root/recipe.py"
 ctl file push internal/incussetup/qualification/verify.py "$vm/root/verify.py"
-# Update the signed index in the fixture, not in the onboarding recipe.
-sudo timeout 300 incus exec "$vm" -- /usr/bin/apt-get -o Acquire::Retries=3 update -qq
+# A working guest agent does not imply DHCP supplied a default route yet.
+ctl exec "$vm" -- timeout 45 sh -ec 'until ip -4 route show default | grep -q "^default "; do sleep 1; done'
+# This is an IPv4-only fixture. Fail here on a mirror error instead of reusing
+# stale signed indexes from the base image. The production recipe is unchanged.
+printf '%s\n' 'Acquire::ForceIPv4 "true";' > "$work/qualification-ipv4"
+ctl file push "$work/qualification-ipv4" "$vm/etc/apt/apt.conf.d/99qualification-ipv4"
+sudo timeout 300 incus exec "$vm" -- /usr/bin/apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update -qq
 sudo timeout 240 incus exec "$vm" -- /usr/bin/apt-get -y --no-remove --no-install-recommends install python3-apt
 # Real subprocesses with apt, systemd, Unix API and journal. Do not substitute a mock.
 sudo timeout 500 incus exec "$vm" -- /usr/bin/python3 -I /root/verify.py | tee "$work/result.log"
