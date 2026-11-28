@@ -24,7 +24,16 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 )
+
+// browserRepositoryCatalog stands in only for the external GitHub installation.
+// The browser exercises the real gateway overview and repository discovery routes.
+type browserRepositoryCatalog struct{}
+
+func (browserRepositoryCatalog) List(context.Context) ([]demandrepair.InstallationRepository, error) {
+	return []demandrepair.InstallationRepository{{ID: 9007199254740993, Owner: "demo", Name: "new-project"}}, nil
+}
 
 // testCertificate creates a fresh, in-memory key for this disposable server.
 // Only its public-key fingerprint is written for the test browser allowlist.
@@ -100,6 +109,9 @@ func main() {
 	defer root.Close()
 	handler, err := adminview.New(store, strings.Repeat("a", 64), root, false)
 	if err != nil {
+		log.Fatal(err)
+	}
+	if err := handler.SetRepositoryCatalog(browserRepositoryCatalog{}); err != nil {
 		log.Fatal(err)
 	}
 	if err := handler.EnableManagement(strings.Repeat("c", 64)); err != nil {
