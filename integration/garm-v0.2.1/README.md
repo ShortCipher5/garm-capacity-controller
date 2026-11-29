@@ -134,3 +134,8 @@ The separate Incus protocol check runs the checksum-pinned plugin without any
 network, credentials or Incus daemon in its disposable container. Its positive
 control is v0.1.0; v0.1.1 is the negative control. Neither the source fixtures
 nor the protocol check prove live runner placement or production admission.
+
+The v0.2.2 lane runs those same two stock regressions on unpatched upstream
+commit `fdb779af3b7e467cb71c6a77be2187e41bdfcef8`. The v0.2.1 lane still
+validates the prepared compatibility patch. Both lanes require proof that
+each named regression actually ran rather than accepting a no-tests result.
