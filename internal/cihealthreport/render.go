@@ -3,6 +3,7 @@ package cihealthreport
 import (
 	"cmp"
 	"errors"
+	"math/bits"
 	"slices"
 	"time"
 )
@@ -32,11 +33,7 @@ type ReportSample struct {
 	ErrorAmongPassFailError Frequency
 }
 
-func reportSample(t Totals, timed int, total time.Duration) ReportSample {
-	var mean time.Duration
-	if timed > 0 {
-		mean = total / time.Duration(timed)
-	}
+func reportSample(t Totals, timed int, mean time.Duration) ReportSample {
 	decisive := t.Passed + t.Failed
 	return ReportSample{
 		Totals: t, Timed: timed, Mean: mean,
@@ -188,9 +185,9 @@ func renderCoverage(pub StoredPublication, expected []ExpectedShardSlot) ReportC
 }
 
 type totalsBuilder struct {
-	totals Totals
-	timed  int
-	total  time.Duration
+	totals    Totals
+	timed     int
+	high, low uint64
 }
 
 func (b *totalsBuilder) add(t Totals, timed int, total time.Duration) {
@@ -200,10 +197,21 @@ func (b *totalsBuilder) add(t Totals, timed int, total time.Duration) {
 	b.totals.Errors += t.Errors
 	b.totals.Skipped += t.Skipped
 	b.timed += timed
-	b.total += total
+	var carry uint64
+	b.low, carry = bits.Add64(b.low, uint64(total), 0)
+	b.high += carry
 }
 
-func (b totalsBuilder) sample() ReportSample { return reportSample(b.totals, b.timed, b.total) }
+func (b totalsBuilder) sample() ReportSample {
+	var mean uint64
+	if b.timed > 0 {
+		// A valid set can sum above even MaxUint64 nanoseconds. Its
+		// exact average is always at most MaxDuration, so the quotient
+		// fits and Div64 cannot overflow. Preserve nanoseconds exactly.
+		mean, _ = bits.Div64(b.high, b.low, uint64(b.timed))
+	}
+	return reportSample(b.totals, b.timed, time.Duration(mean))
+}
 
 // CaseRankingView is one deterministic ranking row. Case identity is the
 // reviewer-bound numeric cohort identity; display names never merge rows.

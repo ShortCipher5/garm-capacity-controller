@@ -9,10 +9,12 @@ import (
 	"io"
 	"io/fs"
 	"strings"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 )
 
 const (
-	MaxJUnitZIPBytes         = 2 << 20
+	MaxJUnitZIPBytes         = demandrepair.CIArtifactZIPMaxBytes
 	MaxJUnitZIPEntries       = 32
 	MaxJUnitZIPExpandedBytes = 4 * MaxReportBytes
 	maxJUnitZIPEntryName     = 192

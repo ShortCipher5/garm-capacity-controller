@@ -163,8 +163,8 @@ func TestRankStoredCasesEnforcesObservationCeiling(t *testing.T) {
 			Reports: []StoredReport{{
 				ArtifactID: 500 + run, JobID: 9001, Shard: "unit",
 				ArchiveSHA256: fixtureArchiveSHA, EntrySHA256: fixtureEntrySHA,
-				Totals: Totals{Cases: half, Passed: half},
-				Cases:  manyCases(half),
+				Totals: Totals{Cases: half, Passed: half}, Timed: half, Mean: time.Second, P95: time.Second,
+				TotalTimedDuration: time.Duration(half) * time.Second, Cases: manyCases(half),
 			}},
 		}
 		pubs = append(pubs, pub)
@@ -184,6 +184,8 @@ func manyCases(n int) []StoredCaseObservation {
 
 func storedPubWithCase(t *testing.T, attempt cihealth.AttemptKey, artifact, job, caseID int64, outcome Outcome) StoredPublication {
 	t.Helper()
+	var totals Totals
+	totals.addCase(outcome)
 	return StoredPublication{
 		Scope:      cihealth.HistoryScope{Source: attempt.Source, RepositoryID: attempt.RepositoryID, WorkflowID: attempt.WorkflowID},
 		Attempt:    attempt,
@@ -191,8 +193,8 @@ func storedPubWithCase(t *testing.T, attempt cihealth.AttemptKey, artifact, job,
 		Reports: []StoredReport{{
 			ArtifactID: artifact, JobID: job, Shard: "unit",
 			ArchiveSHA256: fixtureArchiveSHA, EntrySHA256: fixtureEntrySHA,
-			Totals: Totals{Cases: 1, Passed: 1},
-			Cases:  []StoredCaseObservation{{CaseID: caseID, Occurrence: 1, Outcome: outcome, Timed: true, Duration: time.Second}},
+			Totals: totals, Timed: 1, Mean: time.Second, P95: time.Second,
+			TotalTimedDuration: time.Second, Cases: []StoredCaseObservation{{CaseID: caseID, Occurrence: 1, Outcome: outcome, Timed: true, Duration: time.Second}},
 		}},
 	}
 }

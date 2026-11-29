@@ -119,18 +119,70 @@ func validAttemptKey(attempt cihealth.AttemptKey) bool {
 
 // adopt sanity-checks every retained record before it becomes readable.
 func (s *PublicationFileStore) adopt(state publicationStoreState) bool {
+	if len(state.Publications) > publicationStoreMaxRecords {
+		return false
+	}
 	seen := make(map[cihealth.AttemptKey]bool, len(state.Publications))
+	scopes := make(map[cihealth.HistoryScope]bool)
+	type artifactKey struct {
+		source   string
+		repo, id int64
+	}
+	claimed := make(map[artifactKey]bool)
 	for _, pub := range state.Publications {
 		if !validStoredPublication(pub) || seen[pub.Attempt] {
 			return false
 		}
+		claim := func(id int64) bool {
+			key := artifactKey{pub.Attempt.Source, pub.Attempt.RepositoryID, id}
+			if claimed[key] {
+				return false
+			}
+			claimed[key] = true
+			return true
+		}
+		for _, report := range pub.Reports {
+			if !claim(report.ArtifactID) {
+				return false
+			}
+		}
+		for _, metadata := range pub.Metadata {
+			if !claim(metadata.ArtifactID) {
+				return false
+			}
+		}
 		seen[pub.Attempt] = true
+		scopes[pub.Scope] = true
+		if len(scopes) > publicationStoreMaxScopes {
+			return false
+		}
 	}
 	s.state = state
 	if s.state.Publications == nil {
 		s.state.Publications = []StoredPublication{}
 	}
 	return true
+}
+
+// Validate count limits before summing, then ensure the stored timing
+// statistics are compatible with a bounded nearest-rank sample.
+func validStoredSummary(r StoredReport) bool {
+	t := r.Totals
+	if t.Cases < 0 || t.Cases > MaxCases || t.Passed < 0 || t.Passed > t.Cases ||
+		t.Failed < 0 || t.Failed > t.Cases || t.Errors < 0 || t.Errors > t.Cases ||
+		t.Skipped < 0 || t.Skipped > t.Cases ||
+		t.Passed+t.Failed+t.Errors+t.Skipped != t.Cases ||
+		r.Timed < 0 || r.Timed > t.Cases || r.P95 < 0 || r.P95 > MaxDuration {
+		return false
+	}
+	if r.Timed == 0 {
+		return r.TotalTimedDuration == 0 && r.Mean == 0 && r.P95 == 0
+	}
+	count := time.Duration(r.Timed)
+	rank := (95*count + 99) / 100
+	return r.TotalTimedDuration >= (count-rank+1)*r.P95 &&
+		r.TotalTimedDuration <= rank*r.P95+(count-rank)*MaxDuration &&
+		r.Mean == r.TotalTimedDuration/count
 }
 
 func validStoredPublication(pub StoredPublication) bool {
@@ -144,12 +196,16 @@ func validStoredPublication(pub StoredPublication) bool {
 	artifacts := make(map[int64]bool, len(pub.Reports)+len(pub.Metadata))
 	for _, report := range pub.Reports {
 		if report.ArtifactID <= 0 || report.JobID <= 0 || report.Shard != "" && !sourceAtom(report.Shard) ||
-			report.ArchiveSHA256 == ([sha256.Size]byte{}) || report.EntrySHA256 == ([sha256.Size]byte{}) || artifacts[report.ArtifactID] {
+			report.ArchiveSHA256 == ([sha256.Size]byte{}) || report.EntrySHA256 == ([sha256.Size]byte{}) || artifacts[report.ArtifactID] ||
+			!validStoredSummary(report) || len(report.Cases) > report.Totals.Cases {
 			return false
 		}
 		occurrences := make(map[int]bool, len(report.Cases))
+		var observed Totals
+		var observedCount int
+		var observedDuration time.Duration
 		for _, c := range report.Cases {
-			if c.CaseID <= 0 || c.Occurrence <= 0 || c.Occurrence > MaxCases || len(report.Cases) > MaxCases ||
+			if c.CaseID <= 0 || c.Occurrence <= 0 || c.Occurrence > report.Totals.Cases ||
 				occurrences[c.Occurrence] || c.Duration < 0 || c.Duration > MaxDuration || !c.Timed && c.Duration != 0 {
 				return false
 			}
@@ -159,6 +215,17 @@ func validStoredPublication(pub StoredPublication) bool {
 				return false
 			}
 			occurrences[c.Occurrence] = true
+			observed.addCase(c.Outcome)
+			if c.Timed {
+				observedCount++
+				observedDuration += c.Duration
+			}
+		}
+		t := report.Totals
+		if observed.Passed > t.Passed || observed.Failed > t.Failed || observed.Errors > t.Errors || observed.Skipped > t.Skipped ||
+			observedCount > report.Timed || observed.Cases-observedCount > t.Cases-report.Timed ||
+			observedDuration > report.TotalTimedDuration || report.TotalTimedDuration-observedDuration > time.Duration(report.Timed-observedCount)*MaxDuration {
+			return false
 		}
 		artifacts[report.ArtifactID] = true
 	}
@@ -200,10 +267,7 @@ func (s *PublicationFileStore) SavePublication(ctx context.Context, pub Publicat
 		if prior.Scope != stored.Scope || !reflect.DeepEqual(prior.Reports, stored.Reports) || !reflect.DeepEqual(prior.Metadata, stored.Metadata) {
 			return fail() // A changed claim for one exact attempt is a conflict.
 		}
-		existing := prior
-		existing.Reports = cloneStoredReports(prior.Reports)
-		existing.Metadata = slices.Clone(prior.Metadata)
-		return SaveResult{Record: existing, Created: false}, nil
+		return SaveResult{Record: cloneStoredPublication(prior), Created: false}, nil
 	}
 	if s.reusedAcrossAttempts(stored) || len(s.state.Publications) >= publicationStoreMaxRecords || s.wouldExceedScopes(stored.Scope) {
 		return fail()
@@ -213,7 +277,7 @@ func (s *PublicationFileStore) SavePublication(ctx context.Context, pub Publicat
 		return fail()
 	}
 	s.state = next
-	return SaveResult{Record: stored, Created: true}, nil
+	return SaveResult{Record: cloneStoredPublication(stored), Created: true}, nil
 }
 
 func (s *PublicationFileStore) reusedAcrossAttempts(stored StoredPublication) bool {
@@ -261,10 +325,7 @@ func (s *PublicationFileStore) LoadPublication(_ context.Context, attempt ciheal
 	}
 	for _, pub := range s.state.Publications {
 		if pub.Attempt == attempt && !s.expired(pub.ReceivedAt) {
-			loaded := pub
-			loaded.Reports = cloneStoredReports(pub.Reports)
-			loaded.Metadata = slices.Clone(pub.Metadata)
-			return loaded, true, nil
+			return cloneStoredPublication(pub), true, nil
 		}
 	}
 	return StoredPublication{}, false, nil
@@ -284,10 +345,7 @@ func (s *PublicationFileStore) LoadScopePublications(_ context.Context, scope ci
 		if pub.Scope != scope || s.expired(pub.ReceivedAt) {
 			continue
 		}
-		loaded := pub
-		loaded.Reports = cloneStoredReports(pub.Reports)
-		loaded.Metadata = slices.Clone(pub.Metadata)
-		out = append(out, loaded)
+		out = append(out, cloneStoredPublication(pub))
 	}
 	slices.SortFunc(out, func(a, b StoredPublication) int {
 		return cmp.Or(
@@ -296,6 +354,12 @@ func (s *PublicationFileStore) LoadScopePublications(_ context.Context, scope ci
 		)
 	})
 	return out, true, nil
+}
+
+func cloneStoredPublication(pub StoredPublication) StoredPublication {
+	pub.Reports = cloneStoredReports(pub.Reports)
+	pub.Metadata = slices.Clone(pub.Metadata)
+	return pub
 }
 
 // cloneStoredReports copies report rows and their per-case slices so callers
