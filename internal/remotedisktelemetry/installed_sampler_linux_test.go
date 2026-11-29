@@ -3,6 +3,7 @@ package remotedisktelemetry
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -63,6 +64,55 @@ func TestInstalledSamplerPreflightRejectsMissingAndWrongInheritedRoles(t *testin
 	}
 	if !inspectLocalSamplerDescriptors(dir, valid[0]) {
 		t.Fatal("refusing unrelated descriptors consumed them")
+	}
+}
+
+func TestInstalledSamplerPreflightRejectsNamedUnixSeqpacketEndpoints(t *testing.T) {
+	tmp, err := os.MkdirTemp("", "gcc-disk-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+	held, err := os.Open(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	dir := int(held.Fd())
+	for _, test := range []struct {
+		label string
+		name  string
+	}{
+		{label: "pathname", name: filepath.Join(tmp, "owner.sock")},
+		{label: "one NUL abstract name", name: "@"},
+		{label: "abstract name with embedded NUL", name: "@\x00" + filepath.Base(tmp)},
+		{label: "nonempty abstract name", name: "@" + filepath.Base(tmp)},
+	} {
+		t.Run(test.label, func(t *testing.T) {
+			pair := testRawLocalSamplerSocketPair(t, unix.SOCK_SEQPACKET)
+			defer unix.Close(pair[0])
+			defer unix.Close(pair[1])
+			if !inspectLocalSamplerDescriptors(dir, pair[0]) || !inspectLocalSamplerDescriptors(dir, pair[1]) {
+				t.Fatal("unbound pair must pass on both sides before the kernel test bind")
+			}
+			// Linux permits naming one end of an already connected socketpair.
+			// Both the bound endpoint and its still-unnamed peer must be rejected.
+			if err := unix.Bind(pair[0], &unix.SockaddrUnix{Name: test.name}); err != nil {
+				if err == unix.EPERM && os.Getenv("GITHUB_ACTIONS") != "true" {
+					t.Skip("ambient sandbox forbids the optional Unix socket bind fixture")
+				}
+				t.Fatal(err)
+			}
+			if !unnamedLocalSamplerAddress(pair[1], unix.SYS_GETSOCKNAME) ||
+				!unnamedLocalSamplerAddress(pair[0], unix.SYS_GETPEERNAME) {
+				t.Fatal("test must leave the opposite endpoint unnamed")
+			}
+			for _, fd := range pair {
+				if inspectLocalSamplerDescriptors(dir, fd) {
+					t.Fatal("kernel socket name passed installed sampler preflight")
+				}
+			}
+		})
 	}
 }
 

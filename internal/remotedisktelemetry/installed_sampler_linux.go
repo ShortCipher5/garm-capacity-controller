@@ -5,6 +5,8 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"syscall"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -74,12 +76,17 @@ func inspectLocalSamplerDescriptors(directory, proof int) bool {
 	domain, derr := unix.GetsockoptInt(proof, unix.SOL_SOCKET, unix.SO_DOMAIN)
 	kind, kerr := unix.GetsockoptInt(proof, unix.SOL_SOCKET, unix.SO_TYPE)
 	return derr == nil && domain == unix.AF_UNIX && kerr == nil && kind == unix.SOCK_SEQPACKET &&
-		unnamedLocalSamplerAddress(unix.Getsockname(proof)) && unnamedLocalSamplerAddress(unix.Getpeername(proof))
+		unnamedLocalSamplerAddress(proof, unix.SYS_GETSOCKNAME) && unnamedLocalSamplerAddress(proof, unix.SYS_GETPEERNAME)
 }
 
-func unnamedLocalSamplerAddress(addr unix.Sockaddr, err error) bool {
-	local, ok := addr.(*unix.SockaddrUnix)
-	return err == nil && ok && local != nil && (local.Name == "" || local.Name == "@")
+func unnamedLocalSamplerAddress(fd int, operation uintptr) bool {
+	var addr unix.RawSockaddrUnix
+	length := uint32(unsafe.Sizeof(addr))
+	_, _, errno := syscall.Syscall(operation, uintptr(fd), uintptr(unsafe.Pointer(&addr)), uintptr(unsafe.Pointer(&length)))
+	// Linux reports unnamed Unix endpoints with only the address family.
+	// In particular, a one-NUL-byte abstract name is not unnamed: x/sys
+	// presents both addresses as "@", discarding the distinguishing length.
+	return errno == 0 && addr.Family == unix.AF_UNIX && length == uint32(unsafe.Offsetof(addr.Path))
 }
 
 // Only the checked pair is adopted. A refusal before describing both does
