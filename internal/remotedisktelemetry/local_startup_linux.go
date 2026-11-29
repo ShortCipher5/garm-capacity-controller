@@ -185,11 +185,23 @@ func exactPreflight(ctx context.Context, sampler *hostinventory.DirFilesystemCol
 	}
 }
 
-// localServeLease is intentionally not reachable from the installed command.
-// Current process visibility alone cannot prove the live Incus route. A future
-// reviewed production custody source must guard the call; no caller boolean or
-// owner-file assertion can stand in for that authority.
-func localServeLease(ctx context.Context, dir *os.File, review localReview, loadedTLS *tls.Config,
+// localServeLease requires the independently owned typed proof channel before
+// reading counters or binding a listener. The installed command still cannot
+// invoke this composition without the deployment's authenticated allocation
+// provenance; neither a caller boolean nor an owner-file assertion suffices.
+func localServeLease(ctx context.Context, dir *os.File, review localReview, loadedTLS *tls.Config, proof *localPrivilegedCustodyLease,
+	listen func(context.Context, string, string) (net.Listener, error)) error {
+	var verified *localCustodyLease
+	if proof != nil {
+		verified = proof.localCustodyLease
+	}
+	return serveLocalWithProof(ctx, dir, review, loadedTLS, verified, listen)
+}
+
+// serveLocalWithProof is the low-level composition, also used by the
+// bounded same-process hosted fixture. Packaged startup must use the
+// narrowly typed privileged owner wrapper, not this test seam.
+func serveLocalWithProof(ctx context.Context, dir *os.File, review localReview, loadedTLS *tls.Config, proof *localCustodyLease,
 	listen func(context.Context, string, string) (net.Listener, error)) error {
 	if dir == nil {
 		return ErrLocalStartup
@@ -200,12 +212,19 @@ func localServeLease(ctx context.Context, dir *os.File, review localReview, load
 			_ = dir.Close()
 		}
 	}()
-	if ctx == nil || ctx.Err() != nil || listen == nil {
+	if ctx == nil || ctx.Err() != nil || listen == nil || proof == nil {
+		return ErrLocalStartup
+	}
+	defer proof.close()
+	digest, ok := custodyReviewDigest(review, time.Now().UTC())
+	if !ok || digest != proof.digest {
 		return ErrLocalStartup
 	}
 	lease, cancel := context.WithDeadline(ctx, review.until)
 	defer cancel()
-	if !currentLocalDirectoryMount(lease, dir, review) {
+	stopProof := context.AfterFunc(proof.lifetime, cancel)
+	defer stopProof()
+	if !proof.current(lease) || !currentLocalDirectoryMount(lease, dir, review) {
 		return ErrLocalStartup
 	}
 	trust, err := localSenderTLS(loadedTLS, review, time.Now().UTC())
@@ -228,9 +247,9 @@ func localServeLease(ctx context.Context, dir *os.File, review localReview, load
 	}
 	sender, err := NewHTTPSender(lease, HTTPSenderInput{
 		ClientKeySHA256: review.clientKey, Scope: scope, DirectoryInode: review.inode,
-		ReviewExpiresAt: review.until, Collect: sampler.Collect,
+		ReviewExpiresAt: review.until, Collect: collectWithLocalProof(proof, sampler.Collect),
 	})
-	if err != nil || !currentLocalDirectoryMount(lease, dir, review) {
+	if err != nil || !currentLocalDirectoryMount(lease, dir, review) || !proof.current(lease) {
 		return ErrLocalStartup
 	}
 	raw, err := listen(lease, "tcp4", localListenAddr)

@@ -50,3 +50,69 @@ validated through the owner-only secure file loader, and independently
 qualified end-to-end TLS pass-through if used remotely. The source neither
 creates a route nor installs credentials. Lease cancellation can withdraw the
 listener; closing it would not prove an in-flight kernel read stopped.
+
+## Local Incus custody component (not connected to startup)
+
+For a reviewed direct (not systemd-inherited) Unix listener on exact standalone
+Incus 7.0.2, the local verifier pins the listening process with the kernel peer
+PID and a live pidfd, verifies approved daemon executable bytes, and checks
+that the observer and daemon share the same current mount namespace and root.
+Fresh fixed GETs recheck the exact expected project, runner, controller and
+GARM pool tags, the instance's effective root storage pool and the live
+directory driver's configured source. It does not conclude anything from
+the instance's local device settings alone. Keep this Unix API access with
+the independent local custody owner. Incus hides storage-pool config
+(including source) from identities that cannot edit the pool, so do not
+add edit permissions to the mTLS display identity to obtain it.
+
+Directory verification compares a held FD with a newly opened canonical
+daemon-visible pool directory, including Linux's unique mount ID, and rejects
+symbolic links or canonical path fallback. An external source must still
+match the same ext4 directory inode and device independently. A bind at the
+same path or a lazily detached held FD is not a current mount. The component
+has no HTTP listener, installation step or release configuration.
+
+The executable still refuses startup. Before wiring it, qualify the separate
+owner-to-sender proof and revocation transport, and prove that the selected
+runner is a current exact authenticated stock allocation, not a similarly
+named Incus instance. That narrower mode describes an existing allocation,
+not the next allocation destination. Keep socket-activated daemons,
+unsupported driver/filesystem layouts, empty pools and changed allocation
+routes unqualified until supported by independent evidence.
+
+## Owner-to-sender proof transport (composition only)
+
+The private lease protocol uses one unnamed socketpair inherited from the
+reviewed supervisor. It pins the owner's kernel peer UID and pidfd, checks
+the same kernel sender credentials on every packet, and authenticates every
+verdict to a fresh nonce and digest of the complete exact directory review.
+Packets contain no paths, commands, credentials, file descriptors or raw
+daemon data. Wrong, delayed, malformed or missing proof permanently cancels
+the lease. Verified startup precedes binding the listener. Each purported
+reading also needs positive proof before and after the held descriptor sample.
+Owner exit, owner socket closure, canceled context and lease expiry withdraw
+the loopback listener. Polling cannot keep a cached reading alive beyond its
+receiver-side expiry; this is neither an admission nor a placement input.
+
+The local loopback regression uses deliberately synthetic counters to test
+authenticated response and revocation through the real reader. The hosted
+Ubuntu matrix separately checks real Incus 7.0.2 with a distinct ext4 volume,
+an unprivileged guest using it, and visible replacement/detach while the old
+FD stays open. Its direct daemon case also exercises the same mTLS sender via
+a test-local proof owner without stock credentials, including revocation when
+the exact fixture guest's allocation ownership tag changes despite an intact mount.
+The production
+`serve-reviewed` entrypoint remains disabled pending independent authenticated
+stock allocation provenance and a qualified supervisor installing this
+channel; neither a manual JSON declaration nor a synthetic route test
+substitutes for that owner.
+
+The production-facing guard requires an unprivileged sender (non-root real and
+effective UID/GID, no additional group membership) and its distinct root
+supervisor as the actual parent and kernel-authenticated per-packet owner. The
+deployment must also withhold the Incus daemon socket and privileged keys.
+The TLS fixture uses same-process test composition and does not by itself
+qualify production privilege separation. An actual subprocess test exercises
+the inherited Unix socket and peer-PID checks; the disposable hosted direct case
+adds a strictly non-root child proving the separate-UID lease constructor, not
+an installed supervisor or end-to-end stock routing.

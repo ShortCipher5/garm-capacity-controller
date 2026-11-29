@@ -1,0 +1,49 @@
+name: experimental-incus-702-runner-disk
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/experimental-incus-702-runner-disk.yml
+      - deploy/runtime/hosted-incus/install-noble-incus-702.sh
+      - deploy/runtime/hosted-incus/exact-noble-runner-disk.sh
+      - cmd/capacity-runner-disk-telemetry/**
+      - internal/remotedisktelemetry/**
+      - internal/hostinventory/**
+      - internal/securefiles/**
+      - go.mod
+      - go.sum
+permissions:
+  contents: read
+concurrency:
+  group: experimental-incus-702-runner-disk-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  incus-702-runner-disk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        daemon: [packaged, direct]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Compile native directory custody test
+        shell: bash
+        run: |
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/gcc-runner-disk-custody.test" ./internal/remotedisktelemetry
+      - name: Qualify real ext4 pool counter custody, replacement and loss
+        shell: bash
+        run: |
+          bash deploy/runtime/hosted-incus/exact-noble-runner-disk.sh \
+            "$RUNNER_TEMP/gcc-runner-disk-custody.test" "${{ matrix.daemon }}"
+      - name: State test boundary
+        if: always()
+        shell: bash
+        run: |
+          echo 'Disposable Incus 7.0.2. Packaged path: directory custody only. Direct path: authenticate the Incus process and exercise an exact mTLS/FD sender composition, including revocation on a live fixture allocation edit. Neither mode verifies the installed command, loaded GARM provider route, or any production host.' >> "$GITHUB_STEP_SUMMARY"
