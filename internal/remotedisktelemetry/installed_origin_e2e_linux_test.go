@@ -8,10 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
-	"fmt"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/diskallocation"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/hostinventory"
-	"golang.org/x/sys/unix"
 	"net"
 	"net/http"
 	"os"
@@ -21,6 +17,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/diskallocation"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/hostinventory"
+	"golang.org/x/sys/unix"
 )
 
 // This executes the release binary, a real dropped UID, pidfd/packet custody,
@@ -66,7 +66,13 @@ func TestInstalledOriginalEndToEnd(t *testing.T) {
 	display, displayTrust, _, _ := testHTTPRoute(t, http.NotFoundHandler())
 	v := testBirth()
 	v.ServerSPKI = hash(display.Certificate().RawSubjectPublicKeyInfo)
+	replacement := v
+	replacement.StockInstance = "33333333-3333-4333-8333-333333333333"
+	if !custodyUUID(replacement.StockInstance) || replacement == v || receiptDigest(replacement) == receiptDigest(v) {
+		t.Fatal("fixture must replace the GARM row with a different valid identity")
+	}
 	var changed atomic.Bool
+	var replacementSent atomic.Bool
 	gateway, client, _, _ := testHTTPRoute(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.URL.RequestURI() != diskallocation.Path || r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
 			w.WriteHeader(403)
@@ -74,7 +80,8 @@ func TestInstalledOriginalEndToEnd(t *testing.T) {
 		}
 		q := v
 		if changed.Load() {
-			q.StockInstance = q.Generation
+			q = replacement
+			replacementSent.Store(true)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Disk-Proof-Nonce", r.Header.Get("X-Disk-Proof-Nonce"))
@@ -153,8 +160,12 @@ func TestInstalledOriginalEndToEnd(t *testing.T) {
 	if e := cmd.Start(); e != nil {
 		t.Fatal(e)
 	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	done := make(chan struct{})
+	var supervisorErr error
+	go func() {
+		supervisorErr = cmd.Wait()
+		close(done)
+	}()
 	defer func() {
 		cancel()
 		select {
@@ -170,8 +181,8 @@ func TestInstalledOriginalEndToEnd(t *testing.T) {
 	var ok bool
 	for range 100 {
 		select {
-		case e := <-done:
-			t.Fatalf("installed supervisor exited: %v %s", e, log.String())
+		case <-done:
+			t.Fatalf("installed supervisor exited: %v %s", supervisorErr, log.String())
 		default:
 		}
 		if reading, e := reader.Read(ctx, review); e == nil && reading.TotalBytes > 0 && reading.AvailableBytes > 0 {
@@ -184,12 +195,31 @@ func TestInstalledOriginalEndToEnd(t *testing.T) {
 		t.Fatal("installed entrypoint never served the disposable scoped ext4 route")
 	}
 	changed.Store(true)
-	if reading, e := reader.Read(ctx, review); e == nil || reading != (DisplayReading{}) {
-		t.Fatal("served after original GARM row replacement", fmt.Sprint(reading))
+	assertWithdrawn := func() {
+		t.Helper()
+		if reading, e := reader.Read(ctx, review); e == nil || reading != (DisplayReading{}) {
+			t.Fatalf("served a disk sample after original GARM row replacement: %+v (error %v)", reading, e)
+		}
+	}
+	// An immediate retry can be refused by the one in-flight collector
+	// guard before reaching the gateway. Demand a checked changed receipt,
+	// and do not permit any of the attempts to disclose a sample.
+	proofDeadline := time.Now().Add(3 * time.Second)
+	for {
+		assertWithdrawn()
+		if replacementSent.Load() {
+			break
+		}
+		if time.Now().After(proofDeadline) {
+			t.Fatal("withdrawal did not exercise the changed upstream GARM row")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	select {
 	case <-done:
 	case <-time.After(4 * time.Second):
 		t.Fatal("did not withdraw installed service")
 	}
+	changed.Store(false)
+	assertWithdrawn() // restoring the original proof cannot revive this lease
 }
