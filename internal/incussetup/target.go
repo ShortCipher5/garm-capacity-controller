@@ -7,7 +7,9 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	_ "embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -30,13 +32,15 @@ var pkgVersion = regexp.MustCompile(`^[0-9][0-9a-zA-Z.+:~-]{0,79}$`)
 var simpleVersion = regexp.MustCompile("^[0-9]+[.][0-9]+([.][0-9]+)?([-+][a-zA-Z0-9.+~-]+)?$")
 
 type Target struct {
-	Address          string `json:"address"`
-	Port             uint16 `json:"port"`
-	User             string `json:"admin_user"`
-	HostKey          string `json:"host_key"`
-	AdminFingerprint string `json:"admin_key_fingerprint"`
+	Address          string              `json:"address"`
+	Port             uint16              `json:"port"`
+	User             string              `json:"admin_user"`
+	HostKey          string              `json:"host_key"`
+	AdminFingerprint string              `json:"admin_key_fingerprint"`
+	Bootstrap        *ConnectorBootstrap `json:"-"`
 }
 type Report struct {
+	DaemonLeaf  []byte `json:"-"`
 	Certificate string `json:"server_certificate_sha256,omitempty"`
 	Outcome     string `json:"outcome"`
 	State       string `json:"state"`
@@ -47,11 +51,11 @@ type Report struct {
 
 func (t Target) Valid() bool {
 	_, e := hostbootstrap.PublicKey(t.HostKey)
-	return e == nil && len(t.HostKey) <= 16384 && t.User != "garm-inventory" && hostbootstrap.IP(t.Address) && t.Port != 0 && simpleUser.MatchString(t.User) && len(t.AdminFingerprint) == 50 && strings.HasPrefix(t.AdminFingerprint, "SHA256:")
+	return (t.Bootstrap == nil || t.Bootstrap.valid()) && e == nil && len(t.HostKey) <= 16384 && t.User != "garm-inventory" && hostbootstrap.IP(t.Address) && t.Port != 0 && simpleUser.MatchString(t.User) && len(t.AdminFingerprint) == 50 && strings.HasPrefix(t.AdminFingerprint, "SHA256:")
 }
 func RecipeHash() string { return fmt.Sprintf("%x", sha256.Sum256([]byte(recipe))) }
 func (t Target) Review(r Report) string {
-	b, _ := json.Marshal([]any{"incus-setup/debian13/v1", t, RecipeHash(), r.State, r.Version, r.Nonce})
+	b, _ := json.Marshal([]any{"incus-setup/debian13/v1", t, RecipeHash(), t.Bootstrap, r.State, r.Version, r.Nonce})
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 func (r Report) Mutable() bool { return r.State == "missing" || r.State == "pristine" }
@@ -89,7 +93,7 @@ func (r Report) valid(mode, nonce string) bool {
 type capBuffer struct{ bytes.Buffer }
 
 func (b *capBuffer) Write(p []byte) (int, error) {
-	if len(p) > 4096-b.Len() {
+	if len(p) > 16384-b.Len() {
 		return 0, Err
 	}
 	return b.Buffer.Write(p)
@@ -139,7 +143,11 @@ func (t Target) run(ctx context.Context, key ssh.Signer, prev *Report, dial func
 	}
 	defer s.Close()
 	// No request field enters a shell command. Both script and command are compiled in.
-	args, _ := json.Marshal([]string{mode, state, version, nonce})
+	wire := []any{mode, state, version, nonce}
+	if t.Bootstrap != nil && mode == "apply" {
+		wire = append(wire, map[string]string{"project": t.Bootstrap.Project, "listen": t.Bootstrap.Listen, "fingerprint": t.Bootstrap.Fingerprint, "public_der": t.Bootstrap.PublicDER})
+	}
+	args, _ := json.Marshal(wire)
 	s.Stdin = bytes.NewReader(args)
 	out := new(capBuffer)
 	s.Stdout = out
@@ -150,7 +158,27 @@ func (t Target) run(ctx context.Context, key ssh.Signer, prev *Report, dial func
 	}
 	dec := json.NewDecoder(bytes.NewReader(out.Bytes()))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&z) != nil || dec.Decode(new(any)) != io.EOF || !z.valid(mode, nonce) {
+	var wireReply struct {
+		Report
+		DER string `json:"enrolled_public_der,omitempty"`
+	}
+	if dec.Decode(&wireReply) != nil || dec.Decode(new(any)) != io.EOF {
+		return Report{}, Err
+	}
+	z = wireReply.Report
+	if wireReply.DER != "" {
+		raw, e := base64.StdEncoding.DecodeString(wireReply.DER)
+		if mode != "apply" || t.Bootstrap == nil || z.Outcome != "verified" || e != nil || len(raw) == 0 || len(raw) > 8192 || fmt.Sprintf("%x", sha256.Sum256(raw)) != z.Certificate {
+			return Report{}, Err
+		}
+		if _, e = x509.ParseCertificate(raw); e != nil {
+			return Report{}, Err
+		}
+		z.DaemonLeaf = raw
+	} else if t.Bootstrap != nil && mode == "apply" && z.Outcome == "verified" {
+		return Report{}, Err
+	}
+	if !z.valid(mode, nonce) {
 		return Report{}, Err
 	}
 	return z, nil

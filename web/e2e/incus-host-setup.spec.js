@@ -62,3 +62,18 @@ test("Add Server preserves an existing Incus and distinguishes a matched connect
   await expect(panel.getByText(/authenticated and matched to this server via fixture-project/)).toBeVisible();
   await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
 });
+
+test("Add Server shows the exact scope and does not advance an unmatched daemon to enrollment",async({page})=>{
+  const fp = "1".repeat(64);
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[{...target,bootstrap:{project:"runner-scope",listen:"10.40.0.7:8443",client_certificate_sha256:fp}}]}});
+    return route.fulfill({json:{target_id:target.target_id,review_digest:"",connector_route:"unavailable_or_mismatch",report:{outcome:"observed",state:"configured",server_version:"6.0.4",placement_eligible:false}}});
+  });
+  const panel=await open(page);
+  await expect(panel.getByText("runner-scope",{exact:true})).toBeVisible();
+  await expect(panel.getByText("10.40.0.7:8443",{exact:true})).toBeVisible();
+  await expect(panel.getByText(fp,{exact:true})).toBeVisible();
+  await inspect(panel);
+  await expect(panel.getByText(/could not verify/)).toBeVisible();
+  await expect(panel.getByRole("link",{name:/Continue to server discovery/})).toHaveCount(0);
+});

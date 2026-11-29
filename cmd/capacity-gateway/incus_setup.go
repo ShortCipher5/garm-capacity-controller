@@ -7,7 +7,6 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hostbootstrap"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/incussetup"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"golang.org/x/crypto/ssh"
@@ -19,13 +18,23 @@ type incusSetupConfiguration struct {
 	Targets     map[string]incusSetupEntry `json:"targets"`
 }
 
+type incusSetupBootstrap struct {
+	Project               string `json:"project"`
+	Listen                string `json:"private_listen_address"`
+	ClientCertificateFile string `json:"client_certificate_file"`
+}
+
 type incusSetupEntry struct {
-	Target  incussetup.Target `json:"target"`
-	Profile string            `json:"onboarding_profile,omitempty"`
-	Alias   string            `json:"admin_credential_alias"`
+	Bootstrap *incusSetupBootstrap `json:"connector_bootstrap,omitempty"`
+	Target    incussetup.Target    `json:"target"`
+	Profile   string               `json:"onboarding_profile,omitempty"`
+	Alias     string               `json:"admin_credential_alias"`
 }
 
 func loadIncusSetup(a *adminConfiguration) (map[string]adminview.IncusSetupTarget, string, error) {
+	return loadIncusSetupWithStore(a, nil)
+}
+func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore) (map[string]adminview.IncusSetupTarget, string, error) {
 	c := a.IncusSetup
 	if c == nil || len(c.Targets) < 1 || len(c.Targets) > 8 {
 		return nil, "", adminview.ErrConfiguration
@@ -63,6 +72,25 @@ func loadIncusSetup(a *adminConfiguration) (map[string]adminview.IncusSetupTarge
 	seen := map[string]bool{}
 	for id, entry := range c.Targets {
 		t := entry.Target
+		if b := entry.Bootstrap; b != nil {
+			raw, err := securefiles.Read(b.ClientCertificateFile, 16384)
+			if err != nil {
+				return nil, "", err
+			}
+			t.Bootstrap, err = incussetup.NewConnectorBootstrap(b.Project, b.Listen, raw)
+			if err != nil {
+				return nil, "", err
+			}
+			if entry.Profile != "" {
+				if a.IncusOnboarding == nil {
+					return nil, "", adminview.ErrConfiguration
+				}
+				p, ok := a.IncusOnboarding.Profiles[entry.Profile]
+				if !ok || p.Project != b.Project || p.Endpoint != "https://"+b.Listen || p.TLS.Certificate != b.ClientCertificateFile {
+					return nil, "", adminview.ErrConfiguration
+				}
+			}
+		}
 		if !admission.ValidOnboardingProfileID(id) || !admission.ValidOnboardingProfileID(entry.Alias) || !t.Valid() {
 			return nil, "", adminview.ErrConfiguration
 		}
@@ -76,33 +104,47 @@ func loadIncusSetup(a *adminConfiguration) (map[string]adminview.IncusSetupTarge
 			return nil, "", adminview.ErrConfiguration
 		}
 		seen[hostFP] = true
+		var enroll func(context.Context, string, incussetup.Report) error
 		var verify func(context.Context, string, string) bool
 		if entry.Profile != "" {
 			if a.IncusOnboarding == nil {
 				return nil, "", adminview.ErrConfiguration
 			}
 			profile, ok := a.IncusOnboarding.Profiles[entry.Profile]
-			if !ok || profile.ServerKeySHA256 == "" || profile.Project == "" {
+			if !ok || (profile.ServerKeySHA256 == "" && profile.TrustFromSetup == "") || profile.Project == "" {
 				return nil, "", adminview.ErrConfiguration
 			}
-			if _, e := onboardingTLS(profile); e != nil {
-				return nil, "", e
-			}
-			verify = func(ctx context.Context, cert, version string) bool {
-				creds, e := onboardingTLS(profile)
-				if e != nil {
-					return false
+			if profile.TrustFromSetup != "" {
+				if profile.TrustFromSetup != id {
+					return nil, "", adminview.ErrConfiguration
 				}
-				client, e := incusapi.New(profile.Endpoint, profile.Project, creds)
+				src, e := setupProfileAnchor(a, entry.Profile, profile, store)
 				if e != nil {
-					return false
+					return nil, "", e
 				}
-				defer client.Close()
-				ident, e := client.PhysicalIdentity(ctx)
-				return e == nil && ident.Valid() && cert != "" && ident.CertificateFingerprint() == cert && ident.ServerVersion() == version
+				enroll = src.enroll
+				verify = func(ctx context.Context, cert, version string) bool {
+					ident, e := src.PhysicalIdentity(ctx)
+					return e == nil && ident.Valid() && ident.CertificateFingerprint() == cert && ident.ServerVersion() == version
+				}
+			} else {
+				checked, e := onboardingProfileClient(profile)
+				if e != nil {
+					return nil, "", e
+				}
+				checked.Close()
+				verify = func(ctx context.Context, cert, version string) bool {
+					client, e := onboardingProfileClient(profile)
+					if e != nil {
+						return false
+					}
+					defer client.Close()
+					ident, e := client.PhysicalIdentity(ctx)
+					return e == nil && ident.Valid() && cert != "" && ident.CertificateFingerprint() == cert && ident.ServerVersion() == version
+				}
 			}
 		}
-		out[id] = adminview.IncusSetupTarget{Target: t, Profile: entry.Profile, VerifyRoute: verify, Execute: func(ctx context.Context, prev *incussetup.Report) (incussetup.Report, error) {
+		out[id] = adminview.IncusSetupTarget{Target: t, Profile: entry.Profile, VerifyRoute: verify, EnrollFresh: enroll, Execute: func(ctx context.Context, prev *incussetup.Report) (incussetup.Report, error) {
 			k, err := resolve(ctx, entry.Alias)
 			if err != nil {
 				return incussetup.Report{}, err

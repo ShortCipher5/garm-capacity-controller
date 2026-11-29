@@ -47,7 +47,7 @@ func New(endpoint, project string, credentials *tls.Config) (*Client, error) {
 	return newClient(endpoint, project, credentials, "")
 }
 
-// authenticatedDNSName is used only by the pinned metrics observer for the
+// authenticatedDNSName is used only by explicitly pinned observer clients for the
 // explicit separation between its dial IP and its enrolled certificate name.
 func newClient(endpoint, project string, credentials *tls.Config, authenticatedDNSName string) (*Client, error) {
 	base, err := url.Parse(endpoint)

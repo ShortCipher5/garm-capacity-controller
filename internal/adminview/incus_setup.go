@@ -19,6 +19,7 @@ import (
 
 type IncusSetupTarget struct {
 	Profile     string
+	EnrollFresh func(context.Context, string, incussetup.Report) error
 	VerifyRoute func(context.Context, string, string) bool
 	Target      incussetup.Target
 	Execute     func(context.Context, *incussetup.Report) (incussetup.Report, error)
@@ -99,7 +100,7 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 			s.mu.Lock()
 			busy := s.running[id]
 			s.mu.Unlock()
-			targets = append(targets, map[string]any{"target_id": id, "address": t.Address, "port": t.Port, "connector_profile": s.targets[id].Profile, "admin_user": t.User, "host_key": t.HostKey, "admin_key_fingerprint": t.AdminFingerprint, "recipe_sha256": incussetup.RecipeHash(), "running": busy, "last_attempt": a})
+			targets = append(targets, map[string]any{"target_id": id, "address": t.Address, "port": t.Port, "connector_profile": s.targets[id].Profile, "admin_user": t.User, "host_key": t.HostKey, "admin_key_fingerprint": t.AdminFingerprint, "recipe_sha256": incussetup.RecipeHash(), "bootstrap": t.Bootstrap, "running": busy, "last_attempt": a})
 		}
 		json.NewEncoder(w).Encode(map[string]any{"targets": targets})
 		return
@@ -190,7 +191,9 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(s.ctx, 6*time.Minute)
 		defer cancel()
 		res, e := t.Execute(ctx, &review.r)
-		if e == nil {
+		if e == nil && res.Outcome == "verified" && t.EnrollFresh != nil {
+			_ = t.EnrollFresh(ctx, q.Digest, res) // unknown remains durable if mTLS or storage failed
+		} else if e == nil {
 			_ = h.store.FinishIncusSetup(ctx, q.ID, q.Digest, res.Outcome)
 		}
 	}()

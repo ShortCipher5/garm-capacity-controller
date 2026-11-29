@@ -56,7 +56,9 @@ ctl exec "$vm" -- timeout 45 sh -ec 'until ip -4 route show default | grep -q "^
 printf '%s\n' 'Acquire::ForceIPv4 "true";' > "$work/qualification-ipv4"
 ctl file push "$work/qualification-ipv4" "$vm/etc/apt/apt.conf.d/99qualification-ipv4"
 sudo timeout 300 incus exec "$vm" -- /usr/bin/apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update -qq
-sudo timeout 240 incus exec "$vm" -- /usr/bin/apt-get -y --no-remove --no-install-recommends install python3-apt
+sudo timeout 240 incus exec "$vm" -- /usr/bin/apt-get -y --no-remove --no-install-recommends install python3-apt openssl
 # Real subprocesses with apt, systemd, Unix API and journal. Do not substitute a mock.
 sudo timeout 500 incus exec "$vm" -- /usr/bin/python3 -I /root/verify.py | tee "$work/result.log"
 grep -Fx 'PASS fresh Debian install, identity, preservation and interruption safety; no placement grant' "$work/result.log"
+grep -Fx 'PASS private scoped client trust, verified TLS listener and authenticated resources' "$work/result.log"
+grep -Fx 'PASS scoped disposable guest root storage, private bridge DHCP and measured CPU/RAM' "$work/result.log"

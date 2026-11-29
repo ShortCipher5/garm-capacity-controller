@@ -15,7 +15,7 @@ type IncusSetupAttempt struct {
 
 func (s *SQLiteStore) InitializeIncusSetup(ctx context.Context) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		_, e := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS incus_setup_v1(target TEXT NOT NULL,digest TEXT PRIMARY KEY,status TEXT NOT NULL)`)
+		_, e := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS incus_setup_v1(target TEXT NOT NULL,digest TEXT PRIMARY KEY,status TEXT NOT NULL); CREATE TABLE IF NOT EXISTS incus_setup_anchors_v1(target TEXT PRIMARY KEY,binding TEXT NOT NULL,der BLOB NOT NULL)`)
 		return e
 	})
 }

@@ -431,7 +431,7 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 		}
 	}
 	if config.EnableIncusSetup {
-		targets, tok, e := loadIncusSetup(config)
+		targets, tok, e := loadIncusSetupWithStore(config, store)
 		if e != nil {
 			cleanup()
 			return nil, noop, e
