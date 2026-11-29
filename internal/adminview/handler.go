@@ -73,27 +73,28 @@ type Event struct {
 	At         time.Time `json:"at"`
 }
 type Overview struct {
-	NonPoolOverhead              OverheadTotals `json:"non_pool_overhead"`
-	OnboardingPreflightAvailable bool           `json:"onboarding_preflight_available"`
-	ExecutionPlanCount           int64          `json:"immutable_execution_plans"`
-	UnplannedReservationCount    int64          `json:"legacy_unplanned_reservations"`
-	LegacySourcePreparationCount int64          `json:"legacy_source_preparations"`
-	RepositoryCatalogAvailable   bool           `json:"repository_catalog_available,omitempty"`
-	GarmManagementAvailable      bool           `json:"garm_management_available"`
-	CIHealthAvailable            bool           `json:"ci_health_available,omitempty"`
-	CIHealthSizingAvailable      bool           `json:"ci_health_sizing_available,omitempty"`
-	PolicyRevision               string         `json:"policy_revision"`
-	ManagementEnabled            bool           `json:"management_enabled"`
-	Mode                         string         `json:"mode"`
-	Provisioning                 bool           `json:"experimental_provisioning_enabled"`
-	Ready                        bool           `json:"admission_ready"`
-	Epoch                        int64          `json:"epoch"`
-	At                           time.Time      `json:"observed_at"`
-	Global                       Allocation     `json:"global"`
-	Hosts                        []Host         `json:"hosts"`
-	Pools                        []Pool         `json:"pools"`
-	States                       map[string]int `json:"states"`
-	Events                       []Event        `json:"events"`
+	NonPoolOverhead               OverheadTotals `json:"non_pool_overhead"`
+	OnboardingPreflightAvailable  bool           `json:"onboarding_preflight_available"`
+	ExecutionPlanCount            int64          `json:"immutable_execution_plans"`
+	UnplannedReservationCount     int64          `json:"legacy_unplanned_reservations"`
+	LegacySourcePreparationCount  int64          `json:"legacy_source_preparations"`
+	RepositoryEnrollmentAvailable bool           `json:"repository_enrollment_available,omitempty"`
+	RepositoryCatalogAvailable    bool           `json:"repository_catalog_available,omitempty"`
+	GarmManagementAvailable       bool           `json:"garm_management_available"`
+	CIHealthAvailable             bool           `json:"ci_health_available,omitempty"`
+	CIHealthSizingAvailable       bool           `json:"ci_health_sizing_available,omitempty"`
+	PolicyRevision                string         `json:"policy_revision"`
+	ManagementEnabled             bool           `json:"management_enabled"`
+	Mode                          string         `json:"mode"`
+	Provisioning                  bool           `json:"experimental_provisioning_enabled"`
+	Ready                         bool           `json:"admission_ready"`
+	Epoch                         int64          `json:"epoch"`
+	At                            time.Time      `json:"observed_at"`
+	Global                        Allocation     `json:"global"`
+	Hosts                         []Host         `json:"hosts"`
+	Pools                         []Pool         `json:"pools"`
+	States                        map[string]int `json:"states"`
+	Events                        []Event        `json:"events"`
 }
 type Handler struct {
 	repositoryCatalog           RepositoryCatalogReader
@@ -310,6 +311,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveOverheadRefresh(w, r)
 		return
 	}
+	if r.URL.Path == stockRepoEnrollmentPath {
+		h.serveStockRepositoryEnrollment(w, r)
+		return
+	}
 	if r.URL.Path == "/admin/api/v1/repository-candidates" || strings.HasPrefix(r.URL.Path, repositoryReviewPrefix) {
 		h.serveRepositoryCandidates(w, r)
 		return
@@ -371,6 +376,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		view.ManagementEnabled = h.management
 		view.GarmManagementAvailable = h.garm != nil
+		view.RepositoryEnrollmentAvailable = h.repositoryEnrollment() != nil
 		view.RepositoryCatalogAvailable = h.repositoryCatalog != nil
 		view.OnboardingPreflightAvailable = h.onboarding != nil
 		view.CIHealthAvailable = h.ciHealth.Load() != nil

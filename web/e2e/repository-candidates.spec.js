@@ -37,3 +37,57 @@ test("operator discovers and reviews a new installation repository without regis
   expect(new URL(catalogRequests[1].url()).pathname).toBe("/admin/api/v1/repository-candidates/review/9007199254740993");
   expect(writes).toEqual([]);
 });
+
+test("operator reviews, registers, stages and attaches a stock repository without enabling placement",async({page})=>{
+  // The Go route's token, stock wire, and SQLite policy are covered separately.
+  // Intercept only the deterministic write acknowledgement to exercise the UI.
+  const actions=[];
+  const repo="11111111-1111-4111-8111-111111111111";
+  const pool="22222222-2222-4222-8222-222222222222";
+  const group="33333333-3333-4333-8333-333333333333";
+  const rev="e".repeat(64);
+  const github_id="9007199254740993";
+  const initial=page.waitForResponse(response=>response.url().endsWith("/admin/api/v1/overview")&&response.request().method()==="GET"&&response.ok());
+  await page.goto("/");
+  await page.getByLabel("Admin read token").fill("a".repeat(64));
+  await page.getByRole("button",{name:"Connect read-only"}).click();
+  const base=await (await initial).json();
+  await page.route("**/admin/api/v1/overview",route=>route.fulfill({status:200,json:{...base,repository_enrollment_available:true}}));
+  await page.route("**/admin/api/v1/repository-enrollment",async route=>{
+    const req=route.request();
+    const v=req.postDataJSON();
+    expect(req.method()).toBe("POST");
+    expect(await req.headerValue("authorization")).toBe("Bearer "+"b".repeat(64));
+    expect(v.github_id).toBe(github_id);
+    actions.push(v.action);
+    if(v.action==="review"){
+      await route.fulfill({json:{github_id,github_owner_id:"72",owner:"demo",name:"new-project",revision:rev,pool_staging_available:true,group_id:group,budget_policy_revision:6}});
+      return;
+    }
+    expect(v.revision).toBe(rev);
+    if(v.action==="attach")expect(v.budget_policy_revision).toBe(6);
+    const stage=v.action!=="register";
+    await route.fulfill({json:{github_id,repository_id:repo,registered:true,pool_staged:stage,budget_staged:v.action==="attach",budget_attached:false,active:false,immutable_binding:false,...(stage?{pool_id:pool,group_id:group}:{})}});
+  });
+  await page.getByRole("button",{name:"Refresh snapshot",exact:true}).click();
+  const panel=page.getByRole("region",{name:"GitHub repository onboarding"});
+  await panel.getByRole("button",{name:"Discover GitHub repositories"}).click();
+  await panel.getByRole("combobox").selectOption(github_id);
+  await panel.getByRole("button",{name:"Verify current repository access"}).click();
+  await expect(panel).toContainText("Verified repository and owner ID 72");
+  async function confirm(button){
+    await panel.getByLabel("Separate management token").fill("b".repeat(64));
+    await panel.getByRole("button",{name:button}).click();
+    await expect(panel.getByLabel("Separate management token")).toHaveValue("");
+  }
+  await confirm("Review GARM registration");
+  await expect(panel).toContainText("Reviewed target");
+  await confirm("Confirm stock GARM registration");
+  await expect(panel).toContainText("No pool staged");
+  await confirm("Stage disabled pool");
+  await expect(panel).toContainText(pool);
+  await confirm("Stage group membership "+group);
+  await expect(panel).toContainText("Budget membership staged. Live policy unchanged.");
+  await expect(panel).toContainText("No runners activated.");
+  expect(actions).toEqual(["review","register","stage","attach"]);
+});

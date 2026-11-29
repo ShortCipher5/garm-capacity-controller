@@ -1,0 +1,216 @@
+package adminview
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/garmmanagement"
+)
+
+const stockRepoEnrollmentPath = "/admin/api/v1/repository-enrollment"
+
+type stockRepoEnrollment interface {
+	StockRepositoryEnrollmentEnabled() bool
+	ReviewStockRepository(context.Context, int64) (garmmanagement.StockRepositoryReview, error)
+	ConfirmStockRepository(context.Context, int64, string, bool) (garmmanagement.RepositoryEnrollment, error)
+	StageStockRepositoryPool(context.Context, int64, string, bool) (garmmanagement.StockRepositoryPoolProof, error)
+	RecordStockRepositoryBudget(context.Context, garmmanagement.StockRepositoryPoolProof, int64) error
+}
+
+func (j *journalledGarm) StockRepositoryEnrollmentEnabled() bool {
+	return j.writes && j.manager.StockRepositoryEnrollmentEnabled()
+}
+func (j *journalledGarm) ReviewStockRepository(ctx context.Context, id int64) (garmmanagement.StockRepositoryReview, error) {
+	return j.manager.ReviewStockRepository(ctx, id)
+}
+func (j *journalledGarm) ConfirmStockRepository(ctx context.Context, id int64, rev string, recover bool) (garmmanagement.RepositoryEnrollment, error) {
+	return j.manager.ConfirmStockRepository(ctx, id, rev, recover)
+}
+
+func (j *journalledGarm) StageStockRepositoryPool(ctx context.Context, id int64, rev string, observe bool) (garmmanagement.StockRepositoryPoolProof, error) {
+	return j.manager.StageStockRepositoryPool(ctx, id, rev, observe)
+}
+
+func (j *journalledGarm) RecordStockRepositoryBudget(ctx context.Context, pool garmmanagement.StockRepositoryPoolProof, rev int64) error {
+	return j.manager.RecordStockRepositoryBudget(ctx, pool, rev)
+}
+
+func (h *Handler) repositoryEnrollment() stockRepoEnrollment {
+	s, ok := h.garm.(stockRepoEnrollment)
+	if !ok || !h.management || !h.garmWrites || !s.StockRepositoryEnrollmentEnabled() {
+		return nil
+	}
+	return s
+}
+
+func (h *Handler) serveStockRepositoryEnrollment(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	fail := func(status int, msg string) {
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+	}
+	s := h.repositoryEnrollment()
+	if s == nil {
+		fail(http.StatusNotFound, "stock repository onboarding unavailable")
+		return
+	}
+	if !h.profileWriteAuthenticated(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		fail(http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	media, _, e := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if e != nil || media != "application/json" {
+		fail(http.StatusUnsupportedMediaType, "JSON required")
+		return
+	}
+	payload, e := io.ReadAll(io.LimitReader(r.Body, 2049))
+	if e != nil || len(payload) > 2048 || r.URL.RawQuery != "" || !uniqueJSON(payload) {
+		fail(http.StatusBadRequest, "invalid repository request")
+		return
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(payload, &fields) != nil || fields == nil {
+		fail(http.StatusBadRequest, "invalid repository request")
+		return
+	}
+	for key := range fields {
+		switch key {
+		case "action", "github_id", "revision", "budget_policy_revision":
+		default:
+			fail(http.StatusBadRequest, "invalid repository request")
+			return
+		}
+	}
+	var in struct {
+		Action         string `json:"action"`
+		ID             string `json:"github_id"`
+		Revision       string `json:"revision,omitempty"`
+		PolicyRevision *int64 `json:"budget_policy_revision,omitempty"`
+	}
+	d := json.NewDecoder(strings.NewReader(string(payload)))
+	d.DisallowUnknownFields()
+	if d.Decode(&in) != nil || d.Decode(new(any)) != io.EOF {
+		fail(http.StatusBadRequest, "invalid repository request")
+		return
+	}
+	id, e := strconv.ParseInt(in.ID, 10, 64)
+	if e != nil || id < 1 || strconv.FormatInt(id, 10) != in.ID {
+		fail(http.StatusBadRequest, "invalid immutable repository ID")
+		return
+	}
+	// Several bounded stock and GitHub reads can exceed the generic admin
+	// timeout. Only an authenticated, bounded request gets this deadline.
+	deadline := time.Now().Add(45 * time.Second)
+	_ = http.NewResponseController(w).SetWriteDeadline(deadline)
+	ctx, cancel := context.WithDeadline(r.Context(), deadline)
+	defer cancel()
+	if in.Action == "review" && in.Revision == "" && in.PolicyRevision == nil {
+		plan, e := s.ReviewStockRepository(ctx, id)
+		if e != nil {
+			fail(http.StatusConflict, "repository cannot be reviewed under the current GitHub App grant")
+			return
+		}
+		policyRev := int64(0)
+		if plan.PoolStagingAvailable {
+			p, x := h.store.BrokerPolicy(ctx)
+			if x != nil {
+				fail(http.StatusServiceUnavailable, "budget policy unavailable")
+				return
+			}
+			policyRev = p.Revision
+		}
+		_ = json.NewEncoder(w).Encode(struct {
+			garmmanagement.StockRepositoryReview
+			PolicyRevision int64 `json:"budget_policy_revision"`
+		}{plan, policyRev})
+		return
+	}
+	hash, e := hex.DecodeString(in.Revision)
+	if (!map[string]bool{"register": true, "recover": true, "stage": true, "attach": true}[in.Action]) || ((in.PolicyRevision != nil) != (in.Action == "attach")) || e != nil || len(hash) != 32 || hex.EncodeToString(hash) != in.Revision {
+		fail(http.StatusBadRequest, "review required")
+		return
+	}
+	if in.Action == "stage" || in.Action == "attach" {
+		pool, e := s.StageStockRepositoryPool(ctx, id, in.Revision, in.Action == "attach")
+		if e != nil {
+			fail(http.StatusConflict, "disabled pool stage unavailable or unconfirmed; do not repeat an unknown upstream write")
+			return
+		}
+		if in.Action == "attach" {
+			if e := stageStockRepositoryBudget(ctx, h.store, s, pool, *in.PolicyRevision); e != nil {
+				fail(http.StatusConflict, "budget membership could not be staged; refresh the policy and check that the group is still available")
+				return
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"github_id": in.ID, "repository_id": pool.RepositoryID, "pool_id": pool.PoolID, "group_id": pool.GroupID, "registered": true, "pool_staged": true, "budget_staged": in.Action == "attach", "budget_attached": false, "active": false, "immutable_binding": false})
+		return
+	}
+	v, e := s.ConfirmStockRepository(ctx, id, in.Revision, in.Action == "recover")
+	switch {
+	case errors.Is(e, garmmanagement.ErrBlocked) || errors.Is(e, garmmanagement.ErrOutcomeUnknown) || errors.Is(e, garmmanagement.ErrJournal):
+		fail(http.StatusConflict, "registration unconfirmed; reconcile the journal before another write")
+	case e != nil:
+		fail(http.StatusConflict, "registration refused; refresh repository and credential review")
+	case !v.Confirmed || !v.StockBindingObserved || v.Plan.GitHubRepositoryID != id:
+		fail(http.StatusServiceUnavailable, "registration confirmation unavailable")
+	default:
+		_ = json.NewEncoder(w).Encode(map[string]any{"github_id": in.ID, "repository_id": v.RepositoryID, "registered": true, "pool_staged": false, "budget_staged": false, "budget_attached": false, "active": false, "immutable_binding": false})
+	}
+}
+
+// Confirm the reviewed broker policy WITHOUT mutating it. A disabled pool
+// does not yet have authoritative admission profile/route evidence.
+func stageStockRepositoryBudget(ctx context.Context, store *admission.SQLiteStore, s stockRepoEnrollment, proof garmmanagement.StockRepositoryPoolProof, expected int64) error {
+	p, e := store.BrokerPolicy(ctx)
+	if e != nil {
+		return e
+	}
+	if p.Revision != expected {
+		return admission.ErrBrokerConflict
+	}
+	found := false
+	for _, g := range p.Groups {
+		if g.ID == proof.GroupID {
+			found = true
+		}
+		for _, r := range g.Repositories {
+			if r == proof.RepositoryID {
+				return admission.ErrGroupMembership
+			}
+		}
+		for _, pool := range g.Pools {
+			if pool == proof.PoolID {
+				return admission.ErrGroupMembership
+			}
+		}
+	}
+	if !found {
+		return admission.ErrGroupMembership
+	}
+	for _, r := range p.Repositories {
+		if r.ID == proof.RepositoryID {
+			return admission.ErrGroupMembership
+		}
+		for _, pool := range r.Pools {
+			if pool.ID == proof.PoolID {
+				return admission.ErrGroupMembership
+			}
+		}
+	}
+	// This records intent, not effective policy. A group/policy change after
+	// this observation cannot enable runners; promotion must re-check both.
+	return s.RecordStockRepositoryBudget(ctx, proof, p.Revision)
+}

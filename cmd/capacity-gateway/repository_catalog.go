@@ -37,7 +37,7 @@ func repoCatalogFor(a *adminConfiguration) (*demandrepair.InstallationCatalog, e
 			return "", adminview.ErrConfiguration
 		}
 		v = bytes.TrimSpace(v)
-		if !bytes.HasPrefix(v, []byte("ghs_")) {
+		if !githubInstallationCredentialShape(v) {
 			return "", adminview.ErrConfiguration
 		}
 		return string(v), nil

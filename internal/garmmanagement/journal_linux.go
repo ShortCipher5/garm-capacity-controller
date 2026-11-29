@@ -298,6 +298,12 @@ type AuditEvent struct {
 }
 
 func (j *Journal) begin(ctx context.Context, intent Intent, hash, expected string) (json.RawMessage, error) {
+	return j.beginWithRejectedRetry(ctx, intent, hash, expected, nil)
+}
+
+// retryRejected is deliberately called only for a reviewed stock repo
+// enrollment. It must recognize its exact no-dispatch result.
+func (j *Journal) beginWithRejectedRetry(ctx context.Context, intent Intent, hash, expected string, retryRejected func([]byte) bool) (json.RawMessage, error) {
 	var existing json.RawMessage
 	err := j.transaction(ctx, func(tx *sql.Tx) error {
 		var oldHash, state string
@@ -315,7 +321,25 @@ func (j *Journal) begin(ctx context.Context, intent Intent, hash, expected strin
 				return nil
 			}
 			if state == "rejected" {
-				return ErrRequestConflict
+				if retryRejected == nil || !retryRejected(result) {
+					return ErrRequestConflict
+				}
+				var pending int
+				if tx.QueryRow("SELECT count(*) FROM intents WHERE state IN ('pending','unknown')").Scan(&pending) != nil {
+					return ErrJournal
+				}
+				if pending != 0 {
+					return ErrBlocked
+				}
+				x, e := tx.Exec("UPDATE intents SET state='pending', result_json=NULL,updated_at=? WHERE request_id=? AND request_hash=? AND state='rejected'", timestamp(), intent.RequestID, hash)
+				if e != nil {
+					return ErrJournal
+				}
+				n, e := x.RowsAffected()
+				if e != nil || n != 1 {
+					return ErrJournal
+				}
+				return audit(tx, intent.RequestID, "intent_reopened_before_dispatch", nil)
 			}
 			return ErrBlocked
 		}

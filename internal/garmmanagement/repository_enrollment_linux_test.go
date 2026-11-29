@@ -337,3 +337,17 @@ func TestIndependentOperationLookupForMissingRepositoryACK(t *testing.T) {
 		})
 	}
 }
+
+func TestRepositoryEnrollmentAmbiguousAdapterErrorsKeepWriteHold(t *testing.T) {
+	for _, failure := range []error{garmapi.ErrManagementConflict, garmapi.ErrManagementUnsafe, garmapi.ErrManagementDisabled,
+		errors.Join(garmapi.ErrManagementNotDispatched, garmapi.ErrManagementOutcomeUnknown)} {
+		m, _, fake, p, _ := linkSetup(t)
+		fake.post = func(context.Context, RepositoryLinkPlan) (string, error) { return "", failure }
+		if _, e := m.EnrollReviewedRepository(context.Background(), p); !errors.Is(e, ErrOutcomeUnknown) {
+			t.Fatal("ambiguous error was settled", failure, e)
+		}
+		if st, e := m.Status(context.Background()); e != nil || !st.WriteBlocked {
+			t.Fatal(st, e)
+		}
+	}
+}

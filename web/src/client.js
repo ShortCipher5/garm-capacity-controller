@@ -41,6 +41,7 @@ export function validateOverview(value) {
     !object(value) ||
     value.mode !== "experimental-ledger" ||
     !bool(value.management_enabled) ||
+    (Object.hasOwn(value, "repository_enrollment_available") && !bool(value.repository_enrollment_available)) ||
     (Object.hasOwn(value, "repository_catalog_available") && !bool(value.repository_catalog_available)) ||
     (Object.hasOwn(value, "ci_health_available") && !bool(value.ci_health_available)) ||
     (Object.hasOwn(value, "ci_health_sizing_available") && !bool(value.ci_health_sizing_available)) ||

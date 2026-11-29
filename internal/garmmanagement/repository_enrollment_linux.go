@@ -1,5 +1,5 @@
 // Repository enrollment shares the management journal and its single unresolved
-// write slot with pool staging. No stock writer implements this capability.
+// write slot with pool staging. Stock lost acknowledgements stay blocked.
 package garmmanagement
 
 import (
@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -27,6 +28,9 @@ type RepositoryLinkPlan struct {
 	GitHubRepositoryID int64  `json:"github_repository_id"`
 	RecipeRevision     string `json:"recipe_revision"`
 	BudgetRevision     string `json:"budget_revision"`
+	StockOwnerID       int64  `json:"stock_owner_id,omitempty"`
+	StockOwner         string `json:"stock_owner,omitempty"`
+	StockName          string `json:"stock_name,omitempty"`
 }
 
 type repositoryLinkIntent struct {
@@ -37,12 +41,13 @@ type repositoryLinkIntent struct {
 // RepositoryEnrollment is historical receipt evidence, not a budget attachment,
 // active pool, or permission to create runners.
 type RepositoryEnrollment struct {
-	RequestID          string             `json:"request_id"`
-	ManagementIdentity string             `json:"management_identity"`
-	JournalLineage     string             `json:"journal_lineage"`
-	Plan               RepositoryLinkPlan `json:"plan"`
-	RepositoryID       string             `json:"garm_repository_id"`
-	Confirmed          bool               `json:"confirmed"`
+	RequestID            string             `json:"request_id"`
+	ManagementIdentity   string             `json:"management_identity"`
+	JournalLineage       string             `json:"journal_lineage"`
+	Plan                 RepositoryLinkPlan `json:"plan"`
+	RepositoryID         string             `json:"garm_repository_id"`
+	Confirmed            bool               `json:"confirmed"`
+	StockBindingObserved bool               `json:"stock_binding_observed,omitempty"`
 }
 
 // Implementations must enforce exclusive enrollment and verify the live forge
@@ -54,7 +59,15 @@ type repositoryEnrollmentRemote interface {
 	RepositoryEnrollmentEnabled() bool
 	ReviewRepositoryLink(context.Context, RepositoryLinkPlan) error
 	PostReviewedRepository(context.Context, string, RepositoryLinkPlan) (string, error)
+}
+type repositorySettlementReader interface {
 	ReadSettledRepository(context.Context, string, string, RepositoryLinkPlan) (RepositoryEnrollmentProof, error)
+}
+
+// Stock cannot implement the stronger immutable upstream operation proof.
+// Only a validated positive POST ACK captured by this journal is eligible.
+type stockAcknowledgedRepositoryVerifier interface {
+	verifyAcknowledgedStockRepository(context.Context, RepositoryEnrollment) error
 }
 
 // Optional, read-only recovery capability. The lookup must retrieve the durable
@@ -82,11 +95,22 @@ type RepositoryEnrollmentProof struct {
 }
 
 func verifiedRepositoryLink(ctx context.Context, remote repositoryEnrollmentRemote, r RepositoryEnrollment) bool {
-	proof, err := remote.ReadSettledRepository(ctx, r.RequestID, r.RepositoryID, r.Plan)
+	if stock, ok := remote.(stockAcknowledgedRepositoryVerifier); ok {
+		return r.Plan.StockOwnerID > 0 && stock.verifyAcknowledgedStockRepository(ctx, r) == nil
+	}
+	reader, ok := remote.(repositorySettlementReader)
+	if !ok || r.Plan.StockOwnerID > 0 {
+		return false
+	}
+	proof, err := reader.ReadSettledRepository(ctx, r.RequestID, r.RepositoryID, r.Plan)
 	return err == nil && proof == (RepositoryEnrollmentProof{r.RequestID, r.ManagementIdentity, r.RepositoryID, r.Plan, true})
 }
 
 func (p RepositoryLinkPlan) valid() bool {
+	stock := p.StockOwnerID != 0 || p.StockOwner != "" || p.StockName != ""
+	if stock && (p.StockOwnerID < 1 || !(garmapi.StockRepositoryIdentity{Owner: p.StockOwner, Name: p.StockName}).Valid()) {
+		return false
+	}
 	return validJournalLineage(p.ForgeIdentity) && p.GitHubRepositoryID > 0 && validJournalLineage(p.RecipeRevision) && validJournalLineage(p.BudgetRevision)
 }
 
@@ -117,6 +141,7 @@ func decodeEnrollment(raw []byte, want RepositoryEnrollment, confirmed bool) (Re
 	}
 	want.RepositoryID = v.RepositoryID
 	want.Confirmed = confirmed
+	want.StockBindingObserved = confirmed && want.Plan.StockOwnerID > 0
 	if v != want {
 		return RepositoryEnrollment{}, ErrJournal
 	}
@@ -142,7 +167,12 @@ func (m *Manager) EnrollReviewedRepository(ctx context.Context, p RepositoryLink
 	}
 	key := result.RequestID
 	if raw, found, e := m.journal.replay(ctx, key, hash); e != nil {
-		return RepositoryEnrollment{}, e
+		// A new explicit submit of the same stock review may reopen a
+		// conclusively rejected attempt. The write transaction below verifies
+		// the original request hash and the exact no-dispatch receipt.
+		if p.StockOwnerID == 0 || !errors.Is(e, ErrRequestConflict) {
+			return RepositoryEnrollment{}, e
+		}
 	} else if found {
 		return decodeEnrollment(raw, result, true)
 	}
@@ -150,13 +180,29 @@ func (m *Manager) EnrollReviewedRepository(ctx context.Context, p RepositoryLink
 		return RepositoryEnrollment{}, garmapi.ErrManagementConflict
 	}
 	intent := Intent{RequestID: key, Kind: "repository", Target: key, Reason: repoEnrollmentReason, Before: encoded(struct{}{}), Desired: encoded(desired)}
-	if raw, e := m.journal.begin(ctx, intent, hash, p.RecipeRevision); e != nil {
+	var retry func([]byte) bool
+	if p.StockOwnerID > 0 {
+		retry = func(raw []byte) bool { return bytes.Equal(raw, encoded(result)) }
+	}
+	if raw, e := m.journal.beginWithRejectedRetry(ctx, intent, hash, p.RecipeRevision, retry); e != nil {
 		return RepositoryEnrollment{}, e
 	} else if raw != nil {
 		return decodeEnrollment(raw, result, true)
 	}
 	id, postErr := remote.PostReviewedRepository(ctx, key, p)
-	valid := validUUID(id) && id != "00000000-0000-0000-0000-000000000000"
+	// Only typed errors from the no-dispatch path can release the single
+	// unresolved write slot. A returned ID contradicts those errors, so such
+	// results stay unknown. A crash before recording what happened still holds.
+	if id == "" && errors.Is(postErr, garmapi.ErrManagementNotDispatched) && !errors.Is(postErr, garmapi.ErrManagementOutcomeUnknown) {
+		persist, done := context.WithTimeout(context.Background(), 5*time.Second)
+		defer done()
+		if e := m.journal.finish(persist, key, "rejected", encoded(result)); e != nil {
+			return RepositoryEnrollment{}, ErrOutcomeUnknown
+		}
+		return RepositoryEnrollment{}, postErr
+	}
+
+	valid := (p.StockOwnerID == 0 || postErr == nil) && validUUID(id) && id != "00000000-0000-0000-0000-000000000000"
 	if valid {
 		result.RepositoryID = id
 		persist, done := context.WithTimeout(context.Background(), 5*time.Second)
@@ -183,6 +229,7 @@ func (m *Manager) EnrollReviewedRepository(ctx context.Context, p RepositoryLink
 		return RepositoryEnrollment{}, ErrOutcomeUnknown
 	}
 	result.Confirmed = true
+	result.StockBindingObserved = p.StockOwnerID > 0
 	persist, done := context.WithTimeout(context.Background(), 5*time.Second)
 	defer done()
 	if e := m.journal.finish(persist, key, "confirmed", encoded(result)); e != nil {
@@ -236,7 +283,7 @@ func (m *Manager) RecoverReviewedRepository(ctx context.Context, p RepositoryLin
 		finder, ok := m.remote.(repositorySettlementFinder)
 		missingBeforeACK := resultIsNull && state == "pending"
 		explicitLostACK := !resultIsNull && bytes.Equal(raw, encoded(want))
-		if !ok || (!missingBeforeACK && !explicitLostACK) {
+		if want.Plan.StockOwnerID > 0 || !ok || (!missingBeforeACK && !explicitLostACK) {
 			return RepositoryEnrollment{}, ErrBlocked
 		}
 		rec, err := finder.LookupSettledRepository(ctx, want.JournalLineage, want.RequestID)
@@ -253,6 +300,7 @@ func (m *Manager) RecoverReviewedRepository(ctx context.Context, p RepositoryLin
 		return RepositoryEnrollment{}, ErrOutcomeUnknown
 	}
 	got.Confirmed = true
+	got.StockBindingObserved = want.Plan.StockOwnerID > 0
 	// A second Manager can be recovering or capturing the ACK concurrently.
 	// Commit only against the exact state and receipt read before upstream I/O.
 	e = m.journal.transaction(ctx, func(tx *sql.Tx) error {

@@ -1,13 +1,13 @@
 # Link a new GitHub repository from the controller
 
-Status: partially implemented. The browser can discover and review new repositories, but cannot dispatch a registration or pool operation.
+Status: opt-in new repository registration, disabled pool staging and non-active group membership staging are implemented for the qualified direct stock v0.2.2 path. Default discovery remains read-only. Brownfield pool adoption, lost-ACK UUID reconstruction, webhook provisioning and live activation are not provided.
 
 ## Implemented boundaries
 
 - A read-only GitHub App [installation catalog](https://docs.github.com/en/rest/apps/installations#list-repositories-accessible-to-the-app-installation) reads fixed-origin bounded pages using one token snapshot and returns immutable IDs and current names only for approved repositories or owners. A missing entry is not evidence of deletion or sufficient write permission.
 - The new `garmmanagement.Manager.EnrollReviewedRepository` coordinator records reviewed forge ID, immutable GitHub repository ID, credential/webhook recipe revision and pool/budget revision in the existing single-writer journal before dispatch. It records the acknowledged GARM UUID before exact readback. Replaying a confirmed plan does not contact the upstream; an ambiguous or pending write never repeats the POST.
 - `RecoverReviewedRepository` normally requires the journaled UUID and authoritative readback. If the ACK and UUID were lost, only an independently qualified operation lookup may recover the UUID. The read-only lookup must bind the exact journal lineage, operation key, management identity, immutable repository ID, forge, reviewed recipe and budget revisions; an independent exact-UUID read must also confirm the same settled outcome. Recovery uses a compare-and-set on the local receipt so it cannot overwrite new evidence. Without this capability the write stays blocked. The controller never searches by slug or repeats a POST.
-- No stock client implements the privileged registration capability in this PR. Finish a qualified stock enrollment adapter (immutable repository verification, webhook/credential handling and operation settlement), protected UI/API write confirmation, existing-pool selection or disabled-pool stage, and shared-budget attachment. Never expose proxy URLs, arbitrary upstream requests or raw credentials to the browser.
+- The separate opt-in stock adapter implements an acknowledged new registration, optional disabled stage and staged group membership, as described below. It uses weaker stock observations rather than an upstream operation-key proof and never exposes an arbitrary upstream request or raw credential.
 
 ## Scope
 
@@ -48,3 +48,33 @@ After selecting a repository, use **Verify current repository access**. This tak
 ## Stock v0.2.2 write boundary
 
 Stock [creation parameters](https://github.com/cloudbase/garm/blob/fdb779af3b7e467cb71c6a77be2187e41bdfcef8/params/requests.go#L45-L54) take a mutable owner/name, credential name and webhook secret. The [stored response](https://github.com/cloudbase/garm/blob/fdb779af3b7e467cb71c6a77be2187e41bdfcef8/params/params.go#L866-L890) exposes a GARM UUID, not an immutable GitHub repository ID or client operation key. The [creation sequence](https://github.com/cloudbase/garm/blob/fdb779af3b7e467cb71c6a77be2187e41bdfcef8/runner/repositories.go#L32-L99) persists the row before starting the pool manager; an error can trigger compensating deletion. A matching slug in a list cannot prove which operation finished or that it will remain committed after a timeout. GARM's optional webhook-management routes are separate operations. An unrestricted create followed by a GET is not a qualified registrar. This is a runtime capability gap, not a missing assertion that can be solved by passing more fixture tests.
+
+## Opt-in stock v0.2.2 new-repository path
+
+For a qualified, directly administered **stock v0.2.2** deployment, configure `admin.garm_management.stock_repository_onboarding` alongside discovery, the existing exclusive-settings-writer and qualified-admission-routing requirements, and both management feature gates. This is not an option on the managed-supervisor or discovery-only path.
+
+```json
+{
+  "stock_release": "v0.2.2",
+  "recipe": {
+    "controller_id": "11111111-2222-4333-8444-555555555555",
+    "credential_id": 3,
+    "credential_name": "example-approved-app",
+    "endpoint_name": "github.com"
+  },
+  "recipe_revision": "<64 lowercase hex characters for the approved app and webhook recipe>",
+  "budget_revision": "<64 lowercase hex characters for the approved budget recipe>",
+  "webhook_secret_file": "/run/secrets/stock-repo-webhook",
+  "webhook_preprovisioned": true,
+  "disabled_pool": {
+    "group_id": "22222222-2222-4222-8222-222222222222",
+    "spec": {"provider_name":"capacity","max_runners":2,"image":"linux","flavor":"small","os_arch":"amd64","tags":["linux"],"template_id":43}
+  }
+}
+```
+
+The named GARM GitHub App credential and the independently scoped discovery installation must have been qualified for the same installation. The approved webhook must be in place and use the exact configured private secret: the literal prefix `garm-repo-hook-v1:` followed by 64 lowercase hex characters of fresh random material. The full string is the webhook secret. This directory/file must not be shared with other credential roles; copied values are also rejected against the live and mounted credential roles. This endpoint does not add, edit, delete or probe a webhook. The release, controller UUID and visible GitHub App credential metadata are checked at the fixed GARM origin; the stock endpoint does not expose the app's private installation payload. Review is required with the separate management token; no browser-supplied endpoint, secret, pool specification or group binding is accepted. Discovery-only deployments are unchanged.
+
+A positive, shape-validated stock HTTP response identifies its own exact GARM repository UUID. The controller stores that ACK before further I/O, reads the same UUID and checked credential back, and brackets the operation with independent GitHub repository and owner ID checks. Stock does **not** atomically store or compare the immutable GitHub ID. Exclude out-of-band GARM writers and GitHub slug reassignment during enrollment. Independent identity observations plus a positive ACK are explicitly reported as such, never as immutable upstream binding. A lost or malformed ACK holds the write journal: no slug lookup is accepted as recovery and the POST is not repeated. The same review can be explicitly re-submitted after a conclusively rejected pre-dispatch attempt; that outcome does not hold unrelated writes. The **Reconcile recorded registration** action reads the previously captured UUID only. A completely lost ACK requires separate operator reconciliation; this implementation deliberately does not clear the hold automatically.
+
+After a confirmed registration, an optional operator-only recipe can stage one **disabled** stock pool with zero idle, no shell and no enable action. The scoped operation reuses the existing disabled pool journal. Its target comes only from the exact durable repository receipt, and does not widen general GARM settings access. A separate action records the proposed group membership in the management journal after verifying the selected group against the reviewed broker policy revision. The **live broker policy is never edited by this action**, so an unqualified pool cannot affect existing admission or be assigned capacity. Promotion must independently verify the current group, exact route/profile and observations before a separately reviewed live policy change. This action does not install an admission route or enable runners. Existing GARM repositories/pools (brownfield adoption) remain separate: #128/#134 records prove stock pool ownership by GARM UUID, not that an observed mutable slug still identifies exactly the reviewed GitHub repository. This flow refuses duplicates rather than adopting one by slug. Use the existing operator-owned route and policy workflow for an already-qualified pool.

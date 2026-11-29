@@ -193,6 +193,9 @@ func checkStaticConfig(c configuration, provision bool) error {
 		return nil
 	}
 	a := c.Admin
+	if stockRepositoryConfiguration(a) != nil {
+		return fail()
+	}
 	if a.OverheadRefresh != nil {
 		if !a.EnableExperimentalManagement || a.OverheadRefresh.JournalDirectory == "" {
 			return fail()
@@ -403,7 +406,7 @@ func checkStaticConfig(c configuration, provision bool) error {
 		if e != nil {
 			return fail()
 		}
-		mc, e := garmapi.NewManagement(garmapi.ManagementConfig{Endpoint: m.Endpoint, Token: string(up), Trust: trust, Providers: m.Providers, PoolIDs: m.PoolIDs, RepositoryIDs: m.RepositoryIDs, AllowWrites: a.EnableExperimentalGarmManagement})
+		mc, e := garmapi.NewManagement(garmapi.ManagementConfig{Endpoint: m.Endpoint, Token: string(up), Trust: trust, Providers: m.Providers, PoolIDs: m.PoolIDs, RepositoryIDs: m.RepositoryIDs, AllowWrites: a.EnableExperimentalGarmManagement, AllowStockRepositoryEnrollment: m.StockRepository != nil})
 		if e != nil {
 			return fail()
 		}

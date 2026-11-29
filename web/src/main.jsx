@@ -152,7 +152,7 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readOnboa
         {showCIHealth && <CIHealthPanel enabled={ciHealthAvailable} read={readCIHealth} />}
         {showCISizing && <CISizingPanel enabled={ciHealthSizingAvailable} read={readCISizing} />}
         <Lifecycle data={data} readRetirementStatus={readRetirementStatus} />
-        {data.repository_catalog_available === true && typeof readRepositoryCandidates === "function" && <RepositoryCandidates read={readRepositoryCandidates} />}
+        {data.repository_catalog_available === true && typeof readRepositoryCandidates === "function" && <RepositoryCandidates read={readRepositoryCandidates} registrationAvailable={data.repository_enrollment_available === true} />}
         {data.garm_management_available && <GarmManagement read={readGarm} {...entityReaders} />}
         {data.onboarding_preflight_available && <OnboardingPreflight read={readOnboarding} />}
         <div className="metrics">
