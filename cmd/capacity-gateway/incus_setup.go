@@ -1,0 +1,156 @@
+package main
+
+import (
+	"context"
+	"strings"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/hostbootstrap"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/incussetup"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
+	"golang.org/x/crypto/ssh"
+)
+
+type incusSetupConfiguration struct {
+	TokenFile   string                     `json:"token_file"`
+	Credentials map[string]string          `json:"admin_credential_files"`
+	Targets     map[string]incusSetupEntry `json:"targets"`
+}
+
+type incusSetupBootstrap struct {
+	Project               string `json:"project"`
+	Listen                string `json:"private_listen_address"`
+	ClientCertificateFile string `json:"client_certificate_file"`
+}
+
+type incusSetupEntry struct {
+	Bootstrap *incusSetupBootstrap `json:"connector_bootstrap,omitempty"`
+	Target    incussetup.Target    `json:"target"`
+	Profile   string               `json:"onboarding_profile,omitempty"`
+	Alias     string               `json:"admin_credential_alias"`
+}
+
+func loadIncusSetup(a *adminConfiguration) (map[string]adminview.IncusSetupTarget, string, error) {
+	return loadIncusSetupWithStore(a, nil)
+}
+func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore) (map[string]adminview.IncusSetupTarget, string, error) {
+	c := a.IncusSetup
+	if c == nil || len(c.Targets) < 1 || len(c.Targets) > 8 {
+		return nil, "", adminview.ErrConfiguration
+	}
+	token, resolve, forbidden, e := nativePreparationAccess(a, &nativePreparationConfiguration{TokenFile: c.TokenFile, Credentials: c.Credentials})
+	if e != nil || !validNativeRegistrationToken(token) {
+		return nil, "", adminview.ErrConfiguration
+	}
+	var roleFiles []string
+	if a.Rotation != nil {
+		roleFiles = append(roleFiles, a.Rotation.TokenFile)
+	}
+	if a.NativePreparation != nil {
+		roleFiles = append(roleFiles, a.NativePreparation.TokenFile)
+	}
+	if a.NativePlanning != nil {
+		roleFiles = append(roleFiles, a.NativePlanning.TokenFile)
+	}
+	if a.NativeAssets != nil {
+		roleFiles = append(roleFiles, a.NativeAssets.TokenFile)
+	}
+	if a.NativeRegistration != nil {
+		roleFiles = append(roleFiles, a.NativeRegistration.PlanningTokenFile, a.NativeRegistration.PreparationTokenFile)
+	}
+	for _, p := range roleFiles {
+		if p == "" {
+			continue
+		}
+		raw, e := securefiles.Read(p, 256)
+		if e != nil || strings.TrimSpace(string(raw)) == token {
+			return nil, "", adminview.ErrConfiguration
+		}
+	}
+	out := map[string]adminview.IncusSetupTarget{}
+	seen := map[string]bool{}
+	for id, entry := range c.Targets {
+		t := entry.Target
+		if b := entry.Bootstrap; b != nil {
+			raw, err := securefiles.Read(b.ClientCertificateFile, 16384)
+			if err != nil {
+				return nil, "", err
+			}
+			t.Bootstrap, err = incussetup.NewConnectorBootstrap(b.Project, b.Listen, raw)
+			if err != nil {
+				return nil, "", err
+			}
+			if entry.Profile != "" {
+				if a.IncusOnboarding == nil {
+					return nil, "", adminview.ErrConfiguration
+				}
+				p, ok := a.IncusOnboarding.Profiles[entry.Profile]
+				if !ok || p.Project != b.Project || p.Endpoint != "https://"+b.Listen || p.TLS.Certificate != b.ClientCertificateFile {
+					return nil, "", adminview.ErrConfiguration
+				}
+			}
+		}
+		if !admission.ValidOnboardingProfileID(id) || !admission.ValidOnboardingProfileID(entry.Alias) || !t.Valid() {
+			return nil, "", adminview.ErrConfiguration
+		}
+		host, err := hostbootstrap.PublicKey(t.HostKey)
+		if err != nil {
+			return nil, "", adminview.ErrConfiguration
+		}
+		hostFP := ssh.FingerprintSHA256(host)
+		k, e := resolve(context.Background(), entry.Alias)
+		if e != nil || k == nil || forbidden[t.AdminFingerprint] || ssh.FingerprintSHA256(k.PublicKey()) != t.AdminFingerprint || seen[hostFP] {
+			return nil, "", adminview.ErrConfiguration
+		}
+		seen[hostFP] = true
+		var enroll func(context.Context, string, incussetup.Report) error
+		var verify func(context.Context, string, string) bool
+		if entry.Profile != "" {
+			if a.IncusOnboarding == nil {
+				return nil, "", adminview.ErrConfiguration
+			}
+			profile, ok := a.IncusOnboarding.Profiles[entry.Profile]
+			if !ok || (profile.ServerKeySHA256 == "" && profile.TrustFromSetup == "") || profile.Project == "" {
+				return nil, "", adminview.ErrConfiguration
+			}
+			if profile.TrustFromSetup != "" {
+				if profile.TrustFromSetup != id {
+					return nil, "", adminview.ErrConfiguration
+				}
+				src, e := setupProfileAnchor(a, entry.Profile, profile, store)
+				if e != nil {
+					return nil, "", e
+				}
+				enroll = src.enroll
+				verify = func(ctx context.Context, cert, version string) bool {
+					ident, e := src.PhysicalIdentity(ctx)
+					return e == nil && ident.Valid() && ident.CertificateFingerprint() == cert && ident.ServerVersion() == version
+				}
+			} else {
+				checked, e := onboardingProfileClient(profile)
+				if e != nil {
+					return nil, "", e
+				}
+				checked.Close()
+				verify = func(ctx context.Context, cert, version string) bool {
+					client, e := onboardingProfileClient(profile)
+					if e != nil {
+						return false
+					}
+					defer client.Close()
+					ident, e := client.PhysicalIdentity(ctx)
+					return e == nil && ident.Valid() && cert != "" && ident.CertificateFingerprint() == cert && ident.ServerVersion() == version
+				}
+			}
+		}
+		out[id] = adminview.IncusSetupTarget{Target: t, Profile: entry.Profile, VerifyRoute: verify, EnrollFresh: enroll, Execute: func(ctx context.Context, prev *incussetup.Report) (incussetup.Report, error) {
+			k, err := resolve(ctx, entry.Alias)
+			if err != nil {
+				return incussetup.Report{}, err
+			}
+			return t.Run(ctx, k, prev)
+		}}
+	}
+	return out, token, nil
+}

@@ -16,11 +16,18 @@ import (
 // before any network I/O. The server must independently enforce the client's
 // read-only authorization; this client does not infer permissions from TLS.
 func NewObserver(endpoint, project, serverKeyPin string, credentials *tls.Config) (*Client, error) {
+	return NewObserverWithServerName(endpoint, project, serverKeyPin, "", credentials)
+}
+
+// NewObserverWithServerName verifies a separately enrolled DNS SAN while dialing
+// a literal IP. This opt-in never resolves the name as a network destination;
+// the same project-scoped GET allowlist, chain validation and SPKI pin apply.
+func NewObserverWithServerName(endpoint, project, serverKeyPin, serverName string, credentials *tls.Config) (*Client, error) {
 	trust, err := pinnedObserverTLS(serverKeyPin, credentials)
 	if err != nil {
 		return nil, err
 	}
-	client, err := New(endpoint, project, trust)
+	client, err := newClient(endpoint, project, trust, serverName)
 	if err != nil {
 		return nil, err
 	}
