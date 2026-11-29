@@ -67,7 +67,7 @@ func TestInstallationCatalogPinsTokenBoundsPagesAndFiltersPrivateData(t *testing
 }
 
 func TestOwnerInstallationCatalogFollowsRepositoryRenameButNotTransfer(t *testing.T) {
-	login, name, ownerID := "demo", "first", int64(99)
+	login, name, ownerID := "demo", ".github", int64(99)
 	calls := 0
 	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
@@ -97,8 +97,22 @@ func TestOwnerInstallationCatalogFollowsRepositoryRenameButNotTransfer(t *testin
 	}
 }
 
+func TestCatalogRepositoryNamesAreSinglePathSegments(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{".github", true}, {".github-private", true}, {"_build", true}, {"-ci", true},
+		{"", false}, {".", false}, {"..", false}, {"x/y", false}, {"%2e", false}, {"a?b", false},
+	} {
+		if got := validCatalogRepositoryName(tc.name); got != tc.want {
+			t.Errorf("validCatalogRepositoryName(%q) = %t; want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestReviewInstallationRepositoryUsesOneCredentialAndRechecksIdentity(t *testing.T) {
-	for _, fault := range []string{"", "archived", "disabled", "transferred during review", "reused slug", "renamed during review", "metadata omitted", "grant withdrawn", "unauthorized owner", "metadata unavailable"} {
+	for _, fault := range []string{"", "archived", "disabled", "transferred during review", "reused slug", "renamed during review", "metadata omitted", "grant withdrawn", "unauthorized owner", "metadata unavailable", "dot repository"} {
 		t.Run(fault, func(t *testing.T) {
 			var loads, lists, details int
 			const repoID int64 = 9007199254740993
@@ -111,6 +125,9 @@ func TestReviewInstallationRepositoryUsesOneCredentialAndRechecksIdentity(t *tes
 				if fault == "unauthorized owner" {
 					row["owner"] = map[string]any{"login": "demo", "id": 43}
 				}
+				if fault == "dot repository" {
+					row["name"], row["full_name"] = ".github", "demo/.github"
+				}
 				switch r.URL.Path {
 				case "/installation/repositories":
 					lists++
@@ -119,7 +136,10 @@ func TestReviewInstallationRepositoryUsesOneCredentialAndRechecksIdentity(t *tes
 						rows = []any{}
 					}
 					json.NewEncoder(w).Encode(map[string]any{"total_count": len(rows), "repositories": rows})
-				case "/repos/demo/renamed":
+				case "/repos/demo/renamed", "/repos/demo/.github":
+					if (r.URL.Path == "/repos/demo/.github") != (fault == "dot repository") {
+						t.Error("incorrect repository metadata route")
+					}
 					details++
 					row["archived"] = fault == "archived"
 					row["disabled"] = fault == "disabled"
@@ -151,7 +171,7 @@ func TestReviewInstallationRepositoryUsesOneCredentialAndRechecksIdentity(t *tes
 			}
 			defer c.Close()
 			got, e := c.Review(context.Background(), repoID)
-			success := fault == "" || fault == "archived" || fault == "disabled"
+			success := fault == "" || fault == "archived" || fault == "disabled" || fault == "dot repository"
 			if (e == nil) != success || loads != 1 || lists != 1 {
 				t.Fatalf("review=%+v err=%v loads=%d lists=%d", got, e, loads, lists)
 			}

@@ -58,6 +58,13 @@ func (c *InstallationCatalog) Close() {
 	}
 }
 
+// A repository name is a single URL path segment, not an account login.
+func validCatalogRepositoryName(s string) bool {
+	return len(s) > 0 && len(s) <= 100 && s != "." && s != ".." && !strings.ContainsFunc(s, func(r rune) bool {
+		return !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-')
+	})
+}
+
 type installationPage struct {
 	Total        *int                      `json:"total_count"`
 	Repositories *[]repositoryIdentityWire `json:"repositories"`
@@ -120,7 +127,7 @@ func (c *InstallationCatalog) listWith(ctx context.Context, client *GitHubClient
 		}
 		for _, r := range rows {
 			full := strings.ToLower(r.Owner.Login + "/" + r.Name)
-			if r.ID <= 0 || seen[r.ID] || names[full] || !segment.MatchString(r.Owner.Login) || !segment.MatchString(r.Name) || !strings.EqualFold(r.FullName, r.Owner.Login+"/"+r.Name) {
+			if r.ID <= 0 || seen[r.ID] || names[full] || !segment.MatchString(r.Owner.Login) || !validCatalogRepositoryName(r.Name) || !strings.EqualFold(r.FullName, r.Owner.Login+"/"+r.Name) {
 				return nil, ErrObservation
 			}
 			seen[r.ID] = true
