@@ -18,6 +18,45 @@ import (
 
 const stockRepoEnrollmentPath = "/admin/api/v1/repository-enrollment"
 
+// While the upstream authority holds the route stable, re-observe the disabled
+// pool under the management lock. Keep the journal lock through ledger commit.
+type confirmedRepositoryFence struct {
+	admission.RepositoryPoolFence
+	reader stockBudgetReader
+}
+
+func (f confirmedRepositoryFence) WithQualifiedPool(ctx context.Context, t admission.RepositoryPoolTarget, use func(admission.RepositoryPoolHandoff) error) error {
+	return f.RepositoryPoolFence.WithQualifiedPool(ctx, t, func(q admission.RepositoryPoolHandoff) error {
+		if q.Target != t {
+			return admission.ErrRepositoryFence
+		}
+		return f.reader.WithReviewedStockBudget(ctx, t.GitHubID, t.Recipe, func(fresh admission.RepositoryPoolTarget) error {
+			if fresh != t {
+				return admission.ErrRepositoryFence
+			}
+			return use(q)
+		})
+	})
+}
+
+type stockBudgetReader interface {
+	WithReviewedStockBudget(context.Context, int64, string, func(admission.RepositoryPoolTarget) error) error
+}
+
+func (j *journalledGarm) WithReviewedStockBudget(ctx context.Context, id int64, rev string, fn func(admission.RepositoryPoolTarget) error) error {
+	return j.manager.WithReviewedStockBudget(ctx, id, rev, fn)
+}
+
+// SetRepositoryPoolFence accepts only a startup adapter, never configuration
+// flags or browser evidence. There is no installed adapter in this release.
+func (h *Handler) SetRepositoryPoolFence(f admission.RepositoryPoolFence) error {
+	if f == nil || h.repositoryFence != nil {
+		return ErrConfiguration
+	}
+	h.repositoryFence = f
+	return nil
+}
+
 type stockRepoEnrollment interface {
 	StockRepositoryEnrollmentEnabled() bool
 	ReviewStockRepository(context.Context, int64) (garmmanagement.StockRepositoryReview, error)
@@ -88,13 +127,14 @@ func (h *Handler) serveStockRepositoryEnrollment(w http.ResponseWriter, r *http.
 	}
 	for key := range fields {
 		switch key {
-		case "action", "github_id", "revision", "budget_policy_revision":
+		case "action", "github_id", "revision", "budget_policy_revision", "promotion_revision":
 		default:
 			fail(http.StatusBadRequest, "invalid repository request")
 			return
 		}
 	}
 	var in struct {
+		Promotion      string `json:"promotion_revision,omitempty"`
 		Action         string `json:"action"`
 		ID             string `json:"github_id"`
 		Revision       string `json:"revision,omitempty"`
@@ -117,6 +157,70 @@ func (h *Handler) serveStockRepositoryEnrollment(w http.ResponseWriter, r *http.
 	_ = http.NewResponseController(w).SetWriteDeadline(deadline)
 	ctx, cancel := context.WithDeadline(r.Context(), deadline)
 	defer cancel()
+	_, hasPromotion := fields["promotion_revision"]
+	if hasPromotion != (in.Action == "promote") {
+		fail(400, "unexpected promotion revision")
+		return
+	}
+	if in.Action == "inspect_stage" || in.Action == "review_promotion" || in.Action == "promote" {
+		hash, e := hex.DecodeString(in.Revision)
+		ticket, te := hex.DecodeString(in.Promotion)
+		if e != nil || len(hash) != 32 || hex.EncodeToString(hash) != in.Revision || in.PolicyRevision != nil || (in.Action == "promote" && (te != nil || len(ticket) != 32 || hex.EncodeToString(ticket) != in.Promotion)) {
+			fail(400, "fresh enrollment and promotion review required")
+			return
+		}
+		b, ok := s.(stockBudgetReader)
+		if !ok || (in.Action != "inspect_stage" && h.repositoryFence == nil) {
+			fail(409, "shared admission is not qualified; the pool remains disabled")
+			return
+		}
+		var plan admission.RepositoryPoolPromotion
+		var target admission.RepositoryPoolTarget
+		err := b.WithReviewedStockBudget(ctx, id, in.Revision, func(t admission.RepositoryPoolTarget) error {
+			if t.GitHubID != id || t.Recipe != in.Revision {
+				return admission.ErrRepositoryFence
+			}
+			target = t
+			return nil
+		})
+		if err == nil && target.GitHubID == id && in.Action == "inspect_stage" {
+			policy, e := h.store.BrokerPolicy(ctx)
+			if e != nil {
+				fail(503, "broker policy unavailable")
+				return
+			}
+			poolUnderRepo, repoUnderGroup := false, false
+			for _, r := range policy.Repositories {
+				if r.ID == target.Repository {
+					for _, p := range r.Pools {
+						if p.ID == target.Pool {
+							poolUnderRepo = true
+						}
+					}
+				}
+			}
+			for _, g := range policy.Groups {
+				if g.ID == target.Group {
+					for _, r := range g.Repositories {
+						if r == target.Repository {
+							repoUnderGroup = true
+						}
+					}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"github_id": in.ID, "pool_id": target.Pool, "repository_id": target.Repository, "group_id": target.Group, "staged_policy_revision": target.StagedRevision, "budget_policy_revision": policy.Revision, "policy_member": poolUnderRepo && repoUnderGroup, "promotion_adapter_available": h.repositoryFence != nil, "active": false})
+			return
+		}
+		if err == nil && target.GitHubID == id {
+			plan, err = h.store.RepositoryMembership(ctx, target, confirmedRepositoryFence{h.repositoryFence, b}, in.Promotion, in.Action == "promote")
+		}
+		if err != nil || plan.Revision == "" {
+			fail(409, "membership was not confirmed; refresh the staged pool, current policy and qualified handoff")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"github_id": in.ID, "pool_id": target.Pool, "repository_id": target.Repository, "group_id": target.Group, "promotion_revision": plan.Revision, "budget_policy_revision": plan.PolicyRevision, "max_runners": plan.MaxRunners, "budget_attached": in.Action == "promote", "active": false})
+		return
+	}
 	if in.Action == "review" && in.Revision == "" && in.PolicyRevision == nil {
 		plan, e := s.ReviewStockRepository(ctx, id)
 		if e != nil {

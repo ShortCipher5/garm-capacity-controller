@@ -85,46 +85,50 @@ func (s *SQLiteStore) ReplaceBrokerPolicy(ctx context.Context, p BrokerPolicy) e
 	if p.Revision >= 9007199254740990 {
 		return ErrDenied
 	}
+	return s.transaction(ctx, func(tx *sql.Tx) error { return s.replaceBrokerPolicyTx(tx, p) })
+}
+
+// Shared writer: validation, revision CAS, charge checks and audit remain inside
+// the caller's transaction when enrollment verifies its immutable profile.
+func (s *SQLiteStore) replaceBrokerPolicyTx(tx *sql.Tx, p BrokerPolicy) error {
 	body, err := json.Marshal(p.Repositories)
 	if err != nil {
 		return err
 	}
-	return s.transaction(ctx, func(tx *sql.Tx) error {
-		old, err := sqliteBrokerPolicy(tx)
-		if err != nil {
-			return err
-		}
-		if old.Revision != p.Revision {
-			return ErrBrokerConflict
-		}
-		// Legacy clients omit groups; they cannot silently clear group constraints.
-		if p.Groups == nil {
-			p.Groups = old.Groups
-		}
-		if err = ValidateBrokerPolicy(p); err != nil {
-			return err
-		}
-		if err = checkGroupEdit(tx, old, p, s.now()); err != nil {
-			return err
-		}
-		groups, err := json.Marshal(p.Groups)
-		if err != nil {
-			return err
-		}
-		if _, err = tx.Exec("UPDATE broker_group_policy SET document=? WHERE id=1", groups); err != nil {
-			return err
-		}
-		result, err := tx.Exec("UPDATE broker_policy SET revision=revision+1,document=? WHERE id=1 AND revision=?", body, p.Revision)
-		if err != nil {
-			return err
-		}
-		count, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if count != 1 {
-			return ErrBrokerConflict
-		}
-		return sqliteAudit(tx, "advisory_broker_policy_replaced", "", s.now())
-	})
+	old, err := sqliteBrokerPolicy(tx)
+	if err != nil {
+		return err
+	}
+	if old.Revision != p.Revision {
+		return ErrBrokerConflict
+	}
+	// Legacy clients omit groups; they cannot silently clear group constraints.
+	if p.Groups == nil {
+		p.Groups = old.Groups
+	}
+	if err = ValidateBrokerPolicy(p); err != nil {
+		return err
+	}
+	if err = checkGroupEdit(tx, old, p, s.now()); err != nil {
+		return err
+	}
+	groups, err := json.Marshal(p.Groups)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec("UPDATE broker_group_policy SET document=? WHERE id=1", groups); err != nil {
+		return err
+	}
+	result, err := tx.Exec("UPDATE broker_policy SET revision=revision+1,document=? WHERE id=1 AND revision=?", body, p.Revision)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return ErrBrokerConflict
+	}
+	return sqliteAudit(tx, "advisory_broker_policy_replaced", "", s.now())
 }

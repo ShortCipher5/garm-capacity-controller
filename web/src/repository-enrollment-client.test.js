@@ -44,3 +44,15 @@ test("review pins one approved existing pool UUID and accepts only a staged exis
  assert.deepEqual(await submitRepositoryEnrollment(secret,{action:"stage",github_id,revision},{fetcher:response(staged)}),staged);
  await assert.rejects(submitRepositoryEnrollment(secret,{action:"stage",github_id,revision},{fetcher:response({...staged,existing_pool:"true"})}),/confirmation unavailable/);
 });
+
+test("promotion sends only a server review and never reports a pool activation",async()=>{
+ for(const action of ["review_promotion","promote"]){
+  const promotion_revision="a".repeat(64),received={github_id,repository_id:repo,pool_id:pool,group_id:group,active:false,budget_attached:action==="promote",promotion_revision,budget_policy_revision:7,max_runners:2};
+  const input={action,github_id,revision,promotion_revision,budget_policy_revision:4,fence:"forged"};
+  assert.deepEqual(await submitRepositoryEnrollment(secret,input,{fetcher:async(u,o)=>{
+   assert.deepEqual(JSON.parse(o.body),{action,github_id,revision,...(action==="promote"?{promotion_revision}:{})});
+   return {ok:true,json:async()=>received};
+  }}),received);
+  await assert.rejects(submitRepositoryEnrollment(secret,input,{fetcher:async()=>({ok:true,json:async()=>({...received,active:true})})}),/confirmation unavailable/);
+ }
+});

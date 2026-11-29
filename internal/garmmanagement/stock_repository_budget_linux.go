@@ -5,9 +5,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 )
 
@@ -91,5 +93,48 @@ func (m *Manager) RecordStockRepositoryBudget(ctx context.Context, pool StockRep
 			return ErrJournal
 		}
 		return audit(tx, id, "stock_repository_budget_staged", record)
+	})
+}
+
+// WithReviewedStockBudget reacquires the stock/GitHub observations, then holds
+// the management gate and a journal transaction through the separate ledger
+// callback. The historical stage is a prerequisite, not the policy to apply.
+func (m *Manager) WithReviewedStockBudget(ctx context.Context, id int64, revision string, fn func(admission.RepositoryPoolTarget) error) error {
+	pool, e := m.StageStockRepositoryPool(ctx, id, revision, true)
+	if e != nil {
+		return e
+	}
+	if e = m.enter(ctx); e != nil {
+		return e
+	}
+	defer m.leave()
+	w, ok := m.remote.(*StockRepositoryWriter)
+	if !ok || w.pool == nil || fn == nil {
+		return ErrBlocked
+	}
+	return m.journal.transaction(ctx, func(tx *sql.Tx) error {
+		var hash, state string
+		var raw []byte
+		var pending int
+		key := stagedStockBudgetKey(pool.StageRequestID)
+		if e := tx.QueryRow("SELECT count(*) FROM intents WHERE state IN ('pending','unknown')").Scan(&pending); e != nil || pending != 0 {
+			return ErrBlocked
+		}
+		if e := tx.QueryRow("SELECT request_hash,state,result_json FROM intents WHERE request_id=? AND reason=?", key, stageBudgetReason).Scan(&hash, &state, &raw); e != nil {
+			return ErrStagedPoolObservation
+		}
+		var rec stagedStockBudget
+		if state != "confirmed" || json.Unmarshal(raw, &rec) != nil || rec.Protocol != "stock-disabled-budget-stage-v1" || rec.Proof != pool || rec.ManagementIdentity != m.remote.ManagementIdentity() || rec.JournalLineage != m.journal.Lineage() || !bytes.Equal(encoded(rec), raw) {
+			return ErrStagedPoolObservation
+		}
+		want, e := requestHash(key, pool.RepositoryID, repositoryDigest(struct{ Pool StockRepositoryPoolProof }{pool}), "repository", stageBudgetReason, rec)
+		if e != nil || want != hash {
+			return ErrStagedPoolObservation
+		}
+		labels := ""
+		if len(w.pool.WorkflowLabels) > 0 {
+			labels = repositoryDigest(w.pool.WorkflowLabels)
+		}
+		return fn(admission.RepositoryPoolTarget{WorkflowLabelsDigest: labels, Repository: pool.RepositoryID, Pool: pool.PoolID, Group: pool.GroupID, Stage: pool.StageRequestID, Management: rec.ManagementIdentity, Journal: rec.JournalLineage, Recipe: revision, Provider: w.pool.Spec.ProviderName, GitHubID: id, StagedRevision: rec.ReviewedPolicyRevision, MaxRunners: int64(w.pool.Spec.MaxRunners)})
 	})
 }

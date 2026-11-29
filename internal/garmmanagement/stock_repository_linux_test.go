@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 )
@@ -235,6 +236,14 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 					if e = restarted.RecordStockRepositoryBudget(ctx, again, 2); e != nil {
 						t.Fatal(e)
 					}
+					if e = restarted.WithReviewedStockBudget(ctx, 42, newReview.Revision, func(target admission.RepositoryPoolTarget) error {
+						if target.Repository != repoID || target.Pool != poolID || target.StagedRevision != 2 || target.Journal != j.Lineage() {
+							t.Fatal(target)
+						}
+						return nil
+					}); e != nil {
+						t.Fatal(e)
+					}
 					// A later switch back to the create mode may not replace
 					// an adopted pool with a second enabled or disabled row.
 					if _, e = m.StageStockRepositoryPool(ctx, 42, review.Revision, false); !errors.Is(e, ErrRequestConflict) {
@@ -255,6 +264,9 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 				staged, e := m.StageStockRepositoryPool(ctx, 42, review.Revision, false)
 				if e != nil || staged != (StockRepositoryPoolProof{RepositoryID: repoID, PoolID: poolID, GroupID: group, StageRequestID: stagedRepositoryPoolKey(fresh)}) {
 					t.Fatal(staged, e)
+				}
+				if e = m.WithReviewedStockBudget(ctx, 42, review.Revision, func(admission.RepositoryPoolTarget) error { t.Fatal("unstaged pool accepted"); return nil }); e == nil {
+					t.Fatal("missing group stage accepted")
 				}
 				if e = m.RecordStockRepositoryBudget(ctx, staged, 3); e != nil {
 					t.Fatal(e)

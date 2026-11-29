@@ -37,6 +37,12 @@ func (s *stockRepoEnrollmentFixture) StageStockRepositoryPool(context.Context, i
 	return garmmanagement.StockRepositoryPoolProof{RepositoryID: fixtureStockRepo, PoolID: fixtureStockPool, GroupID: fixtureStockGroup}, nil
 }
 
+func (s *stockRepoEnrollmentFixture) WithReviewedStockBudget(_ context.Context, id int64, rev string, cb func(admission.RepositoryPoolTarget) error) error {
+	if s.budgetWrites == 0 {
+		return errors.New("no staged membership")
+	}
+	return cb(admission.RepositoryPoolTarget{Repository: fixtureStockRepo, Pool: fixtureStockPool, Group: fixtureStockGroup, GitHubID: id, Recipe: rev, StagedRevision: 1})
+}
 func (s *stockRepoEnrollmentFixture) RecordStockRepositoryBudget(_ context.Context, p garmmanagement.StockRepositoryPoolProof, r int64) error {
 	if p.PoolID != fixtureStockPool || p.RepositoryID != fixtureStockRepo || p.GroupID != fixtureStockGroup || r != 1 {
 		return errors.New("invalid stage")
@@ -111,9 +117,33 @@ func TestStockRepositoryRouteRequiresWriteRoleAndSameOrigin(t *testing.T) {
 			t.Fatal(w.Code, w.Body.String())
 		}
 	}
+	// Installed handler has no qualified adapter, but stage discovery survives
+	// an unrelated broker edit, needs no reattach and never alters live policy.
+	if w := mutate("inspect_stage", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"staged_policy_revision":1`) || !strings.Contains(w.Body.String(), `"promotion_adapter_available":false`) {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	for _, a := range []string{"review_promotion", "promote"} {
+		extra := ""
+		if a == "promote" {
+			extra = `,"promotion_revision":"` + rev + `"`
+		}
+		if w := mutate(a, extra); w.Code != 409 || !strings.Contains(w.Body.String(), "not qualified") {
+			t.Fatal(a, w.Code, w.Body.String())
+		}
+	}
+	if w := mutate("promote", `,"promotion_revision":"`+rev+`","qualified":true`); w.Code != 400 {
+		t.Fatal("browser-controlled proof", w.Code)
+	}
 	after, e := store.ReadBrokerGrantState(ctx)
 	if e != nil || !reflect.DeepEqual(before.Policy, after.Policy) || !reflect.DeepEqual(before.Config, after.Config) || s.budgetWrites != 2 {
 		t.Fatal("staged membership changed live admission input", before.Policy, after.Policy, s.budgetWrites, e)
+	}
+	again := after.Policy
+	if e := store.ReplaceBrokerPolicy(ctx, again); e != nil {
+		t.Fatal(e)
+	}
+	if w := mutate("inspect_stage", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"staged_policy_revision":1`) || !strings.Contains(w.Body.String(), `"budget_policy_revision":2`) {
+		t.Fatal(w.Code, w.Body.String())
 	}
 	_, e = store.Admit(ctx, admission.Request{Key: "unqualified-staged-pool", Pool: fixtureStockPool, Host: "host-a", Resources: admission.Resources{CPU: 1000, RAM: 1024, Runners: 1}})
 	if !errors.Is(e, admission.ErrDenied) {

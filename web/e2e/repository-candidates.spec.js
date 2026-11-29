@@ -66,6 +66,12 @@ test(`operator reviews, ${existing ? "selects an existing" : "creates a"} disabl
       return;
     }
     expect(v.revision).toBe(rev);
+    if(v.action==="inspect_stage"){await route.fulfill({json:{github_id,repository_id:repo,pool_id:pool,group_id:group,active:false,policy_member:false,promotion_adapter_available:!existing,staged_policy_revision:6,budget_policy_revision:8}});return;}
+    if(v.action==="review_promotion"||v.action==="promote"){
+      expect(existing).toBe(false);
+      if(v.action==="promote")expect(v.promotion_revision).toBe("f".repeat(64));
+      await route.fulfill({json:{github_id,repository_id:repo,pool_id:pool,group_id:group,active:false,promotion_revision:"f".repeat(64),budget_attached:v.action==="promote",max_runners:2,budget_policy_revision:v.action==="promote"?9:8}});return;
+    }
     if(v.action==="attach")expect(v.budget_policy_revision).toBe(6);
     const stage=v.action==="stage"||v.action==="attach";
     await route.fulfill({json:{github_id,repository_id:repo,registered:true,pool_staged:stage,budget_staged:v.action==="attach",budget_attached:false,active:false,immutable_binding:false,...(stage?{pool_id:pool,group_id:group,...(existing?{existing_pool:true}:{})}:{})}});
@@ -94,6 +100,17 @@ test(`operator reviews, ${existing ? "selects an existing" : "creates a"} disabl
   await confirm("Stage group membership "+group);
   await expect(panel).toContainText("Budget membership staged. Live policy unchanged.");
   await expect(panel).toContainText("No runners activated.");
-  expect(actions).toEqual(["review",existing?"recover":"register","stage","attach"]);
+  await confirm("Check saved stage and current membership");
+  await expect(panel).toContainText("Staged at policy revision 6; current revision 8.");
+  if(existing){
+    await expect(panel).toContainText("No qualified promotion adapter is installed.");
+    await expect(panel.getByRole("button",{name:"Review previously staged membership for promotion"})).toHaveCount(0);
+  }else{
+    await confirm("Review previously staged membership for promotion");
+    await expect(panel).toContainText("Maximum 2 runners, weight 1");
+    await confirm("Confirm group membership");
+    await expect(panel).toContainText("Group membership recorded.");
+  }
+  expect(actions).toEqual(["review",existing?"recover":"register","stage","attach","inspect_stage",...(existing?[]:["review_promotion","promote"])]);
 });
 }

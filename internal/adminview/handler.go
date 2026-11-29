@@ -97,6 +97,7 @@ type Overview struct {
 	Events                        []Event        `json:"events"`
 }
 type Handler struct {
+	repositoryFence             admission.RepositoryPoolFence
 	repositoryCatalog           RepositoryCatalogReader
 	repoCatalogGate             chan struct{}
 	incusSetup                  *setupHandler

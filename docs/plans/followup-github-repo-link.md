@@ -91,3 +91,14 @@ After a repository has **already been registered by this controller and positive
 ```
 
 The confirmation previews that exact pool UUID. Staging reads only the specified stock repository and pool using the positively acknowledged repository UUID, checks installation identity again and verifies the disabled state, zero idle, matching provider/template/labels, and no returned instances. If any check fails it does not fall back to creation. Existing selection cannot establish a new repository registration, repair a lost acknowledgement or adopt a historical registration by matching a slug. Staging is a journal record only, never a remote pool write, and later group staging does not modify the live broker policy. A switch between existing and create modes is rejected after either mode has recorded a stage.
+
+### Recovering and promoting staged membership
+
+See [the operator procedure and qualification boundaries](../repository-promotion.md).
+The saved-stage inspection is available with ordinary enrollment permissions;
+it distinguishes original review revision from current policy and never needs a
+second upstream write. Promotion is a separate, fresh, revision-bound action;
+it requires a non-empty reviewed workflow label set. Its offline integration
+path changes real policy atomically. Installed shared admission and enabling a
+pool remain gated; absence of the route authority cannot be overridden by an
+administrator supplying a flag or digest.
