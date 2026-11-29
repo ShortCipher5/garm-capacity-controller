@@ -39,6 +39,8 @@ type localCustodyLease struct {
 	digest   [sha256.Size]byte
 	once     sync.Once
 	busy     atomic.Bool
+	// Installed-only, independent gateway read made by the unprivileged sampler.
+	originalCurrent func(context.Context) bool
 }
 
 func custodyReviewDigest(review localReview, now time.Time) ([sha256.Size]byte, bool) {
@@ -54,6 +56,9 @@ func custodyReviewDigest(review localReview, now time.Time) ([sha256.Size]byte, 
 	if !ok || parsed.scope != review.scope || parsed.inode != review.inode || !parsed.until.Equal(review.until) ||
 		parsed.serverKey != review.serverKey || parsed.clientKey != review.clientKey {
 		return [sha256.Size]byte{}, false
+	}
+	if review.originalID != ([32]byte{}) {
+		raw = append(append(raw, 0), review.originalID[:]...)
 	}
 	return sha256.Sum256(raw), true
 }
@@ -272,6 +277,11 @@ func (x *localCustodyLease) current(ctx context.Context) bool {
 		return false
 	}
 	end := custodyReadDeadline(ctx, x.lifetime, senderBudget)
+	probe, clear := context.WithDeadline(ctx, end)
+	defer clear()
+	if x.originalCurrent != nil && !x.originalCurrent(probe) {
+		return false
+	}
 	if x.conn.SetDeadline(end) != nil {
 		return false
 	}

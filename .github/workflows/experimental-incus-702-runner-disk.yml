@@ -8,6 +8,10 @@ on:
       - deploy/runtime/hosted-incus/exact-noble-runner-disk.sh
       - cmd/capacity-runner-disk-telemetry/**
       - internal/remotedisktelemetry/**
+      - internal/diskallocation/**
+      - internal/gateway/disk_allocation_linux*
+      - cmd/capacity-gateway/disk_observer_linux*
+      - deploy/runtime/runner-disk/**
       - internal/hostinventory/**
       - internal/securefiles/**
       - Dockerfile
@@ -47,6 +51,9 @@ jobs:
           rc=0
           out="$(timeout 5s "$binary" serve-reviewed 3<&- 4<&- 2>&1)" || rc=$?
           [[ "$rc" == 1 && "$out" == 'reviewed local runner disk telemetry unavailable' ]]
+      - name: Test installed supervisor to dropped-UID sender, private TLS original projection and revocation
+        if: matrix.daemon == 'direct'
+        run: bash deploy/runtime/runner-disk/qualify-installed.sh "$RUNNER_TEMP/gcc-runner-disk-custody.test" "$RUNNER_TEMP/capacity-runner-disk-telemetry"
       - name: Qualify real ext4 pool counter custody, replacement and loss
         shell: bash
         run: |

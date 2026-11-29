@@ -344,7 +344,7 @@ func TestLocalCustodyChildFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	r := localReview{p.Scope, p.Inode, p.Until, p.Server, p.Client}
+	r := localReview{scope: p.Scope, inode: p.Inode, until: p.Until, serverKey: p.Server, clientKey: p.Client}
 	var proof *localCustodyLease
 	if p.PrivilegedOwner {
 		if p.UID != 0 || os.Geteuid() != 65534 || os.Getegid() != 65534 {

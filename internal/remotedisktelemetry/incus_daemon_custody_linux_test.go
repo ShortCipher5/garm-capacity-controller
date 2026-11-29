@@ -28,7 +28,7 @@ func TestIncusCustodyRequiresExactVersionStandaloneAndEffectiveRoot(t *testing.T
 			t.Fatal("unsupported daemon accepted")
 		}
 	}
-	s := incusRouteSubject{"fixture-project", "fixture-runner", "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"}
+	s := incusRouteSubject{"fixture-project", "fixture-runner", "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", nil}
 	params := `{"user.runner-controller-id":"` + s.controller + `","user.runner-pool-id":"` + s.garmPool + `"}`
 	instance := `{"name":"fixture-runner","project":"fixture-project","type":"container","config":` + params +
 		`,"expanded_config":` + params + `,"devices":{"old":{"path":"/","type":"disk","pool":"ignored-local-draft"}},"expanded_devices":` +

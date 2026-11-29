@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/diskallocation"
 	"io"
 	"net"
 	"net/http"
@@ -25,6 +26,7 @@ const (
 
 type incusRouteSubject struct {
 	project, instance, controller, garmPool string
+	original                                *diskallocation.Receipt
 }
 
 func (s incusRouteSubject) valid() bool {
@@ -118,6 +120,9 @@ func incusCustodyInstance(raw []byte, s incusRouteSubject, pool string) bool {
 		if !ok || !incusCustodyStringIs(values, controllerKey, s.controller) || !incusCustodyStringIs(values, poolKey, s.garmPool) {
 			return false
 		}
+	}
+	if s.original != nil && !localOriginalInstance(raw, *s.original) {
+		return false
 	}
 	devices, ok := incusCustodyObject(fields["expanded_devices"])
 	if !ok || len(devices) == 0 || len(devices) > 64 {
@@ -241,7 +246,7 @@ func (d *localIncusDaemon) liveDirRoute(ctx context.Context, subject incusRouteS
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	version, ok := incusCustodyMetadata(ctx, client, "/1.0", subject.project)
-	if !ok || !incusCustodyRoot(version) {
+	if !ok || !qualifiedLocalRoot(version, subject.original) {
 		return "", false
 	}
 	instancePath := "/1.0/instances/" + subject.instance

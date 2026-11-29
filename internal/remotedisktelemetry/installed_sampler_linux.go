@@ -2,10 +2,12 @@ package remotedisktelemetry
 
 import (
 	"context"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"net"
 	"os"
 	"runtime"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -13,7 +15,7 @@ import (
 
 const localOwnerProofFD = 4
 
-// The future installed sender must start without ambient privilege. This
+// The installed sender must start without ambient privilege. This
 // preflight checks real/effective credentials and the current locked kernel
 // thread, not environment variables or a claimed user name. In Linux ambient
 // capabilities are a subset of both permitted and inheritable capabilities.
@@ -120,22 +122,47 @@ func (p *localSamplerDescriptors) close() {
 	_ = p.directory.Close()
 }
 
-// This is installed-side preflight, not an emitter enable flag. A reviewed
-// root parent with the right socket still cannot prove that the current stock
-// allocation dispatched to this installed route. No keys are read here and
-// no resource sample or positive custody packet is requested.
+// Start the private sender only after independent gateway birth and live
+// parent-daemon custody agree on the complete incarnation and reviewed mount.
 func (p *localSamplerDescriptors) qualify(ctx context.Context, review localReview) error {
 	lease, cancel := context.WithDeadline(ctx, review.until)
 	defer cancel()
+	// Reject the wrong kernel parent before private files or network access.
+	pid, peer := heldProofOwner(p.connect, 0)
+	if pid == nil {
+		return ErrLocalDaemonCustody
+	}
+	defer pid.Close()
+	if peer.Pid <= 1 || peer.Pid != int32(os.Getppid()) {
+		return ErrLocalDaemonCustody
+	}
+	if !currentLocalDirectoryMount(lease, p.directory, review) {
+		return ErrLocalStartup
+	}
+	reader, ok := installedOriginalReader()
+	if !ok {
+		return ErrLocalDaemonCustody
+	}
+	ctxRead, clear := context.WithTimeout(lease, senderBudget)
+	birth, ok := reader.read(ctxRead)
+	clear()
+	if !ok || birth.ServerSPKI != review.scope.HostFingerprint {
+		return ErrLocalDaemonCustody
+	}
+	review.originalID = receiptDigest(birth)
 	owner, err := openPrivilegedLocalCustodyLease(lease, p.connect, review)
 	if err != nil {
 		return ErrLocalDaemonCustody
 	}
 	defer owner.close()
-	if !currentLocalDirectoryMount(lease, p.directory, review) {
+	owner.originalCurrent = func(ctx context.Context) bool { now, ok := reader.read(ctx); return ok && now == birth }
+	if !owner.current(lease) {
+		return ErrLocalDaemonCustody
+	}
+	trust, e := securefiles.LoadTLS(securefiles.TLSFiles{CA: localReviewRoot + "/display-ca.pem", Certificate: localReviewRoot + "/display-cert.pem", Key: localReviewRoot + "/display-key.pem"})
+	if e != nil || !time.Now().UTC().Before(review.until) {
 		return ErrLocalStartup
 	}
-	// Remain unavailable until the separate stock route provenance is
-	// integrated. Do not bind, load TLS keys or serve based on local shape.
-	return ErrLocalDaemonCustody
+	// Transfer the directory to the collector; the holder's Close is idempotent.
+	return localServeLease(lease, p.directory, review, trust, owner, (&net.ListenConfig{}).Listen)
 }

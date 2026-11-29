@@ -1,6 +1,6 @@
 # Show live whole-server CPU, RAM and storage metrics
 
-Status: implemented for SSH-target OS CPU, RAM, root storage and an optional authenticated exact-pool consumer; not deployed. See scope limit below.
+Status: implemented for SSH-target OS CPU, RAM, root storage and an optional authenticated exact-pool sender/consumer for originally prepared allocations; not deployed. See scope limit below.
 
 ## Scope
 
@@ -22,4 +22,4 @@ Synthetic two-host, first sample, reset, partial storage coverage, stale clock/d
 
 ## Implementation in this PR
 
-Implemented the protected observer API, embedded dashboard, bounded in-memory polling and versioned forced-command SSH host probe. See [configuration and metric semantics](../observer-dashboard.md#whole-server-headroom-optional-independent-of-guest-telemetry). Root space is observed independently. The worker can also read an exact, separately reviewed runner-pool source, bound to the SSH target configuration and current boot. The API and UI show only current verified pool readings, separately from root; without a qualified producer or binding they show unavailable. The packaged inherited-FD sender still lacks independent live daemon-to-directory custody and will refuse to start serving. Neither root nor guest data is substituted. No live hosts have been touched.
+Implemented the protected observer API, embedded dashboard, bounded in-memory polling and versioned forced-command SSH host probe. See [configuration and metric semantics](../observer-dashboard.md#whole-server-headroom-optional-independent-of-guest-telemetry). Root space is observed independently. The worker can also read an exact, separately reviewed runner-pool source, bound to the SSH target configuration and current boot. The API and UI show only current verified pool readings, separately from root; without a qualified producer or binding they show unavailable. The optional [installed supervisor](../runner-disk-telemetry-local-startup.md#installed-path-for-one-prepared-allocation) now joins independently authenticated original GARM preparation and exact CREATE evidence to the current running Incus incarnation, pinned local daemon and held ext4 dir pool. Anonymous name-only allocation, unsupported version/topology, expiry, or replacement remains unavailable. Neither root nor guest data is substituted. No live hosts have been touched.

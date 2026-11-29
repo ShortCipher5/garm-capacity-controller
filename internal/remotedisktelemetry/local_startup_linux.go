@@ -47,6 +47,7 @@ type localReview struct {
 	inode                uint64
 	until                time.Time
 	serverKey, clientKey [32]byte
+	originalID           [32]byte
 }
 
 func parseLocalReview(raw []byte, now time.Time) (localReview, bool) {
@@ -185,9 +186,8 @@ func exactPreflight(ctx context.Context, sampler *hostinventory.DirFilesystemCol
 }
 
 // localServeLease requires the independently owned typed proof channel before
-// reading counters or binding a listener. The installed command still cannot
-// invoke this composition without the deployment's authenticated allocation
-// provenance; neither a caller boolean nor an owner-file assertion suffices.
+// reading counters or binding a listener. The installed command requires
+// the deployment's authenticated allocation provenance; neither a caller boolean nor an owner-file assertion suffices.
 func localServeLease(ctx context.Context, dir *os.File, review localReview, loadedTLS *tls.Config, proof *localPrivilegedCustodyLease,
 	listen func(context.Context, string, string) (net.Listener, error)) error {
 	var verified *localCustodyLease
