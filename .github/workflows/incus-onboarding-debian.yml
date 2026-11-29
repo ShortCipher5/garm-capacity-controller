@@ -1,0 +1,19 @@
+name: disposable-debian-incus-onboarding
+on:
+  pull_request:
+    paths:
+      - 'internal/incussetup/**'
+      - '.github/workflows/incus-onboarding-debian.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  clean-guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install and configure inside an empty Debian 13 VM, then verify preservation
+        run: bash internal/incussetup/qualification/debian-vm.sh

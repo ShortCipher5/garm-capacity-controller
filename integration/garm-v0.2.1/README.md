@@ -121,3 +121,16 @@ Tests exercise the executable admission boundary, strict/redacted protocol handl
 ## Compiled facade/service qualification
 
 The harness additionally runs the actual pinned external-provider code against the compiled `capacity-provider` binary and actual gateway service, with disposable mutual-TLS Garm/Incus API fixtures. Confirmed and ambiguous create paths verify one physical POST despite replay, valid Get/List, genuine pre-JIT defer, retained unknown operation correlation and no timeout-based capacity release. See [qualification scope and assertions](../../docs/protocol-qualification.md). This is required by the pinned-source CI job; the fast unit suite alone skips the source-dependent gate. It is not installed-daemon or production qualification.
+
+
+### Runner qualification regressions
+
+The pinned GitHub-hosted qualification checks that a stock pool must match each
+workflow label, and that the stock bootstrap timeout contributes minutes to
+the runner token lifetime (plus the stock grace interval). The temporary Go
+fixtures are removed before the canonical upstream source check.
+
+The separate Incus protocol check runs the checksum-pinned plugin without any
+network, credentials or Incus daemon in its disposable container. Its positive
+control is v0.1.0; v0.1.1 is the negative control. Neither the source fixtures
+nor the protocol check prove live runner placement or production admission.

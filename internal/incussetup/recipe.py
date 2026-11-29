@@ -1,0 +1,440 @@
+"""Fixed Debian 13 Incus onboarding recipe. This module is never imported from the host."""
+import base64
+import hashlib
+import ipaddress
+import ssl
+import fcntl
+import http.client
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+
+SOCKET = "/var/lib/incus/unix.socket"
+BASE = "/var/lib/garm-capacity-incus-onboarding"
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C",
+       "DEBIAN_FRONTEND": "noninteractive", "HOME": "/root"}
+LIMIT = 1 << 20
+STATES = {"missing", "pristine", "configured", "manual_review", "unsupported"}
+
+
+class Unknown(Exception):
+    pass
+
+
+class UnixHTTP(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(5)
+        self.sock.connect(SOCKET)
+
+
+def api(path):
+    conn = UnixHTTP("localhost")
+    try:
+        conn.request("GET", "/1.0" + path)
+        resp = conn.getresponse()
+        raw = resp.read(LIMIT + 1)
+        if resp.status != 200 or len(raw) > LIMIT:
+            raise Unknown()
+        doc = json.loads(raw)
+        if doc.get("type") != "sync" or doc.get("status_code") != 200:
+            raise Unknown()
+        return doc["metadata"]
+    finally:
+        conn.close()
+
+
+def classify(server, pools, profile, fetch):
+    # Existing non-empty installations are never reinitialized. Only classify as
+    # locally configured when the default profile resolves a usable root pool.
+    if server.get("auth") != "trusted" or server.get("environment", {}).get("server") != "incus":
+        raise Unknown()
+    version = server["environment"]["server_version"]
+    if not re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[-+][A-Za-z0-9.+~-]+)?", version):
+        raise Unknown()
+    if version.split(".")[0] not in ("6", "7"):
+        return "unsupported", version
+    # Incus 6.0.4 returns a JSON null (nil Go slice) from both storage list
+    # endpoints on a genuinely empty daemon. api() already requires a successful
+    # sync response with an explicit metadata key. Cross-check the URL-only view;
+    # never coerce a malformed payload or a disagreeing inventory to empty.
+    if pools is None:
+        if fetch("/storage-pools") not in (None, []):
+            raise Unknown()
+        pools = []
+    if not isinstance(pools, list) or not isinstance(profile.get("devices"), dict):
+        raise Unknown()
+    roots = [v.get("pool") for v in profile["devices"].values()
+             if v.get("type") == "disk" and v.get("path") == "/"]
+    if len(roots) == 1 and any(isinstance(p, dict) and p.get("name") == roots[0]
+         and p.get("status") == "Created" and p.get("driver") for p in pools):
+        return "configured", version
+    if (pools or profile["devices"] or profile.get("config") != {} or
+            profile.get("name") != "default" or server.get("config") != {} or
+            server["environment"].get("server_clustered") is not False):
+        return "manual_review", version
+    if (fetch("/projects") != ["/1.0/projects/default"] or
+            fetch("/profiles") != ["/1.0/profiles/default"] or
+            fetch("/instances?all-projects=true") != [] or fetch("/images") != [] or
+            fetch("/certificates") != []):
+        return "manual_review", version
+    # The pool listing hides project-limited pools. Even the default project can
+    # have limits or other non-default settings: do not initialize in that case.
+    project = fetch("/projects/default")
+    config = project.get("config") if isinstance(project, dict) else None
+    if (not isinstance(config, dict) or project.get("name") != "default" or
+            any(not k.startswith("features.") or v != "true" for k, v in config.items())):
+        return "manual_review", version
+    networks = fetch("/networks?recursion=1")
+    if not isinstance(networks, list) or any(n.get("managed") is not False for n in networks):
+        return "manual_review", version
+    return "pristine", version
+
+
+def os_supported():
+    import platform
+    rel = platform.freedesktop_os_release()
+    return rel.get("ID") == "debian" and rel.get("VERSION_ID") == "13" and os.path.isdir("/run/systemd/system")
+
+
+def distro_origin(origin):
+    stable = origin.origin == "Debian" and origin.codename in (
+        "trixie", "trixie-updates", "trixie-security")
+    backports = origin.origin == "Debian Backports" and origin.codename == "trixie-backports"
+    return origin.trusted and (stable or backports)
+
+
+def new_distro_dependencies(changes):
+    # The reviewed native top-level package cannot pull upgrades, removals or
+    # packages available from a third-party or unauthenticated candidate.
+    return all(not p.is_installed and p.marked_install and p.candidate and p.candidate.origins and
+               all(distro_origin(o) for o in p.candidate.origins) for p in changes)
+
+
+def mark_missing_packages(cache):
+    # Match apt-get --no-install-recommends. Debian labels dnsmasq-base as a
+    # recommendation, but upstream minimal initialization creates a DHCP bridge.
+    for name in ("incus", "dnsmasq-base"):
+        p = cache[name]
+        if not p.is_installed:
+            p.mark_install(auto_fix=False, auto_inst=True)
+
+
+def candidate():
+    # python3-apt uses the existing, signed distro cache. Never add keys, edit
+    # apt sources, refresh a suite, or upgrade a working daemon here.
+    try:
+        import apt
+        import apt_pkg
+        apt_pkg.config.set("APT::Install-Recommends", "false")
+        cache = apt.Cache()
+        pkg = cache["incus"]
+        c = pkg.candidate
+        if not c or not re.fullmatch(r"[0-9][0-9a-zA-Z.+:~-]{0,79}", c.version):
+            return ""
+        if c.version.split(":")[-1].split(".")[0] not in ("6", "7"):
+            return ""
+        if not c.origins or not all(distro_origin(o) for o in c.origins):
+            return ""
+        mark_missing_packages(cache)
+        if cache.broken_count or not new_distro_dependencies(cache.get_changes()):
+            return ""
+        return c.version
+    except (ImportError, KeyError, SystemError):
+        return ""
+
+
+def inspect():
+    if not os_supported():
+        return "unsupported", ""
+    if os.path.exists(SOCKET):
+        return classify(api(""), api("/storage-pools?recursion=1"), api("/profiles/default"), api)
+    # An unavailable daemon, live LXD or retained database is not "not installed".
+    paths = ("/var/lib/incus", "/var/lib/lxd", "/var/snap/lxd", "/usr/bin/incus",
+             "/usr/local/bin/incus", "/opt/incus", "/usr/libexec/incus")
+    if any(os.path.lexists(p) for p in paths):
+        return "manual_review", ""
+    for pkg in ("incus", "incus-base", "incus-client", "lxd"):
+        p = subprocess.run(["/usr/bin/dpkg-query", "-W", "-f=${db:Status-Abbrev}", pkg],
+                           env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=10, check=False)
+        if p.returncode == 0:
+            return "manual_review", ""
+        if p.returncode != 1:
+            raise Unknown()
+    version = candidate()
+    return ("missing", version) if version else ("manual_review", "")
+
+
+def run(argv, env=None):
+    subprocess.run(argv, env=env or ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=240, check=True)
+
+
+def install(version):
+    # No added repos/keys, unattended system upgrade, forced removal, or downloaded script.
+    run(["/usr/bin/apt-get", "-y", "--no-remove", "--no-install-recommends",
+         "-o", "APT::Get::AllowUnauthenticated=false", "-o", "Acquire::AllowInsecureRepositories=false",
+         "--no-upgrade", "install", "incus="+version, "dnsmasq-base"])
+    # Only a newly installed package is started. Never wake a deliberately
+    # stopped, pre-existing daemon while inspecting a host.
+    run(["/usr/bin/systemctl", "start", "incus.socket"])
+    with tempfile.TemporaryDirectory(prefix="incus-onboarding-") as d:
+        run(["/usr/bin/incus", "admin", "waitready", "--timeout", "30"],
+            dict(ENV, HOME=d, INCUS_CONF=d))
+
+
+def initialize():
+    # Do not inherit a user's default remote or writable CLI configuration.
+    with tempfile.TemporaryDirectory(prefix="incus-onboarding-") as d:
+        run(["/usr/bin/incus", "admin", "init", "--minimal"], dict(ENV, HOME=d, INCUS_CONF=d))
+
+
+def checked_connector(spec):
+    if not isinstance(spec, dict) or set(spec) != {"project", "listen", "fingerprint", "public_der"}:
+        raise Unknown()
+    project = spec["project"]
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,61}[a-z0-9]", project) or project == "default":
+        raise Unknown()
+    address, port = spec["listen"].rsplit(":", 1)
+    ip = ipaddress.ip_address(address.strip("[]"))
+    private = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16") if ip.version == 4 else ("fc00::/7",)
+    if (not any(ip in ipaddress.ip_network(network) for network in private) or
+            not port.isascii() or not port.isdecimal() or not 0 < int(port) < 65536 or
+            spec["listen"] != (str(ip) if ip.version == 4 else "[" + str(ip) + "]") + ":" + str(int(port))):
+        raise Unknown()
+    der = base64.b64decode(spec["public_der"], validate=True)
+    if not 0 < len(der) <= 8192 or hashlib.sha256(der).hexdigest() != spec["fingerprint"]:
+        raise Unknown()
+    return str(ip), der
+
+
+def set_private_listener(address):
+    # Conditional PATCH only. Never overwrite a listener (including one added
+    # concurrently) or treat an unknown response as permission to send again.
+    conn = UnixHTTP("localhost")
+    try:
+        conn.request("GET", "/1.0")
+        resp = conn.getresponse()
+        etag = resp.getheader("ETag")
+        raw = resp.read(LIMIT + 1)
+        if resp.status != 200 or len(raw) > LIMIT or not etag:
+            raise Unknown()
+        root = json.loads(raw)
+        server = root["metadata"]
+        if (root.get("type") != "sync" or root.get("status_code") != 200 or server.get("auth") != "trusted" or
+                server["environment"].get("server_clustered") is not False or
+                server["config"].get("core.https_address") or server["config"].get("cluster.https_address")):
+            raise Unknown()
+        conn.request("PATCH", "/1.0", json.dumps({"config": {"core.https_address": address}}),
+                     {"Content-Type": "application/json", "If-Match": etag})
+        resp = conn.getresponse()
+        raw = resp.read(LIMIT + 1)
+        if resp.status != 200 or len(raw) > LIMIT or json.loads(raw).get("type") != "sync":
+            raise Unknown()
+    finally:
+        conn.close()
+
+
+def fresh_layout():
+    # Accept the two devices of the minimal local layout, not arbitrary host
+    # source paths, bridged physical interfaces, proxies or extra devices.
+    devices = api("/profiles/default")["devices"]
+    if not isinstance(devices, dict) or len(devices) != 2:
+        raise Unknown()
+    roots = [v for v in devices.values() if v.get("type") == "disk" and v.get("path") == "/"
+             and set(v) == {"type", "path", "pool"}]
+    nics = [v for v in devices.values() if v.get("type") == "nic" and v.get("name", "eth0") == "eth0"
+            and set(v) <= {"type", "name", "network"} and v.get("network")]
+    if len(roots) != 1 or len(nics) != 1:
+        raise Unknown()
+    pool, network = roots[0]["pool"], nics[0]["network"]
+    if not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", n) for n in (pool, network)):
+        raise Unknown()
+    poolmeta, bridge = api("/storage-pools/" + pool), api("/networks/" + network)
+    if (poolmeta.get("name") != pool or poolmeta.get("status") != "Created" or not poolmeta.get("driver") or
+            bridge.get("name") != network or bridge.get("type") != "bridge" or bridge.get("managed") is not True or
+            bridge.get("status") != "Created"):
+        raise Unknown()
+    return pool, network
+
+
+def project_devices(project, pool, network, env):
+    expected = {"root": {"type": "disk", "path": "/", "pool": pool},
+                "eth0": {"type": "nic", "name": "eth0", "network": network}}
+    def snapshot():
+        p = api("/profiles/default?project=" + project)
+        if p.get("name") != "default" or p.get("config") != {} or not isinstance(p.get("devices"), dict):
+            raise Unknown()
+        return p["devices"]
+    initial = snapshot()
+    if any(key not in expected or val != expected[key] for key, val in initial.items()):
+        raise Unknown()
+    for key, device in expected.items():
+        if key not in initial:
+            run(["/usr/bin/incus", "profile", "device", "add", "default", key, device["type"],
+                 *[k+"="+v for k,v in device.items() if k != "type"], "--project", project], env)
+    if snapshot() != expected:
+        raise Unknown()
+
+
+def bootstrap_connector(spec):
+    ip, der = checked_connector(spec)
+    project, fp = spec["project"], spec["fingerprint"]
+    # Run exclusively within a previously reviewed missing/pristine transition.
+    # Refuse any sign of another operator configuring this daemon. Nothing is
+    # removed or adopted on conflict, including a certificate with other rights.
+    root = api("")
+    if (root.get("auth") != "trusted" or root["environment"].get("server_clustered") is not False or
+            root["config"].get("core.https_address") or root["config"].get("cluster.https_address") or
+            api("/projects") != ["/1.0/projects/default"] or api("/certificates") not in ([], None) or
+            api("/instances?all-projects=true") not in ([], None)):
+        raise Unknown()
+    addrs = subprocess.check_output(["/usr/sbin/ip", "-j", "address", "show"], env=ENV, timeout=5)
+    if len(addrs) > LIMIT or not any(addr.get("local") == ip for link in json.loads(addrs) for addr in link["addr_info"]):
+        raise Unknown()
+    pool, network = fresh_layout()
+    with tempfile.TemporaryDirectory(prefix="incus-onboarding-") as d:
+        env = dict(ENV, HOME=d, INCUS_CONF=d)
+        certpath = os.path.join(d, "client.crt")
+        with open(certpath, "x", encoding="ascii") as f:
+            f.write(ssl.DER_cert_to_PEM_cert(der))
+        # Never use a broad trust token or transfer the controller's private key.
+        run(["/usr/bin/incus", "project", "create", project, "-c", "restricted=true", "-c", "features.networks=false",
+             "-c", "features.profiles=true", "-c", "restricted.networks.access=" + network], env)
+        p = api("/projects/" + project)
+        if (p.get("name") != project or p["config"].get("restricted") != "true" or
+                p["config"].get("features.networks") == "true" or p["config"].get("features.profiles") != "true" or
+                p["config"].get("restricted.networks.access") != network):
+            raise Unknown()
+        project_devices(project, pool, network, env)
+        run(["/usr/bin/incus", "config", "trust", "add-certificate", certpath,
+             "--name", "onboarding-" + fp[:16], "--restricted", "--projects", project], env)
+    def verify():
+        cert = api("/certificates/" + fp)
+        if not (cert.get("fingerprint") == fp and cert.get("restricted") is True and
+                cert.get("type") == "client" and cert.get("projects") == [project]):
+            raise Unknown()
+    verify()
+    set_private_listener(spec["listen"])
+    verify()
+    if api("")["config"].get("core.https_address") != spec["listen"]:
+        raise Unknown()
+
+
+def transition(expected, observe, install_pkg, init, before_write, configure=None):
+    state, version = observe()
+    if (state, version) != expected:
+        return "changed", state, version
+    if state == "configured":
+        return "preserved", state, version
+    if state not in ("missing", "pristine"):
+        return "refused", state, version
+    before_write()
+    if state == "missing":
+        install_pkg(version)
+        state, version = observe()
+    if configure is not None and state != "pristine":
+        raise Unknown()  # installation unexpectedly produced a configured daemon
+    if state == "pristine":
+        init()
+        state, version = observe()
+    if state != "configured":
+        raise Unknown()
+    if configure is not None:
+        configure()
+    return "verified", state, version
+
+
+def apply(expected, digest, connector=None):
+    # A fixed, root-only file records unknown BEFORE touching APT/Incus. A lost
+    # response is not permission to repeat an install or delete partial state.
+    try:
+        os.mkdir(BASE, 0o700)
+    except FileExistsError:
+        pass
+    d = os.open(BASE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(d)
+        if st.st_uid or st.st_mode & 0o077:
+            raise Unknown()
+        f = os.open("operation", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=d)
+        try:
+            import stat
+            s = os.fstat(f)
+            if not stat.S_ISREG(s.st_mode) or s.st_uid or s.st_mode & 0o077 or s.st_nlink != 1:
+                raise Unknown()
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            history = os.read(f, 65537)
+            if len(history) > 64000:
+                raise Unknown()
+            # Unknown/partial intent requires operator examination. Inspection
+            # remains available even if this file is damaged.
+            if history and (not history.endswith(b"\n") or not history.splitlines()[-1].startswith(b"verified ")):
+                raise Unknown()
+            def record(tag):
+                raw = (tag + " " + digest + "\n").encode("ascii")
+                if os.write(f, raw) != len(raw):
+                    raise Unknown()
+                os.fsync(f)
+                os.fsync(d)
+                parent = os.open("/var/lib", os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(parent)
+                finally:
+                    os.close(parent)
+            result = transition(expected, inspect, install, initialize, lambda: record("unknown"),
+                                (lambda: bootstrap_connector(connector)) if connector else None)
+            if result[0] == "verified":
+                record("verified")
+            return result
+        finally:
+            os.close(f)
+    finally:
+        os.close(d)
+
+
+def main(args):
+    if os.geteuid() != 0 or len(args) not in (4, 5):
+        raise Unknown()
+    mode, expected, expected_version, nonce = args[:4]
+    connector = args[4] if len(args) == 5 else None
+    if len(args) == 5:
+        if mode != "apply" or expected not in ("missing", "pristine"):
+            raise Unknown()
+        checked_connector(connector)
+    if mode not in ("inspect", "apply") or not re.fullmatch("[a-f0-9]{64}", nonce):
+        raise Unknown()
+    if mode == "inspect":
+        result = ("observed", *inspect())
+    else:
+        if expected not in ("missing", "pristine", "configured") or not re.fullmatch(r"[0-9a-zA-Z.+:~-]{0,80}", expected_version):
+            raise Unknown()
+        result = apply((expected, expected_version), nonce, connector)
+    reply = dict(zip(("outcome", "state", "server_version"), result))
+    if result[1] == "configured":
+        env = api("")["environment"]
+        fingerprint = env.get("certificate_fingerprint", "")
+        if not re.fullmatch(r"[0-9a-f]{64}", fingerprint) or env.get("server_version") != result[2]:
+            raise Unknown()
+        reply["server_certificate_sha256"] = fingerprint
+        if connector is not None and result[0] == "verified":
+            public = ssl.PEM_cert_to_DER_cert(env["certificate"])
+            if not 0 < len(public) <= 8192 or hashlib.sha256(public).hexdigest() != fingerprint:
+                raise Unknown()
+            reply["enrolled_public_der"] = base64.b64encode(public).decode("ascii")
+    print(json.dumps(reply | {"nonce": nonce, "placement_eligible": False}))
+
+
+if __name__ == "__main__":
+    try:
+        raw = sys.stdin.buffer.read(16385)
+        if len(raw) > 16384:
+            raise Unknown()
+        main(json.loads(raw))
+    except Exception:
+        sys.exit("Onboarding outcome unknown; inspect the target before acting.")

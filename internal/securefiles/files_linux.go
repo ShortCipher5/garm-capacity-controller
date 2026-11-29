@@ -51,6 +51,11 @@ func LoadTLS(files TLSFiles) (*tls.Config, error) {
 	if err != nil {
 		return nil, ErrFile
 	}
+	return LoadTLSWithRootPEM(files, ca)
+}
+
+// LoadTLSWithRootPEM keeps client keys in owner-only files and uses only the supplied trust anchor.
+func LoadTLSWithRootPEM(files TLSFiles, ca []byte) (*tls.Config, error) {
 	cert, err := Read(files.Certificate, 1<<20)
 	if err != nil {
 		return nil, ErrFile

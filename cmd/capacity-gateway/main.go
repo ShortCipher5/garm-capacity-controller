@@ -23,14 +23,14 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hostmetrics"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
 
 type hostConfiguration struct {
-	Endpoint string               `json:"endpoint"`
-	Project  string               `json:"project"`
-	TLS      securefiles.TLSFiles `json:"tls"`
+	ObservationServerKeyPin string               `json:"observation_server_key_pin,omitempty"`
+	Endpoint                string               `json:"endpoint"`
+	Project                 string               `json:"project"`
+	TLS                     securefiles.TLSFiles `json:"tls"`
 }
 type garmConfiguration struct {
 	ManagedProxy      bool                 `json:"managed_proxy,omitempty"`
@@ -114,6 +114,9 @@ func serveOnListener(ctx context.Context, config configuration, provision, monit
 }
 
 func serveOnListeners(ctx context.Context, config configuration, provision, monitoring bool, listener, adminListener net.Listener) error {
+	if err := validateIncusObservationMode(config, provision); err != nil {
+		return err
+	}
 	defer listener.Close()
 	if err := validateCIHealthConfiguration(config); err != nil {
 		return err
@@ -240,7 +243,7 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 		if err != nil {
 			return err
 		}
-		client, err := incusapi.New(host.Endpoint, host.Project, credentials)
+		client, err := newConfiguredIncusClient(host, credentials)
 		if err != nil {
 			return err
 		}
@@ -510,6 +513,7 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 	return err
 }
 func main() {
+	observerConfigPath := flag.String("observer-config", "", "run only the protected GARM and Incus observation dashboard")
 	configPath := flag.String("config", "", "private gateway configuration file")
 	ciHealth := flag.Bool("allow-ci-health-timing", false, "enable explicitly enrolled read-only GitHub Actions timing observations")
 	ciHealthHistory := flag.Bool("allow-ci-health-retained-history", false, "reopen exactly reviewed dedicated CI history for the existing owner dashboard; never initializes or repairs")
@@ -529,11 +533,25 @@ func main() {
 	nativePlanning := flag.Bool("allow-native-discovery-planning", false, "allow separately approved SSH discovery and saved native resource configuration; no activation")
 	nativeAssets := flag.Bool("allow-native-asset-staging", false, "allow separately approved runtime asset transfer for exact existing native preparation targets; never activation")
 	nativePreparation := flag.Bool("allow-native-owner-preparation", false, "allow separately approved private configuration transfer and disabled owner preparation; never activation")
+	incusSetup := flag.Bool("allow-incus-host-setup", false, "allow separately reviewed Debian 13 Incus package installation and initialization on approved SSH targets")
 	firstboot := flag.Bool("allow-isolated-inventory-firstboot", false, "allow separately approved full-admin first-time isolated listener installation; changes host account, service and owned firewall")
 	bootstrap := flag.Bool("allow-prepared-host-bootstrap", false, "allow separately authorized installation on deployment-approved prepared hosts; no account creation or sshd changes")
 	sshInventory := flag.Bool("allow-read-only-ssh-inventory", false, "allow separately authorized pinned SSH inventory only; no installation or enrollment")
 	monitoring := flag.Bool("allow-experimental-monitoring", false, "allow periodic host utilization sampling into the admission usage history; monitoring data never gates admission, fits or retirement")
 	flag.Parse()
+	if selected, valid := observerModeSelection(flag.CommandLine, *observerConfigPath); selected {
+		if !valid {
+			fmt.Fprintln(os.Stderr, "observer configuration must run without other modes or flags")
+			os.Exit(1)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if runObserverDashboard(ctx, *observerConfigPath) != nil {
+			fmt.Fprintln(os.Stderr, "observation dashboard unavailable")
+			os.Exit(1)
+		}
+		return
+	}
 	raw, err := securefiles.Read(*configPath, 1<<20)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gateway configuration unavailable")
@@ -620,6 +638,13 @@ func main() {
 			os.Exit(1)
 		}
 		config.Admin.EnableNativeAssets = true
+	}
+	if *incusSetup {
+		if config.Admin == nil {
+			fmt.Fprintln(os.Stderr, "Incus host setup requires private admin configuration")
+			os.Exit(2)
+		}
+		config.Admin.EnableIncusSetup = true
 	}
 	if *firstboot {
 		if config.Admin == nil {

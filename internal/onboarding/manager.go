@@ -91,6 +91,13 @@ func (m *Manager) SetConnections(service *ConnectionService) { m.connections = s
 func (m *Manager) Connections() *ConnectionService           { return m.connections }
 func (m *Manager) resolve(ctx context.Context, id string) (context.Context, Observer, int64, func(), error) {
 	if observer, ok := m.profiles[id]; ok {
+		if deferred, ok := observer.(OpeningObserver); ok {
+			c, close, e := deferred.Open(ctx)
+			if e != nil || c == nil || close == nil {
+				return ctx, nil, 0, func() {}, ErrUnavailable
+			}
+			return ctx, c, 0, close, nil
+		}
 		return ctx, observer, 0, func() {}, nil
 	}
 	if m.connections != nil {
@@ -194,4 +201,10 @@ func (m *Manager) Probe(ctx context.Context, request Request) (Result, error) {
 		return Result{}, ErrUnavailable
 	}
 	return result, nil
+}
+
+// OpeningObserver resolves an allowlisted, immutable installation anchor once per discovery operation.
+type OpeningObserver interface {
+	Observer
+	Open(context.Context) (Observer, func(), error)
 }

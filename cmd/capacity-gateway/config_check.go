@@ -74,6 +74,9 @@ func checkStaticConfig(c configuration, provision bool) error {
 	if !loopback(c.Listen) || c.Controller == "" || strings.ContainsRune(c.Controller, 0) || c.Database == "" || c.IdentityFile == "" || len(c.Pools) == 0 || len(c.Hosts) == 0 {
 		return fail()
 	}
+	if validateIncusObservationMode(c, provision) != nil {
+		return fail()
+	}
 	if provision && (c.BootstrapMode != "gateway-owned-default-cloudinit/v1" || len(c.PreparationPools) != len(c.Pools) || len(c.SourceFingerprints) == 0) {
 		return fail()
 	}
@@ -137,7 +140,7 @@ func checkStaticConfig(c configuration, provision bool) error {
 		if e != nil {
 			return fail()
 		}
-		client, e := incusapi.New(h.Endpoint, h.Project, tls)
+		client, e := newConfiguredIncusClient(h, tls)
 		if e != nil {
 			return fail()
 		}
@@ -235,6 +238,11 @@ func checkStaticConfig(c configuration, provision bool) error {
 		}
 		write = bytes.TrimSpace(write)
 		if !validToken(write) || bytes.Equal(write, adminToken) {
+			return fail()
+		}
+	}
+	if a.EnableIncusSetup {
+		if _, _, e := loadIncusSetup(a); e != nil {
 			return fail()
 		}
 	}
@@ -402,7 +410,7 @@ func checkStaticConfig(c configuration, provision bool) error {
 			return fail()
 		}
 		for id, p := range a.IncusOnboarding.Targets {
-			if !admission.ValidOnboardingProfileID(id) || !admission.ValidConnectionEndpoint(p.Endpoint) {
+			if p.TrustFromSetup != "" || p.VerifiedServerName != "" || !admission.ValidOnboardingProfileID(id) || !admission.ValidConnectionEndpoint(p.Endpoint) {
 				return fail()
 			}
 			trust, e := onboardingTLS(p)
@@ -419,11 +427,13 @@ func checkStaticConfig(c configuration, provision bool) error {
 			if !admission.ValidOnboardingProfileID(id) {
 				return fail()
 			}
-			trust, e := onboardingTLS(p)
-			if e != nil {
-				return fail()
+			if p.TrustFromSetup != "" {
+				if _, e := setupProfileAnchor(a, id, p, nil); e != nil {
+					return fail()
+				}
+				continue
 			}
-			ic, e := incusapi.New(p.Endpoint, p.Project, trust)
+			ic, e := onboardingProfileClient(p)
 			if e != nil {
 				return fail()
 			}

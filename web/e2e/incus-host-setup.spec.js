@@ -1,0 +1,79 @@
+import {expect} from "@playwright/test";
+import {test} from "./fixtures.js";
+
+const token = "d".repeat(64);
+const digest = "b".repeat(64);
+const target = {target_id:"testhost", address:"192.0.2.20", port:22, admin_user:"setup",
+  host_key:"ssh-ed25519 fixture-public", admin_key_fingerprint:"SHA256:fixture", recipe_sha256:"a".repeat(64)};
+async function open(page) {
+  await page.goto("/");
+  await page.getByLabel("Admin read token").fill("a".repeat(64));
+  await page.getByRole("button",{name:"Connect read-only"}).click();
+  await page.getByRole("link",{name:"Servers",exact:true}).click();
+  await page.locator("#ssh-target-registration > summary").click();
+  const panel=page.getByRole("region",{name:"Install or configure Incus"});
+  await panel.getByLabel("Incus setup token").fill(token);
+  await panel.getByRole("button",{name:"Load targets and installation status"}).click();
+  await panel.getByLabel("Incus setup target").selectOption("testhost");
+  await expect(panel.getByLabel("Incus setup token")).toHaveValue("");
+  return panel;
+}
+async function inspect(panel) {
+  await panel.getByLabel("Incus setup token").fill(token);
+  await panel.getByRole("button",{name:"Inspect host without installing"}).click();
+  await expect(panel.getByLabel("Incus setup token")).toHaveValue("");
+}
+
+test("Add Server reviews the package and never replays a lost installation reply",async({page})=>{
+  const calls=[];
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    expect(route.request().headers().authorization).toBe("Bearer "+token);
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[target]}});
+    const body=route.request().postDataJSON();calls.push(body);
+    if(body.action==="apply")return route.abort();
+    return route.fulfill({json:{target_id:target.target_id,review_digest:digest,
+      report:{outcome:"observed",state:"missing",server_version:"6.0.4+deb13u1",placement_eligible:false}}});
+  });
+  const panel=await open(page);
+  await inspect(panel);
+  await expect(panel.getByText(/Debian package candidate: 6\.0\.4/)).toBeVisible();
+  const apply=panel.getByRole("button",{name:"Apply reviewed Incus setup"});
+  await expect(apply).toBeDisabled();
+  await panel.getByRole("checkbox").check();
+  await panel.getByLabel("Incus setup token").fill(token);
+  await apply.click();
+  await expect(panel.getByRole("status")).toContainText("Outcome unknown");
+  await expect(apply).toHaveCount(0);
+  expect(calls).toEqual([{target_id:"testhost",action:"inspect"},
+    {target_id:"testhost",action:"apply",review_digest:digest,confirm_install:true}]);
+});
+
+test("Add Server preserves an existing Incus and distinguishes a matched connector from placement",async({page})=>{
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[target]}});
+    expect(route.request().postDataJSON().action).toBe("inspect");
+    return route.fulfill({json:{target_id:target.target_id,review_digest:"",
+      connector_route:"authenticated_same_daemon",connector_profile:"fixture-project",report:{
+        outcome:"observed",state:"configured",server_version:"7.0.2",placement_eligible:false}}});
+  });
+  const panel=await open(page);
+  await inspect(panel);
+  await expect(panel.getByText(/Preserve this installation/)).toBeVisible();
+  await expect(panel.getByText(/authenticated and matched to this server via fixture-project/)).toBeVisible();
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+});
+
+test("Add Server shows the exact scope and does not advance an unmatched daemon to enrollment",async({page})=>{
+  const fp = "1".repeat(64);
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[{...target,bootstrap:{project:"runner-scope",listen:"10.40.0.7:8443",client_certificate_sha256:fp}}]}});
+    return route.fulfill({json:{target_id:target.target_id,review_digest:"",connector_route:"unavailable_or_mismatch",report:{outcome:"observed",state:"configured",server_version:"6.0.4",placement_eligible:false}}});
+  });
+  const panel=await open(page);
+  await expect(panel.getByText("runner-scope",{exact:true})).toBeVisible();
+  await expect(panel.getByText("10.40.0.7:8443",{exact:true})).toBeVisible();
+  await expect(panel.getByText(fp,{exact:true})).toBeVisible();
+  await inspect(panel);
+  await expect(panel.getByText(/could not verify/)).toBeVisible();
+  await expect(panel.getByRole("link",{name:/Continue to server discovery/})).toHaveCount(0);
+});

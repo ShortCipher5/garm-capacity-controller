@@ -28,6 +28,22 @@ func TestStaticConfigCheckIsLocalAndDoesNotCreateDatabase(t *testing.T) {
 	if _, e := os.Stat(c.IdentityFile); !os.IsNotExist(e) {
 		t.Fatal("preflight touched identity", e)
 	}
+	read := filepath.Join(dir, "admin.read")
+	if e := os.WriteFile(read, []byte(strings.Repeat("1", 64)), 0600); e != nil {
+		t.Fatal(e)
+	}
+	c.Admin = &adminConfiguration{Listen: "127.0.0.1:9443", TLS: keys.serverFiles, TokenFile: read}
+	if e := checkStaticConfig(c, false); e != nil {
+		t.Fatal("valid admin preflight", e)
+	}
+	c.Admin.EnableIncusSetup = true
+	if checkStaticConfig(c, false) == nil {
+		t.Fatal("enabled SSH install with no private target configuration passed preflight")
+	}
+	if _, e := os.Stat(db); !os.IsNotExist(e) {
+		t.Fatal("preflight touched database", e)
+	}
+	c.Admin = nil
 	c.Listen = "0.0.0.0:8443"
 	if checkStaticConfig(c, false) == nil {
 		t.Fatal("non-loopback accepted")

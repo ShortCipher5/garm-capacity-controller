@@ -21,8 +21,8 @@ with open(sys.argv[1], "rb") as source:
 interface = fixture["provider"]["interface_version"]
 kind = fixture["provider"]["instance_type"]
 minutes = fixture["pool"]["runner_bootstrap_timeout"]
-if interface not in ("v0.1.0", "v0.1.1"):
-    sys.exit("Unexpected external provider protocol")
+if interface != "v0.1.0":
+    sys.exit("The pinned provider fixture must use v0.1.0; v0.1.1 is the negative control")
 if kind != "container" or type(minutes) is not int or minutes != 3:
     sys.exit("Expected a container and a stock bootstrap timeout of three minutes")
 pathlib.Path(sys.argv[2]).write_text(

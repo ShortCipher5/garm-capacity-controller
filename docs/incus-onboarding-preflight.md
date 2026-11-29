@@ -47,6 +47,8 @@ and TLS-verification bypasses are not enabled. Use credentials restricted to the
 required read capability where the installed server supports it; no credential
 provisioning or permission elevation is performed by this feature.
 
+If an existing Incus daemon has a DNS-only certificate but the controller must dial a fixed private IP, set `verified_server_name` on the **static** profile to the exact DNS SAN, `endpoint` to the reviewed literal IP and HTTPS port, and `server_key_sha256` to the independently enrolled lowercase SHA-256 of the server public key (SPKI). The name is used for TLS verification, not DNS resolution. The same checks apply during Add Server and subsequent discovery: an accepted CA chain, exact DNS SAN (not a wildcard match), pinned public key, and a client certificate; Add Server also compares the full certificate and daemon version against the pinned SSH inspection. This does not establish remote trust, open a listener, or activate placement. Dynamic connection targets do not accept this field.
+
 Discovery is available with the separate admin read token but makes no Incus
 request. Probe execution is off by default. It requires `--allow-experimental-onboarding-probes`,
 the independent `admin.management_token_file`, and an explicit per-action token
