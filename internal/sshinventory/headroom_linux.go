@@ -11,6 +11,7 @@ import (
 // Headroom describes the pinned SSH target's OS and root filesystem. It is
 // deliberately not an input type to admission or scaling.
 type Headroom struct {
+	BootID             string    `json:"-"`
 	ObservedAt         time.Time `json:"observed_at"`
 	CPUIdleBasisPoints *uint64   `json:"cpu_idle_basis_points,omitempty"`
 	CPUWindowMillis    int64     `json:"cpu_window_ms"`
@@ -58,4 +59,27 @@ func parseHeadroom(data []byte, now time.Time) (Headroom, error) {
 		return Headroom{}, e
 	}
 	return Headroom{ObservedAt: t, CPUIdleBasisPoints: idle, CPUWindowMillis: w, LogicalCPUs: v.LogicalCPUs, RAMMiB: v.RAMMiB, AvailableRAMMiB: v.AvailableRAMMiB, RootDiskMiB: v.RootDiskMiB, RootAvailableMiB: v.RootAvailableMiB}, nil
+}
+
+// BoundHeadroomClient only issues the fixed unprivileged boot-aware probe.
+type BoundHeadroomClient struct{ Client *Client }
+
+func (b BoundHeadroomClient) ReadHeadroom(ctx context.Context) (Headroom, error) {
+	data, e := b.Client.runFixed(ctx, hostinventory.BoundHeadroomCommand, "")
+	if e != nil {
+		return Headroom{}, e
+	}
+	return parseBoundHeadroom(data, time.Now().UTC())
+}
+func parseBoundHeadroom(data []byte, at time.Time) (Headroom, error) {
+	p := strings.SplitN(string(data), "\n", 3)
+	if len(p) != 3 || p[0] != hostinventory.BoundHeadroomCommand || !hostinventory.ValidBootID(p[1]) {
+		return Headroom{}, ErrInventory
+	}
+	out, e := parseHeadroom([]byte(p[2]), at)
+	if e != nil {
+		return Headroom{}, e
+	}
+	out.BootID = p[1]
+	return out, nil
 }

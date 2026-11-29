@@ -76,11 +76,7 @@ func (s DirFilesystemScope) Valid() bool {
 		s.MountNamespace == 0 || s.MountID == 0 || s.DeviceMajor == 0 {
 		return false
 	}
-	if !nonzeroLowerHex(s.HostFingerprint) || s.BootID[8] != '-' || s.BootID[13] != '-' || s.BootID[18] != '-' || s.BootID[23] != '-' {
-		return false
-	}
-	compact := strings.ReplaceAll(s.BootID, "-", "")
-	if len(compact) != 32 || !nonzeroLowerHex(compact) {
+	if !nonzeroLowerHex(s.HostFingerprint) || !ValidBootID(s.BootID) {
 		return false
 	}
 	for i, r := range s.StoragePool {
@@ -110,4 +106,9 @@ func nonzeroLowerHex(s string) bool {
 		}
 	}
 	return false
+}
+
+// ValidBootID checks only canonical kernel identity syntax, never provenance.
+func ValidBootID(id string) bool {
+	return len(id) == 36 && id[8] == '-' && id[13] == '-' && id[18] == '-' && id[23] == '-' && len(strings.ReplaceAll(id, "-", "")) == 32 && nonzeroLowerHex(strings.ReplaceAll(id, "-", ""))
 }

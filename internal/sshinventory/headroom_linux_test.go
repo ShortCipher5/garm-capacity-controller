@@ -55,3 +55,19 @@ func TestPinnedHeadroomCommandEndToEnd(t *testing.T) {
 		t.Fatal(got, e)
 	}
 }
+
+func TestBoundHeadroomWireRejectsMissingIdentity(t *testing.T) {
+	at := time.Now().UTC().Truncate(time.Millisecond)
+	base := "garm-host-headroom-v1\n" + strconv.FormatInt(at.UnixMilli(), 10) + "\n1000\n0\n" + sample
+	boot := "00000000-0000-4000-8000-000000000001"
+	wire := "garm-host-headroom-boot-v1\n" + boot + "\n" + base
+	got, e := parseBoundHeadroom([]byte(wire), at)
+	if e != nil || got.BootID != boot || got.RootDiskMiB == nil {
+		t.Fatal(got, e)
+	}
+	for _, bad := range []string{base, strings.Replace(wire, boot, "", 1), strings.Replace(wire, boot, "00000000-0000-0000-0000-000000000000", 1), wire + "x"} {
+		if _, e := parseBoundHeadroom([]byte(bad), at); e == nil {
+			t.Fatal("malformed/unbound headroom accepted")
+		}
+	}
+}

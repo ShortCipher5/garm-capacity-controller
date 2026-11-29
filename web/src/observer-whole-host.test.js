@@ -26,3 +26,34 @@ test("actual observer dashboard distinguishes OS, unavailable pool, stale data a
   assert.match(rows[1],/stale/);assert.doesNotMatch(rows[1],/999/);assert.match(ids.hosts.children[0].textContent,/No Incus/);
   doc.hidden=true;tick();assert.equal(requests,1);doc.hidden=false;tick();assert.equal(requests,2);
 });
+
+test("exact pool counters stay decimal, expire with auto-refresh off, and never reuse root values", async () => {
+  const html = readFileSync(new URL("../../internal/observerview/dashboard.html", import.meta.url), "utf8");
+  const js = readFileSync(new URL("../../internal/observerview/dashboard.js", import.meta.url), "utf8");
+  const item = () => ({children: [], handlers: {}, append(...v){this.children.push(...v)},replaceChildren(){this.children=[]},addEventListener(k,f){this.handlers[k]=f},click(){return this.handlers.click()}});
+  const ids = Object.fromEntries([...html.matchAll(/ id="([^"]+)"/g)].map(m => [m[1], item()]));
+  ids.token.value = "ab".repeat(32);
+  ids.auto.checked = false;
+  const now = Date.now(), stamp = n => new Date(n).toISOString();
+  const pool = {name:"exact-pool", total_bytes:"9007199254740993",available_bytes:"0",observed_at:stamp(now - 2000),expires_at:stamp(now + 15000)};
+  const row = (name, disk) => ({host:name,status:"partial",sample:{root_available_mib:9090},runner_storage_status:"observed",runner_pool:disk});
+  let requests = 0;
+  const timers = [];
+  vm.runInNewContext(js, {
+    document:{hidden:false,getElementById:id=>ids[id],createElement:item},
+    setInterval:()=>{},clearTimeout:()=>{},setTimeout:(f,ms)=>{timers.push({f,ms});return 1},
+    fetch:async()=> {requests++;return {status:200,json:async()=>({mode:"observation_only",observed_at:stamp(now),whole_hosts:[
+      row("ok",pool),row("expired",{...pool,expires_at:stamp(now-500)}),row("bad",{...pool,available_bytes:"9007199254740994"}),row("number",{...pool,total_bytes:42})
+    ]})}}
+  });
+  await ids.refresh.click();
+  const rendered = ids.headroom.children;
+  assert.equal(requests,1);assert.equal(timers.length,1);assert.ok(timers[0].ms>0 && timers[0].ms<=15000);
+  assert.ok(rendered[0].textContent.includes("0 of " + BigInt(pool.total_bytes).toLocaleString() + " bytes available"));
+  for(const r of rendered.slice(1)) assert.match(r.textContent,/Runner storage pool: unavailable/);
+  timers[0].f();
+  assert.match(rendered[0].textContent,/Runner storage pool: unavailable/);
+  assert.doesNotMatch(rendered[0].textContent,/bytes available/);
+  assert.match(rendered[0].textContent,/9,?090 MiB/);
+  assert.equal(requests,1);
+});

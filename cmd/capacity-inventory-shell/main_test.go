@@ -36,3 +36,17 @@ func TestHeadroomRequiresExactCommandAndEmptyInput(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestBootBoundHeadroomIsReadOnlyAndSelectorFree(t *testing.T) {
+	const cmd = "garm-host-headroom-boot-v1"
+	args := []string{"-c", "garm-inventory-v1"}
+	for _, v := range []struct{ cmd, in string }{{cmd + " --pool test", ""}, {cmd, "/some/path"}} {
+		if run(args, v.cmd, strings.NewReader(v.in), &bytes.Buffer{}) == nil {
+			t.Fatal("accepted caller selector")
+		}
+	}
+	var out bytes.Buffer
+	if e := run(args, cmd, strings.NewReader(""), &out); e != nil || !strings.HasPrefix(out.String(), cmd+"\n") || !strings.Contains(out.String(), "\ngarm-host-headroom-v1\n") {
+		t.Fatal("boot capture unavailable", e)
+	}
+}

@@ -3,10 +3,11 @@ package observerview
 import (
 	"context"
 	"errors"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/sshinventory"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/sshinventory"
 )
 
 const hostInterval = 30 * time.Second
@@ -18,6 +19,7 @@ type HeadroomSource interface {
 type HeadroomRow struct {
 	Host                string                 `json:"host"`
 	LastObservedAt      *time.Time             `json:"last_observed_at,omitempty"`
+	RunnerPool          *PoolHeadroom          `json:"runner_pool,omitempty"`
 	RunnerStorageStatus string                 `json:"runner_storage_status"`
 	Status              string                 `json:"status"`
 	Sample              *sshinventory.Headroom `json:"sample,omitempty"`
@@ -25,6 +27,7 @@ type HeadroomRow struct {
 type headroomTarget struct {
 	host   string
 	source HeadroomSource
+	pool   *ReviewedPoolSource
 }
 type HeadroomCache struct {
 	targets []headroomTarget
@@ -33,6 +36,18 @@ type HeadroomCache struct {
 }
 
 func NewHeadroomCache(src map[string]HeadroomSource) (*HeadroomCache, error) {
+	return NewReviewedHeadroomCache(src, nil)
+}
+
+func NewReviewedHeadroomCache(src map[string]HeadroomSource, pools map[string]ReviewedPoolSource) (*HeadroomCache, error) {
+	if len(pools) > len(src) {
+		return nil, errors.New("unmatched disk source")
+	}
+	for id, p := range pools {
+		if src[id] == nil || !p.Reader.MatchesReview(p.Review) {
+			return nil, errors.New("unmatched disk review")
+		}
+	}
 	if len(src) > 8 {
 		return nil, errors.New("too many whole-host sources")
 	}
@@ -41,11 +56,19 @@ func NewHeadroomCache(src map[string]HeadroomSource) (*HeadroomCache, error) {
 		if !hostID.MatchString(id) || s == nil {
 			return nil, errors.New("invalid whole-host source")
 		}
-		c.targets = append(c.targets, headroomTarget{id, s})
+		t := headroomTarget{host: id, source: s}
+		if p, ok := pools[id]; ok {
+			t.pool = &p
+		}
+		c.targets = append(c.targets, t)
 	}
 	sort.Slice(c.targets, func(i, j int) bool { return c.targets[i].host < c.targets[j].host })
 	for _, t := range c.targets {
-		c.rows = append(c.rows, HeadroomRow{Host: t.host, Status: "pending", RunnerStorageStatus: "unavailable_unbound_pool"})
+		status := "unavailable_unbound_pool"
+		if t.pool != nil {
+			status = "unavailable"
+		}
+		c.rows = append(c.rows, HeadroomRow{Host: t.host, Status: "pending", RunnerStorageStatus: status})
 	}
 	return c, nil
 }
@@ -72,15 +95,33 @@ func (c *HeadroomCache) poll(ctx context.Context) {
 	for i, t := range c.targets {
 		wg.Go(func() {
 			data, e := t.source.ReadHeadroom(ctx)
+			osOK := e == nil && ctx.Err() == nil && !data.ObservedAt.IsZero()
+			var disk *PoolHeadroom
+			if t.pool != nil && osOK && data.BootID == t.pool.Review.Scope.BootID && time.Since(data.ObservedAt) <= staleAfter && !data.ObservedAt.After(time.Now().Add(time.Second)) {
+				diskCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+				reading, err := t.pool.Reader.Read(diskCtx, t.pool.Review)
+				stop()
+				if err == nil {
+					disk = projectPool(*t.pool, reading, time.Now().UTC())
+				}
+			}
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			r := &c.rows[i]
-			if e != nil || ctx.Err() != nil || data.ObservedAt.IsZero() {
+			if t.pool != nil {
+				r.RunnerPool = nil
+				r.RunnerStorageStatus = "unavailable"
+			}
+			if !osOK {
 				r.Status = "unavailable"
 				return
 			}
 			r.Sample = &data
 			r.LastObservedAt = &data.ObservedAt
+			if disk != nil && ctx.Err() == nil {
+				r.RunnerPool = disk
+				r.RunnerStorageStatus = "observed"
+			}
 			r.Status = "observed"
 			if data.CPUIdleBasisPoints == nil || data.AvailableRAMMiB == nil || data.RootAvailableMiB == nil || data.LogicalCPUs == nil || data.RAMMiB == nil || data.RootDiskMiB == nil {
 				r.Status = "partial"
@@ -102,6 +143,10 @@ func (c *HeadroomCache) snapshot(now time.Time) []HeadroomRow {
 		}
 		if rows[i].Status == "stale" || rows[i].Status == "unavailable" {
 			rows[i].Sample = nil
+		}
+		if d := r.RunnerPool; d != nil && (rows[i].Sample == nil || now.Before(d.ObservedAt) || !now.Before(d.ExpiresAt)) {
+			rows[i].RunnerPool = nil
+			rows[i].RunnerStorageStatus = "unavailable"
 		}
 	}
 	return rows

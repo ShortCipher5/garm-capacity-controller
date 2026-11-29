@@ -14,6 +14,25 @@ import (
 
 const HeadroomCommand = "garm-host-headroom-v1"
 
+const BoundHeadroomCommand = "garm-host-headroom-boot-v1"
+
+// A separately authenticated kernel boot ID lets the controller reject a pool
+// measurement from a different OS boot. It is not evidence of mount custody.
+func WriteBoundHeadroom(w io.Writer) error {
+	b, err := readBounded("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return err
+	}
+	id := strings.TrimSpace(string(b))
+	if !ValidBootID(id) {
+		return fmt.Errorf("invalid boot ID")
+	}
+	if _, err = fmt.Fprintf(w, "%s\n%s\n", BoundHeadroomCommand, id); err != nil {
+		return err
+	}
+	return WriteHeadroom(w)
+}
+
 type cpuTimes [8]uint64
 
 func readTimes(r io.Reader) (cpuTimes, bool) {

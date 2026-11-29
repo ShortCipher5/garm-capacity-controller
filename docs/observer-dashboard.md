@@ -82,3 +82,32 @@ observation unavailable; the dashboard does not show it as current.
 - A VM shows the VM operating system, not its hypervisor. A container view must
   not be presented as a physical-host measurement. These data have no authority
   to register a runner, reserve capacity, change a pool, or affect scheduling.
+
+**Optional exact runner-pool reading.** The protected observer config can also
+supply `reviewed_runner_pools` (zero to eight items, at most one per whole
+host). Each item has `ssh_target_review_sha256` (the reviewed SSH inventory
+target's `review_digest`) and `route` (the existing reviewed remote-runner-disk
+route object). Use the same host ID in the route and `whole_hosts`. The digest
+pins the host ID, literal SSH endpoint, user, host key and credential reference;
+do not copy a digest from another host. Configure an independently authenticated
+exact-pool endpoint and dedicated mTLS client key. Do not point this at the
+native Incus metrics endpoint, GARM or a general filesystem exporter. Reviewed
+route configuration and trust requirements are the same as for
+`remote_runner_disk` in the gateway.
+
+Only enrolled hosts use the fixed selector-free `garm-host-headroom-boot-v1`
+SSH probe. Its current boot identity must agree with the exact-pool enrollment
+before a worker sends one bounded (three seconds within the existing twelve
+second deadline) mTLS challenge. The gateway validates scope, route, peer,
+response challenge and freshness. The browser only reads cached snapshots.
+An accepted observation reports pool name and independent timestamps, and total
+and available bytes as decimal strings, including a genuine zero available.
+Absent, expired, unreachable or rebooted sources never inherit root or guest
+counters. Replace stale enrollments through the normal reviewed configuration
+path. There is no service discovery, privileged SSH command or effect on scaling.
+
+The reader is usable with a qualified producer. The bundled inherited-FD sender
+still refuses to serve if independent live daemon-to-directory custody cannot be
+established. An arbitrary pathname, bare FD, standalone certificate or boot ID
+is not proof. This implementation verifies the receiver using a disposable
+mutually authenticated peer; it does not claim production sender qualification.

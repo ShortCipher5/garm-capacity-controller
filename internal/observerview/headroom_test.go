@@ -82,3 +82,19 @@ func TestSampleWorkerStopsOnCancellation(t *testing.T) {
 		t.Fatal("worker leaked")
 	}
 }
+
+func TestExpiredPoolDoesNotSuppressRootOrLeakCounts(t *testing.T) {
+	at := time.Now().UTC()
+	root := int64(32)
+	row := HeadroomRow{Host: "abc", Status: "partial", RunnerStorageStatus: "observed", Sample: &sshinventory.Headroom{ObservedAt: at, RootAvailableMiB: &root}, RunnerPool: &PoolHeadroom{"pool", at, at.Add(time.Second), "99999", "88888"}}
+	c := &HeadroomCache{rows: []HeadroomRow{row}}
+	for _, when := range []time.Time{at.Add(-time.Second), at.Add(time.Second)} {
+		got := c.snapshot(when)[0]
+		if got.RunnerStorageStatus != "unavailable" || got.RunnerPool != nil || got.Sample == nil || *got.Sample.RootAvailableMiB != root {
+			t.Fatal(got)
+		}
+	}
+	if c.snapshot(at)[0].RunnerPool == nil {
+		t.Fatal("snapshot mutated cached row")
+	}
+}
