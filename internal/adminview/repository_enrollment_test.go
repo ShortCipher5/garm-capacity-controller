@@ -26,7 +26,7 @@ type stockRepoEnrollmentFixture struct {
 func (s *stockRepoEnrollmentFixture) StockRepositoryEnrollmentEnabled() bool { return true }
 func (s *stockRepoEnrollmentFixture) ReviewStockRepository(context.Context, int64) (garmmanagement.StockRepositoryReview, error) {
 	s.calls++
-	return garmmanagement.StockRepositoryReview{GitHubRepositoryID: "42", GitHubOwnerID: "3", Owner: "example", Name: ".github", Revision: strings.Repeat("a", 64), PoolStagingAvailable: true, GroupID: fixtureStockGroup}, nil
+	return garmmanagement.StockRepositoryReview{GitHubRepositoryID: "42", GitHubOwnerID: "3", Owner: "example", Name: ".github", Revision: strings.Repeat("a", 64), PoolStagingAvailable: true, GroupID: fixtureStockGroup, Readiness: "ready"}, nil
 }
 func (s *stockRepoEnrollmentFixture) ConfirmStockRepository(context.Context, int64, string, bool) (garmmanagement.RepositoryEnrollment, error) {
 	s.calls++
@@ -96,7 +96,7 @@ func TestStockRepositoryRouteRequiresWriteRoleAndSameOrigin(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if w := req("POST", rw, "", valid); w.Code != 200 || !strings.Contains(w.Body.String(), `"budget_policy_revision":1`) {
+	if w := req("POST", rw, "", valid); w.Code != 200 || !strings.Contains(w.Body.String(), `"budget_policy_revision":1`) || !strings.Contains(w.Body.String(), `"registration_readiness":"ready"`) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	rev := strings.Repeat("a", 64)

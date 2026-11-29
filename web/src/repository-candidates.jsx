@@ -43,6 +43,16 @@ export function RepositoryCandidates({read, registrationAvailable=false}) {
     } catch(e) { if(!ctrl.signal.aborted){setPromotion(null);setMessage(e.message);} }
     finally {if(live.current===ctrl){live.current=null;setBusy(false);}}
   }
+  const readiness=registration?.registration_readiness;
+  const readinessMessage={
+    ready:"GARM preflight passed. The private hook secret is readable; delivery still needs verification.",
+    recorded:"Recorded registration and exact GARM UUID verified. No new registration is needed.",
+    reconcile:"A prior outcome or journal hold needs reconciliation before another write.",
+    existing_unconfirmed:"No authoritative registration receipt for this existing pool. Matching names cannot link it.",
+    duplicate:"GARM returned a matching row without an authoritative registration receipt. No registration will be attempted.",
+    garm_unavailable:"GARM preflight failed. Verify the controller version, App credential and access to the repository API.",
+    webhook_secret_unavailable:"The private webhook secret is unavailable. Correct its owner-only file before registration."
+  }[readiness];
   const item=rows?.find(r=>r.github_id===selected);
   return <section className="card" aria-label="GitHub repository onboarding"><h3>Link a GitHub repository</h3>
     <p>Discover repositories visible to the configured GitHub App. This step does not register repositories, create webhooks or allocate runners.</p>
@@ -60,8 +70,9 @@ export function RepositoryCandidates({read, registrationAvailable=false}) {
         {registration && <>
           <p>Reviewed target: {registration.owner}/{registration.name} ({registration.github_id}).</p>
           {registration.existing_pool_id && <p>Approved existing disabled pool: {registration.existing_pool_id}. Staging will not create or change it.</p>}
-          {!registration.existing_pool_id&& <button type="button" disabled={busy||!!result} onClick={()=>change("register")}>Confirm stock GARM registration</button>}
-          <button type="button" disabled={busy||!!result} onClick={()=>change("recover")}>{registration.existing_pool_id?"Verify recorded GARM registration":"Reconcile recorded registration"}</button>
+          {readinessMessage && <p role="status">{readinessMessage}</p>}
+          {!registration.existing_pool_id && (!readiness||readiness==="ready")&& <button type="button" disabled={busy||!!result} onClick={()=>change("register")}>Confirm stock GARM registration</button>}
+          {(!readiness||readiness==="recorded"||readiness==="reconcile") && <button type="button" disabled={busy||!!result} onClick={()=>change("recover")}>{registration.existing_pool_id?"Verify recorded GARM registration":"Reconcile recorded registration"}</button>}
         </>}
         {result && <p role="status">Registered in GARM as {result.repository_id}. {result.pool_staged ? `${result.existing_pool ? "Existing disabled pool" : "Disabled pool"}: ${result.pool_id}.` : "No pool staged."} {promotion?.budget_attached?"Group membership recorded.":result.budget_staged?"Budget membership staged. Live policy unchanged.":"No budget membership staged in this review."} GitHub identity was checked separately. No runners activated.</p>}
         {result && registration?.pool_staging_available && !result.pool_staged && <button type="button" disabled={busy} onClick={()=>change("stage")}>{registration.existing_pool_id?"Stage approved existing pool":"Stage disabled pool"}</button>}

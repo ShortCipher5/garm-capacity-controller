@@ -56,3 +56,13 @@ test("promotion sends only a server review and never reports a pool activation",
   await assert.rejects(submitRepositoryEnrollment(secret,input,{fetcher:async()=>({ok:true,json:async()=>({...received,active:true})})}),/confirmation unavailable/);
  }
 });
+
+test("repository readiness admits only server-owned statuses",async()=>{
+ const reviewed={github_id,owner:"example",name:".github",github_owner_id:"7",revision,pool_staging_available:true,group_id:group,budget_policy_revision:9};
+ const response=(v)=>async()=>({ok:true,json:async()=>v});
+ for (const registration_readiness of ["ready","recorded","reconcile","existing_unconfirmed","duplicate","garm_unavailable","webhook_secret_unavailable"]){
+   const v={...reviewed,registration_readiness};
+   assert.deepEqual(await submitRepositoryEnrollment(secret,{action:"review",github_id},{fetcher:response(v)}),v);
+ }
+ await assert.rejects(submitRepositoryEnrollment(secret,{action:"review",github_id},{fetcher:response({...reviewed,registration_readiness:"untrusted value"})}),/Invalid registration readiness/);
+});

@@ -62,7 +62,7 @@ test(`operator reviews, ${existing ? "selects an existing" : "creates a"} disabl
     expect(v.github_id).toBe(github_id);
     actions.push(v.action);
     if(v.action==="review"){
-      await route.fulfill({json:{github_id,github_owner_id:"72",owner:"demo",name:"new-project",revision:rev,pool_staging_available:true,group_id:group,budget_policy_revision:6,...(existing?{existing_pool_id:pool}:{})}});
+      await route.fulfill({json:{github_id,github_owner_id:"72",owner:"demo",name:"new-project",revision:rev,registration_readiness:existing?"recorded":"ready",pool_staging_available:true,group_id:group,budget_policy_revision:6,...(existing?{existing_pool_id:pool}:{})}});
       return;
     }
     expect(v.revision).toBe(rev);

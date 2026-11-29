@@ -24,6 +24,7 @@ export async function submitRepositoryEnrollment(token,request,{signal,fetcher=g
  const v=await response.json();
  if(v?.github_id!==github_id)throw new Error("Repository response did not match the reviewed target.");
  if(action==="review"){
+  if(v.registration_readiness!==undefined&&!["ready","recorded","reconcile","existing_unconfirmed","duplicate","garm_unavailable","webhook_secret_unavailable"].includes(v.registration_readiness))throw new Error("Invalid registration readiness.");
   if(!canonicalID(v.github_owner_id)||!slug(v.owner)||!slug(v.name)||!revision(v.revision)||typeof v.pool_staging_available!=="boolean"||!Number.isSafeInteger(v.budget_policy_revision)||v.budget_policy_revision<0||v.pool_staging_available&&!uuid(v.group_id)||v.existing_pool_id!==undefined&&(!v.pool_staging_available||!uuid(v.existing_pool_id)))throw new Error("Invalid registration review.");
  } else if(action==="inspect_stage"){
   if(!uuid(v.repository_id)||!uuid(v.pool_id)||!uuid(v.group_id)||v.active!==false||typeof v.policy_member!=="boolean"||typeof v.promotion_adapter_available!=="boolean"||!Number.isSafeInteger(v.staged_policy_revision)||v.staged_policy_revision<0||!Number.isSafeInteger(v.budget_policy_revision)||v.budget_policy_revision<0)throw new Error("Stage status unavailable.");

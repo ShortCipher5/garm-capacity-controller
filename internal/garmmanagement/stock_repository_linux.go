@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -111,7 +112,18 @@ type StockRepositoryReview struct {
 	PoolStagingAvailable bool   `json:"pool_staging_available"`
 	GroupID              string `json:"group_id,omitempty"`
 	ExistingPoolID       string `json:"existing_pool_id,omitempty"`
+	Readiness            string `json:"registration_readiness"`
 }
+
+const (
+	stockReviewReady               = "ready"
+	stockReviewAcknowledged        = "recorded"
+	stockReviewReconcile           = "reconcile"
+	stockReviewExistingUnconfirmed = "existing_unconfirmed"
+	stockReviewDuplicate           = "duplicate"
+	stockReviewGarmUnavailable     = "garm_unavailable"
+	stockReviewSecretUnavailable   = "webhook_secret_unavailable"
+)
 
 func (m *Manager) ReviewStockRepository(ctx context.Context, id int64) (StockRepositoryReview, error) {
 	with, ok := m.remote.(*StockRepositoryWriter)
@@ -122,8 +134,8 @@ func (m *Manager) ReviewStockRepository(ctx context.Context, id int64) (StockRep
 	if e != nil {
 		return StockRepositoryReview{}, e
 	}
-	// Do not require the GARM row to be absent for a review. An exact confirmed
-	// historic operation can be presented again, but cannot dispatch twice.
+	// A confirmed operation is reviewable without a duplicate scan. Unknown
+	// outcomes stay distinct from an existing row or an incomplete preflight.
 	v := StockRepositoryReview{GitHubRepositoryID: strconv.FormatInt(id, 10), GitHubOwnerID: strconv.FormatInt(p.StockOwnerID, 10), Owner: p.StockOwner, Name: p.StockName, Revision: with.reviewRevision(p)}
 	if with.pool != nil {
 		v.PoolStagingAvailable = true
@@ -131,6 +143,61 @@ func (m *Manager) ReviewStockRepository(ctx context.Context, id int64) (StockRep
 		if x := with.existingSelection(id); x != nil {
 			v.ExistingPoolID = x.PoolID
 		}
+	}
+	if err := m.enter(ctx); err != nil {
+		return StockRepositoryReview{}, err
+	}
+	defer m.leave()
+	r, _, hash, err := m.linkIntent(p)
+	if err != nil {
+		return StockRepositoryReview{}, err
+	}
+	raw, seen, err := m.journal.replay(ctx, r.RequestID, hash)
+	switch {
+	case err != nil && !errors.Is(err, ErrBlocked) && !errors.Is(err, ErrRequestConflict):
+		return StockRepositoryReview{}, err
+	case err != nil:
+		v.Readiness = stockReviewReconcile
+	case seen:
+		existing, e := decodeEnrollment(raw, r, true)
+		if e != nil || !existing.StockBindingObserved || with.verifyAcknowledgedStockRepository(ctx, existing) != nil || (v.ExistingPoolID != "" && with.existingSelection(id).RepositoryID != existing.RepositoryID) {
+			v.Readiness = stockReviewReconcile
+		} else {
+			v.Readiness = stockReviewAcknowledged
+		}
+	case v.ExistingPoolID != "":
+		v.Readiness = stockReviewExistingUnconfirmed
+	default:
+		state, e := m.Status(ctx)
+		if e != nil {
+			return StockRepositoryReview{}, e
+		}
+		if state.WriteBlocked {
+			v.Readiness = stockReviewReconcile
+			break
+		}
+		_, e = with.secret(ctx)
+		if e != nil {
+			v.Readiness = stockReviewSecretUnavailable
+			break
+		}
+		// A changed GitHub identity must not be mislabeled as a stock
+		// duplicate because both checks can return ErrManagementConflict.
+		if e = with.check(ctx, p); e != nil {
+			return StockRepositoryReview{}, e
+		}
+		e = with.ReviewStockRepositoryCreate(ctx, with.repositoryIdentity(p), with.recipe)
+		switch {
+		case errors.Is(e, garmapi.ErrManagementConflict):
+			v.Readiness = stockReviewDuplicate
+		case e != nil:
+			v.Readiness = stockReviewGarmUnavailable
+		default:
+			v.Readiness = stockReviewReady
+		}
+	}
+	if ctx.Err() != nil {
+		return StockRepositoryReview{}, ctx.Err()
 	}
 	return v, nil
 }

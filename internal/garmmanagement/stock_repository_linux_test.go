@@ -155,14 +155,26 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 			if e != nil || review.GitHubRepositoryID != "42" || review.GroupID != group || !review.PoolStagingAvailable {
 				t.Fatal(review, e)
 			}
+			wantReadiness := stockReviewReady
+			switch mode {
+			case "predispatch":
+				wantReadiness = stockReviewSecretUnavailable
+			case "known duplicate":
+				wantReadiness = stockReviewDuplicate
+			case "credential mismatch":
+				wantReadiness = stockReviewGarmUnavailable
+			}
+			if review.Readiness != wantReadiness || repoPosts+poolPosts != 0 {
+				t.Fatal("bad read-only preflight", review)
+			}
 			if mode == "rename" {
 				fr.renamed.Store(true)
 			}
 			if mode == "adopt missing receipt" {
 				wr.pool.Existing = &StockExistingPoolSelection{42, repoID, poolID}
 				existing, e := m.ReviewStockRepository(ctx, 42)
-				if e != nil {
-					t.Fatal(e)
+				if e != nil || existing.Readiness != stockReviewExistingUnconfirmed {
+					t.Fatal(existing, e)
 				}
 				if _, e = m.ConfirmStockRepository(ctx, 42, existing.Revision, false); e == nil {
 					t.Fatal("missing receipt was allowed to register")
@@ -197,7 +209,7 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 					t.Fatal(e)
 				}
 				newReview, e := restarted.ReviewStockRepository(ctx, 42)
-				if e != nil || newReview.ExistingPoolID != poolID || newReview.Revision == review.Revision {
+				if e != nil || newReview.ExistingPoolID != poolID || newReview.Revision == review.Revision || newReview.Readiness != stockReviewAcknowledged {
 					t.Fatal(newReview, e)
 				}
 				if _, e = restarted.StageStockRepositoryPool(ctx, 42, review.Revision, false); !errors.Is(e, garmapi.ErrManagementConflict) {

@@ -37,3 +37,36 @@ not a switch enabling this test. Membership itself never enables a GARM pool.
   with the same owner/name, even containing a plausible pool, is insufficient
   to adopt a preexisting unmanaged repository. Brownfield import would need
   independently authoritative, immutable evidence binding those two IDs.
+
+### Check the App webhook before registering
+
+Run this from the GitHub App owner's environment, not the gateway. Pipe in a
+fresh App JWT issued by the owner's existing credential workflow (not an
+installation access token, personal token or private key). The command only
+makes authenticated GET requests; it never modifies the App or forwards the
+credential to the expected webhook URL.
+
+```sh
+# Feed the short-lived JWT on stdin, without putting it in argv or shell history.
+go run ./cmd/garm-repo-webhook-check -app-id 12345 -webhook-url https://runners.example.invalid/webhook < /secure/short-lived-app.jwt
+```
+
+This checks the exact App ID, the `workflow_job` subscription and App-wide
+webhook URL, TLS verification and JSON payload format. Its output explicitly
+does **not** verify the masked secret or runner execution. Optional
+`-delivery-id`, `-installation-id` and `-repository-id` (all three) verify
+one exact, recent, 2xx `workflow_job` delivery to that URL from the selected
+App installation and immutable repository. Use the GitHub delivery ID from
+the controlled workflow. The command never shows the payload and does not
+request a replay. A 2xx is ingress evidence, not runner dispatch. To accept the
+installation, verify the matching private secret is configured on both sides
+and validate a controlled workflow through the configured endpoint. A matching
+readiness result does not authorize overwriting the App-wide webhook or
+adopting a stock row. See GitHub's
+[App webhook API](https://docs.github.com/en/rest/apps/webhooks?apiVersion=2022-11-28).
+
+Controller **Review GARM registration** distinguishes a new candidate that
+passes the scoped stock checks from an already recorded registration, an
+unresolved journal operation, a duplicate without a receipt, and a missing
+private webhook file. It performs no new registration and does not infer
+identity from matching GARM names.
