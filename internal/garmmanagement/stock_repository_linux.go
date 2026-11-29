@@ -154,8 +154,9 @@ func (m *Manager) StockRepositoryEnrollmentEnabled() bool {
 const stockPoolStageReason = "stage enrolled stock GitHub repository pool"
 
 type StockRepositoryPoolRecipe struct {
-	Spec    garmapi.DisabledPoolSpec `json:"spec"`
-	GroupID string                   `json:"group_id"`
+	Spec           garmapi.DisabledPoolSpec `json:"spec"`
+	GroupID        string                   `json:"group_id"`
+	WorkflowLabels []string                 `json:"reviewed_workflow_labels,omitempty"`
 }
 
 func (r StockRepositoryPoolRecipe) Canonical() (StockRepositoryPoolRecipe, error) {
@@ -163,7 +164,11 @@ func (r StockRepositoryPoolRecipe) Canonical() (StockRepositoryPoolRecipe, error
 	if e != nil || s.TemplateID == 0 || !validUUID(r.GroupID) || r.GroupID == "00000000-0000-0000-0000-000000000000" {
 		return StockRepositoryPoolRecipe{}, garmapi.ErrManagementUnsafe
 	}
-	r.Spec = s
+	labels, e := garmapi.ReviewStockWorkflowLabelCoverage(s, r.WorkflowLabels)
+	if e != nil {
+		return StockRepositoryPoolRecipe{}, e
+	}
+	r.Spec, r.WorkflowLabels = s, labels
 	return r, nil
 }
 
@@ -173,10 +178,15 @@ func (s *StockRepositoryWriter) SetPoolRecipe(r StockRepositoryPoolRecipe) error
 		return garmapi.ErrManagementUnsafe
 	}
 	s.pool = &p
+	// Reviewed labels only guard the fixed pool spec. The spec is still
+	// bound into the original enrollment digest. Do not rewrite durable
+	// enrollment identity when a deployment adds this diagnostic check.
+	bound := p
+	bound.WorkflowLabels = nil
 	s.budgetRevision = repositoryDigest(struct {
 		Revision string
 		Pool     StockRepositoryPoolRecipe
-	}{s.budgetRevision, p})
+	}{s.budgetRevision, bound})
 	return nil
 }
 

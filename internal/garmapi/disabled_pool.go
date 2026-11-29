@@ -43,6 +43,44 @@ func CanonicalDisabledPoolSpec(spec DisabledPoolSpec) (DisabledPoolSpec, error) 
 	}
 	return spec, nil
 }
+
+// ReviewStockWorkflowLabelCoverage canonicalizes an explicitly reviewed
+// workflow's resolved runs-on labels and checks them against the pool spec.
+// A nil list preserves legacy staging-only configurations. This is not proof
+// of an upstream workflow, exclusive routing, or authorization to activate.
+func ReviewStockWorkflowLabelCoverage(spec DisabledPoolSpec, requested []string) ([]string, error) {
+	if requested == nil {
+		return nil, nil
+	}
+	if len(requested) == 0 || len(requested) > 100 {
+		return nil, ErrManagementUnsafe
+	}
+	available := make(map[string]int, len(spec.Tags))
+	for _, tag := range spec.Tags {
+		// SQLite LOWER folds ASCII, not Unicode. Match that conservative
+		// behavior rather than promising a route based on Unicode folding.
+		key := strings.Map(func(r rune) rune {
+			if r >= 'A' && r <= 'Z' {
+				return r + ('a' - 'A')
+			}
+			return r
+		}, tag)
+		available[key]++
+	}
+	labels := make([]string, 0, len(requested))
+	seen := make(map[string]bool, len(requested))
+	for _, label := range requested {
+		key := strings.ToLower(label)
+		if label != strings.TrimSpace(label) || !boundedSettingText(label, 256) || seen[key] || available[key] != 1 {
+			return nil, ErrManagementUnsafe
+		}
+		seen[key] = true
+		labels = append(labels, key)
+	}
+	sort.Strings(labels)
+	return labels, nil
+}
+
 func DisabledPoolProtocol(spec DisabledPoolSpec) string {
 	if spec.TemplateID > 0 {
 		return StockDisabledPoolProtocol

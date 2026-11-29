@@ -23,6 +23,14 @@ func TestStockRepositoryConfigurationRequiresAllOptInsAndRoleSeparation(t *testi
 	if e := stockRepositoryConfiguration(a); e != nil {
 		t.Fatal(e)
 	}
+	v.Pool.WorkflowLabels = []string{"self-hosted", "linux"}
+	if e := stockRepositoryConfiguration(a); e == nil {
+		t.Fatal("accepted pool that omits a reviewed workflow label")
+	}
+	v.Pool.Spec.Tags = []string{"self-hosted", "linux", "extra"}
+	if e := stockRepositoryConfiguration(a); e != nil {
+		t.Fatal("complete reviewed labels should be accepted", e)
+	}
 	a.GarmManagement.ManagedSupervisor = true
 	if e := stockRepositoryConfiguration(a); e == nil {
 		t.Fatal("opted in through incompatible supervisor")

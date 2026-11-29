@@ -68,10 +68,13 @@ For a qualified, directly administered **stock v0.2.2** deployment, configure `a
   "webhook_preprovisioned": true,
   "disabled_pool": {
     "group_id": "22222222-2222-4222-8222-222222222222",
-    "spec": {"provider_name":"capacity","max_runners":2,"image":"linux","flavor":"small","os_arch":"amd64","tags":["linux"],"template_id":43}
+    "reviewed_workflow_labels": ["self-hosted", "linux"],
+    "spec": {"provider_name":"capacity","max_runners":2,"image":"linux","flavor":"small","os_arch":"amd64","tags":["self-hosted","linux"],"template_id":43}
   }
 }
 ```
+
+Set `reviewed_workflow_labels` to the complete resolved `runs-on` labels of the chosen workflow. The startup check requires each reviewed label in `spec.tags`, case-insensitively as in stock GARM, and permits extra pool tags. Omission retains the staging-only contract. Neither the supplied label list nor exact disabled-pool readback proves exclusive routing or permits activation. Adding this check alone does not change the existing enrollment identity. The exact pool spec is still bound to the review and read back from GARM.
 
 The named GARM GitHub App credential and the independently scoped discovery installation must have been qualified for the same installation. The approved webhook must be in place and use the exact configured private secret: the literal prefix `garm-repo-hook-v1:` followed by 64 lowercase hex characters of fresh random material. The full string is the webhook secret. This directory/file must not be shared with other credential roles; copied values are also rejected against the live and mounted credential roles. This endpoint does not add, edit, delete or probe a webhook. The release, controller UUID and visible GitHub App credential metadata are checked at the fixed GARM origin; the stock endpoint does not expose the app's private installation payload. Review is required with the separate management token; no browser-supplied endpoint, secret, pool specification or group binding is accepted. Discovery-only deployments are unchanged.
 
