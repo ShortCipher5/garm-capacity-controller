@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -210,5 +211,76 @@ func TestAttemptDefinitionInputsRefusesAmbiguity(t *testing.T) {
 				t.Fatalf("partial/ambiguous output: %+v err=%v", d, err)
 			}
 		})
+	}
+}
+
+// This models GitHub's documented reusable-workflow resolution policy. It is
+// not a live provider qualification or proof of a reusable revision per job.
+func TestAttemptDefinitionInputsKeepsSelectiveAndFullRerunsSeparate(t *testing.T) {
+	ctx := context.Background()
+	const newSHA = "1123456789abcdef0123456789abcdef01234567"
+	attemptRoot := strings.TrimSuffix(ciFixtureAttempt, "/2") + "/"
+	type fixtureAttempt struct {
+		sha  string
+		jobs []int64
+	}
+	attempts := map[string]fixtureAttempt{
+		"1": {defSHA, []int64{701, 702}},
+		"2": {defSHA, []int64{711}}, // Selective replay omits the unaffected sibling.
+		"3": {newSHA, []int64{721, 722}},
+	}
+	var mixPreviousJob atomic.Bool
+	src := ciTestSource(t, func(w http.ResponseWriter, r *http.Request) {
+		rest, ok := strings.CutPrefix(r.URL.Path, attemptRoot)
+		attempt, suffix, _ := strings.Cut(rest, "/")
+		data, found := attempts[attempt]
+		if !ok || !found {
+			t.Errorf("unexpected attempt URL: %s", r.URL)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		switch suffix {
+		case "":
+			body := defRun("[" + defRef("main", data.sha, "refs/heads/main") + "]")
+			io.WriteString(w, strings.Replace(body, `"run_attempt":2`, `"run_attempt":`+attempt, 1))
+		case "jobs":
+			rows := make([]string, 0, len(data.jobs))
+			for _, id := range data.jobs {
+				link := fmt.Sprintf("https://%s/repos/owner/repo/check-runs/%d", r.Host, id+1000)
+				rows = append(rows, strings.Replace(defJob(id, link), `"run_attempt":2`, `"run_attempt":`+attempt, 1))
+			}
+			if mixPreviousJob.Load() && attempt == "2" {
+				rows = append(rows, strings.Replace(defJob(702, ""), `"run_attempt":2`, `"run_attempt":1`, 1))
+			}
+			fmt.Fprintf(w, `{"total_count":%d,"jobs":[%s]}`, len(rows), strings.Join(rows, ","))
+		default:
+			t.Errorf("unexpected attempt suffix %q", suffix)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	read := func(number int64) (CIAttemptDefinitionInputs, error) {
+		a, err := src.ReadCIAttempt(ctx, repo.GarmID, ciRunID, number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return src.ReadCIAttemptDefinitionInputs(ctx, a)
+	}
+	for number := int64(1); number <= 3; number++ {
+		want := attempts[strconv.FormatInt(number, 10)]
+		got, err := read(number)
+		if err != nil || got.Attempt != number || got.RunID != ciRunID ||
+			len(got.ReferencedWorkflows) != 1 || got.ReferencedWorkflows[0].SHA != want.sha ||
+			len(got.Jobs) != len(want.jobs) {
+			t.Fatalf("attempt %d: %+v, error %v", number, got, err)
+		}
+		for index, id := range want.jobs {
+			if got.Jobs[index] != (CIJobCheckLink{id, id + 1000}) {
+				t.Fatalf("attempt %d joined wrong job/check run: %+v", number, got.Jobs)
+			}
+		}
+	}
+	mixPreviousJob.Store(true)
+	if got, err := read(2); err == nil || got.SourceID != "" || len(got.Jobs) != 0 {
+		t.Fatalf("mixed-attempt result was accepted: %+v, error %v", got, err)
 	}
 }
