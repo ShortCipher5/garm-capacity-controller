@@ -1,6 +1,7 @@
 package cihealthreport
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -285,5 +286,103 @@ func TestStoreEnforcesRetentionAtReadTimeOnIdleStore(t *testing.T) {
 	}
 	if _, _, err := store.LoadScopePublications(t.Context(), scope); err == nil {
 		t.Fatal("closed store scoped read must refuse")
+	}
+}
+
+func TestReportStoreSaveResultDoesNotAliasRetainedRecord(t *testing.T) {
+	store, err := OpenPublicationStore(filepath.Join(t.TempDir(), "publications.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	pub := fixturePublication(t, fixtureAttemptKey,
+		fixtureArtifact{id: 500, job: 9001, shard: "unit",
+			xml:   []byte(`<testsuite><testcase name="a" time="1"/></testsuite>`),
+			cases: []ReportManifestCase{{Occurrence: 1, CaseID: 41}}},
+		fixtureArtifact{id: 501},
+	)
+	saved, err := store.SavePublication(t.Context(), pub)
+	if err != nil || !saved.Created {
+		t.Fatalf("valid publication not saved: %v", err)
+	}
+	saved.Record.Reports[0].ArtifactID = 888
+	saved.Record.Reports[0].Cases[0].CaseID = 999
+	saved.Record.Metadata[0].ArtifactID = 777
+	loaded, found, err := store.LoadPublication(t.Context(), pub.Attempt)
+	if err != nil || !found || loaded.Reports[0].ArtifactID != 500 ||
+		loaded.Reports[0].Cases[0].CaseID != 41 || loaded.Metadata[0].ArtifactID != 501 {
+		t.Fatalf("mutating the save result changed the retained record: %+v, %v", loaded, err)
+	}
+	if again, err := store.SavePublication(t.Context(), pub); err != nil || again.Created {
+		t.Fatalf("mutating the save result changed idempotent replay: %+v, %v", again, err)
+	}
+}
+
+func TestReportStoreRefusesInvalidSummaryAtSaveReopenAndRender(t *testing.T) {
+	for name, alter := range map[string]func(*StoredReport){
+		"negative outcome":           func(r *StoredReport) { r.Totals.Passed = -1 },
+		"too many outcomes":          func(r *StoredReport) { r.Totals.Failed++ },
+		"timed without case":         func(r *StoredReport) { r.Timed = r.Totals.Cases + 1 },
+		"impossible mean":            func(r *StoredReport) { r.Mean++ },
+		"impossible percentile":      func(r *StoredReport) { r.P95-- },
+		"negative duration":          func(r *StoredReport) { r.TotalTimedDuration = -1 },
+		"contradictory known case":   func(r *StoredReport) { r.Cases[0].Outcome = Failure },
+		"contradictory known timing": func(r *StoredReport) { r.Cases[0].Duration = 0 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "snapshot.json")
+			store, err := OpenPublicationStore(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pub := fixturePublication(t, fixtureAttemptKey, fixtureArtifact{id: 500, job: 9001, shard: "unit",
+				xml:   []byte(`<testsuite><testcase name="a" time="1"/></testsuite>`),
+				cases: []ReportManifestCase{{Occurrence: 1, CaseID: 41}}})
+			alter(&pub.Reports[0])
+			if got, err := store.SavePublication(t.Context(), pub); got.Created || !errors.Is(err, ErrReportStore) {
+				t.Fatalf("invalid summary became durable: %+v %v", got, err)
+			}
+			_ = store.Close()
+			retained := StoredPublication{Scope: pub.Scope, Attempt: pub.Attempt, ReceivedAt: time.Now().UTC(), Reports: pub.Reports}
+			if v, err := RenderPublication(retained, nil); v.JobLevelEvidence || !errors.Is(err, ErrReportView) {
+				t.Fatalf("invalid summary reached display: %+v %v", v, err)
+			}
+			raw, err := json.Marshal(publicationStoreState{publicationStoreFormat, []StoredPublication{retained}})
+			if err != nil || os.WriteFile(path, raw, 0600) != nil {
+				t.Fatal("could not stage a private malformed snapshot")
+			}
+			if reopened, err := OpenPublicationStore(path); reopened != nil || !errors.Is(err, ErrReportStore) {
+				t.Fatalf("invalid summary passed reopen: %v, %v", reopened, err)
+			}
+		})
+	}
+}
+
+func TestReportStoreReopenRequiresCrossAttemptArtifactIsolation(t *testing.T) {
+	first := storedFixturePublication(t)
+	second := storedFixturePublication(t)
+	second.Attempt.Attempt++
+	second.Reports = nil
+	second.Metadata = []StoredMetadata{{ArtifactID: first.Reports[0].ArtifactID, ArchiveSHA256: fixtureArchiveSHA}}
+	write := func(pubs ...StoredPublication) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "snapshot.json")
+		raw, err := json.Marshal(publicationStoreState{publicationStoreFormat, pubs})
+		if err != nil || os.WriteFile(path, raw, 0600) != nil {
+			t.Fatal("could not stage a private snapshot")
+		}
+		return path
+	}
+	for _, pubs := range [][]StoredPublication{{first, second}, {second, first}} {
+		if reopened, err := OpenPublicationStore(write(pubs...)); reopened != nil || !errors.Is(err, ErrReportStore) {
+			t.Fatalf("cross-attempt artifact was accepted after reopen: %v, %v", reopened, err)
+		}
+	}
+	second.Scope.RepositoryID++
+	second.Attempt.RepositoryID++
+	if reopened, err := OpenPublicationStore(write(first, second)); err != nil {
+		t.Fatalf("identical numeric ID in an independently scoped repository was refused: %v", err)
+	} else {
+		reopened.Close()
 	}
 }

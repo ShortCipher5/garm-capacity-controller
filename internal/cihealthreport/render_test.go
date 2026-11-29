@@ -208,3 +208,21 @@ func TestRenderCaseRankingsDeterministicAcrossCategories(t *testing.T) {
 		t.Fatal("empty ranking input must refuse")
 	}
 }
+
+func TestRenderPublicationMeanAtValidMaximumDoesNotOverflow(t *testing.T) {
+	pub := storedFixturePublication(t)
+	pub.Reports, pub.Metadata = nil, nil
+	for i := 0; i < cihealth.MaxRetainedAttemptReports; i++ {
+		pub.Reports = append(pub.Reports, StoredReport{
+			ArtifactID: int64(500 + i), JobID: int64(9000 + i), Shard: "fixture",
+			ArchiveSHA256: fixtureArchiveSHA, EntrySHA256: fixtureEntrySHA,
+			Totals: Totals{Cases: MaxCases, Passed: MaxCases}, Timed: MaxCases, Mean: MaxDuration, P95: MaxDuration,
+			TotalTimedDuration: MaxCases * MaxDuration,
+		})
+	}
+	view, err := RenderPublication(pub, nil)
+	if err != nil || view.All.Timed != cihealth.MaxRetainedAttemptReports*MaxCases ||
+		view.All.Mean != MaxDuration || view.Initial.Mean != MaxDuration {
+		t.Fatalf("valid duration aggregation overflowed: all=%+v initial=%+v err=%v", view.All, view.Initial, err)
+	}
+}
