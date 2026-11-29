@@ -3,9 +3,9 @@
 This document specifies the opt-in contract for turning bounded JUnit report
 artifacts into trusted, test-level history. It is the Plan 06 companion to
 [CI Health timing](ci-health-timing.md) and the [evidence matrix](ci-health-evidence.md).
-The code is offline-only: it ships the contract, the ingestion boundary,
-idempotent retention and deterministic rendering, with fixture regressions.
-No live capability is enabled here.
+The code ships the offline contract, ingestion boundary, idempotent retention
+and deterministic rendering, plus a separately usable opt-in archive reader.
+No live ingestion or report display is enabled.
 
 ## What current authorized scope can prove
 
@@ -32,6 +32,37 @@ shard and retry, plus byte-exact archive and extracted-entry pins. Nothing in
 the current API or workflow establishes that binding without new out-of-band
 review; this ticket therefore does not claim live test insights, request new
 secrets or repo access, or change customer workflows.
+
+## Bounded archive reader (not an ingestion source)
+
+`demandrepair.NewCIArtifactZIPReader` uses the dedicated enrolled CI Health
+GitHub API client with its existing Actions:read credential and rate gate.
+A trusted caller must first provide a still-current server-minted
+`CIAttempt`, the exact repository and artifact IDs, and independently
+reviewed compressed byte count and SHA-256. Authentication goes only to
+the configured GitHub API origin, using its fixed numeric artifact metadata
+and [ZIP download](https://docs.github.com/en/rest/actions/artifacts#download-an-artifact)
+routes. Authenticated metadata must still identify the same immutable
+repository, run and unexpired artifact before and after the byte read.
+Omitted metadata pins never replace the independent expected pin; conflicting
+advertised size or SHA-256 vetoes the read.
+
+The ZIP route must return one absolute HTTPS redirect to an exact pre-reviewed
+DNS download host (no wildcards, alternate ports or additional redirects).
+A new request built on a separate HTTPS client carries no API token,
+client certificate, cookie, proxy authorization or Referer, and disables
+compression. The signed redirect is only used in memory. The read consumes
+at most the pinned compressed size plus one byte, up to the 2 MiB reader
+ceiling (plus that one sentinel); a size, SHA-256 or framing mismatch, expiry,
+scope drift or cancellation returns no bytes. No downstream signature,
+XML parsing or artifact producer identity is inferred from a transport success.
+
+Before live ingestion can be enabled, a separate independently enrolled
+producer must establish the artifact/job/shard/retry and byte pins, and an
+installed owner must verify those claims against exact current CI attempt
+evidence. The durable history lifecycle and authorized dashboard consumer
+must then wire that result. No browser, startup mode or production collector
+calls the archive reader yet.
 
 ## The provenance contract
 
@@ -126,8 +157,8 @@ speculative pass/fail guessing.
 
 ## Unavailable behavior and rollback
 
-- Live ingestion is **unavailable**: there is no supported authorized archive
-  reader plus independent producer binding in this repo yet, so no gateway
+- Live ingestion is **unavailable**: there is no installed independent producer binding or approved integration of the
+  separately supplied archive reader yet, so no gateway
   feature flag is added and no test-level results are claimed from live runs.
   Run-only artifacts remain visible as metadata only.
 - Rollback: the change is additive and offline. Removing the configuration
@@ -135,9 +166,9 @@ speculative pass/fail guessing.
   drops retained publications; no other state is touched. Reopening the
   offline snapshot reads at most 8 MiB plus one byte to detect an overrun.
   Opening a damaged or foreign store file fails closed instead of truncating it.
-- Follow-up dependencies, outside this ticket: an already-authorized archive
-  reader, an independent producer-binding enrollment, and the Plan 05
-  durable lifecycle adopting the shared retention surface.
+- Follow-up dependencies: an independently enrolled and verified producer
+  binding, an installed authorized reader composition, and the Plan 05 durable
+  lifecycle and dashboard adopting the shared retention surface.
 
 See the fixture regressions in `internal/cihealthreport/{provenance,manifest,
 ingest,store,render,history}_test.go`; they use synthetic in-memory ZIP/XML
