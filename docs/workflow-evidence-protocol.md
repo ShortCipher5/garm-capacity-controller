@@ -108,9 +108,10 @@ qualified allocation, exclusive capture or metadata authority.
 
 Using the existing Actions-read enrollment, the optional Go source method
 `ReadCIAttemptDefinitionInputs` reads the **numeric attempt**, its consecutive
-**attempt-specific** jobs pages, and the same numeric attempt again. It accepts
+**attempt-specific** jobs pages twice, and the same numeric attempt again. It accepts
 up to 64 resolved reusable references and 256 jobs, rejects changed metadata,
-unstable totals, repeated job/check IDs and links outside the fixed API repo,
+unstable totals, changed job membership or check links, repeated job/check IDs,
+and links outside the fixed API repo,
 and never follows a returned URL. Absent reference lists are unknown, not
 empty; an absent check-run link leaves that job's check-run ID unknown.
 The optional `@selector` in the reported workflow path is just a locator.

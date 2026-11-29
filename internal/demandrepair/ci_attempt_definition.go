@@ -168,7 +168,7 @@ func ciCheckID(prefix string, u *string) (int64, bool) {
 }
 
 // ReadCIAttemptDefinitionInputs walks only an enrolled, fresh exact attempt's
-// jobs and rechecks attempt metadata before returning any observations. It
+// jobs twice and rechecks attempt metadata before returning observations. It
 // never fetches reusable repositories, check runs, workflow contents or logs;
 // it uses the existing Actions-read credential and API version only.
 func (s *CIHealthSource) ReadCIAttemptDefinitionInputs(ctx context.Context, a CIAttempt) (CIAttemptDefinitionInputs, error) {
@@ -184,6 +184,26 @@ func (s *CIHealthSource) ReadCIAttemptDefinitionInputs(ctx context.Context, a CI
 	if err != nil {
 		return none, err
 	}
+	jobs, err := s.readDefinitionJobs(ctx, r, a)
+	if err != nil {
+		return none, err
+	}
+	// Stable total_count is not enough: a page can be replaced without
+	// changing the count, or a check-run link can appear midway through
+	// pagination. Confirm exact membership and links, independent of order.
+	confirmed, err := s.readDefinitionJobs(ctx, r, a)
+	if err != nil || !slices.Equal(jobs, confirmed) || !ciArtifactLease(a, ciArtifactNow()) {
+		return none, ErrObservation
+	}
+	d, err := s.readDefinitionProjection(ctx, r, a.run)
+	tick := ciArtifactNow()
+	if err != nil || d.path != initial.path || d.reported != initial.reported || !slices.Equal(d.refs, initial.refs) || !tick.notBefore(before) || !ciArtifactLease(a, tick) || ctx.Err() != nil {
+		return none, ErrObservation
+	}
+	return CIAttemptDefinitionInputs{SourceID: s.id, RepositoryID: r.GitHubID, WorkflowID: a.run.WorkflowID, RunID: a.run.RunID, Attempt: a.run.Attempt, ReportedWorkflowPath: d.path, ReferencesReported: d.reported, ReferencedWorkflows: d.refs, Jobs: jobs, ObservedAt: tick.wall}, nil
+}
+
+func (s *CIHealthSource) readDefinitionJobs(ctx context.Context, r CIRepository, a CIAttempt) ([]CIJobCheckLink, error) {
 	jobs := make([]CIJobCheckLink, 0)
 	seen, checks := map[int64]bool{}, map[int64]bool{}
 	prev := -1
@@ -191,17 +211,17 @@ func (s *CIHealthSource) ReadCIAttemptDefinitionInputs(ctx context.Context, a CI
 	for page := 1; ; page++ {
 		var wire ciCheckPageWire
 		if !ciPage(page) || !ciArtifactLease(a, ciArtifactNow()) || s.client.get(ctx, root+ciAttemptPath(a.run.RunID, a.run.Attempt)+"/jobs", ciPageQuery(page), &wire) != nil || wire.Jobs == nil {
-			return none, ErrObservation
+			return nil, ErrObservation
 		}
 		next, valid := ciNextPage(page, wire.Total, len(wire.Jobs))
 		if !valid || *wire.Total > ciMaxDefinitionJobs || (prev >= 0 && prev != *wire.Total) {
-			return none, ErrObservation
+			return nil, ErrObservation
 		}
 		prev = *wire.Total
 		for _, j := range wire.Jobs {
 			check, valid := ciCheckID(s.client.base+root+"/check-runs/", j.CheckURL)
 			if j.ID <= 0 || j.RunID != a.run.RunID || j.Attempt != a.run.Attempt || !valid || seen[j.ID] || (check != 0 && checks[check]) {
-				return none, ErrObservation
+				return nil, ErrObservation
 			}
 			seen[j.ID] = true
 			if check != 0 {
@@ -213,15 +233,8 @@ func (s *CIHealthSource) ReadCIAttemptDefinitionInputs(ctx context.Context, a CI
 			break
 		}
 	}
-	if !ciArtifactLease(a, ciArtifactNow()) {
-		return none, ErrObservation
-	}
-	d, err := s.readDefinitionProjection(ctx, r, a.run)
-	tick := ciArtifactNow()
-	if err != nil || d.path != initial.path || d.reported != initial.reported || !slices.Equal(d.refs, initial.refs) || !tick.notBefore(before) || !ciArtifactLease(a, tick) || ctx.Err() != nil {
-		return none, ErrObservation
-	}
-	return CIAttemptDefinitionInputs{SourceID: s.id, RepositoryID: r.GitHubID, WorkflowID: a.run.WorkflowID, RunID: a.run.RunID, Attempt: a.run.Attempt, ReportedWorkflowPath: d.path, ReferencesReported: d.reported, ReferencedWorkflows: d.refs, Jobs: jobs, ObservedAt: tick.wall}, nil
+	sort.Slice(jobs, func(i, j int) bool { return jobs[i].JobID < jobs[j].JobID })
+	return jobs, nil
 }
 
 type ciDefinitionAttemptWire struct {

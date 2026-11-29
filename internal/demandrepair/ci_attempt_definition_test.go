@@ -51,7 +51,7 @@ func TestAttemptDefinitionInputsActualReader(t *testing.T) {
 		switch r.URL.Path {
 		case ciFixtureAttempt:
 			// Reference ordering isn't a change.
-			if calls == 5 {
+			if calls == 7 {
 				io.WriteString(w, defRun("["+defRef(defSHA, defSHA, "")+","+defRef("main", defSHA, "refs/heads/main")+"]"))
 				return
 			}
@@ -86,16 +86,16 @@ func TestAttemptDefinitionInputsActualReader(t *testing.T) {
 		t.Fatal(err)
 	}
 	d, err := src.ReadCIAttemptDefinitionInputs(context.Background(), a)
-	if err != nil || calls != 5 || d.SourceID != src.SourceID() || d.RepositoryID != ciRepoID || d.RunID != ciRunID || d.Attempt != 2 || d.WorkflowID != 10 || d.ReportedWorkflowPath != defRunPath || !d.ReferencesReported || len(d.ReferencedWorkflows) != 2 || d.ReferencedWorkflows[0].Ref != "" || d.ReferencedWorkflows[1].SHA != defSHA || len(d.Jobs) != 51 || d.Jobs[0] != (CIJobCheckLink{ciFirstJobID, ciFirstJobID + 101}) || d.Jobs[1].CheckRunID != 0 || d.Jobs[50].JobID != ciFirstJobID+50 || d.ObservedAt.IsZero() {
+	if err != nil || calls != 7 || d.SourceID != src.SourceID() || d.RepositoryID != ciRepoID || d.RunID != ciRunID || d.Attempt != 2 || d.WorkflowID != 10 || d.ReportedWorkflowPath != defRunPath || !d.ReferencesReported || len(d.ReferencedWorkflows) != 2 || d.ReferencedWorkflows[0].Ref != "" || d.ReferencedWorkflows[1].SHA != defSHA || len(d.Jobs) != 51 || d.Jobs[0] != (CIJobCheckLink{ciFirstJobID, ciFirstJobID + 101}) || d.Jobs[1].CheckRunID != 0 || d.Jobs[50].JobID != ciFirstJobID+50 || d.ObservedAt.IsZero() {
 		t.Fatalf("bad evidence: jobs=%d calls=%d err=%v", len(d.Jobs), calls, err)
 	}
 }
 
 func TestAttemptDefinitionInputsRefusesAmbiguity(t *testing.T) {
-	for _, tc := range []string{"omitted", "null", "empty", "old reader", "expired", "wrong repo after", "repo alias after", "duplicate repo ID after", "path traversal", "bare path", "zero SHA", "changed after", "ref alias", "duplicate ref", "ref cap", "bad pin", "job count cap", "job paged drift", "job duplicate", "check duplicate", "wrong run", "wrong attempt", "no explicit attempt", "link host", "link repo", "link query", "link case alias", "link escaped", "link leading zero", "link overflow"} {
+	for _, tc := range []string{"omitted", "null", "empty", "old reader", "expired", "wrong repo after", "repo alias after", "duplicate repo ID after", "path traversal", "bare path", "zero SHA", "changed after", "ref alias", "duplicate ref", "ref cap", "bad pin", "job count cap", "job paged drift", "same-count job drift", "check link drift", "stable reordered jobs", "job duplicate", "check duplicate", "wrong run", "wrong attempt", "no explicit attempt", "link host", "link repo", "link query", "link case alias", "link escaped", "link leading zero", "link overflow"} {
 		t.Run(tc, func(t *testing.T) {
-			pass := tc == "omitted" || tc == "null" || tc == "empty" || tc == "bare path"
-			reads := 0
+			pass := tc == "omitted" || tc == "null" || tc == "empty" || tc == "bare path" || tc == "stable reordered jobs"
+			reads, jobReads := 0, 0
 			src := ciTestSource(t, func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case ciFixtureAttempt:
@@ -140,6 +140,7 @@ func TestAttemptDefinitionInputsRefusesAmbiguity(t *testing.T) {
 					}
 					io.WriteString(w, run)
 				case ciFixtureAttempt + "/jobs":
+					jobReads++
 					url := "https://" + r.Host + "/repos/owner/repo/check-runs/15"
 					switch tc {
 					case "link host":
@@ -157,6 +158,22 @@ func TestAttemptDefinitionInputsRefusesAmbiguity(t *testing.T) {
 					}
 					job, n := defJob(7, url), 1
 					switch tc {
+					case "same-count job drift":
+						if jobReads == 2 {
+							job = defJob(8, url)
+						}
+					case "check link drift":
+						if jobReads == 2 {
+							job = defJob(7, "")
+						}
+					case "stable reordered jobs":
+						n = 2
+						other := defJob(8, "")
+						if jobReads == 1 {
+							job = other + "," + job
+						} else {
+							job += "," + other
+						}
 					case "job duplicate":
 						job += "," + defJob(7, "")
 						n = 2
@@ -203,7 +220,11 @@ func TestAttemptDefinitionInputsRefusesAmbiguity(t *testing.T) {
 				a.at = a.minted.UTC()
 			}
 			d, err := src.ReadCIAttemptDefinitionInputs(context.Background(), a)
-			if pass {
+			if tc == "stable reordered jobs" {
+				if err != nil || len(d.Jobs) != 2 || d.Jobs[0].JobID != 7 || d.Jobs[1].JobID != 8 {
+					t.Fatalf("stable membership rejected: %+v %v", d, err)
+				}
+			} else if pass {
 				if err != nil || len(d.Jobs) != 1 || d.ReferencesReported != (tc == "empty" || tc == "bare path") {
 					t.Fatalf("absent vs empty: %+v %v", d, err)
 				}
