@@ -16,13 +16,14 @@ import (
 // even if our observer uses only GET. In particular, this type is not an
 // alternative authentication path for the display listener.
 type localIncusDaemon struct {
-	pid        int32
-	pidfd      *os.File
-	exe        localInodeIdentity
-	root       localInodeIdentity
-	ns         localMountNamespace
-	socketPath string
-	socket     localInodeIdentity
+	pid           int32
+	pidfd         *os.File
+	exe           localInodeIdentity
+	root          localInodeIdentity
+	ns            localMountNamespace
+	socketPath    string
+	socket        localInodeIdentity
+	systemdSocket bool
 }
 
 type localInodeIdentity struct{ device, inode uint64 }
@@ -205,12 +206,27 @@ func pinLocalIncusDaemon(ctx context.Context, daemonRoot string, expectedExecuta
 	if !ok {
 		return nil, ErrLocalDaemonCustody
 	}
+	return pinLocalIncusExecutable(ctx, pid, life, path, socket, expectedExecutable, false)
+}
+
+// pinLocalIncusExecutable owns life, including on refusal. It binds the
+// executable, daemon root and mount namespace to a supervisor-selected live
+// process. The socket writer still must be observed through its supported
+// kernel transport: direct SO_PEERCRED or per-fragment stream credentials.
+func pinLocalIncusExecutable(ctx context.Context, pid int32, life *os.File, path string, socket localInodeIdentity,
+	expectedExecutable [32]byte, systemdSocket bool) (*localIncusDaemon, error) {
+	if life == nil {
+		return nil, ErrLocalDaemonCustody
+	}
 	pinned := false
 	defer func() {
 		if !pinned {
-			life.Close()
+			_ = life.Close()
 		}
 	}()
+	if pid <= 1 || !localLeaseCurrent(ctx) || !currentHeldPIDFD(life) || expectedExecutable == ([32]byte{}) {
+		return nil, ErrLocalDaemonCustody
+	}
 
 	exe, ok := openLocalIncusProc(pid, "exe", unix.O_RDONLY|unix.O_NONBLOCK)
 	if !ok {
@@ -236,7 +252,7 @@ func pinLocalIncusDaemon(ctx context.Context, daemonRoot string, expectedExecuta
 	if !ok || !rootOK {
 		return nil, ErrLocalDaemonCustody
 	}
-	d := &localIncusDaemon{pid: pid, pidfd: life, exe: fileID, root: root, ns: ns, socketPath: path, socket: socket}
+	d := &localIncusDaemon{pid: pid, pidfd: life, exe: fileID, root: root, ns: ns, socketPath: path, socket: socket, systemdSocket: systemdSocket}
 	if !d.current(ctx) {
 		return nil, ErrLocalDaemonCustody
 	}

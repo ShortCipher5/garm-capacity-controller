@@ -116,3 +116,29 @@ qualify production privilege separation. An actual subprocess test exercises
 the inherited Unix socket and peer-PID checks; the disposable hosted direct case
 adds a strictly non-root child proving the separate-UID lease constructor, not
 an installed supervisor or end-to-end stock routing.
+
+## Packaged socket-activation observer (disposable qualification)
+
+A second narrow local owner transport can handle the packaged systemd listener
+without treating its PID 1 peer credential as the Incus writer. Its supervisor
+must independently select the live Incus service MainPID and reviewed
+executable digest. An original pidfd, shared kernel root/namespace and fixed
+root-owned listener inode fence that selection. On each newly connected Unix
+stream the observer requires that the listener belongs to PID 1, then enables
+both `SO_PASSCRED` and `SO_PASSPIDFD` before it sends any HTTP request. On Linux
+these options must be set after unnamed connect: prior activation would bind
+an abstract client address, which Incus does not treat as its local API.
+No host, socket, or systemd service is discovered from a browser, API reply,
+or caller-selected URL at runtime.
+
+Every positive-length receive, including fragments of the same kernel write,
+must carry both kernel SCM_CREDENTIALS and SCM_PIDFD for the original live
+root Incus writer before any bytes can reach the HTTP parser. Linux v6.12
+`net/unix/af_unix.c:unix_stream_read_generic` does not join differently
+credentialed writers on this path; `include/net/scm.h:scm_pidfd_recv` creates
+the receive-side descriptor from that same skb writer. A missing, mixed,
+truncated, queued-before-proof, stale, or changed writer closes the connection;
+there is no plain-read, PID 1, asserted server_pid, or version-only fallback.
+The hosted packaged fixture exercises actual fresh activated Unix sockets and
+the ext4 reader/sender composition. This does not supply independently
+verified stock GARM allocation provenance or enable the installed sender.

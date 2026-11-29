@@ -105,7 +105,7 @@ func TestHostedIncusPoolDirectoryCustody(t *testing.T) {
 	var observedPool string
 	switch os.Getenv("GCC_HOSTED_INCUS_DAEMON_MODE") {
 	case "packaged":
-		t.Log("packaged systemd socket: directory custody only")
+		testHostedPackagedIncusWriter(t, ctx, review, dir, daemonRoot, source)
 	case "direct":
 		digest, err := hex.DecodeString(os.Getenv("GCC_HOSTED_INCUS_DAEMON_SHA"))
 		if err != nil || len(digest) != 32 {

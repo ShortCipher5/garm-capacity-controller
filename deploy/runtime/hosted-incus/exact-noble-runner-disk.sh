@@ -72,9 +72,27 @@ daemon_identity() {
 }
 pin=$(daemon_identity)
 [[ "$pin" =~ ^[a-f0-9]{64}$ ]] || die 'API did not identify exact local systemd-owned Incus 7.0.2'
-expected_hash=$(sudo -n sha256sum "/proc/$daemon_pid/exe" | cut -d' ' -f1)
-[[ "$expected_hash" =~ ^[a-f0-9]{64}$ && ( "$daemon_mode" == packaged || "$expected_hash" == "$original_hash" ) ]] ||
-  die 'daemon executable changed'
+if [[ "$daemon_mode" == packaged ]]; then
+  # Select the expected executable from the independently verified package
+  # inventory, not by hashing the live process to obtain its own expectation.
+  mapfile -t packaged_candidates < <(dpkg-query -L incus-base |
+    awk '/^\/opt\/incus\/[a-z0-9-]+\/incusd$/')
+  [[ ${#packaged_candidates[@]} == 1 ]] || die 'pinned Incus package does not identify exactly one daemon executable'
+  packaged_exe=${packaged_candidates[0]}
+  packaged_owner=$(dpkg-query -S "$packaged_exe")
+  [[ ( "$packaged_owner" == "incus-base: $packaged_exe" || "$packaged_owner" == "incus-base:amd64: $packaged_exe" ) &&
+     -f "$packaged_exe" && -x "$packaged_exe" && ! -L "$packaged_exe" &&
+     $(sudo -n readlink -e "/proc/$daemon_pid/exe") == "$packaged_exe" ]] ||
+    die 'systemd MainPID does not run the expected pinned package executable'
+  expected_hash=$(sha256sum "$packaged_exe" | cut -d' ' -f1)
+  live_hash=$(sudo -n sha256sum "/proc/$daemon_pid/exe" | cut -d' ' -f1)
+  [[ "$expected_hash" =~ ^[a-f0-9]{64}$ && "$live_hash" == "$expected_hash" ]] ||
+    die 'packaged MainPID executable differs from the independent package pin'
+else
+  expected_hash=$(sudo -n sha256sum "/proc/$daemon_pid/exe" | cut -d' ' -f1)
+  [[ "$expected_hash" =~ ^[a-f0-9]{64}$ && "$expected_hash" == "$original_hash" ]] ||
+    die 'daemon executable changed'
+fi
 namespace=$(sudo -n stat -Lc '%i' "/proc/$daemon_pid/ns/mnt")
 [[ "$namespace" =~ ^[1-9][0-9]*$ ]] || die 'daemon mount namespace identity unavailable'
 in_daemon_mounts() { sudo -n nsenter -t "$daemon_pid" -m -- "$@"; }
@@ -190,7 +208,7 @@ in_daemon_mounts env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted \
   GCC_HOSTED_INCUS_DISK_FIXTURE="$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT" GCC_HOSTED_INCUS_POOL="$pool" \
   GCC_HOSTED_INCUS_POOL_SOURCE="$source" GCC_HOSTED_INCUS_OTHER_EXT4="$replacement" \
   GCC_HOSTED_INCUS_CERT_FP="$pin" GCC_HOSTED_INCUS_MOUNT_NS="$namespace" \
-  GCC_HOSTED_INCUS_DAEMON_MODE="$daemon_mode" GCC_HOSTED_INCUS_DAEMON_SHA="$expected_hash" \
+  GCC_HOSTED_INCUS_DAEMON_MODE="$daemon_mode" GCC_HOSTED_INCUS_DAEMON_SHA="$expected_hash" GCC_HOSTED_INCUS_DAEMON_PID="$daemon_pid" \
   GCC_HOSTED_INCUS_PROJECT="$project" GCC_HOSTED_INCUS_GUEST="$guest" \
   GCC_HOSTED_INCUS_CONTROLLER="$controller_id" GCC_HOSTED_INCUS_GARM_POOL="$garm_pool_id" \
   timeout 90 "$test_binary" -test.run '^TestHostedIncusPoolDirectoryCustody$' -test.v | tee "$work/custody.log"

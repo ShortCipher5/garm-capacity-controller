@@ -231,7 +231,13 @@ func (d *localIncusDaemon) liveDirRoute(ctx context.Context, subject incusRouteS
 	if !subject.valid() || !incusCustodyName(pool) || !d.current(ctx) {
 		return "", false
 	}
-	transport := &http.Transport{DialContext: boundedIncusCustodyDial(ctx, d.dial), DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 64 << 10}
+	dial := d.dial
+	if d.systemdSocket {
+		dial = func(connect context.Context, _, _ string) (net.Conn, error) {
+			return d.dialSystemdIncus(connect, ctx)
+		}
+	}
+	transport := &http.Transport{DialContext: boundedIncusCustodyDial(ctx, dial), DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 64 << 10}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	version, ok := incusCustodyMetadata(ctx, client, "/1.0", subject.project)

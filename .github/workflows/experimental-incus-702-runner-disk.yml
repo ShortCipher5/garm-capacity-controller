@@ -46,4 +46,4 @@ jobs:
         if: always()
         shell: bash
         run: |
-          echo 'Disposable Incus 7.0.2. Packaged path: directory custody only. Direct path: authenticate the Incus process and exercise an exact mTLS/FD sender composition, including revocation on a live fixture allocation edit. Neither mode verifies the installed command, loaded GARM provider route, or any production host.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Disposable Incus 7.0.2. Packaged path: authenticate each Unix response fragment to the independently selected live service process, not the activation listener, and exercise leased mTLS/FD display. Direct path: authenticate the Incus process and exercise an exact mTLS/FD sender composition, including revocation on a live fixture allocation edit. Neither mode verifies the installed command, loaded GARM provider route, or any production host.' >> "$GITHUB_STEP_SUMMARY"
