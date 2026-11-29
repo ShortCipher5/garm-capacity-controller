@@ -40,13 +40,19 @@ func (m *Manager) RecordStockRepositoryBudget(ctx context.Context, pool StockRep
 		return e
 	}
 	defer m.leave()
-	stage, e := m.confirmedStage(ctx, pool.StageRequestID)
-	if e != nil {
-		return e
-	}
-	if stage.stage.Protocol != garmapi.StockDisabledPoolProtocol || stage.stage.PoolID != pool.PoolID || stage.stage.RepositoryID != pool.RepositoryID ||
-		stage.stage.SpecFingerprint != garmapi.DisabledPoolSpecFingerprint(w.pool.Spec) {
-		return ErrStagedPoolObservation
+	if pool.Existing {
+		if e := m.validateStockExistingPoolBudget(ctx, w, pool); e != nil {
+			return e
+		}
+	} else {
+		stage, e := m.confirmedStage(ctx, pool.StageRequestID)
+		if e != nil {
+			return e
+		}
+		if stage.stage.Protocol != garmapi.StockDisabledPoolProtocol || stage.stage.PoolID != pool.PoolID || stage.stage.RepositoryID != pool.RepositoryID ||
+			stage.stage.SpecFingerprint != garmapi.DisabledPoolSpecFingerprint(w.pool.Spec) {
+			return ErrStagedPoolObservation
+		}
 	}
 	want := stagedStockBudget{"stock-disabled-budget-stage-v1", pool, revision, m.remote.ManagementIdentity(), m.journal.Lineage()}
 	id := stagedStockBudgetKey(pool.StageRequestID)

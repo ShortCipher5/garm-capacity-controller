@@ -110,6 +110,7 @@ type StockRepositoryReview struct {
 	Revision             string `json:"revision"`
 	PoolStagingAvailable bool   `json:"pool_staging_available"`
 	GroupID              string `json:"group_id,omitempty"`
+	ExistingPoolID       string `json:"existing_pool_id,omitempty"`
 }
 
 func (m *Manager) ReviewStockRepository(ctx context.Context, id int64) (StockRepositoryReview, error) {
@@ -123,10 +124,13 @@ func (m *Manager) ReviewStockRepository(ctx context.Context, id int64) (StockRep
 	}
 	// Do not require the GARM row to be absent for a review. An exact confirmed
 	// historic operation can be presented again, but cannot dispatch twice.
-	v := StockRepositoryReview{GitHubRepositoryID: strconv.FormatInt(id, 10), GitHubOwnerID: strconv.FormatInt(p.StockOwnerID, 10), Owner: p.StockOwner, Name: p.StockName, Revision: repositoryDigest(p)}
+	v := StockRepositoryReview{GitHubRepositoryID: strconv.FormatInt(id, 10), GitHubOwnerID: strconv.FormatInt(p.StockOwnerID, 10), Owner: p.StockOwner, Name: p.StockName, Revision: with.reviewRevision(p)}
 	if with.pool != nil {
 		v.PoolStagingAvailable = true
 		v.GroupID = with.pool.GroupID
+		if x := with.existingSelection(id); x != nil {
+			v.ExistingPoolID = x.PoolID
+		}
 	}
 	return v, nil
 }
@@ -137,12 +141,25 @@ func (m *Manager) ConfirmStockRepository(ctx context.Context, id int64, revision
 		return RepositoryEnrollment{}, garmapi.ErrManagementDisabled
 	}
 	p, e := with.plan(ctx, id)
-	if e != nil || repositoryDigest(p) != revision {
+	if e != nil || with.reviewRevision(p) != revision {
 		return RepositoryEnrollment{}, garmapi.ErrManagementConflict
+	}
+	if selection := with.existingSelection(id); selection != nil {
+		// A configured existing pool does not create a stock repository.
+		found, e := m.RecoverReviewedRepository(ctx, p)
+		if e != nil {
+			return RepositoryEnrollment{}, e
+		}
+		if found.RepositoryID != selection.RepositoryID || !found.StockBindingObserved ||
+			with.verifyAcknowledgedStockRepository(ctx, found) != nil {
+			return RepositoryEnrollment{}, ErrStagedPoolObservation
+		}
+		return found, nil
 	}
 	if recover {
 		return m.RecoverReviewedRepository(ctx, p)
 	}
+
 	return m.EnrollReviewedRepository(ctx, p)
 }
 
@@ -153,10 +170,19 @@ func (m *Manager) StockRepositoryEnrollmentEnabled() bool {
 
 const stockPoolStageReason = "stage enrolled stock GitHub repository pool"
 
+// Explicitly pin both stock UUIDs and the immutable GitHub repository ID.
+// Selection never substitutes for the controller's original registration ACK.
+type StockExistingPoolSelection struct {
+	GitHubRepositoryID int64  `json:"github_repository_id"`
+	RepositoryID       string `json:"repository_id"`
+	PoolID             string `json:"pool_id"`
+}
+
 type StockRepositoryPoolRecipe struct {
-	Spec           garmapi.DisabledPoolSpec `json:"spec"`
-	GroupID        string                   `json:"group_id"`
-	WorkflowLabels []string                 `json:"reviewed_workflow_labels,omitempty"`
+	Spec           garmapi.DisabledPoolSpec    `json:"spec"`
+	GroupID        string                      `json:"group_id"`
+	WorkflowLabels []string                    `json:"reviewed_workflow_labels,omitempty"`
+	Existing       *StockExistingPoolSelection `json:"existing_disabled_pool,omitempty"`
 }
 
 func (r StockRepositoryPoolRecipe) Canonical() (StockRepositoryPoolRecipe, error) {
@@ -169,6 +195,13 @@ func (r StockRepositoryPoolRecipe) Canonical() (StockRepositoryPoolRecipe, error
 		return StockRepositoryPoolRecipe{}, e
 	}
 	r.Spec, r.WorkflowLabels = s, labels
+	if r.Existing != nil {
+		x := *r.Existing
+		if x.GitHubRepositoryID <= 0 || !stockExactUUID(x.RepositoryID) || !stockExactUUID(x.PoolID) {
+			return StockRepositoryPoolRecipe{}, garmapi.ErrManagementUnsafe
+		}
+		r.Existing = &x
+	}
 	return r, nil
 }
 
@@ -178,18 +211,37 @@ func (s *StockRepositoryWriter) SetPoolRecipe(r StockRepositoryPoolRecipe) error
 		return garmapi.ErrManagementUnsafe
 	}
 	s.pool = &p
-	// Reviewed labels only guard the fixed pool spec. The spec is still
-	// bound into the original enrollment digest. Do not rewrite durable
-	// enrollment identity when a deployment adds this diagnostic check.
-	bound := p
-	bound.WorkflowLabels = nil
+	// Keep the original registration receipt readable if an operator adds
+	// a label check or exact existing-pool selection. The pool spec remains
+	// bound to registration, and current review separately pins selection.
+	registrationRecipe := p
+	registrationRecipe.WorkflowLabels = nil
+	registrationRecipe.Existing = nil
 	s.budgetRevision = repositoryDigest(struct {
 		Revision string
 		Pool     StockRepositoryPoolRecipe
-	}{s.budgetRevision, bound})
+	}{s.budgetRevision, registrationRecipe})
 	return nil
 }
 
+func stockExactUUID(id string) bool {
+	return validUUID(id) && id != "00000000-0000-0000-0000-000000000000"
+}
+func (s *StockRepositoryWriter) existingSelection(id int64) *StockExistingPoolSelection {
+	if s.pool != nil && s.pool.Existing != nil && s.pool.Existing.GitHubRepositoryID == id {
+		return s.pool.Existing
+	}
+	return nil
+}
+func (s *StockRepositoryWriter) reviewRevision(p RepositoryLinkPlan) string {
+	if selection := s.existingSelection(p.GitHubRepositoryID); selection != nil {
+		return repositoryDigest(struct {
+			Plan      RepositoryLinkPlan
+			Selection StockExistingPoolSelection
+		}{p, *selection})
+	}
+	return repositoryDigest(p)
+}
 func stagedRepositoryPoolKey(enrolled RepositoryEnrollment) string {
 	h := sha256.Sum256([]byte("stock-repository-disabled-pool-v1\x00" + enrolled.RequestID))
 	h[6] = (h[6] & 0x0f) | 0x80
@@ -199,6 +251,7 @@ func stagedRepositoryPoolKey(enrolled RepositoryEnrollment) string {
 
 type StockRepositoryPoolProof struct {
 	RepositoryID, PoolID, GroupID, StageRequestID string
+	Existing                                      bool `json:"Existing,omitempty"`
 }
 
 // StageStockRepositoryPool either creates one fixed disabled pool or re-reads
@@ -211,7 +264,7 @@ func (m *Manager) StageStockRepositoryPool(ctx context.Context, id int64, rev st
 		return StockRepositoryPoolProof{}, garmapi.ErrManagementDisabled
 	}
 	p, e := w.plan(ctx, id)
-	if e != nil || repositoryDigest(p) != rev {
+	if e != nil || w.reviewRevision(p) != rev {
 		return StockRepositoryPoolProof{}, garmapi.ErrManagementConflict
 	}
 	if e := m.enter(ctx); e != nil {
@@ -237,7 +290,13 @@ func (m *Manager) StageStockRepositoryPool(ctx context.Context, id int64, rev st
 	if e != nil {
 		return StockRepositoryPoolProof{}, e
 	}
-	scoped, e := w.StockNewRepositoryPoolScope(enrolled.RepositoryID)
+	selection := w.existingSelection(id)
+	var scoped *garmapi.ManagementClient
+	if selection != nil {
+		scoped, e = w.StockExistingRepositoryPoolScope(enrolled.RepositoryID)
+	} else {
+		scoped, e = w.StockNewRepositoryPoolScope(enrolled.RepositoryID)
+	}
 	if e != nil {
 		return StockRepositoryPoolProof{}, e
 	}
@@ -248,6 +307,9 @@ func (m *Manager) StageStockRepositoryPool(ctx context.Context, id int64, rev st
 		return StockRepositoryPoolProof{}, e
 	}
 	stageKey := stagedRepositoryPoolKey(enrolled)
+	if selection != nil {
+		return child.stageExistingStockPool(ctx, w, enrolled, *selection, stageKey, observeOnly)
+	}
 	_, observeErr := child.confirmedStage(ctx, stageKey)
 	if observeErr != nil && !observeOnly {
 		_, e = child.CreateDisabledPool(ctx, stageKey, enrolled.RepositoryID, before.Fingerprint, w.pool.Spec, stockPoolStageReason)
@@ -259,5 +321,5 @@ func (m *Manager) StageStockRepositoryPool(ctx context.Context, id int64, rev st
 	if e != nil || facts.Protocol != garmapi.StockDisabledPoolProtocol || facts.RepositoryID != enrolled.RepositoryID || facts.ForgeEndpointName != w.recipe.EndpointName || facts.Enabled || facts.SpecFingerprint != garmapi.DisabledPoolSpecFingerprint(w.pool.Spec) {
 		return StockRepositoryPoolProof{}, ErrStagedPoolObservation
 	}
-	return StockRepositoryPoolProof{facts.RepositoryID, facts.PoolID, w.pool.GroupID, facts.RequestID}, nil
+	return StockRepositoryPoolProof{RepositoryID: facts.RepositoryID, PoolID: facts.PoolID, GroupID: w.pool.GroupID, StageRequestID: facts.RequestID}, nil
 }

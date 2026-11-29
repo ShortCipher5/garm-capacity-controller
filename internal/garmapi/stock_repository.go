@@ -231,3 +231,14 @@ func (m *ManagementClient) StockNewRepositoryPoolScope(id string) (*ManagementCl
 	}
 	return &ManagementClient{client: m.client, base: m.base, pools: map[string]bool{}, repositories: map[string]bool{id: true}, writes: true, stockDisabledPoolCreation: true, discoveryGate: make(chan struct{}, 1)}, nil
 }
+
+// StockExistingRepositoryPoolScope creates a read-only, one-repository view.
+// Its caller must derive id from the journal's original positive ACK. The view
+// carries no write/enrollment capability and cannot modify the original scope.
+func (m *ManagementClient) StockExistingRepositoryPoolScope(id string) (*ManagementClient, error) {
+	if !m.StockRepositoryEnrollmentEnabled() || !m.stockDisabledPoolCreation || !managementID(id) ||
+		id == "00000000-0000-0000-0000-000000000000" {
+		return nil, ErrManagementUnsafe
+	}
+	return &ManagementClient{client: m.client, base: m.base, pools: map[string]bool{}, repositories: map[string]bool{id: true}, discoveryGate: make(chan struct{}, 1)}, nil
+}

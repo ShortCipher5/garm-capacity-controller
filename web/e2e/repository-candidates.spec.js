@@ -38,7 +38,8 @@ test("operator discovers and reviews a new installation repository without regis
   expect(writes).toEqual([]);
 });
 
-test("operator reviews, registers, stages and attaches a stock repository without enabling placement",async({page})=>{
+for (const existing of [false, true]) {
+test(`operator reviews, ${existing ? "selects an existing" : "creates a"} disabled stock pool, and stages its budget without enabling placement`,async({page})=>{
   // The Go route's token, stock wire, and SQLite policy are covered separately.
   // Intercept only the deterministic write acknowledgement to exercise the UI.
   const actions=[];
@@ -61,13 +62,13 @@ test("operator reviews, registers, stages and attaches a stock repository withou
     expect(v.github_id).toBe(github_id);
     actions.push(v.action);
     if(v.action==="review"){
-      await route.fulfill({json:{github_id,github_owner_id:"72",owner:"demo",name:"new-project",revision:rev,pool_staging_available:true,group_id:group,budget_policy_revision:6}});
+      await route.fulfill({json:{github_id,github_owner_id:"72",owner:"demo",name:"new-project",revision:rev,pool_staging_available:true,group_id:group,budget_policy_revision:6,...(existing?{existing_pool_id:pool}:{})}});
       return;
     }
     expect(v.revision).toBe(rev);
     if(v.action==="attach")expect(v.budget_policy_revision).toBe(6);
-    const stage=v.action!=="register";
-    await route.fulfill({json:{github_id,repository_id:repo,registered:true,pool_staged:stage,budget_staged:v.action==="attach",budget_attached:false,active:false,immutable_binding:false,...(stage?{pool_id:pool,group_id:group}:{})}});
+    const stage=v.action==="stage"||v.action==="attach";
+    await route.fulfill({json:{github_id,repository_id:repo,registered:true,pool_staged:stage,budget_staged:v.action==="attach",budget_attached:false,active:false,immutable_binding:false,...(stage?{pool_id:pool,group_id:group,...(existing?{existing_pool:true}:{})}:{})}});
   });
   await page.getByRole("button",{name:"Refresh snapshot",exact:true}).click();
   const panel=page.getByRole("region",{name:"GitHub repository onboarding"});
@@ -82,12 +83,17 @@ test("operator reviews, registers, stages and attaches a stock repository withou
   }
   await confirm("Review GARM registration");
   await expect(panel).toContainText("Reviewed target");
-  await confirm("Confirm stock GARM registration");
+  if(existing){
+    await expect(panel).toContainText("Approved existing disabled pool: "+pool);
+    await expect(panel.getByRole("button",{name:"Confirm stock GARM registration"})).toHaveCount(0);
+  }
+  await confirm(existing?"Verify recorded GARM registration":"Confirm stock GARM registration");
   await expect(panel).toContainText("No pool staged");
-  await confirm("Stage disabled pool");
+  await confirm(existing?"Stage approved existing pool":"Stage disabled pool");
   await expect(panel).toContainText(pool);
   await confirm("Stage group membership "+group);
   await expect(panel).toContainText("Budget membership staged. Live policy unchanged.");
   await expect(panel).toContainText("No runners activated.");
-  expect(actions).toEqual(["review","register","stage","attach"]);
+  expect(actions).toEqual(["review",existing?"recover":"register","stage","attach"]);
 });
+}

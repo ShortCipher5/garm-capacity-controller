@@ -146,7 +146,7 @@ func (h *Handler) serveStockRepositoryEnrollment(w http.ResponseWriter, r *http.
 	if in.Action == "stage" || in.Action == "attach" {
 		pool, e := s.StageStockRepositoryPool(ctx, id, in.Revision, in.Action == "attach")
 		if e != nil {
-			fail(http.StatusConflict, "disabled pool stage unavailable or unconfirmed; do not repeat an unknown upstream write")
+			fail(http.StatusConflict, "disabled pool could not be staged; verify the approved pool and reconcile any unknown upstream outcome")
 			return
 		}
 		if in.Action == "attach" {
@@ -155,7 +155,11 @@ func (h *Handler) serveStockRepositoryEnrollment(w http.ResponseWriter, r *http.
 				return
 			}
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"github_id": in.ID, "repository_id": pool.RepositoryID, "pool_id": pool.PoolID, "group_id": pool.GroupID, "registered": true, "pool_staged": true, "budget_staged": in.Action == "attach", "budget_attached": false, "active": false, "immutable_binding": false})
+		result := map[string]any{"github_id": in.ID, "repository_id": pool.RepositoryID, "pool_id": pool.PoolID, "group_id": pool.GroupID, "registered": true, "pool_staged": true, "budget_staged": in.Action == "attach", "budget_attached": false, "active": false, "immutable_binding": false}
+		if pool.Existing {
+			result["existing_pool"] = true
+		}
+		_ = json.NewEncoder(w).Encode(result)
 		return
 	}
 	v, e := s.ConfirmStockRepository(ctx, id, in.Revision, in.Action == "recover")

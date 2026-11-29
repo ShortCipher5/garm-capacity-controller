@@ -32,7 +32,7 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 	const hook = "fixture-only-webhook-do-not-log"
 	const controller = "55555555-2222-4333-8444-555555555555"
 	const group = "11111111-2222-4333-8444-555555555555"
-	for _, mode := range []string{"ok", "known duplicate", "lost ACK", "malformed ACK", "readback failed", "credential mismatch", "rename", "predispatch"} {
+	for _, mode := range []string{"ok", "known duplicate", "lost ACK", "malformed ACK", "readback failed", "credential mismatch", "rename", "predispatch", "adopt", "adopt missing receipt", "adopt enabled", "adopt wrong owner", "adopt changed label"} {
 		t.Run(mode, func(t *testing.T) {
 			var mu sync.Mutex
 			repoPosts, poolPosts := 0, 0
@@ -98,6 +98,15 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 					}
 					output = pool
 				case "GET /api/v1/repositories/" + repoID + "/pools/" + poolID:
+					if mode == "adopt enabled" {
+						pool["enabled"] = true
+					}
+					if mode == "adopt wrong owner" {
+						pool["repo_id"] = "33333333-1111-4111-8111-333333333333"
+					}
+					if mode == "adopt changed label" {
+						pool["tags"] = []any{map[string]any{"name": "unapproved"}}
+					}
 					output = pool
 				default:
 					t.Errorf("unexpected route %s %s", r.Method, r.URL.Path)
@@ -148,8 +157,90 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 			if mode == "rename" {
 				fr.renamed.Store(true)
 			}
+			if mode == "adopt missing receipt" {
+				wr.pool.Existing = &StockExistingPoolSelection{42, repoID, poolID}
+				existing, e := m.ReviewStockRepository(ctx, 42)
+				if e != nil {
+					t.Fatal(e)
+				}
+				if _, e = m.ConfirmStockRepository(ctx, 42, existing.Revision, false); e == nil {
+					t.Fatal("missing receipt was allowed to register")
+				}
+				if _, e = m.StageStockRepositoryPool(ctx, 42, existing.Revision, false); !errors.Is(e, ErrBlocked) {
+					t.Fatal("adoption guessed without origin receipt", e)
+				}
+				mu.Lock()
+				if repoPosts+poolPosts != 0 {
+					t.Fatal("missing receipt sent remote write")
+				}
+				mu.Unlock()
+				return
+			}
 			fresh, e := m.ConfirmStockRepository(ctx, 42, review.Revision, false)
 			switch mode {
+			case "adopt", "adopt enabled", "adopt wrong owner", "adopt changed label":
+				if e != nil || !fresh.StockBindingObserved {
+					t.Fatal(fresh, e)
+				}
+				// Simulate restart after operator sets the exact selection; the
+				// prior registration journal must preserve eligibility.
+				writer, e := NewStockRepositoryWriter(client, fr, garmapi.StockRepositoryRecipe{ControllerID: controller, CredentialID: 3, CredentialName: "fixture-app", EndpointName: "github.com"}, fingerprint, fingerprint, func(context.Context) (string, error) { return hook, nil })
+				if e != nil {
+					t.Fatal(e)
+				}
+				if e = writer.SetPoolRecipe(StockRepositoryPoolRecipe{Spec: spec, GroupID: group, Existing: &StockExistingPoolSelection{42, repoID, poolID}}); e != nil {
+					t.Fatal(e)
+				}
+				restarted, e := New(writer, j)
+				if e != nil {
+					t.Fatal(e)
+				}
+				newReview, e := restarted.ReviewStockRepository(ctx, 42)
+				if e != nil || newReview.ExistingPoolID != poolID || newReview.Revision == review.Revision {
+					t.Fatal(newReview, e)
+				}
+				if _, e = restarted.StageStockRepositoryPool(ctx, 42, review.Revision, false); !errors.Is(e, garmapi.ErrManagementConflict) {
+					t.Fatal("stale selection applied", e)
+				}
+				if replay, e := restarted.ConfirmStockRepository(ctx, 42, newReview.Revision, false); e != nil || replay != fresh {
+					t.Fatal("prior registration lost", replay, e)
+				}
+				if _, e = restarted.StageStockRepositoryPool(ctx, 42, newReview.Revision, true); !errors.Is(e, ErrStagedPoolObservation) {
+					t.Fatal("observation unexpectedly staged a pool", e)
+				}
+				scoped, e := client.StockExistingRepositoryPoolScope(repoID)
+				if e != nil || scoped.DisabledPoolCreationEnabled() || scoped.StockRepositoryEnrollmentEnabled() {
+					t.Fatal("selection scope isn't read only", e)
+				}
+				if _, e = scoped.PostDisabledRepoPool(ctx, repoID, fingerprint, spec); !errors.Is(e, garmapi.ErrManagementDisabled) {
+					t.Fatal("existing selection scope can write", e)
+				}
+				if _, e = client.Repository(ctx, repoID); !errors.Is(e, garmapi.ErrManagementUnsafe) {
+					t.Fatal("normal GARM scope widened", e)
+				}
+				selected, e := restarted.StageStockRepositoryPool(ctx, 42, newReview.Revision, false)
+				if mode != "adopt" {
+					if !errors.Is(e, ErrStagedPoolObservation) {
+						t.Fatal("invalid pool selected", selected, e)
+					}
+				} else {
+					want := StockRepositoryPoolProof{RepositoryID: repoID, PoolID: poolID, GroupID: group, StageRequestID: stagedRepositoryPoolKey(fresh), Existing: true}
+					if e != nil || selected != want {
+						t.Fatal(selected, e)
+					}
+					again, e := restarted.StageStockRepositoryPool(ctx, 42, newReview.Revision, true)
+					if e != nil || again != want {
+						t.Fatal("stage not observed on retry", again, e)
+					}
+					if e = restarted.RecordStockRepositoryBudget(ctx, again, 2); e != nil {
+						t.Fatal(e)
+					}
+					// A later switch back to the create mode may not replace
+					// an adopted pool with a second enabled or disabled row.
+					if _, e = m.StageStockRepositoryPool(ctx, 42, review.Revision, false); !errors.Is(e, ErrRequestConflict) {
+						t.Fatal("adoption did not fence pool creation", e)
+					}
+				}
 			case "ok":
 				if e != nil || fresh.RepositoryID != repoID || !fresh.Confirmed || !fresh.StockBindingObserved {
 					t.Fatal(fresh, e)
@@ -162,7 +253,7 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 					t.Fatal("normal write scope widened", e)
 				}
 				staged, e := m.StageStockRepositoryPool(ctx, 42, review.Revision, false)
-				if e != nil || staged != (StockRepositoryPoolProof{repoID, poolID, group, stagedRepositoryPoolKey(fresh)}) {
+				if e != nil || staged != (StockRepositoryPoolProof{RepositoryID: repoID, PoolID: poolID, GroupID: group, StageRequestID: stagedRepositoryPoolKey(fresh)}) {
 					t.Fatal(staged, e)
 				}
 				if e = m.RecordStockRepositoryBudget(ctx, staged, 3); e != nil {
@@ -261,5 +352,23 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 				t.Fatal(repoPosts, poolPosts)
 			}
 		})
+	}
+}
+
+func TestExistingPoolChoiceKeepsLegacyStagedBudgetProofBytes(t *testing.T) {
+	legacy := []byte(`{"RepositoryID":"repo","PoolID":"pool","GroupID":"group","StageRequestID":"stage"}`)
+	p := StockRepositoryPoolProof{RepositoryID: "repo", PoolID: "pool", GroupID: "group", StageRequestID: "stage"}
+	got, e := json.Marshal(p)
+	if e != nil || string(got) != string(legacy) {
+		t.Fatal(string(got), e)
+	}
+	var decoded StockRepositoryPoolProof
+	if e = json.Unmarshal(legacy, &decoded); e != nil || decoded != p {
+		t.Fatal(decoded, e)
+	}
+	p.Existing = true
+	got, e = json.Marshal(p)
+	if e != nil || string(got) != `{"RepositoryID":"repo","PoolID":"pool","GroupID":"group","StageRequestID":"stage","Existing":true}` {
+		t.Fatal(string(got), e)
 	}
 }

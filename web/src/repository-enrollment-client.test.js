@@ -32,3 +32,15 @@ test("uncertain outcomes are not retried and a claimed activation is rejected",a
  assert.equal(calls,1);
  await assert.rejects(submitRepositoryEnrollment(secret,{action:"register",github_id,revision},{fetcher:async()=>({ok:true,json:async()=>({github_id,repository_id:repo,registered:true,pool_staged:false,budget_staged:false,budget_attached:false,active:true})})}),/confirmation unavailable/);
 });
+
+test("review pins one approved existing pool UUID and accepts only a staged existing result",async()=>{
+ const reviewed={github_id,owner:"example",name:".github",github_owner_id:"7",revision,pool_staging_available:true,group_id:group,budget_policy_revision:9,existing_pool_id:pool};
+ const response=(v)=>async()=>({ok:true,json:async()=>v});
+ assert.deepEqual(await submitRepositoryEnrollment(secret,{action:"review",github_id},{fetcher:response(reviewed)}),reviewed);
+ for(const v of [{...reviewed,existing_pool_id:"../other"},{...reviewed,pool_staging_available:false}]){
+  await assert.rejects(submitRepositoryEnrollment(secret,{action:"review",github_id},{fetcher:response(v)}),/Invalid registration review/);
+ }
+ const staged={github_id,repository_id:repo,pool_id:pool,group_id:group,registered:true,pool_staged:true,budget_staged:false,budget_attached:false,active:false,immutable_binding:false,existing_pool:true};
+ assert.deepEqual(await submitRepositoryEnrollment(secret,{action:"stage",github_id,revision},{fetcher:response(staged)}),staged);
+ await assert.rejects(submitRepositoryEnrollment(secret,{action:"stage",github_id,revision},{fetcher:response({...staged,existing_pool:"true"})}),/confirmation unavailable/);
+});

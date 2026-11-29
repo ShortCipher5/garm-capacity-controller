@@ -23,9 +23,9 @@ export async function submitRepositoryEnrollment(token,request,{signal,fetcher=g
  const v=await response.json();
  if(v?.github_id!==github_id)throw new Error("Repository response did not match the reviewed target.");
  if(action==="review"){
-  if(!canonicalID(v.github_owner_id)||!slug(v.owner)||!slug(v.name)||!revision(v.revision)||typeof v.pool_staging_available!=="boolean"||!Number.isSafeInteger(v.budget_policy_revision)||v.budget_policy_revision<0||v.pool_staging_available&&!uuid(v.group_id))throw new Error("Invalid registration review.");
+  if(!canonicalID(v.github_owner_id)||!slug(v.owner)||!slug(v.name)||!revision(v.revision)||typeof v.pool_staging_available!=="boolean"||!Number.isSafeInteger(v.budget_policy_revision)||v.budget_policy_revision<0||v.pool_staging_available&&!uuid(v.group_id)||v.existing_pool_id!==undefined&&(!v.pool_staging_available||!uuid(v.existing_pool_id)))throw new Error("Invalid registration review.");
  } else if(!uuid(v.repository_id)||v.registered!==true||v.pool_staged!==(action==="stage"||action==="attach")||v.budget_staged!==(action==="attach")||v.budget_attached!==false||v.active!==false||v.immutable_binding!==false||
-  (v.pool_staged&&(!uuid(v.pool_id)||!uuid(v.group_id)))) {
+  (v.pool_staged&&(!uuid(v.pool_id)||!uuid(v.group_id)))||(v.existing_pool!==undefined&&(!v.pool_staged||v.existing_pool!==true))) {
   throw new Error("Registration confirmation unavailable. Verify the recorded outcome.");
  }
  return v;

@@ -31,7 +31,9 @@ export function RepositoryCandidates({read, registrationAvailable=false}) {
         setRegistration(next);setResult(null);
       } else {
         if(result?.registered&&next.repository_id!==result.repository_id||result?.pool_staged&&next.pool_id!==result.pool_id||
-           next.pool_staged&&next.group_id!==registration?.group_id)throw new Error("Recorded repository, pool, or group did not match the reviewed target.");
+           next.pool_staged&&(next.group_id!==registration?.group_id||
+           !!next.existing_pool!==!!registration?.existing_pool_id||
+           next.existing_pool&&next.pool_id!==registration?.existing_pool_id))throw new Error("Recorded repository, pool, or group did not match the reviewed target.");
         setResult(next);
       }
     } catch(e) { if(!ctrl.signal.aborted)setMessage(e.message); }
@@ -53,11 +55,12 @@ export function RepositoryCandidates({read, registrationAvailable=false}) {
         <button type="button" disabled={busy} onClick={()=>change("review")}>Review GARM registration</button>
         {registration && <>
           <p>Reviewed target: {registration.owner}/{registration.name} ({registration.github_id}).</p>
-          <button type="button" disabled={busy||!!result} onClick={()=>change("register")}>Confirm stock GARM registration</button>
-          <button type="button" disabled={busy||!!result} onClick={()=>change("recover")}>Reconcile recorded registration</button>
+          {registration.existing_pool_id && <p>Approved existing disabled pool: {registration.existing_pool_id}. Staging will not create or change it.</p>}
+          {!registration.existing_pool_id&& <button type="button" disabled={busy||!!result} onClick={()=>change("register")}>Confirm stock GARM registration</button>}
+          <button type="button" disabled={busy||!!result} onClick={()=>change("recover")}>{registration.existing_pool_id?"Verify recorded GARM registration":"Reconcile recorded registration"}</button>
         </>}
-        {result && <p role="status">Registered in GARM as {result.repository_id}. {result.pool_staged ? `Disabled pool: ${result.pool_id}.` : "No pool staged."} {result.budget_staged?"Budget membership staged. Live policy unchanged.":"No budget membership staged."} GitHub identity was checked separately. No runners activated.</p>}
-        {result && registration?.pool_staging_available && !result.pool_staged && <button type="button" disabled={busy} onClick={()=>change("stage")}>Stage disabled pool</button>}
+        {result && <p role="status">Registered in GARM as {result.repository_id}. {result.pool_staged ? `${result.existing_pool ? "Existing disabled pool" : "Disabled pool"}: ${result.pool_id}.` : "No pool staged."} {result.budget_staged?"Budget membership staged. Live policy unchanged.":"No budget membership staged."} GitHub identity was checked separately. No runners activated.</p>}
+        {result && registration?.pool_staging_available && !result.pool_staged && <button type="button" disabled={busy} onClick={()=>change("stage")}>{registration.existing_pool_id?"Stage approved existing pool":"Stage disabled pool"}</button>}
         {result?.pool_staged && !result.budget_staged && <button type="button" disabled={busy} onClick={()=>change("attach")}>Stage group membership {result.group_id}</button>}
       </> : <p>Discovery only. GARM registration, pool attachment and live scaling are not enabled here.</p>}</div>}
   </section>;
