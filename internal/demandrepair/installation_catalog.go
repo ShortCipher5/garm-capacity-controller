@@ -21,6 +21,7 @@ type InstallationCatalog struct {
 type InstallationRepository struct {
 	ID          int64
 	Owner, Name string
+	OwnerID     int64
 }
 
 func NewInstallationCatalog(endpoint, authority, ref string, resolve CredentialResolver, trust *tls.Config, ids []int64) (*InstallationCatalog, error) {
@@ -58,16 +59,17 @@ func (c *InstallationCatalog) Close() {
 }
 
 type installationPage struct {
-	Total        *int `json:"total_count"`
-	Repositories *[]struct {
-		ID    int64 `json:"id"`
-		Owner struct {
-			Login string `json:"login"`
-			ID    int64  `json:"id"`
-		} `json:"owner"`
-		Name     string `json:"name"`
-		FullName string `json:"full_name"`
-	} `json:"repositories"`
+	Total        *int                      `json:"total_count"`
+	Repositories *[]repositoryIdentityWire `json:"repositories"`
+}
+type repositoryIdentityWire struct {
+	ID    int64 `json:"id"`
+	Owner struct {
+		Login string `json:"login"`
+		ID    int64  `json:"id"`
+	} `json:"owner"`
+	Name     string `json:"name"`
+	FullName string `json:"full_name"`
 }
 
 // List takes one installation token snapshot per enumeration, so rotating the
@@ -79,12 +81,24 @@ func (c *InstallationCatalog) List(ctx context.Context) ([]InstallationRepositor
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	client, e := c.snapshotClient(ctx)
+	if e != nil {
+		return nil, e
+	}
+	return c.listWith(ctx, client)
+}
+
+func (c *InstallationCatalog) snapshotClient(ctx context.Context) (*GitHubClient, error) {
 	token, e := c.client.resolve(ctx, c.client.ref)
 	if e != nil || token == "" || len(token) > 16384 || strings.ContainsAny(token, "\r\n") {
 		return nil, ErrObservation
 	}
 	client := *c.client
 	client.resolve = func(context.Context, string) (string, error) { return token, nil }
+	return &client, nil
+}
+
+func (c *InstallationCatalog) listWith(ctx context.Context, client *GitHubClient) ([]InstallationRepository, error) {
 	total := -1
 	seen := map[int64]bool{}
 	names := map[string]bool{}
@@ -115,7 +129,7 @@ func (c *InstallationCatalog) List(ctx context.Context) ([]InstallationRepositor
 				return nil, ErrObservation
 			}
 			if (!c.ownerScope && c.scope[r.ID]) || (c.ownerScope && c.scope[r.Owner.ID]) {
-				out = append(out, InstallationRepository{r.ID, r.Owner.Login, r.Name})
+				out = append(out, InstallationRepository{ID: r.ID, Owner: r.Owner.Login, Name: r.Name, OwnerID: r.Owner.ID})
 			}
 		}
 		if len(seen) == total {
@@ -124,4 +138,49 @@ func (c *InstallationCatalog) List(ctx context.Context) ([]InstallationRepositor
 		}
 	}
 	return nil, ErrObservation
+}
+
+// RepositoryReview is read evidence, not registration or webhook authorization.
+type RepositoryReview struct {
+	Repository InstallationRepository
+	Archived   bool
+	Disabled   bool
+}
+
+// Review resolves an immutable ID against the *current* installation and
+// then independently reads the named repository using the same token
+// snapshot. It deliberately does not accept a caller's slug, URL, or owner.
+// If a transfer or rename races the two reads, request a fresh review.
+func (c *InstallationCatalog) Review(ctx context.Context, id int64) (RepositoryReview, error) {
+	if c == nil || c.client == nil || ctx == nil || ctx.Err() != nil || id <= 0 {
+		return RepositoryReview{}, ErrObservation
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	client, e := c.snapshotClient(ctx)
+	if e != nil {
+		return RepositoryReview{}, e
+	}
+	rows, e := c.listWith(ctx, client)
+	if e != nil {
+		return RepositoryReview{}, e
+	}
+	for _, repo := range rows {
+		if repo.ID != id {
+			continue
+		}
+		if repo.OwnerID <= 0 {
+			return RepositoryReview{}, ErrObservation
+		}
+		var metadata struct {
+			repositoryIdentityWire
+			Archived *bool `json:"archived"`
+			Disabled *bool `json:"disabled"`
+		}
+		if e := client.get(ctx, "/repos/"+repo.Owner+"/"+repo.Name, nil, &metadata); e != nil || ctx.Err() != nil || metadata.ID != id || metadata.Owner.ID != repo.OwnerID || metadata.Archived == nil || metadata.Disabled == nil || !strings.EqualFold(metadata.Name, repo.Name) || !strings.EqualFold(metadata.Owner.Login, repo.Owner) || !strings.EqualFold(metadata.FullName, repo.Owner+"/"+repo.Name) {
+			return RepositoryReview{}, ErrObservation
+		}
+		return RepositoryReview{repo, *metadata.Archived, *metadata.Disabled}, nil
+	}
+	return RepositoryReview{}, ErrObservation
 }

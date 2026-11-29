@@ -20,3 +20,20 @@ test("candidate review reads only the fixed authorized route, and disconnect fen
  await session.connect(key);assert.deepEqual(await session.repositoryCandidatesSnapshot(),[row]);pause=true;
  const rejected=assert.rejects(session.repositoryCandidatesSnapshot(),SessionEnded);await inflight;session.disconnect();release();await rejected;
 });
+
+test("review only accepts a canonical ID and a GET response matching it exactly",async()=>{
+ const key="a".repeat(64);let calls=0;
+ const detail={...row,github_owner_id:"99",archived:true,disabled:false,registration_available:false};
+ const session=new ReadSession(async(url,opts)=>{
+   if(url.endsWith("/overview"))return {ok:true,status:200,json:async()=>overview};
+   calls++;assert.equal(url,"/admin/api/v1/repository-candidates/review/"+row.github_id);
+   assert.equal(opts.method,"GET");assert.equal(opts.headers.Authorization,"Bearer "+key);assert.equal(opts.redirect,"error");
+   return {ok:true,status:200,json:async()=>detail};
+ });
+ await session.connect(key);
+ for (const id of ["",0,"123/4","002","9223372036854775808"]) await assert.rejects(session.repositoryCandidatesSnapshot({reviewID:id}));
+ assert.equal(calls,0);
+ const actual=await session.repositoryCandidatesSnapshot({reviewID:row.github_id});
+ assert.deepEqual(actual,{...row,github_owner_id:"99",archived:true,disabled:false});
+ detail.github_id="2";await assert.rejects(session.repositoryCandidatesSnapshot({reviewID:row.github_id}));
+});

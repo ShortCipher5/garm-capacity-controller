@@ -310,7 +310,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveOverheadRefresh(w, r)
 		return
 	}
-	if r.URL.Path == "/admin/api/v1/repository-candidates" {
+	if r.URL.Path == "/admin/api/v1/repository-candidates" || strings.HasPrefix(r.URL.Path, repositoryReviewPrefix) {
 		h.serveRepositoryCandidates(w, r)
 		return
 	}

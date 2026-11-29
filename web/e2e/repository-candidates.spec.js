@@ -8,7 +8,7 @@ test("operator discovers and reviews a new installation repository without regis
   const writes = [];
   page.on("request", (request) => {
     const path = new URL(request.url()).pathname;
-    if (path === "/admin/api/v1/repository-candidates") catalogRequests.push(request);
+    if (path.startsWith("/admin/api/v1/repository-candidates")) catalogRequests.push(request);
     if (path.startsWith("/admin/api/") && !["GET", "HEAD"].includes(request.method())) {
       writes.push({ path, method: request.method() });
     }
@@ -29,5 +29,11 @@ test("operator discovers and reviews a new installation repository without regis
   expect(catalogRequests).toHaveLength(1);
   expect(catalogRequests[0].method()).toBe("GET");
   expect(await catalogRequests[0].headerValue("authorization")).toBe("Bearer " + "a".repeat(64));
+  await panel.getByRole("button",{name:"Verify current repository access"}).click();
+  await expect(panel).toContainText("Verified repository and owner ID 72");
+  await expect(panel).toContainText("GARM write permissions are not verified");
+  expect(catalogRequests).toHaveLength(2);
+  expect(catalogRequests[1].method()).toBe("GET");
+  expect(new URL(catalogRequests[1].url()).pathname).toBe("/admin/api/v1/repository-candidates/review/9007199254740993");
   expect(writes).toEqual([]);
 });

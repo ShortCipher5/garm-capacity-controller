@@ -224,3 +224,101 @@ func TestRepositoryEnrollmentTwoManagersOneDispatch(t *testing.T) {
 		t.Fatal(e, f.posted.Load())
 	}
 }
+
+type repositorySettlementFixture struct {
+	*repositoryLinkFixture
+	lookup func(context.Context, string, string) (RepositorySettlementRecord, error)
+}
+
+func (f *repositorySettlementFixture) LookupSettledRepository(c context.Context, lineage, key string) (RepositorySettlementRecord, error) {
+	return f.lookup(c, lineage, key)
+}
+func TestIndependentOperationLookupForMissingRepositoryACK(t *testing.T) {
+	for _, mode := range []string{"confirmed", "no record", "wrong operation", "wrong journal", "wrong github id", "wrong management", "wrong recipe", "wrong budget", "wrong forge", "unsettled", "bad uuid", "readback differs", "corrupt local result", "concurrent ack"} {
+		t.Run(mode, func(t *testing.T) {
+			m, j, base, p, path := linkSetup(t)
+			base.post = func(context.Context, RepositoryLinkPlan) (string, error) { return "", errors.New("lost reply") }
+			ctx := context.Background()
+			if _, err := m.EnrollReviewedRepository(ctx, p); !errors.Is(err, ErrOutcomeUnknown) {
+				t.Fatal(err)
+			}
+			j2, err := OpenJournal(path, j.Lineage())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer j2.Close()
+			lookups := 0
+			f := &repositorySettlementFixture{repositoryLinkFixture: base}
+			f.lookup = func(_ context.Context, lineage, key string) (RepositorySettlementRecord, error) {
+				lookups++
+				want := RepositorySettlementRecord{lineage, RepositoryEnrollmentProof{key, base.ManagementIdentity(), repoID, p, true}}
+				if key != p.operationKey(base.ManagementIdentity()) || lineage != j.Lineage() {
+					t.Fatal("unbound lookup")
+				}
+				switch mode {
+				case "no record":
+					return RepositorySettlementRecord{}, errors.New("not found")
+				case "wrong operation":
+					want.Proof.RequestID = repoID
+				case "wrong journal":
+					want.JournalLineage = "unrelated"
+				case "wrong github id":
+					want.Proof.Plan.GitHubRepositoryID++
+				case "wrong management":
+					want.Proof.ManagementIdentity = "other"
+				case "wrong recipe":
+					want.Proof.Plan.RecipeRevision = "other"
+				case "wrong budget":
+					want.Proof.Plan.BudgetRevision = "other"
+				case "wrong forge":
+					want.Proof.Plan.ForgeIdentity = "other"
+				case "unsettled":
+					want.Proof.OperationSettled = false
+				case "bad uuid":
+					want.Proof.RepositoryID = "00000000-0000-0000-0000-000000000000"
+				case "concurrent ack":
+					if _, err := j.db.Exec("UPDATE intents SET result_json=? WHERE request_id=?", []byte(`{"different":"captured"}`), key); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return want, nil
+			}
+			if mode == "readback differs" {
+				base.proof = func(context.Context, string, RepositoryLinkPlan) (RepositoryEnrollmentProof, error) {
+					return RepositoryEnrollmentProof{}, nil
+				}
+			}
+			if mode == "corrupt local result" {
+				if _, err := j.db.Exec("UPDATE intents SET result_json=?", []byte(`{"bad":true}`)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			resumed, err := New(f, j2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := resumed.RecoverReviewedRepository(ctx, p)
+			if mode == "confirmed" {
+				if err != nil || !got.Confirmed || got.RepositoryID != repoID {
+					t.Fatal(got, err)
+				}
+			} else if err == nil || got.Confirmed {
+				t.Fatalf("accepted %s", mode)
+			}
+			if base.posted.Load() != 1 {
+				t.Fatal("replayed POST")
+			}
+			wantLookup := 1
+			if mode == "corrupt local result" {
+				wantLookup = 0
+			}
+			if lookups != wantLookup {
+				t.Fatalf("lookups=%d", lookups)
+			}
+			pending, err := j.Pending(ctx)
+			if err != nil || (len(pending) == 0) != (mode == "confirmed") {
+				t.Fatalf("barrier lost: %v %v", pending, err)
+			}
+		})
+	}
+}

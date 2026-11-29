@@ -35,6 +35,13 @@ func (browserRepositoryCatalog) List(context.Context) ([]demandrepair.Installati
 	return []demandrepair.InstallationRepository{{ID: 9007199254740993, Owner: "demo", Name: "new-project"}}, nil
 }
 
+func (browserRepositoryCatalog) Review(_ context.Context, id int64) (demandrepair.RepositoryReview, error) {
+	if id != 9007199254740993 {
+		return demandrepair.RepositoryReview{}, demandrepair.ErrObservation
+	}
+	return demandrepair.RepositoryReview{Repository: demandrepair.InstallationRepository{ID: id, OwnerID: 72, Owner: "demo", Name: "new-project"}}, nil
+}
+
 // testCertificate creates a fresh, in-memory key for this disposable server.
 // Only its public-key fingerprint is written for the test browser allowlist.
 func testCertificate() (tls.Certificate, string, error) {

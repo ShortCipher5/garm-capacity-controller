@@ -52,3 +52,44 @@ func TestRepositoryCandidatesAuthorizedDiscoveryNoWrites(t *testing.T) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 }
+
+type testRepositoryReviewer struct {
+	testInstallationReader
+	reviewed int
+}
+
+func (f *testRepositoryReviewer) Review(_ context.Context, id int64) (demandrepair.RepositoryReview, error) {
+	f.reviewed++
+	if f.fail || id != 9007199254740993 {
+		return demandrepair.RepositoryReview{}, ErrConfiguration
+	}
+	return demandrepair.RepositoryReview{Repository: demandrepair.InstallationRepository{ID: id, Owner: "demo", Name: "renamed", OwnerID: 42}, Archived: true}, nil
+}
+func TestRepositoryReviewOnlyCanonicalAuthorizedGET(t *testing.T) {
+	h, read, write := managementFixture(t)
+	v := &testRepositoryReviewer{}
+	if e := h.SetRepositoryCatalog(v); e != nil {
+		t.Fatal(e)
+	}
+	base := repositoryReviewPrefix
+	id := "9007199254740993"
+	for _, tc := range []struct {
+		method, path, token string
+		code                int
+	}{
+		{"GET", base + id, write, 401}, {"POST", base + id, read, 405}, {"GET", base + id + "?name=repo", read, 400}, {"GET", base + "01", read, 400}, {"GET", base + "%31", read, 400}, {"GET", base + "name/other", read, 400}, {"GET", base + "0", read, 400}, {"GET", base + "9223372036854775808", read, 400},
+	} {
+		w := request(t, h, tc.method, tc.path, tc.token)
+		if w.Code != tc.code || v.reviewed != 0 {
+			t.Fatalf("%s: %d; reads=%d", tc.path, w.Code, v.reviewed)
+		}
+	}
+	w := request(t, h, "GET", base+id, read)
+	if w.Code != 200 || v.reviewed != 1 || !strings.Contains(w.Body.String(), `"github_id":"9007199254740993"`) || !strings.Contains(w.Body.String(), `"registration_available":false`) {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	v.fail = true
+	if w = request(t, h, "GET", base+id, read); w.Code != 503 || strings.Contains(w.Body.String(), "renamed") {
+		t.Fatal(w.Code, w.Body.String())
+	}
+}

@@ -57,6 +57,20 @@ type repositoryEnrollmentRemote interface {
 	ReadSettledRepository(context.Context, string, string, RepositoryLinkPlan) (RepositoryEnrollmentProof, error)
 }
 
+// Optional, read-only recovery capability. The lookup must retrieve the durable
+// upstream operation by its key (not by repository slug), authenticate its
+// writer and verify its independent journal lineage. A missing/in-flight/invalid
+// operation is not evidence of absence and must never trigger another POST.
+// Stock GARM v0.2.2 does not expose this capability.
+type repositorySettlementFinder interface {
+	LookupSettledRepository(ctx context.Context, lineage, key string) (RepositorySettlementRecord, error)
+}
+
+type RepositorySettlementRecord struct {
+	JournalLineage string
+	Proof          RepositoryEnrollmentProof
+}
+
 // The adapter builds this only from verified upstream evidence, not by
 // echoing its arguments. A generic repository GET cannot establish settlement.
 type RepositoryEnrollmentProof struct {
@@ -177,11 +191,10 @@ func (m *Manager) EnrollReviewedRepository(ctx context.Context, p RepositoryLink
 	return result, nil
 }
 
-// RecoverReviewedRepository uses only a captured exact UUID; no write to GARM,
-// search by slug or substitution of a newly listed repository is allowed.
-// A missing ACK deliberately remains blocked; independent upstream settlement
-// evidence would be needed. A crash after the ACK is recoverable only when
-// authoritative readback proves that exact operation is already settled.
+// RecoverReviewedRepository uses a captured exact UUID, or (after a lost ACK)
+// a separately authenticated, settled operation keyed to this exact journal.
+// Even the latter requires a second exact-UUID read. No writes to GARM, searches
+// by slug, reconstruction of a missing intent or fallback to a listing.
 func (m *Manager) RecoverReviewedRepository(ctx context.Context, p RepositoryLinkPlan) (RepositoryEnrollment, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -197,13 +210,16 @@ func (m *Manager) RecoverReviewedRepository(ctx context.Context, p RepositoryLin
 	if e != nil {
 		return RepositoryEnrollment{}, e
 	}
-	var h, state string
+	var h, state, kind, target, role, reason, expected string
 	var raw, written []byte
-	if e = m.journal.db.QueryRowContext(ctx, "SELECT request_hash,state,desired_json,result_json FROM intents WHERE request_id=?", want.RequestID).Scan(&h, &state, &written, &raw); e != nil {
+	if e = m.journal.db.QueryRowContext(ctx, "SELECT request_hash,state,desired_json,result_json,kind,target,role,reason,expected FROM intents WHERE request_id=?", want.RequestID).Scan(&h, &state, &written, &raw, &kind, &target, &role, &reason, &expected); e != nil {
 		return RepositoryEnrollment{}, ErrJournal
 	}
 	if h != hash || !bytes.Equal(written, encoded(desired)) {
 		return RepositoryEnrollment{}, ErrRequestConflict
+	}
+	if kind != "repository" || target != want.RequestID || role != "management" || reason != repoEnrollmentReason || expected != p.RecipeRevision {
+		return RepositoryEnrollment{}, ErrJournal
 	}
 	if state == "confirmed" {
 		return decodeEnrollment(raw, want, true)
@@ -213,15 +229,47 @@ func (m *Manager) RecoverReviewedRepository(ctx context.Context, p RepositoryLin
 	}
 	got, e := decodeEnrollment(raw, want, false)
 	if e != nil {
-		return RepositoryEnrollment{}, ErrBlocked
+		// nil is a crash before UUID capture. An exact empty receipt is persisted
+		// when the POST may have reached GARM without an acknowledgment. Never
+		// replace a corrupt or contradictory captured receipt via lookup.
+		finder, ok := m.remote.(repositorySettlementFinder)
+		if !ok || (len(raw) != 0 && !bytes.Equal(raw, encoded(want))) {
+			return RepositoryEnrollment{}, ErrBlocked
+		}
+		rec, err := finder.LookupSettledRepository(ctx, want.JournalLineage, want.RequestID)
+		id := rec.Proof.RepositoryID
+		if err != nil || ctx.Err() != nil || rec.JournalLineage != want.JournalLineage ||
+			!validUUID(id) || id == "00000000-0000-0000-0000-000000000000" ||
+			rec.Proof != (RepositoryEnrollmentProof{want.RequestID, want.ManagementIdentity, id, want.Plan, true}) {
+			return RepositoryEnrollment{}, ErrOutcomeUnknown
+		}
+		got = want
+		got.RepositoryID = id
 	}
 	if !verifiedRepositoryLink(ctx, r, got) {
 		return RepositoryEnrollment{}, ErrOutcomeUnknown
 	}
 	got.Confirmed = true
-	if e = m.journal.finish(ctx, got.RequestID, "confirmed", encoded(got)); e != nil {
+	// A second Manager can be recovering or capturing the ACK concurrently.
+	// Commit only against the exact state and receipt read before upstream I/O.
+	e = m.journal.transaction(ctx, func(tx *sql.Tx) error {
+		result := encoded(got)
+		q, err := tx.Exec("UPDATE intents SET state='confirmed',result_json=?,updated_at=? WHERE request_id=? AND request_hash=? AND state=? AND result_json IS ?", result, timestamp(), got.RequestID, hash, state, raw)
+		if err != nil {
+			return ErrJournal
+		}
+		n, err := q.RowsAffected()
+		if err != nil || n != 1 {
+			return ErrOutcomeUnknown
+		}
+		return audit(tx, got.RequestID, "confirmed", result)
+	})
+	if e != nil {
 		if raw, found, e := m.journal.replay(ctx, got.RequestID, hash); e == nil && found {
-			return decodeEnrollment(raw, want, true)
+			existing, err := decodeEnrollment(raw, want, true)
+			if err == nil && existing == got {
+				return existing, nil
+			}
 		}
 		return RepositoryEnrollment{}, ErrOutcomeUnknown
 	}

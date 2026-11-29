@@ -1,4 +1,4 @@
-import {repositoryCandidates} from "./repository-candidates.js";
+import {repositoryCandidates, reviewedRepository} from "./repository-candidates.js";
 import {validateOverhead} from "./overhead.js";
 import {validateDemandObserverStatus} from "./demand-observer-status.js";
 import { mixHost, validateMixView } from "./runner-mix-client.js";
@@ -558,17 +558,18 @@ export class ReadSession {
       throw new Error("Runner-size profiles could not be read. Refresh before reviewing fits.");
     } finally { clearTimeout(timeout); }
   }
-  async repositoryCandidatesSnapshot({signal}={}) {
+  async repositoryCandidatesSnapshot({signal,reviewID}={}) {
+    if (reviewID!==undefined && (typeof reviewID!=="string" || !/^[1-9][0-9]{0,18}$/.test(reviewID) || BigInt(reviewID)>9223372036854775807n)) throw new Error("Invalid repository ID.");
     if(!this.#token) throw new SessionEnded();
     this.#catalogRequest?.abort();const generation=++this.#catalogGeneration, controller=new AbortController();this.#catalogRequest=controller;
     const abort=()=>controller.abort();signal?.addEventListener("abort",abort,{once:true});if(signal?.aborted)abort();
     const timer=setTimeout(abort,20000);
     try {
-      const r=await this.fetcher("/admin/api/v1/repository-candidates",{method:"GET",headers:{Authorization:`Bearer ${this.#token}`,Accept:"application/json"},credentials:"omit",cache:"no-store",redirect:"error",signal:controller.signal});
+      const r=await this.fetcher("/admin/api/v1/repository-candidates"+(reviewID===undefined?"":"/review/"+reviewID),{method:"GET",headers:{Authorization:`Bearer ${this.#token}`,Accept:"application/json"},credentials:"omit",cache:"no-store",redirect:"error",signal:controller.signal});
       if(generation!==this.#catalogGeneration||controller.signal.aborted)throw new SessionEnded();
       if(r.status===401){this.disconnect();throw new SessionEnded("Read authorization ended. Reconnect to the admin service.");}
       if(!r.ok)throw new Error("Repository discovery unavailable.");
-      const rows=repositoryCandidates(await r.json());
+      const value=await r.json();const rows=reviewID===undefined?repositoryCandidates(value):reviewedRepository(value,reviewID);
       if(generation!==this.#catalogGeneration||controller.signal.aborted)throw new SessionEnded();
       return rows;
     } finally { clearTimeout(timer);signal?.removeEventListener("abort",abort); }

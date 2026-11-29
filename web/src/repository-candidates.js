@@ -13,3 +13,11 @@ export function repositoryCandidates(value) {
     return { github_id:row.github_id,owner:row.owner,name:row.name };
   });
 }
+
+export function reviewedRepository(value, expectedID) {
+  if (!value || value.github_id !== expectedID || typeof value.archived !== "boolean" || typeof value.disabled !== "boolean" ||
+      typeof value.github_owner_id !== "string" || !/^[1-9][0-9]{0,18}$/.test(value.github_owner_id) || BigInt(value.github_owner_id)>9223372036854775807n)
+    throw new Error("Invalid reviewed repository.");
+  const [row]=repositoryCandidates({registration_available:value.registration_available,repositories:[value]});
+  return {...row, github_owner_id:value.github_owner_id, archived:value.archived, disabled:value.disabled};
+}

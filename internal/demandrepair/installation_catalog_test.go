@@ -96,3 +96,75 @@ func TestOwnerInstallationCatalogFollowsRepositoryRenameButNotTransfer(t *testin
 		t.Fatal(rows, e)
 	}
 }
+
+func TestReviewInstallationRepositoryUsesOneCredentialAndRechecksIdentity(t *testing.T) {
+	for _, fault := range []string{"", "archived", "disabled", "transferred during review", "reused slug", "renamed during review", "metadata omitted", "grant withdrawn", "unauthorized owner", "metadata unavailable"} {
+		t.Run(fault, func(t *testing.T) {
+			var loads, lists, details int
+			const repoID int64 = 9007199254740993
+			s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer snapshot-1" {
+					t.Error("unexpected method/credential")
+					return
+				}
+				row := map[string]any{"id": repoID, "owner": map[string]any{"login": "demo", "id": 42}, "name": "renamed", "full_name": "demo/renamed"}
+				if fault == "unauthorized owner" {
+					row["owner"] = map[string]any{"login": "demo", "id": 43}
+				}
+				switch r.URL.Path {
+				case "/installation/repositories":
+					lists++
+					var rows []any = []any{row}
+					if fault == "grant withdrawn" {
+						rows = []any{}
+					}
+					json.NewEncoder(w).Encode(map[string]any{"total_count": len(rows), "repositories": rows})
+				case "/repos/demo/renamed":
+					details++
+					row["archived"] = fault == "archived"
+					row["disabled"] = fault == "disabled"
+					switch fault {
+					case "transferred during review":
+						row["owner"] = map[string]any{"login": "demo", "id": 43}
+					case "reused slug":
+						row["id"] = repoID + 1
+					case "renamed during review":
+						row["name"] = "another"
+						row["full_name"] = "demo/another"
+					case "metadata omitted":
+						delete(row, "archived")
+					case "metadata unavailable":
+						w.WriteHeader(403)
+						return
+					}
+					json.NewEncoder(w).Encode(row)
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+				}
+			}))
+			defer s.Close()
+			roots := x509.NewCertPool()
+			roots.AddCert(s.Certificate())
+			c, e := NewOwnerInstallationCatalog(s.URL, "example.invalid", "installation", func(context.Context, string) (string, error) { loads++; return fmt.Sprintf("snapshot-%d", loads), nil }, &tls.Config{RootCAs: roots}, []int64{42})
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer c.Close()
+			got, e := c.Review(context.Background(), repoID)
+			success := fault == "" || fault == "archived" || fault == "disabled"
+			if (e == nil) != success || loads != 1 || lists != 1 {
+				t.Fatalf("review=%+v err=%v loads=%d lists=%d", got, e, loads, lists)
+			}
+			if success && (got.Repository.ID != repoID || got.Repository.OwnerID != 42 || got.Archived != (fault == "archived") || got.Disabled != (fault == "disabled")) {
+				t.Fatal(got)
+			}
+			wantDetails := 1
+			if fault == "grant withdrawn" || fault == "unauthorized owner" {
+				wantDetails = 0
+			}
+			if details != wantDetails {
+				t.Fatal("unexpected repository detail request", details)
+			}
+		})
+	}
+}
