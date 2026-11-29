@@ -48,7 +48,7 @@ type ciHealthRuntime struct {
 	snapshot *adminview.CIHealthSnapshot
 	sizing   *adminview.CISizingSnapshot
 	// The independently owned reader is attached before this runtime starts.
-	resourceSource workflowResourceSource
+	resourceSource atomic.Pointer[workflowResourceOwner]
 	resourceBusy   atomic.Bool
 	repos          []string
 	// Optional owner-supplied history; ordinary timing construction never opens it.
@@ -150,6 +150,8 @@ func (c *ciHealthRuntime) activeHistory() *cihealthsource.BackgroundCycleHistory
 func (c *ciHealthRuntime) disableHistory() {
 	c.historyMu.Lock()
 	c.historyDisabled = true
+	c.resourceSource.Store(nil)
+	c.sizing.Withdraw()
 	history := c.history
 	c.historyMu.Unlock()
 	if history != nil {

@@ -22,15 +22,18 @@ func (s *CISizingSnapshot) PublishRetainedWorkflowResources(enrollment context.C
 	return s.publish(sel.Window.AsOf, ad, &report, enrollment.Done(), rev.Current, nil)
 }
 
-// PublishObservedWorkflowResources binds the worker's actual retained scope
-// and revision to the separately revocable usage/metadata enrollment.
-func (s *CISizingSnapshot) PublishObservedWorkflowResources(ctx, enrollment context.Context, timing cihealthsource.WorkflowTrendsSnapshot, selection cihealth.WorkflowResourceSelection) error {
+// PrepareObservedWorkflowResources binds the worker's actual retained scope
+// and revision to the separately revocable usage/metadata enrollment. It
+// separates the retained-store validation from the caller's short publication
+// critical section. The returned function does no retained-store I/O and
+// rechecks expiry and revision before publishing.
+func (s *CISizingSnapshot) PrepareObservedWorkflowResources(ctx, enrollment context.Context, timing cihealthsource.WorkflowTrendsSnapshot, selection cihealth.WorkflowResourceSelection) (func() error, error) {
 	if s == nil || enrollment == nil || enrollment.Done() == nil || enrollment.Err() != nil || !s.withinScopes(selection.Key.Scope) {
-		return ErrConfiguration
+		return nil, ErrConfiguration
 	}
 	a, h, current, err := timing.ReviewResourceSelection(ctx, selection)
 	if err != nil {
-		return errCIProjection
+		return nil, errCIProjection
 	}
 	expires := timing.ResourceDeadline()
 	if d, ok := enrollment.Deadline(); ok && d.Before(expires) {
@@ -40,9 +43,14 @@ func (s *CISizingSnapshot) PublishObservedWorkflowResources(ctx, enrollment cont
 		expires = cap.UTC()
 	}
 	if !expires.After(selection.Window.AsOf) || ctx.Err() != nil {
-		return errCIProjection
+		return nil, errCIProjection
 	}
-	return s.publish(selection.Window.AsOf, a, &h, enrollment.Done(), current, &expires)
+	return func() error {
+		if ctx.Err() != nil || enrollment.Err() != nil {
+			return errCIProjection
+		}
+		return s.publish(selection.Window.AsOf, a, &h, enrollment.Done(), current, &expires)
+	}, nil
 }
 
 // PublishMissingProducer is a scoped status about this generation, not a

@@ -84,8 +84,21 @@ func (redactedConnectionLog) Write(message []byte) (int, error) {
 }
 
 func serve(ctx context.Context, config configuration, provision, monitoring bool) error {
+	return serveWithStartupSources(ctx, config, provision, monitoring, gatewayStartupSources{})
+}
+
+// gatewayStartupSources holds in-process owners selected by the trusted
+// runtime composer, never deserialized from operator config or HTTP.
+type gatewayStartupSources struct {
+	workflowResources workflowResourceSource
+}
+
+func serveWithStartupSources(ctx context.Context, config configuration, provision, monitoring bool, startup gatewayStartupSources) error {
 	if err := validateCIHealthConfiguration(config); err != nil {
 		return err
+	}
+	if startup.workflowResources != nil && !config.EnableCIWorkflowResources {
+		return errCIHealthConfiguration
 	}
 	if err := validateRemoteRunnerDiskConfiguration(config); err != nil {
 		return err
@@ -105,7 +118,7 @@ func serve(ctx context.Context, config configuration, provision, monitoring bool
 	if err != nil {
 		return err
 	}
-	return serveOnListener(ctx, config, provision, monitoring, listener)
+	return serveOnListenersWithStartupSources(ctx, config, provision, monitoring, listener, nil, startup)
 }
 
 // A supplied listener is used by the offline integration tests; production calls
@@ -115,12 +128,19 @@ func serveOnListener(ctx context.Context, config configuration, provision, monit
 }
 
 func serveOnListeners(ctx context.Context, config configuration, provision, monitoring bool, listener, adminListener net.Listener) error {
+	return serveOnListenersWithStartupSources(ctx, config, provision, monitoring, listener, adminListener, gatewayStartupSources{})
+}
+
+func serveOnListenersWithStartupSources(ctx context.Context, config configuration, provision, monitoring bool, listener, adminListener net.Listener, startup gatewayStartupSources) error {
 	if err := validateIncusObservationMode(config, provision); err != nil {
 		return err
 	}
 	defer listener.Close()
 	if err := validateCIHealthConfiguration(config); err != nil {
 		return err
+	}
+	if startup.workflowResources != nil && !config.EnableCIWorkflowResources {
+		return errCIHealthConfiguration
 	}
 	if err := validateRemoteRunnerDiskConfiguration(config); err != nil {
 		return err
@@ -162,6 +182,9 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 		}
 		defer ciHealth.close()
 		if err := attachConfiguredCIHistory(ctx, config, ciHealth); err != nil {
+			return err
+		}
+		if err := ciHealth.attachWorkflowResourceSource(startup.workflowResources); err != nil {
 			return err
 		}
 	}

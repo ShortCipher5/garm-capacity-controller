@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -51,7 +55,7 @@ func TestGatewayWorkflowResourceHandoff(t *testing.T) {
 			defer unblock()
 			var readsFromUsage atomic.Int32
 			if mode != "stock" {
-				f.runtime.resourceSource = fixtureResourceReader(func(read context.Context, at time.Time, scopes []cihealthsource.HistoryExpectation) (context.Context, cihealth.WorkflowResourceSelection, error) {
+				reader := fixtureResourceReader(func(read context.Context, at time.Time, scopes []cihealthsource.HistoryExpectation) (context.Context, cihealth.WorkflowResourceSelection, error) {
 					if count := readsFromUsage.Add(1); mode == "stalled-source" && count == 1 {
 						close(entered)
 						defer close(sourceReturned)
@@ -100,6 +104,9 @@ func TestGatewayWorkflowResourceHandoff(t *testing.T) {
 					}
 					return enroll, sel, nil
 				})
+				if f.runtime.attachWorkflowResourceSource(reader) != nil || readsFromUsage.Load() != 0 {
+					t.Fatal("source attachment failed or called the producer before a timing cycle")
+				}
 			}
 			token := strings.Repeat("a", 64)
 			dir := t.TempDir()
@@ -242,4 +249,92 @@ func TestWorkflowResourceOptInIsNotAnObserverOnlyMode(t *testing.T) {
 	if selected, valid := observerModeSelection(flags, *path); !selected || valid {
 		t.Fatal("the full-gateway resource opt-in was accepted by observer-only mode")
 	}
+}
+
+func TestWorkflowResourceStartupRequiresExplicitReviewedOwner(t *testing.T) {
+	f := newCIHistoryFixture(t)
+	c := testReviewShape()
+	var calls atomic.Int32
+	owner := fixtureResourceReader(func(context.Context, time.Time, []cihealthsource.HistoryExpectation) (context.Context, cihealth.WorkflowResourceSelection, error) {
+		calls.Add(1)
+		return nil, cihealth.WorkflowResourceSelection{}, errors.New("fixture has no live records")
+	})
+	sources := gatewayStartupSources{workflowResources: owner}
+	if err := serveWithStartupSources(t.Context(), c, false, false, sources); err != errCIHealthConfiguration {
+		t.Fatalf("source was accepted without sizing opt-in on the real serving path: %v", err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if err := serveOnListenersWithStartupSources(t.Context(), c, false, false, listener, nil, sources); err != errCIHealthConfiguration {
+		t.Fatalf("prebound serving path bypassed the explicit sizing opt-in: %v", err)
+	}
+	c.EnableCIWorkflowResources = true
+	sizing, err := buildCIHealth(c, &f.demand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sizing.close()
+	f.runtime.sizing = sizing.sizing
+	if f.runtime.attachWorkflowResourceSource(owner) == nil {
+		t.Fatal("owner attached before an independently reviewed history")
+	}
+	if err := f.runtime.attachOwnedHistoryWithTrends(f.owned, f.expect); err != nil {
+		t.Fatal(err)
+	}
+	if f.runtime.attachWorkflowResourceSource(owner) != nil || calls.Load() != 0 {
+		t.Fatal("qualified typed startup owner was rejected or read during attachment")
+	}
+	if f.runtime.attachWorkflowResourceSource(owner) == nil {
+		t.Fatal("second attachment could replace the owner")
+	}
+	attached := f.runtime.resourceSource.Load()
+	f.runtime.disableHistory()
+	if f.runtime.resourceSource.Load() != nil || f.runtime.attachWorkflowResourceSource(owner) == nil || calls.Load() != 0 {
+		t.Fatal("history revocation failed to detach or fenced owner revived")
+	}
+	if f.runtime.publishWithAttachedWorkflowOwner(attached, func() error {
+		calls.Add(1)
+		return nil
+	}) || calls.Load() != 0 {
+		t.Fatal("a late prepared candidate crossed history detachment")
+	}
+}
+
+func reviewedWorkflowSourceFixture(t *testing.T, f *ciHistoryFixture, files string) (*ciHealthConfiguration, string) {
+	t.Helper()
+	dir := testReviewDirectory(t)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	seed, err := cihealth.OpenHistory(t.Context(), cihealth.HistoryInput{Enabled: true, Root: root, Initialize: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, testHistorySnapshot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	review := testReviewPin(t, dir)
+	scope := f.expect[0].Scope
+	zero := int64(0)
+	review.SourceID = scope.Source
+	review.SnapshotSHA256 = fmt.Sprintf("%x", sha256.Sum256(raw))
+	review.Workflows = []ciHealthHistoryScope{{RepositoryID: scope.RepositoryID, WorkflowID: scope.WorkflowID, Revision: &zero, Checkpoint: &zero}}
+	raw, err = json.Marshal(f.demand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(files, "workflow-timing.json")
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return &ciHealthConfiguration{Repositories: f.startup.CIHealth.Repositories, History: &review}, path
 }
