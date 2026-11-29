@@ -166,7 +166,9 @@ def qualify_project_guest(work, project, request):
     assert subprocess.check_output(["/usr/bin/dpkg-deb", "-f", str(pkg), "Package"], text=True).strip() == "busybox-static"
     extract = work / "busybox-package"
     subprocess.run(["/usr/bin/dpkg-deb", "-x", str(pkg), str(extract)], check=True)
-    [busybox] = [p for p in extract.rglob("busybox") if p.is_file() and not p.is_symlink()]
+    # The Debian package also ships a non-executable initramfs hook named busybox.
+    busybox = extract / "usr/bin/busybox"
+    assert busybox.is_file() and not busybox.is_symlink() and os.access(busybox, os.X_OK)
     shutil.copy2(busybox, root / "bin/busybox")
     (root / "bin/sh").symlink_to("busybox")
     (root / "sbin/init").write_text("#!/bin/sh\nwhile :; do /bin/busybox sleep 5; done\n")
