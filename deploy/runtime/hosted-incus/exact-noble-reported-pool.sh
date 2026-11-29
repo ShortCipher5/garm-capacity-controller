@@ -50,7 +50,9 @@ allow=$(openssl x509 -in "$work/allowed.pem" -outform DER | sha256sum | cut -d' 
 # scriptlet. Never install it over an existing daemon's authorization rules.
 rule="def authorize(details, object, entitlement):
     return details.Username == \"$allow\" and object == \"server:incus\" and entitlement == \"can_view_resources\""
-inc config set authorization.scriptlet "$rule"
+# Use one key=value argument: the rule contains ==, which otherwise looks
+# like a second assignment to the Incus CLI.
+inc config set "authorization.scriptlet=$rule"
 script_owned=true
 inc config set authorization.client.tls-restricted scriptlet
 routing_owned=true
