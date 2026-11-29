@@ -234,7 +234,7 @@ func (f *repositorySettlementFixture) LookupSettledRepository(c context.Context,
 	return f.lookup(c, lineage, key)
 }
 func TestIndependentOperationLookupForMissingRepositoryACK(t *testing.T) {
-	for _, mode := range []string{"confirmed", "no record", "wrong operation", "wrong journal", "wrong github id", "wrong management", "wrong recipe", "wrong budget", "wrong forge", "unsettled", "bad uuid", "readback differs", "corrupt local result", "concurrent ack"} {
+	for _, mode := range []string{"confirmed", "no record", "wrong operation", "wrong journal", "wrong github id", "wrong management", "wrong recipe", "wrong budget", "wrong forge", "unsettled", "bad uuid", "readback differs", "corrupt local result", "corrupt empty blob", "corrupt unknown NULL", "pending NULL", "concurrent ack"} {
 		t.Run(mode, func(t *testing.T) {
 			m, j, base, p, path := linkSetup(t)
 			base.post = func(context.Context, RepositoryLinkPlan) (string, error) { return "", errors.New("lost reply") }
@@ -293,12 +293,27 @@ func TestIndependentOperationLookupForMissingRepositoryACK(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			switch mode {
+			case "corrupt empty blob":
+				if _, err := j.db.Exec("UPDATE intents SET state='pending',result_json=zeroblob(0)"); err != nil {
+					t.Fatal(err)
+				}
+			case "corrupt unknown NULL":
+				if _, err := j.db.Exec("UPDATE intents SET result_json=NULL"); err != nil {
+					t.Fatal(err)
+				}
+			case "pending NULL":
+				if _, err := j.db.Exec("UPDATE intents SET state='pending',result_json=NULL"); err != nil {
+					t.Fatal(err)
+				}
+			}
 			resumed, err := New(f, j2)
 			if err != nil {
 				t.Fatal(err)
 			}
 			got, err := resumed.RecoverReviewedRepository(ctx, p)
-			if mode == "confirmed" {
+			isSuccess := mode == "confirmed" || mode == "pending NULL"
+			if isSuccess {
 				if err != nil || !got.Confirmed || got.RepositoryID != repoID {
 					t.Fatal(got, err)
 				}
@@ -309,14 +324,14 @@ func TestIndependentOperationLookupForMissingRepositoryACK(t *testing.T) {
 				t.Fatal("replayed POST")
 			}
 			wantLookup := 1
-			if mode == "corrupt local result" {
+			if mode == "corrupt local result" || mode == "corrupt empty blob" || mode == "corrupt unknown NULL" {
 				wantLookup = 0
 			}
 			if lookups != wantLookup {
 				t.Fatalf("lookups=%d", lookups)
 			}
 			pending, err := j.Pending(ctx)
-			if err != nil || (len(pending) == 0) != (mode == "confirmed") {
+			if err != nil || (len(pending) == 0) != isSuccess {
 				t.Fatalf("barrier lost: %v %v", pending, err)
 			}
 		})

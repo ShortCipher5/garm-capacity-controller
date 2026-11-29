@@ -212,7 +212,8 @@ func (m *Manager) RecoverReviewedRepository(ctx context.Context, p RepositoryLin
 	}
 	var h, state, kind, target, role, reason, expected string
 	var raw, written []byte
-	if e = m.journal.db.QueryRowContext(ctx, "SELECT request_hash,state,desired_json,result_json,kind,target,role,reason,expected FROM intents WHERE request_id=?", want.RequestID).Scan(&h, &state, &written, &raw, &kind, &target, &role, &reason, &expected); e != nil {
+	var resultIsNull bool
+	if e = m.journal.db.QueryRowContext(ctx, "SELECT request_hash,state,desired_json,result_json,result_json IS NULL,kind,target,role,reason,expected FROM intents WHERE request_id=?", want.RequestID).Scan(&h, &state, &written, &raw, &resultIsNull, &kind, &target, &role, &reason, &expected); e != nil {
 		return RepositoryEnrollment{}, ErrJournal
 	}
 	if h != hash || !bytes.Equal(written, encoded(desired)) {
@@ -233,7 +234,9 @@ func (m *Manager) RecoverReviewedRepository(ctx context.Context, p RepositoryLin
 		// when the POST may have reached GARM without an acknowledgment. Never
 		// replace a corrupt or contradictory captured receipt via lookup.
 		finder, ok := m.remote.(repositorySettlementFinder)
-		if !ok || (len(raw) != 0 && !bytes.Equal(raw, encoded(want))) {
+		missingBeforeACK := resultIsNull && state == "pending"
+		explicitLostACK := !resultIsNull && bytes.Equal(raw, encoded(want))
+		if !ok || (!missingBeforeACK && !explicitLostACK) {
 			return RepositoryEnrollment{}, ErrBlocked
 		}
 		rec, err := finder.LookupSettledRepository(ctx, want.JournalLineage, want.RequestID)
