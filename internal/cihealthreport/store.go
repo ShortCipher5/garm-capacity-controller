@@ -194,8 +194,11 @@ func validStoredPublication(pub StoredPublication) bool {
 		return false
 	}
 	artifacts := make(map[int64]bool, len(pub.Reports)+len(pub.Metadata))
+	slots := make(map[manifestSlot]bool, len(pub.Reports))
 	for _, report := range pub.Reports {
-		if report.ArtifactID <= 0 || report.JobID <= 0 || report.Shard != "" && !sourceAtom(report.Shard) ||
+		// Match ingestion: each reviewed slot has one artifact in this attempt.
+		slot := manifestSlot{shard: report.Shard, retry: report.Retry}
+		if report.ArtifactID <= 0 || report.JobID <= 0 || !sourceAtom(report.Shard) || slots[slot] ||
 			report.ArchiveSHA256 == ([sha256.Size]byte{}) || report.EntrySHA256 == ([sha256.Size]byte{}) || artifacts[report.ArtifactID] ||
 			!validStoredSummary(report) || len(report.Cases) > report.Totals.Cases {
 			return false
@@ -228,6 +231,7 @@ func validStoredPublication(pub StoredPublication) bool {
 			return false
 		}
 		artifacts[report.ArtifactID] = true
+		slots[slot] = true
 	}
 	for _, metadata := range pub.Metadata {
 		if metadata.ArtifactID <= 0 || metadata.ArchiveSHA256 == ([sha256.Size]byte{}) || artifacts[metadata.ArtifactID] {

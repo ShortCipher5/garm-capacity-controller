@@ -77,6 +77,45 @@ func TestStoreRejectsConflictingClaimForSameAttempt(t *testing.T) {
 	}
 }
 
+func TestStoreRefusesInvalidShardOwnershipOnSaveAndReopen(t *testing.T) {
+	for name, shard := range map[string]string{"missing shard": "", "duplicate slot": "unit"} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "reports.json")
+			store, err := OpenPublicationStore(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pub := fixturePublication(t, fixtureAttemptKey,
+				fixtureArtifact{id: 500, job: 9001, shard: "unit"},
+				fixtureArtifact{id: 501, job: 9002, shard: "integration"})
+			pub.Reports[1].Shard = shard
+			if _, err := store.SavePublication(t.Context(), pub); !errors.Is(err, ErrReportStore) {
+				t.Fatalf("ambiguous publication accepted: %v", err)
+			}
+			if _, found, err := store.LoadPublication(t.Context(), pub.Attempt); err != nil || found {
+				t.Fatalf("failed save left a record: found=%v err=%v", found, err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			stored := StoredPublication{Scope: pub.Scope, Attempt: pub.Attempt, ReceivedAt: time.Now().UTC(), Reports: pub.Reports}
+			wire, err := json.Marshal(publicationStoreState{Format: publicationStoreFormat, Publications: []StoredPublication{stored}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, wire, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if reopened, err := OpenPublicationStore(path); reopened != nil || !errors.Is(err, ErrReportStore) {
+				t.Fatalf("ambiguous persisted report reopened: %v", err)
+			}
+			if raw, err := os.ReadFile(path); err != nil || string(raw) != string(wire) {
+				t.Fatalf("refused snapshot should be untouched: %v", err)
+			}
+		})
+	}
+}
+
 func TestStoreRejectsCrossAttemptReuse(t *testing.T) {
 	store, err := OpenPublicationStore(filepath.Join(t.TempDir(), "publications.json"))
 	if err != nil {

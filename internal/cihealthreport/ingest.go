@@ -218,7 +218,7 @@ func (m ReportManifest) valid() bool {
 			return false
 		}
 		if row.Job != nil {
-			if !validManifestCases(row.Cases) {
+			if !sourceAtom(row.Job.Shard) || !validManifestCases(row.Cases) {
 				return false
 			}
 			slot := manifestSlot{row.Job.Shard, row.Job.Retry}
@@ -226,7 +226,7 @@ func (m ReportManifest) valid() bool {
 				return false
 			}
 			slots[slot] = true
-		} else if len(row.Cases) != 0 {
+		} else if len(row.Cases) != 0 || row.EntryName != "" || row.EntryBytes != 0 || row.EntrySHA256 != ([sha256.Size]byte{}) {
 			return false
 		}
 		artifacts[row.ArtifactID] = true
