@@ -138,3 +138,19 @@ the first attempt's recorded outcome. Do not create a placeholder execution
 with zero resource use, copy jobs from the retry, or treat an empty job list
 as proof of measurement coverage. This example does not qualify a selective
 rerun after a change to a reusable workflow reference.
+
+The internal job-to-definition join accepts only a verified claims projection
+and the exact-attempt read. It matches repository ID, run ID, attempt and
+check-run ID before returning the signed workflow file path and commit. A
+reusable workflow also needs an unambiguous resolved reference in that attempt;
+an absent or partial reusable claim is not reusable evidence. This pure join
+does not validate a token, fetch any file, enroll a repository, or publish
+measurements. Production still needs a trusted issuer/audience and enrollment
+check, replay protection, approved immutable file reads, and live proof.
+
+A real pull request can have different source and execution commits. In
+[run 46320030434](https://github.com/ShortCipher5/garm-capacity-controller/actions/runs/46320030434)
+REST reported PR head `6be9746`, but checkout used merge commit `c5caf48`.
+The actual OIDC token was not inspected. Keep both facts separate from the
+signed workflow file commit defined by the
+[GitHub OIDC claim reference](https://docs.github.com/en/actions/reference/security/oidc#custom-claims-provided-by-github).
