@@ -9,7 +9,7 @@ import (
 	"encoding/json"
 	"net"
 	"os"
-
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -204,5 +204,70 @@ func TestBoundedBodyBeforeTypedDecode(t *testing.T) {
 		if boundedBody([]byte(b)) {
 			t.Fatal("oversized or ambiguous signed payload accepted")
 		}
+	}
+}
+
+func TestReviewRejectsConflictingExclusiveClaimsAcrossCohorts(t *testing.T) {
+	for _, test := range []string{"other signed assignment", "same immutable instance", "same GARM row", "different runners", "sequential"} {
+		t.Run(test, func(t *testing.T) {
+			r, target, at, m, c := setupFacts()
+			other, capture := m.Rows[0], c.Jobs[0]
+			other.Key.Runner.Matrix = "other-matrix"
+			other.Job.JobID++
+			capture.Job, capture.Initial.Job, capture.Closing.Job, capture.Exclusive.Job, other.Assignment.Job = other.Job, other.Job, other.Job, other.Job, other.Job
+			capture.Points = slices.Clone(capture.Points)
+			if test == "sequential" {
+				d := capture.Exclusive.EndedAt.Sub(capture.Exclusive.StartedAt)
+				for _, stamp := range []*time.Time{&capture.Initial.ObservedAt, &capture.Closing.ObservedAt, &capture.Exclusive.StartedAt, &capture.Exclusive.ObservedAt, &capture.Exclusive.EndedAt, &capture.AcceptedAt, &capture.Origin.Row.ObservedAt, &other.Row.ObservedAt} {
+					*stamp = stamp.Add(d)
+				}
+				for i := range capture.Points {
+					capture.Points[i].Sample.At = capture.Points[i].Sample.At.Add(d)
+				}
+			}
+			if test == "same immutable instance" || test == "same GARM row" || test == "different runners" {
+				// Claims individually pass the verifier even when independent
+				// identity facts contradict the pair across cohort boundaries.
+				capture.Initial.RunnerAgentID++
+				capture.Closing.RunnerAgentID++
+				capture.Exclusive.RunnerAgentID++
+				other.Row.AgentID++
+				if test == "same immutable instance" || test == "different runners" {
+					other.Row.RowID = "99999999-9999-4999-8999-999999999999"
+					capture.Initial.StockInstanceUUID, capture.Closing.StockInstanceUUID = other.Row.RowID, other.Row.RowID
+				}
+				if test == "same GARM row" || test == "different runners" {
+					capture.Initial.Runtime.UUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+				}
+			}
+			capture.Initial.Runtime.InstanceName = "alternate-locator"
+			capture.Initial.Runtime.ProcessStartTicks++
+			capture.Closing.Runtime, capture.Origin.Incarnation = capture.Initial.Runtime, capture.Initial.Runtime
+			capture.Origin.Row = other.Row
+			other.Assignment = capture.Exclusive
+			capture.Initial.RunnerIncarnation = strings.Repeat("a", 64)
+			capture.Closing.RunnerIncarnation = capture.Initial.RunnerIncarnation
+			for i := range capture.Points {
+				capture.Points[i].Runtime = capture.Initial.Runtime
+				capture.Points[i].Sample.Job = other.Job
+				capture.Points[i].Sample.RunnerIncarnation = capture.Initial.RunnerIncarnation
+			}
+			// Each capture is valid in isolation, so a positive first record
+			// or fallback name cannot be blamed for each failing pair.
+			solo := m
+			solo.Rows = []JobMetadata{other}
+			if _, err := r.review(t.Context(), target, at, solo, Capture{Jobs: []CapturedJob{capture}}); err != nil {
+				t.Fatal("invalid independent fixture", err)
+			}
+			m.Rows = append(m.Rows, other)
+			if test != "other signed assignment" {
+				c.Jobs = append(c.Jobs, capture)
+			}
+			_, err := r.review(t.Context(), target, at, m, c)
+			shouldPass := test == "different runners" || test == "sequential"
+			if shouldPass != (err == nil) {
+				t.Fatal(test, err)
+			}
+		})
 	}
 }

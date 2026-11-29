@@ -62,6 +62,9 @@ test("exact advisory wire is validated and unavailable stays featureless", () =>
 test("suggestions appear only with an advised increase and reasons only with a blocker", () => {
   const bad = (sizing) => assert.throws(() => validateCISizingSnapshot(snapshot(sizing)), /CI sizing response unavailable/);
   bad({cpu: {state: "unchanged", suggested: "1125", reason: ""}});
+  bad({cpu: {state: "unchanged", suggested: null, reason: "no_fresh_primary_completion"}});
+  bad({cpu: {state: "insufficient_history", suggested: null, reason: "within_oscillation_suppression_band"}});
+  assert.equal(validateCISizingSnapshot(snapshot({cpu: {state: "unchanged", suggested: null, reason: "within_oscillation_suppression_band"}})).sizing.cpu.state, "unchanged");
   bad({cpu: {state: "increase_advised", suggested: null, reason: ""}});
   bad({cpu: {state: "increase_advised", suggested: "1125", reason: "not_reviewed"}});
   bad({cpu: {state: "stale_history", suggested: null, reason: ""}});
@@ -162,4 +165,14 @@ test("a shorter upstream review deadline caps wall and monotonic display after a
   assert.equal(ciSizingLeaseRemaining(view,lease,now,15_010),0);
   assert.equal(ciSizingFresh(view,now+15_000),false);
   assert.throws(()=>validateCISizingSnapshot({...view,usage_expires_at:new Date(now+120_001).toISOString()}));
+});
+
+test("reviewed history includes precise unmeasured jobs without allowing invented measured rows", () => {
+  const s = snapshot();
+  s.sizing.coverage = "partial";
+  s.sizing.samples = {eligible: 0, primary: 0, retried: 0, successful: 0, at_risk: 0, unknown: 0, unsuccessful: 0, throttled: 0, oom: 0, disk_full: 0, external_builder: 0, qualifying_cpu: 0, qualifying_ram: 0};
+  const recent = [{run: "6", attempt: "1", job: "18", completed_at: "2025-12-31T23:00:00Z"}];
+  s.history = {definition_sha256: "a".repeat(64), job_definition: "build", primary: 1, retries: 0, baseline: 0, recent};
+  assert.deepEqual(validateCISizingSnapshot(s).history.recent, recent);
+  assert.throws(() => validateCISizingSnapshot({...s, history: {...s.history, recent: [{...recent[0], cpu_average: "0", cpu_peak: "0"}]}}));
 });

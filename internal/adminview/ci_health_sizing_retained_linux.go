@@ -65,16 +65,17 @@ func (s *CISizingSnapshot) PublishMissingProducer(t cihealthsource.WorkflowTrend
 			return ErrConfiguration
 		}
 	}
+	expiry := t.ResourceDeadline()
 	lease := s.begin(at)
 	if lease == nil {
 		return errCIProjection
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.validAtLocked(at) || lease != s.generation || !t.Current() {
+	if !s.validAtLocked(at) || !expiry.After(at) || !s.checked.Before(expiry) || lease != s.generation || !t.Current() {
 		return errCIProjection
 	}
-	s.latest, s.generation, s.historyLease, s.revisionCurrent = at, &ciSizingGeneration{}, nil, t.Current
+	s.latest, s.expiresAt, s.generation, s.historyLease, s.revisionCurrent = at, expiry, &ciSizingGeneration{}, nil, t.Current
 	s.body = []byte(`{"state":"unavailable","sizing":null,"reason":"no_qualified_workflow_resource_source"}`)
 	return nil
 }

@@ -32,7 +32,7 @@ func (r fixtureResourceReader) ReadWorkflowSelection(ctx context.Context, at tim
 // Actual timing HTTP reader -> durable retained membership -> real admin router.
 // Only the qualified producer is synthetic. It is never registered in serve().
 func TestGatewayWorkflowResourceHandoff(t *testing.T) {
-	for _, mode := range []string{"published", "stock", "foreign-workflow", "stale-cursor", "source-error", "source-panic", "stalled-source", "no-enrollment", "cancelled-enrollment", "wrong-job", "partial-cycle"} {
+	for _, mode := range []string{"published", "unmeasured", "stock", "foreign-workflow", "stale-cursor", "source-error", "source-panic", "stalled-source", "no-enrollment", "cancelled-enrollment", "wrong-job", "partial-cycle"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newCIHistoryFixture(t)
 			conf := testReviewShape()
@@ -89,6 +89,10 @@ func TestGatewayWorkflowResourceHandoff(t *testing.T) {
 					}
 					sel := cihealth.WorkflowResourceSelection{Key: k, Shape: shape, Cursor: scopes[0].Cursor, Reviewed: true, Coverage: cihealth.TrendCoverageComplete, Capabilities: matrix, Window: cihealth.JobSizingReviewWindow{AsOf: at, From: at.Add(-time.Hour), LatestCompletionMaxAge: time.Hour}, Executions: map[cihealth.JobKey]cihealth.WorkflowExecutionEvidence{job: {Key: k, Shape: shape, RiskKnown: true, Usage: &cihealth.VerifiedJobUsageRecord{Job: job, State: cihealth.VerifiedUsageVerified, Measured: &m, AsOf: at}}}}
 					switch mode {
+					case "unmeasured":
+						e := sel.Executions[job]
+						e.Usage = nil
+						sel.Executions[job] = e
 					case "foreign-workflow":
 						sel.Key.Scope.WorkflowID++
 					case "stale-cursor":
@@ -208,13 +212,21 @@ func TestGatewayWorkflowResourceHandoff(t *testing.T) {
 				}
 				return
 			}
+			if mode == "unmeasured" {
+				if !strings.Contains(body, `"job":"700"`) || !strings.Contains(body, `"cpu_peak_milli":null`) ||
+					!strings.Contains(body, `"ram_peak_bytes":null`) || strings.Contains(body, `"cpu_average":`) ||
+					!strings.Contains(body, `"baseline":0`) || !strings.Contains(body, `"warnings":[]`) {
+					t.Fatal("known completion needs explicit missing usage, not zero or an omitted job", body)
+				}
+				return
+			}
 			if mode != "published" && mode != "partial-cycle" {
 				if !strings.Contains(body, `"state":"unavailable"`) {
 					t.Fatal(mode, body)
 				}
 				return
 			}
-			if !strings.Contains(body, `"job":"700"`) || !strings.Contains(body, `"cpu_average":"500"`) || strings.Contains(body, `"disk_peak":`) {
+			if !strings.Contains(body, `"job":"700"`) || !strings.Contains(body, `"cpu_average":"500"`) || !strings.Contains(body, `"cpu_peak_milli":"500"`) || !strings.Contains(body, `"ram_peak_bytes":"1073741824"`) || strings.Contains(body, `"disk_peak":`) {
 				t.Fatal("published not exact", body)
 			}
 			if mode == "partial-cycle" {

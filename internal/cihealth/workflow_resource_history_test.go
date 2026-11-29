@@ -114,7 +114,7 @@ func TestWorkflowResourceHistoryShowsExactRowsBeforeBaseline(t *testing.T) {
 	m.CPU.AverageMilliCPU, m.CPU.PeakIntervalMilliCPU = 0, 0
 	m.RAM, m.RAMMean = nil, nil
 	_, h, err := ReviewWorkflowResourceHistory(in)
-	if err != nil || len(h.Recent) != 2 || h.Baseline != 0 || h.Recent[0].Run != "3" || h.Recent[1].Job != "101" || h.Recent[1].CPUAverage == nil || *h.Recent[1].CPUAverage != 0 || h.Recent[1].RAMAverage != nil {
+	if err != nil || len(h.Recent) != 3 || h.Baseline != 0 || h.Recent[0].Run != "3" || h.Recent[1].Job != "101" || h.Recent[1].CPUAverage == nil || *h.Recent[1].CPUAverage != 0 || h.Recent[1].RAMAverage != nil || h.Recent[2].CPUAverage != nil || h.Recent[2].RAMAverage != nil {
 		t.Fatal(h, err)
 	}
 	full := workflowResourceFixture(t)
@@ -144,5 +144,23 @@ func TestWorkflowResourceHistoryQualifiesDiskIndependently(t *testing.T) {
 	_, h, err = ReviewWorkflowResourceHistory(in)
 	if err != nil || h.DiskPeak != nil {
 		t.Fatal(h, err)
+	}
+}
+
+func TestWorkflowResourceHistorySparseRetainsRealPeakWithoutPressureWarning(t *testing.T) {
+	in := workflowResourceFixture(t)
+	in.Rows = in.Rows[len(in.Rows)-2:]
+	m := in.Rows[0].Usage.Measured
+	// A real high reading from a prior job stays visible, but a single
+	// sample cannot become a sustained-pressure banner or recommendation.
+	m.CPU.AverageMilliCPU, m.CPU.PeakIntervalMilliCPU = 1900, 1950
+	m.RAM.Latest, m.RAM.SampleMax, m.RAMMean.Bytes = 4<<30, 4<<30, 4<<30
+	in.Rows[1].Usage.Measured = nil
+	in.Rows[1].Usage.State = VerifiedUsageUnavailable
+	ad, h, err := ReviewWorkflowResourceHistory(in)
+	if err != nil || h.Baseline != 0 || len(h.Recent) != 2 || h.Recent[0].Job != "120" || h.Recent[0].CPUPeak != nil ||
+		h.Recent[1].CPUPeak == nil || *h.Recent[1].CPUPeak != 1950 || !ad.Observed.CPUKnown || ad.Observed.CPUPeakMilli != 1950 ||
+		!ad.Observed.RAMKnown || ad.Observed.RAMPeakBytes != 4<<30 || len(ad.Warnings) != 0 || ad.CPU.Suggested != nil || ad.RAM.Suggested != nil {
+		t.Fatal(ad, h, err)
 	}
 }

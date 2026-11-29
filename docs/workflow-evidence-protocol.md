@@ -82,7 +82,10 @@ sockets. Before disclosing even the enrolled workflow ID it checks
   reconstruct evidence from names, wall-clock coincidence, host totals or
   runner limits. The gateway checks the two signers' evidence against each
   other, re-runs the existing job verifier at the original acceptance time and
-  checks it against separately retained timing. Signing an unverified
+  checks it against separately retained timing. Overlapping exclusive jobs
+  for the same immutable Incus instance or authenticated GARM row, or another
+  independently observed job on the same GitHub registration, invalidate the
+  batch across job, matrix and profile cohorts. Signing an unverified
   measurement is **not** source qualification. v1 does not authorize disk.
 - Bounds: one exact configured workflow scope, 256 jobs, 120 points per job,
   4 MiB per frame, two-second total source wait. Exceeding limits or

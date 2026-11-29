@@ -66,13 +66,14 @@ function Dimension({label, dimension, unit}) {
   </div>;
 }
 
-function ResourceHistory({history: h}) {
+function ResourceHistory({history: h, window, coverage}) {
   const metrics = [["cpu_average", "Average CPU", "millicores"], ["cpu_peak", "Peak interval CPU", "millicores"],
     ["ram_average", "Average memory", "bytes"], ["ram_peak", "Sampled peak memory", "bytes"], ["disk_peak", "Sampled peak disk used", "bytes"]];
   return <section aria-label="Exact job resource history"><h4>Workflow job resource history</h4>
     <p>Job <code>{h.job_definition}</code>, workflow definition <code>{h.definition_sha256}</code>. {h.primary} primary executions; {h.retries} retries excluded from the baseline.</p>
+    <p className="muted">Review window: <At value={window.from} /> to <At value={window.as_of} />. Cohort coverage: {coverage}. Completion comes from retained workflow timing; CPU and memory come only from verified exact-job measurements.</p>
     {h.recent?.length > 0 && <details><summary>Recent completed executions ({h.recent.length}, newest first)</summary>
-      <p>Usage is scoped to the individual job. A missing reading is not zero.</p>
+      <p>Usage is scoped to the individual job. Completed jobs without verified usage stay in the list. A missing reading is not zero.</p>
       <ul>{h.recent.map(row=><li key={row.job}><strong>Run {row.run}, attempt {row.attempt}, job {row.job}</strong> · <At value={row.completed_at}/>
         <ul>{metrics.map(([key,label,unit])=><li key={key}>{label}: {row[key] === undefined ? "not measured" : row[key]+" "+unit}</li>)}</ul>
       </li>)}</ul>
@@ -145,7 +146,7 @@ export function CISizingAdvisory({snapshot}) {
         <h4>Warnings</h4>
         <ul>{warnings.map((warning) => <li key={warning}>{warningText[warning] ?? warning}</li>)}</ul>
       </>}
-      {snapshot.history && <ResourceHistory history={snapshot.history}/>}
+      {snapshot.history && <ResourceHistory history={snapshot.history} window={sizing.window} coverage={sizing.coverage}/>}
       <h4>Disk</h4>
       {sizing.disk.state === "observed"
         ? <p>Observed disk usage peak <code>{sizing.disk.peak_bytes}</code> bytes across {sizing.disk.samples} of {sizing.disk.qualified} qualifying samples with independently attributable disk gauges.</p>

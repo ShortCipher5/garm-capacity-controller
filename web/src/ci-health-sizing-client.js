@@ -86,8 +86,8 @@ export function validateCISizingSnapshot(value) {
     } else {
       if (d.suggested !== null) fail();
       if (d.state === "unchanged") {
-        if (d.reason !== "") fail();
-      } else if (!reasons.includes(d.reason)) {
+        if (d.reason !== "" && d.reason !== "within_oscillation_suppression_band") fail();
+      } else if (!reasons.includes(d.reason) || d.reason === "within_oscillation_suppression_band") {
         fail();
       }
     }
@@ -130,8 +130,8 @@ export function validateCISizingSnapshot(value) {
     const quantity = x => typeof x === "string" && x.trim() === x && /^(0|[1-9][0-9]{0,19})$/.test(x) && BigInt(x) <= 18446744073709551615n;
     if (Object.hasOwn(h, "recent")) {
       const jobs = new Set(), attempts = new Set();
-      let until = asOf.exact, initial = 0, retried = 0;
-      if (!Array.isArray(h.recent) || h.recent.length > 12 || h.recent.length > s.samples.eligible) fail();
+      let until = asOf.exact, initial = 0, retried = 0, measured = 0;
+      if (!Array.isArray(h.recent) || h.recent.length > 12 || h.recent.length > h.primary + h.retries) fail();
       for (const row of h.recent) {
         if (!exactKeys(row, ["run","job","attempt","completed_at"], metrics) ||
             ![row.run,row.job,row.attempt].every(x => decimal(x))) fail();
@@ -139,13 +139,14 @@ export function validateCISizingSnapshot(value) {
         if (!end || end.exact < from.exact || end.exact > until || jobs.has(row.job) || attempts.has(attempt)) fail();
         jobs.add(row.job); attempts.add(attempt); until = end.exact;
         if (row.attempt === "1") initial++; else retried++;
+        if (metrics.some(k => Object.hasOwn(row,k))) measured++;
         if (metrics.some(k => Object.hasOwn(row,k) && !quantity(row[k])) ||
             Object.hasOwn(row,"cpu_average") !== Object.hasOwn(row,"cpu_peak") ||
             Object.hasOwn(row,"ram_average") !== Object.hasOwn(row,"ram_peak") ||
             ("cpu_average" in row && BigInt(row.cpu_average) > BigInt(row.cpu_peak)) ||
             ("ram_average" in row && BigInt(row.ram_average) > BigInt(row.ram_peak))) fail();
       }
-      if (initial > h.primary || retried > h.retries) fail();
+      if (initial > h.primary || retried > h.retries || measured > s.samples.eligible) fail();
     }
     for (const k of metrics) if (Object.hasOwn(h,k)) {
       const m = h[k];

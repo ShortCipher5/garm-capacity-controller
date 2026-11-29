@@ -1,6 +1,7 @@
 package cihealth
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"slices"
@@ -100,10 +101,11 @@ func ReviewWorkflowResourceHistory(in WorkflowResourceInput) (JobSizingAdvisory,
 		in.Window.LatestCompletionMaxAge = 24 * time.Hour
 	}
 	coverage := in.Coverage
-	if coverage > TrendCoverageComplete {
+	if coverage > TrendCoverageComplete || !validSizingReviewWindow(in.Window) {
 		return fail()
 	}
 	candidates := make([]SizingCandidate, 0, len(in.Rows))
+	recent := make([]RecentJobResourcePoint, 0, len(in.Rows))
 	seenJob := map[int64]bool{}
 	seenAttempt := map[AttemptKey]bool{}
 	for _, row := range in.Rows {
@@ -119,6 +121,18 @@ func ReviewWorkflowResourceHistory(in WorkflowResourceInput) (JobSizingAdvisory,
 			h.Primary++
 		} else {
 			h.Retries++
+		}
+		// Keep the exact completed skeleton whether or not a measurement was
+		// supplied. A newer unmeasured run must not disappear from the timeline
+		// or masquerade as an older measured run's current result.
+		if in.Reviewed && row.Completion != (JobSizingCompletion{}) {
+			c := row.Completion
+			if c.Job != job || !validTime(c.StartedAt) || !validTime(c.EndedAt) || !validTime(c.ObservedAt) ||
+				c.StartedAt.Before(in.Window.From) || !c.EndedAt.After(c.StartedAt) ||
+				c.EndedAt.After(c.ObservedAt) || c.ObservedAt.After(in.Window.AsOf) {
+				return fail()
+			}
+			recent = append(recent, RecentJobResourcePoint{Run: strconv.FormatInt(job.Attempt.RunID, 10), Job: strconv.FormatInt(job.JobID, 10), Attempt: strconv.FormatInt(job.Attempt.Attempt, 10), End: c.EndedAt.UTC()})
 		}
 		if !in.Capabilities.supportsExactJobAttribution() || !in.Capabilities.Supports(FactExclusiveJobWindow) || (r.State != VerifiedUsageVerified && r.State != VerifiedUsagePartial) || r.Measured == nil {
 			if coverage == TrendCoverageComplete {
@@ -144,41 +158,54 @@ func ReviewWorkflowResourceHistory(in WorkflowResourceInput) (JobSizingAdvisory,
 	if err != nil {
 		return fail()
 	}
-	// Single-job history is useful on day one. Insufficient cohort evidence
-	// must suppress comparisons, not erase exact individually known completions.
-	if in.Reviewed {
-		rows := slices.Clone(p.Cohort.Samples)
-		slices.SortFunc(rows, func(a, b JobSizingSample) int {
-			if c := b.Completion.EndedAt.Compare(a.Completion.EndedAt); c != 0 {
-				return c
-			}
-			return compareJobKey(a.Resources.Scope.Job, b.Resources.Scope.Job)
-		})
-		for _, s := range rows {
-			if s.Completion.EndedAt.IsZero() || !s.Completion.EndedAt.Equal(s.Resources.Scope.EndAt) {
-				continue
-			}
-			if len(h.Recent) >= 12 {
-				break
-			}
-			job := s.Resources.Scope.Job
-			point := RecentJobResourcePoint{Run: strconv.FormatInt(job.Attempt.RunID, 10), Job: strconv.FormatInt(job.JobID, 10), Attempt: strconv.FormatInt(job.Attempt.Attempt, 10), End: s.Completion.EndedAt.UTC()}
-			m := s.Resources
-			if resourceTrendCPU(m) {
-				avg, peak := m.CPU.AverageMilliCPU, m.CPU.PeakIntervalMilliCPU
-				point.CPUAverage, point.CPUPeak = &avg, &peak
-			}
-			if resourceTrendRAM(m) {
-				avg, peak := m.RAMMean.Bytes, m.RAM.SampleMax
-				point.RAMAverage, point.RAMPeak = &avg, &peak
-			}
-			if resourceTrendDisk(m) {
-				peak := m.DiskUsed.SampleMax
-				point.DiskPeak = &peak
-			}
-			h.Recent = append(h.Recent, point)
+	// The sizing engine can observe pressure in very few samples. Keep that
+	// raw evidence visible, but workflow warnings require the full advisory
+	// gate for the affected dimension rather than signaling on sparse,
+	// stale or selectively sampled runs.
+	credible := func(dim JobSizingDimensionAdvice) bool {
+		return dim.State == JobSizingAdvisoryIncreaseAdvised || dim.State == JobSizingAdvisoryUnchanged || dim.State == JobSizingAdvisoryNeedsManualReview
+	}
+	ad.Warnings = slices.DeleteFunc(ad.Warnings, func(w string) bool {
+		return (w == JobSizingWarningSustainedCPUPressure && !credible(ad.CPU)) ||
+			(w == JobSizingWarningSustainedRAMPressure && !credible(ad.RAM))
+	})
+	// Populate only independently completed rows, and only with validated,
+	// adequately covered measurements from the same exact job.
+	slices.SortFunc(recent, func(a, b RecentJobResourcePoint) int {
+		if c := b.End.Compare(a.End); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(len(a.Job), len(b.Job)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Job, b.Job)
+	})
+	measured := make(map[string]JobResourceSummary, len(p.Cohort.Samples))
+	for _, s := range p.Cohort.Samples {
+		if !s.Completion.EndedAt.IsZero() && s.Completion.EndedAt.Equal(s.Resources.Scope.EndAt) {
+			measured[strconv.FormatInt(s.Resources.Scope.Job.JobID, 10)] = s.Resources
 		}
 	}
+	for i := range recent[:min(12, len(recent))] {
+		point := &recent[i]
+		m, ok := measured[point.Job]
+		if !ok {
+			continue
+		}
+		if resourceTrendCPU(m) {
+			avg, peak := m.CPU.AverageMilliCPU, m.CPU.PeakIntervalMilliCPU
+			point.CPUAverage, point.CPUPeak = &avg, &peak
+		}
+		if resourceTrendRAM(m) {
+			avg, peak := m.RAMMean.Bytes, m.RAM.SampleMax
+			point.RAMAverage, point.RAMPeak = &avg, &peak
+		}
+		if resourceTrendDisk(m) {
+			peak := m.DiskUsed.SampleMax
+			point.DiskPeak = &peak
+		}
+	}
+	h.Recent = recent[:min(12, len(recent))]
 	if !in.Reviewed || coverage != TrendCoverageComplete || !ad.Freshness.Fresh || ad.Freshness.Age > 24*time.Hour || ad.Samples.Successful != h.Primary || h.Primary < MinJobSizingPrimaryAttempts+1 {
 		return ad, h, nil
 	}

@@ -266,3 +266,27 @@ func TestWorkflowResourceHistoryPublisherScopesAndExpires(t *testing.T) {
 		t.Fatal("history survived expiry")
 	}
 }
+
+func TestCISizingHTTPHonorsExplicitExpiryEvenWithoutLeaseCallback(t *testing.T) {
+	h, _, token := fixture(t)
+	s, err := NewCISizingSnapshot([]CIHealthRepository{{"github", 12}})
+	if err != nil || h.SetCISizingSnapshot(s) != nil {
+		t.Fatal("attach", err)
+	}
+	at := time.Now().UTC()
+	now := at.Add(time.Second)
+	s.clock = func() time.Time { return now }
+	lease := make(chan struct{})
+	expires := at.Add(3 * time.Second)
+	if err := s.publish(at, ciSizingAdvisoryFixture(at), nil, lease, func() bool { return true }, &expires); err != nil {
+		t.Fatal(err)
+	}
+	const route = "/admin/api/v1/ci-health/sizing"
+	if body := request(t, h, "GET", route, token).Body.String(); !strings.Contains(body, `"usage_expires_at":`) || !strings.Contains(body, `"state":"observed"`) {
+		t.Fatal(body)
+	}
+	now = expires
+	if body := request(t, h, "GET", route, token).Body.String(); strings.Contains(body, `"usage_expires_at":`) || !strings.Contains(body, `"state":"unavailable"`) {
+		t.Fatal("advertised expiry did not withdraw exact evidence", body)
+	}
+}

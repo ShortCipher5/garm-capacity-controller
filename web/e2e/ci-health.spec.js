@@ -404,3 +404,50 @@ test("workflow sizing explains missing job attribution without collecting or sub
   await expect(panel.getByRole("status")).toContainText("no source was enrolled to link measured CPU and memory to exact jobs");
   expect(reads).toBe(1);
 });
+
+test("workflow sizing shows exact unmeasured completions beside real peaks and clears on withdrawal", async ({page}) => {
+  let withdrawn = false, reads = 0;
+  const now = Date.now() - 1000;
+  const iso = (ms) => new Date(now + ms).toISOString();
+  const sizing = {
+    policy_version: "job-sizing-cohort-policy/v1", advisory_version: "job-sizing-advisory/v2",
+    outcome: "cohort_incomplete", scope: {source: "fixture", repository_id: "621", workflow_id: "622"},
+    identity: {matrix: "", profile: "small", revision: "v1"},
+    window: {from: iso(-86400000), as_of: iso(0), latest_completion_max_age_ns: "3600000000000"},
+    freshness: {latest_primary_completion: iso(-30000), age_ns: "30000000000", fresh: true},
+    coverage: "partial", samples: {eligible: 1, primary: 1, retried: 0, successful: 1, at_risk: 0, unknown: 0, unsuccessful: 0, throttled: 0, oom: 0, disk_full: 0, external_builder: 0, qualifying_cpu: 1, qualifying_ram: 1},
+    observed: {cpu_peak_milli: "1950", ram_peak_bytes: "1073741824", cpu_saturated: 1, ram_saturated: 0},
+    installed: {cpu_milli: "2000", ram_bytes: "4294967296"},
+    cpu: {state: "cohort_incomplete", suggested: null, reason: "incomplete_cohort_coverage"},
+    ram: {state: "cohort_incomplete", suggested: null, reason: "incomplete_cohort_coverage"},
+    uncertainty: "sampled_peak_bound", host: {known: false, host: "", cpu_budget_milli: null, cpu_allocated_milli: null, cpu_headroom_milli: null, ram_budget_bytes: null, ram_allocated_bytes: null, ram_headroom_bytes: null, fit: "unknown"},
+    warnings: [], disk: {state: "unavailable", peak_bytes: null, samples: 0, qualified: 1},
+    rejected: [], incomparable: 0, unverifiable: 0, foreign: 0,
+  };
+  const history = {definition_sha256: "a".repeat(64), job_definition: "build", primary: 2, retries: 0, baseline: 0, recent: [
+    {run: "624", job: "701", attempt: "1", completed_at: iso(-10000)},
+    {run: "623", job: "700", attempt: "1", completed_at: iso(-30000), cpu_average: "500", cpu_peak: "1950", ram_average: "1073741824", ram_peak: "1073741824"},
+  ]};
+  await page.route(overviewRoute, route => route.fulfill({json: {...overview, ci_health_available: true, ci_health_sizing_available: true}}));
+  await page.route("**/admin/api/v1/ci-health/sizing", route => {
+    reads++;
+    expect(route.request().method()).toBe("GET");
+    expect(route.request().headers().authorization).toBe("Bearer " + token);
+    return route.fulfill({json: withdrawn ? {state: "unavailable", sizing: null} : {state: "observed", observed_at: iso(0), usage_expires_at: iso(60000), sizing, history}});
+  });
+  await page.goto("/");
+  await login(page);
+  await page.getByRole("link", {name: "Runner sizing", exact: true}).click();
+  const panel = page.getByRole("region", {name: "Runner sizing (advisory)"});
+  await panel.getByRole("button", {name: "Load sizing snapshot"}).click();
+  await panel.getByText("Recent completed executions (2, newest first)").click();
+  await expect(panel.getByText("Run 624, attempt 1, job 701")).toBeVisible();
+  await expect(panel.getByText("Average CPU: not measured", {exact: true})).toBeVisible();
+  await expect(panel.getByText("Peak interval CPU: 1950 millicores", {exact: true})).toBeVisible();
+  await expect(panel).not.toContainText("Sustained CPU pressure");
+  withdrawn = true;
+  await panel.getByRole("button", {name: "Refresh sizing snapshot"}).click();
+  await expect(panel.getByRole("status")).toContainText("Advisory runner sizing is unavailable");
+  await expect(panel).not.toContainText("job 700");
+  expect(reads).toBe(2);
+});

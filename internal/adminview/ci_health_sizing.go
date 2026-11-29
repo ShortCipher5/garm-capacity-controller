@@ -23,6 +23,7 @@ type CISizingSnapshot struct {
 	clock           func() time.Time
 	mu              sync.Mutex
 	latest          time.Time
+	expiresAt       time.Time
 	checked         time.Time
 	generation      *ciSizingGeneration
 	body            []byte
@@ -81,6 +82,14 @@ func (s *CISizingSnapshot) publish(observedAt time.Time, advisory cihealth.JobSi
 		return ErrConfiguration
 	}
 	at := observedAt.UTC()
+	expiry := at.Add(ciDisplayLifetime)
+	if expires != nil {
+		e := expires.UTC()
+		if !e.After(at) || e.After(expiry) {
+			return errCIProjection
+		}
+		expiry, expires = e, &e
+	}
 	lease := s.begin(at)
 	if lease == nil {
 		return errCIProjection
@@ -101,7 +110,7 @@ func (s *CISizingSnapshot) publish(observedAt time.Time, advisory cihealth.JobSi
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.validAtLocked(at) || lease != s.generation || revisionCurrent != nil && !revisionCurrent() {
+	if !s.validAtLocked(at) || !s.checked.Before(expiry) || lease != s.generation || revisionCurrent != nil && !revisionCurrent() {
 		return errCIProjection
 	}
 	select {
@@ -109,7 +118,7 @@ func (s *CISizingSnapshot) publish(observedAt time.Time, advisory cihealth.JobSi
 		return errCIProjection
 	default:
 	}
-	s.latest, s.body, s.generation, s.historyLease, s.revisionCurrent = at, wire, &ciSizingGeneration{}, historyLease, revisionCurrent
+	s.latest, s.expiresAt, s.body, s.generation, s.historyLease, s.revisionCurrent = at, expiry, wire, &ciSizingGeneration{}, historyLease, revisionCurrent
 	return nil
 }
 
@@ -225,7 +234,7 @@ func (s *CISizingSnapshot) read() []byte {
 	if s.revisionCurrent != nil && !s.revisionCurrent() {
 		return nil
 	}
-	if !stable || now.Before(s.latest) || !now.Before(s.latest.Add(ciDisplayLifetime)) {
+	if !stable || now.Before(s.latest) || !now.Before(s.expiresAt) {
 		s.body = nil
 	}
 	return s.body
