@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
@@ -23,14 +24,15 @@ import (
 )
 
 type observerDashboardConfig struct {
-	ReviewedRunnerPools []observerDiskRoute              `json:"reviewed_runner_pools,omitempty"`
-	WholeHosts          map[string]sshinventory.Config   `json:"whole_hosts,omitempty"`
-	WholeHostKeyFiles   map[string]string                `json:"whole_host_key_files,omitempty"`
-	Listen              string                           `json:"listen"`
-	ServerTLS           securefiles.TLSFiles             `json:"server_tls"`
-	TokenFile           string                           `json:"token_file"`
-	Stock               observerStockConfig              `json:"stock"`
-	Metrics             map[string]observerMetricsConfig `json:"metrics,omitempty"`
+	IncusReportedPools  map[string]observerReportedPoolConfig `json:"incus_reported_pools,omitempty"`
+	ReviewedRunnerPools []observerDiskRoute                   `json:"reviewed_runner_pools,omitempty"`
+	WholeHosts          map[string]sshinventory.Config        `json:"whole_hosts,omitempty"`
+	WholeHostKeyFiles   map[string]string                     `json:"whole_host_key_files,omitempty"`
+	Listen              string                                `json:"listen"`
+	ServerTLS           securefiles.TLSFiles                  `json:"server_tls"`
+	TokenFile           string                                `json:"token_file"`
+	Stock               observerStockConfig                   `json:"stock"`
+	Metrics             map[string]observerMetricsConfig      `json:"metrics,omitempty"`
 }
 
 type observerStockConfig struct {
@@ -172,6 +174,12 @@ func serveObserverDashboard(ctx context.Context, c observerDashboardConfig, list
 		return gatewayrpc.ErrConfiguration
 	}
 	view.SetHeadroomCache(cache)
+	reportedPools, closeReportedPools, err := buildObserverReportedPools(c.IncusReportedPools, reserveKey)
+	if err != nil {
+		return err
+	}
+	defer closeReportedPools()
+	view.SetReportedPoolCache(reportedPools)
 	if listener == nil {
 		listener, err = net.Listen("tcp", c.Listen)
 		if err != nil {
@@ -190,9 +198,10 @@ func serveObserverDashboard(ctx context.Context, c observerDashboardConfig, list
 	}
 	defer server.Close()
 	sampleCtx, cancelSample := context.WithCancel(ctx)
-	sampled := make(chan struct{})
-	go func() { defer close(sampled); cache.Run(sampleCtx) }()
-	defer func() { cancelSample(); <-sampled }()
+	var samples sync.WaitGroup
+	samples.Go(func() { cache.Run(sampleCtx) })
+	samples.Go(func() { reportedPools.Run(sampleCtx) })
+	defer func() { cancelSample(); samples.Wait() }()
 	done := make(chan error, 1)
 	go func() { done <- server.ServeTLS(listener, "", "") }()
 	select {

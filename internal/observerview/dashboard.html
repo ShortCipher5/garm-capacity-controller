@@ -22,6 +22,11 @@
       <h2>Whole-server headroom</h2>
       <p>From the pinned inventory account on the target OS, not the Incus project. OS disk covers / only; RAM is MemAvailable. Runner storage is a separate, verified reading of the enrolled pool. These measurements are not reservations.</p>
       <div id="headroom"></div>
+      <section id="incus-reported-pools" hidden>
+        <h2>Incus-reported pool usage</h2>
+        <p>Raw used and total bytes for configured pools, including when no runners are active. These are not bytes available to runners and are never used for placement.</p>
+        <div id="incus-pool-samples"></div>
+      </section>
       <h2>Running guest telemetry</h2>
       <p>CPU is accumulated user and system time since guest start, not a percent. Missing values are not zero.</p>
       <div id="hosts"></div>

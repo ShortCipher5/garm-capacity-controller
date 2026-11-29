@@ -115,3 +115,51 @@ still refuses to serve if independent live daemon-to-directory custody cannot be
 established. An arbitrary pathname, bare FD, standalone certificate or boot ID
 is not proof. This implementation verifies the receiver using a disposable
 mutually authenticated peer; it does not claim production sender qualification.
+
+### Incus-reported pool usage (optional, no runner required)
+
+This is a separate display-only metric independent of whole-host SSH, runner
+state, or the exact runner-pool reading above. To opt in, add
+`incus_reported_pools` to the protected standalone observer config. The map
+keys are unique dashboard aliases (up to eight), not a discovered or verified
+hardware identity. Each entry has a fixed `pool` name, `endpoint` (direct HTTPS
+on the intended daemon's literal IP, no path or query), `server_key_pin` (the
+native TLS leaf's SHA-256 SPKI), `client_tls` (CA, certificate and key files),
+and optionally `server_name` (the exact enrolled DNS SAN when the listener is
+dialed by IP). Do not point it at a load balancer, relay, or shared cluster
+address: this panel describes what the selected listener reports.
+
+Use a newly enrolled **dedicated read-only certificate**, distinct from every
+observer, stock, exact-runner, or other role key. On Incus 7.0.2, the native
+`GET /1.0/storage-pools/{name}/resources` handler requires the
+`server:incus` object's `can_view_resources` entitlement. This is a server-wide
+read entitlement also used by `/1.0/resources`; it is not restricted to one
+pool by Incus. This gateway obtains only the one configured GET (no browser
+selectors, root discovery, fallback, redirects, or project queries). For the
+server-side identity, separately review an existing fine-grained
+authorization policy such as an Incus scriptlet that permits only that
+entitlement for the new TLS fingerprint and denies all other entitlements.
+Verify the read and a project mutation denial with the dedicated identity
+before enabling the source. A built-in metrics certificate is not authorized
+for this endpoint; an ordinary project-restricted client certificate can
+**modify** its granted projects and must not be substituted. The gateway
+does not create accounts, grant access, edit daemon policy, or validate the
+complete entitlement policy from a successful GET. If a verified read-only
+identity is unavailable, leave this source off. Do not replace the daemon's
+`authorization.client.tls-restricted` class policy as part of deploying the
+gateway; a class-wide change can affect other clients and needs its own review.
+
+An independent bounded timer polls at startup and 30 seconds after each pass
+finishes, in parallel with a three-second deadline. Only the latest in-memory
+reading is kept. Failures clear the counters; readings expire after 90 seconds
+even if browser refresh is off. The values are labeled **Incus-reported** raw
+total and used bytes; they use decimal strings to preserve integer precision.
+Incus 7.0.2 omits `used` when it is zero. Missing total, malformed or
+inconsistent counters, denial and an unreachable daemon are unavailable.
+Neither `total - used` nor the reported value represents user-allocatable
+bytes, reserves, a quota, an exact runner allocation, or a placement input.
+The reviewed runner-pool status and admission behavior do not change.
+
+Reference: [Incus 7.0.2 endpoint authorization](https://github.com/lxc/incus/blob/v7.0.2/cmd/incusd/resources.go),
+[raw byte schema](https://github.com/lxc/incus/blob/v7.0.2/shared/api/resource.go),
+and [7.0.2 authorization routing](https://github.com/lxc/incus/blob/v7.0.2/doc/authorization.md).

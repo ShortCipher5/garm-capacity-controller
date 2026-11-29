@@ -43,11 +43,12 @@ type HostTelemetry struct {
 }
 
 type Snapshot struct {
-	WholeHosts []HeadroomRow              `json:"whole_hosts,omitempty"`
-	Mode       string                     `json:"mode"`
-	ObservedAt time.Time                  `json:"observed_at"`
-	Stock      *garmapi.DemandObservation `json:"stock,omitempty"`
-	Hosts      []HostTelemetry            `json:"hosts"`
+	IncusReportedPools []ReportedPoolRow          `json:"incus_reported_pools,omitempty"`
+	WholeHosts         []HeadroomRow              `json:"whole_hosts,omitempty"`
+	Mode               string                     `json:"mode"`
+	ObservedAt         time.Time                  `json:"observed_at"`
+	Stock              *garmapi.DemandObservation `json:"stock,omitempty"`
+	Hosts              []HostTelemetry            `json:"hosts"`
 }
 
 type source struct {
@@ -56,11 +57,12 @@ type source struct {
 }
 
 type Handler struct {
-	token [32]byte
-	stock StockSource
-	hosts []source
-	busy  chan struct{}
-	whole *HeadroomCache
+	token         [32]byte
+	stock         StockSource
+	hosts         []source
+	busy          chan struct{}
+	whole         *HeadroomCache
+	reportedPools *ReportedPoolCache
 }
 
 var hostID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,62}$`)
@@ -83,6 +85,9 @@ func New(token string, stock StockSource, metrics map[string]MetricsSource) (*Ha
 
 // SetHeadroomCache is called during startup, before the HTTP server is started.
 func (h *Handler) SetHeadroomCache(c *HeadroomCache) { h.whole = c }
+
+// SetReportedPoolCache is called during startup, before the HTTP server is started.
+func (h *Handler) SetReportedPoolCache(c *ReportedPoolCache) { h.reportedPools = c }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -150,6 +155,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	work.Wait()
 	s.ObservedAt = time.Now().UTC()
 	s.WholeHosts = h.whole.snapshot(s.ObservedAt)
+	s.IncusReportedPools = h.reportedPools.snapshot(s.ObservedAt)
 	w.Header().Set("Content-Type", "application/json")
 	if s.Stock == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)

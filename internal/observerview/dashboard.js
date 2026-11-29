@@ -93,6 +93,27 @@ byID("refresh").addEventListener("click", async () => {
       byID("headroom").append(paragraph);
     }
     if (!observed.whole_hosts?.length) byID("headroom").append(textNode("p", "No whole-server source configured."));
+    const reported = observed.incus_reported_pools ?? [];
+    const samples = byID("incus-pool-samples");
+    samples.replaceChildren();
+    byID("incus-reported-pools").hidden = !reported.length;
+    for (const row of reported) {
+      const prefix = `${row.source} · ${row.pool}: `;
+      const unavailable = prefix + "Incus usage is not currently observed.";
+      const line = textNode("p", unavailable);
+      const sample = row.sample;
+      const now = Date.now(), at = Date.parse(sample?.observed_at), expires = Date.parse(sample?.expires_at);
+      const count = n => typeof n === "string" && /^(?:0|[1-9]\d{0,19})$/.test(n);
+      if (row.status === "observed" && at <= now && now < expires &&
+          count(sample.total_bytes) && count(sample.used_bytes)) {
+        const total = BigInt(sample.total_bytes), used = BigInt(sample.used_bytes);
+        if (total > 0n && total <= 18446744073709551615n && used <= total) {
+          line.textContent = prefix + `${used.toLocaleString()} of ${total.toLocaleString()} bytes used, observed ${new Date(at).toLocaleString()}.`;
+          measurementTimers.push(setTimeout(() => { line.textContent = unavailable; }, Math.min(expires - now, 2147483647)));
+        }
+      }
+      samples.append(line);
+    }
     for (const host of observed.hosts ?? []) {
       byID("hosts").append(textNode("h3", host.host));
       if (host.status !== "running_guest_telemetry_only" || !host.guests?.length) {

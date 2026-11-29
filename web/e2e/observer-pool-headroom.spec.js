@@ -68,3 +68,26 @@ test("whole-host counters and any pool reading expire together without another r
   await expect(row).toContainText("No current measurement.");
   expect(requests).toBe(1);
 });
+
+test("raw Incus pool usage is separate and expires with no guests or browser refresh",async({page})=>{
+  const now=Date.now(); await page.clock.install({time:new Date(now)});
+  const snapshot={mode:"observation_only",observed_at:new Date(now).toISOString(),hosts:[],
+    incus_reported_pools:[
+      {source:"idle-worker",pool:"configured-pool",status:"observed",sample:{
+        total_bytes:"18446744073709551615",used_bytes:"0",observed_at:new Date(now-1000).toISOString(),expires_at:new Date(now+4000).toISOString()
+      }},
+      {source:"blocked",pool:"missing-pool",status:"unavailable"}
+    ]};
+  let requests=0;await dashboard(page,r=>{requests++;return r.fulfill({json:snapshot})});
+  await page.getByRole("button",{name:"Load live view"}).click();
+  await expect(page.getByRole("heading",{name:"Incus-reported pool usage"})).toBeVisible();
+  const rows=page.locator("#incus-pool-samples");
+  await expect(rows).toContainText("idle-worker · configured-pool: 0 of 18,446,744,073,709,551,615 bytes used");
+  await expect(rows).toContainText("blocked · missing-pool: Incus usage is not currently observed.");
+  await expect(rows).not.toContainText("bytes available");
+  await expect(page.locator("#headroom")).toContainText("No whole-server source configured.");
+  await page.clock.fastForward(4001);
+  await expect(rows).toContainText("idle-worker · configured-pool: Incus usage is not currently observed.");
+  await expect(rows).not.toContainText("18,446,744");
+  expect(requests).toBe(1);
+});
