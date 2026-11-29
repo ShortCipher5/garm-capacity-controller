@@ -70,3 +70,33 @@ passes the scoped stock checks from an already recorded registration, an
 unresolved journal operation, a duplicate without a receipt, and a missing
 private webhook file. It performs no new registration and does not infer
 identity from matching GARM names.
+
+### Preflight a dedicated runner App
+
+For a new dedicated App (not a shared existing App), add the exact numeric
+App owner, installation account, and installation IDs to the owner-side
+check:
+
+```sh
+go run ./cmd/garm-repo-webhook-check -app-id 12345 \
+  -dedicated-app-owner-id 11111 -dedicated-account-id 22222 -installation-id 33333 \
+  -webhook-url https://runners.example.invalid/webhook < /secure/short-lived-app.jwt
+```
+
+Bootstrap preflight expects exactly one active installation, choosing
+**selected repositories** on the intended user or organization. Both the App
+and its installation grant have only repository Administration write,
+Metadata read, and Actions read, with only the `workflow_job` subscription.
+The check rejects a paginated/incomplete inventory, another installation, extra
+grants, suspension, or an unexpected endpoint/TLS configuration. This is a
+deliberately narrow policy for repository pools, not organization-wide runners
+or a general GitHub App updater. Recipient repositories must still pass the
+controller's independent immutable-ID enrollment review.
+
+Configure the URL and secret once using the App owner's secured setup, then
+run the check. A match is an observation of current scope, not a lock on
+GitHub settings, proof a credential is exclusive, validation of the signing
+secret, or permission to rewrite a shared App-wide hook. For the underlying
+APIs, see [GitHub App installations](https://docs.github.com/en/rest/apps/apps?apiVersion=2022-11-28#list-installations-for-the-authenticated-app),
+[workflow job permissions](https://docs.github.com/en/webhooks/webhook-events-and-payloads#workflow_job),
+and [stock GARM credentials](https://github.com/cloudbase/garm/blob/v0.2.2/doc/credentials.md).
