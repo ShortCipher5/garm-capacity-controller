@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -198,11 +199,39 @@ func incusCustodyMetadata(ctx context.Context, client *http.Client, path, projec
 	return fields["metadata"], len(fields["metadata"]) != 0
 }
 
+// net/http intentionally detaches dialing from the request cancellation
+// and deadline. The exact pool observation is not allowed to do that: one
+// immutable, reviewed route lease must bound every new Unix socket as well
+// as the request/response. Preserve cancellation from both owners.
+func boundedIncusCustodyDial(route context.Context, dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+	return func(transport context.Context, network, address string) (net.Conn, error) {
+		if route == nil || transport == nil || dial == nil || !localLeaseCurrent(route) {
+			return nil, ErrLocalDaemonCustody
+		}
+		end, _ := route.Deadline()
+		bound, cancel := context.WithDeadline(transport, end)
+		defer cancel()
+		stop := context.AfterFunc(route, cancel)
+		defer stop()
+		if !localLeaseCurrent(bound) || !localLeaseCurrent(route) {
+			return nil, ErrLocalDaemonCustody
+		}
+		conn, err := dial(bound, network, address)
+		if !localLeaseCurrent(bound) || !localLeaseCurrent(route) {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			return nil, ErrLocalDaemonCustody
+		}
+		return conn, err
+	}
+}
+
 func (d *localIncusDaemon) liveDirRoute(ctx context.Context, subject incusRouteSubject, pool string) (string, bool) {
 	if !subject.valid() || !incusCustodyName(pool) || !d.current(ctx) {
 		return "", false
 	}
-	transport := &http.Transport{DialContext: d.dial, DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 64 << 10}
+	transport := &http.Transport{DialContext: boundedIncusCustodyDial(ctx, d.dial), DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 64 << 10}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	version, ok := incusCustodyMetadata(ctx, client, "/1.0", subject.project)
