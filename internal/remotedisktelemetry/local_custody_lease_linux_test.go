@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 	"syscall"
@@ -348,6 +349,18 @@ func TestLocalCustodyChildFixture(t *testing.T) {
 	if p.PrivilegedOwner {
 		if p.UID != 0 || os.Geteuid() != 65534 || os.Getegid() != 65534 {
 			t.Fatal("fixture owner and sender privileges were not distinct")
+		}
+		// This is the dedicated hosted dropped-UID subprocess, not the
+		// root test process or the actual installed command. Verify the
+		// independent receiver hardening on its real current thread.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		before, err := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)
+		if err != nil || before == 0 && isolatedLocalSampler() {
+			t.Fatal("installed preflight admitted a process before NoNewPrivileges", err)
+		}
+		if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil || !isolatedLocalSampler() {
+			t.Fatal("kernel-hardened dedicated sender was not eligible for inherited preflight", err)
 		}
 		strict, e := openPrivilegedLocalCustodyLease(t.Context(), c.(*net.UnixConn), r)
 		if e != nil {

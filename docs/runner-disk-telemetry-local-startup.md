@@ -1,13 +1,19 @@
 # Local runner disk telemetry: startup qualification only
 
 The standalone command currently **does not listen or read TLS credentials**.
-It can validate part of a reviewed local directory handoff, then refuses because
-there is no independently verified Incus daemon-to-mount custody producer. No
-existing service, Compose, installation or workflow invokes it.
+It validates the installed receive-side handoff, then refuses because no
+independent stock allocation provenance is wired. No service, Compose stack
+or live installation invokes it. The hosted matrix now also exercises the
+actual built executable's refusal without inherited authority.
 
 An independently authorized startup owner would pass the already-open runner
-dir-pool directory as inherited FD 3. There is no storage pathname argument,
-privilege change, namespace switch, or path-discovery fallback. Only the exact
+dir-pool directory as inherited FD 3 and one end of its already-connected,
+unnamed Unix SOCK_SEQPACKET proof socket as FD 4. Both are checked before
+opening the review; named, unconnected, stream and datagram sockets are not
+accepted. The sender must start with matching non-root real/effective UID/GID,
+no supplementary group other than its primary group, NoNewPrivileges, and no
+effective, permitted, or inheritable capabilities. There is no storage pathname
+argument, privilege change, namespace switch, or path-discovery fallback. Only the exact
 opt-in argument **serve-reviewed** reaches startup checks. The fixed owner-only
 /etc/capacity-runner-disk-telemetry/review.json is canonical one-line JSON with an
 optional final newline and fields in this order:
@@ -76,9 +82,9 @@ The executable still refuses startup. Before wiring it, qualify the separate
 owner-to-sender proof and revocation transport, and prove that the selected
 runner is a current exact authenticated stock allocation, not a similarly
 named Incus instance. That narrower mode describes an existing allocation,
-not the next allocation destination. Keep socket-activated daemons,
-unsupported driver/filesystem layouts, empty pools and changed allocation
-routes unqualified until supported by independent evidence.
+not the next allocation destination. Keep unsupported driver/filesystem layouts, empty pools and changed
+allocation routes unqualified until supported by independent evidence. The
+socket activation transport is qualified separately below, not stock placement.
 
 ## Owner-to-sender proof transport (composition only)
 
@@ -142,3 +148,15 @@ there is no plain-read, PID 1, asserted server_pid, or version-only fallback.
 The hosted packaged fixture exercises actual fresh activated Unix sockets and
 the ext4 reader/sender composition. This does not supply independently
 verified stock GARM allocation provenance or enable the installed sender.
+
+## Offline file export (not a service installer)
+
+`docker build --target runner-disk-telemetry-artifact --output type=local,dest=./runner-disk-artifact .`
+exports only a static, non-launching `capacity-runner-disk-telemetry` file.
+This target supplies no credentials, default run command, service definition
+or automatic network route, and is not a dependency of the gateway or current
+stock install. Building it does not authorize a production rollout. An
+approved root custody supervisor and an independently authenticated stock
+allocation are still required before enabling the installed sender; do not
+work around this by calling the test fixture or interpreting owner/file
+configuration as stock evidence.

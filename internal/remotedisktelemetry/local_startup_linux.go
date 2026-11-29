@@ -19,7 +19,6 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hostinventory"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -276,25 +275,19 @@ func localLeaseCurrent(ctx context.Context) bool {
 	return ok && ctx.Err() == nil && time.Now().UTC().Before(end.UTC())
 }
 
-// ServeLocalInherited is the opt-in preflight-only command entrypoint. A
-// startup owner passes its already-open directory on FD 3. There is no path
-// fallback or namespace switch, and no listener before live daemon custody
-// can be established independently.
+// ServeLocalInherited is the opt-in installed-side preflight. An
+// independent startup owner must pass both the already-open directory
+// (FD 3) and exact proof socketpair endpoint (FD 4), with no path fallback.
+// This cannot enable publishing before exact stock allocation provenance.
 func ServeLocalInherited(ctx context.Context, args []string) error {
-	if ctx == nil || ctx.Err() != nil || len(args) != 1 || args[0] != "serve-reviewed" {
+	if ctx == nil || ctx.Err() != nil || len(args) != 1 || args[0] != "serve-reviewed" || !isolatedLocalSampler() {
 		return ErrLocalStartup
 	}
-	// Check FD 3 before opening the review so a missing inherited descriptor
-	// cannot be replaced by a file opened during our startup.
-	var st unix.Stat_t
-	if unix.Fstat(localDirectoryFD, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return ErrLocalStartup
+	p, err := adoptLocalSamplerDescriptors(localDirectoryFD, localOwnerProofFD)
+	if err != nil {
+		return err
 	}
-	dir := os.NewFile(localDirectoryFD, "reviewed-runner-directory")
-	if dir == nil {
-		return ErrLocalStartup
-	}
-	defer dir.Close()
+	defer p.close()
 	raw, err := securefiles.Read(localReviewRoot+"/review.json", localMaxReviewFile)
 	if err != nil {
 		return ErrLocalStartup
@@ -303,14 +296,5 @@ func ServeLocalInherited(ctx context.Context, args []string) error {
 	if !ok {
 		return ErrLocalStartup
 	}
-	lease, cancel := context.WithDeadline(ctx, review.until)
-	defer cancel()
-	if !currentLocalDirectoryMount(lease, dir, review) {
-		return ErrLocalStartup
-	}
-	// Kernel-local boot/current namespace/mount evidence is necessary, never
-	// sufficient: it cannot show this is the exact live Incus-backed GARM
-	// route. There is no independently verified daemon custody producer in this
-	// executable. Do not read credentials, bind, sample capacity or serve.
-	return ErrLocalDaemonCustody
+	return p.qualify(ctx, review)
 }

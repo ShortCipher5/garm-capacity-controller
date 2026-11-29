@@ -100,6 +100,13 @@ FROM scratch AS native-runtime-assets-helper
 COPY --from=native-runtime-assets-build /runtime-assets-out/ /
 
 
+# A file export only, never a runnable service image or a default dependency.
+# Installed sampling remains disabled until exact stock deployment custody.
+FROM go-build AS runner-disk-telemetry-build
+RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /out/capacity-runner-disk-telemetry ./cmd/capacity-runner-disk-telemetry
+FROM scratch AS runner-disk-telemetry-artifact
+COPY --from=runner-disk-telemetry-build --chmod=0555 /out/capacity-runner-disk-telemetry /capacity-runner-disk-telemetry
+
 # Standalone opt-in read-only stock inventory service. Never part of gateway.
 FROM go-build AS stock-reader-build
 RUN CGO_ENABLED=1 go build -trimpath -buildvcs=false -o /out/capacity-stock-reader ./cmd/capacity-stock-reader

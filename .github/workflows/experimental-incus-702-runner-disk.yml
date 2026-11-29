@@ -10,6 +10,7 @@ on:
       - internal/remotedisktelemetry/**
       - internal/hostinventory/**
       - internal/securefiles/**
+      - Dockerfile
       - go.mod
       - go.sum
 permissions:
@@ -37,6 +38,15 @@ jobs:
         shell: bash
         run: |
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/gcc-runner-disk-custody.test" ./internal/remotedisktelemetry
+          "$RUNNER_TEMP/gcc-runner-disk-custody.test" -test.run '^TestInstalledSamplerPreflight' -test.v
+      - name: Build the installed sampler and check it refuses standalone launch
+        shell: bash
+        run: |
+          binary="$RUNNER_TEMP/capacity-runner-disk-telemetry"
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -o "$binary" ./cmd/capacity-runner-disk-telemetry
+          rc=0
+          out="$(timeout 5s "$binary" serve-reviewed 3<&- 4<&- 2>&1)" || rc=$?
+          [[ "$rc" == 1 && "$out" == 'reviewed local runner disk telemetry unavailable' ]]
       - name: Qualify real ext4 pool counter custody, replacement and loss
         shell: bash
         run: |
