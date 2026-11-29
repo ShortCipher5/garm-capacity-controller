@@ -30,10 +30,15 @@ func (f *Facade) ObserveDiskAllocation(ctx context.Context, host, key string) (d
 		return none, ErrUnavailable
 	}
 	a, e := f.preparationAuthority(sub.PoolID, orig.Source.ClientFingerprint)
-	if e != nil || a != orig.Source || f.checkPreparationPool(ctx, orig.Original, a) != nil {
+	if e != nil || a != orig.Source {
 		return none, ErrUnavailable
 	}
 	exact := func() bool {
+		// Pool ownership is mutable independently of the runner row. Check it
+		// on both sides of the Incus read, just like the row and dispatch.
+		if f.checkPreparationPool(ctx, orig.Original, a) != nil {
+			return false
+		}
 		bindings, e := f.store.ReadOnboardingBindings(ctx)
 		if e != nil {
 			return false
