@@ -18,6 +18,7 @@ type HeadroomSource interface {
 }
 type HeadroomRow struct {
 	Host                string                 `json:"host"`
+	SampleExpiresAt     *time.Time             `json:"sample_expires_at,omitempty"`
 	LastObservedAt      *time.Time             `json:"last_observed_at,omitempty"`
 	RunnerPool          *PoolHeadroom          `json:"runner_pool,omitempty"`
 	RunnerStorageStatus string                 `json:"runner_storage_status"`
@@ -138,8 +139,13 @@ func (c *HeadroomCache) snapshot(now time.Time) []HeadroomRow {
 	defer c.mu.RUnlock()
 	rows := append([]HeadroomRow(nil), c.rows...)
 	for i, r := range rows {
-		if r.Status != "unavailable" && r.Sample != nil && now.Sub(r.Sample.ObservedAt) > staleAfter {
-			rows[i].Status = "stale"
+		if r.Status != "unavailable" && r.Sample != nil {
+			expiry := r.Sample.ObservedAt.Add(staleAfter)
+			if !now.Before(expiry) {
+				rows[i].Status = "stale"
+			} else {
+				rows[i].SampleExpiresAt = &expiry
+			}
 		}
 		if rows[i].Status == "stale" || rows[i].Status == "unavailable" {
 			rows[i].Sample = nil

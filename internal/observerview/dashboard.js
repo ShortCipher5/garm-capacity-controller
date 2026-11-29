@@ -13,10 +13,10 @@ const value = (n, unit, factor = 1) =>
 
 let loaded = false;
 let authorizationGeneration = 0;
-let poolTimers = [];
-function clearPoolTimers() { for (const timer of poolTimers) clearTimeout(timer); poolTimers = []; }
+let measurementTimers = [];
+function clearMeasurementTimers() { for (const timer of measurementTimers) clearTimeout(timer); measurementTimers = []; }
 
-byID("token").addEventListener("input", () => { ++authorizationGeneration; clearPoolTimers(); loaded = false; byID("snapshot").hidden = true; byID("status").textContent = "Enter the dashboard token to load live data."; });
+byID("token").addEventListener("input", () => { ++authorizationGeneration; clearMeasurementTimers(); loaded = false; byID("snapshot").hidden = true; byID("status").textContent = "Enter the dashboard token to load live data."; });
 setInterval(() => {
   if (loaded && !document.hidden && byID("auto").checked && !byID("refresh").disabled) byID("refresh").click();
 }, 30000);
@@ -27,7 +27,7 @@ byID("refresh").addEventListener("click", async () => {
     byID("status").textContent = "Enter the 64-character dashboard token.";
     return;
   }
-  clearPoolTimers();
+  clearMeasurementTimers();
   byID("refresh").disabled = true;
   byID("snapshot").hidden = true;
   byID("status").textContent = "Loading current observations…";
@@ -58,26 +58,36 @@ byID("refresh").addEventListener("click", async () => {
     for (const row of observed.whole_hosts ?? []) {
       const s = row.sample;
       const at = row.last_observed_at ? new Date(row.last_observed_at).toLocaleString() : "never";
-      const usable = s && ["observed", "partial"].includes(row.status);
+      const now = Date.now();
+      const hostExpires = Date.parse(row.sample_expires_at);
+      const hasSample = s && ["observed", "partial"].includes(row.status);
+      const usable = hasSample && now < hostExpires;
+      const state = hasSample && !usable ? "stale" : row.status;
       const details = usable ? `CPU idle ${value(s.cpu_idle_basis_points, "%", 100)} (non-idle incl. wait/steal: ${value(s.cpu_idle_basis_points == null ? null : 10000 - s.cpu_idle_basis_points, "%", 100)}); RAM available ${value(s.available_ram_mib, "MiB")} of ${value(s.ram_mib, "MiB")}; / available ${value(s.root_available_mib, "MiB")} of ${value(s.root_disk_mib, "MiB")}.` : "No current measurement.";
       const disk = row.runner_pool;
       const expired = "Runner storage pool: unavailable (no current verified reading).";
       const failure = row.runner_storage_status === "unavailable_unbound_pool" || !row.runner_storage_status
         ? "Runner storage pool: unavailable (no verified pool binding)." : expired;
-      const prefix = `${row.host}: ${row.status}. Last observation: ${at}. ${details} `;
+      const prefix = `${row.host}: ${state}. Last observation: ${at}. ${details} `;
       const paragraph = textNode("p", prefix + failure);
       // The response is a snapshot, not a lease on indefinitely displaying
       // the reading. Expire it even with automatic network refresh disabled.
       const timestamp = Date.parse(disk?.observed_at);
       const expires = Date.parse(disk?.expires_at);
-      const now = Date.now();
+      // Expire the OS measurements even if automatic refresh is disabled.
+      // A pool reading also depends on that OS observation's boot identity.
+      const expireHost = () => { paragraph.textContent = `${row.host}: stale. Last observation: ${at}. No current measurement. ${failure}`; };
+      if (usable) measurementTimers.push(setTimeout(expireHost, Math.min(hostExpires - now, 2147483647)));
       const count = n => typeof n === "string" && /^(?:0|[1-9]\d{0,18})$/.test(n);
       if (row.runner_storage_status === "observed" && usable && disk && typeof disk.name === "string" &&
           timestamp <= now && now < expires && count(disk.total_bytes) && count(disk.available_bytes)) {
         const total = BigInt(disk.total_bytes), available = BigInt(disk.available_bytes);
         if (total > 0n && available <= total) {
           paragraph.textContent = prefix + `Runner storage pool ${disk.name}: ${available.toLocaleString()} of ${total.toLocaleString()} bytes available, measured ${new Date(timestamp).toLocaleString()}.`;
-          poolTimers.push(setTimeout(() => { paragraph.textContent = prefix + expired; }, Math.min(expires - now, 2147483647)));
+          if (expires < hostExpires) measurementTimers.push(setTimeout(() => {
+            if (Date.now() >= hostExpires) expireHost();
+            else paragraph.textContent = prefix + expired;
+          }, Math.min(expires - now, 2147483647)));
         }
       }
       byID("headroom").append(paragraph);

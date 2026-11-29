@@ -19,7 +19,7 @@ async function dashboard(page,read) {
   await page.getByLabel("Refresh every 30 seconds").uncheck();
 }
 const view=(now)=>({mode:"observation_only",observed_at:new Date(now).toISOString(),hosts:[],whole_hosts:[{
-  host:"worker-a",status:"partial",sample:{root_available_mib:91},runner_storage_status:"observed",
+  host:"worker-a",status:"partial",sample_expires_at:new Date(now+90000).toISOString(),sample:{root_available_mib:91},runner_storage_status:"observed",
   runner_pool:{name:"runner-data",total_bytes:"9007199254740993",available_bytes:"0",observed_at:new Date(now-1000).toISOString(),expires_at:new Date(now+2000).toISOString()}
 }]});
 test("exact runner pool is separate from root and expires with auto-refresh disabled",async({page})=>{
@@ -46,4 +46,25 @@ test("changing dashboard credentials does not restore an in-flight private snaps
   await expect(page.getByRole("button",{name:"Load live view"})).toBeEnabled();
   await expect(page.locator("#snapshot")).toBeHidden();
   await expect(page.locator("#headroom")).toBeEmpty();
+});
+
+test("whole-host counters and any pool reading expire together without another request",async({page})=>{
+  const now=Date.now(); await page.clock.install({time:new Date(now)});
+  const snapshot=view(now), target=snapshot.whole_hosts[0];
+  target.sample.cpu_idle_basis_points=0;
+  target.sample_expires_at=new Date(now+5000).toISOString();
+  target.runner_pool.expires_at=new Date(now+15000).toISOString();
+  let requests=0;await dashboard(page,r=>{requests++;return r.fulfill({json:snapshot})});
+  await page.getByRole("button",{name:"Load live view"}).click();
+  const row=page.locator("#headroom");
+  await expect(row).toContainText("CPU idle 0 %");
+  await expect(row).toContainText("Runner storage pool runner-data: 0 of");
+  await page.clock.fastForward(5001);
+  await expect(row).toContainText("worker-a: stale.");
+  await expect(row).not.toContainText("CPU idle");
+  await expect(row).not.toContainText("91 MiB");
+  await expect(row).not.toContainText("runner-data");
+  await page.clock.fastForward(15000);
+  await expect(row).toContainText("No current measurement.");
+  expect(requests).toBe(1);
 });

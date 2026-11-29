@@ -32,7 +32,7 @@ func TestAuthenticatedDashboardSeparatesFreshPartialStaleAndDownHosts(t *testing
 		t.Fatal("invented first sample")
 	}
 	cache.poll(context.Background())
-	if got := cache.snapshot(at.Add(2 * time.Minute))[0]; got.Status != "stale" || got.Sample != nil || got.LastObservedAt == nil || !got.LastObservedAt.Equal(at) {
+	if got := cache.snapshot(at.Add(staleAfter))[0]; got.Status != "stale" || got.Sample != nil || got.SampleExpiresAt != nil || got.LastObservedAt == nil || !got.LastObservedAt.Equal(at) {
 		t.Fatal(got)
 	}
 	const token = "00000000000000000000000000000000000000000000000000000000000000aa"
@@ -55,7 +55,7 @@ func TestAuthenticatedDashboardSeparatesFreshPartialStaleAndDownHosts(t *testing
 		t.Fatal(w.Code, w.Body.String())
 	}
 	a, b := v.WholeHosts[0], v.WholeHosts[1]
-	if a.Host != "alpha" || a.Status != "partial" || a.Sample.CPUIdleBasisPoints != nil || *a.Sample.AvailableRAMMiB != ram || !a.Sample.ObservedAt.Equal(at) || a.RunnerStorageStatus != "unavailable_unbound_pool" || b.Status != "unavailable" || b.Sample != nil {
+	if a.Host != "alpha" || a.SampleExpiresAt == nil || !a.SampleExpiresAt.Equal(at.Add(staleAfter)) || a.Status != "partial" || a.Sample.CPUIdleBasisPoints != nil || *a.Sample.AvailableRAMMiB != ram || !a.Sample.ObservedAt.Equal(at) || a.RunnerStorageStatus != "unavailable_unbound_pool" || b.Status != "unavailable" || b.Sample != nil {
 		t.Fatal(a, b)
 	}
 }

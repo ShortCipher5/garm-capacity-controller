@@ -11,12 +11,12 @@ test("actual observer dashboard distinguishes OS, unavailable pool, stale data a
   const token="ab".repeat(32);
   ids.token.value=token;
   ids.auto.checked=true;
-  const at="2026-01-01T00:00:00Z";let tick,requests=0;
+  const at=new Date().toISOString(), expires=new Date(Date.now()+90000).toISOString();let tick,requests=0;
   const doc={hidden:false,createElement:item,getElementById:id=>ids[id]};
-  vm.runInNewContext(js,{document:doc,setInterval:(fn,ms)=>{assert.equal(ms,30000);tick=fn},fetch:async(path,opts)=>{
+  vm.runInNewContext(js,{document:doc,setTimeout:()=>1,clearTimeout:()=>{},setInterval:(fn,ms)=>{assert.equal(ms,30000);tick=fn},fetch:async(path,opts)=>{
     requests++;assert.equal(path,"/admin/api/v1/observer");assert.equal(opts.headers.Authorization,"Bearer "+token);
     return {status:200,json:async()=>({mode:"observation_only",observed_at:at,hosts:[],whole_hosts:[
-      {host:"host-a",status:"partial",last_observed_at:at,sample:{cpu_idle_basis_points:0,available_ram_mib:40,ram_mib:80}},
+      {host:"host-a",status:"partial",last_observed_at:at,sample_expires_at:expires,sample:{cpu_idle_basis_points:0,available_ram_mib:40,ram_mib:80}},
       {host:"host-b",status:"stale",last_observed_at:at,sample:{available_ram_mib:999}},
     ]})}
   }});
@@ -36,7 +36,7 @@ test("exact pool counters stay decimal, expire with auto-refresh off, and never 
   ids.auto.checked = false;
   const now = Date.now(), stamp = n => new Date(n).toISOString();
   const pool = {name:"exact-pool", total_bytes:"9007199254740993",available_bytes:"0",observed_at:stamp(now - 2000),expires_at:stamp(now + 15000)};
-  const row = (name, disk) => ({host:name,status:"partial",sample:{root_available_mib:9090},runner_storage_status:"observed",runner_pool:disk});
+  const row = (name, disk) => ({host:name,status:"partial",sample_expires_at:stamp(now+90000),sample:{root_available_mib:9090},runner_storage_status:"observed",runner_pool:disk});
   let requests = 0;
   const timers = [];
   vm.runInNewContext(js, {
@@ -48,10 +48,11 @@ test("exact pool counters stay decimal, expire with auto-refresh off, and never 
   });
   await ids.refresh.click();
   const rendered = ids.headroom.children;
-  assert.equal(requests,1);assert.equal(timers.length,1);assert.ok(timers[0].ms>0 && timers[0].ms<=15000);
+  assert.equal(requests,1);const poolTimers=timers.filter(t=>t.ms>0 && t.ms<=15000);
+  assert.equal(timers.length,5);assert.equal(poolTimers.length,1);
   assert.ok(rendered[0].textContent.includes("0 of " + BigInt(pool.total_bytes).toLocaleString() + " bytes available"));
   for(const r of rendered.slice(1)) assert.match(r.textContent,/Runner storage pool: unavailable/);
-  timers[0].f();
+  poolTimers[0].f();
   assert.match(rendered[0].textContent,/Runner storage pool: unavailable/);
   assert.doesNotMatch(rendered[0].textContent,/bytes available/);
   assert.match(rendered[0].textContent,/9,?090 MiB/);
