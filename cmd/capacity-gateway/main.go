@@ -184,7 +184,11 @@ func serveOnListenersWithStartupSources(ctx context.Context, config configuratio
 		if err := attachConfiguredCIHistory(ctx, config, ciHealth); err != nil {
 			return err
 		}
-		if err := ciHealth.attachWorkflowResourceSource(startup.workflowResources); err != nil {
+		owner, err := configureWorkflowOwner(ctx, config, startup.workflowResources)
+		if err != nil {
+			return err
+		}
+		if err := ciHealth.attachWorkflowResourceSource(owner); err != nil {
 			return err
 		}
 	}

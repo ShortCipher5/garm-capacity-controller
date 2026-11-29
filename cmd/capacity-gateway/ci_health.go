@@ -10,17 +10,19 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealthsource"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/workflowevidence"
 )
 
 var errCIHealthConfiguration = errors.New("CI health timing configuration unavailable")
 
 type ciHealthConfiguration struct {
-	Repositories []demandobserver.CIHealthRepositoryPin `json:"repositories"`
-	History      *ciHealthHistoryConfiguration          `json:"history,omitempty"`
+	WorkflowEvidence *workflowevidence.Config               `json:"workflow_evidence,omitempty"`
+	Repositories     []demandobserver.CIHealthRepositoryPin `json:"repositories"`
+	History          *ciHealthHistoryConfiguration          `json:"history,omitempty"`
 }
 
 func validateCIHealthConfiguration(c configuration) error {
-	if c.EnableCIWorkflowResources && !c.EnableCIHealthHistory {
+	if validateWorkflowEvidenceConfig(c) != nil || c.EnableCIWorkflowResources && !c.EnableCIHealthHistory {
 		return errCIHealthConfiguration
 	}
 	if c.CIHealth == nil && !c.EnableCIHealth && !c.EnableCIHealthHistory {

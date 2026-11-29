@@ -43,9 +43,13 @@ type ciHistoryFixture struct {
 
 func newCIHistoryFixture(t *testing.T) *ciHistoryFixture {
 	t.Helper()
+	return newCIHistoryFixtureForRepo(t, "fixture")
+}
+func newCIHistoryFixtureForRepo(t *testing.T, repoUUID string) *ciHistoryFixture {
+	t.Helper()
 	f := &ciHistoryFixture{entered: make(chan struct{}, 1)}
 	const repoID, workflowID, baseRun int64 = 621, 622, 623
-	repo := demandrepair.Repository{GarmID: "fixture", Host: "github.example", Owner: "fixture", Name: "ci"}
+	repo := demandrepair.Repository{GarmID: repoUUID, Host: "github.example", Owner: "fixture", Name: "ci"}
 	created := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
 	f.fixtureJobStart = created.Add(time.Second)
 	identity := map[string]any{"id": repoID, "full_name": "fixture/ci"}

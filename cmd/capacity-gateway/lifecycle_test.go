@@ -136,8 +136,18 @@ func TestServiceActualTLSStartupReconcileReadOnlyAndShutdown(t *testing.T) {
 		{"explicit-local-fixture-opt-in", true, false, false},
 		{"read-only-reviewed-remote-disk-opt-in", false, true, false},
 		{"read-only-reviewed-workflow-resource-startup", false, false, true},
+		{"installed-signed-workflow-resource-startup", false, false, true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
+			signedOwner := scenario.name == "installed-signed-workflow-resource-startup"
+			if signedOwner {
+				if os.Getenv("GCC_WORKFLOW_SOURCE_UID_TEST") != "1" {
+					t.Skip("two disposable non-gateway UIDs required; separate hosted qualification")
+				}
+				if os.Geteuid() != 0 {
+					t.Fatal("requested source UID qualification requires disposable root test driver")
+				}
+			}
 			provision := scenario.provision
 			readOnlyStop := !provision && !scenario.remoteDisk && !scenario.workflowResources
 			const heldRunner = "runner-held-for-stop"
@@ -251,22 +261,26 @@ func TestServiceActualTLSStartupReconcileReadOnlyAndShutdown(t *testing.T) {
 			var startup gatewayStartupSources
 			ownerSeen := make(chan cihealthsource.HistoryExpectation, 1)
 			if scenario.workflowResources {
-				f := newCIHistoryFixture(t)
+				f := newCIHistoryFixtureForRepo(t, "66666666-6666-4666-8666-666666666666")
 				f.mode.Store(11)
 				config.CIHealth, config.DemandObserverConfigFile = reviewedWorkflowSourceFixture(t, f, directory)
-				startup.workflowResources = fixtureResourceReader(func(ctx context.Context, _ time.Time, targets []cihealthsource.HistoryExpectation) (context.Context, cihealth.WorkflowResourceSelection, error) {
-					if len(targets) != 1 {
-						t.Error("serving source received an unreviewed workflow")
-					} else {
-						select {
-						case ownerSeen <- targets[0]:
-						default:
+				if signedOwner {
+					config.CIHealth.WorkflowEvidence = enrolledFixtureSources(t, f)
+				} else {
+					startup.workflowResources = fixtureResourceReader(func(ctx context.Context, _ time.Time, targets []cihealthsource.HistoryExpectation) (context.Context, cihealth.WorkflowResourceSelection, error) {
+						if len(targets) != 1 {
+							t.Error("serving source received an unreviewed workflow")
+						} else {
+							select {
+							case ownerSeen <- targets[0]:
+							default:
+							}
 						}
-					}
-					// The real service can call this owner, but the fixture
-					// offers no usage. The route must not substitute defaults.
-					return nil, cihealth.WorkflowResourceSelection{}, errCIHealthConfiguration
-				})
+						// The real service can call this owner, but the fixture
+						// offers no usage. The route must not substitute defaults.
+						return nil, cihealth.WorkflowResourceSelection{}, errCIHealthConfiguration
+					})
+				}
 			}
 			// Exercise the real private JSON configuration path, not only typed setup.
 			rawConfig, err := json.Marshal(config)
@@ -323,7 +337,9 @@ func TestServiceActualTLSStartupReconcileReadOnlyAndShutdown(t *testing.T) {
 			}
 			adminClient := &http.Client{Timeout: time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: keys.root, MinVersion: tls.VersionTLS13}}}
 			defer adminClient.CloseIdleConnections()
-			if scenario.workflowResources {
+			if signedOwner {
+				awaitSignedDashboard(t, adminClient, adminAddress, adminToken)
+			} else if scenario.workflowResources {
 				select {
 				case target := <-ownerSeen:
 					if target.Scope.WorkflowID != 622 || target.Scope.RepositoryID != 621 || target.Cursor.Revision != 1 {
