@@ -106,6 +106,10 @@ Absent, expired, unreachable or rebooted sources never inherit root or guest
 counters. Replace stale enrollments through the normal reviewed configuration
 path. There is no service discovery, privileged SSH command or effect on scaling.
 
+The GitHub browser suite exercises the actual embedded assets against synthetic
+observer records, including exact bytes, local expiry with refresh disabled,
+and discarding an in-flight response after the token changes.
+
 The reader is usable with a qualified producer. The bundled inherited-FD sender
 still refuses to serve if independent live daemon-to-directory custody cannot be
 established. An arbitrary pathname, bare FD, standalone certificate or boot ID

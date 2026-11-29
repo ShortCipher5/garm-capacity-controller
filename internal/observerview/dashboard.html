@@ -20,7 +20,7 @@
       <p id="queue"></p>
       <table><thead><tr><th scope="col">Pool</th><th scope="col">Idle</th><th scope="col">Starting</th><th scope="col">Busy</th><th scope="col">Other</th></tr></thead><tbody id="pools"></tbody></table>
       <h2>Whole-server headroom</h2>
-      <p>From the pinned inventory account on the target OS, not the Incus project. Disk covers / only; RAM is MemAvailable. These measurements are not reservations.</p>
+      <p>From the pinned inventory account on the target OS, not the Incus project. OS disk covers / only; RAM is MemAvailable. Runner storage is a separate, verified reading of the enrolled pool. These measurements are not reservations.</p>
       <div id="headroom"></div>
       <h2>Running guest telemetry</h2>
       <p>CPU is accumulated user and system time since guest start, not a percent. Missing values are not zero.</p>

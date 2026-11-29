@@ -1,0 +1,49 @@
+import {readFileSync} from "node:fs";
+import {test, expect} from "@playwright/test";
+
+const html = readFileSync(new URL("../../internal/observerview/dashboard.html",import.meta.url),"utf8");
+const script = readFileSync(new URL("../../internal/observerview/dashboard.js",import.meta.url),"utf8");
+const origin = "https://observer.invalid";
+const token = "ab".repeat(32);
+async function dashboard(page,read) {
+  await page.route(origin+"/**",async route=>{
+    const req=route.request(), path=new URL(req.url()).pathname;
+    if(req.method()!=="GET") return route.abort();
+    if(path==="/admin/observer")return route.fulfill({contentType:"text/html",body:html});
+    if(path==="/admin/observer.js")return route.fulfill({contentType:"application/javascript",body:script});
+    if(path==="/admin/api/v1/observer" && req.headers().authorization==="Bearer "+token)return read(route);
+    return route.fulfill({status:401});
+  });
+  await page.goto(origin+"/admin/observer");
+  await page.getByLabel("Dashboard token").fill(token);
+  await page.getByLabel("Refresh every 30 seconds").uncheck();
+}
+const view=(now)=>({mode:"observation_only",observed_at:new Date(now).toISOString(),hosts:[],whole_hosts:[{
+  host:"worker-a",status:"partial",sample:{root_available_mib:91},runner_storage_status:"observed",
+  runner_pool:{name:"runner-data",total_bytes:"9007199254740993",available_bytes:"0",observed_at:new Date(now-1000).toISOString(),expires_at:new Date(now+2000).toISOString()}
+}]});
+test("exact runner pool is separate from root and expires with auto-refresh disabled",async({page})=>{
+  const now=Date.now(); await page.clock.install({time:new Date(now)});
+  let calls=0;await dashboard(page,r=>{calls++;return r.fulfill({json:view(now)})});
+  await page.getByRole("button",{name:"Load live view"}).click();
+  const row=page.locator("#headroom");
+  await expect(row).toContainText("Runner storage pool runner-data: 0 of");
+  await expect(row).toContainText("9,007,199,254,740,993 bytes available");
+  await expect(row).toContainText("/ available 91 MiB");
+  await page.clock.fastForward(2001);
+  await expect(row).toContainText("no current verified reading");
+  await expect(row).not.toContainText("runner-data");
+  await expect(row).toContainText("/ available 91 MiB");
+  expect(calls).toBe(1);
+});
+test("changing dashboard credentials does not restore an in-flight private snapshot",async({page})=>{
+  let entered,resume;const arrived=new Promise(r=>{entered=r}), wait=new Promise(r=>{resume=r});
+  await dashboard(page,async r=>{entered();await wait;await r.fulfill({json:view(Date.now())})});
+  await page.getByRole("button",{name:"Load live view"}).click();
+  await arrived;
+  await page.getByLabel("Dashboard token").fill("");
+  resume();
+  await expect(page.getByRole("button",{name:"Load live view"})).toBeEnabled();
+  await expect(page.locator("#snapshot")).toBeHidden();
+  await expect(page.locator("#headroom")).toBeEmpty();
+});

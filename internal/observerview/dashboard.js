@@ -12,14 +12,16 @@ const value = (n, unit, factor = 1) =>
     : "unobserved";
 
 let loaded = false;
+let authorizationGeneration = 0;
 let poolTimers = [];
 function clearPoolTimers() { for (const timer of poolTimers) clearTimeout(timer); poolTimers = []; }
 
-byID("token").addEventListener("input", () => { clearPoolTimers(); loaded = false; byID("snapshot").hidden = true; });
+byID("token").addEventListener("input", () => { ++authorizationGeneration; clearPoolTimers(); loaded = false; byID("snapshot").hidden = true; byID("status").textContent = "Enter the dashboard token to load live data."; });
 setInterval(() => {
   if (loaded && !document.hidden && byID("auto").checked && !byID("refresh").disabled) byID("refresh").click();
 }, 30000);
 byID("refresh").addEventListener("click", async () => {
+  const generation = authorizationGeneration;
   const token = byID("token").value.trim();
   if (!/^[a-f0-9]{64}$/.test(token)) {
     byID("status").textContent = "Enter the 64-character dashboard token.";
@@ -39,6 +41,7 @@ byID("refresh").addEventListener("click", async () => {
     if (result.status === 401) throw new Error("Dashboard token was not accepted.");
     if (result.status !== 200 && result.status !== 503) throw new Error("Observation is unavailable. Try again.");
     const observed = await result.json();
+    if (generation !== authorizationGeneration) return;
     if (observed.mode !== "observation_only") throw new Error("Unexpected observation response.");
     byID("status").textContent = `Observed at ${new Date(observed.observed_at).toLocaleString()}.`;
     byID("pools").replaceChildren();
@@ -94,6 +97,7 @@ byID("refresh").addEventListener("click", async () => {
     loaded = true;
     byID("snapshot").hidden = false;
   } catch (error) {
+    if (generation !== authorizationGeneration) return;
     loaded = false;
     byID("status").textContent = error instanceof Error ? error.message : "Observation is unavailable.";
   } finally {
