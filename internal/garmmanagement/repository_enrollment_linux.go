@@ -18,6 +18,11 @@ import (
 const repoEnrollmentOp = "enroll_github_repository_v1"
 const repoEnrollmentReason = "enroll reviewed GitHub repository"
 
+// ErrStockRegistrationUnverified means the local historical acknowledgement is
+// intact, but the exact stock row and its GitHub identity could not be verified
+// now. It never permits erasing the acknowledgement or repeating a create.
+var ErrStockRegistrationUnverified = errors.New("acknowledged stock registration is not currently verified")
+
 // RepositoryLinkPlan contains deployment-owned identifiers, never credentials,
 // URLs or a browser-provided policy. ForgeIdentity is the canonical forge's
 // SHA-256 identity. RecipeRevision binds the selected credential reference,
@@ -270,7 +275,17 @@ func (m *Manager) RecoverReviewedRepository(ctx context.Context, p RepositoryLin
 		return RepositoryEnrollment{}, ErrJournal
 	}
 	if state == "confirmed" {
-		return decodeEnrollment(raw, want, true)
+		got, err := decodeEnrollment(raw, want, true)
+		if err != nil {
+			return RepositoryEnrollment{}, err
+		}
+		// Replaying registration returns its historical receipt; *recovery*
+		// asks whether the recorded stock registration can still be observed.
+		// Do not downgrade the receipt: even a 404 does not permit another POST.
+		if got.StockBindingObserved && !verifiedRepositoryLink(ctx, r, got) {
+			return RepositoryEnrollment{}, ErrStockRegistrationUnverified
+		}
+		return got, nil
 	}
 	if state != "unknown" && state != "pending" {
 		return RepositoryEnrollment{}, ErrBlocked

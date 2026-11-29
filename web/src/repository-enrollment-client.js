@@ -19,6 +19,10 @@ export async function submitRepositoryEnrollment(token,request,{signal,fetcher=g
   throw new Error(action==="review"?"Registration review unavailable.":"Registration outcome unconfirmed. No retry was made. Use the separate recovery action.");
  }
  if(response.status===401)throw new Error("Management token rejected.");
+ if(action==="recover"&&response.status===409){
+  let code;try{code=(await response.json())?.code;}catch{/* use the generic recovery advice */}
+  if(code==="stock_registration_unverified")throw new Error("The historical receipt is retained, but the recorded GARM repository and GitHub identity could not be verified now. No registration was retried. Restore access to the original repository, then reconcile again.");
+ }
  if(!response.ok&&(action==="promote"||action==="review_promotion"))throw new Error("Membership not confirmed. Verify the staged receipt, qualified shared admission and current policy. Check existing group membership before retrying.");
  if(!response.ok)throw new Error(action==="review"?"Repository review unavailable. Check the existing GitHub App grant.":"Could not complete this action. Refresh the review and check the recorded registration/pool status before another write.");
  const v=await response.json();

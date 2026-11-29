@@ -8,6 +8,13 @@ recorded registration and stage the same disabled pool to return to this screen.
 A changed policy does not overwrite the historical stage. This operation does
 not enable the pool, change a route, or issue grants.
 
+**Reconcile recorded registration** checks the exact acknowledged stock UUID and
+the reviewed GitHub identity again, even if the journal already records success.
+If the row is missing, mismatched or temporarily unreadable, the UI does not
+report a current registration. The original receipt is retained. Do not register
+again or substitute a same-name row; restore visibility of the original identity
+and reconcile again. No stock write is sent by reconciliation.
+
 **Review previously staged membership for promotion** is a separate operation.
 A trusted handoff adapter must fence the exact ordinary-create routes and any
 competing writers for the resource domain through commit. The gateway rereads

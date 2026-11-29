@@ -33,10 +33,11 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 	const hook = "fixture-only-webhook-do-not-log"
 	const controller = "55555555-2222-4333-8444-555555555555"
 	const group = "11111111-2222-4333-8444-555555555555"
-	for _, mode := range []string{"ok", "known duplicate", "lost ACK", "malformed ACK", "readback failed", "credential mismatch", "rename", "predispatch", "adopt", "adopt missing receipt", "adopt enabled", "adopt wrong owner", "adopt changed label"} {
+	for _, mode := range []string{"ok", "known duplicate", "lost ACK", "malformed ACK", "readback failed", "confirmed row missing", "confirmed row unavailable", "confirmed UUID mismatch", "credential mismatch", "rename", "predispatch", "adopt", "adopt missing receipt", "adopt enabled", "adopt wrong owner", "adopt changed label"} {
 		t.Run(mode, func(t *testing.T) {
 			var mu sync.Mutex
-			repoPosts, poolPosts := 0, 0
+			repoPosts, poolPosts, repoReads := 0, 0, 0
+			statusAfterConfirm := 0
 			canRead := mode != "readback failed"
 			endpoint := map[string]any{"name": "github.com", "endpoint_type": "github", "base_url": "https://github.com", "api_base_url": "https://api.github.com"}
 			credentials := map[string]any{"id": 3, "name": "fixture-app", "auth-type": "app", "forge_type": "github", "endpoint": endpoint}
@@ -86,6 +87,20 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 						output = map[string]any{"id": repoID}
 					}
 				case "GET /api/v1/repositories/" + repoID:
+					repoReads++
+					if statusAfterConfirm != 0 {
+						if statusAfterConfirm != http.StatusOK {
+							w.WriteHeader(statusAfterConfirm)
+							return
+						}
+						different := make(map[string]any)
+						for k, v := range repository {
+							different[k] = v
+						}
+						different["id"] = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+						output = different
+						break
+					}
 					if !canRead {
 						w.WriteHeader(503)
 						return
@@ -310,6 +325,60 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 				again, e := m.StageStockRepositoryPool(ctx, 42, review.Revision, false)
 				if e != nil || again != staged {
 					t.Fatal(again, e)
+				}
+			case "confirmed row missing", "confirmed row unavailable", "confirmed UUID mismatch":
+				if e != nil || !fresh.Confirmed || !fresh.StockBindingObserved {
+					t.Fatal(fresh, e)
+				}
+				// Start a second manager from the same on-disk journal. A historical
+				// ACK is not proof that the exact upstream row can be verified now.
+				j2, err := OpenJournal(path, j.Lineage())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer j2.Close()
+				restarted, err := New(wr, j2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				snapshot := func() [4]string {
+					t.Helper()
+					var v [4]string
+					if err := j2.db.QueryRow("SELECT state,result_json,updated_at,(SELECT count(*) FROM audit WHERE request_id=?) FROM intents WHERE request_id=?", fresh.RequestID, fresh.RequestID).Scan(&v[0], &v[1], &v[2], &v[3]); err != nil {
+						t.Fatal(err)
+					}
+					return v
+				}
+				before := snapshot()
+				if before[0] != "confirmed" || before[1] != string(encoded(fresh)) {
+					t.Fatal("missing original confirmation")
+				}
+				mu.Lock()
+				statusAfterConfirm = map[string]int{"confirmed row missing": 404, "confirmed row unavailable": 503, "confirmed UUID mismatch": 200}[mode]
+				reads := repoReads
+				mu.Unlock()
+				received, err := restarted.ConfirmStockRepository(ctx, 42, review.Revision, true)
+				if !errors.Is(err, ErrStockRegistrationUnverified) || received != (RepositoryEnrollment{}) {
+					t.Fatalf("stale recovery result: %+v, %v", received, err)
+				}
+				if _, err = restarted.StageStockRepositoryPool(ctx, 42, review.Revision, false); err == nil {
+					t.Fatal("staging allowed on a stale receipt")
+				}
+				mu.Lock()
+				now := repoReads
+				statusAfterConfirm = 0
+				mu.Unlock()
+				if now != reads+2 {
+					t.Fatalf("wanted two exact UUID reads, got %d", now-reads)
+				}
+				// Failed evidence must neither remove nor rewrite the receipt. A
+				// later read can verify the exact original UUID with no second POST.
+				again, err := restarted.ConfirmStockRepository(ctx, 42, review.Revision, true)
+				if err != nil || again != fresh {
+					t.Fatal(again, err)
+				}
+				if after := snapshot(); after != before {
+					t.Fatal("recovery modified the historical receipt or its audit trail")
 				}
 			case "known duplicate", "credential mismatch", "rename":
 				if e == nil {

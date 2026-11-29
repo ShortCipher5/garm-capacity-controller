@@ -66,3 +66,13 @@ test("repository readiness admits only server-owned statuses",async()=>{
  }
  await assert.rejects(submitRepositoryEnrollment(secret,{action:"review",github_id},{fetcher:response({...reviewed,registration_readiness:"untrusted value"})}),/Invalid registration readiness/);
 });
+
+test("recovery distinguishes a historical receipt from current proof without retrying or echoing upstream errors",async()=>{
+ let calls=0;
+ const check=async(code,pattern)=>assert.rejects(submitRepositoryEnrollment(secret,{action:"recover",github_id,revision},{fetcher:async()=>{
+  calls++;return {ok:false,status:409,json:async()=>({code,error:"do not echo this upstream detail"})};
+ }}),e=>pattern.test(e.message)&&!e.message.includes("upstream detail"));
+ await check("stock_registration_unverified",/historical receipt is retained/);
+ await check("unknown",/Could not complete/);
+ assert.equal(calls,2);
+});

@@ -21,6 +21,7 @@ type stockRepoEnrollmentFixture struct {
 	GarmManager
 	calls        int
 	budgetWrites int
+	confirmErr   error
 }
 
 func (s *stockRepoEnrollmentFixture) StockRepositoryEnrollmentEnabled() bool { return true }
@@ -30,6 +31,9 @@ func (s *stockRepoEnrollmentFixture) ReviewStockRepository(context.Context, int6
 }
 func (s *stockRepoEnrollmentFixture) ConfirmStockRepository(context.Context, int64, string, bool) (garmmanagement.RepositoryEnrollment, error) {
 	s.calls++
+	if s.confirmErr != nil {
+		return garmmanagement.RepositoryEnrollment{}, s.confirmErr
+	}
 	return garmmanagement.RepositoryEnrollment{Plan: garmmanagement.RepositoryLinkPlan{GitHubRepositoryID: 42}, RepositoryID: fixtureStockRepo, Confirmed: true, StockBindingObserved: true}, nil
 }
 func (s *stockRepoEnrollmentFixture) StageStockRepositoryPool(context.Context, int64, string, bool) (garmmanagement.StockRepositoryPoolProof, error) {
@@ -106,6 +110,11 @@ func TestStockRepositoryRouteRequiresWriteRoleAndSameOrigin(t *testing.T) {
 	if w := mutate("register", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"immutable_binding":false`) {
 		t.Fatal(w.Code, w.Body.String())
 	}
+	s.confirmErr = garmmanagement.ErrStockRegistrationUnverified
+	if w := mutate("recover", ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"stock_registration_unverified"`) || strings.Contains(w.Body.String(), `"registered":true`) {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	s.confirmErr = nil
 	if w := mutate("stage", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"pool_staged":true`) {
 		t.Fatal(w.Code, w.Body.String())
 	}

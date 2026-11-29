@@ -268,6 +268,9 @@ func (h *Handler) serveStockRepositoryEnrollment(w http.ResponseWriter, r *http.
 	}
 	v, e := s.ConfirmStockRepository(ctx, id, in.Revision, in.Action == "recover")
 	switch {
+	case errors.Is(e, garmmanagement.ErrStockRegistrationUnverified):
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]string{"code": "stock_registration_unverified", "error": "the historical receipt is retained, but the exact GARM repository and GitHub identity could not be verified; no new registration was attempted"})
 	case errors.Is(e, garmmanagement.ErrBlocked) || errors.Is(e, garmmanagement.ErrOutcomeUnknown) || errors.Is(e, garmmanagement.ErrJournal):
 		fail(http.StatusConflict, "registration unconfirmed; reconcile the journal before another write")
 	case e != nil:

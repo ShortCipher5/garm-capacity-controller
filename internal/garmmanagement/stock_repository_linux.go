@@ -217,8 +217,8 @@ func (m *Manager) ConfirmStockRepository(ctx context.Context, id int64, revision
 		if e != nil {
 			return RepositoryEnrollment{}, e
 		}
-		if found.RepositoryID != selection.RepositoryID || !found.StockBindingObserved ||
-			with.verifyAcknowledgedStockRepository(ctx, found) != nil {
+		// RecoverReviewedRepository already verified this exact stock observation.
+		if found.RepositoryID != selection.RepositoryID || !found.StockBindingObserved {
 			return RepositoryEnrollment{}, ErrStagedPoolObservation
 		}
 		return found, nil
