@@ -56,7 +56,7 @@ func NewCISizingSnapshot(approved []CIHealthRepository) (*CISizingSnapshot, erro
 // pinned policy and advisory derivations. On a failed publication the caller
 // must Withdraw.
 func (s *CISizingSnapshot) Publish(observedAt time.Time, advisory cihealth.JobSizingAdvisory) error {
-	return s.publish(observedAt, advisory, nil, nil, nil)
+	return s.publish(observedAt, advisory, nil, nil, nil, nil)
 }
 
 // PublishWorkflowResourceHistory is an optional trusted-producer entry point.
@@ -73,10 +73,10 @@ func (s *CISizingSnapshot) PublishWorkflowResourceHistory(enrollment context.Con
 	if err != nil {
 		return errCIProjection
 	}
-	return s.publish(in.Window.AsOf, advisory, &history, enrollment.Done(), nil)
+	return s.publish(in.Window.AsOf, advisory, &history, enrollment.Done(), nil, nil)
 }
 
-func (s *CISizingSnapshot) publish(observedAt time.Time, advisory cihealth.JobSizingAdvisory, history *cihealth.WorkflowResourceHistory, historyLease <-chan struct{}, revisionCurrent func() bool) error {
+func (s *CISizingSnapshot) publish(observedAt time.Time, advisory cihealth.JobSizingAdvisory, history *cihealth.WorkflowResourceHistory, historyLease <-chan struct{}, revisionCurrent func() bool, expires *time.Time) error {
 	if s == nil || len(s.scopes) == 0 {
 		return ErrConfiguration
 	}
@@ -90,11 +90,12 @@ func (s *CISizingSnapshot) publish(observedAt time.Time, advisory cihealth.JobSi
 		return errCIProjection
 	}
 	wire, err := json.Marshal(struct {
+		Expires *time.Time                        `json:"usage_expires_at,omitempty"`
 		State   string                            `json:"state"`
 		At      time.Time                         `json:"observed_at"`
 		Sizing  ciSizingView                      `json:"sizing"`
 		History *cihealth.WorkflowResourceHistory `json:"history,omitempty"`
-	}{State: "observed", At: at, Sizing: ciSizingViewFor(advisory), History: history})
+	}{Expires: expires, State: "observed", At: at, Sizing: ciSizingViewFor(advisory), History: history})
 	if err != nil || len(wire) > maxCIResponseBytes {
 		return errCIProjection
 	}

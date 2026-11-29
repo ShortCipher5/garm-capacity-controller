@@ -385,3 +385,22 @@ test("measured disk and legacy snapshots display independently through producer 
   await expect(panel).toContainText("CI Health timing is unavailable");
   await expect(panel.getByText("Disk written", {exact: true})).toHaveCount(0);
 });
+
+test("workflow sizing explains missing job attribution without collecting or substituting host measurements", async ({page}) => {
+  let reads = 0;
+  await page.route(overviewRoute, route => route.fulfill({json: {...overview, ci_health_available: true, ci_health_sizing_available: true}}));
+  await page.route("**/admin/api/v1/ci-health/sizing", route => {
+    reads++;
+    expect(route.request().method()).toBe("GET");
+    expect(route.request().headers().authorization).toBe("Bearer " + token);
+    return route.fulfill({json: {state: "unavailable", sizing: null, reason: "no_qualified_workflow_resource_source"}});
+  });
+  await page.goto("/");
+  await login(page);
+  await page.getByRole("link", {name: "Runner sizing", exact: true}).click();
+  const panel = page.getByRole("region", {name: "Runner sizing (advisory)"});
+  expect(reads).toBe(0);
+  await panel.getByRole("button", {name: "Load sizing snapshot"}).click();
+  await expect(panel.getByRole("status")).toContainText("no source was enrolled to link measured CPU and memory to exact jobs");
+  expect(reads).toBe(1);
+});

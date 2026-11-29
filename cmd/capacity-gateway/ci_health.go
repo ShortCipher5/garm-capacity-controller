@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
@@ -19,6 +20,9 @@ type ciHealthConfiguration struct {
 }
 
 func validateCIHealthConfiguration(c configuration) error {
+	if c.EnableCIWorkflowResources && !c.EnableCIHealthHistory {
+		return errCIHealthConfiguration
+	}
 	if c.CIHealth == nil && !c.EnableCIHealth && !c.EnableCIHealthHistory {
 		return nil
 	}
@@ -42,7 +46,11 @@ func validateCIHealthConfiguration(c configuration) error {
 type ciHealthRuntime struct {
 	source   *demandobserver.CIHealthSource
 	snapshot *adminview.CIHealthSnapshot
-	repos    []string
+	sizing   *adminview.CISizingSnapshot
+	// The independently owned reader is attached before this runtime starts.
+	resourceSource workflowResourceSource
+	resourceBusy   atomic.Bool
+	repos          []string
 	// Optional owner-supplied history; ordinary timing construction never opens it.
 	historyMu       sync.Mutex
 	history         *cihealthsource.BackgroundCycleHistory
@@ -75,10 +83,19 @@ func buildCIHealth(c configuration, dc *demandobserver.Config) (*ciHealthRuntime
 		source.Close()
 		return nil, errCIHealthConfiguration
 	}
-	return &ciHealthRuntime{source: source, snapshot: snapshot, repos: repos}, nil
+	runtime := &ciHealthRuntime{source: source, snapshot: snapshot, repos: repos}
+	if c.EnableCIWorkflowResources {
+		runtime.sizing, err = adminview.NewCISizingSnapshot(approved)
+		if err != nil {
+			source.Close()
+			return nil, errCIHealthConfiguration
+		}
+	}
+	return runtime, nil
 }
 
 func (c *ciHealthRuntime) close() {
+	c.sizing.Stop()
 	c.snapshot.Stop()
 	c.source.Close()
 	c.disableHistory()
@@ -149,6 +166,7 @@ const (
 func (c *ciHealthRuntime) run(ctx context.Context) {
 	defer c.disableHistory()
 	defer c.snapshot.Withdraw()
+	defer c.sizing.Withdraw()
 	delay := ciHealthCycleDelay
 	// The timing worker owns this identity-only handoff; it is cleared
 	// before use and discarded when this exact worker exits.
@@ -183,6 +201,7 @@ func (c *ciHealthRuntime) runCycleContinuing(ctx context.Context, next **cihealt
 	if err != nil || ctx.Err() != nil || cycle.State() == cihealthsource.CycleUnavailable ||
 		c.snapshot.PublishLiveTiming(cycle, c.source) != nil {
 		c.snapshot.Withdraw()
+		c.sizing.Withdraw()
 		c.disableHistory()
 		return false
 	}
@@ -191,13 +210,20 @@ func (c *ciHealthRuntime) runCycleContinuing(ctx context.Context, next **cihealt
 	}
 	if history := c.activeHistory(); history != nil && cycle.State() == cihealthsource.CycleObserved {
 		if _, err := history.PersistCycle(ctx, cycle); err != nil {
+			c.sizing.Withdraw()
 			c.disableHistory()
 		} else if c.hasHistoryTrends() {
 			result, err := history.SummarizeObservedTrends(ctx, cycle)
 			if err != nil || (result.Current() && c.snapshot.PublishRetainedTrends(result) != nil) {
+				c.sizing.Withdraw()
 				c.disableHistory()
+			} else {
+				c.publishWorkflowResources(ctx, result)
 			}
 		}
+	}
+	if cycle.State() != cihealthsource.CycleObserved {
+		c.sizing.Withdraw()
 	}
 	// Optional storage is not the now-view source. Its failure does not turn
 	// freshly read timing into old disk data or change the read cadence.

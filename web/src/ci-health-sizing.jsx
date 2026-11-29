@@ -217,6 +217,10 @@ export function CISizingPanel({enabled, read}) {
     try {
       const result = await read({signal: controller.signal});
       if (request.current !== controller || controller.signal.aborted) return;
+      if (result?.state === "unavailable" && result.reason === "no_qualified_workflow_resource_source") {
+        setView({owner: read, state: "missing-producer"});
+        return;
+      }
       if (!result) {
         setView({owner: read, state: "unavailable"});
         return;
@@ -244,9 +248,11 @@ export function CISizingPanel({enabled, read}) {
       </div>
       <p className="muted">Read-only advisory runner-size recommendations from separately reviewed, exactly attributable job history. Advisory only: this view leaves every scaling setting unchanged, has no apply action, and never routes jobs or delegates operations. Suggestions are not saved settings.</p>
       <p className="muted">Loading reads the latest reviewed advice; it does not collect job data or start any reconciliation. Without verified resource and outcome producers this stays unavailable.</p>
+      <p className="muted">This is a point-in-time snapshot, not a live feed. Refresh to check for an early withdrawal; an open snapshot disappears at its display expiry.</p>
       <div role="status">
         {state === "loading" && "Reading advisory runner sizing…"}
         {state === "unavailable" && "Advisory runner sizing is unavailable. Verified job resource and outcome history are not published."}
+        {state === "missing-producer" && "Timing history was available at the last check, but no source was enrolled to link measured CPU and memory to exact jobs. Host usage is not substituted."}
         {state === "expired" && "The sizing snapshot expired. Load a new snapshot to view it."}
       </div>
       {snapshot && ciSizingLeaseRemaining(snapshot, lease) > 0 && <CISizingAdvisory key={current.generation} snapshot={snapshot} />}

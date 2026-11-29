@@ -26,18 +26,19 @@ import (
 )
 
 type ciHistoryFixture struct {
-	startup    configuration
-	demand     demandobserver.Config
-	runtime    *ciHealthRuntime
-	owned      *cihealthsource.OwnedCycleHistory
-	expect     []cihealthsource.HistoryExpectation
-	root       *os.Root
-	reads      atomic.Int32
-	mode       atomic.Int32
-	notFound   atomic.Int32
-	capReads   atomic.Int32
-	emptyReads atomic.Int32
-	entered    chan struct{}
+	startup         configuration
+	demand          demandobserver.Config
+	runtime         *ciHealthRuntime
+	owned           *cihealthsource.OwnedCycleHistory
+	expect          []cihealthsource.HistoryExpectation
+	root            *os.Root
+	reads           atomic.Int32
+	mode            atomic.Int32
+	notFound        atomic.Int32
+	capReads        atomic.Int32
+	emptyReads      atomic.Int32
+	entered         chan struct{}
+	fixtureJobStart time.Time
 }
 
 func newCIHistoryFixture(t *testing.T) *ciHistoryFixture {
@@ -46,6 +47,7 @@ func newCIHistoryFixture(t *testing.T) *ciHistoryFixture {
 	const repoID, workflowID, baseRun int64 = 621, 622, 623
 	repo := demandrepair.Repository{GarmID: "fixture", Host: "github.example", Owner: "fixture", Name: "ci"}
 	created := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+	f.fixtureJobStart = created.Add(time.Second)
 	identity := map[string]any{"id": repoID, "full_name": "fixture/ci"}
 	run := func(id int64) map[string]any {
 		workflow := workflowID
@@ -56,6 +58,8 @@ func newCIHistoryFixture(t *testing.T) *ciHistoryFixture {
 		switch f.mode.Load() {
 		case 7:
 			row["status"], row["conclusion"] = "completed", "failure"
+		case 11:
+			row["status"], row["conclusion"] = "completed", "success"
 		case 8:
 			row["run_attempt"], row["status"], row["conclusion"] = 2, "completed", "success"
 		}
@@ -99,7 +103,7 @@ func newCIHistoryFixture(t *testing.T) *ciHistoryFixture {
 			}
 			rows := []any{}
 			status := "queued"
-			if mode := f.mode.Load(); mode == 7 || mode == 8 {
+			if mode := f.mode.Load(); mode == 7 || mode == 8 || mode == 11 {
 				status = "" // Completed runs are discovered by the bounded recent scan.
 			}
 			total := 0
@@ -162,6 +166,9 @@ func newCIHistoryFixture(t *testing.T) *ciHistoryFixture {
 				out = run(id)
 			} else if len(parts) == 4 && parts[3] == "jobs" {
 				out = map[string]any{"total_count": 0, "jobs": []any{}}
+				if f.mode.Load() == 11 {
+					out = map[string]any{"total_count": 1, "jobs": []any{map[string]any{"id": 700, "run_id": id, "run_attempt": 1, "status": "completed", "conclusion": "success", "started_at": f.fixtureJobStart, "completed_at": f.fixtureJobStart.Add(10 * time.Second), "steps": []any{}}}}
+				}
 			}
 		}
 		if out == nil {

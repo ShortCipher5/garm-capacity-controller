@@ -1,4 +1,4 @@
-import {ciHealthFresh, ciHealthLease, ciHealthLeaseRemaining, readCIHealthJSON} from "./ci-health-client.js";
+import {ciUsageExpiry, ciUsageLease, ciHealthFresh, ciHealthLease, ciHealthLeaseRemaining, readCIHealthJSON} from "./ci-health-client.js";
 
 export const ciSizingEndpoint = "/admin/api/v1/ci-health/sizing";
 const maxSize = 1 << 20;
@@ -38,13 +38,13 @@ const nullableDecimal = (value) => value === null || decimal(value, true);
 // the whole response so a degraded server cannot show a confident advice.
 export function validateCISizingSnapshot(value) {
   const fail = () => { throw new Error("CI sizing response unavailable."); };
-  if (!exactKeys(value, ["state", "sizing"], ["observed_at", "history"])) fail();
+  if (!exactKeys(value, ["state", "sizing"], ["observed_at", "history", "reason", "usage_expires_at"])) fail();
   if (value.state === "unavailable") {
-    if (Object.hasOwn(value, "history") || Object.hasOwn(value, "observed_at") || value.sizing !== null) fail();
+    if (Object.hasOwn(value, "usage_expires_at") || (Object.hasOwn(value, "reason") && value.reason !== "no_qualified_workflow_resource_source") || Object.hasOwn(value, "history") || Object.hasOwn(value, "observed_at") || value.sizing !== null) fail();
     return value;
   }
   const observed = timestamp(value.observed_at);
-  if (value.state !== "observed" || !observed || !object(value.sizing)) fail();
+  if ((Object.hasOwn(value, "usage_expires_at") && ciUsageExpiry(value) === null) || Object.hasOwn(value, "reason") || value.state !== "observed" || !observed || !object(value.sizing)) fail();
   const s = value.sizing;
   if (!exactKeys(s, ["policy_version", "advisory_version", "outcome", "scope", "identity", "window", "freshness", "coverage", "samples", "observed", "installed", "cpu", "ram", "uncertainty", "host", "warnings", "disk", "rejected", "incomparable", "unverifiable", "foreign"]) ||
       typeof s.policy_version !== "string" || !s.policy_version ||
@@ -163,10 +163,10 @@ export async function readCISizingBody(response, signal) {
 }
 
 export function ciSizingFresh(value, now) {
-  return ciHealthFresh(value, now);
+  return ciHealthFresh(value, now) && (!Object.hasOwn(value, "usage_expires_at") || now < ciUsageExpiry(value));
 }
 export function ciSizingLease(value, wall, monotonic) {
-  return ciHealthLease(value, wall, monotonic);
+  return value && Object.hasOwn(value, "usage_expires_at") ? ciUsageLease(value, wall, monotonic) : ciHealthLease(value, wall, monotonic);
 }
 export function ciSizingLeaseRemaining(value, lease, wall, monotonic) {
   return ciHealthLeaseRemaining(value, lease, wall, monotonic);

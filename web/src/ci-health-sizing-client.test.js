@@ -146,3 +146,20 @@ test("exact workflow resource history is scoped, bounded and never fabricates mi
     [{...row,attempt:"2"}]]) assert.throws(()=>validateCISizingSnapshot({...base,history:{...h,recent}}));
   assert.throws(()=>validateCISizingSnapshot({state:"unavailable",sizing:null,history:h}));
 });
+
+test("only a known unavailable reason is accepted and cannot accompany measurements", () => {
+  const value = {state: "unavailable", sizing: null, reason: "no_qualified_workflow_resource_source"};
+  assert.deepEqual(validateCISizingSnapshot(value), value);
+  assert.throws(() => validateCISizingSnapshot({...value, reason: "invented"}));
+  assert.throws(() => validateCISizingSnapshot({...snapshot(), reason: value.reason}));
+});
+
+test("a shorter upstream review deadline caps wall and monotonic display after a successful read", () => {
+  const view = snapshot(), now = Date.parse(view.observed_at);
+  view.usage_expires_at = new Date(now+15_000).toISOString();
+  validateCISizingSnapshot(view);
+  const lease=ciSizingLease(view,now,10);
+  assert.equal(ciSizingLeaseRemaining(view,lease,now,15_010),0);
+  assert.equal(ciSizingFresh(view,now+15_000),false);
+  assert.throws(()=>validateCISizingSnapshot({...view,usage_expires_at:new Date(now+120_001).toISOString()}));
+});
