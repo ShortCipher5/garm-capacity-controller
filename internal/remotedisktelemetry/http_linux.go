@@ -79,11 +79,17 @@ func DecodeHTTPChallenge(raw []byte) ([32]byte, bool) {
 // be supplied. The client opens no listener and does not attach itself.
 type HTTPReader struct {
 	endpoint string
-	address  string
 	review   Review
-	trust    *tls.Config
-	client   tls.Certificate
+	peer     authenticatedHTTPPeer
 	inFlight *atomic.Bool
+}
+
+// Shared by the display reader and the separate original-allocation reader;
+// only the authenticated transport is shared, never either wire protocol.
+type authenticatedHTTPPeer struct {
+	address string
+	trust   *tls.Config
+	client  tls.Certificate
 }
 
 // HTTPClientTrust carries an existing client-role credential and its separately
@@ -270,12 +276,12 @@ func NewHTTPReader(origin string, review Review, trust HTTPClientTrust) (*HTTPRe
 	}
 	u.Path = HTTPPath
 	return &HTTPReader{
-		endpoint: u.String(), address: net.JoinHostPort(u.Hostname(), port),
-		review: review, trust: t, client: client, inFlight: &atomic.Bool{},
+		endpoint: u.String(), review: review, inFlight: &atomic.Bool{},
+		peer: authenticatedHTTPPeer{address: net.JoinHostPort(u.Hostname(), port), trust: t, client: client},
 	}, nil
 }
 
-func (r *HTTPReader) singleTransport(readCtx context.Context, absolute time.Time) *http.Transport {
+func (r authenticatedHTTPPeer) singleTransport(readCtx context.Context, absolute time.Time) *http.Transport {
 	var dialed atomic.Bool
 	return &http.Transport{
 		Proxy: nil, DisableKeepAlives: true, DisableCompression: true,
@@ -322,7 +328,7 @@ func (r *HTTPReader) singleTransport(readCtx context.Context, absolute time.Time
 // not authenticate a peer, observe a disk, or prove the reviewed route.
 func (r *HTTPReader) MatchesReview(review Review) bool {
 	review.ExpiresAt = review.ExpiresAt.UTC()
-	return r != nil && r.inFlight != nil && r.trust != nil && r.review == review
+	return r != nil && r.inFlight != nil && r.peer.trust != nil && r.review == review
 }
 
 // Read makes at most one request for this exact current reviewed route. It
@@ -341,7 +347,7 @@ func (r *HTTPReader) Read(ctx context.Context, current Review) (DisplayReading, 
 	started := time.Now()
 	deadline, _ := ctx.Deadline()
 	absolute := earlier(deadline.UTC(), current.ExpiresAt)
-	if !started.UTC().Before(absolute) || !httpRoleTime(r.client.Leaf, started.UTC()) {
+	if !started.UTC().Before(absolute) || !httpRoleTime(r.peer.client.Leaf, started.UTC()) {
 		return none, ErrHTTPReader
 	}
 	ctx, stop := context.WithDeadline(ctx, absolute)
@@ -365,7 +371,7 @@ func (r *HTTPReader) Read(ctx context.Context, current Review) (DisplayReading, 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Cache-Control", "no-store")
-	transport := r.singleTransport(ctx, absolute)
+	transport := r.peer.singleTransport(ctx, absolute)
 	defer transport.CloseIdleConnections()
 	res, err := transport.RoundTrip(req)
 	if err != nil {
@@ -389,7 +395,7 @@ func (r *HTTPReader) Read(ctx context.Context, current Review) (DisplayReading, 
 	out, ok := attempt.Accept(current, AuthenticatedPayload{PeerKeySHA256: peer, BodySHA256: sha256.Sum256(raw)}, raw, time.Now())
 	finished := time.Now().UTC()
 	if !ok || ctx.Err() != nil || !finished.Before(absolute) || !finished.Before(out.ExpiresAt) ||
-		finished.Before(out.ObservedAt) || !httpRoleTime(r.client.Leaf, finished) {
+		finished.Before(out.ObservedAt) || !httpRoleTime(r.peer.client.Leaf, finished) {
 		return none, ErrHTTPReader
 	}
 	return out, nil

@@ -288,13 +288,17 @@ func ServeLocalInherited(ctx context.Context, args []string) error {
 		return err
 	}
 	defer p.close()
-	raw, err := securefiles.Read(localReviewRoot+"/review.json", localMaxReviewFile)
-	if err != nil {
-		return ErrLocalStartup
-	}
-	review, ok := parseLocalReview(raw, time.Now().UTC())
+	review, ok := loadLocalReview()
 	if !ok {
 		return ErrLocalStartup
 	}
 	return p.qualify(ctx, review)
+}
+
+func loadLocalReview() (localReview, bool) {
+	raw, err := securefiles.Read(localReviewRoot+"/review.json", localMaxReviewFile)
+	if err != nil {
+		return localReview{}, false
+	}
+	return parseLocalReview(raw, time.Now().UTC())
 }

@@ -182,7 +182,12 @@ entering an instance name, UUID or tag by hand.
    `original.json` with `{"origin":"https://private-gateway.example:9443","server_spki":"<gateway SPKI>","host":"host-a","reservation":"<exact key>"}`;
    `original-ca.pem`, `original-cert.pem`, `original-key.pem` for that
    one GET; separate `display-ca.pem`, `display-cert.pem`, `display-key.pem`
-   for the sender. Never reuse a provider or admin identity. Its mode 0600
+   for the sender. The original reader requires its client certificate to be
+   requested on every fresh pinned TLS handshake before sending HTTP; the
+   gateway must still verify and scope that client certificate. The gateway,
+   original reader, Incus daemon, display sender, and display reader must
+   all have distinct public keys. Never reuse a provider or admin identity.
+   Its mode 0600
    `review.json` has the canonical v1 schema above. For this mode the host
    fingerprint is the original Incus daemon's TLS public-key SHA-256.
 3. Install separate **root-owned 0600** `supervisor.json` in that directory:

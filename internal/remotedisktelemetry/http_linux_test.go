@@ -209,7 +209,7 @@ func TestHTTPReaderRejectsUnreviewedInputsAndCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport := reader.singleTransport(t.Context(), time.Now().Add(time.Second))
+	transport := reader.peer.singleTransport(t.Context(), time.Now().Add(time.Second))
 	if transport.Proxy != nil || !transport.DisableKeepAlives || !transport.DisableCompression || transport.DialTLSContext == nil {
 		t.Fatal("unsafe alternate transport policy")
 	}

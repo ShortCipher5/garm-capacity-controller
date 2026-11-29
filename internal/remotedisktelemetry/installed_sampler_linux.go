@@ -139,7 +139,7 @@ func (p *localSamplerDescriptors) qualify(ctx context.Context, review localRevie
 	if !currentLocalDirectoryMount(lease, p.directory, review) {
 		return ErrLocalStartup
 	}
-	reader, ok := installedOriginalReader()
+	reader, ok := installedOriginalReader(review)
 	if !ok {
 		return ErrLocalDaemonCustody
 	}

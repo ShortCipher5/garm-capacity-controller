@@ -46,7 +46,7 @@ func readConfig(path string, target any, max int64) bool {
 	r.DisallowUnknownFields()
 	return r.Decode(target) == nil && r.Decode(new(any)) == io.EOF
 }
-func installedOriginalReader() (*originalReader, bool) {
+func installedOriginalReader(review localReview) (*originalReader, bool) {
 	var c originalConfig
 	if !readConfig(localReviewRoot+"/original.json", &c, 4096) {
 		return nil, false
@@ -55,7 +55,8 @@ func installedOriginalReader() (*originalReader, bool) {
 	if e != nil {
 		return nil, false
 	}
-	return newOriginalReader(c.Origin, c.ServerPin, c.Host, c.Reservation, trust)
+	reader, ok := newOriginalReader(c.Origin, c.ServerPin, c.Host, c.Reservation, trust)
+	return reader, ok && reader.distinctFromReview(review)
 }
 
 // In the privilege-dropped helper the only input is the existing dedicated
@@ -64,14 +65,18 @@ func ReadInstalledOriginal(ctx context.Context, out io.Writer) error {
 	if !isolatedLocalSampler() {
 		return ErrLocalStartup
 	}
-	r, ok := installedOriginalReader()
+	review, ok := loadLocalReview()
+	if !ok {
+		return ErrLocalStartup
+	}
+	r, ok := installedOriginalReader(review)
 	if !ok {
 		return ErrLocalDaemonCustody
 	}
 	ctx, cancel := context.WithTimeout(ctx, senderBudget)
 	defer cancel()
 	v, ok := r.read(ctx)
-	if !ok {
+	if !ok || v.ServerSPKI != review.scope.HostFingerprint {
 		return ErrLocalDaemonCustody
 	}
 	return json.NewEncoder(out).Encode(v)

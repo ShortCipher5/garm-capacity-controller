@@ -10,12 +10,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/diskallocation"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"io"
+	"net"
 	"net/http"
-	"net/url"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/diskallocation"
 )
 
 func qualifiedLocalRoot(raw []byte, r *diskallocation.Receipt) bool {
@@ -66,28 +66,73 @@ func localOriginalInstance(raw []byte, r diskallocation.Receipt) bool {
 
 type originalReader struct {
 	url       string
-	client    *http.Client
+	peer      authenticatedHTTPPeer
 	host, key string
+	serverKey [32]byte
+	clientKey [32]byte
 }
 
 func newOriginalReader(origin, pin, host, key string, trust *tls.Config) (*originalReader, bool) {
-	u, e := url.Parse(origin)
-	if e != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" || u.RawFragment != "" || u.String() != origin || !incusCustodyName(host) || !diskallocation.Hash(key) {
+	u, ok := reviewedHTTPOrigin(origin)
+	if !ok || u.Path != "" || !incusCustodyName(host) || !diskallocation.Hash(key) || !diskallocation.Hash(pin) ||
+		trust == nil || len(trust.Certificates) != 1 ||
+		len(trust.Certificates[0].Certificate) == 0 || len(trust.Certificates[0].Certificate[0]) > 16<<10 {
 		return nil, false
 	}
-	cfg, e := securefiles.WithServerKeyPin(trust, pin)
+	leaf, e := x509.ParseCertificate(trust.Certificates[0].Certificate[0])
 	if e != nil {
 		return nil, false
 	}
-	cfg.MinVersion = tls.VersionTLS13
-	cfg.MaxVersion = tls.VersionTLS13
-	return &originalReader{origin + diskallocation.Path, &http.Client{Transport: &http.Transport{TLSClientConfig: cfg, DisableCompression: true, DisableKeepAlives: true, MaxResponseHeaderBytes: 8192}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, host, key}, true
+	var serverKey [32]byte
+	_, _ = hex.Decode(serverKey[:], []byte(pin)) // Hash above verifies the canonical, nonzero pin.
+	clientKey := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	cfg, client, err := ownHTTPReaderTrust(HTTPClientTrust{TLS: trust, ClientKeySHA256: clientKey}, u.Hostname(), serverKey, time.Now().UTC())
+	if err != nil {
+		return nil, false
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	u.Path = diskallocation.Path
+	return &originalReader{
+		url: u.String(), host: host, key: key, serverKey: serverKey, clientKey: clientKey,
+		peer: authenticatedHTTPPeer{address: net.JoinHostPort(u.Hostname(), port), trust: cfg, client: client},
+	}, true
 }
+
+// A different certificate with the same public key is the same identity. The
+// daemon, sender, display reader, private gateway and allocation reader must
+// each own a different key; don't send HTTP or credentials if roles coincide.
+func (r *originalReader) distinctFromReview(review localReview) bool {
+	if r == nil {
+		return false
+	}
+	var incusKey [32]byte
+	if !diskallocation.Hash(review.scope.HostFingerprint) {
+		return false
+	}
+	_, _ = hex.Decode(incusKey[:], []byte(review.scope.HostFingerprint))
+	seen := map[[32]byte]bool{}
+	for _, pin := range [][32]byte{r.serverKey, r.clientKey, incusKey, review.serverKey, review.clientKey} {
+		if pin == ([32]byte{}) || seen[pin] {
+			return false
+		}
+		seen[pin] = true
+	}
+	return true
+}
+
 func (r *originalReader) read(ctx context.Context) (diskallocation.Receipt, bool) {
 	var none diskallocation.Receipt
-	if r == nil || !localLeaseCurrent(ctx) {
+	if r == nil || r.peer.trust == nil || ctx == nil || !localLeaseCurrent(ctx) ||
+		!httpRoleTime(r.peer.client.Leaf, time.Now().UTC()) {
 		return none, false
 	}
+	deadline, _ := ctx.Deadline()
+	deadline = earlier(deadline, r.peer.client.Leaf.NotAfter)
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	var nonce [32]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return none, false
@@ -98,12 +143,22 @@ func (r *originalReader) read(ctx context.Context) (diskallocation.Receipt, bool
 		return none, false
 	}
 	req.Header.Set("X-Disk-Proof-Nonce", n)
-	resp, e := r.client.Do(req)
+	req.Header.Set("Cache-Control", "no-store")
+	// The per-attempt transport pins the server and requires client
+	// certificate selection on this fresh TLS handshake before sending HTTP.
+	transport := r.peer.singleTransport(ctx, deadline)
+	defer transport.CloseIdleConnections()
+	resp, e := transport.RoundTrip(req)
 	if e != nil {
 		return none, false
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "application/json" || len(resp.Header.Values("X-Disk-Proof-Nonce")) != 1 || resp.Header.Get("X-Disk-Proof-Nonce") != n {
+	ct := resp.Header.Values("Content-Type")
+	if resp.StatusCode != http.StatusOK || len(ct) != 1 || ct[0] != "application/json" ||
+		len(resp.Header.Values("Content-Encoding")) != 0 || resp.ContentLength > 4096 ||
+		len(resp.Header.Values("X-Disk-Proof-Nonce")) != 1 || resp.Header.Get("X-Disk-Proof-Nonce") != n ||
+		resp.TLS == nil || len(resp.TLS.VerifiedChains) == 0 || len(resp.TLS.PeerCertificates) == 0 ||
+		sha256.Sum256(resp.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo) != r.serverKey {
 		return none, false
 	}
 	b, e := io.ReadAll(io.LimitReader(resp.Body, 4097))

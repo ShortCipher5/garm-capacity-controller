@@ -3,15 +3,18 @@ package remotedisktelemetry
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/diskallocation"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/diskallocation"
 )
 
 func testBirth() diskallocation.Receipt {
@@ -118,5 +121,77 @@ func TestDiskBirthRequiresSameDaemonAndBothIncarnationRecords(t *testing.T) {
 	inst["created_at"] = v.Created.Add(time.Second)
 	if localOriginalInstance(body(), v) {
 		t.Fatal("different birth admitted")
+	}
+}
+
+func TestOriginalReaderDoesNotSendHTTPWithoutMutualTLS(t *testing.T) {
+	v := testBirth()
+	var calls atomic.Int32
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		// This looks like the expected proof at the HTTP boundary, but the
+		// server-auth-only listener never challenges for the dedicated leaf.
+		w.Header().Set("X-Disk-Proof-Nonce", r.Header.Get("X-Disk-Proof-Nonce"))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(v)
+	})
+	legit, trust, _, _ := testHTTPRoute(t, h)
+	for _, setting := range []struct {
+		name string
+		mode tls.ClientAuthType
+	}{
+		{"server-auth-only", tls.NoClientCert},
+		{"required-verified-client", tls.RequireAndVerifyClientCert},
+	} {
+		t.Run(setting.name, func(t *testing.T) {
+			before := calls.Load()
+			srv := httptest.NewUnstartedServer(h)
+			srv.TLS = legit.TLS.Clone()
+			srv.TLS.ClientAuth = setting.mode
+			srv.StartTLS()
+			defer srv.Close()
+			pin := sha256.Sum256(srv.Certificate().RawSubjectPublicKeyInfo)
+			reader, ok := newOriginalReader(srv.URL, hex.EncodeToString(pin[:]), v.Host, v.Reservation, trust.TLS)
+			if !ok {
+				t.Fatal("valid startup peer refused")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second*3)
+			defer cancel()
+			got, ok := reader.read(ctx)
+			if setting.mode == tls.NoClientCert {
+				if ok || got != (diskallocation.Receipt{}) || calls.Load() != before {
+					t.Fatal("server without client-certificate challenge received HTTP or returned proof")
+				}
+			} else if !ok || got != v || calls.Load() != before+1 {
+				t.Fatal("enrolled mTLS server did not answer the exact proof read")
+			}
+		})
+	}
+}
+
+func TestOriginalReviewRejectsCredentialKeyReuseAcrossEveryRole(t *testing.T) {
+	roles := [5][32]byte{{1}, {2}, {3}, {4}, {5}}
+	check := func(keys [5][32]byte) bool {
+		r := originalReader{serverKey: keys[0], clientKey: keys[1]}
+		review := localReview{serverKey: keys[3], clientKey: keys[4]}
+		review.scope.HostFingerprint = hex.EncodeToString(keys[2][:])
+		return r.distinctFromReview(review)
+	}
+	if !check(roles) {
+		t.Fatal("distinct roles refused")
+	}
+	for i := range roles {
+		missing := roles
+		missing[i] = [32]byte{}
+		if check(missing) {
+			t.Fatalf("accepted missing role %d", i)
+		}
+		for j := i + 1; j < len(roles); j++ {
+			duplicate := roles
+			duplicate[i] = duplicate[j]
+			if check(duplicate) {
+				t.Fatalf("accepted key reuse across roles %d and %d", i, j)
+			}
+		}
 	}
 }

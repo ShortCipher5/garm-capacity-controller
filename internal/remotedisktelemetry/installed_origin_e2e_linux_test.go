@@ -64,8 +64,10 @@ func TestInstalledOriginalEndToEnd(t *testing.T) {
 	}
 	hash := func(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
 	display, displayTrust, _, _ := testHTTPRoute(t, http.NotFoundHandler())
+	incusIdentity, _, _, _ := testHTTPRoute(t, http.NotFoundHandler())
+	daemonCert := incusIdentity.Certificate()
 	v := testBirth()
-	v.ServerSPKI = hash(display.Certificate().RawSubjectPublicKeyInfo)
+	v.ServerSPKI = hash(daemonCert.RawSubjectPublicKeyInfo)
 	replacement := v
 	replacement.StockInstance = "33333333-3333-4333-8333-333333333333"
 	if !custodyUUID(replacement.StockInstance) || replacement == v || receiptDigest(replacement) == receiptDigest(v) {
@@ -117,7 +119,7 @@ func TestInstalledOriginalEndToEnd(t *testing.T) {
 		var meta any
 		switch r.URL.Path {
 		case "/1.0":
-			meta = map[string]any{"api_version": "1.0", "auth": "trusted", "environment": map[string]any{"server_name": v.Server, "server_clustered": false, "server_version": v.Version, "certificate_fingerprint": hash(display.Certificate().Raw), "certificate": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: display.Certificate().Raw}))}}
+			meta = map[string]any{"api_version": "1.0", "auth": "trusted", "environment": map[string]any{"server_name": v.Server, "server_clustered": false, "server_version": v.Version, "certificate_fingerprint": hash(daemonCert.Raw), "certificate": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: daemonCert.Raw}))}}
 		case "/1.0/instances/" + v.Instance:
 			conf := map[string]string{"user.runner-controller-id": v.Controller, "user.runner-pool-id": v.Pool, "user.garm-capacity.reservation": v.Reservation, "volatile.uuid": v.UUID, "volatile.uuid.generation": v.Generation}
 			meta = map[string]any{"name": v.Instance, "type": "container", "project": v.Project, "config": conf, "expanded_config": conf, "expanded_devices": map[string]any{"root": map[string]string{"path": "/", "pool": pool, "type": "disk"}}, "status_code": 103, "created_at": v.Created}
@@ -145,7 +147,7 @@ func TestInstalledOriginalEndToEnd(t *testing.T) {
 	}
 	until := time.Now().UTC().Add(30 * time.Second)
 	scope := hostinventory.DirFilesystemScope{HostFingerprint: v.ServerSPKI, StoragePool: pool, BootID: strings.TrimSpace(string(boot)), MountNamespace: ns.Ino, MountID: st.Mnt_id, DeviceMajor: st.Dev_major, DeviceMinor: st.Dev_minor}
-	rv := enc(localReviewDocument{Kind: "reviewed-local-runner-disk/v1", Scope: projectScope(scope), DirectoryInode: st.Ino, ExpiresAt: until.Format(time.RFC3339Nano), ServerKey: v.ServerSPKI, ClientKey: hex.EncodeToString(displayTrust.ClientKeySHA256[:])})
+	rv := enc(localReviewDocument{Kind: "reviewed-local-runner-disk/v1", Scope: projectScope(scope), DirectoryInode: st.Ino, ExpiresAt: until.Format(time.RFC3339Nano), ServerKey: hash(display.Certificate().RawSubjectPublicKeyInfo), ClientKey: hex.EncodeToString(displayTrust.ClientKeySHA256[:])})
 	save("review.json", rv, uid)
 	executable, e := os.ReadFile("/proc/self/exe")
 	if e != nil {
