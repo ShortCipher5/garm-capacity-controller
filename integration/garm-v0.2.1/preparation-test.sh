@@ -32,5 +32,10 @@ go test -mod=vendor -tags testing -race -count=1 -timeout=8m \
 go test -mod=vendor -tags testing -race -count=3 -timeout=8m \
   -run 'TestPoolStressTestSuite/TestPreparation|TestInstTestSuite/TestPreparation' \
   ./runner/pool ./database/sql
+
+# The gateway harness below requires the exact canonical patch, so the
+# qualification helper must clean up its ephemeral tests.
+bash "$here/stock-source-regressions.sh" "$work"
+
 go vet -mod=vendor -tags testing ./runner/common ./runner/providers/v0.1.1 \
   ./runner/pool ./workers/scaleset ./workers/provider ./util/github
