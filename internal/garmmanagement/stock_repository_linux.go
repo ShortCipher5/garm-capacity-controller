@@ -152,7 +152,7 @@ func (m *Manager) ReviewStockRepository(ctx context.Context, id int64) (StockRep
 	if err != nil {
 		return StockRepositoryReview{}, err
 	}
-	raw, seen, err := m.journal.replay(ctx, r.RequestID, hash)
+	raw, seen, err := m.journal.replayWithRejectedRetry(ctx, r.RequestID, hash, r.stockRejectedRetry())
 	switch {
 	case err != nil && !errors.Is(err, ErrBlocked) && !errors.Is(err, ErrRequestConflict):
 		return StockRepositoryReview{}, err

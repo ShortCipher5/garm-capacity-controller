@@ -479,6 +479,14 @@ func (j *Journal) observe(ctx context.Context, id, kind string, observation []by
 }
 
 func (j *Journal) replay(ctx context.Context, id, hash string) (json.RawMessage, bool, error) {
+	return j.replayWithRejectedRetry(ctx, id, hash, nil)
+}
+
+// With a matching hash and an exact, positively recognized no-dispatch
+// receipt, the stock registration may be reviewed again as a new explicit
+// attempt. This is a read-only decision. Reopening is still checked atomically
+// in beginWithRejectedRetry against the current global write hold.
+func (j *Journal) replayWithRejectedRetry(ctx context.Context, id, hash string, retryRejected func([]byte) bool) (json.RawMessage, bool, error) {
 	var oldHash, state string
 	var result []byte
 	err := j.db.QueryRowContext(ctx, "SELECT request_hash,state,result_json FROM intents WHERE request_id=?", id).Scan(&oldHash, &state, &result)
@@ -498,6 +506,9 @@ func (j *Journal) replay(ctx context.Context, id, hash string) (json.RawMessage,
 		return result, true, nil
 	}
 	if state == "rejected" {
+		if retryRejected != nil && retryRejected(result) {
+			return nil, false, nil
+		}
 		return nil, true, ErrRequestConflict
 	}
 	return nil, true, ErrBlocked

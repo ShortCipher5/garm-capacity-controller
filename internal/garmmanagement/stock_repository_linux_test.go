@@ -388,6 +388,9 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 					t.Fatal(pending, x)
 				}
 			case "lost ACK", "malformed ACK":
+				if after, err := m.ReviewStockRepository(ctx, 42); err != nil || after.Readiness != stockReviewReconcile {
+					t.Fatal("possible dispatch was incorrectly offered for retry", after, err)
+				}
 				if !errors.Is(e, ErrOutcomeUnknown) {
 					t.Fatal(e)
 				}
@@ -405,17 +408,49 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 				if x != nil || status.WriteBlocked {
 					t.Fatal(status, x)
 				}
+				checkReadiness := func(want string) {
+					t.Helper()
+					next, err := m.ReviewStockRepository(ctx, 42)
+					if err != nil || next.Readiness != want || repoPosts != 0 || poolPosts != 0 {
+						t.Fatalf("read-only review: want %s, got %+v, %v; POSTs %d/%d", want, next, err, repoPosts, poolPosts)
+					}
+				}
+				checkReadiness(stockReviewSecretUnavailable)
+				missingSecret = false
+				fr.renamed.Store(true)
+				checkReadiness(stockReviewReconcile) // Same numeric ID but different reviewed plan.
+				fr.renamed.Store(false)
 				const unrelated = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 				if _, e = j.begin(ctx, Intent{RequestID: unrelated, Kind: "pool", Target: unrelated, Reason: "unrelated", Before: encoded(struct{}{}), Desired: encoded(struct{}{})}, fingerprint, fingerprint); e != nil {
 					t.Fatal("unrelated write slot blocked", e)
 				}
+				checkReadiness(stockReviewReconcile) // A different unresolved operation still holds the writer.
 				if e = j.finish(ctx, unrelated, "rejected", nil); e != nil {
 					t.Fatal(e)
 				}
 				if repoPosts != 0 {
 					t.Fatal("possible POST on rejected dispatch")
 				}
-				missingSecret = false
+				// A rejected state alone is insufficient. Preserve then corrupt the
+				// fixture's receipt, and prove both preflight and dispatch refuse it.
+				var key string
+				var original []byte
+				if e := j.db.QueryRow("SELECT request_id,result_json FROM intents WHERE kind='repository'").Scan(&key, &original); e != nil {
+					t.Fatal(e)
+				}
+				setReceipt := func(b []byte) {
+					t.Helper()
+					if _, err := j.db.Exec("UPDATE intents SET result_json=? WHERE request_id=?", b, key); err != nil {
+						t.Fatal(err)
+					}
+				}
+				setReceipt([]byte("{}"))
+				checkReadiness(stockReviewReconcile)
+				if _, err := m.ConfirmStockRepository(ctx, 42, review.Revision, false); !errors.Is(err, ErrRequestConflict) {
+					t.Fatal("corrupt no-dispatch receipt reopened", err)
+				}
+				setReceipt(original)
+				checkReadiness(stockReviewReady)
 				retry, e := m.ConfirmStockRepository(ctx, 42, review.Revision, false)
 				if e != nil || !retry.StockBindingObserved {
 					t.Fatal(retry, e)

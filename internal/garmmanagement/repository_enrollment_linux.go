@@ -153,6 +153,17 @@ func decodeEnrollment(raw []byte, want RepositoryEnrollment, confirmed bool) (Re
 	return v, nil
 }
 
+// Only the specific receipt written for a stock attempt conclusively rejected
+// before dispatch may be offered for resubmission; stock unknown outcomes can
+// contain the same empty UUID, but have a different durable state.
+func (r RepositoryEnrollment) stockRejectedRetry() func([]byte) bool {
+	if r.Plan.StockOwnerID == 0 {
+		return nil
+	}
+	expected := encoded(r)
+	return func(raw []byte) bool { return bytes.Equal(raw, expected) }
+}
+
 // EnrollReviewedRepository performs at most one dispatch for a reviewed forge
 // repository in this journal. Unknown outcomes never cause an automatic retry.
 func (m *Manager) EnrollReviewedRepository(ctx context.Context, p RepositoryLinkPlan) (RepositoryEnrollment, error) {
@@ -171,13 +182,9 @@ func (m *Manager) EnrollReviewedRepository(ctx context.Context, p RepositoryLink
 		return RepositoryEnrollment{}, e
 	}
 	key := result.RequestID
-	if raw, found, e := m.journal.replay(ctx, key, hash); e != nil {
-		// A new explicit submit of the same stock review may reopen a
-		// conclusively rejected attempt. The write transaction below verifies
-		// the original request hash and the exact no-dispatch receipt.
-		if p.StockOwnerID == 0 || !errors.Is(e, ErrRequestConflict) {
-			return RepositoryEnrollment{}, e
-		}
+	retry := result.stockRejectedRetry()
+	if raw, found, e := m.journal.replayWithRejectedRetry(ctx, key, hash, retry); e != nil {
+		return RepositoryEnrollment{}, e
 	} else if found {
 		return decodeEnrollment(raw, result, true)
 	}
@@ -185,10 +192,6 @@ func (m *Manager) EnrollReviewedRepository(ctx context.Context, p RepositoryLink
 		return RepositoryEnrollment{}, garmapi.ErrManagementConflict
 	}
 	intent := Intent{RequestID: key, Kind: "repository", Target: key, Reason: repoEnrollmentReason, Before: encoded(struct{}{}), Desired: encoded(desired)}
-	var retry func([]byte) bool
-	if p.StockOwnerID > 0 {
-		retry = func(raw []byte) bool { return bytes.Equal(raw, encoded(result)) }
-	}
 	if raw, e := m.journal.beginWithRejectedRetry(ctx, intent, hash, p.RecipeRevision, retry); e != nil {
 		return RepositoryEnrollment{}, e
 	} else if raw != nil {
