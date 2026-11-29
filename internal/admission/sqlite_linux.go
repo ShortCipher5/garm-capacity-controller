@@ -494,6 +494,12 @@ func openSQLite(path string, initial Config, initializeID, runtimeID string) (*S
 				return err
 			}
 		}
+		// Validate the complete saved policy on first open, including the
+		// freshly migrated group document. Backup and restore also open the
+		// isolated copy here before publishing it as a usable artifact.
+		if _, err := sqliteBrokerPolicy(tx); err != nil {
+			return err
+		}
 		_, _, _, _, err := sqliteMetadata(tx)
 		return err
 	})

@@ -276,7 +276,7 @@ func sqliteBrokerPolicy(tx *sql.Tx) (BrokerPolicy, error) {
 	if e = tx.QueryRow("SELECT document FROM broker_group_policy WHERE id=1").Scan(&groups); e != nil {
 		return p, e
 	}
-	if json.Unmarshal(groups, &p.Groups) != nil {
+	if json.Unmarshal(groups, &p.Groups) != nil || p.Groups == nil {
 		return p, ErrBrokerGrant
 	}
 	if json.Unmarshal(raw, &p.Repositories) != nil || ValidateBrokerPolicy(p) != nil {
