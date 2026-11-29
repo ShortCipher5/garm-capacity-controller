@@ -103,3 +103,28 @@ path using two synthetic signers under distinct Linux UIDs, a retained
 GitHub-timing fixture, the service's real TLS startup, and the authenticated
 owner endpoint. It is not evidence that any production host currently has a
 qualified allocation, exclusive capture or metadata authority.
+
+### Which GitHub metadata is independently observable?
+
+Using the existing Actions-read enrollment, the optional Go source method
+`ReadCIAttemptDefinitionInputs` reads the **numeric attempt**, its consecutive
+**attempt-specific** jobs pages, and the same numeric attempt again. It accepts
+up to 64 resolved reusable references and 256 jobs, rejects changed metadata,
+unstable totals, repeated job/check IDs and links outside the fixed API repo,
+and never follows a returned URL. Absent reference lists are unknown, not
+empty; an absent check-run link leaves that job's check-run ID unknown.
+The optional `@selector` in the reported workflow path is just a locator.
+Unlike ordinary timing, this evidence read requires explicit matching job
+`run_id` and `run_attempt`; it does not infer either from the request URL.
+Unsupported path/ref spellings and malformed observations yield no result.
+Source methods do not run on every dashboard read or change existing timing.
+
+The workflow path is a locator, not a commit. Each referenced SHA identifies a
+revision of a *called repository*; the list describes the run attempt, **not
+which job executed which reusable workflow**. A job's numeric check-run link
+is an independent join key. Neither that link, equality of two numeric IDs,
+a displayed matrix name, nor a run's head SHA proves a per-job workflow file,
+matrix, runner profile or exclusive resource usage. Do not sign or publish a
+workflow measurement from this partial evidence alone. See the documented
+[attempt endpoint](https://docs.github.com/en/rest/actions/workflow-runs#get-a-workflow-run-attempt)
+and [attempt jobs endpoint](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt).
