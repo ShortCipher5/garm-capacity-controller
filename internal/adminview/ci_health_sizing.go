@@ -19,15 +19,16 @@ import (
 // state. No live producer is wired: recommendations stay disabled until
 // verified job resources and durable exact history exist.
 type CISizingSnapshot struct {
-	scopes       []ciViewScope
-	clock        func() time.Time
-	mu           sync.Mutex
-	latest       time.Time
-	checked      time.Time
-	generation   *ciSizingGeneration
-	body         []byte
-	stopped      bool
-	historyLease <-chan struct{}
+	scopes          []ciViewScope
+	clock           func() time.Time
+	mu              sync.Mutex
+	latest          time.Time
+	checked         time.Time
+	generation      *ciSizingGeneration
+	body            []byte
+	stopped         bool
+	historyLease    <-chan struct{}
+	revisionCurrent func() bool
 }
 
 type ciSizingGeneration struct{ reserved byte }
@@ -55,7 +56,7 @@ func NewCISizingSnapshot(approved []CIHealthRepository) (*CISizingSnapshot, erro
 // pinned policy and advisory derivations. On a failed publication the caller
 // must Withdraw.
 func (s *CISizingSnapshot) Publish(observedAt time.Time, advisory cihealth.JobSizingAdvisory) error {
-	return s.publish(observedAt, advisory, nil, nil)
+	return s.publish(observedAt, advisory, nil, nil, nil)
 }
 
 // PublishWorkflowResourceHistory is an optional trusted-producer entry point.
@@ -72,10 +73,10 @@ func (s *CISizingSnapshot) PublishWorkflowResourceHistory(enrollment context.Con
 	if err != nil {
 		return errCIProjection
 	}
-	return s.publish(in.Window.AsOf, advisory, &history, enrollment.Done())
+	return s.publish(in.Window.AsOf, advisory, &history, enrollment.Done(), nil)
 }
 
-func (s *CISizingSnapshot) publish(observedAt time.Time, advisory cihealth.JobSizingAdvisory, history *cihealth.WorkflowResourceHistory, historyLease <-chan struct{}) error {
+func (s *CISizingSnapshot) publish(observedAt time.Time, advisory cihealth.JobSizingAdvisory, history *cihealth.WorkflowResourceHistory, historyLease <-chan struct{}, revisionCurrent func() bool) error {
 	if s == nil || len(s.scopes) == 0 {
 		return ErrConfiguration
 	}
@@ -99,7 +100,7 @@ func (s *CISizingSnapshot) publish(observedAt time.Time, advisory cihealth.JobSi
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.validAtLocked(at) || lease != s.generation {
+	if !s.validAtLocked(at) || lease != s.generation || revisionCurrent != nil && !revisionCurrent() {
 		return errCIProjection
 	}
 	select {
@@ -107,7 +108,7 @@ func (s *CISizingSnapshot) publish(observedAt time.Time, advisory cihealth.JobSi
 		return errCIProjection
 	default:
 	}
-	s.latest, s.body, s.generation, s.historyLease = at, wire, &ciSizingGeneration{}, historyLease
+	s.latest, s.body, s.generation, s.historyLease, s.revisionCurrent = at, wire, &ciSizingGeneration{}, historyLease, revisionCurrent
 	return nil
 }
 
@@ -204,7 +205,7 @@ func (s *CISizingSnapshot) Stop() {
 }
 
 func (s *CISizingSnapshot) fenceLocked() {
-	s.body, s.generation, s.historyLease = nil, &ciSizingGeneration{}, nil
+	s.body, s.generation, s.historyLease, s.revisionCurrent = nil, &ciSizingGeneration{}, nil, nil
 	if s.checked.After(s.latest) {
 		s.latest = s.checked
 	}
@@ -219,6 +220,9 @@ func (s *CISizingSnapshot) read() []byte {
 		s.fenceLocked()
 		return nil
 	default:
+	}
+	if s.revisionCurrent != nil && !s.revisionCurrent() {
+		return nil
 	}
 	if !stable || now.Before(s.latest) || !now.Before(s.latest.Add(ciDisplayLifetime)) {
 		s.body = nil

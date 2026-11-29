@@ -17,6 +17,11 @@ type WorkflowResourceKey struct {
 	Runner                          SizingCohortIdentity
 }
 
+func (k WorkflowResourceKey) validDefinition() bool {
+	digest, err := hex.DecodeString(k.DefinitionDigest)
+	return err == nil && len(digest) == sha256.Size && hex.EncodeToString(digest) == k.DefinitionDigest && validSizingHostLabel(k.JobDefinition) && k.Runner.Profile != "" && k.Runner.Revision != ""
+}
+
 type WorkflowResourceRow struct {
 	Key        WorkflowResourceKey
 	Usage      VerifiedJobUsageRecord
@@ -86,9 +91,7 @@ func ReviewWorkflowResourceHistory(in WorkflowResourceInput) (JobSizingAdvisory,
 		return JobSizingAdvisory{}, WorkflowResourceHistory{}, ErrJobSizingFacts
 	}
 	key := in.Key
-	digest, err := hex.DecodeString(key.DefinitionDigest)
-	if err != nil || len(digest) != sha256.Size || hex.EncodeToString(digest) != key.DefinitionDigest || !validSizingHostLabel(key.JobDefinition) ||
-		key.Runner.Profile == "" || key.Runner.Revision == "" || len(in.Rows) > MaxTrendAttempts {
+	if !key.validDefinition() || len(in.Rows) > MaxTrendAttempts {
 		return fail()
 	}
 	h := WorkflowResourceHistory{DefinitionDigest: key.DefinitionDigest, JobDefinition: key.JobDefinition}
@@ -118,7 +121,9 @@ func ReviewWorkflowResourceHistory(in WorkflowResourceInput) (JobSizingAdvisory,
 			h.Retries++
 		}
 		if !in.Capabilities.supportsExactJobAttribution() || !in.Capabilities.Supports(FactExclusiveJobWindow) || (r.State != VerifiedUsageVerified && r.State != VerifiedUsagePartial) || r.Measured == nil {
-			coverage = TrendCoveragePartial
+			if coverage == TrendCoverageComplete {
+				coverage = TrendCoveragePartial
+			}
 			continue
 		}
 		m := *r.Measured // strip unsupported dimensions without mutating producer memory
