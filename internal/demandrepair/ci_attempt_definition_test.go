@@ -284,3 +284,52 @@ func TestAttemptDefinitionInputsKeepsSelectiveAndFullRerunsSeparate(t *testing.T
 		t.Fatalf("mixed-attempt result was accepted: %+v, error %v", got, err)
 	}
 }
+
+// cloudbase/garm run 45721148350 returned an action_required first attempt
+// with jobs: [], then a successful retry with three distinct job records.
+func TestAttemptDefinitionInputsKeepsEmptyTerminalAttemptSeparate(t *testing.T) {
+	ctx := context.Background()
+	first := strings.TrimSuffix(ciFixtureAttempt, "/2") + "/1"
+	terminalRun := strings.Replace(defRun("[]"), `"status":"in_progress","conclusion":null`, `"status":"completed","conclusion":"success"`, 1)
+	src := ciTestSource(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case first:
+			body := strings.Replace(terminalRun, `"run_attempt":2`, `"run_attempt":1`, 1)
+			io.WriteString(w, strings.Replace(body, `"conclusion":"success"`, `"conclusion":"action_required"`, 1))
+		case first + "/jobs":
+			io.WriteString(w, `{"total_count":0,"jobs":[]}`)
+		case ciFixtureAttempt:
+			io.WriteString(w, terminalRun)
+		case ciFixtureAttempt + "/jobs":
+			rows := make([]string, 0, 3)
+			for id := int64(801); id <= 803; id++ {
+				rows = append(rows, strings.TrimSuffix(defJob(id, ""), "}")+`,"status":"completed","conclusion":"success"}`)
+			}
+			fmt.Fprintf(w, `{"total_count":3,"jobs":[%s]}`, strings.Join(rows, ","))
+		default:
+			t.Errorf("unexpected attempt URL: %s", r.URL)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	// Read the successful retry first, so accidental latest-attempt fallback
+	// or reader-side reuse cannot turn its jobs into first-attempt evidence.
+	for _, tc := range []struct {
+		attempt    int64
+		conclusion string
+		jobCount   int
+	}{{2, "success", 3}, {1, "action_required", 0}} {
+		a, err := src.ReadCIAttempt(ctx, repo.GarmID, ciRunID, tc.attempt)
+		if err != nil || a.Run().Status != "completed" || a.Run().Conclusion != tc.conclusion {
+			t.Fatalf("attempt %d outcome: %+v, error %v", tc.attempt, a.Run(), err)
+		}
+		d, err := src.ReadCIAttemptDefinitionInputs(ctx, a)
+		if err != nil || d.Attempt != tc.attempt || d.RunID != ciRunID || d.Jobs == nil || len(d.Jobs) != tc.jobCount {
+			t.Fatalf("attempt %d membership: %+v, error %v", tc.attempt, d, err)
+		}
+		p, err := src.ListCIAttemptJobs(ctx, a, 1)
+		if err != nil || p.NextPage != 0 || p.TotalCount != tc.jobCount || p.Jobs == nil || len(p.Jobs) != tc.jobCount {
+			t.Fatalf("attempt %d timing reader: %+v, error %v", tc.attempt, p, err)
+		}
+	}
+}

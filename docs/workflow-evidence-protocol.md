@@ -128,3 +128,12 @@ matrix, runner profile or exclusive resource usage. Do not sign or publish a
 workflow measurement from this partial evidence alone. See the documented
 [attempt endpoint](https://docs.github.com/en/rest/actions/workflow-runs#get-a-workflow-run-attempt)
 and [attempt jobs endpoint](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt).
+
+A valid attempt can finish before GitHub creates any jobs. For example, the
+[first attempt of upstream GARM run 45721148350](https://github.com/cloudbase/garm/actions/runs/45721148350/attempts/1)
+returned `action_required` and an empty exact jobs list under API version
+`2026-03-10`; its separate successful attempt 2 returned three jobs. Preserve
+the first attempt's recorded outcome. Do not create a placeholder execution
+with zero resource use, copy jobs from the retry, or treat an empty job list
+as proof of measurement coverage. This example does not qualify a selective
+rerun after a change to a reusable workflow reference.
