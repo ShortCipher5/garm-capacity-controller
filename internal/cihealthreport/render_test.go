@@ -214,7 +214,7 @@ func TestRenderPublicationMeanAtValidMaximumDoesNotOverflow(t *testing.T) {
 	pub.Reports, pub.Metadata = nil, nil
 	for i := 0; i < cihealth.MaxRetainedAttemptReports; i++ {
 		pub.Reports = append(pub.Reports, StoredReport{
-			ArtifactID: int64(500 + i), JobID: int64(9000 + i), Shard: "fixture",
+			ArtifactID: int64(500 + i), JobID: int64(9000 + i), Shard: fmt.Sprintf("fixture%d", i),
 			ArchiveSHA256: fixtureArchiveSHA, EntrySHA256: fixtureEntrySHA,
 			Totals: Totals{Cases: MaxCases, Passed: MaxCases}, Timed: MaxCases, Mean: MaxDuration, P95: MaxDuration,
 			TotalTimedDuration: MaxCases * MaxDuration,

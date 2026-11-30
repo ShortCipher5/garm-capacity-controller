@@ -7,8 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
@@ -74,7 +72,7 @@ type ReportManifest struct {
 }
 
 // ParseReportManifest decodes one bounded manifest with strict shape checks:
-// no unknown fields, no duplicate or case-folded keys, no trailing data, and
+// no unknown fields, no duplicate keys or noncanonical spellings, no trailing data, and
 // no floats or strings where exact integer identities belong. A manifest is
 // a claim set only; callers must not treat a successful parse as review.
 func ParseReportManifest(raw []byte) (ReportManifest, error) {
@@ -120,9 +118,9 @@ type reportManifestArtifactWire struct {
 }
 
 type reportManifestJobWire struct {
-	JobID int64  `json:"job_id"`
-	Shard string `json:"shard"`
-	Retry uint16 `json:"retry"`
+	JobID int64   `json:"job_id"`
+	Shard string  `json:"shard"`
+	Retry *uint16 `json:"retry"` // nil means missing or null, not an initial execution
 }
 
 type reportManifestCaseWire struct {
@@ -178,21 +176,21 @@ func (w reportManifestArtifactWire) validate() (ReportManifestArtifact, manifest
 		}
 		return row, manifestSlot{}, true
 	}
-	if w.Job.JobID <= 0 || !sourceAtom(w.Job.Shard) {
+	if w.Job.JobID <= 0 || !sourceAtom(w.Job.Shard) || w.Job.Retry == nil {
 		return fail()
 	}
 	entry, ok := manifestSHA256(w.EntrySHA256)
 	if !ok || !validJUnitZIPName(w.EntryName) || w.EntryBytes <= 0 || w.EntryBytes > MaxReportBytes {
 		return fail()
 	}
-	row.Job = &ReportManifestJob{JobID: w.Job.JobID, Shard: w.Job.Shard, Retry: w.Job.Retry}
+	row.Job = &ReportManifestJob{JobID: w.Job.JobID, Shard: w.Job.Shard, Retry: *w.Job.Retry}
 	row.EntryName, row.EntryBytes, row.EntrySHA256 = w.EntryName, w.EntryBytes, entry
 	cases, ok := validateManifestCases(w.Cases)
 	if !ok {
 		return fail()
 	}
 	row.Cases = cases
-	return row, manifestSlot{w.Job.Shard, w.Job.Retry}, true
+	return row, manifestSlot{w.Job.Shard, *w.Job.Retry}, true
 }
 
 // validateManifestCases bounds reviewer-bound case identities: positive IDs,
@@ -229,9 +227,9 @@ func manifestSHA256(s string) ([sha256.Size]byte, bool) {
 	return out, true
 }
 
-// manifestObject rejects duplicate or Unicode-fold-equivalent keys anywhere
+// manifestObject rejects duplicate keys and noncanonical spellings anywhere
 // in the document and requires one exact top-level JSON object. encoding/json
-// would otherwise let a later duplicate or case-aliased key win silently.
+// otherwise accepts a case-folded alias even when the canonical key is absent.
 // Field names and value types are enforced by the strict typed decode.
 func manifestObject(raw []byte) error {
 	d := json.NewDecoder(bytes.NewReader(raw))
@@ -254,10 +252,10 @@ func manifestKeys(d *json.Decoder) error {
 	for d.More() {
 		key, err := d.Token()
 		k, ok := key.(string)
-		if err != nil || !ok || seen[manifestFoldKey(k)] {
+		if err != nil || !ok || !canonicalManifestKey(k) || seen[k] {
 			return ErrReportManifest
 		}
-		seen[manifestFoldKey(k)] = true
+		seen[k] = true
 		if err := manifestValue(d); err != nil {
 			return err
 		}
@@ -293,12 +291,15 @@ func manifestValue(d *json.Decoder) error {
 	return nil
 }
 
-func manifestFoldKey(key string) string {
-	return strings.Map(func(r rune) rune {
-		smallest := r
-		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
-			smallest = min(smallest, next)
+// All v1 field names use lowercase ASCII, underscores and digits (sha256).
+// The typed decoder rejects unknown or misplaced names. Restricting the lexical
+// form first prevents encoding/json from matching upper-case or Unicode aliases.
+func canonicalManifestKey(key string) bool {
+	for i := 0; i < len(key); i++ {
+		b := key[i]
+		if (b < 'a' || b > 'z') && (b < '0' || b > '9') && b != '_' {
+			return false
 		}
-		return smallest
-	}, key)
+	}
+	return len(key) > 0
 }

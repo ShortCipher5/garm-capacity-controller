@@ -77,9 +77,25 @@ reviewed out of band before ingestion:
 | run / attempt | `run_id`, `attempt` | positive; one manifest is one attempt |
 | artifact | `artifact_id`, `archive_bytes`, `archive_sha256` | exact downloaded bytes, always required |
 | producer job | `job.job_id` | required for job-level rows; absent rows stay run-only metadata |
-| shard / retry | `job.shard`, `job.retry` | reviewer-bound atoms; `retry: 0` is a known initial execution |
+| shard / retry | `job.shard`, `job.retry` | reviewer-bound shard and explicit integer framework retry; `0` means a known initial execution, never an omitted or null value |
 | report entry | `entry_name`, `entry_bytes`, `entry_sha256` | exact extracted XML bytes; required exactly when `job` is present |
 | case bindings | `cases: [{occurrence, case_id}]` | optional with `job`; reviewer-bound numeric case identity per occurrence |
+
+Existing v1 producers must send the exact lowercase field names above. A
+job-level manifest that previously omitted `retry`, set it to `null`, or
+used alternate capitalization is now rejected in full. Reissue the manifest
+with the independently known retry number; do not substitute zero for
+unknown. When job/shard/retry provenance is unavailable, publish only a
+metadata row, without job, entry or case claims. This does not change the
+format of valid manifests.
+
+On reopen, the v1 publication snapshot still uses its original capitalized
+`Retry` field. A missing, null or repeated retry is rejected without rewriting
+the snapshot. An already normalized `Retry: 0` from an older ingestion cannot
+distinguish an explicit zero from one supplied by the old decoder. Preserve
+ambiguous snapshots for review, do not use those rows as proof of a first
+execution, and reingest only from independently established producer, shard
+and retry evidence. There is no automatic repair.
 
 The contract is opt-in and fail-closed:
 

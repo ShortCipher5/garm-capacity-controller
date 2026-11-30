@@ -107,7 +107,7 @@ type unexpectedArchiveScope struct {
 }
 
 func (s unexpectedArchiveScope) ReportIngestAuthorized(context.Context, cihealth.AttemptKey) bool {
-	s.t.Fatal("cardinality mismatch reached the scope callback")
+	s.t.Fatal("invalid manifest or archive set reached the scope callback")
 	return false
 }
 
@@ -123,6 +123,23 @@ func TestIngestRejectsArchiveCardinalityBeforeScope(t *testing.T) {
 				Scope: unexpectedArchiveScope{t}, Manifest: manifest, Archives: input,
 			}); !errors.Is(err, ErrReportIngest) || len(got.Proved) != 0 || len(got.Metadata) != 0 {
 				t.Fatalf("invalid archive count published evidence: %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+// A trusted adapter can construct the typed manifest without going through JSON.
+func TestIngestRequiresCompleteTypedRowBeforeScope(t *testing.T) {
+	for name, mutate := range map[string]func(*ReportManifestArtifact){
+		"missing shard":          func(r *ReportManifestArtifact) { r.Job.Shard = "" },
+		"entry without producer": func(r *ReportManifestArtifact) { r.Job = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, archives := fixtureManifest(t, fixtureAttemptKey, fixtureArtifact{id: 500}, fixtureArtifact{id: 501, job: 9001, shard: "unit"})
+			mutate(&m.Artifacts[1])
+			got, err := IngestReports(t.Context(), IngestInput{Scope: unexpectedArchiveScope{t}, Manifest: m, Archives: archives})
+			if !errors.Is(err, ErrReportIngest) || len(got.Metadata) != 0 || len(got.Proved) != 0 {
+				t.Fatalf("incomplete manifest published a partial batch: %+v, %v", got, err)
 			}
 		})
 	}
