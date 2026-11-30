@@ -5,7 +5,11 @@ export LC_ALL=C
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
 [[ ${ImageOS:-} == ubuntu24 && ${RUNNER_ARCH:-} == X64 && $(uname -m) == x86_64 && $(id -u) != 0 ]]
 [[ ${GITHUB_EVENT_NAME:-} == pull_request || ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]]
-[[ $# == 0 ]]
+case "${1:-}" in
+  '') [[ $# == 0 ]] || exit 2; retain=false ;;
+  --retain-for-vm) [[ $# == 1 ]] || exit 2; retain=true ;;
+  *) exit 2 ;;
+esac
 : "${RUNNER_TEMP:?}"
 [[ $RUNNER_TEMP == /* && -d $RUNNER_TEMP && ! -L $RUNNER_TEMP ]]
 script_dir=$(cd "$(dirname "$0")" && pwd -P)
@@ -84,4 +88,16 @@ timeout 430 apt-get --download-only --yes --no-install-recommends --no-remove in
 python3 "$script_dir/verify-debian-vm-bundle.py" "$work"
 # The next same-job VM stage can attach work/archive/ and work/provenance/ as
 # read-only offline media after verification. This preflight exports no .deb.
-cp provenance/verified.lock.json "$RUNNER_TEMP/gcc-debian-vm-verified.lock.json"
+if [[ $retain == true ]]; then
+  target="$RUNNER_TEMP/gcc-debian-vm-offline-bundle"
+  [[ ! -e $target && ! -L $target ]]
+  mkdir -m 700 bundle bundle/packages
+  mv -- archive/*.deb bundle/packages/
+  mv -- provenance bundle/provenance
+  # Same-directory filesystem rename publishes only a fully verified bundle.
+  mv -T --no-clobber -- bundle "$target"
+  [[ ! -e bundle && -f $target/provenance/verified.lock.json ]]
+  printf 'Offline package/provenance bundle ready in disposable runner workspace\n'
+else
+  cp provenance/verified.lock.json "$RUNNER_TEMP/gcc-debian-vm-verified.lock.json"
+fi
