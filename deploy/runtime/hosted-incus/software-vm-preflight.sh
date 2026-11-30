@@ -20,16 +20,45 @@ trap cleanup EXIT
 chmod 755 "$apt_work"
 mkdir "$apt_work/sources" "$apt_work/lists" "$apt_work/archives"
 chmod 755 "$apt_work/sources" "$apt_work/lists" "$apt_work/archives"
-if [[ -f /etc/apt/apt-mirrors.txt && ! -L /etc/apt/apt-mirrors.txt ]] &&
-  awk '$1 == "http://azure.archive.ubuntu.com/ubuntu/" && $2 == "priority:1" && NF == 2 { hit=1 } END { exit !hit }' /etc/apt/apt-mirrors.txt; then
-  printf 'http://azure.archive.ubuntu.com/ubuntu/\tpriority:1\nhttps://archive.ubuntu.com/ubuntu/\tpriority:2\nhttps://security.ubuntu.com/ubuntu/\tpriority:3\n' > "$apt_work/mirrors"
-  uri="mirror+file:$apt_work/mirrors"
-else
-  printf 'https://archive.ubuntu.com/ubuntu/\tpriority:1\nhttps://security.ubuntu.com/ubuntu/\tpriority:2\n' > "$apt_work/mirrors"
-  uri="mirror+file:$apt_work/mirrors"
+ubuntu_archive='https://archive.ubuntu.com/ubuntu/'
+ubuntu_security='https://security.ubuntu.com/ubuntu/'
+image_mirrors=/etc/apt/apt-mirrors.txt
+preferred=''
+# Use the same exact runner-image URI allowlist as the private Incus fixture.
+if [[ -f $image_mirrors && ! -L $image_mirrors && $(stat -c %u "$image_mirrors") == 0 ]]; then
+  for allowed in 'http://azure.archive.ubuntu.com/ubuntu/' 'http://us-east-2.ec2.archive.ubuntu.com/ubuntu/'; do
+    if awk -v uri="$allowed" '$1 == uri && $2 == "priority:1" && NF == 2 { found=1 } END { exit !found }' "$image_mirrors"; then
+      preferred=$allowed
+      break
+    fi
+  done
 fi
-printf 'Types: deb\nURIs: %s\nSuites: noble noble-updates noble-security\nComponents: main universe\nArchitectures: amd64\nSigned-By: %s\n' "$uri" "$root" > "$apt_work/sources/ubuntu.sources"
-chmod 644 "$apt_work/mirrors" "$apt_work/sources/ubuntu.sources"
+if [[ -n $preferred ]]; then
+  printf '%s\tpriority:1\n%s\tpriority:2\n' "$preferred" "$ubuntu_archive" > "$apt_work/archive-mirrors"
+  printf '%s\tpriority:1\n%s\tpriority:2\n' "$preferred" "$ubuntu_security" > "$apt_work/security-mirrors"
+  chmod 644 "$apt_work/archive-mirrors" "$apt_work/security-mirrors"
+  ubuntu_archive="mirror+file:$apt_work/archive-mirrors"
+  ubuntu_security="mirror+file:$apt_work/security-mirrors"
+  printf 'Ubuntu archive preference: %s (separate official HTTPS fallbacks)\n' "$preferred"
+else
+  printf 'No recognized preinstalled cloud mirror; using official Ubuntu HTTPS sources\n'
+fi
+cat > "$apt_work/sources/ubuntu.sources" <<EOF
+Types: deb
+URIs: $ubuntu_archive
+Suites: noble noble-updates
+Components: main universe
+Architectures: amd64
+Signed-By: $root
+
+Types: deb
+URIs: $ubuntu_security
+Suites: noble-security
+Components: main universe
+Architectures: amd64
+Signed-By: $root
+EOF
+chmod 644 "$apt_work/sources/ubuntu.sources"
 opts=(-o "Dir::Etc::sourcelist=/dev/null" -o "Dir::Etc::sourceparts=$apt_work/sources"
       -o "Dir::Etc::preferences=/dev/null" -o "Dir::Etc::preferencesparts=/dev/null"
       -o "Dir::State::lists=$apt_work/lists" -o "Dir::Cache::archives=$apt_work/archives"
@@ -57,15 +86,19 @@ gpg --batch --homedir "$PWD/gnupg" --no-default-keyring --keyring "$rolekey" --e
 origin=https://cdimage.debian.org/cdimage/archive/13.2.0/amd64/iso-cd
 iso=debian-13.2.0-amd64-netinst.iso
 get() {
-  local endpoint bytes
+  local endpoint authority bytes
   # The Debian archive redirects large ISO transfers to its primary Sweden
   # service. A 3xx response body is not an image; verify HTTPS and final origin.
   endpoint=$(curl --disable --fail --silent --show-error --proto '=https' --proto-redir '=https' \
     --tlsv1.2 --location --max-redirs 3 --connect-timeout 12 --max-time "$2" \
     --max-filesize "$3" --output "$1" --write-out '%{http_code} %{url_effective}' "$origin/$1")
-  case "$endpoint" in
-    "200 https://cdimage.debian.org/"*|"200 https://"*.ftp.acc.umu.se/*) ;;
-    *) echo "Unexpected Debian archive redirect: $endpoint" >&2; return 1 ;;
+  [[ $endpoint == '200 https://'* ]] || { echo "Unsuccessful Debian archive transfer: $endpoint" >&2; return 1; }
+  authority=${endpoint#200 https://}
+  authority=${authority%%/*}
+  [[ $authority =~ ^[A-Za-z0-9.-]+$ ]] || return 1
+  case "$authority" in
+    cdimage.debian.org|ftp.acc.umu.se|*.ftp.acc.umu.se) ;;
+    *) echo "Unexpected Debian archive redirect host: $authority" >&2; return 1 ;;
   esac
   bytes=$(stat -c '%s' "$1")
   printf 'Downloaded %s: %s bytes from %s\n' "$1" "$bytes" "${endpoint#200 }"
