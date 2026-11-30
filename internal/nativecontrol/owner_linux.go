@@ -48,17 +48,17 @@ type ownerStep struct {
 	current  nativeidentity.OperationRecord
 }
 type executionOwner struct {
-	retirementSteps  map[string]*ownerExecution
-	api              *nativeapi.Client
-	policy           nativeapi.Policy
-	claims           *ClaimClient
-	createCheckpoint *nativeCreateCheckpoint
-	quota            *nativequota.Reader
-	pools            *nativequota.PoolReader
-	mu               sync.Mutex
-	permits          map[string]*ownerExecution
-	names            map[string]bool
-	steps            map[string]*ownerExecution
+	retirementSteps map[string]*ownerExecution
+	api             *nativeapi.Client
+	policy          nativeapi.Policy
+	claims          *ClaimClient
+	createDispatch  *nativeCreateDispatch
+	quota           *nativequota.Reader
+	pools           *nativequota.PoolReader
+	mu              sync.Mutex
+	permits         map[string]*ownerExecution
+	names           map[string]bool
+	steps           map[string]*ownerExecution
 }
 type executionRequest struct {
 	Envelope admission.NativeExecutionEnvelope `json:"envelope"`
@@ -72,12 +72,9 @@ func NewExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *
 	return newExecutionServer(api, policy, claims, quota, pools, serverTLS, claimTLS, controllerLeaf, nil)
 }
 
-// newExecutionServer keeps checkpoint selection private and does not change
+// newExecutionServer keeps guarded CREATE selection private and does not change
 // production registration, native boundary checks, or existing routes.
-func newExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string, checkpoint *nativeCreateCheckpoint) (*http.Server, error) {
-	if checkpoint != nil && (checkpoint.domain != policy.DomainID() || checkpoint.policy != policy.Digest() || checkpoint.owner != fingerprint(serverTLS)) {
-		return nil, ErrControl
-	}
+func newExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string, guarded *nativeCreateDispatch) (*http.Server, error) {
 	if !policy.Protected() || api == nil || claims == nil || quota == nil || pools == nil || api.PolicyDigest() != policy.Digest() || claims.config.DomainID != policy.DomainID() || claims.config.PolicyDigest != policy.Digest() || fingerprint(claimTLS) != claims.config.OwnerClientLeaf {
 		return nil, ErrControl
 	}
@@ -87,6 +84,15 @@ func newExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *
 	if api.CheckBoundary(context.Background()) != nil {
 		return nil, ErrControl
 	}
+	if guarded != nil {
+		checkpoint := guarded.checkpoint
+		id, err := api.Identity(context.Background())
+		if err != nil || guarded.journal == nil || checkpoint == nil || checkpoint.root == nil ||
+			checkpoint.policy != policy.Digest() || checkpoint.owner != fingerprint(serverTLS) ||
+			guarded.scope == "" || guarded.scope != guardedCreateScope(checkpoint, id) {
+			return nil, ErrControl
+		}
+	}
 	server, e := NewOwnerServer(api, serverTLS, claimTLS, controllerLeaf)
 	if e != nil {
 		return nil, e
@@ -94,12 +100,16 @@ func newExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *
 	if api.ClaimOwner() != nil {
 		return nil, ErrControl
 	}
-	owner := &executionOwner{api: api, createCheckpoint: checkpoint, policy: policy, claims: claims, quota: quota, pools: pools, permits: map[string]*ownerExecution{}, names: map[string]bool{}, steps: map[string]*ownerExecution{}}
+	owner := &executionOwner{api: api, createDispatch: guarded, policy: policy, claims: claims, quota: quota, pools: pools, permits: map[string]*ownerExecution{}, names: map[string]bool{}, steps: map[string]*ownerExecution{}}
 	discovery := server.Handler
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if !peer(r.TLS, controllerLeaf) {
 			http.Error(w, "owner authentication required", 401)
+			return
+		}
+		if guarded != nil && !permitsGuardedCreateRoute(r) {
+			http.Error(w, "guarded lane accepts CREATE only", http.StatusMethodNotAllowed)
 			return
 		}
 		if r.URL.Path == cachePath {
@@ -129,6 +139,10 @@ func newExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *
 	})
 	return server, nil
 }
+func permitsGuardedCreateRoute(r *http.Request) bool {
+	return r.Method == http.MethodGet || (r.Method == http.MethodPost && r.URL.Path == ExecutionPath && r.URL.RawPath == "" && r.URL.RawQuery == "")
+}
+
 func (o *executionOwner) serve(w http.ResponseWriter, r *http.Request) {
 	if o.serveRetirementOperation(w, r) {
 		return
@@ -274,13 +288,14 @@ func (o *executionOwner) create(ctx context.Context, in executionRequest) (strin
 		return claim.ID, ErrControl
 	}
 	execution.create = step
-	op, e := o.api.CreateStopped(ctx, prepared)
-	if e != nil {
-		return claim.ID, ErrControl
+	create := func(ctx context.Context) (nativeapi.Operation, error) { return o.api.CreateStopped(ctx, prepared) }
+	var op nativeapi.Operation
+	if o.createDispatch != nil {
+		op, e = o.createDispatch.run(ctx, step, prepared.Digest(), create)
+	} else {
+		op, e = create(ctx)
 	}
-	if o.createCheckpoint != nil && o.createCheckpoint.capture(step, op) != nil {
-		// The native request may already be accepted. Keep the existing
-		// claim unknown and never return a usable acknowledgement or retry.
+	if e != nil {
 		return claim.ID, ErrControl
 	}
 	step.op = op
