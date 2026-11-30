@@ -69,8 +69,8 @@ func (s *CIHealthSource) ReadExactJobCompletion(ctx context.Context, garmRepo st
 	if err != nil || attempt.run.WorkflowID != key.WorkflowID || attempt.RepositoryID() != key.RepositoryID {
 		return none, ErrObservation
 	}
-	member, err := s.findExactAttemptJob(ctx, attempt, want.Job.JobID)
-	if err != nil || member.Status != "completed" || member.Conclusion == "skipped" || member.RunnerID != want.RunnerID || member.RunnerName != want.RunnerName ||
+	member, present, err := s.findExactAttemptJob(ctx, attempt, want.Job.JobID)
+	if err != nil || !present || member.Status != "completed" || member.Conclusion == "skipped" || member.RunnerID != want.RunnerID || member.RunnerName != want.RunnerName ||
 		member.StartedAt == nil || member.CompletedAt == nil {
 		return none, ErrObservation
 	}
@@ -110,7 +110,7 @@ func (s *CIHealthSource) ReadExactJobCompletion(ctx context.Context, garmRepo st
 // the single matching row. Changing totals, page gaps and duplicate identities
 // fail closed. This is a collection membership check, not an atomic snapshot
 // of all runner assignments or an assertion about work outside the attempt.
-func (s *CIHealthSource) findExactAttemptJob(ctx context.Context, attempt CIAttempt, jobID int64) (ciJobWire, error) {
+func (s *CIHealthSource) findExactAttemptJob(ctx context.Context, attempt CIAttempt, jobID int64) (ciJobWire, bool, error) {
 	var found ciJobWire
 	total := -1
 	seen := make(map[int64]bool)
@@ -126,16 +126,16 @@ func (s *CIHealthSource) findExactAttemptJob(ctx context.Context, attempt CIAtte
 			}
 		})
 		if err != nil || duplicate || ctx.Err() != nil || total >= 0 && batch.TotalCount != total {
-			return ciJobWire{}, ErrObservation
+			return ciJobWire{}, false, ErrObservation
 		}
 		total = batch.TotalCount
 		if batch.NextPage == 0 {
-			if found.ID != jobID || len(seen) != total {
-				return ciJobWire{}, ErrObservation
+			if len(seen) != total {
+				return ciJobWire{}, false, ErrObservation
 			}
-			return found, nil
+			return found, found.ID == jobID, nil
 		}
 		page = batch.NextPage
 	}
-	return ciJobWire{}, ErrObservation
+	return ciJobWire{}, false, ErrObservation
 }
