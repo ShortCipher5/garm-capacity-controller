@@ -204,3 +204,67 @@ with tempfile.TemporaryDirectory(prefix="gcc-offline-apt-reverse-") as folder:
     assert "Inst gcc-installed-consumer [1] (2" in qualified.stdout
     assert "Remv " not in qualified.stdout
 print("PASS: exact baseline export rejects corruption and offline APT rejects omitted installed reverse dependencies")
+
+# Use real APT and dpkg against a non-root temporary package database only.
+# On Debian 13 the old --no-download path reproduces the missing filename.
+with tempfile.TemporaryDirectory(prefix="gcc-apt-absolute-path-") as folder:
+    assert os.getuid() != 0
+    work = Path(folder)
+    if not hasattr(os, "geteuid") or os.geteuid() == 0:
+        raise AssertionError("APT package root regression must be unprivileged")
+    image, target = work / "build", work / "target"
+    marker_path = Path("usr/share/gcc-apt-test/witness")
+    state = target / "var/lib/dpkg/status"
+    for directory in (image / "DEBIAN", (image / marker_path).parent,
+                      state.parent / "updates", state.parent / "info",
+                      work / "lists/partial", work / "archives/partial",
+                      work / "empty-config", work / "empty-sources", work / "log", work / "methods"):
+        directory.mkdir(parents=True)
+    state.touch()
+    (image / "DEBIAN/control").write_text(
+        "Package: gcc-apt-absolute-fixture\nVersion: 1.0\nArchitecture: amd64\n"
+        "Maintainer: GCC Fixture <fixture@example.invalid>\nDescription: isolate local paths\n"
+    )
+    (image / marker_path).write_text("only local source\n")
+    archive = work / "verified-local.deb"
+    subprocess.run(("/usr/bin/dpkg-deb", "--build", str(image), str(archive)),
+                   capture_output=True, check=True, timeout=10)
+    for method in ("file", "copy", "store"):
+        source = Path("/usr/lib/apt/methods") / method
+        assert source.is_file() and os.access(source, os.X_OK)
+        (work / "methods" / method).symlink_to(source)
+    config = work / "apt.conf"
+    config.write_text(f'''Dir::Etc::parts "{work / 'empty-config'}";
+Dir::Etc::main "/dev/null";
+Dir::Etc::sourcelist "/dev/null";
+Dir::Etc::sourceparts "{work / 'empty-sources'}";
+Dir::State::lists "{work / 'lists'}";
+Dir::State::status "{state}";
+Dir::State::extended_states "{work / 'extended'}";
+Dir::Cache::archives "{work / 'archives'}";
+Dir::Cache::pkgcache "";
+Dir::Cache::srcpkgcache "";
+Dir::Log "{work / 'log'}";
+Dir::Bin::Methods "{work / 'methods'}";
+DPkg::Options {{ "--root={target}"; "--force-not-root"; "--log={work / 'log/dpkg.log'}"; }};
+DPkg::Use-Pty "false";
+''')
+
+    def run_local_apt(*mode):
+        return subprocess.run((
+            "/usr/bin/apt-get", "-qy", "--no-install-recommends", "--no-remove",
+            *mode, "install", str(archive),
+        ), env={"APT_CONFIG": str(config), "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            check=False, text=True, capture_output=True, timeout=20)
+
+    sim = run_local_apt("--simulate", "--no-download")
+    assert sim.returncode == 0 and not (target / marker_path).exists(), sim.stderr
+    apt_version = subprocess.check_output(("/usr/bin/apt-get", "--version"), text=True).splitlines()[0]
+    if apt_version.startswith("apt 3.0.3 "):
+        old = run_local_apt("--no-download")
+        assert old.returncode == 100 and "Pathname to install is not absolute" in old.stderr, old.stderr
+        assert not (target / marker_path).exists()
+    new = run_local_apt()
+    assert new.returncode == 0 and "Need to get 0 B/" in new.stdout, new.stderr + new.stdout
+    assert (target / marker_path).read_text() == "only local source\n"
+print("PASS: real unprivileged APT/dpkg processes the absolute verified local archive without network bytes")

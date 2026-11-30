@@ -95,14 +95,22 @@ install-offline)
   set --
   for package in packages/*.deb; do set -- "$@" "$media/$package"; done
   test "$#" -ge 6
-  mkdir -m 0700 "$state/offline-lists"
+  mkdir -m 0700 "$state/offline-lists" "$state/offline-archives" "$state/local-apt-methods"
+  # Actual APT 3 must run its acquire stage to turn local archive names
+  # into absolute paths for dpkg. Offer only local transport methods, no
+  # package sources/cache, and the already hash-checked read-only ISO paths.
+  for method in file copy store; do
+    test -x "/usr/lib/apt/methods/$method"
+    ln -s "/usr/lib/apt/methods/$method" "$state/local-apt-methods/$method"
+  done
   offline_apt() {
     apt-get -q -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=/dev/null \
-      -o "Dir::State::lists=$state/offline-lists" -o Dpkg::Use-Pty=0 -o Dpkg::Progress-Fancy=0 \
-      --no-download --no-install-recommends --no-remove --yes "$@"
+      -o "Dir::State::lists=$state/offline-lists" -o "Dir::Cache::archives=$state/offline-archives" \
+      -o "Dir::Bin::Methods=$state/local-apt-methods" -o Dpkg::Use-Pty=0 -o Dpkg::Progress-Fancy=0 \
+      --no-install-recommends --no-remove --yes "$@"
   }
   phase=offline-solvability
-  offline_apt --simulate install "$@"
+  offline_apt --simulate --no-download install "$@"
   printf 'GCC_VM_NATIVE_PROGRESS exact-baseline-preflight-pass\n'
   phase=install-offline-packages
   printf 'GCC_VM_NATIVE_PROGRESS apt-enter\n'
