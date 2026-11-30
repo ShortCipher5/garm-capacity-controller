@@ -8,6 +8,8 @@ export LC_ALL=C
 [[ ${GITHUB_EVENT_NAME:-} == pull_request || ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]]
 [[ ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]+$ ]]
 [[ -z ${INCUS_DIR:-} && -z ${INCUS_CONF:-} && -z ${INCUS_REMOTE:-} ]]
+[[ $# == 1 && $1 == /* && -f $1 && -x $1 && ! -L $1 ]]
+typed_test=$1
 cd "$(dirname "$0")"
 printf 'Phase: verify ZFS for running Ubuntu kernel %s\n' "$(uname -r)"
 if ! timeout 12 sudo -n modprobe zfs; then
@@ -98,3 +100,7 @@ get "/1.0/instances/$guest" instance-after.json
 sudo -n zfs get -Hp -o name,property,value guid,type,quota,refquota "$pool/containers/$guest" >"$work/zfs-after.tsv"
 get /1.0 root-after.json
 python3 ./probe-native-owner-702.py "$work" "$pool" "$guest" "$fingerprint"
+timeout 45 sudo -n env GCC_OWNER702_TEST=true GCC_OWNER702_SOCKET="$native/unix.socket" \
+  GCC_OWNER702_PID="$pid" GCC_OWNER702_POOL="$pool" GCC_OWNER702_GUEST="$guest" GCC_OWNER702_IMAGE="$fingerprint" \
+  "$typed_test" -test.v -test.run '^TestHostedPrivateOwnerReadContract702$' | tee "$work/typed.log"
+grep -Eq '^--- PASS: TestHostedPrivateOwnerReadContract702 \(' "$work/typed.log"

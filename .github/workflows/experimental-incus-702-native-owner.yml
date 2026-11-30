@@ -7,6 +7,9 @@ on:
       - deploy/runtime/hosted-incus/exact-noble-native-owner.sh
       - deploy/runtime/hosted-incus/install-noble-incus-702.sh
       - deploy/runtime/hosted-incus/probe-native-owner-702.py
+      - internal/nativeapi/**
+      - go.mod
+      - go.sum
 permissions:
   contents: read
 concurrency:
@@ -21,8 +24,14 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build the production reader test harness
+        run: CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/gcc-owner-native.test" ./internal/nativeapi
       - name: Probe stopped instance and quota readback on a private native socket
-        run: bash deploy/runtime/hosted-incus/exact-noble-native-owner.sh
+        run: bash deploy/runtime/hosted-incus/exact-noble-native-owner.sh "$RUNNER_TEMP/gcc-owner-native.test"
       - name: Mark the evidence boundary
         if: always()
         run: |
