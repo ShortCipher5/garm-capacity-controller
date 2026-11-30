@@ -14,6 +14,7 @@ test ! -e /var/lib/incus/unix.socket.user
 test ! -e /run/incus/unix.socket.user
 input=/var/lib/gcc-vm-native/fixture-image/usr/bin/busybox
 test -x "$input"
+runtime=/usr/local/sbin/gcc-vm-running-quota
 d=$(mktemp -d /var/lib/gcc-stopped-quota.XXXXXXXX)
 suffix=${d##*.}
 suffix=$(printf %s "$suffix" | tr '[:upper:]' '[:lower:]')
@@ -23,14 +24,27 @@ export INCUS_DIR="$d/incus" INCUS_CONF="$d/client"
 pool_created=false
 incus_pool=false
 guest_created=false
+image_created=false
+running_checked=false
+phase=prepare-private-quota
 pid=
 inc() { timeout 30 incus "$@" </dev/null; }
 cleanup() {
     result=$?
     trap - EXIT
     set +e
-    if test "$guest_created" = true; then inc delete "$name" || result=1; fi
+    if test "$guest_created" = true; then
+        if test -x "$runtime"; then inc delete --force "$name" || result=1
+        else inc delete "$name" || result=1; fi
+    fi
+    if test -x "$runtime" && test "$image_created" = true; then inc image delete "$name" || result=1; fi
     if test "$incus_pool" = true; then inc storage delete "$pool" || result=1; fi
+    if test -x "$runtime" && test "$running_checked" = true; then
+        for endpoint in instances storage-pools images; do
+            inc query "/1.0/$endpoint" >"$d/removed-$endpoint.json" || result=1
+            python3 -c 'import json, sys; assert json.load(open(sys.argv[1])) == []' "$d/removed-$endpoint.json" || result=1
+        done
+    fi
     if test -n "$pid"; then
         kill "$pid" || result=1
         for i in 1 2 3 4 5; do
@@ -48,10 +62,15 @@ cleanup() {
     fi
     if test "$result" -ne 0; then
         if test -f "$d/daemon.log"; then tail -n 40 "$d/daemon.log" >&2; fi
-        echo "GCC_VM_NATIVE_STAGE_FAILED rc=$result"
+        echo "GCC_VM_NATIVE_STAGE_FAILED stage=$phase rc=$result"
         exit "$result"
     fi
-    echo GCC_VM_STOPPED_DUMMY_QUOTA_OK
+    if test -x "$runtime"; then
+        test "$running_checked" = true || exit 1
+        echo GCC_VM_RUNNING_DUMMY_QUOTA_OK
+    else
+        echo GCC_VM_STOPPED_DUMMY_QUOTA_OK
+    fi
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -83,10 +102,17 @@ inc storage create "$pool" zfs source="$pool"
 incus_pool=true
 cp "$input" "$d/rootfs/bin/busybox"
 ln -s busybox "$d/rootfs/bin/sh"
+if test -x "$runtime"; then
+    mkdir "$d/rootfs/sbin" "$d/rootfs/etc" "$d/rootfs/proc" "$d/rootfs/sys" "$d/rootfs/tmp"
+    printf '#!/bin/sh\nexec /bin/busybox sleep 3600\n' > "$d/rootfs/sbin/init"
+    chmod 0755 "$d/rootfs/sbin/init"
+    chmod 1777 "$d/rootfs/tmp"
+fi
 printf 'architecture: x86_64\ncreation_date: 1763164800\nproperties:\n  description: signed Debian BusyBox stopped fixture\n' >"$d/metadata.yaml"
 tar -C "$d" -cf "$d/metadata.tar" metadata.yaml
 tar -C "$d/rootfs" -cf "$d/rootfs.tar" .
 inc image import "$d/metadata.tar" "$d/rootfs.tar" --alias "$name"
+image_created=true
 fingerprint=$(inc image info "$name" | sed -n 's/^Fingerprint: //p')
 case "$fingerprint" in '') exit 1 ;; esac
 inc init "$name" "$name" --storage "$pool" --no-profiles -d root,size=256MiB \
@@ -125,3 +151,10 @@ print("Configured devices: bounded root disk only; no ZFS device/management sock
 PY
 inc file pull "$name/bin/busybox" "$d/readback-busybox"
 cmp "$input" "$d/readback-busybox"
+
+if test -x "$runtime"; then
+    phase=running-dummy-quota
+    "$runtime" "$name" "$pool" "$d"
+    running_checked=true
+    phase=verify-running-quota-cleanup
+fi
