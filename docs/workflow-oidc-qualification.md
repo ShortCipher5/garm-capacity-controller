@@ -5,6 +5,18 @@ not deployment instructions or permission to enable it. The offline contract
 test does not activate an ingress, create an enrollment, request a live ID
 token, or authorize measurement, sizing, scaling or report publication.
 
+## One-command offline rehearsal
+
+On Linux, run `go test -race ./internal/demandrepair -run '^TestCIWorkflowEvidenceOfflineRehearsal$'`.
+This binds only ephemeral loopback fixture listeners. It submits a locally
+signed reusable-workflow assertion through the actual private mTLS runtime
+to an owner-private temporary SQLite store, checks that an exact retry
+does not add records, and reads both file hashes using an independently
+collected exact-attempt seal. Revocation invalidates both the outstanding
+view and submission before further upstream reads; the private audit row
+survives shutdown and reopening. It never mints a GitHub token, changes
+permissions or mounts a production route.
+
 ## Offline checks
 
 Run `go test ./internal/demandrepair -run TestCIWorkflowOIDCAcceptanceGitHubShapeAndRerun`.
