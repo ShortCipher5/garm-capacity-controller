@@ -60,6 +60,9 @@ awk -F: '($1=="root" || $1=="gcc-fixture") {
 mkdir -p /target/usr/local/sbin /target/etc/systemd/system/multi-user.target.wants
 cp /gcc-vm-firstboot.sh /target/usr/local/sbin/gcc-vm-firstboot
 chmod 0755 /target/usr/local/sbin/gcc-vm-firstboot
+cp /gcc-vm-serial-relay.sh /target/usr/local/sbin/gcc-vm-serial-relay
+chmod 0755 /target/usr/local/sbin/gcc-vm-serial-relay
+ln -s /dev/null /target/etc/systemd/system/serial-getty@ttyS0.service
 cp /gcc-vm-firstboot.service /target/etc/systemd/system/gcc-vm-firstboot.service
 ln -s ../gcc-vm-firstboot.service /target/etc/systemd/system/multi-user.target.wants/gcc-vm-firstboot.service
 if test -f /gcc-vm-native-packages.sh; then
@@ -71,6 +74,13 @@ printf '\nGCC_OFFLINE_ROOT_INSTALL_COMPLETE\n' > /dev/ttyS0
 
 FIRSTBOOT = r"""#!/bin/sh
 set -eu
+test ! -t 0
+test ! -t 1
+test ! -t 2
+test "$(readlink /etc/systemd/system/serial-getty@ttyS0.service)" = /dev/null
+if ( : </dev/tty ) 2>/dev/null; then exit 1; fi
+export TERM=dumb
+printf 'GCC_VM_NATIVE_PROGRESS noninteractive-guest-ready\n'
 if test -e /var/lib/gcc-vm-native/closure-installed; then
     exec /usr/local/sbin/gcc-vm-native-packages check-kernel
 fi
@@ -99,16 +109,24 @@ if test -x /usr/local/sbin/gcc-vm-native-packages; then
 fi
 """
 
+# Only the output relay opens the VM serial endpoint; the actual guest
+# commands have no controlling terminal, no input, and pipes for output.
+SERIAL_RELAY = r"""#!/bin/bash
+set -euo pipefail
+exec 3>/dev/ttyS0
+/usr/bin/setsid --wait /usr/local/sbin/gcc-vm-firstboot </dev/null 2>&1 3>&- | /bin/cat >&3
+"""
+
 UNIT = """[Unit]
 Description=Disposable VM first boot evidence
 After=local-fs.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/gcc-vm-firstboot
-StandardOutput=tty
-StandardError=tty
-TTYPath=/dev/ttyS0
+ExecStart=/usr/local/sbin/gcc-vm-serial-relay
+StandardInput=null
+StandardOutput=null
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
@@ -169,6 +187,7 @@ def run_guest(args, marker, seconds, *, installer=False, require_poweroff=True):
                           env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}) as proc:
         tail = bytearray()
         matched = False
+        printed_native_progress = set()
         started = time.monotonic()
         deadline = started + seconds
         highest, emitted = -1, 0
@@ -196,6 +215,14 @@ def run_guest(args, marker, seconds, *, installer=False, require_poweroff=True):
                         highest, emitted = update_installer_progress(
                             tail, highest, emitted, int(time.monotonic() - started)
                         )
+                    if not installer:
+                        for line in tail.splitlines(keepends=True):
+                            if line.endswith(b"\n") and re.fullmatch(
+                                rb"GCC_VM_NATIVE_PROGRESS (?:noninteractive-guest-ready|apt-enter|apt-exit|dkms-exit|zfs-module-verified)",
+                                line.strip(),
+                            ) and line.strip() not in printed_native_progress:
+                                print(line.strip().decode("ascii"), flush=True)
+                                printed_native_progress.add(line.strip())
                     if len(tail) > 32768:
                         del tail[:-16384]
                     if b"GCC_VM_NATIVE_STAGE_FAILED" in tail:
@@ -227,7 +254,8 @@ def main():
         raise SystemExit("unexpected fixture ISO or identity")
     initial = [
         ("preseed.cfg", PRESEED), ("gcc-install-finish.sh", LATE),
-        ("gcc-vm-firstboot.sh", FIRSTBOOT), ("gcc-vm-firstboot.service", UNIT),
+        ("gcc-vm-firstboot.sh", FIRSTBOOT), ("gcc-vm-serial-relay.sh", SERIAL_RELAY),
+        ("gcc-vm-firstboot.service", UNIT),
     ]
     if native:
         package_script = Path(__file__).with_name("install-debian-vm-native-packages.sh")
@@ -256,8 +284,8 @@ def main():
                 "-append", "auto=true priority=critical console=ttyS0,115200n8 preseed/file=/preseed.cfg"],
         re.compile(rb"GCC_OFFLINE_ROOT_INSTALL_COMPLETE"), INSTALL_SECONDS, installer=True,
     )
-    print("Stage: boot persistent root with install media detached", flush=True)
     if not native:
+        print("Stage: boot persistent root with install media detached", flush=True)
         run_guest(base + ["-boot", "c"],
                   re.compile(rb"GCC_PERSISTENT_SIGNED_ROOT_BOOTED [a-zA-Z0-9.+_-]+"), 140,
                   require_poweroff=False)

@@ -69,14 +69,18 @@ install-offline)
   set --
   for package in packages/*.deb; do set -- "$@" "$media/$package"; done
   test "$#" -ge 6
-  apt-get -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- \
+  printf 'GCC_VM_NATIVE_PROGRESS apt-enter\n'
+  apt-get -q -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- \
+    -o Dpkg::Use-Pty=0 -o Dpkg::Progress-Fancy=0 \
     --no-download --no-install-recommends --no-remove --yes install "$@"
+  printf 'GCC_VM_NATIVE_PROGRESS apt-exit\n'
   assert_packages
   test -s "/boot/vmlinuz-$abi"
   test -d "/lib/modules/$abi/build"
   phase=build-dkms
   echo "Stage inside VM: match DKMS build to exact guest kernel ABI"
   dkms autoinstall -k "$abi"
+  printf 'GCC_VM_NATIVE_PROGRESS dkms-exit\n'
   set -- $(modinfo -k "$abi" -F vermagic zfs)
   test "$1" = "$abi"
   grep -Fq "$abi" /boot/grub/grub.cfg
@@ -110,6 +114,7 @@ check-kernel)
   test ! -e /run/incus/unix.socket
   test ! -e /var/lib/incus/unix.socket.user
   test ! -e /run/incus/unix.socket.user
+  printf 'GCC_VM_NATIVE_PROGRESS zfs-module-verified\n'
   echo GCC_VM_NATIVE_KERNEL_DEVICE_OK
   ;;
 *) exit 2 ;;
