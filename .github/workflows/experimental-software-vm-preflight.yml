@@ -1,0 +1,26 @@
+name: experimental-software-vm-preflight
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/experimental-software-vm-preflight.yml
+      - deploy/runtime/hosted-incus/software-vm-preflight.sh
+      - deploy/runtime/hosted-incus/check-software-vm-boot.py
+permissions:
+  contents: read
+concurrency:
+  group: experimental-software-vm-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  guests-only:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify the official installer image and boot an unnetworked software VM
+        run: bash deploy/runtime/hosted-incus/software-vm-preflight.sh
+      - if: always()
+        run: echo 'Software VM infrastructure preflight only. No storage, private daemon, guest job or production access.' >> "$GITHUB_STEP_SUMMARY"
