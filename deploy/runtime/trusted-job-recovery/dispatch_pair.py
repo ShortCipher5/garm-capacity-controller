@@ -32,6 +32,9 @@ def preflight(repo, sha, template, get):
     require(info.get("full_name") == repo and info.get("private") is True
             and not info.get("archived") and not info.get("fork"),
             "expected an active private non-fork disposable repository")
+    workflow = get(f"/repos/{repo}/actions/workflows/{WORKFLOW}")
+    require(workflow.get("state") == "active" and workflow.get("path") == ".github/workflows/" + WORKFLOW,
+            "expected enabled fixture workflow on default branch")
     tag = get(f"/repos/{repo}/git/ref/tags/{TAG}")
     obj = tag.get("object") or {}
     require(tag.get("ref") == "refs/tags/" + TAG and obj.get("type") == "commit"
