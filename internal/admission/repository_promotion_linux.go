@@ -39,12 +39,25 @@ type RepositoryPoolPromotion struct {
 	Revision       string `json:"promotion_revision"`
 	PolicyRevision int64  `json:"budget_policy_revision"`
 	MaxRunners     int64  `json:"max_runners"`
+	Recovered      bool   `json:"recovered_membership,omitempty"`
 }
 
 // RepositoryMembership independently recomputes the review on confirmation.
 // Review does not mutate. Commit requires the matching opaque review revision;
 // a lost success cannot be replayed to create a second policy change.
 func (s *SQLiteStore) RepositoryMembership(ctx context.Context, t RepositoryPoolTarget, fence RepositoryPoolFence, expected string, commit bool) (RepositoryPoolPromotion, error) {
+	return s.repositoryMembership(ctx, t, fence, expected, commit, !commit)
+}
+
+// ConfirmRepositoryMembership resumes the gap between the ledger commit and
+// the separate management-journal write. An exact retry returns the original
+// promotion receipt without adding a member, changing policy or issuing a
+// grant. A fresh fenced re-observation is required even when a receipt exists.
+func (s *SQLiteStore) ConfirmRepositoryMembership(ctx context.Context, t RepositoryPoolTarget, fence RepositoryPoolFence, expected string) (RepositoryPoolPromotion, error) {
+	return s.repositoryMembership(ctx, t, fence, expected, true, true)
+}
+
+func (s *SQLiteStore) repositoryMembership(ctx context.Context, t RepositoryPoolTarget, fence RepositoryPoolFence, expected string, commit, resume bool) (RepositoryPoolPromotion, error) {
 	var out RepositoryPoolPromotion
 	if fence == nil || !routeUUID(t.Repository) || !routeUUID(t.Pool) || !routeUUID(t.Group) || !routeUUID(t.Stage) || !bindingFingerprint(t.Management) || !bindingFingerprint(t.Journal) || !bindingFingerprint(t.Recipe) || !bindingFingerprint(t.WorkflowLabelsDigest) || t.Provider == "" || t.GitHubID <= 0 || t.StagedRevision < 0 || t.MaxRunners <= 0 || t.MaxRunners > 1000000 || (commit && !bindingFingerprint(expected)) || (!commit && expected != "") {
 		return out, ErrRepositoryFence
@@ -111,9 +124,20 @@ func (s *SQLiteStore) RepositoryMembership(ctx context.Context, t RepositoryPool
 					return ErrGroupMembership
 				}
 			}
+			// Never raise an existing group cap or a physical pool ceiling on enrollment.
+			limit := min(t.MaxRunners, group.Limit.Runners, pool.Budget.Runners)
+			if limit < 1 || !fits(Resources{}, prof.Resources, group.Limit) || !fits(Resources{}, prof.Resources, pool.Budget) || !fits(Resources{}, prof.Resources, cfg.Global) {
+				return ErrGroupMembership
+			}
+			member := BrokerRepositoryPolicy{ID: t.Repository, Weight: 1, MaxRunners: limit, Pools: []BrokerPoolPolicy{{ID: t.Pool, MaxRunners: limit}}}
+			alreadyCommitted := false
 			for _, r := range p.Repositories {
 				if r.ID == t.Repository {
-					return ErrGroupMembership
+					if !resume || r.Weight != member.Weight || r.MaxRunners != limit || !slices.Equal(r.Pools, member.Pools) || !slices.Contains(group.Repositories, t.Repository) || p.Revision <= t.StagedRevision {
+						return ErrGroupMembership
+					}
+					alreadyCommitted = true
+					continue
 				}
 				for _, v := range r.Pools {
 					if v.ID == t.Pool {
@@ -121,13 +145,10 @@ func (s *SQLiteStore) RepositoryMembership(ctx context.Context, t RepositoryPool
 					}
 				}
 			}
-			// Never raise an existing group cap or a physical pool ceiling on enrollment.
-			limit := min(t.MaxRunners, group.Limit.Runners, pool.Budget.Runners)
-			if limit < 1 || !fits(Resources{}, prof.Resources, group.Limit) || !fits(Resources{}, prof.Resources, pool.Budget) || !fits(Resources{}, prof.Resources, cfg.Global) {
-				return ErrGroupMembership
+			if !alreadyCommitted {
+				p.Groups[ix].Repositories = append(p.Groups[ix].Repositories, t.Repository)
+				p.Repositories = append(p.Repositories, member)
 			}
-			p.Groups[ix].Repositories = append(p.Groups[ix].Repositories, t.Repository)
-			p.Repositories = append(p.Repositories, BrokerRepositoryPolicy{ID: t.Repository, Weight: 1, MaxRunners: limit, Pools: []BrokerPoolPolicy{{ID: t.Pool, MaxRunners: limit}}})
 			if e = ValidateBrokerPolicy(p); e != nil {
 				return e
 			}
@@ -157,31 +178,53 @@ func (s *SQLiteStore) RepositoryMembership(ctx context.Context, t RepositoryPool
 			// review, but any new fence epoch, profile, policy or ledger invalidates it.
 			expires := q.Expires
 			q.Expires = time.Time{}
+			// The original review hashed the proposed document at its parent
+			// revision. Do not decrement the actual saved policy or accept
+			// intervening edits, even a change reverted to the same document.
+			reviewPolicy := p
+			if alreadyCommitted {
+				reviewPolicy.Revision--
+			}
 			_, rev, e := grantHash(struct {
 				Handoff RepositoryPoolHandoff
 				Policy  BrokerPolicy
 				Config  string
-			}{q, p, PolicyRevision(cfg)})
+			}{q, reviewPolicy, PolicyRevision(cfg)})
 			if e != nil {
 				return e
 			}
-			if commit {
-				if expected != rev {
+			if commit || alreadyCommitted {
+				if commit && expected != rev {
 					return ErrBrokerConflict
 				}
-				if e = s.replaceBrokerPolicyTx(tx, p); e != nil {
-					return e
+				key, err := json.Marshal(struct{ Pool, Stage, Review string }{t.Pool, t.Stage, rev})
+				if err != nil {
+					return err
 				}
-				key, _ := json.Marshal(struct{ Pool, Stage, Review string }{t.Pool, t.Stage, rev})
-				if e = sqliteAudit(tx, "repository_pool_membership_promoted", string(key), now); e != nil {
-					return e
+				if alreadyCommitted {
+					// Presence in policy alone is not an authenticated promotion.
+					// The exact receipt was committed atomically with that policy.
+					var found bool
+					if e := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM audit WHERE kind='repository_pool_membership_promoted' AND request_key=?)", string(key)).Scan(&found); e != nil {
+						return e
+					}
+					if !found {
+						return ErrBrokerConflict
+					}
+				} else {
+					if e = s.replaceBrokerPolicyTx(tx, p); e != nil {
+						return e
+					}
+					if e = sqliteAudit(tx, "repository_pool_membership_promoted", string(key), now); e != nil {
+						return e
+					}
 				}
 			}
 			if !s.now().Before(expires) || ctx.Err() != nil {
 				return ErrRepositoryFence
 			}
-			out = RepositoryPoolPromotion{rev, p.Revision, limit}
-			if commit {
+			out = RepositoryPoolPromotion{rev, p.Revision, limit, alreadyCommitted}
+			if commit && !alreadyCommitted {
 				out.PolicyRevision++
 			}
 			return nil

@@ -231,7 +231,12 @@ func (h *Handler) serveStockRepositoryEnrollment(w http.ResponseWriter, r *http.
 			return
 		}
 		if err == nil && target.GitHubID == id {
-			plan, err = h.store.RepositoryMembership(ctx, target, confirmedRepositoryFence{h.repositoryFence, b}, in.Promotion, in.Action == "promote")
+			fence := confirmedRepositoryFence{h.repositoryFence, b}
+			if in.Action == "promote" {
+				plan, err = h.store.ConfirmRepositoryMembership(ctx, target, fence, in.Promotion)
+			} else {
+				plan, err = h.store.RepositoryMembership(ctx, target, fence, "", false)
+			}
 			if err == nil && in.Action == "promote" {
 				// The membership is committed; the pool still needs an upstream
 				// enable that no qualified adapter can dispatch on this release.
@@ -240,7 +245,7 @@ func (h *Handler) serveStockRepositoryEnrollment(w http.ResponseWriter, r *http.
 				intent, e := s.RecordStockRepositoryPoolEnable(ctx, garmmanagement.StockRepositoryPoolProof{RepositoryID: target.Repository, PoolID: target.Pool, GroupID: target.Group, StageRequestID: target.Stage, Existing: target.ExistingPool}, plan.Revision, plan.PolicyRevision)
 				if e != nil {
 					h.audit("promoted repository pool enable intent not journaled")
-					fail(503, "pool membership committed, but the enable intent could not be journaled; reconcile the journal before activation")
+					fail(503, "pool membership committed, but the enable intent was not confirmed; review the saved membership receipt and retry without changing the pool")
 					return
 				}
 				enableIntent = map[string]any{"request_id": intent.RequestID, "state": intent.State}
@@ -251,6 +256,9 @@ func (h *Handler) serveStockRepositoryEnrollment(w http.ResponseWriter, r *http.
 			return
 		}
 		result := map[string]any{"github_id": in.ID, "pool_id": target.Pool, "repository_id": target.Repository, "group_id": target.Group, "promotion_revision": plan.Revision, "budget_policy_revision": plan.PolicyRevision, "max_runners": plan.MaxRunners, "budget_attached": in.Action == "promote", "active": false}
+		if plan.Recovered {
+			result["recovered_membership"] = true
+		}
 		if enableIntent != nil {
 			result["enable_intent"] = enableIntent
 		}

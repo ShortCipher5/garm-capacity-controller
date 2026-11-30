@@ -38,8 +38,8 @@ test("operator discovers and reviews a new installation repository without regis
   expect(writes).toEqual([]);
 });
 
-for (const existing of [false, true]) {
-test(`operator reviews, ${existing ? "selects an existing" : "creates a"} disabled stock pool, and stages its budget without enabling placement`,async({page})=>{
+for (const [existing, interrupted] of [[false,false], [true,false], [false,true]]) {
+test(`${interrupted ? "After a committed membership and interrupted journal write: " : ""}operator reviews, ${existing ? "selects an existing" : "creates a"} disabled stock pool, and stages its budget without enabling placement`,async({page})=>{
   // The Go route's token, stock wire, and SQLite policy are covered separately.
   // Intercept only the deterministic write acknowledgement to exercise the UI.
   const actions=[];
@@ -66,11 +66,11 @@ test(`operator reviews, ${existing ? "selects an existing" : "creates a"} disabl
       return;
     }
     expect(v.revision).toBe(rev);
-    if(v.action==="inspect_stage"){await route.fulfill({json:{github_id,repository_id:repo,pool_id:pool,group_id:group,active:false,policy_member:false,promotion_adapter_available:!existing,staged_policy_revision:6,budget_policy_revision:8}});return;}
+    if(v.action==="inspect_stage"){await route.fulfill({json:{github_id,repository_id:repo,pool_id:pool,group_id:group,active:false,policy_member:interrupted,promotion_adapter_available:!existing,staged_policy_revision:6,budget_policy_revision:8}});return;}
     if(v.action==="review_promotion"||v.action==="promote"){
       expect(existing).toBe(false);
       if(v.action==="promote")expect(v.promotion_revision).toBe("f".repeat(64));
-      await route.fulfill({json:{github_id,repository_id:repo,pool_id:pool,group_id:group,active:false,promotion_revision:"f".repeat(64),budget_attached:v.action==="promote",max_runners:2,budget_policy_revision:v.action==="promote"?9:8}});return;
+      await route.fulfill({json:{github_id,repository_id:repo,pool_id:pool,group_id:group,active:false,recovered_membership:interrupted,promotion_revision:"f".repeat(64),budget_attached:v.action==="promote",max_runners:2,budget_policy_revision:v.action==="promote"?9:8}});return;
     }
     if(v.action==="attach")expect(v.budget_policy_revision).toBe(6);
     const stage=v.action==="stage"||v.action==="attach";
@@ -106,9 +106,9 @@ test(`operator reviews, ${existing ? "selects an existing" : "creates a"} disabl
     await expect(panel).toContainText("No qualified promotion adapter is installed.");
     await expect(panel.getByRole("button",{name:"Review previously staged membership for promotion"})).toHaveCount(0);
   }else{
-    await confirm("Review previously staged membership for promotion");
+    await confirm(interrupted?"Review saved membership receipt":"Review previously staged membership for promotion");
     await expect(panel).toContainText("Maximum 2 runners, weight 1");
-    await confirm("Confirm group membership");
+    await confirm(interrupted?"Resume pending enable journal without changing membership":"Confirm group membership");
     await expect(panel).toContainText("Group membership recorded.");
   }
   expect(actions).toEqual(["review",existing?"recover":"register","stage","attach","inspect_stage",...(existing?[]:["review_promotion","promote"])]);
