@@ -39,6 +39,69 @@ Primary references:
 
 ## Disposable live acceptance (separate approval required)
 
+### Runnable claim and exact-attempt probe
+
+Copy the inert [caller](examples/workflow-oidc/qualify-caller.yml.example) and
+[library](examples/workflow-oidc/qualify-reusable.yml.example) examples only
+into independently approved, operator-owned disposable repositories as
+`.github/workflows/qualify-caller.yml` and
+`.github/workflows/qualify-reusable.yml`, respectively. The probe refuses a
+caller repository whose name does not start with `garm-oidc-qual-`, jobs
+outside GitHub-hosted GitHub.com, and triggers other than manual dispatch.
+Use no production secrets, runners, protections, or trust policy. Review the
+entire example before copying it and do not inherit secrets. Change
+`REPLACE_OWNER` in both calls; if the library is private, arrange only the
+disposable caller's repository access to that reusable workflow.
+
+In the caller repository, configure these **non-secret** variables before any
+run. The examples read the caller's configuration variables, including in the
+called workflow. Do not set them in the real controller repository.
+
+| Variable | Value |
+|---|---|
+| `GARM_OIDC_QUALIFY_REPOSITORY` | Exact disposable caller `OWNER/REPO` |
+| `GARM_OIDC_QUALIFY_REPO_ID`, `GARM_OIDC_QUALIFY_OWNER_ID` | Independently verified positive numeric IDs |
+| `GARM_OIDC_QUALIFY_AUDIENCE` | A unique `https://garm-oidc-qualification.invalid/<nonce>` that is not trusted by any service |
+| `GARM_OIDC_QUALIFY_SUBJECT` | Exact expected subject given the caller repository's policy and dispatch branch; see GitHub's immutable subject documentation |
+| `GARM_OIDC_QUALIFY_SOURCE_COMMIT` | Full SHA of the reviewed controller source containing the probe, available to an anonymous checkout |
+| `GARM_OIDC_QUALIFY_REUSABLE_A`, `GARM_OIDC_QUALIFY_REUSABLE_B` | Two reviewed full SHAs of the library, prepared before dispatch; initially its `qualification` branch points to A |
+| `GARM_OIDC_QUALIFY_DISPOSABLE` | `operator-confirmed-v1` only in the approved disposable caller |
+
+The example executes only `TestCIWorkflowOIDCDisposableHosted` at the pinned
+controller commit. This test is skipped by default. It compares signed claims
+to `job.check_run_id`, the runner's caller/current-job refs and SHAs, and the
+stable exact-attempt Actions REST observation, requiring A on attempts 1 and
+2 and B on attempt 3 for the reusable jobs. The probe emits only pass or a fixed failure reason; it never
+prints the JWT, token request URL, raw signed claims or credentials. GitHub
+Actions step headers may show the **nonsecret disposable comparison values**
+(repo/owner IDs, audience/expected subject, check-run ID, refs and SHAs) in
+workflow logs. Use throwaway values, and never set any of these from a real
+runner endpoint or secret. The default GitHub caller contexts avoid
+duplicating the caller workflow ref/SHA in those explicit step headers.
+The probe uses no controller runtime endpoint, database or upload. Its
+job-scoped Actions-read token is
+distinct from the GitHub token-request bearer. Selecting reruns is a separate
+operator action in the disposable GitHub UI, not a permission granted to the
+probe. If a failure indicates an unsupported direct-job self locator or a
+missing/ambiguous REST ref, record it as not qualified. Do not weaken the
+verifier to get a passing fixture.
+
+The [official GitHub Runner connectivity reference](https://github.com/actions/runner/blob/main/docs/checks/actions.md)
+names `vstoken.actions.githubusercontent.com` as the token service; it does not
+publish the exact hosted issuance path. The probe accepts only HTTPS to that
+exact host and the canonical job `/_apis/distributedtask/hubs/Actions/plans/<uuid>/jobs/<uuid>/idtoken?api-version=2.0`
+shape, not service wildcards, other APIs or redirects. This shape has not
+been confirmed in the actual disposable GitHub job. If the runner supplies
+another endpoint, the probe stops before attaching the request bearer and
+reports a fixed unsupported-route error. Confirm the intended token service
+and resource independently before changing the guard. Do not print the
+runner-supplied URL, relax to a wildcard or send the bearer as a diagnostic.
+
+The probe qualifies claims and the exact REST identity join only; it does not
+read Contents, prove that a non-rerun sibling is absent from the completed
+attempt, or enable any route. Separately follow the complete checks below.
+
+
 The public examples and discovery document do not establish which claims the
 provider actually emits together for each job, their exact types, or which
 reusable references the REST API supplies on a selective rerun. Do this once
