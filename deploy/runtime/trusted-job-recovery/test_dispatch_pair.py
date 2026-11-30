@@ -14,6 +14,7 @@ class DisposablePair(unittest.TestCase):
         self.wrong_label = False
         self.finished = False
         self.retry = False
+        self.disabled_b = False
         self.template = b"fixture"
 
     def get(self, path):
@@ -22,6 +23,9 @@ class DisposablePair(unittest.TestCase):
         repo, sha = self.targets[n - 1]
         if path == "/repos/" + repo:
             return {"full_name": repo, "private": True, "fork": False, "archived": False}
+        if path.endswith("/actions/workflows/" + driver.WORKFLOW):
+            return {"path": ".github/workflows/" + driver.WORKFLOW,
+                    "state": "disabled_manually" if self.disabled_b and slot == "b" else "active"}
         if "/git/ref/tags/" in path:
             return {"ref": "refs/tags/" + driver.TAG, "object": {"type": "commit", "sha": sha}}
         if "/contents/" in path:
@@ -60,6 +64,10 @@ class DisposablePair(unittest.TestCase):
         with self.assertRaises(Invalid):
             self.run_pair()
         self.changed = False
+        self.disabled_b = True
+        with self.assertRaises(Invalid):
+            self.run_pair()
+        self.disabled_b = False
         with self.assertRaises(Invalid):
             self.run_pair(lambda: ("old-guest", "uuid", "gen", False))
         self.assertEqual(self.posts, [])
@@ -73,6 +81,15 @@ class DisposablePair(unittest.TestCase):
                     self.run_pair()
                 self.assertNotIn("b", self.posts)
                 setattr(self, flag, False)
+
+    def test_lost_dispatch_ack_is_not_retried(self):
+        def drop_ack(repo, key, slot):
+            self.posts.append(slot)
+            raise Invalid("dispatch outcome unknown")
+        with self.assertRaisesRegex(Invalid, "outcome unknown"):
+            driver.prepare("garm-qual-test", self.targets, self.template, "key", self.get,
+                           drop_ack, lambda: None)
+        self.assertEqual(self.posts, ["a"])
 
     def test_reject_unscoped_or_malformed_targets(self):
         for name in ("fixture/production", "fixture/garm-qual-a?x", "fixture/garm-qual-a/extra"):
