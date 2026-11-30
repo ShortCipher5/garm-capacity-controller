@@ -31,3 +31,22 @@ func TestRetirementEvidenceFreshnessCannotReplaceActualProofs(t *testing.T) {
 		}
 	}
 }
+
+func TestSameRetirementStorageIdentityNeedsExactOriginalAndAccountingRoot(t *testing.T) {
+	original := [8]string{"pool/exclusive/runner", "42", "pool/exclusive/runner", "42", "pool/exclusive", "99", "pool/exclusive", "99"}
+	check := func(v [8]string) bool {
+		return sameRetirementStorageIdentity(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7])
+	}
+	if !check(original) {
+		t.Fatal("exact retained dataset identity rejected")
+	}
+	for i := range original {
+		for _, value := range []string{"", "other"} {
+			wrong := original
+			wrong[i] = value
+			if check(wrong) {
+				t.Fatalf("accepted missing or substituted identity field %d", i)
+			}
+		}
+	}
+}
