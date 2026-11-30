@@ -9,15 +9,17 @@ export LC_ALL=C
 [[ ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]+$ ]]
 [[ -z ${INCUS_DIR:-} && -z ${INCUS_CONF:-} && -z ${INCUS_REMOTE:-} ]]
 cd "$(dirname "$0")"
-bash ./install-noble-incus-702.sh
+printf 'Phase: verify ZFS for running Ubuntu kernel %s\n' "$(uname -r)"
+if ! timeout 12 sudo -n modprobe zfs; then
+  echo 'BLOCKED [running-kernel ZFS]: native module absent or cannot load on this runner; no package or quota qualification ran' >&2
+  exit 1
+fi
+[[ -c /dev/zfs ]] || { echo 'BLOCKED [running-kernel ZFS]: /dev/zfs unavailable' >&2; exit 1; }
+bash ./install-noble-incus-702.sh --native-owner
+printf 'Phase: start isolated private daemon and measure its stopped quota readback\n'
 # Nothing talks to the package daemon after this point. The experiment uses a
 # different, private state directory and a root-only Unix socket path.
 sudo -n systemctl stop incus.socket incus.service
-if ! command -v zfs >/dev/null; then
-  sudo -n timeout 180 apt-get update -q
-  sudo -n timeout 180 env DEBIAN_FRONTEND=noninteractive apt-get --yes --no-install-recommends install zfsutils-linux
-fi
-sudo -n modprobe zfs || { echo 'BLOCKED: hosted kernel lacks a native ZFS module' >&2; exit 1; }
 work=$(mktemp -d /tmp/gcc-owner702.XXXXXXXX)
 native=$(sudo -n mktemp -d /run/gcc-owner702.XXXXXXXX)
 suffix=${work##*.}; suffix=${suffix,,}
