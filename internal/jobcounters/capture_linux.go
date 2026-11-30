@@ -23,10 +23,14 @@ const limit = 64 * 1024
 // means unavailable; a kernel-reported zero remains zero. Disk counters apply
 // only to Device, never to the whole guest or filesystem occupancy.
 type Point struct {
-	Before, After               time.Time
-	CgroupDev, CgroupIno        uint64
-	CPUNanos, MemoryBytes       *uint64
-	Device                      string
+	Before, After time.Time
+
+	CgroupDev, CgroupIno uint64
+
+	CPUNanos, MemoryBytes *uint64
+
+	Device string
+
 	DiskReadBytes, DiskWriteBytes *uint64
 }
 
