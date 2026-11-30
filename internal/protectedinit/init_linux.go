@@ -201,20 +201,8 @@ func Run(c Config) error {
 	if filepath.Clean(c.Journal) != c.Journal || !filepath.IsAbs(c.Journal) || filepath.Clean(c.Workdir) != c.Workdir || !filepath.IsAbs(c.Workdir) {
 		return ErrRefused
 	}
-	if e = os.Mkdir(c.Journal, 0700); e != nil {
-		return ErrRefused
-	}
-	parent, e := os.Open(filepath.Dir(c.Journal))
-	if e != nil {
-		return ErrRefused
-	}
-	e = parent.Sync()
-	parent.Close()
-	if e != nil {
-		return ErrRefused
-	}
 	r := Record{Domain: c.Domain, Incarnation: c.Incarnation, LauncherSHA256: c.SHA256, State: "launch_unknown", At: time.Now().UTC(), ExitCode: -1}
-	if e = writeRecord(c.Journal, r); e != nil {
+	if e = consumeLaunchJournal(c.Journal, r); e != nil {
 		return ErrRefused
 	}
 	// PID1 ignores termination requests instead of forwarding them to running jobs.
@@ -233,23 +221,7 @@ func Run(c Config) error {
 	}
 	pid := child.Pid
 	child.Release()
-	exit, e := reap(pid)
-	if e != nil {
-		return ErrRefused
-	}
-	if e = closeGuestNetwork(); e != nil {
-		return ErrRefused
-	}
-	r.GuestNetworkClosed = true
-	r.State = "process_tree_exited_unqualified"
-	r.At = time.Now().UTC()
-	r.ExitCode = exit
-	if e = writeRecord(c.Journal, r); e != nil {
-		return ErrRefused
-	}
-	shutdown.fenceCommitted()
-	<-shutdown.done
-	return nil
+	return finishListener(pid, c.Journal, r, shutdown, closeGuestNetwork)
 }
 
 // Child is the fixed post-credential-drop fd-exec boundary. No arbitrary argv,

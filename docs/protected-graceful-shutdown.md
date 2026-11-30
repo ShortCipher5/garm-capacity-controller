@@ -16,9 +16,21 @@ https://github.com/lxc/lxc/blob/v6.0.4/src/lxc/lxccontainer.c
 An image/domain with a different halt signal is unsupported until explicitly
 qualified; timeout is not permission to force-stop or release capacity.
 
-Tests exercise concurrent gate transitions and actual SIGPWR delivery to a
-**disposable ordinary subprocess**, not a running native guest. They do not
-prove PID namespace containment, Incus shutdown, safe physical retirement,
-storage absence or GitHub job completion. The existing unqualified journal
-format and capacity-release restrictions are unchanged. Actual native owner
-control and physical completion qualification remain required.
+Both boot paths use the same one-shot journal consumption and finalization.
+A disposable subprocess regression delivers real SIGPWR while an adopted
+orphan is blocked, checks that network closure and terminal publication have
+not run, then releases it. It also exercises interface-still-up and interrupted
+journal publication, and confirms a second launch cannot consume the retained
+incarnation marker. This regression uses controlled interface readback, not a
+real network device. On a development kernel that permits user/PID namespaces,
+it can additionally be run with the fixture as actual PID1:
+
+```sh
+CAPACITY_PROTECTED_LIFECYCLE_PID_NAMESPACE=1 go test -race ./internal/protectedinit -run '^TestLocalProtectedLifecycle$'
+```
+
+This tests local kernel reaping, halt ordering and the retained one-shot
+marker, not the full Incus boot, an external accepted-work/reconnect fence,
+host-wide containment, or release. A disappeared or externally rolled-back
+journal is not valid restart evidence. The unqualified journal format and all
+production retirement restrictions are unchanged.

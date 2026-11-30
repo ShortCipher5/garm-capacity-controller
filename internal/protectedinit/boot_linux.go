@@ -123,20 +123,8 @@ func Boot() error {
 	}
 	marker.Close()
 	journal := filepath.Join(ProtectedJournalParent, manifest.ResourceID)
-	if e = os.Mkdir(journal, 0700); e != nil {
-		return ErrRefused
-	}
-	parent, e := os.Open(ProtectedJournalParent)
-	if e != nil {
-		return ErrRefused
-	}
-	e = parent.Sync()
-	parent.Close()
-	if e != nil {
-		return ErrRefused
-	}
 	record := Record{Domain: manifest.DomainID, Incarnation: manifest.ResourceID, LauncherSHA256: payload.Image.InitSHA256, State: "launch_unknown", At: time.Now().UTC(), ExitCode: -1}
-	if e = writeRecord(journal, record); e != nil {
+	if e = consumeLaunchJournal(journal, record); e != nil {
 		return ErrRefused
 	}
 	layout, e := PrepareRunnerLayout(RunnerLayoutSpec{Bundle: ProtectedBundlePath, Destination: ProtectedRuntimePath, JITFile: protectedboot.JITPath, RunnerName: payload.RunnerName, UID: payload.Image.UID, GID: payload.Image.GID, Files: payload.Image.Files})
@@ -170,23 +158,7 @@ func Boot() error {
 	}
 	pid := child.Pid
 	child.Release()
-	code, e := reap(pid)
-	if e != nil {
-		return ErrRefused
-	}
-	if e = closeGuestNetwork(); e != nil {
-		return ErrRefused
-	}
-	record.GuestNetworkClosed = true
-	record.State = "process_tree_exited_unqualified"
-	record.At = time.Now().UTC()
-	record.ExitCode = code
-	if e = writeRecord(journal, record); e != nil {
-		return ErrRefused
-	}
-	shutdown.fenceCommitted()
-	<-shutdown.done
-	return nil
+	return finishListener(pid, journal, record, shutdown, closeGuestNetwork)
 }
 func networkPrepared() bool {
 	nic, e := net.InterfaceByName("eth0")
