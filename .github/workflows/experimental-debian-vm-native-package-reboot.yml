@@ -1,0 +1,27 @@
+name: experimental-debian-vm-native-package-reboot
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/experimental-debian-vm-native-package-reboot.yml
+      - deploy/runtime/hosted-incus/install-debian-vm-native-packages.sh
+permissions:
+  contents: read
+concurrency:
+  group: experimental-debian-vm-native-package-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  vm-local-kernel-module:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 48
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare verified signed package closure in the disposable runner workspace
+        run: bash deploy/runtime/hosted-incus/resolve-debian-vm-bundle.sh --retain-for-vm
+      - name: Install inside the offline VM and verify the rebooted guest's own ZFS device
+        run: bash deploy/runtime/hosted-incus/software-vm-preflight.sh --native-packages
+      - if: always()
+        run: echo 'Package, guest kernel and VM-local device gate only. No Incus startup, test runner, quota or live system.' >> "$GITHUB_STEP_SUMMARY"
