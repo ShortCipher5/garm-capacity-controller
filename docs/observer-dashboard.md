@@ -46,3 +46,37 @@ behavior for each host, and check the existing stock GARM route and service
 still work. Validate the private dashboard's allowed route and anonymous
 denials before opening any external route. Rollback removes the observer route,
 stops only its service and revokes only its dedicated client certificates.
+
+## Optional raw server and storage counters
+
+Add either or both configurations to the same protected observer configuration.
+Omit them to keep the existing behavior. The dashboard's existing TLS, token
+and read-only stock configuration are unchanged. The browser refreshes automatically only if the viewer
+checks the option; the existing manual load still works.
+
+- `whole_hosts` maps display IDs to existing pinned SSH inventory target
+  settings. Use the existing `garm-inventory` account, a reviewed host key and
+  ordinary inventory credential reference. `whole_host_key_files` resolves
+  those references to protected private-key files. The installed inventory
+  helper at `/usr/local/libexec/capacity-host-inventory` needs to recognize
+  the fixed `garm-host-headroom-v1` command; older binaries return unavailable.
+  If an existing helper needs replacement, use a separately approved artifact
+  update. The observer never installs it or changes `authorized_keys`. The
+  command takes no input and requires no elevated privileges. CPU idle is sampled over a real interval and excludes I/O wait
+  and steal. RAM uses MemAvailable, and disk counts cover the OS filesystem at
+  `/` only.
+- `incus_reported_pools` maps display IDs to a fixed pool, literal-IP HTTPS
+  endpoint, pinned server key and an operator-supplied read-only client TLS
+  credential. Use a distinct certificate authorized only to read server
+  resource observations. The optional `server_name` selects a certificate SAN
+  without changing the pinned socket destination. The fixture verifies the
+  named pool resources read on Incus 7.0.2. It reports driver-reported total
+  and used bytes even with no running guests. It does not require SSH for
+  this pool observation or a stock allocation receipt.
+
+These sources poll in the observer independently of browsers and runner
+inventory. A missing, denied or expired observation is unavailable, not
+an invented zero. Root usage never substitutes for Incus pool usage. Neither
+counter describes bytes available to a runner, allocation custody, hard quotas,
+admission, or scaling. The patch does not install a credential, alter any
+Incus authorization, or enable a deployment.

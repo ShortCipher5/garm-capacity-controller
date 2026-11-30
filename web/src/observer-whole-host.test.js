@@ -1,0 +1,106 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+
+test("actual observer dashboard distinguishes OS, unavailable pool, stale data and guests", async () => {
+  const html=readFileSync(new URL("../../internal/observerview/dashboard.html",import.meta.url),"utf8");
+  const js=readFileSync(new URL("../../internal/observerview/dashboard.js",import.meta.url),"utf8");
+  const item=()=>({children:[],handlers:{},append(...v){this.children.push(...v)},replaceChildren(){this.children=[]},addEventListener(k,f){this.handlers[k]=f},click(){return this.handlers.click()}});
+  const ids=Object.fromEntries([...html.matchAll(/ id="([^"]+)"/g)].map(m=>[m[1],item()]));
+  const token="ab".repeat(32);
+  ids.token.value=token;
+  ids.auto.checked=true;
+  const at=new Date().toISOString(), expires=new Date(Date.now()+90000).toISOString();let tick,requests=0;
+  const doc={hidden:false,createElement:item,getElementById:id=>ids[id]};
+  vm.runInNewContext(js,{document:doc,setTimeout:()=>1,clearTimeout:()=>{},setInterval:(fn,ms)=>{assert.equal(ms,30000);tick=fn},fetch:async(path,opts)=>{
+    requests++;assert.equal(path,"/admin/api/v1/observer");assert.equal(opts.headers.Authorization,"Bearer "+token);
+    return {status:200,json:async()=>({mode:"observation_only",observed_at:at,hosts:[],whole_hosts:[
+      {host:"host-a",status:"partial",last_observed_at:at,sample_expires_at:expires,sample:{cpu_idle_basis_points:0,available_ram_mib:40,ram_mib:80}},
+      {host:"host-b",status:"stale",last_observed_at:at,sample:{available_ram_mib:999}},
+    ]})}
+  }});
+  await ids.refresh.click();
+  const rows=ids.headroom.children.map(n=>n.textContent);
+  assert.match(rows[0],/CPU idle 0 %/);assert.match(rows[0],/RAM available 40 MiB of 80 MiB/);assert.match(rows[0],/\/ available unobserved/);assert.doesNotMatch(rows[0],/bytes available/);
+  assert.match(rows[1],/stale/);assert.doesNotMatch(rows[1],/999/);assert.match(ids.hosts.children[0].textContent,/No Incus/);
+  doc.hidden=true;tick();assert.equal(requests,1);doc.hidden=false;tick();assert.equal(requests,2);
+});
+
+test("raw Incus counters survive missing stock data, stay decimal and expire independently", async () => {
+  const html = readFileSync(new URL("../../internal/observerview/dashboard.html", import.meta.url), "utf8");
+  const js = readFileSync(new URL("../../internal/observerview/dashboard.js", import.meta.url), "utf8");
+  const item = () => ({children: [], handlers: {}, append(...v){this.children.push(...v)},replaceChildren(){this.children=[]},addEventListener(k,f){this.handlers[k]=f},click(){return this.handlers.click()}});
+  const ids = Object.fromEntries([...html.matchAll(/ id="([^"]+)"/g)].map(m => [m[1], item()]));
+  ids.token.value = "ab".repeat(32);
+  ids.auto.checked = false;
+  const now = Date.now(), stamp = n => new Date(n).toISOString();
+  const pool = {total_bytes:"9007199254740993",used_bytes:"0",observed_at:stamp(now - 2000),expires_at:stamp(now + 15000)};
+  const row = (name, report) => ({source:name,pool:"observed-pool",status:"observed",sample:report});
+  let requests = 0;
+  const timers = [];
+  vm.runInNewContext(js, {
+    document:{hidden:false,getElementById:id=>ids[id],createElement:item},
+    setInterval:()=>{},clearTimeout:()=>{},setTimeout:(f,ms)=>{timers.push({f,ms});return 1},
+    fetch:async()=> { requests++; return {status:503,json:async()=>({
+      mode:"observation_only", observed_at:stamp(now), whole_hosts:[
+        {host:"root-only",status:"partial",sample_expires_at:stamp(now+90000),sample:{root_available_mib:9090}}
+      ], incus_reported_pools:[
+        row("ok",pool), row("expired",{...pool,expires_at:stamp(now-500)}),
+        row("bad",{...pool,used_bytes:"9007199254740994"}), row("number",{...pool,total_bytes:42})
+      ]
+    })}}
+  });
+  await ids.refresh.click();
+  const rendered = ids["incus-pool-samples"].children;
+  const poolTimers = timers.filter(t=>t.ms>0 && t.ms<=15000);
+  assert.equal(requests,1);
+  assert.equal(timers.length,2);
+  assert.equal(poolTimers.length,1);
+  assert.ok(rendered[0].textContent.includes("0 of " + BigInt(pool.total_bytes).toLocaleString() + " bytes used"));
+  for(const r of rendered.slice(1)) assert.match(r.textContent,/not currently observed/);
+  poolTimers[0].f();
+  assert.match(rendered[0].textContent,/not currently observed/);
+  assert.doesNotMatch(rendered[0].textContent,/bytes used|9,?090/);
+  assert.match(ids.headroom.children[0].textContent,/9,?090 MiB/);
+  assert.equal(requests,1);
+});
+
+test("stock-only dashboard stays manual until the viewer opts into polling", async () => {
+  const html = readFileSync(new URL("../../internal/observerview/dashboard.html", import.meta.url), "utf8");
+  const js = readFileSync(new URL("../../internal/observerview/dashboard.js", import.meta.url), "utf8");
+  const item = () => ({
+    children: [], handlers: {},
+    append(...v) { this.children.push(...v); },
+    replaceChildren() { this.children = []; },
+    addEventListener(k, f) { this.handlers[k] = f; },
+    click() { return this.handlers.click(); },
+  });
+  const ids = Object.fromEntries([...html.matchAll(/ id="([^"]+)"/g)].map(m => [m[1], item()]));
+  const checkbox = html.match(/<input\b[^>]*\bid="auto"[^>]*>/)?.[0];
+  assert.ok(checkbox);
+  ids.auto.checked = /\schecked(?:\s|=|>)/i.test(checkbox);
+  ids.token.value = "ab".repeat(32);
+  let requests = 0;
+  let tick;
+  vm.runInNewContext(js, {
+    document: {hidden: false, getElementById: id => ids[id], createElement: item},
+    setInterval: (fn, ms) => { assert.equal(ms, 30000); tick = fn; },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    fetch: async () => {
+      requests++;
+      return {status: 200, json: async () => ({
+        mode: "observation_only", observed_at: new Date().toISOString(), hosts: [],
+      })};
+    },
+  });
+  await ids.refresh.click();
+  assert.equal(requests, 1);
+  await tick();
+  await tick();
+  assert.equal(requests, 1);
+  ids.auto.checked = true;
+  await tick();
+  assert.equal(requests, 2);
+});

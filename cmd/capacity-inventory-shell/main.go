@@ -11,8 +11,14 @@ import (
 )
 
 func run(args []string, original string, in io.Reader, out io.Writer) error {
-	if len(args) != 2 || args[0] != "-c" || args[1] != "garm-inventory-v1" || original != "/bin/sh -s" {
+	if len(args) != 2 || args[0] != "-c" || args[1] != "garm-inventory-v1" {
 		return fmt.Errorf("unsupported inventory invocation")
+	}
+	if original == hostinventory.HeadroomCommand {
+		return hostinventory.WriteHeadroomRequest(in, out)
+	}
+	if original != "/bin/sh -s" {
+		return fmt.Errorf("unsupported inventory command")
 	}
 	n, e := io.Copy(io.Discard, io.LimitReader(in, 8193))
 	if e != nil || n > 8192 {

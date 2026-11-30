@@ -6,6 +6,8 @@ COPY web/package.json web/package-lock.json ./
 RUN npm ci --ignore-scripts
 COPY web/index.html ./
 COPY web/src ./src
+# Browser tests use the assets embedded in the observer binary.
+COPY internal/observerview/dashboard.html internal/observerview/dashboard.js /src/internal/observerview/
 RUN npm test && npm run build
 
 FROM golang:1.26.10-bookworm AS go-build

@@ -10,7 +10,13 @@ import (
 )
 
 func run(args []string, original string, in io.Reader, out io.Writer) error {
-	if len(args) != 0 || original != "/bin/sh -s" {
+	if len(args) != 0 {
+		return fmt.Errorf("unsupported inventory request")
+	}
+	if original == hostinventory.HeadroomCommand {
+		return hostinventory.WriteHeadroomRequest(in, out)
+	}
+	if original != "/bin/sh -s" {
 		return fmt.Errorf("unsupported inventory request")
 	}
 	// Drain bounded stdin so the existing SSH client's copy completes before exit.
