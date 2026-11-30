@@ -8,6 +8,8 @@
 !cmd/**/*.go
 !internal/
 !internal/**/*.go
+!internal/observerview/dashboard.html
+!internal/observerview/dashboard.js
 !web/
 !web/package.json
 !web/package-lock.json

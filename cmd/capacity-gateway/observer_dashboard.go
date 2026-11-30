@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
@@ -19,14 +20,18 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/observerview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/sshinventory"
 )
 
 type observerDashboardConfig struct {
-	Listen    string                           `json:"listen"`
-	ServerTLS securefiles.TLSFiles             `json:"server_tls"`
-	TokenFile string                           `json:"token_file"`
-	Stock     observerStockConfig              `json:"stock"`
-	Metrics   map[string]observerMetricsConfig `json:"metrics,omitempty"`
+	IncusReportedPools map[string]observerReportedPoolConfig `json:"incus_reported_pools,omitempty"`
+	WholeHosts         map[string]sshinventory.Config        `json:"whole_hosts,omitempty"`
+	WholeHostKeyFiles  map[string]string                     `json:"whole_host_key_files,omitempty"`
+	Listen             string                                `json:"listen"`
+	ServerTLS          securefiles.TLSFiles                  `json:"server_tls"`
+	TokenFile          string                                `json:"token_file"`
+	Stock              observerStockConfig                   `json:"stock"`
+	Metrics            map[string]observerMetricsConfig      `json:"metrics,omitempty"`
 }
 
 type observerStockConfig struct {
@@ -134,6 +139,35 @@ func serveObserverDashboard(ctx context.Context, c observerDashboardConfig, list
 	if err != nil {
 		return err
 	}
+	if len(c.WholeHosts) > 8 || len(c.WholeHostKeyFiles) > 8 {
+		return gatewayrpc.ErrConfiguration
+	}
+	resolve := sshinventory.PrivateKeyFiles(c.WholeHostKeyFiles)
+	sources := map[string]observerview.HeadroomSource{}
+	for id, target := range c.WholeHosts {
+		if target.User != "garm-inventory" {
+			return gatewayrpc.ErrConfiguration
+		}
+		if _, ok := c.WholeHostKeyFiles[target.CredentialRef]; !ok {
+			return gatewayrpc.ErrConfiguration
+		}
+		client, err := sshinventory.New(target, resolve)
+		if err != nil {
+			return gatewayrpc.ErrConfiguration
+		}
+		sources[id] = client
+	}
+	cache, err := observerview.NewHeadroomCache(sources)
+	if err != nil {
+		return gatewayrpc.ErrConfiguration
+	}
+	view.SetHeadroomCache(cache)
+	reportedPools, closeReportedPools, err := buildObserverReportedPools(c.IncusReportedPools, reserveKey)
+	if err != nil {
+		return err
+	}
+	defer closeReportedPools()
+	view.SetReportedPoolCache(reportedPools)
 	if listener == nil {
 		listener, err = net.Listen("tcp", c.Listen)
 		if err != nil {
@@ -151,6 +185,11 @@ func serveObserverDashboard(ctx context.Context, c observerDashboardConfig, list
 		MaxHeaderBytes: 8 << 10, ErrorLog: log.New(redactedConnectionLog{}, "", 0),
 	}
 	defer server.Close()
+	sampleCtx, cancelSample := context.WithCancel(ctx)
+	var samples sync.WaitGroup
+	samples.Go(func() { cache.Run(sampleCtx) })
+	samples.Go(func() { reportedPools.Run(sampleCtx) })
+	defer func() { cancelSample(); samples.Wait() }()
 	done := make(chan error, 1)
 	go func() { done <- server.ServeTLS(listener, "", "") }()
 	select {
