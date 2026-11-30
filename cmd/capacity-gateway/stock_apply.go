@@ -47,6 +47,7 @@ func validateStockApplyConfiguration(c *stockApplyConfiguration) error {
 type stockApplyRuntime struct {
 	controller *brokerinput.StockApplyObserver
 	scope      [sha256.Size]byte
+	config     stockApplyConfiguration
 }
 
 // configuredStockApply opens the configured journal exactly like the local
@@ -67,7 +68,7 @@ func configuredStockApply(c *stockApplyConfiguration) (*stockApplyRuntime, func(
 	}
 	var scope [sha256.Size]byte
 	copy(scope[:], raw)
-	runtime := &stockApplyRuntime{scope: scope}
+	runtime := &stockApplyRuntime{scope: scope, config: *c}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	observer, err := brokerinput.OpenStockApplyObserver(ctx, c.Journal, c.Lineage, c.Identity)
@@ -79,23 +80,38 @@ func configuredStockApply(c *stockApplyConfiguration) (*stockApplyRuntime, func(
 	return runtime, noop, nil
 }
 
+// A missing mount at cold start is not a permanent veto: subsequent checks
+// may observe the exact attested journal when it returns. Never create,
+// initialize or rebind a journal, and don't mutate the runtime on a retry.
+func (s *stockApplyRuntime) reader(ctx context.Context) (*brokerinput.StockApplyObserver, error) {
+	if s == nil {
+		return nil, brokerinput.ErrStockApplyJournal
+	}
+	if s.controller != nil {
+		return s.controller, nil
+	}
+	return brokerinput.OpenStockApplyObserver(ctx, s.config.Journal, s.config.Lineage, s.config.Identity)
+}
+
 // AdmitScopeWork implements brokerinput.StockApplyGate for the advisory loop.
 // Without the journal there is no verdict to admit work, so it fails closed.
 func (s *stockApplyRuntime) AdmitScopeWork(ctx context.Context, scope [sha256.Size]byte, now time.Time) error {
-	if s == nil || s.controller == nil {
-		return brokerinput.ErrStockApplyJournal
+	reader, err := s.reader(ctx)
+	if err != nil {
+		return err
 	}
-	return s.controller.AdmitScopeWork(ctx, scope, now)
+	return reader.AdmitScopeWork(ctx, scope, now)
 }
 
 // StockApplyView implements the admin read-only source. The capability claim
 // is the pinned stock interface, which always assesses observe-only, and no
 // fresh readback exists here; the view reports durable controller state only.
 func (s *stockApplyRuntime) StockApplyView(ctx context.Context) (brokerinput.StockApplyView, error) {
-	if s == nil || s.controller == nil {
-		return brokerinput.StockApplyView{}, brokerinput.ErrStockApplyJournal
+	reader, err := s.reader(ctx)
+	if err != nil {
+		return brokerinput.StockApplyView{}, err
 	}
-	return s.controller.View(ctx, s.scope, brokerinput.StockApplyEvaluation{
+	return reader.View(ctx, s.scope, brokerinput.StockApplyEvaluation{
 		Now:   time.Now().UTC(),
 		Claim: brokerinput.StockApplyCapabilityClaim{Interface: brokerinput.StockApplyStockInterface},
 	})
