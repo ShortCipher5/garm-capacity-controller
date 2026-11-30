@@ -27,7 +27,11 @@ func observeTerminal(t *testing.T, f *nativeBridgeFixture, repository, permit st
 	f.owner.mu.Lock()
 	f.owner.journalAt = completed
 	f.owner.mu.Unlock()
+	// Exercise the exact production-shaped observer in this offline fixture;
+	// the success case still covers legacy discovery and progressive history.
+	strict := f.owner.mode == "journal-ack-lost"
 	var terminal atomic.Bool
+	var membershipConflict atomic.Bool
 	var reads atomic.Int32
 	var block atomic.Bool
 	entered := make(chan struct{}, 1)
@@ -55,13 +59,34 @@ func observeTerminal(t *testing.T, f *nativeBridgeFixture, repository, permit st
 			json.NewEncoder(w).Encode(map[string]any{"total_count": 1, "workflow_runs": []any{map[string]any{"id": 9, "repository": map[string]any{"full_name": "example/disposable"}}}})
 		case "/repos/example/disposable/actions/runs/9/jobs":
 			json.NewEncoder(w).Encode(map[string]any{"total_count": 1, "jobs": []any{map[string]any{"id": 7, "run_id": 9, "status": status, "labels": []string{"linux"}}}})
+		case "/repos/example/disposable/actions/runs/9", "/repos/example/disposable/actions/runs/9/attempts/1":
+			if !strict {
+				t.Error("legacy observer attempted an exact enrollment read")
+			}
+			json.NewEncoder(w).Encode(map[string]any{"id": 9, "workflow_id": 11, "run_attempt": 1, "repository": map[string]any{"id": 22, "full_name": "example/disposable"},
+				"run_started_at": started, "status": "completed", "conclusion": "success"})
+		case "/repos/example/disposable/actions/runs/9/attempts/1/jobs":
+			if !strict {
+				t.Error("legacy observer attempted an exact jobs read")
+			}
+			runner := 123
+			if membershipConflict.Load() {
+				runner++
+			}
+			json.NewEncoder(w).Encode(map[string]any{"total_count": 1, "jobs": []any{map[string]any{"id": 7, "run_id": 9, "runner_id": runner, "runner_name": "runner-test",
+				"status": "completed", "conclusion": "success", "started_at": started, "completed_at": completed}}})
 		case "/repos/example/disposable/actions/jobs/7":
 			var conclusion, ended any
 			if terminal.Load() {
 				conclusion = "success"
 				ended = completed
 			}
-			json.NewEncoder(w).Encode(map[string]any{"id": 7, "run_id": 9, "run_attempt": 1, "runner_id": 123, "runner_name": "runner-test", "url": api + "/repos/example/disposable/actions/jobs/7", "run_url": api + "/repos/example/disposable/actions/runs/9", "status": status, "conclusion": conclusion, "started_at": started, "completed_at": ended})
+			job := map[string]any{"id": 7, "run_id": 9, "runner_id": 123, "runner_name": "runner-test", "url": api + "/repos/example/disposable/actions/jobs/7",
+				"run_url": api + "/repos/example/disposable/actions/runs/9", "status": status, "conclusion": conclusion, "started_at": started, "completed_at": ended}
+			if !strict {
+				job["run_attempt"] = 1
+			}
+			json.NewEncoder(w).Encode(job)
 		default:
 			t.Error("unscoped GitHub path", r.URL.Path)
 			w.WriteHeader(404)
@@ -77,8 +102,12 @@ func observeTerminal(t *testing.T, f *nativeBridgeFixture, repository, permit st
 		t.Fatal(e)
 	}
 	defer github.Close()
+	var enrollment map[string]int64
+	if strict {
+		enrollment = map[string]int64{repository: 22}
+	}
 	observer := func() *jobobserver.Service {
-		s, e := jobobserver.New(jobobserver.Configuration{Store: f.s, GitHub: github, Repositories: []demandrepair.Repository{repo}, Owners: []jobobserver.Owner{{Connection: f.config.Owner, Policy: f.config.Policy}}, Lookback: time.Hour, Interval: time.Second})
+		s, e := jobobserver.New(jobobserver.Configuration{Store: f.s, GitHub: github, Repositories: []demandrepair.Repository{repo}, ExactRepositoryIDs: enrollment, Owners: []jobobserver.Owner{{Connection: f.config.Owner, Policy: f.config.Policy}}, Lookback: time.Hour, Interval: time.Second})
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -120,7 +149,11 @@ func observeTerminal(t *testing.T, f *nativeBridgeFixture, repository, permit st
 		}
 	}
 	first, e := observer().Cycle(ctx)
-	if e != nil || first.JobsRecorded != 1 || first.RootFencesRecorded != 0 || first.Unresolved != 1 {
+	expectedActive := 1
+	if strict {
+		expectedActive = 0 // an active job is not an exact completion
+	}
+	if e != nil || first.JobsRecorded != expectedActive || first.RootFencesRecorded != 0 || first.Unresolved != 1 {
 		t.Fatalf("positive progress discovery %+v %v", first, e)
 	}
 	reopen()
@@ -136,11 +169,17 @@ func observeTerminal(t *testing.T, f *nativeBridgeFixture, repository, permit st
 		if _, e = f.s.LookupNativeRootFence(ctx, permit); e == nil {
 			t.Fatal("lost receipt persisted authority")
 		}
-		before := reads.Load()
 		reopen()
+		membershipConflict.Store(true)
+		conflict, err := observer().Cycle(ctx)
+		if err != nil || conflict.JobsRecorded != 0 || conflict.RootFencesRecorded != 0 || conflict.Unresolved != 1 {
+			t.Fatalf("durable completion overrode a conflicting exact recheck: %+v %v", conflict, err)
+		}
+		membershipConflict.Store(false)
+		before := reads.Load()
 		next, e = observer().Cycle(ctx)
-		if e != nil || next.JobsRecorded != 0 || next.RootFencesRecorded != 1 || reads.Load() != before {
-			t.Fatalf("terminal restart did not retry only root receipt: %+v %v", next, e)
+		if e != nil || next.JobsRecorded != 0 || next.RootFencesRecorded != 1 || reads.Load() <= before {
+			t.Fatalf("terminal restart did not reverify and retry the root receipt: %+v %v", next, e)
 		}
 	} else if next.RootFencesRecorded != 1 {
 		t.Fatal("root receipt not durably correlated", next)

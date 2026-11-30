@@ -22,9 +22,12 @@ type Owner struct {
 	Policy     nativeapi.Policy
 }
 type Configuration struct {
-	Store              *admission.SQLiteStore
-	GitHub             *demandrepair.GitHubClient
-	Repositories       []demandrepair.Repository
+	Store        *admission.SQLiteStore
+	GitHub       *demandrepair.GitHubClient
+	Repositories []demandrepair.Repository
+	// Non-nil enables exact completion for every configured repository. A
+	// missing, unknown or unpinned repository is an error, not a legacy fallback.
+	ExactRepositoryIDs map[string]int64
 	Owners             []Owner
 	Lookback, Interval time.Duration
 }
@@ -34,6 +37,7 @@ type Service struct {
 	mu                 sync.Mutex
 	store              *admission.SQLiteStore
 	github             *demandrepair.GitHubClient
+	exactGitHub        *demandrepair.CIHealthSource
 	repos              map[string]demandrepair.Repository
 	owners             map[string]Owner
 	lookback, interval time.Duration
@@ -70,6 +74,11 @@ func New(c Configuration) (*Service, error) {
 		}
 		s.repos[r.GarmID] = r
 	}
+	var err error
+	s.exactGitHub, err = exactSource(c.GitHub, c.Repositories, c.ExactRepositoryIDs)
+	if err != nil {
+		return nil, err
+	}
 	for _, o := range c.Owners {
 		if !o.Policy.Protected() || o.Connection.DomainID != o.Policy.DomainID() || o.Connection.PolicyDigest != o.Policy.Digest() {
 			return nil, ErrConfiguration
@@ -85,6 +94,36 @@ func New(c Configuration) (*Service, error) {
 		s.owners[o.Connection.DomainID] = o
 	}
 	return s, nil
+}
+
+// exactSource uses the same credential-owning client as the existing discovery
+// reader. The numeric IDs come from explicitly reviewed deployment enrollment.
+func exactSource(client *demandrepair.GitHubClient, repositories []demandrepair.Repository, ids map[string]int64) (*demandrepair.CIHealthSource, error) {
+	if ids == nil {
+		return nil, nil
+	}
+	if len(ids) == 0 || len(ids) != len(repositories) {
+		return nil, ErrConfiguration
+	}
+	enrolled := make([]demandrepair.CIRepository, 0, len(repositories))
+	for _, repo := range repositories {
+		if ids[repo.GarmID] <= 0 {
+			return nil, ErrConfiguration
+		}
+		enrolled = append(enrolled, demandrepair.CIRepository{Repository: repo, GitHubID: ids[repo.GarmID]})
+	}
+	source, err := demandrepair.NewCIHealthSource(client, enrolled)
+	if err != nil {
+		return nil, ErrConfiguration
+	}
+	return source, nil
+}
+
+func (s *Service) observeJob(ctx context.Context, repo demandrepair.Repository, b admission.NativeRunnerBinding, jobID int64) (demandrepair.JobLifecycleObservation, error) {
+	if s.exactGitHub != nil {
+		return s.exactGitHub.ResolveExactRunnerCompletion(ctx, repo.GarmID, jobID, b.Runner.RunnerID, b.Runner.Name)
+	}
+	return s.github.ObserveExactJob(ctx, repo, jobID)
 }
 
 // Run retries durable unknown records. Cancellation never changes accounting.
@@ -153,14 +192,17 @@ func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
 			out.Unresolved++
 			continue
 		}
-		completed := false
+		historicalCompletion := false
 		var candidates []int64
 		for _, j := range history {
-			if j.Observation.Status == "completed" {
-				completed = true
+			historicalCompletion = historicalCompletion || j.Observation.Status == "completed"
+			if len(candidates) == 0 || candidates[len(candidates)-1] != j.Observation.JobID {
+				candidates = append(candidates, j.Observation.JobID)
 			}
-			candidates = append(candidates, j.Observation.JobID)
 		}
+		// In strict mode an uncorroborated legacy terminal row cannot substitute
+		// for the current exact join. Existing root records stay historical.
+		completed := historicalCompletion && s.exactGitHub == nil
 		if !completed && len(candidates) == 0 {
 			d, exists := found[repo.GarmID]
 			if !exists {
@@ -180,7 +222,7 @@ func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
 		}
 		if !completed {
 			for _, id := range candidates {
-				observation, err := s.github.ObserveExactJob(ctx, repo, id)
+				observation, err := s.observeJob(ctx, repo, b, id)
 				if err != nil {
 					continue
 				}
@@ -191,7 +233,9 @@ func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
 				if err = s.store.RecordNativeJob(ctx, b.PermitID, observation); err != nil {
 					continue
 				}
-				out.JobsRecorded++
+				if !historicalCompletion {
+					out.JobsRecorded++
+				}
 				completed = r.Status == "completed"
 				break
 			}
