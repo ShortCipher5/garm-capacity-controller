@@ -291,7 +291,10 @@ func (o *executionOwner) create(ctx context.Context, in executionRequest) (strin
 	create := func(ctx context.Context) (nativeapi.Operation, error) { return o.api.CreateStopped(ctx, prepared) }
 	var op nativeapi.Operation
 	if o.createDispatch != nil {
-		op, e = o.createDispatch.run(ctx, step, prepared.Digest(), create)
+		commit := func(ctx context.Context) error {
+			return o.claims.commitGuardedCreate(ctx, parent, claim, o.createDispatch.scope)
+		}
+		op, e = o.createDispatch.run(ctx, step, prepared.Digest(), commit, create)
 	} else {
 		op, e = create(ctx)
 	}

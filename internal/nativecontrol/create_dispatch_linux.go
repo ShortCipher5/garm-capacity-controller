@@ -48,9 +48,9 @@ func openNativeCreateDispatch(ctx context.Context, path, lineage string, checkpo
 
 func (g *nativeCreateDispatch) close() error { return g.journal.Close() }
 
-func (g *nativeCreateDispatch) run(ctx context.Context, step *ownerStep, preparedDigest string, create func(context.Context) (nativeapi.Operation, error)) (nativeapi.Operation, error) {
+func (g *nativeCreateDispatch) run(ctx context.Context, step *ownerStep, preparedDigest string, commit func(context.Context) error, create func(context.Context) (nativeapi.Operation, error)) (nativeapi.Operation, error) {
 	if g == nil || g.journal == nil || g.checkpoint == nil || ctx == nil || ctx.Err() != nil ||
-		step == nil || create == nil || !hash(preparedDigest) || step.claim.RequestDigest != preparedDigest {
+		step == nil || create == nil || commit == nil || !hash(preparedDigest) || step.claim.RequestDigest != preparedDigest {
 		return nativeapi.Operation{}, ErrControl
 	}
 	r, claim := step.accepted, step.claim
@@ -67,6 +67,12 @@ func (g *nativeCreateDispatch) run(ctx context.Context, step *ownerStep, prepare
 	if g.journal.Accept(ctx, intent) != nil || g.journal.ClaimDispatch(ctx, intent) != nil || ctx.Err() != nil {
 		// Never continue from a duplicate Accept, including after crash between
 		// Accept and ClaimDispatch. An uncertain DB commit also stays unknown.
+		return nativeapi.Operation{}, ErrControl
+	}
+	// The exact existing central mTLS authority is the last admission
+	// boundary. No response (including a lost reply after central commit)
+	// means no native call and no local retry.
+	if commit(ctx) != nil || ctx.Err() != nil {
 		return nativeapi.Operation{}, ErrControl
 	}
 	op, err := create(ctx)
