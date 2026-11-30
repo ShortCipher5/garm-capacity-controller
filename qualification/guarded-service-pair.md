@@ -56,3 +56,29 @@ controller enrollment flow but cannot submit a CREATE, START, DELETE or
 release. In the owner execution constructor this check now runs first, followed
 by the unchanged mutation refusal. The compiled fixture can verify the decision
 logic and revocation; it cannot manufacture a real Running capsule.
+
+## Exact built artifacts (opt-in, no privileged host required)
+
+`check-guarded-owner-artifacts.sh` checks four separately built Linux
+artifacts: the ordinary owner binary (`go build ./cmd/capacity-native-domain`),
+the same target built with `-tags guardedqualification`, and the compiled test
+binaries (`go test -c -tags guardedqualification`) from `./internal/nativecontrol`
+and `./internal/nativeapi`. Use distinct `-o` paths. Pass each path in that order,
+followed by its SHA256 independently recorded from the reviewed artifact build.
+Run the script as an ordinary user with trusted binaries only; it executes them.
+The verifier checks private copies and uses no deployed service, credential, VM
+or remote fixture. A zero exit means the two actual owner programs refused
+activation and the two named disposable tests passed; the tagged build is **not**
+an override. This is not an installed writer pass.
+
+The VM-local quota probe (#472) is an independent prerequisite diagnostic. Its
+success marker verifies a stopped dummy, not the installed capsule, and is not
+an input to this launcher. A positive installed run needs an approved dedicated
+host/VM with working VM-local ZFS, cgroup v2 delegation/systemd, BPF device
+confinement, private namespaces and egress, a pinned offline-built capsule
+image, and role TLS pins. Bound the real owner and controller to independently
+controlled durable state and restore authority; verify exclusive mutator
+visibility on the actual private socket, including alternate roles and admin
+paths, on that topology. Keep the installed build, fixture, image and observed
+state identities together. The marker cannot stand in for those checks or
+register a mutation listener.
