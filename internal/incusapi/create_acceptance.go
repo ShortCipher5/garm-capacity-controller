@@ -13,10 +13,10 @@ import (
 // It is not a terminal outcome, absence proof, operation recovery mechanism,
 // release authority or fence. No constructor accepts a deserialized receipt.
 type CreateAcceptance struct {
-	physical     PhysicalServerIdentity
-	expected     IdentityExpectation
-	specDigest   string
-	operation    string
+	physical   PhysicalServerIdentity
+	expected   IdentityExpectation
+	specDigest string
+	operation  string
 }
 
 // StockCreateSpecDigest binds the typed, validated specification, including
