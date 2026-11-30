@@ -1,0 +1,26 @@
+name: experimental-signed-debian-vm-bundle
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/experimental-signed-debian-vm-bundle.yml
+      - deploy/runtime/hosted-incus/resolve-debian-vm-bundle.sh
+      - deploy/runtime/hosted-incus/verify-debian-vm-bundle.py
+permissions:
+  contents: read
+concurrency:
+  group: experimental-signed-debian-vm-bundle-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  signed-closure:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Resolve and verify signed packages in an isolated, unprivileged APT root
+        run: bash deploy/runtime/hosted-incus/resolve-debian-vm-bundle.sh
+      - if: always()
+        run: echo 'Package download and provenance only; no package execution, storage qualification, deployment, or production access.' >> "$GITHUB_STEP_SUMMARY"
