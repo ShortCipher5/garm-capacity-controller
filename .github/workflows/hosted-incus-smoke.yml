@@ -29,6 +29,7 @@ jobs:
           {
             echo '## Hosted Incus and stock GARM coexistence smoke'
             echo 'This checks the controller Incus client over authenticated loopback TLS, using disposable native project restriction, and runs the existing stock GARM/gateway specimen on the same worker.'
+            echo 'The disposable Incus project also checks a hard one-container limit and immutable UUID turnover on name reuse.'
             echo 'Incus client inventory reads are proven separately from the gateway process. Live counter inputs may feed a synthetic exact-job join; this does not prove live GitHub job assignment or release authority.'
           } >> "$GITHUB_STEP_SUMMARY"
   stock-garm-authenticated-inventory:
