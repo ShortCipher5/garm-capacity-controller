@@ -45,7 +45,7 @@ func validateStockApplyConfiguration(c *stockApplyConfiguration) error {
 // view source. Fail closed: a missing or unreadable journal vetoes new stock
 // maximum proposals and renders no fabricated operator state.
 type stockApplyRuntime struct {
-	controller *brokerinput.StockApplyController
+	controller *brokerinput.StockApplyObserver
 	scope      [sha256.Size]byte
 }
 
@@ -68,19 +68,15 @@ func configuredStockApply(c *stockApplyConfiguration) (*stockApplyRuntime, func(
 	var scope [sha256.Size]byte
 	copy(scope[:], raw)
 	runtime := &stockApplyRuntime{scope: scope}
-	journal, err := brokerinput.OpenStockApplyJournal(c.Journal, c.Lineage)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	observer, err := brokerinput.OpenStockApplyObserver(ctx, c.Journal, c.Lineage, c.Identity)
 	if err != nil {
-		log.Print("stock apply journal unavailable; new stock maximum proposals are vetoed and the controller view renders unavailable")
+		log.Print("stock apply journal or binding unavailable; new stock maximum proposals are vetoed and the controller view renders unavailable")
 		return runtime, noop, nil
 	}
-	controller, err := brokerinput.OpenStockApplyController(journal, c.Identity)
-	if err != nil {
-		journal.Close()
-		log.Print("stock apply journal binding unavailable; new stock maximum proposals are vetoed and the controller view renders unavailable")
-		return runtime, noop, nil
-	}
-	runtime.controller = controller
-	return runtime, func() { controller.Close() }, nil
+	runtime.controller = observer
+	return runtime, noop, nil
 }
 
 // AdmitScopeWork implements brokerinput.StockApplyGate for the advisory loop.
