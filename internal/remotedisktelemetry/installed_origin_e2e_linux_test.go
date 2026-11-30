@@ -73,6 +73,12 @@ func TestInstalledOriginalEndToEnd(t *testing.T) {
 	if !custodyUUID(replacement.StockInstance) || replacement == v || receiptDigest(replacement) == receiptDigest(v) {
 		t.Fatal("fixture must replace the GARM row with a different valid identity")
 	}
+	mode := os.Getenv("GCC_DISK_WITHDRAWAL")
+	switch mode {
+	case "row", "denied", "incarnation", "mount":
+	default:
+		t.Fatal("missing or unknown withdrawal case")
+	}
 	var changed atomic.Bool
 	var replacementSent atomic.Bool
 	gateway, client, _, _ := testHTTPRoute(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -81,7 +87,12 @@ func TestInstalledOriginalEndToEnd(t *testing.T) {
 			return
 		}
 		q := v
-		if changed.Load() {
+		if changed.Load() && mode == "denied" {
+			replacementSent.Store(true)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if changed.Load() && mode == "row" {
 			q = replacement
 			replacementSent.Store(true)
 		}
@@ -122,6 +133,13 @@ func TestInstalledOriginalEndToEnd(t *testing.T) {
 			meta = map[string]any{"api_version": "1.0", "auth": "trusted", "environment": map[string]any{"server_name": v.Server, "server_clustered": false, "server_version": v.Version, "certificate_fingerprint": hash(daemonCert.Raw), "certificate": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: daemonCert.Raw}))}}
 		case "/1.0/instances/" + v.Instance:
 			conf := map[string]string{"user.runner-controller-id": v.Controller, "user.runner-pool-id": v.Pool, "user.garm-capacity.reservation": v.Reservation, "volatile.uuid": v.UUID, "volatile.uuid.generation": v.Generation}
+			if changed.Load() && mode == "incarnation" {
+				conf["volatile.uuid"] = replacement.StockInstance
+				if conf["volatile.uuid"] == v.UUID {
+					t.Error("replacement incarnation must differ")
+				}
+				replacementSent.Store(true)
+			}
 			meta = map[string]any{"name": v.Instance, "type": "container", "project": v.Project, "config": conf, "expanded_config": conf, "expanded_devices": map[string]any{"root": map[string]string{"path": "/", "pool": pool, "type": "disk"}}, "status_code": 103, "created_at": v.Created}
 		case "/1.0/storage-pools/" + pool:
 			meta = map[string]any{"name": pool, "driver": "dir", "status": "Created", "config": map[string]string{"source": poolPath}}
@@ -196,11 +214,22 @@ func TestInstalledOriginalEndToEnd(t *testing.T) {
 	if !ok {
 		t.Fatal("installed entrypoint never served the disposable scoped ext4 route")
 	}
+	if mode == "mount" {
+		// Keep the same path, device and bytes but replace the mount identity.
+		if e := unix.Mount(poolPath, poolPath, "", unix.MS_BIND, ""); e != nil {
+			t.Fatal(e)
+		}
+		var fresh unix.Statx_t
+		if unix.Statx(unix.AT_FDCWD, poolPath, 0, unix.STATX_MNT_ID_UNIQUE, &fresh) != nil || fresh.Mnt_id == st.Mnt_id {
+			t.Fatal("fixture did not replace the mount")
+		}
+		replacementSent.Store(true)
+	}
 	changed.Store(true)
 	assertWithdrawn := func() {
 		t.Helper()
 		if reading, e := reader.Read(ctx, review); e == nil || reading != (DisplayReading{}) {
-			t.Fatalf("served a disk sample after original GARM row replacement: %+v (error %v)", reading, e)
+			t.Fatalf("served a disk sample after %s withdrawal: %+v (error %v)", mode, reading, e)
 		}
 	}
 	// An immediate retry can be refused by the one in-flight collector
@@ -213,7 +242,7 @@ func TestInstalledOriginalEndToEnd(t *testing.T) {
 			break
 		}
 		if time.Now().After(proofDeadline) {
-			t.Fatal("withdrawal did not exercise the changed upstream GARM row")
+			t.Fatalf("withdrawal did not exercise %s", mode)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -221,6 +250,11 @@ func TestInstalledOriginalEndToEnd(t *testing.T) {
 	case <-done:
 	case <-time.After(4 * time.Second):
 		t.Fatal("did not withdraw installed service")
+	}
+	if mode == "mount" {
+		if e := unix.Unmount(poolPath, 0); e != nil {
+			t.Fatal(e)
+		}
 	}
 	changed.Store(false)
 	assertWithdrawn() // restoring the original proof cannot revive this lease
