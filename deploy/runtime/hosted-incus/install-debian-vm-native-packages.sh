@@ -33,9 +33,13 @@ assert_packages() {
 }
 case "$1" in
 capture-baseline)
+  phase=baseline-device-present
   test -b /dev/vdb
-  test "$(cat /sys/class/block/vdb/serial)" = GCC-DPKG-STATUS-EXPORT
+  phase=baseline-device-serial
+  test "$(cat /sys/class/block/vdb/serial)" = GCC-DPKG-STATUS
+  phase=baseline-device-size
   test "$(blockdev --getsize64 /dev/vdb)" = 2097152
+  phase=baseline-device-enclosure
   test ! -e /dev/sr0
   test ! -e "$state"
   phase=capture-baseline

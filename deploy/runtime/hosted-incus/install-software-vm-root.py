@@ -230,8 +230,12 @@ def run_guest(args, marker, seconds, *, installer=False, require_poweroff=True):
                                 printed_native_progress.add(key)
                     if len(tail) > 32768:
                         del tail[:-16384]
-                    if b"GCC_VM_NATIVE_STAGE_FAILED" in tail:
-                        raise RuntimeError("inside-VM native package stage failed")
+                    for line in tail.splitlines(keepends=True):
+                        if line.endswith(b"\n") and re.fullmatch(
+                            rb"GCC_VM_NATIVE_STAGE_FAILED(?: stage=[a-z0-9-]{1,64})? rc=[0-9]{1,3}",
+                            line.strip(),
+                        ):
+                            raise RuntimeError("inside-VM native package stage failed: " + line.strip().decode("ascii"))
                     if matched and not require_poweroff:
                         for line in tail.splitlines():
                             if marker.fullmatch(line.strip()) or line.strip().startswith(b"GCC_BASE_PACKAGE "):
@@ -254,6 +258,8 @@ def run_guest(args, marker, seconds, *, installer=False, require_poweroff=True):
 
 BASELINE_DISK_BYTES = 2 << 20
 BASELINE_HEADER_BYTES = 512
+ROOT_VIRTIO_SERIAL = "GCC-DISPOSABLE-ROOT"
+BASELINE_VIRTIO_SERIAL = "GCC-DPKG-STATUS"
 
 
 def read_baseline_disk(capture, status):
@@ -305,7 +311,7 @@ def main():
         "-nodefaults", "-display", "none", "-serial", "stdio", "-monitor", "none",
         "-nic", "none", "-no-reboot", "-m", "1536", "-smp", "2",
         "-drive", "file=guest-root.raw,format=raw,if=none,id=root",
-        "-device", "virtio-blk-pci,drive=root,serial=GCC-DISPOSABLE-ROOT",
+        "-device", f"virtio-blk-pci,drive=root,serial={ROOT_VIRTIO_SERIAL}",
     ]
     print("Stage: offline installation to fresh private emulated disk", flush=True)
     run_guest(
@@ -326,7 +332,7 @@ def main():
         disk.truncate(BASELINE_DISK_BYTES)
     run_guest(base + ["-boot", "c",
                        "-drive", f"file={capture},format=raw,if=none,id=status",
-                       "-device", "virtio-blk-pci,drive=status,serial=GCC-DPKG-STATUS-EXPORT"],
+                       "-device", f"virtio-blk-pci,drive=status,serial={BASELINE_VIRTIO_SERIAL}"],
               re.compile(rb"GCC_VM_BASELINE_STATUS_EXPORTED"), 180)
     baseline = Path.cwd() / "guest-dpkg.status"
     read_baseline_disk(capture, baseline)

@@ -91,6 +91,37 @@ assert sum(bool(part) for part in chunks) > 5 and max(map(len, chunks)) <= 11
 assert stdout.getvalue().encode("ascii").splitlines() == [apt_enter, apt_exit]
 print("PASS: real streamed VM monitor handles split, repeated and unallowlisted native progress markers")
 
+# Do not react to an error prefix until its first diagnostic line is full.
+# The same real pipe and forced 11-byte reads split stage and exit-status fields.
+diagnostic = b"GCC_VM_NATIVE_STAGE_FAILED stage=baseline-device-serial rc=1"
+later = b"GCC_VM_NATIVE_STAGE_FAILED stage=not-first rc=2"
+chunks.clear()
+stdout = io.StringIO()
+with redirect_stdout(stdout):
+    try:
+        run_guest((sys.executable, "-c", f"import os; os.write(1, {diagnostic + bytes([13, 10]) + later + bytes([10])!r})"),
+                  re.compile(witness), 10)
+    except RuntimeError as exc:
+        assert str(exc) == "inside-VM native package stage failed: " + diagnostic.decode("ascii"), str(exc)
+    else:
+        raise AssertionError("the first complete guest error line did not fail the monitor")
+assert len(chunks) >= 5 and b"\r\n" in b"".join(chunks)
+assert diagnostic.decode("ascii") in stdout.getvalue()
+print("PASS: streamed failure retains the entire first split diagnostic, including stage and rc")
+
+# QEMU GET_ID returns at most VIRTIO_BLK_ID_BYTES from the configured
+# serial; emulate its bounded response and enforce matching guest guards.
+virtio_id_bytes = 20
+for serial_key, block in (("ROOT_VIRTIO_SERIAL", "vda"), ("BASELINE_VIRTIO_SERIAL", "vdb")):
+    serial_id = run_guest.__globals__[serial_key]
+    identity = serial_id.encode("ascii")
+    assert 0 < len(identity) <= virtio_id_bytes
+    observed = (identity + b"\x00")[:virtio_id_bytes].rstrip(b"\x00").decode("ascii")
+    assert f'test "$(cat /sys/class/block/{block}/serial)" = {observed}\n' in pkg.read_text()
+    assert f'serial={{{serial_key}}}' in (home / "install-software-vm-root.py").read_text()
+assert run_guest.__globals__["ROOT_VIRTIO_SERIAL"] != run_guest.__globals__["BASELINE_VIRTIO_SERIAL"]
+print("PASS: root and status virtio serial IDs survive the 20-byte ABI and match guest guards")
+
 # Exact-size, digest-bound status transport over the emulated second disk.
 reader = runpy.run_path(str(home / "install-software-vm-root.py"))["read_baseline_disk"]
 with tempfile.TemporaryDirectory(prefix="gcc-baseline-export-") as folder:
