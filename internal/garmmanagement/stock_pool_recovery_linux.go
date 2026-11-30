@@ -69,6 +69,14 @@ func (m *Manager) recoverStockOnboardingPool(ctx context.Context, scoped *garmap
 	rec.PoolFingerprint = observed.Pool.Fingerprint
 	record := encoded(rec)
 	err = m.journal.transaction(ctx, func(tx *sql.Tx) error {
+		// The open handle and initial binding were checked before network IO.
+		// Recheck the live journal under the same lock as settlement; a later
+		// read rejecting drift would otherwise leave a cleared write hold.
+		var lineage, identity string
+		if tx.QueryRow("SELECT lineage FROM journal_identity WHERE id=1").Scan(&lineage) != nil || lineage != rec.JournalLineage ||
+			tx.QueryRow("SELECT identity FROM binding WHERE id=1").Scan(&identity) != nil || identity != rec.ManagementIdentity {
+			return ErrJournal
+		}
 		result, e := tx.Exec("UPDATE intents SET state='confirmed',result_json=?,updated_at=? WHERE "+exact+" AND state='unknown' AND result_json=? AND "+evidence+"=1",
 			record, timestamp(), id, hash, repo, before, stockPoolStageReason, desired, raw, stockOnboardingValidatedACK)
 		if e != nil {
