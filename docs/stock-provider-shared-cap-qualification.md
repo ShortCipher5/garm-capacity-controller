@@ -36,6 +36,29 @@ saturation, or (b) an exact durable pre-dispatch refusal receipt validated at
 cleanup. Do not treat a timeout as proven refusal. A retry must remain
 guarded by the capacity ledger, independent of stock scheduling behavior.
 
+## Test MVP scope
+
+- The stock-mode plugin accepts the exact stock GARM v0.2.2 default Linux
+  bootstrap payload for a pool without a configured proxy. Other bootstrap
+  templates and configured proxies are not qualified.
+- A verified create waiting for an outstanding grant can briefly wait before
+  dispatch. The wait is bounded to eight seconds, and only a new durable grant
+  batch is a reason to try the ordinary atomic admission again. This does not
+  replay an Incus POST. Sustained saturation still fails, and a failed cleanup
+  is not translated into a proven absent instance.
+- Read-only original-incarnation reobservation uses the immutable create
+  journal and pinned daemon/project; a same-name replacement is not accepted.
+  It is deliberately not a deletion permit or credit release. Its create
+  evidence is only qualified for the explicitly supported Incus version.
+- The [read-only witness](../deploy/runtime/trusted-job-recovery/stock-pair.md)
+  checks that the exact GitHub job completes across a sampled one-slot
+  contention window. Corroborate it with the provider's full create/delete
+  record to exclude transient extra allocations or manual intervention.
+
+The current runtime guard remains enabled. A real candidate still needs an
+independently verified sole writer and authenticated physical retirement.
+Do not point the offline fixture at an enrolled host or bypass that guard.
+
 ## Acceptance matrix
 
 - Two test repositories, ordinary pools, matching workflow labels, zero idle

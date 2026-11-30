@@ -171,7 +171,7 @@ func run(ctx context.Context, getenv func(string) string, input io.Reader, outpu
 		return 0
 	case "CreateInstance":
 		var request common.BootstrapInstance
-		if gatewayrpc.Decode(input, &request) != nil || request.PoolID != pool {
+		if decodeBootstrap(input, &request, config.CreateOrigin == "stock-provider-v1") != nil || request.PoolID != pool {
 			return 1
 		}
 		var instance common.ProviderInstance

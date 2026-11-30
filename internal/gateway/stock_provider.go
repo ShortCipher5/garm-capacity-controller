@@ -105,7 +105,7 @@ func (f *Facade) CreateStockProvider(ctx context.Context, b common.BootstrapInst
 		return empty, ErrPolicy
 	}
 	var userdata string
-	if bootstrapMode == "stock-154638445-linux-wrapper/safe-v1" {
+	if bootstrapMode == "stock-154638445-linux-wrapper/safe-v1" || bootstrapMode == stock022Mode {
 		var normalized struct {
 			Wrapper []byte `json:"runner_install_template"`
 		}
@@ -120,7 +120,7 @@ func (f *Facade) CreateStockProvider(ctx context.Context, b common.BootstrapInst
 	if err != nil {
 		return empty, ErrPolicy
 	}
-	plan, err := f.store.AdmitStockProviderPlacement(ctx, admission.PlacementRequest{Key: req.Key, Pool: req.Pool, Resources: req.Resources, Execution: executionImage(f.controller, b.Name, policy), Hosts: append([]string(nil), policy.Hosts...), Strategy: policy.Strategy}, authority, digest)
+	plan, err := f.store.AwaitStockProviderPlacement(ctx, admission.PlacementRequest{Key: req.Key, Pool: req.Pool, Resources: req.Resources, Execution: executionImage(f.controller, b.Name, policy), Hosts: append([]string(nil), policy.Hosts...), Strategy: policy.Strategy}, authority, digest)
 	if err != nil || !f.planAllowed(ctx, plan) {
 		return empty, ErrUnavailable
 	}

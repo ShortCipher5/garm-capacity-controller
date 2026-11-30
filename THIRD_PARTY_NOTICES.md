@@ -13,6 +13,12 @@ file notices and third-party terms remain applicable.
 
 ## Garm and garm-provider-common
 
+- `internal/gateway/stocktemplates/garm-v0.2.2-linux-wrapper.tmpl` is an
+  unmodified copy of the [stock v0.2.2 Linux template](https://github.com/cloudbase/garm/blob/fdb779af3b7e467cb71c6a77be2187e41bdfcef8/internal/templates/userdata/linux_wrapper.tmpl),
+  [Apache-2.0](https://github.com/cloudbase/garm/blob/fdb779af3b7e467cb71c6a77be2187e41bdfcef8/LICENSE).
+  It identifies the no-proxy stock wire format by exact comparison; only the
+  independently rendered controller-owned wrapper is sent to a guest.
+
 - Garm source: <https://github.com/cloudbase/garm/tree/154638445c3949c1958b01812f69d9a1e4d82684>.
 - Garm license: [pinned upstream LICENSE](https://github.com/cloudbase/garm/blob/154638445c3949c1958b01812f69d9a1e4d82684/LICENSE), Apache 2.0, reproduced in this repository's LICENSE.
 - Garm file copyrights relevant to modified existing files include `Copyright

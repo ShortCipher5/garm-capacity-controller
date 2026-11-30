@@ -71,6 +71,27 @@ func TestStockSeparateLeafAndExactPoolWire(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	// The stock plugin is allowed ONE request: do not simulate GARM retrying
+	// Create after an error. Wait for its first admission denial before
+	// issuing a grant, and prove it completes without a cleanup round-trip.
+	waitCtx, stopWaiting := context.WithTimeout(context.Background(), 12*time.Second)
+	defer stopWaiting()
+	done := make(chan error, 1)
+	go func() { _, e := client.CreateStockProvider(waitCtx, input); done <- e }()
+	before := state.Sequence
+	for state.Sequence == before {
+		if waitCtx.Err() != nil {
+			t.Fatal("wire call did not reach admission")
+		}
+		time.Sleep(10 * time.Millisecond)
+		state, e = store.ReadBrokerGrantState(waitCtx)
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	if b.creates.Load() != 0 {
+		t.Fatal("waiter dispatched before grant")
+	}
 	binding, e := store.LookupHostBinding(context.Background(), "a")
 	if e != nil {
 		t.Fatal(e)
@@ -78,6 +99,9 @@ func TestStockSeparateLeafAndExactPoolWire(t *testing.T) {
 	_, e = store.IssueBrokerGrants(context.Background(), admission.BrokerGrantBatch{ID: strings.Repeat("c", 64), ExpectedSequence: state.Sequence, PolicyRevision: state.Policy.Revision, Grants: []admission.BrokerGrantSpec{{Authority: admission.StockProviderAuthority{Controller: scope.Controller, PoolID: scope.PoolID, ProviderName: scope.ProviderName, ClientFingerprint: scope.ClientFingerprint}, Host: "a", HostBindingSequence: binding.Sequence, Resources: admission.Resources{CPU: 1000, RAM: 1024, Runners: 1}, Execution: admission.ExecutionImage{Controller: "controller-a", Flavor: "small", Image: "linux", Fingerprint: strings.Repeat("a", 64), Profiles: []string{"base"}, Type: "container", Arch: "amd64"}, ExpiresAt: time.Now().Add(time.Hour)}}})
 	if e != nil {
 		t.Fatal(e)
+	}
+	if e = <-done; e != nil {
+		t.Fatalf("single stock create did not wait for grant: %v", e)
 	}
 	for i := 0; i < 2; i++ {
 		if _, e = client.CreateStockProvider(context.Background(), input); e != nil {
