@@ -35,6 +35,10 @@ jobs:
           python3 -B -m unittest discover -s deploy/runtime/trusted-job-recovery -p 'test_*.py' -v
       - run: go vet ./...
       - run: go test -race -count=1 ./...
+      - name: Exercise isolated guarded enrollment and capsule readback (not host qualification)
+        run: |
+          go vet -tags guardedqualification ./internal/nativeapi ./internal/nativecontrol
+          go test -race -tags guardedqualification -count=1 -timeout=90s -run '^TestGuarded(DisposablePair|CapsuleReadbackAcrossNativePeer)$' ./internal/nativeapi ./internal/nativecontrol
       - name: Require actual Unix packet sender credentials and pidfd
         env:
           GCC_SENDER_PIDFD_TESTS: "1"

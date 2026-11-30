@@ -48,19 +48,20 @@ func makeDisposableClaims(ctx context.Context, s *admission.SQLiteStore, binding
 // actual private native client. It cannot initialize a journal, adopt a daemon,
 // select a weaker scope check, or expose ordinary execution routes. After
 // Server.Shutdown the caller closes resources with cleanup.
-func makeDisposableOwner(ctx context.Context, api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string, binding admission.NativeDomainBinding, checkpointPath, journalPath, lineage string) (*http.Server, func(), error) {
-	if ctx == nil || ctx.Err() != nil || api == nil || claims == nil || binding.Sequence <= 0 || binding.Spec.HostBindingSequence <= 0 || binding.Spec.Controller == "" || binding.Spec.Host == "" || binding.Spec.DomainID != policy.DomainID() || binding.Spec.PolicyDigest != policy.Digest() || binding.Spec.OwnerClientLeaf != fingerprint(claimTLS) || binding.Spec.OwnerServerLeaf != fingerprint(serverTLS) || api.CheckBoundary(ctx) != nil {
+func makeDisposableOwner(ctx context.Context, api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string, binding admission.NativeDomainBinding, pins nativeapi.GuardedCapsulePins, checkpointPath, journalPath, lineage string) (*http.Server, func(), error) {
+	if ctx == nil || ctx.Err() != nil || api == nil || claims == nil || binding.Sequence <= 0 || binding.Spec.HostBindingSequence <= 0 || binding.Spec.Controller == "" || binding.Spec.Host == "" || binding.Spec.DomainID != policy.DomainID() || binding.Spec.PolicyDigest != policy.Digest() || binding.Spec.OwnerClientLeaf != fingerprint(claimTLS) || binding.Spec.OwnerServerLeaf != fingerprint(serverTLS) || pins.Domain != binding.Spec.DomainID || pins.Policy != binding.Spec.PolicyDigest {
 		return nil, nil, ErrControl
 	}
 	// Cgroup limits on a conventional standalone daemon are not capsule isolation.
 	// Require real device/egress/artifact observations; never substitute the
 	// paired declarations or a bare CheckBoundary result for these.
-	installed, e := api.Enforcement(ctx)
-	if e != nil || installed.CapsuleBirthID != binding.Spec.DomainID {
+	id, e := api.ObserveGuardedCapsule(ctx, pins)
+	if e != nil || !id.Valid() || id.DomainID() != binding.Spec.DomainID {
 		return nil, nil, ErrControl
 	}
-	id, e := api.Identity(ctx)
-	if e != nil || !id.Valid() || id.DomainID() != binding.Spec.DomainID {
+	// A readback alone does not establish one native writer or independent
+	// restoration. Preserve the mutation boundary even after verified discovery.
+	if api.CheckBoundary(ctx) != nil {
 		return nil, nil, ErrControl
 	}
 	ck, e := openNativeCreateCheckpoint(checkpointPath, binding.Spec.DomainID, binding.Spec.PolicyDigest, binding.Spec.OwnerServerLeaf)

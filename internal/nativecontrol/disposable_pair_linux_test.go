@@ -157,7 +157,7 @@ func TestGuardedDisposablePair(t *testing.T) {
 	if _, e = makeDisposableClaims(ctx, s, binding, creds, h("wrong-tls")); e == nil {
 		t.Fatal("wrong central identity accepted")
 	}
-	if sv, cleanup, e := makeDisposableOwner(ctx, &nativeapi.Client{}, nativeapi.Policy{}, nil, nil, nil, nil, nil, "", binding, "", "", ""); e == nil || sv != nil || cleanup != nil {
+	if sv, cleanup, e := makeDisposableOwner(ctx, &nativeapi.Client{}, nativeapi.Policy{}, nil, nil, nil, nil, nil, "", binding, nativeapi.GuardedCapsulePins{}, "", "", ""); e == nil || sv != nil || cleanup != nil {
 		t.Fatal("absent sealed native client permitted service")
 	}
 }
