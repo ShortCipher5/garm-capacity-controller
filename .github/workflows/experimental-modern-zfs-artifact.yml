@@ -33,11 +33,11 @@ jobs:
           go test -c -o "$RUNNER_TEMP/gcc-modern-artifact.test" ./internal/nativezfs
           go build -o "$RUNNER_TEMP/gcc-modern-zfs-exec" ./cmd/capacity-native-zfs-exec
           go build -o "$RUNNER_TEMP/gcc-modern-quota-read" ./cmd/capacity-quota-read
-      - name: Exercise modern OpenZFS artifact primitives on disposable storage
+      - name: Exercise modern OpenZFS artifact and delegated-runtime primitives
         run: |
           bash deploy/runtime/hosted-incus/exact-noble-modern-artifact.sh \
             "$RUNNER_TEMP/gcc-modern-artifact.test" "$RUNNER_TEMP/gcc-modern-zfs-exec" "$RUNNER_TEMP/gcc-modern-quota-read"
       - name: Record qualification boundary
         if: always()
         run: |
-          echo 'Experiment only: host artifact primitives, not user-namespace delegation or production qualification.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Experiment only: host artifact and mapped runtime storage primitives, not protected capsule admission or production qualification.' >> "$GITHUB_STEP_SUMMARY"
