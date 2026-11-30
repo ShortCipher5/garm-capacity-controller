@@ -11,17 +11,22 @@ import (
 // about current guest processes, surviving storage, assignment closure or
 // independent writer fencing. It cannot be passed to ReleaseRetiredSlot.
 type NativeRetirementHistory struct {
-	digest string
+	digest  string
+	deleted NativeRetirementReceipt
 }
 
 // Digest identifies the exact durable observations, not a fresh permission.
 func (h NativeRetirementHistory) Digest() string { return h.digest }
 
+// DeleteReceipt identifies the immutable terminal record for the existing retained-
+// observations reader. It is not a new claim or current absence evidence.
+func (h NativeRetirementHistory) DeleteReceipt() NativeRetirementReceipt { return h.deleted }
+
 // LookupNativeRetirementHistory requires the caller's original hold and
 // permit together. No input from GARM's current inventory, operator flags,
 // name lookups or synthetic DELETE acknowledgements is accepted.
 func (s *SQLiteStore) LookupNativeRetirementHistory(ctx context.Context, permit, requestKey string) (NativeRetirementHistory, error) {
-	if s == nil || ctx == nil || !bindingFingerprint(requestKey) || !bindingFingerprint(permit) {
+	if s == nil || ctx == nil || !bindingFingerprint(requestKey) || len(permit) != 32 {
 		return NativeRetirementHistory{}, ErrRetirementAuthority
 	}
 	var history NativeRetirementHistory
@@ -95,5 +100,5 @@ func nativeRetirementHistory(tx *sql.Tx, permit, requestKey string) (NativeRetir
 	if err != nil {
 		return NativeRetirementHistory{}, err
 	}
-	return NativeRetirementHistory{digest: digest}, nil
+	return NativeRetirementHistory{digest: digest, deleted: chain[1].Terminal}, nil
 }
