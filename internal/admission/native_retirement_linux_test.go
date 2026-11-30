@@ -172,9 +172,59 @@ func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, jour
 	if e = record(deleted, "accepted", deleteID); e != nil {
 		t.Fatal(e)
 	}
+	// A DELETE accepted response (including a reply lost before the native
+	// terminal state) does not make a historical completion chain.
+	denyHistory := func(request string) {
+		t.Helper()
+		if h, err := s.LookupNativeRetirementHistory(ctx, permit, request); err == nil || h.Digest() != "" {
+			t.Fatal("incomplete or foreign retirement history", h, err)
+		}
+	}
+	denyHistory(intent.RequestKey)
+
+	// Exercise a second, independent terminal outcome without replaying a
+	// writer or changing the existing unknown-outcome fixture. This is a
+	// synthetic row inside a transaction that is always rolled back.
+	fixtureRollback := errors.New("roll back positive history fixture")
+	if err := s.transaction(ctx, func(tx *sql.Tx) error {
+		terminal, err := nativeRetirementReceipt(tx, deleted.ID, "accepted")
+		if err != nil {
+			return err
+		}
+		terminal.Record.Outcome = "succeeded"
+		raw, hash, err := nativeJSON(terminal)
+		if err != nil {
+			return err
+		}
+		seq, err := nativeAuditSequence(tx, "native_retirement_recorded", deleted.ID+":succeeded", s.now())
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec("INSERT INTO native_retirement_receipts VALUES(?,?,?,?,?,?,?)", deleted.ID, "succeeded", deleteID, intent.DomainID, raw, hash, seq); err != nil {
+			return err
+		}
+		h, err := nativeRetirementHistory(tx, permit, intent.RequestKey)
+		if err != nil || !bindingFingerprint(h.Digest()) {
+			return errors.New("valid exact retirement history rejected")
+		}
+		replay, err := nativeRetirementHistory(tx, permit, intent.RequestKey)
+		if err != nil || replay != h {
+			return errors.New("unstable historical replay")
+		}
+		if foreign, err := nativeRetirementHistory(tx, permit, strings.Repeat("f", 64)); err == nil || foreign.Digest() != "" {
+			return errors.New("foreign hold got historical witness")
+		}
+		if _, err := releaseRecord(tx, intent.RequestKey); !errors.Is(err, sql.ErrNoRows) {
+			return errors.New("historical witness released capacity")
+		}
+		return fixtureRollback
+	}); !errors.Is(err, fixtureRollback) {
+		t.Fatal("positive retirement history fixture:", err)
+	}
 	if e = record(deleted, "unknown", deleteID); e != nil {
 		t.Fatal(e)
 	}
+	denyHistory(intent.RequestKey)
 	if e = record(deleted, "succeeded", deleteID); e == nil {
 		t.Fatal("unknown upgraded")
 	}
