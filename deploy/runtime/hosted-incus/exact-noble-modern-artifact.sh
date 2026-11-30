@@ -21,7 +21,7 @@ observed=$(timeout 12 sudo -n zfs version)
 registry=/var/lib/garm-capacity
 mount=/run/garm-ctl
 [[ ! -e $registry && ! -L $registry && ! -e $mount && ! -L $mount ]]
-work=$(sudo -n mktemp -d /run/gcc-zfs-artifact.XXXXXXXX)
+work=$(sudo -n mktemp -d /var/lib/gcc-zfs-artifact.XXXXXXXX)
 suffix=${work##*.}; pool=gccartifact-${suffix,,}
 pool_created=false
 registry_created=false

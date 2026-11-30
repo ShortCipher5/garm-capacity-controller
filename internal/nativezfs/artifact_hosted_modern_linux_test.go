@@ -23,7 +23,7 @@ func TestHostedModernArtifactPrimitives(t *testing.T) {
 		t.Skip("requires disposable modern OpenZFS fixture")
 	}
 	dir, pool := os.Getenv("GCC_MODERN_ZFS_ARTIFACTS"), os.Getenv("GCC_MODERN_ZFS_POOL")
-	if os.Geteuid() != 0 || !regexp.MustCompile(`^/run/gcc-zfs-artifact\.[A-Za-z0-9]{8}$`).MatchString(dir) ||
+	if os.Geteuid() != 0 || !regexp.MustCompile(`^/var/lib/gcc-zfs-artifact\.[A-Za-z0-9]{8}$`).MatchString(dir) ||
 		!regexp.MustCompile(`^gccartifact-[a-z0-9]{8}$`).MatchString(pool) {
 		t.Fatal("invalid disposable ZFS fixture")
 	}
