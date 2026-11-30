@@ -1,0 +1,36 @@
+name: Native private local socket boundary
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/native-private-socket.yml'
+      - 'internal/nativedomain/**'
+      - 'go.mod'
+      - 'go.sum'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  hosted-socket:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Run ordinary domain race suite
+        run: go test -race -count=1 ./internal/nativedomain
+      - name: Verify unprivileged socket exclusion and positive reachability control
+        run: |
+          set -euo pipefail
+          binary="$RUNNER_TEMP/native-private-socket.test"
+          go test -c -o "$binary" ./internal/nativedomain
+          sudo -n -- "$binary" -test.v -test.run '^TestPrivateDomainSocketRejectsUnprivilegedProcess$'
+      - name: Record scope
+        if: always()
+        run: |
+          echo 'Local Unix socket DAC fixture only: no Incus daemon, remote service, no-replace, restart, enrollment, write or release qualification.' >> "$GITHUB_STEP_SUMMARY"
