@@ -63,6 +63,7 @@ type stockRepoEnrollment interface {
 	ConfirmStockRepository(context.Context, int64, string, bool) (garmmanagement.RepositoryEnrollment, error)
 	StageStockRepositoryPool(context.Context, int64, string, bool) (garmmanagement.StockRepositoryPoolProof, error)
 	RecordStockRepositoryBudget(context.Context, garmmanagement.StockRepositoryPoolProof, int64) error
+	RecordStockRepositoryPoolEnable(context.Context, garmmanagement.StockRepositoryPoolProof, string, int64) (garmmanagement.Intent, error)
 }
 
 func (j *journalledGarm) StockRepositoryEnrollmentEnabled() bool {
@@ -81,6 +82,10 @@ func (j *journalledGarm) StageStockRepositoryPool(ctx context.Context, id int64,
 
 func (j *journalledGarm) RecordStockRepositoryBudget(ctx context.Context, pool garmmanagement.StockRepositoryPoolProof, rev int64) error {
 	return j.manager.RecordStockRepositoryBudget(ctx, pool, rev)
+}
+
+func (j *journalledGarm) RecordStockRepositoryPoolEnable(ctx context.Context, pool garmmanagement.StockRepositoryPoolProof, membership string, policyRevision int64) (garmmanagement.Intent, error) {
+	return j.manager.RecordStockRepositoryPoolEnable(ctx, pool, membership, policyRevision)
 }
 
 func (h *Handler) repositoryEnrollment() stockRepoEnrollment {
@@ -176,6 +181,7 @@ func (h *Handler) serveStockRepositoryEnrollment(w http.ResponseWriter, r *http.
 		}
 		var plan admission.RepositoryPoolPromotion
 		var target admission.RepositoryPoolTarget
+		var enableIntent map[string]any
 		err := b.WithReviewedStockBudget(ctx, id, in.Revision, func(t admission.RepositoryPoolTarget) error {
 			if t.GitHubID != id || t.Recipe != in.Revision {
 				return admission.ErrRepositoryFence
@@ -226,12 +232,29 @@ func (h *Handler) serveStockRepositoryEnrollment(w http.ResponseWriter, r *http.
 		}
 		if err == nil && target.GitHubID == id {
 			plan, err = h.store.RepositoryMembership(ctx, target, confirmedRepositoryFence{h.repositoryFence, b}, in.Promotion, in.Action == "promote")
+			if err == nil && in.Action == "promote" {
+				// The membership is committed; the pool still needs an upstream
+				// enable that no qualified adapter can dispatch on this release.
+				// Journal the unresolved intent so a restart or a future adapter
+				// cannot lose or duplicate the activation todo.
+				intent, e := s.RecordStockRepositoryPoolEnable(ctx, garmmanagement.StockRepositoryPoolProof{RepositoryID: target.Repository, PoolID: target.Pool, GroupID: target.Group, StageRequestID: target.Stage}, plan.Revision, plan.PolicyRevision)
+				if e != nil {
+					h.audit("promoted repository pool enable intent not journaled")
+					fail(503, "pool membership committed, but the enable intent could not be journaled; reconcile the journal before activation")
+					return
+				}
+				enableIntent = map[string]any{"request_id": intent.RequestID, "state": intent.State}
+			}
 		}
 		if err != nil || plan.Revision == "" {
 			fail(409, "membership was not confirmed; refresh the staged pool, current policy and qualified handoff")
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"github_id": in.ID, "pool_id": target.Pool, "repository_id": target.Repository, "group_id": target.Group, "promotion_revision": plan.Revision, "budget_policy_revision": plan.PolicyRevision, "max_runners": plan.MaxRunners, "budget_attached": in.Action == "promote", "active": false})
+		result := map[string]any{"github_id": in.ID, "pool_id": target.Pool, "repository_id": target.Repository, "group_id": target.Group, "promotion_revision": plan.Revision, "budget_policy_revision": plan.PolicyRevision, "max_runners": plan.MaxRunners, "budget_attached": in.Action == "promote", "active": false}
+		if enableIntent != nil {
+			result["enable_intent"] = enableIntent
+		}
+		_ = json.NewEncoder(w).Encode(result)
 		return
 	}
 	if in.Action == "review" && in.Revision == "" && in.PolicyRevision == nil {

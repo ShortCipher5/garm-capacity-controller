@@ -21,6 +21,7 @@ type stockRepoEnrollmentFixture struct {
 	GarmManager
 	calls        int
 	budgetWrites int
+	enableWrites int
 	confirmErr   error
 	// unresolvedLabels simulates a pinned pool that no longer resolves the
 	// reviewed workflow labels; stagedAhead simulates a staged revision newer
@@ -66,6 +67,16 @@ func (s *stockRepoEnrollmentFixture) RecordStockRepositoryBudget(_ context.Conte
 	s.budgetWrites++
 	return nil
 }
+
+func (s *stockRepoEnrollmentFixture) RecordStockRepositoryPoolEnable(_ context.Context, p garmmanagement.StockRepositoryPoolProof, membership string, rev int64) (garmmanagement.Intent, error) {
+	if p.PoolID != fixtureStockPool || p.RepositoryID != fixtureStockRepo || p.GroupID != fixtureStockGroup || len(membership) != 64 || rev < 1 {
+		return garmmanagement.Intent{}, errors.New("invalid enable intent")
+	}
+	s.enableWrites++
+	return garmmanagement.Intent{RequestID: stockPoolEnableFixtureID, State: "pending"}, nil
+}
+
+const stockPoolEnableFixtureID = "55555555-5555-4555-8555-555555555555"
 
 func TestStockRepositoryRouteRequiresWriteRoleAndSameOrigin(t *testing.T) {
 	h, store, ro := fixture(t)
