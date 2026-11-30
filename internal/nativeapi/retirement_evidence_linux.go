@@ -4,6 +4,7 @@ package nativeapi
 
 import (
 	"context"
+	"strings"
 	"time"
 )
 
@@ -21,8 +22,25 @@ type RetirementEvidence struct {
 
 func (o RetirementEvidence) Fresh() bool {
 	age := time.Since(o.began)
-	return !o.began.IsZero() && age >= 0 && age <= 5*time.Second && o.absent.Valid() && o.absent.ResourceID() == o.deleted.ResourceID() && o.deleted.Valid() && o.deleted.Step() == "delete" && o.deleted.Outcome() == "succeeded" && o.namespace.Terminated() && o.storage.Accounting().Fresh() && o.namespace.ResourceID() == o.deleted.ResourceID() && o.storage.ResourceID() == o.deleted.ResourceID() && o.namespace.DomainID() == o.storage.DomainID() && o.namespace.PolicyDigest() == o.storage.PolicyDigest() && o.namespace.Name() == o.storage.Name()
+	return !o.began.IsZero() && age >= 0 && age <= 5*time.Second && o.absent.Valid() && o.absent.ResourceID() == o.deleted.ResourceID() && o.deleted.Valid() && o.deleted.Step() == "delete" && o.deleted.Outcome() == "succeeded" && o.namespace.Terminated() && o.storage.matchesOriginalDeletion(o.deleted) && o.namespace.ResourceID() == o.deleted.ResourceID() && o.storage.ResourceID() == o.deleted.ResourceID() && o.namespace.DomainID() == o.storage.DomainID() && o.namespace.PolicyDigest() == o.storage.PolicyDigest() && o.namespace.Name() == o.storage.Name()
 }
+
+// matchesOriginalDeletion binds the original pre-START storage lifetime to the
+// exact terminal operation. A UUID match, stable pool metrics or a missing
+// dataset name alone cannot stand in for the enrolled original dataset GUID.
+func (o StorageReclamationObservation) matchesOriginalDeletion(deleted RetirementOperation) bool {
+	identity := o.accounting.Identity()
+	root := o.accounting.RootAccounting()
+	return o.accounting.Fresh() && identity.Valid() && o.resource == deleted.ResourceID() &&
+		sameRetirementStorageIdentity(deleted.Dataset(), deleted.DatasetGUID(), identity.Dataset(), identity.GUID(), identity.Root(), identity.RootGUID(), root.Dataset(), root.GUID())
+}
+
+func sameRetirementStorageIdentity(originalName, originalGUID, absentName, absentGUID, observedRoot, observedRootGUID, accountedRoot, accountedRootGUID string) bool {
+	return originalName != "" && originalGUID != "" && observedRoot != "" && observedRootGUID != "" &&
+		strings.HasPrefix(originalName, observedRoot+"/") && originalName == absentName && originalGUID == absentGUID &&
+		observedRoot == accountedRoot && observedRootGUID == accountedRootGUID
+}
+
 func (o RetirementEvidence) InstanceAbsence() DeletedInstanceObservation {
 	if !o.Fresh() {
 		return DeletedInstanceObservation{}
@@ -77,7 +95,7 @@ func (c *Client) ObserveRetirementEvidence(ctx context.Context, p Prepared, dele
 		return RetirementEvidence{}, ErrNative
 	}
 	storage, e := c.ObserveStorageReclamation(ctx, p, tracker)
-	if e != nil || !storage.Accounting().Fresh() {
+	if e != nil || !storage.matchesOriginalDeletion(deleted) {
 		return RetirementEvidence{}, ErrNative
 	}
 	after, e := c.ObservePIDNamespaceTermination(ctx, p, guest)
