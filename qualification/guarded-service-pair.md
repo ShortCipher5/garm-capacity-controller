@@ -1,0 +1,36 @@
+# Disposable CREATE service-pair acceptance
+
+From a Linux checkout with CGO: `go test -tags guardedqualification -race
+./internal/nativecontrol -run '^TestGuardedDisposablePair$' -count=1`.
+To ship the same fixture separately, export the Docker target
+`guarded-pair-acceptance` and run `./guarded-pair.test
+-test.run '^TestGuardedDisposablePair$' -test.v` on a compatible disposable
+Linux host. This is a compiled test artifact, not a service or a live trial.
+It creates temporary keys, SQLite state and loopback listeners. No services are
+installed. Ordinary builds and routes are unchanged.
+
+The lab claims constructor resolves the existing domain binding from
+an unbound disposable SQLite ledger, verifies the exact controller TLS leaf,
+requires the enrolled owner's client leaf on every request, and exposes only
+consume-parent, claim-CREATE and final generation grant. The fixture enrolls
+through a fresh pinned observation, obtains an actual stock placement grant,
+and exercises all three over loopback mTLS using the real client. First burn
+succeeds, replay fails; ordinary listener has no final-grant route. No Incus
+mutation occurs.
+
+The isolated owner constructor requires an actual protected private native
+client, live boundary and capsule enforcement readback, and original daemon
+identity. It opens, never initializes, the original journal by exact lineage
+and derived scope; a used/stopped state cannot register. The guarded execution
+server owns the sole client slot and only accepts the existing guarded routes.
+No code in a production entrypoint calls either constructor.
+
+**Not yet installed:** this branch's conventional bounded-client check requires
+a Domain and old-style boundary, whereas the sealed capsule client contains
+a Running capsule instead. As a result the owner cannot complete a positive
+capsule startup with this build. Do not wire a bare CheckScope return in as a
+blanket replacement or weaken the default gate. A positive qualification needs
+scoped capsule readbacks (birth, original process and socket, cgroup limits,
+storage, device and egress), live exclusivity and independent restore custody,
+then exact original native operation evidence under loss/restart. No rollout,
+successor, release, or production grant is authorized.
