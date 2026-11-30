@@ -27,6 +27,7 @@ type WorkflowTrendsSnapshot struct {
 	proofs    []WorkflowHistoryProof
 	expiresAt time.Time
 	workflows []ObservedWorkflowTrend
+	targets   []HistoryExpectation
 }
 
 func (l WorkflowTrendsSnapshot) Current() bool {
@@ -112,6 +113,7 @@ func (s *BackgroundCycleHistory) SummarizeObservedTrends(ctx context.Context, cy
 			return fail()
 		}
 		lease.workflows = append(lease.workflows, got)
+		lease.targets = append(lease.targets, expected)
 		lease.proofs = append(lease.proofs, p)
 		if lease.expiresAt.IsZero() || p.wallDeadline.Before(lease.expiresAt) {
 			lease.expiresAt = p.wallDeadline

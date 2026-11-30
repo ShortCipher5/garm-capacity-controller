@@ -13,6 +13,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealthsource"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/workflowevidence"
 )
 
 const testUsageRefusal = "CI Health history startup refused: verified job-usage attachments are unavailable from documented sources"
@@ -146,6 +147,33 @@ func TestCIHealthUsageStartupFailsClosedWithoutQualifiedSource(t *testing.T) {
 		"CI Health history startup refused: reviewed history directory custody could not be verified" {
 		t.Fatalf("mismatched usage directory identity accepted: %v", err)
 	}
+	conf.CIHealth.Usage.Inode--
+	conf.EnableCIWorkflowResources = true
+	conf.CIHealth.WorkflowEvidence = &workflowevidence.Config{
+		RepositoryID: scope.RepositoryID,
+		WorkflowID:   scope.WorkflowID,
+		Metadata:     workflowevidence.Pin{Socket: "/private/fixture-metadata", PublicKey: strings.Repeat("a", 64), PeerUID: 59001},
+		Capture:      workflowevidence.Pin{Socket: "/private/fixture-capture", PublicKey: strings.Repeat("b", 64), PeerUID: 59002},
+	}
+	if err := validateCIHealthConfiguration(conf); err != nil {
+		t.Fatal("independent workflow and usage opt-ins did not compose statically", err)
+	}
+	both, err := buildCIHealth(conf, &f.demand)
+	if err != nil || both.sizing == nil {
+		t.Fatal("both opt-ins failed static runtime composition", err)
+	}
+	t.Cleanup(both.close)
+	if err := attachConfiguredCIHistory(ctx, conf, both); gatewayStartupFailureMessage(err) != testUsageRefusal ||
+		both.activeHistory() != nil || both.activeUsage() != nil || both.resourceSource.Load() != nil {
+		t.Fatal("signed workflow reader configuration must not qualify the sidecar or start an owner", err)
+	}
+	if f.reads.Load() != readsBefore {
+		t.Fatal("combined refusal polled GitHub timing")
+	}
+	if raw, err := os.ReadFile(sidecarPath); err != nil || string(raw) != emptySidecar {
+		t.Fatal("combined refusal changed the sidecar", err)
+	}
+
 }
 
 func TestCIHealthUsageOffByDefaultLeavesPlainTiming(t *testing.T) {
