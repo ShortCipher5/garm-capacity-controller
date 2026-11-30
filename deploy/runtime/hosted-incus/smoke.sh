@@ -104,9 +104,10 @@ sudo timeout --kill-after=10s 150s incus image copy "images:$fingerprint" local:
 owned_alias=true
 incus project create "$project" -c features.images=false -c limits.containers=1 >/dev/null
 owned_project=true
+# Names are now owned even if CREATE returns without a usable reply.
+owned_guest=true
 incus init "$fingerprint" "$guest" --storage "$pool" --project "$project" --no-profiles \
   -c limits.cpu=1 -c limits.memory=256MiB >/dev/null
-owned_guest=true
 incus query "/1.0/instances/$guest?project=$project" | python3 -c '
 import json, sys
 instance = json.load(sys.stdin)
@@ -185,7 +186,8 @@ grep -Eiq 'maximum number of (instances of type "?container|containers)' "$work/
 owned_other_guest=false
 incus stop "$guest" --project "$project"
 incus delete "$guest" --project "$project"
-[[ -z $(incus list --project "$project" --format csv -c n) ]]
+remaining=$(incus list --project "$project" --format csv -c n)
+[[ -z $remaining ]]
 # Use the same name to prove identity is not a name-based property.
 incus init "$fingerprint" "$guest" --storage "$pool" --project "$project" --no-profiles \
   -c limits.cpu=1 -c limits.memory=256MiB >/dev/null
