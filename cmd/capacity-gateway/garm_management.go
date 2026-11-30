@@ -41,6 +41,12 @@ type garmManagementConfiguration struct {
 	// instead of the legacy GET/fingerprint/PUT path. All other fields and
 	// scopes keep the legacy path. Off by default; construction fails closed.
 	ExperimentalConditionalSettings bool `json:"experimental_conditional_settings"`
+	// RepositoryPoolFence optionally names the independently qualified adapter
+	// allowed to install the repository pool promotion fence. No adapter is
+	// registered on this release: any present configuration is refused at
+	// startup, and with the field absent promotion stays disabled with its
+	// honest 409.
+	RepositoryPoolFence *repositoryPoolFenceConfiguration `json:"repository_pool_fence,omitempty"`
 }
 
 func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (adminview.GarmManager, func(), error) {
@@ -213,7 +219,8 @@ func validateGarmDiscoveryConfiguration(config *adminConfiguration) error {
 	if !m.DiscoveryOnly || m.ManagedSupervisor || config.EnableExperimentalGarmManagement ||
 		m.PolicyCapIntervalSeconds != 0 || m.ProxyServerKeyPin != "" || m.ControllerID != "" ||
 		len(m.PoolIDs) != 0 || len(m.RepositoryIDs) != 0 || m.Journal != "" || m.JournalLineage != "" ||
-		m.QualifiedAdmissionRouting || m.ExclusiveSettingsWriter || m.ExperimentalConditionalSettings {
+		m.QualifiedAdmissionRouting || m.ExclusiveSettingsWriter || m.ExperimentalConditionalSettings ||
+		m.RepositoryPoolFence != nil {
 		return adminview.ErrConfiguration
 	}
 	// Require only the settings runtime already needs to construct its

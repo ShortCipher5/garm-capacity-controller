@@ -224,6 +224,18 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 		cleanup()
 		return nil, noop, adminview.ErrConfiguration
 	}
+	// Exactly one seam installs the repository pool promotion fence, and only
+	// for a registered qualified adapter; otherwise the field stays nil and
+	// promotion of a staged pool keeps failing closed with its 409.
+	if fence, e := repositoryPoolFenceFor(config); e != nil {
+		cleanup()
+		return nil, noop, e
+	} else if fence != nil {
+		if err := handler.SetRepositoryPoolFence(fence); err != nil {
+			cleanup()
+			return nil, noop, err
+		}
+	}
 	if config.IncusOnboarding != nil {
 		if config.onboardingRuntime == nil {
 			cleanup()
