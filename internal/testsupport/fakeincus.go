@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,6 +68,7 @@ type FakeIncus struct {
 	createdAt        map[string]string
 	usage            map[string]fakeGuestUsage
 	hostResources    fakeHostResources
+	createTarget     string
 	guestVisible     bool
 	deleteFaulty     bool
 	waitFaulty       bool
@@ -212,6 +214,14 @@ func (f *FakeIncus) guestRow(name string) (map[string]any, bool) {
 	return map[string]any{"name": name, "status": "Running", "status_code": 103, "created_at": f.createdAt[name], "expanded_config": expanded}, true
 }
 
+// The fixture has one fixed create operation ID and models a single active
+// create at a time. Return its actual target, including stock-generated names.
+func (f *FakeIncus) createResource() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return "/1.0/instances/" + url.PathEscape(f.createTarget) + "?project=runners"
+}
+
 func (f *FakeIncus) serve(w http.ResponseWriter, r *http.Request) {
 	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
 		http.Error(w, "client certificate required", http.StatusUnauthorized)
@@ -233,6 +243,7 @@ func (f *FakeIncus) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		f.mu.Lock()
 		f.configs[body.Name] = body.Config
+		f.createTarget = body.Name
 		f.createdAt[body.Name] = time.Now().UTC().Format(time.RFC3339Nano)
 		f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"type": "async", "status_code": 100, "operation": "/1.0/operations/" + FakeIncusCreateOperation + "?project=runners", "metadata": map[string]any{"id": FakeIncusCreateOperation}})
@@ -302,9 +313,11 @@ func (f *FakeIncus) serve(w http.ResponseWriter, r *http.Request) {
 		f.AbsenceReads.Add(1)
 		f.writeSync(w, map[string]any{})
 	case "/1.0/operations/" + FakeIncusCreateOperation + "/wait":
-		f.writeSync(w, map[string]any{"id": FakeIncusCreateOperation, "status_code": 200, "resources": map[string][]string{"instances": {"/1.0/instances/runner-1?project=runners"}}})
+		target := f.createResource()
+		f.writeSync(w, map[string]any{"id": FakeIncusCreateOperation, "status_code": 200, "resources": map[string][]string{"instances": {target}}})
 	case "/1.0/operations/" + FakeIncusCreateOperation:
-		f.writeSync(w, map[string]any{"id": FakeIncusCreateOperation, "class": "task", "description": "Creating instance", "status_code": 200, "status": "Success", "err": "", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z", "resources": map[string][]string{"instances": {"/1.0/instances/runner-1?project=runners"}}, "metadata": map[string]any{"private": "private-operation-metadata"}})
+		target := f.createResource()
+		f.writeSync(w, map[string]any{"id": FakeIncusCreateOperation, "class": "task", "description": "Creating instance", "status_code": 200, "status": "Success", "err": "", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z", "resources": map[string][]string{"instances": {target}}, "metadata": map[string]any{"private": "private-operation-metadata"}})
 	case "/1.0/operations/" + FakeIncusDeleteOperation:
 		f.DeletePolls.Add(1)
 		f.mu.Lock()

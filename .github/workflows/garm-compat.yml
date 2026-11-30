@@ -59,3 +59,23 @@ jobs:
           test "$(git -C "$work" rev-parse HEAD)" = "$revision"
           bash integration/garm-v0.2.1/stock-source-regressions.sh "$work"
           test -z "$(git -C "$work" status --porcelain)"
+
+  garm-v022-installed-plugin-fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Exercise stock binary and installed plugin under one shared cap
+        env:
+          GOTOOLCHAIN: local
+        run: bash integration/stock-provider-installed/run.sh
+      - name: Record fixture evidence boundary
+        if: always()
+        run: |
+          echo 'This job runs the actual stock GARM and candidate plugin locally. Its forge and Incus backend are isolated protocol fixtures; it does not provision real GitHub runners or qualify installed retirement.' >> "$GITHUB_STEP_SUMMARY"

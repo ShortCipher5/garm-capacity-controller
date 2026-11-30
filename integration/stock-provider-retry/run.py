@@ -56,7 +56,7 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def test(binary, wd, forge, marker_mode=False):
+def test(binary, wd, forge, marker_mode=False, plugin_marker=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -126,6 +126,12 @@ exec_timeout_seconds = 2
                                           full_name="Loopback Test", password=password))
             token = api("POST", "auth/login", dict(username="probe", password=password))["token"]
             markers = [("DENIAL-PROBE-" + secrets.token_hex(16)) for _ in range(2)]
+            if plugin_marker:
+                # Mirror capacity-provider's actual non-secret stdout and static
+                # stderr bytes; no gateway credentials or real guests here.
+                markers = ["garm-capacity-no-dispatch-v1:" + secrets.token_hex(32),
+                           "capacity provider request unavailable\n"]
+                marker_mode = True
             if marker_mode:
                 # The temporary directory is mode 0700; nothing is printed or persisted.
                 (wd / "marker-mode").write_text(json.dumps([address, token, *markers]))
@@ -202,7 +208,10 @@ exec_timeout_seconds = 2
 def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("binary", type=Path, help="official GARM v0.2.2 linux-amd64 executable")
-    args.add_argument("--denial-marker", action="store_true", help="check provider_fault marker transport")
+    markers = args.add_mutually_exclusive_group()
+    markers.add_argument("--denial-marker", action="store_true", help="check provider_fault marker transport")
+    markers.add_argument("--plugin-denial-marker", action="store_true",
+                         help="verify the exact native plugin stdout/stderr error format")
     options = args.parse_args()
     binary = options.binary.resolve()
     with binary.open("rb") as reader:
@@ -213,7 +222,7 @@ def main():
             forge.origin = f"http://127.0.0.1:{forge.server_port}"
             threading.Thread(target=forge.serve_forever, daemon=True).start()
             try:
-                test(binary, Path(tmp), forge.origin, options.denial_marker)
+                test(binary, Path(tmp), forge.origin, options.denial_marker, options.plugin_denial_marker)
             finally:
                 forge.shutdown()
 

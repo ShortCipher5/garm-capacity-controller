@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -298,9 +300,10 @@ func nativeBridgeSetup(t *testing.T, mode string) nativeBridgeFixture {
 }
 
 func TestNativeStockBridgeUsesActualSourceAndCanonicalCoordinator(t *testing.T) {
-	for _, mode := range []string{"", "binding-drift", "create-drop", "source-pool", "source-agent"} {
+	for _, mode := range []string{"", "binding-drift", "create-drop", "source-pool", "source-agent", "stock-retry"} {
 		t.Run(mode, func(t *testing.T) {
 			f := nativeBridgeSetup(t, mode)
+			var fault atomic.Pointer[string]
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != "GET" {
 					t.Error("unexpected source mutation")
@@ -319,7 +322,12 @@ func TestNativeStockBridgeUsesActualSourceAndCanonicalCoordinator(t *testing.T) 
 					if mode == "source-pool" {
 						pool = bridgeRepo
 					}
-					json.NewEncoder(w).Encode(map[string]any{"id": "99999999-9999-4999-8999-999999999999", "name": "runner-test", "pool_id": pool, "provider_name": "stock", "agent_id": 123, "status": "creating", "runner_status": "pending"})
+					row := map[string]any{"id": "99999999-9999-4999-8999-999999999999", "name": "runner-test", "pool_id": pool, "provider_name": "stock", "agent_id": 123, "status": "creating", "runner_status": "pending"}
+					if v := fault.Load(); v != nil {
+						row["status"] = "error"
+						row["provider_fault"] = []byte(*v)
+					}
+					json.NewEncoder(w).Encode(row)
 				case "/api/v1/metadata/credentials/runner":
 					if r.Header.Get("Authorization") != "Bearer instance-secret" {
 						t.Error("wrong metadata credential")
@@ -386,8 +394,52 @@ func TestNativeStockBridgeUsesActualSourceAndCanonicalCoordinator(t *testing.T) 
 			b.MetadataURL = server.URL + "/api/v1/metadata"
 			b.InstanceToken = "instance-secret"
 			b.OSType = common.Linux
+			if mode == "stock-retry" {
+				ctx := context.Background()
+				before, err := f.s.ReadBrokerGrantState(ctx)
+				if err != nil || len(before.Grants) != 1 {
+					t.Fatal(err)
+				}
+				grant := before.Grants[0]
+				if e = f.s.RetireUnusedBrokerGrant(ctx, grant.ID, false); e != nil {
+					t.Fatal(e)
+				}
+				_, e = facade.CreateStockProvider(ctx, b, f.auth)
+				var refusal admission.StockNoDispatch
+				if !errors.As(e, &refusal) {
+					t.Fatalf("no explicit refusal: %v", e)
+				}
+				if e = facade.AcknowledgeRetryCleanup(ctx, f.auth, b.Name); e == nil {
+					t.Fatal("immediate cleanup before error was acknowledged")
+				}
+				f.owner.mu.Lock()
+				calls := f.owner.createCalls
+				f.owner.mu.Unlock()
+				if calls != 0 {
+					t.Fatal("refused create touched native owner")
+				}
+				msg := "provider binary failed with stdout: " + stockidentity.NoDispatchMarkerPrefix + refusal.Marker + "; stderr: capacity provider request unavailable\n: exit status 1"
+				fault.Store(&msg)
+				if e = facade.AcknowledgeRetryCleanup(ctx, f.auth, b.Name); e == nil {
+					t.Fatal("drained the stock retry budget while saturated")
+				}
+				state, err := f.s.ReadBrokerGrantState(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, e = f.s.IssueBrokerGrants(ctx, admission.BrokerGrantBatch{ID: strings.Repeat("a", 64), ExpectedSequence: state.Sequence, PolicyRevision: state.Policy.Revision, Grants: []admission.BrokerGrantSpec{grant.Spec}}); e != nil {
+					t.Fatal(e)
+				}
+				if e = facade.AcknowledgeRetryCleanup(ctx, f.auth, b.Name); e != nil {
+					t.Fatal("matching denial did not unblock", e)
+				}
+				if e = facade.AcknowledgeRetryCleanup(ctx, f.auth, b.Name); e == nil {
+					t.Fatal("duplicate ACK")
+				}
+				fault.Store(nil)
+			}
 			result, e := facade.CreateStockProvider(context.Background(), b, f.auth)
-			if mode == "" {
+			if mode == "" || mode == "stock-retry" {
 				if e != nil || result.Status != common.InstanceRunning || result.ProviderID != b.Name {
 					t.Fatal(result, e)
 				}

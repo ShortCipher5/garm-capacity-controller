@@ -66,3 +66,7 @@ the time of the Delete; it does not recommend sharing admin credentials with
 a real provider. Provider stdout and stderr can appear in stock diagnostic
 logs; never put a secret in a marker. This is a correlation transport, and
 provider output by itself is never proof of no dispatch or deletion authority.
+
+Run `python3 integration/stock-provider-retry/run.py "$work/garm" --plugin-denial-marker` to verify the exact plugin diagnostic format, including stderr newline and the exit-code suffix, against the stock binary.
+
+See [native pre-dispatch recovery](../../docs/stock-native-predispatch-retry.md) for the implemented offline gateway fence, operation ordering, tests and limits. The synthetic process fixture above is a separate proof.

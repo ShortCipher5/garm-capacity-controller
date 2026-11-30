@@ -55,9 +55,38 @@ guarded by the capacity ledger, independent of stock scheduling behavior.
   contention window. Corroborate it with the provider's full create/delete
   record to exclude transient extra allocations or manual intervention.
 
+For the protected native route, an exact pre-dispatch refusal can be sealed
+before reporting a nonsecret diagnostic marker. A later authenticated stock
+error row, matching ledger epoch and scope, and a currently redeemable grant
+are required to acknowledge that no create was sent. The marker alone cannot
+authorize an acknowledgement or be recovered from a timeout. An acknowledged
+refusal frees no reservation. The ordinary direct route does not synthesize
+this proof, and a lost ACK or a replaced row remains fail-closed. This finite
+handshake is not a guarantee of eventual scheduling for arbitrarily long
+shortages.
+
 The current runtime guard remains enabled. A real candidate still needs an
 independently verified sole writer and authenticated physical retirement.
 Do not point the offline fixture at an enrolled host or bypass that guard.
+
+## Installed fixture versus live proof
+
+The [installed two-pool fixture](../integration/stock-provider-installed/README.md)
+runs the released GARM server and the compiled plugin as separate processes
+using the real gateway, mTLS and ledger. Its forge and Incus backend are
+loopback fixtures. It proves the create wire, the one-cap accounting and
+observable refusal. It cannot prove real GitHub job assignment, Incus
+retirement, provider retry after a live shortage or release readiness.
+
+A confirmed stock Create with a real Incus evidence surface requires the
+original CREATE observation. Replays verify a fresh observation of the same
+running incarnation and do not resubmit the operation. A previously submitted
+DELETE can recover its exact retained terminal record after restart. If the
+operation was lost, expires or cannot be associated, leave the charge held.
+A successful operation named only by project and instance name cannot alone
+authorize deletion or slot release. Finish and independently exercise the
+host-side sole writer, original-incarnation mutation fence and verified job
+settlement before removing the default-off/live guard.
 
 ## Acceptance matrix
 

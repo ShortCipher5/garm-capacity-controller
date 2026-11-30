@@ -151,7 +151,12 @@ func (f *Facade) CreateStockProvider(ctx context.Context, b common.BootstrapInst
 		if _, e = f.verified(ctx, req, b.Name); e != nil {
 			return receipt, ErrUnavailable
 		}
-		if f.collectCreateEvidence(ctx, req, created) == createEvidenceWriterBlocked {
+		evidence := f.collectCreateEvidence(ctx, req, created)
+		_, requiresOrigin := f.hosts[req.Host].(createEvidenceBackend)
+		if evidence == createEvidenceWriterBlocked || (requiresOrigin && evidence != createEvidenceStored) {
+			// A provisioner with a real evidence surface cannot report a
+			// successful create from a mutable name and tags. The durable
+			// operation and reservation remain held for reconciliation.
 			return receipt, ErrUnavailable
 		}
 		receipt.State = "confirmed"
@@ -165,6 +170,24 @@ func (f *Facade) CreateStockProvider(ctx context.Context, b common.BootstrapInst
 		record, e := f.store.LookupDispatch(ctx, req.Key)
 		if e != nil || record.State != "confirmed" || record.ResourceID != b.Name || record.HostBindingSequence != binding.Sequence || record.StockProviderSequence <= 0 {
 			return empty, ErrUnavailable
+		}
+		// A matching name and mutable tags do not identify a previous guest.
+		// Evidence-capable providers must re-observe the original anchored
+		// incarnation; an unavailable source or an unknown outcome stays held.
+		// The simulated backends without an evidence surface remain offline-only.
+		backend := f.hosts[req.Host]
+		if _, recordsOrigin := backend.(createEvidenceBackend); recordsOrigin {
+			client, qualified := backend.(*incusapi.Client)
+			if !qualified {
+				return empty, ErrUnavailable
+			}
+			observed, e := f.store.ReobserveOriginalIncarnation(ctx, req.Key, client)
+			if e != nil || observed.InstanceStatus != 103 { // Incus Running
+				return empty, ErrUnavailable
+			}
+			// Use the same observation for identity and state rather than
+			// doing another name-only read after checking the original.
+			return common.ProviderInstance{ProviderID: b.Name, Name: b.Name, OSType: common.Linux, OSArch: policy.Arch, Status: common.InstanceRunning}, nil
 		}
 	}
 	if _, err = f.verified(ctx, req, b.Name); err != nil {

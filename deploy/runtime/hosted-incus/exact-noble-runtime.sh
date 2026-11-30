@@ -53,6 +53,16 @@ cleanup() {
     inc list --project "$project" --format=json |
       python3 -c 'import json,sys; sys.exit(any(x["name"]==sys.argv[1] for x in json.load(sys.stdin)))' "$guest" || cleanup_failed=1
   fi
+  if [[ $project_owned == true ]]; then
+    local extra="${guest}-original" entries
+    if entries=$(inc list --project "$project" --format=json); then
+      if jq -e --arg n "$extra" 'any(.[]; .name == $n)' <<< "$entries" >/dev/null; then
+        inc delete "$extra" --project "$project" --force >/dev/null || cleanup_failed=1
+      fi
+    else
+      cleanup_failed=1
+    fi
+  fi
   if [[ $project_owned == true ]]; then inc project delete "$project" >/dev/null || cleanup_failed=1; fi
   if [[ $image_owned == true ]]; then inc image delete "$alias" >/dev/null || cleanup_failed=1; fi
   if [[ $pool_owned == true ]]; then inc storage delete "$pool" >/dev/null || cleanup_failed=1; fi
@@ -213,3 +223,7 @@ PY
 echo 'PASS restricted native metrics identity: guest telemetry scoped, inventory and operations denied'
 timeout 90 "$test_binary" -test.run '^TestHostedIncusMetricsObserver702$' -test.v | tee "$work/metrics-reader.log"
 grep -Eq '^--- PASS: TestHostedIncusMetricsObserver702 \(' "$work/metrics-reader.log"
+
+# Exact async receipt and original authenticated operation capture; name-only records
+# never prove exclusive ownership or, on their own, permission to release capacity.
+timeout 160 python3 ./capture_original_702.py "$f" "$pool" "$test_binary"

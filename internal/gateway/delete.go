@@ -2,10 +2,13 @@ package gateway
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"strings"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
 )
 
 // DeletionOutcome is the durable disposition of one verified retirement
@@ -65,6 +68,21 @@ func (f *Facade) Delete(ctx context.Context, controller, pool, name string) (Del
 		return DeletionReceipt{}, ErrNotFound
 	}
 	if reservation.Request != req {
+		return DeletionReceipt{}, ErrUnavailable
+	}
+	// On a retry the instance may already be gone. Before consulting today's
+	// inventory, recover only an original durable receipt, never operate on a
+	// possible same-name replacement. No state here authorizes slot reuse.
+	previous, recoverErr := f.store.RecoverRetirement(ctx, req.Key)
+	if recoverErr == nil {
+		if previous.Intent.Request == req && previous.State == "submitted" {
+			if source, ok := f.hosts[req.Host].(*incusapi.Client); ok {
+				_, _ = f.store.RefreshSubmittedRetirement(ctx, req.Key, source)
+			}
+		}
+		return DeletionReceipt{}, ErrUnavailable
+	}
+	if !errors.Is(recoverErr, sql.ErrNoRows) {
 		return DeletionReceipt{}, ErrUnavailable
 	}
 	linked := 0

@@ -8,13 +8,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmprotocol"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 	common "github.com/cloudbase/garm-provider-common/params"
 )
 
@@ -181,6 +184,10 @@ func run(ctx context.Context, getenv func(string) string, input io.Reader, outpu
 			instance, err = client.Create(ctx, request)
 		}
 		if err != nil {
+			var denied admission.StockNoDispatch
+			if config.CreateOrigin == "stock-provider-v1" && errors.As(err, &denied) && stockidentity.ValidNoDispatchMarker(denied.Marker) {
+				_, _ = fmt.Fprint(output, stockidentity.NoDispatchMarkerPrefix+denied.Marker)
+			}
 			return 1
 		}
 		if json.NewEncoder(output).Encode(instance) != nil {
@@ -216,6 +223,22 @@ func run(ctx context.Context, getenv func(string) string, input io.Reader, outpu
 		}
 		response, err := client.Delete(ctx, gatewayrpc.DeletionRequest{Controller: config.Controller, Name: name, PoolID: pool})
 		if err != nil {
+			// No ordinary deletion result is repurposed. Use the separate stock
+			// credential and require an independent, positive no-dispatch ACK.
+			if config.CreateOrigin == "stock-provider-v1" && config.StockTLS != nil {
+				cert, e := securefiles.LoadTLS(*config.StockTLS)
+				if e != nil {
+					return 1
+				}
+				sc, e := gatewayrpc.NewClient(config.Gateway, cert)
+				if e != nil {
+					return 1
+				}
+				defer sc.Close()
+				if sc.ConfirmStockRetryCleanup(ctx, gatewayrpc.Identity{Name: name, PoolID: pool}) == nil {
+					return exitCodeNotFound
+				}
+			}
 			return 1
 		}
 		switch response.Outcome {

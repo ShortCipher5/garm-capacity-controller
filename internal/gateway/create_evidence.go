@@ -48,6 +48,10 @@ func (f *Facade) collectCreateEvidence(ctx context.Context, req admission.Reques
 		return outcome
 	}
 	source, ok := f.hosts[req.Host].(createEvidenceBackend)
+	if client, concrete := f.hosts[req.Host].(*incusapi.Client); concrete {
+		source = client.OriginalEvidenceReader()
+		ok = true
+	}
 	if !ok {
 		return missing(createEvidenceUnavailable)
 	}

@@ -83,6 +83,10 @@ func identityTime(fields map[string]json.RawMessage, key string) (time.Time, err
 // evidence contract is pinned to reported server_version exactly 6.0.4. Older,
 // newer or distribution-suffixed versions need explicit qualification first.
 func (c *Client) ObserveInstanceIdentity(ctx context.Context, expected IdentityExpectation) (VerifiedInstanceIdentity, error) {
+	return c.observeInstanceIdentity(ctx, expected, false)
+}
+
+func (c *Client) observeInstanceIdentity(ctx context.Context, expected IdentityExpectation, namedCapture bool) (VerifiedInstanceIdentity, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if !validIdentityExpectation(expected) {
@@ -92,7 +96,7 @@ func (c *Client) ObserveInstanceIdentity(ctx context.Context, expected IdentityE
 	if err != nil {
 		return VerifiedInstanceIdentity{}, err
 	}
-	if physical.ServerVersion() != "6.0.4" {
+	if !c.qualifiedObserver(physical, namedCapture) {
 		return VerifiedInstanceIdentity{}, ErrUnsupported
 	}
 	response, err := c.request(ctx, http.MethodGet, "/1.0/instances/"+expected.Name, nil, nil)
@@ -106,6 +110,21 @@ func (c *Client) ObserveInstanceIdentity(ctx context.Context, expected IdentityE
 	if err != nil {
 		return VerifiedInstanceIdentity{}, err
 	}
+	if physical.ServerVersion() == "7.0.2" {
+		if rejectFolded(fields, "type", "project") != nil {
+			return VerifiedInstanceIdentity{}, ErrResponse
+		}
+		instanceType, err := field[string](fields, "type")
+		if err != nil || instanceType != "container" {
+			return VerifiedInstanceIdentity{}, ErrUnsupported
+		}
+		if _, ok := fields["project"]; ok {
+			project, err := field[string](fields, "project")
+			if err != nil || project != c.project {
+				return VerifiedInstanceIdentity{}, ErrResponse
+			}
+		}
+	}
 	instance, err := parseInstance(response.metadata)
 	if err != nil {
 		return VerifiedInstanceIdentity{}, err
@@ -118,11 +137,11 @@ func (c *Client) ObserveInstanceIdentity(ctx context.Context, expected IdentityE
 		return VerifiedInstanceIdentity{}, err
 	}
 	uuid, err := field[string](config, "volatile.uuid")
-	if err != nil || !operationID(uuid) {
+	if err != nil || !operationID(uuid) || uuid == "00000000-0000-0000-0000-000000000000" {
 		return VerifiedInstanceIdentity{}, ErrResponse
 	}
 	generation, err := field[string](config, "volatile.uuid.generation")
-	if err != nil || !operationID(generation) {
+	if err != nil || !operationID(generation) || generation == "00000000-0000-0000-0000-000000000000" {
 		return VerifiedInstanceIdentity{}, ErrResponse
 	}
 	subject := InstanceIdentitySubject{BackendKeyFingerprint: physical.ServerKeyFingerprint(), OriginFingerprint: physical.OriginFingerprint(), ScopeFingerprint: physical.ScopeFingerprint(), ServerName: physical.ServerName(), ServerVersion: physical.ServerVersion(), Project: c.project, Name: expected.Name, UUID: uuid, Generation: generation, CreatedAt: createdAt, ControllerID: expected.ControllerID, PoolID: expected.PoolID, ReservationKey: expected.ReservationKey, CPUMillis: expected.CPUMillis, RAMMiB: expected.RAMMiB}
@@ -234,6 +253,10 @@ func (c *Client) exactEvidenceResource(raw string, expectedName string) error {
 // Create additionally reobserves the same incarnation. Delete does NOT translate
 // a later 404 into absence proof or bind its name-only resource to a UUID by fiat.
 func (c *Client) CaptureTerminalOperation(ctx context.Context, prior VerifiedInstanceIdentity, id string, kind RecoveryOperationKind) (TerminalOperationObservation, error) {
+	return c.captureTerminalOperation(ctx, prior, id, kind, false)
+}
+
+func (c *Client) captureTerminalOperation(ctx context.Context, prior VerifiedInstanceIdentity, id string, kind RecoveryOperationKind, namedCapture bool) (TerminalOperationObservation, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if !prior.Valid() || !operationID(id) || (kind != RecoveryCreate && kind != RecoveryDelete) || prior.data.Subject.Project != c.project {
@@ -243,76 +266,20 @@ func (c *Client) CaptureTerminalOperation(ctx context.Context, prior VerifiedIns
 	if err != nil {
 		return TerminalOperationObservation{}, err
 	}
-	if physical.ServerVersion() != "6.0.4" {
+	if !c.qualifiedObserver(physical, namedCapture) {
 		return TerminalOperationObservation{}, ErrUnsupported
 	}
 	if physical != prior.physical {
 		return TerminalOperationObservation{}, ErrResponse
 	}
-	response, err := c.request(ctx, http.MethodGet, "/1.0/operations/"+id, nil, nil)
+	record, err := c.readTerminalOperation(ctx, physical, id, kind, prior.data.Subject.Name)
 	if err != nil {
 		return TerminalOperationObservation{}, err
-	}
-	if response.kind != "sync" || response.serverKeyFingerprint != physical.ServerKeyFingerprint() {
-		return TerminalOperationObservation{}, ErrResponse
-	}
-	fields, err := exactTerminalOperationFields(response.metadata)
-	if err != nil {
-		return TerminalOperationObservation{}, err
-	}
-	returnedID, err := field[string](fields, "id")
-	if err != nil || returnedID != id {
-		return TerminalOperationObservation{}, ErrResponse
-	}
-	class, err := field[string](fields, "class")
-	if err != nil || class != "task" {
-		return TerminalOperationObservation{}, ErrResponse
-	}
-	description, err := field[string](fields, "description")
-	want := "Creating instance"
-	if kind == RecoveryDelete {
-		want = "Deleting instance"
-	}
-	if err != nil || description != want {
-		return TerminalOperationObservation{}, ErrResponse
-	}
-	status, err := field[int](fields, "status_code")
-	if err != nil {
-		return TerminalOperationObservation{}, err
-	}
-	if status != 200 {
-		return TerminalOperationObservation{}, ErrOperation
-	}
-	statusText, err := field[string](fields, "status")
-	if err != nil || statusText != "Success" {
-		return TerminalOperationObservation{}, ErrResponse
-	}
-	operationError, err := field[string](fields, "err")
-	if err != nil {
-		return TerminalOperationObservation{}, ErrResponse
-	}
-	if operationError != "" {
-		return TerminalOperationObservation{}, ErrOperation
-	}
-	resources, err := operationResources(fields)
-	if err != nil || len(resources) != 1 || len(resources["instances"]) != 1 {
-		return TerminalOperationObservation{}, ErrResponse
-	}
-	if c.exactEvidenceResource(resources["instances"][0], prior.data.Subject.Name) != nil {
-		return TerminalOperationObservation{}, ErrResponse
-	}
-	createdAt, err := identityTime(fields, "created_at")
-	if err != nil {
-		return TerminalOperationObservation{}, err
-	}
-	updatedAt, err := identityTime(fields, "updated_at")
-	if err != nil || updatedAt.Before(createdAt) {
-		return TerminalOperationObservation{}, ErrResponse
 	}
 	readback := false
 	if kind == RecoveryCreate {
 		subject := prior.data.Subject
-		current, err := c.ObserveInstanceIdentity(ctx, IdentityExpectation{Name: subject.Name, ControllerID: subject.ControllerID, PoolID: subject.PoolID, ReservationKey: subject.ReservationKey, CPUMillis: subject.CPUMillis, RAMMiB: subject.RAMMiB})
+		current, err := c.observeInstanceIdentity(ctx, IdentityExpectation{Name: subject.Name, ControllerID: subject.ControllerID, PoolID: subject.PoolID, ReservationKey: subject.ReservationKey, CPUMillis: subject.CPUMillis, RAMMiB: subject.RAMMiB}, namedCapture)
 		if err != nil {
 			return TerminalOperationObservation{}, err
 		}
@@ -321,6 +288,73 @@ func (c *Client) CaptureTerminalOperation(ctx context.Context, prior VerifiedIns
 		}
 		readback = true
 	}
-	record := TerminalOperationRecord{Identity: prior.data, OperationID: id, Kind: kind, Class: class, Description: description, StatusCode: status, CreatedAt: createdAt, UpdatedAt: updatedAt, CapturedAt: time.Now().UTC(), ResourceReadbackMatched: readback, RequiresExclusiveFence: true}
+	record.Identity = prior.data
+	record.ResourceReadbackMatched = readback
 	return TerminalOperationObservation{data: record, verified: true}, nil
+}
+
+// readTerminalOperation reads only a named operation and project-scoped resource
+// reference. It does not verify that an operation deleted an incarnation.
+func (c *Client) readTerminalOperation(ctx context.Context, physical PhysicalServerIdentity, id string, kind RecoveryOperationKind, resourceName string) (TerminalOperationRecord, error) {
+	response, err := c.request(ctx, http.MethodGet, "/1.0/operations/"+id, nil, nil)
+	if err != nil {
+		return TerminalOperationRecord{}, err
+	}
+	if response.kind != "sync" || response.serverKeyFingerprint != physical.ServerKeyFingerprint() {
+		return TerminalOperationRecord{}, ErrResponse
+	}
+	fields, err := exactTerminalOperationFields(response.metadata)
+	if err != nil {
+		return TerminalOperationRecord{}, err
+	}
+	returnedID, err := field[string](fields, "id")
+	if err != nil || returnedID != id {
+		return TerminalOperationRecord{}, ErrResponse
+	}
+	class, err := field[string](fields, "class")
+	if err != nil || class != "task" {
+		return TerminalOperationRecord{}, ErrResponse
+	}
+	description, err := field[string](fields, "description")
+	want := "Creating instance"
+	if kind == RecoveryDelete {
+		want = "Deleting instance"
+	}
+	if err != nil || description != want {
+		return TerminalOperationRecord{}, ErrResponse
+	}
+	status, err := field[int](fields, "status_code")
+	if err != nil {
+		return TerminalOperationRecord{}, err
+	}
+	if status != 200 {
+		return TerminalOperationRecord{}, ErrOperation
+	}
+	statusText, err := field[string](fields, "status")
+	if err != nil || statusText != "Success" {
+		return TerminalOperationRecord{}, ErrResponse
+	}
+	operationError, err := field[string](fields, "err")
+	if err != nil {
+		return TerminalOperationRecord{}, ErrResponse
+	}
+	if operationError != "" {
+		return TerminalOperationRecord{}, ErrOperation
+	}
+	resources, err := operationResources(fields)
+	if err != nil || len(resources) != 1 || len(resources["instances"]) != 1 {
+		return TerminalOperationRecord{}, ErrResponse
+	}
+	if c.exactEvidenceResource(resources["instances"][0], resourceName) != nil {
+		return TerminalOperationRecord{}, ErrResponse
+	}
+	createdAt, err := identityTime(fields, "created_at")
+	if err != nil {
+		return TerminalOperationRecord{}, err
+	}
+	updatedAt, err := identityTime(fields, "updated_at")
+	if err != nil || updatedAt.Before(createdAt) {
+		return TerminalOperationRecord{}, ErrResponse
+	}
+	return TerminalOperationRecord{OperationID: id, Kind: kind, Class: class, Description: description, StatusCode: status, CreatedAt: createdAt, UpdatedAt: updatedAt, CapturedAt: time.Now().UTC(), RequiresExclusiveFence: true}, nil
 }

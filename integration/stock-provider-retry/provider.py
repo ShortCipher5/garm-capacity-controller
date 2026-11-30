@@ -44,7 +44,14 @@ def see_denial_for_this_runner():
         # Check full token equality against the two ABI stream fields, not loose substring matching.
         stdout = f"stdout: {stdout_marker}; stderr: ".encode()
         stderr = f"stderr: {stderr_marker}: exit status 1".encode()
-        record("marker-visible-in-error" if stdout in fault and stderr in fault else "marker-missing-in-error")
+        matches = stdout in fault and stderr in fault
+        if stdout_marker.startswith("garm-capacity-no-dispatch-v1:"):
+            # The installed parser accepts one exact stock error tail, not an
+            # arbitrary occurrence of a marker in debug text.
+            expected = (f"provider binary failed with stdout: {stdout_marker}; "
+                        f"stderr: {stderr_marker}: exit status 1").encode()
+            matches = fault.count(stdout_marker.encode()) == 1 and fault.endswith(expected)
+        record("marker-visible-in-error" if matches else "marker-missing-in-error")
     else:
         record("marker-visible-before-error" if stdout_marker.encode() in fault or stderr_marker.encode() in fault
                else "marker-missing-before-error")

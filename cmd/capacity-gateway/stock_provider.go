@@ -58,7 +58,7 @@ func stockProviderHandler(c configuration, base *gatewayrpc.Handler, native ...*
 	// Exact path dispatch only. Stock credentials have no access to original
 	// preparation or administrative APIs, including through the fallback handler.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/stock/create" {
+		if r.URL.Path == "/v1/stock/create" || r.URL.Path == "/v1/stock/retry-cleanup" {
 			stock.ServeHTTP(w, r)
 		} else {
 			base.ServeHTTP(w, r)
