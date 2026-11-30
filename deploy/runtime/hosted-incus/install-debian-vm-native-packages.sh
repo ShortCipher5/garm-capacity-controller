@@ -49,7 +49,17 @@ install-offline)
   systemctl mask incus.service incus.socket incus-startup.service
   echo "Stage inside VM: installing only preverified .deb files with network absent"
   set --
-  for package in packages/*.deb; do set -- "$@" "$media/$package"; done
+  for package in packages/*.deb; do
+    case "$package" in
+      packages/busybox-static_*.deb)
+        test -x /usr/local/sbin/gcc-vm-stopped-quota
+        dpkg-deb -x "$media/$package" "$state/fixture-image"
+        test "$(dpkg-deb -f "$media/$package" Version)" = '1:1.37.0-6+b9'
+        test -x "$state/fixture-image/usr/bin/busybox"
+        ;;
+      *) set -- "$@" "$media/$package" ;;
+    esac
+  done
   test "$#" -ge 6
   apt-get -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- \
     --no-download --no-install-recommends --no-remove --yes install "$@"
@@ -83,6 +93,9 @@ check-kernel)
   test "$(cat "$state/zfs-version")" = "$(printf 'zfs-%s\nzfs-kmod-%s' "$zfs" "$zfs")"
   test ! -e /var/lib/incus/unix.socket && test ! -e /run/incus/unix.socket
   echo GCC_VM_NATIVE_KERNEL_DEVICE_OK
+  if test -x /usr/local/sbin/gcc-vm-stopped-quota; then
+    exec /usr/local/sbin/gcc-vm-stopped-quota
+  fi
   ;;
 *) exit 2 ;;
 esac

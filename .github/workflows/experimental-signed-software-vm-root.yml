@@ -2,6 +2,8 @@ name: experimental-signed-software-vm-root
 on:
   workflow_dispatch:
   pull_request:
+    # The explicit, expensive stacked quota probe runs only on request.
+    branches-ignore: [cj/debian-vm-native-package-reboot]
     paths:
       - .github/workflows/experimental-signed-software-vm-root.yml
       - deploy/runtime/hosted-incus/install-software-vm-root.py

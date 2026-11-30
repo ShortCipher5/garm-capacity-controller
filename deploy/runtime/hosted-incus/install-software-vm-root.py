@@ -66,6 +66,10 @@ if test -f /gcc-vm-native-packages.sh; then
     cp /gcc-vm-native-packages.sh /target/usr/local/sbin/gcc-vm-native-packages
     chmod 0755 /target/usr/local/sbin/gcc-vm-native-packages
 fi
+if test -f /gcc-vm-stopped-quota.sh; then
+    cp /gcc-vm-stopped-quota.sh /target/usr/local/sbin/gcc-vm-stopped-quota
+    chmod 0755 /target/usr/local/sbin/gcc-vm-stopped-quota
+fi
 printf '\nGCC_OFFLINE_ROOT_INSTALL_COMPLETE\n' > /dev/ttyS0
 """
 
@@ -186,7 +190,8 @@ def run_guest(args, marker, seconds, *, installer=False, require_poweroff=True):
 
 def main():
     iso = sys.argv[1]
-    native = len(sys.argv) == 3 and sys.argv[2] == "--native-packages"
+    quota = len(sys.argv) == 3 and sys.argv[2] == "--native-quota"
+    native = quota or (len(sys.argv) == 3 and sys.argv[2] == "--native-packages")
     if os.getuid() == 0 or iso != "debian-13.2.0-amd64-netinst.iso" or (len(sys.argv) != 2 and not native):
         raise SystemExit("unexpected fixture ISO or identity")
     initial = [
@@ -199,6 +204,9 @@ def main():
         if not offline.is_file() or offline.is_symlink() or offline.stat().st_mode & 0o222:
             raise SystemExit("missing read-only preverified Debian package ISO")
         initial.append(("gcc-vm-native-packages.sh", package_script.read_text()))
+        if quota:
+            stopped_probe = Path(__file__).with_name("probe-debian-vm-stopped-quota.sh")
+            initial.append(("gcc-vm-stopped-quota.sh", stopped_probe.read_text()))
     with open("installer-extra.img", "xb") as merged:
         initrd = Path("initrd.gz").read_bytes()
         merged.write(initrd)
@@ -230,7 +238,8 @@ def main():
     run_guest(base + ["-boot", "c", "-drive", f"file={offline},media=cdrom,readonly=on,if=ide"],
               re.compile(rb"GCC_VM_SIGNED_NATIVE_PACKAGES_INSTALLED"), 1120)
     print("Stage: reboot without package media, verify exact kernel and load VM-local ZFS", flush=True)
-    run_guest(base + ["-boot", "c"], re.compile(rb"GCC_VM_NATIVE_KERNEL_DEVICE_OK"), 180,
+    witness = rb"GCC_VM_STOPPED_DUMMY_QUOTA_OK" if quota else rb"GCC_VM_NATIVE_KERNEL_DEVICE_OK"
+    run_guest(base + ["-boot", "c"], re.compile(witness), 240 if quota else 180,
               require_poweroff=False)
 
 

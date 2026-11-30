@@ -6,8 +6,9 @@ export LC_ALL=C
 [[ ${ImageOS:-} == ubuntu24 && ${RUNNER_ARCH:-} == X64 && $(uname -m) == x86_64 && $(id -u) != 0 ]]
 [[ ${GITHUB_EVENT_NAME:-} == pull_request || ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]]
 case "${1:-}" in
-  '') [[ $# == 0 ]] || exit 2; retain=false ;;
-  --retain-for-vm) [[ $# == 1 ]] || exit 2; retain=true ;;
+  '') [[ $# == 0 ]] || exit 2; retain=false; fixture=false ;;
+  --retain-for-vm) [[ $# == 1 ]] || exit 2; retain=true; fixture=false ;;
+  --retain-for-quota-vm) [[ $# == 1 ]] || exit 2; retain=true; fixture=true ;;
   *) exit 2 ;;
 esac
 : "${RUNNER_TEMP:?}"
@@ -85,6 +86,12 @@ cat provenance/requested.lock
 timeout 170 apt-get -o APT::Update::Error-Mode=any update
 timeout 45 apt-get --simulate --no-install-recommends --no-remove install "${spec[@]}" > provenance/apt-plan.txt
 timeout 430 apt-get --download-only --yes --no-install-recommends --no-remove install "${spec[@]}"
+if [[ $fixture == true ]]; then
+  # Fixture BusyBox is independently signed and extracted, not installed on the
+  # VM or runner. Do not let it replace the base system's busybox package.
+  printf '%s\n' 'busybox-static=1:1.37.0-6+b9' >> provenance/requested.lock
+  (cd archive && timeout 40 apt-get download 'busybox-static=1:1.37.0-6+b9')
+fi
 python3 "$script_dir/verify-debian-vm-bundle.py" "$work"
 # The next same-job VM stage can attach work/archive/ and work/provenance/ as
 # read-only offline media after verification. This preflight exports no .deb.
