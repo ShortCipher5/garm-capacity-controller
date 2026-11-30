@@ -24,7 +24,16 @@ current policy revision and immutable profile/provider/host bindings. A positive
 confirmation atomically assigns the new repository and its pool to the existing
 group at weight 1 and zero warm idle, without raising a group or pool ceiling.
 Changed proof needs a new review. On a lost response, inspect current membership
-before taking further action.
+before taking further action. If the membership committed but its enable-journal
+record was not confirmed, choose **Review saved membership receipt**, then
+**Resume pending enable journal without changing membership**. A fresh session
+can rediscover the ticket; no saved browser token or previous response is needed.
+The exact original promotion receipt must match the freshly fenced pool,
+provider, ledger, route and policy revision, and the pool must remain disabled
+and uncharged. A matching name or current group membership is not proof. If
+the receipt or scope differs, stop and reconcile; do not remove and re-add the
+membership. Resuming records an intent only, not an upstream enable. If the
+journal already reports the pending intent, inspect that record instead.
 
 No installed fence provider exists in this release. A GARM readback, a config
 flag and an inactive route are not authorities for ordinary creates. Installed

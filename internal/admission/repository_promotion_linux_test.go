@@ -73,6 +73,55 @@ func TestRepositoryMembershipFreshFencePolicyAndProfile(t *testing.T) {
 	if _, e = s.RepositoryMembership(ctx, tg, ff, fresh.Revision, true); e == nil {
 		t.Fatal("duplicate confirmation")
 	}
+	// Simulate a lost response or interruption after the ledger commit and
+	// before the separate journal insert. An exact current handoff recovers
+	// the original receipt; it must not commit twice or claim activation.
+	other, err := OpenSQLite(s.path, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	wantResume := next
+	wantResume.Recovered = true
+	reopened, err := other.RepositoryMembership(ctx, tg, ff, "", false)
+	if err != nil || reopened != wantResume {
+		t.Fatal("could not rediscover exact committed receipt after restart", reopened, err)
+	}
+	for i := 0; i < 2; i++ {
+		resumed, err := other.ConfirmRepositoryMembership(ctx, tg, ff, fresh.Revision)
+		if err != nil || resumed != wantResume {
+			t.Fatal("exact promotion retry failed", resumed, err)
+		}
+	}
+	var receiptCount int
+	if err := s.db.QueryRow("SELECT count(*) FROM audit WHERE kind='repository_pool_membership_promoted'").Scan(&receiptCount); err != nil || receiptCount != 1 {
+		t.Fatal("recovery duplicated promotion receipt", receiptCount, err)
+	}
+	if _, err := s.ConfirmRepositoryMembership(ctx, tg, ff, strings.Repeat("1", 64)); !errors.Is(err, ErrBrokerConflict) {
+		t.Fatal("wrong ticket recovered", err)
+	}
+	changed := ff
+	changed.h.RouteRevision = strings.Repeat("2", 64)
+	if _, err := s.ConfirmRepositoryMembership(ctx, tg, changed, fresh.Revision); !errors.Is(err, ErrBrokerConflict) {
+		t.Fatal("superseded route recovered", err)
+	}
+	// A matching policy must never synthesize evidence if its receipt is missing.
+	var originalKey string
+	if e := s.db.QueryRow("SELECT request_key FROM audit WHERE kind='repository_pool_membership_promoted'").Scan(&originalKey); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := s.db.Exec("UPDATE audit SET request_key='missing' WHERE kind='repository_pool_membership_promoted'"); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := other.RepositoryMembership(ctx, tg, ff, "", false); !errors.Is(e, ErrBrokerConflict) {
+		t.Fatal("rediscovered unsupported membership", e)
+	}
+	if _, e := other.ConfirmRepositoryMembership(ctx, tg, ff, fresh.Revision); !errors.Is(e, ErrBrokerConflict) {
+		t.Fatal("recovered without exact receipt", e)
+	}
+	if _, e := s.db.Exec("UPDATE audit SET request_key=? WHERE kind='repository_pool_membership_promoted'", originalKey); e != nil {
+		t.Fatal(e)
+	}
 	out, e := s.BrokerPolicy(ctx)
 	if e != nil || out.Revision != 3 || len(out.Repositories) != 1 || out.Repositories[0].Pools[0] != (BrokerPoolPolicy{ID: profilePool, MaxRunners: 2}) || out.Groups[0].Repositories[0] != profileRepo {
 		t.Fatal(out, e)
@@ -105,6 +154,9 @@ func TestRepositoryMembershipFreshFencePolicyAndProfile(t *testing.T) {
 	state, e = s.ReadBrokerGrantState(ctx)
 	if e != nil || len(state.Grants) != 1 || state.Allocated.Pools[profilePool] != prof.Resources {
 		t.Fatal("one charge expected after grant redemption", state.Allocated, e)
+	}
+	if _, err := s.ConfirmRepositoryMembership(ctx, tg, ff, fresh.Revision); err == nil {
+		t.Fatal("charged pool accepted for resumed activation")
 	}
 
 }
