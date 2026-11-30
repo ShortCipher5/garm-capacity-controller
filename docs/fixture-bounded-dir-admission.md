@@ -41,5 +41,12 @@ where tenant isolation is required are separate safeguards.
    and releasability only after authoritative retirement/absence. A denied
    observation cannot clear any hold; a missing mount is not empty.
 
-Tests in this PR cover the policy decision only. No production registration,
-filesystem mutation, physical guest, execution permit or retirement is tested.
+Tests cover the policy and a Linux/CGO disposable provider-call adapter. Two
+independent SQLite connections contend for one slot; both issue and dispatch
+check the held estimate in a BEGIN IMMEDIATE transaction. Dispatch checks the
+original repo, exact enrolled mount and renewed headroom, then durably marks
+the candidate unknown before calling a recording fake backend. After both
+connections close, a new connection still refuses the same create and the
+other repo's slot request. This uses a fixture schema, not the production
+GARM broker, not an Incus backend, and not the installer. It cannot establish
+physical quota, authoritative retirement, release, or live readiness.
