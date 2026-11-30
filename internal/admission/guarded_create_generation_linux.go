@@ -67,11 +67,22 @@ func (s *SQLiteStore) CommitGuardedCreateDispatch(ctx context.Context, owner Nat
 		// The lane is deliberately single-CREATE for this enrolled domain.
 		// A distinct valid step from a second owner journal cannot pass, even
 		// if both copies are bound to the same enrolled certificate.
-		var burned bool
-		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM audit WHERE kind='guarded_native_create_burned' AND request_key=?)", binding.Spec.DomainID).Scan(&burned); err != nil || burned {
+		revision, stopped, burned, err := guardedCreateMode(tx, binding.Spec.DomainID)
+		if err != nil || burned {
 			return ErrNativeOperation
 		}
-		if err := sqliteAudit(tx, "guarded_native_create_burned", binding.Spec.DomainID, now); err != nil {
+		if stopped {
+			return ErrGuardedCreateStopped
+		}
+		// A delayed envelope from before/during a pause never becomes fresh on
+		// resume, regardless of wall clock or prior owner-local checkpoints.
+		if revision != 0 {
+			var boundAt int64
+			if err := tx.QueryRow("SELECT record_sequence FROM native_executions WHERE permit_id=?", claim.PermitID).Scan(&boundAt); err != nil || boundAt <= revision {
+				return ErrGuardedCreateStopped
+			}
+		}
+		if err := sqliteAudit(tx, guardedCreateBurned, binding.Spec.DomainID, now); err != nil {
 			return err
 		}
 		if err := sqliteAudit(tx, "guarded_native_create_step", claim.ID, now); err != nil {

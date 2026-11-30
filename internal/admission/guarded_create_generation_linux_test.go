@@ -12,7 +12,7 @@ import (
 )
 
 func TestGuardedCreateCentralGenerationBurnAndStaleOwner(t *testing.T) {
-	for _, mode := range []string{"burn-once", "old-reconciliation-epoch"} {
+	for _, mode := range []string{"burn-once", "old-reconciliation-epoch", "reviewed-stop-resume"} {
 		t.Run(mode, func(t *testing.T) {
 			f := nativeExecutionFixture(t)
 			ctx := context.Background()
@@ -59,6 +59,39 @@ func TestGuardedCreateCentralGenerationBurnAndStaleOwner(t *testing.T) {
 					}
 					return
 				}
+				if mode == "reviewed-stop-resume" {
+					initial, err := f.store.GuardedCreateStopStatus(ctx, f.binding.Sequence)
+					if err != nil || initial.Stopped || initial.GrantBurned {
+						t.Fatal(initial, err)
+					}
+					stopped, err := f.store.ChangeGuardedCreateStop(ctx, initial, true)
+					if err != nil || !stopped.Stopped || stopped.GrantBurned {
+						t.Fatal(stopped, err)
+					}
+					observer, err := OpenSQLite(f.store.path, Config{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer observer.Close()
+					seen, err := observer.GuardedCreateStopStatus(ctx, f.binding.Sequence)
+					if err != nil || seen != stopped {
+						t.Fatal("cold read lost original stop acknowledgement", seen, err)
+					}
+					if _, err := observer.CommitGuardedCreateDispatch(ctx, f.owner, in); !errors.Is(err, ErrGuardedCreateStopped) {
+						t.Fatal("stopped owner granted or unknown rejection", err)
+					}
+					if _, err := observer.ChangeGuardedCreateStop(ctx, initial, false); err == nil {
+						t.Fatal("stale operator review admitted resume")
+					}
+					resumed, err := observer.ChangeGuardedCreateStop(ctx, seen, false)
+					if err != nil || resumed.Stopped || resumed.Revision <= stopped.Revision {
+						t.Fatal(resumed, err)
+					}
+					if _, err := f.store.CommitGuardedCreateDispatch(ctx, f.owner, in); !errors.Is(err, ErrGuardedCreateStopped) {
+						t.Fatal("pre-stop envelope revived on resume", err)
+					}
+					return
+				}
 				grant, err := f.store.CommitGuardedCreateDispatch(ctx, f.owner, in)
 				if err != nil || grant.Request != in || grant.EnrolledGeneration != envelope.DomainBindingSequence ||
 					grant.ReconciliationEpoch != envelope.ReconciliationEpoch {
@@ -68,7 +101,7 @@ func TestGuardedCreateCentralGenerationBurnAndStaleOwner(t *testing.T) {
 					t.Fatal("identical grant replayed")
 				}
 			})
-			if mode != "burn-once" {
+			if mode == "old-reconciliation-epoch" {
 				return
 			}
 			reopened, err := OpenSQLite(f.store.path, Config{})
@@ -81,8 +114,24 @@ func TestGuardedCreateCentralGenerationBurnAndStaleOwner(t *testing.T) {
 				if in == first {
 					t.Fatal("fixture did not issue distinct canonical request")
 				}
+				if mode == "reviewed-stop-resume" {
+					if _, err := reopened.CommitGuardedCreateDispatch(ctx, f.owner, in); err != nil {
+						t.Fatal("newly reviewed envelope did not get first grant:", err)
+					}
+				}
 				if _, err := reopened.CommitGuardedCreateDispatch(ctx, f.owner, in); err == nil {
 					t.Fatal("different claim revived burned enrolled generation")
+				}
+				state, err := reopened.GuardedCreateStopStatus(ctx, f.binding.Sequence)
+				if err != nil || !state.GrantBurned {
+					t.Fatal("lost grant marker after missing owner receipt", state, err)
+				}
+				stop, err := reopened.ChangeGuardedCreateStop(ctx, state, true)
+				if err != nil || !stop.GrantBurned || !stop.Stopped {
+					t.Fatal("stop incorrectly settled the accepted grant", stop, err)
+				}
+				if _, err := reopened.ChangeGuardedCreateStop(ctx, stop, false); err == nil {
+					t.Fatal("ambiguous grant did not prevent resume")
 				}
 			})
 		})
