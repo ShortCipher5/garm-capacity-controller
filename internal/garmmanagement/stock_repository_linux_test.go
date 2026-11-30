@@ -305,7 +305,7 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 						t.Fatal(e)
 					}
 					if e = restarted.WithReviewedStockBudget(ctx, 42, newReview.Revision, func(target admission.RepositoryPoolTarget) error {
-						if target.Repository != repoID || target.Pool != poolID || target.StagedRevision != 2 || target.Journal != j.Lineage() {
+						if !target.ExistingPool || target.Repository != repoID || target.Pool != poolID || target.StagedRevision != 2 || target.Journal != j.Lineage() {
 							t.Fatal(target)
 						}
 						return nil

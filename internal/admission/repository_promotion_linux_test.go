@@ -48,7 +48,7 @@ func TestRepositoryMembershipFreshFencePolicyAndProfile(t *testing.T) {
 	if e != nil || plan.MaxRunners != 2 || plan.PolicyRevision != 1 {
 		t.Fatal(plan, e)
 	}
-	for _, mutate := range []func(*RepositoryPoolHandoff){func(h *RepositoryPoolHandoff) { h.Ledger = strings.Repeat("7", 64) }, func(h *RepositoryPoolHandoff) { h.Expires = s.now() }, func(h *RepositoryPoolHandoff) { h.Target.GitHubID++ }, func(h *RepositoryPoolHandoff) { h.ProfileSequence++ }, func(h *RepositoryPoolHandoff) { h.RouteRevision = strings.Repeat("d", 64) }, func(h *RepositoryPoolHandoff) { h.ProviderLeaf = strings.Repeat("1", 64) }} {
+	for _, mutate := range []func(*RepositoryPoolHandoff){func(h *RepositoryPoolHandoff) { h.Ledger = strings.Repeat("7", 64) }, func(h *RepositoryPoolHandoff) { h.Expires = s.now() }, func(h *RepositoryPoolHandoff) { h.Target.GitHubID++ }, func(h *RepositoryPoolHandoff) { h.Target.ExistingPool = !h.Target.ExistingPool }, func(h *RepositoryPoolHandoff) { h.ProfileSequence++ }, func(h *RepositoryPoolHandoff) { h.RouteRevision = strings.Repeat("d", 64) }, func(h *RepositoryPoolHandoff) { h.ProviderLeaf = strings.Repeat("1", 64) }} {
 		next := ff
 		mutate(&next.h)
 		if _, e = s.RepositoryMembership(ctx, tg, next, plan.Revision, true); e == nil {

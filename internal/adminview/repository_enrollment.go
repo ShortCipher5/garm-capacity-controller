@@ -237,7 +237,7 @@ func (h *Handler) serveStockRepositoryEnrollment(w http.ResponseWriter, r *http.
 				// enable that no qualified adapter can dispatch on this release.
 				// Journal the unresolved intent so a restart or a future adapter
 				// cannot lose or duplicate the activation todo.
-				intent, e := s.RecordStockRepositoryPoolEnable(ctx, garmmanagement.StockRepositoryPoolProof{RepositoryID: target.Repository, PoolID: target.Pool, GroupID: target.Group, StageRequestID: target.Stage}, plan.Revision, plan.PolicyRevision)
+				intent, e := s.RecordStockRepositoryPoolEnable(ctx, garmmanagement.StockRepositoryPoolProof{RepositoryID: target.Repository, PoolID: target.Pool, GroupID: target.Group, StageRequestID: target.Stage, Existing: target.ExistingPool}, plan.Revision, plan.PolicyRevision)
 				if e != nil {
 					h.audit("promoted repository pool enable intent not journaled")
 					fail(503, "pool membership committed, but the enable intent could not be journaled; reconcile the journal before activation")

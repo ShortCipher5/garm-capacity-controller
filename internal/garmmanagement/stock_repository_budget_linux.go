@@ -113,28 +113,38 @@ func (m *Manager) WithReviewedStockBudget(ctx context.Context, id int64, revisio
 		return ErrBlocked
 	}
 	return m.journal.transaction(ctx, func(tx *sql.Tx) error {
-		var hash, state string
-		var raw []byte
 		var pending int
-		key := stagedStockBudgetKey(pool.StageRequestID)
 		if e := tx.QueryRow("SELECT count(*) FROM intents WHERE state IN ('pending','unknown')").Scan(&pending); e != nil || pending != 0 {
 			return ErrBlocked
 		}
-		if e := tx.QueryRow("SELECT request_hash,state,result_json FROM intents WHERE request_id=? AND reason=?", key, stageBudgetReason).Scan(&hash, &state, &raw); e != nil {
-			return ErrStagedPoolObservation
-		}
-		var rec stagedStockBudget
-		if state != "confirmed" || json.Unmarshal(raw, &rec) != nil || rec.Protocol != "stock-disabled-budget-stage-v1" || rec.Proof != pool || rec.ManagementIdentity != m.remote.ManagementIdentity() || rec.JournalLineage != m.journal.Lineage() || !bytes.Equal(encoded(rec), raw) {
-			return ErrStagedPoolObservation
-		}
-		want, e := requestHash(key, pool.RepositoryID, repositoryDigest(struct{ Pool StockRepositoryPoolProof }{pool}), "repository", stageBudgetReason, rec)
-		if e != nil || want != hash {
-			return ErrStagedPoolObservation
+		rec, e := m.confirmedStockBudget(tx, pool)
+		if e != nil {
+			return e
 		}
 		labels := ""
 		if len(w.pool.WorkflowLabels) > 0 {
 			labels = repositoryDigest(w.pool.WorkflowLabels)
 		}
-		return fn(admission.RepositoryPoolTarget{WorkflowLabelsDigest: labels, Repository: pool.RepositoryID, Pool: pool.PoolID, Group: pool.GroupID, Stage: pool.StageRequestID, Management: rec.ManagementIdentity, Journal: rec.JournalLineage, Recipe: revision, Provider: w.pool.Spec.ProviderName, GitHubID: id, StagedRevision: rec.ReviewedPolicyRevision, MaxRunners: int64(w.pool.Spec.MaxRunners)})
+		return fn(admission.RepositoryPoolTarget{ExistingPool: pool.Existing, WorkflowLabelsDigest: labels, Repository: pool.RepositoryID, Pool: pool.PoolID, Group: pool.GroupID, Stage: pool.StageRequestID, Management: rec.ManagementIdentity, Journal: rec.JournalLineage, Recipe: revision, Provider: w.pool.Spec.ProviderName, GitHubID: id, StagedRevision: rec.ReviewedPolicyRevision, MaxRunners: int64(w.pool.Spec.MaxRunners)})
 	})
+}
+
+// confirmedStockBudget authenticates the same retained enrollment proof on both sides
+// of the independent ledger commit. Its record is not authority to enable a pool.
+func (m *Manager) confirmedStockBudget(tx *sql.Tx, pool StockRepositoryPoolProof) (stagedStockBudget, error) {
+	var hash, state string
+	var raw []byte
+	key := stagedStockBudgetKey(pool.StageRequestID)
+	if e := tx.QueryRow("SELECT request_hash,state,result_json FROM intents WHERE request_id=? AND reason=?", key, stageBudgetReason).Scan(&hash, &state, &raw); e != nil {
+		return stagedStockBudget{}, ErrStagedPoolObservation
+	}
+	var rec stagedStockBudget
+	if state != "confirmed" || json.Unmarshal(raw, &rec) != nil || rec.Protocol != "stock-disabled-budget-stage-v1" || rec.Proof != pool || rec.ReviewedPolicyRevision < 0 || rec.ReviewedPolicyRevision >= 1<<53 || rec.ManagementIdentity != m.remote.ManagementIdentity() || rec.JournalLineage != m.journal.Lineage() || !bytes.Equal(encoded(rec), raw) {
+		return stagedStockBudget{}, ErrStagedPoolObservation
+	}
+	want, e := requestHash(key, pool.RepositoryID, repositoryDigest(struct{ Pool StockRepositoryPoolProof }{pool}), "repository", stageBudgetReason, rec)
+	if e != nil || want != hash {
+		return stagedStockBudget{}, ErrStagedPoolObservation
+	}
+	return rec, nil
 }

@@ -79,6 +79,10 @@ func (m *Manager) RecordStockRepositoryPoolEnable(ctx context.Context, pool Stoc
 		if pending != 0 {
 			return ErrBlocked
 		}
+		stage, e := m.confirmedStockBudget(tx, pool)
+		if e != nil || policyRevision <= stage.ReviewedPolicyRevision {
+			return ErrStagedPoolObservation
+		}
 		// There is no upstream dispatch to bracket; publish the pending intent
 		// and its audit in one transaction so an interruption never leaves a
 		// half-recorded activation todo.
