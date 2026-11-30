@@ -42,7 +42,7 @@ export function AllocatorPlan({readPlan,policyRevision,ledgerSequence,policyStal
  {view&&<><p>{allocatorComparisonMessage(comparison)} Stock reads from {new Date(view.started_at).toLocaleTimeString()} to {new Date(view.finished_at).toLocaleTimeString()}; ledger sequence {view.ledger_sequence}, saved policy revision {view.policy_revision}.</p>
  <p>Stock API reads are not atomic and cannot cover missed webhooks. Unknown stock states are separate from busy, idle and creating. Ledger charges can include grants and unknown resources, not only runners observed here.</p>
  <details><summary>Observation linkage</summary><p>Authenticated source {view.source_identity}</p><p>Demand digest {view.demand_digest}</p></details>
- <div className="table-wrap"><table><thead><tr><th>Pool</th><th>Observed idle / busy / creating / other</th><th>Charged runners</th><th>Saved cap / warm target</th><th>Additional planned / warm portion</th><th>New proposals suppressed by monitoring</th><th>Demand provisionally covered: idle / grants</th><th>Demand deferred for in-flight outcome</th></tr></thead><tbody>{view.pools.map(p=><tr key={p.pool}><td>{p.pool}<p>{p.repository}</p></td><td>{p.supply?['idle','busy','creating','other'].map(k=>p.supply[k]).join(' / '):'Unknown'}</td><td>{p.charged.runners}</td><td>{p.cap} / {p.warm_idle}</td><td>{p.additional} / {p.additional_warm}</td><td>{view.pressure ? (p.suppressed_by_pressure??'Unknown') : 'Not evaluated'}</td><td>{p.covered_by_idle} / {p.covered_by_grant}</td><td>{p.deferred_by_inflight}</td></tr>)}</tbody></table></div>
+ <AllocationPlanPools view={view}/>
  {view.pressure&&<details><summary>Partial guest monitoring vetoes</summary><p>High samples against configured budgets can suppress new proposals. These are not physical host totals. Low, missing or stale monitoring never proves headroom; existing charges and pending work remain unchanged.</p><ul>{view.pressure.map(p=><li key={p.host}>{p.host}: {p.state.replaceAll('_',' ')}</li>)}</ul></details>}
  <StockMaximumSuggestions plan={view} comparison={comparison} now={now}/>
  <StockMaximumBatchSuggestions plan={view} comparison={comparison} now={now}/>
@@ -52,8 +52,15 @@ export function AllocatorPlan({readPlan,policyRevision,ledgerSequence,policyStal
 }
 
 
-export function StockMaximumSuggestions({plan,comparison,now}){
- const maximums=stockMaximumPreviewView(plan,comparison,now);
+// The per-pool advisory table. A pool the saved policy admits while the stock
+// observation still shows it disabled is marked as awaiting activation: it is
+// staged or promoted, not active, and the scaling comparison deliberately
+// carries no advice for it.
+export function AllocationPlanPools({view}){
+ return <div className="table-wrap"><table><thead><tr><th>Pool</th><th>Observed idle / busy / creating / other</th><th>Charged runners</th><th>Saved cap / warm target</th><th>Additional planned / warm portion</th><th>New proposals suppressed by monitoring</th><th>Demand provisionally covered: idle / grants</th><th>Demand deferred for in-flight outcome</th></tr></thead><tbody>{view.pools.map(p=><tr key={p.pool}><td>{p.pool}<p>{p.repository}</p>{p.awaiting_activation&&<p className="drain-warning" role="alert">Awaiting activation: this pool is admitted to the shared budget but still disabled upstream. It is staged or promoted, not active; the scaling comparison carries no advice for it and no runners start until a qualified adapter enables it.</p>}</td><td>{p.supply?['idle','busy','creating','other'].map(k=>p.supply[k]).join(' / '):'Unknown'}</td><td>{p.charged.runners}</td><td>{p.cap} / {p.warm_idle}</td><td>{p.additional} / {p.additional_warm}</td><td>{view.pressure ? (p.suppressed_by_pressure??'Unknown') : 'Not evaluated'}</td><td>{p.covered_by_idle} / {p.covered_by_grant}</td><td>{p.deferred_by_inflight}</td></tr>)}</tbody></table></div>;
+}
+
+export function StockMaximumSuggestions({plan,comparison,now}){ const maximums=stockMaximumPreviewView(plan,comparison,now);
  if(!maximums)return null;
  return <section aria-label="Stock pool maximum suggestions"><h4>Stock pool maximum suggestions</h4>
  <p>{stockMaximumPreviewMessage(maximums.state,maximums.reason)}</p>

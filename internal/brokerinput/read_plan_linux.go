@@ -48,6 +48,11 @@ type ReadPlanPool struct {
 	CoveredByIdle        int64                 `json:"covered_by_idle"`
 	CoveredByGrant       int64                 `json:"covered_by_grant"`
 	DeferredByInflight   int64                 `json:"deferred_by_inflight"`
+	// AwaitingActivation marks a pool the broker policy already admits while
+	// the stock observation still shows it disabled upstream: staged or
+	// promoted, but not yet enabled by a qualified adapter. No runners start
+	// for it and the scaling sample carries no advice for it.
+	AwaitingActivation bool `json:"awaiting_activation,omitempty"`
 }
 type planReader struct {
 	mu                  sync.Mutex
@@ -234,6 +239,10 @@ func projectReadPlan(state admission.BrokerGrantState, observed garmapi.DemandOb
 	for _, v := range observed.Supply {
 		supply[v.PoolID] = v
 	}
+	observedPools := map[string]garmapi.DiscoveredPool{}
+	for _, v := range observed.Pools {
+		observedPools[v.ID] = v
+	}
 	rows := map[string]*ReadPlanPool{}
 	for _, repo := range state.Policy.Repositories {
 		for _, p := range repo.Pools {
@@ -241,6 +250,9 @@ func projectReadPlan(state admission.BrokerGrantState, observed garmapi.DemandOb
 			if v, ok := supply[p.ID]; ok {
 				copy := v
 				row.Supply = &copy
+			}
+			if v, ok := observedPools[p.ID]; ok && !v.Enabled {
+				row.AwaitingActivation = true
 			}
 			rows[p.ID] = row
 		}

@@ -15,6 +15,7 @@ export function validateAllocatorPlan(v,now=Date.now()){
  for(const p of v.pools){
   if(!id(p.pool)||!id(p.repository)||seen.has(p.pool)||!['cap','warm_idle','additional','additional_warm','covered_by_idle','covered_by_grant','deferred_by_inflight'].every(k=>count(p[k]))||p.warm_idle>p.cap||p.additional_warm>p.additional||!p.charged||!['cpu_millis','ram_mib','disk_mib','runners'].every(k=>Number.isSafeInteger(p.charged[k])&&p.charged[k]>=0))fail();
   if(p.suppressed_by_pressure!==undefined&&!count(p.suppressed_by_pressure))fail();
+  if(p.awaiting_activation!==undefined&&p.awaiting_activation!==true)fail();
   seen.add(p.pool);
   if(p.supply!==null&&(!p.supply||p.supply.pool_id!==p.pool||!['idle','busy','creating','other'].every(k=>count(p.supply[k]))))fail();
  }
