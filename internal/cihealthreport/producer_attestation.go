@@ -31,9 +31,11 @@ func CanonicalProducerEnvelope(in ProducerEnvelope) ([]byte, error) {
 		len(in.Claims) == 0 || len(in.Claims) > cihealth.MaxRetainedAttemptReports {
 		return nil, ErrReportProducerPreflight
 	}
+	cases := 0
 	for _, claim := range in.Claims {
+		cases += len(claim.Cases)
 		if claim.Job.Attempt != in.Attempt || !sourceAtom(claim.Shard) || len(claim.EntryName) > MaxReportManifestBytes/32 ||
-			len(claim.Cases) > MaxCases {
+			len(claim.Cases) > MaxCases || cases > 2048 {
 			return nil, ErrReportProducerPreflight
 		}
 	}
@@ -111,15 +113,24 @@ func ingestProducerArtifacts(ctx context.Context, in producerAttestationInput,
 			return false
 		}
 		a, ok := in.signer(k)
+		if !ok || a != signer {
+			revoked = true
+			return false
+		}
 		b, observed := in.jobs(k)
-		revoked = !ok || a != signer || !observed || !slices.Equal(b, seen) || ctx.Err() != nil
+		revoked = !observed || !slices.Equal(b, seen) || ctx.Err() != nil
 		return !revoked
 	}
-	archives := make([]ReportArchive, 0, len(m.Artifacts))
 	var total int64
 	for _, row := range m.Artifacts {
 		total += row.ArchiveBytes
-		if total > 8*MaxJUnitZIPBytes || !current() {
+		if total > 8*MaxJUnitZIPBytes {
+			return ErrReportIngest
+		}
+	}
+	archives := make([]ReportArchive, 0, len(m.Artifacts))
+	for _, row := range m.Artifacts {
+		if !current() {
 			return ErrReportIngest
 		}
 		raw, err := read(ctx, row.ArtifactID, row.ArchiveBytes, row.ArchiveSHA256)
