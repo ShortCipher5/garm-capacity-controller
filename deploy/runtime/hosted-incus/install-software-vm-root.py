@@ -217,12 +217,13 @@ def run_guest(args, marker, seconds, *, installer=False, require_poweroff=True):
                         )
                     if not installer:
                         for line in tail.splitlines(keepends=True):
+                            key = bytes(line).strip()
                             if line.endswith(b"\n") and re.fullmatch(
                                 rb"GCC_VM_NATIVE_PROGRESS (?:noninteractive-guest-ready|apt-enter|apt-exit|dkms-exit|zfs-module-verified)",
-                                line.strip(),
-                            ) and line.strip() not in printed_native_progress:
-                                print(line.strip().decode("ascii"), flush=True)
-                                printed_native_progress.add(line.strip())
+                                key,
+                            ) and key not in printed_native_progress:
+                                print(key.decode("ascii"), flush=True)
+                                printed_native_progress.add(key)
                     if len(tail) > 32768:
                         del tail[:-16384]
                     if b"GCC_VM_NATIVE_STAGE_FAILED" in tail:

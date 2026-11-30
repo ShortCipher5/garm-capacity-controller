@@ -1,9 +1,16 @@
 """Check guest scripts and serial relay offline before starting an expensive VM."""
 import ast
+from contextlib import redirect_stdout
+import io
+import os
 from pathlib import Path
+import re
+import runpy
 import shlex
 import subprocess
+import sys
 import tempfile
+from types import SimpleNamespace
 
 
 home = Path(__file__).resolve().parent
@@ -55,3 +62,30 @@ with tempfile.TemporaryDirectory(prefix="gcc-serial-fixture-") as work:
     assert command.returncode == 42
     assert output.read_text() == "diagnostic stdout\ndiagnostic stderr\n"
 print("PASS: guest shell and systemd unit syntax; no TTY or stdin data; serial output and nonzero exit reach the relay")
+
+# Exercise the actual monitor with a real child/pipe. Capping host reads
+# forces sentinel splits regardless of runner timing or pipe coalescing.
+run_guest = runpy.run_path(str(home / "install-software-vm-root.py"))["run_guest"]
+chunks = []
+
+
+def small_read(fd, count):
+    part = os.read(fd, min(count, 11))
+    chunks.append(part)
+    return part
+
+
+run_guest.__globals__["os"] = SimpleNamespace(read=small_read)
+witness = b"GCC_VM_SIGNED_NATIVE_PACKAGES_INSTALLED"
+apt_enter = b"GCC_VM_NATIVE_PROGRESS apt-enter"
+apt_exit = b"GCC_VM_NATIVE_PROGRESS apt-exit"
+serial = b"\r\n".join((apt_enter, apt_enter, b"GCC_VM_NATIVE_PROGRESS ignored",
+                      apt_exit, apt_enter, witness, b""))
+stdout = io.StringIO()
+with redirect_stdout(stdout):
+    run_guest((sys.executable, "-c", f"import os; os.write(1, {serial!r})"),
+              re.compile(witness), 10)
+assert b"".join(chunks) == serial
+assert sum(bool(part) for part in chunks) > 5 and max(map(len, chunks)) <= 11
+assert stdout.getvalue().encode("ascii").splitlines() == [apt_enter, apt_exit]
+print("PASS: real streamed VM monitor handles split, repeated and unallowlisted native progress markers")
