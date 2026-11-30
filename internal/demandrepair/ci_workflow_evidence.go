@@ -30,6 +30,8 @@ type ciResolvedWorkflowEvidence struct {
 	hasReusable                                                          bool
 	verified                                                             ciVerifiedOIDC
 	observedAt, validUntil                                               time.Time
+	enrollment                                                           ciOIDCEnrollment
+	observedTick                                                         ciArtifactTick
 }
 
 // ciResolveWorkflowEvidence accepts only a locally minted request and an
@@ -138,6 +140,8 @@ func ciResolveWorkflowEvidenceAt(ctx context.Context, source *CIHealthSource, fi
 		return fail()
 	}
 	out.observedAt = last.wall
+	out.observedTick = last
+	out.enrollment = e
 	return out, nil
 }
 
