@@ -24,14 +24,15 @@ import (
 )
 
 type observerDashboardConfig struct {
-	IncusReportedPools map[string]observerReportedPoolConfig `json:"incus_reported_pools,omitempty"`
-	WholeHosts         map[string]sshinventory.Config        `json:"whole_hosts,omitempty"`
-	WholeHostKeyFiles  map[string]string                     `json:"whole_host_key_files,omitempty"`
-	Listen             string                                `json:"listen"`
-	ServerTLS          securefiles.TLSFiles                  `json:"server_tls"`
-	TokenFile          string                                `json:"token_file"`
-	Stock              observerStockConfig                   `json:"stock"`
-	Metrics            map[string]observerMetricsConfig      `json:"metrics,omitempty"`
+	IncusReportedPools  map[string]observerReportedPoolConfig `json:"incus_reported_pools,omitempty"`
+	ReviewedRunnerPools []observerDiskRoute                   `json:"reviewed_runner_pools,omitempty"`
+	WholeHosts          map[string]sshinventory.Config        `json:"whole_hosts,omitempty"`
+	WholeHostKeyFiles   map[string]string                     `json:"whole_host_key_files,omitempty"`
+	Listen              string                                `json:"listen"`
+	ServerTLS           securefiles.TLSFiles                  `json:"server_tls"`
+	TokenFile           string                                `json:"token_file"`
+	Stock               observerStockConfig                   `json:"stock"`
+	Metrics             map[string]observerMetricsConfig      `json:"metrics,omitempty"`
 }
 
 type observerStockConfig struct {
@@ -143,7 +144,7 @@ func serveObserverDashboard(ctx context.Context, c observerDashboardConfig, list
 		return gatewayrpc.ErrConfiguration
 	}
 	resolve := sshinventory.PrivateKeyFiles(c.WholeHostKeyFiles)
-	sources := map[string]observerview.HeadroomSource{}
+	clients := map[string]*sshinventory.Client{}
 	for id, target := range c.WholeHosts {
 		if target.User != "garm-inventory" {
 			return gatewayrpc.ErrConfiguration
@@ -151,14 +152,25 @@ func serveObserverDashboard(ctx context.Context, c observerDashboardConfig, list
 		if _, ok := c.WholeHostKeyFiles[target.CredentialRef]; !ok {
 			return gatewayrpc.ErrConfiguration
 		}
-		client, err := sshinventory.New(target, resolve)
-		if err != nil {
+		client, e := sshinventory.New(target, resolve)
+		if e != nil {
 			return gatewayrpc.ErrConfiguration
 		}
-		sources[id] = client
+		clients[id] = client
 	}
-	cache, err := observerview.NewHeadroomCache(sources)
-	if err != nil {
+	pools, e := buildObserverDisks(c, reserveKey)
+	if e != nil {
+		return e
+	}
+	sources := map[string]observerview.HeadroomSource{}
+	for id, client := range clients {
+		sources[id] = client
+		if _, ok := pools[id]; ok {
+			sources[id] = sshinventory.BoundHeadroomClient{Client: client}
+		}
+	}
+	cache, e := observerview.NewReviewedHeadroomCache(sources, pools)
+	if e != nil {
 		return gatewayrpc.ErrConfiguration
 	}
 	view.SetHeadroomCache(cache)

@@ -47,36 +47,119 @@ still work. Validate the private dashboard's allowed route and anonymous
 denials before opening any external route. Rollback removes the observer route,
 stops only its service and revokes only its dedicated client certificates.
 
-## Optional raw server and storage counters
+### Whole-server headroom (optional, independent of guest telemetry)
 
-Add either or both configurations to the same protected observer configuration.
-Omit them to keep the existing behavior. The dashboard's existing TLS, token
-and read-only stock configuration are unchanged. The browser refreshes automatically only if the viewer
-checks the option; the existing manual load still works.
+The dashboard can monitor up to eight named Linux OS instances (including all
+non-runner workloads visible to that OS). In the protected observer config add
+`whole_hosts`, a map of host ID to the same reviewed SSH inventory target fields
+(`address` literal IP, `port`, `user: "garm-inventory"`, exact pinned SSH
+`host_key`, `credential_ref`), and `whole_host_key_files`, a mapping from those
+credential aliases to the protected local inventory key files. Use the dedicated
+forced-command inventory account, not a general login or the Incus provisioning
+certificate. Install the matching inventory helper at
+`/usr/local/libexec/capacity-host-inventory` on each opted-in host using the
+existing restricted-inventory setup and a separately approved artifact. A pre-headroom
+shell rejects the new fixed command; the dashboard will show unavailable rather
+than fall back to unrestricted SSH. Omit the maps to disable whole-host sampling.
 
-- `whole_hosts` maps display IDs to existing pinned SSH inventory target
-  settings. Use the existing `garm-inventory` account, a reviewed host key and
-  ordinary inventory credential reference. `whole_host_key_files` resolves
-  those references to protected private-key files. The installed inventory
-  helper at `/usr/local/libexec/capacity-host-inventory` needs to recognize
-  the fixed `garm-host-headroom-v1` command; older binaries return unavailable.
-  If an existing helper needs replacement, use a separately approved artifact
-  update. The observer never installs it or changes `authorized_keys`. The
-  command takes no input and requires no elevated privileges. CPU idle is sampled over a real interval and excludes I/O wait
-  and steal. RAM uses MemAvailable, and disk counts cover the OS filesystem at
-  `/` only.
-- `incus_reported_pools` maps display IDs to a fixed pool, literal-IP HTTPS
-  endpoint, pinned server key and an operator-supplied read-only client TLS
-  credential. Use a distinct certificate authorized only to read server
-  resource observations. The optional `server_name` selects a certificate SAN
-  without changing the pinned socket destination. The fixture verifies the
-  named pool resources read on Incus 7.0.2. It reports driver-reported total
-  and used bytes even with no running guests. It does not require SSH for
-  this pool observation or a stock allocation receipt.
+A worker polls independently of browser requests, in parallel with one read per
+configured target, at startup and 30 seconds after each pass finishes (12-second
+per-pass deadline). Only the most recent in-memory sample is retained. After an authenticated load, the browser refreshes every 30 seconds while the
+tab is visible only if the viewer checks the refresh option. Manual load also works. Each host's timestamp is the remote start of sampling.
+Clocks should be synchronized; future timestamps beyond one second are rejected
+and samples over 90 seconds old are stale. A failed probe labels the previous
+observation unavailable; the dashboard does not show it as current.
 
-These sources poll in the observer independently of browsers and runner
-inventory. A missing, denied or expired observation is unavailable, not
-an invented zero. Root usage never substitutes for Incus pool usage. Neither
-counter describes bytes available to a runner, allocation custody, hard quotas,
-admission, or scaling. The patch does not install a credential, alter any
-Incus authorization, or enable a deployment.
+- CPU is the Linux aggregate idle tick fraction from **two** reads over an
+  approximately one-second window. The API reports basis points (10,000 =
+  100%); the UI displays percent. I/O wait and steal are not idle. Counter
+  regression, zero elapsed ticks, or a missing/unsuitable interval means unknown.
+- RAM available is Linux MemAvailable, not MemFree. RAM and root filesystem
+  totals and available space are reported in MiB. Disk means space available to
+  a non-root process on `/` **only**, not the Incus pool, quota, or another mount.
+  Without a separately verified storage-pool binding the pool is explicitly
+  unavailable. The observer does not seek a broader Incus certificate to fill it.
+- A VM shows the VM operating system, not its hypervisor. A container view must
+  not be presented as a physical-host measurement. These data have no authority
+  to register a runner, reserve capacity, change a pool, or affect scheduling.
+
+**Optional exact runner-pool reading.** The protected observer config can also
+supply `reviewed_runner_pools` (zero to eight items, at most one per whole
+host). Each item has `ssh_target_review_sha256` (the reviewed SSH inventory
+target's `review_digest`) and `route` (the existing reviewed remote-runner-disk
+route object). Use the same host ID in the route and `whole_hosts`. The digest
+pins the host ID, literal SSH endpoint, user, host key and credential reference;
+do not copy a digest from another host. Configure an independently authenticated
+exact-pool endpoint and dedicated mTLS client key. Do not point this at the
+native Incus metrics endpoint, GARM or a general filesystem exporter. Reviewed
+route configuration and trust requirements are the same as for
+`remote_runner_disk` in the gateway.
+
+Only enrolled hosts use the fixed selector-free `garm-host-headroom-boot-v1`
+SSH probe. Its current boot identity must agree with the exact-pool enrollment
+before a worker sends one bounded (three seconds within the existing twelve
+second deadline) mTLS challenge. The gateway validates scope, route, peer,
+response challenge and freshness. The browser only reads cached snapshots.
+An accepted observation reports pool name and independent timestamps, and total
+and available bytes as decimal strings, including a genuine zero available.
+Absent, expired, unreachable or rebooted sources never inherit root or guest
+counters. Replace stale enrollments through the normal reviewed configuration
+path. There is no service discovery, privileged SSH command or effect on scaling.
+
+The GitHub browser suite exercises the actual embedded assets against synthetic
+observer records, including exact bytes, local expiry with refresh disabled,
+and discarding an in-flight response after the token changes.
+
+The reader is usable with a qualified producer. The bundled inherited-FD sender
+still refuses to serve if independent live daemon-to-directory custody cannot be
+established. An arbitrary pathname, bare FD, standalone certificate or boot ID
+is not proof. This implementation verifies the receiver using a disposable
+mutually authenticated peer; it does not claim production sender qualification.
+
+### Incus-reported pool usage (optional, no runner required)
+
+This is a separate display-only metric independent of whole-host SSH, runner
+state, or the exact runner-pool reading above. To opt in, add
+`incus_reported_pools` to the protected standalone observer config. The map
+keys are unique dashboard aliases (up to eight), not a discovered or verified
+hardware identity. Each entry has a fixed `pool` name, `endpoint` (direct HTTPS
+on the intended daemon's literal IP, no path or query), `server_key_pin` (the
+native TLS leaf's SHA-256 SPKI), `client_tls` (CA, certificate and key files),
+and optionally `server_name` (the exact enrolled DNS SAN when the listener is
+dialed by IP). Do not point it at a load balancer, relay, or shared cluster
+address: this panel describes what the selected listener reports.
+
+Use a newly enrolled **dedicated read-only certificate**, distinct from every
+observer, stock, exact-runner, or other role key. On Incus 7.0.2, the native
+`GET /1.0/storage-pools/{name}/resources` handler requires the
+`server:incus` object's `can_view_resources` entitlement. This is a server-wide
+read entitlement also used by `/1.0/resources`; it is not restricted to one
+pool by Incus. This gateway obtains only the one configured GET (no browser
+selectors, root discovery, fallback, redirects, or project queries). For the
+server-side identity, separately review an existing fine-grained
+authorization policy such as an Incus scriptlet that permits only that
+entitlement for the new TLS fingerprint and denies all other entitlements.
+Verify the read and a project mutation denial with the dedicated identity
+before enabling the source. A built-in metrics certificate is not authorized
+for this endpoint; an ordinary project-restricted client certificate can
+**modify** its granted projects and must not be substituted. The gateway
+does not create accounts, grant access, edit daemon policy, or validate the
+complete entitlement policy from a successful GET. If a verified read-only
+identity is unavailable, leave this source off. Do not replace the daemon's
+`authorization.client.tls-restricted` class policy as part of deploying the
+gateway; a class-wide change can affect other clients and needs its own review.
+
+An independent bounded timer polls at startup and 30 seconds after each pass
+finishes, in parallel with a three-second deadline. Only the latest in-memory
+reading is kept. Failures clear the counters; readings expire after 90 seconds
+even if browser refresh is off. The values are labeled **Incus-reported** raw
+total and used bytes; they use decimal strings to preserve integer precision.
+Incus 7.0.2 omits `used` when it is zero. Missing total, malformed or
+inconsistent counters, denial and an unreachable daemon are unavailable.
+Neither `total - used` nor the reported value represents user-allocatable
+bytes, reserves, a quota, an exact runner allocation, or a placement input.
+The reviewed runner-pool status and admission behavior do not change.
+
+Reference: [Incus 7.0.2 endpoint authorization](https://github.com/lxc/incus/blob/v7.0.2/cmd/incusd/resources.go),
+[raw byte schema](https://github.com/lxc/incus/blob/v7.0.2/shared/api/resource.go),
+and [7.0.2 authorization routing](https://github.com/lxc/incus/blob/v7.0.2/doc/authorization.md).

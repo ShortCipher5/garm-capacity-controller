@@ -75,7 +75,7 @@ func TestLocalDiskStartupDoesNotBindWithoutOptInAndExactHeldDescriptor(t *testin
 	defer cancel()
 	// This temporary directory is not an independently matching bind; the
 	// strict sampler must not create even a fixture listener from it.
-	if err := localServeLease(ctx, dir, review, trust, func(context.Context, string, string) (net.Listener, error) {
+	if err := localServeLease(ctx, dir, review, trust, nil, func(context.Context, string, string) (net.Listener, error) {
 		t.Error("startup reached listen without the independently reviewed actual descriptor")
 		return nil, errors.New("unexpected fixture listen")
 	}); err != ErrLocalStartup {

@@ -19,7 +19,6 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hostinventory"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -48,6 +47,7 @@ type localReview struct {
 	inode                uint64
 	until                time.Time
 	serverKey, clientKey [32]byte
+	originalID           [32]byte
 }
 
 func parseLocalReview(raw []byte, now time.Time) (localReview, bool) {
@@ -185,11 +185,22 @@ func exactPreflight(ctx context.Context, sampler *hostinventory.DirFilesystemCol
 	}
 }
 
-// localServeLease is intentionally not reachable from the installed command.
-// Current process visibility alone cannot prove the live Incus route. A future
-// reviewed production custody source must guard the call; no caller boolean or
-// owner-file assertion can stand in for that authority.
-func localServeLease(ctx context.Context, dir *os.File, review localReview, loadedTLS *tls.Config,
+// localServeLease requires the independently owned typed proof channel before
+// reading counters or binding a listener. The installed command requires
+// the deployment's authenticated allocation provenance; neither a caller boolean nor an owner-file assertion suffices.
+func localServeLease(ctx context.Context, dir *os.File, review localReview, loadedTLS *tls.Config, proof *localPrivilegedCustodyLease,
+	listen func(context.Context, string, string) (net.Listener, error)) error {
+	var verified *localCustodyLease
+	if proof != nil {
+		verified = proof.localCustodyLease
+	}
+	return serveLocalWithProof(ctx, dir, review, loadedTLS, verified, listen)
+}
+
+// serveLocalWithProof is the low-level composition, also used by the
+// bounded same-process hosted fixture. Packaged startup must use the
+// narrowly typed privileged owner wrapper, not this test seam.
+func serveLocalWithProof(ctx context.Context, dir *os.File, review localReview, loadedTLS *tls.Config, proof *localCustodyLease,
 	listen func(context.Context, string, string) (net.Listener, error)) error {
 	if dir == nil {
 		return ErrLocalStartup
@@ -200,12 +211,19 @@ func localServeLease(ctx context.Context, dir *os.File, review localReview, load
 			_ = dir.Close()
 		}
 	}()
-	if ctx == nil || ctx.Err() != nil || listen == nil {
+	if ctx == nil || ctx.Err() != nil || listen == nil || proof == nil {
+		return ErrLocalStartup
+	}
+	defer proof.close()
+	digest, ok := custodyReviewDigest(review, time.Now().UTC())
+	if !ok || digest != proof.digest {
 		return ErrLocalStartup
 	}
 	lease, cancel := context.WithDeadline(ctx, review.until)
 	defer cancel()
-	if !currentLocalDirectoryMount(lease, dir, review) {
+	stopProof := context.AfterFunc(proof.lifetime, cancel)
+	defer stopProof()
+	if !proof.current(lease) || !currentLocalDirectoryMount(lease, dir, review) {
 		return ErrLocalStartup
 	}
 	trust, err := localSenderTLS(loadedTLS, review, time.Now().UTC())
@@ -228,9 +246,9 @@ func localServeLease(ctx context.Context, dir *os.File, review localReview, load
 	}
 	sender, err := NewHTTPSender(lease, HTTPSenderInput{
 		ClientKeySHA256: review.clientKey, Scope: scope, DirectoryInode: review.inode,
-		ReviewExpiresAt: review.until, Collect: sampler.Collect,
+		ReviewExpiresAt: review.until, Collect: collectWithLocalProof(proof, sampler.Collect),
 	})
-	if err != nil || !currentLocalDirectoryMount(lease, dir, review) {
+	if err != nil || !currentLocalDirectoryMount(lease, dir, review) || !proof.current(lease) {
 		return ErrLocalStartup
 	}
 	raw, err := listen(lease, "tcp4", localListenAddr)
@@ -257,41 +275,30 @@ func localLeaseCurrent(ctx context.Context) bool {
 	return ok && ctx.Err() == nil && time.Now().UTC().Before(end.UTC())
 }
 
-// ServeLocalInherited is the opt-in preflight-only command entrypoint. A
-// startup owner passes its already-open directory on FD 3. There is no path
-// fallback or namespace switch, and no listener before live daemon custody
-// can be established independently.
+// ServeLocalInherited is the opt-in installed-side preflight. An
+// independent startup owner must pass both the already-open directory
+// (FD 3) and exact proof socketpair endpoint (FD 4), with no path fallback.
+// This cannot enable publishing before exact stock allocation provenance.
 func ServeLocalInherited(ctx context.Context, args []string) error {
-	if ctx == nil || ctx.Err() != nil || len(args) != 1 || args[0] != "serve-reviewed" {
+	if ctx == nil || ctx.Err() != nil || len(args) != 1 || args[0] != "serve-reviewed" || !isolatedLocalSampler() {
 		return ErrLocalStartup
 	}
-	// Check FD 3 before opening the review so a missing inherited descriptor
-	// cannot be replaced by a file opened during our startup.
-	var st unix.Stat_t
-	if unix.Fstat(localDirectoryFD, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return ErrLocalStartup
-	}
-	dir := os.NewFile(localDirectoryFD, "reviewed-runner-directory")
-	if dir == nil {
-		return ErrLocalStartup
-	}
-	defer dir.Close()
-	raw, err := securefiles.Read(localReviewRoot+"/review.json", localMaxReviewFile)
+	p, err := adoptLocalSamplerDescriptors(localDirectoryFD, localOwnerProofFD)
 	if err != nil {
-		return ErrLocalStartup
+		return err
 	}
-	review, ok := parseLocalReview(raw, time.Now().UTC())
+	defer p.close()
+	review, ok := loadLocalReview()
 	if !ok {
 		return ErrLocalStartup
 	}
-	lease, cancel := context.WithDeadline(ctx, review.until)
-	defer cancel()
-	if !currentLocalDirectoryMount(lease, dir, review) {
-		return ErrLocalStartup
+	return p.qualify(ctx, review)
+}
+
+func loadLocalReview() (localReview, bool) {
+	raw, err := securefiles.Read(localReviewRoot+"/review.json", localMaxReviewFile)
+	if err != nil {
+		return localReview{}, false
 	}
-	// Kernel-local boot/current namespace/mount evidence is necessary, never
-	// sufficient: it cannot show this is the exact live Incus-backed GARM
-	// route. There is no independently verified daemon custody producer in this
-	// executable. Do not read credentials, bind, sample capacity or serve.
-	return ErrLocalDaemonCustody
+	return parseLocalReview(raw, time.Now().UTC())
 }

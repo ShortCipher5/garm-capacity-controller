@@ -64,12 +64,32 @@ byID("refresh").addEventListener("click", async () => {
       const usable = hasSample && now < hostExpires;
       const state = hasSample && !usable ? "stale" : row.status;
       const details = usable ? `CPU idle ${value(s.cpu_idle_basis_points, "%", 100)} (non-idle incl. wait/steal: ${value(s.cpu_idle_basis_points == null ? null : 10000 - s.cpu_idle_basis_points, "%", 100)}); RAM available ${value(s.available_ram_mib, "MiB")} of ${value(s.ram_mib, "MiB")}; / available ${value(s.root_available_mib, "MiB")} of ${value(s.root_disk_mib, "MiB")}.` : "No current measurement.";
-      const prefix = `${row.host}: ${state}. Last observation: ${at}. `;
-      const paragraph = textNode("p", prefix + details);
-      // Display expiry is independent of the browser's refresh preference.
-      if (usable) measurementTimers.push(setTimeout(() => {
-        paragraph.textContent = `${row.host}: stale. Last observation: ${at}. No current measurement.`;
-      }, Math.min(hostExpires - now, 2147483647)));
+      const disk = row.runner_pool;
+      const expired = "Runner storage pool: unavailable (no current verified reading).";
+      const failure = row.runner_storage_status === "unavailable_unbound_pool" || !row.runner_storage_status
+        ? "Runner storage pool: unavailable (no verified pool binding)." : expired;
+      const prefix = `${row.host}: ${state}. Last observation: ${at}. ${details} `;
+      const paragraph = textNode("p", prefix + failure);
+      // The response is a snapshot, not a lease on indefinitely displaying
+      // the reading. Expire it even with automatic network refresh disabled.
+      const timestamp = Date.parse(disk?.observed_at);
+      const expires = Date.parse(disk?.expires_at);
+      // Expire the OS measurements even if automatic refresh is disabled.
+      // A pool reading also depends on that OS observation's boot identity.
+      const expireHost = () => { paragraph.textContent = `${row.host}: stale. Last observation: ${at}. No current measurement. ${failure}`; };
+      if (usable) measurementTimers.push(setTimeout(expireHost, Math.min(hostExpires - now, 2147483647)));
+      const count = n => typeof n === "string" && /^(?:0|[1-9]\d{0,18})$/.test(n);
+      if (row.runner_storage_status === "observed" && usable && disk && typeof disk.name === "string" &&
+          timestamp <= now && now < expires && count(disk.total_bytes) && count(disk.available_bytes)) {
+        const total = BigInt(disk.total_bytes), available = BigInt(disk.available_bytes);
+        if (total > 0n && available <= total) {
+          paragraph.textContent = prefix + `Runner storage pool ${disk.name}: ${available.toLocaleString()} of ${total.toLocaleString()} bytes available, measured ${new Date(timestamp).toLocaleString()}.`;
+          if (expires < hostExpires) measurementTimers.push(setTimeout(() => {
+            if (Date.now() >= hostExpires) expireHost();
+            else paragraph.textContent = prefix + expired;
+          }, Math.min(expires - now, 2147483647)));
+        }
+      }
       byID("headroom").append(paragraph);
     }
     if (!observed.whole_hosts?.length) byID("headroom").append(textNode("p", "No whole-server source configured."));

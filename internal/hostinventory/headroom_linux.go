@@ -14,14 +14,41 @@ import (
 
 const HeadroomCommand = "garm-host-headroom-v1"
 
-// The forced command describes the pinned local OS only. It takes no caller
-// input; these bytes are never forwarded to a shell or native control API.
+const BoundHeadroomCommand = "garm-host-headroom-boot-v1"
+
+// Only these two fixed, selector-free probes are served. No input may be
+// forwarded to a shell or used to select a filesystem, pool, or process.
 func WriteHeadroomRequest(in io.Reader, out io.Writer) error {
+	return writeFixedHeadroomRequest(in, out, WriteHeadroom)
+}
+
+func WriteBoundHeadroomRequest(in io.Reader, out io.Writer) error {
+	return writeFixedHeadroomRequest(in, out, WriteBoundHeadroom)
+}
+
+func writeFixedHeadroomRequest(in io.Reader, out io.Writer, write func(io.Writer) error) error {
 	var one [1]byte
 	if n, err := io.ReadFull(in, one[:]); n != 0 || err != io.EOF {
 		return fmt.Errorf("unexpected observation input")
 	}
-	return WriteHeadroom(out)
+	return write(out)
+}
+
+// A separately authenticated kernel boot ID lets the controller reject a pool
+// measurement from a different OS boot. It is not evidence of mount custody.
+func WriteBoundHeadroom(w io.Writer) error {
+	b, err := readBounded("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return err
+	}
+	id := strings.TrimSpace(string(b))
+	if !ValidBootID(id) {
+		return fmt.Errorf("invalid boot ID")
+	}
+	if _, err = fmt.Fprintf(w, "%s\n%s\n", BoundHeadroomCommand, id); err != nil {
+		return err
+	}
+	return WriteHeadroom(w)
 }
 
 type cpuTimes [8]uint64

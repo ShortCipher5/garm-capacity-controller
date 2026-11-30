@@ -1,0 +1,24 @@
+[Unit]
+Description=Reviewed, read-only capacity runner disk observation
+After=network-online.target incus.service
+ConditionPathExists=/etc/capacity-runner-disk-telemetry/supervisor.json
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/capacity-runner-disk-telemetry supervise-reviewed
+User=root
+Group=root
+NoNewPrivileges=yes
+UMask=0077
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+AmbientCapabilities=
+# Retain the real daemon mount namespace; an isolated systemd mount namespace
+# cannot prove this mount. The unprivileged sender has no Incus group/socket FD.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+RestrictSUIDSGID=yes
+# Do not silently acquire a new identity, mount or lease after withdrawal.
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

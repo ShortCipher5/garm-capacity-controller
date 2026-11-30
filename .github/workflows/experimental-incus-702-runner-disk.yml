@@ -1,0 +1,66 @@
+name: experimental-incus-702-runner-disk
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/experimental-incus-702-runner-disk.yml
+      - deploy/runtime/hosted-incus/install-noble-incus-702.sh
+      - deploy/runtime/hosted-incus/exact-noble-runner-disk.sh
+      - cmd/capacity-runner-disk-telemetry/**
+      - internal/remotedisktelemetry/**
+      - internal/diskallocation/**
+      - internal/gateway/disk_allocation_linux*
+      - cmd/capacity-gateway/disk_observer_linux*
+      - deploy/runtime/runner-disk/**
+      - internal/hostinventory/**
+      - internal/securefiles/**
+      - Dockerfile
+      - go.mod
+      - go.sum
+permissions:
+  contents: read
+concurrency:
+  group: experimental-incus-702-runner-disk-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  incus-702-runner-disk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        daemon: [packaged, direct]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Compile native directory custody test
+        shell: bash
+        run: |
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/gcc-runner-disk-custody.test" ./internal/remotedisktelemetry
+          "$RUNNER_TEMP/gcc-runner-disk-custody.test" -test.run '^TestInstalledSamplerPreflight' -test.v
+      - name: Build the installed sampler and check it refuses standalone launch
+        shell: bash
+        run: |
+          binary="$RUNNER_TEMP/capacity-runner-disk-telemetry"
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -o "$binary" ./cmd/capacity-runner-disk-telemetry
+          rc=0
+          out="$(timeout 5s "$binary" serve-reviewed 3<&- 4<&- 2>&1)" || rc=$?
+          [[ "$rc" == 1 && "$out" == 'reviewed local runner disk telemetry unavailable' ]]
+      - name: Test installed supervisor to dropped-UID sender, private TLS original projection and revocation
+        if: matrix.daemon == 'direct'
+        run: bash deploy/runtime/runner-disk/qualify-installed.sh "$RUNNER_TEMP/gcc-runner-disk-custody.test" "$RUNNER_TEMP/capacity-runner-disk-telemetry"
+      - name: Qualify real ext4 pool counter custody, replacement and loss
+        shell: bash
+        run: |
+          bash deploy/runtime/hosted-incus/exact-noble-runner-disk.sh \
+            "$RUNNER_TEMP/gcc-runner-disk-custody.test" "${{ matrix.daemon }}"
+      - name: State test boundary
+        if: always()
+        shell: bash
+        run: |
+          echo 'Disposable Incus 7.0.2. Packaged path: authenticate each Unix response fragment to the independently selected live service process, not the activation listener, and exercise leased mTLS/FD display. Direct path: authenticate the Incus process and exercise an exact mTLS/FD sender composition, including revocation on a live fixture allocation edit. The separate direct-job test runs the shipped supervisor and receiver with Unix and mTLS fixtures for exact Incus 6.0.4 and original GARM projection. Neither real 7.0.2 component case nor the installed 6.0.4 fixture qualifies a loaded GARM provider route or production host.' >> "$GITHUB_STEP_SUMMARY"

@@ -55,7 +55,7 @@ func TestAuthenticatedDashboardSeparatesFreshPartialStaleAndDownHosts(t *testing
 		t.Fatal(w.Code, w.Body.String())
 	}
 	a, b := v.WholeHosts[0], v.WholeHosts[1]
-	if a.Host != "alpha" || a.SampleExpiresAt == nil || !a.SampleExpiresAt.Equal(at.Add(staleAfter)) || a.Status != "partial" || a.Sample.CPUIdleBasisPoints != nil || *a.Sample.AvailableRAMMiB != ram || !a.Sample.ObservedAt.Equal(at) || b.Status != "unavailable" || b.Sample != nil {
+	if a.Host != "alpha" || a.SampleExpiresAt == nil || !a.SampleExpiresAt.Equal(at.Add(staleAfter)) || a.Status != "partial" || a.Sample.CPUIdleBasisPoints != nil || *a.Sample.AvailableRAMMiB != ram || !a.Sample.ObservedAt.Equal(at) || a.RunnerStorageStatus != "unavailable_unbound_pool" || b.Status != "unavailable" || b.Sample != nil {
 		t.Fatal(a, b)
 	}
 }
@@ -80,5 +80,27 @@ func TestSampleWorkerStopsOnCancellation(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("worker leaked")
+	}
+}
+
+func TestExpiredPoolDoesNotSuppressRootOrLeakCounts(t *testing.T) {
+	at := time.Now().UTC()
+	root := int64(32)
+	row := HeadroomRow{Host: "abc", Status: "partial", RunnerStorageStatus: "observed", Sample: &sshinventory.Headroom{ObservedAt: at, RootAvailableMiB: &root}, RunnerPool: &PoolHeadroom{"pool", at, at.Add(time.Second), "99999", "88888"}}
+	c := &HeadroomCache{rows: []HeadroomRow{row}}
+	// The pool may not yet be current even though the host sample is valid.
+	row.Sample.ObservedAt = at.Add(-2 * time.Second)
+	for _, when := range []time.Time{at.Add(-time.Second), at.Add(time.Second)} {
+		got := c.snapshot(when)[0]
+		if got.RunnerStorageStatus != "unavailable" || got.RunnerPool != nil || got.Sample == nil || *got.Sample.RootAvailableMiB != root {
+			t.Fatal(got)
+		}
+	}
+	// Do not expose either the host or the bound pool when the host observation is from the future.
+	if got := c.snapshot(at.Add(-3 * time.Second))[0]; got.Status != "stale" || got.Sample != nil || got.RunnerPool != nil || got.RunnerStorageStatus != "unavailable" {
+		t.Fatal(got)
+	}
+	if c.snapshot(at)[0].RunnerPool == nil {
+		t.Fatal("snapshot mutated cached row")
 	}
 }

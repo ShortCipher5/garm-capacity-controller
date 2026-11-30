@@ -8,8 +8,10 @@ exact original command for ordinary inventory and discards at most 8 KiB of
 stdin without interpreting it. When the observer is configured for whole-host
 metrics, it may instead send the fixed `garm-host-headroom-v1` command. That
 command refuses any stdin or arguments and returns a bounded CPU idle sample
-with OS memory and root filesystem counters. Both commands require the
-same forced-command key and unprivileged account; neither starts a shell. A
+with OS memory and root filesystem counters. A separately enrolled exact-pool
+route uses the fixed `garm-host-headroom-boot-v1` command instead, with the same
+no-input restrictions. It adds the kernel boot ID, not disk authority. All three
+commands use the same forced-command key and unprivileged account; none starts a shell. A
 hard ten-second process timer bounds clients withholding EOF or blocking output.
 The six-line ordinary inventory protocol is unchanged.
 

@@ -45,6 +45,7 @@ type configuration struct {
 	CIHealth                      *ciHealthConfiguration                   `json:"ci_health,omitempty"`
 	EnableCIHealth                bool                                     `json:"-"`
 	EnableCIHealthHistory         bool                                     `json:"-"`
+	DiskAllocationObservers       map[string]diskObserverEnrollment        `json:"disk_allocation_observers,omitempty"`
 	RemoteRunnerDisk              *remoteRunnerDiskConfiguration           `json:"remote_runner_disk,omitempty"`
 	EnableRemoteRunnerDisk        bool                                     `json:"-"`
 	DemandObserverConfigFile      string                                   `json:"demand_observer_config_file,omitempty"`
@@ -290,6 +291,10 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 		return err
 	}
 	rpcHandler, err = providerProfileHandler(config, rpcHandler, store, serverCredentials.Certificates[0])
+	if err != nil {
+		return err
+	}
+	rpcHandler, err = withDiskObservers(config, rpcHandler, f, serverCredentials.Certificates[0])
 	if err != nil {
 		return err
 	}

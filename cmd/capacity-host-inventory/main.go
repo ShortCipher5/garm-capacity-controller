@@ -13,8 +13,11 @@ func run(args []string, original string, in io.Reader, out io.Writer) error {
 	if len(args) != 0 {
 		return fmt.Errorf("unsupported inventory request")
 	}
-	if original == hostinventory.HeadroomCommand {
+	switch original {
+	case hostinventory.HeadroomCommand:
 		return hostinventory.WriteHeadroomRequest(in, out)
+	case hostinventory.BoundHeadroomCommand:
+		return hostinventory.WriteBoundHeadroomRequest(in, out)
 	}
 	if original != "/bin/sh -s" {
 		return fmt.Errorf("unsupported inventory request")

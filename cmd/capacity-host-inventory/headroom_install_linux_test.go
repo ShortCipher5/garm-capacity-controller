@@ -84,6 +84,18 @@ func TestReviewedOrdinaryInventoryArtifactRunsFixedHeadroom(t *testing.T) {
 		!bytes.Contains(b, []byte("\ngarm_inventory_v1\n")) {
 		t.Fatalf("forced binary did not return the bounded headroom protocol: %v (%q)", err, b)
 	}
+	// An enrolled observer uses the same installed helper with the boot-bound
+	// probe. Require the actual OS boot ID; a merely well-shaped ID is not enough.
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound, err := runForced(hostinventory.BoundHeadroomCommand, "")
+	header := hostinventory.BoundHeadroomCommand + "\n" + strings.TrimSpace(string(boot)) + "\n" + hostinventory.HeadroomCommand + "\n"
+	if err != nil || !bytes.HasPrefix(bound, []byte(header)) || bytes.Count(bound, []byte("\n")) != 12 ||
+		!bytes.Contains(bound, []byte("\ngarm_inventory_v1\n")) {
+		t.Fatalf("forced binary did not return the boot-bound protocol: %v", err)
+	}
 	for _, tc := range []struct {
 		original, input string
 		args            []string
@@ -91,6 +103,9 @@ func TestReviewedOrdinaryInventoryArtifactRunsFixedHeadroom(t *testing.T) {
 		{hostinventory.HeadroomCommand + " /other", "", nil},
 		{hostinventory.HeadroomCommand, "x", nil},
 		{hostinventory.HeadroomCommand, "", []string{"--pool"}},
+		{hostinventory.BoundHeadroomCommand + " /other", "", nil},
+		{hostinventory.BoundHeadroomCommand, "x", nil},
+		{hostinventory.BoundHeadroomCommand, "", []string{"--pool"}},
 		{"/bin/sh -s;id", "", nil},
 	} {
 		if out, err := runForced(tc.original, tc.input, tc.args...); err == nil || len(out) != 0 {
