@@ -108,3 +108,82 @@ func TestRepositoryMembershipFreshFencePolicyAndProfile(t *testing.T) {
 	}
 
 }
+
+// matchingRepositoryFence binds the qualified handoff to the exact target it
+// was invoked with, like a real adapter scoped to the reviewed stage.
+type matchingRepositoryFence struct{ h RepositoryPoolHandoff }
+
+func (f matchingRepositoryFence) WithQualifiedPool(_ context.Context, t RepositoryPoolTarget, use func(RepositoryPoolHandoff) error) error {
+	h := f.h
+	h.Target = t
+	return use(h)
+}
+
+// The saved stage binds the reviewed workflow labels and the broker policy
+// revision observed at attach time. A pinned pool that no longer resolves the
+// reviewed labels (empty digest) or a staged revision ahead of the current
+// policy fails closed before any membership is computed or committed.
+func TestRepositoryMembershipRejectsUnresolvedLabelsAndStaleStagedRevision(t *testing.T) {
+	f, r, o, policies := poolProfileFixture(t)
+	s := f.store
+	ctx := context.Background()
+	cfg := sqliteSnapshot(t, s).Config
+	cfg.Global.Disk = 65536
+	h := cfg.Hosts["a"]
+	h.Budget.Disk = 32768
+	cfg.Hosts["a"] = h
+	raw, _ := json.Marshal(cfg)
+	if _, e := s.db.Exec("UPDATE metadata SET config=?", raw); e != nil {
+		t.Fatal(e)
+	}
+	prof, e := s.RegisterBrokerPoolProfile(ctx, r, o, policies)
+	if e != nil {
+		t.Fatal(e)
+	}
+	const group = "33333333-3333-4333-8333-333333333333"
+	original := BrokerPolicy{Repositories: []BrokerRepositoryPolicy{}, Groups: []ServerGroup{{ID: group, Name: "test", Hosts: []string{"a"}, Pools: []string{}, Repositories: []string{}, Limit: Resources{CPU: 4000, RAM: 8192, Runners: 2}}}}
+	if e = s.ReplaceBrokerPolicy(ctx, original); e != nil {
+		t.Fatal(e)
+	}
+	policy, e := s.BrokerPolicy(ctx)
+	if e != nil || policy.Revision != 1 {
+		t.Fatal(policy, e)
+	}
+	tg := RepositoryPoolTarget{WorkflowLabelsDigest: strings.Repeat("9", 64), Repository: profileRepo, Pool: profilePool, Group: group, Stage: "44444444-4444-4444-8444-444444444444", Management: strings.Repeat("a", 64), Journal: strings.Repeat("b", 64), Recipe: strings.Repeat("c", 64), Provider: "capacity", GitHubID: 42, StagedRevision: 1, MaxRunners: 4}
+	var lin string
+	if e = s.db.QueryRow("SELECT lineage_id FROM ledger_lineage WHERE id=1").Scan(&lin); e != nil {
+		t.Fatal(e)
+	}
+	ff := matchingRepositoryFence{RepositoryPoolHandoff{Ledger: lin, Source: prof.SourceIdentity, Controller: prof.Authority.Controller, ProviderLeaf: prof.Authority.ClientFingerprint, RouteRevision: strings.Repeat("e", 64), ProfileSequence: prof.Sequence, Expires: s.now().Add(time.Minute)}}
+	membership := func(target RepositoryPoolTarget) (RepositoryPoolPromotion, error) {
+		return s.RepositoryMembership(ctx, target, ff, "", false)
+	}
+	unresolved := tg
+	unresolved.WorkflowLabelsDigest = ""
+	if _, e = membership(unresolved); !errors.Is(e, ErrRepositoryFence) {
+		t.Fatal("unresolved workflow labels accepted", e)
+	}
+	stale := tg
+	stale.StagedRevision = policy.Revision + 1
+	if _, e = membership(stale); !errors.Is(e, ErrBrokerConflict) {
+		t.Fatal("stale staged revision accepted", e)
+	}
+	negative := tg
+	negative.StagedRevision = -1
+	if _, e = membership(negative); !errors.Is(e, ErrRepositoryFence) {
+		t.Fatal("negative staged revision accepted", e)
+	}
+	after, e := s.BrokerPolicy(ctx)
+	if e != nil || after.Revision != 1 || len(after.Repositories) != 0 || len(after.Groups) != 1 || len(after.Groups[0].Repositories) != 0 {
+		t.Fatal("failed-closed membership changed policy", after, e)
+	}
+	var promoted int
+	if e = s.db.QueryRow("SELECT count(*) FROM audit WHERE kind='repository_pool_membership_promoted'").Scan(&promoted); e != nil || promoted != 0 {
+		t.Fatal("failed-closed membership was audited as promoted", promoted, e)
+	}
+	// The unchanged stage still reviews cleanly against the same fence.
+	plan, e := membership(tg)
+	if e != nil || plan.MaxRunners != 2 || plan.PolicyRevision != 1 {
+		t.Fatal("healthy stage no longer reviews", plan, e)
+	}
+}

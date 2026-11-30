@@ -208,6 +208,19 @@ func (h *Handler) serveStockRepositoryEnrollment(w http.ResponseWriter, r *http.
 					}
 				}
 			}
+			// A stage whose pinned pool no longer resolves the reviewed workflow
+			// labels, or whose staged revision is ahead of the current broker
+			// policy, can never be promoted: RepositoryMembership fails it
+			// closed. Report that on inspection instead of a healthy-looking
+			// stage, so a stale stage is never mistaken for a promotable one.
+			if target.WorkflowLabelsDigest == "" {
+				fail(409, "staged pool no longer resolves the reviewed workflow labels; refresh the staged pool and its workflow review before promotion")
+				return
+			}
+			if target.StagedRevision < 0 || policy.Revision < target.StagedRevision {
+				fail(409, "staged budget revision is newer than the current broker policy; refresh the staged membership before promotion")
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"github_id": in.ID, "pool_id": target.Pool, "repository_id": target.Repository, "group_id": target.Group, "staged_policy_revision": target.StagedRevision, "budget_policy_revision": policy.Revision, "policy_member": poolUnderRepo && repoUnderGroup, "promotion_adapter_available": h.repositoryFence != nil, "active": false})
 			return
 		}

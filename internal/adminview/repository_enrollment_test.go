@@ -22,6 +22,11 @@ type stockRepoEnrollmentFixture struct {
 	calls        int
 	budgetWrites int
 	confirmErr   error
+	// unresolvedLabels simulates a pinned pool that no longer resolves the
+	// reviewed workflow labels; stagedAhead simulates a staged revision newer
+	// than the current broker policy (e.g. a ledger rollback).
+	unresolvedLabels bool
+	stagedAhead      bool
 }
 
 func (s *stockRepoEnrollmentFixture) StockRepositoryEnrollmentEnabled() bool { return true }
@@ -45,7 +50,14 @@ func (s *stockRepoEnrollmentFixture) WithReviewedStockBudget(_ context.Context, 
 	if s.budgetWrites == 0 {
 		return errors.New("no staged membership")
 	}
-	return cb(admission.RepositoryPoolTarget{Repository: fixtureStockRepo, Pool: fixtureStockPool, Group: fixtureStockGroup, GitHubID: id, Recipe: rev, StagedRevision: 1})
+	target := admission.RepositoryPoolTarget{Repository: fixtureStockRepo, Pool: fixtureStockPool, Group: fixtureStockGroup, Stage: "44444444-4444-4444-8444-444444444444", GitHubID: id, Recipe: rev, StagedRevision: 1, MaxRunners: 4, Management: strings.Repeat("a", 64), Journal: strings.Repeat("b", 64), WorkflowLabelsDigest: strings.Repeat("d", 64), Provider: "capacity"}
+	if s.unresolvedLabels {
+		target.WorkflowLabelsDigest = ""
+	}
+	if s.stagedAhead {
+		target.StagedRevision = 2
+	}
+	return cb(target)
 }
 func (s *stockRepoEnrollmentFixture) RecordStockRepositoryBudget(_ context.Context, p garmmanagement.StockRepositoryPoolProof, r int64) error {
 	if p.PoolID != fixtureStockPool || p.RepositoryID != fixtureStockRepo || p.GroupID != fixtureStockGroup || r != 1 {
@@ -161,5 +173,94 @@ func TestStockRepositoryRouteRequiresWriteRoleAndSameOrigin(t *testing.T) {
 
 	if w := request(t, h, http.MethodGet, "/admin/api/v1/overview", ro); w.Code != 200 || !strings.Contains(w.Body.String(), `"repository_enrollment_available":true`) {
 		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
+type fixtureRepositoryPoolFence struct{ calls int }
+
+func (f *fixtureRepositoryPoolFence) WithQualifiedPool(_ context.Context, target admission.RepositoryPoolTarget, use func(admission.RepositoryPoolHandoff) error) error {
+	f.calls++
+	return use(admission.RepositoryPoolHandoff{Target: target})
+}
+
+// A saved stage whose pinned pool no longer resolves the reviewed workflow
+// labels, or whose staged revision is newer than the current broker policy,
+// must fail closed on inspection and promotion: no membership commit, an
+// explicit visible reason, and no change to live admission inputs.
+func TestStockRepositoryStaleStageFailsClosedInspectionAndPromotion(t *testing.T) {
+	h, store, _ := fixture(t)
+	rw := strings.Repeat("b", 64)
+	if e := h.EnableManagement(rw); e != nil {
+		t.Fatal(e)
+	}
+	s := &stockRepoEnrollmentFixture{}
+	if e := h.SetGarmManager(s, true); e != nil {
+		t.Fatal(e)
+	}
+	ctx := context.Background()
+	baseline(t, store, nil)
+	initial := admission.BrokerPolicy{Revision: 0, Repositories: []admission.BrokerRepositoryPolicy{}, Groups: []admission.ServerGroup{{ID: fixtureStockGroup, Name: "build", Hosts: []string{"host-a"}, Pools: []string{}, Repositories: []string{}, Limit: admission.Resources{CPU: 4000, RAM: 8192, Runners: 4}}}}
+	if e := store.ReplaceBrokerPolicy(ctx, initial); e != nil {
+		t.Fatal(e)
+	}
+	before, e := store.ReadBrokerGrantState(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	rev := strings.Repeat("a", 64)
+	post := func(action, extra string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "https://127.0.0.1"+stockRepoEnrollmentPath, strings.NewReader(`{"action":"`+action+`","github_id":"42","revision":"`+rev+`"`+extra+`}`))
+		r.Header.Set("Authorization", "Bearer "+rw)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	if w := post("attach", `,"budget_policy_revision":1`); w.Code != 200 || !strings.Contains(w.Body.String(), `"budget_staged":true`) {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	fence := &fixtureRepositoryPoolFence{}
+	if e := h.SetRepositoryPoolFence(fence); e != nil {
+		t.Fatal(e)
+	}
+	if e := h.SetRepositoryPoolFence(&fixtureRepositoryPoolFence{}); e == nil {
+		t.Fatal("second fence installation accepted")
+	}
+	if w := post("inspect_stage", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"promotion_adapter_available":true`) {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	callsAfterHealthyInspect := fence.calls
+	// The pinned pool no longer resolves the reviewed workflow labels: the
+	// saved stage cannot be promoted and inspection says so explicitly.
+	s.unresolvedLabels = true
+	if w := post("inspect_stage", ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "no longer resolves the reviewed workflow labels") {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w := post("promote", `,"promotion_revision":"`+rev+`"`); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "membership was not confirmed") {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if fence.calls != callsAfterHealthyInspect {
+		t.Fatal("unresolved-labels promotion consulted the fence", fence.calls)
+	}
+	// A staged revision newer than the current broker policy (rollback) fails
+	// closed the same way, even against a qualified fence.
+	s.unresolvedLabels = false
+	s.stagedAhead = true
+	if w := post("inspect_stage", ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "newer than the current broker policy") {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if w := post("promote", `,"promotion_revision":"`+rev+`"`); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "membership was not confirmed") {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if fence.calls == callsAfterHealthyInspect {
+		t.Fatal("stale-revision promotion never reached the membership check", fence.calls)
+	}
+	s.stagedAhead = false
+	if w := post("inspect_stage", ""); w.Code != 200 {
+		t.Fatal("healthy stage no longer inspects", w.Code, w.Body.String())
+	}
+	after, e := store.ReadBrokerGrantState(ctx)
+	if e != nil || !reflect.DeepEqual(before.Policy, after.Policy) || !reflect.DeepEqual(before.Config, after.Config) || len(after.Grants) != 0 {
+		t.Fatal("stale stage changed live admission input", before.Policy, after.Policy, e)
 	}
 }
