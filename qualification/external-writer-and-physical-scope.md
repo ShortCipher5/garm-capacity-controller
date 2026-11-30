@@ -164,3 +164,33 @@ OPEN until measured on the exact authorized disposable deployment.
 
 Keep live scheduling, automatic host import, archive activation and destructive
 lifecycle disabled until their specific gates are implemented and qualified.
+
+## Stock-provider candidate boundary (no upstream fork)
+
+For installation qualification, use a disposable single-purpose Incus
+deployment and one restricted named project. The stock GARM external
+provider calls the controller; it does not hold an Incus write credential.
+A local owner broker holds the sole operational native write credential and
+allows only typed, enrolled-project runner operations. Other application
+identities receive no mutation entitlement or socket access. Independent
+host administration is a separately controlled break-glass trust boundary:
+using it invalidates the enrollment until requalified. This is not an
+assertion that stock Incus prevents its host administrator from writing.
+
+The broker's independent durable state records the current epoch and accepts
+an operation under that epoch in one serialized transaction, before native
+dispatch. Persist the dispatch claim before delivery; a crash after that
+claim without authoritative outcome is UNKNOWN, not retryable. Stop-new
+increments the epoch under the same serialization point. The next writer may
+not start until accepted handlers and queued operations are resolved, including
+requests whose HTTP responses were lost. Bind each known outcome to the exact
+enrolled daemon/project and original operation, and hold ambiguous outcomes
+even if the project lists empty. A dedicated project instance cap is a useful
+test backstop but not a replacement for native physical-parent limits.
+
+The protected native owner's process-local maps and the managed GARM settings
+supervisor are not this broker. The stock project's pinned cap check is read
+only. The loopback HTTP drain test exercises same-connection stale requests
+and lost-outcome handling in an in-memory model only. The missing installed
+deliverables remain the persistent writer broker, native bypass qualification,
+authoritative terminal resolution, and deployed two-repo lifecycle proof.
