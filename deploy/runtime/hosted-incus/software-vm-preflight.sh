@@ -19,7 +19,7 @@ cleanup() { local rc=$?; trap - EXIT; sudo -n rm -rf -- "$apt_work"; rm -rf -- "
 trap cleanup EXIT
 chmod 755 "$apt_work"
 mkdir "$apt_work/sources" "$apt_work/lists" "$apt_work/archives"
-chmod 755 "$apt_work/sources"
+chmod 755 "$apt_work/sources" "$apt_work/lists" "$apt_work/archives"
 if [[ -f /etc/apt/apt-mirrors.txt && ! -L /etc/apt/apt-mirrors.txt ]] &&
   awk '$1 == "http://azure.archive.ubuntu.com/ubuntu/" && $2 == "priority:1" && NF == 2 { hit=1 } END { exit !hit }' /etc/apt/apt-mirrors.txt; then
   printf 'http://azure.archive.ubuntu.com/ubuntu/\tpriority:1\nhttps://archive.ubuntu.com/ubuntu/\tpriority:2\nhttps://security.ubuntu.com/ubuntu/\tpriority:3\n' > "$apt_work/mirrors"
@@ -57,8 +57,18 @@ gpg --batch --homedir "$PWD/gnupg" --no-default-keyring --keyring "$rolekey" --e
 origin=https://cdimage.debian.org/cdimage/archive/13.2.0/amd64/iso-cd
 iso=debian-13.2.0-amd64-netinst.iso
 get() {
-  curl --disable --fail --silent --show-error --proto '=https' --tlsv1.2 \
-    --connect-timeout 12 --max-time "$2" --max-filesize "$3" --output "$1" "$origin/$1"
+  local endpoint bytes
+  # The Debian archive redirects large ISO transfers to its primary Sweden
+  # service. A 3xx response body is not an image; verify HTTPS and final origin.
+  endpoint=$(curl --disable --fail --silent --show-error --proto '=https' --proto-redir '=https' \
+    --tlsv1.2 --location --max-redirs 3 --connect-timeout 12 --max-time "$2" \
+    --max-filesize "$3" --output "$1" --write-out '%{http_code} %{url_effective}' "$origin/$1")
+  case "$endpoint" in
+    "200 https://cdimage.debian.org/"*|"200 https://"*.ftp.acc.umu.se/*) ;;
+    *) echo "Unexpected Debian archive redirect: $endpoint" >&2; return 1 ;;
+  esac
+  bytes=$(stat -c '%s' "$1")
+  printf 'Downloaded %s: %s bytes from %s\n' "$1" "$bytes" "${endpoint#200 }"
 }
 get SHA512SUMS 35 1048576
 get SHA512SUMS.sign 35 65536
