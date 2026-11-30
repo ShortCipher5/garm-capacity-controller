@@ -20,7 +20,12 @@ d-i clock-setup/utc boolean true
 d-i clock-setup/ntp boolean false
 d-i time/zone string UTC
 d-i passwd/root-login boolean false
-d-i passwd/make-user boolean false
+# With root login disabled user-setup creates the normal account regardless
+# of make-user=false. Preseed the required account, but give it no login.
+d-i passwd/make-user boolean true
+d-i passwd/user-fullname string Disposable locked fixture
+d-i passwd/username string gcc-fixture
+d-i passwd/user-password-crypted password !
 d-i partman-auto/disk string /dev/vda
 d-i partman-auto/method string regular
 d-i partman-auto/choose_recipe select atomic
@@ -47,6 +52,11 @@ d-i preseed/late_command string sh /gcc-install-finish.sh
 LATE = r"""#!/bin/sh
 set -eu
 test -s /target/etc/debian_version
+in-target usermod -G '' -s /usr/sbin/nologin gcc-fixture
+awk -F: '($1=="root" || $1=="gcc-fixture") {
+  if ($2 !~ /^[!*]/) exit 1
+  seen++
+} END { if (seen!=2) exit 1 }' /target/etc/shadow
 mkdir -p /target/usr/local/sbin /target/etc/systemd/system/multi-user.target.wants
 cp /gcc-vm-firstboot.sh /target/usr/local/sbin/gcc-vm-firstboot
 chmod 0755 /target/usr/local/sbin/gcc-vm-firstboot
@@ -67,6 +77,12 @@ test ! -e /dev/zfs
 test ! -e /run/incus/unix.socket
 test ! -e /var/lib/incus/unix.socket
 test ! -e /run/garm-ctl
+awk -F: '($1=="root" || $1=="gcc-fixture") {
+  if ($2 !~ /^[!*]/) exit 1
+  seen++
+} END { if (seen!=2) exit 1 }' /etc/shadow
+test "$(getent passwd gcc-fixture | cut -d: -f7)" = /usr/sbin/nologin
+test "$(id -Gn gcc-fixture)" = gcc-fixture
 test "$(cat /sys/class/net/lo/type)" = 772
 test "$(ls /sys/class/net)" = lo
 dpkg-query -W -f='GCC_BASE_PACKAGE ${Package} ${Version}\n' base-files "linux-image-$kernel"
@@ -102,7 +118,16 @@ def overlay(files):
     return gzip.compress(out, mtime=0)
 
 
-def run_guest(args, marker, seconds):
+INSTALLER_FAILURES = (
+    b"Full name for the new user:",
+    b"Username for your account:",
+    b"Choose a password for the new user:",
+    b"Root password:",
+    b"Installation step failed",
+    b"Unable to install GRUB",
+)
+
+def run_guest(args, marker, seconds, *, installer=False):
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           stdin=subprocess.DEVNULL,
                           env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}) as proc:
@@ -122,6 +147,10 @@ def run_guest(args, marker, seconds):
                         raise RuntimeError("guest exited before verification or did not shut down normally")
                     tail.extend(part)
                     matched = matched or any(marker.fullmatch(line.strip()) for line in tail.splitlines())
+                    if installer:
+                        unexpected = next((p for p in INSTALLER_FAILURES if p in tail), None)
+                        if unexpected:
+                            raise RuntimeError(f"unexpected interactive installer prompt: {unexpected.decode()}")
                     if len(tail) > 32768:
                         del tail[:-16384]
                     if matched and seconds < 240:
@@ -170,7 +199,7 @@ def main():
         base + ["-kernel", "kernel", "-initrd", "installer-extra.img",
                 "-drive", f"file={iso},media=cdrom,readonly=on,if=ide",
                 "-append", "auto=true priority=critical console=ttyS0,115200n8 preseed/file=/preseed.cfg"],
-        re.compile(rb"GCC_OFFLINE_ROOT_INSTALL_COMPLETE"), 890,
+        re.compile(rb"GCC_OFFLINE_ROOT_INSTALL_COMPLETE"), 890, installer=True,
     )
     print("Stage: boot persistent root with install media detached", flush=True)
     run_guest(base + ["-boot", "c"],
