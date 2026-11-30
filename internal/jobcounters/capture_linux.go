@@ -60,7 +60,10 @@ func Capture(ctx context.Context, group *os.File, device string) (Point, error) 
 			return
 		}
 		point, readErr = capture(ctx, device, func(name string) (string, error) {
-			n, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+			n, err := unix.Openat2(dir, name, &unix.OpenHow{
+				Flags:   unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK,
+				Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
+			})
 			if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EOPNOTSUPP) {
 				return "", nil
 			}
@@ -80,6 +83,11 @@ func Capture(ctx context.Context, group *os.File, device string) (Point, error) 
 			return string(data), nil
 		})
 		if readErr == nil {
+			var after unix.Stat_t
+			if unix.Fstat(dir, &after) != nil || after.Nlink == 0 || after.Dev != st.Dev || after.Ino != st.Ino {
+				readErr = ErrUnverified
+				return
+			}
 			point.CgroupDev, point.CgroupIno = uint64(st.Dev), st.Ino
 		}
 	})
