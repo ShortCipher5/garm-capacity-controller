@@ -10,6 +10,10 @@ import sys
 
 MAX_INDEX = 128 << 20
 MAX_DEB = 256 << 20
+CURRENT_KEYS = {
+    "trixie": {"04B54C3CDCA79751B16BC6B5225629DF75B188BD", "41587F7DB8C774BCCF131416762F67A0B2C39DE4"},
+    "trixie-security": {"5E04A1E3223A19A20706E20F9904613D4CCE68C6"},
+}
 
 
 def check(condition, message):
@@ -83,9 +87,15 @@ def verify(work):
     for suite in ("trixie", "trixie-security"):
         signed = exactly(work / "lists", f"*_dists_{suite}_InRelease")
         shutil.copyfile(signed, work / "provenance" / f"{suite}.InRelease")
-        release = subprocess.check_output(
-            ["gpgv", "--keyring", str(work / f"keys/{suite}.gpg"), "--output", "-", str(signed)],
-            text=True, timeout=25)
+        result = subprocess.run(
+            ["gpgv", "--status-fd", "2", "--keyring", str(work / f"keys/audit-{suite}.gpg"),
+             "--output", "-", str(signed)], capture_output=True, text=True, timeout=25)
+        if result.returncode:
+            raise ValueError(f"Debian Release signature validation failed for {suite}: {result.stderr[-3000:]}")
+        valid = [line.split() for line in result.stderr.splitlines() if line.startswith("[GNUPG:] VALIDSIG ")]
+        check(any(row[2] in CURRENT_KEYS[suite] or row[-1] in CURRENT_KEYS[suite] for row in valid),
+              f"no signature from a current, suite-specific key: {suite}")
+        release = result.stdout
         check(fields(release).get("Codename") == suite, "signed suite mismatch")
         check("SHA256:\n" in release, "missing signed SHA256 index")
         section = release.split("SHA256:\n", 1)[1]
@@ -120,7 +130,7 @@ def verify(work):
     check(len(locked) > len(expected), "missing dependency closure")
     output = {"kernel_abi": abi, "pinned": expected, "packages": locked, "installed": False}
     (work / "provenance/verified.lock.json").write_text(json.dumps(output, indent=2, sort_keys=True) + "\n")
-    for keyring in (work / "keys").glob("trixie*.gpg"):
+    for keyring in (work / "keys").glob("*trixie*.gpg"):
         shutil.copyfile(keyring, work / "provenance" / keyring.name)
     print(f"PASS: {len(locked)} archives and exact ABI {abi} verified; no package installed or executed")
 

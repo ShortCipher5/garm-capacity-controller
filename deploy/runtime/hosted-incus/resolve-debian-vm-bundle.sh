@@ -30,6 +30,12 @@ fetch_key release-13.asc 41587F7DB8C774BCCF131416762F67A0B2C39DE4
 fetch_key archive-key-13-security.asc 5E04A1E3223A19A20706E20F9904613D4CCE68C6
 cat keys/archive-key-13.gpg keys/release-13.gpg > keys/trixie.gpg
 cp keys/archive-key-13-security.gpg keys/trixie-security.gpg
+# Debian Release files carry older rollover cross-signatures. The audit
+# keyrings validate those as well; APT still accepts only the Trixie keys.
+fetch_key archive-key-12.asc B8B80B5B623EAB6AD8775C45B7C5D7D6350947F8
+fetch_key archive-key-12-security.asc 05AB90340C0C5E797F44A8C8254CF3B5AEC0A8F0
+cat keys/trixie.gpg keys/archive-key-12.gpg > keys/audit-trixie.gpg
+cat keys/trixie-security.gpg keys/archive-key-12-security.gpg > keys/audit-trixie-security.gpg
 cat > sources.list <<EOF
 deb [arch=amd64 signed-by=$work/keys/trixie.gpg] https://deb.debian.org/debian trixie main contrib
 deb [arch=amd64 signed-by=$work/keys/trixie-security.gpg] https://deb.debian.org/debian-security trixie-security main contrib
