@@ -34,3 +34,25 @@ scoped capsule readbacks (birth, original process and socket, cgroup limits,
 storage, device and egress), live exclusivity and independent restore custody,
 then exact original native operation evidence under loss/restart. No rollout,
 successor, release, or production grant is authorized.
+
+## Inspection before enrollment
+
+The optional lab build now has a separate GET-only
+`nativecontrol.NewDisposableCapsuleDiscovery` constructor. The caller holds the
+actual sealed `nativeapi.Client`, three independently verified discovery TLS roles, and
+trusted capsule pins. Each startup and successful authenticated GET requires
+two real capsule enforcement snapshots and sealed storage category readbacks,
+surrounding a read of the private native socket against its original identity.
+Pins cover domain, policy, native key/origin/scope, image, device program,
+egress, limit digest and budget digest (SHA256 of Go JSON of the full
+nativezfs.CategoryBudgets object). Native binary and launcher are also
+compared with the pinned partition policy. Names or signatures alone do not
+pass. Check the authoritative installation inventory, not values from the
+service being inspected, for the expected pins.
+
+This separates capsule identity inspection from the legacy mutation gate
+without opening the generic gate. A verified GET may support the existing
+controller enrollment flow but cannot submit a CREATE, START, DELETE or
+release. In the owner execution constructor this check now runs first, followed
+by the unchanged mutation refusal. The compiled fixture can verify the decision
+logic and revocation; it cannot manufacture a real Running capsule.
