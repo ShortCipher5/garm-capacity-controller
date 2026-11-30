@@ -36,7 +36,7 @@ type SQLiteStore struct {
 	initialized  bool
 }
 
-const sqliteCurrentVersion = 32
+const sqliteCurrentVersion = 33
 
 func sqliteSupportedVersion(version int) bool { return version >= 1 && version <= sqliteCurrentVersion }
 
@@ -492,6 +492,14 @@ func openSQLite(path string, initial Config, initializeID, runtimeID string) (*S
 				return err
 			}
 			if err := sqliteAudit(tx, "schema_migrated_v32", "", s.now()); err != nil {
+				return err
+			}
+		}
+		if version < 33 {
+			if _, err := tx.Exec(sqliteStockRetrySchema); err != nil {
+				return err
+			}
+			if err := sqliteAudit(tx, "schema_migrated_v33", "", s.now()); err != nil {
 				return err
 			}
 		}

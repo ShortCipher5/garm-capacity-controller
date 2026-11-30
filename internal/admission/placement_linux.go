@@ -106,6 +106,9 @@ func (s *SQLiteStore) AdmitPlacement(ctx context.Context, request PlacementReque
 }
 
 func (s *SQLiteStore) admitPlacement(ctx context.Context, request PlacementRequest, stock *stockProviderOrigin) (ExecutionPlan, error) {
+	return s.admitPlacementAttempt(ctx, request, stock, nil)
+}
+func (s *SQLiteStore) admitPlacementAttempt(ctx context.Context, request PlacementRequest, stock *stockProviderOrigin, ticket *stockAttempt) (ExecutionPlan, error) {
 	var result ExecutionPlan
 	var outcome error
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
@@ -121,6 +124,10 @@ func (s *SQLiteStore) admitPlacement(ctx context.Context, request PlacementReque
 		// is allowed to retrieve its old plan, never replace it with current defaults.
 		if request.Key != executionKey(request.Execution, request.Pool) || !bindingName(request.Execution.Controller) || !bindingName(request.Execution.Name) || !bindingName(request.Pool) {
 			return deny("placement_denied_identity", ErrExecutionPlan)
+		}
+		retryFence, hasFence, err := matchStockAttempt(tx, request.Key, ticket)
+		if err != nil {
+			return err
 		}
 		if _, err := cancellationRecord(tx, request.Key); err == nil {
 			return deny("placement_denied_cancelled", ErrCancelled)
@@ -261,6 +268,17 @@ func (s *SQLiteStore) admitPlacement(ctx context.Context, request PlacementReque
 			return ErrExecutionPlan
 		}
 		sum := sha256.Sum256(raw)
+		if hasFence {
+			if retryFence.Phase != "acknowledged" {
+				return ErrStockRetryFence
+			}
+			if _, err = tx.Exec("UPDATE stock_retry_fences SET phase='spent' WHERE request_key=?", req.Key); err != nil {
+				return err
+			}
+			if err = sqliteAudit(tx, "stock_no_dispatch_successor_reserved", req.Key, now); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.Exec("INSERT INTO reservations(request_key,pool,host,cpu,ram,disk,runners,state,created_at,accounting_version) VALUES(?,?,?,?,?,?,?,? ,?,27)", req.Key, req.Pool, req.Host, req.Resources.CPU, req.Resources.RAM, req.Resources.Disk, req.Resources.Runners, "creating", result.CreatedAt.Format(time.RFC3339Nano)); err != nil {
 			return err
 		}

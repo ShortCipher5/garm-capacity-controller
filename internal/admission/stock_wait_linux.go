@@ -22,6 +22,8 @@ func stockGrantWatermark(tx *sql.Tx) (int64, error) {
 }
 
 const maxStockWaiters = 8
+const defaultStockWait = 8 * time.Second
+const defaultStockPoll = 500 * time.Millisecond
 
 // AwaitStockProviderPlacement bridges a short race between a stock Create and
 // issuance of its grant. Wait only before the FIRST dispatch. The watermark is
@@ -29,11 +31,18 @@ const maxStockWaiters = 8
 // original atomic admission transaction. No background worker survives the
 // caller. Persistent saturation fails closed; this is not a cleanup receipt.
 func (s *SQLiteStore) AwaitStockProviderPlacement(ctx context.Context, r PlacementRequest, a StockProviderAuthority, digest string) (ExecutionPlan, error) {
-	return s.awaitStockProviderPlacement(ctx, r, a, digest, 8*time.Second, 500*time.Millisecond)
+	return s.awaitStockProviderPlacement(ctx, r, a, digest, defaultStockWait, defaultStockPoll)
 }
 
 func (s *SQLiteStore) awaitStockProviderPlacement(ctx context.Context, r PlacementRequest, a StockProviderAuthority, digest string, budget, poll time.Duration) (ExecutionPlan, error) {
-	plan, err := s.AdmitStockProviderPlacement(ctx, r, a, digest)
+	return s.waitStockGrant(ctx, r, a, digest, nil, budget, poll)
+}
+func (s *SQLiteStore) waitStockGrant(ctx context.Context, r PlacementRequest, a StockProviderAuthority, digest string, ticket *stockAttempt, budget, poll time.Duration) (ExecutionPlan, error) {
+	origin := stockProviderOrigin{a, digest}
+	if !validStockOrigin(origin, r) {
+		return ExecutionPlan{}, ErrStockProviderOrigin
+	}
+	plan, err := s.admitPlacementAttempt(ctx, r, &origin, ticket)
 	var refusal noRedeemableStockGrant
 	if !errors.As(err, &refusal) || budget <= 0 || poll <= 0 {
 		return plan, err
@@ -84,7 +93,7 @@ func (s *SQLiteStore) awaitStockProviderPlacement(ctx context.Context, r Placeme
 		retries++
 		// The time budget bounds waiting, not a writer's commit. Once a batch
 		// appears, use the caller's original context for normal admission.
-		plan, err = s.AdmitStockProviderPlacement(ctx, r, a, digest)
+		plan, err = s.admitPlacementAttempt(ctx, r, &origin, ticket)
 		if !errors.As(err, &refusal) {
 			return plan, err
 		}

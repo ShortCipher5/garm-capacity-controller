@@ -52,6 +52,9 @@ func NewClient(endpoint string, credentials *tls.Config) (*Client, error) {
 }
 func (c *Client) Close() { c.http.CloseIdleConnections() }
 func (c *Client) call(ctx context.Context, path string, input, output any) error {
+	return c.callConflict(ctx, path, input, output, nil)
+}
+func (c *Client) callConflict(ctx context.Context, path string, input, output any, conflict func(io.Reader) error) error {
 	body, err := json.Marshal(input)
 	if err != nil || len(body) > MaximumRequestBytes {
 		return ErrConfiguration
@@ -67,6 +70,9 @@ func (c *Client) call(ctx context.Context, path string, input, output any) error
 		return ErrUnavailable
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusConflict && conflict != nil {
+		return conflict(response.Body)
+	}
 	if response.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, MaximumResponseBytes))
 		return ErrUnavailable

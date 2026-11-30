@@ -6,10 +6,13 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 	common "github.com/cloudbase/garm-provider-common/params"
 )
 
@@ -112,7 +115,7 @@ func (h *StockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusForbidden)
 		return
 	}
-	if r.Method != http.MethodPost || r.URL.Path != "/v1/stock/create" || r.URL.RawQuery != "" {
+	if r.Method != http.MethodPost || (r.URL.Path != "/v1/stock/create" && r.URL.Path != "/v1/stock/retry-cleanup") || r.URL.RawQuery != "" {
 		fail(http.StatusNotFound)
 		return
 	}
@@ -127,6 +130,24 @@ func (h *StockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusServiceUnavailable)
 		return
 	}
+	authority := admission.StockProviderAuthority{Controller: scope.Controller, PoolID: scope.PoolID, ProviderName: scope.ProviderName, ClientFingerprint: scope.ClientFingerprint}
+	if r.URL.Path == "/v1/stock/retry-cleanup" {
+		var v Identity
+		if Decode(r.Body, &v) != nil || v.Name == "" {
+			fail(http.StatusBadRequest)
+			return
+		}
+		if v.PoolID != scope.PoolID {
+			fail(http.StatusForbidden)
+			return
+		}
+		if h.native == nil || h.native.AcknowledgeRetryCleanup(r.Context(), authority, v.Name) != nil {
+			fail(http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(stockCleanupConfirmation{Name: v.Name, PoolID: v.PoolID, Outcome: "confirmed_no_dispatch"})
+		return
+	}
 	var b common.BootstrapInstance
 	if Decode(r.Body, &b) != nil {
 		fail(http.StatusBadRequest)
@@ -136,7 +157,6 @@ func (h *StockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusForbidden)
 		return
 	}
-	authority := admission.StockProviderAuthority{Controller: scope.Controller, PoolID: scope.PoolID, ProviderName: scope.ProviderName, ClientFingerprint: scope.ClientFingerprint}
 	var result common.ProviderInstance
 	var err error
 	if h.native != nil {
@@ -145,6 +165,12 @@ func (h *StockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		result, err = h.facade.CreateStockProvider(r.Context(), b, authority)
 	}
 	if err != nil {
+		var refusal admission.StockNoDispatch
+		if h.native != nil && errors.As(err, &refusal) && stockidentity.ValidNoDispatchMarker(refusal.Marker) {
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(stockNoDispatchReply{refusal.Marker})
+			return
+		}
 		fail(http.StatusServiceUnavailable)
 		return
 	}
@@ -157,11 +183,36 @@ func (h *StockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // handles repeated identical calls; the HTTP client performs no automatic retry.
 func (c *Client) CreateStockProvider(ctx context.Context, b common.BootstrapInstance) (common.ProviderInstance, error) {
 	var result common.ProviderInstance
-	if err := c.call(ctx, "/v1/stock/create", b, &result); err != nil {
+	if err := c.callConflict(ctx, "/v1/stock/create", b, &result, func(r io.Reader) error {
+		var v stockNoDispatchReply
+		if Decode(r, &v) != nil || !stockidentity.ValidNoDispatchMarker(v.Marker) {
+			return ErrUnavailable
+		}
+		return admission.StockNoDispatch{Marker: v.Marker}
+	}); err != nil {
 		return common.ProviderInstance{}, err
 	}
 	if result.Name != b.Name || result.ProviderID != b.Name || result.Status != common.InstanceRunning || result.OSType != b.OSType || result.OSArch != b.OSArch || len(result.ProviderFault) != 0 {
 		return common.ProviderInstance{}, ErrUnavailable
 	}
 	return result, nil
+}
+
+type stockNoDispatchReply struct {
+	Marker string `json:"no_dispatch_marker"`
+}
+type stockCleanupConfirmation struct {
+	Name    string `json:"name"`
+	PoolID  string `json:"pool_id"`
+	Outcome string `json:"outcome"`
+}
+
+// ConfirmStockRetryCleanup returns nil only for a scoped positive receipt.
+// A missing row, unknown outcome, or error is never NotFound.
+func (c *Client) ConfirmStockRetryCleanup(ctx context.Context, v Identity) error {
+	var out stockCleanupConfirmation
+	if v.Name == "" || v.PoolID == "" || c.call(ctx, "/v1/stock/retry-cleanup", v, &out) != nil || out.Name != v.Name || out.PoolID != v.PoolID || out.Outcome != "confirmed_no_dispatch" {
+		return ErrUnavailable
+	}
+	return nil
 }

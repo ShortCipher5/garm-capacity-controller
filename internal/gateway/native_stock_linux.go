@@ -4,6 +4,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"reflect"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -156,14 +157,22 @@ func (f *NativeStock) CreateStockProvider(ctx context.Context, b common.Bootstra
 	}
 	// Fetch authentic credentials before charging/dispatch. Failure does not create
 	// a stopped guest with a fabricated or unusable protected bootstrap payload.
+	epoch, e := f.store.CaptureStockRetryEpoch(ctx, key(f.controller, b.PoolID, b.Name))
+	if e != nil {
+		return empty, ErrUnavailable
+	}
 	source, e := route.metadata.FetchProtected(ctx, f.controller, b, image, route.ownership)
 	if e != nil || !source.Valid() || source.Instance().SourceIdentity() != profile.SourceIdentity || source.Instance().Facts().Repository != profile.Repository || source.Instance().Facts().Provider != authority.ProviderName {
 		return empty, ErrUnavailable
 	}
 	execution := profile.Execution
 	execution.Name = b.Name
-	plan, e := f.store.AwaitStockProviderPlacement(ctx, admission.PlacementRequest{Key: key(f.controller, b.PoolID, b.Name), Pool: b.PoolID, Resources: profile.Resources, Execution: execution, Hosts: hosts, Strategy: "first_fit"}, authority, digest)
+	plan, e := f.store.AwaitObservedStockPlacement(ctx, admission.PlacementRequest{Key: key(f.controller, b.PoolID, b.Name), Pool: b.PoolID, Resources: profile.Resources, Execution: execution, Hosts: hosts, Strategy: "first_fit"}, authority, digest, epoch, admission.StockRetryIdentity{RowID: source.Instance().Facts().ID, Source: source.Instance().SourceIdentity(), AgentID: source.Instance().Facts().AgentID})
 	if e != nil {
+		var refused admission.StockNoDispatch
+		if errors.As(e, &refused) {
+			return empty, refused
+		}
 		return empty, ErrUnavailable
 	}
 	binding, e := f.store.LookupHostBinding(ctx, plan.Request.Host)
@@ -189,4 +198,22 @@ func (f *NativeStock) AuthorizesStockAuthority(authority admission.StockProvider
 	}
 	route, ok := f.pools[authority.PoolID]
 	return ok && route.authority == authority
+}
+
+// AcknowledgeRetryCleanup never deletes anything, talks to Incus or releases
+// a charge. An installed stock-specific client must also authenticate its own
+// leaf on the exact configured pool. Non-native and active ledgers cannot use it.
+func (f *NativeStock) AcknowledgeRetryCleanup(ctx context.Context, a admission.StockProviderAuthority, name string) error {
+	if f.RuntimeOriginalPreparationRequired() || !f.AuthorizesStockAuthority(a) || f.store.CheckOfflineBroker(ctx) != nil {
+		return ErrUnavailable
+	}
+	route := f.pools[a.PoolID]
+	observed, e := stockidentity.ObserveRefusedInstance(ctx, route.ownership, name)
+	if e != nil {
+		return ErrUnavailable
+	}
+	if e = f.store.AcknowledgeStockRefusal(ctx, key(f.controller, a.PoolID, name), a, admission.StockRetryIdentity{RowID: observed.Facts().ID, Source: observed.SourceIdentity(), AgentID: observed.Facts().AgentID}, observed.Marker()); e != nil {
+		return ErrUnavailable
+	}
+	return nil
 }
