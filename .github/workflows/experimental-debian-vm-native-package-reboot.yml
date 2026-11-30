@@ -16,16 +16,14 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     # Preserve each fixed guest-stage deadline plus bounded signed-media preparation.
-    timeout-minutes: 85
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
       - name: Verify guest Bash, POSIX shell, systemd unit and isolated relay
         run: python3 deploy/runtime/hosted-incus/check-debian-vm-serial-fixture.py
-      - name: Prepare verified signed package closure in the disposable runner workspace
-        run: bash deploy/runtime/hosted-incus/resolve-debian-vm-bundle.sh --retain-for-vm
-      - name: Install inside the offline VM and verify the rebooted guest's own ZFS device
+      - name: Resolve from the exact guest baseline, install offline, and verify VM-local ZFS
         run: bash deploy/runtime/hosted-incus/software-vm-preflight.sh --native-packages
       - if: always()
         run: echo 'Package, guest kernel and VM-local device gate only. No Incus startup, test runner, quota or live system.' >> "$GITHUB_STEP_SUMMARY"

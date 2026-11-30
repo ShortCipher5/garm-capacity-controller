@@ -1,5 +1,6 @@
 """Install and boot a fresh Debian root from the already-verified installer ISO."""
 import gzip
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -105,6 +106,9 @@ test "$(ls /sys/class/net)" = lo
 dpkg-query -W -f='GCC_BASE_PACKAGE ${Package} ${Version}\n' base-files "linux-image-$kernel"
 printf 'GCC_PERSISTENT_SIGNED_ROOT_BOOTED %s\n' "$kernel"
 if test -x /usr/local/sbin/gcc-vm-native-packages; then
+    if test -b /dev/vdb; then
+        exec /usr/local/sbin/gcc-vm-native-packages capture-baseline
+    fi
     exec /usr/local/sbin/gcc-vm-native-packages install-offline
 fi
 """
@@ -219,7 +223,7 @@ def run_guest(args, marker, seconds, *, installer=False, require_poweroff=True):
                         for line in tail.splitlines(keepends=True):
                             key = bytes(line).strip()
                             if line.endswith(b"\n") and re.fullmatch(
-                                rb"GCC_VM_NATIVE_PROGRESS (?:noninteractive-guest-ready|apt-enter|apt-exit|dkms-exit|zfs-module-verified)",
+                                rb"GCC_VM_NATIVE_PROGRESS (?:noninteractive-guest-ready|exact-baseline-preflight-pass|apt-enter|apt-exit|dkms-exit|zfs-module-verified)",
                                 key,
                             ) and key not in printed_native_progress:
                                 print(key.decode("ascii"), flush=True)
@@ -248,6 +252,33 @@ def run_guest(args, marker, seconds, *, installer=False, require_poweroff=True):
                     proc.wait()
 
 
+BASELINE_DISK_BYTES = 2 << 20
+BASELINE_HEADER_BYTES = 512
+
+
+def read_baseline_disk(capture, status):
+    if capture.is_symlink() or not capture.is_file() or capture.stat().st_size != BASELINE_DISK_BYTES:
+        raise ValueError("unexpected VM baseline export device")
+    with capture.open("rb") as stream:
+        header = stream.read(BASELINE_HEADER_BYTES)
+        match = re.fullmatch(rb"GCC_DPKG_STATUS_V1 ([1-9][0-9]{0,6}) ([a-f0-9]{64})\n\x00+", header)
+        if match is None:
+            raise ValueError("invalid native VM baseline status header")
+        length = int(match[1])
+        if not (1024 <= length <= BASELINE_DISK_BYTES - BASELINE_HEADER_BYTES):
+            raise ValueError("native VM baseline status outside capture bounds")
+        data = stream.read(length)
+        if len(data) != length or hashlib.sha256(data).hexdigest().encode("ascii") != match[2]:
+            raise ValueError("native VM baseline status digest mismatch")
+        if not data.startswith(b"Package: ") or b"\x00" in data or sum(
+            row.startswith(b"Status: install ok installed") for row in data.splitlines()
+        ) < 30:
+            raise ValueError("native VM exported no installed Debian package baseline")
+    with status.open("xb") as output:
+        output.write(data)
+    print(f"Captured exact Debian dpkg status: {length} bytes, SHA256 {match[2].decode('ascii')}", flush=True)
+
+
 def main():
     iso = sys.argv[1]
     native = len(sys.argv) == 3 and sys.argv[2] == "--native-packages"
@@ -261,8 +292,6 @@ def main():
     if native:
         package_script = Path(__file__).with_name("install-debian-vm-native-packages.sh")
         offline = Path(os.environ["RUNNER_TEMP"]) / "gcc-debian-vm-offline-bundle.iso"
-        if not offline.is_file() or offline.is_symlink() or offline.stat().st_mode & 0o222:
-            raise SystemExit("missing read-only preverified Debian package ISO")
         initial.append(("gcc-vm-native-packages.sh", package_script.read_text()))
     with open("installer-extra.img", "xb") as merged:
         initrd = Path("initrd.gz").read_bytes()
@@ -291,6 +320,22 @@ def main():
                   re.compile(rb"GCC_PERSISTENT_SIGNED_ROOT_BOOTED [a-zA-Z0-9.+_-]+"), 140,
                   require_poweroff=False)
         return
+    print("Stage: capture exact installed package baseline from same offline guest", flush=True)
+    capture = Path("guest-dpkg-capture.raw")
+    with capture.open("xb") as disk:
+        disk.truncate(BASELINE_DISK_BYTES)
+    run_guest(base + ["-boot", "c",
+                       "-drive", f"file={capture},format=raw,if=none,id=status",
+                       "-device", "virtio-blk-pci,drive=status,serial=GCC-DPKG-STATUS-EXPORT"],
+              re.compile(rb"GCC_VM_BASELINE_STATUS_EXPORTED"), 180)
+    baseline = Path.cwd() / "guest-dpkg.status"
+    read_baseline_disk(capture, baseline)
+    fixture = Path(__file__).resolve().parent
+    subprocess.run(["/bin/bash", str(fixture / "resolve-debian-vm-bundle.sh"),
+                    "--retain-for-vm-status", str(baseline)], check=True, timeout=785)
+    subprocess.run([sys.executable, str(fixture / "make-debian-vm-bundle-iso.py")], check=True, timeout=55)
+    if not offline.is_file() or offline.is_symlink() or offline.stat().st_mode & 0o222:
+        raise SystemExit("missing read-only preverified Debian package ISO")
     print("Stage: install only the signed offline closure inside persistent Debian VM", flush=True)
     run_guest(base + ["-boot", "c", "-drive", f"file={offline},media=cdrom,readonly=on,if=ide"],
               re.compile(rb"GCC_VM_SIGNED_NATIVE_PACKAGES_INSTALLED"), 1120)

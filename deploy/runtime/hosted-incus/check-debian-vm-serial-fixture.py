@@ -1,6 +1,7 @@
 """Check guest scripts and serial relay offline before starting an expensive VM."""
 import ast
 from contextlib import redirect_stdout
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -89,3 +90,86 @@ assert b"".join(chunks) == serial
 assert sum(bool(part) for part in chunks) > 5 and max(map(len, chunks)) <= 11
 assert stdout.getvalue().encode("ascii").splitlines() == [apt_enter, apt_exit]
 print("PASS: real streamed VM monitor handles split, repeated and unallowlisted native progress markers")
+
+# Exact-size, digest-bound status transport over the emulated second disk.
+reader = runpy.run_path(str(home / "install-software-vm-root.py"))["read_baseline_disk"]
+with tempfile.TemporaryDirectory(prefix="gcc-baseline-export-") as folder:
+    work = Path(folder)
+    disk = work / "status.raw"
+    copy = work / "status"
+    data = b"".join(
+        f"Package: gcc-base-{i}\nStatus: install ok installed\nVersion: 1\nArchitecture: amd64\n\n".encode()
+        for i in range(35)
+    )
+    header = f"GCC_DPKG_STATUS_V1 {len(data)} {hashlib.sha256(data).hexdigest()}\n".encode()
+    with disk.open("xb") as out:
+        out.write(header.ljust(512, b"\x00") + data)
+        out.truncate(2 << 20)
+    reader(disk, copy)
+    assert copy.read_bytes() == data
+    with disk.open("r+b") as out:
+        out.seek(520)
+        out.write(b"\x00")
+    try:
+        reader(disk, work / "bad.status")
+    except ValueError as err:
+        assert "digest mismatch" in str(err)
+    else:
+        raise AssertionError("accepted altered exported dpkg status")
+
+# Model the real systemd-sysv/util-linux failure without downloads or host
+# installs. The old empty-baseline closure lacks an installed reverse dep.
+with tempfile.TemporaryDirectory(prefix="gcc-offline-apt-reverse-") as folder:
+    work = Path(folder)
+    status = work / "installed.status"
+    empty = work / "empty.status"
+    lists = work / "empty-lists"
+    lists.mkdir()
+    empty.touch()
+    status.write_text(
+        "Package: gcc-old-shared\nStatus: install ok installed\nVersion: 1\n"
+        "Architecture: amd64\nMaintainer: Fixture <test@example.invalid>\nDescription: test\n\n"
+        "Package: gcc-installed-consumer\nStatus: install ok installed\nVersion: 1\n"
+        "Architecture: amd64\nDepends: gcc-old-shared (= 1)\n"
+        "Maintainer: Fixture <test@example.invalid>\nDescription: test\n\n"
+    )
+
+    def archive(name, version, requires=None):
+        package = work / (name + "-tree")
+        meta = package / "DEBIAN"
+        meta.mkdir(parents=True)
+        (meta / "control").write_text(
+            f"Package: {name}\nVersion: {version}\nArchitecture: amd64\n"
+            "Maintainer: Fixture <test@example.invalid>\nDescription: test\n"
+            + (f"Depends: {requires}\n" if requires else "")
+        )
+        output = work / f"{name}.deb"
+        subprocess.run(("/usr/bin/dpkg-deb", "--build", "--root-owner-group", str(package), str(output)),
+                       check=True, capture_output=True, timeout=10)
+        return str(output)
+
+    shared = archive("gcc-old-shared", "2")
+    consumer = archive("gcc-installed-consumer", "2", "gcc-old-shared (= 2)")
+    target = archive("gcc-new-target", "1", "gcc-old-shared (= 2)")
+
+    def solve(db, debs):
+        return subprocess.run((
+            "/usr/bin/apt-get", "-q", "-o", "Dir::Etc::sourcelist=/dev/null",
+            "-o", "Dir::Etc::sourceparts=/dev/null", "-o", f"Dir::State::lists={lists}",
+            "-o", f"Dir::State::status={db}", "-o", f"Dir::State::extended_states={work / 'ext'}",
+            "-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=",
+            "--simulate", "--no-download", "--no-install-recommends", "--no-remove", "--yes", "install",
+            *debs,
+        ), text=True, capture_output=True, timeout=15)
+
+    legacy = [shared, target]
+    assert solve(empty, legacy).returncode == 0
+    denied = solve(status, legacy)
+    assert denied.returncode != 0, denied.stdout
+    detail = denied.stderr + denied.stdout
+    assert "gcc-installed-consumer" in detail and "gcc-old-shared" in detail, detail
+    qualified = solve(status, [consumer, *legacy])
+    assert qualified.returncode == 0, qualified.stderr
+    assert "Inst gcc-installed-consumer [1] (2" in qualified.stdout
+    assert "Remv " not in qualified.stdout
+print("PASS: exact baseline export rejects corruption and offline APT rejects omitted installed reverse dependencies")

@@ -32,6 +32,24 @@ assert_packages() {
   test "$(dpkg-query -W -f='${Version}' incus-client)" = "$incus"
 }
 case "$1" in
+capture-baseline)
+  test -b /dev/vdb
+  test "$(cat /sys/class/block/vdb/serial)" = GCC-DPKG-STATUS-EXPORT
+  test "$(blockdev --getsize64 /dev/vdb)" = 2097152
+  test ! -e /dev/sr0
+  test ! -e "$state"
+  phase=capture-baseline
+  cp /var/lib/dpkg/status /run/gcc-baseline-dpkg-status
+  n=$(wc -c </run/gcc-baseline-dpkg-status)
+  test "$n" -ge 1024 && test "$n" -le 2096640 || exit 1
+  h=$(sha256sum </run/gcc-baseline-dpkg-status | cut -d ' ' -f 1)
+  printf 'GCC_DPKG_STATUS_V1 %s %s\n' "$n" "$h" |
+    dd of=/dev/vdb bs=512 count=1 conv=sync,fsync status=none
+  dd if=/run/gcc-baseline-dpkg-status of=/dev/vdb bs=512 seek=1 conv=notrunc,fsync status=none
+  cmp /run/gcc-baseline-dpkg-status /var/lib/dpkg/status
+  echo GCC_VM_BASELINE_STATUS_EXPORTED
+  systemctl --no-block poweroff
+  ;;
 install-offline)
   test ! -e /dev/zfs
   test ! -e "$state"
@@ -53,6 +71,10 @@ install-offline)
   test -f provenance/verified.lock.json
   test -f provenance/trixie.InRelease
   test -f provenance/trixie-security.InRelease
+  test -f provenance/offline-apt-plan.txt
+  grep -Exq '[a-f0-9]{64}' provenance/baseline.sha256
+  test "$(cat provenance/baseline.sha256)" = "$(sha256sum </var/lib/dpkg/status | cut -d ' ' -f 1)"
+  test ! -e /dev/vdb
   awk 'NF!=2 || length($1)!=64 || $1 !~ /^[a-f0-9]+$/ || $2 !~ /^packages\/[A-Za-z0-9_.%+~:-]+\.deb$/ {exit 1} END{if(NR<6)exit 1}' SHA256SUMS
   sha256sum --strict --quiet -c SHA256SUMS
   test "$(wc -l <SHA256SUMS)" = "$(find packages -maxdepth 1 -type f -name '*.deb' | wc -l)"
@@ -69,10 +91,18 @@ install-offline)
   set --
   for package in packages/*.deb; do set -- "$@" "$media/$package"; done
   test "$#" -ge 6
+  mkdir -m 0700 "$state/offline-lists"
+  offline_apt() {
+    apt-get -q -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=/dev/null \
+      -o "Dir::State::lists=$state/offline-lists" -o Dpkg::Use-Pty=0 -o Dpkg::Progress-Fancy=0 \
+      --no-download --no-install-recommends --no-remove --yes "$@"
+  }
+  phase=offline-solvability
+  offline_apt --simulate install "$@"
+  printf 'GCC_VM_NATIVE_PROGRESS exact-baseline-preflight-pass\n'
+  phase=install-offline-packages
   printf 'GCC_VM_NATIVE_PROGRESS apt-enter\n'
-  apt-get -q -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=- \
-    -o Dpkg::Use-Pty=0 -o Dpkg::Progress-Fancy=0 \
-    --no-download --no-install-recommends --no-remove --yes install "$@"
+  offline_apt install "$@"
   printf 'GCC_VM_NATIVE_PROGRESS apt-exit\n'
   assert_packages
   test -s "/boot/vmlinuz-$abi"
