@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, journal nativeidentity.ProtectedJournalObservation, policy nativeapi.Policy) {
+func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, journal nativeidentity.ProtectedJournalObservation, policy nativeapi.Policy, outcome string) {
 	t.Helper()
 	ctx := context.Background()
 	s := f.store
@@ -172,9 +172,40 @@ func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, jour
 	if e = record(deleted, "accepted", deleteID); e != nil {
 		t.Fatal(e)
 	}
+	// A DELETE accepted response (including a reply lost before the native
+	// terminal state) does not make a historical completion chain.
+	denyHistory := func(request string) {
+		t.Helper()
+		if h, err := s.LookupNativeRetirementHistory(ctx, permit, request); err == nil || h.Digest() != "" {
+			t.Fatal("incomplete or foreign retirement history", h, err)
+		}
+	}
+	denyHistory(intent.RequestKey)
+
+	if outcome == "succeeded" {
+		// Same pinned owner TLS reader and public recording path as STOP;
+		// this is fixture data, not physical backend qualification.
+		if err := record(deleted, outcome, deleteID); err != nil {
+			t.Fatal(err)
+		}
+		h, err := s.LookupNativeRetirementHistory(ctx, permit, intent.RequestKey)
+		if err != nil || !bindingFingerprint(h.Digest()) {
+			t.Fatalf("valid original retirement history rejected: %v", err)
+		}
+		replay, err := s.LookupNativeRetirementHistory(ctx, permit, intent.RequestKey)
+		if err != nil || replay != h {
+			t.Fatal("historical replay changed", err)
+		}
+		denyHistory(strings.Repeat("f", 64))
+		if _, err := s.LookupRelease(ctx, intent.RequestKey); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatal("historical success credited capacity", err)
+		}
+		return
+	}
 	if e = record(deleted, "unknown", deleteID); e != nil {
 		t.Fatal(e)
 	}
+	denyHistory(intent.RequestKey)
 	if e = record(deleted, "succeeded", deleteID); e == nil {
 		t.Fatal("unknown upgraded")
 	}

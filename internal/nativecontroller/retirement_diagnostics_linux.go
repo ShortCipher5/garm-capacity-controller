@@ -27,12 +27,12 @@ func (c *Coordinator) ObserveRetirementDiagnostics(ctx context.Context, permit s
 	if e != nil || intent.DomainID != c.owner.DomainID || intent.PolicyDigest != c.policy.Digest() {
 		return nativeretained.Observation{}, ErrUnknown
 	}
-	claim, e := c.store.LookupNativeRetirementClaim(ctx, permit, admission.NativeRetireDelete)
+	history, e := c.store.LookupNativeRetirementHistory(ctx, permit, intent.RequestKey)
 	if e != nil {
 		return nativeretained.Observation{}, ErrUnknown
 	}
-	receipt, e := c.store.LookupNativeRetirementReceipt(ctx, claim.ID, "succeeded")
-	if e != nil || receipt.OwnerServerLeaf != c.owner.OwnerServerLeaf {
+	receipt := history.DeleteReceipt()
+	if receipt.OwnerServerLeaf != c.owner.OwnerServerLeaf {
 		return nativeretained.Observation{}, ErrUnknown
 	}
 	identity, e := nativeidentity.Observe(ctx, c.owner)

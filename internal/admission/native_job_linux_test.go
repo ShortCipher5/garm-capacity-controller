@@ -45,6 +45,12 @@ DELETE FROM audit WHERE kind IN ('native_runner_bound','native_job_in_progress',
 `
 
 func TestNativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T) {
+	for _, mode := range []string{"unknown", "succeeded"} {
+		t.Run(mode, func(t *testing.T) { exerciseNativeJobRetirement(t, mode) })
+	}
+}
+
+func exerciseNativeJobRetirement(t *testing.T, outcome string) {
 	ctx := context.Background()
 	name := "job-runner"
 	files := map[string]string{"bin/Runner.Listener": strings.Repeat("1", 64), "bin/Runner.Listener.dll": strings.Repeat("2", 64)}
@@ -374,7 +380,7 @@ func TestNativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T)
 	if e = s.checkNativeRootFences(ctx); e != nil {
 		t.Fatal(e)
 	}
-	exerciseNativeRetirement(t, f, permit, jo, policy)
+	exerciseNativeRetirement(t, f, permit, jo, policy, outcome)
 	journal.ResourceID = "22222222-2222-4222-8222-222222222222"
 	f.setEvidence("/v1/native/executions/"+permit+"/journal", journal)
 	jo, e = nativeidentity.ObserveProtectedJournal(ctx, f.evidenceConfig, permit)
@@ -397,7 +403,17 @@ func TestNativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T)
 		t.Fatal(e)
 	}
 	defer reopened.Close()
-	if _, _, e = reopened.LookupNativeRetirement(ctx, permit); e != nil {
+	intentAfterRestart, _, e := reopened.LookupNativeRetirement(ctx, permit)
+	if e == nil {
+		history, err := reopened.LookupNativeRetirementHistory(ctx, permit, intentAfterRestart.RequestKey)
+		if outcome == "succeeded" && (err != nil || !bindingFingerprint(history.Digest())) {
+			t.Fatalf("positive history lost on reopen: %v", err)
+		}
+		if outcome == "unknown" && (err == nil || history.Digest() != "") {
+			t.Fatal("unknown history became successful on reopen")
+		}
+	}
+	if e != nil {
 		t.Fatal("retirement lost on reopen", e)
 	}
 	if e = reopened.checkNativeRetirements(ctx); e != nil {
