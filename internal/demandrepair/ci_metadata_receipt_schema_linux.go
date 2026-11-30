@@ -32,8 +32,12 @@ func ciMetadataSchemaCurrent(ctx context.Context, tx *sql.Tx) bool {
 	if !ok || sum != ciMetadataSchemaHash {
 		return false
 	}
+	var quick string
+	if tx.QueryRowContext(ctx, "PRAGMA main.quick_check(1)").Scan(&quick) != nil || quick != "ok" {
+		return false
+	}
 	var table, row, parent, constraint any
-	err := tx.QueryRowContext(ctx, "PRAGMA foreign_key_check").Scan(&table, &row, &parent, &constraint)
+	err := tx.QueryRowContext(ctx, "PRAGMA main.foreign_key_check").Scan(&table, &row, &parent, &constraint)
 	return errors.Is(err, sql.ErrNoRows) && ctx.Err() == nil
 }
 
@@ -42,7 +46,7 @@ func ciMetadataSchemaDigest(ctx context.Context, tx *sql.Tx) (string, bool) {
 	// schema entries without materializing large values or sorting in SQLite.
 	rows, err := tx.QueryContext(ctx, `
 SELECT substr(type,1,129), substr(name,1,129), substr(tbl_name,1,129), substr(sql,1,4097)
-FROM sqlite_schema LIMIT ?`, ciMetadataSchemaObjects+1)
+FROM main.sqlite_schema LIMIT ?`, ciMetadataSchemaObjects+1)
 	if err != nil {
 		return "", false
 	}

@@ -255,7 +255,7 @@ func ciOpenMetadataStore(ctx context.Context, abs, lineage string, initialize bo
 		}
 		defer tx.Rollback()
 		var app, version, sync, foreign, trust int
-		var mode, quick string
+		var mode string
 		for stmt, dst := range map[string]any{"PRAGMA application_id": &app, "PRAGMA user_version": &version, "PRAGMA journal_mode": &mode,
 			"PRAGMA synchronous": &sync, "PRAGMA foreign_keys": &foreign, "PRAGMA trusted_schema": &trust} {
 			if err := tx.QueryRowContext(ctx, stmt).Scan(dst); err != nil {
@@ -279,7 +279,6 @@ func ciOpenMetadataStore(ctx context.Context, abs, lineage string, initialize bo
 		} else {
 			var actual string
 			if app != ciMetadataApplicationID || version != 1 || tx.QueryRowContext(ctx, "SELECT lineage FROM identity WHERE id=1").Scan(&actual) != nil || actual != lineage ||
-				tx.QueryRowContext(ctx, "PRAGMA quick_check(1)").Scan(&quick) != nil || quick != "ok" ||
 				!ciMetadataSchemaCurrent(ctx, tx) {
 				return ErrObservation
 			}
