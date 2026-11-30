@@ -13,10 +13,12 @@ import (
 // These transport references are distinct from enrolled backend/ledger hosts.
 // No address/path/key may be supplied by a browser or a job payload.
 type onboardingProfileConfiguration struct {
-	ServerKeySHA256 string               `json:"server_key_sha256,omitempty"`
-	Endpoint        string               `json:"endpoint"`
-	Project         string               `json:"project"`
-	TLS             securefiles.TLSFiles `json:"tls"`
+	TrustFromSetup     string               `json:"trust_from_setup_target,omitempty"`
+	VerifiedServerName string               `json:"verified_server_name,omitempty"`
+	ServerKeySHA256    string               `json:"server_key_sha256,omitempty"`
+	Endpoint           string               `json:"endpoint"`
+	Project            string               `json:"project"`
+	TLS                securefiles.TLSFiles `json:"tls"`
 }
 type onboardingConfiguration struct {
 	Targets  map[string]onboardingProfileConfiguration `json:"connection_targets,omitempty"`
@@ -70,12 +72,16 @@ func newOnboardingControl(config *adminConfiguration, store *admission.SQLiteSto
 			closeAll()
 			return nil, noop, adminview.ErrConfiguration
 		}
-		credentials, err := onboardingTLS(profile)
-		if err != nil {
-			closeAll()
-			return nil, noop, adminview.ErrConfiguration
+		if profile.TrustFromSetup != "" {
+			observer, e := setupProfileAnchor(config, id, profile, store)
+			if e != nil {
+				closeAll()
+				return nil, noop, e
+			}
+			observers[id] = observer
+			continue
 		}
-		client, err := incusapi.New(profile.Endpoint, profile.Project, credentials)
+		client, err := onboardingProfileClient(profile)
 		if err != nil {
 			closeAll()
 			return nil, noop, adminview.ErrConfiguration
@@ -87,7 +93,7 @@ func newOnboardingControl(config *adminConfiguration, store *admission.SQLiteSto
 	if len(config.IncusOnboarding.Targets) > 0 {
 		targets := map[string]onboarding.ConnectionTarget{}
 		for id, target := range config.IncusOnboarding.Targets {
-			if !admission.ValidConnectionEndpoint(target.Endpoint) {
+			if target.TrustFromSetup != "" || target.VerifiedServerName != "" || !admission.ValidConnectionEndpoint(target.Endpoint) {
 				closeAll()
 				return nil, noop, adminview.ErrConfiguration
 			}
@@ -156,4 +162,25 @@ func onboardingTLS(profile onboardingProfileConfiguration) (*tls.Config, error) 
 		return securefiles.WithServerKeyPin(credentials, profile.ServerKeySHA256)
 	}
 	return credentials, nil
+}
+
+// onboardingProfileClient binds both Add Server's route check and subsequent
+// static-profile discovery to exactly the same transport policy. An explicit
+// name is never accepted from the browser or persisted dynamic connections.
+func onboardingProfileClient(p onboardingProfileConfiguration) (*incusapi.Client, error) {
+	if p.VerifiedServerName != "" {
+		if !admission.ValidConnectionEndpoint(p.Endpoint) {
+			return nil, adminview.ErrConfiguration
+		}
+		creds, err := securefiles.LoadTLS(p.TLS)
+		if err != nil {
+			return nil, err
+		}
+		return incusapi.NewObserverWithServerName(p.Endpoint, p.Project, p.ServerKeySHA256, p.VerifiedServerName, creds)
+	}
+	creds, err := onboardingTLS(p)
+	if err != nil {
+		return nil, err
+	}
+	return incusapi.New(p.Endpoint, p.Project, creds)
 }

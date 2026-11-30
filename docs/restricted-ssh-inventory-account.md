@@ -4,10 +4,16 @@
 It gives the existing inventory client a constrained server account without
 allowing the credential to run arbitrary scripts. The normal client still sends
 `/bin/sh -s`; OpenSSH replaces it with this binary. The binary accepts only that
-exact original command and discards at most 8 KiB of stdin without interpreting it.
-A hard ten-second process timer bounds clients withholding EOF or blocking output. It reads fixed Linux CPU/memory
-files and root filesystem statistics directly, without invoking any shell or
-external programs. It returns the same six-line inventory protocol.
+exact original command for ordinary inventory and discards at most 8 KiB of
+stdin without interpreting it. When the observer is configured for whole-host
+metrics, it may instead send the fixed `garm-host-headroom-v1` command. That
+command refuses any stdin or arguments and returns a bounded CPU idle sample
+with OS memory and root filesystem counters. A separately enrolled exact-pool
+route uses the fixed `garm-host-headroom-boot-v1` command instead, with the same
+no-input restrictions. It adds the kernel boot ID, not disk authority. All three
+commands use the same forced-command key and unprivileged account; none starts a shell. A
+hard ten-second process timer bounds clients withholding EOF or blocking output.
+The six-line ordinary inventory protocol is unchanged.
 
 This is OS-view inventory only, including when the server is a container or VM.
 It does not install runner providers, enroll physical capacity, mutate workloads,

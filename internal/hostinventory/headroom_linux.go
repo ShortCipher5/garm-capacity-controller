@@ -16,6 +16,24 @@ const HeadroomCommand = "garm-host-headroom-v1"
 
 const BoundHeadroomCommand = "garm-host-headroom-boot-v1"
 
+// Only these two fixed, selector-free probes are served. No input may be
+// forwarded to a shell or used to select a filesystem, pool, or process.
+func WriteHeadroomRequest(in io.Reader, out io.Writer) error {
+	return writeFixedHeadroomRequest(in, out, WriteHeadroom)
+}
+
+func WriteBoundHeadroomRequest(in io.Reader, out io.Writer) error {
+	return writeFixedHeadroomRequest(in, out, WriteBoundHeadroom)
+}
+
+func writeFixedHeadroomRequest(in io.Reader, out io.Writer, write func(io.Writer) error) error {
+	var one [1]byte
+	if n, err := io.ReadFull(in, one[:]); n != 0 || err != io.EOF {
+		return fmt.Errorf("unexpected observation input")
+	}
+	return write(out)
+}
+
 // A separately authenticated kernel boot ID lets the controller reject a pool
 // measurement from a different OS boot. It is not evidence of mount custody.
 func WriteBoundHeadroom(w io.Writer) error {

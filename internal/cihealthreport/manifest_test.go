@@ -92,11 +92,15 @@ func TestParseReportManifestRejectsInvalidDocuments(t *testing.T) {
 		"oversized_entry": manifestDoc(fmt.Sprintf(
 			`{"artifact_id":500,"archive_bytes":100,"archive_sha256":"%x","entry_name":"reports/fixture.xml","entry_bytes":%d,"entry_sha256":"%x","job":{"job_id":9001,"shard":"unit","retry":0}}`,
 			fixtureArchiveSHA, MaxReportBytes+1, fixtureEntrySHA)),
-		"bad_entry_name": manifestDoc(strings.Replace(validJob, `"reports/fixture.xml"`, `"../evil.xml"`, 1)),
-		"dup_slot":       manifestDoc(jobRowJSON(500, 9001, "unit", 0), jobRowJSON(501, 9002, "unit", 0)),
-		"bad_job_shard":  strings.Replace(manifestDoc(validJob), `"shard": "unit"`, `"shard": "bad/shard"`, 1),
-		"negative_retry": strings.Replace(manifestDoc(validJob), `"retry": 0`, `"retry": -1`, 1),
-		"zero_job":       strings.Replace(manifestDoc(validJob), `"job_id": 9001`, `"job_id": 0`, 1),
+		"bad_entry_name":         manifestDoc(strings.Replace(validJob, `"reports/fixture.xml"`, `"../evil.xml"`, 1)),
+		"dup_slot":               manifestDoc(jobRowJSON(500, 9001, "unit", 0), jobRowJSON(501, 9002, "unit", 0)),
+		"bad_job_shard":          strings.Replace(manifestDoc(validJob), `"shard": "unit"`, `"shard": "bad/shard"`, 1),
+		"missing_retry":          manifestDoc(metadataRowJSON(499), strings.Replace(validJob, `, "retry": 0`, "", 1)),
+		"null_retry":             manifestDoc(metadataRowJSON(499), strings.Replace(validJob, `"retry": 0`, `"retry": null`, 1)),
+		"duplicate_retry":        manifestDoc(strings.Replace(validJob, `"retry": 0`, `"retry": 0, "retry": 1`, 1)),
+		"folded_duplicate_retry": manifestDoc(strings.Replace(validJob, `"retry": 0`, `"retry": null, "Retry": 0`, 1)),
+		"negative_retry":         strings.Replace(manifestDoc(validJob), `"retry": 0`, `"retry": -1`, 1),
+		"zero_job":               strings.Replace(manifestDoc(validJob), `"job_id": 9001`, `"job_id": 0`, 1),
 	}
 	for name, doc := range cases {
 		if _, err := ParseReportManifest([]byte(doc)); err == nil {
@@ -108,6 +112,28 @@ func TestParseReportManifestRejectsInvalidDocuments(t *testing.T) {
 	}
 	if _, err := ParseReportManifest([]byte("\xff" + manifestDoc(metadataRowJSON(500))[1:])); err == nil {
 		t.Fatal("non-UTF-8 manifest accepted")
+	}
+}
+
+// encoding/json matches field names case-insensitively, even if no canonical
+// key is also present. Exact spelling is required at every nesting level.
+func TestManifestRejectsSingleAliasedKey(t *testing.T) {
+	row := strings.Replace(jobRowJSON(500, 9001, "unit", 0), `"entry_bytes":`,
+		`"cases":[{"occurrence":1,"case_id":1}],"entry_bytes":`, 1)
+	doc := manifestDoc(row)
+	if _, err := ParseReportManifest([]byte(doc)); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ key, alias string }{
+		{"source", "Source"}, {"source", "ſource"}, {"archive_sha256", "Archive_SHA256"},
+		{"retry", "Retry"}, {"job_id", "JOB_ID"}, {"case_id", "Case_ID"},
+	} {
+		t.Run(tc.alias, func(t *testing.T) {
+			altered := strings.Replace(doc, `"`+tc.key+`"`, `"`+tc.alias+`"`, 1)
+			if got, err := ParseReportManifest([]byte(altered)); err != ErrReportManifest || len(got.Artifacts) != 0 {
+				t.Fatalf("noncanonical key accepted: %s", tc.alias)
+			}
+		})
 	}
 }
 

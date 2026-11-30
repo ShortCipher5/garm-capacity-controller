@@ -8,6 +8,7 @@ on:
       - deploy/runtime/hosted-incus/install-noble-incus-702.sh
       - deploy/runtime/hosted-incus/reported_pool_702_test.go
       - internal/incusapi/**
+      - cmd/capacity-gateway/observer_dashboard.go
       - go.mod
       - go.sum
 permissions:

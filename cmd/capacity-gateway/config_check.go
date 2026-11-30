@@ -241,6 +241,11 @@ func checkStaticConfig(c configuration, provision bool) error {
 			return fail()
 		}
 	}
+	if a.EnableIncusSetup {
+		if _, _, e := loadIncusSetup(a); e != nil {
+			return fail()
+		}
+	}
 	if a.EnableRotation {
 		_, _, _, token, e := loadManagedRotation(a)
 		if e != nil || !validToken([]byte(token)) {
@@ -405,7 +410,7 @@ func checkStaticConfig(c configuration, provision bool) error {
 			return fail()
 		}
 		for id, p := range a.IncusOnboarding.Targets {
-			if !admission.ValidOnboardingProfileID(id) || !admission.ValidConnectionEndpoint(p.Endpoint) {
+			if p.TrustFromSetup != "" || p.VerifiedServerName != "" || !admission.ValidOnboardingProfileID(id) || !admission.ValidConnectionEndpoint(p.Endpoint) {
 				return fail()
 			}
 			trust, e := onboardingTLS(p)
@@ -422,11 +427,13 @@ func checkStaticConfig(c configuration, provision bool) error {
 			if !admission.ValidOnboardingProfileID(id) {
 				return fail()
 			}
-			trust, e := onboardingTLS(p)
-			if e != nil {
-				return fail()
+			if p.TrustFromSetup != "" {
+				if _, e := setupProfileAnchor(a, id, p, nil); e != nil {
+					return fail()
+				}
+				continue
 			}
-			ic, e := incusapi.New(p.Endpoint, p.Project, trust)
+			ic, e := onboardingProfileClient(p)
 			if e != nil {
 				return fail()
 			}

@@ -80,6 +80,26 @@ func (c *GitHubClient) Close() {
 	}
 }
 func (c *GitHubClient) get(ctx context.Context, path string, q url.Values, out any) error {
+	return c.readGET(ctx, path, q, func(res *http.Response) error {
+		if res.StatusCode != http.StatusOK {
+			return ErrObservation
+		}
+		data, err := io.ReadAll(io.LimitReader(res.Body, (4<<20)+1))
+		if err != nil || len(data) > 4<<20 || json.Unmarshal(data, out) != nil || ctx.Err() != nil {
+			return ErrObservation
+		}
+		return nil
+	})
+}
+
+// readGET is the bounded credential-bearing API transport. The path is
+// assembled by a fixed internal caller, never a Location or caller URL.
+// The configured client never follows redirects. Keep the CI rate directive
+// gate held until the callback finishes reading the authenticated response.
+func (c *GitHubClient) readGET(ctx context.Context, path string, q url.Values, read func(*http.Response) error) error {
+	if c == nil || ctx == nil || ctx.Err() != nil {
+		return ErrObservation
+	}
 	if gate := c.ciRate; gate != nil {
 		// Only one dedicated request can be in flight. In particular a
 		// concurrent call cannot resolve credentials before the first
@@ -112,14 +132,10 @@ func (c *GitHubClient) get(ctx context.Context, path string, q url.Values, out a
 		return ErrObservation
 	}
 	// Ordinary demand-reader behavior is unchanged, including no retry.
-	if res.StatusCode != 200 || res.Header.Get("Retry-After") != "" || res.Header.Get("X-RateLimit-Remaining") == "0" {
+	if res.Header.Get("Retry-After") != "" || res.Header.Get("X-RateLimit-Remaining") == "0" || ctx.Err() != nil {
 		return ErrObservation
 	}
-	data, e := io.ReadAll(io.LimitReader(res.Body, (4<<20)+1))
-	if e != nil || len(data) > 4<<20 || json.Unmarshal(data, out) != nil || ctx.Err() != nil {
-		return ErrObservation
-	}
-	return nil
+	return read(res)
 }
 
 // Read enumerates recent runs plus every supported active run status regardless

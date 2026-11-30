@@ -6,7 +6,7 @@ COPY web/package.json web/package-lock.json ./
 RUN npm ci --ignore-scripts
 COPY web/index.html ./
 COPY web/src ./src
-# Renderer tests exercise the same static assets embedded in the observer binary.
+# Browser tests use the assets embedded in the observer binary.
 COPY internal/observerview/dashboard.html internal/observerview/dashboard.js /src/internal/observerview/
 RUN npm test && npm run build
 

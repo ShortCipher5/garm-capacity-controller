@@ -88,11 +88,17 @@ func TestExpiredPoolDoesNotSuppressRootOrLeakCounts(t *testing.T) {
 	root := int64(32)
 	row := HeadroomRow{Host: "abc", Status: "partial", RunnerStorageStatus: "observed", Sample: &sshinventory.Headroom{ObservedAt: at, RootAvailableMiB: &root}, RunnerPool: &PoolHeadroom{"pool", at, at.Add(time.Second), "99999", "88888"}}
 	c := &HeadroomCache{rows: []HeadroomRow{row}}
+	// The pool may not yet be current even though the host sample is valid.
+	row.Sample.ObservedAt = at.Add(-2 * time.Second)
 	for _, when := range []time.Time{at.Add(-time.Second), at.Add(time.Second)} {
 		got := c.snapshot(when)[0]
 		if got.RunnerStorageStatus != "unavailable" || got.RunnerPool != nil || got.Sample == nil || *got.Sample.RootAvailableMiB != root {
 			t.Fatal(got)
 		}
+	}
+	// Do not expose either the host or the bound pool when the host observation is from the future.
+	if got := c.snapshot(at.Add(-3 * time.Second))[0]; got.Status != "stale" || got.Sample != nil || got.RunnerPool != nil || got.RunnerStorageStatus != "unavailable" {
+		t.Fatal(got)
 	}
 	if c.snapshot(at)[0].RunnerPool == nil {
 		t.Fatal("snapshot mutated cached row")

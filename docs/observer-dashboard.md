@@ -56,16 +56,16 @@ non-runner workloads visible to that OS). In the protected observer config add
 `host_key`, `credential_ref`), and `whole_host_key_files`, a mapping from those
 credential aliases to the protected local inventory key files. Use the dedicated
 forced-command inventory account, not a general login or the Incus provisioning
-certificate. Install the matching build of `capacity-inventory-shell` on each
-opted-in host using the existing restricted-inventory setup. A pre-headroom
+certificate. Install the matching inventory helper at
+`/usr/local/libexec/capacity-host-inventory` on each opted-in host using the
+existing restricted-inventory setup and a separately approved artifact. A pre-headroom
 shell rejects the new fixed command; the dashboard will show unavailable rather
 than fall back to unrestricted SSH. Omit the maps to disable whole-host sampling.
 
 A worker polls independently of browser requests, in parallel with one read per
 configured target, at startup and 30 seconds after each pass finishes (12-second
-per-pass deadline). Only the most recent in-memory sample is retained. The
-dashboard refreshes every 30 seconds after an authenticated load while the tab is
-visible, unless unchecked. Each host's timestamp is the remote start of sampling.
+per-pass deadline). Only the most recent in-memory sample is retained. After an authenticated load, the browser refreshes every 30 seconds while the
+tab is visible only if the viewer checks the refresh option. Manual load also works. Each host's timestamp is the remote start of sampling.
 Clocks should be synchronized; future timestamps beyond one second are rejected
 and samples over 90 seconds old are stale. A failed probe labels the previous
 observation unavailable; the dashboard does not show it as current.

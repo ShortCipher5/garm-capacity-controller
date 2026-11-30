@@ -115,6 +115,7 @@ func (c *HeadroomCache) poll(ctx context.Context) {
 			}
 			if !osOK {
 				r.Status = "unavailable"
+				r.Sample = nil
 				return
 			}
 			r.Sample = &data
@@ -141,7 +142,7 @@ func (c *HeadroomCache) snapshot(now time.Time) []HeadroomRow {
 	for i, r := range rows {
 		if r.Status != "unavailable" && r.Sample != nil {
 			expiry := r.Sample.ObservedAt.Add(staleAfter)
-			if !now.Before(expiry) {
+			if now.Before(r.Sample.ObservedAt) || !now.Before(expiry) {
 				rows[i].Status = "stale"
 			} else {
 				rows[i].SampleExpiresAt = &expiry
