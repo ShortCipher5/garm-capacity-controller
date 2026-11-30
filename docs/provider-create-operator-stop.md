@@ -24,3 +24,19 @@ operator/central authority with a pinned rollback-resistant installation,
 and prove it in the disposable two-repository shared-cap stack. The original
 one-shot generation's ambiguous grant still has no automatic recovery;
 independent terminal proof and reviewed successor enrollment are separate.
+
+## Trusted-local command
+
+Use `capacity-ledger guarded-create inspect` from the local ledger owner with
+the installed source, independent identity file, exact binding sequence and
+reviewed domain, owner-client certificate and policy fingerprints. This
+outputs the reviewed pause state, never the identity secret.
+
+Stop/resume command verification is exercised against a real private SQLite
+fixture. The production entrypoint does not accept a command-supplied trust
+key and provisions no signer until the installed operator trust authority is
+qualified against the central ledger custody. Accordingly production
+stop/resume attempts fail closed. A signed review is action- and
+installation-bound, expires within five minutes, must match the current
+ledger snapshot, and still passes the transactional #482 checks. It cannot
+replay or certify deployment readiness.

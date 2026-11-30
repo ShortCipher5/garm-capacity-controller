@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
@@ -24,6 +25,7 @@ const usage = `Usage:
   capacity-ledger refresh-overhead --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_OWNERS_JSON
   capacity-ledger register-pool-profile --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_REGISTRATION_JSON
   capacity-ledger enroll-native --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_OWNERS_JSON [--bind-initial-hosts]
+  capacity-ledger guarded-create inspect --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --generation N --domain PIN --owner PIN --policy PIN
   capacity-ledger compact-grants --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY [--limit 20]
   capacity-ledger backup --source EXISTING_LEDGER --destination NEW_BACKUP
   capacity-ledger restore --source BACKUP --destination NEW_LEDGER --old-writers-fenced
@@ -49,6 +51,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
 		fmt.Fprint(stdout, usage)
 		return 0
+	}
+	if len(args) > 0 && args[0] == "guarded-create" {
+		return guardedCreateOperator(ctx, args[1:], stdout, stderr, nil, time.Now)
 	}
 	if len(args) > 0 && args[0] == "refresh-overhead" {
 		return refreshOverhead(ctx, args[1:], stdout, stderr)
