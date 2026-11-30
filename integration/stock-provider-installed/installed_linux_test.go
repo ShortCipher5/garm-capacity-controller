@@ -105,7 +105,11 @@ func (initialInventory) Instances(context.Context) ([]gateway.GarmInstance, erro
 	return []gateway.GarmInstance{}, nil
 }
 
-type row struct{ ID, Name, Status string }
+type row struct {
+	ID, Name, Status string
+	AgentID          int64  `json:"agent_id"`
+	ProviderID       string `json:"provider_id"`
+}
 
 func onlyRow(t *testing.T, a localAPI, id string) row {
 	t.Helper()
@@ -120,11 +124,21 @@ func onlyRow(t *testing.T, a localAPI, id string) row {
 	return rows[0]
 }
 
-func TestStockPairAtOneSlot(t *testing.T)                  { stockPair(t, false) }
-func TestStockPairLostSuccessAndStockRestart(t *testing.T) { stockPair(t, true) }
+type scenario int
 
-func stockPair(t *testing.T, loseACK bool) {
+const (
+	sharedSlot scenario = iota
+	lostCreateACK
+	scheduledRetry
+)
+
+func TestStockPairAtOneSlot(t *testing.T)                  { stockPoolFixture(t, sharedSlot) }
+func TestStockPairLostSuccessAndStockRestart(t *testing.T) { stockPoolFixture(t, lostCreateACK) }
+func TestStockScheduledRetryAfterGrant(t *testing.T)       { stockPoolFixture(t, scheduledRetry) }
+
+func stockPoolFixture(t *testing.T, mode scenario) {
 	t.Helper()
+	loseACK, retry := mode == lostCreateACK, mode == scheduledRetry
 	binary := os.Getenv("GARM_STOCK_022_BINARY")
 	if binary == "" {
 		t.Skip("opt-in: supply official stock v0.2.2 binary; see README")
@@ -146,10 +160,36 @@ func stockPair(t *testing.T, loseACK bool) {
 	if out, e := build.CombinedOutput(); e != nil {
 		t.Fatalf("build provider: %v: %s", e, out)
 	}
+	var jitRoot, jitEnterprise, jitServed, otherForgePOST atomic.Int64
+	if retry {
+		defer func() {
+			t.Logf("local forge: JIT root=%d, JIT GHES /api/v3=%d, JIT successful=%d, other POSTs=%d", jitRoot.Load(), jitEnterprise.Load(), jitServed.Load(), otherForgePOST.Load())
+		}()
+	}
 	forge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var v any
 		switch {
+		case retry && r.Method == http.MethodPost && (r.URL.Path == "/repos/local/alpha/actions/runners/generate-jitconfig" || r.URL.Path == "/api/v3/repos/local/alpha/actions/runners/generate-jitconfig"):
+			if strings.HasPrefix(r.URL.Path, "/api/v3/") {
+				jitEnterprise.Add(1)
+			} else {
+				jitRoot.Add(1)
+			}
+			v = syntheticJIT(t, r)
+			if v == nil {
+				http.Error(w, "invalid fixture request", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			if json.NewEncoder(w).Encode(v) == nil {
+				jitServed.Add(1)
+			}
+			return
 		case r.Method != "GET":
+			if r.Method == http.MethodPost {
+				otherForgePOST.Add(1)
+			}
 			http.NotFound(w, r)
 			return
 		case strings.HasSuffix(r.URL.Path, "/rate_limit"):
@@ -189,7 +229,29 @@ passphrase=%q
 db_file=%q
 busy_timeout_seconds=5
 `, secret(t), addr.Port, secret(t)[:32], filepath.Join(wd, "garm.db"))
+	stockOrigin := "http://" + addr.String()
+	var stockTLS *tls.Config
+	if retry {
+		// Export the TLS fixture identity to the actual stock process. The
+		// API client trusts only that certificate and validates loopback IP.
+		certFixture := httptest.NewTLSServer(http.NotFoundHandler())
+		defer certFixture.Close()
+		pair := certFixture.TLS.Certificates[0]
+		key, err := x509.MarshalPKCS8PrivateKey(pair.PrivateKey)
+		check(t, err)
+		leaf := pemfile(t, "garm.pem", "CERTIFICATE", pair.Certificate[0])
+		private := pemfile(t, "garm.key", "PRIVATE KEY", key)
+		roots := x509.NewCertPool()
+		roots.AddCert(certFixture.Certificate())
+		stockTLS = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+		stockOrigin = "https://" + addr.String()
+		cfg = strings.Replace(cfg, "[apiserver]", "[apiserver]\nuse_tls=true", 1)
+		cfg += fmt.Sprintf("[apiserver.tls]\ncertificate=%q\nkey=%q\n", leaf, private)
+	}
 	providers := []string{"alpha", "beta"}
+	if retry {
+		providers = providers[:1]
+	}
 	providerConfigs := []string{}
 	for _, name := range providers {
 		config := filepath.Join(wd, name+".json")
@@ -198,13 +260,13 @@ busy_timeout_seconds=5
 		cfg += fmt.Sprintf(`[[provider]]
 name=%q
 provider_type="external"
-disable_jit_config=true
+disable_jit_config=%t
 [provider.external]
 provider_executable=%q
 config_file=%q
 interface_version="v0.1.1"
 exec_timeout_seconds=12
-`, name, p, config)
+`, name, !retry, p, config)
 	}
 	conf := filepath.Join(wd, "garm.toml")
 	check(t, os.WriteFile(conf, []byte(cfg), 0600))
@@ -238,14 +300,18 @@ exec_timeout_seconds=12
 	}
 	startStock()
 
-	a := localAPI{http: &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, origin: "http://" + addr.String()}
+	a := localAPI{http: &http.Client{Transport: &http.Transport{Proxy: nil, TLSClientConfig: stockTLS}, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, origin: stockOrigin}
 	defer a.http.CloseIdleConnections()
 	pass := secret(t)
 	a.call(t, "POST", "first-run", object{"email": "probe@example.invalid", "username": "probe", "full_name": "Loopback Test", "password": pass}, nil)
 	var auth struct{ Token string }
 	a.call(t, "POST", "auth/login", object{"username": "probe", "password": pass}, &auth)
 	a.token = auth.Token
-	a.call(t, "PUT", "controller", object{"metadata_url": "https://stock.invalid/api/v1/metadata", "callback_url": "https://stock.invalid/api/v1/callbacks", "agent_url": "https://stock.invalid/agent", "webhook_url": "https://stock.invalid/webhooks", "enable_agent_tools_sync": false}, nil)
+	callbackOrigin := "https://stock.invalid"
+	if retry {
+		callbackOrigin = stockOrigin
+	}
+	a.call(t, "PUT", "controller", object{"metadata_url": callbackOrigin + "/api/v1/metadata", "callback_url": callbackOrigin + "/api/v1/callbacks", "agent_url": callbackOrigin + "/agent", "webhook_url": callbackOrigin + "/webhooks", "enable_agent_tools_sync": false}, nil)
 	var ctl struct {
 		ID string `json:"controller_id"`
 	}
@@ -255,16 +321,21 @@ exec_timeout_seconds=12
 	}
 	a.call(t, "POST", "github/endpoints", object{"name": "loop", "base_url": "https://forge.invalid", "api_base_url": forge.URL + "/", "upload_base_url": forge.URL + "/"}, nil)
 	a.call(t, "POST", "github/credentials", object{"name": "fake", "endpoint": "loop", "auth_type": "pat", "pat": object{"oauth2_token": "local-test-only"}}, nil)
-	var pools []string
+	var pools, repositories []string
 	budget := admission.Resources{CPU: 1000, RAM: 1024, Runners: 1}
 	policy := gateway.PoolPolicy{Host: "host", CPU: 1000, RAM: 1024, Flavor: "small", Image: "linux", Fingerprint: strings.Repeat("a", 64), Profiles: []string{"base"}, Type: "container", Arch: "amd64"}
+	if retry {
+		budget.Disk = 4096
+		policy.SizeProfile = "small"
+	}
 	confPools := map[string]admission.Pool{}
 	policies := map[string]gateway.PoolPolicy{}
 	for _, name := range providers {
 		var repo, pool struct{ ID string }
 		a.call(t, "POST", "repositories", object{"owner": "local", "name": name, "credentials_name": "fake", "forge_type": "github", "webhook_secret": "local-only", "pool_balancer_type": "roundrobin"}, &repo)
-		a.call(t, "POST", "repositories/"+repo.ID+"/pools", object{"provider_name": name, "max_runners": 1, "min_idle_runners": 0, "image": "linux", "flavor": "small", "os_type": "linux", "os_arch": "amd64", "tags": []string{name}, "enabled": false, "runner_bootstrap_timeout": 5}, &pool)
+		a.call(t, "POST", "repositories/"+repo.ID+"/pools", object{"provider_name": name, "max_runners": 1, "min_idle_runners": 0, "image": policy.Image, "flavor": policy.Flavor, "os_type": "linux", "os_arch": "amd64", "tags": []string{name}, "enabled": false, "runner_bootstrap_timeout": 5}, &pool)
 		pools = append(pools, pool.ID)
+		repositories = append(repositories, repo.ID)
 		confPools[pool.ID] = admission.Pool{Budget: budget, Hosts: []string{"host"}}
 		policies[pool.ID] = policy
 	}
@@ -272,6 +343,11 @@ exec_timeout_seconds=12
 	store, e := admission.OpenSQLite(filepath.Join(wd, "ledger.db"), admission.Config{Global: budget, Hosts: map[string]admission.Host{"host": {Budget: budget, Mode: "enabled", ObservedAt: time.Now()}}, Pools: confPools, MaxObservationAge: 5 * time.Minute})
 	check(t, e)
 	t.Cleanup(func() { _ = store.Close() })
+	if retry {
+		check(t, store.ProfileUpsert(ctx, "small", budget.CPU, budget.RAM, budget.Disk))
+		runScheduledRetry(t, a, store, ctl.ID, pools[0], repositories[0], providers[0], providerConfigs[0], budget, policy, stockTLS)
+		return
+	}
 	physical := testsupport.NewFakeIncus(t, "stock-pair")
 	t.Cleanup(physical.Client.Close)
 	facade, e := gateway.New(ctx, store, ctl.ID, policies, map[string]gateway.Backend{"host": physical.Client})
