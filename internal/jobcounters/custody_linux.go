@@ -2,7 +2,6 @@ package jobcounters
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"time"
 
@@ -16,7 +15,8 @@ type lease struct {
 	job                  cihealth.JobKey
 	runnerID             int64
 	origin, scope, epoch string
-	device               string
+
+	device string
 	// device belongs to independently qualified storage topology; "" omits IO.
 	dev, ino  uint64
 	notBefore time.Time
@@ -46,8 +46,9 @@ type captureSession struct {
 	initial lease
 	current func() (attestation, bool)
 
-	last   time.Time
-	points []Point
+	revoked bool
+	last    time.Time
+	points  []Point
 }
 
 func (s *captureSession) append(ctx context.Context, group *os.File) error {
@@ -56,7 +57,7 @@ func (s *captureSession) append(ctx context.Context, group *os.File) error {
 
 func (s *captureSession) proof(now time.Time) (attestation, bool) {
 	var none attestation
-	if s == nil || s.current == nil {
+	if s == nil || s.current == nil || s.revoked {
 		return none, false
 	}
 	g := s.initial
@@ -70,6 +71,7 @@ func (s *captureSession) proof(now time.Time) (attestation, bool) {
 	}
 	got, ok := s.current()
 	if !ok || got.lease != g || got.through.Before(g.notBefore) || got.through.After(now) {
+		s.revoked = true
 		return none, false
 	}
 	return got, true
@@ -96,7 +98,7 @@ func (s *captureSession) record(ctx context.Context, read func(string) (Point, e
 		return ErrUnverified
 	}
 	s.last = p.After
-	s.points = append(s.points, p)
+	s.points = append(s.points, clonePoint(p))
 	return nil
 }
 
@@ -128,14 +130,29 @@ func (s *captureSession) deliver(ctx context.Context, exact func() (execution, b
 	selected := make([]Point, 0, len(s.points))
 	for _, p := range s.points {
 		if !p.Before.Before(x.start) && !p.After.After(x.end) {
-			selected = append(selected, p)
+			selected = append(selected, clonePoint(p))
 		}
 	}
 	if len(selected) == 0 || !current() {
 		return ErrUnverified
 	}
 	if err := attach(selected, current); err != nil {
-		return fmt.Errorf("%w: attachment refused", ErrUnverified)
+		return ErrUnverified
 	}
 	return nil
+}
+
+func clonePoint(p Point) Point {
+	copyNumber := func(v *uint64) *uint64 {
+		if v == nil {
+			return nil
+		}
+		n := *v
+		return &n
+	}
+	p.CPUNanos = copyNumber(p.CPUNanos)
+	p.MemoryBytes = copyNumber(p.MemoryBytes)
+	p.DiskReadBytes = copyNumber(p.DiskReadBytes)
+	p.DiskWriteBytes = copyNumber(p.DiskWriteBytes)
+	return p
 }
