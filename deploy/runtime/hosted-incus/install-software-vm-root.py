@@ -1,0 +1,246 @@
+"""Install and boot a fresh Debian root from the already-verified installer ISO."""
+import gzip
+import os
+from pathlib import Path
+import re
+import selectors
+import stat
+import subprocess
+import sys
+import time
+
+PRESEED = r"""
+d-i debian-installer/locale string en_US.UTF-8
+d-i keyboard-configuration/xkb-keymap select us
+d-i netcfg/enable boolean false
+d-i netcfg/get_hostname string gcc-isolated-guest
+d-i netcfg/get_domain string local
+d-i hw-detect/load_firmware boolean false
+d-i clock-setup/utc boolean true
+d-i clock-setup/ntp boolean false
+d-i time/zone string UTC
+d-i passwd/root-login boolean false
+# With root login disabled user-setup creates the normal account regardless
+# of make-user=false. Preseed the required account, but give it no login.
+d-i passwd/make-user boolean true
+d-i passwd/user-fullname string Disposable locked fixture
+d-i passwd/username string gcc-fixture
+d-i passwd/user-password-crypted password !
+d-i partman-auto/disk string /dev/vda
+d-i partman-auto/method string regular
+d-i partman-auto/choose_recipe select atomic
+d-i partman-partitioning/confirm_write_new_label boolean true
+d-i partman/choose_partition select finish
+d-i partman/confirm boolean true
+d-i partman/confirm_nooverwrite boolean true
+d-i partman-md/device_remove_md boolean false
+d-i partman-lvm/device_remove_lvm boolean false
+d-i base-installer/install-recommends boolean false
+d-i apt-setup/use_mirror boolean false
+d-i apt-setup/services-select multiselect
+d-i pkgsel/run_tasksel boolean false
+d-i pkgsel/upgrade select none
+popularity-contest popularity-contest/participate boolean false
+d-i grub-installer/only_debian boolean true
+d-i grub-installer/bootdev string /dev/vda
+d-i debian-installer/add-kernel-opts string console=ttyS0,115200n8
+d-i finish-install/reboot_in_progress note
+d-i debian-installer/exit/poweroff boolean true
+d-i preseed/late_command string sh /gcc-install-finish.sh
+""".lstrip()
+
+LATE = r"""#!/bin/sh
+set -eu
+test -s /target/etc/debian_version
+in-target usermod -G '' -s /usr/sbin/nologin gcc-fixture
+awk -F: '($1=="root" || $1=="gcc-fixture") {
+  if ($2 !~ /^[!*]/) exit 1
+  seen++
+} END { if (seen!=2) exit 1 }' /target/etc/shadow
+mkdir -p /target/usr/local/sbin /target/etc/systemd/system/multi-user.target.wants
+cp /gcc-vm-firstboot.sh /target/usr/local/sbin/gcc-vm-firstboot
+chmod 0755 /target/usr/local/sbin/gcc-vm-firstboot
+cp /gcc-vm-firstboot.service /target/etc/systemd/system/gcc-vm-firstboot.service
+ln -s ../gcc-vm-firstboot.service /target/etc/systemd/system/multi-user.target.wants/gcc-vm-firstboot.service
+printf '\nGCC_OFFLINE_ROOT_INSTALL_COMPLETE\n' > /dev/ttyS0
+"""
+
+FIRSTBOOT = r"""#!/bin/sh
+set -eu
+kernel=$(uname -r)
+test -d "/lib/modules/$kernel"
+test -s "/boot/vmlinuz-$kernel"
+test "$(stat -f -c %T /sys/fs/cgroup)" = cgroup2fs
+case "$(findmnt -n -o SOURCE /)" in /dev/vda*) ;; *) exit 1 ;; esac
+test "$(cat /sys/class/block/vda/serial)" = GCC-DISPOSABLE-ROOT
+test ! -e /dev/zfs
+test ! -e /run/incus/unix.socket
+test ! -e /var/lib/incus/unix.socket
+test ! -e /run/garm-ctl
+awk -F: '($1=="root" || $1=="gcc-fixture") {
+  if ($2 !~ /^[!*]/) exit 1
+  seen++
+} END { if (seen!=2) exit 1 }' /etc/shadow
+test "$(getent passwd gcc-fixture | cut -d: -f7)" = /usr/sbin/nologin
+test "$(id -Gn gcc-fixture)" = gcc-fixture
+test "$(cat /sys/class/net/lo/type)" = 772
+test "$(ls /sys/class/net)" = lo
+dpkg-query -W -f='GCC_BASE_PACKAGE ${Package} ${Version}\n' base-files "linux-image-$kernel"
+printf 'GCC_PERSISTENT_SIGNED_ROOT_BOOTED %s\n' "$kernel"
+"""
+
+UNIT = """[Unit]
+Description=Disposable VM first boot evidence
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gcc-vm-firstboot
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/ttyS0
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+def overlay(files):
+    out = bytearray()
+    for inode, (name, data) in enumerate([*files, ("TRAILER!!!", "")], 1):
+        name_b, data_b = name.encode() + b"\0", data.encode()
+        mode = stat.S_IFREG | 0o600 if name != "TRAILER!!!" else 0
+        fields = (inode, mode, 0, 0, 1, 0, len(data_b), 0, 0, 0, 0, len(name_b), 0)
+        out.extend(b"070701" + b"".join(f"{field:08x}".encode() for field in fields))
+        out.extend(name_b)
+        out.extend(b"\0" * (-len(out) % 4))
+        out.extend(data_b)
+        out.extend(b"\0" * (-len(out) % 4))
+    return gzip.compress(out, mtime=0)
+
+
+INSTALLER_FAILURES = (
+    b"Full name for the new user:",
+    b"Username for your account:",
+    b"Choose a password for the new user:",
+    b"Root password:",
+    b"Installation step failed",
+    b"Unable to install GRUB",
+)
+
+# Only fixed milestone labels from the known offline installer, never live
+# terminal escapes or package output. A heartbeat does not extend the deadline.
+INSTALLER_PROGRESS = (
+    (b"Partitioning disks", "partitioning the disposable disk"),
+    (b"Unpacking the base system", "unpacking Debian base"),
+    (b"Configuring the base system", "configuring Debian base"),
+    (b"Selecting the kernel to install", "selecting the signed kernel"),
+    (b"Configuring linux-image-6.12.57+deb13-amd64", "configuring the signed kernel and initramfs"),
+    (b"Select and install software", "installing selected base software"),
+    (b"Install the GRUB boot loader", "installing the local bootloader"),
+    (b"GCC_OFFLINE_ROOT_INSTALL_COMPLETE", "installer hook complete; awaiting clean poweroff"),
+)
+INSTALL_SECONDS = 1800
+PROGRESS_SECONDS = 120
+
+
+def update_installer_progress(tail, highest, emitted, elapsed):
+    stage = max((i for i, (needle, _) in enumerate(INSTALLER_PROGRESS) if needle in tail), default=highest)
+    if stage > highest or elapsed - emitted >= PROGRESS_SECONDS:
+        highest = max(highest, stage)
+        label = INSTALLER_PROGRESS[highest][1] if highest >= 0 else "waiting for offline installer"
+        print(f"Installer +{elapsed}s: {label}", flush=True)
+        return highest, elapsed
+    return highest, emitted
+
+
+def run_guest(args, marker, seconds, *, installer=False):
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          stdin=subprocess.DEVNULL,
+                          env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}) as proc:
+        tail = bytearray()
+        matched = False
+        started = time.monotonic()
+        deadline = started + seconds
+        highest, emitted = -1, 0
+        try:
+            with selectors.DefaultSelector() as sel:
+                sel.register(proc.stdout, selectors.EVENT_READ)
+                while time.monotonic() < deadline:
+                    if not sel.select(timeout=1):
+                        if installer:
+                            highest, emitted = update_installer_progress(
+                                tail, highest, emitted, int(time.monotonic() - started)
+                            )
+                        continue
+                    part = os.read(proc.stdout.fileno(), 16384)
+                    if not part:
+                        if matched and proc.wait(timeout=10) == 0:
+                            return
+                        raise RuntimeError("guest exited before verification or did not shut down normally")
+                    tail.extend(part)
+                    matched = matched or any(marker.fullmatch(line.strip()) for line in tail.splitlines())
+                    if installer:
+                        unexpected = next((p for p in INSTALLER_FAILURES if p in tail), None)
+                        if unexpected:
+                            raise RuntimeError(f"unexpected interactive installer prompt: {unexpected.decode()}")
+                        highest, emitted = update_installer_progress(
+                            tail, highest, emitted, int(time.monotonic() - started)
+                        )
+                    if len(tail) > 32768:
+                        del tail[:-16384]
+                    if matched and seconds < 240:
+                        for line in tail.splitlines():
+                            if marker.fullmatch(line.strip()) or line.strip().startswith(b"GCC_BASE_PACKAGE "):
+                                print(line.decode("ascii"))
+                        return  # second boot only: the image is disposable
+            phase = "offline installer" if installer else "media-detached boot"
+            raise TimeoutError(f"{phase} exceeded its fixed {seconds}s deadline")
+        except BaseException:
+            print(tail[-12000:].decode("utf-8", errors="replace"))
+            raise
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+
+def main():
+    iso = sys.argv[1]
+    if os.getuid() == 0 or iso != "debian-13.2.0-amd64-netinst.iso" or len(sys.argv) != 2:
+        raise SystemExit("unexpected fixture ISO or identity")
+    initial = [
+        ("preseed.cfg", PRESEED), ("gcc-install-finish.sh", LATE),
+        ("gcc-vm-firstboot.sh", FIRSTBOOT), ("gcc-vm-firstboot.service", UNIT),
+    ]
+    with open("installer-extra.img", "xb") as merged:
+        initrd = Path("initrd.gz").read_bytes()
+        merged.write(initrd)
+        merged.write(bytes(-len(initrd) % 4))
+        merged.write(overlay(initial))
+    with open("guest-root.raw", "xb") as disk:
+        disk.truncate(6 * 1024**3)
+    base = [
+        "/usr/bin/qemu-system-x86_64", "-accel", "tcg,thread=multi", "-machine", "pc",
+        "-nodefaults", "-display", "none", "-serial", "stdio", "-monitor", "none",
+        "-nic", "none", "-no-reboot", "-m", "1536", "-smp", "2",
+        "-drive", "file=guest-root.raw,format=raw,if=none,id=root",
+        "-device", "virtio-blk-pci,drive=root,serial=GCC-DISPOSABLE-ROOT",
+    ]
+    print("Stage: offline installation to fresh private emulated disk", flush=True)
+    run_guest(
+        base + ["-kernel", "kernel", "-initrd", "installer-extra.img",
+                "-drive", f"file={iso},media=cdrom,readonly=on,if=ide",
+                "-append", "auto=true priority=critical console=ttyS0,115200n8 preseed/file=/preseed.cfg"],
+        re.compile(rb"GCC_OFFLINE_ROOT_INSTALL_COMPLETE"), INSTALL_SECONDS, installer=True,
+    )
+    print("Stage: boot persistent root with install media detached", flush=True)
+    run_guest(base + ["-boot", "c"],
+              re.compile(rb"GCC_PERSISTENT_SIGNED_ROOT_BOOTED [a-zA-Z0-9.+_-]+"), 140)
+
+
+if __name__ == "__main__":
+    main()
