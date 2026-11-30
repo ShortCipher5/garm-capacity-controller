@@ -90,17 +90,42 @@ test "$(id -u):$(id -g)" = 0:0
 printf '%s\n' READY
 read -r marker expected
 test "$marker" = VERIFY
+echo 'stage: mapped credential fields and actual /dev/zfs open' >&2
+awk '/^(Uid|Gid):/ {
+  print; if (NF != 5 || $2 != 0 || $3 != 0 || $4 != 0 || $5 != 0) bad=1; seen++
+} END { exit (bad || seen != 2) }' "/proc/$$/status" >&2
+stat -c 'child device uid=%u gid=%g mode=%a' /dev/zfs >&2
+python3 - <<'PY_DEVICE'
+import os
+try:
+    fd = os.open("/dev/zfs", os.O_RDWR | os.O_EXCL | os.O_CLOEXEC)
+except OSError as exc:
+    raise SystemExit(f"UNQUALIFIED [device open]: /dev/zfs O_RDWR errno={exc.errno} {exc.strerror}")
+os.close(fd)
+PY_DEVICE
+echo 'stage: verify undelegated parent is hidden' >&2
 if /usr/sbin/zfs get -H -p -o value guid "$1" >/dev/null 2>&1; then
   echo 'undelegated parent visible from mapped namespace' >&2; exit 1
 fi
+echo 'stage: delegated dataset quota/GUID queries' >&2
 test "$(/usr/sbin/zfs get -H -p -o value quota "$2")" = 67108864
 test "$(/usr/sbin/zfs get -H -p -o value guid "$2/runtime")" = "$expected"
-mount -t zfs -o nodev,nosuid,noexec "$2/runtime" "$3"
+echo 'stage: delegated runtime mount via same syscall as capsule stage' >&2
+python3 - "$2/runtime" "$3" <<'PY_MOUNT'
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+mount_flags = 2 | 4  # MS_NOSUID | MS_NODEV, as in RunStage
+rc = libc.mount(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), b"zfs", ctypes.c_ulong(mount_flags), None)
+if rc != 0:
+    errno = ctypes.get_errno()
+    raise SystemExit(f"UNQUALIFIED [mount syscall]: errno={errno} {os.strerror(errno)}")
+PY_MOUNT
 trap 'umount "$3"' EXIT
 test "$(stat -c %u:%g:%a "$3")" = 0:0:700
 printf '%s\n' readback-ok > "$3/private-test-cookie"
 test "$(cat "$3/private-test-cookie")" = readback-ok
 rm "$3/private-test-cookie"
+echo 'stage: ordinary delegated unmount' >&2
 umount "$3"
 trap - EXIT
 test ! -e "$3/private-test-cookie"
@@ -151,12 +176,18 @@ printf '%s\n' 'PASS mapped namespace runtime readback and unmount'
 		t.Fatal("mapped user namespace did not stop", e)
 	}
 	t.Log("Pinned helper and measured version verified; actual mapped child paused")
+	var dev unix.Stat_t
+	if unix.Lstat("/dev/zfs", &dev) != nil || dev.Mode&unix.S_IFMT != unix.S_IFCHR {
+		t.Fatal("host ZFS character device missing")
+	}
+	t.Logf("host /dev/zfs ownership uid=%d gid=%d mode=%03o (read only, unchanged)", dev.Uid, dev.Gid, dev.Mode&0777)
 	journal := fileJournal{directory: filepath.Join(cfg.Registry, id), id: id}
 	r, e := provision(ctx, cfg, id, nst.Ino, ns, cmd, journal, mapped, mapped,
 		func(r Record) error { return initializeRuntime(ctx, r, journal.directory, ns, cmd) })
 	if e != nil {
 		t.Fatal("actual paused namespace ZFS delegation was not qualified", e)
 	}
+	t.Log("Host native provisioning and exact user namespace delegation completed")
 	if e = journal.complete(r); e != nil {
 		t.Fatal(e)
 	}
