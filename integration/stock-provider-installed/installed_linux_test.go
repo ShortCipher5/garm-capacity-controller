@@ -160,10 +160,21 @@ func stockPoolFixture(t *testing.T, mode scenario) {
 	if out, e := build.CombinedOutput(); e != nil {
 		t.Fatalf("build provider: %v: %s", e, out)
 	}
+	var jitRoot, jitEnterprise, jitServed, otherForgePOST atomic.Int64
+	if retry {
+		defer func() {
+			t.Logf("local forge: JIT root=%d, JIT GHES /api/v3=%d, JIT successful=%d, other POSTs=%d", jitRoot.Load(), jitEnterprise.Load(), jitServed.Load(), otherForgePOST.Load())
+		}()
+	}
 	forge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var v any
 		switch {
-		case retry && r.Method == http.MethodPost && r.URL.Path == "/repos/local/alpha/actions/runners/generate-jitconfig":
+		case retry && r.Method == http.MethodPost && (r.URL.Path == "/repos/local/alpha/actions/runners/generate-jitconfig" || r.URL.Path == "/api/v3/repos/local/alpha/actions/runners/generate-jitconfig"):
+			if strings.HasPrefix(r.URL.Path, "/api/v3/") {
+				jitEnterprise.Add(1)
+			} else {
+				jitRoot.Add(1)
+			}
 			v = syntheticJIT(t, r)
 			if v == nil {
 				http.Error(w, "invalid fixture request", http.StatusBadRequest)
@@ -171,9 +182,14 @@ func stockPoolFixture(t *testing.T, mode scenario) {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(v)
+			if json.NewEncoder(w).Encode(v) == nil {
+				jitServed.Add(1)
+			}
 			return
 		case r.Method != "GET":
+			if r.Method == http.MethodPost {
+				otherForgePOST.Add(1)
+			}
 			http.NotFound(w, r)
 			return
 		case strings.HasSuffix(r.URL.Path, "/rate_limit"):
