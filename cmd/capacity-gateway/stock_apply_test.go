@@ -118,3 +118,52 @@ func TestConfiguredStockApplyReadsBoundJournal(t *testing.T) {
 		}
 	}
 }
+
+func TestStockApplyRecoversLateMountWithoutRebindingOrRestart(t *testing.T) {
+	directory := t.TempDir()
+	if err := os.Chmod(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	original := filepath.Join(directory, "prior.sqlite")
+	path := filepath.Join(directory, "mounted.sqlite")
+	journal, err := brokerinput.InitializeStockApplyJournal(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := validStockApplyConfig(t, path)
+	c.Lineage = journal.Lineage()
+	owner, err := brokerinput.NewStockApplyController(journal, c.Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	scope := sha256.Sum256([]byte("reviewed scope"))
+	now := time.Now().UTC()
+	if err := owner.Pause(ctx, scope, "paused before restart", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime, cleanup, err := configuredStockApply(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if err := runtime.AdmitScopeWork(ctx, scope, now); !errors.Is(err, brokerinput.ErrStockApplyJournal) {
+		t.Fatal("absent journal did not veto", err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("reader created absent journal", err)
+	}
+	if err := os.Rename(original, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.AdmitScopeWork(ctx, scope, now); !errors.Is(err, brokerinput.ErrStockApplyPaused) {
+		t.Fatal("failed to recover original durable veto after mount returned", err)
+	}
+	view, err := runtime.StockApplyView(ctx)
+	if err != nil || !view.Paused {
+		t.Fatal("late mount did not recover original pause", view, err)
+	}
+}

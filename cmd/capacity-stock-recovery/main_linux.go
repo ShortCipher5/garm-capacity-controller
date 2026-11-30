@@ -82,21 +82,26 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	raw, _ := hex.DecodeString(*scopeID)
 	scope := [sha256.Size]byte(raw)
-	journal, err := brokerinput.OpenStockApplyJournal(*path, *lineage)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	defer journal.Close()
-	controller, err := brokerinput.OpenStockApplyController(journal, *identity)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
 	var result brokerinput.StockApplyRecovery
 	if action == "inspect" {
-		result, err = controller.RecoverScope(ctx, scope, time.Now())
+		observer, openErr := brokerinput.OpenStockApplyObserver(ctx, *path, *lineage, *identity)
+		if openErr != nil {
+			fmt.Fprintln(stderr, openErr)
+			return 1
+		}
+		result, err = observer.RecoverScope(ctx, scope, time.Now())
 	} else {
+		journal, openErr := brokerinput.OpenStockApplyJournal(*path, *lineage)
+		if openErr != nil {
+			fmt.Fprintln(stderr, openErr)
+			return 1
+		}
+		defer journal.Close()
+		controller, openErr := brokerinput.OpenStockApplyController(journal, *identity)
+		if openErr != nil {
+			fmt.Fprintln(stderr, openErr)
+			return 1
+		}
 		result, err = controller.ChangeScopePause(ctx, scope, expected, action == "pause", reason, time.Now())
 	}
 	if err != nil {

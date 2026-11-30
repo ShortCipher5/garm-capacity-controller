@@ -120,6 +120,8 @@ type stockApplyJournal struct {
 	db      *sql.DB
 	lineage string
 	path    string
+	// observerIdentity is immutable and checked in every observer snapshot.
+	observerIdentity string
 }
 
 // InitializeStockApplyJournal creates a NEW owner-private journal exactly
@@ -311,8 +313,15 @@ func (j *stockApplyJournal) readTransaction(ctx context.Context, read func(*sql.
 	if j == nil || j.path == "" {
 		return ErrStockApplyJournal
 	}
+	if _, err := stockApplyPath(j.path); err != nil {
+		return ErrStockApplyJournal
+	}
 	info, err := os.Lstat(j.path)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return ErrStockApplyJournal
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != uint32(os.Geteuid()) {
 		return ErrStockApplyJournal
 	}
 	location := url.URL{Scheme: "file", Path: j.path}
@@ -340,6 +349,13 @@ func (j *stockApplyJournal) readTransaction(ctx context.Context, read func(*sql.
 	}
 	if queryOnly != 1 || application != stockApplyApplicationID || version != 1 || observed != j.lineage {
 		return ErrStockApplyJournal
+	}
+	if j.observerIdentity != "" {
+		var identity, mode string
+		if tx.QueryRow("SELECT identity FROM stock_apply_binding WHERE id=1").Scan(&identity) != nil || identity != j.observerIdentity ||
+			tx.QueryRow("PRAGMA journal_mode").Scan(&mode) != nil || mode != "wal" {
+			return ErrStockApplyJournal
+		}
 	}
 	if err := read(tx); err != nil {
 		return err

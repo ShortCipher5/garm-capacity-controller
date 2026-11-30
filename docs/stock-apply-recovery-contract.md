@@ -50,6 +50,16 @@ A missing operation charge is explicitly unknown, not zero; if an offline
 view has a recorded charge, it labels that value as last recorded, not
 current capacity. The dashboard offers no write controls.
 
+### Restart during a local recovery transaction
+
+The gateway and `capacity-stock-recovery inspect` open an existing WAL journal
+as SQLite readers even on first start. They can inspect the last committed
+state while a recovery process holds the writer lock. Each snapshot verifies
+the private file, journal lineage and controller binding. An outstanding
+dispatch remains unresolved and charged. A healthy observer, a local resume,
+or an unchanged settings readback does not qualify a writer or authorize a
+second dispatch. Only the local pause/resume commands need the writer opener.
+
 ### Reading a scoped recovery view
 
 The bound controller's read-only `View` takes the reviewed scope and its
