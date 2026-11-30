@@ -25,12 +25,12 @@ const maxOwnerExecutions = 65536
 // ownerExecution is never reconstructed from PID, disk JSON or controller input.
 // Losing this process quarantines its domain; StartFresh cannot adopt it.
 type ownerExecution struct {
-	mu               sync.Mutex
+	mu                  sync.Mutex
 	prepared            nativeapi.Prepared
 	parent              admission.FreshNativeClaim
 	create, start       *ownerStep
 	startUsed           bool
-	quota            nativeapi.StoppedQuota
+	quota               nativeapi.StoppedQuota
 	guest               nativeapi.GuestIncarnation
 	datasetLife         nativeapi.DatasetLifetime
 	reclamation         nativeapi.StorageReclamationTracker
