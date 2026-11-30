@@ -379,6 +379,11 @@ func (m *Manager) StageStockRepositoryPool(ctx context.Context, id int64, rev st
 	}
 	_, observeErr := child.confirmedStage(ctx, stageKey)
 	if observeErr != nil && !observeOnly {
+		// The initial GitHub review preceded the stock repository read.
+		// Recheck after that read before starting a new staging write.
+		if e = w.check(ctx, enrolled.Plan); e != nil {
+			return StockRepositoryPoolProof{}, e
+		}
 		_, e = child.CreateDisabledPool(ctx, stageKey, enrolled.RepositoryID, before.Fingerprint, w.pool.Spec, stockPoolStageReason)
 		if e != nil {
 			return StockRepositoryPoolProof{}, e
@@ -387,6 +392,12 @@ func (m *Manager) StageStockRepositoryPool(ctx context.Context, id int64, rev st
 	facts, e := child.ConfirmedDisabledPool(ctx, stageKey)
 	if e != nil || facts.Protocol != garmapi.StockDisabledPoolProtocol || facts.RepositoryID != enrolled.RepositoryID || facts.ForgeEndpointName != w.recipe.EndpointName || facts.Enabled || facts.SpecFingerprint != garmapi.DisabledPoolSpecFingerprint(w.pool.Spec) {
 		return StockRepositoryPoolProof{}, ErrStagedPoolObservation
+	}
+	// As for the existing-pool path, require the GitHub identity to remain
+	// observable across the exact pool read. A lost grant or rename does
+	// not erase the historical ACK or authorize another POST.
+	if e = w.check(ctx, enrolled.Plan); e != nil {
+		return StockRepositoryPoolProof{}, e
 	}
 	return StockRepositoryPoolProof{RepositoryID: facts.RepositoryID, PoolID: facts.PoolID, GroupID: w.pool.GroupID, StageRequestID: facts.RequestID}, nil
 }

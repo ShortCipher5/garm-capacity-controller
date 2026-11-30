@@ -33,11 +33,13 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 	const hook = "fixture-only-webhook-do-not-log"
 	const controller = "55555555-2222-4333-8444-555555555555"
 	const group = "11111111-2222-4333-8444-555555555555"
-	for _, mode := range []string{"ok", "known duplicate", "lost ACK", "malformed ACK", "readback failed", "confirmed row missing", "confirmed row unavailable", "confirmed UUID mismatch", "credential mismatch", "rename", "predispatch", "adopt", "adopt missing receipt", "adopt enabled", "adopt wrong owner", "adopt changed label"} {
+	for _, mode := range []string{"ok", "known duplicate", "lost ACK", "malformed ACK", "readback failed", "confirmed row missing", "confirmed row unavailable", "confirmed UUID mismatch", "credential mismatch", "rename", "predispatch", "adopt", "adopt missing receipt", "adopt enabled", "adopt wrong owner", "adopt changed label", "identity changed during repository readback", "identity changed during pool readback"} {
 		t.Run(mode, func(t *testing.T) {
 			var mu sync.Mutex
 			repoPosts, poolPosts, repoReads := 0, 0, 0
 			statusAfterConfirm := 0
+			changeOnRepoRead, changeOnPoolRead := false, false
+			fr := &stockReviewFixture{}
 			canRead := mode != "readback failed"
 			endpoint := map[string]any{"name": "github.com", "endpoint_type": "github", "base_url": "https://github.com", "api_base_url": "https://api.github.com"}
 			credentials := map[string]any{"id": 3, "name": "fixture-app", "auth-type": "app", "forge_type": "github", "endpoint": endpoint}
@@ -87,6 +89,9 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 						output = map[string]any{"id": repoID}
 					}
 				case "GET /api/v1/repositories/" + repoID:
+					if changeOnRepoRead {
+						fr.renamed.Store(true)
+					}
 					repoReads++
 					if statusAfterConfirm != 0 {
 						if statusAfterConfirm != http.StatusOK {
@@ -114,6 +119,9 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 					}
 					output = pool
 				case "GET /api/v1/repositories/" + repoID + "/pools/" + poolID:
+					if changeOnPoolRead {
+						fr.renamed.Store(true)
+					}
 					if mode == "adopt enabled" {
 						pool["enabled"] = true
 					}
@@ -139,7 +147,6 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 				t.Fatal(e)
 			}
 			defer client.Close()
-			fr := &stockReviewFixture{}
 			missingSecret := mode == "predispatch"
 			wr, e := NewStockRepositoryWriter(client, fr, garmapi.StockRepositoryRecipe{ControllerID: controller, CredentialID: 3, CredentialName: "fixture-app", EndpointName: "github.com"}, fingerprint, fingerprint, func(context.Context) (string, error) {
 				if missingSecret {
@@ -326,6 +333,44 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 				if e != nil || again != staged {
 					t.Fatal(again, e)
 				}
+			case "identity changed during repository readback", "identity changed during pool readback":
+				if e != nil || !fresh.Confirmed {
+					t.Fatal(fresh, e)
+				}
+				mu.Lock()
+				changeOnRepoRead = mode == "identity changed during repository readback"
+				changeOnPoolRead = !changeOnRepoRead
+				mu.Unlock()
+				proof, err := m.StageStockRepositoryPool(ctx, 42, review.Revision, false)
+				if !errors.Is(err, garmapi.ErrManagementConflict) || proof != (StockRepositoryPoolProof{}) {
+					t.Fatalf("a changed GitHub identity returned a stage proof: %+v, %v", proof, err)
+				}
+				pending, err := m.Status(ctx)
+				if err != nil || pending.WriteBlocked {
+					t.Fatal("fresh observation failure changed the write journal", pending, err)
+				}
+				mu.Lock()
+				got := poolPosts
+				beforePoolPost := changeOnRepoRead
+				changeOnRepoRead, changeOnPoolRead = false, false
+				mu.Unlock()
+				if (beforePoolPost && got != 0) || (!beforePoolPost && got != 1) {
+					t.Fatal("unexpected stock pool writes", got)
+				}
+				// Restoring the original observation may resume staging. If the
+				// disabled pool was already created, reuse its exact durable ACK.
+				fr.renamed.Store(false)
+				staged, err := m.StageStockRepositoryPool(ctx, 42, review.Revision, false)
+				if err != nil || staged.PoolID != poolID {
+					t.Fatal(staged, err)
+				}
+				// An attach must use a fresh observation, not that historical proof.
+				mu.Lock()
+				changeOnPoolRead = true
+				mu.Unlock()
+				if _, err = m.StageStockRepositoryPool(ctx, 42, review.Revision, true); !errors.Is(err, garmapi.ErrManagementConflict) {
+					t.Fatal("observe-only stage trusted a changed GitHub identity", err)
+				}
 			case "confirmed row missing", "confirmed row unavailable", "confirmed UUID mismatch":
 				if e != nil || !fresh.Confirmed || !fresh.StockBindingObserved {
 					t.Fatal(fresh, e)
@@ -473,7 +518,7 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 			if mode == "known duplicate" || mode == "credential mismatch" || mode == "rename" {
 				wantRepo = 0
 			}
-			if mode == "ok" {
+			if mode == "ok" || mode == "identity changed during repository readback" || mode == "identity changed during pool readback" {
 				wantPool = 1
 			}
 			if repoPosts != wantRepo || poolPosts != wantPool {
