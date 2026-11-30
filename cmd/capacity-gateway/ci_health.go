@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealthsource"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/workflowevidence"
@@ -19,13 +20,14 @@ type ciHealthConfiguration struct {
 	WorkflowEvidence *workflowevidence.Config               `json:"workflow_evidence,omitempty"`
 	Repositories     []demandobserver.CIHealthRepositoryPin `json:"repositories"`
 	History          *ciHealthHistoryConfiguration          `json:"history,omitempty"`
+	Usage            *ciHealthUsageConfiguration            `json:"usage,omitempty"`
 }
 
 func validateCIHealthConfiguration(c configuration) error {
 	if validateWorkflowEvidenceConfig(c) != nil || c.EnableCIWorkflowResources && !c.EnableCIHealthHistory {
 		return errCIHealthConfiguration
 	}
-	if c.CIHealth == nil && !c.EnableCIHealth && !c.EnableCIHealthHistory {
+	if c.CIHealth == nil && !c.EnableCIHealth && !c.EnableCIHealthHistory && !c.EnableCIHealthUsage {
 		return nil
 	}
 	if c.CIHealth == nil || !c.EnableCIHealth || c.Admin == nil || c.DemandObserverConfigFile == "" ||
@@ -40,7 +42,10 @@ func validateCIHealthConfiguration(c configuration) error {
 		}
 		ids[p.GitHubID], locators[p.GarmID] = true, true
 	}
-	return validateCIHealthHistoryConfiguration(c, ids)
+	if err := validateCIHealthHistoryConfiguration(c, ids); err != nil {
+		return err
+	}
+	return validateCIHealthUsageConfiguration(c)
 }
 
 // ciHealthRuntime only polls the already-approved GitHub read source. It
@@ -58,6 +63,10 @@ type ciHealthRuntime struct {
 	history         *cihealthsource.BackgroundCycleHistory
 	historyDisabled bool
 	historyTrends   bool
+	// Optional reviewed retained job-usage sidecar; it is constructed only
+	// behind the separate usage opt-in and never collects or initializes.
+	usageMu sync.Mutex
+	usage   *cihealth.UsageAttachmentStore
 }
 
 func buildCIHealth(c configuration, dc *demandobserver.Config) (*ciHealthRuntime, error) {
@@ -100,7 +109,32 @@ func (c *ciHealthRuntime) close() {
 	c.sizing.Stop()
 	c.snapshot.Stop()
 	c.source.Close()
+	c.closeUsage()
 	c.disableHistory()
+}
+
+// attachUsage is a construction-time injection, never a settings action. It
+// runs before the timing worker starts and the runtime owns closing.
+func (c *ciHealthRuntime) attachUsage(store *cihealth.UsageAttachmentStore) {
+	c.usageMu.Lock()
+	c.usage = store
+	c.usageMu.Unlock()
+}
+
+func (c *ciHealthRuntime) activeUsage() *cihealth.UsageAttachmentStore {
+	c.usageMu.Lock()
+	defer c.usageMu.Unlock()
+	return c.usage
+}
+
+func (c *ciHealthRuntime) closeUsage() {
+	c.usageMu.Lock()
+	store := c.usage
+	c.usage = nil
+	c.usageMu.Unlock()
+	if store != nil {
+		_ = store.Close()
+	}
 }
 
 // attachOwnedHistory is a construction-time injection, never a settings
@@ -202,8 +236,12 @@ func (c *ciHealthRuntime) runCycleContinuing(ctx context.Context, next **cihealt
 	}
 	to := time.Now().UTC().Truncate(time.Second)
 	cycle, err := cihealthsource.ReadCycleContinuing(ctx, c.source, c.repos, to.Add(-ciHealthRecentWindow), to, prior)
-	if err != nil || ctx.Err() != nil || cycle.State() == cihealthsource.CycleUnavailable ||
-		c.snapshot.PublishLiveTiming(cycle, c.source) != nil {
+	if err != nil || ctx.Err() != nil || cycle.State() == cihealthsource.CycleUnavailable {
+		c.snapshot.Withdraw()
+		c.disableHistory()
+		return false
+	}
+	if c.publishCycle(ctx, cycle) != nil {
 		c.snapshot.Withdraw()
 		c.sizing.Withdraw()
 		c.disableHistory()
@@ -212,24 +250,77 @@ func (c *ciHealthRuntime) runCycleContinuing(ctx context.Context, next **cihealt
 	if next != nil && c.source.LifetimeActive() && ctx.Err() == nil {
 		*next = cycle.ActiveContinuation()
 	}
-	if history := c.activeHistory(); history != nil && cycle.State() == cihealthsource.CycleObserved {
+	// Optional storage is not the now-view source. Its failure does not turn
+	// freshly read timing into old disk data or change the read cadence.
+	return true
+}
+
+// publishCycle writes one live timing publication and, for an observed cycle
+// with the separately opted-in retained history, appends exactly reviewed
+// durable facts. With the usage opt-in off the order and failure behavior are
+// unchanged: timing publishes first, storage never blocks the now-view, and a
+// storage failure only detaches optional history.
+func (c *ciHealthRuntime) publishCycle(ctx context.Context, cycle cihealthsource.Cycle) error {
+	history := c.activeHistory()
+	store := c.activeUsage()
+	withUsage := store != nil && history != nil && cycle.State() == cihealthsource.CycleObserved
+	if withUsage {
+		// The usage display leases projections against the durable facts, so
+		// the exact committed cycle must persist before it can be published.
 		if _, err := history.PersistCycle(ctx, cycle); err != nil {
 			c.sizing.Withdraw()
 			c.disableHistory()
-		} else if c.hasHistoryTrends() {
-			result, err := history.SummarizeObservedTrends(ctx, cycle)
-			if err != nil || (result.Current() && c.snapshot.PublishRetainedTrends(result) != nil) {
-				c.sizing.Withdraw()
-				c.disableHistory()
-			} else {
-				c.publishWorkflowResources(ctx, result)
-			}
+			withUsage = false
+		}
+	}
+	var err error
+	if withUsage {
+		err = c.snapshot.PublishLiveTimingWithUsage(cycle, c.source, observeCycleJobUsage(ctx, history, store, cycle))
+	} else {
+		err = c.snapshot.PublishLiveTiming(cycle, c.source)
+	}
+	if err != nil {
+		return err
+	}
+	if !withUsage && history != nil && cycle.State() == cihealthsource.CycleObserved {
+		if _, err := history.PersistCycle(ctx, cycle); err != nil {
+			c.sizing.Withdraw()
+			c.disableHistory()
+		}
+	}
+	if history != nil && cycle.State() == cihealthsource.CycleObserved && c.hasHistoryTrends() {
+		result, err := history.SummarizeObservedTrends(ctx, cycle)
+		if err != nil || (result.Current() && c.snapshot.PublishRetainedTrends(result) != nil) {
+			c.sizing.Withdraw()
+			c.disableHistory()
+		} else {
+			c.publishWorkflowResources(ctx, result)
 		}
 	}
 	if cycle.State() != cihealthsource.CycleObserved {
 		c.sizing.Withdraw()
 	}
-	// Optional storage is not the now-view source. Its failure does not turn
-	// freshly read timing into old disk data or change the read cadence.
-	return true
+	return nil
+}
+
+// ciHealthUsageJobsLimit mirrors the bounded display lease: one timing
+// publication carries at most this many retained usage projections.
+const ciHealthUsageJobsLimit = 32
+
+// observeCycleJobUsage leases retained usage projections for the exact jobs
+// of one already committed observed cycle. Every candidate carries its own
+// freshness proof; an empty result leaves ordinary timing publication.
+func observeCycleJobUsage(ctx context.Context, history *cihealthsource.BackgroundCycleHistory, store *cihealth.UsageAttachmentStore, cycle cihealthsource.Cycle) []cihealthsource.ObservedJobUsage {
+	out := make([]cihealthsource.ObservedJobUsage, 0, ciHealthUsageJobsLimit)
+	for _, fact := range cycle.Facts() {
+		for _, job := range fact.Jobs {
+			if len(out) >= ciHealthUsageJobsLimit {
+				return out
+			}
+			if usage, ok := history.ObserveJobUsage(ctx, cycle, store, job.Key); ok {
+				out = append(out, usage)
+			}
+		}
+	}
+	return out
 }
