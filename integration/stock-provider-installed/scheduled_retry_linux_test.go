@@ -3,12 +3,15 @@
 package installed
 
 import (
+	"bytes"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +47,7 @@ type positiveOwner struct {
 	bootstrap               admission.NativeBootstrapClaim
 	bootstrapCalls          int
 	createCalls, startCalls int
+	unexpectedMutations     int
 }
 
 func (o *positiveOwner) serve(w http.ResponseWriter, r *http.Request) {
@@ -170,6 +174,9 @@ func (o *positiveOwner) serve(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(nativeidentity.QuotaRecord{PermitID: o.create.PermitID, EnvelopeDigest: o.create.EnvelopeDigest, ParentClaimID: o.create.ParentClaimID, CreateStepClaimID: o.create.ID, DomainID: envelope.DomainID, PolicyDigest: envelope.PolicyDigest, NativeName: envelope.NativeName, ResourceID: fixtureResource, CreateOperationID: fixtureCreateOp, Backend: "zfs", Dataset: "private/containers/" + envelope.NativeName, DatasetGUID: "1234", QuotaKind: "quota", RequestedBytes: bytes, EnforcedBytes: enforced, InstanceState: "stopped"})
 		return
 	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		o.unexpectedMutations++
+	}
 	w.WriteHeader(404)
 }
 
@@ -205,6 +212,8 @@ type positiveRetry struct {
 	ownership                                                stockidentity.Configuration
 	profile                                                  admission.BrokerPoolProfile
 	creates, noDispatchReplies, unacknowledged, acknowledged atomic.Int64
+	deletionMu                                               sync.Mutex
+	deletions                                                []deletionProbe
 }
 
 func connectPositiveRetry(t *testing.T, a localAPI, s *admission.SQLiteStore, scope gatewayrpc.StockScope, repo string, budget admission.Resources, gatewayPolicy gateway.PoolPolicy, trust *tls.Config) *positiveRetry {
@@ -267,7 +276,7 @@ func connectPositiveRetry(t *testing.T, a localAPI, s *admission.SQLiteStore, sc
 	return &positiveRetry{native: native, owner: owner, ownership: source, profile: profile}
 }
 
-func runScheduledRetry(t *testing.T, a localAPI, s *admission.SQLiteStore, controller, pool, repo, provider, providerConfig string, budget admission.Resources, policy gateway.PoolPolicy, stockTLS *tls.Config) {
+func runStockLifecycle(t *testing.T, mode scenario, a localAPI, s *admission.SQLiteStore, ledger, controller, pool, repo, provider, providerConfig string, budget admission.Resources, policy gateway.PoolPolicy, stockTLS *tls.Config) {
 	t.Helper()
 	var active atomic.Pointer[http.Handler]
 	service, ordinary, creator := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -280,13 +289,14 @@ func runScheduledRetry(t *testing.T, a localAPI, s *admission.SQLiteStore, contr
 	}))
 	scope := gatewayrpc.StockScope{Controller: controller, PoolID: pool, ProviderName: provider, ClientFingerprint: fp(creator)}
 	proof := connectPositiveRetry(t, a, s, scope, repo, budget, policy, stockTLS)
-	// The companion lifecycle route cannot create. The sealed-decline path
-	// must go through the stock handler and its own independent credential.
+	// The retry-only scenario leaves ordinary mutations disabled. The
+	// deletion scenarios exercise the real ordinary facade on an offline
+	// ledger, with no qualified native retirement/release capability.
 	physical := testsupport.NewFakeIncus(t, "stock-diagnostic-unused")
 	t.Cleanup(physical.Client.Close)
 	facade, e := gateway.New(t.Context(), s, controller, map[string]gateway.PoolPolicy{pool: policy}, map[string]gateway.Backend{"host": physical.Client})
 	check(t, e)
-	base, e := gatewayrpc.NewHandler(facade, []string{fp(ordinary)}, false)
+	base, e := gatewayrpc.NewHandler(facade, []string{fp(ordinary)}, mode != scheduledRetry)
 	check(t, e)
 	stock, e := gatewayrpc.NewNativeStockHandler(base, proof.native, []gatewayrpc.StockScope{scope})
 	check(t, e)
@@ -296,6 +306,9 @@ func runScheduledRetry(t *testing.T, a localAPI, s *admission.SQLiteStore, contr
 	check(t, e)
 	check(t, os.WriteFile(providerConfig, raw, 0600))
 	proof.run(t, a, s, scope)
+	if mode == ordinaryDelete || mode == forcedDelete {
+		proof.assertDeletionHeld(t, mode, a, s, ledger, scope)
+	}
 	if physical.CreatePosts.Load() != 0 || physical.Deletes.Load() != 0 {
 		t.Fatal("unexpected direct Incus bypass")
 	}
@@ -304,6 +317,20 @@ func runScheduledRetry(t *testing.T, a localAPI, s *admission.SQLiteStore, contr
 func positiveRetryHandler(stock *gatewayrpc.StockHandler, base *gatewayrpc.Handler, p *positiveRetry) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/v1/delete":
+			raw, err := io.ReadAll(io.LimitReader(r.Body, 4097))
+			var req gatewayrpc.DeletionRequest
+			if err != nil || len(raw) > 4096 || json.Unmarshal(raw, &req) != nil {
+				http.Error(w, "invalid disposable Delete request", http.StatusBadRequest)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			result := httptest.NewRecorder()
+			base.ServeHTTP(result, r)
+			p.deletionMu.Lock()
+			p.deletions = append(p.deletions, deletionProbe{Request: req, Status: result.Code})
+			p.deletionMu.Unlock()
+			writeProbeResponse(w, result)
 		case "/v1/stock/create", "/v1/stock/retry-cleanup":
 			if r.URL.Path == "/v1/stock/create" {
 				p.creates.Add(1)
@@ -320,17 +347,21 @@ func positiveRetryHandler(stock *gatewayrpc.StockHandler, base *gatewayrpc.Handl
 			} else {
 				p.unacknowledged.Add(1)
 			}
-			for n, values := range result.Header() {
-				for _, v := range values {
-					w.Header().Add(n, v)
-				}
-			}
-			w.WriteHeader(result.Code)
-			_, _ = w.Write(result.Body.Bytes())
+			writeProbeResponse(w, result)
 		default:
 			base.ServeHTTP(w, r)
 		}
 	})
+}
+
+func writeProbeResponse(w http.ResponseWriter, result *httptest.ResponseRecorder) {
+	for n, values := range result.Header() {
+		for _, v := range values {
+			w.Header().Add(n, v)
+		}
+	}
+	w.WriteHeader(result.Code)
+	_, _ = w.Write(result.Body.Bytes())
 }
 
 func (p *positiveRetry) run(t *testing.T, a localAPI, s *admission.SQLiteStore, scope gatewayrpc.StockScope) {
@@ -397,4 +428,98 @@ func (p *positiveRetry) run(t *testing.T, a localAPI, s *admission.SQLiteStore, 
 		t.Fatal("retry did not retain exactly one canonical charge")
 	}
 	t.Log("sealed refusal survived exact stock Error; scheduled GARM retry consumed one real grant and caused exactly one simulated native CREATE/bootstrap/start")
+}
+
+type deletionProbe struct {
+	Request gatewayrpc.DeletionRequest
+	Status  int
+}
+
+// Snapshots include completed provider HTTP attempts only, never a synthetic ACK.
+func (p *positiveRetry) deleteAttempts() []deletionProbe {
+	p.deletionMu.Lock()
+	defer p.deletionMu.Unlock()
+	return append([]deletionProbe(nil), p.deletions...)
+}
+
+func (p *positiveRetry) assertDeletionHeld(t *testing.T, mode scenario, a localAPI, store *admission.SQLiteStore, ledger string, scope gatewayrpc.StockScope) {
+	t.Helper()
+	ctx := t.Context()
+	target := onlyRow(t, a, scope.PoolID)
+	if target.Status != "running" || target.ID == "" || target.Name == "" || target.AgentID != syntheticRunnerID || target.ProviderID != target.Name {
+		t.Fatal("no exact stock runner to exercise")
+	}
+	before, err := store.ReadBrokerGrantState(ctx)
+	check(t, err)
+	original, err := store.NativeRunnerBindings(ctx, "", 2)
+	check(t, err)
+	if len(original) != 1 || original[0].Instance.ID != target.ID || original[0].Runner.Name != target.Name ||
+		original[0].Instance.Pool != scope.PoolID || original[0].ResourceID != fixtureResource {
+		t.Fatal("initial native binding did not match the stock row")
+	}
+
+	// Keep the pool manager active but do not ask stock to create a replacement
+	// when a forced Delete removes the only row. Use only the public stock API.
+	a.call(t, "PUT", "pools/"+scope.PoolID, object{"min_idle_runners": 0}, nil)
+	path := "instances/" + target.Name
+	if mode == forcedDelete {
+		path += "?forceRemove=true"
+	}
+	offset := len(p.deleteAttempts())
+	acks := p.acknowledged.Load()
+	a.call(t, "DELETE", path, nil, nil)
+
+	var latest row
+	var attempts []deletionProbe
+	deadline := time.Now().Add(55 * time.Second)
+	for time.Now().Before(deadline) {
+		latest = onlyRow(t, a, scope.PoolID)
+		attempts = p.deleteAttempts()[offset:]
+		if mode == forcedDelete {
+			if latest == (row{}) && len(attempts) >= 1 {
+				break
+			}
+		} else if latest.Status == "pending_delete" && len(attempts) >= 2 {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	if mode == forcedDelete {
+		if latest != (row{}) || len(attempts) != 1 {
+			t.Fatalf("forced removal did not drop only the stock row after its refused Delete: stock state %q, provider calls %d", latest.Status, len(attempts))
+		}
+	} else if latest.Status != "pending_delete" || latest.ID != target.ID || latest.Name != target.Name ||
+		latest.AgentID != target.AgentID || latest.ProviderID != target.ProviderID || len(attempts) < 2 {
+		t.Fatalf("ordinary removal did not retry the same retained stock row: stock state %q, provider calls %d", latest.Status, len(attempts))
+	}
+	want := gatewayrpc.DeletionRequest{Controller: scope.Controller, Name: target.Name, PoolID: scope.PoolID}
+	for _, attempt := range attempts {
+		if attempt.Request != want || attempt.Status != http.StatusServiceUnavailable {
+			t.Fatalf("wrong exact Delete request or ordinary gateway refusal: status %d", attempt.Status)
+		}
+	}
+
+	// read-back through a new SQLite handle establishes that state wasn't only
+	// retained in memory. Do not mint a job, PID1, or owner retirement receipt.
+	reader, err := admission.OpenSQLite(ledger, admission.Config{})
+	check(t, err)
+	defer reader.Close()
+	after, err := reader.ReadBrokerGrantState(ctx)
+	check(t, err)
+	bindings, err := reader.NativeRunnerBindings(ctx, "", 2)
+	check(t, err)
+	if !reflect.DeepEqual(original, bindings) || !reflect.DeepEqual(before.Allocated, after.Allocated) ||
+		!reflect.DeepEqual(before.Reservations, after.Reservations) ||
+		len(after.Grants) != 1 || len(before.Grants) != 1 || after.Grants[0].ID != before.Grants[0].ID ||
+		after.Grants[0].State != "consumed" {
+		t.Fatal("stock Delete changed the original native binding or retained charge")
+	}
+	p.owner.mu.Lock()
+	creates, bootstraps, starts, unexpected := p.owner.createCalls, p.owner.bootstrapCalls, p.owner.startCalls, p.owner.unexpectedMutations
+	p.owner.mu.Unlock()
+	if creates != 1 || bootstraps != 1 || starts != 1 || unexpected != 0 || p.acknowledged.Load() != acks || p.creates.Load() != 2 {
+		t.Fatal("refused Delete caused native mutation, acknowledged cleanup, or issued a replacement CREATE")
+	}
+	t.Logf("stock Delete: force=%v provider refusals=%d; original native binding and charge retained; zero native mutations", mode == forcedDelete, len(attempts))
 }

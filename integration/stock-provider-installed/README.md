@@ -64,6 +64,27 @@ and retain one canonical charge and one exact original runner binding.
 No post-grant stock API write, mocked gateway ACK, live infrastructure, or
 production guard override is involved.
 
+## Refused removal of an already-bound stock runner
+
+Two independently initialized stock pools exercise deletion on the actual
+GARM v0.2.2 management API after the guarded native fixture has provisioned a
+bound runner:
+
+- Ordinary deletion: GARM moves the row to `pending_delete`. The real
+  provider's nonzero response returns the row to `pending_delete`, and GARM
+  retries the **same** original row/name/runner automatically.
+- Exceptional `forceRemove=true`: GARM still asks the provider to delete,
+  but intentionally drops its own row despite the provider's refusal.
+
+Both cases require the ordinary authenticated gateway to refuse every exact
+Delete and retain the full charge and original binding when read through an
+independent SQLite connection. The separate no-dispatch acknowledgement
+cannot accept a runner that was dispatched. No second CREATE, native
+mutating operation, synthetic positive retirement or slot reuse is allowed.
+The forge registration is synthetic; its removal and the loss of a stock
+row are not evidence of a completed GitHub job, guest shutdown, or Incus
+absence. A successful physical retirement remains a separate test.
+
 ## Completing the installed proof
 
 Use the [two-repository witness](../../deploy/runtime/trusted-job-recovery/stock-pair.md)

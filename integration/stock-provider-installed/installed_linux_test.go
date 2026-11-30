@@ -130,15 +130,22 @@ const (
 	sharedSlot scenario = iota
 	lostCreateACK
 	scheduledRetry
+	ordinaryDelete
+	forcedDelete
 )
 
 func TestStockPairAtOneSlot(t *testing.T)                  { stockPoolFixture(t, sharedSlot) }
 func TestStockPairLostSuccessAndStockRestart(t *testing.T) { stockPoolFixture(t, lostCreateACK) }
 func TestStockScheduledRetryAfterGrant(t *testing.T)       { stockPoolFixture(t, scheduledRetry) }
 
+func TestStockDeleteKeepsNativeCharge(t *testing.T) {
+	t.Run("ordinary retries the same row", func(t *testing.T) { stockPoolFixture(t, ordinaryDelete) })
+	t.Run("force drops only the GARM row", func(t *testing.T) { stockPoolFixture(t, forcedDelete) })
+}
+
 func stockPoolFixture(t *testing.T, mode scenario) {
 	t.Helper()
-	loseACK, retry := mode == lostCreateACK, mode == scheduledRetry
+	loseACK, native := mode == lostCreateACK, mode >= scheduledRetry
 	binary := os.Getenv("GARM_STOCK_022_BINARY")
 	if binary == "" {
 		t.Skip("opt-in: supply official stock v0.2.2 binary; see README")
@@ -160,16 +167,16 @@ func stockPoolFixture(t *testing.T, mode scenario) {
 	if out, e := build.CombinedOutput(); e != nil {
 		t.Fatalf("build provider: %v: %s", e, out)
 	}
-	var jitRoot, jitEnterprise, jitServed, otherForgePOST atomic.Int64
-	if retry {
+	var jitRoot, jitEnterprise, jitServed, otherForgePOST, forgeRemoved atomic.Int64
+	if native {
 		defer func() {
-			t.Logf("local forge: JIT root=%d, JIT GHES /api/v3=%d, JIT successful=%d, other POSTs=%d", jitRoot.Load(), jitEnterprise.Load(), jitServed.Load(), otherForgePOST.Load())
+			t.Logf("local forge: JIT root=%d, JIT GHES /api/v3=%d, JIT successful=%d, other POSTs=%d, registrations removed=%d", jitRoot.Load(), jitEnterprise.Load(), jitServed.Load(), otherForgePOST.Load(), forgeRemoved.Load())
 		}()
 	}
 	forge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var v any
 		switch {
-		case retry && r.Method == http.MethodPost && (r.URL.Path == "/repos/local/alpha/actions/runners/generate-jitconfig" || r.URL.Path == "/api/v3/repos/local/alpha/actions/runners/generate-jitconfig"):
+		case native && r.Method == http.MethodPost && (r.URL.Path == "/repos/local/alpha/actions/runners/generate-jitconfig" || r.URL.Path == "/api/v3/repos/local/alpha/actions/runners/generate-jitconfig"):
 			if strings.HasPrefix(r.URL.Path, "/api/v3/") {
 				jitEnterprise.Add(1)
 			} else {
@@ -185,6 +192,11 @@ func stockPoolFixture(t *testing.T, mode scenario) {
 			if json.NewEncoder(w).Encode(v) == nil {
 				jitServed.Add(1)
 			}
+			return
+		case native && mode != scheduledRetry && r.Method == http.MethodDelete &&
+			(r.URL.Path == "/api/v3/repos/local/alpha/actions/runners/123" || r.URL.Path == "/repos/local/alpha/actions/runners/123"):
+			forgeRemoved.Add(1)
+			w.WriteHeader(http.StatusNoContent)
 			return
 		case r.Method != "GET":
 			if r.Method == http.MethodPost {
@@ -231,7 +243,7 @@ busy_timeout_seconds=5
 `, secret(t), addr.Port, secret(t)[:32], filepath.Join(wd, "garm.db"))
 	stockOrigin := "http://" + addr.String()
 	var stockTLS *tls.Config
-	if retry {
+	if native {
 		// Export the TLS fixture identity to the actual stock process. The
 		// API client trusts only that certificate and validates loopback IP.
 		certFixture := httptest.NewTLSServer(http.NotFoundHandler())
@@ -249,7 +261,7 @@ busy_timeout_seconds=5
 		cfg += fmt.Sprintf("[apiserver.tls]\ncertificate=%q\nkey=%q\n", leaf, private)
 	}
 	providers := []string{"alpha", "beta"}
-	if retry {
+	if native {
 		providers = providers[:1]
 	}
 	providerConfigs := []string{}
@@ -266,7 +278,7 @@ provider_executable=%q
 config_file=%q
 interface_version="v0.1.1"
 exec_timeout_seconds=12
-`, name, !retry, p, config)
+`, name, !native, p, config)
 	}
 	conf := filepath.Join(wd, "garm.toml")
 	check(t, os.WriteFile(conf, []byte(cfg), 0600))
@@ -308,7 +320,7 @@ exec_timeout_seconds=12
 	a.call(t, "POST", "auth/login", object{"username": "probe", "password": pass}, &auth)
 	a.token = auth.Token
 	callbackOrigin := "https://stock.invalid"
-	if retry {
+	if native {
 		callbackOrigin = stockOrigin
 	}
 	a.call(t, "PUT", "controller", object{"metadata_url": callbackOrigin + "/api/v1/metadata", "callback_url": callbackOrigin + "/api/v1/callbacks", "agent_url": callbackOrigin + "/agent", "webhook_url": callbackOrigin + "/webhooks", "enable_agent_tools_sync": false}, nil)
@@ -324,7 +336,7 @@ exec_timeout_seconds=12
 	var pools, repositories []string
 	budget := admission.Resources{CPU: 1000, RAM: 1024, Runners: 1}
 	policy := gateway.PoolPolicy{Host: "host", CPU: 1000, RAM: 1024, Flavor: "small", Image: "linux", Fingerprint: strings.Repeat("a", 64), Profiles: []string{"base"}, Type: "container", Arch: "amd64"}
-	if retry {
+	if native {
 		budget.Disk = 4096
 		policy.SizeProfile = "small"
 	}
@@ -340,12 +352,16 @@ exec_timeout_seconds=12
 		policies[pool.ID] = policy
 	}
 	ctx := t.Context()
-	store, e := admission.OpenSQLite(filepath.Join(wd, "ledger.db"), admission.Config{Global: budget, Hosts: map[string]admission.Host{"host": {Budget: budget, Mode: "enabled", ObservedAt: time.Now()}}, Pools: confPools, MaxObservationAge: 5 * time.Minute})
+	ledger := filepath.Join(wd, "ledger.db")
+	store, e := admission.OpenSQLite(ledger, admission.Config{Global: budget, Hosts: map[string]admission.Host{"host": {Budget: budget, Mode: "enabled", ObservedAt: time.Now()}}, Pools: confPools, MaxObservationAge: 5 * time.Minute})
 	check(t, e)
 	t.Cleanup(func() { _ = store.Close() })
-	if retry {
+	if native {
 		check(t, store.ProfileUpsert(ctx, "small", budget.CPU, budget.RAM, budget.Disk))
-		runScheduledRetry(t, a, store, ctl.ID, pools[0], repositories[0], providers[0], providerConfigs[0], budget, policy, stockTLS)
+		runStockLifecycle(t, mode, a, store, ledger, ctl.ID, pools[0], repositories[0], providers[0], providerConfigs[0], budget, policy, stockTLS)
+		if mode != scheduledRetry && forgeRemoved.Load() != 1 {
+			t.Fatal("GARM did not remove exactly one synthetic forge registration")
+		}
 		return
 	}
 	physical := testsupport.NewFakeIncus(t, "stock-pair")
