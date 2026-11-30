@@ -1,0 +1,29 @@
+name: experimental-incus-702-native-owner
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/experimental-incus-702-native-owner.yml
+      - deploy/runtime/hosted-incus/exact-noble-native-owner.sh
+      - deploy/runtime/hosted-incus/install-noble-incus-702.sh
+      - deploy/runtime/hosted-incus/probe-native-owner-702.py
+permissions:
+  contents: read
+concurrency:
+  group: experimental-incus-702-native-owner-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  stopped-quota-wire-probe:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Probe stopped instance and quota readback on a private native socket
+        run: bash deploy/runtime/hosted-incus/exact-noble-native-owner.sh
+      - name: Mark the evidence boundary
+        if: always()
+        run: |
+          echo 'Diagnostic only. Even a passing readback does not qualify protected fresh birth, cgroups, egress, lifecycle or reclamation. No owner allowlist change.' >> "$GITHUB_STEP_SUMMARY"
