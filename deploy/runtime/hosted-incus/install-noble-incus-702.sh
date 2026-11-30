@@ -16,6 +16,11 @@ done
 [[ "$(systemctl show --value --property=LoadState incus.socket)" == not-found ]] ||
   die 'preexisting Incus socket unit'
 sudo -n true
+case "${1:-}" in
+  '') [[ $# == 0 ]] || die 'unexpected installer arguments'; native_owner=false ;;
+  --native-owner) [[ $# == 1 ]] || die 'unexpected installer arguments'; native_owner=true ;;
+  *) die 'unexpected installer mode' ;;
+esac
 version='1:7.0.2-ubuntu24.04-202611021332'
 publisher='4EFC590696CB15B87C73A3AD82CC8797C838DCFD'
 work="$(mktemp -d /tmp/gcc-noble-incus.XXXXXXXX)"
@@ -39,16 +44,44 @@ export GNUPGHOME="$work/gnupg"
 # Standard hosted Ubuntu's signed archive is the only dependency source.
 ubuntu_keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
 [[ -s "$ubuntu_keyring" ]] || die 'Ubuntu archive keyring absent'
+ubuntu_archive='https://archive.ubuntu.com/ubuntu/'
+ubuntu_security='https://security.ubuntu.com/ubuntu/'
+if [[ $native_owner == true ]]; then
+  # Current actions/runner-images configure-apt-sources.sh publishes this
+  # mirror list for Noble. Detect only its exact cloud-mirror entries, not
+  # arbitrary URLs or apt source lines. All suites remain authenticated
+  # with Ubuntu's existing archive keyring even on HTTP cloud mirrors.
+  image_mirrors=/etc/apt/apt-mirrors.txt
+  preferred=''
+  if [[ -f $image_mirrors && ! -L $image_mirrors && $(stat -c %u "$image_mirrors") == 0 ]]; then
+    for allowed in 'http://azure.archive.ubuntu.com/ubuntu/' 'http://us-east-2.ec2.archive.ubuntu.com/ubuntu/'; do
+      if awk -v uri="$allowed" '$1 == uri && $2 == "priority:1" && NF == 2 { found = 1 } END { exit !found }' "$image_mirrors"; then
+        preferred=$allowed
+        break
+      fi
+    done
+  fi
+  if [[ -n $preferred ]]; then
+    printf '%s\tpriority:1\n%s\tpriority:2\n' "$preferred" "$ubuntu_archive" >"$work/archive-mirrors"
+    printf '%s\tpriority:1\n%s\tpriority:2\n' "$preferred" "$ubuntu_security" >"$work/security-mirrors"
+    chmod 644 "$work/archive-mirrors" "$work/security-mirrors"
+    ubuntu_archive="mirror+file:$work/archive-mirrors"
+    ubuntu_security="mirror+file:$work/security-mirrors"
+    printf 'Native-owner Ubuntu archive preference: %s (official HTTPS fallback)\n' "$preferred"
+  else
+    printf 'No recognized runner-image cloud mirror; using official Ubuntu HTTPS sources\n'
+  fi
+fi
 cat >"$work/sources/ubuntu.sources" <<EOF
 Types: deb
-URIs: https://archive.ubuntu.com/ubuntu/
+URIs: $ubuntu_archive
 Suites: noble noble-updates
 Components: main universe
 Architectures: amd64
 Signed-By: $ubuntu_keyring
 
 Types: deb
-URIs: https://security.ubuntu.com/ubuntu/
+URIs: $ubuntu_security
 Suites: noble-security
 Components: main universe
 Architectures: amd64
@@ -100,6 +133,10 @@ opts=(
   -o "Acquire::AllowDowngradeToInsecureRepositories=false"
   -o "APT::Get::AllowUnauthenticated=false"
 )
+if [[ $native_owner == true ]]; then
+  printf 'Phase: refresh signed Ubuntu/Zabbly indexes (bounded to 240s)\n'
+  opts+=(-o "Acquire::http::Timeout=15" -o "Acquire::https::Timeout=20" -o "Acquire::Retries=0" -o "Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false" -o "Acquire::IndexTargets::deb::CNF::DefaultEnabled=false")
+fi
 timeout 240s sudo -n env DEBIAN_FRONTEND=noninteractive LC_ALL=C apt-get "${opts[@]}" \
   -o APT::Update::Error-Mode=any update -q
 pkgargs=(--no-remove --no-install-recommends install "incus-base=$version" "incus-client=$version")
@@ -133,4 +170,18 @@ timeout 35s sudo -n systemctl start incus.socket
 timeout 90s sudo -n incus admin waitready
 [[ "$(sudo -n incus query /1.0 | jq -er .environment.server_version)" == 7.0.2 ]] ||
   die 'unexpected Incus server API version'
+if [[ $native_owner == true ]]; then
+  printf 'Phase: running-kernel ZFS module available; verify Ubuntu ZFS userspace independently\n'
+  if ! command -v zfs >/dev/null || ! command -v zpool >/dev/null; then
+    # Reuse the exact same scoped signed Ubuntu indexes. Do not invoke system
+    # APT again and do not install a different kernel as a side effect.
+    zfs_version=$(timeout 20 sudo -n apt-cache "${opts[@]}" policy zfsutils-linux | awk '$1 == "Candidate:" {print $2}')
+    [[ $zfs_version =~ ^[0-9][a-zA-Z0-9.+:~-]+$ ]] || die 'no signed Ubuntu zfsutils-linux candidate'
+    printf 'Installing signed Ubuntu ZFS userspace candidate %s\n' "$zfs_version"
+    timeout 140s sudo -n env DEBIAN_FRONTEND=noninteractive LC_ALL=C apt-get "${opts[@]}" \
+      --no-remove --no-install-recommends --yes install "zfsutils-linux=$zfs_version" || die 'ZFS userspace installation failed'
+  fi
+  command -v zfs >/dev/null && command -v zpool >/dev/null || die 'ZFS userspace tools unavailable'
+  timeout 10 sudo -n zfs version || die 'ZFS userspace cannot report active version'
+fi
 printf 'Verified native Incus daemon/client: %s\n' "$version"

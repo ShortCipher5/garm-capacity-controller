@@ -164,6 +164,17 @@ func parseIdentity(raw []byte, domain string, now time.Time) (Identity, error) {
 	return parseIdentityDriver(raw, domain, now, "7.0.1")
 }
 func parseIdentityDriver(raw []byte, domain string, now time.Time, expectedDriver string) (Identity, error) {
+	identity, err := decodeIdentityDriver(raw, domain, now, expectedDriver)
+	if err != nil || identity.version != NativeVersion {
+		return Identity{}, ErrNative
+	}
+	return identity, nil
+}
+
+// decodeIdentityDriver validates the wire fields independently. Only
+// parseIdentityDriver applies the production gate; an unsupported version
+// decoded by the test fixture cannot pass Identity.Valid.
+func decodeIdentityDriver(raw []byte, domain string, now time.Time, expectedDriver string) (Identity, error) {
 	if expectedDriver != "7.0.1" && expectedDriver != "7.0.0" {
 		return Identity{}, ErrNative
 	}
@@ -224,7 +235,7 @@ func parseIdentityDriver(raw []byte, domain string, now time.Time, expectedDrive
 		return Identity{}, ErrNative
 	}
 	version, err := field[string](env, "server_version")
-	if err != nil || version != NativeVersion {
+	if err != nil || !label(version) {
 		return Identity{}, ErrNative
 	}
 	// Container-only runtime: never accept an unpinned or additional driver.

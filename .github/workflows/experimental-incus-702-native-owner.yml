@@ -1,0 +1,38 @@
+name: experimental-incus-702-native-owner
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/experimental-incus-702-native-owner.yml
+      - deploy/runtime/hosted-incus/exact-noble-native-owner.sh
+      - deploy/runtime/hosted-incus/install-noble-incus-702.sh
+      - deploy/runtime/hosted-incus/probe-native-owner-702.py
+      - internal/nativeapi/**
+      - go.mod
+      - go.sum
+permissions:
+  contents: read
+concurrency:
+  group: experimental-incus-702-native-owner-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  stopped-quota-wire-probe:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build the production reader test harness
+        run: CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/gcc-owner-native.test" ./internal/nativeapi
+      - name: Probe stopped instance and quota readback on a private native socket
+        run: bash deploy/runtime/hosted-incus/exact-noble-native-owner.sh "$RUNNER_TEMP/gcc-owner-native.test"
+      - name: Mark the evidence boundary
+        if: always()
+        run: |
+          echo 'Diagnostic only. Even a passing readback does not qualify protected fresh birth, cgroups, egress, lifecycle or reclamation. No owner allowlist change.' >> "$GITHUB_STEP_SUMMARY"
