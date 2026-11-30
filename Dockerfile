@@ -50,6 +50,13 @@ COPY --from=native-owner-build /native-out/ /
 FROM scratch AS native-bundle-tool
 COPY --from=go-build /out/capacity-native-bundle /capacity-native-bundle
 
+# Non-enabling evidence verifier. Export separately; neither controller nor
+# owner receives the other role's key or a new entrypoint.
+FROM go-build AS guarded-custody-build
+RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /custody-preflight ./cmd/capacity-guarded-custody
+FROM scratch AS guarded-custody-tool
+COPY --from=guarded-custody-build /custody-preflight /capacity-guarded-custody
+
 # Export only this binary to a reviewed Garm image. This is not a runnable image.
 FROM scratch AS provider-artifact
 COPY --from=go-build /out/capacity-provider /capacity-provider
