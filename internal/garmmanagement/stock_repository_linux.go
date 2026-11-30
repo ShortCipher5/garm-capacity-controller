@@ -384,9 +384,15 @@ func (m *Manager) StageStockRepositoryPool(ctx context.Context, id int64, rev st
 		if e = w.check(ctx, enrolled.Plan); e != nil {
 			return StockRepositoryPoolProof{}, e
 		}
-		_, e = child.CreateDisabledPool(ctx, stageKey, enrolled.RepositoryID, before.Fingerprint, w.pool.Spec, stockPoolStageReason)
+		recovered, e := child.recoverStockOnboardingPool(ctx, scoped, w, enrolled, before.Fingerprint)
 		if e != nil {
 			return StockRepositoryPoolProof{}, e
+		}
+		if !recovered {
+			_, e = child.createDisabledPool(ctx, stageKey, enrolled.RepositoryID, before.Fingerprint, w.pool.Spec, stockPoolStageReason, true)
+			if e != nil {
+				return StockRepositoryPoolProof{}, e
+			}
 		}
 	}
 	facts, e := child.ConfirmedDisabledPool(ctx, stageKey)

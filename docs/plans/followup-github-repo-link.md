@@ -82,6 +82,23 @@ A positive, shape-validated stock HTTP response identifies its own exact GARM re
 
 After a confirmed registration, an optional operator-only recipe can stage one **disabled** stock pool with zero idle, no shell and no enable action. The scoped operation reuses the existing disabled pool journal. Its target comes only from the exact durable repository receipt, and does not widen general GARM settings access. The controller checks the reviewed GitHub identity again after stock repository preflight and after exact disabled-pool readback, including observe-only staging. If identity verification fails after creation, the existing disabled-pool receipt is retained; the controller does not report a usable stage or repeat creation. A separate action records the proposed group membership in the management journal after verifying the selected group against the reviewed broker policy revision. The **live broker policy is never edited by this action**, so an unqualified pool cannot affect existing admission or be assigned capacity. Promotion must independently verify the current group, exact route/profile and observations before a separately reviewed live policy change. This action does not install an admission route or enable runners. Existing GARM repositories/pools (brownfield adoption) remain separate: #128/#134 records prove stock pool ownership by GARM UUID, not that an observed mutable slug still identifies exactly the reviewed GitHub repository. This flow refuses duplicates rather than adopting one by slug. Use the existing operator-owned route and policy workflow for an already-qualified pool.
 
+### Reconcile an acknowledged disabled-pool creation
+
+If **Stage disabled pool** failed after a complete, valid stock creation response,
+the controller will have recorded a validated acknowledgement before trying its
+readback. Select **Stage disabled pool** again once GARM is reachable. For that
+previously attempted stage, the controller reads the exact recorded pool under
+the original repository and checks the disabled state, exact reviewed spec and
+current GitHub identity. It sends no second creation request, and only this
+verified observation can settle the write hold. Recovery still does not stage
+group membership or activate a runner.
+
+A missing or malformed creation response, an old journal without the validation
+marker, or a pending attempt with no recorded terminal outcome stays blocked.
+A matching name, pool list or later row cannot replace that evidence. Preserve
+the journal; do not clear the hold, replace the recorded UUID, or replay the
+creation request.
+
 ### Select an approved existing disabled pool
 
 After a repository has **already been registered by this controller and positively acknowledged in its local journal**, an operator can configure `disabled_pool.existing_disabled_pool` in the same private recipe without changing its original group or template:

@@ -33,10 +33,12 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 	const hook = "fixture-only-webhook-do-not-log"
 	const controller = "55555555-2222-4333-8444-555555555555"
 	const group = "11111111-2222-4333-8444-555555555555"
-	for _, mode := range []string{"ok", "known duplicate", "lost ACK", "malformed ACK", "readback failed", "confirmed row missing", "confirmed row unavailable", "confirmed UUID mismatch", "credential mismatch", "rename", "predispatch", "adopt", "adopt missing receipt", "adopt enabled", "adopt wrong owner", "adopt changed label", "identity changed during repository readback", "identity changed during pool readback"} {
+	for _, mode := range []string{"ok", "known duplicate", "lost ACK", "malformed ACK", "readback failed", "confirmed row missing", "confirmed row unavailable", "confirmed UUID mismatch", "credential mismatch", "rename", "predispatch", "adopt", "adopt missing receipt", "adopt enabled", "adopt wrong owner", "adopt changed label", "identity changed during repository readback", "identity changed during pool readback", "validated pool ACK", "lost pool ACK", "malformed pool ACK", "legacy pool ACK", "pending pool ACK"} {
 		t.Run(mode, func(t *testing.T) {
 			var mu sync.Mutex
-			repoPosts, poolPosts, repoReads := 0, 0, 0
+			repoPosts, poolPosts, repoReads, poolReads := 0, 0, 0, 0
+			poolGetStatus := 0
+			badPoolReadback := false
 			statusAfterConfirm := 0
 			changeOnRepoRead, changeOnPoolRead := false, false
 			fr := &stockReviewFixture{}
@@ -118,7 +120,28 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 						t.Error("stock pool was not created with safe disabled zero-idle settings")
 					}
 					output = pool
+					switch mode {
+					case "lost pool ACK":
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					case "malformed pool ACK":
+						output = map[string]any{"id": poolID}
+					}
 				case "GET /api/v1/repositories/" + repoID + "/pools/" + poolID:
+					poolReads++
+					if poolGetStatus != 0 {
+						w.WriteHeader(poolGetStatus)
+						return
+					}
+					if badPoolReadback {
+						changed := make(map[string]any)
+						for k, v := range pool {
+							changed[k] = v
+						}
+						changed["enabled"] = true
+						output = changed
+						break
+					}
 					if changeOnPoolRead {
 						fr.renamed.Store(true)
 					}
@@ -333,6 +356,100 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 				if e != nil || again != staged {
 					t.Fatal(again, e)
 				}
+			case "validated pool ACK", "lost pool ACK", "malformed pool ACK", "legacy pool ACK", "pending pool ACK":
+				if e != nil || !fresh.Confirmed {
+					t.Fatal(fresh, e)
+				}
+				mu.Lock()
+				poolGetStatus = http.StatusServiceUnavailable
+				mu.Unlock()
+				proof, err := m.StageStockRepositoryPool(ctx, 42, review.Revision, false)
+				if !errors.Is(err, ErrOutcomeUnknown) || proof != (StockRepositoryPoolProof{}) {
+					t.Fatal("first failed stage must stay held", proof, err)
+				}
+				stageKey := stagedRepositoryPoolKey(fresh)
+				markers := 0
+				if err = j.db.QueryRow("SELECT count(*) FROM audit WHERE request_id=? AND kind='stock_repository_disabled_pool_ack_validated'", stageKey).Scan(&markers); err != nil {
+					t.Fatal(err)
+				}
+				if want := (mode != "lost pool ACK" && mode != "malformed pool ACK"); (markers == 1) != want || markers > 1 {
+					t.Fatalf("wrong validated ACK evidence: markers=%d, want=%v", markers, want)
+				}
+				if mode == "legacy pool ACK" {
+					if _, err = j.db.Exec("DELETE FROM audit WHERE request_id=? AND kind='stock_repository_disabled_pool_ack_validated'", stageKey); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if mode == "pending pool ACK" {
+					if _, err = j.db.Exec("UPDATE intents SET state='pending' WHERE request_id=?", stageKey); err != nil {
+						t.Fatal(err)
+					}
+				}
+				j2, err := OpenJournal(path, j.Lineage())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer j2.Close()
+				restarted, err := New(wr, j2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mu.Lock()
+				gets := poolReads
+				poolGetStatus = 0
+				mu.Unlock()
+				if _, err = restarted.StageStockRepositoryPool(ctx, 42, review.Revision, true); err == nil {
+					t.Fatal("observe-only attach must not settle unknown pool intent")
+				}
+				if mode == "validated pool ACK" {
+					mu.Lock()
+					badPoolReadback = true
+					mu.Unlock()
+					if next, err := restarted.StageStockRepositoryPool(ctx, 42, review.Revision, false); !errors.Is(err, ErrStagedPoolObservation) || next != (StockRepositoryPoolProof{}) {
+						t.Fatal("enabled exact pool is not sufficient evidence", next, err)
+					}
+					if hold, e := restarted.Status(ctx); e != nil || !hold.WriteBlocked {
+						t.Fatal("mismatched pool cleared hold", hold, e)
+					}
+					mu.Lock()
+					badPoolReadback = false
+					changeOnPoolRead = true
+					mu.Unlock()
+					if next, err := restarted.StageStockRepositoryPool(ctx, 42, review.Revision, false); !errors.Is(err, garmapi.ErrManagementConflict) || next != (StockRepositoryPoolProof{}) {
+						t.Fatal("GitHub identity changed across recovery readback", next, err)
+					}
+					if hold, e := restarted.Status(ctx); e != nil || !hold.WriteBlocked {
+						t.Fatal("changed identity cleared hold", hold, e)
+					}
+					mu.Lock()
+					changeOnPoolRead = false
+					mu.Unlock()
+					fr.renamed.Store(false)
+					proof, err = restarted.StageStockRepositoryPool(ctx, 42, review.Revision, false)
+					if err != nil || proof != (StockRepositoryPoolProof{RepositoryID: repoID, PoolID: poolID, GroupID: group, StageRequestID: stageKey}) {
+						t.Fatal("did not recover exact durable ACK", proof, err)
+					}
+					if hold, e := restarted.Status(ctx); e != nil || hold.WriteBlocked {
+						t.Fatal("verified recovery did not settle hold", hold, e)
+					}
+					recovered := 0
+					if err = j2.db.QueryRow("SELECT count(*) FROM audit WHERE request_id=? AND kind='stock_repository_disabled_pool_ack_recovered'", stageKey).Scan(&recovered); err != nil || recovered != 1 {
+						t.Fatal("missing recovery audit", recovered, err)
+					}
+				} else {
+					if next, err := restarted.StageStockRepositoryPool(ctx, 42, review.Revision, false); !errors.Is(err, ErrBlocked) || next != (StockRepositoryPoolProof{}) {
+						t.Fatal("ambiguous ACK did not stay held", next, err)
+					}
+					if hold, e := restarted.Status(ctx); e != nil || !hold.WriteBlocked {
+						t.Fatal("ambiguous ACK cleared write hold", hold, e)
+					}
+					mu.Lock()
+					now := poolReads
+					mu.Unlock()
+					if now != gets {
+						t.Fatal("queried a UUID without validated terminal ACK evidence", now, gets)
+					}
+				}
 			case "identity changed during repository readback", "identity changed during pool readback":
 				if e != nil || !fresh.Confirmed {
 					t.Fatal(fresh, e)
@@ -518,7 +635,7 @@ func TestStockRepositoryEnrollmentAndPoolOnDisposableTLS(t *testing.T) {
 			if mode == "known duplicate" || mode == "credential mismatch" || mode == "rename" {
 				wantRepo = 0
 			}
-			if mode == "ok" || mode == "identity changed during repository readback" || mode == "identity changed during pool readback" {
+			if mode == "ok" || mode == "identity changed during repository readback" || mode == "identity changed during pool readback" || mode == "validated pool ACK" || mode == "lost pool ACK" || mode == "malformed pool ACK" || mode == "legacy pool ACK" || mode == "pending pool ACK" {
 				wantPool = 1
 			}
 			if repoPosts != wantRepo || poolPosts != wantPool {
