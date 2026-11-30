@@ -397,7 +397,13 @@ type InstanceSpec struct {
 type Created struct {
 	OperationID string
 	ResourceID  string
+	acceptance  CreateAcceptance
 }
+
+// OriginalAcceptance returns a sealed receipt when this exact Create observed
+// a qualified async response. A missing receipt must remain unknown; callers
+// must not retry Create to obtain one.
+func (c Created) OriginalAcceptance() CreateAcceptance { return c.acceptance }
 
 // Create sends exactly one POST, never automatically retries or compensates by
 // deletion. A returned error after dispatch is unknown, not proof of absence.
@@ -418,6 +424,10 @@ func ValidateSpec(spec InstanceSpec) error {
 func (c *Client) Create(ctx context.Context, spec InstanceSpec) (Created, error) {
 	if err := ValidateSpec(spec); err != nil {
 		return Created{}, err
+	}
+	var originalPin *PhysicalServerIdentity
+	if c.pin != nil {
+		originalPin = c.pin.observed.Load()
 	}
 	if err := c.trusted(ctx, true); err != nil {
 		return Created{}, err
@@ -464,6 +474,7 @@ func (c *Client) Create(ctx context.Context, spec InstanceSpec) (Created, error)
 			return result, ErrResponse
 		}
 	}
+	result.acceptance = c.createAcceptance(spec, response, metadata, id, originalPin)
 	return result, nil
 }
 
