@@ -117,7 +117,11 @@ func NewOwnerServer(api *nativeapi.Client, serverCredentials, claimCredentials *
 // are first-use only and retain the store runtime-capability refusal. Authenticated
 // owner scope is checked against the immutable enrolled leaf in the transaction.
 func NewClaimServer(store *admission.SQLiteStore, credentials *tls.Config) (*http.Server, error) {
-	if store == nil {
+	return newClaimServer(store, credentials, nil)
+}
+
+func newClaimServer(store *admission.SQLiteStore, credentials *tls.Config, lane *guardedCreateClaimLane) (*http.Server, error) {
+	if store == nil || (lane != nil && lane.store != store) {
 		return nil, ErrControl
 	}
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -125,6 +129,14 @@ func NewClaimServer(store *admission.SQLiteStore, credentials *tls.Config) (*htt
 		auth, err := admission.AuthenticateNativeOwner(r.TLS)
 		if err != nil {
 			http.Error(w, "native owner authentication required", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == guardedCreateDispatchPath {
+			if lane == nil {
+				http.NotFound(w, r)
+				return
+			}
+			lane.serve(w, r, auth)
 			return
 		}
 		if serveRetirement(w, r, store, auth) {

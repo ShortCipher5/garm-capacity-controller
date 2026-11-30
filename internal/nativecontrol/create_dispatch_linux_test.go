@@ -20,7 +20,7 @@ import (
 )
 
 func TestGuardedCreateJournalRejectsUnknownAndDuplicateAcrossReopen(t *testing.T) {
-	for _, mode := range []string{"lost-native-ack", "lost-before-dispatch", "closed-journal", "stopped", "wrong-digest"} {
+	for _, mode := range []string{"lost-native-ack", "lost-before-dispatch", "closed-journal", "stopped", "wrong-digest", "central-ack-lost"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			h := func(ch string) string { return strings.Repeat(ch, 64) }
@@ -56,6 +56,12 @@ func TestGuardedCreateJournalRejectsUnknownAndDuplicateAcrossReopen(t *testing.T
 				}
 				return nativeapi.Operation{}, errors.New("initial response lost")
 			}
+			commit := func(context.Context) error {
+				if mode == "central-ack-lost" {
+					return errors.New("central reply lost")
+				}
+				return nil
+			}
 			body := claim.RequestDigest
 			switch mode {
 			case "lost-before-dispatch":
@@ -82,7 +88,7 @@ func TestGuardedCreateJournalRejectsUnknownAndDuplicateAcrossReopen(t *testing.T
 			case "wrong-digest":
 				body = h("8")
 			}
-			if _, err := guard.run(ctx, step, body, create); !errors.Is(err, ErrControl) {
+			if _, err := guard.run(ctx, step, body, commit, create); !errors.Is(err, ErrControl) {
 				t.Fatal("unknown or invalid outcome reported success")
 			}
 			want := int32(0)
@@ -109,7 +115,7 @@ func TestGuardedCreateJournalRejectsUnknownAndDuplicateAcrossReopen(t *testing.T
 					duplicate := *step
 					duplicate.claim.ID, duplicate.claim.RequestDigest = pair[0], pair[1]
 					duplicate.accepted.StepClaimID = pair[0]
-					if _, err := guard.run(ctx, &duplicate, pair[1], create); !errors.Is(err, ErrControl) {
+					if _, err := guard.run(ctx, &duplicate, pair[1], commit, create); !errors.Is(err, ErrControl) {
 						t.Fatal("reopened guard accepted duplicate, conflict, or other claim behind unknown")
 					}
 				}
