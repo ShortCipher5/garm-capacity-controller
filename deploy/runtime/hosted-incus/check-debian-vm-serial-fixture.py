@@ -165,7 +165,7 @@ with tempfile.TemporaryDirectory(prefix="gcc-offline-apt-reverse-") as folder:
         "Maintainer: Fixture <test@example.invalid>\nDescription: test\n\n"
     )
 
-    def archive(name, version, requires=None):
+    def archive(name, version, requires=None, conflicts=None):
         package = work / (name + "-tree")
         meta = package / "DEBIAN"
         meta.mkdir(parents=True)
@@ -173,6 +173,7 @@ with tempfile.TemporaryDirectory(prefix="gcc-offline-apt-reverse-") as folder:
             f"Package: {name}\nVersion: {version}\nArchitecture: amd64\n"
             "Maintainer: Fixture <test@example.invalid>\nDescription: test\n"
             + (f"Depends: {requires}\n" if requires else "")
+            + (f"Conflicts: {conflicts}\n" if conflicts else "")
         )
         output = work / f"{name}.deb"
         subprocess.run(("/usr/bin/dpkg-deb", "--build", "--root-owner-group", str(package), str(output)),
@@ -203,6 +204,9 @@ with tempfile.TemporaryDirectory(prefix="gcc-offline-apt-reverse-") as folder:
     assert qualified.returncode == 0, qualified.stderr
     assert "Inst gcc-installed-consumer [1] (2" in qualified.stdout
     assert "Remv " not in qualified.stdout
+    fixture_package = archive("gcc-fixture-conflicts", "1", conflicts="gcc-old-shared")
+    assert solve(status, [consumer, *legacy, fixture_package]).returncode != 0
+    assert solve(status, [consumer, *legacy]).returncode == 0
 print("PASS: exact baseline export rejects corruption and offline APT rejects omitted installed reverse dependencies")
 
 # Use real APT and dpkg against a non-root temporary package database only.
@@ -333,3 +337,17 @@ ensure_zfs_loaded "$1" stub_loader
     assert 'test "$(cat /sys/module/zfs/version)" = "$installed_version"' in guest
     assert '"/sys/dev/char/$device_id"' in guest
 print("PASS: preloaded and explicit ZFS branches are equivalent and loader failure stays fatal")
+
+# Ensure the separate extract-only package cannot join the APT arguments or
+# enable the guest-facing or default management socket on the test instance.
+subprocess.run(("/bin/sh", "-n", str(home / "probe-debian-vm-stopped-quota.sh")), check=True)
+resolver = (home / "resolve-debian-vm-bundle.sh").read_text()
+assert '(cd fixture && timeout 40 apt-get download' in resolver
+assert 'install "$work"/archive/*.deb' in resolver
+assert '  offline_apt --simulate --no-download install "$@"' in guest
+assert '  offline_apt install "$@"' in guest
+assert '  for package in packages/*.deb; do' in guest
+assert '    set -- fixtures/busybox-static_*.deb' in guest
+probe = (home / "probe-debian-vm-stopped-quota.sh").read_text()
+assert "security.guestapi=false" in probe and 'test ! -e /run/incus/unix.socket.user' in probe
+print("PASS: conflicting fixture is excluded from APT and no guest-facing API socket is configured")

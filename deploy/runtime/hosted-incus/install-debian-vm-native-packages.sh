@@ -97,9 +97,28 @@ install-offline)
   grep -Exq '[a-f0-9]{64}' provenance/baseline.sha256
   test "$(cat provenance/baseline.sha256)" = "$(sha256sum </var/lib/dpkg/status | cut -d ' ' -f 1)"
   test ! -e /dev/vdb
-  awk 'NF!=2 || length($1)!=64 || $1 !~ /^[a-f0-9]+$/ || $2 !~ /^packages\/[A-Za-z0-9_.%+~:-]+\.deb$/ {exit 1} END{if(NR<6)exit 1}' SHA256SUMS
+  awk 'NF!=2 || length($1)!=64 || $1 !~ /^[a-f0-9]+$/ ||
+       $2 !~ /^(packages|fixtures)\/[A-Za-z0-9_.%+~:-]+\.deb$/ || seen[$2]++ {exit 1}
+       END{if(NR<6)exit 1}' SHA256SUMS
   sha256sum --strict --quiet -c SHA256SUMS
-  test "$(wc -l <SHA256SUMS)" = "$(find packages -maxdepth 1 -type f -name '*.deb' | wc -l)"
+  test "$(awk '$2 ~ /^packages\// {n++} END{print n+0}' SHA256SUMS)" = "$(find packages -maxdepth 1 -type f -name '*.deb' | wc -l)"
+  fixture_count=$(awk '$2 ~ /^fixtures\// {n++} END{print n+0}' SHA256SUMS)
+  if test -x /usr/local/sbin/gcc-vm-stopped-quota; then
+    test "$fixture_count" = 1
+    grep -Fxq 'busybox-static=1:1.37.0-6+b9' provenance/fixture.lock
+    set -- fixtures/busybox-static_*.deb
+    test "$#" -eq 1
+    test -f "$1"
+    test "$(find fixtures -mindepth 1 -maxdepth 1 | wc -l)" -eq 1
+    test "$(dpkg-deb -f "$1" Package)" = busybox-static
+    test "$(dpkg-deb -f "$1" Version)" = '1:1.37.0-6+b9'
+    dpkg-deb -x "$1" "$state/fixture-image"
+    test -x "$state/fixture-image/usr/bin/busybox"
+  else
+    test "$fixture_count" = 0
+    test ! -e fixtures
+    test ! -e provenance/fixture.lock
+  fi
   # Keep the daemon and related socket masked across the next boot. No
   # package maintainer script is allowed to start a service during install.
   test ! -e /usr/sbin/policy-rc.d
@@ -113,7 +132,11 @@ install-offline)
   phase=install-offline-packages
   echo "Stage inside VM: installing only preverified .deb files with network absent"
   set --
-  for package in packages/*.deb; do set -- "$@" "$media/$package"; done
+  # Both simulation and install consume the same install-only arguments.
+  for package in packages/*.deb; do
+    case "$package" in packages/busybox-static_*) exit 1 ;; esac
+    set -- "$@" "$media/$package"
+  done
   test "$#" -ge 6
   mkdir -m 0700 "$state/offline-lists" "$state/offline-archives" "$state/local-apt-methods"
   # Actual APT 3 must run its acquire stage to turn local archive names
@@ -260,6 +283,9 @@ check-kernel)
   test ! -e /run/incus/unix.socket.user
   printf 'GCC_VM_NATIVE_PROGRESS zfs-module-verified\n'
   echo GCC_VM_NATIVE_KERNEL_DEVICE_OK
+  if test -x /usr/local/sbin/gcc-vm-stopped-quota; then
+    exec /usr/local/sbin/gcc-vm-stopped-quota
+  fi
   ;;
 *) exit 2 ;;
 esac

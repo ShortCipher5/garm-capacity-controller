@@ -6,10 +6,12 @@ export LC_ALL=C
 [[ ${ImageOS:-} == ubuntu24 && ${RUNNER_ARCH:-} == X64 && $(uname -m) == x86_64 && $(id -u) != 0 ]]
 [[ ${GITHUB_EVENT_NAME:-} == pull_request || ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]]
 baseline=''
+fixture=false
 case "${1:-}" in
   '') [[ $# == 0 ]] || exit 2; retain=false ;;
   --retain-for-vm) [[ $# == 1 ]] || exit 2; retain=true ;;
   --retain-for-vm-status) [[ $# == 2 ]] || exit 2; retain=true; baseline=$2 ;;
+  --retain-for-quota-vm-status) [[ $# == 2 ]] || exit 2; retain=true; baseline=$2; fixture=true ;;
   *) exit 2 ;;
 esac
 : "${RUNNER_TEMP:?}"
@@ -94,6 +96,12 @@ cat provenance/requested.lock
 timeout 170 apt-get -o APT::Update::Error-Mode=any update
 timeout 45 apt-get --simulate --no-install-recommends --no-remove install "${spec[@]}" > provenance/apt-plan.txt
 timeout 430 apt-get --download-only --yes --no-install-recommends --no-remove install "${spec[@]}"
+if [[ $fixture == true ]]; then
+  # The separately verified fixture is never an install candidate.
+  mkdir -m 700 fixture
+  printf '%s\n' 'busybox-static=1:1.37.0-6+b9' > provenance/fixture.lock
+  (cd fixture && timeout 40 apt-get download 'busybox-static=1:1.37.0-6+b9')
+fi
 python3 "$script_dir/verify-debian-vm-bundle.py" "$work"
 if [[ -n $baseline ]]; then
   mkdir -m 700 offline-lists
@@ -114,6 +122,9 @@ if [[ $retain == true ]]; then
   [[ ! -e $target && ! -L $target ]]
   mkdir -m 700 bundle bundle/packages
   mv -- archive/*.deb bundle/packages/
+  if [[ $fixture == true ]]; then
+    mv -- fixture bundle/fixtures
+  fi
   mv -- provenance bundle/provenance
   # Same-directory filesystem rename publishes only a fully verified bundle.
   mv -T --no-clobber -- bundle "$target"

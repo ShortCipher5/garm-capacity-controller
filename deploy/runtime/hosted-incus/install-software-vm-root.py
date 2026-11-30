@@ -70,6 +70,10 @@ if test -f /gcc-vm-native-packages.sh; then
     cp /gcc-vm-native-packages.sh /target/usr/local/sbin/gcc-vm-native-packages
     chmod 0755 /target/usr/local/sbin/gcc-vm-native-packages
 fi
+if test -f /gcc-vm-stopped-quota.sh; then
+    cp /gcc-vm-stopped-quota.sh /target/usr/local/sbin/gcc-vm-stopped-quota
+    chmod 0755 /target/usr/local/sbin/gcc-vm-stopped-quota
+fi
 printf '\nGCC_OFFLINE_ROOT_INSTALL_COMPLETE\n' > /dev/ttyS0
 """
 
@@ -291,7 +295,8 @@ def read_baseline_disk(capture, status):
 
 def main():
     iso = sys.argv[1]
-    native = len(sys.argv) == 3 and sys.argv[2] == "--native-packages"
+    quota = len(sys.argv) == 3 and sys.argv[2] == "--native-quota"
+    native = quota or (len(sys.argv) == 3 and sys.argv[2] == "--native-packages")
     if os.getuid() == 0 or iso != "debian-13.2.0-amd64-netinst.iso" or (len(sys.argv) != 2 and not native):
         raise SystemExit("unexpected fixture ISO or identity")
     initial = [
@@ -303,6 +308,9 @@ def main():
         package_script = Path(__file__).with_name("install-debian-vm-native-packages.sh")
         offline = Path(os.environ["RUNNER_TEMP"]) / "gcc-debian-vm-offline-bundle.iso"
         initial.append(("gcc-vm-native-packages.sh", package_script.read_text()))
+        if quota:
+            probe = Path(__file__).with_name("probe-debian-vm-stopped-quota.sh")
+            initial.append(("gcc-vm-stopped-quota.sh", probe.read_text()))
     with open("installer-extra.img", "xb") as merged:
         initrd = Path("initrd.gz").read_bytes()
         merged.write(initrd)
@@ -341,8 +349,9 @@ def main():
     baseline = Path.cwd() / "guest-dpkg.status"
     read_baseline_disk(capture, baseline)
     fixture = Path(__file__).resolve().parent
+    resolver_mode = "--retain-for-quota-vm-status" if quota else "--retain-for-vm-status"
     subprocess.run(["/bin/bash", str(fixture / "resolve-debian-vm-bundle.sh"),
-                    "--retain-for-vm-status", str(baseline)], check=True, timeout=785)
+                    resolver_mode, str(baseline)], check=True, timeout=825 if quota else 785)
     subprocess.run([sys.executable, str(fixture / "make-debian-vm-bundle-iso.py")], check=True, timeout=55)
     if not offline.is_file() or offline.is_symlink() or offline.stat().st_mode & 0o222:
         raise SystemExit("missing read-only preverified Debian package ISO")
@@ -363,7 +372,8 @@ def main():
     run_guest(compile_vm + ["-boot", "c"], re.compile(rb"GCC_VM_NATIVE_DKMS_INSTALLED"),
               NATIVE_COMPILE_SECONDS)
     print("Stage: fresh reboot, verify exact kernel and load VM-local ZFS", flush=True)
-    run_guest(base + ["-boot", "c"], re.compile(rb"GCC_VM_NATIVE_KERNEL_DEVICE_OK"), 180,
+    quota_witness = rb"GCC_VM_STOPPED_DUMMY_QUOTA_OK" if quota else rb"GCC_VM_NATIVE_KERNEL_DEVICE_OK"
+    run_guest(base + ["-boot", "c"], re.compile(quota_witness), 300 if quota else 180,
               require_poweroff=False)
 
 
