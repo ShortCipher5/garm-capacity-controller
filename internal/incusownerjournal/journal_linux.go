@@ -27,7 +27,7 @@ var (
 const applicationID = 0x494f574a
 const schema = `
 PRAGMA application_id=1229936458;
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 CREATE TABLE owner_epoch (
  id INTEGER PRIMARY KEY CHECK (id=1),
  lineage TEXT NOT NULL CHECK (length(lineage)=64),
@@ -39,7 +39,13 @@ CREATE TABLE accepted_intent (
  digest TEXT NOT NULL CHECK (length(digest)=64),
  epoch INTEGER NOT NULL CHECK (epoch=1),
  dispatch_claimed INTEGER NOT NULL DEFAULT 0 CHECK (dispatch_claimed IN (0,1))
-) STRICT;`
+) STRICT;
+CREATE TABLE terminal_witness (
+ request TEXT PRIMARY KEY REFERENCES accepted_intent(request),
+ evidence TEXT NOT NULL CHECK (length(evidence)=64)
+) STRICT;
+CREATE TRIGGER terminal_witness_immutable_update BEFORE UPDATE ON terminal_witness BEGIN SELECT RAISE(ABORT,'terminal witness immutable'); END;
+CREATE TRIGGER terminal_witness_immutable_delete BEFORE DELETE ON terminal_witness BEGIN SELECT RAISE(ABORT,'terminal witness immutable'); END;`
 
 // Journal belongs in the owner's private durable state directory, separate from
 // its clients' state. The scope digest binds the enrolled native asset/project
@@ -98,7 +104,7 @@ func connect(path string) (*sql.DB, error) {
 	if info.Sys().(*syscall.Stat_t).Nlink != 1 {
 		return nil, ErrJournal
 	}
-	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw&_busy_timeout=5000&_synchronous=FULL&_txlock=immediate"}
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw&_busy_timeout=5000&_synchronous=FULL&_foreign_keys=on&_txlock=immediate"}
 	db, err := sql.Open("sqlite3", dsn.String())
 	if err != nil {
 		return nil, ErrJournal
@@ -173,7 +179,8 @@ func initialize(ctx context.Context, db *sql.DB, scope, lineage string) error {
 	return nil
 }
 
-// Open requires the independently retained binding. Copying back an old
+// Open requires the independently retained binding and exact journal schema.
+// Historical v1 files are not migrated or silently accepted by this draft. Copying back an old
 // snapshot with the same lineage cannot be detected by this module.
 func Open(ctx context.Context, path, scope, lineage string) (*Journal, error) {
 	if !validDigest(scope) || !validDigest(lineage) {
@@ -191,7 +198,7 @@ func Open(ctx context.Context, path, scope, lineage string) (*Journal, error) {
 	var app, ver int
 	var haveLineage, haveScope string
 	if db.QueryRowContext(ctx, "PRAGMA application_id").Scan(&app) != nil || app != applicationID ||
-		db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&ver) != nil || ver != 1 ||
+		db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&ver) != nil || ver != 2 ||
 		db.QueryRowContext(ctx, "SELECT lineage,scope FROM owner_epoch WHERE id=1").Scan(&haveLineage, &haveScope) != nil ||
 		haveLineage != lineage || haveScope != scope {
 		j.Close()
