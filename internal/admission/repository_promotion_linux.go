@@ -15,6 +15,7 @@ var ErrRepositoryFence = errors.New("qualified shared admission handoff unavaila
 // pool observation and a confirmed journal stage. Never deserialize from HTTP.
 type RepositoryPoolTarget struct {
 	Repository, Pool, Group, Stage, Management, Journal, Recipe, Provider, WorkflowLabelsDigest string
+	ExistingPool                                                                                bool `json:"existing_pool,omitempty"`
 	GitHubID, StagedRevision, MaxRunners                                                        int64
 }
 

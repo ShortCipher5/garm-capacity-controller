@@ -62,7 +62,33 @@ func TestRecordStockRepositoryPoolEnableIsDurableAndIdempotent(t *testing.T) {
 	}
 	ctx := context.Background()
 	proof := StockRepositoryPoolProof{RepositoryID: repoID, PoolID: poolID, GroupID: group, StageRequestID: "44444444-2222-4333-8444-555555555555"}
+	proof.Existing = true
 	const membership = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	if _, err := m.RecordStockRepositoryPoolEnable(ctx, proof, membership, 3); !errors.Is(err, ErrStagedPoolObservation) {
+		t.Fatal("missing confirmed budget stage accepted", err)
+	}
+	// Seed only a canonical confirmed budget row; this test is entirely local
+	// and recording an activation intent never contacts the provider.
+	budget := stagedStockBudget{"stock-disabled-budget-stage-v1", proof, 2, writer.ManagementIdentity(), j.Lineage()}
+	id := stagedStockBudgetKey(proof.StageRequestID)
+	expected := repositoryDigest(struct{ Pool StockRepositoryPoolProof }{proof})
+	hash, err := requestHash(id, proof.RepositoryID, expected, "repository", stageBudgetReason, budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := encoded(budget)
+	ts := timestamp()
+	if _, err = j.db.Exec("INSERT INTO intents(request_id,request_hash,kind,target,expected,reason,role,before_json,desired_json,state,result_json,created_at,updated_at) VALUES(?,?,'repository',?,?,?,'management',?,?,'confirmed',?,?,?)", id, hash, proof.RepositoryID, expected, stageBudgetReason, encoded(struct{}{}), raw, raw, ts, ts); err != nil {
+		t.Fatal(err)
+	}
+	wrong := proof
+	wrong.Existing = false
+	if _, err = m.RecordStockRepositoryPoolEnable(ctx, wrong, membership, 3); !errors.Is(err, ErrStagedPoolObservation) {
+		t.Fatal("lost existing-pool provenance accepted", err)
+	}
+	if _, err = m.RecordStockRepositoryPoolEnable(ctx, proof, membership, 2); !errors.Is(err, ErrStagedPoolObservation) {
+		t.Fatal("unadvanced policy revision accepted", err)
+	}
 	intent, e := m.RecordStockRepositoryPoolEnable(ctx, proof, membership, 3)
 	if e != nil {
 		t.Fatal(e)
@@ -87,7 +113,7 @@ func TestRecordStockRepositoryPoolEnableIsDurableAndIdempotent(t *testing.T) {
 		t.Fatal("duplicate enable intent was not idempotent", again, e)
 	}
 	history, e := j.History(ctx, 0, 10)
-	if e != nil || len(history) != 1 || history[0].RequestID != intent.RequestID {
+	if e != nil || len(history) != 2 || (history[0].RequestID != intent.RequestID && history[1].RequestID != intent.RequestID) {
 		t.Fatal("duplicate enable intent double-entered", history, e)
 	}
 	audited := 0
@@ -129,7 +155,7 @@ func TestRecordStockRepositoryPoolEnableIsDurableAndIdempotent(t *testing.T) {
 		t.Fatal("restart did not return the prior enable intent", replayed, e)
 	}
 	history, e = j2.History(ctx, 0, 10)
-	if e != nil || len(history) != 1 {
+	if e != nil || len(history) != 2 {
 		t.Fatal("restart duplicated the enable intent", history, e)
 	}
 }
