@@ -42,6 +42,7 @@ type CIAttemptDefinitionInputs struct {
 	ReferencedWorkflows                      []CIReferencedWorkflow
 	Jobs                                     []CIJobCheckLink
 	ObservedAt                               time.Time
+	workflowJobSeal                          *ciWorkflowDefinitionSeal
 }
 
 const ciMaxDefinitionJobs = 256
@@ -200,7 +201,7 @@ func (s *CIHealthSource) ReadCIAttemptDefinitionInputs(ctx context.Context, a CI
 	if err != nil || d.path != initial.path || d.reported != initial.reported || !slices.Equal(d.refs, initial.refs) || !tick.notBefore(before) || !ciArtifactLease(a, tick) || ctx.Err() != nil {
 		return none, ErrObservation
 	}
-	return CIAttemptDefinitionInputs{SourceID: s.id, RepositoryID: r.GitHubID, WorkflowID: a.run.WorkflowID, RunID: a.run.RunID, Attempt: a.run.Attempt, ReportedWorkflowPath: d.path, ReferencesReported: d.reported, ReferencedWorkflows: d.refs, Jobs: jobs, ObservedAt: tick.wall}, nil
+	return CIAttemptDefinitionInputs{SourceID: s.id, RepositoryID: r.GitHubID, WorkflowID: a.run.WorkflowID, RunID: a.run.RunID, Attempt: a.run.Attempt, ReportedWorkflowPath: d.path, ReferencesReported: d.reported, ReferencedWorkflows: d.refs, Jobs: jobs, ObservedAt: tick.wall, workflowJobSeal: &ciWorkflowDefinitionSeal{a, tick, d.path, d.reported, slices.Clone(d.refs), slices.Clone(jobs)}}, nil
 }
 
 func (s *CIHealthSource) readDefinitionJobs(ctx context.Context, r CIRepository, a CIAttempt) ([]CIJobCheckLink, error) {

@@ -90,8 +90,9 @@ func TestCIAcceptResolvedMetadataGuard(t *testing.T) {
 				if !added || err != nil {
 					t.Fatalf("valid handoff failed %t %v", added, err)
 				}
-				if got, err := st.lookup(ctx, now.UTC(), receipt.Job); err != nil || got.Caller.Digest != caller.Digest {
-					t.Fatal("receipt was not persisted", err)
+				if got, err := st.lookup(ctx, now.UTC(), receipt.Job); err != nil || got.Caller.Digest != caller.Digest ||
+					got.EnrollmentBinding != ciMetadataEnrollmentBinding(resolved.sourceID, resolved.workflowID, e) {
+					t.Fatal("receipt and current enrollment binding were not persisted", err)
 				}
 				var storedExpiry int64
 				if err := st.db.QueryRow("SELECT expires FROM replays").Scan(&storedExpiry); err != nil || storedExpiry != jwt.expires.UnixNano() {

@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
 )
 
 const defSHA = "0123456789abcdef0123456789abcdef01234567"
@@ -88,6 +90,17 @@ func TestAttemptDefinitionInputsActualReader(t *testing.T) {
 	d, err := src.ReadCIAttemptDefinitionInputs(context.Background(), a)
 	if err != nil || calls != 7 || d.SourceID != src.SourceID() || d.RepositoryID != ciRepoID || d.RunID != ciRunID || d.Attempt != 2 || d.WorkflowID != 10 || d.ReportedWorkflowPath != defRunPath || !d.ReferencesReported || len(d.ReferencedWorkflows) != 2 || d.ReferencedWorkflows[0].Ref != "" || d.ReferencedWorkflows[1].SHA != defSHA || len(d.Jobs) != 51 || d.Jobs[0] != (CIJobCheckLink{ciFirstJobID, ciFirstJobID + 101}) || d.Jobs[1].CheckRunID != 0 || d.Jobs[50].JobID != ciFirstJobID+50 || d.ObservedAt.IsZero() {
 		t.Fatalf("bad evidence: jobs=%d calls=%d err=%v", len(d.Jobs), calls, err)
+	}
+
+	key := cihealth.JobKey{Attempt: cihealth.AttemptKey{Source: src.id, RepositoryID: ciRepoID, WorkflowID: 10, RunID: ciRunID, Attempt: 2}, JobID: ciFirstJobID}
+	d.Jobs[0].CheckRunID = 1
+	d.SourceID = "mutated public projection"
+	if check, valid := d.workflowJobSeal.exactJob(key, ciArtifactNow()); !valid || check != ciFirstJobID+101 {
+		t.Fatal("the public projection changed the exact private check-run binding")
+	}
+	key.JobID++
+	if _, valid := d.workflowJobSeal.exactJob(key, ciArtifactNow()); valid {
+		t.Fatal("an absent check-run ID minted proof")
 	}
 }
 

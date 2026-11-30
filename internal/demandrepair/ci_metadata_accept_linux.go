@@ -157,6 +157,7 @@ func (s *ciMetadataReceiptStore) acceptResolvedAt(ctx context.Context, a *ciMeta
 			JobID:   e.jobID,
 		},
 		CheckRunID: e.checkRunID, Caller: raw(e.caller),
+		EnrollmentBinding: ciMetadataEnrollmentBinding(e.sourceID, e.workflowID, e.enrollment),
 	}
 	if e.hasReusable {
 		v := raw(e.reusable)

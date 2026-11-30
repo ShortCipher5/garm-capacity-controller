@@ -72,10 +72,11 @@ type ciWorkflowReceiptFile struct {
 }
 
 type ciJobMetadataReceipt struct {
-	Job        cihealth.JobKey
-	CheckRunID int64
-	Caller     ciWorkflowReceiptFile
-	Reusable   *ciWorkflowReceiptFile
+	Job               cihealth.JobKey
+	CheckRunID        int64
+	Caller            ciWorkflowReceiptFile
+	Reusable          *ciWorkflowReceiptFile
+	EnrollmentBinding string
 }
 
 type ciReceiptFileWire struct {
@@ -84,10 +85,11 @@ type ciReceiptFileWire struct {
 }
 
 type ciReceiptWire struct {
-	Job        cihealth.JobKey
-	CheckRunID int64
-	Caller     ciReceiptFileWire
-	Reusable   *ciReceiptFileWire `json:",omitempty"`
+	Job               cihealth.JobKey
+	CheckRunID        int64
+	Caller            ciReceiptFileWire
+	Reusable          *ciReceiptFileWire `json:",omitempty"`
+	EnrollmentBinding string             `json:",omitempty"`
 }
 
 func ciReceiptDigest(s string) bool {
@@ -118,10 +120,11 @@ func ciEncodeReceipt(receipt ciJobMetadataReceipt) ([]byte, bool) {
 	a := receipt.Job.Attempt
 	caller, ok := ciReceiptFile(receipt.Caller)
 	if !ok || !ciReceiptDigest(a.Source) || a.RepositoryID <= 0 || a.WorkflowID <= 0 || a.RunID <= 0 || a.Attempt <= 0 ||
-		receipt.Job.JobID <= 0 || receipt.CheckRunID <= 0 || caller.RepositoryID != a.RepositoryID {
+		receipt.Job.JobID <= 0 || receipt.CheckRunID <= 0 || caller.RepositoryID != a.RepositoryID ||
+		receipt.EnrollmentBinding != "" && !ciReceiptDigest(receipt.EnrollmentBinding) {
 		return nil, false
 	}
-	data := ciReceiptWire{Job: receipt.Job, CheckRunID: receipt.CheckRunID, Caller: caller}
+	data := ciReceiptWire{Job: receipt.Job, CheckRunID: receipt.CheckRunID, Caller: caller, EnrollmentBinding: receipt.EnrollmentBinding}
 	if receipt.Reusable != nil {
 		f, ok := ciReceiptFile(*receipt.Reusable)
 		if !ok || (caller.Repository == f.Repository) != (caller.RepositoryID == f.RepositoryID) {
@@ -138,7 +141,7 @@ func ciDecodeReceipt(payload []byte) (ciJobMetadataReceipt, bool) {
 	if len(payload) < 1 || len(payload) > ciMetadataMaxPayload || json.Unmarshal(payload, &w) != nil {
 		return ciJobMetadataReceipt{}, false
 	}
-	out := ciJobMetadataReceipt{Job: w.Job, CheckRunID: w.CheckRunID, Caller: ciReceiptAsFile(w.Caller)}
+	out := ciJobMetadataReceipt{Job: w.Job, CheckRunID: w.CheckRunID, Caller: ciReceiptAsFile(w.Caller), EnrollmentBinding: w.EnrollmentBinding}
 	if w.Reusable != nil {
 		f := ciReceiptAsFile(*w.Reusable)
 		out.Reusable = &f
@@ -428,7 +431,13 @@ func (s *ciMetadataReceiptStore) commit(ctx context.Context, now time.Time, v ci
 }
 
 func (s *ciMetadataReceiptStore) lookup(ctx context.Context, now time.Time, job cihealth.JobKey) (ciJobMetadataReceipt, error) {
+	receipt, _, err := s.lookupRetained(ctx, now, job)
+	return receipt, err
+}
+
+func (s *ciMetadataReceiptStore) lookupRetained(ctx context.Context, now time.Time, job cihealth.JobKey) (ciJobMetadataReceipt, time.Time, error) {
 	var receipt ciJobMetadataReceipt
+	var until time.Time
 	err := s.transaction(ctx, now, func(tx *sql.Tx) error {
 		var digest, raw []byte
 		var check, accepted, retained int64
@@ -446,11 +455,11 @@ func (s *ciMetadataReceiptStore) lookup(ctx context.Context, now time.Time, job 
 		if !ok || read.Job != job || read.CheckRunID != check {
 			return ErrObservation
 		}
-		receipt = read
+		receipt, until = read, time.Unix(0, retained).UTC()
 		return nil
 	}, nil)
 	if err != nil {
-		return ciJobMetadataReceipt{}, err
+		return ciJobMetadataReceipt{}, time.Time{}, err
 	}
-	return receipt, nil
+	return receipt, until, nil
 }
