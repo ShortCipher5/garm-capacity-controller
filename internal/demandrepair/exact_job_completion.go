@@ -1,0 +1,141 @@
+package demandrepair
+
+import (
+	"context"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
+)
+
+const exactJobCompletionLifetime = 30 * time.Second
+
+// ExactJobCompletionQuery contains an already-known job and its expected
+// runner. The caller must independently obtain the expected runner from an
+// immutable registration bound to the original physical guest. This read does
+// not discover that relationship, and a runner name alone is never sufficient.
+type ExactJobCompletionQuery struct {
+	Job        cihealth.JobKey
+	RunnerID   int64
+	RunnerName string
+}
+
+// ExactJobCompletionFacts is one positive GitHub observation, not a proof that
+// this was the last job on the runner. No post-job cleanup, future assignment,
+// restart/retry, storage, or physical retirement assertion is made.
+type ExactJobCompletionFacts struct {
+	Job         cihealth.JobKey
+	RunnerID    int64
+	Conclusion  string
+	StartedAt   time.Time
+	CompletedAt time.Time
+	ObservedAt  time.Time
+	ExpiresAt   time.Time
+}
+
+// ExactJobCompletion is an opaque, short-lived read receipt. No externally
+// constructed facts or configured source label can substitute for this receipt.
+type ExactJobCompletion struct {
+	unseal func(*CIHealthSource, time.Time) (ExactJobCompletionFacts, bool)
+}
+
+// Facts checks the exact source instance and current freshness at use time.
+// The returned diagnostic facts are a copy, not a durable authorization token.
+func (r ExactJobCompletion) Facts(source *CIHealthSource) (ExactJobCompletionFacts, bool) {
+	return r.factsAt(source, time.Now())
+}
+
+func (r ExactJobCompletion) factsAt(source *CIHealthSource, now time.Time) (ExactJobCompletionFacts, bool) {
+	if r.unseal == nil {
+		return ExactJobCompletionFacts{}, false
+	}
+	return r.unseal(source, now)
+}
+
+// ReadExactJobCompletion verifies the exact attempt's immutable repository and
+// workflow, finds an exact member of the documented attempt jobs collection,
+// and cross-checks the direct job. All requests use the same enrolled,
+// authenticated GET client; neither a GARM state nor a webhook can substitute.
+func (s *CIHealthSource) ReadExactJobCompletion(ctx context.Context, garmRepo string, want ExactJobCompletionQuery) (ExactJobCompletion, error) {
+	var none ExactJobCompletion
+	repo, ok := s.enrolled(ctx, garmRepo)
+	key := want.Job.Attempt
+	if !ok || key.Source != s.SourceID() || key.RepositoryID != repo.GitHubID || key.WorkflowID <= 0 || key.RunID <= 0 || key.Attempt <= 0 || want.Job.JobID <= 0 ||
+		want.RunnerID <= 0 || want.RunnerName == "" || len(want.RunnerName) > 128 || ciLabel(want.RunnerName, false) != want.RunnerName {
+		return none, ErrObservation
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	attempt, err := s.ReadCIAttempt(ctx, garmRepo, key.RunID, key.Attempt)
+	if err != nil || attempt.run.WorkflowID != key.WorkflowID || attempt.RepositoryID() != key.RepositoryID {
+		return none, ErrObservation
+	}
+	member, present, err := s.findExactAttemptJob(ctx, attempt, want.Job.JobID)
+	if err != nil || !present || member.Status != "completed" || member.Conclusion == "skipped" || member.RunnerID != want.RunnerID || member.RunnerName != want.RunnerName ||
+		member.StartedAt == nil || member.CompletedAt == nil {
+		return none, ErrObservation
+	}
+	job, err := s.client.observeExactJob(ctx, repo.Repository, want.Job.JobID, true)
+	if err != nil || !job.Valid() || ctx.Err() != nil {
+		return none, ErrObservation
+	}
+	o := job.Record()
+	if o.Repository != repo.Repository || o.JobID != want.Job.JobID || o.RunID != key.RunID || o.RunAttempt != 0 && o.RunAttempt != key.Attempt ||
+		o.RunnerID != member.RunnerID || o.RunnerName != member.RunnerName || o.Status != member.Status || o.Conclusion != member.Conclusion || o.CompletedAt == nil ||
+		!o.StartedAt.Equal(*member.StartedAt) || !o.CompletedAt.Equal(*member.CompletedAt) ||
+		!ciAssignmentTime(o.StartedAt) || !ciAssignmentTime(*o.CompletedAt) ||
+		(attempt.run.StartedAt != nil && o.StartedAt.Before(*attempt.run.StartedAt)) {
+		return none, ErrObservation
+	}
+	// Expire relative to the older authenticated read so time spent on the
+	// subsequent request can't make earlier enrollment evidence fresher.
+	now := time.Now()
+	expires := attempt.minted.Add(exactJobCompletionLifetime)
+	if now.Before(attempt.minted) || !now.Before(expires) || o.ObservedAt.Before(attempt.at) || o.ObservedAt.After(now.UTC()) ||
+		!now.UTC().Before(attempt.at.Add(exactJobCompletionLifetime)) {
+		return none, ErrObservation
+	}
+	facts := ExactJobCompletionFacts{
+		Job: want.Job, RunnerID: o.RunnerID, Conclusion: o.Conclusion,
+		StartedAt: o.StartedAt.UTC(), CompletedAt: o.CompletedAt.UTC(), ObservedAt: o.ObservedAt, ExpiresAt: attempt.at.Add(exactJobCompletionLifetime),
+	}
+	return ExactJobCompletion{unseal: func(source *CIHealthSource, at time.Time) (ExactJobCompletionFacts, bool) {
+		if source != s || at.Before(now) || !at.Before(expires) || at.UTC().Before(facts.ObservedAt) || !at.UTC().Before(facts.ExpiresAt) {
+			return ExactJobCompletionFacts{}, false
+		}
+		return facts, true
+	}}, nil
+}
+
+// findExactAttemptJob scans the full bounded attempt collection before returning
+// the single matching row. Changing totals, page gaps and duplicate identities
+// fail closed. This is a collection membership check, not an atomic snapshot
+// of all runner assignments or an assertion about work outside the attempt.
+func (s *CIHealthSource) findExactAttemptJob(ctx context.Context, attempt CIAttempt, jobID int64) (ciJobWire, bool, error) {
+	var found ciJobWire
+	total := -1
+	seen := make(map[int64]bool)
+	for page := 1; page > 0 && page <= CIMaxPages; {
+		duplicate := false
+		batch, err := s.listCIAttemptJobs(ctx, attempt, page, func(w ciJobWire) {
+			if seen[w.ID] {
+				duplicate = true
+			}
+			seen[w.ID] = true
+			if w.ID == jobID {
+				found = w
+			}
+		})
+		if err != nil || duplicate || ctx.Err() != nil || total >= 0 && batch.TotalCount != total {
+			return ciJobWire{}, false, ErrObservation
+		}
+		total = batch.TotalCount
+		if batch.NextPage == 0 {
+			if len(seen) != total {
+				return ciJobWire{}, false, ErrObservation
+			}
+			return found, found.ID == jobID, nil
+		}
+		page = batch.NextPage
+	}
+	return ciJobWire{}, false, ErrObservation
+}

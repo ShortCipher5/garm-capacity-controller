@@ -278,6 +278,10 @@ func (s *CIHealthSource) ReadCIAttempt(ctx context.Context, garmID string, runID
 // fields are not fabricated. Older supported wire shapes may omit run_attempt;
 // request path plus positive run_id then supplies the attempt provenance.
 func (s *CIHealthSource) ListCIAttemptJobs(ctx context.Context, a CIAttempt, page int) (CIJobPage, error) {
+	return s.listCIAttemptJobs(ctx, a, page, nil)
+}
+
+func (s *CIHealthSource) listCIAttemptJobs(ctx context.Context, a CIAttempt, page int, visit func(ciJobWire)) (CIJobPage, error) {
 	r, ok := s.enrolled(ctx, a.repository.GarmID)
 	if !ok || a.source != s || a.repository != r || !ciPage(page) || a.at.IsZero() || time.Since(a.at) < 0 || time.Since(a.at) >= ciAttemptLifetime {
 		return CIJobPage{}, ErrObservation
@@ -300,6 +304,9 @@ func (s *CIHealthSource) ListCIAttemptJobs(ctx context.Context, a CIAttempt, pag
 		}
 		seen[job.ID] = true
 		out.Jobs = append(out.Jobs, job)
+		if visit != nil {
+			visit(w)
+		}
 		if receipt, ok := mintCIRunnerAssignment(a, w, observed); ok {
 			out.runnerAssignments = append(out.runnerAssignments, receipt)
 		}

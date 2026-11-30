@@ -48,16 +48,17 @@ type ownerStep struct {
 	current  nativeidentity.OperationRecord
 }
 type executionOwner struct {
-	retirementSteps map[string]*ownerExecution
-	api             *nativeapi.Client
-	policy          nativeapi.Policy
-	claims          *ClaimClient
-	quota           *nativequota.Reader
-	pools           *nativequota.PoolReader
-	mu              sync.Mutex
-	permits         map[string]*ownerExecution
-	names           map[string]bool
-	steps           map[string]*ownerExecution
+	retirementSteps  map[string]*ownerExecution
+	api              *nativeapi.Client
+	policy           nativeapi.Policy
+	claims           *ClaimClient
+	createCheckpoint *nativeCreateCheckpoint
+	quota            *nativequota.Reader
+	pools            *nativequota.PoolReader
+	mu               sync.Mutex
+	permits          map[string]*ownerExecution
+	names            map[string]bool
+	steps            map[string]*ownerExecution
 }
 type executionRequest struct {
 	Envelope admission.NativeExecutionEnvelope `json:"envelope"`
@@ -68,6 +69,15 @@ type executionRequest struct {
 // boundary. Both pinned quota and pool readers are mandatory. It never adopts
 // an owner, retries mutations or releases charge from accounting diagnostics.
 func NewExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string) (*http.Server, error) {
+	return newExecutionServer(api, policy, claims, quota, pools, serverTLS, claimTLS, controllerLeaf, nil)
+}
+
+// newExecutionServer keeps checkpoint selection private and does not change
+// production registration, native boundary checks, or existing routes.
+func newExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string, checkpoint *nativeCreateCheckpoint) (*http.Server, error) {
+	if checkpoint != nil && (checkpoint.domain != policy.DomainID() || checkpoint.policy != policy.Digest() || checkpoint.owner != fingerprint(serverTLS)) {
+		return nil, ErrControl
+	}
 	if !policy.Protected() || api == nil || claims == nil || quota == nil || pools == nil || api.PolicyDigest() != policy.Digest() || claims.config.DomainID != policy.DomainID() || claims.config.PolicyDigest != policy.Digest() || fingerprint(claimTLS) != claims.config.OwnerClientLeaf {
 		return nil, ErrControl
 	}
@@ -84,7 +94,7 @@ func NewExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *
 	if api.ClaimOwner() != nil {
 		return nil, ErrControl
 	}
-	owner := &executionOwner{api: api, policy: policy, claims: claims, quota: quota, pools: pools, permits: map[string]*ownerExecution{}, names: map[string]bool{}, steps: map[string]*ownerExecution{}}
+	owner := &executionOwner{api: api, createCheckpoint: checkpoint, policy: policy, claims: claims, quota: quota, pools: pools, permits: map[string]*ownerExecution{}, names: map[string]bool{}, steps: map[string]*ownerExecution{}}
 	discovery := server.Handler
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -266,6 +276,11 @@ func (o *executionOwner) create(ctx context.Context, in executionRequest) (strin
 	execution.create = step
 	op, e := o.api.CreateStopped(ctx, prepared)
 	if e != nil {
+		return claim.ID, ErrControl
+	}
+	if o.createCheckpoint != nil && o.createCheckpoint.capture(step, op) != nil {
+		// The native request may already be accepted. Keep the existing
+		// claim unknown and never return a usable acknowledgement or retry.
 		return claim.ID, ErrControl
 	}
 	step.op = op

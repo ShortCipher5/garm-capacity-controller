@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
 )
@@ -64,23 +65,28 @@ type lifecycleResponse struct {
 // Reject duplicate/case-aliased authority fields while permitting unrelated API
 // additions. No parser ambiguity is admitted into the opaque observation.
 func (v *lifecycleResponse) UnmarshalJSON(raw []byte) error {
+	if !utf8.Valid(raw) {
+		return ErrObservation
+	}
 	d := json.NewDecoder(bytes.NewReader(raw))
 	tok, e := d.Token()
 	if e != nil || tok != json.Delim('{') {
 		return ErrObservation
 	}
 	fields := map[string]json.RawMessage{}
-	known := map[string]bool{"id": true, "run_id": true, "run_attempt": true, "runner_id": true, "runner_name": true, "url": true, "run_url": true, "status": true, "conclusion": true, "started_at": true, "completed_at": true}
+	seen := map[string]bool{}
+	required := [...]string{"id", "run_id", "runner_id", "runner_name", "url", "run_url", "status", "conclusion", "started_at", "completed_at"}
 	for d.More() {
 		tok, e = d.Token()
 		k, ok := tok.(string)
 		if e != nil || !ok {
 			return ErrObservation
 		}
-		lower := strings.ToLower(k)
-		if _, ok = fields[k]; ok || known[lower] && lower != k {
+		folded := ciFoldKey(k)
+		if seen[folded] || k != "run_attempt" && strings.EqualFold(k, "run_attempt") {
 			return ErrObservation
 		}
+		seen[folded] = true
 		var val json.RawMessage
 		if d.Decode(&val) != nil {
 			return ErrObservation
@@ -90,14 +96,22 @@ func (v *lifecycleResponse) UnmarshalJSON(raw []byte) error {
 	if _, e = d.Token(); e != nil || d.Decode(new(any)) != io.EOF {
 		return ErrObservation
 	}
-	for k := range known {
+	for _, k := range required {
 		if _, ok := fields[k]; !ok {
+			return ErrObservation
+		}
+	}
+	for _, key := range [...]string{"started_at", "completed_at"} {
+		if s := fields[key]; string(s) != "null" && ciJobCreation(s).IsZero() {
 			return ErrObservation
 		}
 	}
 	type plain lifecycleResponse
 	var p plain
 	if json.Unmarshal(raw, &p) != nil {
+		return ErrObservation
+	}
+	if _, supplied := fields["run_attempt"]; supplied && p.RunAttempt <= 0 {
 		return ErrObservation
 	}
 	*v = lifecycleResponse(p)
@@ -128,6 +142,12 @@ func (c *GitHubClient) ObserveJobLifecycle(ctx context.Context, repo Repository,
 // relationship to native infrastructure. The ledger must join this positive
 // observation to its independently authenticated immutable runner binding.
 func (c *GitHubClient) ObserveExactJob(ctx context.Context, repo Repository, jobID int64) (JobLifecycleObservation, error) {
+	return c.observeExactJob(ctx, repo, jobID, false)
+}
+
+// allowOmittedAttempt is only for the exact-attempt collection join. No caller
+// may treat a direct job's omitted attempt as an authenticated attempt number.
+func (c *GitHubClient) observeExactJob(ctx context.Context, repo Repository, jobID int64, allowOmittedAttempt bool) (JobLifecycleObservation, error) {
 	if c == nil || ctx == nil || ctx.Err() != nil || jobID <= 0 {
 		return JobLifecycleObservation{}, ErrObservation
 	}
@@ -140,7 +160,7 @@ func (c *GitHubClient) ObserveExactJob(ctx context.Context, repo Repository, job
 		return JobLifecycleObservation{}, ErrObservation
 	}
 	now := time.Now().UTC()
-	if result.ID != jobID || result.RunID <= 0 || result.RunAttempt <= 0 || result.RunnerID <= 0 || result.RunnerName == "" || len(result.RunnerName) > 128 || result.URL != c.base+path || result.RunURL != c.base+"/repos/"+repo.Owner+"/"+repo.Name+"/actions/runs/"+strconv.FormatInt(result.RunID, 10) || result.StartedAt == nil || result.StartedAt.IsZero() || result.StartedAt.After(now) {
+	if result.ID != jobID || result.RunID <= 0 || result.RunAttempt == 0 && !allowOmittedAttempt || result.RunnerID <= 0 || result.RunnerName == "" || len(result.RunnerName) > 128 || result.URL != c.base+path || result.RunURL != c.base+"/repos/"+repo.Owner+"/"+repo.Name+"/actions/runs/"+strconv.FormatInt(result.RunID, 10) || result.StartedAt == nil || result.StartedAt.IsZero() || result.StartedAt.After(now) {
 		return JobLifecycleObservation{}, ErrObservation
 	}
 	conclusion := ""

@@ -49,6 +49,21 @@ observation still matches the stock runner name, controller, pool, and
 simulated UUID/generation. This is a stock-process restart; it is not a
 native-owner failover or proof of physical slot turnover.
 
+## Exact scheduled retry after a late grant
+
+A third, single-pool scenario enables JIT and uses GARM's own loopback TLS API
+and metadata routes. The forge supplies a synthetic JIT registration; the
+native owner is a protocol fixture that uses real SQLite permits and claims
+but does not run Incus or a guest. The compiled provider must return a real
+sealed no-dispatch result, and the authenticated stock API must expose the
+exact Error row and opaque correlation marker before the test issues a grant.
+With no grant, cleanup cannot acknowledge and no native action can occur.
+After grant issuance, GARM's own timers must retry that same row and runner
+registration, produce exactly one simulated native CREATE/bootstrap/start,
+and retain one canonical charge and one exact original runner binding.
+No post-grant stock API write, mocked gateway ACK, live infrastructure, or
+production guard override is involved.
+
 ## Completing the installed proof
 
 Use the [two-repository witness](../../deploy/runtime/trusted-job-recovery/stock-pair.md)
