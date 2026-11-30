@@ -268,3 +268,30 @@ DPkg::Use-Pty "false";
     assert new.returncode == 0 and "Need to get 0 B/" in new.stdout, new.stderr + new.stdout
     assert (target / marker_path).read_text() == "only local source\n"
 print("PASS: real unprivileged APT/dpkg processes the absolute verified local archive without network bytes")
+
+installer_globals = run_guest.__globals__
+source = (home / "install-software-vm-root.py").read_text()
+assert installer_globals["NATIVE_COMPILE_SECONDS"] == 3000
+assert 're.compile(rb"GCC_VM_SIGNED_NATIVE_PACKAGES_INSTALLED"), 1120)' in source
+assert 'run_guest(compile_vm + ["-boot", "c"], re.compile(rb"GCC_VM_NATIVE_DKMS_INSTALLED"),' in source
+assert fixture["FIRSTBOOT"].index("closure-installed") < fixture["FIRSTBOOT"].index("closure-prepared")
+guest = pkg.read_text()
+suppression = guest.index('  (set -C; : > "$dkms_flag")')
+install = guest.index('  offline_apt install "$@"')
+build = guest.index('  dkms build -m zfs -v "$dkms_version" -k "$abi"')
+assert suppression < install < build
+assert guest.count('  dkms build -m zfs -v "$dkms_version" -k "$abi"') == 1
+assert guest.count('  dkms install -m zfs -v "$dkms_version" -k "$abi"') == 1
+assert 'dkms autoinstall' not in guest
+assert guest.index('  test "$(uname -r)" = "$abi"', guest.index("\nbuild-module)")) < build
+assert guest.index("  echo GCC_VM_NATIVE_DKMS_INSTALLED") < guest.index("  modprobe zfs")
+progress = b"GCC_VM_DKMS_PROGRESS elapsed=60s config=128 make=512"
+chunks.clear()
+stdout = io.StringIO()
+with redirect_stdout(stdout):
+    serial = b"\n".join((progress, progress, b"GCC_VM_DKMS_PROGRESS elapsed=60s config=secret make=512",
+                         b"GCC_VM_NATIVE_DKMS_INSTALLED", b""))
+    run_guest((sys.executable, "-c", f"import os; os.write(1, {serial!r})"),
+              re.compile(rb"GCC_VM_NATIVE_DKMS_INSTALLED"), 10)
+assert stdout.getvalue().encode("ascii").splitlines() == [progress]
+print("PASS: isolated exact-ABI DKMS phase, pipeline/witness ordering and bounded numeric progress")

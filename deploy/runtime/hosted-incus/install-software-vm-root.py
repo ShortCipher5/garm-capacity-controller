@@ -85,6 +85,9 @@ printf 'GCC_VM_NATIVE_PROGRESS noninteractive-guest-ready\n'
 if test -e /var/lib/gcc-vm-native/closure-installed; then
     exec /usr/local/sbin/gcc-vm-native-packages check-kernel
 fi
+if test -e /var/lib/gcc-vm-native/closure-prepared; then
+    exec /usr/local/sbin/gcc-vm-native-packages build-module
+fi
 kernel=$(uname -r)
 test -d "/lib/modules/$kernel"
 test -s "/boot/vmlinuz-$kernel"
@@ -223,7 +226,7 @@ def run_guest(args, marker, seconds, *, installer=False, require_poweroff=True):
                         for line in tail.splitlines(keepends=True):
                             key = bytes(line).strip()
                             if line.endswith(b"\n") and re.fullmatch(
-                                rb"GCC_VM_NATIVE_PROGRESS (?:noninteractive-guest-ready|exact-baseline-preflight-pass|apt-enter|apt-exit|dkms-exit|zfs-module-verified)",
+                                rb"(?:GCC_VM_NATIVE_PROGRESS (?:noninteractive-guest-ready|exact-baseline-preflight-pass|apt-enter|apt-exit|dkms-build-enter|dkms-build-exit|dkms-exit|zfs-module-verified)|GCC_VM_DKMS_PROGRESS elapsed=[0-9]{1,5}s config=[0-9]{1,10} make=[0-9]{1,10})",
                                 key,
                             ) and key not in printed_native_progress:
                                 print(key.decode("ascii"), flush=True)
@@ -260,6 +263,7 @@ BASELINE_DISK_BYTES = 2 << 20
 BASELINE_HEADER_BYTES = 512
 ROOT_VIRTIO_SERIAL = "GCC-DISPOSABLE-ROOT"
 BASELINE_VIRTIO_SERIAL = "GCC-DPKG-STATUS"
+NATIVE_COMPILE_SECONDS = 3000
 
 
 def read_baseline_disk(capture, status):
@@ -345,7 +349,20 @@ def main():
     print("Stage: install only the signed offline closure inside persistent Debian VM", flush=True)
     run_guest(base + ["-boot", "c", "-drive", f"file={offline},media=cdrom,readonly=on,if=ide"],
               re.compile(rb"GCC_VM_SIGNED_NATIVE_PACKAGES_INSTALLED"), 1120)
-    print("Stage: reboot without package media, verify exact kernel and load VM-local ZFS", flush=True)
+    # Separate signed package install from DKMS configure/compile. The build
+    # gets a fresh boot on the target ABI, with no package media or NIC.
+    cpu_count = max(1, min(4, len(os.sched_getaffinity(0))))
+    cpu_limit = Path("/sys/fs/cgroup/cpu.max")
+    if cpu_limit.is_file():
+        quota, period = cpu_limit.read_text().split()
+        if quota != "max":
+            cpu_count = max(1, min(cpu_count, int(quota) // int(period)))
+    compile_vm = base.copy()
+    compile_vm[compile_vm.index("-smp") + 1] = str(cpu_count)
+    print(f"Stage: build and install only the pinned ZFS DKMS module (TCG vCPUs={cpu_count})", flush=True)
+    run_guest(compile_vm + ["-boot", "c"], re.compile(rb"GCC_VM_NATIVE_DKMS_INSTALLED"),
+              NATIVE_COMPILE_SECONDS)
+    print("Stage: fresh reboot, verify exact kernel and load VM-local ZFS", flush=True)
     run_guest(base + ["-boot", "c"], re.compile(rb"GCC_VM_NATIVE_KERNEL_DEVICE_OK"), 180,
               require_poweroff=False)
 

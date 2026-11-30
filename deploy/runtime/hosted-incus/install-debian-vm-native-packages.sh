@@ -7,6 +7,8 @@ state=/var/lib/gcc-vm-native
 media=/run/gcc-vm-packages
 abi=6.12.118+deb13-amd64
 zfs=2.3.9-0+deb13u1
+dkms_version=2.3.9
+dkms_flag=/etc/dkms/no-autoinstall
 incus=6.0.4-2+deb13u12
 phase=guest-preflight
 fail() {
@@ -90,6 +92,8 @@ install-offline)
   chmod 0755 /usr/sbin/policy-rc.d
   phase=disable-incus-services
   systemctl mask incus.service incus.socket incus-startup.service incus-user.service incus-user.socket
+  systemctl mask zfs.target zfs-load-module.service zfs-import-cache.service zfs-import-scan.service \
+    zfs-mount.service zfs-share.service zfs-volume-wait.service
   phase=install-offline-packages
   echo "Stage inside VM: installing only preverified .deb files with network absent"
   set --
@@ -113,26 +117,79 @@ install-offline)
   offline_apt --simulate --no-download install "$@"
   printf 'GCC_VM_NATIVE_PROGRESS exact-baseline-preflight-pass\n'
   phase=install-offline-packages
+  # DKMS 3.2.2 common.postinst checks this before adding/building modules.
+  # Defer compilation to an explicit ABI-bound stage; don't edit the package.
+  mkdir -p /etc/dkms
+  test ! -e "$dkms_flag"
+  test ! -L "$dkms_flag"
+  (set -C; : > "$dkms_flag")
   printf 'GCC_VM_NATIVE_PROGRESS apt-enter\n'
   offline_apt install "$@"
   printf 'GCC_VM_NATIVE_PROGRESS apt-exit\n'
   assert_packages
   test -s "/boot/vmlinuz-$abi"
   test -d "/lib/modules/$abi/build"
-  phase=build-dkms
-  echo "Stage inside VM: match DKMS build to exact guest kernel ABI"
-  dkms autoinstall -k "$abi"
-  printf 'GCC_VM_NATIVE_PROGRESS dkms-exit\n'
-  set -- $(modinfo -k "$abi" -F vermagic zfs)
-  test "$1" = "$abi"
+  phase=assert-deferred-dkms
+  test -f "$dkms_flag"
+  test -s "/usr/src/zfs-$dkms_version/dkms.conf"
+  test ! -e "/var/lib/dkms/zfs/$dkms_version/source"
   grep -Fq "$abi" /boot/grub/grub.cfg
   phase=poweroff-after-install
   cd /
   umount "$media"
-  rm /usr/sbin/policy-rc.d
-  touch "$state/closure-installed"
+  touch "$state/closure-prepared"
   sync
   echo GCC_VM_SIGNED_NATIVE_PACKAGES_INSTALLED
+  systemctl --no-block poweroff
+  ;;
+build-module)
+  phase=verify-build-enclosure
+  test -f "$state/closure-prepared"
+  test ! -e "$state/closure-installed"
+  test ! -e /dev/sr0
+  test ! -e /dev/vdb
+  test "$(uname -r)" = "$abi"
+  test -f "$dkms_flag"
+  test -s "/usr/src/zfs-$dkms_version/dkms.conf"
+  test ! -e "/var/lib/dkms/zfs/$dkms_version/source"
+  assert_packages
+  phase=register-dkms
+  dkms add -m zfs -v "$dkms_version"
+  phase=build-dkms
+  dkms_builddir="/var/lib/dkms/zfs/$dkms_version/build"
+  printf 'GCC_VM_NATIVE_PROGRESS dkms-build-enter\n'
+  dkms build -m zfs -v "$dkms_version" -k "$abi" &
+  compile_pid=$!
+  (
+    elapsed=0
+    while kill -0 "$compile_pid" 2>/dev/null; do
+      sleep 60
+      kill -0 "$compile_pid" 2>/dev/null || break
+      elapsed=$((elapsed + 60))
+      conf_bytes=$(stat -c %s "$dkms_builddir/config.log" 2>/dev/null || printf 0)
+      make_bytes=$(stat -c %s "$dkms_builddir/make.log" 2>/dev/null || printf 0)
+      printf 'GCC_VM_DKMS_PROGRESS elapsed=%ss config=%s make=%s\n' "$elapsed" "$conf_bytes" "$make_bytes"
+    done
+  ) &
+  watch_pid=$!
+  if wait "$compile_pid"; then rc=0; else rc=$?; fi
+  kill "$watch_pid" 2>/dev/null || :
+  wait "$watch_pid" 2>/dev/null || :
+  if test "$rc" -ne 0; then
+    tail -n 40 "$dkms_builddir/make.log" >&2 || :
+    exit "$rc"
+  fi
+  printf 'GCC_VM_NATIVE_PROGRESS dkms-build-exit\n'
+  phase=install-dkms
+  dkms install -m zfs -v "$dkms_version" -k "$abi"
+  set -- $(modinfo -k "$abi" -F vermagic zfs)
+  test "$1" = "$abi"
+  printf 'GCC_VM_NATIVE_PROGRESS dkms-exit\n'
+  phase=poweroff-after-dkms
+  rm /usr/sbin/policy-rc.d "$dkms_flag"
+  touch "$state/closure-installed"
+  sync
+  echo GCC_VM_NATIVE_DKMS_INSTALLED
   systemctl --no-block poweroff
   ;;
 check-kernel)
@@ -144,6 +201,7 @@ check-kernel)
   set -- $(modinfo -F vermagic zfs)
   test "$1" = "$abi"
   phase=verify-vm-local-zfs
+  test ! -e /dev/zfs
   modprobe zfs
   test -c /dev/zfs
   test -r /sys/class/misc/zfs/dev
