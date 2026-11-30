@@ -7,6 +7,11 @@ export LC_ALL=C
 [[ ${GITHUB_EVENT_NAME:-} == pull_request || ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]]
 : "${RUNNER_TEMP:?}"
 [[ $RUNNER_TEMP == /* && -d $RUNNER_TEMP && ! -L $RUNNER_TEMP ]]
+case "${1:-}" in
+  '') [[ $# == 0 ]] || exit 2; mode=boot ;;
+  --persistent-root) [[ $# == 1 ]] || exit 2; mode=persistent-root ;;
+  *) exit 2 ;;
+esac
 repo=$(cd "$(dirname "$0")" && pwd -P)
 tmp=$(mktemp -d "$RUNNER_TEMP/gcc-vm-preflight.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
@@ -112,4 +117,8 @@ get "$iso" 180 1073741824
 sha512sum --check --strict selected.sha512
 timeout 30 xorriso -osirrox on -indev "$iso" -extract /install.amd/vmlinuz kernel -extract /install.amd/initrd.gz initrd.gz
 [[ -s kernel && -s initrd.gz ]]
-python3 "$repo/check-software-vm-boot.py"
+if [[ $mode == persistent-root ]]; then
+  python3 "$repo/install-software-vm-root.py" "$iso"
+else
+  python3 "$repo/check-software-vm-boot.py"
+fi
