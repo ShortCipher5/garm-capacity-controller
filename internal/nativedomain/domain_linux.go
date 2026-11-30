@@ -49,6 +49,8 @@ type Domain struct {
 	pidfdMu         sync.Mutex
 	birth           Birth
 	directory       string
+	directories     privateDomainDirectories
+	pathInvalid     atomic.Bool
 	pid             int
 	startTime       string
 	dead            atomic.Bool
@@ -116,6 +118,10 @@ func StartFresh(ctx context.Context, directory, executable, launcher string) (*D
 	if os.Mkdir(filepath.Join(directory, "tmp"), 0700) != nil {
 		return nil, ErrUnknown
 	}
+	directories, err := readPrivateDomainDirectories(directory, 0)
+	if err != nil {
+		return nil, ErrUnknown
+	}
 	// The open executable descriptor prevents pathname replacement between hash
 	// and exec. Root changing the underlying inode is outside the threat model.
 	cmd := exec.Command("/proc/self/fd/4")
@@ -133,7 +139,7 @@ func StartFresh(ctx context.Context, directory, executable, launcher string) (*D
 	if err = cmd.Start(); err != nil {
 		return nil, ErrUnknown
 	}
-	d := &Domain{cgroupNamespace: namespace, birth: birth, directory: directory, pid: cmd.Process.Pid, pidfd: pidfd, done: make(chan struct{})}
+	d := &Domain{cgroupNamespace: namespace, birth: birth, directory: directory, directories: directories, pid: cmd.Process.Pid, pidfd: pidfd, done: make(chan struct{})}
 	if pidfd < 0 {
 		go func() { _ = cmd.Wait() }()
 		return nil, ErrUnknown
@@ -256,12 +262,51 @@ func processStart(pid int) (string, error) {
 	return fields[19], nil
 }
 
+// privateDomainDirectories protects the local socket boundary against a
+// misconfigured or substituted path. It does not certify that a previous
+// instant was private, or extend continuity past this live launch.
+type privateDomainDirectories struct {
+	outer, incus os.FileInfo
+}
+
+func readPrivateDomainDirectories(path string, uid uint32) (privateDomainDirectories, error) {
+	outer, err := os.Lstat(path)
+	if err != nil || !privateDirectoryOwner(outer, uid) || outer.Mode().Perm() != 0700 {
+		return privateDomainDirectories{}, ErrDomain
+	}
+	incus, err := os.Lstat(filepath.Join(path, "incus"))
+	if err != nil || !privateDirectoryOwner(incus, uid) || incus.Mode().Perm()&0022 != 0 {
+		return privateDomainDirectories{}, ErrDomain
+	}
+	return privateDomainDirectories{outer: outer, incus: incus}, nil
+}
+
+func privateDirectoryOwner(info os.FileInfo, uid uint32) bool {
+	if !info.IsDir() {
+		return false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Uid == uid
+}
+
+func (p privateDomainDirectories) matches(observed privateDomainDirectories) bool {
+	return p.outer != nil && p.incus != nil && observed.outer != nil && observed.incus != nil &&
+		os.SameFile(p.outer, observed.outer) && os.SameFile(p.incus, observed.incus)
+}
+
 func (d *Domain) dial(ctx context.Context, network, address string) (net.Conn, error) {
-	if d == nil || !d.alive() || d.pid <= 0 || d.startTime == "" {
+	if d == nil || d.pathInvalid.Load() || !d.alive() || d.pid <= 0 || d.startTime == "" {
 		return nil, ErrUnknown
 	}
 	start, err := processStart(d.pid)
 	if err != nil || start != d.startTime {
+		return nil, ErrUnknown
+	}
+	// A mode/inode change can expose the privileged socket. Quarantine this
+	// live owner permanently rather than resuming after a chmod or rename.
+	directories, err := readPrivateDomainDirectories(d.directory, 0)
+	if err != nil || !d.directories.matches(directories) || securePath(filepath.Dir(d.directory), true) != nil {
+		d.pathInvalid.Store(true)
 		return nil, ErrUnknown
 	}
 	// No caller-supplied URL/host can select another daemon or network listener.
