@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,6 +43,48 @@ type PublicationFileStore struct {
 type publicationStoreState struct {
 	Format       string              `json:"format"`
 	Publications []StoredPublication `json:"publications"`
+}
+
+// UnmarshalJSON preserves the v1 snapshot field layout but requires a
+// uniquely present numeric Retry in a retained report. A missing or null field
+// must not be promoted to evidence of an initial execution on restart.
+func (r *StoredReport) UnmarshalJSON(raw []byte) error {
+	// encoding/json would accept a lone case alias for Retry. Scan only
+	// object keys at this level; nested keys and text must not count. The
+	// caller bounds the snapshot, and RawMessage reuses its scratch buffer.
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+		return ErrReportStore
+	}
+	seen := false
+	var scratch json.RawMessage
+	for d.More() {
+		tok, err := d.Token()
+		key, ok := tok.(string)
+		if err != nil || !ok || d.Decode(&scratch) != nil {
+			return ErrReportStore
+		}
+		if strings.EqualFold(key, "Retry") {
+			if key != "Retry" || seen || bytes.Equal(bytes.TrimSpace(scratch), []byte("null")) {
+				return ErrReportStore
+			}
+			seen = true
+		}
+	}
+	if !seen {
+		return ErrReportStore
+	}
+	// Use the native field types (including uint16), retaining the store's
+	// unknown-field refusal inside nested reports and case observations.
+	type reportFields StoredReport
+	var fields reportFields
+	d = json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&fields); err != nil {
+		return ErrReportStore
+	}
+	*r = StoredReport(fields)
+	return nil
 }
 
 // OpenPublicationStore opens (or initializes) one private local snapshot

@@ -89,6 +89,14 @@ unknown. When job/shard/retry provenance is unavailable, publish only a
 metadata row, without job, entry or case claims. This does not change the
 format of valid manifests.
 
+On reopen, the v1 publication snapshot still uses its original capitalized
+`Retry` field. A missing, null or repeated retry is rejected without rewriting
+the snapshot. An already normalized `Retry: 0` from an older ingestion cannot
+distinguish an explicit zero from one supplied by the old decoder. Preserve
+ambiguous snapshots for review, do not use those rows as proof of a first
+execution, and reingest only from independently established producer, shard
+and retry evidence. There is no automatic repair.
+
 The contract is opt-in and fail-closed:
 
 - A row without a complete job-level claim is **metadata only**. It is never

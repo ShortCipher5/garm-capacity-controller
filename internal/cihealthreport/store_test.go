@@ -3,6 +3,7 @@ package cihealthreport
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -113,6 +114,65 @@ func TestStoreRefusesInvalidShardOwnershipOnSaveAndReopen(t *testing.T) {
 				t.Fatalf("refused snapshot should be untouched: %v", err)
 			}
 		})
+	}
+}
+
+func TestReportSnapshotRequiresExplicitFrameworkRetry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "reports.json")
+	store, err := OpenPublicationStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := fixturePublication(t, fixtureAttemptKey, fixtureArtifact{id: 500, job: 9001, shard: "unit"})
+	if _, err := store.SavePublication(t.Context(), pub); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wire, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const exact = `"Retry":0,`
+	if strings.Count(string(wire), exact) != 1 {
+		t.Fatal("expected one explicit capitalized Retry field in persisted format")
+	}
+	for name, replacement := range map[string]string{
+		"lone lowercase": `"retry":0,`, "lone mixed case": `"ReTry":0,`,
+		"omitted": "", "null": `"Retry":null,`, "duplicate": `"Retry":0,"Retry":1,`,
+		"folded duplicate": `"Retry":0,"retry":0,`, "wrong type": `"Retry":"0",`,
+		"overflow": `"Retry":65536,`, "unknown field": `"Foreign":false,"Retry":0,`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := strings.Replace(string(wire), exact, replacement, 1)
+			if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := OpenPublicationStore(path); got != nil || !errors.Is(err, ErrReportStore) {
+				t.Fatalf("unexpected reopened snapshot or error: store=%v err=%v", got, err)
+			}
+			if after, err := os.ReadFile(path); err != nil || string(after) != bad {
+				t.Fatalf("refused snapshot changed: %v", err)
+			}
+		})
+	}
+	for _, retry := range []uint16{0, 1, 65535} {
+		valid := strings.Replace(string(wire), exact, fmt.Sprintf(`"Retry":%d,`, retry), 1)
+		if err := os.WriteFile(path, []byte(valid), 0600); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := OpenPublicationStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, found, err := reopened.LoadPublication(t.Context(), fixtureAttemptKey)
+		if err != nil || !found || len(got.Reports) != 1 || got.Reports[0].Retry != retry {
+			t.Fatalf("explicit retry %d not retained: found=%v err=%v", retry, found, err)
+		}
+		if err := reopened.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
