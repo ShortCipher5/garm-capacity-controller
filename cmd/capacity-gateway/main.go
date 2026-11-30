@@ -56,6 +56,7 @@ type configuration struct {
 	NativeStock                   map[string]nativeStockPoolConfiguration  `json:"native_stock,omitempty"`
 	AllocatorAdvisory             *allocatorAdvisoryConfiguration          `json:"allocator_advisory,omitempty"`
 	AllocatorLoop                 *allocatorLoopConfiguration              `json:"allocator_loop,omitempty"`
+	StockApply                    *stockApplyConfiguration                 `json:"stock_apply,omitempty"`
 	StockProviderScopes           []gatewayrpc.StockScope                  `json:"stock_provider_scopes,omitempty"`
 	EnableStockProvider           bool                                     `json:"-"`
 	PreparationPools              map[string]gateway.PreparationPoolPolicy `json:"preparation_pools,omitempty"`
@@ -188,13 +189,19 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 	if config.Admin != nil {
 		config.Admin.jobObserverRuntime = observer
 	}
-	advisory, closeAdvisory, err := configuredAllocatorAdvisory(ctx, config, store)
+	stockApply, closeStockApply, err := configuredStockApply(config.StockApply)
+	if err != nil {
+		return err
+	}
+	defer closeStockApply()
+	advisory, closeAdvisory, err := configuredAllocatorAdvisory(ctx, config, store, stockApply)
 	if err != nil {
 		return err
 	}
 	defer closeAdvisory()
 	if config.Admin != nil {
 		config.Admin.allocatorAdvisory = advisory
+		config.Admin.stockApplyRuntime = stockApply
 	}
 	allocator, closeAllocator, err := startConfiguredAllocatorLoop(ctx, config, store)
 	if err != nil {

@@ -25,6 +25,10 @@ RUN CGO_ENABLED=1 go build -trimpath -buildvcs=false -o /out/capacity-provider .
 # Local recovery tooling is packaged separately, never started with the gateway.
 RUN CGO_ENABLED=1 go build -trimpath -buildvcs=false -o /out/capacity-ledger ./cmd/capacity-ledger
 RUN CGO_ENABLED=1 go build -trimpath -buildvcs=false -o /out/capacity-native-bundle ./cmd/capacity-native-bundle
+# The stock-apply recovery CLI refuses unqualified writes itself; it ships next
+# to the other binaries for local operator use only and is never executed by
+# the gateway entrypoint.
+RUN CGO_ENABLED=1 go build -trimpath -buildvcs=false -o /out/capacity-stock-recovery ./cmd/capacity-stock-recovery
 
 # Owner and helper artifacts are exported, never executed in the build or by an
 # image ENTRYPOINT. CGO stays enabled for the shared canonical SQLite dependency.
@@ -125,6 +129,7 @@ CMD []
 
 FROM runtime-base AS gateway
 COPY --from=go-build --chmod=0555 /out/capacity-gateway /usr/local/bin/capacity-gateway
+COPY --from=go-build --chmod=0555 /out/capacity-stock-recovery /usr/local/bin/capacity-stock-recovery
 COPY --from=web-build /src/web/dist /usr/local/share/capacity-admin
 ENTRYPOINT ["/usr/local/bin/capacity-gateway"]
 CMD ["-config", "/run/capacity-private/gateway.local.json"]

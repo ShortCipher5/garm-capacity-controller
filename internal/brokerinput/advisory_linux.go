@@ -46,6 +46,18 @@ func NewAdvisoryReaderWithAllocatorProposal(store *admission.SQLiteStore, source
 	}
 	return r, err
 }
+
+// WithStockApplyGate connects the durable stock-apply admission verdict used
+// to veto new stock maximum proposals while the exact reviewed scope is
+// paused or holds an unresolved operation. It adds no writer, poller or
+// activation: a nil gate vetoes nothing, and any non-nil verdict error vetoes
+// proposals with the existing visible reason codes.
+func (r *AdvisoryReader) WithStockApplyGate(gate StockApplyGate) *AdvisoryReader {
+	if r != nil && r.reader != nil {
+		r.reader.stockApplyGate = gate
+	}
+	return r
+}
 func newAdvisoryReader(store *admission.SQLiteStore, source *garmapi.DemandClient, preview bool) (*AdvisoryReader, error) {
 	if store == nil || source == nil {
 		return nil, capacitybroker.ErrSnapshot

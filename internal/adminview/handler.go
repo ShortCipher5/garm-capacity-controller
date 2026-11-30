@@ -81,6 +81,7 @@ type Overview struct {
 	GarmManagementAvailable      bool           `json:"garm_management_available"`
 	CIHealthAvailable            bool           `json:"ci_health_available,omitempty"`
 	CIHealthSizingAvailable      bool           `json:"ci_health_sizing_available,omitempty"`
+	StockApplyAvailable          bool           `json:"stock_apply_available,omitempty"`
 	PolicyRevision               string         `json:"policy_revision"`
 	ManagementEnabled            bool           `json:"management_enabled"`
 	Mode                         string         `json:"mode"`
@@ -118,6 +119,7 @@ type Handler struct {
 	brokerProfiles              map[string]BrokerProfileRecipe
 	allocatorStatus             AllocatorStatusSource
 	allocatorPlan               allocatorPlanSource
+	stockApply                  StockApplyViewSource
 	rotation                    *firstboot.ManagedRotationService
 	rotationHash                [32]byte
 	firstboot                   *firstboot.Service
@@ -214,6 +216,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/admin/api/v1/allocator-plan" {
 		h.serveAllocatorPlan(w, r)
 		return
+	}
+	if r.URL.Path == "/admin/api/v1/stock-apply" {
+		if h.stockApply != nil {
+			h.serveStockApply(w, r)
+			return
+		}
 	}
 	if r.URL.Path == "/admin/api/v1/native-retirement-status" {
 		h.serveNativeRetirementStatus(w, r)
@@ -367,6 +375,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		view.OnboardingPreflightAvailable = h.onboarding != nil
 		view.CIHealthAvailable = h.ciHealth.Load() != nil
 		view.CIHealthSizingAvailable = h.ciSizing.Load() != nil
+		view.StockApplyAvailable = h.stockApply != nil
 		h.attachRunnerDiskHealth(&view)
 		data, err := json.Marshal(view)
 		if err != nil || len(data) > 2<<20 {

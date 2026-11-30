@@ -37,12 +37,18 @@ interface registry is empty on purpose: every production claim fails closed.
 
 ## What the authenticated dashboard shows
 
-The repository policy area explains that stock settings apply and its
-operation status are unavailable here. It does not poll a status route,
-open a journal, or derive charge, pause, or readiness from another
-dashboard endpoint. A missing operation charge is explicitly unknown, not
-zero; if an offline view has a recorded charge, it labels that value as
-last recorded, not current capacity. The dashboard offers no write controls.
+The repository policy area renders stock settings apply and its operation
+status read-only. When the gateway is configured with the owner-private
+stock-apply journal (`stock_apply` journal/lineage/identity/scope), the
+dashboard shows the authenticated `/admin/api/v1/stock-apply` snapshot —
+real paused/unresolved/proposed state with every command disabled — and the
+advisory loop consumes the same durable pause/unresolved verdict as a veto
+on new stock maximum proposals. Without that configuration the panel keeps
+its explicit unavailable rendering instead of deriving charge, pause, or
+readiness from another dashboard endpoint; it never opens a journal itself.
+A missing operation charge is explicitly unknown, not zero; if an offline
+view has a recorded charge, it labels that value as last recorded, not
+current capacity. The dashboard offers no write controls.
 
 ### Reading a scoped recovery view
 

@@ -77,7 +77,7 @@ func TestAllocatorProposalNeverImpliesAllocatorLoop(t *testing.T) {
 	stop()
 	loop, closeAdvisory, err := configuredAllocatorAdvisory(context.Background(), configuration{
 		AllocatorLoop: &allocatorLoopConfiguration{RepositoryIDs: []string{"repo"}, IntervalSeconds: 60, GrantTTLSeconds: 60},
-	}, nil)
+	}, nil, nil)
 	if err != nil || loop != nil {
 		t.Fatal("allocator loop configuration reached the advisory reader", loop, err)
 	}

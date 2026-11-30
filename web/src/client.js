@@ -1,5 +1,6 @@
 import {validateOverhead} from "./overhead.js";
 import {validateDemandObserverStatus} from "./demand-observer-status.js";
+import { stockApplyView } from "./stock-apply-view.js";
 import { mixHost, validateMixView } from "./runner-mix-client.js";
 import {validateCollectionView,validateEnrollmentView} from "./native-setup-client.js";
 import {validateNativeRetirementStatus} from "./native-retirement-status.js";
@@ -42,6 +43,7 @@ export function validateOverview(value) {
     !bool(value.management_enabled) ||
     (Object.hasOwn(value, "ci_health_available") && !bool(value.ci_health_available)) ||
     (Object.hasOwn(value, "ci_health_sizing_available") && !bool(value.ci_health_sizing_available)) ||
+    (Object.hasOwn(value, "stock_apply_available") && !bool(value.stock_apply_available)) ||
     typeof value.policy_revision !== "string" ||
     !/^[0-9a-f]{64}$/.test(value.policy_revision) ||
     !bool(value.experimental_provisioning_enabled) ||
@@ -110,6 +112,8 @@ export class ReadSession {
  #collectionGeneration=0;
   #planRequest;
  #planGeneration=0;
+ #stockApplyRequest;
+ #stockApplyGeneration=0;
   #retirementRequest;
   #retirementGeneration=0;
   #allocatorRequest;
@@ -153,6 +157,7 @@ export class ReadSession {
  this.#collectionGeneration++;this.#collectionRequest?.abort();this.#collectionRequest=undefined;
     this.#retirementGeneration++;this.#retirementRequest?.abort();this.#retirementRequest=undefined;
  this.#planGeneration++;this.#planRequest?.abort();this.#planRequest=undefined;
+ this.#stockApplyGeneration++;this.#stockApplyRequest?.abort();this.#stockApplyRequest=undefined;
     this.#allocatorGeneration++; this.#allocatorRequest?.abort(); this.#allocatorRequest=undefined;
     this.#entityGeneration++;
     this.#entityRequest?.abort();
@@ -467,6 +472,22 @@ export class ReadSession {
       if(!response.ok)throw new Error('Allocator status unavailable.');
       const result=validateAllocatorStatus(await response.json());
       if(generation!==this.#allocatorGeneration||controller.signal.aborted)throw new SessionEnded();
+      return result;
+    } finally {clearTimeout(timeout);signal?.removeEventListener('abort',abort);}
+  }
+  async stockApplySnapshot({signal}={}) {
+    if(!this.#token) throw new SessionEnded();
+    this.#stockApplyRequest?.abort(); const generation=++this.#stockApplyGeneration;
+    const controller=new AbortController();this.#stockApplyRequest=controller;
+    const abort=()=>controller.abort();signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted)abort();
+    const timeout=setTimeout(abort,15000);
+    try {
+      const response=await this.fetcher('/admin/api/v1/stock-apply',{method:'GET',headers:{Authorization:`Bearer ${this.#token}`,Accept:'application/json'},credentials:'omit',cache:'no-store',redirect:'error',signal:controller.signal});
+      if(generation!==this.#stockApplyGeneration||controller.signal.aborted)throw new SessionEnded();
+      if(response.status===401){this.disconnect();throw new SessionEnded('Read authorization ended. Reconnect to the admin service.');}
+      if(!response.ok)throw new Error('Stock apply controller status unavailable.');
+      const result=stockApplyView(await response.json());
+      if(generation!==this.#stockApplyGeneration||controller.signal.aborted)throw new SessionEnded();
       return result;
     } finally {clearTimeout(timeout);signal?.removeEventListener('abort',abort);}
   }
