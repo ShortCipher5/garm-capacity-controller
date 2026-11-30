@@ -162,7 +162,7 @@ func (f *NativeStock) CreateStockProvider(ctx context.Context, b common.Bootstra
 	}
 	execution := profile.Execution
 	execution.Name = b.Name
-	plan, e := f.store.AdmitStockProviderPlacement(ctx, admission.PlacementRequest{Key: key(f.controller, b.PoolID, b.Name), Pool: b.PoolID, Resources: profile.Resources, Execution: execution, Hosts: hosts, Strategy: "first_fit"}, authority, digest)
+	plan, e := f.store.AwaitStockProviderPlacement(ctx, admission.PlacementRequest{Key: key(f.controller, b.PoolID, b.Name), Pool: b.PoolID, Resources: profile.Resources, Execution: execution, Hosts: hosts, Strategy: "first_fit"}, authority, digest)
 	if e != nil {
 		return empty, ErrUnavailable
 	}

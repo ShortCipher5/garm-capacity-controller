@@ -25,14 +25,15 @@ var ErrFence = errors.New("stale or inactive reconciliation fence")
 // SQLiteStore is a local, single-controller-machine allocation ledger.
 // It is an offline core, not a provider adapter or production enforcement mode.
 type SQLiteStore struct {
-	path        string
-	db          *sql.DB
-	poisoned    atomic.Bool
-	closed      atomic.Bool
-	now         func() time.Time
-	runtimeID   string
-	runtimeFile os.FileInfo
-	initialized bool
+	path         string
+	db           *sql.DB
+	poisoned     atomic.Bool
+	closed       atomic.Bool
+	stockWaiters atomic.Int32
+	now          func() time.Time
+	runtimeID    string
+	runtimeFile  os.FileInfo
+	initialized  bool
 }
 
 const sqliteCurrentVersion = 32

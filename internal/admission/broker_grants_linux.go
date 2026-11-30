@@ -705,7 +705,14 @@ func selectStockGrant(tx *sql.Tx, r PlacementRequest, a StockProviderAuthority, 
 		}
 		return g, nil
 	}
-	return BrokerGrant{}, ErrBrokerGrant
+	// This is a known pre-reservation refusal, unlike a policy, replay,
+	// integrity or uncertain-commit error. Read the grant watermark in this
+	// very transaction so concurrent issuance cannot be missed before waiting.
+	sequence, err := stockGrantWatermark(tx)
+	if err != nil {
+		return BrokerGrant{}, err
+	}
+	return BrokerGrant{}, noRedeemableStockGrant{sequence}
 }
 func subtractGrant(a, b Resources) Resources {
 	return Resources{CPU: a.CPU - b.CPU, RAM: a.RAM - b.RAM, Disk: a.Disk - b.Disk, Runners: a.Runners - b.Runners}
