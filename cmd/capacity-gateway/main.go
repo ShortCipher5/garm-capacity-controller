@@ -45,6 +45,7 @@ type configuration struct {
 	CIHealth                      *ciHealthConfiguration                   `json:"ci_health,omitempty"`
 	EnableCIHealth                bool                                     `json:"-"`
 	EnableCIHealthHistory         bool                                     `json:"-"`
+	EnableCIHealthUsage           bool                                     `json:"-"`
 	RemoteRunnerDisk              *remoteRunnerDiskConfiguration           `json:"remote_runner_disk,omitempty"`
 	EnableRemoteRunnerDisk        bool                                     `json:"-"`
 	DemandObserverConfigFile      string                                   `json:"demand_observer_config_file,omitempty"`
@@ -517,6 +518,7 @@ func main() {
 	configPath := flag.String("config", "", "private gateway configuration file")
 	ciHealth := flag.Bool("allow-ci-health-timing", false, "enable explicitly enrolled read-only GitHub Actions timing observations")
 	ciHealthHistory := flag.Bool("allow-ci-health-retained-history", false, "reopen exactly reviewed dedicated CI history for the existing owner dashboard; never initializes or repairs")
+	ciHealthUsage := flag.Bool("allow-ci-health-usage-attachments", false, "display separately reviewed retained per-job usage attachments beside the owner CI Health timing view; reopens only, never initializes, collects or repairs; requires retained history opt-in")
 	remoteDisk := flag.Bool("allow-remote-runner-disk-telemetry", false, "display separately reviewed remote runner disk readings; never supplies capacity or changes runners")
 	checkConfig := flag.Bool("check-config", false, "check local configuration only; does not establish runtime or deployment readiness")
 	retirement := flag.Bool("allow-experimental-native-retirement", false, "configure canonical STOP/DELETE orchestration; active runtime still refused, no release")
@@ -656,6 +658,7 @@ func main() {
 	config.EnableStockProvider = *stockProvider
 	config.EnableCIHealth = *ciHealth
 	config.EnableCIHealthHistory = *ciHealthHistory
+	config.EnableCIHealthUsage = *ciHealthUsage
 	config.EnableRemoteRunnerDisk = *remoteDisk
 	config.EnableJobObserver = *jobObserver
 	config.EnableNativeRetirement = *retirement
