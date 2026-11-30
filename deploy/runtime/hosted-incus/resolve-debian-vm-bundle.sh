@@ -5,9 +5,11 @@ export LC_ALL=C
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
 [[ ${ImageOS:-} == ubuntu24 && ${RUNNER_ARCH:-} == X64 && $(uname -m) == x86_64 && $(id -u) != 0 ]]
 [[ ${GITHUB_EVENT_NAME:-} == pull_request || ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]]
+baseline=''
 case "${1:-}" in
   '') [[ $# == 0 ]] || exit 2; retain=false ;;
   --retain-for-vm) [[ $# == 1 ]] || exit 2; retain=true ;;
+  --retain-for-vm-status) [[ $# == 2 ]] || exit 2; retain=true; baseline=$2 ;;
   *) exit 2 ;;
 esac
 : "${RUNNER_TEMP:?}"
@@ -44,9 +46,16 @@ cat > sources.list <<EOF
 deb [arch=amd64 signed-by=$work/keys/trixie.gpg] https://deb.debian.org/debian trixie main contrib
 deb [arch=amd64 signed-by=$work/keys/trixie-security.gpg] https://deb.debian.org/debian-security trixie-security main contrib
 EOF
-# An empty, private status file forces apt to resolve the Debian dependency
-# closure independent of packages installed on the Ubuntu GitHub runner.
-: > status
+# Never resolve against the Ubuntu runner. For a native install use the
+# exact already-installed Debian status, including its reverse dependencies.
+if [[ -n $baseline ]]; then
+  [[ $baseline == "$RUNNER_TEMP"/gcc-vm-preflight.*/guest-dpkg.status ]]
+  [[ -f $baseline && ! -L $baseline && $(stat -c '%s' "$baseline") -ge 1024 && $(stat -c '%s' "$baseline") -lt 2097152 ]]
+  cp -- "$baseline" status
+  sha256sum < status | cut -d ' ' -f 1 > provenance/baseline.sha256
+else
+  : > status
+fi
 cat > apt.conf <<EOF
 Dir::Etc::parts "/dev/null";
 Dir::Etc::main "/dev/null";
@@ -86,6 +95,18 @@ timeout 170 apt-get -o APT::Update::Error-Mode=any update
 timeout 45 apt-get --simulate --no-install-recommends --no-remove install "${spec[@]}" > provenance/apt-plan.txt
 timeout 430 apt-get --download-only --yes --no-install-recommends --no-remove install "${spec[@]}"
 python3 "$script_dir/verify-debian-vm-bundle.py" "$work"
+if [[ -n $baseline ]]; then
+  mkdir -m 700 offline-lists
+  # Independently require the exact local .debs, with no package sources.
+  # This catches solving/transport divergence before the guest is restarted.
+  if ! timeout 45 apt-get -q -o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=/dev/null \
+    -o "Dir::State::lists=$work/offline-lists" --simulate --no-download --no-install-recommends \
+    --no-remove --yes install "$work"/archive/*.deb > provenance/offline-apt-plan.txt 2>&1; then
+    tail -n 45 provenance/offline-apt-plan.txt >&2
+    exit 1
+  fi
+  printf 'PASS: signed archives alone resolve against the exact installed guest baseline\n'
+fi
 # The next same-job VM stage can attach work/archive/ and work/provenance/ as
 # read-only offline media after verification. This preflight exports no .deb.
 if [[ $retain == true ]]; then

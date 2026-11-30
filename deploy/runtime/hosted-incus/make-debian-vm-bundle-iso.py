@@ -43,11 +43,14 @@ def main():
         "trixie.InRelease", "trixie-security.InRelease", "trixie.gpg", "trixie-security.gpg",
         "audit-trixie.gpg", "audit-trixie-security.gpg", "trixie-main-Packages", "trixie-contrib-Packages",
         "trixie-security-main-Packages", "trixie-security-contrib-Packages", "verified.lock.json",
-        "requested.lock", "apt-plan.txt",
+        "requested.lock", "apt-plan.txt", "baseline.sha256", "offline-apt-plan.txt",
     }
     tracked = {"trixie.InRelease", "trixie-security.InRelease", "trixie-main-Packages", "trixie-contrib-Packages",
                "trixie-security-main-Packages", "verified.lock.json", "requested.lock"}
     files = list((bundle / "provenance").iterdir())
+    observed_names = {p.name for p in files}
+    if {"baseline.sha256", "offline-apt-plan.txt"} & observed_names:
+        check({"baseline.sha256", "offline-apt-plan.txt"} <= observed_names, "incomplete baseline audit evidence")
     check(tracked.issubset({p.name for p in files}) and all(
         p.name in names and p.is_file() and not p.is_symlink() for p in files), "unexpected audit file set")
     with (bundle / "SHA256SUMS").open("x") as f:

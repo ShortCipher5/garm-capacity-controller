@@ -10,6 +10,7 @@ export LC_ALL=C
 case "${1:-}" in
   '') [[ $# == 0 ]] || exit 2; mode=boot ;;
   --persistent-root) [[ $# == 1 ]] || exit 2; mode=persistent-root ;;
+  --native-packages) [[ $# == 1 ]] || exit 2; mode=native-packages ;;
   *) exit 2 ;;
 esac
 repo=$(cd "$(dirname "$0")" && pwd -P)
@@ -119,6 +120,8 @@ timeout 30 xorriso -osirrox on -indev "$iso" -extract /install.amd/vmlinuz kerne
 [[ -s kernel && -s initrd.gz ]]
 if [[ $mode == persistent-root ]]; then
   python3 "$repo/install-software-vm-root.py" "$iso"
+elif [[ $mode == native-packages ]]; then
+  python3 "$repo/install-software-vm-root.py" "$iso" --native-packages
 else
   python3 "$repo/check-software-vm-boot.py"
 fi
