@@ -33,6 +33,22 @@ assert_packages() {
   test "$(dpkg-query -W -f='${Version}' incus-base)" = "$incus"
   test "$(dpkg-query -W -f='${Version}' incus-client)" = "$incus"
 }
+dkms_module_file() {
+  module_file=$(modinfo -k "$abi" -n zfs)
+  dkms_root=$(readlink -f "/lib/modules/$abi/updates/dkms")
+  module_file=$(readlink -f "$module_file")
+  case "$module_file" in "$dkms_root/zfs.ko"|"$dkms_root/zfs.ko".*) ;; *) return 1 ;; esac
+  test -f "$module_file" && test -s "$module_file" || return 1
+  printf '%s\n' "$module_file"
+}
+ensure_zfs_loaded() {
+  if test -d "$1"; then
+    printf '%s\n' autoloaded
+  else
+    "$2" zfs || return $?
+    printf '%s\n' explicitly-loaded
+  fi
+}
 case "$1" in
 capture-baseline)
   phase=baseline-device-present
@@ -182,8 +198,12 @@ build-module)
   printf 'GCC_VM_NATIVE_PROGRESS dkms-build-exit\n'
   phase=install-dkms
   dkms install -m zfs -v "$dkms_version" -k "$abi"
-  set -- $(modinfo -k "$abi" -F vermagic zfs)
+  phase=record-installed-zfs-module
+  module_file=$(dkms_module_file)
+  set -- $(modinfo -F vermagic "$module_file")
   test "$1" = "$abi"
+  sha256sum < "$module_file" | cut -d ' ' -f 1 > "$state/dkms-zfs.sha256"
+  grep -Exq '[a-f0-9]{64}' "$state/dkms-zfs.sha256"
   printf 'GCC_VM_NATIVE_PROGRESS dkms-exit\n'
   phase=poweroff-after-dkms
   rm /usr/sbin/policy-rc.d "$dkms_flag"
@@ -198,18 +218,42 @@ check-kernel)
   test ! -e /dev/sr0
   test "$(uname -r)" = "$abi"
   assert_packages
-  set -- $(modinfo -F vermagic zfs)
+  phase=verify-dkms-file
+  module_file=$(dkms_module_file)
+  set -- $(modinfo -F vermagic "$module_file")
   test "$1" = "$abi"
-  phase=verify-vm-local-zfs
-  test ! -e /dev/zfs
-  modprobe zfs
+  grep -Exq '[a-f0-9]{64}' "$state/dkms-zfs.sha256"
+  test "$(sha256sum < "$module_file" | cut -d ' ' -f 1)" = "$(cat "$state/dkms-zfs.sha256")"
+  # Debian's modules-load.d can load this module during kernel boot even
+  # with ZFS services masked. Both legitimate paths require the same proof.
+  phase=load-exact-zfs-module
+  load_mode=$(ensure_zfs_loaded /sys/module/zfs modprobe)
+  printf 'GCC_VM_NATIVE_PROGRESS zfs-%s\n' "$load_mode"
+  phase=verify-live-zfs-module
+  test "$(cat /sys/module/zfs/initstate)" = live
+  installed_version=$(modinfo -F version "$module_file")
+  test -n "$installed_version"
+  test "$(cat /sys/module/zfs/version)" = "$installed_version"
+  installed_srcversion=$(modinfo -F srcversion "$module_file")
+  if test -n "$installed_srcversion" || test -e /sys/module/zfs/srcversion; then
+    test -n "$installed_srcversion"
+    test "$(cat /sys/module/zfs/srcversion)" = "$installed_srcversion"
+  fi
+  phase=verify-zfs-character-device
   test -c /dev/zfs
+  test ! -L /dev/zfs
   test -r /sys/class/misc/zfs/dev
   major=$(stat -Lc %t /dev/zfs)
   minor=$(stat -Lc %T /dev/zfs)
-  test "$(printf '%d:%d' "0x$major" "0x$minor")" = "$(cat /sys/class/misc/zfs/dev)"
-  zfs version | tee "$state/zfs-version"
+  device_id=$(printf '%d:%d' "0x$major" "0x$minor")
+  test "$device_id" = "$(cat /sys/class/misc/zfs/dev)"
+  test -L "/sys/dev/char/$device_id"
+  test "$(readlink -f "/sys/dev/char/$device_id")" = "$(readlink -f /sys/class/misc/zfs)"
+  phase=verify-zfs-versions
+  zfs version > "$state/zfs-version"
+  cat "$state/zfs-version"
   test "$(cat "$state/zfs-version")" = "$(printf 'zfs-%s\nzfs-kmod-%s' "$zfs" "$zfs")"
+  phase=verify-no-incus-sockets
   test ! -e /var/lib/incus/unix.socket
   test ! -e /run/incus/unix.socket
   test ! -e /var/lib/incus/unix.socket.user

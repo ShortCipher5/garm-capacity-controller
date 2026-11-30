@@ -226,7 +226,7 @@ def run_guest(args, marker, seconds, *, installer=False, require_poweroff=True):
                         for line in tail.splitlines(keepends=True):
                             key = bytes(line).strip()
                             if line.endswith(b"\n") and re.fullmatch(
-                                rb"(?:GCC_VM_NATIVE_PROGRESS (?:noninteractive-guest-ready|exact-baseline-preflight-pass|apt-enter|apt-exit|dkms-build-enter|dkms-build-exit|dkms-exit|zfs-module-verified)|GCC_VM_DKMS_PROGRESS elapsed=[0-9]{1,5}s config=[0-9]{1,10} make=[0-9]{1,10})",
+                                rb"(?:GCC_VM_NATIVE_PROGRESS (?:noninteractive-guest-ready|exact-baseline-preflight-pass|apt-enter|apt-exit|dkms-build-enter|dkms-build-exit|dkms-exit|zfs-autoloaded|zfs-explicitly-loaded|zfs-module-verified)|GCC_VM_DKMS_PROGRESS elapsed=[0-9]{1,5}s config=[0-9]{1,10} make=[0-9]{1,10})",
                                 key,
                             ) and key not in printed_native_progress:
                                 print(key.decode("ascii"), flush=True)

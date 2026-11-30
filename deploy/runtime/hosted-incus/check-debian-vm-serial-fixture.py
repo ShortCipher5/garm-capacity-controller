@@ -284,7 +284,7 @@ assert guest.count('  dkms build -m zfs -v "$dkms_version" -k "$abi"') == 1
 assert guest.count('  dkms install -m zfs -v "$dkms_version" -k "$abi"') == 1
 assert 'dkms autoinstall' not in guest
 assert guest.index('  test "$(uname -r)" = "$abi"', guest.index("\nbuild-module)")) < build
-assert guest.index("  echo GCC_VM_NATIVE_DKMS_INSTALLED") < guest.index("  modprobe zfs")
+assert guest.index("  echo GCC_VM_NATIVE_DKMS_INSTALLED") < guest.index("  load_mode=$(ensure_zfs_loaded")
 progress = b"GCC_VM_DKMS_PROGRESS elapsed=60s config=128 make=512"
 chunks.clear()
 stdout = io.StringIO()
@@ -295,3 +295,41 @@ with redirect_stdout(stdout):
               re.compile(rb"GCC_VM_NATIVE_DKMS_INSTALLED"), 10)
 assert stdout.getvalue().encode("ascii").splitlines() == [progress]
 print("PASS: isolated exact-ABI DKMS phase, pipeline/witness ordering and bounded numeric progress")
+
+# Exercise both paths through the actual shell helper with an inert fake
+# loader and no host module or device operations.
+helpers = re.search(r"(?m)^ensure_zfs_loaded\(\) \{\n(?:.+\n)*?^\}\n", guest)
+assert helpers is not None
+with tempfile.TemporaryDirectory(prefix="gcc-zfs-autoload-") as folder:
+    root = Path(folder)
+    live = root / "live"
+    trace = root / "load-trace"
+    live.mkdir()
+    def loader(mode):
+        command = helpers[0] + '''
+set -eu
+stub_loader() {
+  test "$1" = zfs
+  printf '%s\n' "$1" > "$trace"
+  return "$result"
+}
+ensure_zfs_loaded "$1" stub_loader
+'''
+        return subprocess.run(("/bin/sh", "-c", command, "fixture", str(live)),
+                              env={"PATH": "/usr/bin:/bin", "trace": str(trace), "result": str(mode)},
+                              text=True, capture_output=True, timeout=5)
+
+    observed = loader(27)
+    assert (observed.returncode, observed.stdout) == (0, "autoloaded\n")
+    assert not trace.exists()
+    live.rmdir()
+    observed = loader(0)
+    assert (observed.returncode, observed.stdout) == (0, "explicitly-loaded\n")
+    assert trace.read_text() == "zfs\n"
+    observed = loader(27)
+    assert (observed.returncode, observed.stdout) == (27, "")
+    assert "test ! -e /dev/zfs" not in guest[guest.index("\ncheck-kernel)"):]
+    assert guest.index('touch "$state/closure-installed"') > guest.index('"$state/dkms-zfs.sha256"')
+    assert 'test "$(cat /sys/module/zfs/version)" = "$installed_version"' in guest
+    assert '"/sys/dev/char/$device_id"' in guest
+print("PASS: preloaded and explicit ZFS branches are equivalent and loader failure stays fatal")
