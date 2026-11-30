@@ -1,0 +1,43 @@
+name: experimental-modern-zfs-artifact
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/experimental-modern-zfs-artifact.yml
+      - deploy/runtime/hosted-incus/exact-noble-modern-artifact.sh
+      - deploy/runtime/hosted-incus/install-noble-incus-702.sh
+      - internal/nativezfs/**
+      - internal/nativequota/**
+permissions:
+  contents: read
+concurrency:
+  group: experimental-modern-zfs-artifact-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  artifact-primitives:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Compile actual native helpers and hosted diagnostic
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go test -c -o "$RUNNER_TEMP/gcc-modern-artifact.test" ./internal/nativezfs
+          go build -o "$RUNNER_TEMP/gcc-modern-zfs-exec" ./cmd/capacity-native-zfs-exec
+          go build -o "$RUNNER_TEMP/gcc-modern-quota-read" ./cmd/capacity-quota-read
+      - name: Exercise modern OpenZFS artifact primitives on disposable storage
+        run: |
+          bash deploy/runtime/hosted-incus/exact-noble-modern-artifact.sh \
+            "$RUNNER_TEMP/gcc-modern-artifact.test" "$RUNNER_TEMP/gcc-modern-zfs-exec" "$RUNNER_TEMP/gcc-modern-quota-read"
+      - name: Record qualification boundary
+        if: always()
+        run: |
+          echo 'Experiment only: host artifact primitives, not user-namespace delegation or production qualification.' >> "$GITHUB_STEP_SUMMARY"
