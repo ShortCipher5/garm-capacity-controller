@@ -1,0 +1,26 @@
+name: experimental-offline-debian-vm-media
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/experimental-offline-debian-vm-media.yml
+      - deploy/runtime/hosted-incus/make-debian-vm-bundle-iso.py
+permissions:
+  contents: read
+jobs:
+  no-secret-media:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Resolve and retain only the exact verified Debian closure
+        run: bash deploy/runtime/hosted-incus/resolve-debian-vm-bundle.sh --retain-for-vm
+      - name: Reuse the signed VM boot preflight environment and prepare offline media
+        run: |
+          bash deploy/runtime/hosted-incus/software-vm-preflight.sh
+          python3 deploy/runtime/hosted-incus/make-debian-vm-bundle-iso.py
+      - if: always()
+        run: echo 'Offline ISO handoff only. No packages installed in the guest; no ZFS or Incus activation.' >> "$GITHUB_STEP_SUMMARY"
