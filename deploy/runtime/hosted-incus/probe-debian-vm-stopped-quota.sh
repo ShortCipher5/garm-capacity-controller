@@ -9,6 +9,9 @@ test "$(ls /sys/class/net)" = lo
 test "$(uname -r)" = 6.12.118+deb13-amd64
 test -c /dev/zfs
 test ! -e /var/lib/incus/unix.socket
+test ! -e /run/incus/unix.socket
+test ! -e /var/lib/incus/unix.socket.user
+test ! -e /run/incus/unix.socket.user
 input=/var/lib/gcc-vm-native/fixture-image/usr/bin/busybox
 test -x "$input"
 d=$(mktemp -d /var/lib/gcc-stopped-quota.XXXXXXXX)
@@ -37,8 +40,11 @@ cleanup() {
         if kill -0 "$pid" 2>/dev/null; then result=1; fi
         wait "$pid" || :
     fi
-    if test "$pool_created" = true && zpool list -H -o name | grep -Fxq -- "$pool"; then
-        timeout 20 zpool destroy "$pool" || result=1
+    if test "$pool_created" = true; then
+        pools=$(zpool list -H -o name) || result=1
+        if printf '%s\n' "$pools" | grep -Fxq -- "$pool"; then timeout 20 zpool destroy "$pool" || result=1; fi
+        pools=$(zpool list -H -o name) || result=1
+        if printf '%s\n' "$pools" | grep -Fxq -- "$pool"; then result=1; fi
     fi
     if test "$result" -ne 0; then
         if test -f "$d/daemon.log"; then tail -n 40 "$d/daemon.log" >&2; fi
@@ -57,8 +63,15 @@ pool_created=true
 /usr/libexec/incus/incusd --group root >"$d/daemon.log" 2>&1 &
 pid=$!
 timeout 25 incus admin waitready
-test -S "$INCUS_DIR/unix.socket" && test ! -e /var/lib/incus/unix.socket
-test -z "$(inc config get core.https_address)" && test -z "$(inc config get cluster.https_address)"
+test -S "$INCUS_DIR/unix.socket"
+test ! -e /var/lib/incus/unix.socket
+test ! -e /run/incus/unix.socket
+test ! -e /var/lib/incus/unix.socket.user
+test ! -e /run/incus/unix.socket.user
+https_address=$(inc config get core.https_address)
+cluster_address=$(inc config get cluster.https_address)
+test -z "$https_address"
+test -z "$cluster_address"
 inc query /1.0 >"$d/server.json"
 python3 - "$d/server.json" <<'PY'
 import json, sys
@@ -77,7 +90,7 @@ inc image import "$d/metadata.tar" "$d/rootfs.tar" --alias "$name"
 fingerprint=$(inc image info "$name" | sed -n 's/^Fingerprint: //p')
 case "$fingerprint" in '') exit 1 ;; esac
 inc init "$name" "$name" --storage "$pool" --no-profiles -d root,size=256MiB \
-    -c security.privileged=false -c security.nesting=false -c limits.cpu=1 \
+    -c security.privileged=false -c security.nesting=false -c security.guestapi=false -c limits.cpu=1 \
     -c limits.memory=128MiB -c boot.autostart=false
 guest_created=true
 inc query "/1.0/instances/$name" >"$d/instance.json"
@@ -97,7 +110,7 @@ devices = {"root": {"type":"disk", "path":"/", "pool":pool, "size":"256MiB"}}
 assert x["devices"] == x["expanded_devices"] == devices
 cfg = x["expanded_config"]
 assert cfg["volatile.base_image"] == fingerprint
-assert cfg["security.privileged"] == "false" and cfg["security.nesting"] == "false"
+assert all(cfg[key] == "false" for key in ("security.privileged", "security.nesting", "security.guestapi"))
 assert not cfg.get("raw.lxc") and not cfg.get("raw.idmap")
 for k in ("volatile.uuid", "volatile.uuid.generation"):
     assert str(uuid.UUID(cfg[k])) == cfg[k] and uuid.UUID(cfg[k]).int > 0

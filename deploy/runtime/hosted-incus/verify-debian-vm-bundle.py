@@ -109,17 +109,19 @@ def verify(work):
         for component in ("main", "contrib"):
             load_index(work, suite, release_paths, component, catalog)
     locked = {}
-    for path in sorted((work / "archive").glob("*.deb")):
-        pkg, version, arch = subprocess.check_output(
-            ["dpkg-deb", "--showformat=${Package}\t${Version}\t${Architecture}\n", "-W", str(path)],
-            text=True, timeout=15).strip().split("\t")
-        key = (pkg, version, arch)
-        check(arch in ("amd64", "all") and pkg not in locked and key in catalog,
-              f"unexpected archive identity: {key}")
-        digest = file_hash(path, MAX_DEB)
-        check(digest == catalog[key][0], f"signed package hash/size mismatch: {pkg}")
-        locked[pkg] = {"version": version, "architecture": arch, "archive": path.name,
-                       "sha256": digest[0], "bytes": digest[1], "signed_indexes": catalog[key][1]}
+    fixture = {}
+    for source, found in (("archive", locked), ("fixture", fixture)):
+        for path in sorted((work / source).glob("*.deb")):
+            pkg, version, arch = subprocess.check_output(
+                ["dpkg-deb", "--showformat=${Package}\t${Version}\t${Architecture}\n", "-W", str(path)],
+                text=True, timeout=15).strip().split("\t")
+            key = (pkg, version, arch)
+            check(arch in ("amd64", "all") and pkg not in found and key in catalog,
+                  f"unexpected archive identity: {key}")
+            digest = file_hash(path, MAX_DEB)
+            check(digest == catalog[key][0], f"signed package hash/size mismatch: {pkg}")
+            found[pkg] = {"version": version, "architecture": arch, "archive": path.name,
+                           "sha256": digest[0], "bytes": digest[1], "signed_indexes": catalog[key][1]}
     expected = dict(line.split("=", 1) for line in (work / "provenance/requested.lock").read_text().splitlines())
     for pkg, version in expected.items():
         check(pkg in locked and locked[pkg]["version"] == version, f"missing pinned package: {pkg}")
@@ -129,6 +131,16 @@ def verify(work):
     check(locked["zfsutils-linux"]["version"] == locked["zfs-dkms"]["version"], "ZFS pair mismatch")
     check(len(locked) > len(expected), "missing dependency closure")
     output = {"kernel_abi": abi, "pinned": expected, "packages": locked, "installed": False}
+    fixture_lock = work / "provenance/fixture.lock"
+    if fixture_lock.exists():
+        check(fixture_lock.read_text() == "busybox-static=1:1.37.0-6+b9\n", "unexpected fixture pin")
+        check(set(fixture) == {"busybox-static"} and fixture["busybox-static"]["version"] == "1:1.37.0-6+b9"
+              and "busybox-static" not in locked, "fixture package must be separate from installation closure")
+        check({p.name for p in (work / "fixture").iterdir()} == {v["archive"] for v in fixture.values()},
+              "unexpected fixture archive files")
+        output["fixtures"] = fixture
+    else:
+        check(not fixture and not (work / "fixture").exists(), "unrequested fixture files")
     (work / "provenance/verified.lock.json").write_text(json.dumps(output, indent=2, sort_keys=True) + "\n")
     for keyring in (work / "keys").glob("*trixie*.gpg"):
         shutil.copyfile(keyring, work / "provenance" / keyring.name)

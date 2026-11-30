@@ -14,13 +14,13 @@ jobs:
   stopped-quota:
     if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.label.name == 'run-disposable-quota-probe')
     runs-on: ubuntu-24.04
-    timeout-minutes: 48
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Resolve verified signed native closure and separate BusyBox fixture
-        run: bash deploy/runtime/hosted-incus/resolve-debian-vm-bundle.sh --retain-for-quota-vm
+      - name: Verify shell, unit, serial, and offline package set boundaries
+        run: python3 deploy/runtime/hosted-incus/check-debian-vm-serial-fixture.py
       - name: Verify stopped guest identity and physical quota only after VM-local kernel/module success
         run: bash deploy/runtime/hosted-incus/software-vm-preflight.sh --native-quota
       - if: always()

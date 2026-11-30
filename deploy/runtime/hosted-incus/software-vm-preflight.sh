@@ -122,7 +122,6 @@ timeout 30 xorriso -osirrox on -indev "$iso" -extract /install.amd/vmlinuz kerne
 if [[ $mode == persistent-root ]]; then
   python3 "$repo/install-software-vm-root.py" "$iso"
 elif [[ $mode == native-packages || $mode == native-quota ]]; then
-  python3 "$repo/make-debian-vm-bundle-iso.py"
   python3 "$repo/install-software-vm-root.py" "$iso" "--$mode"
 else
   python3 "$repo/check-software-vm-boot.py"

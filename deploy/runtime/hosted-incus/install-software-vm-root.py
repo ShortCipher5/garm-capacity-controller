@@ -1,5 +1,6 @@
 """Install and boot a fresh Debian root from the already-verified installer ISO."""
 import gzip
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -60,6 +61,9 @@ awk -F: '($1=="root" || $1=="gcc-fixture") {
 mkdir -p /target/usr/local/sbin /target/etc/systemd/system/multi-user.target.wants
 cp /gcc-vm-firstboot.sh /target/usr/local/sbin/gcc-vm-firstboot
 chmod 0755 /target/usr/local/sbin/gcc-vm-firstboot
+cp /gcc-vm-serial-relay.sh /target/usr/local/sbin/gcc-vm-serial-relay
+chmod 0755 /target/usr/local/sbin/gcc-vm-serial-relay
+ln -s /dev/null /target/etc/systemd/system/serial-getty@ttyS0.service
 cp /gcc-vm-firstboot.service /target/etc/systemd/system/gcc-vm-firstboot.service
 ln -s ../gcc-vm-firstboot.service /target/etc/systemd/system/multi-user.target.wants/gcc-vm-firstboot.service
 if test -f /gcc-vm-native-packages.sh; then
@@ -75,8 +79,18 @@ printf '\nGCC_OFFLINE_ROOT_INSTALL_COMPLETE\n' > /dev/ttyS0
 
 FIRSTBOOT = r"""#!/bin/sh
 set -eu
+test ! -t 0
+test ! -t 1
+test ! -t 2
+test "$(readlink /etc/systemd/system/serial-getty@ttyS0.service)" = /dev/null
+if ( : </dev/tty ) 2>/dev/null; then exit 1; fi
+export TERM=dumb
+printf 'GCC_VM_NATIVE_PROGRESS noninteractive-guest-ready\n'
 if test -e /var/lib/gcc-vm-native/closure-installed; then
     exec /usr/local/sbin/gcc-vm-native-packages check-kernel
+fi
+if test -e /var/lib/gcc-vm-native/closure-prepared; then
+    exec /usr/local/sbin/gcc-vm-native-packages build-module
 fi
 kernel=$(uname -r)
 test -d "/lib/modules/$kernel"
@@ -99,8 +113,19 @@ test "$(ls /sys/class/net)" = lo
 dpkg-query -W -f='GCC_BASE_PACKAGE ${Package} ${Version}\n' base-files "linux-image-$kernel"
 printf 'GCC_PERSISTENT_SIGNED_ROOT_BOOTED %s\n' "$kernel"
 if test -x /usr/local/sbin/gcc-vm-native-packages; then
+    if test -b /dev/vdb; then
+        exec /usr/local/sbin/gcc-vm-native-packages capture-baseline
+    fi
     exec /usr/local/sbin/gcc-vm-native-packages install-offline
 fi
+"""
+
+# Only the output relay opens the VM serial endpoint; the actual guest
+# commands have no controlling terminal, no input, and pipes for output.
+SERIAL_RELAY = r"""#!/bin/bash
+set -euo pipefail
+exec 3>/dev/ttyS0
+/usr/bin/setsid --wait /usr/local/sbin/gcc-vm-firstboot </dev/null 2>&1 3>&- | /bin/cat >&3
 """
 
 UNIT = """[Unit]
@@ -109,10 +134,10 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/gcc-vm-firstboot
-StandardOutput=tty
-StandardError=tty
-TTYPath=/dev/ttyS0
+ExecStart=/usr/local/sbin/gcc-vm-serial-relay
+StandardInput=null
+StandardOutput=null
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
@@ -141,18 +166,51 @@ INSTALLER_FAILURES = (
     b"Unable to install GRUB",
 )
 
+# Only fixed milestone labels from the known offline installer, never live
+# terminal escapes or package output. A heartbeat does not extend the deadline.
+INSTALLER_PROGRESS = (
+    (b"Partitioning disks", "partitioning the disposable disk"),
+    (b"Unpacking the base system", "unpacking Debian base"),
+    (b"Configuring the base system", "configuring Debian base"),
+    (b"Selecting the kernel to install", "selecting the signed kernel"),
+    (b"Configuring linux-image-6.12.57+deb13-amd64", "configuring the signed kernel and initramfs"),
+    (b"Select and install software", "installing selected base software"),
+    (b"Install the GRUB boot loader", "installing the local bootloader"),
+    (b"GCC_OFFLINE_ROOT_INSTALL_COMPLETE", "installer hook complete; awaiting clean poweroff"),
+)
+INSTALL_SECONDS = 1800
+PROGRESS_SECONDS = 120
+
+
+def update_installer_progress(tail, highest, emitted, elapsed):
+    stage = max((i for i, (needle, _) in enumerate(INSTALLER_PROGRESS) if needle in tail), default=highest)
+    if stage > highest or elapsed - emitted >= PROGRESS_SECONDS:
+        highest = max(highest, stage)
+        label = INSTALLER_PROGRESS[highest][1] if highest >= 0 else "waiting for offline installer"
+        print(f"Installer +{elapsed}s: {label}", flush=True)
+        return highest, elapsed
+    return highest, emitted
+
+
 def run_guest(args, marker, seconds, *, installer=False, require_poweroff=True):
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           stdin=subprocess.DEVNULL,
                           env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}) as proc:
         tail = bytearray()
         matched = False
-        deadline = time.monotonic() + seconds
+        printed_native_progress = set()
+        started = time.monotonic()
+        deadline = started + seconds
+        highest, emitted = -1, 0
         try:
             with selectors.DefaultSelector() as sel:
                 sel.register(proc.stdout, selectors.EVENT_READ)
                 while time.monotonic() < deadline:
                     if not sel.select(timeout=1):
+                        if installer:
+                            highest, emitted = update_installer_progress(
+                                tail, highest, emitted, int(time.monotonic() - started)
+                            )
                         continue
                     part = os.read(proc.stdout.fileno(), 16384)
                     if not part:
@@ -165,16 +223,33 @@ def run_guest(args, marker, seconds, *, installer=False, require_poweroff=True):
                         unexpected = next((p for p in INSTALLER_FAILURES if p in tail), None)
                         if unexpected:
                             raise RuntimeError(f"unexpected interactive installer prompt: {unexpected.decode()}")
+                        highest, emitted = update_installer_progress(
+                            tail, highest, emitted, int(time.monotonic() - started)
+                        )
+                    if not installer:
+                        for line in tail.splitlines(keepends=True):
+                            key = bytes(line).strip()
+                            if line.endswith(b"\n") and re.fullmatch(
+                                rb"(?:GCC_VM_NATIVE_PROGRESS (?:noninteractive-guest-ready|exact-baseline-preflight-pass|apt-enter|apt-exit|dkms-build-enter|dkms-build-exit|dkms-exit|zfs-autoloaded|zfs-explicitly-loaded|zfs-module-verified)|GCC_VM_DKMS_PROGRESS elapsed=[0-9]{1,5}s config=[0-9]{1,10} make=[0-9]{1,10})",
+                                key,
+                            ) and key not in printed_native_progress:
+                                print(key.decode("ascii"), flush=True)
+                                printed_native_progress.add(key)
                     if len(tail) > 32768:
                         del tail[:-16384]
-                    if b"GCC_VM_NATIVE_STAGE_FAILED" in tail:
-                        raise RuntimeError("inside-VM native package stage failed")
+                    for line in tail.splitlines(keepends=True):
+                        if line.endswith(b"\n") and re.fullmatch(
+                            rb"GCC_VM_NATIVE_STAGE_FAILED(?: stage=[a-z0-9-]{1,64})? rc=[0-9]{1,3}",
+                            line.strip(),
+                        ):
+                            raise RuntimeError("inside-VM native package stage failed: " + line.strip().decode("ascii"))
                     if matched and not require_poweroff:
                         for line in tail.splitlines():
                             if marker.fullmatch(line.strip()) or line.strip().startswith(b"GCC_BASE_PACKAGE "):
                                 print(line.decode("ascii"))
                         return  # second boot only: the image is disposable
-            raise TimeoutError("emulated VM timed out before requested milestone")
+            phase = "offline installer" if installer else "persistent VM stage"
+            raise TimeoutError(f"{phase} exceeded its fixed {seconds}s deadline")
         except BaseException:
             print(tail[-12000:].decode("utf-8", errors="replace"))
             raise
@@ -188,6 +263,36 @@ def run_guest(args, marker, seconds, *, installer=False, require_poweroff=True):
                     proc.wait()
 
 
+BASELINE_DISK_BYTES = 2 << 20
+BASELINE_HEADER_BYTES = 512
+ROOT_VIRTIO_SERIAL = "GCC-DISPOSABLE-ROOT"
+BASELINE_VIRTIO_SERIAL = "GCC-DPKG-STATUS"
+NATIVE_COMPILE_SECONDS = 3000
+
+
+def read_baseline_disk(capture, status):
+    if capture.is_symlink() or not capture.is_file() or capture.stat().st_size != BASELINE_DISK_BYTES:
+        raise ValueError("unexpected VM baseline export device")
+    with capture.open("rb") as stream:
+        header = stream.read(BASELINE_HEADER_BYTES)
+        match = re.fullmatch(rb"GCC_DPKG_STATUS_V1 ([1-9][0-9]{0,6}) ([a-f0-9]{64})\n\x00+", header)
+        if match is None:
+            raise ValueError("invalid native VM baseline status header")
+        length = int(match[1])
+        if not (1024 <= length <= BASELINE_DISK_BYTES - BASELINE_HEADER_BYTES):
+            raise ValueError("native VM baseline status outside capture bounds")
+        data = stream.read(length)
+        if len(data) != length or hashlib.sha256(data).hexdigest().encode("ascii") != match[2]:
+            raise ValueError("native VM baseline status digest mismatch")
+        if not data.startswith(b"Package: ") or b"\x00" in data or sum(
+            row.startswith(b"Status: install ok installed") for row in data.splitlines()
+        ) < 30:
+            raise ValueError("native VM exported no installed Debian package baseline")
+    with status.open("xb") as output:
+        output.write(data)
+    print(f"Captured exact Debian dpkg status: {length} bytes, SHA256 {match[2].decode('ascii')}", flush=True)
+
+
 def main():
     iso = sys.argv[1]
     quota = len(sys.argv) == 3 and sys.argv[2] == "--native-quota"
@@ -196,17 +301,16 @@ def main():
         raise SystemExit("unexpected fixture ISO or identity")
     initial = [
         ("preseed.cfg", PRESEED), ("gcc-install-finish.sh", LATE),
-        ("gcc-vm-firstboot.sh", FIRSTBOOT), ("gcc-vm-firstboot.service", UNIT),
+        ("gcc-vm-firstboot.sh", FIRSTBOOT), ("gcc-vm-serial-relay.sh", SERIAL_RELAY),
+        ("gcc-vm-firstboot.service", UNIT),
     ]
     if native:
         package_script = Path(__file__).with_name("install-debian-vm-native-packages.sh")
         offline = Path(os.environ["RUNNER_TEMP"]) / "gcc-debian-vm-offline-bundle.iso"
-        if not offline.is_file() or offline.is_symlink() or offline.stat().st_mode & 0o222:
-            raise SystemExit("missing read-only preverified Debian package ISO")
         initial.append(("gcc-vm-native-packages.sh", package_script.read_text()))
         if quota:
-            stopped_probe = Path(__file__).with_name("probe-debian-vm-stopped-quota.sh")
-            initial.append(("gcc-vm-stopped-quota.sh", stopped_probe.read_text()))
+            probe = Path(__file__).with_name("probe-debian-vm-stopped-quota.sh")
+            initial.append(("gcc-vm-stopped-quota.sh", probe.read_text()))
     with open("installer-extra.img", "xb") as merged:
         initrd = Path("initrd.gz").read_bytes()
         merged.write(initrd)
@@ -219,27 +323,57 @@ def main():
         "-nodefaults", "-display", "none", "-serial", "stdio", "-monitor", "none",
         "-nic", "none", "-no-reboot", "-m", "1536", "-smp", "2",
         "-drive", "file=guest-root.raw,format=raw,if=none,id=root",
-        "-device", "virtio-blk-pci,drive=root,serial=GCC-DISPOSABLE-ROOT",
+        "-device", f"virtio-blk-pci,drive=root,serial={ROOT_VIRTIO_SERIAL}",
     ]
     print("Stage: offline installation to fresh private emulated disk", flush=True)
     run_guest(
         base + ["-kernel", "kernel", "-initrd", "installer-extra.img",
                 "-drive", f"file={iso},media=cdrom,readonly=on,if=ide",
                 "-append", "auto=true priority=critical console=ttyS0,115200n8 preseed/file=/preseed.cfg"],
-        re.compile(rb"GCC_OFFLINE_ROOT_INSTALL_COMPLETE"), 890, installer=True,
+        re.compile(rb"GCC_OFFLINE_ROOT_INSTALL_COMPLETE"), INSTALL_SECONDS, installer=True,
     )
-    print("Stage: boot persistent root with install media detached", flush=True)
     if not native:
+        print("Stage: boot persistent root with install media detached", flush=True)
         run_guest(base + ["-boot", "c"],
                   re.compile(rb"GCC_PERSISTENT_SIGNED_ROOT_BOOTED [a-zA-Z0-9.+_-]+"), 140,
                   require_poweroff=False)
         return
+    print("Stage: capture exact installed package baseline from same offline guest", flush=True)
+    capture = Path("guest-dpkg-capture.raw")
+    with capture.open("xb") as disk:
+        disk.truncate(BASELINE_DISK_BYTES)
+    run_guest(base + ["-boot", "c",
+                       "-drive", f"file={capture},format=raw,if=none,id=status",
+                       "-device", f"virtio-blk-pci,drive=status,serial={BASELINE_VIRTIO_SERIAL}"],
+              re.compile(rb"GCC_VM_BASELINE_STATUS_EXPORTED"), 180)
+    baseline = Path.cwd() / "guest-dpkg.status"
+    read_baseline_disk(capture, baseline)
+    fixture = Path(__file__).resolve().parent
+    resolver_mode = "--retain-for-quota-vm-status" if quota else "--retain-for-vm-status"
+    subprocess.run(["/bin/bash", str(fixture / "resolve-debian-vm-bundle.sh"),
+                    resolver_mode, str(baseline)], check=True, timeout=825 if quota else 785)
+    subprocess.run([sys.executable, str(fixture / "make-debian-vm-bundle-iso.py")], check=True, timeout=55)
+    if not offline.is_file() or offline.is_symlink() or offline.stat().st_mode & 0o222:
+        raise SystemExit("missing read-only preverified Debian package ISO")
     print("Stage: install only the signed offline closure inside persistent Debian VM", flush=True)
     run_guest(base + ["-boot", "c", "-drive", f"file={offline},media=cdrom,readonly=on,if=ide"],
               re.compile(rb"GCC_VM_SIGNED_NATIVE_PACKAGES_INSTALLED"), 1120)
-    print("Stage: reboot without package media, verify exact kernel and load VM-local ZFS", flush=True)
-    witness = rb"GCC_VM_STOPPED_DUMMY_QUOTA_OK" if quota else rb"GCC_VM_NATIVE_KERNEL_DEVICE_OK"
-    run_guest(base + ["-boot", "c"], re.compile(witness), 240 if quota else 180,
+    # Separate signed package install from DKMS configure/compile. The build
+    # gets a fresh boot on the target ABI, with no package media or NIC.
+    cpu_count = max(1, min(4, len(os.sched_getaffinity(0))))
+    cpu_limit = Path("/sys/fs/cgroup/cpu.max")
+    if cpu_limit.is_file():
+        quota, period = cpu_limit.read_text().split()
+        if quota != "max":
+            cpu_count = max(1, min(cpu_count, int(quota) // int(period)))
+    compile_vm = base.copy()
+    compile_vm[compile_vm.index("-smp") + 1] = str(cpu_count)
+    print(f"Stage: build and install only the pinned ZFS DKMS module (TCG vCPUs={cpu_count})", flush=True)
+    run_guest(compile_vm + ["-boot", "c"], re.compile(rb"GCC_VM_NATIVE_DKMS_INSTALLED"),
+              NATIVE_COMPILE_SECONDS)
+    print("Stage: fresh reboot, verify exact kernel and load VM-local ZFS", flush=True)
+    quota_witness = rb"GCC_VM_STOPPED_DUMMY_QUOTA_OK" if quota else rb"GCC_VM_NATIVE_KERNEL_DEVICE_OK"
+    run_guest(base + ["-boot", "c"], re.compile(quota_witness), 300 if quota else 180,
               require_poweroff=False)
 
 
