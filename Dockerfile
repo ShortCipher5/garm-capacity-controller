@@ -57,6 +57,13 @@ RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /custody-preflight ./cmd
 FROM scratch AS guarded-custody-tool
 COPY --from=guarded-custody-build /custody-preflight /capacity-guarded-custody
 
+# Optional lab-only acceptance executable. Contains loopback test fixtures only;
+# not installed in either runtime. Never include this tag in production builds.
+FROM go-build AS guarded-pair-acceptance-build
+RUN CGO_ENABLED=1 go test -tags guardedqualification -c -o /guarded-pair.test ./internal/nativecontrol
+FROM scratch AS guarded-pair-acceptance
+COPY --from=guarded-pair-acceptance-build /guarded-pair.test /guarded-pair.test
+
 # Export only this binary to a reviewed Garm image. This is not a runnable image.
 FROM scratch AS provider-artifact
 COPY --from=go-build /out/capacity-provider /capacity-provider
