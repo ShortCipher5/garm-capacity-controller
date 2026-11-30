@@ -78,13 +78,14 @@ func newAdminServerWithCIHealth(config *adminConfiguration, store *admission.SQL
 // Admin configuration. Neither attachment creates a worker or opens a route.
 type adminStartupSources struct {
 	ciHealth   *adminview.CIHealthSnapshot
+	ciSizing   *adminview.CISizingSnapshot
 	runnerDisk adminview.RunnerDiskHealthSource
 }
 
 func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLiteStore, provision bool, sources adminStartupSources) (*http.Server, func(), error) {
 	noop := func() {}
 	if config == nil {
-		if sources.ciHealth != nil || sources.runnerDisk != nil {
+		if sources.ciHealth != nil || sources.ciSizing != nil || sources.runnerDisk != nil {
 			return nil, noop, adminview.ErrConfiguration
 		}
 		return nil, noop, nil
@@ -127,6 +128,12 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 		if err := handler.SetCIHealthSnapshot(sources.ciHealth); err != nil {
 			cleanup()
 			return nil, noop, err
+		}
+	}
+	if sources.ciSizing != nil {
+		if sources.ciHealth == nil || handler.SetCISizingSnapshot(sources.ciSizing) != nil {
+			cleanup()
+			return nil, noop, adminview.ErrConfiguration
 		}
 	}
 	if sources.runnerDisk != nil {

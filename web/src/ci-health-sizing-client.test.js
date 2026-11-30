@@ -62,6 +62,9 @@ test("exact advisory wire is validated and unavailable stays featureless", () =>
 test("suggestions appear only with an advised increase and reasons only with a blocker", () => {
   const bad = (sizing) => assert.throws(() => validateCISizingSnapshot(snapshot(sizing)), /CI sizing response unavailable/);
   bad({cpu: {state: "unchanged", suggested: "1125", reason: ""}});
+  bad({cpu: {state: "unchanged", suggested: null, reason: "no_fresh_primary_completion"}});
+  bad({cpu: {state: "insufficient_history", suggested: null, reason: "within_oscillation_suppression_band"}});
+  assert.equal(validateCISizingSnapshot(snapshot({cpu: {state: "unchanged", suggested: null, reason: "within_oscillation_suppression_band"}})).sizing.cpu.state, "unchanged");
   bad({cpu: {state: "increase_advised", suggested: null, reason: ""}});
   bad({cpu: {state: "increase_advised", suggested: "1125", reason: "not_reviewed"}});
   bad({cpu: {state: "stale_history", suggested: null, reason: ""}});
@@ -128,4 +131,48 @@ test("accepted lease expires on the first wall or monotonic deadline", () => {
   assert.equal(ciSizingLeaseRemaining(view, lease, observed + 20_000, 300), 100_000);
   assert.equal(ciSizingLeaseRemaining(view, null, observed, 300), 0);
   assert.equal(ciSizingLease(view, observed - 1, 300), null);
+});
+
+test("exact workflow resource history is scoped, bounded and never fabricates missing quantities", () => {
+  const s = snapshot(), counts = {...s.sizing.samples, eligible:21, primary:21,successful:21};
+  const h = {definition_sha256:"a".repeat(64),job_definition:"build",primary:21,retries:0,baseline:20,
+    current_run:"21", current_job:"120",cpu_average:{current:"1000",baseline_median:"400",direction:"increase"},
+    ram_peak:{current:"0",baseline_median:"1073741824",direction:"decrease"}};
+  const base={...s, sizing:{...s.sizing,samples:counts,rejected:[],incomparable:0}};
+  assert.equal(validateCISizingSnapshot({...base,history:h}).history.ram_peak.current,"0");
+  for (const bad of [{...h,baseline:2},{...h,job_definition:"a/b"},{...h,current_run:"0"},{...h,baseline:0},
+    {...h,disk_peak:{current:"0",baseline_median:"0",direction:"increase"}}, {...h,definition_sha256:"latest"}])
+    assert.throws(()=>validateCISizingSnapshot({...base,history:bad}));
+  const row={run:"21",attempt:"1",job:"120",completed_at:"2025-12-31T23:00:00Z",cpu_average:"0",cpu_peak:"0"};
+  assert.equal(validateCISizingSnapshot({...base,history:{...h,recent:[row]}}).history.recent[0].cpu_average,"0");
+  for (const recent of [[row,row], [{...row,cpu_peak:null}], [{...row,cpu_average:"7"}], [{...row,completed_at:"2030-01-01T00:00:00Z"}],
+    [{...row,attempt:"2"}]]) assert.throws(()=>validateCISizingSnapshot({...base,history:{...h,recent}}));
+  assert.throws(()=>validateCISizingSnapshot({state:"unavailable",sizing:null,history:h}));
+});
+
+test("only a known unavailable reason is accepted and cannot accompany measurements", () => {
+  const value = {state: "unavailable", sizing: null, reason: "no_qualified_workflow_resource_source"};
+  assert.deepEqual(validateCISizingSnapshot(value), value);
+  assert.throws(() => validateCISizingSnapshot({...value, reason: "invented"}));
+  assert.throws(() => validateCISizingSnapshot({...snapshot(), reason: value.reason}));
+});
+
+test("a shorter upstream review deadline caps wall and monotonic display after a successful read", () => {
+  const view = snapshot(), now = Date.parse(view.observed_at);
+  view.usage_expires_at = new Date(now+15_000).toISOString();
+  validateCISizingSnapshot(view);
+  const lease=ciSizingLease(view,now,10);
+  assert.equal(ciSizingLeaseRemaining(view,lease,now,15_010),0);
+  assert.equal(ciSizingFresh(view,now+15_000),false);
+  assert.throws(()=>validateCISizingSnapshot({...view,usage_expires_at:new Date(now+120_001).toISOString()}));
+});
+
+test("reviewed history includes precise unmeasured jobs without allowing invented measured rows", () => {
+  const s = snapshot();
+  s.sizing.coverage = "partial";
+  s.sizing.samples = {eligible: 0, primary: 0, retried: 0, successful: 0, at_risk: 0, unknown: 0, unsuccessful: 0, throttled: 0, oom: 0, disk_full: 0, external_builder: 0, qualifying_cpu: 0, qualifying_ram: 0};
+  const recent = [{run: "6", attempt: "1", job: "18", completed_at: "2025-12-31T23:00:00Z"}];
+  s.history = {definition_sha256: "a".repeat(64), job_definition: "build", primary: 1, retries: 0, baseline: 0, recent};
+  assert.deepEqual(validateCISizingSnapshot(s).history.recent, recent);
+  assert.throws(() => validateCISizingSnapshot({...s, history: {...s.history, recent: [{...recent[0], cpu_average: "0", cpu_peak: "0"}]}}));
 });

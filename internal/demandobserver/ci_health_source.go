@@ -217,3 +217,11 @@ func (s *CIHealthSource) PrepareObservedWorkflowRunLink(ctx context.Context, att
 		return link, nil
 	})
 }
+
+// ReadCIAttemptDefinitionInputs is an optional enrolled metadata read, not a
+// measured-history publisher. It is cancelled when this reader closes.
+func (s *CIHealthSource) ReadCIAttemptDefinitionInputs(ctx context.Context, a demandrepair.CIAttempt) (demandrepair.CIAttemptDefinitionInputs, error) {
+	return ciHealthRead(s, ctx, func(ctx context.Context, source *demandrepair.CIHealthSource) (demandrepair.CIAttemptDefinitionInputs, error) {
+		return source.ReadCIAttemptDefinitionInputs(ctx, a)
+	})
+}

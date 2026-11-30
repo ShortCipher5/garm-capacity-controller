@@ -45,3 +45,28 @@ jobs:
         run: |
           test "$(go env GOOS)/$(go env GOARCH)" = linux/amd64
           go test -race -count=1 -timeout=60s -run "^TestM2Entry" -v ./qualification/m2entry
+
+  reviewed-workflow-consumer:
+    # No production credentials or self-hosted runners. Exercise real Unix peer
+    # credentials for two synthetic signers on an isolated hosted runner.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version: '1.25.x'
+          cache: false
+      - name: Require measurements through installed source configuration and owner route
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="$RUNNER_TEMP/qualified-workflow.test"
+          go test -race -c -o "$binary" ./cmd/capacity-gateway
+          sudo install -d -m 0700 /root/ci-workflow-evidence
+          name='TestServiceActualTLSStartupReconcileReadOnlyAndShutdown/installed-signed-workflow-resource-startup'
+          sudo env TMPDIR=/root/ci-workflow-evidence GCC_WORKFLOW_SOURCE_UID_TEST=1 \
+            "$binary" -test.v -test.timeout=90s -test.run="^${name%/*}$/^${name#*/}$" | tee "$RUNNER_TEMP/qualified-workflow.log"
+          grep -F -- "--- PASS: $name " "$RUNNER_TEMP/qualified-workflow.log"

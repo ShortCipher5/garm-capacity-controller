@@ -147,6 +147,7 @@ func attachConfiguredCIHistory(ctx context.Context, c configuration, runtime *ci
 		return err
 	}
 	if ctx.Err() != nil || runtime.attachOwnedHistoryWithTrends(owned, exact) != nil {
+		runtime.closeUsage()
 		_ = owned.Close()
 		return errCIHealthConfiguration
 	}
