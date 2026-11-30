@@ -13,7 +13,7 @@ import { validateGarm } from "./garm-client.js";
 import { validateProfilesList } from "./profiles-client.js";
 import { validateUsageHistory } from "./usage-client.js";
 import { ciHealthEndpoint, ciHealthFresh, readCIHealthBody, ciJobHandleHeader, ciRunHandleHeader, readCIJobDestinationBody, readCIRunDestinationBody, validCIJobHandle, validCIRunHandle, readCIHealthJSON } from "./ci-health-client.js";
-import { ciSizingEndpoint, readCISizingBody, validateCISizingSnapshot } from "./ci-health-sizing-client.js";
+import { ciSizingFresh, ciSizingEndpoint, readCISizingBody, validateCISizingSnapshot } from "./ci-health-sizing-client.js";
 
 // This client has no persistence and no configurable remote endpoint.
 export const endpoint = "/admin/api/v1/overview";
@@ -369,7 +369,7 @@ export class ReadSession {
       if (!response.ok) throw new Error("CI sizing response unavailable.");
       const result = await readCISizingBody(response, controller.signal);
       active();
-      return ciHealthFresh(result, Date.now()) || result.state === "unavailable" ? result : null;
+      return ciSizingFresh(result, Date.now()) || result.state === "unavailable" ? result : null;
     } catch (error) {
       if (error instanceof SessionEnded) throw error;
       active();

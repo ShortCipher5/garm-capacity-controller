@@ -66,6 +66,31 @@ function Dimension({label, dimension, unit}) {
   </div>;
 }
 
+function ResourceHistory({history: h, window, coverage}) {
+  const metrics = [["cpu_average", "Average CPU", "millicores"], ["cpu_peak", "Peak interval CPU", "millicores"],
+    ["ram_average", "Average memory", "bytes"], ["ram_peak", "Sampled peak memory", "bytes"], ["disk_peak", "Sampled peak disk used", "bytes"]];
+  return <section aria-label="Exact job resource history"><h4>Workflow job resource history</h4>
+    <p>Job <code>{h.job_definition}</code>, workflow definition <code>{h.definition_sha256}</code>. {h.primary} primary executions; {h.retries} retries excluded from the baseline.</p>
+    <p className="muted">Review window: <At value={window.from} /> to <At value={window.as_of} />. Cohort coverage: {coverage}. Completion comes from retained workflow timing; CPU and memory come only from verified exact-job measurements.</p>
+    {h.recent?.length > 0 && <details><summary>Recent completed executions ({h.recent.length}, newest first)</summary>
+      <p>Usage is scoped to the individual job. Completed jobs without verified usage stay in the list. A missing reading is not zero.</p>
+      <ul>{h.recent.map(row=><li key={row.job}><strong>Run {row.run}, attempt {row.attempt}, job {row.job}</strong> · <At value={row.completed_at}/>
+        <ul>{metrics.map(([key,label,unit])=><li key={key}>{label}: {row[key] === undefined ? "not measured" : row[key]+" "+unit}</li>)}</ul>
+      </li>)}</ul>
+    </details>}
+    {h.baseline === 0 ? <p>Insufficient comparable evidence for a change signal.</p> : <>
+      <p>Latest exact run <code>{h.current_run}</code>, job <code>{h.current_job}</code>, compared with the median of {h.baseline} prior primary executions in the reviewed window.</p>
+      <ul>{metrics.map(([key,label,unit]) => {
+        const m=h[key];
+        if (!m) return <li key={key}>{label}: unavailable.</li>;
+        const diff=BigInt(m.current)-BigInt(m.baseline_median);
+        return <li key={key}>{label}: {m.current} vs {m.baseline_median} {unit}. {m.direction === "within_baseline" ? "No unusual change" : m.direction === "increase" ? "Unusual increase" : "Unusual decrease"} ({diff > 0n ? "+" : ""}{diff.toString()} {unit}).</li>;
+      })}</ul>
+    </>}
+    <p className="muted">Each value belongs to one job execution. A decrease is not a recommendation to shrink a runner. No automatic action is taken.</p>
+  </section>;
+}
+
 // CISizingAdvisory renders one validated advisory snapshot. It has no apply
 // action by construction: nothing here writes pool settings, caps, routing
 // or allocations, and suggestions are kept separate from saved settings.
@@ -121,6 +146,7 @@ export function CISizingAdvisory({snapshot}) {
         <h4>Warnings</h4>
         <ul>{warnings.map((warning) => <li key={warning}>{warningText[warning] ?? warning}</li>)}</ul>
       </>}
+      {snapshot.history && <ResourceHistory history={snapshot.history} window={sizing.window} coverage={sizing.coverage}/>}
       <h4>Disk</h4>
       {sizing.disk.state === "observed"
         ? <p>Observed disk usage peak <code>{sizing.disk.peak_bytes}</code> bytes across {sizing.disk.samples} of {sizing.disk.qualified} qualifying samples with independently attributable disk gauges.</p>
@@ -192,6 +218,10 @@ export function CISizingPanel({enabled, read}) {
     try {
       const result = await read({signal: controller.signal});
       if (request.current !== controller || controller.signal.aborted) return;
+      if (result?.state === "unavailable" && result.reason === "no_qualified_workflow_resource_source") {
+        setView({owner: read, state: "missing-producer"});
+        return;
+      }
       if (!result) {
         setView({owner: read, state: "unavailable"});
         return;
@@ -219,9 +249,11 @@ export function CISizingPanel({enabled, read}) {
       </div>
       <p className="muted">Read-only advisory runner-size recommendations from separately reviewed, exactly attributable job history. Advisory only: this view leaves every scaling setting unchanged, has no apply action, and never routes jobs or delegates operations. Suggestions are not saved settings.</p>
       <p className="muted">Loading reads the latest reviewed advice; it does not collect job data or start any reconciliation. Without verified resource and outcome producers this stays unavailable.</p>
+      <p className="muted">This is a point-in-time snapshot, not a live feed. Refresh to check for an early withdrawal; an open snapshot disappears at its display expiry.</p>
       <div role="status">
         {state === "loading" && "Reading advisory runner sizing…"}
         {state === "unavailable" && "Advisory runner sizing is unavailable. Verified job resource and outcome history are not published."}
+        {state === "missing-producer" && "Timing history was available at the last check, but no source was enrolled to link measured CPU and memory to exact jobs. Host usage is not substituted."}
         {state === "expired" && "The sizing snapshot expired. Load a new snapshot to view it."}
       </div>
       {snapshot && ciSizingLeaseRemaining(snapshot, lease) > 0 && <CISizingAdvisory key={current.generation} snapshot={snapshot} />}

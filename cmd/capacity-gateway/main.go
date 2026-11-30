@@ -44,6 +44,7 @@ type garmConfiguration struct {
 type configuration struct {
 	CIHealth                      *ciHealthConfiguration                   `json:"ci_health,omitempty"`
 	EnableCIHealth                bool                                     `json:"-"`
+	EnableCIWorkflowResources     bool                                     `json:"-"`
 	EnableCIHealthHistory         bool                                     `json:"-"`
 	RemoteRunnerDisk              *remoteRunnerDiskConfiguration           `json:"remote_runner_disk,omitempty"`
 	EnableRemoteRunnerDisk        bool                                     `json:"-"`
@@ -83,8 +84,21 @@ func (redactedConnectionLog) Write(message []byte) (int, error) {
 }
 
 func serve(ctx context.Context, config configuration, provision, monitoring bool) error {
+	return serveWithStartupSources(ctx, config, provision, monitoring, gatewayStartupSources{})
+}
+
+// gatewayStartupSources holds in-process owners selected by the trusted
+// runtime composer, never deserialized from operator config or HTTP.
+type gatewayStartupSources struct {
+	workflowResources workflowResourceSource
+}
+
+func serveWithStartupSources(ctx context.Context, config configuration, provision, monitoring bool, startup gatewayStartupSources) error {
 	if err := validateCIHealthConfiguration(config); err != nil {
 		return err
+	}
+	if startup.workflowResources != nil && !config.EnableCIWorkflowResources {
+		return errCIHealthConfiguration
 	}
 	if err := validateRemoteRunnerDiskConfiguration(config); err != nil {
 		return err
@@ -104,7 +118,7 @@ func serve(ctx context.Context, config configuration, provision, monitoring bool
 	if err != nil {
 		return err
 	}
-	return serveOnListener(ctx, config, provision, monitoring, listener)
+	return serveOnListenersWithStartupSources(ctx, config, provision, monitoring, listener, nil, startup)
 }
 
 // A supplied listener is used by the offline integration tests; production calls
@@ -114,12 +128,19 @@ func serveOnListener(ctx context.Context, config configuration, provision, monit
 }
 
 func serveOnListeners(ctx context.Context, config configuration, provision, monitoring bool, listener, adminListener net.Listener) error {
+	return serveOnListenersWithStartupSources(ctx, config, provision, monitoring, listener, adminListener, gatewayStartupSources{})
+}
+
+func serveOnListenersWithStartupSources(ctx context.Context, config configuration, provision, monitoring bool, listener, adminListener net.Listener, startup gatewayStartupSources) error {
 	if err := validateIncusObservationMode(config, provision); err != nil {
 		return err
 	}
 	defer listener.Close()
 	if err := validateCIHealthConfiguration(config); err != nil {
 		return err
+	}
+	if startup.workflowResources != nil && !config.EnableCIWorkflowResources {
+		return errCIHealthConfiguration
 	}
 	if err := validateRemoteRunnerDiskConfiguration(config); err != nil {
 		return err
@@ -161,6 +182,13 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 		}
 		defer ciHealth.close()
 		if err := attachConfiguredCIHistory(ctx, config, ciHealth); err != nil {
+			return err
+		}
+		owner, err := configureWorkflowOwner(ctx, config, startup.workflowResources)
+		if err != nil {
+			return err
+		}
+		if err := ciHealth.attachWorkflowResourceSource(owner); err != nil {
 			return err
 		}
 	}
@@ -323,6 +351,9 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 		return err
 	}
 	sources := adminStartupSources{ciHealth: ciSnapshot}
+	if ciHealth != nil {
+		sources.ciSizing = ciHealth.sizing
+	}
 	if remoteDisk != nil {
 		sources.runnerDisk = remoteDisk
 		defer remoteDisk.Close()
@@ -516,6 +547,7 @@ func main() {
 	observerConfigPath := flag.String("observer-config", "", "run only the protected GARM and Incus observation dashboard")
 	configPath := flag.String("config", "", "private gateway configuration file")
 	ciHealth := flag.Bool("allow-ci-health-timing", false, "enable explicitly enrolled read-only GitHub Actions timing observations")
+	ciWorkflowResources := flag.Bool("allow-ci-health-workflow-resources", false, "expose qualified read-only workflow resource insights alongside reviewed retained CI history")
 	ciHealthHistory := flag.Bool("allow-ci-health-retained-history", false, "reopen exactly reviewed dedicated CI history for the existing owner dashboard; never initializes or repairs")
 	remoteDisk := flag.Bool("allow-remote-runner-disk-telemetry", false, "display separately reviewed remote runner disk readings; never supplies capacity or changes runners")
 	checkConfig := flag.Bool("check-config", false, "check local configuration only; does not establish runtime or deployment readiness")
@@ -656,6 +688,7 @@ func main() {
 	config.EnableStockProvider = *stockProvider
 	config.EnableCIHealth = *ciHealth
 	config.EnableCIHealthHistory = *ciHealthHistory
+	config.EnableCIWorkflowResources = *ciWorkflowResources
 	config.EnableRemoteRunnerDisk = *remoteDisk
 	config.EnableJobObserver = *jobObserver
 	config.EnableNativeRetirement = *retirement

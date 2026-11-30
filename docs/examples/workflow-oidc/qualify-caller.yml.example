@@ -1,0 +1,50 @@
+# Inert example. Copy only into an operator-owned disposable repository.
+name: OIDC qualification caller
+on:
+  workflow_dispatch:
+permissions: {}
+env:
+  GARM_OIDC_QUALIFY_DISPOSABLE: ${{ vars.GARM_OIDC_QUALIFY_DISPOSABLE }}
+  GARM_OIDC_QUALIFY_REPOSITORY: ${{ vars.GARM_OIDC_QUALIFY_REPOSITORY }}
+  GARM_OIDC_QUALIFY_REPO_ID: ${{ vars.GARM_OIDC_QUALIFY_REPO_ID }}
+  GARM_OIDC_QUALIFY_OWNER_ID: ${{ vars.GARM_OIDC_QUALIFY_OWNER_ID }}
+  GARM_OIDC_QUALIFY_AUDIENCE: ${{ vars.GARM_OIDC_QUALIFY_AUDIENCE }}
+  GARM_OIDC_QUALIFY_SUBJECT: ${{ vars.GARM_OIDC_QUALIFY_SUBJECT }}
+  GARM_OIDC_QUALIFY_SOURCE_COMMIT: ${{ vars.GARM_OIDC_QUALIFY_SOURCE_COMMIT }}
+jobs:
+  direct:
+    permissions:
+      actions: read
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify assertion and exact attempt in memory
+        shell: bash
+        env:
+          GARM_OIDC_QUALIFY_KIND: direct
+          GARM_OIDC_QUALIFY_ACTIONS_READ: ${{ github.token }}
+          GARM_OIDC_QUALIFY_CHECK_RUN_ID: ${{ job.check_run_id }}
+          GARM_OIDC_QUALIFY_JOB_REF: ${{ job.workflow_ref }}
+          GARM_OIDC_QUALIFY_JOB_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -eu
+          [[ "$GARM_OIDC_QUALIFY_DISPOSABLE" == operator-confirmed-v1 ]]
+          [[ "$GARM_OIDC_QUALIFY_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          work=$(mktemp -d)
+          git -C "$work" init --quiet
+          git -C "$work" -c http.followRedirects=false fetch --quiet --depth=1 https://github.com/ShortCipher5/garm-capacity-controller.git "$GARM_OIDC_QUALIFY_SOURCE_COMMIT"
+          git -C "$work" checkout --quiet --detach FETCH_HEAD
+          [[ $(git -C "$work" rev-parse HEAD) == "$GARM_OIDC_QUALIFY_SOURCE_COMMIT" ]]
+          cd "$work"
+          GOTOOLCHAIN=auto go test ./internal/demandrepair -run '^TestCIWorkflowOIDCDisposableHosted$' -count=1 -v
+  selected:
+    permissions:
+      actions: read
+      id-token: write
+    uses: REPLACE_OWNER/garm-oidc-qual-library/.github/workflows/qualify-reusable.yml@qualification
+  sibling:
+    permissions:
+      actions: read
+      id-token: write
+    uses: REPLACE_OWNER/garm-oidc-qual-library/.github/workflows/qualify-reusable.yml@qualification

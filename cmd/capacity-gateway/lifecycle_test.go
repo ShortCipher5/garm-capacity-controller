@@ -29,6 +29,8 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealthsource"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmprotocol"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
@@ -127,16 +129,27 @@ func syncJSON(w http.ResponseWriter, metadata any) {
 
 func TestServiceActualTLSStartupReconcileReadOnlyAndShutdown(t *testing.T) {
 	for _, scenario := range []struct {
-		name                  string
-		provision, remoteDisk bool
+		name                                     string
+		provision, remoteDisk, workflowResources bool
 	}{
-		{"default-read-only", false, false},
-		{"explicit-local-fixture-opt-in", true, false},
-		{"read-only-reviewed-remote-disk-opt-in", false, true},
+		{"default-read-only", false, false, false},
+		{"explicit-local-fixture-opt-in", true, false, false},
+		{"read-only-reviewed-remote-disk-opt-in", false, true, false},
+		{"read-only-reviewed-workflow-resource-startup", false, false, true},
+		{"installed-signed-workflow-resource-startup", false, false, true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
+			signedOwner := scenario.name == "installed-signed-workflow-resource-startup"
+			if signedOwner {
+				if os.Getenv("GCC_WORKFLOW_SOURCE_UID_TEST") != "1" {
+					t.Skip("two disposable non-gateway UIDs required; separate hosted qualification")
+				}
+				if os.Geteuid() != 0 {
+					t.Fatal("requested source UID qualification requires disposable root test driver")
+				}
+			}
 			provision := scenario.provision
-			readOnlyStop := !provision && !scenario.remoteDisk
+			readOnlyStop := !provision && !scenario.remoteDisk && !scenario.workflowResources
 			const heldRunner = "runner-held-for-stop"
 			keys := credentials(t)
 			var garmFailure atomic.Bool
@@ -245,6 +258,30 @@ func TestServiceActualTLSStartupReconcileReadOnlyAndShutdown(t *testing.T) {
 			}
 			config.Admin = &adminConfiguration{Listen: adminAddress, TLS: keys.serverFiles, TokenFile: adminTokenPath, Assets: assets}
 			config.RemoteRunnerDisk = diskConfig
+			var startup gatewayStartupSources
+			ownerSeen := make(chan cihealthsource.HistoryExpectation, 1)
+			if scenario.workflowResources {
+				f := newCIHistoryFixtureForRepo(t, "66666666-6666-4666-8666-666666666666")
+				f.mode.Store(11)
+				config.CIHealth, config.DemandObserverConfigFile = reviewedWorkflowSourceFixture(t, f, directory)
+				if signedOwner {
+					config.CIHealth.WorkflowEvidence = enrolledFixtureSources(t, f)
+				} else {
+					startup.workflowResources = fixtureResourceReader(func(ctx context.Context, _ time.Time, targets []cihealthsource.HistoryExpectation) (context.Context, cihealth.WorkflowResourceSelection, error) {
+						if len(targets) != 1 {
+							t.Error("serving source received an unreviewed workflow")
+						} else {
+							select {
+							case ownerSeen <- targets[0]:
+							default:
+							}
+						}
+						// The real service can call this owner, but the fixture
+						// offers no usage. The route must not substitute defaults.
+						return nil, cihealth.WorkflowResourceSelection{}, errCIHealthConfiguration
+					})
+				}
+			}
 			// Exercise the real private JSON configuration path, not only typed setup.
 			rawConfig, err := json.Marshal(config)
 			if err != nil {
@@ -264,10 +301,19 @@ func TestServiceActualTLSStartupReconcileReadOnlyAndShutdown(t *testing.T) {
 			}
 			config = decoded
 			config.EnableRemoteRunnerDisk = scenario.remoteDisk
+			config.EnableCIHealth = scenario.workflowResources
+			config.EnableCIHealthHistory = scenario.workflowResources
+			config.EnableCIWorkflowResources = scenario.workflowResources
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)
 			initializeRuntimeFixture(t, &config)
-			go func() { done <- serveOnListeners(ctx, config, provision, false, listener, adminListener) }()
+			go func() {
+				if startup.workflowResources == nil {
+					done <- serveOnListeners(ctx, config, provision, false, listener, adminListener)
+				} else {
+					done <- serveOnListenersWithStartupSources(ctx, config, provision, false, listener, adminListener, startup)
+				}
+			}()
 			defer cancel()
 			clientTLS := &tls.Config{RootCAs: keys.root, Certificates: []tls.Certificate{keys.provider}, MinVersion: tls.VersionTLS13}
 			client, err := gatewayrpc.NewClient("https://"+address, clientTLS)
@@ -291,6 +337,33 @@ func TestServiceActualTLSStartupReconcileReadOnlyAndShutdown(t *testing.T) {
 			}
 			adminClient := &http.Client{Timeout: time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: keys.root, MinVersion: tls.VersionTLS13}}}
 			defer adminClient.CloseIdleConnections()
+			if signedOwner {
+				awaitSignedDashboard(t, adminClient, adminAddress, adminToken)
+			} else if scenario.workflowResources {
+				select {
+				case target := <-ownerSeen:
+					if target.Scope.WorkflowID != 622 || target.Scope.RepositoryID != 621 || target.Cursor.Revision != 1 {
+						t.Fatal("source didn't receive the exact committed workflow generation", target)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("real serving path never reached the supplied owner after a positive cycle")
+				}
+				request, err := http.NewRequest("GET", "https://"+adminAddress+"/admin/api/v1/ci-health/sizing", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				request.Header.Set("Authorization", "Bearer "+adminToken)
+				response, err := adminClient.Do(request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err := io.ReadAll(response.Body)
+				response.Body.Close()
+				if err != nil || response.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"state":"unavailable"`) ||
+					strings.Contains(string(raw), "cpu_average") || strings.Contains(string(raw), "no_qualified_workflow_resource_source") {
+					t.Fatal("attached source without records did not fail closed", response.StatusCode, string(raw), err)
+				}
+			}
 			if scenario.remoteDisk {
 				getDisk := func() bool {
 					request, _ := http.NewRequest("GET", "https://"+adminAddress+"/admin/api/v1/overview", nil)
