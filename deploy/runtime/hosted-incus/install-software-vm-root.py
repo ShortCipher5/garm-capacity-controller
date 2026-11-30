@@ -137,18 +137,50 @@ INSTALLER_FAILURES = (
     b"Unable to install GRUB",
 )
 
+# Only fixed milestone labels from the known offline installer, never live
+# terminal escapes or package output. A heartbeat does not extend the deadline.
+INSTALLER_PROGRESS = (
+    (b"Partitioning disks", "partitioning the disposable disk"),
+    (b"Unpacking the base system", "unpacking Debian base"),
+    (b"Configuring the base system", "configuring Debian base"),
+    (b"Selecting the kernel to install", "selecting the signed kernel"),
+    (b"Configuring linux-image-6.12.57+deb13-amd64", "configuring the signed kernel and initramfs"),
+    (b"Select and install software", "installing selected base software"),
+    (b"Install the GRUB boot loader", "installing the local bootloader"),
+    (b"GCC_OFFLINE_ROOT_INSTALL_COMPLETE", "installer hook complete; awaiting clean poweroff"),
+)
+INSTALL_SECONDS = 1800
+PROGRESS_SECONDS = 120
+
+
+def update_installer_progress(tail, highest, emitted, elapsed):
+    stage = max((i for i, (needle, _) in enumerate(INSTALLER_PROGRESS) if needle in tail), default=highest)
+    if stage > highest or elapsed - emitted >= PROGRESS_SECONDS:
+        highest = max(highest, stage)
+        label = INSTALLER_PROGRESS[highest][1] if highest >= 0 else "waiting for offline installer"
+        print(f"Installer +{elapsed}s: {label}", flush=True)
+        return highest, elapsed
+    return highest, emitted
+
+
 def run_guest(args, marker, seconds, *, installer=False, require_poweroff=True):
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           stdin=subprocess.DEVNULL,
                           env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}) as proc:
         tail = bytearray()
         matched = False
-        deadline = time.monotonic() + seconds
+        started = time.monotonic()
+        deadline = started + seconds
+        highest, emitted = -1, 0
         try:
             with selectors.DefaultSelector() as sel:
                 sel.register(proc.stdout, selectors.EVENT_READ)
                 while time.monotonic() < deadline:
                     if not sel.select(timeout=1):
+                        if installer:
+                            highest, emitted = update_installer_progress(
+                                tail, highest, emitted, int(time.monotonic() - started)
+                            )
                         continue
                     part = os.read(proc.stdout.fileno(), 16384)
                     if not part:
@@ -161,6 +193,9 @@ def run_guest(args, marker, seconds, *, installer=False, require_poweroff=True):
                         unexpected = next((p for p in INSTALLER_FAILURES if p in tail), None)
                         if unexpected:
                             raise RuntimeError(f"unexpected interactive installer prompt: {unexpected.decode()}")
+                        highest, emitted = update_installer_progress(
+                            tail, highest, emitted, int(time.monotonic() - started)
+                        )
                     if len(tail) > 32768:
                         del tail[:-16384]
                     if b"GCC_VM_NATIVE_STAGE_FAILED" in tail:
@@ -170,7 +205,8 @@ def run_guest(args, marker, seconds, *, installer=False, require_poweroff=True):
                             if marker.fullmatch(line.strip()) or line.strip().startswith(b"GCC_BASE_PACKAGE "):
                                 print(line.decode("ascii"))
                         return  # second boot only: the image is disposable
-            raise TimeoutError("emulated VM timed out before requested milestone")
+            phase = "offline installer" if installer else "persistent VM stage"
+            raise TimeoutError(f"{phase} exceeded its fixed {seconds}s deadline")
         except BaseException:
             print(tail[-12000:].decode("utf-8", errors="replace"))
             raise
@@ -218,7 +254,7 @@ def main():
         base + ["-kernel", "kernel", "-initrd", "installer-extra.img",
                 "-drive", f"file={iso},media=cdrom,readonly=on,if=ide",
                 "-append", "auto=true priority=critical console=ttyS0,115200n8 preseed/file=/preseed.cfg"],
-        re.compile(rb"GCC_OFFLINE_ROOT_INSTALL_COMPLETE"), 890, installer=True,
+        re.compile(rb"GCC_OFFLINE_ROOT_INSTALL_COMPLETE"), INSTALL_SECONDS, installer=True,
     )
     print("Stage: boot persistent root with install media detached", flush=True)
     if not native:
