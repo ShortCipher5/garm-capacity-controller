@@ -60,6 +60,10 @@ if sudo -n zpool list -H -o name | grep -Fxq -- "$pool"; then exit 1; fi
 timeout 20 sudo -n zpool create -o cachefile=none -O mountpoint=none -O canmount=off "$pool" "$work/vdev"
 pool_created=true
 timeout 15 sudo -n zfs create -u -o mountpoint=none -o canmount=off -o zoned=off "$pool/test-parent"
-sudo -n timeout 65 unshare --mount --propagation private \
+sudo -n timeout 100 unshare --mount --propagation private \
   env GCC_HOSTED_MODERN_ZFS=true GCC_MODERN_ZFS_ARTIFACTS="$work" GCC_MODERN_ZFS_POOL="$pool" \
-  "$work/artifact.test" -test.v -test.run '^TestHostedModernArtifactPrimitives$' | tee /dev/stderr | grep -E '^--- PASS: TestHostedModernArtifactPrimitives '
+  "$work/artifact.test" -test.v -test.run '^(TestHostedModernArtifactPrimitives|TestHostedModernDelegation)$' | tee /dev/stderr |
+  awk '/^--- PASS: TestHostedModernArtifactPrimitives / { a=1 }
+       /^--- PASS: TestHostedModernDelegation / { b=1 }
+       END { exit !(a && b) }'
+
