@@ -37,3 +37,7 @@ configuration, then exercise the original protected guest on isolated hardware.
 ## Check an assembly before an isolated boot review
 
 `python3 preflight_artifacts.py --help` lists the required reviewed source commit, lock SHA-256, exact upstream archives, and independently recorded rootfs/metadata SHA-256 pins. Supply artifacts from a trusted staging directory. Verify vendor provenance separately. A passing preflight is a byte comparison only: it does not import, boot, or qualify an image.
+
+## Compare a supplied runner ELF report offline
+
+The diagnostic compares independently pinned interpreter, library and `DT_NEEDED` mappings with a supplied report. It lists dynamic .NET dependencies separately. It does not read or execute ELF binaries, verify symbol versions or file bytes, resolve dynamic dependencies, or qualify boot.
