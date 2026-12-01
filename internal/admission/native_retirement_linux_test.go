@@ -149,6 +149,12 @@ func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, jour
 		return s.RecordNativeRetirementOperation(ctx, o)
 	}
 	stopID := "44444444-4444-4444-8444-444444444444"
+	if _, ready, err := s.ReadNeutralStopProof(ctx, &f.ownerState, permit, stop.ID); err != nil || ready {
+		t.Fatal("claim is not committed success", ready, err)
+	}
+	if _, ready, err := s.ReadNeutralStopProof(ctx, &f.controllerState, permit, stop.ID); err == nil || ready {
+		t.Fatal("wrong TLS owner accepted", ready, err)
+	}
 	if e = record(stop, "succeeded", stopID); e == nil {
 		t.Fatal("terminal without accepted")
 	}
@@ -161,10 +167,18 @@ func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, jour
 	if e = record(stop, "succeeded", stopID); e != nil {
 		t.Fatal(e)
 	}
+	proof, ready, err := s.ReadNeutralStopProof(ctx, &f.ownerState, permit, stop.ID)
+	env, parent, rec, seq, ok := proof.Facts()
+	if err != nil || !ready || !ok || env == "" || parent == "" || seq <= 0 || rec.Record.OperationID != stopID || rec.Record.ClaimID != stop.ID {
+		t.Fatal("exact committed STOP proof not found", ready, rec, seq, err)
+	}
 	exerciseNeutralConsume(t, f, permit, stop, stopID)
 	deleted, e := s.ClaimNativeRetirement(ctx, f.owner, permit, digest, NativeRetireDelete)
 	if e != nil {
 		t.Fatal(e)
+	}
+	if _, ready, err := s.ReadNeutralStopProof(ctx, &f.ownerState, permit, stop.ID); err == nil || ready {
+		t.Fatal("STOP proof incorrectly available after DELETE claim", ready, err)
 	}
 	if e = record(deleted, "accepted", stopID); e == nil {
 		t.Fatal("stop operation reused for delete")
