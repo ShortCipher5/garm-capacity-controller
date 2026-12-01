@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/jobobserver"
 	"net/http"
@@ -170,6 +171,44 @@ func observeTerminal(t *testing.T, f *nativeBridgeFixture, repository, permit st
 			t.Fatal("lost receipt persisted authority")
 		}
 		reopen()
+		source, err := demandrepair.NewCIHealthSource(github, []demandrepair.CIRepository{{Repository: repo, GitHubID: 22}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := cihealth.JobKey{Attempt: cihealth.AttemptKey{
+			Source: source.SourceID(), RepositoryID: 22, WorkflowID: 11, RunID: 9, Attempt: 1,
+		}, JobID: 7}
+		receipt, err := source.ReadExactJobCompletion(ctx, repository, demandrepair.ExactJobCompletionQuery{
+			Job: key, RunnerID: 123, RunnerName: "runner-test",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		binding, err := f.s.LookupNativeRunnerBinding(ctx, permit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		readCount := reads.Load()
+		if _, err := f.s.ObserveCompletedRunner(ctx, permit, "replacement-resource", source, receipt); err == nil {
+			t.Fatal("completion attached to replacement incarnation")
+		}
+		if _, err := f.s.ObserveCompletedRunner(ctx, permit, binding.ResourceID, source, demandrepair.ExactJobCompletion{}); err == nil {
+			t.Fatal("durable terminal row acted as a fresh exact read")
+		}
+		leaseCtx, cancelLease := context.WithCancel(ctx)
+		joined, err := f.s.ObserveCompletedRunner(leaseCtx, permit, binding.ResourceID, source, receipt)
+		cancelLease()
+		if err != nil || reads.Load() != readCount {
+			t.Fatal("retained registration did not join without source calls", err)
+		}
+		if _, ok := joined.Facts(); ok {
+			t.Fatal("canceled observation was still usable")
+		}
+		joined, err = f.s.ObserveCompletedRunner(ctx, permit, binding.ResourceID, source, receipt)
+		got, ok := joined.Facts()
+		if err != nil || !ok || got.Job != key || got.RunnerID != 123 || got.StockInstanceUUID != binding.Instance.ID {
+			t.Fatal("wrong original registration after reopen", got, err)
+		}
 		membershipConflict.Store(true)
 		conflict, err := observer().Cycle(ctx)
 		if err != nil || conflict.JobsRecorded != 0 || conflict.RootFencesRecorded != 0 || conflict.Unresolved != 1 {
