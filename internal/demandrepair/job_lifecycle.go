@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
 )
 
@@ -29,6 +30,10 @@ type JobLifecycle struct {
 	StartedAt                time.Time
 	CompletedAt              *time.Time
 	ObservedAt               time.Time
+
+	// ExactJob is populated only by the exact-attempt and direct-job join.
+	// Older observations deliberately have no exact numeric lineage.
+	ExactJob *cihealth.JobKey `json:"exact_job,omitempty"`
 }
 type JobLifecycleObservation struct {
 	record   JobLifecycle
@@ -44,6 +49,10 @@ func (o JobLifecycleObservation) Record() JobLifecycle {
 	if r.CompletedAt != nil {
 		v := *r.CompletedAt
 		r.CompletedAt = &v
+	}
+	if r.ExactJob != nil {
+		v := *r.ExactJob
+		r.ExactJob = &v
 	}
 	return r
 }
