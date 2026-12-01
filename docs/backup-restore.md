@@ -62,6 +62,26 @@ SIGINT/SIGTERM cancel export; the same library cancellation/durability limits ap
 Successful restore prints the mandatory fresh barrier/inventory and stopped
 scheduling reminder, not a claim that recovery or external fencing is complete.
 
+## Offline guarded-provider recovery rehearsal
+
+With scheduling stopped and old provider/gateway/collector paths fenced, restore
+to a **different, new private pathname**. Do not replace the active central
+ledger or its separately held identity. Run the existing local `ledger-tool`
+binary as the trusted ledger owner, with no network and read-only mounts for the
+artifact and independent identity. Use `capacity-ledger guarded-create
+inspect-artifact --source … --identity-file … --generation … --domain … --owner
+… --policy …` to compare the preserved pause and grant state to the reviewed
+generation. This command refuses an active source, a different lineage, or
+mismatched owner/policy/generation. A false grant flag in a historical artifact
+does not rule out a newer possibly delivered grant.
+
+There is deliberately no systemd service to start from this artifact. Never
+point the native owner or gateway at it, restart either from it, clear a burn,
+or substitute it for the active ledger following a failed rollout. Keep the
+original active ledger untouched and scheduling stopped while comparing newer
+authoritative history and current physical inventory. This command verifies
+neither fencing nor current reconciliation and never authorizes activation.
+
 ## Supported APIs
 
 Linux, CGO, and the pinned SQLite driver are required. From code in this module:

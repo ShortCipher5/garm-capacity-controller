@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -307,6 +309,71 @@ func TestCLIBinaryLocalBackupAndRestore(t *testing.T) {
 	for _, args := range [][]string{{"restore", "--source", backup, "--destination", filepath.Join(privateDir(t), "not-created.db")}, {"backup", "--source", path, "--destination", backup}} {
 		if out, err := exec.Command(binary, args...).CombinedOutput(); err == nil || bytes.Contains(out, []byte("created:")) {
 			t.Fatalf("failure reported success %s %v", out, err)
+		}
+	}
+}
+
+func TestGuardedCreateArtifactProcess(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "capacity-ledger")
+	build := exec.Command(filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-buildvcs=false", "-o", binary, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build %s %v", out, err)
+	}
+	enroll, store, _, _, _ := nativeEnrollmentFixture(t)
+	ctx := context.Background()
+	if code, _, diagnostic := invoke(ctx, append(enroll, "--bind-initial-hosts")...); code != 0 {
+		t.Fatal(diagnostic)
+	}
+	bindings, err := store.NativeDomainEnrollments(ctx)
+	if err != nil || len(bindings) != 1 {
+		t.Fatal(bindings, err)
+	}
+	b := bindings[0]
+	before, err := store.GuardedCreateStopStatus(ctx, b.Sequence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped, err := store.ChangeGuardedCreateStop(ctx, before, true)
+	if err != nil || !stopped.Stopped {
+		t.Fatal(stopped, err)
+	}
+	dir := privateDir(t)
+	archive, restored := filepath.Join(dir, "archive.db"), filepath.Join(dir, "restored.db")
+	active, identity := enroll[2], enroll[4]
+	for _, args := range [][]string{
+		{"backup", "--source", active, "--destination", archive},
+		{"restore", "--source", archive, "--destination", restored, "--old-writers-fenced"},
+	} {
+		if raw, err := exec.Command(binary, args...).CombinedOutput(); err != nil {
+			t.Fatalf("%s %v", raw, err)
+		}
+	}
+	args := func(action, source, id, owner string) []string {
+		return []string{"guarded-create", action, "--source", source, "--identity-file", id,
+			"--generation", strconv.FormatInt(b.Sequence, 10), "--domain", b.Spec.DomainID,
+			"--owner", owner, "--policy", b.Spec.PolicyDigest}
+	}
+	for kind, source := range map[string]string{"archive": archive, "restored": restored} {
+		raw, err := exec.Command(binary, args("inspect-artifact", source, identity, b.Spec.OwnerClientLeaf)...).CombinedOutput()
+		var result admission.GuardedCreateArtifactAssessment
+		if err != nil || json.Unmarshal(raw, &result) != nil || result.ArtifactKind != kind || !result.Historical ||
+			result.State != stopped || result.ActivationAuthorized || result.RequiredAction == "" {
+			t.Fatalf("offline result %s %v", raw, err)
+		}
+	}
+	wrong := filepath.Join(dir, "wrong-identity")
+	if err := os.WriteFile(wrong, []byte(strings.Repeat("e", 64)+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range [][]string{
+		args("inspect-artifact", active, identity, b.Spec.OwnerClientLeaf),
+		args("inspect-artifact", restored, wrong, b.Spec.OwnerClientLeaf),
+		args("inspect-artifact", restored, identity, strings.Repeat("f", 64)),
+		args("inspect", restored, identity, b.Spec.OwnerClientLeaf),
+		append(args("resume", restored, identity, b.Spec.OwnerClientLeaf), "--command-file", wrong),
+	} {
+		if raw, err := exec.Command(binary, command...).CombinedOutput(); err == nil || bytes.Contains(raw, []byte("\"activation_authorized\":true")) {
+			t.Fatalf("unexpected recovery authorization %s %v", raw, err)
 		}
 	}
 }

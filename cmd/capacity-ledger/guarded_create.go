@@ -52,11 +52,12 @@ func guardedOperatorPin(s string) bool {
 }
 
 func guardedCreateOperator(ctx context.Context, args []string, out, diagnostic io.Writer, authority *guardedOperatorAuthority, now func() time.Time) int {
-	if len(args) == 0 || (args[0] != "inspect" && args[0] != "stop" && args[0] != "resume") {
+	if len(args) == 0 || (args[0] != "inspect" && args[0] != "inspect-artifact" && args[0] != "stop" && args[0] != "resume") {
 		fmt.Fprintln(diagnostic, "invalid guarded-create action")
 		return 2
 	}
 	action := args[0]
+	readOnly := action == "inspect" || action == "inspect-artifact"
 	f := flag.NewFlagSet(action, flag.ContinueOnError)
 	f.SetOutput(io.Discard)
 	source := f.String("source", "", "existing runtime ledger")
@@ -71,7 +72,7 @@ func guardedCreateOperator(ctx context.Context, args []string, out, diagnostic i
 		return 0
 	} else if err != nil || f.NArg() != 0 || *source == "" || *identity == "" || *generation <= 0 ||
 		!guardedOperatorPin(*domain) || !guardedOperatorPin(*owner) || !guardedOperatorPin(*policy) ||
-		(action == "inspect") != (*command == "") {
+		readOnly != (*command == "") {
 		fmt.Fprintln(diagnostic, "invalid guarded-create arguments")
 		return 2
 	}
@@ -79,12 +80,12 @@ func guardedCreateOperator(ctx context.Context, args []string, out, diagnostic i
 		fmt.Fprintln(diagnostic, "guarded-create not confirmed; qualified signed authority and exact reviewed state are required for changes. Inspect before retrying.")
 		return 1
 	}
-	if action != "inspect" && (authority == nil || len(authority.key) != ed25519.PublicKeySize ||
+	if !readOnly && (authority == nil || len(authority.key) != ed25519.PublicKeySize ||
 		!guardedOperatorPin(authority.audience) || authority.source != *source || authority.identity != *identity) {
 		return refuse()
 	}
 	var cmd guardedOperatorCommand
-	if action != "inspect" {
+	if !readOnly {
 		raw, err := securefiles.Read(*command, 8192)
 		if err != nil || gatewayrpc.Decode(bytes.NewReader(raw), &cmd) != nil {
 			return refuse()
@@ -100,6 +101,14 @@ func guardedCreateOperator(ctx context.Context, args []string, out, diagnostic i
 		ctx, cancel = context.WithTimeout(ctx, time.Unix(cmd.Expires, 0).Sub(checkedAt))
 		defer cancel()
 	}
+	if action == "inspect-artifact" {
+		snapshot, err := admission.AssessGuardedCreateArtifact(ctx, *source, *identity, *generation, *domain, *owner, *policy)
+		if err != nil || json.NewEncoder(out).Encode(snapshot) != nil {
+			fmt.Fprintln(diagnostic, "offline artifact inspection failed; verify lineage and exact binding; no activation is authorized")
+			return 1
+		}
+		return 0
+	}
 	s, err := admission.OpenRuntimeSQLite(*source, *identity)
 	if err != nil {
 		return refuse()
@@ -114,7 +123,7 @@ func guardedCreateOperator(ctx context.Context, args []string, out, diagnostic i
 		return refuse()
 	}
 	review := guardedOperatorReview{Domain: *domain, Owner: *owner, Policy: *policy, State: state}
-	if action != "inspect" {
+	if !readOnly {
 		if review != cmd.Review || state.Stopped == (action == "stop") || cmd.Expires <= now().Unix() {
 			return refuse()
 		}
