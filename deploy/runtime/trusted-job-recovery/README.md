@@ -89,3 +89,48 @@ No-secret component tests can run in ordinary GitHub Actions:
 ```sh
 python3 -B -m unittest discover -s deploy/runtime/trusted-job-recovery -p 'test_*.py' -v
 ```
+
+## Offline comparison: did both competing repositories actually finish?
+
+The original observer accepts a waiting job that has merely started. Use
+`check_turnover.py` as a separate, credential-free check when judging the
+*completed two-repository* P0.4 scenario. It reads two bounded local files and
+does not query GitHub, mutate a ledger, operate an instance, or approve rollout.
+
+Prepare one `two-repository-turnover-v1` JSON object with exactly these fields:
+
+- `schema`, `waiting_policy` (the existing, independently reviewed policy above),
+  and `retiring_binding`. The latter has `repo`, `repo_id`, `run_id`, `attempt`,
+  `job_id`, `run_head_sha`, `expected_runner_id`, `scope_digest`, and
+  `retired_reservation_digest`. Obtain the original job/runner-to-reservation
+  binding from the independently reviewed provider/GARM evidence, **not** by
+  copying the GitHub response. It must name the very reservation in the
+  separate waiting-job receipt. The two registrations and repositories differ.
+- `waiting_initial`, `retiring_final` and `waiting_final`. Each is a snapshot
+  with exactly `observed_at` (UTC), `run` (response from the exact attempt GET)
+  and `attempt_jobs` (complete, unpaginated attempt jobs GET as above). Collect
+  `waiting_initial` while the second job is still queued and unassigned; do not
+  reconstruct it from its final record. Capture both final records only after
+  their jobs complete. Independently preserve capture times and provenance.
+  Use integer IDs without precision loss. The full bundle is limited to 2 MiB.
+  Private observations need not be uploaded or published.
+
+For this trial, queue/blockage must occur while the retiring job is executing.
+Its successful completion precedes independently verified release. The
+original blocked job must then start strictly after release, within its declared
+window, on the identified replacement registration, and finish successfully.
+Ambiguous ordering is not a pass. Review and hash the final bundle independently
+of the machine making the captures; a post-run digest does not prove a trial
+was declared before the run. Supply the separately pinned v1 receipt unchanged:
+
+```sh
+python3 -B deploy/runtime/trusted-job-recovery/check_turnover.py \
+  --bundle "$REVIEWED_CAPTURE" --receipt "$REVIEWED_RETIREMENT_RECEIPT" \
+  --reviewed-bundle-sha256 "$INDEPENDENT_CAPTURE_DIGEST"
+```
+
+An exit of zero means the *supplied records are consistent*, not that their
+producers are genuine, that the cap was independently enforced, or that a
+charge was safe to release. Record ledger conservation, lost-ACK/restart
+fencing, Incus teardown and installed artifact provenance separately. Never
+use this check as a write-enable or production gate by itself.
