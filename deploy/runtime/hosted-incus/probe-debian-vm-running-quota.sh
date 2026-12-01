@@ -244,13 +244,34 @@ assert all(after["expanded_config"][key] == "false"
 PY
 
 phase=guest-isolation
-inside /bin/sh -eu -c '
+isolation_rc=0
+isolation_result=$(inside /bin/sh -eu -c '
 for p in /dev/zfs /dev/incus/sock /dev/lxd/sock /run/incus/unix.socket /run/incus/unix.socket.user \
          /var/lib/incus/unix.socket /var/lib/incus/unix.socket.user; do
-    test ! -e "$p" && test ! -L "$p" || exit 1
+    if test -e "$p" || test -L "$p"; then
+        printf "%s\n" forbidden-path-present
+        exit 1
+    fi
 done
-test "$(/bin/busybox ls /sys/class/net)" = lo
-'
+if ! interfaces=$(/bin/busybox ls /sys/class/net); then
+    printf "%s\n" interface-list-failed
+    exit 1
+fi
+if test "$interfaces" != lo; then
+    printf "%s\n" interface-list-not-loopback-only
+    exit 1
+fi
+printf "%s\n" isolation-ok
+' 2>/dev/null) || isolation_rc=$?
+case "$isolation_rc:$isolation_result" in
+    0:isolation-ok) ;;
+    1:forbidden-path-present|1:interface-list-failed|1:interface-list-not-loopback-only)
+        printf 'Running guest isolation check failed: %s\n' "$isolation_result" >&2
+        exit 1 ;;
+    *)
+        printf 'Running guest isolation check failed: guest-exec-or-unrecognized-result (rc=%s)\n' "$isolation_rc" >&2
+        if test "$isolation_rc" -eq 0; then exit 1; else exit "$isolation_rc"; fi ;;
+esac
 if test "$driver" = zfs; then
     phase=dataset-baseline
     before=$(zfs get -Hp -o value used "$dataset")
