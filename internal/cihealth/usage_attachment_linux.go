@@ -116,6 +116,17 @@ func OpenUsageAttachments(ctx context.Context, in UsageAttachmentInput) (*UsageA
 	return openUsageAttachments(ctx, in, DocumentedMatrix(), time.Now, time.Minute)
 }
 
+// OpenQualifiedUsageAttachments opens the bounded sidecar for a deployment
+// that has separately reviewed and installed the provider-local custody
+// producer. It uses the qualified custody matrix, so a fully verified exact
+// claim can attach; the default opener above keeps the stock-only documented
+// matrix and refuses before interpreting any file. Like the default opener it
+// only opens an existing valid snapshot or publishes the empty store when the
+// exact slot is absent; it never collects, repairs or registers a producer.
+func OpenQualifiedUsageAttachments(ctx context.Context, in UsageAttachmentInput) (*UsageAttachmentStore, error) {
+	return openUsageAttachments(ctx, in, ProviderCustodyMatrix(), time.Now, time.Minute)
+}
+
 func openUsageAttachments(ctx context.Context, in UsageAttachmentInput, matrix AttributionCapabilityMatrix, clock func() time.Time, maxWait time.Duration) (*UsageAttachmentStore, error) {
 	if !in.Enabled {
 		return nil, nil

@@ -62,11 +62,24 @@ type completedJobCollector struct {
 	scope    garmapi.ManagedRunningRegistrationScope
 	garm     *garmapi.DemandClient
 	counters exclusiveJobCounterSource
-	busy     atomic.Bool
+	// matrix is the qualified capability matrix for the installed counter
+	// source. The zero value keeps the stock-only documented matrix, which
+	// proves no provider-origin join and keeps collection fail-closed.
+	matrix cihealth.AttributionCapabilityMatrix
+	busy   atomic.Bool
+}
+
+// collectionMatrix returns the owner's qualified matrix, defaulting to the
+// fail-closed stock-only documented matrix.
+func (c *completedJobCollector) collectionMatrix() cihealth.AttributionCapabilityMatrix {
+	if c == nil || len(c.matrix.Sources) == 0 {
+		return cihealth.DocumentedMatrix()
+	}
+	return c.matrix
 }
 
 func (c *completedJobCollector) collect(ctx context.Context, cursor cihealth.HistoryCursor, job cihealth.JobKey, rowID string, pageNumber int) cihealth.UsageOmissionReason {
-	matrix := cihealth.DocumentedMatrix()
+	matrix := c.collectionMatrix()
 	if !matrix.Supports(cihealth.FactProviderOriginJoin) || !matrix.Supports(cihealth.FactProcessEpoch) {
 		return cihealth.UsageOmissionJoinUnsupported
 	}

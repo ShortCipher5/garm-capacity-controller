@@ -29,7 +29,7 @@ two minutes and must itself be less than two minutes old. This gives an
 absolute lookback of less than four minutes after completion. Expiry uses
 source observations. Collection and render times cannot refresh them.
 
-## Missing source contract
+## Source contract
 
 The private counter-reader contract requires positive proof of the original
 provider allocation for the exact row, immutable daemon/project/instance
@@ -47,6 +47,14 @@ and occupied bytes each require their own unit qualification. The stock Incus 7.
 named runtime-health reader observes CPU time and memory on its chosen
 subject. Its gauges, process ID and timestamps cannot establish the missing
 links. The hosted disposable counter fixture does not change this matrix.
+
+The [provider-local custody producer](provider-job-custody.md) is the one
+repository source that meets this contract: it holds the workload cgroup
+descriptor from the trusted provider boundary, positively confirms the boot ID
+and process start ticks against the host, and maintains a revocable exclusive
+lease for the sampled window. It is not registered for production; enabling it
+remains a separately reviewed step, and every stock source above stays
+fail-closed.
 
 [Source capability contract](../internal/cihealth/attribution_capability.go)
 and [Incus runtime-health observations](incus-runner-runtime-health.md).
