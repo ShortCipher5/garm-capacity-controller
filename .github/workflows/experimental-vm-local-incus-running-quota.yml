@@ -4,6 +4,11 @@ on:
   pull_request:
     types: [labeled]
     paths:
+      # A maintainer must still apply the matching opt-in label. Include the
+      # exact budget and harness inputs so a stacked fix can be qualified.
+      - .github/workflows/experimental-vm-local-incus-running-quota.yml
+      - deploy/runtime/hosted-incus/check-debian-vm-serial-fixture.py
+      - deploy/runtime/hosted-incus/install-software-vm-root.py
       - deploy/runtime/hosted-incus/probe-debian-vm-running-quota.sh
 permissions:
   contents: read
@@ -32,6 +37,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
+      - name: Start bounded running-quota clock
+        run: python3 -c 'import time; print("QUOTA_JOB_STARTED=" + str(int(time.monotonic())))' >> "$GITHUB_ENV"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false

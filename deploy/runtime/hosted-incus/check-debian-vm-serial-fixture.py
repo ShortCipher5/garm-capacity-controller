@@ -276,6 +276,59 @@ print("PASS: real unprivileged APT/dpkg processes the absolute verified local ar
 installer_globals = run_guest.__globals__
 source = (home / "install-software-vm-root.py").read_text()
 assert installer_globals["NATIVE_COMPILE_SECONDS"] == 3000
+budget = installer_globals["compile_budget"]
+assert budget(False, None, 10000) == 3000  # native/stopped probes unchanged
+assert budget(True, "1000", 1000 + 38*60) == 5100  # observed pre-compile duration
+assert budget(True, "1000", 1000 + 70*60 + .25) == 3959  # reserve witness and cleanup
+for start, now in ((None, 1000), ("bad", 1000), ("1001", 1000), ("1000", 1000 + 136*60)):
+    try:
+        budget(True, start, now)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid/exhausted compile clock did not fail closed")
+workflow = (home.parents[2] / ".github/workflows/experimental-vm-local-incus-running-quota.yml").read_text()
+dir_job, running_job = workflow.split("  running-quota:\n")
+# This workflow is opt-in. Keep the input list finite and assert the actual
+# event, same-repository checks and exact label for each job, not just that
+# the strings occur somewhere. A stacked budget-only PR must be eligible.
+events, jobs = workflow.split("\njobs:\n", 1)
+triggers = events.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0].splitlines()
+triggers = [line for line in triggers if not line.lstrip().startswith("#")]
+assert triggers[:4] == ["  workflow_dispatch:", "  pull_request:", "    types: [labeled]", "    paths:"]
+qualified_inputs = {
+    ".github/workflows/experimental-vm-local-incus-running-quota.yml",
+    "deploy/runtime/hosted-incus/check-debian-vm-serial-fixture.py",
+    "deploy/runtime/hosted-incus/install-software-vm-root.py",
+    "deploy/runtime/hosted-incus/probe-debian-vm-running-quota.sh",
+}
+assert sorted(triggers[4:]) == sorted("      - " + path for path in qualified_inputs)
+same_repo = "github.event.pull_request.head.repo.full_name == github.repository"
+dir_guard = "github.event_name == 'pull_request' && " + same_repo + " && github.event.label.name == 'run-disposable-incus-dir-smoke'"
+quota_guard = "github.event_name == 'workflow_dispatch' || (" + same_repo + " && github.event.label.name == 'run-disposable-running-quota-probe')"
+assert jobs.splitlines()[:3] == ["  dir-smoke:", "    if: " + dir_guard, "    runs-on: ubuntu-24.04"]
+assert running_job.splitlines()[:2] == ["    if: " + quota_guard, "    runs-on: ubuntu-24.04"]
+assert events.endswith("\npermissions:\n  contents: read\nconcurrency:\n  group: experimental-vm-local-running-quota-${{ github.ref }}\n  cancel-in-progress: true")
+# Host update retries transient fetch failures without weakening trust or extending
+# the existing wall clock. Package policy/install retain the shared zero retries.
+preflight = (home / "software-vm-preflight.sh").read_text()
+host_update = next(line for line in preflight.splitlines() if "APT::Update::Error-Mode" in line)
+assert shlex.split(host_update) == [
+    "timeout", "180", "sudo", "-n", "apt-get", "${opts[@]}",
+    "-o", "Acquire::Retries=2", "-o", "APT::Update::Error-Mode=any", "update", "-q",
+]
+for guard in ('"Acquire::Retries=0"', '"Acquire::AllowInsecureRepositories=false"',
+              '"APT::Get::AllowUnauthenticated=false"'):
+    assert guard in preflight
+assert preflight.count("Signed-By: $root") == 2
+assert preflight.count("Acquire::Retries=2") == 1
+
+assert "QUOTA_JOB_STARTED" not in dir_job
+assert "    timeout-minutes: 150\n" in running_job
+assert running_job.index("QUOTA_JOB_STARTED") < running_job.index("actions/checkout@")
+assert 'compile_budget(runtime_quota, os.environ.get("QUOTA_JOB_STARTED"), time.monotonic())' in source
+assert 'rb"GCC_VM_RUNNING_DUMMY_QUOTA_OK", RUNNING_QUOTA_VERIFY_SECONDS' in source
+
 assert 're.compile(rb"GCC_VM_SIGNED_NATIVE_PACKAGES_INSTALLED"), 1120)' in source
 assert 'run_guest(compile_vm + ["-boot", "c"], re.compile(rb"GCC_VM_NATIVE_DKMS_INSTALLED"),' in source
 assert fixture["FIRSTBOOT"].index("closure-installed") < fixture["FIRSTBOOT"].index("closure-prepared")

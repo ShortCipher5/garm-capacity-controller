@@ -278,6 +278,23 @@ BASELINE_HEADER_BYTES = 512
 ROOT_VIRTIO_SERIAL = "GCC-DISPOSABLE-ROOT"
 BASELINE_VIRTIO_SERIAL = "GCC-DPKG-STATUS"
 NATIVE_COMPILE_SECONDS = 3000
+RUNNING_QUOTA_JOB_SECONDS = 150 * 60
+RUNNING_QUOTA_COMPILE_CAP = 85 * 60
+RUNNING_QUOTA_VERIFY_SECONDS = 540
+# Allow for Actions setup before the first step plus QEMU exit, cleanup and summary.
+RUNNING_QUOTA_MARGIN_SECONDS = 5 * 60
+
+
+def compile_budget(runtime_quota, started, now):
+    if not runtime_quota:
+        return NATIVE_COMPILE_SECONDS
+    if not started or not re.fullmatch(r"[0-9]{1,16}", started) or int(started) > now:
+        raise ValueError("invalid running-quota job clock")
+    available = (RUNNING_QUOTA_JOB_SECONDS - (now - int(started))
+                 - RUNNING_QUOTA_VERIFY_SECONDS - RUNNING_QUOTA_MARGIN_SECONDS)
+    if available < 1:
+        raise ValueError("no compile time left after reserving quota verification and cleanup")
+    return min(RUNNING_QUOTA_COMPILE_CAP, int(available))
 
 
 def read_baseline_disk(capture, status):
@@ -390,12 +407,14 @@ def main():
             cpu_count = max(1, min(cpu_count, int(cpu_quota) // int(period)))
     compile_vm = base.copy()
     compile_vm[compile_vm.index("-smp") + 1] = str(cpu_count)
-    print(f"Stage: build and install only the pinned ZFS DKMS module (TCG vCPUs={cpu_count})", flush=True)
+    compile_seconds = compile_budget(runtime_quota, os.environ.get("QUOTA_JOB_STARTED"), time.monotonic())
+    print(f"Stage: build and install only the pinned ZFS DKMS module "
+          f"(TCG vCPUs={cpu_count}, compile budget={compile_seconds}s)", flush=True)
     run_guest(compile_vm + ["-boot", "c"], re.compile(rb"GCC_VM_NATIVE_DKMS_INSTALLED"),
-              NATIVE_COMPILE_SECONDS)
+              compile_seconds)
     print("Stage: fresh reboot, verify exact kernel and load VM-local ZFS", flush=True)
     if runtime_quota:
-        quota_witness, final_budget = rb"GCC_VM_RUNNING_DUMMY_QUOTA_OK", 540
+        quota_witness, final_budget = rb"GCC_VM_RUNNING_DUMMY_QUOTA_OK", RUNNING_QUOTA_VERIFY_SECONDS
     elif quota:
         quota_witness, final_budget = rb"GCC_VM_STOPPED_DUMMY_QUOTA_OK", 300
     else:
