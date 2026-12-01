@@ -10,9 +10,11 @@ architecture (x86_64 or aarch64), fixed Unix epoch, runner_release, non-root
 runner_uid and runner_gid, runner_bundle_sha256, input_digests (base_rootfs,
 runner_archive, go_toolchain) and files (relative path mapped to sha256 and mode
 0444 or 0555). It includes the reviewed compiled #508 executable at
-/usr/lib/garm-capacity/protected-init and /opt/actions-runner/bin/Runner.Listener.
+/usr/lib/garm-capacity/protected-init, /opt/actions-runner/bin/Runner.Listener,
+and /opt/actions-runner/bin/Runner.Listener.dll.
 Runner bundle SHA-256 covers the sorted compact JSON map of paths relative to
-opt/actions-runner and their file hashes. Never stage JIT config or credentials.
+opt/actions-runner and their file hashes, restricted to `bin/` and `externals/`.
+Do not stage runner-root scripts, credentials, JIT config, or links in the bundle.
 
     python3 -B -m unittest discover -s deploy/runtime/protected-guest -v
     python3 -B deploy/runtime/protected-guest/assemble.py --help

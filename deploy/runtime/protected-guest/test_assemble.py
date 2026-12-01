@@ -5,7 +5,7 @@ import tarfile
 from tempfile import TemporaryDirectory
 import unittest
 
-from assemble import INIT, LISTENER, assemble, digest
+from assemble import INIT, LISTENER, LISTENER_DLL, RUNNER_ROOT, assemble, digest
 
 
 class AssemblyTest(unittest.TestCase):
@@ -26,7 +26,9 @@ class AssemblyTest(unittest.TestCase):
         self.stage_file(INIT, bytes(elf), "0555")
         self.stage_file(LISTENER, bytes(elf), "0555")
         self.stage_file("etc/local-fixture", b"test", "0444")
-        asset = {"bin/Runner.Listener": digest(elf)}
+        self.stage_file(LISTENER_DLL, b"managed fixture", "0444")
+        self.stage_file(RUNNER_ROOT + "/externals/node/bin/node", b"runtime fixture", "0555")
+        asset = {n.removeprefix(RUNNER_ROOT + "/"): f["sha256"] for n, f in self.stage["files"].items() if n.startswith(RUNNER_ROOT + "/")}
         self.stage["runner_bundle_sha256"] = digest(json.dumps(asset, separators=(",", ":")).encode())
 
     def stage_file(self, name, body, mode):
@@ -137,3 +139,24 @@ class AssemblyTest(unittest.TestCase):
         (self.staged / "etc/alias").symlink_to("elsewhere")
         with self.assertRaises(ValueError):
             self.build(bad)
+
+
+    def test_reject_runner_root_script_link_and_missing_descriptor_dll(self):
+        for member, entry in [("run.sh", {"sha256": "a" * 64, "mode": "0555"}),
+                              ("bin/listener-alias", {"target": "Runner.Listener"}),
+                              ("externals", {"target": "../somewhere"}),
+                              (".credentials", {"sha256": "a" * 64, "mode": "0444"})]:
+            with self.subTest(member=member):
+                bad = deepcopy(self.stage)
+                bad["files"][RUNNER_ROOT + "/" + member] = entry
+                with self.assertRaises(ValueError):
+                    self.build(bad)
+        bad = deepcopy(self.stage)
+        del bad["files"][LISTENER_DLL]
+        with self.assertRaises(ValueError):
+            self.build(bad)
+
+    def test_reject_writable_runner_dll(self):
+        (self.staged / LISTENER_DLL).chmod(0o644)
+        with self.assertRaises(ValueError):
+            self.build()

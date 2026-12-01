@@ -10,7 +10,9 @@ import stat
 import tarfile
 
 INIT = "usr/lib/garm-capacity/protected-init"
-LISTENER = "opt/actions-runner/bin/Runner.Listener"
+RUNNER_ROOT = "opt/actions-runner"
+LISTENER = RUNNER_ROOT + "/bin/Runner.Listener"
+LISTENER_DLL = LISTENER + ".dll"
 SHA = re.compile(r"[0-9a-f]{64}")
 NAME = re.compile(r"[A-Za-z0-9._+-]+")
 ARCH = {"x86_64": (62, 2), "aarch64": (183, 2)}
@@ -168,21 +170,26 @@ def assemble(staged, destination, lock_bytes, expected_lock_sha, expected_commit
     checked_shape(pins, ("base_rootfs", "runner_archive", "go_toolchain"))
     need(all(type(v) is str and SHA.fullmatch(v) and v != "0" * 64 for v in pins.values()), "missing provenance pin")
     rows = lock["files"]
-    need(type(rows) is dict and INIT in rows and LISTENER in rows and 2 <= len(rows) <= 12000, "incomplete staged inventory")
+    need(type(rows) is dict and {INIT, LISTENER, LISTENER_DLL} <= rows.keys() and 2 <= len(rows) <= 12000, "incomplete staged inventory")
     need(staged.is_dir() and not staged.is_symlink() and not staged.stat().st_mode & 0o022, "unsafe staged root")
     links, regular, inventory_dirs = {}, {}, set()
     for name, fact in rows.items():
         rel = member_path(name)
         inventory_dirs.update(parent.as_posix() for parent in rel.parents if parent != PurePosixPath("."))
+        runner_member = name == RUNNER_ROOT or name.startswith(RUNNER_ROOT + "/")
+        if runner_member:
+            asset = name.removeprefix(RUNNER_ROOT + "/")
+            need(asset.startswith(("bin/", "externals/")), "runner inventory permits only bin/ and externals/")
+            need(type(fact) is dict and set(fact) == {"sha256", "mode"}, "runner assets must be pinned regular files")
         if type(fact) is dict and set(fact) == {"target"}:
-            need(name != INIT and not name.startswith("opt/actions-runner/"), "runner assets must be pinned regular files")
+            need(name != INIT, "protected init must be a pinned regular file")
             links[name] = fact["target"]
         else:
             checked_shape(fact, ("sha256", "mode"))
             regular[name] = fact
     need(not (set(regular) & inventory_dirs), "file is an inventoried path ancestor")
     verify_links(staged, links, set(regular), inventory_dirs)
-    assets = {k.removeprefix("opt/actions-runner/"): v["sha256"] for k, v in regular.items() if k.startswith("opt/actions-runner/")}
+    assets = {k.removeprefix(RUNNER_ROOT + "/"): v["sha256"] for k, v in regular.items() if k.startswith(RUNNER_ROOT + "/")}
     bundle = digest(json.dumps(assets, sort_keys=True, separators=(",", ":")).encode())
     need(bundle == lock["runner_bundle_sha256"], "runner descriptor bundle mismatch")
     dirs = {}
