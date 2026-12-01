@@ -31,6 +31,31 @@ type ciHealthHistoryScope struct {
 	Checkpoint   *int64 `json:"start_checkpoint"`
 }
 
+// The usage sidecar reopens only an independently reviewed snapshot in its
+// own directory. It has no initialization path and never shares the timing
+// directory: both owners hold an exclusive directory lock for their own slot.
+type ciHealthUsageConfiguration struct {
+	Directory string `json:"directory"`
+	Device    uint64 `json:"directory_device"`
+	Inode     uint64 `json:"directory_inode"`
+}
+
+func (c ciHealthUsageConfiguration) directoryReview() cihealth.HistoryDirectoryReview {
+	return cihealth.HistoryDirectoryReview{Directory: c.Directory, Device: c.Device, Inode: c.Inode}
+}
+
+func validateCIHealthUsageConfiguration(c configuration) error {
+	if c.CIHealth == nil || c.CIHealth.Usage == nil && !c.EnableCIHealthUsage {
+		return nil
+	}
+	usage, history := c.CIHealth.Usage, c.CIHealth.History
+	if usage == nil || !c.EnableCIHealthUsage || !c.EnableCIHealthHistory || history == nil ||
+		!usage.directoryReview().Valid() || usage.Device == history.Device && usage.Inode == history.Inode {
+		return errCIHealthConfiguration
+	}
+	return nil
+}
+
 func ciHistoryDigest(value string) ([sha256.Size]byte, bool) {
 	var digest [sha256.Size]byte
 	if len(value) != hex.EncodedLen(len(digest)) {
@@ -76,8 +101,8 @@ func (c ciHealthHistoryConfiguration) directoryReview() cihealth.HistoryDirector
 	return cihealth.HistoryDirectoryReview{Directory: c.Directory, Device: c.Device, Inode: c.Inode}
 }
 
-func openCIHistoryRoot(ctx context.Context, c ciHealthHistoryConfiguration) (*os.Root, error) {
-	root, err := cihealth.OpenReviewedHistoryDirectory(ctx, c.directoryReview())
+func openCIHistoryRoot(ctx context.Context, review cihealth.HistoryDirectoryReview) (*os.Root, error) {
+	root, err := cihealth.OpenReviewedHistoryDirectory(ctx, review)
 	if err != nil {
 		return nil, errCIHealthConfiguration
 	}
@@ -100,7 +125,7 @@ func attachConfiguredCIHistory(ctx context.Context, c configuration, runtime *ci
 	if runtime.source.SourceID() != history.SourceID {
 		return historySourceReviewMismatch
 	}
-	root, err := openCIHistoryRoot(ctx, history)
+	root, err := openCIHistoryRoot(ctx, history.directoryReview())
 	if err != nil {
 		return historyCustodyUnverified
 	}
@@ -117,10 +142,47 @@ func attachConfiguredCIHistory(ctx context.Context, c configuration, runtime *ci
 	if err != nil {
 		return historyStartupRefusal(err)
 	}
+	if err := attachConfiguredCIUsage(ctx, c, owned, runtime); err != nil {
+		_ = owned.Close()
+		return err
+	}
 	if ctx.Err() != nil || runtime.attachOwnedHistoryWithTrends(owned, exact) != nil {
 		_ = owned.Close()
 		return errCIHealthConfiguration
 	}
+	return nil
+}
+
+// attachConfiguredCIUsage is the same construction-time injection as the
+// history review it extends: the sidecar reopens only an independently
+// reviewed snapshot in its own directory, against the exact owner history,
+// before the background transfer. The public opener fails closed until a
+// separately qualified source exists; this never initializes, collects,
+// repairs or registers a producer.
+func attachConfiguredCIUsage(ctx context.Context, c configuration, owned *cihealthsource.OwnedCycleHistory, runtime *ciHealthRuntime) error {
+	if err := validateCIHealthConfiguration(c); err != nil {
+		return err
+	}
+	if !c.EnableCIHealthUsage {
+		return nil
+	}
+	if owned == nil || runtime == nil || !runtime.source.LifetimeActive() {
+		return historySourceUnavailable
+	}
+	root, err := openCIHistoryRoot(ctx, c.CIHealth.Usage.directoryReview())
+	if err != nil {
+		return historyCustodyUnverified
+	}
+	defer root.Close()
+	store, err := owned.OpenUsageAttachments(ctx, root)
+	if err != nil {
+		return historyStartupRefusal(err)
+	}
+	if ctx.Err() != nil {
+		_ = store.Close()
+		return errCIHealthConfiguration
+	}
+	runtime.attachUsage(store)
 	return nil
 }
 
@@ -137,6 +199,7 @@ const (
 	historyScopeReviewMismatch
 	historyCursorReviewMismatch
 	historyReopenUnsafe
+	historyUsageUnavailable
 )
 
 func (k historyStartupRefusalKind) message() string {
@@ -157,6 +220,8 @@ func (k historyStartupRefusalKind) message() string {
 		return "history checkpoint does not match independent review"
 	case historyReopenUnsafe:
 		return "existing history snapshot could not be safely reopened"
+	case historyUsageUnavailable:
+		return "verified job-usage attachments are unavailable from documented sources"
 	}
 	return ""
 }
@@ -177,6 +242,8 @@ func historyStartupRefusal(err error) error {
 		return historyScopeReviewMismatch
 	case errors.Is(err, cihealthsource.ErrHistoryCursorReview):
 		return historyCursorReviewMismatch
+	case errors.Is(err, cihealth.ErrUsageAttachment):
+		return historyUsageUnavailable
 	default:
 		return historyReopenUnsafe
 	}
