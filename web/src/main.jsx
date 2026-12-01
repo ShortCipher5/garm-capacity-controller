@@ -73,7 +73,7 @@ function CapacityWarnings({ data }) {
     </div>
   );
 }
-export function Dashboard({ data, busy, refresh, disconnect, readGarm, readOnboarding, readEntityInventory, readProfiles, readMix, readUsage, readBrokerPolicy, readCapacityStates, readPoolMappings, readAllocatorStatus, readDemandObserverStatus, readAllocatorPlan, readOverheadRefresh, readNativeEnrollment, readRetirementStatus, ciHealthAvailable, readCIHealth, ciHealthSizingAvailable, readCISizing }) {
+export function Dashboard({ data, busy, refresh, disconnect, readGarm, readOnboarding, readEntityInventory, readProfiles, readMix, readUsage, readBrokerPolicy, readCapacityStates, readPoolMappings, readAllocatorStatus, readDemandObserverStatus, readAllocatorPlan, readOverheadRefresh, readNativeEnrollment, readRetirementStatus, ciHealthAvailable, readCIHealth, ciHealthSizingAvailable, readCISizing, stockApplyAvailable, readStockApply }) {
   const entityReaders = useMemo(() => typeof readEntityInventory === "function" ? createEntityInventoryReader(readEntityInventory) : {}, [readEntityInventory]);
   const [hostFilter, setHostFilter] = useState("all");
   const visibleHosts = filterHosts(data.hosts, hostFilter);
@@ -81,6 +81,7 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readOnboa
   // do not probe the optional route when the marker is absent.
   const showCIHealth = ciHealthNavigationAvailable(ciHealthAvailable, readCIHealth);
   const showCISizing = ciSizingNavigationAvailable(ciHealthSizingAvailable, readCISizing);
+  const showStockApply = stockApplyAvailable === true && typeof readStockApply === "function";
   return (
     <MixPrefillProvider>
       <aside className="sidebar">
@@ -273,7 +274,7 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readOnboa
         <Profiles managementEnabled={data.management_enabled === true} readProfiles={readProfiles} readMix={readMix} hosts={data.hosts} />
         <DemandObserverStatus read={readDemandObserverStatus} />
         <BrokerPolicy readPolicy={readBrokerPolicy} readPlan={readAllocatorPlan} />
-        <StockApplyControllerView />
+        <StockApplyControllerView {...(showStockApply ? { read: readStockApply } : {})} />
         <div className="bottom-grid">
           <CapacityStates read={readCapacityStates} />
           <AuditEvents events={data.events} />
@@ -307,6 +308,7 @@ export function App() {
   const readDemandObserverStatus=useCallback(async(options)=>{try{return await session.current.demandObserverStatusSnapshot(options);}catch(error){if(error instanceof SessionEnded&&error.message){disconnect();setError(error.message);}throw error;}},[disconnect]);
   const readAllocatorStatus=useCallback(async(options)=>{try{return await session.current.allocatorStatusSnapshot(options);}catch(error){if(error instanceof SessionEnded&&error.message){disconnect();setError(error.message);}throw error;}},[disconnect]);
   const readRetirementStatus=useCallback(async(options)=>{try{return await session.current.nativeRetirementStatusSnapshot(options);}catch(error){if(error instanceof SessionEnded&&error.message){disconnect();setError(error.message);}throw error;}},[disconnect]);
+  const readStockApply=useCallback(async(options)=>{try{return await session.current.stockApplySnapshot(options);}catch(error){if(error instanceof SessionEnded&&error.message){disconnect();setError(error.message);}throw error;}},[disconnect]);
   const readCIHealth = useCallback(async (options) => {
     try {
       return options?.jobLink
@@ -361,6 +363,8 @@ export function App() {
         readAllocatorStatus={readAllocatorStatus}
         readDemandObserverStatus={readDemandObserverStatus}
         readRetirementStatus={readRetirementStatus}
+        stockApplyAvailable={data.stock_apply_available === true}
+        readStockApply={readStockApply}
         ciHealthAvailable={data.ci_health_available === true}
         readCIHealth={readCIHealth}
         ciHealthSizingAvailable={data.ci_health_sizing_available === true}

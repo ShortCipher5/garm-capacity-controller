@@ -2,6 +2,7 @@ package brokerinput
 
 import (
 	"context"
+	"crypto/sha256"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
@@ -62,6 +63,10 @@ type planReader struct {
 	scalingHistory      scalingPreviewHistory
 	maximumBatchHistory stockMaximumBatchHistory
 	allocatorProposal   bool
+	// stockApplyGate optionally vetoes new stock maximum proposals while the
+	// exact reviewed scope is paused or holds an unresolved operation. It is
+	// read-only and never enables a write.
+	stockApplyGate StockApplyGate
 }
 
 func (s *Service) ReadPlan(ctx context.Context) (ReadPlan, error) {
@@ -180,6 +185,10 @@ func (p *planReader) read(ctx context.Context) (_ ReadPlan, resultErr error) {
 	if p.stockMaximumPreview {
 		result.StockMaximumPreview = p.scalingHistory.accept(scale, scaleErr, now, result.ExpiresAt)
 		result.StockMaximumBatchPreview = p.maximumBatchHistory.accept(scale, scaleErr, now, result.ExpiresAt)
+		if veto := p.stockApplyVeto(ctx, scale, scaleErr, opt.Now); veto != "" {
+			result.StockMaximumPreview = vetoStockMaximumPreview(result.StockMaximumPreview, veto)
+			result.StockMaximumBatchPreview = vetoStockMaximumPreview(result.StockMaximumBatchPreview, veto)
+		}
 	}
 	if p.stockIdlePreview {
 		result.StockIdlePreview = p.idleHistory.accept(idleSamples, idleErr, now, result.ExpiresAt)
@@ -202,6 +211,18 @@ func (p *planReader) finalizeEnrollmentFailure(ctx context.Context, err error, s
 		}
 	}
 	return unavailable("enrollment_or_evidence_unavailable", capacitybroker.ErrSnapshot)
+}
+
+// stockApplyVeto consults the durable admission verdict for the sampled
+// review scope. It runs only when the sample itself is valid, because only
+// then can the preview propose new work; the gate fails closed, so any
+// verdict error vetoes the proposals. A sample error keeps its existing
+// explanation and is never reclassified here.
+func (p *planReader) stockApplyVeto(ctx context.Context, sample scalingPreviewSample, sampleErr error, now time.Time) string {
+	if p.stockApplyGate == nil || sampleErr != nil || sample.scope == ([sha256.Size]byte{}) {
+		return ""
+	}
+	return stockApplyVetoReason(p.stockApplyGate.AdmitScopeWork(ctx, sample.scope, now))
 }
 
 // Recheck the captured ledger revision before reporting either a result or a

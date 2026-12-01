@@ -134,7 +134,7 @@ func (c *StockApplyController) RecoverScope(ctx context.Context, scope [sha256.S
 	defer c.leave()
 	key := hex.EncodeToString(scope[:])
 	var recovery StockApplyRecovery
-	err := c.journal.transaction(ctx, func(tx *sql.Tx) error {
+	err := c.journal.readTransaction(ctx, func(tx *sql.Tx) error {
 		var err error
 		recovery, err = c.scopeRecovery(tx, key)
 		if err != nil || recovery.Operation == nil {

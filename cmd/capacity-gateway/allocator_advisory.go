@@ -22,7 +22,7 @@ type allocatorAdvisoryConfiguration struct {
 	IntervalSeconds   int  `json:"interval_seconds"`
 }
 
-func configuredAllocatorAdvisory(ctx context.Context, c configuration, store *admission.SQLiteStore) (*brokerinput.AdvisoryLoop, func(), error) {
+func configuredAllocatorAdvisory(ctx context.Context, c configuration, store *admission.SQLiteStore, stockApply *stockApplyRuntime) (*brokerinput.AdvisoryLoop, func(), error) {
 	noop := func() {}
 	if c.AllocatorAdvisory == nil {
 		return nil, noop, nil
@@ -40,6 +40,11 @@ func configuredAllocatorAdvisory(ctx context.Context, c configuration, store *ad
 	if err != nil {
 		source.Close()
 		return nil, noop, err
+	}
+	if stockApply != nil {
+		// Consume the durable pause/unresolved verdict as a veto on new stock
+		// maximum proposals. This stays read-only: it authorizes no write.
+		reader.WithStockApplyGate(stockApply)
 	}
 	loop, err := brokerinput.StartAdvisoryLoop(ctx, reader, time.Duration(c.AllocatorAdvisory.IntervalSeconds)*time.Second)
 	if err != nil {

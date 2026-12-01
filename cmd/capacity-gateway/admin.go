@@ -43,6 +43,7 @@ type adminConfiguration struct {
 
 	allocatorRuntime                   *brokerinput.Service
 	allocatorAdvisory                  *brokerinput.AdvisoryLoop
+	stockApplyRuntime                  adminview.StockApplyViewSource
 	Rotation                           *rotationConfiguration     `json:"inventory_key_rotation,omitempty"`
 	EnableRotation                     bool                       `json:"-"`
 	Firstboot                          *firstbootConfiguration    `json:"isolated_inventory_firstboot,omitempty"`
@@ -122,6 +123,9 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 	handler.SetAllocatorStatusSource(config.allocatorRuntime)
 	if config.allocatorAdvisory != nil {
 		handler.SetAllocatorPlanSource(config.allocatorAdvisory)
+	}
+	if config.stockApplyRuntime != nil {
+		handler.SetStockApplyViewSource(config.stockApplyRuntime)
 	}
 	if sources.ciHealth != nil {
 		if err := handler.SetCIHealthSnapshot(sources.ciHealth); err != nil {
