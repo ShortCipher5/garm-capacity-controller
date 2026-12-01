@@ -112,6 +112,10 @@ func Boot() error {
 	if e != nil || !selfMatches(payload.Image) {
 		return ErrRefused
 	}
+	agentID, e := preparedRunnerID(jit, manifest.RunnerName)
+	if e != nil {
+		return ErrRefused
+	}
 	// No sudo/DHCP shell fallback. The trusted image/kernel network recipe must
 	// establish IPv4 and root-controlled DNS before this listener is allowed out.
 	if !networkPrepared() {
@@ -164,6 +168,15 @@ func Boot() error {
 		return ErrRefused
 	}
 	defer null.Close()
+	// Serialize positive pre-release identity into the exact new journal
+	// before attempting spawn. Failure leaves launch unknown; no retry.
+	e = writeListenerLaunchIntent(journal, ListenerLaunchIntent{
+		Version: listenerLaunchIntentVersion, ResourceID: manifest.ResourceID,
+		ManifestSHA256: protectedboot.Hash(raw), RunnerAgentID: agentID, ObservedAt: time.Now().UTC(),
+	})
+	if e != nil {
+		return ErrRefused
+	}
 	child, e := os.StartProcess("/proc/self/exe", []string{"protected-init", "--runner-child"}, &os.ProcAttr{Dir: layout.root, Env: []string{"PATH=/usr/bin:/bin", "HOME=" + layout.root, "LANG=C.UTF-8", "DOTNET_MULTILEVEL_LOOKUP=0"}, Files: []*os.File{null, null, null, layout.listener}, Sys: &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: payload.Image.UID, Gid: payload.Image.GID, Groups: []uint32{}}, Setsid: true}})
 	if e != nil {
 		return ErrRefused
