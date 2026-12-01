@@ -1,0 +1,33 @@
+# Offline protected guest assembly (unqualified)
+
+Accepts previously verified private Linux staging and an independently reviewed
+JSON lock. Never downloads, signs, installs, imports, runs, or configures an
+image. Trust the lock digest only from a separate review channel. The input
+digests are not themselves proof of vendor provenance.
+
+The lock names schema protected-guest-assembly-v1, exact source commit,
+architecture (x86_64 or aarch64), fixed Unix epoch, runner_release, non-root
+runner_uid and runner_gid, runner_bundle_sha256, input_digests (base_rootfs,
+runner_archive, go_toolchain) and files (relative path mapped to sha256 and mode
+0444 or 0555). It includes the reviewed compiled #508 executable at
+/usr/lib/garm-capacity/protected-init and /opt/actions-runner/bin/Runner.Listener.
+Runner bundle SHA-256 covers the sorted compact JSON map of paths relative to
+opt/actions-runner and their file hashes. Never stage JIT config or credentials.
+
+    python3 -B -m unittest discover -s deploy/runtime/protected-guest -v
+    python3 -B deploy/runtime/protected-guest/assemble.py --help
+
+Only inventoried regular files and reviewed links are packaged. A link row
+has exactly one field, target, matching the staged readlink bytes. Relative
+links may resolve to inventoried regular files or directories (including a
+usr-merge alias such as bin -> usr/bin). Absolutes, root escape, cycles,
+unknown targets, runtime-only paths, and children under a link are refused.
+Init and all runner bundle entries remain pinned regular files. The build
+never follows links, and does not implicitly rewrite absolute distro links. Use trusted caller-selected staging and output ancestors. An
+output directory is exclusive. An I/O failure may leave an incomplete attempt
+without its final receipt. Plain USTAR metadata/rootfs members have fixed epoch,
+owner, and order. The receipt explicitly does not qualify boot or signatures.
+
+Before any installed use, verify actual upstream artifacts, compile and pin
+the real init ELF, complete guest dependencies and owner-approved PID1/profile
+configuration, then exercise the original protected guest on isolated hardware.
