@@ -15,6 +15,7 @@ type GuestIncarnation struct {
 	kernel                 nativecapsule.GuestKernel
 	client                 *Client
 	resource, name, policy string
+	created, observed      time.Time
 }
 
 func (g GuestIncarnation) ResourceID() string { return g.resource }
@@ -47,7 +48,7 @@ func (c *Client) ObserveGuestIncarnation(ctx context.Context, p Prepared, resour
 	if c == nil || c.capsule == nil || !uuid(resource) || !c.matches(p) || c.CheckBoundary(ctx) != nil {
 		return GuestIncarnation{}, ErrNative
 	}
-	before, e := c.ObserveResource(ctx, p, true)
+	before, createdBefore, e := c.observeRunningResource(ctx, p)
 	if e != nil || before != resource {
 		return GuestIncarnation{}, ErrNative
 	}
@@ -65,7 +66,7 @@ func (c *Client) ObserveGuestIncarnation(ctx context.Context, p Prepared, resour
 			kernel.Close()
 		}
 	}()
-	after, e := c.ObserveResource(ctx, p, true)
+	after, createdAfter, e := c.observeRunningResource(ctx, p)
 	if e != nil || after != resource {
 		return GuestIncarnation{}, ErrNative
 	}
@@ -74,7 +75,12 @@ func (c *Client) ObserveGuestIncarnation(ctx context.Context, p Prepared, resour
 		return GuestIncarnation{}, ErrNative
 	}
 	good = true
-	return GuestIncarnation{kernel, c, resource, p.name, c.policy.Digest()}, nil
+	observed := time.Now().UTC()
+	created := time.Time{}
+	if !createdBefore.IsZero() && createdBefore.Equal(createdAfter) && !createdAfter.After(observed) {
+		created = createdAfter
+	}
+	return GuestIncarnation{kernel: kernel, client: c, resource: resource, name: p.name, policy: c.policy.Digest(), created: created, observed: observed}, nil
 }
 
 // ObserveGuestExit never substitutes an API404 for retained pidfd/cgroup proof.
