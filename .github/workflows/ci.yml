@@ -38,6 +38,55 @@ jobs:
       - name: Test disposable GARM qualification code without a host
         if: matrix.go-version == 'stable'
         run: go test -race -count=1 -tags=garm_disposable_qualification ./internal/nativeapi ./internal/nativecapsule ./internal/nativezfs
+      # This checks only the runner process's own kernel readback. It must not
+      # start a capsule or treat a local skip as hosted qualification evidence.
+      - name: Require actual read-only self-cgroup membership and device-parent refusal
+        if: matrix.go-version == 'stable'
+        timeout-minutes: 2
+        shell: bash
+        env:
+          GOPROXY: 'off'
+          GOSUMDB: 'off'
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          go test -json -race -count=1 -timeout=60s -tags=garm_disposable_qualification \
+            -run '^(TestDaemonCgroupMembershipReadsSelfFromRealKernel|TestVerifyHeldQualificationParentDoesNotAdoptAnUnknownFD)      - name: Require actual Unix packet sender credentials and pidfd
+        env:
+          GCC_SENDER_PIDFD_TESTS: "1"
+        run: go test -race -count=1 -timeout=60s -run "^TestPacketSender" -v ./internal/supervisorsender
+      - name: Require fixed unprivileged post-entry witness (not sandbox qualification)
+        env:
+          GCC_M2_ENTRY_WITNESS_TESTS: "1"
+        run: |
+          test "$(go env GOOS)/$(go env GOARCH)" = linux/amd64
+          go test -race -count=1 -timeout=60s -run "^TestM2Entry" -v ./qualification/m2entry
+      - name: Require installed job-usage producer on a real disposable cgroup
+        env:
+          GCC_JOB_USAGE_CGROUP_TESTS: "1"
+        run: |
+          test "$(go env GOOS)/$(go env GOARCH)" = linux/amd64
+          go test -race -count=1 -timeout=120s -run "TestProducer|TestInstalledProducer" -v ./internal/jobcounters ./internal/cihealthsource
+ \
+            ./internal/nativecapsule ./internal/nativedevice | python3 -c '
+          import json
+          import sys
+
+          module = "github.com/ShortCipher5/garm-capacity-controller"
+          required = {
+              (module + "/internal/nativecapsule", "TestDaemonCgroupMembershipReadsSelfFromRealKernel"): [],
+              (module + "/internal/nativedevice", "TestVerifyHeldQualificationParentDoesNotAdoptAnUnknownFD"): [],
+          }
+          for line in sys.stdin:
+              event = json.loads(line)
+              print(event.get("Output", ""), end="")
+              key = (event.get("Package"), event.get("Test"))
+              if key in required and event.get("Action") in ("pass", "skip", "fail"):
+                  required[key].append(event["Action"])
+          for (_, test), outcomes in required.items():
+              if outcomes != ["pass"]:
+                  sys.exit(f"{test} must run and pass exactly once: {outcomes}")
+          '
       - name: Test protected guest marker refusal without a host
         if: matrix.go-version == 'stable'
         run: go test -race -count=1 -tags=garm_disposable_protected_marker ./internal/protectedinit
