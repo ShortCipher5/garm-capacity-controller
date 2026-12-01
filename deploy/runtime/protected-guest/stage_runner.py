@@ -96,14 +96,27 @@ def stage(archive_path, destination, lock_bytes, expected_lock):
         need(digest_stream(archive, MAX_ARCHIVE) == lock["archive_sha256"], "archive SHA-256 mismatch")
         archive.seek(0)
         found, headers = set(), set()
+        rooted, root_seen = None, False
         with gzip.GzipFile(fileobj=archive) as decompressed:
             bound = Bounded(decompressed)
             with tarfile.open(fileobj=bound, mode="r|", bufsize=tarfile.BLOCKSIZE, format=tarfile.USTAR_FORMAT) as tar:
                 for entry in tar:
-                    name = entry.name
+                    raw = entry.name
+                    need(len(headers) + int(root_seen) < 20000 and not entry.pax_headers and not entry.sparse,
+                         "extended, sparse or oversized archive")
+                    # Upstream packs against layout directory ".".
+                    if raw in (".", "./"):
+                        need(rooted is None and entry.isdir() and entry.size == 0,
+                             "invalid or repeated archive root")
+                        rooted, root_seen = True, True
+                        continue
+                    if rooted is None:
+                        rooted = False
+                    prefixed = raw.startswith("./")
+                    need(prefixed == rooted, "mixed or missing archive root prefix")
+                    name = raw[2:] if prefixed else raw
                     parts = path_parts(name)
-                    need(len(headers) < 20000 and name not in headers and not entry.pax_headers and not entry.sparse,
-                         "duplicate, extended, sparse or oversized archive")
+                    need(name not in headers, "duplicate archive path")
                     headers.add(name)
                     if parts[0] not in ("bin", "externals"):
                         # Normal upstream root scripts are deliberately ignored,

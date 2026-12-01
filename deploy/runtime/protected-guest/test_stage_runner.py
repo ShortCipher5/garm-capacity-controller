@@ -5,6 +5,7 @@ from pathlib import Path
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from stage_runner import stage
 
@@ -26,7 +27,10 @@ class StageTest(unittest.TestCase):
             for name, data, mode in members:
                 h = tarfile.TarInfo(name)
                 h.mode = mode
-                if isinstance(data, str):
+                if data is None:
+                    h.type = tarfile.DIRTYPE
+                    tar.addfile(h)
+                elif isinstance(data, str):
                     h.type, h.linkname = tarfile.SYMTYPE, data
                     tar.addfile(h)
                 else:
@@ -60,6 +64,38 @@ class StageTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.run_lock(self.prepare(GOOD + [member]))
                 self.assertFalse(self.dest.exists())
+
+    def test_stages_producer_style_root_and_member_prefix(self):
+        layout = [(".", None, 0o755), ("./bin", None, 0o755), ("./externals", None, 0o755),
+                  ("./run.sh", b"ignored", 0o755)]
+        lock = self.prepare(layout + [("./" + n, b, m) for n, b, m in GOOD])
+        self.run_lock(lock)
+        for name, data, _ in GOOD:
+            self.assertEqual((self.dest / name).read_bytes(), data)
+        self.assertFalse((self.dest / "run.sh").exists())
+
+    def test_refuses_ambiguous_roots_and_paths(self):
+        root = (".", None, 0o755)
+        members = [("./" + n, b, m) for n, b, m in GOOD]
+        invalid = [
+            members, [root, root] + members, [(".", b"file", 0o644)] + members,
+            [root] + GOOD, [root] + members + [GOOD[0]], GOOD + [root] + members,
+            [root] + members + [members[0]], [root] + members + [("././bin/Runner.Listener", b"x", 0o644)],
+            [root] + members + [("./../outside", b"x", 0o644)],
+            [root] + members + [("./bin/../outside", b"x", 0o644)],
+        ]
+        for layout in invalid:
+            with self.subTest(layout=layout), self.assertRaises(ValueError):
+                self.run_lock(self.prepare(layout))
+            self.assertFalse(self.dest.exists())
+
+    def test_producer_prefix_keeps_archive_size_bounds(self):
+        lock = self.prepare([(".", None, 0o755)] + [("./" + n, b, m) for n, b, m in GOOD])
+        for setting, maximum in (("MAX_ARCHIVE", 1), ("MAX_EXPANDED", 512)):
+            with self.subTest(setting=setting), patch("stage_runner." + setting, maximum):
+                with self.assertRaises(ValueError):
+                    self.run_lock(lock)
+            self.assertFalse(self.dest.exists())
 
     def test_refuses_missing_listener_modes_sizes_and_digests(self):
         for row in [GOOD[1:], [("bin/Runner.Listener", b"XX", 0o755)] + GOOD[1:],
