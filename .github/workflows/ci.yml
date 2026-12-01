@@ -45,3 +45,9 @@ jobs:
         run: |
           test "$(go env GOOS)/$(go env GOARCH)" = linux/amd64
           go test -race -count=1 -timeout=60s -run "^TestM2Entry" -v ./qualification/m2entry
+      - name: Require installed job-usage producer on a real disposable cgroup
+        env:
+          GCC_JOB_USAGE_CGROUP_TESTS: "1"
+        run: |
+          test "$(go env GOOS)/$(go env GOARCH)" = linux/amd64
+          go test -race -count=1 -timeout=120s -run "TestProducer|TestInstalledProducer" -v ./internal/jobcounters ./internal/cihealthsource
