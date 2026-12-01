@@ -20,13 +20,14 @@ import (
 )
 
 type nativeFixture struct {
-	evidenceConfig nativeidentity.Configuration
-	setEvidence    func(string, any)
-	store          *SQLiteStore
-	binding        NativeDomainBinding
-	observation    nativeidentity.Observation
-	owner          NativeOwnerAuthority
-	controller     NativeOwnerAuthority
+	evidenceConfig              nativeidentity.Configuration
+	setEvidence                 func(string, any)
+	store                       *SQLiteStore
+	binding                     NativeDomainBinding
+	observation                 nativeidentity.Observation
+	owner                       NativeOwnerAuthority
+	controller                  NativeOwnerAuthority
+	ownerState, controllerState tls.ConnectionState
 }
 
 // Reconstruct a genuine pre-native schema in historical migration fixtures.
@@ -58,14 +59,18 @@ func nativeExecutionFixture(t *testing.T, policyDigests ...string) nativeFixture
 		evidence[path] = raw
 		evidenceMu.Unlock()
 	}
-	authority := make(chan NativeOwnerAuthority, 2)
+	type fixtureAuthentication struct {
+		authority NativeOwnerAuthority
+		state     tls.ConnectionState
+	}
+	authority := make(chan fixtureAuthentication, 2)
 	server, controllerTLS, ownerTLS := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/authenticate-test" {
 			a, e := AuthenticateNativeOwner(r.TLS)
 			if e != nil {
 				t.Error(e)
 			}
-			authority <- a
+			authority <- fixtureAuthentication{a, *r.TLS}
 			w.WriteHeader(204)
 			return
 		}
@@ -155,7 +160,7 @@ func nativeExecutionFixture(t *testing.T, policyDigests ...string) nativeFixture
 	if e := s.CompleteReconciliation(ctx, fence, InventorySnapshot{Hosts: observations(config, s.now())}); e != nil {
 		t.Fatal(e)
 	}
-	authenticate := func(c *tls.Config) NativeOwnerAuthority {
+	authenticate := func(c *tls.Config) fixtureAuthentication {
 		transport := &http.Transport{TLSClientConfig: c, DisableKeepAlives: true}
 		defer transport.CloseIdleConnections()
 		client := &http.Client{Transport: transport}
@@ -166,7 +171,8 @@ func nativeExecutionFixture(t *testing.T, policyDigests ...string) nativeFixture
 		r.Body.Close()
 		return <-authority
 	}
-	return nativeFixture{evidenceConfig, setEvidence, s, enrolled, observation, authenticate(ownerTLS), authenticate(controllerTLS)}
+	owner, controller := authenticate(ownerTLS), authenticate(controllerTLS)
+	return nativeFixture{evidenceConfig, setEvidence, s, enrolled, observation, owner.authority, controller.authority, owner.state, controller.state}
 }
 func nativeEnvelope(t *testing.T, f nativeFixture, p DispatchPermit) (NativeExecutionEnvelope, string) {
 	t.Helper()

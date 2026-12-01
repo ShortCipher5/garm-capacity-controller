@@ -6,14 +6,19 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/neutralcapture"
 )
 
 const (
@@ -21,7 +26,7 @@ const (
 	neutralFixtureCgroupInode = 919
 )
 
-func exerciseNeutralLaunchRecord(t *testing.T, s *SQLiteStore, b NativeRunnerBinding, start NativeOperationClaim, owner NativeOwnerAuthority) {
+func exerciseNeutralLaunchRecord(t *testing.T, s *SQLiteStore, b NativeRunnerBinding, start NativeOperationClaim, owner *tls.ConnectionState) {
 	t.Helper()
 	ctx := context.Background()
 	var launchHash string
@@ -64,8 +69,7 @@ func exerciseNeutralLaunchRecord(t *testing.T, s *SQLiteStore, b NativeRunnerBin
 	if err := s.recordNeutralLaunch(ctx, launch(changed)); !errors.Is(err, errNeutralPermit) {
 		t.Fatal("original epoch overwritten", err)
 	}
-	called := false
-	if err := s.consumeNeutralCapture(ctx, owner, b.PermitID, []byte(`{"points":[1,2]}`), func(neutralCaptureExpectation, []byte, time.Time) error { called = true; return nil }); err == nil || called {
+	if err := s.consumeNeutralCapture(ctx, owner, b.PermitID, []byte(`{"points":[1,2]}`)); !errors.Is(err, errNeutralPermit) {
 		t.Fatal("consume before STOP", err)
 	}
 }
@@ -74,50 +78,108 @@ func exerciseNeutralConsume(t *testing.T, f nativeFixture, permit string, stop N
 	t.Helper()
 	ctx := context.Background()
 	s := f.store
-	body := []byte(`{"points":[100,200]}`)
-	valid := func(want neutralCaptureExpectation, payload []byte, now time.Time) error {
-		if want.Stop != stop || want.Settlement.Record.OperationID != operation || want.Launch.Facts.BootID != neutralFixtureBoot ||
-			want.Launch.Facts.StartTicks != 19 || want.Launch.Facts.CgroupDevice != 0 || want.Launch.Facts.CgroupInode != neutralFixtureCgroupInode ||
-			want.ParentClaimID == "" || want.StockPoolID != profilePool ||
-			want.Launch.Facts.RunnerAgentID != 17 || want.OwnerClientLeaf != f.owner.leaf || string(payload) != string(body) ||
-			now.Before(want.Settlement.ObservedAt) {
-			return errors.New("payload and independent expected scope differ")
+	var want neutralCaptureExpectation
+	if err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		var lookupErr error
+		want, _, lookupErr = neutralExpected(tx, permit)
+		return lookupErr
+	}); err != nil {
+		t.Fatal("prepare canonical fixture", err)
+	}
+	if want.Stop != stop || want.Settlement.Record.OperationID != operation || want.Launch.Facts.BootID != neutralFixtureBoot ||
+		want.Launch.Facts.StartTicks != 19 || want.Launch.Facts.CgroupDevice != 0 || want.Launch.Facts.CgroupInode != neutralFixtureCgroupInode ||
+		want.ParentClaimID == "" || want.StockPoolID != profilePool || want.Launch.Facts.RunnerAgentID != 17 ||
+		want.OwnerClientLeaf != f.owner.leaf {
+		t.Fatal("wrong projection of original fixture")
+	}
+	// Build the test submission independently from the adapter's projection.
+	// The server will compare against transactionally persisted facts.
+	launch := want.Launch.RecordedAt
+	tick := stop.ClaimedAt.Sub(launch) / 8
+	if tick <= 0 {
+		t.Fatal("fixture lacks distinct launch and STOP times")
+	}
+	when := func(i time.Duration) string { return launch.Add(i * tick).UTC().Format(time.RFC3339Nano) }
+	cpuA, cpuB := uint64(100), uint64(200)
+	request := neutralcapture.Request{
+		Version: neutralcapture.Version, StartedAt: when(1), SealedAt: when(6),
+		Scope: neutralcapture.Scope{
+			PermitID: permit, ParentClaimID: want.ParentClaimID, EnvelopeDigest: want.EnvelopeDigest,
+			DomainID: f.binding.Spec.DomainID, PolicyDigest: f.binding.Spec.PolicyDigest,
+			ReconciliationEpoch: want.Envelope.ReconciliationEpoch, DomainBindingSequence: f.binding.Sequence,
+			ResourceID: want.Launch.Facts.ResourceID, BootID: neutralFixtureBoot, InitStartTicks: 19,
+			ManifestDigest: want.Launch.Facts.ManifestSHA256, StockSourceIdentity: want.StockSourceIdentity,
+			StockPoolID: profilePool, StockInstanceID: want.StockInstanceID, RunnerAgentID: 17,
+			StopClaimID: stop.ID, StopIntentDigest: stop.IntentDigest, StopOperationID: operation,
+		},
+		Points: []neutralcapture.Point{
+			{Device: 0, Inode: neutralFixtureCgroupInode, Before: when(2), After: when(3), CPU: &cpuA},
+			{Device: 0, Inode: neutralFixtureCgroupInode, Before: when(4), After: when(5), CPU: &cpuB},
+		},
+	}
+	marshal := func(r neutralcapture.Request) []byte {
+		t.Helper()
+		raw, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return nil
+		return raw
 	}
-	if err := s.consumeNeutralCapture(ctx, f.controller, permit, body, valid); !errors.Is(err, errNeutralPermit) {
-		t.Fatal("wrong leaf", err)
-	}
-	if err := s.consumeNeutralCapture(ctx, f.owner, permit+"-other", body, valid); !errors.Is(err, errNeutralPermit) {
-		t.Fatal("no original launch pre-record", err)
-	}
-	if err := s.consumeNeutralCapture(ctx, f.owner, permit, []byte(`{"points":[300,400]}`), valid); !errors.Is(err, errNeutralPermit) {
-		t.Fatal("validator rejection consumed slot", err)
-	}
-	// Reject malformed/oversized input before asking the adapter to approve it.
-	for _, bad := range [][]byte{nil, []byte(`{"points":[1, 2]}`), []byte(`[1,2]`), bytes.Repeat([]byte("x"), neutralCaptureMaxBody+1)} {
-		if err := s.consumeNeutralCapture(ctx, f.owner, permit, bad, func(neutralCaptureExpectation, []byte, time.Time) error {
-			t.Fatal("invalid payload reached verifier")
-			return nil
-		}); !errors.Is(err, errNeutralPermit) {
-			t.Fatal("invalid body accepted", err)
+	body := marshal(request)
+	noChain := f.ownerState
+	noChain.VerifiedChains = nil
+	nilLeaf := f.ownerState
+	nilLeaf.PeerCertificates = []*x509.Certificate{nil}
+	for _, state := range []*tls.ConnectionState{nil, &noChain, &nilLeaf, &f.controllerState} {
+		if err := s.consumeNeutralCapture(ctx, state, permit, body); !errors.Is(err, errNeutralPermit) {
+			t.Fatal("non-enrolled TLS peer consumed the permit", err)
 		}
 	}
-	if err := s.consumeNeutralCapture(ctx, f.owner, permit, body, func(w neutralCaptureExpectation, p []byte, now time.Time) error {
-		if err := valid(w, p, now); err != nil {
-			return err
+	if err := s.consumeNeutralCapture(ctx, &f.ownerState, strings.Repeat("7", 32), body); !errors.Is(err, errNeutralPermit) {
+		t.Fatal("TLS owner manufactured missing pre-record", err)
+	}
+	for _, bad := range [][]byte{nil, []byte(`{"points":[1, 2]}`), []byte(`[1,2]`),
+		bytes.Repeat([]byte("x"), neutralCaptureMaxBody+1), bytes.Replace(body, []byte(`"points":`), []byte(`"job_id":1,"points":`), 1)} {
+		if err := s.consumeNeutralCapture(ctx, &f.ownerState, permit, bad); !errors.Is(err, errNeutralPermit) {
+			t.Fatal("noncanonical payload accepted", err)
 		}
-		p[0] = '['
-		return nil
-	}); !errors.Is(err, errNeutralPermit) || body[0] != '{' {
-		t.Fatal("validator mutation escaped", err)
+	}
+	for _, change := range []func(*neutralcapture.Request){
+		func(r *neutralcapture.Request) { r.Scope.PermitID = strings.Repeat("7", 32) },
+		func(r *neutralcapture.Request) { r.Scope.ParentClaimID = r.Scope.EnvelopeDigest },
+		func(r *neutralcapture.Request) { r.Scope.PolicyDigest = r.Scope.EnvelopeDigest },
+		func(r *neutralcapture.Request) { r.Scope.DomainBindingSequence++ },
+		func(r *neutralcapture.Request) { r.Scope.ReconciliationEpoch++ },
+		func(r *neutralcapture.Request) { r.Scope.BootID = r.Scope.ResourceID },
+		func(r *neutralcapture.Request) { r.Scope.InitStartTicks++ },
+		func(r *neutralcapture.Request) { r.Scope.ManifestDigest = r.Scope.EnvelopeDigest },
+		func(r *neutralcapture.Request) { r.Scope.StockSourceIdentity = r.Scope.EnvelopeDigest },
+		func(r *neutralcapture.Request) { r.Scope.StockPoolID = r.Scope.BootID },
+		func(r *neutralcapture.Request) { r.Scope.StockInstanceID = r.Scope.BootID },
+		func(r *neutralcapture.Request) { r.Scope.RunnerAgentID++ },
+		func(r *neutralcapture.Request) { r.Scope.StopClaimID = r.Scope.ParentClaimID },
+		func(r *neutralcapture.Request) { r.Scope.StopIntentDigest = r.Scope.ParentClaimID },
+		func(r *neutralcapture.Request) { r.Scope.StopOperationID = r.Scope.BootID },
+		func(r *neutralcapture.Request) { r.Points[0].Device++ },
+		func(r *neutralcapture.Request) { r.Points[1].Inode++ },
+		func(r *neutralcapture.Request) {
+			r.StartedAt = launch.Add(-time.Nanosecond).UTC().Format(time.RFC3339Nano)
+		},
+		func(r *neutralcapture.Request) { r.SealedAt = stop.ClaimedAt.UTC().Format(time.RFC3339Nano) },
+	} {
+		bad := request
+		bad.Points = append([]neutralcapture.Point(nil), request.Points...)
+		change(&bad)
+		if err := s.consumeNeutralCapture(ctx, &f.ownerState, permit, marshal(bad)); !errors.Is(err, errNeutralPermit) {
+			t.Fatal("caller altered original scope, clock or cgroup", err)
+		}
 	}
 	// Interrupt AFTER recording the audit event but BEFORE the slot/bytes
 	// insert; rollback must leave neither artifact behind.
 	if _, err := s.db.Exec("CREATE TRIGGER neutral_insert_fail BEFORE INSERT ON native_neutral_consumptions BEGIN SELECT RAISE(ABORT,'fixture failure'); END"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.consumeNeutralCapture(ctx, f.owner, permit, body, valid); err == nil {
+	if err := s.consumeNeutralCapture(ctx, &f.ownerState, permit, body); err == nil {
 		t.Fatal("failed transaction consumed slot")
 	}
 	if _, err := s.db.Exec("DROP TRIGGER neutral_insert_fail"); err != nil {
@@ -130,7 +192,7 @@ func exerciseNeutralConsume(t *testing.T, f nativeFixture, permit string, stop N
 	results := make(chan error, 8)
 	for range 8 {
 		wg.Add(1)
-		go func() { defer wg.Done(); results <- s.consumeNeutralCapture(ctx, f.owner, permit, body, valid) }()
+		go func() { defer wg.Done(); results <- s.consumeNeutralCapture(ctx, &f.ownerState, permit, body) }()
 	}
 	wg.Wait()
 	close(results)
@@ -158,7 +220,7 @@ func exerciseNeutralConsume(t *testing.T, f nativeFixture, permit string, stop N
 	if err := reopened.db.QueryRow("PRAGMA user_version").Scan(&userVer); err != nil || userVer != sqliteCurrentVersion {
 		t.Fatal("schema mismatch", userVer, err)
 	}
-	if err := reopened.consumeNeutralCapture(ctx, f.owner, permit, body, valid); !errors.Is(err, errNeutralPermit) {
+	if err := reopened.consumeNeutralCapture(ctx, &f.ownerState, permit, body); !errors.Is(err, errNeutralPermit) {
 		t.Fatal("replay reached reopened ledger", err)
 	}
 	// Simulate a lost handoff acknowledgement: exact replay is denied, yet a

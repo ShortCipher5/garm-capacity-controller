@@ -151,7 +151,7 @@ func TestRetainedOwnerPermanentlyRefusesUncorroboratedOrReplacement(t *testing.T
 	if err := h.sealBeforeStop(o); err == nil {
 		t.Fatal("revoked original could seal")
 	}
-	if _, err := h.takeAfterCleanStop(o, strings.Repeat("a", 64)); err == nil {
+	if _, err := h.takeAfterCleanStop(o, observedStopKey{claim: strings.Repeat("a", 64)}); err == nil {
 		t.Fatal("revoked original could transfer")
 	}
 	if capturedStopMatches(&ownerRetirementStep{}, "a", "b", time.Now(), time.Now()) || capturedStopMatches(nil, "a", "b", time.Now(), time.Now()) {

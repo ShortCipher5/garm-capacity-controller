@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -13,11 +14,12 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/neutralcapture"
 )
 
 var errNeutralPermit = errors.New("neutral capture original permit unavailable")
 
-const neutralCaptureMaxBody = 64 << 10
+const neutralCaptureMaxBody = neutralcapture.MaxBodyBytes
 
 const sqliteNeutralPermitSchema = `
 CREATE TABLE IF NOT EXISTS native_neutral_launches (
@@ -192,23 +194,25 @@ func neutralExpected(tx *sql.Tx, permit string) (want neutralCaptureExpectation,
 		Launch: r, StockSourceIdentity: b.StockSourceIdentity, StockPoolID: b.Instance.Pool, StockInstanceID: b.Instance.ID, Stop: stop, Settlement: success}, h, nil
 }
 
-// consumeNeutralCapture has no production callsite. Only a dedicated future
-// in-package adapter may supply the canonical wire verifier. validate must be
-// bounded and local; it must compare the submission with independently rebuilt
-// want. It must not derive want from bytes. The one-shot receipt and original
-// validated bytes commit together; a lost delivery acknowledgement never
-// creates a second slot. This method does not publish anything.
-func (s *SQLiteStore) consumeNeutralCapture(ctx context.Context, owner NativeOwnerAuthority, permit string, payload []byte, validate func(neutralCaptureExpectation, []byte, time.Time) error) error {
-	if s == nil || ctx == nil || ctx.Err() != nil || len(payload) == 0 || len(payload) > neutralCaptureMaxBody || validate == nil || !bindingFingerprint(owner.leaf) {
+// consumeNeutralCapture is a private, unwired receipt boundary. The peer
+// state must originate from the trusted server-side mTLS handshake. The only
+// supplied identity selector, permit, locates a ledger row; it grants nothing.
+// No caller supplies scope, expected clocks, a validator, or an owner leaf.
+func (s *SQLiteStore) consumeNeutralCapture(ctx context.Context, state *tls.ConnectionState, permit string, payload []byte) error {
+	if s == nil || ctx == nil || ctx.Err() != nil || len(payload) == 0 || len(payload) > neutralCaptureMaxBody ||
+		state == nil || len(state.PeerCertificates) == 0 || state.PeerCertificates[0] == nil {
 		return errNeutralPermit
 	}
-	raw := append([]byte(nil), payload...)
+	owner, err := AuthenticateNativeOwner(state)
+	if err != nil {
+		return errNeutralPermit
+	}
+	raw := bytes.Clone(payload)
 	if !validNeutralCaptureBody(raw) {
 		return errNeutralPermit
 	}
 	digest := sha256.Sum256(raw)
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		now := s.now().UTC()
 		var seen bool
 		err := tx.QueryRow(`SELECT EXISTS(
  SELECT 1 FROM native_neutral_consumptions WHERE permit_id=?
@@ -218,14 +222,18 @@ func (s *SQLiteStore) consumeNeutralCapture(ctx context.Context, owner NativeOwn
 			return errNeutralPermit
 		}
 		want, h, err := neutralExpected(tx, permit)
-		if err != nil || want.OwnerClientLeaf != owner.leaf || !now.Before(owner.expires) || want.Settlement.ObservedAt.After(now) {
+		if err != nil || want.OwnerClientLeaf != owner.leaf {
 			return errNeutralPermit
 		}
 		_, ready, epoch, _, err := sqliteMetadata(tx)
 		if err != nil || !ready || epoch != want.Envelope.ReconciliationEpoch {
 			return errNeutralPermit
 		}
-		if err := validate(want, raw, now); err != nil || ctx.Err() != nil || sha256.Sum256(raw) != digest {
+		now := s.now().UTC()
+		if !now.Before(owner.expires) {
+			return errNeutralPermit
+		}
+		if _, err := neutralcapture.Validate(raw, state, neutralWireExpectation(want), now); err != nil || ctx.Err() != nil {
 			return errNeutralPermit
 		}
 		seq, err := nativeAuditSequence(tx, "native_neutral_capture_consumed", permit, now)
@@ -239,8 +247,26 @@ func (s *SQLiteStore) consumeNeutralCapture(ctx context.Context, owner NativeOwn
 	})
 }
 
+// neutralWireExpectation projects only canonical read-side provenance. It
+// deliberately has no access to request bytes or TLS claim names.
+func neutralWireExpectation(want neutralCaptureExpectation) neutralcapture.Expectation {
+	return neutralcapture.Expectation{
+		Scope: neutralcapture.Scope{
+			PermitID: want.Envelope.PermitID, ParentClaimID: want.ParentClaimID,
+			EnvelopeDigest: want.EnvelopeDigest, DomainID: want.Envelope.DomainID, PolicyDigest: want.Envelope.PolicyDigest,
+			ReconciliationEpoch: want.Envelope.ReconciliationEpoch, DomainBindingSequence: want.Envelope.DomainBindingSequence,
+			ResourceID: want.Launch.Facts.ResourceID, BootID: want.Launch.Facts.BootID, InitStartTicks: want.Launch.Facts.StartTicks,
+			ManifestDigest: want.Launch.Facts.ManifestSHA256, StockSourceIdentity: want.StockSourceIdentity,
+			StockPoolID: want.StockPoolID, StockInstanceID: want.StockInstanceID, RunnerAgentID: want.Launch.Facts.RunnerAgentID,
+			StopClaimID: want.Stop.ID, StopIntentDigest: want.Stop.IntentDigest, StopOperationID: want.Settlement.Record.OperationID,
+		},
+		OwnerLeaf: want.OwnerClientLeaf, CgroupDevice: want.Launch.Facts.CgroupDevice, CgroupInode: want.Launch.Facts.CgroupInode,
+		LaunchNotBefore: want.Launch.RecordedAt, StopClaimedAt: want.Stop.ClaimedAt, StopSettledAt: want.Settlement.ObservedAt,
+	}
+}
+
 // validNeutralCaptureBody bounds the receipt and rejects non-object and
-// noncompact JSON. The caller's typed verifier remains responsible for the
+// noncompact JSON. The typed verifier remains responsible for the
 // exact wire version, fields and canonical field order.
 func validNeutralCaptureBody(raw []byte) bool {
 	if len(raw) < 2 || len(raw) > neutralCaptureMaxBody || raw[0] != '{' || raw[len(raw)-1] != '}' {

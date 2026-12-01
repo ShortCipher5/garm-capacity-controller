@@ -224,7 +224,7 @@ func TestNativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T)
 				t.Fatal(e)
 			}
 		}
-		exerciseNeutralLaunchRecord(t, s, binding, start, f.owner)
+		exerciseNeutralLaunchRecord(t, s, binding, start, &f.ownerState)
 		started = start.ClaimedAt
 		completed = time.Now().UTC()
 		return DispatchReceipt{State: "confirmed", OperationID: nativeStartOp, ResourceID: nativeResource}, nil

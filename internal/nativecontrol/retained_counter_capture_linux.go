@@ -208,8 +208,8 @@ func (h *retainedOwnerCapture) sealBeforeStop(o *executionOwner) error {
 // takeAfterCleanStop transfers the one neutral seal only following the same
 // original owner's positively matched, guarded STOP. No Incus read, new
 // authority or API is added. An accepted (not settled) STOP gives no data.
-func (h *retainedOwnerCapture) takeAfterCleanStop(o *executionOwner, stopClaim string) (neutralSealedMeasurement, error) {
-	if h == nil || h.execution == nil || !hash(stopClaim) {
+func (h *retainedOwnerCapture) takeAfterCleanStop(o *executionOwner, stop observedStopKey) (neutralSealedMeasurement, error) {
+	if h == nil || h.execution == nil || !hash(stop.claim) {
 		return neutralSealedMeasurement{}, ErrControl
 	}
 	x := h.execution
@@ -230,14 +230,14 @@ func (h *retainedOwnerCapture) takeAfterCleanStop(o *executionOwner, stopClaim s
 	}
 	t := x.retirement
 	z := t.stop
-	if t.deleteUsed || z.claim.ID != stopClaim || !retirementMatches(x, t.intent) || !capturedStopMatches(z, h.permit, h.workload.ResourceID(), h.state.sealed, now) {
+	if t.deleteUsed || z.claim.ID != stop.claim || !retirementMatches(x, t.intent) || !capturedStopMatches(z, h.permit, h.workload.ResourceID(), h.state.sealed, now) {
 		h.revokeLocked()
 		return neutralSealedMeasurement{}, ErrControl
 	}
 	if z.current.Outcome == "accepted" {
 		return neutralSealedMeasurement{}, ErrControl
 	}
-	if z.current.Outcome != "succeeded" || z.operation.Outcome() != "succeeded" {
+	if z.current.Outcome != "succeeded" || z.operation.Outcome() != "succeeded" || exactObservedStop(x, z) != stop {
 		h.revokeLocked()
 		return neutralSealedMeasurement{}, ErrControl
 	}

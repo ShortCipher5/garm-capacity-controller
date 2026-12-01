@@ -36,12 +36,32 @@ type observedOwnerLifecycle struct {
 	sink      func(context.Context, neutralSealedMeasurement) error
 }
 
+type observedStopKey struct {
+	permit, envelope, parent, claim, intent, operation, domain, policy, resource, name string
+}
+
+type committedObservedStop struct {
+	key      observedStopKey
+	sequence int64
+}
+
+type observedStopConfirmation func(context.Context, observedStopKey) (committedObservedStop, bool, error)
+
+// Called only with the original execution locked and its STOP checked.
+func exactObservedStop(x *ownerExecution, z *ownerRetirementStep) observedStopKey {
+	env := x.parent.Envelope
+	return observedStopKey{env.PermitID, x.parent.EnvelopeDigest, x.parent.ClaimID, z.claim.ID,
+		z.claim.IntentDigest, z.operation.OperationID(), env.DomainID, env.PolicyDigest,
+		z.operation.ResourceID(), env.NativeName}
+}
+
 type observedLifecycleOperations struct {
 	matchIntent func(admission.NativeRetirementIntent) bool
 	seal        func() error
 	sendStop    func(context.Context, admission.NativeRetirementIntent) (string, error)
-	settled     func(context.Context, string) (bool, error)
-	take        func(string) (neutralSealedMeasurement, error)
+	settled     func(context.Context, string) (observedStopKey, bool, error)
+	confirmed   observedStopConfirmation
+	take        func(observedStopKey) (neutralSealedMeasurement, error)
 	revoke      func()
 }
 
@@ -49,8 +69,10 @@ type observedLifecycleOperations struct {
 // knowing a permit or returning a valid-looking runner/epoch cannot create
 // either a positive launch or a sampling owner. The returned handle consumes
 // one existing owner slot and must be closed when a fixture abandons it.
-func (o *executionOwner) openObservedLifecycle(ctx context.Context, permit string, launch admission.NativeCounterLaunch, sink func(context.Context, neutralSealedMeasurement) error) (*observedOwnerLifecycle, error) {
-	if o == nil || ctx == nil || ctx.Err() != nil || !permitID(permit) || sink == nil {
+// confirmed must be bound to the authenticated controller ledger reader, not
+// owner readback. No production caller or transport is registered here.
+func (o *executionOwner) openObservedLifecycle(ctx context.Context, permit string, launch admission.NativeCounterLaunch, confirmed observedStopConfirmation, sink func(context.Context, neutralSealedMeasurement) error) (*observedOwnerLifecycle, error) {
+	if o == nil || ctx == nil || ctx.Err() != nil || !permitID(permit) || confirmed == nil || sink == nil {
 		return nil, errObservedLifecycle
 	}
 	setup, cancel := context.WithTimeout(ctx, observedLifecycleStageLimit)
@@ -77,11 +99,12 @@ func (o *executionOwner) openObservedLifecycle(ctx context.Context, permit strin
 			sendStop: func(ctx context.Context, in admission.NativeRetirementIntent) (string, error) {
 				return o.retire(ctx, in, admission.NativeRetireStop)
 			},
-			settled: func(ctx context.Context, claim string) (bool, error) {
+			settled: func(ctx context.Context, claim string) (observedStopKey, bool, error) {
 				return o.readObservedStop(ctx, h, claim)
 			},
-			take:   func(claim string) (neutralSealedMeasurement, error) { return h.takeAfterCleanStop(o, claim) },
-			revoke: h.revoke,
+			confirmed: confirmed,
+			take:      func(key observedStopKey) (neutralSealedMeasurement, error) { return h.takeAfterCleanStop(o, key) },
+			revoke:    h.revoke,
 		},
 	}, nil
 }
@@ -140,13 +163,31 @@ func (l *observedOwnerLifecycle) finishObservedLifecycle(ctx context.Context) er
 }
 
 func (l *observedOwnerLifecycle) waitAndTakeLocked(ctx context.Context) (neutralSealedMeasurement, error) {
+	var local observedStopKey
 	for ctx.Err() == nil {
-		done, err := l.ops.settled(ctx, l.stopClaim)
-		if err != nil || ctx.Err() != nil {
-			break
+		if local == (observedStopKey{}) {
+			got, ready, err := l.ops.settled(ctx, l.stopClaim)
+			if err != nil || ctx.Err() != nil {
+				break
+			}
+			if ready {
+				if got.claim != l.stopClaim {
+					break
+				}
+				local = got
+			}
 		}
-		if done {
-			return l.ops.take(l.stopClaim)
+		if local != (observedStopKey{}) {
+			proof, ready, err := l.ops.confirmed(ctx, local)
+			if err != nil || ctx.Err() != nil {
+				break
+			}
+			if ready {
+				if proof.sequence <= 0 || proof.key != local {
+					break
+				}
+				return l.ops.take(local)
+			}
 		}
 		timer := time.NewTimer(observedStopReadCadence)
 		select {
@@ -161,21 +202,21 @@ func (l *observedOwnerLifecycle) waitAndTakeLocked(ctx context.Context) (neutral
 // Read through the existing guarded native operation observer, including
 // its check of the exact stopped resource UUID. An HTTP receipt, matching
 // name or status from another known claim cannot substitute.
-func (o *executionOwner) readObservedStop(ctx context.Context, h *retainedOwnerCapture, claim string) (bool, error) {
+func (o *executionOwner) readObservedStop(ctx context.Context, h *retainedOwnerCapture, claim string) (observedStopKey, bool, error) {
 	if o == nil || o.api == nil || ctx == nil || ctx.Err() != nil || h == nil || h.owner != o || !hash(claim) {
-		return false, errObservedLifecycle
+		return observedStopKey{}, false, errObservedLifecycle
 	}
 	o.mu.Lock()
 	x := o.retirementSteps[claim]
 	o.mu.Unlock()
 	if x == nil || x != h.execution {
-		return false, errObservedLifecycle
+		return observedStopKey{}, false, errObservedLifecycle
 	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if !h.originalLocked() || x.retirement == nil || !x.retirement.stopUsed || x.retirement.deleteUsed ||
 		!retirementMatches(x, x.retirement.intent) || x.retirement.stop == nil {
-		return false, errObservedLifecycle
+		return observedStopKey{}, false, errObservedLifecycle
 	}
 	step := x.retirement.stop
 	h.mu.Lock()
@@ -183,21 +224,21 @@ func (o *executionOwner) readObservedStop(ctx context.Context, h *retainedOwnerC
 		capturedStopMatches(step, h.permit, h.workload.ResourceID(), h.state.sealed, time.Now())
 	h.mu.Unlock()
 	if !canRead || step.claim.ID != claim || step.current.Outcome != "accepted" && step.current.Outcome != "succeeded" {
-		return false, errObservedLifecycle
+		return observedStopKey{}, false, errObservedLifecycle
 	}
 	observed, err := o.api.ObserveRetirementOperation(ctx, x.prepared, step.operation)
 	if err != nil || ctx.Err() != nil || observed.OperationID() != step.operation.OperationID() ||
 		observed.ResourceID() != h.workload.ResourceID() || observed.Step() != admission.NativeRetireStop {
-		return false, errObservedLifecycle
+		return observedStopKey{}, false, errObservedLifecycle
 	}
 	step.operation, step.current.Outcome = observed, observed.Outcome()
 	switch step.current.Outcome {
 	case "accepted":
-		return false, nil
+		return observedStopKey{}, false, nil
 	case "succeeded":
-		return true, nil
+		return exactObservedStop(x, step), true, nil
 	default:
-		return false, errObservedLifecycle
+		return observedStopKey{}, false, errObservedLifecycle
 	}
 }
 
