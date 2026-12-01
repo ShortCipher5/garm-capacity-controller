@@ -309,6 +309,20 @@ quota_guard = "github.event_name == 'workflow_dispatch' || (" + same_repo + " &&
 assert jobs.splitlines()[:3] == ["  dir-smoke:", "    if: " + dir_guard, "    runs-on: ubuntu-24.04"]
 assert running_job.splitlines()[:2] == ["    if: " + quota_guard, "    runs-on: ubuntu-24.04"]
 assert events.endswith("\npermissions:\n  contents: read\nconcurrency:\n  group: experimental-vm-local-running-quota-${{ github.ref }}\n  cancel-in-progress: true")
+# Host update retries transient fetch failures without weakening trust or extending
+# the existing wall clock. Package policy/install retain the shared zero retries.
+preflight = (home / "software-vm-preflight.sh").read_text()
+host_update = next(line for line in preflight.splitlines() if "APT::Update::Error-Mode" in line)
+assert shlex.split(host_update) == [
+    "timeout", "180", "sudo", "-n", "apt-get", "${opts[@]}",
+    "-o", "Acquire::Retries=2", "-o", "APT::Update::Error-Mode=any", "update", "-q",
+]
+for guard in ('"Acquire::Retries=0"', '"Acquire::AllowInsecureRepositories=false"',
+              '"APT::Get::AllowUnauthenticated=false"'):
+    assert guard in preflight
+assert preflight.count("Signed-By: $root") == 2
+assert preflight.count("Acquire::Retries=2") == 1
+
 assert "QUOTA_JOB_STARTED" not in dir_job
 assert "    timeout-minutes: 150\n" in running_job
 assert running_job.index("QUOTA_JOB_STARTED") < running_job.index("actions/checkout@")
