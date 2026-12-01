@@ -238,6 +238,22 @@ func exerciseRetirement(t *testing.T, f *nativeBridgeFixture, permit string, reo
 			if (de == nil && diagnostic.Valid()) != want {
 				t.Fatal("retained diagnostic binding", de)
 			}
+			// No diagnostic, even when exact and authenticated, is a qualified
+			// evidence issuer in this offline stack. Verify the real transaction
+			// rejects it, not only the coordinator's boolean.
+			intent, _, lookupErr := f.s.LookupNativeRetirement(context.Background(), permit)
+			if lookupErr != nil {
+				t.Fatal(lookupErr)
+			}
+			plan, lookupErr := f.s.LookupExecutionPlan(context.Background(), intent.RequestKey)
+			if lookupErr != nil {
+				t.Fatal(lookupErr)
+			}
+			evidence := admission.SlotReuseEvidence{Version: admission.SlotReuseEvidenceVersion}
+			decision, releaseErr := f.s.ReleaseRetiredSlot(context.Background(), plan.Request, evidence)
+			if !errors.Is(releaseErr, admission.ErrSlotReuseEvidence) || decision.Replay || decision.EvidenceDigest != "" || !decision.ReleasedAt.IsZero() {
+				t.Fatalf("retained observations credited unqualified capacity: %+v %v", decision, releaseErr)
+			}
 		}
 		if !unknown && (result.StopState != "succeeded" || result.DeleteState != "succeeded") {
 			t.Fatal(result)
