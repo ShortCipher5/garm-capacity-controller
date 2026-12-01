@@ -3,8 +3,9 @@
 set -eu
 umask 077
 export LC_ALL=C
-test "$#" -eq 3
-name=$1 pool=$2 d=$3
+test "$#" -eq 4
+name=$1 pool=$2 d=$3 driver=$4
+case "$driver" in dir|zfs) ;; *) exit 2 ;; esac
 case "$name" in gcc-stopped-*) ;; *) exit 2 ;; esac
 case "$pool" in gccpool-*) ;; *) exit 2 ;; esac
 case "$d" in /var/lib/gcc-stopped-quota.*) ;; *) exit 2 ;; esac
@@ -52,31 +53,37 @@ for p in /dev/zfs /dev/incus/sock /dev/lxd/sock /run/incus/unix.socket /run/incu
 done
 test "$(/bin/busybox ls /sys/class/net)" = lo
 '
-before=$(zfs get -Hp -o value used "$dataset")
-guid=$(zfs get -Hp -o value guid "$dataset")
-case "$before:$guid" in *[!0-9:]*) exit 1 ;; esac
-test "$guid" = "$(awk '$1=="guid" {print $2}' "$d/zfs.tsv")"
-test "$(zfs get -Hp -o value quota "$dataset")" = 268435456
+if test "$driver" = zfs; then
+    before=$(zfs get -Hp -o value used "$dataset")
+    guid=$(zfs get -Hp -o value guid "$dataset")
+    case "$before:$guid" in *[!0-9:]*) exit 1 ;; esac
+    test "$guid" = "$(awk '$1=="guid" {print $2}' "$d/zfs.tsv")"
+    test "$(zfs get -Hp -o value quota "$dataset")" = 268435456
 
-# Two normal application writes, bounded to 352 MiB of random data on the
-# synthetic guest's root volume. No device/admin interface is exercised.
-inside /bin/busybox dd if=/dev/urandom of=/quota-under.bin bs=1048576 count=32 conv=fsync
-test "$(inside /bin/busybox stat -c %s /quota-under.bin)" = 33554432
-rc=0
-inside /bin/busybox dd if=/dev/urandom of=/quota-over.bin bs=1048576 count=320 conv=fsync \
-    >"$d/above-quota.log" 2>&1 || rc=$?
-test "$rc" -eq 1
-grep -Eq 'Disk quota exceeded|No space left on device' "$d/above-quota.log"
-partial=$(inside /bin/busybox stat -c %s /quota-over.bin)
-test "$partial" -ge 134217728
-test "$partial" -lt 335544320
-timeout 20 zpool sync "$pool"
-after=$(zfs get -Hp -o value used "$dataset")
-test "$after" -gt "$before"
-test "$after" -le 268435456
-test "$(zfs get -Hp -o value quota "$dataset")" = 268435456
-test "$(zfs get -Hp -o value guid "$dataset")" = "$guid"
+    # Two normal application writes, bounded to 352 MiB of random data on the
+    # synthetic guest's root volume. No device/admin interface is exercised.
+    inside /bin/busybox dd if=/dev/urandom of=/quota-under.bin bs=1048576 count=32 conv=fsync
+    test "$(inside /bin/busybox stat -c %s /quota-under.bin)" = 33554432
+    rc=0
+    inside /bin/busybox dd if=/dev/urandom of=/quota-over.bin bs=1048576 count=320 conv=fsync \
+        >"$d/above-quota.log" 2>&1 || rc=$?
+    test "$rc" -eq 1
+    grep -Eq 'Disk quota exceeded|No space left on device' "$d/above-quota.log"
+    partial=$(inside /bin/busybox stat -c %s /quota-over.bin)
+    test "$partial" -ge 134217728
+    test "$partial" -lt 335544320
+    timeout 20 zpool sync "$pool"
+    after=$(zfs get -Hp -o value used "$dataset")
+    test "$after" -gt "$before"
+    test "$after" -le 268435456
+    test "$(zfs get -Hp -o value quota "$dataset")" = 268435456
+    test "$(zfs get -Hp -o value guid "$dataset")" = "$guid"
+fi
 inc stop --force "$name"
 inc query "/1.0/instances/$name" >"$d/stopped-after.json"
 python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); assert (v["status"],v["status_code"])==("Stopped",102)' "$d/stopped-after.json"
-printf 'Verified offline running guest socket/device absence and actual 256 MiB quota on the same dataset\n'
+if test "$driver" = dir; then
+    printf 'Verified exact-userspace dir guest start/stop and device/socket absence; no quota claim\n'
+else
+    printf 'Verified offline running guest socket/device absence and actual 256 MiB quota on the same dataset\n'
+fi

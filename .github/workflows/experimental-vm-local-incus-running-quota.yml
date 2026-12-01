@@ -11,6 +11,21 @@ concurrency:
   group: experimental-vm-local-running-quota-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  dir-smoke:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.label.name == 'run-disposable-incus-dir-smoke'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify shell, unit, serial, and offline package set boundaries
+        run: |
+          python3 deploy/runtime/hosted-incus/check-debian-vm-serial-fixture.py
+          sh -n deploy/runtime/hosted-incus/probe-debian-vm-running-quota.sh
+          bash -n deploy/runtime/hosted-incus/software-vm-preflight.sh
+      - name: Verify one private dir-backed test guest starts and stops before DKMS
+        run: bash deploy/runtime/hosted-incus/software-vm-preflight.sh --native-running-smoke
   running-quota:
     if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.label.name == 'run-disposable-running-quota-probe')
     runs-on: ubuntu-24.04
@@ -20,7 +35,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify shell, unit, serial, and offline package set boundaries
-        run: python3 deploy/runtime/hosted-incus/check-debian-vm-serial-fixture.py
+        run: |
+          python3 deploy/runtime/hosted-incus/check-debian-vm-serial-fixture.py
+          sh -n deploy/runtime/hosted-incus/probe-debian-vm-running-quota.sh
+          bash -n deploy/runtime/hosted-incus/software-vm-preflight.sh
       - name: Verify one running dummy guest's actual quota and cleanup
         run: bash deploy/runtime/hosted-incus/software-vm-preflight.sh --native-running-quota
       - if: always()

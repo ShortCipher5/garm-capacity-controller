@@ -78,6 +78,9 @@ if test -f /gcc-vm-running-quota.sh; then
     cp /gcc-vm-running-quota.sh /target/usr/local/sbin/gcc-vm-running-quota
     chmod 0755 /target/usr/local/sbin/gcc-vm-running-quota
 fi
+if test -f /gcc-vm-incus-dir-smoke; then
+    touch /target/usr/local/sbin/gcc-vm-incus-dir-smoke
+fi
 printf '\nGCC_OFFLINE_ROOT_INSTALL_COMPLETE\n' > /dev/ttyS0
 """
 
@@ -94,6 +97,9 @@ if test -e /var/lib/gcc-vm-native/closure-installed; then
     exec /usr/local/sbin/gcc-vm-native-packages check-kernel
 fi
 if test -e /var/lib/gcc-vm-native/closure-prepared; then
+    if test -f /usr/local/sbin/gcc-vm-incus-dir-smoke; then
+        exec /usr/local/sbin/gcc-vm-stopped-quota dir-smoke
+    fi
     exec /usr/local/sbin/gcc-vm-native-packages build-module
 fi
 kernel=$(uname -r)
@@ -300,7 +306,8 @@ def read_baseline_disk(capture, status):
 def main():
     iso = sys.argv[1]
     runtime_quota = len(sys.argv) == 3 and sys.argv[2] == "--native-running-quota"
-    quota = runtime_quota or (len(sys.argv) == 3 and sys.argv[2] == "--native-quota")
+    runtime_smoke = len(sys.argv) == 3 and sys.argv[2] == "--native-running-smoke"
+    quota = runtime_quota or runtime_smoke or (len(sys.argv) == 3 and sys.argv[2] == "--native-quota")
     native = quota or (len(sys.argv) == 3 and sys.argv[2] == "--native-packages")
     if os.getuid() == 0 or iso != "debian-13.2.0-amd64-netinst.iso" or (len(sys.argv) != 2 and not native):
         raise SystemExit("unexpected fixture ISO or identity")
@@ -316,7 +323,9 @@ def main():
         if quota:
             probe = Path(__file__).with_name("probe-debian-vm-stopped-quota.sh")
             initial.append(("gcc-vm-stopped-quota.sh", probe.read_text()))
-        if runtime_quota:
+        if runtime_smoke:
+            initial.append(("gcc-vm-incus-dir-smoke", ""))
+        if runtime_quota or runtime_smoke:
             runtime_probe = Path(__file__).with_name("probe-debian-vm-running-quota.sh")
             initial.append(("gcc-vm-running-quota.sh", runtime_probe.read_text()))
     with open("installer-extra.img", "xb") as merged:
@@ -366,6 +375,11 @@ def main():
     print("Stage: install only the signed offline closure inside persistent Debian VM", flush=True)
     run_guest(base + ["-boot", "c", "-drive", f"file={offline},media=cdrom,readonly=on,if=ide"],
               re.compile(rb"GCC_VM_SIGNED_NATIVE_PACKAGES_INSTALLED"), 1120)
+    if runtime_smoke:
+        print("Stage: same signed Incus userspace and exact kernel; dir launch without DKMS", flush=True)
+        run_guest(base + ["-boot", "c"], re.compile(rb"GCC_VM_INCUS_DIR_START_STOP_OK"), 300,
+                  require_poweroff=False)
+        return
     # Separate signed package install from DKMS configure/compile. The build
     # gets a fresh boot on the target ABI, with no package media or NIC.
     cpu_count = max(1, min(4, len(os.sched_getaffinity(0))))

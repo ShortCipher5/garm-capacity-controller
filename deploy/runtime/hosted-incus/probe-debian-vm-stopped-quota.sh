@@ -7,7 +7,12 @@ test "$(id -u)" = 0
 test "$(cat /sys/class/block/vda/serial)" = GCC-DISPOSABLE-ROOT
 test "$(ls /sys/class/net)" = lo
 test "$(uname -r)" = 6.12.118+deb13-amd64
-test -c /dev/zfs
+test "$(stat -f -c %T /sys/fs/cgroup)" = cgroup2fs
+case "${1-}" in
+    '') driver=zfs; test -c /dev/zfs ;;
+    dir-smoke) driver=dir; test ! -e /dev/zfs ;;
+    *) exit 2 ;;
+esac
 test ! -e /var/lib/incus/unix.socket
 test ! -e /run/incus/unix.socket
 test ! -e /var/lib/incus/unix.socket.user
@@ -77,7 +82,8 @@ cleanup() {
     fi
     if test -x "$runtime"; then
         test "$running_checked" = true || exit 1
-        echo GCC_VM_RUNNING_DUMMY_QUOTA_OK
+        if test "$driver" = dir; then echo GCC_VM_INCUS_DIR_START_STOP_OK
+        else echo GCC_VM_RUNNING_DUMMY_QUOTA_OK; fi
     else
         echo GCC_VM_STOPPED_DUMMY_QUOTA_OK
     fi
@@ -85,10 +91,12 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$INCUS_DIR" "$INCUS_CONF" "$d/rootfs" "$d/rootfs/bin" "$d/rootfs/dev" "$d/rootfs/run"
-truncate -s 2G "$d/loop-pool"
-if zpool list -H -o name | grep -Fxq -- "$pool"; then exit 1; fi
-timeout 20 zpool create -o cachefile=none -O mountpoint=none "$pool" "$d/loop-pool"
-pool_created=true
+if test "$driver" = zfs; then
+    truncate -s 2G "$d/loop-pool"
+    if zpool list -H -o name | grep -Fxq -- "$pool"; then exit 1; fi
+    timeout 20 zpool create -o cachefile=none -O mountpoint=none "$pool" "$d/loop-pool"
+    pool_created=true
+fi
 if test -x "$runtime"; then
     # Request upstream INFO instance logs only for the running fixture.
     /usr/libexec/incus/incusd --verbose --group root >"$d/daemon.log" 2>&1 &
@@ -113,7 +121,8 @@ x = json.load(open(sys.argv[1], encoding="utf-8"))
 assert x["auth"] == "trusted" and x["environment"]["server_version"] == "6.0.4"
 assert x["environment"]["server_clustered"] is False
 PY
-inc storage create "$pool" zfs source="$pool"
+if test "$driver" = zfs; then inc storage create "$pool" zfs source="$pool"
+else test -x "$runtime"; inc storage create "$pool" dir; fi
 incus_pool=true
 cp "$input" "$d/rootfs/bin/busybox"
 ln -s busybox "$d/rootfs/bin/sh"
@@ -130,24 +139,30 @@ inc image import "$d/metadata.tar" "$d/rootfs.tar" --alias "$name"
 image_created=true
 fingerprint=$(inc image info "$name" | sed -n 's/^Fingerprint: //p')
 case "$fingerprint" in '') exit 1 ;; esac
-inc init "$name" "$name" --storage "$pool" --no-profiles -d root,size=256MiB \
+set --
+if test "$driver" = zfs; then set -- -d root,size=256MiB; fi
+inc init "$name" "$name" --storage "$pool" --no-profiles "$@" \
     -c security.privileged=false -c security.nesting=false -c security.guestapi=false -c limits.cpu=1 \
     -c limits.memory=128MiB -c boot.autostart=false
 guest_created=true
 inc query "/1.0/instances/$name" >"$d/instance.json"
 inc query "/1.0/storage-pools/$pool/volumes/container/$name" >"$d/volume.json"
-zfs get -Hp -o property,value guid,type,quota,refquota "$pool/containers/$name" >"$d/zfs.tsv"
-python3 - "$d" "$pool" "$name" "$fingerprint" <<'PY'
+if test "$driver" = zfs; then
+    zfs get -Hp -o property,value guid,type,quota,refquota "$pool/containers/$name" >"$d/zfs.tsv"
+fi
+python3 - "$d" "$pool" "$name" "$fingerprint" "$driver" <<'PY'
 import json, re, sys, uuid
 from pathlib import Path
-d, pool, name, fingerprint = sys.argv[1:]
+d, pool, name, fingerprint, driver = sys.argv[1:]
 root = Path(d)
 def read(filename):
     return json.loads((root / filename).read_text())
 assert re.fullmatch(r"[0-9a-f]{64}", fingerprint)
 x = read("instance.json")
 assert (x["name"], x["type"], x["status"], x["status_code"], x["profiles"]) == (name, "container", "Stopped", 102, [])
-devices = {"root": {"type":"disk", "path":"/", "pool":pool, "size":"256MiB"}}
+devices = {"root": {"type":"disk", "path":"/", "pool":pool}}
+if driver == "zfs":
+    devices["root"]["size"] = "256MiB"
 assert x["devices"] == x["expanded_devices"] == devices
 cfg = x["expanded_config"]
 assert cfg["volatile.base_image"] == fingerprint
@@ -157,6 +172,9 @@ for k in ("volatile.uuid", "volatile.uuid.generation"):
     assert str(uuid.UUID(cfg[k])) == cfg[k] and uuid.UUID(cfg[k]).int > 0
 v = read("volume.json")
 assert (v["name"], v["type"], v["content_type"]) == (name, "container", "filesystem")
+if driver == "dir":
+    print("Verified stopped UUID and configured root-only dir volume; no quota claim")
+    sys.exit(0)
 pairs = [line.split("\t") for line in (root / "zfs.tsv").read_text().splitlines()]
 props = dict(pairs)
 assert len(pairs) == len(props) == 4 and re.fullmatch(r"[1-9][0-9]*", props["guid"])
@@ -169,7 +187,7 @@ cmp "$input" "$d/readback-busybox"
 
 if test -x "$runtime"; then
     phase=running-dummy-quota
-    "$runtime" "$name" "$pool" "$d"
+    "$runtime" "$name" "$pool" "$d" "$driver"
     running_checked=true
     phase=verify-running-quota-cleanup
 fi
