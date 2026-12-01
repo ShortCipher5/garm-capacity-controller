@@ -42,16 +42,17 @@ type launchSpec struct {
 	Count  uint64 `json:"count"`
 }
 type Staged struct {
-	peer      *capsulepeer.Peer
-	conn      *net.UnixConn
-	birth     nativeids.Record
-	directory string
-	limits    nativeboundary.Observation
-	stageSHA  string
-	imageSHA  string
-	devices   nativedevice.Boundary
-	partition *birthPartition
-	artifacts nativezfs.HostArtifactRoot
+	peer              *capsulepeer.Peer
+	conn              *net.UnixConn
+	birth             nativeids.Record
+	directory         string
+	limits            nativeboundary.Observation
+	stageSHA          string
+	imageSHA          string
+	devices           nativedevice.Boundary
+	partition         *birthPartition
+	artifacts         nativezfs.HostArtifactRoot
+	provisioningBirth provisioningBirthAnchor // private opt-in only
 }
 
 func (s *Staged) Peer() *capsulepeer.Peer {
@@ -73,6 +74,7 @@ func (s *Staged) Close() {
 	if s == nil {
 		return
 	}
+	s.provisioningBirth.Close()
 	if s.conn != nil {
 		s.conn.Close()
 	}
@@ -95,6 +97,10 @@ func StartWithPartition(ctx context.Context, c Configuration, limits nativebound
 	return nil, ErrCapsule // The actual host artifact root is mandatory.
 }
 func startWithArtifacts(ctx context.Context, c Configuration, limits nativeboundary.Observation, devices nativedevice.Boundary, budgets capsulepeer.PartitionSpec, artifacts nativezfs.HostArtifactRoot) (*Staged, error) {
+	return startWithArtifactBirthMode(ctx, c, limits, devices, budgets, artifacts, false)
+}
+
+func startWithArtifactBirthMode(ctx context.Context, c Configuration, limits nativeboundary.Observation, devices nativedevice.Boundary, budgets capsulepeer.PartitionSpec, artifacts nativezfs.HostArtifactRoot, anchored bool) (*Staged, error) {
 	if _, e := artifacts.Observe(ctx); e != nil {
 		return nil, ErrCapsule
 	}
@@ -136,9 +142,21 @@ func startWithArtifacts(ctx context.Context, c Configuration, limits nativebound
 		return nil, ErrCapsule
 	}
 	directory := filepath.Join(c.StateParent, birth.BirthID)
-	if os.Mkdir(directory, 0700) != nil || syncDir(c.StateParent) != nil {
+	var anchor provisioningBirthAnchor
+	if anchored {
+		anchor, e = createArtifactProvisioningBirthPreview(ctx, artifacts, c.StateParent, birth.BirthID)
+		if e != nil {
+			return nil, e // Do not fall back after any anchored attempt.
+		}
+	} else if os.Mkdir(directory, 0700) != nil || syncDir(c.StateParent) != nil {
 		return nil, ErrCapsule
 	}
+	anchorTransferred := false
+	defer func() {
+		if !anchorTransferred {
+			anchor.Close() // Drop descriptors only; never remove the birth directory.
+		}
+	}()
 	socket := filepath.Join(directory, "bootstrap.sock")
 	if len(socket) >= 104 {
 		return nil, ErrCapsule
@@ -188,7 +206,7 @@ func startWithArtifacts(ctx context.Context, c Configuration, limits nativebound
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
-	if ctx.Err() != nil || cmd.Start() != nil {
+	if ctx.Err() != nil || (anchored && !anchor.currentDirectory(ctx)) || cmd.Start() != nil {
 		return nil, ErrCapsule
 	}
 	// No CommandContext: cancellation must never kill a surviving native domain.
@@ -236,13 +254,14 @@ func startWithArtifacts(ctx context.Context, c Configuration, limits nativebound
 			return nil, ErrCapsule
 		}
 		conn.SetDeadline(time.Time{})
-		if partition.recheck(ctx) != nil {
+		if partition.recheck(ctx) != nil || (anchored && !anchor.currentDirectory(ctx)) {
 			peer.Close()
 			conn.Close()
 			return nil, ErrCapsule
 		}
 		partitionOK = true
-		return &Staged{peer: peer, conn: conn, birth: birth, directory: directory, limits: limits, stageSHA: c.StageSHA256, imageSHA: c.ImageSHA256, devices: devices, partition: partition, artifacts: artifacts}, nil
+		anchorTransferred = true
+		return &Staged{peer: peer, conn: conn, birth: birth, directory: directory, limits: limits, stageSHA: c.StageSHA256, imageSHA: c.ImageSHA256, devices: devices, partition: partition, artifacts: artifacts, provisioningBirth: anchor}, nil
 	}
 }
 func pidLive(fd int) bool {
