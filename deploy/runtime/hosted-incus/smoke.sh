@@ -26,7 +26,11 @@ if grep -Eq '^Remv |^Purg ' "$RUNNER_TEMP/incus-apt-plan.txt"; then
   echo 'Incus install would remove an existing package; coexistence not proven' >&2
   exit 1
 fi
-sudo timeout 180 apt-get --no-remove --no-install-recommends install -y incus
+# Allow a slow hosted mirror to finish downloading the signed Incus package.
+# Retry interrupted fetches within one bounded install; never retry dpkg itself.
+sudo timeout --kill-after=10s 420s apt-get \
+  -o Acquire::Retries=2 -o Acquire::http::Timeout=45 -o Acquire::https::Timeout=45 \
+  --no-remove --no-install-recommends install -y incus
 dpkg-query -W -f='${Package} ${Version}\n' incus
 docker info --format '{{.ServerVersion}}' >/dev/null
 
