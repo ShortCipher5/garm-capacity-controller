@@ -45,7 +45,7 @@ try:
         for part in parts[1:]:
             parent = open_at(part, directory, parent)
         root_stat = os.fstat(parent)
-        if root_stat.st_uid != os.geteuid() or stat.S_IMODE(root_stat.st_mode) != 0o700:
+        if root_stat.st_uid != os.geteuid() or stat.S_IMODE(root_stat.st_mode) not in (0o700, 0o710):
             raise ValueError("fixture directory is not owned and private")
         for part in ("incus", "logs", name):
             parent = open_at(part, directory, parent)
@@ -77,6 +77,112 @@ for line in data.decode("ascii").splitlines()[-60:]:
     print("private lxc.log: " + line, file=sys.stderr)
 PY_LXC_LOG
 }
+
+# liblxc resolves RootfsPath under the private pool after entering its user
+# namespace. Grant only the observed mapped UID POSIX search on its ancestors.
+# The Linux kernel POSIX ACL v2 xattr stores little-endian (tag, perm, id).
+python3 - "$d" "$pool" "$name" <<'PY_STORAGE_ACL'
+import errno
+import json
+import os
+import re
+import socket
+import stat
+import struct
+import sys
+from pathlib import Path
+
+
+def acl_for_execute(uid):
+    undefined = 0xffffffff
+    entries = [(0x01, 7, undefined), (0x02, 1, uid), (0x04, 0, undefined),
+               (0x10, 1, undefined), (0x20, 0, undefined)]
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+
+
+def mapped_id(entries, kind):
+    ids = [row["Hostid"] for row in entries if row[kind] is True and row["Nsid"] == 0
+           and type(row["Maprange"]) is int and row["Maprange"] > 0]
+    if len(ids) != 1 or type(ids[0]) is not int or not 65536 <= ids[0] < 2**31 - 1:
+        raise ValueError("invalid or ambiguous unprivileged root mapping")
+    return ids[0]
+
+
+root, pool, name = sys.argv[1:]
+root = Path(root)
+match = re.fullmatch(r"gcc-stopped-quota\.([A-Za-z0-9]{8})", root.name)
+if not match or root.parent != Path("/var/lib") or root.resolve(strict=True) != root:
+    raise SystemExit("unexpected private fixture root")
+suffix = match[1].lower()
+if os.geteuid() != 0 or pool != "gccpool-" + suffix or name != "gcc-stopped-" + suffix:
+    raise SystemExit("unexpected private fixture identity")
+data = json.loads((root / "instance.json").read_text())
+config = data["expanded_config"]
+assert data["name"] == name and config["security.privileged"] == "false"
+assert not config.get("raw.idmap") and not config.get("raw.lxc")
+mapping = json.loads(config["volatile.idmap.next"])
+uid, gid = (mapped_id(mapping, key) for key in ("Isuid", "Isgid"))
+manager = root / "incus"
+storage = manager / "storage-pools" / pool / "containers"
+instance_link = manager / "containers" / name
+assert instance_link.is_symlink() and instance_link.resolve() == storage / name
+# No ACL on the private API socket, database, keys, log or state directory.
+# Only resolve exact ancestors of the stopped fixture's storage mountpoint.
+paths = (root, manager, manager / "storage-pools", storage.parent, storage)
+desired_acl = acl_for_execute(uid)
+for p in paths:
+    assert p.resolve(strict=True) == p
+    fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        meta = os.fstat(fd)
+        assert meta.st_uid == 0 and (meta.st_mode & 0o700) == 0o700
+        os.setxattr(fd, "system.posix_acl_access", desired_acl)
+        assert os.getxattr(fd, "system.posix_acl_access") == desired_acl
+        assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o710
+    finally:
+        os.close(fd)
+
+def deny(action):
+    try:
+        action()
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            return
+        raise
+    raise PermissionError("unexpected access to private fixture state")
+
+def control_checks(as_owner):
+    os.setgroups([])
+    os.setgid(gid)
+    os.setuid(uid if as_owner else uid + 1)
+    assert os.getuid() == (uid if as_owner else uid + 1) and os.getgroups() == []
+    if not as_owner:
+        deny(lambda: os.chdir(root))
+        return
+    os.chdir(storage)
+    for p in paths:
+        deny(lambda: os.listdir(p))
+    deny(lambda: os.listdir(manager / "database"))
+    deny(lambda: (manager / "server.key").read_bytes())
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(2)
+        deny(lambda: client.connect(str(manager / "unix.socket")))
+
+for as_owner in (True, False):
+    pid = os.fork()
+    if pid == 0:
+        try:
+            control_checks(as_owner)
+        except BaseException as exc:
+            print("fixture storage/admin ACL check failed: " + type(exc).__name__, file=sys.stderr, flush=True)
+            os._exit(1)
+        os._exit(0)
+    _, status = os.waitpid(pid, 0)
+    if status != 0:
+        raise SystemExit("fixture ACL boundary check failed")
+print("Verified mapped-root storage search only; unauthorized UID, admin socket, keys, database denied")
+PY_STORAGE_ACL
+
 
 # Incus 6.0.4 may return only the forkstart wrapper error. Collect the
 # private instance log before the caller deletes the synthetic instance.

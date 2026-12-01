@@ -22,6 +22,7 @@ jobs:
       - name: Verify shell, unit, serial, and offline package set boundaries
         run: |
           python3 deploy/runtime/hosted-incus/check-debian-vm-serial-fixture.py
+          python3 deploy/runtime/hosted-incus/check-private-storage-traversal.py
           sh -n deploy/runtime/hosted-incus/probe-debian-vm-running-quota.sh
           bash -n deploy/runtime/hosted-incus/software-vm-preflight.sh
       - name: Verify one private dir-backed test guest starts and stops before DKMS
@@ -37,6 +38,7 @@ jobs:
       - name: Verify shell, unit, serial, and offline package set boundaries
         run: |
           python3 deploy/runtime/hosted-incus/check-debian-vm-serial-fixture.py
+          python3 deploy/runtime/hosted-incus/check-private-storage-traversal.py
           sh -n deploy/runtime/hosted-incus/probe-debian-vm-running-quota.sh
           bash -n deploy/runtime/hosted-incus/software-vm-preflight.sh
       - name: Verify one running dummy guest's actual quota and cleanup
