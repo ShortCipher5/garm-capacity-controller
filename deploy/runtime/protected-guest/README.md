@@ -31,3 +31,7 @@ owner, and order. The receipt explicitly does not qualify boot or signatures.
 Before any installed use, verify actual upstream artifacts, compile and pin
 the real init ELF, complete guest dependencies and owner-approved PID1/profile
 configuration, then exercise the original protected guest on isolated hardware.
+
+## Check an assembly before an isolated boot review
+
+`python3 preflight_artifacts.py --help` lists the required reviewed source commit, lock SHA-256, exact upstream archives, and independently recorded rootfs/metadata SHA-256 pins. Supply artifacts from a trusted staging directory. Verify vendor provenance separately. A passing preflight is a byte comparison only: it does not import, boot, or qualify an image.
