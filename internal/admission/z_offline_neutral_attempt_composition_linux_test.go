@@ -27,6 +27,16 @@ import (
 )
 
 func TestDisposableExactAttemptWithCanonicalNeutralCapture(t *testing.T) {
+	t.Run("exact active retained", func(t *testing.T) {
+		exerciseDisposableExactAttemptWithCanonicalNeutralCapture(t, false)
+	})
+	t.Run("legacy replay cannot promote", func(t *testing.T) {
+		exerciseDisposableExactAttemptWithCanonicalNeutralCapture(t, true)
+	})
+}
+
+func exerciseDisposableExactAttemptWithCanonicalNeutralCapture(t *testing.T, legacy bool) {
+	t.Helper()
 	ctx := context.Background()
 	name := "job-runner"
 	files := map[string]string{"bin/Runner.Listener": strings.Repeat("1", 64), "bin/Runner.Listener.dll": strings.Repeat("2", 64)}
@@ -58,9 +68,13 @@ func TestDisposableExactAttemptWithCanonicalNeutralCapture(t *testing.T) {
 				"repository": map[string]any{"id": 42, "full_name": "owner/repo"},
 				"status":     "in_progress", "run_started_at": started})
 		case "/repos/owner/repo/actions/runs/12/attempts/1/jobs":
+			var conclusion, end any
+			if status == "completed" {
+				conclusion, end = "success", completed
+			}
 			json.NewEncoder(w).Encode(map[string]any{"total_count": 1, "jobs": []any{
-				map[string]any{"id": 91, "run_id": 12, "runner_id": 17, "runner_name": name,
-					"status": status, "conclusion": "success", "started_at": started, "completed_at": completed},
+				map[string]any{"id": 91, "run_id": 12, "run_attempt": 1, "runner_id": 17, "runner_name": name,
+					"status": status, "conclusion": conclusion, "started_at": started, "completed_at": end},
 			}})
 		case "/repos/owner/repo/actions/jobs/91":
 			var conclusion, end any
@@ -227,9 +241,36 @@ func TestDisposableExactAttemptWithCanonicalNeutralCapture(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	o, e := github.ObserveExactJob(ctx, repo, 91)
+	proof, e := ciSource.ResolveExactRunnerActive(ctx, profileRepo, 91, 17, name)
 	if e != nil {
-		t.Fatal(e)
+		t.Fatal("exact active", e)
+	}
+	o, ok := proof.Observation(ciSource)
+	if !ok || o.Record().ExactJob == nil {
+		t.Fatal("missing verified full active key")
+	}
+
+	if legacy {
+		old, err := github.ObserveExactJob(ctx, repo, 91)
+		if err != nil || !old.Valid() || old.Record().ExactJob != nil {
+			t.Fatal("fixture did not obtain a legacy active observation", err)
+		}
+		if err := s.RecordNativeJob(ctx, permit, old); err != nil {
+			t.Fatal("record legacy active", err)
+		}
+		if err := s.RecordNativeJob(ctx, permit, o); err != nil {
+			t.Fatal("replay exact active without promotion", err)
+		}
+		if err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+			row, err := nativeJobRecord(tx, permit, "in_progress")
+			if err == nil && row.Observation.ExactJob != nil {
+				t.Fatal("legacy row was promoted")
+			}
+			return err
+		}); err != nil {
+			t.Fatal("read legacy row after replay", err)
+		}
+		return
 	}
 
 	var wg sync.WaitGroup

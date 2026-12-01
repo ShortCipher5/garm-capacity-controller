@@ -105,10 +105,31 @@ func TestBoundNeutralAttemptRequiresExactCompletionAndSealedScope(t *testing.T) 
 	}
 	subject.want.Settlement.Record.OperationID = "10000000-0000-4000-8000-000000000005"
 	active := subject.terminal
-	active.Status, active.Conclusion, active.ExactJob, active.CompletedAt = "in_progress", "", nil, nil
+	active.Status, active.Conclusion, active.CompletedAt = "in_progress", "", nil
 	active.ObservedAt = start.Add(time.Second)
 	if got, ok := neutralAttemptLocator(subject.want, active, subject.terminal, source); !ok || got != subject.locator {
 		t.Fatal("persisted active and exact terminal history did not derive lookup")
+	}
+	legacyActive := active
+	legacyActive.ExactJob = nil
+	if _, ok := neutralAttemptLocator(subject.want, legacyActive, subject.terminal, source); ok {
+		t.Fatal("legacy active locator was treated as exact evidence")
+	}
+	for _, change := range []func(*cihealth.JobKey){
+		func(v *cihealth.JobKey) { v.Attempt.Source = "other" },
+		func(v *cihealth.JobKey) { v.Attempt.RepositoryID++ },
+		func(v *cihealth.JobKey) { v.Attempt.WorkflowID++ },
+		func(v *cihealth.JobKey) { v.Attempt.RunID++ },
+		func(v *cihealth.JobKey) { v.Attempt.Attempt++ },
+		func(v *cihealth.JobKey) { v.JobID++ },
+	} {
+		different := active
+		key := *active.ExactJob
+		change(&key)
+		different.ExactJob = &key
+		if _, ok := neutralAttemptLocator(subject.want, different, subject.terminal, source); ok {
+			t.Fatal("different full active key matched")
+		}
 	}
 	late := active
 	late.ObservedAt = end

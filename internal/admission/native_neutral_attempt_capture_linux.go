@@ -92,7 +92,8 @@ func readNeutralAttemptSubject(tx *sql.Tx, permit string, source *demandrepair.C
 
 func neutralAttemptLocator(want neutralCaptureExpectation, active, terminal demandrepair.JobLifecycle, source *demandrepair.CIHealthSource) (neutralAttemptQuery, bool) {
 	if source == nil || active.Status != "in_progress" || terminal.Status != "completed" ||
-		!sameJob(active, terminal) || terminal.ExactJob == nil || terminal.CompletedAt == nil ||
+		!sameJob(active, terminal) || active.ExactJob == nil || terminal.ExactJob == nil ||
+		*active.ExactJob != *terminal.ExactJob || terminal.CompletedAt == nil ||
 		!terminal.CompletedAt.After(terminal.StartedAt) || active.ObservedAt.Before(active.StartedAt) ||
 		!active.ObservedAt.Before(*terminal.CompletedAt) || !terminal.CompletedAt.Before(want.Stop.ClaimedAt) ||
 		terminal.RunnerID != want.Launch.Facts.RunnerAgentID || terminal.RunnerName != want.Envelope.NativeName ||
