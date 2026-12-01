@@ -14,7 +14,7 @@ import (
 
 func TestExecutionBoundaryPreviewRejectsAbsentTypedRuntime(t *testing.T) {
 	for _, r := range []*Running{nil, {}, {staged: &Staged{}}} {
-		if err := r.verifyExecutionBoundaryPreview(context.Background(), nativeegress.Birth{}); err != ErrCapsule {
+		if err := r.verifyExecutionBoundaryPreview(context.Background(), nativeegress.Birth{}, strings.Repeat("b", 64)); err != ErrCapsule {
 			t.Fatal("missing runtime or independent egress accepted")
 		}
 	}

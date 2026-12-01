@@ -9,12 +9,12 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativezfs"
 )
 
-// verifyExecutionBoundaryPreview is intentionally uncalled. It composes
+// verifyExecutionBoundaryPreview is only called by the opted-in preview. It composes
 // existing readbacks for an isolated capsule without changing nativeapi's
 // execution gate, adding a route, or minting owner or job authority.
-func (r *Running) verifyExecutionBoundaryPreview(ctx context.Context, enrolledEgress nativeegress.Birth) error {
+func (r *Running) verifyExecutionBoundaryPreview(ctx context.Context, enrolledEgress nativeegress.Birth, expectedPlan string) error {
 	if ctx == nil || ctx.Err() != nil || r == nil || r.staged == nil ||
-		r.staged.peer == nil || r.staged.partition == nil || r.staged.directory == "" ||
+		r.staged.peer == nil || r.staged.partition == nil || r.staged.provisioningBirth.state == nil || !hash(expectedPlan) ||
 		r.clientClaimed == nil || !r.clientClaimed.Load() || r.budgets == nil ||
 		!hash(r.nativeSHA) || !hash(r.LauncherSHA256()) ||
 		!previewBoundaryIdentityMatches(r.BirthID(), r.staged.peer.BirthID(), r.Storage(), r.network.Record(), enrolledEgress.Record()) ||
@@ -32,7 +32,7 @@ func (r *Running) verifyExecutionBoundaryPreview(ctx context.Context, enrolledEg
 	return runExecutionBoundaryPreviewChecks(ctx,
 		r.CheckScope,
 		func(ctx context.Context) error {
-			if !completedProvisioning(r.staged.directory, r.BirthID()) {
+			if r.staged.provisioningBirth.verifyCommitted(ctx, expectedPlan) != nil {
 				return ErrCapsule
 			}
 			_, err := r.StorageBudgets(ctx)
@@ -40,10 +40,10 @@ func (r *Running) verifyExecutionBoundaryPreview(ctx context.Context, enrolledEg
 		},
 		enrolledEgress.Recheck,
 		func(ctx context.Context) error {
-			if !r.staged.peer.Executable(r.nativeSHA) {
+			if r.CheckScope(ctx) != nil || r.staged.provisioningBirth.verifyCommitted(ctx, expectedPlan) != nil || !r.staged.peer.Executable(r.nativeSHA) {
 				return ErrCapsule
 			}
-			return r.CheckScope(ctx)
+			return nil
 		},
 	)
 }

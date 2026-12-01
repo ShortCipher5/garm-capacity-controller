@@ -25,6 +25,7 @@ type provisioningBirthAnchorState struct {
 	name, approvedPlan  string
 	uid, gid            uint32
 	failed              bool
+	attempt, complete   openedProvisioningStamp
 }
 
 // createProvisioningBirthAnchor is a private constructor preview. The caller
@@ -157,12 +158,13 @@ func (a provisioningBirthAnchor) Close() {
 
 func (s *provisioningBirthAnchorState) closeLocked() {
 	s.failed = true
-	for _, f := range []*os.File{s.birth, s.parent, s.root} {
+	for _, f := range []*os.File{s.attempt.file, s.complete.file, s.birth, s.parent, s.root} {
 		if f != nil {
 			_ = f.Close()
 		}
 	}
 	s.birth, s.parent, s.root = nil, nil, nil
+	s.attempt, s.complete = openedProvisioningStamp{}, openedProvisioningStamp{}
 }
 
 func (s *provisioningBirthAnchorState) stateAttached() bool {
