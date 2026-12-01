@@ -16,7 +16,23 @@ dataset="$pool/containers/$name"
 inc() { timeout 30 incus "$@" </dev/null; }
 inside() { timeout 120 incus exec "$name" --env LC_ALL=C -- "$@" </dev/null; }
 
-inc start "$name"
+# Incus 6.0.4 may return only the forkstart wrapper error. Collect the
+# private instance log before the caller deletes the synthetic instance.
+if inc start "$name" >"$d/start.log" 2>&1; then
+    echo 'Incus started the disposable quota guest'
+else
+    rc=$?
+    echo 'Incus start failed; bounded private instance log follows' >&2
+    {
+        tail -c 1024 "$d/start.log"
+        timeout 8 incus info --show-log "$name" </dev/null 2>&1 | head -c 8192
+    } |
+        LC_ALL=C tr -cd '\11\12\40-\176' |
+        sed -E 's@/var/lib/gcc-stopped-quota\.[[:alnum:]]+@<fixture-dir>@g;
+                s@gcc-stopped-[[:alnum:]]+@<fixture-instance>@g;
+                s@gccpool-[[:alnum:]]+@<fixture-pool>@g' >&2
+    exit "$rc"
+fi
 inc query "/1.0/instances/$name" >"$d/running.json"
 python3 - "$d/instance.json" "$d/running.json" <<'PY'
 import json, sys

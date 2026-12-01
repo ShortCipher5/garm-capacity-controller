@@ -61,7 +61,17 @@ cleanup() {
         if printf '%s\n' "$pools" | grep -Fxq -- "$pool"; then result=1; fi
     fi
     if test "$result" -ne 0; then
-        if test -f "$d/daemon.log"; then tail -n 40 "$d/daemon.log" >&2; fi
+        if test -f "$d/daemon.log"; then
+            if test -x "$runtime"; then
+                tail -c 8192 "$d/daemon.log" |
+                    LC_ALL=C tr -cd '\11\12\40-\176' |
+                    sed -E 's@/var/lib/gcc-stopped-quota\.[[:alnum:]]+@<fixture-dir>@g;
+                            s@gcc-stopped-[[:alnum:]]+@<fixture-instance>@g;
+                            s@gccpool-[[:alnum:]]+@<fixture-pool>@g' >&2
+            else
+                tail -n 40 "$d/daemon.log" >&2
+            fi
+        fi
         echo "GCC_VM_NATIVE_STAGE_FAILED stage=$phase rc=$result"
         exit "$result"
     fi
@@ -79,7 +89,12 @@ truncate -s 2G "$d/loop-pool"
 if zpool list -H -o name | grep -Fxq -- "$pool"; then exit 1; fi
 timeout 20 zpool create -o cachefile=none -O mountpoint=none "$pool" "$d/loop-pool"
 pool_created=true
-/usr/libexec/incus/incusd --group root >"$d/daemon.log" 2>&1 &
+if test -x "$runtime"; then
+    # Request upstream INFO instance logs only for the running fixture.
+    /usr/libexec/incus/incusd --verbose --group root >"$d/daemon.log" 2>&1 &
+else
+    /usr/libexec/incus/incusd --group root >"$d/daemon.log" 2>&1 &
+fi
 pid=$!
 timeout 25 incus admin waitready
 test -S "$INCUS_DIR/unix.socket"
