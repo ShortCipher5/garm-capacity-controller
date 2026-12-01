@@ -1,0 +1,168 @@
+"""Stage only the pinned regular protected runner inventory; never run it."""
+import argparse
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tarfile
+import tempfile
+
+REQUIRED = {"bin/Runner.Listener", "bin/Runner.Listener.dll"}
+MAX_ARCHIVE = 512 << 20
+MAX_EXPANDED = 1536 << 20
+PIN = re.compile(r"[0-9a-f]{64}")
+COMPONENT = re.compile(r"[A-Za-z0-9_.+-]+")
+
+
+def need(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def strict_json(data):
+    def unique(items):
+        obj = {}
+        for key, value in items:
+            need(key not in obj, "duplicate manifest key")
+            obj[key] = value
+        return obj
+    return json.loads(data, object_pairs_hook=unique)
+
+
+def digest_stream(source, maximum):
+    total, digest = 0, hashlib.sha256()
+    for chunk in iter(lambda: source.read(1 << 20), b""):
+        total += len(chunk)
+        need(total <= maximum, "archive exceeds compressed bound")
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def path_parts(name):
+    need(type(name) is str and 0 < len(name) <= 240, "invalid archive path")
+    parts = name.split("/")
+    need(len(parts) <= 32 and all(COMPONENT.fullmatch(p) and p not in (".", "..") for p in parts),
+         "unsafe archive path")
+    return parts
+
+
+class Bounded:
+    def __init__(self, wrapped):
+        self.wrapped, self.remaining = wrapped, MAX_EXPANDED
+
+    def read(self, n):
+        need(0 <= n <= self.remaining, "archive exceeds expanded bound")
+        data = self.wrapped.read(n)
+        self.remaining -= len(data)
+        return data
+
+
+def parse_lock(raw, expected):
+    need(type(expected) is str and PIN.fullmatch(expected) and hashlib.sha256(raw).hexdigest() == expected,
+         "unapproved runner staging lock")
+    lock = strict_json(raw)
+    need(type(lock) is dict and set(lock) == {"schema", "archive_sha256", "files"}
+         and lock["schema"] == "protected-runner-stage-v1", "invalid staging lock")
+    need(type(lock["archive_sha256"]) is str and PIN.fullmatch(lock["archive_sha256"]), "invalid archive pin")
+    files = lock["files"]
+    need(type(files) is dict and REQUIRED <= files.keys() and len(files) <= 12000, "missing listener or oversized inventory")
+    dirs = set()
+    for name, facts in files.items():
+        parts = path_parts(name)
+        need(len(parts) > 1 and parts[0] in ("bin", "externals"), "path outside selected runner trees")
+        need(type(facts) is dict and set(facts) == {"sha256", "size", "mode"} and
+             type(facts["sha256"]) is str and PIN.fullmatch(facts["sha256"]) and
+             type(facts["size"]) is int and 0 <= facts["size"] <= MAX_EXPANDED and
+             facts["mode"] in ("0444", "0555"), "invalid file pin")
+        dirs.update("/".join(parts[:i]) for i in range(1, len(parts)))
+    need(not (dirs & files.keys()) and sum(f["size"] for f in files.values()) <= MAX_EXPANDED,
+         "overlapping or oversized runner inventory")
+    need(files["bin/Runner.Listener"]["mode"] == "0555" and all(files[p]["size"] for p in REQUIRED),
+         "invalid listener pins")
+    return lock, dirs
+
+
+def stage(archive_path, destination, lock_bytes, expected_lock):
+    lock, dirs = parse_lock(lock_bytes, expected_lock)
+    files = lock["files"]
+    need(not os.path.lexists(destination), "destination already exists")
+    fd = os.open(archive_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as archive, tempfile.TemporaryDirectory(dir=destination.parent) as temp:
+        archive_stat = os.fstat(archive.fileno())
+        need(stat.S_ISREG(archive_stat.st_mode) and archive_stat.st_size <= MAX_ARCHIVE, "unsafe archive input")
+        need(digest_stream(archive, MAX_ARCHIVE) == lock["archive_sha256"], "archive SHA-256 mismatch")
+        archive.seek(0)
+        found, headers = set(), set()
+        with gzip.GzipFile(fileobj=archive) as decompressed:
+            bound = Bounded(decompressed)
+            with tarfile.open(fileobj=bound, mode="r|", bufsize=tarfile.BLOCKSIZE, format=tarfile.USTAR_FORMAT) as tar:
+                for entry in tar:
+                    name = entry.name
+                    parts = path_parts(name)
+                    need(len(headers) < 20000 and name not in headers and not entry.pax_headers and not entry.sparse,
+                         "duplicate, extended, sparse or oversized archive")
+                    headers.add(name)
+                    if parts[0] not in ("bin", "externals"):
+                        # Normal upstream root scripts are deliberately ignored,
+                        # not copied or executed; names and counts remain bounded.
+                        continue
+                    if entry.isdir():
+                        need(name in dirs and entry.size == 0, "unexpected selected directory")
+                        continue
+                    need(entry.isreg() and name in files, "unexpected or nonregular selected member")
+                    facts = files[name]
+                    need(entry.size == facts["size"] and not entry.mode & 0o7022
+                         and bool(entry.mode & 0o100) == (facts["mode"] == "0555"), "archive member size/mode mismatch")
+                    output = Path(temp) / name
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    reader = tar.extractfile(entry)
+                    need(reader is not None, "unreadable selected member")
+                    digest = hashlib.sha256()
+                    with reader, output.open("xb") as out:
+                        for chunk in iter(lambda: reader.read(1 << 20), b""):
+                            digest.update(chunk)
+                            out.write(chunk)
+                    need(digest.hexdigest() == facts["sha256"], "selected member SHA-256 mismatch")
+                    output.chmod(int(facts["mode"], 8))
+                    found.add(name)
+            # Align tarfile's stream reads to a single block. It stops on the
+            # first zero block; require the USTAR second block and read through
+            # the gzip trailer to reject appended nonzero payloads.
+            need(bound.read(tarfile.BLOCKSIZE) == bytes(tarfile.BLOCKSIZE), "missing tar terminator")
+            while True:
+                trailing = bound.read(min(1 << 16, bound.remaining))
+                if not trailing:
+                    need(bound.remaining > 0, "archive exceeds expanded bound")
+                    break
+                need(not any(trailing), "unexpected data after tar terminator")
+        need(found == files.keys(), "missing selected package files")
+        archive.seek(0)
+        need(digest_stream(archive, MAX_ARCHIVE) == lock["archive_sha256"], "archive changed while staging")
+        destination.mkdir(mode=0o700)
+        # Names come from a reviewed manifest and destination is exclusive.
+        for name in ("bin", "externals"):
+            source = Path(temp) / name
+            if source.exists():
+                source.rename(destination / name)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for option in ("archive", "destination", "lock"):
+        p.add_argument("--" + option, type=Path, required=True)
+    p.add_argument("--expected-lock-sha256", required=True)
+    args = p.parse_args()
+    try:
+        with args.lock.open("rb") as f:
+            raw = f.read((4 << 20) + 1)
+        need(len(raw) <= 4 << 20, "oversized staging lock")
+        stage(args.archive, args.destination, raw, args.expected_lock_sha256)
+    except (OSError, TypeError, ValueError, EOFError, tarfile.TarError) as exc:
+        p.exit(1, f"Staging refused: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

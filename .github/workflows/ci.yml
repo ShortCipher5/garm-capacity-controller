@@ -38,7 +38,7 @@ jobs:
         working-directory: deploy/runtime/protected-guest
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python3 -m unittest -v test_assemble test_preflight_artifacts test_elf_diagnostic
+        run: python3 -m unittest -v test_assemble test_preflight_artifacts test_elf_diagnostic test_stage_runner
       - run: go vet ./...
       - run: go test -race -count=1 ./...
       - name: Require actual Unix packet sender credentials and pidfd

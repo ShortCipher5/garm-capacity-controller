@@ -41,3 +41,7 @@ configuration, then exercise the original protected guest on isolated hardware.
 ## Compare a supplied runner ELF report offline
 
 The diagnostic compares independently pinned interpreter, library and `DT_NEEDED` mappings with a supplied report. It lists dynamic .NET dependencies separately. It does not read or execute ELF binaries, verify symbol versions or file bytes, resolve dynamic dependencies, or qualify boot.
+
+## Stage a reviewed runner archive offline
+
+`python3 stage_runner.py --help` shows the required archive, independently pinned lock hash, and new destination. Only the locked regular `bin/` and `externals/` entries are published. Upstream scripts and credentials are not staged. Use a trusted destination parent. An interruption during publication can leave a partial destination; do not use it as an accepted staging directory or silently retry into it. This program does not fetch, execute, install, or qualify a runner.
