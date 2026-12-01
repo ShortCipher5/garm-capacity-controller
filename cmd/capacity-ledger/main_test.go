@@ -340,7 +340,7 @@ func TestGuardedCreateArtifactProcess(t *testing.T) {
 	dir := privateDir(t)
 	archive, restored := filepath.Join(dir, "archive.db"), filepath.Join(dir, "restored.db")
 	active, identity := enroll[2], enroll[4]
-	for _, args := range [][]string{{
+	for _, args := range [][]string{
 		{"backup", "--source", active, "--destination", archive},
 		{"restore", "--source", archive, "--destination", restored, "--old-writers-fenced"},
 	} {
