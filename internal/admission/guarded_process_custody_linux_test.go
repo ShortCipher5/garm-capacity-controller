@@ -3,6 +3,7 @@
 package admission_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -280,4 +281,76 @@ func TestGuardedCustodyAcrossProcesses(t *testing.T) {
 			}
 		})
 	}
+	t.Run("missing controller observation", func(t *testing.T) {
+		unavailable := c
+		unavailable.Read = func(context.Context, historyattestation.Pins) (historyattestation.Signed, error) {
+			return historyattestation.Signed{}, errors.New("fixture signer unavailable")
+		}
+		if err := w.CheckStableCheckpoint(ctx, unavailable, o); !errors.Is(err, custodywitness.ErrWitness) {
+			t.Fatalf("missing role observation did not fail closed: %v", err)
+		}
+		if err := w.CheckExact(tip); err != nil {
+			t.Fatalf("missing role observation changed witness: %v", err)
+		}
+	})
+	t.Run("replacement process cannot use original key pin", func(t *testing.T) {
+		replacement := launchCustodySigner(t, ctx, custodyProcessSetup{Role: historyattestation.Controller, DB: ctlPath, Identity: identity, Domain: domain, Pins: cp})
+		if bytes.Equal(c.Key, replacement.Key) {
+			t.Fatal("replacement fixture did not obtain a distinct key")
+		}
+		// Change transport only. The trusted caller's original key remains pinned.
+		pinned := c
+		pinned.Read = replacement.Read
+		if err := w.CheckStableCheckpoint(ctx, pinned, o); !errors.Is(err, custodywitness.ErrWitness) {
+			t.Fatalf("replacement signer did not fail against original pin: %v", err)
+		}
+		if err := w.CheckExact(tip); err != nil {
+			t.Fatalf("replacement signer changed witness: %v", err)
+		}
+		if err := w.CheckStableCheckpoint(ctx, c, o); err != nil {
+			t.Fatalf("original enrolled signers could not reestablish checkpoint: %v", err)
+		}
+	})
+
+	t.Run("observer restart rejects old authentic signatures", func(t *testing.T) {
+		pinsC, pinsO := cp, op
+		if _, err := rand.Read(pinsC.Challenge[:]); err != nil {
+			t.Fatal(err)
+		}
+		pinsO.Challenge = pinsC.Challenge
+		cachedC, err := c.Read(ctx, pinsC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cachedO, err := o.Read(ctx, pinsO)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := custodywitness.VerifyAttestedPair(cachedC, cachedO, pinsC, pinsO, c.Key, o.Key); err != nil || got != tip {
+			t.Fatalf("fixture did not capture an authentic current pair: %v", err)
+		}
+		// Reconstruct the stateless observer over its original retained witness.
+		// It has no process-local challenge cache to carry across restart.
+		reopened := custodywitness.Witness{Directory: w.Directory, Authority: w.Authority, Scope: w.Scope}
+		oldC, oldO := c, o
+		called := 0
+		oldC.Read = func(context.Context, historyattestation.Pins) (historyattestation.Signed, error) {
+			called++
+			return cachedC, nil
+		}
+		oldO.Read = func(context.Context, historyattestation.Pins) (historyattestation.Signed, error) {
+			called++
+			return cachedO, nil
+		}
+		if err := reopened.CheckStableCheckpoint(ctx, oldC, oldO); !errors.Is(err, custodywitness.ErrWitness) || called != 2 {
+			t.Fatalf("old signed observations were not rejected at signature verification (reads=%d): %v", called, err)
+		}
+		if err := reopened.CheckExact(tip); err != nil {
+			t.Fatalf("old signatures changed retained witness: %v", err)
+		}
+		if err := reopened.CheckStableCheckpoint(ctx, c, o); err != nil {
+			t.Fatalf("fresh role responses did not recover observation: %v", err)
+		}
+	})
+
 }
