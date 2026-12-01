@@ -70,21 +70,29 @@ type executionRequest struct {
 // boundary. Both pinned quota and pool readers are mandatory. It never adopts
 // an owner, retries mutations or releases charge from accounting diagnostics.
 func NewExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string) (*http.Server, error) {
+	server, _, err := newExecutionServerAndOwner(api, policy, claims, quota, pools, serverTLS, claimTLS, controllerLeaf)
+	return server, err
+}
+
+// newExecutionServerAndOwner lets an in-package disposable fixture retain the
+// actual owner behind the server. It must pass exactly the installed server's
+// guards and irrevocable ClaimOwner boundary before it can get that handle.
+func newExecutionServerAndOwner(api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string) (*http.Server, *executionOwner, error) {
 	if !policy.Protected() || api == nil || claims == nil || quota == nil || pools == nil || api.PolicyDigest() != policy.Digest() || claims.config.DomainID != policy.DomainID() || claims.config.PolicyDigest != policy.Digest() || fingerprint(claimTLS) != claims.config.OwnerClientLeaf {
-		return nil, ErrControl
+		return nil, nil, ErrControl
 	}
 	if claims.config.ControllerServerLeaf == fingerprint(serverTLS) || claims.config.ControllerServerLeaf == controllerLeaf {
-		return nil, ErrControl
+		return nil, nil, ErrControl
 	}
 	if api.CheckBoundary(context.Background()) != nil {
-		return nil, ErrControl
+		return nil, nil, ErrControl
 	}
 	server, e := NewOwnerServer(api, serverTLS, claimTLS, controllerLeaf)
 	if e != nil {
-		return nil, e
+		return nil, nil, e
 	}
 	if api.ClaimOwner() != nil {
-		return nil, ErrControl
+		return nil, nil, ErrControl
 	}
 	owner := &executionOwner{api: api, policy: policy, claims: claims, quota: quota, pools: pools, permits: map[string]*ownerExecution{}, names: map[string]bool{}, steps: map[string]*ownerExecution{}}
 	discovery := server.Handler
@@ -119,7 +127,7 @@ func NewExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *
 		}
 		owner.serve(w, r)
 	})
-	return server, nil
+	return server, owner, nil
 }
 func (o *executionOwner) serve(w http.ResponseWriter, r *http.Request) {
 	if o.serveRetirementOperation(w, r) {
