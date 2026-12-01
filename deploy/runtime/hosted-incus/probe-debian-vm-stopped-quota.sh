@@ -34,6 +34,47 @@ running_checked=false
 phase=prepare-private-quota
 pid=
 inc() { timeout 30 incus "$@" </dev/null; }
+verify_empty_inventory() {
+    python3 - "$1" "$2" <<'PY_CLEANUP_INVENTORY'
+import json
+import sys
+
+endpoint, response_file = sys.argv[1:]
+allowed = ("instances", "storage-pools", "images")
+if endpoint not in allowed:
+    raise SystemExit("unexpected fixture cleanup endpoint")
+
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate response field")
+        result[key] = value
+    return result
+
+try:
+    with open(response_file, encoding="utf-8") as source:
+        response = json.load(source, object_pairs_hook=unique_fields)
+except (OSError, ValueError):
+    raise SystemExit(f"cleanup inventory {endpoint}: missing or invalid raw JSON")
+if not isinstance(response, dict) or (
+    response.get("type"), response.get("status"), response.get("status_code"),
+    response.get("error_code"), response.get("error"), response.get("operation")
+) != ("sync", "Success", 200, 0, "", ""):
+    raise SystemExit(f"cleanup inventory {endpoint}: unsuccessful raw response")
+if type(response["status_code"]) is not int or type(response["error_code"]) is not int:
+    raise SystemExit(f"cleanup inventory {endpoint}: invalid status-code type")
+if "metadata" not in response:
+    raise SystemExit(f"cleanup inventory {endpoint}: missing metadata")
+metadata = response["metadata"]
+# In Incus 6.0.4 storagePoolsGet returns nil []string when the last pool
+# is gone. Instance and image listings use non-nil slices and must be [].
+if metadata != [] and not (endpoint == "storage-pools" and metadata is None):
+    raise SystemExit(f"cleanup inventory {endpoint}: collection is not explicitly empty")
+print(f"Verified cleanup inventory {endpoint}: empty")
+PY_CLEANUP_INVENTORY
+}
+
 cleanup() {
     result=$?
     trap - EXIT
@@ -46,8 +87,12 @@ cleanup() {
     if test "$incus_pool" = true; then inc storage delete "$pool" || result=1; fi
     if test -x "$runtime" && test "$running_checked" = true; then
         for endpoint in instances storage-pools images; do
-            inc query "/1.0/$endpoint" >"$d/removed-$endpoint.json" || result=1
-            python3 -c 'import json, sys; assert json.load(open(sys.argv[1])) == []' "$d/removed-$endpoint.json" || result=1
+            if inc query --raw "/1.0/$endpoint" >"$d/removed-$endpoint.json"; then
+                verify_empty_inventory "$endpoint" "$d/removed-$endpoint.json" || result=1
+            else
+                echo "cleanup inventory $endpoint: raw query failed" >&2
+                result=1
+            fi
         done
     fi
     if test -n "$pid"; then

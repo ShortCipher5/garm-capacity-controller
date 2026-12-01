@@ -2,6 +2,7 @@
 """Exercise the disposable smoke's real POSIX ACL encoding before VM startup."""
 
 import ast
+import json
 import os
 import stat
 import struct
@@ -117,3 +118,46 @@ if runtime_probe.exists():
         ancestor.symlink_to(fixture_root, target_is_directory=True)
         assert run_log(parent=ancestor / root.name).returncode != 0
     print("PASS: pre-cleanup Incus LXC diagnostics preserve only bounded sanitized fixture-local evidence")
+
+# Use the actual cleanup validator, including v6.0.4's endpoint-specific nil
+# slice, rather than mistaking blank CLI output or error metadata for empty.
+cleanup_source = (here / "probe-debian-vm-stopped-quota.sh").read_text()
+inventory = cleanup_source.split("<<'PY_CLEANUP_INVENTORY'\n", 1)[1].split("\nPY_CLEANUP_INVENTORY\n", 1)[0]
+assert 'inc query --raw "/1.0/$endpoint"' in cleanup_source
+success = dict(type="sync", status="Success", status_code=200, error_code=0,
+               error="", operation="", metadata=[])
+with tempfile.TemporaryDirectory(prefix="gcc-cleanup-inventory-") as directory:
+    reply = Path(directory) / "response.json"
+
+    def check_case(label, endpoint, payload, allowed):
+        reply.write_text(payload, encoding="utf-8")
+        result = subprocess.run((sys.executable, "-c", inventory, endpoint, str(reply)),
+                                capture_output=True, text=True, timeout=5)
+        assert (result.returncode == 0) == allowed, (label, result.stderr)
+        if allowed:
+            assert f"Verified cleanup inventory {endpoint}: empty" in result.stdout, label
+        else:
+            assert "Verified cleanup" not in result.stdout and result.stderr, label
+
+    for endpoint in ("instances", "storage-pools", "images"):
+        check_case("empty list", endpoint, json.dumps(success), True)
+        check_case("nil slice", endpoint, json.dumps(dict(success, metadata=None)), endpoint == "storage-pools")
+        check_case("nonempty list", endpoint, json.dumps(dict(success, metadata=["unexpected"])), False)
+    cases = {
+        "empty CLI output": "",
+        "malformed JSON": '{"type":"sync"',
+        "bare null": "null",
+        "bare list": "[]",
+        "missing metadata": json.dumps({k: v for k, v in success.items() if k != "metadata"}),
+        "empty object metadata": json.dumps(dict(success, metadata={})),
+        "empty string metadata": json.dumps(dict(success, metadata="")),
+        "HTTP error envelope with empty metadata": json.dumps(dict(success, type="error", error_code=500)),
+        "async response with empty metadata": json.dumps(dict(success, type="async", operation="/1.0/operations/not-done")),
+        "unsuccessful sync status": json.dumps(dict(success, status="Failure", status_code=400)),
+        "coerced status fields": json.dumps(dict(success, status_code=200.0, error_code=False)),
+        "duplicate metadata": json.dumps(success)[:-1] + ', "metadata":null}',
+    }
+    for label, payload in cases.items():
+        check_case(label, "storage-pools", payload, False)
+    check_case("unexpected endpoint", "projects", json.dumps(success), False)
+print("PASS: cleanup inventories reject blank, missing, error, nonempty and wrong-endpoint null replies")
