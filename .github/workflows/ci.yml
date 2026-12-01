@@ -35,6 +35,9 @@ jobs:
           python3 -B -m unittest discover -s deploy/runtime/trusted-job-recovery -p 'test_*.py' -v
       - run: go vet ./...
       - run: go test -race -count=1 ./...
+      - name: Test disposable GARM qualification code without a host
+        if: matrix.go-version == 'stable'
+        run: go test -race -count=1 -tags=garm_disposable_qualification ./internal/nativeapi ./internal/nativecapsule ./internal/nativezfs
       - name: Require actual Unix packet sender credentials and pidfd
         env:
           GCC_SENDER_PIDFD_TESTS: "1"
