@@ -20,6 +20,12 @@ func TestBrokerSecondPoolWaitsForOriginalRetirementCredit(t *testing.T) {
 	cfg.Global.Runners = 1
 	a := request(evidenceDigest([]byte("controller-1\x00app\x00runner-1")))
 	a.Resources.Disk = 8192
+	aPlace := placementRequest("runner-1")
+	aPlace.Hosts, aPlace.Resources = []string{"a"}, a.Resources
+	aPlace.Execution.Controller = "controller-1"
+	aPlace.Key = executionKey(aPlace.Execution, aPlace.Pool)
+	aAuth := stockAuthority()
+	aAuth.Controller = aPlace.Execution.Controller
 
 	b := placementRequest("runner-b")
 	b.Pool, b.Hosts = "api", []string{"b"}
@@ -44,9 +50,31 @@ func TestBrokerSecondPoolWaitsForOriginalRetirementCredit(t *testing.T) {
 	if err := s.CompleteReconciliation(ctx, fence, InventorySnapshot{Hosts: observations(cfg, s.now())}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Admit(ctx, a); err != nil {
+	stateA, err := s.ReadBrokerGrantState(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
+	bindingA, err := s.LookupHostBinding(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	execA := aPlace.Execution
+	execA.Name = ""
+	grantsA, err := s.IssueBrokerGrants(ctx, BrokerGrantBatch{
+		ID: evidenceDigest([]byte("first-pool-turnover")), ExpectedSequence: stateA.Sequence, PolicyRevision: stateA.Policy.Revision,
+		Grants: []BrokerGrantSpec{{
+			Authority: aAuth, Host: "a", HostBindingSequence: bindingA.Sequence,
+			Execution: execA, Resources: aPlace.Resources, ExpiresAt: s.now().Add(time.Minute),
+		}},
+	})
+	if err != nil || len(grantsA) != 1 {
+		t.Fatalf("A broker grant: %v %v", grantsA, err)
+	}
+	planA, err := s.AdmitStockProviderPlacement(ctx, aPlace, aAuth, stockDigest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a = planA.Request
 	identity := slotReuseFixtureEvidence(a, 0, s.now()).Identity
 	row := InventoryResource{ID: identity.ResourceID, Host: a.Host, Pool: a.Pool, ReservationKey: a.Key, Resources: a.Resources, State: "idle"}
 	ids := map[string]slotInventoryFixture{row.ID: {identity, "runner-1", 1}}
@@ -86,7 +114,7 @@ func TestBrokerSecondPoolWaitsForOriginalRetirementCredit(t *testing.T) {
 			t.Fatalf("second pool should be held by the shared cap: %v %v", grants, err)
 		}
 		state, err := s.ReadBrokerGrantState(ctx)
-		if err != nil || len(state.Grants) != 0 || state.Allocated.Global != a.Resources {
+		if err != nil || len(state.Grants) != 1 || state.Grants[0].RequestKey != a.Key || state.Allocated.Global != a.Resources {
 			t.Fatalf("outstanding charge changed: %+v %v", state.Allocated, err)
 		}
 		if _, err := s.LookupRelease(ctx, a.Key); !errors.Is(err, sql.ErrNoRows) {
@@ -133,7 +161,7 @@ func TestBrokerSecondPoolWaitsForOriginalRetirementCredit(t *testing.T) {
 		t.Fatalf("A's exact release replay failed after B started: %+v %v", replay, err)
 	}
 	state, err := s.ReadBrokerGrantState(ctx)
-	if err != nil || len(state.Grants) != 1 || state.Allocated.Global != b.Resources ||
+	if err != nil || len(state.Grants) != 2 || state.Allocated.Global != b.Resources ||
 		state.Allocated.Pools[b.Pool] != b.Resources || state.Allocated.Pools[a.Pool] != (Resources{}) {
 		t.Fatalf("handoff or replay miscounted capacity: %+v %v", state.Allocated, err)
 	}
