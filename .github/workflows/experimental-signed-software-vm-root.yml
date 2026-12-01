@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   pull_request:
     # The stacked native package test has its own offline installer run.
-    branches-ignore: [cj/verified-debian-vm-offline-media, cj/debian-vm-native-package-reboot]
+    branches-ignore: [cj/verified-debian-vm-offline-media, cj/debian-vm-native-package-reboot, cj/isolated-native-vm-stopped-quota]
     paths:
       - .github/workflows/experimental-signed-software-vm-root.yml
       - deploy/runtime/hosted-incus/install-software-vm-root.py
