@@ -85,5 +85,6 @@ func (s *CIHealthSource) ResolveExactRunnerCompletion(ctx context.Context, garmR
 	// lifecycle journal. Only the verified exact join supplies the attempt if
 	// omitted, and only its fresh read supplies ObservedAt.
 	o.RunAttempt, o.ObservedAt = f.Job.Attempt.Attempt, f.ObservedAt
+	o.ExactJob = &f.Job
 	return JobLifecycleObservation{record: o, verified: true}, nil
 }
