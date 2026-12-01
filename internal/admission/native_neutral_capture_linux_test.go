@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/jobcounters"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/neutralcapture"
 )
@@ -126,6 +127,32 @@ func exerciseNeutralConsume(t *testing.T, f nativeFixture, permit string, stop N
 		return raw
 	}
 	body := marshal(request)
+	asTime := func(v string) time.Time {
+		tm, err := time.Parse(time.RFC3339Nano, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tm
+	}
+	seal := NeutralCapturePreviewSeal{
+		Launch: want.Launch.Facts, StartedAt: asTime(request.StartedAt), SealedAt: asTime(request.SealedAt),
+		StopClaimID: stop.ID, StopIntentDigest: stop.IntentDigest, StopOperationID: operation,
+	}
+	for _, p := range request.Points {
+		seal.Snapshot.Points = append(seal.Snapshot.Points, jobcounters.Point{
+			Before: asTime(p.Before), After: asTime(p.After), CgroupDev: p.Device, CgroupIno: p.Inode,
+			CPUNanos: p.CPU, MemoryBytes: p.RAM,
+		})
+	}
+	mapped, err := marshalNeutralPreviewSeal(want, seal)
+	if err != nil || !bytes.Equal(body, mapped) {
+		t.Fatal("typed seal canonical bytes differ", err)
+	}
+	wrong := seal
+	wrong.StopOperationID = "wrong"
+	if s.StageNeutralCapturePreview(ctx, &f.ownerState, permit, wrong) == nil {
+		t.Fatal("wrong terminal operation was accepted")
+	}
 	noChain := f.ownerState
 	noChain.VerifiedChains = nil
 	nilLeaf := f.ownerState
@@ -192,7 +219,7 @@ func exerciseNeutralConsume(t *testing.T, f nativeFixture, permit string, stop N
 	results := make(chan error, 8)
 	for range 8 {
 		wg.Add(1)
-		go func() { defer wg.Done(); results <- s.consumeNeutralCapture(ctx, &f.ownerState, permit, body) }()
+		go func() { defer wg.Done(); results <- s.StageNeutralCapturePreview(ctx, &f.ownerState, permit, seal) }()
 	}
 	wg.Wait()
 	close(results)
