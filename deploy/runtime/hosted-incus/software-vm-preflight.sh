@@ -75,7 +75,8 @@ opts=(-o "Dir::Etc::sourcelist=/dev/null" -o "Dir::Etc::sourceparts=$apt_work/so
       -o "Acquire::Languages=none" -o "Acquire::Retries=0"
       -o "Acquire::http::Timeout=15" -o "Acquire::https::Timeout=15"
       -o "Acquire::AllowInsecureRepositories=false" -o "APT::Get::AllowUnauthenticated=false")
-timeout 180 sudo -n apt-get "${opts[@]}" -o APT::Update::Error-Mode=any update -q
+# Retry transient index fetches inside the existing strict wall-clock limit.
+timeout 180 sudo -n apt-get "${opts[@]}" -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update -q
 pkgs=()
 for p in debian-keyring qemu-system-x86 xorriso; do
   v=$(timeout 15 sudo -n apt-cache "${opts[@]}" policy "$p" | awk '$1 == "Candidate:" {print $2}')
