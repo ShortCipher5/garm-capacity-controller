@@ -1,11 +1,13 @@
 //go:build linux
 
-package nativecontrol
+package neutralcapture
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -17,9 +19,14 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 )
 
-func neutralWireFixture() (neutralWireRequest, neutralWireExpectation, time.Time) {
+const (
+	neutralFixtureCgroupDevice uint64 = 7
+	neutralFixtureCgroupInode  uint64 = 1234
+)
+
+func neutralWireFixture() (Request, Expectation, time.Time) {
 	h := func(x string) string { return strings.Repeat(x, 64) }
-	scope := neutralWireScope{
+	scope := Scope{
 		PermitID: strings.Repeat("a", 32), ParentClaimID: h("b"), EnvelopeDigest: h("c"), DomainID: h("d"),
 		PolicyDigest: h("e"), ReconciliationEpoch: 7, DomainBindingSequence: 8,
 		ResourceID: "ab0def11-2222-3333-4444-555555555555", BootID: "cc0def11-2222-3333-4444-555555555555", InitStartTicks: 9,
@@ -30,16 +37,16 @@ func neutralWireFixture() (neutralWireRequest, neutralWireExpectation, time.Time
 	began := time.Now().UTC().Round(time.Second).Add(-80 * time.Second)
 	wireTime := func(s int) string { return began.Add(time.Duration(s) * time.Second).Format(time.RFC3339Nano) }
 	cpu, mem, cpu2 := uint64(0), uint64(0), uint64(30_000_000_000)
-	r := neutralWireRequest{
-		Version: neutralWireVersion, Scope: scope, StartedAt: wireTime(0), SealedAt: wireTime(60),
-		Points: []neutralWirePoint{
-			{Before: wireTime(1), After: wireTime(2), CPU: &cpu, RAM: &mem},
-			{Before: wireTime(31), After: wireTime(32), CPU: &cpu2},
-			{Before: wireTime(58), After: wireTime(59), RAM: &mem},
+	r := Request{
+		Version: Version, Scope: scope, StartedAt: wireTime(0), SealedAt: wireTime(60),
+		Points: []Point{
+			{Device: neutralFixtureCgroupDevice, Inode: neutralFixtureCgroupInode, Before: wireTime(1), After: wireTime(2), CPU: &cpu, RAM: &mem},
+			{Device: neutralFixtureCgroupDevice, Inode: neutralFixtureCgroupInode, Before: wireTime(31), After: wireTime(32), CPU: &cpu2},
+			{Device: neutralFixtureCgroupDevice, Inode: neutralFixtureCgroupInode, Before: wireTime(58), After: wireTime(59), RAM: &mem},
 		},
 	}
-	return r, neutralWireExpectation{scope: scope, launchNotBefore: began.Add(-time.Second),
-		stopClaimedAt: began.Add(61 * time.Second), stopSettledAt: began.Add(62 * time.Second)}, began.Add(80 * time.Second)
+	return r, Expectation{Scope: scope, CgroupDevice: neutralFixtureCgroupDevice, CgroupInode: neutralFixtureCgroupInode, LaunchNotBefore: began.Add(-time.Second),
+		StopClaimedAt: began.Add(61 * time.Second), StopSettledAt: began.Add(62 * time.Second)}, began.Add(80 * time.Second)
 }
 
 // The server has no application routes; only this test asks for listener
@@ -79,14 +86,15 @@ func neutralWireTLSFixture(t *testing.T) (tls.ConnectionState, tls.ConnectionSta
 			return tls.ConnectionState{}
 		}
 	}
-	return handshake(owner), handshake(controller), fingerprint(owner)
+	leaf := sha256.Sum256(owner.Certificates[0].Certificate[0])
+	return handshake(owner), handshake(controller), hex.EncodeToString(leaf[:])
 }
 
 func TestNeutralWireRequiresOwnerAndCanonicalNeutralPayload(t *testing.T) {
 	owner, otherVerified, leaf := neutralWireTLSFixture(t)
 	req, want, now := neutralWireFixture()
-	want.ownerLeaf = leaf
-	marshal := func(r neutralWireRequest) []byte {
+	want.OwnerLeaf = leaf
+	marshal := func(r Request) []byte {
 		t.Helper()
 		raw, err := json.Marshal(r)
 		if err != nil {
@@ -95,7 +103,7 @@ func TestNeutralWireRequiresOwnerAndCanonicalNeutralPayload(t *testing.T) {
 		return raw
 	}
 	body := marshal(req)
-	out, err := checkNeutralWire(body, &owner, want, now)
+	out, err := Validate(body, &owner, want, now)
 	if err != nil || out.Scope != req.Scope || len(out.Points) != 3 || out.Points[0].CPU == nil || *out.Points[0].CPU != 0 {
 		t.Fatalf("valid same-leaf neutral series was rejected: %v", err)
 	}
@@ -112,13 +120,15 @@ func TestNeutralWireRequiresOwnerAndCanonicalNeutralPayload(t *testing.T) {
 		{"no verified chain", body, &missingChain},
 		{"unknown job field", bytes.Replace(body, []byte(`"started_at"`), []byte(`"job_id":1,"started_at"`), 1), &owner},
 		{"truncated/raw-extra", bytes.Replace(body, []byte(`"points"`), []byte(`"truncated":true,"points"`), 1), &owner},
-		{"duplicate key", bytes.Replace(body, []byte(`"scope"`), []byte(`"version":"native-neutral-capture/v1","scope"`), 1), &owner},
+		{"duplicate key", bytes.Replace(body, []byte(`"scope"`), []byte(`"version":"`+Version+`","scope"`), 1), &owner},
 		{"leading whitespace", append([]byte(" "), body...), &owner},
 		{"trailing document", append(bytes.Clone(body), []byte("{}")...), &owner},
-		{"oversize", bytes.Repeat([]byte{0}, neutralWireLimit+1), &owner},
+		{"legacy capture without identity contract", bytes.Replace(body, []byte(Version), []byte("native-neutral-capture/v1"), 1), &owner},
+		{"missing inode field", bytes.Replace(body, []byte(`,"cgroup_inode":1234`), nil, 1), &owner},
+		{"oversize", bytes.Repeat([]byte{0}, MaxBodyBytes+1), &owner},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got, e := checkNeutralWire(tc.raw, tc.peer, want, now); e == nil || len(got.Points) != 0 {
+			if got, e := Validate(tc.raw, tc.peer, want, now); e == nil || len(got.Points) != 0 {
 				t.Fatal("accepted an unqualified peer or wire shape")
 			}
 		})
@@ -126,39 +136,53 @@ func TestNeutralWireRequiresOwnerAndCanonicalNeutralPayload(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
-		mut  func(*neutralWireRequest)
+		mut  func(*Request)
 	}{
-		{"replacement boot", func(r *neutralWireRequest) { r.Scope.BootID = r.Scope.ResourceID }},
-		{"replacement init", func(r *neutralWireRequest) { r.Scope.InitStartTicks++ }},
-		{"replacement enrollment", func(r *neutralWireRequest) { r.Scope.DomainBindingSequence++ }},
-		{"replacement epoch", func(r *neutralWireRequest) { r.Scope.ReconciliationEpoch++ }},
-		{"replacement stock row", func(r *neutralWireRequest) { r.Scope.StockInstanceID = r.Scope.BootID }},
-		{"replacement stock pool", func(r *neutralWireRequest) { r.Scope.StockPoolID = r.Scope.BootID }},
-		{"replacement runner", func(r *neutralWireRequest) { r.Scope.RunnerAgentID++ }},
-		{"misbound parent claim", func(r *neutralWireRequest) { r.Scope.ParentClaimID = r.Scope.EnvelopeDigest }},
-		{"misbound permit", func(r *neutralWireRequest) { r.Scope.PermitID = strings.Repeat("4", 32) }},
-		{"misbound STOP operation", func(r *neutralWireRequest) { r.Scope.StopOperationID = r.Scope.ResourceID }},
-		{"misbound STOP claim", func(r *neutralWireRequest) { r.Scope.StopClaimID = r.Scope.EnvelopeDigest }},
-		{"sealed at STOP", func(r *neutralWireRequest) { r.SealedAt = want.stopClaimedAt.Format(time.RFC3339Nano) }},
-		{"non-canonical time", func(r *neutralWireRequest) { r.StartedAt = strings.Replace(r.StartedAt, "Z", "+00:00", 1) }},
-		{"reset CPU", func(r *neutralWireRequest) { x, y := uint64(1), uint64(0); r.Points[0].CPU = &x; r.Points[1].CPU = &y }},
-		{"overlapping samples", func(r *neutralWireRequest) { r.Points[1].Before = r.Points[0].Before }},
-		{"missing counters", func(r *neutralWireRequest) { r.Points[1].CPU = nil }},
-		{"too few points", func(r *neutralWireRequest) { r.Points = r.Points[:1] }},
-		{"too many points", func(r *neutralWireRequest) { r.Points = make([]neutralWirePoint, neutralWirePoints+1) }},
+		{"same launch, replacement cgroup", func(r *Request) {
+			for i := range r.Points {
+				r.Points[i].Inode++
+			}
+		}},
+		{"cgroup switches mid-capture", func(r *Request) { r.Points[1].Inode++ }},
+		{"same inode on different device", func(r *Request) { r.Points[1].Device++ }},
+		{"unknown inode", func(r *Request) { r.Points[0].Inode = 0 }},
+		{"replacement boot", func(r *Request) { r.Scope.BootID = r.Scope.ResourceID }},
+		{"replacement init", func(r *Request) { r.Scope.InitStartTicks++ }},
+		{"replacement enrollment", func(r *Request) { r.Scope.DomainBindingSequence++ }},
+		{"replacement epoch", func(r *Request) { r.Scope.ReconciliationEpoch++ }},
+		{"replacement stock row", func(r *Request) { r.Scope.StockInstanceID = r.Scope.BootID }},
+		{"replacement stock pool", func(r *Request) { r.Scope.StockPoolID = r.Scope.BootID }},
+		{"replacement runner", func(r *Request) { r.Scope.RunnerAgentID++ }},
+		{"misbound parent claim", func(r *Request) { r.Scope.ParentClaimID = r.Scope.EnvelopeDigest }},
+		{"misbound permit", func(r *Request) { r.Scope.PermitID = strings.Repeat("4", 32) }},
+		{"misbound STOP operation", func(r *Request) { r.Scope.StopOperationID = r.Scope.ResourceID }},
+		{"misbound STOP claim", func(r *Request) { r.Scope.StopClaimID = r.Scope.EnvelopeDigest }},
+		{"sealed at STOP", func(r *Request) { r.SealedAt = want.StopClaimedAt.Format(time.RFC3339Nano) }},
+		{"non-canonical time", func(r *Request) { r.StartedAt = strings.Replace(r.StartedAt, "Z", "+00:00", 1) }},
+		{"reset CPU", func(r *Request) { x, y := uint64(1), uint64(0); r.Points[0].CPU = &x; r.Points[1].CPU = &y }},
+		{"overlapping samples", func(r *Request) { r.Points[1].Before = r.Points[0].Before }},
+		{"missing counters", func(r *Request) { r.Points[1].CPU = nil }},
+		{"too few points", func(r *Request) { r.Points = r.Points[:1] }},
+		{"too many points", func(r *Request) { r.Points = make([]Point, maxPoints+1) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := req
-			r.Points = append([]neutralWirePoint(nil), req.Points...)
+			r.Points = append([]Point(nil), req.Points...)
 			tc.mut(&r)
-			if _, e := checkNeutralWire(marshal(r), &owner, want, now); e == nil {
+			if _, e := Validate(marshal(r), &owner, want, now); e == nil {
 				t.Fatal("accepted an unrelated or discontinuous capture")
 			}
 		})
 	}
 
-	for _, ts := range []time.Time{want.stopClaimedAt, now.Add(ownerSealLifetime), owner.PeerCertificates[0].NotAfter} {
-		if _, err := checkNeutralWire(body, &owner, want, ts); err == nil {
+	missingWitness := want
+	missingWitness.CgroupInode = 0
+	if _, err := Validate(body, &owner, missingWitness, now); err == nil {
+		t.Fatal("accepted a capture without independent guarded CREATE cgroup identity")
+	}
+
+	for _, ts := range []time.Time{want.StopClaimedAt, now.Add(sealLifetime), owner.PeerCertificates[0].NotAfter} {
+		if _, err := Validate(body, &owner, want, ts); err == nil {
 			t.Fatal("accepted pending, expired or credential-expired observation")
 		}
 	}
@@ -170,7 +194,7 @@ func TestNeutralWireRequiresOwnerAndCanonicalNeutralPayload(t *testing.T) {
 func TestNeutralWireFixtureDurableSlotSemantics(t *testing.T) {
 	owner, _, leaf := neutralWireTLSFixture(t)
 	r, want, now := neutralWireFixture()
-	want.ownerLeaf = leaf
+	want.OwnerLeaf = leaf
 	good, err := json.Marshal(r)
 	if err != nil {
 		t.Fatal(err)
@@ -181,7 +205,7 @@ func TestNeutralWireFixtureDurableSlotSemantics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, e := checkNeutralWire(differentBody, &owner, want, now); e != nil {
+	if _, e := Validate(differentBody, &owner, want, now); e != nil {
 		t.Fatal("second body must be independently valid for one-shot check")
 	}
 
@@ -190,8 +214,8 @@ func TestNeutralWireFixtureDurableSlotSemantics(t *testing.T) {
 	consume := func(b []byte) bool {
 		mu.Lock()
 		defer mu.Unlock()
-		c, e := checkNeutralWire(b, &owner, want, now)
-		if e != nil || slots[want.scope.PermitID] {
+		c, e := Validate(b, &owner, want, now)
+		if e != nil || slots[want.Scope.PermitID] {
 			return false
 		}
 		slots[c.Scope.PermitID] = true

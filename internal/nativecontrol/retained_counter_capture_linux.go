@@ -54,9 +54,10 @@ type retainedCaptureState struct {
 // neutralSealedMeasurement remains process-local and one-use; it is not a
 // trust assertion about job identity, worker execution or resource usage.
 type neutralSealedMeasurement struct {
-	initial                           nativeapi.ProtectedLaunchFacts
-	captureStartedAt, captureSealedAt time.Time
-	snapshot                          jobcounters.ProvisionalSnapshot
+	initial                                        nativeapi.ProtectedLaunchFacts
+	captureStartedAt, captureSealedAt              time.Time
+	stopClaimID, stopIntentDigest, stopOperationID string
+	snapshot                                       jobcounters.ProvisionalSnapshot
 }
 
 func (o *executionOwner) captureExecution(permit string) *ownerExecution {
@@ -143,12 +144,14 @@ func newOwnerCounterLifetime(began time.Time) (context.Context, context.CancelFu
 }
 
 func usableLaunchForCapture(f nativeapi.ProtectedLaunchFacts, w nativeapi.WorkloadCounterIdentity, digest string) bool {
-	return launchMatchesRetained(f, w.ResourceID(), w.Name(), w.DaemonIdentity().DomainID(), w.BootID(), w.StartTicks(), w.CreatedAt(), digest)
+	dev, ino, err := w.WorkloadCgroupIdentity()
+	return err == nil && launchMatchesRetained(f, w.ResourceID(), w.Name(), w.DaemonIdentity().DomainID(), w.BootID(), w.StartTicks(), dev, ino, w.CreatedAt(), digest)
 }
 
-func launchMatchesRetained(f nativeapi.ProtectedLaunchFacts, id, name, domain, boot string, ticks uint64, created time.Time, digest string) bool {
+func launchMatchesRetained(f nativeapi.ProtectedLaunchFacts, id, name, domain, boot string, ticks, dev, ino uint64, created time.Time, digest string) bool {
 	return f.ResourceID != "" && f.ResourceID == id && f.NativeName != "" && f.NativeName == name && f.DomainID != "" && f.DomainID == domain &&
 		f.BootID != "" && f.BootID == boot && ticks != 0 && f.StartTicks == ticks &&
+		ino != 0 && f.CgroupInode == ino && f.CgroupDevice == dev &&
 		f.RunnerAgentID > 0 && hash(digest) && f.ManifestSHA256 == digest && !created.IsZero() && !f.IntentAt.Before(created) && !f.ReadAt.Before(f.IntentAt)
 }
 
@@ -205,8 +208,8 @@ func (h *retainedOwnerCapture) sealBeforeStop(o *executionOwner) error {
 // takeAfterCleanStop transfers the one neutral seal only following the same
 // original owner's positively matched, guarded STOP. No Incus read, new
 // authority or API is added. An accepted (not settled) STOP gives no data.
-func (h *retainedOwnerCapture) takeAfterCleanStop(o *executionOwner) (neutralSealedMeasurement, error) {
-	if h == nil || h.execution == nil {
+func (h *retainedOwnerCapture) takeAfterCleanStop(o *executionOwner, stopClaim string) (neutralSealedMeasurement, error) {
+	if h == nil || h.execution == nil || !hash(stopClaim) {
 		return neutralSealedMeasurement{}, ErrControl
 	}
 	x := h.execution
@@ -227,7 +230,7 @@ func (h *retainedOwnerCapture) takeAfterCleanStop(o *executionOwner) (neutralSea
 	}
 	t := x.retirement
 	z := t.stop
-	if t.deleteUsed || !retirementMatches(x, t.intent) || !capturedStopMatches(z, h.permit, h.workload.ResourceID(), h.state.sealed, now) {
+	if t.deleteUsed || z.claim.ID != stopClaim || !retirementMatches(x, t.intent) || !capturedStopMatches(z, h.permit, h.workload.ResourceID(), h.state.sealed, now) {
 		h.revokeLocked()
 		return neutralSealedMeasurement{}, ErrControl
 	}
@@ -243,7 +246,11 @@ func (h *retainedOwnerCapture) takeAfterCleanStop(o *executionOwner) (neutralSea
 		h.revokeLocked()
 		return neutralSealedMeasurement{}, ErrControl
 	}
-	out := neutralSealedMeasurement{initial: h.launch, captureStartedAt: h.state.began.UTC(), captureSealedAt: h.state.sealed.UTC(), snapshot: samples}
+	out := neutralSealedMeasurement{
+		initial: h.launch, captureStartedAt: h.state.began.UTC(), captureSealedAt: h.state.sealed.UTC(),
+		stopClaimID: z.claim.ID, stopIntentDigest: z.claim.IntentDigest, stopOperationID: z.operation.OperationID(),
+		snapshot: samples,
+	}
 	h.stopLocalLocked()
 	return out, nil
 }

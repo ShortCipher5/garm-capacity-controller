@@ -35,7 +35,7 @@ type SQLiteStore struct {
 	initialized bool
 }
 
-const sqliteCurrentVersion = 32
+const sqliteCurrentVersion = 33
 
 func sqliteSupportedVersion(version int) bool { return version >= 1 && version <= sqliteCurrentVersion }
 
@@ -494,6 +494,14 @@ func openSQLite(path string, initial Config, initializeID, runtimeID string) (*S
 				return err
 			}
 		}
+		if version < 33 {
+			if _, err := tx.Exec(sqliteNeutralPermitSchema); err != nil {
+				return err
+			}
+			if err := sqliteAudit(tx, "schema_migrated_v33", "", s.now()); err != nil {
+				return err
+			}
+		}
 		// Validate the complete saved policy on first open, including the
 		// freshly migrated group document. Backup and restore also open the
 		// isolated copy here before publishing it as a usable artifact.
@@ -549,6 +557,10 @@ func openSQLite(path string, initial Config, initializeID, runtimeID string) (*S
 		return nil, err
 	}
 	if err := s.checkNativeArtifactOverheads(context.Background()); err != nil {
+		s.Close()
+		return nil, err
+	}
+	if err := s.checkNeutralCaptures(context.Background()); err != nil {
 		s.Close()
 		return nil, err
 	}

@@ -88,9 +88,9 @@ func TestRetainedSealRejectsTimeLossAndUnboundedOrDroppedSamples(t *testing.T) {
 func TestRetainedLaunchIdentityUsesEpochNotNames(t *testing.T) {
 	start := time.Now().UTC()
 	d := strings.Repeat("a", 64)
-	f := nativeapi.ProtectedLaunchFacts{ResourceID: "resource", NativeName: "runner", DomainID: "domain", BootID: "boot", StartTicks: 32, ManifestSHA256: d, RunnerAgentID: 81, IntentAt: start, ReadAt: start.Add(time.Second)}
+	f := nativeapi.ProtectedLaunchFacts{ResourceID: "resource", NativeName: "runner", DomainID: "domain", BootID: "boot", StartTicks: 32, CgroupDevice: 0, CgroupInode: 991, ManifestSHA256: d, RunnerAgentID: 81, IntentAt: start, ReadAt: start.Add(time.Second)}
 	match := func(x nativeapi.ProtectedLaunchFacts) bool {
-		return launchMatchesRetained(x, "resource", "runner", "domain", "boot", 32, start, d)
+		return launchMatchesRetained(x, "resource", "runner", "domain", "boot", 32, 0, 991, start, d)
 	}
 	if !match(f) {
 		t.Fatal("exact corroborated launch rejected")
@@ -99,6 +99,9 @@ func TestRetainedLaunchIdentityUsesEpochNotNames(t *testing.T) {
 		func(v *nativeapi.ProtectedLaunchFacts) { v.ResourceID = "replacement" },
 		func(v *nativeapi.ProtectedLaunchFacts) { v.BootID = "restarted" },
 		func(v *nativeapi.ProtectedLaunchFacts) { v.StartTicks++ },
+		func(v *nativeapi.ProtectedLaunchFacts) { v.CgroupDevice++ },
+		func(v *nativeapi.ProtectedLaunchFacts) { v.CgroupInode++ },
+		func(v *nativeapi.ProtectedLaunchFacts) { v.CgroupInode = 0 },
 		func(v *nativeapi.ProtectedLaunchFacts) { v.ManifestSHA256 = strings.Repeat("b", 64) },
 		func(v *nativeapi.ProtectedLaunchFacts) { v.RunnerAgentID = 0 },
 	} {
@@ -148,7 +151,7 @@ func TestRetainedOwnerPermanentlyRefusesUncorroboratedOrReplacement(t *testing.T
 	if err := h.sealBeforeStop(o); err == nil {
 		t.Fatal("revoked original could seal")
 	}
-	if _, err := h.takeAfterCleanStop(o); err == nil {
+	if _, err := h.takeAfterCleanStop(o, strings.Repeat("a", 64)); err == nil {
 		t.Fatal("revoked original could transfer")
 	}
 	if capturedStopMatches(&ownerRetirementStep{}, "a", "b", time.Now(), time.Now()) || capturedStopMatches(nil, "a", "b", time.Now(), time.Now()) {

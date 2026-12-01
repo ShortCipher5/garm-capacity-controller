@@ -13,7 +13,7 @@ import (
 func TestCounterLaunchMatchesOnlyExactBootstrapAndRegistration(t *testing.T) {
 	start := time.Now().UTC()
 	digest := strings.Repeat("a", 64)
-	f := nativeapi.ProtectedLaunchFacts{ResourceID: "owned", ManifestSHA256: digest, RunnerAgentID: 81, NativeName: "original", PolicyDigest: "policy", DomainID: "domain", BootID: "boot", StartTicks: 42, IntentAt: start.Add(time.Second), ReadAt: start.Add(2 * time.Second)}
+	f := nativeapi.ProtectedLaunchFacts{ResourceID: "owned", ManifestSHA256: digest, RunnerAgentID: 81, NativeName: "original", PolicyDigest: "policy", DomainID: "domain", BootID: "boot", StartTicks: 42, CgroupDevice: 0, CgroupInode: 815, IntentAt: start.Add(time.Second), ReadAt: start.Add(2 * time.Second)}
 	b := NativeRunnerBinding{ResourceID: "owned", DomainID: "domain", PolicyDigest: "policy", BoundAt: start.Add(-time.Second)}
 	b.Runner.RunnerID = 81
 	b.Instance.AgentID = 81
@@ -28,6 +28,7 @@ func TestCounterLaunchMatchesOnlyExactBootstrapAndRegistration(t *testing.T) {
 		"another domain":        func(x *nativeapi.ProtectedLaunchFacts) { x.DomainID = "another" },
 		"another policy":        func(x *nativeapi.ProtectedLaunchFacts) { x.PolicyDigest = "another" },
 		"replacement name":      func(x *nativeapi.ProtectedLaunchFacts) { x.NativeName = "replacement" },
+		"missing cgroup inode":  func(x *nativeapi.ProtectedLaunchFacts) { x.CgroupInode = 0 },
 		"missing process epoch": func(x *nativeapi.ProtectedLaunchFacts) { x.StartTicks = 0 },
 		"startup before start":  func(x *nativeapi.ProtectedLaunchFacts) { x.IntentAt = start.Add(-time.Nanosecond) },
 		"future intent":         func(x *nativeapi.ProtectedLaunchFacts) { x.IntentAt = x.ReadAt.Add(time.Nanosecond) },

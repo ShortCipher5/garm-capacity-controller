@@ -161,6 +161,7 @@ func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, jour
 	if e = record(stop, "succeeded", stopID); e != nil {
 		t.Fatal(e)
 	}
+	exerciseNeutralConsume(t, f, permit, stop, stopID)
 	deleted, e := s.ClaimNativeRetirement(ctx, f.owner, permit, digest, NativeRetireDelete)
 	if e != nil {
 		t.Fatal(e)

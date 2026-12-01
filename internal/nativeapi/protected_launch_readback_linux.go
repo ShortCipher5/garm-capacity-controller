@@ -18,6 +18,7 @@ type ProtectedLaunchFacts struct {
 	DomainID, PolicyDigest, NativeName string
 	BootID                             string
 	StartTicks                         uint64
+	CgroupDevice, CgroupInode          uint64
 	IntentAt, ReadAt                   time.Time
 }
 
@@ -43,6 +44,10 @@ func (c *Client) ObserveProtectedLaunchIntent(ctx context.Context, p Prepared, w
 		return none, ErrNative
 	}
 	started := time.Now()
+	dev, ino, err := w.WorkloadCgroupIdentity()
+	if err != nil {
+		return none, ErrNative
+	}
 	r, err := w.kernel.ReadProtectedLaunchIntent(ctx, w.resource)
 	read := time.Now()
 	if err != nil || r.ResourceID != w.resource || r.ObservedAt.Before(w.created) ||
@@ -53,11 +58,16 @@ func (c *Client) ObserveProtectedLaunchIntent(ctx context.Context, p Prepared, w
 		ResourceID: r.ResourceID, ManifestSHA256: r.ManifestSHA256, RunnerAgentID: r.RunnerAgentID,
 		DomainID: w.identity.DomainID(), PolicyDigest: c.PolicyDigest(), NativeName: w.name,
 		BootID: w.BootID(), StartTicks: w.StartTicks(), IntentAt: r.ObservedAt, ReadAt: read.UTC(),
+		CgroupDevice: dev, CgroupInode: ino,
 	}
 	out := ProtectedLaunchObservation{read: func() (ProtectedLaunchFacts, bool) {
 		now := time.Now()
 		if ctx.Err() != nil || now.Before(started) || !now.Before(started.Add(launchReadbackLifetime)) || now.UTC().Before(f.ReadAt) ||
 			!now.UTC().Before(started.UTC().Add(launchReadbackLifetime)) || !w.Current() {
+			return ProtectedLaunchFacts{}, false
+		}
+		dev, ino, err := w.WorkloadCgroupIdentity()
+		if err != nil || dev != f.CgroupDevice || ino != f.CgroupInode || ctx.Err() != nil || !time.Now().Before(started.Add(launchReadbackLifetime)) {
 			return ProtectedLaunchFacts{}, false
 		}
 		return f, true

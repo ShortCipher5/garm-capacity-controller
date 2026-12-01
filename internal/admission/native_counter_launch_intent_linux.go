@@ -13,7 +13,8 @@ import (
 // protected guest. It is a launch-intent prerequisite, never proof of job
 // acceptance, worker lifetime, exclusive interval or release eligibility.
 type NativeCounterLaunch struct {
-	read func() (nativeapi.ProtectedLaunchFacts, bool)
+	read         func() (nativeapi.ProtectedLaunchFacts, bool)
+	registration *counterRegistrationState
 }
 
 func (o NativeCounterLaunch) Facts() (nativeapi.ProtectedLaunchFacts, bool) {
@@ -80,7 +81,7 @@ func (s *SQLiteStore) CorroborateCounterLaunch(ctx context.Context, r NativeCoun
 	if err != nil {
 		return none, ErrNativeJob
 	}
-	out := NativeCounterLaunch{read: func() (nativeapi.ProtectedLaunchFacts, bool) {
+	out := NativeCounterLaunch{registration: b, read: func() (nativeapi.ProtectedLaunchFacts, bool) {
 		// Never enter the store while rechecking a local observation.
 		got, ok := observation.Facts()
 		if !ok || got != f || !registrationCurrent() {
@@ -97,6 +98,6 @@ func (s *SQLiteStore) CorroborateCounterLaunch(ctx context.Context, r NativeCoun
 func counterLaunchMatches(f nativeapi.ProtectedLaunchFacts, b NativeRunnerBinding, name, launchHash string, start time.Time) bool {
 	return f.ResourceID == b.ResourceID && f.RunnerAgentID == b.Runner.RunnerID && f.RunnerAgentID == b.Instance.AgentID &&
 		f.DomainID == b.DomainID && f.PolicyDigest == b.PolicyDigest && f.NativeName == name && name == b.Instance.Name &&
-		f.ManifestSHA256 == launchHash && bindingFingerprint(launchHash) && f.BootID != "" && f.StartTicks > 0 &&
+		f.ManifestSHA256 == launchHash && bindingFingerprint(launchHash) && f.BootID != "" && f.StartTicks > 0 && f.CgroupInode != 0 &&
 		!start.IsZero() && !f.IntentAt.Before(start) && !f.IntentAt.Before(b.BoundAt) && !f.ReadAt.Before(f.IntentAt)
 }
