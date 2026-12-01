@@ -38,6 +38,9 @@ jobs:
       - name: Test disposable GARM qualification code without a host
         if: matrix.go-version == 'stable'
         run: go test -race -count=1 -tags=garm_disposable_qualification ./internal/nativeapi ./internal/nativecapsule ./internal/nativezfs
+      - name: Test protected guest marker refusal without a host
+        if: matrix.go-version == 'stable'
+        run: go test -race -count=1 -tags=garm_disposable_protected_marker ./internal/protectedinit
       - name: Require actual Unix packet sender credentials and pidfd
         env:
           GCC_SENDER_PIDFD_TESTS: "1"
