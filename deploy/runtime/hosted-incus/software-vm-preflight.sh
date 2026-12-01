@@ -12,6 +12,8 @@ case "${1:-}" in
   --persistent-root) [[ $# == 1 ]] || exit 2; mode=persistent-root ;;
   --native-packages) [[ $# == 1 ]] || exit 2; mode=native-packages ;;
   --native-quota) [[ $# == 1 ]] || exit 2; mode=native-quota ;;
+  --native-running-quota) [[ $# == 1 ]] || exit 2; mode=native-running-quota ;;
+  --native-running-smoke) [[ $# == 1 ]] || exit 2; mode=native-running-smoke ;;
   *) exit 2 ;;
 esac
 repo=$(cd "$(dirname "$0")" && pwd -P)
@@ -121,7 +123,7 @@ timeout 30 xorriso -osirrox on -indev "$iso" -extract /install.amd/vmlinuz kerne
 [[ -s kernel && -s initrd.gz ]]
 if [[ $mode == persistent-root ]]; then
   python3 "$repo/install-software-vm-root.py" "$iso"
-elif [[ $mode == native-packages || $mode == native-quota ]]; then
+elif [[ $mode == native-packages || $mode == native-quota || $mode == native-running-quota || $mode == native-running-smoke ]]; then
   python3 "$repo/install-software-vm-root.py" "$iso" "--$mode"
 else
   python3 "$repo/check-software-vm-boot.py"
