@@ -36,3 +36,31 @@ It does not couple the witness to current controller/owner append paths: that
 needs authenticated history exporters, independent service custody and a
 restart/restore qualification on the disposable installed topology. Never
 bypass the existing closed mutation fence with a passing fixture.
+
+### Real native owner SQLite observation
+
+`incusownerjournal.ObserveHistory` reads one exact scope and lineage from the
+owner's private SQLite journal, without opening a writer. It hashes the
+committed accepted requests, one-shot dispatch claim, terminal evidence and
+stop state. Generation monotonically counts those changes in this schema;
+hash ordering is independent of row order. The optional reviewed operation
+must match its accepted epoch, request and payload digest. A retained
+terminal witness is still not an outcome settlement or release receipt.
+
+The owner rollback exercise now advances a witness with actual SQLite
+observations, restores the older SQLite bytes under the same lineage, and
+shows that the independently retained witness rejects the old head after
+reopen. The other half of this specific test remains a fixed controller
+fixture. This is not installed attestation or authorization. Production
+still requires authentic current exports and genuinely independent custody.
+
+### Paired signed disposable evidence
+
+Both real SQLite exporters can now measure and sign their own role-bound
+head. The paired verifier requires the same fresh challenge and exact common
+scope, and independently pinned distinct role keys and lineages. The test
+captures prior bytes from both stores, then verifies that fresh signatures
+cannot persuade the reopened witness to accept rollback of either store
+or both. Both stores and the custodian are same-host test fixtures. Real
+key custody, coordinated freshness and independent anti-rollback storage
+remain installation requirements. No writer calls this verifier.
