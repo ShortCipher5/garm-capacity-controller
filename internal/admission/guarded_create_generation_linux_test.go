@@ -4,10 +4,12 @@ package admission
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/historyattestation"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 )
 
@@ -20,6 +22,19 @@ func TestGuardedCreateCentralGenerationBurnAndStaleOwner(t *testing.T) {
 			scope := nativeidentity.Fingerprint([]byte(strings.Join([]string{"native-owner-create-dispatch/v1",
 				binding.DomainID, binding.NativeServerKey, binding.NativeOrigin, binding.NativeScope,
 				binding.PolicyDigest, binding.OwnerServerLeaf}, "\x00")))
+			measure := func() historyattestation.Head {
+				t.Helper()
+				var head historyattestation.Head
+				err := f.store.readTransaction(ctx, func(tx *sql.Tx) error {
+					var e error
+					head, e = measureGuardedHistory(ctx, tx, historyattestation.Pins{})
+					return e
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return head
+			}
 			var first GuardedCreateDispatchRequest
 			issue := func(name string, check func(GuardedCreateDispatchRequest, NativeExecutionEnvelope)) {
 				p, h := stockPlan(t, f.store, name)
@@ -59,10 +74,15 @@ func TestGuardedCreateCentralGenerationBurnAndStaleOwner(t *testing.T) {
 					}
 					return
 				}
+				before := measure()
 				grant, err := f.store.CommitGuardedCreateDispatch(ctx, f.owner, in)
 				if err != nil || grant.Request != in || grant.EnrolledGeneration != envelope.DomainBindingSequence ||
 					grant.ReconciliationEpoch != envelope.ReconciliationEpoch {
 					t.Fatalf("exact original owner did not get first grant: %v", err)
+				}
+				after := measure()
+				if after.Generation != before.Generation+2 || after.Digest == before.Digest {
+					t.Fatal("exact guarded grant audit records did not advance the history cursor")
 				}
 				if _, err := f.store.CommitGuardedCreateDispatch(ctx, f.owner, in); err == nil {
 					t.Fatal("identical grant replayed")
