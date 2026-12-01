@@ -5,6 +5,8 @@ import ast
 import os
 import stat
 import struct
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -47,3 +49,50 @@ with tempfile.TemporaryDirectory(prefix="gcc-mapped-root-acl-") as d:
     finally:
         os.close(fd)
 print("PASS: kernel accepts exact named-UID search-only ACL; bad UID maps rejected")
+
+home = here
+
+# Incus info may refuse to render a failed-start instance. Verify actual
+# diagnostic helper against inert files and reject symlink/FIFO/hardlink paths.
+runtime_probe = home / "probe-debian-vm-running-quota.sh"
+if runtime_probe.exists():
+    subprocess.run(("/bin/sh", "-n", str(runtime_probe)), check=True)
+    runtime_source = runtime_probe.read_text()
+    lxc_read = runtime_source.split("<<'PY_LXC_LOG'\n", 1)[1].split("\nPY_LXC_LOG\n", 1)[0]
+    assert runtime_source.index("    private_lxc_log || :") < runtime_source.index('    exit "$rc"')
+    with tempfile.TemporaryDirectory(prefix="gcc-lxc-log-test-") as fixture_root:
+        root = Path(fixture_root) / "gcc-stopped-quota.Exact123"
+        instance = "gcc-stopped-exact123"
+        log_dir = root / "incus" / "logs" / instance
+        root.mkdir(mode=0o700)
+        log_dir.mkdir(parents=True, mode=0o700)
+        path = log_dir / "lxc.log"
+        marker = "boot error; private evidence"
+        path.write_bytes(b"not in tail" + b"z" * 8192 + b"\n" + marker.encode() + b": " +
+                         str(root).encode() + b" " + instance.encode() + b" gccpool-exact123 \x1b\n")
+
+        def run_log(parent=root, name=instance):
+            return subprocess.run((sys.executable, "-c", lxc_read, str(parent), name),
+                                  text=True, capture_output=True, timeout=5)
+
+        good = run_log()
+        assert good.returncode == 0 and marker in good.stderr
+        assert "<fixture-dir> <fixture-instance> <fixture-pool> ?" in good.stderr
+        assert "\x1b" not in good.stderr and "not in tail" not in good.stderr
+        assert run_log(name="../not-the-instance").returncode != 0
+        outside = Path(fixture_root) / "outside"
+        path.rename(outside)
+        path.symlink_to(outside)
+        assert run_log().returncode != 0
+        path.unlink()
+        os.link(outside, path)
+        assert run_log().returncode != 0
+        path.unlink()
+        os.mkfifo(path)
+        assert run_log().returncode != 0
+        path.unlink()
+        outside.rename(path)
+        ancestor = Path(fixture_root) / "symlink-ancestor"
+        ancestor.symlink_to(fixture_root, target_is_directory=True)
+        assert run_log(parent=ancestor / root.name).returncode != 0
+    print("PASS: pre-cleanup Incus LXC diagnostics preserve only bounded sanitized fixture-local evidence")
