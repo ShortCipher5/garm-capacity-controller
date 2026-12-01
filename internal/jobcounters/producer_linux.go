@@ -276,14 +276,12 @@ func (p *Producer) attest() (attestation, bool) {
 	if err != nil {
 		return none, false
 	}
-	ok := true
-	_ = raw.Control(func(fd uintptr) {
+	var matched bool
+	err = raw.Control(func(fd uintptr) {
 		var st unix.Stat_t
-		if unix.Fstat(int(fd), &st) != nil || st.Nlink == 0 || uint64(st.Dev) != p.dev || st.Ino != p.ino {
-			ok = false
-		}
+		matched = unix.Fstat(int(fd), &st) == nil && st.Nlink != 0 && uint64(st.Dev) == p.dev && st.Ino == p.ino
 	})
-	if !ok {
+	if err != nil || !matched {
 		return none, false
 	}
 	return attestation{p.lease, p.through}, true

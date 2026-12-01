@@ -64,6 +64,23 @@ func stubEpoch(t *testing.T, boot string, ticks uint64) {
 	t.Cleanup(func() { bootIDReader, ticksReader = oldBoot, oldTicks })
 }
 
+// A closed *os.File can still yield a RawConn. Control then returns without
+// invoking its callback; absence of a descriptor check must refuse custody.
+func TestProducerAttestRefusesClosedDescriptor(t *testing.T) {
+	dir, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dir.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stubEpoch(t, "boot-fixture", 42)
+	p := &Producer{boundary: func() bool { return true }, bootID: "boot-fixture", startTick: 42, cgroup: dir}
+	if _, ok := p.attest(); ok {
+		t.Fatal("closed descriptor attested as current")
+	}
+}
+
 func TestOpenRefusesIncoherentDossier(t *testing.T) {
 	dir, err := os.Open(t.TempDir())
 	if err != nil {
