@@ -276,6 +276,25 @@ print("PASS: real unprivileged APT/dpkg processes the absolute verified local ar
 installer_globals = run_guest.__globals__
 source = (home / "install-software-vm-root.py").read_text()
 assert installer_globals["NATIVE_COMPILE_SECONDS"] == 3000
+budget = installer_globals["compile_budget"]
+assert budget(False, None, 10000) == 3000  # native/stopped probes unchanged
+assert budget(True, "1000", 1000 + 38*60) == 5100  # observed pre-compile duration
+assert budget(True, "1000", 1000 + 70*60 + .25) == 3959  # reserve witness and cleanup
+for start, now in ((None, 1000), ("bad", 1000), ("1001", 1000), ("1000", 1000 + 136*60)):
+    try:
+        budget(True, start, now)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid/exhausted compile clock did not fail closed")
+workflow = (home.parents[2] / ".github/workflows/experimental-vm-local-incus-running-quota.yml").read_text()
+dir_job, running_job = workflow.split("  running-quota:\n")
+assert "QUOTA_JOB_STARTED" not in dir_job
+assert "    timeout-minutes: 150\n" in running_job
+assert running_job.index("QUOTA_JOB_STARTED") < running_job.index("actions/checkout@")
+assert 'compile_budget(runtime_quota, os.environ.get("QUOTA_JOB_STARTED"), time.monotonic())' in source
+assert 'rb"GCC_VM_RUNNING_DUMMY_QUOTA_OK", RUNNING_QUOTA_VERIFY_SECONDS' in source
+
 assert 're.compile(rb"GCC_VM_SIGNED_NATIVE_PACKAGES_INSTALLED"), 1120)' in source
 assert 'run_guest(compile_vm + ["-boot", "c"], re.compile(rb"GCC_VM_NATIVE_DKMS_INSTALLED"),' in source
 assert fixture["FIRSTBOOT"].index("closure-installed") < fixture["FIRSTBOOT"].index("closure-prepared")

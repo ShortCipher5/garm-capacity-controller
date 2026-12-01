@@ -32,6 +32,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
+      - name: Start bounded running-quota clock
+        run: python3 -c 'import time; print("QUOTA_JOB_STARTED=" + str(int(time.monotonic())))' >> "$GITHUB_ENV"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
