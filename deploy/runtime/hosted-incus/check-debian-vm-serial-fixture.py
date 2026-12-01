@@ -289,6 +289,26 @@ for start, now in ((None, 1000), ("bad", 1000), ("1001", 1000), ("1000", 1000 + 
         raise AssertionError("invalid/exhausted compile clock did not fail closed")
 workflow = (home.parents[2] / ".github/workflows/experimental-vm-local-incus-running-quota.yml").read_text()
 dir_job, running_job = workflow.split("  running-quota:\n")
+# This workflow is opt-in. Keep the input list finite and assert the actual
+# event, same-repository checks and exact label for each job, not just that
+# the strings occur somewhere. A stacked budget-only PR must be eligible.
+events, jobs = workflow.split("\njobs:\n", 1)
+triggers = events.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0].splitlines()
+triggers = [line for line in triggers if not line.lstrip().startswith("#")]
+assert triggers[:4] == ["  workflow_dispatch:", "  pull_request:", "    types: [labeled]", "    paths:"]
+qualified_inputs = {
+    ".github/workflows/experimental-vm-local-incus-running-quota.yml",
+    "deploy/runtime/hosted-incus/check-debian-vm-serial-fixture.py",
+    "deploy/runtime/hosted-incus/install-software-vm-root.py",
+    "deploy/runtime/hosted-incus/probe-debian-vm-running-quota.sh",
+}
+assert sorted(triggers[4:]) == sorted("      - " + path for path in qualified_inputs)
+same_repo = "github.event.pull_request.head.repo.full_name == github.repository"
+dir_guard = "github.event_name == 'pull_request' && " + same_repo + " && github.event.label.name == 'run-disposable-incus-dir-smoke'"
+quota_guard = "github.event_name == 'workflow_dispatch' || (" + same_repo + " && github.event.label.name == 'run-disposable-running-quota-probe')"
+assert jobs.splitlines()[:3] == ["  dir-smoke:", "    if: " + dir_guard, "    runs-on: ubuntu-24.04"]
+assert running_job.splitlines()[:2] == ["    if: " + quota_guard, "    runs-on: ubuntu-24.04"]
+assert events.endswith("\npermissions:\n  contents: read\nconcurrency:\n  group: experimental-vm-local-running-quota-${{ github.ref }}\n  cancel-in-progress: true")
 assert "QUOTA_JOB_STARTED" not in dir_job
 assert "    timeout-minutes: 150\n" in running_job
 assert running_job.index("QUOTA_JOB_STARTED") < running_job.index("actions/checkout@")
