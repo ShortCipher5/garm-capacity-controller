@@ -207,6 +207,11 @@ print("Verified mapped-root search on both LXC and canonical storage ancestors; 
 PY_STORAGE_ACL
 
 
+# Preserve the original result and let the caller complete cleanup before its
+# final serial marker. This static checkpoint never prints fixture values.
+phase=start
+trap 'rc=$?; if test "$rc" -ne 0; then printf "Running quota check failed: phase=%s rc=%s\n" "$phase" "$rc" >&2; fi' 0
+
 # Incus 6.0.4 may return only the forkstart wrapper error. Collect the
 # private instance log before the caller deletes the synthetic instance.
 if inc start "$name" >"$d/start.log" 2>&1; then
@@ -225,6 +230,7 @@ else
                 s@gccpool-[[:alnum:]]+@<fixture-pool>@g' >&2
     exit "$rc"
 fi
+phase=running-identity
 inc query "/1.0/instances/$name" >"$d/running.json"
 python3 - "$d/instance.json" "$d/running.json" <<'PY'
 import json, sys
@@ -237,6 +243,7 @@ assert all(after["expanded_config"][key] == "false"
            for key in ("security.privileged", "security.nesting", "security.guestapi"))
 PY
 
+phase=guest-isolation
 inside /bin/sh -eu -c '
 for p in /dev/zfs /dev/incus/sock /dev/lxd/sock /run/incus/unix.socket /run/incus/unix.socket.user \
          /var/lib/incus/unix.socket /var/lib/incus/unix.socket.user; do
@@ -245,6 +252,7 @@ done
 test "$(/bin/busybox ls /sys/class/net)" = lo
 '
 if test "$driver" = zfs; then
+    phase=dataset-baseline
     before=$(zfs get -Hp -o value used "$dataset")
     guid=$(zfs get -Hp -o value guid "$dataset")
     case "$before:$guid" in *[!0-9:]*) exit 1 ;; esac
@@ -253,8 +261,10 @@ if test "$driver" = zfs; then
 
     # Two normal application writes, bounded to 352 MiB of random data on the
     # synthetic guest's root volume. No device/admin interface is exercised.
+    phase=under-quota-write
     inside /bin/busybox dd if=/dev/urandom of=/quota-under.bin bs=1048576 count=32 conv=fsync
     test "$(inside /bin/busybox stat -c %s /quota-under.bin)" = 33554432
+    phase=over-quota-write
     rc=0
     inside /bin/busybox dd if=/dev/urandom of=/quota-over.bin bs=1048576 count=320 conv=fsync \
         >"$d/above-quota.log" 2>&1 || rc=$?
@@ -263,6 +273,7 @@ if test "$driver" = zfs; then
     partial=$(inside /bin/busybox stat -c %s /quota-over.bin)
     test "$partial" -ge 134217728
     test "$partial" -lt 335544320
+    phase=dataset-after-write
     timeout 20 zpool sync "$pool"
     after=$(zfs get -Hp -o value used "$dataset")
     test "$after" -gt "$before"
@@ -270,6 +281,7 @@ if test "$driver" = zfs; then
     test "$(zfs get -Hp -o value quota "$dataset")" = 268435456
     test "$(zfs get -Hp -o value guid "$dataset")" = "$guid"
 fi
+phase=stop-running-guest
 inc stop --force "$name"
 inc query "/1.0/instances/$name" >"$d/stopped-after.json"
 python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); assert (v["status"],v["status_code"])==("Stopped",102)' "$d/stopped-after.json"
