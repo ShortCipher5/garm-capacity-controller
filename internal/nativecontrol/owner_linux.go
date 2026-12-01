@@ -33,6 +33,7 @@ type ownerExecution struct {
 	quota               nativeapi.StoppedQuota
 	guest               nativeapi.GuestIncarnation
 	counterWorkload     nativeapi.WorkloadCounterIdentity
+	retainedCounters    *retainedOwnerCapture // one attempt for this original owner execution
 	datasetLife         nativeapi.DatasetLifetime
 	reclamation         nativeapi.StorageReclamationTracker
 	reclamationCaptured bool
