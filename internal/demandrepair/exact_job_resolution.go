@@ -1,0 +1,90 @@
+package demandrepair
+
+import (
+	"context"
+	"net/url"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
+)
+
+// Bound the work when the direct endpoint does not report run_attempt. This
+// intentionally leaves unusually deep or incomplete retry histories unresolved.
+const maxExactJobResolutionAttempts = 8
+
+// ResolveExactRunnerCompletion turns a discovered job ID into a verified
+// lifecycle observation for an independently bound runner. The first direct
+// read supplies locators, not completion authority. Even with an explicit
+// attempt, the exact attempt collection must corroborate that job. An omitted
+// attempt is recovered only from complete, unambiguous exact-attempt reads.
+func (s *CIHealthSource) ResolveExactRunnerCompletion(ctx context.Context, garmRepo string, jobID, runnerID int64, runnerName string) (JobLifecycleObservation, error) {
+	var none JobLifecycleObservation
+	repo, ok := s.enrolled(ctx, garmRepo)
+	if !ok || jobID <= 0 || runnerID <= 0 || runnerName == "" || len(runnerName) > 128 || ciLabel(runnerName, false) != runnerName {
+		return none, ErrObservation
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	seed, err := s.client.observeExactJob(ctx, repo.Repository, jobID, true)
+	if err != nil || !seed.Valid() {
+		return none, ErrObservation
+	}
+	o := seed.Record()
+	if o.Status != "completed" || o.RunnerID != runnerID || o.RunnerName != runnerName {
+		return none, ErrObservation
+	}
+
+	var exact CIRun
+	if o.RunAttempt > 0 {
+		attempt, err := s.ReadCIAttempt(ctx, garmRepo, o.RunID, o.RunAttempt)
+		if err != nil {
+			return none, ErrObservation
+		}
+		exact = attempt.Run()
+	} else {
+		var latest ciRunWire
+		if err := s.client.get(ctx, ciRoot(repo)+ciRunPath(o.RunID), url.Values{}, &latest); err != nil {
+			return none, ErrObservation
+		}
+		upper, ok := latest.validate(repo, time.Now().UTC())
+		if !ok || upper.RunID != o.RunID || upper.Attempt > maxExactJobResolutionAttempts {
+			return none, ErrObservation
+		}
+		for n := int64(1); n <= upper.Attempt; n++ {
+			attempt, err := s.ReadCIAttempt(ctx, garmRepo, o.RunID, n)
+			if err != nil || attempt.run.WorkflowID != upper.WorkflowID {
+				return none, ErrObservation
+			}
+			_, present, err := s.findExactAttemptJob(ctx, attempt, jobID)
+			if err != nil || present && exact.Attempt != 0 {
+				return none, ErrObservation
+			}
+			if present {
+				exact = attempt.Run()
+			}
+		}
+	}
+	if exact.Attempt == 0 {
+		return none, ErrObservation
+	}
+
+	key := cihealth.JobKey{
+		Attempt: cihealth.AttemptKey{Source: s.SourceID(), RepositoryID: repo.GitHubID, WorkflowID: exact.WorkflowID, RunID: exact.RunID, Attempt: exact.Attempt},
+		JobID:   jobID,
+	}
+	finished, err := s.ReadExactJobCompletion(ctx, garmRepo, ExactJobCompletionQuery{Job: key, RunnerID: runnerID, RunnerName: runnerName})
+	if err != nil {
+		return none, ErrObservation
+	}
+	f, valid := finished.Facts(s)
+	if !valid || ctx.Err() != nil || f.Job != key || f.RunnerID != o.RunnerID || f.Conclusion != o.Conclusion ||
+		o.CompletedAt == nil || !f.StartedAt.Equal(o.StartedAt) || !f.CompletedAt.Equal(*o.CompletedAt) {
+		return none, ErrObservation
+	}
+	// Retain the same repository/runner/source identity used by the immutable
+	// lifecycle journal. Only the verified exact join supplies the attempt if
+	// omitted, and only its fresh read supplies ObservedAt.
+	o.RunAttempt, o.ObservedAt = f.Job.Attempt.Attempt, f.ObservedAt
+	o.ExactJob = &f.Job
+	return JobLifecycleObservation{record: o, verified: true}, nil
+}

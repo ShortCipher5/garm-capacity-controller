@@ -243,6 +243,10 @@ func nativeJobRecord(tx *sql.Tx, permit, state string) (NativeJobRecord, error) 
 	if e != nil || receipt.Record.ResourceID != binding.ResourceID || o.StartedAt.Before(start.ClaimedAt) {
 		return v, ErrNativeJob
 	}
+	if k := o.ExactJob; k != nil && (state != "completed" || k.Attempt.Source == "" || k.Attempt.RepositoryID <= 0 ||
+		k.Attempt.WorkflowID <= 0 || k.Attempt.RunID != o.RunID || k.Attempt.Attempt != o.RunAttempt || k.JobID != o.JobID) {
+		return v, ErrNativeJob
+	}
 	if state == "completed" {
 		if o.CompletedAt == nil || o.CompletedAt.Before(o.StartedAt) || o.CompletedAt.After(o.ObservedAt) || o.Conclusion == "" {
 			return v, ErrNativeJob
@@ -286,6 +290,11 @@ func (s *SQLiteStore) RecordNativeJob(ctx context.Context, permit string, observ
 				if state == o.Status {
 					copy := o
 					copy.ObservedAt = old.Observation.ObservedAt
+					// A legacy row remains usable for its existing role but
+					// replay cannot promote it into an exact telemetry receipt.
+					if old.Observation.ExactJob == nil {
+						copy.ExactJob = nil
+					}
 					if !reflect.DeepEqual(copy, old.Observation) {
 						return ErrConflict
 					}
