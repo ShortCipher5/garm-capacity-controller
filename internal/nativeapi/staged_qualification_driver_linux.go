@@ -67,13 +67,17 @@ func stagedQualificationApprovalMessage(digest string) []byte {
 	return []byte(disposableCapsuleApprovalDomain + digest)
 }
 
+func (s *stagedQualificationState) verifiesPlanApproval(signature [ed25519.SignatureSize]byte) bool {
+	return s != nil && hash(s.planDigest) && s.approver != ([ed25519.PublicKeySize]byte{}) &&
+		ed25519.Verify(s.approver[:], stagedQualificationApprovalMessage(s.planDigest), signature[:])
+}
+
 func (p stagedQualificationDriver) takeSignedPlanApproval(signature [ed25519.SignatureSize]byte) (*stagedQualificationState, error) {
 	s := p.state
 	if s == nil || !s.spent.CompareAndSwap(false, true) || s.ctx == nil || s.ctx.Err() != nil {
 		return nil, ErrNative
 	}
-	if !hash(s.planDigest) || s.approver == ([ed25519.PublicKeySize]byte{}) ||
-		!ed25519.Verify(s.approver[:], stagedQualificationApprovalMessage(s.planDigest), signature[:]) {
+	if !s.verifiesPlanApproval(signature) {
 		return nil, ErrPolicy
 	}
 	return s, nil
