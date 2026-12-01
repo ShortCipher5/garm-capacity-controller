@@ -145,6 +145,32 @@ func TestGuardedAttestedPairRejectsRealSQLiteRollback(t *testing.T) {
 	if err := reopened.CheckExact(observe(controller, ownerPath)); err != nil {
 		t.Fatal("current pair no longer accepted:", err)
 	}
+	// Exercise the verifier-chosen two-round protocol with both real database
+	// exporters, including a genuine old database on either side or both.
+	for _, tc := range []struct {
+		name   string
+		store  *admission.SQLiteStore
+		path   string
+		wantOK bool
+	}{
+		{"current", controller, ownerPath, true},
+		{"controller rollback", oldDB, ownerPath, false},
+		{"owner rollback", controller, oldOwner, false},
+		{"both rollback", oldDB, oldOwner, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := custodywitness.Source{Lineage: cp.Lineage, Key: cPub, Read: func(ctx context.Context, p historyattestation.Pins) (historyattestation.Signed, error) {
+				return tc.store.ExportGuardedControllerHistory(ctx, domain, p, cKey)
+			}}
+			osrc := custodywitness.Source{Lineage: op.Lineage, Key: oPub, Read: func(ctx context.Context, p historyattestation.Pins) (historyattestation.Signed, error) {
+				return incusownerjournal.ExportHistory(ctx, tc.path, p, oKey)
+			}}
+			err := reopened.CheckStableCheckpoint(ctx, cs, osrc)
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("unexpected checkpoint result: %v", err)
+			}
+		})
+	}
 	c, o := signed(controller, ownerPath)
 	stale := op
 	stale.Challenge[0] ^= 1

@@ -64,3 +64,13 @@ cannot persuade the reopened witness to accept rollback of either store
 or both. Both stores and the custodian are same-host test fixtures. Real
 key custody, coordinated freshness and independent anti-rollback storage
 remain installation requirements. No writer calls this verifier.
+
+`Witness.CheckStableCheckpoint` contacts neither source unless the enrolled
+witness already exists and is readable. It requests two fresh, role-pinned
+rounds (controller, owner, controller, owner) and requires all four reads to
+match the same independently enrolled head. It then verifies that custody did
+not advance during collection. Reads are synchronous and must honor the caller's
+context. This detects changes visible in either round and rejects cached
+responses, but it is not an authoritative writer barrier: an intervening
+rollback and return can escape sampling. Never use a passing observation as
+write permission or as a replacement for independent storage custody.
