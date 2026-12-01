@@ -51,23 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           go test -json -race -count=1 -timeout=60s -tags=garm_disposable_qualification \
-            -run '^(TestDaemonCgroupMembershipReadsSelfFromRealKernel|TestVerifyHeldQualificationParentDoesNotAdoptAnUnknownFD)      - name: Require actual Unix packet sender credentials and pidfd
-        env:
-          GCC_SENDER_PIDFD_TESTS: "1"
-        run: go test -race -count=1 -timeout=60s -run "^TestPacketSender" -v ./internal/supervisorsender
-      - name: Require fixed unprivileged post-entry witness (not sandbox qualification)
-        env:
-          GCC_M2_ENTRY_WITNESS_TESTS: "1"
-        run: |
-          test "$(go env GOOS)/$(go env GOARCH)" = linux/amd64
-          go test -race -count=1 -timeout=60s -run "^TestM2Entry" -v ./qualification/m2entry
-      - name: Require installed job-usage producer on a real disposable cgroup
-        env:
-          GCC_JOB_USAGE_CGROUP_TESTS: "1"
-        run: |
-          test "$(go env GOOS)/$(go env GOARCH)" = linux/amd64
-          go test -race -count=1 -timeout=120s -run "TestProducer|TestInstalledProducer" -v ./internal/jobcounters ./internal/cihealthsource
- \
+            -run '^(TestDaemonCgroupMembershipReadsSelfFromRealKernel|TestVerifyHeldQualificationParentDoesNotAdoptAnUnknownFD)$' \
             ./internal/nativecapsule ./internal/nativedevice | python3 -c '
           import json
           import sys
