@@ -17,11 +17,32 @@ tree = ast.parse(script)
 assert source.index("<<'PY_STORAGE_ACL'") < source.index('if inc start "$name"')
 module = ast.Module(
     body=[node for node in tree.body if isinstance(node, ast.FunctionDef)
-          and node.name in {"acl_for_execute", "mapped_id"}], type_ignores=[]
+          and node.name in {"acl_for_execute", "mapped_id", "required_ancestors"}], type_ignores=[]
 )
 namespace = {"struct": struct}
 exec(compile(module, "<disposable-storage-acl>", "exec"), namespace)
-encode, mapped_id = map(namespace.__getitem__, ("acl_for_execute", "mapped_id"))
+encode, mapped_id, ancestors = map(
+    namespace.__getitem__, ("acl_for_execute", "mapped_id", "required_ancestors")
+)
+with tempfile.TemporaryDirectory(prefix="gcc-exact-incus-ancestry-") as base:
+    root = Path(base)
+    lex = root / "incus" / "containers"
+    pool = "gccpool-exact123"
+    name = "gcc-stopped-exact123"
+    shared = root / "incus" / "storage-pools"
+    backing = shared / pool / "containers"
+    (backing / name).mkdir(parents=True)
+    lex.mkdir(parents=True)
+    (lex / name).symlink_to(backing / name, target_is_directory=True)
+    assert ancestors(root, pool, name) == (root, root / "incus", lex, shared, backing.parent, backing)
+    (lex / name).unlink()
+    (lex / name).symlink_to(root, target_is_directory=True)
+    try:
+        ancestors(root, pool, name)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unexpected volume path accepted")
 mapping = [{"Isuid": True, "Isgid": False, "Nsid": 0, "Hostid": 100000, "Maprange": 65536},
            {"Isuid": False, "Isgid": True, "Nsid": 0, "Hostid": 200000, "Maprange": 65536}]
 assert mapped_id(mapping, "Isuid") == 100000

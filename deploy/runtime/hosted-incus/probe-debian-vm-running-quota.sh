@@ -108,6 +108,28 @@ def mapped_id(entries, kind):
     return ids[0]
 
 
+def required_ancestors(root, pool, name):
+    manager = root / "incus"
+    # Incus's LxcPath passed to forkstart; liblxc checks it as mapped UID.
+    library_path = manager / "containers"
+    storage = manager / "storage-pools" / pool / "containers"
+    link = library_path / name
+    expected = storage / name
+    if not link.is_symlink() or link.resolve(strict=True) != expected:
+        raise ValueError("instance link does not match the fixture volume")
+    # Incus canonicalizes rootfs through this link. Its own startup code
+    # sets the volume leaf owner and mode, so leave that leaf untouched.
+    def chain(path):
+        relative = path.relative_to(root)
+        return [root.joinpath(*relative.parts[:i]) for i in range(len(relative.parts) + 1)]
+
+    paths = tuple(dict.fromkeys(chain(library_path) + chain(expected.parent)))
+    for p in paths:
+        if p.resolve(strict=True) != p or not p.is_dir():
+            raise ValueError("fixture ancestor redirects outside its exact path")
+    return paths
+
+
 root, pool, name = sys.argv[1:]
 root = Path(root)
 match = re.fullmatch(r"gcc-stopped-quota\.([A-Za-z0-9]{8})", root.name)
@@ -123,12 +145,8 @@ assert not config.get("raw.idmap") and not config.get("raw.lxc")
 mapping = json.loads(config["volatile.idmap.next"])
 uid, gid = (mapped_id(mapping, key) for key in ("Isuid", "Isgid"))
 manager = root / "incus"
-storage = manager / "storage-pools" / pool / "containers"
-instance_link = manager / "containers" / name
-assert instance_link.is_symlink() and instance_link.resolve() == storage / name
-# No ACL on the private API socket, database, keys, log or state directory.
-# Only resolve exact ancestors of the stopped fixture's storage mountpoint.
-paths = (root, manager, manager / "storage-pools", storage.parent, storage)
+# No ACL on the private API socket, database, keys, logs, state or volume leaf.
+paths = required_ancestors(root, pool, name)
 desired_acl = acl_for_execute(uid)
 for p in paths:
     assert p.resolve(strict=True) == p
@@ -157,12 +175,17 @@ def control_checks(as_owner):
     os.setuid(uid if as_owner else uid + 1)
     assert os.getuid() == (uid if as_owner else uid + 1) and os.getgroups() == []
     if not as_owner:
-        deny(lambda: os.chdir(root))
+        for p in paths:
+            deny(lambda: os.chdir(p))
         return
-    os.chdir(storage)
     for p in paths:
+        os.chdir(p)
         deny(lambda: os.listdir(p))
+    # Exercise the actual paths used at forkstart; no traversal of
+    # control directories can be inherited from the granted ancestors.
     deny(lambda: os.listdir(manager / "database"))
+    deny(lambda: os.listdir(root / "client"))
+    deny(lambda: (root / "daemon.log").read_bytes())
     deny(lambda: (manager / "server.key").read_bytes())
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(2)
@@ -180,7 +203,7 @@ for as_owner in (True, False):
     _, status = os.waitpid(pid, 0)
     if status != 0:
         raise SystemExit("fixture ACL boundary check failed")
-print("Verified mapped-root storage search only; unauthorized UID, admin socket, keys, database denied")
+print("Verified mapped-root search on both LXC and canonical storage ancestors; private admin state denied")
 PY_STORAGE_ACL
 
 
