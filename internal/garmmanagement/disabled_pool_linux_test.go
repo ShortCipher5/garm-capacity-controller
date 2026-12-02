@@ -223,9 +223,24 @@ func TestDisabledPoolUnknownPreservesKnownUUIDAndBlocksAcrossRestart(t *testing.
 			if _, err = again.UpdateRepositoryBalancer(context.Background(), nextID, repoID, expected, "pack", "other settings blocked"); !errors.Is(err, ErrBlocked) {
 				t.Fatal("creation uncertainty did not share settings barrier", err)
 			}
+			priorCalls := f.posts + f.gets + f.reads
+			priorAudit, err := reopened.Audit(context.Background(), 0, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
 			observations, err := again.ReconcilePending(context.Background())
-			if err != nil || len(observations) != 1 || observations[0].MatchesDesired {
-				t.Fatal("repository GET invented CREATE completion")
+			afterAudit, auditErr := reopened.Audit(context.Background(), 0, 100)
+			if !errors.Is(err, ErrBlocked) || observations != nil || f.posts+f.gets+f.reads != priorCalls ||
+				auditErr != nil || len(afterAudit) != len(priorAudit) {
+				t.Fatal("generic reconciliation queried settings or recorded a misleading CREATE observation", err, auditErr)
+			}
+			wantTrace := DisabledPoolCreateTraceCaptured
+			if failure == "lost-ack" {
+				wantTrace = DisabledPoolCreateTraceNoUUID
+			}
+			if got := again.InspectPendingDisabledPoolCreate(context.Background(), requestID, repoID); got != wantTrace ||
+				f.posts+f.gets+f.reads != priorCalls {
+				t.Fatal("local trace upgraded capture to an ACK, lost original state or queried a remote source", got)
 			}
 			status, _ = again.Status(context.Background())
 			if !status.WriteBlocked {
@@ -246,6 +261,11 @@ func TestDisabledPoolReceiptAuditFailurePreventsReadbackAndStaysPending(t *testi
 	status, err := m.Status(context.Background())
 	if err != nil || !status.WriteBlocked || len(status.Pending) != 1 || status.Pending[0].State != "pending" {
 		t.Fatal("audit failure escaped barrier")
+	}
+	before := f.posts + f.gets + f.reads
+	if trace := m.InspectPendingDisabledPoolCreate(context.Background(), requestID, repoID); trace != DisabledPoolCreateTraceNoUUID ||
+		f.posts+f.gets+f.reads != before {
+		t.Fatal("uncaptured outcome became a UUID or contacted a source", trace)
 	}
 }
 
