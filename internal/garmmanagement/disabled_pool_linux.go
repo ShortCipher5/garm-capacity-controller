@@ -56,7 +56,7 @@ func (j *Journal) capturePoolReceipt(ctx context.Context, id string, result Stag
 		if err != nil || n != 1 {
 			return ErrJournal
 		}
-		return audit(tx, id, "disabled_pool_uuid_received", encoded(result))
+		return audit(tx, id, disabledPoolCreateCaptureEvent, encoded(result))
 	})
 }
 
@@ -81,7 +81,7 @@ func (m *Manager) CreateDisabledPool(ctx context.Context, requestID, repositoryI
 		return StagedPool{}, err
 	}
 	protocol := garmapi.DisabledPoolProtocol(owned)
-	desired := disabledPoolIntent{"create_disabled_pool", protocol, owned}
+	desired := disabledPoolIntent{disabledPoolCreateOperation, protocol, owned}
 	hash, err := requestHash(requestID, repositoryID, expected, "repository", reason, desired)
 	if err != nil {
 		return StagedPool{}, err

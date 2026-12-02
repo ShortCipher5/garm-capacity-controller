@@ -512,12 +512,6 @@ type Observation struct {
 }
 
 func equivalent(kind string, observed, desired []byte) bool {
-	var operation struct {
-		Operation string `json:"operation"`
-	}
-	if json.Unmarshal(desired, &operation) == nil && operation.Operation == "create_disabled_pool" {
-		return false
-	} // Repository GET never proves a POST completed or captures its UUID.
 	if kind == "pool" {
 		var a, b garmapi.ManagedPool
 		if json.Unmarshal(observed, &a) != nil || json.Unmarshal(desired, &b) != nil {
@@ -536,6 +530,40 @@ func equivalent(kind string, observed, desired []byte) bool {
 	a.Fingerprint = ""
 	b.Fingerprint = ""
 	return bytes.Equal(encoded(a), encoded(b))
+}
+
+// isOrdinaryRepositoryBalancerIntent recognizes the exact typed durable shape
+// emitted by UpdateRepositoryBalancer. Repository registration, activation,
+// disabled-pool creation, and malformed or unknown intents are not settings
+// observations even if their target happens to be a current GARM repository.
+func isOrdinaryRepositoryBalancerIntent(i Intent) bool {
+	// The fixed projection has five strings, including owner/name capped by
+	// the management decoder. Bound decoding even for damaged local rows.
+	if len(i.Before) > 4096 || len(i.Desired) > 4096 || len(i.Dispatch) != 0 {
+		return false
+	}
+	var before, desired garmapi.ManagedRepository
+	if json.Unmarshal(i.Before, &before) != nil || json.Unmarshal(i.Desired, &desired) != nil ||
+		!bytes.Equal(i.Before, encoded(before)) || !bytes.Equal(i.Desired, encoded(desired)) ||
+		before.ID != i.Target || !validJournalLineage(before.Fingerprint) {
+		return false
+	}
+	for _, text := range []string{before.Owner, before.Name} {
+		if len(text) == 0 || len(text) > 256 || strings.IndexFunc(text, unicode.IsControl) >= 0 {
+			return false
+		}
+	}
+	if before.Balancer != "" && before.Balancer != "roundrobin" && before.Balancer != "pack" {
+		return false
+	}
+	if desired.Balancer != "roundrobin" && desired.Balancer != "pack" {
+		return false
+	}
+	if _, err := requestHash(i.RequestID, i.Target, before.Fingerprint, "repository", i.Reason, desired.Balancer); err != nil {
+		return false
+	}
+	before.Balancer = desired.Balancer
+	return before == desired
 }
 
 // ReconcilePending records a fresh authoritative OBSERVATION only. Even matching
@@ -561,6 +589,11 @@ func (m *Manager) ReconcilePending(ctx context.Context) ([]Observation, error) {
 		if isRegistrationOriginIntent(intent) {
 			// This target is a controller operation key, NOT a GARM UUID.
 			// Do not observe it by ID or manufacture a normal settings event.
+			return nil, ErrBlocked
+		}
+		if intent.Kind == "repository" && !isOrdinaryRepositoryBalancerIntent(intent) {
+			// Repository settings are not the original outcome of a
+			// repository operation such as disabled pool creation.
 			return nil, ErrBlocked
 		}
 		var data []byte
