@@ -109,3 +109,23 @@ test("historical pending reference retains only a bounded request ID and known s
   }
   assert.deepEqual(historicalPendingReference({...snapshot,pending:{request_id:"req-1",state:"anything"}}), {requestId:"req-1",state:"unclassified"});
 });
+
+
+test("registration recovery guidance distinguishes evidence and cannot offer a retry", () => {
+ const base={write_blocked:true,pending:{kind:"pool",state:"unknown",resolution_available:true}};
+ for(const [reason, guidance] of [
+  ["recent_history_ack_not_recorded",/does not show whether a row was created/],
+  ["recent_history_ack_readback_unconfirmed",/not complete history or proof of the remote outcome/],
+  ["recent_history_unverified",/did not establish the expected registration evidence/],
+ ]) {
+  const snapshot={...base,pending:{...base.pending,registration_origin_recovery:reason}};
+  assert.equal(canResolvePendingPoolWrite(snapshot),false);
+  const copy=pendingWriteRecoveryGuidance(snapshot);
+  assert.match(copy,guidance);
+  assert.match(copy,/recent journal view/);
+  assert.doesNotMatch(copy,/verified acknowledgement|successful registration/);
+  assert.equal(writerRecoveryState({snapshot}),"unknown-write");
+ }
+ assert.equal(canResolvePendingPoolWrite(base),true);
+ assert.doesNotMatch(pendingWriteRecoveryGuidance({...base,pending:{...base.pending,registration_origin_recovery:"__proto__"}}),/original registration/);
+});

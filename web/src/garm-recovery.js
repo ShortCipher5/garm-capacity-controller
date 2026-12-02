@@ -18,15 +18,28 @@ export function historicalPendingReference(snapshot) {
   return { requestId: request_id, state: pendingState(state) || "unclassified" };
 }
 
+const registrationOriginGuidance = {
+  recent_history_ack_not_recorded: "The recent journal view has no acknowledgement recorded for the original registration. It is not complete history and does not show whether a row was created. A name match cannot resolve the original request.",
+  recent_history_ack_readback_unconfirmed: "The recent journal view shows a registration acknowledgement but no confirmed readback. It is not complete history or proof of the remote outcome, and cannot clear the block.",
+  recent_history_unverified: "The recent journal view did not establish the expected registration evidence. Keep writes blocked and preserve the journal.",
+};
+const registrationOriginReason = snapshot => {
+  const reason = snapshot?.pending?.registration_origin_recovery;
+  return snapshot?.write_blocked === true && typeof reason === "string" && Object.hasOwn(registrationOriginGuidance, reason) ? reason : "";
+};
+
 export function canResolvePendingPoolWrite(snapshot) {
   return snapshot?.write_blocked === true && snapshot.pending?.kind === "pool" &&
-    snapshot.pending.resolution_available === true && snapshot.pending.original_receipt_required !== true;
+    snapshot.pending.resolution_available === true && snapshot.pending.original_receipt_required !== true &&
+    !registrationOriginReason(snapshot);
 }
 
 const requiresOriginalPoolReceipt = snapshot => snapshot?.write_blocked === true &&
   snapshot.pending?.kind === "pool" && snapshot.pending.original_receipt_required === true;
 
 export function pendingWriteRecoveryGuidance(snapshot) {
+  const registrationReason = registrationOriginReason(snapshot);
+  if (registrationReason) return registrationOriginGuidance[registrationReason];
   if (requiresOriginalPoolReceipt(snapshot)) {
     return "This conditional settings write can only be settled by an independently verified result for the original request. Keep writes blocked. A matching settings read or resending the request cannot settle it.";
   }

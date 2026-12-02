@@ -1,6 +1,7 @@
 package garmmanagement
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -105,6 +106,10 @@ func TestRepositoryRegistrationOriginRetainsOnlyExactAcknowledgedUUID(t *testing
 		t.Fatal(err)
 	}
 	defer before.Close()
+	observer, err := New(remote, before)
+	if err != nil {
+		t.Fatal(err)
+	}
 	w.onCreate = func() {
 		pending, err := before.Pending(ctx)
 		if err != nil || len(pending) != 1 || pending[0].RequestID != scope.key() || len(pending[0].Result) != 0 {
@@ -114,6 +119,7 @@ func TestRepositoryRegistrationOriginRetainsOnlyExactAcknowledgedUUID(t *testing
 		if json.Unmarshal(pending[0].Desired, &desired) != nil || desired != (registrationOriginIntent{registrationOriginProtocol, scope}) {
 			t.Fatal("intent did not pin exact source before dispatch")
 		}
+		requireRegistrationOriginRecovery(t, observer, registrationOriginMissingAck)
 	}
 	w.onRead = func(id string) {
 		pending, err := before.Pending(ctx)
@@ -124,6 +130,7 @@ func TestRepositoryRegistrationOriginRetainsOnlyExactAcknowledgedUUID(t *testing
 		if json.Unmarshal(pending[0].Result, &ack) != nil || ack.AcknowledgedGARMUUID != id || ack.MatchingReadbackObserved {
 			t.Fatal("UUID not pinned before readback")
 		}
+		requireRegistrationOriginRecovery(t, observer, registrationOriginNeedsProof)
 	}
 	got, err := m.registerRepositoryOrigin(ctx, scope, source, w)
 	if err != nil || got.AcknowledgedGARMUUID != repoID || !got.MatchingReadbackObserved ||
@@ -209,9 +216,13 @@ func TestRepositoryRegistrationOriginPossibleWriteHoldsAcrossReopen(t *testing.T
 			if err != nil {
 				t.Fatal(err)
 			}
-			status, err := again.Status(t.Context())
-			if err != nil || !status.WriteBlocked || len(status.Pending) != 1 || status.Pending[0].State != "unknown" {
-				t.Fatalf("unknown did not retain the single writer hold: %+v %v", status, err)
+			wantRecovery := registrationOriginNeedsProof
+			if mode == "lost-ack" || mode == "malformed-ack" {
+				wantRecovery = registrationOriginMissingAck
+			}
+			status := requireRegistrationOriginRecovery(t, again, wantRecovery)
+			if status.Pending[0].State != "unknown" {
+				t.Fatal("unknown did not retain the single writer hold")
 			}
 			var saved registrationOriginRecord
 			exact := repoID
@@ -287,5 +298,104 @@ func TestRepositoryRegistrationOriginMarkerDoesNotBlockLegacySettingsRead(t *tes
 	}
 	if observed, err := m.ReconcilePending(ctx); err != nil || len(observed) != 1 || !observed[0].MatchesDesired || remote.reads != 1 {
 		t.Fatal("legacy valid scoped observation suppressed", observed, err)
+	}
+}
+
+func requireRegistrationOriginRecovery(t *testing.T, m *Manager, want string) Status {
+	t.Helper()
+	status, err := m.Status(t.Context())
+	if err != nil || !status.WriteBlocked || len(status.Pending) != 1 || m.CanResolvePoolIntent(status.Pending[0]) {
+		t.Fatalf("expected original writer hold: %v", err)
+	}
+	if got := m.OverviewRegistrationOriginRecovery(t.Context(), status.Pending[0]); got != want {
+		t.Fatalf("want held diagnostic %q, got %q", want, got)
+	}
+	wire, err := json.Marshal(status)
+	if err != nil || bytes.Contains(wire, []byte(want)) {
+		t.Fatal("local diagnostic changed supervisor wire", err)
+	}
+	return status
+}
+
+func TestRepositoryRegistrationRecoveryRefusesUnverifiedAckAndKeepsScope(t *testing.T) {
+	m, j, remote, _ := setup(t)
+	ctx := t.Context()
+	source, scope, writer, calls, _ := originFixture(t, j, remote)
+	writer.readback.UUID = nextID
+	if _, err := m.registerRepositoryOrigin(ctx, scope, source, writer); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatal(err)
+	}
+	requireRegistrationOriginRecovery(t, m, registrationOriginNeedsProof)
+	projected, err := m.RecentScopedIntents(ctx, 26, nil, []string{scope.key()})
+	if err != nil || len(projected) != 0 {
+		t.Fatal("synthetic request ID exposed scope details through settings history", err)
+	}
+	before := calls.Load()
+	if _, err := j.db.ExecContext(ctx, "UPDATE audit SET observation_json=CAST('{}' AS BLOB) WHERE request_id=? AND kind=?", scope.key(), registrationOriginAckEvent); err != nil {
+		t.Fatal(err)
+	}
+	requireRegistrationOriginRecovery(t, m, registrationOriginUnverified)
+	audit, err := j.Audit(ctx, 0, 20)
+	if err != nil || len(audit) != 3 || remote.reads != 0 || remote.writes != 0 || calls.Load() != before || writer.creates != 1 || writer.reads != 1 {
+		t.Fatal("status changed evidence or performed a request", err)
+	}
+}
+
+func TestRepositoryRegistrationRecoveryIsOptionalWhenEvidenceFallsOutsideAuditTail(t *testing.T) {
+	m, j, remote, _ := setup(t)
+	ctx := t.Context()
+	source, scope, writer, calls, _ := originFixture(t, j, remote)
+	writer.readback.UUID = nextID
+	if _, err := m.registerRepositoryOrigin(ctx, scope, source, writer); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatal(err)
+	}
+	requireRegistrationOriginRecovery(t, m, registrationOriginNeedsProof)
+	if _, err := j.db.ExecContext(ctx, `WITH RECURSIVE samples(n) AS (
+  SELECT 1 UNION ALL SELECT n+1 FROM samples WHERE n<65
+) INSERT INTO audit(request_id,kind,recorded_at)
+SELECT ?, 'test_only_unrecognized_event', ? FROM samples`, scope.key(), timestamp()); err != nil {
+		t.Fatal(err)
+	}
+	before := calls.Load()
+	requireRegistrationOriginRecovery(t, m, registrationOriginUnverified)
+	if remote.reads != 0 || remote.writes != 0 || calls.Load() != before || writer.creates != 1 || writer.reads != 1 {
+		t.Fatal("bounded diagnostic performed a writer or remote read")
+	}
+}
+
+func TestRegistrationOverviewIdentityBracketRejectsOrdinaryReplacement(t *testing.T) {
+	_, journal, _, path := setup(t)
+	ctx := t.Context()
+	db, err := journal.openOverviewRead()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var lineage string
+	if err := db.QueryRowContext(ctx, "SELECT lineage FROM journal_identity WHERE id=1").Scan(&lineage); err != nil ||
+		lineage != journal.Lineage() || !journal.overviewReadPathMatches() {
+		t.Fatal("fixture could not open exact original overview file", err)
+	}
+	old := path + ".displaced"
+	if err := os.Rename(path, old); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = os.Remove(path)
+		if err := os.Rename(old, path); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := os.WriteFile(path, []byte("other inode"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if journal.overviewReadPathMatches() {
+		t.Fatal("post-read identity check accepted replacement")
+	}
+	if replacement, err := journal.openOverviewRead(); !errors.Is(err, ErrJournal) {
+		if replacement != nil {
+			replacement.Close()
+		}
+		t.Fatal("pre-read identity check accepted replacement", err)
 	}
 }

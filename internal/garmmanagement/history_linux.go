@@ -42,7 +42,19 @@ func (m *Manager) RecentScopedIntents(ctx context.Context, limit int, pools, rep
 		clauses = append(clauses, "(kind='"+scope.kind+"' AND target IN ("+strings.Join(slots, ",")+"))")
 	}
 	args = append(args, limit)
-	return m.recentIntents(ctx, "WHERE ("+strings.Join(clauses, " OR ")+") ORDER BY sequence DESC LIMIT ?", args)
+	items, err := m.recentIntents(ctx, "WHERE ("+strings.Join(clauses, " OR ")+") ORDER BY sequence DESC LIMIT ?", args)
+	if err != nil {
+		return nil, err
+	}
+	// An original registration's synthetic request ID is not repository
+	// authorization, even if somebody configured that UUID as a target.
+	visible := items[:0]
+	for _, item := range items {
+		if !isRegistrationOriginIntent(item) {
+			visible = append(visible, item)
+		}
+	}
+	return visible, nil
 }
 func (m *Manager) recentIntents(ctx context.Context, suffix string, args []any) ([]Intent, error) {
 	rows, err := m.journal.db.QueryContext(ctx, "SELECT sequence,request_id,kind,target,state,reason,created_at,updated_at,before_json,desired_json,result_json FROM intents "+suffix, args...)
