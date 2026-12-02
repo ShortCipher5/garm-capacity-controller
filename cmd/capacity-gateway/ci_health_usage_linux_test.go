@@ -1,16 +1,22 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealthsource"
 )
@@ -166,5 +172,112 @@ func TestCIHealthUsageOffByDefaultLeavesPlainTiming(t *testing.T) {
 	}
 	if got := observeCycleJobUsage(t.Context(), f.runtime.activeHistory(), nil, cycle); len(got) != 0 {
 		t.Fatalf("nil sidecar leaked usage: %d", len(got))
+	}
+}
+
+func TestCIHealthUsagePersistenceFailureAttemptsOnceAndKeepsTiming(t *testing.T) {
+	f := newCIHistoryFixture(t)
+	ctx := t.Context()
+	if err := f.runtime.attachOwnedHistoryWithTrends(f.owned, f.expect); err != nil {
+		t.Fatal(err)
+	}
+	stage := f.runtime.activeHistory()
+
+	// Use a real empty, flocked sidecar as a lifecycle fixture. Its separate
+	// history is never consulted for usage since timing persistence will fail.
+	sidecarHistoryRoot, err := os.OpenRoot(testReviewDirectory(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sidecarHistoryRoot.Close()
+	sidecarHistory, err := cihealth.OpenHistory(ctx, cihealth.HistoryInput{Enabled: true, Root: sidecarHistoryRoot, Initialize: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sidecarHistory.Close()
+	usageDir := testReviewDirectory(t)
+	usageRoot, err := os.OpenRoot(usageDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer usageRoot.Close()
+	sidecarInput := cihealth.UsageAttachmentInput{Enabled: true, Root: usageRoot, History: sidecarHistory, Initialize: true}
+	usage, err := cihealth.OpenQualifiedUsageAttachments(ctx, sidecarInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.runtime.attachUsage(usage)
+
+	to := time.Now().UTC().Truncate(time.Second)
+	cycle, err := cihealthsource.ReadCycle(ctx, f.runtime.source, f.runtime.repos, to.Add(-time.Hour), to)
+	if err != nil || cycle.State() != cihealthsource.CycleObserved {
+		t.Fatalf("expected clean timing cycle, got %v: %v", cycle.State(), err)
+	}
+	const intent = "ci-health-history-v1.intent"
+	file, err := f.root.OpenFile(intent, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil || file.Close() != nil {
+		t.Fatal("could not stage fixture uncertainty marker", err)
+	}
+	calls := 0
+	persist := func(h *cihealthsource.BackgroundCycleHistory, ctx context.Context, c cihealthsource.Cycle) (cihealthsource.HistoryCycleReceipt, error) {
+		calls++
+		if h != stage {
+			t.Fatal("persistence crossed history owner")
+		}
+		r, err := h.PersistCycle(ctx, c)
+		if err == nil {
+			t.Fatal("uncertain retained history unexpectedly accepted persistence")
+		}
+		return r, err
+	}
+	if err := f.runtime.publishCycleWithPersistence(ctx, cycle, persist); err != nil || calls != 1 {
+		t.Fatalf("wanted exactly one optional persistence attempt without timing loss: calls=%d, err=%v", calls, err)
+	}
+	if f.runtime.activeHistory() != nil || f.runtime.activeUsage() != nil {
+		t.Fatal("optional history or dependent usage remained attached")
+	}
+	if _, err := f.root.Stat(intent); err != nil {
+		t.Fatal("uncertain retention state was modified", err)
+	}
+
+	// Repeated concurrent cleanup must not affect new ownership of the same
+	// sidecar directory after its old lock and retention worker were released.
+	sidecarInput.Initialize = false
+	reopened, err := cihealth.OpenQualifiedUsageAttachments(ctx, sidecarInput)
+	if err != nil {
+		t.Fatal("dependent sidecar lock was not released", err)
+	}
+	defer reopened.Close()
+	var detach sync.WaitGroup
+	for range 4 {
+		detach.Go(f.runtime.disableHistory)
+	}
+	detach.Wait()
+	replaced, err := cihealth.OpenQualifiedUsageAttachments(ctx, sidecarInput)
+	if err == nil {
+		_ = replaced.Close()
+		t.Fatal("old runtime disturbed the replacement sidecar owner")
+	}
+
+	const token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	budget := admission.Resources{CPU: 1, RAM: 1, Runners: 1}
+	policy := admission.Config{Global: budget, Hosts: map[string]admission.Host{"a": {Budget: budget, Mode: "enabled", ObservedAt: time.Now()}},
+		Pools: map[string]admission.Pool{"pool": {Budget: budget, Hosts: []string{"a"}}}, MaxObservationAge: time.Minute}
+	store, err := admission.OpenSQLite(filepath.Join(t.TempDir(), "admission.db"), policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	h, err := adminview.New(store, token, nil, false)
+	if err != nil || h.SetCIHealthSnapshot(f.runtime.snapshot) != nil {
+		t.Fatal("fixture owner route unavailable", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://127.0.0.1/admin/api/v1/ci-health", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	h.ServeHTTP(response, req)
+	body := response.Body.String()
+	if response.Code != http.StatusOK || !strings.Contains(body, `"state":"observed"`) || strings.Contains(body, `"history":`) || strings.Contains(body, `"resource_usage":`) || strings.Contains(body, `"usage_expires_at":`) {
+		t.Fatalf("ordinary timing did not survive without optional usage and history: %d %s", response.Code, body)
 	}
 }
