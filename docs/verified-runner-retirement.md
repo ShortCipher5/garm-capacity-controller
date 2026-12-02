@@ -13,6 +13,19 @@ capacity only; physical teardown of the original runner must already have
 happened through a separately authorized path before any evidence of it can
 exist.
 
+## Stock external provider
+
+When the external provider is explicitly configured with
+`create_origin: "stock-provider-v1"`, its stock `DeleteInstance` callback
+reports a held retirement. It does not open TLS credentials, call the gateway
+by runner name, or return a successful deletion or the provider's NotFound
+exit status. Stock GARM receives an ordinary provider failure; neither this
+refusal nor a later missing GARM row proves teardown or frees a charge. Keep
+the original allocation charged and preserve its original provider and
+Incus custody. This mode cannot recycle runner slots until a separately
+qualified original-incarnation and teardown source exists. The default and
+explicit `prepared` modes retain their previous behavior.
+
 ## What is wired
 
 Without opt-in, `Facade.Delete` retains its original name-scoped, intent-only

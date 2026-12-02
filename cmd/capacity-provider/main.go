@@ -36,6 +36,10 @@ type configuration struct {
 }
 
 func run(ctx context.Context, getenv func(string) string, input io.Reader, output io.Writer) int {
+	return runWithDiagnostics(ctx, getenv, input, output, io.Discard)
+}
+
+func runWithDiagnostics(ctx context.Context, getenv func(string) string, input io.Reader, output, diagnostic io.Writer) int {
 	command := getenv("GARM_COMMAND")
 	switch command {
 	case "GetVersion":
@@ -86,6 +90,12 @@ func run(ctx context.Context, getenv func(string) string, input io.Reader, outpu
 		return 1
 	}
 	if config.CreateOrigin == "stock-provider-v1" && (command == "AdmitInstance" || command == "CancelAdmission" || command == "RecordPreparation" || command == "ValidatePreparation") {
+		return 1
+	}
+	if config.CreateOrigin == "stock-provider-v1" && command == "DeleteInstance" {
+		// The stock callback has no independently verified original retirement
+		// subject. Never fall back to the generic name-only DELETE route.
+		_, _ = fmt.Fprintln(diagnostic, "stock runner retirement held: original incarnation and teardown proof unavailable")
 		return 1
 	}
 	files := config.TLS
@@ -236,7 +246,7 @@ func run(ctx context.Context, getenv func(string) string, input io.Reader, outpu
 	return 1
 }
 func main() {
-	code := run(context.Background(), os.Getenv, os.Stdin, os.Stdout)
+	code := runWithDiagnostics(context.Background(), os.Getenv, os.Stdin, os.Stdout, os.Stderr)
 	if code != 0 && code != garmprotocol.DeferredExitCode && code != exitCodeNotFound {
 		fmt.Fprintln(os.Stderr, "capacity provider request unavailable")
 	}
