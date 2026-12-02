@@ -1,0 +1,195 @@
+package admission
+
+import (
+	"context"
+	"database/sql"
+	"sync"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
+)
+
+// NativeCounterRegistration joins reported GitHub job identity to the original
+// stored JIT row, not to whoever currently uses its name. It does not obtain a
+// workload descriptor or establish physical identity. A future consumer must
+// revoke it on loss of independent original-owner custody, on replacement, or
+// on restart. It cannot establish a comparable clock, exclusive execution,
+// cgroup continuity, or satisfy jobcounters.Dossier.Current by itself.
+type NativeCounterRegistration struct {
+	state *counterRegistrationState
+}
+type counterRegistrationState struct {
+	mu                                                   sync.Mutex
+	ctx                                                  context.Context
+	source                                               *demandrepair.CIHealthSource
+	permit, resource, repository, stockSource, row, pool string
+	githubRepo, runner                                   int64
+	boundAt                                              time.Time
+	job                                                  cihealth.JobKey
+	start, attachedAt                                    time.Time
+	completed                                            bool
+	store                                                *SQLiteStore
+	revoked                                              bool
+}
+
+// OpenNativeCounterRegistration revalidates the immutable, original protected
+// JIT lineage before accepting an independently identified provider resource.
+// This may be opened before assignment. A name, guessed job, arbitrary
+// GitHub receipt or ephemeral stock inventory cannot create the binding.
+// The matching resource ID is a ledger join key, not a replacement for an
+// independently held original-workload capability.
+func (s *SQLiteStore) OpenNativeCounterRegistration(ctx context.Context, permit, originalResourceID string, source *demandrepair.CIHealthSource) (NativeCounterRegistration, error) {
+	if s == nil || ctx == nil || ctx.Err() != nil || permit == "" || originalResourceID == "" || source == nil {
+		return NativeCounterRegistration{}, ErrNativeJob
+	}
+	var b NativeRunnerBinding
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		var err error
+		b, err = nativeRunnerBinding(tx, permit)
+		if err != nil {
+			return err
+		}
+		// A broken or terminal row must not be read as "never completed".
+		var terminal bool
+		err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM native_job_observations WHERE permit_id=? AND state='completed') OR EXISTS(SELECT 1 FROM audit WHERE request_key=? AND kind='native_job_completed')", permit, permit).Scan(&terminal)
+		if err != nil || terminal {
+			return ErrNativeJob
+		}
+		return nil
+	})
+	if err != nil || b.ResourceID != originalResourceID || b.PermitID != permit || ctx.Err() != nil {
+		return NativeCounterRegistration{}, ErrNativeJob
+	}
+	var repoID int64
+	for _, repo := range source.Repositories() {
+		if repo.GarmID == b.Instance.Repository && "https://"+repo.Host+"/"+repo.Owner+"/"+repo.Name == b.Runner.GitHubURL {
+			if repoID != 0 || repo.GitHubID <= 0 {
+				return NativeCounterRegistration{}, ErrNativeJob
+			}
+			repoID = repo.GitHubID
+		}
+	}
+	if repoID <= 0 {
+		return NativeCounterRegistration{}, ErrNativeJob
+	}
+	return NativeCounterRegistration{&counterRegistrationState{
+		ctx: ctx, store: s, source: source, permit: permit, resource: b.ResourceID,
+		repository: b.Instance.Repository, stockSource: b.StockSourceIdentity, row: b.Instance.ID, pool: b.Instance.Pool,
+		githubRepo: repoID, runner: b.Runner.RunnerID, boundAt: b.BoundAt,
+	}}, nil
+}
+
+// Revoke permanently invalidates all copies and observations, without I/O.
+func (r NativeCounterRegistration) Revoke() {
+	if s := r.state; s != nil {
+		s.mu.Lock()
+		s.revoked = true
+		s.mu.Unlock()
+	}
+}
+
+// ActiveCounterAssignmentFacts is a short-lived positive job-to-original-runner
+// observation. The start in its facts is the GitHub clock, not a local counter
+// or lease start. Attestation of sample coverage is a separate operation.
+type ActiveCounterAssignmentFacts struct {
+	Job                               cihealth.JobKey
+	RunnerAgentID                     int64
+	StartedAt, ObservedAt, AttachedAt time.Time
+}
+
+// NativeCounterAssignment rechecks the sealed source receipt and local owner on each read.
+type NativeCounterAssignment struct {
+	read func() (ActiveCounterAssignmentFacts, bool)
+}
+
+func (a NativeCounterAssignment) Facts() (ActiveCounterAssignmentFacts, bool) {
+	if a.read == nil {
+		return ActiveCounterAssignmentFacts{}, false
+	}
+	return a.read()
+}
+
+// BindActive joins a concrete GitHub attempt/jobs receipt to the original
+// numeric registration. A contradictory job on the same runner revokes this
+// handle and every existing observation, even if the new report comes later.
+func (r NativeCounterRegistration) BindActive(receipt demandrepair.ActiveRunnerAssignment) (NativeCounterAssignment, bool) {
+	s := r.state
+	if s == nil {
+		return NativeCounterAssignment{}, false
+	}
+	read := func() (ActiveCounterAssignmentFacts, bool) {
+		f, ok := receipt.Facts(s.source, s.repository)
+		if !ok {
+			return ActiveCounterAssignmentFacts{}, false
+		}
+		return s.observe(f)
+	}
+	if _, ok := read(); !ok {
+		return NativeCounterAssignment{}, false
+	}
+	return NativeCounterAssignment{read}, true
+}
+
+func (s *counterRegistrationState) observe(f demandrepair.CIRunnerAssignmentFacts) (ActiveCounterAssignmentFacts, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.revoked || s.store.closed.Load() || s.store.poisoned.Load() || s.ctx.Err() != nil || f.RepositoryID != s.githubRepo || f.RunnerID != s.runner {
+		return ActiveCounterAssignmentFacts{}, false
+	}
+	key := cihealth.JobKey{Attempt: cihealth.AttemptKey{Source: f.SourceID, RepositoryID: f.RepositoryID, WorkflowID: f.WorkflowID, RunID: f.RunID, Attempt: f.Attempt}, JobID: f.JobID}
+	// Cross-source timestamp comparisons reject apparent contradictions;
+	// passing them does not prove a causal timing bound between the clocks.
+	if f.StartedAt.Before(s.boundAt) || s.job.JobID != 0 && (s.job != key || !s.start.Equal(f.StartedAt)) {
+		s.revoked = true
+		return ActiveCounterAssignmentFacts{}, false
+	}
+	if s.completed {
+		return ActiveCounterAssignmentFacts{}, false
+	}
+	if s.job.JobID == 0 {
+		s.attachedAt = time.Now().UTC()
+	}
+	s.job, s.start = key, f.StartedAt
+	return ActiveCounterAssignmentFacts{Job: key, RunnerAgentID: f.RunnerID, StartedAt: f.StartedAt, ObservedAt: f.ObservedAt, AttachedAt: s.attachedAt}, true
+}
+
+// JoinCounterCompletion checks the original register and exact #500 completion,
+// without relying on a fresh running GARM row after teardown. The first
+// assignment MUST have been observed while active. This independently
+// corroborates endpoints only; neither endpoint grants a counter interval.
+func (s *SQLiteStore) JoinCounterCompletion(ctx context.Context, r NativeCounterRegistration, receipt demandrepair.ExactJobCompletion) (CompletedRunnerObservation, error) {
+	b := r.state
+	if s == nil || b == nil || b.store != s || ctx == nil || ctx.Err() != nil {
+		return CompletedRunnerObservation{}, ErrNativeJob
+	}
+	o, err := s.ObserveCompletedRunner(ctx, b.permit, b.resource, b.source, receipt)
+	if err != nil {
+		return CompletedRunnerObservation{}, err
+	}
+	f, ok := o.Facts()
+	if !ok {
+		return CompletedRunnerObservation{}, ErrNativeJob
+	}
+	current := func() bool {
+		auth, ok := o.Facts()
+		if !ok || auth != f {
+			return false
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.revoked || b.store.closed.Load() || b.store.poisoned.Load() || b.ctx.Err() != nil || b.job.JobID == 0 {
+			return false
+		}
+		if !f.CompletedAt.After(b.attachedAt) || f.Job != b.job || f.RunnerID != b.runner || !f.StartedAt.Equal(b.start) || f.ResourceID != b.resource || f.StockSourceID != b.stockSource || f.StockInstanceUUID != b.row || f.StockPoolUUID != b.pool {
+			b.revoked = true
+			return false
+		}
+		b.completed = true
+		return true
+	}
+	if !current() {
+		return CompletedRunnerObservation{}, ErrNativeJob
+	}
+	return CompletedRunnerObservation{facts: f, current: current}, nil
+}
