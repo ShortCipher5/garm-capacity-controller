@@ -3,7 +3,11 @@ package main
 import (
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/garmmanagement"
 )
 
 func TestManagedWriterRejectsCrossRoleSPKIReuse(t *testing.T) {
@@ -33,5 +37,24 @@ func TestReadOnlyConfigurationOptIn(t *testing.T) {
 		if (err != nil) != tc.invalid || err == nil && c.ReadOnly != tc.want {
 			t.Fatalf("%s: %v %+v", tc.raw, err, c)
 		}
+	}
+}
+
+func TestManagedWriterLocalCustodyDiagnosticsDoNotDiscloseStatePath(t *testing.T) {
+	for _, tc := range []struct {
+		err      error
+		contains string
+	}{
+		{garmmanagement.ErrWriterCustodyBusy, "another local owner"},
+		{garmmanagement.ErrWriterCheckpointMismatch, "retained checkpoint"},
+		{garmmanagement.ErrWriterCustodyUnavailable, "without repinning or enabling writes"},
+	} {
+		msg := managedWriterRefusal(fmt.Errorf("sensitive source name: %w", tc.err))
+		if !strings.Contains(msg, tc.contains) || strings.Contains(msg, "sensitive") {
+			t.Fatal(msg)
+		}
+	}
+	if configOutsideJournalStorage("/protected/journal/restore/writer.json", "/protected/journal/settings.db") || !configOutsideJournalStorage("/protected/supervisor/writer.json", "/protected/journal/settings.db") {
+		t.Fatal("local config joined journal restore scope or refused separate location")
 	}
 }

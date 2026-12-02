@@ -23,6 +23,7 @@ type Service struct {
 	mu                             sync.Mutex
 	boundary                       managedgarm.Specification
 	journal                        *garmmanagement.Journal
+	custody                        *garmmanagement.WriterCustody
 	trust                          *tls.Config
 	clientLeaf, inspectorLeaf      string
 	providers, pools, repositories []string
@@ -39,6 +40,21 @@ func NewService(ctx context.Context, boundary managedgarm.Specification, journal
 }
 
 func NewServiceWithOptions(ctx context.Context, boundary managedgarm.Specification, journal *garmmanagement.Journal, trust *tls.Config, clientLeaf, inspectorLeaf string, providers, pools, repositories []string, options Options) (*Service, error) {
+	return newService(ctx, boundary, journal, trust, clientLeaf, inspectorLeaf, providers, pools, repositories, options, nil)
+}
+
+// NewReadOnlyServiceWithCustody holds the caller-owned local custody for
+// startup and every protected Resume. It cannot install a mutation route.
+// The caller must keep ownership until after the service is stopped/closed.
+func NewReadOnlyServiceWithCustody(ctx context.Context, boundary managedgarm.Specification, custody *garmmanagement.WriterCustody, trust *tls.Config, clientLeaf, inspectorLeaf string, providers, pools, repositories []string) (*Service, error) {
+	journal := custody.Journal()
+	if journal == nil {
+		return nil, garmmanagement.ErrWriterCustodyUnavailable
+	}
+	return newService(ctx, boundary, journal, trust, clientLeaf, inspectorLeaf, providers, pools, repositories, Options{ReadOnly: true}, custody)
+}
+
+func newService(ctx context.Context, boundary managedgarm.Specification, journal *garmmanagement.Journal, trust *tls.Config, clientLeaf, inspectorLeaf string, providers, pools, repositories []string, options Options, custody *garmmanagement.WriterCustody) (*Service, error) {
 	if ctx == nil || ctx.Err() != nil || journal == nil || trust == nil || trust.ClientAuth != tls.RequireAndVerifyClientCert || trust.ClientCAs == nil || len(trust.Certificates) != 1 || trust.InsecureSkipVerify || trust.VerifyConnection != nil || trust.VerifyPeerCertificate != nil || trust.GetCertificate != nil || trust.GetConfigForClient != nil || trust.KeyLogWriter != nil {
 		return nil, managedgarm.ErrBoundary
 	}
@@ -54,7 +70,7 @@ func NewServiceWithOptions(ctx context.Context, boundary managedgarm.Specificati
 	if trust.MinVersion < tls.VersionTLS13 {
 		trust.MinVersion = tls.VersionTLS13
 	}
-	s := &Service{options: options, boundary: boundary, journal: journal, trust: trust.Clone(), clientLeaf: clientLeaf, inspectorLeaf: inspectorLeaf, providers: append([]string(nil), providers...), pools: append([]string(nil), pools...), repositories: append([]string(nil), repositories...), stopped: true, terminal: make(chan error, 1)}
+	s := &Service{options: options, boundary: boundary, journal: journal, custody: custody, trust: trust.Clone(), clientLeaf: clientLeaf, inspectorLeaf: inspectorLeaf, providers: append([]string(nil), providers...), pools: append([]string(nil), pools...), repositories: append([]string(nil), repositories...), stopped: true, terminal: make(chan error, 1)}
 	if err := s.Resume(ctx); err != nil {
 		return nil, err
 	}
@@ -68,6 +84,14 @@ func (s *Service) Resume(ctx context.Context) error {
 	defer s.mu.Unlock()
 	if s.closed || !s.stopped || s.server != nil || s.session != nil {
 		return managedgarm.ErrBoundary
+	}
+	if s.custody != nil {
+		if !s.options.ReadOnly {
+			return garmmanagement.ErrWriterCustodyUnavailable
+		}
+		if err := s.custody.Check(ctx, s.journal); err != nil {
+			return err
+		}
 	}
 	session, err := openWriterSession(ctx, s.boundary)
 	if err != nil {
@@ -88,9 +112,20 @@ func (s *Service) Resume(ctx context.Context) error {
 			return err
 		}
 	}
+	if s.custody != nil {
+		if err := s.custody.Check(ctx, s.journal); err != nil {
+			return err
+		}
+	}
 	listener, err := session.Listen(ctx)
 	if err != nil {
 		return err
+	}
+	if s.custody != nil {
+		if err := s.custody.Check(ctx, s.journal); err != nil {
+			_ = listener.Close()
+			return err
+		}
 	}
 	s.serve(listener, session, handler)
 	valid = true
