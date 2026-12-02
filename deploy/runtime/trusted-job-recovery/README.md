@@ -134,3 +134,48 @@ producers are genuine, that the cap was independently enforced, or that a
 charge was safe to release. Record ledger conservation, lost-ACK/restart
 fencing, Incus teardown and installed artifact provenance separately. Never
 use this check as a write-enable or production gate by itself.
+
+
+### Offline fixed-pool cap-one canary
+
+This is a different check from the shared-slot turnover check above. It checks
+one repository, one reviewed workflow with one job per run, two distinct runs,
+and an observed contention interval. It does not run the jobs or authorize
+their dispatch. Use it only after separate approval of the exact isolated stock
+GARM v0.2.2 provider and dedicated Incus v7.0.2 project/operator scope. One
+reviewed unique `garm-cap-one-...` job label with `self-hosted` is required.
+The reviewed inputs are not automatically approved by hashing them.
+
+First check the independently reviewed sanitized v2/v4 project-plan capture:
+
+    capacity-incus-project-plan --fixed-cap-one "$approved_capture_sha256" < "$project_capture"
+
+Only the exact cap-one declaration with one planned pool/profile, equal
+project/profile CPU and RAM envelopes and reported zero allocated count/CPU/RAM
+passes. The v4 profile does not assess disk. The project-state body has no
+identity, and the capture is not proof that this is the installed effective
+profile or runtime source. Separately check the actual route/profile/owner and
+physical storage headroom before any separately authorized work.
+
+The closed `isolated-fixed-cap-one-trace/v1` object contains the independently
+reviewed scope and capture digests, exact stock and Incus versions, exact
+workflow ID and test label, review opening/expiry UTC (at most ten minutes),
+active and queued job identities, active-before/queued/active-after exact
+attempt snapshots with GitHub run creation timestamps inside the reviewed
+window and not later than their respective observations, and an in-bracket
+same-scope project sample with exactly one reported allocation correlated to
+the active registration. See the synthetic
+fixture in `test_cap_one.py` for exact fields. The pair of active observations
+brackets both samples within 20 seconds. A stale or noncontemporaneous capture
+fails, as do wrong scope, missing counts, different labels or B already assigned.
+
+Run promptly within the reviewed window, passing digests saved independently:
+
+    python3 check_cap_one.py --bundle "$trace" \
+      --reviewed-bundle-sha256 "$approved_trace_sha256" \
+      --reviewed-capture-sha256 "$approved_capture_sha256"
+
+The command only checks local evidence consistency. It cannot prove simultaneous
+reads or an independent producer, infer capacity from a queued job, assert
+exclusive custody, dispense release credit or prove rollout. Do not retry a
+failed live observation or remove charges to make this result pass.
