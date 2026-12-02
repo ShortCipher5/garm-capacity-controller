@@ -238,6 +238,10 @@ AND dispatch_json IS NULL AND state='pending' AND result_json IS ?`,
 	})
 }
 func (m *Manager) historicalRegistrationOrigin(ctx context.Context, want registrationOriginRecord, hash string, raw []byte) (registrationOriginRecord, error) {
+	return historicalRegistrationOriginRead(ctx, m.journal.db, want, hash, raw)
+}
+
+func historicalRegistrationOriginRead(ctx context.Context, q registrationOriginReader, want registrationOriginRecord, hash string, raw []byte) (registrationOriginRecord, error) {
 	empty := registrationOriginRecord{}
 	var got registrationOriginRecord
 	if json.Unmarshal(raw, &got) != nil || !bytes.Equal(encoded(got), raw) || !originUUID(got.AcknowledgedGARMUUID) {
@@ -251,7 +255,7 @@ func (m *Manager) historicalRegistrationOrigin(ctx context.Context, want registr
 	ack := want
 	ack.MatchingReadbackObserved = false
 	var proven bool
-	err := m.journal.db.QueryRowContext(ctx, `SELECT EXISTS(
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM intents i JOIN binding b ON b.id=1 JOIN journal_identity j ON j.id=1
  JOIN audit first ON first.request_id=i.request_id AND first.kind='intent_committed' AND first.observation_json IS NULL
  JOIN audit ack ON ack.request_id=i.request_id AND ack.kind=? AND ack.observation_json=?

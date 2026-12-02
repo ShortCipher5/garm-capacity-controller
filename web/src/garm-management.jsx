@@ -1,3 +1,4 @@
+import { RepositoryPreactivationPanel } from "./repository-preactivation.jsx";
 import { GarmRecoveryPanel } from "./garm-recovery.jsx";
 import { historicalPendingReference } from "./garm-recovery.js";
 import {PolicyCapStatus} from "./policy-cap-status.jsx";
@@ -14,7 +15,7 @@ import { canResolvePendingPoolWrite, pendingWriteRecoveryGuidance } from "./garm
 import { applyGarmChange, resolveGarmPending } from "./garm-client.js";
 import { canEditGarm, GarmSettingsPresentation, GarmPoolInventory } from "./garm-discovery.jsx";
 
-export function GarmManagement({ read, readEntities, readEntityPools }) {
+export function GarmManagement({ read, readEntities, readEntityPools, readRepositoryPreactivation }) {
   const [snapshot,setSnapshot] = useState(null), [message,setMessage] = useState(""), [busy,setBusy] = useState(false), [review,setReview] = useState(null), [kind,setKind] = useState("pool"), [target,setTarget] = useState("");
   const [formEpoch,setFormEpoch] = useState(0), [draftDirty,setDraftDirty] = useState(false);
   const [conflictLatest,setConflictLatest] = useState(null);
@@ -132,6 +133,8 @@ export function GarmManagement({ read, readEntities, readEntityPools }) {
     {needsRefresh && <p role="alert" className="error">Garm settings changed elsewhere. Your draft is preserved, but applying it is blocked. Discard the draft and refresh before reviewing a new change.</p>}
     {needsRefresh && conflictLatest && <GarmConflictDetails previous={snapshot} latest={conflictLatest} stale={syncError} />}
     {syncError && <p role="alert" className="error">Fresh Garm settings could not be checked. Displayed settings and journal details may be stale; pool and scaleset inventories are unavailable. Editing is blocked until a successful refresh.</p>}
+    {snapshot?.repository_preactivation_review_available === true && !syncError && !snapshot.write_blocked &&
+      typeof readRepositoryPreactivation === "function" && <RepositoryPreactivationPanel read={readRepositoryPreactivation} />}
     <GarmRecoveryPanel snapshot={snapshot} conflict={needsRefresh} unavailable={syncError} uncertain={uncertain.current} />
     {!snapshot && syncError && historicalPending && <aside className="drain-warning" aria-label="Historical unresolved Garm request">
       <p>Historical unresolved request <code>{historicalPending.requestId}</code> (last observed: {historicalPending.state}). The current status could not be checked.</p>

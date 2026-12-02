@@ -313,7 +313,14 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 	if err := validateGarmManagementRouting(config); err != nil {
 		return err
 	}
-	remoteManager, closeRemote, err := newGarmControl(config.Admin, string(bytes.TrimSpace(token)), config.Database)
+	repositoryIdentity, err := buildRepositoryIdentityReview(config, demandConfig)
+	if err != nil {
+		return err
+	}
+	if repositoryIdentity != nil {
+		defer repositoryIdentity.Close()
+	}
+	remoteManager, closeRemote, err := newGarmControl(config.Admin, string(bytes.TrimSpace(token)), config.Database, repositoryIdentity)
 	if err != nil {
 		return err
 	}
@@ -333,14 +340,9 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 	if err != nil {
 		return err
 	}
-	repositoryIdentity, err := buildRepositoryIdentityReview(config, demandConfig)
-	if err != nil {
-		return err
-	}
 	sources := adminStartupSources{ciHealth: ciSnapshot}
 	if repositoryIdentity != nil {
 		sources.repositoryIdentity = repositoryIdentity
-		defer repositoryIdentity.Close()
 	}
 	if remoteDisk != nil {
 		sources.runnerDisk = remoteDisk

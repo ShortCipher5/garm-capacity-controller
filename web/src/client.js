@@ -9,7 +9,7 @@ import { validateAllocatorStatus } from "./allocator-status.js";
 import { validateCapacityStates } from "./capacity-states.js";
 import { validateBrokerView } from "./broker-policy-client.js";
 import { validateOnboardingDiscovery, OnboardingResponseError } from "./onboarding-client.js";
-import { validateGarm } from "./garm-client.js";
+import { validateGarm, validateRepositoryPreactivation } from "./garm-client.js";
 import { validateProfilesList } from "./profiles-client.js";
 import { validateUsageHistory } from "./usage-client.js";
 import { ciHealthEndpoint, ciHealthFresh, readCIHealthBody, ciJobHandleHeader, ciRunHandleHeader, readCIJobDestinationBody, readCIRunDestinationBody, validCIJobHandle, validCIRunHandle, readCIHealthJSON } from "./ci-health-client.js";
@@ -121,6 +121,7 @@ export class ReadSession {
   #onboardingGeneration=0;
   #entityRequest;
   #entityGeneration = 0;
+  #repositoryPreactivationRequest;
   #remoteRequest;
   #remoteGeneration = 0;
   #capacityRequest;
@@ -161,6 +162,8 @@ export class ReadSession {
     this.#onboardingRequest?.abort();
     this.#onboardingRequest=undefined;
     this.#generation++;
+    this.#repositoryPreactivationRequest?.abort();
+    this.#repositoryPreactivationRequest = undefined;
     this.#remoteGeneration++;
     this.#remoteRequest?.abort();
     this.#remoteRequest = undefined;
@@ -485,6 +488,40 @@ export class ReadSession {
       if(generation!==this.#retirementGeneration||controller.signal.aborted)throw new SessionEnded();
       return result;
     } finally {clearTimeout(timeout);signal?.removeEventListener('abort',abort);}
+  }
+  async repositoryPreactivationSnapshot({signal} = {}) {
+    if (!this.#token || signal?.aborted) throw new SessionEnded();
+    this.#repositoryPreactivationRequest?.abort();
+    const controller = new AbortController();
+    this.#repositoryPreactivationRequest = controller;
+    const generation = this.#generation;
+    const abort = () => controller.abort();
+    signal?.addEventListener("abort", abort, {once:true});
+    const timeout = setTimeout(abort, 10000);
+    const check = () => {
+      if (generation !== this.#generation || this.#repositoryPreactivationRequest !== controller) throw new SessionEnded();
+      if (controller.signal.aborted) throw new Error("Repository preactivation review expired.");
+    };
+    try {
+      const response = await this.fetcher("/admin/api/v1/garm/repository-preactivation-review", {
+        method:"GET", headers:{Authorization:`Bearer ${this.#token}`, Accept:"application/json"},
+        credentials:"omit", cache:"no-store", redirect:"error", signal:controller.signal,
+      });
+      check();
+      if (response.status === 401) { this.disconnect(); throw new SessionEnded("Read authorization ended. Reconnect to the admin service."); }
+      if (!response.ok) throw new Error();
+      const result = validateRepositoryPreactivation(await response.json());
+      check();
+      return result;
+    } catch (error) {
+      if (error instanceof SessionEnded) throw error;
+      if (generation !== this.#generation || this.#repositoryPreactivationRequest !== controller) throw new SessionEnded();
+      throw new Error("Repository preactivation review unavailable. No changes were made.");
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", abort);
+      if (this.#repositoryPreactivationRequest === controller) this.#repositoryPreactivationRequest = undefined;
+    }
   }
   async garmSnapshot() {
     if (!this.#token) throw new SessionEnded();

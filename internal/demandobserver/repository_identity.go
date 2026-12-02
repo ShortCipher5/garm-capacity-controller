@@ -74,6 +74,12 @@ func (r *RepositoryIdentityReader) Close() {
 	}
 }
 
+// MatchesGARMRepositoryLocator checks the frozen configuration only. It does
+// not make the locator a GitHub-to-GARM identity proof.
+func (r *RepositoryIdentityReader) MatchesGARMRepositoryLocator(id string) bool {
+	return r != nil && r.source != nil && r.source.LifetimeActive() && id != "" && r.locator == id
+}
+
 // MatchesSourcePin checks only the frozen reader configuration. It requires
 // no network request and does not prove repository ownership in GARM.
 func (r *RepositoryIdentityReader) MatchesSourcePin(source, host, owner, name string, githubID int64) bool {

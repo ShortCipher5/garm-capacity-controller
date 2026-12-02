@@ -56,6 +56,31 @@ returning, including after the GARM transport lock and GitHub token resolver.
 This is a local check before handing off each request, not an atomic lock
 shared with either upstream. An ordinary pathname
 replacement is refused; replace-and-restore cannot be detected by this bracket.
-The helper has no runtime caller or endpoint and changes nothing. A successful
+The opt-in operator route below calls this helper and changes nothing. A successful
 observation does not install a route, establish an exclusive writer or an
 immutable current GARM↔GitHub binding, or authorize activation.
+
+## Opt-in operator review
+
+The existing GARM settings page offers a manual, authenticated
+**Review configured repository and pool** when all three fixed scopes are
+present: the existing `admin.github_repository_review`, the existing
+`admin.garm_management.disabled_pool_stage_review`, and the new
+`admin.garm_management.repository_preactivation_origin_request_id`. The
+latter is the exact request ID of the original confirmed registration in
+the same journal, not a GitHub or GARM repository ID. It is not provided
+by the browser. The two existing configured GARM locators must agree.
+Read-only journal mode is required; managed supervisor, discovery-only,
+and optional write modes are rejected for this review.
+
+The optional `GET /admin/api/v1/garm/repository-preactivation-review`
+uses the existing read token. It exposes only the historical
+acknowledgement status, the disabled observation and its timestamp, and
+`activation_allowed: false`. There is no polling, action, credential
+disclosure, or retry/clear choice. A missing, conflicting, or ambiguous
+receipt fails closed. The check runs on a separate query-only SQLite
+connection without taking the writer transaction, checks original audit
+receipts for both operations, and refuses journals above 4,096 audit
+rows rather than inferring from partial history. The existing GARM
+recovery section still explains
+that an unresolved request cannot be settled by a current read.
