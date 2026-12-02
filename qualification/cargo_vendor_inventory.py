@@ -35,6 +35,10 @@ _MAX_LOCK_BYTES = 4 << 20
 _MAX_CHECKSUM_BYTES = 16 << 20
 _BLOCK = 256 << 10
 _CHECKSUM_NAME = ".cargo-checksum.json"
+_CHECKSUM_COMMENT = (
+    "This file only protects against accidental modifications. "
+    "It is not a security mechanism and does not protect against malicious changes."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,7 +257,12 @@ def _vendor(directory_fd, archive_sha, expected_tree, budget):
     finally:
         os.close(descriptor)
     document = checksum[0]
-    _need(type(document) is dict and set(document) == {"package", "files"}
+    _need(type(document) is dict and (
+              set(document) == {"package", "files"} or (
+                  set(document) == {"$comment", "package", "files"}
+                  and document["$comment"] == _CHECKSUM_COMMENT
+              )
+          )
           and _sha(document["package"]) and hmac.compare_digest(document["package"], archive_sha)
           and type(document["files"]) is dict and document["files"] == {r[0]: r[3] for r in files},
           "Cargo vendor checksum does not match registry and measured files")
