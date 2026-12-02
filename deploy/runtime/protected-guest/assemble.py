@@ -1,5 +1,6 @@
 """Assemble a deterministic, unsigned Incus guest from reviewed staged bytes."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -8,6 +9,7 @@ from pathlib import Path, PurePosixPath
 import re
 import stat
 import tarfile
+import tempfile
 
 INIT = "usr/lib/garm-capacity/protected-init"
 RUNNER_ROOT = "opt/actions-runner"
@@ -17,6 +19,8 @@ SHA = re.compile(r"[0-9a-f]{64}")
 NAME = re.compile(r"[A-Za-z0-9._+-]+")
 ARCH = {"x86_64": (62, 2), "aarch64": (183, 2)}
 MAX_FILE = 1 << 29
+MAX_PAYLOAD = 1 << 29
+COPY_CHUNK = 1 << 20
 
 
 def need(valid, error):
@@ -59,31 +63,52 @@ def file_digest(path):
     return value.hexdigest()
 
 
-def read_staged(root, name, mode, expected):
+@contextmanager
+def staged_parent(root, name):
     parts = member_path(name).parts
-    # Each component is opened beneath held directory descriptors, never
-    # through a symlink. This check is not an upstream signature verifier.
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    # Keep the same verified root for all reads; every descent is relative
+    # to a held directory descriptor and refuses symlinks.
+    fd = os.dup(root)
     try:
         for part in parts[:-1]:
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
-            st = os.fstat(fd)
-            need(not st.st_mode & 0o022, "writable staged ancestor")
-        f = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-        with os.fdopen(f, "rb") as stream:
-            st = os.fstat(stream.fileno())
-            need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= MAX_FILE
-                 and stat.S_IMODE(st.st_mode) == mode and not os.listxattr(stream.fileno()), "unsafe staged file")
-            data = stream.read(MAX_FILE + 1)
-            need(len(data) == st.st_size and digest(data) == expected, "staged hash or size mismatch")
-            return data
+            need(not os.fstat(fd).st_mode & 0o022, "writable staged ancestor")
+        yield fd, parts[-1]
     finally:
         os.close(fd)
 
 
-def verify_links(staged, links, regular, directories):
+@contextmanager
+def open_staged(root, name, mode):
+    with staged_parent(root, name) as (parent, leaf):
+        fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as stream:
+            st = os.fstat(stream.fileno())
+            need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and 0 <= st.st_size <= MAX_FILE
+                 and stat.S_IMODE(st.st_mode) == mode and not os.listxattr(stream.fileno()), "unsafe staged file")
+            yield stream, st
+
+
+class TarInput:
+    """Hash the exact chunks emitted, not a separate read of the source."""
+
+    def __init__(self, stream, entrypoint):
+        self.stream = stream
+        self.hash = hashlib.sha256()
+        self.prefix = bytearray() if entrypoint else None
+
+    def read(self, size):
+        need(0 <= size <= COPY_CHUNK, "unbounded tar input read")
+        data = self.stream.read(size)
+        self.hash.update(data)
+        if self.prefix is not None and len(self.prefix) < 64:
+            self.prefix.extend(data[:64 - len(self.prefix)])
+        return data
+
+
+def verify_links(root, links, regular, directories):
     edges = {}
     for name, target in links.items():
         need(type(target) is str and 0 < len(target) <= 100, "invalid link target")
@@ -108,17 +133,8 @@ def verify_links(staged, links, regular, directories):
         need(path in done or path in regular or path in directories, "link resolves outside approved inventory")
         done.update(seen)
     for name, target in links.items():
-        parts = member_path(name).parts
-        fd = os.open(staged, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            for part in parts[:-1]:
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                os.close(fd)
-                fd = child
-                need(not os.fstat(fd).st_mode & 0o022, "writable staged ancestor")
-            need(os.readlink(parts[-1], dir_fd=fd) == target, "staged link target mismatch")
-        finally:
-            os.close(fd)
+        with staged_parent(root, name) as (parent, leaf):
+            need(os.readlink(leaf, dir_fd=parent) == target, "staged link target mismatch")
 
 
 def elf_bytes(data, arch):
@@ -128,25 +144,37 @@ def elf_bytes(data, arch):
             and int.from_bytes(data[18:20], "little") == machine)
 
 
-def add(tar, name, epoch, mode, payload=None):
+def add(tar, name, epoch, mode, reader=None, size=0):
     obj = tarfile.TarInfo(name)
     obj.uid = obj.gid = 0
     obj.uname = obj.gname = "root"
     obj.mtime, obj.mode = epoch, mode
-    if payload is None:
+    if reader is None:
         obj.type = tarfile.DIRTYPE
         tar.addfile(obj)
     else:
-        obj.size = len(payload)
-        tar.addfile(obj, io.BytesIO(payload))
+        obj.size = size
+        tar.addfile(obj, reader)
 
 
-def archive(path, epoch, files, directories=(), links=()):
-    with tarfile.open(path, "x", format=tarfile.USTAR_FORMAT) as tar:
+def rootfs_archive(path, epoch, root, files, directories, links, arch):
+    total = 0
+    with tarfile.open(path, "x", format=tarfile.USTAR_FORMAT, copybufsize=COPY_CHUNK) as tar:
         for name, mode in sorted(directories):
             add(tar, name, epoch, mode)
-        for name, mode, data in files:
-            add(tar, name, epoch, mode, data)
+        for name, mode, expected in files:
+            with open_staged(root, name, mode) as (stream, before):
+                total += before.st_size
+                need(total <= MAX_PAYLOAD, "staged payload exceeds aggregate limit")
+                body = TarInput(stream, name in (INIT, LISTENER))
+                add(tar, name, epoch, mode, body, before.st_size)
+                need(not stream.read(1) and body.hash.hexdigest() == expected, "staged hash or size mismatch")
+                after = os.fstat(stream.fileno())
+                need((before.st_size, before.st_mode, before.st_nlink, before.st_ctime_ns) ==
+                     (after.st_size, after.st_mode, after.st_nlink, after.st_ctime_ns), "staged file changed while read")
+                if body.prefix is not None:
+                    need(mode == 0o555 and elf_bytes(body.prefix, arch),
+                         "entrypoint is not a pinned executable for target architecture")
         for name, target in sorted(links):
             obj = tarfile.TarInfo(name)
             obj.type, obj.linkname = tarfile.SYMTYPE, target
@@ -171,7 +199,6 @@ def assemble(staged, destination, lock_bytes, expected_lock_sha, expected_commit
     need(all(type(v) is str and SHA.fullmatch(v) and v != "0" * 64 for v in pins.values()), "missing provenance pin")
     rows = lock["files"]
     need(type(rows) is dict and {INIT, LISTENER, LISTENER_DLL} <= rows.keys() and 2 <= len(rows) <= 12000, "incomplete staged inventory")
-    need(staged.is_dir() and not staged.is_symlink() and not staged.stat().st_mode & 0o022, "unsafe staged root")
     links, regular, inventory_dirs = {}, {}, set()
     for name, fact in rows.items():
         rel = member_path(name)
@@ -188,43 +215,48 @@ def assemble(staged, destination, lock_bytes, expected_lock_sha, expected_commit
             checked_shape(fact, ("sha256", "mode"))
             regular[name] = fact
     need(not (set(regular) & inventory_dirs), "file is an inventoried path ancestor")
-    verify_links(staged, links, set(regular), inventory_dirs)
     assets = {k.removeprefix(RUNNER_ROOT + "/"): v["sha256"] for k, v in regular.items() if k.startswith(RUNNER_ROOT + "/")}
     bundle = digest(json.dumps(assets, sort_keys=True, separators=(",", ":")).encode())
     need(bundle == lock["runner_bundle_sha256"], "runner descriptor bundle mismatch")
-    dirs = {}
     files = []
-    total = 0
     for name, fact in sorted(regular.items()):
-        rel = member_path(name)
-        checked_shape(fact, ("sha256", "mode"))
         needed = fact["sha256"]
         need(type(needed) is str and SHA.fullmatch(needed) and fact["mode"] in ("0444", "0555"), "invalid file descriptor")
-        mode = int(fact["mode"], 8)
-        data = read_staged(staged, name, mode, needed)
-        total += len(data)
-        need(total <= MAX_FILE, "staged payload exceeds aggregate limit")
-        if name in (INIT, LISTENER):
-            need(mode == 0o555 and elf_bytes(data, arch), "entrypoint is not a pinned executable for target architecture")
-        for parent in rel.parents:
-            if parent != PurePosixPath("."):
-                dirs[parent.as_posix()] = 0o755
-        files.append((name, mode, data))
+        files.append((name, int(fact["mode"], 8), needed))
+    dirs = {parent.as_posix(): 0o755 for name in regular
+            for parent in member_path(name).parents if parent != PurePosixPath(".")}
     rootfs_dirs = dirs | {"dev": 0o755, "proc": 0o755, "sys": 0o755, "run": 0o755, "tmp": 0o1777}
     metadata = (json.dumps({"architecture": arch, "creation_date": epoch,
                             "properties": {"description": "Unqualified protected runner fixture"}},
                            sort_keys=True, separators=(",", ":")) + "\n").encode()
-    destination.mkdir(mode=0o700, exist_ok=False)
-    archive(destination / "rootfs.tar", epoch, files, rootfs_dirs.items(), links.items())
-    archive(destination / "metadata.tar", epoch, [("metadata.yaml", 0o444, metadata)])
-    receipt = {"source_commit": expected_commit, "reviewed_lock_sha256": expected_lock_sha,
-               "input_digests": pins, "init_sha256": rows[INIT]["sha256"], "runner_release": lock["runner_release"],
-               "runner_uid": lock["runner_uid"], "runner_gid": lock["runner_gid"], "runner_bundle_sha256": bundle,
-               "rootfs_sha256": file_digest(destination / "rootfs.tar"),
-               "metadata_sha256": file_digest(destination / "metadata.tar"),
-               "boot_qualified": False, "vendor_signature_verified_by_builder": False}
-    with (destination / "assembly-receipt.json").open("x") as f:
-        f.write(json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n")
+    if os.path.lexists(destination):
+        raise FileExistsError(destination)
+    # Write to one private directory on the destination filesystem. An
+    # invalid or changed source must not leave a visible partial archive.
+    root = os.open(staged, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        need(not os.fstat(root).st_mode & 0o022, "unsafe staged root")
+        verify_links(root, links, set(regular), inventory_dirs)
+        with tempfile.TemporaryDirectory(prefix=".protected-assemble-", dir=destination.parent) as directory:
+            pending = Path(directory)
+            rootfs_archive(pending / "rootfs.tar", epoch, root, files, rootfs_dirs.items(), links.items(), arch)
+            with tarfile.open(pending / "metadata.tar", "x", format=tarfile.USTAR_FORMAT) as tar:
+                add(tar, "metadata.yaml", epoch, 0o444, io.BytesIO(metadata), len(metadata))
+            receipt = {"source_commit": expected_commit, "reviewed_lock_sha256": expected_lock_sha,
+                       "input_digests": pins, "init_sha256": rows[INIT]["sha256"], "runner_release": lock["runner_release"],
+                       "runner_uid": lock["runner_uid"], "runner_gid": lock["runner_gid"], "runner_bundle_sha256": bundle,
+                       "rootfs_sha256": file_digest(pending / "rootfs.tar"),
+                       "metadata_sha256": file_digest(pending / "metadata.tar"),
+                       "boot_qualified": False, "vendor_signature_verified_by_builder": False}
+            with (pending / "assembly-receipt.json").open("x") as f:
+                f.write(json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n")
+            # Exclusive creation closes the race after the early existence
+            # check; the receipt appears last, only after both tar files.
+            destination.mkdir(mode=0o700, exist_ok=False)
+            for name in ("rootfs.tar", "metadata.tar", "assembly-receipt.json"):
+                (pending / name).rename(destination / name)
+    finally:
+        os.close(root)
 
 
 def main():

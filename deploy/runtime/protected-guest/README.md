@@ -30,6 +30,14 @@ output directory is exclusive. An I/O failure may leave an incomplete attempt
 without its final receipt. Plain USTAR metadata/rootfs members have fixed epoch,
 owner, and order. The receipt explicitly does not qualify boot or signatures.
 
+Regular payloads stream into a private temporary directory on the destination
+filesystem. The assembler hashes the exact bytes copied into the tar and
+publishes the two archives only after validating the source. The final receipt
+is published last. The v1 cap stays at 512 MiB per regular file and 512 MiB
+aggregate regular-file contents (tar headers and padding are not included);
+there is no size override. Larger images need an independently reviewed,
+versioned budget. The temporary directory requires space for the output archives.
+
 Before any installed use, verify actual upstream artifacts, compile and pin
 the real init ELF, complete guest dependencies and owner-approved PID1/profile
 configuration, then exercise the original protected guest on isolated hardware.

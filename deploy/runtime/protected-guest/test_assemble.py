@@ -1,9 +1,14 @@
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import tarfile
+import tracemalloc
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+
+import assemble as builder
 
 from assemble import INIT, LISTENER, LISTENER_DLL, RUNNER_ROOT, assemble, digest
 
@@ -48,6 +53,12 @@ class AssemblyTest(unittest.TestCase):
     def test_determinism_metadata_and_provenance(self):
         a = self.build()
         b = self.build(name="other")
+        historical = {
+            "assembly-receipt.json": "a3f03924011913f4cde0787d2843f8ad2f97adf92a152cbabd4f6a8ba2d281bf",
+            "metadata.tar": "7580be8d2b22aa6a1b6e46e4e0fb0bc985a5e3bd5fa83a329fd761686578d8a1",
+            "rootfs.tar": "e064fe5e642f095d17dc590e477638ac99d7ffda4b2e4f18916caca18ffb61cf",
+        }
+        self.assertEqual({f.name: digest(f.read_bytes()) for f in a.iterdir()}, historical)
         for f in a.iterdir():
             self.assertEqual(f.read_bytes(), (b / f.name).read_bytes(), f.name)
         with tarfile.open(a / "rootfs.tar") as f:
@@ -160,3 +171,59 @@ class AssemblyTest(unittest.TestCase):
         (self.staged / LISTENER_DLL).chmod(0o644)
         with self.assertRaises(ValueError):
             self.build()
+
+
+    def test_streams_large_member_without_retaining_payload(self):
+        name = "etc/streamed-fixture"
+        staged = self.staged / name
+        chunk = b"x" * (1 << 20)
+        with staged.open("xb") as f:
+            for _ in range(16):
+                f.write(chunk)
+        staged.chmod(0o444)
+        with staged.open("rb") as f:
+            expected = hashlib.file_digest(f, "sha256").hexdigest()
+        self.stage["files"][name] = {"mode": "0444", "sha256": expected}
+        tracemalloc.start()
+        try:
+            result = self.build()
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 8 << 20)
+        with tarfile.open(result / "rootfs.tar") as tar, tar.extractfile(name) as emitted:
+            self.assertEqual(tar.getmember(name).size, 16 << 20)
+            self.assertEqual(hashlib.file_digest(emitted, "sha256").hexdigest(), expected)
+
+    def test_aggregate_and_per_member_limits_leave_no_destination(self):
+        # Exercise both independently at small sizes; the production v1
+        # limit is unchanged and cannot be supplied by an input lock.
+        self.assertEqual(builder.MAX_PAYLOAD, 512 << 20)
+        self.assertEqual(builder.MAX_FILE, 512 << 20)
+        with patch.object(builder, "MAX_PAYLOAD", 100):
+            with self.assertRaisesRegex(ValueError, "aggregate limit"):
+                self.build()
+        with patch.object(builder, "MAX_FILE", 63):
+            with self.assertRaisesRegex(ValueError, "unsafe staged file"):
+                self.build()
+        self.assertEqual(list(self.root.iterdir()), [self.staged])
+
+    def test_growth_after_copy_cannot_publish_archive_or_receipt(self):
+        path = self.staged / "etc/local-fixture"
+        exact_read = builder.TarInput.read
+
+        def append_during_copy(body, size):
+            data = exact_read(body, size)
+            # The four-byte file is read completely through the checked
+            # stream first; digest of those bytes alone would still match.
+            if data == b"test":
+                path.chmod(0o644)
+                with path.open("ab") as f:
+                    f.write(b"!")
+                path.chmod(0o444)
+            return data
+
+        with patch.object(builder.TarInput, "read", append_during_copy):
+            with self.assertRaisesRegex(ValueError, "hash or size mismatch"):
+                self.build()
+        self.assertEqual(list(self.root.iterdir()), [self.staged])
