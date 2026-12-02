@@ -45,6 +45,11 @@ DELETE FROM audit WHERE kind IN ('native_runner_bound','native_job_in_progress',
 `
 
 func TestNativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T) {
+	nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t, exerciseStockCreateHandleJournal)
+}
+
+func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, observe func(*testing.T, *SQLiteStore, StockProviderAuthority, DispatchPermit)) {
+	t.Helper()
 	ctx := context.Background()
 	name := "job-runner"
 	files := map[string]string{"bin/Runner.Listener": strings.Repeat("1", 64), "bin/Runner.Listener.dll": strings.Repeat("2", 64)}
@@ -159,9 +164,17 @@ func TestNativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T)
 	if e != nil {
 		t.Fatal(e)
 	}
+	if e = s.prepareOfflineStockCreateHandleJournal(ctx); e != nil {
+		t.Fatal(e)
+	}
 	var permit string
+	var originalPermit DispatchPermit
 	_, e = s.ExecuteStockProviderDispatch(ctx, plan, host, authority, stockDigest(), func(ctx context.Context, d DispatchPermit) (DispatchReceipt, error) {
 		permit = d.ID()
+		originalPermit = d
+		if result, err := s.RecordStockCreateHandle(ctx, authority, d); !errors.Is(err, ErrStockCreateHandle) || result.Handle.String() != "" {
+			t.Fatal("unconfirmed original dispatch produced a handle", err)
+		}
 		env, digest := protectedEnvelope(t, f, d, policy, source.Payload())
 		parent, e := s.ConsumeNativeExecution(ctx, f.owner, permit, digest)
 		if e != nil {
@@ -231,6 +244,7 @@ func TestNativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T)
 	if e != nil {
 		t.Fatal(e)
 	}
+	observe(t, s, authority, originalPermit)
 	o, e := github.ObserveExactJob(ctx, repo, 91)
 	if e != nil {
 		t.Fatal(e)
