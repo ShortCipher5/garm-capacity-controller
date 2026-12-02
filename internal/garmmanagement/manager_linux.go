@@ -554,6 +554,11 @@ func (m *Manager) ReconcilePending(ctx context.Context) ([]Observation, error) {
 	}
 	observations := []Observation{}
 	for _, intent := range pending {
+		if isRegistrationOriginIntent(intent) {
+			// This target is a controller operation key, NOT a GARM UUID.
+			// Do not observe it by ID or manufacture a normal settings event.
+			return nil, ErrBlocked
+		}
 		var data []byte
 		if intent.Kind == "pool" {
 			settings, e := m.remote.Pool(ctx, intent.Target)
