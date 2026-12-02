@@ -1,6 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { writerRecoveryEvidence, writerRecoveryEvidenceGuidance, writerRecoveryReport, writerRecoveryState } from "./garm-recovery.js";
+import { canResolvePendingPoolWrite, pendingWriteRecoveryGuidance, writerRecoveryEvidence, writerRecoveryEvidenceGuidance, writerRecoveryReport, writerRecoveryState } from "./garm-recovery.js";
+
+test("strict conditional hold requires the original result and never offers experimental replay", () => {
+ const ordinary={write_blocked:true,pending:{kind:"pool",state:"unknown"}};
+ assert.match(pendingWriteRecoveryGuidance(ordinary),/Investigate the original writer/);
+ const oldConditional={...ordinary,pending:{...ordinary.pending,resolution_available:true}};
+ assert.equal(canResolvePendingPoolWrite(oldConditional),true);
+ assert.equal(canResolvePendingPoolWrite({...oldConditional,write_blocked:false}),false);
+ assert.match(pendingWriteRecoveryGuidance(oldConditional),/experimental/);
+ const strict={...oldConditional,pending:{...oldConditional.pending,original_receipt_required:true}};
+ assert.equal(canResolvePendingPoolWrite(strict),false);
+ assert.match(pendingWriteRecoveryGuidance(strict),/independently verified result for the original request/);
+ assert.match(pendingWriteRecoveryGuidance(strict),/resending the request cannot settle it/);
+ assert.equal(writerRecoveryReport({snapshot:strict,unavailable:true}).pending.original_receipt_required,true);
+ assert.equal(writerRecoveryReport({snapshot:ordinary}).pending.original_receipt_required,undefined);
+ assert.equal(writerRecoveryState({snapshot:strict}),"unknown-write");
+});
 
 test("writer recovery prioritizes unknown writes over refresh conflicts", () => {
  assert.equal(writerRecoveryState(), null);

@@ -10,6 +10,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { GarmConflictDetails } from "./garm-conflict.jsx";
 import { preserveDraftWithLatestInventory, retainGarmDraftConflict, invalidateGarmInventories } from "./garm-observation.js";
 import { garmSettingsChanged } from "./garm-sync.js";
+import { canResolvePendingPoolWrite, pendingWriteRecoveryGuidance } from "./garm-recovery.js";
 import { applyGarmChange, resolveGarmPending } from "./garm-client.js";
 import { canEditGarm, GarmSettingsPresentation, GarmPoolInventory } from "./garm-discovery.jsx";
 
@@ -100,7 +101,7 @@ export function GarmManagement({ read, readEntities, readEntityPools }) {
     finally {clearTimeout(timeout);active.current=null;if(mounted.current)setBusy(false);}
   }
   async function resolvePendingWrite(event) {
-    event.preventDefault();if(active.current || busy || syncError || needsRefresh || !canEditGarm(snapshot) || snapshot?.pending?.resolution_available !== true)return;
+    event.preventDefault();if(active.current || busy || syncError || needsRefresh || !canEditGarm(snapshot) || !canResolvePendingPoolWrite(snapshot))return;
     const credential=resolutionToken.current?.value || "";if(resolutionToken.current)resolutionToken.current.value="";
     const controller=new AbortController();active.current=controller;setBusy(true);setMessage("");
     const timeout=setTimeout(()=>controller.abort(),15000);
@@ -143,11 +144,11 @@ export function GarmManagement({ read, readEntities, readEntityPools }) {
     {snapshot && !snapshot.discovery_only && !snapshot.settings_available && <p className="error">Remote settings are unavailable. The last available writer status is shown; editing stays disabled.</p>}
     {snapshot?.write_blocked && <p className="error">{snapshot.pending ? "A durable pending or unknown operation blocks Garm writes." : "Garm writes are blocked."} Reading fresh state does not fence a delayed write and cannot safely clear this block.</p>}
     {snapshot?.pending && <div><p>Unresolved request {snapshot.pending.request_id}: {snapshot.pending.kind} / {snapshot.pending.target}</p>
-      {snapshot.pending.resolution_available === true ? <form onSubmit={resolvePendingWrite}>
+      {canResolvePendingPoolWrite(snapshot) ? <form onSubmit={resolvePendingWrite}>
         <p>Attempt exact receipt-based resolution. An uncertain result remains blocked; this is not a fresh settings edit.</p>
         <label>Resolution management token<input ref={resolutionToken} type="password" autoComplete="off" spellCheck={false} disabled={busy||syncError||needsRefresh||!canEditGarm(snapshot)} required /></label>
         <button className="quiet" type="submit" disabled={busy||syncError||needsRefresh||!canEditGarm(snapshot)}>Resolve pending write</button>
-      </form> : <p>Automatic receipt resolution is unavailable for this operation. Stock Garm writes cannot be confirmed from matching settings alone. Preserve the journal and investigate the outstanding writer; do not replay or clear the intent.</p>}
+      </form> : <p>Automatic receipt resolution is unavailable for this operation. {pendingWriteRecoveryGuidance(snapshot)} Do not replay or clear the intent.</p>}
     </div>}
     {uncertain.current && <p className="error">This session has an uncertain write. Further changes are disabled. Inspect journal status and resolve the external operation before reconnecting.</p>}
     {snapshot && !canEditGarm(snapshot) && <p>Garm editing is unavailable. Discovery only.</p>}
