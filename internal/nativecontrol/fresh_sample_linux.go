@@ -49,9 +49,14 @@ type freshSample struct {
 	value    jobcounters.FreshCounters
 }
 
+type freshProtocol struct{ path, version string }
+
+func ordinaryFreshProtocol() freshProtocol { return freshProtocol{freshSamplePath, freshVersion} }
+
 type freshSampleReader struct {
 	scope           jobcounters.FreshScope
 	endpoint, owner string
+	version         string
 	client          *http.Client
 	busy            sync.Mutex
 }
@@ -67,7 +72,11 @@ func newFreshSampleOwner(life context.Context, p *jobcounters.Producer, cfg *tls
 	if err != nil || !validFreshScope(scope) {
 		return nil, ErrControl
 	}
-	s, err := newServer(frozen, freshHandler(life, controller, scope, time.Now, p.ReadFreshProbe))
+	return newFreshProtocolServer(frozen, freshHandler(life, controller, scope, time.Now, p.ReadFreshProbe))
+}
+
+func newFreshProtocolServer(frozen *tls.Config, handler http.Handler) (*http.Server, error) {
+	s, err := newServer(frozen, handler)
 	if err != nil {
 		return nil, ErrControl
 	}
@@ -79,6 +88,10 @@ func newFreshSampleOwner(life context.Context, p *jobcounters.Producer, cfg *tls
 // Private split for actual mTLS transport tests. A real owner construction
 // never takes a callback that supplies fabricated measurements.
 func freshHandler(life context.Context, controller string, scope jobcounters.FreshScope, now func() time.Time, read func(context.Context, jobcounters.FreshScope) (jobcounters.FreshCounters, error)) http.Handler {
+	return freshProtocolHandler(ordinaryFreshProtocol(), life, controller, scope, now, read)
+}
+
+func freshProtocolHandler(protocol freshProtocol, life context.Context, controller string, scope jobcounters.FreshScope, now func() time.Time, read func(context.Context, jobcounters.FreshScope) (jobcounters.FreshCounters, error)) http.Handler {
 	var mu sync.Mutex
 	// One endpoint per already-reviewed producer is a future composition
 	// invariant. The finite nonce ledger never claims cross-process replay.
@@ -86,7 +99,7 @@ func freshHandler(life context.Context, controller string, scope jobcounters.Fre
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		fail := func() { http.Error(w, "sample unavailable", http.StatusConflict) }
-		if r.URL.Path != freshSamplePath || r.URL.RawPath != "" || r.URL.RawQuery != "" || r.URL.ForceQuery {
+		if r.URL.Path != protocol.path || r.URL.RawPath != "" || r.URL.RawQuery != "" || r.URL.ForceQuery {
 			http.NotFound(w, r)
 			return
 		}
@@ -108,7 +121,7 @@ func freshHandler(life context.Context, controller string, scope jobcounters.Fre
 		defer unbind()
 		current := func() bool { return window.active(now(), parent, life, ctx) }
 		var req freshSampleRequest
-		if !current() || !readFreshMessage(r.Body, &req) || req.Version != freshVersion ||
+		if !current() || !readFreshMessage(r.Body, &req) || req.Version != protocol.version ||
 			!hash(req.Nonce) || req.Scope != scope || !current() {
 			fail()
 			return
@@ -138,6 +151,10 @@ func freshHandler(life context.Context, controller string, scope jobcounters.Fre
 }
 
 func newFreshSampleReader(endpoint string, cfg *tls.Config, owner, controller string, scope jobcounters.FreshScope) (*freshSampleReader, error) {
+	return newFreshProtocolReader(ordinaryFreshProtocol(), endpoint, cfg, owner, controller, scope)
+}
+
+func newFreshProtocolReader(protocol freshProtocol, endpoint string, cfg *tls.Config, owner, controller string, scope jobcounters.FreshScope) (*freshSampleReader, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" ||
 		u.ForceQuery || u.Fragment != "" || u.RawPath != "" || (u.Path != "" && u.Path != "/") ||
@@ -163,10 +180,10 @@ func newFreshSampleReader(endpoint string, cfg *tls.Config, owner, controller st
 		DialContext:         (&net.Dialer{Timeout: freshBudget}).DialContext,
 		TLSHandshakeTimeout: freshBudget, ResponseHeaderTimeout: freshBudget, MaxResponseHeaderBytes: 16 << 10,
 	}
-	u.Path = freshSamplePath
+	u.Path = protocol.path
 	client := &http.Client{Transport: transport, Timeout: freshBudget,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return ErrControl }}
-	return &freshSampleReader{scope: scope, endpoint: u.String(), owner: owner, client: client}, nil
+	return &freshSampleReader{scope: scope, endpoint: u.String(), owner: owner, version: protocol.version, client: client}, nil
 }
 
 // Copy the sole presented DER chain (and rebuild its parsed leaf) so changes
@@ -224,7 +241,7 @@ func (c *freshSampleReader) readAt(parent context.Context, now func() time.Time)
 	if _, err := rand.Read(random[:]); err != nil {
 		return none, ErrControl
 	}
-	ask := freshSampleRequest{freshVersion, hex.EncodeToString(random[:]), c.scope}
+	ask := freshSampleRequest{c.version, hex.EncodeToString(random[:]), c.scope}
 	body, err := json.Marshal(ask)
 	if err != nil || len(body) > freshBodyBound {
 		return none, ErrControl
