@@ -42,9 +42,14 @@ DELETE FROM audit WHERE kind IN ('native_domain_enrolled','native_execution_boun
 
 func nativeExecutionFixture(t *testing.T, policyDigests ...string) nativeFixture {
 	t.Helper()
-	ctx := context.Background()
 	config := fixture(time.Now())
 	s := sqliteFixtureStore(t, config, false)
+	return nativeExecutionFixtureOnStore(t, config, s, policyDigests...)
+}
+
+func nativeExecutionFixtureOnStore(t *testing.T, config Config, s *SQLiteStore, policyDigests ...string) nativeFixture {
+	t.Helper()
+	ctx := context.Background()
 	fence, bindings := bindingFixture(t, s)
 	var descriptor nativeidentity.Descriptor
 	var evidenceMu sync.Mutex
