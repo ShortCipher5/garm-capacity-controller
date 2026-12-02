@@ -2,6 +2,7 @@ package garmmanagement
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -21,6 +22,11 @@ func TestDisabledPoolStageReviewReadOnlyExactScope(t *testing.T) {
 	stage, err := m.CreateDisabledPool(ctx, requestID, repoID, stageExpected(t, c), spec, "fixture stage")
 	if err != nil {
 		t.Fatal(err)
+	}
+	beforeReview, err := j.Audit(ctx, 0, 100)
+	if err != nil || len(beforeReview) != 4 || beforeReview[2].Kind != disabledPoolCreateValidatedPostEvent ||
+		beforeReview[3].Kind != "confirmed" {
+		t.Fatal("stock fixture failed to retain original POST and separate confirmation", err)
 	}
 	post, gets, reads := f.posts, f.gets, f.reads
 	wrong := scope
@@ -46,8 +52,8 @@ func TestDisabledPoolStageReviewReadOnlyExactScope(t *testing.T) {
 		t.Fatal("enabled pool became a disabled receipt or a write", err)
 	}
 	events, err := j.Audit(ctx, 0, 100)
-	if err != nil || len(events) != 3 {
-		t.Fatalf("review appended journal rows or changed historical outcome: %v %v", events, err)
+	if err != nil || !reflect.DeepEqual(events, beforeReview) {
+		t.Fatal("review appended journal rows or changed historical outcome", err)
 	}
 	wrong = scope
 	wrong.RequestID = strings.Repeat("0", 36)
