@@ -23,6 +23,7 @@ import (
 )
 
 type adminConfiguration struct {
+	RepositoryCatalog           *repositoryCatalogConfig   `json:"github_repository_discovery,omitempty"`
 	IncusSetup                  *incusSetupConfiguration   `json:"incus_host_setup,omitempty"`
 	EnableIncusSetup            bool                       `json:"-"`
 	NativeAssets                *nativeAssetsConfiguration `json:"native_assets,omitempty"`
@@ -185,6 +186,20 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 		previousCleanup := cleanup
 		cleanup = func() { service.Close(); previousCleanup() }
 	}
+	if config.RepositoryCatalog != nil {
+		catalog, err := repoCatalogFor(config)
+		if err != nil {
+			cleanup()
+			return nil, noop, err
+		}
+		if err = handler.SetRepositoryCatalog(catalog); err != nil {
+			catalog.Close()
+			cleanup()
+			return nil, noop, err
+		}
+		prev := cleanup
+		cleanup = func() { catalog.Close(); prev() }
+	}
 	if config.BrokerProfileRecipesFile != "" {
 		recipes, e := loadBrokerProfileRecipes(config.BrokerProfileRecipesFile)
 		if e != nil {
@@ -208,6 +223,18 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 	} else if config.EnableExperimentalGarmManagement {
 		cleanup()
 		return nil, noop, adminview.ErrConfiguration
+	}
+	// Exactly one seam installs the repository pool promotion fence, and only
+	// for a registered qualified adapter; otherwise the field stays nil and
+	// promotion of a staged pool keeps failing closed with its 409.
+	if fence, e := repositoryPoolFenceFor(config); e != nil {
+		cleanup()
+		return nil, noop, e
+	} else if fence != nil {
+		if err := handler.SetRepositoryPoolFence(fence); err != nil {
+			cleanup()
+			return nil, noop, err
+		}
 	}
 	if config.IncusOnboarding != nil {
 		if config.onboardingRuntime == nil {

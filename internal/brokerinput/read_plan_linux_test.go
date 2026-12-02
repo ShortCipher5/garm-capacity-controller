@@ -39,3 +39,22 @@ func TestReadPlanExpiresWithOldestHostEvidence(t *testing.T) {
 		t.Fatal("stock recency hid old host evidence", out.ExpiresAt)
 	}
 }
+
+func TestReadPlanMarksAdmittedButDisabledPoolAwaitingActivation(t *testing.T) {
+	state, _, opt := ledgerFixture()
+	_, _, observation, _ := fixture()
+	// An enabled observed pool carries no marker and stays silently absent
+	// from JSON as before.
+	out := projectReadPlan(state, observation, capacitybroker.JobPlan{}, opt.Now, time.Minute)
+	if len(out.Pools) != 1 || out.Pools[0].AwaitingActivation {
+		t.Fatal(out)
+	}
+	// Once the broker policy admits the pool while the stock observation
+	// still shows it disabled (staged/promoted, not yet enabled upstream),
+	// the advisory view says so instead of silently skipping it.
+	observation.Pools[0].Enabled = false
+	out = projectReadPlan(state, observation, capacitybroker.JobPlan{}, opt.Now, time.Minute)
+	if len(out.Pools) != 1 || !out.Pools[0].AwaitingActivation || out.Pools[0].Pool != pool {
+		t.Fatal("disabled admitted pool not surfaced as awaiting activation", out)
+	}
+}

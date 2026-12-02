@@ -1,3 +1,4 @@
+import {repositoryCandidates, reviewedRepository} from "./repository-candidates.js";
 import {validateOverhead} from "./overhead.js";
 import {validateDemandObserverStatus} from "./demand-observer-status.js";
 import { mixHost, validateMixView } from "./runner-mix-client.js";
@@ -40,6 +41,8 @@ export function validateOverview(value) {
     !object(value) ||
     value.mode !== "experimental-ledger" ||
     !bool(value.management_enabled) ||
+    (Object.hasOwn(value, "repository_enrollment_available") && !bool(value.repository_enrollment_available)) ||
+    (Object.hasOwn(value, "repository_catalog_available") && !bool(value.repository_catalog_available)) ||
     (Object.hasOwn(value, "ci_health_available") && !bool(value.ci_health_available)) ||
     (Object.hasOwn(value, "ci_health_sizing_available") && !bool(value.ci_health_sizing_available)) ||
     typeof value.policy_revision !== "string" ||
@@ -125,6 +128,8 @@ export class ReadSession {
   #remoteGeneration = 0;
   #capacityRequest;
   #capacityGeneration = 0;
+  #catalogRequest;
+  #catalogGeneration=0;
   #mappingRequest;
   #mappingGeneration=0;
   #brokerRequest;
@@ -167,6 +172,7 @@ export class ReadSession {
     this.#capacityGeneration++;
     this.#capacityRequest?.abort();
     this.#capacityRequest = undefined;
+    this.#catalogGeneration++; this.#catalogRequest?.abort(); this.#catalogRequest=undefined;
     this.#mappingGeneration++; this.#mappingRequest?.abort(); this.#mappingRequest=undefined;
     this.#brokerGeneration++;
     this.#brokerRequest?.abort();
@@ -552,6 +558,22 @@ export class ReadSession {
       if (error instanceof SessionEnded) throw error;
       throw new Error("Runner-size profiles could not be read. Refresh before reviewing fits.");
     } finally { clearTimeout(timeout); }
+  }
+  async repositoryCandidatesSnapshot({signal,reviewID}={}) {
+    if (reviewID!==undefined && (typeof reviewID!=="string" || !/^[1-9][0-9]{0,18}$/.test(reviewID) || BigInt(reviewID)>9223372036854775807n)) throw new Error("Invalid repository ID.");
+    if(!this.#token) throw new SessionEnded();
+    this.#catalogRequest?.abort();const generation=++this.#catalogGeneration, controller=new AbortController();this.#catalogRequest=controller;
+    const abort=()=>controller.abort();signal?.addEventListener("abort",abort,{once:true});if(signal?.aborted)abort();
+    const timer=setTimeout(abort,20000);
+    try {
+      const r=await this.fetcher("/admin/api/v1/repository-candidates"+(reviewID===undefined?"":"/review/"+reviewID),{method:"GET",headers:{Authorization:`Bearer ${this.#token}`,Accept:"application/json"},credentials:"omit",cache:"no-store",redirect:"error",signal:controller.signal});
+      if(generation!==this.#catalogGeneration||controller.signal.aborted)throw new SessionEnded();
+      if(r.status===401){this.disconnect();throw new SessionEnded("Read authorization ended. Reconnect to the admin service.");}
+      if(!r.ok)throw new Error("Repository discovery unavailable.");
+      const value=await r.json();const rows=reviewID===undefined?repositoryCandidates(value):reviewedRepository(value,reviewID);
+      if(generation!==this.#catalogGeneration||controller.signal.aborted)throw new SessionEnded();
+      return rows;
+    } finally { clearTimeout(timer);signal?.removeEventListener("abort",abort); }
   }
   async poolMappingsSnapshot() {
     if (!this.#token) throw new SessionEnded();

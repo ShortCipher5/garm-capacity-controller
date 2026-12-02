@@ -15,10 +15,11 @@ import (
 // This operator-only configuration never comes from a browser or job payload.
 // The explicit acknowledgement is not an implemented external writer fence.
 type garmManagementConfiguration struct {
-	PolicyCapIntervalSeconds int    `json:"policy_cap_interval_seconds,omitempty"`
-	ManagedSupervisor        bool   `json:"managed_supervisor,omitempty"`
-	ProxyServerKeyPin        string `json:"proxy_server_key_pin,omitempty"`
-	ControllerID             string `json:"controller_id,omitempty"`
+	StockRepository          *stockRepositoryConfig `json:"stock_repository_onboarding,omitempty"`
+	PolicyCapIntervalSeconds int                    `json:"policy_cap_interval_seconds,omitempty"`
+	ManagedSupervisor        bool                   `json:"managed_supervisor,omitempty"`
+	ProxyServerKeyPin        string                 `json:"proxy_server_key_pin,omitempty"`
+	ControllerID             string                 `json:"controller_id,omitempty"`
 	// DiscoveryOnly permits provider-scoped reads with no enrolled targets or journal.
 	DiscoveryOnly  bool                 `json:"discovery_only"`
 	Endpoint       string               `json:"endpoint"`
@@ -40,6 +41,12 @@ type garmManagementConfiguration struct {
 	// instead of the legacy GET/fingerprint/PUT path. All other fields and
 	// scopes keep the legacy path. Off by default; construction fails closed.
 	ExperimentalConditionalSettings bool `json:"experimental_conditional_settings"`
+	// RepositoryPoolFence optionally names the independently qualified adapter
+	// allowed to install the repository pool promotion fence. No adapter is
+	// registered on this release: any present configuration is refused at
+	// startup, and with the field absent promotion stays disabled with its
+	// honest 409.
+	RepositoryPoolFence *repositoryPoolFenceConfiguration `json:"repository_pool_fence,omitempty"`
 }
 
 func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (adminview.GarmManager, func(), error) {
@@ -54,6 +61,9 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (
 		return nil, noop, nil
 	}
 	remote := config.GarmManagement
+	if stockRepositoryConfiguration(config) != nil {
+		return nil, noop, adminview.ErrConfiguration
+	}
 	if remote.PolicyCapIntervalSeconds != 0 && !remote.ManagedSupervisor {
 		return nil, noop, adminview.ErrConfiguration
 	}
@@ -98,6 +108,14 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (
 		return nil, noop, adminview.ErrConfiguration
 	}
 	token = bytes.TrimSpace(token)
+	active := [][]byte{token, []byte(inventoryToken)}
+	if remote.StockRepository != nil {
+		for _, role := range active {
+			if githubInstallationCredentialShape(bytes.TrimSpace(role)) || stockWebhookSecretShape(bytes.TrimSpace(role)) {
+				return nil, noop, adminview.ErrConfiguration
+			}
+		}
+	}
 	if inventoryToken == "" || string(token) == strings.TrimSpace(inventoryToken) {
 		return nil, noop, adminview.ErrConfiguration
 	}
@@ -109,6 +127,7 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (
 		if err != nil || bytes.Equal(token, bytes.TrimSpace(browserToken)) {
 			return nil, noop, adminview.ErrConfiguration
 		}
+		active = append(active, browserToken)
 	}
 	trust, err := securefiles.LoadTLS(remote.TLS)
 	if err != nil {
@@ -126,7 +145,7 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (
 		}
 		return adapter, client.Close, nil
 	}
-	client, err := garmapi.NewManagement(garmapi.ManagementConfig{Endpoint: remote.Endpoint, Token: string(token), Trust: trust, Providers: remote.Providers, PoolIDs: remote.PoolIDs, RepositoryIDs: remote.RepositoryIDs, AllowWrites: config.EnableExperimentalGarmManagement})
+	client, err := garmapi.NewManagement(garmapi.ManagementConfig{Endpoint: remote.Endpoint, Token: string(token), Trust: trust, Providers: remote.Providers, PoolIDs: remote.PoolIDs, RepositoryIDs: remote.RepositoryIDs, AllowWrites: config.EnableExperimentalGarmManagement, AllowStockRepositoryEnrollment: remote.StockRepository != nil, AllowStockDisabledPoolCreation: remote.StockRepository != nil && remote.StockRepository.Pool != nil})
 	if err != nil {
 		return nil, noop, adminview.ErrConfiguration
 	}
@@ -144,8 +163,24 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (
 			return nil, noop, adminview.ErrConfiguration
 		}
 	}
-	manager, err := garmmanagement.NewConditional(client, journal, conditional)
+	var control garmmanagement.Remote = client
+	closeCatalog := noop
+	if remote.StockRepository != nil {
+		w, closeReader, e := stockRepositoryWriter(config, client, active)
+		if e != nil {
+			if conditional != nil {
+				conditional.Close()
+			}
+			journal.Close()
+			client.Close()
+			return nil, noop, e
+		}
+		control = w
+		closeCatalog = closeReader
+	}
+	manager, err := garmmanagement.NewConditional(control, journal, conditional)
 	if err != nil {
+		closeCatalog()
 		if conditional != nil {
 			conditional.Close()
 		}
@@ -155,6 +190,7 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (
 	}
 	adapter, err := adminview.NewJournalledGarm(manager, config.EnableExperimentalGarmManagement, remote.PoolIDs, remote.RepositoryIDs)
 	if err != nil {
+		closeCatalog()
 		if conditional != nil {
 			conditional.Close()
 		}
@@ -163,6 +199,7 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (
 		return nil, noop, err
 	}
 	return adapter, func() {
+		closeCatalog()
 		if conditional != nil {
 			conditional.Close()
 		}
@@ -182,7 +219,8 @@ func validateGarmDiscoveryConfiguration(config *adminConfiguration) error {
 	if !m.DiscoveryOnly || m.ManagedSupervisor || config.EnableExperimentalGarmManagement ||
 		m.PolicyCapIntervalSeconds != 0 || m.ProxyServerKeyPin != "" || m.ControllerID != "" ||
 		len(m.PoolIDs) != 0 || len(m.RepositoryIDs) != 0 || m.Journal != "" || m.JournalLineage != "" ||
-		m.QualifiedAdmissionRouting || m.ExclusiveSettingsWriter || m.ExperimentalConditionalSettings {
+		m.QualifiedAdmissionRouting || m.ExclusiveSettingsWriter || m.ExperimentalConditionalSettings ||
+		m.RepositoryPoolFence != nil {
 		return adminview.ErrConfiguration
 	}
 	// Require only the settings runtime already needs to construct its

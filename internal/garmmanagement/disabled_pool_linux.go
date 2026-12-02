@@ -43,7 +43,7 @@ type disabledPoolIntent struct {
 
 // capturePoolReceipt preserves a UUID before a subsequent GET or client timeout.
 // It is not completion: the global pending slot remains occupied and audited.
-func (j *Journal) capturePoolReceipt(ctx context.Context, id string, result StagedPool) error {
+func (j *Journal) capturePoolReceipt(ctx context.Context, id string, result StagedPool, validatedStockACK bool) error {
 	if !validUUID(result.PoolID) || !validUUID(result.RepositoryID) || result.RequestID != id || (result.Protocol != DisabledPoolProtocol && result.Protocol != garmapi.StockDisabledPoolProtocol) || result.JournalLineage != j.Lineage() || !validJournalLineage(result.ManagementIdentity) || result.DisabledReadback || result.PoolFingerprint != "" || !result.RouteRequired || result.RouteInstalled || result.ActivationAllowed {
 		return ErrJournal
 	}
@@ -56,7 +56,14 @@ func (j *Journal) capturePoolReceipt(ctx context.Context, id string, result Stag
 		if err != nil || n != 1 {
 			return ErrJournal
 		}
-		return audit(tx, id, "disabled_pool_uuid_received", encoded(result))
+		record := encoded(result)
+		if err = audit(tx, id, "disabled_pool_uuid_received", record); err != nil {
+			return err
+		}
+		if validatedStockACK {
+			return audit(tx, id, stockOnboardingValidatedACK, record)
+		}
+		return nil
 	})
 }
 
@@ -66,6 +73,12 @@ func (j *Journal) capturePoolReceipt(ctx context.Context, id string, result Stag
 // Repository-kind intents target the repository subresource, explicitly recording
 // operation=create_disabled_pool; this shares the existing global stop barrier.
 func (m *Manager) CreateDisabledPool(ctx context.Context, requestID, repositoryID, expected string, spec garmapi.DisabledPoolSpec, reason string) (StagedPool, error) {
+	return m.createDisabledPool(ctx, requestID, repositoryID, expected, spec, reason, false)
+}
+
+// Evidence for the #431 onboarding path only. The generic #412 constructor
+// neither writes this audit marker nor has access to the recovery path.
+func (m *Manager) createDisabledPool(ctx context.Context, requestID, repositoryID, expected string, spec garmapi.DisabledPoolSpec, reason string, stockOnboarding bool) (StagedPool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := m.enter(ctx); err != nil {
@@ -81,6 +94,9 @@ func (m *Manager) CreateDisabledPool(ctx context.Context, requestID, repositoryI
 		return StagedPool{}, err
 	}
 	protocol := garmapi.DisabledPoolProtocol(owned)
+	if stockOnboarding && (protocol != garmapi.StockDisabledPoolProtocol || reason != stockPoolStageReason) {
+		return StagedPool{}, garmapi.ErrManagementUnsafe
+	}
 	desired := disabledPoolIntent{"create_disabled_pool", protocol, owned}
 	hash, err := requestHash(requestID, repositoryID, expected, "repository", reason, desired)
 	if err != nil {
@@ -121,7 +137,12 @@ func (m *Manager) CreateDisabledPool(ctx context.Context, requestID, repositoryI
 	if receipt.PoolID() != "" {
 		result.PoolID = receipt.PoolID()
 		persist, finish := context.WithTimeout(context.Background(), 5*time.Second)
-		captureErr := m.journal.capturePoolReceipt(persist, requestID, result)
+		// A malformed body may expose a plausible UUID. It is useful for
+		// investigation, but never a verified acknowledgement. Our concrete
+		// stock client returns nil only after validating the full POST body.
+		validated := stockOnboarding && remoteErr == nil && stockExactUUID(result.PoolID) &&
+			receipt.RepositoryID() == repositoryID && receipt.SpecFingerprint() == result.SpecFingerprint
+		captureErr := m.journal.capturePoolReceipt(persist, requestID, result, validated)
 		finish()
 		if captureErr != nil {
 			return StagedPool{}, ErrOutcomeUnknown

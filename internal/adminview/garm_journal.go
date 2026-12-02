@@ -19,7 +19,7 @@ type journalledGarm struct {
 // NewJournalledGarm exposes only the durable journal wrapper, never the raw
 // remote client. Its explicit target allowlists also constrain recorded replays.
 func NewJournalledGarm(manager *garmmanagement.Manager, writes bool, poolIDs, repositoryIDs []string) (GarmManager, error) {
-	if manager == nil || len(poolIDs)+len(repositoryIDs) == 0 || len(poolIDs)+len(repositoryIDs) > 1000 {
+	if manager == nil || (len(poolIDs)+len(repositoryIDs) == 0 && !(writes && manager.StockRepositoryEnrollmentEnabled())) || len(poolIDs)+len(repositoryIDs) > 1000 {
 		return nil, ErrConfiguration
 	}
 	adapter := &journalledGarm{manager: manager, writes: writes, pools: map[string]bool{}, repositories: map[string]bool{}}

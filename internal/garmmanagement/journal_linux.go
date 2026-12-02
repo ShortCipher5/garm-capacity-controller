@@ -298,6 +298,12 @@ type AuditEvent struct {
 }
 
 func (j *Journal) begin(ctx context.Context, intent Intent, hash, expected string) (json.RawMessage, error) {
+	return j.beginWithRejectedRetry(ctx, intent, hash, expected, nil)
+}
+
+// retryRejected is deliberately called only for a reviewed stock repo
+// enrollment. It must recognize its exact no-dispatch result.
+func (j *Journal) beginWithRejectedRetry(ctx context.Context, intent Intent, hash, expected string, retryRejected func([]byte) bool) (json.RawMessage, error) {
 	var existing json.RawMessage
 	err := j.transaction(ctx, func(tx *sql.Tx) error {
 		var oldHash, state string
@@ -315,7 +321,25 @@ func (j *Journal) begin(ctx context.Context, intent Intent, hash, expected strin
 				return nil
 			}
 			if state == "rejected" {
-				return ErrRequestConflict
+				if retryRejected == nil || !retryRejected(result) {
+					return ErrRequestConflict
+				}
+				var pending int
+				if tx.QueryRow("SELECT count(*) FROM intents WHERE state IN ('pending','unknown')").Scan(&pending) != nil {
+					return ErrJournal
+				}
+				if pending != 0 {
+					return ErrBlocked
+				}
+				x, e := tx.Exec("UPDATE intents SET state='pending', result_json=NULL,updated_at=? WHERE request_id=? AND request_hash=? AND state='rejected'", timestamp(), intent.RequestID, hash)
+				if e != nil {
+					return ErrJournal
+				}
+				n, e := x.RowsAffected()
+				if e != nil || n != 1 {
+					return ErrJournal
+				}
+				return audit(tx, intent.RequestID, "intent_reopened_before_dispatch", nil)
 			}
 			return ErrBlocked
 		}
@@ -455,6 +479,14 @@ func (j *Journal) observe(ctx context.Context, id, kind string, observation []by
 }
 
 func (j *Journal) replay(ctx context.Context, id, hash string) (json.RawMessage, bool, error) {
+	return j.replayWithRejectedRetry(ctx, id, hash, nil)
+}
+
+// With a matching hash and an exact, positively recognized no-dispatch
+// receipt, the stock registration may be reviewed again as a new explicit
+// attempt. This is a read-only decision. Reopening is still checked atomically
+// in beginWithRejectedRetry against the current global write hold.
+func (j *Journal) replayWithRejectedRetry(ctx context.Context, id, hash string, retryRejected func([]byte) bool) (json.RawMessage, bool, error) {
 	var oldHash, state string
 	var result []byte
 	err := j.db.QueryRowContext(ctx, "SELECT request_hash,state,result_json FROM intents WHERE request_id=?", id).Scan(&oldHash, &state, &result)
@@ -474,6 +506,9 @@ func (j *Journal) replay(ctx context.Context, id, hash string) (json.RawMessage,
 		return result, true, nil
 	}
 	if state == "rejected" {
+		if retryRejected != nil && retryRejected(result) {
+			return nil, false, nil
+		}
 		return nil, true, ErrRequestConflict
 	}
 	return nil, true, ErrBlocked

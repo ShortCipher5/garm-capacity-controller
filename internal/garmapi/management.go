@@ -48,6 +48,8 @@ type ManagementConfig struct {
 	AllowDisabledPoolCreation bool
 	// Separate stock template staging opt-in, with no installed runtime wiring.
 	AllowStockDisabledPoolCreation bool
+	// Stock repository creation is separate from generic settings writes.
+	AllowStockRepositoryEnrollment bool
 	// Independent off-by-default experimental opt-in for the native conditional
 	// settings client; not wired to HTTP/UI. See conditional.go. The zero value
 	// leaves all existing management behavior unchanged.
@@ -64,6 +66,7 @@ type ManagementClient struct {
 	writes                    bool
 	disabledPoolCreation      bool
 	stockDisabledPoolCreation bool
+	stockRepositoryEnrollment bool
 	mu                        managementMutex
 	discoveryGate             chan struct{}
 }
@@ -113,14 +116,14 @@ func managementID(id string) bool {
 }
 
 func NewManagement(config ManagementConfig) (*ManagementClient, error) {
-	if len(config.PoolIDs)+len(config.RepositoryIDs) == 0 || len(config.PoolIDs)+len(config.RepositoryIDs) > 1000 {
+	if (len(config.PoolIDs)+len(config.RepositoryIDs) == 0 && !(config.AllowWrites && config.AllowStockRepositoryEnrollment)) || len(config.PoolIDs)+len(config.RepositoryIDs) > 1000 {
 		return nil, ErrManagement
 	}
 	c, err := New(config.Endpoint, config.Token, config.Trust, config.Providers, nil)
 	if err != nil {
 		return nil, ErrManagement
 	}
-	m := &ManagementClient{client: c, base: strings.TrimSuffix(c.endpoint, "/instances"), pools: map[string]bool{}, repositories: map[string]bool{}, writes: config.AllowWrites, disabledPoolCreation: config.AllowDisabledPoolCreation, stockDisabledPoolCreation: config.AllowStockDisabledPoolCreation, discoveryGate: make(chan struct{}, 1)}
+	m := &ManagementClient{client: c, base: strings.TrimSuffix(c.endpoint, "/instances"), pools: map[string]bool{}, repositories: map[string]bool{}, writes: config.AllowWrites, disabledPoolCreation: config.AllowDisabledPoolCreation, stockDisabledPoolCreation: config.AllowStockDisabledPoolCreation, stockRepositoryEnrollment: config.AllowStockRepositoryEnrollment, discoveryGate: make(chan struct{}, 1)}
 	for _, pair := range []struct {
 		ids   []string
 		scope map[string]bool
