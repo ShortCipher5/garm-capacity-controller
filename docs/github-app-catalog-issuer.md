@@ -1,9 +1,10 @@
 # Dedicated GitHub App catalog credential issuer
 
 This package is source-only and has no gateway startup, switch, job-observer
-credential, browser route, or mutation caller. It is not a production catalog.
-The only upstream POST exchanges a short-lived App JWT for an installation
-credential. No code registers repositories, edits pools, or changes scheduling.
+credential, browser route, or mutation caller. It includes a scoped catalog
+API for a future reviewed caller, not an activated production catalog. The only
+upstream POST exchanges a short-lived App JWT for an installation credential.
+No code registers repositories, edits pools, or changes scheduling.
 
 ## Activation prerequisites (not implemented)
 
@@ -37,16 +38,31 @@ URLs are ignored. No token, raw response body or operational errors are
 returned for display. A one-exchange gate and bounded no-follow transport
 cover each attempt; the code does not retry a failed token exchange.
 
-A future catalog transport in the same package must hold the opaque exact
-snapshot and use the existing private authorization method only for bounded
-catalog GETs. The raw credential lives only in a closure, not in a
-recursively printable field. Reuse the pinned client and recheck expiry
-before exposing sanitized results, and reopen review on a fresh issue/expiry rather than silently
-rotate credentials mid-pagination. Separately verify each live candidate's
-numeric repository and owner IDs. The proof comes from GitHub's current
-installation response followed by issuance; it is not an atomic GitHub
-repo-membership snapshot, indefinite access proof, or GARM registration.
+List and Review each mint exactly one fresh, opaque snapshot inside the same
+bounded operation. The operation owns its requests and pinned no-redirect
+transport. The bearer lives only in a private closure and no raw request or
+response leaves the library. The operation refuses to disclose results if
+the snapshot expires, the clock is earlier than issuance, or the context is
+canceled. The captured local deadline cannot be extended by a wall-clock change.
+
+List returns only the sanitized IDs and names for the pinned owner. It caps
+the snapshot at 10 pages of 100 results, 1 MiB per response and 30 seconds
+overall. The count and expected page length must agree from page to page;
+a nonterminal page needs a consistent GitHub Link header. A terminal page may
+omit Link but must not advertise a next result. Every supplied relation must
+agree with the expected fixed route and page; Link URLs are never followed.
+Duplicates or foreign-owner rows invalidate the entire observation, and no
+partial rows are delivered. Review accepts only a
+numeric repository ID and performs its own complete listing; a detail GET
+can only follow a member of that exact observed installation. It then checks
+the numeric repository and owner IDs and exact names again, and exposes only
+the result fields and archive/disabled observations.
+
+Neither List nor Review gives GARM any right to register or activate the
+repo. GitHub's listing and detail are not an atomic authorization transaction
+and do not prove access remains unchanged. A missing/unavailable row is not
+evidence of deletion or a reason to reuse old authentication.
 
 References: [GitHub App JWT](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app),
 [installation identity](https://docs.github.com/en/rest/apps/apps#get-an-installation-for-the-authenticated-app),
-[installation credential issuance](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app).
+[installation credential issuance](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app), and [GitHub's pagination contract](https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api#using-link-headers).
