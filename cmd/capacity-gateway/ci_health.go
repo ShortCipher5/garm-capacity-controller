@@ -55,8 +55,8 @@ type ciHealthRuntime struct {
 	historyTrends   bool
 	// Optional reviewed retained job-usage sidecar; it is constructed only
 	// behind the separate usage opt-in and never collects or initializes.
-	usageMu sync.Mutex
-	usage   *cihealth.UsageAttachmentStore
+	// It shares historyMu so detachment takes ownership of both handles once.
+	usage *cihealth.UsageAttachmentStore
 }
 
 func buildCIHealth(c configuration, dc *demandobserver.Config) (*ciHealthRuntime, error) {
@@ -90,32 +90,21 @@ func buildCIHealth(c configuration, dc *demandobserver.Config) (*ciHealthRuntime
 func (c *ciHealthRuntime) close() {
 	c.snapshot.Stop()
 	c.source.Close()
-	c.closeUsage()
 	c.disableHistory()
 }
 
 // attachUsage is a construction-time injection, never a settings action. It
 // runs before the timing worker starts and the runtime owns closing.
 func (c *ciHealthRuntime) attachUsage(store *cihealth.UsageAttachmentStore) {
-	c.usageMu.Lock()
+	c.historyMu.Lock()
 	c.usage = store
-	c.usageMu.Unlock()
+	c.historyMu.Unlock()
 }
 
 func (c *ciHealthRuntime) activeUsage() *cihealth.UsageAttachmentStore {
-	c.usageMu.Lock()
-	defer c.usageMu.Unlock()
+	c.historyMu.Lock()
+	defer c.historyMu.Unlock()
 	return c.usage
-}
-
-func (c *ciHealthRuntime) closeUsage() {
-	c.usageMu.Lock()
-	store := c.usage
-	c.usage = nil
-	c.usageMu.Unlock()
-	if store != nil {
-		_ = store.Close()
-	}
 }
 
 // attachOwnedHistory is a construction-time injection, never a settings
@@ -167,8 +156,12 @@ func (c *ciHealthRuntime) activeHistory() *cihealthsource.BackgroundCycleHistory
 func (c *ciHealthRuntime) disableHistory() {
 	c.historyMu.Lock()
 	c.historyDisabled = true
-	history := c.history
+	history, usage := c.history, c.usage
+	c.history, c.usage = nil, nil
 	c.historyMu.Unlock()
+	if usage != nil {
+		_ = usage.Close()
+	}
 	if history != nil {
 		_ = history.Close()
 	}
@@ -234,19 +227,25 @@ func (c *ciHealthRuntime) runCycleContinuing(ctx context.Context, next **cihealt
 
 // publishCycle writes one live timing publication and, for an observed cycle
 // with the separately opted-in retained history, appends exactly reviewed
-// durable facts. With the usage opt-in off the order and failure behavior are
-// unchanged: timing publishes first, storage never blocks the now-view, and a
-// storage failure only detaches optional history.
+// durable facts. With the usage opt-in off, timing still publishes first. On
+// persistence failure, publish plain timing and detach history and usage.
 func (c *ciHealthRuntime) publishCycle(ctx context.Context, cycle cihealthsource.Cycle) error {
+	return c.publishCycleWithPersistence(ctx, cycle, (*cihealthsource.BackgroundCycleHistory).PersistCycle)
+}
+
+func (c *ciHealthRuntime) publishCycleWithPersistence(ctx context.Context, cycle cihealthsource.Cycle, persist func(*cihealthsource.BackgroundCycleHistory, context.Context, cihealthsource.Cycle) (cihealthsource.HistoryCycleReceipt, error)) error {
 	history := c.activeHistory()
 	store := c.activeUsage()
 	withUsage := store != nil && history != nil && cycle.State() == cihealthsource.CycleObserved
 	if withUsage {
 		// The usage display leases projections against the durable facts, so
 		// the exact committed cycle must persist before it can be published.
-		if _, err := history.PersistCycle(ctx, cycle); err != nil {
-			c.disableHistory()
+		if _, err := persist(history, ctx, cycle); err != nil {
+			// An error may leave a durable prefix. Never reuse this handle to
+			// retry the observation, and do not delay plain timing for cleanup.
+			history = nil
 			withUsage = false
+			defer c.disableHistory()
 		}
 	}
 	var err error
@@ -259,8 +258,9 @@ func (c *ciHealthRuntime) publishCycle(ctx context.Context, cycle cihealthsource
 		return err
 	}
 	if !withUsage && history != nil && cycle.State() == cihealthsource.CycleObserved {
-		if _, err := history.PersistCycle(ctx, cycle); err != nil {
+		if _, err := persist(history, ctx, cycle); err != nil {
 			c.disableHistory()
+			return nil
 		}
 	}
 	if history != nil && cycle.State() == cihealthsource.CycleObserved && c.hasHistoryTrends() {
