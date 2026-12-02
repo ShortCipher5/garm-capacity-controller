@@ -102,7 +102,7 @@ func openSQLite(path string, initial Config, initializeID, runtimeID string) (*S
 			return nil, err
 		}
 	}
-	if err := sqlitePreflight(location); err != nil {
+	if err := sqlitePreflightOpen(location, runtimeID != ""); err != nil {
 		return nil, err
 	}
 	query := url.Values{
@@ -136,6 +136,13 @@ func openSQLite(path string, initial Config, initializeID, runtimeID string) (*S
 		}
 		if sqliteSupportedVersion(version) && application != 0x47434331 {
 			return errors.New("database belongs to a different application")
+		}
+		if runtimeID != "" {
+			// Enforce again under the SQLite writer reservation. The
+			// observational preflight alone is not a migration fence.
+			if err := sqliteRuntimeSchemaOpen(version, sqliteCurrentVersion); err != nil {
+				return err
+			}
 		}
 		if version == 0 {
 			if err := sqliteEmptyDatabase(tx, application); err != nil {
@@ -556,7 +563,15 @@ func openSQLite(path string, initial Config, initializeID, runtimeID string) (*S
 }
 
 // sqlitePreflight does not configure persistent pragmas or create schema.
+// It is used for observing an export source; only the new private copy may
+// migrate during backup or restore.
 func sqlitePreflight(location url.URL) error {
+	return sqlitePreflightOpen(location, false)
+}
+
+func sqlitePreflightOpen(location url.URL, existingRuntime bool) error {
+	// Read the SQLite view (including committed WAL), not only the main-file
+	// header used by the separate immutable lineage check.
 	location.RawQuery = "mode=ro&_busy_timeout=5000"
 	db, err := sql.Open("sqlite3", location.String())
 	if err != nil {
@@ -582,6 +597,9 @@ func sqlitePreflight(location url.URL) error {
 	}
 	if !sqliteSupportedVersion(version) || application != 0x47434331 {
 		return errors.New("unsupported or foreign SQLite database")
+	}
+	if existingRuntime {
+		return sqliteRuntimeSchemaOpen(version, sqliteCurrentVersion)
 	}
 	return nil
 }
