@@ -118,28 +118,38 @@ func (s *CIHealthSource) findExactAttemptJob(ctx context.Context, attempt CIAtte
 // The registration receipt, if any, is minted at the page that actually
 // contained the job, not when later pages finish. A scan cannot renew it.
 func (s *CIHealthSource) findExactAttemptJobMember(ctx context.Context, attempt CIAttempt, jobID int64, needActiveReceipt bool) (ciJobWire, CIRunnerAssignmentReceipt, bool, error) {
+	return s.findMatchingAttemptJobMember(ctx, attempt, needActiveReceipt, func(w ciJobWire) (bool, bool) { return w.ID == jobID, true }, nil)
+}
+
+// Match data fields from the existing bounded attempt-jobs collection.
+// Never select a page or return early on the first match: competing
+// matches and invalid identities later in the same attempt must refuse.
+func (s *CIHealthSource) findMatchingAttemptJobMember(ctx context.Context, attempt CIAttempt, needActiveReceipt bool, match func(ciJobWire) (bool, bool), beforeSource func() bool) (ciJobWire, CIRunnerAssignmentReceipt, bool, error) {
 	var found ciJobWire
 	var receipt CIRunnerAssignmentReceipt
 	total := -1
 	seen := make(map[int64]bool)
 	for page := 1; page > 0 && page <= CIMaxPages; {
-		duplicate := false
-		batch, err := s.listCIAttemptJobs(ctx, attempt, page, func(w ciJobWire) {
-			if seen[w.ID] {
-				duplicate = true
+		bad := false
+		var memberID int64
+		batch, err := s.listCIAttemptJobsBeforeSource(ctx, attempt, page, func(w ciJobWire) {
+			selected, valid := match(w)
+			if !valid || seen[w.ID] || selected && found.ID != 0 {
+				bad = true
+				return
 			}
 			seen[w.ID] = true
-			if w.ID == jobID {
-				found = w
+			if selected {
+				found, memberID = w, w.ID
 			}
-		})
-		if err != nil || duplicate || ctx.Err() != nil || total >= 0 && batch.TotalCount != total {
+		}, beforeSource)
+		if err != nil || bad || ctx.Err() != nil || total >= 0 && batch.TotalCount != total {
 			return ciJobWire{}, CIRunnerAssignmentReceipt{}, false, ErrObservation
 		}
 		// The existing completion path does not select a receipt from
 		// the page. Do not add that per-page scan to its processing.
-		if needActiveReceipt {
-			if r, ok := batch.RunnerAssignment(attempt, jobID); ok {
+		if needActiveReceipt && memberID != 0 {
+			if r, ok := batch.RunnerAssignment(attempt, memberID); ok {
 				receipt = r
 			}
 		}
@@ -148,7 +158,7 @@ func (s *CIHealthSource) findExactAttemptJobMember(ctx context.Context, attempt 
 			if len(seen) != total {
 				return ciJobWire{}, CIRunnerAssignmentReceipt{}, false, ErrObservation
 			}
-			return found, receipt, found.ID == jobID, nil
+			return found, receipt, found.ID > 0, nil
 		}
 		page = batch.NextPage
 	}

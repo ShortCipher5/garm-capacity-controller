@@ -11,7 +11,8 @@ import (
 // complete, consistent bounded attempt-jobs scan. The active status reported
 // by GitHub is not a pre-start grant or continuous/exclusive execution proof.
 type ActiveRunnerAssignment struct {
-	read func(*CIHealthSource, string) (CIRunnerAssignmentFacts, bool)
+	read       func(*CIHealthSource, string) (CIRunnerAssignmentFacts, bool)
+	checkRunID int64
 }
 
 func (r ActiveRunnerAssignment) Facts(source *CIHealthSource, repository string) (CIRunnerAssignmentFacts, bool) {
@@ -39,8 +40,15 @@ func (s *CIHealthSource) ReadActiveRunnerAssignment(ctx context.Context, reposit
 	if err != nil || !present || lookup.Err() != nil {
 		return none, ErrObservation
 	}
-	out := ActiveRunnerAssignment{read: func(source *CIHealthSource, expected string) (CIRunnerAssignmentFacts, bool) {
-		if ctx.Err() != nil || source != s || expected != repository {
+	return s.sealActiveRunnerAssignment(ctx, repository, a, r, 0)
+}
+
+func (s *CIHealthSource) sealActiveRunnerAssignment(ctx context.Context, repository string, a CIAttempt, r CIRunnerAssignmentReceipt, checkRunID int64) (ActiveRunnerAssignment, error) {
+	out := ActiveRunnerAssignment{checkRunID: checkRunID, read: func(source *CIHealthSource, expected string) (CIRunnerAssignmentFacts, bool) {
+		// The protected Check Run receipt requires the actual deadline
+		// even if a context timer is delayed. Older numeric-only
+		// receipts preserve their existing cancellation semantics.
+		if ctx.Err() != nil || (checkRunID != 0 && !activeAssignmentLive(ctx)) || source != s || expected != repository {
 			return CIRunnerAssignmentFacts{}, false
 		}
 		f, ok := r.Evidence(a)
@@ -50,7 +58,15 @@ func (s *CIHealthSource) ReadActiveRunnerAssignment(ctx context.Context, reposit
 		return f, true
 	}}
 	if _, ok := out.Facts(s, repository); !ok {
-		return none, ErrObservation
+		return ActiveRunnerAssignment{}, ErrObservation
 	}
 	return out, nil
+}
+
+func activeAssignmentLive(ctx context.Context) bool {
+	if ctx == nil || ctx.Err() != nil {
+		return false
+	}
+	due, bounded := ctx.Deadline()
+	return !bounded || time.Now().Before(due)
 }

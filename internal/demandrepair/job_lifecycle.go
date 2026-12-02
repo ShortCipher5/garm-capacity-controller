@@ -69,6 +69,7 @@ type lifecycleResponse struct {
 	Conclusion  *string    `json:"conclusion"`
 	StartedAt   *time.Time `json:"started_at"`
 	CompletedAt *time.Time `json:"completed_at"`
+	checkRunURL json.RawMessage
 }
 
 // Reject duplicate/case-aliased authority fields while permitting unrelated API
@@ -123,6 +124,7 @@ func (v *lifecycleResponse) UnmarshalJSON(raw []byte) error {
 	if _, supplied := fields["run_attempt"]; supplied && p.RunAttempt <= 0 {
 		return ErrObservation
 	}
+	p.checkRunURL = fields["check_run_url"]
 	*v = lifecycleResponse(p)
 	return nil
 }
@@ -157,6 +159,10 @@ func (c *GitHubClient) ObserveExactJob(ctx context.Context, repo Repository, job
 // allowOmittedAttempt is only for the exact-attempt collection join. No caller
 // may treat a direct job's omitted attempt as an authenticated attempt number.
 func (c *GitHubClient) observeExactJob(ctx context.Context, repo Repository, jobID int64, allowOmittedAttempt bool) (JobLifecycleObservation, error) {
+	return c.observeExactJobForCheckRun(ctx, repo, jobID, allowOmittedAttempt, 0, nil)
+}
+
+func (c *GitHubClient) observeExactJobForCheckRun(ctx context.Context, repo Repository, jobID int64, allowOmittedAttempt bool, checkRunID int64, beforeSource func() bool) (JobLifecycleObservation, error) {
 	if c == nil || ctx == nil || ctx.Err() != nil || jobID <= 0 {
 		return JobLifecycleObservation{}, ErrObservation
 	}
@@ -165,8 +171,14 @@ func (c *GitHubClient) observeExactJob(ctx context.Context, repo Repository, job
 	}
 	path := "/repos/" + repo.Owner + "/" + repo.Name + "/actions/jobs/" + strconv.FormatInt(jobID, 10)
 	var result lifecycleResponse
-	if c.get(ctx, path, url.Values{}, &result) != nil {
+	if c.getBeforeSource(ctx, path, url.Values{}, &result, beforeSource) != nil {
 		return JobLifecycleObservation{}, ErrObservation
+	}
+	if checkRunID != 0 {
+		found, ok := exactJobCheckRunID(result.checkRunURL, c.base, repo)
+		if !ok || found != checkRunID {
+			return JobLifecycleObservation{}, ErrObservation
+		}
 	}
 	now := time.Now().UTC()
 	if result.ID != jobID || result.RunID <= 0 || result.RunAttempt == 0 && !allowOmittedAttempt || result.RunnerID <= 0 || result.RunnerName == "" || len(result.RunnerName) > 128 || result.URL != c.base+path || result.RunURL != c.base+"/repos/"+repo.Owner+"/"+repo.Name+"/actions/runs/"+strconv.FormatInt(result.RunID, 10) || result.StartedAt == nil || result.StartedAt.IsZero() || result.StartedAt.After(now) {

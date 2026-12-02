@@ -80,7 +80,11 @@ func (c *GitHubClient) Close() {
 	}
 }
 func (c *GitHubClient) get(ctx context.Context, path string, q url.Values, out any) error {
-	return c.readGET(ctx, path, q, func(res *http.Response) error {
+	return c.getBeforeSource(ctx, path, q, out, nil)
+}
+
+func (c *GitHubClient) getBeforeSource(ctx context.Context, path string, q url.Values, out any, beforeSource func() bool) error {
+	return c.readGETBeforeSource(ctx, path, q, func(res *http.Response) error {
 		if res.StatusCode != http.StatusOK {
 			return ErrObservation
 		}
@@ -89,7 +93,7 @@ func (c *GitHubClient) get(ctx context.Context, path string, q url.Values, out a
 			return ErrObservation
 		}
 		return nil
-	})
+	}, beforeSource)
 }
 
 // readGET is the bounded credential-bearing API transport. The path is
