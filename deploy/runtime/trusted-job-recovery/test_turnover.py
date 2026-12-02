@@ -71,6 +71,32 @@ class OfflineTurnover(unittest.TestCase):
             self.assertNotIn(b"fixture-org", run.stderr)
             self.assertNotIn(b"CONSISTENT", run.stdout)
 
+            # Reuse the exact same successful GitHub job records. A lost ACK has
+            # no receipt file, the stock hold has empty stdout, and an observer
+            # hold may have only an in-process status. Even a correctly pinned
+            # digest of non-receipt bytes cannot convert these into retirement.
+            for status, receipt_data, expected in (
+                ("lost ACK", None, b"cannot read reviewed files"),
+                ("empty stock callback output", b"", b"invalid JSON document"),
+                ("held retirement status",
+                 b'{"status":"awaiting_job_settlement","detail":"accepted_work_not_settled"}',
+                 b"invalid retirement receipt"),
+            ):
+                with self.subTest(status=status):
+                    if receipt_data is None:
+                        r.unlink()
+                    else:
+                        r.write_bytes(receipt_data)
+                        bundle["waiting_policy"]["receipt_sha256"] = hashlib.sha256(receipt_data).hexdigest()
+                        raw = json.dumps(bundle).encode()
+                        b.write_bytes(raw)
+                        cmd[-1] = hashlib.sha256(raw).hexdigest()
+                    run = subprocess.run(cmd, env={}, capture_output=True, timeout=5)
+                    self.assertEqual(run.returncode, 1, run.stderr)
+                    self.assertIn(expected, run.stderr)
+                    self.assertNotIn(b"fixture-org", run.stderr)
+                    self.assertEqual(run.stdout, b"")
+
     def test_artifact_identity(self):
         b, r = fixture()
         with self.assertRaises(Invalid):
