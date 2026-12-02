@@ -98,10 +98,13 @@ type Producer struct {
 	startTick uint64
 	dev, ino  uint64
 
-	digest   string
-	lease    lease
-	session  *captureSession
-	boundary func() bool
+	digest string
+	lease  lease
+	// Local owner custody for fresh reads. Never serialize this or compare
+	// it with reported GitHub timestamps or the legacy wall-clock lease.
+	freshOpenedAt time.Time
+	session       *captureSession
+	boundary      func() bool
 	// through is the instant through which exclusive assignment has been
 	// positively confirmed. It advances only to a successfully captured
 	// point's completion time, never past the read being bracketed.
@@ -132,7 +135,12 @@ func Open(ctx context.Context, d Dossier) (*Producer, error) {
 	if err := p.confirmIdentity(); err != nil {
 		return nil, err
 	}
-	now := time.Now().UTC()
+	opened := time.Now()
+	if !freshProbeActive(ctx, opened) {
+		return nil, fmt.Errorf("%w: custody establishment expired", ErrProducer)
+	}
+	p.freshOpenedAt = opened
+	now := opened.UTC()
 	p.lease = lease{
 		job: p.job, runnerID: p.agent,
 		origin: p.digest, scope: scopeDigest(p.enrolled), epoch: p.bootID + "/" + strconv.FormatUint(p.startTick, 10),
