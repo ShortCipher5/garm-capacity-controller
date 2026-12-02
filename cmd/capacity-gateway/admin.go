@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontroller"
 	"log"
@@ -28,6 +29,8 @@ type adminConfiguration struct {
 	NativeAssets                *nativeAssetsConfiguration            `json:"native_assets,omitempty"`
 	EnableNativeAssets          bool                                  `json:"-"`
 	RepositoryIdentityReview    *demandobserver.RepositoryIdentityPin `json:"github_repository_review,omitempty"`
+	RepositoryCatalog           *repositoryCatalogConfiguration       `json:"github_repository_catalog,omitempty"`
+	EnableRepositoryCatalog     bool                                  `json:"-"`
 	demandObserverRuntime       *demandobserver.Service
 	nativeRetirementRuntime     *nativecontroller.RetirementService
 	jobObserverRuntime          *jobobserver.Service
@@ -78,15 +81,16 @@ func newAdminServerWithCIHealth(config *adminConfiguration, store *admission.SQL
 // Optional data sources are owned by a startup instance, not a shared/reused
 // Admin configuration. Neither attachment creates a worker or opens a route.
 type adminStartupSources struct {
-	ciHealth           *adminview.CIHealthSnapshot
-	runnerDisk         adminview.RunnerDiskHealthSource
-	repositoryIdentity *demandobserver.RepositoryIdentityReader
+	ciHealth                    *adminview.CIHealthSnapshot
+	runnerDisk                  adminview.RunnerDiskHealthSource
+	repositoryIdentity          *demandobserver.RepositoryIdentityReader
+	repositoryCatalogGatewayTLS *tls.Config
 }
 
 func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLiteStore, provision bool, sources adminStartupSources) (*http.Server, func(), error) {
 	noop := func() {}
 	if config == nil {
-		if sources.ciHealth != nil || sources.runnerDisk != nil || sources.repositoryIdentity != nil {
+		if sources.ciHealth != nil || sources.runnerDisk != nil || sources.repositoryIdentity != nil || sources.repositoryCatalogGatewayTLS != nil {
 			return nil, noop, adminview.ErrConfiguration
 		}
 		return nil, noop, nil
@@ -120,6 +124,20 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 	if err != nil {
 		cleanup()
 		return nil, noop, err
+	}
+	catalog, err := buildRepositoryCatalog(config, credentials, sources.repositoryCatalogGatewayTLS)
+	if err != nil {
+		cleanup()
+		return nil, noop, err
+	}
+	if catalog != nil {
+		if err := handler.SetRepositoryCatalog(catalog, config.RepositoryCatalog.OwnerID); err != nil {
+			catalog.CloseIdleConnections()
+			cleanup()
+			return nil, noop, err
+		}
+		old := cleanup
+		cleanup = func() { catalog.CloseIdleConnections(); old() }
 	}
 	handler.SetAllocatorStatusSource(config.allocatorRuntime)
 	if config.allocatorAdvisory != nil {

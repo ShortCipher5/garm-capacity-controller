@@ -130,6 +130,9 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 	if err := validateRepositoryIdentityReviewConfig(config); err != nil {
 		return err
 	}
+	if err := validateRepositoryCatalogConfig(config.Admin); err != nil {
+		return err
+	}
 	if config.Admin != nil {
 		// Existing runtime fields belong only to this invocation. Never put
 		// them or optional read sources into the shared startup configuration.
@@ -341,6 +344,9 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 		return err
 	}
 	sources := adminStartupSources{ciHealth: ciSnapshot}
+	if config.Admin != nil && config.Admin.EnableRepositoryCatalog {
+		sources.repositoryCatalogGatewayTLS = tlsConfig
+	}
 	if repositoryIdentity != nil {
 		sources.repositoryIdentity = repositoryIdentity
 	}
@@ -540,6 +546,7 @@ func main() {
 	ciHealthHistory := flag.Bool("allow-ci-health-retained-history", false, "reopen exactly reviewed dedicated CI history for the existing owner dashboard; never initializes or repairs")
 	ciHealthUsage := flag.Bool("allow-ci-health-usage-attachments", false, "display separately reviewed retained per-job usage attachments beside the owner CI Health timing view; reopens only, never initializes, collects or repairs; requires retained history opt-in")
 	remoteDisk := flag.Bool("allow-remote-runner-disk-telemetry", false, "display separately reviewed remote runner disk readings; never supplies capacity or changes runners")
+	repositoryCatalog := flag.Bool("allow-github-repository-catalog", false, "enable separately reviewed read-only GitHub App repository catalog; no registration or activation")
 	checkConfig := flag.Bool("check-config", false, "check local configuration only; does not establish runtime or deployment readiness")
 	retirement := flag.Bool("allow-experimental-native-retirement", false, "configure canonical STOP/DELETE orchestration; active runtime still refused, no release")
 	verifiedRetirement := flag.Bool("allow-experimental-verified-retirement", false, "configure observerless retirement diagnostics for existing held intents; does not record a new intent, change reservations or release capacity")
@@ -584,6 +591,13 @@ func main() {
 	if gatewayrpc.Decode(bytes.NewReader(raw), &config) != nil {
 		fmt.Fprintln(os.Stderr, "gateway configuration unavailable")
 		os.Exit(1)
+	}
+	if *repositoryCatalog {
+		if config.Admin == nil {
+			fmt.Fprintln(os.Stderr, "repository catalog requires a separate admin listener and explicit configuration")
+			os.Exit(1)
+		}
+		config.Admin.EnableRepositoryCatalog = true
 	}
 	if *management {
 		if config.Admin == nil {

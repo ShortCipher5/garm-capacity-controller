@@ -10,6 +10,7 @@ import { validateCapacityStates } from "./capacity-states.js";
 import { validateBrokerView } from "./broker-policy-client.js";
 import { validateOnboardingDiscovery, OnboardingResponseError } from "./onboarding-client.js";
 import { validateGarm, validateRepositoryPreactivation } from "./garm-client.js";
+import { repositoryCatalogEndpoint, repositoryCatalogID, readRepositoryCatalogBody } from "./repository-catalog-client.js";
 import { validateProfilesList } from "./profiles-client.js";
 import { validateUsageHistory } from "./usage-client.js";
 import { ciHealthEndpoint, ciHealthFresh, readCIHealthBody, ciJobHandleHeader, ciRunHandleHeader, readCIJobDestinationBody, readCIRunDestinationBody, validCIJobHandle, validCIRunHandle, readCIHealthJSON } from "./ci-health-client.js";
@@ -41,6 +42,7 @@ export function validateOverview(value) {
     value.mode !== "experimental-ledger" ||
     !bool(value.management_enabled) ||
     (Object.hasOwn(value, "ci_health_available") && !bool(value.ci_health_available)) ||
+    (Object.hasOwn(value, "repository_catalog_available") && !bool(value.repository_catalog_available)) ||
     (Object.hasOwn(value, "ci_health_sizing_available") && !bool(value.ci_health_sizing_available)) ||
     typeof value.policy_revision !== "string" ||
     !/^[0-9a-f]{64}$/.test(value.policy_revision) ||
@@ -122,6 +124,8 @@ export class ReadSession {
   #entityRequest;
   #entityGeneration = 0;
   #repositoryPreactivationRequest;
+  #repositoryCatalogRequest;
+  #repositoryCatalogAvailable = false;
   #remoteRequest;
   #remoteGeneration = 0;
   #capacityRequest;
@@ -164,6 +168,7 @@ export class ReadSession {
     this.#generation++;
     this.#repositoryPreactivationRequest?.abort();
     this.#repositoryPreactivationRequest = undefined;
+    this.#resetRepositoryCatalog();
     this.#remoteGeneration++;
     this.#remoteRequest?.abort();
     this.#remoteRequest = undefined;
@@ -523,6 +528,53 @@ export class ReadSession {
       if (this.#repositoryPreactivationRequest === controller) this.#repositoryPreactivationRequest = undefined;
     }
   }
+  #resetRepositoryCatalog() {
+    this.#repositoryCatalogAvailable = false;
+    this.#repositoryCatalogRequest?.abort();
+    this.#repositoryCatalogRequest = undefined;
+  }
+
+  async repositoryCatalogSnapshot({id, signal} = {}) {
+    if (!this.#token || !this.#repositoryCatalogAvailable) throw new SessionEnded();
+    if ((id !== undefined && !repositoryCatalogID(id)) || signal?.aborted) throw new Error("Repository catalog unavailable.");
+    this.#repositoryCatalogRequest?.abort();
+    const controller = new AbortController();
+    const generation = this.#generation;
+    this.#repositoryCatalogRequest = controller;
+    const abort = () => controller.abort();
+    signal?.addEventListener("abort", abort, {once: true});
+    const timeout = setTimeout(abort, 14000);
+    const current = () => this.#repositoryCatalogAvailable && generation === this.#generation && this.#repositoryCatalogRequest === controller;
+    const check = () => {
+      if (!current()) throw new SessionEnded();
+      if (controller.signal.aborted) throw new Error();
+    };
+    try {
+      const suffix = id === undefined ? "" : "/" + id;
+      const response = await this.fetcher(repositoryCatalogEndpoint + suffix, {
+        method: "GET",
+        headers: {Authorization: `Bearer ${this.#token}`, Accept: "application/json"},
+        credentials: "omit", cache: "no-store", redirect: "error", signal: controller.signal,
+      });
+      check();
+      if (response.status === 401) {
+        this.disconnect();
+        throw new SessionEnded("Read authorization ended. Reconnect to the admin service.");
+      }
+      if (!response.ok) throw new Error();
+      const result = await readRepositoryCatalogBody(response, controller.signal, id);
+      check();
+      return result;
+    } catch (error) {
+      if (error instanceof SessionEnded) throw error;
+      if (!current()) throw new SessionEnded();
+      throw new Error("Repository catalog unavailable. No changes were made.");
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", abort);
+      if (this.#repositoryCatalogRequest === controller) this.#repositoryCatalogRequest = undefined;
+    }
+  }
   async garmSnapshot() {
     if (!this.#token) throw new SessionEnded();
     this.#remoteRequest?.abort();
@@ -697,6 +749,7 @@ export class ReadSession {
   }
   async refresh() {
     if (!this.#token) throw new SessionEnded();
+    this.#resetRepositoryCatalog();
     this.#request?.abort();
     const generation = ++this.#generation;
     const controller = new AbortController();
@@ -727,6 +780,7 @@ export class ReadSession {
       const data = validateOverview(await response.json());
       if (generation !== this.#generation) throw new SessionEnded();
       if (controller.signal.aborted) throw new Error("Read observation expired.");
+      this.#repositoryCatalogAvailable = data.repository_catalog_available === true;
       return data;
     } catch (error) {
       if (generation !== this.#generation) throw new SessionEnded();

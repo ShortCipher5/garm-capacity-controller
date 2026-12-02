@@ -159,6 +159,13 @@ func New(b Binding, publicKey *rsa.PublicKey, sign LocalRS256Signer, roots *x509
 	}, nil
 }
 
+// CloseIdleConnections releases only this issuer's idle HTTP connections.
+func (i *Issuer) CloseIdleConnections() {
+	if i != nil && i.http != nil {
+		i.http.CloseIdleConnections()
+	}
+}
+
 func (i *Issuer) jwt(ctx context.Context, now time.Time) (string, error) {
 	if now.IsZero() || now.Unix() <= 60 || ctx.Err() != nil {
 		return "", ErrUnavailable

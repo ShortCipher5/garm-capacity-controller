@@ -42,6 +42,9 @@ func checkStaticConfig(c configuration, provision bool) error {
 	if validateRepositoryIdentityReviewConfig(c) != nil {
 		return fail()
 	}
+	if validateRepositoryCatalogConfig(c.Admin) != nil {
+		return fail()
+	}
 	if validateCIHealthConfiguration(c) != nil {
 		return fail()
 	}
@@ -230,8 +233,16 @@ func checkStaticConfig(c configuration, provision bool) error {
 	if !validToken(adminToken) {
 		return fail()
 	}
-	if _, e = securefiles.LoadTLS(a.TLS); e != nil {
+	adminTLS, e := securefiles.LoadTLS(a.TLS)
+	if e != nil {
 		return fail()
+	}
+	catalog, e := buildRepositoryCatalog(a, adminTLS, server)
+	if e != nil {
+		return fail()
+	}
+	if catalog != nil {
+		catalog.CloseIdleConnections()
 	}
 	needsWrite := a.EnableExperimentalManagement || a.EnableExperimentalOnboardingProbes || originalRegistrationRecoveryConfigured(a)
 	if needsWrite != (a.ManagementTokenFile != "") {
