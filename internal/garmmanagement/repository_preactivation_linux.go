@@ -158,36 +158,17 @@ func (m *Manager) readPreactivationPair(ctx context.Context, db *sql.DB, id stri
 		return none, noStage, err
 	}
 	defer tx.Rollback()
-	// audit.request_id is not indexed on existing schema. Bound the complete
-	// audit scan instead of truncating away unresolved/contradictory history.
-	var auditTooLarge bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT sequence FROM audit ORDER BY sequence LIMIT 1 OFFSET ?)`,
-		repositoryPreactivationAuditLimit).Scan(&auditTooLarge); err != nil || auditTooLarge {
+	if repositoryReviewAuditBound(ctx, tx) != nil {
 		return none, noStage, ErrJournal
 	}
-	var desired, result []byte
-	var hash string
-	err = tx.QueryRowContext(ctx, `SELECT CASE WHEN length(desired_json)<=4096 THEN desired_json END,
- CASE WHEN length(result_json)<=4096 THEN result_json END, request_hash
- FROM intents WHERE request_id=? AND state='confirmed' AND kind='repository' AND role='management' AND target=request_id`,
-		id).Scan(&desired, &result, &hash)
-	var plan registrationOriginIntent
-	if err != nil || json.Unmarshal(desired, &plan) != nil || plan.Protocol != registrationOriginProtocol ||
-		!plan.Scope.valid() || plan.Scope.key() != id || !bytes.Equal(encoded(plan), desired) ||
-		plan.Scope.ForgeEndpoint != scope.ForgeEndpoint || plan.Scope.Management != m.remote.ManagementIdentity() || plan.Scope.Journal != m.journal.Lineage() {
+	original, err := m.readConfirmedPreactivationOrigin(ctx, tx, id, scope.RepositoryID, scope.ForgeEndpoint)
+	if err != nil {
 		return none, noStage, ErrJournal
 	}
-	wantHash, err := requestHash(id, id, plan.Scope.Recipe, "repository", registrationOriginReason, plan)
-	if err != nil || wantHash != hash {
-		return none, noStage, ErrJournal
-	}
-	original, err := historicalRegistrationOriginRead(ctx, tx, registrationOriginRecord{Protocol: plan.Protocol, RequestID: id, Scope: plan.Scope}, hash, result)
-	if err != nil || original.AcknowledgedGARMUUID != scope.RepositoryID {
-		return none, noStage, ErrJournal
-	}
+	plan := original.Scope
 	stage, err := m.confirmedStageRead(ctx, tx, scope.RequestID)
 	if err != nil || stage.stage.RepositoryID != scope.RepositoryID || stage.stage.PoolID != scope.PoolID ||
-		stage.stage.ManagementIdentity != plan.Scope.Management || stage.stage.JournalLineage != plan.Scope.Journal {
+		stage.stage.ManagementIdentity != plan.Management || stage.stage.JournalLineage != plan.Journal {
 		return none, noStage, ErrJournal
 	}
 	// Require the exact captured pool UUID receipt, with no invented result
@@ -212,4 +193,42 @@ func (m *Manager) readPreactivationPair(ctx context.Context, db *sql.DB, id stri
 		return none, noStage, ErrJournal
 	}
 	return original, stage, nil
+}
+
+// repositoryReviewAuditBound refuses incomplete scans for either observation.
+func repositoryReviewAuditBound(ctx context.Context, tx *sql.Tx) error {
+	// audit.request_id is not indexed on existing schema. Bound the complete
+	// audit scan instead of truncating away unresolved/contradictory history.
+	var auditTooLarge bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT sequence FROM audit ORDER BY sequence LIMIT 1 OFFSET ?)`,
+		repositoryPreactivationAuditLimit).Scan(&auditTooLarge); err != nil || auditTooLarge {
+		return ErrJournal
+	}
+	return nil
+}
+
+// readConfirmedPreactivationOrigin never looks up a repository by name or a
+// current GARM result. Callers must also check the current unresolved barrier.
+func (m *Manager) readConfirmedPreactivationOrigin(ctx context.Context, tx *sql.Tx, id, repoID, forgeEndpoint string) (registrationOriginRecord, error) {
+	var desired, result []byte
+	var hash string
+	err := tx.QueryRowContext(ctx, `SELECT CASE WHEN length(desired_json)<=4096 THEN desired_json END,
+ CASE WHEN length(result_json)<=4096 THEN result_json END, request_hash
+ FROM intents WHERE request_id=? AND state='confirmed' AND kind='repository' AND role='management' AND target=request_id`,
+		id).Scan(&desired, &result, &hash)
+	var plan registrationOriginIntent
+	if err != nil || json.Unmarshal(desired, &plan) != nil || plan.Protocol != registrationOriginProtocol ||
+		!plan.Scope.valid() || plan.Scope.key() != id || !bytes.Equal(encoded(plan), desired) ||
+		plan.Scope.ForgeEndpoint != forgeEndpoint || plan.Scope.Management != m.remote.ManagementIdentity() || plan.Scope.Journal != m.journal.Lineage() {
+		return registrationOriginRecord{}, ErrJournal
+	}
+	wantHash, err := requestHash(id, id, plan.Scope.Recipe, "repository", registrationOriginReason, plan)
+	if err != nil || wantHash != hash {
+		return registrationOriginRecord{}, ErrJournal
+	}
+	original, err := historicalRegistrationOriginRead(ctx, tx, registrationOriginRecord{Protocol: plan.Protocol, RequestID: id, Scope: plan.Scope}, hash, result)
+	if err != nil || original.AcknowledgedGARMUUID != repoID {
+		return registrationOriginRecord{}, ErrJournal
+	}
+	return original, nil
 }
