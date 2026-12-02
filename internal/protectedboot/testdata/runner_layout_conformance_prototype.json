@@ -1,0 +1,290 @@
+{
+  "schema": "protected-runner-layout-conformance-prototype/v1",
+  "synthetic": true,
+  "scope": "format-only; never an archive approval, source qualification, artifact eligibility or deployed behavior",
+  "exact_sources": {
+    "stage_assembly_head": "78abfd3b58281519258accec3766e56252383be8",
+    "stage_blob": "1744b8a40dfea9096123648ea1628388e187faee",
+    "assembly_blob": "af94afb9bb89d99f42549eebfd8472c41fe8d5f7",
+    "boot_base": "bbd88feae58e6a807bc3ddb020f38e85f73065e8",
+    "inactive_boot_v2_patch_sha256": "136fd7d52e06865fc72ddb6bd065037863a18db11a8e27280024cf585770a2f6"
+  },
+  "version_pairing": {
+    "incumbent": "stage-v1 → assembly-v1 → boot-v1 (unchanged)",
+    "narrow_reference": "stage-v2 → proposed assembly-v2 → inactive boot-v2; nonempty links, no scoped paths",
+    "scoped_proposal": "stage-v3 → proposed assembly-v3 → proposed boot-v3; explicit links object may be empty, only exact per-Node npm scope positions",
+    "reject": "Version pairing is pinned by reviewed assembly and image enrollment, never inferred by seeing that rows happen to fit another grammar."
+  },
+  "canonicalization": {
+    "prefix": "garm-protected-runner-layout/",
+    "separator_byte_hex": "00",
+    "object_keys": [
+      "files",
+      "links"
+    ],
+    "maps": "ASCII key-sorted compact JSON; literal target bytes preserved; no line terminator",
+    "namespace_v2": "garm-protected-runner-layout/v2",
+    "namespace_v3_proposed": "garm-protected-runner-layout/v3"
+  },
+  "layers": {
+    "stage_v2_lock": "Exact stage_runner.py parse_lock, synthetic lock and pin; not archive staging",
+    "stage_v3_lock": "Exact stage_runner.py parse_lock, synthetic lock and pin; not archive staging",
+    "assembly_v1_runner_rows": "Runner row projection only: exact assembly member_path grammar plus source regular-row kind; not a full assembly/preflight",
+    "inactive_boot_v2_layout": "Exact inactive Go decodeLockedRunnerLayoutV2; not a boot, filesystem or credential test",
+    "proposed_boot_v3_layout_model": "Reference projected syntax only, modeled with exact stage-v3 path/closed-link grammar but no file-mode authority; not implemented in product"
+  },
+  "synthetic_inputs": {
+    "base_files": {
+      "bin/Runner.Listener": "1111111111111111111111111111111111111111111111111111111111111111",
+      "bin/Runner.Listener.dll": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    "archive_pin": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "default_size_bytes": 1,
+    "default_file_mode": "0555",
+    "listener_dll_mode": "0444"
+  },
+  "enclosing_pin_requires": [
+    "Exact independently supported publisher release, platform and vendor archive digest/provenance; separate trusted staging lock digest, schema and literal link targets, target mode/size/hash",
+    "Exact participating assembly lock schema and digest, stage-to-assembly rows, layout version/digest, approved source and init build, UID/GID and format/runner release",
+    "Exact independently approved rootfs and metadata digests and imported image fingerprint; separately enrolled full descriptor and policy digest compare before bootstrap",
+    "Pinned installed init/launcher identity and boot version; scope and no-follow/mount/runtime checks, not supplied by descriptor hash alone"
+  ],
+  "cases": [
+    {
+      "id": "known-one-hop-link",
+      "extra_files": {
+        "externals/node20/lib/node_modules/npm/bin/npm-cli.js": "3333333333333333333333333333333333333333333333333333333333333333"
+      },
+      "links": {
+        "externals/node20/bin/npm": "../lib/node_modules/npm/bin/npm-cli.js"
+      },
+      "expected": {
+        "stage_v2_lock": true,
+        "stage_v3_lock": true,
+        "assembly_v1_runner_rows": false,
+        "inactive_boot_v2_layout": true,
+        "proposed_boot_v3_layout_model": true
+      },
+      "reason": "Within both stage grammars; current assembler forbids runner link rows.",
+      "wire_vectors": {
+        "v2": {
+          "canonical_ascii": "{\"files\":{\"bin/Runner.Listener\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"bin/Runner.Listener.dll\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"externals/node20/lib/node_modules/npm/bin/npm-cli.js\":\"3333333333333333333333333333333333333333333333333333333333333333\"},\"links\":{\"externals/node20/bin/npm\":\"../lib/node_modules/npm/bin/npm-cli.js\"}}",
+          "digest_sha256": "352390857c0a0e46a2991b228a267bb9eede685ac558b964945d822e0f241824"
+        },
+        "v3": {
+          "canonical_ascii": "{\"files\":{\"bin/Runner.Listener\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"bin/Runner.Listener.dll\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"externals/node20/lib/node_modules/npm/bin/npm-cli.js\":\"3333333333333333333333333333333333333333333333333333333333333333\"},\"links\":{\"externals/node20/bin/npm\":\"../lib/node_modules/npm/bin/npm-cli.js\"}}",
+          "digest_sha256": "f639e35a572be9a75ebc1b0b04b622dcfd74990c1e82d8f3da4aebbcde41c9d2"
+        }
+      }
+    },
+    {
+      "id": "regular-only-empty-links",
+      "extra_files": {},
+      "links": {},
+      "expected": {
+        "stage_v2_lock": false,
+        "stage_v3_lock": true,
+        "assembly_v1_runner_rows": true,
+        "inactive_boot_v2_layout": false,
+        "proposed_boot_v3_layout_model": true
+      },
+      "reason": "Explicit empty links belongs to stage-v3 and proposed boot-v3, not boot-v2. Only the regular rows by themselves fit v1; no version downgrade.",
+      "wire_vectors": {
+        "v3": {
+          "canonical_ascii": "{\"files\":{\"bin/Runner.Listener\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"bin/Runner.Listener.dll\":\"2222222222222222222222222222222222222222222222222222222222222222\"},\"links\":{}}",
+          "digest_sha256": "83c99c7b3165b856def540a825794c96739d03eefda509e33ea3f68d3300684c"
+        }
+      }
+    },
+    {
+      "id": "node20-allowed-scope-empty-links",
+      "extra_files": {
+        "externals/node20/lib/node_modules/npm/node_modules/@pkgjs/example/index.js": "4444444444444444444444444444444444444444444444444444444444444444"
+      },
+      "links": {},
+      "expected": {
+        "stage_v2_lock": false,
+        "stage_v3_lock": true,
+        "assembly_v1_runner_rows": false,
+        "inactive_boot_v2_layout": false,
+        "proposed_boot_v3_layout_model": true
+      },
+      "reason": "Known Node20 scope at exact nested npm component.",
+      "wire_vectors": {
+        "v3": {
+          "canonical_ascii": "{\"files\":{\"bin/Runner.Listener\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"bin/Runner.Listener.dll\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"externals/node20/lib/node_modules/npm/node_modules/@pkgjs/example/index.js\":\"4444444444444444444444444444444444444444444444444444444444444444\"},\"links\":{}}",
+          "digest_sha256": "b664901014221d41c5ede6aec28f240baedf4491dcdffcc14ab7454f0005d446"
+        }
+      }
+    },
+    {
+      "id": "node24-allowed-scope-and-link",
+      "extra_files": {
+        "externals/node24/lib/node_modules/npm/bin/npx-cli.js": "5555555555555555555555555555555555555555555555555555555555555555",
+        "externals/node24/lib/node_modules/npm/node_modules/@gar/example/index.js": "6666666666666666666666666666666666666666666666666666666666666666"
+      },
+      "links": {
+        "externals/node24/bin/npx": "../lib/node_modules/npm/bin/npx-cli.js"
+      },
+      "expected": {
+        "stage_v2_lock": false,
+        "stage_v3_lock": true,
+        "assembly_v1_runner_rows": false,
+        "inactive_boot_v2_layout": false,
+        "proposed_boot_v3_layout_model": true
+      },
+      "reason": "Known Node24-only scope plus independently listed npx leaf.",
+      "wire_vectors": {
+        "v3": {
+          "canonical_ascii": "{\"files\":{\"bin/Runner.Listener\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"bin/Runner.Listener.dll\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"externals/node24/lib/node_modules/npm/bin/npx-cli.js\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"externals/node24/lib/node_modules/npm/node_modules/@gar/example/index.js\":\"6666666666666666666666666666666666666666666666666666666666666666\"},\"links\":{\"externals/node24/bin/npx\":\"../lib/node_modules/npm/bin/npx-cli.js\"}}",
+          "digest_sha256": "cb83ff514d26b6315eec91f5e2c683d2cf7848e6a00cd9009a6433bf395c1633"
+        }
+      }
+    },
+    {
+      "id": "wrong-node-scope",
+      "extra_files": {
+        "externals/node24/lib/node_modules/npm/bin/npx-cli.js": "5555555555555555555555555555555555555555555555555555555555555555",
+        "externals/node24/lib/node_modules/npm/node_modules/@pkgjs/example/index.js": "6666666666666666666666666666666666666666666666666666666666666666"
+      },
+      "links": {
+        "externals/node24/bin/npx": "../lib/node_modules/npm/bin/npx-cli.js"
+      },
+      "expected": {
+        "stage_v2_lock": false,
+        "stage_v3_lock": false,
+        "assembly_v1_runner_rows": false,
+        "inactive_boot_v2_layout": false,
+        "proposed_boot_v3_layout_model": false
+      },
+      "reason": "Node20 @pkgjs does not qualify under Node24.",
+      "wire_vectors": {}
+    },
+    {
+      "id": "right-scope-wrong-position",
+      "extra_files": {
+        "externals/node20/lib/node_modules/npm/bin/npm-cli.js": "3333333333333333333333333333333333333333333333333333333333333333",
+        "externals/node20/lib/node_modules/npm/@pkgjs/example/index.js": "4444444444444444444444444444444444444444444444444444444444444444"
+      },
+      "links": {
+        "externals/node20/bin/npm": "../lib/node_modules/npm/bin/npm-cli.js"
+      },
+      "expected": {
+        "stage_v2_lock": false,
+        "stage_v3_lock": false,
+        "assembly_v1_runner_rows": false,
+        "inactive_boot_v2_layout": false,
+        "proposed_boot_v3_layout_model": false
+      },
+      "reason": "A valid scope spelling does not authorize another path position.",
+      "wire_vectors": {}
+    },
+    {
+      "id": "scope-dir-as-regular-leaf",
+      "extra_files": {
+        "externals/node20/lib/node_modules/npm/node_modules/@pkgjs": "4444444444444444444444444444444444444444444444444444444444444444"
+      },
+      "links": {},
+      "expected": {
+        "stage_v2_lock": false,
+        "stage_v3_lock": false,
+        "assembly_v1_runner_rows": false,
+        "inactive_boot_v2_layout": false,
+        "proposed_boot_v3_layout_model": false
+      },
+      "reason": "Scope namespace is not an invented regular file.",
+      "wire_vectors": {}
+    },
+    {
+      "id": "rewritten-equivalent-link",
+      "extra_files": {
+        "externals/node20/lib/node_modules/npm/bin/npm-cli.js": "3333333333333333333333333333333333333333333333333333333333333333"
+      },
+      "links": {
+        "externals/node20/bin/npm": "../lib/./node_modules/npm/bin/npm-cli.js"
+      },
+      "expected": {
+        "stage_v2_lock": false,
+        "stage_v3_lock": false,
+        "assembly_v1_runner_rows": false,
+        "inactive_boot_v2_layout": false,
+        "proposed_boot_v3_layout_model": false
+      },
+      "reason": "Lexical equivalence is not the independently bound literal.",
+      "wire_vectors": {}
+    },
+    {
+      "id": "missing-target-pin",
+      "extra_files": {},
+      "links": {
+        "externals/node20/bin/npm": "../lib/node_modules/npm/bin/npm-cli.js"
+      },
+      "expected": {
+        "stage_v2_lock": false,
+        "stage_v3_lock": false,
+        "assembly_v1_runner_rows": false,
+        "inactive_boot_v2_layout": false,
+        "proposed_boot_v3_layout_model": false
+      },
+      "reason": "Known literal must have separately pinned regular target.",
+      "wire_vectors": {}
+    },
+    {
+      "id": "non-executable-pinned-target",
+      "extra_files": {
+        "externals/node20/lib/node_modules/npm/bin/npm-cli.js": "3333333333333333333333333333333333333333333333333333333333333333"
+      },
+      "links": {
+        "externals/node20/bin/npm": "../lib/node_modules/npm/bin/npm-cli.js"
+      },
+      "expected": {
+        "stage_v2_lock": false,
+        "stage_v3_lock": false,
+        "assembly_v1_runner_rows": false,
+        "inactive_boot_v2_layout": true,
+        "proposed_boot_v3_layout_model": true
+      },
+      "reason": "Canonical layout-only bytes bind hashes, not modes; staged pin with 0444 is refused.",
+      "stage_mode_overrides": {
+        "externals/node20/lib/node_modules/npm/bin/npm-cli.js": "0444"
+      },
+      "wire_vectors": {
+        "v2": {
+          "canonical_ascii": "{\"files\":{\"bin/Runner.Listener\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"bin/Runner.Listener.dll\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"externals/node20/lib/node_modules/npm/bin/npm-cli.js\":\"3333333333333333333333333333333333333333333333333333333333333333\"},\"links\":{\"externals/node20/bin/npm\":\"../lib/node_modules/npm/bin/npm-cli.js\"}}",
+          "digest_sha256": "352390857c0a0e46a2991b228a267bb9eede685ac558b964945d822e0f241824"
+        },
+        "v3": {
+          "canonical_ascii": "{\"files\":{\"bin/Runner.Listener\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"bin/Runner.Listener.dll\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"externals/node20/lib/node_modules/npm/bin/npm-cli.js\":\"3333333333333333333333333333333333333333333333333333333333333333\"},\"links\":{\"externals/node20/bin/npm\":\"../lib/node_modules/npm/bin/npm-cli.js\"}}",
+          "digest_sha256": "f639e35a572be9a75ebc1b0b04b622dcfd74990c1e82d8f3da4aebbcde41c9d2"
+        }
+      }
+    },
+    {
+      "id": "null-links",
+      "extra_files": {},
+      "links": null,
+      "expected": {
+        "stage_v2_lock": false,
+        "stage_v3_lock": false,
+        "assembly_v1_runner_rows": false,
+        "inactive_boot_v2_layout": false,
+        "proposed_boot_v3_layout_model": false
+      },
+      "reason": "Null is not an empty object.",
+      "wire_vectors": {}
+    },
+    {
+      "id": "missing-links",
+      "extra_files": {},
+      "expected": {
+        "stage_v2_lock": false,
+        "stage_v3_lock": false,
+        "assembly_v1_runner_rows": false,
+        "inactive_boot_v2_layout": false,
+        "proposed_boot_v3_layout_model": false
+      },
+      "reason": "Missing is not an explicitly empty object; no compatibility inferred from v1.",
+      "wire_vectors": {}
+    }
+  ]
+}
