@@ -257,12 +257,16 @@ func (s *CIHealthSource) ListCIRuns(ctx context.Context, garmID string, q CIRunQ
 }
 
 func (s *CIHealthSource) ReadCIAttempt(ctx context.Context, garmID string, runID, attempt int64) (CIAttempt, error) {
+	return s.readCIAttemptBeforeSource(ctx, garmID, runID, attempt, nil)
+}
+
+func (s *CIHealthSource) readCIAttemptBeforeSource(ctx context.Context, garmID string, runID, attempt int64, beforeSource func() bool) (CIAttempt, error) {
 	r, ok := s.enrolled(ctx, garmID)
 	if !ok || runID <= 0 || attempt <= 0 {
 		return CIAttempt{}, ErrObservation
 	}
 	var wire ciRunWire
-	if s.client.get(ctx, ciRoot(r)+ciAttemptPath(runID, attempt), url.Values{}, &wire) != nil {
+	if s.client.getBeforeSource(ctx, ciRoot(r)+ciAttemptPath(runID, attempt), url.Values{}, &wire, beforeSource) != nil {
 		return CIAttempt{}, ErrObservation
 	}
 	minted := time.Now()
@@ -282,12 +286,16 @@ func (s *CIHealthSource) ListCIAttemptJobs(ctx context.Context, a CIAttempt, pag
 }
 
 func (s *CIHealthSource) listCIAttemptJobs(ctx context.Context, a CIAttempt, page int, visit func(ciJobWire)) (CIJobPage, error) {
+	return s.listCIAttemptJobsBeforeSource(ctx, a, page, visit, nil)
+}
+
+func (s *CIHealthSource) listCIAttemptJobsBeforeSource(ctx context.Context, a CIAttempt, page int, visit func(ciJobWire), beforeSource func() bool) (CIJobPage, error) {
 	r, ok := s.enrolled(ctx, a.repository.GarmID)
 	if !ok || a.source != s || a.repository != r || !ciPage(page) || a.at.IsZero() || time.Since(a.at) < 0 || time.Since(a.at) >= ciAttemptLifetime {
 		return CIJobPage{}, ErrObservation
 	}
 	var wire ciJobPageWire
-	if s.client.get(ctx, ciRoot(r)+ciAttemptPath(a.run.RunID, a.run.Attempt)+"/jobs", ciPageQuery(page), &wire) != nil || wire.Jobs == nil || time.Since(a.at) >= ciAttemptLifetime {
+	if s.client.getBeforeSource(ctx, ciRoot(r)+ciAttemptPath(a.run.RunID, a.run.Attempt)+"/jobs", ciPageQuery(page), &wire, beforeSource) != nil || wire.Jobs == nil || time.Since(a.at) >= ciAttemptLifetime {
 		return CIJobPage{}, ErrObservation
 	}
 	next, valid := ciNextPage(page, wire.Total, len(wire.Jobs))
@@ -421,6 +429,8 @@ type ciJobWire struct {
 	RunnerID    int64           `json:"runner_id"`
 	RunnerName  string          `json:"runner_name"`
 	Steps       []ciStepWire    `json:"steps"`
+	// Only the protected assignment lookup uses this exact-key field.
+	checkRunURL json.RawMessage
 }
 type ciStepWire struct {
 	Number      int64      `json:"number"`
@@ -516,6 +526,13 @@ func ciUTC(t *time.Time) *time.Time {
 // encoding/json defaults to last duplicate or case-aliased key winning; never
 // allow ambiguity about an authoritative field. Unknown fields are not retained.
 func ciObject(raw []byte, dst any) error {
+	return ciObjectWithCheckRun(raw, dst, nil)
+}
+
+func ciObjectWithCheckRun(raw []byte, dst any, checkRun *json.RawMessage) error {
+	if checkRun != nil {
+		*checkRun = nil
+	}
 	if !utf8.Valid(raw) {
 		return ErrObservation
 	}
@@ -536,6 +553,9 @@ func ciObject(raw []byte, dst any) error {
 		var discard json.RawMessage
 		if d.Decode(&discard) != nil {
 			return ErrObservation
+		}
+		if checkRun != nil && k == "check_run_url" {
+			*checkRun = discard
 		}
 	}
 	if end, err := d.Token(); err != nil || end != json.Delim('}') || d.Decode(new(any)) != io.EOF {
@@ -588,7 +608,7 @@ func (v *ciJobPageWire) UnmarshalJSON(raw []byte) error {
 }
 func (v *ciJobWire) UnmarshalJSON(raw []byte) error {
 	type plain ciJobWire
-	return ciObject(raw, (*plain)(v))
+	return ciObjectWithCheckRun(raw, (*plain)(v), &v.checkRunURL)
 }
 func (v *ciStepWire) UnmarshalJSON(raw []byte) error {
 	type plain ciStepWire
