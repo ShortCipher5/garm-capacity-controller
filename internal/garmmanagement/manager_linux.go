@@ -554,6 +554,10 @@ func (m *Manager) ReconcilePending(ctx context.Context) ([]Observation, error) {
 	}
 	observations := []Observation{}
 	for _, intent := range pending {
+		if RequiresOriginalRepositoryActivationReceipt(intent) {
+			// Current pool settings can never settle an activation attempt.
+			return nil, ErrBlocked
+		}
 		if isRegistrationOriginIntent(intent) {
 			// This target is a controller operation key, NOT a GARM UUID.
 			// Do not observe it by ID or manufacture a normal settings event.

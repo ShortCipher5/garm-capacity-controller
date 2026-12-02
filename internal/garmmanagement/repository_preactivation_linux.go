@@ -68,6 +68,8 @@ type repositoryPreactivationObservation struct {
 	OriginRequestID               string
 	Pool                          DisabledPoolFacts
 	GitHubBeforeAt, GitHubAfterAt time.Time
+	GitHubID, GitHubOwnerID       int64
+	GitHubSource                  string
 }
 
 func (m *Manager) reviewRepositoryPreactivation(ctx context.Context, origin registrationOriginScope, stage DisabledPoolStageScope, github *demandobserver.RepositoryIdentityReader) (repositoryPreactivationObservation, error) {
@@ -144,7 +146,8 @@ func (m *Manager) reviewOriginalRepositoryPreactivation(ctx context.Context, ori
 		!origin.sameGitHub(first) || !origin.sameGitHub(last) || !sourceMatches() || !current() {
 		return refuse()
 	}
-	return repositoryPreactivationObservation{OriginRequestID: oldOrigin.RequestID, Pool: pool, GitHubBeforeAt: first.ObservedAt, GitHubAfterAt: last.ObservedAt}, nil
+	return repositoryPreactivationObservation{OriginRequestID: oldOrigin.RequestID, Pool: pool, GitHubBeforeAt: first.ObservedAt, GitHubAfterAt: last.ObservedAt,
+		GitHubID: origin.GitHubID, GitHubOwnerID: origin.GitHubOwnerID, GitHubSource: origin.GitHubSource}, nil
 }
 
 func (m *Manager) readPreactivationPair(ctx context.Context, db *sql.DB, id string, scope DisabledPoolStageScope) (registrationOriginRecord, confirmedStage, error) {
