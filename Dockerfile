@@ -46,6 +46,16 @@ RUN mkdir -p /native-out && for name in \
 FROM scratch AS native-owner-artifacts
 COPY --from=native-owner-build /native-out/ /
 
+# Explicit non-runnable writer/custodian rehearsal artifact export; not deployed.
+FROM go-build AS writer-recovery-build
+COPY qualification/writercustodian/main_linux.go ./qualification/writercustodian/main_linux.go
+RUN CGO_ENABLED=1 go build -trimpath -buildvcs=false -o /writer-recovery-out/ \
+    ./cmd/capacity-managed-writer ./cmd/capacity-writer-custodian \
+    ./cmd/garm-journal-init ./cmd/garm-journal-archive ./qualification/writercustodian && \
+    chmod 0555 /writer-recovery-out/*
+FROM scratch AS writer-recovery-artifacts
+COPY --from=writer-recovery-build /writer-recovery-out/ /
+
 # Offline bundle builder export; never runs artifacts or contacts a host.
 FROM scratch AS native-bundle-tool
 COPY --from=go-build /out/capacity-native-bundle /capacity-native-bundle
