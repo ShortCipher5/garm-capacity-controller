@@ -37,6 +37,12 @@ func (m *ManagementClient) PermitsStockRegistrationReadback(repositoryID string)
 // controller on both sides of the exact repository GET. It cannot discover
 // authority by slug, establish an original acknowledgement, or dispatch writes.
 func (m *ManagementClient) VerifyStockRegistrationReadback(ctx context.Context, s StockRegistrationReadbackScope, guard func() bool) error {
+	return m.verifyStockRegistrationReadback(ctx, s, guard, nil)
+}
+
+// verifyStockRegistrationReadback optionally observes a fixed read within the
+// first and last exact controller checks. Such a read already holds m.mu.
+func (m *ManagementClient) verifyStockRegistrationReadback(ctx context.Context, s StockRegistrationReadbackScope, guard func() bool, within func() error) error {
 	if ctx == nil || ctx.Err() != nil || guard == nil || !s.valid() || !m.PermitsStockRegistrationReadback(s.RepositoryID) ||
 		!guard() || !m.mu.lockContext(ctx) {
 		return ErrManagementUnsafe
@@ -81,7 +87,7 @@ func (m *ManagementClient) VerifyStockRegistrationReadback(ctx context.Context, 
 			return ErrManagementUnsafe
 		}
 	}
-	if !checkController() || ctx.Err() != nil || !guard() {
+	if (within != nil && (!guard() || within() != nil)) || !checkController() || ctx.Err() != nil || !guard() {
 		return ErrManagementUnsafe
 	}
 	return nil

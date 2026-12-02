@@ -36,7 +36,9 @@ type SelectedExistingPoolPins struct {
 // and freshly authenticated GitHub and disabled-settings observations.
 type SelectedExistingPoolIdentity struct {
 	pins       SelectedExistingPoolPins
+	store      *SQLiteStore
 	observedAt time.Time
+	expiresAt  time.Time // original observation age projected onto the local monotonic clock
 }
 
 // Matches checks the same reviewed selection, not current eligibility. It is
@@ -47,6 +49,22 @@ func (i SelectedExistingPoolIdentity) Matches(p SelectedExistingPoolPins) bool {
 		i.pins.StockSourceIdentity == p.StockSourceIdentity && i.pins.ProfileSequence == p.ProfileSequence &&
 		i.pins.Authority == p.Authority && i.pins.Domain == p.Domain &&
 		i.pins.Host.Sequence == p.Host.Sequence && i.pins.Host.Matches(p.Host)
+}
+
+// OriginalObservationCurrent is a lightweight refusal check for a consumer
+// of this exact sealed observation. It binds the original open store, its
+// original pathname/inode and its independent active lineage fingerprint,
+// without opening a transaction or renewing the witness. A false result must
+// stop additional reads; true is not current eligibility or a writer fence.
+func (i SelectedExistingPoolIdentity) OriginalObservationCurrent(ctx context.Context) bool {
+	s := i.store
+	if s == nil || ctx == nil || ctx.Err() != nil || s.closed.Load() || s.poisoned.Load() ||
+		s.RuntimeLineageFingerprint() != i.pins.AdmissionLineage || s.runtimePathCheck() != nil {
+		return false
+	}
+	now := time.Now()
+	return !s.closed.Load() && !s.poisoned.Load() && ctx.Err() == nil &&
+		now.Before(i.expiresAt) && selectedPoolObservationCurrent(i.observedAt, now)
 }
 
 // ObservedAt is the start of the underlying authenticated stock read.
@@ -91,8 +109,12 @@ func (s *SQLiteStore) ReviewSelectedExistingPool(ctx context.Context, p Selected
 		return none, ErrSelectedExistingPool
 	}
 	start := time.Now()
-	deadline := start.Add(selectedExistingPoolMaxAge)
-	if limit, ok := ctx.Deadline(); ok && limit.Sub(start) < selectedExistingPoolMaxAge {
+	if !selectedPoolObservationCurrent(seen.ObservedAt(), start) {
+		return none, ErrSelectedExistingPool
+	}
+	expires := start.Add(selectedExistingPoolMaxAge - start.Sub(seen.ObservedAt()))
+	deadline := expires
+	if limit, ok := ctx.Deadline(); ok && limit.Sub(start) < expires.Sub(start) {
 		deadline = start.Add(limit.Sub(start))
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
@@ -161,5 +183,5 @@ func (s *SQLiteStore) ReviewSelectedExistingPool(ctx context.Context, p Selected
 	if err != nil || s.runtimePathCheck() != nil || !current() {
 		return none, ErrSelectedExistingPool
 	}
-	return SelectedExistingPoolIdentity{pins: p, observedAt: seen.ObservedAt()}, nil
+	return SelectedExistingPoolIdentity{pins: p, store: s, observedAt: seen.ObservedAt(), expiresAt: expires}, nil
 }

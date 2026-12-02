@@ -179,3 +179,35 @@ settings observation for the same scope. The stable stock ownership fingerprint
 is not the full settings fingerprint. These checks do not establish a missing
 original receipt, qualify a protected writer, install placement/admission,
 or permit activation. There is no caller, new route, DB schema or write effect.
+
+### Selected-existing source join
+
+A separate uninstalled reviewer can now combine that corroboration with the
+original **repository registration** ACK and its confirmed readback. Its fixed
+inputs include the independent numeric GitHub repository/owner, exact scoped
+GARM repository/pool, original registration request, admitted host/profile,
+and previously reviewed disabled pool settings fingerprint and canonical
+stock template specification. That settings fingerprint is a comparison pin,
+not an acknowledgement, a writer revision or authority to see a different
+pool. A deployment lacking one of those independently qualified inputs
+cannot use this path.
+
+It reads the complete bounded committed registration journal, refuses any
+pending or unknown operation, and verifies the fresh admitted selection. Two
+pinned GitHub identity GETs bracket the authenticated stock v0.2.2 reads:
+`controller`, exact repository with its App/forge metadata, exact disabled
+pool, and the same controller again. Before each outbound read the guard
+checks the original management and admission paths, the held admission
+lineage, and the selected witness's original age against a monotonic cutoff.
+No subsequent read starts after a failed check, and a new local read cannot
+renew the original observation. The final check rereads both the journal
+and selection. These are timed observations, not a shared snapshot, writer
+exclusion, or detection of replacement followed by restoration between
+checks. Stock settings readback is never a substitute for the distinct
+original registration ACK.
+
+The selected-existing result has no pool-creation acknowledgement, durable
+stage ID, installed route, admission grant or activation authority. It
+does not become the creation-backed preactivation observation. Neither
+writes nor recovery are invoked, and there is no operator UI route,
+automatic credential selection, installed writer, or rollout in this slice.
