@@ -344,6 +344,9 @@ func checkStaticConfig(c configuration, provision bool) error {
 			}
 		}
 	}
+	if !validDisabledStageReviewConfiguration(a) {
+		return fail()
+	}
 	if a.EnableExperimentalGarmManagement && (!a.EnableExperimentalManagement || a.GarmManagement == nil) {
 		return fail()
 	}

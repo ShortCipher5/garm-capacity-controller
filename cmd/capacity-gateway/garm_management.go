@@ -32,8 +32,9 @@ type garmManagementConfiguration struct {
 	// Acknowledges separate installed qualification of ALL affected demand,
 	// including every pool/provider a managed repository balancer can select,
 	// not only the console's pool_ids. This field does not prove that graph.
-	QualifiedAdmissionRouting bool `json:"qualified_admission_routing"`
-	ExclusiveSettingsWriter   bool `json:"exclusive_settings_writer"`
+	QualifiedAdmissionRouting bool                                   `json:"qualified_admission_routing"`
+	ExclusiveSettingsWriter   bool                                   `json:"exclusive_settings_writer"`
+	DisabledPoolStageReview   *garmmanagement.DisabledPoolStageScope `json:"disabled_pool_stage_review,omitempty"`
 	// ExperimentalConditionalSettings opts the settings tuple writes
 	// (priority, max_runners, min_idle_runners) on repository-scoped pools
 	// into the native conditional API (If-Match + durable request receipts)
@@ -54,6 +55,9 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (
 		return nil, noop, nil
 	}
 	remote := config.GarmManagement
+	if !validDisabledStageReviewConfiguration(config) {
+		return nil, noop, adminview.ErrConfiguration
+	}
 	if remote.PolicyCapIntervalSeconds != 0 && !remote.ManagedSupervisor {
 		return nil, noop, adminview.ErrConfiguration
 	}
@@ -153,7 +157,11 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (
 		client.Close()
 		return nil, noop, adminview.ErrConfiguration
 	}
-	adapter, err := adminview.NewJournalledGarm(manager, config.EnableExperimentalGarmManagement, remote.PoolIDs, remote.RepositoryIDs)
+	var stageReviews []garmmanagement.DisabledPoolStageScope
+	if remote.DisabledPoolStageReview != nil {
+		stageReviews = append(stageReviews, *remote.DisabledPoolStageReview)
+	}
+	adapter, err := adminview.NewJournalledGarm(manager, config.EnableExperimentalGarmManagement, remote.PoolIDs, remote.RepositoryIDs, stageReviews...)
 	if err != nil {
 		if conditional != nil {
 			conditional.Close()
@@ -169,6 +177,24 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (
 		client.Close()
 		journal.Close()
 	}, nil
+}
+
+// The read-only route never adopts a writer/supervisor or a discovery credential.
+func validDisabledStageReviewConfiguration(a *adminConfiguration) bool {
+	if a == nil || a.GarmManagement == nil || a.GarmManagement.DisabledPoolStageReview == nil {
+		return true
+	}
+	m := a.GarmManagement
+	scope := m.DisabledPoolStageReview
+	if !scope.Valid() || m.DiscoveryOnly || m.ManagedSupervisor || a.EnableExperimentalGarmManagement || m.ExperimentalConditionalSettings {
+		return false
+	}
+	for _, id := range m.RepositoryIDs {
+		if id == scope.RepositoryID {
+			return true
+		}
+	}
+	return false
 }
 
 // validateGarmDiscoveryConfiguration is the shared static/runtime shape
