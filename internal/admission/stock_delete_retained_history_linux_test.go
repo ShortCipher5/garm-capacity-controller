@@ -4,6 +4,7 @@ package admission
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -12,8 +13,16 @@ import (
 )
 
 func TestOfflineStockDeleteHistoryKeepsOriginalReservationAfterRestart(t *testing.T) {
-	for _, outcome := range []string{"unknown", "failed", "succeeded"} {
-		t.Run(outcome, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, outcome           string
+		withoutDeleteAcceptance bool
+	}{
+		{"unknown", "unknown", false},
+		{"unknown without acceptance", "unknown", true},
+		{"failed", "failed", false},
+		{"succeeded", "succeeded", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var issued StockCreateHandleRecord
 			nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t,
 				func(t *testing.T, s *SQLiteStore, authority StockProviderAuthority, permit DispatchPermit) {
@@ -24,7 +33,8 @@ func TestOfflineStockDeleteHistoryKeepsOriginalReservationAfterRestart(t *testin
 					}
 					assertNoOfflineStockDeleteHistory(t, s, t.Context(), authority, issued.Handle)
 				}, nativeJobRetirementFollowUp{
-					outcome: outcome,
+					outcome:                 tc.outcome,
+					withoutDeleteAcceptance: tc.withoutDeleteAcceptance,
 					afterReopen: func(t *testing.T, s *SQLiteStore) {
 						ctx, authority := t.Context(), issued.Authority
 						before, err := s.ReadSnapshot(ctx)
@@ -32,7 +42,7 @@ func TestOfflineStockDeleteHistoryKeepsOriginalReservationAfterRestart(t *testin
 							t.Fatal(err)
 						}
 						v, err := s.LookupOfflineStockDeleteHistory(ctx, authority, issued.Handle)
-						if err != nil || v.TerminalOutcome != outcome || v.OutcomeObservedAt.IsZero() ||
+						if err != nil || v.TerminalOutcome != tc.outcome || v.OutcomeObservedAt.IsZero() ||
 							v.RetainedReservation != before.Reservations[issued.RequestKey].Request.Resources ||
 							v.RetainedReservation.Runners != 1 || before.Allocated.Global.Runners != 1 {
 							t.Fatalf("lost exact recorded outcome/charge after reopen: %+v %v", v, err)
@@ -55,7 +65,27 @@ func TestOfflineStockDeleteHistoryKeepsOriginalReservationAfterRestart(t *testin
 							t.Fatalf("offline diagnostic changed the ledger: %v", err)
 						}
 
-						if outcome != "unknown" {
+						if tc.withoutDeleteAcceptance {
+							claim, err := s.LookupNativeRetirementClaim(ctx, issued.PermitID, NativeRetireDelete)
+							if err != nil {
+								t.Fatal(err)
+							}
+							// Deliberately incomplete synthetic stored history: the
+							// journal asserts acceptance, without its exact receipt.
+							if err := s.transaction(ctx, func(tx *sql.Tx) error {
+								return sqliteAudit(tx, "native_retirement_recorded", claim.ID+":accepted", s.now())
+							}); err != nil {
+								t.Fatal(err)
+							}
+							assertNoOfflineStockDeleteHistory(t, s, ctx, authority, issued.Handle)
+							if snap, err := s.ReadSnapshot(ctx); err != nil ||
+								snap.Reservations[issued.RequestKey] != after.Reservations[issued.RequestKey] ||
+								snap.Allocated.Global != after.Allocated.Global {
+								t.Fatal("incomplete audit refusal did not retain original charge", err)
+							}
+							return
+						}
+						if tc.outcome != "unknown" {
 							return
 						}
 						backup, archivePath := filepath.Join(sqliteBackupDir(t), "source.db"), filepath.Join(sqliteBackupDir(t), "archive.db")

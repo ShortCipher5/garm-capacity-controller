@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, journal nativeidentity.ProtectedJournalObservation, policy nativeapi.Policy, terminalOutcome string) {
+func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, journal nativeidentity.ProtectedJournalObservation, policy nativeapi.Policy, terminalOutcome string, withoutDeleteAcceptance bool) {
 	t.Helper()
 	ctx := context.Background()
 	s := f.store
@@ -169,10 +169,16 @@ func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, jour
 		t.Fatal("stop operation reused for delete")
 	}
 	deleteID := "55555555-5555-4555-8555-555555555555"
-	if e = record(deleted, "accepted", deleteID); e != nil {
+	terminalID := deleteID
+	if withoutDeleteAcceptance {
+		if terminalOutcome != "unknown" {
+			t.Fatal("only an unknown outcome can lack acceptance in this fixture")
+		}
+		terminalID = ""
+	} else if e = record(deleted, "accepted", deleteID); e != nil {
 		t.Fatal(e)
 	}
-	if e = record(deleted, terminalOutcome, deleteID); e != nil {
+	if e = record(deleted, terminalOutcome, terminalID); e != nil {
 		t.Fatal(e)
 	}
 	if terminalOutcome != "succeeded" {
@@ -186,7 +192,7 @@ func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, jour
 	if e = s.checkNativeRetirements(ctx); e != nil {
 		t.Fatal(e)
 	}
-	if terminalOutcome == "unknown" {
+	if terminalOutcome == "unknown" && !withoutDeleteAcceptance {
 		rollback := errors.New("rollback tamper fixture")
 		if e := s.transaction(ctx, func(tx *sql.Tx) error {
 			old, e := nativeRetirementReceipt(tx, deleted.ID, "unknown")
@@ -215,7 +221,7 @@ func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, jour
 	if got, e := s.LookupNativeRetirementClaim(ctx, permit, NativeRetireDelete); e != nil || got != deleted {
 		t.Fatal("historical claim lookup", e)
 	}
-	if got, e := s.LookupNativeRetirementReceipt(ctx, deleted.ID, terminalOutcome); e != nil || got.Record.OperationID != deleteID {
+	if got, e := s.LookupNativeRetirementReceipt(ctx, deleted.ID, terminalOutcome); e != nil || got.Record.OperationID != terminalID {
 		t.Fatal("historical terminal lookup", e)
 	}
 	if got, e := s.LookupNativeRetirementClaim(ctx, permit, "create"); e == nil || got != (NativeRetirementClaim{}) {

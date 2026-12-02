@@ -61,12 +61,12 @@ func (s *SQLiteStore) LookupOfflineStockDeleteHistory(ctx context.Context, autho
 			return ErrStockDeleteHistory
 		}
 		var terminal NativeRetirementReceipt
-		for _, outcome := range []string{"failed", "succeeded", "unknown"} {
+		for _, outcome := range []string{"accepted", "failed", "succeeded", "unknown"} {
 			candidate, err := nativeRetirementReceipt(tx, claim.ID, outcome)
 			if errors.Is(err, sql.ErrNoRows) {
-				// A missing receipt itself is fine, but not when its exact
-				// recorded audit survives. Missing ancestors fail validation of
-				// any actual receipt and cannot produce a terminal observation.
+				// A missing receipt is not evidence of an effect. In particular,
+				// unknown can legitimately precede acceptance, but not when
+				// the audit records an accepted receipt absent from this view.
 				var recorded bool
 				if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM audit
 WHERE kind='native_retirement_recorded' AND request_key=?)`, claim.ID+":"+outcome).Scan(&recorded) != nil || recorded {
@@ -74,7 +74,13 @@ WHERE kind='native_retirement_recorded' AND request_key=?)`, claim.ID+":"+outcom
 				}
 				continue
 			}
-			if err != nil || !terminal.ObservedAt.IsZero() || candidate.ObservedAt.IsZero() {
+			if err != nil || candidate.ObservedAt.IsZero() {
+				return ErrStockDeleteHistory
+			}
+			if outcome == "accepted" {
+				continue
+			}
+			if !terminal.ObservedAt.IsZero() {
 				return ErrStockDeleteHistory
 			}
 			terminal = candidate
