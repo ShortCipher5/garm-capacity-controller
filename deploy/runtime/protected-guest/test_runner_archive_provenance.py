@@ -95,7 +95,9 @@ class ArchiveProvenanceTests(unittest.TestCase):
 
     def test_verified_archive_fd_is_same_byte_source_passed_to_v3_assembly_preflight(self):
         files = {fd: (30, fd, 800, 0, 0, 0, 17, 18) for fd in (4, 5, 6, 7)}
-        with patch.object(provenance, "_isolated"), patch.object(
+        with patch.object(provenance, "_isolated"), (
+            patch.object(provenance.time, "monotonic", return_value=100)
+        ), patch.object(
             provenance, "_measure", side_effect=lambda fd, *a, **k: files[fd],
         ), patch.object(provenance, "_identity", side_effect=lambda fd: files[fd]), patch.object(
             provenance, "_verify_process", return_value=raw(result()),
@@ -105,6 +107,8 @@ class ArchiveProvenanceTests(unittest.TestCase):
             self.assertEqual(answer.rootfs_sha256, opts()["image_pins"]["rootfs"])
             self.assertEqual(verifier.call_args.args[:4], (7, 4, 5, 6))
             self.assertEqual(assembly.call_args.kwargs["archive_fd"], 4)
+            self.assertEqual(verifier.call_args.args[-1], 100 + provenance.WALL)
+            self.assertEqual(assembly.call_args.kwargs["deadline"], 100 + provenance.WALL)
             self.assertEqual(assembly.call_args.args[-3:], (POLICY.archive_sha256, "2.338.2", 800))
             wrong = result()
             del wrong[0]["verificationResult"]["signature"]
@@ -148,9 +152,10 @@ class ArchiveProvenanceTests(unittest.TestCase):
         receipt |= {"source_commit": commit, "reviewed_lock_sha256": lock_pin, "init_sha256": digest,
                     "rootfs_sha256": digest, "metadata_sha256": digest, "boot_qualified": False,
                     "vendor_signature_verified_by_builder": False}
+        deadline = preflight_artifacts.time.monotonic() + 10
         calls = []
-        def measure(path):
-            calls.append(str(path))
+        def measure(path, *, deadline):
+            calls.append((str(path), deadline))
             return digest
 
         def verify(version):
@@ -158,22 +163,29 @@ class ArchiveProvenanceTests(unittest.TestCase):
                 Path("assembly"), Path("lock"), lock_pin, commit,
                 {"base_rootfs": Path("base"), "go_toolchain": Path("go")},
                 {"rootfs": digest, "metadata": digest}, pin, version, len(content), archive_fd=fd,
-                stage_lock_path=Path("stage"), stage_lock_pin=digest,
+                stage_lock_path=Path("stage"), stage_lock_pin=digest, deadline=deadline,
             )
 
         with patch.object(Path, "is_dir", return_value=True), patch.object(Path, "is_symlink", return_value=False), (
-            patch.object(preflight_artifacts, "read_json", side_effect=lambda path, _: (
+            patch.object(preflight_artifacts, "read_json", side_effect=lambda path, _, deadline: (
                 (lock_wire, lock) if str(path) == "lock" else (raw(receipt), receipt)
             ))
-        ), patch.object(preflight_artifacts, "digest", side_effect=measure), patch.multiple(
-                preflight_artifacts.assemble, read_stage_lock=lambda _: b"synthetic-stage",
-                prepare_v3=lambda *a: None, v3_receipt_fields=lambda *a: scoped,
+        ) as read_json, (
+            patch.object(preflight_artifacts, "read_bytes", return_value=b"synthetic-stage")
+        ) as read_stage, (
+            patch.object(preflight_artifacts, "digest", side_effect=measure)
+        ), patch.multiple(
+                preflight_artifacts.assemble, prepare_v3=lambda *a: None, v3_receipt_fields=lambda *a: scoped,
         ):
             with self.assertRaisesRegex(ValueError, "release or assembly"):
                 verify("2.338.1")
             self.assertFalse(calls)
             verify("2.338.2")
-            self.assertEqual(calls, ["base", "go", "assembly/rootfs.tar", "assembly/metadata.tar"])
+            self.assertEqual(calls, [(path, deadline) for path in
+                                     ("base", "go", "assembly/rootfs.tar", "assembly/metadata.tar")])
+            read_stage.assert_called_once_with(
+                Path("stage"), preflight_artifacts.assemble.MAX_LOCK_BYTES, deadline=deadline)
+            self.assertTrue(all(call.kwargs == {"deadline": deadline} for call in read_json.call_args_list))
             os.pwrite(fd, b"X", 0)
             with self.assertRaisesRegex(ValueError, "not bound to"):
                 verify("2.338.2")
