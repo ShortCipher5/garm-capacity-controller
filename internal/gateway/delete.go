@@ -33,11 +33,16 @@ type DeletionReceipt struct {
 	ReleasedAt time.Time
 }
 
-// Delete recognizes exact never-dispatched cancellation only. Physical retirement
-// is blocked: project-scoped absence reads do not establish job completion,
-// exclusive incarnation ownership, or a durable old-writer/post-delete fence.
-// No startup flag or provider request may turn that observation into authority.
-// Existing release tombstones are historical records, not safe deletion proof.
+// Delete recognizes exact never-dispatched cancellation and, when a trusted
+// retirement source is wired, routes physical retirement through it. The source
+// binds the original incarnation and feeds the durable release-once transaction,
+// which frees the shared slot only once every evidence boundary is met; until
+// then the allocation stays fully charged. Without a wired source, physical
+// retirement stays blocked: project-scoped absence reads do not establish job
+// completion, exclusive incarnation ownership, or a durable old-writer/post-delete
+// fence. No startup flag or provider request may turn an observation into
+// authority. Existing release tombstones are historical records, not safe
+// deletion proof.
 func (f *Facade) Delete(ctx context.Context, controller, pool, name string) (DeletionReceipt, error) {
 	if controller == "" || controller != f.controller || name == "" || strings.ContainsRune(name, 0) {
 		return DeletionReceipt{}, ErrPolicy
@@ -83,6 +88,12 @@ func (f *Facade) Delete(ctx context.Context, controller, pool, name string) (Del
 	}
 	// Persist only an incarnation-bound held intent. Missing original creation
 	// evidence fails closed; do not reconstruct it from the current name.
+	if f.retirement != nil {
+		// The trusted retirement source binds the original incarnation and feeds
+		// the durable release-once transaction. It holds, fully charged, until
+		// every evidence boundary is met; it never issues a name-based DELETE.
+		return f.retirement.retire(ctx, req)
+	}
 	if _, err := f.store.RequestRetirement(ctx, req); err != nil {
 		return DeletionReceipt{}, ErrUnavailable
 	}
