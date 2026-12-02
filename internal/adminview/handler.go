@@ -95,6 +95,7 @@ type Overview struct {
 	Events                       []Event        `json:"events"`
 }
 type Handler struct {
+	repositoryIdentityReader    repositoryIdentityReader
 	incusSetup                  *setupHandler
 	nativeAssets                map[string]NativeAssetsTarget
 	nativeAssetsHash            [32]byte
@@ -206,6 +207,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.serveCISizing(w, r, source)
 			return
 		}
+	}
+	if r.URL.Path == "/admin/api/v1/repository-identity-review" {
+		h.serveRepositoryIdentityReview(w, r)
+		return
 	}
 	if r.URL.Path == "/admin/api/v1/demand-observer-status" {
 		h.serveDemandObserver(w, r)

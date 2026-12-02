@@ -39,6 +39,9 @@ func checkStaticConfig(c configuration, provision bool) error {
 	if validateRetirement(c) != nil {
 		return fail()
 	}
+	if validateRepositoryIdentityReviewConfig(c) != nil {
+		return fail()
+	}
 	if validateCIHealthConfiguration(c) != nil {
 		return fail()
 	}

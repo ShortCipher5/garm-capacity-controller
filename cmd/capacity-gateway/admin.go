@@ -23,10 +23,11 @@ import (
 )
 
 type adminConfiguration struct {
-	IncusSetup                  *incusSetupConfiguration   `json:"incus_host_setup,omitempty"`
-	EnableIncusSetup            bool                       `json:"-"`
-	NativeAssets                *nativeAssetsConfiguration `json:"native_assets,omitempty"`
-	EnableNativeAssets          bool                       `json:"-"`
+	IncusSetup                  *incusSetupConfiguration              `json:"incus_host_setup,omitempty"`
+	EnableIncusSetup            bool                                  `json:"-"`
+	NativeAssets                *nativeAssetsConfiguration            `json:"native_assets,omitempty"`
+	EnableNativeAssets          bool                                  `json:"-"`
+	RepositoryIdentityReview    *demandobserver.RepositoryIdentityPin `json:"github_repository_review,omitempty"`
 	demandObserverRuntime       *demandobserver.Service
 	nativeRetirementRuntime     *nativecontroller.RetirementService
 	jobObserverRuntime          *jobobserver.Service
@@ -77,14 +78,15 @@ func newAdminServerWithCIHealth(config *adminConfiguration, store *admission.SQL
 // Optional data sources are owned by a startup instance, not a shared/reused
 // Admin configuration. Neither attachment creates a worker or opens a route.
 type adminStartupSources struct {
-	ciHealth   *adminview.CIHealthSnapshot
-	runnerDisk adminview.RunnerDiskHealthSource
+	ciHealth           *adminview.CIHealthSnapshot
+	runnerDisk         adminview.RunnerDiskHealthSource
+	repositoryIdentity *demandobserver.RepositoryIdentityReader
 }
 
 func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLiteStore, provision bool, sources adminStartupSources) (*http.Server, func(), error) {
 	noop := func() {}
 	if config == nil {
-		if sources.ciHealth != nil || sources.runnerDisk != nil {
+		if sources.ciHealth != nil || sources.runnerDisk != nil || sources.repositoryIdentity != nil {
 			return nil, noop, adminview.ErrConfiguration
 		}
 		return nil, noop, nil
@@ -131,6 +133,12 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 	}
 	if sources.runnerDisk != nil {
 		handler.SetRunnerDiskHealthSource(sources.runnerDisk)
+	}
+	if sources.repositoryIdentity != nil {
+		if err := handler.SetRepositoryIdentityReader(sources.repositoryIdentity); err != nil {
+			cleanup()
+			return nil, noop, err
+		}
 	}
 	handler.SetDemandObserver(config.demandObserverRuntime)
 	handler.SetJobObserver(config.jobObserverRuntime)

@@ -127,6 +127,9 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 	if err := validateRemoteRunnerDiskConfiguration(config); err != nil {
 		return err
 	}
+	if err := validateRepositoryIdentityReviewConfig(config); err != nil {
+		return err
+	}
 	if config.Admin != nil {
 		// Existing runtime fields belong only to this invocation. Never put
 		// them or optional read sources into the shared startup configuration.
@@ -330,7 +333,15 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 	if err != nil {
 		return err
 	}
+	repositoryIdentity, err := buildRepositoryIdentityReview(config, demandConfig)
+	if err != nil {
+		return err
+	}
 	sources := adminStartupSources{ciHealth: ciSnapshot}
+	if repositoryIdentity != nil {
+		sources.repositoryIdentity = repositoryIdentity
+		defer repositoryIdentity.Close()
+	}
 	if remoteDisk != nil {
 		sources.runnerDisk = remoteDisk
 		defer remoteDisk.Close()
