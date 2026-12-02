@@ -145,3 +145,37 @@ If the complete canonical audit, current source, or returned binding does not
 match, the local hold remains. A successful readback records only local
 confirmation; it does not replay creation, recognize an unacknowledged
 repository, permit activation, or clear any unrelated operation.
+
+## Selected existing-pool identity (uninstalled)
+
+The creation-backed route above requires an original pool-creation UUID
+acknowledgement. It does not treat a previously existing pool as having such
+an acknowledgement. Existing-pool promotion drafts must not be merged as if
+they supplied one to this route.
+
+The separate admission-ledger reader `ReviewSelectedExistingPool` verifies one
+prior independently pinned selection. It requires a fresh opaque read from a
+pinned managed supervisor, not the raw bearer path, and compares the exact GARM
+controller, repository and pool UUID, provider role, stable stock projection,
+immutable broker profile sequence, selected native domain, and its current
+protected host binding. The provider leaf is checked against the saved local
+profile, not established afresh by the stock observation. The active admission
+ledger must match its separately pinned public lineage fingerprint. A later
+profile revision is not silently substituted, even if its other fields match.
+Every historical selected-pool revision must match the same repository,
+source and full provider authority, including name and client leaf. The same
+requirement applies to same-repository sibling history except for each
+sibling's distinct pool UUID. Distinct sibling credentials remain unreviewed,
+even if their assignment is intentional; current heads alone cannot clear
+historical ambiguity. The query checks complete canonical history or refuses
+past the 65,536-audit-row limit. This is a committed read-only WAL snapshot,
+not writer exclusion. A concurrent writer can still change state after it.
+
+This is an uninstalled corroboration for a future read-only review. To report
+selected-existing preactivation, a caller still needs the original acknowledged
+GARM repository creation with its independent numeric GitHub repository and
+owner identities, current pinned GitHub reads and an exact disabled pool
+settings observation for the same scope. The stable stock ownership fingerprint
+is not the full settings fingerprint. These checks do not establish a missing
+original receipt, qualify a protected writer, install placement/admission,
+or permit activation. There is no caller, new route, DB schema or write effect.

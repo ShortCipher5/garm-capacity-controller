@@ -94,6 +94,12 @@ func sqliteBrokerPoolProfiles(tx *sql.Tx) (map[string]BrokerPoolProfile, error) 
 }
 
 func readBrokerPoolProfiles(tx *sql.Tx, ambiguousOwners map[string]bool) (map[string]BrokerPoolProfile, error) {
+	return readBrokerPoolProfilesVisited(tx, ambiguousOwners, nil)
+}
+
+// The optional visitor sees every canonical history revision, not just
+// current heads. It adds no authority and existing readers pass nil.
+func readBrokerPoolProfilesVisited(tx *sql.Tx, ambiguousOwners map[string]bool, visit func(BrokerPoolProfile)) (map[string]BrokerPoolProfile, error) {
 	out := map[string]BrokerPoolProfile{}
 	rows, err := tx.Query("SELECT record_sequence,pool,previous_sequence,payload,payload_hash FROM broker_pool_profiles ORDER BY record_sequence")
 	if err != nil {
@@ -125,6 +131,9 @@ func readBrokerPoolProfiles(tx *sql.Tx, ambiguousOwners map[string]bool) (map[st
 		}
 		if old := out[pool]; ambiguousOwners != nil && old.Sequence != 0 && (old.Repository != v.Repository || old.SourceIdentity != v.SourceIdentity || old.Authority.Controller != v.Authority.Controller) {
 			ambiguousOwners[pool] = true
+		}
+		if visit != nil {
+			visit(v)
 		}
 		out[pool] = v
 		if len(out) > 1000 {
