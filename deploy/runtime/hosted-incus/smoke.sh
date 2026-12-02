@@ -37,12 +37,14 @@ docker info --format '{{.ServerVersion}}' >/dev/null
 work=$(mktemp -d "$RUNNER_TEMP/garm-hosted-incus.XXXXXXXX")
 suffix=${work##*.}
 guest="garm-ci-${suffix,,}"
+other_guest="garm-ci-next-${suffix,,}"
 pool="garm-ci-dir-${suffix,,}"
 alias="garm-ci-image-${suffix,,}"
 project="garm-ci-project-${suffix,,}"
 endpoint=https://127.0.0.1:8443
 incus() { sudo timeout --kill-after=10s 45s incus "$@"; }
 owned_guest=false
+owned_other_guest=false
 owned_pool=false
 owned_alias=false
 owned_project=false
@@ -58,11 +60,18 @@ cleanup() {
   fi
   for cert in "${trusted_certs[@]}"; do incus config trust remove "$cert" >/dev/null || status=1; done
   if [[ $owned_guest == true ]]; then
-    incus delete "$guest" --project "$project" --force >/dev/null || status=1
+    if incus info "$guest" --project "$project" >/dev/null 2>&1; then
+      incus delete "$guest" --project "$project" --force >/dev/null || status=1
+    fi
     incus list --project "$project" --format=json | python3 -c '
 import json, sys
 if any(row.get("name") == sys.argv[1] for row in json.load(sys.stdin)):
     raise SystemExit("disposable guest still present")' "$guest" || status=1
+  fi
+  if [[ $owned_other_guest == true ]]; then
+    if incus info "$other_guest" --project "$project" >/dev/null 2>&1; then
+      incus delete "$other_guest" --project "$project" --force >/dev/null || status=1
+    fi
   fi
   if [[ $owned_project == true ]]; then
     incus project delete "$project" >/dev/null || status=1
@@ -97,11 +106,12 @@ fingerprint=$(incus image info images:alpine/3.22 | awk '/^Fingerprint: / { prin
 [[ $fingerprint =~ ^[0-9a-f]{64}$ ]]
 sudo timeout --kill-after=10s 150s incus image copy "images:$fingerprint" local: --alias "$alias" >/dev/null
 owned_alias=true
-incus project create "$project" -c features.images=false >/dev/null
+incus project create "$project" -c features.images=false -c limits.containers=1 >/dev/null
 owned_project=true
+# Names are now owned even if CREATE returns without a usable reply.
+owned_guest=true
 incus init "$fingerprint" "$guest" --storage "$pool" --project "$project" --no-profiles \
   -c limits.cpu=1 -c limits.memory=256MiB >/dev/null
-owned_guest=true
 incus query "/1.0/instances/$guest?project=$project" | python3 -c '
 import json, sys
 instance = json.load(sys.stdin)
@@ -161,3 +171,32 @@ timeout --kill-after=20s 1200s deploy/runtime/test.sh
 incus query "/1.0/instances/$guest/state?project=$project" > "$work/after.json"
 python3 deploy/runtime/hosted-incus/check-state.py "$work/before.json" "$work/after.json"
 echo 'PASS isolated stock GARM/gateway specimen and one real Incus guest coexist'
+
+# Exercise Incus's independent backstop on a real daemon. This is an
+# instance-level probe; no GARM admission controller or GitHub job participates.
+[[ $(incus project get "$project" limits.containers) == 1 ]]
+original_uuid=$(incus config get "$guest" volatile.uuid --project "$project")
+[[ $original_uuid =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]
+# Record ownership before each create so a CLI timeout cannot leave a fixture
+# unconsidered during cleanup. The names are exclusive to our new project.
+owned_other_guest=true
+if incus init "$fingerprint" "$other_guest" --storage "$pool" --project "$project" --no-profiles \
+  -c limits.cpu=1 -c limits.memory=256MiB >"$work/cap-probe.log" 2>&1; then
+  echo 'Second guest was accepted above the disposable project cap' >&2
+  exit 1
+fi
+grep -Eiq 'maximum number of (instances of type "?container|containers)' "$work/cap-probe.log"
+[[ $(incus list --project "$project" --format csv -c n) == "$guest" ]]
+owned_other_guest=false
+incus stop "$guest" --project "$project"
+incus delete "$guest" --project "$project"
+remaining=$(incus list --project "$project" --format csv -c n)
+[[ -z $remaining ]]
+# Use the same name to prove identity is not a name-based property.
+incus init "$fingerprint" "$guest" --storage "$pool" --project "$project" --no-profiles \
+  -c limits.cpu=1 -c limits.memory=256MiB >/dev/null
+replacement_uuid=$(incus config get "$guest" volatile.uuid --project "$project")
+[[ $replacement_uuid =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]
+[[ $replacement_uuid != "$original_uuid" ]]
+[[ $(incus list --project "$project" --format csv -c n) == "$guest" ]]
+echo 'PASS disposable Incus cap denied the second guest, reopened after deletion, and assigned a fresh UUID to the reused name'
