@@ -111,3 +111,37 @@ disposable conditional source transaction and its exact original receipt;
 it does not establish real writer exclusion, live admission membership,
 GARM/Incus activation, or rollback protection. There is no browser or
 runtime activation path and no credential or schema change.
+
+## Operator recovery for an already acknowledged registration
+
+This is off by default. It uses the same configured GitHub repository review,
+one allowlisted GARM repository UUID, and the exact original management
+journal request ID in `admin.garm_management.original_registration_recovery_request_id`.
+The local admin also needs its protected, separate `management_token_file`.
+Do not supply a repository name or reconstruct a request ID from a name. If
+preactivation review is configured too, both actions must refer to the same
+original request. Recovery does not require a disabled pool to already exist.
+
+This option is rejected with GARM write, managed-supervisor, discovery-only
+or conditional-write modes. It does not switch on ordinary management.
+The GARM settings page offers the action only while the configured original
+request has a recorded acknowledgement and unconfirmed readback. A read token
+may see that it is available; only the separate authenticated operator can
+submit the same-origin confirmation request for the exact configured
+original request. The handler requires an empty request body (a short,
+bounded clean EOF on HTTP/2) and rejects declared request trailers. Go does
+not expose undeclared HTTP/2 trailers to this handler, and trailer fields are
+not inputs to this action. A stale condition fails before reading either
+source.
+
+The readback performs fixed authenticated HTTPS GETs only. It checks stock
+GARM v0.2.2 and the exact controller on both sides of reading the original
+acknowledged repository UUID, matching GARM's configured GitHub App
+credential record ID, name, type, and GitHub.com forge configuration. This
+does not establish the upstream App installation ID. The stock observation
+is bracketed by independently pinned GitHub numeric identity reads. The existing stock GARM credential may be an admin token; this adapter
+cannot dispatch writes and does not turn the token into an upstream read role.
+If the complete canonical audit, current source, or returned binding does not
+match, the local hold remains. A successful readback records only local
+confirmation; it does not replay creation, recognize an unacknowledged
+repository, permit activation, or clear any unrelated operation.

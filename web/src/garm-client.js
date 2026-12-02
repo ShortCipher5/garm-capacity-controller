@@ -34,6 +34,15 @@ export function validateGarm(value) {
   }
   if(value.policy_cap_reconciler!==undefined)validatePolicyCapStatus(value.policy_cap_reconciler);
   if(value.managed_history_available!==undefined && typeof value.managed_history_available!=="boolean")throw new Error("The server returned unsupported managed writer history availability.");
+  if (value.pending?.original_ack_readback_available !== undefined &&
+      (value.pending.original_ack_readback_available !== true ||
+       value.pending.registration_origin_recovery !== "recent_history_ack_readback_unconfirmed" ||
+       value.pending.kind !== "repository" || value.write_blocked !== true || value.writes_enabled ||
+       value.settings.writes_enabled || value.pending.resolution_available !== false ||
+       !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value.pending.request_id) ||
+       !["pending", "unknown"].includes(value.pending.state))) {
+    throw new Error("The server returned unsupported original registration recovery availability.");
+  }
   if (value.pending?.original_receipt_required !== undefined &&
       (value.pending.original_receipt_required !== true || value.pending.kind !== "pool" ||
        value.write_blocked !== true || value.pending.resolution_available !== false ||
@@ -60,6 +69,30 @@ export function validateRepositoryPreactivation(value) {
     throw new Error("The server returned unsupported repository preactivation evidence.");
   }
   return value;
+}
+export async function confirmOriginalRegistrationReadback(token, requestID, {signal, fetcher = globalThis.fetch} = {}) {
+  if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
+  if (typeof requestID !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(requestID) ||
+      requestID === "00000000-0000-0000-0000-000000000000") throw new Error("Refresh and review the original request.");
+  let response;
+  try {
+    response = await fetcher.call(globalThis, "/admin/api/v1/garm/repository-original-ack-readback", {
+      method:"POST", headers:{Authorization:"Bearer "+token, "If-Match":'"'+requestID+'"', Accept:"application/json"},
+      signal, credentials:"omit", cache:"no-store", redirect:"error",
+    });
+  } catch {
+    throw new Error("Local recovery result not confirmed. Refresh journal status.");
+  }
+  if (response.status === 401) throw new Error("Management token rejected.");
+  if (response.status === 412) throw new Error("Original request changed. Refresh journal status.");
+  if (!response.ok || signal?.aborted) throw new Error("Local recovery result not confirmed. Refresh journal status.");
+  let view;
+  try { view=await response.json(); } catch { throw new Error("Local recovery result not confirmed. Refresh journal status."); }
+  if (signal?.aborted || !object(view) || Object.keys(view).length!==2 ||
+      view.recorded_original_ack_readback!==true || view.activation_allowed!==false) {
+    throw new Error("Local recovery result not confirmed. Refresh journal status.");
+  }
+  return view;
 }
 export async function applyGarmChange(token, kind, change, { signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");

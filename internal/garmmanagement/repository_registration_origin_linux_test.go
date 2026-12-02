@@ -54,6 +54,11 @@ func (w *registrationWriterFixture) readExact(_ context.Context, id string) (reg
 
 func originFixture(t *testing.T, j *Journal, remote interface{ ManagementIdentity() string }, alternateLocator ...string) (*demandobserver.RepositoryIdentityReader, registrationOriginScope, *registrationWriterFixture, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
+	return originFixtureAtAuthority(t, j, remote, "github.example", alternateLocator...)
+}
+
+func originFixtureAtAuthority(t *testing.T, j *Journal, remote interface{ ManagementIdentity() string }, authority string, alternateLocator ...string) (*demandobserver.RepositoryIdentityReader, registrationOriginScope, *registrationWriterFixture, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
 	var calls, switchAt atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.URL.Path != "/repos/team/repo" || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "Bearer fixture-only-read" {
@@ -80,7 +85,7 @@ func originFixture(t *testing.T, j *Journal, remote interface{ ManagementIdentit
 	if len(alternateLocator) == 1 {
 		locator = alternateLocator[0]
 	}
-	gr := "github.example"
+	gr := authority
 	cfg := demandobserver.Config{Enabled: true, GitHubEndpoint: server.URL, GitHubAuthority: gr, GitHubTokenFile: key, GitHubCAFile: ca,
 		Repositories:   []demandrepair.Repository{{GarmID: locator, Host: gr, Owner: "team", Name: "repo"}},
 		CheckpointPath: filepath.Join(dir, "unused"), InitialFrom: time.Now().Add(-time.Hour), IntervalSeconds: 60, MaxBackoffSeconds: 90}

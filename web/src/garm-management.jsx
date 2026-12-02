@@ -12,7 +12,7 @@ import { GarmConflictDetails } from "./garm-conflict.jsx";
 import { preserveDraftWithLatestInventory, retainGarmDraftConflict, invalidateGarmInventories } from "./garm-observation.js";
 import { garmSettingsChanged } from "./garm-sync.js";
 import { canResolvePendingPoolWrite, pendingWriteRecoveryGuidance } from "./garm-recovery.js";
-import { applyGarmChange, resolveGarmPending } from "./garm-client.js";
+import { applyGarmChange, resolveGarmPending, confirmOriginalRegistrationReadback } from "./garm-client.js";
 import { canEditGarm, GarmSettingsPresentation, GarmPoolInventory } from "./garm-discovery.jsx";
 
 export function GarmManagement({ read, readEntities, readEntityPools, readRepositoryPreactivation }) {
@@ -24,13 +24,14 @@ export function GarmManagement({ read, readEntities, readEntityPools, readReposi
   const [historicalPending,setHistoricalPending] = useState(null);
   const lastObservation = useRef(null);
   const dirty = useRef(false), latestLoad = useRef(null);
-  const resolutionToken = useRef(null);
+  const resolutionToken = useRef(null), originalRecoveryToken = useRef(null);
   const active = useRef(null), token = useRef(null), mounted = useRef(true), uncertain = useRef(false), readGeneration=useRef(0);
-  useEffect(() => { mounted.current=true; return () => { mounted.current=false; readGeneration.current++; active.current?.abort(); if(resolutionToken.current) resolutionToken.current.value=""; if(token.current) token.current.value=""; }; }, []);
+  useEffect(() => { mounted.current=true; return () => { mounted.current=false; readGeneration.current++; active.current?.abort(); if(resolutionToken.current) resolutionToken.current.value=""; if(originalRecoveryToken.current) originalRecoveryToken.current.value=""; if(token.current) token.current.value=""; }; }, []);
   async function load(background=false) {
     if(active.current || busy || (background && !snapshot)) return;
     const generation=++readGeneration.current;setBusy(true);
     if(resolutionToken.current)resolutionToken.current.value="";
+    if(originalRecoveryToken.current)originalRecoveryToken.current.value="";
     if(!background){setFormEpoch(value=>value+1);setMessage("");dirty.current=false;setDraftDirty(false);setReview(null);if(token.current)token.current.value="";}
     try {
       const next=await read();
@@ -114,6 +115,34 @@ export function GarmManagement({ read, readEntities, readEntityPools, readReposi
     } catch(error) { if(mounted.current){setMessage(error.message);if(error.message.includes("outcome")||error.message.includes("confirmation")){uncertain.current=true;}} }
     finally {clearTimeout(timeout);active.current=null;if(mounted.current)setBusy(false);}
   }
+  async function confirmOriginalReadback(event) {
+    event.preventDefault();
+    if(active.current || busy || needsRefresh || syncError || snapshot?.pending?.original_ack_readback_available !== true) return;
+    const credential=originalRecoveryToken.current?.value || "";
+    if(originalRecoveryToken.current) originalRecoveryToken.current.value="";
+    const controller=new AbortController(); active.current=controller; setBusy(true); setMessage("");
+    const timeout=setTimeout(()=>controller.abort(),10000);
+    try {
+      await confirmOriginalRegistrationReadback(credential,snapshot.pending.request_id,{signal:controller.signal});
+      if(!mounted.current) return;
+      setMessage("Original acknowledgement readback recorded in the local journal. No upstream settings changed.");
+      try {
+        const fresh=await read();
+        if(mounted.current) setSnapshot(fresh);
+      } catch {
+        if(mounted.current) {
+          setHistoricalPending(historicalPendingReference(snapshot));
+          setSnapshot(null); setSyncError(true); setNeedsRefresh(true);
+          setMessage("Readback was recorded, but the latest journal status is unavailable. Refresh Garm settings.");
+        }
+      }
+    } catch(error) {
+      if(mounted.current) {
+        setMessage(error.message);
+        if(error.message.includes("Refresh journal")) setNeedsRefresh(true);
+      }
+    } finally { clearTimeout(timeout);active.current=null;if(mounted.current)setBusy(false); }
+  }
   const choices=snapshot?(kind==="pool"?snapshot.settings.pools:snapshot.settings.repositories):[], selected=choices.find((v)=>v.id===target);
   const stale=review && (review.kind==="pool"?snapshot?.settings.pools:snapshot?.settings.repositories)?.find((v)=>v.id===review.change.target)?.fingerprint!==review.change.fingerprint;
   const reductionOnly=maximumReductionOnly(snapshot);
@@ -147,7 +176,11 @@ export function GarmManagement({ read, readEntities, readEntityPools, readReposi
     {snapshot && !snapshot.discovery_only && !snapshot.settings_available && <p className="error">Remote settings are unavailable. The last available writer status is shown; editing stays disabled.</p>}
     {snapshot?.write_blocked && <p className="error">{snapshot.pending ? "A durable pending or unknown operation blocks Garm writes." : "Garm writes are blocked."} Reading fresh state does not fence a delayed write and cannot safely clear this block.</p>}
     {snapshot?.pending && <div><p>Unresolved request {snapshot.pending.request_id}: {snapshot.pending.kind} / {snapshot.pending.target}</p>
-      {canResolvePendingPoolWrite(snapshot) ? <form onSubmit={resolvePendingWrite}>
+      {snapshot?.pending?.original_ack_readback_available === true ? <form onSubmit={confirmOriginalReadback}>
+        <p>Verify the original acknowledged registration by its exact UUID. Only a matching readback can update the local journal. This will not create a repository or activate a pool.</p>
+        <label>Registration readback management token<input ref={originalRecoveryToken} type="password" autoComplete="off" spellCheck={false} required disabled={busy||syncError||needsRefresh}/></label>
+        <button className="quiet" type="submit" disabled={busy||syncError||needsRefresh}>Verify original registration readback</button>
+      </form> : canResolvePendingPoolWrite(snapshot) ? <form onSubmit={resolvePendingWrite}>
         <p>Attempt exact receipt-based resolution. An uncertain result remains blocked; this is not a fresh settings edit.</p>
         <label>Resolution management token<input ref={resolutionToken} type="password" autoComplete="off" spellCheck={false} disabled={busy||syncError||needsRefresh||!canEditGarm(snapshot)} required /></label>
         <button className="quiet" type="submit" disabled={busy||syncError||needsRefresh||!canEditGarm(snapshot)}>Resolve pending write</button>

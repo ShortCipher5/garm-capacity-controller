@@ -233,7 +233,7 @@ func checkStaticConfig(c configuration, provision bool) error {
 	if _, e = securefiles.LoadTLS(a.TLS); e != nil {
 		return fail()
 	}
-	needsWrite := a.EnableExperimentalManagement || a.EnableExperimentalOnboardingProbes
+	needsWrite := a.EnableExperimentalManagement || a.EnableExperimentalOnboardingProbes || originalRegistrationRecoveryConfigured(a)
 	if needsWrite != (a.ManagementTokenFile != "") {
 		return fail()
 	}
