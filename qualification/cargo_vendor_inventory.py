@@ -18,6 +18,7 @@ import os
 import re
 import stat
 import tomllib
+import zlib
 
 
 ORIGIN = "registry+https://github.com/rust-lang/crates.io-index"
@@ -39,6 +40,9 @@ _CHECKSUM_COMMENT = (
     "This file only protects against accidental modifications. "
     "It is not a security mechanism and does not protect against malicious changes."
 )
+_TAR_BLOCK = 512
+_TAR_ZERO = b"\0" * _TAR_BLOCK
+_ARCHIVE_HARD_LIMITS = (32 << 20, 64 << 20, 8192)  # one archive at a time
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +50,20 @@ class ReviewedRegistryIndex:
     name: str
     raw: bytes
     reviewed_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class HeldRegistryArchive:
+    name: str
+    version: str
+    file_fd: int
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveInventoryBudget:
+    compressed_bytes: int
+    expanded_bytes: int
+    entries: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,6 +263,175 @@ def _walk(directory, prefix, device, budget, found, checksum_docs):
     _need(seen and _fingerprint(os.fstat(directory)) == _fingerprint(start), "empty or changed vendor directory")
 
 
+def _tree_digest(files):
+    # Manifest v1: sorted [path, executable bits, size, sha256] in canonical ASCII JSON.
+    descriptor_bytes = json.dumps(sorted(files), ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(b"garm/cargo-vendor-tree/v1\0" + descriptor_bytes).hexdigest()
+
+
+def _held_archive_bytes(fd, expected_archive_digest, budget):
+    descriptor = os.dup(fd)
+    try:
+        info = os.fstat(descriptor)
+        _need(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not info.st_mode & 0o7000
+              and 0 < info.st_size <= _ARCHIVE_HARD_LIMITS[0], "unexpected held .crate extent or type")
+        _charge(budget, 0, info.st_size)
+        raw, digest = bytearray(), hashlib.sha256()
+        while len(raw) < info.st_size:
+            data = os.pread(descriptor, min(_BLOCK, info.st_size - len(raw)), len(raw))
+            _need(bool(data), "held .crate ended early")
+            raw.extend(data)
+            digest.update(data)
+        _need(not os.pread(descriptor, 1, len(raw)) and _fingerprint(os.fstat(descriptor)) == _fingerprint(info),
+              "held .crate changed during read")
+        _need(hmac.compare_digest(digest.hexdigest(), expected_archive_digest),
+              "held .crate digest differs from frozen registry")
+        # No decompressor sees bytes until the compressed archive passes the exact pin.
+        return raw
+    finally:
+        os.close(descriptor)
+
+
+def _octal(field, *, blank_zero=False):
+    if blank_zero and not any(field):
+        return 0
+    match = re.fullmatch(rb" *([0-7]+)[\0 ]+", field)
+    _need(match, "unreviewed .crate numeric metadata")
+    return int(match[1], 8)
+
+
+def _nul_field(field):
+    value, _, tail = field.partition(b"\0")
+    _need(not any(tail), "unreviewed .crate name encoding")
+    return value
+
+
+def _tar_member(header, prefix):
+    _need(_octal(header[148:156]) == sum(header[:148]) + 256 + sum(header[156:]),
+          "invalid .crate header checksum")
+    kind = header[156:157]
+    _need(kind in (b"0", b"5") and not any(header[157:257]),
+          "unreviewed .crate member type or extension")
+    mode, size = _octal(header[100:108]), _octal(header[124:136])
+    _need(_octal(header[108:116], blank_zero=True) == _octal(header[116:124], blank_zero=True) == 0,
+          "unreviewed .crate owner")
+    _octal(header[136:148], blank_zero=True)
+    _need(not any(header[265:329]), "unreviewed .crate owner name")
+    for start in (329, 337):
+        _need(_octal(header[start:start + 8], blank_zero=True) == 0, "unreviewed .crate device metadata")
+    name = _nul_field(header[:100])
+    _need(name, "missing .crate member name")
+    magic = header[257:265]
+    if magic == b"ustar\0" + b"00":
+        parent = _nul_field(header[345:500])
+        _need(not any(header[500:]), "unreviewed .crate tar padding")
+        if parent:
+            name = parent + b"/" + name
+    else:
+        _need(magic == b"ustar  \0" and not any(header[345:]), "unreviewed .crate GNU metadata")
+    # No lossy decoding/path normalization: this is the intersection with Cargo's
+    # Linux no-rewrite regular-file semantics, not its permissive tar grammar.
+    directory = kind == b"5"
+    if directory and name.endswith(b"/"):
+        name = name[:-1]
+    parts = tuple(name.decode("utf-8", "strict").split("/"))
+    _need(parts[0] == prefix and (directory or len(parts) > 1) and len(parts) <= 33,
+          "member outside exact .crate identity or path bounds")
+    relative = parts[1:]
+    _need(".cargo-ok" not in relative[:-1], "unsupported .crate source-cache directory")
+    _need(not relative or relative[0] != _CHECKSUM_NAME, ".crate includes generated Cargo checksum path")
+    for part in relative:
+        _leaf_name(part)
+        _need(not any(ord(c) < 32 or ord(c) == 127 for c in part), "unsupported .crate path")
+    _need(len("/".join(relative).encode("utf-8")) <= 512, "unsupported .crate path extent")
+    _need((directory and mode == 0o755 and size == 0) or (not directory and mode in (0o644, 0o755)),
+          "unreviewed .crate member mode or size")
+    return relative, directory, mode, size
+
+
+def _archive_in_vendor(path):
+    # Pinned Cargo cargo_vendor::vendor_this and sources::registry::unpack.
+    return not path or (
+        ".git" not in path and path[-1] not in (".cargo-ok", ".gitattributes", ".gitignore")
+    )
+
+
+def _archive_tree(raw, name, version, budget):
+    capacity = min(_ARCHIVE_HARD_LIMITS[1], budget[1])
+    reader = zlib.decompressobj(wbits=31)  # exactly one gzip member, including CRC and ISIZE
+    try:
+        unpacked = reader.decompress(raw, capacity + 1)
+    except zlib.error:
+        raise ValueError("invalid held .crate compression") from None
+    _need(len(unpacked) <= capacity and reader.eof and not reader.unused_data and not reader.unconsumed_tail,
+          "incomplete, multiple or oversized held .crate stream")
+    _charge(budget, 1, len(unpacked))
+    _need(len(unpacked) >= 2 * _TAR_BLOCK and len(unpacked) % _TAR_BLOCK == 0,
+          "invalid .crate tar extent")
+    buf = memoryview(unpacked)
+    prefix = f"{name}-{version}"
+    # Reject duplicates and file/dir conflicts across *all* entries, even
+    # Cargo-filtered entries. Store only explicit directories and needed parents.
+    seen, dirs, parents, observed_parents, files = set(), set(), set(), set(), []
+    pos, entries = 0, 0
+    while pos < len(buf):
+        header = bytes(buf[pos:pos + _TAR_BLOCK])
+        pos += _TAR_BLOCK
+        if header == _TAR_ZERO:
+            _need(len(buf) - pos >= _TAR_BLOCK and not any(buf[pos:]), "invalid .crate closing padding")
+            break
+        _charge(budget, 2, 1)
+        entries += 1
+        _need(entries <= _ARCHIVE_HARD_LIMITS[2], "held .crate entry count exceeds per-archive limit")
+        path, directory, mode, size = _tar_member(header, prefix)
+        _need(path not in seen and (directory or path not in parents), "repeated or conflicting .crate path")
+        seen.add(path)
+        if directory:
+            dirs.add(path)
+        own_parents = {path[:i] for i in range(len(path))}
+        _need(not ((own_parents & seen) - dirs), "conflicting .crate parent entry")
+        parents.update(own_parents)
+        padded = (size + _TAR_BLOCK - 1) // _TAR_BLOCK * _TAR_BLOCK
+        _need(pos + padded <= len(buf) and not any(buf[pos + size:pos + padded]),
+              "invalid .crate member extent or padding")
+        if not directory and _archive_in_vendor(path):
+            # Cargo's direct Linux registry extraction applies mode & ~umask.
+            # This profile requires producer umask 022; it masks no exec bits.
+            files.append(("/".join(path), mode & 0o111, size, hashlib.sha256(buf[pos:pos + size]).hexdigest()))
+            observed_parents.update(own_parents)
+        pos += padded
+    else:
+        raise ValueError("missing .crate closing padding")
+    _need(files and not {d for d in dirs if _archive_in_vendor(d)} - observed_parents
+          and any(row[0] == "Cargo.toml" for row in files),
+          "missing .crate source, manifest or nonempty vendor directories")
+    return _tree_digest(files)
+
+
+def _crosscheck_archives(archives, limits, locked, trees):
+    _need(type(limits) is ArchiveInventoryBudget and all(
+        type(value) is int and 0 < value <= cap for value, cap in (
+            (limits.compressed_bytes, 1 << 30), (limits.expanded_bytes, 4 << 30), (limits.entries, 262144),
+        )
+    ), "explicit held .crate inventory budgets required")
+    _need(type(archives) is tuple and len(archives) == len(locked), "exact held .crate set required")
+    by_key = {}
+    for archive in archives:
+        _need(type(archive) is HeldRegistryArchive and _valid_name(archive.name)
+              and _valid_version(archive.version) and (archive.name, archive.version) in locked
+              and (archive.name, archive.version) not in by_key
+              and type(archive.file_fd) is int and 3 <= archive.file_fd <= (1 << 31) - 1,
+              "unexpected held .crate identity")
+        by_key[archive.name, archive.version] = archive
+    budget = [limits.compressed_bytes, limits.expanded_bytes, limits.entries]
+    for key in sorted(locked):
+        raw = _held_archive_bytes(by_key[key].file_fd, locked[key], budget)
+        derived = _archive_tree(raw, *key, budget)
+        _need(hmac.compare_digest(derived, trees[key].independently_reviewed_tree_sha256),
+              "held .crate source tree differs from independent source pin")
+        del raw
+
+
 def _vendor(directory_fd, archive_sha, expected_tree, budget):
     descriptor = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                          dir_fd=directory_fd)
@@ -266,12 +453,8 @@ def _vendor(directory_fd, archive_sha, expected_tree, budget):
           and _sha(document["package"]) and hmac.compare_digest(document["package"], archive_sha)
           and type(document["files"]) is dict and document["files"] == {r[0]: r[3] for r in files},
           "Cargo vendor checksum does not match registry and measured files")
-    # Manifest v1: sorted [exact decoded relative path, executable bits,
-    # size, sha256] arrays in canonical ASCII JSON. The independently pinned
-    # source-derived inventory must use the same definition. The generated
-    # .cargo-checksum.json is compared semantically and never used as authority.
-    descriptor_bytes = json.dumps(sorted(files), ensure_ascii=True, separators=(",", ":")).encode("ascii")
-    digest = hashlib.sha256(b"garm/cargo-vendor-tree/v1\0" + descriptor_bytes).hexdigest()
+    # The generated .cargo-checksum.json is only a consistency check.
+    digest = _tree_digest(files)
     _need(hmac.compare_digest(digest, expected_tree), "vendor tree differs from independent source pin")
     return digest
 
@@ -279,8 +462,19 @@ def _vendor(directory_fd, archive_sha, expected_tree, budget):
 def observe_cargo_sources(
     raw_lock: bytes, *, reviewed_lock_sha256: str, indexes: tuple[ReviewedRegistryIndex, ...],
     vendor_trees: tuple[HeldVendorTree, ...], max_index_bytes: int, max_entries: int, max_file_bytes: int,
+    held_archives: tuple[HeldRegistryArchive, ...] | None = None,
+    archive_budget: ArchiveInventoryBudget | None = None,
 ) -> tuple[ObservedCargoSource, ...]:
-    """Observe exact locked inputs without certifying resolver closure or an installation."""
+    """Observe exact locked inputs without certifying resolver closure or an installation.
+
+    The optional archive cross-check requires the entire locked set. It models
+    only plain regular GNU/USTAR for a fresh `cargo vendor --versioned-dirs
+    --locked` with umask 022 in a trusted case-sensitive Linux filesystem.
+    Refuse long-name/PAX/sparse/link extensions and inconsistent directories.
+    This is not a model of Cargo fallback copies or every valid Cargo archive. It uses the
+    already authenticated index/lock checksum, never a .crate's own metadata
+    as a content pin. Independent reviewed v1 tree pins remain required.
+    """
     _need(all(type(n) is int and 0 < n <= cap for n, cap in (
         (max_index_bytes, 192 << 20), (max_entries, 262144), (max_file_bytes, 4 << 30),
     )), "explicit reviewed inventory budgets required")
@@ -303,6 +497,8 @@ def observe_cargo_sources(
     roots = set()
     result = []
     try:
+        if held_archives is not None or archive_budget is not None:
+            _crosscheck_archives(held_archives, archive_budget, locked, trees)
         for key in sorted(locked):
             tree = trees[key]
             info = os.fstat(tree.directory_fd)
