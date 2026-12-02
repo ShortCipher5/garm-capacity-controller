@@ -1,4 +1,5 @@
 import { usageScope } from "./usage-client.js";
+import { followHistory, watchUsage } from "./usage-follow.js";
 import {NativeEnrollment} from "./native-enrollment.jsx";
 import {OverheadCollection} from "./overhead-collection.jsx";
 import { SSHTargetRegistration } from "./ssh-targets.jsx";
@@ -16,23 +17,90 @@ import { UsageChart, USAGE_DIMENSIONS, formatSampleAge } from "./usage-chart.jsx
 const fmt = (n) => n.toLocaleString();
 const date = (value) => new Date(value).toLocaleString();
 const total = (value, unit) => (value === undefined ? `unknown ${unit}` : `${fmt(value)} ${unit}`);
-export function UsagePanel({ host, readUsage }) {
+export function UsagePanel({ host, readUsage, follow, onFollow, activeFollow }) {
   const [samples, setSamples] = useState(undefined);
   const [error, setError] = useState("");
   const [dimension, setDimension] = useState(USAGE_DIMENSIONS[0][0]);
   const [source, setSource] = useState("");
+  const [followState, setFollowState] = useState("");
+  const panel = useRef(null);
+  const initial = useRef(null);
+  const followFailure = useRef(false);
+  const latest = useRef(undefined);
   useEffect(() => {
     let cancelled = false;
     const controller = new AbortController();
-    setSamples(undefined);
+    initial.current = controller;
+    if (!latest.current?.length) setSamples(undefined);
     setError("");
     readUsage(host, { limit: 500, order: "recent", signal: controller.signal })
-      .then((history) => { if (!cancelled) setSamples(history); })
-      .catch((failure) => { if (!cancelled && !controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Usage history is unavailable."); });
+      .then((history) => {
+        if (cancelled) return;
+        const next = followHistory(latest.current, history);
+        if (next.state === "unavailable" && latest.current?.length) {
+          setError("No valid newer usage history is available. Showing the last recorded observations.");
+          return;
+        }
+        latest.current = next.samples ?? [];
+        setSamples(latest.current);
+      })
+      .catch((failure) => { if (!cancelled && !controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Usage history is unavailable."); })
+      .finally(() => { if (initial.current === controller) initial.current = null; });
     return () => { cancelled = true; controller.abort(); };
   }, [host, readUsage]);
+
+  useEffect(() => {
+    if (!follow) {
+      followFailure.current = false;
+      setFollowState("");
+      return;
+    }
+    // Manual overview refresh replaces readUsage. That rebind must not
+    // resume automatic reads after this host's opted-in follow failed.
+    if (followFailure.current || !panel.current || !activeFollow) return;
+    setFollowState("");
+    if (typeof IntersectionObserver !== "function") {
+      setFollowState("unsupported");
+      return;
+    }
+    let visible = false;
+    const watcher = watchUsage({
+      slot: activeFollow,
+      failure: followFailure,
+      eligible: () => {
+        if (!visible || document.visibilityState !== "visible" || !panel.current?.isConnected) return false;
+        const r = panel.current.getBoundingClientRect();
+        return r.bottom > 0 && r.right > 0 && r.top < window.innerHeight && r.left < window.innerWidth;
+      },
+      // Leave manual snapshot reads independent. Do not start another read
+      // for this card until its initial/manual request has unwound.
+      read: signal => initial.current
+        ? Promise.resolve(undefined)
+        : readUsage(host, { limit: 500, order: "recent", signal }),
+      onResult: history => {
+        if (history === undefined) return;
+        const next = followHistory(latest.current, history);
+        latest.current = next.samples;
+        setSamples(next.samples ?? []);
+        setError("");
+        setFollowState(next.state);
+      },
+      onError: () => setFollowState("failed"),
+    });
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry?.isIntersecting === true;
+      watcher.sync();
+    });
+    observer.observe(panel.current);
+    document.addEventListener("visibilitychange", watcher.sync);
+    return () => {
+      document.removeEventListener("visibilitychange", watcher.sync);
+      observer.disconnect();
+      watcher.close();
+    };
+  }, [host, readUsage, follow, activeFollow]);
   return (
-    <div className="usage-panel">
+    <div className="usage-panel" ref={panel}>
       <div className="usage-panel-heading">
         <h3>Resource observations</h3>
         {samples && samples.length > 0 && (
@@ -41,6 +109,13 @@ export function UsagePanel({ host, readUsage }) {
           </select>
         )}
       </div>
+      {onFollow && <label><input type="checkbox" checked={follow === true} onChange={onFollow} /> Follow observations</label>}
+      {follow && <p className="muted" role="status">{{
+        failed: "Follow stopped after a read failure. Any chart is recorded history, not current data. Turn off and back on to retry.",
+        unavailable: "Latest observation unavailable. Any chart is recorded history, not current data.",
+        unchanged: "No newer observation was recorded. Showing recorded history, not current data.",
+        unsupported: "Automatic refresh needs viewport detection. Use Refresh snapshot.",
+      }[followState] ?? "Refreshes recorded observations about once a minute while this card is visible."}</p>}
       {samples === undefined && !error && <p className="muted">Loading resource observations…</p>}
       {!samples?.length && <p className="muted">{usageScope(samples)}</p>}
       <p className="muted">Sampling cadence and interval coverage are not supplied. Individual points show recorded observations, not verified continuous telemetry; no line or zero value is inferred between samples.</p>
@@ -49,14 +124,14 @@ export function UsagePanel({ host, readUsage }) {
         <p className="empty">Usage history unavailable: no measured samples exist for this host. A monitoring gap is never drawn as zeros.</p>
       )}
       {samples && samples.length > 0 && (
-        <UsageHistoryDetail samples={samples} dimension={dimension} source={source} onSourceChange={setSource} />
+        <UsageHistoryDetail samples={samples} dimension={dimension} source={source} onSourceChange={setSource} absoluteTime={follow} />
       )}
     </div>
   );
 }
 // The bounded history response is chronological. Group on exact source IDs
 // rather than treating a collector change as a change in resource load.
-export function UsageHistoryDetail({ samples, dimension, source, onSourceChange, now = new Date() }) {
+export function UsageHistoryDetail({ samples, dimension, source, onSourceChange, now = new Date(), absoluteTime = false }) {
   if (!samples.length) return null;
   const groups = new Map();
   for (const sample of samples) {
@@ -87,14 +162,14 @@ export function UsageHistoryDetail({ samples, dimension, source, onSourceChange,
         <div className="chart-key">
           <span className="dot" aria-hidden="true" />
           <span>{selected[1]} — recorded, not allocated</span>
-          <span className="muted">Last sample <time dateTime={latest.sampled_at}>{formatSampleAge(now, latest.sampled_at)}</time> · source {selectedSource}</span>
+          <span className="muted">Last sample <time dateTime={latest.sampled_at}>{absoluteTime ? latest.sampled_at : formatSampleAge(now, latest.sampled_at)}</time> · source {selectedSource}</span>
         </div>
         <UsageChart samples={visible} dimension={selected[0]} label={selected[1]} unit={selected[2]} />
       </div>
     </>
   );
 }
-export function ServerCard({ host, readUsage, onManage }) {
+export function ServerCard({ host, readUsage, onManage, follow, onFollow, activeFollow }) {
   const drain = drainView(host.drain_assessment);
   const bound = host.backend_binding_status === "bound_observation";
   const observed = bound && host.observation_fresh;
@@ -136,7 +211,7 @@ export function ServerCard({ host, readUsage, onManage }) {
         <p className="muted">CPU fair-use cap: {fmt(host.cpu_cap_millis)} millicores. Display only; admission does not enforce it.</p>
       ) : null}
       {!host.observation_fresh && <p className="drain-warning">Stale or unavailable observation. Health here is the last recorded observation, not live state.</p>}
-      <UsagePanel host={host.id} readUsage={readUsage} />
+      <UsagePanel key={host.id} host={host.id} readUsage={readUsage} follow={follow} onFollow={onFollow} activeFollow={activeFollow} />
       <RunnerDiskHealth readings={host.runner_disk_health} />
     </article>
   );
@@ -313,6 +388,11 @@ function EnrollForm({ result, busy, allowPlan, onSubmit, onCancel }) {
   );
 }
 export function Servers({ data, readOnboarding, readUsage, refresh, readOverheadRefresh, readNativeEnrollment }) {
+  const [followingHost, setFollowingHost] = useState("");
+  const activeFollow = useRef(undefined);
+  useEffect(() => {
+    if (followingHost && !data.hosts.some(host => host.id === followingHost)) setFollowingHost("");
+  }, [data.hosts, followingHost]);
   const [profiles, setProfiles] = useState(null);
   const [results, setResults] = useState({});
   const [message, setMessage] = useState("");
@@ -435,7 +515,9 @@ export function Servers({ data, readOnboarding, readUsage, refresh, readOverhead
         <p className="empty">No hosts configured in this ledger.</p>
       ) : (
         <div className="hosts">
-          {data.hosts.map((host) => <ServerCard key={host.id} host={host} readUsage={readUsage} onManage={data.management_enabled
+          {data.hosts.map((host) => <ServerCard key={host.id} host={host} readUsage={readUsage}
+            follow={followingHost === host.id} activeFollow={activeFollow}
+            onFollow={event => setFollowingHost(event.target.checked ? host.id : "")} onManage={data.management_enabled
             ? id => setPolicyTarget({ host: id })
             : undefined} />)}
         </div>
