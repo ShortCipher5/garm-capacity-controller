@@ -111,7 +111,7 @@ func (s *Service) Resume(ctx context.Context) error {
 			session.Close()
 		}
 	}()
-	handler, err := NewWithOptions(session, s.journal, s.clientLeaf, s.providers, s.pools, s.repositories, s.options)
+	handler, err := newHandler(ctx, session, s.journal, s.custody, s.clientLeaf, s.providers, s.pools, s.repositories, s.options)
 	if err != nil {
 		return err
 	}

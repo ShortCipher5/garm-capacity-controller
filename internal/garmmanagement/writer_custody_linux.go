@@ -147,7 +147,7 @@ func InspectWriterCustody(ctx context.Context, journal, lineage, lockPath string
 		return WriterCheckpoint{}, err
 	}
 	defer lock.file.Close()
-	return inspectWriterCheckpoint(ctx, journal, lineage, lock, nil, nil)
+	return inspectWriterCheckpoint(ctx, journal, lineage, "", lock, nil, nil)
 }
 
 // WriterCustody is a local cooperating-process exclusion and logical journal
@@ -226,6 +226,10 @@ func (w *WriterCustody) Check(ctx context.Context, journal *Journal) error {
 // connection only after it matches the separately retained local pin. It is
 // a local point-in-time observation, never permission to mutate.
 func (w *WriterCustody) CheckedCheckpoint(ctx context.Context, journal *Journal) (WriterCheckpoint, error) {
+	return w.checkedCheckpoint(ctx, journal, "")
+}
+
+func (w *WriterCustody) checkedCheckpoint(ctx context.Context, journal *Journal, management string) (WriterCheckpoint, error) {
 	if w == nil {
 		return WriterCheckpoint{}, ErrWriterCustodyUnavailable
 	}
@@ -234,7 +238,7 @@ func (w *WriterCustody) CheckedCheckpoint(ctx context.Context, journal *Journal)
 	if journal == nil || journal != w.journal || w.lock == nil {
 		return WriterCheckpoint{}, ErrWriterCustodyUnavailable
 	}
-	observed, err := inspectWriterCheckpoint(ctx, journal.path, journal.lineage, w.lock, journal.file, journal.db)
+	observed, err := inspectWriterCheckpoint(ctx, journal.path, journal.lineage, management, w.lock, journal.file, journal.db)
 	if err != nil {
 		return WriterCheckpoint{}, err
 	}
@@ -258,7 +262,7 @@ func (w *WriterCustody) Close() error {
 	return err
 }
 
-func inspectWriterCheckpoint(ctx context.Context, path, lineage string, lock *writerLock, expected os.FileInfo, db *sql.DB) (WriterCheckpoint, error) {
+func inspectWriterCheckpoint(ctx context.Context, path, lineage, expectedManagement string, lock *writerLock, expected os.FileInfo, db *sql.DB) (WriterCheckpoint, error) {
 	if ctx == nil || ctx.Err() != nil || !validJournalLineage(lineage) || !lock.current() {
 		return WriterCheckpoint{}, ErrWriterCustodyUnavailable
 	}
@@ -300,12 +304,16 @@ func inspectWriterCheckpoint(ctx context.Context, path, lineage string, lock *wr
 		return WriterCheckpoint{}, ErrWriterCustodyUnavailable
 	}
 	defer tx.Rollback()
-	var app, version int
+	var app, version, queryOnly int
 	var storedLineage, management string
+	if tx.QueryRowContext(ctx, "PRAGMA query_only").Scan(&queryOnly) != nil || queryOnly != 1 {
+		return WriterCheckpoint{}, ErrWriterCustodyUnavailable
+	}
 	if tx.QueryRowContext(ctx, "PRAGMA application_id").Scan(&app) != nil || app != applicationID ||
 		tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version) != nil || version != 3 ||
 		tx.QueryRowContext(ctx, "SELECT lineage FROM journal_identity WHERE id=1").Scan(&storedLineage) != nil || storedLineage != lineage ||
-		tx.QueryRowContext(ctx, "SELECT identity FROM binding WHERE id=1").Scan(&management) != nil || !validJournalLineage(management) {
+		tx.QueryRowContext(ctx, "SELECT identity FROM binding WHERE id=1").Scan(&management) != nil || !validJournalLineage(management) ||
+		expectedManagement != "" && expectedManagement != management {
 		return WriterCheckpoint{}, ErrWriterCheckpointMismatch
 	}
 	h := sha256.New()
