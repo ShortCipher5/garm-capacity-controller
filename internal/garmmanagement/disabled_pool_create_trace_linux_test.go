@@ -35,8 +35,8 @@ func TestInspectDisabledPoolCreatePendingCaptureWithoutWriterGate(t *testing.T) 
 	case <-time.After(time.Second):
 		t.Fatal("fixture did not hold readback")
 	}
-	if trace := m.InspectPendingDisabledPoolCreate(t.Context(), requestID, repoID); trace != DisabledPoolCreateTraceCaptured {
-		t.Fatal("held capture was missed or upgraded", trace)
+	if trace := m.InspectPendingDisabledPoolCreate(t.Context(), requestID, repoID); trace != DisabledPoolCreateTracePostValidated {
+		t.Fatal("original validated POST was not durably visible before the GET returned", trace)
 	}
 	resume()
 	select {
@@ -50,7 +50,8 @@ func TestInspectDisabledPoolCreatePendingCaptureWithoutWriterGate(t *testing.T) 
 }
 
 func TestInspectDisabledPoolCreateCanonicalTraceAndBoundary(t *testing.T) {
-	for _, mode := range []string{"legacy-setting-observation", "wrong-target", "expired", "old-inode", "forged-capture", "duplicate-capture", "large-history", "while-writer-holds-wal"} {
+	for _, mode := range []string{"legacy-setting-observation", "legacy-no-post-evidence", "duplicate-post-evidence", "wrong-post-evidence",
+		"late-post-evidence", "wrong-target", "expired", "old-inode", "forged-capture", "duplicate-capture", "large-history", "while-writer-holds-wal"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			m, j, c, upstream, path := stageSetup(t)
@@ -67,7 +68,24 @@ func TestInspectDisabledPoolCreateCanonicalTraceAndBoundary(t *testing.T) {
 				if err := j.observe(ctx, requestID, "observed_other", []byte("{}")); err != nil {
 					t.Fatal(err)
 				}
+				want = DisabledPoolCreateTracePostValidated
+			case "legacy-no-post-evidence":
+				if _, err := j.db.Exec("DELETE FROM audit WHERE request_id=? AND kind=?", requestID, disabledPoolCreateValidatedPostEvent); err != nil {
+					t.Fatal(err)
+				}
 				want = DisabledPoolCreateTraceCaptured
+			case "duplicate-post-evidence":
+				if _, err := j.db.Exec("INSERT INTO audit (request_id,kind,recorded_at,observation_json) SELECT request_id,kind,recorded_at,observation_json FROM audit WHERE request_id=? AND kind=?", requestID, disabledPoolCreateValidatedPostEvent); err != nil {
+					t.Fatal(err)
+				}
+			case "wrong-post-evidence":
+				if _, err := j.db.Exec("UPDATE audit SET observation_json=? WHERE request_id=? AND kind=?", []byte("{}"), requestID, disabledPoolCreateValidatedPostEvent); err != nil {
+					t.Fatal(err)
+				}
+			case "late-post-evidence":
+				if _, err := j.db.Exec("UPDATE audit SET sequence=sequence+10 WHERE request_id=? AND kind=?", requestID, disabledPoolCreateValidatedPostEvent); err != nil {
+					t.Fatal(err)
+				}
 			case "wrong-target":
 				target = nextID
 			case "expired":
@@ -108,7 +126,7 @@ func TestInspectDisabledPoolCreateCanonicalTraceAndBoundary(t *testing.T) {
 				if _, err := tx.ExecContext(ctx, "DELETE FROM audit WHERE request_id=? AND kind=?", requestID, disabledPoolCreateCaptureEvent); err != nil {
 					t.Fatal(err)
 				}
-				want = DisabledPoolCreateTraceCaptured
+				want = DisabledPoolCreateTracePostValidated
 				inspectAfter = func() {
 					if err := tx.Commit(); err != nil {
 						t.Fatal(err)

@@ -15,14 +15,15 @@ const disabledPoolCreateCaptureEvent = "disabled_pool_uuid_received"
 const disabledPoolCreateTraceAuditLimit = 4096
 
 // DisabledPoolCreateTrace reports only the canonical local trace of one held
-// original operation. Not even a captured UUID proves that its POST response
-// passed validation, and none of these values permits a write or a replay.
+// original operation. A captured UUID alone does not prove POST validation,
+// and no trace status permits confirmation, recovery, a write, or replay.
 type DisabledPoolCreateTrace string
 
 const (
-	DisabledPoolCreateTraceUnverified DisabledPoolCreateTrace = "disabled_pool_create_trace_unverified"
-	DisabledPoolCreateTraceNoUUID     DisabledPoolCreateTrace = "disabled_pool_create_no_captured_uuid"
-	DisabledPoolCreateTraceCaptured   DisabledPoolCreateTrace = "disabled_pool_create_uuid_captured_post_validation_unproven"
+	DisabledPoolCreateTraceUnverified    DisabledPoolCreateTrace = "disabled_pool_create_trace_unverified"
+	DisabledPoolCreateTraceNoUUID        DisabledPoolCreateTrace = "disabled_pool_create_no_captured_uuid"
+	DisabledPoolCreateTraceCaptured      DisabledPoolCreateTrace = "disabled_pool_create_uuid_captured_post_validation_unproven"
+	DisabledPoolCreateTracePostValidated DisabledPoolCreateTrace = "disabled_pool_create_original_post_validated_readback_unconfirmed"
 )
 
 // InspectPendingDisabledPoolCreate is an explicit, uninstalled read-only
@@ -118,9 +119,12 @@ func (m *Manager) InspectPendingDisabledPoolCreate(ctx context.Context, requestI
 			return refused
 		}
 	}
-	if !disabledPoolCreateTraceEvents(ctx, tx, requestID, result, captured, state == "unknown") ||
-		tx.Commit() != nil || !current() {
+	validated, complete := disabledPoolCreateTraceEvents(ctx, tx, requestID, result, captured, state == "unknown")
+	if !complete || tx.Commit() != nil || !current() {
 		return refused
+	}
+	if validated {
+		return DisabledPoolCreateTracePostValidated
 	}
 	if captured {
 		return DisabledPoolCreateTraceCaptured
@@ -128,46 +132,51 @@ func (m *Manager) InspectPendingDisabledPoolCreate(ctx context.Context, requestI
 	return DisabledPoolCreateTraceNoUUID
 }
 
-func disabledPoolCreateTraceEvents(ctx context.Context, tx *sql.Tx, requestID string, result []byte, captured, unknown bool) bool {
+func disabledPoolCreateTraceEvents(ctx context.Context, tx *sql.Tx, requestID string, result []byte, captured, unknown bool) (validated, complete bool) {
 	rows, err := tx.QueryContext(ctx, `SELECT kind,CASE WHEN length(observation_json)<=8192 THEN observation_json END,
  observation_json IS NULL FROM audit WHERE request_id=? ORDER BY sequence`, requestID)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer rows.Close()
-	initial, seenCapture, seenUnknown := false, false, false
+	initial, seenCapture, seenValidated, seenUnknown := false, false, false, false
 	for rows.Next() {
 		var kind string
 		var observation []byte
 		var null bool
 		if err := rows.Scan(&kind, &observation, &null); err != nil {
-			return false
+			return false, false
 		}
 		switch kind {
 		case "intent_committed":
 			if initial || !null {
-				return false
+				return false, false
 			}
 			initial = true
 		case disabledPoolCreateCaptureEvent:
 			if !initial || !captured || seenCapture || seenUnknown || null || !bytes.Equal(observation, result) {
-				return false
+				return false, false
 			}
 			seenCapture = true
+		case disabledPoolCreateValidatedPostEvent:
+			if !seenCapture || seenValidated || seenUnknown || null || !bytes.Equal(observation, result) {
+				return false, false
+			}
+			seenValidated = true
 		case "unknown":
 			if !initial || !unknown || seenCapture != captured || seenUnknown || null || !bytes.Equal(observation, result) {
-				return false
+				return false, false
 			}
 			seenUnknown = true
 		case "observed_other":
 			// Old generic reconciliation could append this after a repo GET.
 			// It provides no evidence for the CREATE and cannot fill any gap.
 			if !initial {
-				return false
+				return false, false
 			}
 		default:
-			return false
+			return false, false
 		}
 	}
-	return rows.Err() == nil && initial && seenCapture == captured && seenUnknown == unknown
+	return seenValidated, rows.Err() == nil && initial && seenCapture == captured && seenUnknown == unknown
 }

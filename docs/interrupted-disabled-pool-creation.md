@@ -16,14 +16,26 @@ read is ignored as non-evidence when inspecting a complete CREATE trace.
 
 The uninstalled `InspectPendingDisabledPoolCreate` diagnostic can classify one
 independently selected request and repository using the committed read-only
-journal. It reports a captured UUID with POST validation unproven, no recorded
-UUID in the complete local trace, or unverified history. It does not return
-the UUID, acknowledge a write, clear the hold, authorize a read of a guessed
-target, or enable any pool. It rechecks the original pathname and refuses
-busy, contradictory or out-of-budget history rather than relying on a
-truncated audit scan. It does not prove that an operation was not sent.
+journal. It reports no recorded UUID, a captured UUID with POST validation
+unproven, an originally validated POST with disabled readback unconfirmed,
+or unverified history. It does not return the UUID, confirm a write, clear a
+hold, authorize a source read, replay a request or enable any pool. It
+rechecks the original pathname and refuses busy, contradictory or
+out-of-budget history rather than relying on a truncated audit scan.
+An absent UUID or validation marker does not prove an operation was not sent.
 
-Do not try to recover an old CREATE by assuming the capture was valid. A future
-recovery producer would need to durably distinguish a validated original POST
-response from an unvalidated capture before any independently scoped readback.
-The trace issues no request or write, and no operator route is installed.
+A new CREATE on the concrete configured GARM management client can record
+`disabled_pool_original_post_validated_v1` in the same transaction as
+its UUID capture, before the separate disabled GET. It is recorded only when
+the original response passed validation for the same client, exact pool UUID
+and repository, prior repository fingerprint and canonical disabled
+specification. Conflicting or failed persistence leaves the original request
+held and prevents the GET. Older UUID captures cannot be upgraded from matching
+GET results; the marker is never backfilled. The original journal schema,
+capture/status payloads and ordinary successful disabled GET/confirmation
+remain unchanged.
+
+The validated POST marker is a local observation of that response, not a stock
+GARM durable idempotency receipt or evidence that the pool is currently
+disabled. It is not used by activation, admission, write replay or installed
+recovery, and no operator route is added. The local trace confers no authority.

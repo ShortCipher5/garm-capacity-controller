@@ -1,6 +1,7 @@
 package garmmanagement
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -159,7 +160,8 @@ func TestDisabledPoolDurableIntentUUIDBeforeReadbackAndNoActivation(t *testing.T
 		t.Fatal("confirmed disabled creation left global barrier")
 	}
 	audit, err := j.Audit(context.Background(), 0, 100)
-	if err != nil || len(audit) != 3 || audit[1].Kind != "disabled_pool_uuid_received" || audit[2].Kind != "confirmed" {
+	if err != nil || len(audit) != 4 || audit[1].Kind != disabledPoolCreateCaptureEvent ||
+		audit[2].Kind != disabledPoolCreateValidatedPostEvent || !bytes.Equal(audit[1].Observation, audit[2].Observation) || audit[3].Kind != "confirmed" {
 		t.Fatal("missing durable capture/audit", audit, err)
 	}
 	calls := f.posts + f.gets + f.reads
@@ -235,12 +237,15 @@ func TestDisabledPoolUnknownPreservesKnownUUIDAndBlocksAcrossRestart(t *testing.
 				t.Fatal("generic reconciliation queried settings or recorded a misleading CREATE observation", err, auditErr)
 			}
 			wantTrace := DisabledPoolCreateTraceCaptured
-			if failure == "lost-ack" {
+			switch failure {
+			case "lost-ack":
 				wantTrace = DisabledPoolCreateTraceNoUUID
+			case "readback-failed":
+				wantTrace = DisabledPoolCreateTracePostValidated
 			}
 			if got := again.InspectPendingDisabledPoolCreate(context.Background(), requestID, repoID); got != wantTrace ||
 				f.posts+f.gets+f.reads != priorCalls {
-				t.Fatal("local trace upgraded capture to an ACK, lost original state or queried a remote source", got)
+				t.Fatal("local trace misclassified original response or queried a remote source", got)
 			}
 			status, _ = again.Status(context.Background())
 			if !status.WriteBlocked {
@@ -250,22 +255,91 @@ func TestDisabledPoolUnknownPreservesKnownUUIDAndBlocksAcrossRestart(t *testing.
 	}
 }
 func TestDisabledPoolReceiptAuditFailurePreventsReadbackAndStaysPending(t *testing.T) {
+	for _, event := range []string{disabledPoolCreateCaptureEvent, disabledPoolCreateValidatedPostEvent} {
+		t.Run(event, func(t *testing.T) {
+			ctx := t.Context()
+			m, j, c, f, _ := stageSetup(t)
+			expected := stageExpected(t, c)
+			if _, err := j.db.Exec("CREATE TRIGGER fail_receipt BEFORE INSERT ON audit WHEN NEW.kind='" + event + "' BEGIN SELECT RAISE(ABORT,'fixture'); END"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.CreateDisabledPool(ctx, requestID, repoID, expected, nativeStageSpec(), "audit receipt failure"); !errors.Is(err, ErrOutcomeUnknown) || f.posts != 1 || f.gets != 0 {
+				t.Fatal("failed durable evidence allowed readback or retry", err)
+			}
+			status, err := m.Status(ctx)
+			if err != nil || !status.WriteBlocked || len(status.Pending) != 1 || status.Pending[0].State != "pending" || len(status.Pending[0].Result) != 0 {
+				t.Fatal("evidence transaction failed to roll back with held intent", err)
+			}
+			audit, err := j.Audit(ctx, 0, 100)
+			if err != nil || len(audit) != 1 || audit[0].Kind != "intent_committed" {
+				t.Fatal("partial evidence survived transactional failure", err)
+			}
+			before := f.posts + f.gets + f.reads
+			if trace := m.InspectPendingDisabledPoolCreate(ctx, requestID, repoID); trace != DisabledPoolCreateTraceNoUUID ||
+				f.posts+f.gets+f.reads != before {
+				t.Fatal("uncaptured outcome became a UUID or contacted a source", trace)
+			}
+		})
+	}
+}
+
+func TestDisabledPoolOriginalEvidenceRefusesChangedPendingPlan(t *testing.T) {
+	ctx := t.Context()
 	m, j, c, f, _ := stageSetup(t)
 	expected := stageExpected(t, c)
-	if _, err := j.db.Exec("CREATE TRIGGER fail_receipt BEFORE INSERT ON audit WHEN NEW.kind='disabled_pool_uuid_received' BEGIN SELECT RAISE(ABORT,'fixture'); END"); err != nil {
-		t.Fatal(err)
+	f.beforePost = func() {
+		if _, err := j.db.Exec("UPDATE intents SET desired_json=? WHERE request_id=?", []byte("{}"), requestID); err != nil {
+			t.Error("could not change the disposable fixture's local scope", err)
+		}
 	}
-	if _, err := m.CreateDisabledPool(context.Background(), requestID, repoID, expected, nativeStageSpec(), "audit receipt failure"); !errors.Is(err, ErrOutcomeUnknown) || f.posts != 1 || f.gets != 0 {
-		t.Fatal("failed durable UUID allowed readback or retry")
+	if _, err := m.CreateDisabledPool(ctx, requestID, repoID, expected, nativeStageSpec(), "changed canonical plan"); !errors.Is(err, ErrOutcomeUnknown) || f.posts != 1 || f.gets != 0 {
+		t.Fatal("original evidence attached to mismatched pending plan or dispatched GET", err)
 	}
-	status, err := m.Status(context.Background())
-	if err != nil || !status.WriteBlocked || len(status.Pending) != 1 || status.Pending[0].State != "pending" {
-		t.Fatal("audit failure escaped barrier")
+	status, err := m.Status(ctx)
+	if err != nil || !status.WriteBlocked || len(status.Pending) != 1 || len(status.Pending[0].Result) != 0 {
+		t.Fatal("mismatched plan recorded evidence or escaped the stop barrier", err)
 	}
-	before := f.posts + f.gets + f.reads
-	if trace := m.InspectPendingDisabledPoolCreate(context.Background(), requestID, repoID); trace != DisabledPoolCreateTraceNoUUID ||
-		f.posts+f.gets+f.reads != before {
-		t.Fatal("uncaptured outcome became a UUID or contacted a source", trace)
+	if got := m.InspectPendingDisabledPoolCreate(ctx, requestID, repoID); got != DisabledPoolCreateTraceUnverified {
+		t.Fatal("mismatched plan manufactured original provenance", got)
+	}
+}
+
+func TestDisabledPoolStockOriginalEvidenceRequiresExactProductionClient(t *testing.T) {
+	for _, wrapped := range []bool{false, true} {
+		name := "concrete"
+		if wrapped {
+			name = "wrapper"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			m, j, c, f, _ := stageSetup(t, false, true)
+			if wrapped {
+				// Even embedding the concrete authenticated client cannot grant
+				// a wrapper's own claimed origin a durable validation marker.
+				var err error
+				m, err = New(struct{ *garmapi.ManagementClient }{c}, j)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.getStatus, f.templateID = 503, 42
+			spec := nativeStageSpec()
+			spec.TemplateID = f.templateID
+			expected := stageExpected(t, c)
+			if _, err := m.CreateDisabledPool(ctx, requestID, repoID, expected, spec, "stock fixture"); !errors.Is(err, ErrOutcomeUnknown) {
+				t.Fatal("failed readback confirmed the original operation", err)
+			}
+			want := DisabledPoolCreateTracePostValidated
+			if wrapped {
+				want = DisabledPoolCreateTraceCaptured
+			}
+			if trace := m.InspectPendingDisabledPoolCreate(ctx, requestID, repoID); trace != want {
+				t.Fatal("incorrect original stock provenance", trace)
+			}
+			if _, err := m.CreateDisabledPool(ctx, requestID, repoID, expected, spec, "stock fixture"); !errors.Is(err, ErrBlocked) || f.posts != 1 || f.gets != 1 {
+				t.Fatal("validated POST evidence gave replay authority", err)
+			}
+		})
 	}
 }
 

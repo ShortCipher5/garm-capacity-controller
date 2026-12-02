@@ -63,19 +63,32 @@ func DisabledPoolSpecFingerprint(spec DisabledPoolSpec) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// DisabledPoolReceipt is an opaque, client-bound POST acknowledgement. A UUID
-// alone is not a verified disabled pool, durable route, or activation permit.
+// DisabledPoolReceipt is a client-bound POST response observation. It may
+// contain a UUID even when the returned representation failed validation.
 // The journal owner must save the UUID BEFORE requesting readback. A lost ACK
 // cannot be reconstructed by matching rows or automatically repeating the POST.
 type DisabledPoolReceipt struct {
-	client                *ManagementClient
-	id, repo, fingerprint string
-	postValidated         bool
+	client                          *ManagementClient
+	id, repo, expected, fingerprint string
+	postValidated                   bool
 }
 
 func (r DisabledPoolReceipt) PoolID() string          { return r.id }
 func (r DisabledPoolReceipt) RepositoryID() string    { return r.repo }
 func (r DisabledPoolReceipt) SpecFingerprint() string { return r.fingerprint }
+
+// MatchesValidatedDisabledPoolPost reports whether this exact client validated
+// the original POST representation for the supplied prior repository fingerprint
+// and canonical specification. It performs no I/O and grants no readback,
+// retry, reconciliation, or write authority.
+func (m *ManagementClient) MatchesValidatedDisabledPoolPost(r DisabledPoolReceipt, pool, repo, expected string, spec DisabledPoolSpec) bool {
+	if m == nil || r.client != m || !r.postValidated || pool != r.id || !managementID(pool) ||
+		repo != r.repo || !m.repositories[repo] || expected == "" || expected != r.expected {
+		return false
+	}
+	fingerprint := DisabledPoolSpecFingerprint(spec)
+	return fingerprint != "" && fingerprint == r.fingerprint
+}
 
 func (m *ManagementClient) DisabledPoolCreationEnabled() bool {
 	return m.writes && (m.disabledPoolCreation || m.stockDisabledPoolCreation)
@@ -120,7 +133,7 @@ func (m *ManagementClient) PostDisabledRepoPool(ctx context.Context, repo, expec
 	if err != nil || !managementID(id) {
 		return DisabledPoolReceipt{}, ErrManagementOutcomeUnknown
 	}
-	receipt := DisabledPoolReceipt{client: m, id: id, repo: repo, fingerprint: DisabledPoolSpecFingerprint(canonical)}
+	receipt := DisabledPoolReceipt{client: m, id: id, repo: repo, expected: expected, fingerprint: DisabledPoolSpecFingerprint(canonical)}
 	if _, err = m.verifyDisabledPool(fields, receipt.id, receipt.repo, canonical); err != nil {
 		return receipt, ErrManagementOutcomeUnknown
 	}
