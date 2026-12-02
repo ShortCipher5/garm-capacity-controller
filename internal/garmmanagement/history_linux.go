@@ -12,13 +12,17 @@ func (m *Manager) RecentIntents(ctx context.Context, limit int) ([]Intent, error
 	if limit < 1 || limit > 100 {
 		return nil, ErrJournal
 	}
-	return m.recentIntents(ctx, "ORDER BY sequence DESC LIMIT ?", []any{limit})
+	return m.journal.recentIntents(ctx, "ORDER BY sequence DESC LIMIT ?", []any{limit})
 }
 
 // RecentScopedIntents prevents a narrower current console scope from exposing
 // historical settings/repository names for targets removed from that scope.
 // A global unresolved slot still blocks writes even if its target was removed.
 func (m *Manager) RecentScopedIntents(ctx context.Context, limit int, pools, repositories []string) ([]Intent, error) {
+	return m.journal.recentScopedIntents(ctx, limit, pools, repositories)
+}
+
+func (j *Journal) recentScopedIntents(ctx context.Context, limit int, pools, repositories []string) ([]Intent, error) {
 	if limit < 1 || limit > 100 || len(pools)+len(repositories) > 1000 {
 		return nil, ErrJournal
 	}
@@ -42,7 +46,7 @@ func (m *Manager) RecentScopedIntents(ctx context.Context, limit int, pools, rep
 		clauses = append(clauses, "(kind='"+scope.kind+"' AND target IN ("+strings.Join(slots, ",")+"))")
 	}
 	args = append(args, limit)
-	items, err := m.recentIntents(ctx, "WHERE ("+strings.Join(clauses, " OR ")+") ORDER BY sequence DESC LIMIT ?", args)
+	items, err := j.recentIntents(ctx, "WHERE ("+strings.Join(clauses, " OR ")+") ORDER BY sequence DESC LIMIT ?", args)
 	if err != nil {
 		return nil, err
 	}
@@ -56,8 +60,8 @@ func (m *Manager) RecentScopedIntents(ctx context.Context, limit int, pools, rep
 	}
 	return visible, nil
 }
-func (m *Manager) recentIntents(ctx context.Context, suffix string, args []any) ([]Intent, error) {
-	rows, err := m.journal.db.QueryContext(ctx, "SELECT sequence,request_id,kind,target,state,reason,created_at,updated_at,before_json,desired_json,result_json FROM intents "+suffix, args...)
+func (j *Journal) recentIntents(ctx context.Context, suffix string, args []any) ([]Intent, error) {
+	rows, err := j.db.QueryContext(ctx, "SELECT sequence,request_id,kind,target,state,reason,created_at,updated_at,before_json,desired_json,result_json FROM intents "+suffix, args...)
 	if err != nil {
 		return nil, ErrJournal
 	}

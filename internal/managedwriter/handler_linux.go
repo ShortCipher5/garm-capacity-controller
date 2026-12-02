@@ -4,6 +4,7 @@ package managedwriter
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -30,6 +31,7 @@ type Handler struct {
 	pools        map[string]bool
 	session      *managedgarm.Session
 	manager      *garmmanagement.Manager
+	custodied    *garmmanagement.CustodiedSettingsView
 	leaf         [32]byte
 }
 
@@ -38,6 +40,13 @@ func New(session *managedgarm.Session, journal *garmmanagement.Journal, clientLe
 }
 
 func NewWithOptions(session *managedgarm.Session, journal *garmmanagement.Journal, clientLeaf string, providers, pools, repositories []string, options Options) (*Handler, error) {
+	return newHandler(context.Background(), session, journal, nil, clientLeaf, providers, pools, repositories, options)
+}
+
+func newHandler(ctx context.Context, session *managedgarm.Session, journal *garmmanagement.Journal, custody *garmmanagement.WriterCustody, clientLeaf string, providers, pools, repositories []string, options Options) (*Handler, error) {
+	if custody != nil && !options.ReadOnly {
+		return nil, garmmanagement.ErrWriterCustodyUnavailable
+	}
 	raw, e := hex.DecodeString(clientLeaf)
 	if e != nil || len(raw) != 32 || hex.EncodeToString(raw) != clientLeaf {
 		return nil, managedgarm.ErrBoundary
@@ -46,12 +55,16 @@ func NewWithOptions(session *managedgarm.Session, journal *garmmanagement.Journa
 	if e != nil {
 		return nil, e
 	}
-	manager, e := garmmanagement.New(remote, journal)
+	h := &Handler{readOnly: options.ReadOnly, session: session, providers: map[string]bool{}, repositories: map[string]bool{}, pools: map[string]bool{}}
+	if custody != nil {
+		h.custodied, e = garmmanagement.NewCustodiedSettingsView(ctx, remote, custody, journal)
+	} else {
+		h.manager, e = garmmanagement.New(remote, journal)
+	}
 	if e != nil {
 		remote.Close()
 		return nil, e
 	}
-	h := &Handler{readOnly: options.ReadOnly, session: session, manager: manager, providers: map[string]bool{}, repositories: map[string]bool{}, pools: map[string]bool{}}
 	for _, p := range providers {
 		h.providers[p] = true
 	}
@@ -64,6 +77,23 @@ func NewWithOptions(session *managedgarm.Session, journal *garmmanagement.Journa
 	copy(h.leaf[:], raw)
 	return h, nil
 }
+
+type settingsView interface {
+	Status(context.Context) (garmmanagement.Status, error)
+	Snapshot(context.Context) (garmmanagement.Snapshot, error)
+	RecentScopedIntents(context.Context, int, []string, []string) ([]garmmanagement.Intent, error)
+}
+
+func (h *Handler) settingsView() settingsView {
+	if h.custodied != nil {
+		return h.custodied
+	}
+	if h.manager != nil {
+		return h.manager
+	}
+	return nil
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -108,7 +138,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/v1/managed/status" {
-		v, e := h.manager.Status(r.Context())
+		view := h.settingsView()
+		if view == nil {
+			fail(503)
+			return
+		}
+		v, e := view.Status(r.Context())
 		if e != nil {
 			fail(503)
 			return
@@ -118,7 +153,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/v1/managed/settings" {
-		v, e := h.manager.Snapshot(r.Context())
+		view := h.settingsView()
+		if view == nil {
+			fail(503)
+			return
+		}
+		v, e := view.Snapshot(r.Context())
 		if e != nil {
 			fail(503)
 			return

@@ -49,8 +49,9 @@ func TestNativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T)
 }
 
 type nativeJobRetirementFollowUp struct {
-	outcome     string
-	afterReopen func(*testing.T, *SQLiteStore)
+	outcome                 string
+	withoutDeleteAcceptance bool
+	afterReopen             func(*testing.T, *SQLiteStore)
 }
 
 func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, observe func(*testing.T, *SQLiteStore, StockProviderAuthority, DispatchPermit), followUp ...nativeJobRetirementFollowUp) {
@@ -397,7 +398,7 @@ func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, obs
 	if e = s.checkNativeRootFences(ctx); e != nil {
 		t.Fatal(e)
 	}
-	exerciseNativeRetirement(t, f, permit, jo, policy, assertions.outcome)
+	exerciseNativeRetirement(t, f, permit, jo, policy, assertions.outcome, assertions.withoutDeleteAcceptance)
 	journal.ResourceID = "22222222-2222-4222-8222-222222222222"
 	f.setEvidence("/v1/native/executions/"+permit+"/journal", journal)
 	jo, e = nativeidentity.ObserveProtectedJournal(ctx, f.evidenceConfig, permit)
