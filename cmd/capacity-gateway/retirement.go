@@ -5,11 +5,10 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
 )
 
-// retirementConfiguration wires the trusted retirement source into the guarded
-// stock Incus provider. It never enables a destructive backend call or a
-// capacity release on its own: the source binds the original incarnation and
-// feeds the durable release-once transaction, which holds the full charge until
-// every evidence boundary is met.
+// retirementConfiguration supplies the observerless diagnostic source for
+// already-recorded original intents. Production has no qualified observer:
+// this configuration does not authorize new intent, reservation transitions,
+// physical deletion, or capacity release.
 type retirementConfiguration struct {
 	// OneJobEphemeralPools declares the pools that run naturally exhausted
 	// one-job ephemeral runners. The declaration only selects which evidence
@@ -36,9 +35,8 @@ func validateRetirement(c configuration) error {
 	return nil
 }
 
-// buildRetirementSource constructs the trusted source only on explicit opt-in.
-// Without it, Delete keeps the fail-closed refusal and no production evidence
-// class is ever presented to the ledger.
+// buildRetirementSource constructs the observerless source only on explicit
+// opt-in. Without it, Delete retains its original intent-only refusal.
 func buildRetirementSource(c configuration, s *admission.SQLiteStore) (*gateway.RetirementSource, error) {
 	if err := validateRetirement(c); err != nil {
 		return nil, err

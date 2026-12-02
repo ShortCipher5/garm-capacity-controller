@@ -62,20 +62,21 @@ func NewRetirementSourceWithObserver(store *admission.SQLiteStore, oneJobEphemer
 	return &RetirementSource{store: store, oneJobEphemeral: pools, observer: observer}, nil
 }
 
+func (s *RetirementSource) canObserve(store *admission.SQLiteStore, pool string) bool {
+	return s != nil && store != nil && s.store == store && s.observer != nil && s.oneJobEphemeral[pool]
+}
+
 // retire drives one exact charged allocation through the release-once
 // transaction. It never performs a destructive backend call: teardown of an
 // unproven runner is refused, so a busy or replaced runner is never evicted.
-// The exact replay of an already committed release is answered from the
-// immutable tombstone with zero additional credit.
+// Historical release rows are not a qualified provider acknowledgement.
 func (s *RetirementSource) retire(ctx context.Context, req admission.Request) (DeletionReceipt, error) {
-	// An immutable tombstone answers an exact retried delete without
-	// re-attesting or moving accounting a second time.
-	if released, err := s.store.LookupRelease(ctx, req.Key); err == nil {
-		if released.Request == req {
-			return DeletionReceipt{Outcome: DeletionAlreadyReleased, Request: req, ReleasedAt: released.ReleasedAt}, nil
-		}
+	if s == nil || !s.canObserve(s.store, req.Pool) {
 		return DeletionReceipt{}, ErrUnavailable
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	}
+	// Other releases share this ledger. A historical row is only a reason
+	// to refuse re-attesting or moving accounting, never a guarded ACK.
+	if _, err := s.store.LookupRelease(ctx, req.Key); !errors.Is(err, sql.ErrNoRows) {
 		return DeletionReceipt{}, ErrUnavailable
 	}
 	// Journal the held intent bound to the original incarnation before any
@@ -104,7 +105,9 @@ func (s *RetirementSource) retire(ctx context.Context, req admission.Request) (D
 		return DeletionReceipt{}, ErrUnavailable
 	}
 	if decision.Replay {
-		return DeletionReceipt{Outcome: DeletionAlreadyReleased, Request: req, ReleasedAt: decision.ReleasedAt}, nil
+		// The accounting replay protects against duplicate credit. It does
+		// not independently qualify a provider acknowledgement.
+		return DeletionReceipt{}, ErrUnavailable
 	}
 	return DeletionReceipt{Outcome: DeletionReleased, Request: req, ReleasedAt: decision.ReleasedAt}, nil
 }

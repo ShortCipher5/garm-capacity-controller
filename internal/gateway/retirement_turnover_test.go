@@ -270,21 +270,20 @@ func TestProviderPathRetirementTurnoverAtCapOne(t *testing.T) {
 	fx.admitAndCreate(t, "runner-b", "pool-b")
 	fx.assertCharged(t, 1)
 
-	// An exact replay of A's retirement returns the committed outcome with
-	// zero additional credit, and the cap still binds a third runner.
+	// A historical release is not a qualified provider acknowledgement.
 	replay, err := fx.facade.Delete(ctx, "controller-a", "pool-a", "runner-a")
-	if err != nil || replay.Outcome != DeletionAlreadyReleased || !replay.ReleasedAt.Equal(receipt.ReleasedAt) {
-		t.Fatalf("release replay must return the committed outcome: %+v %v", replay, err)
+	if !errors.Is(err, ErrUnavailable) || replay.Outcome != "" {
+		t.Fatalf("historical release must hold at the provider boundary: %+v %v", replay, err)
 	}
 	fx.assertCharged(t, 1)
 	fx.admitDeferred(t, "runner-c", "pool-b")
 }
 
-// A committed release is answered from the durable tombstone after a controller
-// restart on the same database; a held retirement stays charged across restart.
+// A committed tombstone survives restart without becoming a provider
+// acknowledgement; a held retirement stays charged across restart.
 func TestProviderPathRetirementRestartKeepsCommittedOutcome(t *testing.T) {
 	ctx := context.Background()
-	t.Run("committed release replays after restart", func(t *testing.T) {
+	t.Run("committed accounting survives restart without a provider acknowledgement", func(t *testing.T) {
 		fx := newRetirementTurnoverFixture(t, completeGatewayObserver())
 		reqA := fx.request("pool-a", "runner-a")
 		fx.admitAndCreate(t, "runner-a", "pool-a")
@@ -295,8 +294,12 @@ func TestProviderPathRetirementRestartKeepsCommittedOutcome(t *testing.T) {
 		}
 		fx.reopen(t)
 		replay, err := fx.facade.Delete(ctx, "controller-a", "pool-a", "runner-a")
-		if err != nil || replay.Outcome != DeletionAlreadyReleased || !replay.ReleasedAt.Equal(receipt.ReleasedAt) {
-			t.Fatalf("restart lost the committed outcome: %+v %v", replay, err)
+		if !errors.Is(err, ErrUnavailable) || replay.Outcome != "" {
+			t.Fatalf("restart acknowledged historical release: %+v %v", replay, err)
+		}
+		prior, err := fx.store.LookupRelease(ctx, reqA.Key)
+		if err != nil || prior.Request != reqA || !prior.ReleasedAt.Equal(receipt.ReleasedAt) {
+			t.Fatalf("restart lost the accounting tombstone: %+v %v", prior, err)
 		}
 		fx.assertCharged(t, 0)
 		// The freed slot is claimable exactly once after the restart.
@@ -330,21 +333,28 @@ func TestProviderPathRetirementDuplicateDeliveryReleasesOnce(t *testing.T) {
 	fx.admitAndCreate(t, "runner-a", "pool-a")
 	fx.arrangeOriginalIncarnationCharge(t, reqA, "runner-a")
 
-	// Duplicate delivery after a lost reply: the first response is discarded,
-	// the retry must return the committed outcome with zero additional credit.
+	// Duplicate delivery after a lost reply: the first response is discarded.
+	// The retry stays held at the provider boundary, with no second credit.
 	first, err := fx.facade.Delete(ctx, "controller-a", "pool-a", "runner-a")
 	if err != nil || first.Outcome != DeletionReleased {
 		t.Fatalf("verified retirement did not release: %+v %v", first, err)
 	}
 	second, err := fx.facade.Delete(ctx, "controller-a", "pool-a", "runner-a")
-	if err != nil || second.Outcome != DeletionAlreadyReleased || !second.ReleasedAt.Equal(first.ReleasedAt) {
-		t.Fatalf("lost reply retry must return the committed outcome: %+v %v", second, err)
+	if !errors.Is(err, ErrUnavailable) || second.Outcome != "" {
+		t.Fatalf("lost reply retry must remain held: %+v %v", second, err)
 	}
+	// The default-off path does not acknowledge the same fixture release.
+	source := fx.facade.retirement
+	fx.facade.SetRetirementSource(nil)
+	legacy, err := fx.facade.Delete(ctx, "controller-a", "pool-a", "runner-a")
+	if !errors.Is(err, ErrNotFound) || legacy.Outcome != "" {
+		t.Fatalf("default delete acknowledged historical release: %+v %v", legacy, err)
+	}
+	fx.facade.SetRetirementSource(source)
 	fx.assertCharged(t, 0)
 
 	// Concurrent duplicate delivery for a second runner: exactly one release
-	// commits; every other delivery either replays the tombstone or is told to
-	// retry, and none moves accounting twice.
+	// commits; every other delivery stays held and none moves accounting twice.
 	fx.admitAndCreate(t, "runner-b", "pool-b")
 	reqB := fx.request("pool-b", "runner-b")
 	fx.arrangeOriginalIncarnationCharge(t, reqB, "runner-b")
@@ -365,8 +375,7 @@ func TestProviderPathRetirementDuplicateDeliveryReleasesOnce(t *testing.T) {
 		switch {
 		case errs[i] == nil && outcomes[i] == DeletionReleased:
 			released++
-		case errs[i] == nil && outcomes[i] == DeletionAlreadyReleased:
-		case errors.Is(errs[i], ErrUnavailable):
+		case errors.Is(errs[i], ErrUnavailable) && outcomes[i] == "":
 		default:
 			t.Fatalf("unexpected duplicate delivery outcome %+v %v", outcomes[i], errs[i])
 		}
@@ -376,8 +385,11 @@ func TestProviderPathRetirementDuplicateDeliveryReleasesOnce(t *testing.T) {
 	}
 	fx.assertCharged(t, 0)
 	final, err := fx.facade.Delete(ctx, "controller-a", "pool-b", "runner-b")
-	if err != nil || final.Outcome != DeletionAlreadyReleased {
-		t.Fatalf("settled duplicate must replay the tombstone: %+v %v", final, err)
+	if !errors.Is(err, ErrUnavailable) || final.Outcome != "" {
+		t.Fatalf("settled duplicate must not acknowledge the shared tombstone: %+v %v", final, err)
+	}
+	if prior, err := fx.store.LookupRelease(ctx, reqB.Key); err != nil || prior.Request != reqB {
+		t.Fatalf("duplicate delivery lost the accounting tombstone: %+v %v", prior, err)
 	}
 	fx.assertCharged(t, 0)
 }

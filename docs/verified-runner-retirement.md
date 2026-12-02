@@ -15,14 +15,23 @@ exist.
 
 ## What is wired
 
-`Facade.Delete` (internal/gateway/delete.go) routes physical retirement to the
-trusted `RetirementSource` (internal/gateway/retirement.go) when one is wired
-(`capacity-gateway` config `retirement` + `-allow-experimental-verified-retirement`).
-The source:
+Without opt-in, `Facade.Delete` retains its original name-scoped, intent-only
+refusal. The `retirement` config + `-allow-experimental-verified-retirement`
+option constructs an observerless source in production. That opt-in still
+refuses physical retirement and does not create new intent, mark a reservation
+deleting, or attempt release. Observerless opt-in refuses every provider
+DELETE, including otherwise valid never-dispatched cancellation. Its in-process
+`RetirementStatus` is a read-only
+classification for already-recorded original intents, not a new HTTP API. If
+there is no original intent, status is unavailable.
 
-1. Answers an exact replay from the immutable release tombstone, with zero
-   additional credit (`LookupRelease` first, and again inside
-   `ReleaseRetiredSlot`).
+The following path is exercised with an explicit observer on an exact store
+and declared runner class in offline fixtures. Production installs no
+qualified observer. The observer-backed path:
+
+1. Refuses a historical release record before observation or mutation. The
+   shared `LookupRelease` reads records from other mechanisms; this path
+   does not qualify one as a guarded provider acknowledgement.
 2. Journals the held retirement intent bound to the **original creation
    incarnation** (`RequestRetirement`); a reused name never re-binds it.
 3. Marks the exact reservation `deleting` (`MarkDeleting`) — fully charged,
@@ -47,8 +56,9 @@ The source:
 Production wiring installs **no observer**: no pinned stock GARM, provider or
 Incus read currently qualifies for any runtime boundary, so every runtime fact
 derives unproven and the allocation stays charged with the exact reason.
-`NewRetirementSourceWithObserver` exists for offline qualification and
-disposable fixtures only.
+The private attestation checks integrity inside the process, not the
+authenticity of the observer's facts. `NewRetirementSourceWithObserver` exists
+for offline qualification and disposable fixtures only.
 
 ## Evidence boundaries: authoritative source and ordering
 
@@ -146,13 +156,14 @@ contract** (the release transaction and schema already accept such rows).
 
 - Identical evidence replay returns the prior decision with zero additional
   credit; a mismatched replay is a conflict and preserves the charge.
-- A controller restart answers from the durable tombstone/intent; nothing is
-  re-attested from historical rows.
+- The durable tombstone or held intent survives restart. The provider does
+  not acknowledge a historical release or re-attest from that record.
 - A same-name replacement is recorded as an incarnation conflict at
   reconciliation and closes the barrier (`ready=0`) until lineage is resolved;
   the charge is never released to the replacement.
-- An ambiguous or lost release reply is recovered from the tombstone by exact
-  replay; the transaction never releases twice.
+- An ambiguous or lost release reply remains held at the provider boundary
+  until a separately qualified guarded replay receipt exists. The accounting
+  transaction never releases twice.
 
 ## Fixture-only proof
 

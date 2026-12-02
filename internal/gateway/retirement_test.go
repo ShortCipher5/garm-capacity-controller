@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -20,9 +21,9 @@ func retirementSourceFixture(t *testing.T, oneJobEphemeral []string) *deleteFixt
 	return fx
 }
 
-// With the trusted source wired, Delete binds the original incarnation and feeds
-// the release-once transaction, but the incomplete stock evidence holds: the
-// charge stays, no backend delete is issued, and no tombstone is written.
+// The configured source has no observer. Delete and direct source entry both
+// refuse before creating an intent, changing the reservation or reaching the
+// backend. An existing legacy intent remains visible to diagnostics.
 func TestWiredRetirementSourceHoldsIncompleteEvidence(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
@@ -37,6 +38,14 @@ func TestWiredRetirementSourceHoldsIncompleteEvidence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := retirementSourceFixture(t, tc.pools)
 			key := key("controller-a", "pool-a", "runner-1")
+			before, err := fx.store.Snapshot(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := before.Reservations[key].Request
+			if _, err := fx.facade.retirement.retire(ctx, req); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("observerless direct entry: %v", err)
+			}
 			for attempt := 0; attempt < 2; attempt++ {
 				receipt, err := fx.facade.Delete(ctx, "controller-a", "pool-a", "runner-1")
 				if !errors.Is(err, ErrUnavailable) || receipt.Outcome != "" {
@@ -49,9 +58,29 @@ func TestWiredRetirementSourceHoldsIncompleteEvidence(t *testing.T) {
 			if _, err := fx.store.LookupRelease(ctx, key); !errors.Is(err, sql.ErrNoRows) {
 				t.Fatalf("held retirement wrote a tombstone: %v", err)
 			}
-			// The precise outstanding gate is exposed without moving accounting.
-			req := admission.Request{Key: key, Pool: "pool-a", Host: "host-a", Resources: admission.Resources{CPU: 1000, RAM: 1024, Runners: 1}}
-			verdict, err := fx.facade.retirement.RetirementStatus(ctx, req)
+			after, err := fx.store.Snapshot(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(before.Reservations[key], after.Reservations[key]) ||
+				!reflect.DeepEqual(before.Audit, after.Audit) {
+				t.Fatal("observerless retirement changed reservation or audit")
+			}
+			if _, err := fx.store.RecoverRetirement(ctx, key); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("observerless retirement created intent: %v", err)
+			}
+			source := fx.facade.retirement
+			if _, err := source.RetirementStatus(ctx, req); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("status invented missing intent: %v", err)
+			}
+			fx.facade.SetRetirementSource(nil)
+			if _, err := fx.facade.Delete(ctx, "controller-a", "pool-a", "runner-1"); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("legacy delete: %v", err)
+			}
+			if held, err := fx.store.RecoverRetirement(ctx, key); err != nil || held.State != "authority_blocked" {
+				t.Fatalf("legacy intent differs: %+v %v", held, err)
+			}
+			verdict, err := source.RetirementStatus(ctx, req)
 			if err != nil || verdict.Status != tc.status || verdict.Detail != tc.detail {
 				t.Fatalf("hold status %+v %v, want %s/%s", verdict, err, tc.status, tc.detail)
 			}

@@ -2,8 +2,6 @@ package gateway
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"strings"
 	"time"
 
@@ -20,9 +18,8 @@ const (
 	// allocation. Only the trusted retirement source produces it, and only
 	// after every evidence boundary for the original incarnation is met.
 	DeletionReleased DeletionOutcome = "released"
-	// DeletionAlreadyReleased is returned only for an exact replay of an
-	// immutable tombstone: a committed release-once retirement or a
-	// never-dispatched cancellation. It maps to provider-common NotFound.
+	// DeletionAlreadyReleased is returned only for an exact never-dispatched
+	// cancellation. It maps to provider-common NotFound.
 	DeletionAlreadyReleased DeletionOutcome = "already_released"
 	// DeletionStillCharged is retained for historical wire compatibility.
 	// Blocked physical retirement returns ErrUnavailable without a receipt.
@@ -37,22 +34,23 @@ type DeletionReceipt struct {
 	ReleasedAt time.Time
 }
 
-// Delete recognizes exact never-dispatched cancellation, answers an exact
-// replay of a committed release from its immutable tombstone, and, when a
-// trusted retirement source is wired, routes physical retirement through it.
-// The source binds the original incarnation and feeds the durable release-once
-// transaction, which frees the shared slot only once every evidence boundary
-// is met; until then the allocation stays fully charged. Without a wired
-// source, physical retirement stays blocked: project-scoped absence reads do
-// not establish job completion, exclusive incarnation ownership, or a durable
-// old-writer/post-delete fence. No startup flag or provider request may turn
-// an observation into authority.
+// Delete recognizes exact never-dispatched cancellation. With no configured
+// source, it keeps the original name-scoped, intent-only refusal. A configured
+// source without a qualified observer refuses without writing intent or
+// accounting. Only an observer bound to this store and declared runner class
+// may enter the original-incarnation accounting path; it never issues DELETE.
 func (f *Facade) Delete(ctx context.Context, controller, pool, name string) (DeletionReceipt, error) {
 	if controller == "" || controller != f.controller || name == "" || strings.ContainsRune(name, 0) {
 		return DeletionReceipt{}, ErrPolicy
 	}
 	if _, ok := f.pools[pool]; !ok {
 		return DeletionReceipt{}, ErrPolicy
+	}
+	observedRetirement := f.retirement.canObserve(f.store, pool)
+	if f.retirement != nil && !observedRetirement {
+		// In diagnostics-only mode do not even take the legacy snapshot:
+		// Snapshot may expire readiness or write its audit event.
+		return DeletionReceipt{}, ErrUnavailable
 	}
 	state, err := f.store.Snapshot(ctx)
 	if err != nil {
@@ -71,27 +69,18 @@ func (f *Facade) Delete(ctx context.Context, controller, pool, name string) (Del
 			// to delete; report the same idempotent absence as a release.
 			return DeletionReceipt{Outcome: DeletionAlreadyReleased, Request: req}, nil
 		}
+		if observedRetirement {
+			return DeletionReceipt{}, ErrUnavailable
+		}
 		return DeletionReceipt{}, ErrNotFound
 	}
 	if reservation.Request != req {
 		return DeletionReceipt{}, ErrUnavailable
 	}
-	// A committed release removed the linked inventory row, so its exact
-	// replay must be answered from the immutable tombstone before the linkage
-	// check below. The tombstone is a historical record of the one committed
-	// release, not absence proof for anything else.
-	if released, err := f.store.LookupRelease(ctx, req.Key); err == nil {
-		if released.Request == req {
-			return DeletionReceipt{Outcome: DeletionAlreadyReleased, Request: req, ReleasedAt: released.ReleasedAt}, nil
-		}
-		return DeletionReceipt{}, ErrUnavailable
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return DeletionReceipt{}, ErrUnavailable
-	}
 	linked := 0
 	for _, resource := range state.Inventory {
 		if resource.ReservationKey == req.Key {
-			if resource.Host != req.Host || resource.Pool != pool {
+			if (!observedRetirement && resource.ID != name) || resource.Host != req.Host || resource.Pool != pool {
 				return DeletionReceipt{}, ErrUnavailable
 			}
 			// The charged row may be keyed by the observed name or by the
@@ -103,18 +92,19 @@ func (f *Facade) Delete(ctx context.Context, controller, pool, name string) (Del
 		}
 	}
 	if linked != 1 {
+		if observedRetirement {
+			// A missing link does not qualify an old tombstone as an ACK.
+			return DeletionReceipt{}, ErrUnavailable
+		}
 		// Never dispatched, failed before physical proof, or already released:
 		// this slice refuses to delete what the ledger cannot place.
 		return DeletionReceipt{}, ErrNotFound
 	}
-	// Persist only an incarnation-bound held intent. Missing original creation
-	// evidence fails closed; do not reconstruct it from the current name.
-	if f.retirement != nil {
-		// The trusted retirement source binds the original incarnation and feeds
-		// the durable release-once transaction. It holds, fully charged, until
-		// every evidence boundary is met; it never issues a name-based DELETE.
+	if observedRetirement {
 		return f.retirement.retire(ctx, req)
 	}
+	// Persist only an incarnation-bound held intent. Missing original creation
+	// evidence fails closed; do not reconstruct it from the current name.
 	if _, err := f.store.RequestRetirement(ctx, req); err != nil {
 		return DeletionReceipt{}, ErrUnavailable
 	}
