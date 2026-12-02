@@ -268,6 +268,34 @@ func TestCollectorCancellationReachesInFlightRead(t *testing.T) {
 // The real clients perform only loopback GETs against disposable fixtures.
 // The positive GARM report proves registration; the fixture supplies no
 // provider allocation, process epoch, or authority to collect counters.
+// lateCollectionTimer models a request whose deadline elapsed before its
+// cancellation callback ran. No sleep or scheduler timing is required.
+type lateCollectionTimer struct {
+	context.Context
+	due time.Time
+}
+
+func (c *lateCollectionTimer) Deadline() (time.Time, bool) { return c.due, true }
+
+func TestCollectorRefusesElapsedDeadlineBeforeCancellationIsDelivered(t *testing.T) {
+	f := newCounterFixture()
+	ctx := &lateCollectionTimer{t.Context(), time.Now().Add(time.Hour)}
+	f.afterRead = func(i int) {
+		if i != 0 {
+			t.Fatalf("read after deadline: %d", i)
+		}
+		ctx.due = time.Now().Add(-time.Second)
+	}
+	if reason := f.collect(ctx); reason != cihealth.UsageOmissionCollectionUnavailable || f.opens != 1 || f.reads != 1 ||
+		f.commits != 0 || f.result.Measured != nil || ctx.Err() != nil {
+		t.Fatalf("late collection: reason=%q opens=%d reads=%d commits=%d ctx.Err=%v", reason, f.opens, f.reads, f.commits, ctx.Err())
+	}
+	expired := newCounterFixture()
+	if reason := expired.collect(ctx); reason != cihealth.UsageOmissionCollectionUnavailable || expired.opens != 0 || expired.commits != 0 {
+		t.Fatalf("expired request started collection: reason=%q opens=%d commits=%d", reason, expired.opens, expired.commits)
+	}
+}
+
 func collectorRegistrationFixture(t *testing.T) (garmapi.ManagedRunningRegistrationScope, string, garmapi.ManagedRunningRegistrationReport, *garmapi.DemandClient) {
 	t.Helper()
 	const controller = "11111111-1111-4111-8111-111111111111"
