@@ -79,6 +79,7 @@ type Overview struct {
 	UnplannedReservationCount    int64          `json:"legacy_unplanned_reservations"`
 	LegacySourcePreparationCount int64          `json:"legacy_source_preparations"`
 	GarmManagementAvailable      bool           `json:"garm_management_available"`
+	RepositoryCatalogAvailable   bool           `json:"repository_catalog_available,omitempty"`
 	CIHealthAvailable            bool           `json:"ci_health_available,omitempty"`
 	CIHealthSizingAvailable      bool           `json:"ci_health_sizing_available,omitempty"`
 	PolicyRevision               string         `json:"policy_revision"`
@@ -140,6 +141,7 @@ type Handler struct {
 	writeHash                   [32]byte
 	management                  bool
 	garm                        GarmManager
+	repositoryCatalog           *repositoryCatalogView
 	garmWrites                  bool
 	garmOriginalAckRecovery     bool
 	remoteFlight                chan struct{}
@@ -208,6 +210,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.serveCISizing(w, r, source)
 			return
 		}
+	}
+	if r.URL.Path == repositoryCatalogPath || strings.HasPrefix(r.URL.Path, repositoryCatalogPath+"/") {
+		h.serveRepositoryCatalog(w, r)
+		return
 	}
 	if r.URL.Path == "/admin/api/v1/repository-identity-review" {
 		h.serveRepositoryIdentityReview(w, r)
@@ -370,6 +376,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		view.ManagementEnabled = h.management
 		view.GarmManagementAvailable = h.garm != nil
+		view.RepositoryCatalogAvailable = h.repositoryCatalog != nil
 		view.OnboardingPreflightAvailable = h.onboarding != nil
 		view.CIHealthAvailable = h.ciHealth.Load() != nil
 		view.CIHealthSizingAvailable = h.ciSizing.Load() != nil
