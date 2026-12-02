@@ -66,9 +66,16 @@ type Issuer struct {
 // with an unexported Snapshot field can bypass fmt.Formatter, so formatting is
 // not the confidentiality boundary. The zero value is not usable.
 type Snapshot struct {
-	attach  func(*http.Request) error
-	binding Binding
-	expires time.Time
+	attach   func(*http.Request) error
+	binding  Binding
+	observed time.Time
+	expires  time.Time
+	deadline time.Time // Local monotonic budget captured when GitHub's expiry is received.
+}
+
+func (s Snapshot) current(ctx context.Context, now time.Time) bool {
+	return ctx.Err() == nil && !now.UTC().Before(s.observed.UTC()) &&
+		now.UTC().Before(s.expires) && now.Before(s.deadline)
 }
 
 // authorizeCatalogRead attaches a still-current credential to a fresh,
@@ -94,11 +101,11 @@ func catalogReadURL(u *url.URL) bool {
 	}
 	if u.Path == "/installation/repositories" {
 		q, err := url.ParseQuery(u.RawQuery)
-		if err != nil || len(q) != 2 || len(q["page"]) != 1 || len(q["per_page"]) != 1 || q.Get("per_page") != "100" {
+		if err != nil || len(q) != 2 || len(q["page"]) != 1 || len(q["per_page"]) != 1 || q.Get("per_page") != strconv.Itoa(catalogPerPage) {
 			return false
 		}
 		page, err := strconv.Atoi(q.Get("page"))
-		return err == nil && page >= 1 && page <= 10 && q.Get("page") == strconv.Itoa(page)
+		return err == nil && page >= 1 && page <= catalogPages && q.Get("page") == strconv.Itoa(page)
 	}
 	parts := strings.Split(u.Path, "/")
 	return u.RawQuery == "" && len(parts) == 4 && parts[0] == "" && parts[1] == "repos" &&
@@ -181,15 +188,29 @@ func (i *Issuer) jwt(ctx context.Context, now time.Time) (string, error) {
 // uses an upstream URL and never accepts a raw token from the constructor.
 // Requires a dedicated App and a selected-repositories installation.
 func (i *Issuer) Mint(ctx context.Context) (*Snapshot, error) {
-	if i == nil || i.http == nil || i.now == nil || i.busy == nil || ctx == nil || ctx.Err() != nil {
+	ctx, release, err := i.begin(ctx, exchangeTime)
+	if err != nil {
 		return nil, ErrUnavailable
+	}
+	defer release()
+	return i.mint(ctx)
+}
+
+func (i *Issuer) begin(ctx context.Context, timeout time.Duration) (context.Context, func(), error) {
+	if i == nil || i.http == nil || i.now == nil || i.busy == nil || ctx == nil || ctx.Err() != nil {
+		return nil, nil, ErrUnavailable
 	}
 	select {
 	case i.busy <- struct{}{}:
-		defer func() { <-i.busy }()
 	default:
-		return nil, ErrUnavailable
+		return nil, nil, ErrUnavailable
 	}
+	bounded, cancel := context.WithTimeout(ctx, timeout)
+	return bounded, func() { cancel(); <-i.busy }, nil
+}
+
+// mint operates only while the channel lease from begin is held.
+func (i *Issuer) mint(ctx context.Context) (*Snapshot, error) {
 	ctx, cancel := context.WithTimeout(ctx, exchangeTime)
 	defer cancel()
 	start := i.now()
@@ -231,20 +252,39 @@ func (i *Issuer) exchange(ctx context.Context, method, path, jwt, body string, s
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	result, err := i.readResponse(req, status)
+	return result.body, err
+}
+
+type apiResponse struct {
+	body  []byte
+	links []string
+}
+
+func (i *Issuer) readResponse(req *http.Request, status int) (apiResponse, error) {
 	res, err := i.http.Do(req)
 	if err != nil {
-		return nil, ErrUnavailable
+		return apiResponse{}, ErrUnavailable
 	}
 	defer res.Body.Close()
 	if res.StatusCode != status || res.Header.Get("Retry-After") != "" || res.Header.Get("X-RateLimit-Remaining") == "0" ||
 		res.ContentLength > maxBody {
-		return nil, ErrUnavailable
+		return apiResponse{}, ErrUnavailable
 	}
 	buf, err := io.ReadAll(io.LimitReader(res.Body, maxBody+1))
-	if err != nil || len(buf) > maxBody || ctx.Err() != nil {
-		return nil, ErrUnavailable
+	if err != nil || len(buf) > maxBody || req.Context().Err() != nil {
+		return apiResponse{}, ErrUnavailable
 	}
-	return buf, nil
+	var links []string
+	for name, values := range res.Header {
+		if strings.EqualFold(name, "Link") {
+			if len(values) == 0 {
+				return apiResponse{}, ErrUnavailable
+			}
+			links = append(links, values...)
+		}
+	}
+	return apiResponse{body: buf, links: links}, nil
 }
 
 type fields map[string]json.RawMessage
@@ -323,7 +363,7 @@ func validBearer(s string) bool {
 func checkedToken(raw []byte, b Binding, start time.Time, clock func() time.Time) (*Snapshot, bool) {
 	now := clock()
 	m, ok := object(raw)
-	if !ok || now.Before(start) || !metadataReadOnly(m["permissions"]) ||
+	if !ok || now.UTC().Before(start.UTC()) || !metadataReadOnly(m["permissions"]) ||
 		!exactString(m["repository_selection"], "selected") {
 		return nil, false
 	}
@@ -337,12 +377,13 @@ func checkedToken(raw []byte, b Binding, start time.Time, clock func() time.Time
 		expires.After(start.Add(61*time.Minute)) {
 		return nil, false
 	}
-	return &Snapshot{binding: b, expires: expires, attach: func(r *http.Request) error {
-		now := clock()
-		if r.Context().Err() != nil || now.Before(start) || !now.Before(expires) {
+	snapshot := &Snapshot{binding: b, observed: start, expires: expires, deadline: now.Add(expires.Sub(now))}
+	snapshot.attach = func(r *http.Request) error {
+		if !snapshot.current(r.Context(), clock()) {
 			return ErrUnavailable
 		}
 		r.Header.Set("Authorization", "Bearer "+token)
 		return nil
-	}}, true
+	}
+	return snapshot, true
 }
