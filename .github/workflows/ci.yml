@@ -33,8 +33,53 @@ jobs:
           python3 -B -m unittest discover -s deploy/runtime/hosted-incus -p 'test_*.py' -v
           python3 -B -m unittest discover -s deploy/runtime/stock-inventory -p 'test_*.py' -v
           python3 -B -m unittest discover -s deploy/runtime/trusted-job-recovery -p 'test_*.py' -v
+      - name: Test protected guest assembly with synthetic inputs
+        if: matrix.go-version == 'stable'
+        working-directory: deploy/runtime/protected-guest
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -B -m unittest -v test_assemble test_preflight_artifacts test_elf_diagnostic test_stage_runner test_runner_runtime_metadata test_debian_input_lock test_runner_layout_v3 test_debian_index_compare test_debian_suite_evidence
       - run: go vet ./...
       - run: go test -race -count=1 ./...
+      - name: Verify pinned synthetic protected v3 files without booting
+        if: matrix.go-version == 'stable'
+        timeout-minutes: 2
+        shell: bash
+        env:
+          GOPROXY: 'off'
+          GOSUMDB: 'off'
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          go test -json -race -count=1 -timeout=60s -tags=garm_protected_layout_v3_fixture \
+            -run '^TestSyntheticV3HeldRoot(ReadsPinnedFixtureOnly|RefusesChangedActualFiles)$' \
+            ./internal/protectedboot | python3 -c '
+          import json
+          import sys
+
+          package = "github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
+          required = {
+              "TestSyntheticV3HeldRootReadsPinnedFixtureOnly": [],
+              "TestSyntheticV3HeldRootRefusesChangedActualFiles": [],
+          }
+          for line in sys.stdin:
+              event = json.loads(line)
+              print(event.get("Output", ""), end="")
+              test = event.get("Test")
+              action = event.get("Action")
+              if event.get("Package") == package and test in required and action in ("pass", "skip", "fail"):
+                  required[test].append(action)
+          for test, results in required.items():
+              if results != ["pass"]:
+                  raise SystemExit(f"Expected exactly one pass for {test}, got {results}")
+          '
+      - name: Verify emitted synthetic v3 archives with held-root reader (no boot)
+        if: matrix.go-version == 'stable'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          python3 -B -c 'import sys, zlib; print(sys.version.split()[0], zlib.ZLIB_RUNTIME_VERSION)'
+          python3 -B deploy/runtime/protected-guest/check_emitted_held_root_v3.py
       - name: Require actual Unix packet sender credentials and pidfd
         env:
           GCC_SENDER_PIDFD_TESTS: "1"
