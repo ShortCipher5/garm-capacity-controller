@@ -48,7 +48,16 @@ func TestNativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T)
 	nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t, exerciseStockCreateHandleJournal)
 }
 
-func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, observe func(*testing.T, *SQLiteStore, StockProviderAuthority, DispatchPermit)) {
+type nativeJobRetirementFollowUp struct {
+	outcome     string
+	afterReopen func(*testing.T, *SQLiteStore)
+}
+
+func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, observe func(*testing.T, *SQLiteStore, StockProviderAuthority, DispatchPermit), followUp ...nativeJobRetirementFollowUp) {
+	assertions := nativeJobRetirementFollowUp{outcome: "unknown"}
+	if len(followUp) == 1 {
+		assertions = followUp[0]
+	}
 	t.Helper()
 	ctx := context.Background()
 	name := "job-runner"
@@ -388,7 +397,7 @@ func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, obs
 	if e = s.checkNativeRootFences(ctx); e != nil {
 		t.Fatal(e)
 	}
-	exerciseNativeRetirement(t, f, permit, jo, policy)
+	exerciseNativeRetirement(t, f, permit, jo, policy, assertions.outcome)
 	journal.ResourceID = "22222222-2222-4222-8222-222222222222"
 	f.setEvidence("/v1/native/executions/"+permit+"/journal", journal)
 	jo, e = nativeidentity.ObserveProtectedJournal(ctx, f.evidenceConfig, permit)
@@ -416,6 +425,9 @@ func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, obs
 	}
 	if e = reopened.checkNativeRetirements(ctx); e != nil {
 		t.Fatal(e)
+	}
+	if assertions.afterReopen != nil {
+		assertions.afterReopen(t, reopened)
 	}
 	if _, e = reopened.LookupNativeRootFence(ctx, permit); e != nil {
 		t.Fatal("fence lost on reopen", e)
