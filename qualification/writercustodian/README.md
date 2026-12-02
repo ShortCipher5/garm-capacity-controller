@@ -53,3 +53,53 @@ separate administrative, credential and backup/restore domain, show a
 controller restore cannot restore that domain, and repeat the held/stale
 refusals against the exact disposable installed topology. Keep production
 writes off pending separate stock mutation and late-request completion proof.
+
+## Reuse independently approved release executable bytes
+
+The opt-in, non-runnable Dockerfile target `writer-recovery-artifacts` exports
+five flat files: the four real commands above and `writercustodian` itself.
+It is not part of any default image or workflow. A disposable qualified builder
+can export the target with BuildKit's local output after separately reviewing
+the exact source revision and base image digests. Do not treat generic base
+image tags or an adjacent checksum file as release approval.
+
+An independent reviewer must retain the approved source commit and the SHA-256
+of the exact bytes of a `writer-custodian-release-lock/v1` JSON file. It has
+exactly four top-level keys: `schema` (the version above), `source_commit`
+(40 lowercase hex characters), `platform` (`linux/amd64`), and `roles`. The
+latter maps each of the five exact output basenames to
+`{"bytes": <exact byte count>, "sha256": "<exact lowercase SHA-256>"}`.
+Transfer this independently pinned lock and the executable export separately.
+The adapter checks equality to independent pins, not who approved them. Do
+not derive those pins from an untrusted accompanying file.
+
+Verify the offline bundle first from an ordinary unprivileged Linux AMD64
+account. Use distro Python 3.11+ with Linux file-seal support:
+
+```sh
+/usr/bin/python3 -I qualification/writercustodian/from_release.py \
+  --lock /reviewed/writer-recovery.json \
+  --lock-sha256 "$REVIEWED_LOCK_SHA256" --source "$REVIEWED_COMMIT" \
+  --artifacts /local/offline/writer-recovery --verify-only
+```
+
+For separately approved disposable verification, replace `--verify-only` with
+`--run`. The adapter does **not** build, download or install anything. It
+seals a private copy of each executable, reopens it read-only and checks those
+held bytes against the independent role pin. Bubblewrap copies only those FD
+bytes into read-only executable mounts; it never reopens the supplied file
+names. A missing seal, role swap, unavailable namespace, missing bubblewrap
+`--ro-bind-data` support, or unsupported host policy refuses. There is no
+path-based or unsandboxed fallback. No release program executes beforehand.
+The existing fixture uses a fresh rootless loopback namespace and ephemeral
+state; the trusted host loader/libraries remain part of its environment.
+The adapter bounds child output as it is read, discards raw diagnostics, and
+publishes only the exact reviewed fixture result after a timely successful
+exit. Missing, changed or over-budget claims are refusal, not settlement.
+
+Verification-only output makes no execution claim. Running the fixture with
+prebuilt binaries qualifies only the same disposable assertions listed above
+for those exact executable bytes. It **does not** attest a running installed
+controller, OCI image/binary binding, independently administered restore domains,
+actual stock outcomes or same-schema forward-image compatibility. The result
+deliberately leaves installed, forward-image and deployment gates false.
