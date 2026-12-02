@@ -69,19 +69,18 @@ func (j *journalledGarm) Snapshot(ctx context.Context) (GarmOverview, error) {
 				return err
 			}
 			target := pending.Target
-			if (pending.Kind == "pool" && !j.pools[target]) || (pending.Kind == "repository" && !j.repositories[target]) {
+			registrationRecovery := j.manager.OverviewRegistrationOriginRecovery(ctx, pending)
+			if registrationRecovery != "" || (pending.Kind == "pool" && !j.pools[target]) || (pending.Kind == "repository" && !j.repositories[target]) {
 				target = "outside current scope"
 			}
 			view.Pending = &GarmPending{
 				State: pendingDisplayState(pending.State), RequestID: pending.RequestID, Kind: pending.Kind, Target: target, StartedAt: at,
-				ResolutionAvailable:     j.writes && j.pools[pending.Target] && j.manager.CanResolvePoolIntent(pending),
-				OriginalReceiptRequired: j.pools[pending.Target] && garmmanagement.RequiresOriginalPoolSettingsReceipt(pending),
+				ResolutionAvailable:        registrationRecovery == "" && j.writes && j.pools[pending.Target] && j.manager.CanResolvePoolIntent(pending),
+				OriginalReceiptRequired:    registrationRecovery == "" && j.pools[pending.Target] && garmmanagement.RequiresOriginalPoolSettingsReceipt(pending),
+				RegistrationOriginRecovery: registrationRecovery,
 			}
 		}
 		return nil
-	}
-	if err := setPending(status); err != nil {
-		return GarmOverview{}, err
 	}
 	poolIDs, repositoryIDs := []string{}, []string{}
 	for id := range j.pools {
@@ -120,6 +119,9 @@ func (j *journalledGarm) Snapshot(ctx context.Context) (GarmOverview, error) {
 	view.ScaleSetInventory = observeScaleSets(ctx, j.manager)
 	snapshot, err := j.manager.Snapshot(ctx)
 	if err != nil {
+		if err := setPending(status); err != nil {
+			return GarmOverview{}, err
+		}
 		return view, nil
 	}
 	view.Settings = garmapi.ManagementSnapshot{Pools: []garmapi.ManagedPool{}, Repositories: []garmapi.ManagedRepository{}, WritesEnabled: snapshot.WritesEnabled}

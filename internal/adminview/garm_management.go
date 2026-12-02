@@ -58,6 +58,9 @@ type GarmPending struct {
 	StartedAt           time.Time `json:"started_at"`
 	// OriginalReceiptRequired is a recovery diagnostic, never an action.
 	OriginalReceiptRequired bool `json:"original_receipt_required,omitempty"`
+	// RegistrationOriginRecovery is a fixed evidence code, never a UUID,
+	// credentials, scope details, an action, or a statement of remote outcome.
+	RegistrationOriginRecovery string `json:"registration_origin_recovery,omitempty"`
 }
 
 // pendingDisplayState copies only the two unresolved journal states. It is

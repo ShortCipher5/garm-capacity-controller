@@ -27,3 +27,17 @@ Stock GARM v0.2.2 does not persist a GitHub repository ID on its repository
 row. GitHub observations bracketing the stock acknowledgement are not an
 upstream slug lock, a writer fence, or authority to run work. An installed
 writer would require its own qualification and verified App/forge binding.
+
+## Read-only recovery status
+
+The existing authenticated GARM settings overview can describe a held original
+registration from the newest 64 audit entries. It distinguishes no recorded
+acknowledgement in that view, an acknowledgement without confirmed readback in
+that view, and unavailable or mismatching evidence. It is not complete journal
+history or proof of the remote outcome. No acknowledgement in the bounded view
+does not mean the original request failed; a name match cannot resolve it.
+
+The diagnostic discloses no registration UUID, repository identity, or writer
+credentials. It checks the journal file identity before and after a separate
+read-only query, which detects ordinary replacement but not replacement followed
+by restoration. It neither clears the hold nor re-presents the request.
