@@ -36,6 +36,9 @@ func checkStaticConfig(c configuration, provision bool) error {
 	if validateNativeRetirement(c) != nil {
 		return nativecontroller.ErrConfiguration
 	}
+	if validateRetirement(c) != nil {
+		return fail()
+	}
 	if validateCIHealthConfiguration(c) != nil {
 		return fail()
 	}

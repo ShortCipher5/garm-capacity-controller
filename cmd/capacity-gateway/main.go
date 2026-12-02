@@ -51,6 +51,8 @@ type configuration struct {
 	DemandObserverConfigFile      string                                   `json:"demand_observer_config_file,omitempty"`
 	NativeRetirement              *nativeRetirementConfiguration           `json:"native_retirement,omitempty"`
 	EnableNativeRetirement        bool                                     `json:"-"`
+	Retirement                    *retirementConfiguration                 `json:"retirement,omitempty"`
+	EnableRetirement              bool                                     `json:"-"`
 	NativeClaims                  *nativeClaimConfiguration                `json:"native_claims,omitempty"`
 	JobObserver                   *jobObserverConfiguration                `json:"job_observer,omitempty"`
 	EnableJobObserver             bool                                     `json:"-"`
@@ -272,6 +274,11 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 	if err != nil {
 		return err
 	}
+	retirementSource, err := buildRetirementSource(config, store)
+	if err != nil {
+		return err
+	}
+	f.SetRetirementSource(retirementSource)
 	handler, err := gatewayrpc.NewHandler(f, config.ProviderFingerprints, provision, config.SourceFingerprints)
 	if err != nil {
 		return err
@@ -522,6 +529,7 @@ func main() {
 	remoteDisk := flag.Bool("allow-remote-runner-disk-telemetry", false, "display separately reviewed remote runner disk readings; never supplies capacity or changes runners")
 	checkConfig := flag.Bool("check-config", false, "check local configuration only; does not establish runtime or deployment readiness")
 	retirement := flag.Bool("allow-experimental-native-retirement", false, "configure canonical STOP/DELETE orchestration; active runtime still refused, no release")
+	verifiedRetirement := flag.Bool("allow-experimental-verified-retirement", false, "configure observerless retirement diagnostics for existing held intents; does not record a new intent, change reservations or release capacity")
 	jobObserver := flag.Bool("allow-job-observer", false, "enable positive authenticated job/root journal correlation only; no retirement or release")
 	stockProvider := flag.Bool("allow-experimental-stock-provider", false, "enable distinct post-JIT stock-provider admission; no original-preparation guarantee or physical release")
 	provision := flag.Bool("allow-experimental-provisioning", false, "allow one-shot creates after successful reconciliation; requires qualified exclusive scopes and fenced old writers")
@@ -662,6 +670,7 @@ func main() {
 	config.EnableRemoteRunnerDisk = *remoteDisk
 	config.EnableJobObserver = *jobObserver
 	config.EnableNativeRetirement = *retirement
+	config.EnableRetirement = *verifiedRetirement
 	if *bootstrap {
 		if config.Admin == nil {
 			fmt.Fprintln(os.Stderr, "bootstrap requires separate admin configuration")
