@@ -16,6 +16,13 @@ MAX_ARCHIVE = 512 << 20
 MAX_EXPANDED = 1536 << 20
 PIN = re.compile(r"[0-9a-f]{64}")
 COMPONENT = re.compile(r"[A-Za-z0-9_.+-]+")
+SCOPED_SCHEMA = "protected-runner-stage-v3"
+SCOPED_PREFIX = ("lib", "node_modules", "npm", "node_modules")
+VENDOR_SCOPES = {
+    "node20": frozenset(("@isaacs", "@npmcli", "@pkgjs", "@sigstore", "@tufjs")),
+    "node24": frozenset(("@gar", "@isaacs", "@npmcli", "@sigstore", "@tufjs")),
+}
+SCOPE_INDEX = 2 + len(SCOPED_PREFIX)
 VENDOR_LINKS = {
     f"externals/{node}/bin/{name}": target
     for node in ("node20", "node24")
@@ -51,11 +58,17 @@ def digest_stream(source, maximum):
     return digest.hexdigest()
 
 
-def path_parts(name):
+def path_parts(name, *, scoped=False):
     need(type(name) is str and 0 < len(name) <= 240, "invalid archive path")
     parts = name.split("/")
-    need(len(parts) <= 32 and all(COMPONENT.fullmatch(p) and p not in (".", "..") for p in parts),
-         "unsafe archive path")
+    need(len(parts) <= 32, "unsafe archive path")
+    if scoped and len(parts) > SCOPE_INDEX and parts[SCOPE_INDEX].startswith("@"):
+        need(parts[0] == "externals" and tuple(parts[2:SCOPE_INDEX]) == SCOPED_PREFIX
+             and parts[SCOPE_INDEX] in VENDOR_SCOPES.get(parts[1], ()), "unapproved npm scope")
+        plain = parts[:SCOPE_INDEX] + parts[SCOPE_INDEX + 1:]
+    else:
+        plain = parts
+    need(all(COMPONENT.fullmatch(p) and p not in (".", "..") for p in plain), "unsafe archive path")
     return parts
 
 
@@ -77,9 +90,10 @@ def parse_lock(raw, expected):
     need(type(lock) is dict, "invalid staging lock")
     schema = lock.get("schema")
     fields = {"schema", "archive_sha256", "files"}
-    if schema == "protected-runner-stage-v2":
+    if schema in ("protected-runner-stage-v2", SCOPED_SCHEMA):
         need(set(lock) == fields | {"links"} and type(lock["links"]) is dict
-             and 0 < len(lock["links"]) <= len(VENDOR_LINKS), "invalid staging link inventory")
+             and len(lock["links"]) <= len(VENDOR_LINKS)
+             and (schema == SCOPED_SCHEMA or lock["links"]), "invalid staging link inventory")
     else:
         need(schema == "protected-runner-stage-v1" and set(lock) == fields, "invalid staging lock")
     need(type(lock["archive_sha256"]) is str and PIN.fullmatch(lock["archive_sha256"]), "invalid archive pin")
@@ -89,7 +103,8 @@ def parse_lock(raw, expected):
          "missing listener or oversized inventory")
     dirs = set()
     for name, facts in files.items():
-        parts = path_parts(name)
+        parts = path_parts(name, scoped=schema == SCOPED_SCHEMA)
+        need("@" not in name or len(parts) > SCOPE_INDEX + 1, "scope directory cannot be a regular file")
         need(len(parts) > 1 and parts[0] in ("bin", "externals"), "path outside selected runner trees")
         need(type(facts) is dict and set(facts) == {"sha256", "size", "mode"} and
              type(facts["sha256"]) is str and PIN.fullmatch(facts["sha256"]) and
@@ -118,6 +133,7 @@ def parse_lock(raw, expected):
 def stage(archive_path, destination, lock_bytes, expected_lock):
     lock, dirs = parse_lock(lock_bytes, expected_lock)
     files, links = lock["files"], lock.get("links", {})
+    scoped = lock["schema"] == SCOPED_SCHEMA
     need(not os.path.lexists(destination), "destination already exists")
     fd = os.open(archive_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as archive, tempfile.TemporaryDirectory(dir=destination.parent) as temp:
@@ -145,13 +161,13 @@ def stage(archive_path, destination, lock_bytes, expected_lock):
                     prefixed = raw.startswith("./")
                     need(prefixed == rooted, "mixed or missing archive root prefix")
                     name = raw[2:] if prefixed else raw
-                    parts = path_parts(name)
+                    parts = path_parts(name, scoped=scoped)
                     need(name not in headers, "duplicate archive path")
                     headers.add(name)
                     if parts[0] not in ("bin", "externals"):
                         # Normal upstream root scripts are deliberately ignored,
                         # not copied or executed; names and counts remain bounded.
-                        if links:
+                        if links or scoped:
                             need(entry.type in (tarfile.REGTYPE, tarfile.AREGTYPE) or
                                  (entry.isdir() and entry.size == 0), "unexpected nonregular archive member")
                         continue

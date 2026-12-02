@@ -205,3 +205,91 @@ class StageTest(unittest.TestCase):
         lock["files"]["bin/one-too-many"] = facts
         with self.assertRaisesRegex(ValueError, "oversized inventory"):
             read_lock()
+
+    def test_v3_stages_only_measured_scoped_paths_and_pinned_links(self):
+        files, links = self.vendor_fixture()
+        scopes = {
+            "node20": ("@isaacs", "@npmcli", "@pkgjs", "@sigstore", "@tufjs"),
+            "node24": ("@gar", "@isaacs", "@npmcli", "@sigstore", "@tufjs"),
+        }
+        dirs = []
+        for node, tokens in scopes.items():
+            for token in tokens:
+                scope = f"externals/{node}/lib/node_modules/npm/node_modules/{token}"
+                dirs.append((scope, None, 0o755))
+                files.append((scope + "/package/index.js", b"fixture only", 0o644))
+        rows = dirs + files + [(name, literal, 0o777) for name, literal in links.items()]
+        lock = self.prepare([(".", None, 0o755)] + [("./" + n, b, m) for n, b, m in rows], files)
+        lock.update(schema="protected-runner-stage-v3", links=links)
+        self.run_lock(lock)
+        for name, data, _ in files:
+            self.assertEqual((self.dest / name).read_bytes(), data)
+        for name, literal in links.items():
+            self.assertEqual(os.readlink(self.dest / name), literal)
+
+    def test_v3_supports_a_pinned_scope_with_no_links(self):
+        files, ignored_links = self.vendor_fixture()
+        scoped = "externals/node24/lib/node_modules/npm/node_modules/@gar/package/index.js"
+        files.append((scoped, b"fixture only", 0o644))
+        lock = self.prepare(files, files)
+        lock.update(schema="protected-runner-stage-v3", links={})
+        self.run_lock(lock)
+        self.assertEqual((self.dest / scoped).read_bytes(), b"fixture only")
+        for name in ignored_links:
+            self.assertFalse(os.path.lexists(self.dest / name))
+
+    def test_v3_rejects_unobserved_scope_positions_and_pairs_in_lock(self):
+        p20 = "externals/node20/lib/node_modules/npm/node_modules/"
+        p24 = "externals/node24/lib/node_modules/npm/node_modules/"
+        invalid = [
+            p20 + "@gar/pkg.js", p24 + "@pkgjs/pkg.js",
+            p24 + "@unknown/pkg.js", p24 + "@isaacs",
+            p24 + "@isaacs/node_modules/@npmcli/pkg.js", p24 + "package@isaacs/index.js",
+            "externals/node22/lib/node_modules/npm/node_modules/@isaacs/pkg.js",
+            "externals/node24/lib/node_modules/@isaacs/pkg.js",
+            "bin/node_modules/@isaacs/pkg.js", "elsewhere/node_modules/@isaacs/pkg.js",
+        ]
+        for name in invalid:
+            with self.subTest(name=name):
+                files = GOOD + [(name, b"fixture only", 0o644)]
+                lock = self.prepare(files, files)
+                lock.update(schema="protected-runner-stage-v3", links={})
+                with self.assertRaises(ValueError):
+                    self.run_lock(lock)
+                self.assertFalse(os.path.lexists(self.dest))
+
+    def test_v3_refuses_unpinned_scoped_members_even_with_known_tokens(self):
+        scope = "externals/node24/lib/node_modules/npm/node_modules/@gar"
+        files = GOOD + [(scope + "/approved/index.js", b"fixture only", 0o644)]
+        invalid = [
+            files + [(scope + "/unapproved", None, 0o755)],
+            files + [(scope + "/unapproved.js", b"fixture only", 0o644)],
+            files + [(scope + "/unexpected-link", "index.js", 0o777)],
+            files + [(scope.replace("@gar", "@isaacs"), None, 0o755)],
+            files + [("ignored/@gar", b"fixture only", 0o644)],
+            files[:-1] + [(files[-1][0], "index.js", 0o777)],
+        ]
+        for rows in invalid:
+            with self.subTest(member=rows[-1][0]):
+                lock = self.prepare(rows, files)
+                lock.update(schema="protected-runner-stage-v3", links={})
+                with self.assertRaises(ValueError):
+                    self.run_lock(lock)
+                self.assertFalse(os.path.lexists(self.dest))
+
+    def test_v1_and_v2_keep_refusing_scoped_paths(self):
+        path = "externals/node20/lib/node_modules/npm/node_modules/@isaacs/pkg.js"
+        files, links = self.vendor_fixture()
+        scoped_file = (path, b"fixture only", 0o644)
+        for schema in ("protected-runner-stage-v1", "protected-runner-stage-v2"):
+            for pinned in (False, True):
+                with self.subTest(schema=schema, pinned=pinned):
+                    rows = files + [scoped_file]
+                    if schema.endswith("v2"):
+                        rows += [(name, literal, 0o777) for name, literal in links.items()]
+                    lock = self.prepare(rows, files + [scoped_file] if pinned else files)
+                    if schema.endswith("v2"):
+                        lock.update(schema=schema, links=links)
+                    with self.assertRaisesRegex(ValueError, "unsafe archive path"):
+                        self.run_lock(lock)
+                    self.assertFalse(os.path.lexists(self.dest))
