@@ -33,6 +33,12 @@ jobs:
           python3 -B -m unittest discover -s deploy/runtime/hosted-incus -p 'test_*.py' -v
           python3 -B -m unittest discover -s deploy/runtime/stock-inventory -p 'test_*.py' -v
           python3 -B -m unittest discover -s deploy/runtime/trusted-job-recovery -p 'test_*.py' -v
+      - name: Test protected guest assembly with synthetic inputs
+        if: matrix.go-version == 'stable'
+        working-directory: deploy/runtime/protected-guest
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -B -m unittest -v test_assemble test_preflight_artifacts test_elf_diagnostic test_stage_runner test_runner_runtime_metadata test_debian_input_lock test_runner_layout_v3 test_debian_index_compare test_debian_suite_evidence
       - run: go vet ./...
       - run: go test -race -count=1 ./...
       - name: Require actual Unix packet sender credentials and pidfd
