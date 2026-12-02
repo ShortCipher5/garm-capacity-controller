@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import time
 
 import assemble
 
@@ -42,9 +43,45 @@ def open_regular(path):
         raise
 
 
-def digest(path):
+def _check_clock(deadline):
+    # This local guard complements, not replaces, the qualified executor's
+    # outer wall timeout for a kernel read that does not return.
+    need(deadline is None or time.monotonic() < deadline, "artifact preflight deadline expired")
+
+
+def _identity(fd):
+    entry = os.fstat(fd)
+    need(stat.S_ISREG(entry.st_mode), "missing or nonregular input")
+    return (entry.st_dev, entry.st_ino, entry.st_size, entry.st_mode,
+            entry.st_nlink, entry.st_mtime_ns, entry.st_ctime_ns)
+
+
+def _read_extent(fd, consume, *, maximum=None, exact=None, deadline=None):
+    """Read only the initially held extent, never chase an extending input."""
+    _check_clock(deadline)
+    before = _identity(fd)
+    extent = before[2]
+    need(extent >= 0 and (exact is None or extent == exact), "held artifact extent mismatch")
+    need(maximum is None or extent <= maximum, "oversize artifact input")
+    offset = 0
+    while offset < extent:
+        _check_clock(deadline)
+        data = os.pread(fd, min(256 << 10, extent - offset), offset)
+        need(bool(data), "held artifact ended early")
+        offset += len(data)
+        consume(data)
+    _check_clock(deadline)
+    need(os.pread(fd, 1, extent) == b"" and _identity(fd) == before,
+         "held artifact changed while read")
+    _check_clock(deadline)
+
+
+def digest(path, *, deadline=None):
+    _check_clock(deadline)
     with open_regular(path) as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        value = hashlib.sha256()
+        _read_extent(stream.fileno(), value.update, deadline=deadline)
+        return value.hexdigest()
 
 
 def unique_pairs(values):
@@ -53,11 +90,19 @@ def unique_pairs(values):
     return pairs
 
 
-def read_json(path, limit):
+def read_bytes(path, limit, *, deadline=None):
+    _check_clock(deadline)
     with open_regular(path) as stream:
-        raw = stream.read(limit + 1)
-    need(len(raw) <= limit, "oversize JSON")
-    return raw, json.loads(raw, object_pairs_hook=unique_pairs)
+        data = bytearray()
+        _read_extent(stream.fileno(), data.extend, maximum=limit, deadline=deadline)
+    return bytes(data)
+
+
+def read_json(path, limit, *, deadline=None):
+    raw = read_bytes(path, limit, deadline=deadline)
+    decoded = json.loads(raw, object_pairs_hook=unique_pairs)
+    _check_clock(deadline)
+    return raw, decoded
 
 
 def check(assembly, lock_path, lock_pin, commit, upstream, image_pins, *,
@@ -67,37 +112,32 @@ def check(assembly, lock_path, lock_pin, commit, upstream, image_pins, *,
 
 
 def _check_held_stage(assembly, lock_path, lock_pin, commit, upstream, image_pins,
-                         archive_sha256, release, archive_size, *, archive_fd, stage_lock_path, stage_lock_pin):
+                         archive_sha256, release, archive_size, *, archive_fd, stage_lock_path, stage_lock_pin,
+                         deadline):
     """Consume the exact held archive bytes; this checks no signature by itself."""
     need(pinned_hash(archive_sha256) and type(release) is str and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", release)
          and type(archive_fd) is int and archive_fd >= 3
          and type(archive_size) is int and 0 < archive_size <= 1 << 30
+         and type(deadline) in (int, float) and 0 < deadline < float("inf")
          and type(upstream) is dict and set(upstream) == {"base_rootfs", "go_toolchain"},
          "missing exact held release source")
     _check(assembly, lock_path, lock_pin, commit, upstream, image_pins,
            stage_lock_path=stage_lock_path, stage_lock_pin=stage_lock_pin,
-           held_archive=(archive_fd, archive_sha256, release, archive_size))
+           held_archive=(archive_fd, archive_sha256, release, archive_size), deadline=deadline)
 
 
-def _held_archive_digest(fd, expected_size):
-    info = os.fstat(fd)
-    need(stat.S_ISREG(info.st_mode) and info.st_size == expected_size, "held archive extent mismatch")
-    b = hashlib.sha256()
-    offset = 0
-    while offset < expected_size:
-        chunk = os.pread(fd, min(256 << 10, expected_size - offset), offset)
-        need(bool(chunk), "held archive ended early")
-        offset += len(chunk)
-        b.update(chunk)
-    need(os.pread(fd, 1, expected_size) == b"", "held archive exceeded its pinned extent")
-    return b.hexdigest()
+def _held_archive_digest(fd, expected_size, *, deadline=None):
+    value = hashlib.sha256()
+    _read_extent(fd, value.update, exact=expected_size, deadline=deadline)
+    return value.hexdigest()
 
 
 def _check(assembly, lock_path, lock_pin, commit, upstream, image_pins, *,
-           stage_lock_path=None, stage_lock_pin=None, held_archive=None):
+           stage_lock_path=None, stage_lock_pin=None, held_archive=None, deadline=None):
+    _check_clock(deadline)
     need(assembly.is_dir() and not assembly.is_symlink(), "invalid assembly directory")
     need(pinned_hash(lock_pin) and re.fullmatch(r"[0-9a-f]{40}", commit), "unreviewed lock or source")
-    lock_raw, lock = read_json(lock_path, 4 * 1024 * 1024)
+    lock_raw, lock = read_json(lock_path, assemble.MAX_LOCK_BYTES, deadline=deadline)
     need(isinstance(lock, dict) and hashlib.sha256(lock_raw).hexdigest() == lock_pin, "lock digest mismatch")
     schema = lock.get("schema")
     need(schema in ("protected-guest-assembly-v1", assemble.ASSEMBLY_V3) and lock.get("commit") == commit,
@@ -108,12 +148,16 @@ def _check(assembly, lock_path, lock_pin, commit, upstream, image_pins, *,
     v3_fields = {}
     if schema == assemble.ASSEMBLY_V3:
         need(stage_lock_path is not None and pinned_hash(stage_lock_pin), "missing independently pinned runner stage lock")
-        stage_raw = assemble.read_stage_lock(stage_lock_path)
+        # Keep the established unsigned diagnostic's stage-lock exception
+        # contract. Qualified intake must share the verifier's original wall.
+        stage_raw = (assemble.read_stage_lock(stage_lock_path) if deadline is None else
+                     read_bytes(stage_lock_path, assemble.MAX_LOCK_BYTES, deadline=deadline))
         plan = assemble.prepare_v3(lock, stage_raw, stage_lock_pin, commit)
         v3_fields = assemble.v3_receipt_fields(lock, plan)
+        _check_clock(deadline)
     else:
         need(stage_lock_path is None and stage_lock_pin is None, "runner stage lock is only valid for assembly v3")
-    _, receipt = read_json(assembly / "assembly-receipt.json", 16384)
+    _, receipt = read_json(assembly / "assembly-receipt.json", 16384, deadline=deadline)
     need(isinstance(receipt, dict) and set(receipt) == RECEIPT | v3_fields.keys(), "unexpected receipt fields")
     if v3_fields:
         # Canonical JSON comparison keeps bool/float distinct from reviewed
@@ -135,13 +179,13 @@ def _check(assembly, lock_path, lock_pin, commit, upstream, image_pins, *,
         need(pinned_hash(pins[name]), f"missing input pin: {name}")
         if name == "runner_archive" and held_archive is not None:
             archive_fd, attested_sha256, _, attested_size = held_archive
-            need(pins[name] == attested_sha256 and _held_archive_digest(archive_fd, attested_size) == attested_sha256,
+            need(pins[name] == attested_sha256 and _held_archive_digest(archive_fd, attested_size, deadline=deadline) == attested_sha256,
                  "held archive not bound to the assembly lock")
         else:
-            need(digest(upstream[name]) == pins[name], f"input digest mismatch: {name}")
+            need(digest(upstream[name], deadline=deadline) == pins[name], f"input digest mismatch: {name}")
     for name in ("rootfs", "metadata"):
         pin = image_pins[name]
-        need(pinned_hash(pin) and receipt[f"{name}_sha256"] == pin and digest(assembly / f"{name}.tar") == pin, f"assembly digest mismatch: {name}")
+        need(pinned_hash(pin) and receipt[f"{name}_sha256"] == pin and digest(assembly / f"{name}.tar", deadline=deadline) == pin, f"assembly digest mismatch: {name}")
 
 
 def main():

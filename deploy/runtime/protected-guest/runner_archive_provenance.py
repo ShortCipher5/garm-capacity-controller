@@ -238,7 +238,8 @@ def check_attested_runner_image(
         _need(tuple(_identity(fd) for fd in fds) == identities)
         preflight_artifacts._check_held_stage(
             assembly, lock, lock_pin, commit, upstream, image_pins, policy.archive_sha256,
-            ARCHIVE_NAME.fullmatch(policy.archive_name)[1], policy.archive_size, archive_fd=archive_fd, stage_lock_path=stage_lock, stage_lock_pin=stage_lock_pin,
+            ARCHIVE_NAME.fullmatch(policy.archive_name)[1], policy.archive_size, archive_fd=archive_fd,
+            stage_lock_path=stage_lock, stage_lock_pin=stage_lock_pin, deadline=deadline,
         )
         _need(tuple(_identity(fd) for fd in fds) == identities and time.monotonic() < deadline)
         return VerifiedImageInputs(policy.archive_sha256, policy.bundle_sha256,

@@ -1,12 +1,65 @@
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import preflight_artifacts as preflight
 from preflight_artifacts import INPUTS, check
 
 
 class ArtifactPreflightTest(unittest.TestCase):
+    def test_deadline_expiry_before_open_or_during_extent_stops_further_reads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "artifact"
+            source.write_bytes(b"x" * ((256 << 10) + 1))
+            with (
+                patch.object(preflight.time, "monotonic", return_value=10),
+                patch.object(preflight, "open_regular") as opener,
+            ):
+                with self.assertRaisesRegex(ValueError, "deadline expired"):
+                    preflight.digest(source, deadline=10)
+                opener.assert_not_called()
+
+            read = os.pread
+            def after_first_chunk(fd, length, offset):
+                chunk = read(fd, length, offset)
+                clock.return_value = 10
+                return chunk
+
+            with (
+                patch.object(preflight.time, "monotonic", return_value=9) as clock,
+                patch.object(preflight.os, "pread", side_effect=after_first_chunk) as reads,
+            ):
+                with self.assertRaisesRegex(ValueError, "deadline expired"):
+                    preflight.digest(source, deadline=10)
+                self.assertEqual(reads.call_count, 1)
+                self.assertEqual(reads.call_args.args[1:], (256 << 10, 0))
+
+    def test_exact_initial_extent_bound_and_no_growing_file_chase(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "artifact"
+            source.write_bytes(b"exact-original")
+            with patch.object(preflight.os, "pread") as reads:
+                with self.assertRaisesRegex(ValueError, "oversize"):
+                    preflight.read_bytes(source, len(b"exact-original") - 1)
+                reads.assert_not_called()
+            read = os.pread
+            def append_once(fd, length, offset):
+                chunk = read(fd, length, offset)
+                if offset == 0:
+                    with source.open("ab") as writable:
+                        writable.write(b"not added to the held extent")
+                return chunk
+
+            with patch.object(preflight.os, "pread", side_effect=append_once) as reads:
+                with self.assertRaisesRegex(ValueError, "changed while read"):
+                    preflight.digest(source)
+                self.assertEqual([c.args[1:] for c in reads.call_args_list],
+                                 [(len(b"exact-original"), 0), (1, len(b"exact-original"))])
+
     def test_regular_input_handle_refuses_link_and_fifo(self):
         import os
         import tempfile
