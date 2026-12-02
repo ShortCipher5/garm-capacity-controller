@@ -84,3 +84,30 @@ receipts for both operations, and refuses journals above 4,096 audit
 rows rather than inferring from partial history. The existing GARM
 recovery section still explains
 that an unresolved request cannot be settled by a current read.
+
+## Uninstalled activation and exact recovery contract
+
+The next, private layer accepts only a fresh preactivation review and a
+separately qualified writer that holds **both** the exact admission route
+and the installed writer boundary through dispatch. Its fixed permit
+binds the original registration, immutable GitHub owner/repository IDs,
+the acknowledged disabled pool and fingerprints, membership receipt,
+ledger and admission revision, writer identity and epoch, and exact
+source revision. None may come from browser input or ordinary GARM GETs.
+
+It records one canonical intent before invoking the qualified writer.
+Only the original durable receipt can confirm activation or positively
+reject it as having no effect. An absent, malformed or conflicting
+receipt holds the journal. A restarted coordinator can only look up that
+original receipt from the same authority; it does not issue another write,
+read current desired state as confirmation, or retry an unknown operation.
+The generic reconcile path refuses this lane.
+
+No installed writer implements this contract. The stock GARM v0.2.2
+settings paths are not accepted: a fresh GET, non-atomic PUT, or the
+conditional settings tuple that excludes enablement are insufficient.
+The local fixture demonstrates the management journal, one separate
+disposable conditional source transaction and its exact original receipt;
+it does not establish real writer exclusion, live admission membership,
+GARM/Incus activation, or rollback protection. There is no browser or
+runtime activation path and no credential or schema change.

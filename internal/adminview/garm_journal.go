@@ -100,7 +100,7 @@ func (j *journalledGarm) Snapshot(ctx context.Context) (GarmOverview, error) {
 			view.Pending = &GarmPending{
 				State: pendingDisplayState(pending.State), RequestID: pending.RequestID, Kind: pending.Kind, Target: target, StartedAt: at,
 				ResolutionAvailable:        registrationRecovery == "" && j.writes && j.pools[pending.Target] && j.manager.CanResolvePoolIntent(pending),
-				OriginalReceiptRequired:    registrationRecovery == "" && j.pools[pending.Target] && garmmanagement.RequiresOriginalPoolSettingsReceipt(pending),
+				OriginalReceiptRequired:    registrationRecovery == "" && j.pools[pending.Target] && (garmmanagement.RequiresOriginalPoolSettingsReceipt(pending) || garmmanagement.RequiresOriginalRepositoryActivationReceipt(pending)),
 				RegistrationOriginRecovery: registrationRecovery,
 			}
 		}
