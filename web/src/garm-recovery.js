@@ -18,6 +18,24 @@ export function historicalPendingReference(snapshot) {
   return { requestId: request_id, state: pendingState(state) || "unclassified" };
 }
 
+export function canResolvePendingPoolWrite(snapshot) {
+  return snapshot?.write_blocked === true && snapshot.pending?.kind === "pool" &&
+    snapshot.pending.resolution_available === true && snapshot.pending.original_receipt_required !== true;
+}
+
+const requiresOriginalPoolReceipt = snapshot => snapshot?.write_blocked === true &&
+  snapshot.pending?.kind === "pool" && snapshot.pending.original_receipt_required === true;
+
+export function pendingWriteRecoveryGuidance(snapshot) {
+  if (requiresOriginalPoolReceipt(snapshot)) {
+    return "This conditional settings write can only be settled by an independently verified result for the original request. Keep writes blocked. A matching settings read or resending the request cannot settle it.";
+  }
+  if (canResolvePendingPoolWrite(snapshot)) {
+    return "Use the existing experimental receipt-resolution action only for the recorded request. If it remains uncertain, keep it blocked.";
+  }
+  return "Investigate the original writer and preserve the block. Current settings alone cannot safely resolve an unresolved write.";
+}
+
 const managedClientWriteHold = snapshot => snapshot?.managed_client_write_hold === true && snapshot.pending === undefined;
 
 // Report the evidence basis separately from the existing write-block state.
@@ -63,6 +81,7 @@ export function writerRecoveryReport(input = {}, now = new Date()) {
   return { format: "garm-writer-recovery/v1", captured_at: now.toISOString(), state, evidence: writerRecoveryEvidence(input),
     snapshot_freshness: input.unavailable ? "unavailable-or-stale" : "last-successful-read-not-live-proof",
     write_blocked: input.snapshot?.write_blocked === true, uncertain_session: input.uncertain === true,
-    pending: pending ? { ...operation(pending), state: pendingState(pending.state) } : null, recent_operations: history.slice(0, 25).map(operation),
+    pending: pending ? { ...operation(pending), state: pendingState(pending.state),
+      ...(requiresOriginalPoolReceipt(input.snapshot) && { original_receipt_required: true }) } : null, recent_operations: history.slice(0, 25).map(operation),
     note: "Diagnostic summary only. Matching current settings does not prove an unknown write failed or succeeded. Preserve the authoritative journal; do not clear, replay or bypass ownership checks." };
 }

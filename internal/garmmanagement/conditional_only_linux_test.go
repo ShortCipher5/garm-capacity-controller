@@ -77,6 +77,40 @@ func TestConditionalOnlyPoolSettingsCommitsAndReplaysLocally(t *testing.T) {
 	}
 }
 
+func TestRequiresOriginalPoolSettingsReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, state, dispatch string
+		want                        bool
+	}{
+		{"committed pending", "pool", "pending", conditionalOnlyDispatch, true},
+		{"known unknown", "pool", "unknown", conditionalOnlyDispatch, true},
+		{"confirmed", "pool", "confirmed", conditionalOnlyDispatch, false},
+		{"rejected", "pool", "rejected", conditionalOnlyDispatch, false},
+		{"repository", "repository", "pending", conditionalOnlyDispatch, false},
+		{"legacy", "pool", "unknown", "legacy", false},
+		{"experimental replay", "pool", "unknown", "conditional", false},
+		{"unrecognized", "pool", "unknown", "conditional-only/v99", false},
+		{"historical without dispatch", "pool", "pending", "", false},
+		{"ambiguous dispatch", "pool", "pending", "malformed", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i := Intent{Kind: tc.kind, State: tc.state}
+			if tc.dispatch != "" {
+				i.Dispatch = encoded(poolDispatch{
+					API: tc.dispatch, ETag: `"1:0"`, Fingerprint: fingerprint,
+					Update: garmapi.PoolUpdate{Priority: ptr(uint64(7))},
+				})
+			}
+			if tc.dispatch == "malformed" {
+				i.Dispatch = json.RawMessage(`{"api":"legacy","api":"conditional-only/v1","update":{"priority":7},"etag":"1","fingerprint":"changed"}`)
+			}
+			if got := RequiresOriginalPoolSettingsReceipt(i); got != tc.want {
+				t.Fatalf("original receipt required = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestConditionalOnlyPoolSettingsRejectsWithoutWrite(t *testing.T) {
 	for _, mode := range []string{"enable", "disable", "tags", "empty", "organization", "enterprise", "wrong repository", "unreviewed repo", "unreviewed pool", "endpoint mismatch", "read only", "no client", "unsafe minimum", "unsupported endpoint", "reviewed tuple drift", "legacy receipt collision"} {
 		t.Run(mode, func(t *testing.T) {
@@ -215,8 +249,8 @@ func TestConditionalOnlyPoolSettingsHoldsAmbiguityAfterReopen(t *testing.T) {
 				}
 			}
 			intents, err := j.Pending(ctx)
-			if err != nil || len(intents) != 1 || intents[0].State != "unknown" || m.CanResolvePoolIntent(intents[0]) {
-				t.Fatalf("unresolved intent was not retained: %+v %v", intents, err)
+			if err != nil || len(intents) != 1 || intents[0].State != "unknown" || m.CanResolvePoolIntent(intents[0]) || !RequiresOriginalPoolSettingsReceipt(intents[0]) {
+				t.Fatalf("unresolved intent did not require an independent original receipt: %+v %v", intents, err)
 			}
 			if _, err := m.ResolvePool(ctx, requestID); !errors.Is(err, ErrRequestConflict) {
 				t.Fatalf("recovery allowed a second attempted send: %v", err)

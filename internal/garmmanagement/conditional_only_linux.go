@@ -14,6 +14,20 @@ import (
 // possibly-sent strict operation again. No route calls this qualification seam.
 const conditionalOnlyDispatch = "conditional-only/v1"
 
+// RequiresOriginalPoolSettingsReceipt identifies the strict conditional lane
+// from its committed dispatch. It reports a recovery requirement, never that
+// a write was sent, a receipt exists, or any action is permitted. A current
+// readback and the experimental PATCH-replay action do not satisfy it.
+func RequiresOriginalPoolSettingsReceipt(intent Intent) bool {
+	if intent.Kind != "pool" || (intent.State != "pending" && intent.State != "unknown") {
+		return false
+	}
+	var dispatch poolDispatch
+	return json.Unmarshal(intent.Dispatch, &dispatch) == nil &&
+		dispatch.API == conditionalOnlyDispatch && dispatch.ETag != "" && dispatch.Fingerprint != "" &&
+		bytes.Equal(intent.Dispatch, encoded(dispatch))
+}
+
 // updatePoolConditionalOnly is a private, standalone path for a future
 // independently qualified repository settings adapter. Counterpart API support,
 // writer exclusion and operational authority still require installed proof.

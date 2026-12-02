@@ -55,6 +55,8 @@ type GarmPending struct {
 	Kind                string    `json:"kind"`
 	Target              string    `json:"target"`
 	StartedAt           time.Time `json:"started_at"`
+	// OriginalReceiptRequired is a recovery diagnostic, never an action.
+	OriginalReceiptRequired bool `json:"original_receipt_required,omitempty"`
 }
 
 // pendingDisplayState copies only the two unresolved journal states. It is

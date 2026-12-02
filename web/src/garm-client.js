@@ -30,6 +30,12 @@ export function validateGarm(value) {
   }
   if(value.policy_cap_reconciler!==undefined)validatePolicyCapStatus(value.policy_cap_reconciler);
   if(value.managed_history_available!==undefined && typeof value.managed_history_available!=="boolean")throw new Error("The server returned unsupported managed writer history availability.");
+  if (value.pending?.original_receipt_required !== undefined &&
+      (value.pending.original_receipt_required !== true || value.pending.kind !== "pool" ||
+       value.write_blocked !== true || value.pending.resolution_available !== false ||
+       !["pending", "unknown"].includes(value.pending.state))) {
+    throw new Error("The server returned an unsupported Garm recovery requirement.");
+  }
   if(value.maximum_reduction_only!==undefined && (typeof value.maximum_reduction_only!=="boolean" || (value.maximum_reduction_only && (value.settings.repositories.length!==0 || value.pending?.resolution_available===true))))throw new Error("The server returned unsupported restricted Garm management mode.");
   if(value.discovery_only!==undefined && (typeof value.discovery_only!=="boolean" || (value.discovery_only && (value.writes_enabled || value.settings.writes_enabled || value.settings_available || value.settings.pools.length || value.settings.repositories.length))))throw new Error("The server returned unsupported discovery-only state.");
   if(value.pool_inventory!==undefined){
