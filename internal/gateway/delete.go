@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"strings"
 	"time"
 
@@ -14,11 +16,13 @@ import (
 type DeletionOutcome string
 
 const (
-	// DeletionReleased is retained for wire compatibility with historical clients.
-	// No current physical retirement path produces it.
+	// DeletionReleased confirms the one committed release of the exact retired
+	// allocation. Only the trusted retirement source produces it, and only
+	// after every evidence boundary for the original incarnation is met.
 	DeletionReleased DeletionOutcome = "released"
-	// DeletionAlreadyReleased is returned only for exact never-dispatched
-	// cancellation tombstones. It maps to provider-common NotFound.
+	// DeletionAlreadyReleased is returned only for an exact replay of an
+	// immutable tombstone: a committed release-once retirement or a
+	// never-dispatched cancellation. It maps to provider-common NotFound.
 	DeletionAlreadyReleased DeletionOutcome = "already_released"
 	// DeletionStillCharged is retained for historical wire compatibility.
 	// Blocked physical retirement returns ErrUnavailable without a receipt.
@@ -33,16 +37,16 @@ type DeletionReceipt struct {
 	ReleasedAt time.Time
 }
 
-// Delete recognizes exact never-dispatched cancellation and, when a trusted
-// retirement source is wired, routes physical retirement through it. The source
-// binds the original incarnation and feeds the durable release-once transaction,
-// which frees the shared slot only once every evidence boundary is met; until
-// then the allocation stays fully charged. Without a wired source, physical
-// retirement stays blocked: project-scoped absence reads do not establish job
-// completion, exclusive incarnation ownership, or a durable old-writer/post-delete
-// fence. No startup flag or provider request may turn an observation into
-// authority. Existing release tombstones are historical records, not safe
-// deletion proof.
+// Delete recognizes exact never-dispatched cancellation, answers an exact
+// replay of a committed release from its immutable tombstone, and, when a
+// trusted retirement source is wired, routes physical retirement through it.
+// The source binds the original incarnation and feeds the durable release-once
+// transaction, which frees the shared slot only once every evidence boundary
+// is met; until then the allocation stays fully charged. Without a wired
+// source, physical retirement stays blocked: project-scoped absence reads do
+// not establish job completion, exclusive incarnation ownership, or a durable
+// old-writer/post-delete fence. No startup flag or provider request may turn
+// an observation into authority.
 func (f *Facade) Delete(ctx context.Context, controller, pool, name string) (DeletionReceipt, error) {
 	if controller == "" || controller != f.controller || name == "" || strings.ContainsRune(name, 0) {
 		return DeletionReceipt{}, ErrPolicy
@@ -72,12 +76,29 @@ func (f *Facade) Delete(ctx context.Context, controller, pool, name string) (Del
 	if reservation.Request != req {
 		return DeletionReceipt{}, ErrUnavailable
 	}
+	// A committed release removed the linked inventory row, so its exact
+	// replay must be answered from the immutable tombstone before the linkage
+	// check below. The tombstone is a historical record of the one committed
+	// release, not absence proof for anything else.
+	if released, err := f.store.LookupRelease(ctx, req.Key); err == nil {
+		if released.Request == req {
+			return DeletionReceipt{Outcome: DeletionAlreadyReleased, Request: req, ReleasedAt: released.ReleasedAt}, nil
+		}
+		return DeletionReceipt{}, ErrUnavailable
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return DeletionReceipt{}, ErrUnavailable
+	}
 	linked := 0
 	for _, resource := range state.Inventory {
 		if resource.ReservationKey == req.Key {
-			if resource.ID != name || resource.Host != req.Host || resource.Pool != pool {
+			if resource.Host != req.Host || resource.Pool != pool {
 				return DeletionReceipt{}, ErrUnavailable
 			}
+			// The charged row may be keyed by the observed name or by the
+			// scoped original-incarnation identity a qualified reconciliation
+			// recorded. This pre-check only places the charge; the release-once
+			// transaction is the authoritative incarnation guard and refuses a
+			// row whose identity does not match the original subject.
 			linked++
 		}
 	}

@@ -110,3 +110,9 @@ assignment/backend-frontier requirements, and an authenticated project-observati
 API with explicit uncleared external gates. Its fixtures show why even matching
 empty lists can coexist with a late queued write or a permission-hidden target.
 It does not change the blocked retirement or charged-allocation behavior above.
+
+The [verified runner retirement](verified-runner-retirement.md) contract wires
+the trusted retirement source into the guarded provider: it specifies the
+authoritative source and ordering for each evidence boundary, holds every
+allocation fully charged while those boundaries are unproven, and lists the
+exact still-missing contracts.

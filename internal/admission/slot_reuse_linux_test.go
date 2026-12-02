@@ -1233,7 +1233,8 @@ func TestSlotReuseReconciliationConsumesOnlyPostBarrierListedIdentity(t *testing
 	if err := s.db.QueryRow("SELECT physical_scope,physical_pair,identity_epoch FROM inventory WHERE reservation_key=?", second.Key).Scan(&scope, &pair, &epoch); err != nil {
 		t.Fatal(err)
 	}
-	if !bindingFingerprint(scope) || epoch != fence.Epoch || pair != evidenceInstanceUUID+"/"+evidenceGeneration {
+	wantPair := row.listed.Subject.UUID + "/" + row.listed.Subject.Generation
+	if !bindingFingerprint(scope) || epoch != fence.Epoch || pair != wantPair {
 		t.Fatalf("lost pinned list identity: scope valid=%v pair=%s epoch=%d", bindingFingerprint(scope), pair, epoch)
 	}
 }

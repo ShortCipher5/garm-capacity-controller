@@ -65,6 +65,9 @@ type FakeIncus struct {
 	mu               sync.Mutex
 	configs          map[string]map[string]string
 	createdAt        map[string]string
+	operations       map[string]string
+	identities       map[string][2]string
+	identitySeq      int
 	usage            map[string]fakeGuestUsage
 	hostResources    fakeHostResources
 	guestVisible     bool
@@ -105,7 +108,7 @@ func (f *FakeIncus) SetHostResources(cpuTotal, memoryBytes int64, disks [][2]int
 // an already-constructed verified client (project "runners").
 func NewFakeIncus(t testing.TB, serverName string) *FakeIncus {
 	t.Helper()
-	fake := &FakeIncus{configs: map[string]map[string]string{}, createdAt: map[string]string{}, usage: map[string]fakeGuestUsage{}, guestVisible: true}
+	fake := &FakeIncus{configs: map[string]map[string]string{}, createdAt: map[string]string{}, operations: map[string]string{}, identities: map[string][2]string{}, usage: map[string]fakeGuestUsage{}, guestVisible: true}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -202,10 +205,15 @@ func (f *FakeIncus) guestRow(name string) (map[string]any, bool) {
 	if !ok || !f.guestVisible {
 		return nil, false
 	}
-	expanded := map[string]any{"volatile.uuid": fakeInstanceUUID, "volatile.uuid.generation": fakeGeneration}
-	if f.incarnationDrift {
-		expanded["volatile.uuid.generation"] = "33333333-3333-4333-8333-333333333333"
+	identity := f.identities[name]
+	uuid, generation := identity[0], identity[1]
+	if uuid == "" {
+		uuid, generation = fakeInstanceUUID, fakeGeneration
 	}
+	if f.incarnationDrift {
+		generation = "33333333-3333-4333-8333-333333333333"
+	}
+	expanded := map[string]any{"volatile.uuid": uuid, "volatile.uuid.generation": generation}
 	for k, v := range config {
 		expanded[k] = v
 	}
@@ -234,8 +242,24 @@ func (f *FakeIncus) serve(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.configs[body.Name] = body.Config
 		f.createdAt[body.Name] = time.Now().UTC().Format(time.RFC3339Nano)
+		// Each instance gets its own immutable incarnation identity, like a real
+		// daemon; the first keeps the historical fixture identity.
+		f.identitySeq++
+		uuid, generation := fakeInstanceUUID, fakeGeneration
+		if f.identitySeq > 1 {
+			uuid = fmt.Sprintf("11111111-1111-4111-8111-%012d", f.identitySeq)
+			generation = fmt.Sprintf("22222222-2222-4222-8222-%012d", f.identitySeq)
+		}
+		f.identities[body.Name] = [2]string{uuid, generation}
+		// Each create gets its own operation identity, like a real daemon; the
+		// first keeps the historical fixture ID.
+		operation := FakeIncusCreateOperation
+		if n := len(f.operations) + 1; n > 1 {
+			operation = fmt.Sprintf("12345678-1234-1234-1234-%012d", n)
+		}
+		f.operations[operation] = body.Name
 		f.mu.Unlock()
-		_ = json.NewEncoder(w).Encode(map[string]any{"type": "async", "status_code": 100, "operation": "/1.0/operations/" + FakeIncusCreateOperation + "?project=runners", "metadata": map[string]any{"id": FakeIncusCreateOperation}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"type": "async", "status_code": 100, "operation": "/1.0/operations/" + operation + "?project=runners", "metadata": map[string]any{"id": operation}})
 		return
 	}
 	if r.Method == http.MethodDelete && len(r.URL.Path) > len("/1.0/instances/") {
@@ -301,10 +325,6 @@ func (f *FakeIncus) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		f.AbsenceReads.Add(1)
 		f.writeSync(w, map[string]any{})
-	case "/1.0/operations/" + FakeIncusCreateOperation + "/wait":
-		f.writeSync(w, map[string]any{"id": FakeIncusCreateOperation, "status_code": 200, "resources": map[string][]string{"instances": {"/1.0/instances/runner-1?project=runners"}}})
-	case "/1.0/operations/" + FakeIncusCreateOperation:
-		f.writeSync(w, map[string]any{"id": FakeIncusCreateOperation, "class": "task", "description": "Creating instance", "status_code": 200, "status": "Success", "err": "", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z", "resources": map[string][]string{"instances": {"/1.0/instances/runner-1?project=runners"}}, "metadata": map[string]any{"private": "private-operation-metadata"}})
 	case "/1.0/operations/" + FakeIncusDeleteOperation:
 		f.DeletePolls.Add(1)
 		f.mu.Lock()
@@ -323,6 +343,22 @@ func (f *FakeIncus) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		f.writeSync(w, map[string]any{"id": FakeIncusDeleteOperation, "class": "task", "description": "Deleting instance", "status_code": status, "status": "Success", "err": "", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:01Z", "resources": map[string][]string{"instances": {"/1.0/instances/runner-1?project=runners"}}})
 	default:
+		if strings.HasPrefix(r.URL.Path, "/1.0/operations/") {
+			id := strings.TrimPrefix(r.URL.Path, "/1.0/operations/")
+			wait := strings.HasSuffix(id, "/wait")
+			id = strings.TrimSuffix(id, "/wait")
+			f.mu.Lock()
+			name, ok := f.operations[id]
+			f.mu.Unlock()
+			if ok {
+				if wait {
+					f.writeSync(w, map[string]any{"id": id, "status_code": 200, "resources": map[string][]string{"instances": {"/1.0/instances/" + name + "?project=runners"}}})
+					return
+				}
+				f.writeSync(w, map[string]any{"id": id, "class": "task", "description": "Creating instance", "status_code": 200, "status": "Success", "err": "", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z", "resources": map[string][]string{"instances": {"/1.0/instances/" + name + "?project=runners"}}, "metadata": map[string]any{"private": "private-operation-metadata"}})
+				return
+			}
+		}
 		if len(r.URL.Path) > len("/1.0/instances/") && strings.HasSuffix(r.URL.Path, "/state") {
 			name := r.URL.Path[len("/1.0/instances/") : len(r.URL.Path)-len("/state")]
 			if _, ok := f.guestRow(name); ok {
