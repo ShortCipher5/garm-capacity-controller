@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, journal nativeidentity.ProtectedJournalObservation, policy nativeapi.Policy) {
+func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, journal nativeidentity.ProtectedJournalObservation, policy nativeapi.Policy, terminalOutcome string) {
 	t.Helper()
 	ctx := context.Background()
 	s := f.store
@@ -172,47 +172,51 @@ func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, jour
 	if e = record(deleted, "accepted", deleteID); e != nil {
 		t.Fatal(e)
 	}
-	if e = record(deleted, "unknown", deleteID); e != nil {
+	if e = record(deleted, terminalOutcome, deleteID); e != nil {
 		t.Fatal(e)
 	}
-	if e = record(deleted, "succeeded", deleteID); e == nil {
-		t.Fatal("unknown upgraded")
+	if terminalOutcome != "succeeded" {
+		if e = record(deleted, "succeeded", deleteID); e == nil {
+			t.Fatal("ambiguous or failed DELETE upgraded")
+		}
 	}
 	if _, e = s.ClaimNativeRetirement(ctx, f.owner, permit, digest, NativeRetireDelete); !errors.Is(e, ErrNativeOperationClaimed) {
-		t.Fatal("unknown replayed", e)
+		t.Fatal("terminal DELETE replayed as a fresh claim", e)
 	}
 	if e = s.checkNativeRetirements(ctx); e != nil {
 		t.Fatal(e)
 	}
-	rollback := errors.New("rollback tamper fixture")
-	if e := s.transaction(ctx, func(tx *sql.Tx) error {
-		old, e := nativeRetirementReceipt(tx, deleted.ID, "unknown")
-		if e != nil {
-			return e
+	if terminalOutcome == "unknown" {
+		rollback := errors.New("rollback tamper fixture")
+		if e := s.transaction(ctx, func(tx *sql.Tx) error {
+			old, e := nativeRetirementReceipt(tx, deleted.ID, "unknown")
+			if e != nil {
+				return e
+			}
+			old.Record.OperationID = "66666666-6666-4666-8666-666666666666"
+			raw, hash, e := nativeJSON(old)
+			if e != nil {
+				return e
+			}
+			if _, e = tx.Exec("DROP TRIGGER native_retirement_receipt_immutable"); e != nil {
+				return e
+			}
+			if _, e = tx.Exec("UPDATE native_retirement_receipts SET operation_id=?,payload=?,payload_hash=? WHERE claim_id=? AND kind='unknown'", old.Record.OperationID, raw, hash, deleted.ID); e != nil {
+				return e
+			}
+			if _, e = nativeRetirementReceipt(tx, deleted.ID, "unknown"); e == nil {
+				return errors.New("mismatched stored unknown accepted")
+			}
+			return rollback
+		}); !errors.Is(e, rollback) {
+			t.Fatal("stored unknown validation", e)
 		}
-		old.Record.OperationID = "66666666-6666-4666-8666-666666666666"
-		raw, hash, e := nativeJSON(old)
-		if e != nil {
-			return e
-		}
-		if _, e = tx.Exec("DROP TRIGGER native_retirement_receipt_immutable"); e != nil {
-			return e
-		}
-		if _, e = tx.Exec("UPDATE native_retirement_receipts SET operation_id=?,payload=?,payload_hash=? WHERE claim_id=? AND kind='unknown'", old.Record.OperationID, raw, hash, deleted.ID); e != nil {
-			return e
-		}
-		if _, e = nativeRetirementReceipt(tx, deleted.ID, "unknown"); e == nil {
-			return errors.New("mismatched stored unknown accepted")
-		}
-		return rollback
-	}); !errors.Is(e, rollback) {
-		t.Fatal("stored unknown validation", e)
 	}
 	if got, e := s.LookupNativeRetirementClaim(ctx, permit, NativeRetireDelete); e != nil || got != deleted {
 		t.Fatal("historical claim lookup", e)
 	}
-	if got, e := s.LookupNativeRetirementReceipt(ctx, deleted.ID, "unknown"); e != nil || got.Record.OperationID != deleteID {
-		t.Fatal("historical unknown lookup", e)
+	if got, e := s.LookupNativeRetirementReceipt(ctx, deleted.ID, terminalOutcome); e != nil || got.Record.OperationID != deleteID {
+		t.Fatal("historical terminal lookup", e)
 	}
 	if got, e := s.LookupNativeRetirementClaim(ctx, permit, "create"); e == nil || got != (NativeRetirementClaim{}) {
 		t.Fatal("invalid lookup returned claim")
