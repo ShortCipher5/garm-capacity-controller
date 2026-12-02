@@ -140,6 +140,10 @@ func (m *ManagementClient) Close() { m.client.Close() }
 // exchange never redirects, uses ambient proxies, retries writes or returns raw
 // server/network error details. Even a non-200 write may follow a partial commit.
 func (m *ManagementClient) exchange(ctx context.Context, method, path string, value any) (map[string]json.RawMessage, error) {
+	return m.exchangeBeforeSource(ctx, method, path, value, nil)
+}
+
+func (m *ManagementClient) exchangeBeforeSource(ctx context.Context, method, path string, value any, beforeSource func() bool) (map[string]json.RawMessage, error) {
 	var body io.Reader
 	if value != nil {
 		encoded, err := json.Marshal(value)
@@ -156,6 +160,9 @@ func (m *ManagementClient) exchange(ctx context.Context, method, path string, va
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if beforeSource != nil && (method != http.MethodGet || !beforeSource()) {
+		return nil, ErrManagementUnsafe
 	}
 	res, err := m.client.http.Do(req)
 	failure := ErrManagement

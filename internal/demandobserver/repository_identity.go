@@ -47,6 +47,12 @@ func NewRepositoryIdentityReader(c Config, pin RepositoryIdentityPin) (*Reposito
 }
 
 func (r *RepositoryIdentityReader) Review(caller context.Context) (demandrepair.RepositoryIdentity, error) {
+	return r.ReviewBeforeSource(caller, nil)
+}
+
+// ReviewBeforeSource only narrows the fixed configured GET with a trusted
+// local predicate. No caller-controlled route or credential is accepted.
+func (r *RepositoryIdentityReader) ReviewBeforeSource(caller context.Context, beforeSource func() bool) (demandrepair.RepositoryIdentity, error) {
 	if r == nil || r.source == nil {
 		return demandrepair.RepositoryIdentity{}, ErrObserver
 	}
@@ -55,7 +61,7 @@ func (r *RepositoryIdentityReader) Review(caller context.Context) (demandrepair.
 		return demandrepair.RepositoryIdentity{}, ErrObserver
 	}
 	defer release()
-	v, err := r.source.source.ObserveRepositoryIdentity(ctx, r.locator)
+	v, err := r.source.source.ObserveRepositoryIdentityBeforeSource(ctx, r.locator, beforeSource)
 	if err != nil || ctx.Err() != nil || caller.Err() != nil || !r.source.LifetimeActive() {
 		return demandrepair.RepositoryIdentity{}, ErrObserver
 	}
@@ -66,4 +72,16 @@ func (r *RepositoryIdentityReader) Close() {
 	if r != nil && r.source != nil {
 		r.source.Close()
 	}
+}
+
+// MatchesSourcePin checks only the frozen reader configuration. It requires
+// no network request and does not prove repository ownership in GARM.
+func (r *RepositoryIdentityReader) MatchesSourcePin(source, host, owner, name string, githubID int64) bool {
+	if r == nil || r.source == nil || !r.source.LifetimeActive() || source == "" || r.source.SourceID() != source {
+		return false
+	}
+	repos := r.source.Repositories()
+	return len(repos) == 1 && repos[0].GarmID == r.locator &&
+		repos[0].GitHubID == githubID && repos[0].Host == host &&
+		repos[0].Owner == owner && repos[0].Name == name
 }
