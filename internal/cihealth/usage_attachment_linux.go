@@ -601,7 +601,8 @@ func (s *UsageAttachmentStore) attachLocked(ctx context.Context, claim JobAttrib
 			_, fresh := usageObservationTime(claim, set, at)
 			// Locks pin enrollment and the timing cursor through rename. Also
 			// recheck the timing file's custody after the stage has synced.
-			return fresh && !at.Before(window.issued) && s.history.available(ctx) && receiptsCurrent()
+			return fresh && !at.Before(window.issued) && completedUsageActive(ctx) &&
+				s.history.available(ctx) && receiptsCurrent() && completedUsageActive(ctx)
 		}
 		if !window.currentLocked() || !current() {
 			return ErrUsageAttachment
@@ -635,6 +636,9 @@ func (s *UsageAttachmentStore) attachLocked(ctx context.Context, claim JobAttrib
 			return ErrUsageAttachment
 		}
 		if old.InputDigest == inputDigest {
+			if current != nil && !current() {
+				return ErrUsageAttachment
+			}
 			return nil
 		}
 	}
