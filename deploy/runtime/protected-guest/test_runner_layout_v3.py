@@ -222,3 +222,34 @@ class RunnerLayoutV3Test(unittest.TestCase):
         for path in refused:
             with self.subTest(path=path), self.assertRaises(ValueError):
                 body(path)
+
+    def test_rejects_zero_content_pin_everywhere(self):
+        rows = {"bin/Runner.Listener": "1" * 64, "bin/Runner.Listener.dll": "2" * 64}
+        link = "externals/node20/bin/npm"
+        target = "externals/node20/lib/node_modules/npm/bin/npm-cli.js"
+        cases = [
+            ({**rows, "bin/Runner.Listener": "0" * 64}, {}),
+            ({**rows, "bin/Runner.Listener.dll": "0" * 64}, {}),
+            ({**rows, "bin/additional": "0" * 64}, {}),
+            ({**rows, target: "0" * 64}, {link: "../lib/node_modules/npm/bin/npm-cli.js"}),
+        ]
+        for files, links in cases:
+            with self.subTest(files=files), self.assertRaisesRegex(ValueError, "invalid layout file hash"):
+                canonical_runner_layout_v3({"files": files, "links": links})
+
+    def test_exact_wire_byte_ceiling_without_exhausting_leaf_limit(self):
+        rows = {"bin/Runner.Listener": "1" * 64, "bin/Runner.Listener.dll": "2" * 64}
+        wire_limit = 1 << 20
+        count = 4000
+        base = b'{"files":{"bin/Runner.Listener":"' + b"1" * 64
+        base += b'","bin/Runner.Listener.dll":"' + b"2" * 64 + b'"},"links":{}}'
+        # Each additional row adds its name, 64 hash bytes and 6 punctuation bytes.
+        name_len, extra = divmod(wire_limit - len(base) - count * 70, count)
+        for i in range(count):
+            name = f"bin/f{i:04d}".ljust(name_len + (i < extra), "x")
+            rows[name] = "3" * 64
+        layout = {"files": rows, "links": {}}
+        self.assertEqual(len(canonical_runner_layout_v3(layout)), wire_limit)
+        rows[name + "x"] = rows.pop(name)
+        with self.assertRaisesRegex(ValueError, "oversized canonical v3 layout"):
+            runner_layout_digest_v3(layout)

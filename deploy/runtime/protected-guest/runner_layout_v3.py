@@ -14,6 +14,8 @@ from stage_runner import PIN, REQUIRED, SCOPE_INDEX, VENDOR_LINKS, need, path_pa
 LAYOUT_VERSION = "protected-runner-layout/v3"
 DOMAIN = b"garm-protected-runner-layout/v3\x00"
 MAX_LEAVES = 12000
+MAX_WIRE_BYTES = 1 << 20
+ZERO_PIN = "0" * 64
 
 
 def canonical_runner_layout_v3(layout):
@@ -36,7 +38,8 @@ def canonical_runner_layout_v3(layout):
         parts = path_parts(name, scoped=True)
         need(len(parts) > 1 and parts[0] in ("bin", "externals")
              and ("@" not in name or len(parts) > SCOPE_INDEX + 1), "invalid regular layout leaf")
-        need(type(digest) is str and PIN.fullmatch(digest), "invalid layout file hash")
+        need(type(digest) is str and PIN.fullmatch(digest) and digest != ZERO_PIN,
+             "invalid layout file hash")
         record_ancestors(parts)
 
     for name, literal in links.items():
@@ -49,7 +52,9 @@ def canonical_runner_layout_v3(layout):
 
     leaves = files.keys() | links.keys()
     need(not (files.keys() & links.keys()) and not (dirs & leaves), "overlapping runner layout leaves")
-    return json.dumps(layout, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    wire = json.dumps(layout, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    need(len(wire) <= MAX_WIRE_BYTES, "oversized canonical v3 layout")
+    return wire
 
 
 def runner_layout_digest_v3(layout):
