@@ -1,10 +1,11 @@
-"""Stage only the pinned regular protected runner inventory; never run it."""
+"""Stage only the pinned protected runner inventory; never run it."""
 import argparse
 import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import stat
 import tarfile
@@ -15,6 +16,15 @@ MAX_ARCHIVE = 512 << 20
 MAX_EXPANDED = 1536 << 20
 PIN = re.compile(r"[0-9a-f]{64}")
 COMPONENT = re.compile(r"[A-Za-z0-9_.+-]+")
+VENDOR_LINKS = {
+    f"externals/{node}/bin/{name}": target
+    for node in ("node20", "node24")
+    for name, target in (
+        ("corepack", "../lib/node_modules/corepack/dist/corepack.js"),
+        ("npm", "../lib/node_modules/npm/bin/npm-cli.js"),
+        ("npx", "../lib/node_modules/npm/bin/npx-cli.js"),
+    )
+}
 
 
 def need(ok, message):
@@ -64,11 +74,19 @@ def parse_lock(raw, expected):
     need(type(expected) is str and PIN.fullmatch(expected) and hashlib.sha256(raw).hexdigest() == expected,
          "unapproved runner staging lock")
     lock = strict_json(raw)
-    need(type(lock) is dict and set(lock) == {"schema", "archive_sha256", "files"}
-         and lock["schema"] == "protected-runner-stage-v1", "invalid staging lock")
+    need(type(lock) is dict, "invalid staging lock")
+    schema = lock.get("schema")
+    fields = {"schema", "archive_sha256", "files"}
+    if schema == "protected-runner-stage-v2":
+        need(set(lock) == fields | {"links"} and type(lock["links"]) is dict
+             and 0 < len(lock["links"]) <= len(VENDOR_LINKS), "invalid staging link inventory")
+    else:
+        need(schema == "protected-runner-stage-v1" and set(lock) == fields, "invalid staging lock")
     need(type(lock["archive_sha256"]) is str and PIN.fullmatch(lock["archive_sha256"]), "invalid archive pin")
     files = lock["files"]
-    need(type(files) is dict and REQUIRED <= files.keys() and len(files) <= 12000, "missing listener or oversized inventory")
+    links = lock.get("links", {})
+    need(type(files) is dict and REQUIRED <= files.keys() and len(files) + len(links) <= 12000,
+         "missing listener or oversized inventory")
     dirs = set()
     for name, facts in files.items():
         parts = path_parts(name)
@@ -78,7 +96,19 @@ def parse_lock(raw, expected):
              type(facts["size"]) is int and 0 <= facts["size"] <= MAX_EXPANDED and
              facts["mode"] in ("0444", "0555"), "invalid file pin")
         dirs.update("/".join(parts[:i]) for i in range(1, len(parts)))
-    need(not (dirs & files.keys()) and sum(f["size"] for f in files.values()) <= MAX_EXPANDED,
+    # A reviewed v2 lock may select a subset of the six known vendor leaves;
+    # the archive still refuses every selected link absent from that lock.
+    for name, literal in links.items():
+        need(name in VENDOR_LINKS and type(literal) is str and literal == VENDOR_LINKS[name],
+             "unapproved vendor link")
+        parts = path_parts(name)
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(name), literal))
+        need(target in files and files[target]["mode"] == "0555" and files[target]["size"] > 0,
+             "vendor link target lacks a regular executable pin")
+        dirs.update("/".join(parts[:i]) for i in range(1, len(parts)))
+    leaves = files.keys() | links.keys()
+    need(not (files.keys() & links.keys()) and not (dirs & leaves)
+         and sum(f["size"] for f in files.values()) <= MAX_EXPANDED,
          "overlapping or oversized runner inventory")
     need(files["bin/Runner.Listener"]["mode"] == "0555" and all(files[p]["size"] for p in REQUIRED),
          "invalid listener pins")
@@ -87,7 +117,7 @@ def parse_lock(raw, expected):
 
 def stage(archive_path, destination, lock_bytes, expected_lock):
     lock, dirs = parse_lock(lock_bytes, expected_lock)
-    files = lock["files"]
+    files, links = lock["files"], lock.get("links", {})
     need(not os.path.lexists(destination), "destination already exists")
     fd = os.open(archive_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as archive, tempfile.TemporaryDirectory(dir=destination.parent) as temp:
@@ -121,11 +151,20 @@ def stage(archive_path, destination, lock_bytes, expected_lock):
                     if parts[0] not in ("bin", "externals"):
                         # Normal upstream root scripts are deliberately ignored,
                         # not copied or executed; names and counts remain bounded.
+                        if links:
+                            need(entry.type in (tarfile.REGTYPE, tarfile.AREGTYPE) or
+                                 (entry.isdir() and entry.size == 0), "unexpected nonregular archive member")
                         continue
                     if entry.isdir():
                         need(name in dirs and entry.size == 0, "unexpected selected directory")
                         continue
-                    need(entry.isreg() and name in files, "unexpected or nonregular selected member")
+                    if name in links:
+                        need(entry.issym() and entry.size == 0 and entry.linkname == links[name],
+                             "archive vendor link does not match its pin")
+                        found.add(name)
+                        continue
+                    need(entry.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and name in files,
+                         "unexpected or nonregular selected member")
                     facts = files[name]
                     need(entry.size == facts["size"] and not entry.mode & 0o7022
                          and bool(entry.mode & 0o100) == (facts["mode"] == "0555"), "archive member size/mode mismatch")
@@ -151,9 +190,15 @@ def stage(archive_path, destination, lock_bytes, expected_lock):
                     need(bound.remaining > 0, "archive exceeds expanded bound")
                     break
                 need(not any(trailing), "unexpected data after tar terminator")
-        need(found == files.keys(), "missing selected package files")
+        need(found == (files.keys() | links.keys()), "missing selected package members")
         archive.seek(0)
         need(digest_stream(archive, MAX_ARCHIVE) == lock["archive_sha256"], "archive changed while staging")
+        # Regular-file writes and verification are complete.
+        # Never follow or extract links; publish the reviewed literals unchanged.
+        for name, literal in sorted(links.items()):
+            output = Path(temp) / name
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.symlink_to(literal)
         destination.mkdir(mode=0o700)
         # Names come from a reviewed manifest and destination is exclusive.
         for name in ("bin", "externals"):
