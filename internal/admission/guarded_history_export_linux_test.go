@@ -25,6 +25,17 @@ const guardedHistoryMaxRows = 250000
 // disposable ledger. It is compiled only into tests. It never opens a ledger
 // writer or consults a caller-supplied history head.
 func ExportGuardedControllerFixtureHistoryForTest(ctx context.Context, path, identityPath, domainID string, pins historyattestation.Pins, key ed25519.PrivateKey) (historyattestation.Signed, error) {
+	return exportGuardedFixtureHistory(ctx, path, identityPath, domainID, "active", pins, key)
+}
+
+// ExportGuardedOfflineGrantHistoryForTest measures the exact backing used by
+// the test-only stock-grant fixture. It cannot authenticate an active runtime,
+// archive, or restored artifact with the offline fixture pin.
+func ExportGuardedOfflineGrantHistoryForTest(ctx context.Context, path, identityPath, domainID string, pins historyattestation.Pins, key ed25519.PrivateKey) (historyattestation.Signed, error) {
+	return exportGuardedFixtureHistory(ctx, path, identityPath, domainID, "offline", pins, key)
+}
+
+func exportGuardedFixtureHistory(ctx context.Context, path, identityPath, domainID, expectedKind string, pins historyattestation.Pins, key ed25519.PrivateKey) (historyattestation.Signed, error) {
 	if ctx == nil || ctx.Err() != nil || !bindingFingerprint(domainID) ||
 		pins.Challenge == ([32]byte{}) || pins.Scope == ([32]byte{}) || len(key) != ed25519.PrivateKeySize {
 		return historyattestation.Signed{}, historyattestation.ErrAttestation
@@ -45,9 +56,11 @@ func ExportGuardedControllerFixtureHistoryForTest(ctx context.Context, path, ide
 	var head historyattestation.Head
 	err = custodywitness.ReadClosedFixture(ctx, path, func(tx *sql.Tx) error {
 		var app, version int
+		var measuredLineage, measuredKind string
 		if tx.QueryRowContext(ctx, "PRAGMA application_id").Scan(&app) != nil || app != 0x47434331 ||
 			tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version) != nil || version != sqliteCurrentVersion ||
-			sqliteRuntimeIdentity(tx.QueryRow, lineage) != nil {
+			tx.QueryRowContext(ctx, "SELECT lineage_id,runtime_kind FROM ledger_lineage WHERE id=1").Scan(&measuredLineage, &measuredKind) != nil ||
+			measuredLineage != lineage || measuredKind != expectedKind {
 			return historyattestation.ErrAttestation
 		}
 		var seq int64
