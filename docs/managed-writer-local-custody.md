@@ -22,8 +22,12 @@ this option omitted.
    lock. Do not run a legacy/nonparticipating settings writer concurrently.
 3. While all local mutation sources are fenced offline, use the existing archive
    binary's inspection command against the reviewed current source. It reads
-   the committed SQLite view, including WAL, and streams only a bounded versioned
-   digest and the unresolved count. It refuses an unbound, historical archive,
+   the committed SQLite view, including WAL, and emits only a bounded versioned
+   digest, local file identities and the unresolved count. The v2 checkpoint
+   binds the complete SQLite schema catalog and validates the exact sequence
+   namespace as well as the journal records. A v1 digest cannot authorize even
+   read-only startup with this format. Independently review the original source
+   before capturing its v2 checkpoint; do not repin to bypass a mismatch. It refuses an unbound, historical archive,
    unsupported schema, missing file, or occupied custody lock. It does not
    provision a journal or make a checkpoint current merely by reading it.
 

@@ -24,10 +24,11 @@ var (
 )
 
 const (
-	writerCheckpointFormat   = "garm-management-writer-checkpoint-v1"
-	writerCheckpointBudget   = 5 * time.Second
-	writerCheckpointMaxRows  = 100000
-	writerCheckpointMaxBytes = 64 << 20
+	writerCheckpointFormat           = "garm-management-writer-checkpoint-v2"
+	writerCheckpointBudget           = 5 * time.Second
+	writerCheckpointMaxRows          = 100000
+	writerCheckpointMaxBytes         = 64 << 20
+	writerCheckpointMaxSchemaRecords = 128
 )
 
 // WriterCustodyPin is independently retained root configuration, not saved in
@@ -306,6 +307,9 @@ func inspectWriterCheckpoint(ctx context.Context, path, lineage string, lock *wr
 			return WriterCheckpoint{}, ErrWriterCustodyUnavailable
 		}
 	}
+	if !hashWriterSchema(ctx, tx, h, &budgetBytes) || !hashWriterSequences(ctx, tx, h, &budgetBytes) {
+		return WriterCheckpoint{}, ErrWriterCheckpointMismatch
+	}
 	// Bound returned field sizes before scanning. NULL is distinct from an
 	// empty blob. Oversized rows are counted separately and always refused.
 	const intentFields = `sequence,request_id,request_hash,kind,target,expected,reason,role,
@@ -321,9 +325,8 @@ CASE WHEN length(result_json)<=2097152 THEN result_json END,state,created_at,upd
 		id, sql string
 		fields  int
 	}{
-		{"intents", `SELECT ` + intentFields + ` FROM intents ORDER BY sequence LIMIT 100001`, 15},
-		{"audit", `SELECT sequence,request_id,kind,recorded_at,CASE WHEN length(observation_json)<=2097152 THEN observation_json END FROM audit ORDER BY sequence LIMIT 100001`, 5},
-		{"sequences", `SELECT name,seq FROM sqlite_sequence ORDER BY name LIMIT 3`, 2},
+		{"intents", `SELECT ` + intentFields + ` FROM main.intents ORDER BY sequence LIMIT 100001`, 15},
+		{"audit", `SELECT sequence,request_id,kind,recorded_at,CASE WHEN length(observation_json)<=2097152 THEN observation_json END FROM main.audit ORDER BY sequence LIMIT 100001`, 5},
 	} {
 		if !hashWriterField(h, q.id, &budgetBytes) || !hashWriterRows(ctx, tx, h, q.sql, q.fields, &budgetBytes) {
 			return WriterCheckpoint{}, ErrWriterCustodyUnavailable
@@ -362,6 +365,73 @@ func writerCheckpointSidecars(path string) bool {
 		}
 	}
 	return true
+}
+
+// The reviewed pin includes the complete main SQLite catalog (including NULL
+// SQL of implicit indexes), not merely user_version and the ordinary query
+// projection. This preserves either genuine v3 CREATE spelling (fresh and
+// v2 ALTER) without letting a changed definition match a retained pin.
+func hashWriterSchema(ctx context.Context, tx *sql.Tx, h hash.Hash, budget *int) bool {
+	var total, requiredTables int
+	var oversized bool
+	if tx.QueryRowContext(ctx, `SELECT count(*),
+coalesce(sum(type='table' AND name=tbl_name AND name IN ('journal_identity','binding','intents','audit','sqlite_sequence')),0),
+coalesce(max(length(type)>64 OR length(name)>256 OR length(tbl_name)>256 OR coalesce(length(sql)>16384,0)),0)
+FROM main.sqlite_schema`).Scan(&total, &requiredTables, &oversized) != nil ||
+		total < 5 || total > writerCheckpointMaxSchemaRecords || requiredTables != 5 || oversized {
+		return false
+	}
+	return hashWriterField(h, "sqlite_schema", budget) && hashWriterRows(ctx, tx, h,
+		`SELECT type,name,tbl_name,rootpage,sql FROM main.sqlite_schema ORDER BY type,name,tbl_name,rootpage,sql`, 5, budget)
+}
+
+func hashWriterSequences(ctx context.Context, tx *sql.Tx, h hash.Hash, budget *int) bool {
+	var maxIntent, maxAudit int64
+	if tx.QueryRowContext(ctx, `SELECT coalesce((SELECT max(sequence) FROM main.intents),0),coalesce((SELECT max(sequence) FROM main.audit),0)`).Scan(&maxIntent, &maxAudit) != nil || maxIntent < 0 || maxAudit < 0 || !hashWriterField(h, "sqlite_sequence", budget) {
+		return false
+	}
+	// Two tables are the entire supported sequence namespace. A third row
+	// is probed to reject overflow, not silently ignored. SQLite itself does
+	// not protect this internal table against owner-inserted duplicates.
+	rows, err := tx.QueryContext(ctx, `SELECT name,seq FROM main.sqlite_sequence ORDER BY name LIMIT 3`)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	seenIntent, seenAudit := false, false
+	var count int64
+	for rows.Next() {
+		var rawName, rawSequence any
+		if rows.Scan(&rawName, &rawSequence) != nil {
+			return false
+		}
+		name, nameOK := rawName.(string)
+		seq, seqOK := rawSequence.(int64)
+		if !nameOK || !seqOK || seq <= 0 {
+			return false
+		}
+		switch name {
+		case "intents":
+			if seenIntent || seq < maxIntent {
+				return false
+			}
+			seenIntent = true
+		case "audit":
+			if seenAudit || seq < maxAudit {
+				return false
+			}
+			seenAudit = true
+		default:
+			return false
+		}
+		count++
+		h.Write([]byte{4})
+		if !hashWriterField(h, name, budget) || !hashWriterField(h, seq, budget) {
+			return false
+		}
+	}
+	h.Write([]byte{5})
+	return rows.Err() == nil && (maxIntent == 0 || seenIntent) && (maxAudit == 0 || seenAudit) && hashWriterField(h, count, budget)
 }
 
 func hashWriterRows(ctx context.Context, tx *sql.Tx, h hash.Hash, query string, fields int, budget *int) bool {
