@@ -313,3 +313,48 @@ func TestHTTPReaderRequiresExactClientRoleBeforeSendingChallenge(t *testing.T) {
 		t.Fatalf("pinned server-auth-only peer received HTTP request or issued reading: %+v %v hits=%d", got, err, hits.Load())
 	}
 }
+
+func TestHTTPReaderCertificateCutoffs(t *testing.T) {
+	start := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	makeCert := func(mark byte, seconds int) *x509.Certificate {
+		return &x509.Certificate{Raw: []byte{mark}, NotBefore: start.Add(-time.Minute),
+			NotAfter: start.Add(time.Duration(seconds) * time.Second)}
+	}
+	leaf := makeCert(1, 20)
+	short := makeCert(2, 4)
+	long := makeCert(3, 9)
+	foreign := makeCert(4, 60)
+	client := makeCert(5, 5)
+	peer := tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf, foreign},
+		VerifiedChains: [][]*x509.Certificate{{leaf, short}, {foreign}, {leaf, long}}}
+	result := DisplayReading{ObservedAt: start, ExpiresAt: start.Add(time.Minute),
+		TotalBytes: 7, AvailableBytes: 0, TotalInodes: 2, AvailableInodes: 1}
+
+	if got, ok := httpReaderClientDeadline(client, start, start.Add(maxAttempt), start.Add(time.Minute)); !ok || !got.Equal(client.NotAfter) {
+		t.Fatalf("request was not clamped to client expiry: %v %v", got, ok)
+	}
+	if _, ok := httpReaderClientDeadline(client, client.NotAfter, start.Add(maxAttempt), start.Add(time.Minute)); ok {
+		t.Fatal("request allowed at client expiry")
+	}
+	if got, ok := httpVerifiedPeerUntil(&peer, start); !ok || !got.Equal(long.NotAfter) {
+		t.Fatalf("matched chain cutoff: %v %v", got, ok)
+	}
+	a, ok := boundHTTPReading(result, client, &peer, start)
+	if !ok || !a.ExpiresAt.Equal(client.NotAfter) || a.TotalBytes != 7 || a.AvailableBytes != 0 {
+		t.Fatalf("client cutoff lost measured values or was ignored: %+v %v", a, ok)
+	}
+	if got, ok := boundHTTPReading(result, client, &peer, client.NotAfter); ok || got != (DisplayReading{}) {
+		t.Fatal("client expiry remained current")
+	}
+	b, ok := boundHTTPReading(result, foreign, &peer, start)
+	if !ok || !b.ExpiresAt.Equal(long.NotAfter) {
+		t.Fatalf("peer chain expiry ignored: %+v %v", b, ok)
+	}
+	if got, ok := boundHTTPReading(result, foreign, &peer, long.NotAfter); ok || got != (DisplayReading{}) {
+		t.Fatal("peer expiry remained current despite unverified alternatives")
+	}
+	result.ExpiresAt = start.Add(3 * time.Second)
+	if got, ok := boundHTTPReading(result, client, &peer, start); !ok || got != result {
+		t.Fatal("certificate cutoff extended a shorter display lease")
+	}
+}

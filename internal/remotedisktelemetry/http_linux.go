@@ -251,6 +251,55 @@ func httpRoleTime(leaf *x509.Certificate, now time.Time) bool {
 	return leaf != nil && !now.Before(leaf.NotBefore) && now.Before(leaf.NotAfter)
 }
 
+// httpVerifiedPeerUntil chooses the currently valid verified chain with the
+// latest cutoff. Its cutoff is the earliest expiry within that chain. Merely
+// presented certificates and verified chains for a different leaf do not count.
+func httpVerifiedPeerUntil(state *tls.ConnectionState, now time.Time) (time.Time, bool) {
+	if state == nil || len(state.PeerCertificates) == 0 || !httpRoleTime(state.PeerCertificates[0], now) ||
+		len(state.PeerCertificates[0].Raw) == 0 {
+		return time.Time{}, false
+	}
+	leaf := state.PeerCertificates[0]
+	var until time.Time
+	for _, chain := range state.VerifiedChains {
+		if len(chain) == 0 || chain[0] == nil || !bytes.Equal(chain[0].Raw, leaf.Raw) {
+			continue
+		}
+		cutoff := leaf.NotAfter.UTC()
+		for _, cert := range chain {
+			if !httpRoleTime(cert, now) {
+				cutoff = time.Time{}
+				break
+			}
+			cutoff = earlier(cutoff, cert.NotAfter.UTC())
+		}
+		if cutoff.After(until) {
+			until = cutoff
+		}
+	}
+	return until, now.Before(until)
+}
+
+func boundHTTPReading(out DisplayReading, leaf *x509.Certificate, peer *tls.ConnectionState, now time.Time) (DisplayReading, bool) {
+	until, ok := httpVerifiedPeerUntil(peer, now)
+	if !ok || !httpRoleTime(leaf, now) {
+		return DisplayReading{}, false
+	}
+	out.ExpiresAt = earlier(earlier(out.ExpiresAt, leaf.NotAfter.UTC()), until)
+	if !now.Before(out.ExpiresAt) {
+		return DisplayReading{}, false
+	}
+	return out, true
+}
+
+func httpReaderClientDeadline(leaf *x509.Certificate, started, callerDeadline, reviewDeadline time.Time) (time.Time, bool) {
+	if !httpRoleTime(leaf, started) {
+		return time.Time{}, false
+	}
+	deadline := earlier(earlier(callerDeadline.UTC(), reviewDeadline.UTC()), leaf.NotAfter.UTC())
+	return deadline, started.Before(deadline)
+}
+
 // NewHTTPReader freezes existing reviewed trust but performs no network I/O.
 // Never derive origin, review or TLS material from an observation/request.
 func NewHTTPReader(origin string, review Review, trust HTTPClientTrust) (*HTTPReader, error) {
@@ -309,7 +358,16 @@ func (r *HTTPReader) singleTransport(readCtx context.Context, absolute time.Time
 			}
 			// No HTTP bytes go to a server-auth-only peer. Capture selection
 			// on this completed handshake, not a previous or pooled dial.
-			if !selected.Load() || !current() || ctx.Err() != nil {
+			tlsConn, ok := conn.(*tls.Conn)
+			if !ok || !selected.Load() || !current() || ctx.Err() != nil {
+				_ = conn.Close()
+				return nil, ErrHTTPReader
+			}
+			state := tlsConn.ConnectionState()
+			until, verified := httpVerifiedPeerUntil(&state, time.Now().UTC())
+			// Use only this fresh, single-use socket's chain. In-flight
+			// headers/body cannot wait past the established TLS cutoff.
+			if !verified || conn.SetDeadline(earlier(absolute, until)) != nil || !current() {
 				_ = conn.Close()
 				return nil, ErrHTTPReader
 			}
@@ -340,8 +398,8 @@ func (r *HTTPReader) Read(ctx context.Context, current Review) (DisplayReading, 
 	defer cancel()
 	started := time.Now()
 	deadline, _ := ctx.Deadline()
-	absolute := earlier(deadline.UTC(), current.ExpiresAt)
-	if !started.UTC().Before(absolute) || !httpRoleTime(r.client.Leaf, started.UTC()) {
+	absolute, valid := httpReaderClientDeadline(r.client.Leaf, started.UTC(), deadline, current.ExpiresAt)
+	if !valid {
 		return none, ErrHTTPReader
 	}
 	ctx, stop := context.WithDeadline(ctx, absolute)
@@ -388,8 +446,13 @@ func (r *HTTPReader) Read(ctx context.Context, current Review) (DisplayReading, 
 	}
 	out, ok := attempt.Accept(current, AuthenticatedPayload{PeerKeySHA256: peer, BodySHA256: sha256.Sum256(raw)}, raw, time.Now())
 	finished := time.Now().UTC()
-	if !ok || ctx.Err() != nil || !finished.Before(absolute) || !finished.Before(out.ExpiresAt) ||
-		finished.Before(out.ObservedAt) || !httpRoleTime(r.client.Leaf, finished) {
+	if !ok || ctx.Err() != nil || !finished.Before(absolute) || finished.Before(out.ObservedAt) {
+		return none, ErrHTTPReader
+	}
+	// A buffered response can finish at or after the socket deadline. Check
+	// the same verified connection again and carry the cutoff into the cache.
+	out, ok = boundHTTPReading(out, r.client.Leaf, res.TLS, finished)
+	if !ok {
 		return none, ErrHTTPReader
 	}
 	return out, nil
