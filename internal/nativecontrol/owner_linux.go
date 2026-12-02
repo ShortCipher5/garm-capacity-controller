@@ -32,6 +32,7 @@ type ownerExecution struct {
 	startUsed           bool
 	quota               nativeapi.StoppedQuota
 	guest               nativeapi.GuestIncarnation
+	counterWorkload     nativeapi.WorkloadCounterIdentity
 	datasetLife         nativeapi.DatasetLifetime
 	reclamation         nativeapi.StorageReclamationTracker
 	reclamationCaptured bool
@@ -311,6 +312,14 @@ func (o *executionOwner) observe(ctx context.Context, execution *ownerExecution,
 				return
 			}
 			execution.guest = guest
+			// Counter evidence is optional and advisory. Failure never alters
+			// native START settlement, acceptance, or resource accounting.
+			if execution.create != nil && execution.create.current.Outcome == "succeeded" &&
+				execution.create.current.ResourceID == id {
+				if current, err := o.api.ObserveWorkloadCounterIdentity(ctx, execution.prepared, guest); err == nil {
+					execution.counterWorkload = current
+				}
+			}
 		}
 	}
 	step.current.Outcome = op.Outcome()
