@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -155,5 +157,77 @@ func TestRecoveredLocalDecisionAfterLostOutput(t *testing.T) {
 	}
 	if final := inspect(); final.ModeRevision != after.ModeRevision {
 		t.Fatalf("invalid commands changed mode: %+v", final)
+	}
+}
+
+func TestColdInspectReadsCommittedWALWithoutRecoveryWriterLock(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "apply.sqlite")
+	journal, err := brokerinput.InitializeStockApplyJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	const identity = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	owner, err := brokerinput.NewStockApplyController(journal, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := sha256.Sum256([]byte("reviewed cold inspection scope"))
+	now := time.Now().UTC()
+	plan := brokerinput.StockChangePlan{
+		PoolID: "test-pool", RepositoryID: "fixture-repository", Source: "private-source", Fingerprint: "fixture-fingerprint",
+		Scope: scope, Observed: 2, Suggested: 3, Delta: 1, Direction: "increase", ExpiresAt: now.Add(time.Minute),
+	}
+	if err := owner.RecordProposal(ctx, plan, 2, now); err != nil {
+		t.Fatal(err)
+	}
+	before, err := owner.RecoverScope(ctx, scope, now)
+	if err != nil || before.Operation == nil {
+		t.Fatalf("fixture has no committed operation: %v", err)
+	}
+
+	// No inspection handle has opened yet. This independent connection takes
+	// the real writer reservation and stages a foreign identity in its WAL.
+	location := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw&_txlock=immediate&_busy_timeout=250"}
+	writer, err := sql.Open("sqlite3", location.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	pending, err := writer.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pending.Rollback()
+	if _, err := pending.ExecContext(ctx, "UPDATE stock_apply_binding SET identity=? WHERE id=1", strings.Repeat("b", 64)); err != nil {
+		t.Fatal(err)
+	}
+
+	args := []string{"inspect", "--journal", path, "--lineage", journal.Lineage(), "--identity", identity,
+		"--scope", hex.EncodeToString(scope[:]), "--operation", before.Operation.OperationID}
+	var out, diagnostic bytes.Buffer
+	inspectCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	code := run(inspectCtx, args, &out, &diagnostic)
+	var summary scopeSummary
+	if code != 0 || json.Unmarshal(out.Bytes(), &summary) != nil ||
+		summary.OperationID != before.Operation.OperationID || summary.ModeRevision != before.ModeRevision ||
+		summary.LastRecordedCharge == nil || *summary.LastRecordedCharge != 2 ||
+		summary.Inflight != brokerinput.StockApplyInflightProposalOpen || summary.StockCapability.Supported ||
+		summary.UpstreamOutcome != "not_observed" || summary.ListenerDrain != "not_observed" {
+		t.Fatalf("cold inspector needed writer lock or changed evidence: %d %+v %s", code, summary, &diagnostic)
+	}
+	if err := pending.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	diagnostic.Reset()
+	if code := run(ctx, args, &out, &diagnostic); code != 1 || out.Len() != 0 {
+		t.Fatalf("inspector followed changed committed owner: %d %s", code, &out)
 	}
 }
