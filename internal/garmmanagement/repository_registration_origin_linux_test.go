@@ -52,7 +52,7 @@ func (w *registrationWriterFixture) readExact(_ context.Context, id string) (reg
 	return w.readback, w.readErr
 }
 
-func originFixture(t *testing.T, j *Journal, remote interface{ ManagementIdentity() string }) (*demandobserver.RepositoryIdentityReader, registrationOriginScope, *registrationWriterFixture, *atomic.Int32, *atomic.Int32) {
+func originFixture(t *testing.T, j *Journal, remote interface{ ManagementIdentity() string }, alternateLocator ...string) (*demandobserver.RepositoryIdentityReader, registrationOriginScope, *registrationWriterFixture, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
 	var calls, switchAt atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -76,7 +76,10 @@ func originFixture(t *testing.T, j *Journal, remote interface{ ManagementIdentit
 	if err := os.WriteFile(key, []byte("fixture-only-read"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	locator := "11111111-1111-4111-8111-111111111111"
+	locator := repoID
+	if len(alternateLocator) == 1 {
+		locator = alternateLocator[0]
+	}
 	gr := "github.example"
 	cfg := demandobserver.Config{Enabled: true, GitHubEndpoint: server.URL, GitHubAuthority: gr, GitHubTokenFile: key, GitHubCAFile: ca,
 		Repositories:   []demandrepair.Repository{{GarmID: locator, Host: gr, Owner: "team", Name: "repo"}},
@@ -87,7 +90,7 @@ func originFixture(t *testing.T, j *Journal, remote interface{ ManagementIdentit
 	}
 	t.Cleanup(source.Close)
 	s := registrationOriginScope{Management: remote.ManagementIdentity(), Journal: j.Lineage(), Recipe: strings.Repeat("d", 64),
-		GitHubSource: fmt.Sprintf("%x", sha256.Sum256([]byte(server.URL+"\x00"+gr))), Controller: locator,
+		GitHubSource: fmt.Sprintf("%x", sha256.Sum256([]byte(server.URL+"\x00"+gr))), Controller: "11111111-1111-4111-8111-111111111111",
 		CredentialName: "reviewed-app", ForgeEndpoint: "reviewed-github", CredentialID: 27,
 		GitHubID: 9007199254740993, GitHubOwnerID: 99, GitHubHost: gr, Owner: "team", Name: "repo"}
 	row := registrationOriginRow{UUID: repoID, Controller: s.Controller, CredentialName: s.CredentialName, ForgeEndpoint: s.ForgeEndpoint,

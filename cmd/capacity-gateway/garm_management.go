@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmmanagement"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
@@ -32,9 +33,10 @@ type garmManagementConfiguration struct {
 	// Acknowledges separate installed qualification of ALL affected demand,
 	// including every pool/provider a managed repository balancer can select,
 	// not only the console's pool_ids. This field does not prove that graph.
-	QualifiedAdmissionRouting bool                                   `json:"qualified_admission_routing"`
-	ExclusiveSettingsWriter   bool                                   `json:"exclusive_settings_writer"`
-	DisabledPoolStageReview   *garmmanagement.DisabledPoolStageScope `json:"disabled_pool_stage_review,omitempty"`
+	QualifiedAdmissionRouting              bool                                   `json:"qualified_admission_routing"`
+	ExclusiveSettingsWriter                bool                                   `json:"exclusive_settings_writer"`
+	DisabledPoolStageReview                *garmmanagement.DisabledPoolStageScope `json:"disabled_pool_stage_review,omitempty"`
+	RepositoryPreactivationOriginRequestID *string                                `json:"repository_preactivation_origin_request_id,omitempty"`
 	// ExperimentalConditionalSettings opts the settings tuple writes
 	// (priority, max_runners, min_idle_runners) on repository-scoped pools
 	// into the native conditional API (If-Match + durable request receipts)
@@ -43,7 +45,7 @@ type garmManagementConfiguration struct {
 	ExperimentalConditionalSettings bool `json:"experimental_conditional_settings"`
 }
 
-func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (adminview.GarmManager, func(), error) {
+func newGarmControl(config *adminConfiguration, inventoryToken, ledger string, reviewSource ...*demandobserver.RepositoryIdentityReader) (adminview.GarmManager, func(), error) {
 	noop := func() {}
 	if config == nil {
 		return nil, noop, nil
@@ -55,7 +57,10 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (
 		return nil, noop, nil
 	}
 	remote := config.GarmManagement
-	if !validDisabledStageReviewConfiguration(config) {
+	if !validDisabledStageReviewConfiguration(config) || !validRepositoryPreactivationConfiguration(config) || len(reviewSource) > 1 {
+		return nil, noop, adminview.ErrConfiguration
+	}
+	if remote.RepositoryPreactivationOriginRequestID != nil && (len(reviewSource) != 1 || reviewSource[0] == nil) {
 		return nil, noop, adminview.ErrConfiguration
 	}
 	if remote.PolicyCapIntervalSeconds != 0 && !remote.ManagedSupervisor {
@@ -162,6 +167,9 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (
 		stageReviews = append(stageReviews, *remote.DisabledPoolStageReview)
 	}
 	adapter, err := adminview.NewJournalledGarm(manager, config.EnableExperimentalGarmManagement, remote.PoolIDs, remote.RepositoryIDs, stageReviews...)
+	if err == nil && remote.RepositoryPreactivationOriginRequestID != nil {
+		err = adapter.ConfigureRepositoryPreactivation(*remote.RepositoryPreactivationOriginRequestID, reviewSource[0])
+	}
 	if err != nil {
 		if conditional != nil {
 			conditional.Close()
@@ -177,6 +185,17 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (
 		client.Close()
 		journal.Close()
 	}, nil
+}
+
+func validRepositoryPreactivationConfiguration(a *adminConfiguration) bool {
+	if a == nil || a.GarmManagement == nil || a.GarmManagement.RepositoryPreactivationOriginRequestID == nil {
+		return true
+	}
+	m := a.GarmManagement
+	return m.DisabledPoolStageReview != nil && validDisabledStageReviewConfiguration(a) &&
+		a.RepositoryIdentityReview != nil && a.RepositoryIdentityReview.Valid() &&
+		a.RepositoryIdentityReview.GarmID == m.DisabledPoolStageReview.RepositoryID &&
+		garmmanagement.ValidRepositoryPreactivationRequestID(*m.RepositoryPreactivationOriginRequestID, *m.DisabledPoolStageReview)
 }
 
 // The read-only route never adopts a writer/supervisor or a discovery credential.

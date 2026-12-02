@@ -28,6 +28,10 @@ export function validateGarm(value) {
     (value.pending !== undefined && (!object(value.pending) || ![value.pending.request_id,value.pending.kind,value.pending.target].every(string) || !Number.isFinite(Date.parse(value.pending.started_at)) || (value.pending.state !== undefined && !["pending","unknown"].includes(value.pending.state)) || (value.pending.resolution_available !== undefined && typeof value.pending.resolution_available !== "boolean")))) {
     throw new Error("The server returned unsupported Garm management settings.");
   }
+  if (value.repository_preactivation_review_available !== undefined &&
+      (value.repository_preactivation_review_available !== true || value.discovery_only || value.writes_enabled || value.settings.writes_enabled || value.maximum_reduction_only)) {
+    throw new Error("The server returned unsupported repository preactivation availability.");
+  }
   if(value.policy_cap_reconciler!==undefined)validatePolicyCapStatus(value.policy_cap_reconciler);
   if(value.managed_history_available!==undefined && typeof value.managed_history_available!=="boolean")throw new Error("The server returned unsupported managed writer history availability.");
   if (value.pending?.original_receipt_required !== undefined &&
@@ -45,6 +49,15 @@ export function validateGarm(value) {
   if(value.scaleset_inventory!==undefined){
     const inv=value.scaleset_inventory;
     if(!object(inv)||!Array.isArray(inv.scalesets)||inv.scalesets.length>10000||new Set(inv.scalesets.map(s=>s?.id)).size!==inv.scalesets.length||!inv.scalesets.every(s=>object(s)&&integer(s.id)&&s.id>0&&(s.desired_runner_count===undefined||integer(s.desired_runner_count))&&[s.name,s.provider_name].every(v=>string(v)&&v.length>0)&&validInventoryOwner(s)&&hash(s.discovery_fingerprint)&&typeof s.enabled==="boolean"&&[s.max_runners,s.min_idle_runners,s.generation].every(integer)&&s.min_idle_runners<=s.max_runners&&["pending_create","created","error","pending_delete","pending_force_delete"].includes(s.state)&&validInventoryTags(s.tags)))throw new Error("The server returned unsupported Garm scaleset inventory.");
+  }
+  return value;
+}
+export function validateRepositoryPreactivation(value) {
+  if (!object(value) || Object.keys(value).length !== 4 || value.registration_acknowledged !== true ||
+      value.pool_disabled !== true || value.activation_allowed !== false ||
+      typeof value.pool_observed_at !== "string" || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]{1,9})?Z$/.test(value.pool_observed_at) ||
+      !Number.isFinite(Date.parse(value.pool_observed_at))) {
+    throw new Error("The server returned unsupported repository preactivation evidence.");
   }
   return value;
 }

@@ -10,7 +10,7 @@ import (
 
 func TestRepositoryPreactivationLinksOnlyOriginalReceiptAndFreshExactStage(t *testing.T) {
 	for _, mode := range []string{
-		"exact", "missing-origin", "unknown-origin", "different-origin-uuid", "stage-before-origin", "cross-github-source",
+		"exact", "missing-origin", "unknown-origin", "different-origin-uuid", "stage-before-origin", "cross-github-source", "cross-repository-locator",
 		"disabled-settings-drift", "github-changed-after-stage", "origin-receipt-changed-during-read",
 		"expired-inherited-deadline", "deadline-during-stage", "journal-replaced-during-stage",
 	} {
@@ -51,6 +51,12 @@ func TestRepositoryPreactivationLinksOnlyOriginalReceiptAndFreshExactStage(t *te
 			}
 			if mode == "cross-github-source" {
 				github, _, _, calls, _ = originFixture(t, j, c)
+			}
+			if mode == "cross-repository-locator" {
+				github, _, _, calls, _ = originFixture(t, j, c, nextID)
+				if _, err := NewRepositoryPreactivationReviewer(m, scope.key(), stageScope, github); err == nil {
+					t.Fatal("configured GitHub locator did not match selected GARM repository")
+				}
 			}
 			startGitHub, startStage, startPosts := calls.Load(), stock.gets, stock.posts
 			startCreates, startOriginReadback := writer.creates, writer.reads
@@ -139,7 +145,7 @@ func TestRepositoryPreactivationLinksOnlyOriginalReceiptAndFreshExactStage(t *te
 				t.Fatalf("wrong evidence must yield no observation: %+v %v", got, err)
 			}
 			switch mode {
-			case "missing-origin", "unknown-origin", "different-origin-uuid", "stage-before-origin", "cross-github-source", "expired-inherited-deadline":
+			case "missing-origin", "unknown-origin", "different-origin-uuid", "stage-before-origin", "cross-github-source", "cross-repository-locator", "expired-inherited-deadline":
 				if calls.Load() != startGitHub || stock.gets != startStage {
 					t.Fatal("invalid local evidence/scope crossed a source boundary")
 				}
@@ -167,3 +173,83 @@ type deadlineBeforeTimerFixture struct {
 }
 
 func (d deadlineBeforeTimerFixture) Deadline() (time.Time, bool) { return d.deadline, true }
+
+func TestConfiguredRepositoryPreactivationReadsCanonicalAcknowledgementOnly(t *testing.T) {
+	for _, mode := range []string{"exact", "unknown", "wrong-ticket", "expired", "contradictory-history", "missing-stage-ack", "too-much-history", "while-writer-holds-wal"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			m, j, c, stock, _ := stageSetup(t)
+			github, scope, writer, calls, _ := originFixture(t, j, c)
+			scope.ForgeEndpoint = "disposable-forge"
+			writer.scope = scope
+			writer.created.ForgeEndpoint = scope.ForgeEndpoint
+			writer.readback.ForgeEndpoint = scope.ForgeEndpoint
+			stageScope := DisabledPoolStageScope{RequestID: requestID, RepositoryID: repoID, PoolID: poolID, ForgeEndpoint: scope.ForgeEndpoint}
+			if mode == "unknown" {
+				writer.createErr = errors.New("fixture original response lost")
+			}
+			_, err := m.registerRepositoryOrigin(ctx, scope, github, writer)
+			if (mode == "unknown" && !errors.Is(err, ErrOutcomeUnknown)) || (mode != "unknown" && err != nil) {
+				t.Fatal(err)
+			}
+			if mode != "unknown" {
+				if _, err := m.CreateDisabledPool(ctx, stageScope.RequestID, stageScope.RepositoryID, stageExpected(t, c), nativeStageSpec(), "prior isolated stage"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			id := scope.key()
+			if mode == "wrong-ticket" {
+				id = nextID
+			}
+			if mode == "expired" {
+				ctx = deadlineBeforeTimerFixture{Context: ctx, deadline: time.Now().Add(-time.Millisecond)}
+			}
+			if mode == "contradictory-history" {
+				if _, err := j.db.Exec("DELETE FROM audit WHERE request_id=? AND kind=?", id, registrationOriginAckEvent); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "missing-stage-ack" {
+				if _, err := j.db.Exec("DELETE FROM audit WHERE request_id=? AND kind='disabled_pool_uuid_received'", stageScope.RequestID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "too-much-history" {
+				if _, err := j.db.Exec(`WITH RECURSIVE nums(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM nums WHERE i<?)
+INSERT INTO audit (request_id,kind,recorded_at) SELECT ?,'fixture',? FROM nums`, repositoryPreactivationAuditLimit, id, timestamp()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "while-writer-holds-wal" {
+				tx, err := j.db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback()
+				// The read must use only the committed snapshot and must not
+				// request the writer's connection or an IMMEDIATE lock.
+				if _, err := tx.ExecContext(ctx, "DELETE FROM audit WHERE request_id=? AND kind=?", id, registrationOriginAckEvent); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checker, err := NewRepositoryPreactivationReviewer(m, id, stageScope, github)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lastGitHub, lastGet, lastPost, lastCreates := calls.Load(), stock.gets, stock.posts, writer.creates
+			result, err := checker.Review(ctx)
+			if mode == "exact" || mode == "while-writer-holds-wal" {
+				if err != nil || !result.RegistrationAcknowledged || !result.PoolDisabled || result.ActivationAllowed || result.PoolObservedAt.IsZero() ||
+					calls.Load()-lastGitHub != 2 || stock.gets-lastGet != 1 {
+					t.Fatalf("wrong fixed review: %+v %v", result, err)
+				}
+			} else if !errors.Is(err, errRepositoryPreactivationUnavailable) || result != (RepositoryPreactivationReview{}) ||
+				calls.Load() != lastGitHub || stock.gets != lastGet {
+				t.Fatalf("insufficient local provenance contacted a source or returned a fact: %+v %v", result, err)
+			}
+			if stock.posts != lastPost || writer.creates != lastCreates {
+				t.Fatal("diagnostic invoked a write")
+			}
+		})
+	}
+}

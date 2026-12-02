@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmmanagement"
 )
@@ -15,11 +16,12 @@ type journalledGarm struct {
 	writes              bool
 	pools, repositories map[string]bool
 	stageReview         *garmmanagement.DisabledPoolStageScope
+	preactivation       *garmmanagement.RepositoryPreactivationReviewer
 }
 
 // NewJournalledGarm exposes only the durable journal wrapper, never the raw
 // remote client. Its explicit target allowlists also constrain recorded replays.
-func NewJournalledGarm(manager *garmmanagement.Manager, writes bool, poolIDs, repositoryIDs []string, stageReviews ...garmmanagement.DisabledPoolStageScope) (GarmManager, error) {
+func NewJournalledGarm(manager *garmmanagement.Manager, writes bool, poolIDs, repositoryIDs []string, stageReviews ...garmmanagement.DisabledPoolStageScope) (*journalledGarm, error) {
 	if manager == nil || len(stageReviews) > 1 || len(poolIDs)+len(repositoryIDs) == 0 || len(poolIDs)+len(repositoryIDs) > 1000 {
 		return nil, ErrConfiguration
 	}
@@ -40,6 +42,28 @@ func NewJournalledGarm(manager *garmmanagement.Manager, writes bool, poolIDs, re
 	return adapter, nil
 }
 
+// ConfigureRepositoryPreactivation runs once during startup. The optional
+// observation shares the existing fixed stage scope and confers no write role.
+func (j *journalledGarm) ConfigureRepositoryPreactivation(originID string, github *demandobserver.RepositoryIdentityReader) error {
+	if j == nil || j.writes || j.stageReview == nil || j.preactivation != nil {
+		return ErrConfiguration
+	}
+	reviewer, err := garmmanagement.NewRepositoryPreactivationReviewer(j.manager, originID, *j.stageReview, github)
+	if err != nil {
+		return ErrConfiguration
+	}
+	j.preactivation = reviewer
+	return nil
+}
+
+func (j *journalledGarm) repositoryPreactivationEnabled() bool {
+	return !j.writes && j.preactivation != nil
+}
+
+func (j *journalledGarm) reviewRepositoryPreactivation(ctx context.Context) (garmmanagement.RepositoryPreactivationReview, error) {
+	return j.preactivation.Review(ctx)
+}
+
 func (j *journalledGarm) disabledPoolStageReviewEnabled() bool {
 	return j.stageReview != nil
 }
@@ -58,7 +82,7 @@ func (j *journalledGarm) Snapshot(ctx context.Context) (GarmOverview, error) {
 	if err != nil {
 		return GarmOverview{}, err
 	}
-	view := GarmOverview{Settings: garmapi.ManagementSnapshot{Pools: []garmapi.ManagedPool{}, Repositories: []garmapi.ManagedRepository{}}, WriteBlocked: status.WriteBlocked}
+	view := GarmOverview{Settings: garmapi.ManagementSnapshot{Pools: []garmapi.ManagedPool{}, Repositories: []garmapi.ManagedRepository{}}, WriteBlocked: status.WriteBlocked, RepositoryPreactivationReviewAvailable: j.repositoryPreactivationEnabled()}
 	setPending := func(status garmmanagement.Status) error {
 		view.Pending = nil
 		view.WriteBlocked = status.WriteBlocked
