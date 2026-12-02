@@ -85,7 +85,7 @@ func (f *disposableOwnerFixture) qualifyOriginal(ctx context.Context, permit str
 		return err
 	}
 	defer registration.Revoke()
-	return runDisposableOwnerQualification(stage, f.owner, in.store, in.ownerAuth, permit, registration, in.committer, func(ctx context.Context) error {
+	if err := runDisposableOwnerQualification(stage, f.owner, in.store, in.ownerAuth, permit, registration, in.committer, func(ctx context.Context) error {
 		witness, err := in.source.ResolveExactRunnerActive(ctx, b.Instance.Repository, jobID, b.Runner.RunnerID, b.Runner.Name)
 		if err != nil || ctx.Err() != nil {
 			return errObservedLifecycle
@@ -98,5 +98,8 @@ func (f *disposableOwnerFixture) qualifyOriginal(ctx context.Context, permit str
 			return err
 		}
 		return terminal(ctx, job)
-	})
+	}); err != nil {
+		return err
+	}
+	return in.store.CheckDisposableNeutralAttempt(stage, in.ownerAuth, permit, in.source)
 }

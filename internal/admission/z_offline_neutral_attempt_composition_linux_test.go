@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -51,7 +52,11 @@ func exerciseDisposableExactAttemptWithCanonicalNeutralCapture(t *testing.T, leg
 	status := "in_progress"
 	wrongRunner := false
 	sourceRepo := profileRepo
+	var githubReads atomic.Uint64
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/repos/") {
+			githubReads.Add(1)
+		}
 		switch r.URL.Path {
 		case "/api/v1/pools/" + profilePool:
 			json.NewEncoder(w).Encode(map[string]any{"id": profilePool, "repo_id": sourceRepo, "provider_name": "stock-provider", "flavor": "small", "image": "prebuilt", "os_type": "linux", "os_arch": "amd64"})
@@ -415,6 +420,23 @@ func exerciseDisposableExactAttemptWithCanonicalNeutralCapture(t *testing.T, leg
 	exerciseNativeRetirement(t, f, permit, jo, policy)
 	checkAttempt := func(ledger *SQLiteStore) {
 		t.Helper()
+		unverified := f.ownerState
+		unverified.HandshakeComplete = false
+		before := githubReads.Load()
+		if err := ledger.CheckDisposableNeutralAttempt(ctx, &unverified, permit, ciSource); !errors.Is(err, errNeutralPermit) {
+			t.Fatal("unverified owner reached the exact neutral attempt check", err)
+		}
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		if err := ledger.CheckDisposableNeutralAttempt(cancelled, &f.ownerState, permit, ciSource); !errors.Is(err, errNeutralPermit) {
+			t.Fatal("canceled exact neutral attempt accepted", err)
+		}
+		if githubReads.Load() != before {
+			t.Fatal("unauthorized or canceled verification made a GitHub request")
+		}
+		if err := ledger.CheckDisposableNeutralAttempt(ctx, &f.ownerState, permit, ciSource); err != nil || githubReads.Load() <= before {
+			t.Fatal("authenticated handoff did not freshly read and join exact completion", err)
+		}
 		pending, err := ledger.readPendingNeutralCapture(ctx, permit)
 		if err != nil {
 			t.Fatal("sealed bytes unavailable", err)
