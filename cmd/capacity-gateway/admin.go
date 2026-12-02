@@ -143,7 +143,7 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 	handler.SetDemandObserver(config.demandObserverRuntime)
 	handler.SetJobObserver(config.jobObserverRuntime)
 	handler.SetNativeRetirement(config.nativeRetirementRuntime)
-	needsCredential := config.EnableExperimentalManagement || config.EnableExperimentalOnboardingProbes
+	needsCredential := config.EnableExperimentalManagement || config.EnableExperimentalOnboardingProbes || originalRegistrationRecoveryConfigured(config)
 	if needsCredential != (config.ManagementTokenFile != "") {
 		cleanup()
 		return nil, noop, adminview.ErrConfiguration
@@ -212,6 +212,12 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 		if err := handler.SetGarmManager(config.garmRuntime, config.EnableExperimentalGarmManagement); err != nil {
 			cleanup()
 			return nil, noop, err
+		}
+		if originalRegistrationRecoveryConfigured(config) {
+			if err := handler.EnableOriginalRegistrationRecovery(managementToken); err != nil {
+				cleanup()
+				return nil, noop, err
+			}
 		}
 	} else if config.EnableExperimentalGarmManagement {
 		cleanup()

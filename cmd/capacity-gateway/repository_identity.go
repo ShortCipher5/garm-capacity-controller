@@ -6,7 +6,7 @@ import (
 )
 
 func validateRepositoryIdentityReviewConfig(c configuration) error {
-	if !validRepositoryPreactivationConfiguration(c.Admin) {
+	if !validRepositoryPreactivationConfiguration(c.Admin) || !validOriginalRegistrationRecoveryConfiguration(c.Admin) {
 		return adminview.ErrConfiguration
 	}
 	if c.Admin == nil || c.Admin.RepositoryIdentityReview == nil {

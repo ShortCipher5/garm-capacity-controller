@@ -141,6 +141,7 @@ type Handler struct {
 	management                  bool
 	garm                        GarmManager
 	garmWrites                  bool
+	garmOriginalAckRecovery     bool
 	remoteFlight                chan struct{}
 	assets                      *os.Root
 	provision                   bool

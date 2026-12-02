@@ -27,13 +27,15 @@ type registrationOriginRecovery struct {
 	state  string
 }
 
-// recoverAcknowledgedRepositoryRegistration has no operator or runtime caller.
+// recoverAcknowledgedRepositoryRegistration is used only by the explicitly
+// enabled, operator-authorized fixed-scope recovery adapter and fixtures.
 // It can finish only an already durably acknowledged registration by verifying
 // the same original UUID through the independently qualified exact read path.
 // It cannot restore a lost original ACK, create, match by name, or activate.
-func (m *Manager) recoverAcknowledgedRepositoryRegistration(ctx context.Context, scope registrationOriginScope, github *demandobserver.RepositoryIdentityReader, readback registrationOriginReadback) (registrationOriginRecord, error) {
+func (m *Manager) recoverAcknowledgedRepositoryRegistration(ctx context.Context, scope registrationOriginScope, github *demandobserver.RepositoryIdentityReader, readback registrationOriginReadback, pinnedGARMUUID ...string) (registrationOriginRecord, error) {
 	var none registrationOriginRecord
 	if m == nil || ctx == nil || ctx.Err() != nil || !scope.valid() || m.journal == nil || m.remote == nil || readback == nil ||
+		len(pinnedGARMUUID) > 1 || (len(pinnedGARMUUID) == 1 && !originUUID(pinnedGARMUUID[0])) ||
 		scope.Management != m.remote.ManagementIdentity() || scope.Journal != m.journal.Lineage() ||
 		!github.MatchesSourcePin(scope.GitHubSource, scope.GitHubHost, scope.Owner, scope.Name, scope.GitHubID) {
 		return none, errRegistrationOriginUnavailable
@@ -78,7 +80,8 @@ func (m *Manager) recoverAcknowledgedRepositoryRegistration(ctx context.Context,
 	}
 	defer tx.Rollback()
 	original, err := m.acknowledgedRegistrationIn(ctx, tx, scope)
-	if err != nil || tx.Commit() != nil || !qualified() {
+	if err != nil || tx.Commit() != nil || !qualified() ||
+		(len(pinnedGARMUUID) == 1 && original.record.AcknowledgedGARMUUID != pinnedGARMUUID[0]) {
 		return none, ErrBlocked
 	}
 	// A local response lost after confirmation must not reissue any request.
@@ -89,7 +92,14 @@ func (m *Manager) recoverAcknowledgedRepositoryRegistration(ctx context.Context,
 	if err != nil || !scope.sameGitHub(first) || !qualified() {
 		return none, ErrBlocked
 	}
-	row, err := readback.readExact(ctx, original.record.AcknowledgedGARMUUID)
+	var row registrationOriginRow
+	if reader, ok := readback.(interface {
+		readExactBeforeSource(context.Context, string, func() bool) (registrationOriginRow, error)
+	}); ok {
+		row, err = reader.readExactBeforeSource(ctx, original.record.AcknowledgedGARMUUID, qualified)
+	} else {
+		row, err = readback.readExact(ctx, original.record.AcknowledgedGARMUUID)
+	}
 	if err != nil || row.UUID != original.record.AcknowledgedGARMUUID || !row.matches(scope) || !qualified() {
 		return none, ErrBlocked
 	}

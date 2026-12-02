@@ -17,6 +17,7 @@ type journalledGarm struct {
 	pools, repositories map[string]bool
 	stageReview         *garmmanagement.DisabledPoolStageScope
 	preactivation       *garmmanagement.RepositoryPreactivationReviewer
+	originalAck         *garmmanagement.OriginalRegistrationRecovery
 }
 
 // NewJournalledGarm exposes only the durable journal wrapper, never the raw
@@ -64,6 +65,34 @@ func (j *journalledGarm) reviewRepositoryPreactivation(ctx context.Context) (gar
 	return j.preactivation.Review(ctx)
 }
 
+// ConfigureOriginalRegistrationRecovery installs one exact recovery source
+// before the writer-independent HTTP operator authorization is configured.
+func (j *journalledGarm) ConfigureOriginalRegistrationRecovery(requestID, garmID string, github *demandobserver.RepositoryIdentityReader) error {
+	if j.writes || j.originalAck != nil || !j.repositories[garmID] {
+		return ErrConfiguration
+	}
+	s, err := garmmanagement.NewOriginalRegistrationRecovery(j.manager, requestID, garmID, github)
+	if err != nil {
+		return ErrConfiguration
+	}
+	j.originalAck = s
+	return nil
+}
+
+func (j *journalledGarm) originalRegistrationRecoveryID() string {
+	if j.originalAck == nil || j.writes {
+		return ""
+	}
+	return j.originalAck.RequestID()
+}
+
+func (j *journalledGarm) confirmOriginalRegistrationRecovery(ctx context.Context, reviewed string) error {
+	if j.originalRegistrationRecoveryID() == "" {
+		return garmapi.ErrManagementDisabled
+	}
+	return j.originalAck.Confirm(ctx, reviewed)
+}
+
 func (j *journalledGarm) disabledPoolStageReviewEnabled() bool {
 	return j.stageReview != nil
 }
@@ -99,9 +128,10 @@ func (j *journalledGarm) Snapshot(ctx context.Context) (GarmOverview, error) {
 			}
 			view.Pending = &GarmPending{
 				State: pendingDisplayState(pending.State), RequestID: pending.RequestID, Kind: pending.Kind, Target: target, StartedAt: at,
-				ResolutionAvailable:        registrationRecovery == "" && j.writes && j.pools[pending.Target] && j.manager.CanResolvePoolIntent(pending),
-				OriginalReceiptRequired:    registrationRecovery == "" && j.pools[pending.Target] && (garmmanagement.RequiresOriginalPoolSettingsReceipt(pending) || garmmanagement.RequiresOriginalRepositoryActivationReceipt(pending)),
-				RegistrationOriginRecovery: registrationRecovery,
+				ResolutionAvailable:          registrationRecovery == "" && j.writes && j.pools[pending.Target] && j.manager.CanResolvePoolIntent(pending),
+				OriginalReceiptRequired:      registrationRecovery == "" && j.pools[pending.Target] && (garmmanagement.RequiresOriginalPoolSettingsReceipt(pending) || garmmanagement.RequiresOriginalRepositoryActivationReceipt(pending)),
+				RegistrationOriginRecovery:   registrationRecovery,
+				OriginalAckReadbackAvailable: j.originalAck.AvailableFor(pending, registrationRecovery),
 			}
 		}
 		return nil

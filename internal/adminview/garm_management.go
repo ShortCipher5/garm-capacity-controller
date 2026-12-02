@@ -61,7 +61,8 @@ type GarmPending struct {
 	OriginalReceiptRequired bool `json:"original_receipt_required,omitempty"`
 	// RegistrationOriginRecovery is a fixed evidence code, never a UUID,
 	// credentials, scope details, an action, or a statement of remote outcome.
-	RegistrationOriginRecovery string `json:"registration_origin_recovery,omitempty"`
+	RegistrationOriginRecovery   string `json:"registration_origin_recovery,omitempty"`
+	OriginalAckReadbackAvailable bool   `json:"original_ack_readback_available,omitempty"`
 }
 
 // pendingDisplayState copies only the two unresolved journal states. It is
@@ -150,6 +151,10 @@ func (h *Handler) serveGarm(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+	if r.URL.Path == repositoryOriginalAckRecoveryPath {
+		h.serveOriginalRegistrationRecovery(w, r)
+		return
+	}
 	if r.URL.Path == "/admin/api/v1/garm/repository-preactivation-review" {
 		w.Header().Set("Cache-Control", "no-store")
 		reader, ok := h.garm.(interface {
@@ -231,6 +236,9 @@ func (h *Handler) serveGarm(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		view.WritesEnabled = view.WritesEnabled && h.garmWrites && h.management
+		if view.Pending != nil && (!h.garmOriginalAckRecovery || h.garmWrites) {
+			view.Pending.OriginalAckReadbackAvailable = false
+		}
 		view = withBoundedScaleSetInventory(view)
 		data, err := json.Marshal(view)
 		if err != nil || len(data) > 2<<20 {

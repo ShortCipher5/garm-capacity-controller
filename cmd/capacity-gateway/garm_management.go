@@ -37,6 +37,7 @@ type garmManagementConfiguration struct {
 	ExclusiveSettingsWriter                bool                                   `json:"exclusive_settings_writer"`
 	DisabledPoolStageReview                *garmmanagement.DisabledPoolStageScope `json:"disabled_pool_stage_review,omitempty"`
 	RepositoryPreactivationOriginRequestID *string                                `json:"repository_preactivation_origin_request_id,omitempty"`
+	OriginalRegistrationRecoveryRequestID  *string                                `json:"original_registration_recovery_request_id,omitempty"`
 	// ExperimentalConditionalSettings opts the settings tuple writes
 	// (priority, max_runners, min_idle_runners) on repository-scoped pools
 	// into the native conditional API (If-Match + durable request receipts)
@@ -57,10 +58,10 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string, r
 		return nil, noop, nil
 	}
 	remote := config.GarmManagement
-	if !validDisabledStageReviewConfiguration(config) || !validRepositoryPreactivationConfiguration(config) || len(reviewSource) > 1 {
+	if !validDisabledStageReviewConfiguration(config) || !validRepositoryPreactivationConfiguration(config) || !validOriginalRegistrationRecoveryConfiguration(config) || len(reviewSource) > 1 {
 		return nil, noop, adminview.ErrConfiguration
 	}
-	if remote.RepositoryPreactivationOriginRequestID != nil && (len(reviewSource) != 1 || reviewSource[0] == nil) {
+	if (remote.RepositoryPreactivationOriginRequestID != nil || remote.OriginalRegistrationRecoveryRequestID != nil) && (len(reviewSource) != 1 || reviewSource[0] == nil) {
 		return nil, noop, adminview.ErrConfiguration
 	}
 	if remote.PolicyCapIntervalSeconds != 0 && !remote.ManagedSupervisor {
@@ -170,6 +171,9 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string, r
 	if err == nil && remote.RepositoryPreactivationOriginRequestID != nil {
 		err = adapter.ConfigureRepositoryPreactivation(*remote.RepositoryPreactivationOriginRequestID, reviewSource[0])
 	}
+	if err == nil && remote.OriginalRegistrationRecoveryRequestID != nil {
+		err = adapter.ConfigureOriginalRegistrationRecovery(*remote.OriginalRegistrationRecoveryRequestID, config.RepositoryIdentityReview.GarmID, reviewSource[0])
+	}
 	if err != nil {
 		if conditional != nil {
 			conditional.Close()
@@ -185,6 +189,30 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string, r
 		client.Close()
 		journal.Close()
 	}, nil
+}
+
+func originalRegistrationRecoveryConfigured(a *adminConfiguration) bool {
+	return a != nil && a.GarmManagement != nil && a.GarmManagement.OriginalRegistrationRecoveryRequestID != nil
+}
+
+func validOriginalRegistrationRecoveryConfiguration(a *adminConfiguration) bool {
+	if !originalRegistrationRecoveryConfigured(a) {
+		return true
+	}
+	m := a.GarmManagement
+	p := a.RepositoryIdentityReview
+	id := *m.OriginalRegistrationRecoveryRequestID
+	if a.ManagementTokenFile == "" || p == nil || !p.Valid() || !garmmanagement.ValidOriginalRegistrationRecoveryScope(id, p.GarmID) ||
+		a.EnableExperimentalGarmManagement || m.DiscoveryOnly || m.ManagedSupervisor || m.ExperimentalConditionalSettings ||
+		(m.RepositoryPreactivationOriginRequestID != nil && *m.RepositoryPreactivationOriginRequestID != id) {
+		return false
+	}
+	for _, scope := range m.RepositoryIDs {
+		if scope == p.GarmID {
+			return true
+		}
+	}
+	return false
 }
 
 func validRepositoryPreactivationConfiguration(a *adminConfiguration) bool {
