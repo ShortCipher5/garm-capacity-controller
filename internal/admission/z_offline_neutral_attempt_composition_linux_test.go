@@ -36,6 +36,10 @@ func TestDisposableExactAttemptWithCanonicalNeutralCapture(t *testing.T) {
 	})
 }
 
+type exactAttemptReadPause struct {
+	entered, interrupted, release chan struct{}
+}
+
 func exerciseDisposableExactAttemptWithCanonicalNeutralCapture(t *testing.T, legacy bool) {
 	t.Helper()
 	ctx := context.Background()
@@ -53,6 +57,7 @@ func exerciseDisposableExactAttemptWithCanonicalNeutralCapture(t *testing.T, leg
 	wrongRunner := false
 	sourceRepo := profileRepo
 	var githubReads atomic.Uint64
+	var pauseAttempt atomic.Pointer[exactAttemptReadPause]
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/repos/") {
 			githubReads.Add(1)
@@ -69,6 +74,15 @@ func exerciseDisposableExactAttemptWithCanonicalNeutralCapture(t *testing.T, leg
 		case "/api/v1/metadata/credentials/credentials_rsaparams":
 			fmt.Fprint(w, `{"D":"fixture"}`)
 		case "/repos/owner/repo/actions/runs/12/attempts/1":
+			if hold := pauseAttempt.Swap(nil); hold != nil {
+				close(hold.entered)
+				select {
+				case <-r.Context().Done():
+					close(hold.interrupted)
+				case <-hold.release:
+				}
+				return
+			}
 			json.NewEncoder(w).Encode(map[string]any{"id": 12, "workflow_id": 110, "run_attempt": 1,
 				"repository": map[string]any{"id": 42, "full_name": "owner/repo"},
 				"status":     "in_progress", "run_started_at": started})
@@ -431,10 +445,59 @@ func exerciseDisposableExactAttemptWithCanonicalNeutralCapture(t *testing.T, leg
 		if err := ledger.CheckDisposableNeutralAttempt(cancelled, &f.ownerState, permit, ciSource); !errors.Is(err, errNeutralPermit) {
 			t.Fatal("canceled exact neutral attempt accepted", err)
 		}
+		// The fixture server genuinely authenticated this controller leaf
+		// with mTLS, but it was never enrolled as the native owner.
+		wrongOwner, err := AuthenticateNativeOwner(&f.controllerState)
+		if err != nil || wrongOwner.leaf == "" || wrongOwner.leaf == f.binding.Spec.OwnerClientLeaf {
+			t.Fatal("fixture does not hold a verified but unenrolled owner leaf", err)
+		}
+		if err := ledger.CheckDisposableNeutralAttempt(ctx, &f.controllerState, permit, ciSource); !errors.Is(err, errNeutralPermit) {
+			t.Fatal("valid but unenrolled certificate entered the exact neutral attempt check", err)
+		}
 		if githubReads.Load() != before {
 			t.Fatal("unauthorized or canceled verification made a GitHub request")
 		}
-		if err := ledger.CheckDisposableNeutralAttempt(ctx, &f.ownerState, permit, ciSource); err != nil || githubReads.Load() <= before {
+
+		// Pause an actual authenticated GitHub fixture request after its
+		// arrival. Cancel while it is blocked, not during preflight.
+		hold := &exactAttemptReadPause{make(chan struct{}), make(chan struct{}), make(chan struct{})}
+		pauseAttempt.Store(hold)
+		defer close(hold.release)
+		flight, stopFlight := context.WithCancel(ctx)
+		defer stopFlight()
+		done := make(chan error, 1)
+		go func() {
+			done <- ledger.CheckDisposableNeutralAttempt(flight, &f.ownerState, permit, ciSource)
+		}()
+		wait, stopWait := context.WithTimeout(ctx, 5*time.Second)
+		defer stopWait()
+		select {
+		case <-hold.entered:
+		case <-wait.Done():
+			t.Fatal("verification did not reach the exact attempt GET")
+		}
+		atCancel := githubReads.Load()
+		if atCancel <= before {
+			t.Fatal("fixture did not observe the in-flight request")
+		}
+		stopFlight()
+		select {
+		case err := <-done:
+			if !errors.Is(err, errNeutralPermit) {
+				t.Fatal("cancellation in flight produced an exact binding", err)
+			}
+		case <-wait.Done():
+			t.Fatal("verification did not return after cancellation")
+		}
+		select {
+		case <-hold.interrupted:
+		case <-wait.Done():
+			t.Fatal("cancellation was not propagated to the GitHub request")
+		}
+		if githubReads.Load() != atCancel {
+			t.Fatal("canceled verification made a follow-up GitHub request")
+		}
+		if err := ledger.CheckDisposableNeutralAttempt(ctx, &f.ownerState, permit, ciSource); err != nil || githubReads.Load() <= atCancel {
 			t.Fatal("authenticated handoff did not freshly read and join exact completion", err)
 		}
 		pending, err := ledger.readPendingNeutralCapture(ctx, permit)
