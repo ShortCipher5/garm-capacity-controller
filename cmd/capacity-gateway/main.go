@@ -250,7 +250,7 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 		}
 		defer client.Close()
 		backends[id] = client
-		monitors[id] = client
+		monitors[id] = client.BoundProjectMonitor()
 	}
 	var collector *hostmetrics.Collector
 	if monitoring {
