@@ -3,6 +3,7 @@ package garmmanagement
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"os/exec"
@@ -188,5 +189,120 @@ func TestWriterCustodyRefusesReplacedLockAndQuarantinedArchive(t *testing.T) {
 	}
 	if _, err := InspectWriterCustody(ctx, archive, lineage, oldLock); !errors.Is(err, ErrWriterCheckpointMismatch) {
 		t.Fatal("historical archive accepted as active", err)
+	}
+}
+
+func TestWriterCustodyCheckpointBindsSchemaWithSameJournalRows(t *testing.T) {
+	ctx := t.Context()
+	_, journal, _, path := setup(t)
+	lock := makeWriterLock(t)
+	lineage := journal.Lineage()
+	pinBefore, err := InspectWriterCustody(ctx, path, lineage, lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Header, inode, lineage, sequence counters and projected journal rows
+	// remain unchanged. Only the disposable fixture's schema is changed.
+	if _, err := journal.db.ExecContext(ctx, `CREATE TRIGGER fixture_schema_drift AFTER INSERT ON audit BEGIN SELECT 1; END`); err != nil {
+		t.Fatal(err)
+	}
+	pinAfter, err := InspectWriterCustody(ctx, path, lineage, lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pinAfter.JournalInode != pinBefore.JournalInode || pinAfter.Unresolved != pinBefore.Unresolved || pinAfter.CheckpointSHA256 == pinBefore.CheckpointSHA256 {
+		t.Fatalf("schema-only change did not alter its pin: %#v %#v", pinBefore, pinAfter)
+	}
+	if old, err := OpenWriterCustody(ctx, path, lineage, writerPin(lock, pinBefore)); old != nil || !errors.Is(err, ErrWriterCheckpointMismatch) {
+		t.Fatalf("changed schema accepted under original exact pin: %v", err)
+	}
+	if _, err := journal.db.ExecContext(ctx, `ALTER TABLE audit RENAME TO audit_fixture; CREATE VIEW audit AS SELECT * FROM audit_fixture`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := InspectWriterCustody(ctx, path, lineage, lock); !errors.Is(err, ErrWriterCheckpointMismatch) || (got != WriterCheckpoint{}) {
+		t.Fatalf("same-projection view accepted as original table: %+v %v", got, err)
+	}
+}
+
+func TestWriterCustodyRejectsUnexpectedSequenceShape(t *testing.T) {
+	for _, tt := range []struct{ name, edit string }{
+		{"extra-fourth", `INSERT INTO sqlite_sequence(name,seq) VALUES('zz-extra-a',1),('zz-extra-b',2)`},
+		{"duplicate-audit", `INSERT INTO sqlite_sequence(name,seq) VALUES('audit',9)`},
+		{"noninteger", `UPDATE sqlite_sequence SET seq='9' WHERE name='intents'`},
+		{"below-retained", `UPDATE sqlite_sequence SET seq=1 WHERE name='audit'`},
+		{"missing-retained", `DELETE FROM sqlite_sequence WHERE name='intents'`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			manager, journal, remote, path := setup(t)
+			lock := makeWriterLock(t)
+			remote.fail = errors.New("disposable unknown outcome")
+			if _, err := manager.UpdatePool(ctx, requestID, poolID, fingerprint, structPoolPriority(2), "custody sequence fixture"); !errors.Is(err, ErrOutcomeUnknown) {
+				t.Fatal(err)
+			}
+			initial, err := InspectWriterCustody(ctx, path, journal.Lineage(), lock)
+			if err != nil || initial.Unresolved != 1 {
+				t.Fatalf("normal sequences refused: %+v %v", initial, err)
+			}
+			if _, err := journal.db.ExecContext(ctx, tt.edit); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := InspectWriterCustody(ctx, path, journal.Lineage(), lock); got != (WriterCheckpoint{}) || !errors.Is(err, ErrWriterCheckpointMismatch) {
+				t.Fatalf("unexpected sequence shape captured: %+v %v", got, err)
+			}
+			rows, err := journal.Pending(ctx)
+			if err != nil || len(rows) != 1 || rows[0].State != "unknown" {
+				t.Fatalf("inspection modified retained unresolved intent: %+v %v", rows, err)
+			}
+		})
+	}
+}
+
+func TestWriterCustodyAcceptsPreviouslyMigratedV3WithoutMigrating(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(privateJournalDir(t), "legacy.db")
+	lock := makeWriterLock(t)
+	lineage := strings.Repeat("d", 64)
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := strings.NewReplacer(" dispatch_json BLOB,\n", "", "PRAGMA user_version=3;", "PRAGMA user_version=2;").Replace(schema)
+	if _, err := db.ExecContext(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO journal_identity(id,lineage) VALUES(1,?)", lineage); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO binding(id,identity) VALUES(1,?)", remoteFixture().ManagementIdentity()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InspectWriterCustody(ctx, path, lineage, lock); !errors.Is(err, ErrWriterCheckpointMismatch) {
+		t.Fatal("custody accepted active v2", err)
+	}
+	journal, err := OpenJournal(path, lineage) // Deliberate ordinary v2→v3 migration, not performed by custody.
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.Close(); err != nil {
+		t.Fatal(err)
+	}
+	observed, err := InspectWriterCustody(ctx, path, lineage, lock)
+	if err != nil {
+		t.Fatal("legitimately migrated v3 journal not checkpointable", err)
+	}
+	owner, err := OpenWriterCustody(ctx, path, lineage, writerPin(lock, observed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	if err := owner.Check(ctx, owner.Journal()); err != nil {
+		t.Fatal(err)
 	}
 }
