@@ -28,6 +28,7 @@ import (
 
 type custodyProcessSetup struct {
 	Role, DB, Identity, Domain string
+	OfflineGrantFixture        bool
 	Pins                       historyattestation.Pins
 }
 
@@ -42,7 +43,7 @@ func TestGuardedCustodySignerChild(t *testing.T) {
 	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
 	in.DisallowUnknownFields()
 	var setup custodyProcessSetup
-	if err := in.Decode(&setup); err != nil || role != setup.Role {
+	if err := in.Decode(&setup); err != nil || role != setup.Role || (setup.OfflineGrantFixture && role != historyattestation.Controller) {
 		t.Fatal("invalid subprocess fixture setup:", err)
 	}
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
@@ -64,7 +65,11 @@ func TestGuardedCustodySignerChild(t *testing.T) {
 			ctx := context.Background()
 			switch role {
 			case historyattestation.Controller:
-				signed, err = admission.ExportGuardedControllerFixtureHistoryForTest(ctx, setup.DB, setup.Identity, setup.Domain, pins, key)
+				export := admission.ExportGuardedControllerFixtureHistoryForTest
+				if setup.OfflineGrantFixture {
+					export = admission.ExportGuardedOfflineGrantHistoryForTest
+				}
+				signed, err = export(ctx, setup.DB, setup.Identity, setup.Domain, pins, key)
 				if err != nil {
 					t.Fatal("controller fixture export:", err)
 				}
