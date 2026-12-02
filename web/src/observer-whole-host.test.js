@@ -104,3 +104,51 @@ test("stock-only dashboard stays manual until the viewer opts into polling", asy
   await tick();
   assert.equal(requests, 2);
 });
+
+test("actual dashboard clears a held whole-host sample at the earlier lease deadline and on withdrawal", async () => {
+  const html = readFileSync(new URL("../../internal/observerview/dashboard.html", import.meta.url), "utf8");
+  const js = readFileSync(new URL("../../internal/observerview/dashboard.js", import.meta.url), "utf8");
+  const item = () => ({
+    children: [], handlers: {},
+    append(...v) { this.children.push(...v); },
+    replaceChildren() { this.children = []; },
+    addEventListener(k, f) { this.handlers[k] = f; },
+    click() { return this.handlers.click(); },
+  });
+  const ids = Object.fromEntries([...html.matchAll(/ id="([^"]+)"/g)].map(m => [m[1], item()]));
+  ids.token.value = "ab".repeat(32);
+  ids.auto.checked = false;
+  const at = new Date().toISOString();
+  const lease = new Date(Date.now() + 12000).toISOString();
+  let withdrawn = false, requests = 0;
+  const timers = [];
+  vm.runInNewContext(js, {
+    document: {hidden: false, getElementById: id => ids[id], createElement: item},
+    setInterval: () => {}, clearTimeout: () => {},
+    setTimeout: (f, ms) => { timers.push({f, ms}); return timers.length; },
+    fetch: async () => {
+      requests++;
+      return {status: 200, json: async () => ({
+        mode: "observation_only", observed_at: at, whole_hosts: [withdrawn
+          ? {host: "reviewed", status: "unavailable", last_observed_at: at}
+          : {host: "reviewed", status: "partial", last_observed_at: at, sample_expires_at: lease,
+              sample: {available_ram_mib: 40}},
+        ],
+      })};
+    },
+  });
+  await ids.refresh.click();
+  assert.match(ids.headroom.children[0].textContent, /RAM available 40 MiB/);
+  assert.equal(timers.length, 1);
+  assert.ok(timers[0].ms > 0 && timers[0].ms <= 12000);
+  timers[0].f();
+  assert.match(ids.headroom.children[0].textContent, /No current measurement/);
+  assert.doesNotMatch(ids.headroom.children[0].textContent, /40 MiB/);
+  assert.equal(requests, 1);
+  withdrawn = true;
+  await ids.refresh.click();
+  assert.match(ids.headroom.children[0].textContent, /reviewed: unavailable/);
+  assert.doesNotMatch(ids.headroom.children[0].textContent, /40 MiB/);
+  assert.equal(timers.length, 1);
+  assert.equal(requests, 2);
+});
