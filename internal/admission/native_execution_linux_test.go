@@ -49,6 +49,11 @@ func nativeExecutionFixture(t *testing.T, policyDigests ...string) nativeFixture
 
 func nativeExecutionFixtureOnStore(t *testing.T, config Config, s *SQLiteStore, policyDigests ...string) nativeFixture {
 	t.Helper()
+	return nativeExecutionFixtureOnStoreForController(t, config, s, "controller", policyDigests...)
+}
+
+func nativeExecutionFixtureOnStoreForController(t *testing.T, config Config, s *SQLiteStore, controller string, policyDigests ...string) nativeFixture {
+	t.Helper()
 	ctx := context.Background()
 	fence, bindings := bindingFixture(t, s)
 	var descriptor nativeidentity.Descriptor
@@ -152,7 +157,7 @@ func nativeExecutionFixtureOnStore(t *testing.T, config Config, s *SQLiteStore, 
 	if e != nil {
 		t.Fatal(e)
 	}
-	spec := NativeDomainSpec{Controller: "controller", Host: "a", HostBindingSequence: bound.Sequence, DomainID: domain, PolicyDigest: descriptor.PolicyDigest, OwnerClientLeaf: descriptor.OwnerClientLeaf, OwnerServerLeaf: descriptor.OwnerServerLeaf}
+	spec := NativeDomainSpec{Controller: controller, Host: "a", HostBindingSequence: bound.Sequence, DomainID: domain, PolicyDigest: descriptor.PolicyDigest, OwnerClientLeaf: descriptor.OwnerClientLeaf, OwnerServerLeaf: descriptor.OwnerServerLeaf}
 	enrolled, e := s.EnrollNativeDomain(ctx, spec, observation)
 	if e != nil {
 		t.Fatal(e)
