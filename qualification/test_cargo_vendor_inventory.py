@@ -123,6 +123,33 @@ class VendorFilesystemTest(unittest.TestCase):
     def test_real_directory_matches_independently_derived_synthetic_reference(self):
         self.assertEqual(observe(descriptor=self.fd), (inv.ObservedCargoSource(CRATE, VERSION, ARCHIVE, TREE),))
 
+    def test_pinned_cargo_standard_comment_is_informational_only(self):
+        comment = (
+            "This file only protects against accidental modifications. "
+            "It is not a security mechanism and does not protect against malicious changes."
+        )
+        document = json.loads(CHECKSUM)
+        document["$comment"] = comment
+        self.sidecar.write_text(json.dumps(document))
+        self.assertEqual(observe(descriptor=self.fd), (inv.ObservedCargoSource(CRATE, VERSION, ARCHIVE, TREE),))
+
+        for bad in (
+            json.dumps({**document, "$comment": "different"}),
+            json.dumps({**document, "$comment": None}),
+            json.dumps({**document, "unreviewed": 1}),
+            '{"$comment":"duplicate",' + json.dumps(document)[1:],
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.sidecar.write_text(bad)
+                observe(descriptor=self.fd)
+
+        replacement = b"changed payload\n"
+        self.payload.write_bytes(replacement)
+        document["files"]["src/lib.rs"] = sha(replacement)
+        self.sidecar.write_text(json.dumps(document))
+        with self.assertRaisesRegex(ValueError, "independent source pin"):
+            observe(descriptor=self.fd)
+
     def test_modified_file_and_matching_untrusted_sidecar_cannot_replace_review(self):
         replacement = b"changed payload\n"
         self.payload.write_bytes(replacement)
