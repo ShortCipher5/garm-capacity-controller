@@ -3,7 +3,8 @@
 The digest binds selected paths, caller-supplied file hash strings and exact
 link text. It does not verify any file bytes, inode kind, size, mode, owner,
 mount, publisher, version pairing or enclosing artifact approval. Callers must
-independently enforce those properties. This module is not wired into assembly.
+independently enforce those properties. Offline assembly checks that context;
+this helper itself grants no authority to boot or qualify an image.
 """
 import hashlib
 import json

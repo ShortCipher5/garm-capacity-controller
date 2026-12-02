@@ -5,7 +5,7 @@ JSON lock. Never downloads, signs, installs, imports, runs, or configures an
 image. Trust the lock digest only from a separate review channel. The input
 digests are not themselves proof of vendor provenance.
 
-The lock names schema protected-guest-assembly-v1, exact source commit,
+The v1 lock names schema protected-guest-assembly-v1, exact source commit,
 architecture (x86_64 or aarch64), fixed Unix epoch, runner_release, non-root
 runner_uid and runner_gid, runner_bundle_sha256, input_digests (base_rootfs,
 runner_archive, go_toolchain) and files (relative path mapped to sha256 and mode
@@ -24,7 +24,8 @@ has exactly one field, target, matching the staged readlink bytes. Relative
 links may resolve to inventoried regular files or directories (including a
 usr-merge alias such as bin -> usr/bin). Absolutes, root escape, cycles,
 unknown targets, runtime-only paths, and children under a link are refused.
-Init and all runner bundle entries remain pinned regular files. The build
+The init stays a pinned regular file; v1 requires all runner bundle entries to
+be regular. The build
 never follows links, and does not implicitly rewrite absolute distro links. Use trusted caller-selected staging and output ancestors. An
 output directory is exclusive. An I/O failure may leave an incomplete attempt
 without its final receipt. Plain USTAR metadata/rootfs members have fixed epoch,
@@ -52,7 +53,7 @@ The diagnostic compares independently pinned interpreter, library and `DT_NEEDED
 
 ## Stage a reviewed runner archive offline
 
-`python3 stage_runner.py --help` shows the required archive, independently pinned lock hash, and new destination. Only the locked regular `bin/` and `externals/` entries are published. Upstream scripts and credentials are not staged. Use a trusted destination parent. An interruption during publication can leave a partial destination; do not use it as an accepted staging directory or silently retry into it. This program does not fetch, execute, install, or qualify a runner.
+`python3 stage_runner.py --help` shows the required archive, independently pinned lock hash, and new destination. Only locked `bin/` and `externals/` entries are published (v1 regular files only). Upstream scripts and credentials are not staged. Use a trusted destination parent. An interruption during publication can leave a partial destination; do not use it as an accepted staging directory or silently retry into it. This program does not fetch, execute, install, or qualify a runner.
 
 ## Optional offline runner runtime comparison
 
@@ -64,4 +65,41 @@ Staging lock `protected-runner-stage-v2` adds a nonempty `links` object mapping 
 
 Staging lock `protected-runner-stage-v3` permits independently pinned npm scoped files under the two reviewed Node 20 and Node 24 npm prefixes, with a separate exact scope allowlist for each. Scoped directories must be ancestors of pinned regular files; a scope name alone grants no permission to stage a member. The same exact vendor link requirements apply when links are present. Versions 1 and 2 retain their existing behavior.
 
-This is offline staging only. Assembly and PID 1 still require their own coordinated verification before scoped paths and vendor links can be used in a guest. No archive version becomes production eligible through this stage change.
+## Optional unqualified stage-v3 assembly and preflight
+
+This route requires `protected-runner-stage-v3` and an independently reviewed
+`protected-guest-assembly-v3` lock. Stage the approved input into the previously
+absent `opt/actions-runner` directory under the private staged root. Use trusted
+ancestor directories for staging, output, both locks and every preflight input.
+Supply expected SHA-256 values and the expected source commit through the review
+channel rather than computing expected values from the files being checked.
+
+The v3 assembly lock binds `runner_stage_lock_sha256`, `runner_layout_version`
+(`protected-runner-layout/v3`), and `image_profile` (`id`,
+`max_file_bytes`, `max_payload_bytes`, `max_rootfs_members`). Each regular file
+row also has an exact `size`; the runner rows must match the pinned stage
+inventory's sizes, modes, hashes and literal link targets. The scoped runner
+layout has a separate 1 MiB canonical encoding limit shared with the Go format.
+V3 is limited to a reviewed x86_64 profile and does not raise the 512 MiB limits.
+V1 and staged v2 data are not reinterpreted.
+
+```sh
+python3 assemble.py --staged "$STAGED_ROOT" --destination "$ASSEMBLY" \
+  --lock "$ASSEMBLY_LOCK" --expected-lock-sha256 "$ASSEMBLY_LOCK_SHA256" \
+  --expected-commit "$SOURCE_COMMIT" \
+  --runner-stage-lock "$STAGE_LOCK" --expected-runner-stage-lock-sha256 "$STAGE_LOCK_SHA256"
+
+python3 preflight_artifacts.py --assembly "$ASSEMBLY" \
+  --lock "$ASSEMBLY_LOCK" --expected-lock-sha256 "$ASSEMBLY_LOCK_SHA256" \
+  --expected-commit "$SOURCE_COMMIT" \
+  --runner-stage-lock "$STAGE_LOCK" --expected-runner-stage-lock-sha256 "$STAGE_LOCK_SHA256" \
+  --base-rootfs "$BASE_ROOTFS" --runner-archive "$RUNNER_ARCHIVE" --go-toolchain "$GO_TOOLCHAIN" \
+  --expected-rootfs-sha256 "$REVIEWED_ROOTFS_SHA256" --expected-metadata-sha256 "$REVIEWED_METADATA_SHA256"
+```
+
+The receipt binds the exact stage lock, layout version, image profile and
+verified archive bytes. A successful read-only preflight verifies bytes against
+the independent pins. It does not establish vendor signatures or release
+approval, import or execute an artifact, prove PID 1 compatibility, or make a
+guest eligible to boot or deploy. The current positive integration test uses
+only synthetic non-executable fixture data.
