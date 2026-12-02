@@ -209,6 +209,10 @@ type envelope struct {
 }
 
 func (c *Client) request(ctx context.Context, method, path string, query url.Values, input any) (envelope, error) {
+	return c.requestBeforeSource(ctx, method, path, query, input, nil)
+}
+
+func (c *Client) requestBeforeSource(ctx context.Context, method, path string, query url.Values, input any, beforeSource func() bool) (envelope, error) {
 	if c.observer && (input != nil || !observerRoute(method, path, query)) {
 		return envelope{}, ErrUnsupported
 	}
@@ -234,6 +238,9 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 	request.Header.Set("Accept", "application/json")
 	if input != nil {
 		request.Header.Set("Content-Type", "application/json")
+	}
+	if beforeSource != nil && (method != http.MethodGet || !beforeSource()) {
+		return envelope{}, ErrUnsupported
 	}
 	response, err := c.http.Do(request)
 	if err != nil {

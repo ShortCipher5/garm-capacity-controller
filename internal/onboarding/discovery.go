@@ -99,7 +99,10 @@ type DiscoveryResult struct {
 	SuggestedBudget    admission.Resources        `json:"suggested_budget"`
 	Warnings           []string                   `json:"warnings"`
 	Blockers           []string                   `json:"blockers"`
+	origin             incusapi.DiscoveryOriginProof
 }
+
+func (r DiscoveryResult) ConnectionOrigin() incusapi.DiscoveryOriginProof { return r.origin }
 
 // Headroom reserved from detected physical totals before any runner workload:
 // 2 vCPU and 2 GiB RAM for the OS, Incus and other services, plus 10% of disk.
@@ -166,12 +169,16 @@ func (m *Manager) Discover(ctx context.Context, request Request) (DiscoveryResul
 	}
 	result := DiscoveryResult{ConnectionRevision: connectionRevision, Profile: request.ProfileID, ObservedAt: time.Now().UTC(), Identity: DiscoveryIdentity{BindingClass: "not_checked"}, Guests: []GuestView{}, Warnings: []string{}, Blockers: []string{"physical_capacity_scope_unqualified"}}
 
-	result.Identity, record.ObservationAvailable, record.ServerVersion, record.BindingClass = m.discoverIdentity(ctx, source, &result)
+	var bracket incusapi.DiscoveryOriginBracket
+	result.Identity, record.ObservationAvailable, record.ServerVersion, record.BindingClass = m.discoverIdentity(ctx, source, &result, request, &bracket)
 	result.Totals, record.TotalsComplete = m.discoverTotals(ctx, source, &result)
 	guests, unmanaged := m.discoverGuests(ctx, source, &result)
 	result.Guests = guests
 	record.GuestCount, record.UnmanagedGuests = len(guests), unmanaged
 	result.Utilization = m.discoverUtilization(ctx, source, &result)
+	if admission.OnboardingOriginReviewEnabled && connectionRevision > 0 && record.ObservationAvailable {
+		result.origin, _ = bracket.Finish()
+	}
 
 	result.Warnings = append(result.Warnings, "point-in-time snapshot: observations go stale immediately and are not reconciliation evidence")
 	record.Phase = "completed"
@@ -185,14 +192,20 @@ func (m *Manager) Discover(ctx context.Context, request Request) (DiscoveryResul
 	return result, nil
 }
 
-func (m *Manager) discoverIdentity(ctx context.Context, source DiscoverySource, result *DiscoveryResult) (DiscoveryIdentity, bool, string, string) {
+func (m *Manager) discoverIdentity(ctx context.Context, source DiscoverySource, result *DiscoveryResult, request Request, bracket *incusapi.DiscoveryOriginBracket) (DiscoveryIdentity, bool, string, string) {
 	identity := DiscoveryIdentity{BindingClass: "not_checked"}
-	read, cancel := context.WithTimeout(ctx, 5*time.Second)
-	observed, err := source.PhysicalIdentity(read)
-	// An observer returning nil error after cancellation cannot turn an expired
-	// read into an available observation. Check before our cleanup cancel.
-	readErr := read.Err()
-	cancel()
+	var observed incusapi.PhysicalServerIdentity
+	var err, readErr error
+	if client, ok := source.(*incusapi.Client); admission.OnboardingOriginReviewEnabled && result.ConnectionRevision > 0 && ok {
+		*bracket, observed, err = client.BeginDiscoveryOrigin(ctx, request.RequestID, request.ProfileID, result.ConnectionRevision)
+		readErr = ctx.Err()
+	} else {
+		read, cancel := context.WithTimeout(ctx, 5*time.Second)
+		observed, err = source.PhysicalIdentity(read)
+		// Check the request before our cleanup cancellation.
+		readErr = read.Err()
+		cancel()
+	}
 	if err != nil || readErr != nil || !observed.Valid() || !safeVersion(observed.ServerVersion()) {
 		result.Blockers = append(result.Blockers, "authenticated_identity_unavailable")
 		result.Warnings = append(result.Warnings, "stale identity: authenticated identity could not be re-validated this run; previously recorded identity and detection data may be stale")

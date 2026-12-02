@@ -219,7 +219,7 @@ func (h *Handler) serveOnboardingProfileDiscovery(w http.ResponseWriter, r *http
 			fail(http.StatusServiceUnavailable, "discovery review unavailable")
 			return
 		}
-		review, recordErr := h.store.RecordConnectionDiscoveryReview(r.Context(), requestID, parts[0], result.ObservedAt, snapshot, detected, result.ConnectionRevision)
+		review, recordErr := h.store.RecordConnectionDiscoveryReviewWithOrigin(r.Context(), requestID, parts[0], result.ObservedAt, snapshot, detected, result.ConnectionRevision, result.ConnectionOrigin())
 		if recordErr != nil {
 			fail(http.StatusServiceUnavailable, "discovery review unavailable; no enrollment performed")
 			return
