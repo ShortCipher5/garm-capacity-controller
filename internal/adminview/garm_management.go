@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/garmmanagement"
 )
 
 // GarmOverview contains only scoped sanitized settings and journal status, never
@@ -145,6 +146,37 @@ func (h *Handler) serveGarm(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+	if r.URL.Path == "/admin/api/v1/garm/disabled-pool-stage-review" {
+		w.Header().Set("Cache-Control", "no-store")
+		reader, ok := h.garm.(interface {
+			disabledPoolStageReviewEnabled() bool
+			reviewDisabledPoolStage(context.Context) (garmmanagement.DisabledPoolStageReview, error)
+		})
+		if !ok || !reader.disabledPoolStageReviewEnabled() || h.garmWrites {
+			fail(http.StatusNotFound, "disabled-pool stage review unavailable")
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			fail(http.StatusMethodNotAllowed, "GET required")
+			return
+		}
+		if !adminAuthenticated(r, h.tokenHash) {
+			fail(http.StatusUnauthorized, "read token rejected")
+			return
+		}
+		if r.URL.EscapedPath() != r.URL.Path || r.URL.RawQuery != "" || r.URL.ForceQuery || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+			fail(http.StatusBadRequest, "unexpected request input")
+			return
+		}
+		review, err := reader.reviewDisabledPoolStage(ctx)
+		if err != nil {
+			fail(http.StatusServiceUnavailable, "exact disabled-pool stage not verified")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(review)
+		return
+	}
 	if r.URL.Path == "/admin/api/v1/garm" {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", "GET")

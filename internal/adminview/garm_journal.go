@@ -14,12 +14,13 @@ type journalledGarm struct {
 	manager             *garmmanagement.Manager
 	writes              bool
 	pools, repositories map[string]bool
+	stageReview         *garmmanagement.DisabledPoolStageScope
 }
 
 // NewJournalledGarm exposes only the durable journal wrapper, never the raw
 // remote client. Its explicit target allowlists also constrain recorded replays.
-func NewJournalledGarm(manager *garmmanagement.Manager, writes bool, poolIDs, repositoryIDs []string) (GarmManager, error) {
-	if manager == nil || len(poolIDs)+len(repositoryIDs) == 0 || len(poolIDs)+len(repositoryIDs) > 1000 {
+func NewJournalledGarm(manager *garmmanagement.Manager, writes bool, poolIDs, repositoryIDs []string, stageReviews ...garmmanagement.DisabledPoolStageScope) (GarmManager, error) {
+	if manager == nil || len(stageReviews) > 1 || len(poolIDs)+len(repositoryIDs) == 0 || len(poolIDs)+len(repositoryIDs) > 1000 {
 		return nil, ErrConfiguration
 	}
 	adapter := &journalledGarm{manager: manager, writes: writes, pools: map[string]bool{}, repositories: map[string]bool{}}
@@ -29,8 +30,27 @@ func NewJournalledGarm(manager *garmmanagement.Manager, writes bool, poolIDs, re
 	for _, id := range repositoryIDs {
 		adapter.repositories[id] = true
 	}
+	if len(stageReviews) == 1 {
+		scope := stageReviews[0]
+		if writes || !scope.Valid() || !adapter.repositories[scope.RepositoryID] {
+			return nil, ErrConfiguration
+		}
+		adapter.stageReview = &scope
+	}
 	return adapter, nil
 }
+
+func (j *journalledGarm) disabledPoolStageReviewEnabled() bool {
+	return j.stageReview != nil
+}
+
+func (j *journalledGarm) reviewDisabledPoolStage(ctx context.Context) (garmmanagement.DisabledPoolStageReview, error) {
+	if !j.disabledPoolStageReviewEnabled() {
+		return garmmanagement.DisabledPoolStageReview{}, garmapi.ErrManagementDisabled
+	}
+	return j.manager.ReviewDisabledPoolStage(ctx, *j.stageReview)
+}
+
 func (j *journalledGarm) Snapshot(ctx context.Context) (GarmOverview, error) {
 	// Durable status remains visible when remote discovery is unavailable. A read
 	// does not reconcile, clear, replay or otherwise change an unresolved intent.

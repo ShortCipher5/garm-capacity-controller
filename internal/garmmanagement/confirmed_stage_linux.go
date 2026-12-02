@@ -93,6 +93,10 @@ func (m *Manager) confirmedStage(ctx context.Context, id string) (confirmedStage
 // not remote CAS: later/external writers may still act. No admission/route/budget,
 // journal intent or pool allowlist is changed, and no POST/PUT/retry is performed.
 func (m *Manager) ConfirmedDisabledPool(ctx context.Context, requestID string) (DisabledPoolFacts, error) {
+	return m.confirmedDisabledPool(ctx, requestID, nil)
+}
+
+func (m *Manager) confirmedDisabledPool(ctx context.Context, requestID string, scope *DisabledPoolStageScope) (DisabledPoolFacts, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if err := m.enter(ctx); err != nil {
@@ -107,8 +111,11 @@ func (m *Manager) ConfirmedDisabledPool(ctx context.Context, requestID string) (
 	if err != nil {
 		return DisabledPoolFacts{}, err
 	}
+	if scope != nil && (record.stage.RepositoryID != scope.RepositoryID || record.stage.PoolID != scope.PoolID) {
+		return DisabledPoolFacts{}, ErrStagedPoolObservation
+	}
 	observed, err := observer.ObserveDisabledRepoPool(ctx, record.stage.RepositoryID, record.stage.PoolID, record.spec)
-	if err != nil {
+	if err != nil || (scope != nil && observed.ForgeEndpointName != scope.ForgeEndpoint) {
 		return DisabledPoolFacts{}, ErrStagedPoolObservation
 	}
 	current, err := m.confirmedStage(ctx, requestID)
