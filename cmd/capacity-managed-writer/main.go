@@ -22,7 +22,13 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedwriter"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
+
+type writerAnchorConfiguration struct {
+	writeranchor.ClientConfig
+	TLS securefiles.TLSFiles `json:"tls"`
+}
 
 type configuration struct {
 	ReadOnly                       bool                             `json:"read_only"`
@@ -35,6 +41,7 @@ type configuration struct {
 	Journal                        string                           `json:"journal"`
 	JournalLineage                 string                           `json:"journal_lineage"`
 	LocalCustody                   *garmmanagement.WriterCustodyPin `json:"local_custody,omitempty"`
+	WriterAnchor                   *writerAnchorConfiguration       `json:"writer_anchor,omitempty"`
 	Providers                      []string                         `json:"providers"`
 	Pools                          []string                         `json:"pools"`
 	Repositories                   []string                         `json:"repositories"`
@@ -56,6 +63,9 @@ func run(ctx context.Context, args []string) error {
 	d.DisallowUnknownFields()
 	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF {
 		return managedgarm.ErrBoundary
+	}
+	if c.WriterAnchor != nil && (!c.ReadOnly || c.LocalCustody == nil || c.WriterAnchor.Binding.Lineage != c.JournalLineage) {
+		return writeranchor.ErrUnavailable
 	}
 	if c.LocalCustody != nil {
 		// Custody is not GARM mutation authority. Keeping the root config
@@ -97,10 +107,29 @@ func run(ctx context.Context, args []string) error {
 	if (c.SourceInspectorLeaf == "") != (c.SourceInspectorCertificateFile == "") {
 		return managedgarm.ErrBoundary
 	}
+	roles := []*x509.Certificate{clientCert, serverCert, stockCert}
 	if c.SourceInspectorLeaf != "" {
 		inspector, e := readRoleCertificate(c.SourceInspectorCertificateFile, c.SourceInspectorLeaf)
 		if e != nil || !separateRoleKeys(inspector, serverCert, stockCert) || bytes.Equal(inspector.RawSubjectPublicKeyInfo, clientCert.RawSubjectPublicKeyInfo) {
 			return managedgarm.ErrBoundary
+		}
+		roles = append(roles, inspector)
+	}
+	var anchor *writeranchor.Client
+	if c.WriterAnchor != nil {
+		a := c.WriterAnchor
+		for _, path := range []string{a.TLS.CA, a.TLS.Certificate, a.TLS.Key} {
+			if managedgarm.ValidateSupervisorFilePath(path) != nil {
+				return writeranchor.ErrUnavailable
+			}
+		}
+		anchorTLS, err := securefiles.LoadTLS(a.TLS)
+		if err != nil {
+			return writeranchor.ErrUnavailable
+		}
+		anchor, err = writeranchor.NewClient(a.ClientConfig, anchorTLS)
+		if err != nil || !anchor.SeparateRoleKeys(roles...) {
+			return writeranchor.ErrUnavailable
 		}
 	}
 	trust.ClientCAs = trust.RootCAs
@@ -111,7 +140,12 @@ func run(ctx context.Context, args []string) error {
 			return e
 		}
 		defer custody.Close()
-		service, e := managedwriter.NewReadOnlyServiceWithCustody(ctx, c.Boundary, custody, trust, c.ClientLeaf, c.SourceInspectorLeaf, c.Providers, c.Pools, c.Repositories)
+		var service *managedwriter.Service
+		if anchor != nil {
+			service, e = managedwriter.NewReadOnlyServiceWithAnchor(ctx, c.Boundary, custody, anchor, trust, c.ClientLeaf, c.SourceInspectorLeaf, c.Providers, c.Pools, c.Repositories)
+		} else {
+			service, e = managedwriter.NewReadOnlyServiceWithCustody(ctx, c.Boundary, custody, trust, c.ClientLeaf, c.SourceInspectorLeaf, c.Providers, c.Pools, c.Repositories)
+		}
 		if e != nil {
 			return e
 		}
@@ -147,6 +181,12 @@ func configOutsideJournalStorage(config, journal string) bool {
 
 func managedWriterRefusal(err error) string {
 	switch {
+	case errors.Is(err, writeranchor.ErrHeld):
+		return "managed read-only startup refused: independent custodian retains a pending original advance; inspect it without retrying"
+	case errors.Is(err, writeranchor.ErrConflict):
+		return "managed read-only startup refused: independent epoch, journal identity or checkpoint differs; preserve original state"
+	case errors.Is(err, writeranchor.ErrUnavailable):
+		return "managed read-only startup refused: independent custodian unavailable or unverified; no local fallback to an older checkpoint"
 	case errors.Is(err, garmmanagement.ErrWriterCustodyBusy):
 		return "managed read-only startup refused: another local owner holds custody; keep the current journal and listener untouched"
 	case errors.Is(err, garmmanagement.ErrWriterCheckpointMismatch):

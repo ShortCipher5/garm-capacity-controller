@@ -218,22 +218,30 @@ func (w *WriterCustody) Journal() *Journal {
 }
 
 func (w *WriterCustody) Check(ctx context.Context, journal *Journal) error {
+	_, err := w.CheckedCheckpoint(ctx, journal)
+	return err
+}
+
+// CheckedCheckpoint returns the evidence from the actual owned query-only
+// connection only after it matches the separately retained local pin. It is
+// a local point-in-time observation, never permission to mutate.
+func (w *WriterCustody) CheckedCheckpoint(ctx context.Context, journal *Journal) (WriterCheckpoint, error) {
 	if w == nil {
-		return ErrWriterCustodyUnavailable
+		return WriterCheckpoint{}, ErrWriterCustodyUnavailable
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if journal == nil || journal != w.journal || w.lock == nil {
-		return ErrWriterCustodyUnavailable
+		return WriterCheckpoint{}, ErrWriterCustodyUnavailable
 	}
 	observed, err := inspectWriterCheckpoint(ctx, journal.path, journal.lineage, w.lock, journal.file, journal.db)
 	if err != nil {
-		return err
+		return WriterCheckpoint{}, err
 	}
 	if observed.CheckpointSHA256 != w.expected {
-		return ErrWriterCheckpointMismatch
+		return WriterCheckpoint{}, ErrWriterCheckpointMismatch
 	}
-	return nil
+	return observed, nil
 }
 
 func (w *WriterCustody) Close() error {
