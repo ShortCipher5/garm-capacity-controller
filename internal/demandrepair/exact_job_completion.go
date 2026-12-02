@@ -111,7 +111,15 @@ func (s *CIHealthSource) ReadExactJobCompletion(ctx context.Context, garmRepo st
 // fail closed. This is a collection membership check, not an atomic snapshot
 // of all runner assignments or an assertion about work outside the attempt.
 func (s *CIHealthSource) findExactAttemptJob(ctx context.Context, attempt CIAttempt, jobID int64) (ciJobWire, bool, error) {
+	member, _, present, err := s.findExactAttemptJobMember(ctx, attempt, jobID, false)
+	return member, present, err
+}
+
+// The registration receipt, if any, is minted at the page that actually
+// contained the job, not when later pages finish. A scan cannot renew it.
+func (s *CIHealthSource) findExactAttemptJobMember(ctx context.Context, attempt CIAttempt, jobID int64, needActiveReceipt bool) (ciJobWire, CIRunnerAssignmentReceipt, bool, error) {
 	var found ciJobWire
+	var receipt CIRunnerAssignmentReceipt
 	total := -1
 	seen := make(map[int64]bool)
 	for page := 1; page > 0 && page <= CIMaxPages; {
@@ -126,16 +134,23 @@ func (s *CIHealthSource) findExactAttemptJob(ctx context.Context, attempt CIAtte
 			}
 		})
 		if err != nil || duplicate || ctx.Err() != nil || total >= 0 && batch.TotalCount != total {
-			return ciJobWire{}, false, ErrObservation
+			return ciJobWire{}, CIRunnerAssignmentReceipt{}, false, ErrObservation
+		}
+		// The existing completion path does not select a receipt from
+		// the page. Do not add that per-page scan to its processing.
+		if needActiveReceipt {
+			if r, ok := batch.RunnerAssignment(attempt, jobID); ok {
+				receipt = r
+			}
 		}
 		total = batch.TotalCount
 		if batch.NextPage == 0 {
 			if len(seen) != total {
-				return ciJobWire{}, false, ErrObservation
+				return ciJobWire{}, CIRunnerAssignmentReceipt{}, false, ErrObservation
 			}
-			return found, found.ID == jobID, nil
+			return found, receipt, found.ID == jobID, nil
 		}
 		page = batch.NextPage
 	}
-	return ciJobWire{}, false, ErrObservation
+	return ciJobWire{}, CIRunnerAssignmentReceipt{}, false, ErrObservation
 }

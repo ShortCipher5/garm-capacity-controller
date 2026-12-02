@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/jobobserver"
@@ -31,7 +32,7 @@ func observeTerminal(t *testing.T, f *nativeBridgeFixture, repository, permit st
 	// Exercise the exact production-shaped observer in this offline fixture;
 	// the success case still covers legacy discovery and progressive history.
 	strict := f.owner.mode == "journal-ack-lost"
-	var terminal atomic.Bool
+	var terminal, activePage atomic.Bool
 	var membershipConflict atomic.Bool
 	var reads atomic.Int32
 	var block atomic.Bool
@@ -64,11 +65,19 @@ func observeTerminal(t *testing.T, f *nativeBridgeFixture, repository, permit st
 			if !strict {
 				t.Error("legacy observer attempted an exact enrollment read")
 			}
+			if activePage.Load() {
+				json.NewEncoder(w).Encode(map[string]any{"id": 9, "workflow_id": 11, "run_attempt": 1, "repository": map[string]any{"id": 22, "full_name": "example/disposable"}, "run_started_at": started, "status": "in_progress"})
+				return
+			}
 			json.NewEncoder(w).Encode(map[string]any{"id": 9, "workflow_id": 11, "run_attempt": 1, "repository": map[string]any{"id": 22, "full_name": "example/disposable"},
 				"run_started_at": started, "status": "completed", "conclusion": "success"})
 		case "/repos/example/disposable/actions/runs/9/attempts/1/jobs":
 			if !strict {
 				t.Error("legacy observer attempted an exact jobs read")
+			}
+			if activePage.Load() {
+				json.NewEncoder(w).Encode(map[string]any{"total_count": 1, "jobs": []any{map[string]any{"id": 7, "run_id": 9, "run_attempt": 1, "runner_id": 123, "runner_name": "runner-test", "status": "in_progress", "started_at": started}}})
+				return
 			}
 			runner := 123
 			if membershipConflict.Load() {
@@ -158,6 +167,51 @@ func observeTerminal(t *testing.T, f *nativeBridgeFixture, repository, permit st
 		t.Fatalf("positive progress discovery %+v %v", first, e)
 	}
 	reopen()
+	var source *demandrepair.CIHealthSource
+	var counter admission.NativeCounterRegistration
+	var active admission.NativeCounterAssignment
+	if strict {
+		var err error
+		source, err = demandrepair.NewCIHealthSource(github, []demandrepair.CIRepository{{Repository: repo, GitHubID: 22}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := f.s.LookupNativeRunnerBinding(ctx, permit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.OpenNativeCounterRegistration(ctx, permit, "same-name-replacement", source); err == nil {
+			t.Fatal("replacement acquired original registration")
+		}
+		counter, err = f.s.OpenNativeCounterRegistration(ctx, permit, b.ResourceID, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		activePage.Store(true)
+		key := cihealth.JobKey{Attempt: cihealth.AttemptKey{Source: source.SourceID(), RepositoryID: 22, WorkflowID: 11, RunID: 9, Attempt: 1}, JobID: 7}
+		r, err := source.ReadActiveRunnerAssignment(ctx, repository, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		other, err := demandrepair.NewCIHealthSource(github, []demandrepair.CIRepository{{Repository: repo, GitHubID: 22}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := r.Facts(other, repository); ok {
+			t.Fatal("different source instance accepted receipt")
+		}
+		var ok bool
+		active, ok = counter.BindActive(r)
+		facts, current := active.Facts()
+		if !ok || !current || facts.RunnerAgentID != 123 || facts.Job.JobID != 7 || !facts.AttachedAt.After(started) {
+			t.Fatal("active assignment missing or attached retroactively", facts)
+		}
+		activePage.Store(false)
+		completed = time.Now().UTC()
+		f.owner.mu.Lock()
+		f.owner.journalAt = completed
+		f.owner.mu.Unlock()
+	}
 	terminal.Store(true)
 	next, e := observer().Cycle(ctx)
 	if e != nil || next.JobsRecorded != 1 {
@@ -170,11 +224,6 @@ func observeTerminal(t *testing.T, f *nativeBridgeFixture, repository, permit st
 		if _, e = f.s.LookupNativeRootFence(ctx, permit); e == nil {
 			t.Fatal("lost receipt persisted authority")
 		}
-		reopen()
-		source, err := demandrepair.NewCIHealthSource(github, []demandrepair.CIRepository{{Repository: repo, GitHubID: 22}})
-		if err != nil {
-			t.Fatal(err)
-		}
 		key := cihealth.JobKey{Attempt: cihealth.AttemptKey{
 			Source: source.SourceID(), RepositoryID: 22, WorkflowID: 11, RunID: 9, Attempt: 1,
 		}, JobID: 7}
@@ -184,9 +233,40 @@ func observeTerminal(t *testing.T, f *nativeBridgeFixture, repository, permit st
 		if err != nil {
 			t.Fatal(err)
 		}
+		current, err := f.s.JoinCounterCompletion(ctx, counter, receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := current.Facts(); !ok {
+			t.Fatal("missing exact completion join")
+		}
+		if _, ok := active.Facts(); ok {
+			t.Fatal("active interval survived terminal join")
+		}
+		counter.Revoke()
+		if _, ok := current.Facts(); ok {
+			t.Fatal("completion survived registration revocation")
+		}
+		if _, err := f.s.JoinCounterCompletion(ctx, counter, receipt); err == nil {
+			t.Fatal("revoked original registration rejoined")
+		}
+		reopen()
+		// Retest retained historical evidence after restart with a new source
+		// instance and a freshly issued receipt, not the old active handle.
+		source, err = demandrepair.NewCIHealthSource(github, []demandrepair.CIRepository{{Repository: repo, GitHubID: 22}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, err = source.ReadExactJobCompletion(ctx, repository, demandrepair.ExactJobCompletionQuery{Job: key, RunnerID: 123, RunnerName: "runner-test"})
+		if err != nil {
+			t.Fatal(err)
+		}
 		binding, err := f.s.LookupNativeRunnerBinding(ctx, permit)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if _, err := f.s.OpenNativeCounterRegistration(ctx, permit, binding.ResourceID, source); err == nil {
+			t.Fatal("terminal record recreated active registration")
 		}
 		readCount := reads.Load()
 		if _, err := f.s.ObserveCompletedRunner(ctx, permit, "replacement-resource", source, receipt); err == nil {
