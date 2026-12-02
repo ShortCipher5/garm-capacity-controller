@@ -77,6 +77,7 @@ type FakeIncus struct {
 	incarnationDrift bool
 	deleteSettled    bool
 
+	RootReads     atomic.Int32
 	CreatePosts   atomic.Int32
 	Deletes       atomic.Int32
 	DeletePolls   atomic.Int32
@@ -285,6 +286,7 @@ func (f *FakeIncus) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/1.0":
+		f.RootReads.Add(1)
 		f.writeSync(w, f.rootMetadata())
 	case "/1.0/resources":
 		f.ResourceReads.Add(1)
