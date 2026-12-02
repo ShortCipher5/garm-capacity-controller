@@ -37,7 +37,7 @@ func (p *Producer) FreshProbeScope(ctx context.Context) (FreshScope, error) {
 		return FreshScope{}, ErrUnverified
 	}
 	scope := p.freshScope()
-	if !freshProbeActive(ctx, time.Now()) {
+	if !p.freshCustodyActive(ctx, time.Now()) {
 		return FreshScope{}, ErrUnverified
 	}
 	return scope, nil
@@ -46,8 +46,9 @@ func (p *Producer) FreshProbeScope(ctx context.Context) (FreshScope, error) {
 // ReadFreshProbe reads only through the existing held cgroup, checking the
 // same custody, active membership, and local deadline around one read. It
 // never appends to retention or advances its horizon. The new request cutoff
-// does not convert the Producer's existing wall-clock lease or GitHub times
-// into monotonic evidence. Nothing invokes this on an installed path.
+// and independent local monotonic custody cutoff convey no timing relationship
+// with the Producer's legacy wall-clock lease or GitHub-reported times.
+// Nothing invokes this on an installed path.
 func (p *Producer) ReadFreshProbe(ctx context.Context, want FreshScope) (FreshCounters, error) {
 	if p == nil || !freshProbeActive(ctx, time.Now()) || !p.mu.TryLock() {
 		return FreshCounters{}, ErrUnverified
@@ -59,7 +60,7 @@ func (p *Producer) ReadFreshProbe(ctx context.Context, want FreshScope) (FreshCo
 	point, err := Capture(ctx, p.cgroup, "")
 	current := p.freshCurrent(ctx)
 	if err != nil || !current || point.CgroupDev != p.dev || point.CgroupIno != p.ino ||
-		(point.CPUNanos == nil && point.MemoryBytes == nil) || !freshProbeActive(ctx, time.Now()) {
+		(point.CPUNanos == nil && point.MemoryBytes == nil) || !p.freshCustodyActive(ctx, time.Now()) {
 		return FreshCounters{}, ErrUnverified
 	}
 	return FreshCounters{CPU: point.CPUNanos, RAM: point.MemoryBytes}, nil
@@ -68,10 +69,10 @@ func (p *Producer) ReadFreshProbe(ctx context.Context, want FreshScope) (FreshCo
 // Caller owns p.mu. Existing boot and process evidence is owner-observed,
 // not a guest assertion or clock equivalence.
 func (p *Producer) freshCurrent(ctx context.Context) bool {
-	if p.closed || p.stopped || p.cgroup == nil || p.session == nil || !freshProbeActive(ctx, time.Now()) {
+	if p.closed || p.stopped || p.cgroup == nil || p.session == nil || !p.freshCustodyActive(ctx, time.Now()) {
 		return false
 	}
-	if _, ok := p.session.proof(time.Now()); !ok {
+	if _, ok := p.session.proof(time.Now()); !ok || !p.freshCustodyActive(ctx, time.Now()) {
 		return false
 	}
 	dev, ino, err := p.confirmCgroup()
@@ -80,7 +81,20 @@ func (p *Producer) freshCurrent(ctx context.Context) bool {
 		return false
 	}
 	_, ok := p.session.proof(time.Now())
-	return ok && freshProbeActive(ctx, time.Now())
+	return ok && p.freshCustodyActive(ctx, time.Now())
+}
+
+// The local lease is fixed at a successful original custody acquisition and
+// cannot be refreshed by an RPC, wall-clock movement, or a new assignment
+// response. The wall-clock lease and existing origin/epoch gates remain
+// independently necessary, not substitutes for this check.
+func (p *Producer) freshCustodyActive(ctx context.Context, at time.Time) bool {
+	if p.freshOpenedAt == p.freshOpenedAt.Round(0) || at == at.Round(0) ||
+		!freshProbeActive(ctx, at) {
+		return false
+	}
+	elapsed := at.Sub(p.freshOpenedAt)
+	return elapsed >= 0 && elapsed < cihealth.MaxJobResourceWindow
 }
 
 func freshProbeActive(ctx context.Context, at time.Time) bool {
