@@ -39,6 +39,9 @@ func (s *Staged) Finish(ctx context.Context, storage nativezfs.Birth, nativeSHA,
 	if ctx == nil || ctx.Err() != nil || s == nil || s.peer == nil || s.conn == nil || s.partition.recheck(ctx) != nil || !s.peer.Paused() || !hash(nativeSHA) || !hash(quotaHelperSHA) {
 		return nil, ErrCapsule
 	}
+	if !s.optionalProvisioningBirthCurrent(ctx) {
+		return nil, ErrCapsule
+	}
 	if _, e := s.artifacts.Observe(ctx); e != nil {
 		return nil, ErrCapsule
 	}
@@ -103,7 +106,7 @@ func (s *Staged) Finish(ctx context.Context, storage nativezfs.Birth, nativeSHA,
 		conn, err := r.dial(ctx, "unix", "")
 		if err == nil {
 			conn.Close()
-			if r.CheckScope(ctx) == nil {
+			if r.CheckScope(ctx) == nil && s.optionalProvisioningBirthCurrent(ctx) {
 				return r, nil
 			}
 			return nil, ErrCapsule

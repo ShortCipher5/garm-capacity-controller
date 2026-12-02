@@ -127,3 +127,41 @@ Host/root intervention, namespace escape, containment qualification and physical
 deletion remain outside this observation. No release authority is added. Tests
 exercise the exact decision/readback path with a disposable injected backend;
 real guest ioctl and image boot have not been qualified here.
+
+### One-shot listener launch intent (telemetry prerequisite, not qualification)
+
+Only the dedicated protected PID1 writes
+`/var/lib/garm-capacity/<native-resource-uuid>/listener-launch-intent.json`.
+It first validates the owner-delivered manifest and JIT settings, including a
+positive numeric agent ID; verifies the prepared immutable layout and listener
+binary; then exclusively creates the private record and syncs the file and its
+directory **before** attempting the one listener spawn. A missing, invalid,
+partially written or already existing record cannot authorize a retry. The
+record has only the native UUID, exact launch manifest digest, numeric agent ID
+and local observation time. No credentials, workflow or job data are recorded.
+
+The ordinary GARM protected JIT reader already requires a positive numeric
+agent ID; its existing three-file payload is not rewritten. The PID1 entry
+now also refuses a hand-built or legacy payload with no such ID, even if it
+would previously have passed the generic layout codec. It also refuses to
+spawn if the launch intent cannot be durably written. This changes the pinned
+init binary digest: an actual image rollout must rebuild and requalify the image
+and update its protected image policy. No running image is changed here.
+
+This supplies a pre-spawn **intent**, not an exec or a job start. Existing GARM
+protected JIT validation establishes ephemeral configuration and an original
+numeric registration. [GitHub documents that ephemeral runners are assigned
+one job](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#ephemeral-runners-for-autoscaling),
+but that service contract does not identify an actual worker or prove which
+processes occupied this cgroup. The existing GitHub exact job receipt and root
+exit journal are also insufficient: the latter has no acceptance or process
+epoch, and the former arrives after the job starts.
+
+Before exact telemetry can be enabled, the installed owner must authenticate
+this record against the original ledger registration and immutable capsule
+tenure, obtain positive evidence of the sole accepted assignment and its worker
+start/stop within that original tenure, and qualify the protected image and
+kernel containment on a disposable deployment. An authenticated exact GitHub job
+read is still required, even if a local witness claims a job completed. The
+root intent is never a reason to backdate a counter lease, revive a replaced
+runner, infer the unobserved prefix, or relax any teardown or release gate.

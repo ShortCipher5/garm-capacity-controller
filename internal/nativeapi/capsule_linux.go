@@ -27,12 +27,22 @@ func NewCapsule(ctx context.Context, r *nativecapsule.Running, p Policy) (*Clien
 	return newCapsule(ctx, r, p, nil)
 }
 func NewCapsuleWithEgress(ctx context.Context, r *nativecapsule.Running, p Policy, network nativeegress.Birth) (*Client, error) {
-	if ctx == nil || r == nil || r.CheckScope(ctx) != nil || p.spec.Version != PartitionPolicyVersion || p.spec.EgressDigest != network.Policy().Digest() || p.spec.EgressDigest != r.EgressDigest() || network.Record().BirthID != r.BirthID() || network.Recheck(ctx) != nil {
+	if !eligibleCapsuleEgress(ctx, r, p, network) {
 		return nil, ErrNative
 	}
 	return newCapsule(ctx, r, p, &network)
 }
+func eligibleCapsuleEgress(ctx context.Context, r *nativecapsule.Running, p Policy, network nativeegress.Birth) bool {
+	return ctx != nil && r != nil && r.CheckScope(ctx) == nil && p.spec.Version == PartitionPolicyVersion &&
+		p.spec.EgressDigest == network.Policy().Digest() && p.spec.EgressDigest == r.EgressDigest() &&
+		network.Record().BirthID == r.BirthID() && network.Recheck(ctx) == nil
+}
+
 func newCapsule(ctx context.Context, r *nativecapsule.Running, p Policy, network *nativeegress.Birth) (*Client, error) {
+	return constructCapsule(ctx, r, p, network, nil)
+}
+
+func constructCapsule(ctx context.Context, r *nativecapsule.Running, p Policy, network *nativeegress.Birth, preview *anchoredCapsulePreview) (*Client, error) {
 	if ctx == nil || r == nil || !hash(p.Digest()) || r.CheckScope(ctx) != nil || r.BirthID() != p.spec.DomainID || r.NativeSHA256() != p.spec.NativeSHA256 || r.LauncherSHA256() != p.spec.LauncherSHA256 || p.spec.EgressDigest != r.EgressDigest() {
 		return nil, ErrNative
 	}
@@ -51,6 +61,9 @@ func newCapsule(ctx context.Context, r *nativecapsule.Running, p Policy, network
 	if e != nil {
 		return nil, e
 	}
+	if preview != nil && (network == nil || !preview.matches(plan)) {
+		return nil, ErrPolicy
+	}
 	if !r.ClaimClient() {
 		return nil, ErrNative
 	}
@@ -68,6 +81,26 @@ func newCapsule(ctx context.Context, r *nativecapsule.Running, p Policy, network
 			return network.Recheck(ctx)
 		}
 		return nil
+	}
+	if preview != nil {
+		latch, err := r.PinAnchoredProvisioningPreview(ctx, plan.Digest())
+		if err != nil {
+			return nil, ErrNative
+		}
+		success := false
+		defer func() {
+			if !success {
+				latch.Close()
+			}
+		}()
+		if err := resourceBootstrap(ctx, plan, c.http, guard,
+			func(id string) error { return latch.WriteStamp(ctx, id, false) },
+			func(id string) error { return latch.WriteStamp(ctx, id, true) }); err != nil || ctx.Err() != nil {
+			return nil, ErrNative
+		}
+		success = true
+		preview.client, preview.enrolled, preview.latch = c, *network, latch
+		return c, nil
 	}
 	e = resourceBootstrap(ctx, plan, c.http, guard, r.BeginProvisioning, r.FinishProvisioning)
 	if e != nil {

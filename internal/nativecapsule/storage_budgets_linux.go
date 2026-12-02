@@ -31,7 +31,7 @@ func (r *Running) SealStorageBudgets(ctx context.Context, b nativezfs.CategoryBu
 		s.mu.Unlock()
 		return ErrCapsule
 	}
-	if !completedProvisioning(r.staged.directory, r.BirthID()) {
+	if !r.provisioningCompletedForSeal(ctx) {
 		s.mu.Unlock()
 		return ErrCapsule
 	}
@@ -49,6 +49,16 @@ func (r *Running) SealStorageBudgets(ctx context.Context, b nativezfs.CategoryBu
 	}
 	return nil
 }
+
+// Only opted-in births require the original committed descriptor pair here.
+func (r *Running) provisioningCompletedForSeal(ctx context.Context) bool {
+	a := r.staged.provisioningBirth
+	if a.state != nil {
+		return a.verifyCommitted(ctx, "") == nil
+	}
+	return completedProvisioning(r.staged.directory, r.BirthID())
+}
+
 func completedProvisioning(directory, birth string) bool {
 	// These records live only in the original root-controlled fresh birth path;
 	// they are never imported or used to adopt a restarted native daemon.

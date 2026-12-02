@@ -243,7 +243,7 @@ func nativeJobRecord(tx *sql.Tx, permit, state string) (NativeJobRecord, error) 
 	if e != nil || receipt.Record.ResourceID != binding.ResourceID || o.StartedAt.Before(start.ClaimedAt) {
 		return v, ErrNativeJob
 	}
-	if k := o.ExactJob; k != nil && (state != "completed" || k.Attempt.Source == "" || k.Attempt.RepositoryID <= 0 ||
+	if k := o.ExactJob; k != nil && (k.Attempt.Source == "" || k.Attempt.RepositoryID <= 0 ||
 		k.Attempt.WorkflowID <= 0 || k.Attempt.RunID != o.RunID || k.Attempt.Attempt != o.RunAttempt || k.JobID != o.JobID) {
 		return v, ErrNativeJob
 	}
@@ -284,7 +284,7 @@ func (s *SQLiteStore) RecordNativeJob(ctx context.Context, permit string, observ
 		for _, state := range []string{"in_progress", "completed"} {
 			old, e := nativeJobRecord(tx, permit, state)
 			if e == nil {
-				if !sameJob(old.Observation, o) {
+				if !sameJob(old.Observation, o) || (old.Observation.ExactJob != nil && o.ExactJob != nil && *old.Observation.ExactJob != *o.ExactJob) {
 					return ErrConflict
 				}
 				if state == o.Status {

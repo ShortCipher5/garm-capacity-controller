@@ -7,6 +7,8 @@ import (
 	"os"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecapsule"
 )
 
@@ -30,6 +32,24 @@ func (w WorkloadCounterIdentity) StartTicks() uint64       { return w.kernel.Sta
 func (w WorkloadCounterIdentity) Current() bool            { return w.kernel.Current() }
 func (w WorkloadCounterIdentity) OpenWorkload() (int, *os.File, error) {
 	return w.kernel.OpenWorkload()
+}
+
+// WorkloadCgroupIdentity reads the original held workload descriptor, never a
+// path, PID, or name supplied by a caller. No caller receives the descriptor.
+func (w WorkloadCounterIdentity) WorkloadCgroupIdentity() (device, inode uint64, err error) {
+	if !w.identity.Valid() || !w.Current() {
+		return 0, 0, ErrNative
+	}
+	_, fd, err := w.OpenWorkload()
+	if err != nil {
+		return 0, 0, ErrNative
+	}
+	defer fd.Close()
+	var stat unix.Stat_t
+	if unix.Fstat(int(fd.Fd()), &stat) != nil || stat.Ino == 0 || !w.Current() {
+		return 0, 0, ErrNative
+	}
+	return uint64(stat.Dev), uint64(stat.Ino), nil
 }
 
 // ObserveWorkloadCounterIdentity uses the two authenticated instance reads

@@ -19,7 +19,7 @@ type provisioningRecord struct {
 func (r *Running) BeginProvisioning(digest string) error  { return r.provisionRecord(digest, false) }
 func (r *Running) FinishProvisioning(digest string) error { return r.provisionRecord(digest, true) }
 func (r *Running) provisionRecord(digest string, complete bool) error {
-	if r == nil || r.staged == nil || r.staged.peer == nil || !hash(digest) || !r.staged.peer.Executable(r.nativeSHA) {
+	if r == nil || r.staged == nil || r.staged.peer == nil || r.staged.provisioningBirth.state != nil || !hash(digest) || !r.staged.peer.Executable(r.nativeSHA) {
 		return ErrCapsule
 	}
 	if writeProvisionRecord(r.staged.directory, provisioningRecord{1, r.BirthID(), digest}, complete) != nil || !r.staged.peer.Executable(r.nativeSHA) {

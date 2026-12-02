@@ -41,17 +41,25 @@ type launchSpec struct {
 	Start  uint64 `json:"start"`
 	Count  uint64 `json:"count"`
 }
+
+// verifiedLaunchPins records the bytes measured through the exact host tool
+// descriptors supplied to the original launch. It is historical data, not
+// fixture approval, a live credential or native execution authority.
+type verifiedLaunchPins struct{ nspawnSHA256, hostLauncherSHA256 string }
+
 type Staged struct {
-	peer      *capsulepeer.Peer
-	conn      *net.UnixConn
-	birth     nativeids.Record
-	directory string
-	limits    nativeboundary.Observation
-	stageSHA  string
-	imageSHA  string
-	devices   nativedevice.Boundary
-	partition *birthPartition
-	artifacts nativezfs.HostArtifactRoot
+	peer              *capsulepeer.Peer
+	conn              *net.UnixConn
+	birth             nativeids.Record
+	directory         string
+	limits            nativeboundary.Observation
+	stageSHA          string
+	imageSHA          string
+	launchPins        verifiedLaunchPins
+	devices           nativedevice.Boundary
+	partition         *birthPartition
+	artifacts         nativezfs.HostArtifactRoot
+	provisioningBirth provisioningBirthAnchor // private opt-in only
 }
 
 func (s *Staged) Peer() *capsulepeer.Peer {
@@ -73,6 +81,7 @@ func (s *Staged) Close() {
 	if s == nil {
 		return
 	}
+	s.provisioningBirth.Close()
 	if s.conn != nil {
 		s.conn.Close()
 	}
@@ -95,6 +104,10 @@ func StartWithPartition(ctx context.Context, c Configuration, limits nativebound
 	return nil, ErrCapsule // The actual host artifact root is mandatory.
 }
 func startWithArtifacts(ctx context.Context, c Configuration, limits nativeboundary.Observation, devices nativedevice.Boundary, budgets capsulepeer.PartitionSpec, artifacts nativezfs.HostArtifactRoot) (*Staged, error) {
+	return startWithArtifactBirthMode(ctx, c, limits, devices, budgets, artifacts, false)
+}
+
+func startWithArtifactBirthMode(ctx context.Context, c Configuration, limits nativeboundary.Observation, devices nativedevice.Boundary, budgets capsulepeer.PartitionSpec, artifacts nativezfs.HostArtifactRoot, anchored bool) (*Staged, error) {
 	if _, e := artifacts.Observe(ctx); e != nil {
 		return nil, ErrCapsule
 	}
@@ -108,12 +121,12 @@ func startWithArtifacts(ctx context.Context, c Configuration, limits nativebound
 	if e != nil || actual.NamespaceInode() != limits.NamespaceInode() || actual.RootInode() != limits.RootInode() {
 		return nil, ErrCapsule
 	}
-	nspawn, e := pinned(c.Nspawn, c.NspawnSHA256, 128<<20, true)
+	nspawn, measuredNspawn, e := pinnedMeasured(c.Nspawn, c.NspawnSHA256, 128<<20, true)
 	if e != nil {
 		return nil, e
 	}
 	defer nspawn.Close()
-	helper, e := pinned(c.Launcher, c.LauncherSHA256, 128<<20, true)
+	helper, measuredLauncher, e := pinnedMeasured(c.Launcher, c.LauncherSHA256, 128<<20, true)
 	if e != nil {
 		return nil, e
 	}
@@ -136,9 +149,21 @@ func startWithArtifacts(ctx context.Context, c Configuration, limits nativebound
 		return nil, ErrCapsule
 	}
 	directory := filepath.Join(c.StateParent, birth.BirthID)
-	if os.Mkdir(directory, 0700) != nil || syncDir(c.StateParent) != nil {
+	var anchor provisioningBirthAnchor
+	if anchored {
+		anchor, e = createArtifactProvisioningBirthPreview(ctx, artifacts, c.StateParent, birth.BirthID)
+		if e != nil {
+			return nil, e // Do not fall back after any anchored attempt.
+		}
+	} else if os.Mkdir(directory, 0700) != nil || syncDir(c.StateParent) != nil {
 		return nil, ErrCapsule
 	}
+	anchorTransferred := false
+	defer func() {
+		if !anchorTransferred {
+			anchor.Close() // Drop descriptors only; never remove the birth directory.
+		}
+	}()
 	socket := filepath.Join(directory, "bootstrap.sock")
 	if len(socket) >= 104 {
 		return nil, ErrCapsule
@@ -188,7 +213,7 @@ func startWithArtifacts(ctx context.Context, c Configuration, limits nativebound
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
-	if ctx.Err() != nil || cmd.Start() != nil {
+	if ctx.Err() != nil || (anchored && !anchor.currentDirectory(ctx)) || cmd.Start() != nil {
 		return nil, ErrCapsule
 	}
 	// No CommandContext: cancellation must never kill a surviving native domain.
@@ -236,13 +261,19 @@ func startWithArtifacts(ctx context.Context, c Configuration, limits nativebound
 			return nil, ErrCapsule
 		}
 		conn.SetDeadline(time.Time{})
-		if partition.recheck(ctx) != nil {
+		if partition.recheck(ctx) != nil || (anchored && !anchor.currentDirectory(ctx)) {
 			peer.Close()
 			conn.Close()
 			return nil, ErrCapsule
 		}
 		partitionOK = true
-		return &Staged{peer: peer, conn: conn, birth: birth, directory: directory, limits: limits, stageSHA: c.StageSHA256, imageSHA: c.ImageSHA256, devices: devices, partition: partition, artifacts: artifacts}, nil
+		anchorTransferred = true
+		return &Staged{
+			peer: peer, conn: conn, birth: birth, directory: directory, limits: limits,
+			stageSHA: c.StageSHA256, imageSHA: c.ImageSHA256,
+			launchPins: verifiedLaunchPins{nspawnSHA256: measuredNspawn, hostLauncherSHA256: measuredLauncher},
+			devices:    devices, partition: partition, artifacts: artifacts, provisioningBirth: anchor,
+		}, nil
 	}
 }
 func pidLive(fd int) bool {
@@ -295,29 +326,65 @@ func secure(path string, dir bool) error {
 	return nil
 }
 func pinned(path, digest string, max int64, executable bool) (*os.File, error) {
+	f, _, err := pinnedMeasured(path, digest, max, executable)
+	return f, err
+}
+
+func pinnedMeasured(path, digest string, max int64, executable bool) (*os.File, string, error) {
 	if !hash(digest) || secure(path, false) != nil {
-		return nil, ErrCapsule
+		return nil, "", ErrCapsule
 	}
 	fd, e := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if e != nil {
-		return nil, ErrCapsule
+		return nil, "", ErrCapsule
 	}
 	f := os.NewFile(uintptr(fd), path)
-	st, e := f.Stat()
-	if e != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > max || (executable && st.Mode().Perm()&0111 == 0) {
+	measured, e := measurePinnedDescriptor(f, digest, max, executable)
+	if e != nil {
 		f.Close()
-		return nil, ErrCapsule
-	}
-	h := sha256.New()
-	if _, e = io.Copy(h, f); e != nil || hex.EncodeToString(h.Sum(nil)) != digest {
-		f.Close()
-		return nil, ErrCapsule
+		return nil, "", ErrCapsule
 	}
 	if _, e = f.Seek(0, 0); e != nil {
 		f.Close()
-		return nil, ErrCapsule
+		return nil, "", ErrCapsule
 	}
-	return f, nil
+	return f, measured, nil
+}
+
+// The returned digest is computed from the opened object, never copied from
+// configuration. Read a bounded size and reject identity or metadata drift.
+func measurePinnedDescriptor(f *os.File, digest string, max int64, executable bool) (string, error) {
+	if f == nil || !hash(digest) {
+		return "", ErrCapsule
+	}
+	before, e := f.Stat()
+	if e != nil || !before.Mode().IsRegular() || before.Size() <= 0 || before.Size() > max ||
+		(executable && before.Mode().Perm()&0111 == 0) {
+		return "", ErrCapsule
+	}
+	first, ok := before.Sys().(*syscall.Stat_t)
+	if !ok {
+		return "", ErrCapsule
+	}
+	h := sha256.New()
+	n, e := io.Copy(h, io.NewSectionReader(f, 0, before.Size()))
+	if e != nil || n != before.Size() {
+		return "", ErrCapsule
+	}
+	after, e := f.Stat()
+	if e != nil {
+		return "", ErrCapsule
+	}
+	last, ok := after.Sys().(*syscall.Stat_t)
+	if !ok || !os.SameFile(before, after) || before.Size() != after.Size() || before.Mode() != after.Mode() ||
+		first.Mtim != last.Mtim || first.Ctim != last.Ctim {
+		return "", ErrCapsule
+	}
+	measured := hex.EncodeToString(h.Sum(nil))
+	if measured != digest {
+		return "", ErrCapsule
+	}
+	return measured, nil
 }
 func syncDir(path string) error {
 	f, e := os.Open(path)
