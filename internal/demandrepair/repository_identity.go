@@ -20,6 +20,12 @@ type RepositoryIdentity struct {
 // ObserveRepositoryIdentity reads only the already approved immutable pin and
 // slug. The locator is from local frozen configuration, never an HTTP parameter.
 func (s *CIHealthSource) ObserveRepositoryIdentity(ctx context.Context, locator string) (RepositoryIdentity, error) {
+	return s.ObserveRepositoryIdentityBeforeSource(ctx, locator, nil)
+}
+
+// ObserveRepositoryIdentityBeforeSource permits a trusted local caller to
+// decline this fixed GET before token resolution or at its transport boundary.
+func (s *CIHealthSource) ObserveRepositoryIdentityBeforeSource(ctx context.Context, locator string, beforeSource func() bool) (RepositoryIdentity, error) {
 	r, ok := s.enrolled(ctx, locator)
 	if !ok {
 		return RepositoryIdentity{}, ErrObservation
@@ -30,7 +36,7 @@ func (s *CIHealthSource) ObserveRepositoryIdentity(ctx context.Context, locator 
 	defer cancel()
 	at := time.Now().UTC()
 	var ownerID int64
-	err := s.client.readGET(ctx, ciRoot(r), url.Values{}, func(response *http.Response) error {
+	err := s.client.readGETBeforeSource(ctx, ciRoot(r), url.Values{}, func(response *http.Response) error {
 		if response.StatusCode != http.StatusOK {
 			return ErrObservation
 		}
@@ -50,7 +56,7 @@ func (s *CIHealthSource) ObserveRepositoryIdentity(ctx context.Context, locator 
 			return ErrObservation
 		}
 		return nil
-	})
+	}, beforeSource)
 	if err != nil || ctx.Err() != nil {
 		return RepositoryIdentity{}, ErrObservation
 	}

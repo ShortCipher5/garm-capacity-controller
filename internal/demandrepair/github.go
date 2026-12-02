@@ -97,6 +97,10 @@ func (c *GitHubClient) get(ctx context.Context, path string, q url.Values, out a
 // The configured client never follows redirects. Keep the CI rate directive
 // gate held until the callback finishes reading the authenticated response.
 func (c *GitHubClient) readGET(ctx context.Context, path string, q url.Values, read func(*http.Response) error) error {
+	return c.readGETBeforeSource(ctx, path, q, read, nil)
+}
+
+func (c *GitHubClient) readGETBeforeSource(ctx context.Context, path string, q url.Values, read func(*http.Response) error, beforeSource func() bool) error {
 	if c == nil || ctx == nil || ctx.Err() != nil {
 		return ErrObservation
 	}
@@ -108,6 +112,9 @@ func (c *GitHubClient) readGET(ctx context.Context, path string, q url.Values, r
 			return ErrObservation
 		}
 		defer gate.mu.Unlock()
+	}
+	if beforeSource != nil && !beforeSource() {
+		return ErrObservation
 	}
 	token, e := c.resolve(ctx, c.ref)
 	if e != nil || token == "" || len(token) > 16384 || strings.ContainsAny(token, "\r\n") {
@@ -121,6 +128,9 @@ func (c *GitHubClient) readGET(ctx context.Context, path string, q url.Values, r
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2026-03-10")
 	if c.ciRate != nil && (ctx.Err() != nil || !c.ciRate.permitted()) {
+		return ErrObservation
+	}
+	if beforeSource != nil && !beforeSource() {
 		return ErrObservation
 	}
 	res, e := c.http.Do(req)

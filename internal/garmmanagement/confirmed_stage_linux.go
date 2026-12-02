@@ -29,6 +29,10 @@ type DisabledPoolFacts struct {
 type disabledPoolObserver interface {
 	ObserveDisabledRepoPool(context.Context, string, string, garmapi.DisabledPoolSpec) (garmapi.DisabledPoolObservation, error)
 }
+type guardedDisabledPoolObserver interface {
+	ObserveDisabledRepoPoolBeforeSource(context.Context, string, string, garmapi.DisabledPoolSpec, func() bool) (garmapi.DisabledPoolObservation, error)
+}
+
 type confirmedStage struct {
 	stage     StagedPool
 	spec      garmapi.DisabledPoolSpec
@@ -97,6 +101,10 @@ func (m *Manager) ConfirmedDisabledPool(ctx context.Context, requestID string) (
 }
 
 func (m *Manager) confirmedDisabledPool(ctx context.Context, requestID string, scope *DisabledPoolStageScope) (DisabledPoolFacts, error) {
+	return m.confirmedDisabledPoolBeforeSource(ctx, requestID, scope, nil)
+}
+
+func (m *Manager) confirmedDisabledPoolBeforeSource(ctx context.Context, requestID string, scope *DisabledPoolStageScope, beforeSource func() bool) (DisabledPoolFacts, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if err := m.enter(ctx); err != nil {
@@ -114,7 +122,16 @@ func (m *Manager) confirmedDisabledPool(ctx context.Context, requestID string, s
 	if scope != nil && (record.stage.RepositoryID != scope.RepositoryID || record.stage.PoolID != scope.PoolID) {
 		return DisabledPoolFacts{}, ErrStagedPoolObservation
 	}
-	observed, err := observer.ObserveDisabledRepoPool(ctx, record.stage.RepositoryID, record.stage.PoolID, record.spec)
+	var observed garmapi.DisabledPoolObservation
+	if beforeSource == nil {
+		observed, err = observer.ObserveDisabledRepoPool(ctx, record.stage.RepositoryID, record.stage.PoolID, record.spec)
+	} else {
+		guarded, ok := m.remote.(guardedDisabledPoolObserver)
+		if !ok {
+			return DisabledPoolFacts{}, ErrStagedPoolObservation
+		}
+		observed, err = guarded.ObserveDisabledRepoPoolBeforeSource(ctx, record.stage.RepositoryID, record.stage.PoolID, record.spec, beforeSource)
+	}
 	if err != nil || (scope != nil && observed.ForgeEndpointName != scope.ForgeEndpoint) {
 		return DisabledPoolFacts{}, ErrStagedPoolObservation
 	}

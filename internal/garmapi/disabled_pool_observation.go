@@ -23,6 +23,13 @@ type DisabledPoolObservation struct {
 // raw browser endpoint. It works with AllowWrites:false; the supplied token
 // must independently authorize the GET. No upstream permission is granted.
 func (m *ManagementClient) ObserveDisabledRepoPool(ctx context.Context, repositoryID, poolID string, spec DisabledPoolSpec) (DisabledPoolObservation, error) {
+	return m.ObserveDisabledRepoPoolBeforeSource(ctx, repositoryID, poolID, spec, nil)
+}
+
+// ObserveDisabledRepoPoolBeforeSource adds an optional trusted local refusal
+// check after the transport lock and normal scope validation. It can only
+// prevent the same fixed read, never change its destination or authority.
+func (m *ManagementClient) ObserveDisabledRepoPoolBeforeSource(ctx context.Context, repositoryID, poolID string, spec DisabledPoolSpec, beforeSource func() bool) (DisabledPoolObservation, error) {
 	if !m.mu.lockContext(ctx) {
 		return DisabledPoolObservation{}, ErrManagement
 	}
@@ -34,7 +41,7 @@ func (m *ManagementClient) ObserveDisabledRepoPool(ctx context.Context, reposito
 	// Timestamp the read start, not response completion: a delayed source must
 	// not turn an old snapshot into apparently fresh registration evidence.
 	observedAt := time.Now().UTC()
-	fields, err := m.exchange(ctx, http.MethodGet, "/repositories/"+url.PathEscape(repositoryID)+"/pools/"+url.PathEscape(poolID), nil)
+	fields, err := m.exchangeBeforeSource(ctx, http.MethodGet, "/repositories/"+url.PathEscape(repositoryID)+"/pools/"+url.PathEscape(poolID), nil, beforeSource)
 	if err != nil {
 		return DisabledPoolObservation{}, ErrManagement
 	}

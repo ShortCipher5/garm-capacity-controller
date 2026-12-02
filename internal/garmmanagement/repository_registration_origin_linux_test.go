@@ -52,7 +52,7 @@ func (w *registrationWriterFixture) readExact(_ context.Context, id string) (reg
 	return w.readback, w.readErr
 }
 
-func originFixture(t *testing.T, j *Journal, remote *fakeRemote) (*demandobserver.RepositoryIdentityReader, registrationOriginScope, *registrationWriterFixture, *atomic.Int32, *atomic.Int32) {
+func originFixture(t *testing.T, j *Journal, remote interface{ ManagementIdentity() string }) (*demandobserver.RepositoryIdentityReader, registrationOriginScope, *registrationWriterFixture, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
 	var calls, switchAt atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
