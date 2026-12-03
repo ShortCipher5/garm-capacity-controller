@@ -3,14 +3,15 @@
 package offlinestack
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -20,11 +21,14 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/brokerinput"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontroller"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 	common "github.com/cloudbase/garm-provider-common/params"
 )
 
@@ -39,6 +43,14 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 			const controller = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 			const repository = "22222222-2222-4222-8222-222222222222"
 			f := nativeBridgeSetupConfigured(t, mode, controller)
+			var rpc *httptest.Server
+			var stockLeaf, ordinaryLeaf *tls.Config
+			var routes *http.ServeMux
+			if mode == "success" {
+				routes = http.NewServeMux()
+				rpc, stockLeaf, ordinaryLeaf = testsupport.NativeTLS(t, routes)
+				f.auth.ClientFingerprint = offlineStockLeafFingerprint(stockLeaf)
+			}
 			var pending atomic.Bool
 			pool := map[string]any{"id": bridgePool, "repo_id": repository, "provider_name": "stock", "generation": 1, "enabled": true, "max_runners": 1, "min_idle_runners": 0, "tags": []map[string]string{{"name": "linux"}}, "flavor": "small", "image": "prebuilt", "os_type": "linux", "os_arch": "amd64"}
 			instance := map[string]any{"id": "33333333-3333-4333-8333-333333333333", "name": "runner-test", "pool_id": bridgePool, "provider_name": "stock", "agent_id": 123, "status": "creating", "runner_status": "pending"}
@@ -174,7 +186,12 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 			b.MetadataURL = policy.MetadataURL
 			b.InstanceToken = "instance-secret"
 			b.OSType = common.Linux
-			result, e := facade().CreateStockProvider(ctx, b, f.auth)
+			var result common.ProviderInstance
+			if mode == "success" {
+				result = verifyScopedNativeStockTLS(t, ctx, f, facade(), routes, rpc.URL, stockLeaf, ordinaryLeaf, b, &credentialReads)
+			} else {
+				result, e = facade().CreateStockProvider(ctx, b, f.auth)
+			}
 			success := strings.HasPrefix(mode, "retire-") || mode == "success" || mode == "grant-result-lost" || mode == "journal-ack-lost"
 			if success {
 				if e != nil || result.Status != common.InstanceRunning {
@@ -238,4 +255,115 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 			}
 		})
 	}
+}
+
+func offlineStockLeafFingerprint(config *tls.Config) string {
+	sum := sha256.Sum256(config.Certificates[0].Certificate[0])
+	return hex.EncodeToString(sum[:])
+}
+
+func verifyScopedNativeStockTLS(t *testing.T, ctx context.Context, f nativeBridgeFixture, native *gateway.NativeStock, routes *http.ServeMux, endpoint string, stockLeaf, ordinaryLeaf *tls.Config, boot common.BootstrapInstance, credentialReads *atomic.Int32) common.ProviderInstance {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	// Prepared provisioning is OFF. Any unexpected backend call fails this
+	// fixture; only NativeStock may reach the synthetic protected owner.
+	ordinaryFacade, err := gateway.New(ctx, f.s, f.auth.Controller, map[string]gateway.PoolPolicy{
+		f.auth.PoolID: {Host: "a", SizeProfile: "small", Flavor: boot.Flavor, Image: boot.Image,
+			Fingerprint: strings.Repeat("d", 64), Profiles: []string{"runner"}, Type: "container", Arch: common.Amd64},
+	}, map[string]gateway.Backend{"a": struct{ gateway.Backend }{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordinary, err := gatewayrpc.NewHandler(ordinaryFacade, []string{offlineStockLeafFingerprint(ordinaryLeaf)}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := gatewayrpc.StockScope{
+		Controller: f.auth.Controller, PoolID: f.auth.PoolID, ProviderName: f.auth.ProviderName, ClientFingerprint: f.auth.ClientFingerprint,
+	}
+	wrongProvider := scope
+	wrongProvider.ProviderName = "unreviewed-provider"
+	if _, err := gatewayrpc.NewNativeStockHandler(ordinary, native, []gatewayrpc.StockScope{wrongProvider}); err == nil {
+		t.Fatal("native handler accepted a provider outside its original ledger profile")
+	}
+	stock, err := gatewayrpc.NewNativeStockHandler(ordinary, native, []gatewayrpc.StockScope{scope})
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes.Handle("/v1/stock/create", stock)
+	routes.Handle("/", ordinary)
+
+	before, err := f.s.ReadBrokerGrantState(ctx)
+	if err != nil || len(before.Grants) != 1 || before.Grants[0].State != "unused" ||
+		before.Grants[0].Spec.Authority != f.auth || len(before.Reservations) != 0 {
+		t.Fatal("expected one exact unspent stock grant", err)
+	}
+	originalReads := credentialReads.Load()
+	wrongPool := boot
+	wrongPool.PoolID = "44444444-4444-4444-8444-444444444444"
+	cases := []struct {
+		name, path string
+		leaf       *tls.Config
+		bootstrap  common.BootstrapInstance
+	}{
+		{"wrong pool", "/v1/stock/create", stockLeaf, wrongPool},
+		{"ordinary leaf on stock", "/v1/stock/create", ordinaryLeaf, boot},
+		{"stock leaf on prepared", "/v1/create", stockLeaf, boot},
+		{"disabled ordinary CREATE", "/v1/create", ordinaryLeaf, boot},
+	}
+	for _, tc := range cases {
+		raw, err := json.Marshal(tc.bootstrap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+tc.path, bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		transport := &http.Transport{TLSClientConfig: tc.leaf, DisableKeepAlives: true}
+		client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		response, err := client.Do(req)
+		transport.CloseIdleConnections()
+		if err != nil {
+			t.Fatalf("%s did not reach the authenticated role gate: %v", tc.name, err)
+		}
+		response.Body.Close()
+		if response.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: status = %d; want %d", tc.name, response.StatusCode, http.StatusForbidden)
+		}
+	}
+	unspent, err := f.s.ReadBrokerGrantState(ctx)
+	if err != nil || unspent.Sequence != before.Sequence || len(unspent.Grants) != 1 ||
+		unspent.Grants[0].ID != before.Grants[0].ID || unspent.Grants[0].State != "unused" ||
+		len(unspent.Reservations) != 0 || credentialReads.Load() != originalReads {
+		t.Fatal("rejected requests changed the ledger or fetched original bootstrap", err)
+	}
+	f.owner.mu.Lock()
+	noOwnerDispatch := f.owner.createCalls == 0 && f.owner.bootstrapCalls == 0 && f.owner.startCalls == 0
+	f.owner.mu.Unlock()
+	if !noOwnerDispatch {
+		t.Fatal("rejected requests reached the protected owner")
+	}
+
+	client, err := gatewayrpc.NewClient(endpoint, stockLeaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	result, err := client.CreateStockProvider(ctx, boot)
+	if err != nil || result.Status != common.InstanceRunning {
+		t.Fatal("exact enrolled stock leaf did not traverse the protected dispatch", err)
+	}
+	spent, err := f.s.ReadBrokerGrantState(ctx)
+	if err != nil || len(spent.Grants) != 1 || spent.Grants[0].ID != before.Grants[0].ID ||
+		spent.Grants[0].State != "consumed" || spent.Grants[0].RequestKey == "" ||
+		len(spent.Reservations) != 1 || spent.Allocated.Global != before.Allocated.Global {
+		t.Fatal("exact CREATE did not transfer the one existing stock grant without double charge", err)
+	}
+	if _, ok := spent.Reservations[spent.Grants[0].RequestKey]; !ok {
+		t.Fatal("consumed grant does not identify the only committed reservation")
+	}
+	return result
 }
