@@ -24,7 +24,7 @@ type counterRegistrationState struct {
 	ctx                                                  context.Context
 	source                                               *demandrepair.CIHealthSource
 	permit, resource, repository, stockSource, row, pool string
-	githubRepo, runner                                   int64
+	githubRepo, runner, checkRunID                       int64
 	boundAt                                              time.Time
 	job                                                  cihealth.JobKey
 	start, attachedAt                                    time.Time
@@ -40,6 +40,23 @@ type counterRegistrationState struct {
 // The matching resource ID is a ledger join key, not a replacement for an
 // independently held original-workload capability.
 func (s *SQLiteStore) OpenNativeCounterRegistration(ctx context.Context, permit, originalResourceID string, source *demandrepair.CIHealthSource) (NativeCounterRegistration, error) {
+	return s.openNativeCounterRegistration(ctx, permit, originalResourceID, source, 0)
+}
+
+// OpenNativeCounterCheckRunRegistration is the opt-in original registration
+// for an independently pinned pre-step Worker Check Run. BindActive requires
+// the corresponding sealed GitHub receipt on every read of this handle; a
+// numeric Actions job receipt cannot substitute for it. The caller still owns
+// trusted Worker pin provenance and workload custody. This join supplies no
+// clock, sample, runtime authority, or publisher.
+func (s *SQLiteStore) OpenNativeCounterCheckRunRegistration(ctx context.Context, permit, originalResourceID string, source *demandrepair.CIHealthSource, checkRunID int64) (NativeCounterRegistration, error) {
+	if checkRunID <= 0 {
+		return NativeCounterRegistration{}, ErrNativeJob
+	}
+	return s.openNativeCounterRegistration(ctx, permit, originalResourceID, source, checkRunID)
+}
+
+func (s *SQLiteStore) openNativeCounterRegistration(ctx context.Context, permit, originalResourceID string, source *demandrepair.CIHealthSource, checkRunID int64) (NativeCounterRegistration, error) {
 	if s == nil || ctx == nil || ctx.Err() != nil || permit == "" || originalResourceID == "" || source == nil {
 		return NativeCounterRegistration{}, ErrNativeJob
 	}
@@ -76,7 +93,7 @@ func (s *SQLiteStore) OpenNativeCounterRegistration(ctx context.Context, permit,
 	return NativeCounterRegistration{&counterRegistrationState{
 		ctx: ctx, store: s, source: source, permit: permit, resource: b.ResourceID,
 		repository: b.Instance.Repository, stockSource: b.StockSourceIdentity, row: b.Instance.ID, pool: b.Instance.Pool,
-		githubRepo: repoID, runner: b.Runner.RunnerID, boundAt: b.BoundAt,
+		githubRepo: repoID, runner: b.Runner.RunnerID, checkRunID: checkRunID, boundAt: b.BoundAt,
 	}}, nil
 }
 
@@ -95,6 +112,7 @@ func (r NativeCounterRegistration) Revoke() {
 type ActiveCounterAssignmentFacts struct {
 	Job                               cihealth.JobKey
 	RunnerAgentID                     int64
+	CheckRunID                        int64 // zero for a numeric-only registration
 	StartedAt, ObservedAt, AttachedAt time.Time
 }
 
@@ -119,7 +137,13 @@ func (r NativeCounterRegistration) BindActive(receipt demandrepair.ActiveRunnerA
 		return NativeCounterAssignment{}, false
 	}
 	read := func() (ActiveCounterAssignmentFacts, bool) {
-		f, ok := receipt.Facts(s.source, s.repository)
+		var f demandrepair.CIRunnerAssignmentFacts
+		var ok bool
+		if s.checkRunID == 0 {
+			f, ok = receipt.Facts(s.source, s.repository)
+		} else {
+			f, ok = receipt.FactsForCheckRun(s.source, s.repository, s.checkRunID)
+		}
 		if !ok {
 			return ActiveCounterAssignmentFacts{}, false
 		}
@@ -151,7 +175,7 @@ func (s *counterRegistrationState) observe(f demandrepair.CIRunnerAssignmentFact
 		s.attachedAt = time.Now().UTC()
 	}
 	s.job, s.start = key, f.StartedAt
-	return ActiveCounterAssignmentFacts{Job: key, RunnerAgentID: f.RunnerID, StartedAt: f.StartedAt, ObservedAt: f.ObservedAt, AttachedAt: s.attachedAt}, true
+	return ActiveCounterAssignmentFacts{Job: key, RunnerAgentID: f.RunnerID, CheckRunID: s.checkRunID, StartedAt: f.StartedAt, ObservedAt: f.ObservedAt, AttachedAt: s.attachedAt}, true
 }
 
 // JoinCounterCompletion checks the original register and exact #500 completion,

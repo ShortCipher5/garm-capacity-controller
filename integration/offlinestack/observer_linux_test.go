@@ -14,6 +14,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/jobobserver"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ func observeTerminal(t *testing.T, f *nativeBridgeFixture, repository, permit st
 	// Exercise the exact production-shaped observer in this offline fixture;
 	// the success case still covers legacy discovery and progressive history.
 	strict := f.owner.mode == "journal-ack-lost"
+	const workerCheckRunID int64 = 71 // intentionally distinct from Actions job 7
 	var terminal, activePage atomic.Bool
 	var membershipConflict atomic.Bool
 	var reads atomic.Int32
@@ -76,7 +78,8 @@ func observeTerminal(t *testing.T, f *nativeBridgeFixture, repository, permit st
 				t.Error("legacy observer attempted an exact jobs read")
 			}
 			if activePage.Load() {
-				json.NewEncoder(w).Encode(map[string]any{"total_count": 1, "jobs": []any{map[string]any{"id": 7, "run_id": 9, "run_attempt": 1, "runner_id": 123, "runner_name": "runner-test", "status": "in_progress", "started_at": started}}})
+				json.NewEncoder(w).Encode(map[string]any{"total_count": 1, "jobs": []any{map[string]any{"id": 7, "run_id": 9, "run_attempt": 1, "runner_id": 123, "runner_name": "runner-test", "status": "in_progress", "started_at": started,
+					"check_run_url": api + "/repos/example/disposable/check-runs/" + strconv.FormatInt(workerCheckRunID, 10)}}})
 				return
 			}
 			runner := 123
@@ -95,6 +98,8 @@ func observeTerminal(t *testing.T, f *nativeBridgeFixture, repository, permit st
 				"run_url": api + "/repos/example/disposable/actions/runs/9", "status": status, "conclusion": conclusion, "started_at": started, "completed_at": ended}
 			if !strict {
 				job["run_attempt"] = 1
+			} else if activePage.Load() {
+				job["check_run_url"] = api + "/repos/example/disposable/check-runs/" + strconv.FormatInt(workerCheckRunID, 10)
 			}
 			json.NewEncoder(w).Encode(job)
 		default:
@@ -183,7 +188,10 @@ func observeTerminal(t *testing.T, f *nativeBridgeFixture, repository, permit st
 		if _, err := f.s.OpenNativeCounterRegistration(ctx, permit, "same-name-replacement", source); err == nil {
 			t.Fatal("replacement acquired original registration")
 		}
-		counter, err = f.s.OpenNativeCounterRegistration(ctx, permit, b.ResourceID, source)
+		if _, err := f.s.OpenNativeCounterCheckRunRegistration(ctx, permit, b.ResourceID, source, 0); err == nil {
+			t.Fatal("missing Check Run pin opened strict registration")
+		}
+		counter, err = f.s.OpenNativeCounterCheckRunRegistration(ctx, permit, b.ResourceID, source, workerCheckRunID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -200,11 +208,44 @@ func observeTerminal(t *testing.T, f *nativeBridgeFixture, repository, permit st
 		if _, ok := r.Facts(other, repository); ok {
 			t.Fatal("different source instance accepted receipt")
 		}
-		var ok bool
-		active, ok = counter.BindActive(r)
+		legacy, err := f.s.OpenNativeCounterRegistration(ctx, permit, b.ResourceID, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyAssignment, ok := legacy.BindActive(r)
+		if facts, current := legacyAssignment.Facts(); !ok || !current || facts.Job != key || facts.CheckRunID != 0 {
+			t.Fatal("ordinary numeric registration changed", facts)
+		}
+		legacy.Revoke()
+		if _, ok := counter.BindActive(r); ok {
+			t.Fatal("unsealed numeric job receipt downgraded the Check Run registration")
+		}
+
+		// Synthetic pre-step Check Run input, authenticated through the actual
+		// scoped GitHub reader and the original durable registration. This does
+		// not stand in for an installed Worker or measurements.
+		pinned, err := source.ReadActiveRunnerAssignmentForCheckRun(ctx, repository, demandrepair.ActiveRunnerCheckRunQuery{
+			Attempt: key.Attempt, CheckRunID: workerCheckRunID, RunnerID: 123, RunnerName: "runner-test",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrong, err := f.s.OpenNativeCounterCheckRunRegistration(ctx, permit, b.ResourceID, source, workerCheckRunID+1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := wrong.BindActive(pinned); ok {
+			t.Fatal("sealed receipt matched a different Check Run pin")
+		}
+		wrong.Revoke()
+		active, ok = counter.BindActive(pinned)
 		facts, current := active.Facts()
-		if !ok || !current || facts.RunnerAgentID != 123 || facts.Job.JobID != 7 || !facts.AttachedAt.After(started) {
-			t.Fatal("active assignment missing or attached retroactively", facts)
+		if !ok || !current || facts.RunnerAgentID != 123 || facts.Job != key ||
+			facts.CheckRunID != workerCheckRunID || !facts.AttachedAt.After(started) {
+			t.Fatal("exact Check Run assignment missing or attached retroactively", facts)
+		}
+		if _, ok := counter.BindActive(r); ok {
+			t.Fatal("strict active registration accepted later numeric downgrade")
 		}
 		activePage.Store(false)
 		completed = time.Now().UTC()
