@@ -1,0 +1,199 @@
+name: Offline stock GARM wire qualification
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: exact-offline-stock-wire-d7f37dbe
+  cancel-in-progress: false
+jobs:
+  qualification:
+    if: github.repository == 'ShortCipher5/garm-capacity-controller' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Stage reviewed public inputs, then qualify with loopback only
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage=$(/usr/bin/mktemp -d /var/tmp/sw.XXXXXX)
+          cleanup() {
+            if test -d "$stage/mods"; then /bin/chmod -R u+w -- "$stage/mods"; fi
+            /bin/rm -rf -- "$stage"
+          }
+          trap cleanup EXIT
+          test "$(/usr/bin/realpath -- "$stage")" = "$stage"
+          /bin/chmod 0755 "$stage"
+          /usr/bin/install -d -m 0700 "$stage/home" "$stage/preptmp"
+
+          # Public setup only. No checkout action, GitHub token, hooks, Go
+          # toolchain auto-download, persistent cache, or direct module fallback.
+          /usr/bin/env -i PATH=/usr/bin:/bin HOME="$stage/home" TMPDIR="$stage/preptmp" \
+            /bin/bash --noprofile --norc -s -- "$stage" <<'PREP'
+          set -euo pipefail
+          umask 022
+          stage=$1
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1
+          git_cmd=(/usr/bin/git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= -c protocol.allow=never -c protocol.https.allow=always)
+          acquire() {
+            local target=$1 remote=$2 commit=$3 tree=$4
+            "${git_cmd[@]}" init --quiet --template= "$target"
+            "${git_cmd[@]}" -C "$target" fetch --quiet --no-tags --depth=1 "$remote" "$commit"
+            "${git_cmd[@]}" -C "$target" checkout --quiet --detach FETCH_HEAD
+            test "$("${git_cmd[@]}" -C "$target" rev-parse HEAD)" = "$commit"
+            test "$("${git_cmd[@]}" -C "$target" rev-parse 'HEAD^{tree}')" = "$tree"
+          }
+          acquire "$stage/ctrl" https://github.com/ShortCipher5/garm-capacity-controller.git \
+            d7f37dbe1f07811f7fa476597f079dd25ed2914e cd002a1fa6eeac2aaf33f07ba9d96e3befcbf02e
+          acquire "$stage/up" https://github.com/cloudbase/garm.git \
+            fdb779af3b7e467cb71c6a77be2187e41bdfcef8 2de05ca885f21803d32c2130b457a3990642ae27
+          test "$("${git_cmd[@]}" -C "$stage/ctrl" hash-object internal/admission/stock_wire_v022_qualification_linux_test.go)" = \
+            db7dad6fbe0d0f88e767cfbf1c7923439479ca4a
+          test "$("${git_cmd[@]}" -C "$stage/ctrl" hash-object internal/admission/testdata/stock_wire_v022.gotmpl)" = \
+            4539daf40fc224fc85de5edb30c2120cb4f6e138
+
+          test "$(/usr/bin/curl -q --proto '=https' --tlsv1.2 --fail --silent --show-error \
+            --max-time 120 --max-filesize 80000000 --output "$stage/go.tgz" --write-out '%{response_code}' \
+            https://dl.google.com/go/go1.27.4.linux-amd64.tar.gz)" = 200
+          printf '%s  %s\n' 7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840 "$stage/go.tgz" \
+            | /usr/bin/sha256sum --status --check
+          /usr/bin/tar -xzf "$stage/go.tgz" -C "$stage" --no-same-owner --no-same-permissions
+          export GOENV=off GOWORK=off GOTOOLCHAIN=local GOTELEMETRY=off CGO_ENABLED=1
+          export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GOMODCACHE="$stage/mods" GOCACHE="$stage/prepcache"
+          test "$("$stage/go/bin/go" version)" = 'go version go1.27.4 linux/amd64'
+          for repo in "$stage/ctrl" "$stage/up"; do
+            (
+              cd "$repo"
+              "$stage/go/bin/go" mod download all
+              "$stage/go/bin/go" mod verify
+              "${git_cmd[@]}" status --porcelain --untracked-files=all --ignored >"$stage/git-status"
+              test ! -s "$stage/git-status"
+            )
+          done
+          PREP
+
+          # Keep Git's normal exact ownership check intact. Isolate the
+          # unprivileged staging UID, with reviewed inputs remounted read-only.
+          test "$(/usr/bin/id -u)" -gt 0
+          test "$(/usr/bin/id -g)" -gt 0
+          /usr/bin/install -d -m 0700 "$stage/x" "$stage/x/home" "$stage/x/tmp" "$stage/x/cache"
+          cat >"$stage/check.py" <<'PY'
+          import ipaddress
+          import json
+          import os
+          import socket
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          outer_net, outer_mnt, outer_pid, uid, gid, stage = sys.argv[1:]
+          for kind, outer in (("net", outer_net), ("mnt", outer_mnt), ("pid", outer_pid)):
+              if os.readlink(f"/proc/self/ns/{kind}") == outer:
+                  raise SystemExit("isolation namespace missing")
+          if os.readlink("/proc/1/ns/pid") != os.readlink("/proc/self/ns/pid"):
+              raise SystemExit("host process view was not isolated")
+          if min(int(uid), int(gid)) <= 0 or os.getresuid() != (int(uid),) * 3 or os.getresgid() != (int(gid),) * 3 or os.getgroups():
+              raise SystemExit("unexpected test identity")
+          status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
+          if status["NoNewPrivs"].strip() != "1" or any(int(status[k].strip(), 16) for k in (
+              "CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"
+          )):
+              raise SystemExit("test privileges were not dropped")
+          links = json.loads(subprocess.check_output(["/usr/sbin/ip", "-j", "link", "show"]))
+          if [link["ifname"] for link in links] != ["lo"] or "UP" not in links[0]["flags"]:
+              raise SystemExit("unexpected interface")
+          for version in ("-4", "-6"):
+              routes = json.loads(subprocess.check_output(["/usr/sbin/ip", "-j", version, "route", "show", "table", "all"]))
+              for route in routes:
+                  if (route.get("table") != "local" or route.get("dev") != "lo"
+                          or route.get("type") not in ("local", "broadcast")
+                          or any(key in route for key in ("gateway", "via", "nexthops", "multipath"))
+                          or not ipaddress.ip_network(route.get("dst", "0.0.0.0"), strict=False).network_address.is_loopback):
+                      raise SystemExit("unexpected route")
+          mounts = Path("/proc/self/mountinfo").read_text().splitlines()
+          for path in ("/home", "/run", "/tmp"):
+              if not any(line.split()[4] == path and " - tmpfs " in line for line in mounts):
+                  raise SystemExit("host path was not isolated")
+          for path in ("ctrl", "up", "go", "mods"):
+              if not any(row[4] == f"{stage}/{path}" and "ro" in row[5].split(",")
+                         for row in (line.split() for line in mounts)):
+                  raise SystemExit("reviewed input is not read-only")
+          sock_path = Path(os.environ["TMPDIR"]) / "preflight.sock"
+          with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+              conn.bind(str(sock_path))
+              conn.listen(1)
+          sock_path.unlink()
+          with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as conn:
+              conn.bind(("127.0.0.1", 0))
+              conn.listen(1)
+          print("Isolated non-root loopback and pathname socket preflight passed.")
+          PY
+          cat >"$stage/result.py" <<'PY'
+          import json
+          import sys
+
+          package = "github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+          exact = "TestStock022OpaqueProviderWireRoundTrip"
+          test, total = [], []
+          remaining = 8 << 20
+          while line := sys.stdin.buffer.readline((1 << 20) + 1):
+              remaining -= len(line)
+              if remaining < 0 or len(line) > 1 << 20:
+                  raise SystemExit("bounded go test output exceeded")
+              try:
+                  event = json.loads(line)
+              except (ValueError, UnicodeError):
+                  raise SystemExit("invalid go test result") from None
+              if not isinstance(event, dict):
+                  raise SystemExit("invalid go test result")
+              action = event.get("Action")
+              if event.get("Package") != package or action not in ("pass", "skip", "fail"):
+                  continue
+              if event.get("Test") == exact:
+                  test.append(action)
+              elif event.get("Test") is None:
+                  total.append(action)
+          if test != ["pass"] or total != ["pass"]:
+              raise SystemExit("required stock-wire test did not pass exactly once")
+          print("Exact pinned stock-wire fixture passed (offline only; START and DELETE held).")
+          PY
+          cat >"$stage/qualify.sh" <<'TEST'
+          set -euo pipefail
+          /usr/bin/python3 -I "$1/check.py" "$2" "$3" "$4" "$5" "$6" "$1"
+          cd "$1/ctrl"
+          /usr/bin/timeout --kill-after=15s 11m "$1/go/bin/go" test -mod=readonly -json -race -count=1 -timeout=9m \
+            -tags=garm_stock_provider_wire_qualification -run '^TestStock022OpaqueProviderWireRoundTrip$' \
+            ./internal/admission 2>/dev/null | /usr/bin/python3 -I "$1/result.py"
+          TEST
+          /bin/chmod 0644 "$stage/check.py" "$stage/result.py" "$stage/qualify.sh"
+
+          # Stage done: VM-local isolation only. No test work runs as root,
+          # and none can fall back to the runner's normal network namespace.
+          outer_net=$(/usr/bin/readlink /proc/self/ns/net)
+          outer_mnt=$(/usr/bin/readlink /proc/self/ns/mnt)
+          outer_pid=$(/usr/bin/readlink /proc/self/ns/pid)
+          /usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin \
+            /usr/bin/unshare --mount --propagation private --net --pid --mount-proc --fork --kill-child=SIGKILL \
+            /bin/bash --noprofile --norc -s -- "$stage" "$outer_net" "$outer_mnt" "$outer_pid" \
+            "$(/usr/bin/id -u)" "$(/usr/bin/id -g)" <<'ISOLATE'
+          set -euo pipefail
+          stage=$1
+          cd "$stage"
+          /usr/bin/mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs /home
+          /usr/bin/mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs /run
+          /usr/bin/mount -t tmpfs -o mode=1777,nosuid,nodev,noexec tmpfs /tmp
+          for path in ctrl up go mods; do
+            /usr/bin/mount --bind "$stage/$path" "$stage/$path"
+            /usr/bin/mount -o remount,bind,ro "$stage/$path"
+          done
+          /usr/sbin/ip link set lo up
+          test "$5" -gt 0 && test "$6" -gt 0
+          exec /usr/bin/setpriv --reuid="$5" --regid="$6" --clear-groups --no-new-privs \
+            --inh-caps=-all --ambient-caps=-all --bounding-set=-all \
+            /usr/bin/env -i PATH=/usr/bin:/bin HOME="$stage/x/home" TMPDIR="$stage/x/tmp" \
+            GOENV=off GOWORK=off GOTOOLCHAIN=local GOTELEMETRY=off CGO_ENABLED=1 \
+            GOPROXY=off GOSUMDB=off GOMODCACHE="$stage/mods" GOCACHE="$stage/x/cache" \
+            GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0 \
+            GCC_STOCK_WIRE_QUALIFY=1 GCC_STOCK_WIRE_SOURCE="$stage/up" \
+            GCC_STOCK_WIRE_GO="$stage/go/bin/go" GCC_STOCK_WIRE_MODULES="$stage/mods" \
+            /bin/bash --noprofile --norc "$stage/qualify.sh" "$stage" "$2" "$3" "$4" "$5" "$6" </dev/null
+          ISOLATE
