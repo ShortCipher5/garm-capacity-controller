@@ -12,8 +12,8 @@ test("actual observer dashboard distinguishes OS, unavailable pool, stale data a
   ids.token.value=token;
   ids.auto.checked=true;
   const at=new Date().toISOString(), expires=new Date(Date.now()+90000).toISOString();let tick,requests=0;
-  const doc={hidden:false,createElement:item,getElementById:id=>ids[id]};
-  vm.runInNewContext(js,{document:doc,setTimeout:()=>1,clearTimeout:()=>{},setInterval:(fn,ms)=>{assert.equal(ms,30000);tick=fn},fetch:async(path,opts)=>{
+  const doc={addEventListener(){},hidden:false,createElement:item,getElementById:id=>ids[id]};
+  vm.runInNewContext(js,{performance,document:doc,setTimeout:()=>1,clearTimeout:()=>{},setInterval:(fn,ms)=>{assert.equal(ms,30000);tick=fn},fetch:async(path,opts)=>{
     requests++;assert.equal(path,"/admin/api/v1/observer");assert.equal(opts.headers.Authorization,"Bearer "+token);
     return {status:200,json:async()=>({mode:"observation_only",observed_at:at,hosts:[],whole_hosts:[
       {host:"host-a",status:"partial",last_observed_at:at,sample_expires_at:expires,sample:{cpu_idle_basis_points:0,available_ram_mib:40,ram_mib:80}},
@@ -40,7 +40,8 @@ test("raw Incus counters survive missing stock data, stay decimal and expire ind
   let requests = 0;
   const timers = [];
   vm.runInNewContext(js, {
-    document:{hidden:false,getElementById:id=>ids[id],createElement:item},
+    performance,
+    document:{addEventListener(){},hidden:false,getElementById:id=>ids[id],createElement:item},
     setInterval:()=>{},clearTimeout:()=>{},setTimeout:(f,ms)=>{timers.push({f,ms});return 1},
     fetch:async()=> { requests++; return {status:503,json:async()=>({
       mode:"observation_only", observed_at:stamp(now), whole_hosts:[
@@ -84,7 +85,8 @@ test("stock-only dashboard stays manual until the viewer opts into polling", asy
   let requests = 0;
   let tick;
   vm.runInNewContext(js, {
-    document: {hidden: false, getElementById: id => ids[id], createElement: item},
+    performance,
+    document: {addEventListener() {}, hidden: false, getElementById: id => ids[id], createElement: item},
     setInterval: (fn, ms) => { assert.equal(ms, 30000); tick = fn; },
     setTimeout: () => 1,
     clearTimeout: () => {},
@@ -120,10 +122,12 @@ test("actual dashboard clears a held whole-host sample at the earlier lease dead
   ids.auto.checked = false;
   const at = new Date().toISOString();
   const lease = new Date(Date.now() + 12000).toISOString();
-  let withdrawn = false, requests = 0;
+  let withdrawn = false, requests = 0, elapsed = 0, wallElapsed = 0, onVisible;
   const timers = [];
   vm.runInNewContext(js, {
-    document: {hidden: false, getElementById: id => ids[id], createElement: item},
+    Date: class extends Date { static now() { return Date.parse(at) - 600000 + wallElapsed; } },
+    performance: { now: () => elapsed },
+    document: {addEventListener(type, callback) { assert.equal(type, "visibilitychange"); onVisible = callback; }, hidden: false, getElementById: id => ids[id], createElement: item},
     setInterval: () => {}, clearTimeout: () => {},
     setTimeout: (f, ms) => { timers.push({f, ms}); return timers.length; },
     fetch: async () => {
@@ -141,7 +145,8 @@ test("actual dashboard clears a held whole-host sample at the earlier lease dead
   assert.match(ids.headroom.children[0].textContent, /RAM available 40 MiB/);
   assert.equal(timers.length, 1);
   assert.ok(timers[0].ms > 0 && timers[0].ms <= 12000);
-  timers[0].f();
+  wallElapsed = 12000;
+  onVisible(); // Simulate suspend: monotonic time and timers did not advance.
   assert.match(ids.headroom.children[0].textContent, /No current measurement/);
   assert.doesNotMatch(ids.headroom.children[0].textContent, /40 MiB/);
   assert.equal(requests, 1);
@@ -151,4 +156,11 @@ test("actual dashboard clears a held whole-host sample at the earlier lease dead
   assert.doesNotMatch(ids.headroom.children[0].textContent, /40 MiB/);
   assert.equal(timers.length, 1);
   assert.equal(requests, 2);
+
+  withdrawn = false;
+  await ids.refresh.click();
+  assert.match(ids.headroom.children[0].textContent, /40 MiB/);
+  wallElapsed -= 1;
+  onVisible();
+  assert.match(ids.headroom.children[0].textContent, /No current measurement/);
 });
