@@ -387,6 +387,15 @@ func (r *HTTPReader) MatchesReview(review Review) bool {
 // returns the bounded display record only, never an authenticated caller
 // capability, a local descriptor sample or a scaler input.
 func (r *HTTPReader) Read(ctx context.Context, current Review) (DisplayReading, error) {
+	return r.readWithCompletionSample(ctx, current, func() (time.Time, time.Time) {
+		now := time.Now()
+		return now, now.UTC()
+	})
+}
+
+// Only the final sample is injectable for deterministic, real-transport tests.
+// TLS validation and all earlier socket and context clocks remain unchanged.
+func (r *HTTPReader) readWithCompletionSample(ctx context.Context, current Review, completionSample func() (elapsed, wall time.Time)) (DisplayReading, error) {
 	var none DisplayReading
 	current.ExpiresAt = current.ExpiresAt.UTC()
 	if ctx == nil || ctx.Err() != nil || !r.MatchesReview(current) ||
@@ -402,7 +411,10 @@ func (r *HTTPReader) Read(ctx context.Context, current Review) (DisplayReading, 
 	if !valid {
 		return none, ErrHTTPReader
 	}
-	ctx, stop := context.WithDeadline(ctx, absolute)
+	// Preserve the wall cutoff and project it once onto the original
+	// monotonic timeline. Keep the parent context's own deadline in force.
+	elapsedDeadline := started.Add(absolute.Sub(started.Round(0)))
+	ctx, stop := context.WithDeadline(ctx, elapsedDeadline)
 	defer stop()
 	var challenge [32]byte
 	if _, err := rand.Read(challenge[:]); err != nil {
@@ -445,8 +457,8 @@ func (r *HTTPReader) Read(ctx context.Context, current Review) (DisplayReading, 
 		return none, ErrHTTPReader
 	}
 	out, ok := attempt.Accept(current, AuthenticatedPayload{PeerKeySHA256: peer, BodySHA256: sha256.Sum256(raw)}, raw, time.Now())
-	finished := time.Now().UTC()
-	if !ok || ctx.Err() != nil || !finished.Before(absolute) || finished.Before(out.ObservedAt) {
+	elapsed, finished := completionSample()
+	if !ok || ctx.Err() != nil || !elapsed.Before(elapsedDeadline) || !finished.Before(absolute) || finished.Before(out.ObservedAt) {
 		return none, ErrHTTPReader
 	}
 	// A buffered response can finish at or after the socket deadline. Check

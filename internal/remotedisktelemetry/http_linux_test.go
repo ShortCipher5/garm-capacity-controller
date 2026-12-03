@@ -358,3 +358,57 @@ func TestHTTPReaderCertificateCutoffs(t *testing.T) {
 		t.Fatal("certificate cutoff extended a shorter display lease")
 	}
 }
+
+func TestHTTPReaderRejectsBufferedCompletionOutsideEitherClock(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		elapsedDelta, wallDelta time.Duration
+		want bool
+	}{
+		{"live on both clocks", 0, 0, true},
+		{"elapsed expired while wall still current", maxAttempt + time.Second, 0, false},
+		{"wall expired while elapsed still current", 0, 2 * time.Minute, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var hits atomic.Int32
+			var review Review
+			var sample hostinventory.DirFilesystemSample
+			server, trust, review, sample := testHTTPRoute(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				challenge, ok := testedChallenge(t, req)
+				if !ok {
+					return
+				}
+				cur := sample
+				cur.ObservedAt = time.Now().UTC()
+				raw, ok := encode(challenge, cur, review.DirectoryInode, review.ExpiresAt)
+				if !ok {
+					t.Error("cannot encode exact fresh response")
+					return
+				}
+				hits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(raw)
+			}))
+			reader, err := NewHTTPReader(server.URL, review, trust)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var samples int
+			out, err := reader.readWithCompletionSample(t.Context(), review, func() (time.Time, time.Time) {
+				samples++
+				now := time.Now()
+				return now.Add(tt.elapsedDelta), now.UTC().Add(tt.wallDelta)
+			})
+			if hits.Load() != 1 || samples != 1 {
+				t.Fatalf("did not test authenticated response completion: requests=%d samples=%d err=%v", hits.Load(), samples, err)
+			}
+			if tt.want {
+				if err != nil || out.TotalBytes != sample.TotalBytes {
+					t.Fatalf("expected display reading: %+v %v", out, err)
+				}
+			} else if !errors.Is(err, ErrHTTPReader) || out != (DisplayReading{}) {
+				t.Fatalf("expired completion returned data: %+v %v", out, err)
+			}
+		})
+	}
+}
