@@ -1,6 +1,11 @@
+import contextlib
+import io
+import json
 import shutil
+import sys
 import unittest
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 import recipe
 
 
@@ -133,6 +138,105 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(result, ("verified", "configured", "6.0.4"))
         self.assertEqual(calls, ["journal intent", "install packages", "start socket",
                                  "wait daemon", "check helper", "initialize"])
+
+    def bridge_apt_fixture(self):
+        c = SimpleNamespace(
+            version="2.91-1+deb13u2", architecture="amd64", downloadable=True,
+            origins=[SimpleNamespace(trusted=True, origin="Debian", codename="trixie")],
+            record={"SHA256": "a" * 64},
+        )
+        pkg = Mock(name="package", candidate=c, is_installed=False, has_config_files=False,
+                   marked_install=True, marked_delete=False, marked_reinstall=False,
+                   marked_downgrade=False, marked_upgrade=False)
+        pkg.name = "dnsmasq-base"
+        cache = MagicMock(dpkg_journal_dirty=False, req_reinstall_pkgs=[], broken_count=0)
+        cache.__getitem__.return_value = pkg
+        cache.get_changes.return_value = [pkg]
+        return cache, pkg
+
+    def test_readonly_bridge_apt_hint_only_marks_fixed_native_package_in_memory(self):
+        cache, pkg = self.bridge_apt_fixture()
+        apt = SimpleNamespace(Cache=Mock(return_value=cache))
+        cfg = Mock()
+        cfg.find.return_value = "amd64"
+        with patch.dict(sys.modules, {"apt": apt, "apt_pkg": SimpleNamespace(config=cfg)}):
+            self.assertEqual(recipe.read_bridge_apt_hint(),
+                             {"status": "unverified_local_candidate", "version": "2.91-1+deb13u2",
+                              "architecture": "amd64"})
+        apt.Cache.assert_called_once_with(memonly=True)
+        cfg.find.assert_called_once_with("APT::Architecture")
+        cache.__getitem__.assert_called_once_with("dnsmasq-base")
+        pkg.mark_install.assert_called_once_with(auto_fix=False, auto_inst=True)
+        cache.update.assert_not_called()
+        cache.fetch_archives.assert_not_called()
+        cache.commit.assert_not_called()
+
+    def test_bridge_apt_refuses_unreachable_or_additional_changes(self):
+        cache, pkg = self.bridge_apt_fixture()
+        cache.get_changes.return_value = [pkg, Mock(name="additional")]
+        self.assertEqual(recipe.inspect_bridge_apt_cache(cache, "amd64"),
+                         {"status": "additional_changes_require_review"})
+        cache.get_changes.return_value = [pkg]
+        pkg.marked_reinstall = True
+        self.assertEqual(recipe.inspect_bridge_apt_cache(cache, "amd64"),
+                         {"status": "additional_changes_require_review"})
+        pkg.marked_reinstall = False
+        pkg.candidate.origins[0].trusted = False
+        self.assertEqual(recipe.inspect_bridge_apt_cache(cache, "amd64"), {"status": "local_metadata_unavailable"})
+        pkg.candidate.origins[0].trusted = True
+        pkg.candidate.record["SHA256"] = "invalid"
+        self.assertEqual(recipe.inspect_bridge_apt_cache(cache, "amd64"), {"status": "local_metadata_unavailable"})
+        with patch.dict(sys.modules, {"apt": None}):
+            self.assertEqual(recipe.read_bridge_apt_hint(), {"status": "local_metadata_unavailable"})
+
+    def test_bridge_apt_hint_is_withheld_on_identity_state_or_timing_drift(self):
+        paths, _ = pristine_host_api()
+        root = paths[""]
+        root["environment"]["certificate_fingerprint"] = "a" * 64
+        source = Mock(return_value={"status": "local_metadata_unavailable"})
+        known = lambda: ("pristine_missing_dnsmasq", "6.0.4")
+        self.assertEqual(recipe.scoped_bridge_apt_hint(root, "6.0.4", source, known,
+                                                     paths.__getitem__, lambda: 0), source.return_value)
+        source.reset_mock()
+        untrusted = dict(root, auth="untrusted")
+        self.assertIsNone(recipe.scoped_bridge_apt_hint(untrusted, "6.0.4", source, known,
+                                                       paths.__getitem__, lambda: 0))
+        source.assert_not_called()
+        changed = dict(root, environment=dict(root["environment"], certificate_fingerprint="b" * 64))
+        for observe, fetch, clock in (
+                (known, lambda _: changed, lambda: 0),
+                (lambda: ("configured", "6.0.4"), paths.__getitem__, lambda: 0),
+                (known, paths.__getitem__, Mock(side_effect=[0, 2])),
+                (known, paths.__getitem__, Mock(side_effect=[0, 1, 1, 2]))):
+            self.assertIsNone(recipe.scoped_bridge_apt_hint(root, "6.0.4", source, observe, fetch, clock))
+
+    def test_inspect_wire_hint_is_not_an_apply_result(self):
+        paths, _ = pristine_host_api()
+        paths[""]["environment"]["certificate_fingerprint"] = "a" * 64
+        hint = {"status": "unverified_local_candidate", "version": "2.91-1+deb13u2", "architecture": "amd64"}
+        nonce = "1" * 64
+        with (patch.object(recipe.os, "geteuid", return_value=0),
+              patch.object(recipe, "os_supported", return_value=True),
+              patch.object(recipe.os.path, "exists", return_value=True),
+              patch.object(recipe, "api", side_effect=paths.__getitem__),
+              patch.object(shutil, "which", return_value=None),
+              patch.object(recipe, "read_bridge_apt_hint", return_value=hint) as read):
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                recipe.main(["inspect", "", "", nonce])
+            report = json.loads(stdout.getvalue())
+            self.assertEqual(report["bridge_apt_hint"], hint)
+            self.assertEqual(report["state"], "pristine_missing_dnsmasq")
+            self.assertEqual(report["nonce"], nonce)
+            self.assertIs(report["placement_eligible"], False)
+            self.assertNotIn("review_digest", report)
+            self.assertNotIn("server_certificate_sha256", report)
+            read.assert_called_once_with()
+            read.reset_mock()
+            with (patch.object(recipe, "apply", return_value=("changed", "pristine_missing_dnsmasq", "6.0.4")),
+                  contextlib.redirect_stdout(io.StringIO()) as stdout):
+                recipe.main(["apply", "pristine", "6.0.4", nonce])
+            self.assertNotIn("bridge_apt_hint", json.loads(stdout.getvalue()))
+            read.assert_not_called()
 
     def test_configured_nondefault_pool_preserved(self):
         server={"auth":"trusted","environment":{"server":"incus","server_version":"7.0.2","server_clustered":False},"config":{}}

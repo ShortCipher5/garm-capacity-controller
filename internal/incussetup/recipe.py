@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 SOCKET = "/var/lib/incus/unix.socket"
 BASE = "/var/lib/garm-capacity-incus-onboarding"
@@ -149,16 +150,19 @@ def candidate():
         return ""
 
 
-def inspect():
+def inspect(on_missing_bridge_helper=None):
     if not os_supported():
         return "unsupported", ""
     if os.path.exists(SOCKET):
-        state, version = classify(api(""), api("/storage-pools?recursion=1"), api("/profiles/default"), api)
+        server = api("")
+        state, version = classify(server, api("/storage-pools?recursion=1"), api("/profiles/default"), api)
         # Minimal initialization of a pristine daemon creates a managed bridge.
         # For preinstalled Incus, do not approve an initialization that cannot
         # start that bridge, and do not install missing packages on this path.
         # Fresh package installation supplies dnsmasq-base before this recheck.
         if state == "pristine" and not shutil.which("dnsmasq", path=ENV["PATH"]):
+            if on_missing_bridge_helper is not None:
+                on_missing_bridge_helper(server, version)
             return "pristine_missing_dnsmasq", version
         return state, version
     # An unavailable daemon, live LXD or retained database is not "not installed".
@@ -176,6 +180,76 @@ def inspect():
             raise Unknown()
     version = candidate()
     return ("missing", version) if version else ("manual_review", "")
+
+
+def inspect_bridge_apt_cache(cache, architecture):
+    # This is display-only local APT evidence. Marking is in-memory; neither
+    # the one-package projection nor APT's origin flags establish provenance.
+    unavailable = {"status": "local_metadata_unavailable"}
+    if (not re.fullmatch("[a-z0-9][a-z0-9-]{0,31}", architecture) or
+            architecture in ("all", "any", "native", "source")):
+        return unavailable
+    if cache.dpkg_journal_dirty or cache.req_reinstall_pkgs or cache.broken_count:
+        return {"status": "additional_changes_require_review"}
+    p = cache["dnsmasq-base"]
+    c = p.candidate
+    if (p.name != "dnsmasq-base" or not c or not c.downloadable or c.architecture != architecture or
+            not re.fullmatch(r"[0-9][0-9a-zA-Z.+:~-]{0,79}", c.version) or
+            not c.origins or len(c.origins) > 8 or not all(distro_origin(o) for o in c.origins) or
+            not re.fullmatch(r"[a-f0-9]{64}", c.record["SHA256"])):
+        return unavailable
+    if p.is_installed or p.has_config_files:
+        return {"status": "additional_changes_require_review"}
+    p.mark_install(auto_fix=False, auto_inst=True)
+    changes = cache.get_changes()
+    if (cache.broken_count or len(changes) != 1 or changes[0].name != "dnsmasq-base" or
+            not new_distro_dependencies(changes) or changes[0].marked_reinstall or changes[0].marked_delete or
+            changes[0].marked_downgrade or changes[0].marked_upgrade):
+        return {"status": "additional_changes_require_review"}
+    chosen = changes[0].candidate
+    if chosen.version != c.version or chosen.architecture != architecture:
+        return unavailable
+    return {"status": "unverified_local_candidate", "version": c.version, "architecture": architecture}
+
+
+def read_bridge_apt_hint():
+    try:
+        import apt
+        import apt_pkg
+        apt_pkg.config.set("APT::Install-Recommends", "false")
+        apt_pkg.config.set("APT::Install-Suggests", "false")
+        return inspect_bridge_apt_cache(apt.Cache(memonly=True), apt_pkg.config.find("APT::Architecture"))
+    except Exception:
+        # Never expose package database data, errors, stderr, or private source URLs.
+        return {"status": "local_metadata_unavailable"}
+
+
+def bridge_apt_daemon_fingerprint(server, version):
+    env = server.get("environment", {})
+    fp = env.get("certificate_fingerprint", "")
+    if (server.get("auth") != "trusted" or env.get("server") != "incus" or
+            env.get("server_version") != version or not re.fullmatch(r"[a-f0-9]{64}", fp)):
+        return None
+    return fp
+
+
+def scoped_bridge_apt_hint(server, version, source, observe, fetch, clock):
+    # Optional read-only evidence must not survive a changed daemon/state or
+    # the bounded observation window. The SSH request's existing deadline
+    # still controls transport; this is only an explicit acceptance cutoff.
+    deadline = clock() + 2
+    try:
+        original = bridge_apt_daemon_fingerprint(server, version)
+        if original is None:
+            return None
+        hint = source()
+        if clock() >= deadline or observe() != ("pristine_missing_dnsmasq", version):
+            return None
+        if clock() >= deadline or bridge_apt_daemon_fingerprint(fetch(""), version) != original:
+            return None
+        return hint if clock() < deadline else None
+    except Exception:
+        return None
 
 
 def run(argv, env=None):
@@ -417,13 +491,20 @@ def main(args):
         checked_connector(connector)
     if mode not in ("inspect", "apply") or not re.fullmatch("[a-f0-9]{64}", nonce):
         raise Unknown()
+    bridge_hint = None
     if mode == "inspect":
-        result = ("observed", *inspect())
+        def observe_bridge_hint(server, version):
+            nonlocal bridge_hint
+            bridge_hint = scoped_bridge_apt_hint(server, version, read_bridge_apt_hint,
+                                                 inspect, api, time.monotonic)
+        result = ("observed", *inspect(observe_bridge_hint))
     else:
         if expected not in ("missing", "pristine", "configured") or not re.fullmatch(r"[0-9a-zA-Z.+:~-]{0,80}", expected_version):
             raise Unknown()
         result = apply((expected, expected_version), nonce, connector)
     reply = dict(zip(("outcome", "state", "server_version"), result))
+    if bridge_hint is not None:
+        reply["bridge_apt_hint"] = bridge_hint
     if result[1] == "configured":
         env = api("")["environment"]
         fingerprint = env.get("certificate_fingerprint", "")

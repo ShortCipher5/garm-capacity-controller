@@ -39,14 +39,41 @@ type Target struct {
 	AdminFingerprint string              `json:"admin_key_fingerprint"`
 	Bootstrap        *ConnectorBootstrap `json:"-"`
 }
+
+// BridgeAPTHint is a sanitized, display-only observation of the target's APT
+// cache. Even a positive hint does not authenticate Debian metadata, establish
+// the complete transaction, or authorize an install.
+type BridgeAPTHint struct {
+	Status       string `json:"status"`
+	Version      string `json:"version,omitempty"`
+	Architecture string `json:"architecture,omitempty"`
+}
+
+var bridgeAPTHintArchitecture = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+
+func (h BridgeAPTHint) valid() bool {
+	switch h.Status {
+	case "unverified_local_candidate":
+		if h.Architecture == "all" || h.Architecture == "any" || h.Architecture == "native" || h.Architecture == "source" {
+			return false
+		}
+		return pkgVersion.MatchString(h.Version) && bridgeAPTHintArchitecture.MatchString(h.Architecture)
+	case "local_metadata_unavailable", "additional_changes_require_review":
+		return h.Version == "" && h.Architecture == ""
+	default:
+		return false
+	}
+}
+
 type Report struct {
-	DaemonLeaf  []byte `json:"-"`
-	Certificate string `json:"server_certificate_sha256,omitempty"`
-	Outcome     string `json:"outcome"`
-	State       string `json:"state"`
-	Version     string `json:"server_version"`
-	Nonce       string `json:"nonce"`
-	Eligible    *bool  `json:"placement_eligible"`
+	BridgeAPTHint *BridgeAPTHint `json:"bridge_apt_hint,omitempty"`
+	DaemonLeaf    []byte         `json:"-"`
+	Certificate   string         `json:"server_certificate_sha256,omitempty"`
+	Outcome       string         `json:"outcome"`
+	State         string         `json:"state"`
+	Version       string         `json:"server_version"`
+	Nonce         string         `json:"nonce"`
+	Eligible      *bool          `json:"placement_eligible"`
 }
 
 func (t Target) Valid() bool {
@@ -60,6 +87,9 @@ func (t Target) Review(r Report) string {
 }
 func (r Report) Mutable() bool { return r.State == "missing" || r.State == "pristine" }
 func (r Report) valid(mode, nonce string) bool {
+	if r.BridgeAPTHint != nil && (mode != "inspect" || r.State != "pristine_missing_dnsmasq" || !r.BridgeAPTHint.valid()) {
+		return false
+	}
 	if r.Nonce != nonce || r.Eligible == nil || *r.Eligible || len(r.Version) > 80 || (r.State != "missing" && r.Version != "" && !simpleVersion.MatchString(r.Version)) {
 		return false
 	}
