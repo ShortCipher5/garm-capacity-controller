@@ -57,14 +57,16 @@ handle. The private
 journal is prepared explicitly offline and is required before the native stock
 bridge can be constructed; the runtime path stays disabled.
 
-`LookupStockDeleteOriginal` derives the durable-original DELETE read subject
-from that committed binding only, and `StockDeleteBindingRead` joins it to
-independently authenticated current incarnation/ownership evidence for the
-read-only `CheckStockDeleteHandle`. The join identifies the original runner
-only: it holds on a same-name replacement, wrong scope, missing evidence or
-stale authority, and it never enables live DELETE, releases a slot, or treats
-the retained accounting record as proof that the instance and its storage are
-gone. Because protected CREATE evidence does not yet retain an independently
+`StockDeleteBindingRead` joins the committed binding, the ledger's hold/cancel
+state and independently authenticated current incarnation/ownership evidence
+under one admitted read fence — a single read-only transaction over a
+reconciled, fresh ledger that derives the original and the disposition from the
+same snapshot and brackets the current read — for the read-only
+`CheckStockDeleteHandle`. The join identifies the original runner only: it
+holds on a same-name replacement, wrong scope, missing evidence or stale
+authority, and it never enables live DELETE, releases a slot, or treats the
+retained accounting record as proof that the instance and its storage are gone.
+Because protected CREATE evidence does not yet retain an independently
 authenticated physical incarnation generation, the durable subject's
 `Generation` stays empty and every DELETE identity check holds today; the
 protected native owner evidence producer owns that missing marker.
