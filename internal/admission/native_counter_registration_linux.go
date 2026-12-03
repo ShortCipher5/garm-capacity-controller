@@ -33,6 +33,22 @@ type counterRegistrationState struct {
 	revoked                                              bool
 }
 
+// Registration deadlines bound local custody separately from the source
+// receipt's clocks. Do not rely on a cancellation timer to have fired yet.
+func counterRegistrationLive(ctx context.Context) bool {
+	if ctx == nil || ctx.Err() != nil {
+		return false
+	}
+	deadline, bounded := ctx.Deadline()
+	return !bounded || time.Now().Before(deadline)
+}
+
+// currentLocked requires the registration's mutex. It does not call a source
+// or touch the ledger.
+func (s *counterRegistrationState) currentLocked() bool {
+	return !s.revoked && !s.store.closed.Load() && !s.store.poisoned.Load() && counterRegistrationLive(s.ctx)
+}
+
 // OpenNativeCounterRegistration revalidates the immutable, original protected
 // JIT lineage before accepting an independently identified provider resource.
 // This may be opened before assignment. A name, guessed job, arbitrary
@@ -57,7 +73,7 @@ func (s *SQLiteStore) OpenNativeCounterCheckRunRegistration(ctx context.Context,
 }
 
 func (s *SQLiteStore) openNativeCounterRegistration(ctx context.Context, permit, originalResourceID string, source *demandrepair.CIHealthSource, checkRunID int64) (NativeCounterRegistration, error) {
-	if s == nil || ctx == nil || ctx.Err() != nil || permit == "" || originalResourceID == "" || source == nil {
+	if s == nil || !counterRegistrationLive(ctx) || permit == "" || originalResourceID == "" || source == nil {
 		return NativeCounterRegistration{}, ErrNativeJob
 	}
 	var b NativeRunnerBinding
@@ -75,7 +91,7 @@ func (s *SQLiteStore) openNativeCounterRegistration(ctx context.Context, permit,
 		}
 		return nil
 	})
-	if err != nil || b.ResourceID != originalResourceID || b.PermitID != permit || ctx.Err() != nil {
+	if err != nil || b.ResourceID != originalResourceID || b.PermitID != permit || !counterRegistrationLive(ctx) {
 		return NativeCounterRegistration{}, ErrNativeJob
 	}
 	var repoID int64
@@ -87,7 +103,7 @@ func (s *SQLiteStore) openNativeCounterRegistration(ctx context.Context, permit,
 			repoID = repo.GitHubID
 		}
 	}
-	if repoID <= 0 {
+	if repoID <= 0 || !counterRegistrationLive(ctx) {
 		return NativeCounterRegistration{}, ErrNativeJob
 	}
 	return NativeCounterRegistration{&counterRegistrationState{
@@ -137,17 +153,12 @@ func (r NativeCounterRegistration) BindActive(receipt demandrepair.ActiveRunnerA
 		return NativeCounterAssignment{}, false
 	}
 	read := func() (ActiveCounterAssignmentFacts, bool) {
-		var f demandrepair.CIRunnerAssignmentFacts
-		var ok bool
-		if s.checkRunID == 0 {
-			f, ok = receipt.Facts(s.source, s.repository)
-		} else {
-			f, ok = receipt.FactsForCheckRun(s.source, s.repository, s.checkRunID)
-		}
-		if !ok {
-			return ActiveCounterAssignmentFacts{}, false
-		}
-		return s.observe(f)
+		return s.observe(func() (demandrepair.CIRunnerAssignmentFacts, bool) {
+			if s.checkRunID == 0 {
+				return receipt.Facts(s.source, s.repository)
+			}
+			return receipt.FactsForCheckRun(s.source, s.repository, s.checkRunID)
+		})
 	}
 	if _, ok := read(); !ok {
 		return NativeCounterAssignment{}, false
@@ -155,10 +166,16 @@ func (r NativeCounterRegistration) BindActive(receipt demandrepair.ActiveRunnerA
 	return NativeCounterAssignment{read}, true
 }
 
-func (s *counterRegistrationState) observe(f demandrepair.CIRunnerAssignmentFacts) (ActiveCounterAssignmentFacts, bool) {
+func (s *counterRegistrationState) observe(read func() (demandrepair.CIRunnerAssignmentFacts, bool)) (ActiveCounterAssignmentFacts, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.revoked || s.store.closed.Load() || s.store.poisoned.Load() || s.ctx.Err() != nil || f.RepositoryID != s.githubRepo || f.RunnerID != s.runner {
+	if !s.currentLocked() {
+		return ActiveCounterAssignmentFacts{}, false
+	}
+	// Unseal only after reaching the serialized transition. The concrete
+	// assignment receipt performs clock/source checks and no I/O.
+	f, ok := read()
+	if !ok || !s.currentLocked() || f.RepositoryID != s.githubRepo || f.RunnerID != s.runner {
 		return ActiveCounterAssignmentFacts{}, false
 	}
 	key := cihealth.JobKey{Attempt: cihealth.AttemptKey{Source: f.SourceID, RepositoryID: f.RepositoryID, WorkflowID: f.WorkflowID, RunID: f.RunID, Attempt: f.Attempt}, JobID: f.JobID}
@@ -184,7 +201,13 @@ func (s *counterRegistrationState) observe(f demandrepair.CIRunnerAssignmentFact
 // corroborates endpoints only; neither endpoint grants a counter interval.
 func (s *SQLiteStore) JoinCounterCompletion(ctx context.Context, r NativeCounterRegistration, receipt demandrepair.ExactJobCompletion) (CompletedRunnerObservation, error) {
 	b := r.state
-	if s == nil || b == nil || b.store != s || ctx == nil || ctx.Err() != nil {
+	if s == nil || b == nil || b.store != s || !counterRegistrationLive(ctx) {
+		return CompletedRunnerObservation{}, ErrNativeJob
+	}
+	b.mu.Lock()
+	eligible := b.currentLocked() && b.job.JobID != 0
+	b.mu.Unlock()
+	if !eligible || !counterRegistrationLive(ctx) {
 		return CompletedRunnerObservation{}, ErrNativeJob
 	}
 	o, err := s.ObserveCompletedRunner(ctx, b.permit, b.resource, b.source, receipt)
@@ -196,13 +219,15 @@ func (s *SQLiteStore) JoinCounterCompletion(ctx context.Context, r NativeCounter
 		return CompletedRunnerObservation{}, ErrNativeJob
 	}
 	current := func() bool {
-		auth, ok := o.Facts()
-		if !ok || auth != f {
-			return false
-		}
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		if b.revoked || b.store.closed.Load() || b.store.poisoned.Load() || b.ctx.Err() != nil || b.job.JobID == 0 {
+		if !b.currentLocked() || !counterRegistrationLive(ctx) || b.job.JobID == 0 {
+			return false
+		}
+		// As with active assignment, do not carry an unsealed receipt
+		// across the mutex wait or a local custody deadline.
+		auth, ok := o.Facts()
+		if !ok || auth != f || !b.currentLocked() || !counterRegistrationLive(ctx) {
 			return false
 		}
 		if !f.CompletedAt.After(b.attachedAt) || f.Job != b.job || f.RunnerID != b.runner || !f.StartedAt.Equal(b.start) || f.ResourceID != b.resource || f.StockSourceID != b.stockSource || f.StockInstanceUUID != b.row || f.StockPoolUUID != b.pool {
