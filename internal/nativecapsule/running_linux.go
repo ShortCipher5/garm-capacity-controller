@@ -213,7 +213,7 @@ func (r *Running) dial(ctx context.Context, _, _ string) (net.Conn, error) {
 	return c, nil
 }
 func (r *Running) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req == nil || req.URL == nil || req.URL.Scheme != "http" || req.URL.Host != "native.invalid" || req.URL.User != nil || req.Host != "" && req.Host != "native.invalid" || r.CheckScope(req.Context()) != nil {
+	if !capsuleAdminRequestAllowed(req) || r.CheckScope(req.Context()) != nil {
 		return nil, ErrCapsule
 	}
 	return r.transport.RoundTrip(req)
