@@ -3,6 +3,7 @@ import React, {useEffect, useRef, useState} from "react";
 const states = {
   missing: "Incus is absent. Install the Debian 13 Incus package and dependencies, then initialize only if the new daemon is pristine.",
   pristine: "Incus is installed but unconfigured. Run its local minimal initialization. This uses minimal local defaults, not a ZFS requirement. Runner networking is verified separately.",
+  pristine_missing_dnsmasq: "Incus is installed but unconfigured. The managed bridge needs dnsmasq, which is not available on the supported system path. Use your normal host maintenance process to install the signed Debian dnsmasq-base package, then inspect again. No setup change is offered.",
   configured: "An existing default profile has a working root storage pool. Preserve this installation; no change is offered.",
   manual_review: "Existing or partial host state was detected. No automatic change is offered. Check the daemon, pool, profile and previous installation before continuing.",
   unsupported: "OS, init system or Incus major version is outside this recipe. No automatic change is offered."
@@ -45,7 +46,7 @@ export function IncusHostSetup() {
     <button type="button" disabled={busy||target.running} onClick={()=>send("inspect")}>Inspect host without installing</button></>}
     {review&&<><p>{states[review.report.state]} {review.report.server_version&&(review.report.state==="missing"?"Debian package candidate: ":"Daemon version: ")+review.report.server_version+"."}</p>
     {review.report.state==="configured"&&<p>Controller connection: {review.connector_route==="authenticated_same_daemon"?"authenticated and matched to this server via "+review.connector_profile:review.connector_route==="unavailable_or_mismatch"?"could not verify that the configured profile connects to this server":"no verified connector profile supplied"}. Placement is not enabled. {review.connector_route==="authenticated_same_daemon"?<a href="#server-discovery">Continue to server discovery and disabled host enrollment</a>:"Verify the configured connector identity before continuing."}</p>}
-    {review.review_digest&&<><p>Fixed recipe: <code>apt-get install incus=&lt;reviewed Debian package version&gt;</code> only if missing, then <code>incus admin init --minimal</code> only if pristine. No host credentials or custom commands are accepted here. Re-enter the setup token to apply. Installation is a host change; the restricted inventory helper and separate mTLS connector are not elevated by it.</p>
+    {["missing","pristine"].includes(review.report.state)&&review.review_digest&&<><p>Fixed recipe: <code>apt-get install incus=&lt;reviewed Debian package version&gt;</code> only if missing, then <code>incus admin init --minimal</code> only if pristine. No host credentials or custom commands are accepted here. Re-enter the setup token to apply. Installation is a host change; the restricted inventory helper and separate mTLS connector are not elevated by it.</p>
     <label><input type="checkbox" checked={approved} onChange={e=>setApproved(e.target.checked)}/> I approve these host changes for the pinned target above.</label>
     <button type="button" disabled={busy||!approved} onClick={()=>send("apply")}>Apply reviewed Incus setup</button></>}</>}
     {message&&<p role="status">{message}</p>}

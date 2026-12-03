@@ -1,6 +1,18 @@
+import shutil
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import recipe
+
+
+def pristine_host_api():
+    server = {"auth": "trusted", "config": {}, "environment": {
+        "server": "incus", "server_version": "6.0.4", "server_clustered": False}}
+    profile = {"name": "default", "config": {}, "devices": {}}
+    paths = {"": server, "/storage-pools?recursion=1": [], "/profiles/default": profile,
+             "/projects": ["/1.0/projects/default"], "/profiles": ["/1.0/profiles/default"],
+             "/images": [], "/certificates": [], "/instances?all-projects=true": [],
+             "/networks?recursion=1": [], "/projects/default": {"name": "default", "config": {}}}
+    return paths, profile
 
 
 class RecipeTests(unittest.TestCase):
@@ -60,6 +72,67 @@ class RecipeTests(unittest.TestCase):
             recipe.transition(("missing","6.0.4+deb13u1"),lambda:("missing","6.0.4+deb13u1"),fail,fail,Mock())
         with self.assertRaises(recipe.Unknown):
             recipe.transition(("missing","6.0.4+deb13u1"),Mock(side_effect=[("missing","6.0.4+deb13u1"),("manual_review","")]),Mock(),fail,Mock())
+
+    def test_missing_bridge_helper_blocks_pristine_setup_and_rechecks_approval(self):
+        paths, profile = pristine_host_api()
+        install, initialize, journal = Mock(), Mock(), Mock()
+        with (patch.object(recipe, "os_supported", return_value=True),
+              patch.object(recipe.os.path, "exists", return_value=True),
+              patch.object(recipe, "api", side_effect=paths.__getitem__),
+              patch.object(shutil, "which", return_value="/usr/sbin/dnsmasq") as which):
+            approved = recipe.inspect()
+            self.assertEqual(approved, ("pristine", "6.0.4"))
+            which.return_value = None
+            self.assertEqual(recipe.inspect(), ("pristine_missing_dnsmasq", "6.0.4"))
+            self.assertEqual(recipe.transition(approved, recipe.inspect, install, initialize, journal),
+                             ("changed", "pristine_missing_dnsmasq", "6.0.4"))
+            which.assert_called_with("dnsmasq", path=recipe.ENV["PATH"])
+            profile["devices"] = {"root": {"type": "disk", "pool": "existing", "path": "/"}}
+            paths["/storage-pools?recursion=1"] = [{"name": "existing", "status": "Created", "driver": "dir"}]
+            which.reset_mock()
+            self.assertEqual(recipe.inspect(), ("configured", "6.0.4"))
+            which.assert_not_called()
+        for call in (install, initialize, journal):
+            call.assert_not_called()
+
+    def test_missing_daemon_installs_before_rechecking_bridge_helper(self):
+        paths, profile = pristine_host_api()
+        calls = []
+        def available(*args, **kwargs):
+            calls.append("check helper")
+            return "/usr/sbin/dnsmasq" if "start socket" in calls else None
+        def run(argv, env=None):
+            if argv[0] == "/usr/bin/apt-get":
+                self.assertEqual(argv[-2:], ["incus=6.0.4-2+deb13u12", "dnsmasq-base"])
+                calls.append("install packages")
+            elif argv == ["/usr/bin/systemctl", "start", "incus.socket"]:
+                calls.append("start socket")
+            elif argv[:3] == ["/usr/bin/incus", "admin", "waitready"]:
+                calls.append("wait daemon")
+            else:
+                self.fail(argv)
+        def init():
+            calls.append("initialize")
+            profile["devices"] = {"root": {"type": "disk", "pool": "local", "path": "/"}}
+            paths["/storage-pools?recursion=1"] = [{"name": "local", "status": "Created", "driver": "dir"}]
+        with (patch.object(recipe, "os_supported", return_value=True),
+              patch.object(recipe.os.path, "exists", side_effect=lambda path: "start socket" in calls),
+              patch.object(recipe.os.path, "lexists", return_value=False),
+              patch.object(recipe.subprocess, "run", return_value=Mock(returncode=1)),
+              patch.object(recipe, "candidate", return_value="6.0.4-2+deb13u12"),
+              patch.object(recipe, "api", side_effect=paths.__getitem__),
+              patch.object(shutil, "which", side_effect=available),
+              patch.object(recipe.tempfile, "TemporaryDirectory") as temp,
+              patch.object(recipe, "run", side_effect=run)):
+            temp.return_value.__enter__.return_value = "/fixture"
+            approved = recipe.inspect()
+            self.assertEqual(approved, ("missing", "6.0.4-2+deb13u12"))
+            self.assertEqual(calls, [])
+            result = recipe.transition(approved, recipe.inspect, recipe.install, init,
+                                       lambda: calls.append("journal intent"))
+        self.assertEqual(result, ("verified", "configured", "6.0.4"))
+        self.assertEqual(calls, ["journal intent", "install packages", "start socket",
+                                 "wait daemon", "check helper", "initialize"])
 
     def test_configured_nondefault_pool_preserved(self):
         server={"auth":"trusted","environment":{"server":"incus","server_version":"7.0.2","server_clustered":False},"config":{}}

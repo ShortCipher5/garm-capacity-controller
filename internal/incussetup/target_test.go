@@ -25,6 +25,23 @@ func signer(t *testing.T) ssh.Signer {
 	}
 	return k
 }
+func TestIncusSetupBridgePrerequisiteReportIsNotMutable(t *testing.T) {
+	no := false
+	nonce := strings.Repeat("a", 64)
+	report := Report{Nonce: nonce, Outcome: "observed", State: "pristine_missing_dnsmasq", Version: "6.0.4", Eligible: &no}
+	if !report.valid("inspect", nonce) || report.Mutable() {
+		t.Fatal("missing bridge helper must be a valid observation but not an approved setup")
+	}
+	report.Outcome = "changed"
+	if !report.valid("apply", nonce) || report.Mutable() {
+		t.Fatal("missing bridge helper after approval must report changed without making it mutable")
+	}
+	report.Version = ""
+	if report.valid("apply", nonce) {
+		t.Fatal("installed-but-unconfigured state needs a daemon version")
+	}
+}
+
 func TestIncusSetupSSHInspect(t *testing.T) {
 	for _, scenario := range []string{"success", "wrong-pin", "wrong-nonce", "fake-placement", "missing-certificate"} {
 		t.Run(scenario, func(t *testing.T) {

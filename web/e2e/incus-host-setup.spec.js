@@ -48,6 +48,26 @@ test("Add Server reviews the package and never replays a lost installation reply
     {target_id:"testhost",action:"apply",review_digest:digest,confirm_install:true}]);
 });
 
+test("Add Server does not offer minimal initialization without the installed bridge prerequisite",async({page})=>{
+  let observed=0;
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[target]}});
+    expect(route.request().postDataJSON().action).toBe("inspect");
+    const blocked=observed++===0;
+    return route.fulfill({json:{target_id:target.target_id,review_digest:blocked?"":digest,
+      report:{outcome:"observed",state:blocked?"pristine_missing_dnsmasq":"pristine",
+        server_version:"6.0.4",placement_eligible:false}}});
+  });
+  const panel=await open(page);
+  await inspect(panel);
+  await expect(panel.getByText(/needs dnsmasq/)).toContainText("Incus is installed but unconfigured");
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  await inspect(panel);
+  await expect(panel.getByText(/Run its local minimal initialization/)).toBeVisible();
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toBeDisabled();
+  expect(observed).toBe(2);
+});
+
 test("Add Server preserves an existing Incus and distinguishes a matched connector from placement",async({page})=>{
   await page.route("**/admin/api/v1/incus-setup",async route=>{
     if(route.request().method()==="GET")return route.fulfill({json:{targets:[target]}});
