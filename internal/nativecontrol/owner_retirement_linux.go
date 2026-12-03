@@ -16,6 +16,7 @@ import (
 type ownerRetirementStep struct {
 	claim             admission.NativeRetirementClaim
 	operation         nativeapi.RetirementOperation
+	beforeDeleteExit  nativeapi.PIDNamespaceTerminationObservation
 	accepted, current nativeidentity.RetirementOperationRecord
 }
 type ownerRetirement struct {
@@ -53,6 +54,7 @@ func (o *executionOwner) retire(ctx context.Context, in admission.NativeRetireme
 		return "", ErrControl
 	}
 	t := x.retirement
+	var beforeDeleteExit nativeapi.PIDNamespaceTerminationObservation
 	switch step {
 	case admission.NativeRetireStop:
 		if t.stopUsed {
@@ -71,6 +73,9 @@ func (o *executionOwner) retire(ctx context.Context, in admission.NativeRetireme
 		if e != nil || !exit.Terminated() || exit.ResourceID() != in.ResourceID || exit.DomainID() != in.DomainID {
 			return "", ErrControl
 		}
+		// Already required for DELETE. Retain the opaque original evidence
+		// on this attempt only; do not repeat or extend the native reads.
+		beforeDeleteExit = exit
 	default:
 		return "", ErrControl
 	}
@@ -79,7 +84,7 @@ func (o *executionOwner) retire(ctx context.Context, in admission.NativeRetireme
 		return "", ErrControl
 	}
 	record := nativeidentity.RetirementOperationRecord{PermitID: in.PermitID, IntentDigest: claim.IntentDigest, ClaimID: claim.ID, RequestDigest: claim.RequestDigest, DomainID: in.DomainID, PolicyDigest: in.PolicyDigest, NativeName: in.NativeName, ResourceID: in.ResourceID, Dataset: in.Dataset, DatasetGUID: in.DatasetGUID, Step: step, Outcome: "unknown"}
-	s := &ownerRetirementStep{claim: claim, accepted: record, current: record}
+	s := &ownerRetirementStep{claim: claim, accepted: record, current: record, beforeDeleteExit: beforeDeleteExit}
 	if step == admission.NativeRetireStop {
 		t.stop = s
 	} else {

@@ -32,6 +32,7 @@ type ownerExecution struct {
 	startUsed           bool
 	quota               nativeapi.StoppedQuota
 	guest               nativeapi.GuestIncarnation
+	originalIdentity    nativeidentity.IdentityRecord
 	datasetLife         nativeapi.DatasetLifetime
 	reclamation         nativeapi.StorageReclamationTracker
 	reclamationCaptured bool
@@ -225,13 +226,19 @@ func (o *executionOwner) serve(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			p := execution.parent
-			respond(w, 200, nativeidentity.IdentityRecord{
+			original := nativeidentity.IdentityRecord{
 				PermitID: p.Envelope.PermitID, EnvelopeDigest: p.EnvelopeDigest, ParentClaimID: p.ClaimID,
 				DomainID: p.Envelope.DomainID, PolicyDigest: p.Envelope.PolicyDigest, NativeName: p.Envelope.NativeName,
 				CreateStepClaimID: execution.create.claim.ID, CreateOperationID: execution.create.current.OperationID,
 				StartStepClaimID: step.claim.ID, StartOperationID: step.current.OperationID,
 				ResourceID: step.current.ResourceID, Generation: execution.guest.Generation(), DatasetGUID: execution.quota.DatasetGUID(),
-			})
+			}
+			if !original.Valid() || (execution.originalIdentity.Valid() && execution.originalIdentity != original) {
+				http.Error(w, "held incarnation conflicts", 409)
+				return
+			}
+			execution.originalIdentity = original
+			respond(w, 200, original)
 			return
 		}
 		if parts[0] == "quotas" && len(parts) == 2 && step == execution.create {
