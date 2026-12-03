@@ -86,6 +86,7 @@ func listenPhaseFixture(t *testing.T, dir string) *net.UnixListener {
 }
 
 func TestProtectedWorkerPhaseLocalFrameRead(t *testing.T) {
+	t.Run("late-owner-same-live-process", testProtectedWorkerLateOwner)
 	for _, tc := range []struct {
 		mode string
 		read bool
@@ -122,6 +123,74 @@ func TestProtectedWorkerPhaseLocalFrameRead(t *testing.T) {
 				t.Fatalf("wrong local-phase CPU/RAM fixture: %+v", got)
 			}
 		})
+	}
+}
+
+// A live PID does not keep a previous job's phase pin current. The protocol
+// fixture reuses the same real self pidfd, allocation and numeric runner
+// across two simulated phases; it does not exercise the distinct-principal
+// gate, a Worker launch, or a real workload descriptor.
+func testProtectedWorkerLateOwner(t *testing.T) {
+	pid := os.Getpid()
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := os.NewFile(uintptr(fd), "repeat-phase-test-pidfd")
+	defer held.Close()
+	old := fixturePhasePin()
+	old.pid, old.pidfd = pid, held
+	next := old
+	next.epoch[0]++
+	next.dispatch[0]++
+
+	run := func(owner, worker protectedWorkerPhasePin) (localWorkerPhaseReading, int, int, error) {
+		c, peer := net.Pipe()
+		done := make(chan struct{})
+		replies := 0
+		go func() {
+			defer close(done)
+			defer peer.Close()
+			for range 2 {
+				var nonce [32]byte
+				if _, err := io.ReadFull(peer, nonce[:]); err != nil {
+					return
+				}
+				reply := workerPhaseReply(nonce, worker)
+				if n, err := peer.Write(reply[:]); err != nil || n != len(reply) {
+					return
+				}
+				replies++
+			}
+		}()
+		reads := 0
+		got, err := readWorkerPhaseExchange(t.Context(), c, owner,
+			func() bool { return workerPIDCurrent(owner.pidfd, owner.pid) },
+			func(ctx context.Context, scope jobcounters.FreshScope) (jobcounters.FreshCounters, error) {
+				reads++
+				return phaseFixtureAccounting(ctx, scope)
+			})
+		_ = c.Close()
+		<-done
+		return got, reads, replies, err
+	}
+
+	first, reads, replies, err := run(old, old)
+	if err != nil || reads != 1 || replies != 2 || first.epoch != old.epoch {
+		t.Fatal("original phase fixture did not capture one point", err)
+	}
+	// A new channel presents a freshly nonce-bound reply for the next
+	// activation in the same live process. No stale bytes or PID change
+	// explain the refusal. It must occur before the first counter read.
+	lateFrom := time.Now()
+	late, lateReads, lateReplies, lateErr := run(old, next)
+	if lateErr == nil || lateReads != 0 || lateReplies != 1 || late != (localWorkerPhaseReading{}) ||
+		!workerPIDCurrent(held, pid) || !validFreshBracket(lateFrom, time.Now()) {
+		t.Fatalf("late previous owner did not refuse one fresh reply before capture: err=%v replies=%d reads=%d", lateErr, lateReplies, lateReads)
+	}
+	second, reads, replies, err := run(next, next)
+	if err != nil || reads != 1 || replies != 2 || second.epoch != next.epoch || second.allocation != first.allocation {
+		t.Fatal("new exact phase pin did not capture the same runner", err)
 	}
 }
 
