@@ -324,6 +324,30 @@ func stockCreateHandleDigest(handle stockhandle.Handle, raw string) string {
 	return evidenceDigest([]byte("stock-create-handle/v1\x00" + handle.String() + "\x00" + raw))
 }
 
+// LookupStockDeleteOriginal derives the durable-original DELETE read subject
+// from the committed original CREATE binding only, through the same read-only
+// full re-derivation as LookupStockCreateHandle. It never examines a runner
+// name, labels or current inventory.
+//
+// Generation is deliberately empty: the protected CREATE evidence chain does
+// not yet retain an independently authenticated physical incarnation marker,
+// so this subject can never satisfy CheckStockDeleteHandle today. Every DELETE
+// identity check holds until that marker is retained at CREATE; the empty
+// field is missing evidence, never a wildcard.
+func (s *SQLiteStore) LookupStockDeleteOriginal(ctx context.Context, authority StockProviderAuthority, handle stockhandle.Handle) (StockDeleteReadSubject, error) {
+	record, err := s.LookupStockCreateHandle(ctx, authority, handle)
+	if err != nil {
+		return StockDeleteReadSubject{}, err
+	}
+	return StockDeleteReadSubject{
+		Authority: record.Authority, PermitID: record.PermitID, RequestKey: record.RequestKey,
+		Host: record.Host, HostBindingSequence: record.HostBindingSequence, DomainID: record.DomainID,
+		NativeName: record.NativeName, ResourceID: record.ResourceID,
+		CreateOperationID: record.CreateOperationID, StartOperationID: record.StartOperationID,
+		StockInstanceID: record.StockInstanceID, StockSourceIdentity: record.StockSourceIdentity,
+	}, nil
+}
+
 // Native resources and stock instance rows must not use the nil UUID even
 // though the older dispatch validation accepts its canonical syntax.
 func stockCreateHandleUUID(value string) bool {

@@ -127,3 +127,41 @@ func stockDeleteNativeName(s string) bool {
 	}
 	return true
 }
+
+// StockDeleteCurrentObservation is the independently authenticated current
+// half of the DELETE identity join: the exact physical incarnation and
+// ownership as observed now, plus the reader's hold/cancellation disposition
+// and its local observation time. It must never be copied from the durable
+// original or derived from a name, labels or a current provider listing.
+type StockDeleteCurrentObservation struct {
+	Subject     StockDeleteReadSubject
+	Disposition StockDeleteReadDisposition
+	ObservedAt  time.Time
+}
+
+// StockDeleteCurrentRead supplies current evidence for one exact original
+// handle. The reader authenticates the physical incarnation and ownership
+// independently; this boundary cannot force a noncooperative reader to return.
+type StockDeleteCurrentRead func(context.Context, StockProviderAuthority, stockhandle.Handle) (StockDeleteCurrentObservation, error)
+
+// StockDeleteBindingRead joins the durable original binding to independent
+// current evidence for the read-only DELETE identity check. The durable half
+// comes only from the committed original CREATE binding; a missing, ambiguous
+// or conflicting binding holds. An affirmative match is still not DELETE
+// authority, fencing, job quiescence or permission to free capacity.
+func (s *SQLiteStore) StockDeleteBindingRead(current StockDeleteCurrentRead) StockDeleteIdentityRead {
+	return func(ctx context.Context, authority StockProviderAuthority, handle stockhandle.Handle) (StockDeleteHandleObservation, error) {
+		original, err := s.LookupStockDeleteOriginal(ctx, authority, handle)
+		if err != nil {
+			return StockDeleteHandleObservation{}, err
+		}
+		if current == nil {
+			return StockDeleteHandleObservation{}, ErrStockDeleteIdentity
+		}
+		now, err := current(ctx, authority, handle)
+		if err != nil {
+			return StockDeleteHandleObservation{}, err
+		}
+		return StockDeleteHandleObservation{Handle: handle, DurableOriginal: original, Current: now.Subject, Disposition: now.Disposition, ObservedAt: now.ObservedAt}, nil
+	}
+}
