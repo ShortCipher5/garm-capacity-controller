@@ -14,6 +14,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 import zipfile
+from enum import Enum
 from pathlib import Path
 from typing import NamedTuple
 
@@ -79,7 +80,88 @@ WARNING = re.compile(rb"\bNU(?:190[02345]|30[0-9]{2})\b")
 
 
 class Refusal(ValueError):
-    """Sanitized evidence boundary."""
+    """Internal evidence refusal. The CLI never publishes exception text."""
+
+
+class Stage(Enum):
+    INVOCATION = "invocation"
+    PRISTINE_SOURCE = "pristine-source"
+    PATCHED_SOURCE = "patched-source"
+    CAPTURE_INPUTS = "capture-inputs"
+    SDK_VERSION = "sdk-version"
+    SDK_PROJECT_PROPERTIES_COMMAND = "sdk-project-properties-command"
+    SDK_PROJECT_PROPERTIES_JSON = "sdk-project-properties-json"
+    SDK_PROJECT_PROPERTIES_VALIDATION = "sdk-project-properties-validation"
+    SERVICE_INDEX_FETCH = "service-index-fetch"
+    SERVICE_INDEX_JSON = "service-index-json"
+    SERVICE_INDEX_REQUIREMENTS = "service-index-requirements"
+    AUDIT_INDEX_FETCH = "audit-index-fetch"
+    AUDIT_INDEX_JSON_AND_SCHEMA = "audit-index-json-and-schema"
+    RESTORE_COMMAND = "restore-command"
+    RESTORE_AUDIT_OBSERVATION = "restore-audit-observation"
+    PROJECT_LOCK_READ = "project-lock-read"
+    PROJECT_LOCK_SCHEMA = "project-lock-schema"
+    PROJECT_ASSETS_READ = "project-assets-read"
+    PROJECT_ASSETS_SCHEMA = "project-assets-schema"
+    PROJECT_PACKAGE_JOIN = "project-package-join"
+    ALL_PROJECTS_PACKAGE_JOIN = "all-projects-package-join"
+    PHYSICAL_ARCHIVE_INVENTORY = "physical-archive-inventory"
+    ARCHIVE_METADATA = "archive-metadata"
+    ARCHIVE_MEASUREMENT = "archive-measurement"
+    ARCHIVE_SIGNATURE = "archive-signature"
+    ARCHIVE_RECHECK = "archive-recheck"
+    CANDIDATE_OUTPUT = "candidate-output"
+
+
+class Diagnostic:
+    def __init__(self):
+        self.stage = Stage.INVOCATION
+
+    def mark(self, stage):
+        self.stage = stage
+
+    def refusal(self, exc):
+        # A programming bug or a future Refusal cause must not leak path, command,
+        # input text, verifier output, package ID, traceback, or GitHub control text.
+        stage = self.stage.value if type(self.stage) is Stage else Stage.INVOCATION.value
+        return f"Candidate refused [stage={stage}, category={failure_category(exc)}]."
+
+
+def failure_category(exc):
+    if isinstance(exc, Refusal):
+        cause = exc.__cause__
+        if isinstance(cause, subprocess.TimeoutExpired):
+            return "deadline"
+        if isinstance(cause, OSError):
+            # Child process setup can map an OS error into a Refusal.
+            return failure_category(cause)
+        return "check-refused"
+    if isinstance(exc, json.JSONDecodeError):
+        return "invalid-json"
+    if isinstance(exc, UnicodeError):
+        return "invalid-encoding"
+    if isinstance(exc, ET.ParseError):
+        return "invalid-package-xml"
+    if isinstance(exc, zipfile.BadZipFile):
+        return "invalid-package-archive"
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "deadline"
+    if isinstance(exc, FileNotFoundError):
+        return "unavailable-file"
+    if isinstance(exc, PermissionError):
+        return "unreadable-file"
+    if isinstance(exc, OSError):
+        return "io-failure"
+    if isinstance(exc, (KeyError, TypeError, AttributeError)):
+        return "unexpected-shape"
+    if isinstance(exc, (ValueError, RecursionError)):
+        return "invalid-value"
+    return "unexpected-error"
+
+
+def mark(diagnostic, stage):
+    if diagnostic is not None:
+        diagnostic.mark(stage)
 
 
 def require(condition, reason):
@@ -423,17 +505,21 @@ def package_digest(archive, key=None):
                              before.st_size)
 
 
-def verify_package(archive, key, expected_raw_sha512, sdk, policy, env, cwd):
+def verify_package(archive, key, expected_raw_sha512, sdk, policy, env, cwd, diagnostic=None):
+    mark(diagnostic, Stage.ARCHIVE_MEASUREMENT)
     held = package_digest(archive, key)
     require(held.sha512_base64 == expected_raw_sha512, "raw package archive SHA512 differs from sidecar")
+    mark(diagnostic, Stage.ARCHIVE_SIGNATURE)
     proof = child([sdk, "nuget", "verify", archive, "--all", "--configfile", policy,
                    "--verbosity", "normal"], env, cwd, 25, 32 * 1024, "package signature verification failed")
     observed_package_verification(proof, key)
+    mark(diagnostic, Stage.ARCHIVE_RECHECK)
     require(package_digest(archive) == held, "verified package archive changed")
     return held
 
 
-def capture_package(directory, key, project_content_hash, sdk_download, sdk, policy, env, cwd):
+def capture_package(directory, key, project_content_hash, sdk_download, sdk, policy, env, cwd, diagnostic=None):
+    mark(diagnostic, Stage.ARCHIVE_METADATA)
     # SDK pin c754078c: PackageExtractor writes raw ZIP SHA512 to the .sha512
     # sidecar, but SignedPackageReader.GetContentHash to .nupkg.metadata. The
     # latter is what NuGet's local reader sends to assets and then the lock.
@@ -448,7 +534,7 @@ def capture_package(directory, key, project_content_hash, sdk_download, sdk, pol
     content_hash = canonical_hash(metadata["contentHash"])
     require(project_content_hash is None or content_hash == project_content_hash,
             "NuGet package metadata content hash differs from project lock/assets")
-    held = verify_package(directory / stem, key, raw_sidecar, sdk, policy, env, cwd)
+    held = verify_package(directory / stem, key, raw_sidecar, sdk, policy, env, cwd, diagnostic)
     return {"id": name, "version": version, "archive_bytes": held.size,
             "archive_sha256_hex": held.sha256_hex, "archive_sha512_base64": held.sha512_base64,
             "nuget_content_sha512_base64": content_hash,
@@ -457,7 +543,8 @@ def capture_package(directory, key, project_content_hash, sdk_download, sdk, pol
             "sdk_download": sdk_download}
 
 
-def capture(root, policy, work, output, inputs_commit):
+def capture(root, policy, work, output, inputs_commit, diagnostic=None):
+    mark(diagnostic, Stage.CAPTURE_INPUTS)
     require(re.fullmatch(r"[0-9a-f]{40}", inputs_commit), "missing reviewed inputs pin")
     require(not output.exists() and not output.is_symlink(), "candidate output already exists")
     policy_data = regular(policy, 64 * 1024)
@@ -476,15 +563,19 @@ def capture(root, policy, work, output, inputs_commit):
         "NUGET_SCRATCH": str(work / "scratch"),
     }
     src = root / "src"
+    mark(diagnostic, Stage.SDK_VERSION)
     require(child([sdk, "--version"], env, src, 15, 4096, "SDK version unavailable").strip() == b"8.0.427",
             "unexpected effective SDK")
     request_props = "-getProperty:" + ",".join(tuple(PROPS) + ("SelfContained",))
     evaluated = {}
     for project in PROJECTS:
+        mark(diagnostic, Stage.SDK_PROJECT_PROPERTIES_COMMAND)
         raw = child([sdk, "msbuild", src / project / (project + ".csproj"),
                      "-nologo", request_props, *FLAGS], env, src, 30, 128 * 1024,
                     "effective project properties unavailable")
+        mark(diagnostic, Stage.SDK_PROJECT_PROPERTIES_JSON)
         props = json_bytes(raw).get("Properties")
+        mark(diagnostic, Stage.SDK_PROJECT_PROPERTIES_VALIDATION)
         require(type(props) is dict and all(type(props.get(k)) is str and
                 props[k].casefold() == v.casefold() for k, v in PROPS.items()) and
                 type(props.get("SelfContained")) is str and
@@ -495,40 +586,54 @@ def capture(root, policy, work, output, inputs_commit):
                       "--silent", "--show-error", "--max-filesize", str(limit),
                       "--max-time", "30", url], env, src, 32, limit, failure)
 
+    mark(diagnostic, Stage.SERVICE_INDEX_FETCH)
     feed_data = get_metadata(FEED, 512 * 1024, "official package service index unavailable")
+    mark(diagnostic, Stage.SERVICE_INDEX_JSON)
     resources = json_bytes(feed_data).get("resources")
+    mark(diagnostic, Stage.SERVICE_INDEX_REQUIREMENTS)
     require(type(resources) is list and 0 < len(resources) <= 256 and
             [item.get("@id") for item in resources if type(item) is dict and
              item.get("@type") == "VulnerabilityInfo/6.7.0"] == [AUDIT],
             "official feed did not advertise the pinned audit resource")
+    mark(diagnostic, Stage.AUDIT_INDEX_FETCH)
     audit_data = get_metadata(AUDIT, 65_536, "audit index unavailable")
+    mark(diagnostic, Stage.AUDIT_INDEX_JSON_AND_SCHEMA)
     pages = audit_index(audit_data)
+    mark(diagnostic, Stage.RESTORE_COMMAND)
     log = child([sdk, "restore", src / "Test/Test.csproj", "--configfile", policy, "--packages", packages,
                  "--use-lock-file", "--no-cache", "--verbosity", "normal", *FLAGS],
                 env, src, 420, 8 * 1024 * 1024, "restore or native vulnerability audit failed")
+    mark(diagnostic, Stage.RESTORE_AUDIT_OBSERVATION)
     observed_audit(log, pages)
     lock_rows, locked, assets, packs = [], {}, {}, set()
     lock_data = {}
     for project in PROJECTS:
         base = src / project
         path = f"src/{project}/packages.lock.json"
+        mark(diagnostic, Stage.PROJECT_LOCK_READ)
         data = regular(base / "packages.lock.json", 4 * 1024 * 1024)
+        mark(diagnostic, Stage.PROJECT_LOCK_SCHEMA)
         entries, retained = staged_lock(json_bytes(data))
         lock_data[path] = retained
         lock_rows.append({"path": path, "sha256": hashlib.sha256(retained).hexdigest(),
                           "bytes": len(retained), "packages": len(entries)})
         for key, value in entries.items():
             join_hash(locked, key, value)
+        mark(diagnostic, Stage.PROJECT_ASSETS_READ)
         data = regular(base / "obj/project.assets.json", 12 * 1024 * 1024)
+        mark(diagnostic, Stage.PROJECT_ASSETS_SCHEMA)
         graphs, downloaded, folder = asset_inventory(json_bytes(data))
+        mark(diagnostic, Stage.PROJECT_PACKAGE_JOIN)
         require_project_package_join(entries, graphs)
         require(Path(folder) == packages, "asset graph used a nonisolated package cache")
         for key, value in graphs.items():
             join_hash(assets, key, value)
         packs.update(downloaded)
+    mark(diagnostic, Stage.ALL_PROJECTS_PACKAGE_JOIN)
     found_locks = {str(p.relative_to(root)) for p in src.rglob("packages.lock.json")}
     require(found_locks == set(lock_data) and locked and locked == assets,
             "unjoined or unexpected physical dependency graph")
+    mark(diagnostic, Stage.PHYSICAL_ARCHIVE_INVENTORY)
     physical = {}
     for id_dir in packages.iterdir():
         require(id_dir.is_dir() and not id_dir.is_symlink() and PACKAGE.fullmatch(id_dir.name),
@@ -543,8 +648,9 @@ def capture(root, policy, work, output, inputs_commit):
     package_rows = []
     for key, directory in sorted(physical.items()):
         package_rows.append(capture_package(directory, key, assets.get(key), key in packs,
-                                            sdk, policy, env, src))
+                                            sdk, policy, env, src, diagnostic))
     require(len(package_rows) > 0, "empty package evidence")
+    mark(diagnostic, Stage.CANDIDATE_OUTPUT)
     manifest = {
         "version": 4, "lock_export": "validated-nuget-v1-reserialized",
         "nuget_content_sha512_independently_recomputed": False,
@@ -571,20 +677,25 @@ def capture(root, policy, work, output, inputs_commit):
     print("Seven candidate locks and digest manifest captured; no Runner built or qualified.")
 
 
-def main(argv):
+def main(argv, diagnostic=None):
     if len(argv) == 3 and argv[1] in {"preflight", "patched"}:
+        mark(diagnostic, Stage.PATCHED_SOURCE if argv[1] == "patched" else Stage.PRISTINE_SOURCE)
         check_tree(Path(argv[2]), argv[1] == "patched")
     elif len(argv) == 7 and argv[1] == "capture":
-        capture(*(Path(x) for x in argv[2:6]), argv[6])
+        capture(*(Path(x) for x in argv[2:6]), argv[6], diagnostic)
     else:
         raise Refusal("unsupported command or arguments")
 
 
-if __name__ == "__main__":
+def run_cli(argv):
+    diagnostic = Diagnostic()
     try:
-        main(sys.argv)
-    except Refusal as exc:
-        sys.exit(f"Candidate refused: {exc}.")
-    except (ValueError, OSError, KeyError, TypeError, AttributeError, RuntimeError, RecursionError,
-            ET.ParseError, zipfile.BadZipFile, subprocess.TimeoutExpired):
-        sys.exit("Candidate refused: unreadable, malformed, or unavailable reviewed evidence.")
+        main(argv, diagnostic)
+    except Exception as exc:
+        print(diagnostic.refusal(exc), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run_cli(sys.argv))
