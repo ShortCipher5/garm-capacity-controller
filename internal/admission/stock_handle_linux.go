@@ -178,7 +178,10 @@ func (s *SQLiteStore) RecordStockCreateHandle(ctx context.Context, authority Sto
 // recordOfflineStockCreateHandleTx retains the private offline-only evidence
 // checks. out is never returned to the caller before its transaction commits.
 func (s *SQLiteStore) recordOfflineStockCreateHandleTx(tx *sql.Tx, authority StockProviderAuthority, permit DispatchPermit, existingOnly bool, out *StockCreateHandleRecord) error {
-	if requireOfflineBroker(tx) != nil {
+	// The caller may have checked the catalog before native work. Recheck
+	// inside the actual writer transaction so drift cannot commit an unprotected
+	// handle or leave a dispatch confirmation without its original handle.
+	if !preparedOfflineStockDispatch(tx) {
 		return ErrStockCreateHandle
 	}
 	facts, err := originalStockCreate(tx, permit.id, permit.key, authority)
