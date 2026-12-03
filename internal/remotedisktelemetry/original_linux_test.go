@@ -324,3 +324,91 @@ func TestNewOriginalReaderRefusesUnreviewedInputs(t *testing.T) {
 		t.Fatal("construction performed network I/O")
 	}
 }
+
+// stalledLease is a lease context whose cancellation never arrives:
+// Done never closes and Err stays nil, so only the deadline value
+// itself, carrying its monotonic reading, can bound the attempt.
+type stalledLease struct{ deadline time.Time }
+
+func (s stalledLease) Deadline() (time.Time, bool) { return s.deadline, true }
+func (s stalledLease) Done() <-chan struct{}       { return nil }
+func (s stalledLease) Err() error                  { return nil }
+func (s stalledLease) Value(any) any               { return nil }
+
+func TestOriginalReaderRejectsLateReceiptWithStalledCancellation(t *testing.T) {
+	var want diskallocation.Receipt
+	var hits atomic.Int32
+	server, rawTrust, _ := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Disk-Proof-Nonce", r.Header.Get("X-Disk-Proof-Nonce"))
+		time.Sleep(350 * time.Millisecond)
+		_ = json.NewEncoder(w).Encode(want)
+	}))
+	want = originalTestReceipt(server)
+	reader, err := newOriginalReader(server.URL, want.ServerSPKI, want.Host, want.Reservation, originalTestTrust(t, rawTrust))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The lease expires while the handler stalls, and this context never
+	// delivers cancellation: only the explicit monotonic cutoff can reject.
+	lease := stalledLease{deadline: time.Now().Add(150 * time.Millisecond)}
+	if got, err := reader.read(lease); !errors.Is(err, errOriginalReader) || got != (diskallocation.Receipt{}) {
+		t.Fatal("late receipt accepted while cancellation was delayed", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatal("unexpected backend requests", hits.Load())
+	}
+	// The explicit checks reject on the deadline value alone, with Err nil.
+	expired := stalledLease{deadline: time.Now().Add(-time.Second)}
+	if originalLeaseCurrent(expired) {
+		t.Fatal("expired lease reported current without cancellation")
+	}
+	now := time.Now()
+	leaf := &x509.Certificate{NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)}
+	current, cancel := context.WithDeadline(t.Context(), now.Add(time.Minute))
+	defer cancel()
+	if originalResultCurrent(expired, now.Add(time.Minute), leaf, nil, now) {
+		t.Fatal("result accepted on an expired lease without cancellation")
+	}
+	if originalResultCurrent(current, now.Add(-time.Millisecond), leaf, nil, now) {
+		t.Fatal("result accepted after the elapsed cutoff")
+	}
+	old := &x509.Certificate{NotBefore: now.Add(-2 * time.Hour), NotAfter: now.Add(-time.Hour)}
+	if originalResultCurrent(current, now.Add(time.Minute), old, nil, now) {
+		t.Fatal("result accepted with an expired client leaf")
+	}
+}
+
+func TestOriginalReaderRejectsBodyTailAfterLeaseExpiry(t *testing.T) {
+	var want diskallocation.Receipt
+	var hits atomic.Int32
+	server, rawTrust, _ := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Disk-Proof-Nonce", r.Header.Get("X-Disk-Proof-Nonce"))
+		w.WriteHeader(http.StatusOK)
+		raw, _ := json.Marshal(want)
+		raw = append(raw, '\n')
+		half := len(raw) / 2
+		_, _ = w.Write(raw[:half])
+		w.(http.Flusher).Flush()
+		// The head of the body is already with the client; the tail
+		// crosses the lease and must never complete a receipt.
+		time.Sleep(400 * time.Millisecond)
+		_, _ = w.Write(raw[half:])
+	}))
+	want = originalTestReceipt(server)
+	reader, err := newOriginalReader(server.URL, want.ServerSPKI, want.Host, want.Reservation, originalTestTrust(t, rawTrust))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	if got, err := reader.read(lease); !errors.Is(err, errOriginalReader) || got != (diskallocation.Receipt{}) {
+		t.Fatal("body tail received after the lease expired was accepted", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatal("unexpected backend requests", hits.Load())
+	}
+}
