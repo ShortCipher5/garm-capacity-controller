@@ -112,10 +112,17 @@ const sqliteOfflineStockCreateHandleSchema = sqliteOfflineStockHandlesTableSQL +
 	sqliteOfflineStockIdentityReceiptImmutableSQL + ";\n" +
 	sqliteOfflineStockIdentityReceiptPermanentSQL
 
-// PrepareOfflineStockCreateHandleJournal explicitly installs the private
+// ErrStockJournalUpgrade marks a pre-v2, partial or drifted journal. It is
+// never auto-migrated: preserving installed v1 handles requires a separately
+// reviewed upgrade, not an in-place schema rewrite.
+var ErrStockJournalUpgrade = errors.New("stock create handle journal requires a separately reviewed upgrade")
+
+// PrepareOfflineStockCreateHandleJournal explicitly installs the versioned
 // offline handle journal on an offline ledger. No migration or executable
 // installs it automatically; the protected stock CREATE boundary refuses to
-// claim, dispatch or recover without it.
+// claim, dispatch or recover without it. Selection is explicit: an exact v2
+// journal is a no-op, an absent journal is created clean, and any pre-v2,
+// partial or drifted journal refuses instead of migrating in place.
 func (s *SQLiteStore) PrepareOfflineStockCreateHandleJournal(ctx context.Context) error {
 	if s == nil || ctx == nil || s.RuntimeLineageBound() {
 		return ErrStockCreateHandle
@@ -123,6 +130,17 @@ func (s *SQLiteStore) PrepareOfflineStockCreateHandleJournal(ctx context.Context
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		if requireOfflineBroker(tx) != nil {
 			return ErrStockCreateHandle
+		}
+		var existing int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM main.sqlite_schema
+WHERE tbl_name IN ('offline_stock_create_handles','offline_native_identities','offline_stock_identity_receipts')`).Scan(&existing); err != nil {
+			return err
+		}
+		if existing != 0 {
+			if preparedOfflineStockDispatch(tx) {
+				return nil
+			}
+			return ErrStockJournalUpgrade
 		}
 		_, err := tx.Exec(sqliteOfflineStockCreateHandleSchema)
 		return err

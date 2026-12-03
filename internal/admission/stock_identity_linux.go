@@ -218,15 +218,16 @@ func stockIdentityReceiptRecord(tx *sql.Tx, permit string, handle stockhandle.Ha
 
 // LookupStockIdentityReceipt is the authorized recovery read for the exact
 // versioned identity evidence committed with the original result. It is
-// physically read-only, repeats every original-evidence and scope check, and
-// never rebuilds identity from a name, labels or a current provider listing.
+// physically read-only, verifies the exact journal schema and immutability
+// guards, repeats every original-evidence and scope check, and never rebuilds
+// identity from a name, labels or a current provider listing.
 func (s *SQLiteStore) LookupStockIdentityReceipt(ctx context.Context, authority StockProviderAuthority, handle stockhandle.Handle) (StockIdentityReceipt, error) {
 	if s == nil || ctx == nil || s.RuntimeLineageBound() || handle.String() == "" {
 		return StockIdentityReceipt{}, ErrStockIdentityReceipt
 	}
 	var out StockIdentityReceipt
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		if requireOfflineBroker(tx) != nil {
+		if !preparedOfflineStockDispatch(tx) {
 			return ErrStockIdentityReceipt
 		}
 		record, err := stockCreateHandleRecord(tx, authority, handle)
@@ -238,6 +239,19 @@ func (s *SQLiteStore) LookupStockIdentityReceipt(ctx context.Context, authority 
 			return err
 		}
 		if receipt.RecordedAt != record.RecordedAt {
+			return ErrStockIdentityReceipt
+		}
+		// The receipt is bound to the same atomic CREATE result and
+		// confirmation, not merely to an audit timestamp: exactly one
+		// confirmation marker must follow the handle's audit row inside the
+		// same protected commit.
+		var handleSequence int64
+		if tx.QueryRow("SELECT record_sequence FROM offline_stock_create_handles WHERE handle=?", handle.String()).Scan(&handleSequence) != nil {
+			return ErrStockIdentityReceipt
+		}
+		var confirmations int
+		if tx.QueryRow(`SELECT COUNT(*) FROM audit WHERE kind=? AND request_key=? AND sequence>? AND recorded_at=?`,
+			offlineStockConfirmationAudit, record.PermitID, handleSequence, receipt.RecordedAt.UTC().Format(time.RFC3339Nano)).Scan(&confirmations) != nil || confirmations != 1 {
 			return ErrStockIdentityReceipt
 		}
 		out = receipt

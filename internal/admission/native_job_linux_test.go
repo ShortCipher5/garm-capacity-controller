@@ -55,6 +55,7 @@ type nativeJobRetirementFollowUp struct {
 	confirmOriginal         func(*testing.T, *SQLiteStore, StockProviderAuthority, DispatchPermit, DispatchReceipt)
 	dispatchOriginalOnly    func(*testing.T, *SQLiteStore, ExecutionPlan, HostBinding, StockProviderAuthority, func(context.Context, DispatchPermit) (DispatchReceipt, error))
 	afterIdentity           func(*testing.T, nativeFixture, *SQLiteStore, NativeOperationClaim, NativeOperationClaim, NativeExecutionEnvelope, nativeidentity.IdentityObservation)
+	skipIdentity            bool
 }
 
 func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, observe func(*testing.T, *SQLiteStore, StockProviderAuthority, DispatchPermit), followUp ...nativeJobRetirementFollowUp) {
@@ -252,12 +253,14 @@ func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, obs
 				t.Fatal(e)
 			}
 		}
-		identity := nativeStepIdentity(t, f, create, start, env, nativeCreateOp, nativeStartOp, nativeResource)
-		if e = s.RecordNativeIdentity(ctx, identity); e != nil {
-			t.Fatal(e)
-		}
-		if assertions.afterIdentity != nil {
-			assertions.afterIdentity(t, f, s, create, start, env, identity)
+		if !assertions.skipIdentity {
+			identity := nativeStepIdentity(t, f, create, start, env, nativeCreateOp, nativeStartOp, nativeResource)
+			if e = s.RecordNativeIdentity(ctx, identity); e != nil {
+				t.Fatal(e)
+			}
+			if assertions.afterIdentity != nil {
+				assertions.afterIdentity(t, f, s, create, start, env, identity)
+			}
 		}
 		started = start.ClaimedAt
 		completed = time.Now().UTC()
