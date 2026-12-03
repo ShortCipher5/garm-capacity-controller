@@ -52,6 +52,7 @@ type nativeJobRetirementFollowUp struct {
 	outcome                 string
 	withoutDeleteAcceptance bool
 	afterReopen             func(*testing.T, *SQLiteStore)
+	confirmOriginal         func(*testing.T, *SQLiteStore, StockProviderAuthority, DispatchPermit, DispatchReceipt)
 }
 
 func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, observe func(*testing.T, *SQLiteStore, StockProviderAuthority, DispatchPermit), followUp ...nativeJobRetirementFollowUp) {
@@ -179,7 +180,7 @@ func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, obs
 	}
 	var permit string
 	var originalPermit DispatchPermit
-	_, e = s.ExecuteStockProviderDispatch(ctx, plan, host, authority, stockDigest(), func(ctx context.Context, d DispatchPermit) (DispatchReceipt, error) {
+	executeOriginal := func(ctx context.Context, d DispatchPermit) (DispatchReceipt, error) {
 		permit = d.ID()
 		originalPermit = d
 		if result, err := s.RecordStockCreateHandle(ctx, authority, d); !errors.Is(err, ErrStockCreateHandle) || result.Handle.String() != "" {
@@ -250,9 +251,26 @@ func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, obs
 		started = start.ClaimedAt
 		completed = time.Now().UTC()
 		return DispatchReceipt{State: "confirmed", OperationID: nativeStartOp, ResourceID: nativeResource}, nil
-	})
-	if e != nil {
-		t.Fatal(e)
+	}
+	if assertions.confirmOriginal == nil {
+		_, e = s.ExecuteStockProviderDispatch(ctx, plan, host, authority, stockDigest(), executeOriginal)
+		if e != nil {
+			t.Fatal(e)
+		}
+	} else {
+		// Retain the exact original permit and protected terminal proof at
+		// the same before-confirmation boundary, without running the normal
+		// outcome transaction again after the qualification finalizer.
+		origin := stockProviderOrigin{Authority: authority, CommandDigest: stockDigest()}
+		d, err := s.claimDispatch(ctx, plan.Request, &host, &plan, nil, &origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, err := executeOriginal(ctx, *d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertions.confirmOriginal(t, s, authority, *d, receipt)
 	}
 	observe(t, s, authority, originalPermit)
 	o, e := github.ObserveExactJob(ctx, repo, 91)

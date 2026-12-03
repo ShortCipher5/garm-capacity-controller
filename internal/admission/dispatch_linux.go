@@ -272,43 +272,56 @@ func validOperationID(value string) bool {
 // RecordDispatchOutcome cannot authorize another external attempt or release
 // capacity. Confirmed results cannot be downgraded, and identities cannot change.
 func (s *SQLiteStore) RecordDispatchOutcome(ctx context.Context, permit DispatchPermit, receipt DispatchReceipt) error {
-	if permit.key == "" || permit.id == "" || (receipt.State != "submitted" && receipt.State != "confirmed" && receipt.State != "unknown") {
-		return ErrConflict
-	}
-	if receipt.State != "unknown" && (!validOperationID(receipt.OperationID) || !validDispatchIdentity(receipt.ResourceID)) {
-		return ErrConflict
-	}
-	if receipt.OperationID != "" && !validOperationID(receipt.OperationID) {
-		return ErrConflict
-	}
-	if receipt.ResourceID != "" && !validDispatchIdentity(receipt.ResourceID) {
+	if !validDispatchOutcome(permit, receipt) {
 		return ErrConflict
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		current, id, err := dispatchRecord(tx, permit.key)
-		if err != nil {
-			return err
-		}
-		if id != permit.id || (current.State == "confirmed" && receipt.State != "confirmed") {
-			return ErrConflict
-		}
-		if current.OperationID != "" && receipt.OperationID != "" && current.OperationID != receipt.OperationID {
-			return ErrConflict
-		}
-		if current.ResourceID != "" && receipt.ResourceID != "" && current.ResourceID != receipt.ResourceID {
-			return ErrConflict
-		}
-		if receipt.OperationID == "" {
-			receipt.OperationID = current.OperationID
-		}
-		if receipt.ResourceID == "" {
-			receipt.ResourceID = current.ResourceID
-		}
-		if _, err := tx.Exec("UPDATE dispatches SET state=?,operation_id=?,resource_id=?,updated_at=? WHERE reservation_key=?", receipt.State, receipt.OperationID, receipt.ResourceID, s.now().UTC().Format(time.RFC3339Nano), permit.key); err != nil {
-			return err
-		}
-		return sqliteAudit(tx, "dispatch_"+receipt.State, permit.key, s.now())
+		return s.recordDispatchOutcomeTx(tx, permit, receipt)
 	})
+}
+
+func validDispatchOutcome(permit DispatchPermit, receipt DispatchReceipt) bool {
+	if permit.key == "" || permit.id == "" || (receipt.State != "submitted" && receipt.State != "confirmed" && receipt.State != "unknown") {
+		return false
+	}
+	if receipt.State != "unknown" && (!validOperationID(receipt.OperationID) || !validDispatchIdentity(receipt.ResourceID)) {
+		return false
+	}
+	if receipt.OperationID != "" && !validOperationID(receipt.OperationID) {
+		return false
+	}
+	if receipt.ResourceID != "" && !validDispatchIdentity(receipt.ResourceID) {
+		return false
+	}
+	return true
+}
+
+// recordDispatchOutcomeTx only updates the exact original dispatch. The caller
+// must have validated the outcome and own the existing write transaction.
+func (s *SQLiteStore) recordDispatchOutcomeTx(tx *sql.Tx, permit DispatchPermit, receipt DispatchReceipt) error {
+	current, id, err := dispatchRecord(tx, permit.key)
+	if err != nil {
+		return err
+	}
+	if id != permit.id || (current.State == "confirmed" && receipt.State != "confirmed") {
+		return ErrConflict
+	}
+	if current.OperationID != "" && receipt.OperationID != "" && current.OperationID != receipt.OperationID {
+		return ErrConflict
+	}
+	if current.ResourceID != "" && receipt.ResourceID != "" && current.ResourceID != receipt.ResourceID {
+		return ErrConflict
+	}
+	if receipt.OperationID == "" {
+		receipt.OperationID = current.OperationID
+	}
+	if receipt.ResourceID == "" {
+		receipt.ResourceID = current.ResourceID
+	}
+	if _, err := tx.Exec("UPDATE dispatches SET state=?,operation_id=?,resource_id=?,updated_at=? WHERE reservation_key=?", receipt.State, receipt.OperationID, receipt.ResourceID, s.now().UTC().Format(time.RFC3339Nano), permit.key); err != nil {
+		return err
+	}
+	return sqliteAudit(tx, "dispatch_"+receipt.State, permit.key, s.now())
 }
 
 func (s *SQLiteStore) LookupDispatch(ctx context.Context, key string) (DispatchRecord, error) {

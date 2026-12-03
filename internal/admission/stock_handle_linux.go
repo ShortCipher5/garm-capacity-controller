@@ -167,67 +167,76 @@ func (s *SQLiteStore) RecordStockCreateHandle(ctx context.Context, authority Sto
 	}
 	var out StockCreateHandleRecord
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		if requireOfflineBroker(tx) != nil {
-			return ErrStockCreateHandle
-		}
-		facts, err := originalStockCreate(tx, permit.id, permit.key, authority)
-		if err != nil {
-			return err
-		}
-		// Do not originate (or return an issuance replay for) an already
-		// retiring/released allocation. Its previously issued lookup remains
-		// history and conveys no current disposition.
-		var terminal bool
-		if tx.QueryRow(`SELECT NOT EXISTS(SELECT 1 FROM reservations WHERE request_key=? AND state IN ('creating','idle','running'))
-OR EXISTS(SELECT 1 FROM releases WHERE request_key=?)
-OR EXISTS(SELECT 1 FROM retirement_intents WHERE request_key=?)
-OR EXISTS(SELECT 1 FROM native_retirement_intents WHERE permit_id=?)
-OR EXISTS(SELECT 1 FROM audit WHERE kind='deleting_marked' AND request_key=?)`, permit.key, permit.key, permit.key, permit.id, permit.key).Scan(&terminal) != nil || terminal {
-			return ErrStockCreateHandle
-		}
-		var existing string
-		err = tx.QueryRow("SELECT handle FROM offline_stock_create_handles WHERE permit_id=?", permit.id).Scan(&existing)
-		if err == nil {
-			h, err := stockhandle.Parse(existing)
-			if err != nil {
-				return ErrStockCreateHandle
-			}
-			out, err = stockCreateHandleRecord(tx, authority, h)
-			return err
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		var previous bool
-		if tx.QueryRow("SELECT EXISTS(SELECT 1 FROM audit WHERE kind=? AND request_key=?)", stockCreateHandleAudit, permit.id).Scan(&previous) != nil || previous {
-			return ErrStockCreateHandle
-		}
-		facts.Handle, err = stockhandle.New()
-		if err != nil {
-			return err
-		}
-		facts.RecordedAt = s.now().UTC()
-		raw, _, err := nativeJSON(facts)
-		if err != nil {
-			return err
-		}
-		sequence, err := nativeAuditSequence(tx, stockCreateHandleAudit, permit.id, facts.RecordedAt)
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec(`INSERT INTO offline_stock_create_handles
-(handle,permit_id,stock_source,stock_instance,domain_id,resource_id,create_operation_id,payload,payload_hash,record_sequence)
-VALUES(?,?,?,?,?,?,?,?,?,?)`, facts.Handle.String(), permit.id, facts.StockSourceIdentity, facts.StockInstanceID, facts.DomainID, facts.ResourceID, facts.CreateOperationID, raw, stockCreateHandleDigest(facts.Handle, raw), sequence)
-		if err != nil {
-			return err
-		}
-		out, err = stockCreateHandleRecord(tx, authority, facts.Handle)
-		return err
+		return s.recordOfflineStockCreateHandleTx(tx, authority, permit, false, &out)
 	})
 	if err != nil {
 		return StockCreateHandleRecord{}, err
 	}
 	return out, nil
+}
+
+// recordOfflineStockCreateHandleTx retains the private offline-only evidence
+// checks. out is never returned to the caller before its transaction commits.
+func (s *SQLiteStore) recordOfflineStockCreateHandleTx(tx *sql.Tx, authority StockProviderAuthority, permit DispatchPermit, existingOnly bool, out *StockCreateHandleRecord) error {
+	if requireOfflineBroker(tx) != nil {
+		return ErrStockCreateHandle
+	}
+	facts, err := originalStockCreate(tx, permit.id, permit.key, authority)
+	if err != nil {
+		return err
+	}
+	// Do not originate (or return an issuance replay for) an already
+	// retiring/released allocation. Its previously issued lookup remains
+	// history and conveys no current disposition.
+	var terminal bool
+	if tx.QueryRow(`SELECT NOT EXISTS(SELECT 1 FROM reservations WHERE request_key=? AND state IN ('creating','idle','running'))
+OR EXISTS(SELECT 1 FROM releases WHERE request_key=?)
+OR EXISTS(SELECT 1 FROM retirement_intents WHERE request_key=?)
+OR EXISTS(SELECT 1 FROM native_retirement_intents WHERE permit_id=?)
+OR EXISTS(SELECT 1 FROM audit WHERE kind='deleting_marked' AND request_key=?)`, permit.key, permit.key, permit.key, permit.id, permit.key).Scan(&terminal) != nil || terminal {
+		return ErrStockCreateHandle
+	}
+	var existing string
+	err = tx.QueryRow("SELECT handle FROM offline_stock_create_handles WHERE permit_id=?", permit.id).Scan(&existing)
+	if err == nil {
+		h, err := stockhandle.Parse(existing)
+		if err != nil {
+			return ErrStockCreateHandle
+		}
+		*out, err = stockCreateHandleRecord(tx, authority, h)
+		return err
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if existingOnly {
+		return ErrStockCreateHandle
+	}
+	var previous bool
+	if tx.QueryRow("SELECT EXISTS(SELECT 1 FROM audit WHERE kind=? AND request_key=?)", stockCreateHandleAudit, permit.id).Scan(&previous) != nil || previous {
+		return ErrStockCreateHandle
+	}
+	facts.Handle, err = stockhandle.New()
+	if err != nil {
+		return err
+	}
+	facts.RecordedAt = s.now().UTC()
+	raw, _, err := nativeJSON(facts)
+	if err != nil {
+		return err
+	}
+	sequence, err := nativeAuditSequence(tx, stockCreateHandleAudit, permit.id, facts.RecordedAt)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT INTO offline_stock_create_handles
+(handle,permit_id,stock_source,stock_instance,domain_id,resource_id,create_operation_id,payload,payload_hash,record_sequence)
+VALUES(?,?,?,?,?,?,?,?,?,?)`, facts.Handle.String(), permit.id, facts.StockSourceIdentity, facts.StockInstanceID, facts.DomainID, facts.ResourceID, facts.CreateOperationID, raw, stockCreateHandleDigest(facts.Handle, raw), sequence)
+	if err != nil {
+		return err
+	}
+	*out, err = stockCreateHandleRecord(tx, authority, facts.Handle)
+	return err
 }
 
 // LookupStockCreateHandle uses a physically read-only transaction and repeats
