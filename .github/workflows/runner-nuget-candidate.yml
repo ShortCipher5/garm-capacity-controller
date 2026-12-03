@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      REVIEW_INPUTS_COMMIT: a1f802b76e96d16d90fdc50a6dd92ca7c4686421
+      REVIEW_INPUTS_COMMIT: 21ea95bfa73c1d03fdeda715e587c55db23f1fe1
       RUNNER_COMMIT: d1eb12d4b115c301201de27d667284e1a80f2ab5
       RUNNER_TREE: 075e4c79499caa829dbac393c33549dfacbc8277
       OVERLAY_SHA256: 8a900c67e4fc1c8bf5f0f7bc24f3ef90c34782ea07721d6b010aeb700afe6f91
