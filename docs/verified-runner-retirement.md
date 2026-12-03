@@ -214,10 +214,16 @@ does not by itself qualify any evidence source.
 7. Re-create a same-name runner out of band; reconcile; confirm the
    incarnation conflict closes the barrier and the original charge is still
    held.
-8. When a qualified observer and incarnation-scoped inventory producer exist:
-   repeat steps 2–5 and confirm A's release commits exactly once, B's queued
-   job claims exactly one slot, an exact replay of A's Delete returns the
-   committed outcome with no extra capacity, and a third runner stays deferred.
+8. When a qualified observer and incarnation-scoped inventory producer exist,
+   repeat steps 2–4 in the authorized isolated installation. Explicitly request
+   guarded accounting release for A's original incarnation through the separately
+   qualified release path, not through today's stock DELETE callback. Verify that
+   the guarded release credits A exactly once, B's queued job claims exactly one
+   slot, and a third runner stays deferred. After restart, verify the same
+   accounting tombstone and zero additional credit. Repeated provider DELETE remains held; a local
+   tombstone or read-only checkpoint does not recover the original provider
+   acknowledgement or prove physical retirement. Do not retry physical teardown
+   or manually credit capacity to clear that hold.
 9. Record every step's build, config, ledger snapshot and gate verdicts as the
    qualification artifact; a simulated or fixture observer invalidates the
    run as production qualification.
