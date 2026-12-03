@@ -26,6 +26,7 @@ const bridgeRepo = "22222222-2222-4222-8222-222222222222"
 const bridgeCreateOp = "11111111-1111-4111-8111-111111111111"
 const bridgeStartOp = "22222222-2222-4222-8222-222222222222"
 const bridgeResource = "33333333-3333-4333-8333-333333333333"
+const bridgeGeneration = "44444444-4444-4444-8444-444444444444"
 
 type nativeBridgeOwner struct {
 	payload          protectedboot.Payload
@@ -227,6 +228,15 @@ func (o *nativeBridgeOwner) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(201)
 		json.NewEncoder(w).Encode(map[string]string{"start_step_claim_id": claim.ID})
+		return
+	}
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/native/identities/") {
+		id := strings.TrimPrefix(r.URL.Path, "/v1/native/identities/")
+		if o.start.ID == "" || id != o.start.ID {
+			w.WriteHeader(404)
+			return
+		}
+		json.NewEncoder(w).Encode(nativeidentity.IdentityRecord{PermitID: o.parent.Envelope.PermitID, EnvelopeDigest: o.parent.EnvelopeDigest, ParentClaimID: o.parent.ClaimID, DomainID: o.parent.Envelope.DomainID, PolicyDigest: o.parent.Envelope.PolicyDigest, NativeName: o.parent.Envelope.NativeName, CreateStepClaimID: o.create.ID, CreateOperationID: bridgeCreateOp, StartStepClaimID: o.start.ID, StartOperationID: bridgeStartOp, ResourceID: bridgeResource, Generation: bridgeGeneration, DatasetGUID: "1234"})
 		return
 	}
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/native/operations/") {

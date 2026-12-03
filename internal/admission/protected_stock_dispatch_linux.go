@@ -7,36 +7,31 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 )
 
 // preparedOfflineStockDispatch is checked in the same transaction that would
 // claim dispatch, before the callback can submit anything. A runtime,
 // restored/archive or partially prepared ledger is not a qualification ledger.
-// It does not create or migrate storage.
+// It does not create or migrate storage. Every journal object must match its
+// exact expected definition; automatic indexes for the exact table constraints
+// have NULL SQL, and any additional user-defined object changes the catalog.
 func preparedOfflineStockDispatch(tx *sql.Tx) bool {
 	if requireOfflineBroker(tx) != nil {
 		return false
 	}
-	var objects int
-	// Automatic indexes for the exact table constraints have NULL SQL.
-	// Any additional user-defined object on this table changes the catalog.
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM main.sqlite_schema
-WHERE tbl_name='offline_stock_create_handles' AND (type!='index' OR sql IS NOT NULL)`).Scan(&objects); err != nil || objects != 3 {
-		return false
-	}
-	stmts := strings.Split(strings.TrimSuffix(strings.TrimSpace(sqliteOfflineStockCreateHandleSchema), ";"), ";\nCREATE TRIGGER ")
-	if len(stmts) != 3 {
-		return false
-	}
-	for i, name := range []string{"offline_stock_create_handles", "offline_stock_create_handle_immutable", "offline_stock_create_handle_permanent"} {
-		kind, want := "table", stmts[i]
-		if i != 0 {
-			kind, want = "trigger", "CREATE TRIGGER "+want
-		}
+	expected := map[string]int{}
+	for _, object := range sqliteOfflineStockJournalObjects {
+		expected[object.table]++
 		var got string
-		if err := tx.QueryRow("SELECT sql FROM main.sqlite_schema WHERE type=? AND name=? AND tbl_name='offline_stock_create_handles'", kind, name).Scan(&got); err != nil || got != want {
+		if err := tx.QueryRow("SELECT sql FROM main.sqlite_schema WHERE type=? AND name=? AND tbl_name=?", object.kind, object.name, object.table).Scan(&got); err != nil || got != object.sql {
+			return false
+		}
+	}
+	for table, want := range expected {
+		var objects int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM main.sqlite_schema
+WHERE tbl_name=? AND (type!='index' OR sql IS NOT NULL)`, table).Scan(&objects); err != nil || objects != want {
 			return false
 		}
 	}

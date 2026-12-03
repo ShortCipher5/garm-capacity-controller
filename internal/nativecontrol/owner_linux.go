@@ -206,6 +206,28 @@ func (o *executionOwner) serve(w http.ResponseWriter, r *http.Request) {
 			respond(w, 200, step.current)
 			return
 		}
+		if parts[0] == "identities" && len(parts) == 2 && step == execution.start {
+			// Minted only from the held in-memory chain: exact CREATE and START
+			// successes, the bracketed stopped quota and the kernel-held
+			// incarnation whose generation was read on both sides of the held
+			// PID/cgroup observation. Anything less is unavailable, never a
+			// partial or reconstructed receipt.
+			if step.current.Outcome != "succeeded" || execution.create == nil || execution.create.current.Outcome != "succeeded" ||
+				!execution.quota.Valid() || execution.quota.ResourceID() != step.current.ResourceID ||
+				execution.guest.ResourceID() != step.current.ResourceID || execution.guest.Generation() == "" {
+				http.Error(w, "held incarnation unavailable", 409)
+				return
+			}
+			p := execution.parent
+			respond(w, 200, nativeidentity.IdentityRecord{
+				PermitID: p.Envelope.PermitID, EnvelopeDigest: p.EnvelopeDigest, ParentClaimID: p.ClaimID,
+				DomainID: p.Envelope.DomainID, PolicyDigest: p.Envelope.PolicyDigest, NativeName: p.Envelope.NativeName,
+				CreateStepClaimID: execution.create.claim.ID, CreateOperationID: execution.create.current.OperationID,
+				StartStepClaimID: step.claim.ID, StartOperationID: step.current.OperationID,
+				ResourceID: step.current.ResourceID, Generation: execution.guest.Generation(), DatasetGUID: execution.quota.DatasetGUID(),
+			})
+			return
+		}
 		if parts[0] == "quotas" && len(parts) == 2 && step == execution.create {
 			if step.current.Outcome != "succeeded" {
 				http.Error(w, "successful create required", 409)

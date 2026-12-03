@@ -209,6 +209,22 @@ func (c *Coordinator) protectedCallback(plan admission.ExecutionPlan, host admis
 		if started.ResourceID != created.ResourceID {
 			return admission.DispatchReceipt{}, ErrUnknown
 		}
+		if source != nil {
+			// The owner mints the versioned incarnation receipt only from its
+			// held chain: exact CREATE/START operations, physical UUID and the
+			// generation read on both sides of the held kernel observation.
+			identity, e := nativeidentity.ObserveIdentity(ctx, c.owner, start)
+			if e != nil {
+				return admission.DispatchReceipt{}, ErrUnknown
+			}
+			if e = c.store.RecordNativeIdentity(ctx, identity); e != nil {
+				return admission.DispatchReceipt{}, ErrUnknown
+			}
+			record := identity.Record()
+			if record.ResourceID != started.ResourceID || record.StartOperationID != started.OperationID || record.CreateOperationID != created.OperationID {
+				return admission.DispatchReceipt{}, ErrUnknown
+			}
+		}
 		return admission.DispatchReceipt{State: "confirmed", OperationID: started.OperationID, ResourceID: started.ResourceID}, nil
 	}, nil
 }

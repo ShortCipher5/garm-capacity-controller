@@ -138,67 +138,88 @@ func (c *Client) stopped(ctx context.Context, p Prepared) (string, error) {
 }
 func parseStopped(raw []byte, p Prepared) (string, error) { return parseInstance(raw, p, false) }
 func parseInstance(raw []byte, p Prepared, running bool) (string, error) {
+	id, _, e := parseInstanceIdentity(raw, p, running)
+	return id, e
+}
+
+// parseInstanceIdentity reads the physical incarnation markers from the exact
+// compiled instance. volatile.uuid identifies the instance object; the
+// generation marks its root-disk incarnation and can first appear at START,
+// so it is mandatory only once the instance is running. Neither value is a
+// name, tag or listing entry, and neither is trusted without the full
+// compiled-spec equality checked here.
+func parseInstanceIdentity(raw []byte, p Prepared, running bool) (string, string, error) {
 	state, codeWant := "Stopped", 102
 	if running {
 		state, codeWant = "Running", 103
 	}
 	m, e := syncMetadata(raw)
 	if e != nil {
-		return "", e
+		return "", "", e
 	}
 	for k, want := range map[string]string{"name": p.name, "type": "container", "status": state} {
 		v, e := field[string](m, k)
 		if e != nil || v != want {
-			return "", ErrNative
+			return "", "", ErrNative
 		}
 	}
 	code, e := field[int](m, "status_code")
 	if e != nil || code != codeWant {
-		return "", ErrNative
+		return "", "", ErrNative
 	}
 	profiles, e := field[[]string](m, "profiles")
 	if e != nil || len(profiles) != 0 {
-		return "", ErrNative
+		return "", "", ErrNative
 	}
 	var body struct {
 		Config  map[string]string            `json:"config"`
 		Devices map[string]map[string]string `json:"devices"`
 	}
 	if json.Unmarshal(p.Body(), &body) != nil {
-		return "", ErrNative
+		return "", "", ErrNative
 	}
 	config, e := stringMap(m["config"])
 	if e != nil {
-		return "", e
+		return "", "", e
 	}
 	expanded, e := stringMap(m["expanded_config"])
 	if e != nil || !reflect.DeepEqual(config, expanded) {
-		return "", ErrNative
+		return "", "", ErrNative
 	}
 	for k, v := range body.Config {
 		if config[k] != v {
-			return "", ErrNative
+			return "", "", ErrNative
 		}
 	}
 	for k := range config {
 		if _, ok := body.Config[k]; !ok && !strings.HasPrefix(k, "volatile.") && !strings.HasPrefix(k, "image.") {
-			return "", ErrNative
+			return "", "", ErrNative
 		}
 	}
 	for _, k := range []string{"devices", "expanded_devices"} {
 		actual, e := devices(m[k])
 		if e != nil || !reflect.DeepEqual(actual, body.Devices) {
-			return "", ErrNative
+			return "", "", ErrNative
 		}
 	}
 	if config["volatile.base_image"] != p.allocation.Fingerprint {
-		return "", ErrNative
+		return "", "", ErrNative
 	}
 	id := config["volatile.uuid"]
 	if !uuid(id) {
-		return "", ErrNative
+		return "", "", ErrNative
 	}
-	return id, nil
+	generation := config["volatile.uuid.generation"]
+	if generation == "" {
+		if running {
+			return "", "", ErrNative
+		}
+		return id, "", nil
+	}
+	if !uuid(generation) {
+		return "", "", ErrNative
+	}
+	return id, generation, nil
 }
 func (c *Client) dataset(ctx context.Context, p Prepared) (string, error) {
 	raw, e := c.read(ctx, "/1.0/storage-pools/"+p.pool.StoragePool)
@@ -267,4 +288,18 @@ func (c *Client) ObserveResource(ctx context.Context, p Prepared, running bool) 
 		return "", e
 	}
 	return parseInstance(raw, p, running)
+}
+
+// observeResourceIdentity also returns the root-disk generation marker. The
+// generation is mandatory for a running instance and must bracket any held
+// kernel observation unchanged.
+func (c *Client) observeResourceIdentity(ctx context.Context, p Prepared, running bool) (string, string, error) {
+	if !c.matches(p) {
+		return "", "", ErrNative
+	}
+	raw, e := c.read(ctx, "/1.0/instances/"+p.name)
+	if e != nil {
+		return "", "", e
+	}
+	return parseInstanceIdentity(raw, p, running)
 }

@@ -234,6 +234,11 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 				if err != nil || recovered.Handle != original || recovered.ResourceID != bridgeResource || recovered.NativeName != "runner-test" {
 					t.Fatal("authorized recovery lost the committed original", recovered, err)
 				}
+				receipt, err := f.s.LookupStockIdentityReceipt(ctx, f.auth, original)
+				if err != nil || receipt.Handle != original || receipt.Record.ResourceID != bridgeResource ||
+					receipt.Record.Generation != bridgeGeneration || receipt.Record.StartOperationID != bridgeStartOp {
+					t.Fatal("authorized recovery lost the versioned identity receipt", receipt, err)
+				}
 			}
 			f.owner.mu.Lock()
 			if f.owner.createCalls != creates || f.owner.bootstrapCalls != boots || f.owner.startCalls != starts {

@@ -115,7 +115,7 @@ func nativeExecutionFixtureOnStoreForController(t *testing.T, config Config, s *
 			json.NewEncoder(w).Encode(d)
 			return
 		}
-		if (strings.HasPrefix(r.URL.Path, "/v1/native/executions/") && strings.HasSuffix(r.URL.Path, "/journal")) || strings.HasPrefix(r.URL.Path, "/v1/native/retirement-operations/") || strings.HasPrefix(r.URL.Path, "/v1/native/operations/") || strings.HasPrefix(r.URL.Path, "/v1/native/quotas/") || strings.HasPrefix(r.URL.Path, "/v1/native/bootstraps/") {
+		if (strings.HasPrefix(r.URL.Path, "/v1/native/executions/") && strings.HasSuffix(r.URL.Path, "/journal")) || strings.HasPrefix(r.URL.Path, "/v1/native/retirement-operations/") || strings.HasPrefix(r.URL.Path, "/v1/native/operations/") || strings.HasPrefix(r.URL.Path, "/v1/native/quotas/") || strings.HasPrefix(r.URL.Path, "/v1/native/bootstraps/") || strings.HasPrefix(r.URL.Path, "/v1/native/identities/") {
 			evidenceMu.Lock()
 			raw, ok := evidence[r.URL.Path]
 			evidenceMu.Unlock()

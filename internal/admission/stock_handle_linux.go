@@ -39,8 +39,9 @@ const stockCreateHandleAudit = "offline_stock_create_handle_recorded"
 
 // The private qualification schema is never automatically installed by a
 // migration or any executable. It changes no canonical version or state.
-const sqliteOfflineStockCreateHandleSchema = `
-CREATE TABLE offline_stock_create_handles (
+// The v1 handle table and its triggers are byte-identical to their original
+// definitions; the versioned identity receipt objects are additive.
+const sqliteOfflineStockHandlesTableSQL = `CREATE TABLE offline_stock_create_handles (
  handle TEXT PRIMARY KEY NOT NULL CHECK(length(handle)=56),
  permit_id TEXT UNIQUE NOT NULL REFERENCES native_runner_bindings(permit_id),
  stock_source TEXT NOT NULL CHECK(length(stock_source)=64),
@@ -54,13 +55,62 @@ CREATE TABLE offline_stock_create_handles (
  UNIQUE(stock_source,stock_instance),
  UNIQUE(domain_id,resource_id),
  UNIQUE(domain_id,create_operation_id)
-) STRICT;
-CREATE TRIGGER offline_stock_create_handle_immutable
+) STRICT`
+const sqliteOfflineStockHandleImmutableSQL = `CREATE TRIGGER offline_stock_create_handle_immutable
 BEFORE UPDATE ON offline_stock_create_handles
-BEGIN SELECT RAISE(ABORT,'stock create handle is immutable'); END;
-CREATE TRIGGER offline_stock_create_handle_permanent
+BEGIN SELECT RAISE(ABORT,'stock create handle is immutable'); END`
+const sqliteOfflineStockHandlePermanentSQL = `CREATE TRIGGER offline_stock_create_handle_permanent
 BEFORE DELETE ON offline_stock_create_handles
-BEGIN SELECT RAISE(ABORT,'stock create handle is permanent'); END;`
+BEGIN SELECT RAISE(ABORT,'stock create handle is permanent'); END`
+const sqliteOfflineNativeIdentitiesTableSQL = `CREATE TABLE offline_native_identities (
+ permit_id TEXT PRIMARY KEY NOT NULL REFERENCES native_runner_bindings(permit_id),
+ start_step_claim_id TEXT UNIQUE NOT NULL,
+ payload TEXT NOT NULL CHECK(length(payload)>0 AND length(payload)<=4096),
+ payload_hash TEXT NOT NULL CHECK(length(payload_hash)=64),
+ record_sequence INTEGER UNIQUE NOT NULL REFERENCES audit(sequence)
+) STRICT`
+const sqliteOfflineNativeIdentityImmutableSQL = `CREATE TRIGGER offline_native_identity_immutable
+BEFORE UPDATE ON offline_native_identities
+BEGIN SELECT RAISE(ABORT,'native identity receipt is immutable'); END`
+const sqliteOfflineNativeIdentityPermanentSQL = `CREATE TRIGGER offline_native_identity_permanent
+BEFORE DELETE ON offline_native_identities
+BEGIN SELECT RAISE(ABORT,'native identity receipt is permanent'); END`
+const sqliteOfflineStockIdentityReceiptsTableSQL = `CREATE TABLE offline_stock_identity_receipts (
+ handle TEXT PRIMARY KEY NOT NULL REFERENCES offline_stock_create_handles(handle),
+ payload TEXT NOT NULL CHECK(length(payload)>0 AND length(payload)<=4096),
+ payload_hash TEXT NOT NULL CHECK(length(payload_hash)=64),
+ record_sequence INTEGER UNIQUE NOT NULL REFERENCES audit(sequence)
+) STRICT`
+const sqliteOfflineStockIdentityReceiptImmutableSQL = `CREATE TRIGGER offline_stock_identity_receipt_immutable
+BEFORE UPDATE ON offline_stock_identity_receipts
+BEGIN SELECT RAISE(ABORT,'stock identity receipt is immutable'); END`
+const sqliteOfflineStockIdentityReceiptPermanentSQL = `CREATE TRIGGER offline_stock_identity_receipt_permanent
+BEFORE DELETE ON offline_stock_identity_receipts
+BEGIN SELECT RAISE(ABORT,'stock identity receipt is permanent'); END`
+
+var sqliteOfflineStockJournalObjects = []struct {
+	kind, name, table, sql string
+}{
+	{"table", "offline_stock_create_handles", "offline_stock_create_handles", sqliteOfflineStockHandlesTableSQL},
+	{"trigger", "offline_stock_create_handle_immutable", "offline_stock_create_handles", sqliteOfflineStockHandleImmutableSQL},
+	{"trigger", "offline_stock_create_handle_permanent", "offline_stock_create_handles", sqliteOfflineStockHandlePermanentSQL},
+	{"table", "offline_native_identities", "offline_native_identities", sqliteOfflineNativeIdentitiesTableSQL},
+	{"trigger", "offline_native_identity_immutable", "offline_native_identities", sqliteOfflineNativeIdentityImmutableSQL},
+	{"trigger", "offline_native_identity_permanent", "offline_native_identities", sqliteOfflineNativeIdentityPermanentSQL},
+	{"table", "offline_stock_identity_receipts", "offline_stock_identity_receipts", sqliteOfflineStockIdentityReceiptsTableSQL},
+	{"trigger", "offline_stock_identity_receipt_immutable", "offline_stock_identity_receipts", sqliteOfflineStockIdentityReceiptImmutableSQL},
+	{"trigger", "offline_stock_identity_receipt_permanent", "offline_stock_identity_receipts", sqliteOfflineStockIdentityReceiptPermanentSQL},
+}
+
+const sqliteOfflineStockCreateHandleSchema = sqliteOfflineStockHandlesTableSQL + ";\n" +
+	sqliteOfflineStockHandleImmutableSQL + ";\n" +
+	sqliteOfflineStockHandlePermanentSQL + ";\n" +
+	sqliteOfflineNativeIdentitiesTableSQL + ";\n" +
+	sqliteOfflineNativeIdentityImmutableSQL + ";\n" +
+	sqliteOfflineNativeIdentityPermanentSQL + ";\n" +
+	sqliteOfflineStockIdentityReceiptsTableSQL + ";\n" +
+	sqliteOfflineStockIdentityReceiptImmutableSQL + ";\n" +
+	sqliteOfflineStockIdentityReceiptPermanentSQL
 
 // PrepareOfflineStockCreateHandleJournal explicitly installs the private
 // offline handle journal on an offline ledger. No migration or executable
@@ -226,6 +276,12 @@ OR EXISTS(SELECT 1 FROM audit WHERE kind='deleting_marked' AND request_key=?)`, 
 			return ErrStockCreateHandle
 		}
 		*out, err = stockCreateHandleRecord(tx, authority, h)
+		if err != nil {
+			return err
+		}
+		// A committed handle and its versioned identity receipt are one atomic
+		// pair; a missing or drifted receipt refuses the whole lookup.
+		_, err = stockIdentityReceiptRecord(tx, permit.id, h)
 		return err
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -255,6 +311,26 @@ OR EXISTS(SELECT 1 FROM audit WHERE kind='deleting_marked' AND request_key=?)`, 
 (handle,permit_id,stock_source,stock_instance,domain_id,resource_id,create_operation_id,payload,payload_hash,record_sequence)
 VALUES(?,?,?,?,?,?,?,?,?,?)`, facts.Handle.String(), permit.id, facts.StockSourceIdentity, facts.StockInstanceID, facts.DomainID, facts.ResourceID, facts.CreateOperationID, raw, stockCreateHandleDigest(facts.Handle, raw), sequence)
 	if err != nil {
+		return err
+	}
+	// The versioned identity receipt commits atomically with the original
+	// result. Without the durable owner-attested incarnation receipt there is
+	// no handle at all; the charge is retained by the caller's rollback.
+	identity, err := nativeIdentityReceiptRecord(tx, permit.id)
+	if err != nil {
+		return err
+	}
+	receipt := StockIdentityReceipt{Handle: facts.Handle, Record: identity.Record, RecordedAt: facts.RecordedAt}
+	receiptRaw, _, err := nativeJSON(receipt)
+	if err != nil {
+		return err
+	}
+	receiptSequence, err := nativeAuditSequence(tx, stockIdentityReceiptAudit, permit.id, facts.RecordedAt)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`INSERT INTO offline_stock_identity_receipts
+(handle,payload,payload_hash,record_sequence) VALUES(?,?,?,?)`, facts.Handle.String(), receiptRaw, stockIdentityReceiptDigest(facts.Handle, receiptRaw), receiptSequence); err != nil {
 		return err
 	}
 	*out, err = stockCreateHandleRecord(tx, authority, facts.Handle)
