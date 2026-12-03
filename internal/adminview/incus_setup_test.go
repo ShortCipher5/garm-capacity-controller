@@ -2,6 +2,7 @@ package adminview
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http/httptest"
 	"path/filepath"
@@ -223,6 +224,40 @@ func TestIncusSetupUnresolvedTargetHoldsFreshApprovalAfterRestart(t *testing.T) 
 		}
 	}
 
+	type targetStatus struct {
+		ID          string                      `json:"target_id"`
+		Hold        *bool                       `json:"unresolved_installation_hold"`
+		Running     bool                        `json:"running"`
+		LastAttempt admission.IncusSetupAttempt `json:"last_attempt"`
+	}
+	status := func(h *Handler, id string) targetStatus {
+		t.Helper()
+		w := send(h, "GET", "")
+		var res struct {
+			Targets []targetStatus `json:"targets"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &res) != nil {
+			t.Fatalf("setup status: %d %s", w.Code, w.Body)
+		}
+		for _, target := range res.Targets {
+			if target.ID == id && target.Hold != nil {
+				return target
+			}
+		}
+		t.Fatalf("status omitted target or hold for %s: %s", id, w.Body)
+		return targetStatus{}
+	}
+	code := func(w *httptest.ResponseRecorder) string {
+		t.Helper()
+		var reply struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(w.Body.Bytes(), &reply) != nil {
+			t.Fatalf("invalid setup response: %s", w.Body)
+		}
+		return reply.Code
+	}
+
 	store := open()
 	h, stop := start(store, "1")
 	first := inspect(h, held)
@@ -238,10 +273,27 @@ func TestIncusSetupUnresolvedTargetHoldsFreshApprovalAfterRestart(t *testing.T) 
 		t.Fatal(err)
 	}
 
+	// Recreate a history that could be written by older controllers: a later
+	// terminal attempt did not settle this target's original unknown row.
+	legacyDigest := strings.Repeat("9", 64)
+	legacy, err := sql.Open("sqlite3", db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, insertErr := legacy.ExecContext(ctx, "INSERT INTO incus_setup_v1(target,digest,status) VALUES(?,?,'verified')", held, legacyDigest)
+	closeErr := legacy.Close()
+	if insertErr != nil || closeErr != nil {
+		t.Fatalf("legacy history fixture: %v, %v", insertErr, closeErr)
+	}
+
 	store = open()
 	h, _ = start(store, "2")
-	if w := send(h, "GET", ""); w.Code != 200 || !strings.Contains(w.Body.String(), first) {
-		t.Fatalf("held target must still support status reads: %d %s", w.Code, w.Body)
+	latest := admission.IncusSetupAttempt{Target: held, Digest: legacyDigest, Status: "verified"}
+	if got := status(h, held); !*got.Hold || got.LastAttempt != latest || got.Running {
+		t.Fatalf("status must show the latest terminal row and the older hold: %+v", got)
+	}
+	if got := status(h, other); *got.Hold || got.LastAttempt != (admission.IncusSetupAttempt{}) {
+		t.Fatalf("different target should have no attempt or hold: %+v", got)
 	}
 	fresh := inspect(h, held)
 	if fresh == first {
@@ -251,20 +303,40 @@ func TestIncusSetupUnresolvedTargetHoldsFreshApprovalAfterRestart(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w := apply(h, held, fresh); w.Code != 409 || !strings.Contains(w.Body.String(), "earlier installation outcome is unknown") {
+	if w := apply(h, held, strings.Repeat("0", 64)); w.Code != 409 || code(w) != "" {
+		t.Fatalf("wrong digest must not be reported as a definite hold: %d %s", w.Code, w.Body)
+	}
+	if w := apply(h, held, fresh); w.Code != 409 || code(w) != "unresolved_installation_hold" || !strings.Contains(w.Body.String(), "earlier installation outcome is unknown") {
 		t.Fatalf("fresh approval for unresolved target: %d %s", w.Code, w.Body)
 	}
-	requireAttempt(store, held, first, "unknown")
+	requireAttempt(store, held, legacyDigest, "verified")
+	if got := status(h, held); !*got.Hold || got.LastAttempt != latest {
+		t.Fatalf("inspection or blocked apply changed the durable status: %+v", got)
+	}
 	after, err := store.Snapshot(ctx)
 	if err != nil || heldApplies.Load() != 1 || len(after.Audit) != len(before.Audit) {
 		t.Fatalf("refusal dispatched or changed the ledger: attempts %d, audit %d to %d, error %v", heldApplies.Load(), len(before.Audit), len(after.Audit), err)
 	}
 
 	unrelated := inspect(h, other)
-	if w := apply(h, other, unrelated); w.Code != 202 {
-		t.Fatalf("different target refused: %d %s", w.Code, w.Body)
+	if w := apply(h, other, unrelated); w.Code != 202 || code(w) != "" {
+		t.Fatalf("different target refused or mislabeled: %d %s", w.Code, w.Body)
 	}
 	requireAttempt(store, other, unrelated, "verified")
+	until := time.Now().Add(3 * time.Second)
+	for {
+		got := status(h, other)
+		if *got.Hold {
+			t.Fatal("known terminal outcome still has a hold")
+		}
+		if !got.Running {
+			break
+		}
+		if !time.Now().Before(until) {
+			t.Fatal("first unrelated attempt did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	next := inspect(h, other)
 	if next == unrelated {
 		t.Fatal("terminal control did not obtain a fresh approval")
