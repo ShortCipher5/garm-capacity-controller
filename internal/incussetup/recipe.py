@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -18,7 +19,7 @@ BASE = "/var/lib/garm-capacity-incus-onboarding"
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C",
        "DEBIAN_FRONTEND": "noninteractive", "HOME": "/root"}
 LIMIT = 1 << 20
-STATES = {"missing", "pristine", "configured", "manual_review", "unsupported"}
+STATES = {"missing", "pristine", "pristine_missing_dnsmasq", "configured", "manual_review", "unsupported"}
 
 
 class Unknown(Exception):
@@ -152,7 +153,14 @@ def inspect():
     if not os_supported():
         return "unsupported", ""
     if os.path.exists(SOCKET):
-        return classify(api(""), api("/storage-pools?recursion=1"), api("/profiles/default"), api)
+        state, version = classify(api(""), api("/storage-pools?recursion=1"), api("/profiles/default"), api)
+        # Minimal initialization of a pristine daemon creates a managed bridge.
+        # For preinstalled Incus, do not approve an initialization that cannot
+        # start that bridge, and do not install missing packages on this path.
+        # Fresh package installation supplies dnsmasq-base before this recheck.
+        if state == "pristine" and not shutil.which("dnsmasq", path=ENV["PATH"]):
+            return "pristine_missing_dnsmasq", version
+        return state, version
     # An unavailable daemon, live LXD or retained database is not "not installed".
     paths = ("/var/lib/incus", "/var/lib/lxd", "/var/snap/lxd", "/usr/bin/incus",
              "/usr/local/bin/incus", "/opt/incus", "/usr/libexec/incus")

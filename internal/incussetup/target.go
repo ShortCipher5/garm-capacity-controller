@@ -76,7 +76,7 @@ func (r Report) valid(mode, nonce string) bool {
 		if !pkgVersion.MatchString(r.Version) {
 			return false
 		}
-	case "configured", "pristine":
+	case "configured", "pristine", "pristine_missing_dnsmasq":
 		if r.Version == "" {
 			return false
 		}
