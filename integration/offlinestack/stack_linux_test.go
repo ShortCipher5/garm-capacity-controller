@@ -38,7 +38,7 @@ import (
 // producer and native coordinator are real implementations. The native owner
 // boundary is explicitly a test TLS server: no Incus, ZFS, PID1 or live runner.
 func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
-	for _, mode := range []string{"retire-evidence-mismatch", "retire-stop-cancel-restart", "retire-success", "retire-stop-ack-lost", "retire-delete-ack-lost", "retire-stop-unknown", "retire-delete-unknown", "success", "grant-result-lost", "journal-ack-lost", "create-ack-lost", "bootstrap-ack-lost", "start-ack-lost"} {
+	for _, mode := range []string{"retire-evidence-mismatch", "retire-stop-cancel-restart", "retire-success", "retire-release", "retire-stop-ack-lost", "retire-delete-ack-lost", "retire-stop-unknown", "retire-delete-unknown", "success", "grant-result-lost", "journal-ack-lost", "create-ack-lost", "bootstrap-ack-lost", "start-ack-lost"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			const controller = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -268,9 +268,38 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 				if strings.HasPrefix(mode, "retire-") {
 					exerciseRetirement(t, &f, permit, reopen)
 				}
+				if mode == "retire-release" {
+					// The exact original runner and its storage are proven
+					// retired: the slot is released exactly once, the tombstone
+					// survives restart, and a retry never double-credits.
+					coordinator, err := nativecontroller.New(ctx, f.config)
+					if err != nil {
+						t.Fatal(err)
+					}
+					original, err := stockhandle.Parse(result.ProviderID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					release, err := coordinator.ReleaseRetired(ctx, permit, f.auth, original)
+					if err != nil || release.AbsenceDigest == "" {
+						t.Fatal("exact release failed", release, err)
+					}
+					if _, err = coordinator.ReleaseRetired(ctx, permit, f.auth, original); err == nil {
+						t.Fatal("duplicate release accepted")
+					}
+					reopen()
+					tombstone, err := f.s.LookupRelease(ctx, release.Request.Key)
+					if err != nil || tombstone != release {
+						t.Fatal("restart lost the release tombstone", tombstone, err)
+					}
+				}
 			}
 			state, e := f.s.ReadBrokerGrantState(ctx)
-			if e != nil || state.Allocated.Global.Runners != 1 || len(state.Grants) != 1 {
+			wantRunners := int64(1)
+			if mode == "retire-release" {
+				wantRunners = 0
+			}
+			if e != nil || state.Allocated.Global.Runners != wantRunners || len(state.Grants) != 1 {
 				t.Fatal("restart released or duplicated capacity", e, state.Allocated)
 			}
 		})
