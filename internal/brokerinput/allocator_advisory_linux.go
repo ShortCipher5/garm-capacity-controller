@@ -620,7 +620,9 @@ func allocatorDecisionReason(s capacitybroker.Snapshot, planned allocatorHeldVie
 	if d.Additional > 0 {
 		return allocatorDecisionPartial
 	}
-	if d.DeferredByInflight > 0 && (!unmetWarm || d.RemainingQueued > 0) {
+	// An in-flight deferral explains only its own jobs. Independent unmet
+	// queue or warm demand still needs its actual capacity-blocker reason.
+	if d.DeferredByInflight > 0 && d.RemainingQueued == 0 && !unmetWarm {
 		return allocatorDecisionDeferredInflight
 	}
 	if d.RemainingQueued == 0 && !unmetWarm {
