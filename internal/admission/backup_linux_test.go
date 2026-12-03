@@ -2,6 +2,7 @@ package admission
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
 )
 
 func sqliteBackupDir(t *testing.T) string {
@@ -376,6 +379,9 @@ func TestSQLiteRestoreVerifiesIndexedReleaseJournal(t *testing.T) {
 		{"post-indexing audit with both indexes cleared", "indexes", true},
 		{"post-indexing audit without tombstone", "tombstone", true},
 		{"migrated unindexed v2 release with pre-indexing audit", "legacy", false},
+		{"migrated unindexed v2 release without its audit", "legacy-no-audit", true},
+		{"unindexed v2 release relabeled as confirmed absence", "relabel-v2", true},
+		{"legacy confirmed absence with canonical record", "legacy-confirmed", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -415,7 +421,7 @@ func TestSQLiteRestoreVerifiesIndexedReleaseJournal(t *testing.T) {
 			}
 			defer restored.Close()
 			got, err := restored.LookupRelease(ctx, hold.Key)
-			if err != nil || got.Request != hold || got.AbsenceDigest != decision.EvidenceDigest ||
+			if err != nil || got.Request != hold || (tc.change != "legacy-confirmed" && got.AbsenceDigest != decision.EvidenceDigest) ||
 				!got.ReleasedAt.Equal(decision.ReleasedAt) || sqliteSnapshot(t, restored).Ready {
 				t.Fatal("valid release was not preserved as historical evidence", got, err)
 			}
@@ -439,7 +445,7 @@ func changeIndexedReleaseBackup(t *testing.T, path, key, change string) error {
 	}
 	defer artifact.Close()
 	switch change {
-	case "record", "indexes", "legacy":
+	case "record", "indexes", "legacy", "legacy-no-audit", "relabel-v2", "legacy-confirmed":
 		if _, err := artifact.db.Exec("DROP TRIGGER releases_are_immutable_update"); err != nil {
 			return err
 		}
@@ -451,17 +457,46 @@ func changeIndexedReleaseBackup(t *testing.T, path, key, change string) error {
 		if err != nil {
 			return err
 		}
+		if change == "relabel-v2" || change == "legacy-confirmed" {
+			if _, err := artifact.db.Exec("UPDATE audit SET kind='released_confirmed_absence' WHERE kind='slot_reuse_released' AND request_key=?", key); err != nil {
+				return err
+			}
+		}
+		if change == "legacy-confirmed" {
+			release, err := artifact.LookupRelease(t.Context(), key)
+			if err != nil {
+				return err
+			}
+			var record incusapi.ProjectAbsenceRecord
+			record.Identity.Subject.ReservationKey = key
+			record.Identity.Subject.PoolID = release.Request.Pool
+			record.Identity.Subject.CPUMillis = release.Request.Resources.CPU
+			record.Identity.Subject.RAMMiB = release.Request.Resources.RAM
+			record.StartedAt = release.ReleasedAt.Add(-2 * time.Second)
+			record.CompletedAt = release.ReleasedAt.Add(-time.Second)
+			record.MatchingPasses, record.ProjectOnly = 2, true
+			raw, err := json.Marshal(record)
+			if err != nil {
+				return err
+			}
+			if _, err := artifact.db.Exec("UPDATE releases SET record=?,absence_digest=? WHERE request_key=?", raw, evidenceDigest(raw), key); err != nil {
+				return err
+			}
+		}
 		if _, err := artifact.db.Exec(`CREATE TRIGGER releases_are_immutable_update BEFORE UPDATE ON releases
 BEGIN SELECT RAISE(ABORT,'releases are immutable'); END;`); err != nil {
 			return err
 		}
-		if change == "legacy" {
+		if change == "legacy" || change == "legacy-no-audit" {
 			// v30 wrote the same v2 record and audit kind, without the index
 			// fields or the v31 migration marker. Retain newer table columns
 			// as other migration fixtures do; the artifact still runs the
 			// actual v30-to-current upgrade before verification.
 			_, err = artifact.db.Exec(`DELETE FROM audit WHERE kind IN ('schema_migrated_v31','schema_migrated_v32');
 PRAGMA user_version=30;`)
+			if err == nil && change == "legacy-no-audit" {
+				_, err = artifact.db.Exec("DELETE FROM audit WHERE kind='slot_reuse_released' AND request_key=?", key)
+			}
 		}
 	case "audit":
 		_, err = artifact.db.Exec("DELETE FROM audit WHERE kind='slot_reuse_released' AND request_key=?", key)
