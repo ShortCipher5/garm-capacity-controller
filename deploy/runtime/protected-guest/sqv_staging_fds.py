@@ -42,6 +42,22 @@ class _WriterCustody:
 
 
 @dataclass(frozen=True, slots=True)
+class Handoff:
+    """Numbers borrowed for immediate use; not a lease and not ownership."""
+
+    runtime_fds: tuple
+    policy_fd: int
+    keyring_fd: int
+    envelope_fd: int
+    cleartext_writer_fd: int
+
+    @property
+    def pass_fds(self):
+        return (*(fd for _, fd in self.runtime_fds), self.policy_fd,
+                self.keyring_fd, self.envelope_fd, self.cleartext_writer_fd)
+
+
+@dataclass(frozen=True, slots=True)
 class Transport:
     runtime_fds: tuple
     policy_fd: int
@@ -53,6 +69,19 @@ class Transport:
     @property
     def cleartext_writer_fd(self):
         return self._writer.get()
+
+    def borrow_handoff(self):
+        """Get one complete snapshot while the owned writer is still open.
+
+        Use synchronously inside the owning context, before parent-writer
+        closure. Do not race closure, retain the snapshot for later use, or
+        close its descriptors. Previously copied integers and snapshots do not
+        become safe merely because this method can no longer return new ones.
+        The supervisor's reader is intentionally not part of this handoff.
+        """
+        writer = self._writer.get()
+        return Handoff(self.runtime_fds, self.policy_fd, self.keyring_fd,
+                       self.envelope_fd, writer)
 
     def close_parent_writer(self):
         """Release the owned writer once, before waiting for EOF."""

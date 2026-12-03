@@ -126,3 +126,26 @@ class FdTests(unittest.TestCase):
             for name in ("runtime_fds", "policy_fd", "keyring_fd", "envelope_fd", "cleartext_reader_fd"):
                 with self.subTest(name=name), self.assertRaises(FrozenInstanceError):
                     setattr(t, name, 0)
+
+    def test_whole_handoff_is_in_context_only_and_excludes_reader(self):
+        with stage._owned(FILES, **self.inputs()) as t:
+            handoff = t.borrow_handoff()
+            self.assertEqual(handoff.runtime_fds, t.runtime_fds)
+            expected = (*(fd for _, fd in t.runtime_fds), t.policy_fd,
+                        t.keyring_fd, t.envelope_fd, t.cleartext_writer_fd)
+            self.assertEqual(handoff.pass_fds, expected)
+            self.assertNotIn(t.cleartext_reader_fd, handoff.pass_fds)
+            with self.assertRaises(FrozenInstanceError):
+                handoff.policy_fd = 0
+            t.close_parent_writer()
+            with self.assertRaisesRegex(ValueError, "writer is closed"):
+                t.borrow_handoff()
+            self.assertEqual(os.read(t.cleartext_reader_fd, 1), b"")
+        with self.assertRaisesRegex(ValueError, "writer is closed"):
+            t.borrow_handoff()
+
+    def test_whole_handoff_refuses_after_normal_context_exit(self):
+        with stage._owned(FILES, **self.inputs()) as t:
+            self.assertIsInstance(t.borrow_handoff(), stage.Handoff)
+        with self.assertRaisesRegex(ValueError, "writer is closed"):
+            t.borrow_handoff()
