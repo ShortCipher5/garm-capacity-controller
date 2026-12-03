@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	common "github.com/cloudbase/garm-provider-common/params"
 )
 
@@ -22,6 +23,44 @@ func TestStaticConfigCheckIsLocalAndDoesNotCreateDatabase(t *testing.T) {
 	if e := checkStaticConfig(c, false); e != nil {
 		t.Fatal("valid scoped static config refused", e)
 	}
+	t.Run("native stock scope parity", func(t *testing.T) {
+		c := c
+		c.Pools = map[string]gateway.PoolPolicy{"pool-a": c.Pools["pool-a"], "pool-b": c.Pools["pool-a"]}
+		c.EnableStockProvider = true
+		first := gatewayrpc.StockScope{Controller: c.Controller, PoolID: "pool-a", ProviderName: "capacity", ClientFingerprint: strings.Repeat("c", 64)}
+		second := gatewayrpc.StockScope{Controller: c.Controller, PoolID: "pool-b", ProviderName: "capacity", ClientFingerprint: strings.Repeat("d", 64)}
+		duplicate := second
+		duplicate.PoolID = first.PoolID
+		c.StockProviderScopes = []gatewayrpc.StockScope{first, duplicate}
+		if err := checkStaticConfig(c, false); err != nil {
+			t.Fatal("non-native stock may retain two distinct leaves for one scope", err)
+		}
+
+		// Check only shape: no native store, owner certificates or connections
+		// should be required by this static validation.
+		c.NativeStock = map[string]nativeStockPoolConfiguration{"pool-a": {}, "pool-b": {}}
+		if err := checkStaticConfig(c, false); err == nil {
+			t.Fatal("static check accepted duplicate native pool scope")
+		}
+		c.StockProviderScopes = []gatewayrpc.StockScope{first}
+		if err := checkStaticConfig(c, false); err == nil {
+			t.Fatal("static check accepted incomplete native pool scope coverage")
+		}
+		c.StockProviderScopes = []gatewayrpc.StockScope{first, second}
+		c.NativeStock = map[string]nativeStockPoolConfiguration{"pool-a": {}, "wrong-pool": {}}
+		if err := checkStaticConfig(c, false); err == nil {
+			t.Fatal("static check accepted an unscoped native pool at equal count")
+		}
+		c.NativeStock = map[string]nativeStockPoolConfiguration{"pool-a": {}, "pool-b": {}}
+		c.EnableStockProvider = false
+		if err := checkStaticConfig(c, false); err == nil {
+			t.Fatal("static check accepted native pools without stock provider enabled")
+		}
+		c.EnableStockProvider = true
+		if err := checkStaticConfig(c, false); err != nil {
+			t.Fatal("exact native stock pool scope coverage should pass static shape check", err)
+		}
+	})
 	if _, e := os.Stat(db); !os.IsNotExist(e) {
 		t.Fatal("preflight touched database", e)
 	}
