@@ -4,6 +4,8 @@ package nativeapi
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 )
 
@@ -95,5 +97,64 @@ func TestInstanceIdentityGenerationRules(t *testing.T) {
 	id, generation, e = parseInstanceIdentity(encodeStopped(m), p, true)
 	if e != nil || id != "12345678-1234-1234-1234-123456789abc" || generation != "44444444-4444-4444-8444-444444444444" {
 		t.Fatal("running identity not read", id, generation, e)
+	}
+}
+
+// Confirmed absence is exact: only a not-found answer from the private domain
+// allows the CREATE submit that follows. A pre-existing instance - including a
+// same-name replacement planted before the first read - refuses before any
+// mutation, and absence is never inferred from a listing or an error.
+func TestConfirmedAbsenceRequiresExactNotFound(t *testing.T) {
+	for _, mode := range []string{"absent", "replacement", "listing", "server-error"} {
+		t.Run(mode, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/1.0/instances/runner-a" {
+					t.Error("unexpected read", r.Method, r.URL.Path)
+				}
+				switch mode {
+				case "absent":
+					w.WriteHeader(http.StatusNotFound)
+				case "replacement":
+					// A same-name instance already occupies the name.
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":{"name":"runner-a"}}`))
+				case "listing":
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"type":"sync","status_code":200,"metadata":[]}`))
+				case "server-error":
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			defer server.Close()
+			client := server.Client()
+			client.Transport = journalRewrite{server.URL, client.Transport}
+			c := &Client{http: client}
+			err := c.readAbsent(t.Context(), "/1.0/instances/runner-a")
+			if mode == "absent" && err != nil {
+				t.Fatal("exact absence refused", err)
+			}
+			if mode != "absent" && err == nil {
+				t.Fatal("pre-existing or unreadable instance accepted as absent")
+			}
+		})
+	}
+	var nilClient *Client
+	if err := nilClient.readAbsent(t.Context(), "/1.0/instances/runner-a"); err == nil {
+		t.Fatal("nil client read absence")
+	}
+}
+
+// The running storage recheck refuses fabricated or mismatched inputs before
+// any read; the live equality flow is covered at the disposable lane.
+func TestRunningStorageRecheckRefusesFabricatedInputs(t *testing.T) {
+	var c *Client
+	if err := c.VerifyRunningStorage(t.Context(), Prepared{}, nil, StoppedQuota{}); err == nil {
+		t.Fatal("nil client rechecked storage")
+	}
+	if err := (&Client{}).VerifyRunningStorage(t.Context(), Prepared{}, nil, StoppedQuota{}); err == nil {
+		t.Fatal("unbound client rechecked storage")
+	}
+	if (StoppedQuota{}).Valid() {
+		t.Fatal("zero quota promoted")
 	}
 }

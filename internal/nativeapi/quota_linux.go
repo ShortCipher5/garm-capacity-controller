@@ -5,6 +5,8 @@ package nativeapi
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
 	"reflect"
 	"strings"
 	"time"
@@ -302,4 +304,73 @@ func (c *Client) observeResourceIdentity(ctx context.Context, p Prepared, runnin
 		return "", "", e
 	}
 	return parseInstanceIdentity(raw, p, running)
+}
+
+// ObserveAbsent confirms the exact compiled instance name is absent from the
+// private domain immediately before CREATE. Within the fresh private daemon
+// this is the confirmed-absence half of the sole-owner fence: the CREATE
+// submit that follows succeeds only because the name did not exist, so the
+// later held observation binds to this attempt's submission rather than to a
+// pre-existing, replaced or restored instance. Any existing instance, listing
+// answer or transport failure refuses.
+func (c *Client) ObserveAbsent(ctx context.Context, p Prepared) error {
+	if !c.matches(p) || c.CheckBoundary(ctx) != nil {
+		return ErrNative
+	}
+	if _, e := c.Identity(ctx); e != nil {
+		return ErrNative
+	}
+	return c.readAbsent(ctx, "/1.0/instances/"+p.name)
+}
+
+// readAbsent requires the exact not-found answer from the private domain.
+// Anything else - an existing instance, a listing, a server error or a
+// transport failure - refuses; absence is never inferred from an empty list.
+func (c *Client) readAbsent(ctx context.Context, path string) error {
+	if c == nil || c.http == nil {
+		return ErrNative
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://native.invalid"+path, nil)
+	if err != nil {
+		return ErrNative
+	}
+	response, err := c.http.Do(request)
+	if err != nil {
+		return ErrNative
+	}
+	defer response.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
+	if response.StatusCode != http.StatusNotFound {
+		return ErrNative
+	}
+	return nil
+}
+
+// VerifyRunningStorage rechecks the exact original storage identity of the
+// running instance at the identity boundary: the same instance UUID under full
+// compiled-spec equality, the same dataset path, the same root-read ZFS GUID
+// and the same enforced bytes as the pre-START stopped observation, bracketed
+// by a second instance read. A stable generation or a pre-START disk GUID
+// alone is not proof the disk stayed the same.
+func (c *Client) VerifyRunningStorage(ctx context.Context, p Prepared, reader *nativequota.Reader, want StoppedQuota) error {
+	if !c.matches(p) || reader == nil || !want.Valid() || want.domain != c.policy.DomainID() || want.policy != c.policy.Digest() || want.name != p.name || c.CheckBoundary(ctx) != nil {
+		return ErrNative
+	}
+	resource, e := c.ObserveResource(ctx, p, true)
+	if e != nil || resource != want.ResourceID() {
+		return ErrNative
+	}
+	dataset, e := c.dataset(ctx, p)
+	if e != nil || dataset != want.Dataset() {
+		return ErrNative
+	}
+	disk, e := reader.Read(ctx, dataset, p.allocation.Disk*(1<<20))
+	if e != nil || !disk.Valid() || disk.Dataset() != want.Dataset() || disk.GUID() != want.DatasetGUID() || disk.Bytes() != want.Bytes() {
+		return ErrNative
+	}
+	again, e := c.ObserveResource(ctx, p, true)
+	if e != nil || again != resource {
+		return ErrNative
+	}
+	return nil
 }

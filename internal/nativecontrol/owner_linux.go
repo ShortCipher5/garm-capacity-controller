@@ -210,12 +210,18 @@ func (o *executionOwner) serve(w http.ResponseWriter, r *http.Request) {
 			// Minted only from the held in-memory chain: exact CREATE and START
 			// successes, the bracketed stopped quota and the kernel-held
 			// incarnation whose generation was read on both sides of the held
-			// PID/cgroup observation. Anything less is unavailable, never a
+			// PID/cgroup observation. The original storage identity is rechecked
+			// live at this boundary: a pre-START disk GUID alone is not proof
+			// the disk stayed the same. Anything less is unavailable, never a
 			// partial or reconstructed receipt.
 			if step.current.Outcome != "succeeded" || execution.create == nil || execution.create.current.Outcome != "succeeded" ||
 				!execution.quota.Valid() || execution.quota.ResourceID() != step.current.ResourceID ||
 				execution.guest.ResourceID() != step.current.ResourceID || execution.guest.Generation() == "" {
 				http.Error(w, "held incarnation unavailable", 409)
+				return
+			}
+			if e := o.api.VerifyRunningStorage(r.Context(), execution.prepared, o.quota, execution.quota); e != nil {
+				http.Error(w, "original storage identity unavailable", 409)
 				return
 			}
 			p := execution.parent
@@ -286,6 +292,13 @@ func (o *executionOwner) create(ctx context.Context, in executionRequest) (strin
 		return claim.ID, ErrControl
 	}
 	execution.create = step
+	// Confirmed absence is the first half of the sole-owner fence: within the
+	// fresh private domain the exact name must not exist immediately before
+	// this attempt's CREATE, so daemon-enforced name uniqueness binds the later
+	// held observation to this submission, never to a replacement or restore.
+	if e := o.api.ObserveAbsent(ctx, prepared); e != nil {
+		return claim.ID, ErrControl
+	}
 	op, e := o.api.CreateStopped(ctx, prepared)
 	if e != nil {
 		return claim.ID, ErrControl
