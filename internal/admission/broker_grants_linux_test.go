@@ -850,6 +850,29 @@ func TestOfflineSharedCapDenialBindsExactChargedRunner(t *testing.T) {
 		t.Fatalf("an unresolvable key gained bound evidence: %+v", charged)
 	}
 
+	t.Run("exact expiry with an otherwise attributable charge", func(t *testing.T) {
+		candidate := batch("3")
+		clock := s.now
+		reference := clock()
+		candidate.Grants[0].ExpiresAt = reference.Add(time.Second)
+		ticks := 0
+		s.now = func() time.Time {
+			ticks++
+			if ticks == 1 {
+				return reference
+			}
+			return candidate.Grants[0].ExpiresAt
+		}
+		defer func() { s.now = clock }()
+
+		grants, denial, err := s.IssueBrokerGrantsWithBoundDenialObservation(ctx, candidate, aKey)
+		_, observed := denial.Snapshot()
+		_, bound := denial.ChargedRunner()
+		if ticks != 2 || err != ErrBrokerGrant || len(grants) != 0 || observed || bound {
+			t.Fatalf("final expiry changed refusal or produced attribution: %v (%d grants, %d clock reads)", err, len(grants), ticks)
+		}
+	})
+
 	rightDenial, rightSnap := refuse("c", aKey, 1)
 	charged, bound := rightDenial.ChargedRunner()
 	if !bound {

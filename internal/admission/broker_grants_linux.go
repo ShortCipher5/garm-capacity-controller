@@ -648,10 +648,13 @@ func (s *SQLiteStore) issueBrokerGrantsObserved(ctx context.Context, b BrokerGra
 					if !countOnly {
 						return ErrBrokerGrant
 					}
+					runner, bound := boundChargedGroupRunner(shared, groupID, expectedChargedRunner, reservations, inventory, released, allocated)
+					// Check freshness after attribution as well as accounting.
 					// A long read, expiry, or a backwards clock jump must not
 					// turn a now-ambiguous refusal into positive attribution.
 					checkedAt := s.now()
-					if !checkedAt.Before(now) && g.ExpiresAt.After(checkedAt) && sqliteObservationsFresh(config, checkedAt) {
+					if !checkedAt.Before(now) && !checkedAt.Round(0).Before(now.Round(0)) &&
+						g.ExpiresAt.After(checkedAt) && sqliteObservationsFresh(config, checkedAt) {
 						observation.snapshot = BrokerGrantDenialSnapshot{
 							CandidateBatchDigest: hash, AuditSequence: seq, PolicyRevision: policy.Revision,
 							GroupID: groupID, RequestedRunners: g.Resources.Runners, GroupRunnerLimit: limit,
@@ -659,7 +662,7 @@ func (s *SQLiteStore) issueBrokerGrantsObserved(ctx context.Context, b BrokerGra
 							ChargedHostRunners: allocated.Hosts[g.Host].Runners, ChargedPoolRunners: allocated.Pools[id].Runners,
 							ObservedAt: checkedAt.UTC(),
 						}
-						if runner, ok := boundChargedGroupRunner(shared, groupID, expectedChargedRunner, reservations, inventory, released, allocated); ok {
+						if bound {
 							runner.ObservedAt = checkedAt.UTC()
 							observation.charged = runner
 						}
