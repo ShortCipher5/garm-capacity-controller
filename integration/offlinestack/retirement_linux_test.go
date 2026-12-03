@@ -16,6 +16,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontroller"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeretained"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
 )
 
 // This owner is a protocol double, not evidence of actual STOP/DELETE or absence.
@@ -105,8 +106,15 @@ func (o *nativeBridgeOwner) serveRetirement(w http.ResponseWriter, r *http.Reque
 	if evidence {
 		now := time.Now().UTC()
 		d := nativeretained.Descriptor{Version: nativeretained.Version, Nonce: r.URL.Query().Get("nonce"), IssuedAt: now, Owner: o.descriptor, Delete: record, Qualification: "retained_observations_only", NamespaceInode: 42, NamespaceTerminated: true, NamespaceObservedAt: now, InstanceAbsent: true, InstanceObservedAt: now, StorageObservedAt: now, RootGUID: "101", RootQuotaBytes: 4096, RootUsedBytes: 1024, RootAvailableBytes: 3072, PoolGUID: "102", PoolLoadGUID: "103", PoolAllocatedBytes: 1024, PoolFreeBytes: 3072, PoolSizeBytes: 4096}
-		if o.mode == "retire-evidence-mismatch" {
+		switch o.mode {
+		case "retire-evidence-mismatch":
 			d.Delete.ResourceID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+		case "retire-old-namespace":
+			d.NamespaceObservedAt = now.Add(-time.Nanosecond)
+		case "retire-old-instance":
+			d.InstanceObservedAt = now.Add(-time.Nanosecond)
+		case "retire-old-storage":
+			d.StorageObservedAt = now.Add(-time.Nanosecond)
 		}
 		json.NewEncoder(w).Encode(d)
 	} else {
@@ -297,5 +305,42 @@ func exerciseRetirement(t *testing.T, f *nativeBridgeFixture, permit string, reo
 	}
 	if f.owner.retirementCalls[admission.NativeRetireStop] != 1 || f.owner.retirementCalls[admission.NativeRetireDelete] != wantDelete {
 		t.Fatalf("retirement replayed or unsafe DELETE: %v", f.owner.retirementCalls)
+	}
+}
+
+// The fixture supplies valid TLS, nonce, canonical DELETE and accounting.
+// Only one observation predates this challenge response. It remains recent
+// enough for the ordinary age check, but cannot belong to this sample.
+func verifyRetirementRefusesStalePhysicalSamples(t *testing.T, ctx context.Context, f *nativeBridgeFixture, coordinator *nativecontroller.Coordinator, permit string, original stockhandle.Handle) {
+	t.Helper()
+	intent, _, err := f.s.LookupNativeRetirement(ctx, permit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.owner.mu.Lock()
+	mode := f.owner.mode
+	f.owner.mu.Unlock()
+	defer func() {
+		f.owner.mu.Lock()
+		f.owner.mode = mode
+		f.owner.mu.Unlock()
+	}()
+	for _, stale := range []string{"retire-old-namespace", "retire-old-instance", "retire-old-storage"} {
+		t.Run(stale, func(t *testing.T) {
+			f.owner.mu.Lock()
+			f.owner.mode = stale
+			f.owner.mu.Unlock()
+			release, err := coordinator.ReleaseRetired(ctx, permit, f.auth, original)
+			if !errors.Is(err, nativecontroller.ErrUnknown) || release.AbsenceDigest != "" {
+				t.Fatal("released from stale physical observation", release, err)
+			}
+			if _, err := f.s.LookupRelease(ctx, intent.RequestKey); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatal("stale evidence recorded a release", err)
+			}
+			state, err := f.s.ReadBrokerGrantState(ctx)
+			if err != nil || state.Allocated.Global.Runners != 1 || state.Released[intent.RequestKey] {
+				t.Fatal("stale evidence changed the fixture's sole charge", err)
+			}
+		})
 	}
 }

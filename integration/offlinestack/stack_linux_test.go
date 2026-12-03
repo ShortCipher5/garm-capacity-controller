@@ -355,6 +355,9 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
+					if mode == "retire-release" {
+						verifyRetirementRefusesStalePhysicalSamples(t, ctx, &f, coordinator, permit, original)
+					}
 					release, err := coordinator.ReleaseRetired(ctx, permit, f.auth, original)
 					if err != nil || release.AbsenceDigest == "" {
 						t.Fatal("exact release failed", release, err)

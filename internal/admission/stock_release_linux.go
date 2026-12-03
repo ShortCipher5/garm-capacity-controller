@@ -102,10 +102,8 @@ func (s *SQLiteStore) ReleaseOriginalStockRunner(ctx context.Context, authority 
 		// The retained observations must be current at the release boundary,
 		// never a stale or replayed diagnostic captured before the DELETE.
 		now := s.now()
-		for _, at := range []time.Time{d.IssuedAt, d.NamespaceObservedAt, d.InstanceObservedAt, d.StorageObservedAt, diagnostics.ObservedAt()} {
-			if at.IsZero() || at.After(now) || now.Sub(at) > config.MaxObservationAge {
-				return ErrStockRelease
-			}
+		if !stockReleaseObservationsFresh(d, diagnostics.ObservedAt(), now, config.MaxObservationAge) {
+			return ErrStockRelease
 		}
 		if d.IssuedAt.Before(deleteReceipt.ObservedAt) || diagnostics.ObservedAt().Before(deleteReceipt.ObservedAt) {
 			return ErrStockRelease
@@ -143,8 +141,12 @@ func (s *SQLiteStore) ReleaseOriginalStockRunner(ctx context.Context, authority 
 			return ErrStockRelease
 		}
 		at := s.now().UTC()
-		if at.IsZero() || at.Before(now) || !diagnostics.Valid() {
+		if at.IsZero() || at.Before(now) || !diagnostics.Valid() ||
+			!stockReleaseObservationsFresh(d, diagnostics.ObservedAt(), at, config.MaxObservationAge) {
 			return ErrStockRelease
+		}
+		if !sqliteObservationsFresh(config, at) {
+			return ErrReconciliation
 		}
 		if _, err := tx.Exec("INSERT INTO releases(request_key,pool,host,cpu,ram,disk,runners,absence_digest,record,released_at) VALUES(?,?,?,?,?,?,?,?,?,?)", record.RequestKey, plan.Request.Pool, plan.Request.Host, plan.Request.Resources.CPU, plan.Request.Resources.RAM, plan.Request.Resources.Disk, plan.Request.Resources.Runners, evidenceDigest(encoded), encoded, at.Format(time.RFC3339Nano)); err != nil {
 			return err
@@ -159,6 +161,18 @@ func (s *SQLiteStore) ReleaseOriginalStockRunner(ctx context.Context, authority 
 		return Release{}, err
 	}
 	return result, nil
+}
+
+// stockReleaseObservationsFresh applies the configured horizon at both the
+// initial evidence check and the final write timestamp. Age equal to the
+// horizon remains admissible, as in the existing reconciliation check.
+func stockReleaseObservationsFresh(d nativeretained.Descriptor, verifiedAt, now time.Time, maxAge time.Duration) bool {
+	for _, at := range [...]time.Time{d.IssuedAt, d.NamespaceObservedAt, d.InstanceObservedAt, d.StorageObservedAt, verifiedAt} {
+		if at.IsZero() || at.After(now) || now.Sub(at) > maxAge {
+			return false
+		}
+	}
+	return true
 }
 
 // matchesStockReleaseOwner joins the live TLS-verified owner descriptor to
