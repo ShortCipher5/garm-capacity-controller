@@ -1,69 +1,111 @@
 # Disposable acceptance: two repos, one shared slot, proven reuse
 
-Status: operator procedure for an **already explicitly approved isolated
-setup** only. It is not run by CI, not part of any merge gate, and authorizes
-no production enablement, unapproved dispatch, upstream fork or manual CI run.
-The offline proof (`integration/offlinestack`, mode `shared-cap`) demonstrates
-the same ledger mechanics with fixture transports; a green offline fixture is
-not installed acceptance.
+**Installed qualification is blocked.** This is an evidence plan for a
+separately approved isolated installation, not permission to dispatch, retire,
+release, change a pool, or run a hosted workflow. Current code deliberately
+refuses runtime-lineage ledgers at the native stock CREATE and release
+boundaries. No installed executable prepares the isolated v2 handle journal
+or supplies the qualified native CREATE, current-incarnation and retirement
+chain. The `integration/offlinestack` `shared-cap` case uses fixture transports
+and exercises B only through ledger placement. It is not an installed runner
+or GitHub job test.
 
-## Scope and preconditions
+## Declare and qualify the scope first
 
-- Two private GitHub repositories A and B, each with one already-enabled,
-  reviewed stock GARM pool (`pool-a`, `pool-b`) on the same enrolled host,
-  with distinct reviewed runner labels. Stock GARM and its provider are
-  unmodified; pool settings stay fixed — the cap is enforced only by this
-  controller's durable ledger, never by upstream pool-setting writes.
-- The offline ledger is explicitly prepared (`PrepareOfflineStockCreateHandleJournal`)
-  and the native stock bridge is constructed against it. Runtime-lineage
-  stores remain refused; this procedure changes nothing about that.
-- A named shared group contains both pools' host with `Limit.Runners = 1`
-  (CPU/RAM bounded to one runner footprint, disk unbudgeted at group level).
-- Authenticated delivery/ingestion is configured for both exact jobs: the
-  demand observer reads both repos' queued jobs over the pinned managed
-  transport, and each job's exact identity (repo, run, attempt, job ID) is
-  recorded before starting.
+- Independently review the exact controller, provider, unmodified stock GARM,
+  Incus and runner artifacts; immutable source/build identities; repository
+  IDs and fixture workflow commits; and the original stock provider routes,
+  native owner, project, host and resource profiles. Use two dedicated private
+  fixture repositories, A and B, with isolated enabled pools and distinct
+  reviewed labels. Every required job label must match its exact intended pool
+  and unrelated runners must be excluded. Keep stock pool settings fixed.
+- In the ledger, pin one named group covering both repository pools on the
+  enrolled host, the policy revision, and a total runner limit of one. Record
+  the other limits and charged supply. If claiming the one-runner count rule
+  is the reason for refusal, independently show the same B request would fit
+  CPU/RAM/disk and every non-group cap and placement prerequisite while A
+  holds its charge; if several group limits bind, report the exact group
+  resource envelope, not an isolated runner-count result. Group-level disk
+  is not budgeted by this policy.
+- Preserve an independently reviewed declaration before A starts, including
+  the scope digest, acceptance window (1–300 seconds after independently
+  verified release), abort conditions and sources for GitHub, ledger and
+  retirement evidence. Bind numeric run/attempt/job and runner registration
+  IDs as they become available; do not infer registration from the same
+  GitHub job read later used to prove execution.
+- Do not proceed on configuration alone. Require installed and independently
+  qualified original CREATE/receipt custody, job-safe retirement, owner
+  exclusivity/current-incarnation evidence and qualified release. The
+  offline v2 journal setup is for fixtures, not an upgrade or an alternative
+  installed route. See [the original-incarnation fence and its residual
+  gap](original-incarnation-fence.md), [the retirement proof
+  boundary](physical-retirement-proof-boundary.md), and [installed shared
+  admission and job recovery](production-handoff/isolated-qualification.md).
 
-## Procedure and required evidence
+## Acceptance sequence (after the prerequisites are qualified)
 
-1. **A occupies the slot.** Queue job A. The grant cycle issues exactly one
-   grant for pool A; pool A's stock CREATE redeems it through the protected
-   dispatch. Record: the grant batch ID, the reservation key, the published
-   opaque original handle, and the committed versioned identity receipt
-   (CREATE/START operation IDs, instance UUID, generation, dataset GUID).
-2. **B is denied by our cap while A holds the slot.** Queue job B. Attempt
-   pool B's grant issuance. Required evidence: issuance is denied by the
-   shared group cap in the ledger transaction (audit shows no grant, no
-   reservation, no dispatch for pool B), while GitHub still shows job B
-   queued and GARM shows no pool-B runner row — the denial is ours, not a
-   scheduling delay.
-3. **Original A runner and storage are independently proven retired.** Let
-   job A complete naturally. The retirement flow records the root-fenced
-   intent, STOP and DELETE terminal successes; the retained diagnostics join
-   kernel-held namespace termination, instance absence and root storage
-   accounting to the exact DELETE receipt; the running storage identity was
-   rechecked at the identity boundary. Required evidence: the canonical
-   receipts, the diagnostics descriptor, and `ReleaseOriginalStockRunner`
-   committing the tombstone exactly once (allocated runners for the group
-   drops to zero; a duplicate release attempt is refused).
-4. **B starts and succeeds on a distinct runner.** Retry pool B's grant:
-   issuance now succeeds, pool B's stock CREATE takes the slot, and job B
-   runs to success. Required evidence: B's reservation and handle name a
-   distinct runner and incarnation (never a same-name substitute for A), the
-   group accounting shows exactly one charged runner throughout, and A's
-   tombstone remains immutable.
+1. **A occupies the slot.** Bind A's authenticated GARM job ingestion and
+   GitHub run/attempt/job to the numeric registration, grant batch, charged
+   reservation, opaque original handle and versioned identity receipt.
+   Retain the original CREATE/START operation IDs, instance UUID, generation
+   and dataset GUID. Observe A running before testing contention.
+2. **B is denied by the named group while A holds the slot.** In the same
+   interval, capture the exact B run/attempt/job queued and unassigned from
+   GitHub, and independent positive evidence that the exact candidate was
+   denied at the controller's shared-group boundary under the declared
+   policy with A still charged. Confirm no B grant, reservation or dispatch
+   was created. A generic grant refusal, elapsed queue time, a missing GARM
+   row, or absence of a success audit event does **not** establish the
+   reason. If the exact denial and other eligible headroom cannot be
+   recovered from a qualified source, this step is unproven.
+3. **A and its storage are independently proven retired.** A completes
+   naturally. Retain the exact root-fenced retirement intent, STOP/DELETE
+   terminal receipts, and authenticated diagnostics joining the held
+   namespace termination, instance absence and root storage accounting to
+   A's original DELETE. Record the immutable release and post-release ledger
+   reading; distinguish actual removal, durable release and subsequent
+   recovery. Do not retry an unknown release. The accounting record must
+   prove no second credit, including across the allowed recovery/reopen
+   sequence; a tombstone alone never proves physical teardown.
+4. **The same B job starts and succeeds.** Observe the exact waiting attempt
+   start on an independently bound, distinct numeric GitHub runner
+   registration and original incarnation strictly after verified release,
+   within the predeclared window. Capture both final successful jobs.
+   Compare the ledger at the A-held, A-released and B-held checkpoints
+   (one, zero, one); independently account for intervening grants and
+   reservations. The group must never hold more than one charge. No rerun,
+   replacement job, same-name guest, or incidental stock backoff is proof.
 
-## Abort conditions
+## Reuse the existing offline comparator
 
-Stop and keep everything charged if any of these appear: a grant for pool B
-while A's charge is held; a release without the complete canonical chain and
-fresh retained diagnostics; a second release or any double credit; a runner
-whose identity cannot be tied to its committed receipt; or any ambiguity
-about which physical instance or dataset was retired. An ambiguous outcome
-is a charged unknown, never a retry.
+Use the [`two-repository-turnover-v1` input and command](../deploy/runtime/trusted-job-recovery/README.md#offline-comparison-did-both-competing-repositories-actually-finish)
+in `deploy/runtime/trusted-job-recovery/check_turnover.py`. Capture B's
+unassigned attempt while A is active and real final attempt snapshots for
+both jobs. Each snapshot needs the exact attempt response and complete
+unpaginated jobs response. Separately retain the independently reviewed
+pre-run policy, the A registration-to-reservation binding and the
+`capacity-retirement-observation-v1` receipt. Review the bundle digest
+outside the capture producer.
 
-## What this does not prove
+Do not create a B reservation to fill the receipt's
+`blocked_reservation_digest`, or use a self-assigned digest, a fixture
+receipt or a GitHub queue observation in its place. A qualified producer
+must establish how the original rejected candidate binds to that exact
+waiting job without falsely asserting a committed B reservation. If no
+qualified receipt is available, leave the comparison unqualified; do not
+relax the format or manufacture one.
 
-Sustained multi-repo fairness, weighted sharing, pools beyond the reviewed
-pair, storage backends other than the qualified ZFS path, or any production
-rollout. Those remain separate qualified work.
+The comparator's `CONSISTENT` result means only that the supplied records
+agree on job/registration identity, completion and event order. It proves
+neither capture authenticity, group-cap attribution, exclusive custody,
+nor safe physical release or installed readiness. The separate fixed-pool
+cap-one comparator is for two attempts of one repository, not this test.
+
+## Stop conditions
+
+Stop and preserve outstanding charges if a second grant can escape the cap,
+any authority, scope, chronology, original runner/storage identity or receipt
+is missing or contradictory, or the exact charge cannot be reconciled.
+Keep fixture, installed and production claims separate. This procedure
+does not qualify sustained fairness, other pool pairs, other storage
+backends, or production activation.
