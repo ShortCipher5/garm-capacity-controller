@@ -269,3 +269,49 @@ func TestKeeperEpochReaderChecksAuthenticatedReplyAndDeadline(t *testing.T) {
 		})
 	}
 }
+
+func TestKeeperEpochBudgetEnforcesBothCutoffs(t *testing.T) {
+	began := time.Now()
+	parent := keeperEpochDeadlineOnlyContext{context.Background(), began.Add(time.Second).UTC()}
+	window := keeperEpochWindow(parent, began)
+	if !window.hasInherited || window.inheritedDeadline != parent.deadline ||
+		!window.elapsedCutoff.Equal(parent.deadline) || window.elapsedCutoff == window.elapsedCutoff.Round(0) {
+		t.Fatal("wall-only parent deadline or its monotonic projection was lost")
+	}
+	// No inherited deadline on this context: acceptance still uses the
+	// original parent deadline captured before creating the child context.
+	ctx := context.Background()
+	if !window.active(ctx, began) || window.active(ctx, window.elapsedCutoff) {
+		t.Fatal("strict cutoff was not applied independently of context cancellation")
+	}
+	wallFirst := window
+	wallFirst.elapsedCutoff = began.Add(keeperEpochTimeout)
+	if wallFirst.active(ctx, window.elapsedCutoff) {
+		t.Fatal("later elapsed cutoff overrode the original absolute deadline")
+	}
+	elapsedFirst := window
+	elapsedFirst.inheritedDeadline = began.Add(time.Hour).UTC()
+	if elapsedFirst.active(ctx, window.elapsedCutoff) ||
+		elapsedFirst.active(ctx, window.elapsedCutoff.Add(time.Nanosecond)) {
+		t.Fatal("later inherited deadline overrode the local elapsed cutoff")
+	}
+	if got := keeperEpochWindow(ctx, began); got.hasInherited || got.elapsedCutoff != began.Add(keeperEpochTimeout) {
+		t.Fatal("absent inherited deadline changed the local limit")
+	}
+	if got := keeperEpochWindow(keeperEpochDeadlineOnlyContext{ctx, began.Add(time.Hour)}, began); !got.hasInherited ||
+		got.inheritedDeadline != began.Add(time.Hour) || got.elapsedCutoff != began.Add(keeperEpochTimeout) {
+		t.Fatal("later monotonic parent deadline was not retained or widened the local limit")
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if window.active(cancelled, began) {
+		t.Fatal("canceled read was accepted before its cutoff")
+	}
+}
+
+type keeperEpochDeadlineOnlyContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c keeperEpochDeadlineOnlyContext) Deadline() (time.Time, bool) { return c.deadline, true }

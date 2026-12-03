@@ -199,10 +199,36 @@ func (h *keeperEpochHandler) takeNonce(challenge [32]byte) bool {
 	return true
 }
 
+type keeperEpochReadWindow struct {
+	elapsedCutoff     time.Time
+	inheritedDeadline time.Time
+	hasInherited      bool
+}
+
+func keeperEpochWindow(parent context.Context, began time.Time) keeperEpochReadWindow {
+	deadline, hasDeadline := parent.Deadline()
+	window := keeperEpochTimeout
+	if hasDeadline {
+		if remaining := deadline.Sub(began); remaining < window {
+			window = remaining
+		}
+	}
+	// Keep the original deadline independently: WithDeadline can replace
+	// a wall-only deadline with the local monotonic projection.
+	return keeperEpochReadWindow{
+		elapsedCutoff: began.Add(window), inheritedDeadline: deadline, hasInherited: hasDeadline,
+	}
+}
+
+func (w keeperEpochReadWindow) active(ctx context.Context, now time.Time) bool {
+	return ctx.Err() == nil && now.Before(w.elapsedCutoff) &&
+		(!w.hasInherited || now.Before(w.inheritedDeadline))
+}
+
 func keeperEpochBudget(parent context.Context) (context.Context, context.CancelFunc, func() bool) {
-	ctx, cancel := context.WithTimeout(parent, keeperEpochTimeout)
-	deadline, _ := ctx.Deadline()
-	return ctx, cancel, func() bool { return ctx.Err() == nil && time.Now().Before(deadline) }
+	window := keeperEpochWindow(parent, time.Now())
+	ctx, cancel := context.WithDeadline(parent, window.elapsedCutoff)
+	return ctx, cancel, func() bool { return window.active(ctx, time.Now()) }
 }
 
 func (h *keeperEpochHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
