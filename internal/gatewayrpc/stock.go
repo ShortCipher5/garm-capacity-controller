@@ -10,6 +10,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
 	common "github.com/cloudbase/garm-provider-common/params"
 )
 
@@ -155,12 +156,17 @@ func (h *StockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // CreateStockProvider is explicitly selected by the stock plugin. A transport
 // error is unknown, never authorization to retry a physical create. The ledger
 // handles repeated identical calls; the HTTP client performs no automatic retry.
+// The only accepted provider identity is the opaque original handle the gateway
+// committed before answering; a bare runner name is never a usable result.
 func (c *Client) CreateStockProvider(ctx context.Context, b common.BootstrapInstance) (common.ProviderInstance, error) {
 	var result common.ProviderInstance
 	if err := c.call(ctx, "/v1/stock/create", b, &result); err != nil {
 		return common.ProviderInstance{}, err
 	}
-	if result.Name != b.Name || result.ProviderID != b.Name || result.Status != common.InstanceRunning || result.OSType != b.OSType || result.OSArch != b.OSArch || len(result.ProviderFault) != 0 {
+	if result.Name != b.Name || result.ProviderID == b.Name || result.Status != common.InstanceRunning || result.OSType != b.OSType || result.OSArch != b.OSArch || len(result.ProviderFault) != 0 {
+		return common.ProviderInstance{}, ErrUnavailable
+	}
+	if _, err := stockhandle.Parse(result.ProviderID); err != nil {
 		return common.ProviderInstance{}, ErrUnavailable
 	}
 	return result, nil

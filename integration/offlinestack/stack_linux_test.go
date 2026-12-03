@@ -217,7 +217,14 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 				}
 			}
 			reopen()
-			if _, e = facade().CreateStockProvider(ctx, b, f.auth); e == nil {
+			restarted, e := facade().CreateStockProvider(ctx, b, f.auth)
+			if success {
+				// A lost acknowledgment or restart recovers the identical
+				// committed original handle; CREATE is never dispatched again.
+				if e != nil || restarted.ProviderID != result.ProviderID || restarted.Name != result.Name || restarted.Status != result.Status {
+					t.Fatal("restart did not recover the identical original", restarted, e)
+				}
+			} else if e == nil {
 				t.Fatal("restart retried or reported stale success")
 			}
 			f.owner.mu.Lock()

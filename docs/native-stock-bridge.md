@@ -22,10 +22,19 @@ invent original-preparation evidence and does not modify the prepared gateway.
 5. Redeem an existing matching canonical broker grant. Execute through the native
    coordinator: stopped CREATE, accepted/terminal observation, quota, protected
    file delivery/readback, then START and its accepted/terminal observation.
+6. Commit the confirmed original result and its opaque original handle in one
+   atomic offline transaction, binding the original stock instance row and
+   reservation/attempt to the immutable native incarnation and exact owning
+   scope. Only then is the handle published as the provider ID.
 
 Every uncertain mutation remains charged. A repeated Create is never forwarded
-again; even an earlier confirmed record is not presented as proof that an old
-instance is currently running. Native deletion/release is not supplied here.
+again; the committed original binding is recovered read-only and returned
+unchanged, so a lost acknowledgment or restart yields the identical handle
+without a second dispatch. A missing, ambiguous or conflicting binding keeps
+the charge and returns no usable handle. Identity is never reconstructed from
+a runner name, labels or a current provider listing, and a recovered handle is
+not presented as proof that an old instance is currently running. Native
+deletion/release is not supplied here.
 
 ## Selection and boundaries
 
@@ -37,7 +46,9 @@ Management ownership reads use the configured GARM endpoint and management token
 never a bootstrap-supplied management URL or credential. Native pools must cover
 all configured stock scopes; no failure falls back to the direct-Incus creator.
 
-The startup builder and concrete facade **refuse runtime-lineage stores**. Flags,
+The startup builder and concrete facade **refuse runtime-lineage stores** and
+require the explicitly prepared offline original-handle journal; no migration or
+executable installs that journal implicitly. Flags,
 configuration, enrollment records and passing tests cannot lift this gate. The
 existing prepared gateway is unchanged. The bridge is create-only and does not
 establish all-provider exclusivity, a sole management writer, protected native

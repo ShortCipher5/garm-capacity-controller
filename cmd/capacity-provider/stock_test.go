@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,12 +18,16 @@ import (
 
 func TestExplicitStockPluginUsesSeparateCreateRoute(t *testing.T) {
 	calls := 0
+	original, e := stockhandle.New()
+	if e != nil {
+		t.Fatal(e)
+	}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		if r.URL.Path != "/v1/stock/create" {
 			t.Error("wrong origin route")
 		}
-		_, _ = w.Write([]byte(`{"provider_id":"r","name":"r","os_type":"linux","os_arch":"amd64","status":"running"}`))
+		_, _ = w.Write([]byte(`{"provider_id":"` + original.String() + `","name":"r","os_type":"linux","os_arch":"amd64","status":"running"}`))
 	}))
 	defer server.Close()
 	dir := t.TempDir()

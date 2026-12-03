@@ -4,6 +4,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"reflect"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -43,6 +44,11 @@ type NativeStock struct {
 
 func NewNativeStock(ctx context.Context, store *admission.SQLiteStore, controller string, pools map[string]NativeStockPool) (*NativeStock, error) {
 	if store == nil || controller == "" || len(pools) == 0 || store.RuntimeLineageBound() || store.CheckOfflineBroker(ctx) != nil {
+		return nil, ErrPolicy
+	}
+	// The bridge publishes original identity, so the exact private handle
+	// journal must already exist. It is never installed implicitly here.
+	if store.CheckOfflineStockCreateHandleJournal(ctx) != nil {
 		return nil, ErrPolicy
 	}
 	profiles, e := store.CurrentBrokerPoolProfiles(ctx)
@@ -154,6 +160,22 @@ func (f *NativeStock) CreateStockProvider(ctx context.Context, b common.Bootstra
 	if !ok {
 		return empty, ErrPolicy
 	}
+	// A repeated identical command is answered only from the committed original
+	// binding, before any source read: a lost acknowledgment or restart must not
+	// depend on the stock instance still looking pending. If no binding
+	// committed, the flow falls through to the one-shot claim, which alone
+	// decides whether any dispatch may still run.
+	if stored, e := f.store.LookupExecutionPlan(ctx, key(f.controller, b.PoolID, b.Name)); e == nil {
+		if binding, berr := f.store.LookupHostBinding(ctx, stored.Request.Host); berr == nil {
+			if recovered, rerr := f.store.RecoverOfflineProtectedStockCreate(ctx, stored, binding, authority, digest); rerr == nil {
+				instance, ok := originalStockInstance(b, recovered, authority)
+				if !ok {
+					return empty, ErrUnavailable
+				}
+				return instance, nil
+			}
+		}
+	}
 	// Fetch authentic credentials before charging/dispatch. Failure does not create
 	// a stopped guest with a fabricated or unusable protected bootstrap payload.
 	source, e := route.metadata.FetchProtected(ctx, f.controller, b, image, route.ownership)
@@ -174,13 +196,33 @@ func (f *NativeStock) CreateStockProvider(ctx context.Context, b common.Bootstra
 	if !ok {
 		return empty, ErrUnavailable
 	}
-	result, e := host.coordinator.ExecuteProtected(ctx, plan, binding, authority, digest, source)
-	if e != nil || result.State != "confirmed" || result.ResourceID == "" {
+	result, e := host.coordinator.ExecuteProtectedOriginal(ctx, plan, binding, authority, digest, source)
+	if e != nil {
+		if !errors.Is(e, admission.ErrDispatchClaimed) {
+			return empty, ErrUnavailable
+		}
+		// A concurrent identical command claimed the dispatch first. Its
+		// committed binding is the only result; CREATE never runs again.
+		result, e = f.store.RecoverOfflineProtectedStockCreate(ctx, plan, binding, authority, digest)
+		if e != nil {
+			return empty, ErrUnavailable
+		}
+	}
+	instance, ok := originalStockInstance(b, result, authority)
+	if !ok {
 		return empty, ErrUnavailable
 	}
-	// This is the first confirmed response only. Repeated Create is not translated
-	// into a new mutation or an assertion that an old instance is still running.
-	return common.ProviderInstance{ProviderID: b.Name, Name: b.Name, OSType: common.Linux, OSArch: b.OSArch, Status: common.InstanceRunning}, nil
+	return instance, nil
+}
+
+// originalStockInstance publishes the committed opaque original handle, never
+// a runner name. The handle is an index into durable original identity; it is
+// not proof that the instance is still running and grants no DELETE authority.
+func originalStockInstance(b common.BootstrapInstance, record admission.StockCreateHandleRecord, authority admission.StockProviderAuthority) (common.ProviderInstance, bool) {
+	if record.Handle.String() == "" || record.NativeName != b.Name || record.Authority != authority {
+		return common.ProviderInstance{}, false
+	}
+	return common.ProviderInstance{ProviderID: record.Handle.String(), Name: b.Name, OSType: common.Linux, OSArch: b.OSArch, Status: common.InstanceRunning}, true
 }
 
 func (f *NativeStock) AuthorizesStockAuthority(authority admission.StockProviderAuthority) bool {

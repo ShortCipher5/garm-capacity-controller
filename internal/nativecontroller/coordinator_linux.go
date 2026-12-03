@@ -88,9 +88,7 @@ func New(ctx context.Context, c Configuration) (*Coordinator, error) {
 	return &Coordinator{store: c.Store, policy: c.Policy, owner: owner, binding: binding, poll: c.PollInterval, timeout: c.TerminalTimeout}, nil
 }
 
-// Execute owns the canonical one-shot dispatch callback. Caller-supplied plans
-// are rechecked by that ledger before this code can send an owner mutation.
-// No exported callback accepts detached native execution receipts.
+// Execute runs the raw payload-only variant of the canonical one-shot dispatch.
 func (c *Coordinator) Execute(ctx context.Context, plan admission.ExecutionPlan, host admission.HostBinding, authority admission.StockProviderAuthority, commandDigest, userData string) (admission.DispatchRecord, error) {
 	return c.execute(ctx, plan, host, authority, commandDigest, userData, nil)
 }
@@ -103,23 +101,50 @@ func (c *Coordinator) ExecuteProtected(ctx context.Context, plan admission.Execu
 	}
 	return c.execute(ctx, plan, host, authority, commandDigest, source.Payload(), &source)
 }
+
+// ExecuteProtectedOriginal runs the same protected native sequence through the
+// offline protected stock dispatch, so the original result and its opaque
+// handle commit atomically. The returned record is the only original-identity
+// handoff; a repeated CREATE must recover it, never re-execute this method.
+func (c *Coordinator) ExecuteProtectedOriginal(ctx context.Context, plan admission.ExecutionPlan, host admission.HostBinding, authority admission.StockProviderAuthority, commandDigest string, source stockjit.ProtectedBootstrap) (admission.StockCreateHandleRecord, error) {
+	if !source.Valid() {
+		return admission.StockCreateHandleRecord{}, ErrConfiguration
+	}
+	callback, e := c.protectedCallback(plan, host, source.Payload(), &source)
+	if e != nil {
+		return admission.StockCreateHandleRecord{}, e
+	}
+	return c.store.ExecuteOfflineProtectedStockDispatch(ctx, plan, host, authority, commandDigest, callback)
+}
+
 func (c *Coordinator) execute(ctx context.Context, plan admission.ExecutionPlan, host admission.HostBinding, authority admission.StockProviderAuthority, commandDigest, userData string, source *stockjit.ProtectedBootstrap) (admission.DispatchRecord, error) {
+	callback, e := c.protectedCallback(plan, host, userData, source)
+	if e != nil {
+		return admission.DispatchRecord{}, e
+	}
+	return c.store.ExecuteStockProviderDispatch(ctx, plan, host, authority, commandDigest, callback)
+}
+
+// protectedCallback owns the canonical one-shot dispatch callback. Caller-supplied plans
+// are rechecked by that ledger before this code can send an owner mutation.
+// No exported callback accepts detached native execution receipts.
+func (c *Coordinator) protectedCallback(plan admission.ExecutionPlan, host admission.HostBinding, userData string, source *stockjit.ProtectedBootstrap) (func(context.Context, admission.DispatchPermit) (admission.DispatchReceipt, error), error) {
 	if c == nil || c.store == nil {
-		return admission.DispatchRecord{}, ErrConfiguration
+		return nil, ErrConfiguration
 	}
 	if c.store.RuntimeLineageBound() {
-		return admission.DispatchRecord{}, ErrUnqualified
+		return nil, ErrUnqualified
 	}
 	if host.Host != c.binding.Spec.Host || host.Sequence != c.binding.Spec.HostBindingSequence || plan.Request.Host != host.Host || plan.HostBindingSequence != host.Sequence {
-		return admission.DispatchRecord{}, ErrConfiguration
+		return nil, ErrConfiguration
 	}
 	x := plan.Execution
 	r := plan.Request.Resources
 	prepared, e := c.policy.Compile(nativeapi.Allocation{Controller: x.Controller, Host: plan.Request.Host, Pool: plan.Request.Pool, Name: x.Name, RequestKey: plan.Request.Key, CPU: r.CPU, RAM: r.RAM, Disk: r.Disk, Runners: r.Runners, Flavor: x.Flavor, Image: x.Image, Fingerprint: x.Fingerprint, Type: x.Type, Arch: x.Arch, Profiles: x.Profiles}, userData)
 	if e != nil {
-		return admission.DispatchRecord{}, ErrConfiguration
+		return nil, ErrConfiguration
 	}
-	return c.store.ExecuteStockProviderDispatch(ctx, plan, host, authority, commandDigest, func(ctx context.Context, permit admission.DispatchPermit) (admission.DispatchReceipt, error) {
+	return func(ctx context.Context, permit admission.DispatchPermit) (admission.DispatchReceipt, error) {
 		envelope, e := c.store.BindNativeExecution(ctx, permit, c.binding.Sequence, prepared.Digest())
 		if e != nil {
 			return admission.DispatchReceipt{}, ErrUnknown
@@ -185,7 +210,7 @@ func (c *Coordinator) execute(ctx context.Context, plan admission.ExecutionPlan,
 			return admission.DispatchReceipt{}, ErrUnknown
 		}
 		return admission.DispatchReceipt{State: "confirmed", OperationID: started.OperationID, ResourceID: started.ResourceID}, nil
-	})
+	}, nil
 }
 func (c *Coordinator) capture(ctx context.Context, claimID string, envelope admission.NativeExecutionEnvelope, step string) (nativeidentity.OperationRecord, error) {
 	accepted, e := nativeidentity.ObserveOperation(ctx, c.owner, claimID)

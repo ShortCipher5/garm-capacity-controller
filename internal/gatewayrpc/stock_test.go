@@ -49,9 +49,12 @@ func TestStockSeparateLeafAndExactPoolWire(t *testing.T) {
 	defer client.Close()
 	input := bootstrap()
 	input.RepoURL = "https://github.com/example/disposable"
+	// The direct-Incus facade can only publish the bare runner name, which is
+	// not an original-identity handle: the stock wire refuses it every time,
+	// while the ledger still never redispatches the replayed command.
 	for i := 0; i < 2; i++ {
-		if _, e = client.CreateStockProvider(context.Background(), input); e != nil {
-			t.Fatal(e)
+		if _, e = client.CreateStockProvider(context.Background(), input); e == nil {
+			t.Fatal("name-published stock identity escaped the wire")
 		}
 	}
 	if b.creates.Load() != 1 {
