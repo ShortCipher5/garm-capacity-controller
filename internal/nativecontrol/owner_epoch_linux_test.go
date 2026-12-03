@@ -13,6 +13,7 @@ func testOwnerEpochScope() ownerEpochScope {
 	return ownerEpochScope{
 		domain: strings.Repeat("1", 64), policy: strings.Repeat("2", 64),
 		serverLeaf: strings.Repeat("3", 64), claimLeaf: strings.Repeat("4", 64),
+		controllerClientLeaf: strings.Repeat("5", 64), controllerServerLeaf: strings.Repeat("6", 64),
 	}
 }
 
@@ -38,11 +39,16 @@ func TestOwnerEpochRejectsOldIncarnationAndRoleDrift(t *testing.T) {
 		t.Fatal("missing verifier challenge accepted")
 	}
 	for name, change := range map[string]func(*ownerEpochScope){
-		"birth":  func(s *ownerEpochScope) { s.domain = strings.Repeat("5", 64) },
-		"policy": func(s *ownerEpochScope) { s.policy = strings.Repeat("5", 64) },
-		"server": func(s *ownerEpochScope) { s.serverLeaf = strings.Repeat("5", 64) },
-		"claim":  func(s *ownerEpochScope) { s.claimLeaf = strings.Repeat("5", 64) },
-		"roles":  func(s *ownerEpochScope) { s.serverLeaf, s.claimLeaf = s.claimLeaf, s.serverLeaf },
+		"birth":           func(s *ownerEpochScope) { s.domain = strings.Repeat("7", 64) },
+		"policy":          func(s *ownerEpochScope) { s.policy = strings.Repeat("7", 64) },
+		"server":          func(s *ownerEpochScope) { s.serverLeaf = strings.Repeat("7", 64) },
+		"claim":           func(s *ownerEpochScope) { s.claimLeaf = strings.Repeat("7", 64) },
+		"control-client":  func(s *ownerEpochScope) { s.controllerClientLeaf = strings.Repeat("7", 64) },
+		"control-server":  func(s *ownerEpochScope) { s.controllerServerLeaf = strings.Repeat("7", 64) },
+		"owner-role-swap": func(s *ownerEpochScope) { s.serverLeaf, s.claimLeaf = s.claimLeaf, s.serverLeaf },
+		"control-role-swap": func(s *ownerEpochScope) {
+			s.controllerClientLeaf, s.controllerServerLeaf = s.controllerServerLeaf, s.controllerClientLeaf
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			drift := scope
@@ -56,13 +62,23 @@ func TestOwnerEpochRejectsOldIncarnationAndRoleDrift(t *testing.T) {
 
 func TestOwnerEpochRequiresDistinctRolesAndLiveCustody(t *testing.T) {
 	scope := testOwnerEpochScope()
-	sameRole := scope
-	sameRole.claimLeaf = sameRole.serverLeaf
 	noBirth := scope
 	noBirth.domain = strings.Repeat("0", 64)
-	for _, invalid := range []ownerEpochScope{{}, sameRole, noBirth} {
+	noController := scope
+	noController.controllerClientLeaf = ""
+	for _, invalid := range []ownerEpochScope{{}, noBirth, noController} {
 		if epoch, err := newOwnerEpoch(invalid); epoch != (ownerEpoch{}) || !errors.Is(err, ErrControl) {
 			t.Fatal("missing or ambiguous scope emitted process commitment", err)
+		}
+	}
+	for later := 1; later < 4; later++ {
+		for earlier := 0; earlier < later; earlier++ {
+			sameRole := scope
+			roles := [...]*string{&sameRole.serverLeaf, &sameRole.claimLeaf, &sameRole.controllerClientLeaf, &sameRole.controllerServerLeaf}
+			*roles[later] = *roles[earlier]
+			if epoch, err := newOwnerEpoch(sameRole); epoch != (ownerEpoch{}) || !errors.Is(err, ErrControl) {
+				t.Fatalf("reused exact leaf in roles %d and %d emitted commitment: %v", earlier, later, err)
+			}
 		}
 	}
 	epoch, err := newOwnerEpoch(scope)

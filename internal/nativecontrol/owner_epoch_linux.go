@@ -12,17 +12,30 @@ import (
 )
 
 type ownerEpochScope struct {
-	domain, policy, serverLeaf, claimLeaf string
+	domain, policy                             string
+	serverLeaf, claimLeaf                      string
+	controllerClientLeaf, controllerServerLeaf string
 }
 
+// These are the exact leaf certificate digests already used by the owner
+// listener and claim client. Leaf separation is not separate-key or keeper
+// authorization; no additional TLS role is enrolled here.
 func (s ownerEpochScope) valid() bool {
 	zero := strings.Repeat("0", 64)
-	for _, pin := range []string{s.domain, s.policy, s.serverLeaf, s.claimLeaf} {
+	roles := [...]string{s.serverLeaf, s.claimLeaf, s.controllerClientLeaf, s.controllerServerLeaf}
+	for _, pin := range []string{s.domain, s.policy, roles[0], roles[1], roles[2], roles[3]} {
 		if !hash(pin) || pin == zero {
 			return false
 		}
 	}
-	return s.serverLeaf != s.claimLeaf
+	for i, role := range roles {
+		for _, prior := range roles[:i] {
+			if prior == role {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ownerEpoch is private process state, initialized by NewExecutionServer only
@@ -41,9 +54,10 @@ func newOwnerEpoch(scope ownerEpochScope) (ownerEpoch, error) {
 	if _, err := rand.Read(seed[:]); err != nil || seed == ([32]byte{}) {
 		return ownerEpoch{}, ErrControl
 	}
-	// All four fields have fixed width and role-specific order. Only the
-	// commitment is retained; no seed is persisted or reloaded.
-	prefix := "garm-native-execution-owner-incarnation/v1\x00" + scope.domain + scope.policy + scope.serverLeaf + scope.claimLeaf
+	// Fields have fixed width and role-specific order. The expanded role
+	// scope has its own commitment domain. Only the commitment is retained.
+	prefix := "garm-native-execution-owner-incarnation/v2\x00" + scope.domain + scope.policy + scope.serverLeaf + scope.claimLeaf +
+		scope.controllerClientLeaf + scope.controllerServerLeaf
 	return ownerEpoch{scope: scope, incarnation: nativeidentity.Fingerprint(append([]byte(prefix), seed[:]...))}, nil
 }
 
@@ -94,5 +108,6 @@ func (o *executionOwner) holdsOwnerEpochScope(scope ownerEpochScope) bool {
 		o.policy.DomainID() == scope.domain && o.policy.Digest() == scope.policy && o.api.PolicyDigest() == scope.policy &&
 		o.claims.config.DomainID == scope.domain && o.claims.config.PolicyDigest == scope.policy &&
 		o.claims.config.OwnerClientLeaf == scope.claimLeaf && fingerprint(o.claims.transport.TLSClientConfig) == scope.claimLeaf &&
-		fingerprint(o.epochServer.TLSConfig) == scope.serverLeaf
+		fingerprint(o.epochServer.TLSConfig) == scope.serverLeaf && o.controllerLeaf == scope.controllerClientLeaf &&
+		o.claims.config.ControllerServerLeaf == scope.controllerServerLeaf
 }

@@ -51,6 +51,7 @@ type ownerStep struct {
 type executionOwner struct {
 	epoch           ownerEpoch
 	epochServer     *http.Server
+	controllerLeaf  string
 	retirementSteps map[string]*ownerExecution
 	api             *nativeapi.Client
 	policy          nativeapi.Policy
@@ -90,15 +91,16 @@ func NewExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *
 	epoch, e := newOwnerEpoch(ownerEpochScope{
 		domain: policy.DomainID(), policy: policy.Digest(),
 		serverLeaf: fingerprint(server.TLSConfig), claimLeaf: claims.config.OwnerClientLeaf,
+		controllerClientLeaf: controllerLeaf, controllerServerLeaf: claims.config.ControllerServerLeaf,
 	})
 	if e != nil {
 		return nil, ErrControl
 	}
-	owner := &executionOwner{epoch: epoch, epochServer: server, api: api, policy: policy, claims: claims, quota: quota, pools: pools, permits: map[string]*ownerExecution{}, names: map[string]bool{}, steps: map[string]*ownerExecution{}}
+	owner := &executionOwner{epoch: epoch, epochServer: server, controllerLeaf: controllerLeaf, api: api, policy: policy, claims: claims, quota: quota, pools: pools, permits: map[string]*ownerExecution{}, names: map[string]bool{}, steps: map[string]*ownerExecution{}}
 	discovery := server.Handler
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if !peer(r.TLS, controllerLeaf) {
+		if !peer(r.TLS, owner.controllerLeaf) {
 			http.Error(w, "owner authentication required", 401)
 			return
 		}
