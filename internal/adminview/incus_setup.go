@@ -7,14 +7,16 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/incussetup"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/incussetup"
 )
 
 type IncusSetupTarget struct {
@@ -178,8 +180,12 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	delete(s.reviews, q.ID)
-	if h.store.BeginIncusSetup(r.Context(), q.ID, q.Digest) != nil {
+	if err := h.store.BeginIncusSetup(r.Context(), q.ID, q.Digest); err != nil {
 		s.mu.Unlock()
+		if errors.Is(err, admission.ErrIncusSetupPending) {
+			fail(409, "An earlier installation outcome is unknown. Installation is on hold for this target. Inspect the host and contact the operator; inspection does not clear the hold.")
+			return
+		}
 		fail(409, "could not durably journal this request; no action started")
 		return
 	}

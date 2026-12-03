@@ -4,8 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 )
+
+// ErrIncusSetupPending reports an unresolved durable attempt for this target.
+var ErrIncusSetupPending = errors.New("earlier Incus setup outcome unresolved")
 
 type IncusSetupAttempt struct {
 	Target string `json:"target_id"`
@@ -28,6 +32,15 @@ func (s *SQLiteStore) BeginIncusSetup(ctx context.Context, id, digest string) er
 		var total int
 		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM incus_setup_v1").Scan(&total); err != nil || total >= 2048 {
 			return ErrDenied
+		}
+		// A new inspection nonce creates a different digest, not a resolution.
+		// Check and insert in the same immediate transaction, even after restart.
+		var pending bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM incus_setup_v1 WHERE target=? AND status='unknown')", id).Scan(&pending); err != nil {
+			return err
+		}
+		if pending {
+			return ErrIncusSetupPending
 		}
 		_, err := tx.ExecContext(ctx, "INSERT INTO incus_setup_v1(target,digest,status) VALUES(?,?,'unknown')", id, digest)
 		if err != nil {
