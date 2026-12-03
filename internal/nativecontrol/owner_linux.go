@@ -88,14 +88,11 @@ func NewExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *
 	if api.ClaimOwner() != nil {
 		return nil, ErrControl
 	}
-	epoch, e := newOwnerEpoch(ownerEpochScope{
+	epoch := optionalLocalOwnerEpoch(ownerEpochScope{
 		domain: policy.DomainID(), policy: policy.Digest(),
 		serverLeaf: fingerprint(server.TLSConfig), claimLeaf: claims.config.OwnerClientLeaf,
 		controllerClientLeaf: controllerLeaf, controllerServerLeaf: claims.config.ControllerServerLeaf,
-	})
-	if e != nil {
-		return nil, ErrControl
-	}
+	}, server.TLSConfig, claimEpochTLS(claims))
 	owner := &executionOwner{epoch: epoch, epochServer: server, controllerLeaf: controllerLeaf, api: api, policy: policy, claims: claims, quota: quota, pools: pools, permits: map[string]*ownerExecution{}, names: map[string]bool{}, steps: map[string]*ownerExecution{}}
 	discovery := server.Handler
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -4,15 +4,22 @@ package nativecontrol
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"math/big"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testOwnerEpochScope() ownerEpochScope {
 	return ownerEpochScope{
 		domain: strings.Repeat("1", 64), policy: strings.Repeat("2", 64),
 		serverLeaf: strings.Repeat("3", 64), claimLeaf: strings.Repeat("4", 64),
+		serverSPKI: strings.Repeat("8", 64), claimSPKI: strings.Repeat("9", 64),
 		controllerClientLeaf: strings.Repeat("5", 64), controllerServerLeaf: strings.Repeat("6", 64),
 	}
 }
@@ -90,5 +97,66 @@ func TestOwnerEpochRequiresDistinctRolesAndLiveCustody(t *testing.T) {
 	owner := &executionOwner{epoch: epoch}
 	if snapshot, err := owner.snapshotOwnerEpoch(context.Background(), scope, epoch.incarnation, [32]byte{1}); snapshot != (ownerEpochSnapshot{}) || !errors.Is(err, ErrControl) {
 		t.Fatal("owner metadata alone emitted a snapshot", err)
+	}
+}
+
+func ownerEpochTestRole(t *testing.T, key ed25519.PrivateKey, sn int64) *tls.Config {
+	t.Helper()
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(sn),
+		NotBefore:    time.Unix(1000, 0),
+		NotAfter:     time.Unix(2000, 0),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+}
+
+func TestOwnerEpochRejectsReissuedSharedLocalKey(t *testing.T) {
+	_, sharedKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, separateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server := ownerEpochTestRole(t, sharedKey, 1)
+	reissued := ownerEpochTestRole(t, sharedKey, 2)
+	claim := ownerEpochTestRole(t, separateKey, 3)
+	scope := testOwnerEpochScope()
+	scope.serverLeaf = fingerprint(server)
+	scope.claimLeaf = fingerprint(reissued)
+	if scope.serverLeaf == scope.claimLeaf ||
+		ownerEpochLeafKey(server) == "" || ownerEpochLeafKey(server) != ownerEpochLeafKey(reissued) {
+		t.Fatal("test needs different leaf certificates with one public key")
+	}
+	// The constructor receives only an optional value: a shared key with
+	// distinct DER leaves withholds private custody, not a legacy startup error.
+	legacy := &executionOwner{epoch: optionalLocalOwnerEpoch(scope, server, reissued)}
+	if legacy.epoch != (ownerEpoch{}) {
+		t.Fatal("reissued leaf sharing the owner-serving key minted an epoch")
+	}
+
+	scope.claimLeaf = fingerprint(claim)
+	epoch := optionalLocalOwnerEpoch(scope, server, claim)
+	if !epoch.scope.matchesLocalRoles(server, claim) {
+		t.Fatal("distinct valid local roles did not bind")
+	}
+	// Even a separately qualified current scope cannot promote the existing
+	// owner whose one-time construction withheld an epoch.
+	if legacy.epoch.matches(epoch.scope, epoch.incarnation, [32]byte{1}) {
+		t.Fatal("later qualification supplied a missing original owner epoch")
+	}
+	if epoch.scope.matchesLocalRoles(reissued, claim) || epoch.scope.matchesLocalRoles(server, reissued) {
+		t.Fatal("role leaf drift accepted after binding")
+	}
+	wrongSPKI := epoch.scope
+	wrongSPKI.claimSPKI = strings.Repeat("a", 64)
+	if !wrongSPKI.valid() || wrongSPKI.matchesLocalRoles(server, claim) {
+		t.Fatal("matching DER leaf pins bypassed the live key comparison")
 	}
 }

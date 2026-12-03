@@ -5,6 +5,8 @@ package nativecontrol
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"strings"
 	"time"
 
@@ -14,16 +16,17 @@ import (
 type ownerEpochScope struct {
 	domain, policy                             string
 	serverLeaf, claimLeaf                      string
+	serverSPKI, claimSPKI                      string
 	controllerClientLeaf, controllerServerLeaf string
 }
 
-// These are the exact leaf certificate digests already used by the owner
-// listener and claim client. Leaf separation is not separate-key or keeper
-// authorization; no additional TLS role is enrolled here.
+// Only the two local credentials expose their actual public keys here. The
+// existing remote controller roles remain exact leaf pins, not claims of
+// distinct remote keys or independent keeper authorization.
 func (s ownerEpochScope) valid() bool {
 	zero := strings.Repeat("0", 64)
 	roles := [...]string{s.serverLeaf, s.claimLeaf, s.controllerClientLeaf, s.controllerServerLeaf}
-	for _, pin := range []string{s.domain, s.policy, roles[0], roles[1], roles[2], roles[3]} {
+	for _, pin := range []string{s.domain, s.policy, roles[0], roles[1], roles[2], roles[3], s.serverSPKI, s.claimSPKI} {
 		if !hash(pin) || pin == zero {
 			return false
 		}
@@ -35,7 +38,50 @@ func (s ownerEpochScope) valid() bool {
 			}
 		}
 	}
-	return true
+	return s.serverSPKI != s.claimSPKI
+}
+
+// ownerEpochLeafKey parses the DER actually configured for the TLS role. In
+// particular, a cached Certificate.Leaf cannot substitute a different key.
+func ownerEpochLeafKey(config *tls.Config) string {
+	if config == nil || len(config.Certificates) != 1 {
+		return ""
+	}
+	certificate := config.Certificates[0]
+	if len(certificate.Certificate) == 0 || certificate.PrivateKey == nil {
+		return ""
+	}
+	leaf, err := x509.ParseCertificate(certificate.Certificate[0])
+	if err != nil || len(leaf.RawSubjectPublicKeyInfo) == 0 {
+		return ""
+	}
+	return nativeidentity.Fingerprint(leaf.RawSubjectPublicKeyInfo)
+}
+
+func claimEpochTLS(c *ClaimClient) *tls.Config {
+	if c == nil || c.transport == nil {
+		return nil
+	}
+	return c.transport.TLSClientConfig
+}
+
+// optionalLocalOwnerEpoch is called once at execution-owner construction.
+// Unqualified credentials disable only the private epoch source, not the
+// legacy owner. Snapshot never calls this helper or requalifies a zero epoch.
+func optionalLocalOwnerEpoch(scope ownerEpochScope, serverTLS, claimTLS *tls.Config) ownerEpoch {
+	if fingerprint(serverTLS) != scope.serverLeaf || fingerprint(claimTLS) != scope.claimLeaf {
+		return ownerEpoch{}
+	}
+	scope.serverSPKI = ownerEpochLeafKey(serverTLS)
+	scope.claimSPKI = ownerEpochLeafKey(claimTLS)
+	epoch, _ := newOwnerEpoch(scope)
+	return epoch
+}
+
+func (s ownerEpochScope) matchesLocalRoles(serverTLS, claimTLS *tls.Config) bool {
+	return s.valid() &&
+		fingerprint(serverTLS) == s.serverLeaf && fingerprint(claimTLS) == s.claimLeaf &&
+		ownerEpochLeafKey(serverTLS) == s.serverSPKI && ownerEpochLeafKey(claimTLS) == s.claimSPKI
 }
 
 // ownerEpoch is private process state, initialized by NewExecutionServer only
@@ -56,8 +102,8 @@ func newOwnerEpoch(scope ownerEpochScope) (ownerEpoch, error) {
 	}
 	// Fields have fixed width and role-specific order. The expanded role
 	// scope has its own commitment domain. Only the commitment is retained.
-	prefix := "garm-native-execution-owner-incarnation/v2\x00" + scope.domain + scope.policy + scope.serverLeaf + scope.claimLeaf +
-		scope.controllerClientLeaf + scope.controllerServerLeaf
+	prefix := "garm-native-execution-owner-incarnation/v3\x00" + scope.domain + scope.policy + scope.serverLeaf + scope.claimLeaf +
+		scope.controllerClientLeaf + scope.controllerServerLeaf + scope.serverSPKI + scope.claimSPKI
 	return ownerEpoch{scope: scope, incarnation: nativeidentity.Fingerprint(append([]byte(prefix), seed[:]...))}, nil
 }
 
@@ -107,7 +153,7 @@ func (o *executionOwner) holdsOwnerEpochScope(scope ownerEpochScope) bool {
 	return o.api != nil && o.claims != nil && o.claims.transport != nil && o.epochServer != nil &&
 		o.policy.DomainID() == scope.domain && o.policy.Digest() == scope.policy && o.api.PolicyDigest() == scope.policy &&
 		o.claims.config.DomainID == scope.domain && o.claims.config.PolicyDigest == scope.policy &&
-		o.claims.config.OwnerClientLeaf == scope.claimLeaf && fingerprint(o.claims.transport.TLSClientConfig) == scope.claimLeaf &&
-		fingerprint(o.epochServer.TLSConfig) == scope.serverLeaf && o.controllerLeaf == scope.controllerClientLeaf &&
+		o.claims.config.OwnerClientLeaf == scope.claimLeaf && scope.matchesLocalRoles(o.epochServer.TLSConfig, claimEpochTLS(o.claims)) &&
+		o.controllerLeaf == scope.controllerClientLeaf &&
 		o.claims.config.ControllerServerLeaf == scope.controllerServerLeaf
 }
