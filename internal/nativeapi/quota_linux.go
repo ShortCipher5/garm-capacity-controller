@@ -341,7 +341,8 @@ func (c *Client) readAbsent(ctx context.Context, path string) error {
 // stopped observation. Neither a stable generation nor a prior GUID is enough.
 func (c *Client) VerifyRunningStorage(ctx context.Context, p Prepared, reader *nativequota.Reader, want StoppedQuota, guest GuestIncarnation) error {
 	if !c.matches(p) || reader == nil || !want.Valid() || want.domain != c.policy.DomainID() || want.policy != c.policy.Digest() || want.name != p.name ||
-		guest.client != c || guest.name != p.name || guest.policy != want.policy || guest.resource != want.ResourceID() || !uuid(guest.generation) || c.CheckBoundary(ctx) != nil {
+		guest.client != c || guest.name != p.name || guest.policy != want.policy || guest.resource != want.ResourceID() || !uuid(guest.generation) ||
+		c.CheckBoundary(ctx) != nil || c.CheckReportedPrivateAdminV2(ctx) != nil {
 		return ErrNative
 	}
 	resource, generation, e := c.observeResourceFields(ctx, p, true)

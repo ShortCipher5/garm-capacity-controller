@@ -49,6 +49,8 @@ type ownerStep struct {
 	current  nativeidentity.OperationRecord
 }
 type executionOwner struct {
+	epoch           ownerEpoch
+	epochServer     *http.Server
 	retirementSteps map[string]*ownerExecution
 	api             *nativeapi.Client
 	policy          nativeapi.Policy
@@ -85,7 +87,14 @@ func NewExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *
 	if api.ClaimOwner() != nil {
 		return nil, ErrControl
 	}
-	owner := &executionOwner{api: api, policy: policy, claims: claims, quota: quota, pools: pools, permits: map[string]*ownerExecution{}, names: map[string]bool{}, steps: map[string]*ownerExecution{}}
+	epoch, e := newOwnerEpoch(ownerEpochScope{
+		domain: policy.DomainID(), policy: policy.Digest(),
+		serverLeaf: fingerprint(server.TLSConfig), claimLeaf: claims.config.OwnerClientLeaf,
+	})
+	if e != nil {
+		return nil, ErrControl
+	}
+	owner := &executionOwner{epoch: epoch, epochServer: server, api: api, policy: policy, claims: claims, quota: quota, pools: pools, permits: map[string]*ownerExecution{}, names: map[string]bool{}, steps: map[string]*ownerExecution{}}
 	discovery := server.Handler
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
