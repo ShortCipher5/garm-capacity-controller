@@ -29,6 +29,34 @@ type nativeStockPoolConfiguration struct {
 	Hosts       map[string]nativeStockHostConfiguration `json:"hosts"`
 }
 
+// nativeStockScopes checks only the local one-scope-per-pool configuration.
+// Non-native stock routing uses a separate per-client-leaf scope contract.
+func nativeStockScopes(c configuration) (map[string]gatewayrpc.StockScope, error) {
+	if len(c.NativeStock) == 0 {
+		return nil, nil
+	}
+	if !c.EnableStockProvider {
+		return nil, gatewayrpc.ErrConfiguration
+	}
+	scopes := map[string]gatewayrpc.StockScope{}
+	for _, scope := range c.StockProviderScopes {
+		if _, duplicate := scopes[scope.PoolID]; duplicate {
+			return nil, gatewayrpc.ErrConfiguration
+		}
+		scopes[scope.PoolID] = scope
+	}
+	if len(scopes) != len(c.NativeStock) {
+		return nil, gatewayrpc.ErrConfiguration
+	}
+	for id := range c.NativeStock {
+		scope, ok := scopes[id]
+		if !ok || scope.Controller != c.Controller {
+			return nil, gatewayrpc.ErrConfiguration
+		}
+	}
+	return scopes, nil
+}
+
 // buildNativeStock wires real implementations, but no flag or configuration
 // substitutes for production authority. Active runtime stores are refused before
 // reading owner key files or contacting metadata/native owners.
@@ -37,8 +65,12 @@ func buildNativeStock(ctx context.Context, store *admission.SQLiteStore, c confi
 	if len(c.NativeStock) == 0 {
 		return nil, closeAll, nil
 	}
-	if !c.EnableStockProvider || store == nil || store.RuntimeLineageBound() {
+	if store == nil || store.RuntimeLineageBound() {
 		return nil, closeAll, gatewayrpc.ErrConfiguration
+	}
+	scopes, err := nativeStockScopes(c)
+	if err != nil {
+		return nil, closeAll, err
 	}
 	if trust == nil {
 		var e error
@@ -46,16 +78,6 @@ func buildNativeStock(ctx context.Context, store *admission.SQLiteStore, c confi
 		if e != nil {
 			return nil, closeAll, gatewayrpc.ErrConfiguration
 		}
-	}
-	scopes := map[string]gatewayrpc.StockScope{}
-	for _, scope := range c.StockProviderScopes {
-		if _, duplicate := scopes[scope.PoolID]; duplicate {
-			return nil, closeAll, gatewayrpc.ErrConfiguration
-		}
-		scopes[scope.PoolID] = scope
-	}
-	if len(scopes) != len(c.NativeStock) {
-		return nil, closeAll, gatewayrpc.ErrConfiguration
 	}
 	clients := []*stockjit.Client{}
 	cleanup := func() {
@@ -65,12 +87,7 @@ func buildNativeStock(ctx context.Context, store *admission.SQLiteStore, c confi
 	}
 	pools := map[string]gateway.NativeStockPool{}
 	for id, configured := range c.NativeStock {
-		scope, ok := scopes[id]
-		if !ok || scope.Controller != c.Controller {
-			cleanup()
-			return nil, closeAll, gatewayrpc.ErrConfiguration
-		}
-
+		scope := scopes[id]
 		ownership := stockidentity.Configuration{Endpoint: c.Garm.Endpoint, Token: token, Provider: scope.ProviderName, Pool: id, TLS: trust}
 		policy := stockjit.Policy{MetadataURL: configured.MetadataURL, ControllerID: c.Controller, PoolID: id, GitHubURL: configured.GitHubURL}
 		var metadata *stockjit.Client

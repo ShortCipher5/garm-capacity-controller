@@ -102,6 +102,9 @@ func checkStaticConfig(c configuration, provision bool) error {
 	if validateStockProviderScopes(c) != nil {
 		return fail()
 	}
+	if _, err := nativeStockScopes(c); err != nil {
+		return fail()
+	}
 	if len(c.ProviderFingerprints) == 0 {
 		return fail()
 	}
