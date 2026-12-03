@@ -10,6 +10,10 @@ import (
 
 func TestClassifyOfflineStockCreateRefusesCancellationWithoutPlan(t *testing.T) {
 	s := placementFixture(t)
+	// This case tests the cancellation tombstone, not the missing v2 journal guard.
+	if err := s.PrepareOfflineStockCreateHandleJournal(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	key := strings.Repeat("8", 64)
 	req := Request{Key: key, Pool: "app", Host: "a", Resources: Resources{CPU: 1000, RAM: 1024, Runners: 1}}
 	if _, err := s.db.Exec(`INSERT INTO reservations(request_key,pool,host,cpu,ram,disk,runners,state,created_at,accounting_version)
