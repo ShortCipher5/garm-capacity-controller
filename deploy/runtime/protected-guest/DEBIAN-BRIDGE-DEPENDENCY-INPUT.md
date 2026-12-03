@@ -24,8 +24,12 @@ candidate information and are never an input here.
 No OpenPGP signature adapter ships in this repository (see
 DEBIAN-SUITE-EVIDENCE.md): `select_bridge_dependency_input` requires the same
 independently reviewed in-process `SignatureVerifier`, and refuses without
-one. A production run additionally needs the operator-reviewed bridge lock
-bytes with their independently pinned SHA-256 and the cooled suite artifacts.
+one. DEBIAN-SIGNATURE-ADAPTER.md records the probed environment, why the
+available `gpgv` 2.2.40 and the absent `sqv` (< 1.5.0) cannot satisfy the
+contract, and the exact missing executable, reference-time capability and
+keyring requirements. A production run additionally needs the
+operator-reviewed bridge lock bytes with their independently pinned SHA-256
+and the cooled suite artifacts.
 Until those exist, no verified document can be produced and every downstream
 consumer must stay blocked. Do not substitute a custom verifier, local APT
 metadata, or a different Debian suite to unblock it.
