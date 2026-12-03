@@ -69,9 +69,31 @@ byID("refresh").addEventListener("click", async () => {
     byID("status").textContent = `Observed at ${new Date(observed.observed_at).toLocaleString()}.`;
     byID("pools").replaceChildren();
     byID("hosts").replaceChildren();
-    byID("queue").textContent = observed.stock
-      ? `${observed.stock.jobs?.length ?? 0} queued jobs reported by GARM. This feed does not prove webhook completeness.`
-      : "GARM data is unavailable.";
+    const queue = byID("queue");
+    const jobs = observed.stock?.jobs;
+    if (!observed.stock) {
+      queue.textContent = "GARM data is unavailable.";
+    } else if (!Array.isArray(jobs)) {
+      queue.textContent = "GARM queue data is unavailable in this snapshot.";
+    } else {
+      let withoutMatch = 0;
+      let unknown = 0;
+      const poolID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+      for (const job of jobs) {
+        const candidates = job?.candidate_pool_ids;
+        if (!Array.isArray(candidates) || candidates.some(id => typeof id !== "string" || !poolID.test(id))) {
+          unknown++;
+        } else if (candidates.length === 0) {
+          withoutMatch++;
+        }
+      }
+      const messages = [`${jobs.length} queued jobs reported by GARM. This feed does not prove webhook completeness.`];
+      if (withoutMatch > 0) {
+        messages.push(`No enabled repository pool in this observation scope matched all reported labels for ${withoutMatch} of these jobs. This does not check other routes or runner availability.`);
+      }
+      if (unknown > 0) messages.push(`Pool match data was unavailable for ${unknown} of these jobs.`);
+      queue.textContent = messages.join(" ");
+    }
     for (const p of observed.stock?.supply ?? []) {
       const row = document.createElement("tr");
       for (const cell of [p.pool_id, p.idle, p.creating, p.busy, p.other]) row.append(textNode("td", cell));
