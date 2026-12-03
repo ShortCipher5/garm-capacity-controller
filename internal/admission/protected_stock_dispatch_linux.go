@@ -105,7 +105,14 @@ func (s *SQLiteStore) RecoverOfflineProtectedStockCreate(ctx context.Context, pl
 			dispatch.StockProviderSequence <= 0 || dispatch.HostBindingSequence != binding.Sequence {
 			return ErrStockCreateHandle
 		}
-		return s.recordOfflineStockCreateHandleTx(tx, authority, DispatchPermit{key: plan.Request.Key, id: permit}, true, &out)
+		if err := s.recordOfflineStockCreateHandleTx(tx, authority, DispatchPermit{key: plan.Request.Key, id: permit}, true, &out); err != nil {
+			return err
+		}
+		_, _, err = confirmedOfflineStockCreateLineage(tx, authority, out.Handle)
+		if err != nil {
+			return ErrStockCreateHandle
+		}
+		return nil
 	})
 	if err != nil {
 		return StockCreateHandleRecord{}, err
@@ -153,6 +160,14 @@ func (s *SQLiteStore) ClassifyOfflineProtectedStockCreate(ctx context.Context, k
 	attempt := OfflineStockCreateConflicting
 	var record StockCreateHandleRecord
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		// A cancellation can outlive all associated active rows.
+		var cancelled bool
+		if tx.QueryRow("SELECT EXISTS(SELECT 1 FROM cancellations WHERE request_key=?)", key).Scan(&cancelled) != nil {
+			return ErrStockCreateHandle
+		}
+		if cancelled {
+			return nil
+		}
 		plan, err := executionPlanRecord(tx, key)
 		if errors.Is(err, sql.ErrNoRows) {
 			// A reservation, dispatch or origin without its plan is legacy or
@@ -174,14 +189,6 @@ OR EXISTS(SELECT 1 FROM stock_provider_origins WHERE request_key=?)`, key, key, 
 		if checkStockProviderOrigin(tx, plan, &origin) != nil {
 			return nil
 		}
-		// A cancelled identity is a permanent tombstone, never a first attempt.
-		var cancelled bool
-		if tx.QueryRow("SELECT EXISTS(SELECT 1 FROM cancellations WHERE request_key=?)", key).Scan(&cancelled) != nil {
-			return ErrStockCreateHandle
-		}
-		if cancelled {
-			return nil
-		}
 		dispatch, permit, err := dispatchRecord(tx, key)
 		if errors.Is(err, sql.ErrNoRows) {
 			// Charged but never claimed: the one-shot claim is still the only
@@ -201,6 +208,9 @@ OR EXISTS(SELECT 1 FROM stock_provider_origins WHERE request_key=?)`, key, key, 
 			if err := s.recordOfflineStockCreateHandleTx(tx, authority, DispatchPermit{key: key, id: permit}, true, &committed); err != nil {
 				return nil
 			}
+			if _, _, err := confirmedOfflineStockCreateLineage(tx, authority, committed.Handle); err != nil {
+				return nil
+			}
 			attempt, record = OfflineStockCreateCommitted, committed
 		case "intent", "submitted", "unknown":
 			attempt = OfflineStockCreateUnresolved
@@ -209,6 +219,9 @@ OR EXISTS(SELECT 1 FROM stock_provider_origins WHERE request_key=?)`, key, key, 
 	})
 	if err != nil {
 		return OfflineStockCreateConflicting, StockCreateHandleRecord{}, err
+	}
+	if deadline, ok := ctx.Deadline(); ctx.Err() != nil || (ok && !time.Now().Before(deadline)) {
+		return OfflineStockCreateConflicting, StockCreateHandleRecord{}, ErrStockCreateHandle
 	}
 	return attempt, record, nil
 }

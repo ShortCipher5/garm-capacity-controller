@@ -110,15 +110,21 @@ func (c *Coordinator) ExecuteProtectedOriginal(ctx context.Context, plan admissi
 	if !source.Valid() {
 		return admission.StockCreateHandleRecord{}, ErrConfiguration
 	}
-	callback, e := c.protectedCallback(plan, host, source.Payload(), &source)
+	callback, e := c.protectedCallback(plan, host, source.Payload(), &source, true)
 	if e != nil {
+		return admission.StockCreateHandleRecord{}, e
+	}
+	// This entry point alone requests a v2 identity receipt. Refuse before
+	// contacting the owner if its private journal is not prepared. The ledger
+	// rechecks the same catalog in the transaction that claims dispatch.
+	if e := c.store.CheckOfflineStockCreateHandleJournal(ctx); e != nil {
 		return admission.StockCreateHandleRecord{}, e
 	}
 	return c.store.ExecuteOfflineProtectedStockDispatch(ctx, plan, host, authority, commandDigest, callback)
 }
 
 func (c *Coordinator) execute(ctx context.Context, plan admission.ExecutionPlan, host admission.HostBinding, authority admission.StockProviderAuthority, commandDigest, userData string, source *stockjit.ProtectedBootstrap) (admission.DispatchRecord, error) {
-	callback, e := c.protectedCallback(plan, host, userData, source)
+	callback, e := c.protectedCallback(plan, host, userData, source, false)
 	if e != nil {
 		return admission.DispatchRecord{}, e
 	}
@@ -128,7 +134,7 @@ func (c *Coordinator) execute(ctx context.Context, plan admission.ExecutionPlan,
 // protectedCallback owns the canonical one-shot dispatch callback. Caller-supplied plans
 // are rechecked by that ledger before this code can send an owner mutation.
 // No exported callback accepts detached native execution receipts.
-func (c *Coordinator) protectedCallback(plan admission.ExecutionPlan, host admission.HostBinding, userData string, source *stockjit.ProtectedBootstrap) (func(context.Context, admission.DispatchPermit) (admission.DispatchReceipt, error), error) {
+func (c *Coordinator) protectedCallback(plan admission.ExecutionPlan, host admission.HostBinding, userData string, source *stockjit.ProtectedBootstrap, captureOriginalIdentity bool) (func(context.Context, admission.DispatchPermit) (admission.DispatchReceipt, error), error) {
 	if c == nil || c.store == nil {
 		return nil, ErrConfiguration
 	}
@@ -209,7 +215,7 @@ func (c *Coordinator) protectedCallback(plan admission.ExecutionPlan, host admis
 		if started.ResourceID != created.ResourceID {
 			return admission.DispatchReceipt{}, ErrUnknown
 		}
-		if source != nil {
+		if captureOriginalIdentity {
 			// The owner mints the versioned incarnation receipt only from its
 			// held chain: exact CREATE/START operations, physical UUID and the
 			// generation read on both sides of the held kernel observation.

@@ -39,12 +39,14 @@ func stockProviderHandler(c configuration, base *gatewayrpc.Handler, native ...*
 		}
 		return base, nil
 	}
+	path := "/v1/stock/create"
 	var stock *gatewayrpc.StockHandler
 	var e error
 	if len(c.NativeStock) > 0 {
 		if len(native) != 1 || native[0] == nil {
 			return nil, gatewayrpc.ErrConfiguration
 		}
+		path = gatewayrpc.NativeStockCreatePath
 		stock, e = gatewayrpc.NewNativeStockHandler(base, native[0], c.StockProviderScopes)
 	} else {
 		if len(native) > 1 || (len(native) == 1 && native[0] != nil) {
@@ -58,7 +60,7 @@ func stockProviderHandler(c configuration, base *gatewayrpc.Handler, native ...*
 	// Exact path dispatch only. Stock credentials have no access to original
 	// preparation or administrative APIs, including through the fallback handler.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/stock/create" {
+		if r.URL.Path == path {
 			stock.ServeHTTP(w, r)
 		} else {
 			base.ServeHTTP(w, r)

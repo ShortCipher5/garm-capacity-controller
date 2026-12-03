@@ -21,14 +21,9 @@ import (
 func TestReleaseOriginalStockRunnerFreesExactSlotOnce(t *testing.T) {
 	var handle stockhandle.Handle
 	var released Release
-	nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t, func(t *testing.T, s *SQLiteStore, authority StockProviderAuthority, permit DispatchPermit) {
-		issued, err := s.RecordStockCreateHandle(context.Background(), authority, permit)
-		if err != nil || issued.Handle.String() == "" {
-			t.Fatalf("fixture failed to issue the original handle: %v", err)
-		}
-		handle = issued.Handle
-	}, nativeJobRetirementFollowUp{
-		outcome: "succeeded",
+	nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t, ignoreStockCreateConfirmation, nativeJobRetirementFollowUp{
+		confirmOriginal: confirmStockReleaseFixture(&handle),
+		outcome:         "succeeded",
 		afterRetirement: func(t *testing.T, f nativeFixture, s *SQLiteStore, authority StockProviderAuthority, permit string) {
 			ctx := context.Background()
 			intent, _, err := s.LookupNativeRetirement(ctx, permit)
@@ -52,15 +47,16 @@ func TestReleaseOriginalStockRunnerFreesExactSlotOnce(t *testing.T) {
 			serve := func(d nativeretained.Descriptor) {
 				f.setEvidence("/v1/native/retirement-operations/"+deleted.ID+"/evidence", d)
 			}
-			observeDiagnostics := func() nativeretained.Observation {
-				observation, err := nativeretained.Observe(ctx, nativeretained.Configuration{Endpoint: f.evidenceConfig.Endpoint, TLS: f.evidenceConfig.TLS, Expected: ownerDescriptor.Record(), Delete: deleteReceipt.Record})
+			observeFor := func(expected nativeidentity.Descriptor) nativeretained.Observation {
+				t.Helper()
+				observation, err := nativeretained.Observe(ctx, nativeretained.Configuration{Endpoint: f.evidenceConfig.Endpoint, TLS: f.evidenceConfig.TLS, Expected: expected, Delete: deleteReceipt.Record})
 				if err != nil {
 					t.Fatal(err)
 				}
 				return observation
 			}
+			observeDiagnostics := func() nativeretained.Observation { return observeFor(ownerDescriptor.Record()) }
 			serve(descriptor)
-			diagnostics := observeDiagnostics()
 			// A same-name replacement or storage mismatch in the retained
 			// diagnostics never becomes an observation at all.
 			replacement := descriptor
@@ -69,7 +65,34 @@ func TestReleaseOriginalStockRunnerFreesExactSlotOnce(t *testing.T) {
 			if _, err := nativeretained.Observe(ctx, nativeretained.Configuration{Endpoint: f.evidenceConfig.Endpoint, TLS: f.evidenceConfig.TLS, Expected: ownerDescriptor.Record(), Delete: deleteReceipt.Record}); err == nil {
 				t.Fatal("replacement diagnostics observed")
 			}
+			// A leaf-valid exchange can still be caller-pinned to the wrong
+			// role or daemon description. Its exact DELETE alone is not enough.
+			for _, tc := range []struct {
+				name string
+				edit func(*nativeidentity.Descriptor)
+			}{
+				{"owner client role", func(d *nativeidentity.Descriptor) { d.OwnerClientLeaf = strings.Repeat("7", 64) }},
+				{"native server key", func(d *nativeidentity.Descriptor) { d.NativeServerKey = strings.Repeat("8", 64) }},
+				{"native origin", func(d *nativeidentity.Descriptor) { d.NativeOrigin = strings.Repeat("9", 64) }},
+				{"native scope", func(d *nativeidentity.Descriptor) { d.NativeScope = strings.Repeat("d", 64) }},
+				{"native server name", func(d *nativeidentity.Descriptor) { d.NativeServerName += "-other" }},
+				{"native server version", func(d *nativeidentity.Descriptor) { d.NativeServerVersion += "-other" }},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					mismatch := descriptor
+					tc.edit(&mismatch.Owner)
+					serve(mismatch)
+					observation := observeFor(mismatch.Owner)
+					if got, err := s.ReleaseOriginalStockRunner(ctx, authority, handle, observation); !errors.Is(err, ErrStockRelease) || got != (Release{}) {
+						t.Fatalf("mismatched enrolled owner released the slot: %v", err)
+					}
+					if _, err := s.LookupRelease(ctx, intent.RequestKey); err == nil {
+						t.Fatal("mismatched enrolled owner wrote a tombstone")
+					}
+				})
+			}
 			serve(descriptor)
+			diagnostics := observeDiagnostics()
 			// Foreign scope and unknown handles never release.
 			foreign := authority
 			foreign.ClientFingerprint = strings.Repeat("0", 64)
@@ -124,14 +147,9 @@ func TestReleaseOriginalStockRunnerFreesExactSlotOnce(t *testing.T) {
 // exact charge with no tombstone.
 func TestReleaseOriginalStockRunnerRefusesUnresolvedRetirement(t *testing.T) {
 	var handle stockhandle.Handle
-	nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t, func(t *testing.T, s *SQLiteStore, authority StockProviderAuthority, permit DispatchPermit) {
-		issued, err := s.RecordStockCreateHandle(context.Background(), authority, permit)
-		if err != nil || issued.Handle.String() == "" {
-			t.Fatalf("fixture failed to issue the original handle: %v", err)
-		}
-		handle = issued.Handle
-	}, nativeJobRetirementFollowUp{
-		outcome: "unknown",
+	nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t, ignoreStockCreateConfirmation, nativeJobRetirementFollowUp{
+		confirmOriginal: confirmStockReleaseFixture(&handle),
+		outcome:         "unknown",
 		afterRetirement: func(t *testing.T, f nativeFixture, s *SQLiteStore, authority StockProviderAuthority, permit string) {
 			ctx := context.Background()
 			deleted, err := s.LookupNativeRetirementClaim(ctx, permit, NativeRetireDelete)
@@ -157,11 +175,71 @@ func TestReleaseOriginalStockRunnerRefusesUnresolvedRetirement(t *testing.T) {
 			if _, err := s.ReleaseOriginalStockRunner(ctx, authority, handle, nativeretained.Observation{}); !errors.Is(err, ErrStockRelease) {
 				t.Fatal("unresolved retirement released the slot", err)
 			}
-			if _, err := s.LookupRelease(ctx, ""); err == nil {
+			intent, _, err := s.LookupNativeRetirement(ctx, permit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.LookupRelease(ctx, intent.RequestKey); err == nil {
 				t.Fatal("unexpected tombstone")
 			}
 			if sqliteSnapshot(t, s).Allocated.Global.Runners != 1 {
 				t.Fatal("unresolved retirement changed the charge")
+			}
+		},
+	})
+}
+
+func confirmStockReleaseFixture(out *stockhandle.Handle) func(*testing.T, *SQLiteStore, StockProviderAuthority, DispatchPermit, DispatchReceipt) {
+	return func(t *testing.T, s *SQLiteStore, authority StockProviderAuthority, permit DispatchPermit, receipt DispatchReceipt) {
+		t.Helper()
+		issued, err := s.confirmOfflineStockDispatchWithHandle(context.Background(), authority, permit, receipt)
+		if err != nil || issued.Handle.String() == "" {
+			t.Fatalf("fixture failed to confirm the original dispatch atomically: %v", err)
+		}
+		*out = issued.Handle
+	}
+}
+
+func TestReleaseOriginalStockRunnerRefusesStandaloneHandleHistory(t *testing.T) {
+	var handle stockhandle.Handle
+	nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t, func(t *testing.T, s *SQLiteStore, authority StockProviderAuthority, permit DispatchPermit) {
+		issued, err := s.RecordStockCreateHandle(context.Background(), authority, permit)
+		if err != nil || issued.Handle.String() == "" {
+			t.Fatalf("fixture failed to issue historical standalone handle: %v", err)
+		}
+		handle = issued.Handle
+	}, nativeJobRetirementFollowUp{
+		outcome: "succeeded",
+		afterRetirement: func(t *testing.T, f nativeFixture, s *SQLiteStore, authority StockProviderAuthority, permit string) {
+			ctx := context.Background()
+			claim, err := s.LookupNativeRetirementClaim(ctx, permit, NativeRetireDelete)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt, err := s.LookupNativeRetirementReceipt(ctx, claim.ID, "succeeded")
+			if err != nil {
+				t.Fatal(err)
+			}
+			owner, err := nativeidentity.Observe(ctx, f.evidenceConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC()
+			d := nativeretained.Descriptor{Version: nativeretained.Version, IssuedAt: now, Owner: owner.Record(), Delete: receipt.Record, Qualification: "retained_observations_only", NamespaceInode: 42, NamespaceTerminated: true, NamespaceObservedAt: now, InstanceAbsent: true, InstanceObservedAt: now, StorageObservedAt: now, RootGUID: "101", RootQuotaBytes: 4096, RootUsedBytes: 1024, RootAvailableBytes: 3072, PoolGUID: "102", PoolLoadGUID: "103", PoolAllocatedBytes: 1024, PoolFreeBytes: 3072, PoolSizeBytes: 4096}
+			f.setEvidence(nativeretained.PathPrefix+claim.ID+"/evidence", d)
+			observed, err := nativeretained.Observe(ctx, nativeretained.Configuration{Endpoint: f.evidenceConfig.Endpoint, TLS: f.evidenceConfig.TLS, Expected: owner.Record(), Delete: receipt.Record})
+			if err != nil {
+				t.Fatal(err)
+			}
+			record, err := s.LookupStockCreateHandle(ctx, authority, handle)
+			if err != nil {
+				t.Fatalf("standalone handle should remain inspectable: %v", err)
+			}
+			if got, err := s.ReleaseOriginalStockRunner(ctx, authority, handle, observed); !errors.Is(err, ErrStockRelease) || got != (Release{}) {
+				t.Fatalf("standalone handle released capacity: %v", err)
+			}
+			if _, err := s.LookupRelease(ctx, record.RequestKey); err == nil || sqliteSnapshot(t, s).Allocated.Global.Runners != 1 {
+				t.Fatal("standalone handle changed durable accounting")
 			}
 		},
 	})

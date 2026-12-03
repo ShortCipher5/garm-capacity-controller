@@ -216,6 +216,54 @@ func stockIdentityReceiptRecord(tx *sql.Tx, permit string, handle stockhandle.Ha
 	return stored, nil
 }
 
+// confirmedOfflineStockCreateLineage checks the same committed v2 history for
+// recovery and later observations. It proves durable ledger consistency, not
+// current liveness, physical absence, writer exclusion or release authority.
+func confirmedOfflineStockCreateLineage(tx *sql.Tx, authority StockProviderAuthority, handle stockhandle.Handle) (StockCreateHandleRecord, StockIdentityReceipt, error) {
+	refuse := func() (StockCreateHandleRecord, StockIdentityReceipt, error) {
+		return StockCreateHandleRecord{}, StockIdentityReceipt{}, ErrStockIdentityReceipt
+	}
+	if !preparedOfflineStockDispatch(tx) {
+		return refuse()
+	}
+	record, err := stockCreateHandleRecord(tx, authority, handle)
+	if err != nil {
+		return refuse()
+	}
+	dispatch, permit, err := dispatchRecord(tx, record.RequestKey)
+	if err != nil || permit != record.PermitID || dispatch.State != "confirmed" ||
+		dispatch.OriginalPreparationSequence != 0 || dispatch.StockProviderSequence <= 0 ||
+		dispatch.HostBindingSequence != record.HostBindingSequence ||
+		dispatch.OperationID != record.StartOperationID || dispatch.ResourceID != record.ResourceID {
+		return refuse()
+	}
+	var cancelled bool
+	if tx.QueryRow("SELECT EXISTS(SELECT 1 FROM cancellations WHERE request_key=?)", record.RequestKey).Scan(&cancelled) != nil || cancelled {
+		return refuse()
+	}
+	receipt, err := stockIdentityReceiptRecord(tx, record.PermitID, handle)
+	if err != nil || !receipt.RecordedAt.Equal(record.RecordedAt) {
+		return refuse()
+	}
+	var handleSequence, identitySequence int64
+	if tx.QueryRow("SELECT record_sequence FROM offline_stock_create_handles WHERE handle=?", handle.String()).Scan(&handleSequence) != nil ||
+		tx.QueryRow("SELECT record_sequence FROM offline_stock_identity_receipts WHERE handle=?", handle.String()).Scan(&identitySequence) != nil ||
+		handleSequence <= 0 || identitySequence <= handleSequence {
+		return refuse()
+	}
+	// Count all markers, not just the well-formed subset. A duplicate or
+	// contradictory marker must never disappear behind the matching filter.
+	var count int
+	var confirmationSequence int64
+	var recordedAt string
+	if tx.QueryRow(`SELECT COUNT(*),COALESCE(MAX(sequence),0),COALESCE(MAX(recorded_at),'')
+FROM audit WHERE kind=? AND request_key=?`, offlineStockConfirmationAudit, permit).Scan(&count, &confirmationSequence, &recordedAt) != nil ||
+		count != 1 || confirmationSequence <= identitySequence || recordedAt != record.RecordedAt.UTC().Format(time.RFC3339Nano) {
+		return refuse()
+	}
+	return record, receipt, nil
+}
+
 // LookupStockIdentityReceipt is the authorized recovery read for the exact
 // versioned identity evidence committed with the original result. It is
 // physically read-only, verifies the exact journal schema and immutability
@@ -227,35 +275,9 @@ func (s *SQLiteStore) LookupStockIdentityReceipt(ctx context.Context, authority 
 	}
 	var out StockIdentityReceipt
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		if !preparedOfflineStockDispatch(tx) {
-			return ErrStockIdentityReceipt
-		}
-		record, err := stockCreateHandleRecord(tx, authority, handle)
-		if err != nil {
-			return ErrStockIdentityReceipt
-		}
-		receipt, err := stockIdentityReceiptRecord(tx, record.PermitID, handle)
-		if err != nil {
-			return err
-		}
-		if receipt.RecordedAt != record.RecordedAt {
-			return ErrStockIdentityReceipt
-		}
-		// The receipt is bound to the same atomic CREATE result and
-		// confirmation, not merely to an audit timestamp: exactly one
-		// confirmation marker must follow the handle's audit row inside the
-		// same protected commit.
-		var handleSequence int64
-		if tx.QueryRow("SELECT record_sequence FROM offline_stock_create_handles WHERE handle=?", handle.String()).Scan(&handleSequence) != nil {
-			return ErrStockIdentityReceipt
-		}
-		var confirmations int
-		if tx.QueryRow(`SELECT COUNT(*) FROM audit WHERE kind=? AND request_key=? AND sequence>? AND recorded_at=?`,
-			offlineStockConfirmationAudit, record.PermitID, handleSequence, receipt.RecordedAt.UTC().Format(time.RFC3339Nano)).Scan(&confirmations) != nil || confirmations != 1 {
-			return ErrStockIdentityReceipt
-		}
+		_, receipt, err := confirmedOfflineStockCreateLineage(tx, authority, handle)
 		out = receipt
-		return nil
+		return err
 	})
 	if err != nil {
 		return StockIdentityReceipt{}, err

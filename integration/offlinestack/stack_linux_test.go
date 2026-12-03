@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -42,7 +43,7 @@ const sharedRepoB = "77777777-7777-4777-8777-777777777777"
 const sharedGroup = "88888888-8888-4888-8888-888888888888"
 
 func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
-	for _, mode := range []string{"retire-evidence-mismatch", "retire-stop-cancel-restart", "retire-success", "retire-release", "shared-cap", "retire-stop-ack-lost", "retire-delete-ack-lost", "retire-stop-unknown", "retire-delete-unknown", "success", "grant-result-lost", "journal-ack-lost", "create-ack-lost", "bootstrap-ack-lost", "start-ack-lost"} {
+	for _, mode := range []string{"retire-evidence-mismatch", "retire-stop-cancel-restart", "retire-success", "retire-release", "shared-cap", "legacy-protected-entry", "retire-stop-ack-lost", "retire-delete-ack-lost", "retire-stop-unknown", "retire-delete-unknown", "success", "grant-result-lost", "journal-ack-lost", "create-ack-lost", "bootstrap-ack-lost", "start-ack-lost"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			const controller = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -236,6 +237,10 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 			b.MetadataURL = policy.MetadataURL
 			b.InstanceToken = "instance-secret"
 			b.OSType = common.Linux
+			if mode == "legacy-protected-entry" {
+				verifyLegacyProtectedCoordinatorEntry(t, ctx, f, metadata, ownership, b, execution)
+				return
+			}
 			var result common.ProviderInstance
 			if mode == "success" {
 				result = verifyScopedNativeStockTLS(t, ctx, f, facade(), routes, rpc.URL, stockLeaf, ordinaryLeaf, b, &credentialReads)
@@ -383,6 +388,63 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 	}
 }
 
+func verifyLegacyProtectedCoordinatorEntry(t *testing.T, ctx context.Context, f nativeBridgeFixture, metadata *stockjit.Client, ownership stockidentity.Configuration, b common.BootstrapInstance, execution admission.ExecutionImage) {
+	t.Helper()
+	coordinator, err := nativecontroller.New(ctx, f.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image, ok := f.config.Policy.ProtectedImage(b.PoolID)
+	if !ok {
+		t.Fatal("missing fixture image")
+	}
+	source, err := metadata.FetchProtected(ctx, f.auth.Controller, b, image, ownership)
+	if err != nil || !source.Valid() {
+		t.Fatal("missing authentic fixture source", err)
+	}
+	digest, err := gateway.StockCommandDigest(f.auth.Controller, f.auth.ProviderName, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := sha256.Sum256([]byte(f.auth.Controller + "\x00" + b.PoolID + "\x00" + b.Name))
+	execution.Name = b.Name
+	plan, err := f.s.AdmitStockProviderPlacement(ctx, admission.PlacementRequest{Key: hex.EncodeToString(key[:]), Pool: b.PoolID, Resources: admission.Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}, Execution: execution, Hosts: []string{"a"}, Strategy: "first_fit"}, f.auth, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := f.s.LookupHostBinding(ctx, plan.Request.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := func() [3]int {
+		f.owner.mu.Lock()
+		defer f.owner.mu.Unlock()
+		return [3]int{f.owner.createCalls, f.owner.bootstrapCalls, f.owner.startCalls}
+	}
+	original, err := coordinator.ExecuteProtectedOriginal(ctx, plan, binding, f.auth, digest, source)
+	if !errors.Is(err, admission.ErrStockCreateHandle) || original.Handle.String() != "" || calls() != [3]int{} {
+		t.Fatal("original entry ran without a prepared identity journal", err, calls())
+	}
+
+	// The refusal must leave the exact dispatch unclaimed. Authenticated
+	// bootstrap alone does not select v2; the legacy call can use that same
+	// plan and source without a private journal or versioned receipt.
+	record, err := coordinator.ExecuteProtected(ctx, plan, binding, f.auth, digest, source)
+	if err != nil || record.State != "confirmed" || record.ResourceID != bridgeResource || record.OperationID != bridgeStartOp {
+		t.Fatal("legacy protected execution did not confirm", record, err)
+	}
+	if _, err := coordinator.ExecuteProtected(ctx, plan, binding, f.auth, digest, source); !errors.Is(err, admission.ErrDispatchClaimed) {
+		t.Fatal("legacy execution lost its one-shot dispatch guard", err)
+	}
+	if got := calls(); got != [3]int{1, 1, 1} {
+		t.Fatal("unexpected native call counts", got)
+	}
+	snapshot, err := f.s.Snapshot(ctx)
+	if err != nil || snapshot.Allocated.Global.Runners != 1 {
+		t.Fatal("legacy execution lost the retained charge", err)
+	}
+}
+
 func offlineStockLeafFingerprint(config *tls.Config) string {
 	sum := sha256.Sum256(config.Certificates[0].Certificate[0])
 	return hex.EncodeToString(sum[:])
@@ -417,7 +479,7 @@ func verifyScopedNativeStockTLS(t *testing.T, ctx context.Context, f nativeBridg
 	if err != nil {
 		t.Fatal(err)
 	}
-	routes.Handle("/v1/stock/create", stock)
+	routes.Handle(gatewayrpc.NativeStockCreatePath, stock)
 	routes.Handle("/", ordinary)
 
 	before, err := f.s.ReadBrokerGrantState(ctx)
@@ -433,8 +495,9 @@ func verifyScopedNativeStockTLS(t *testing.T, ctx context.Context, f nativeBridg
 		leaf       *tls.Config
 		bootstrap  common.BootstrapInstance
 	}{
-		{"wrong pool", "/v1/stock/create", stockLeaf, wrongPool},
-		{"ordinary leaf on stock", "/v1/stock/create", ordinaryLeaf, boot},
+		{"wrong pool", gatewayrpc.NativeStockCreatePath, stockLeaf, wrongPool},
+		{"ordinary leaf on stock", gatewayrpc.NativeStockCreatePath, ordinaryLeaf, boot},
+		{"legacy path on native-only bridge", "/v1/stock/create", stockLeaf, boot},
 		{"stock leaf on prepared", "/v1/create", stockLeaf, boot},
 		{"disabled ordinary CREATE", "/v1/create", ordinaryLeaf, boot},
 	}
@@ -478,7 +541,7 @@ func verifyScopedNativeStockTLS(t *testing.T, ctx context.Context, f nativeBridg
 		t.Fatal(err)
 	}
 	defer client.Close()
-	result, err := client.CreateStockProvider(ctx, boot)
+	result, err := client.CreateNativeStockProvider(ctx, boot)
 	if err != nil || result.Status != common.InstanceRunning {
 		t.Fatal("exact enrolled stock leaf did not traverse the protected dispatch", err)
 	}

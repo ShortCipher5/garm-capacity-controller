@@ -324,8 +324,10 @@ func nativeBridgeSetupConfigured(t *testing.T, mode, controller string) nativeBr
 	t.Cleanup(func() { s.Close() })
 	// The offline composition explicitly prepares the private original-handle
 	// journal before any bridge is built; nothing installs it implicitly.
-	if e = s.PrepareOfflineStockCreateHandleJournal(ctx); e != nil {
-		t.Fatal(e)
+	if mode != "legacy-protected-entry" {
+		if e = s.PrepareOfflineStockCreateHandleJournal(ctx); e != nil {
+			t.Fatal(e)
+		}
 	}
 	owner.store = s
 	fence, e := s.BeginReconciliation(ctx)

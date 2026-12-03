@@ -9,6 +9,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeretained"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
 )
@@ -65,12 +66,8 @@ func (s *SQLiteStore) ReleaseOriginalStockRunner(ctx context.Context, authority 
 		if !ready || epoch == int64(1<<63-1) || !sqliteObservationsFresh(config, s.now()) {
 			return ErrReconciliation
 		}
-		record, err := stockCreateHandleRecord(tx, authority, handle)
-		if err != nil {
-			return ErrStockRelease
-		}
-		receipt, err := stockIdentityReceiptRecord(tx, record.PermitID, handle)
-		if err != nil {
+		record, receipt, err := confirmedOfflineStockCreateLineage(tx, authority, handle)
+		if err != nil || !matchesStockReleaseOwner(tx, record, d.Owner) {
 			return ErrStockRelease
 		}
 		// The complete canonical retirement chain, re-derived: the root-fenced
@@ -110,7 +107,7 @@ func (s *SQLiteStore) ReleaseOriginalStockRunner(ctx context.Context, authority 
 				return ErrStockRelease
 			}
 		}
-		if d.IssuedAt.Before(deleteReceipt.ObservedAt) {
+		if d.IssuedAt.Before(deleteReceipt.ObservedAt) || diagnostics.ObservedAt().Before(deleteReceipt.ObservedAt) {
 			return ErrStockRelease
 		}
 		// Hold/cancel state: the exact reservation is still charged, never
@@ -146,7 +143,7 @@ func (s *SQLiteStore) ReleaseOriginalStockRunner(ctx context.Context, authority 
 			return ErrStockRelease
 		}
 		at := s.now().UTC()
-		if at.IsZero() {
+		if at.IsZero() || at.Before(now) || !diagnostics.Valid() {
 			return ErrStockRelease
 		}
 		if _, err := tx.Exec("INSERT INTO releases(request_key,pool,host,cpu,ram,disk,runners,absence_digest,record,released_at) VALUES(?,?,?,?,?,?,?,?,?,?)", record.RequestKey, plan.Request.Pool, plan.Request.Host, plan.Request.Resources.CPU, plan.Request.Resources.RAM, plan.Request.Resources.Disk, plan.Request.Resources.Runners, evidenceDigest(encoded), encoded, at.Format(time.RFC3339Nano)); err != nil {
@@ -162,4 +159,36 @@ func (s *SQLiteStore) ReleaseOriginalStockRunner(ctx context.Context, authority 
 		return Release{}, err
 	}
 	return result, nil
+}
+
+// matchesStockReleaseOwner joins the live TLS-verified owner descriptor to
+// the original enrollment, not the caller's expected descriptor. Observe
+// already verifies that the peer leaf is exactly the descriptor's server
+// leaf. Enrollment pins roles and the native daemon identity, not an HTTPS
+// address. An address or runner name alone never proves this association.
+func matchesStockReleaseOwner(tx *sql.Tx, record StockCreateHandleRecord, owner nativeidentity.Descriptor) bool {
+	envelope, _, err := nativeEnvelopeRecord(tx, record.PermitID)
+	if err != nil || envelope.DomainID != record.DomainID || envelope.Host != record.Host || envelope.HostBindingSequence != record.HostBindingSequence {
+		return false
+	}
+	domain, err := nativeDomainRecord(tx, envelope.DomainBindingSequence)
+	if err != nil {
+		return false
+	}
+	spec := domain.Spec
+	if spec.Host != record.Host || spec.HostBindingSequence != record.HostBindingSequence ||
+		spec.DomainID != envelope.DomainID || spec.PolicyDigest != envelope.PolicyDigest ||
+		spec.DomainID != owner.DomainID || spec.PolicyDigest != owner.PolicyDigest ||
+		spec.OwnerClientLeaf != owner.OwnerClientLeaf || spec.OwnerServerLeaf != owner.OwnerServerLeaf {
+		return false
+	}
+	host, err := scanHostBinding(tx.QueryRow(`SELECT host,server_key,origin,scope,server_name,server_version,bound_sequence,bound_at
+FROM host_bindings WHERE host=?`, spec.Host).Scan)
+	if err != nil || host.Sequence != spec.HostBindingSequence || !nativeAuditMatches(tx, host.Sequence, "host_identity_bound", host.Host) {
+		return false
+	}
+	return host.Matches(HostBinding{
+		Host: spec.Host, ServerKeyFingerprint: owner.NativeServerKey, OriginFingerprint: owner.NativeOrigin,
+		ScopeFingerprint: owner.NativeScope, ServerName: owner.NativeServerName, ServerVersion: owner.NativeServerVersion,
+	})
 }
