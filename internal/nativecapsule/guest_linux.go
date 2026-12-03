@@ -25,7 +25,7 @@ type guestKernel struct {
 	owner                *Running
 	pidfd, pidns, cgroup int
 	closed               bool
-	pid                  int
+	pid, reportedPID     int
 }
 type GuestExit struct {
 	observed      time.Time
@@ -181,7 +181,7 @@ func (r *Running) observeGuestCandidate(pid, reported int, pp []int, parent int,
 	if e != nil {
 		return GuestKernel{}, ErrCapsule
 	}
-	s := &guestKernel{owner: r, pid: pid, pidfd: pfd, pidns: -1, cgroup: -1}
+	s := &guestKernel{owner: r, pid: pid, reportedPID: reported, pidfd: pfd, pidns: -1, cgroup: -1}
 	g := GuestKernel{s}
 	good := false
 	defer func() {
@@ -284,6 +284,41 @@ func (r *Running) observeGuestCandidate(pid, reported int, pp []int, parent int,
 	good = true
 	return g, nil
 }
+
+// VerifyRunning checks the current membership of a previously held guest.
+// The reported PID must come from a fresh authenticated state read. This
+// verifies only the held identity now; it cannot fence a later mutation.
+func (g GuestKernel) VerifyRunning(ctx context.Context, reported int) error {
+	if g.state == nil || ctx == nil || ctx.Err() != nil || reported <= 1 {
+		return ErrCapsule
+	}
+	s := g.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.owner == nil || s.reportedPID != reported || s.pid <= 1 ||
+		s.owner.CheckScope(ctx) != nil || !pidLive(s.pidfd) {
+		return ErrCapsule
+	}
+	fd, err := unix.Open(fmt.Sprintf("/proc/%d/ns/pid", s.pid), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return ErrCapsule
+	}
+	defer unix.Close(fd)
+	if !sameFD(fd, s.pidns) {
+		return ErrCapsule
+	}
+	procs, err := readCgroupAt(s.cgroup, "cgroup.procs")
+	if err != nil || !guestHasPID(procs, s.pid) {
+		return ErrCapsule
+	}
+	link, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", s.cgroup))
+	if err != nil || s.originalCgroupPath == "" || link != s.originalCgroupPath ||
+		!pidLive(s.pidfd) || ctx.Err() != nil {
+		return ErrCapsule
+	}
+	return nil
+}
+
 func readCgroupAt(fd int, name string) ([]byte, error) {
 	n, e := unix.Openat(fd, name, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if e != nil {

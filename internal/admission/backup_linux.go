@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/mattn/go-sqlite3"
@@ -81,10 +82,19 @@ func sqliteExportFile(ctx context.Context, input, destination, auditKind string)
 	return sqliteExport(ctx, db, destination, auditKind, func() error { return nil })
 }
 
-// The parent must be private: atomic publication and SQLite sidecar handling
-// assume no untrusted directory writer. This does not defend against the owner
-// independently editing files or concurrently reusing the destination path.
+// The immediate parent and source file must be private and owned by the
+// effective user. Ancestors remain trusted. This does not defend against
+// the owner editing files or concurrently reusing the destination path.
 func sqlitePrivatePath(path string, exists bool) (string, error) {
+	return sqlitePrivatePathWith(path, exists, uint32(os.Geteuid()), os.Lstat)
+}
+
+func sqliteExportPathOwned(info os.FileInfo, uid uint32) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat != nil && stat.Uid == uid
+}
+
+func sqlitePrivatePathWith(path string, exists bool, uid uint32, lstat func(string) (os.FileInfo, error)) (string, error) {
 	if path == "" {
 		return "", errors.New("a local database path is required")
 	}
@@ -92,14 +102,14 @@ func sqlitePrivatePath(path string, exists bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	parent, err := os.Lstat(filepath.Dir(absolute))
-	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0077 != 0 {
-		return "", errors.New("backup and restore require a private real parent directory")
+	parent, err := lstat(filepath.Dir(absolute))
+	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0077 != 0 || !sqliteExportPathOwned(parent, uid) {
+		return "", errors.New("backup and restore require a private real parent directory owned by the effective user")
 	}
-	info, err := os.Lstat(absolute)
+	info, err := lstat(absolute)
 	if exists {
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-			return "", errors.New("backup must be a private regular file")
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || !sqliteExportPathOwned(info, uid) {
+			return "", errors.New("backup must be a private regular file owned by the effective user")
 		}
 	} else {
 		if err == nil {
@@ -109,7 +119,7 @@ func sqlitePrivatePath(path string, exists bool) (string, error) {
 			return "", err
 		}
 		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-			if _, err := os.Lstat(absolute + suffix); !errors.Is(err, os.ErrNotExist) {
+			if _, err := lstat(absolute + suffix); !errors.Is(err, os.ErrNotExist) {
 				return "", errors.New("destination has an existing SQLite sidecar")
 			}
 		}

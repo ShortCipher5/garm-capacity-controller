@@ -9,9 +9,11 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -37,8 +39,12 @@ import (
 // ledger, managed transport, demand planner, grant issue/redemption, opaque JIT
 // producer and native coordinator are real implementations. The native owner
 // boundary is explicitly a test TLS server: no Incus, ZFS, PID1 or live runner.
+const sharedPoolB = "66666666-6666-4666-8666-666666666666"
+const sharedRepoB = "77777777-7777-4777-8777-777777777777"
+const sharedGroup = "88888888-8888-4888-8888-888888888888"
+
 func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
-	for _, mode := range []string{"retire-evidence-mismatch", "retire-stop-cancel-restart", "retire-success", "retire-stop-ack-lost", "retire-delete-ack-lost", "retire-stop-unknown", "retire-delete-unknown", "success", "grant-result-lost", "journal-ack-lost", "create-ack-lost", "bootstrap-ack-lost", "start-ack-lost"} {
+	for _, mode := range []string{"retire-evidence-mismatch", "retire-stop-cancel-restart", "retire-success", "retire-release", "shared-cap", "legacy-protected-entry", "retire-stop-ack-lost", "retire-delete-ack-lost", "retire-stop-unknown", "retire-delete-unknown", "success", "grant-result-lost", "journal-ack-lost", "create-ack-lost", "bootstrap-ack-lost", "start-ack-lost"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			const controller = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -54,6 +60,7 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 			}
 			var pending atomic.Bool
 			pool := map[string]any{"id": bridgePool, "repo_id": repository, "provider_name": "stock", "generation": 1, "enabled": true, "max_runners": 1, "min_idle_runners": 0, "tags": []map[string]string{{"name": "linux"}}, "flavor": "small", "image": "prebuilt", "os_type": "linux", "os_arch": "amd64"}
+			poolB := map[string]any{"id": sharedPoolB, "repo_id": sharedRepoB, "provider_name": "stock", "generation": 1, "enabled": true, "max_runners": 1, "min_idle_runners": 0, "tags": []map[string]string{{"name": "linux"}}, "flavor": "small", "image": "prebuilt", "os_type": "linux", "os_arch": "amd64"}
 			instance := map[string]any{"id": "33333333-3333-4333-8333-333333333333", "name": "runner-test", "pool_id": bridgePool, "provider_name": "stock", "agent_id": 123, "status": "creating", "runner_status": "pending"}
 			originalRunner := `{"agentId":123,"agentName":"runner-test","gitHubUrl":"https://github.com/example/disposable","ephemeral":true,"workFolder":"_work","disableUpdate":true}`
 			var credentialReads atomic.Int32
@@ -99,9 +106,11 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 				}
 				switch r.URL.Path {
 				case "/api/v1/pools":
-					json.NewEncoder(w).Encode([]any{pool})
+					json.NewEncoder(w).Encode([]any{pool, poolB})
 				case "/api/v1/pools/" + bridgePool:
 					json.NewEncoder(w).Encode(pool)
+				case "/api/v1/pools/" + sharedPoolB:
+					json.NewEncoder(w).Encode(poolB)
 				case "/api/v1/jobs":
 					json.NewEncoder(w).Encode([]any{map[string]any{"workflow_job_id": 1, "repo_id": repository, "status": "queued", "labels": []string{"linux"}, "created_at": time.Now().Add(-time.Minute), "locked_by": "00000000-0000-0000-0000-000000000000"}})
 				case "/api/v1/instances":
@@ -130,10 +139,30 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			if e = f.s.ReplaceBrokerPolicy(ctx, admission.BrokerPolicy{Repositories: []admission.BrokerRepositoryPolicy{{ID: repository, Weight: 1, MaxRunners: 1, Pools: []admission.BrokerPoolPolicy{{ID: bridgePool, MaxRunners: 1}}}}}); e != nil {
+			brokerPolicy := admission.BrokerPolicy{Repositories: []admission.BrokerRepositoryPolicy{{ID: repository, Weight: 1, MaxRunners: 1, Pools: []admission.BrokerPoolPolicy{{ID: bridgePool, MaxRunners: 1}}}}}
+			if mode == "shared-cap" {
+				ownershipB := stockidentity.Configuration{Endpoint: stock.URL, Provider: "stock", Pool: sharedPoolB, TLS: trust, ManagedServerKeyPin: ownership.ManagedServerKeyPin, ManagedControllerID: controller}
+				observedB, err := stockidentity.Observe(ctx, ownershipB)
+				if err != nil {
+					t.Fatal(err)
+				}
+				authorityB := admission.StockProviderAuthority{Controller: controller, PoolID: sharedPoolB, ProviderName: "stock", ClientFingerprint: f.auth.ClientFingerprint}
+				if _, err = f.s.RegisterBrokerPoolProfile(ctx, admission.BrokerPoolProfileRequest{SourceIdentity: observedB.SourceIdentity(), SizeProfile: "small", Authority: authorityB, Execution: execution}, observedB, map[int64]nativeapi.Policy{f.config.DomainBindingSequence: f.config.Policy}); err != nil {
+					t.Fatal(err)
+				}
+				brokerPolicy.Repositories = append(brokerPolicy.Repositories, admission.BrokerRepositoryPolicy{ID: sharedRepoB, Weight: 1, MaxRunners: 1, Pools: []admission.BrokerPoolPolicy{{ID: sharedPoolB, MaxRunners: 1}}})
+				// CPU and RAM can fit both fixtures; only the shared runner count
+				// is meant to refuse B while A's grant or reservation is charged.
+				brokerPolicy.Groups = []admission.ServerGroup{{ID: sharedGroup, Name: "shared cap", Hosts: []string{"a"}, Repositories: []string{repository, sharedRepoB}, Pools: []string{}, Limit: admission.Resources{CPU: 2000, RAM: 2048, Runners: 1}}}
+			}
+			if e = f.s.ReplaceBrokerPolicy(ctx, brokerPolicy); e != nil {
 				t.Fatal(e)
 			}
-			demand, e := garmapi.NewManagedDemand(stock.URL, ownership.ManagedServerKeyPin, controller, trust, []string{"stock"}, []string{repository})
+			demandRepos := []string{repository}
+			if mode == "shared-cap" {
+				demandRepos = append(demandRepos, sharedRepoB)
+			}
+			demand, e := garmapi.NewManagedDemand(stock.URL, ownership.ManagedServerKeyPin, controller, trust, []string{"stock"}, demandRepos)
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -167,6 +196,43 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 			if e != nil || len(again.Grants) != 0 || len(again.Plan.CoveredByGrant) != 1 {
 				t.Fatalf("pregrant replay duplicated capacity: %+v %v", again, e)
 			}
+			authorityB := admission.StockProviderAuthority{Controller: controller, PoolID: sharedPoolB, ProviderName: "stock", ClientFingerprint: f.auth.ClientFingerprint}
+			executionB := execution
+			executionB.Name = "runner-b"
+			readSharedState := func() admission.BrokerGrantState {
+				t.Helper()
+				state, err := f.s.ReadBrokerGrantState(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return state
+			}
+			issueB := func(state admission.BrokerGrantState, digit string) ([]admission.BrokerGrant, admission.BrokerGrantIssuanceDiagnostic, error) {
+				t.Helper()
+				host, ok := state.HostBindings["a"]
+				if !ok {
+					t.Fatal("shared fixture has no enrolled host binding")
+				}
+				evidenceAt := time.Now().UTC()
+				spec := admission.BrokerGrantSpec{Authority: authorityB, Host: "a", HostBindingSequence: host.Sequence, Resources: admission.Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}, Execution: execution, ExpiresAt: evidenceAt.Add(time.Hour)}
+				return f.s.IssueBrokerGrantsWithDiagnostic(ctx, admission.BrokerGrantBatch{ID: strings.Repeat(digit, 64), ExpectedSequence: state.Sequence, PolicyRevision: state.Policy.Revision, EvidenceNotBefore: &evidenceAt, Grants: []admission.BrokerGrantSpec{spec}})
+			}
+			assertRefusedB := func(digit string, want admission.BrokerGrantIssuanceDiagnostic) {
+				t.Helper()
+				before := readSharedState()
+				grants, why, err := issueB(before, digit)
+				if err != admission.ErrBrokerGrant || why != want || len(grants) != 0 {
+					t.Fatalf("wrong shared-fixture grant refusal: cause=%v want=%v grants=%d err=%v", why, want, len(grants), err)
+				}
+				if after := readSharedState(); !reflect.DeepEqual(before, after) {
+					t.Fatal("refused issuance changed the coherent ledger snapshot")
+				}
+			}
+			if mode == "shared-cap" {
+				// The named count boundary refuses B while A's pregrant is paid;
+				// this does not involve any real GitHub or GARM scheduler.
+				assertRefusedB("9", admission.BrokerGrantNamedGroupRunnerLimit)
+			}
 			pending.Store(true)
 			policy := stockjit.Policy{MetadataURL: "https://stock.invalid/api/v1/metadata", ControllerID: controller, PoolID: bridgePool, GitHubURL: "https://github.com/example/disposable"}
 			metadata, e := stockjit.NewManaged(ctx, policy, ownership)
@@ -187,13 +253,17 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 			b.MetadataURL = policy.MetadataURL
 			b.InstanceToken = "instance-secret"
 			b.OSType = common.Linux
+			if mode == "legacy-protected-entry" {
+				verifyLegacyProtectedCoordinatorEntry(t, ctx, f, metadata, ownership, b, execution)
+				return
+			}
 			var result common.ProviderInstance
 			if mode == "success" {
 				result = verifyScopedNativeStockTLS(t, ctx, f, facade(), routes, rpc.URL, stockLeaf, ordinaryLeaf, b, &credentialReads)
 			} else {
 				result, e = facade().CreateStockProvider(ctx, b, f.auth)
 			}
-			success := strings.HasPrefix(mode, "retire-") || mode == "success" || mode == "grant-result-lost" || mode == "journal-ack-lost"
+			success := strings.HasPrefix(mode, "retire-") || mode == "shared-cap" || mode == "success" || mode == "grant-result-lost" || mode == "journal-ack-lost"
 			if success {
 				if e != nil || result.Status != common.InstanceRunning {
 					t.Fatal("complete offline path failed", e)
@@ -217,6 +287,11 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 					t.Fatal("durable native runner linkage missing", e)
 				}
 			}
+			if mode == "shared-cap" {
+				// A's CREATE redeemed the grant into a reservation; repo B is
+				// still denied by the same durable shared cap.
+				assertRefusedB("9", admission.BrokerGrantNamedGroupRunnerLimit)
+			}
 			reopen()
 			// A lost acknowledgment or restart never re-runs CREATE and never
 			// presents the historical original as a live Running response.
@@ -233,6 +308,11 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 				recovered, err := f.s.LookupStockCreateHandle(ctx, f.auth, original)
 				if err != nil || recovered.Handle != original || recovered.ResourceID != bridgeResource || recovered.NativeName != "runner-test" {
 					t.Fatal("authorized recovery lost the committed original", recovered, err)
+				}
+				receipt, err := f.s.LookupStockIdentityReceipt(ctx, f.auth, original)
+				if err != nil || receipt.Handle != original || receipt.Record.ResourceID != bridgeResource ||
+					receipt.Record.Generation != bridgeGeneration || receipt.Record.StartOperationID != bridgeStartOp {
+					t.Fatal("authorized recovery lost the versioned identity receipt", receipt, err)
 				}
 			}
 			f.owner.mu.Lock()
@@ -260,15 +340,131 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 					}
 				}
 				observeTerminal(t, &f, repository, permit, reopen)
-				if strings.HasPrefix(mode, "retire-") {
+				if strings.HasPrefix(mode, "retire-") || mode == "shared-cap" {
 					exerciseRetirement(t, &f, permit, reopen)
+				}
+				if mode == "retire-release" || mode == "shared-cap" {
+					// The exact original runner and its storage are proven
+					// retired: the slot is released exactly once, the tombstone
+					// survives restart, and a retry never double-credits.
+					coordinator, err := nativecontroller.New(ctx, f.config)
+					if err != nil {
+						t.Fatal(err)
+					}
+					original, err := stockhandle.Parse(result.ProviderID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if mode == "retire-release" {
+						verifyRetirementRefusesStalePhysicalSamples(t, ctx, &f, coordinator, permit, original)
+					}
+					release, err := coordinator.ReleaseRetired(ctx, permit, f.auth, original)
+					if err != nil || release.AbsenceDigest == "" {
+						t.Fatal("exact release failed", release, err)
+					}
+					if _, err = coordinator.ReleaseRetired(ctx, permit, f.auth, original); err == nil {
+						t.Fatal("duplicate release accepted")
+					}
+					reopen()
+					tombstone, err := f.s.LookupRelease(ctx, release.Request.Key)
+					if err != nil || tombstone != release {
+						t.Fatal("restart lost the release tombstone", tombstone, err)
+					}
+					if mode == "shared-cap" {
+						// The released slot is reusable exactly once: repo B's
+						// grant now succeeds and its placement takes the slot on
+						// a distinct runner, never a second credit.
+						free := readSharedState()
+						if free.Allocated.Global.Runners != 0 || !free.Released[release.Request.Key] {
+							t.Fatal("original release did not reopen exactly the fixture slot")
+						}
+						grants, why, err := issueB(free, "9")
+						if err != nil || why != admission.BrokerGrantNoDiagnostic || len(grants) != 1 || grants[0].Spec.Authority != authorityB {
+							t.Fatal("released slot was not reusable by repo B", err)
+						}
+						keySum := sha256.Sum256([]byte(controller + "\x00" + sharedPoolB + "\x00" + executionB.Name))
+						planB, err := f.s.AdmitStockProviderPlacement(ctx, admission.PlacementRequest{Key: hex.EncodeToString(keySum[:]), Pool: sharedPoolB, Resources: admission.Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}, Execution: executionB, Hosts: []string{"a"}, Strategy: "first_fit"}, authorityB, strings.Repeat("a", 64))
+						if err != nil || planB.Replay || planB.Request.Pool != sharedPoolB || planB.Execution.Name != "runner-b" {
+							t.Fatal("repo B did not take the released slot on a distinct runner", planB, err)
+						}
+						// A fresh batch tests actual cap enforcement, not a reused-batch
+						// hash conflict. B's repo/pool cap now binds too, so this is
+						// intentionally not attributed to the shared count alone.
+						assertRefusedB("8", admission.BrokerGrantNoDiagnostic)
+					}
 				}
 			}
 			state, e := f.s.ReadBrokerGrantState(ctx)
-			if e != nil || state.Allocated.Global.Runners != 1 || len(state.Grants) != 1 {
+			wantRunners := int64(1)
+			wantGrants := 1
+			if mode == "retire-release" {
+				wantRunners = 0
+			}
+			if mode == "shared-cap" {
+				// Repo B's reservation holds the one slot; both grants are consumed.
+				wantGrants = 2
+			}
+			if e != nil || state.Allocated.Global.Runners != wantRunners || len(state.Grants) != wantGrants {
 				t.Fatal("restart released or duplicated capacity", e, state.Allocated)
 			}
 		})
+	}
+}
+
+func verifyLegacyProtectedCoordinatorEntry(t *testing.T, ctx context.Context, f nativeBridgeFixture, metadata *stockjit.Client, ownership stockidentity.Configuration, b common.BootstrapInstance, execution admission.ExecutionImage) {
+	t.Helper()
+	coordinator, err := nativecontroller.New(ctx, f.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image, ok := f.config.Policy.ProtectedImage(b.PoolID)
+	if !ok {
+		t.Fatal("missing fixture image")
+	}
+	source, err := metadata.FetchProtected(ctx, f.auth.Controller, b, image, ownership)
+	if err != nil || !source.Valid() {
+		t.Fatal("missing authentic fixture source", err)
+	}
+	digest, err := gateway.StockCommandDigest(f.auth.Controller, f.auth.ProviderName, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := sha256.Sum256([]byte(f.auth.Controller + "\x00" + b.PoolID + "\x00" + b.Name))
+	execution.Name = b.Name
+	plan, err := f.s.AdmitStockProviderPlacement(ctx, admission.PlacementRequest{Key: hex.EncodeToString(key[:]), Pool: b.PoolID, Resources: admission.Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}, Execution: execution, Hosts: []string{"a"}, Strategy: "first_fit"}, f.auth, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := f.s.LookupHostBinding(ctx, plan.Request.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := func() [3]int {
+		f.owner.mu.Lock()
+		defer f.owner.mu.Unlock()
+		return [3]int{f.owner.createCalls, f.owner.bootstrapCalls, f.owner.startCalls}
+	}
+	original, err := coordinator.ExecuteProtectedOriginal(ctx, plan, binding, f.auth, digest, source)
+	if !errors.Is(err, admission.ErrStockCreateHandle) || original.Handle.String() != "" || calls() != [3]int{} {
+		t.Fatal("original entry ran without a prepared identity journal", err, calls())
+	}
+
+	// The refusal must leave the exact dispatch unclaimed. Authenticated
+	// bootstrap alone does not select v2; the legacy call can use that same
+	// plan and source without a private journal or versioned receipt.
+	record, err := coordinator.ExecuteProtected(ctx, plan, binding, f.auth, digest, source)
+	if err != nil || record.State != "confirmed" || record.ResourceID != bridgeResource || record.OperationID != bridgeStartOp {
+		t.Fatal("legacy protected execution did not confirm", record, err)
+	}
+	if _, err := coordinator.ExecuteProtected(ctx, plan, binding, f.auth, digest, source); !errors.Is(err, admission.ErrDispatchClaimed) {
+		t.Fatal("legacy execution lost its one-shot dispatch guard", err)
+	}
+	if got := calls(); got != [3]int{1, 1, 1} {
+		t.Fatal("unexpected native call counts", got)
+	}
+	snapshot, err := f.s.Snapshot(ctx)
+	if err != nil || snapshot.Allocated.Global.Runners != 1 {
+		t.Fatal("legacy execution lost the retained charge", err)
 	}
 }
 

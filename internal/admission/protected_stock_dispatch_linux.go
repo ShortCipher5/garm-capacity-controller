@@ -7,36 +7,31 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 )
 
 // preparedOfflineStockDispatch is checked in the same transaction that would
 // claim dispatch, before the callback can submit anything. A runtime,
 // restored/archive or partially prepared ledger is not a qualification ledger.
-// It does not create or migrate storage.
+// It does not create or migrate storage. Every journal object must match its
+// exact expected definition; automatic indexes for the exact table constraints
+// have NULL SQL, and any additional user-defined object changes the catalog.
 func preparedOfflineStockDispatch(tx *sql.Tx) bool {
 	if requireOfflineBroker(tx) != nil {
 		return false
 	}
-	var objects int
-	// Automatic indexes for the exact table constraints have NULL SQL.
-	// Any additional user-defined object on this table changes the catalog.
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM main.sqlite_schema
-WHERE tbl_name='offline_stock_create_handles' AND (type!='index' OR sql IS NOT NULL)`).Scan(&objects); err != nil || objects != 3 {
-		return false
-	}
-	stmts := strings.Split(strings.TrimSuffix(strings.TrimSpace(sqliteOfflineStockCreateHandleSchema), ";"), ";\nCREATE TRIGGER ")
-	if len(stmts) != 3 {
-		return false
-	}
-	for i, name := range []string{"offline_stock_create_handles", "offline_stock_create_handle_immutable", "offline_stock_create_handle_permanent"} {
-		kind, want := "table", stmts[i]
-		if i != 0 {
-			kind, want = "trigger", "CREATE TRIGGER "+want
-		}
+	expected := map[string]int{}
+	for _, object := range sqliteOfflineStockJournalObjects {
+		expected[object.table]++
 		var got string
-		if err := tx.QueryRow("SELECT sql FROM main.sqlite_schema WHERE type=? AND name=? AND tbl_name='offline_stock_create_handles'", kind, name).Scan(&got); err != nil || got != want {
+		if err := tx.QueryRow("SELECT sql FROM main.sqlite_schema WHERE type=? AND name=? AND tbl_name=?", object.kind, object.name, object.table).Scan(&got); err != nil || got != object.sql {
+			return false
+		}
+	}
+	for table, want := range expected {
+		var objects int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM main.sqlite_schema
+WHERE tbl_name=? AND (type!='index' OR sql IS NOT NULL)`, table).Scan(&objects); err != nil || objects != want {
 			return false
 		}
 	}
@@ -110,10 +105,20 @@ func (s *SQLiteStore) RecoverOfflineProtectedStockCreate(ctx context.Context, pl
 			dispatch.StockProviderSequence <= 0 || dispatch.HostBindingSequence != binding.Sequence {
 			return ErrStockCreateHandle
 		}
-		return s.recordOfflineStockCreateHandleTx(tx, authority, DispatchPermit{key: plan.Request.Key, id: permit}, true, &out)
+		if err := s.recordOfflineStockCreateHandleTx(tx, authority, DispatchPermit{key: plan.Request.Key, id: permit}, true, &out); err != nil {
+			return err
+		}
+		_, _, err = confirmedOfflineStockCreateLineage(tx, authority, out.Handle)
+		if err != nil {
+			return ErrStockCreateHandle
+		}
+		return nil
 	})
 	if err != nil {
 		return StockCreateHandleRecord{}, err
+	}
+	if deadline, ok := ctx.Deadline(); ctx.Err() != nil || (ok && !time.Now().Before(deadline)) {
+		return StockCreateHandleRecord{}, ErrStockCreateHandle
 	}
 	return out, nil
 }
@@ -142,8 +147,9 @@ const (
 
 // ClassifyOfflineProtectedStockCreate physically reads only the durable ledger
 // to distinguish a first attempt from a committed, unresolved or conflicting
-// replay. It never fetches bootstrap metadata, never dispatches, never writes,
-// and never reconstructs identity from a name, labels or a provider listing.
+// replay. A first attempt requires the exact private v2 catalog in the same
+// read snapshot, not a readiness check from facade construction. It never
+// fetches metadata, dispatches, writes or reconstructs identity from a name.
 func (s *SQLiteStore) ClassifyOfflineProtectedStockCreate(ctx context.Context, key string, authority StockProviderAuthority, commandDigest string) (OfflineStockCreateAttempt, StockCreateHandleRecord, error) {
 	if s == nil || ctx == nil || ctx.Err() != nil || s.RuntimeLineageBound() {
 		return OfflineStockCreateConflicting, StockCreateHandleRecord{}, ErrStockCreateHandle
@@ -158,6 +164,17 @@ func (s *SQLiteStore) ClassifyOfflineProtectedStockCreate(ctx context.Context, k
 	attempt := OfflineStockCreateConflicting
 	var record StockCreateHandleRecord
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		if !preparedOfflineStockDispatch(tx) {
+			return ErrStockCreateHandle
+		}
+		// A cancellation can outlive all associated active rows.
+		var cancelled bool
+		if tx.QueryRow("SELECT EXISTS(SELECT 1 FROM cancellations WHERE request_key=?)", key).Scan(&cancelled) != nil {
+			return ErrStockCreateHandle
+		}
+		if cancelled {
+			return nil
+		}
 		plan, err := executionPlanRecord(tx, key)
 		if errors.Is(err, sql.ErrNoRows) {
 			// A reservation, dispatch or origin without its plan is legacy or
@@ -165,8 +182,7 @@ func (s *SQLiteStore) ClassifyOfflineProtectedStockCreate(ctx context.Context, k
 			var extra bool
 			if tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM reservations WHERE request_key=?)
 OR EXISTS(SELECT 1 FROM dispatches WHERE reservation_key=?)
-OR EXISTS(SELECT 1 FROM stock_provider_origins WHERE request_key=?)
-OR EXISTS(SELECT 1 FROM cancellations WHERE request_key=?)`, key, key, key, key).Scan(&extra) != nil {
+OR EXISTS(SELECT 1 FROM stock_provider_origins WHERE request_key=?)`, key, key, key).Scan(&extra) != nil {
 				return ErrStockCreateHandle
 			}
 			if !extra {
@@ -178,14 +194,6 @@ OR EXISTS(SELECT 1 FROM cancellations WHERE request_key=?)`, key, key, key, key)
 			return nil
 		}
 		if checkStockProviderOrigin(tx, plan, &origin) != nil {
-			return nil
-		}
-		// A cancelled identity is a permanent tombstone, never a first attempt.
-		var cancelled bool
-		if tx.QueryRow("SELECT EXISTS(SELECT 1 FROM cancellations WHERE request_key=?)", key).Scan(&cancelled) != nil {
-			return ErrStockCreateHandle
-		}
-		if cancelled {
 			return nil
 		}
 		dispatch, permit, err := dispatchRecord(tx, key)
@@ -205,6 +213,9 @@ OR EXISTS(SELECT 1 FROM cancellations WHERE request_key=?)`, key, key, key, key)
 			}
 			var committed StockCreateHandleRecord
 			if err := s.recordOfflineStockCreateHandleTx(tx, authority, DispatchPermit{key: key, id: permit}, true, &committed); err != nil {
+				return nil
+			}
+			if _, _, err := confirmedOfflineStockCreateLineage(tx, authority, committed.Handle); err != nil {
 				return nil
 			}
 			attempt, record = OfflineStockCreateCommitted, committed

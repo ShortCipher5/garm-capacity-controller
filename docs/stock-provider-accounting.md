@@ -57,6 +57,16 @@ handle. The private
 journal is prepared explicitly offline and is required before the native stock
 bridge can be constructed; the runtime path stays disabled.
 
+`RecordNativeIdentity` accepts the owner's held incarnation receipt — exact
+CREATE/START claims and operation IDs, physical instance UUID, the root-disk
+generation read on both sides of the held PID/cgroup observation, and the
+bracketed dataset GUID — only after the matching terminal receipts, stopped
+quota and runner binding are durable. The versioned `StockIdentityReceipt`
+commits atomically with the original handle, and `LookupStockIdentityReceipt`
+returns exactly that evidence to authorized recovery after a lost reply or
+restart. The v1 handle payload and digest domain are unchanged; the identity
+objects are additive journal schema with the same immutability triggers.
+
 `StockDeleteBindingRead` joins the committed binding, the ledger's hold/cancel
 state and independently authenticated current incarnation/ownership evidence
 under one admitted read fence — a single read-only transaction over a

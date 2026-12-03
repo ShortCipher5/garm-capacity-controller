@@ -218,6 +218,15 @@ func (t ReclamationTracker) referencesGone(items []inventoryIdentity) bool {
 	return true
 }
 
+func (t ReclamationTracker) matchesReclamationInventory(items []inventoryIdentity) bool {
+	for _, item := range items {
+		if item.name == t.root.dataset {
+			return item.kind == "filesystem" && item.guid == t.root.guid && t.referencesGone(items)
+		}
+	}
+	return false
+}
+
 // ObserveReclamation waits only for actual pool background freeing, then requires
 // same loaded pool identity, zero pending/leaked bytes and no retained original
 // GUIDs or new/changed reference graph. It reports accounting, NOT a release bool.
@@ -246,7 +255,9 @@ func (t ReclamationTracker) ObserveReclamation(ctx context.Context) (Reclamation
 	if e != nil || !t.referencesGone(items) {
 		return ReclamationObservation{}, ErrQuota
 	}
-	absence, e := t.life.ObserveIdentityAbsence(ctx)
+	// The newer inventory must also satisfy the same reclamation graph
+	// predicate; original identity alone cannot validate that graph.
+	absence, e := t.life.observeIdentityAbsence(ctx, t.matchesReclamationInventory)
 	if e != nil {
 		return ReclamationObservation{}, ErrQuota
 	}

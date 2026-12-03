@@ -32,6 +32,7 @@ type ownerExecution struct {
 	startUsed           bool
 	quota               nativeapi.StoppedQuota
 	guest               nativeapi.GuestIncarnation
+	originalIdentity    nativeidentity.IdentityRecord
 	datasetLife         nativeapi.DatasetLifetime
 	reclamation         nativeapi.StorageReclamationTracker
 	reclamationCaptured bool
@@ -48,6 +49,9 @@ type ownerStep struct {
 	current  nativeidentity.OperationRecord
 }
 type executionOwner struct {
+	epoch           ownerEpoch
+	epochServer     *http.Server
+	controllerLeaf  string
 	retirementSteps map[string]*ownerExecution
 	api             *nativeapi.Client
 	policy          nativeapi.Policy
@@ -84,11 +88,16 @@ func NewExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *
 	if api.ClaimOwner() != nil {
 		return nil, ErrControl
 	}
-	owner := &executionOwner{api: api, policy: policy, claims: claims, quota: quota, pools: pools, permits: map[string]*ownerExecution{}, names: map[string]bool{}, steps: map[string]*ownerExecution{}}
+	epoch := optionalLocalOwnerEpoch(ownerEpochScope{
+		domain: policy.DomainID(), policy: policy.Digest(),
+		serverLeaf: fingerprint(server.TLSConfig), claimLeaf: claims.config.OwnerClientLeaf,
+		controllerClientLeaf: controllerLeaf, controllerServerLeaf: claims.config.ControllerServerLeaf,
+	}, server.TLSConfig, claimEpochTLS(claims))
+	owner := &executionOwner{epoch: epoch, epochServer: server, controllerLeaf: controllerLeaf, api: api, policy: policy, claims: claims, quota: quota, pools: pools, permits: map[string]*ownerExecution{}, names: map[string]bool{}, steps: map[string]*ownerExecution{}}
 	discovery := server.Handler
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if !peer(r.TLS, controllerLeaf) {
+		if !peer(r.TLS, owner.controllerLeaf) {
 			http.Error(w, "owner authentication required", 401)
 			return
 		}
@@ -206,6 +215,40 @@ func (o *executionOwner) serve(w http.ResponseWriter, r *http.Request) {
 			respond(w, 200, step.current)
 			return
 		}
+		if parts[0] == "identities" && len(parts) == 2 && step == execution.start {
+			// Minted only from the held in-memory chain: exact CREATE and START
+			// successes, the bracketed stopped quota and the kernel-held
+			// incarnation whose generation was read on both sides of the held
+			// PID/cgroup observation. The original storage identity is rechecked
+			// live at this boundary: a pre-START disk GUID alone is not proof
+			// the disk stayed the same. Anything less is unavailable, never a
+			// partial or reconstructed receipt.
+			if step.current.Outcome != "succeeded" || execution.create == nil || execution.create.current.Outcome != "succeeded" ||
+				!execution.quota.Valid() || execution.quota.ResourceID() != step.current.ResourceID ||
+				execution.guest.ResourceID() != step.current.ResourceID || execution.guest.Generation() == "" {
+				http.Error(w, "held incarnation unavailable", 409)
+				return
+			}
+			if e := o.api.VerifyRunningStorage(r.Context(), execution.prepared, o.quota, execution.quota, execution.guest); e != nil {
+				http.Error(w, "original storage identity unavailable", 409)
+				return
+			}
+			p := execution.parent
+			original := nativeidentity.IdentityRecord{
+				PermitID: p.Envelope.PermitID, EnvelopeDigest: p.EnvelopeDigest, ParentClaimID: p.ClaimID,
+				DomainID: p.Envelope.DomainID, PolicyDigest: p.Envelope.PolicyDigest, NativeName: p.Envelope.NativeName,
+				CreateStepClaimID: execution.create.claim.ID, CreateOperationID: execution.create.current.OperationID,
+				StartStepClaimID: step.claim.ID, StartOperationID: step.current.OperationID,
+				ResourceID: step.current.ResourceID, Generation: execution.guest.Generation(), DatasetGUID: execution.quota.DatasetGUID(),
+			}
+			if !original.Valid() || (execution.originalIdentity.Valid() && execution.originalIdentity != original) {
+				http.Error(w, "held incarnation conflicts", 409)
+				return
+			}
+			execution.originalIdentity = original
+			respond(w, 200, original)
+			return
+		}
 		if parts[0] == "quotas" && len(parts) == 2 && step == execution.create {
 			if step.current.Outcome != "succeeded" {
 				http.Error(w, "successful create required", 409)
@@ -264,6 +307,13 @@ func (o *executionOwner) create(ctx context.Context, in executionRequest) (strin
 		return claim.ID, ErrControl
 	}
 	execution.create = step
+	// Confirmed absence is the first half of the sole-owner fence: within the
+	// fresh private domain the exact name must not exist immediately before
+	// this attempt's CREATE, so daemon-enforced name uniqueness binds the later
+	// held observation to this submission, never to a replacement or restore.
+	if e := o.api.ObserveAbsent(ctx, prepared); e != nil {
+		return claim.ID, ErrControl
+	}
 	op, e := o.api.CreateStopped(ctx, prepared)
 	if e != nil {
 		return claim.ID, ErrControl
