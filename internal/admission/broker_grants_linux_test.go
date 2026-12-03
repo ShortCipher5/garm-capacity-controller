@@ -549,3 +549,168 @@ func TestBrokerGrantHistoryBoundRejectsBeforePoisoningLedger(t *testing.T) {
 		t.Fatalf("bounded replay %+v %v", result, e)
 	}
 }
+
+func TestBrokerGrantNamedGroupRunnerDiagnosticUsesSameRefusingTransaction(t *testing.T) {
+	ctx := t.Context()
+	f, req, observation, policies := poolProfileFixture(t)
+	s := f.store
+	state, err := s.ReadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := state.Config
+	budget := Resources{CPU: 4000, RAM: 8192, Disk: 16384, Runners: 4}
+	config.Global = budget
+	host := config.Hosts["a"]
+	host.Budget = budget
+	config.Hosts["a"] = host
+	pool := config.Pools[profilePool]
+	pool.Budget = budget
+	config.Pools[profilePool] = pool
+	raw, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, "UPDATE metadata SET config=? WHERE id=1", raw); err != nil {
+		t.Fatal(err)
+	}
+	profile, err := s.RegisterBrokerPoolProfile(ctx, req, observation, policies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconcileSQLite(t, s, nil)
+	group := ServerGroup{ID: "55555555-5555-4555-8555-555555555555", Name: "Isolated group", Hosts: []string{"a"},
+		Repositories: []string{profileRepo}, Pools: []string{}, Limit: Resources{CPU: budget.CPU, RAM: budget.RAM, Runners: 1}}
+	if err := s.ReplaceBrokerPolicy(ctx, BrokerPolicy{
+		Repositories: []BrokerRepositoryPolicy{{ID: profileRepo, Weight: 1, MaxRunners: 4,
+			Pools: []BrokerPoolPolicy{{ID: profilePool, MaxRunners: 4}}}},
+		Groups: []ServerGroup{group},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reconcileSQLite(t, s, nil)
+	get := func() BrokerGrantState {
+		t.Helper()
+		v, err := s.ReadBrokerGrantState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	binding, err := s.LookupHostBinding(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := BrokerGrantSpec{Authority: profile.Authority, Host: "a", HostBindingSequence: binding.Sequence,
+		Resources: profile.Resources, Execution: profile.Execution, ExpiresAt: s.now().Add(time.Hour)}
+	batch := func(id string) BrokerGrantBatch {
+		v := get()
+		now := s.now().UTC()
+		return BrokerGrantBatch{ID: strings.Repeat(id, 64), ExpectedSequence: v.Sequence, PolicyRevision: v.Policy.Revision,
+			EvidenceNotBefore: &now, Grants: []BrokerGrantSpec{spec}}
+	}
+	a := batch("a")
+	issued, reason, err := s.IssueBrokerGrantsWithDiagnostic(ctx, a)
+	if err != nil || reason != BrokerGrantNoDiagnostic || len(issued) != 1 {
+		t.Fatalf("A did not occupy the slot: %v %v (%d grants)", err, reason, len(issued))
+	}
+	if replay, reason, err := s.IssueBrokerGrantsWithDiagnostic(ctx, a); err != nil || reason != BrokerGrantNoDiagnostic ||
+		len(replay) != 1 || replay[0].ID != issued[0].ID {
+		t.Fatalf("existing batch replay gained a refusal or charge: %v %v", err, reason)
+	}
+	b := batch("b")
+	before := get()
+	if grants, err := s.IssueBrokerGrants(ctx, b); err != ErrBrokerGrant || len(grants) != 0 {
+		t.Fatalf("ordinary issuance wire-facing error changed: %v", err)
+	}
+	assertRefusal := func(candidate BrokerGrantBatch, expectedErr error, expected BrokerGrantIssuanceDiagnostic) {
+		t.Helper()
+		grants, observed, err := s.IssueBrokerGrantsWithDiagnostic(ctx, candidate)
+		if err != expectedErr || observed != expected || len(grants) != 0 {
+			t.Fatalf("wrong refusal: diagnostic %v want %v; err %v want %v; grants %d",
+				observed, expected, err, expectedErr, len(grants))
+		}
+	}
+	assertRefusal(b, ErrBrokerGrant, BrokerGrantNamedGroupRunnerLimit)
+	stale := b
+	stale.ExpectedSequence--
+	assertRefusal(stale, ErrBrokerConflict, BrokerGrantNoDiagnostic)
+	foreign := batch("c")
+	foreign.Grants[0].Authority.ClientFingerprint = strings.Repeat("e", 64)
+	assertRefusal(foreign, ErrBrokerGrant, BrokerGrantNoDiagnostic)
+	expired := batch("d")
+	earlier := s.now().Add(-2 * time.Second)
+	expired.EvidenceNotBefore = &earlier
+	expired.Grants[0].ExpiresAt = earlier.Add(time.Second)
+	assertRefusal(expired, ErrBrokerGrant, BrokerGrantNoDiagnostic)
+	multiple := batch("e")
+	multiple.Grants = append(multiple.Grants, spec)
+	assertRefusal(multiple, ErrBrokerGrant, BrokerGrantNoDiagnostic)
+
+	// These observations are valid at the transaction's opening read. If the
+	// final diagnostic clock sees expiry, rollback or stale inventory, keep
+	// the old ErrBrokerGrant but withhold positive capacity attribution.
+	clock := s.now
+	reference := clock()
+	for _, tc := range []struct {
+		name    string
+		end     time.Time
+		expires time.Time
+	}{
+		{"exact grant expiry", reference.Add(time.Second), reference.Add(time.Second)},
+		{"clock rollback", reference.Add(-time.Nanosecond), spec.ExpiresAt},
+		{"inventory expired", reference.Add(before.Config.MaxObservationAge + time.Nanosecond), spec.ExpiresAt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := b
+			candidate.Grants = []BrokerGrantSpec{spec}
+			candidate.Grants[0].ExpiresAt = tc.expires
+			ticks := 0
+			s.now = func() time.Time {
+				ticks++
+				if ticks == 1 {
+					return reference
+				}
+				return tc.end
+			}
+			defer func() { s.now = clock }()
+			grants, reason, err := s.IssueBrokerGrantsWithDiagnostic(ctx, candidate)
+			if ticks != 2 || reason != BrokerGrantNoDiagnostic || err != ErrBrokerGrant || len(grants) != 0 {
+				t.Fatalf("late clock failure got positive attribution or changed the old result: %v %v (%d reads)", err, reason, ticks)
+			}
+		})
+	}
+
+	var refusedBatches int
+	err = s.db.QueryRowContext(ctx, "SELECT count(*) FROM broker_grant_batches WHERE batch_id<>?", a.ID).Scan(&refusedBatches)
+	after := get()
+	if err != nil || refusedBatches != 0 || after.Sequence != before.Sequence || len(after.Grants) != 1 ||
+		after.Grants[0].ID != issued[0].ID || after.Allocated.Global != profile.Resources {
+		t.Fatalf("refusal changed durable accounting, audit or manifest: %v", err)
+	}
+
+	changeLimits := func(cpu, runners int64) {
+		t.Helper()
+		policy, err := s.BrokerPolicy(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy.Groups[0].Limit.CPU = cpu
+		policy.Groups[0].Limit.Runners = runners
+		if err := s.ReplaceBrokerPolicy(ctx, policy); err != nil {
+			t.Fatal(err)
+		}
+		reconcileSQLite(t, s, nil)
+	}
+	// Both CPU and runner count fail: the runner limit is not the sole cause.
+	changeLimits(profile.Resources.CPU, 1)
+	assertRefusal(batch("b"), ErrBrokerGrant, BrokerGrantNoDiagnostic)
+	changeLimits(budget.CPU, 1)
+	assertRefusal(batch("b"), ErrBrokerGrant, BrokerGrantNamedGroupRunnerLimit)
+	// Changing only that last predicate admits the same grant with A still charged.
+	changeLimits(budget.CPU, 2)
+	more, reason, err := s.IssueBrokerGrantsWithDiagnostic(ctx, batch("b"))
+	if err != nil || reason != BrokerGrantNoDiagnostic || len(more) != 1 || get().Allocated.Global.Runners != 2 {
+		t.Fatalf("only the named count limit should have blocked B: %v %v (%d grants)", err, reason, len(more))
+	}
+}

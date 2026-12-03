@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -150,7 +151,9 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 					t.Fatal(err)
 				}
 				brokerPolicy.Repositories = append(brokerPolicy.Repositories, admission.BrokerRepositoryPolicy{ID: sharedRepoB, Weight: 1, MaxRunners: 1, Pools: []admission.BrokerPoolPolicy{{ID: sharedPoolB, MaxRunners: 1}}})
-				brokerPolicy.Groups = []admission.ServerGroup{{ID: sharedGroup, Name: "shared cap", Hosts: []string{"a"}, Repositories: []string{repository, sharedRepoB}, Pools: []string{}, Limit: admission.Resources{CPU: 1000, RAM: 1024, Runners: 1}}}
+				// CPU and RAM can fit both fixtures; only the shared runner count
+				// is meant to refuse B while A's grant or reservation is charged.
+				brokerPolicy.Groups = []admission.ServerGroup{{ID: sharedGroup, Name: "shared cap", Hosts: []string{"a"}, Repositories: []string{repository, sharedRepoB}, Pools: []string{}, Limit: admission.Resources{CPU: 2000, RAM: 2048, Runners: 1}}}
 			}
 			if e = f.s.ReplaceBrokerPolicy(ctx, brokerPolicy); e != nil {
 				t.Fatal(e)
@@ -196,26 +199,39 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 			authorityB := admission.StockProviderAuthority{Controller: controller, PoolID: sharedPoolB, ProviderName: "stock", ClientFingerprint: f.auth.ClientFingerprint}
 			executionB := execution
 			executionB.Name = "runner-b"
-			issueB := func() error {
+			readSharedState := func() admission.BrokerGrantState {
+				t.Helper()
 				state, err := f.s.ReadBrokerGrantState(ctx)
 				if err != nil {
-					return err
+					t.Fatal(err)
 				}
-				host, err := f.s.LookupHostBinding(ctx, "a")
-				if err != nil {
-					return err
+				return state
+			}
+			issueB := func(state admission.BrokerGrantState, digit string) ([]admission.BrokerGrant, admission.BrokerGrantIssuanceDiagnostic, error) {
+				t.Helper()
+				host, ok := state.HostBindings["a"]
+				if !ok {
+					t.Fatal("shared fixture has no enrolled host binding")
 				}
-				spec := admission.BrokerGrantSpec{Authority: authorityB, Host: "a", HostBindingSequence: host.Sequence, Resources: admission.Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}, Execution: execution, ExpiresAt: time.Now().Add(time.Hour)}
 				evidenceAt := time.Now().UTC()
-				_, err = f.s.IssueBrokerGrants(ctx, admission.BrokerGrantBatch{ID: strings.Repeat("9", 64), ExpectedSequence: state.Sequence, PolicyRevision: state.Policy.Revision, EvidenceNotBefore: &evidenceAt, Grants: []admission.BrokerGrantSpec{spec}})
-				return err
+				spec := admission.BrokerGrantSpec{Authority: authorityB, Host: "a", HostBindingSequence: host.Sequence, Resources: admission.Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}, Execution: execution, ExpiresAt: evidenceAt.Add(time.Hour)}
+				return f.s.IssueBrokerGrantsWithDiagnostic(ctx, admission.BrokerGrantBatch{ID: strings.Repeat(digit, 64), ExpectedSequence: state.Sequence, PolicyRevision: state.Policy.Revision, EvidenceNotBefore: &evidenceAt, Grants: []admission.BrokerGrantSpec{spec}})
+			}
+			assertRefusedB := func(digit string, want admission.BrokerGrantIssuanceDiagnostic) {
+				t.Helper()
+				before := readSharedState()
+				grants, why, err := issueB(before, digit)
+				if err != admission.ErrBrokerGrant || why != want || len(grants) != 0 {
+					t.Fatalf("wrong shared-fixture grant refusal: cause=%v want=%v grants=%d err=%v", why, want, len(grants), err)
+				}
+				if after := readSharedState(); !reflect.DeepEqual(before, after) {
+					t.Fatal("refused issuance changed the coherent ledger snapshot")
+				}
 			}
 			if mode == "shared-cap" {
-				// Repo B is denied by our durable shared cap while repo A's grant
-				// holds the only slot - before any GitHub or GARM scheduling.
-				if err := issueB(); err == nil {
-					t.Fatal("shared cap admitted repo B while repo A held the slot")
-				}
+				// The named count boundary refuses B while A's pregrant is paid;
+				// this does not involve any real GitHub or GARM scheduler.
+				assertRefusedB("9", admission.BrokerGrantNamedGroupRunnerLimit)
 			}
 			pending.Store(true)
 			policy := stockjit.Policy{MetadataURL: "https://stock.invalid/api/v1/metadata", ControllerID: controller, PoolID: bridgePool, GitHubURL: "https://github.com/example/disposable"}
@@ -274,9 +290,7 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 			if mode == "shared-cap" {
 				// A's CREATE redeemed the grant into a reservation; repo B is
 				// still denied by the same durable shared cap.
-				if err := issueB(); err == nil {
-					t.Fatal("shared cap admitted repo B while repo A's runner held the slot")
-				}
+				assertRefusedB("9", admission.BrokerGrantNamedGroupRunnerLimit)
 			}
 			reopen()
 			// A lost acknowledgment or restart never re-runs CREATE and never
@@ -357,7 +371,12 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 						// The released slot is reusable exactly once: repo B's
 						// grant now succeeds and its placement takes the slot on
 						// a distinct runner, never a second credit.
-						if err := issueB(); err != nil {
+						free := readSharedState()
+						if free.Allocated.Global.Runners != 0 || !free.Released[release.Request.Key] {
+							t.Fatal("original release did not reopen exactly the fixture slot")
+						}
+						grants, why, err := issueB(free, "9")
+						if err != nil || why != admission.BrokerGrantNoDiagnostic || len(grants) != 1 || grants[0].Spec.Authority != authorityB {
 							t.Fatal("released slot was not reusable by repo B", err)
 						}
 						keySum := sha256.Sum256([]byte(controller + "\x00" + sharedPoolB + "\x00" + executionB.Name))
@@ -365,9 +384,10 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 						if err != nil || planB.Replay || planB.Request.Pool != sharedPoolB || planB.Execution.Name != "runner-b" {
 							t.Fatal("repo B did not take the released slot on a distinct runner", planB, err)
 						}
-						if err := issueB(); err == nil {
-							t.Fatal("released slot credited twice")
-						}
+						// A fresh batch tests actual cap enforcement, not a reused-batch
+						// hash conflict. B's repo/pool cap now binds too, so this is
+						// intentionally not attributed to the shared count alone.
+						assertRefusedB("8", admission.BrokerGrantNoDiagnostic)
 					}
 				}
 			}

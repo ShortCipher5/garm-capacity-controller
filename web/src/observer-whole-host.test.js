@@ -12,8 +12,8 @@ test("actual observer dashboard distinguishes OS, unavailable pool, stale data a
   ids.token.value=token;
   ids.auto.checked=true;
   const at=new Date().toISOString(), expires=new Date(Date.now()+90000).toISOString();let tick,requests=0;
-  const doc={hidden:false,createElement:item,getElementById:id=>ids[id]};
-  vm.runInNewContext(js,{document:doc,setTimeout:()=>1,clearTimeout:()=>{},setInterval:(fn,ms)=>{assert.equal(ms,30000);tick=fn},fetch:async(path,opts)=>{
+  const doc={addEventListener(){},hidden:false,createElement:item,getElementById:id=>ids[id]};
+  vm.runInNewContext(js,{performance,document:doc,setTimeout:()=>1,clearTimeout:()=>{},setInterval:(fn,ms)=>{assert.equal(ms,30000);tick=fn},fetch:async(path,opts)=>{
     requests++;assert.equal(path,"/admin/api/v1/observer");assert.equal(opts.headers.Authorization,"Bearer "+token);
     return {status:200,json:async()=>({mode:"observation_only",observed_at:at,hosts:[],whole_hosts:[
       {host:"host-a",status:"partial",last_observed_at:at,sample_expires_at:expires,sample:{cpu_idle_basis_points:0,available_ram_mib:40,ram_mib:80}},
@@ -40,7 +40,8 @@ test("raw Incus counters survive missing stock data, stay decimal and expire ind
   let requests = 0;
   const timers = [];
   vm.runInNewContext(js, {
-    document:{hidden:false,getElementById:id=>ids[id],createElement:item},
+    performance,
+    document:{addEventListener(){},hidden:false,getElementById:id=>ids[id],createElement:item},
     setInterval:()=>{},clearTimeout:()=>{},setTimeout:(f,ms)=>{timers.push({f,ms});return 1},
     fetch:async()=> { requests++; return {status:503,json:async()=>({
       mode:"observation_only", observed_at:stamp(now), whole_hosts:[
@@ -84,7 +85,8 @@ test("stock-only dashboard stays manual until the viewer opts into polling", asy
   let requests = 0;
   let tick;
   vm.runInNewContext(js, {
-    document: {hidden: false, getElementById: id => ids[id], createElement: item},
+    performance,
+    document: {addEventListener() {}, hidden: false, getElementById: id => ids[id], createElement: item},
     setInterval: (fn, ms) => { assert.equal(ms, 30000); tick = fn; },
     setTimeout: () => 1,
     clearTimeout: () => {},
@@ -118,12 +120,15 @@ test("actual dashboard clears a held whole-host sample at the earlier lease dead
   const ids = Object.fromEntries([...html.matchAll(/ id="([^"]+)"/g)].map(m => [m[1], item()]));
   ids.token.value = "ab".repeat(32);
   ids.auto.checked = false;
-  const at = new Date().toISOString();
-  const lease = new Date(Date.now() + 12000).toISOString();
-  let withdrawn = false, requests = 0;
+  const serverAt = Date.UTC(2026, 0, 1);
+  const at = new Date(serverAt).toISOString();
+  const lease = new Date(serverAt + 12000).toISOString();
+  let withdrawn = false, requests = 0, elapsed = 0, wallElapsed = 0, onVisible;
   const timers = [];
   vm.runInNewContext(js, {
-    document: {hidden: false, getElementById: id => ids[id], createElement: item},
+    Date: class extends Date { static now() { return Date.parse(at) - 600000 + wallElapsed; } },
+    performance: { now: () => elapsed },
+    document: {addEventListener(type, callback) { assert.equal(type, "visibilitychange"); onVisible = callback; }, hidden: false, getElementById: id => ids[id], createElement: item},
     setInterval: () => {}, clearTimeout: () => {},
     setTimeout: (f, ms) => { timers.push({f, ms}); return timers.length; },
     fetch: async () => {
@@ -140,8 +145,9 @@ test("actual dashboard clears a held whole-host sample at the earlier lease dead
   await ids.refresh.click();
   assert.match(ids.headroom.children[0].textContent, /RAM available 40 MiB/);
   assert.equal(timers.length, 1);
-  assert.ok(timers[0].ms > 0 && timers[0].ms <= 12000);
-  timers[0].f();
+  assert.equal(timers[0].ms, 12000);
+  wallElapsed = 12000;
+  onVisible(); // Simulate suspend: monotonic time and timers did not advance.
   assert.match(ids.headroom.children[0].textContent, /No current measurement/);
   assert.doesNotMatch(ids.headroom.children[0].textContent, /40 MiB/);
   assert.equal(requests, 1);
@@ -151,4 +157,69 @@ test("actual dashboard clears a held whole-host sample at the earlier lease dead
   assert.doesNotMatch(ids.headroom.children[0].textContent, /40 MiB/);
   assert.equal(timers.length, 1);
   assert.equal(requests, 2);
+
+  withdrawn = false;
+  await ids.refresh.click();
+  assert.match(ids.headroom.children[0].textContent, /40 MiB/);
+  wallElapsed -= 1;
+  onVisible();
+  assert.match(ids.headroom.children[0].textContent, /No current measurement/);
+});
+
+test("observation queue distinguishes no enabled label match from unavailable match data", async () => {
+  const html = readFileSync(new URL("../../internal/observerview/dashboard.html", import.meta.url), "utf8");
+  const js = readFileSync(new URL("../../internal/observerview/dashboard.js", import.meta.url), "utf8");
+  const item = () => ({
+    children: [], handlers: {},
+    append(...v) { this.children.push(...v); },
+    replaceChildren() { this.children = []; },
+    addEventListener(k, f) { this.handlers[k] = f; },
+    click() { return this.handlers.click(); },
+  });
+  const ids = Object.fromEntries([...html.matchAll(/ id="([^"]+)"/g)].map(m => [m[1], item()]));
+  const token = "ab".repeat(32);
+  const matched = {candidate_pool_ids: ["9f0baa46-e916-4126-a87f-6aba636d5c4b"]};
+  const disabledIdleOnly = {candidate_pool_ids: [], idle_only_pool_ids: matched.candidate_pool_ids};
+  ids.token.value = token;
+  let stock = {jobs: [matched, disabledIdleOnly, {}, {candidate_pool_ids: null}, {candidate_pool_ids: [42]}, null]};
+  let requests = 0;
+  vm.runInNewContext(js, {
+    performance, setInterval() {}, clearTimeout() {}, setTimeout: () => 1,
+    document: {addEventListener() {}, hidden: false, getElementById: id => ids[id], createElement: item},
+    fetch: async (path, opts) => {
+      assert.equal(path, "/admin/api/v1/observer");
+      assert.equal(opts.headers.Authorization, "Bearer " + token);
+      requests++;
+      return {status: stock === undefined ? 503 : 200, json: async () => ({
+        mode: "observation_only", observed_at: "2026-01-01T00:00:00.000Z", stock, hosts: [],
+      })};
+    },
+  });
+
+  await ids.refresh.click();
+  assert.match(ids.queue.textContent, /^6 queued jobs reported by GARM\./);
+  assert.match(ids.queue.textContent, /No enabled repository pool in this observation scope matched all reported labels for 1 of these jobs\./);
+  assert.match(ids.queue.textContent, /This does not check other routes or runner availability\./);
+  assert.match(ids.queue.textContent, /Pool match data was unavailable for 4 of these jobs\./);
+  assert.equal(requests, 1);
+
+  stock = {jobs: [matched]};
+  await ids.refresh.click();
+  assert.doesNotMatch(ids.queue.textContent, /No enabled repository pool|Pool match data/);
+
+  stock = {jobs: []};
+  await ids.refresh.click();
+  assert.match(ids.queue.textContent, /^0 queued jobs reported by GARM\./);
+  assert.doesNotMatch(ids.queue.textContent, /No enabled repository pool|Pool match data/);
+
+  for (const oldStock of [{}, {jobs: null}, {jobs: {}}]) {
+    stock = oldStock;
+    await ids.refresh.click();
+    assert.equal(ids.queue.textContent, "GARM queue data is unavailable in this snapshot.");
+  }
+
+  stock = undefined;
+  await ids.refresh.click();
+  assert.equal(ids.queue.textContent, "GARM data is unavailable.");
+  assert.equal(requests, 7);
 });

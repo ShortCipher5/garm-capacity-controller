@@ -107,11 +107,7 @@ func (j *journalledGarm) reviewDisabledPoolStage(ctx context.Context) (garmmanag
 func (j *journalledGarm) Snapshot(ctx context.Context) (GarmOverview, error) {
 	// Durable status remains visible when remote discovery is unavailable. A read
 	// does not reconcile, clear, replay or otherwise change an unresolved intent.
-	status, err := j.manager.Status(ctx)
-	if err != nil {
-		return GarmOverview{}, err
-	}
-	view := GarmOverview{Settings: garmapi.ManagementSnapshot{Pools: []garmapi.ManagedPool{}, Repositories: []garmapi.ManagedRepository{}}, WriteBlocked: status.WriteBlocked, RepositoryPreactivationReviewAvailable: j.repositoryPreactivationEnabled()}
+	view := GarmOverview{Settings: garmapi.ManagementSnapshot{Pools: []garmapi.ManagedPool{}, Repositories: []garmapi.ManagedRepository{}}, RepositoryPreactivationReviewAvailable: j.repositoryPreactivationEnabled()}
 	setPending := func(status garmmanagement.Status) error {
 		view.Pending = nil
 		view.WriteBlocked = status.WriteBlocked
@@ -173,6 +169,12 @@ func (j *journalledGarm) Snapshot(ctx context.Context) (GarmOverview, error) {
 	view.ScaleSetInventory = observeScaleSets(ctx, j.manager)
 	snapshot, err := j.manager.Snapshot(ctx)
 	if err != nil {
+		// Another request may have recorded a hold while remote discovery
+		// or settings failed. A current journal read is still required.
+		status, statusErr := j.manager.Status(ctx)
+		if statusErr != nil {
+			return GarmOverview{}, statusErr
+		}
 		if err := setPending(status); err != nil {
 			return GarmOverview{}, err
 		}
