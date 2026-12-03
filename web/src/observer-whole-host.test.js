@@ -165,3 +165,61 @@ test("actual dashboard clears a held whole-host sample at the earlier lease dead
   onVisible();
   assert.match(ids.headroom.children[0].textContent, /No current measurement/);
 });
+
+test("observation queue distinguishes no enabled label match from unavailable match data", async () => {
+  const html = readFileSync(new URL("../../internal/observerview/dashboard.html", import.meta.url), "utf8");
+  const js = readFileSync(new URL("../../internal/observerview/dashboard.js", import.meta.url), "utf8");
+  const item = () => ({
+    children: [], handlers: {},
+    append(...v) { this.children.push(...v); },
+    replaceChildren() { this.children = []; },
+    addEventListener(k, f) { this.handlers[k] = f; },
+    click() { return this.handlers.click(); },
+  });
+  const ids = Object.fromEntries([...html.matchAll(/ id="([^"]+)"/g)].map(m => [m[1], item()]));
+  const token = "ab".repeat(32);
+  const matched = {candidate_pool_ids: ["9f0baa46-e916-4126-a87f-6aba636d5c4b"]};
+  const disabledIdleOnly = {candidate_pool_ids: [], idle_only_pool_ids: matched.candidate_pool_ids};
+  ids.token.value = token;
+  let stock = {jobs: [matched, disabledIdleOnly, {}, {candidate_pool_ids: null}, {candidate_pool_ids: [42]}, null]};
+  let requests = 0;
+  vm.runInNewContext(js, {
+    performance, setInterval() {}, clearTimeout() {}, setTimeout: () => 1,
+    document: {addEventListener() {}, hidden: false, getElementById: id => ids[id], createElement: item},
+    fetch: async (path, opts) => {
+      assert.equal(path, "/admin/api/v1/observer");
+      assert.equal(opts.headers.Authorization, "Bearer " + token);
+      requests++;
+      return {status: stock === undefined ? 503 : 200, json: async () => ({
+        mode: "observation_only", observed_at: "2026-01-01T00:00:00.000Z", stock, hosts: [],
+      })};
+    },
+  });
+
+  await ids.refresh.click();
+  assert.match(ids.queue.textContent, /^6 queued jobs reported by GARM\./);
+  assert.match(ids.queue.textContent, /No enabled repository pool in this observation scope matched all reported labels for 1 of these jobs\./);
+  assert.match(ids.queue.textContent, /This does not check other routes or runner availability\./);
+  assert.match(ids.queue.textContent, /Pool match data was unavailable for 4 of these jobs\./);
+  assert.equal(requests, 1);
+
+  stock = {jobs: [matched]};
+  await ids.refresh.click();
+  assert.doesNotMatch(ids.queue.textContent, /No enabled repository pool|Pool match data/);
+
+  stock = {jobs: []};
+  await ids.refresh.click();
+  assert.match(ids.queue.textContent, /^0 queued jobs reported by GARM\./);
+  assert.doesNotMatch(ids.queue.textContent, /No enabled repository pool|Pool match data/);
+
+  for (const oldStock of [{}, {jobs: null}, {jobs: {}}]) {
+    stock = oldStock;
+    await ids.refresh.click();
+    assert.equal(ids.queue.textContent, "GARM queue data is unavailable in this snapshot.");
+  }
+
+  stock = undefined;
+  await ids.refresh.click();
+  assert.equal(ids.queue.textContent, "GARM data is unavailable.");
+  assert.equal(requests, 7);
+});
