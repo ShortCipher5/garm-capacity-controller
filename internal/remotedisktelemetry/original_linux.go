@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -116,27 +117,53 @@ func (r *originalReader) singleTransport(readCtx context.Context, absolute time.
 	}
 }
 
+// originalLeaseCurrent reports whether the caller's lease deadline is
+// still ahead, comparing the monotonic readings the deadline and
+// time.Now carry where the clock supports it. It never relies on
+// cancellation having arrived.
+func originalLeaseCurrent(ctx context.Context) bool {
+	end, ok := ctx.Deadline()
+	return ok && ctx.Err() == nil && time.Now().Before(end)
+}
+
+// originalResultCurrent re-validates a fully read receipt against every
+// limit: the caller lease and the elapsed attempt cutoff on the
+// monotonic clock, then certificate validity on wall time against the
+// same verified connection. Cancellation alone is never the proof.
+func originalResultCurrent(ctx context.Context, elapsed time.Time, leaf *x509.Certificate, peer *tls.ConnectionState, finished time.Time) bool {
+	if ctx == nil || !originalLeaseCurrent(ctx) || !finished.Before(elapsed) ||
+		!httpRoleTime(leaf, finished.UTC()) {
+		return false
+	}
+	_, verified := httpVerifiedPeerUntil(peer, finished.UTC())
+	return verified
+}
+
 // read makes at most one receipt request. The caller's context must carry
 // the lease as a deadline; the attempt cutoff is the earliest of that
-// lease, the elapsed attempt limit and the client leaf expiry (monotonic
-// limits on elapsed time, wall time for certificate validity), and the
-// result is re-validated against all of them after the body is read.
+// lease, the elapsed attempt limit and the client leaf expiry. Elapsed
+// limits stay on the monotonic clock the deadlines carry, certificate
+// validity stays on wall time, every limit is checked explicitly before
+// dispatch and again before returning, and a late or expired result is
+// rejected without relying on cancellation having arrived.
 func (r *originalReader) read(ctx context.Context) (diskallocation.Receipt, error) {
 	var none diskallocation.Receipt
 	if r == nil || r.inFlight == nil || r.trust == nil || ctx == nil || ctx.Err() != nil ||
-		!localLeaseCurrent(ctx) || !r.inFlight.CompareAndSwap(false, true) {
+		!localLeaseCurrent(ctx) || !originalLeaseCurrent(ctx) || !r.inFlight.CompareAndSwap(false, true) {
 		return none, errOriginalReader
 	}
 	defer r.inFlight.Store(false)
 	lease, _ := ctx.Deadline()
-	ctx, cancel := context.WithTimeout(ctx, maxAttempt)
-	defer cancel()
 	started := time.Now()
-	deadline, _ := ctx.Deadline()
-	absolute, valid := httpReaderClientDeadline(r.client.Leaf, started.UTC(), deadline, lease)
-	if !valid {
+	// The per-attempt cutoff keeps the monotonic reading the caller's
+	// deadline carries, so a wall-clock step cannot stretch it.
+	elapsed := earlier(lease, started.Add(maxAttempt))
+	if !started.Before(elapsed) || !httpRoleTime(r.client.Leaf, started.UTC()) {
 		return none, errOriginalReader
 	}
+	// Arming timers and sockets may mix in the wall-only certificate
+	// expiry; the explicit checks below never depend on it.
+	absolute := earlier(elapsed, r.client.Leaf.NotAfter)
 	ctx, stop := context.WithDeadline(ctx, absolute)
 	defer stop()
 	var nonce [32]byte
@@ -150,6 +177,11 @@ func (r *originalReader) read(ctx context.Context) (diskallocation.Receipt, erro
 	}
 	req.Header.Set("X-Disk-Proof-Nonce", n)
 	req.Header.Set("Cache-Control", "no-store")
+	// Check every limit explicitly before dispatch; an armed timer is a
+	// backstop, never the proof that the attempt is still current.
+	if !originalLeaseCurrent(ctx) || !time.Now().Before(elapsed) || !httpRoleTime(r.client.Leaf, time.Now().UTC()) {
+		return none, errOriginalReader
+	}
 	transport := r.singleTransport(ctx, absolute)
 	defer transport.CloseIdleConnections()
 	res, err := transport.RoundTrip(req)
@@ -173,12 +205,10 @@ func (r *originalReader) read(ctx context.Context) (diskallocation.Receipt, erro
 	}
 	out, ok := diskallocation.Parse(raw, r.host, r.key)
 	// A buffered response can finish at or after the socket deadline:
-	// reject an expired result again after the body is read.
-	finished := time.Now().UTC()
-	if !ok || ctx.Err() != nil || !finished.Before(absolute) || !localLeaseCurrent(ctx) {
-		return none, errOriginalReader
-	}
-	if _, verified := httpVerifiedPeerUntil(res.TLS, finished); !verified || !httpRoleTime(r.client.Leaf, finished) {
+	// re-check every limit after the body is read, on the monotonic
+	// clock for lease and elapsed cutoff and on wall time for the
+	// certificates, without relying on cancellation having arrived.
+	if !ok || !originalResultCurrent(ctx, elapsed, r.client.Leaf, res.TLS, time.Now()) {
 		return none, errOriginalReader
 	}
 	return out, nil
