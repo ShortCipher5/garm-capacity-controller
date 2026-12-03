@@ -31,6 +31,7 @@ type Running struct {
 	transport     *http.Transport
 	clientClaimed *atomic.Bool
 	budgets       *storageBudgetState
+	adminSocket   adminSocketContinuity
 }
 
 // Finish consumes the birth before writing to its bootstrap connection. No ACK,
@@ -177,6 +178,10 @@ func (r *Running) dial(ctx context.Context, _, _ string) (net.Conn, error) {
 	}
 	p := r.staged.peer
 	path := fmt.Sprintf("/proc/%d/root%s/incus/unix.socket", p.PID(), RuntimeRoot)
+	before := sampleAdminSocket(path)
+	if !r.adminSocket.permits(before) {
+		return nil, ErrCapsule
+	}
 	c, e := (&net.Dialer{}).DialContext(ctx, "unix", path)
 	if e != nil {
 		return nil, ErrCapsule
@@ -199,6 +204,9 @@ func (r *Running) dial(ctx context.Context, _, _ string) (net.Conn, error) {
 	var ce error
 	e = rc.Control(func(fd uintptr) { cred, ce = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) })
 	if e != nil || ce != nil || cred == nil || int(cred.Pid) != p.PID() || cred.Uid != p.UID() || cred.Gid != p.GID() || !p.Executable(r.nativeSHA) {
+		return nil, ErrCapsule
+	}
+	if !r.adminSocket.bindAuthenticated(before, sampleAdminSocket(path)) || !p.Executable(r.nativeSHA) {
 		return nil, ErrCapsule
 	}
 	good = true
