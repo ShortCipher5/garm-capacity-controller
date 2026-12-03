@@ -26,12 +26,64 @@ type OfflineStockV2CheckpointScope struct {
 	Handle               stockhandle.Handle
 }
 
+// OfflineStockV2CheckpointObservation retains only a charge digest and the
+// local freshness bounds of the exact snapshot that produced it. It is not a
+// lease, current-state guarantee, persistence format or permission.
+type OfflineStockV2CheckpointObservation struct {
+	store                                *SQLiteStore
+	digest                               [32]byte
+	sampledWall, wallCutoff, localCutoff time.Time
+}
+
+// Digest returns zero once the snapshot's observations expire on either
+// clock, or if the ledger is no longer readable. It performs no new query.
+func (o OfflineStockV2CheckpointObservation) Digest() [32]byte {
+	if o.store == nil || o.store.closed.Load() || o.store.poisoned.Load() {
+		return [32]byte{}
+	}
+	wall := o.store.now().UTC()
+	if wall.Before(o.sampledWall) || !wall.Before(o.wallCutoff) || !time.Now().Before(o.localCutoff) {
+		return [32]byte{}
+	}
+	return o.digest
+}
+
+func sealOfflineStockV2Checkpoint(s *SQLiteStore, config Config, digest [32]byte, localNow, wallNow time.Time) OfflineStockV2CheckpointObservation {
+	var cutoff time.Time
+	for _, host := range config.Hosts {
+		end := host.ObservedAt.UTC().Add(config.MaxObservationAge)
+		if host.ObservedAt.After(wallNow) || !wallNow.Before(end) {
+			return OfflineStockV2CheckpointObservation{}
+		}
+		if cutoff.IsZero() || end.Before(cutoff) {
+			cutoff = end
+		}
+	}
+	if cutoff.IsZero() {
+		return OfflineStockV2CheckpointObservation{}
+	}
+	return OfflineStockV2CheckpointObservation{s, digest, wallNow, cutoff, localNow.Add(cutoff.Sub(wallNow))}
+}
+
 // ReadOfflineStockV2Checkpoint returns only the digest of current, bounded
 // offline ledger evidence for the independently selected original. The
 // complete scope is checked inside the same read as its receipt and charge.
 // This is not a lease, rollback fence, owner proof or permission to mutate;
 // independent callers must read again for each fresh comparison.
 func (s *SQLiteStore) ReadOfflineStockV2Checkpoint(ctx context.Context, scope OfflineStockV2CheckpointScope) ([32]byte, error) {
+	observation, err := s.ObserveOfflineStockV2Checkpoint(ctx, scope)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	if digest := observation.Digest(); digest != ([32]byte{}) {
+		return digest, nil
+	}
+	return [32]byte{}, errStockAdmissionCheckpoint
+}
+
+// ObserveOfflineStockV2Checkpoint returns a read-only snapshot commitment
+// with an enforceable local freshness cutoff for a bounded composition.
+func (s *SQLiteStore) ObserveOfflineStockV2Checkpoint(ctx context.Context, scope OfflineStockV2CheckpointScope) (OfflineStockV2CheckpointObservation, error) {
 	return readOfflineStockV2Checkpoint(ctx, s, offlineStockV2CheckpointScope{
 		Create: stockAdmissionCheckpointScope{
 			LineageFingerprint: scope.LineageFingerprint,
@@ -67,8 +119,10 @@ type offlineStockV2CheckpointProjection struct {
 // a coherent, physically read-only v32 transaction. It deliberately refuses
 // all retirement or deletion states; it does not reconstruct an owner, grant
 // a reconnect, authorize an operation, or attest against filesystem rollback.
-func readOfflineStockV2Checkpoint(parent context.Context, s *SQLiteStore, scope offlineStockV2CheckpointScope) ([32]byte, error) {
-	refuse := func() ([32]byte, error) { return [32]byte{}, errStockAdmissionCheckpoint }
+func readOfflineStockV2Checkpoint(parent context.Context, s *SQLiteStore, scope offlineStockV2CheckpointScope) (OfflineStockV2CheckpointObservation, error) {
+	refuse := func() (OfflineStockV2CheckpointObservation, error) {
+		return OfflineStockV2CheckpointObservation{}, errStockAdmissionCheckpoint
+	}
 	if parent == nil || parent.Err() != nil || s == nil || s.runtimeFile == nil || s.RuntimeLineageBound() ||
 		scope.Create.Role != "offline" || !bindingFingerprint(scope.Create.LineageFingerprint) ||
 		scope.Handle.String() == "" || !validHostBinding(scope.Host) ||
@@ -86,7 +140,7 @@ func readOfflineStockV2Checkpoint(parent context.Context, s *SQLiteStore, scope 
 	if !sameFile() || !active() {
 		return refuse()
 	}
-	var out [32]byte
+	var out OfflineStockV2CheckpointObservation
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		if !active() {
 			return errStockAdmissionCheckpoint
@@ -114,13 +168,20 @@ FROM host_bindings WHERE host=?`, scope.Host.Host).Scan)
 		p := offlineStockV2CheckpointProjection{Format: offlineStockV2CheckpointFormat, Admission: base,
 			Host: host, Handle: scope.Handle.String(), Create: record, Identity: identity}
 		raw, err := json.Marshal(p)
-		if err != nil || len(raw) > 16384 || !active() || !sqliteObservationsFresh(config, s.now()) {
+		if err != nil || len(raw) > 16384 || !active() {
 			return errStockAdmissionCheckpoint
 		}
-		out = sha256.Sum256(append([]byte(offlineStockV2CheckpointFormat+"\x00"), raw...))
+		// Take the monotonic sample first so measuring the wall clock cannot
+		// extend the expiry. Metadata stays from this very read snapshot.
+		localNow := time.Now()
+		digest := sha256.Sum256(append([]byte(offlineStockV2CheckpointFormat+"\x00"), raw...))
+		out = sealOfflineStockV2Checkpoint(s, config, digest, localNow, s.now().UTC())
+		if out.store == nil {
+			return errStockAdmissionCheckpoint
+		}
 		return nil
 	})
-	if err != nil || !sameFile() || !active() || s.closed.Load() || s.poisoned.Load() {
+	if err != nil || !sameFile() || out.Digest() == ([32]byte{}) || !active() {
 		return refuse()
 	}
 	return out, nil

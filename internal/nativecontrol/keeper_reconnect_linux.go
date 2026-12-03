@@ -126,21 +126,21 @@ func keeperReconnectDigest(owner keeperEpochPins, binding writeranchor.Binding, 
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func (c *keeperReconnectComparison) readCharge(ctx context.Context) ([32]byte, error) {
+func (c *keeperReconnectComparison) readCharge(ctx context.Context) (admission.OfflineStockV2CheckpointObservation, error) {
 	enrollment, err := c.store.LookupNativeDomainBinding(ctx, c.domainSequence)
 	if err != nil || !keeperReconnectDomainMatches(enrollment, c.domainSequence, c.scope, c.keeper.pins.scope) {
-		return [32]byte{}, ErrControl
+		return admission.OfflineStockV2CheckpointObservation{}, ErrControl
 	}
 	// Enrollment is separately read, so bracket the actual coherent charge
 	// snapshot. Neither read is a lock or a restore fence.
-	charge, err := c.store.ReadOfflineStockV2Checkpoint(ctx, c.scope)
+	charge, err := c.store.ObserveOfflineStockV2Checkpoint(ctx, c.scope)
 	if err != nil {
-		return [32]byte{}, ErrControl
+		return admission.OfflineStockV2CheckpointObservation{}, ErrControl
 	}
 	again, err := c.store.LookupNativeDomainBinding(ctx, c.domainSequence)
 	if err != nil || again.Spec != enrollment.Spec || again.Sequence != enrollment.Sequence ||
 		!again.EnrolledAt.Equal(enrollment.EnrolledAt) {
-		return [32]byte{}, ErrControl
+		return admission.OfflineStockV2CheckpointObservation{}, ErrControl
 	}
 	return charge, nil
 }
@@ -164,10 +164,11 @@ func (c *keeperReconnectComparison) compare(parent context.Context) (keeperRecon
 	if !alive() {
 		return zero, ErrControl
 	}
-	charge, err := c.readCharge(ctx)
+	initial, err := c.readCharge(ctx)
 	if err != nil || !alive() {
 		return zero, ErrControl
 	}
+	charge := initial.Digest()
 	before, err := c.keeper.observe(ctx)
 	if err != nil || !alive() {
 		return zero, ErrControl
@@ -176,17 +177,20 @@ func (c *keeperReconnectComparison) compare(parent context.Context) (keeperRecon
 	if err != nil || !alive() {
 		return zero, ErrControl
 	}
+	var rechecked admission.OfflineStockV2CheckpointObservation
+	chargeFresh := func() bool {
+		// A repeated read under a stalled wall clock must not extend the
+		// first snapshot's elapsed local freshness.
+		return sameFreshKeeperReconnectCharge(charge, initial.Digest(), rechecked.Digest())
+	}
 	if err := c.verifyAnchorBracket(ctx, alive, checkpoint, func() error {
 		after, err := c.keeper.observe(ctx)
 		if err != nil || !sameKeeperReconnectOwner(c.keeper.pins, before, after) || !alive() {
 			return ErrControl
 		}
-		rechecked, err := c.readCharge(ctx)
-		if err != nil || rechecked != charge || !alive() {
-			return ErrControl
-		}
-		return nil
-	}); err != nil || !alive() {
+		rechecked, err = c.readCharge(ctx)
+		return err
+	}, chargeFresh); err != nil || !chargeFresh() || !alive() {
 		return zero, ErrControl
 	}
 	return keeperReconnectObservation{checkpoint: checkpoint}, nil
@@ -194,18 +198,23 @@ func (c *keeperReconnectComparison) compare(parent context.Context) (keeperRecon
 
 // verifyAnchorBracket does not return an observation. A new held or advanced
 // custodian head during the read of local evidence vetoes the comparison.
-// Both independent nonce exchanges share compare's monotonic cutoff.
-func (c *keeperReconnectComparison) verifyAnchorBracket(ctx context.Context, alive func() bool, checkpoint string, recheck func() error) error {
+// Both independent nonce exchanges share compare's monotonic cutoff, and
+// the final one cannot outlive the rechecked snapshot's freshness bound.
+func (c *keeperReconnectComparison) verifyAnchorBracket(ctx context.Context, alive func() bool, checkpoint string, recheck func() error, chargeFresh func() bool) error {
 	if !alive() || c.anchor.Verify(ctx, c.binding.Lineage, checkpoint) != nil || !alive() {
 		return ErrControl
 	}
-	if recheck() != nil || !alive() {
+	if recheck() != nil || !chargeFresh() || !alive() {
 		return ErrControl
 	}
-	if c.anchor.Verify(ctx, c.binding.Lineage, checkpoint) != nil || !alive() {
+	if c.anchor.Verify(ctx, c.binding.Lineage, checkpoint) != nil || !chargeFresh() || !alive() {
 		return ErrControl
 	}
 	return nil
+}
+
+func sameFreshKeeperReconnectCharge(expected, first, second [32]byte) bool {
+	return expected != ([32]byte{}) && first == expected && second == expected
 }
 
 func sameKeeperReconnectOwner(pins keeperEpochPins, before, after keeperEpochReply) bool {

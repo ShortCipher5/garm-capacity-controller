@@ -159,6 +159,18 @@ func parseLifetimeInventory(raw []byte, root FilesystemIdentity, pool string) ([
 }
 
 func (l DatasetLifetime) ObserveIdentityAbsence(ctx context.Context) (DatasetIdentityAbsence, error) {
+	return l.observeIdentityAbsence(ctx, nil)
+}
+
+func (l DatasetLifetime) assessAbsenceInventory(raw []byte, pool string, extraCheck func([]inventoryIdentity) bool) error {
+	items, err := parseLifetimeInventory(raw, l.root, pool)
+	if err != nil || !identityGone(items, l.original) || (extraCheck != nil && !extraCheck(items)) {
+		return ErrQuota
+	}
+	return nil
+}
+
+func (l DatasetLifetime) observeIdentityAbsence(ctx context.Context, extraCheck func([]inventoryIdentity) bool) (DatasetIdentityAbsence, error) {
 	if l.reader == nil || ctx == nil || !l.original.Valid() {
 		return DatasetIdentityAbsence{}, ErrQuota
 	}
@@ -171,8 +183,7 @@ func (l DatasetLifetime) ObserveIdentityAbsence(ctx context.Context) (DatasetIde
 	if e != nil {
 		return DatasetIdentityAbsence{}, ErrQuota
 	}
-	items, e := parseLifetimeInventory(raw, l.root, pool)
-	if e != nil || !identityGone(items, l.original) {
+	if e := l.assessAbsenceInventory(raw, pool, extraCheck); e != nil {
 		return DatasetIdentityAbsence{}, ErrQuota
 	}
 	after, e := l.reader.ReadFilesystem(ctx, l.root.dataset)

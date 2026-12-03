@@ -207,8 +207,21 @@ func TestKeeperReconnectBindsChargeToOriginalNativeEnrollment(t *testing.T) {
 	}
 }
 
+func TestKeeperReconnectChargeRequiresBothFreshObservations(t *testing.T) {
+	charge := [32]byte{1}
+	other := [32]byte{2}
+	zero := [32]byte{}
+	if !sameFreshKeeperReconnectCharge(charge, charge, charge) ||
+		sameFreshKeeperReconnectCharge(charge, zero, charge) ||
+		sameFreshKeeperReconnectCharge(charge, charge, zero) ||
+		sameFreshKeeperReconnectCharge(charge, charge, other) ||
+		sameFreshKeeperReconnectCharge(zero, zero, zero) {
+		t.Fatal("matching re-read extended expired or missing charge evidence")
+	}
+}
+
 func TestKeeperReconnectRechecksActualCustodianAfterRereading(t *testing.T) {
-	for _, mode := range []string{"unchanged", "held", "advanced", "cancelled"} {
+	for _, mode := range []string{"unchanged", "held", "advanced", "cancelled", "first-charge-expired-in-final-read", "second-charge-expired-in-final-read"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			if err := os.Chmod(dir, 0700); err != nil {
@@ -252,8 +265,18 @@ func TestKeeperReconnectRechecksActualCustodianAfterRereading(t *testing.T) {
 			}
 			handler := server.Handler
 			var queries atomic.Int32
+			var expiredCharge atomic.Int32
 			server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				queries.Add(1)
+				if queries.Add(1) == 2 {
+					// Change local validity only in flight. The real
+					// custodian still returns the same head.
+					switch mode {
+					case "first-charge-expired-in-final-read":
+						expiredCharge.Store(1)
+					case "second-charge-expired-in-final-read":
+						expiredCharge.Store(2)
+					}
+				}
 				handler.ServeHTTP(w, r)
 			})
 			done := make(chan struct{})
@@ -275,6 +298,7 @@ func TestKeeperReconnectRechecksActualCustodianAfterRereading(t *testing.T) {
 			ctx, cancel, alive := keeperEpochBudget(parent)
 			defer cancel()
 			comparison := &keeperReconnectComparison{anchor: client, binding: b}
+			charge := [32]byte{1}
 			err = comparison.verifyAnchorBracket(ctx, alive, head.CheckpointSHA256, func() error {
 				if got := queries.Load(); got != 1 {
 					t.Fatalf("local read not bracketed by the first actual witness check: %d", got)
@@ -297,6 +321,15 @@ func TestKeeperReconnectRechecksActualCustodianAfterRereading(t *testing.T) {
 					}
 				}
 				return nil
+			}, func() bool {
+				first, second := charge, charge
+				switch expiredCharge.Load() {
+				case 1:
+					first = [32]byte{}
+				case 2:
+					second = [32]byte{}
+				}
+				return sameFreshKeeperReconnectCharge(charge, first, second)
 			})
 			wantQueries := int32(2)
 			if mode == "cancelled" {
