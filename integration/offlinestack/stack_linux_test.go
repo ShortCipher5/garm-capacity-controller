@@ -207,7 +207,7 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 				}
 				return state
 			}
-			issueB := func(state admission.BrokerGrantState, digit string) ([]admission.BrokerGrant, admission.BrokerGrantIssuanceDiagnostic, error) {
+			batchB := func(state admission.BrokerGrantState, digit string) admission.BrokerGrantBatch {
 				t.Helper()
 				host, ok := state.HostBindings["a"]
 				if !ok {
@@ -215,7 +215,10 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 				}
 				evidenceAt := time.Now().UTC()
 				spec := admission.BrokerGrantSpec{Authority: authorityB, Host: "a", HostBindingSequence: host.Sequence, Resources: admission.Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}, Execution: execution, ExpiresAt: evidenceAt.Add(time.Hour)}
-				return f.s.IssueBrokerGrantsWithDiagnostic(ctx, admission.BrokerGrantBatch{ID: strings.Repeat(digit, 64), ExpectedSequence: state.Sequence, PolicyRevision: state.Policy.Revision, EvidenceNotBefore: &evidenceAt, Grants: []admission.BrokerGrantSpec{spec}})
+				return admission.BrokerGrantBatch{ID: strings.Repeat(digit, 64), ExpectedSequence: state.Sequence, PolicyRevision: state.Policy.Revision, EvidenceNotBefore: &evidenceAt, Grants: []admission.BrokerGrantSpec{spec}}
+			}
+			issueB := func(state admission.BrokerGrantState, digit string) ([]admission.BrokerGrant, admission.BrokerGrantIssuanceDiagnostic, error) {
+				return f.s.IssueBrokerGrantsWithDiagnostic(ctx, batchB(state, digit))
 			}
 			assertRefusedB := func(digit string, want admission.BrokerGrantIssuanceDiagnostic) {
 				t.Helper()
@@ -228,10 +231,44 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 					t.Fatal("refused issuance changed the coherent ledger snapshot")
 				}
 			}
+			assertBoundRefusedB := func(batch admission.BrokerGrantBatch, key string, wantBound bool) {
+				t.Helper()
+				before := readSharedState()
+				grants, observation, err := f.s.IssueBrokerGrantsWithBoundDenialObservation(ctx, batch, key)
+				if err != admission.ErrBrokerGrant || len(grants) != 0 {
+					t.Fatalf("wrong bound grant refusal: grants=%d err=%v", len(grants), err)
+				}
+				raw, err := json.Marshal(batch)
+				if err != nil {
+					t.Fatal(err)
+				}
+				digest := sha256.Sum256(raw)
+				snapshot, ok := observation.Snapshot()
+				if !ok || snapshot.CandidateBatchDigest != hex.EncodeToString(digest[:]) ||
+					snapshot.AuditSequence != batch.ExpectedSequence || snapshot.PolicyRevision != batch.PolicyRevision ||
+					snapshot.GroupID != sharedGroup || snapshot.RequestedRunners != 1 || snapshot.GroupRunnerLimit != 1 ||
+					snapshot.ChargedGroupRunners != 1 || snapshot.ChargedGlobalRunners != 1 ||
+					snapshot.ChargedHostRunners != 1 || snapshot.ChargedPoolRunners != 0 || snapshot.ObservedAt.IsZero() {
+					t.Fatalf("bound call lost the exact B refusal: %+v", snapshot)
+				}
+				charged, bound := observation.ChargedRunner()
+				if wantBound {
+					if !bound || charged.RequestKey != key || charged.GroupID != sharedGroup || charged.Host != "a" ||
+						charged.Pool != bridgePool || charged.ChargedRunners != 1 || charged.GroupRunners != 1 ||
+						!charged.ObservedAt.Equal(snapshot.ObservedAt) {
+						t.Fatalf("wrong original A charge in the refusing transaction: %+v", charged)
+					}
+				} else if bound || charged != (admission.BrokerGrantDenialChargedRunner{}) {
+					t.Fatalf("unredeemed pregrant was treated as a reservation: %+v", charged)
+				}
+				if after := readSharedState(); !reflect.DeepEqual(before, after) {
+					t.Fatal("bound refusal changed the coherent ledger snapshot")
+				}
+			}
 			if mode == "shared-cap" {
-				// The named count boundary refuses B while A's pregrant is paid;
-				// this does not involve any real GitHub or GARM scheduler.
+				// A's pregrant charges the group but has no reservation to bind.
 				assertRefusedB("9", admission.BrokerGrantNamedGroupRunnerLimit)
+				assertBoundRefusedB(batchB(readSharedState(), "9"), first.Grants[0].ID, false)
 			}
 			pending.Store(true)
 			policy := stockjit.Policy{MetadataURL: "https://stock.invalid/api/v1/metadata", ControllerID: controller, PoolID: bridgePool, GitHubURL: "https://github.com/example/disposable"}
@@ -287,12 +324,30 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 					t.Fatal("durable native runner linkage missing", e)
 				}
 			}
+			var chargedAKey string
+			var refusedB admission.BrokerGrantBatch
 			if mode == "shared-cap" {
-				// A's CREATE redeemed the grant into a reservation; repo B is
-				// still denied by the same durable shared cap.
-				assertRefusedB("9", admission.BrokerGrantNamedGroupRunnerLimit)
+				// A's actual fixture CREATE redeemed the grant into a reservation.
+				// Read its immutable request key from the authorized original
+				// handle, not from a runner name or the aggregate count.
+				original, err := stockhandle.Parse(result.ProviderID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				chargedA, err := f.s.LookupStockCreateHandle(ctx, f.auth, original)
+				if err != nil || chargedA.Handle != original || chargedA.RequestKey == "" {
+					t.Fatal("original fixture CREATE did not identify A's charged reservation", chargedA, err)
+				}
+				chargedAKey = chargedA.RequestKey
+				refusedB = batchB(readSharedState(), "9")
+				assertBoundRefusedB(refusedB, chargedAKey, true)
 			}
 			reopen()
+			if mode == "shared-cap" {
+				// Recheck the exact same B batch after reopening the ledger,
+				// before a separate historical CREATE replay probe runs.
+				assertBoundRefusedB(refusedB, chargedAKey, true)
+			}
 			// A lost acknowledgment or restart never re-runs CREATE and never
 			// presents the historical original as a live Running response.
 			if restarted, e := facade().CreateStockProvider(ctx, b, f.auth); e == nil || restarted.ProviderID != "" || restarted.Status != "" {
@@ -308,6 +363,9 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 				recovered, err := f.s.LookupStockCreateHandle(ctx, f.auth, original)
 				if err != nil || recovered.Handle != original || recovered.ResourceID != bridgeResource || recovered.NativeName != "runner-test" {
 					t.Fatal("authorized recovery lost the committed original", recovered, err)
+				}
+				if mode == "shared-cap" && recovered.RequestKey != chargedAKey {
+					t.Fatal("reopen changed the charged reservation behind the original handle")
 				}
 				receipt, err := f.s.LookupStockIdentityReceipt(ctx, f.auth, original)
 				if err != nil || receipt.Handle != original || receipt.Record.ResourceID != bridgeResource ||
@@ -371,6 +429,9 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 						t.Fatal("restart lost the release tombstone", tombstone, err)
 					}
 					if mode == "shared-cap" {
+						if release.Request.Key != chargedAKey {
+							t.Fatal("turnover released a different reservation than the one that blocked B")
+						}
 						// The released slot is reusable exactly once: repo B's
 						// grant now succeeds and its placement takes the slot on
 						// a distinct runner, never a second credit.

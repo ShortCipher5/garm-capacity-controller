@@ -735,3 +735,214 @@ func TestBrokerGrantNamedGroupRunnerDiagnosticUsesSameRefusingTransaction(t *tes
 		t.Fatalf("only the named count limit should have blocked B: %v (%d grants)", err, len(more))
 	}
 }
+
+// An offline acceptance caller names the original allocation it believes
+// occupies a shared group's runner slot. That identity has to be resolved
+// inside the very transaction that refuses the next candidate, from the same
+// reservation and inventory rows and with the same accounting rules the cap
+// decision used - never by runner name, never backwards from the aggregate
+// count, never in a second read. A wrong or released identity, or an occupancy
+// the accounting cannot attribute to that one reservation, omits the evidence
+// while leaving the refusal itself untouched. This proves ledger occupancy
+// only: no physical Incus identity, no incarnation and no retirement.
+func TestOfflineSharedCapDenialBindsExactChargedRunner(t *testing.T) {
+	ctx := t.Context()
+	f, req, observation, policies := poolProfileFixture(t)
+	s := f.store
+	state, err := s.ReadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := state.Config
+	budget := Resources{CPU: 4000, RAM: 8192, Disk: 16384, Runners: 4}
+	config.Global = budget
+	host := config.Hosts["a"]
+	host.Budget = budget
+	config.Hosts["a"] = host
+	pool := config.Pools[profilePool]
+	pool.Budget = budget
+	config.Pools[profilePool] = pool
+	raw, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, "UPDATE metadata SET config=? WHERE id=1", raw); err != nil {
+		t.Fatal(err)
+	}
+	profile, err := s.RegisterBrokerPoolProfile(ctx, req, observation, policies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconcileSQLite(t, s, nil)
+	group := ServerGroup{ID: "55555555-5555-4555-8555-555555555555", Name: "Isolated group", Hosts: []string{"a"},
+		Repositories: []string{profileRepo}, Pools: []string{}, Limit: Resources{CPU: budget.CPU, RAM: budget.RAM, Runners: 1}}
+	if err := s.ReplaceBrokerPolicy(ctx, BrokerPolicy{
+		Repositories: []BrokerRepositoryPolicy{{ID: profileRepo, Weight: 1, MaxRunners: 4,
+			Pools: []BrokerPoolPolicy{{ID: profilePool, MaxRunners: 4}}}},
+		Groups: []ServerGroup{group},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reconcileSQLite(t, s, nil)
+	binding, err := s.LookupHostBinding(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A occupies the group's single runner slot as an ordinary ledger
+	// reservation charged by the normal admission path. It is not a grant and
+	// its identity is the immutable request key the ledger already stores.
+	aKey := strings.Repeat("a", 64)
+	if _, err := s.Admit(ctx, Request{Key: aKey, Pool: profilePool, Host: "a", Resources: profile.Resources}); err != nil {
+		t.Fatalf("A did not reserve the shared slot: %v", err)
+	}
+	spec := BrokerGrantSpec{Authority: profile.Authority, Host: "a", HostBindingSequence: binding.Sequence,
+		Resources: profile.Resources, Execution: profile.Execution, ExpiresAt: s.now().Add(time.Hour)}
+	get := func() BrokerGrantState {
+		t.Helper()
+		v, err := s.ReadBrokerGrantState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	batch := func(id string) BrokerGrantBatch {
+		v := get()
+		now := s.now().UTC()
+		return BrokerGrantBatch{ID: strings.Repeat(id, 64), ExpectedSequence: v.Sequence, PolicyRevision: v.Policy.Revision,
+			EvidenceNotBefore: &now, Grants: []BrokerGrantSpec{spec}}
+	}
+	// Every candidate below is refused by exactly the group's runner limit.
+	// Only the bound evidence is allowed to differ between them.
+	refuse := func(id, expected string, wantCharged int64) (BrokerGrantDenialObservation, BrokerGrantDenialSnapshot) {
+		t.Helper()
+		grants, denial, err := s.IssueBrokerGrantsWithBoundDenialObservation(ctx, batch(id), expected)
+		snapshot, ok := denial.Snapshot()
+		if err != ErrBrokerGrant || len(grants) != 0 || !ok {
+			t.Fatalf("expected the ordinary single-candidate refusal for %q: err %v grants %d snapshot %v", expected, err, len(grants), ok)
+		}
+		if snapshot.CandidateBatchDigest == "" || snapshot.PolicyRevision != get().Policy.Revision ||
+			snapshot.GroupID != group.ID || snapshot.RequestedRunners != 1 || snapshot.GroupRunnerLimit != 1 ||
+			snapshot.ChargedGroupRunners != wantCharged || snapshot.ChargedGlobalRunners != wantCharged ||
+			snapshot.ChargedHostRunners != wantCharged || snapshot.ChargedPoolRunners != wantCharged ||
+			snapshot.ObservedAt.IsZero() {
+			t.Fatalf("refusal snapshot changed for %q: %+v", expected, snapshot)
+		}
+		return denial, snapshot
+	}
+	// The refusal decision itself: everything except the candidate's own
+	// digest and the observation clock.
+	decision := func(v BrokerGrantDenialSnapshot) BrokerGrantDenialSnapshot {
+		v.CandidateBatchDigest = ""
+		v.ObservedAt = time.Time{}
+		return v
+	}
+
+	// A well-formed key that resolves to no reservation at all. This fixture
+	// cannot express a resolvable out-of-group key: the observed profile
+	// domains cover only host "a" and indexGroups partitions hosts and pools,
+	// so any reservation Admit accepts already maps into this group. A
+	// resolvable but foreign identity is therefore rejected earlier, and an
+	// unresolvable one must simply bind nothing.
+	wrong := strings.Repeat("b", 64)
+	wrongDenial, wrongSnap := refuse("b", wrong, 1)
+	if charged, ok := wrongDenial.ChargedRunner(); ok || charged != (BrokerGrantDenialChargedRunner{}) {
+		t.Fatalf("an unresolvable key gained bound evidence: %+v", charged)
+	}
+
+	t.Run("exact expiry with an otherwise attributable charge", func(t *testing.T) {
+		candidate := batch("3")
+		clock := s.now
+		reference := clock()
+		candidate.Grants[0].ExpiresAt = reference.Add(time.Second)
+		ticks := 0
+		s.now = func() time.Time {
+			ticks++
+			if ticks == 1 {
+				return reference
+			}
+			return candidate.Grants[0].ExpiresAt
+		}
+		defer func() { s.now = clock }()
+
+		grants, denial, err := s.IssueBrokerGrantsWithBoundDenialObservation(ctx, candidate, aKey)
+		_, observed := denial.Snapshot()
+		_, bound := denial.ChargedRunner()
+		if ticks != 2 || err != ErrBrokerGrant || len(grants) != 0 || observed || bound {
+			t.Fatalf("final expiry changed refusal or produced attribution: %v (%d grants, %d clock reads)", err, len(grants), ticks)
+		}
+	})
+
+	rightDenial, rightSnap := refuse("c", aKey, 1)
+	charged, bound := rightDenial.ChargedRunner()
+	if !bound {
+		t.Fatal("the exact charged runner was not bound to the refusing transaction")
+	}
+	if charged.RequestKey != aKey || charged.GroupID != group.ID || charged.Host != "a" || charged.Pool != profilePool ||
+		charged.ChargedRunners != 1 || charged.GroupRunners != 1 {
+		t.Fatalf("wrong bound runner: %+v", charged)
+	}
+	if !charged.ObservedAt.Equal(rightSnap.ObservedAt) {
+		t.Fatalf("bound evidence carries another transaction's clock: %v vs %v", charged.ObservedAt, rightSnap.ObservedAt)
+	}
+	// Binding the identity changes nothing about the refusal itself.
+	if decision(wrongSnap) != decision(rightSnap) {
+		t.Fatalf("the identity check changed the refusal snapshot: %+v vs %+v", wrongSnap, rightSnap)
+	}
+	// Returned evidence is a detached copy.
+	charged.RequestKey = strings.Repeat("z", 64)
+	if again, ok := rightDenial.ChargedRunner(); !ok || again.RequestKey != aKey {
+		t.Fatalf("changing the returned copy changed the retained evidence: %+v", again)
+	}
+	// The pre-existing entry point keeps its contract: it never invents the
+	// bound evidence, even for an identity that would resolve.
+	if _, denial, err := s.IssueBrokerGrantsWithDenialObservation(ctx, batch("d")); err != ErrBrokerGrant {
+		t.Fatalf("existing entry point changed its refusal: %v", err)
+	} else if _, ok := denial.ChargedRunner(); ok {
+		t.Fatal("the existing denial-observation entry point gained bound evidence")
+	}
+	// A plain issuance call still reports the same wire-facing error.
+	if grants, err := s.IssueBrokerGrants(ctx, batch("e")); err != ErrBrokerGrant || len(grants) != 0 {
+		t.Fatalf("ordinary issuance changed: %v (%d grants)", err, len(grants))
+	}
+
+	// Retire A's identity with the immutable release tombstone, then occupy
+	// the slot again with a successor so the refusal survives. The released
+	// key must bind nothing while the successor is a positive control.
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO releases(request_key,pool,host,cpu,ram,disk,runners,absence_digest,record,released_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		aKey, profilePool, "a", profile.Resources.CPU, profile.Resources.RAM, profile.Resources.Disk, 1,
+		strings.Repeat("d", 64), []byte("{}"), s.now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	successor := strings.Repeat("e", 64)
+	if _, err := s.Admit(ctx, Request{Key: successor, Pool: profilePool, Host: "a", Resources: profile.Resources}); err != nil {
+		t.Fatalf("successor did not take the slot: %v", err)
+	}
+	releasedDenial, releasedSnap := refuse("f", aKey, 1)
+	if charged, ok := releasedDenial.ChargedRunner(); ok || charged != (BrokerGrantDenialChargedRunner{}) {
+		t.Fatalf("a released key gained bound evidence: %+v", charged)
+	}
+	successorDenial, successorSnap := refuse("1", successor, 1)
+	successorCharged, ok := successorDenial.ChargedRunner()
+	if !ok || successorCharged.RequestKey != successor || successorCharged.GroupID != group.ID ||
+		successorCharged.ChargedRunners != 1 || successorCharged.GroupRunners != 1 {
+		t.Fatalf("successor control did not bind: %+v (%v)", successorCharged, ok)
+	}
+	if decision(releasedSnap) != decision(successorSnap) {
+		t.Fatalf("the released-key check changed the refusal snapshot: %+v vs %+v", releasedSnap, successorSnap)
+	}
+
+	// A second, unattributable runner charge in the same group makes the
+	// occupied count larger than any single reservation, so the ledger cannot
+	// claim this identity explains the slot. The refusal itself is unchanged.
+	orphan := InventoryResource{ID: strings.Repeat("9", 64), Host: "a", Pool: profilePool,
+		Resources: Resources{CPU: 500, RAM: 512, Disk: 0, Runners: 1}, State: "idle"}
+	reconcileSQLite(t, s, []InventoryResource{orphan})
+	crowdedDenial, crowdedSnap := refuse("2", successor, 2)
+	if charged, ok := crowdedDenial.ChargedRunner(); ok || charged != (BrokerGrantDenialChargedRunner{}) {
+		t.Fatalf("a second charge still bound evidence: %+v", charged)
+	}
+	if crowdedSnap.ChargedGroupRunners != 2 {
+		t.Fatalf("the second charge was not counted by the cap decision: %+v", crowdedSnap)
+	}
+}

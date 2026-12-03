@@ -437,10 +437,28 @@ type BrokerGrantDenialSnapshot struct {
 	ObservedAt           time.Time
 }
 
+// BrokerGrantDenialChargedRunner binds one refusal to the exact original
+// allocation whose runner charge occupies the refusing group's slot. The
+// identity is the ledger's own immutable request key for that allocation; no
+// runner name is matched and the aggregate count is never read backwards to
+// invent an occupant. It is in-process evidence about ledger accounting only:
+// it proves no physical Incus identity, no incarnation, no retirement and no
+// release authority, and it grants no installed authority of any kind.
+type BrokerGrantDenialChargedRunner struct {
+	RequestKey     string
+	GroupID        string
+	Host           string
+	Pool           string
+	ChargedRunners int64
+	GroupRunners   int64
+	ObservedAt     time.Time
+}
+
 // BrokerGrantDenialObservation retains immutable evidence of one refusal.
 // It is not a grant, a live reading or proof of an individual charge.
 type BrokerGrantDenialObservation struct {
 	snapshot BrokerGrantDenialSnapshot
+	charged  BrokerGrantDenialChargedRunner
 }
 
 // Snapshot returns a detached copy. A zero observation has no snapshot.
@@ -448,16 +466,45 @@ func (o BrokerGrantDenialObservation) Snapshot() (BrokerGrantDenialSnapshot, boo
 	return o.snapshot, o.snapshot.CandidateBatchDigest != ""
 }
 
+// ChargedRunner returns a detached copy of the A-bound evidence captured by
+// the same refusing transaction. It is present only when that transaction
+// resolved the caller's expected identity to one still-charged reservation
+// that accounts for the group's occupied runner slot. A zero observation, an
+// unrequested identity or any unresolved doubt reports none; the ordinary
+// snapshot and the grant decision stay exactly as they are.
+func (o BrokerGrantDenialObservation) ChargedRunner() (BrokerGrantDenialChargedRunner, bool) {
+	return o.charged, o.charged.RequestKey != ""
+}
+
 // IssueBrokerGrantsWithDenialObservation performs ordinary issuance and can
 // return an in-process observation only for the existing qualified offline
 // single-candidate denial. Successful issuance is unchanged and returns no
 // observation; this is not a preview or a read-only method on success.
 func (s *SQLiteStore) IssueBrokerGrantsWithDenialObservation(ctx context.Context, b BrokerGrantBatch) ([]BrokerGrant, BrokerGrantDenialObservation, error) {
+	return s.issueBrokerGrantsDenial(ctx, b, "")
+}
+
+// IssueBrokerGrantsWithBoundDenialObservation performs ordinary issuance and,
+// only for the existing qualified offline single-candidate named group runner
+// limit refusal, additionally tries to bind that refusal to the caller's
+// expected original allocation. expectedChargedRunner is the ledger request
+// key of the runner the offline acceptance caller believes occupies the
+// group's slot. It is read only inside the already-open refusing transaction,
+// beside the rows that produced the cap decision. An absent, foreign, released
+// or otherwise unresolvable identity simply omits the bound evidence: the
+// grants returned, the error, the ordinary snapshot and every existing caller
+// are unchanged. This adds no database write, no migration, no route and no
+// installed authority. It is offline evidence about ledger occupancy only.
+func (s *SQLiteStore) IssueBrokerGrantsWithBoundDenialObservation(ctx context.Context, b BrokerGrantBatch, expectedChargedRunner string) ([]BrokerGrant, BrokerGrantDenialObservation, error) {
+	return s.issueBrokerGrantsDenial(ctx, b, expectedChargedRunner)
+}
+
+func (s *SQLiteStore) issueBrokerGrantsDenial(ctx context.Context, b BrokerGrantBatch, expectedChargedRunner string) ([]BrokerGrant, BrokerGrantDenialObservation, error) {
 	if s == nil || ctx == nil {
 		return nil, BrokerGrantDenialObservation{}, ErrBrokerGrant
 	}
 	var observation BrokerGrantDenialObservation
-	grants, err := s.issueBrokerGrantsObserved(ctx, b, 100000, &observation)
+	grants, err := s.issueBrokerGrantsObserved(ctx, b, 100000, &observation, expectedChargedRunner)
 	if _, ok := observation.Snapshot(); ok {
 		deadline, bounded := ctx.Deadline()
 		if err != ErrBrokerGrant || s.closed.Load() || s.poisoned.Load() || ctx.Err() != nil || (bounded && !time.Now().Before(deadline)) {
@@ -469,10 +516,10 @@ func (s *SQLiteStore) IssueBrokerGrantsWithDenialObservation(ctx context.Context
 
 // A lower internal bound is used by boundary regression tests, never by ingress.
 func (s *SQLiteStore) issueBrokerGrants(ctx context.Context, b BrokerGrantBatch, historyLimit int) ([]BrokerGrant, error) {
-	return s.issueBrokerGrantsObserved(ctx, b, historyLimit, nil)
+	return s.issueBrokerGrantsObserved(ctx, b, historyLimit, nil, "")
 }
 
-func (s *SQLiteStore) issueBrokerGrantsObserved(ctx context.Context, b BrokerGrantBatch, historyLimit int, observation *BrokerGrantDenialObservation) ([]BrokerGrant, error) {
+func (s *SQLiteStore) issueBrokerGrantsObserved(ctx context.Context, b BrokerGrantBatch, historyLimit int, observation *BrokerGrantDenialObservation, expectedChargedRunner string) ([]BrokerGrant, error) {
 	if historyLimit < 1 || historyLimit > 100000 {
 		return nil, ErrBrokerGrant
 	}
@@ -601,16 +648,23 @@ func (s *SQLiteStore) issueBrokerGrantsObserved(ctx context.Context, b BrokerGra
 					if !countOnly {
 						return ErrBrokerGrant
 					}
+					runner, bound := boundChargedGroupRunner(shared, groupID, expectedChargedRunner, reservations, inventory, released, allocated)
+					// Check freshness after attribution as well as accounting.
 					// A long read, expiry, or a backwards clock jump must not
 					// turn a now-ambiguous refusal into positive attribution.
 					checkedAt := s.now()
-					if !checkedAt.Before(now) && g.ExpiresAt.After(checkedAt) && sqliteObservationsFresh(config, checkedAt) {
+					if !checkedAt.Before(now) && !checkedAt.Round(0).Before(now.Round(0)) &&
+						g.ExpiresAt.After(checkedAt) && sqliteObservationsFresh(config, checkedAt) {
 						observation.snapshot = BrokerGrantDenialSnapshot{
 							CandidateBatchDigest: hash, AuditSequence: seq, PolicyRevision: policy.Revision,
 							GroupID: groupID, RequestedRunners: g.Resources.Runners, GroupRunnerLimit: limit,
 							ChargedGroupRunners: used, ChargedGlobalRunners: allocated.Global.Runners,
 							ChargedHostRunners: allocated.Hosts[g.Host].Runners, ChargedPoolRunners: allocated.Pools[id].Runners,
 							ObservedAt: checkedAt.UTC(),
+						}
+						if bound {
+							runner.ObservedAt = checkedAt.UTC()
+							observation.charged = runner
 						}
 					}
 				}
@@ -689,6 +743,73 @@ func namedGroupRunnerLimitOnly(shared *sharedAdmission, g BrokerGrantSpec, alloc
 		return "", 0, 0, false
 	}
 	return id, used.Runners, group.Limit.Runners, true
+}
+
+// boundChargedGroupRunner resolves the offline caller's expected identity to
+// the one original allocation that explains the refusing group's occupied
+// runner slot, using only the rows this transaction already read.
+//
+// The occupancy figure is re-derived from those rows with sqliteAllocations'
+// own reservation and inventory rules instead of trusting the aggregate that
+// the cap decision reported, then required to equal it and to be accounted for
+// entirely by the expected reservation. That is what proves this reservation
+// is the charge, rather than merely a row that happens to exist. Anything the
+// accounting cannot attribute to it - a release tombstone, a foreign group, a
+// second runner charge, a retained grant charge, an unlinked or
+// retired-identity inventory row, or any disagreement with the cap decision's
+// own number - reports no bound runner.
+// It never matches a runner name, never infers an occupant from the count and
+// never opens a second transaction.
+func boundChargedGroupRunner(shared *sharedAdmission, groupID, expected string, reservations map[string]Reservation, inventory []InventoryResource, released map[string]bool, allocated Allocations) (BrokerGrantDenialChargedRunner, bool) {
+	empty := BrokerGrantDenialChargedRunner{}
+	if shared == nil || shared.groups == nil || groupID == "" || expected == "" || len(expected) > 256 {
+		return empty, false
+	}
+	group, ok := shared.groups.groups[groupID]
+	if !ok {
+		return empty, false
+	}
+	holder, ok := reservations[expected]
+	if !ok || released[expected] || holder.Request.Resources.Runners != 1 {
+		return empty, false
+	}
+	if shared.groups.byHost[holder.Request.Host] != groupID || shared.groups.byPool[holder.Request.Pool] != groupID {
+		return empty, false
+	}
+	members := make(map[string]bool, len(group.Hosts))
+	for _, host := range group.Hosts {
+		members[host] = true
+	}
+	var occupied int64
+	for _, r := range reservations {
+		if !members[r.Request.Host] || released[r.Request.Key] {
+			continue
+		}
+		occupied += r.Request.Resources.Runners
+	}
+	for _, resource := range inventory {
+		if !members[resource.Host] {
+			continue
+		}
+		if resource.ReservationKey != "" {
+			// The linked runner is already counted through its reservation;
+			// a retired identity reappearing under its key is charged in full.
+			if released[resource.ReservationKey] {
+				occupied += resource.Resources.Runners
+			}
+			continue
+		}
+		occupied += resource.Resources.Runners
+	}
+	used, ok := group.Charged(allocated)
+	if !ok || used.Runners != occupied || occupied != holder.Request.Resources.Runners {
+		return empty, false
+	}
+	return BrokerGrantDenialChargedRunner{
+		RequestKey: expected, GroupID: groupID,
+		Host: holder.Request.Host, Pool: holder.Request.Pool,
+		ChargedRunners: holder.Request.Resources.Runners, GroupRunners: used.Runners,
+	}, true
 }
 
 func brokerGrantID(batch string, index int) string {
