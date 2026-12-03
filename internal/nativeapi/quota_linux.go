@@ -336,7 +336,8 @@ func (c *Client) readAbsent(ctx context.Context, path string) error {
 // VerifyRunningStorage rechecks the exact original storage identity of the
 // running instance at the versioned identity boundary: the held UUID and valid
 // generation must match both live instance reads around the ZFS observation.
-// Dataset path, root-read GUID and enforced bytes must also match the pre-START
+// Fresh authenticated running PID reads must also match the live original
+// held kernel identity on both sides. Dataset path, root-read GUID and enforced bytes must also match the pre-START
 // stopped observation. Neither a stable generation nor a prior GUID is enough.
 func (c *Client) VerifyRunningStorage(ctx context.Context, p Prepared, reader *nativequota.Reader, want StoppedQuota, guest GuestIncarnation) error {
 	if !c.matches(p) || reader == nil || !want.Valid() || want.domain != c.policy.DomainID() || want.policy != c.policy.Digest() || want.name != p.name ||
@@ -345,6 +346,10 @@ func (c *Client) VerifyRunningStorage(ctx context.Context, p Prepared, reader *n
 	}
 	resource, generation, e := c.observeResourceFields(ctx, p, true)
 	if e != nil || resource != guest.resource || generation != guest.generation {
+		return ErrNative
+	}
+	pid, e := c.guestPID(ctx, p)
+	if e != nil || guest.kernel.VerifyRunning(ctx, pid) != nil {
 		return ErrNative
 	}
 	dataset, e := c.dataset(ctx, p)
@@ -356,7 +361,11 @@ func (c *Client) VerifyRunningStorage(ctx context.Context, p Prepared, reader *n
 		return ErrNative
 	}
 	again, againGeneration, e := c.observeResourceFields(ctx, p, true)
-	if e != nil || again != guest.resource || againGeneration != guest.generation || c.CheckBoundary(ctx) != nil {
+	if e != nil || again != guest.resource || againGeneration != guest.generation {
+		return ErrNative
+	}
+	pid, e = c.guestPID(ctx, p)
+	if e != nil || guest.kernel.VerifyRunning(ctx, pid) != nil || c.CheckBoundary(ctx) != nil {
 		return ErrNative
 	}
 	return nil

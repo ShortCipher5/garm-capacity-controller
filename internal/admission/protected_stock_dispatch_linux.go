@@ -117,6 +117,9 @@ func (s *SQLiteStore) RecoverOfflineProtectedStockCreate(ctx context.Context, pl
 	if err != nil {
 		return StockCreateHandleRecord{}, err
 	}
+	if deadline, ok := ctx.Deadline(); ctx.Err() != nil || (ok && !time.Now().Before(deadline)) {
+		return StockCreateHandleRecord{}, ErrStockCreateHandle
+	}
 	return out, nil
 }
 
@@ -144,8 +147,9 @@ const (
 
 // ClassifyOfflineProtectedStockCreate physically reads only the durable ledger
 // to distinguish a first attempt from a committed, unresolved or conflicting
-// replay. It never fetches bootstrap metadata, never dispatches, never writes,
-// and never reconstructs identity from a name, labels or a provider listing.
+// replay. A first attempt requires the exact private v2 catalog in the same
+// read snapshot, not a readiness check from facade construction. It never
+// fetches metadata, dispatches, writes or reconstructs identity from a name.
 func (s *SQLiteStore) ClassifyOfflineProtectedStockCreate(ctx context.Context, key string, authority StockProviderAuthority, commandDigest string) (OfflineStockCreateAttempt, StockCreateHandleRecord, error) {
 	if s == nil || ctx == nil || ctx.Err() != nil || s.RuntimeLineageBound() {
 		return OfflineStockCreateConflicting, StockCreateHandleRecord{}, ErrStockCreateHandle
@@ -160,6 +164,9 @@ func (s *SQLiteStore) ClassifyOfflineProtectedStockCreate(ctx context.Context, k
 	attempt := OfflineStockCreateConflicting
 	var record StockCreateHandleRecord
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		if !preparedOfflineStockDispatch(tx) {
+			return ErrStockCreateHandle
+		}
 		// A cancellation can outlive all associated active rows.
 		var cancelled bool
 		if tx.QueryRow("SELECT EXISTS(SELECT 1 FROM cancellations WHERE request_key=?)", key).Scan(&cancelled) != nil {

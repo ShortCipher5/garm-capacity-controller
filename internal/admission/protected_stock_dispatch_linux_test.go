@@ -229,6 +229,9 @@ func TestClassifyOfflineProtectedStockCreateDurableAttempts(t *testing.T) {
 	ctx := context.Background()
 	t.Run("absent and legacy", func(t *testing.T) {
 		s := placementFixture(t)
+		if err := s.PrepareOfflineStockCreateHandleJournal(ctx); err != nil {
+			t.Fatal(err)
+		}
 		plan, _ := stockPlan(t, s, "classify-absent")
 		key := plan.Request.Key
 		if attempt, record, err := s.ClassifyOfflineProtectedStockCreate(ctx, key, stockAuthority(), stockDigest()); err != nil || attempt != OfflineStockCreateAbsent || record.Handle.String() != "" {
@@ -267,6 +270,9 @@ VALUES(?,?,?,?,?,?,?,? ,?,27)`, strings.Repeat("8", 64), "app", "a", 1000, 1024,
 	})
 	t.Run("ordinary confirmed history without binding conflicts", func(t *testing.T) {
 		s := placementFixture(t)
+		if err := s.PrepareOfflineStockCreateHandleJournal(ctx); err != nil {
+			t.Fatal(err)
+		}
 		plan, binding := stockPlan(t, s, "classify-ordinary")
 		receipt := DispatchReceipt{State: "confirmed", OperationID: "11111111-1111-4111-8111-111111111111", ResourceID: "runner-ordinary"}
 		if _, err := s.ExecuteStockProviderDispatch(ctx, plan, binding, stockAuthority(), stockDigest(), func(context.Context, DispatchPermit) (DispatchReceipt, error) {
@@ -345,4 +351,35 @@ WHEN NEW.kind='offline_stock_dispatch_confirmed_with_handle' BEGIN SELECT RAISE(
 			})
 		}
 	})
+}
+
+func TestClassifyOfflineProtectedStockCreateRequiresCurrentJournal(t *testing.T) {
+	ctx := context.Background()
+	s := placementFixture(t)
+	plan, _ := stockPlan(t, s, "classify-catalog")
+	fresh := strings.Repeat("9", 64)
+	classify := func(want OfflineStockCreateAttempt, wantErr error) {
+		t.Helper()
+		for _, key := range []string{fresh, plan.Request.Key} {
+			attempt, record, err := s.ClassifyOfflineProtectedStockCreate(ctx, key, stockAuthority(), stockDigest())
+			if attempt != want || record.Handle.String() != "" || !errors.Is(err, wantErr) {
+				t.Fatalf("classification for %s: attempt %v, nonempty handle %v, error %v", key, attempt, record.Handle.String() != "", err)
+			}
+		}
+	}
+	classify(OfflineStockCreateConflicting, ErrStockCreateHandle)
+	if err := s.PrepareOfflineStockCreateHandleJournal(ctx); err != nil {
+		t.Fatal(err)
+	}
+	classify(OfflineStockCreateAbsent, nil)
+
+	// A previously ready facade cannot keep classifying requests as new
+	// after the journal's immutable receipt protection has been lost.
+	if _, err := s.db.Exec("DROP TRIGGER offline_stock_identity_receipt_immutable"); err != nil {
+		t.Fatal(err)
+	}
+	classify(OfflineStockCreateConflicting, ErrStockCreateHandle)
+	if got := sqliteSnapshot(t, s).Allocated.Global.Runners; got != 1 {
+		t.Fatalf("catalog loss changed the existing charge: %d", got)
+	}
 }
