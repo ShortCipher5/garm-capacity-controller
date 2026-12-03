@@ -1,11 +1,17 @@
 """Tests create only temporary anonymous kernel descriptors; no child process."""
+from contextlib import ExitStack
 from dataclasses import FrozenInstanceError
+from datetime import datetime, timezone
 import fcntl
 import os
+import time
 import unittest
 from unittest.mock import patch
 
 import sqv_staging_fds as stage
+from sqv_isolated_plan import (BWRAP_SHA256, MANIFEST_SHA256, PLATFORM,
+                               ROOTFS_SHA256, compile_plan)
+from sqv_owned_reader_drain import Drained, drain
 
 FILES = tuple((path, path.encode("ascii")) for path in sorted(stage.FILES))
 
@@ -80,6 +86,7 @@ class FdTests(unittest.TestCase):
             (stage.fcntl, "fcntl"),
             (stage.os, "open"),
             (stage.os, "pipe2"),
+            (stage.os, "set_blocking"),
         )
         for module, attr in operations:
             with self.subTest(operation=attr):
@@ -149,3 +156,42 @@ class FdTests(unittest.TestCase):
             self.assertIsInstance(t.borrow_handoff(), stage.Handoff)
         with self.assertRaisesRegex(ValueError, "writer is closed"):
             t.borrow_handoff()
+
+    def test_staged_cleartext_is_compatible_with_plan_and_bounded_drain(self):
+        now = datetime(2026, 12, 3, tzinfo=timezone.utc)
+        with stage._owned(FILES, **self.inputs()) as transport:
+            handoff = transport.borrow_handoff()
+            plan = compile_plan(
+                platform=PLATFORM, helper_sha256=BWRAP_SHA256,
+                manifest_sha256=MANIFEST_SHA256, archive_sha256=ROOTFS_SHA256,
+                runtime_fds=dict(handoff.runtime_fds), policy_fd=handoff.policy_fd,
+                keyring_fd=handoff.keyring_fd, envelope_fd=handoff.envelope_fd,
+                cleartext_writer_fd=handoff.cleartext_writer_fd,
+                reference_time=now, not_before=now, not_after=now,
+                policy_as_of=now, threshold=1,
+            )
+            self.assertEqual(set(plan.pass_fds), set(handoff.pass_fds))
+            self.assertNotIn(transport.cleartext_reader_fd, plan.pass_fds)
+            self.assertFalse(os.get_blocking(transport.cleartext_reader_fd))
+            self.assertTrue(os.get_blocking(handoff.cleartext_writer_fd))
+            with self.assertRaises(BlockingIOError):
+                os.read(transport.cleartext_reader_fd, 1)
+            with ExitStack() as pipes:
+                def pipe():
+                    reader, writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+                    return (pipes.enter_context(os.fdopen(reader, "rb")),
+                            pipes.enter_context(os.fdopen(writer, "wb")))
+
+                stdout_reader, stdout_writer = pipe()
+                stderr_reader, stderr_writer = pipe()
+                os.write(handoff.cleartext_writer_fd, b"fixture cleartext")
+                os.write(stdout_writer.fileno(), b"fixture signer")
+                os.write(stderr_writer.fileno(), b"fixture diagnostics")
+                stdout_writer.close()
+                stderr_writer.close()
+                transport.close_parent_writer()
+                self.assertEqual(
+                    drain(transport.cleartext_reader_fd, stdout_reader.fileno(),
+                          stderr_reader.fileno(), deadline=time.monotonic() + 5),
+                    Drained(b"fixture cleartext", b"fixture signer", b"fixture diagnostics"),
+                )
