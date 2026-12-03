@@ -26,6 +26,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontroller"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
@@ -217,8 +218,22 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 				}
 			}
 			reopen()
-			if _, e = facade().CreateStockProvider(ctx, b, f.auth); e == nil {
-				t.Fatal("restart retried or reported stale success")
+			// A lost acknowledgment or restart never re-runs CREATE and never
+			// presents the historical original as a live Running response.
+			if restarted, e := facade().CreateStockProvider(ctx, b, f.auth); e == nil || restarted.ProviderID != "" || restarted.Status != "" {
+				t.Fatal("restart re-ran or presented history as a live CREATE", restarted, e)
+			}
+			if success {
+				// The exact committed handle stays retrievable through the
+				// authorized recovery read, bound to the original incarnation.
+				original, err := stockhandle.Parse(result.ProviderID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				recovered, err := f.s.LookupStockCreateHandle(ctx, f.auth, original)
+				if err != nil || recovered.Handle != original || recovered.ResourceID != bridgeResource || recovered.NativeName != "runner-test" {
+					t.Fatal("authorized recovery lost the committed original", recovered, err)
+				}
 			}
 			f.owner.mu.Lock()
 			if f.owner.createCalls != creates || f.owner.bootstrapCalls != boots || f.owner.startCalls != starts {
@@ -291,7 +306,7 @@ func verifyScopedNativeStockTLS(t *testing.T, ctx context.Context, f nativeBridg
 	if err != nil {
 		t.Fatal(err)
 	}
-	routes.Handle("/v1/stock/create", stock)
+	routes.Handle(gatewayrpc.NativeStockCreatePath, stock)
 	routes.Handle("/", ordinary)
 
 	before, err := f.s.ReadBrokerGrantState(ctx)
@@ -307,8 +322,9 @@ func verifyScopedNativeStockTLS(t *testing.T, ctx context.Context, f nativeBridg
 		leaf       *tls.Config
 		bootstrap  common.BootstrapInstance
 	}{
-		{"wrong pool", "/v1/stock/create", stockLeaf, wrongPool},
-		{"ordinary leaf on stock", "/v1/stock/create", ordinaryLeaf, boot},
+		{"wrong pool", gatewayrpc.NativeStockCreatePath, stockLeaf, wrongPool},
+		{"ordinary leaf on stock", gatewayrpc.NativeStockCreatePath, ordinaryLeaf, boot},
+		{"legacy path on native-only bridge", "/v1/stock/create", stockLeaf, boot},
 		{"stock leaf on prepared", "/v1/create", stockLeaf, boot},
 		{"disabled ordinary CREATE", "/v1/create", ordinaryLeaf, boot},
 	}
@@ -352,7 +368,7 @@ func verifyScopedNativeStockTLS(t *testing.T, ctx context.Context, f nativeBridg
 		t.Fatal(err)
 	}
 	defer client.Close()
-	result, err := client.CreateStockProvider(ctx, boot)
+	result, err := client.CreateNativeStockProvider(ctx, boot)
 	if err != nil || result.Status != common.InstanceRunning {
 		t.Fatal("exact enrolled stock leaf did not traverse the protected dispatch", err)
 	}

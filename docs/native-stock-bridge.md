@@ -22,10 +22,23 @@ invent original-preparation evidence and does not modify the prepared gateway.
 5. Redeem an existing matching canonical broker grant. Execute through the native
    coordinator: stopped CREATE, accepted/terminal observation, quota, protected
    file delivery/readback, then START and its accepted/terminal observation.
+6. Commit the confirmed original result and its opaque original handle in one
+   atomic offline transaction, binding the original stock instance row and
+   reservation/attempt to the immutable native incarnation and exact owning
+   scope. Only then is the handle published as the provider ID.
 
 Every uncertain mutation remains charged. A repeated Create is never forwarded
-again; even an earlier confirmed record is not presented as proof that an old
-instance is currently running. Native deletion/release is not supplied here.
+again and is never answered with a live Running claim from history: stock GARM
+persists the CREATE response verbatim, and current identity/liveness cannot be
+authenticated on replay, so the wire path returns a safe refusal before any
+source read or dispatch. The durable claim is classified first — absent,
+committed, unresolved or conflicting — and only an absent claim proceeds as a
+legitimate first CREATE. A missing, ambiguous or conflicting binding keeps the
+charge and returns no usable handle. The exact committed handle stays
+retrievable through the authorized recovery read. Identity is never
+reconstructed from a runner name, labels or a current provider listing, and no
+same-name replacement is substituted. Native deletion/release is not supplied
+here.
 
 ## Selection and boundaries
 
@@ -37,7 +50,9 @@ Management ownership reads use the configured GARM endpoint and management token
 never a bootstrap-supplied management URL or credential. Native pools must cover
 all configured stock scopes; no failure falls back to the direct-Incus creator.
 
-The startup builder and concrete facade **refuse runtime-lineage stores**. Flags,
+The startup builder and concrete facade **refuse runtime-lineage stores** and
+require the explicitly prepared offline original-handle journal; no migration or
+executable installs that journal implicitly. Flags,
 configuration, enrollment records and passing tests cannot lift this gate. The
 existing prepared gateway is unchanged. The bridge is create-only and does not
 establish all-provider exclusivity, a sole management writer, protected native

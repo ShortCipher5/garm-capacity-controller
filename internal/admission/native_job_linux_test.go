@@ -177,7 +177,7 @@ func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, obs
 		t.Fatal(e)
 	}
 	if assertions.dispatchOriginalOnly == nil {
-		if e = s.prepareOfflineStockCreateHandleJournal(ctx); e != nil {
+		if e = s.PrepareOfflineStockCreateHandleJournal(ctx); e != nil {
 			t.Fatal(e)
 		}
 	}

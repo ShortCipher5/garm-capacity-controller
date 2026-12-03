@@ -62,7 +62,11 @@ CREATE TRIGGER offline_stock_create_handle_permanent
 BEFORE DELETE ON offline_stock_create_handles
 BEGIN SELECT RAISE(ABORT,'stock create handle is permanent'); END;`
 
-func (s *SQLiteStore) prepareOfflineStockCreateHandleJournal(ctx context.Context) error {
+// PrepareOfflineStockCreateHandleJournal explicitly installs the private
+// offline handle journal on an offline ledger. No migration or executable
+// installs it automatically; the protected stock CREATE boundary refuses to
+// claim, dispatch or recover without it.
+func (s *SQLiteStore) PrepareOfflineStockCreateHandleJournal(ctx context.Context) error {
 	if s == nil || ctx == nil || s.RuntimeLineageBound() {
 		return ErrStockCreateHandle
 	}
@@ -72,6 +76,21 @@ func (s *SQLiteStore) prepareOfflineStockCreateHandleJournal(ctx context.Context
 		}
 		_, err := tx.Exec(sqliteOfflineStockCreateHandleSchema)
 		return err
+	})
+}
+
+// CheckOfflineStockCreateHandleJournal reports whether the exact private
+// journal is present, using a physically read-only transaction. It creates
+// nothing and substitutes for no writer-side recheck.
+func (s *SQLiteStore) CheckOfflineStockCreateHandleJournal(ctx context.Context) error {
+	if s == nil || ctx == nil || s.RuntimeLineageBound() {
+		return ErrStockCreateHandle
+	}
+	return s.readTransaction(ctx, func(tx *sql.Tx) error {
+		if !preparedOfflineStockDispatch(tx) {
+			return ErrStockCreateHandle
+		}
+		return nil
 	})
 }
 
