@@ -53,6 +53,7 @@ type nativeJobRetirementFollowUp struct {
 	withoutDeleteAcceptance bool
 	afterReopen             func(*testing.T, *SQLiteStore)
 	confirmOriginal         func(*testing.T, *SQLiteStore, StockProviderAuthority, DispatchPermit, DispatchReceipt)
+	dispatchOriginalOnly    func(*testing.T, *SQLiteStore, ExecutionPlan, HostBinding, StockProviderAuthority, func(context.Context, DispatchPermit) (DispatchReceipt, error))
 }
 
 func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, observe func(*testing.T, *SQLiteStore, StockProviderAuthority, DispatchPermit), followUp ...nativeJobRetirementFollowUp) {
@@ -175,8 +176,10 @@ func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, obs
 	if e != nil {
 		t.Fatal(e)
 	}
-	if e = s.prepareOfflineStockCreateHandleJournal(ctx); e != nil {
-		t.Fatal(e)
+	if assertions.dispatchOriginalOnly == nil {
+		if e = s.prepareOfflineStockCreateHandleJournal(ctx); e != nil {
+			t.Fatal(e)
+		}
 	}
 	var permit string
 	var originalPermit DispatchPermit
@@ -251,6 +254,10 @@ func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, obs
 		started = start.ClaimedAt
 		completed = time.Now().UTC()
 		return DispatchReceipt{State: "confirmed", OperationID: nativeStartOp, ResourceID: nativeResource}, nil
+	}
+	if assertions.dispatchOriginalOnly != nil {
+		assertions.dispatchOriginalOnly(t, s, plan, host, authority, executeOriginal)
+		return
 	}
 	if assertions.confirmOriginal == nil {
 		_, e = s.ExecuteStockProviderDispatch(ctx, plan, host, authority, stockDigest(), executeOriginal)
