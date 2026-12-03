@@ -202,3 +202,26 @@ class SuiteEvidenceTest(TestCase):
         self.assertEqual(len(results[0].rows), 2)
         with self.assertRaisesRegex(ValueError, "ambiguous authenticated Packages stanza"):
             match_package_inputs(decode_lock(args["lock_bytes"]), results)
+
+class HeldUncompressedPackagesTest(TestCase):
+    def test_signed_decoded_member_reuses_exact_stanza_parser(self):
+        uncompressed = pin(ROWS[0])
+        declaration = (f" {uncompressed['sha256']} {uncompressed['size']} "
+                       "main/binary-amd64/Packages\n").encode()
+        args = setup(alter_release=lambda release: release + declaration)
+        src = args["inputs"][0]
+        lock = decode_lock(args["lock_bytes"])
+        proof = args["verifier"](src.inrelease, src.keyring,
+                                 evidence.SignatureWindow(CLOCK, lock.suites[0].release_date, lock.snapshot))
+        compressed = evidence.build_suite_evidence(**args)[0]
+        self.assertEqual(evidence.match_held_uncompressed_packages(
+            proof, lock.suites[0], reference_time=CLOCK, data=ROWS[0]), compressed.rows)
+        for bad in (b"x" + ROWS[0][1:], ROWS[0] + b"\n", src.packages_xz):
+            with self.subTest(length=len(bad)), self.assertRaisesRegex(ValueError, "uncompressed Packages"):
+                evidence.match_held_uncompressed_packages(
+                    proof, lock.suites[0], reference_time=CLOCK, data=bad)
+        for text, message in ((proof.release_text.removesuffix(declaration), "absent"),
+                              (proof.release_text + declaration, "duplicate")):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                evidence.match_held_uncompressed_packages(
+                    replace(proof, release_text=text), lock.suites[0], reference_time=CLOCK, data=ROWS[0])
