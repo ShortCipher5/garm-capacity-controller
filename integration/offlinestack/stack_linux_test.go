@@ -26,6 +26,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontroller"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
@@ -217,15 +218,22 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 				}
 			}
 			reopen()
-			restarted, e := facade().CreateStockProvider(ctx, b, f.auth)
+			// A lost acknowledgment or restart never re-runs CREATE and never
+			// presents the historical original as a live Running response.
+			if restarted, e := facade().CreateStockProvider(ctx, b, f.auth); e == nil || restarted.ProviderID != "" || restarted.Status != "" {
+				t.Fatal("restart re-ran or presented history as a live CREATE", restarted, e)
+			}
 			if success {
-				// A lost acknowledgment or restart recovers the identical
-				// committed original handle; CREATE is never dispatched again.
-				if e != nil || restarted.ProviderID != result.ProviderID || restarted.Name != result.Name || restarted.Status != result.Status {
-					t.Fatal("restart did not recover the identical original", restarted, e)
+				// The exact committed handle stays retrievable through the
+				// authorized recovery read, bound to the original incarnation.
+				original, err := stockhandle.Parse(result.ProviderID)
+				if err != nil {
+					t.Fatal(err)
 				}
-			} else if e == nil {
-				t.Fatal("restart retried or reported stale success")
+				recovered, err := f.s.LookupStockCreateHandle(ctx, f.auth, original)
+				if err != nil || recovered.Handle != original || recovered.ResourceID != bridgeResource || recovered.NativeName != "runner-test" {
+					t.Fatal("authorized recovery lost the committed original", recovered, err)
+				}
 			}
 			f.owner.mu.Lock()
 			if f.owner.createCalls != creates || f.owner.bootstrapCalls != boots || f.owner.startCalls != starts {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 )
@@ -115,4 +116,96 @@ func (s *SQLiteStore) RecoverOfflineProtectedStockCreate(ctx context.Context, pl
 		return StockCreateHandleRecord{}, err
 	}
 	return out, nil
+}
+
+// OfflineStockCreateAttempt classifies the durable claim state of one exact
+// stock CREATE command. It decides whether a first CREATE may proceed at all;
+// it is never permission to repeat a physical create.
+type OfflineStockCreateAttempt uint8
+
+const (
+	// OfflineStockCreateAbsent means no durable claim exists for the command:
+	// a legitimate first CREATE may proceed through the ordinary one-shot path.
+	OfflineStockCreateAbsent OfflineStockCreateAttempt = iota
+	// OfflineStockCreateCommitted means the original CREATE confirmed and its
+	// original-identity binding committed. The exact handle stays retrievable
+	// through RecoverOfflineProtectedStockCreate; a committed history is not
+	// proof the runner is still alive and never authorizes another CREATE.
+	OfflineStockCreateCommitted
+	// OfflineStockCreateUnresolved means a claim exists but never confirmed:
+	// charged, never re-dispatched, no usable result.
+	OfflineStockCreateUnresolved
+	// OfflineStockCreateConflicting means durable facts drifted or contradict
+	// the command: charged, no usable result, no fallback.
+	OfflineStockCreateConflicting
+)
+
+// ClassifyOfflineProtectedStockCreate physically reads only the durable ledger
+// to distinguish a first attempt from a committed, unresolved or conflicting
+// replay. It never fetches bootstrap metadata, never dispatches, never writes,
+// and never reconstructs identity from a name, labels or a provider listing.
+func (s *SQLiteStore) ClassifyOfflineProtectedStockCreate(ctx context.Context, key string, authority StockProviderAuthority, commandDigest string) (OfflineStockCreateAttempt, StockCreateHandleRecord, error) {
+	if s == nil || ctx == nil || ctx.Err() != nil || s.RuntimeLineageBound() {
+		return OfflineStockCreateConflicting, StockCreateHandleRecord{}, ErrStockCreateHandle
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return OfflineStockCreateConflicting, StockCreateHandleRecord{}, ErrStockCreateHandle
+	}
+	if !bindingFingerprint(key) || !bindingFingerprint(commandDigest) {
+		return OfflineStockCreateConflicting, StockCreateHandleRecord{}, ErrStockCreateHandle
+	}
+	origin := stockProviderOrigin{Authority: authority, CommandDigest: commandDigest}
+	attempt := OfflineStockCreateConflicting
+	var record StockCreateHandleRecord
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		plan, err := executionPlanRecord(tx, key)
+		if errors.Is(err, sql.ErrNoRows) {
+			// A reservation, dispatch or origin without its plan is legacy or
+			// drifted history, never a first attempt.
+			var extra bool
+			if tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM reservations WHERE request_key=?)
+OR EXISTS(SELECT 1 FROM dispatches WHERE reservation_key=?)
+OR EXISTS(SELECT 1 FROM stock_provider_origins WHERE request_key=?)`, key, key, key).Scan(&extra) != nil {
+				return ErrStockCreateHandle
+			}
+			if !extra {
+				attempt = OfflineStockCreateAbsent
+			}
+			return nil
+		}
+		if err != nil {
+			return nil
+		}
+		if checkStockProviderOrigin(tx, plan, &origin) != nil {
+			return nil
+		}
+		dispatch, permit, err := dispatchRecord(tx, key)
+		if errors.Is(err, sql.ErrNoRows) {
+			// Charged but never claimed: the one-shot claim is still the only
+			// path that may decide whether a first dispatch can run.
+			attempt = OfflineStockCreateAbsent
+			return nil
+		}
+		if err != nil {
+			return nil
+		}
+		switch dispatch.State {
+		case "confirmed":
+			if dispatch.OriginalPreparationSequence != 0 || dispatch.StockProviderSequence <= 0 {
+				return nil
+			}
+			var committed StockCreateHandleRecord
+			if err := s.recordOfflineStockCreateHandleTx(tx, authority, DispatchPermit{key: key, id: permit}, true, &committed); err != nil {
+				return nil
+			}
+			attempt, record = OfflineStockCreateCommitted, committed
+		case "intent", "submitted", "unknown":
+			attempt = OfflineStockCreateUnresolved
+		}
+		return nil
+	})
+	if err != nil {
+		return OfflineStockCreateConflicting, StockCreateHandleRecord{}, err
+	}
+	return attempt, record, nil
 }

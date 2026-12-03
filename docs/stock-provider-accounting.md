@@ -42,12 +42,18 @@ Certificate rotation does not silently rewrite an existing origin.
 protected callback to the atomic offline original-handle commit: the confirmed
 original result, the original stock instance row and the reservation/attempt are
 bound to the immutable native incarnation and exact owning scope in one
-transaction, and only then is the opaque handle returned.
-`RecoverOfflineProtectedStockCreate` answers a repeated identical command after
-a lost acknowledgment or restart by physically reading those durable records;
-it never redispatches, never writes, and never reconstructs identity from a
-name, labels or a current provider listing. A missing, ambiguous or conflicting
-binding keeps the reservation charged and returns no usable handle. The private
+transaction, and only then is the opaque handle returned — and only that live,
+just-executed CREATE may report Running.
+`ClassifyOfflineProtectedStockCreate` physically reads the durable claim state
+(absent, committed, unresolved or conflicting) so a repeated command after a
+lost acknowledgment or restart never fetches bootstrap metadata, never
+dispatches and never presents history as a live result; it receives a safe
+refusal while the charge is retained. `RecoverOfflineProtectedStockCreate`
+remains the authorized read that retrieves the exact committed handle from the
+durable records; it never redispatches, never writes, and never reconstructs
+identity from a name, labels or a current provider listing. A missing, ambiguous
+or conflicting binding keeps the reservation charged and returns no usable
+handle. The private
 journal is prepared explicitly offline and is required before the native stock
 bridge can be constructed; the runtime path stays disabled.
 

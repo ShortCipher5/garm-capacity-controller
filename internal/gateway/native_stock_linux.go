@@ -4,7 +4,6 @@ package gateway
 
 import (
 	"context"
-	"errors"
 	"reflect"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -125,6 +124,19 @@ func (f *NativeStock) CreateStockProvider(ctx context.Context, b common.Bootstra
 	if e != nil {
 		return empty, ErrPolicy
 	}
+	// Classify the durable claim before any source read or dispatch. A
+	// committed, unresolved or conflicting attempt is never another CREATE and
+	// never a live Running claim from history: stock GARM persists the CREATE
+	// response verbatim, and current identity/liveness cannot be authenticated
+	// here. The charge is retained; a committed handle stays retrievable only
+	// through the authorized recovery read. No same-name substitute is used.
+	attempt, _, e := f.store.ClassifyOfflineProtectedStockCreate(ctx, key(f.controller, b.PoolID, b.Name), authority, digest)
+	if e != nil {
+		return empty, ErrUnavailable
+	}
+	if attempt != admission.OfflineStockCreateAbsent {
+		return empty, ErrUnavailable
+	}
 	state, e := f.store.ReadBrokerGrantState(ctx)
 	if e != nil {
 		return empty, ErrUnavailable
@@ -160,22 +172,6 @@ func (f *NativeStock) CreateStockProvider(ctx context.Context, b common.Bootstra
 	if !ok {
 		return empty, ErrPolicy
 	}
-	// A repeated identical command is answered only from the committed original
-	// binding, before any source read: a lost acknowledgment or restart must not
-	// depend on the stock instance still looking pending. If no binding
-	// committed, the flow falls through to the one-shot claim, which alone
-	// decides whether any dispatch may still run.
-	if stored, e := f.store.LookupExecutionPlan(ctx, key(f.controller, b.PoolID, b.Name)); e == nil {
-		if binding, berr := f.store.LookupHostBinding(ctx, stored.Request.Host); berr == nil {
-			if recovered, rerr := f.store.RecoverOfflineProtectedStockCreate(ctx, stored, binding, authority, digest); rerr == nil {
-				instance, ok := originalStockInstance(b, recovered, authority)
-				if !ok {
-					return empty, ErrUnavailable
-				}
-				return instance, nil
-			}
-		}
-	}
 	// Fetch authentic credentials before charging/dispatch. Failure does not create
 	// a stopped guest with a fabricated or unusable protected bootstrap payload.
 	source, e := route.metadata.FetchProtected(ctx, f.controller, b, image, route.ownership)
@@ -198,16 +194,14 @@ func (f *NativeStock) CreateStockProvider(ctx context.Context, b common.Bootstra
 	}
 	result, e := host.coordinator.ExecuteProtectedOriginal(ctx, plan, binding, authority, digest, source)
 	if e != nil {
-		if !errors.Is(e, admission.ErrDispatchClaimed) {
-			return empty, ErrUnavailable
-		}
-		// A concurrent identical command claimed the dispatch first. Its
-		// committed binding is the only result; CREATE never runs again.
-		result, e = f.store.RecoverOfflineProtectedStockCreate(ctx, plan, binding, authority, digest)
-		if e != nil {
-			return empty, ErrUnavailable
-		}
+		// A concurrent identical command claimed the one-shot dispatch first.
+		// This caller's CREATE never ran, so it has no live result to report:
+		// refuse rather than present the other attempt's history as Running.
+		return empty, ErrUnavailable
 	}
+	// Only the attempt that just executed the protected sequence may report a
+	// live CREATE result. The opaque original handle is published because its
+	// binding committed in the same transaction as that confirmation.
 	instance, ok := originalStockInstance(b, result, authority)
 	if !ok {
 		return empty, ErrUnavailable

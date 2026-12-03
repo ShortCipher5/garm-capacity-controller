@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestOfflineProtectedStockDispatchCommitsOriginalBeforeResponse(t *testing.T) {
@@ -222,4 +223,119 @@ WHEN NEW.kind='offline_stock_dispatch_confirmed_with_handle' BEGIN SELECT RAISE(
 			})
 		})
 	}
+}
+
+func TestClassifyOfflineProtectedStockCreateDurableAttempts(t *testing.T) {
+	ctx := context.Background()
+	t.Run("absent and legacy", func(t *testing.T) {
+		s := placementFixture(t)
+		plan, _ := stockPlan(t, s, "classify-absent")
+		key := plan.Request.Key
+		if attempt, record, err := s.ClassifyOfflineProtectedStockCreate(ctx, key, stockAuthority(), stockDigest()); err != nil || attempt != OfflineStockCreateAbsent || record.Handle.String() != "" {
+			t.Fatalf("charged but unclaimed reservation is not a first attempt: %v %+v %v", attempt, record, err)
+		}
+		missing := strings.Repeat("9", 64)
+		if attempt, _, err := s.ClassifyOfflineProtectedStockCreate(ctx, missing, stockAuthority(), stockDigest()); err != nil || attempt != OfflineStockCreateAbsent {
+			t.Fatalf("unknown key is not absent: %v %v", attempt, err)
+		}
+		// A reservation without its plan is legacy drift, never a first attempt.
+		if _, err := s.db.Exec(`INSERT INTO reservations(request_key,pool,host,cpu,ram,disk,runners,state,created_at,accounting_version)
+VALUES(?,?,?,?,?,?,?,? ,?,27)`, strings.Repeat("8", 64), "app", "a", 1000, 1024, 0, 1, "creating", s.now().UTC().Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+		if attempt, _, err := s.ClassifyOfflineProtectedStockCreate(ctx, strings.Repeat("8", 64), stockAuthority(), stockDigest()); err != nil || attempt != OfflineStockCreateConflicting {
+			t.Fatalf("legacy reservation without plan classified as first attempt: %v %v", attempt, err)
+		}
+		if attempt, _, err := s.ClassifyOfflineProtectedStockCreate(ctx, key, stockAuthority(), strings.Repeat("0", 64)); err != nil || attempt != OfflineStockCreateConflicting {
+			t.Fatalf("different command digest classified as first attempt: %v %v", attempt, err)
+		}
+		foreign := stockAuthority()
+		foreign.ClientFingerprint = strings.Repeat("0", 64)
+		if attempt, _, err := s.ClassifyOfflineProtectedStockCreate(ctx, key, foreign, stockDigest()); err != nil || attempt != OfflineStockCreateConflicting {
+			t.Fatalf("foreign leaf classified as first attempt: %v %v", attempt, err)
+		}
+		if attempt, _, err := s.ClassifyOfflineProtectedStockCreate(ctx, "not-a-key", stockAuthority(), stockDigest()); !errors.Is(err, ErrStockCreateHandle) || attempt != OfflineStockCreateConflicting {
+			t.Fatalf("malformed key accepted: %v %v", attempt, err)
+		}
+	})
+	t.Run("ordinary confirmed history without binding conflicts", func(t *testing.T) {
+		s := placementFixture(t)
+		plan, binding := stockPlan(t, s, "classify-ordinary")
+		receipt := DispatchReceipt{State: "confirmed", OperationID: "11111111-1111-4111-8111-111111111111", ResourceID: "runner-ordinary"}
+		if _, err := s.ExecuteStockProviderDispatch(ctx, plan, binding, stockAuthority(), stockDigest(), func(context.Context, DispatchPermit) (DispatchReceipt, error) {
+			return receipt, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if attempt, record, err := s.ClassifyOfflineProtectedStockCreate(ctx, plan.Request.Key, stockAuthority(), stockDigest()); err != nil || attempt != OfflineStockCreateConflicting || record.Handle.String() != "" {
+			t.Fatalf("confirmed history without a binding became usable: %v %+v %v", attempt, record, err)
+		}
+	})
+	t.Run("unresolved and committed", func(t *testing.T) {
+		for _, mode := range []string{"unknown", "commit-failed", "committed"} {
+			t.Run(mode, func(t *testing.T) {
+				nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t, nil, nativeJobRetirementFollowUp{
+					dispatchOriginalOnly: func(t *testing.T, s *SQLiteStore, plan ExecutionPlan, host HostBinding,
+						authority StockProviderAuthority, execute func(context.Context, DispatchPermit) (DispatchReceipt, error)) {
+						ctx := context.Background()
+						if err := s.PrepareOfflineStockCreateHandleJournal(ctx); err != nil {
+							t.Fatal(err)
+						}
+						run := execute
+						if mode != "committed" {
+							run = func(ctx context.Context, p DispatchPermit) (DispatchReceipt, error) {
+								receipt, err := execute(ctx, p)
+								if mode == "unknown" {
+									return receipt, errors.New("lost acknowledgment")
+								}
+								if _, terr := s.db.Exec(`CREATE TRIGGER fail_classify_publish BEFORE INSERT ON audit
+WHEN NEW.kind='offline_stock_dispatch_confirmed_with_handle' BEGIN SELECT RAISE(ABORT,'fixture'); END`); terr != nil {
+									t.Fatal(terr)
+								}
+								return receipt, err
+							}
+						}
+						created, dispatchErr := s.ExecuteOfflineProtectedStockDispatch(ctx, plan, host, authority, stockDigest(), run)
+						classify := func() (OfflineStockCreateAttempt, StockCreateHandleRecord) {
+							attempt, record, err := s.ClassifyOfflineProtectedStockCreate(ctx, plan.Request.Key, authority, stockDigest())
+							if err != nil {
+								t.Fatal(err)
+							}
+							return attempt, record
+						}
+						switch mode {
+						case "unknown":
+							if dispatchErr == nil {
+								t.Fatal("lost acknowledgment reported success")
+							}
+							if attempt, record := classify(); attempt != OfflineStockCreateUnresolved || record.Handle.String() != "" {
+								t.Fatalf("unresolved attempt misclassified: %v %+v", attempt, record)
+							}
+						case "commit-failed":
+							if !errors.Is(dispatchErr, ErrDispatchUnknown) {
+								t.Fatal("failed commit reported success", dispatchErr)
+							}
+							if attempt, record := classify(); attempt != OfflineStockCreateUnresolved || record.Handle.String() != "" {
+								t.Fatalf("uncommitted attempt misclassified: %v %+v", attempt, record)
+							}
+						case "committed":
+							if dispatchErr != nil || created.Handle.String() == "" {
+								t.Fatal("protected dispatch failed", dispatchErr)
+							}
+							attempt, record := classify()
+							if attempt != OfflineStockCreateCommitted || record != created {
+								t.Fatalf("committed attempt misclassified: %v %+v", attempt, record)
+							}
+							if attempt, _, err := s.ClassifyOfflineProtectedStockCreate(ctx, plan.Request.Key, authority, strings.Repeat("0", 64)); err != nil || attempt != OfflineStockCreateConflicting {
+								t.Fatalf("conflicting digest on committed attempt: %v", attempt)
+							}
+						}
+						if sqliteSnapshot(t, s).Allocated.Global.Runners != 1 {
+							t.Fatal("classification changed the retained charge")
+						}
+					},
+				})
+			})
+		}
+	})
 }

@@ -428,18 +428,29 @@ func TestNativeStockBridgeUsesActualSourceAndCanonicalCoordinator(t *testing.T) 
 					record.StockInstanceID != "99999999-9999-4999-8999-999999999999" || record.StockSourceIdentity != observed.SourceIdentity() {
 					t.Fatal("committed binding is not the original GARM row and incarnation", record, err)
 				}
-				// A repeated identical command retrieves the same committed
-				// original; CREATE never runs again and no name, label or
-				// current provider listing is consulted. The listing now shows
-				// a same-name replacement and must still be ignored.
+				// A repeated identical command is a safe refusal, never a live
+				// Running claim from history and never another CREATE: stock
+				// GARM persists the response verbatim. The listing now shows a
+				// same-name replacement and must still be ignored, and no
+				// bootstrap metadata is re-read.
 				replaced.Store(true)
 				reads := sourceReads.Load()
-				again, err := facade.CreateStockProvider(context.Background(), b, f.auth)
-				if err != nil || again.ProviderID != result.ProviderID || again.Name != result.Name || again.Status != result.Status {
-					t.Fatal("repeated create did not recover the identical original", again, err)
+				if again, err := facade.CreateStockProvider(context.Background(), b, f.auth); err == nil || again.ProviderID != "" || again.Status != "" {
+					t.Fatal("historical original was presented as a live CREATE", again, err)
 				}
 				if sourceReads.Load() != reads {
-					t.Fatal("recovery reconstructed identity from the current source")
+					t.Fatal("replay re-read the stock source")
+				}
+				// The exact committed handle stays retrievable through the
+				// authorized recovery read, and the durable attempt classifies
+				// as committed rather than absent.
+				commandDigest, err := StockCommandDigest("controller", f.auth.ProviderName, b)
+				if err != nil {
+					t.Fatal(err)
+				}
+				attempt, recovered, err := f.s.ClassifyOfflineProtectedStockCreate(context.Background(), key("controller", bridgePool, b.Name), f.auth, commandDigest)
+				if err != nil || attempt != admission.OfflineStockCreateCommitted || recovered != record {
+					t.Fatal("authorized recovery lost the committed original", attempt, recovered, err)
 				}
 				// A restart reopens the ledger and rebuilds the bridge: the same
 				// original handle is recovered and the binding still names the
@@ -462,12 +473,11 @@ func TestNativeStockBridgeUsesActualSourceAndCanonicalCoordinator(t *testing.T) 
 					t.Fatal(err)
 				}
 				reads = sourceReads.Load()
-				recovered, err := restarted.CreateStockProvider(context.Background(), b, f.auth)
-				if err != nil || recovered.ProviderID != result.ProviderID || recovered.Name != result.Name || recovered.Status != result.Status {
-					t.Fatal("restart did not recover the identical original", recovered, err)
+				if again, err := restarted.CreateStockProvider(context.Background(), b, f.auth); err == nil || again.ProviderID != "" || again.Status != "" {
+					t.Fatal("restart presented the historical original as a live CREATE", again, err)
 				}
 				if sourceReads.Load() != reads {
-					t.Fatal("restart recovery reconstructed identity from the current source")
+					t.Fatal("restart replay re-read the stock source")
 				}
 				retained, err := f.s.LookupStockCreateHandle(context.Background(), f.auth, original)
 				if err != nil || retained != record {
@@ -478,9 +488,15 @@ func TestNativeStockBridgeUsesActualSourceAndCanonicalCoordinator(t *testing.T) 
 					t.Fatal("uncertain or wrong source succeeded")
 				}
 				// No usable handle escapes an uncommitted or unknown original,
-				// and a repeated command never dispatches CREATE again.
-				if again, err := facade.CreateStockProvider(context.Background(), b, f.auth); err == nil || again.ProviderID != "" {
+				// and a repeated command never dispatches CREATE again. An
+				// unresolved or conflicting attempt refuses before any source
+				// read; a never-admitted command stays a legitimate first try.
+				reads := sourceReads.Load()
+				if again, err := facade.CreateStockProvider(context.Background(), b, f.auth); err == nil || again.ProviderID != "" || again.Status != "" {
 					t.Fatal("uncommitted original produced a usable handle", again, err)
+				}
+				if !strings.HasPrefix(mode, "source-") && sourceReads.Load() != reads {
+					t.Fatal("unresolved replay re-read bootstrap metadata")
 				}
 			}
 			f.owner.mu.Lock()

@@ -28,13 +28,17 @@ invent original-preparation evidence and does not modify the prepared gateway.
    scope. Only then is the handle published as the provider ID.
 
 Every uncertain mutation remains charged. A repeated Create is never forwarded
-again; the committed original binding is recovered read-only and returned
-unchanged, so a lost acknowledgment or restart yields the identical handle
-without a second dispatch. A missing, ambiguous or conflicting binding keeps
-the charge and returns no usable handle. Identity is never reconstructed from
-a runner name, labels or a current provider listing, and a recovered handle is
-not presented as proof that an old instance is currently running. Native
-deletion/release is not supplied here.
+again and is never answered with a live Running claim from history: stock GARM
+persists the CREATE response verbatim, and current identity/liveness cannot be
+authenticated on replay, so the wire path returns a safe refusal before any
+source read or dispatch. The durable claim is classified first — absent,
+committed, unresolved or conflicting — and only an absent claim proceeds as a
+legitimate first CREATE. A missing, ambiguous or conflicting binding keeps the
+charge and returns no usable handle. The exact committed handle stays
+retrievable through the authorized recovery read. Identity is never
+reconstructed from a runner name, labels or a current provider listing, and no
+same-name replacement is substituted. Native deletion/release is not supplied
+here.
 
 ## Selection and boundaries
 
