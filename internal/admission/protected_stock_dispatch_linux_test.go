@@ -257,6 +257,13 @@ VALUES(?,?,?,?,?,?,?,? ,?,27)`, strings.Repeat("8", 64), "app", "a", 1000, 1024,
 		if attempt, _, err := s.ClassifyOfflineProtectedStockCreate(ctx, "not-a-key", stockAuthority(), stockDigest()); !errors.Is(err, ErrStockCreateHandle) || attempt != OfflineStockCreateConflicting {
 			t.Fatalf("malformed key accepted: %v %v", attempt, err)
 		}
+		// A cancelled identity is a permanent tombstone, never a first attempt.
+		if _, err := s.CancelUndispatched(ctx, plan.Request); err != nil {
+			t.Fatal(err)
+		}
+		if attempt, _, err := s.ClassifyOfflineProtectedStockCreate(ctx, key, stockAuthority(), stockDigest()); err != nil || attempt != OfflineStockCreateConflicting {
+			t.Fatalf("cancelled identity classified as first attempt: %v %v", attempt, err)
+		}
 	})
 	t.Run("ordinary confirmed history without binding conflicts", func(t *testing.T) {
 		s := placementFixture(t)

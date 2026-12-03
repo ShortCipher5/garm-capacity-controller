@@ -179,6 +179,14 @@ OR EXISTS(SELECT 1 FROM stock_provider_origins WHERE request_key=?)`, key, key, 
 		if checkStockProviderOrigin(tx, plan, &origin) != nil {
 			return nil
 		}
+		// A cancelled identity is a permanent tombstone, never a first attempt.
+		var cancelled bool
+		if tx.QueryRow("SELECT EXISTS(SELECT 1 FROM cancellations WHERE request_key=?)", key).Scan(&cancelled) != nil {
+			return ErrStockCreateHandle
+		}
+		if cancelled {
+			return nil
+		}
 		dispatch, permit, err := dispatchRecord(tx, key)
 		if errors.Is(err, sql.ErrNoRows) {
 			// Charged but never claimed: the one-shot claim is still the only
