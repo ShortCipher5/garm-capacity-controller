@@ -15,6 +15,36 @@ import (
 
 const offlineStockV2CheckpointFormat = "stock-original-charged-checkpoint/v2"
 
+// OfflineStockV2CheckpointScope selects exactly one pre-existing charged
+// original. The caller must obtain all pins independently of the read and
+// independently of the provider request. These values are not authorization.
+type OfflineStockV2CheckpointScope struct {
+	LineageFingerprint   string
+	Authority            StockProviderAuthority
+	PermitID, RequestKey string
+	Host                 HostBinding
+	Handle               stockhandle.Handle
+}
+
+// ReadOfflineStockV2Checkpoint returns only the digest of current, bounded
+// offline ledger evidence for the independently selected original. The
+// complete scope is checked inside the same read as its receipt and charge.
+// This is not a lease, rollback fence, owner proof or permission to mutate;
+// independent callers must read again for each fresh comparison.
+func (s *SQLiteStore) ReadOfflineStockV2Checkpoint(ctx context.Context, scope OfflineStockV2CheckpointScope) ([32]byte, error) {
+	return readOfflineStockV2Checkpoint(ctx, s, offlineStockV2CheckpointScope{
+		Create: stockAdmissionCheckpointScope{
+			LineageFingerprint: scope.LineageFingerprint,
+			Role:               "offline",
+			Authority:          scope.Authority,
+			PermitID:           scope.PermitID,
+			RequestKey:         scope.RequestKey,
+		},
+		Host:   scope.Host,
+		Handle: scope.Handle,
+	})
+}
+
 // offlineStockV2CheckpointScope is independently selected. The full host
 // binding, lineage, and set of originals are comparison pins, not values
 // discovered through the checkpoint.

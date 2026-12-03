@@ -26,28 +26,32 @@ func TestOfflineStockV2CheckpointRequiresExactChargedOriginal(t *testing.T) {
 			if err := s.db.QueryRow("SELECT lineage_id FROM ledger_lineage WHERE id=1").Scan(&lineage); err != nil {
 				t.Fatal(err)
 			}
-			scope := offlineStockV2CheckpointScope{Create: stockAdmissionCheckpointScope{
-				LineageFingerprint: stockAdmissionCheckpointLineage(lineage), Role: "offline",
-				Authority: authority, PermitID: original.PermitID, RequestKey: original.RequestKey,
-			}, Host: host, Handle: original.Handle}
+			scope := OfflineStockV2CheckpointScope{
+				LineageFingerprint: stockAdmissionCheckpointLineage(lineage),
+				Authority:          authority,
+				PermitID:           original.PermitID,
+				RequestKey:         original.RequestKey,
+				Host:               host,
+				Handle:             original.Handle,
+			}
 			if s.runtimeFile == nil {
 				t.Fatal("fixture lacks held ledger")
 			}
-			initial, err := readOfflineStockV2Checkpoint(ctx, s, scope)
+			initial, err := s.ReadOfflineStockV2Checkpoint(ctx, scope)
 			if err != nil || initial == ([32]byte{}) {
 				t.Fatal("exact original did not produce a checkpoint", err)
 			}
 			if err := s.transaction(ctx, func(_ *sql.Tx) error {
-				if got, err := readOfflineStockV2Checkpoint(ctx, s, scope); err != nil || got != initial {
+				if got, err := s.ReadOfflineStockV2Checkpoint(ctx, scope); err != nil || got != initial {
 					t.Fatal("checkpoint needed writer or changed projection", err)
 				}
 				return nil
 			}); err != nil {
 				t.Fatal(err)
 			}
-			refused := func(pin offlineStockV2CheckpointScope) {
+			refused := func(pin OfflineStockV2CheckpointScope) {
 				t.Helper()
-				if got, err := readOfflineStockV2Checkpoint(ctx, s, pin); !errors.Is(err, errStockAdmissionCheckpoint) || got != ([32]byte{}) {
+				if got, err := s.ReadOfflineStockV2Checkpoint(ctx, pin); !errors.Is(err, errStockAdmissionCheckpoint) || got != ([32]byte{}) {
 					t.Fatal("unqualified checkpoint succeeded", err)
 				}
 			}
@@ -55,7 +59,7 @@ func TestOfflineStockV2CheckpointRequiresExactChargedOriginal(t *testing.T) {
 			wrong.Host.ServerKeyFingerprint = strings.Repeat("a", 64)
 			refused(wrong)
 			wrong = scope
-			wrong.Create.LineageFingerprint = strings.Repeat("c", 64)
+			wrong.LineageFingerprint = strings.Repeat("c", 64)
 			refused(wrong)
 			// Keep the original charge; a durable deletion marker cannot
 			// serve as a reconnectable no-intent checkpoint.
