@@ -42,6 +42,42 @@ func TestIncusSetupBridgePrerequisiteReportIsNotMutable(t *testing.T) {
 	}
 }
 
+func TestIncusSetupBridgeAPTHintIsInspectionOnly(t *testing.T) {
+	no := false
+	nonce := strings.Repeat("a", 64)
+	r := Report{Nonce: nonce, Outcome: "observed", State: "pristine_missing_dnsmasq", Version: "6.0.4", Eligible: &no}
+	r.BridgeAPTHint = &BridgeAPTHint{Status: "unverified_local_candidate", Version: "2.91-1+deb13u2", Architecture: "amd64"}
+	if !r.valid("inspect", nonce) || r.Mutable() {
+		t.Fatal("display-only observation should be valid for inspection without offering apply")
+	}
+	r.Outcome = "changed"
+	if r.valid("apply", nonce) {
+		t.Fatal("accepted package hint from apply")
+	}
+	r.Outcome = "observed"
+	r.State = "pristine"
+	if r.valid("inspect", nonce) {
+		t.Fatal("accepted package hint outside the known helper-missing state")
+	}
+	r.State = "pristine_missing_dnsmasq"
+	for _, hint := range []BridgeAPTHint{
+		{Status: "verified", Version: "2.91", Architecture: "amd64"},
+		{Status: "unverified_local_candidate", Version: "2.91", Architecture: "source"},
+		{Status: "unverified_local_candidate", Version: "invalid package version", Architecture: "amd64"},
+		{Status: "local_metadata_unavailable", Version: "2.91"},
+		{Status: "additional_changes_require_review", Architecture: "amd64"},
+	} {
+		r.BridgeAPTHint = &hint
+		if r.valid("inspect", nonce) {
+			t.Fatalf("accepted malformed package hint: %+v", hint)
+		}
+	}
+	r.BridgeAPTHint = &BridgeAPTHint{Status: "local_metadata_unavailable"}
+	if !r.valid("inspect", nonce) {
+		t.Fatal("nonmutating unavailability status must be displayable")
+	}
+}
+
 func TestIncusSetupSSHInspect(t *testing.T) {
 	for _, scenario := range []string{"success", "wrong-pin", "wrong-nonce", "fake-placement", "missing-certificate"} {
 		t.Run(scenario, func(t *testing.T) {
