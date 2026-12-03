@@ -51,3 +51,49 @@ func TestQuotaZeroProofAndNoNativeStateRefused(t *testing.T) {
 		t.Fatal("nil native")
 	}
 }
+
+func TestInstanceIdentityGenerationRules(t *testing.T) {
+	running := func(m map[string]any) {
+		m["status"] = "Running"
+		m["status_code"] = 103
+	}
+	p, m := stoppedFixture(t)
+	id, generation, e := parseInstanceIdentity(encodeStopped(m), p, false)
+	if e != nil || id != "12345678-1234-1234-1234-123456789abc" || generation != "" {
+		t.Fatal("stopped instance without a generation must still identify", id, generation, e)
+	}
+	p, m = stoppedFixture(t)
+	m["config"].(map[string]any)["volatile.uuid.generation"] = "44444444-4444-4444-8444-444444444444"
+	m["expanded_config"] = m["config"]
+	id, generation, e = parseInstanceIdentity(encodeStopped(m), p, false)
+	if e != nil || generation != "44444444-4444-4444-8444-444444444444" {
+		t.Fatal("stopped generation not read", id, generation, e)
+	}
+	p, m = stoppedFixture(t)
+	running(m)
+	if _, _, e = parseInstanceIdentity(encodeStopped(m), p, true); e == nil {
+		t.Fatal("running instance without a generation accepted")
+	}
+	p, m = stoppedFixture(t)
+	running(m)
+	m["config"].(map[string]any)["volatile.uuid.generation"] = "not-a-uuid"
+	m["expanded_config"] = m["config"]
+	if _, _, e = parseInstanceIdentity(encodeStopped(m), p, true); e == nil {
+		t.Fatal("malformed generation accepted")
+	}
+	p, m = stoppedFixture(t)
+	running(m)
+	m["config"].(map[string]any)["volatile.uuid.generation"] = "00000000-0000-0000-0000-000000000000"
+	m["expanded_config"] = m["config"]
+	if _, _, e = parseInstanceIdentity(encodeStopped(m), p, true); e == nil {
+		t.Fatal("nil generation accepted")
+	}
+	p, m = stoppedFixture(t)
+	running(m)
+	m["config"].(map[string]any)["volatile.uuid.generation"] = "44444444-4444-4444-8444-444444444444"
+	m["expanded_config"] = m["config"]
+	id, generation, e = parseInstanceIdentity(encodeStopped(m), p, true)
+	if e != nil || id != "12345678-1234-1234-1234-123456789abc" || generation != "44444444-4444-4444-8444-444444444444" {
+		t.Fatal("running identity not read", id, generation, e)
+	}
+}
