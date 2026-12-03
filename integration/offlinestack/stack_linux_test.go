@@ -37,8 +37,12 @@ import (
 // ledger, managed transport, demand planner, grant issue/redemption, opaque JIT
 // producer and native coordinator are real implementations. The native owner
 // boundary is explicitly a test TLS server: no Incus, ZFS, PID1 or live runner.
+const sharedPoolB = "66666666-6666-4666-8666-666666666666"
+const sharedRepoB = "77777777-7777-4777-8777-777777777777"
+const sharedGroup = "88888888-8888-4888-8888-888888888888"
+
 func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
-	for _, mode := range []string{"retire-evidence-mismatch", "retire-stop-cancel-restart", "retire-success", "retire-release", "retire-stop-ack-lost", "retire-delete-ack-lost", "retire-stop-unknown", "retire-delete-unknown", "success", "grant-result-lost", "journal-ack-lost", "create-ack-lost", "bootstrap-ack-lost", "start-ack-lost"} {
+	for _, mode := range []string{"retire-evidence-mismatch", "retire-stop-cancel-restart", "retire-success", "retire-release", "shared-cap", "retire-stop-ack-lost", "retire-delete-ack-lost", "retire-stop-unknown", "retire-delete-unknown", "success", "grant-result-lost", "journal-ack-lost", "create-ack-lost", "bootstrap-ack-lost", "start-ack-lost"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			const controller = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -54,6 +58,7 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 			}
 			var pending atomic.Bool
 			pool := map[string]any{"id": bridgePool, "repo_id": repository, "provider_name": "stock", "generation": 1, "enabled": true, "max_runners": 1, "min_idle_runners": 0, "tags": []map[string]string{{"name": "linux"}}, "flavor": "small", "image": "prebuilt", "os_type": "linux", "os_arch": "amd64"}
+			poolB := map[string]any{"id": sharedPoolB, "repo_id": sharedRepoB, "provider_name": "stock", "generation": 1, "enabled": true, "max_runners": 1, "min_idle_runners": 0, "tags": []map[string]string{{"name": "linux"}}, "flavor": "small", "image": "prebuilt", "os_type": "linux", "os_arch": "amd64"}
 			instance := map[string]any{"id": "33333333-3333-4333-8333-333333333333", "name": "runner-test", "pool_id": bridgePool, "provider_name": "stock", "agent_id": 123, "status": "creating", "runner_status": "pending"}
 			originalRunner := `{"agentId":123,"agentName":"runner-test","gitHubUrl":"https://github.com/example/disposable","ephemeral":true,"workFolder":"_work","disableUpdate":true}`
 			var credentialReads atomic.Int32
@@ -99,9 +104,11 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 				}
 				switch r.URL.Path {
 				case "/api/v1/pools":
-					json.NewEncoder(w).Encode([]any{pool})
+					json.NewEncoder(w).Encode([]any{pool, poolB})
 				case "/api/v1/pools/" + bridgePool:
 					json.NewEncoder(w).Encode(pool)
+				case "/api/v1/pools/" + sharedPoolB:
+					json.NewEncoder(w).Encode(poolB)
 				case "/api/v1/jobs":
 					json.NewEncoder(w).Encode([]any{map[string]any{"workflow_job_id": 1, "repo_id": repository, "status": "queued", "labels": []string{"linux"}, "created_at": time.Now().Add(-time.Minute), "locked_by": "00000000-0000-0000-0000-000000000000"}})
 				case "/api/v1/instances":
@@ -130,10 +137,28 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			if e = f.s.ReplaceBrokerPolicy(ctx, admission.BrokerPolicy{Repositories: []admission.BrokerRepositoryPolicy{{ID: repository, Weight: 1, MaxRunners: 1, Pools: []admission.BrokerPoolPolicy{{ID: bridgePool, MaxRunners: 1}}}}}); e != nil {
+			brokerPolicy := admission.BrokerPolicy{Repositories: []admission.BrokerRepositoryPolicy{{ID: repository, Weight: 1, MaxRunners: 1, Pools: []admission.BrokerPoolPolicy{{ID: bridgePool, MaxRunners: 1}}}}}
+			if mode == "shared-cap" {
+				ownershipB := stockidentity.Configuration{Endpoint: stock.URL, Provider: "stock", Pool: sharedPoolB, TLS: trust, ManagedServerKeyPin: ownership.ManagedServerKeyPin, ManagedControllerID: controller}
+				observedB, err := stockidentity.Observe(ctx, ownershipB)
+				if err != nil {
+					t.Fatal(err)
+				}
+				authorityB := admission.StockProviderAuthority{Controller: controller, PoolID: sharedPoolB, ProviderName: "stock", ClientFingerprint: f.auth.ClientFingerprint}
+				if _, err = f.s.RegisterBrokerPoolProfile(ctx, admission.BrokerPoolProfileRequest{SourceIdentity: observedB.SourceIdentity(), SizeProfile: "small", Authority: authorityB, Execution: execution}, observedB, map[int64]nativeapi.Policy{f.config.DomainBindingSequence: f.config.Policy}); err != nil {
+					t.Fatal(err)
+				}
+				brokerPolicy.Repositories = append(brokerPolicy.Repositories, admission.BrokerRepositoryPolicy{ID: sharedRepoB, Weight: 1, MaxRunners: 1, Pools: []admission.BrokerPoolPolicy{{ID: sharedPoolB, MaxRunners: 1}}})
+				brokerPolicy.Groups = []admission.ServerGroup{{ID: sharedGroup, Name: "shared cap", Hosts: []string{"a"}, Repositories: []string{repository, sharedRepoB}, Pools: []string{}, Limit: admission.Resources{CPU: 1000, RAM: 1024, Runners: 1}}}
+			}
+			if e = f.s.ReplaceBrokerPolicy(ctx, brokerPolicy); e != nil {
 				t.Fatal(e)
 			}
-			demand, e := garmapi.NewManagedDemand(stock.URL, ownership.ManagedServerKeyPin, controller, trust, []string{"stock"}, []string{repository})
+			demandRepos := []string{repository}
+			if mode == "shared-cap" {
+				demandRepos = append(demandRepos, sharedRepoB)
+			}
+			demand, e := garmapi.NewManagedDemand(stock.URL, ownership.ManagedServerKeyPin, controller, trust, []string{"stock"}, demandRepos)
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -167,6 +192,30 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 			if e != nil || len(again.Grants) != 0 || len(again.Plan.CoveredByGrant) != 1 {
 				t.Fatalf("pregrant replay duplicated capacity: %+v %v", again, e)
 			}
+			authorityB := admission.StockProviderAuthority{Controller: controller, PoolID: sharedPoolB, ProviderName: "stock", ClientFingerprint: f.auth.ClientFingerprint}
+			executionB := execution
+			executionB.Name = "runner-b"
+			issueB := func() error {
+				state, err := f.s.ReadBrokerGrantState(ctx)
+				if err != nil {
+					return err
+				}
+				host, err := f.s.LookupHostBinding(ctx, "a")
+				if err != nil {
+					return err
+				}
+				spec := admission.BrokerGrantSpec{Authority: authorityB, Host: "a", HostBindingSequence: host.Sequence, Resources: admission.Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}, Execution: execution, ExpiresAt: time.Now().Add(time.Hour)}
+				evidenceAt := time.Now().UTC()
+				_, err = f.s.IssueBrokerGrants(ctx, admission.BrokerGrantBatch{ID: strings.Repeat("9", 64), ExpectedSequence: state.Sequence, PolicyRevision: state.Policy.Revision, EvidenceNotBefore: &evidenceAt, Grants: []admission.BrokerGrantSpec{spec}})
+				return err
+			}
+			if mode == "shared-cap" {
+				// Repo B is denied by our durable shared cap while repo A's grant
+				// holds the only slot - before any GitHub or GARM scheduling.
+				if err := issueB(); err == nil {
+					t.Fatal("shared cap admitted repo B while repo A held the slot")
+				}
+			}
 			pending.Store(true)
 			policy := stockjit.Policy{MetadataURL: "https://stock.invalid/api/v1/metadata", ControllerID: controller, PoolID: bridgePool, GitHubURL: "https://github.com/example/disposable"}
 			metadata, e := stockjit.NewManaged(ctx, policy, ownership)
@@ -193,7 +242,7 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 			} else {
 				result, e = facade().CreateStockProvider(ctx, b, f.auth)
 			}
-			success := strings.HasPrefix(mode, "retire-") || mode == "success" || mode == "grant-result-lost" || mode == "journal-ack-lost"
+			success := strings.HasPrefix(mode, "retire-") || mode == "shared-cap" || mode == "success" || mode == "grant-result-lost" || mode == "journal-ack-lost"
 			if success {
 				if e != nil || result.Status != common.InstanceRunning {
 					t.Fatal("complete offline path failed", e)
@@ -215,6 +264,13 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 				linked, e := f.s.LookupNativeRunnerBinding(ctx, permit)
 				if e != nil || linked.Runner.RunnerID != 123 || linked.StockSourceIdentity != observed.SourceIdentity() {
 					t.Fatal("durable native runner linkage missing", e)
+				}
+			}
+			if mode == "shared-cap" {
+				// A's CREATE redeemed the grant into a reservation; repo B is
+				// still denied by the same durable shared cap.
+				if err := issueB(); err == nil {
+					t.Fatal("shared cap admitted repo B while repo A's runner held the slot")
 				}
 			}
 			reopen()
@@ -265,10 +321,10 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 					}
 				}
 				observeTerminal(t, &f, repository, permit, reopen)
-				if strings.HasPrefix(mode, "retire-") {
+				if strings.HasPrefix(mode, "retire-") || mode == "shared-cap" {
 					exerciseRetirement(t, &f, permit, reopen)
 				}
-				if mode == "retire-release" {
+				if mode == "retire-release" || mode == "shared-cap" {
 					// The exact original runner and its storage are proven
 					// retired: the slot is released exactly once, the tombstone
 					// survives restart, and a retry never double-credits.
@@ -292,14 +348,35 @@ func TestOfflineManagedDemandThroughNativeCreationAndRestart(t *testing.T) {
 					if err != nil || tombstone != release {
 						t.Fatal("restart lost the release tombstone", tombstone, err)
 					}
+					if mode == "shared-cap" {
+						// The released slot is reusable exactly once: repo B's
+						// grant now succeeds and its placement takes the slot on
+						// a distinct runner, never a second credit.
+						if err := issueB(); err != nil {
+							t.Fatal("released slot was not reusable by repo B", err)
+						}
+						keySum := sha256.Sum256([]byte(controller + "\x00" + sharedPoolB + "\x00" + executionB.Name))
+						planB, err := f.s.AdmitStockProviderPlacement(ctx, admission.PlacementRequest{Key: hex.EncodeToString(keySum[:]), Pool: sharedPoolB, Resources: admission.Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}, Execution: executionB, Hosts: []string{"a"}, Strategy: "first_fit"}, authorityB, strings.Repeat("a", 64))
+						if err != nil || planB.Replay || planB.Request.Pool != sharedPoolB || planB.Execution.Name != "runner-b" {
+							t.Fatal("repo B did not take the released slot on a distinct runner", planB, err)
+						}
+						if err := issueB(); err == nil {
+							t.Fatal("released slot credited twice")
+						}
+					}
 				}
 			}
 			state, e := f.s.ReadBrokerGrantState(ctx)
 			wantRunners := int64(1)
+			wantGrants := 1
 			if mode == "retire-release" {
 				wantRunners = 0
 			}
-			if e != nil || state.Allocated.Global.Runners != wantRunners || len(state.Grants) != 1 {
+			if mode == "shared-cap" {
+				// Repo B's reservation holds the one slot; both grants are consumed.
+				wantGrants = 2
+			}
+			if e != nil || state.Allocated.Global.Runners != wantRunners || len(state.Grants) != wantGrants {
 				t.Fatal("restart released or duplicated capacity", e, state.Allocated)
 			}
 		})
