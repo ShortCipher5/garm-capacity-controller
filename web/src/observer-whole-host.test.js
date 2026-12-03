@@ -120,8 +120,9 @@ test("actual dashboard clears a held whole-host sample at the earlier lease dead
   const ids = Object.fromEntries([...html.matchAll(/ id="([^"]+)"/g)].map(m => [m[1], item()]));
   ids.token.value = "ab".repeat(32);
   ids.auto.checked = false;
-  const at = new Date().toISOString();
-  const lease = new Date(Date.now() + 12000).toISOString();
+  const serverAt = Date.UTC(2026, 0, 1);
+  const at = new Date(serverAt).toISOString();
+  const lease = new Date(serverAt + 12000).toISOString();
   let withdrawn = false, requests = 0, elapsed = 0, wallElapsed = 0, onVisible;
   const timers = [];
   vm.runInNewContext(js, {
@@ -144,7 +145,7 @@ test("actual dashboard clears a held whole-host sample at the earlier lease dead
   await ids.refresh.click();
   assert.match(ids.headroom.children[0].textContent, /RAM available 40 MiB/);
   assert.equal(timers.length, 1);
-  assert.ok(timers[0].ms > 0 && timers[0].ms <= 12000);
+  assert.equal(timers[0].ms, 12000);
   wallElapsed = 12000;
   onVisible(); // Simulate suspend: monotonic time and timers did not advance.
   assert.match(ids.headroom.children[0].textContent, /No current measurement/);
