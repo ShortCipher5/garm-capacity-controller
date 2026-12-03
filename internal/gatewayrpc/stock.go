@@ -14,6 +14,13 @@ import (
 	common "github.com/cloudbase/garm-provider-common/params"
 )
 
+const (
+	legacyStockCreatePath = "/v1/stock/create"
+	// NativeStockCreatePath is reserved for the explicitly offline native
+	// composition. A legacy client or server cannot cross into this CREATE.
+	NativeStockCreatePath = "/v1/stock/native-original/create"
+)
+
 // StockScope is administrator-owned configuration, not request JSON. Stock
 // leaves must be separate from ALL prepared/provider/source leaves on the service.
 type StockScope struct {
@@ -113,7 +120,11 @@ func (h *StockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusForbidden)
 		return
 	}
-	if r.Method != http.MethodPost || r.URL.Path != "/v1/stock/create" || r.URL.RawQuery != "" {
+	path := legacyStockCreatePath
+	if h.native != nil {
+		path = NativeStockCreatePath
+	}
+	if r.Method != http.MethodPost || r.URL.Path != path || r.URL.RawQuery != "" || (h.native != nil && (r.URL.EscapedPath() != path || r.URL.ForceQuery)) {
 		fail(http.StatusNotFound)
 		return
 	}
@@ -153,20 +164,42 @@ func (h *StockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(result)
 }
 
-// CreateStockProvider is explicitly selected by the stock plugin. A transport
-// error is unknown, never authorization to retry a physical create. The ledger
-// handles repeated identical calls; the HTTP client performs no automatic retry.
-// The only accepted provider identity is the opaque original handle the gateway
-// committed before answering; a bare runner name is never a usable result.
+// CreateStockProvider retains the existing direct-Incus stock-provider-v1
+// contract. A transport error is unknown, never permission to retry a CREATE.
 func (c *Client) CreateStockProvider(ctx context.Context, b common.BootstrapInstance) (common.ProviderInstance, error) {
-	var result common.ProviderInstance
-	if err := c.call(ctx, "/v1/stock/create", b, &result); err != nil {
+	result, err := c.stockCreate(ctx, legacyStockCreatePath, b)
+	if err != nil {
 		return common.ProviderInstance{}, err
 	}
-	if result.Name != b.Name || result.ProviderID == b.Name || result.Status != common.InstanceRunning || result.OSType != b.OSType || result.OSArch != b.OSArch || len(result.ProviderFault) != 0 {
+	if result.ProviderID != b.Name {
+		return common.ProviderInstance{}, ErrUnavailable
+	}
+	return result, nil
+}
+
+// CreateNativeStockProvider is the distinct offline protected native contract.
+// Only a committed opaque original handle can identify a successful response;
+// neither a legacy name nor a retry on the legacy route is accepted.
+func (c *Client) CreateNativeStockProvider(ctx context.Context, b common.BootstrapInstance) (common.ProviderInstance, error) {
+	result, err := c.stockCreate(ctx, NativeStockCreatePath, b)
+	if err != nil {
+		return common.ProviderInstance{}, err
+	}
+	if result.ProviderID == b.Name {
 		return common.ProviderInstance{}, ErrUnavailable
 	}
 	if _, err := stockhandle.Parse(result.ProviderID); err != nil {
+		return common.ProviderInstance{}, ErrUnavailable
+	}
+	return result, nil
+}
+
+func (c *Client) stockCreate(ctx context.Context, path string, b common.BootstrapInstance) (common.ProviderInstance, error) {
+	var result common.ProviderInstance
+	if err := c.call(ctx, path, b, &result); err != nil {
+		return common.ProviderInstance{}, err
+	}
+	if result.Name != b.Name || result.Status != common.InstanceRunning || result.OSType != b.OSType || result.OSArch != b.OSArch || len(result.ProviderFault) != 0 {
 		return common.ProviderInstance{}, ErrUnavailable
 	}
 	return result, nil

@@ -4,11 +4,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"encoding/json"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
+	common "github.com/cloudbase/garm-provider-common/params"
 )
 
 func TestStockSeparateLeafAndExactPoolWire(t *testing.T) {
@@ -49,12 +54,13 @@ func TestStockSeparateLeafAndExactPoolWire(t *testing.T) {
 	defer client.Close()
 	input := bootstrap()
 	input.RepoURL = "https://github.com/example/disposable"
-	// The direct-Incus facade can only publish the bare runner name, which is
-	// not an original-identity handle: the stock wire refuses it every time,
-	// while the ledger still never redispatches the replayed command.
+	if _, e = client.CreateNativeStockProvider(context.Background(), input); e == nil || b.creates.Load() != 0 {
+		t.Fatal("native CREATE crossed into the legacy handler", e)
+	}
 	for i := 0; i < 2; i++ {
-		if _, e = client.CreateStockProvider(context.Background(), input); e == nil {
-			t.Fatal("name-published stock identity escaped the wire")
+		result, e := client.CreateStockProvider(context.Background(), input)
+		if e != nil || result.ProviderID != input.Name {
+			t.Fatal("legacy wire did not return the original named response", e)
 		}
 	}
 	if b.creates.Load() != 1 {
@@ -75,5 +81,51 @@ func TestStockSeparateLeafAndExactPoolWire(t *testing.T) {
 	}
 	if _, e = client.Create(context.Background(), input); e == nil {
 		t.Fatal("stock listener exposed prepared path")
+	}
+}
+
+func TestStockCreateClientPinsRouteAndResponseShape(t *testing.T) {
+	b := bootstrap()
+	handle, err := stockhandle.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, path, id string
+		native, ok     bool
+	}{
+		{"legacy accepts name", legacyStockCreatePath, b.Name, false, true},
+		{"legacy refuses handle", legacyStockCreatePath, handle.String(), false, false},
+		{"native accepts handle", NativeStockCreatePath, handle.String(), true, true},
+		{"native refuses name", NativeStockCreatePath, b.Name, true, false},
+		{"native refuses malformed handle", NativeStockCreatePath, handle.String() + "=", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server, credentials, _ := rpcTLSRolesFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.Method != http.MethodPost || r.URL.RequestURI() != tc.path {
+					t.Error("request crossed into the wrong CREATE route")
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if err := json.NewEncoder(w).Encode(common.ProviderInstance{ProviderID: tc.id, Name: b.Name, Status: common.InstanceRunning, OSType: b.OSType, OSArch: b.OSArch}); err != nil {
+					t.Error(err)
+				}
+			}))
+			client, err := NewClient(server.URL, credentials)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			create := client.CreateStockProvider
+			if tc.native {
+				create = client.CreateNativeStockProvider
+			}
+			result, err := create(t.Context(), b)
+			if calls.Load() != 1 || (err == nil) != tc.ok || tc.ok && result.ProviderID != tc.id || !tc.ok && result.ProviderID != "" {
+				t.Fatalf("unexpected response or fallback: %v / %q / %d calls", err, result.ProviderID, calls.Load())
+			}
+		})
 	}
 }

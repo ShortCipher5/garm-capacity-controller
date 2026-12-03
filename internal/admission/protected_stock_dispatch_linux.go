@@ -165,7 +165,8 @@ func (s *SQLiteStore) ClassifyOfflineProtectedStockCreate(ctx context.Context, k
 			var extra bool
 			if tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM reservations WHERE request_key=?)
 OR EXISTS(SELECT 1 FROM dispatches WHERE reservation_key=?)
-OR EXISTS(SELECT 1 FROM stock_provider_origins WHERE request_key=?)`, key, key, key).Scan(&extra) != nil {
+OR EXISTS(SELECT 1 FROM stock_provider_origins WHERE request_key=?)
+OR EXISTS(SELECT 1 FROM cancellations WHERE request_key=?)`, key, key, key, key).Scan(&extra) != nil {
 				return ErrStockCreateHandle
 			}
 			if !extra {
@@ -214,6 +215,9 @@ OR EXISTS(SELECT 1 FROM stock_provider_origins WHERE request_key=?)`, key, key, 
 	})
 	if err != nil {
 		return OfflineStockCreateConflicting, StockCreateHandleRecord{}, err
+	}
+	if deadline, ok := ctx.Deadline(); ctx.Err() != nil || (ok && !time.Now().Before(deadline)) {
+		return OfflineStockCreateConflicting, StockCreateHandleRecord{}, ErrStockCreateHandle
 	}
 	return attempt, record, nil
 }

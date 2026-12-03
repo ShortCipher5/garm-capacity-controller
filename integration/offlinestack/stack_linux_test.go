@@ -306,7 +306,7 @@ func verifyScopedNativeStockTLS(t *testing.T, ctx context.Context, f nativeBridg
 	if err != nil {
 		t.Fatal(err)
 	}
-	routes.Handle("/v1/stock/create", stock)
+	routes.Handle(gatewayrpc.NativeStockCreatePath, stock)
 	routes.Handle("/", ordinary)
 
 	before, err := f.s.ReadBrokerGrantState(ctx)
@@ -322,8 +322,9 @@ func verifyScopedNativeStockTLS(t *testing.T, ctx context.Context, f nativeBridg
 		leaf       *tls.Config
 		bootstrap  common.BootstrapInstance
 	}{
-		{"wrong pool", "/v1/stock/create", stockLeaf, wrongPool},
-		{"ordinary leaf on stock", "/v1/stock/create", ordinaryLeaf, boot},
+		{"wrong pool", gatewayrpc.NativeStockCreatePath, stockLeaf, wrongPool},
+		{"ordinary leaf on stock", gatewayrpc.NativeStockCreatePath, ordinaryLeaf, boot},
+		{"legacy path on native-only bridge", "/v1/stock/create", stockLeaf, boot},
 		{"stock leaf on prepared", "/v1/create", stockLeaf, boot},
 		{"disabled ordinary CREATE", "/v1/create", ordinaryLeaf, boot},
 	}
@@ -367,7 +368,7 @@ func verifyScopedNativeStockTLS(t *testing.T, ctx context.Context, f nativeBridg
 		t.Fatal(err)
 	}
 	defer client.Close()
-	result, err := client.CreateStockProvider(ctx, boot)
+	result, err := client.CreateNativeStockProvider(ctx, boot)
 	if err != nil || result.Status != common.InstanceRunning {
 		t.Fatal("exact enrolled stock leaf did not traverse the protected dispatch", err)
 	}
