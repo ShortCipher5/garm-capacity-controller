@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"time"
 )
@@ -394,8 +395,44 @@ func (s *SQLiteStore) IssueBrokerGrants(ctx context.Context, b BrokerGrantBatch)
 	return s.issueBrokerGrants(ctx, b, 100000)
 }
 
+// BrokerGrantIssuanceDiagnostic is an in-process observation of a refused
+// offline transaction, never an admission receipt, a job binding or a wire error.
+type BrokerGrantIssuanceDiagnostic uint8
+
+const (
+	BrokerGrantNoDiagnostic BrokerGrantIssuanceDiagnostic = iota
+	// BrokerGrantNamedGroupRunnerLimit means the named group's runner count
+	// was the only failing capacity predicate for this one grant at that snapshot.
+	BrokerGrantNamedGroupRunnerLimit
+)
+
+// IssueBrokerGrantsWithDiagnostic applies the same rules as IssueBrokerGrants.
+// The trusted offline caller receives an optional typed refusal for a new
+// single-grant batch; generic errors and all existing callers are unchanged.
+// A refusal writes no diagnostics, charges or history. It identifies a capacity
+// predicate at that instant; it does not certify that persistence would
+// succeed or predict a decision against a different snapshot.
+func (s *SQLiteStore) IssueBrokerGrantsWithDiagnostic(ctx context.Context, b BrokerGrantBatch) ([]BrokerGrant, BrokerGrantIssuanceDiagnostic, error) {
+	if s == nil || ctx == nil {
+		return nil, BrokerGrantNoDiagnostic, ErrBrokerGrant
+	}
+	var diagnostic BrokerGrantIssuanceDiagnostic
+	grants, err := s.issueBrokerGrantsObserved(ctx, b, 100000, &diagnostic)
+	if diagnostic != BrokerGrantNoDiagnostic {
+		deadline, bounded := ctx.Deadline()
+		if err != ErrBrokerGrant || s.closed.Load() || s.poisoned.Load() || ctx.Err() != nil || (bounded && !time.Now().Before(deadline)) {
+			diagnostic = BrokerGrantNoDiagnostic
+		}
+	}
+	return grants, diagnostic, err
+}
+
 // A lower internal bound is used by boundary regression tests, never by ingress.
 func (s *SQLiteStore) issueBrokerGrants(ctx context.Context, b BrokerGrantBatch, historyLimit int) ([]BrokerGrant, error) {
+	return s.issueBrokerGrantsObserved(ctx, b, historyLimit, nil)
+}
+
+func (s *SQLiteStore) issueBrokerGrantsObserved(ctx context.Context, b BrokerGrantBatch, historyLimit int, diagnostic *BrokerGrantIssuanceDiagnostic) ([]BrokerGrant, error) {
 	if historyLimit < 1 || historyLimit > 100000 {
 		return nil, ErrBrokerGrant
 	}
@@ -499,6 +536,15 @@ func (s *SQLiteStore) issueBrokerGrants(ctx context.Context, b BrokerGrantBatch,
 		if e != nil {
 			return e
 		}
+		placementFits := func(g BrokerGrantSpec) bool {
+			host, ok := config.Hosts[g.Host]
+			pool, pok := config.Pools[g.Authority.PoolID]
+			binding, bok := bindings[g.Host]
+			return ok && pok && bok && binding.Sequence == g.HostBindingSequence && contains(pool.Hosts, g.Host) &&
+				host.Mode == "enabled" && host.Healthy && g.ExpiresAt.After(now) && !g.ExpiresAt.After(now.Add(24*time.Hour)) &&
+				fits(allocated.Global, g.Resources, config.Global) && fits(allocated.Hosts[g.Host], g.Resources, host.Budget) &&
+				fits(allocated.Pools[g.Authority.PoolID], g.Resources, pool.Budget)
+		}
 		expires := b.Grants[0].ExpiresAt
 		for _, g := range b.Grants {
 			if g.ExpiresAt.Before(expires) {
@@ -506,13 +552,25 @@ func (s *SQLiteStore) issueBrokerGrants(ctx context.Context, b BrokerGrantBatch,
 			}
 			id := g.Authority.PoolID
 			if !shared.permitsCharge(id, g.Resources, g.Resources.Runners, allocated.Pools[id].Runners) ||
-				!shared.permitsExecution(id, g.Execution, &g.Authority) || !shared.permitsGroup(id, g.Host, allocated, g.Resources) || !shared.permitsHost(id, g.Host, g.HostBindingSequence, config) {
+				!shared.permitsExecution(id, g.Execution, &g.Authority) {
 				return ErrBrokerGrant
 			}
-			host, ok := config.Hosts[g.Host]
-			pool, pok := config.Pools[g.Authority.PoolID]
-			binding, bok := bindings[g.Host]
-			if !ok || !pok || !bok || binding.Sequence != g.HostBindingSequence || !contains(pool.Hosts, g.Host) || host.Mode != "enabled" || !host.Healthy || !g.ExpiresAt.After(now) || g.ExpiresAt.After(now.Add(24*time.Hour)) || !fits(allocated.Global, g.Resources, config.Global) || !fits(allocated.Hosts[g.Host], g.Resources, host.Budget) || !fits(allocated.Pools[g.Authority.PoolID], g.Resources, pool.Budget) {
+			if !shared.permitsGroup(id, g.Host, allocated, g.Resources) {
+				if diagnostic != nil && len(b.Grants) == 1 && shared.permitsHost(id, g.Host, g.HostBindingSequence, config) &&
+					placementFits(g) && namedGroupRunnerLimitOnly(shared, g, allocated) {
+					// A long read, expiry, or a backwards clock jump must not
+					// turn a now-ambiguous refusal into positive attribution.
+					checkedAt := s.now()
+					if !checkedAt.Before(now) && g.ExpiresAt.After(checkedAt) && sqliteObservationsFresh(config, checkedAt) {
+						*diagnostic = BrokerGrantNamedGroupRunnerLimit
+					}
+				}
+				return ErrBrokerGrant
+			}
+			if !shared.permitsHost(id, g.Host, g.HostBindingSequence, config) {
+				return ErrBrokerGrant
+			}
+			if !placementFits(g) {
 				return ErrDenied
 			}
 			h, p := allocated.Hosts[g.Host], allocated.Pools[g.Authority.PoolID]
@@ -559,6 +617,28 @@ func (s *SQLiteStore) issueBrokerGrants(ctx context.Context, b BrokerGrantBatch,
 	}
 	return result, nil
 }
+
+// namedGroupRunnerLimitOnly runs only after the existing group guard rejected.
+// Use the same membership, charge sum and fit algebra as group admission,
+// removing just the runner-count limit for the diagnostic counterfactual.
+func namedGroupRunnerLimitOnly(shared *sharedAdmission, g BrokerGrantSpec, allocated Allocations) bool {
+	if shared == nil || shared.groups == nil {
+		return false
+	}
+	id := shared.groups.byHost[g.Host]
+	group, ok := shared.groups.groups[id]
+	if id == "" || !ok || shared.groups.byPool[g.Authority.PoolID] != id {
+		return false
+	}
+	used, ok := group.Charged(allocated)
+	if !ok || fitsBounded(used.Runners, g.Resources.Runners, group.Limit.Runners) {
+		return false
+	}
+	relaxed := group.Limit
+	relaxed.Runners = math.MaxInt64
+	return fits(used, g.Resources, relaxed)
+}
+
 func brokerGrantID(batch string, index int) string {
 	h := sha256.Sum256([]byte(fmt.Sprintf("%s:%d", batch, index)))
 	return hex.EncodeToString(h[:])
