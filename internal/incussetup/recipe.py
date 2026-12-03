@@ -126,6 +126,23 @@ def mark_missing_packages(cache):
             p.mark_install(auto_fix=False, auto_inst=True)
 
 
+def native_architecture():
+    # The reviewed bridge plan binds the host's native package architecture.
+    # An unestablishable value is unknown, never a guessed default.
+    p = subprocess.run(["/usr/bin/dpkg", "--print-architecture"], env=ENV,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, timeout=10, check=False)
+    if p.returncode != 0 or not 0 < len(p.stdout) <= 64:
+        raise Unknown()
+    try:
+        arch = p.stdout.decode("ascii").strip()
+    except UnicodeDecodeError:
+        raise Unknown()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", arch) or arch in ("all", "any", "native", "source"):
+        raise Unknown()
+    return arch
+
+
 def candidate():
     # python3-apt uses the existing, signed distro cache. Never add keys, edit
     # apt sources, refresh a suite, or upgrade a working daemon here.
@@ -505,6 +522,15 @@ def main(args):
     reply = dict(zip(("outcome", "state", "server_version"), result))
     if bridge_hint is not None:
         reply["bridge_apt_hint"] = bridge_hint
+    if mode == "inspect" and result[1] == "pristine_missing_dnsmasq":
+        # Bind the exact daemon identity and native architecture for a later
+        # reviewed bridge dependency plan. Read-only; still never eligible.
+        env = api("")["environment"]
+        fingerprint = env.get("certificate_fingerprint", "")
+        if not re.fullmatch(r"[0-9a-f]{64}", fingerprint) or env.get("server_version") != result[2]:
+            raise Unknown()
+        reply["server_certificate_sha256"] = fingerprint
+        reply["native_architecture"] = native_architecture()
     if result[1] == "configured":
         env = api("")["environment"]
         fingerprint = env.get("certificate_fingerprint", "")

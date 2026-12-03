@@ -28,14 +28,32 @@ func signer(t *testing.T) ssh.Signer {
 func TestIncusSetupBridgePrerequisiteReportIsNotMutable(t *testing.T) {
 	no := false
 	nonce := strings.Repeat("a", 64)
-	report := Report{Nonce: nonce, Outcome: "observed", State: "pristine_missing_dnsmasq", Version: "6.0.4", Eligible: &no}
+	report := Report{Nonce: nonce, Outcome: "observed", State: "pristine_missing_dnsmasq", Version: "6.0.4", Eligible: &no,
+		Certificate: strings.Repeat("b", 64), NativeArchitecture: "amd64"}
 	if !report.valid("inspect", nonce) || report.Mutable() {
 		t.Fatal("missing bridge helper must be a valid observation but not an approved setup")
 	}
+	for _, bare := range []Report{
+		{Nonce: nonce, Outcome: "observed", State: "pristine_missing_dnsmasq", Version: "6.0.4", Eligible: &no},
+		{Nonce: nonce, Outcome: "observed", State: "pristine_missing_dnsmasq", Version: "6.0.4", Eligible: &no,
+			Certificate: strings.Repeat("b", 64), NativeArchitecture: "all"},
+		{Nonce: nonce, Outcome: "observed", State: "pristine_missing_dnsmasq", Version: "6.0.4", Eligible: &no,
+			Certificate: "not-hex", NativeArchitecture: "amd64"},
+	} {
+		if bare.valid("inspect", nonce) {
+			t.Fatal("bridge observation without the exact daemon identity and native architecture")
+		}
+	}
 	report.Outcome = "changed"
+	report.Certificate, report.NativeArchitecture = "", ""
 	if !report.valid("apply", nonce) || report.Mutable() {
 		t.Fatal("missing bridge helper after approval must report changed without making it mutable")
 	}
+	report.Outcome = "observed"
+	if report.valid("inspect", nonce) {
+		t.Fatal("inspection must bind the daemon identity and native architecture")
+	}
+	report.Outcome = "changed"
 	report.Version = ""
 	if report.valid("apply", nonce) {
 		t.Fatal("installed-but-unconfigured state needs a daemon version")
@@ -45,12 +63,14 @@ func TestIncusSetupBridgePrerequisiteReportIsNotMutable(t *testing.T) {
 func TestIncusSetupBridgeAPTHintIsInspectionOnly(t *testing.T) {
 	no := false
 	nonce := strings.Repeat("a", 64)
-	r := Report{Nonce: nonce, Outcome: "observed", State: "pristine_missing_dnsmasq", Version: "6.0.4", Eligible: &no}
+	r := Report{Nonce: nonce, Outcome: "observed", State: "pristine_missing_dnsmasq", Version: "6.0.4", Eligible: &no,
+		Certificate: strings.Repeat("b", 64), NativeArchitecture: "amd64"}
 	r.BridgeAPTHint = &BridgeAPTHint{Status: "unverified_local_candidate", Version: "2.91-1+deb13u2", Architecture: "amd64"}
 	if !r.valid("inspect", nonce) || r.Mutable() {
 		t.Fatal("display-only observation should be valid for inspection without offering apply")
 	}
 	r.Outcome = "changed"
+	r.Certificate, r.NativeArchitecture = "", ""
 	if r.valid("apply", nonce) {
 		t.Fatal("accepted package hint from apply")
 	}
@@ -60,6 +80,7 @@ func TestIncusSetupBridgeAPTHintIsInspectionOnly(t *testing.T) {
 		t.Fatal("accepted package hint outside the known helper-missing state")
 	}
 	r.State = "pristine_missing_dnsmasq"
+	r.Certificate, r.NativeArchitecture = strings.Repeat("b", 64), "amd64"
 	for _, hint := range []BridgeAPTHint{
 		{Status: "verified", Version: "2.91", Architecture: "amd64"},
 		{Status: "unverified_local_candidate", Version: "2.91", Architecture: "source"},

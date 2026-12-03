@@ -220,23 +220,56 @@ class RecipeTests(unittest.TestCase):
               patch.object(recipe.os.path, "exists", return_value=True),
               patch.object(recipe, "api", side_effect=paths.__getitem__),
               patch.object(shutil, "which", return_value=None),
+              patch.object(recipe, "native_architecture", return_value="amd64"),
               patch.object(recipe, "read_bridge_apt_hint", return_value=hint) as read):
             with contextlib.redirect_stdout(io.StringIO()) as stdout:
                 recipe.main(["inspect", "", "", nonce])
             report = json.loads(stdout.getvalue())
             self.assertEqual(report["bridge_apt_hint"], hint)
             self.assertEqual(report["state"], "pristine_missing_dnsmasq")
+            self.assertEqual(report["server_certificate_sha256"], "a" * 64)
+            self.assertEqual(report["native_architecture"], "amd64")
             self.assertEqual(report["nonce"], nonce)
             self.assertIs(report["placement_eligible"], False)
             self.assertNotIn("review_digest", report)
-            self.assertNotIn("server_certificate_sha256", report)
             read.assert_called_once_with()
             read.reset_mock()
             with (patch.object(recipe, "apply", return_value=("changed", "pristine_missing_dnsmasq", "6.0.4")),
                   contextlib.redirect_stdout(io.StringIO()) as stdout):
                 recipe.main(["apply", "pristine", "6.0.4", nonce])
-            self.assertNotIn("bridge_apt_hint", json.loads(stdout.getvalue()))
+            reply = json.loads(stdout.getvalue())
+            self.assertNotIn("bridge_apt_hint", reply)
+            self.assertNotIn("server_certificate_sha256", reply)
+            self.assertNotIn("native_architecture", reply)
             read.assert_not_called()
+
+    def test_bridge_observation_requires_the_exact_daemon_identity(self):
+        paths, _ = pristine_host_api()
+        nonce = "1" * 64
+        with (patch.object(recipe.os, "geteuid", return_value=0),
+              patch.object(recipe, "os_supported", return_value=True),
+              patch.object(recipe.os.path, "exists", return_value=True),
+              patch.object(recipe, "api", side_effect=paths.__getitem__),
+              patch.object(shutil, "which", return_value=None),
+              patch.object(recipe, "native_architecture", return_value="amd64"),
+              patch.object(recipe, "read_bridge_apt_hint",
+                           return_value={"status": "local_metadata_unavailable"})):
+            with self.assertRaises(recipe.Unknown):
+                recipe.main(["inspect", "", "", nonce])
+            paths[""]["environment"]["certificate_fingerprint"] = "not-a-fingerprint"
+            with self.assertRaises(recipe.Unknown):
+                recipe.main(["inspect", "", "", nonce])
+
+    def test_native_architecture_is_exact_or_unknown(self):
+        with patch.object(recipe.subprocess, "run", return_value=Mock(returncode=0, stdout=b"amd64\n")):
+            self.assertEqual(recipe.native_architecture(), "amd64")
+        for bad in (Mock(returncode=1, stdout=b""), Mock(returncode=0, stdout=b""),
+                    Mock(returncode=0, stdout=b"all\n"), Mock(returncode=0, stdout=b"AMD64\n"),
+                    Mock(returncode=0, stdout=b"x" * 65), Mock(returncode=0, stdout="ämd64\n".encode())):
+            with self.subTest(stdout=bad.stdout, returncode=bad.returncode), \
+                    patch.object(recipe.subprocess, "run", return_value=bad):
+                with self.assertRaises(recipe.Unknown):
+                    recipe.native_architecture()
 
     def test_configured_nondefault_pool_preserved(self):
         server={"auth":"trusted","environment":{"server":"incus","server_version":"7.0.2","server_clustered":False},"config":{}}

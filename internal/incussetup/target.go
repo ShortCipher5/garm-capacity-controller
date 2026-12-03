@@ -67,13 +67,17 @@ func (h BridgeAPTHint) valid() bool {
 
 type Report struct {
 	BridgeAPTHint *BridgeAPTHint `json:"bridge_apt_hint,omitempty"`
-	DaemonLeaf    []byte         `json:"-"`
-	Certificate   string         `json:"server_certificate_sha256,omitempty"`
-	Outcome       string         `json:"outcome"`
-	State         string         `json:"state"`
-	Version       string         `json:"server_version"`
-	Nonce         string         `json:"nonce"`
-	Eligible      *bool          `json:"placement_eligible"`
+	// NativeArchitecture is the inspected host's native package architecture,
+	// reported only for the inspected bridge-prerequisite state so a later
+	// reviewed bridge plan binds the exact host instead of a guessed default.
+	NativeArchitecture string `json:"native_architecture,omitempty"`
+	DaemonLeaf         []byte `json:"-"`
+	Certificate        string `json:"server_certificate_sha256,omitempty"`
+	Outcome            string `json:"outcome"`
+	State              string `json:"state"`
+	Version            string `json:"server_version"`
+	Nonce              string `json:"nonce"`
+	Eligible           *bool  `json:"placement_eligible"`
 }
 
 func (t Target) Valid() bool {
@@ -86,6 +90,22 @@ func (t Target) Review(r Report) string {
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 func (r Report) Mutable() bool { return r.State == "missing" || r.State == "pristine" }
+
+// bridgeDaemonObservation reports whether this report carries the exact daemon
+// identity and native architecture bound into a reviewed bridge dependency
+// plan: an authenticated inspection of the bridge-prerequisite state only.
+func (r Report) bridgeDaemonObservation(mode string) bool {
+	return mode == "inspect" && r.State == "pristine_missing_dnsmasq"
+}
+
+func nativePackageArchitecture(a string) bool {
+	switch a {
+	case "all", "any", "native", "source":
+		return false
+	}
+	return bridgeArchitecturePattern.MatchString(a)
+}
+
 func (r Report) valid(mode, nonce string) bool {
 	if r.BridgeAPTHint != nil && (mode != "inspect" || r.State != "pristine_missing_dnsmasq" || !r.BridgeAPTHint.valid()) {
 		return false
@@ -93,12 +113,19 @@ func (r Report) valid(mode, nonce string) bool {
 	if r.Nonce != nonce || r.Eligible == nil || *r.Eligible || len(r.Version) > 80 || (r.State != "missing" && r.Version != "" && !simpleVersion.MatchString(r.Version)) {
 		return false
 	}
-	if r.State == "configured" {
+	if r.State == "configured" || r.bridgeDaemonObservation(mode) {
 		raw, e := hex.DecodeString(r.Certificate)
 		if e != nil || len(raw) != 32 || hex.EncodeToString(raw) != r.Certificate {
 			return false
 		}
 	} else if r.Certificate != "" {
+		return false
+	}
+	if r.bridgeDaemonObservation(mode) {
+		if !nativePackageArchitecture(r.NativeArchitecture) {
+			return false
+		}
+	} else if r.NativeArchitecture != "" {
 		return false
 	}
 	switch r.State {
