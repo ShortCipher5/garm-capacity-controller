@@ -129,10 +129,46 @@ func exerciseRetirement(t *testing.T, f *nativeBridgeFixture, permit string, reo
 			t.Fatal(e)
 		}
 		result, e := c.Retire(ctx, permit)
-		if e == nil || result.ReleaseAuthorized {
-			t.Fatal("cancelled mutation acknowledged", result, e)
+		if !errors.Is(ctx.Err(), context.Canceled) || !errors.Is(e, nativecontroller.ErrUnknown) ||
+			result.StopState != "unknown" || result.DeleteState != "" || result.ReleaseAuthorized {
+			t.Fatal("did not interrupt the original STOP at its owner acknowledgment", result, e)
 		}
+		// The owner cancels only after recording the original STOP claim.
+		// A pre-POST failure followed by the first STOP after reopen is not
+		// a lost-acknowledgment recovery, even if the final POST count is one.
+		pendingStop := func() admission.NativeRetirementClaim {
+			t.Helper()
+			read := t.Context() // Independent of the deliberately cancelled request.
+			claim, err := f.s.LookupNativeRetirementClaim(read, permit, admission.NativeRetireStop)
+			if err != nil || claim.ID == "" || claim.PermitID != permit {
+				t.Fatal("cancelled STOP lacks its durable original claim", err)
+			}
+			for _, kind := range []string{"accepted", "succeeded", "failed", "unknown"} {
+				if _, err := f.s.LookupNativeRetirementReceipt(read, claim.ID, kind); !errors.Is(err, sql.ErrNoRows) {
+					t.Fatal("cancelled STOP was not unresolved at restart", kind, err)
+				}
+			}
+			if _, err := f.s.LookupNativeRetirementClaim(read, permit, admission.NativeRetireDelete); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatal("DELETE preceded proof of original STOP", err)
+			}
+			intent, _, err := f.s.LookupNativeRetirement(read, permit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.s.LookupRelease(read, intent.RequestKey); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatal("cancelled STOP released capacity", err)
+			}
+			state, err := f.s.ReadBrokerGrantState(read)
+			if err != nil || state.Allocated.Global.Runners != 1 {
+				t.Fatal("cancelled STOP lost the retained charge", err)
+			}
+			return claim
+		}
+		original := pendingStop()
 		reopen()
+		if restored := pendingStop(); restored != original {
+			t.Fatal("restart changed the original unresolved STOP claim")
+		}
 	}
 	run := func() {
 		service, e := nativecontroller.NewRetirementService(context.Background(), nativecontroller.RetirementConfiguration{Store: f.s, Owners: []nativecontroller.Configuration{f.config}, Interval: time.Second})

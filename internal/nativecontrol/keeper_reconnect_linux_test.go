@@ -3,17 +3,24 @@
 package nativecontrol
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"net"
+	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
 
@@ -197,5 +204,108 @@ func TestKeeperReconnectBindsChargeToOriginalNativeEnrollment(t *testing.T) {
 	scope.Host = keeperReconnectTestHost(strings.Repeat("7", 64))
 	if keeperReconnectDomainMatches(record, 11, scope, owner) {
 		t.Fatal("charged allocation under a different native origin matched")
+	}
+}
+
+func TestKeeperReconnectRechecksActualCustodianAfterRereading(t *testing.T) {
+	for _, mode := range []string{"unchanged", "held", "advanced", "cancelled"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "anchor.db")
+			b := writeranchor.Binding{Authority: strings.Repeat("a", 64), Scope: strings.Repeat("b", 64), Lineage: strings.Repeat("c", 64)}
+			head := writeranchor.Head{Epoch: 1, CheckpointSHA256: strings.Repeat("d", 64)}
+			if err := writeranchor.Initialize(t.Context(), path, b, head); err != nil {
+				t.Fatal(err)
+			}
+			admin, err := writeranchor.Open(t.Context(), path, b, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer admin.Close()
+			read, err := writeranchor.Open(t.Context(), path, b, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer read.Close()
+
+			seed, readerTLS, _ := testsupport.NativeTLS(t, http.NotFoundHandler())
+			serverTLS := &tls.Config{RootCAs: readerTLS.RootCAs, Certificates: seed.TLS.Certificates}
+			key := func(cfg *tls.Config) string {
+				t.Helper()
+				cert, err := x509.ParseCertificate(cfg.Certificates[0].Certificate[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				return writeranchor.CheckpointKey(cert)
+			}
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			server, err := writeranchor.NewReaderServer(listener.Addr().String(), read, serverTLS, key(readerTLS))
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler := server.Handler
+			var queries atomic.Int32
+			server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				queries.Add(1)
+				handler.ServeHTTP(w, r)
+			})
+			done := make(chan struct{})
+			go func() { defer close(done); _ = server.ServeTLS(listener, "", "") }()
+			defer func() {
+				_ = server.Close()
+				<-done
+			}()
+			client, err := writeranchor.NewClient(writeranchor.ClientConfig{
+				Endpoint: "https://" + listener.Addr().String(), Binding: b,
+				CustodianSPKISHA256: key(serverTLS), ExpectedEpoch: head.Epoch,
+			}, readerTLS)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			parent, stop := context.WithCancel(t.Context())
+			defer stop()
+			ctx, cancel, alive := keeperEpochBudget(parent)
+			defer cancel()
+			comparison := &keeperReconnectComparison{anchor: client, binding: b}
+			err = comparison.verifyAnchorBracket(ctx, alive, head.CheckpointSHA256, func() error {
+				if got := queries.Load(); got != 1 {
+					t.Fatalf("local read not bracketed by the first actual witness check: %d", got)
+				}
+				switch mode {
+				case "cancelled":
+					stop()
+				case "held", "advanced":
+					advance := writeranchor.Advance{
+						RequestID: strings.Repeat("e", 64), Previous: head,
+						Next: writeranchor.Head{Epoch: 2, CheckpointSHA256: strings.Repeat("f", 64)},
+					}
+					if err := admin.Prepare(ctx, advance); err != nil {
+						t.Fatal(err)
+					}
+					if mode == "advanced" {
+						if err := admin.Commit(ctx, advance); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				return nil
+			})
+			wantQueries := int32(2)
+			if mode == "cancelled" {
+				wantQueries = 1
+			}
+			if got := queries.Load(); got != wantQueries || (mode == "unchanged" && err != nil) ||
+				(mode != "unchanged" && !errors.Is(err, ErrControl)) {
+				t.Fatalf("custodian bracket: got %d queries (want %d), error %v", got, wantQueries, err)
+			}
+		})
 	}
 }

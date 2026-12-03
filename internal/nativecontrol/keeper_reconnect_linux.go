@@ -149,10 +149,11 @@ type keeperReconnectObservation struct {
 	checkpoint string
 }
 
-// compare brackets the independent checkpoint read with two coherent charge
-// reads and two freshly challenged, pinned owner observations. A match can
-// briefly become stale, does not exclude rollback-and-return between reads,
-// and never publishes readiness, a session, a mutation fence or permissions.
+// compare makes two coherent charge reads and two fresh pinned owner reads.
+// The independent custodian must publish the same exact head before and
+// after the second owner and charge reads. These matching observations are
+// diagnostic, not proof of simultaneity, a lease, or a mutation fence. They
+// never publish readiness, a session, or permissions.
 func (c *keeperReconnectComparison) compare(parent context.Context) (keeperReconnectObservation, error) {
 	zero := keeperReconnectObservation{}
 	if c == nil || parent == nil || c.store == nil || c.anchor == nil || c.keeper == nil {
@@ -175,18 +176,36 @@ func (c *keeperReconnectComparison) compare(parent context.Context) (keeperRecon
 	if err != nil || !alive() {
 		return zero, ErrControl
 	}
-	if err := c.anchor.Verify(ctx, c.binding.Lineage, checkpoint); err != nil || !alive() {
-		return zero, ErrControl
-	}
-	after, err := c.keeper.observe(ctx)
-	if err != nil || !sameKeeperReconnectOwner(c.keeper.pins, before, after) || !alive() {
-		return zero, ErrControl
-	}
-	rechecked, err := c.readCharge(ctx)
-	if err != nil || rechecked != charge || !alive() {
+	if err := c.verifyAnchorBracket(ctx, alive, checkpoint, func() error {
+		after, err := c.keeper.observe(ctx)
+		if err != nil || !sameKeeperReconnectOwner(c.keeper.pins, before, after) || !alive() {
+			return ErrControl
+		}
+		rechecked, err := c.readCharge(ctx)
+		if err != nil || rechecked != charge || !alive() {
+			return ErrControl
+		}
+		return nil
+	}); err != nil || !alive() {
 		return zero, ErrControl
 	}
 	return keeperReconnectObservation{checkpoint: checkpoint}, nil
+}
+
+// verifyAnchorBracket does not return an observation. A new held or advanced
+// custodian head during the read of local evidence vetoes the comparison.
+// Both independent nonce exchanges share compare's monotonic cutoff.
+func (c *keeperReconnectComparison) verifyAnchorBracket(ctx context.Context, alive func() bool, checkpoint string, recheck func() error) error {
+	if !alive() || c.anchor.Verify(ctx, c.binding.Lineage, checkpoint) != nil || !alive() {
+		return ErrControl
+	}
+	if recheck() != nil || !alive() {
+		return ErrControl
+	}
+	if c.anchor.Verify(ctx, c.binding.Lineage, checkpoint) != nil || !alive() {
+		return ErrControl
+	}
+	return nil
 }
 
 func sameKeeperReconnectOwner(pins keeperEpochPins, before, after keeperEpochReply) bool {
