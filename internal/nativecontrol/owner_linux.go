@@ -220,7 +220,7 @@ func (o *executionOwner) serve(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "held incarnation unavailable", 409)
 				return
 			}
-			if e := o.api.VerifyRunningStorage(r.Context(), execution.prepared, o.quota, execution.quota); e != nil {
+			if e := o.api.VerifyRunningStorage(r.Context(), execution.prepared, o.quota, execution.quota, execution.guest); e != nil {
 				http.Error(w, "original storage identity unavailable", 409)
 				return
 			}

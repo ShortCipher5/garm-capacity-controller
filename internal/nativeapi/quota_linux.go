@@ -140,17 +140,15 @@ func (c *Client) stopped(ctx context.Context, p Prepared) (string, error) {
 }
 func parseStopped(raw []byte, p Prepared) (string, error) { return parseInstance(raw, p, false) }
 func parseInstance(raw []byte, p Prepared, running bool) (string, error) {
-	id, _, e := parseInstanceIdentity(raw, p, running)
+	id, _, e := parseInstanceFields(raw, p, running)
 	return id, e
 }
 
-// parseInstanceIdentity reads the physical incarnation markers from the exact
-// compiled instance. volatile.uuid identifies the instance object; the
-// generation marks its root-disk incarnation and can first appear at START,
-// so it is mandatory only once the instance is running. Neither value is a
-// name, tag or listing entry, and neither is trusted without the full
-// compiled-spec equality checked here.
-func parseInstanceIdentity(raw []byte, p Prepared, running bool) (string, string, error) {
+// parseInstanceFields validates the closed compiled instance shape and UUID.
+// The unqualified volatile generation is returned separately: legacy callers
+// do not use it, and identity receipts require exact valid matches at their
+// own held-observation and live storage boundaries.
+func parseInstanceFields(raw []byte, p Prepared, running bool) (string, string, error) {
 	state, codeWant := "Stopped", 102
 	if running {
 		state, codeWant = "Running", 103
@@ -211,17 +209,7 @@ func parseInstanceIdentity(raw []byte, p Prepared, running bool) (string, string
 	if !uuid(id) {
 		return "", "", ErrNative
 	}
-	generation := config["volatile.uuid.generation"]
-	if generation == "" {
-		if running {
-			return "", "", ErrNative
-		}
-		return id, "", nil
-	}
-	if !uuid(generation) {
-		return "", "", ErrNative
-	}
-	return id, generation, nil
+	return id, config["volatile.uuid.generation"], nil
 }
 func (c *Client) dataset(ctx context.Context, p Prepared) (string, error) {
 	raw, e := c.read(ctx, "/1.0/storage-pools/"+p.pool.StoragePool)
@@ -292,10 +280,9 @@ func (c *Client) ObserveResource(ctx context.Context, p Prepared, running bool) 
 	return parseInstance(raw, p, running)
 }
 
-// observeResourceIdentity also returns the root-disk generation marker. The
-// generation is mandatory for a running instance and must bracket any held
-// kernel observation unchanged.
-func (c *Client) observeResourceIdentity(ctx context.Context, p Prepared, running bool) (string, string, error) {
+// observeResourceFields yields the unqualified legacy instance metadata;
+// callers that mint versioned identity must qualify the generation separately.
+func (c *Client) observeResourceFields(ctx context.Context, p Prepared, running bool) (string, string, error) {
 	if !c.matches(p) {
 		return "", "", ErrNative
 	}
@@ -303,7 +290,7 @@ func (c *Client) observeResourceIdentity(ctx context.Context, p Prepared, runnin
 	if e != nil {
 		return "", "", e
 	}
-	return parseInstanceIdentity(raw, p, running)
+	return parseInstanceFields(raw, p, running)
 }
 
 // ObserveAbsent confirms the exact compiled instance name is absent from the
@@ -347,17 +334,17 @@ func (c *Client) readAbsent(ctx context.Context, path string) error {
 }
 
 // VerifyRunningStorage rechecks the exact original storage identity of the
-// running instance at the identity boundary: the same instance UUID under full
-// compiled-spec equality, the same dataset path, the same root-read ZFS GUID
-// and the same enforced bytes as the pre-START stopped observation, bracketed
-// by a second instance read. A stable generation or a pre-START disk GUID
-// alone is not proof the disk stayed the same.
-func (c *Client) VerifyRunningStorage(ctx context.Context, p Prepared, reader *nativequota.Reader, want StoppedQuota) error {
-	if !c.matches(p) || reader == nil || !want.Valid() || want.domain != c.policy.DomainID() || want.policy != c.policy.Digest() || want.name != p.name || c.CheckBoundary(ctx) != nil {
+// running instance at the versioned identity boundary: the held UUID and valid
+// generation must match both live instance reads around the ZFS observation.
+// Dataset path, root-read GUID and enforced bytes must also match the pre-START
+// stopped observation. Neither a stable generation nor a prior GUID is enough.
+func (c *Client) VerifyRunningStorage(ctx context.Context, p Prepared, reader *nativequota.Reader, want StoppedQuota, guest GuestIncarnation) error {
+	if !c.matches(p) || reader == nil || !want.Valid() || want.domain != c.policy.DomainID() || want.policy != c.policy.Digest() || want.name != p.name ||
+		guest.client != c || guest.name != p.name || guest.policy != want.policy || guest.resource != want.ResourceID() || !uuid(guest.generation) || c.CheckBoundary(ctx) != nil {
 		return ErrNative
 	}
-	resource, e := c.ObserveResource(ctx, p, true)
-	if e != nil || resource != want.ResourceID() {
+	resource, generation, e := c.observeResourceFields(ctx, p, true)
+	if e != nil || resource != guest.resource || generation != guest.generation {
 		return ErrNative
 	}
 	dataset, e := c.dataset(ctx, p)
@@ -368,8 +355,8 @@ func (c *Client) VerifyRunningStorage(ctx context.Context, p Prepared, reader *n
 	if e != nil || !disk.Valid() || disk.Dataset() != want.Dataset() || disk.GUID() != want.DatasetGUID() || disk.Bytes() != want.Bytes() {
 		return ErrNative
 	}
-	again, e := c.ObserveResource(ctx, p, true)
-	if e != nil || again != resource {
+	again, againGeneration, e := c.observeResourceFields(ctx, p, true)
+	if e != nil || again != guest.resource || againGeneration != guest.generation || c.CheckBoundary(ctx) != nil {
 		return ErrNative
 	}
 	return nil

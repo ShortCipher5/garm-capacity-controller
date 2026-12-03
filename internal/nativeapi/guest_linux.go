@@ -19,8 +19,19 @@ type GuestIncarnation struct {
 }
 
 func (g GuestIncarnation) ResourceID() string { return g.resource }
+
+// Generation is available only if an identical valid marker was read on both
+// sides of the original held kernel observation. It is not disk continuity
+// proof, and a later query cannot add a missing marker to this incarnation.
 func (g GuestIncarnation) Generation() string { return g.generation }
 func (g GuestIncarnation) Close()             { g.kernel.Close() }
+
+func heldGuestGeneration(before, after string) string {
+	if !uuid(before) || before != after {
+		return ""
+	}
+	return before
+}
 func (c *Client) guestPID(ctx context.Context, p Prepared) (int, error) {
 	raw, e := c.read(ctx, "/1.0/instances/"+p.name+"/state")
 	if e != nil {
@@ -43,17 +54,16 @@ func parseGuestPID(raw []byte) (int, error) {
 }
 
 // ObserveGuestIncarnation is called after the exact authorized START succeeds.
-// UUID, generation and namespace PID are read again after kernel observation,
-// not trusted from the caller or a stale state response. The generation is
-// checked on both sides of the held PID/cgroup observation, so a rebuild or
-// replacement during capture invalidates the whole observation. A lost
-// observation stays unknown.
+// UUID and namespace PID are reread after kernel observation; uncertainty in
+// either still refuses the whole observation. A valid unchanged generation is
+// retained only for versioned identity evidence. Missing, malformed or changing
+// generation withholds that evidence without changing legacy START or STOP.
 func (c *Client) ObserveGuestIncarnation(ctx context.Context, p Prepared, resource string) (GuestIncarnation, error) {
 	if c == nil || c.capsule == nil || !uuid(resource) || !c.matches(p) || c.CheckBoundary(ctx) != nil {
 		return GuestIncarnation{}, ErrNative
 	}
-	before, generation, e := c.observeResourceIdentity(ctx, p, true)
-	if e != nil || before != resource || generation == "" {
+	before, generation, e := c.observeResourceFields(ctx, p, true)
+	if e != nil || before != resource {
 		return GuestIncarnation{}, ErrNative
 	}
 	pid, e := c.guestPID(ctx, p)
@@ -70,8 +80,8 @@ func (c *Client) ObserveGuestIncarnation(ctx context.Context, p Prepared, resour
 			kernel.Close()
 		}
 	}()
-	after, again, e := c.observeResourceIdentity(ctx, p, true)
-	if e != nil || after != resource || again != generation {
+	after, again, e := c.observeResourceFields(ctx, p, true)
+	if e != nil || after != resource {
 		return GuestIncarnation{}, ErrNative
 	}
 	againPID, e := c.guestPID(ctx, p)
@@ -79,7 +89,7 @@ func (c *Client) ObserveGuestIncarnation(ctx context.Context, p Prepared, resour
 		return GuestIncarnation{}, ErrNative
 	}
 	good = true
-	return GuestIncarnation{kernel, c, resource, p.name, c.policy.Digest(), generation}, nil
+	return GuestIncarnation{kernel, c, resource, p.name, c.policy.Digest(), heldGuestGeneration(generation, again)}, nil
 }
 
 // ObserveGuestExit never substitutes an API404 for retained pidfd/cgroup proof.

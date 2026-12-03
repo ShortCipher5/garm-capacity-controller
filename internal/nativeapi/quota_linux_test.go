@@ -54,49 +54,52 @@ func TestQuotaZeroProofAndNoNativeStateRefused(t *testing.T) {
 	}
 }
 
-func TestInstanceIdentityGenerationRules(t *testing.T) {
-	running := func(m map[string]any) {
-		m["status"] = "Running"
-		m["status_code"] = 103
-	}
-	p, m := stoppedFixture(t)
-	id, generation, e := parseInstanceIdentity(encodeStopped(m), p, false)
-	if e != nil || id != "12345678-1234-1234-1234-123456789abc" || generation != "" {
-		t.Fatal("stopped instance without a generation must still identify", id, generation, e)
-	}
-	p, m = stoppedFixture(t)
-	m["config"].(map[string]any)["volatile.uuid.generation"] = "44444444-4444-4444-8444-444444444444"
-	m["expanded_config"] = m["config"]
-	id, generation, e = parseInstanceIdentity(encodeStopped(m), p, false)
-	if e != nil || generation != "44444444-4444-4444-8444-444444444444" {
-		t.Fatal("stopped generation not read", id, generation, e)
-	}
-	p, m = stoppedFixture(t)
-	running(m)
-	if _, _, e = parseInstanceIdentity(encodeStopped(m), p, true); e == nil {
-		t.Fatal("running instance without a generation accepted")
-	}
-	p, m = stoppedFixture(t)
-	running(m)
-	m["config"].(map[string]any)["volatile.uuid.generation"] = "not-a-uuid"
-	m["expanded_config"] = m["config"]
-	if _, _, e = parseInstanceIdentity(encodeStopped(m), p, true); e == nil {
-		t.Fatal("malformed generation accepted")
-	}
-	p, m = stoppedFixture(t)
-	running(m)
-	m["config"].(map[string]any)["volatile.uuid.generation"] = "00000000-0000-0000-0000-000000000000"
-	m["expanded_config"] = m["config"]
-	if _, _, e = parseInstanceIdentity(encodeStopped(m), p, true); e == nil {
-		t.Fatal("nil generation accepted")
-	}
-	p, m = stoppedFixture(t)
-	running(m)
-	m["config"].(map[string]any)["volatile.uuid.generation"] = "44444444-4444-4444-8444-444444444444"
-	m["expanded_config"] = m["config"]
-	id, generation, e = parseInstanceIdentity(encodeStopped(m), p, true)
-	if e != nil || id != "12345678-1234-1234-1234-123456789abc" || generation != "44444444-4444-4444-8444-444444444444" {
-		t.Fatal("running identity not read", id, generation, e)
+func TestLegacyInstanceAndVersionedHeldGeneration(t *testing.T) {
+	const generation = "44444444-4444-4444-8444-444444444444"
+	const drifted = "55555555-5555-4555-8555-555555555555"
+	for _, tc := range []struct {
+		name, before, after, want string
+	}{
+		{"missing", "", "", ""},
+		{"malformed", "not-a-uuid", "not-a-uuid", ""},
+		{"nil_uuid", "00000000-0000-0000-0000-000000000000", "00000000-0000-0000-0000-000000000000", ""},
+		{"late", "", generation, ""},
+		{"lost", generation, "", ""},
+		{"drifted", generation, drifted, ""},
+		{"stable", generation, generation, generation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var markers []string
+			for _, rawMarker := range []string{tc.before, tc.after} {
+				p, m := stoppedFixture(t)
+				// The fixture's config and expanded_config share the same map.
+				if rawMarker != "" {
+					m["config"].(map[string]any)["volatile.uuid.generation"] = rawMarker
+				}
+				for _, running := range []bool{false, true} {
+					if running {
+						m["status"], m["status_code"] = "Running", 103
+					}
+					raw := encodeStopped(m)
+					const wantID = "12345678-1234-1234-1234-123456789abc"
+					id, e := parseInstance(raw, p, running)
+					if e != nil || id != wantID {
+						t.Fatal("legacy UUID observation refused", id, e)
+					}
+					if !running {
+						continue
+					}
+					id, marker, e := parseInstanceFields(raw, p, true)
+					if e != nil || id != wantID {
+						t.Fatal("running instance refused before generation join", id, e)
+					}
+					markers = append(markers, marker)
+				}
+			}
+			if got := heldGuestGeneration(markers[0], markers[1]); got != tc.want {
+				t.Fatalf("held generation = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -148,10 +151,10 @@ func TestConfirmedAbsenceRequiresExactNotFound(t *testing.T) {
 // any read; the live equality flow is covered at the disposable lane.
 func TestRunningStorageRecheckRefusesFabricatedInputs(t *testing.T) {
 	var c *Client
-	if err := c.VerifyRunningStorage(t.Context(), Prepared{}, nil, StoppedQuota{}); err == nil {
+	if err := c.VerifyRunningStorage(t.Context(), Prepared{}, nil, StoppedQuota{}, GuestIncarnation{}); err == nil {
 		t.Fatal("nil client rechecked storage")
 	}
-	if err := (&Client{}).VerifyRunningStorage(t.Context(), Prepared{}, nil, StoppedQuota{}); err == nil {
+	if err := (&Client{}).VerifyRunningStorage(t.Context(), Prepared{}, nil, StoppedQuota{}, GuestIncarnation{}); err == nil {
 		t.Fatal("unbound client rechecked storage")
 	}
 	if (StoppedQuota{}).Valid() {
