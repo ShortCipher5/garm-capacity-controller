@@ -65,6 +65,8 @@ date, but not explicit certificate-validity reference time. The [Debian sqv
 `--time`; the installed 1.3.0 is not treated as interchangeable or accepted by
 a hidden fallback. This change ships no OpenPGP process adapter and does not
 claim cryptographic verification. The tests exercise the evidence boundary
-with synthetic, separately specified trust fixtures.
+with synthetic, separately specified trust fixtures. See
+DEBIAN-SIGNATURE-ADAPTER.md for the probed verifier inventory and the exact
+missing executable, reference-time capability and keyring requirements.
 
     python3 -B -m unittest discover -s deploy/runtime/protected-guest -p 'test_debian_suite_evidence.py' -v
