@@ -361,9 +361,9 @@ func TestHTTPReaderCertificateCutoffs(t *testing.T) {
 
 func TestHTTPReaderRejectsBufferedCompletionOutsideEitherClock(t *testing.T) {
 	for _, tt := range []struct {
-		name string
+		name                    string
 		elapsedDelta, wallDelta time.Duration
-		want bool
+		want                    bool
 	}{
 		{"live on both clocks", 0, 0, true},
 		{"elapsed expired while wall still current", maxAttempt + time.Second, 0, false},
