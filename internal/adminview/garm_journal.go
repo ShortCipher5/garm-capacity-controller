@@ -252,12 +252,24 @@ func (j *journalledGarm) UpdateRepositoryBalancer(ctx context.Context, request, 
 // three seconds and half the remaining caller budget, without extending either.
 // No background request, cached success or mutation is introduced.
 func boundedPoolDiscoveryContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	budget := 3 * time.Second
-	if deadline, ok := ctx.Deadline(); ok {
-		remaining := time.Until(deadline) / 2
-		if remaining < budget {
-			budget = remaining
-		}
+	parentDeadline, hasParentDeadline := ctx.Deadline()
+	return context.WithDeadline(ctx, poolDiscoveryDeadline(time.Now(), parentDeadline, hasParentDeadline))
+}
+
+// Compute the absolute cutoff from one clock sample. Measuring a duration
+// and then passing it to WithTimeout would start the timer at a later instant.
+func poolDiscoveryDeadline(now, parentDeadline time.Time, hasParentDeadline bool) time.Time {
+	cutoff := now.Add(3 * time.Second)
+	if !hasParentDeadline {
+		return cutoff
 	}
-	return context.WithTimeout(ctx, budget)
+	remaining := parentDeadline.Sub(now)
+	if remaining <= 0 {
+		return parentDeadline
+	}
+	half := now.Add(remaining / 2)
+	if half.Before(cutoff) {
+		return half
+	}
+	return cutoff
 }
