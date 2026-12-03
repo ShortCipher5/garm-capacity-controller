@@ -14,6 +14,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from enum import Enum
 from pathlib import Path
 from typing import NamedTuple
@@ -41,6 +42,8 @@ PATCHED = {
 }
 FEED = "https://api.nuget.org/v3/index.json"
 AUDIT = "https://api.nuget.org/v3/vulnerabilities/index.json"
+METADATA_BODY_LIMIT = {FEED: 512 * 1024, AUDIT: 65_536}
+METADATA_HEADER_LIMIT = 16 * 1024
 POLICY = "53b4eab0e82c831228dda7dbe430bdfdc6c68a85121393d942f4b6bcc71925b0"
 RUNNER = "d1eb12d4b115c301201de27d667284e1a80f2ab5"
 TREE = "075e4c79499caa829dbac393c33549dfacbc8277"
@@ -93,9 +96,11 @@ class Stage(Enum):
     SDK_PROJECT_PROPERTIES_JSON = "sdk-project-properties-json"
     SDK_PROJECT_PROPERTIES_VALIDATION = "sdk-project-properties-validation"
     SERVICE_INDEX_FETCH = "service-index-fetch"
+    SERVICE_INDEX_HTTP_CONTENT = "service-index-http-content"
     SERVICE_INDEX_JSON = "service-index-json"
     SERVICE_INDEX_REQUIREMENTS = "service-index-requirements"
     AUDIT_INDEX_FETCH = "audit-index-fetch"
+    AUDIT_INDEX_HTTP_CONTENT = "audit-index-http-content"
     AUDIT_INDEX_JSON_AND_SCHEMA = "audit-index-json-and-schema"
     RESTORE_COMMAND = "restore-command"
     RESTORE_AUDIT_OBSERVATION = "restore-audit-observation"
@@ -543,6 +548,68 @@ def capture_package(directory, key, project_content_hash, sdk_download, sdk, pol
             "sdk_download": sdk_download}
 
 
+def metadata_http_content(response, encoded_limit, decoded_limit):
+    """Read one direct curl HTTP response, then boundedly decode only declared coding."""
+    crlf = b"\r\n"
+    head, delimiter, encoded = response.partition(crlf * 2)
+    require(delimiter and len(head) + len(delimiter) <= METADATA_HEADER_LIMIT and
+            0 < len(encoded) <= encoded_limit and not encoded.startswith(b"HTTP/"),
+            "metadata HTTP framing is missing, ambiguous, or oversized")
+    lines = head.split(crlf)
+    require(1 <= len(lines) <= 65 and
+            re.fullmatch(rb"HTTP/(?:1\.[01]|2|3) 200(?: [\x20-\x7e]*)?", lines[0]),
+            "metadata must have one final 200 response")
+    selected = {}
+    for line in lines[1:]:
+        name, colon, value = line.partition(b":")
+        require(colon and len(line) <= 4096 and
+                re.fullmatch(rb"[!#$%&'*+\-.^_\x60|~0-9A-Za-z]+", name) and
+                re.fullmatch(rb"[\x09\x20-\x7e]*", value), "malformed metadata response header")
+        name = name.lower()
+        if name in {b"content-encoding", b"content-length", b"transfer-encoding"}:
+            require(name not in selected, "ambiguous metadata response header")
+            selected[name] = value.strip(b" \t").lower()
+    length = selected.get(b"content-length")
+    transfer = selected.get(b"transfer-encoding")
+    # curl already removes ordinary, single chunk framing. It does not remove
+    # Content-Encoding when --compressed is absent.
+    require(transfer is None or (transfer == b"chunked" and length is None),
+            "ambiguous metadata HTTP transfer framing")
+    if length is not None:
+        require(re.fullmatch(rb"[0-9]{1,10}", length) and int(length) == len(encoded),
+                "metadata encoded content length differs")
+    coding = selected.get(b"content-encoding", b"identity")
+    if coding == b"identity":
+        require(len(encoded) <= decoded_limit, "metadata identity content is oversized")
+        return encoded
+    require(coding == b"gzip", "metadata content coding is not supported")
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        # No flush: reaching eof within the bounded read validates the gzip
+        # trailer and limits output even for a highly compressed input.
+        decoded = decoder.decompress(encoded, decoded_limit + 1)
+    except zlib.error:
+        raise Refusal("invalid metadata gzip content") from None
+    require(0 < len(decoded) <= decoded_limit and decoder.eof and
+            not decoder.unconsumed_tail and not decoder.unused_data,
+            "metadata gzip content is oversized, incomplete, or trailing")
+    return decoded
+
+
+def get_metadata(url, env, src, failure, transport_stage, diagnostic):
+    require(url in METADATA_BODY_LIMIT, "unreviewed metadata origin")
+    limit = METADATA_BODY_LIMIT[url]
+    response = child(
+        ["/usr/bin/curl", "-q", "--proto", "=https", "--tlsv1.2", "--fail",
+         "--silent", "--show-error", "--include", "--suppress-connect-headers",
+         "--header", "Accept-Encoding: gzip, identity",
+         "--max-filesize", str(limit), "--max-time", "30", url],
+        env, src, 32, limit + METADATA_HEADER_LIMIT, failure,
+    )
+    mark(diagnostic, transport_stage)
+    return metadata_http_content(response, limit, limit)
+
+
 def capture(root, policy, work, output, inputs_commit, diagnostic=None):
     mark(diagnostic, Stage.CAPTURE_INPUTS)
     require(re.fullmatch(r"[0-9a-f]{40}", inputs_commit), "missing reviewed inputs pin")
@@ -581,13 +648,10 @@ def capture(root, policy, work, output, inputs_commit, diagnostic=None):
                 type(props.get("SelfContained")) is str and
                 props["SelfContained"].casefold() in {"", "true", "false"}, "unsafe effective restore properties")
         evaluated[project] = hashlib.sha256(raw).hexdigest()
-    def get_metadata(url, limit, failure):
-        return child(["/usr/bin/curl", "-q", "--proto", "=https", "--tlsv1.2", "--fail",
-                      "--silent", "--show-error", "--max-filesize", str(limit),
-                      "--max-time", "30", url], env, src, 32, limit, failure)
 
     mark(diagnostic, Stage.SERVICE_INDEX_FETCH)
-    feed_data = get_metadata(FEED, 512 * 1024, "official package service index unavailable")
+    feed_data = get_metadata(FEED, env, src, "official package service index unavailable",
+                             Stage.SERVICE_INDEX_HTTP_CONTENT, diagnostic)
     mark(diagnostic, Stage.SERVICE_INDEX_JSON)
     resources = json_bytes(feed_data).get("resources")
     mark(diagnostic, Stage.SERVICE_INDEX_REQUIREMENTS)
@@ -596,7 +660,8 @@ def capture(root, policy, work, output, inputs_commit, diagnostic=None):
              item.get("@type") == "VulnerabilityInfo/6.7.0"] == [AUDIT],
             "official feed did not advertise the pinned audit resource")
     mark(diagnostic, Stage.AUDIT_INDEX_FETCH)
-    audit_data = get_metadata(AUDIT, 65_536, "audit index unavailable")
+    audit_data = get_metadata(AUDIT, env, src, "audit index unavailable",
+                              Stage.AUDIT_INDEX_HTTP_CONTENT, diagnostic)
     mark(diagnostic, Stage.AUDIT_INDEX_JSON_AND_SCHEMA)
     pages = audit_index(audit_data)
     mark(diagnostic, Stage.RESTORE_COMMAND)
