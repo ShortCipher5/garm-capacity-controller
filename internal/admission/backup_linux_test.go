@@ -360,3 +360,147 @@ func TestSQLiteBackupConcurrentPublicationNeverOverwrites(t *testing.T) {
 		t.Fatal("publication became ready")
 	}
 }
+
+// Only the fixture's supported accounting path creates the modern tombstone.
+// Corruption is injected into its already backed-up clone, never the source.
+func TestSQLiteRestoreVerifiesIndexedReleaseJournal(t *testing.T) {
+	registerSlotReuseFixtureSource(t)
+	for _, tc := range []struct {
+		name   string
+		change string
+		refuse bool
+	}{
+		{"valid release", "", false},
+		{"evidence disagrees with digest", "record", true},
+		{"release audit missing", "audit", true},
+		{"post-indexing audit with both indexes cleared", "indexes", true},
+		{"post-indexing audit without tombstone", "tombstone", true},
+		{"migrated unindexed v2 release with pre-indexing audit", "legacy", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s, hold, epoch := slotReuseHold(t)
+			defer s.Close()
+			decision, err := s.ReleaseRetiredSlot(ctx, hold, slotReuseFixtureEvidence(hold, epoch, s.now()))
+			if err != nil || decision.Replay || decision.EvidenceDigest == "" {
+				t.Fatal("fixture did not create an indexed release", decision, err)
+			}
+			dir := sqliteBackupDir(t)
+			backup := filepath.Join(dir, "backup.db")
+			if err := s.BackupSQLite(ctx, backup); err != nil {
+				t.Fatal(err)
+			}
+			if tc.change != "" {
+				if err := changeIndexedReleaseBackup(t, backup, hold.Key, tc.change); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dest := filepath.Join(dir, "restored.db")
+			err = RestoreSQLite(ctx, backup, dest)
+			if tc.refuse {
+				if !errors.Is(err, ErrConflict) {
+					t.Fatalf("inconsistent indexed release was not specifically refused: %v", err)
+				}
+				if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("published a restore despite the indexed release mismatch", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			restored, err := OpenSQLite(dest, Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restored.Close()
+			got, err := restored.LookupRelease(ctx, hold.Key)
+			if err != nil || got.Request != hold || got.AbsenceDigest != decision.EvidenceDigest ||
+				!got.ReleasedAt.Equal(decision.ReleasedAt) || sqliteSnapshot(t, restored).Ready {
+				t.Fatal("valid release was not preserved as historical evidence", got, err)
+			}
+			if tc.change == "legacy" {
+				var auditSequence, markerSequence int64
+				if err := restored.db.QueryRow(`SELECT
+ (SELECT sequence FROM audit WHERE kind='slot_reuse_released' AND request_key=?),
+ (SELECT min(sequence) FROM audit WHERE kind='schema_migrated_v31' AND request_key='')`, hold.Key).Scan(&auditSequence, &markerSequence); err != nil || auditSequence >= markerSequence {
+					t.Fatal("v30 fixture did not exercise an audit predating the actual migration marker", err)
+				}
+			}
+		})
+	}
+}
+
+func changeIndexedReleaseBackup(t *testing.T, path, key, change string) error {
+	t.Helper()
+	artifact, err := OpenSQLite(path, Config{})
+	if err != nil {
+		return err
+	}
+	defer artifact.Close()
+	switch change {
+	case "record", "indexes", "legacy":
+		if _, err := artifact.db.Exec("DROP TRIGGER releases_are_immutable_update"); err != nil {
+			return err
+		}
+		if change == "record" {
+			_, err = artifact.db.Exec("UPDATE releases SET record=? WHERE request_key=?", []byte("{}"), key)
+		} else {
+			_, err = artifact.db.Exec("UPDATE releases SET physical_pair='',scoped_resource_id='' WHERE request_key=?", key)
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := artifact.db.Exec(`CREATE TRIGGER releases_are_immutable_update BEFORE UPDATE ON releases
+BEGIN SELECT RAISE(ABORT,'releases are immutable'); END;`); err != nil {
+			return err
+		}
+		if change == "legacy" {
+			// v30 wrote the same v2 record and audit kind, without the index
+			// fields or the v31 migration marker. Retain newer table columns
+			// as other migration fixtures do; the artifact still runs the
+			// actual v30-to-current upgrade before verification.
+			_, err = artifact.db.Exec(`DELETE FROM audit WHERE kind IN ('schema_migrated_v31','schema_migrated_v32');
+PRAGMA user_version=30;`)
+		}
+	case "audit":
+		_, err = artifact.db.Exec("DELETE FROM audit WHERE kind='slot_reuse_released' AND request_key=?", key)
+	case "tombstone":
+		if _, err := artifact.db.Exec("DROP TRIGGER releases_are_immutable_delete"); err != nil {
+			return err
+		}
+		if _, err := artifact.db.Exec("DELETE FROM releases WHERE request_key=?", key); err != nil {
+			return err
+		}
+		_, err = artifact.db.Exec(`CREATE TRIGGER releases_are_immutable_delete BEFORE DELETE ON releases
+BEGIN SELECT RAISE(ABORT,'releases are immutable'); END;`)
+	default:
+		t.Fatal("unknown fixture change")
+	}
+	return err
+}
+
+func TestSQLiteFreshInitializedBackupHasIndexedReleaseBoundary(t *testing.T) {
+	ctx := t.Context()
+	dir := sqliteBackupDir(t)
+	source, backup := filepath.Join(dir, "fresh.db"), filepath.Join(dir, "backup.db")
+	identity := filepath.Join(sqliteBackupDir(t), "identity")
+	if err := InitializeSQLite(source, identity, fixture(time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	if err := BackupSQLiteFile(ctx, source, backup); err != nil {
+		t.Fatal("fresh zero-release ledger did not produce a supported backup", err)
+	}
+	artifact, err := OpenSQLite(backup, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer artifact.Close()
+	var versions, releases int
+	if err := artifact.db.QueryRow(`SELECT
+ (SELECT count(*) FROM audit WHERE kind='schema_migrated_v31' AND request_key=''),
+ (SELECT count(*) FROM releases)`).Scan(&versions, &releases); err != nil ||
+		versions != 1 || releases != 0 {
+		t.Fatal("fresh backup did not retain exactly one indexing boundary and zero releases", versions, releases, err)
+	}
+}
