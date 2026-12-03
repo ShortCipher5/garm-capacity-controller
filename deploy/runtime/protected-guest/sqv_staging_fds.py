@@ -11,7 +11,7 @@ from sqv_staging_archive import read_candidate
 _MAX_POLICY = 1 << 20
 _MAX_KEYRING = 8 << 20
 _MAX_ENVELOPE = 16 << 20
-_OS_REQUIRED = ("memfd_create", "pipe2", "MFD_CLOEXEC", "MFD_ALLOW_SEALING", "O_CLOEXEC")
+_OS_REQUIRED = ("memfd_create", "pipe2", "set_blocking", "MFD_CLOEXEC", "MFD_ALLOW_SEALING", "O_CLOEXEC")
 _FCNTL_REQUIRED = ("F_ADD_SEALS", "F_GET_SEALS", "F_SEAL_WRITE", "F_SEAL_GROW", "F_SEAL_SHRINK", "F_SEAL_SEAL")
 _SUPPORTED = (all(hasattr(os, name) for name in _OS_REQUIRED)
               and all(hasattr(fcntl, name) for name in _FCNTL_REQUIRED))
@@ -150,6 +150,9 @@ def _owned(files, policy, keyring, envelope):
         stack.callback(close_reader)
         stack.callback(custody.close)
         reader, custody._fd = os.pipe2(os.O_CLOEXEC)
+        # The bounded drain requires nonblocking reads; do not alter the
+        # verifier's independently owned write endpoint or its backpressure.
+        os.set_blocking(reader, False)
         yield Transport(runtime, *inputs, reader, custody)
 
 
@@ -161,6 +164,7 @@ def stage_candidate(archive, manifest, *, policy, keyring, envelope):
     checked and sealed; this function does not authenticate them. Caller must
     provide trusted procfs and exclusive FD custody (including no concurrent
     reads/repositioning). No process is started and no output is interpreted.
+    The cleartext reader is nonblocking and the child writer remains blocking.
     Release the parent writer through close_parent_writer after handoff and
     before waiting for EOF; do not close borrowed descriptors directly.
     """
