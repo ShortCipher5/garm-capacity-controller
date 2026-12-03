@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -156,7 +157,7 @@ func enrolledCycle(state admission.BrokerGrantState, charges []admission.BrokerP
 	if err != nil {
 		return fail()
 	}
-	plan, err := Stock(snapshot, state.Policy, observation, opt)
+	plan, err := Stock(snapshot, fixedStockGrantPolicy(state.Policy, observation), observation, opt)
 	if err != nil {
 		return fail()
 	}
@@ -192,6 +193,30 @@ func enrolledCycle(state admission.BrokerGrantState, charges []admission.BrokerP
 		batch.Grants = append(batch.Grants, admission.BrokerGrantSpec{Authority: p.Authority, Host: a.Host, HostBindingSequence: d.HostBindingSequence, Resources: p.Resources, Execution: p.Execution, ExpiresAt: expires})
 	}
 	return plan, batch, nil
+}
+
+// fixedStockGrantPolicy narrows only new offline grants. The saved policy is
+// still the durable ceiling; stock GARM also enforces the currently observed
+// maximum before CREATE. Zero or an omitted maximum supplies no positive limit.
+// Keep all ledger charges and previously observed supply in the snapshot.
+func fixedStockGrantPolicy(policy admission.BrokerPolicy, observation garmapi.DemandObservation) admission.BrokerPolicy {
+	maximum := make(map[string]uint64, len(observation.Pools))
+	for _, p := range observation.Pools {
+		maximum[p.ID] = p.MaxRunners
+	}
+	policy.Repositories = slices.Clone(policy.Repositories)
+	for i := range policy.Repositories {
+		repo := &policy.Repositories[i]
+		repo.Pools = slices.Clone(repo.Pools)
+		for j := range repo.Pools {
+			pool := &repo.Pools[j]
+			if observed := maximum[pool.ID]; pool.MaxRunners > 0 && observed < uint64(pool.MaxRunners) {
+				pool.MaxRunners = int64(observed)
+				pool.WarmIdle = min(pool.WarmIdle, pool.MaxRunners)
+			}
+		}
+	}
+	return policy
 }
 
 // RunGrantCycles serializes complete observe/read/issue cycles. It never retries
