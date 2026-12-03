@@ -632,9 +632,29 @@ func TestBrokerGrantNamedGroupRunnerDiagnosticUsesSameRefusingTransaction(t *tes
 		}
 	}
 	assertRefusal(b, ErrBrokerGrant, BrokerGrantNamedGroupRunnerLimit)
+	grants, denialObservation, err := s.IssueBrokerGrantsWithDenialObservation(ctx, b)
+	snapshot, observed := denialObservation.Snapshot()
+	_, digest, digestErr := grantHash(b)
+	if err != ErrBrokerGrant || len(grants) != 0 || !observed || digestErr != nil ||
+		snapshot.CandidateBatchDigest != digest || snapshot.AuditSequence != before.Sequence ||
+		snapshot.PolicyRevision != before.Policy.Revision || snapshot.GroupID != group.ID ||
+		snapshot.RequestedRunners != 1 || snapshot.GroupRunnerLimit != 1 || snapshot.ChargedGroupRunners != 1 ||
+		snapshot.ChargedGlobalRunners != 1 || snapshot.ChargedHostRunners != 1 || snapshot.ChargedPoolRunners != 1 ||
+		snapshot.ObservedAt.IsZero() {
+		t.Fatalf("wrong single-candidate refusal snapshot: %+v, %v", snapshot, err)
+	}
+	snapshot.ChargedGroupRunners = 99
+	if again, _ := denialObservation.Snapshot(); again.ChargedGroupRunners != 1 {
+		t.Fatal("changing the returned copy changed the retained observation")
+	}
 	stale := b
 	stale.ExpectedSequence--
 	assertRefusal(stale, ErrBrokerConflict, BrokerGrantNoDiagnostic)
+	if grants, none, err := s.IssueBrokerGrantsWithDenialObservation(ctx, stale); err != ErrBrokerConflict || len(grants) != 0 {
+		t.Fatalf("stale candidate returned the wrong refusal: %v", err)
+	} else if snapshot, ok := none.Snapshot(); ok || snapshot != (BrokerGrantDenialSnapshot{}) {
+		t.Fatal("stale candidate returned a populated observation")
+	}
 	foreign := batch("c")
 	foreign.Grants[0].Authority.ClientFingerprint = strings.Repeat("e", 64)
 	assertRefusal(foreign, ErrBrokerGrant, BrokerGrantNoDiagnostic)
@@ -709,8 +729,9 @@ func TestBrokerGrantNamedGroupRunnerDiagnosticUsesSameRefusingTransaction(t *tes
 	assertRefusal(batch("b"), ErrBrokerGrant, BrokerGrantNamedGroupRunnerLimit)
 	// Changing only that last predicate admits the same grant with A still charged.
 	changeLimits(budget.CPU, 2)
-	more, reason, err := s.IssueBrokerGrantsWithDiagnostic(ctx, batch("b"))
-	if err != nil || reason != BrokerGrantNoDiagnostic || len(more) != 1 || get().Allocated.Global.Runners != 2 {
-		t.Fatalf("only the named count limit should have blocked B: %v %v (%d grants)", err, reason, len(more))
+	more, denialObservation, err := s.IssueBrokerGrantsWithDenialObservation(ctx, batch("b"))
+	if snapshot, ok := denialObservation.Snapshot(); err != nil || ok || snapshot != (BrokerGrantDenialSnapshot{}) ||
+		len(more) != 1 || get().Allocated.Global.Runners != 2 {
+		t.Fatalf("only the named count limit should have blocked B: %v (%d grants)", err, len(more))
 	}
 }

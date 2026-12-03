@@ -413,18 +413,58 @@ const (
 // predicate at that instant; it does not certify that persistence would
 // succeed or predict a decision against a different snapshot.
 func (s *SQLiteStore) IssueBrokerGrantsWithDiagnostic(ctx context.Context, b BrokerGrantBatch) ([]BrokerGrant, BrokerGrantIssuanceDiagnostic, error) {
-	if s == nil || ctx == nil {
-		return nil, BrokerGrantNoDiagnostic, ErrBrokerGrant
+	grants, observation, err := s.IssueBrokerGrantsWithDenialObservation(ctx, b)
+	if _, ok := observation.Snapshot(); ok {
+		return grants, BrokerGrantNamedGroupRunnerLimit, err
 	}
-	var diagnostic BrokerGrantIssuanceDiagnostic
-	grants, err := s.issueBrokerGrantsObserved(ctx, b, 100000, &diagnostic)
-	if diagnostic != BrokerGrantNoDiagnostic {
+	return grants, BrokerGrantNoDiagnostic, err
+}
+
+// BrokerGrantDenialSnapshot describes a single refused candidate and the
+// aggregate charged runner counts at that transaction's observed revision.
+// It identifies no specific occupant and does not prove physical occupancy.
+type BrokerGrantDenialSnapshot struct {
+	CandidateBatchDigest string
+	AuditSequence        int64
+	PolicyRevision       int64
+	GroupID              string
+	RequestedRunners     int64
+	GroupRunnerLimit     int64
+	ChargedGroupRunners  int64
+	ChargedGlobalRunners int64
+	ChargedHostRunners   int64
+	ChargedPoolRunners   int64
+	ObservedAt           time.Time
+}
+
+// BrokerGrantDenialObservation retains immutable evidence of one refusal.
+// It is not a grant, a live reading or proof of an individual charge.
+type BrokerGrantDenialObservation struct {
+	snapshot BrokerGrantDenialSnapshot
+}
+
+// Snapshot returns a detached copy. A zero observation has no snapshot.
+func (o BrokerGrantDenialObservation) Snapshot() (BrokerGrantDenialSnapshot, bool) {
+	return o.snapshot, o.snapshot.CandidateBatchDigest != ""
+}
+
+// IssueBrokerGrantsWithDenialObservation performs ordinary issuance and can
+// return an in-process observation only for the existing qualified offline
+// single-candidate denial. Successful issuance is unchanged and returns no
+// observation; this is not a preview or a read-only method on success.
+func (s *SQLiteStore) IssueBrokerGrantsWithDenialObservation(ctx context.Context, b BrokerGrantBatch) ([]BrokerGrant, BrokerGrantDenialObservation, error) {
+	if s == nil || ctx == nil {
+		return nil, BrokerGrantDenialObservation{}, ErrBrokerGrant
+	}
+	var observation BrokerGrantDenialObservation
+	grants, err := s.issueBrokerGrantsObserved(ctx, b, 100000, &observation)
+	if _, ok := observation.Snapshot(); ok {
 		deadline, bounded := ctx.Deadline()
 		if err != ErrBrokerGrant || s.closed.Load() || s.poisoned.Load() || ctx.Err() != nil || (bounded && !time.Now().Before(deadline)) {
-			diagnostic = BrokerGrantNoDiagnostic
+			observation = BrokerGrantDenialObservation{}
 		}
 	}
-	return grants, diagnostic, err
+	return grants, observation, err
 }
 
 // A lower internal bound is used by boundary regression tests, never by ingress.
@@ -432,7 +472,7 @@ func (s *SQLiteStore) issueBrokerGrants(ctx context.Context, b BrokerGrantBatch,
 	return s.issueBrokerGrantsObserved(ctx, b, historyLimit, nil)
 }
 
-func (s *SQLiteStore) issueBrokerGrantsObserved(ctx context.Context, b BrokerGrantBatch, historyLimit int, diagnostic *BrokerGrantIssuanceDiagnostic) ([]BrokerGrant, error) {
+func (s *SQLiteStore) issueBrokerGrantsObserved(ctx context.Context, b BrokerGrantBatch, historyLimit int, observation *BrokerGrantDenialObservation) ([]BrokerGrant, error) {
 	if historyLimit < 1 || historyLimit > 100000 {
 		return nil, ErrBrokerGrant
 	}
@@ -556,13 +596,22 @@ func (s *SQLiteStore) issueBrokerGrantsObserved(ctx context.Context, b BrokerGra
 				return ErrBrokerGrant
 			}
 			if !shared.permitsGroup(id, g.Host, allocated, g.Resources) {
-				if diagnostic != nil && len(b.Grants) == 1 && shared.permitsHost(id, g.Host, g.HostBindingSequence, config) &&
-					placementFits(g) && namedGroupRunnerLimitOnly(shared, g, allocated) {
+				if observation != nil && len(b.Grants) == 1 && shared.permitsHost(id, g.Host, g.HostBindingSequence, config) && placementFits(g) {
+					groupID, used, limit, countOnly := namedGroupRunnerLimitOnly(shared, g, allocated)
+					if !countOnly {
+						return ErrBrokerGrant
+					}
 					// A long read, expiry, or a backwards clock jump must not
 					// turn a now-ambiguous refusal into positive attribution.
 					checkedAt := s.now()
 					if !checkedAt.Before(now) && g.ExpiresAt.After(checkedAt) && sqliteObservationsFresh(config, checkedAt) {
-						*diagnostic = BrokerGrantNamedGroupRunnerLimit
+						observation.snapshot = BrokerGrantDenialSnapshot{
+							CandidateBatchDigest: hash, AuditSequence: seq, PolicyRevision: policy.Revision,
+							GroupID: groupID, RequestedRunners: g.Resources.Runners, GroupRunnerLimit: limit,
+							ChargedGroupRunners: used, ChargedGlobalRunners: allocated.Global.Runners,
+							ChargedHostRunners: allocated.Hosts[g.Host].Runners, ChargedPoolRunners: allocated.Pools[id].Runners,
+							ObservedAt: checkedAt.UTC(),
+						}
 					}
 				}
 				return ErrBrokerGrant
@@ -621,22 +670,25 @@ func (s *SQLiteStore) issueBrokerGrantsObserved(ctx context.Context, b BrokerGra
 // namedGroupRunnerLimitOnly runs only after the existing group guard rejected.
 // Use the same membership, charge sum and fit algebra as group admission,
 // removing just the runner-count limit for the diagnostic counterfactual.
-func namedGroupRunnerLimitOnly(shared *sharedAdmission, g BrokerGrantSpec, allocated Allocations) bool {
+func namedGroupRunnerLimitOnly(shared *sharedAdmission, g BrokerGrantSpec, allocated Allocations) (groupID string, charged, limit int64, ok bool) {
 	if shared == nil || shared.groups == nil {
-		return false
+		return "", 0, 0, false
 	}
 	id := shared.groups.byHost[g.Host]
 	group, ok := shared.groups.groups[id]
 	if id == "" || !ok || shared.groups.byPool[g.Authority.PoolID] != id {
-		return false
+		return "", 0, 0, false
 	}
 	used, ok := group.Charged(allocated)
 	if !ok || fitsBounded(used.Runners, g.Resources.Runners, group.Limit.Runners) {
-		return false
+		return "", 0, 0, false
 	}
 	relaxed := group.Limit
 	relaxed.Runners = math.MaxInt64
-	return fits(used, g.Resources, relaxed)
+	if !fits(used, g.Resources, relaxed) {
+		return "", 0, 0, false
+	}
+	return id, used.Runners, group.Limit.Runners, true
 }
 
 func brokerGrantID(batch string, index int) string {

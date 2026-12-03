@@ -58,6 +58,15 @@ or GitHub job test.
    row, or absence of a success audit event does **not** establish the
    reason. If the exact denial and other eligible headroom cannot be
    recovered from a qualified source, this step is unproven.
+
+   The installed allocator currently calls ordinary grant issuance, not the
+   diagnostic variant that can identify the named group's runner-count
+   limit in-process. That diagnostic is not published or persisted. There
+   is no installed log, API response, or ledger record that can recover
+   this classification after refusal. Neither ordinary denial nor a green
+   offline CI result proves the shared cap. An installed evidence source
+   must bind the exact denied candidate, group, policy revision, and A's
+   still-held charge before this step is qualified.
 3. **A and its storage are independently proven retired.** A completes
    naturally. Retain the exact root-fenced retirement intent, STOP/DELETE
    terminal receipts, and authenticated diagnostics joining the held
