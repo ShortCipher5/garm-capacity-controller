@@ -60,13 +60,45 @@ jobs:
           export GOENV=off GOWORK=off GOTOOLCHAIN=local GOTELEMETRY=off CGO_ENABLED=1
           export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GOMODCACHE="$stage/mods" GOCACHE="$stage/prepcache"
           test "$("$stage/go/bin/go" version)" = 'go version go1.27.4 linux/amd64'
-          for repo in "$stage/ctrl" "$stage/up"; do
+          for role in ctrl up; do
             (
-              cd "$repo"
+              cd "$stage/$role"
+              printf 'stock-wire prep: %s dependency-download\n' "$role"
               "$stage/go/bin/go" mod download all
+              printf 'stock-wire prep: %s dependency-verification\n' "$role"
               "$stage/go/bin/go" mod verify
-              "${git_cmd[@]}" status --porcelain --untracked-files=all --ignored >"$stage/git-status"
-              test ! -s "$stage/git-status"
+              printf 'stock-wire prep: %s checkout-status\n' "$role"
+              if "${git_cmd[@]}" status --porcelain --untracked-files=all --ignored >"$stage/git-status" 2>/dev/null; then
+                :
+              else
+                rc=$?
+                printf 'stock-wire prep: %s checkout-status-command-failed\n' "$role" >&2
+                exit "$rc"
+              fi
+              if test -s "$stage/git-status"; then
+                # Classify without displaying filenames, status output, or a diff.
+                if module_status=$("${git_cmd[@]}" status --porcelain --untracked-files=all --ignored -- go.mod go.sum 2>/dev/null); then
+                  if test -n "$module_status"; then
+                    printf 'stock-wire prep: %s module-file-drift\n' "$role" >&2
+                  fi
+                else
+                  printf 'stock-wire prep: %s module-status-command-failed\n' "$role" >&2
+                fi
+                tracked=0 untracked=0 ignored=0 staged=0
+                while IFS= read -r row; do
+                  case "$row" in
+                    '?? '*) untracked=1 ;;
+                    '!! '*) ignored=1 ;;
+                    *) tracked=1; if [[ ${row:0:1} != ' ' ]]; then staged=1; fi ;;
+                  esac
+                done <"$stage/git-status"
+                if (( tracked )); then printf 'stock-wire prep: %s tracked-drift\n' "$role" >&2; fi
+                if (( staged )); then printf 'stock-wire prep: %s staged-drift\n' "$role" >&2; fi
+                if (( untracked )); then printf 'stock-wire prep: %s untracked-drift\n' "$role" >&2; fi
+                if (( ignored )); then printf 'stock-wire prep: %s ignored-drift\n' "$role" >&2; fi
+                exit 1
+              fi
+              printf 'stock-wire prep: %s clean\n' "$role"
             )
           done
           PREP
