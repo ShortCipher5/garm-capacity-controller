@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
 	"github.com/mattn/go-sqlite3"
 )
 
@@ -382,7 +383,7 @@ func sqliteCheckArtifact(ctx context.Context, s *SQLiteStore) error {
 	return sqliteCheckPoolRoutes(ctx, s)
 }
 
-// sqliteCheckIndexedSlotReleases checks the consistency of the durable modern
+// sqliteCheckIndexedSlotReleases checks the consistency of the durable
 // release journal on an isolated backup/restore copy. A release key excludes
 // that reservation from allocation, so a valid SQLite row alone is insufficient.
 // This does not reauthorize a release, establish physical absence, or fence a
@@ -415,41 +416,67 @@ func sqliteCheckIndexedSlotReleases(ctx context.Context, s *SQLiteStore) error {
  x.absence_digest,x.record,x.released_at,x.scoped_resource_id,x.physical_pair,
  EXISTS(SELECT 1 FROM reservations r WHERE r.request_key=x.request_key AND r.pool=x.pool AND r.host=x.host
   AND r.cpu=x.cpu AND r.ram=x.ram AND r.disk=x.disk AND r.runners=x.runners),
- COALESCE(a.n,0),COALESCE(a.recorded_at,''),COALESCE(a.last_sequence,0)
+ COALESCE(a.n,0),COALESCE(a.recorded_at,''),COALESCE(a.last_sequence,0),COALESCE(a.kind,'')
 FROM releases x LEFT JOIN (
- SELECT request_key,count(*) AS n,min(recorded_at) AS recorded_at,max(sequence) AS last_sequence
- FROM audit WHERE kind='slot_reuse_released' GROUP BY request_key
-) a ON a.request_key=x.request_key
-WHERE x.physical_pair<>'' OR x.scoped_resource_id<>'' OR a.last_sequence>?`, firstIndexed.Int64)
+ SELECT request_key,count(*) AS n,min(recorded_at) AS recorded_at,max(sequence) AS last_sequence,min(kind) AS kind
+ FROM audit WHERE kind IN ('slot_reuse_released','released_confirmed_absence') GROUP BY request_key
+) a ON a.request_key=x.request_key`)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var hold Request
-			var digest, releasedAt, scopedID, pair, auditAt string
+			var digest, releasedAt, scopedID, pair, auditAt, auditKind string
 			var record []byte
 			var hasReservation bool
 			var auditCount, auditSequence int64
 			if err := rows.Scan(&hold.Key, &hold.Pool, &hold.Host, &hold.Resources.CPU,
 				&hold.Resources.RAM, &hold.Resources.Disk, &hold.Resources.Runners,
-				&digest, &record, &releasedAt, &scopedID, &pair, &hasReservation, &auditCount, &auditAt, &auditSequence); err != nil {
+				&digest, &record, &releasedAt, &scopedID, &pair, &hasReservation, &auditCount, &auditAt, &auditSequence, &auditKind); err != nil {
 				return err
 			}
 			at, err := time.Parse(time.RFC3339Nano, releasedAt)
 			if err != nil || at.IsZero() || !validRequest(hold) || !hasReservation ||
-				auditCount != 1 || auditAt != releasedAt || auditSequence <= firstIndexed.Int64 ||
+				auditCount != 1 || auditAt != releasedAt || auditSequence <= 0 ||
 				len(record) == 0 || len(record) > 16384 ||
 				evidenceDigest(record) != digest {
 				return conflict
 			}
-			var evidence SlotReuseEvidence
-			if json.Unmarshal(record, &evidence) != nil || evidence.Version != SlotReuseEvidenceVersion ||
-				!validSlotReuseIdentity(evidence.Identity, hold) || scopedID != evidence.Identity.ResourceID ||
-				pair != evidence.Identity.Instance+"/"+evidence.Identity.Generation {
+			var decoded any
+			switch auditKind {
+			case "slot_reuse_released":
+				var evidence SlotReuseEvidence
+				if json.Unmarshal(record, &evidence) != nil || evidence.Version != SlotReuseEvidenceVersion ||
+					!validSlotReuseIdentity(evidence.Identity, hold) {
+					return conflict
+				}
+				if auditSequence < firstIndexed.Int64 {
+					if scopedID != "" || pair != "" {
+						return conflict
+					}
+				} else if auditSequence == firstIndexed.Int64 || scopedID != evidence.Identity.ResourceID ||
+					pair != evidence.Identity.Instance+"/"+evidence.Identity.Generation {
+					return conflict
+				}
+				decoded = evidence
+			case "released_confirmed_absence":
+				var evidence incusapi.ProjectAbsenceRecord
+				if scopedID != "" || pair != "" || json.Unmarshal(record, &evidence) != nil {
+					return conflict
+				}
+				subject := evidence.Identity.Subject
+				if subject.ReservationKey != hold.Key || subject.PoolID != hold.Pool ||
+					subject.CPUMillis != hold.Resources.CPU || subject.RAMMiB != hold.Resources.RAM ||
+					evidence.MatchingPasses != 2 || evidence.SnapshotAtomic || !evidence.ProjectOnly ||
+					evidence.StartedAt.IsZero() || !evidence.CompletedAt.After(evidence.StartedAt) {
+					return conflict
+				}
+				decoded = evidence
+			default:
 				return conflict
 			}
-			canonical, err := json.Marshal(evidence)
+			canonical, err := json.Marshal(decoded)
 			if err != nil || !bytes.Equal(canonical, record) {
 				return conflict
 			}
