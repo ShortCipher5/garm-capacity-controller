@@ -175,7 +175,7 @@ func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
 		t.Fatal(err)
 	}
 	domain := strings.Repeat("d", 64)
-	files := map[string]string{"bin/Runner.Listener": strings.Repeat("1", 64)}
+	files := map[string]string{"bin/Runner.Listener": strings.Repeat("1", 64), "bin/Runner.Listener.dll": strings.Repeat("2", 64)}
 	rawFiles, _ := json.Marshal(files)
 	img := protectedboot.ImageDescriptor{
 		InitSHA256: strings.Repeat("3", 64), LauncherSHA256: strings.Repeat("4", 64),
@@ -213,14 +213,14 @@ func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
 		NativeServerName:    "tier1-host-a",
 		NativeServerVersion: "6.0.4",
 	}
+	fence, err := store.BeginReconciliation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	obsDesc, err := nativeidentity.Observe(ctx, nativeidentity.Configuration{
 		Endpoint: ownerSrv.URL, TLS: ownerCliTLS, DomainID: domain, PolicyDigest: policy.Digest(),
 		OwnerServerLeaf: desc.OwnerServerLeaf, OwnerClientLeaf: desc.OwnerClientLeaf,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fence, err := store.BeginReconciliation(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

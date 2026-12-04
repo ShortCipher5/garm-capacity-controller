@@ -70,7 +70,7 @@ func TestGuardedOwnerEpochReconnectAllowsSameOwnerAndFencesReplacement(t *testin
 	}))
 	defer server.Close()
 
-	files := map[string]string{"bin/Runner.Listener": strings.Repeat("3", 64)}
+	files := map[string]string{"bin/Runner.Listener": strings.Repeat("3", 64), "bin/Runner.Listener.dll": strings.Repeat("2", 64)}
 	rawFiles, _ := json.Marshal(files)
 	image := protectedboot.ImageDescriptor{
 		InitSHA256: strings.Repeat("4", 64), LauncherSHA256: strings.Repeat("5", 64),

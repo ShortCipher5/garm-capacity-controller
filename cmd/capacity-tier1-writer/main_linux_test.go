@@ -131,7 +131,7 @@ func (p *cliTestPKI) mintFiles(t *testing.T, name string, client bool) (securefi
 }
 
 func makeCLIProtectedPolicySpec(controllerID, host, domainID, poolA string) nativeapi.PolicySpec {
-	files := map[string]string{"bin/Runner.Listener": strings.Repeat("1", 64)}
+	files := map[string]string{"bin/Runner.Listener": strings.Repeat("1", 64), "bin/Runner.Listener.dll": strings.Repeat("2", 64)}
 	rawFiles, _ := json.Marshal(files)
 	img := protectedboot.ImageDescriptor{
 		InitSHA256: strings.Repeat("3", 64), LauncherSHA256: strings.Repeat("4", 64),
@@ -214,14 +214,14 @@ func setupActivatedCLILedger(t *testing.T, pki *cliTestPKI) (dbPath, idPath, lin
 		NativeServerName:    "tier1-host-a",
 		NativeServerVersion: "6.0.4",
 	}
+	fence, err := store.BeginReconciliation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	obsDesc, err := nativeidentity.Observe(ctx, nativeidentity.Configuration{
 		Endpoint: ownerSrv.URL, TLS: ownerCliTLS, DomainID: domain, PolicyDigest: policy.Digest(),
 		OwnerServerLeaf: desc.OwnerServerLeaf, OwnerClientLeaf: desc.OwnerClientLeaf,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fence, err := store.BeginReconciliation(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,6 +363,9 @@ func TestCapacityTier1WriterServeDefaultOffAndValidation(t *testing.T) {
 	pki := newCLITestPKI(t)
 	srvFiles, _, _ := pki.mintFiles(t, "srv-v32", false)
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	dbPath := filepath.Join(dir, "v32.db")
 	idPath := filepath.Join(dir, "v32.id")
 	poolA := "11111111-1111-4111-8111-111111111111"
@@ -396,7 +399,7 @@ func TestCapacityTier1WriterServeDefaultOffAndValidation(t *testing.T) {
 			poolA: {
 				ProviderName:      "stock",
 				ClientFingerprint: strings.Repeat("c", 64),
-				MetadataURL:       "https://127.0.0.1:9445/meta",
+				MetadataURL:       "https://127.0.0.1:9445/api/v1/metadata",
 				GitHubURL:         "https://github.com/org/repo-a",
 				Hosts: map[string]writerHostConfig{
 					"host-a": {

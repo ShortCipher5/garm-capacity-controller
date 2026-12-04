@@ -767,7 +767,7 @@ func TestGuardedNativeStockGatewayAndAllocatorConsumeFixedPoolGrantsEndToEnd(t *
 	defer ownerSrv.Close()
 
 	domain := strings.Repeat("a", 64)
-	files := map[string]string{"bin/Runner.Listener": strings.Repeat("1", 64)}
+	files := map[string]string{"bin/Runner.Listener": strings.Repeat("1", 64), "bin/Runner.Listener.dll": strings.Repeat("2", 64)}
 	rawFiles, _ := json.Marshal(files)
 	imgDesc := protectedboot.ImageDescriptor{
 		InitSHA256: strings.Repeat("3", 64), LauncherSHA256: strings.Repeat("4", 64),
@@ -826,14 +826,14 @@ func TestGuardedNativeStockGatewayAndAllocatorConsumeFixedPoolGrantsEndToEnd(t *
 
 	ownerClientTLS := &tls.Config{RootCAs: ca.roots, Certificates: []tls.Certificate{ownerCliCert}, MinVersion: tls.VersionTLS13}
 	ownerAuthTLS := &tls.Config{RootCAs: ca.roots, Certificates: []tls.Certificate{ownerAuthCert}, MinVersion: tls.VersionTLS13}
+	fence, err := store.BeginReconciliation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	obsDesc, err := nativeidentity.Observe(ctx, nativeidentity.Configuration{
 		Endpoint: ownerSrv.URL, TLS: ownerClientTLS, DomainID: domain, PolicyDigest: policy.Digest(),
 		OwnerServerLeaf: owner.descriptor.OwnerServerLeaf, OwnerClientLeaf: owner.descriptor.OwnerClientLeaf,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fence, err := store.BeginReconciliation(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
