@@ -172,3 +172,49 @@ func TestParseSwapPageCountersRejectsMissingDuplicatesAndInvalid(t *testing.T) {
 		})
 	}
 }
+
+func TestParseMeminfoFieldsIndependence(t *testing.T) {
+	const unknown = -1
+	for _, tc := range []struct {
+		name, raw string
+		want      [3]int64 // bytes, or -1 for absent
+	}{
+		{"partial true zero", "MemAvailable: 0 kB\n", [3]int64{unknown, 0, unknown}},
+		{"malformed independent", "MemAvailable: 0 MB\nSUnreclaim: 1 kB\nMemTotal: 4 kB\n", [3]int64{4096, unknown, 1024}},
+		{"invalid total", "MemTotal: 0 kB\nMemAvailable: 1 kB\n", [3]int64{unknown, 1024, unknown}},
+		{"duplicates never recover", "SUnreclaim: ?\nSUnreclaim: 2 kB\nSUnreclaim: 2 kB\nMemAvailable: 0 kB\n", [3]int64{unknown, 0, unknown}},
+		{"duplicate after valid", "MemTotal: 5 kB\nMemTotal: 5 kB\nMemAvailable: 1 kB\n", [3]int64{unknown, 1024, unknown}},
+		{"available exceeds total", "MemAvailable: 9 kB\nSUnreclaim: 0 kB\nMemTotal: 8 kB\n", [3]int64{8192, unknown, 0}},
+		{"slab exceeds total", "MemTotal: 2 kB\nSUnreclaim: 3 kB\nMemAvailable: 2 kB\n", [3]int64{2048, 2048, unknown}},
+		{"overflow unavailable", "SUnreclaim: 18014398509481984 kB\nMemTotal: 2 kB\n", [3]int64{2048, unknown, unknown}},
+		{"no targeted fields", "Slab: 1 kB\n", [3]int64{unknown, unknown, unknown}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := ParseMeminfoFields([]byte(tc.raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, got := range []*uint64{v.TotalBytes, v.AvailableBytes, v.UnreclaimableSlabBytes} {
+				if tc.want[i] == unknown {
+					if got != nil {
+						t.Errorf("field %d: got %d, want absent", i, *got)
+					}
+				} else if got == nil || *got != uint64(tc.want[i]) {
+					t.Errorf("field %d: want %d bytes", i, tc.want[i])
+				}
+			}
+			if _, err := ParseMeminfo([]byte(tc.raw)); !errors.Is(err, ErrMeminfo) {
+				t.Fatalf("strict API accepted partial reading: %v", err)
+			}
+		})
+	}
+}
+
+func TestParseMeminfoFieldsRejectsBadFraming(t *testing.T) {
+	for _, raw := range []string{"", "MemAvailable: 0 kB", "MemAvailable: 0 kB\nbroken\n", ": 0 kB\n", "MemTotal:\x00\n", strings.Repeat("x", maxMeminfoBytes) + "\n"} {
+		v, err := ParseMeminfoFields([]byte(raw))
+		if !errors.Is(err, ErrMeminfo) || v != (MeminfoFields{}) {
+			t.Fatalf("invalid framing returned values or no error: %+v, %v", v, err)
+		}
+	}
+}
