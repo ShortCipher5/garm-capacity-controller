@@ -31,8 +31,43 @@ test("resource usage wire accepts every documented state", () => {
   assert.ok(validateCIJobResourceUsage({state: "unavailable", as_of: null, reason: "provider_origin_join_unsupported"}));
   assert.equal(validateCIJobResourceUsage({state: "verified", as_of: null, measured}), null);
   assert.equal(validateCIJobResourceUsage({state: "partial", as_of: null, measured}), null);
-  // Single-gauge RAM without a time-weighted mean stays valid.
-  assert.ok(validateCIJobResourceUsage({state: "verified", as_of: "2026-01-02T03:04:35Z", measured: {...measured, ram: {sample_peak_bytes: "50", gauge_samples: 3}}}));
+  // A RAM peak without a time-weighted mean is usable but not verified coverage.
+  assert.ok(validateCIJobResourceUsage({state: "partial", as_of: "2026-01-02T03:04:35Z", measured: {...measured, ram: {sample_peak_bytes: "50", gauge_samples: 3}}}));
+});
+
+test("verified usage requires complete CPU and time-weighted RAM coverage", () => {
+  const as_of = "2026-01-02T03:04:35Z";
+  const wire = (state, m) => validateCIJobResourceUsage({state, as_of, measured: m});
+  const {cpu, ram, ...base} = measured;
+  const validPartial = {
+    "CPU only": {...base, cpu},
+    "RAM only": {...base, ram},
+    "incomplete CPU": {...measured, cpu: {...cpu, covered_ns: "1", complete: false}},
+    "incomplete RAM": {...measured, ram: {...ram, covered_ns: "1", complete: false}},
+    "gauge-only RAM": {...measured, ram: {sample_peak_bytes: "50", gauge_samples: 3}},
+    "single zero RAM sample": {...base, samples: 1, ram: {sample_peak_bytes: "0", gauge_samples: 1}},
+    "disk only": {...base, disk: {state: "verified", version: "disk-measured/v2",
+      write: {bytes: "0", covered_ns: "6000000000", complete: true}}},
+  };
+  for (const [name, m] of Object.entries(validPartial)) {
+    assert.ok(wire("partial", m), name);
+    assert.equal(wire("verified", m), null, name);
+  }
+  assert.ok(wire("verified", measured));
+  assert.ok(wire("partial", measured)); // Do not upgrade or refuse a conservative producer.
+});
+
+test("CPU and time-weighted RAM intervals require positive coverage and two samples", () => {
+  const as_of = "2026-01-02T03:04:35Z";
+  const wire = (m) => validateCIJobResourceUsage({state: "partial", as_of, measured: m});
+  const {cpu, ram, ...base} = measured;
+  assert.equal(wire({...base, cpu: {...cpu, covered_ns: "0", complete: false}}), null);
+  assert.equal(wire({...base, samples: 1, cpu}), null);
+  assert.equal(wire({...base, ram: {...ram, covered_ns: "0", complete: false}}), null);
+  assert.equal(wire({...base, ram: {...ram, gauge_samples: 1}}), null);
+  assert.equal(wire({...base, ram: {covered_ns: ram.covered_ns, complete: true, mean_bytes: ram.mean_bytes}}), null);
+  assert.ok(wire({...base, samples: 2, cpu: {...cpu, average_millicpu: "0", peak_interval_millicpu: "0"}}));
+  assert.ok(wire({...base, samples: 2, ram: {...ram, mean_bytes: "0", sample_peak_bytes: "0", gauge_samples: 2}}));
 });
 
 test("resource usage wire rejects malformed metric values at the boundary", () => {
