@@ -225,7 +225,8 @@ func (h *Handler) serveGarm(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		review, err := reader.reviewDisabledPoolStage(ctx)
-		if err != nil {
+		if err != nil || ctx.Err() != nil || !review.PoolDisabled || review.ActivationAllowed ||
+			review.ObservedAt.IsZero() || review.ObservedAt.After(time.Now()) {
 			fail(http.StatusServiceUnavailable, "exact disabled-pool stage not verified")
 			return
 		}
