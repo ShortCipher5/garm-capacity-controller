@@ -525,11 +525,11 @@ func ciUTC(t *time.Time) *time.Time {
 
 // encoding/json defaults to last duplicate or case-aliased key winning; never
 // allow ambiguity about an authoritative field. Unknown fields are not retained.
-func ciObject(raw []byte, dst any) error {
-	return ciObjectWithCheckRun(raw, dst, nil)
+func ciObject(raw []byte, dst any, additionalKeys ...string) error {
+	return ciObjectWithCheckRun(raw, dst, nil, additionalKeys...)
 }
 
-func ciObjectWithCheckRun(raw []byte, dst any, checkRun *json.RawMessage) error {
+func ciObjectWithCheckRun(raw []byte, dst any, checkRun *json.RawMessage, additionalKeys ...string) error {
 	if checkRun != nil {
 		*checkRun = nil
 	}
@@ -546,6 +546,11 @@ func ciObjectWithCheckRun(raw []byte, dst any, checkRun *json.RawMessage) error 
 		key, err := d.Token()
 		k, ok := key.(string)
 		folded := ciFoldKey(k)
+		for _, canonical := range additionalKeys {
+			if k != canonical && strings.EqualFold(k, canonical) {
+				return ErrObservation
+			}
+		}
 		if err != nil || !ok || seen[folded] || ciWireAlias(k) {
 			return ErrObservation
 		}

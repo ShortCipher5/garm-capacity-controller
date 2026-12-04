@@ -1,0 +1,215 @@
+package observerview
+
+import (
+	"context"
+	"maps"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/hosthealth"
+)
+
+const maxSafePressureInteger = 1<<53 - 1
+
+// PressureDashboardView contains only display data. Times are local to the
+// controller; observer credentials, boot and review details are never exported.
+type PressureDashboardView struct {
+	Status          string             `json:"status"`
+	LastObservedAt  *time.Time         `json:"last_observed_at,omitempty"`
+	SampleExpiresAt *time.Time         `json:"sample_expires_at,omitempty"`
+	Readings        map[string]float64 `json:"readings,omitempty"`
+}
+
+// EnrolledPressureProjection connects an independently operated pressure
+// review to a same-session sampler and owns its one pressure poller. Neither
+// construction nor rendering starts a goroutine or a remote acquisition.
+type EnrolledPressureProjection struct {
+	config     enrolledmonitoring.OptIn
+	projection *enrolledmonitoring.Projection
+	gate       *enrolledmonitoring.Gate[hosthealth.HostPressureWireV1]
+	poller     *PressurePoller
+}
+
+func NewEnrolledPressureProjection(config enrolledmonitoring.OptIn, projection *enrolledmonitoring.Projection, sampler enrolledmonitoring.Sampler[hosthealth.HostPressureWireV1]) (*EnrolledPressureProjection, error) {
+	if projection == nil || !hostID.MatchString(config.Enrollment.HostID) {
+		return nil, enrolledmonitoring.ErrUnavailable
+	}
+	gate, err := enrolledmonitoring.NewPressure(config, projection, sampler)
+	if err != nil {
+		return nil, err
+	}
+	s := &EnrolledPressureProjection{config: config, projection: projection, gate: gate}
+	// Initialize once before publishing s; concurrent constructors never race.
+	s.poller = &PressurePoller{&pressurePollState{source: s}}
+	return s, nil
+}
+
+// HeldPressure can only be populated by Capture. Its retained data neither
+// grants permission to poll nor remains visible after its captured review
+// is replaced, revoked or expired.
+type HeldPressure struct {
+	source     *EnrolledPressureProjection
+	generation uint64
+	observed   time.Time
+	lease      pressureLease
+	readings   map[string]float64
+}
+
+// wall is for checking signed review timestamps. local preserves the process
+// monotonic reading and is never converted to UTC or sent to the dashboard.
+type pressureMoment struct {
+	wall  time.Time
+	local time.Time
+}
+
+func pressureNow() pressureMoment {
+	now := time.Now()
+	return pressureMoment{wall: now.UTC(), local: now}
+}
+
+type pressureLease struct {
+	wallEnd  time.Time
+	localEnd time.Time
+}
+
+func pressureLeaseAt(start pressureMoment, reviews ...time.Time) pressureLease {
+	wallEnd := start.wall.Add(staleAfter)
+	for _, reviewed := range reviews {
+		if end := reviewed.UTC().Add(staleAfter); end.Before(wallEnd) {
+			wallEnd = end
+		}
+	}
+	// Convert the remaining wall budget at capture, never at render time.
+	// Adding it to the untouched local snapshot retains monotonic comparison.
+	return pressureLease{wallEnd: wallEnd, localEnd: start.local.Add(wallEnd.Sub(start.wall))}
+}
+
+func (l pressureLease) current(now pressureMoment) bool {
+	return now.wall.Before(l.wallEnd) && now.local.Before(l.localEnd)
+}
+
+// Capture is for a background worker, never a dashboard request. Separately
+// check the generation surrounding the gate read to bind the expiry to the
+// exact review; neither a newer review nor later rendering extends the sample.
+func (s *EnrolledPressureProjection) Capture(ctx context.Context) (*HeldPressure, error) {
+	if s == nil || s.gate == nil || ctx == nil || ctx.Err() != nil {
+		return nil, enrolledmonitoring.ErrUnavailable
+	}
+	start := pressureNow()
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	before, err := s.projection.Current(ctx, s.config.Enrollment.HostID)
+	if err != nil || !s.matches(before) {
+		return nil, enrolledmonitoring.ErrUnavailable
+	}
+	lease := pressureLeaseAt(start, before.IncusAt, before.ObserverAt)
+	if !lease.current(pressureNow()) {
+		return nil, enrolledmonitoring.ErrUnavailable
+	}
+	sample, err := s.gate.Read(ctx)
+	if err != nil {
+		return nil, enrolledmonitoring.ErrUnavailable
+	}
+	readings, ok := pressureReadings(sample.Value, sample.Observer.BootID)
+	if !ok {
+		return nil, enrolledmonitoring.ErrUnavailable
+	}
+	if !lease.current(pressureNow()) {
+		return nil, enrolledmonitoring.ErrUnavailable
+	}
+	after, err := s.projection.Current(ctx, s.config.Enrollment.HostID)
+	now := pressureNow()
+	deadline, _ := ctx.Deadline()
+	if err != nil || ctx.Err() != nil || !now.local.Before(deadline) || !s.matches(after) ||
+		before.Generation != after.Generation || sample.Observer != before.Observer ||
+		sample.ObservedAt.Before(start.local) || sample.ObservedAt.After(now.local) ||
+		sample.ObservedAt.UTC().Before(start.wall) || sample.ObservedAt.UTC().After(now.wall) {
+		return nil, enrolledmonitoring.ErrUnavailable
+	}
+	lease = pressureLeaseAt(start, before.IncusAt, before.ObserverAt, after.IncusAt, after.ObserverAt)
+	if !lease.current(now) {
+		return nil, enrolledmonitoring.ErrUnavailable
+	}
+	return &HeldPressure{s, before.Generation, sample.ObservedAt, lease, readings}, nil
+}
+
+func (s *EnrolledPressureProjection) matches(r enrolledmonitoring.Review) bool {
+	return r.Allowed && r.Generation > 0 && r.Enrollment == s.config.Enrollment && r.Observer == s.config.Observer
+}
+
+// View never samples or starts a review. It reads only the local review
+// projection and removes readings on expiry or any loss of exact authority.
+func (h *HeldPressure) View(ctx context.Context) PressureDashboardView {
+	return h.viewWithClock(ctx, pressureNow)
+}
+
+func (h *HeldPressure) viewWithClock(ctx context.Context, clock func() pressureMoment) PressureDashboardView {
+	const unavailable = "unavailable"
+	if h == nil || h.source == nil || ctx == nil || ctx.Err() != nil {
+		return PressureDashboardView{Status: unavailable}
+	}
+	observed := h.observed
+	now := clock()
+	if now.wall.Before(observed.UTC()) || !h.lease.current(now) {
+		return PressureDashboardView{Status: "stale", LastObservedAt: &observed}
+	}
+	v := maps.Clone(h.readings)
+	s := h.source
+	r, err := s.projection.Current(ctx, s.config.Enrollment.HostID)
+	if err != nil || ctx.Err() != nil || !s.matches(r) || r.Generation != h.generation {
+		return PressureDashboardView{Status: unavailable, LastObservedAt: &observed}
+	}
+	finished := clock()
+	if finished.wall.Before(now.wall) || finished.local.Before(now.local) || !h.lease.current(finished) {
+		return PressureDashboardView{Status: "stale", LastObservedAt: &observed}
+	}
+	expiry := h.lease.wallEnd
+	return PressureDashboardView{Status: "current", LastObservedAt: &observed, SampleExpiresAt: &expiry, Readings: v}
+}
+
+func pressureReadings(w hosthealth.HostPressureWireV1, boot string) (map[string]float64, bool) {
+	total, available, slab := w.MemoryTotalBytes, w.MemoryAvailableBytes, w.SlabUnreclaimableBytes
+	if boot == "" || w.BootID != boot ||
+		(total == nil && available == nil && slab == nil && w.MemoryFull == nil && w.IOFull == nil && w.Swap == nil) ||
+		(total != nil && (*total == 0 || (available != nil && *available > *total) || (slab != nil && *slab > *total))) {
+		return nil, false
+	}
+
+	out := make(map[string]float64, 11)
+	put := func(key string, n *uint64) {
+		if n != nil && *n <= maxSafePressureInteger {
+			out[key] = float64(*n)
+		}
+	}
+	put("memoryTotalBytes", total)
+	put("memoryAvailableBytes", available)
+	put("slabUnreclaimableBytes", slab)
+	for _, pressure := range []struct {
+		prefix string
+		full   *hosthealth.PressureFullWireV1
+	}{{"memory", w.MemoryFull}, {"io", w.IOFull}} {
+		f := pressure.full
+		if f != nil {
+			if f.Avg10Hundredths > 10000 || f.Avg60Hundredths > 10000 || f.Avg300Hundredths > 10000 {
+				return nil, false
+			}
+			out[pressure.prefix+"FullAvg10Hundredths"] = float64(f.Avg10Hundredths)
+			out[pressure.prefix+"FullAvg60Hundredths"] = float64(f.Avg60Hundredths)
+			out[pressure.prefix+"FullAvg300Hundredths"] = float64(f.Avg300Hundredths)
+		}
+	}
+	if w.Swap != nil {
+		swap := w.Swap
+		if swap.ElapsedNanos < 1_000_000_000 || swap.ElapsedNanos > 5_000_000_000 {
+			return nil, false
+		}
+		seconds := float64(swap.ElapsedNanos) / 1_000_000_000
+		if swap.InPages <= maxSafePressureInteger {
+			out["swapInPagesPerSecond"] = float64(swap.InPages) / seconds
+		}
+		if swap.OutPages <= maxSafePressureInteger {
+			out["swapOutPagesPerSecond"] = float64(swap.OutPages) / seconds
+		}
+	}
+	return out, true
+}
