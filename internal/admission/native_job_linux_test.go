@@ -321,9 +321,15 @@ func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, obs
 	if e != nil {
 		t.Fatal(e)
 	}
+	verifyNativeJobObservationWriteClock(t, s, permit, o)
 	if e = s.RecordNativeJob(ctx, permit, o); e != nil {
 		t.Fatal("terminal", e)
 	}
+	retry, err := github.ObserveExactJob(ctx, repo, 91)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyNativeJobObservationReplayClock(t, s, permit, o, retry)
 	if e = s.RecordNativeJob(ctx, permit, o); e != nil {
 		t.Fatal("exact terminal retry", e)
 	}
@@ -475,6 +481,111 @@ func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, obs
 	}
 	if e = reopened.checkNativeJobs(ctx); e == nil {
 		t.Fatal("missing history ignored")
+	}
+}
+
+// Use the already authenticated fixture observation; only the ledger clock
+// changes. No concurrent test touches the store while its clock is replaced.
+func verifyNativeJobObservationWriteClock(t *testing.T, s *SQLiteStore, permit string, observation demandrepair.JobLifecycleObservation) {
+	t.Helper()
+	ctx := context.Background()
+	observed := observation.Record().ObservedAt
+	edge := observed.Add(time.Minute)
+	totals := func() (int, int64) {
+		t.Helper()
+		var rows int
+		var audit int64
+		if err := s.db.QueryRow("SELECT count(*) FROM native_job_observations").Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.db.QueryRow("SELECT COALESCE(max(sequence),0) FROM audit").Scan(&audit); err != nil {
+			t.Fatal(err)
+		}
+		return rows, audit
+	}
+	beforeRows, beforeAudit := totals()
+	for _, tc := range []struct {
+		name  string
+		times []time.Time
+	}{
+		{"expires before append", []time.Time{edge, edge.Add(time.Nanosecond)}},
+		{"clock regresses before append", []time.Time{observed.Add(time.Nanosecond), observed}},
+		{"expires after provisional append", []time.Time{observed, edge, edge.Add(time.Nanosecond)}},
+		{"clock regresses after provisional append", []time.Time{observed, edge, edge.Add(-time.Nanosecond)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalClock := s.now
+			ticks := 0
+			s.now = func() time.Time {
+				ticks++
+				return tc.times[min(ticks, len(tc.times))-1]
+			}
+			defer func() { s.now = originalClock }()
+			if err := s.RecordNativeJob(ctx, permit, observation); !errors.Is(err, ErrNativeJob) || ticks != len(tc.times) {
+				t.Fatalf("late job observation not refused at the expected boundary: %v (%d clock reads)", err, ticks)
+			}
+			if rows, audit := totals(); rows != beforeRows || audit != beforeAudit {
+				t.Fatal("late job refusal changed the durable row or audit sequence")
+			}
+			var terminalAudit int
+			if err := s.db.QueryRow("SELECT count(*) FROM audit WHERE kind='native_job_completed' AND request_key=?", permit).Scan(&terminalAudit); err != nil || terminalAudit != 0 {
+				t.Fatal("late job refusal left a terminal audit", terminalAudit, err)
+			}
+		})
+	}
+	if !nativeJobObservationFresh(observed, edge) || nativeJobObservationFresh(observed, edge.Add(time.Nanosecond)) {
+		t.Fatal("native job age limit lost its inclusive boundary")
+	}
+}
+
+// Replay should recheck the incoming timestamp rather than trying to refresh
+// history or requiring the persisted observation to meet today's admission age.
+func verifyNativeJobObservationReplayClock(t *testing.T, s *SQLiteStore, permit string, original, replay demandrepair.JobLifecycleObservation) {
+	t.Helper()
+	ctx := context.Background()
+	history, err := s.NativeJobHistory(ctx, permit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var audit int64
+	const lastAudit = "SELECT COALESCE(max(sequence),0) FROM audit"
+	if err := s.db.QueryRow(lastAudit).Scan(&audit); err != nil {
+		t.Fatal(err)
+	}
+	observed := replay.Record().ObservedAt
+	edge := observed.Add(time.Minute)
+	if nativeJobObservationFresh(original.Record().ObservedAt, edge) {
+		t.Fatal("replay fixture has no independently newer observation")
+	}
+	for _, tc := range []struct {
+		name  string
+		times [2]time.Time
+		want  error
+	}{
+		{"incoming replay expires on final check", [2]time.Time{edge, edge.Add(time.Nanosecond)}, ErrNativeJob},
+		{"clock regresses on final replay check", [2]time.Time{observed.Add(time.Nanosecond), observed}, ErrNativeJob},
+		{"fresh replay at inclusive limit accepts stale historical time", [2]time.Time{observed, edge}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalClock := s.now
+			ticks := 0
+			s.now = func() time.Time {
+				ticks++
+				return tc.times[min(ticks, len(tc.times))-1]
+			}
+			defer func() { s.now = originalClock }()
+			if err := s.RecordNativeJob(ctx, permit, replay); !errors.Is(err, tc.want) || ticks != len(tc.times) {
+				t.Fatalf("wrong final replay verdict: %v (%d clock reads), want %v", err, ticks, tc.want)
+			}
+			after, err := s.NativeJobHistory(ctx, permit)
+			if err != nil || !reflect.DeepEqual(after, history) {
+				t.Fatal("terminal replay changed historical evidence", err)
+			}
+			var afterAudit int64
+			if err := s.db.QueryRow(lastAudit).Scan(&afterAudit); err != nil || afterAudit != audit {
+				t.Fatal("terminal replay changed the audit sequence", afterAudit, err)
+			}
+		})
 	}
 }
 

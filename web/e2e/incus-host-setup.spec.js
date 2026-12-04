@@ -66,7 +66,7 @@ test("Add Server does not offer minimal initialization without the installed bri
   await expect(panel.getByText(/needs dnsmasq/)).toContainText("Incus is installed but unconfigured");
   await expect(panel.getByText(/Install-plan preview/)).toContainText("not approved, not installed, not verified");
   await expect(panel.getByText(/Install-plan preview/)).toContainText("dnsmasq-base 2.91-1+deb13u2 (amd64)");
-  await expect(panel.getByText(/Install-plan preview/)).toContainText("so the managed bridge can start");
+  await expect(panel.getByText(/Install-plan preview/)).toContainText("to satisfy the missing bridge prerequisite");
   await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
   await inspect(panel);
   await expect(panel.getByText(/No install-plan preview: local APT did not resolve this as exactly one new install/)).toBeVisible();

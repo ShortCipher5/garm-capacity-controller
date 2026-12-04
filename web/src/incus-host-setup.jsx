@@ -11,7 +11,7 @@ const states = {
 function BridgeAPTHint({hint}) {
   if (!hint) return null;
   if (hint.status==="unverified_local_candidate" && typeof hint.version==="string" && typeof hint.architecture==="string") {
-    return <p>Install-plan preview — not approved, not installed, not verified: a separately reviewed step would install exactly <code>dnsmasq-base {hint.version} ({hint.architecture})</code>, this host’s unverified local APT candidate, so the managed bridge can start, then inspect again. Minimal initialization would still need its own review. No install is offered from this inspection.</p>;
+    return <p>Install-plan preview — not approved, not installed, not verified: a separately reviewed step would install exactly <code>dnsmasq-base {hint.version} ({hint.architecture})</code>, this host’s unverified local APT candidate, to satisfy the missing bridge prerequisite, then inspect again. Minimal initialization would still need its own review. No install is offered from this inspection.</p>;
   }
   if (hint.status==="additional_changes_require_review") {
     return <p>No install-plan preview: local APT did not resolve this as exactly one new install. Review the existing package state or additional changes separately; no guessed install or automatic repair is offered.</p>;

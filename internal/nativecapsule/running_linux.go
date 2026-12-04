@@ -31,6 +31,7 @@ type Running struct {
 	transport     *http.Transport
 	clientClaimed *atomic.Bool
 	budgets       *storageBudgetState
+	adminSocket   *adminSocketContinuity
 }
 
 // Finish consumes the birth before writing to its bootstrap connection. No ACK,
@@ -78,15 +79,10 @@ func (s *Staged) Finish(ctx context.Context, storage nativezfs.Birth, nativeSHA,
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
-	s.conn.SetDeadline(deadline)
-	if _, e = s.conn.Write(append(raw, '\n')); e != nil {
+	if sendNativeRelease(ctx, s.conn, deadline, append(raw, '\n')) != nil {
 		return nil, ErrCapsule
 	}
-	ack, e := bufio.NewReaderSize(s.conn, 128).ReadString('\n')
-	if e != nil || ack != "{\"version\":1,\"state\":\"native_exec_pending\"}\n" {
-		return nil, ErrCapsule
-	}
-	r := &Running{staged: s, storage: storage, nativeSHA: nativeSHA, clientClaimed: new(atomic.Bool), network: network, budgets: &storageBudgetState{}}
+	r := &Running{staged: s, storage: storage, nativeSHA: nativeSHA, clientClaimed: new(atomic.Bool), network: network, budgets: &storageBudgetState{}, adminSocket: new(adminSocketContinuity)}
 	r.transport = &http.Transport{Proxy: nil, DisableKeepAlives: true, DialContext: r.dial, ResponseHeaderTimeout: 30 * time.Second}
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil || !s.peer.Alive() {
@@ -116,6 +112,24 @@ func (s *Staged) Finish(ctx context.Context, storage nativezfs.Birth, nativeSHA,
 	}
 	return nil, ErrCapsule
 }
+
+// sendNativeRelease runs after the durable release marker was created. Any
+// failure is terminal for this birth; callers must not retry or undo the marker.
+func sendNativeRelease(ctx context.Context, conn net.Conn, deadline time.Time, frame []byte) error {
+	if ctx.Err() != nil || conn.SetDeadline(deadline) != nil || ctx.Err() != nil {
+		return ErrCapsule
+	}
+	if n, err := conn.Write(frame); err != nil || n != len(frame) || ctx.Err() != nil {
+		return ErrCapsule
+	}
+	const expected = "{\"version\":1,\"state\":\"native_exec_pending\"}\n"
+	ack, err := bufio.NewReaderSize(conn, len(expected)).ReadSlice('\n')
+	if err != nil || string(ack) != expected || ctx.Err() != nil {
+		return ErrCapsule
+	}
+	return nil
+}
+
 func (r *Running) BirthID() string {
 	if r == nil || r.staged == nil {
 		return ""
@@ -159,11 +173,15 @@ func (r *Running) CheckScope(ctx context.Context) error {
 	return nil
 }
 func (r *Running) dial(ctx context.Context, _, _ string) (net.Conn, error) {
-	if r == nil || r.staged == nil || !r.staged.peer.Executable(r.nativeSHA) {
+	if r == nil || r.staged == nil || r.adminSocket == nil || !r.staged.peer.Executable(r.nativeSHA) {
 		return nil, ErrCapsule
 	}
 	p := r.staged.peer
 	path := fmt.Sprintf("/proc/%d/root%s/incus/unix.socket", p.PID(), RuntimeRoot)
+	before := sampleAdminSocket(path)
+	if !r.adminSocket.permits(before) {
+		return nil, ErrCapsule
+	}
 	c, e := (&net.Dialer{}).DialContext(ctx, "unix", path)
 	if e != nil {
 		return nil, ErrCapsule
@@ -188,11 +206,14 @@ func (r *Running) dial(ctx context.Context, _, _ string) (net.Conn, error) {
 	if e != nil || ce != nil || cred == nil || int(cred.Pid) != p.PID() || cred.Uid != p.UID() || cred.Gid != p.GID() || !p.Executable(r.nativeSHA) {
 		return nil, ErrCapsule
 	}
+	if !r.adminSocket.bindAuthenticated(before, sampleAdminSocket(path)) || !p.Executable(r.nativeSHA) {
+		return nil, ErrCapsule
+	}
 	good = true
 	return c, nil
 }
 func (r *Running) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req == nil || req.URL == nil || req.URL.Scheme != "http" || req.URL.Host != "native.invalid" || req.URL.User != nil || req.Host != "" && req.Host != "native.invalid" || r.CheckScope(req.Context()) != nil {
+	if !capsuleAdminRequestAllowed(req) || r.CheckScope(req.Context()) != nil {
 		return nil, ErrCapsule
 	}
 	return r.transport.RoundTrip(req)
