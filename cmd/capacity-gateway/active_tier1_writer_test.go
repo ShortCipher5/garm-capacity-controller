@@ -248,7 +248,8 @@ func TestActiveTier1WriterStartupFailClosedAndLiveRPCBridge(t *testing.T) {
 	allocClientFiles, _, allocFP := pki.mint(t, "alloc-writer-client", true)
 	_, opTLS, opFP := pki.mint(t, "operator-client", true)
 	_, stockClientTLS, stockLeafFP := pki.mint(t, "stock-provider-a", true)
-	_, ownerClientTLS, ownerClientFP := pki.mint(t, "owner-client", true)
+	_, _, ownerClientFP := pki.mint(t, "owner-client", true)
+	_, ownerObserverTLS, _ := pki.mint(t, "owner-observer", true)
 	_, ownerServerTLS, ownerServerFP := pki.mint(t, "owner-server", false)
 	garmClientFiles, garmClientTLS, _ := pki.mint(t, "garm-client", true)
 	_, garmSrvTLS, _ := pki.mint(t, "garm-proxy", false)
@@ -317,13 +318,41 @@ func TestActiveTier1WriterStartupFailClosedAndLiveRPCBridge(t *testing.T) {
 		NativeServerName:    "tier1-host-a",
 		NativeServerVersion: "6.0.4",
 	}
+	ownerEpoch, ownerScope := strings.Repeat("7", 64), strings.Repeat("8", 64)
+	observerLeaf := nativeidentity.Fingerprint(ownerObserverTLS.Certificates[0].Certificate[0])
 	ownerSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Path == nativeidentity.Path {
-			_ = json.NewEncoder(w).Encode(desc)
+		if r.Method != http.MethodGet || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 ||
+			nativeidentity.Fingerprint(r.TLS.PeerCertificates[0].Raw) != observerLeaf {
+			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		w.WriteHeader(http.StatusNotFound)
+		if epoch, scope := r.Header.Get(nativeidentity.OwnerEpochHeader), r.Header.Get(nativeidentity.OwnerEpochScopeHeader); (epoch != "" && epoch != ownerEpoch) || (scope != "" && scope != ownerScope) {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(nativeidentity.OwnerEpochHeader, ownerEpoch)
+		w.Header().Set(nativeidentity.OwnerEpochScopeHeader, ownerScope)
+		switch r.URL.Path {
+		case nativeidentity.Path:
+			_ = json.NewEncoder(w).Encode(desc)
+		case nativeidentity.OwnerEpochPath:
+			challenge := r.Header.Get(nativeidentity.OwnerEpochChallengeHeader)
+			nonce, err := hex.DecodeString(challenge)
+			if err != nil || len(nonce) != 32 || hex.EncodeToString(nonce) != challenge {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(nativeidentity.OwnerEpochRecord{
+				Version: nativeidentity.OwnerEpochVersion, DomainID: desc.DomainID, PolicyDigest: desc.PolicyDigest,
+				OwnerClientLeaf: desc.OwnerClientLeaf, OwnerServerLeaf: desc.OwnerServerLeaf,
+				ScopeSHA256: ownerScope, Incarnation: ownerEpoch, Challenge: challenge,
+				NativeServerKey: desc.NativeServerKey, NativeOrigin: desc.NativeOrigin, NativeScope: desc.NativeScope,
+				NativeServerName: desc.NativeServerName, NativeServerVersion: desc.NativeServerVersion,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
 	}))
 	ownerSrv.TLS = &tls.Config{
 		Certificates: ownerServerTLS.Certificates,
@@ -354,14 +383,14 @@ func TestActiveTier1WriterStartupFailClosedAndLiveRPCBridge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	obsDesc, err := nativeidentity.Observe(ctx, nativeidentity.Configuration{
-		Endpoint: ownerSrv.URL, TLS: ownerClientTLS, DomainID: domain, PolicyDigest: policy.Digest(),
-		OwnerServerLeaf: ownerServerFP, OwnerClientLeaf: ownerClientFP,
-	})
+	fence, err := initStore.BeginReconciliation(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fence, err := initStore.BeginReconciliation(ctx)
+	obsDesc, err := nativeidentity.Observe(ctx, nativeidentity.Configuration{
+		Endpoint: ownerSrv.URL, TLS: ownerObserverTLS, DomainID: domain, PolicyDigest: policy.Digest(),
+		OwnerServerLeaf: ownerServerFP, OwnerClientLeaf: ownerClientFP,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -455,7 +484,7 @@ func TestActiveTier1WriterStartupFailClosedAndLiveRPCBridge(t *testing.T) {
 	defer writerSrv.Close()
 
 	metaA, err := stockjit.NewManaged(ctx, stockjit.Policy{
-		MetadataURL: garmSrv.URL + "/meta", ControllerID: controllerID, PoolID: poolA, GitHubURL: "https://github.com/org/repo-a",
+		MetadataURL: garmSrv.URL + "/api/v1/metadata", ControllerID: controllerID, PoolID: poolA, GitHubURL: "https://github.com/org/repo-a",
 	}, ownershipA)
 	if err != nil {
 		t.Fatal(err)
@@ -469,7 +498,7 @@ func TestActiveTier1WriterStartupFailClosedAndLiveRPCBridge(t *testing.T) {
 				"host-a": {
 					Store: writerSrv.Store(), Policy: policy, DomainBindingSequence: domainBinding.Sequence, RequireOwnerEpoch: true,
 					Owner: nativeidentity.Configuration{
-						Endpoint: ownerSrv.URL, TLS: ownerClientTLS,
+						Endpoint: ownerSrv.URL, TLS: ownerObserverTLS,
 						DomainID: policy.DomainID(), PolicyDigest: policy.Digest(),
 						OwnerClientLeaf: ownerClientFP, OwnerServerLeaf: ownerServerFP,
 					},

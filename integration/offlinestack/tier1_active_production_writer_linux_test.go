@@ -833,14 +833,14 @@ func TestTier1ActiveProductionWriterEndToEndSharedCapTurnoverAndRecovery(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
+	fence, err := initStore.BeginReconciliation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	obsDesc, err := nativeidentity.Observe(ctx, nativeidentity.Configuration{
 		Endpoint: ownerSrv.URL, TLS: writerOwnerCallTLS, DomainID: domain, PolicyDigest: policy.Digest(),
 		OwnerServerLeaf: ownerServerFP, OwnerClientLeaf: ownerClientFP,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fence, err := initStore.BeginReconciliation(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -826,14 +826,14 @@ func TestGuardedNativeStockGatewayAndAllocatorConsumeFixedPoolGrantsEndToEnd(t *
 
 	ownerClientTLS := &tls.Config{RootCAs: ca.roots, Certificates: []tls.Certificate{ownerCliCert}, MinVersion: tls.VersionTLS13}
 	ownerAuthTLS := &tls.Config{RootCAs: ca.roots, Certificates: []tls.Certificate{ownerAuthCert}, MinVersion: tls.VersionTLS13}
+	fence, err := store.BeginReconciliation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	obsDesc, err := nativeidentity.Observe(ctx, nativeidentity.Configuration{
 		Endpoint: ownerSrv.URL, TLS: ownerClientTLS, DomainID: domain, PolicyDigest: policy.Digest(),
 		OwnerServerLeaf: owner.descriptor.OwnerServerLeaf, OwnerClientLeaf: owner.descriptor.OwnerClientLeaf,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fence, err := store.BeginReconciliation(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
