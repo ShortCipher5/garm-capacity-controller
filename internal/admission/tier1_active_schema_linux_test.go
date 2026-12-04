@@ -286,43 +286,59 @@ func TestTier1ActiveExistingV32MigrationPreservesAllStateAndActivationChecks(t *
 		t.Fatal(err)
 	}
 
-	// Persist one still-charged reservation (unresolved charge) and one
-	// released tombstone on the v32 active ledger before migration.
-	execCharged := execImg
-	execCharged.Name = "legacy-charged-runner"
-	chargedKey := executionKey(execCharged, poolA)
-	if _, err := store.AdmitPlacement(ctx, PlacementRequest{
-		Key: chargedKey, Pool: poolA, Resources: Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1},
-		Execution: execCharged, Hosts: []string{"host-a"}, Strategy: "first_fit",
-	}); err != nil {
-		t.Fatalf("AdmitPlacement(charged) failed: %v", err)
-	}
+	// Seed legal v32 history under a one-runner shared cap: admit the old
+	// runner first, and prove a second charge is refused until the original
+	// tombstone exists. The direct insert only represents a historical v32
+	// release in this migration fixture; it does not exercise or approve a
+	// physical retirement protocol.
+	legacyResources := Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}
 	execRetired := execImg
 	execRetired.Name = "legacy-retired-runner"
 	retiredKey := executionKey(execRetired, poolA)
 	retiredPlan, err := store.AdmitPlacement(ctx, PlacementRequest{
-		Key: retiredKey, Pool: poolA, Resources: Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1},
+		Key: retiredKey, Pool: poolA, Resources: legacyResources,
 		Execution: execRetired, Hosts: []string{"host-a"}, Strategy: "first_fit",
 	})
 	if err != nil {
 		t.Fatalf("AdmitPlacement(retired) failed: %v", err)
 	}
-	tombstoneRecord, err := json.Marshal(Release{Request: retiredPlan.Request, AbsenceDigest: strings.Repeat("7", 64), ReleasedAt: time.Now().UTC()})
+
+	execCharged := execImg
+	execCharged.Name = "legacy-charged-runner"
+	chargedKey := executionKey(execCharged, poolA)
+	charge := PlacementRequest{
+		Key: chargedKey, Pool: poolA, Resources: legacyResources,
+		Execution: execCharged, Hosts: []string{"host-a"}, Strategy: "first_fit",
+	}
+	if _, err := store.AdmitPlacement(ctx, charge); !errors.Is(err, ErrDenied) {
+		t.Fatalf("shared cap admitted a second v32 allocation before retirement: %v", err)
+	}
+
+	tombstone := Release{Request: retiredPlan.Request, AbsenceDigest: strings.Repeat("7", 64), ReleasedAt: time.Now().UTC()}
+	tombstoneRecord, err := json.Marshal(tombstone)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.db.Exec(
 		`INSERT INTO releases(request_key,pool,host,cpu,ram,disk,runners,absence_digest,record,released_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		retiredPlan.Request.Key, retiredPlan.Request.Pool, retiredPlan.Request.Host,
-		retiredPlan.Request.Resources.CPU, retiredPlan.Request.Resources.RAM, retiredPlan.Request.Resources.Disk,
-		retiredPlan.Request.Resources.Runners, strings.Repeat("7", 64), tombstoneRecord, time.Now().UTC().Format(time.RFC3339Nano),
+		tombstone.Request.Key, tombstone.Request.Pool, tombstone.Request.Host,
+		tombstone.Request.Resources.CPU, tombstone.Request.Resources.RAM, tombstone.Request.Resources.Disk,
+		tombstone.Request.Resources.Runners, tombstone.AbsenceDigest, tombstoneRecord, tombstone.ReleasedAt.Format(time.RFC3339Nano),
 	); err != nil {
 		t.Fatalf("insert pre-existing tombstone failed: %v", err)
+	}
+	if _, err := store.AdmitPlacement(ctx, charge); err != nil {
+		t.Fatalf("AdmitPlacement(charged) failed after historical retirement: %v", err)
 	}
 
 	preSnap, err := store.Snapshot(ctx)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if preSnap.Allocated.Global != legacyResources || len(preSnap.Reservations) != 2 ||
+		preSnap.Reservations[chargedKey].Request.Key != chargedKey ||
+		preSnap.Reservations[retiredKey].Request != tombstone.Request {
+		t.Fatalf("v32 fixture must contain one charged allocation and one retained retired allocation: %+v", preSnap)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
@@ -425,8 +441,14 @@ func TestTier1ActiveExistingV32MigrationPreservesAllStateAndActivationChecks(t *
 	}
 	if postSnap.Allocated.Global != preSnap.Allocated.Global ||
 		len(postSnap.Reservations) != len(preSnap.Reservations) ||
-		postSnap.Reservations[chargedKey].Request.Key != chargedKey {
+		postSnap.Reservations[chargedKey] != preSnap.Reservations[chargedKey] ||
+		postSnap.Reservations[retiredKey] != preSnap.Reservations[retiredKey] {
 		t.Fatalf("migration did not preserve balances/charges: pre=%+v post=%+v", preSnap.Allocated, postSnap.Allocated)
+	}
+	gotRelease, err := activeStore.LookupRelease(ctx, retiredKey)
+	if err != nil || gotRelease.Request != tombstone.Request || gotRelease.AbsenceDigest != tombstone.AbsenceDigest ||
+		!gotRelease.ReleasedAt.Equal(tombstone.ReleasedAt) {
+		t.Fatalf("migration did not preserve the exact v32 tombstone: got=%+v err=%v", gotRelease, err)
 	}
 	if err := activeStore.CheckBrokerAuthority(ctx); err != nil {
 		t.Fatalf("CheckBrokerAuthority failed on activated v33 store: %v", err)
