@@ -254,7 +254,9 @@ test("configured Incus handoff marks only a connector present in a fresh discove
   await next.press("Enter");
   await expect(page).toHaveURL(/#server-discovery$/);
   expect(lists).toBe(1);
-  await expect(discovery.getByText("Suggested by Add Server",{exact:false})).toHaveCount(0);
+  await expect(discovery.getByText(/Load current discovery profiles to check the connector/)).toBeVisible();
+  await expect(expectedRow).not.toContainText("Suggested by Add Server");
+  await expect(otherRow).not.toContainText("Suggested by Add Server");
 
   const refresh=discovery.getByRole("button",{name:"Refresh discovery profiles"});
   await refresh.click();
