@@ -73,5 +73,9 @@ grep -Fx 'PASS scoped disposable guest root storage, private bridge DHCP and mea
 # Ubuntu runner daemon, not incus.socket, and not any external host.
 if [[ $qualify_listener == true ]]; then
   ctl file push internal/incussetup/qualification/incus_listener_candidate.py "$vm/root/incus_listener_candidate.py"
-  ctl exec "$vm" -- /usr/bin/python3 -I /root/incus_listener_candidate.py
+  ctl exec "$vm" -- /usr/bin/python3 -I /root/incus_listener_candidate.py > "$work/listener-before.json"
+  ctl exec "$vm" -- /usr/bin/systemctl restart incus.service
+  ctl exec "$vm" -- /usr/bin/python3 -I /root/incus_listener_candidate.py > "$work/listener-after.json"
+  cat -- "$work/listener-before.json" "$work/listener-after.json" |
+    python3 -I internal/incussetup/qualification/incus_listener_candidate.py --compare
 fi
