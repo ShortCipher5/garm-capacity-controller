@@ -394,6 +394,8 @@ export function Servers({ data, readOnboarding, readUsage, refresh, readOverhead
     if (followingHost && !data.hosts.some(host => host.id === followingHost)) setFollowingHost("");
   }, [data.hosts, followingHost]);
   const [profiles, setProfiles] = useState(null);
+  const [discoveryHint, setDiscoveryHint] = useState(null);
+  const [loadedForHint, setLoadedForHint] = useState(null);
   const [results, setResults] = useState({});
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -404,13 +406,21 @@ export function Servers({ data, readOnboarding, readUsage, refresh, readOverhead
     mounted.current = true;
     return () => { mounted.current = false; generation.current++; active.current?.abort(); if (token.current) token.current.value = ""; };
   }, []);
+  function acceptDiscoveryHint(profile) {
+    setDiscoveryHint(profile ? {profile} : null);
+    setLoadedForHint(null);
+  }
   async function loadProfiles() {
     if (active.current) return;
     const current = ++generation.current;
-    setBusy(true); setMessage("");
+    const requestedHint = discoveryHint;
+    setBusy(true); setMessage(""); setLoadedForHint(null);
     try {
       const view = await readOnboarding();
-      if (mounted.current && current === generation.current) setProfiles(view);
+      if (mounted.current && current === generation.current) {
+        setProfiles(view);
+        setLoadedForHint(requestedHint);
+      }
     } catch (error) {
       if (mounted.current && current === generation.current) setMessage(error.message);
     } finally { if (mounted.current && current === generation.current) setBusy(false); }
@@ -466,15 +476,21 @@ export function Servers({ data, readOnboarding, readUsage, refresh, readOverhead
         <h2>Servers <small>{data.hosts.length}</small></h2>
         <span className="muted">Backend-reported totals, resource observations and explicit enrollment</span>
       </div>
-      <SSHTargetRegistration />
+      <SSHTargetRegistration onDiscoveryHint={acceptDiscoveryHint} />
       <SSHInventory />
       <NativeEnrollment read={readNativeEnrollment} onRecorded={refresh}/>
       <OverheadCollection read={readOverheadRefresh} onRecorded={refresh}/>
-      {data.management_enabled && <ConnectionManager onChanged={()=>{setResults({});setEnrolling("");setProfiles(null)}} />}
+      {data.management_enabled && <ConnectionManager onChanged={()=>{setResults({});setEnrolling("");setProfiles(null);setLoadedForHint(null)}} />}
       <div className="card management" id="server-discovery">
         <h2>Server discovery</h2>
         <p>Read-only discovery runs against allowlisted onboarding profiles. It suggests a budget but never applies one: discovery never applies configuration. Explicit enrollment stays disabled or draining.</p>
         <p className="drain-warning">No discovery observation is physical-hardware, whole-project, parent-quota or capacity qualification.</p>
+        {discoveryHint && (loadedForHint!==discoveryHint
+          ? <p>Load current discovery profiles to check the connector suggested by Add Server. No profile has been selected.</p>
+          : !profiles?.profiles.some(entry=>entry.id===discoveryHint.profile)
+            ? <p>The profile suggested by Add Server is not in the current discovery list. Nothing was selected.</p>
+            : <p>The matching connector is marked below. Discover it explicitly; this hint does not authorize enrollment.</p>)}
+        {discoveryHint && profiles && <button className="quiet" type="button" disabled={busy} onClick={loadProfiles}>Refresh discovery profiles</button>}
         {!profiles ? (
           <button className="quiet" type="button" disabled={busy} onClick={loadProfiles}>{busy ? "Working…" : "Load discovery profiles"}</button>
         ) : (
@@ -490,6 +506,8 @@ export function Servers({ data, readOnboarding, readUsage, refresh, readOverhead
                   {profiles.profiles.map((entry) => (
                     <li key={entry.id}>
                       <strong>{entry.id}</strong>
+                      {discoveryHint && loadedForHint===discoveryHint && entry.id===discoveryHint.profile &&
+                        <span className="muted"> · Suggested by Add Server</span>}
                       <button className="quiet" type="button" disabled={busy || !data.management_enabled} onClick={() => discover(entry.id)}>{busy ? "Working…" : `Discover ${entry.id}`}</button>
                       {results[entry.id] && (
                         <div className="profile-result">

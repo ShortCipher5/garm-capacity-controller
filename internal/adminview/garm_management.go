@@ -34,6 +34,7 @@ type GarmChangeEvent struct {
 	Result    json.RawMessage `json:"result,omitempty"`
 }
 type GarmOverview struct {
+	DisabledPoolStageReviewAvailable       bool                       `json:"disabled_pool_stage_review_available,omitempty"`
 	RepositoryPreactivationReviewAvailable bool                       `json:"repository_preactivation_review_available,omitempty"`
 	PolicyCapReconciler                    *brokerinput.CapStatus     `json:"policy_cap_reconciler,omitempty"`
 	ManagedHistoryAvailable                bool                       `json:"managed_history_available,omitempty"`
@@ -139,6 +140,22 @@ func managementText(value string, max int) bool {
 	}
 	return true
 }
+
+type disabledPoolStageReviewReader interface {
+	disabledPoolStageReviewEnabled() bool
+	reviewDisabledPoolStage(context.Context) (garmmanagement.DisabledPoolStageReview, error)
+}
+
+// Both the authenticated overview and the route use this same startup gate.
+// Availability describes configuration, not a confirmed disabled observation.
+func (h *Handler) disabledPoolStageReader() disabledPoolStageReviewReader {
+	reader, ok := h.garm.(disabledPoolStageReviewReader)
+	if !ok || !reader.disabledPoolStageReviewEnabled() || h.garmWrites {
+		return nil
+	}
+	return reader
+}
+
 func (h *Handler) serveGarm(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	fail := func(code int, message string) {
@@ -189,11 +206,8 @@ func (h *Handler) serveGarm(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/admin/api/v1/garm/disabled-pool-stage-review" {
 		w.Header().Set("Cache-Control", "no-store")
-		reader, ok := h.garm.(interface {
-			disabledPoolStageReviewEnabled() bool
-			reviewDisabledPoolStage(context.Context) (garmmanagement.DisabledPoolStageReview, error)
-		})
-		if !ok || !reader.disabledPoolStageReviewEnabled() || h.garmWrites {
+		reader := h.disabledPoolStageReader()
+		if reader == nil {
 			fail(http.StatusNotFound, "disabled-pool stage review unavailable")
 			return
 		}
@@ -211,7 +225,8 @@ func (h *Handler) serveGarm(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		review, err := reader.reviewDisabledPoolStage(ctx)
-		if err != nil {
+		if err != nil || ctx.Err() != nil || !review.PoolDisabled || review.ActivationAllowed ||
+			review.ObservedAt.IsZero() || review.ObservedAt.After(time.Now()) {
 			fail(http.StatusServiceUnavailable, "exact disabled-pool stage not verified")
 			return
 		}
@@ -236,6 +251,8 @@ func (h *Handler) serveGarm(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		view.WritesEnabled = view.WritesEnabled && h.garmWrites && h.management
+		view.DisabledPoolStageReviewAvailable = h.disabledPoolStageReader() != nil &&
+			!view.WritesEnabled && !view.Settings.WritesEnabled && !view.DiscoveryOnly && !view.MaximumReductionOnly
 		if view.Pending != nil && (!h.garmOriginalAckRecovery || h.garmWrites) {
 			view.Pending.OriginalAckReadbackAvailable = false
 		}

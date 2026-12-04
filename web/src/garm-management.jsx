@@ -1,3 +1,4 @@
+import { DisabledPoolStagePanel } from "./disabled-pool-stage.jsx";
 import { RepositoryPreactivationPanel } from "./repository-preactivation.jsx";
 import { GarmRecoveryPanel } from "./garm-recovery.jsx";
 import { historicalPendingReference } from "./garm-recovery.js";
@@ -15,7 +16,7 @@ import { canResolvePendingPoolWrite, pendingWriteRecoveryGuidance } from "./garm
 import { applyGarmChange, resolveGarmPending, confirmOriginalRegistrationReadback } from "./garm-client.js";
 import { canEditGarm, GarmSettingsPresentation, GarmPoolInventory } from "./garm-discovery.jsx";
 
-export function GarmManagement({ read, readEntities, readEntityPools, readRepositoryPreactivation }) {
+export function GarmManagement({ read, readEntities, readEntityPools, readRepositoryPreactivation, readDisabledPoolStage }) {
   const [snapshot,setSnapshot] = useState(null), [message,setMessage] = useState(""), [busy,setBusy] = useState(false), [review,setReview] = useState(null), [kind,setKind] = useState("pool"), [target,setTarget] = useState("");
   const [formEpoch,setFormEpoch] = useState(0), [draftDirty,setDraftDirty] = useState(false);
   const [conflictLatest,setConflictLatest] = useState(null);
@@ -164,6 +165,9 @@ export function GarmManagement({ read, readEntities, readEntityPools, readReposi
     {syncError && <p role="alert" className="error">Fresh Garm settings could not be checked. Displayed settings and journal details may be stale; pool and scaleset inventories are unavailable. Editing is blocked until a successful refresh.</p>}
     {snapshot?.repository_preactivation_review_available === true && !syncError && !snapshot.write_blocked &&
       typeof readRepositoryPreactivation === "function" && <RepositoryPreactivationPanel read={readRepositoryPreactivation} />}
+    {snapshot?.disabled_pool_stage_review_available === true && !syncError && !needsRefresh &&
+      !snapshot.write_blocked && !snapshot.pending &&
+      typeof readDisabledPoolStage === "function" && <DisabledPoolStagePanel read={readDisabledPoolStage} />}
     <GarmRecoveryPanel snapshot={snapshot} conflict={needsRefresh} unavailable={syncError} uncertain={uncertain.current} />
     {!snapshot && syncError && historicalPending && <aside className="drain-warning" aria-label="Historical unresolved Garm request">
       <p>Historical unresolved request <code>{historicalPending.requestId}</code> (last observed: {historicalPending.state}). The current status could not be checked.</p>
@@ -175,7 +179,7 @@ export function GarmManagement({ read, readEntities, readEntityPools, readReposi
     {snapshot?.discovery_only && <p>Provider discovery only. No pools are enrolled for management and no management journal or write controls are enabled.</p>}
     {snapshot && !snapshot.discovery_only && !snapshot.settings_available && <p className="error">Remote settings are unavailable. The last available writer status is shown; editing stays disabled.</p>}
     {snapshot?.write_blocked && <p className="error">{snapshot.pending ? "A durable pending or unknown operation blocks Garm writes." : "Garm writes are blocked."} Reading fresh state does not fence a delayed write and cannot safely clear this block.</p>}
-    {snapshot?.pending && <div><p>Unresolved request {snapshot.pending.request_id}: {snapshot.pending.kind} / {snapshot.pending.target}</p>
+    {snapshot?.pending && <div><p>{syncError ? "Last observed unresolved request" : "Unresolved request"} {snapshot.pending.request_id}: {snapshot.pending.kind} / {snapshot.pending.target}</p>
       {snapshot?.pending?.original_ack_readback_available === true ? <form onSubmit={confirmOriginalReadback}>
         <p>Verify the original acknowledged registration by its exact UUID. Only a matching readback can update the local journal. This will not create a repository or activate a pool.</p>
         <label>Registration readback management token<input ref={originalRecoveryToken} type="password" autoComplete="off" spellCheck={false} required disabled={busy||syncError||needsRefresh}/></label>
@@ -184,7 +188,7 @@ export function GarmManagement({ read, readEntities, readEntityPools, readReposi
         <p>Attempt exact receipt-based resolution. An uncertain result remains blocked; this is not a fresh settings edit.</p>
         <label>Resolution management token<input ref={resolutionToken} type="password" autoComplete="off" spellCheck={false} disabled={busy||syncError||needsRefresh||!canEditGarm(snapshot)} required /></label>
         <button className="quiet" type="submit" disabled={busy||syncError||needsRefresh||!canEditGarm(snapshot)}>Resolve pending write</button>
-      </form> : <p>Automatic receipt resolution is unavailable for this operation. {pendingWriteRecoveryGuidance(snapshot)} Do not replay or clear the intent.</p>}
+      </form> : <p>Automatic receipt resolution is unavailable for this operation. {pendingWriteRecoveryGuidance(snapshot, { unavailable: syncError })} Do not replay or clear the intent.</p>}
     </div>}
     {uncertain.current && <p className="error">This session has an uncertain write. Further changes are disabled. Inspect journal status and resolve the external operation before reconnecting.</p>}
     {snapshot && !canEditGarm(snapshot) && <p>Garm editing is unavailable. Discovery only.</p>}

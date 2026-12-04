@@ -373,17 +373,41 @@ func TestCompletedCollectorRequiresSealedExactAssignment(t *testing.T) {
 	})
 	target := jobUsageTarget{job: cihealth.JobKey{Attempt: cihealth.AttemptKey{Source: source.SourceID(), RepositoryID: repoID, WorkflowID: workflowID, RunID: runID, Attempt: 2}, JobID: jobID},
 		scope: scope, rowID: rowID, page: 1}
-	read := func() (demandrepair.CIAttempt, demandrepair.CIRunnerAssignmentReceipt, bool) {
+	read := func() (demandrepair.CIAttempt, demandrepair.CIRunnerAssignmentReceipt, cihealth.UsageOmissionReason) {
 		return target.readAssignment(t.Context(), source, start, end, func() bool { return true })
 	}
 	if !target.enrolledBy(source) {
 		t.Fatal("exact enrollment refused")
 	}
-	a, r, ok := read()
-	if !ok {
-		t.Fatal("exact completed receipt missing")
+	a, r, reason := read()
+	if reason != cihealth.UsageOmissionNone {
+		t.Fatal("exact completed receipt missing", reason)
 	}
-	if _, ok = target.registration(a, r, garmapi.ManagedRunningRegistrationReport{}); ok {
+	for _, failAt := range []int{1, 2} {
+		checks := 0
+		unavailableAttempt, unavailableAssignment, reason := target.readAssignment(t.Context(), source, start, end, func() bool {
+			checks++
+			return checks != failAt
+		})
+		if checks != failAt || reason != cihealth.UsageOmissionCollectionUnavailable ||
+			unavailableAttempt.RepositoryID() != 0 {
+			t.Fatal("local liveness loss was misclassified or continued", failAt, checks, reason)
+		}
+		if _, accepted := unavailableAssignment.CompletedExecution(a); accepted {
+			t.Fatal("returned assignment after local liveness was lost")
+		}
+	}
+	for _, stillAvailable := range []bool{true, false} {
+		checks := 0
+		_, _, reason := target.readAssignment(t.Context(), source, start.Add(time.Nanosecond), end, func() bool {
+			checks++
+			return checks == 1 || stillAvailable
+		})
+		if reason != cihealth.UsageOmissionUnbracketed {
+			t.Fatal("mismatched bracket lost hard refusal", stillAvailable, reason)
+		}
+	}
+	if _, ok := target.registration(a, r, garmapi.ManagedRunningRegistrationReport{}); ok {
 		t.Fatal("unsealed GARM report accepted")
 	}
 	reg, ok := target.registration(a, r, report)
@@ -401,12 +425,12 @@ func TestCompletedCollectorRequiresSealedExactAssignment(t *testing.T) {
 	}
 	target.scope.RepositoryID = scope.RepositoryID
 	target.job.JobID++
-	if _, _, ok = read(); ok {
-		t.Fatal("sibling job received assignment")
+	if _, _, reason := read(); reason != cihealth.UsageOmissionUnbracketed {
+		t.Fatal("sibling job received assignment or wrong verdict", reason)
 	}
 	target.job.JobID--
 	explicit.Store(false)
-	if _, _, ok = read(); ok {
-		t.Fatal("legacy timing projection substituted for exact attempt proof")
+	if _, _, reason := read(); reason != cihealth.UsageOmissionUnbracketed {
+		t.Fatal("legacy timing projection substituted for exact attempt proof or wrong verdict", reason)
 	}
 }

@@ -127,9 +127,9 @@ func (c *completedJobCollector) collect(ctx context.Context, cursor cihealth.His
 		return cihealth.UsageOmissionCollectionUnavailable
 	}
 	start, end := window.Endpoints()
-	attempt, assignment, ok := target.readAssignment(readCtx, h.owner.observer, start, end, active)
-	if !ok {
-		return cihealth.UsageOmissionUnbracketed
+	attempt, assignment, reason := target.readAssignment(readCtx, h.owner.observer, start, end, active)
+	if reason != cihealth.UsageOmissionNone {
+		return reason
 	}
 	report, err := c.garm.ObserveRunningRegistration(readCtx, target.scope, target.rowID)
 	reg, ok := target.registration(attempt, assignment, report)
@@ -143,19 +143,29 @@ func (c *completedJobCollector) collect(ctx context.Context, cursor cihealth.His
 	return collectCounterWindow(readCtx, matrix, reg, c.counters, active, window.Attach, time.Now)
 }
 
-func (t jobUsageTarget) readAssignment(ctx context.Context, source AttemptSource, start, end time.Time, active func() bool) (demandrepair.CIAttempt, demandrepair.CIRunnerAssignmentReceipt, bool) {
+func (t jobUsageTarget) readAssignment(ctx context.Context, source AttemptSource, start, end time.Time, active func() bool) (demandrepair.CIAttempt, demandrepair.CIRunnerAssignmentReceipt, cihealth.UsageOmissionReason) {
+	var none demandrepair.CIAttempt
+	var noAssignment demandrepair.CIRunnerAssignmentReceipt
 	k := t.job.Attempt
 	attempt, err := source.ReadCIAttempt(ctx, t.scope.RepositoryID, k.RunID, k.Attempt)
-	if err != nil || !active() || attempt.RepositoryID() != k.RepositoryID || attempt.Run().WorkflowID != k.WorkflowID {
-		return demandrepair.CIAttempt{}, demandrepair.CIRunnerAssignmentReceipt{}, false
+	if err != nil || attempt.RepositoryID() != k.RepositoryID || attempt.Run().WorkflowID != k.WorkflowID {
+		return none, noAssignment, cihealth.UsageOmissionUnbracketed
+	}
+	// Current uses try-locks and is also false after revocation, lifetime
+	// expiry or cursor invalidation. None of these prove a bad job bracket.
+	if !active() {
+		return none, noAssignment, cihealth.UsageOmissionCollectionUnavailable
 	}
 	page, err := source.ListCIAttemptJobs(ctx, attempt, t.page)
 	assignment, ok := page.RunnerAssignment(attempt, t.job.JobID)
 	x, ended := assignment.CompletedExecution(attempt)
-	if err != nil || !ok || !ended || x.Job != t.job || !x.StartedAt.Equal(start) || !x.EndedAt.Equal(end) || !active() {
-		return demandrepair.CIAttempt{}, demandrepair.CIRunnerAssignmentReceipt{}, false
+	if err != nil || !ok || !ended || x.Job != t.job || !x.StartedAt.Equal(start) || !x.EndedAt.Equal(end) {
+		return none, noAssignment, cihealth.UsageOmissionUnbracketed
 	}
-	return attempt, assignment, true
+	if !active() {
+		return none, noAssignment, cihealth.UsageOmissionCollectionUnavailable
+	}
+	return attempt, assignment, cihealth.UsageOmissionNone
 }
 
 func (t jobUsageTarget) enrolledBy(source Source) bool {

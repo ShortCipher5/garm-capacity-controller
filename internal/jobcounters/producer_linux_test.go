@@ -3,6 +3,7 @@
 package jobcounters
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -13,7 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 )
 
 var producerJob = cihealth.JobKey{
@@ -474,5 +477,34 @@ func TestProducerStoppedCloseServesRetainedWindow(t *testing.T) {
 	}
 	if !w.Current() {
 		t.Fatal("stopped custody is not current after the workload exited")
+	}
+}
+
+func TestTypedOriginalCompletionRequiresMatchingIdentityAndSealedJoin(t *testing.T) {
+	p := &Producer{job: producerJob, agent: 42, row: producerRow(), originalResourceID: "original-resource"}
+	good := admission.CompletedRunnerFacts{
+		Job: p.job, RunnerID: p.agent, ResourceID: p.originalResourceID, StockSourceID: p.row.SourceIdentity,
+		StockInstanceUUID: p.row.RowID, StockPoolUUID: p.row.PoolID,
+	}
+	if !p.matchesOriginalCompletion(good) {
+		t.Fatal("matching projection did not preserve identity")
+	}
+	for _, change := range []func(*admission.CompletedRunnerFacts){
+		func(f *admission.CompletedRunnerFacts) { f.Job.Attempt.Attempt++ },
+		func(f *admission.CompletedRunnerFacts) { f.RunnerID++ },
+		func(f *admission.CompletedRunnerFacts) { f.ResourceID = "replacement-resource" },
+		func(f *admission.CompletedRunnerFacts) { f.StockSourceID = "foreign-source" },
+		func(f *admission.CompletedRunnerFacts) { f.StockInstanceUUID = "foreign-row" },
+		func(f *admission.CompletedRunnerFacts) { f.StockPoolUUID = "foreign-pool" },
+	} {
+		wrong := good
+		change(&wrong)
+		if p.matchesOriginalCompletion(wrong) {
+			t.Fatal("mismatched identity accepted")
+		}
+	}
+	if err := p.CloseFromOriginalRegistration(context.Background(), &admission.SQLiteStore{},
+		admission.NativeCounterRegistration{}, demandrepair.ExactJobCompletion{}); !errors.Is(err, ErrUnverified) || p.closed {
+		t.Fatal("zero registration or receipt did not refuse closed", err)
 	}
 }
