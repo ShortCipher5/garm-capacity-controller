@@ -51,8 +51,8 @@ func classifyCompleteBridgeDPKGStatus(raw []byte, native string) (bridgeDPKGStat
 	}
 	type stanza struct {
 		pkg, arch, status, version []byte
-		fields                    map[string]struct{}
-		open, canContinue         bool
+		fields                     map[string]struct{}
+		open, canContinue          bool
 	}
 	var row stanza
 	out := bridgeDPKGStatusRow{state: bridgeDPKGNotPresent}
