@@ -52,7 +52,17 @@ func LeafFingerprint(cert *x509.Certificate) string {
 }
 
 func verifiedPeerLeaf(state *tls.ConnectionState) *x509.Certificate {
-	if state == nil || state.Version < tls.VersionTLS13 || !state.HandshakeComplete ||
+	if state == nil || !state.HandshakeComplete {
+		return nil
+	}
+	return verifiedTLS13ChainLeaf(state)
+}
+
+// verifiedTLS13ChainLeaf checks the certificate evidence available both in
+// VerifyConnection and after the handshake. HTTP callers must additionally
+// require a completed session through verifiedPeerLeaf.
+func verifiedTLS13ChainLeaf(state *tls.ConnectionState) *x509.Certificate {
+	if state == nil || state.Version < tls.VersionTLS13 ||
 		len(state.PeerCertificates) == 0 || state.PeerCertificates[0] == nil ||
 		len(state.VerifiedChains) == 0 || len(state.VerifiedChains[0]) == 0 {
 		return nil

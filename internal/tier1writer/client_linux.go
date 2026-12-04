@@ -50,7 +50,8 @@ func NewClient(cfg ClientConfig, tlsCfg *tls.Config) (*Client, error) {
 		MaxVersion:             tls.VersionTLS13,
 		SessionTicketsDisabled: true,
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			leaf := verifiedPeerLeaf(&cs)
+			// VerifyConnection runs before the TLS handshake is complete.
+			leaf := verifiedTLS13ChainLeaf(&cs)
 			if leaf == nil || !equalDigest(LeafFingerprint(leaf), pinnedFP) {
 				return ErrUnauthorized
 			}
