@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"errors"
 	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
-	maxBridgeDPKGStatusBytes = 64 << 20
-	maxBridgeDPKGStatusLine  = 64 << 10
+	maxBridgeDPKGStatusBytes  = 64 << 20
+	maxBridgeDPKGStatusLine   = 64 << 10
+	maxBridgeDPKGStatusFields = 256
+	maxBridgeDPKGStatusKey    = 128
 )
 
 var (
@@ -40,12 +45,14 @@ type bridgeDPKGStatusRow struct {
 func classifyCompleteBridgeDPKGStatus(raw []byte, native string) (bridgeDPKGStatusRow, error) {
 	refuse := func() (bridgeDPKGStatusRow, error) { return bridgeDPKGStatusRow{}, errBridgeDPKGStatus }
 	if !bridgeInputNativeArchitecture(native) || len(raw) < 2 || len(raw) > maxBridgeDPKGStatusBytes ||
-		!bytes.HasSuffix(raw, []byte("\n\n")) || bytes.IndexAny(raw, "\r\x00") >= 0 {
+		!bytes.HasSuffix(raw, []byte("\n\n")) || !utf8.Valid(raw) ||
+		bytes.IndexFunc(raw, func(r rune) bool { return r != '\n' && r != '\t' && unicode.IsControl(r) }) >= 0 {
 		return refuse()
 	}
 	type stanza struct {
 		pkg, arch, status, version []byte
-		open, canContinue          bool
+		fields                    map[string]struct{}
+		open, canContinue         bool
 	}
 	var row stanza
 	out := bridgeDPKGStatusRow{state: bridgeDPKGNotPresent}
@@ -92,15 +99,24 @@ func classifyCompleteBridgeDPKGStatus(raw []byte, native string) (bridgeDPKGStat
 			continue
 		}
 		if line[0] == ' ' || line[0] == '\t' {
-			if !row.open || !row.canContinue {
+			if !row.open || !row.canContinue || len(bytes.TrimSpace(line)) == 0 {
 				return refuse()
 			}
 			continue
 		}
 		key, val, ok := bytes.Cut(line, []byte{':'})
-		if !ok || !bridgeDPKGField.Match(key) {
+		if !ok || len(key) > maxBridgeDPKGStatusKey || !bridgeDPKGField.Match(key) ||
+			len(row.fields) >= maxBridgeDPKGStatusFields {
 			return refuse()
 		}
+		folded := strings.ToLower(string(key)) // Field names have already been restricted to ASCII.
+		if _, duplicate := row.fields[folded]; duplicate {
+			return refuse()
+		}
+		if row.fields == nil {
+			row.fields = make(map[string]struct{})
+		}
+		row.fields[folded] = struct{}{}
 		row.open, row.canContinue = true, true
 		for _, field := range []struct {
 			canonical string

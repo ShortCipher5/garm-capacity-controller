@@ -56,6 +56,12 @@ func TestClassifyCompleteBridgeDPKGStatusRejectsAmbiguity(t *testing.T) {
 		{"case alias", strings.Replace(clean, "Package:", "package:", 1)},
 		{"duplicate status key", strings.Replace(clean, "Version:", "Status: purge ok not-installed\nVersion:", 1)},
 		{"continuation after critical field", strings.Replace(clean, "Architecture:", " forged\nArchitecture:", 1)},
+		{"duplicate ignored field", "Maintainer: a\nMaintainer: b\n" + clean},
+		{"case-fold duplicate ignored field", "Maintainer: a\nmAiNTaINer: b\n" + clean},
+		{"white-space-only continuation", "Description: package\n \t \n" + clean},
+		{"invalid UTF-8 ignored field", "Description: \xff\n" + clean},
+		{"ASCII control ignored field", "Description: \x1b\n" + clean},
+		{"C1 control ignored field", "Description: \u0085\n" + clean},
 		{"missing record identity", "Status: install ok installed\nArchitecture: amd64\nVersion: 2.91-1\n\n"},
 		{"overlong line", "Ignored: " + strings.Repeat("a", maxBridgeDPKGStatusLine) + "\n" + clean},
 	} {
