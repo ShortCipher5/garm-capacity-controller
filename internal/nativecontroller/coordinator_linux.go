@@ -35,6 +35,8 @@ type Configuration struct {
 	DomainBindingSequence int64
 	PollInterval          time.Duration
 	TerminalTimeout       time.Duration
+	RequireOwnerEpoch     bool
+	Custodian             *CustodianFence
 }
 type Coordinator struct {
 	store         *admission.SQLiteStore
@@ -42,6 +44,8 @@ type Coordinator struct {
 	owner         nativeidentity.Configuration
 	binding       admission.NativeDomainBinding
 	poll, timeout time.Duration
+	ownerEpoch    *admission.NativeOwnerEpochBinding
+	custodian     *CustodianFence
 }
 
 func New(ctx context.Context, c Configuration) (*Coordinator, error) {
@@ -85,7 +89,13 @@ func New(ctx context.Context, c Configuration) (*Coordinator, error) {
 	if e != nil || actual.Sequence != spec.HostBindingSequence || !actual.Matches(measured) {
 		return nil, ErrConfiguration
 	}
-	return &Coordinator{store: c.Store, policy: c.Policy, owner: owner, binding: binding, poll: c.PollInterval, timeout: c.TerminalTimeout}, nil
+	coord := &Coordinator{store: c.Store, policy: c.Policy, owner: owner, binding: binding, poll: c.PollInterval, timeout: c.TerminalTimeout}
+	if c.RequireOwnerEpoch || c.Custodian != nil || c.Owner.ExpectedOwnerEpoch != "" || c.Owner.ExpectedOwnerScope != "" {
+		if err := coord.bindOrVerifyOwnerEpoch(ctx, c.Custodian); err != nil {
+			return nil, err
+		}
+	}
+	return coord, nil
 }
 
 // Execute runs the raw payload-only variant of the canonical one-shot dispatch.
@@ -151,6 +161,11 @@ func (c *Coordinator) protectedCallback(plan admission.ExecutionPlan, host admis
 		return nil, ErrConfiguration
 	}
 	return func(ctx context.Context, permit admission.DispatchPermit) (admission.DispatchReceipt, error) {
+		if c.ownerEpoch != nil {
+			if _, err := c.VerifyOwnerReconnect(ctx); err != nil {
+				return admission.DispatchReceipt{}, ErrUnknown
+			}
+		}
 		envelope, e := c.store.BindNativeExecution(ctx, permit, c.binding.Sequence, prepared.Digest())
 		if e != nil {
 			return admission.DispatchReceipt{}, ErrUnknown
@@ -320,6 +335,12 @@ func (c *Coordinator) post(ctx context.Context, path string, body []byte, result
 	}
 	request.GetBody = nil
 	request.Header.Set("Content-Type", "application/json")
+	if c.owner.ExpectedOwnerEpoch != "" {
+		request.Header.Set(nativeidentity.OwnerEpochHeader, c.owner.ExpectedOwnerEpoch)
+	}
+	if c.owner.ExpectedOwnerScope != "" {
+		request.Header.Set(nativeidentity.OwnerEpochScopeHeader, c.owner.ExpectedOwnerScope)
+	}
 	response, e := client.Do(request)
 	if e != nil {
 		return "", ErrUnknown
@@ -327,6 +348,18 @@ func (c *Coordinator) post(ctx context.Context, path string, body []byte, result
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusCreated || response.TLS == nil || !response.TLS.HandshakeComplete {
 		return "", ErrUnknown
+	}
+	if c.owner.ExpectedOwnerEpoch != "" {
+		vals := response.Header.Values(nativeidentity.OwnerEpochHeader)
+		if len(vals) != 1 || vals[0] != c.owner.ExpectedOwnerEpoch {
+			return "", ErrUnknown
+		}
+	}
+	if c.owner.ExpectedOwnerScope != "" {
+		vals := response.Header.Values(nativeidentity.OwnerEpochScopeHeader)
+		if len(vals) != 1 || vals[0] != c.owner.ExpectedOwnerScope {
+			return "", ErrUnknown
+		}
 	}
 	data, e := io.ReadAll(io.LimitReader(response.Body, 1025))
 	if e != nil || len(data) > 1024 {

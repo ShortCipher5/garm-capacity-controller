@@ -84,6 +84,15 @@ func (s ownerEpochScope) matchesLocalRoles(serverTLS, claimTLS *tls.Config) bool
 		ownerEpochLeafKey(serverTLS) == s.serverSPKI && ownerEpochLeafKey(claimTLS) == s.claimSPKI
 }
 
+func (s ownerEpochScope) scopeHash() string {
+	if !s.valid() {
+		return ""
+	}
+	prefix := "garm-native-execution-owner-scope/v1\x00" + s.domain + s.policy + s.serverLeaf + s.claimLeaf +
+		s.controllerClientLeaf + s.controllerServerLeaf + s.serverSPKI + s.claimSPKI
+	return nativeidentity.Fingerprint([]byte(prefix))
+}
+
 // ownerEpoch is private process state, initialized by NewExecutionServer only
 // after it has exclusively claimed the existing native client. It cannot be
 // restored from enrollment, policy, a daemon birth ID or journal bytes.

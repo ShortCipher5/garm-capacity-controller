@@ -16,10 +16,29 @@ import (
 
 const (
 	legacyStockCreatePath = "/v1/stock/create"
-	// NativeStockCreatePath is reserved for the explicitly offline native
-	// composition. A legacy client or server cannot cross into this CREATE.
+	// NativeStockCreatePath and its companion lifecycle routes are reserved for
+	// the guarded native original-handle contract. A legacy client or server
+	// cannot cross into these routes, and name-shaped IDs are refused.
 	NativeStockCreatePath = "/v1/stock/native-original/create"
+	NativeStockGetPath    = "/v1/stock/native-original/get"
+	NativeStockListPath   = "/v1/stock/native-original/list"
+	NativeStockDeletePath = "/v1/stock/native-original/delete"
 )
+
+type NativeStockIdentity struct {
+	Handle string `json:"handle,omitempty"`
+	PoolID string `json:"pool_id"`
+}
+
+type NativeStockDeletionRequest struct {
+	Controller string `json:"controller"`
+	Handle     string `json:"handle"`
+	PoolID     string `json:"pool_id"`
+}
+
+func IsNativeStockPath(path string) bool {
+	return path == NativeStockCreatePath || path == NativeStockGetPath || path == NativeStockListPath || path == NativeStockDeletePath
+}
 
 // StockScope is administrator-owned configuration, not request JSON. Stock
 // leaves must be separate from ALL prepared/provider/source leaves on the service.
@@ -120,13 +139,16 @@ func (h *StockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusForbidden)
 		return
 	}
-	path := legacyStockCreatePath
-	if h.native != nil {
-		path = NativeStockCreatePath
-	}
-	if r.Method != http.MethodPost || r.URL.Path != path || r.URL.RawQuery != "" || (h.native != nil && (r.URL.EscapedPath() != path || r.URL.ForceQuery)) {
-		fail(http.StatusNotFound)
-		return
+	if h.native == nil {
+		if r.Method != http.MethodPost || r.URL.Path != legacyStockCreatePath || r.URL.RawQuery != "" {
+			fail(http.StatusNotFound)
+			return
+		}
+	} else {
+		if r.Method != http.MethodPost || !IsNativeStockPath(r.URL.Path) || r.URL.RawQuery != "" || r.URL.EscapedPath() != r.URL.Path || r.URL.ForceQuery {
+			fail(http.StatusNotFound)
+			return
+		}
 	}
 	if r.Header.Get("Content-Type") != "application/json" {
 		fail(http.StatusUnsupportedMediaType)
@@ -139,6 +161,78 @@ func (h *StockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusServiceUnavailable)
 		return
 	}
+	authority := admission.StockProviderAuthority{Controller: scope.Controller, PoolID: scope.PoolID, ProviderName: scope.ProviderName, ClientFingerprint: scope.ClientFingerprint}
+	if h.native != nil && r.URL.Path != NativeStockCreatePath {
+		switch r.URL.Path {
+		case NativeStockGetPath:
+			var req NativeStockIdentity
+			if Decode(r.Body, &req) != nil {
+				fail(http.StatusBadRequest)
+				return
+			}
+			if req.PoolID != scope.PoolID {
+				fail(http.StatusForbidden)
+				return
+			}
+			if _, err := stockhandle.Parse(req.Handle); err != nil {
+				fail(http.StatusBadRequest)
+				return
+			}
+			got, err := h.native.GetStockProvider(r.Context(), req.Handle, authority)
+			if err != nil {
+				fail(http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(got)
+			return
+		case NativeStockListPath:
+			var req NativeStockIdentity
+			if Decode(r.Body, &req) != nil || req.Handle != "" {
+				fail(http.StatusBadRequest)
+				return
+			}
+			if req.PoolID != scope.PoolID {
+				fail(http.StatusForbidden)
+				return
+			}
+			list, err := h.native.ListStockProvider(r.Context(), authority)
+			if err != nil {
+				fail(http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(list)
+			return
+		case NativeStockDeletePath:
+			var req NativeStockDeletionRequest
+			if Decode(r.Body, &req) != nil {
+				fail(http.StatusBadRequest)
+				return
+			}
+			if req.Controller != scope.Controller || req.PoolID != scope.PoolID {
+				fail(http.StatusForbidden)
+				return
+			}
+			if _, err := stockhandle.Parse(req.Handle); err != nil {
+				// Refuse fallback-to-name or malformed provider handles as authority.
+				fail(http.StatusBadRequest)
+				return
+			}
+			receipt, err := h.native.DeleteStockProvider(r.Context(), req.Handle, authority)
+			if err != nil {
+				fail(http.StatusServiceUnavailable)
+				return
+			}
+			response := DeletionResponse{Name: req.Handle, PoolID: req.PoolID, Outcome: string(receipt.Outcome)}
+			if receipt.Outcome == gateway.DeletionReleased {
+				response.Resources = &ReleasedResources{CPU: receipt.Request.Resources.CPU, RAM: receipt.Request.Resources.RAM, Disk: receipt.Request.Resources.Disk, Runners: receipt.Request.Resources.Runners}
+			}
+			_ = json.NewEncoder(w).Encode(response)
+			return
+		default:
+			fail(http.StatusNotFound)
+			return
+		}
+	}
 	var b common.BootstrapInstance
 	if Decode(r.Body, &b) != nil {
 		fail(http.StatusBadRequest)
@@ -148,7 +242,6 @@ func (h *StockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusForbidden)
 		return
 	}
-	authority := admission.StockProviderAuthority{Controller: scope.Controller, PoolID: scope.PoolID, ProviderName: scope.ProviderName, ClientFingerprint: scope.ClientFingerprint}
 	var result common.ProviderInstance
 	var err error
 	if h.native != nil {
@@ -201,6 +294,78 @@ func (c *Client) stockCreate(ctx context.Context, path string, b common.Bootstra
 	}
 	if result.Name != b.Name || result.Status != common.InstanceRunning || result.OSType != b.OSType || result.OSArch != b.OSArch || len(result.ProviderFault) != 0 {
 		return common.ProviderInstance{}, ErrUnavailable
+	}
+	return result, nil
+}
+
+func (c *Client) GetNativeStockProvider(ctx context.Context, req NativeStockIdentity) (common.ProviderInstance, error) {
+	if req.PoolID == "" {
+		return common.ProviderInstance{}, ErrConfiguration
+	}
+	handle, err := stockhandle.Parse(req.Handle)
+	if err != nil {
+		return common.ProviderInstance{}, ErrConfiguration
+	}
+	var result common.ProviderInstance
+	if err := c.call(ctx, NativeStockGetPath, NativeStockIdentity{Handle: handle.String(), PoolID: req.PoolID}, &result); err != nil {
+		return common.ProviderInstance{}, err
+	}
+	if result.ProviderID != handle.String() || result.Name == "" || result.ProviderID == result.Name || len(result.ProviderFault) != 0 {
+		return common.ProviderInstance{}, ErrUnavailable
+	}
+	return result, nil
+}
+
+func (c *Client) ListNativeStockProvider(ctx context.Context, pool string) ([]common.ProviderInstance, error) {
+	if pool == "" {
+		return nil, ErrConfiguration
+	}
+	var result []common.ProviderInstance
+	if err := c.call(ctx, NativeStockListPath, NativeStockIdentity{PoolID: pool}, &result); err != nil {
+		return nil, err
+	}
+	if result == nil {
+		return nil, ErrUnavailable
+	}
+	seenHandles := map[string]bool{}
+	for _, instance := range result {
+		if instance.Name == "" || instance.ProviderID == instance.Name || len(instance.ProviderFault) != 0 || seenHandles[instance.ProviderID] {
+			return nil, ErrUnavailable
+		}
+		if _, err := stockhandle.Parse(instance.ProviderID); err != nil {
+			return nil, ErrUnavailable
+		}
+		seenHandles[instance.ProviderID] = true
+	}
+	return result, nil
+}
+
+func (c *Client) DeleteNativeStockProvider(ctx context.Context, req NativeStockDeletionRequest) (DeletionResponse, error) {
+	if req.Controller == "" || req.PoolID == "" {
+		return DeletionResponse{}, ErrConfiguration
+	}
+	handle, err := stockhandle.Parse(req.Handle)
+	if err != nil {
+		return DeletionResponse{}, ErrConfiguration
+	}
+	var result DeletionResponse
+	if err := c.call(ctx, NativeStockDeletePath, NativeStockDeletionRequest{Controller: req.Controller, Handle: handle.String(), PoolID: req.PoolID}, &result); err != nil {
+		return DeletionResponse{}, err
+	}
+	if result.Name != handle.String() || result.PoolID != req.PoolID {
+		return DeletionResponse{}, ErrUnavailable
+	}
+	switch result.Outcome {
+	case OutcomeReleased:
+		if result.Resources == nil || result.Resources.CPU <= 0 || result.Resources.RAM <= 0 || result.Resources.Runners != 1 {
+			return DeletionResponse{}, ErrUnavailable
+		}
+	case OutcomeAlreadyReleased, OutcomeStillCharged:
+		if result.Resources != nil {
+			return DeletionResponse{}, ErrUnavailable
+		}
+	default:
+		return DeletionResponse{}, ErrUnavailable
 	}
 	return result, nil
 }

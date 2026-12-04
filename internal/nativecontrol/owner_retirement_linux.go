@@ -101,12 +101,15 @@ func (o *executionOwner) retire(ctx context.Context, in admission.NativeRetireme
 	o.retirementSteps[claim.ID] = x
 	o.mu.Unlock()
 	var operation nativeapi.RetirementOperation
-	if step == admission.NativeRetireStop {
-		operation, e = o.api.StopForRetirement(ctx, x.prepared, x.quota, o.quota)
-	} else {
-		operation, e = o.api.DeleteForRetirement(ctx, x.prepared, t.stop.operation, o.quota)
-	}
-	if e != nil {
+	if e = o.withManagedSurface(ctx, func() error {
+		var stepErr error
+		if step == admission.NativeRetireStop {
+			operation, stepErr = o.api.StopForRetirement(ctx, x.prepared, x.quota, o.quota)
+		} else {
+			operation, stepErr = o.api.DeleteForRetirement(ctx, x.prepared, t.stop.operation, o.quota)
+		}
+		return stepErr
+	}); e != nil {
 		return claim.ID, ErrControl
 	}
 	s.operation = operation

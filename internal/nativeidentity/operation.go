@@ -88,7 +88,7 @@ func (o QuotaObservation) OwnerServerLeaf() string { return o.serverLeaf }
 // The owner endpoint must mint responses only from its actual private native /
 // root-volume read. There is no constructor promoting a pasted receipt.
 func readOwnerEvidence(ctx context.Context, c Configuration, path string) ([]byte, time.Time, error) {
-	if !validHash(c.DomainID) {
+	if !validHash(c.DomainID) || !validPinnedEpochConfig(c) {
 		return nil, time.Time{}, ErrObservation
 	}
 	if _, e := Observe(ctx, c); e != nil {
@@ -119,13 +119,14 @@ func readOwnerEvidence(ctx context.Context, c Configuration, path string) ([]byt
 	if e != nil {
 		return nil, time.Time{}, ErrObservation
 	}
+	applyExpectedOwnerHeaders(request, c)
 	at := time.Now().UTC()
 	response, e := client.Do(request)
 	if e != nil {
 		return nil, time.Time{}, ErrObservation
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK || response.TLS == nil || !response.TLS.HandshakeComplete {
+	if response.StatusCode != http.StatusOK || response.TLS == nil || !response.TLS.HandshakeComplete || !verifyExpectedOwnerHeaders(response, c) {
 		return nil, time.Time{}, ErrObservation
 	}
 	data, e := io.ReadAll(io.LimitReader(response.Body, 16385))

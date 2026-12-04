@@ -22,6 +22,7 @@ type nativeStockHostConfiguration struct {
 	OwnerTLS              securefiles.TLSFiles `json:"owner_tls"`
 	OwnerClientLeaf       string               `json:"owner_client_leaf"`
 	OwnerServerLeaf       string               `json:"owner_server_leaf"`
+	RequireOwnerEpoch     bool                 `json:"require_owner_epoch,omitempty"`
 }
 type nativeStockPoolConfiguration struct {
 	MetadataURL string                                  `json:"metadata_url"`
@@ -121,7 +122,7 @@ func buildNativeStock(ctx context.Context, store *admission.SQLiteStore, c confi
 				cleanup()
 				return nil, closeAll, gatewayrpc.ErrConfiguration
 			}
-			pool.Hosts[host] = nativecontroller.Configuration{Store: store, Policy: policy, DomainBindingSequence: config.DomainBindingSequence, Owner: nativeidentity.Configuration{Endpoint: config.OwnerEndpoint, TLS: credentials, DomainID: policy.DomainID(), PolicyDigest: policy.Digest(), OwnerClientLeaf: config.OwnerClientLeaf, OwnerServerLeaf: config.OwnerServerLeaf}}
+			pool.Hosts[host] = nativecontroller.Configuration{Store: store, Policy: policy, DomainBindingSequence: config.DomainBindingSequence, RequireOwnerEpoch: config.RequireOwnerEpoch, Owner: nativeidentity.Configuration{Endpoint: config.OwnerEndpoint, TLS: credentials, DomainID: policy.DomainID(), PolicyDigest: policy.Digest(), OwnerClientLeaf: config.OwnerClientLeaf, OwnerServerLeaf: config.OwnerServerLeaf}}
 		}
 		pools[id] = pool
 	}
