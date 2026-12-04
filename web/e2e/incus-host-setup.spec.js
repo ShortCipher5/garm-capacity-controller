@@ -137,3 +137,92 @@ test("Add Server shows the exact scope and does not advance an unmatched daemon 
   await expect(panel.getByText(/could not verify/)).toBeVisible();
   await expect(panel.getByRole("link",{name:/Continue to server discovery/})).toHaveCount(0);
 });
+
+test("Add Server shows an existing installation hold without offering Apply after inspection",async({page})=>{
+  const calls=[];
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[{
+      ...target, unresolved_installation_hold:true, last_attempt:{status:"unknown"}
+    }]}});
+    const body=route.request().postDataJSON();calls.push(body);
+    expect(body).toEqual({target_id:"testhost",action:"inspect"});
+    return route.fulfill({json:{target_id:"testhost",review_digest:digest,
+      report:{outcome:"observed",state:"missing",server_version:"6.0.4",placement_eligible:false}}});
+  });
+  const panel=await open(page);
+  const hold=panel.getByText(/Installation on hold/);
+  await expect(hold).toContainText("inspection does not clear the hold");
+  await inspect(panel);
+  await expect(panel.getByText(/Debian package candidate: 6\.0\.4/)).toBeVisible();
+  await expect(hold).toBeVisible();
+  await expect(panel.getByRole("checkbox")).toHaveCount(0);
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  expect(calls).toHaveLength(1);
+});
+
+test("Add Server latches a coded Apply conflict only on the submitted target",async({page})=>{
+  const other={...target,target_id:"other"};
+  let listHold=false, applyCount=0;
+  let started, finish;
+  const entered=new Promise(resolve=>{started=resolve;});
+  const allowResponse=new Promise(resolve=>{finish=resolve;});
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[
+      {...target, unresolved_installation_hold:listHold}, other
+    ]}});
+    const body=route.request().postDataJSON();
+    if(body.action==="apply"){
+      applyCount++;
+      expect(body.target_id).toBe("testhost");
+      started();
+      await allowResponse;
+      return route.fulfill({status:409,json:{
+        code:"unresolved_installation_hold",error:"An earlier installation outcome is unknown."
+      }});
+    }
+    return route.fulfill({json:{target_id:body.target_id,review_digest:digest,
+      report:{outcome:"observed",state:"missing",server_version:"6.0.4",placement_eligible:false}}});
+  });
+  const panel=await open(page);
+  const hold=panel.getByText(/Installation on hold/);
+  const select=panel.getByLabel("Incus setup target");
+  const apply=panel.getByRole("button",{name:"Apply reviewed Incus setup"});
+  await inspect(panel);
+  await panel.getByRole("checkbox").check();
+  await panel.getByLabel("Incus setup token").fill(token);
+  await apply.click();
+  await entered;
+  try {
+    await expect(select).toBeDisabled();
+  } finally {
+    finish();
+  }
+  await expect(hold).toBeVisible();
+  await expect(panel.getByText(/Outcome unknown\. Reload target status/)).toHaveCount(0);
+  await inspect(panel);
+  await expect(panel.getByText(/Debian package candidate/)).toBeVisible();
+  await expect(hold).toBeVisible();
+  await expect(apply).toHaveCount(0);
+
+  await select.selectOption("other");
+  await expect(hold).toHaveCount(0);
+  await inspect(panel);
+  await expect(apply).toBeDisabled();
+  await select.selectOption("testhost");
+  await expect(hold).toBeVisible();
+
+  // Only an explicit, authoritative refreshed status clears the local hold.
+  listHold=undefined;
+  await panel.getByLabel("Incus setup token").fill(token);
+  await panel.getByRole("button",{name:"Load targets and installation status"}).click();
+  await expect(panel.getByRole("status")).toContainText("Select a target");
+  await expect(hold).toBeVisible();
+  listHold=false;
+  await panel.getByLabel("Incus setup token").fill(token);
+  await panel.getByRole("button",{name:"Load targets and installation status"}).click();
+  await expect(hold).toHaveCount(0);
+  await expect(apply).toHaveCount(0);
+  await inspect(panel);
+  await expect(apply).toBeDisabled();
+  expect(applyCount).toBe(1);
+});
