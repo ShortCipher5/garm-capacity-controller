@@ -14,19 +14,22 @@ import (
 )
 
 const (
-	Tier1WriterHistoryPartVersion = "garm-tier1-writer-history-part/v1"
+	Tier1WriterHistoryPartVersion = "garm-tier1-writer-history-part/v2"
 	tier1HistoryPartMaxRows       = 250000
-	tier1HistoryPartMaxValueBytes = 1 << 20
+	tier1HistoryPartMaxValueBytes = 2 << 20 // permits the canonical broker archive payload
 	tier1HistoryPartMaxBytes      = 64 << 20
 	tier1HistoryPartMaxColumns    = 64
+	tier1HistoryPartMaxTableDDL   = 32 << 10
 )
 
 var errTier1WriterHistoryPart = errors.New("active Tier 1 writer history part unavailable")
 
-// Tier1WriterHistoryPart measures a versioned subset of an active ledger in
-// one committed read view. It does not prove freshness, an independent writer
+// Tier1WriterHistoryPart measures a versioned explicitly classified set of
+// active application tables in one committed read view. It does not prove freshness, an independent writer
 // feed, restore exclusion, owner-process/physical state or launch authority.
-// Other tables, SQLite internal state and non-ledger history are not measured.
+// SQLite internal sequences, indexes, triggers outside the active opener's
+// existing checks, and non-ledger state (including owner-process outcomes and
+// the independent custodian) are not measured.
 // In particular WriterGeneration is not a monotonic history cursor. Do not
 // use this type as an activation, resume, release, or custodian decision.
 type Tier1WriterHistoryPart struct {
@@ -43,11 +46,10 @@ func (p Tier1WriterHistoryPart) Digest() [sha256.Size]byte { return p.digest }
 
 type tier1HistoryTable struct{ name, by string }
 
-// Exact v1 ordered projection, NOT a claim of schema-wide completeness.
-// Includes the authority and logged fence/operation outcomes, grant and
-// allocation rows, and selected native/guarded admission and release evidence.
-// The key order is a fixed unique key of each table, never SQLite rowid or an
-// allocator sequence alone. An across-version expansion needs a new domain.
+// Required application tables installed by the v33 migration and its
+// prerequisites. Logical order must match each actual primary key, never
+// implicit rowid. New tables or changes to scope need explicit review and
+// a projection version change; this is not a complete restore checkpoint.
 var tier1HistoryPartTables = [...]tier1HistoryTable{
 	{"ledger_lineage", "id"},
 	{"tier1_active_activations", "id"},
@@ -82,6 +84,47 @@ var tier1HistoryPartTables = [...]tier1HistoryTable{
 	{"native_retirement_intents", "permit_id"},
 	{"native_retirement_claims", "claim_id"},
 	{"native_retirement_receipts", "claim_id,kind"},
+	{"broker_grant_archives", "batch_id"},
+	{"broker_grant_legacy_stock", "request_key"},
+	{"cancellation_history_exclusions", "request_key"},
+	{"cancellation_totals", "id"},
+	{"cancellations", "sequence"},
+	{"create_evidence", "request_key"},
+	{"host_binding_history_exclusions", "host"},
+	{"host_bindings", "host"},
+	{"native_artifact_overheads", "record_sequence"},
+	{"native_bootstrap_bindings", "permit_id"},
+	{"native_bootstrap_intents", "permit_id"},
+	{"native_bootstrap_receipts", "permit_id"},
+	{"native_domain_overheads", "record_sequence"},
+	{"native_job_observations", "permit_id,state"},
+	{"native_operation_quotas", "create_claim_id"},
+	{"native_runner_bindings", "permit_id"},
+	{"onboarding_connections", "id"},
+	{"onboarding_reviews", "id"},
+	{"original_preparation_history_exclusions", "request_key"},
+	{"original_preparations", "request_key"},
+	{"pool_routes", "pool_id"},
+	{"profiles", "name"},
+	{"retirement_attempts", "request_key"},
+	{"retirement_intents", "request_key"},
+	{"runner_mixes", "host"},
+	{"stock_provider_origins", "request_key"},
+	{"usage_samples", "host,sampled_at"},
+}
+
+// These tables are lazily initialized by older management paths. Some v33
+// migrations will preserve them and some will never have created them.
+// Explicit presence/absence is measured; no table is silently skipped.
+var tier1HistoryPartOptionalTables = [...]tier1HistoryTable{
+	{"host_bootstrap_operations", "target_id"},
+	{"host_firstboot_operations", "target_id"},
+	{"host_inventory_rotation_operations", "target_id"},
+	{"incus_setup_anchors_v1", "target"},
+	{"incus_setup_v1", "digest"},
+	{"ssh_inventory_replacements", "request"},
+	{"ssh_inventory_revocations", "id"},
+	{"ssh_inventory_targets", "id"},
 }
 
 // ReadTier1WriterHistoryPart never writes the ledger, signs or chooses an
@@ -108,10 +151,24 @@ func (s *SQLiteStore) ReadTier1WriterHistoryPart(ctx context.Context) (Tier1Writ
 		for _, value := range []string{Tier1WriterHistoryPartVersion, result.lineageID, result.activationHash, result.authorityID} {
 			tier1HistoryFrame(h, []byte(value))
 		}
+		catalog, err := readTier1HistoryCatalog(ctx, tx)
+		if err != nil {
+			return err
+		}
 		budget := tier1HistoryBudget{rows: tier1HistoryPartMaxRows, bytes: tier1HistoryPartMaxBytes}
-		for _, table := range tier1HistoryPartTables {
-			if err := hashTier1HistoryTable(ctx, tx, h, table, &budget); err != nil {
-				return err
+		for _, tables := range [][]tier1HistoryTable{tier1HistoryPartTables[:], tier1HistoryPartOptionalTables[:]} {
+			for _, table := range tables {
+				tier1HistoryFrame(h, []byte(table.name))
+				ddl, present := catalog[table.name]
+				if !present {
+					tier1HistoryFrame(h, []byte{0})
+					continue
+				}
+				tier1HistoryFrame(h, []byte{1})
+				tier1HistoryFrame(h, []byte(ddl))
+				if err := hashTier1HistoryTable(ctx, tx, h, table, &budget); err != nil {
+					return err
+				}
 			}
 		}
 		copy(result.digest[:], h.Sum(nil))
@@ -146,7 +203,77 @@ func tier1HistoryColumn(name string) bool {
 	return true
 }
 
+// Inspect the application catalog from the same read transaction as the
+// measurements. Unexpected and missing required tables fail closed. No DDL
+// or row values are exported. SQLite-reserved internals are explicitly
+// outside this projection (normal SQLite refuses externally defined names
+// with this prefix); their omission is not a statement of irrelevance.
+func readTier1HistoryCatalog(ctx context.Context, tx *sql.Tx) (map[string]string, error) {
+	required := tier1HistoryPartTables[:]
+	optional := tier1HistoryPartOptionalTables[:]
+	known := make(map[string]bool, len(required)+len(optional))
+	for _, set := range [][]tier1HistoryTable{required, optional} {
+		for _, table := range set {
+			if known[table.name] {
+				return nil, errTier1WriterHistoryPart
+			}
+			known[table.name] = true
+		}
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT CASE WHEN length(CAST(name AS BLOB))<=64 THEN name ELSE NULL END,
+CASE WHEN length(CAST(sql AS BLOB))<=? THEN sql ELSE NULL END
+FROM main.sqlite_schema WHERE type='table' AND substr(name,1,7)!='sqlite_' ORDER BY name LIMIT ?`,
+		tier1HistoryPartMaxTableDDL, len(known)+1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	catalog := make(map[string]string, len(known))
+	for rows.Next() {
+		var name, ddl string
+		if err := rows.Scan(&name, &ddl); err != nil || !known[name] ||
+			!strings.HasPrefix(ddl, "CREATE TABLE ") || catalog[name] != "" {
+			return nil, errTier1WriterHistoryPart
+		}
+		catalog[name] = ddl
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, table := range required {
+		if catalog[table.name] == "" {
+			return nil, errTier1WriterHistoryPart
+		}
+	}
+	return catalog, nil
+}
+
+func checkTier1HistoryTableKey(ctx context.Context, tx *sql.Tx, table tier1HistoryTable) error {
+	rows, err := tx.QueryContext(ctx, `SELECT name,pk FROM pragma_table_info(?, 'main') WHERE pk>0 ORDER BY pk LIMIT 65`, table.name)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	expected := strings.Split(table.by, ",")
+	n := 0
+	for rows.Next() {
+		var col string
+		var order int
+		if n >= len(expected) || rows.Scan(&col, &order) != nil || col != expected[n] || order != n+1 {
+			return errTier1WriterHistoryPart
+		}
+		n++
+	}
+	if rows.Err() != nil || n != len(expected) {
+		return errTier1WriterHistoryPart
+	}
+	return nil
+}
+
 func hashTier1HistoryTable(ctx context.Context, tx *sql.Tx, h hash.Hash, table tier1HistoryTable, budget *tier1HistoryBudget) error {
+	if err := checkTier1HistoryTableKey(ctx, tx, table); err != nil {
+		return err
+	}
 	// Table names and ordering expressions come exclusively from the fixed
 	// manifest above. Inspect columns without fetching values, then bound
 	// the size of each result field before the Go SQLite driver copies it.
