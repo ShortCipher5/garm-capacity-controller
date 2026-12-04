@@ -29,6 +29,20 @@ const (
 	maxLocalResponseHeader = 16 << 10
 )
 
+// LocalPressureDiagnostic is a local-only explanation for an existing capture.
+// It is not deployable authority, remote evidence, or a readiness state.
+type LocalPressureDiagnostic uint8
+
+const (
+	LocalPressureUnavailable LocalPressureDiagnostic = iota
+	// LocalPressureRecordedPeerPID1Unqualified means kernel peer credentials
+	// recorded PID 1 on this socket. It does not establish socket activation.
+	LocalPressureRecordedPeerPID1Unqualified
+	// LocalPressureDirectContinuityCandidate means the existing local capture
+	// completed. It does not exclude delegation or prove a service-owned listener.
+	LocalPressureDirectContinuityCandidate
+)
+
 // LocalPressureContinuity records only that a single local candidate was read
 // while the same pinned Incus socket's recorded listener remained live. It
 // cannot establish procfs namespace, daemon descriptor nondelegation, boot
@@ -62,11 +76,20 @@ func (c LocalPressureContinuity) LocalSample() (payload []byte, sha256Hex string
 // and accepted-FD handoff remain unqualified (see ListenerPin).
 func CaptureLocalPressureContinuity(ctx context.Context, conn *net.UnixConn, listener ListenerPin, identity IdentityPin,
 	pressure *hostinventory.HeldPressureCommandExecutor) (LocalPressureContinuity, error) {
+	continuity, _, err := CaptureLocalPressureContinuityWithDiagnostic(ctx, conn, listener, identity, pressure)
+	return continuity, err
+}
+
+// CaptureLocalPressureContinuityWithDiagnostic uses the same ownership and
+// refusal rules as CaptureLocalPressureContinuity. It adds only a fixed local
+// diagnostic kind, with no extra reads, raw credentials, or sample on refusal.
+func CaptureLocalPressureContinuityWithDiagnostic(ctx context.Context, conn *net.UnixConn, listener ListenerPin, identity IdentityPin,
+	pressure *hostinventory.HeldPressureCommandExecutor) (LocalPressureContinuity, LocalPressureDiagnostic, error) {
 	if pressure == nil {
 		if conn != nil {
 			_ = conn.Close()
 		}
-		return LocalPressureContinuity{}, ErrUnavailable
+		return LocalPressureContinuity{}, LocalPressureUnavailable, ErrUnavailable
 	}
 	return captureLocalPressureContinuity(ctx, conn, listener, identity, func(ctx context.Context) ([]byte, error) {
 		return pressure.Run(ctx, hostinventory.PressureCommand, nil)
@@ -119,8 +142,10 @@ func (l *liveLocalListener) alive(want ListenerPin) bool {
 }
 
 func captureLocalPressureContinuity(ctx context.Context, conn *net.UnixConn, listener ListenerPin, identity IdentityPin,
-	sample func(context.Context) ([]byte, error)) (LocalPressureContinuity, error) {
-	fail := func() (LocalPressureContinuity, error) { return LocalPressureContinuity{}, ErrUnavailable }
+	sample func(context.Context) ([]byte, error)) (LocalPressureContinuity, LocalPressureDiagnostic, error) {
+	fail := func() (LocalPressureContinuity, LocalPressureDiagnostic, error) {
+		return LocalPressureContinuity{}, LocalPressureUnavailable, ErrUnavailable
+	}
 	if conn == nil {
 		return fail()
 	}
@@ -142,7 +167,14 @@ func captureLocalPressureContinuity(ctx context.Context, conn *net.UnixConn, lis
 	if conn.SetDeadline(minTime(start.Add(maxWait), deadline)) != nil {
 		return fail()
 	}
-	if !l.acquire(conn, listener) || ctx.Err() != nil || !l.alive(listener) {
+	diagnostic, acquired := l.acquire(conn, listener)
+	if !acquired {
+		if diagnostic == LocalPressureRecordedPeerPID1Unqualified && withinAttempt(ctx, start, time.Now(), deadline) {
+			return LocalPressureContinuity{}, diagnostic, ErrUnavailable
+		}
+		return fail()
+	}
+	if ctx.Err() != nil || !l.alive(listener) {
 		return fail()
 	}
 	if n, err := io.WriteString(conn, localPressureRequest); err != nil || n != len(localPressureRequest) {
@@ -167,18 +199,18 @@ func captureLocalPressureContinuity(ctx context.Context, conn *net.UnixConn, lis
 		return fail()
 	}
 	return LocalPressureContinuity{incus: Facts{listener, identity, start.UTC(), localReadDone.UTC()},
-		sample: out, digest: digest, finished: finish.UTC()}, nil
+		sample: out, digest: digest, finished: finish.UTC()}, LocalPressureDirectContinuityCandidate, nil
 }
 
-func (l *liveLocalListener) acquire(conn *net.UnixConn, listener ListenerPin) bool {
+func (l *liveLocalListener) acquire(conn *net.UnixConn, listener ListenerPin) (LocalPressureDiagnostic, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.conn != conn || l.pidfd >= 0 {
-		return false
+		return LocalPressureUnavailable, false
 	}
-	var ok bool
-	l.pidfd, ok = pinListener(conn, listener)
-	return ok
+	fd, diagnostic, ok := pinListener(conn, listener)
+	l.pidfd = fd
+	return diagnostic, ok
 }
 
 func withinAttempt(ctx context.Context, start, at, deadline time.Time) bool {
