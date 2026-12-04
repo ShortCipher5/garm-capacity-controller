@@ -54,7 +54,7 @@ func (s *SQLiteStore) readTransaction(ctx context.Context, read func(*sql.Tx) er
 	if err = tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if queryOnly != 1 || application != 0x47434331 || version != sqliteCurrentVersion {
+	if queryOnly != 1 || application != 0x47434331 || version != s.expectedSchemaVersion() {
 		return errors.New("read view requires an owned current ledger")
 	}
 	if s.runtimeID != "" {
