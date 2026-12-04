@@ -82,7 +82,20 @@ func (s *SQLiteStore) ReleaseGuardedOriginalStockRunner(ctx context.Context, aut
 
 	var out GuardedStockReleaseResult
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		if !s.preparedGuardedTier1ForStore(tx) {
+		var activeAuthority Tier1WriterAuthorityState
+		if s.ActiveTier1WriterBound() {
+			// The proof was fetched outside SQLite. Check the pinned writer's
+			// current authority inside the same transaction as the release,
+			// so a completed fence or handover wins over an in-flight proof.
+			if s.WriterAuthorityID() == "" {
+				return ErrTier1WriterAuthority
+			}
+			_, current, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
+			if err != nil {
+				return err
+			}
+			activeAuthority = current
+		} else if !s.preparedGuardedTier1ForStore(tx) {
 			return ErrStockRelease
 		}
 		config, ready, epoch, _, err := sqliteMetadata(tx)
@@ -266,10 +279,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?)`,
 			if err := tx.QueryRow("SELECT max(sequence) FROM audit").Scan(&auditSeq); err != nil {
 				return err
 			}
-			var gen uint64
-			if err := tx.QueryRow("SELECT generation FROM tier1_writer_authority WHERE id=1").Scan(&gen); err != nil {
-				return ErrTier1WriterAuthority
-			}
+			gen := activeAuthority.Generation
 			releaseOpID := evidenceDigest([]byte("tier1-active-release-op/v1\x00" + record.RequestKey + "\x00" + digest))
 			activePayload := string(encoded)
 			if len(activePayload) > 8192 {
@@ -336,7 +346,8 @@ func guardedPhysicalProofFresh(d nativeretained.PhysicalProofDescriptor, observe
 // LookupGuardedOriginalStockRelease reads and verifies an already-committed
 // one-time guarded release tombstone for (authority, handle) in a read-only
 // transaction so lost-ACK DeleteInstance retries can converge idempotently
-// without ever releasing a second slot.
+// without ever releasing a second slot. The internal read can still find an
+// exact tombstone during fencing; it cannot authorize or create a new release.
 func (s *SQLiteStore) LookupGuardedOriginalStockRelease(ctx context.Context, authority StockProviderAuthority, handle stockhandle.Handle) (GuardedStockReleaseResult, bool, error) {
 	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() || handle.String() == "" {
 		return GuardedStockReleaseResult{}, false, ErrStockRelease

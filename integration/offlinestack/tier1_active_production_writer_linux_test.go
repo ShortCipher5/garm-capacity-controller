@@ -629,6 +629,11 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 func TestTier1ActiveProductionWriterEndToEndSharedCapTurnoverAndRecovery(t *testing.T) {
+	exerciseTier1ActiveWriterTurnover(t, nil)
+}
+
+func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1ReleaseAuthorityFixture)) {
+	t.Helper()
 	ctx := context.Background()
 	pki := newActiveStackPKI(t)
 
@@ -968,15 +973,9 @@ func TestTier1ActiveProductionWriterEndToEndSharedCapTurnoverAndRecovery(t *test
 	}
 	t.Cleanup(metaB.Close)
 
-	startWriter := func(srvTLS *tls.Config) (*tier1writer.Server, *httptest.Server) {
-		srv, err := tier1writer.NewServer(ctx, tier1writer.ServerConfig{
-			Database: dbPath, IdentityFile: idPath, ServerTLS: srvTLS,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		hostCfg := nativecontroller.Configuration{
-			Store: srv.Store(), Policy: policy, DomainBindingSequence: domainBinding.Sequence,
+	newHostConfig := func(store *admission.SQLiteStore) nativecontroller.Configuration {
+		return nativecontroller.Configuration{
+			Store: store, Policy: policy, DomainBindingSequence: domainBinding.Sequence,
 			PollInterval: 10 * time.Millisecond, TerminalTimeout: time.Second, RequireOwnerEpoch: true,
 			Owner: nativeidentity.Configuration{
 				Endpoint: ownerSrv.URL, TLS: writerOwnerCallTLS,
@@ -984,6 +983,15 @@ func TestTier1ActiveProductionWriterEndToEndSharedCapTurnoverAndRecovery(t *test
 				OwnerClientLeaf: ownerClientFP, OwnerServerLeaf: ownerServerFP,
 			},
 		}
+	}
+	startWriter := func(srvTLS *tls.Config) (*tier1writer.Server, *httptest.Server) {
+		srv, err := tier1writer.NewServer(ctx, tier1writer.ServerConfig{
+			Database: dbPath, IdentityFile: idPath, ServerTLS: srvTLS,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostCfg := newHostConfig(srv.Store())
 		ns, err := gateway.NewActiveGuardedNativeStock(ctx, srv.Store(), tier1Controller, map[string]gateway.NativeStockPool{
 			tier1PoolA: {Metadata: metaA, Ownership: ownershipA, Hosts: map[string]nativecontroller.Configuration{"host-a": hostCfg}},
 			tier1PoolB: {Metadata: metaB, Ownership: ownershipB, Hosts: map[string]nativecontroller.Configuration{"host-a": hostCfg}},
@@ -1357,6 +1365,13 @@ func TestTier1ActiveProductionWriterEndToEndSharedCapTurnoverAndRecovery(t *test
 	owner.mu.Lock()
 	owner.blockedProofPermit = ""
 	owner.mu.Unlock()
+	if atRelease != nil {
+		atRelease(tier1ReleaseAuthorityFixture{
+			ctx: ctx, store: writerSrv.Store(), operator: opClient, host: newHostConfig(writerSrv.Store()),
+			authority: authA, handle: handleA, database: dbPath, identity: idPath, nextAuthority: writer2FP,
+		})
+		return
+	}
 	receipt, _, err := bridge.DeleteStockProviderWithReason(ctx, handleA.String(), authA)
 	if err != nil || receipt.Outcome != gateway.DeletionReleased || receipt.Request.Key != recoveredA.Record.Handle.RequestKey {
 		t.Fatalf("expected release of the original reservation after ZFS physical disappearance proof, got receipt=%+v err=%v", receipt, err)
