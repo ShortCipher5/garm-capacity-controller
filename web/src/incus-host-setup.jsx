@@ -32,8 +32,11 @@ export function IncusHostSetup({onDiscoveryHint}) {
   const target=targets.find(t=>t.target_id===id);
   const held=target?.unresolved_installation_hold===true;
   const profile=review?.connector_profile;
-  const matchedProfile=review?.report.state==="configured"&&review.connector_route==="authenticated_same_daemon"&&
+  const matchedProfile=!held&&review?.report.state==="configured"&&review.connector_route==="authenticated_same_daemon"&&
     typeof profile==="string"&&/^[A-Za-z0-9_-]{1,64}$/.test(profile)&&profile===target?.connector_profile?profile:"";
+  function latchHold(targetID){
+    setTargets(previous=>previous.map(t=>t.target_id===targetID?{...t,unresolved_installation_hold:true}:t));
+  }
   async function send(action){
     if(active.current || (action!=="list"&&!target) || (action==="apply"&&(held||!approved||!review?.review_digest)))return;
     const secret=token.current.value.trim();token.current.value="";
@@ -49,7 +52,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
       if(active.current!==controller)return;
       if(change&&response.status===409&&data?.code===unresolvedHoldCode){
         // The receipt belongs to the submitted request, not a later selection.
-        setTargets(previous=>previous.map(t=>t.target_id===body.target_id?{...t,unresolved_installation_hold:true}:t));
+        latchHold(body.target_id);
         return;
       }
       if(!response.ok)throw Error(data.error||"Request unavailable.");
@@ -63,9 +66,12 @@ export function IncusHostSetup({onDiscoveryHint}) {
         setMessage("Select a target to inspect. List does not contact hosts.");
         return;
       }
-      if(data.target_id!==id)throw Error("Unexpected target in response.");
+      if(data.target_id!==body.target_id)throw Error("Unexpected target in response.");
       if(change){if(response.status!==202||data.review_digest!==body.review_digest||data.status!=="unknown")throw Error("Unexpected installation receipt.");setMessage("Installation request recorded. Reload targets and status to check the outcome.");return;}
       if(data.report?.outcome!=="observed"||data.report.placement_eligible!==false||!Object.hasOwn(states,data.report.state))throw Error("Unrecognized host observation.");
+      // Inspection can discover a hold the list has not seen; only a new
+      // explicit target list can clear it.
+      if(data.unresolved_installation_hold===true)latchHold(body.target_id);
       setReview(data);
     }catch(e){if(active.current===controller)setMessage(change?"Outcome unknown. Reload target status, then inspect. Do not replay a lost request.":String(e.message));}
     finally{clearTimeout(timer);if(active.current===controller){active.current=null;setBusy(false);}}
@@ -82,7 +88,8 @@ export function IncusHostSetup({onDiscoveryHint}) {
     <button type="button" disabled={busy||target.running} onClick={()=>send("inspect")}>Inspect host without installing</button></>}
     {review&&<><p>{states[review.report.state]} {review.report.server_version&&(review.report.state==="missing"?"Debian package candidate: ":"Daemon version: ")+review.report.server_version+"."}</p>
     {review.report.state==="pristine_missing_dnsmasq"&&<BridgeAPTHint hint={review.report.bridge_apt_hint}/>}
-    {review.report.state==="configured"&&<p>Controller connection: {matchedProfile?"authenticated and matched to this server via "+matchedProfile:["unavailable_or_mismatch","authenticated_same_daemon"].includes(review.connector_route)?"could not verify that the configured profile connects to this server":"no verified connector profile supplied"}. Placement is not enabled. {matchedProfile?<a href="#server-discovery" onClick={e=>{if(!e.altKey&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey)onDiscoveryHint?.(matchedProfile);}}>Continue to server discovery and disabled host enrollment</a>:"Verify the configured connector identity before continuing."}</p>}
+    {review.report.state==="configured"&&held&&<p>Connector handoff is unavailable while installation is on hold. Placement is not enabled.</p>}
+    {review.report.state==="configured"&&!held&&<p>Controller connection: {matchedProfile?"authenticated and matched to this server via "+matchedProfile:["unavailable_or_mismatch","authenticated_same_daemon"].includes(review.connector_route)?"could not verify that the configured profile connects to this server":"no verified connector profile supplied"}. Placement is not enabled. {matchedProfile?<a href="#server-discovery" onClick={e=>{if(!e.altKey&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey)onDiscoveryHint?.(matchedProfile);}}>Continue to server discovery and disabled host enrollment</a>:"Verify the configured connector identity before continuing."}</p>}
     {!held&&["missing","pristine"].includes(review.report.state)&&review.review_digest&&<><p>Fixed recipe: <code>apt-get install incus=&lt;reviewed Debian package version&gt;</code> only if missing, then <code>incus admin init --minimal</code> only if pristine. No host credentials or custom commands are accepted here. Re-enter the setup token to apply. Installation is a host change; the restricted inventory helper and separate mTLS connector are not elevated by it.</p>
     <label><input type="checkbox" checked={approved} onChange={e=>setApproved(e.target.checked)}/> I approve these host changes for the pinned target above.</label>
     <button type="button" disabled={busy||!approved} onClick={()=>send("apply")}>Apply reviewed Incus setup</button></>}</>}
