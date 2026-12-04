@@ -295,3 +295,74 @@ test("changing the observer token clears rendered data and discards a late old r
   assert.match(ids.headroom.children[0].textContent, /new-whole-host/);
   assert.deepEqual(tokens, ["Bearer " + oldToken, "Bearer " + oldToken, "Bearer " + newToken]);
 });
+
+test("raw Incus pool expiry uses server-relative time and conservative request elapsed time", async () => {
+  const html = readFileSync(new URL("../../internal/observerview/dashboard.html", import.meta.url), "utf8");
+  const js = readFileSync(new URL("../../internal/observerview/dashboard.js", import.meta.url), "utf8");
+  const stamp = n => new Date(n).toISOString();
+  const serverAt = Date.UTC(2026, 0, 1);
+  const active = {total_bytes:"9007199254740993",used_bytes:"0",observed_at:stamp(serverAt),expires_at:stamp(serverAt+10000)};
+
+  for (const offset of [-600000, 600000]) {
+    const item = () => ({
+      children: [], handlers: {},
+      append(...v) { this.children.push(...v); },
+      replaceChildren() { this.children = []; },
+      addEventListener(k,f) { this.handlers[k]=f; },
+      click() { return this.handlers.click(); },
+    });
+    const ids = Object.fromEntries([...html.matchAll(/ id="([^"]+)"/g)].map(m => [m[1], item()]));
+    ids.token.value = "ab".repeat(32);
+    ids.auto.checked = false;
+    let ticks=0, wall=0, delay=2000, requests=0, onVisible, onPoll;
+    const timers=[];
+    const row = (source, sample) => ({source,pool:"reported-pool",status:"observed",sample});
+    vm.runInNewContext(js, {
+      Date: class extends Date { static now() { return serverAt + offset + wall; } },
+      performance: {now:()=>ticks},
+      document: {addEventListener(k,f){if(k==="visibilitychange")onVisible=f;},hidden:false,
+        getElementById:id=>ids[id],createElement:item},
+      setInterval: f=>{onPoll=f;}, clearTimeout:()=>{},
+      setTimeout: (f,ms)=>{timers.push({f,ms});return timers.length;},
+      fetch: async ()=>{
+        requests++;
+        ticks+=delay; wall+=delay;
+        return {status:200,json:async()=>({mode:"observation_only",observed_at:stamp(serverAt),
+          incus_reported_pools:[
+            row("current",active),
+            row("equal-expiry",{...active,expires_at:stamp(serverAt)}),
+            row("future-sample",{...active,observed_at:stamp(serverAt+1)}),
+            row("missing-expiry",{...active,expires_at:undefined}),
+            row("missing-observed",{...active,observed_at:undefined}),
+          ],
+        })};
+      },
+    });
+    const lines=()=>ids["incus-pool-samples"].children;
+    const assertHidden=line=>{
+      assert.match(line.textContent,/not currently observed/);
+      assert.doesNotMatch(line.textContent,/bytes used|bytes available/);
+    };
+    await ids.refresh.click();
+    assert.match(lines()[0].textContent,/bytes used/);
+    for(const line of lines().slice(1))assertHidden(line);
+    assert.deepEqual(timers.map(x=>x.ms),[8000]);
+
+    wall+=8000; // Suspend: timers and monotonic clock have not advanced.
+    onVisible();
+    assertHidden(lines()[0]);
+    assert.equal(requests,1);
+
+    await ids.refresh.click();
+    assert.match(lines()[0].textContent,/bytes used/);
+    wall-=1; // A later rollback cannot extend the lease.
+    onPoll();
+    assertHidden(lines()[0]);
+    assert.equal(requests,2);
+
+    delay=10000; // The response took the entire lease.
+    await ids.refresh.click();
+    for(const line of lines())assertHidden(line);
+    assert.equal(timers.length,2);
+  }
+});
