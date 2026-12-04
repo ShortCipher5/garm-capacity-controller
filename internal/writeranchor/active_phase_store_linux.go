@@ -13,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // Separate from the v1 exact-next checkpoint store. A phase must hold
@@ -49,15 +51,23 @@ type ActivePhaseStore struct {
 	binding ActivePhaseBinding
 }
 
+// activePhaseWritableFS refuses a directly memory-backed filesystem in
+// just this new writable profile. Filesystem type is not proof of reliable
+// or separately administered storage (e.g. an overlay may hide its backing).
+func activePhaseWritableFS(path string) bool {
+	var fs unix.Statfs_t
+	return unix.Statfs(path, &fs) == nil && uint32(fs.Type) != unix.TMPFS_MAGIC
+}
+
 // InitializeActivePhases is strictly fresh-use. Never recreate missing or
 // uncertain custody as a recovery action, or copy pins from a restored writer.
 func InitializeActivePhases(ctx context.Context, path string, b ActivePhaseBinding, genesis Head) error {
-	if !b.valid() || !genesis.valid() || genesis.Epoch != 1 || !filepath.IsAbs(path) ||
+	if !b.valid() || !genesis.valid() || genesis.Epoch != 1 || genesis.CheckpointSHA256 != b.GenesisSHA256 || !filepath.IsAbs(path) ||
 		filepath.Clean(path) != path || path == "/" || !sidecars(path, false) {
 		return ErrUnavailable
 	}
 	parent := filepath.Dir(path)
-	if _, ok := private(parent, true); !ok || !localFS(parent) {
+	if _, ok := private(parent, true); !ok || !localFS(parent) || !activePhaseWritableFS(parent) {
 		return ErrUnavailable
 	}
 	ctx, cancel, alive := cut(ctx)
@@ -70,6 +80,10 @@ func InitializeActivePhases(ctx context.Context, path string, b ActivePhaseBindi
 		return ErrUnavailable
 	}
 	defer dir.Close()
+	var heldFS unix.Statfs_t
+	if unix.Fstatfs(int(dir.Fd()), &heldFS) != nil || uint32(heldFS.Type) == unix.TMPFS_MAGIC {
+		return ErrUnavailable
+	}
 	fd, err := syscall.Open(path, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return ErrUnavailable
@@ -82,7 +96,7 @@ func InitializeActivePhases(ctx context.Context, path string, b ActivePhaseBindi
 		return ErrUncertain
 	}
 	defer base.Close()
-	if heldParent, err := dir.Stat(); err != nil || !os.SameFile(heldParent, base.parent) {
+	if heldParent, err := dir.Stat(); err != nil || !os.SameFile(heldParent, base.parent) || !activePhaseWritableFS(base.path) {
 		return ErrUncertain
 	}
 	tx, err := base.db.BeginTx(ctx, nil)
@@ -108,12 +122,17 @@ func InitializeActivePhases(ctx context.Context, path string, b ActivePhaseBindi
 }
 
 func OpenActivePhases(ctx context.Context, path string, b ActivePhaseBinding, write bool) (*ActivePhaseStore, error) {
-	if !b.valid() {
+	if !b.valid() || !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" ||
+		(write && !activePhaseWritableFS(path)) {
 		return nil, ErrUnavailable
 	}
 	base, err := open(path, b.Custodian, write)
 	if err != nil {
 		return nil, err
+	}
+	if write && !activePhaseWritableFS(base.path) {
+		_ = base.Close()
+		return nil, ErrUnavailable
 	}
 	s := &ActivePhaseStore{base: base, binding: b}
 	if _, err := s.Inspect(ctx); err != nil {
@@ -166,7 +185,7 @@ func activePhaseCatalog(ctx context.Context, tx *sql.Tx) bool {
 
 func (s *ActivePhaseStore) check(ctx context.Context, tx *sql.Tx, write bool) (string, error) {
 	var app, ver, sync int
-	var mode, genesis string
+	var mode string
 	var b ActivePhaseBinding
 	var key []byte
 	if tx.QueryRowContext(ctx, "PRAGMA application_id").Scan(&app) != nil || app != activePhaseAppID ||
@@ -175,15 +194,15 @@ func (s *ActivePhaseStore) check(ctx context.Context, tx *sql.Tx, write bool) (s
 		(write && (tx.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&sync) != nil || sync != 2)) ||
 		!activePhaseCatalog(ctx, tx) ||
 		tx.QueryRowContext(ctx, "SELECT authority,scope,lineage,writer_key,writer_generation,genesis FROM phase_binding WHERE id=1").Scan(
-			&b.Custodian.Authority, &b.Custodian.Scope, &b.Custodian.Lineage, &key, &b.WriterGeneration, &genesis) != nil ||
-		len(key) != ed25519.PublicKeySize || !digest(genesis) {
+			&b.Custodian.Authority, &b.Custodian.Scope, &b.Custodian.Lineage, &key, &b.WriterGeneration, &b.GenesisSHA256) != nil ||
+		len(key) != ed25519.PublicKeySize || !digest(b.GenesisSHA256) {
 		return "", ErrUnavailable
 	}
 	copy(b.WriterPublicKey[:], key)
 	if b != s.binding {
 		return "", ErrUnavailable
 	}
-	return genesis, nil
+	return b.GenesisSHA256, nil
 }
 
 const activePhaseProjection = "SELECT operation_id,kind,command_digest,next_epoch,before_digest,reserve_signature,next_digest,completion_signature FROM active_phases "
@@ -257,7 +276,7 @@ func (s *ActivePhaseStore) status(ctx context.Context, tx *sql.Tx, genesis strin
 }
 
 func (s *ActivePhaseStore) tx(ctx context.Context, write bool, f func(context.Context, *sql.Tx, ActivePhaseStatus) error) error {
-	if s == nil || !s.base.current() || (write && !s.base.writable) {
+	if s == nil || !s.base.current() || (write && (!s.base.writable || !activePhaseWritableFS(s.base.path))) {
 		return ErrUnavailable
 	}
 	ctx, cancel, alive := cut(ctx)
@@ -355,6 +374,9 @@ func (s *ActivePhaseStore) Reserve(ctx context.Context, p ActivePhaseIntent, sig
 			if existing.Intent != p {
 				return ErrConflict
 			}
+			if existing.Held {
+				return ErrHeld // inspect the original hold; never re-acquire it
+			}
 			out = *existing
 			return nil
 		}
@@ -379,7 +401,9 @@ func (s *ActivePhaseStore) Reserve(ctx context.Context, p ActivePhaseIntent, sig
 
 // Complete advances only the exact signed original held phase. Any ambiguous
 // result retains the hold until the caller verifies the original outcome;
-// there is intentionally no abort, skip or implicit replacement.
+// there is intentionally no abort, skip or implicit replacement. The
+// terminal facts and their checkpoint must be independently evidenced by
+// the installed caller; a valid writer signature alone proves neither.
 func (s *ActivePhaseStore) Complete(ctx context.Context, p ActivePhaseCompletion, signature []byte) (ActivePhaseReceipt, error) {
 	if s == nil || len(signature) != ed25519.SignatureSize {
 		return ActivePhaseReceipt{}, ErrUnavailable
