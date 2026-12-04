@@ -12,13 +12,13 @@ import (
 // CompletedRunnerFacts is an advisory join of durable registration and fresh
 // completion. It never proves exclusive tenure, process epoch or retirement.
 type CompletedRunnerFacts struct {
-	Job                    cihealth.JobKey
-	RunnerID               int64
-	ResourceID             string
-	StockSourceID          string
-	StockInstanceUUID      string
-	StockPoolUUID          string
-	StartedAt, CompletedAt time.Time
+	Job                                cihealth.JobKey
+	RunnerID                           int64
+	ResourceID                         string
+	StockSourceID                      string
+	StockInstanceUUID                  string
+	StockPoolUUID                      string
+	StartedAt, CompletedAt, ObservedAt time.Time
 }
 
 // CompletedRunnerObservation is a short-lived projection issued only after
@@ -76,7 +76,7 @@ func (s *SQLiteStore) ObserveCompletedRunner(ctx context.Context, permit, origin
 		facts = CompletedRunnerFacts{
 			Job: f.Job, RunnerID: f.RunnerID, ResourceID: b.ResourceID,
 			StockSourceID: b.StockSourceIdentity, StockInstanceUUID: b.Instance.ID, StockPoolUUID: b.Instance.Pool,
-			StartedAt: f.StartedAt, CompletedAt: f.CompletedAt,
+			StartedAt: f.StartedAt, CompletedAt: f.CompletedAt, ObservedAt: f.ObservedAt,
 		}
 		return nil
 	})
