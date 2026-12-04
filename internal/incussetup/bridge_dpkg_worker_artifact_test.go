@@ -136,6 +136,17 @@ func TestBridgeWorkerArtifactAcceptsAnIndependentLoadPage(t *testing.T) {
 	}
 }
 
+func TestBridgeWorkerArtifactAcceptsAMappingEndingAtUserLimit(t *testing.T) {
+	raw := bridgeWorkerArtifactFixture()
+	start := uint64(1<<47) - 8192
+	binary.LittleEndian.PutUint64(raw[24:], start+0x80)
+	binary.LittleEndian.PutUint64(raw[80:], start)
+	line := bridgeArtifactFixtureManifest(t, raw, nil)
+	if _, err := verifyBridgeDPKGWorkerArtifact(line, raw, bridgeArtifactFixtureSHA(line), bridgeArtifactFixtureCommit); err != nil {
+		t.Fatalf("mapping ending at exclusive user limit refused: %v", err)
+	}
+}
+
 func TestBridgeWorkerArtifactRefusesOutsideStaticEnvelope(t *testing.T) {
 	u16, u32, u64 := binary.LittleEndian.PutUint16, binary.LittleEndian.PutUint32, binary.LittleEndian.PutUint64
 	for name, modify := range map[string]func([]byte) []byte{
@@ -161,9 +172,14 @@ func TestBridgeWorkerArtifactRefusesOutsideStaticEnvelope(t *testing.T) {
 		"byte-disjoint entry page remap": func(b []byte) []byte { return bridgeWorkerArtifactSecondLoad(b, 0x400100) },
 		"positive user VA lower bound":   func(b []byte) []byte { u64(b[80:], 0); u64(b[24:], 0x80); return b },
 		"low canonical VA upper bound":   func(b []byte) []byte { u64(b[80:], 1<<47); u64(b[24:], 1<<47+0x80); return b },
-		"map end above user range": func(b []byte) []byte {
+		"final canonical page reserved by Linux": func(b []byte) []byte {
 			u64(b[80:], 1<<47-4096)
 			u64(b[24:], 1<<47-4096+0x80)
+			return b
+		},
+		"map end above user range": func(b []byte) []byte {
+			u64(b[80:], 1<<47-8192)
+			u64(b[24:], 1<<47-8192+0x80)
 			u64(b[104:], 4096+1)
 			return b
 		},

@@ -96,7 +96,7 @@ func bridgeDPKGWorkerStaticELF(raw []byte) bool {
 		header, program, maxPrograms = 64, 56, 128
 		page                         = uint64(4096)
 		userMin                      = uint64(64 << 10)
-		userEnd                      = uint64(1 << 47)
+		userEnd                      = uint64(1<<47) - page // Linux x86 four-level TASK_SIZE_MAX, exclusive
 		maxMappedSpan                = uint64(128 << 20)
 	)
 	if len(raw) < header || string(raw[:4]) != elf.ELFMAG ||
