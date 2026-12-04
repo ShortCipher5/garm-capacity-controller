@@ -94,18 +94,25 @@ capacity-ledger tier1-status --source /path/to/private/qualification.db
   `/v1/native/retirement-operations/<delete_claim>/physical-proof`, enforcing
   `X-Garm-Native-Owner-Epoch` and `X-Garm-Native-Owner-Scope` on every request
   and permanently latching its fence on any boundary/socket/daemon drift.
-- **Controller & RPC bridge (`internal/gateway.NewGuardedNativeStock` + `internal/gatewayrpc.NewNativeStockHandler`):**
-  Composes `Coordinator.ExecuteGuardedOriginal`, `RecoverStockProviderCreate`
+- **Controller & RPC bridge (`cmd/capacity-gateway` `--allow-experimental-guarded-native-stock` -> `internal/gateway.NewGuardedNativeStock` + `internal/gatewayrpc.NewGuardedNativeStockHandler`):**
+  Single explicit, default-off activation switch wiring `CREATE`, `Get`, `List`,
+  and `Delete` through `NewGuardedNativeStock` (`RequireOwnerEpoch` forced on
+  every enrolled host, with zero fallback to unguarded `NewNativeStock`),
+  composing `Coordinator.ExecuteGuardedOriginal`, `RecoverStockProviderCreate`
   (zero-`POST` reconnect recovery), `StockDeleteCurrentRead` behind
   `admission.CheckStockDeleteHandle`, `RetireFenced` (real job drain + fenced
   `STOP`/`DELETE`), and `ReleaseGuardedRetired` (ZFS physical proof -> one-time
-  `BEGIN IMMEDIATE` release).
+  `BEGIN IMMEDIATE` release). Active `RuntimeLineageBound()` ledgers remain
+  fail-closed until a rollback-fenced production runtime activation contract
+  replaces `admission.requireOfflineBroker`.
 - **Shared-cap allocator evidence (`internal/brokerinput.GrantCycleWithSharedCapEvidence`):**
   Observes fixed-label pools via `garmapi.DemandClient` without mutating GARM
-  pools, and records transactional `SharedCapDenialEvidence` via
-  `store.IssueBrokerGrantsWithBoundDenialObservation` binding Repo B's queued
-  job, `GroupID`, `PolicyRevision`, `AuditSequence`, and Repo A's occupying
-  `RequestKey` while creating zero B grants or reservations.
+  pools, runs the single grant-issuance decision in `GrantCycle`, and on zero
+  issued grants collects `SharedCapDenialEvidence` via strictly read-only
+  `store.ObserveSharedGroupCapDenialReadOnly` (`mode=ro&_query_only=true`,
+  labeled `read_only_later_observation`) binding Repo B's queued job, `GroupID`,
+  `PolicyRevision`, `AuditSequence`, and Repo A's occupying charged reservation
+  `RequestKey` without issuing any grant even if A's slot frees in between.
 - **Automated protocol regression fixture (for CI / authorized test runs):**
   `go test -race ./integration/offlinestack -run TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences`
 

@@ -29,18 +29,23 @@ type GrantCycleResult struct {
 // source identity. It does not mutate pool settings, retire physical reservations, or activate
 // native execution. The existing grant batch is the durable cycle intent.
 func GrantCycle(ctx context.Context, store *admission.SQLiteStore, source *garmapi.DemandClient, opt capacitybroker.Options, ttl time.Duration) (GrantCycleResult, error) {
+	result, _, err := grantCycleCore(ctx, store, source, opt, ttl)
+	return result, err
+}
+
+func grantCycleCore(ctx context.Context, store *admission.SQLiteStore, source *garmapi.DemandClient, opt capacitybroker.Options, ttl time.Duration) (GrantCycleResult, int64, error) {
 	if ctx == nil || ctx.Err() != nil || store == nil || ttl < time.Minute || ttl > time.Hour {
-		return GrantCycleResult{}, capacitybroker.ErrSnapshot
+		return GrantCycleResult{}, 0, capacitybroker.ErrSnapshot
 	}
 	if err := store.CheckOfflineBroker(ctx); err != nil {
-		return GrantCycleResult{}, ErrRuntimeAuthority
+		return GrantCycleResult{}, 0, ErrRuntimeAuthority
 	}
 	if source == nil {
-		return GrantCycleResult{}, capacitybroker.ErrSnapshot
+		return GrantCycleResult{}, 0, capacitybroker.ErrSnapshot
 	}
 	observation, err := source.Observe(ctx)
 	if err != nil {
-		return GrantCycleResult{}, err
+		return GrantCycleResult{}, 0, err
 	}
 	// Managed-source identity is minted by the first verified response, not
 	// configuration. Capture it only after observation and before ANY ledger
@@ -48,42 +53,42 @@ func GrantCycle(ctx context.Context, store *admission.SQLiteStore, source *garma
 	// provide the private matching source identity.
 	sourceIdentity := source.SourceIdentity()
 	if sourceIdentity == "" || observation.SourceIdentity() != sourceIdentity {
-		return GrantCycleResult{}, capacitybroker.ErrSnapshot
+		return GrantCycleResult{}, 0, capacitybroker.ErrSnapshot
 	}
 	// The clock is sampled after transport completion, not before its latency.
 	opt.Now = time.Now().UTC()
 	state, charges, err := store.ReadBrokerPlanningState(ctx)
 	if err != nil {
-		return GrantCycleResult{}, err
+		return GrantCycleResult{}, 0, err
 	}
 	// Validate source/profile/freshness before any maintenance write.
 	if _, _, err = enrolledCycle(state, charges, observation, sourceIdentity, opt, ttl); err != nil {
-		return GrantCycleResult{}, err
+		return GrantCycleResult{}, 0, err
 	}
 	// Only an audited expiry or revocation of a superseded unused grant releases its charge.
 	// A raced consumption aborts this cycle; no reservation is ever retired.
 	if err = retireCycleGrants(ctx, store, state.Grants, opt.Now); err != nil {
-		return GrantCycleResult{}, err
+		return GrantCycleResult{}, 0, err
 	}
 	// Maintenance may append audit entries and change capacity. Never issue using
 	// the pre-maintenance revision, even if another worker performed the retirement.
 	state, charges, err = store.ReadBrokerPlanningState(ctx)
 	if err != nil {
-		return GrantCycleResult{}, err
+		return GrantCycleResult{}, 0, err
 	}
 	opt.Now = time.Now().UTC()
 	plan, batch, err := enrolledCycle(state, charges, observation, sourceIdentity, opt, ttl)
 	if err != nil {
-		return GrantCycleResult{}, err
+		return GrantCycleResult{}, 0, err
 	}
 	if len(batch.Grants) == 0 {
-		return GrantCycleResult{Plan: plan}, nil
+		return GrantCycleResult{Plan: plan}, state.Sequence, nil
 	}
 	grants, err := store.IssueBrokerGrants(ctx, batch)
 	if err != nil {
-		return GrantCycleResult{}, err
+		return GrantCycleResult{}, 0, err
 	}
-	return GrantCycleResult{BatchID: batch.ID, Plan: plan, Grants: grants}, nil
+	return GrantCycleResult{BatchID: batch.ID, Plan: plan, Grants: grants}, state.Sequence, nil
 }
 
 // enrolledPlanningSnapshot validates the exact stock/profile/ledger join without

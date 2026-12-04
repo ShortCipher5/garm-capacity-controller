@@ -136,6 +136,12 @@ func (f *NativeStock) AuthorizesStockScope(controller, pool string) bool {
 func (f *NativeStock) RuntimeOriginalPreparationRequired() bool {
 	return f == nil || f.store == nil || f.store.RuntimeLineageBound()
 }
+
+// Guarded reports whether this facade was constructed via NewGuardedNativeStock
+// with the Tier 1 guarded CREATE/Get/List/Delete lifecycle and owner-epoch fence.
+func (f *NativeStock) Guarded() bool {
+	return f != nil && f.guarded
+}
 func (f *NativeStock) CreateStockProvider(ctx context.Context, b common.BootstrapInstance, authority admission.StockProviderAuthority) (common.ProviderInstance, error) {
 	empty := common.ProviderInstance{}
 	if f.RuntimeOriginalPreparationRequired() || f.store.CheckOfflineBroker(ctx) != nil {

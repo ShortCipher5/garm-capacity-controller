@@ -26,6 +26,9 @@ type ownerFenceState struct {
 	challengeMu     sync.Mutex
 	seenChallenges  map[[32]byte]struct{}
 	requireExplicit bool
+	// surfaceVerify is nil in production; unit tests within nativecontrol may
+	// inject pre/post boundary checks to exercise post-operation fence failures.
+	surfaceVerify func(context.Context) error
 }
 
 // NewGuardedExecutionServer constructs the installed execution owner with
@@ -130,28 +133,170 @@ func (o *executionOwner) verifyLiveOwnerSurface(parent context.Context) (nativea
 	return identity, nil
 }
 
-// withManagedSurface serializes mutations across the managed Incus surface so
-// at most one owner operation can mutate the private daemon at a time, while
-// rechecking boundary and daemon continuity on both sides of the operation.
+func (o *executionOwner) checkManagedSurface(ctx context.Context) error {
+	if o == nil || ctx == nil || ctx.Err() != nil || o.isFenced() {
+		return ErrControl
+	}
+	if o.fenceState.surfaceVerify != nil {
+		if err := o.fenceState.surfaceVerify(ctx); err != nil {
+			if ctx.Err() == nil {
+				o.fence()
+			}
+			return ErrControl
+		}
+		if o.isFenced() {
+			return ErrControl
+		}
+		return nil
+	}
+	if o.api != nil {
+		if _, err := o.verifyLiveOwnerSurface(ctx); err != nil {
+			return ErrControl
+		}
+	}
+	if o.isFenced() {
+		return ErrControl
+	}
+	return nil
+}
+
+// withManagedSurface serializes mutations and sensitive reads across the
+// managed Incus surface so at most one owner operation can mutate the private
+// daemon at a time, while rechecking ownership, boundary, and daemon continuity
+// on BOTH sides of the operation. A failed post-operation check ALWAYS returns
+// ErrControl (never discarded) so callers cannot confirm success or publish
+// identity/proof after drift; any non-canceled failure permanently latches the
+// owner fence while preserving existing identifiers and ledger charges.
 func (o *executionOwner) withManagedSurface(ctx context.Context, fn func() error) error {
-	if o == nil || o.isFenced() {
+	if o == nil || fn == nil || ctx == nil || ctx.Err() != nil || o.isFenced() {
 		return ErrControl
 	}
 	o.fenceState.surfaceMu.Lock()
 	defer o.fenceState.surfaceMu.Unlock()
-	if o.isFenced() {
+	if ctx.Err() != nil || o.isFenced() {
 		return ErrControl
 	}
-	if o.api != nil {
-		if _, err := o.verifyLiveOwnerSurface(ctx); err != nil {
-			return err
+	if err := o.checkManagedSurface(ctx); err != nil {
+		return ErrControl
+	}
+	opErr := fn()
+	if ctx.Err() != nil {
+		return ErrControl
+	}
+	if postErr := o.checkManagedSurface(ctx); postErr != nil || o.isFenced() {
+		return ErrControl
+	}
+	return opErr
+}
+
+// fencedOperationRecord is a strictly read-only reconciliation view of a
+// preserved original operation after a post-operation fence failure. It never
+// confirms success, authorizes release, or permits retrying CREATE/STOP/DELETE.
+type fencedOperationRecord struct {
+	Version           string `json:"version"`
+	Fenced            bool   `json:"fenced"`
+	MutationDenied    bool   `json:"mutation_denied"`
+	ReleaseAuthorized bool   `json:"release_authorized"`
+	PermitID          string `json:"permit_id"`
+	Step              string `json:"step"`
+	StepClaimID       string `json:"step_claim_id"`
+	OperationID       string `json:"operation_id"`
+	ResourceID        string `json:"resource_id,omitempty"`
+	Outcome           string `json:"outcome"`
+}
+
+func (o *executionOwner) preservedOperation(claimID string) (fencedOperationRecord, bool) {
+	if o == nil || !hash(claimID) {
+		return fencedOperationRecord{}, false
+	}
+	o.mu.Lock()
+	execution := o.steps[claimID]
+	retExecution := o.retirementSteps[claimID]
+	o.mu.Unlock()
+	if execution != nil {
+		execution.mu.Lock()
+		defer execution.mu.Unlock()
+		step := execution.create
+		if step == nil || step.claim.ID != claimID {
+			step = execution.start
+		}
+		if step != nil && step.claim.ID == claimID {
+			opID := step.current.OperationID
+			if opID == "" {
+				opID = step.accepted.OperationID
+			}
+			resID := step.current.ResourceID
+			if resID == "" {
+				resID = step.accepted.ResourceID
+			}
+			outcome := step.current.Outcome
+			if o.isFenced() {
+				outcome = "unknown"
+			}
+			return fencedOperationRecord{
+				Version:           "native-fenced-operation/v1",
+				Fenced:            o.isFenced(),
+				MutationDenied:    o.isFenced(),
+				ReleaseAuthorized: false,
+				PermitID:          step.claim.PermitID,
+				Step:              step.claim.Step,
+				StepClaimID:       step.claim.ID,
+				OperationID:       opID,
+				ResourceID:        resID,
+				Outcome:           outcome,
+			}, true
 		}
 	}
-	err := fn()
-	if o.api != nil && ctx != nil && ctx.Err() == nil {
-		_, _ = o.verifyLiveOwnerSurface(ctx)
+	if retExecution != nil {
+		retExecution.mu.Lock()
+		defer retExecution.mu.Unlock()
+		if retExecution.retirement != nil {
+			for _, candidate := range []*ownerRetirementStep{retExecution.retirement.stop, retExecution.retirement.deleted} {
+				if candidate != nil && candidate.claim.ID == claimID {
+					opID := candidate.current.OperationID
+					if opID == "" {
+						opID = candidate.accepted.OperationID
+					}
+					outcome := candidate.current.Outcome
+					if o.isFenced() {
+						outcome = "unknown"
+					}
+					return fencedOperationRecord{
+						Version:           "native-fenced-operation/v1",
+						Fenced:            o.isFenced(),
+						MutationDenied:    o.isFenced(),
+						ReleaseAuthorized: false,
+						PermitID:          candidate.claim.PermitID,
+						Step:              candidate.claim.Step,
+						StepClaimID:       candidate.claim.ID,
+						OperationID:       opID,
+						ResourceID:        candidate.current.ResourceID,
+						Outcome:           outcome,
+					}, true
+				}
+			}
+		}
 	}
-	return err
+	return fencedOperationRecord{}, false
+}
+
+func (o *executionOwner) serveFencedOperation(w http.ResponseWriter, r *http.Request) bool {
+	if !strings.HasPrefix(r.URL.Path, "/v1/native/fenced-operations/") {
+		return false
+	}
+	o.setEpochHeaders(w)
+	claimID := strings.TrimPrefix(r.URL.Path, "/v1/native/fenced-operations/")
+	if r.Method != http.MethodGet || r.URL.RawQuery != "" || !hash(claimID) {
+		http.Error(w, "exact fenced-operation GET required", http.StatusBadRequest)
+		return true
+	}
+	rec, ok := o.preservedOperation(claimID)
+	if !ok {
+		http.NotFound(w, r)
+		return true
+	}
+	respond(w, http.StatusOK, rec)
+	return true
 }
 
 func (o *executionOwner) enforceRequestEpoch(w http.ResponseWriter, r *http.Request) bool {
