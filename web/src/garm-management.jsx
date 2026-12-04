@@ -16,6 +16,13 @@ import { canResolvePendingPoolWrite, pendingWriteRecoveryGuidance } from "./garm
 import { applyGarmChange, resolveGarmPending, confirmOriginalRegistrationReadback } from "./garm-client.js";
 import { canEditGarm, GarmSettingsPresentation, GarmPoolInventory } from "./garm-discovery.jsx";
 
+function PoolDisableChoice({ enabled }) {
+  const [disable,setDisable]=useState(false);
+  if(enabled!==true)return <p>Pool is disabled. Enabling requires a separately qualified activation workflow.</p>;
+  return <><label><input name="disable_pool" type="checkbox" value="yes" checked={disable} onChange={(event)=>setDisable(event.target.checked)} /> Disable pool (not a drain)</label>
+    <p>Leave unchecked to keep the pool enabled.</p></>;
+}
+
 export function GarmManagement({ read, readEntities, readEntityPools, readRepositoryPreactivation, readDisabledPoolStage }) {
   const [snapshot,setSnapshot] = useState(null), [message,setMessage] = useState(""), [busy,setBusy] = useState(false), [review,setReview] = useState(null), [kind,setKind] = useState("pool"), [target,setTarget] = useState("");
   const [formEpoch,setFormEpoch] = useState(0), [draftDirty,setDraftDirty] = useState(false);
@@ -81,9 +88,10 @@ export function GarmManagement({ read, readEntities, readEntityPools, readReposi
       if(kind!=="pool"){setMessage("Managed mode permits pool maximum reductions only. Refresh the review.");return;}
       try{change.pool=maximumReduction(selected,String(form.get("max_runners")));}catch(error){setMessage(error.message);return;}
     } else if(kind==="pool") {
-      const update={enabled:form.get("enabled")==="true",priority:Number(form.get("priority")),max_runners:Number(form.get("max_runners")),min_idle_runners:Number(form.get("min_idle_runners")),tags:String(form.get("tags")).split(/\r?\n/).map((v)=>v.trim()).filter(Boolean)};
+      const update={priority:Number(form.get("priority")),max_runners:Number(form.get("max_runners")),min_idle_runners:Number(form.get("min_idle_runners")),tags:String(form.get("tags")).split(/\r?\n/).map((v)=>v.trim()).filter(Boolean)};
       if(![update.priority,update.max_runners,update.min_idle_runners].every((v)=>Number.isSafeInteger(v)&&v>=0&&v<=1000000)||update.min_idle_runners>update.max_runners||update.min_idle_runners<selected.min_idle_runners){setMessage("Use nonnegative safe integers, maximum at least idle minimum, and do not decrease the idle minimum.");return;}
       change.pool=Object.fromEntries(Object.entries(update).filter(([key,value])=>JSON.stringify(value)!==JSON.stringify(selected[key])));
+      if(selected.enabled===true && form.get("disable_pool")==="yes")change.pool.enabled=false;
       if(change.pool.tags && (update.tags.length===0||update.tags.length>100||new Set(update.tags).size!==update.tags.length||update.tags.some((tag)=>new TextEncoder().encode(tag).length>256))){setMessage("Use 1–100 unique future-runner tags, each at most 256 bytes.");return;}
       if(Object.keys(change.pool).length===0){setMessage("No settings differ. Nothing to apply.");return;}
     } else { change.balancer=String(form.get("balancer")); if(change.balancer===selected.pool_balancing_type){setMessage("No settings differ. Nothing to apply.");return;} }
@@ -195,8 +203,8 @@ export function GarmManagement({ read, readEntities, readEntityPools, readReposi
     {snapshot && <div hidden={Boolean(review)}><GarmSettingsPresentation snapshot={snapshot}><form key={formEpoch} onSubmit={prepare} onChange={()=>{dirty.current=true;setDraftDirty(true);}}><fieldset disabled={busy || Boolean(review)} style={{border:0,padding:0,margin:0,minWidth:0}}>
       <label>Garm object type<select aria-label="Garm object type" value={kind} onChange={(e)=>{setKind(e.target.value);setTarget((e.target.value==="pool"?snapshot.settings.pools:snapshot.settings.repositories)[0]?.id||"");}}><option value="pool">Pool settings</option>{!reductionOnly&&<option value="repository">Repository balancing</option>}</select></label>
       <label>Garm object<select value={target} onChange={(e)=>setTarget(e.target.value)}>{choices.map((v)=><option key={v.id} value={v.id}>{v.owner?`${v.owner}/${v.name}`:v.id}</option>)}</select></label>
-      {selected && (kind==="pool"?<div className="budget-fields" key={selected.fingerprint}>
-        {!reductionOnly&&<><label>Pool enabled<select name="enabled" defaultValue={String(selected.enabled)}><option value="true">Enabled</option><option value="false">Disabled, not drained</option></select></label>
+      {selected && (kind==="pool"?<div className="budget-fields" key={`${selected.id}:${selected.fingerprint}`}>
+        {!reductionOnly&&<><PoolDisableChoice enabled={selected.enabled} />
         <label>Pool priority<input name="priority" type="number" min="0" max="1000000" step="1" defaultValue={selected.priority} required /></label></>}
         <label>Maximum runners<input name="max_runners" type="number" min={reductionOnly?Math.max(1,selected.min_idle_runners):selected.min_idle_runners} max={reductionOnly?Math.max(0,selected.max_runners-1):1000000} step="1" defaultValue={selected.max_runners} required /></label>
         {reductionOnly?<p>Current maximum {selected.max_runners}; unchanged idle minimum {selected.min_idle_runners}. Only a strictly lower positive maximum is permitted. Pools already at their minimum have no available reduction.</p>:<><label>Minimum idle runners<input name="min_idle_runners" type="number" min={selected.min_idle_runners} max="1000000" step="1" defaultValue={selected.min_idle_runners} required /></label>
