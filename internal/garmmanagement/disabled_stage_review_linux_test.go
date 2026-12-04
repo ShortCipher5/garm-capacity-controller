@@ -61,3 +61,68 @@ func TestDisabledPoolStageReviewReadOnlyExactScope(t *testing.T) {
 		t.Fatal("invalid request UUID")
 	}
 }
+
+func TestDisabledPoolStageReviewAcrossRestartNeverSettlesUnknown(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		unknown bool
+	}{
+		{"confirmed receipt remains reviewable", false},
+		{"known UUID with unknown outcome remains blocked", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m, j, c, f, path := stageSetup(t, false, true)
+			ctx := t.Context()
+			spec := nativeStageSpec()
+			spec.TemplateID = 12
+			f.templateID = spec.TemplateID
+			if tt.unknown {
+				f.getStatus = 503
+			}
+			_, err := m.CreateDisabledPool(ctx, requestID, repoID, stageExpected(t, c), spec, "fixture stage before restart")
+			if tt.unknown && !errors.Is(err, ErrOutcomeUnknown) || !tt.unknown && err != nil {
+				t.Fatal("unexpected fixture staging outcome", err)
+			}
+
+			lineage := j.Lineage()
+			if err := j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := OpenJournal(path, lineage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			again, err := New(c, reopened)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := reopened.Audit(ctx, 0, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The exact pool now answers successfully. A matching GET still
+			// must not promote an original POST with unresolved readback.
+			f.mu.Lock()
+			f.getStatus = 0
+			posts, gets, reads := f.posts, f.gets, f.reads
+			f.mu.Unlock()
+			scope := DisabledPoolStageScope{RequestID: requestID, RepositoryID: repoID, PoolID: poolID, ForgeEndpoint: "disposable-forge"}
+			got, err := again.ReviewDisabledPoolStage(ctx, scope)
+			f.mu.Lock()
+			afterPosts, afterGets, afterReads := f.posts, f.gets, f.reads
+			f.mu.Unlock()
+			if tt.unknown {
+				if !errors.Is(err, ErrStagedPoolObservation) || got != (DisabledPoolStageReview{}) || afterGets != gets {
+					t.Fatalf("unresolved receipt produced review or reached source: %+v %v", got, err)
+				}
+			} else if err != nil || !got.PoolDisabled || got.ActivationAllowed || got.PoolID != poolID || afterGets != gets+1 {
+				t.Fatalf("confirmed restart did not use one scoped GET: %+v %v", got, err)
+			}
+			after, err := reopened.Audit(ctx, 0, 100)
+			if err != nil || !reflect.DeepEqual(before, after) || afterPosts != posts || afterReads != reads {
+				t.Fatal("review changed the journal or made an unscoped source request", err)
+			}
+		})
+	}
+}
