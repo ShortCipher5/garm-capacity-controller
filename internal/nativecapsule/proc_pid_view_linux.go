@@ -21,8 +21,8 @@ type procPIDViewKey struct{ dev, ino uint64 }
 // independently authorized proc root. It cannot certify remote Incus origin,
 // an allocation, or a job. There is no ambient proc fallback or runtime caller.
 type qualifiedProcPIDView struct {
-	root *os.File
-	key procPIDViewKey
+	root     *os.File
+	key      procPIDViewKey
 	ownerPID int
 }
 
@@ -116,7 +116,7 @@ func heldProcPIDFDMatches(ctx context.Context, root int, key procPIDViewKey, own
 	}
 	path := fmt.Sprintf("%d/fdinfo/%d", ownerPID, observedFD)
 	fd, err := unix.Openat2(root, path, &unix.OpenHow{
-		Flags: unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK,
+		Flags:   unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK,
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
 	})
 	if err != nil {
