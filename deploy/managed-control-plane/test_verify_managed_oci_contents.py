@@ -39,12 +39,33 @@ def elf(loader=None, defect=None):
                                address + offset, len(name), len(name), 1)
     return head + segment + name + payload
 
+def directory(mode=0o755, uid=0, gid=0):
+    return (tarfile.DIRTYPE, mode, uid, gid, None)
+
+
+def file(data, mode, uid=0, gid=0):
+    return (tarfile.REGTYPE, mode, uid, gid, data)
+
+
+def hardlink(target, mode=0o755):
+    return (tarfile.LNKTYPE, mode, 0, 0, target)
+
+
 def tar_bytes(records):
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as archive:
         for name, value in records:
             info = tarfile.TarInfo(name)
-            if isinstance(value, str):
+            if isinstance(value, tuple):
+                info.type, info.mode, info.uid, info.gid, payload = value
+                if info.type == tarfile.REGTYPE:
+                    info.size = len(payload)
+                    archive.addfile(info, io.BytesIO(payload))
+                else:
+                    if info.type == tarfile.LNKTYPE:
+                        info.linkname = payload
+                    archive.addfile(info)
+            elif isinstance(value, str):
                 info.type = tarfile.SYMTYPE
                 info.linkname = value
                 archive.addfile(info)
@@ -55,7 +76,7 @@ def tar_bytes(records):
     return stream.getvalue()
 
 
-def make_oci(path, layers, diff_override=None):
+def make_oci(path, layers, diff_override=None, target="stock-ingress"):
     records = {}
 
     def blob(data, media):
@@ -69,9 +90,11 @@ def make_oci(path, layers, diff_override=None):
     diffs = ["sha256:" + hashlib.sha256(layer).hexdigest() for layer in layers]
     if diff_override:
         diffs[0] = diff_override
+    user, entrypoint, command = envelope.ROLES[target]
     config = blob({
         "os": "linux", "architecture": "amd64",
-        "config": {"User": "65531:65531", "WorkingDir": "/", "Env": envelope.PATH_ENV},
+        "config": {"User": user, "WorkingDir": "/", "Env": envelope.PATH_ENV,
+                   "Entrypoint": entrypoint, "Cmd": command},
         "rootfs": {"type": "layers", "diff_ids": diffs},
     }, envelope.CONFIG)
     image = blob({"schemaVersion": 2, "config": config, "layers": zipped}, envelope.MANIFEST)
@@ -83,11 +106,14 @@ def make_oci(path, layers, diff_override=None):
 class VerifyContents(unittest.TestCase):
     path = "usr/local/bin/capacity-stock-ingress"
 
-    def verify(self, layers, diff_override=None):
+    def verify(self, layers, diff_override=None, *, target="stock-ingress", explicit=True):
+        if explicit:
+            layers = [[("usr", directory()), ("usr/local", directory()),
+                       ("usr/local/bin", directory()), *layers[0]], *layers[1:]]
         with tempfile.TemporaryDirectory() as tmp:
             archive = Path(tmp) / "fixture.oci.tar"
-            make_oci(archive, [tar_bytes(layer) for layer in layers], diff_override)
-            return helper.verify_contents(os.fspath(archive), "stock-ingress")
+            make_oci(archive, [tar_bytes(layer) for layer in layers], diff_override, target)
+            return helper.verify_contents(os.fspath(archive), target)
 
     def test_dynamic_uses_effective_loader(self):
         original = elf()
@@ -95,12 +121,14 @@ class VerifyContents(unittest.TestCase):
         loader = elf()
         result = self.verify([
             [(self.path, original), ("lib64", "usr/lib64"),
-             ("usr/lib64/ld-linux-x86-64.so.2", loader)],
+             ("usr/lib64", directory()), ("usr/lib64/ld-linux-x86-64.so.2", loader)],
             [(self.path, executable)],
         ])
         self.assertTrue(result["diffids_verified"])
         self.assertFalse(result["deployment_authorized"])
         self.assertTrue(result["stored_elf_structure_verified"])
+        self.assertTrue(result["stored_numeric_role_nonroot_dac_verified"])
+        self.assertFalse(result["stored_root_directory_dac_checked"])
         self.assertFalse(result["effective_role_access_verified"])
         self.assertFalse(result["executable_runtime_verified"])
         self.assertFalse(result["dynamic_libraries_verified"])
@@ -140,3 +168,66 @@ class VerifyContents(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.verify([[(self.path, elf("/bad-loader")),
                           ("bad-loader", elf(defect="no-load"))]])
+
+    def test_both_numeric_roles_use_only_their_owner_or_group_mode_class(self):
+        for target, uid in (("gateway", 65532), ("stock-ingress", 65531)):
+            with self.subTest(target=target):
+                path = helper.ROLE_PATH[target]
+                result = self.verify([[
+                    (".", directory(0o750, 0, uid)),
+                    ("usr", directory(0o710, 0, uid)),
+                    ("usr/local", directory(0o100, uid, 0)),
+                    ("usr/local/bin", directory()),
+                    (path, file(elf(), 0o100, uid)),
+                ]], target=target, explicit=False)
+                self.assertTrue(result["stored_numeric_role_nonroot_dac_verified"])
+                self.assertTrue(result["stored_root_directory_dac_checked"])
+                self.assertFalse(result["effective_role_access_verified"])
+                self.assertFalse(result["executable_runtime_verified"])
+
+    def test_refuses_missing_or_ambiguous_parents_and_wrong_dac_class(self):
+        for parent in ("usr", "usr/local", "usr/local/bin"):
+            with self.subTest(parent=parent), self.assertRaises(ValueError):
+                records = [(p, directory()) for p in ("usr", "usr/local", "usr/local/bin") if p != parent]
+                self.verify([records + [(self.path, elf())]], explicit=False)
+        for replacement, reason in (
+            (("usr/local/bin", directory(0o700)), "root-only parent"),
+            (("usr/local/bin", directory(0o601, 65531)), "owner search bit is absent"),
+            (("usr/local/bin", directory(0o701, 0, 65531)), "group search bit is absent"),
+            ((".", directory(0o700)), "explicit root denies"),
+            ((self.path, file(elf(), 0o700)), "root-only program"),
+            ((self.path, file(elf(), 0o001, 65531)), "owner execute bit is absent"),
+            ((self.path, file(elf(), 0o001, 0, 65531)), "group execute bit is absent"),
+            ((self.path, file(elf(), 0o4755)), "setuid program"),
+            ((self.path, file(elf(), 0o2755)), "setgid program"),
+        ):
+            with self.subTest(reason=reason), self.assertRaises(ValueError):
+                self.verify([[(self.path, elf())], [replacement]])
+        with self.assertRaises(ValueError):
+            self.verify([[(self.path, elf()), ("./usr", directory())]])
+        with self.assertRaises(ValueError):
+            self.verify([[(self.path, elf()), (".", directory()), ("./", directory())]])
+
+    def test_interpreter_search_and_hardlink_use_stored_target_permissions(self):
+        path = "usr/lib64/ld-linux-x86-64.so.2"
+        image = [(self.path, elf("/lib64/ld-linux-x86-64.so.2")),
+                 ("lib64", "usr/lib64"), ("usr/lib64", directory()),
+                 (path, elf())]
+        for mode in (0o700, 0o4755):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                self.verify([image, [(path, file(elf(), mode))]])
+        with self.assertRaises(ValueError):
+            self.verify([image, [("usr/lib64", directory(0o700))]])
+        with self.assertRaises(ValueError):
+            self.verify([[
+                (self.path, elf("/aliases/ld-linux-x86-64.so.2")),
+                ("aliases", directory(0o700)),
+                ("aliases/ld-linux-x86-64.so.2", "/usr/lib64/ld-linux-x86-64.so.2"),
+                ("usr/lib64", directory()), (path, elf()),
+            ]])
+        source = "stored-role"
+        with self.assertRaises(ValueError):
+            self.verify([[(source, file(elf(), 0o700)), (self.path, hardlink(source))]])
+        result = self.verify([[(source, file(elf(), 0o100, 65531)),
+                               (self.path, hardlink(source, 0))]])
+        self.assertTrue(result["stored_numeric_role_nonroot_dac_verified"])

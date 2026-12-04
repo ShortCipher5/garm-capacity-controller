@@ -31,6 +31,8 @@ class Entry:
     sha256: str = ""
     elf_valid: bool = False
     interpreter: str | None = None
+    uid: int | None = None
+    gid: int | None = None
 
 
 def path_parts(name):
@@ -64,7 +66,7 @@ class LayerStream:
         return data
 
 
-def file_entry(raw, mode, size):
+def file_entry(raw, mode, size, uid, gid):
     sha = hashlib.sha256()
     first = raw.exact(min(size, MAX_PREFIX))
     sha.update(first)
@@ -82,7 +84,7 @@ def file_entry(raw, mode, size):
         except (ValueError, struct.error):
             pass  # Other rootfs files need not be matching executables.
     return Entry("file", mode, sha256=sha.hexdigest(),
-                 elf_valid=valid, interpreter=interpreter)
+                 elf_valid=valid, interpreter=interpreter, uid=uid, gid=gid)
 
 
 def parse_layer(blob, limit):
@@ -104,8 +106,11 @@ def parse_layer(blob, limit):
             require(raw_header[156:157] in (b"0", b"\0", b"1", b"2", b"5"))
             header = tarfile.TarInfo.frombuf(raw_header, "ascii", "strict")
             require(0 <= header.size <= raw.limit - raw.size and not header.issparse())
+            require(0 <= header.uid < (1 << 32) - 1 and 0 <= header.gid < (1 << 32) - 1
+                    and 0 <= header.mode <= 0o7777)
             if header.name in (".", "./") and header.isdir():
-                require(header.size == 0)
+                require(header.size == 0 and "" not in entries)
+                entries[""] = Entry("directory", header.mode, uid=header.uid, gid=header.gid)
                 continue
             name = path_parts(header.name)
             parent, _, leaf = name.rpartition("/")
@@ -123,12 +128,12 @@ def parse_layer(blob, limit):
                 continue
             require(name not in entries)
             if header.isfile():
-                entry = file_entry(raw, header.mode, header.size)
+                entry = file_entry(raw, header.mode, header.size, header.uid, header.gid)
                 require(not any(raw.exact((-header.size) % 512)))
             else:
                 require(header.size == 0)
                 if header.isdir():
-                    entry = Entry("directory", header.mode)
+                    entry = Entry("directory", header.mode, uid=header.uid, gid=header.gid)
                 elif header.islnk():
                     entry = Entry("hardlink", header.mode, path_parts(header.linkname))
                 else:
@@ -143,6 +148,8 @@ def parse_layer(blob, limit):
 def apply_layer(fs, entries, whiteouts, opaques):
     # Layer deletions mask lower entries only, regardless of tar record order.
     for path in tuple(fs):
+        if path == "":
+            continue  # Root opacity hides children, not the root metadata.
         parts = path.split("/")
         if (path in whiteouts or "" in opaques or any(
             (prefix := "/".join(parts[:count])) in whiteouts or prefix in opaques
@@ -169,7 +176,20 @@ def apply_layer(fs, entries, whiteouts, opaques):
         require(len(fs) <= MAX_ENTRIES)
 
 
-def resolve(fs, path):
+def role_search_or_execute(entry, uid, gid):
+    # Use precisely one class, just as DAC does. Falling back to other+x
+    # for a matching owner or group would accept an inaccessible path.
+    require(entry.uid is not None and entry.gid is not None)
+    mask = 0o100 if uid == entry.uid else 0o010 if gid == entry.gid else 0o001
+    require(entry.mode & mask)
+
+
+def resolve(fs, path, uid, gid):
+    root = fs.get("")
+    if root is not None:
+        require(root.kind == "directory")
+        role_search_or_execute(root, uid, gid)
+
     pending = path.split("/")
     parts = []
     links = 0
@@ -193,6 +213,7 @@ def resolve(fs, path):
         else:
             if pending:
                 require(entry.kind == "directory")
+                role_search_or_execute(entry, uid, gid)
             parts.append(part)
     require(parts)
     final = "/".join(parts)
@@ -261,17 +282,27 @@ def verify_contents(path, target):
         require(all(getattr(before, field) == getattr(after, field) for field in
                     ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")))
     requested = ROLE_PATH[target]
-    actual, executable = resolve(fs, requested)
-    require(actual == requested and executable is not None and executable.elf_valid)
+    # The upload inspector already required the exact numeric role User.
+    uid, gid = map(int, config["config"]["User"].split(":"))
+    actual, executable = resolve(fs, requested, uid, gid)
+    require(actual == requested and executable is not None and executable.elf_valid
+            and not executable.mode & 0o6000)
+    role_search_or_execute(executable, uid, gid)
     interpreter = executable.interpreter
     loader = None
     if interpreter:
-        _, loader = resolve(fs, interpreter[1:])
-        require(loader is not None and loader.elf_valid and loader.interpreter is None)
+        _, loader = resolve(fs, interpreter[1:], uid, gid)
+        require(loader is not None and loader.elf_valid and loader.interpreter is None
+                and not loader.mode & 0o6000)
+        role_search_or_execute(loader, uid, gid)
     return {**envelope, "diffids_verified": True, "role_executable_path": "/" + requested,
             "role_executable_sha256": executable.sha256, "elf_interpreter": interpreter,
             "interpreter_sha256": loader.sha256 if loader else None,
-            "stored_elf_structure_verified": True, "effective_role_access_verified": False,
+            "stored_elf_structure_verified": True,
+            # These are stored path checks, not a claim about the runtime mount root or effective identity.
+            "stored_numeric_role_nonroot_dac_verified": True,
+            "stored_root_directory_dac_checked": "" in fs,
+            "effective_role_access_verified": False,
             "executable_runtime_verified": False, "dynamic_libraries_verified": False,
             "deployment_authorized": False}
 
