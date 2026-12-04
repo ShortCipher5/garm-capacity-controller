@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func bridgeWorkerWireFixtures() (bridgeDPKGWorkerBinding, bridgeDPKGWorkerCapture) {
@@ -97,11 +98,11 @@ func TestBridgeDPKGWorkerResultCannotAcceptMissingExactExitOrInvalidDiagnostic(t
 	if exit, err := reapBridgeDPKGWorkerResultChild(nil); !errors.Is(err, errBridgeDPKGWorkerResult) || exit != nil {
 		t.Fatalf("absent child became exit evidence: %+v, %v", exit, err)
 	}
-	notReaped := &bridgeDPKGWorkerExit{child: child}
+	notReaped := &bridgeDPKGWorkerExit{receipt: &bridgeDPKGWorkerExitReceipt{child: child}}
 	pending := bridgeDPKGWorkerDrained{child: child, binding: b, diagnostic: c}
 	for range 2 {
 		if got, err := acceptBridgeDPKGWorkerResult(ctx, pending, notReaped, b); !errors.Is(err, errBridgeDPKGWorkerResult) ||
-			got != (bridgeDPKGWorkerCapture{}) || !notReaped.used.Load() {
+			got != (bridgeDPKGWorkerCapture{}) || !notReaped.receipt.used.Load() {
 			t.Fatalf("absent exact exit did not burn refused receipt: %+v, %v", got, err)
 		}
 	}
@@ -110,5 +111,82 @@ func TestBridgeDPKGWorkerResultCannotAcceptMissingExactExitOrInvalidDiagnostic(t
 	if got, err := drainBridgeDPKGWorkerResult(ctx, child, bytes.NewReader(nil), b); !errors.Is(err, errBridgeDPKGWorkerResult) ||
 		got != (bridgeDPKGWorkerDrained{}) {
 		t.Fatalf("canceled scope drained: %+v, %v", got, err)
+	}
+}
+
+func TestBridgeDPKGWorkerExitAliases(t *testing.T) {
+	const fixture = "GARM_DPKG_WORKER_EXIT_ALIAS_FIXTURE"
+	b, expected := bridgeWorkerWireFixtures()
+	if os.Getenv(fixture) == "1" {
+		raw, err := encodeBridgeDPKGWorkerResult(b, expected)
+		if err != nil {
+			os.Exit(2)
+		}
+		if _, err := os.Stdout.Write(raw); err != nil {
+			os.Exit(3)
+		}
+		os.Exit(0)
+	}
+
+	for _, mismatch := range []bool{false, true} {
+		name := "consumed by valid alias"
+		if mismatch {
+			name = "mismatch burns all aliases"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			executable, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			read, write, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer read.Close()
+			defer write.Close()
+			deadline, _ := ctx.Deadline()
+			if err := read.SetReadDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			child, err := os.StartProcess(executable, []string{executable, "-test.run=^TestBridgeDPKGWorkerExitAliases$"}, &os.ProcAttr{
+				Env: []string{fixture + "=1"}, Files: []*os.File{os.Stdin, write, os.Stderr},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = child.Kill(); _, _ = child.Wait() }()
+			if err := write.Close(); err != nil {
+				t.Fatal(err)
+			}
+			pending, err := drainBridgeDPKGWorkerResult(ctx, child, read, b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt, err := reapBridgeDPKGWorkerResultChild(child)
+			if err != nil {
+				t.Fatal(err)
+			}
+			alias := *receipt
+			secondAlias := alias
+			first := b
+			if mismatch {
+				first.nonce = strings.Repeat("d", 64)
+			}
+			got, err := acceptBridgeDPKGWorkerResult(ctx, pending, &alias, first)
+			if mismatch {
+				if !errors.Is(err, errBridgeDPKGWorkerResult) || got != (bridgeDPKGWorkerCapture{}) {
+					t.Fatalf("mismatched alias accepted: %+v, %v", got, err)
+				}
+			} else if err != nil || got != expected {
+				t.Fatalf("valid alias rejected: %+v, %v", got, err)
+			}
+			for _, remaining := range []*bridgeDPKGWorkerExit{receipt, &secondAlias} {
+				if got, err := acceptBridgeDPKGWorkerResult(ctx, pending, remaining, b); !errors.Is(err, errBridgeDPKGWorkerResult) || got != (bridgeDPKGWorkerCapture{}) {
+					t.Fatalf("copied receipt could be reused: %+v, %v", got, err)
+				}
+			}
+		})
 	}
 }

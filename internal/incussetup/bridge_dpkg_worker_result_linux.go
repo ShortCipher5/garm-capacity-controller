@@ -135,7 +135,12 @@ func drainBridgeDPKGWorkerResult(ctx context.Context, child *os.Process, exactSt
 	return bridgeDPKGWorkerDrained{child: child, binding: binding, diagnostic: diagnostic}, nil
 }
 
+// Value copies share the same private, one-use receipt.
 type bridgeDPKGWorkerExit struct {
+	receipt *bridgeDPKGWorkerExitReceipt
+}
+
+type bridgeDPKGWorkerExitReceipt struct {
 	child *os.Process
 	state *os.ProcessState
 	used  atomic.Bool
@@ -154,15 +159,19 @@ func reapBridgeDPKGWorkerResultChild(child *os.Process) (*bridgeDPKGWorkerExit, 
 	if err != nil || state == nil || state.Pid() != pid || !state.Success() {
 		return nil, errBridgeDPKGWorkerResult
 	}
-	return &bridgeDPKGWorkerExit{child: child, state: state}, nil
+	return &bridgeDPKGWorkerExit{receipt: &bridgeDPKGWorkerExitReceipt{child: child, state: state}}, nil
 }
 
 // Accept exactly once, only for the same child and independently reviewed
 // request. Neither output data nor process success proves package authority.
 func acceptBridgeDPKGWorkerResult(ctx context.Context, drained bridgeDPKGWorkerDrained, exit *bridgeDPKGWorkerExit, binding bridgeDPKGWorkerBinding) (bridgeDPKGWorkerCapture, error) {
-	if exit == nil || !exit.used.CompareAndSwap(false, true) || exit.child == nil ||
-		exit.state == nil || !exit.state.Success() || exit.state.Pid() != exit.child.Pid ||
-		drained.child != exit.child || drained.binding != binding || !binding.valid() || ctx == nil || ctx.Err() != nil {
+	if exit == nil || exit.receipt == nil {
+		return bridgeDPKGWorkerCapture{}, errBridgeDPKGWorkerResult
+	}
+	receipt := exit.receipt
+	if !receipt.used.CompareAndSwap(false, true) || receipt.child == nil ||
+		receipt.state == nil || !receipt.state.Success() || receipt.state.Pid() != receipt.child.Pid ||
+		drained.child != receipt.child || drained.binding != binding || !binding.valid() || ctx == nil || ctx.Err() != nil {
 		return bridgeDPKGWorkerCapture{}, errBridgeDPKGWorkerResult
 	}
 	return drained.diagnostic, nil
