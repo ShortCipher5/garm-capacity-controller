@@ -155,11 +155,11 @@ func TestInspectBridgeDPKGDirentsRejectsMalformedRecords(t *testing.T) {
 	for name, raw := range map[string][]byte{
 		"truncated header": bridgeFixtureDirent(".", 9)[:bridgeDPKGDirName-1],
 		"truncated body":   bridgeFixtureDirent(".", 9)[:bridgeDPKGDirName+1],
-		"no terminator":   bytesWithoutBridgeDirentTerminator(),
-		"empty name":      bridgeFixtureDirent("", 9),
-		"path separator":  bridgeFixtureDirent("./0", 9),
-		"trailing byte":   append(bridgeFixtureDirent(".", 9), 0),
-		"duplicate dot":   append(bridgeFixtureDirent(".", 9), bridgeFixtureDirent(".", 9)...),
+		"no terminator":    bytesWithoutBridgeDirentTerminator(),
+		"empty name":       bridgeFixtureDirent("", 9),
+		"path separator":   bridgeFixtureDirent("./0", 9),
+		"trailing byte":    append(bridgeFixtureDirent(".", 9), 0),
+		"duplicate dot":    append(bridgeFixtureDirent(".", 9), bridgeFixtureDirent(".", 9)...),
 	} {
 		t.Run(name, func(t *testing.T) {
 			var dots uint8
