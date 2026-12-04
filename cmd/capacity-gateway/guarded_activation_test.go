@@ -1112,9 +1112,23 @@ func TestGuardedNativeStockGatewayAndAllocatorConsumeFixedPoolGrantsEndToEnd(t *
 	// 3. Consume the allocator-issued grant through the shipped guarded RPC
 	// handler: CREATE -> Get -> List -> refuse undrained Delete -> drain +
 	// Delete -> one-time release.
+	// Use the same repository and metadata origin reviewed by the configured
+	// native pool. The callback and tool URL are stock command-identity inputs;
+	// this protected fixture does not contact them or download the runner.
+	nativePool := cfg.NativeStock[poolID]
+	toolOS, toolArch := "linux", "x64"
+	toolURL, toolName := "https://stock.invalid/fixture/actions-runner-linux-x64.tar.gz", "actions-runner-linux-x64.tar.gz"
 	boot := common.BootstrapInstance{
 		Name: "runner-a", InstanceToken: "instance-secret", OSArch: common.Amd64, OSType: common.Linux,
 		Flavor: "small", Image: "prebuilt", PoolID: poolID, JitConfigEnabled: true,
+		RepoURL: nativePool.GitHubURL, MetadataURL: nativePool.MetadataURL,
+		CallbackURL: "https://stock.invalid/api/v1/instances/callback",
+		Tools: []common.RunnerApplicationDownload{{
+			OS: &toolOS, Architecture: &toolArch, DownloadURL: &toolURL, Filename: &toolName,
+		}},
+	}
+	if _, err := gateway.StockCommandDigest(controllerID, authority.ProviderName, boot); err != nil {
+		t.Fatalf("invalid registered stock bootstrap fixture: %v", err)
 	}
 	garmMu.Lock()
 	runnerCreated = true
