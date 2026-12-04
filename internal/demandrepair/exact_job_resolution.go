@@ -18,7 +18,39 @@ const maxExactJobResolutionAttempts = 8
 // attempt, the exact attempt collection must corroborate that job. An omitted
 // attempt is recovered only from complete, unambiguous exact-attempt reads.
 func (s *CIHealthSource) ResolveExactRunnerCompletion(ctx context.Context, garmRepo string, jobID, runnerID int64, runnerName string) (JobLifecycleObservation, error) {
-	var none JobLifecycleObservation
+	resolved, err := s.ResolveExactRunnerCompletionWithReceipt(ctx, garmRepo, jobID, runnerID, runnerName)
+	return resolved.Lifecycle(), err
+}
+
+// ExactRunnerCompletionResolution holds the existing lifecycle observation
+// and its separately fresh, same-source exact receipt. Neither is a workload
+// custody, sampled interval, publication, or retirement grant.
+type ExactRunnerCompletionResolution struct {
+	lifecycle JobLifecycleObservation
+	receipt   ExactJobCompletion
+}
+
+// Lifecycle is the same durable-journal input as the older resolver method.
+// It does not extend or substitute for the short-lived completion receipt.
+func (r ExactRunnerCompletionResolution) Lifecycle() JobLifecycleObservation { return r.lifecycle }
+
+// Completion returns the exact receipt only while the enclosing resolution
+// scope and original receipt remain live on the same concrete source. A copy
+// of the returned receipt remains subject to those same bounds.
+func (r ExactRunnerCompletionResolution) Completion(source *CIHealthSource) (ExactJobCompletion, bool) {
+	if _, ok := r.receipt.Facts(source); !ok {
+		return ExactJobCompletion{}, false
+	}
+	return r.receipt, true
+}
+
+// ResolveExactRunnerCompletionWithReceipt retains the already verified
+// exact receipt from the single existing resolution; it adds no source reads.
+// The caller must supply the exact original registered runner tuple and own
+// the enclosing context. Completion remains revocable when that context ends.
+func (s *CIHealthSource) ResolveExactRunnerCompletionWithReceipt(ctx context.Context, garmRepo string, jobID, runnerID int64, runnerName string) (ExactRunnerCompletionResolution, error) {
+	var none ExactRunnerCompletionResolution
+	scope := ctx
 	repo, ok := s.enrolled(ctx, garmRepo)
 	if !ok || jobID <= 0 || runnerID <= 0 || runnerName == "" || len(runnerName) > 128 || ciLabel(runnerName, false) != runnerName {
 		return none, ErrObservation
@@ -86,5 +118,18 @@ func (s *CIHealthSource) ResolveExactRunnerCompletion(ctx context.Context, garmR
 	// omitted, and only its fresh read supplies ObservedAt.
 	o.RunAttempt, o.ObservedAt = f.Job.Attempt.Attempt, f.ObservedAt
 	o.ExactJob = &f.Job
-	return JobLifecycleObservation{record: o, verified: true}, nil
+	receipt := ExactJobCompletion{unseal: func(source *CIHealthSource, at time.Time) (ExactJobCompletionFacts, bool) {
+		if !activeAssignmentLive(scope) {
+			return ExactJobCompletionFacts{}, false
+		}
+		facts, ok := finished.factsAt(source, at)
+		if !ok || !activeAssignmentLive(scope) {
+			return ExactJobCompletionFacts{}, false
+		}
+		return facts, true
+	}}
+	return ExactRunnerCompletionResolution{
+		lifecycle: JobLifecycleObservation{record: o, verified: true},
+		receipt:   receipt,
+	}, nil
 }
