@@ -363,7 +363,11 @@ func (s *SQLiteStore) LookupStockCreateHandle(ctx context.Context, authority Sto
 	}
 	var out StockCreateHandleRecord
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		if s.requireBrokerAuthority(tx) != nil || !s.preparedStockDispatchForStore(tx) {
+		if s.requireBrokerAuthority(tx) != nil {
+			return ErrStockCreateHandle
+		}
+		if !s.preparedStockDispatchForStore(tx) &&
+			(s.RuntimeLineageBound() || !stockHandleHistoricalV1CatalogExact(tx)) {
 			return ErrStockCreateHandle
 		}
 		var err error
@@ -374,6 +378,33 @@ func (s *SQLiteStore) LookupStockCreateHandle(ctx context.Context, authority Sto
 		return StockCreateHandleRecord{}, err
 	}
 	return out, nil
+}
+
+// stockHandleHistoricalV1CatalogExact recognizes only the untouched original
+// journal for a read-only offline lookup. Partial v2 and changed v1 catalogs
+// cannot use this path. No writer or physical identity reader calls it.
+func stockHandleHistoricalV1CatalogExact(tx *sql.Tx) bool {
+	const table = "offline_stock_create_handles"
+	expected := 0
+	for _, object := range sqliteOfflineStockJournalObjects {
+		if object.table != table {
+			continue
+		}
+		expected++
+		var got string
+		if err := tx.QueryRow("SELECT sql FROM main.sqlite_schema WHERE type=? AND name=? AND tbl_name=?",
+			object.kind, object.name, object.table).Scan(&got); err != nil || got != object.sql {
+			return false
+		}
+	}
+	var objects, newer int
+	if tx.QueryRow(`SELECT COUNT(*) FROM main.sqlite_schema
+WHERE tbl_name=? AND (type!='index' OR sql IS NOT NULL)`, table).Scan(&objects) != nil || expected != 3 || objects != expected {
+		return false
+	}
+	return tx.QueryRow(`SELECT COUNT(*) FROM main.sqlite_schema
+WHERE name IN ('offline_native_identities','offline_stock_identity_receipts') OR
+tbl_name IN ('offline_native_identities','offline_stock_identity_receipts')`).Scan(&newer) == nil && newer == 0
 }
 
 func stockCreateHandleRecord(tx *sql.Tx, authority StockProviderAuthority, handle stockhandle.Handle) (StockCreateHandleRecord, error) {
