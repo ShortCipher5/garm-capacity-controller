@@ -83,6 +83,9 @@ func TestTier1WriterHistoryPartSeparatesSameGenerationAndAuditSequence(t *testin
 		t.Fatal(err)
 	}
 	defer s.Close()
+	// Keep the authority row unchanged when recording the outcome, including
+	// updated_at, so only the added receipt can explain the next digest.
+	s.now = func() time.Time { return now }
 	read := func() Tier1WriterHistoryPart {
 		t.Helper()
 		p, err := s.ReadTier1WriterHistoryPart(ctx)
