@@ -78,7 +78,18 @@ func runObserverDashboard(ctx context.Context, configPath string) error {
 	return serveObserverDashboard(ctx, c, nil)
 }
 
+// A pressure addon is an already-prepared deployment-owned lifecycle, not a
+// config/HTTP input. The default observer startup supplies no pressure addon.
+type observerPressureAddon interface {
+	attach(*observerview.Handler)
+	run(context.Context)
+}
+
 func serveObserverDashboard(ctx context.Context, c observerDashboardConfig, listener net.Listener) error {
+	return serveObserverDashboardWithPressure(ctx, c, listener, nil)
+}
+
+func serveObserverDashboardWithPressure(ctx context.Context, c observerDashboardConfig, listener net.Listener, pressure observerPressureAddon) error {
 	host, _, err := net.SplitHostPort(c.Listen)
 	if ip := net.ParseIP(host); err != nil || !ip.IsLoopback() || len(c.Metrics) > 8 {
 		return gatewayrpc.ErrConfiguration
@@ -179,6 +190,9 @@ func serveObserverDashboard(ctx context.Context, c observerDashboardConfig, list
 	if !ok || !addr.IP.IsLoopback() {
 		return gatewayrpc.ErrConfiguration
 	}
+	if pressure != nil {
+		pressure.attach(view)
+	}
 	server := &http.Server{
 		Addr: c.Listen, Handler: view, TLSConfig: serverTLS, ReadHeaderTimeout: 4 * time.Second,
 		ReadTimeout: 10 * time.Second, WriteTimeout: 16 * time.Second, IdleTimeout: 30 * time.Second,
@@ -189,6 +203,9 @@ func serveObserverDashboard(ctx context.Context, c observerDashboardConfig, list
 	var samples sync.WaitGroup
 	samples.Go(func() { cache.Run(sampleCtx) })
 	samples.Go(func() { reportedPools.Run(sampleCtx) })
+	if pressure != nil {
+		samples.Go(func() { pressure.run(sampleCtx) })
+	}
 	defer func() { cancelSample(); samples.Wait() }()
 	done := make(chan error, 1)
 	go func() { done <- server.ServeTLS(listener, "", "") }()
