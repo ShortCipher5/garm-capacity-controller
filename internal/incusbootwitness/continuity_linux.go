@@ -4,6 +4,7 @@ package incusbootwitness
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,7 +25,8 @@ const (
 	localPressureBudget  = 12 * time.Second
 	localPressureRequest = "GET /1.0 HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\r\n"
 	// Even a private test acquisition must not turn into an unbounded return.
-	maxLocalSample = 4096
+	maxLocalSample         = 4096
+	maxLocalResponseHeader = 16 << 10
 )
 
 // LocalPressureContinuity records only that a single local candidate was read
@@ -194,12 +197,19 @@ func minTime(a, b time.Time) time.Time {
 // narrower path requires the exact stream still be usable during the sample.
 func readReusableIdentity(conn io.Reader, expected IdentityPin) bool {
 	wire := &io.LimitedReader{R: conn, N: maxWire + 1}
-	b := bufio.NewReader(wire)
+	buffered := bufio.NewReaderSize(wire, maxLocalResponseHeader)
+	header, length, chunked, ok := exactLocalResponseHeader(buffered)
+	if !ok {
+		return false
+	}
+	// Check the original wire names/framing before ReadResponse can collapse
+	// duplicate Content-Length headers or discard it in favor of chunked.
+	b := bufio.NewReader(io.MultiReader(bytes.NewReader(header), buffered))
 	resp, err := http.ReadResponse(b, &http.Request{Method: http.MethodGet})
 	if err != nil || resp.StatusCode != http.StatusOK || resp.ProtoMajor != 1 || resp.ProtoMinor != 1 || resp.Close || resp.Body == nil ||
-		resp.ContentLength == 0 || resp.ContentLength > maxBody ||
-		(resp.ContentLength < 0 && (len(resp.TransferEncoding) != 1 || resp.TransferEncoding[0] != "chunked")) ||
-		len(resp.Header.Values("Content-Type")) != 1 || len(resp.Header.Values("Content-Encoding")) != 0 {
+		(!chunked && (resp.ContentLength != length || len(resp.TransferEncoding) != 0)) ||
+		(chunked && (resp.ContentLength != -1 || len(resp.TransferEncoding) != 1 || resp.TransferEncoding[0] != "chunked")) ||
+		len(resp.Header.Values("Content-Type")) != 1 || len(resp.Header.Values("Content-Encoding")) != 0 || len(resp.Trailer) != 0 {
 		return false
 	}
 	kind, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
@@ -207,5 +217,83 @@ func readReusableIdentity(conn io.Reader, expected IdentityPin) bool {
 		return false
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
-	return err == nil && len(body) <= maxBody && wire.N > 0 && b.Buffered() == 0 && matchIncusRoot(body, expected)
+	return err == nil && len(body) <= maxBody && wire.N > 0 && len(resp.Trailer) == 0 &&
+		b.Buffered() == 0 && buffered.Buffered() == 0 && matchIncusRoot(body, expected)
+}
+
+// exactLocalResponseHeader retains the bounded original HTTP/1.1 header while
+// validating framing before the standard parser can normalize it. HTTP field
+// names and the chunked coding are case-insensitive; duplicate framing, lists,
+// leading-zero lengths, obs-fold and any Trailer declaration are not accepted.
+func exactLocalResponseHeader(r *bufio.Reader) (header []byte, length int64, chunked, ok bool) {
+	length = -1
+	for {
+		raw, err := r.ReadSlice('\n')
+		if err != nil || len(raw) < 2 || !bytes.HasSuffix(raw, []byte("\r\n")) ||
+			len(header)+len(raw) > maxLocalResponseHeader {
+			return nil, -1, false, false
+		}
+		line := raw[:len(raw)-2]
+		if len(header) == 0 {
+			if !bytes.HasPrefix(line, []byte("HTTP/1.1 ")) || !validLocalHeaderValue(line, false) {
+				return nil, -1, false, false
+			}
+		} else if len(line) == 0 {
+			if (length >= 0) == chunked {
+				return nil, -1, false, false
+			}
+			return append(header, raw...), length, chunked, true
+		} else {
+			key, value, found := bytes.Cut(line, []byte{':'})
+			if !found || !validLocalHeaderName(key) || !validLocalHeaderValue(value, true) {
+				return nil, -1, false, false
+			}
+			value = bytes.Trim(value, " \t")
+			switch strings.ToLower(string(key)) {
+			case "content-length":
+				if length >= 0 || chunked || len(value) == 0 || value[0] < '1' || value[0] > '9' {
+					return nil, -1, false, false
+				}
+				for _, c := range value[1:] {
+					if c < '0' || c > '9' {
+						return nil, -1, false, false
+					}
+				}
+				length, err = strconv.ParseInt(string(value), 10, 64)
+				if err != nil || length > maxBody {
+					return nil, -1, false, false
+				}
+			case "transfer-encoding":
+				if length >= 0 || chunked || !bytes.EqualFold(value, []byte("chunked")) {
+					return nil, -1, false, false
+				}
+				chunked = true
+			case "trailer":
+				return nil, -1, false, false
+			}
+		}
+		header = append(header, raw...)
+	}
+}
+
+func validLocalHeaderName(name []byte) bool {
+	if len(name) == 0 {
+		return false
+	}
+	for _, c := range name {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			strings.ContainsRune("!#$%&'*+-.^`_|~", rune(c))) {
+			return false
+		}
+	}
+	return true
+}
+
+func validLocalHeaderValue(value []byte, allowTab bool) bool {
+	for _, c := range value {
+		if (c < 0x20 || c >= 0x7f) && !(allowTab && c == '\t') {
+			return false
+		}
+	}
+	return true
 }

@@ -41,16 +41,37 @@ func TestHeldLocalIdentityRequiresExplicitKeepAliveFrame(t *testing.T) {
 	if !readReusableIdentity(strings.NewReader(fixed), p) || !readReusableIdentity(strings.NewReader(chunked), p) {
 		t.Fatal("exact keep-alive identity frame refused")
 	}
-	for _, bad := range []string{
-		strings.Replace(fixed, "HTTP/1.1", "HTTP/1.0", 1),
-		strings.Replace(fixed, "Content-Type:", "Connection: close\r\nContent-Type:", 1),
-		strings.Replace(fixed, fmt.Sprintf("Content-Length: %d\r\n", len(root)), "", 1),
-		fixed + "trailing data",
-		chunked + "trailing data",
+	length := fmt.Sprintf("Content-Length: %d\r\n", len(root))
+	const chunkHeader = "Transfer-Encoding: chunked\r\n"
+	for _, c := range []struct{ name, wire string }{
+		{"http10", strings.Replace(fixed, "HTTP/1.1", "HTTP/1.0", 1)},
+		{"explicit close", strings.Replace(fixed, "Content-Type:", "Connection: close\r\nContent-Type:", 1)},
+		{"EOF length", strings.Replace(fixed, length, "", 1)},
+		{"equal duplicate length", strings.Replace(fixed, length, length+length, 1)},
+		{"case-aliased duplicate length", strings.Replace(fixed, length, length+strings.ToLower(length), 1)},
+		{"unequal duplicate length", strings.Replace(fixed, length, length+"Content-Length: 1\r\n", 1)},
+		{"leading zero length", strings.Replace(fixed, "Content-Length: ", "Content-Length: 0", 1)},
+		{"length list", strings.Replace(fixed, length, strings.TrimSpace(length)+", 1\r\n", 1)},
+		{"duplicate coding", strings.Replace(chunked, chunkHeader, chunkHeader+chunkHeader, 1)},
+		{"length followed by coding", strings.Replace(chunked, chunkHeader, length+chunkHeader, 1)},
+		{"coding followed by length", strings.Replace(chunked, chunkHeader, chunkHeader+length, 1)},
+		{"coding list", strings.Replace(chunked, "chunked\r\n", "gzip, chunked\r\n", 1)},
+		{"folded framing", strings.Replace(chunked, chunkHeader, "Transfer-Encoding:\r\n chunked\r\n", 1)},
+		{"folded unrelated header", strings.Replace(fixed, length, "X-Note: value\r\n\tnext\r\n"+length, 1)},
+		{"bad field name", strings.Replace(fixed, length, strings.Replace(length, ":", " :", 1), 1)},
+		{"LF only framing", strings.Replace(fixed, length, strings.Replace(length, "\r\n", "\n", 1), 1)},
+		{"invalid value byte", strings.Replace(fixed, length, "X-Note: bad\x00\r\n"+length, 1)},
+		{"oversized unrelated header", strings.Replace(fixed, length, "X-Note: "+strings.Repeat("x", maxLocalResponseHeader)+"\r\n"+length, 1)},
+		{"declared trailer", strings.Replace(chunked, chunkHeader, chunkHeader+"Trailer: X-Note\r\n", 1)},
+		{"undeclared terminal trailer", strings.Replace(chunked, "\r\n0\r\n\r\n", "\r\n0\r\nX-Note: actual\r\n\r\n", 1)},
+		{"extra after length", fixed + "trailing data"},
+		{"extra after last chunk", chunked + "trailing data"},
 	} {
-		if readReusableIdentity(strings.NewReader(bad), p) {
-			t.Fatal("ambiguous, closed, or augmented frame admitted")
-		}
+		t.Run(c.name, func(t *testing.T) {
+			if c.wire == fixed || c.wire == chunked || readReusableIdentity(strings.NewReader(c.wire), p) {
+				t.Fatal("test mutation did not occur or malformed frame admitted")
+			}
+		})
 	}
 }
 
@@ -104,12 +125,13 @@ func TestLocalPressureContinuityRetainsExactStreamThroughSample(t *testing.T) {
 func TestLocalPressureContinuityRefusesAClosedOrUnexpectedStream(t *testing.T) {
 	p, root := witnessJSON(t)
 	for _, case_ := range []struct {
-		name, headers, trail string
-		closeDuring          bool
+		name, headers, trail         string
+		closeDuring, halfCloseDuring bool
 	}{
 		{name: "response says close", headers: "Connection: close\r\n"},
 		{name: "unexpected data", trail: "unexpected"},
 		{name: "peer closed during read", closeDuring: true},
+		{name: "peer write-half closed during read", halfCloseDuring: true},
 	} {
 		t.Run(case_.name, func(t *testing.T) {
 			c, s := unixFixture(t)
@@ -121,12 +143,17 @@ func TestLocalPressureContinuityRefusesAClosedOrUnexpectedStream(t *testing.T) {
 				if case_.closeDuring {
 					_ = s.Close()
 				}
+				if case_.halfCloseDuring {
+					if err := s.CloseWrite(); err != nil {
+						t.Fatalf("fixture could not half-close the peer: %v", err)
+					}
+				}
 				return []byte("must not emerge"), nil
 			})
 			if err := <-done; err != nil {
 				t.Fatal(err)
 			}
-			if _, _, _, ok := out.LocalSample(); ok || !errors.Is(err, ErrUnavailable) || (calls == 1) != case_.closeDuring {
+			if _, _, _, ok := out.LocalSample(); ok || !errors.Is(err, ErrUnavailable) || (calls == 1) != (case_.closeDuring || case_.halfCloseDuring) {
 				t.Fatalf("wrong refusal boundary: sample calls=%d error=%v", calls, err)
 			}
 		})
