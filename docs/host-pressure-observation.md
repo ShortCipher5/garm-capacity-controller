@@ -1,0 +1,79 @@
+# Enrolled Linux host pressure, fixed-command v1 (proposed)
+
+Display-only diagnostics. This contract does not enable monitoring, change
+SSH or Incus configuration, grant capacity, or feed admission/autoscaling.
+The existing `garm-host-headroom-v1` protocol and dashboard remain unchanged.
+
+## Producer and wire
+
+- Accept only the literal SSH forced command `garm-host-pressure-v1` with
+  empty stdin, no arguments, shell, PTY, forwarded sockets, or caller-supplied
+  paths. Use the unprivileged reviewed inventory account. Read only locally
+  fixed host procfs entries through the approved host observer. Missing
+  authority is not a missing metric; refuse the whole command.
+- Return one ASCII JSON object followed by LF and EOF, at most 4096 bytes
+  including LF, and normal exit. Decoder rejects extra records, unknown or
+  duplicate keys (including nested), missing keys, wrong types, malformed
+  bounds and oversized output; use transport cancellation on overflow.
+  Required keys, with exact representations:
+  
+  | Key | Type and source |
+  | --- | --- |
+  | `version` | Integer literal `1` |
+  | `boot_id` | Canonical lowercase nonzero UUID, `/proc/sys/kernel/random/boot_id` |
+  | `memory_total_bytes`, `memory_available_bytes`, `slab_unreclaimable_bytes` | Null or decimal uint64 strings; `MemTotal`, `MemAvailable`, `SUnreclaim` from `/proc/meminfo` respectively (kernel kB × 1024, checked) |
+  | `memory_full`, `io_full` | Null or object described below; only the full row of `/proc/pressure/memory` and `/proc/pressure/io` respectively |
+  | `swap` | Null or object described below; bounded pair from `/proc/vmstat` |
+
+  PSI objects have exactly `avg10_hundredths`, `avg60_hundredths`,
+  `avg300_hundredths` (JSON integers 0–10000, hundredths of a percent) and
+  `total_us` (decimal uint64 string, cumulative microseconds). These are stall
+  windows, not utilization or device/job attribution. Swap has exactly
+  `in_pages`, `out_pages` (decimal uint64 strings, per-window deltas of
+  `pswpin` and `pswpout`) and `elapsed_ns` (positive decimal uint64 string,
+  1–5 seconds inclusive, measured with a local monotonic clock between the
+  two observations). Decimal strings are digits only, no leading zero except
+  `"0"`, bounded to uint64. Known total must be positive; refuse inconsistent
+  memory fields (available or slab greater than known total).
+- One process, one authenticated SSH session, one bounded attempt. Bracket all
+  procfs reads with boot ID reads; require both IDs to match. Collect memory and
+  PSI within the same attempt as the swap window, not from cached reads; these
+  reads are bounded but not an atomic kernel snapshot. A missing, unsupported,
+  malformed or ambiguous observation is null for its field or inseparable
+  object, never an invented zero. A counter reduction, invalid elapsed window
+  or missing swap baseline gives null; a changed/unproved boot refuses the
+  entire response. No fallback to guest/cgroup files. At least one metric must
+  be present. Consumers may derive pages/s from the paired window; a byte rate
+  requires separately proved base page size, not a 4096-byte assumption.
+
+## Consumer and display
+
+- Transport binds the configured host locator to the actual verified SSH
+  server key and actual client signer on this same command session. Hash
+  canonical DER SPKIs and combine them with the returned boot ID as the
+  observed identity, not bytes claimed by the response or copied from a pin
+  list. A boot ID alone does not establish host origin: independently review
+  the current consumed enrollment/daemon/connection, same-host Incus-to-OS
+  boot linkage, exact observer principal, keys, command and revisions. Use a
+  separately opted-in role scope; do not reuse a v1 headroom review as approval
+  for the new command. Absent or mismatched binding refuses all values.
+- Reuse the lease model in `internal/enrolledmonitoring/gate.go` and
+  `internal/observerview/enrolled_headroom.go`: stable review generation across
+  the read, same-read identity, bounded acquisition, and live revision check at
+  publication. The controller records trust/freshness times, not the host
+  wall clock; derive expiry from the earlier of acquisition start + 90 seconds
+  and the independently reviewed lease expiry. Cap acquisition at the
+  enrolled gate's 12 seconds and respect shorter parent deadlines. A transport
+  or review refusal is unavailable, not a cached success.
+- Poll in the background; the dashboard never initiates SSH. While a sample is
+  current display null as “not reported” and observed zero as zero. Expired
+  sample is stale and strips all metrics; revoked/mismatched identity is
+  unavailable and strips all metrics. If rendering cached data, use
+  server-relative expiry minus browser elapsed time; neither refresh nor
+  changed local wall clock extends expiry.
+
+Existing seams: `internal/hostinventory/headroom_linux.go` (forced empty-input
+command), `internal/sshinventory/client.go` (pinned fixed transport and byte
+caps), and `internal/observerview/headroom.go` (background reads and scrubbed
+availability states). Existing headroom already displays MemAvailable; the
+new value is not a fallback for missing headroom or proof of Incus pool usage.
