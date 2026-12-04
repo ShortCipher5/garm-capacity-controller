@@ -2,8 +2,6 @@ package incussetup
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -52,26 +50,33 @@ func TestBridgeDependencyReviewExactObservedHostAndInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	v, ok := r.previewAt(start)
-	if !ok || v.Status != "review_only_not_applied" || v.Applied || v.InputSHA256 != input.DocumentSHA256() ||
+	if !ok || v.Status != "verified_candidate_pending_package_state" || v.Applied || !v.PackageStateInspectionRequired ||
+		v.InputSHA256 != input.DocumentSHA256() || !v.ObservedAt.Equal(start) ||
 		!v.ExpiresAt.Equal(start.Add(time.Minute)) || v.Package != input.Package() || v.Package.Version == report.BridgeAPTHint.Version {
-		t.Fatalf("unexpected review preview: %+v", v)
+		t.Fatalf("unexpected review candidate: %+v", v)
 	}
-	sum := sha256.Sum256(v.Plan)
-	var body bridgeDependencyCanonical
-	if hex.EncodeToString(sum[:]) != v.PlanSHA256 || json.Unmarshal(v.Plan, &body) != nil ||
-		body.Target.ID != "fixture" || body.Target.Address != target.Address || body.Daemon.CertificateSHA256 != report.Certificate ||
-		body.NativeArchitecture != report.NativeArchitecture || body.ObservationNonce != report.Nonce ||
-		len(body.Packages) != 1 || body.Packages[0].Archive.ArchiveSHA256 != input.Package().SHA256 ||
-		body.Packages[0].Action != BridgePackageInstall {
-		t.Fatalf("plan lost exact binding: %+v", body)
+	if v.Host.Target.ID != "fixture" || v.Host.Target.Address != target.Address || v.Host.Daemon.CertificateSHA256 != report.Certificate ||
+		v.Host.NativeArchitecture != report.NativeArchitecture || v.Host.ObservationNonce != report.Nonce {
+		t.Fatalf("candidate lost exact host binding: %+v", v.Host)
 	}
-	v.Plan[0] = '!'
-	if fresh, ok := r.previewAt(start); !ok || !json.Valid(fresh.Plan) {
-		t.Fatal("preview mutation changed the held plan")
+	encoded, err := json.Marshal(v)
+	var fields map[string]json.RawMessage
+	if err != nil || json.Unmarshal(encoded, &fields) != nil {
+		t.Fatal("cannot project the candidate")
+	}
+	for _, key := range []string{"plan", "plan_sha256", "action", "before", "review_digest", "may_apply"} {
+		if _, present := fields[key]; present {
+			t.Fatalf("candidate leaked package state or approval hint: %q", key)
+		}
+	}
+	v.Host.ObservationNonce = "changed"
+	v.Package.Version = "changed"
+	if fresh, ok := r.previewAt(start); !ok || fresh.Package.Version != input.Package().Version || fresh.Host.ObservationNonce != report.Nonce {
+		t.Fatal("preview mutation changed the held candidate")
 	}
 	for _, invalid := range []time.Time{start.Add(-time.Nanosecond), start.Add(time.Minute)} {
-		if got, ok := r.previewAt(invalid); ok || got.Plan != nil {
-			t.Fatal("stale review exposed plan data")
+		if got, ok := r.previewAt(invalid); ok || got != (BridgeDependencyReviewPreview{}) {
+			t.Fatal("stale review exposed candidate data")
 		}
 	}
 }
@@ -89,6 +94,7 @@ func TestBridgeDependencyReviewRefusesUnboundInspection(t *testing.T) {
 		{name: "diagnosis only", mutate: func(r *Report) { r.Certificate = ""; r.NativeArchitecture = "" }},
 		{name: "other arch", mutate: func(r *Report) { r.NativeArchitecture = "arm64" }},
 		{name: "other state", mutate: func(r *Report) { r.State = "configured" }},
+		{name: "unsupported daemon", mutate: func(r *Report) { r.Version = "9.0.0" }},
 		{name: "bogus nonce", mutate: func(r *Report) { r.Nonce = "wrong" }},
 		{name: "apply outcome", mutate: func(r *Report) { r.Outcome = "changed" }},
 	} {
@@ -103,7 +109,7 @@ func TestBridgeDependencyReviewRefusesUnboundInspection(t *testing.T) {
 					return report, nil
 				})
 			if _, ok := got.previewAt(now); ok || !errors.Is(err, ErrVerifiedBridgeInput) {
-				t.Fatalf("unexpected plan from unbound evidence: %v", err)
+				t.Fatalf("unexpected candidate from unbound evidence: %v", err)
 			}
 		})
 	}

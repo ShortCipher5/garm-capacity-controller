@@ -2,9 +2,10 @@ package incussetup
 
 import (
 	"context"
-	"encoding/json"
+	"strings"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/hostbootstrap"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -14,31 +15,44 @@ const (
 )
 
 // BridgeDependencyReview is an opaque local preview lease. It is not an
-// approval, an apply digest, or evidence of any completed package operation.
+// approval, an application plan, or evidence of any package state or operation.
 type BridgeDependencyReview struct {
-	plan   BridgeDependencyPlan
+	host   BridgeDependencyReviewHost
 	input  VerifiedBridgeDependencyInput
 	start  time.Time
 	expiry time.Time
 }
 
-// BridgeDependencyReviewPreview is operator display data only. The exact
-// package artifact and its separately pinned input document are shown next
-// to the canonical host-bound plan. PlanSHA256 is not an approval credential.
+// BridgeDependencyReviewHost identifies the authenticated inspection, not the
+// package state. A missing executable does not establish a package is absent.
+type BridgeDependencyReviewHost struct {
+	Target             bridgePlanTarget        `json:"target"`
+	RecipeSHA256       string                  `json:"recipe_sha256"`
+	ObservationNonce   string                  `json:"observation_nonce"`
+	Daemon             BridgeDaemonObservation `json:"daemon"`
+	NativeArchitecture string                  `json:"native_architecture"`
+}
+
+// BridgeDependencyReviewPreview displays one independently reviewed candidate
+// artifact only. This is not an action plan, install request, or approval.
 type BridgeDependencyReviewPreview struct {
-	Status      string                `json:"status"`
-	Applied     bool                  `json:"applied"`
-	ExpiresAt   time.Time             `json:"expires_at"`
-	InputSHA256 string                `json:"input_sha256"`
-	PlanSHA256  string                `json:"plan_sha256"`
-	Package     VerifiedBridgePackage `json:"package"`
-	Plan        json.RawMessage       `json:"plan"`
+	Status                         string                     `json:"status"`
+	Applied                        bool                       `json:"applied"`
+	PackageStateInspectionRequired bool                       `json:"package_state_inspection_required"`
+	ObservedAt                     time.Time                  `json:"observed_at"`
+	ExpiresAt                      time.Time                  `json:"expires_at"`
+	InputSHA256                    string                     `json:"input_sha256"`
+	Package                        VerifiedBridgePackage      `json:"package"`
+	Host                           BridgeDependencyReviewHost `json:"host"`
 }
 
 // InspectBridgeDependencyReview reuses the configured setup target's pinned
 // SSH inspection, with no prior approval or apply operation. The input must
-// come from independently pinned evidence enrolled by the operator, never
-// from a web-supplied pin. An apt hint is display data and is ignored here.
+// come from server-owned, independently approved evidence import. Its digest
+// must come from a separate server-owned enrollment, not an HTTP request or
+// a digest computed from an untrusted upload. The opaque input validates shape
+// and a matching pin; it does not independently authenticate its origin.
+// The local APT hint cannot determine this candidate or the package state.
 func (t Target) InspectBridgeDependencyReview(ctx context.Context, key ssh.Signer, targetID string, input VerifiedBridgeDependencyInput) (BridgeDependencyReview, error) {
 	return t.inspectBridgeDependencyReview(ctx, targetID, input, time.Now, func(ctx context.Context) (Report, error) {
 		return t.Run(ctx, key, nil)
@@ -72,23 +86,27 @@ func (t Target) inspectBridgeDependencyReview(ctx context.Context, targetID stri
 		checked.Sub(start) >= bridgeReviewInspectMax || checked.Round(0).Sub(start.Round(0)) >= bridgeReviewInspectMax ||
 		report.State != "pristine_missing_dnsmasq" || !report.valid("inspect", report.Nonce) ||
 		!bridgeCanonicalSHA256(report.Nonce) || !bridgeCanonicalSHA256(report.Certificate) ||
-		report.NativeArchitecture != input.architecture {
+		report.NativeArchitecture != input.architecture ||
+		(!strings.HasPrefix(report.Version, "6.") && !strings.HasPrefix(report.Version, "7.")) {
 		return empty, ErrVerifiedBridgeInput
 	}
-	row := input.Package()
-	plan, err := FreezeBridgeDependencyPlan(BridgeDependencyPlanInput{
-		TargetID: targetID, Target: t, RecipeSHA256: RecipeHash(), ObservationNonce: report.Nonce,
-		Daemon: BridgeDaemonObservation{State: report.State, CertificateSHA256: report.Certificate, Version: report.Version},
-		NativeArchitecture: report.NativeArchitecture, ObservedAt: start, ExpiresAt: expiry,
-		Packages: []BridgeDependencyPackage{{
-			Name: row.Name, Architecture: row.Architecture, Version: row.Version,
-			Before: BridgePackageAbsent, Action: BridgePackageInstall,
-			Archive: DebianBridgeArchivePin{Suite: row.Suite, ReleaseSHA256: row.ReleaseSHA256,
-				IndexSHA256: row.IndexSHA256, ArchiveSHA256: row.SHA256},
-		}},
-	}, checked)
-	out := BridgeDependencyReview{plan: plan, input: input, start: start, expiry: expiry}
-	if err != nil || bounded.Err() != nil || !out.current(now()) {
+	hostKey, err := hostbootstrap.PublicKey(t.HostKey)
+	if err != nil || !bridgeSSHFingerprint(t.AdminFingerprint) {
+		return empty, ErrVerifiedBridgeInput
+	}
+	hostKeyFingerprint := ssh.FingerprintSHA256(hostKey)
+	if hostKeyFingerprint == t.AdminFingerprint {
+		return empty, ErrVerifiedBridgeInput
+	}
+	host := BridgeDependencyReviewHost{
+		Target: bridgePlanTarget{ID: targetID, Address: t.Address, Port: t.Port, AdminUser: t.User,
+			HostKeyFingerprint: hostKeyFingerprint, AdminKeyFingerprint: t.AdminFingerprint},
+		RecipeSHA256: RecipeHash(), ObservationNonce: report.Nonce,
+		Daemon:             BridgeDaemonObservation{State: report.State, CertificateSHA256: report.Certificate, Version: report.Version},
+		NativeArchitecture: report.NativeArchitecture,
+	}
+	out := BridgeDependencyReview{host: host, input: input, start: start, expiry: expiry}
+	if bounded.Err() != nil || !out.current(now()) {
 		return empty, ErrVerifiedBridgeInput
 	}
 	return out, nil
@@ -101,11 +119,12 @@ func bridgeReviewTimeWithin(now, start, expiry time.Time) bool {
 }
 
 func (r BridgeDependencyReview) current(now time.Time) bool {
-	return bridgeReviewTimeWithin(now, r.start, r.expiry) && r.plan.Current(now) && r.input.valid(now)
+	return bridgeReviewTimeWithin(now, r.start, r.expiry) && r.host.Target.ID != "" && r.input.valid(now)
 }
 
 // Preview returns a fresh independent display copy or refuses. It does not
-// refresh the inspection or permit an action. Do not cache it as current.
+// refresh the inspection, report package state, or permit an action. Do not
+// cache it as current.
 func (r BridgeDependencyReview) Preview() (BridgeDependencyReviewPreview, bool) {
 	return r.previewAt(time.Now())
 }
@@ -115,8 +134,8 @@ func (r BridgeDependencyReview) previewAt(now time.Time) (BridgeDependencyReview
 		return BridgeDependencyReviewPreview{}, false
 	}
 	return BridgeDependencyReviewPreview{
-		Status: "review_only_not_applied", Applied: false, ExpiresAt: r.expiry.UTC(),
-		InputSHA256: r.input.DocumentSHA256(), PlanSHA256: r.plan.ReviewDigest(),
-		Package: r.input.Package(), Plan: json.RawMessage(r.plan.CanonicalJSON()),
+		Status: "verified_candidate_pending_package_state", Applied: false,
+		PackageStateInspectionRequired: true, ObservedAt: r.start.UTC(), ExpiresAt: r.expiry.UTC(),
+		InputSHA256: r.input.DocumentSHA256(), Package: r.input.Package(), Host: r.host,
 	}, true
 }
