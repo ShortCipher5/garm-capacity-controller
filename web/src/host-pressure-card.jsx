@@ -30,7 +30,9 @@ export function HostPressureCard({ view }) {
       <p role="status">{statusCopy[status]}</p>
       <p id={full}>
         “Full” pressure is the share of time all non-idle tasks were stalled waiting for memory or I/O.
-        It is not resource utilization.
+        It is not resource utilization. A zero full-pressure reading means no simultaneous stall
+        was visible at the reported precision; it does not rule out partial stalls affecting
+        some tasks. This view does not report partial pressure.
       </p>
       {groups.map(([label, keys], i) => {
         const heading = id + '-group-' + i;

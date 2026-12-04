@@ -49,6 +49,36 @@ test('host-pressure card renders passive, accessible diagnostics for verified di
     assert.doesNotMatch(html, /<(?:a|button|form|input|select|textarea)(?: |>)/);
   });
 
+  await t.test('synthetic memory/slab comparisons keep slab distinct from available RAM', () => {
+    const mib = 1024 ** 2;
+    const gib = 1024 ** 3;
+    const sample = (available, slab) => render({
+      status: 'current',
+      readings: { memoryAvailableBytes: available, slabUnreclaimableBytes: slab },
+    });
+    // Synthetic host readings, not evidence that a particular host recovered.
+    for (const [available, label] of [[182, '0.18 GiB'], [246, '0.24 GiB']]) {
+      const before = sample(available * mib, 6083 * mib);
+      assert.ok(before.includes('<dt>RAM available</dt><dd>' + label + '</dd>'));
+      assert.ok(before.includes('<dt>Unreclaimable slab</dt><dd>5.94 GiB</dd>'));
+    }
+    const after = sample(6 * gib, 153 * mib);
+    assert.ok(after.includes('<dt>RAM available</dt><dd>6 GiB</dd>'));
+    assert.ok(after.includes('<dt>Unreclaimable slab</dt><dd>0.15 GiB</dd>'));
+  });
+
+  await t.test('zero full PSI does not imply healthy or report partial stalls', () => {
+    const html = render({
+      status: 'current',
+      readings: { memoryFullAvg60Hundredths: 0, memorySomeAvg60Hundredths: 2500 },
+    });
+    assert.ok(html.includes('<dt>Full memory stall (60s)</dt><dd>0.00 %</dd>'));
+    assert.match(html, /no simultaneous stall was visible at the reported precision/);
+    assert.match(html, /does not rule out partial stalls affecting some tasks/);
+    assert.match(html, /This view does not report partial pressure/);
+    assert.doesNotMatch(html, /25\.00 %|healthy|no stalls/i);
+  });
+
   await t.test('stale, unavailable and missing views cannot carry previous metrics', () => {
     for (const [status, notice, placeholder] of [
       ['stale', /reading is stale/, 'No current measurement'],
