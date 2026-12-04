@@ -16,10 +16,7 @@ import (
 // It does not create or migrate storage. Every journal object must match its
 // exact expected definition; automatic indexes for the exact table constraints
 // have NULL SQL, and any additional user-defined object changes the catalog.
-func preparedOfflineStockDispatch(tx *sql.Tx) bool {
-	if requireOfflineBroker(tx) != nil {
-		return false
-	}
+func stockHandleCatalogExact(tx *sql.Tx) bool {
 	expected := map[string]int{}
 	for _, object := range sqliteOfflineStockJournalObjects {
 		expected[object.table]++
@@ -36,6 +33,13 @@ WHERE tbl_name=? AND (type!='index' OR sql IS NOT NULL)`, table).Scan(&objects);
 		}
 	}
 	return true
+}
+
+func preparedOfflineStockDispatch(tx *sql.Tx) bool {
+	if requireOfflineBroker(tx) != nil {
+		return false
+	}
+	return stockHandleCatalogExact(tx)
 }
 
 // ExecuteOfflineProtectedStockDispatch connects the original one-shot stock

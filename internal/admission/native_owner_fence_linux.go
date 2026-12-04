@@ -105,8 +105,8 @@ const sqliteGuardedTier1Schema = sqliteGuardedOwnerEpochsTableSQL + ";\n" +
 	sqliteGuardedStockPhysicalBindingImmutableSQL + ";\n" +
 	sqliteGuardedStockPhysicalBindingPermanentSQL
 
-func preparedGuardedStockTier1(tx *sql.Tx) bool {
-	if !preparedOfflineStockDispatch(tx) {
+func guardedTier1CatalogExact(tx *sql.Tx) bool {
+	if !stockHandleCatalogExact(tx) {
 		return false
 	}
 	expected := map[string]int{}
@@ -125,6 +125,13 @@ WHERE tbl_name=? AND (type!='index' OR sql IS NOT NULL)`, table).Scan(&objects);
 		}
 	}
 	return true
+}
+
+func preparedGuardedStockTier1(tx *sql.Tx) bool {
+	if !preparedOfflineStockDispatch(tx) {
+		return false
+	}
+	return guardedTier1CatalogExact(tx)
 }
 
 // PrepareGuardedStockTier1Journal explicitly prepares both the v2 stock handle

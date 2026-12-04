@@ -331,7 +331,11 @@ func ValidateTier1ActivationSpec(spec Tier1ActivationSpec) error {
 }
 
 func preparedActiveTier1Schema(tx *sql.Tx) bool {
-	if !preparedGuardedStockTier1(tx) {
+	var kind string
+	if err := tx.QueryRow("SELECT runtime_kind FROM ledger_lineage WHERE id=1").Scan(&kind); err != nil || kind != "active" {
+		return false
+	}
+	if !guardedTier1CatalogExact(tx) {
 		return false
 	}
 	expected := map[string]int{}
@@ -350,6 +354,30 @@ WHERE tbl_name=? AND (type!='index' OR sql IS NOT NULL)`, table).Scan(&objects);
 		}
 	}
 	return true
+}
+
+func (s *SQLiteStore) permitsGuardedTier1Store() bool {
+	if s == nil {
+		return false
+	}
+	if s.ActiveTier1WriterBound() {
+		return true
+	}
+	return !s.RuntimeLineageBound()
+}
+
+func (s *SQLiteStore) preparedStockDispatchForStore(tx *sql.Tx) bool {
+	if s != nil && s.ActiveTier1WriterBound() {
+		return preparedActiveTier1Schema(tx)
+	}
+	return preparedOfflineStockDispatch(tx)
+}
+
+func (s *SQLiteStore) preparedGuardedTier1ForStore(tx *sql.Tx) bool {
+	if s != nil && s.ActiveTier1WriterBound() {
+		return preparedActiveTier1Schema(tx)
+	}
+	return preparedGuardedStockTier1(tx)
 }
 
 func tier1ActiveMigrationPreflight(path, expectedLineage string) (int, error) {
