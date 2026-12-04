@@ -125,25 +125,28 @@ func (p *activeStackPKI) mint(t *testing.T, cn string, client bool) (*tls.Config
 // retirement claim is authenticated over real TLS 1.3 mTLS RPC against
 // tier1writer.Server's /v1/native/claims* endpoints.
 type activeRPCOwner struct {
-	t                 *testing.T
-	mu                sync.Mutex
-	writerURL         string
-	claimHTTP         *http.Client
-	incarnation       string
-	scopeSHA256       string
-	descriptor        nativeidentity.Descriptor
-	seq               int
-	dropNextStartACK  bool
-	dropNextDeleteACK bool
-	replacementUUID   map[string]string
-	replacementGen    map[string]string
-	execs             map[string]*tier1ExecState
-	byStep            map[string]*tier1ExecState
-	byRetireStep      map[string]*tier1ExecState
-	createCalls       int
-	startCalls        int
-	stopCalls         int
-	deleteCalls       int
+	t                  *testing.T
+	mu                 sync.Mutex
+	writerURL          string
+	claimHTTP          *http.Client
+	incarnation        string
+	scopeSHA256        string
+	descriptor         nativeidentity.Descriptor
+	seq                int
+	dropNextStartACK   bool
+	dropNextDeleteACK  bool
+	deleteACKDrops     int
+	blockedProofPermit string
+	blockedProofReads  int
+	replacementUUID    map[string]string
+	replacementGen     map[string]string
+	execs              map[string]*tier1ExecState
+	byStep             map[string]*tier1ExecState
+	byRetireStep       map[string]*tier1ExecState
+	createCalls        int
+	startCalls         int
+	stopCalls          int
+	deleteCalls        int
 }
 
 func (o *activeRPCOwner) postClaim(ctx context.Context, route string, body any, out any) error {
@@ -537,8 +540,10 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 			st.deleteClaim = claim
 			if o.dropNextDeleteACK {
 				o.dropNextDeleteACK = false
-				w.WriteHeader(500)
-				return
+				o.deleteACKDrops++
+				// The claim is already committed. Abort without writing any
+				// HTTP response; authenticated history remains available.
+				panic(http.ErrAbortHandler)
 			}
 		}
 		w.WriteHeader(201)
@@ -554,6 +559,11 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 			st := o.byRetireStep[claimID]
 			if !tier1Hash64(ch) || st == nil || st.deleteClaim.ID != claimID {
 				w.WriteHeader(409)
+				return
+			}
+			if o.blockedProofPermit != "" && st.deleteClaim.PermitID == o.blockedProofPermit {
+				o.blockedProofReads++
+				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
 			now := time.Now().UTC()
@@ -1299,33 +1309,70 @@ func TestTier1ActiveProductionWriterEndToEndSharedCapTurnoverAndRecovery(t *test
 		t.Fatalf("same-name replacement triggered STOP/DELETE: stop=%d delete=%d", owner.stopCalls, owner.deleteCalls)
 	}
 
-	// === STEP 6: Lost DELETE ACK -> charge retained -> ZFS proof -> exact one-time active release -> Repo B admitted ===
+	// === STEP 6: Lost DELETE ACK is reconciled from history, but charge is held until ZFS absence is verified. ===
+	permitA := recoveredA.Record.Physical.PermitID
 	owner.mu.Lock()
-	delete(owner.replacementUUID, recoveredA.Record.Physical.PermitID)
+	delete(owner.replacementUUID, permitA)
 	owner.dropNextDeleteACK = true
+	owner.blockedProofPermit = permitA
 	owner.mu.Unlock()
 
-	if _, _, err := bridge.DeleteStockProviderWithReason(ctx, handleA.String(), authA); err == nil {
-		t.Fatal("expected Delete failure on dropped DELETE ACK")
+	if _, reason, err := bridge.DeleteStockProviderWithReason(ctx, handleA.String(), authA); !errors.Is(err, gateway.ErrUnavailable) || reason != gateway.NativeStockBlockedPhysicalProof {
+		t.Fatalf("expected release blocked specifically on missing physical proof after lost ACK, got reason=%q err=%v", reason, err)
+	}
+	owner.mu.Lock()
+	stops, deletes, ackDrops, proofBlocks := owner.stopCalls, owner.deleteCalls, owner.deleteACKDrops, owner.blockedProofReads
+	var ownerDeleteClaim, ownerDeleteOperation string
+	if st := owner.execs[permitA]; st != nil {
+		ownerDeleteClaim, ownerDeleteOperation = st.deleteClaim.ID, st.deleteOpID
+	}
+	owner.mu.Unlock()
+	if stops != 1 || deletes != 1 || ackDrops != 1 || proofBlocks != 1 || ownerDeleteClaim == "" || ownerDeleteOperation == "" {
+		t.Fatalf("expected one STOP and DELETE with ACK genuinely dropped and proof refused: stop=%d delete=%d drops=%d blocked_reads=%d", stops, deletes, ackDrops, proofBlocks)
+	}
+	claim, err := writerSrv.Store().LookupNativeRetirementClaim(ctx, permitA, admission.NativeRetireDelete)
+	if err != nil || claim.ID != ownerDeleteClaim {
+		t.Fatalf("lost ACK did not resolve to the exact original DELETE claim: %v", err)
+	}
+	terminal, err := writerSrv.Store().LookupNativeRetirementReceipt(ctx, claim.ID, "succeeded")
+	if err != nil || terminal.Record.PermitID != permitA || terminal.Record.ResourceID != recoveredA.Record.Physical.ResourceID ||
+		terminal.Record.ClaimID != claim.ID || terminal.Record.OperationID != ownerDeleteOperation {
+		t.Fatalf("lost ACK did not reconcile authenticated terminal evidence for the original allocation: %v", err)
+	}
+	if _, found, err := writerSrv.Store().LookupGuardedOriginalStockRelease(ctx, authA, handleA); found || err != nil {
+		t.Fatalf("unexpected release tombstone without physical proof: found=%v err=%v", found, err)
 	}
 	stAfterDrop, err := opClient.Status(ctx)
-	if err != nil || stAfterDrop.HeldChargeCount != 1 {
-		t.Fatalf("charge must remain held after dropped DELETE ACK, got %+v (err=%v)", stAfterDrop, err)
+	if err != nil || stAfterDrop.HeldChargeCount != 1 || stAfterDrop.GroupCharged[tier1Group] != 1 {
+		t.Fatalf("original reservation and group slot must remain charged without physical proof, got %+v (err=%v)", stAfterDrop, err)
+	}
+	stillBlocked, err := brokerinput.ActiveGrantCycleWithSharedCapEvidence(ctx, allocClient, demandClient, brokerOpts, time.Minute, recoveredA.Record.Handle.RequestKey)
+	if err != nil || len(stillBlocked.Cycle.Grants) != 0 || len(stillBlocked.SharedCapDenials) != 1 ||
+		!stillBlocked.SharedCapDenials[0].OccupyingRunnerBound ||
+		stillBlocked.SharedCapDenials[0].OccupyingRunner.RequestKey != recoveredA.Record.Handle.RequestKey {
+		t.Fatalf("Repo B must remain blocked on A's exact charged slot until physical proof, got %+v (err=%v)", stillBlocked, err)
 	}
 
-	// Second Delete recovers retirement without repeating STOP, verifies ZFS proof, and releases ONCE.
+	// The retry obtains physical proof and releases the exact reservation once.
+	owner.mu.Lock()
+	owner.blockedProofPermit = ""
+	owner.mu.Unlock()
 	receipt, _, err := bridge.DeleteStockProviderWithReason(ctx, handleA.String(), authA)
-	if err != nil || receipt.Outcome != gateway.DeletionReleased {
-		t.Fatalf("expected DeletionReleased after ZFS physical disappearance proof, got receipt=%+v err=%v", receipt, err)
-	}
-	if owner.stopCalls != 1 {
-		t.Fatalf("expected STOP not to be repeated on DELETE recovery, got stopCalls=%d", owner.stopCalls)
+	if err != nil || receipt.Outcome != gateway.DeletionReleased || receipt.Request.Key != recoveredA.Record.Handle.RequestKey {
+		t.Fatalf("expected release of the original reservation after ZFS physical disappearance proof, got receipt=%+v err=%v", receipt, err)
 	}
 
-	// Duplicate Delete returns DeletionAlreadyReleased without releasing a second slot.
+	// Duplicate Delete returns the same tombstone, without any new native mutation.
 	dupReceipt, _, err := bridge.DeleteStockProviderWithReason(ctx, handleA.String(), authA)
-	if err != nil || dupReceipt.Outcome != gateway.DeletionAlreadyReleased {
-		t.Fatalf("expected DeletionAlreadyReleased on duplicate delete, got receipt=%+v err=%v", dupReceipt, err)
+	if err != nil || dupReceipt.Outcome != gateway.DeletionAlreadyReleased ||
+		dupReceipt.Request != receipt.Request || !dupReceipt.ReleasedAt.Equal(receipt.ReleasedAt) {
+		t.Fatalf("expected identical DeletionAlreadyReleased tombstone, got receipt=%+v err=%v", dupReceipt, err)
+	}
+	owner.mu.Lock()
+	finalStops, finalDeletes, finalDrops := owner.stopCalls, owner.deleteCalls, owner.deleteACKDrops
+	owner.mu.Unlock()
+	if finalStops != 1 || finalDeletes != 1 || finalDrops != 1 {
+		t.Fatalf("retry or duplicate must not repeat native STOP/DELETE: stop=%d delete=%d drops=%d", finalStops, finalDeletes, finalDrops)
 	}
 	if _, err := bridge.GetStockProvider(ctx, handleA.String(), authA); !errors.Is(err, gateway.ErrNotFound) {
 		t.Fatalf("expected gateway.ErrNotFound after active release, got %v", err)
