@@ -5,6 +5,7 @@ package nativecapsule
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -23,15 +24,20 @@ type counterIdentityState struct {
 	boot       string
 	startTicks uint64
 	group      counterGroupKey
+	procRoot   *os.File
+	procKey    counterGroupKey
 	revoked    bool // guarded by guest.mu, as are the original descriptors
 }
 
 type counterGroupKey struct{ dev, ino uint64 }
 
-// ObserveCounterIdentity derives metadata from the existing guest handle. It
-// never reopens the workload cgroup or changes the guest lifetime.
-func (g GuestKernel) ObserveCounterIdentity(ctx context.Context) (CounterIdentity, error) {
-	if g.state == nil || ctx == nil || ctx.Err() != nil {
+// ObserveCounterIdentity derives metadata from the existing guest handle and
+// a borrowed, independently reviewed same-host procfs root. The caller must
+// preserve the root until custody ends. This method cannot attest which host
+// supplied procRoot; it refuses unheld or unsupported filesystems and never
+// falls back to the process's ambient /proc or to a caller-supplied path.
+func (g GuestKernel) ObserveCounterIdentity(ctx context.Context, procRoot *os.File) (CounterIdentity, error) {
+	if g.state == nil || ctx == nil || ctx.Err() != nil || procRoot == nil {
 		return CounterIdentity{}, ErrCapsule
 	}
 	s := g.state
@@ -40,16 +46,17 @@ func (g GuestKernel) ObserveCounterIdentity(ctx context.Context) (CounterIdentit
 	if ctx.Err() != nil || s.closed || s.owner == nil || s.owner.CheckScope(ctx) != nil || ctx.Err() != nil {
 		return CounterIdentity{}, ErrCapsule
 	}
-	key, ok := counterGuestGroup(s)
-	if !ok {
+	procKey, procOK := counterProcKey(procRoot)
+	key, ok := counterGuestGroup(ctx, s)
+	if !ok || !procOK {
 		return CounterIdentity{}, ErrCapsule
 	}
-	boot, ticks, err := counterGuestEpoch(s.pid)
-	after, current := counterGuestGroup(s)
+	boot, ticks, err := counterGuestEpoch(ctx, procRoot, procKey, s.pid)
+	after, current := counterGuestGroup(ctx, s)
 	if err != nil || !current || after != key || ctx.Err() != nil {
 		return CounterIdentity{}, ErrCapsule
 	}
-	return CounterIdentity{&counterIdentityState{guest: s, boot: boot, startTicks: ticks, group: key}}, nil
+	return CounterIdentity{&counterIdentityState{guest: s, boot: boot, startTicks: ticks, group: key, procRoot: procRoot, procKey: procKey}}, nil
 }
 
 func (c CounterIdentity) BootID() string {
@@ -75,7 +82,9 @@ func (c CounterIdentity) CgroupIdentity() (dev, ino uint64) {
 
 // OpenWorkload duplicates only the retained read-only descriptor. The caller
 // owns the duplicate and must close it after use or loss of Current. Keeping
-// the duplicate open does not extend either the guest or the owner's lease.
+// the duplicate open does not extend the guest or owner's lease. An O_RDONLY
+// directory fd is not a sandbox: it doesn't remove the caller's independent
+// ability to write children. No untrusted process should receive it.
 func (c CounterIdentity) OpenWorkload(ctx context.Context) (int, *os.File, error) {
 	if c.state == nil || c.state.guest == nil || ctx == nil || ctx.Err() != nil {
 		return 0, nil, ErrCapsule
@@ -83,7 +92,7 @@ func (c CounterIdentity) OpenWorkload(ctx context.Context) (int, *os.File, error
 	s := c.state.guest
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if ctx.Err() != nil || !c.state.currentLocked() || ctx.Err() != nil {
+	if ctx.Err() != nil || !c.state.currentLocked(ctx) || ctx.Err() != nil {
 		return 0, nil, ErrCapsule
 	}
 	fd, err := unix.FcntlInt(uintptr(s.cgroup), unix.F_DUPFD_CLOEXEC, 3)
@@ -96,7 +105,7 @@ func (c CounterIdentity) OpenWorkload(ctx context.Context) (int, *os.File, error
 		_ = unix.Close(fd)
 		return 0, nil, ErrCapsule
 	}
-	if !c.state.currentLocked() || ctx.Err() != nil {
+	if !c.state.currentLocked(ctx) || ctx.Err() != nil {
 		_ = unix.Close(fd)
 		return 0, nil, ErrCapsule
 	}
@@ -104,7 +113,8 @@ func (c CounterIdentity) OpenWorkload(ctx context.Context) (int, *os.File, error
 }
 
 // Current revalidates local kernel custody only, without I/O to Incus, GitHub,
-// or GARM. An owner must independently bind its allocation/assignment lease;
+// or GARM. These synchronous bounded local reads cannot be forcibly canceled.
+// An owner must independently bind its allocation/assignment lease;
 // the first observed loss of local custody permanently invalidates this handle.
 func (c CounterIdentity) Current() bool {
 	if c.state == nil || c.state.guest == nil {
@@ -112,28 +122,36 @@ func (c CounterIdentity) Current() bool {
 	}
 	c.state.guest.mu.Lock()
 	defer c.state.guest.mu.Unlock()
-	return c.state.currentLocked()
+	return c.state.currentLocked(context.Background())
 }
 
-func (c *counterIdentityState) currentLocked() bool {
-	if c.revoked {
+func (c *counterIdentityState) currentLocked(ctx context.Context) bool {
+	if c.revoked || ctx.Err() != nil {
 		return false
 	}
-	key, ok := counterGuestGroup(c.guest)
+	key, ok := counterGuestGroup(ctx, c.guest)
 	if !ok || key != c.group {
-		c.revoked = true
+		if ctx.Err() == nil {
+			c.revoked = true
+		}
 		return false
 	}
-	boot, ticks, err := counterGuestEpoch(c.guest.pid)
-	after, current := counterGuestGroup(c.guest)
+	boot, ticks, err := counterGuestEpoch(ctx, c.procRoot, c.procKey, c.guest.pid)
+	after, current := counterGuestGroup(ctx, c.guest)
 	if err != nil || boot != c.boot || ticks != c.startTicks || !current || after != c.group {
-		c.revoked = true
+		if ctx.Err() == nil {
+			c.revoked = true
+		}
 		return false
 	}
-	return true
+	return ctx.Err() == nil
 }
 
 func readCounterGroupKey(fd int) (counterGroupKey, bool) {
+	return readCounterDirectoryKey(fd, unix.CGROUP2_SUPER_MAGIC)
+}
+
+func readCounterDirectoryKey(fd int, magic int64) (counterGroupKey, bool) {
 	if fd < 0 {
 		return counterGroupKey{}, false
 	}
@@ -141,36 +159,60 @@ func readCounterGroupKey(fd int) (counterGroupKey, bool) {
 	var fs unix.Statfs_t
 	var st unix.Stat_t
 	if err != nil || flags&unix.O_ACCMODE != unix.O_RDONLY || flags&unix.O_PATH != 0 ||
-		unix.Fstatfs(fd, &fs) != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC ||
+		unix.Fstatfs(fd, &fs) != nil || int64(fs.Type) != magic ||
 		unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Nlink == 0 || st.Ino == 0 {
 		return counterGroupKey{}, false
 	}
 	return counterGroupKey{dev: uint64(st.Dev), ino: st.Ino}, true
 }
 
-func counterGuestGroup(s *guestKernel) (counterGroupKey, bool) {
-	if s.closed || s.owner == nil || s.pid <= 1 || s.pidfd < 0 || !pidLive(s.pidfd) {
+func counterProcKey(root *os.File) (counterGroupKey, bool) {
+	if root == nil {
+		return counterGroupKey{}, false
+	}
+	conn, err := root.SyscallConn()
+	if err != nil {
+		return counterGroupKey{}, false
+	}
+	var key counterGroupKey
+	var valid bool
+	err = conn.Control(func(fd uintptr) { key, valid = readCounterDirectoryKey(int(fd), unix.PROC_SUPER_MAGIC) })
+	return key, err == nil && valid
+}
+
+func counterGuestGroup(ctx context.Context, s *guestKernel) (counterGroupKey, bool) {
+	if ctx.Err() != nil || s.closed || s.owner == nil || s.pid <= 1 || s.pidfd < 0 || !pidLive(s.pidfd) {
 		return counterGroupKey{}, false
 	}
 	key, ok := readCounterGroupKey(s.cgroup)
 	if !ok {
 		return counterGroupKey{}, false
 	}
-	procs, err := readCgroupAt(s.cgroup, "cgroup.procs")
+	procs, err := readCounterFixedFile(ctx, s.cgroup, key, unix.CGROUP2_SUPER_MAGIC, "cgroup.procs", 4096)
 	after, current := readCounterGroupKey(s.cgroup)
-	return key, err == nil && current && after == key && guestHasPID(procs, s.pid) && pidLive(s.pidfd)
+	return key, err == nil && current && after == key && guestHasPID(procs, s.pid) && pidLive(s.pidfd) && ctx.Err() == nil
 }
 
-func counterGuestEpoch(pid int) (string, uint64, error) {
-	raw, err := guestRead("/proc/sys/kernel/random/boot_id", 37)
+func counterGuestEpoch(ctx context.Context, root *os.File, key counterGroupKey, pid int) (string, uint64, error) {
+	if ctx.Err() != nil || root == nil || pid <= 1 {
+		return "", 0, ErrCapsule
+	}
+	conn, err := root.SyscallConn()
 	if err != nil {
 		return "", 0, ErrCapsule
 	}
-	boot, err := parseCounterBootID(string(raw))
-	if err != nil {
+	var boot, stat []byte
+	var readErr error
+	err = conn.Control(func(fd uintptr) {
+		boot, readErr = readCounterFixedFile(ctx, int(fd), key, unix.PROC_SUPER_MAGIC, "sys/kernel/random/boot_id", 37)
+		if readErr == nil {
+			stat, readErr = readCounterFixedFile(ctx, int(fd), key, unix.PROC_SUPER_MAGIC, fmt.Sprintf("%d/stat", pid), 65536)
+		}
+	})
+	if err != nil || readErr != nil || ctx.Err() != nil {
 		return "", 0, ErrCapsule
 	}
-	stat, err := guestRead(fmt.Sprintf("/proc/%d/stat", pid), 65536)
+	bootID, err := parseCounterBootID(string(boot))
 	if err != nil {
 		return "", 0, ErrCapsule
 	}
@@ -178,7 +220,42 @@ func counterGuestEpoch(pid int) (string, uint64, error) {
 	if err != nil {
 		return "", 0, ErrCapsule
 	}
-	return boot, ticks, nil
+	return bootID, ticks, nil
+}
+
+// This private helper receives only bounded fixed names from the two custody
+// readers. No symlink, magic link, or transition to another mount is allowed,
+// even to a bind mount of the same device. openat2 absence is refusal. Context
+// is checked around local synchronous I/O; it cannot interrupt a blocked
+// kernel read. No file is ever opened for write.
+func readCounterFixedFile(ctx context.Context, root int, key counterGroupKey, magic int64, fixed string, limit int64) ([]byte, error) {
+	before, ok := readCounterDirectoryKey(root, magic)
+	if ctx.Err() != nil || !ok || before != key {
+		return nil, ErrCapsule
+	}
+	fd, err := unix.Openat2(root, fixed, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		return nil, ErrCapsule
+	}
+	f := os.NewFile(uintptr(fd), "held-counter-read")
+	defer f.Close()
+	var st unix.Stat_t
+	var fs unix.Statfs_t
+	flags, flagErr := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+	if flagErr != nil || flags&unix.O_ACCMODE != unix.O_RDONLY || flags&unix.O_PATH != 0 ||
+		unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || uint64(st.Dev) != key.dev ||
+		unix.Fstatfs(fd, &fs) != nil || int64(fs.Type) != magic || ctx.Err() != nil {
+		return nil, ErrCapsule
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	after, valid := readCounterDirectoryKey(root, magic)
+	if err != nil || int64(len(raw)) > limit || !valid || after != key || ctx.Err() != nil {
+		return nil, ErrCapsule
+	}
+	return raw, nil
 }
 
 func parseCounterBootID(raw string) (string, error) {
