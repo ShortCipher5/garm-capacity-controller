@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,9 +36,14 @@ func (pressureRuntimeStock) Observe(context.Context) (garmapi.DemandObservation,
 
 func pressureRuntimeTestSource(t *testing.T, calls *atomic.Int32) (*observerview.EnrolledPressureProjection, *enrolledmonitoring.Projection) {
 	t.Helper()
+	return pressureRuntimeFixture(t, "pressure-test", calls, nil)
+}
+
+func pressureRuntimeFixture(t *testing.T, host string, calls *atomic.Int32, acquire func(context.Context)) (*observerview.EnrolledPressureProjection, *enrolledmonitoring.Projection) {
+	t.Helper()
 	pin := func(n string) string { return strings.Repeat(n, 64) }
 	opt := enrolledmonitoring.OptIn{Enabled: true,
-		Enrollment: enrolledmonitoring.Enrollment{HostID: "pressure-test", ReviewID: "review", ReviewRevision: pin("a"),
+		Enrollment: enrolledmonitoring.Enrollment{HostID: host, ReviewID: "review", ReviewRevision: pin("a"),
 			ConnectionID: "conn", ConnectionRevision: 1, OriginSHA256: pin("b"), ScopeSHA256: pin("c"),
 			DaemonSPKISHA256: pin("d"), IncusClientSPKISHA256: pin("e")},
 		Observer: enrolledmonitoring.Observer{Role: enrolledmonitoring.PressureObserverRole,
@@ -71,8 +77,11 @@ func pressureRuntimeTestSource(t *testing.T, calls *atomic.Int32) (*observerview
 	if err := projection.Accept(challenge, sign(enrolledmonitoring.EnrollmentReviewer, eKey), sign(enrolledmonitoring.ObserverReviewer, oKey)); err != nil {
 		t.Fatal(err)
 	}
-	source, err := observerview.NewEnrolledPressureProjection(opt, projection, pressureRuntimeSamplerFunc(func(context.Context) (enrolledmonitoring.Sample[hosthealth.HostPressureWireV1], error) {
+	source, err := observerview.NewEnrolledPressureProjection(opt, projection, pressureRuntimeSamplerFunc(func(ctx context.Context) (enrolledmonitoring.Sample[hosthealth.HostPressureWireV1], error) {
 		calls.Add(1)
+		if acquire != nil {
+			acquire(ctx)
+		}
 		zero := uint64(0)
 		return enrolledmonitoring.Sample[hosthealth.HostPressureWireV1]{
 			Observer: opt.Observer, ObservedAt: time.Now(), Value: hosthealth.HostPressureWireV1{
@@ -172,6 +181,117 @@ func TestObserverPressureRuntimeUsesExistingPassiveHandler(t *testing.T) {
 	}
 	if v := rows(); len(v) != 1 || v[0].Status != "unavailable" || v[0].Readings != nil || calls.Load() != 1 {
 		t.Fatalf("shutdown revived data or sampled again: rows=%+v, calls=%d", v, calls.Load())
+	}
+}
+
+func TestObserverPressureRuntimeCancelDuringUncooperativeAcquisition(t *testing.T) {
+	var readyCalls, blockedCalls atomic.Int32
+	entered := make(chan context.Context, 1)
+	unblock := make(chan struct{})
+	release := sync.OnceFunc(func() { close(unblock) })
+	defer release()
+	returning := make(chan struct{}, 1)
+	blocked, _ := pressureRuntimeFixture(t, "pressure-blocked", &blockedCalls, func(ctx context.Context) {
+		select {
+		case entered <- ctx:
+		default:
+		}
+		<-unblock // deliberately ignore ctx until the fixture releases it
+		select {
+		case returning <- struct{}{}:
+		default:
+		}
+	})
+	ready, _ := pressureRuntimeFixture(t, "pressure-ready", &readyCalls, nil)
+	runtime, err := newObserverPressureRuntime([]string{"pressure-blocked", "pressure-ready"}, map[string]*observerview.EnrolledPressureProjection{
+		"pressure-blocked": blocked, "pressure-ready": ready,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); runtime.run(ctx) }()
+	var acquisitionCtx context.Context
+	select {
+	case acquisitionCtx = <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sampler did not enter the acquisition")
+	}
+	deadline := time.After(5 * time.Second)
+	tick := time.NewTicker(2 * time.Millisecond)
+	defer tick.Stop()
+	for runtime.dashboard.Snapshot(context.Background())[1].Status != "current" {
+		select {
+		case <-deadline:
+			t.Fatal("the other source did not publish before cancellation")
+		case <-tick.C:
+		}
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("observer supervision joined a sampler that ignored cancellation")
+	}
+	if acquisitionCtx.Err() == nil {
+		t.Fatal("cancellation did not reach the active acquisition")
+	}
+	select {
+	case <-returning:
+		t.Fatal("blocked sampler unexpectedly returned before release")
+	default:
+	}
+	assertHidden := func() {
+		t.Helper()
+		for _, row := range runtime.dashboard.Snapshot(context.Background()) {
+			if row.Status != "unavailable" || row.Readings != nil || row.SampleExpiresAt != nil {
+				t.Fatalf("canceled owner exposed data: %+v", row)
+			}
+		}
+	}
+	assertHidden()
+
+	// Starting a different owner on this same canonical source must not
+	// overlap its stalled acquisition, even if that owner is cooperative.
+	poller, err := observerview.NewPressurePoller(blocked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	competing, stopCompeting := context.WithCancel(context.Background())
+	defer stopCompeting()
+	contenderDone := make(chan struct{})
+	go func() { defer close(contenderDone); poller.Run(competing) }()
+	select {
+	case <-contenderDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("another owner entered while the acquisition remained blocked")
+	}
+	release()
+	select {
+	case <-returning:
+	case <-time.After(5 * time.Second):
+		t.Fatal("released sampler did not return")
+	}
+	assertHidden()
+
+	// Neither the original runtime nor a copied handle restarts workers.
+	copied := *runtime
+	restarted := make(chan struct{})
+	go func() {
+		defer close(restarted)
+		runtime.run(competing)
+		copied.run(competing)
+	}()
+	select {
+	case <-restarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a stopped pressure runtime restarted")
+	}
+	if blockedCalls.Load() != 1 || readyCalls.Load() != 1 {
+		t.Fatalf("the canceled runtime reissued a sample: blocked=%d ready=%d", blockedCalls.Load(), readyCalls.Load())
 	}
 }
 
