@@ -21,12 +21,13 @@ type PressureDashboardView struct {
 }
 
 // EnrolledPressureProjection connects an independently operated pressure
-// review to a same-session sampler. It does not own a cache or a polling
-// goroutine; a future background owner may retain only its latest held view.
+// review to a same-session sampler and owns its one pressure poller. Neither
+// construction nor rendering starts a goroutine or a remote acquisition.
 type EnrolledPressureProjection struct {
 	config     enrolledmonitoring.OptIn
 	projection *enrolledmonitoring.Projection
 	gate       *enrolledmonitoring.Gate[hosthealth.HostPressureWireV1]
+	poller     *PressurePoller
 }
 
 func NewEnrolledPressureProjection(config enrolledmonitoring.OptIn, projection *enrolledmonitoring.Projection, sampler enrolledmonitoring.Sampler[hosthealth.HostPressureWireV1]) (*EnrolledPressureProjection, error) {
@@ -37,7 +38,10 @@ func NewEnrolledPressureProjection(config enrolledmonitoring.OptIn, projection *
 	if err != nil {
 		return nil, err
 	}
-	return &EnrolledPressureProjection{config: config, projection: projection, gate: gate}, nil
+	s := &EnrolledPressureProjection{config: config, projection: projection, gate: gate}
+	// Initialize once before publishing s; concurrent constructors never race.
+	s.poller = &PressurePoller{&pressurePollState{source: s}}
+	return s, nil
 }
 
 // HeldPressure can only be populated by Capture. Its retained data neither
