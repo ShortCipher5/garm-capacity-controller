@@ -14,14 +14,14 @@ const value = (n, unit, factor = 1) =>
 let loaded = false;
 let authorizationGeneration = 0;
 let measurementTimers = [];
-let wholeHostExpiryChecks = [];
-function checkWholeHostExpiry() {
-  for (const check of wholeHostExpiryChecks) check();
+let measurementExpiryChecks = [];
+function checkMeasurementExpiry() {
+  for (const check of measurementExpiryChecks) check();
 }
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) checkWholeHostExpiry();
+  if (!document.hidden) checkMeasurementExpiry();
 });
-function clearMeasurementTimers() { for (const timer of measurementTimers) clearTimeout(timer); measurementTimers = []; wholeHostExpiryChecks = []; }
+function clearMeasurementTimers() { for (const timer of measurementTimers) clearTimeout(timer); measurementTimers = []; measurementExpiryChecks = []; }
 
 byID("token").addEventListener("input", () => {
   ++authorizationGeneration;
@@ -33,7 +33,7 @@ byID("token").addEventListener("input", () => {
   byID("status").textContent = "Enter the dashboard token to load live data.";
 });
 setInterval(() => {
-  checkWholeHostExpiry();
+  checkMeasurementExpiry();
   if (loaded && !document.hidden && byID("auto").checked && !byID("refresh").disabled) byID("refresh").click();
 }, 30000);
 byID("refresh").addEventListener("click", async () => {
@@ -126,7 +126,7 @@ byID("refresh").addEventListener("click", async () => {
         const expire = () => {
           paragraph.textContent = `${row.host}: stale. Last observation: ${at}. No current measurement.`;
         };
-        wholeHostExpiryChecks.push(() => { if (requestElapsed() >= lifetime) expire(); });
+        measurementExpiryChecks.push(() => { if (requestElapsed() >= lifetime) expire(); });
         measurementTimers.push(setTimeout(expire, remaining));
       }
       byID("headroom").append(paragraph);
@@ -141,14 +141,21 @@ byID("refresh").addEventListener("click", async () => {
       const unavailable = prefix + "Incus usage is not currently observed.";
       const line = textNode("p", unavailable);
       const sample = row.sample;
-      const now = Date.now(), at = Date.parse(sample?.observed_at), expires = Date.parse(sample?.expires_at);
+      const snapshotAt = Date.parse(observed.observed_at);
+      const at = Date.parse(sample?.observed_at), expires = Date.parse(sample?.expires_at);
+      // Both timestamps are from the gateway. Browser wall skew cannot
+      // decide freshness; subtract conservative elapsed time since request.
+      const lifetime = Math.min(90000, expires - snapshotAt);
+      const remaining = lifetime - requestElapsed();
       const count = n => typeof n === "string" && /^(?:0|[1-9]\d{0,19})$/.test(n);
-      if (row.status === "observed" && at <= now && now < expires &&
+      if (row.status === "observed" && at <= snapshotAt && remaining > 0 &&
           count(sample.total_bytes) && count(sample.used_bytes)) {
         const total = BigInt(sample.total_bytes), used = BigInt(sample.used_bytes);
         if (total > 0n && total <= 18446744073709551615n && used <= total) {
           line.textContent = prefix + `${used.toLocaleString()} of ${total.toLocaleString()} bytes used, observed ${new Date(at).toLocaleString()}.`;
-          measurementTimers.push(setTimeout(() => { line.textContent = unavailable; }, Math.min(expires - now, 2147483647)));
+          const expire = () => { line.textContent = unavailable; };
+          measurementExpiryChecks.push(() => { if (requestElapsed() >= lifetime) expire(); });
+          measurementTimers.push(setTimeout(expire, remaining));
         }
       }
       samples.append(line);
