@@ -25,40 +25,79 @@ function BridgeAPTHint({hint}) {
   return null;
 }
 
+function readBridgePreviewClock() {
+  try {
+    const monotonic=performance.now(), wall=Date.now();
+    return Number.isFinite(monotonic)&&monotonic>=0&&monotonic<=Number.MAX_SAFE_INTEGER&&
+      Number.isSafeInteger(wall)&&wall>0?{monotonic,wall}:null;
+  }catch{return null;}
+}
+
+function bridgePreviewRemaining(preview, now, previous) {
+  if (!now || now.monotonic<previous.monotonic || now.wall<previous.wall)return 0;
+  return preview.remainingMs-Math.max(now.monotonic-preview.startedAt.monotonic,now.wall-preview.startedAt.wall);
+}
+
 function bridgePreviewFrom(data, startedAt) {
   const p=data.bridge_dependency_preview;
-  if (data.report.state!=="pristine_missing_dnsmasq" || data.unresolved_installation_hold===true ||
+  if (!startedAt || data.report.state!=="pristine_missing_dnsmasq" || data.unresolved_installation_hold===true ||
       p?.status!=="verified_candidate_pending_package_state" || p.package!=="dnsmasq-base" ||
       typeof p.version!=="string" || !/^[0-9][0-9A-Za-z.+:~\-]{0,127}$/.test(p.version) ||
       typeof p.architecture!=="string" || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(p.architecture) ||
       !Number.isSafeInteger(p.remaining_ms) || p.remaining_ms<=0 || p.remaining_ms>120000)return null;
-  // Conservatively charge the whole existing request, including transfer and
-  // parsing, to the server's remaining window. No browser wall clock is used.
-  const deadline=startedAt+p.remaining_ms;
-  return deadline>performance.now()?{version:p.version,architecture:p.architecture,deadline}:null;
+  // Both clocks debit the full request from the server's window. Some
+  // monotonic clocks pause across OS sleep; wall time may jump or roll back.
+  const receivedAt=readBridgePreviewClock();
+  const preview={version:p.version,architecture:p.architecture,remainingMs:p.remaining_ms,startedAt,receivedAt};
+  return bridgePreviewRemaining(preview,receivedAt,startedAt)>0?preview:null;
 }
 
 export function IncusHostSetup({onDiscoveryHint}) {
   const [targets, setTargets]=useState([]), [id,setID]=useState(""), [review,setReview]=useState(null), [message,setMessage]=useState(""), [busy,setBusy]=useState(false), [approved,setApproved]=useState(false);
-  const token=useRef(null), active=useRef(null);
-  useEffect(()=>()=>{active.current?.abort();active.current=null;},[]);
+  const token=useRef(null), active=useRef(null), previewEpoch=useRef(0);
+  useEffect(()=>{
+    const restored=event=>{
+      if(!event.persisted)return;
+      // Also fence a preview whose request began before a BFCache restore.
+      previewEpoch.current++;
+      setReview(current=>current?.bridgePreview?{...current,bridgePreview:null}:current);
+    };
+    window.addEventListener("pageshow",restored);
+    return ()=>{
+      active.current?.abort();active.current=null;
+      window.removeEventListener("pageshow",restored);
+    };
+  },[]);
   const target=targets.find(t=>t.target_id===id);
   const held=target?.unresolved_installation_hold===true;
   const preview=review?.bridgePreview;
   useEffect(()=>{
     if(!preview)return;
-    const expire=()=>setReview(current=>current?.bridgePreview===preview?{...current,bridgePreview:null}:current);
-    const check=()=>{if(performance.now()>=preview.deadline)expire();};
-    const timer=setTimeout(expire,Math.max(0,preview.deadline-performance.now()));
+    let previous=preview.receivedAt;
+    let timer, expired=false;
+    function check() {
+      clearTimeout(timer);
+      if(expired)return;
+      const now=readBridgePreviewClock(), remaining=bridgePreviewRemaining(preview,now,previous);
+      if(remaining<=0){
+        expired=true;
+        setReview(current=>current?.bridgePreview===preview?{...current,bridgePreview:null}:current);
+        return;
+      }
+      previous=now;
+      // A visible tab may resume without a focus or visibility event.
+      timer=setTimeout(check,Math.min(remaining,1000));
+    }
     window.addEventListener("focus",check);
     document.addEventListener("visibilitychange",check);
+    check();
     return ()=>{
       clearTimeout(timer);
       window.removeEventListener("focus",check);
       document.removeEventListener("visibilitychange",check);
     };
   },[preview]);
-  const showPreview=!held&&preview&&performance.now()<preview.deadline;
+  const showPreview=!held&&preview&&bridgePreviewRemaining(preview,readBridgePreviewClock(),preview.receivedAt)>0;
   const profile=review?.connector_profile;
   const matchedProfile=!held&&review?.report.state==="configured"&&review.connector_route==="authenticated_same_daemon"&&
     typeof profile==="string"&&/^[A-Za-z0-9_-]{1,64}$/.test(profile)&&profile===target?.connector_profile?profile:"";
@@ -75,7 +114,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
     let body=action==="list"?null:{target_id:id,action,...(change?{review_digest:review.review_digest,confirm_install:true}:{})};
     setReview(null);
     try{
-      const startedAt=performance.now();
+      const epoch=previewEpoch.current, startedAt=readBridgePreviewClock();
       const response=await fetch("/admin/api/v1/incus-setup",{method:body?"POST":"GET",signal:controller.signal,redirect:"error",cache:"no-store",credentials:"omit",headers:{Authorization:"Bearer "+secret,Accept:"application/json",...(body?{"Content-Type":"application/json"}:{})},...(body?{body:JSON.stringify(body)}:{})});
       const data=await response.json();
       if(active.current!==controller)return;
@@ -101,7 +140,9 @@ export function IncusHostSetup({onDiscoveryHint}) {
       // Inspection can discover a hold the list has not seen; only a new
       // explicit target list can clear it.
       if(data.unresolved_installation_hold===true)latchHold(body.target_id);
-      setReview({...data,bridgePreview:bridgePreviewFrom(data,startedAt)});
+      const bridgePreview=epoch===previewEpoch.current?bridgePreviewFrom(data,startedAt):null;
+      delete data.bridge_dependency_preview;
+      setReview({...data,bridgePreview});
     }catch(e){if(active.current===controller)setMessage(change?"Outcome unknown. Reload target status, then inspect. Do not replay a lost request.":String(e.message));}
     finally{clearTimeout(timer);if(active.current===controller){active.current=null;setBusy(false);}}
   }

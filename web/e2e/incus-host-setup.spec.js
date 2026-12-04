@@ -347,3 +347,54 @@ test("a reviewed bridge package is read-only, expires and never trusts the APT h
   await expect(reviewed).toHaveCount(0);
   await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
 });
+
+test("the reviewed bridge candidate fails closed on sleep, rollback and BFCache restore",async({page})=>{
+  let inspections=0;
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[target]}});
+    expect(route.request().postDataJSON()).toEqual({target_id:"testhost",action:"inspect"});
+    inspections++;
+    return route.fulfill({json:{target_id:"testhost",review_digest:"",
+      report:{outcome:"observed",state:"pristine_missing_dnsmasq",placement_eligible:false},
+      bridge_dependency_preview:{status:"verified_candidate_pending_package_state",package:"dnsmasq-base",
+        version:"2.91-1+deb13u2",architecture:"amd64",remaining_ms:120000}}});
+  });
+  const panel=await open(page);
+  await page.evaluate(()=>{
+    const start=Date.now(), frozen=performance.now();
+    let wall=start;
+    Object.defineProperty(performance,"now",{value:()=>frozen,configurable:true});
+    Object.defineProperty(Date,"now",{value:()=>wall,configurable:true});
+    window.setBridgeFixtureWall=(offset,eventName="focus")=>{
+      wall=start+offset;
+      if(eventName==="pageshow")window.dispatchEvent(new PageTransitionEvent("pageshow",{persisted:true}));
+      else window.dispatchEvent(new Event(eventName));
+    };
+  });
+  const reviewed=panel.getByText(/Reviewed Debian candidate:/);
+  await inspect(panel);
+  await expect(reviewed).toBeVisible();
+  await page.evaluate(()=>window.setBridgeFixtureWall(121000));
+  await expect(reviewed).toHaveCount(0);
+
+  await page.evaluate(()=>window.setBridgeFixtureWall(0));
+  await inspect(panel);
+  await expect(reviewed).toBeVisible();
+  await page.evaluate(()=>window.setBridgeFixtureWall(30000));
+  await expect(reviewed).toBeVisible();
+  // This rollback is still after request start, but before a seen wall value.
+  await page.evaluate(()=>window.setBridgeFixtureWall(1000));
+  await expect(reviewed).toHaveCount(0);
+
+  await inspect(panel);
+  await expect(reviewed).toBeVisible();
+  await page.evaluate(()=>window.setBridgeFixtureWall(1000,"pageshow"));
+  await expect(reviewed).toHaveCount(0);
+
+  await inspect(panel);
+  await expect(reviewed).toBeVisible();
+  await page.evaluate(()=>window.setBridgeFixtureWall(NaN));
+  await expect(reviewed).toHaveCount(0);
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  expect(inspections).toBe(4);
+});
