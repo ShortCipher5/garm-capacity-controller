@@ -24,11 +24,12 @@ type heldBridgePackageArchive struct {
 	state *bridgePackageArchiveState
 }
 type bridgePackageArchiveState struct {
-	mu       sync.Mutex
-	file     *os.File
-	review   BridgeDependencyReview
-	stagedAt time.Time
-	deadline time.Time
+	mu         sync.Mutex
+	file       *os.File
+	review     BridgeDependencyReview
+	stagedAt   time.Time
+	deadline   time.Time
+	originDone <-chan struct{}
 }
 
 // stageBridgePackageArchive borrows source for the call. It neither closes it
@@ -138,7 +139,7 @@ func stageBridgePackageArchiveAt(ctx context.Context, source *os.File, review Br
 		return empty, errBridgePackageArchive
 	}
 	reader = -1
-	return heldBridgePackageArchive{state: &bridgePackageArchiveState{file: f, review: review, stagedAt: finish, deadline: deadline}}, nil
+	return heldBridgePackageArchive{state: &bridgePackageArchiveState{file: f, review: review, stagedAt: finish, deadline: deadline, originDone: ctx.Done()}}, nil
 }
 
 func bridgePackageSourceState(f *os.File) (bridgeDPKGDescriptorState, error) {
@@ -180,6 +181,9 @@ func (h heldBridgePackageArchive) close() error {
 // take transfers sole local custody once, within the original inspection and
 // caller deadline. A different or stale inspection burns the candidate. The
 // inspection nonce is not an install approval or durable attempt identity.
+// The final origin cancellation check is the transfer boundary. Cancellation
+// after that boundary cannot revoke a file the receiver now owns; the receiver
+// must apply its own cancellation and authority checks before any later use.
 func (h heldBridgePackageArchive) take(ctx context.Context, expected BridgeDependencyReview) (*os.File, error) {
 	return h.takeAt(ctx, expected, time.Now)
 }
@@ -201,7 +205,14 @@ func (h heldBridgePackageArchive) takeAt(ctx context.Context, expected BridgeDep
 		!bridgePackageArchiveCurrent(ctx, review, now, h.state.stagedAt, h.state.deadline) {
 		return nil, errors.Join(errBridgePackageArchive, f.Close())
 	}
-	return f, nil
+	// The descriptor is detached at this point, so a refusal burns every alias.
+	// Observe the originating cancellation last, immediately before transfer.
+	select {
+	case <-h.state.originDone:
+		return nil, errors.Join(errBridgePackageArchive, f.Close())
+	default:
+		return f, nil
+	}
 }
 
 // Source-stage and handoff both use the existing two-clock review semantics.

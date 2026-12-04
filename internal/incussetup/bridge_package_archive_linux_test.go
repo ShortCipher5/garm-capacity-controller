@@ -224,3 +224,27 @@ func TestBridgePackageArchiveRefusesDriftAndStaleHandoff(t *testing.T) {
 		})
 	}
 }
+
+func TestBridgePackageArchiveBurnsWhenOriginCancelsAfterStaging(t *testing.T) {
+	data := []byte("synthetic origin cancellation")
+	source, _ := bridgePackageSource(t, data)
+	input := bridgePackageFixture(t, data, false)
+	review := bridgePackageReviewFixture(t, input, strings.Repeat("a", 64))
+	origin, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	held, err := stageBridgePackageArchiveAt(origin, source, review, verifiedBridgeNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.close()
+	alias := held
+	cancel()
+	unrelated, cancelLater := context.WithCancel(t.Context())
+	defer cancelLater()
+	if f, err := held.takeAt(unrelated, review, verifiedBridgeNow); f != nil || err == nil {
+		t.Fatal("new context bypassed originating cancellation")
+	}
+	if f, err := alias.takeAt(unrelated, review, verifiedBridgeNow); f != nil || err == nil {
+		t.Fatal("origin refusal did not burn all aliases")
+	}
+}
