@@ -375,7 +375,7 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/journal") {
 		permit := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/native/executions/"), "/journal")
 		st := o.execs[permit]
-		if st == nil || !st.journalReady {
+		if st == nil || st.journalRecordedAt.IsZero() {
 			w.WriteHeader(503)
 			return
 		}
@@ -385,7 +385,7 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 			DomainID: p.DomainID, PolicyDigest: p.PolicyDigest, NativeName: p.NativeName,
 			ResourceID: st.resourceID, ImageFingerprint: p.Execution.Fingerprint,
 			InitSHA256: strings.Repeat("3", 64), State: "process_tree_exited_unqualified",
-			RecordAt: time.Now().UTC(), GuestNetworkClosed: true, ExitCode: 0,
+			RecordAt: st.journalRecordedAt, GuestNetworkClosed: true, ExitCode: 0,
 		})
 		return
 	}
@@ -1279,7 +1279,7 @@ func TestTier1ActiveProductionWriterEndToEndSharedCapTurnoverAndRecovery(t *test
 		t.Fatal(err)
 	}
 	owner.mu.Lock()
-	owner.execs[recoveredA.Record.Physical.PermitID].journalReady = true
+	owner.execs[recoveredA.Record.Physical.PermitID].journalRecordedAt = completedAt.Add(time.Nanosecond)
 	origEpoch := owner.incarnation
 	owner.incarnation = strings.Repeat("5", 64)
 	owner.mu.Unlock()

@@ -17,6 +17,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 )
 
 func TestStockDeleteCurrentReadAndFencedRetirementRefuseFallbacksBusyStaleAndReplacements(t *testing.T) {
@@ -156,9 +157,23 @@ func TestStockDeleteCurrentReadAndFencedRetirementRefuseFallbacksBusyStaleAndRep
 	if err := f.s.RecordNativeJob(ctx, created.Physical.PermitID, compObs); err != nil {
 		t.Fatal(err)
 	}
+	// A terminal job alone cannot authorize drain without a root journal.
+	if _, err := f.c.RetireFenced(ctx, f.auth, rawHandle); !errors.Is(err, admission.ErrRunnerNotDrained) {
+		t.Fatalf("completed job without journal authorized retirement: %v", err)
+	}
+	journalRecordedAt := compObs.Record().ObservedAt.Add(time.Nanosecond)
 	owner.mu.Lock()
-	owner.journalReady = true
+	owner.journalRecordedAt = journalRecordedAt
 	owner.mu.Unlock()
+
+	firstJournal, err := nativeidentity.ObserveProtectedJournal(ctx, f.c.owner, created.Physical.PermitID)
+	if err != nil || !firstJournal.Valid() || !firstJournal.Record().RecordAt.Equal(journalRecordedAt) {
+		t.Fatalf("fixture did not serve the expected retained journal: %v", err)
+	}
+	secondJournal, err := nativeidentity.ObserveProtectedJournal(ctx, f.c.owner, created.Physical.PermitID)
+	if err != nil || !secondJournal.Valid() || secondJournal.Record() != firstJournal.Record() {
+		t.Fatalf("repeated authenticated GET changed the fixture journal: %v", err)
+	}
 
 	// 4. Same-name replacement on live host is refused by StockDeleteCurrentRead before STOP/DELETE.
 	for _, drift := range []struct {
