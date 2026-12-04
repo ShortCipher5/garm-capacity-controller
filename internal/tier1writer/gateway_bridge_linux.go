@@ -90,6 +90,9 @@ func (b *GatewayStockBridge) GetStockProvider(ctx context.Context, rawHandle str
 	}
 	inst, err := b.client.GetStockProvider(ctx, rawHandle, authority)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return common.ProviderInstance{}, gateway.ErrNotFound
+		}
 		return common.ProviderInstance{}, gateway.ErrUnavailable
 	}
 	return inst, nil

@@ -169,6 +169,45 @@ func NewActiveNativeStockHandler(base *Handler, active NativeStockService, scope
 	return h, nil
 }
 
+// NewStandaloneActiveNativeStockHandler mounts an active Tier 1 writer RPC
+// bridge behind /v1/stock/native-original/{create,get,list,delete} without
+// constructing or requiring an offline gateway.Facade or local SQLite ledger.
+func NewStandaloneActiveNativeStockHandler(active NativeStockService, scopes []StockScope, reservedFingerprints []string) (*StockHandler, error) {
+	if active == nil || len(scopes) == 0 {
+		return nil, ErrConfiguration
+	}
+	occupied := map[string]bool{}
+	for _, fp := range reservedFingerprints {
+		if fp == "" {
+			continue
+		}
+		raw, err := hex.DecodeString(fp)
+		if err != nil || len(raw) != 32 || hex.EncodeToString(raw) != fp {
+			return nil, ErrConfiguration
+		}
+		occupied[fp] = true
+	}
+	h := &StockHandler{native: active, scopes: map[string]StockScope{}, inFlight: make(chan struct{}, 64)}
+	for _, s := range scopes {
+		raw, err := hex.DecodeString(s.ClientFingerprint)
+		if err != nil || len(raw) != 32 || hex.EncodeToString(raw) != s.ClientFingerprint || occupied[s.ClientFingerprint] || s.Controller == "" || s.PoolID == "" || s.ProviderName == "" {
+			return nil, ErrConfiguration
+		}
+		if _, exists := h.scopes[s.ClientFingerprint]; exists {
+			return nil, ErrConfiguration
+		}
+		auth := admission.StockProviderAuthority{
+			Controller: s.Controller, PoolID: s.PoolID,
+			ProviderName: s.ProviderName, ClientFingerprint: s.ClientFingerprint,
+		}
+		if !active.AuthorizesStockAuthority(auth) {
+			return nil, ErrConfiguration
+		}
+		h.scopes[s.ClientFingerprint] = s
+	}
+	return h, nil
+}
+
 func (h *StockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")

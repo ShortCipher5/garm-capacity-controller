@@ -42,6 +42,7 @@ var (
 	ErrGrantsPaused       = errors.New("tier1 writer new grant issuance paused")
 	ErrUnresolvedHandover = errors.New("tier1 writer handover blocked by unresolved mutations")
 	ErrDenied             = errors.New("tier1 writer admission denied")
+	ErrNotFound           = errors.New("tier1 writer instance not found")
 )
 
 type MutationHeader struct {

@@ -125,6 +125,8 @@ func (c *Client) doJSON(ctx context.Context, method, route string, in, out any) 
 			return ErrUnauthorized
 		case http.StatusForbidden:
 			return ErrForbidden
+		case http.StatusNotFound:
+			return ErrNotFound
 		case http.StatusUnprocessableEntity:
 			return ErrDenied
 		case http.StatusConflict:

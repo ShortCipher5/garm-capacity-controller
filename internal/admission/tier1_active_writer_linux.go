@@ -51,23 +51,25 @@ type Tier1HandoverReceipt struct {
 // Tier1ActiveStatusReport is the operator-facing read-only status view of the
 // canonical active Tier 1 ledger and writer authority.
 type Tier1ActiveStatusReport struct {
-	State                 string                `json:"state"`
-	Activated             bool                  `json:"activated"`
-	Fenced                bool                  `json:"fenced"`
-	HandoverPending       bool                  `json:"handover_pending"`
-	GrantsPaused          bool                  `json:"grants_paused"`
-	Generation            uint64                `json:"generation"`
-	AuthorityID           string                `json:"authority_id,omitempty"`
-	LineageID             string                `json:"lineage_id,omitempty"`
-	ControllerID          string                `json:"controller_id,omitempty"`
-	QualificationID       string                `json:"qualification_id,omitempty"`
-	AuditSequence         int64                 `json:"audit_sequence"`
-	PendingOperationCount int                   `json:"pending_operation_count"`
-	UnresolvedCreateCount int                   `json:"unresolved_create_count"`
-	HeldChargeCount       int                   `json:"held_charge_count"`
-	ActiveGrantCount      int                   `json:"active_grant_count"`
-	GroupCharged          map[string]int64      `json:"group_charged,omitempty"`
-	PendingHandover       *Tier1HandoverReceipt `json:"pending_handover,omitempty"`
+	State                     string                `json:"state"`
+	Activated                 bool                  `json:"activated"`
+	Fenced                    bool                  `json:"fenced"`
+	HandoverPending           bool                  `json:"handover_pending"`
+	GrantsPaused              bool                  `json:"grants_paused"`
+	Generation                uint64                `json:"generation"`
+	AuthorityID               string                `json:"authority_id,omitempty"`
+	LineageID                 string                `json:"lineage_id,omitempty"`
+	ControllerID              string                `json:"controller_id,omitempty"`
+	QualificationID           string                `json:"qualification_id,omitempty"`
+	AuditSequence             int64                 `json:"audit_sequence"`
+	PendingOperationCount     int                   `json:"pending_operation_count"`
+	UnresolvedCreateCount     int                   `json:"unresolved_create_count"`
+	UnresolvedDispatchCount   int                   `json:"unresolved_dispatch_count"`
+	UnresolvedRetirementCount int                   `json:"unresolved_retirement_count"`
+	HeldChargeCount           int                   `json:"held_charge_count"`
+	ActiveGrantCount          int                   `json:"active_grant_count"`
+	GroupCharged              map[string]int64      `json:"group_charged,omitempty"`
+	PendingHandover           *Tier1HandoverReceipt `json:"pending_handover,omitempty"`
 }
 
 func tier1RoleAuthorized(act Tier1ActivationRecord, role Tier1WriterRole, callerFP string) bool {
@@ -682,13 +684,15 @@ func (s *SQLiteStore) InspectActiveTier1Status(ctx context.Context) (Tier1Active
 		if err := tx.QueryRow("SELECT COALESCE(max(sequence),0) FROM audit").Scan(&out.AuditSequence); err != nil {
 			return err
 		}
-		pendingOps, unresolvedCreates, _, _, err := countUnresolvedMutationsTx(tx)
+		pendingOps, unresolvedCreates, unresolvedDispatches, unresolvedRetirements, err := countUnresolvedMutationsTx(tx)
 		if err != nil {
 			return err
 		}
 		out.PendingOperationCount = pendingOps
 		out.UnresolvedCreateCount = unresolvedCreates
-		if pendingOps > 0 && out.State == "active" {
+		out.UnresolvedDispatchCount = unresolvedDispatches
+		out.UnresolvedRetirementCount = unresolvedRetirements
+		if (pendingOps > 0 || unresolvedCreates > 0 || unresolvedDispatches > 0 || unresolvedRetirements > 0) && out.State == "active" {
 			out.State = "pending_outcome"
 		}
 		if err := tx.QueryRow(`SELECT COUNT(*) FROM reservations r LEFT JOIN releases rel ON rel.request_key=r.request_key WHERE rel.request_key IS NULL`).Scan(&out.HeldChargeCount); err != nil {
