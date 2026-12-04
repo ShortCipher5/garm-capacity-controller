@@ -4,12 +4,18 @@ package tier1writer
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
 	common "github.com/cloudbase/garm-provider-common/params"
 )
 
@@ -34,11 +40,11 @@ func TestGatewayCreateDurablySerializesChangedAndIdenticalOperation(t *testing.T
 	second, _ := openingGatewayCreateFixture(t, f)
 	defer second.Close()
 	ctx := t.Context()
-	id := DeterministicOperationID("fixture-create", "same request id")
 	subjects := []admission.Tier1GatewayCreateIdentity{
 		{Authority: f.authA, RunnerName: "runner-one", StockCommandDigest: strings.Repeat("a", 64)},
-		{Authority: f.authB, RunnerName: "runner-two", StockCommandDigest: strings.Repeat("b", 64)},
+		{Authority: f.authA, RunnerName: "runner-one", StockCommandDigest: strings.Repeat("b", 64)},
 	}
+	id := admission.Tier1GatewayCreateOperationID(subjects[0].Authority, subjects[0].RunnerName)
 	stores := []*admission.SQLiteStore{s, second}
 	type result struct {
 		index int
@@ -97,8 +103,8 @@ func TestGatewayCreateOrphanSurvivesRestartAndBlocksUnprovedRecovery(t *testing.
 	f := setupActiveTier1Fixture(t)
 	s, act := openingGatewayCreateFixture(t, f)
 	ctx := t.Context()
-	op := DeterministicOperationID("fixture-create", "lose response before native dispatch")
 	id := admission.Tier1GatewayCreateIdentity{Authority: f.authA, RunnerName: "runner-orphaned", StockCommandDigest: strings.Repeat("a", 64)}
+	op := admission.Tier1GatewayCreateOperationID(id.Authority, id.RunnerName)
 	attempt, err := s.BeginActiveTier1GatewayCreate(ctx, op, 1, act.Spec.GatewayClientLeaf, id)
 	if err != nil {
 		_ = s.Close()
@@ -164,5 +170,114 @@ func TestGatewayCreateFingerprintBindsFullStockCommandAndExactAuthority(t *testi
 	authority.PoolID = "different-pool"
 	if _, err := gatewayCreateIdentity(boot, authority); err == nil {
 		t.Fatal("different pool scope accepted")
+	}
+}
+
+func TestGatewayCreateAlternateIDCannotCompeteOrAdoptHistoryAfterReopen(t *testing.T) {
+	f := setupActiveTier1Fixture(t)
+	s, act := openingGatewayCreateFixture(t, f)
+	ctx := t.Context()
+	id := admission.Tier1GatewayCreateIdentity{Authority: f.authA, RunnerName: "runner-exact-id", StockCommandDigest: strings.Repeat("a", 64)}
+	a := admission.Tier1GatewayCreateOperationID(id.Authority, id.RunnerName)
+	if a != DeterministicOperationID("gw-create", id.Authority.Controller+"\x00"+id.Authority.PoolID+"\x00"+id.RunnerName) {
+		t.Fatal("gateway CREATE wire operation ID changed")
+	}
+	b := DeterministicOperationID("fixture", "noncanonical competing operation")
+	other, _ := openingGatewayCreateFixture(t, f)
+	start := make(chan struct{})
+	alternate := make(chan error, 1)
+	go func() {
+		<-start
+		_, err := other.BeginActiveTier1GatewayCreate(ctx, b, 1, act.Spec.GatewayClientLeaf, id)
+		alternate <- err
+	}()
+	close(start)
+	_, originalErr := s.BeginActiveTier1GatewayCreate(ctx, a, 1, act.Spec.GatewayClientLeaf, id)
+	alternateErr := <-alternate
+	if err := errors.Join(s.Close(), other.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if originalErr != nil || !errors.Is(alternateErr, admission.ErrTier1OperationConflict) {
+		t.Fatalf("canonical admission=%v, alternate admission=%v", originalErr, alternateErr)
+	}
+
+	// Model an already committed canonical A alongside stale pending B from
+	// an older, permissive journal. This fixtures journal lookup only; the
+	// existing full owner-stack lost-ACK scenario exercises physical proof.
+	h, err := stockhandle.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string]string{"original_handle": h.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite3", f.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `INSERT INTO tier1_writer_operations
+ (operation_id,generation,role,caller_fingerprint,op_kind,request_digest,expected_sequence,state,response_json,response_hash,audit_sequence,created_at,completed_at)
+ SELECT ?,generation,role,caller_fingerprint,op_kind,request_digest,expected_sequence,state,response_json,response_hash,audit_sequence,created_at,completed_at
+ FROM tier1_writer_operations WHERE operation_id=?`, b, a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE tier1_writer_operations SET state='committed',response_json=?,response_hash=?,
+ audit_sequence=(SELECT max(sequence) FROM audit),completed_at=? WHERE operation_id=?`,
+		string(raw), fmt.Sprintf("%x", sha256.Sum256(raw)), time.Now().UTC().Format(time.RFC3339Nano), a); err != nil {
+		t.Fatal(err)
+	}
+	reopened, _ := openingGatewayCreateFixture(t, f)
+	defer reopened.Close()
+	if _, err := reopened.BeginActiveTier1GatewayCreate(ctx, a, 1, act.Spec.GatewayClientLeaf, id); !errors.Is(err, admission.ErrTier1HistoricalGatewayCreate) {
+		t.Fatalf("canonical A not retained historically after reopen: %v", err)
+	}
+	if _, err := reopened.BeginActiveTier1GatewayCreate(ctx, b, 1, act.Spec.GatewayClientLeaf, id); !errors.Is(err, admission.ErrTier1OperationConflict) {
+		t.Fatalf("noncanonical persisted B adopted after reopen: %v", err)
+	}
+	if err := reopened.ReconcileActiveTier1GatewayCreate(ctx, 1, act.Spec.GatewayClientLeaf, id, h.String()); err != nil {
+		t.Fatalf("exact required A history refused or looked up stale B: %v", err)
+	}
+	h2, err := stockhandle.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.ReconcileActiveTier1GatewayCreate(ctx, 1, act.Spec.GatewayClientLeaf, id, h2.String()); !errors.Is(err, admission.ErrTier1OperationConflict) {
+		t.Fatalf("substituted original handle accepted: %v", err)
+	}
+	var state, response string
+	if err := db.QueryRowContext(ctx, "SELECT state,response_json FROM tier1_writer_operations WHERE operation_id=?", b).Scan(&state, &response); err != nil ||
+		state != "pending" || response != "{}" {
+		t.Fatalf("alternate B was changed: %q %q %v", state, response, err)
+	}
+}
+
+func TestGatewayCreateJournalRequiresActualWriterIdentityPin(t *testing.T) {
+	f := setupActiveTier1Fixture(t)
+	unpinned, err := admission.OpenActiveTier1UnactivatedSQLite(t.Context(), f.dbPath, f.idPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unpinned.Close()
+	s, act := openingGatewayCreateFixture(t, f)
+	defer s.Close()
+	id := admission.Tier1GatewayCreateIdentity{Authority: f.authA, RunnerName: "runner-pinned", StockCommandDigest: strings.Repeat("a", 64)}
+	op := admission.Tier1GatewayCreateOperationID(id.Authority, id.RunnerName)
+	if !unpinned.ActiveTier1WriterBound() {
+		t.Fatal("fixture did not open the migrated v33 journal")
+	}
+	if _, err := unpinned.BeginActiveTier1GatewayCreate(t.Context(), op, 1, act.Spec.GatewayClientLeaf, id); !errors.Is(err, admission.ErrTier1WriterAuthority) {
+		t.Fatalf("unbound SQLite handle admitted gateway CREATE: %v", err)
+	}
+	attempt, err := s.BeginActiveTier1GatewayCreate(t.Context(), op, 1, act.Spec.GatewayClientLeaf, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unpinned.CompleteActiveTier1GatewayCreate(t.Context(), attempt, "unused"); !errors.Is(err, admission.ErrUncertain) {
+		t.Fatalf("unbound SQLite handle completed active operation: %v", err)
+	}
+	if err := unpinned.ReconcileActiveTier1GatewayCreate(t.Context(), 1, act.Spec.GatewayClientLeaf, id, "unused"); !errors.Is(err, admission.ErrTier1WriterAuthority) {
+		t.Fatalf("unbound SQLite handle reconciled active operation: %v", err)
 	}
 }

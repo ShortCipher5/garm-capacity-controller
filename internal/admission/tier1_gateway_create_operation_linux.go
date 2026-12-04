@@ -29,6 +29,19 @@ type Tier1GatewayCreateIdentity struct {
 	StockCommandDigest string                 `json:"stock_command_digest"`
 }
 
+// Tier1GatewayCreateOperationID preserves the gateway's original wire namespace.
+// Controller and pool are taken from the exact activated provider authority,
+// and runnerName is the exact bootstrap name used by the lower stock request.
+// NUL separators cannot occur inside a component.
+func Tier1GatewayCreateOperationID(authority StockProviderAuthority, runnerName string) string {
+	for _, part := range []string{authority.Controller, authority.PoolID, runnerName} {
+		if part == "" || len(part) > 512 || strings.ContainsAny(part, "\x00\r\n") {
+			return ""
+		}
+	}
+	return evidenceDigest([]byte("tier1-op-id/v1\x00gw-create\x00" + authority.Controller + "\x00" + authority.PoolID + "\x00" + runnerName))
+}
+
 func (i Tier1GatewayCreateIdentity) digest() string {
 	if i.RunnerName == "" || len(i.RunnerName) > 512 || strings.ContainsAny(i.RunnerName, "\x00\r\n") ||
 		!nonZeroDigest(i.StockCommandDigest) {
@@ -116,6 +129,11 @@ func (a tier1GatewayCreateJournalRow) historical() bool {
 	return err == nil
 }
 
+func (a tier1GatewayCreateJournalRow) hasOriginal(original string) bool {
+	raw, err := json.Marshal(tier1GatewayCreateHistoricalReceipt{OriginalHandle: original})
+	return err == nil && string(raw) == a.response
+}
+
 // BeginActiveTier1GatewayCreate commits a durable pending envelope before the
 // only admitted caller may invoke native CREATE. Neither an identical retry,
 // an altered request, nor restart gives another caller a dispatch capability.
@@ -123,8 +141,11 @@ func (s *SQLiteStore) BeginActiveTier1GatewayCreate(ctx context.Context, opID st
 	var none Tier1GatewayCreateAttempt
 	env := Tier1WriterEnvelope{OperationID: opID, Generation: generation, Role: Tier1RoleGateway,
 		CallerFingerprint: caller, OpKind: tier1GatewayCreateKind, RequestDigest: id.digest()}
-	if s == nil || ctx == nil || ctx.Err() != nil || !s.ActiveTier1WriterBound() || validateWriterEnvelope(env) != nil {
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.ActiveTier1WriterBound() || s.writerAuthorityID == "" || validateWriterEnvelope(env) != nil {
 		return none, ErrTier1WriterAuthority
+	}
+	if opID != Tier1GatewayCreateOperationID(id.Authority, id.RunnerName) {
+		return none, ErrTier1OperationConflict
 	}
 	var created time.Time
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
@@ -181,8 +202,8 @@ func (s *SQLiteStore) BeginActiveTier1GatewayCreate(ctx context.Context, opID st
 // Neither an unverified reply nor a different handle can complete the row.
 func (s *SQLiteStore) CompleteActiveTier1GatewayCreate(ctx context.Context, attempt Tier1GatewayCreateAttempt, original string) (int64, error) {
 	a := attempt.state
-	if a == nil || a.store != s || s == nil || ctx == nil || ctx.Err() != nil || !s.ActiveTier1WriterBound() ||
-		!a.used.CompareAndSwap(false, true) {
+	if a == nil || a.store != s || s == nil || ctx == nil || ctx.Err() != nil || !s.ActiveTier1WriterBound() || s.writerAuthorityID == "" ||
+		a.env.OperationID != Tier1GatewayCreateOperationID(a.subject.Authority, a.subject.RunnerName) || !a.used.CompareAndSwap(false, true) {
 		return 0, ErrUncertain
 	}
 	var seq int64
@@ -212,12 +233,15 @@ func (s *SQLiteStore) CompleteActiveTier1GatewayCreate(ctx context.Context, atte
 
 // ReconcileActiveTier1GatewayCreate records the already recovered original on
 // the existing exact recovery path. It performs no native action or redispatch.
-// The lower guarded lineage must independently prove the original, and there
-// must be only one exact pending envelope. No row is needed for older paths.
+// The lower guarded lineage must independently prove the original. Recovery
+// addresses only this subject's canonical CREATE operation ID, with no search
+// for other rows that happen to carry the same request digest.
 func (s *SQLiteStore) ReconcileActiveTier1GatewayCreate(ctx context.Context, generation uint64, caller string, id Tier1GatewayCreateIdentity, original string) error {
-	env := Tier1WriterEnvelope{Generation: generation, Role: Tier1RoleGateway, CallerFingerprint: caller,
+	env := Tier1WriterEnvelope{OperationID: Tier1GatewayCreateOperationID(id.Authority, id.RunnerName),
+		Generation: generation, Role: Tier1RoleGateway, CallerFingerprint: caller,
 		OpKind: tier1GatewayCreateKind, RequestDigest: id.digest()}
-	if s == nil || ctx == nil || ctx.Err() != nil || !s.ActiveTier1WriterBound() || env.RequestDigest == "" {
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.ActiveTier1WriterBound() || s.writerAuthorityID == "" ||
+		validateWriterEnvelope(env) != nil {
 		return ErrTier1WriterAuthority
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
@@ -228,35 +252,28 @@ func (s *SQLiteStore) ReconcileActiveTier1GatewayCreate(ctx context.Context, gen
 		if err := tier1GatewayCreateAuthorized(act, auth, env, id); err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, tier1GatewayCreateSelect+` WHERE generation=? AND role=? AND caller_fingerprint=?
- AND op_kind=? AND request_digest=? AND state='pending' LIMIT 2`, generation, string(Tier1RoleGateway),
-			caller, tier1GatewayCreateKind, env.RequestDigest)
-		if err != nil {
+		var row tier1GatewayCreateJournalRow
+		switch err := row.scan(tx.QueryRowContext(ctx, tier1GatewayCreateSelect+" WHERE operation_id=?", env.OperationID)); {
+		case errors.Is(err, sql.ErrNoRows):
+			// Legacy exact recovery stays read-only. There is no canonical
+			// operation to complete; an alternate ID is never adopted.
+			return nil
+		case err != nil:
 			return err
 		}
-		var pending []tier1GatewayCreateJournalRow
-		for rows.Next() {
-			var row tier1GatewayCreateJournalRow
-			if err := row.scan(rows); err != nil {
-				rows.Close()
-				return err
+		if !row.matches(env) {
+			return ErrTier1OperationConflict
+		}
+		if row.historical() {
+			if !row.hasOriginal(original) {
+				return ErrTier1OperationConflict
 			}
-			pending = append(pending, row)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-		if len(pending) == 0 {
 			return nil
 		}
-		if len(pending) != 1 || !nonZeroDigest(pending[0].operationID) || pending[0].expectedSeq != 0 || !pending[0].pending() {
+		if !row.pending() {
 			return ErrUncertain
 		}
-		_, err = s.sealTier1GatewayCreateTx(ctx, tx, auth, pending[0], id, original)
+		_, err = s.sealTier1GatewayCreateTx(ctx, tx, auth, row, id, original)
 		return err
 	})
 }

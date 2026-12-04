@@ -303,6 +303,10 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 			writeError(w, http.StatusBadRequest, "bad_request", "invalid guarded CREATE request")
 			return true
 		}
+		if req.OperationID != admission.Tier1GatewayCreateOperationID(subject.Authority, subject.RunnerName) {
+			mapAdmissionError(w, admission.ErrTier1OperationConflict)
+			return true
+		}
 		attempt, err := s.store.BeginActiveTier1GatewayCreate(r.Context(), req.OperationID, req.Generation, peerFP, subject)
 		if err != nil {
 			switch {
@@ -351,14 +355,18 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 			writeError(w, http.StatusForbidden, "scope_forbidden", "pool authority not activated")
 			return true
 		}
+		subject, err := gatewayCreateIdentity(req.Bootstrap, req.Authority)
+		if err != nil || admission.Tier1GatewayCreateOperationID(subject.Authority, subject.RunnerName) == "" {
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid guarded recovery request")
+			return true
+		}
 		rec, err := ns.RecoverStockProviderCreate(r.Context(), req.Bootstrap, req.Authority)
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "recovery_unavailable", "guarded CREATE unresolved; charge retained")
 			return true
 		}
-		subject, err := gatewayCreateIdentity(req.Bootstrap, req.Authority)
 		original := rec.Handle.Handle.String()
-		if err != nil || original == "" || s.store.ReconcileActiveTier1GatewayCreate(r.Context(), req.Generation, peerFP, subject, original) != nil {
+		if original == "" || s.store.ReconcileActiveTier1GatewayCreate(r.Context(), req.Generation, peerFP, subject, original) != nil {
 			writeError(w, http.StatusServiceUnavailable, "recovery_unavailable", "exact CREATE outcome unresolved; charge retained")
 			return true
 		}
