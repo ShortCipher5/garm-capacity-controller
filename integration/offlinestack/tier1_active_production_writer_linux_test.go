@@ -1113,16 +1113,26 @@ func TestTier1ActiveProductionWriterEndToEndSharedCapTurnoverAndRecovery(t *test
 	owner.dropNextStartACK = true
 	owner.mu.Unlock()
 
+	toolOS, toolArch, toolURL := string(common.Linux), string(common.Amd64), "https://stock.invalid/runner-linux-x64.tar.gz"
 	bootA := common.BootstrapInstance{
 		Name: "runner-a", PoolID: tier1PoolA, Flavor: "small", Image: "prebuilt",
 		OSType: common.Linux, OSArch: common.Amd64, JitConfigEnabled: true,
 		MetadataURL: "https://stock.invalid/api/v1/metadata", InstanceToken: "instance-secret",
+		RepoURL: "https://github.com/example/private-repo-a", CallbackURL: "https://stock.invalid/api/v1/callbacks",
+		Tools: []common.RunnerApplicationDownload{{OS: &toolOS, Architecture: &toolArch, DownloadURL: &toolURL}},
 	}
-	if _, err := rpcClientA.CreateNativeStockProvider(ctx, bootA); err == nil {
+	if _, err := gateway.StockCommandDigest(tier1Controller, authA.ProviderName, bootA); err != nil {
+		t.Fatalf("invalid synthetic stock bootstrap: %v", err)
+	}
+	_, createErr := rpcClientA.CreateNativeStockProvider(ctx, bootA)
+	if createErr == nil {
 		t.Fatal("expected CREATE error on dropped START ACK")
 	}
-	if owner.createCalls != 1 || owner.startCalls != 1 {
-		t.Fatalf("expected exactly 1 CREATE and 1 START attempt, got create=%d start=%d", owner.createCalls, owner.startCalls)
+	owner.mu.Lock()
+	createCalls, startCalls, dropStillArmed := owner.createCalls, owner.startCalls, owner.dropNextStartACK
+	owner.mu.Unlock()
+	if createCalls != 1 || startCalls != 1 || dropStillArmed {
+		t.Fatalf("expected exactly one CREATE and START with the intentional ACK drop consumed: create=%d start=%d armed=%v err=%v", createCalls, startCalls, dropStillArmed, createErr)
 	}
 	stPending, err := opClient.Status(ctx)
 	if err != nil || stPending.State != "pending_outcome" || stPending.HeldChargeCount != 1 || stPending.UnresolvedCreateCount != 1 {
