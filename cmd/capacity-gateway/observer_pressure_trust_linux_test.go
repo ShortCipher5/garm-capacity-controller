@@ -42,14 +42,16 @@ func pressureReviewerFixtureDER(t *testing.T, public ed25519.PublicKey) []byte {
 func pressureTrustInputFixture(t *testing.T) (observerPressureTrustInput, observerPressureTrustPins) {
 	t.Helper()
 	c := observerPressureFixture(t, "test", "192.0.2.10", 10)
-	return observerPressureTrustInput{
-			host: c.host, monitoring: c.monitoring, transport: c.transport,
-			enrollmentReviewerFile: writePressureReviewerFixture(t, pressureReviewerFixtureDER(t, c.enrollmentReviewer), 0600),
-			observerReviewerFile:   writePressureReviewerFixture(t, pressureReviewerFixtureDER(t, c.observerReviewer), 0600),
-		}, observerPressureTrustPins{
-			enrollmentReviewer: observerPressureReviewerPin(c.enrollmentReviewer),
-			observerReviewer:   observerPressureReviewerPin(c.observerReviewer),
-		}
+	in := observerPressureTrustInput{
+		host: c.host, monitoring: c.monitoring, transport: c.transport,
+		enrollmentReviewerFile: writePressureReviewerFixture(t, pressureReviewerFixtureDER(t, c.enrollmentReviewer), 0600),
+		observerReviewerFile:   writePressureReviewerFixture(t, pressureReviewerFixtureDER(t, c.observerReviewer), 0600),
+	}
+	pins := observerPressureTrustPins{
+		enrollmentReviewer: observerPressureReviewerPin(c.enrollmentReviewer),
+		observerReviewer:   observerPressureReviewerPin(c.observerReviewer),
+	}
+	return in, pins
 }
 
 func TestObserverPressureTrustLoadsOnlySpecifiedPublicRoleKeys(t *testing.T) {
