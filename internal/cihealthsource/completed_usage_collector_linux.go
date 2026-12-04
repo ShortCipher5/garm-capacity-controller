@@ -88,6 +88,14 @@ func completedCollectionLive(ctx context.Context) bool {
 	return !bounded || time.Now().Before(due)
 }
 
+// Collect runs one bounded completed-job usage collection and attaches the
+// verified projection to the private sidecar. One collector processes at most
+// one job at a time within the 20-second deadline and 120-sample bound. Stock
+// collectors without a qualified custody matrix stay fail-closed.
+func (c *completedJobCollector) Collect(ctx context.Context, cursor cihealth.HistoryCursor, job cihealth.JobKey, rowID string, pageNumber int) cihealth.UsageOmissionReason {
+	return c.collect(ctx, cursor, job, rowID, pageNumber)
+}
+
 func (c *completedJobCollector) collect(ctx context.Context, cursor cihealth.HistoryCursor, job cihealth.JobKey, rowID string, pageNumber int) cihealth.UsageOmissionReason {
 	matrix := c.collectionMatrix()
 	if !matrix.Supports(cihealth.FactProviderOriginJoin) || !matrix.Supports(cihealth.FactProcessEpoch) {
