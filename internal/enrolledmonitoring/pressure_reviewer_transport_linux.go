@@ -22,14 +22,17 @@ const (
 )
 
 // PressureReviewerTransport is deployment-reviewed static input for one role.
-// Address must be a canonical literal endpoint. ServerName is only the TLS
+// Address must be a canonical loopback or RFC 1918 IPv4 endpoint. ServerName
+// is only the TLS
 // reference identity and never a network destination. The private key remains
 // caller-owned. This version takes a standard Ed25519 private key and copies
 // it at construction; no external signing callback can outlive the deadline.
+// RootCertificatesDER must contain reviewed DER CA certificates. They are
+// copied and parsed into an empty pool, never a caller's callbacks or system roots.
 type PressureReviewerTransport struct {
 	Address, ServerName    string
 	ServerSPKI, ClientSPKI string
-	Roots                  *x509.CertPool
+	RootCertificatesDER    [][]byte
 	ClientCertificate      tls.Certificate
 }
 
@@ -89,8 +92,12 @@ func preparePressureReviewerEndpoint(c PressureReviewerTransport) (pressureRevie
 	endpoint, err := netip.ParseAddrPort(c.Address)
 	ip := endpoint.Addr()
 	if err != nil || endpoint.String() != c.Address || endpoint.Port() == 0 || ip.Is4In6() || ip.Zone() != "" ||
-		(!ip.IsGlobalUnicast() && !ip.IsLoopback()) || !validReviewerServerName(c.ServerName) || c.Roots == nil ||
+		!privatePressureReviewerAddress(ip) || !validReviewerServerName(c.ServerName) ||
 		len(c.ClientCertificate.Certificate) == 0 || len(c.ClientCertificate.Certificate) > 8 {
+		return none, false
+	}
+	roots := pressureReviewerRoots(c.RootCertificatesDER)
+	if roots == nil {
 		return none, false
 	}
 	var cert tls.Certificate
@@ -120,7 +127,45 @@ func preparePressureReviewerEndpoint(c PressureReviewerTransport) (pressureRevie
 		return none, false
 	}
 	cert.Leaf = leaf
-	return pressureReviewerEndpoint{c.Address, c.ServerName, server, c.Roots.Clone(), cert}, true
+	return pressureReviewerEndpoint{c.Address, c.ServerName, server, roots, cert}, true
+}
+
+// DNS and public endpoints are intentionally out of scope. Restrict IPv4 to
+// RFC 1918 plus loopback, and IPv6 to loopback. Overlay/CGNAT ranges, ULA,
+// link-local and alternative address encodings require separate review.
+func privatePressureReviewerAddress(ip netip.Addr) bool {
+	return ip.IsValid() && ip.Zone() == "" && !ip.Is4In6() && (ip.IsLoopback() || (ip.Is4() && ip.IsPrivate()))
+}
+
+// Bound parse work and own the data behind every parsed certificate. AddCert
+// has no verification callback; AddCertWithConstraint and system roots cannot
+// enter this private client through its input type.
+func pressureReviewerRoots(anchors [][]byte) *x509.CertPool {
+	const maxCABytes = 16 << 10
+	const maxTotalCABytes = 64 << 10
+	if len(anchors) == 0 || len(anchors) > 8 {
+		return nil
+	}
+	roots := x509.NewCertPool()
+	seen := make(map[[32]byte]bool, len(anchors))
+	total := 0
+	for _, raw := range anchors {
+		if len(raw) == 0 || len(raw) > maxCABytes || len(raw) > maxTotalCABytes-total {
+			return nil
+		}
+		total += len(raw)
+		cert, err := x509.ParseCertificate(bytes.Clone(raw))
+		if err != nil || !cert.BasicConstraintsValid || !cert.IsCA || cert.KeyUsage&x509.KeyUsageCertSign == 0 {
+			return nil
+		}
+		hash := sha256.Sum256(cert.Raw)
+		if seen[hash] {
+			return nil
+		}
+		seen[hash] = true
+		roots.AddCert(cert)
+	}
+	return roots
 }
 
 // The TLS name is strictly a DNS/IP reference name: never a URL, socket
@@ -217,6 +262,9 @@ func (e pressureReviewerEndpoint) reader(p *Projection, role ReviewRole, path st
 				if err != nil {
 					return nil, ErrUnavailable
 				}
+				// Own the underlying socket through this exact context,
+				// even if the HTTP transport is awaiting application data.
+				context.AfterFunc(ctx, func() { _ = conn.Close() })
 				tlsConfig := trust.Clone()
 				offered := false // same goroutine as the fresh handshake
 				tlsConfig.GetClientCertificate = func(cri *tls.CertificateRequestInfo) (*tls.Certificate, error) {
