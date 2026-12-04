@@ -42,6 +42,7 @@ type Service struct {
 	owners             map[string]Owner
 	lookback, interval time.Duration
 	after              string
+	usage              *usageLifecycleTracker
 }
 type Status struct {
 	At         time.Time
@@ -185,6 +186,7 @@ func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
 		}
 		// A historical root receipt is not reread as live fencing authority.
 		if _, err := s.store.LookupNativeRootFence(ctx, b.PermitID); err == nil {
+			s.usage.forgetPermit(b.PermitID)
 			continue
 		}
 		history, err := s.store.NativeJobHistory(ctx, b.PermitID)
@@ -222,6 +224,33 @@ func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
 		}
 		if !completed {
 			for _, id := range candidates {
+				if s.exactGitHub != nil {
+					res, receiptCtx, receiptCancel, err := s.observeExactCompletionForUsage(ctx, repo, b, id)
+					if err != nil {
+						s.observeActiveForUsage(ctx, repo, b, id)
+						continue
+					}
+					observation := res.Lifecycle()
+					r := observation.Record()
+					if r.RunnerID != b.Runner.RunnerID || r.RunnerName != b.Runner.Name {
+						if receiptCancel != nil {
+							receiptCancel()
+						}
+						continue
+					}
+					if err = s.store.RecordNativeJob(ctx, b.PermitID, observation); err != nil {
+						if receiptCancel != nil {
+							receiptCancel()
+						}
+						continue
+					}
+					if !historicalCompletion {
+						out.JobsRecorded++
+					}
+					s.emitExactCompletionForUsage(repo, b, owner, res, receiptCtx, receiptCancel)
+					completed = r.Status == "completed"
+					break
+				}
 				observation, err := s.observeJob(ctx, repo, b, id)
 				if err != nil {
 					continue
