@@ -181,46 +181,75 @@ func percentHundredths(value string) (uint16, bool) {
 // must occur once and use the Linux kernel's kB spelling (1024 bytes). Unused
 // rows, including kernel-version-specific fields, do not supply evidence.
 func ParseMeminfo(raw []byte) (Meminfo, error) {
-	if !validText(raw, maxMeminfoBytes) {
+	v, err := ParseMeminfoFields(raw)
+	if err != nil || v.TotalBytes == nil || v.AvailableBytes == nil || v.UnreclaimableSlabBytes == nil {
 		return Meminfo{}, ErrMeminfo
 	}
-	var values [3]uint64
+	return Meminfo{*v.TotalBytes, *v.AvailableBytes, *v.UnreclaimableSlabBytes}, nil
+}
+
+// MeminfoFields contains optional byte counts. Nil means unavailable, never zero.
+type MeminfoFields struct {
+	TotalBytes, AvailableBytes, UnreclaimableSlabBytes *uint64
+}
+
+// ParseMeminfoFields decodes each named field independently. Invalid record
+// framing refuses the entire input. Missing, malformed, or duplicate fields
+// are unavailable, as are zero total or counts exceeding an observed total.
+// This parser makes no claim about where or when the bytes were obtained.
+func ParseMeminfoFields(raw []byte) (MeminfoFields, error) {
+	if !validText(raw, maxMeminfoBytes) {
+		return MeminfoFields{}, ErrMeminfo
+	}
+	var out MeminfoFields
 	var seen uint8
 	for _, row := range bytes.Split(raw[:len(raw)-1], []byte{'\n'}) {
 		key, body, ok := strings.Cut(string(row), ":")
 		if !ok || key == "" {
-			return Meminfo{}, ErrMeminfo
+			return MeminfoFields{}, ErrMeminfo
 		}
-		var i uint8
+		var dest **uint64
+		var bit uint8
 		switch key {
 		case "MemTotal":
-			i = 0
+			dest, bit = &out.TotalBytes, 1
 		case "MemAvailable":
-			i = 1
+			dest, bit = &out.AvailableBytes, 2
 		case "SUnreclaim":
-			i = 2
+			dest, bit = &out.UnreclaimableSlabBytes, 4
 		default:
 			continue
 		}
-		bit := uint8(1) << i
 		if seen&bit != 0 {
-			return Meminfo{}, ErrMeminfo
+			*dest = nil
+			continue
 		}
 		seen |= bit
 		fields := strings.Fields(body)
 		if len(fields) != 2 || fields[1] != "kB" {
-			return Meminfo{}, ErrMeminfo
+			continue
 		}
 		kib, ok := decimal(fields[0])
 		if !ok || kib > math.MaxUint64/1024 {
-			return Meminfo{}, ErrMeminfo
+			continue
 		}
-		values[i] = kib * 1024
+		value := kib * 1024
+		*dest = &value
 	}
-	if seen != 0b111 || values[0] == 0 || values[1] > values[0] || values[2] > values[0] {
-		return Meminfo{}, ErrMeminfo
+	if out.TotalBytes != nil {
+		total := *out.TotalBytes
+		if total == 0 {
+			out.TotalBytes = nil
+		} else {
+			if out.AvailableBytes != nil && *out.AvailableBytes > total {
+				out.AvailableBytes = nil
+			}
+			if out.UnreclaimableSlabBytes != nil && *out.UnreclaimableSlabBytes > total {
+				out.UnreclaimableSlabBytes = nil
+			}
+		}
 	}
-	return Meminfo{values[0], values[1], values[2]}, nil
+	return out, nil
 }
 
 // ParseSwapPageCounters reads only pswpin and pswpout from /proc/vmstat.
