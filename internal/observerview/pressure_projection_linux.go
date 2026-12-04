@@ -21,12 +21,13 @@ type PressureDashboardView struct {
 }
 
 // EnrolledPressureProjection connects an independently operated pressure
-// review to a same-session sampler. It does not own a cache or a polling
-// goroutine; a future background owner may retain only its latest held view.
+// review to a same-session sampler and owns its one pressure poller. Neither
+// construction nor rendering starts a goroutine or a remote acquisition.
 type EnrolledPressureProjection struct {
 	config     enrolledmonitoring.OptIn
 	projection *enrolledmonitoring.Projection
 	gate       *enrolledmonitoring.Gate[hosthealth.HostPressureWireV1]
+	poller     *PressurePoller
 }
 
 func NewEnrolledPressureProjection(config enrolledmonitoring.OptIn, projection *enrolledmonitoring.Projection, sampler enrolledmonitoring.Sampler[hosthealth.HostPressureWireV1]) (*EnrolledPressureProjection, error) {
@@ -37,7 +38,10 @@ func NewEnrolledPressureProjection(config enrolledmonitoring.OptIn, projection *
 	if err != nil {
 		return nil, err
 	}
-	return &EnrolledPressureProjection{config: config, projection: projection, gate: gate}, nil
+	s := &EnrolledPressureProjection{config: config, projection: projection, gate: gate}
+	// Initialize once before publishing s; concurrent constructors never race.
+	s.poller = &PressurePoller{&pressurePollState{source: s}}
+	return s, nil
 }
 
 // HeldPressure can only be populated by Capture. Its retained data neither
@@ -47,8 +51,41 @@ type HeldPressure struct {
 	source     *EnrolledPressureProjection
 	generation uint64
 	observed   time.Time
-	expires    time.Time
+	lease      pressureLease
 	readings   map[string]float64
+}
+
+// wall is for checking signed review timestamps. local preserves the process
+// monotonic reading and is never converted to UTC or sent to the dashboard.
+type pressureMoment struct {
+	wall  time.Time
+	local time.Time
+}
+
+func pressureNow() pressureMoment {
+	now := time.Now()
+	return pressureMoment{wall: now.UTC(), local: now}
+}
+
+type pressureLease struct {
+	wallEnd  time.Time
+	localEnd time.Time
+}
+
+func pressureLeaseAt(start pressureMoment, reviews ...time.Time) pressureLease {
+	wallEnd := start.wall.Add(staleAfter)
+	for _, reviewed := range reviews {
+		if end := reviewed.UTC().Add(staleAfter); end.Before(wallEnd) {
+			wallEnd = end
+		}
+	}
+	// Convert the remaining wall budget at capture, never at render time.
+	// Adding it to the untouched local snapshot retains monotonic comparison.
+	return pressureLease{wallEnd: wallEnd, localEnd: start.local.Add(wallEnd.Sub(start.wall))}
+}
+
+func (l pressureLease) current(now pressureMoment) bool {
+	return now.wall.Before(l.wallEnd) && now.local.Before(l.localEnd)
 }
 
 // Capture is for a background worker, never a dashboard request. Separately
@@ -58,11 +95,15 @@ func (s *EnrolledPressureProjection) Capture(ctx context.Context) (*HeldPressure
 	if s == nil || s.gate == nil || ctx == nil || ctx.Err() != nil {
 		return nil, enrolledmonitoring.ErrUnavailable
 	}
-	start := time.Now()
+	start := pressureNow()
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	before, err := s.projection.Current(ctx, s.config.Enrollment.HostID)
 	if err != nil || !s.matches(before) {
+		return nil, enrolledmonitoring.ErrUnavailable
+	}
+	lease := pressureLeaseAt(start, before.IncusAt, before.ObserverAt)
+	if !lease.current(pressureNow()) {
 		return nil, enrolledmonitoring.ErrUnavailable
 	}
 	sample, err := s.gate.Read(ctx)
@@ -73,24 +114,23 @@ func (s *EnrolledPressureProjection) Capture(ctx context.Context) (*HeldPressure
 	if !ok {
 		return nil, enrolledmonitoring.ErrUnavailable
 	}
+	if !lease.current(pressureNow()) {
+		return nil, enrolledmonitoring.ErrUnavailable
+	}
 	after, err := s.projection.Current(ctx, s.config.Enrollment.HostID)
-	now := time.Now()
+	now := pressureNow()
 	deadline, _ := ctx.Deadline()
-	if err != nil || ctx.Err() != nil || !now.Before(deadline) || !s.matches(after) ||
+	if err != nil || ctx.Err() != nil || !now.local.Before(deadline) || !s.matches(after) ||
 		before.Generation != after.Generation || sample.Observer != before.Observer ||
-		sample.ObservedAt.Before(start) || sample.ObservedAt.After(now) {
+		sample.ObservedAt.Before(start.local) || sample.ObservedAt.After(now.local) ||
+		sample.ObservedAt.UTC().Before(start.wall) || sample.ObservedAt.UTC().After(now.wall) {
 		return nil, enrolledmonitoring.ErrUnavailable
 	}
-	expiry := start.Add(staleAfter)
-	for _, reviewed := range []time.Time{before.IncusAt, before.ObserverAt, after.IncusAt, after.ObserverAt} {
-		if until := reviewed.Add(staleAfter); until.Before(expiry) {
-			expiry = until
-		}
-	}
-	if !now.Before(expiry) {
+	lease = pressureLeaseAt(start, before.IncusAt, before.ObserverAt, after.IncusAt, after.ObserverAt)
+	if !lease.current(now) {
 		return nil, enrolledmonitoring.ErrUnavailable
 	}
-	return &HeldPressure{s, before.Generation, sample.ObservedAt, expiry, readings}, nil
+	return &HeldPressure{s, before.Generation, sample.ObservedAt, lease, readings}, nil
 }
 
 func (s *EnrolledPressureProjection) matches(r enrolledmonitoring.Review) bool {
@@ -100,16 +140,17 @@ func (s *EnrolledPressureProjection) matches(r enrolledmonitoring.Review) bool {
 // View never samples or starts a review. It reads only the local review
 // projection and removes readings on expiry or any loss of exact authority.
 func (h *HeldPressure) View(ctx context.Context) PressureDashboardView {
-	return h.viewAt(ctx, time.Now())
+	return h.viewWithClock(ctx, pressureNow)
 }
 
-func (h *HeldPressure) viewAt(ctx context.Context, now time.Time) PressureDashboardView {
+func (h *HeldPressure) viewWithClock(ctx context.Context, clock func() pressureMoment) PressureDashboardView {
 	const unavailable = "unavailable"
 	if h == nil || h.source == nil || ctx == nil || ctx.Err() != nil {
 		return PressureDashboardView{Status: unavailable}
 	}
 	observed := h.observed
-	if now.Before(observed) || !now.Before(h.expires) {
+	now := clock()
+	if now.wall.Before(observed.UTC()) || !h.lease.current(now) {
 		return PressureDashboardView{Status: "stale", LastObservedAt: &observed}
 	}
 	v := maps.Clone(h.readings)
@@ -118,11 +159,11 @@ func (h *HeldPressure) viewAt(ctx context.Context, now time.Time) PressureDashbo
 	if err != nil || ctx.Err() != nil || !s.matches(r) || r.Generation != h.generation {
 		return PressureDashboardView{Status: unavailable, LastObservedAt: &observed}
 	}
-	finished := time.Now()
-	if finished.Before(now) || !finished.Before(h.expires) {
+	finished := clock()
+	if finished.wall.Before(now.wall) || finished.local.Before(now.local) || !h.lease.current(finished) {
 		return PressureDashboardView{Status: "stale", LastObservedAt: &observed}
 	}
-	expiry := h.expires
+	expiry := h.lease.wallEnd
 	return PressureDashboardView{Status: "current", LastObservedAt: &observed, SampleExpiresAt: &expiry, Readings: v}
 }
 

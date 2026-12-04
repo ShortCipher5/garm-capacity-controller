@@ -14,6 +14,11 @@ import (
 // one background Run may be active. This is not a transport, a second review
 // cache, or a route; View never starts acquisition.
 type PressurePoller struct {
+	*pressurePollState
+}
+
+// Copies of a poller handle must share both the lock and the retained sample.
+type pressurePollState struct {
 	source *EnrolledPressureProjection
 	mu     sync.RWMutex
 	owner  context.Context
@@ -21,10 +26,10 @@ type PressurePoller struct {
 }
 
 func NewPressurePoller(source *EnrolledPressureProjection) (*PressurePoller, error) {
-	if source == nil || source.gate == nil {
+	if source == nil || source.gate == nil || source.poller == nil {
 		return nil, enrolledmonitoring.ErrUnavailable
 	}
-	return &PressurePoller{source: source}, nil
+	return source.poller, nil
 }
 
 // Run polls immediately, then waits the existing observer cadence after each
@@ -46,7 +51,7 @@ func waitPressureInterval(ctx context.Context) bool {
 }
 
 func (p *PressurePoller) run(ctx context.Context, wait func(context.Context) bool) {
-	if p == nil || p.source == nil || ctx == nil || ctx.Err() != nil {
+	if p == nil || p.pressurePollState == nil || p.source == nil || ctx == nil || ctx.Err() != nil {
 		return
 	}
 	p.mu.Lock()
@@ -84,7 +89,7 @@ func (p *PressurePoller) run(ctx context.Context, wait func(context.Context) boo
 // cannot publish a superseded pointer. This is not a serialization lease.
 func (p *PressurePoller) View(ctx context.Context) PressureDashboardView {
 	unavailable := PressureDashboardView{Status: "unavailable"}
-	if p == nil || ctx == nil || ctx.Err() != nil {
+	if p == nil || p.pressurePollState == nil || ctx == nil || ctx.Err() != nil {
 		return unavailable
 	}
 	p.mu.RLock()

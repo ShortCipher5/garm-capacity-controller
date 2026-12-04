@@ -114,7 +114,7 @@ func TestPressurePollerUsesHeldExpiryAndLiveReviewWithoutPolling(t *testing.T) {
 		t.Fatalf("withdrawal leaked a retained sample: %+v", v)
 	}
 	f.p.mu.Lock()
-	f.p.held.expires = time.Now()
+	f.p.held.lease.wallEnd = time.Now().UTC()
 	f.p.mu.Unlock()
 	if v := f.p.View(ctx); v.Status != "stale" || v.Readings != nil || f.calls.Load() != 1 {
 		t.Fatalf("expired sample did not project as stale: %+v", v)
@@ -141,5 +141,31 @@ func TestPressurePollerAllowsOneOwnerAndClearsOnCancellation(t *testing.T) {
 	defer f.p.mu.RUnlock()
 	if f.p.held != nil || f.p.owner != nil {
 		t.Fatal("stopped scheduler left held data or ownership")
+	}
+}
+
+func TestPressurePollerConstructorsShareOwnerAndFailedAcquisition(t *testing.T) {
+	f, _ := newPressurePollFixture(t, true)
+	other, err := NewPressurePoller(f.p.source)
+	if err != nil || other != f.p {
+		t.Fatalf("same projection did not return its one poller: %v", err)
+	}
+	// Copying the public handle also cannot fork its retention or owner lock.
+	alias := *other
+	if v := alias.View(context.Background()); v.Status != "current" {
+		t.Fatalf("second handle lost the active poller's sample: %+v", v)
+	}
+	// The current owner is already waiting. A duplicate run must return
+	// without sampling and, critically, without clearing the active sample.
+	alias.run(f.ctx, func(context.Context) bool { return false })
+	if f.calls.Load() != 1 || other.View(context.Background()).Status != "current" {
+		t.Fatal("second handle created an independent worker or invalidated the first")
+	}
+	f.wake <- struct{}{}
+	awaitPressurePoll(t, f.waiting)
+	for _, p := range []*PressurePoller{f.p, other, &alias} {
+		if v := p.View(context.Background()); v.Status != "unavailable" || v.Readings != nil {
+			t.Fatalf("an alias kept a previous sample after acquisition failed: %+v", v)
+		}
 	}
 }
