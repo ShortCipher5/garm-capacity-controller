@@ -111,6 +111,31 @@ func TestBridgeWorkerArtifactRefusesMismatchedOrNoncanonicalReview(t *testing.T)
 	}
 }
 
+// This second byte-disjoint segment can either map an independent page or
+// replace the first load's entry page at a different file offset.
+func bridgeWorkerArtifactSecondLoad(first []byte, start uint64) []byte {
+	b := make([]byte, 0x1200)
+	copy(b, first)
+	u16, u32, u64 := binary.LittleEndian.PutUint16, binary.LittleEndian.PutUint32, binary.LittleEndian.PutUint64
+	u16(b[56:], 2)
+	u32(b[120:], uint32(elf.PT_LOAD))
+	u32(b[124:], uint32(elf.PF_R))
+	u64(b[128:], 0x1100)
+	u64(b[136:], start)
+	u64(b[152:], 1)
+	u64(b[160:], 1)
+	u64(b[168:], 1)
+	return b
+}
+
+func TestBridgeWorkerArtifactAcceptsAnIndependentLoadPage(t *testing.T) {
+	raw := bridgeWorkerArtifactSecondLoad(bridgeWorkerArtifactFixture(), 0x401100)
+	line := bridgeArtifactFixtureManifest(t, raw, nil)
+	if _, err := verifyBridgeDPKGWorkerArtifact(line, raw, bridgeArtifactFixtureSHA(line), bridgeArtifactFixtureCommit); err != nil {
+		t.Fatalf("independent page refused: %v", err)
+	}
+}
+
 func TestBridgeWorkerArtifactRefusesOutsideStaticEnvelope(t *testing.T) {
 	u16, u32, u64 := binary.LittleEndian.PutUint16, binary.LittleEndian.PutUint32, binary.LittleEndian.PutUint64
 	for name, modify := range map[string]func([]byte) []byte{
@@ -131,7 +156,19 @@ func TestBridgeWorkerArtifactRefusesOutsideStaticEnvelope(t *testing.T) {
 			u32(b[124:], uint32(elf.PF_X))
 			return b
 		},
-		"aliased load": func(b []byte) []byte { u16(b[56:], 2); copy(b[120:], b[64:120]); return b },
+		"incongruent p_align zero":       func(b []byte) []byte { u64(b[80:], 0x400001); u64(b[112:], 0); return b },
+		"incongruent p_align one":        func(b []byte) []byte { u64(b[80:], 0x400001); u64(b[112:], 1); return b },
+		"byte-disjoint entry page remap": func(b []byte) []byte { return bridgeWorkerArtifactSecondLoad(b, 0x400100) },
+		"positive user VA lower bound":   func(b []byte) []byte { u64(b[80:], 0); u64(b[24:], 0x80); return b },
+		"low canonical VA upper bound":   func(b []byte) []byte { u64(b[80:], 1<<47); u64(b[24:], 1<<47+0x80); return b },
+		"map end above user range": func(b []byte) []byte {
+			u64(b[80:], 1<<47-4096)
+			u64(b[24:], 1<<47-4096+0x80)
+			u64(b[104:], 4096+1)
+			return b
+		},
+		"oversized sparse mapped span": func(b []byte) []byte { return bridgeWorkerArtifactSecondLoad(b, 0x400000+(128<<20)+0x100) },
+		"aliased load":                 func(b []byte) []byte { u16(b[56:], 2); copy(b[120:], b[64:120]); return b },
 	} {
 		t.Run(name, func(t *testing.T) {
 			raw := modify(bridgeWorkerArtifactFixture())

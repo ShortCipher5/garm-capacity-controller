@@ -92,7 +92,13 @@ func bridgeDPKGWorkerArtifactMatches(raw []byte, pin string) bool {
 // executable qualification, or proof that the code obeys its diagnostic role.
 // Program headers suffice; do not trust or parse section-table metadata.
 func bridgeDPKGWorkerStaticELF(raw []byte) bool {
-	const header, program, maxPrograms = 64, 56, 128
+	const (
+		header, program, maxPrograms = 64, 56, 128
+		page                         = uint64(4096)
+		userMin                      = uint64(64 << 10)
+		userEnd                      = uint64(1 << 47)
+		maxMappedSpan                = uint64(128 << 20)
+	)
 	if len(raw) < header || string(raw[:4]) != elf.ELFMAG ||
 		raw[4] != byte(elf.ELFCLASS64) || raw[5] != byte(elf.ELFDATA2LSB) ||
 		raw[6] != byte(elf.EV_CURRENT) || (raw[7] != byte(elf.ELFOSABI_NONE) && raw[7] != byte(elf.ELFOSABI_LINUX)) || raw[8] != 0 {
@@ -105,11 +111,10 @@ func bridgeDPKGWorkerStaticELF(raw []byte) bool {
 		return false
 	}
 	entry, offset, count, size := u64(raw[24:]), u64(raw[32:]), uint64(u16(raw[56:])), uint64(len(raw))
-	if entry == 0 || offset < header || offset > size || count == 0 || count > maxPrograms || count > (size-offset)/program {
+	if entry < userMin || entry >= userEnd || offset < header || offset > size || count == 0 || count > maxPrograms || count > (size-offset)/program {
 		return false
 	}
-	var loadEnds [maxPrograms][2]uint64
-	loads := 0
+	var firstPage, lastEnd uint64
 	entryBacked := false
 	for i := uint64(0); i < count; i++ {
 		p := raw[offset+i*program:]
@@ -122,18 +127,25 @@ func bridgeDPKGWorkerStaticELF(raw []byte) bool {
 		}
 		file, start, filesz, memsz, align := u64(p[8:]), u64(p[16:]), u64(p[32:]), u64(p[40:]), u64(p[48:])
 		if flags & ^(elf.PF_R|elf.PF_W|elf.PF_X) != 0 || flags&(elf.PF_W|elf.PF_X) == (elf.PF_W|elf.PF_X) ||
-			file > size || filesz > size-file || filesz > memsz || memsz == 0 || memsz > ^uint64(0)-start ||
+			file > size || filesz > size-file || filesz > memsz || memsz == 0 ||
+			start < userMin || start >= userEnd || memsz > userEnd-start ||
+			file%page != start%page ||
 			align > 1 && (align&(align-1) != 0 || file%align != start%align) {
 			return false
 		}
-		end := start + memsz
-		for _, existing := range loadEnds[:loads] {
-			if start < existing[1] && existing[0] < end {
-				return false
-			}
+		// Linux maps the load in whole 4 KiB pages even if p_align is
+		// zero or one. The upper VA check above makes round-up safe.
+		mappedStart := start &^ (page - 1)
+		mappedEnd := (start + memsz + page - 1) &^ (page - 1)
+		// This role permits only ascending PT_LOAD page ranges with
+		// bounded combined span, including holes and zero-fill pages.
+		if lastEnd == 0 {
+			firstPage = mappedStart
 		}
-		loadEnds[loads] = [2]uint64{start, end}
-		loads++
+		if mappedStart < lastEnd || mappedEnd-firstPage > maxMappedSpan {
+			return false
+		}
+		lastEnd = mappedEnd
 		if flags&(elf.PF_R|elf.PF_X) == (elf.PF_R|elf.PF_X) && entry >= start && entry-start < filesz {
 			entryBacked = true
 		}
