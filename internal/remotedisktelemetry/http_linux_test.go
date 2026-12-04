@@ -209,7 +209,10 @@ func TestHTTPReaderRejectsUnreviewedInputsAndCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport := reader.singleTransport(t.Context(), time.Now().Add(time.Second))
+	started := time.Now()
+	deadline := started.Add(time.Second)
+	var peerCutoff atomic.Pointer[httpPeerCutoff]
+	transport := reader.singleTransport(t.Context(), deadline.UTC(), started, deadline, &peerCutoff)
 	if transport.Proxy != nil || !transport.DisableKeepAlives || !transport.DisableCompression || transport.DialTLSContext == nil {
 		t.Fatal("unsafe alternate transport policy")
 	}
@@ -410,5 +413,96 @@ func TestHTTPReaderRejectsBufferedCompletionOutsideEitherClock(t *testing.T) {
 				t.Fatalf("expired completion returned data: %+v %v", out, err)
 			}
 		})
+	}
+}
+
+func TestHTTPPeerCutoffKeepsOriginalElapsedAndWallBoundaries(t *testing.T) {
+	started := time.Now()
+	until := started.UTC().Add(4 * time.Second)
+	// Round strips monotonic readings; use a retained start and the separate
+	// real-time input below to emulate a delayed read after wall rollback.
+	chain := httpVerifiedPeerChain{notBefore: started.UTC().Add(-time.Second), notAfter: until}
+	cutoff := projectHTTPPeerCutoff(chain, started, started.Add(time.Second))
+	if !cutoff.elapsed.Equal(started.Add(4*time.Second)) || !cutoff.chain.notAfter.Equal(until) {
+		t.Fatalf("wrong projected peer cutoff: %+v", cutoff)
+	}
+	if !cutoff.current(started.Add(3*time.Second), until.Add(-time.Second)) {
+		t.Fatal("current on both clocks was refused")
+	}
+	if cutoff.current(started.Add(4*time.Second), until.Add(-time.Second)) {
+		t.Fatal("wall rollback revived expired elapsed peer authority")
+	}
+	if cutoff.current(started.Add(time.Second), until) {
+		t.Fatal("elapsed budget revived expired wall peer authority")
+	}
+	var missing *httpPeerCutoff
+	if missing.current(started, started.UTC()) {
+		t.Fatal("display accepted without this socket's captured peer authority")
+	}
+}
+
+func TestHTTPPeerCutoffCannotBeExtendedByLaterAlternateChain(t *testing.T) {
+	start := time.Now()
+	wall := start.UTC()
+	leaf := &x509.Certificate{Raw: []byte{1}, NotBefore: wall.Add(-time.Second), NotAfter: wall.Add(12 * time.Second)}
+	first := &x509.Certificate{Raw: []byte{2}, NotBefore: wall.Add(-time.Second), NotAfter: wall.Add(4 * time.Second)}
+	alternate := &x509.Certificate{Raw: []byte{3}, NotBefore: wall.Add(time.Second), NotAfter: wall.Add(9 * time.Second)}
+	client := &x509.Certificate{Raw: []byte{4}, NotBefore: wall.Add(-time.Second), NotAfter: wall.Add(11 * time.Second)}
+	peer := &tls.ConnectionState{
+		PeerCertificates: []*x509.Certificate{leaf},
+		VerifiedChains:   [][]*x509.Certificate{{leaf, first}, {leaf, alternate}},
+	}
+	initial, ok := chooseHTTPPeerChain(peer, wall)
+	if !ok || !initial.notAfter.Equal(first.NotAfter) {
+		t.Fatalf("initial eligible chain: %v %v", initial, ok)
+	}
+	cutoff := projectHTTPPeerCutoff(initial, start, start)
+	out := DisplayReading{ObservedAt: wall, ExpiresAt: wall.Add(10 * time.Second), TotalBytes: 7}
+	finished := wall.Add(2 * time.Second)
+	if later, ok := httpVerifiedPeerUntil(peer, finished); !ok || !later.Equal(alternate.NotAfter) {
+		t.Fatalf("alternate test chain not exercised: %v %v", later, ok)
+	}
+	got, ok := boundHTTPPeerReading(out, client, peer, &cutoff, start.Add(2*time.Second), finished)
+	if !ok || !got.ExpiresAt.Equal(initial.notAfter) || got.TotalBytes != out.TotalBytes {
+		t.Fatalf("alternate chain extended authority or removed measured values: %+v %v", got, ok)
+	}
+	if got, ok := boundHTTPPeerReading(out, client, peer, &cutoff, start.Add(4*time.Second), finished); ok || got != (DisplayReading{}) {
+		t.Fatal("wall rollback plus later alternate chain revived elapsed peer authority")
+	}
+}
+
+func TestHTTPPeerCutoffRejectsWallRollbackBeforeOriginalChainNotBefore(t *testing.T) {
+	start := time.Now()
+	wall := start.UTC()
+	leaf := &x509.Certificate{Raw: []byte{1}, NotBefore: wall.Add(-10 * time.Second), NotAfter: wall.Add(15 * time.Second)}
+	original := &x509.Certificate{Raw: []byte{2}, NotBefore: wall.Add(-time.Second), NotAfter: wall.Add(9 * time.Second)}
+	alternative := &x509.Certificate{Raw: []byte{3}, NotBefore: wall.Add(-5 * time.Second), NotAfter: wall.Add(5 * time.Second)}
+	client := &x509.Certificate{Raw: []byte{4}, NotBefore: wall.Add(-10 * time.Second), NotAfter: wall.Add(15 * time.Second)}
+	peer := &tls.ConnectionState{
+		PeerCertificates: []*x509.Certificate{leaf},
+		VerifiedChains:   [][]*x509.Certificate{{leaf, alternative}, {leaf, original}},
+	}
+	initial, ok := chooseHTTPPeerChain(peer, wall)
+	if !ok || !initial.notAfter.Equal(original.NotAfter) || !initial.notBefore.Equal(original.NotBefore) {
+		t.Fatalf("original chain not selected: %+v %v", initial, ok)
+	}
+	rollback := wall.Add(-2 * time.Second)
+	if eligible, ok := chooseHTTPPeerChain(peer, rollback); !ok || eligible.identity == initial.identity || !eligible.notAfter.Equal(alternative.NotAfter) {
+		t.Fatalf("alternate chain not independently eligible at rollback: %+v %v", eligible, ok)
+	}
+	cutoff := projectHTTPPeerCutoff(initial, start, start)
+	out := DisplayReading{ObservedAt: rollback, ExpiresAt: wall.Add(10 * time.Second), TotalBytes: 7}
+	if got, ok := boundHTTPPeerReading(out, client, peer, &cutoff, start.Add(time.Second), rollback); ok || got != (DisplayReading{}) {
+		t.Fatal("an alternative chain substituted for the originally retained chain")
+	}
+
+	// Even if wall time is again valid, the exact retained ordered chain
+	// must still be present on the actual response, not a matching lifetime.
+	foreign := *original
+	foreign.Raw = []byte{5}
+	changed := *peer
+	changed.VerifiedChains = [][]*x509.Certificate{{leaf, &foreign}}
+	if got, ok := boundHTTPPeerReading(out, client, &changed, &cutoff, start.Add(time.Second), wall); ok || got != (DisplayReading{}) {
+		t.Fatal("same times but different certificate bytes replaced retained authority")
 	}
 }

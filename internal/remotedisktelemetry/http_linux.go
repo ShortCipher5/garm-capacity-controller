@@ -251,33 +251,82 @@ func httpRoleTime(leaf *x509.Certificate, now time.Time) bool {
 	return leaf != nil && !now.Before(leaf.NotBefore) && now.Before(leaf.NotAfter)
 }
 
-// httpVerifiedPeerUntil chooses the currently valid verified chain with the
-// latest cutoff. Its cutoff is the earliest expiry within that chain. Merely
-// presented certificates and verified chains for a different leaf do not count.
-func httpVerifiedPeerUntil(state *tls.ConnectionState, now time.Time) (time.Time, bool) {
+// httpVerifiedPeerChain is one deterministic authority chosen from the
+// verified chain set, not a claim about which root TLS internally selected.
+// The digest hashes the ordered fixed-length SHA-256s of the exact DERs.
+type httpVerifiedPeerChain struct {
+	identity            [32]byte
+	notBefore, notAfter time.Time
+}
+
+func httpPeerChainAt(leaf *x509.Certificate, chain []*x509.Certificate, now time.Time) (httpVerifiedPeerChain, bool) {
+	var none httpVerifiedPeerChain
+	if len(chain) == 0 || chain[0] == nil || !bytes.Equal(chain[0].Raw, leaf.Raw) {
+		return none, false
+	}
+	h := sha256.New()
+	start, end := leaf.NotBefore.UTC(), leaf.NotAfter.UTC()
+	for _, cert := range chain {
+		if !httpRoleTime(cert, now) || len(cert.Raw) == 0 {
+			return none, false
+		}
+		digest := sha256.Sum256(cert.Raw)
+		_, _ = h.Write(digest[:])
+		if cert.NotBefore.After(start) {
+			start = cert.NotBefore.UTC()
+		}
+		end = earlier(end, cert.NotAfter.UTC())
+	}
+	var identity [32]byte
+	copy(identity[:], h.Sum(nil))
+	return httpVerifiedPeerChain{identity: identity, notBefore: start, notAfter: end}, true
+}
+
+func httpPeerLeafAt(state *tls.ConnectionState, now time.Time) *x509.Certificate {
 	if state == nil || len(state.PeerCertificates) == 0 || !httpRoleTime(state.PeerCertificates[0], now) ||
 		len(state.PeerCertificates[0].Raw) == 0 {
-		return time.Time{}, false
+		return nil
 	}
-	leaf := state.PeerCertificates[0]
-	var until time.Time
+	return state.PeerCertificates[0]
+}
+
+func chooseHTTPPeerChain(state *tls.ConnectionState, now time.Time) (httpVerifiedPeerChain, bool) {
+	var chosen httpVerifiedPeerChain
+	leaf := httpPeerLeafAt(state, now)
+	if leaf == nil {
+		return chosen, false
+	}
+	ok := false
 	for _, chain := range state.VerifiedChains {
-		if len(chain) == 0 || chain[0] == nil || !bytes.Equal(chain[0].Raw, leaf.Raw) {
+		candidate, valid := httpPeerChainAt(leaf, chain, now)
+		if !valid {
 			continue
 		}
-		cutoff := leaf.NotAfter.UTC()
-		for _, cert := range chain {
-			if !httpRoleTime(cert, now) {
-				cutoff = time.Time{}
-				break
-			}
-			cutoff = earlier(cutoff, cert.NotAfter.UTC())
-		}
-		if cutoff.After(until) {
-			until = cutoff
+		if !ok || candidate.notAfter.After(chosen.notAfter) ||
+			(candidate.notAfter.Equal(chosen.notAfter) && bytes.Compare(candidate.identity[:], chosen.identity[:]) < 0) {
+			chosen, ok = candidate, true
 		}
 	}
-	return until, now.Before(until)
+	return chosen, ok
+}
+
+func (chosen httpVerifiedPeerChain) currentIn(state *tls.ConnectionState, now time.Time) bool {
+	leaf := httpPeerLeafAt(state, now)
+	if leaf == nil {
+		return false
+	}
+	for _, chain := range state.VerifiedChains {
+		candidate, ok := httpPeerChainAt(leaf, chain, now)
+		if ok && candidate == chosen {
+			return true
+		}
+	}
+	return false
+}
+
+func httpVerifiedPeerUntil(state *tls.ConnectionState, now time.Time) (time.Time, bool) {
+	chosen, ok := chooseHTTPPeerChain(state, now)
+	return chosen.notAfter, ok
 }
 
 func boundHTTPReading(out DisplayReading, leaf *x509.Certificate, peer *tls.ConnectionState, now time.Time) (DisplayReading, bool) {
@@ -324,7 +373,38 @@ func NewHTTPReader(origin string, review Review, trust HTTPClientTrust) (*HTTPRe
 	}, nil
 }
 
-func (r *HTTPReader) singleTransport(readCtx context.Context, absolute time.Time) *http.Transport {
+// httpPeerCutoff belongs to the only verified handshake for this read.
+// Keep its original wall value and its elapsed projection. A later recheck
+// of chain validity cannot move either original boundary forward.
+type httpPeerCutoff struct {
+	chain   httpVerifiedPeerChain
+	elapsed time.Time
+}
+
+func projectHTTPPeerCutoff(chain httpVerifiedPeerChain, started, handshake time.Time) httpPeerCutoff {
+	until := chain.notAfter
+	fromStart := started.Add(until.Sub(started.Round(0)))
+	fromHandshake := handshake.Add(until.Sub(handshake.Round(0)))
+	return httpPeerCutoff{chain: chain, elapsed: earlier(fromStart, fromHandshake)}
+}
+
+func (p *httpPeerCutoff) current(elapsed, wall time.Time) bool {
+	return p != nil && elapsed.Before(p.elapsed) &&
+		!wall.Before(p.chain.notBefore) && wall.Before(p.chain.notAfter)
+}
+
+func boundHTTPPeerReading(out DisplayReading, leaf *x509.Certificate, peer *tls.ConnectionState, cutoff *httpPeerCutoff, elapsed, wall time.Time) (DisplayReading, bool) {
+	if !cutoff.current(elapsed, wall) || !cutoff.chain.currentIn(peer, wall) || !httpRoleTime(leaf, wall) {
+		return DisplayReading{}, false
+	}
+	out.ExpiresAt = earlier(earlier(out.ExpiresAt, leaf.NotAfter.UTC()), cutoff.chain.notAfter)
+	if !wall.Before(out.ExpiresAt) {
+		return DisplayReading{}, false
+	}
+	return out, true
+}
+
+func (r *HTTPReader) singleTransport(readCtx context.Context, absolute, started, elapsedDeadline time.Time, peerCutoff *atomic.Pointer[httpPeerCutoff]) *http.Transport {
 	var dialed atomic.Bool
 	return &http.Transport{
 		Proxy: nil, DisableKeepAlives: true, DisableCompression: true,
@@ -364,13 +444,21 @@ func (r *HTTPReader) singleTransport(readCtx context.Context, absolute time.Time
 				return nil, ErrHTTPReader
 			}
 			state := tlsConn.ConnectionState()
-			until, verified := httpVerifiedPeerUntil(&state, time.Now().UTC())
-			// Use only this fresh, single-use socket's chain. In-flight
-			// headers/body cannot wait past the established TLS cutoff.
-			if !verified || conn.SetDeadline(earlier(absolute, until)) != nil || !current() {
+			handshake := time.Now()
+			chain, verified := chooseHTTPPeerChain(&state, handshake.UTC())
+			if !verified {
 				_ = conn.Close()
 				return nil, ErrHTTPReader
 			}
+			// Both sides of this socket deadline keep monotonic time. Retain
+			// the original peer wall cutoff and recheck it before publishing.
+			cutoff := projectHTTPPeerCutoff(chain, started, handshake)
+			if !cutoff.current(handshake, handshake.UTC()) ||
+				conn.SetDeadline(earlier(elapsedDeadline, cutoff.elapsed)) != nil || !current() {
+				_ = conn.Close()
+				return nil, ErrHTTPReader
+			}
+			peerCutoff.Store(&cutoff)
 			return conn, nil
 		},
 	}
@@ -435,7 +523,8 @@ func (r *HTTPReader) readWithCompletionSample(ctx context.Context, current Revie
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Cache-Control", "no-store")
-	transport := r.singleTransport(ctx, absolute)
+	var peerCutoff atomic.Pointer[httpPeerCutoff]
+	transport := r.singleTransport(ctx, absolute, started, elapsedDeadline, &peerCutoff)
 	defer transport.CloseIdleConnections()
 	res, err := transport.RoundTrip(req)
 	if err != nil {
@@ -463,7 +552,7 @@ func (r *HTTPReader) readWithCompletionSample(ctx context.Context, current Revie
 	}
 	// A buffered response can finish at or after the socket deadline. Check
 	// the same verified connection again and carry the cutoff into the cache.
-	out, ok = boundHTTPReading(out, r.client.Leaf, res.TLS, finished)
+	out, ok = boundHTTPPeerReading(out, r.client.Leaf, res.TLS, peerCutoff.Load(), elapsed, finished)
 	if !ok {
 		return none, ErrHTTPReader
 	}
