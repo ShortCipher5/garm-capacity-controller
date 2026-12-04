@@ -118,8 +118,27 @@ func TestPressureProjectionCurrentValuesAndWithdrawal(t *testing.T) {
 	if v := h.View(ctx); v.Readings["memoryAvailableBytes"] != 0 || calls != 1 {
 		t.Fatal("display changed retained data or started another sample")
 	}
-	if v := h.viewAt(ctx, *view.SampleExpiresAt); v.Status != "stale" || v.Readings != nil || v.SampleExpiresAt != nil {
-		t.Fatalf("expired sample leaked values: %+v", v)
+	// The review is still valid. Expire only one clock before or across the
+	// local Current read; neither case may publish even a single reading.
+	for _, domain := range []string{"wall", "elapsed"} {
+		for _, stage := range []int{1, 2} {
+			now := pressureNow()
+			calls := 0
+			v := h.viewWithClock(ctx, func() pressureMoment {
+				calls++
+				if calls >= stage {
+					if domain == "wall" {
+						now.wall = h.lease.wallEnd
+					} else {
+						now.local = h.lease.localEnd
+					}
+				}
+				return now
+			})
+			if calls != stage || v.Status != "stale" || v.SampleExpiresAt != nil || v.Readings != nil {
+				t.Fatalf("%s clock, check %d: calls=%d view=%+v", domain, stage, calls, v)
+			}
+		}
 	}
 	review.Withdraw()
 	if v := h.View(ctx); v.Status != "unavailable" || v.Readings != nil || v.SampleExpiresAt != nil {
@@ -180,5 +199,31 @@ func TestPressureProjectionRejectsMalformedTypedValues(t *testing.T) {
 		if v, ok := pressureReadings(w, boot); ok || v != nil {
 			t.Fatalf("malformed measurement left partial readings: %v", v)
 		}
+	}
+}
+
+func TestPressureLeaseBoundsWallAndElapsedIndependently(t *testing.T) {
+	wall := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	local := time.Now()
+	start := pressureMoment{wall: wall, local: local}
+	review := wall.Add(-staleAfter + 5*time.Second)
+	l := pressureLeaseAt(start, wall, review)
+	if !l.wallEnd.Equal(wall.Add(5*time.Second)) || !l.localEnd.Equal(local.Add(5*time.Second)) {
+		t.Fatal("did not carry the shorter review lease into both clock domains")
+	}
+	for _, tc := range []struct {
+		name          string
+		wall, elapsed time.Duration
+		want          bool
+	}{
+		{"both before", 4 * time.Second, 4 * time.Second, true},
+		{"wall advanced", 5 * time.Second, time.Second, false},
+		{"elapsed expired despite wall rollback", -time.Minute, 5 * time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := l.current(pressureMoment{wall: wall.Add(tc.wall), local: local.Add(tc.elapsed)}); got != tc.want {
+				t.Fatalf("current = %t; want %t", got, tc.want)
+			}
+		})
 	}
 }
