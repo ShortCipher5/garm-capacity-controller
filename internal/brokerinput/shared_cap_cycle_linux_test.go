@@ -137,8 +137,8 @@ func TestGrantCycleWithSharedCapEvidenceIsStrictlyNonMutatingOnSlotReleaseRace(t
 		"flavor": "small", "image": "image", "os_type": "linux", "os_arch": "amd64",
 	}
 	var mu sync.Mutex
-	jobAQueued := false
-	jobBQueued := true
+	jobAQueued := true
+	jobBQueued := false
 	stockSrv, stockTrust, _ := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -214,23 +214,44 @@ func TestGrantCycleWithSharedCapEvidenceIsStrictlyNonMutatingOnSlotReleaseRace(t
 		t.Fatal(err)
 	}
 
-	// Admit Repo A's single reservation (holding the 1-runner group cap) and claim a dispatch permit.
-	reqKeyA := nativeidentity.Fingerprint([]byte("repo-a-charged-reservation"))
-	resA := admission.Request{Key: reqKeyA, Pool: poolA, Host: "host", Resources: admission.Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}}
-	if _, err := store.Admit(ctx, resA); err != nil {
-		t.Fatal(err)
-	}
-	permitA, err := store.ClaimDispatch(ctx, resA)
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	demandClient, err := garmapi.NewManagedDemand(stockSrv.URL, pin, controllerID, stockTrust, []string{"stock"}, []string{repoA, repoB})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer demandClient.Close()
 	opt := capacitybroker.Options{MaxAge: time.Minute, MaxAssignments: 10}
+
+	// A plain reservation lacks stock grant provenance and is deliberately
+	// refused by the planner while creating. Exercise the real offline grant,
+	// placement and dispatch APIs to put A in the shared slot.
+	first, err := GrantCycle(ctx, store, demandClient, opt, time.Minute)
+	if err != nil || len(first.Grants) != 1 || first.Grants[0].Spec.Authority != authA {
+		t.Fatalf("expected the initial Repo A stock grant, got %+v (err=%v)", first, err)
+	}
+	execA := execImage
+	execA.Name = "runner-a"
+	reqKeyA := nativeidentity.Fingerprint([]byte(controllerID + "\x00" + poolA + "\x00" + execA.Name))
+	jobResources := admission.Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}
+	digestA := nativeidentity.Fingerprint([]byte("repo-a-test-command"))
+	planA, err := store.AdmitStockProviderPlacement(ctx, admission.PlacementRequest{
+		Key: reqKeyA, Pool: poolA, Resources: jobResources, Execution: execA,
+		Hosts: []string{"host"}, Strategy: "first_fit",
+	}, authA, digestA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var permitA admission.DispatchPermit
+	_, err = store.ExecuteStockProviderDispatch(ctx, planA, hostBinding, authA, digestA, func(_ context.Context, permit admission.DispatchPermit) (admission.DispatchReceipt, error) {
+		permitA = permit
+		return admission.DispatchReceipt{State: "confirmed", OperationID: "10000000-0000-4000-8000-000000000001", ResourceID: "runner-a"}, nil
+	})
+	if err != nil || permitA.ID() == "" {
+		t.Fatalf("expected the actual Repo A dispatch permit: %v", err)
+	}
+	mu.Lock()
+	jobAQueued = false
+	jobBQueued = true
+	mu.Unlock()
 
 	// 1. Passing A's runner name or dispatch permit_id must NOT bind OccupyingRunnerBound;
 	// only A's exact charged reservation request_key binds.
@@ -247,6 +268,10 @@ func TestGrantCycleWithSharedCapEvidenceIsStrictlyNonMutatingOnSlotReleaseRace(t
 	beforeState, err := store.ReadBrokerGrantState(ctx)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(beforeState.Grants) != 1 || beforeState.Grants[0].ID != first.Grants[0].ID ||
+		beforeState.Grants[0].State != "consumed" || beforeState.Grants[0].RequestKey != reqKeyA {
+		t.Fatalf("expected only A's original consumed grant: %+v", beforeState.Grants)
 	}
 	// 2. Passing A's exact charged reservation request_key emits a strictly
 	// read-only later observation without mutating audit or broker_grants.
@@ -275,8 +300,15 @@ func TestGrantCycleWithSharedCapEvidenceIsStrictlyNonMutatingOnSlotReleaseRace(t
 			return
 		}
 		defer rawDB.Close()
+		releasedAt := time.Now().UTC()
+		absence := strings.Repeat("d", 64)
+		record, dErr := json.Marshal(admission.Release{Request: planA.Request, AbsenceDigest: absence, ReleasedAt: releasedAt})
+		if dErr != nil {
+			t.Errorf("marshal release tombstone during race: %v", dErr)
+			return
+		}
 		if _, dErr := rawDB.ExecContext(ctx, `INSERT INTO releases(request_key,pool,host,cpu,ram,disk,runners,absence_digest,record,released_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-			reqKeyA, poolA, "host", 1000, 1024, 4096, 1, strings.Repeat("d", 64), []byte("{}"), time.Now().UTC().Format(time.RFC3339Nano)); dErr != nil {
+			reqKeyA, poolA, "host", jobResources.CPU, jobResources.RAM, jobResources.Disk, jobResources.Runners, absence, record, releasedAt.Format(time.RFC3339Nano)); dErr != nil {
 			t.Errorf("insert release tombstone during race: %v", dErr)
 		}
 	})
@@ -287,7 +319,8 @@ func TestGrantCycleWithSharedCapEvidenceIsStrictlyNonMutatingOnSlotReleaseRace(t
 		t.Fatalf("slot freeing before evidence collection must emit 0 grants and 0 denials, got %+v", raced)
 	}
 	afterRaceState, err := store.ReadBrokerGrantState(ctx)
-	if err != nil || len(afterRaceState.Grants) != 0 {
+	if err != nil || len(afterRaceState.Grants) != 1 || afterRaceState.Grants[0].ID != first.Grants[0].ID ||
+		afterRaceState.Grants[0].State != "consumed" || afterRaceState.Grants[0].RequestKey != reqKeyA {
 		t.Fatalf("evidence collection silently issued a grant when slot freed: grants=%+v (err=%v)", afterRaceState.Grants, err)
 	}
 
