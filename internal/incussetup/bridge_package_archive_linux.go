@@ -1,0 +1,185 @@
+//go:build linux
+
+package incussetup
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+var errBridgePackageArchive = errors.New("reviewed bridge package archive unavailable")
+
+// This is custody of bytes matching one independently reviewed package row,
+// not proof of trusted installation state or permission to run dpkg.
+type heldBridgePackageArchive struct {
+	state *bridgePackageArchiveState
+}
+type bridgePackageArchiveState struct {
+	mu       sync.Mutex
+	file     *os.File
+	input    VerifiedBridgeDependencyInput
+	stagedAt time.Time
+}
+
+// stageBridgePackageArchive borrows source for the call. It neither closes it
+// nor uses its name or changes its offset. The trusted caller must not close
+// or duplicate ownership concurrently. Context is checked between filesystem
+// operations, not enforced within a stalled kernel read.
+func stageBridgePackageArchive(ctx context.Context, source *os.File, input VerifiedBridgeDependencyInput, now func() time.Time) (heldBridgePackageArchive, error) {
+	var empty heldBridgePackageArchive
+	if ctx == nil || ctx.Err() != nil || source == nil || now == nil {
+		return empty, errBridgePackageArchive
+	}
+	start := now()
+	if !input.valid(start) {
+		return empty, errBridgePackageArchive
+	}
+	p := input.Package()
+	before, err := bridgePackageSourceState(source)
+	if err != nil || before.size != p.Size {
+		return empty, errBridgePackageArchive
+	}
+	writer, err := unix.MemfdCreate("garm-bridge-package", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING|unix.MFD_NOEXEC_SEAL)
+	if err != nil {
+		return empty, errBridgePackageArchive
+	}
+	defer func() {
+		if writer >= 0 {
+			_ = unix.Close(writer)
+		}
+	}()
+	digest := sha256.New()
+	var buf [bridgeDPKGReadChunk]byte
+	for off := int64(0); off < p.Size; {
+		if ctx.Err() != nil {
+			return empty, errBridgePackageArchive
+		}
+		n := int(min(p.Size-off, int64(len(buf))))
+		if got, e := source.ReadAt(buf[:n], off); e != nil || got != n {
+			return empty, errBridgePackageArchive
+		}
+		_, _ = digest.Write(buf[:n])
+		for remaining := buf[:n]; len(remaining) > 0; {
+			if ctx.Err() != nil {
+				return empty, errBridgePackageArchive
+			}
+			wrote, e := unix.Write(writer, remaining)
+			if e != nil || wrote <= 0 || wrote > len(remaining) {
+				return empty, errBridgePackageArchive
+			}
+			remaining = remaining[wrote:]
+		}
+		off += int64(n)
+	}
+	if ctx.Err() != nil {
+		return empty, errBridgePackageArchive
+	}
+	if n, e := source.ReadAt(buf[:1], p.Size); n != 0 || !errors.Is(e, io.EOF) {
+		return empty, errBridgePackageArchive
+	}
+	after, err := bridgePackageSourceState(source)
+	if err != nil || before != after || hex.EncodeToString(digest.Sum(nil)) != p.SHA256 {
+		return empty, errBridgePackageArchive
+	}
+	if _, err := unix.FcntlInt(uintptr(writer), unix.F_ADD_SEALS, bridgeDPKGWorkerRequestSeals); err != nil {
+		return empty, errBridgePackageArchive
+	}
+	var original, actual unix.Stat_t
+	if unix.Fstat(writer, &original) != nil {
+		return empty, errBridgePackageArchive
+	}
+	// Only reopen our already held anonymous file, never the original path.
+	reader, err := unix.Open("/proc/self/fd/"+strconv.Itoa(writer), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return empty, errBridgePackageArchive
+	}
+	defer func() {
+		if reader >= 0 {
+			_ = unix.Close(reader)
+		}
+	}()
+	seals, sealErr := unix.FcntlInt(uintptr(reader), unix.F_GET_SEALS, 0)
+	flags, flagsErr := unix.FcntlInt(uintptr(reader), unix.F_GETFL, 0)
+	fdflags, fdErr := unix.FcntlInt(uintptr(reader), unix.F_GETFD, 0)
+	offset, offsetErr := unix.Seek(reader, 0, io.SeekCurrent)
+	if unix.Fstat(reader, &actual) != nil || actual.Dev != original.Dev || actual.Ino != original.Ino ||
+		actual.Size != p.Size || actual.Mode&unix.S_IFMT != unix.S_IFREG || actual.Mode&0111 != 0 ||
+		actual.Nlink != 0 || sealErr != nil || seals != bridgeDPKGWorkerRequestSeals ||
+		flagsErr != nil || flags&(unix.O_ACCMODE|unix.O_PATH) != unix.O_RDONLY ||
+		fdErr != nil || fdflags&unix.FD_CLOEXEC == 0 || offsetErr != nil || offset != 0 {
+		return empty, errBridgePackageArchive
+	}
+	err = unix.Close(writer)
+	writer = -1
+	finish := now()
+	if err != nil || ctx.Err() != nil || finish.Before(start) || finish.Round(0).Before(start.Round(0)) || !input.valid(finish) {
+		return empty, errBridgePackageArchive
+	}
+	f := os.NewFile(uintptr(reader), "garm-bridge-package")
+	if f == nil {
+		return empty, errBridgePackageArchive
+	}
+	reader = -1
+	return heldBridgePackageArchive{state: &bridgePackageArchiveState{file: f, input: input, stagedAt: finish}}, nil
+}
+
+func bridgePackageSourceState(f *os.File) (bridgeDPKGDescriptorState, error) {
+	var empty bridgeDPKGDescriptorState
+	v, e := bridgeDPKGStat(f)
+	if e != nil || v.mode&unix.S_IFMT != unix.S_IFREG || v.links != 1 || v.ino == 0 {
+		return empty, errBridgePackageArchive
+	}
+	control, e := f.SyscallConn()
+	if e != nil {
+		return empty, errBridgePackageArchive
+	}
+	var flags int
+	var flagErr error
+	if e := control.Control(func(fd uintptr) { flags, flagErr = unix.FcntlInt(fd, unix.F_GETFL, 0) }); e != nil || flagErr != nil || flags&(unix.O_ACCMODE|unix.O_PATH) != unix.O_RDONLY {
+		return empty, errBridgePackageArchive
+	}
+	return v, nil
+}
+
+func (h heldBridgePackageArchive) detach() *os.File {
+	if h.state == nil {
+		return nil
+	}
+	h.state.mu.Lock()
+	defer h.state.mu.Unlock()
+	f := h.state.file
+	h.state.file = nil
+	return f
+}
+
+func (h heldBridgePackageArchive) close() error {
+	if f := h.detach(); f != nil {
+		return f.Close()
+	}
+	return nil
+}
+
+// take transfers sole local custody once. A different or stale reviewed
+// binding burns the candidate. The next consumer must still own its own
+// authenticated target and actual lock/mutation boundary.
+func (h heldBridgePackageArchive) take(expected VerifiedBridgeDependencyInput, now time.Time) (*os.File, error) {
+	f := h.detach()
+	if f == nil {
+		return nil, errBridgePackageArchive
+	}
+	if !expected.valid(now) || !h.state.input.valid(now) || now.Before(h.state.stagedAt) || now.Round(0).Before(h.state.stagedAt.Round(0)) ||
+		expected.DocumentSHA256() != h.state.input.DocumentSHA256() ||
+		expected.Package() != h.state.input.Package() {
+		return nil, errors.Join(errBridgePackageArchive, f.Close())
+	}
+	return f, nil
+}
