@@ -124,9 +124,50 @@ func TestTier1WriterHistoryPartSeparatesSameGenerationAndAuditSequence(t *testin
 	if _, err := s.db.Exec("UPDATE tier1_writer_authority SET status='fenced',grants_paused=1 WHERE id=1"); err != nil {
 		t.Fatal(err)
 	}
-	if got := read(); got.Digest() == third.Digest() {
+	fenced := read()
+	if fenced.Digest() == third.Digest() {
 		t.Fatal("same-generation authority fence did not affect digest")
 	}
+
+	// A lazily installed table is classified even when absent. Once
+	// created it must enter the digest, even with zero business rows.
+	if _, err := s.db.Exec(`CREATE TABLE host_bootstrap_operations(target_id TEXT PRIMARY KEY,digest TEXT NOT NULL,request_id TEXT UNIQUE NOT NULL,state TEXT NOT NULL,attempts INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	withOptional := read()
+	if withOptional.Digest() == fenced.Digest() {
+		t.Fatal("optional table presence was not measured")
+	}
+	if _, err := s.db.Exec(`INSERT INTO host_bootstrap_operations VALUES('host','digest','request','pending',1)`); err != nil {
+		t.Fatal(err)
+	}
+	withOptionalRow := read()
+	if withOptionalRow.Digest() == withOptional.Digest() {
+		t.Fatal("known optional operation history was not measured")
+	}
+
+	// A reviewed scope cannot silently ignore an evolution of the application
+	// catalog. Error remains generic and result stays zero (no ledger data).
+	if _, err := s.db.Exec("CREATE TABLE unclassified_history(id INTEGER PRIMARY KEY) STRICT"); err != nil {
+		t.Fatal(err)
+	}
+	refused := func() {
+		t.Helper()
+		if got, err := s.ReadTier1WriterHistoryPart(ctx); got != (Tier1WriterHistoryPart{}) || !errors.Is(err, errTier1WriterHistoryPart) {
+			t.Fatal("unclassified or missing schema yielded a history part")
+		}
+	}
+	refused()
+	if _, err := s.db.Exec("DROP TABLE unclassified_history"); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got != withOptionalRow {
+		t.Fatal("transient unknown schema changed logical classified history")
+	}
+	if _, err := s.db.Exec("DROP TABLE usage_samples"); err != nil {
+		t.Fatal(err)
+	}
+	refused()
 }
 
 func TestTier1WriterHistoryPartRejectsOversizeAndDistinguishesValueTypes(t *testing.T) {
@@ -150,6 +191,9 @@ func TestTier1WriterHistoryPartRejectsOversizeAndDistinguishesValueTypes(t *test
 		return [32]byte(h.Sum(nil)), err
 	}
 	ok := tier1HistoryBudget{rows: 10, bytes: 1 << 22}
+	if err := checkTier1HistoryTableKey(ctx, tx, tier1HistoryTable{"fixture", "v"}); !errors.Is(err, errTier1WriterHistoryPart) {
+		t.Fatalf("non-primary projection key was accepted: %v", err)
+	}
 	textHash, err := measure(ok)
 	if err != nil {
 		t.Fatal(err)
