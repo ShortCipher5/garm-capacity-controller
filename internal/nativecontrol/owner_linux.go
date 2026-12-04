@@ -152,6 +152,9 @@ func buildExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims
 		if owner.serveRetainedEvidence(w, r, serverLeaf, claimLeaf) {
 			return
 		}
+		if owner.servePhysicalProof(w, r, serverLeaf, claimLeaf) {
+			return
+		}
 		if r.URL.RawQuery != "" {
 			http.Error(w, "query not supported", 400)
 			return

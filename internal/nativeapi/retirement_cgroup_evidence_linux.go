@@ -37,6 +37,13 @@ func (o CgroupBoundRetirementEvidence) CgroupInode() uint64 {
 	return o.last.CgroupInode()
 }
 
+func (o CgroupBoundRetirementEvidence) CgroupObservedAt() time.Time {
+	if !o.Fresh() {
+		return time.Time{}
+	}
+	return o.last.ObservedAt()
+}
+
 func cgroupRemovalMatches(cgroup GuestCgroupRemovalObservation, namespace PIDNamespaceTerminationObservation) bool {
 	return cgroup.Removed() && cgroup.ResourceID() == namespace.ResourceID() &&
 		cgroup.DomainID() == namespace.DomainID() && cgroup.PolicyDigest() == namespace.PolicyDigest() &&

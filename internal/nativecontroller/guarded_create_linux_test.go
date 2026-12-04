@@ -19,6 +19,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeretained"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
@@ -41,6 +42,7 @@ type guardedOwnerFixture struct {
 	liveDatasetGUID         string
 	livePIDNSInode          uint64
 	liveCgroupInode         uint64
+	proofMutator            func(*nativeretained.PhysicalProofDescriptor)
 	journalReady            bool
 	descriptor              nativeidentity.Descriptor
 	store                   *admission.SQLiteStore
@@ -391,6 +393,70 @@ func (o *guardedOwnerFixture) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/native/retirement-operations/") {
 		rest := strings.TrimPrefix(r.URL.Path, "/v1/native/retirement-operations/")
+		if strings.HasSuffix(rest, "/physical-proof") {
+			claimID := strings.TrimSuffix(rest, "/physical-proof")
+			challenge := r.Header.Get(nativeidentity.OwnerEpochChallengeHeader)
+			if !hash(challenge) || o.deleteClaim.ID == "" || claimID != o.deleteClaim.ID {
+				w.WriteHeader(409)
+				return
+			}
+			now := time.Now().UTC()
+			p := o.parent
+			in := o.retireIntent
+			delRec := nativeidentity.RetirementOperationRecord{
+				PermitID: in.PermitID, IntentDigest: o.deleteClaim.IntentDigest, ClaimID: o.deleteClaim.ID,
+				RequestDigest: o.deleteClaim.RequestDigest, DomainID: in.DomainID, PolicyDigest: in.PolicyDigest,
+				NativeName: in.NativeName, ResourceID: in.ResourceID, Dataset: in.Dataset,
+				DatasetGUID: in.DatasetGUID, Step: admission.NativeRetireDelete, OperationID: deleteRetireOp, Outcome: "succeeded",
+			}
+			origRec := nativeidentity.PhysicalIdentityRecord{
+				PermitID: p.Envelope.PermitID, EnvelopeDigest: p.EnvelopeDigest, ParentClaimID: p.ClaimID,
+				DomainID: p.Envelope.DomainID, PolicyDigest: p.Envelope.PolicyDigest,
+				OwnerIncarnation: o.incarnation, OwnerScopeSHA256: o.scopeSHA256,
+				NativeName: p.Envelope.NativeName, CreateStepClaimID: o.create.ID, CreateOperationID: createOp,
+				StartStepClaimID: o.start.ID, StartOperationID: startOp,
+				ResourceID: resource, Generation: guardedGeneration,
+				StorageBackend: "zfs", Dataset: "private/containers/" + p.Envelope.NativeName, DatasetGUID: "98765",
+				PIDNamespaceInode: 4026532201, CgroupInode: 819204,
+			}
+			desc := nativeretained.PhysicalProofDescriptor{
+				Version:               nativeretained.PhysicalProofVersion,
+				Challenge:             challenge,
+				IssuedAt:              now,
+				OwnerIncarnation:      o.incarnation,
+				OwnerScopeSHA256:      o.scopeSHA256,
+				Owner:                 o.descriptor,
+				Original:              origRec,
+				Delete:                delRec,
+				StorageBackend:        "zfs",
+				CgroupInode:           819204,
+				CgroupRemoved:         true,
+				CgroupObservedAt:      now,
+				NamespaceInode:        4026532201,
+				NamespaceTerminated:   true,
+				NamespaceObservedAt:   now,
+				InstanceAbsent:        true,
+				InstanceObservedAt:    now,
+				DatasetIdentityAbsent: true,
+				DatasetObservedAt:     now,
+				StorageObservedAt:     now,
+				RootGUID:              "111",
+				RootQuotaBytes:        16 << 30,
+				RootUsedBytes:         1 << 20,
+				RootAvailableBytes:    15 << 30,
+				PoolGUID:              "222",
+				PoolLoadGUID:          "333",
+				PoolFreeingBytes:      0,
+				PoolAllocatedBytes:    1 << 20,
+				PoolFreeBytes:         31 << 30,
+				PoolSizeBytes:         32 << 30,
+			}
+			if o.proofMutator != nil {
+				o.proofMutator(&desc)
+			}
+			json.NewEncoder(w).Encode(desc)
+			return
+		}
 		terminal := strings.HasSuffix(rest, "/terminal")
 		claimID := strings.TrimSuffix(rest, "/terminal")
 		claim := o.stopClaim

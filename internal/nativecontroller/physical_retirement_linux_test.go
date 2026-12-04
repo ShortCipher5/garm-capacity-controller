@@ -1,0 +1,161 @@
+//go:build linux
+
+package nativecontroller
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeretained"
+)
+
+func TestPhysicalRetirementRequiresZFSKernelAndStorageAbsenceAndReleasesOnce(t *testing.T) {
+	ctx := context.Background()
+	f, owner, source := setupGuardedCreateFixture(t, "")
+
+	created, err := f.c.ExecuteGuardedOriginal(ctx, f.plan, f.host, f.auth, f.digest, source)
+	if err != nil {
+		t.Fatalf("ExecuteGuardedOriginal failed: %v", err)
+	}
+	handle := created.Handle.Handle
+
+	// Complete job drain and fenced STOP/DELETE.
+	startedAt := time.Now().Add(-time.Minute).UTC()
+	completedAt := time.Now().UTC()
+	var ghURL string
+	ghServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"id":           601,
+			"run_id":       99,
+			"run_attempt":  1,
+			"runner_id":    777,
+			"runner_name":  "runner-test",
+			"url":          ghURL + r.URL.Path,
+			"run_url":      ghURL + "/repos/example/disposable/actions/runs/99",
+			"status":       "completed",
+			"conclusion":   "success",
+			"started_at":   startedAt,
+			"completed_at": completedAt,
+		})
+	}))
+	t.Cleanup(ghServer.Close)
+	ghURL = ghServer.URL
+	ghRoots := x509.NewCertPool()
+	ghRoots.AddCert(ghServer.Certificate())
+	repo := demandrepair.Repository{
+		GarmID: "22222222-2222-4222-8222-222222222222",
+		Host:   "github.com",
+		Owner:  "example",
+		Name:   "disposable",
+	}
+	ghClient, err := demandrepair.NewGitHub(ghServer.URL, "github.com", "token", func(context.Context, string) (string, error) {
+		return "token", nil
+	}, &tls.Config{RootCAs: ghRoots}, []demandrepair.Repository{repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ghClient.Close)
+	compObs, err := ghClient.ObserveJobLifecycle(ctx, repo, 601, source.Observation())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.RecordNativeJob(ctx, created.Physical.PermitID, compObs); err != nil {
+		t.Fatal(err)
+	}
+	owner.mu.Lock()
+	owner.journalReady = true
+	owner.mu.Unlock()
+
+	if _, err := f.c.RetireFenced(ctx, f.auth, handle.String()); err != nil {
+		t.Fatalf("RetireFenced failed: %v", err)
+	}
+
+	// 1. Unsupported storage backend ("dir", "btrfs") is refused as unqualified.
+	owner.mu.Lock()
+	owner.proofMutator = func(d *nativeretained.PhysicalProofDescriptor) {
+		d.StorageBackend = "dir"
+	}
+	owner.mu.Unlock()
+	if _, err := f.c.ReleaseGuardedRetired(ctx, f.auth, handle); !errors.Is(err, admission.ErrUnqualifiedStorageBackend) {
+		t.Fatalf("expected ErrUnqualifiedStorageBackend for non-ZFS backend, got %v", err)
+	}
+
+	// 2. Incomplete kernel/storage proofs (404/DELETE alone without cgroup removal, namespace termination, dataset absence, or pool freeing==0) are refused.
+	for _, bad := range []struct {
+		name   string
+		mutate func(*nativeretained.PhysicalProofDescriptor)
+	}{
+		{"cgroup-still-present", func(d *nativeretained.PhysicalProofDescriptor) { d.CgroupRemoved = false }},
+		{"wrong-cgroup-inode", func(d *nativeretained.PhysicalProofDescriptor) { d.CgroupInode = 12345 }},
+		{"namespace-not-terminated", func(d *nativeretained.PhysicalProofDescriptor) { d.NamespaceTerminated = false }},
+		{"wrong-namespace-inode", func(d *nativeretained.PhysicalProofDescriptor) { d.NamespaceInode = 12345 }},
+		{"instance-still-present", func(d *nativeretained.PhysicalProofDescriptor) { d.InstanceAbsent = false }},
+		{"dataset-still-present", func(d *nativeretained.PhysicalProofDescriptor) { d.DatasetIdentityAbsent = false }},
+		{"pool-still-freeing", func(d *nativeretained.PhysicalProofDescriptor) { d.PoolFreeingBytes = 4096 }},
+		{"wrong-generation", func(d *nativeretained.PhysicalProofDescriptor) {
+			d.Original.Generation = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+		}},
+	} {
+		owner.mu.Lock()
+		owner.proofMutator = bad.mutate
+		owner.mu.Unlock()
+		if _, err := f.c.ReleaseGuardedRetired(ctx, f.auth, handle); err == nil {
+			t.Fatalf("%s: incomplete physical proof unexpectedly released slot", bad.name)
+		}
+		snap, err := f.s.Snapshot(ctx)
+		if err != nil || snap.Allocated.Global.Runners != 1 {
+			t.Fatalf("%s: charge altered on rejected proof: %+v", bad.name, snap.Allocated.Global)
+		}
+	}
+
+	// 3. Exact authenticated ZFS physical proof releases the single slot once.
+	owner.mu.Lock()
+	owner.proofMutator = nil
+	owner.mu.Unlock()
+	proofObs, err := f.c.ObservePhysicalRetirement(ctx, f.auth, handle)
+	if err != nil {
+		t.Fatalf("ObservePhysicalRetirement failed: %v", err)
+	}
+	released, err := f.s.ReleaseGuardedOriginalStockRunner(ctx, f.auth, handle, proofObs)
+	if err != nil {
+		t.Fatalf("ReleaseGuardedOriginalStockRunner failed: %v", err)
+	}
+	if released.RequestKey != f.plan.Request.Key || released.Release.Request.Resources.Runners != 1 {
+		t.Fatalf("unexpected release result: %+v", released)
+	}
+	snap, err := f.s.Snapshot(ctx)
+	if err != nil || snap.Allocated.Global.Runners != 0 {
+		t.Fatalf("expected 0 allocated runners after release, got %+v (err=%v)", snap.Allocated.Global, err)
+	}
+
+	// 4. Duplicate proof or second ReleaseGuardedRetired call is refused and never double-credits.
+	if _, err := f.s.ReleaseGuardedOriginalStockRunner(ctx, f.auth, handle, proofObs); !errors.Is(err, admission.ErrStockAlreadyReleased) {
+		t.Fatalf("expected ErrStockAlreadyReleased on replayed proof, got %v", err)
+	}
+	if _, err := f.c.ReleaseGuardedRetired(ctx, f.auth, handle); !errors.Is(err, admission.ErrStockAlreadyReleased) {
+		t.Fatalf("expected ErrStockAlreadyReleased on second ReleaseGuardedRetired, got %v", err)
+	}
+
+	// 5. LookupGuardedOriginalStockRelease converges across restart.
+	if err := f.s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := admission.OpenSQLite(f.path, admission.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reopened.Close() })
+	tombstone, found, err := reopened.LookupGuardedOriginalStockRelease(ctx, f.auth, handle)
+	if err != nil || !found || tombstone.Release.AbsenceDigest != released.Release.AbsenceDigest {
+		t.Fatalf("expected durable one-time release tombstone across restart, got found=%v tombstone=%+v err=%v", found, tombstone, err)
+	}
+}
