@@ -28,11 +28,19 @@ func TestPhysicalRetirementRequiresZFSKernelAndStorageAbsenceAndReleasesOnce(t *
 	}
 	handle := created.Handle.Handle
 
-	// Complete job drain and fenced STOP/DELETE.
-	startedAt := time.Now().Add(-time.Minute).UTC()
-	completedAt := time.Now().UTC()
+	// The fixture job must start after this exact allocation's real guarded START
+	// before its completion can be accepted for drain and fenced STOP/DELETE.
+	if created.Physical.RecordedAt.IsZero() {
+		t.Fatal("fixture did not retain the physical binding recorded after START")
+	}
+	startedAt := created.Physical.RecordedAt.Add(time.Nanosecond)
+	completedAt := startedAt.Add(time.Nanosecond)
 	var ghURL string
 	ghServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/repos/example/disposable/actions/jobs/601" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		json.NewEncoder(w).Encode(map[string]any{
 			"id":           601,
 			"run_id":       99,

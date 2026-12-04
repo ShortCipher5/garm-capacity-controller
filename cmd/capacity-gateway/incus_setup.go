@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -24,11 +27,19 @@ type incusSetupBootstrap struct {
 	ClientCertificateFile string `json:"client_certificate_file"`
 }
 
+// This optional pin belongs to the deployment configuration, not the
+// document or an API request. Add Server never produces/verifies OpenPGP here.
+type incusSetupBridgeEvidence struct {
+	DocumentFile   string `json:"document_file"`
+	DocumentSHA256 string `json:"document_sha256"`
+}
+
 type incusSetupEntry struct {
-	Bootstrap *incusSetupBootstrap `json:"connector_bootstrap,omitempty"`
-	Target    incussetup.Target    `json:"target"`
-	Profile   string               `json:"onboarding_profile,omitempty"`
-	Alias     string               `json:"admin_credential_alias"`
+	BridgeEvidence *incusSetupBridgeEvidence `json:"bridge_evidence,omitempty"`
+	Bootstrap      *incusSetupBootstrap      `json:"connector_bootstrap,omitempty"`
+	Target         incussetup.Target         `json:"target"`
+	Profile        string                    `json:"onboarding_profile,omitempty"`
+	Alias          string                    `json:"admin_credential_alias"`
 }
 
 func loadIncusSetup(a *adminConfiguration) (map[string]adminview.IncusSetupTarget, string, error) {
@@ -144,13 +155,42 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 				}
 			}
 		}
-		out[id] = adminview.IncusSetupTarget{Target: t, Profile: entry.Profile, VerifyRoute: verify, EnrollFresh: enroll, Execute: func(ctx context.Context, prev *incussetup.Report) (incussetup.Report, error) {
+		configured := adminview.IncusSetupTarget{Target: t, Profile: entry.Profile, VerifyRoute: verify, EnrollFresh: enroll, Execute: func(ctx context.Context, prev *incussetup.Report) (incussetup.Report, error) {
 			k, err := resolve(ctx, entry.Alias)
 			if err != nil {
 				return incussetup.Report{}, err
 			}
 			return t.Run(ctx, k, prev)
 		}}
+		if input, ok := loadIncusSetupBridgeEvidence(entry.BridgeEvidence, time.Now()); ok {
+			configured.Inspect = func(ctx context.Context) (incussetup.Report, incussetup.BridgeDependencyReview, error) {
+				k, err := resolve(ctx, entry.Alias)
+				if err != nil {
+					return incussetup.Report{}, incussetup.BridgeDependencyReview{}, err
+				}
+				return t.InspectWithBridgeDependencyReview(ctx, k, id, input)
+			}
+		}
+		out[id] = configured
 	}
 	return out, token, nil
+}
+
+// Absent or unqualified evidence keeps the ordinary diagnosis available.
+// It cannot grant an install and is never re-read in response to HTTP input.
+func loadIncusSetupBridgeEvidence(e *incusSetupBridgeEvidence, now time.Time) (incussetup.VerifiedBridgeDependencyInput, bool) {
+	var none incussetup.VerifiedBridgeDependencyInput
+	if e == nil || len(e.DocumentFile) > 4096 || !filepath.IsAbs(e.DocumentFile) || filepath.Clean(e.DocumentFile) != e.DocumentFile ||
+		len(e.DocumentSHA256) != 64 || e.DocumentSHA256 != strings.ToLower(e.DocumentSHA256) {
+		return none, false
+	}
+	if _, err := hex.DecodeString(e.DocumentSHA256); err != nil {
+		return none, false
+	}
+	raw, err := securefiles.Read(e.DocumentFile, 16<<10)
+	if err != nil {
+		return none, false
+	}
+	input, err := incussetup.DecodeVerifiedBridgeDependencyInput(raw, e.DocumentSHA256, now)
+	return input, err == nil
 }

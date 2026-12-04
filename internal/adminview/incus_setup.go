@@ -25,6 +25,9 @@ type IncusSetupTarget struct {
 	VerifyRoute func(context.Context, string, string) bool
 	Target      incussetup.Target
 	Execute     func(context.Context, *incussetup.Report) (incussetup.Report, error)
+	// Inspect, when configured, replaces only the ordinary no-previous-report
+	// call. It derives a preview from the same single authenticated inspection.
+	Inspect func(context.Context) (incussetup.Report, incussetup.BridgeDependencyReview, error)
 }
 type setupReview struct {
 	r      incussetup.Report
@@ -67,10 +70,19 @@ func (h *Handler) SetIncusSetup(targets map[string]IncusSetupTarget, token strin
 	return func() { s.mu.Lock(); s.closed = true; s.cancel(); s.mu.Unlock(); s.wg.Wait() }, nil
 }
 
+type incusSetupBridgePreview struct {
+	Status                string `json:"status"`
+	Package               string `json:"package"`
+	Version               string `json:"version"`
+	Architecture          string `json:"architecture"`
+	RemainingMilliseconds int64  `json:"remaining_ms"`
+}
+
 const incusSetupUnresolvedHoldCode = "unresolved_installation_hold"
 
 func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	fail := func(n int, msg string) {
 		w.WriteHeader(n)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
@@ -154,7 +166,13 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		stop := context.AfterFunc(s.ctx, cancel)
 		defer stop()
-		result, e := t.Execute(ctx, nil)
+		var result incussetup.Report
+		var dependency incussetup.BridgeDependencyReview
+		if t.Inspect != nil {
+			result, dependency, e = t.Inspect(ctx)
+		} else {
+			result, e = t.Execute(ctx, nil)
+		}
 		if e != nil {
 			fail(503, "Inspection unavailable. Check the host pin, approved admin key, sudo, Python and local Incus socket.")
 			return
@@ -187,6 +205,16 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		if available && held {
 			// Additive diagnostic field, also used by the target listing.
 			reply["unresolved_installation_hold"] = true
+		}
+		if available && !held && ctx.Err() == nil && result.State == "pristine_missing_dnsmasq" {
+			if p, ok := dependency.Preview(); ok && p.Host.Target.ID == q.ID &&
+				p.Host.ObservationNonce == result.Nonce && p.Host.Daemon.CertificateSHA256 == result.Certificate &&
+				p.Host.Daemon.Version == result.Version && p.Host.NativeArchitecture == result.NativeArchitecture {
+				reply["bridge_dependency_preview"] = incusSetupBridgePreview{
+					Status: p.Status, Package: p.Package.Name, Version: p.Package.Version,
+					Architecture: p.Package.Architecture, RemainingMilliseconds: p.RemainingMilliseconds,
+				}
+			}
 		}
 		json.NewEncoder(w).Encode(reply)
 		return

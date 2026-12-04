@@ -1070,12 +1070,26 @@ func TestTier1ActiveProductionWriterEndToEndSharedCapTurnoverAndRecovery(t *test
 	if len(cycle1.Cycle.Grants) != 1 || cycle1.Cycle.Grants[0].Spec.Authority.PoolID != tier1PoolA {
 		t.Fatalf("expected 1 grant for Pool A under shared cap=1, got %+v", cycle1.Cycle.Grants)
 	}
-	// Verify altered-payload replay with the same operation ID is refused!
-	alterBatch := admission.BrokerGrantBatch{
-		ID: cycle1.Cycle.BatchID, PolicyRevision: 1, ExpectedSequence: 999,
+	// An empty batch fails input validation, even for an existing operation.
+	// Use its real admitted spec and current sequence to exercise the replay fence.
+	replayOp := tier1writer.DeterministicOperationID("active-grant-cycle", cycle1.Cycle.BatchID)
+	beforeReplay, err := allocClient.ReadPlanningState(ctx)
+	if err != nil {
+		t.Fatalf("read state before altered payload replay: %v", err)
 	}
-	if _, err := allocClient.IssueGrants(ctx, tier1writer.DeterministicOperationID("active-grant-cycle", cycle1.Cycle.BatchID), 1, alterBatch); !errors.Is(err, tier1writer.ErrConflict) {
+	alterBatch := admission.BrokerGrantBatch{
+		ID: cycle1.Cycle.BatchID, PolicyRevision: 1, ExpectedSequence: beforeReplay.State.Sequence,
+	}
+	if _, err := allocClient.IssueGrants(ctx, replayOp, beforeReplay.Generation, alterBatch); !errors.Is(err, tier1writer.ErrDenied) {
+		t.Fatalf("expected ErrDenied for empty replay batch, got %v", err)
+	}
+	alterBatch.Grants = []admission.BrokerGrantSpec{cycle1.Cycle.Grants[0].Spec}
+	if _, err := allocClient.IssueGrants(ctx, replayOp, beforeReplay.Generation, alterBatch); !errors.Is(err, tier1writer.ErrConflict) {
 		t.Fatalf("expected ErrConflict on altered payload replay for same operation ID, got %v", err)
+	}
+	afterReplay, err := allocClient.ReadPlanningState(ctx)
+	if err != nil || afterReplay.State.Sequence != beforeReplay.State.Sequence {
+		t.Fatalf("altered replay changed the audit sequence: before=%d after=%d err=%v", beforeReplay.State.Sequence, afterReplay.State.Sequence, err)
 	}
 
 	// === STEP 2: Operator pause stops new grant issuance without stopping existing grant/job ===
@@ -1099,16 +1113,26 @@ func TestTier1ActiveProductionWriterEndToEndSharedCapTurnoverAndRecovery(t *test
 	owner.dropNextStartACK = true
 	owner.mu.Unlock()
 
+	toolOS, toolArch, toolURL := string(common.Linux), string(common.Amd64), "https://stock.invalid/runner-linux-x64.tar.gz"
 	bootA := common.BootstrapInstance{
 		Name: "runner-a", PoolID: tier1PoolA, Flavor: "small", Image: "prebuilt",
 		OSType: common.Linux, OSArch: common.Amd64, JitConfigEnabled: true,
 		MetadataURL: "https://stock.invalid/api/v1/metadata", InstanceToken: "instance-secret",
+		RepoURL: "https://github.com/example/private-repo-a", CallbackURL: "https://stock.invalid/api/v1/callbacks",
+		Tools: []common.RunnerApplicationDownload{{OS: &toolOS, Architecture: &toolArch, DownloadURL: &toolURL}},
 	}
-	if _, err := rpcClientA.CreateNativeStockProvider(ctx, bootA); err == nil {
+	if _, err := gateway.StockCommandDigest(tier1Controller, authA.ProviderName, bootA); err != nil {
+		t.Fatalf("invalid synthetic stock bootstrap: %v", err)
+	}
+	_, createErr := rpcClientA.CreateNativeStockProvider(ctx, bootA)
+	if createErr == nil {
 		t.Fatal("expected CREATE error on dropped START ACK")
 	}
-	if owner.createCalls != 1 || owner.startCalls != 1 {
-		t.Fatalf("expected exactly 1 CREATE and 1 START attempt, got create=%d start=%d", owner.createCalls, owner.startCalls)
+	owner.mu.Lock()
+	createCalls, startCalls, dropStillArmed := owner.createCalls, owner.startCalls, owner.dropNextStartACK
+	owner.mu.Unlock()
+	if createCalls != 1 || startCalls != 1 || dropStillArmed {
+		t.Fatalf("expected exactly one CREATE and START with the intentional ACK drop consumed: create=%d start=%d armed=%v err=%v", createCalls, startCalls, dropStillArmed, createErr)
 	}
 	stPending, err := opClient.Status(ctx)
 	if err != nil || stPending.State != "pending_outcome" || stPending.HeldChargeCount != 1 || stPending.UnresolvedCreateCount != 1 {

@@ -28,6 +28,14 @@ func TestStockDeleteCurrentReadAndFencedRetirementRefuseFallbacksBusyStaleAndRep
 		t.Fatalf("ExecuteGuardedOriginal failed: %v", err)
 	}
 	rawHandle := created.Handle.Handle.String()
+	owner.mu.Lock()
+	startClaim := owner.start
+	owner.mu.Unlock()
+	if startClaim.ID != created.Physical.StartStepClaimID || startClaim.PermitID != created.Physical.PermitID ||
+		startClaim.ClaimedAt.IsZero() || created.Physical.RecordedAt.Before(startClaim.ClaimedAt) {
+		t.Fatal("fixture did not retain this allocation's exact START claim and physical binding")
+	}
+	validStartedAt := created.Physical.RecordedAt.Add(time.Nanosecond)
 
 	// 1. Refuse missing or runner-name-fallback handles (stock GARM v0.2.2 failed CREATE cleanup).
 	for _, badHandle := range []string{"", "runner-test", "not-a-valid-handle"} {
@@ -46,14 +54,15 @@ func TestStockDeleteCurrentReadAndFencedRetirementRefuseFallbacksBusyStaleAndRep
 
 	// Set up mock GitHub job lifecycle server for this exact bound runner (RunnerID 777).
 	var jobMu sync.Mutex
-	jobStatus := "in_progress"
-	startedAt := time.Now().Add(-time.Minute).UTC()
-	completedAt := time.Now().UTC()
+	jobStatus := "completed"
+	// Deliberately start with a completion whose job predates the held START.
+	startedAt := startClaim.ClaimedAt.Add(-time.Nanosecond)
+	completedAt := validStartedAt
 	var ghURL string
 	ghServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		jobMu.Lock()
 		defer jobMu.Unlock()
-		if r.URL.Path != "/repos/example/disposable/actions/jobs/501" {
+		if r.Method != http.MethodGet || r.URL.Path != "/repos/example/disposable/actions/jobs/501" {
 			w.WriteHeader(404)
 			return
 		}
@@ -94,6 +103,35 @@ func TestStockDeleteCurrentReadAndFencedRetirementRefuseFallbacksBusyStaleAndRep
 	}
 	t.Cleanup(ghClient.Close)
 
+	// Authentication and an exact runner ID are not enough: a completed job
+	// that started before this native START cannot establish lineage or drain.
+	preStartObs, err := ghClient.ObserveJobLifecycle(ctx, repo, 501, source.Observation())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.RecordNativeJob(ctx, created.Physical.PermitID, preStartObs); !errors.Is(err, admission.ErrNativeJob) {
+		t.Fatalf("expected ErrNativeJob for pre-START completion, got %v", err)
+	}
+	if _, err := f.c.RetireFenced(ctx, f.auth, rawHandle); !errors.Is(err, admission.ErrRunnerNotDrained) {
+		t.Fatalf("pre-START completion authorized retirement: %v", err)
+	}
+	preStartSnap, err := f.s.Snapshot(ctx)
+	if err != nil || preStartSnap.Allocated.Global.Runners != 1 {
+		t.Fatalf("pre-START completion changed the original charge: %+v (err=%v)", preStartSnap.Allocated.Global, err)
+	}
+	owner.mu.Lock()
+	preStartStops, preStartDeletes := owner.stopCalls, owner.deleteCalls
+	owner.mu.Unlock()
+	if preStartStops != 0 || preStartDeletes != 0 {
+		t.Fatalf("pre-START completion made retirement calls: stop=%d delete=%d", preStartStops, preStartDeletes)
+	}
+
+	// This fixture's real guarded START already succeeded above. Observe the
+	// exact same post-START job window first in progress, then completed.
+	jobMu.Lock()
+	jobStatus = "in_progress"
+	startedAt = validStartedAt
+	jobMu.Unlock()
 	// 3. Busy runner (in_progress job) is refused with ErrRunnerBusy.
 	inProgObs, err := ghClient.ObserveJobLifecycle(ctx, repo, 501, source.Observation())
 	if err != nil {
@@ -109,6 +147,7 @@ func TestStockDeleteCurrentReadAndFencedRetirementRefuseFallbacksBusyStaleAndRep
 	// Drain runner: job completes and guest init records process_tree_exited_unqualified + guest_network_closed.
 	jobMu.Lock()
 	jobStatus = "completed"
+	completedAt = inProgObs.Record().ObservedAt.Add(time.Nanosecond)
 	jobMu.Unlock()
 	compObs, err := ghClient.ObserveJobLifecycle(ctx, repo, 501, source.Observation())
 	if err != nil {
