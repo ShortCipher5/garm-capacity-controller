@@ -5,6 +5,8 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -135,5 +137,197 @@ func TestPressureRequiresSeparateCurrentReviewAndObservedIdentity(t *testing.T) 
 	pressure.Withdraw()
 	if got, err := gate.Read(ctx); !errors.Is(err, ErrUnavailable) || got != (Sample[int]{}) {
 		t.Fatalf("revoked review scheduled output: %+v, %v", got, err)
+	}
+}
+
+func pressureCancellationFixture(t *testing.T) (OptIn, *Projection, func() Challenge) {
+	t.Helper()
+	cfg, _, _ := bindingFixture(time.Now())
+	cfg.Observer.Role, cfg.Observer.Mode = PressureObserverRole, PressureObserverMode
+	incusPub, incusPriv := signingFixture(t)
+	observerPub, observerPriv := signingFixture(t)
+	p, err := NewPressureProjection(cfg, incusPub, observerPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approve := func() Challenge {
+		t.Helper()
+		challenge, err := p.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sign := func(role ReviewRole, key ed25519.PrivateKey) Attestation {
+			t.Helper()
+			msg, err := PressureAttestationMessage(role, challenge, challenge.Issued)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return Attestation{Observed: challenge.Issued, Signature: ed25519.Sign(key, msg)}
+		}
+		if err := p.Accept(challenge, sign(EnrollmentReviewer, incusPriv), sign(ObserverReviewer, observerPriv)); err != nil {
+			t.Fatal(err)
+		}
+		return challenge
+	}
+	return cfg, p, approve
+}
+
+func TestPressureWithdrawalCancelsWithoutReleasingUncooperativeRead(t *testing.T) {
+	for _, mutation := range []string{"withdraw", "begin", "clock rollback"} {
+		t.Run(mutation, func(t *testing.T) {
+			cfg, p, approve := pressureCancellationFixture(t)
+			var rollback atomic.Bool
+			p.clock = func() time.Time {
+				if rollback.Load() {
+					return time.Now().Add(-time.Minute)
+				}
+				return time.Now()
+			}
+			approve()
+
+			var calls atomic.Int32
+			entered := make(chan context.Context, 1)
+			release := make(chan struct{})
+			var once sync.Once
+			letReturn := func() { once.Do(func() { close(release) }) }
+			defer letReturn()
+			gate, err := NewPressure[int](cfg, p, sampleFunc(func(ctx context.Context) (Sample[int], error) {
+				if calls.Add(1) == 1 {
+					entered <- ctx
+					// Deliberately ignore ctx.Done until the test lets us
+					// return. A stale-but-plausible value must be dropped.
+					<-release
+				}
+				return Sample[int]{ObservedAt: time.Now(), Observer: cfg.Observer, Value: 3}, nil
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			type result struct {
+				sample Sample[int]
+				err    error
+			}
+			resultCh := make(chan result, 1)
+			go func() {
+				sample, err := gate.Read(t.Context())
+				resultCh <- result{sample, err}
+			}()
+			var inFlight context.Context
+			select {
+			case inFlight = <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("pressure sampler did not enter")
+			}
+
+			switch mutation {
+			case "withdraw":
+				p.Withdraw()
+			case "begin":
+				if _, err := p.Begin(); err != nil {
+					t.Fatal(err)
+				}
+			case "clock rollback":
+				rollback.Store(true)
+				if _, err := p.Current(t.Context(), cfg.Enrollment.HostID); !errors.Is(err, ErrUnavailable) {
+					t.Fatal("rollback did not close the review")
+				}
+				rollback.Store(false)
+			}
+			if !errors.Is(inFlight.Err(), context.Canceled) {
+				t.Fatal("review mutation returned before canceling the exact pressure read")
+			}
+
+			approve()
+			if got, err := gate.Read(t.Context()); !errors.Is(err, ErrUnavailable) || got != (Sample[int]{}) || calls.Load() != 1 {
+				t.Fatal("fresh review overlapped the revoked but still-running sampler")
+			}
+
+			letReturn()
+			select {
+			case out := <-resultCh:
+				if !errors.Is(out.err, ErrUnavailable) || out.sample != (Sample[int]{}) {
+					t.Fatal("stale sample escaped after replacement")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("revoked read did not finish")
+			}
+
+			if got, err := gate.Read(t.Context()); err != nil || got.Value != 3 || calls.Load() != 2 {
+				t.Fatalf("completed read did not release the exact slot: %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestPressureRegistrationRejectsStaleAndBoundsExactRelease(t *testing.T) {
+	cfg, p, approve := pressureCancellationFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	approve()
+	old, err := p.Current(ctx, cfg.Enrollment.HostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := p.registerPressureRead(ctx, old, cancel)
+	if first == nil {
+		t.Fatal("could not reserve first pressure read")
+	}
+	p.releasePressureRead(first)
+
+	approve()
+	if r := p.registerPressureRead(ctx, old, cancel); r != nil {
+		t.Fatal("stale review registered after generation change")
+	}
+	current, err := p.Current(ctx, cfg.Enrollment.HostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mismatched := current
+	mismatched.IncusAt = mismatched.IncusAt.Add(-time.Millisecond)
+	if r := p.registerPressureRead(ctx, mismatched, cancel); r != nil {
+		t.Fatal("generation match alone registered a different review")
+	}
+	if r := p.registerPressureRead(context.Background(), current, cancel); r != nil {
+		t.Fatal("registered an unbounded pressure read")
+	}
+	second := p.registerPressureRead(ctx, current, cancel)
+	if second == nil {
+		t.Fatal("could not reserve the current pressure read")
+	}
+	defer p.releasePressureRead(second)
+	p.releasePressureRead(first)
+	if r := p.registerPressureRead(ctx, current, cancel); r != nil {
+		t.Fatal("stale release cleared the active registration")
+	}
+}
+
+func TestPressureRegistrationPreservesCallerDeadlineAndReleasesOnTimeout(t *testing.T) {
+	cfg, p, approve := pressureCancellationFixture(t)
+	approve()
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	want, _ := ctx.Deadline()
+	calls := 0
+	gate, err := NewPressure[int](cfg, p, sampleFunc(func(readCtx context.Context) (Sample[int], error) {
+		calls++
+		if calls == 1 {
+			if got, ok := readCtx.Deadline(); !ok || !got.Equal(want) {
+				t.Fatal("local review replaced the earlier caller deadline")
+			}
+			<-readCtx.Done()
+			if !errors.Is(readCtx.Err(), context.DeadlineExceeded) {
+				t.Fatal("original deadline did not cancel the sample")
+			}
+		}
+		return Sample[int]{ObservedAt: time.Now(), Observer: cfg.Observer, Value: 5}, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := gate.Read(ctx); !errors.Is(err, ErrUnavailable) || got != (Sample[int]{}) || calls != 1 {
+		t.Fatal("expired read returned a sample or missed the deadline fixture")
+	}
+	if got, err := gate.Read(t.Context()); err != nil || got.Value != 5 || calls != 2 {
+		t.Fatalf("deadline held the slot or withdrew the independent review: %+v, %v", got, err)
 	}
 }

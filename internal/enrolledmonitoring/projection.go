@@ -86,6 +86,13 @@ type Projection struct {
 	last                       time.Time
 	message                    func(ReviewRole, Challenge, time.Time) ([]byte, error)
 	clock                      func() time.Time
+	pressureRead               *pressureReadRegistration
+}
+
+// pressureReadRegistration is private to the local pressure gate. The cancel
+// function belongs to its deadline context, never to a sampler or caller.
+type pressureReadRegistration struct {
+	cancel context.CancelFunc
 }
 
 func NewProjection(config OptIn, enrollmentKey, observerKey ed25519.PublicKey) (*Projection, error) {
@@ -207,7 +214,45 @@ func (p *Projection) Withdraw() {
 	p.clear()
 }
 
-func (p *Projection) clear() { p.pending, p.current, p.expires = Challenge{}, Review{}, time.Time{} }
+// registerPressureRead binds the local cancellation slot to the same complete
+// review the gate checked. Revocation before registration is refused; a
+// concurrent revoke/dial is not an atomic operation across this boundary.
+func (p *Projection) registerPressureRead(ctx context.Context, review Review, cancel context.CancelFunc) *pressureReadRegistration {
+	if p == nil || ctx == nil || ctx.Err() != nil || cancel == nil ||
+		!validPressureObserver(p.config.Observer, p.config.Enrollment) {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	at, ok := p.now()
+	deadline, bounded := ctx.Deadline()
+	if !ok || !bounded || ctx.Err() != nil || !at.Before(deadline) || !at.Before(p.expires) ||
+		!p.current.Allowed || p.current != review || p.pressureRead != nil {
+		return nil
+	}
+	registration := &pressureReadRegistration{cancel: cancel}
+	p.pressureRead = registration
+	return registration
+}
+
+func (p *Projection) releasePressureRead(registration *pressureReadRegistration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pressureRead == registration {
+		p.pressureRead = nil
+	}
+}
+
+func (p *Projection) clear() {
+	p.pending, p.current, p.expires = Challenge{}, Review{}, time.Time{}
+	if active := p.pressureRead; active != nil && active.cancel != nil {
+		// Cancel the gate's standard deadline context synchronously. No
+		// sampler, resolver or transport callback is called under this
+		// mutex. Keep the slot occupied until the actual owner returns.
+		active.cancel()
+		active.cancel = nil
+	}
+}
 
 func (p *Projection) now() (time.Time, bool) {
 	at := p.clock()

@@ -84,10 +84,11 @@ type Sampler[T any] interface {
 }
 
 type Gate[T any] struct {
-	config    OptIn
-	authority Authority
-	sampler   Sampler[T]
-	clock     func() time.Time
+	config             OptIn
+	authority          Authority
+	sampler            Sampler[T]
+	clock              func() time.Time
+	pressureProjection *Projection
 }
 
 func New[T any](c OptIn, authority Authority, sampler Sampler[T]) (*Gate[T], error) {
@@ -103,7 +104,14 @@ const (
 // does not establish host provenance: its two independent reviewers and
 // actual same-session sampler must establish the current host binding.
 func NewPressure[T any](c OptIn, authority Authority, sampler Sampler[T]) (*Gate[T], error) {
-	return newGate(c, authority, sampler, validPressureObserver)
+	g, err := newGate(c, authority, sampler, validPressureObserver)
+	if err == nil {
+		// Only the concrete local pressure projection can signal exact
+		// generation withdrawal. Other authorities keep their existing
+		// deadline and post-read checks.
+		g.pressureProjection, _ = authority.(*Projection)
+	}
+	return g, err
 }
 
 func newGate[T any](c OptIn, authority Authority, sampler Sampler[T], validate func(Observer, Enrollment) bool) (*Gate[T], error) {
@@ -135,7 +143,21 @@ func (g *Gate[T]) Read(ctx context.Context) (Sample[T], error) {
 	}
 	expires := minTime(before.IncusAt.Add(freshness), before.ObserverAt.Add(freshness))
 	readCtx, cancel := context.WithDeadline(ctx, expires)
-	defer cancel()
+	var registration *pressureReadRegistration
+	defer func() {
+		// Cancel without holding the projection mutex before releasing
+		// the exact slot. A canceled sampler still owns it until return.
+		cancel()
+		if registration != nil {
+			g.pressureProjection.releasePressureRead(registration)
+		}
+	}()
+	if p := g.pressureProjection; p != nil {
+		registration = p.registerPressureRead(readCtx, before, cancel)
+		if registration == nil {
+			return none, ErrUnavailable
+		}
+	}
 	sampleStarted := g.clock()
 	if readCtx.Err() != nil || sampleStarted.Before(now) || !beforeDeadline(readCtx, sampleStarted) {
 		return none, ErrUnavailable
