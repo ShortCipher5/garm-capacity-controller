@@ -8,6 +8,9 @@ const states = {
   manual_review: "Existing or partial host state was detected. No automatic change is offered. Check the daemon, pool, profile and previous installation before continuing.",
   unsupported: "OS, init system or Incus major version is outside this recipe. No automatic change is offered."
 };
+const unresolvedHoldCode = "unresolved_installation_hold";
+const holdMessage = "Installation on hold: an earlier installation outcome is unknown. You can inspect this host, but inspection does not clear the hold. Contact the operator before trying again.";
+
 function BridgeAPTHint({hint}) {
   if (!hint) return null;
   if (hint.status==="unverified_local_candidate" && typeof hint.version==="string" && typeof hint.architecture==="string") {
@@ -27,8 +30,9 @@ export function IncusHostSetup() {
   const token=useRef(null), active=useRef(null);
   useEffect(()=>()=>{active.current?.abort();active.current=null;},[]);
   const target=targets.find(t=>t.target_id===id);
+  const held=target?.unresolved_installation_hold===true;
   async function send(action){
-    if(active.current || (action!=="list"&&!target) || (action==="apply"&&(!approved||!review?.review_digest)))return;
+    if(active.current || (action!=="list"&&!target) || (action==="apply"&&(held||!approved||!review?.review_digest)))return;
     const secret=token.current.value.trim();token.current.value="";
     if(!/^[a-f0-9]{64}$/.test(secret)){setMessage("Enter the separate Incus setup token for this action.");return;}
     const controller=new AbortController();active.current=controller;setBusy(true);setApproved(false);setMessage("");
@@ -40,8 +44,22 @@ export function IncusHostSetup() {
       const response=await fetch("/admin/api/v1/incus-setup",{method:body?"POST":"GET",signal:controller.signal,redirect:"error",cache:"no-store",credentials:"omit",headers:{Authorization:"Bearer "+secret,Accept:"application/json",...(body?{"Content-Type":"application/json"}:{})},...(body?{body:JSON.stringify(body)}:{})});
       const data=await response.json();
       if(active.current!==controller)return;
+      if(change&&response.status===409&&data?.code===unresolvedHoldCode){
+        // The receipt belongs to the submitted request, not a later selection.
+        setTargets(previous=>previous.map(t=>t.target_id===body.target_id?{...t,unresolved_installation_hold:true}:t));
+        return;
+      }
       if(!response.ok)throw Error(data.error||"Request unavailable.");
-      if(action==="list"){if(!Array.isArray(data.targets))throw Error("Invalid target response.");setTargets(data.targets);setMessage("Select a target to inspect. List does not contact hosts.");return;}
+      if(action==="list"){
+        if(!Array.isArray(data.targets))throw Error("Invalid target response.");
+        setTargets(previous=>{
+          const heldIDs=new Set(previous.filter(t=>t.unresolved_installation_hold===true).map(t=>t.target_id));
+          return data.targets.map(t=>heldIDs.has(t.target_id)&&t.unresolved_installation_hold!==false?
+            {...t,unresolved_installation_hold:true}:t);
+        });
+        setMessage("Select a target to inspect. List does not contact hosts.");
+        return;
+      }
       if(data.target_id!==id)throw Error("Unexpected target in response.");
       if(change){if(response.status!==202||data.review_digest!==body.review_digest||data.status!=="unknown")throw Error("Unexpected installation receipt.");setMessage("Installation request recorded. Reload targets and status to check the outcome.");return;}
       if(data.report?.outcome!=="observed"||data.report.placement_eligible!==false||!Object.hasOwn(states,data.report.state))throw Error("Unrecognized host observation.");
@@ -56,12 +74,13 @@ export function IncusHostSetup() {
     <label>Incus setup target <select value={id} disabled={busy} onChange={e=>{setID(e.target.value);setReview(null);setApproved(false);setMessage("");}}><option value="">Choose a pinned server</option>{targets.map(t=><option key={t.target_id}>{t.target_id}</option>)}</select></label>
     {target&&<><p>Destination: {target.admin_user}@{target.address}:{target.port}. Host pin: <code>{target.host_key}</code>. Administrator key: <code>{target.admin_key_fingerprint}</code>. Recipe: <code>{target.recipe_sha256}</code>.</p>
     {target.bootstrap&&<p>Fresh host connector: create restricted project <code>{target.bootstrap.project}</code>; attach the verified minimal root pool and managed bridge to its default profile; trust only the client certificate <code>{target.bootstrap.client_certificate_sha256}</code> in this project; then bind the Incus HTTPS listener to <code>{target.bootstrap.listen}</code>. This client can manage resources in the project, not on the entire host. The private key never goes to the server. Existing setups are not modified.</p>}
-    <p>Last installation: {target.last_attempt?.status||"none recorded"}{target.running?" (in progress)":""}. An unknown result may include host changes; inspect before retrying and preserve existing data.</p>
+    <p>Last installation: {target.last_attempt?.status||"none recorded"}{target.running?" (in progress)":""}.{!held&&" An unknown result may include host changes; inspect before retrying and preserve existing data."}</p>
+    {held&&<p>{holdMessage}</p>}
     <button type="button" disabled={busy||target.running} onClick={()=>send("inspect")}>Inspect host without installing</button></>}
     {review&&<><p>{states[review.report.state]} {review.report.server_version&&(review.report.state==="missing"?"Debian package candidate: ":"Daemon version: ")+review.report.server_version+"."}</p>
     {review.report.state==="pristine_missing_dnsmasq"&&<BridgeAPTHint hint={review.report.bridge_apt_hint}/>}
     {review.report.state==="configured"&&<p>Controller connection: {review.connector_route==="authenticated_same_daemon"?"authenticated and matched to this server via "+review.connector_profile:review.connector_route==="unavailable_or_mismatch"?"could not verify that the configured profile connects to this server":"no verified connector profile supplied"}. Placement is not enabled. {review.connector_route==="authenticated_same_daemon"?<a href="#server-discovery">Continue to server discovery and disabled host enrollment</a>:"Verify the configured connector identity before continuing."}</p>}
-    {["missing","pristine"].includes(review.report.state)&&review.review_digest&&<><p>Fixed recipe: <code>apt-get install incus=&lt;reviewed Debian package version&gt;</code> only if missing, then <code>incus admin init --minimal</code> only if pristine. No host credentials or custom commands are accepted here. Re-enter the setup token to apply. Installation is a host change; the restricted inventory helper and separate mTLS connector are not elevated by it.</p>
+    {!held&&["missing","pristine"].includes(review.report.state)&&review.review_digest&&<><p>Fixed recipe: <code>apt-get install incus=&lt;reviewed Debian package version&gt;</code> only if missing, then <code>incus admin init --minimal</code> only if pristine. No host credentials or custom commands are accepted here. Re-enter the setup token to apply. Installation is a host change; the restricted inventory helper and separate mTLS connector are not elevated by it.</p>
     <label><input type="checkbox" checked={approved} onChange={e=>setApproved(e.target.checked)}/> I approve these host changes for the pinned target above.</label>
     <button type="button" disabled={busy||!approved} onClick={()=>send("apply")}>Apply reviewed Incus setup</button></>}</>}
     {message&&<p role="status">{message}</p>}
