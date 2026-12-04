@@ -5,6 +5,8 @@ package nativecapsule
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -43,9 +45,14 @@ func TestCounterIdentityParsesOnlyBoundedBootAndStartFields(t *testing.T) {
 func TestCounterIdentityRefusesAbsentCanceledAndClosedCustody(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
+	root, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
 	for _, g := range []GuestKernel{{}, {state: &guestKernel{closed: true}}} {
 		for _, c := range []context.Context{nil, ctx, context.Background()} {
-			if out, err := g.ObserveCounterIdentity(c); !errors.Is(err, ErrCapsule) || out.Current() {
+			if out, err := g.ObserveCounterIdentity(c, root); !errors.Is(err, ErrCapsule) || out.Current() {
 				t.Fatal("unheld or closed guest yielded counter identity")
 			}
 		}
@@ -76,5 +83,51 @@ func TestCounterIdentityRejectsOrdinaryDirectoryDescriptor(t *testing.T) {
 	defer unix.Close(fd)
 	if key, ok := readCounterGroupKey(fd); ok || key != (counterGroupKey{}) {
 		t.Fatal("ordinary directory supplied cgroup identity")
+	}
+}
+
+func TestCounterFixedReadRefusesSymlinksAndWrongRoot(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "fixture"), []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("fixture", filepath.Join(dir, "symlink")); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(fd, &fs); err != nil {
+		t.Fatal(err)
+	}
+	magic := int64(fs.Type) // synthetic ordinary-directory fixture only
+	key, ok := readCounterDirectoryKey(fd, magic)
+	if !ok {
+		t.Fatal("fixture descriptor unavailable")
+	}
+	ctx := context.Background()
+	for _, name := range []string{"symlink", "../outside"} {
+		if _, err := readCounterFixedFile(ctx, fd, key, magic, name, 8); !errors.Is(err, ErrCapsule) {
+			t.Fatal("followed a symlink or an escaping path")
+		}
+	}
+	wrong := key
+	wrong.ino++
+	if _, err := readCounterFixedFile(ctx, fd, wrong, magic, "fixture", 8); !errors.Is(err, ErrCapsule) {
+		t.Fatal("wrong held root was accepted")
+	}
+	if _, err := readCounterFixedFile(ctx, fd, key, magic, "fixture", 3); !errors.Is(err, ErrCapsule) {
+		t.Fatal("oversized answer was accepted")
+	}
+	probe, err := unix.Openat2(fd, "fixture", &unix.OpenHow{Flags: unix.O_RDONLY})
+	if err != nil {
+		t.Skip("openat2 unavailable; implementation refuses without fallback")
+	}
+	defer unix.Close(probe)
+	if got, err := readCounterFixedFile(ctx, fd, key, magic, "fixture", 8); err != nil || string(got) != "test" {
+		t.Fatalf("same-directory synthetic fixture refused: %q %v", got, err)
 	}
 }
