@@ -83,6 +83,10 @@ func New(ctx context.Context, domain *nativedomain.Domain, policy Policy) (*Clie
 	return c, nil
 }
 func (c *Client) Identity(ctx context.Context) (Identity, error) {
+	return c.readIdentity(ctx, false)
+}
+
+func (c *Client) readIdentity(ctx context.Context, protectedStartup bool) (Identity, error) {
 	if c == nil || (c.domain == nil && c.capsule == nil) || c.http == nil {
 		return Identity{}, ErrNative
 	}
@@ -100,6 +104,9 @@ func (c *Client) Identity(ctx context.Context) (Identity, error) {
 	identity, err := parseIdentityDriver(raw, c.domainID(), time.Now().UTC(), expectedDriver)
 	if err != nil {
 		return Identity{}, err
+	}
+	if protectedStartup && (c.capsule == nil || !protectedStartupListenersEmpty(raw)) {
+		return Identity{}, ErrNative
 	}
 	if c.identity.Valid() && (identity.domain != c.identity.domain || identity.key != c.identity.key || identity.origin != c.identity.origin || identity.scope != c.identity.scope || identity.server != c.identity.server || identity.version != c.identity.version) {
 		return Identity{}, ErrNative

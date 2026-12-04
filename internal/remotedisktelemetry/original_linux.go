@@ -27,20 +27,43 @@ var errOriginalReader = errors.New("reviewed original disk allocation receipt un
 // projection only — not proof of custody, authorization or freshness
 // beyond this single exchange; the caller owns every placement decision.
 type originalReader struct {
-	endpoint  string
-	address   string
-	host, key string
-	serverKey [32]byte
-	trust     *tls.Config
-	client    tls.Certificate
-	inFlight  *atomic.Bool
+	endpoint    string
+	address     string
+	host, key   string
+	serverKey   [32]byte
+	incusKey    [32]byte
+	reviewUntil time.Time
+	trust       *tls.Config
+	client      tls.Certificate
+	inFlight    *atomic.Bool
+}
+
+// originalReaderRoles must come from an independently reviewed route.
+// The three background pins are not discovered from the receipt or TLS peer.
+type originalReaderRoles struct {
+	incus, sender, display [32]byte
+	expires                time.Time
+}
+
+func (roles originalReaderRoles) distinct(server, client [32]byte) bool {
+	seen := make(map[[32]byte]struct{}, 5)
+	for _, key := range [][32]byte{server, client, roles.incus, roles.sender, roles.display} {
+		if key == ([32]byte{}) {
+			return false
+		}
+		if _, duplicate := seen[key]; duplicate {
+			return false
+		}
+		seen[key] = struct{}{}
+	}
+	return true
 }
 
 // newOriginalReader freezes existing reviewed trust and performs no
 // network I/O. Origin, SPKI pin, host, reservation and TLS material must
 // be supplied independently of any observation or request; the pin must
 // differ from the client role key, which ownHTTPReaderTrust enforces.
-func newOriginalReader(origin, pin, host, reservation string, trust HTTPClientTrust) (*originalReader, error) {
+func newOriginalReader(origin, pin, host, reservation string, trust HTTPClientTrust, roles originalReaderRoles) (*originalReader, error) {
 	u, ok := reviewedHTTPOrigin(origin)
 	if !ok || u.Path != "" || !validOriginalName(host) ||
 		!diskallocation.Hash(reservation) || !diskallocation.Hash(pin) {
@@ -50,7 +73,11 @@ func newOriginalReader(origin, pin, host, reservation string, trust HTTPClientTr
 	if _, err := hex.Decode(serverKey[:], []byte(pin)); err != nil {
 		return nil, errOriginalReader
 	}
-	t, client, err := ownHTTPReaderTrust(trust, u.Hostname(), serverKey, time.Now().UTC())
+	now := time.Now().UTC()
+	if !roles.distinct(serverKey, trust.ClientKeySHA256) || !now.Before(roles.expires) {
+		return nil, errOriginalReader
+	}
+	t, client, err := ownHTTPReaderTrust(trust, u.Hostname(), serverKey, now)
 	if err != nil {
 		return nil, errOriginalReader
 	}
@@ -62,6 +89,7 @@ func newOriginalReader(origin, pin, host, reservation string, trust HTTPClientTr
 	return &originalReader{
 		endpoint: u.String(), address: net.JoinHostPort(u.Hostname(), port),
 		host: host, key: reservation, serverKey: serverKey,
+		incusKey: roles.incus, reviewUntil: roles.expires.UTC(),
 		trust: t, client: client, inFlight: &atomic.Bool{},
 	}, nil
 }
@@ -69,14 +97,15 @@ func newOriginalReader(origin, pin, host, reservation string, trust HTTPClientTr
 // singleTransport mirrors HTTPReader.singleTransport: one fresh pinned
 // handshake per attempt, no proxy, pooling, redirect or replay, and the
 // socket deadline pinned to the verified chain cutoff.
-func (r *originalReader) singleTransport(readCtx context.Context, absolute time.Time) *http.Transport {
+func (r *originalReader) singleTransport(readCtx context.Context, bounds originalReadBounds, peerCutoff *atomic.Pointer[httpPeerCutoff]) *http.Transport {
 	var dialed atomic.Bool
 	return &http.Transport{
 		Proxy: nil, DisableKeepAlives: true, DisableCompression: true,
 		ResponseHeaderTimeout: 5 * time.Second, MaxResponseHeaderBytes: 8 << 10,
 		DialTLSContext: func(dialCtx context.Context, network, address string) (net.Conn, error) {
 			current := func() bool {
-				return dialCtx.Err() == nil && readCtx.Err() == nil && time.Now().UTC().Before(absolute)
+				now := time.Now()
+				return dialCtx.Err() == nil && readCtx.Err() == nil && bounds.current(now, now.UTC())
 			}
 			if network != "tcp" || address != r.address || !current() || !dialed.CompareAndSwap(false, true) {
 				return nil, errOriginalReader
@@ -107,64 +136,76 @@ func (r *originalReader) singleTransport(readCtx context.Context, absolute time.
 				return nil, errOriginalReader
 			}
 			state := tlsConn.ConnectionState()
-			until, verified := httpVerifiedPeerUntil(&state, time.Now().UTC())
-			if !verified || conn.SetDeadline(earlier(absolute, until)) != nil || !current() {
+			handshake := time.Now()
+			chain, verified := chooseHTTPPeerChain(&state, handshake.UTC())
+			cutoff := projectHTTPPeerCutoff(chain, bounds.started, handshake)
+			if !verified || !cutoff.current(handshake, handshake.UTC()) ||
+				conn.SetDeadline(earlier(bounds.elapsed, cutoff.elapsed)) != nil || !current() {
 				_ = conn.Close()
 				return nil, errOriginalReader
 			}
+			peerCutoff.Store(&cutoff)
 			return conn, nil
 		},
 	}
 }
 
-// originalLeaseCurrent reports whether the caller's lease deadline is
-// still ahead, comparing the monotonic readings the deadline and
-// time.Now carry where the clock supports it. It never relies on
-// cancellation having arrived.
-func originalLeaseCurrent(ctx context.Context) bool {
-	end, ok := ctx.Deadline()
-	return ok && ctx.Err() == nil && time.Now().Before(end)
+// Retain the original parent context and immutable wall bounds in addition
+// to the projected elapsed deadline. A local clock step or delayed async
+// cancellation must not extend the attempt or an underlying lease.
+type originalReadBounds struct {
+	parent                      context.Context
+	started, elapsed, wallUntil time.Time
+	clientLeaf                  *x509.Certificate
 }
 
-// originalResultCurrent re-validates a fully read receipt against every
-// limit: the caller lease and the elapsed attempt cutoff on the
-// monotonic clock, then certificate validity on wall time against the
-// same verified connection. Cancellation alone is never the proof.
-func originalResultCurrent(ctx context.Context, elapsed time.Time, leaf *x509.Certificate, peer *tls.ConnectionState, finished time.Time) bool {
-	if ctx == nil || !originalLeaseCurrent(ctx) || !finished.Before(elapsed) ||
-		!httpRoleTime(leaf, finished.UTC()) {
-		return false
+func newOriginalReadBounds(ctx context.Context, started, reviewUntil time.Time, leaf *x509.Certificate) (originalReadBounds, bool) {
+	var none originalReadBounds
+	if ctx == nil || ctx.Err() != nil || !httpRoleTime(leaf, started.UTC()) {
+		return none, false
 	}
-	_, verified := httpVerifiedPeerUntil(peer, finished.UTC())
-	return verified
+	lease, ok := ctx.Deadline()
+	if !ok {
+		return none, false
+	}
+	wall := earlier(earlier(lease.UTC(), reviewUntil.UTC()), leaf.NotAfter.UTC())
+	wallElapsed := started.Add(wall.Sub(started.Round(0)))
+	elapsed := earlier(earlier(started.Add(maxAttempt), started.Add(lease.Sub(started))), wallElapsed)
+	bounds := originalReadBounds{parent: ctx, started: started, elapsed: elapsed, wallUntil: wall, clientLeaf: leaf}
+	return bounds, bounds.current(started, started.UTC())
 }
 
-// read makes at most one receipt request. The caller's context must carry
-// the lease as a deadline; the attempt cutoff is the earliest of that
-// lease, the elapsed attempt limit and the client leaf expiry. Elapsed
-// limits stay on the monotonic clock the deadlines carry, certificate
-// validity stays on wall time, every limit is checked explicitly before
-// dispatch and again before returning, and a late or expired result is
-// rejected without relying on cancellation having arrived.
+func (b originalReadBounds) current(elapsed, wall time.Time) bool {
+	return b.parent != nil && b.parent.Err() == nil && elapsed.Before(b.elapsed) &&
+		wall.Before(b.wallUntil) && httpRoleTime(b.clientLeaf, wall)
+}
+
+func (b originalReadBounds) accepts(peer *tls.ConnectionState, cutoff *httpPeerCutoff, elapsed, wall time.Time) bool {
+	return b.current(elapsed, wall) && cutoff.current(elapsed, wall) && cutoff.chain.currentIn(peer, wall)
+}
+
+// read makes one authenticated exchange only. That response does not
+// establish installed allocation custody or continuous lease renewal.
 func (r *originalReader) read(ctx context.Context) (diskallocation.Receipt, error) {
+	return r.readWithCompletionSample(ctx, func() (time.Time, time.Time) {
+		now := time.Now()
+		return now, now.UTC()
+	})
+}
+
+// Tests may override only the final comparison sample, never transport clocks.
+func (r *originalReader) readWithCompletionSample(ctx context.Context, sample func() (time.Time, time.Time)) (diskallocation.Receipt, error) {
 	var none diskallocation.Receipt
 	if r == nil || r.inFlight == nil || r.trust == nil || ctx == nil || ctx.Err() != nil ||
-		!localLeaseCurrent(ctx) || !originalLeaseCurrent(ctx) || !r.inFlight.CompareAndSwap(false, true) {
+		!r.inFlight.CompareAndSwap(false, true) {
 		return none, errOriginalReader
 	}
 	defer r.inFlight.Store(false)
-	lease, _ := ctx.Deadline()
-	started := time.Now()
-	// The per-attempt cutoff keeps the monotonic reading the caller's
-	// deadline carries, so a wall-clock step cannot stretch it.
-	elapsed := earlier(lease, started.Add(maxAttempt))
-	if !started.Before(elapsed) || !httpRoleTime(r.client.Leaf, started.UTC()) {
+	bounds, current := newOriginalReadBounds(ctx, time.Now(), r.reviewUntil, r.client.Leaf)
+	if !current {
 		return none, errOriginalReader
 	}
-	// Arming timers and sockets may mix in the wall-only certificate
-	// expiry; the explicit checks below never depend on it.
-	absolute := earlier(elapsed, r.client.Leaf.NotAfter)
-	ctx, stop := context.WithDeadline(ctx, absolute)
+	ctx, stop := context.WithDeadline(ctx, bounds.elapsed)
 	defer stop()
 	var nonce [32]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
@@ -179,10 +220,12 @@ func (r *originalReader) read(ctx context.Context) (diskallocation.Receipt, erro
 	req.Header.Set("Cache-Control", "no-store")
 	// Check every limit explicitly before dispatch; an armed timer is a
 	// backstop, never the proof that the attempt is still current.
-	if !originalLeaseCurrent(ctx) || !time.Now().Before(elapsed) || !httpRoleTime(r.client.Leaf, time.Now().UTC()) {
+	now := time.Now()
+	if ctx.Err() != nil || !bounds.current(now, now.UTC()) {
 		return none, errOriginalReader
 	}
-	transport := r.singleTransport(ctx, absolute)
+	var peerCutoff atomic.Pointer[httpPeerCutoff]
+	transport := r.singleTransport(ctx, bounds, &peerCutoff)
 	defer transport.CloseIdleConnections()
 	res, err := transport.RoundTrip(req)
 	if err != nil {
@@ -208,7 +251,9 @@ func (r *originalReader) read(ctx context.Context) (diskallocation.Receipt, erro
 	// re-check every limit after the body is read, on the monotonic
 	// clock for lease and elapsed cutoff and on wall time for the
 	// certificates, without relying on cancellation having arrived.
-	if !ok || !originalResultCurrent(ctx, elapsed, r.client.Leaf, res.TLS, time.Now()) {
+	elapsed, wall := sample()
+	if !ok || out.ServerSPKI != hex.EncodeToString(r.incusKey[:]) || ctx.Err() != nil ||
+		!bounds.accepts(res.TLS, peerCutoff.Load(), elapsed, wall) {
 		return none, errOriginalReader
 	}
 	return out, nil

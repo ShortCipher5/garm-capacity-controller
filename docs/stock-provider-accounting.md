@@ -38,6 +38,39 @@ original charge and prohibit resubmission. A restart does not clear an intent.
 An exact confirmed response can be read; it is not authority to create again.
 Certificate rotation does not silently rewrite an existing origin.
 
+`ExecuteOfflineProtectedStockDispatch` connects that same one-shot claim and
+protected callback to the atomic offline original-handle commit: the confirmed
+original result, the original stock instance row and the reservation/attempt are
+bound to the immutable native incarnation and exact owning scope in one
+transaction, and only then is the opaque handle returned — and only that live,
+just-executed CREATE may report Running.
+`ClassifyOfflineProtectedStockCreate` physically reads the durable claim state
+(absent, committed, unresolved or conflicting) so a repeated command after a
+lost acknowledgment or restart never fetches bootstrap metadata, never
+dispatches and never presents history as a live result; it receives a safe
+refusal while the charge is retained. `RecoverOfflineProtectedStockCreate`
+remains the authorized read that retrieves the exact committed handle from the
+durable records; it never redispatches, never writes, and never reconstructs
+identity from a name, labels or a current provider listing. A missing, ambiguous
+or conflicting binding keeps the reservation charged and returns no usable
+handle. The private
+journal is prepared explicitly offline and is required before the native stock
+bridge can be constructed; the runtime path stays disabled.
+
+`StockDeleteBindingRead` joins the committed binding, the ledger's hold/cancel
+state and independently authenticated current incarnation/ownership evidence
+under one admitted read fence — a single read-only transaction over a
+reconciled, fresh ledger that derives the original and the disposition from the
+same snapshot and brackets the current read — for the read-only
+`CheckStockDeleteHandle`. The join identifies the original runner only: it
+holds on a same-name replacement, wrong scope, missing evidence or stale
+authority, and it never enables live DELETE, releases a slot, or treats the
+retained accounting record as proof that the instance and its storage are gone.
+Because protected CREATE evidence does not yet retain an independently
+authenticated physical incarnation generation, the durable subject's
+`Generation` stays empty and every DELETE identity check holds today; the
+protected native owner evidence producer owns that missing marker.
+
 Schema 16 preserves all prior charges and closes readiness for fresh reconciliation.
 SQLite backups retain stock provenance and validate it against plans, audit and
 canonical dispatch references. Restoration does not activate execution. Missing

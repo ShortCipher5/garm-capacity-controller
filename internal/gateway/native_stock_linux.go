@@ -45,6 +45,11 @@ func NewNativeStock(ctx context.Context, store *admission.SQLiteStore, controlle
 	if store == nil || controller == "" || len(pools) == 0 || store.RuntimeLineageBound() || store.CheckOfflineBroker(ctx) != nil {
 		return nil, ErrPolicy
 	}
+	// The bridge publishes original identity, so the exact private handle
+	// journal must already exist. It is never installed implicitly here.
+	if store.CheckOfflineStockCreateHandleJournal(ctx) != nil {
+		return nil, ErrPolicy
+	}
 	profiles, e := store.CurrentBrokerPoolProfiles(ctx)
 	if e != nil {
 		return nil, ErrUnavailable
@@ -119,6 +124,19 @@ func (f *NativeStock) CreateStockProvider(ctx context.Context, b common.Bootstra
 	if e != nil {
 		return empty, ErrPolicy
 	}
+	// Classify the durable claim before any source read or dispatch. A
+	// committed, unresolved or conflicting attempt is never another CREATE and
+	// never a live Running claim from history: stock GARM persists the CREATE
+	// response verbatim, and current identity/liveness cannot be authenticated
+	// here. The charge is retained; a committed handle stays retrievable only
+	// through the authorized recovery read. No same-name substitute is used.
+	attempt, _, e := f.store.ClassifyOfflineProtectedStockCreate(ctx, key(f.controller, b.PoolID, b.Name), authority, digest)
+	if e != nil {
+		return empty, ErrUnavailable
+	}
+	if attempt != admission.OfflineStockCreateAbsent {
+		return empty, ErrUnavailable
+	}
 	state, e := f.store.ReadBrokerGrantState(ctx)
 	if e != nil {
 		return empty, ErrUnavailable
@@ -174,13 +192,31 @@ func (f *NativeStock) CreateStockProvider(ctx context.Context, b common.Bootstra
 	if !ok {
 		return empty, ErrUnavailable
 	}
-	result, e := host.coordinator.ExecuteProtected(ctx, plan, binding, authority, digest, source)
-	if e != nil || result.State != "confirmed" || result.ResourceID == "" {
+	result, e := host.coordinator.ExecuteProtectedOriginal(ctx, plan, binding, authority, digest, source)
+	if e != nil {
+		// A concurrent identical command claimed the one-shot dispatch first.
+		// This caller's CREATE never ran, so it has no live result to report:
+		// refuse rather than present the other attempt's history as Running.
 		return empty, ErrUnavailable
 	}
-	// This is the first confirmed response only. Repeated Create is not translated
-	// into a new mutation or an assertion that an old instance is still running.
-	return common.ProviderInstance{ProviderID: b.Name, Name: b.Name, OSType: common.Linux, OSArch: b.OSArch, Status: common.InstanceRunning}, nil
+	// Only the attempt that just executed the protected sequence may report a
+	// live CREATE result. The opaque original handle is published because its
+	// binding committed in the same transaction as that confirmation.
+	instance, ok := originalStockInstance(b, result, authority)
+	if !ok {
+		return empty, ErrUnavailable
+	}
+	return instance, nil
+}
+
+// originalStockInstance publishes the committed opaque original handle, never
+// a runner name. The handle is an index into durable original identity; it is
+// not proof that the instance is still running and grants no DELETE authority.
+func originalStockInstance(b common.BootstrapInstance, record admission.StockCreateHandleRecord, authority admission.StockProviderAuthority) (common.ProviderInstance, bool) {
+	if record.Handle.String() == "" || record.NativeName != b.Name || record.Authority != authority {
+		return common.ProviderInstance{}, false
+	}
+	return common.ProviderInstance{ProviderID: record.Handle.String(), Name: b.Name, OSType: common.Linux, OSArch: b.OSArch, Status: common.InstanceRunning}, true
 }
 
 func (f *NativeStock) AuthorizesStockAuthority(authority admission.StockProviderAuthority) bool {

@@ -2,6 +2,7 @@ package admission
 
 import (
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"strings"
@@ -50,11 +51,12 @@ type StockDeleteHandleObservation struct {
 }
 
 // StockDeleteIdentityRead is a trusted read boundary, not request JSON and not
-// a sequence of arbitrary fallback queries. A future adapter must authenticate
+// a sequence of arbitrary fallback queries. An adapter must authenticate
 // current physical identity independently and obtain the original, hold and
-// cancellation facts under one admitted read fence. An adapter unable to do so
-// must report unknown or an error. It must honor cancellation itself; this
-// check cannot force a noncooperative reader to return. No adapter is installed here.
+// cancellation facts under one admitted read fence, as StockDeleteBindingRead
+// does; an adapter unable to do so must report unknown or an error. It must
+// honor cancellation itself; this check cannot force a noncooperative reader
+// to return. No adapter is installed in any executable.
 type StockDeleteIdentityRead func(context.Context, StockProviderAuthority, stockhandle.Handle) (StockDeleteHandleObservation, error)
 
 // CheckStockDeleteHandle verifies the opaque handle and independently pinned
@@ -126,4 +128,108 @@ func stockDeleteNativeName(s string) bool {
 		}
 	}
 	return true
+}
+
+// StockDeleteCurrentObservation is the independently authenticated current
+// half of the DELETE identity join: the exact physical incarnation and
+// ownership as observed now, plus the reader's local observation time. It must
+// never be copied from the durable original or derived from a name, labels or
+// a current provider listing. Hold/cancel state is not accepted from the
+// reader; it is derived from the ledger under the same admitted read fence.
+type StockDeleteCurrentObservation struct {
+	Subject    StockDeleteReadSubject
+	ObservedAt time.Time
+}
+
+// StockDeleteCurrentRead supplies current evidence for one exact original
+// handle. The reader authenticates the physical incarnation and ownership
+// independently; this boundary cannot force a noncooperative reader to return.
+type StockDeleteCurrentRead func(context.Context, StockProviderAuthority, stockhandle.Handle) (StockDeleteCurrentObservation, error)
+
+// StockDeleteBindingRead joins the durable original binding, the ledger's
+// hold/cancel state and independently authenticated current evidence under one
+// admitted read fence: a single physically read-only transaction that requires
+// a reconciled, fresh ledger and exact private journal, derives the original
+// and the disposition from the same snapshot, and brackets the current
+// evidence read inside that fence. A missing, ambiguous or conflicting binding
+// holds. An affirmative match is still not DELETE authority, fencing against a
+// later change, job quiescence or permission to free capacity.
+//
+// The durable subject's Generation stays empty: the protected CREATE evidence
+// chain does not yet retain an independently authenticated physical
+// incarnation marker, so every DELETE identity check holds today. The empty
+// field is missing evidence, never a wildcard; the protected native owner
+// evidence producer owns that marker.
+func (s *SQLiteStore) StockDeleteBindingRead(current StockDeleteCurrentRead) StockDeleteIdentityRead {
+	return func(ctx context.Context, authority StockProviderAuthority, handle stockhandle.Handle) (StockDeleteHandleObservation, error) {
+		if s == nil || current == nil {
+			return StockDeleteHandleObservation{}, ErrStockDeleteIdentity
+		}
+		var out StockDeleteHandleObservation
+		err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+			if requireOfflineBroker(tx) != nil || !preparedOfflineStockDispatch(tx) {
+				return ErrStockDeleteIdentity
+			}
+			config, ready, epoch, _, err := sqliteMetadata(tx)
+			if err != nil || !ready || epoch == int64(1<<63-1) || !sqliteObservationsFresh(config, s.now()) {
+				return ErrStockDeleteIdentity
+			}
+			record, err := stockCreateHandleRecord(tx, authority, handle)
+			if err != nil {
+				return err
+			}
+			disposition, err := stockDeleteFenceDisposition(tx, record)
+			if err != nil {
+				return err
+			}
+			now, err := current(ctx, authority, handle)
+			if err != nil {
+				return err
+			}
+			out = StockDeleteHandleObservation{
+				Handle: handle,
+				DurableOriginal: StockDeleteReadSubject{
+					Authority: record.Authority, PermitID: record.PermitID, RequestKey: record.RequestKey,
+					Host: record.Host, HostBindingSequence: record.HostBindingSequence, DomainID: record.DomainID,
+					NativeName: record.NativeName, ResourceID: record.ResourceID,
+					CreateOperationID: record.CreateOperationID, StartOperationID: record.StartOperationID,
+					StockInstanceID: record.StockInstanceID, StockSourceIdentity: record.StockSourceIdentity,
+				},
+				Current: now.Subject, Disposition: disposition, ObservedAt: now.ObservedAt,
+			}
+			return nil
+		})
+		if err != nil {
+			return StockDeleteHandleObservation{}, err
+		}
+		return out, nil
+	}
+}
+
+// stockDeleteFenceDisposition derives the hold/cancel state for the original
+// request inside the same read fence as the original binding. A cancellation
+// tombstone is reported as cancelled; a release, retirement intent, deleting
+// marker or inactive reservation is a hold, never a clear. An accounting
+// tombstone is not proof the instance or its storage is gone.
+func stockDeleteFenceDisposition(tx *sql.Tx, record StockCreateHandleRecord) (StockDeleteReadDisposition, error) {
+	var cancelled bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM cancellations WHERE request_key=?)", record.RequestKey).Scan(&cancelled); err != nil {
+		return StockDeleteReadUnknown, err
+	}
+	if cancelled {
+		return StockDeleteReadCancelled, nil
+	}
+	var held bool
+	if err := tx.QueryRow(`SELECT NOT EXISTS(SELECT 1 FROM reservations WHERE request_key=? AND state IN ('creating','idle','running'))
+OR EXISTS(SELECT 1 FROM releases WHERE request_key=?)
+OR EXISTS(SELECT 1 FROM retirement_intents WHERE request_key=?)
+OR EXISTS(SELECT 1 FROM native_retirement_intents WHERE permit_id=?)
+OR EXISTS(SELECT 1 FROM audit WHERE kind='deleting_marked' AND request_key=?)`,
+		record.RequestKey, record.RequestKey, record.RequestKey, record.PermitID, record.RequestKey).Scan(&held); err != nil {
+		return StockDeleteReadUnknown, err
+	}
+	if held {
+		return StockDeleteReadHeld, nil
+	}
+	return StockDeleteReadClear, nil
 }

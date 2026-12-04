@@ -11,7 +11,7 @@ from typing import Protocol
 
 from debian_index_compare import MAX_INDEX_ROWS, AuthenticatedSuiteIndex, PackagesRow
 from debian_input_lock import (
-    ARCHITECTURE, FINGERPRINT, MAX_LOCK_BYTES, MAX_SIZE, SHA256, BytePin,
+    ARCHITECTURE, FINGERPRINT, MAX_LOCK_BYTES, MAX_SIZE, SHA256, BytePin, SuitePin,
     assess_declared_timing, decode_lock,
 )
 
@@ -160,7 +160,7 @@ def _byte_pin(digest, size):
     return BytePin(digest.decode("ascii"), count)
 
 
-def _release(text, suite, now):
+def _release(text, suite, now, *, decoded=False):
     _need(type(text) is bytes and 0 < len(text) <= MAX_INRELEASE, "invalid authenticated Release payload bounds")
     fields = {b"origin", b"codename", b"date", b"valid-until", b"architectures", b"components", b"sha256"}
     result = _stanzas(text, fields, {b"sha256"})
@@ -181,6 +181,10 @@ def _release(text, suite, now):
     _need(date <= now and (expiry is None or now < expiry), "signed Release outside review validity")
     wanted = suite.index_path.encode("ascii")
     found = None
+    uncompressed = None
+    if decoded:
+        _need(wanted.endswith(b"/Packages.xz"), "expected reviewed Packages.xz path")
+        uncompressed_path = wanted.removesuffix(b".xz")
     for entry in row[b"sha256"]:
         parts = entry.split()
         _need(len(parts) == 3, "malformed authenticated Release SHA256 entry")
@@ -192,7 +196,13 @@ def _release(text, suite, now):
         if path == wanted:
             _need(found is None, "duplicate signed Packages index declaration")
             found = _byte_pin(digest, size)
+        if decoded and path == uncompressed_path:
+            _need(uncompressed is None, "duplicate signed uncompressed Packages declaration")
+            uncompressed = _byte_pin(digest, size)
     _need(found == suite.packages_index, "signed Packages index absent or mismatched")
+    if decoded:
+        _need(uncompressed is not None, "signed uncompressed Packages index absent")
+        return date, expiry, uncompressed
     return date, expiry, found
 
 
@@ -206,6 +216,10 @@ def _packages(xz):
         len(data) <= MAX_PACKAGES and decompressor.eof and not decompressor.unused_data,
         "truncated, concatenated or oversized authenticated XZ Packages stream",
     )
+    return _parse_packages(data)
+
+
+def _parse_packages(data):
     required = {b"package", b"version", b"architecture", b"filename", b"size", b"sha256"}
     result = []
     for row in _stanzas(data, required | {b"source"}):
@@ -218,6 +232,26 @@ def _packages(xz):
         result.append(PackagesRow(name, version, arch, source.decode("ascii") if source else None,
                                   filename, _byte_pin(row[b"sha256"], row[b"size"])))
     return tuple(result)
+
+
+def match_held_uncompressed_packages(proof, suite, *, reference_time, data):
+    """Match already-held immutable decoded bytes to an authenticated member.
+
+    Before constructing proof, a trusted in-process caller must compare the
+    raw InRelease bytes with the independently reviewed suite pin, verify the
+    signature for those same bytes and admit its signer and verification time
+    under that policy. The suite must come from independently reviewed policy. This
+    matcher does not verify signatures, decode a local cache format, authorize
+    an archive, or emit the compressed evidence returned by build_suite_evidence.
+    """
+    _need(type(suite) is SuitePin and type(proof) is VerifiedCleartext and _signers(proof.verified_primary_fingerprints)
+          and set(suite.required_signer_fingerprints) <= set(proof.verified_primary_fingerprints),
+          "independent signature proof with required signers needed")
+    _need(type(reference_time) is datetime and reference_time.utcoffset() == timedelta(0)
+          and reference_time.microsecond == 0, "explicit UTC reference time at whole seconds required")
+    _, _, pin = _release(proof.release_text, suite, reference_time, decoded=True)
+    _compare(data, pin, MAX_PACKAGES, "uncompressed Packages")
+    return _parse_packages(data)
 
 
 def _signers(value):

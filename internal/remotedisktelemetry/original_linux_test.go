@@ -19,10 +19,25 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 )
 
-// originalTestReceipt mirrors the producer's shape; ServerSPKI pins the
-// fixture server's actual leaf key so the receipt is internally coherent.
-func originalTestReceipt(server *httptest.Server) diskallocation.Receipt {
+func originalTestProofPin(server *httptest.Server) string {
 	spki := sha256.Sum256(server.Certificate().RawSubjectPublicKeyInfo)
+	return hex.EncodeToString(spki[:])
+}
+
+func originalTestRole(v byte) (key [32]byte) {
+	for i := range key {
+		key[i] = v
+	}
+	return key
+}
+
+func originalTestRoles() originalReaderRoles {
+	return originalReaderRoles{incus: originalTestRole(0x11), sender: originalTestRole(0x22),
+		display: originalTestRole(0x33), expires: time.Now().Add(time.Minute)}
+}
+
+// The synthetic Incus pin is intentionally not the proof route's TLS key.
+func originalTestReceipt() diskallocation.Receipt {
 	return diskallocation.Receipt{
 		Controller:    "3f6f47d4-1f2a-4c2b-9a55-0d7e8f9a0b1c",
 		Pool:          "8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
@@ -37,7 +52,7 @@ func originalTestReceipt(server *httptest.Server) diskallocation.Receipt {
 		Created:       time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC),
 		Server:        "incus-1",
 		Version:       "6.0.4",
-		ServerSPKI:    hex.EncodeToString(spki[:]),
+		ServerSPKI:    strings.Repeat("11", 32),
 	}
 }
 
@@ -77,8 +92,8 @@ func originalTestRoute(t *testing.T, receipt func() diskallocation.Receipt) (*ht
 func TestOriginalReaderReadsExactReceipt(t *testing.T) {
 	var want diskallocation.Receipt
 	server, trust, hits := originalTestRoute(t, func() diskallocation.Receipt { return want })
-	want = originalTestReceipt(server)
-	reader, err := newOriginalReader(server.URL, want.ServerSPKI, want.Host, want.Reservation, trust)
+	want = originalTestReceipt()
+	reader, err := newOriginalReader(server.URL, originalTestProofPin(server), want.Host, want.Reservation, trust, originalTestRoles())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,8 +113,8 @@ func TestOriginalReaderReadsExactReceipt(t *testing.T) {
 func TestOriginalReaderRejectsWrongPinBeforeAnyRequest(t *testing.T) {
 	var want diskallocation.Receipt
 	server, trust, hits := originalTestRoute(t, func() diskallocation.Receipt { return want })
-	want = originalTestReceipt(server)
-	reader, err := newOriginalReader(server.URL, strings.Repeat("ab", 32), want.Host, want.Reservation, trust)
+	want = originalTestReceipt()
+	reader, err := newOriginalReader(server.URL, strings.Repeat("ab", 32), want.Host, want.Reservation, trust, originalTestRoles())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,8 +152,8 @@ func TestOriginalReaderRejectsNonceEchoFailures(t *testing.T) {
 				tc.echo(w, nonce)
 				_ = json.NewEncoder(w).Encode(want)
 			}))
-			want = originalTestReceipt(server)
-			reader, err := newOriginalReader(server.URL, want.ServerSPKI, want.Host, want.Reservation, originalTestTrust(t, rawTrust))
+			want = originalTestReceipt()
+			reader, err := newOriginalReader(server.URL, originalTestProofPin(server), want.Host, want.Reservation, originalTestTrust(t, rawTrust), originalTestRoles())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -180,6 +195,11 @@ func TestOriginalReaderRejectsBadBodiesAndWrongAllocation(t *testing.T) {
 			other.Reservation = strings.Repeat("ff", 32)
 			_ = json.NewEncoder(w).Encode(other)
 		}},
+		{"wrong Incus SPKI", func(w http.ResponseWriter, _ *http.Request) {
+			moved := want
+			moved.ServerSPKI = strings.Repeat("44", 32)
+			_ = json.NewEncoder(w).Encode(moved)
+		}},
 		{"unsupported version", func(w http.ResponseWriter, r *http.Request) {
 			other := want
 			other.Version = "6.0.5"
@@ -202,8 +222,8 @@ func TestOriginalReaderRejectsBadBodiesAndWrongAllocation(t *testing.T) {
 				w.Header().Set("X-Disk-Proof-Nonce", r.Header.Get("X-Disk-Proof-Nonce"))
 				tc.body(w, r)
 			}))
-			want = originalTestReceipt(server)
-			reader, err := newOriginalReader(server.URL, want.ServerSPKI, want.Host, want.Reservation, originalTestTrust(t, rawTrust))
+			want = originalTestReceipt()
+			reader, err := newOriginalReader(server.URL, originalTestProofPin(server), want.Host, want.Reservation, originalTestTrust(t, rawTrust), originalTestRoles())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -222,8 +242,8 @@ func TestOriginalReaderRejectsBadBodiesAndWrongAllocation(t *testing.T) {
 func TestOriginalReaderLeaseAndDeadlineCutoffs(t *testing.T) {
 	var want diskallocation.Receipt
 	server, trust, hits := originalTestRoute(t, func() diskallocation.Receipt { return want })
-	want = originalTestReceipt(server)
-	reader, err := newOriginalReader(server.URL, want.ServerSPKI, want.Host, want.Reservation, trust)
+	want = originalTestReceipt()
+	reader, err := newOriginalReader(server.URL, originalTestProofPin(server), want.Host, want.Reservation, trust, originalTestRoles())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,8 +272,8 @@ func TestOriginalReaderRejectsLeaseExpiringMidRead(t *testing.T) {
 		time.Sleep(400 * time.Millisecond)
 		_ = json.NewEncoder(w).Encode(want)
 	}))
-	want = originalTestReceipt(server)
-	reader, err := newOriginalReader(server.URL, want.ServerSPKI, want.Host, want.Reservation, originalTestTrust(t, rawTrust))
+	want = originalTestReceipt()
+	reader, err := newOriginalReader(server.URL, originalTestProofPin(server), want.Host, want.Reservation, originalTestTrust(t, rawTrust), originalTestRoles())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,9 +290,9 @@ func TestOriginalReaderRejectsLeaseExpiringMidRead(t *testing.T) {
 func TestNewOriginalReaderRefusesUnreviewedInputs(t *testing.T) {
 	var want diskallocation.Receipt
 	server, trust, hits := originalTestRoute(t, func() diskallocation.Receipt { return want })
-	want = originalTestReceipt(server)
+	want = originalTestReceipt()
 	good := func() (string, string, string, string, HTTPClientTrust) {
-		return server.URL, want.ServerSPKI, want.Host, want.Reservation, trust
+		return server.URL, originalTestProofPin(server), want.Host, want.Reservation, trust
 	}
 	cases := map[string]func() (string, string, string, string, HTTPClientTrust){
 		"plain http origin": func() (string, string, string, string, HTTPClientTrust) {
@@ -315,7 +335,8 @@ func TestNewOriginalReaderRefusesUnreviewedInputs(t *testing.T) {
 	}
 	for name, build := range cases {
 		t.Run(name, func(t *testing.T) {
-			if _, err := newOriginalReader(build()); !errors.Is(err, errOriginalReader) {
+			o, p, h, k, tr := build()
+			if _, err := newOriginalReader(o, p, h, k, tr, originalTestRoles()); !errors.Is(err, errOriginalReader) {
 				t.Fatal("unreviewed input accepted", err)
 			}
 		})
@@ -345,8 +366,8 @@ func TestOriginalReaderRejectsLateReceiptWithStalledCancellation(t *testing.T) {
 		time.Sleep(350 * time.Millisecond)
 		_ = json.NewEncoder(w).Encode(want)
 	}))
-	want = originalTestReceipt(server)
-	reader, err := newOriginalReader(server.URL, want.ServerSPKI, want.Host, want.Reservation, originalTestTrust(t, rawTrust))
+	want = originalTestReceipt()
+	reader, err := newOriginalReader(server.URL, originalTestProofPin(server), want.Host, want.Reservation, originalTestTrust(t, rawTrust), originalTestRoles())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,25 +380,7 @@ func TestOriginalReaderRejectsLateReceiptWithStalledCancellation(t *testing.T) {
 	if hits.Load() != 1 {
 		t.Fatal("unexpected backend requests", hits.Load())
 	}
-	// The explicit checks reject on the deadline value alone, with Err nil.
-	expired := stalledLease{deadline: time.Now().Add(-time.Second)}
-	if originalLeaseCurrent(expired) {
-		t.Fatal("expired lease reported current without cancellation")
-	}
-	now := time.Now()
-	leaf := &x509.Certificate{NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)}
-	current, cancel := context.WithDeadline(t.Context(), now.Add(time.Minute))
-	defer cancel()
-	if originalResultCurrent(expired, now.Add(time.Minute), leaf, nil, now) {
-		t.Fatal("result accepted on an expired lease without cancellation")
-	}
-	if originalResultCurrent(current, now.Add(-time.Millisecond), leaf, nil, now) {
-		t.Fatal("result accepted after the elapsed cutoff")
-	}
-	old := &x509.Certificate{NotBefore: now.Add(-2 * time.Hour), NotAfter: now.Add(-time.Hour)}
-	if originalResultCurrent(current, now.Add(time.Minute), old, nil, now) {
-		t.Fatal("result accepted with an expired client leaf")
-	}
+
 }
 
 func TestOriginalReaderRejectsBodyTailAfterLeaseExpiry(t *testing.T) {
@@ -398,8 +401,8 @@ func TestOriginalReaderRejectsBodyTailAfterLeaseExpiry(t *testing.T) {
 		time.Sleep(400 * time.Millisecond)
 		_, _ = w.Write(raw[half:])
 	}))
-	want = originalTestReceipt(server)
-	reader, err := newOriginalReader(server.URL, want.ServerSPKI, want.Host, want.Reservation, originalTestTrust(t, rawTrust))
+	want = originalTestReceipt()
+	reader, err := newOriginalReader(server.URL, originalTestProofPin(server), want.Host, want.Reservation, originalTestTrust(t, rawTrust), originalTestRoles())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -410,5 +413,98 @@ func TestOriginalReaderRejectsBodyTailAfterLeaseExpiry(t *testing.T) {
 	}
 	if hits.Load() != 1 {
 		t.Fatal("unexpected backend requests", hits.Load())
+	}
+}
+
+func TestOriginalReaderRequiresEveryDistinctReviewedRole(t *testing.T) {
+	server, trust, hits := originalTestRoute(t, originalTestReceipt)
+	want := originalTestReceipt()
+	proof := originalTestProofPin(server)
+	for name, change := range map[string]func(*originalReaderRoles){
+		"unset Incus":             func(r *originalReaderRoles) { r.incus = [32]byte{} },
+		"unset sender":            func(r *originalReaderRoles) { r.sender = [32]byte{} },
+		"unset display":           func(r *originalReaderRoles) { r.display = [32]byte{} },
+		"expired review":          func(r *originalReaderRoles) { r.expires = time.Now().Add(-time.Second) },
+		"shared proof peer":       func(r *originalReaderRoles) { _, _ = hex.Decode(r.incus[:], []byte(proof)) },
+		"shared proof client":     func(r *originalReaderRoles) { r.display = trust.ClientKeySHA256 },
+		"shared sender and Incus": func(r *originalReaderRoles) { r.sender = r.incus },
+	} {
+		t.Run(name, func(t *testing.T) {
+			roles := originalTestRoles()
+			change(&roles)
+			if _, err := newOriginalReader(server.URL, proof, want.Host, want.Reservation, trust, roles); !errors.Is(err, errOriginalReader) {
+				t.Fatal("unset, stale or reused role accepted", err)
+			}
+		})
+	}
+	if hits.Load() != 0 {
+		t.Fatal("invalid role attempted I/O")
+	}
+}
+
+func TestOriginalReaderRejectsMovedCompletionClocks(t *testing.T) {
+	server, trust, hits := originalTestRoute(t, originalTestReceipt)
+	want := originalTestReceipt()
+	roles := originalTestRoles()
+	review := time.Now().Add(20 * time.Second)
+	roles.expires = review
+	reader, err := newOriginalReader(server.URL, originalTestProofPin(server), want.Host, want.Reservation, trust, roles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	for _, sample := range []func() (time.Time, time.Time){
+		func() (time.Time, time.Time) { return time.Now(), review.UTC() },
+		func() (time.Time, time.Time) { return time.Now().Add(maxAttempt + time.Second), time.Now().UTC() },
+	} {
+		if got, err := reader.readWithCompletionSample(lease, sample); !errors.Is(err, errOriginalReader) || got != (diskallocation.Receipt{}) {
+			t.Fatal("accepted buffered receipt past one review clock", err)
+		}
+	}
+	if hits.Load() != 2 {
+		t.Fatal("fixture never completed both authenticated exchanges", hits.Load())
+	}
+}
+
+func TestOriginalReaderCannotSubstituteAlternateChainAtCompletion(t *testing.T) {
+	now := time.Now()
+	cert := func(raw string, before, after time.Time) *x509.Certificate {
+		return &x509.Certificate{Raw: []byte(raw), NotBefore: before.UTC(), NotAfter: after.UTC()}
+	}
+	leaf := cert("leaf", now.Add(-time.Hour), now.Add(time.Hour))
+	preferred := cert("preferred", now.Add(-time.Second), now.Add(time.Minute))
+	alternate := cert("alternate", now.Add(-time.Hour), now.Add(30*time.Second))
+	peer := &tls.ConnectionState{
+		PeerCertificates: []*x509.Certificate{leaf},
+		VerifiedChains:   [][]*x509.Certificate{{leaf, alternate}, {leaf, preferred}},
+	}
+	chosen, ok := chooseHTTPPeerChain(peer, now.UTC())
+	if !ok || !chosen.notAfter.Equal(preferred.NotAfter) {
+		t.Fatal("fixture did not choose the preferred chain")
+	}
+	cutoff := projectHTTPPeerCutoff(chosen, now, now)
+	bounds, ok := newOriginalReadBounds(stalledLease{deadline: now.Add(time.Minute)}, now, now.Add(time.Minute), leaf)
+	if !ok || !bounds.accepts(peer, &cutoff, now, now.UTC()) {
+		t.Fatal("fixture did not accept exact selected chain")
+	}
+	rolled := now.Add(-2 * time.Second).UTC()
+	if _, ok := chooseHTTPPeerChain(peer, rolled); !ok {
+		t.Fatal("fixture has no live alternate after rollback")
+	}
+	if bounds.accepts(peer, &cutoff, now.Add(time.Millisecond), rolled) {
+		t.Fatal("rollback substituted an alternate path for the original")
+	}
+	replaced := *peer
+	replaced.VerifiedChains = [][]*x509.Certificate{{leaf, alternate}}
+	if bounds.accepts(&replaced, &cutoff, now, now.UTC()) {
+		t.Fatal("response dropped its exact handshake-selected path")
+	}
+	// A caller deadline is checked even if its cancellation never arrives;
+	// its wall projection alone must not allow a slowed completion.
+	short := now.Add(time.Second)
+	bounds, ok = newOriginalReadBounds(stalledLease{deadline: short}, now, now.Add(time.Minute), leaf)
+	if !ok || bounds.current(short, now.UTC()) || bounds.current(now, short.UTC()) {
+		t.Fatal("lease cutoff not enforced on both clocks")
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"time"
 )
@@ -394,8 +395,44 @@ func (s *SQLiteStore) IssueBrokerGrants(ctx context.Context, b BrokerGrantBatch)
 	return s.issueBrokerGrants(ctx, b, 100000)
 }
 
+// BrokerGrantIssuanceDiagnostic is an in-process observation of a refused
+// offline transaction, never an admission receipt, a job binding or a wire error.
+type BrokerGrantIssuanceDiagnostic uint8
+
+const (
+	BrokerGrantNoDiagnostic BrokerGrantIssuanceDiagnostic = iota
+	// BrokerGrantNamedGroupRunnerLimit means the named group's runner count
+	// was the only failing capacity predicate for this one grant at that snapshot.
+	BrokerGrantNamedGroupRunnerLimit
+)
+
+// IssueBrokerGrantsWithDiagnostic applies the same rules as IssueBrokerGrants.
+// The trusted offline caller receives an optional typed refusal for a new
+// single-grant batch; generic errors and all existing callers are unchanged.
+// A refusal writes no diagnostics, charges or history. It identifies a capacity
+// predicate at that instant; it does not certify that persistence would
+// succeed or predict a decision against a different snapshot.
+func (s *SQLiteStore) IssueBrokerGrantsWithDiagnostic(ctx context.Context, b BrokerGrantBatch) ([]BrokerGrant, BrokerGrantIssuanceDiagnostic, error) {
+	if s == nil || ctx == nil {
+		return nil, BrokerGrantNoDiagnostic, ErrBrokerGrant
+	}
+	var diagnostic BrokerGrantIssuanceDiagnostic
+	grants, err := s.issueBrokerGrantsObserved(ctx, b, 100000, &diagnostic)
+	if diagnostic != BrokerGrantNoDiagnostic {
+		deadline, bounded := ctx.Deadline()
+		if err != ErrBrokerGrant || s.closed.Load() || s.poisoned.Load() || ctx.Err() != nil || (bounded && !time.Now().Before(deadline)) {
+			diagnostic = BrokerGrantNoDiagnostic
+		}
+	}
+	return grants, diagnostic, err
+}
+
 // A lower internal bound is used by boundary regression tests, never by ingress.
 func (s *SQLiteStore) issueBrokerGrants(ctx context.Context, b BrokerGrantBatch, historyLimit int) ([]BrokerGrant, error) {
+	return s.issueBrokerGrantsObserved(ctx, b, historyLimit, nil)
+}
+
+func (s *SQLiteStore) issueBrokerGrantsObserved(ctx context.Context, b BrokerGrantBatch, historyLimit int, diagnostic *BrokerGrantIssuanceDiagnostic) ([]BrokerGrant, error) {
 	if historyLimit < 1 || historyLimit > 100000 {
 		return nil, ErrBrokerGrant
 	}
@@ -506,13 +543,25 @@ func (s *SQLiteStore) issueBrokerGrants(ctx context.Context, b BrokerGrantBatch,
 			}
 			id := g.Authority.PoolID
 			if !shared.permitsCharge(id, g.Resources, g.Resources.Runners, allocated.Pools[id].Runners) ||
-				!shared.permitsExecution(id, g.Execution, &g.Authority) || !shared.permitsGroup(id, g.Host, allocated, g.Resources) || !shared.permitsHost(id, g.Host, g.HostBindingSequence, config) {
+				!shared.permitsExecution(id, g.Execution, &g.Authority) {
 				return ErrBrokerGrant
 			}
-			host, ok := config.Hosts[g.Host]
-			pool, pok := config.Pools[g.Authority.PoolID]
-			binding, bok := bindings[g.Host]
-			if !ok || !pok || !bok || binding.Sequence != g.HostBindingSequence || !contains(pool.Hosts, g.Host) || host.Mode != "enabled" || !host.Healthy || !g.ExpiresAt.After(now) || g.ExpiresAt.After(now.Add(24*time.Hour)) || !fits(allocated.Global, g.Resources, config.Global) || !fits(allocated.Hosts[g.Host], g.Resources, host.Budget) || !fits(allocated.Pools[g.Authority.PoolID], g.Resources, pool.Budget) {
+			if !shared.permitsGroup(id, g.Host, allocated, g.Resources) {
+				if diagnostic != nil && len(b.Grants) == 1 && shared.permitsHost(id, g.Host, g.HostBindingSequence, config) &&
+					brokerGrantPlacementFits(g, config, bindings, allocated, now) && namedGroupRunnerLimitOnly(shared, g, allocated) {
+					// A long read, expiry, or a backwards clock jump must not
+					// turn a now-ambiguous refusal into positive attribution.
+					checkedAt := s.now()
+					if !checkedAt.Before(now) && g.ExpiresAt.After(checkedAt) && sqliteObservationsFresh(config, checkedAt) {
+						*diagnostic = BrokerGrantNamedGroupRunnerLimit
+					}
+				}
+				return ErrBrokerGrant
+			}
+			if !shared.permitsHost(id, g.Host, g.HostBindingSequence, config) {
+				return ErrBrokerGrant
+			}
+			if !brokerGrantPlacementFits(g, config, bindings, allocated, now) {
 				return ErrDenied
 			}
 			h, p := allocated.Hosts[g.Host], allocated.Pools[g.Authority.PoolID]
@@ -559,6 +608,179 @@ func (s *SQLiteStore) issueBrokerGrants(ctx context.Context, b BrokerGrantBatch,
 	}
 	return result, nil
 }
+
+func brokerGrantPlacementFits(g BrokerGrantSpec, config Config, bindings map[string]HostBinding, allocated Allocations, now time.Time) bool {
+	host, ok := config.Hosts[g.Host]
+	pool, pok := config.Pools[g.Authority.PoolID]
+	binding, bok := bindings[g.Host]
+	return ok && pok && bok && binding.Sequence == g.HostBindingSequence && contains(pool.Hosts, g.Host) &&
+		host.Mode == "enabled" && host.Healthy && g.ExpiresAt.After(now) && !g.ExpiresAt.After(now.Add(24*time.Hour)) &&
+		fits(allocated.Global, g.Resources, config.Global) && fits(allocated.Hosts[g.Host], g.Resources, host.Budget) &&
+		fits(allocated.Pools[g.Authority.PoolID], g.Resources, pool.Budget)
+}
+
+// OfflineRunnerCapCandidate describes one capacity predicate to check against
+// one requested offline ledger snapshot. It is not a batch, replay, job
+// binding, dispatch request, or source of new authority.
+type OfflineRunnerCapCandidate struct {
+	Spec                   BrokerGrantSpec
+	ExpectedAuditSequence  int64
+	ExpectedPolicyRevision int64
+	EvidenceNotBefore      time.Time
+	HeldRequestKey         string
+}
+
+// OfflineRunnerCapObservation describes a point-in-time counterfactual: this
+// candidate did not fit only the named group's runner count and its only
+// charged runner was the expected reservation. It is not a durable refusal,
+// grant, live proof or physical runner identity.
+type OfflineRunnerCapObservation struct {
+	CandidateDigest, GroupID, HeldRequestKey string
+	AuditSequence, PolicyRevision, Limit     int64
+	ObservedAt                               time.Time
+}
+
+// ObserveOfflineRunnerCap checks one candidate through a physically read-only
+// snapshot. A successful return neither admits capacity nor predicts that
+// an actual grant batch would commit. Never use the observation to authorize
+// release, dispatch or an installed provider action.
+func (s *SQLiteStore) ObserveOfflineRunnerCap(ctx context.Context, candidate OfflineRunnerCapCandidate) (OfflineRunnerCapObservation, error) {
+	var empty OfflineRunnerCapObservation
+	if s == nil || ctx == nil || ctx.Err() != nil ||
+		candidate.ExpectedAuditSequence < 0 || candidate.ExpectedPolicyRevision <= 0 ||
+		!bindingFingerprint(candidate.HeldRequestKey) || candidate.EvidenceNotBefore.IsZero() {
+		return empty, ErrBrokerGrant
+	}
+	raw, digest, err := grantHash(candidate)
+	if err != nil || len(raw) > 1<<20 {
+		return empty, ErrBrokerGrant
+	}
+	var owned OfflineRunnerCapCandidate
+	if json.Unmarshal([]byte(raw), &owned) != nil || !validGrantSpec(owned.Spec) ||
+		!owned.Spec.ExpiresAt.After(owned.EvidenceNotBefore) {
+		return empty, ErrBrokerGrant
+	}
+	var result OfflineRunnerCapObservation
+	err = s.readTransaction(ctx, func(tx *sql.Tx) error {
+		if err := requireOfflineBroker(tx); err != nil {
+			return err
+		}
+		var seq int64
+		if tx.QueryRowContext(ctx, "SELECT COALESCE(max(sequence),0) FROM audit").Scan(&seq) != nil || seq != owned.ExpectedAuditSequence {
+			return ErrBrokerConflict
+		}
+		policy, err := sqliteBrokerPolicy(tx)
+		if err != nil {
+			return err
+		}
+		if policy.Revision != owned.ExpectedPolicyRevision {
+			return ErrBrokerConflict
+		}
+		var grants, batches int
+		if tx.QueryRowContext(ctx, "SELECT count(*) FROM broker_grants WHERE payload!=''").Scan(&grants) != nil ||
+			tx.QueryRowContext(ctx, "SELECT count(*) FROM broker_grant_batches WHERE payload!=''").Scan(&batches) != nil ||
+			grants >= 100000 || batches >= 100000 {
+			return ErrBrokerGrant
+		}
+		config, ready, epoch, _, err := sqliteMetadata(tx)
+		if err != nil {
+			return err
+		}
+		now := s.now()
+		if !ready || epoch == int64(1<<63-1) || !sqliteObservationsFresh(config, now) || now.Before(owned.EvidenceNotBefore) {
+			return ErrReconciliation
+		}
+		reservations, err := sqliteReservations(tx)
+		if err != nil {
+			return err
+		}
+		inventory, err := sqliteInventory(tx)
+		if err != nil {
+			return err
+		}
+		released, err := sqliteReleasedKeys(tx)
+		if err != nil {
+			return err
+		}
+		allocation, err := sqliteAllocationsWithGrants(tx, config, reservations, inventory, released)
+		if err != nil {
+			return err
+		}
+		bindings, err := sqliteHostBindings(tx, config)
+		if err != nil {
+			return err
+		}
+		shared, err := readSharedAdmission(tx, policy, allocation)
+		if err != nil {
+			return err
+		}
+		g := owned.Spec
+		id := g.Authority.PoolID
+		if !shared.permitsCharge(id, g.Resources, g.Resources.Runners, allocation.Pools[id].Runners) ||
+			!shared.permitsExecution(id, g.Execution, &g.Authority) ||
+			!shared.permitsHost(id, g.Host, g.HostBindingSequence, config) ||
+			!brokerGrantPlacementFits(g, config, bindings, allocation, now) ||
+			shared.permitsGroup(id, g.Host, allocation, g.Resources) ||
+			!namedGroupRunnerLimitOnly(shared, g, allocation) {
+			return ErrBrokerGrant
+		}
+		groupID := shared.groups.byHost[g.Host]
+		group := shared.groups.groups[groupID]
+		a, ok := reservations[owned.HeldRequestKey]
+		if !ok || released[owned.HeldRequestKey] || a.Request.Resources.Runners != 1 ||
+			shared.groups.byHost[a.Request.Host] != groupID || shared.groups.byPool[a.Request.Pool] != groupID {
+			return ErrBrokerGrant
+		}
+		// Canonical arithmetic charges every unreleased reservation at its
+		// host including A, and all other runner contributions are
+		// nonnegative. A accounts for the whole group count exactly when it
+		// contributes one and that count is one, including pending grants.
+		used, ok := group.Charged(allocation)
+		if !ok || used.Runners != 1 {
+			return ErrBrokerGrant
+		}
+		checkedAt := s.now()
+		if checkedAt.Before(now) || checkedAt.Round(0).Before(now.Round(0)) ||
+			!g.ExpiresAt.After(checkedAt) || !sqliteObservationsFresh(config, checkedAt) {
+			return ErrBrokerGrant
+		}
+		result = OfflineRunnerCapObservation{
+			CandidateDigest: digest, GroupID: groupID, HeldRequestKey: owned.HeldRequestKey,
+			AuditSequence: seq, PolicyRevision: policy.Revision, Limit: group.Limit.Runners, ObservedAt: checkedAt.UTC(),
+		}
+		return nil
+	})
+	if err != nil {
+		return empty, err
+	}
+	deadline, bounded := ctx.Deadline()
+	if ctx.Err() != nil || (bounded && !time.Now().Before(deadline)) || s.closed.Load() || s.poisoned.Load() {
+		return empty, ErrBrokerGrant
+	}
+	return result, nil
+}
+
+// namedGroupRunnerLimitOnly runs only after the existing group guard rejected.
+// Use the same membership, charge sum and fit algebra as group admission,
+// removing just the runner-count limit for the diagnostic counterfactual.
+func namedGroupRunnerLimitOnly(shared *sharedAdmission, g BrokerGrantSpec, allocated Allocations) bool {
+	if shared == nil || shared.groups == nil {
+		return false
+	}
+	id := shared.groups.byHost[g.Host]
+	group, ok := shared.groups.groups[id]
+	if id == "" || !ok || shared.groups.byPool[g.Authority.PoolID] != id {
+		return false
+	}
+	used, ok := group.Charged(allocated)
+	if !ok || fitsBounded(used.Runners, g.Resources.Runners, group.Limit.Runners) {
+		return false
+	}
+	relaxed := group.Limit
+	relaxed.Runners = math.MaxInt64
+	return fits(used, g.Resources, relaxed)
+}
+
 func brokerGrantID(batch string, index int) string {
 	h := sha256.Sum256([]byte(fmt.Sprintf("%s:%d", batch, index)))
 	return hex.EncodeToString(h[:])

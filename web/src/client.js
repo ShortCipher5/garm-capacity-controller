@@ -9,7 +9,7 @@ import { validateAllocatorStatus } from "./allocator-status.js";
 import { validateCapacityStates } from "./capacity-states.js";
 import { validateBrokerView } from "./broker-policy-client.js";
 import { validateOnboardingDiscovery, OnboardingResponseError } from "./onboarding-client.js";
-import { validateGarm, validateRepositoryPreactivation } from "./garm-client.js";
+import { validateGarm, validateDisabledPoolStageReview, validateRepositoryPreactivation } from "./garm-client.js";
 import { repositoryCatalogEndpoint, repositoryCatalogID, readRepositoryCatalogBody } from "./repository-catalog-client.js";
 import { validateProfilesList } from "./profiles-client.js";
 import { validateUsageHistory } from "./usage-client.js";
@@ -124,6 +124,7 @@ export class ReadSession {
   #entityRequest;
   #entityGeneration = 0;
   #repositoryPreactivationRequest;
+  #disabledPoolStageRequest;
   #repositoryCatalogRequest;
   #repositoryCatalogAvailable = false;
   #remoteRequest;
@@ -168,6 +169,8 @@ export class ReadSession {
     this.#generation++;
     this.#repositoryPreactivationRequest?.abort();
     this.#repositoryPreactivationRequest = undefined;
+    this.#disabledPoolStageRequest?.abort();
+    this.#disabledPoolStageRequest = undefined;
     this.#resetRepositoryCatalog();
     this.#remoteGeneration++;
     this.#remoteRequest?.abort();
@@ -526,6 +529,40 @@ export class ReadSession {
       clearTimeout(timeout);
       signal?.removeEventListener("abort", abort);
       if (this.#repositoryPreactivationRequest === controller) this.#repositoryPreactivationRequest = undefined;
+    }
+  }
+  async disabledPoolStageSnapshot({signal} = {}) {
+    if (!this.#token || signal?.aborted) throw new SessionEnded();
+    this.#disabledPoolStageRequest?.abort();
+    const controller = new AbortController();
+    this.#disabledPoolStageRequest = controller;
+    const generation = this.#generation;
+    const abort = () => controller.abort();
+    signal?.addEventListener("abort", abort, {once:true});
+    const timeout = setTimeout(abort, 10000);
+    const check = () => {
+      if (generation !== this.#generation || this.#disabledPoolStageRequest !== controller) throw new SessionEnded();
+      if (controller.signal.aborted) throw new Error("Disabled-pool stage review expired.");
+    };
+    try {
+      const response = await this.fetcher("/admin/api/v1/garm/disabled-pool-stage-review", {
+        method:"GET", headers:{Authorization:`Bearer ${this.#token}`, Accept:"application/json"},
+        credentials:"omit", cache:"no-store", redirect:"error", signal:controller.signal,
+      });
+      check();
+      if (response.status === 401) { this.disconnect(); throw new SessionEnded("Read authorization ended. Reconnect to the admin service."); }
+      if (!response.ok) throw new Error();
+      const result = validateDisabledPoolStageReview(await response.json());
+      check();
+      return result;
+    } catch (error) {
+      if (error instanceof SessionEnded) throw error;
+      if (generation !== this.#generation || this.#disabledPoolStageRequest !== controller) throw new SessionEnded();
+      throw new Error("Disabled-pool stage review unavailable. No changes were made.");
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", abort);
+      if (this.#disabledPoolStageRequest === controller) this.#disabledPoolStageRequest = undefined;
     }
   }
   #resetRepositoryCatalog() {

@@ -5,7 +5,6 @@ package nativequota
 import (
 	"bytes"
 	"context"
-	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -136,7 +135,42 @@ func identityGone(items []inventoryIdentity, original Observation) bool {
 	}
 	return true
 }
+
+// parseLifetimeInventory requires the retained domain root within the same
+// pool-wide listing used to search for the original. A dataset can be renamed
+// into a sibling subtree without changing its GUID or the domain root.
+func parseLifetimeInventory(raw []byte, root FilesystemIdentity, pool string) ([]inventoryIdentity, error) {
+	if !validPool(pool) || !strings.HasPrefix(root.dataset, pool+"/") || root.guid == "" {
+		return nil, ErrQuota
+	}
+	items, err := parseIdentityInventory(raw, FilesystemIdentity{dataset: pool})
+	if err != nil {
+		return nil, ErrQuota
+	}
+	for _, item := range items {
+		if item.name == root.dataset {
+			if item.kind != "filesystem" || item.guid != root.guid {
+				return nil, ErrQuota
+			}
+			return items, nil
+		}
+	}
+	return nil, ErrQuota
+}
+
 func (l DatasetLifetime) ObserveIdentityAbsence(ctx context.Context) (DatasetIdentityAbsence, error) {
+	return l.observeIdentityAbsence(ctx, nil)
+}
+
+func (l DatasetLifetime) assessAbsenceInventory(raw []byte, pool string, extraCheck func([]inventoryIdentity) bool) error {
+	items, err := parseLifetimeInventory(raw, l.root, pool)
+	if err != nil || !identityGone(items, l.original) || (extraCheck != nil && !extraCheck(items)) {
+		return ErrQuota
+	}
+	return nil
+}
+
+func (l DatasetLifetime) observeIdentityAbsence(ctx context.Context, extraCheck func([]inventoryIdentity) bool) (DatasetIdentityAbsence, error) {
 	if l.reader == nil || ctx == nil || !l.original.Valid() {
 		return DatasetIdentityAbsence{}, ErrQuota
 	}
@@ -144,16 +178,16 @@ func (l DatasetLifetime) ObserveIdentityAbsence(ctx context.Context) (DatasetIde
 	if e != nil || before != l.root {
 		return DatasetIdentityAbsence{}, ErrQuota
 	}
-	raw, e := l.reader.readInventory(ctx, l.root.dataset)
+	pool, _, _ := strings.Cut(l.root.dataset, "/")
+	raw, e := l.reader.readInventory(ctx, pool)
 	if e != nil {
 		return DatasetIdentityAbsence{}, ErrQuota
 	}
-	items, e := parseIdentityInventory(raw, l.root)
-	if e != nil || !identityGone(items, l.original) {
+	if e := l.assessAbsenceInventory(raw, pool, extraCheck); e != nil {
 		return DatasetIdentityAbsence{}, ErrQuota
 	}
 	after, e := l.reader.ReadFilesystem(ctx, l.root.dataset)
-	if e != nil || after != l.root {
+	if e != nil || after != l.root || ctx.Err() != nil {
 		return DatasetIdentityAbsence{}, ErrQuota
 	}
 	return DatasetIdentityAbsence{l.root.dataset, l.root.guid, l.original.dataset, l.original.guid, time.Now().UTC()}, nil
@@ -167,6 +201,18 @@ func (b *inventoryBuffer) Write(p []byte) (int, error) {
 	}
 	return b.Buffer.Write(p)
 }
+
+// Any inventory diagnostic makes a completeness claim unsafe. Retain no
+// diagnostic bytes and do not echo potentially sensitive ZFS output.
+type inventoryDiagnostic struct{ seen bool }
+
+func (d *inventoryDiagnostic) Write(p []byte) (int, error) {
+	if len(p) != 0 {
+		d.seen = true
+	}
+	return len(p), nil
+}
+
 func (r *Reader) readInventory(ctx context.Context, root string) ([]byte, error) {
 	if r == nil || ctx == nil || os.Geteuid() != 0 || !(validDataset(root) || validPool(root)) {
 		return nil, ErrQuota
@@ -192,8 +238,9 @@ func (r *Reader) readInventory(ctx context.Context, root string) ([]byte, error)
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
 	var output inventoryBuffer
 	cmd.Stdout = &output
-	cmd.Stderr = io.Discard
-	if cmd.Run() != nil || ctx.Err() != nil {
+	var diagnostic inventoryDiagnostic
+	cmd.Stderr = &diagnostic
+	if cmd.Run() != nil || ctx.Err() != nil || diagnostic.seen {
 		return nil, ErrQuota
 	}
 	return output.Bytes(), nil

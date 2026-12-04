@@ -32,6 +32,11 @@ export function validateGarm(value) {
       (value.repository_preactivation_review_available !== true || value.discovery_only || value.writes_enabled || value.settings.writes_enabled || value.maximum_reduction_only)) {
     throw new Error("The server returned unsupported repository preactivation availability.");
   }
+  if (value.disabled_pool_stage_review_available !== undefined &&
+      (value.disabled_pool_stage_review_available !== true || value.discovery_only || value.writes_enabled ||
+       value.settings.writes_enabled || value.maximum_reduction_only)) {
+    throw new Error("The server returned unsupported disabled-pool stage availability.");
+  }
   if(value.policy_cap_reconciler!==undefined)validatePolicyCapStatus(value.policy_cap_reconciler);
   if(value.managed_history_available!==undefined && typeof value.managed_history_available!=="boolean")throw new Error("The server returned unsupported managed writer history availability.");
   if (value.pending?.original_ack_readback_available !== undefined &&
@@ -60,6 +65,27 @@ export function validateGarm(value) {
     if(!object(inv)||!Array.isArray(inv.scalesets)||inv.scalesets.length>10000||new Set(inv.scalesets.map(s=>s?.id)).size!==inv.scalesets.length||!inv.scalesets.every(s=>object(s)&&integer(s.id)&&s.id>0&&(s.desired_runner_count===undefined||integer(s.desired_runner_count))&&[s.name,s.provider_name].every(v=>string(v)&&v.length>0)&&validInventoryOwner(s)&&hash(s.discovery_fingerprint)&&typeof s.enabled==="boolean"&&[s.max_runners,s.min_idle_runners,s.generation].every(integer)&&s.min_idle_runners<=s.max_runners&&["pending_create","created","error","pending_delete","pending_force_delete"].includes(s.state)&&validInventoryTags(s.tags)))throw new Error("The server returned unsupported Garm scaleset inventory.");
   }
   return value;
+}
+// The authenticated endpoint returns exact scoped facts. Project only the
+// observation timestamp into UI state, never identity or fingerprint fields.
+export function validateDisabledPoolStageReview(value) {
+  const uuid = id => typeof id === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) &&
+    id !== "00000000-0000-0000-0000-000000000000";
+  const shortText = text => typeof text === "string" && text.length > 0 &&
+    new TextEncoder().encode(text).length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/.test(text);
+  if (!object(value) || Object.keys(value).length !== 11 || !uuid(value.request_id) ||
+      !uuid(value.repository_id) || !uuid(value.pool_id) || !shortText(value.provider_name) ||
+      !shortText(value.forge_endpoint) ||
+      !["native-disabled-repository-pool-v1", "stock-disabled-repository-pool-v1"].includes(value.protocol) ||
+      !hash(value.pool_fingerprint) || !hash(value.spec_fingerprint) ||
+      value.pool_disabled !== true || value.activation_allowed !== false ||
+      typeof value.observed_at !== "string" ||
+      !/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]{1,9})?Z$/.test(value.observed_at) ||
+      !Number.isFinite(Date.parse(value.observed_at)) ||
+      new Date(value.observed_at).toISOString().slice(0, 19) !== value.observed_at.slice(0, 19)) {
+    throw new Error("The server returned unsupported disabled-pool stage evidence.");
+  }
+  return {observed_at: value.observed_at};
 }
 export function validateRepositoryPreactivation(value) {
   if (!object(value) || Object.keys(value).length !== 4 || value.registration_acknowledged !== true ||
