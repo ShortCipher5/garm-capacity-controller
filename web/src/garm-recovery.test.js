@@ -23,7 +23,7 @@ test("stale journal evidence never recommends experimental receipt resolution", 
  assert.match(pendingWriteRecoveryGuidance(previous),/Use the existing experimental receipt-resolution action/);
  const stale=pendingWriteRecoveryGuidance(previous,{unavailable:true});
  assert.match(stale,/Earlier journal details are not current evidence/);
- assert.match(stale,/Refresh Garm settings before choosing a recovery action/);
+ assert.match(stale,/refresh Garm settings before choosing a recovery action/);
  assert.doesNotMatch(stale,/Use the existing experimental receipt-resolution action/);
  const strict={...previous,pending:{...previous.pending,original_receipt_required:true}};
  const staleStrict=pendingWriteRecoveryGuidance(strict,{unavailable:true});
