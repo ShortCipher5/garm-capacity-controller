@@ -238,9 +238,9 @@ func (s *SQLiteStore) ExecuteActiveTier1Mutation(
 
 // ActiveIssueBrokerGrants issues a broker grant batch on the canonical active
 // v33 ledger inside ONE BEGIN IMMEDIATE transaction with writer generation,
-// caller role, pause state, idempotency, and capacity/cap checks.
-func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1WriterEnvelope, b BrokerGrantBatch) ([]BrokerGrant, bool, int64, error) {
-	if env.Role != Tier1RoleAllocator {
+// caller role, pause state, idempotency, owner-epoch binding, and capacity/cap checks.
+func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1WriterEnvelope, b BrokerGrantBatch, expectedOwnerEpochs ...map[string]string) ([]BrokerGrant, bool, int64, error) {
+	if env.Role != Tier1RoleAllocator || len(expectedOwnerEpochs) > 1 {
 		return nil, false, 0, ErrTier1WriterAuthority
 	}
 	if !bindingFingerprint(b.ID) || b.ExpectedSequence < 0 || b.PolicyRevision < 0 || len(b.Grants) == 0 || len(b.Grants) > 1000 {
@@ -254,6 +254,10 @@ func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1Writ
 	if json.Unmarshal([]byte(raw), &owned) != nil || !validBatchGrantSpecs(owned) {
 		return nil, false, 0, ErrBrokerGrant
 	}
+	var wantEpochs map[string]string
+	if len(expectedOwnerEpochs) == 1 {
+		wantEpochs = expectedOwnerEpochs[0]
+	}
 	env.OpKind = "issue_grants"
 	env.ExpectedSequence = owned.ExpectedSequence
 	env.RequireSequence = true
@@ -262,15 +266,34 @@ func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1Writ
 		if auth.GrantsPaused {
 			return nil, ErrTier1GrantsPaused
 		}
-		// Enforce every grant in batch belongs to an activated scope in tier1_active_activations.
+		// Enforce every grant in batch belongs to an activated scope and, when
+		// expected owner epochs are provided, matches the persisted owner epoch.
 		scopeByPool := make(map[string]Tier1ScopePin, len(act.Spec.Scopes))
 		for _, sc := range act.Spec.Scopes {
 			scopeByPool[sc.PoolID] = sc
+		}
+		ownerByHost := make(map[string]Tier1OwnerIdentityPin, len(act.Spec.Owners))
+		for _, ow := range act.Spec.Owners {
+			ownerByHost[ow.Host] = ow
 		}
 		for _, g := range owned.Grants {
 			sc, ok := scopeByPool[g.Authority.PoolID]
 			if !ok || sc.Authority != g.Authority || sc.Host != g.Host {
 				return nil, ErrTier1NotActivated
+			}
+			ow, ok := ownerByHost[g.Host]
+			if !ok {
+				return nil, ErrTier1NotActivated
+			}
+			if len(wantEpochs) > 0 {
+				wantIncarnation, ok := wantEpochs[g.Host]
+				if !ok || !nonZeroDigest(wantIncarnation) {
+					return nil, ErrNativeOwnerFence
+				}
+				bound, err := nativeOwnerEpochRecordTx(tx, ow.DomainBindingSequence)
+				if err != nil || bound.OwnerIncarnation != wantIncarnation || bound.DomainID != ow.DomainID {
+					return nil, ErrNativeOwnerFence
+				}
 			}
 		}
 		grants, err := s.issueBrokerGrantsObservedTx(tx, owned, raw, hash, 100000, nil, "")

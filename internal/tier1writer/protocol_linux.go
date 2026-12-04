@@ -69,7 +69,8 @@ type GrantStateResponse struct {
 
 type IssueGrantsRequest struct {
 	MutationHeader
-	Batch admission.BrokerGrantBatch `json:"batch"`
+	Batch               admission.BrokerGrantBatch `json:"batch"`
+	ExpectedOwnerEpochs map[string]string          `json:"expected_owner_epochs,omitempty"`
 }
 
 type IssueGrantsResponse struct {

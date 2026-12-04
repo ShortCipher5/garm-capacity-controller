@@ -192,8 +192,8 @@ func mapAdmissionError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "grants_paused", "new grant issuance is paused by operator")
 	case errors.Is(err, admission.ErrTier1UnresolvedHandover):
 		writeError(w, http.StatusConflict, "unresolved_handover", "handover blocked by unresolved operations or charges")
-	case errors.Is(err, admission.ErrTier1NotActivated):
-		writeError(w, http.StatusConflict, "fenced_or_inactive", "writer authority fenced or not activated")
+	case errors.Is(err, admission.ErrTier1NotActivated), errors.Is(err, admission.ErrNativeOwnerFence):
+		writeError(w, http.StatusConflict, "fenced_or_inactive", "writer authority or owner epoch fenced or not activated")
 	case errors.Is(err, admission.ErrBrokerConflict), errors.Is(err, admission.ErrConflict):
 		writeError(w, http.StatusConflict, "state_conflict", "expected state sequence or conflict check failed")
 	case errors.Is(err, admission.ErrBrokerGrant), errors.Is(err, admission.ErrDenied), errors.Is(err, admission.ErrStockProviderOrigin):
@@ -297,7 +297,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON payload")
 			return
 		}
-		digest, err := CanonicalRequestDigest("issue_grants", req.Batch)
+		digest, err := CanonicalRequestDigest("issue_grants", struct {
+			Batch               admission.BrokerGrantBatch `json:"batch"`
+			ExpectedOwnerEpochs map[string]string          `json:"expected_owner_epochs,omitempty"`
+		}{req.Batch, req.ExpectedOwnerEpochs})
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "bad_request", "cannot hash payload")
 			return
@@ -312,7 +315,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ExpectedSequence:  req.Batch.ExpectedSequence,
 			RequireSequence:   true,
 		}
-		grants, replayed, seq, err := s.store.ActiveIssueBrokerGrants(r.Context(), env, req.Batch)
+		grants, replayed, seq, err := s.store.ActiveIssueBrokerGrants(r.Context(), env, req.Batch, req.ExpectedOwnerEpochs)
 		if err != nil {
 			mapAdmissionError(w, err)
 			return
@@ -383,7 +386,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		obs, denied, err := s.store.ObserveSharedGroupCapDenialReadOnly(
-			r.Context(), req.CandidateSpec, req.DecisionAuditSequence, req.ExpectedPolicyRevision, req.ExpectedChargedRunner,
+			r.Context(), req.CandidateSpec, req.ExpectedPolicyRevision, req.DecisionAuditSequence, req.ExpectedChargedRunner,
 		)
 		if err != nil {
 			mapAdmissionError(w, err)

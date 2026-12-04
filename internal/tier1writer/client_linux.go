@@ -173,11 +173,16 @@ func (c *Client) ReadGrantState(ctx context.Context) (GrantStateResponse, error)
 	return out, err
 }
 
-func (c *Client) IssueGrants(ctx context.Context, opID string, generation uint64, batch admission.BrokerGrantBatch) (IssueGrantsResponse, error) {
+func (c *Client) IssueGrants(ctx context.Context, opID string, generation uint64, batch admission.BrokerGrantBatch, expectedOwnerEpochs ...map[string]string) (IssueGrantsResponse, error) {
+	var epochs map[string]string
+	if len(expectedOwnerEpochs) == 1 {
+		epochs = expectedOwnerEpochs[0]
+	}
 	var out IssueGrantsResponse
 	err := c.doJSON(ctx, http.MethodPost, RouteIssueGrants, IssueGrantsRequest{
-		MutationHeader: MutationHeader{OperationID: opID, Generation: generation},
-		Batch:          batch,
+		MutationHeader:      MutationHeader{OperationID: opID, Generation: generation},
+		Batch:               batch,
+		ExpectedOwnerEpochs: epochs,
 	}, &out)
 	return out, err
 }
