@@ -83,6 +83,7 @@ func (d *PressureDashboard) Snapshot(ctx context.Context) []HostPressureRow {
 		if v.Status != "current" {
 			v.Readings = nil
 			v.SampleExpiresAt = nil
+			v.SampleRemainingMS = 0
 		}
 		rows[i] = HostPressureRow{Host: entry.host, PressureDashboardView: v}
 	}

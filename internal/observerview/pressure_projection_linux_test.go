@@ -92,7 +92,8 @@ func TestPressureProjectionCurrentValuesAndWithdrawal(t *testing.T) {
 	}
 	view := h.View(ctx)
 	if view.Status != "current" || view.SampleExpiresAt == nil || !view.SampleExpiresAt.Equal(reviewedAt.Add(staleAfter)) ||
-		view.LastObservedAt == nil || view.LastObservedAt.Before(reviewedAt) || calls != 1 {
+		view.LastObservedAt == nil || view.LastObservedAt.Before(reviewedAt) || view.SampleRemainingMS <= 0 ||
+		view.SampleRemainingMS > staleAfter.Milliseconds() || calls != 1 {
 		t.Fatalf("incorrect lease or published time: %+v, calls=%d", view, calls)
 	}
 	for _, name := range []string{"memoryAvailableBytes", "ioFullAvg10Hundredths", "swapOutPagesPerSecond"} {
@@ -140,8 +141,22 @@ func TestPressureProjectionCurrentValuesAndWithdrawal(t *testing.T) {
 			}
 		}
 	}
+	// Simulate a wall clock rolled backwards before the view. The review
+	// deadline is far in the wall-clock future, but elapsed time is nearly out.
+	rolledBack := pressureMoment{
+		wall:  h.observed.UTC().Add(time.Second),
+		local: h.lease.localEnd.Add(-7*time.Millisecond - 999*time.Microsecond),
+	}
+	if v := h.viewWithClock(ctx, func() pressureMoment { return rolledBack }); v.Status != "current" || v.SampleRemainingMS != 7 {
+		t.Fatalf("wall clock extended the elapsed budget or rounding was unsafe: %+v", v)
+	}
+	rolledBack.local = h.lease.localEnd.Add(-time.Microsecond)
+	if v := h.viewWithClock(ctx, func() pressureMoment { return rolledBack }); v.Status != "stale" || v.Readings != nil ||
+		v.SampleExpiresAt != nil || v.SampleRemainingMS != 0 {
+		t.Fatalf("sub-millisecond sample escaped as a live lease: %+v", v)
+	}
 	review.Withdraw()
-	if v := h.View(ctx); v.Status != "unavailable" || v.Readings != nil || v.SampleExpiresAt != nil {
+	if v := h.View(ctx); v.Status != "unavailable" || v.Readings != nil || v.SampleExpiresAt != nil || v.SampleRemainingMS != 0 {
 		t.Fatalf("withdrawn sample leaked values: %+v", v)
 	}
 	approve()
