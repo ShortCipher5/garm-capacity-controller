@@ -112,6 +112,11 @@ func readUnderBridgeDPKGWorkerLocks(ctx context.Context, slots [3]bridgeDPKGRead
 				result = errors.Join(result, errBridgeDPKGRelease)
 			}
 		}
+		// A canceled scope cannot escape as success even if the read and
+		// identity checks passed just before reverse release started.
+		if result == nil && ctx.Err() != nil {
+			result = errBridgeDPKGReadExclusion
+		}
 	}()
 	current := func(slot bridgeDPKGReadLockSlot) bool {
 		if ctx.Err() != nil {

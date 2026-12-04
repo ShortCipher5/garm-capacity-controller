@@ -15,7 +15,7 @@ import (
 
 func TestBridgeDPKGWorkerReadExclusionOwnsOrderAndRelease(t *testing.T) {
 	for _, fault := range []string{"", "duplicate inode", "foreign device", "foreign owner", "metadata drift",
-		"frontend busy", "database busy", "trigger busy", "canceled", "post-read drift", "read error", "unlock error"} {
+		"frontend busy", "database busy", "trigger busy", "canceled", "post-read drift", "read error", "unlock error", "canceled during release", "canceled during failed release"} {
 		t.Run("fault="+fault, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -41,7 +41,10 @@ func TestBridgeDPKGWorkerReadExclusionOwnsOrderAndRelease(t *testing.T) {
 							return nil
 						}
 						events = append(events, "-"+roles[i])
-						if i == 1 && fault == "unlock error" {
+						if i == 2 && (fault == "canceled during release" || fault == "canceled during failed release") {
+							cancel()
+						}
+						if i == 1 && (fault == "unlock error" || fault == "canceled during failed release") {
 							return unix.EIO
 						}
 						return nil
@@ -101,7 +104,7 @@ func TestBridgeDPKGWorkerReadExclusionOwnsOrderAndRelease(t *testing.T) {
 				if !errors.Is(err, readErr) {
 					t.Fatal(err)
 				}
-			case "unlock error":
+			case "unlock error", "canceled during failed release":
 				if !errors.Is(err, errBridgeDPKGRelease) {
 					t.Fatal(err)
 				}
