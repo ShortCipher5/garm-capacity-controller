@@ -371,3 +371,68 @@ func (c *Client) VerifyRunningStorage(ctx context.Context, p Prepared, reader *n
 	}
 	return nil
 }
+
+// LiveIncarnationStorage carries fresh live Incus and ZFS identifiers verified
+// against a held GuestIncarnation and StoppedQuota, never copied from history.
+type LiveIncarnationStorage struct {
+	resource, generation string
+	dataset, guid        string
+}
+
+func (l LiveIncarnationStorage) ResourceID() string  { return l.resource }
+func (l LiveIncarnationStorage) Generation() string  { return l.generation }
+func (l LiveIncarnationStorage) Dataset() string     { return l.dataset }
+func (l LiveIncarnationStorage) DatasetGUID() string { return l.guid }
+
+// ObserveLiveRunningStorage performs the full VerifyRunningStorage check and
+// returns the freshly read live ResourceID, Generation, Dataset, and DatasetGUID.
+func (c *Client) ObserveLiveRunningStorage(ctx context.Context, p Prepared, reader *nativequota.Reader, want StoppedQuota, guest GuestIncarnation) (LiveIncarnationStorage, error) {
+	if err := c.VerifyRunningStorage(ctx, p, reader, want, guest); err != nil {
+		return LiveIncarnationStorage{}, err
+	}
+	resource, generation, err := c.observeResourceFields(ctx, p, true)
+	if err != nil || resource != guest.resource || generation != guest.generation {
+		return LiveIncarnationStorage{}, ErrNative
+	}
+	dataset, err := c.dataset(ctx, p)
+	if err != nil || dataset != want.Dataset() {
+		return LiveIncarnationStorage{}, ErrNative
+	}
+	disk, err := reader.Read(ctx, dataset, p.allocation.Disk*(1<<20))
+	if err != nil || !disk.Valid() || disk.Dataset() != want.Dataset() || disk.GUID() != want.DatasetGUID() || disk.Bytes() != want.Bytes() {
+		return LiveIncarnationStorage{}, ErrNative
+	}
+	return LiveIncarnationStorage{resource: resource, generation: generation, dataset: disk.Dataset(), guid: disk.GUID()}, nil
+}
+
+// ObserveLiveStoppedStorage rechecks a stopped instance whose held PID namespace
+// has already terminated, requiring live ResourceID, Generation, Dataset, and
+// DatasetGUID equality on both sides of the ZFS read.
+func (c *Client) ObserveLiveStoppedStorage(ctx context.Context, p Prepared, reader *nativequota.Reader, want StoppedQuota, guest GuestIncarnation) (LiveIncarnationStorage, error) {
+	if !c.matches(p) || reader == nil || !want.Valid() || want.domain != c.policy.DomainID() || want.policy != c.policy.Digest() || want.name != p.name ||
+		guest.client != c || guest.name != p.name || guest.policy != want.policy || guest.resource != want.ResourceID() || !uuid(guest.generation) ||
+		c.CheckBoundary(ctx) != nil || c.CheckReportedPrivateAdminV2(ctx) != nil {
+		return LiveIncarnationStorage{}, ErrNative
+	}
+	exit, err := c.ObservePIDNamespaceTermination(ctx, p, guest)
+	if err != nil || !exit.Terminated() || exit.ResourceID() != guest.resource {
+		return LiveIncarnationStorage{}, ErrNative
+	}
+	resource, generation, err := c.observeResourceFields(ctx, p, false)
+	if err != nil || resource != guest.resource || generation != guest.generation {
+		return LiveIncarnationStorage{}, ErrNative
+	}
+	dataset, err := c.dataset(ctx, p)
+	if err != nil || dataset != want.Dataset() {
+		return LiveIncarnationStorage{}, ErrNative
+	}
+	disk, err := reader.Read(ctx, dataset, p.allocation.Disk*(1<<20))
+	if err != nil || !disk.Valid() || disk.Dataset() != want.Dataset() || disk.GUID() != want.DatasetGUID() || disk.Bytes() != want.Bytes() {
+		return LiveIncarnationStorage{}, ErrNative
+	}
+	again, againGeneration, err := c.observeResourceFields(ctx, p, false)
+	if err != nil || again != resource || againGeneration != generation || c.CheckBoundary(ctx) != nil {
+		return LiveIncarnationStorage{}, ErrNative
+	}
+	return LiveIncarnationStorage{resource: again, generation: againGeneration, dataset: disk.Dataset(), guid: disk.GUID()}, nil
+}

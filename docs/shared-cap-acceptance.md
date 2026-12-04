@@ -1,120 +1,168 @@
 # Disposable acceptance: two repos, one shared slot, proven reuse
 
-**Installed qualification is blocked.** This is an evidence plan for a
-separately approved isolated installation, not permission to dispatch, retire,
-release, change a pool, or run a hosted workflow. Current code deliberately
-refuses runtime-lineage ledgers at the native stock CREATE and release
-boundaries. No installed executable prepares the isolated v2 handle journal
-or supplies the qualified native CREATE, current-incarnation and retirement
-chain. The `integration/offlinestack` `shared-cap` case uses fixture transports
-and exercises B only through ledger placement. It is not an installed runner
-or GitHub job test.
+**Live host runtime writes remain deliberately gated off by default.** This
+document specifies the Tier 1 code entry points and the evidence procedure for
+a separately approved isolated installation; it is not permission to enable
+production flags, mutate pool settings, or run against shared/live hosts.
+
+## Code Blocker vs. Separate Future Isolated-Host Proof
+
+1. **Stock Incus `v6.0.4` `CREATE` receipt limitation (code/upstream boundary):**
+   Pinned stock Incus `v6.0.4` `POST /1.0/instances` returns an operation
+   carrying only name-keyed `/1.0/instances/<name>` URLs, not an authenticated
+   physical UUID or kernel-handle receipt (`volatile.uuid` is mutable user
+   config and is never accepted as authority). Consequently, race-free first-read
+   binding cannot be claimed against an unowned multi-writer stock Incus socket.
+   Instead, the owned `capacity-native-domain` execution server
+   (`internal/nativecontrol.NewGuardedExecutionServer`) enforces single-writer
+   custody over its private capsule Incus admin Unix socket (`SO_PEERCRED` +
+   `statx` mount/inode continuity + locked network namespace with zero
+   non-loopback links/sockets + `surfaceMu` serialization + pre-`CREATE`
+   `ObserveAbsent` + stopped `(UUID, Generation, DatasetGUID)` pin + running
+   `(PIDNamespaceInode, CgroupInode)` kernel-fd pin). See
+   [original-incarnation-fence.md](original-incarnation-fence.md).
+2. **Deliberate runtime gate (disabled by default):**
+   Active runtime-lineage ledgers (`RuntimeLineageBound() == true` in
+   `cmd/capacity-gateway/native_stock.go`, `internal/admission`, and
+   `internal/nativecontroller`) and capsule host activation remain gated off by
+   default so no installation silently becomes a live writer without separate
+   isolated-host qualification.
+3. **Storage backend qualification:**
+   Authenticated physical retirement proof (`internal/nativeretained.ObservePhysicalProof`
+   and `internal/admission.ReleaseGuardedOriginalStockRunner`) explicitly
+   qualifies `"zfs"` only (`Dataset` + pool-wide `DatasetGUID` absence with
+   `PoolFreeingBytes == 0`). Non-ZFS backends fail closed with
+   `ErrUnqualifiedStorageBackend`.
+4. **Separate future isolated-host proof:**
+   Verifying the real Linux capsule, ZFS pool, and unmodified stock GARM `v0.2.2`
+   against two dedicated private GitHub repositories on an isolated host is a
+   separate post-review qualification step, distinct from the code-level stack
+   wired here.
 
 ## Declare and qualify the scope first
 
-- Independently review the exact controller, provider, unmodified stock GARM,
-  Incus and runner artifacts; immutable source/build identities; repository
-  IDs and fixture workflow commits; and the original stock provider routes,
-  native owner, project, host and resource profiles. Use two dedicated private
-  fixture repositories, A and B, with isolated enabled pools and distinct
-  reviewed labels. Every required job label must match its exact intended pool
-  and unrelated runners must be excluded. Keep stock pool settings fixed.
-- In the ledger, pin one named group covering both repository pools on the
-  enrolled host, the policy revision, and a total runner limit of one. Record
-  the other limits and charged supply. If claiming the one-runner count rule
-  is the reason for refusal, independently show the same B request would fit
-  CPU/RAM/disk and every non-group cap and placement prerequisite while A
-  holds its charge; if several group limits bind, report the exact group
-  resource envelope, not an isolated runner-count result. Group-level disk
-  is not budgeted by this policy.
-- Preserve an independently reviewed declaration before A starts, including
-  the scope digest, acceptance window (1–300 seconds after independently
-  verified release), abort conditions and sources for GitHub, ledger and
-  retirement evidence. Bind numeric run/attempt/job and runner registration
-  IDs as they become available; do not infer registration from the same
-  GitHub job read later used to prove execution.
-- Do not proceed on configuration alone. Require installed and independently
-  qualified original CREATE/receipt custody, job-safe retirement, owner
-  exclusivity/current-incarnation evidence and qualified release. The
-  offline v2 journal setup is for fixtures, not an upgrade or an alternative
-  installed route. See [the original-incarnation fence and its residual
-  gap](original-incarnation-fence.md), [the retirement proof
-  boundary](physical-retirement-proof-boundary.md), and [installed shared
-  admission and job recovery](production-handoff/isolated-qualification.md).
+- Independently review the exact controller, provider (`cmd/capacity-provider`
+  with `"create_origin": "stock-native-original-v1"`), `cmd/capacity-native-domain`
+  (`NewGuardedExecutionServer`), unmodified stock GARM `v0.2.2`, Incus `v6.0.4`,
+  and runner artifacts; immutable source/build identities; repository IDs and
+  fixture workflow commits; and the enrolled host and resource profiles.
+- Use two dedicated private fixture repositories, A and B, with **preconfigured
+  fixed isolated stock GARM pools** and distinct reviewed labels (for example,
+  `["self-hosted","linux","x64","repo-a-isolated"]` and
+  `["self-hosted","linux","x64","repo-b-isolated"]`). Every required job label
+  must match its exact intended pool and exclude unrelated runners. **Keep stock
+  GARM pool settings and labels fixed** — Tier 1 never writes dynamic GARM pool
+  settings or labels.
+- In the ledger, pin one named `ServerGroup` covering both repository pools on
+  the enrolled host, the policy revision, and `Limit.Runners = 1` while leaving
+  CPU/RAM/disk/pool/repo budgets large enough to fit a second runner so only
+  the 1-runner shared group cap binds.
+- Preserve an independently reviewed declaration before A starts, including the
+  scope digest, acceptance window (1–300 seconds after independently verified
+  release), abort conditions, and sources for GitHub, ledger, and retirement
+  evidence.
 
-## Acceptance sequence (after the prerequisites are qualified)
+## Installed Entry Points (Do Not Execute Without Authorization)
+
+### 1. Offline Ledger Journal Preparation & Blocked-State Inspection
+
+```bash
+# Explicitly install the v2 stock handle journal + additive Tier 1 owner-epoch,
+# pre-CREATE intent, and physical-binding tables on an offline qualification ledger
+# (keeps PRAGMA user_version = 32; runtime-lineage ledgers are refused):
+capacity-ledger prepare-tier1-journal --source /path/to/private/qualification.db
+
+# Read-only operator inspection of bound owner epochs, shared-group runner charges,
+# and per-runner active/blocked/released states:
+capacity-ledger tier1-status --source /path/to/private/qualification.db
+```
+
+### 2. Provider, Gateway, Owner, and Shared-Cap Cycle Wiring
+
+- **Provider plugin (`cmd/capacity-provider`):** Configure
+  `"create_origin": "stock-native-original-v1"` with dedicated per-pool `stock_tls`
+  mTLS 1.3 client certificates. `CreateInstance` publishes the committed opaque
+  `stockhandle.Handle` as `ProviderID`; `GetInstance` and `DeleteInstance`
+  refuse empty or runner-name-fallback `GARM_INSTANCE_ID` values locally before
+  loading TLS or contacting the gateway (protecting against stock GARM `v0.2.2`
+  failed-`CREATE` cleanup name fallback).
+- **Execution owner (`cmd/capacity-native-domain`):** Runs
+  `nativecontrol.NewGuardedExecutionServer`, serving challenge-bound
+  `/v1/native/owner-epoch`, `/v1/native/physical-identities/<start_claim>`,
+  `/v1/native/executions/<permit>/recovery`,
+  `/v1/native/executions/<permit>/current-incarnation`, and
+  `/v1/native/retirement-operations/<delete_claim>/physical-proof`, enforcing
+  `X-Garm-Native-Owner-Epoch` and `X-Garm-Native-Owner-Scope` on every request
+  and permanently latching its fence on any boundary/socket/daemon drift.
+- **Controller & RPC bridge (`internal/gateway.NewGuardedNativeStock` + `internal/gatewayrpc.NewNativeStockHandler`):**
+  Composes `Coordinator.ExecuteGuardedOriginal`, `RecoverStockProviderCreate`
+  (zero-`POST` reconnect recovery), `StockDeleteCurrentRead` behind
+  `admission.CheckStockDeleteHandle`, `RetireFenced` (real job drain + fenced
+  `STOP`/`DELETE`), and `ReleaseGuardedRetired` (ZFS physical proof -> one-time
+  `BEGIN IMMEDIATE` release).
+- **Shared-cap allocator evidence (`internal/brokerinput.GrantCycleWithSharedCapEvidence`):**
+  Observes fixed-label pools via `garmapi.DemandClient` without mutating GARM
+  pools, and records transactional `SharedCapDenialEvidence` via
+  `store.IssueBrokerGrantsWithBoundDenialObservation` binding Repo B's queued
+  job, `GroupID`, `PolicyRevision`, `AuditSequence`, and Repo A's occupying
+  `RequestKey` while creating zero B grants or reservations.
+- **Automated protocol regression fixture (for CI / authorized test runs):**
+  `go test -race ./integration/offlinestack -run TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences`
+
+## Operator-Facing Blocked States
+
+| Reported State / Reason | Meaning & Charge Disposition |
+| --- | --- |
+| `blocked_missing_or_name_fallback_handle` | `GARM_INSTANCE_ID` is empty or a runner-name fallback rather than an opaque `stockhandle.Handle`; refused before mutation, charges retained. |
+| `blocked_owner_epoch_unavailable_or_replaced` / `Tier1StateBlockedOwnerFence` | Guarded owner is unreachable, fenced, replaced, or restored (`OwnerIncarnation` mismatch); mutation denied, charges retained. |
+| `Tier1StateBlockedCreateUnresolved` | Interrupted `CREATE` could not be reconciled to a verified running runner on the original owner incarnation; second `CREATE` forbidden, charge retained. |
+| `blocked_runner_job_in_progress` / `Tier1StateBlockedBusyJob` | Bound numeric GitHub runner has an `in_progress` job; `STOP`/`DELETE` refused, charge retained. |
+| `blocked_runner_not_drained` / `Tier1StateBlockedUndrainedRunner` | Idle or unsealed runner lacks terminal job completion + guest `process_tree_exited_unqualified` & `guest_network_closed` root fence; retirement refused because idle stock runners can still accept jobs. |
+| `blocked_same_name_replacement_or_identity_drift` | Live host `(ResourceID, Generation, DatasetGUID, PIDNamespaceInode, CgroupInode)` does not match original physical binding; replacement is never stopped or deleted, original charge retained. |
+| `blocked_unqualified_storage_backend` / `Tier1StateBlockedUnqualifiedBackend` | Storage backend is not `"zfs"`; release refused, charge retained. |
+| `blocked_awaiting_zfs_physical_retirement_proof` / `Tier1StateBlockedAwaitingPhysProof` | Retirement intent recorded, awaiting cgroup removal + PID-namespace termination + direct `404` absence + ZFS dataset/GUID reclamation (`PoolFreeingBytes == 0`); charge retained. |
+| `released_once` (`Tier1StateReleasedOnce`) | One-time ZFS physical retirement proof verified and committed; subsequent `DeleteInstance` retries return `already_released` (`NotFound` exit `30`) without releasing a second slot. |
+
+## Acceptance sequence (after prerequisites are qualified)
 
 1. **A occupies the slot.** Bind A's authenticated GARM job ingestion and
    GitHub run/attempt/job to the numeric registration, grant batch, charged
-   reservation, opaque original handle and versioned identity receipt.
-   Retain the original CREATE/START operation IDs, instance UUID, generation
-   and dataset GUID. Observe A running before testing contention.
-2. **B is denied by the named group while A holds the slot.** In the same
-   interval, capture the exact B run/attempt/job queued and unassigned from
-   GitHub, and independent positive evidence that the exact candidate was
-   denied at the controller's shared-group boundary under the declared
-   policy with A still charged. Confirm no B grant, reservation or dispatch
-   was created. A generic grant refusal, elapsed queue time, a missing GARM
-   row, or absence of a success audit event does **not** establish the
-   reason. If the exact denial and other eligible headroom cannot be
-   recovered from a qualified source, this step is unproven.
-
-   The installed allocator currently calls ordinary grant issuance, not the
-   diagnostic variant that can identify the named group's runner-count
-   limit in-process. That diagnostic is not published or persisted. There
-   is no installed log, API response, or ledger record that can recover
-   this classification after refusal. Neither ordinary denial nor a green
-   offline CI result proves the shared cap. An installed evidence source
-   must bind the exact denied candidate, group, policy revision, and A's
-   still-held charge before this step is qualified.
+   reservation, `GuardedStockCreateIntent`, opaque `stockhandle.Handle`,
+   `StockIdentityReceipt`, and `GuardedStockPhysicalBinding` (`ResourceID`,
+   `Generation`, `Dataset`, `DatasetGUID`, `PIDNamespaceInode`, `CgroupInode`,
+   `OwnerIncarnation`). Observe A running before testing contention.
+2. **B is denied by the named group while A holds the slot.** Capture B's
+   queued unassigned GitHub run/attempt/job and run
+   `GrantCycleWithSharedCapEvidence` passing A's `RequestKey`. Confirm
+   `SharedCapDenialEvidence` binds B's queued job, `GroupID`, `PolicyRevision`,
+   `GroupRunnerLimit == 1`, `ChargedGroupRunners == 1`, and
+   `OccupyingRunner.RequestKey == A.RequestKey`, with zero B grants,
+   reservations, or dispatches created.
 3. **A and its storage are independently proven retired.** A completes
-   naturally. Retain the exact root-fenced retirement intent, STOP/DELETE
-   terminal receipts, and authenticated diagnostics joining the held
-   namespace termination, instance absence and root storage accounting to
-   A's original DELETE. Record the immutable release and post-release ledger
-   reading; distinguish actual removal, durable release and subsequent
-   recovery. Do not retry an unknown release. The accounting record must
-   prove no second credit, including across the allowed recovery/reopen
-   sequence; a tombstone alone never proves physical teardown.
-4. **The same B job starts and succeeds.** Observe the exact waiting attempt
-   start on an independently bound, distinct numeric GitHub runner
-   registration and original incarnation strictly after verified release,
-   within the predeclared window. Capture both final successful jobs.
-   Compare the ledger at the A-held, A-released and B-held checkpoints
-   (one, zero, one); independently account for intervening grants and
-   reservations. The group must never hold more than one charge. No rerun,
-   replacement job, same-name guest, or incidental stock backoff is proof.
+   naturally and guest init records `process_tree_exited_unqualified` with
+   `guest_network_closed == true`. Execute `DeleteInstance` with A's opaque
+   `stockhandle.Handle`: verify `StockDeleteCurrentRead` passes, `STOP` and
+   `DELETE` complete once under A's `OwnerIncarnation`, `ObservePhysicalProof`
+   verifies held cgroup removal + held PID-namespace termination + direct `404`
+   instance absence + ZFS dataset/GUID absence (`PoolFreeingBytes == 0`), and
+   `ReleaseGuardedOriginalStockRunner` releases A's single slot once (`1 -> 0`).
+4. **The same B job starts and succeeds.** Run `GrantCycleWithSharedCapEvidence`
+   after A's verified release, issue B's single grant (`0 -> 1`), create B on a
+   distinct numeric runner registration and distinct physical incarnation, and
+   verify both final jobs succeed while group charge checkpoints read `(1, 0, 1)`
+   and never exceed `1`.
 
 ## Reuse the existing offline comparator
 
 Use the [`two-repository-turnover-v1` input and command](../deploy/runtime/trusted-job-recovery/README.md#offline-comparison-did-both-competing-repositories-actually-finish)
 in `deploy/runtime/trusted-job-recovery/check_turnover.py`. Capture B's
-unassigned attempt while A is active and real final attempt snapshots for
-both jobs. Each snapshot needs the exact attempt response and complete
-unpaginated jobs response. Separately retain the independently reviewed
-pre-run policy, the A registration-to-reservation binding and the
-`capacity-retirement-observation-v1` receipt. Review the bundle digest
-outside the capture producer.
-
-Do not create a B reservation to fill the receipt's
-`blocked_reservation_digest`, or use a self-assigned digest, a fixture
-receipt or a GitHub queue observation in its place. A qualified producer
-must establish how the original rejected candidate binds to that exact
-waiting job without falsely asserting a committed B reservation. If no
-qualified receipt is available, leave the comparison unqualified; do not
-relax the format or manufacture one.
-
-The comparator's `CONSISTENT` result means only that the supplied records
-agree on job/registration identity, completion and event order. It proves
-neither capture authenticity, group-cap attribution, exclusive custody,
-nor safe physical release or installed readiness. The separate fixed-pool
-cap-one comparator is for two attempts of one repository, not this test.
+unassigned attempt while A is active and real final attempt snapshots for both
+jobs, retaining the pre-run policy, A's registration-to-reservation binding,
+`SharedCapDenialEvidence`, and the `capacity-retirement-observation-v1` receipt.
 
 ## Stop conditions
 
 Stop and preserve outstanding charges if a second grant can escape the cap,
-any authority, scope, chronology, original runner/storage identity or receipt
-is missing or contradictory, or the exact charge cannot be reconciled.
-Keep fixture, installed and production claims separate. This procedure
-does not qualify sustained fairness, other pool pairs, other storage
-backends, or production activation.
+any authority, owner epoch, chronology, original runner/kernel/storage identity
+or receipt is missing or contradictory, or the exact charge cannot be
+reconciled. Keep fixture, installed, and production claims separate.

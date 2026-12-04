@@ -35,6 +35,11 @@ func (c *Coordinator) Retire(ctx context.Context, permit string) (RetirementResu
 	if c.store.RuntimeLineageBound() {
 		return result, ErrUnqualified
 	}
+	if c.ownerEpoch != nil {
+		if _, err := c.VerifyOwnerReconnect(ctx); err != nil {
+			return result, ErrUnknown
+		}
+	}
 	intent, _, e := c.store.LookupNativeRetirement(ctx, permit)
 	if errors.Is(e, sql.ErrNoRows) {
 		observation, oe := nativeidentity.ObserveProtectedJournal(ctx, c.owner, permit)

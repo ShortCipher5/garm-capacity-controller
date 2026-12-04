@@ -23,8 +23,21 @@ func (g GuestIncarnation) ResourceID() string { return g.resource }
 // Generation is available only if an identical valid marker was read on both
 // sides of the original held kernel observation. It is not disk continuity
 // proof, and a later query cannot add a missing marker to this incarnation.
-func (g GuestIncarnation) Generation() string { return g.generation }
-func (g GuestIncarnation) Close()             { g.kernel.Close() }
+func (g GuestIncarnation) Generation() string        { return g.generation }
+func (g GuestIncarnation) PIDNamespaceInode() uint64 { return g.kernel.PIDNamespaceInode() }
+func (g GuestIncarnation) CgroupInode() uint64       { return g.kernel.CgroupInode() }
+func (g GuestIncarnation) Close()                    { g.kernel.Close() }
+
+func (c *Client) VerifyGuestRunning(ctx context.Context, p Prepared, g GuestIncarnation) error {
+	if c == nil || c.capsule == nil || g.client != c || g.name != p.name || g.policy != c.PolicyDigest() || !uuid(g.resource) || !c.matches(p) || c.CheckBoundary(ctx) != nil {
+		return ErrNative
+	}
+	pid, err := c.guestPID(ctx, p)
+	if err != nil {
+		return ErrNative
+	}
+	return g.kernel.VerifyRunning(ctx, pid)
+}
 
 func heldGuestGeneration(before, after string) string {
 	if !uuid(before) || before != after {
