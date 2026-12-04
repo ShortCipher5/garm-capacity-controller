@@ -4,11 +4,15 @@ package observerview
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/hosthealth"
 )
 
 func TestPressureDashboardUsesFixedHostInventoryWithoutPolling(t *testing.T) {
@@ -96,4 +100,97 @@ func TestPressureDashboardRefusesUnapprovedAndCrossHostSources(t *testing.T) {
 	if f.calls.Load() != 1 {
 		t.Fatal("invalid dashboard configuration started acquisition")
 	}
+}
+
+func TestPressureDashboardFrozenHostIgnoresHandleReplacement(t *testing.T) {
+	source, caller := reviewedPressureDashboardTestPoller(t, "east", 12)
+	_, other := reviewedPressureDashboardTestPoller(t, "west", 34)
+	ctx := context.Background()
+	d, err := NewPressureDashboard([]string{"east"}, map[string]*EnrolledPressureProjection{"east": source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := func(v PressureDashboardView) float64 {
+		t.Helper()
+		n, ok := v.Readings["memoryAvailableBytes"]
+		if v.Status != "current" || !ok {
+			t.Fatalf("missing current fixture pressure row: %+v", v)
+		}
+		return n
+	}
+	original := *caller
+	*caller = *other
+	if value(caller.View(ctx)) != 34 {
+		t.Fatal("fixture did not replace caller-visible handle with the other host")
+	}
+	row := d.Snapshot(ctx)[0]
+	if row.Host != "east" || value(row.PressureDashboardView) != 12 {
+		t.Fatal("caller handle replacement rebound the frozen east host row")
+	}
+
+	// Frozen routing must not freeze or duplicate the owner's sample.
+	original.mu.Lock()
+	original.held = nil
+	original.mu.Unlock()
+	if row := d.Snapshot(ctx)[0]; row.Status != "unavailable" || row.Readings != nil {
+		t.Fatal("frozen routing retained a separate copy of the owner's sample")
+	}
+}
+
+func reviewedPressureDashboardTestPoller(t *testing.T, host string, value uint64) (*EnrolledPressureProjection, *PressurePoller) {
+	t.Helper()
+	opt := enrolledOptions()
+	opt.Enrollment.HostID = host
+	opt.Observer.Role, opt.Observer.Mode = enrolledmonitoring.PressureObserverRole, enrolledmonitoring.PressureObserverMode
+	ePub, eKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oPub, oKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj, err := enrolledmonitoring.NewPressureProjection(opt, ePub, oPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	challenge, err := proj.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sign := func(role enrolledmonitoring.ReviewRole, key ed25519.PrivateKey) enrolledmonitoring.Attestation {
+		t.Helper()
+		msg, err := enrolledmonitoring.PressureAttestationMessage(role, challenge, challenge.Issued)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return enrolledmonitoring.Attestation{Observed: challenge.Issued, Signature: ed25519.Sign(key, msg)}
+	}
+	if err := proj.Accept(challenge, sign(enrolledmonitoring.EnrollmentReviewer, eKey),
+		sign(enrolledmonitoring.ObserverReviewer, oKey)); err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewEnrolledPressureProjection(opt, proj, pressureProjectionSampler(
+		func(context.Context) (enrolledmonitoring.Sample[hosthealth.HostPressureWireV1], error) {
+			return enrolledmonitoring.Sample[hosthealth.HostPressureWireV1]{
+				Observer: opt.Observer, ObservedAt: time.Now(),
+				Value: hosthealth.HostPressureWireV1{BootID: opt.Observer.BootID, MemoryAvailableBytes: &value},
+			}, nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	poller, err := NewPressurePoller(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	held, err := source.Capture(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Install one genuine locally captured sample without a background
+	// goroutine, so deliberate public-handle assignment cannot race a Run.
+	poller.owner, poller.held = ctx, held
+	return source, poller
 }

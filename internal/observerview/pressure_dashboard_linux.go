@@ -21,7 +21,7 @@ type HostPressureRow struct {
 
 type pressureDashboardHost struct {
 	host   string
-	poller *PressurePoller
+	poller PressurePoller
 }
 
 // PressureDashboard is a passive, fixed projection of the approved host
@@ -52,7 +52,10 @@ func NewPressureDashboard(approvedHosts []string, enrolled map[string]*EnrolledP
 				source.config.Enrollment.HostID != host || poller.source.config.Enrollment.HostID != host {
 				return nil, ErrPressureDashboardInventory
 			}
-			entry.poller = poller
+			// Copy only the handle, not its locked owner and sample state.
+			// Replacing the caller-visible canonical handle cannot rebind
+			// this frozen host row to a different poller's state.
+			entry.poller = *poller
 		}
 		d.hosts = append(d.hosts, entry)
 	}
