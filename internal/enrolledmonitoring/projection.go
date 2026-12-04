@@ -87,12 +87,18 @@ type Projection struct {
 	message                    func(ReviewRole, Challenge, time.Time) ([]byte, error)
 	clock                      func() time.Time
 	pressureRead               *pressureReadRegistration
+	pressureReviewAttempt      *pressureReviewAttempt
 }
 
 // pressureReadRegistration is private to the local pressure gate. The cancel
 // function belongs to its deadline context, never to a sampler or caller.
 type pressureReadRegistration struct {
 	cancel context.CancelFunc
+}
+
+type pressureReviewAttempt struct {
+	challenge Challenge
+	cancel    context.CancelFunc
 }
 
 func NewProjection(config OptIn, enrollmentKey, observerKey ed25519.PublicKey) (*Projection, error) {
@@ -144,6 +150,10 @@ func (p *Projection) Begin() (Challenge, error) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.beginLocked()
+}
+
+func (p *Projection) beginLocked() (Challenge, error) {
 	p.clear()
 	now, ok := p.now()
 	if !ok || p.generation == math.MaxUint64 {
@@ -160,15 +170,23 @@ func (p *Projection) Begin() (Challenge, error) {
 
 // Accept verifies both independent role claims for exactly the server-held
 // pending challenge. Acceptance consumes that challenge; a stale or refused
-// attempt cannot refresh a lease.
+// attempt cannot refresh a lease. A challenge owned by RefreshPressureReview
+// can only be accepted through that attempt's bounded context.
 func (p *Projection) Accept(challenge Challenge, enrollment, observer Attestation) error {
 	if p == nil {
 		return ErrUnavailable
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if attempt := p.pressureReviewAttempt; attempt != nil && sameChallenge(attempt.challenge, challenge) {
+		return ErrUnavailable
+	}
+	return p.acceptLocked(nil, challenge, enrollment, observer)
+}
+
+func (p *Projection) acceptLocked(ctx context.Context, challenge Challenge, enrollment, observer Attestation) error {
 	at, ok := p.now()
-	if !ok || p.pending.Nonce == ([32]byte{}) || !sameChallenge(p.pending, challenge) || !at.Before(p.pending.Expires) ||
+	if !ok || (ctx != nil && (ctx.Err() != nil || !beforeDeadline(ctx, at))) || p.pending.Nonce == ([32]byte{}) || !sameChallenge(p.pending, challenge) || !at.Before(p.pending.Expires) ||
 		enrollment.Observed.After(at) || observer.Observed.After(at) {
 		return ErrUnavailable
 	}
@@ -177,6 +195,12 @@ func (p *Projection) Accept(challenge Challenge, enrollment, observer Attestatio
 	if errE != nil || errO != nil || !ed25519.Verify(p.enrollmentKey, e, enrollment.Signature) ||
 		!ed25519.Verify(p.observerKey, o, observer.Signature) {
 		return ErrUnavailable
+	}
+	if ctx != nil {
+		at, ok = p.now()
+		if !ok || ctx.Err() != nil || !beforeDeadline(ctx, at) || !at.Before(p.pending.Expires) {
+			return ErrUnavailable
+		}
 	}
 	p.current = Review{Allowed: true, Enrollment: p.config.Enrollment, Observer: p.config.Observer,
 		Generation: p.generation, IncusAt: enrollment.Observed.UTC(), ObserverAt: observer.Observed.UTC()}
@@ -251,6 +275,12 @@ func (p *Projection) clear() {
 		// mutex. Keep the slot occupied until the actual owner returns.
 		active.cancel()
 		active.cancel = nil
+	}
+	if attempt := p.pressureReviewAttempt; attempt != nil && attempt.cancel != nil {
+		// Keep the attempt registered if its reader ignores cancellation.
+		// The old attempt's exact cleanup cannot erase a replacement review.
+		attempt.cancel()
+		attempt.cancel = nil
 	}
 }
 
