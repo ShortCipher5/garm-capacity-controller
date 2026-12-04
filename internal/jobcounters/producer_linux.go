@@ -360,6 +360,13 @@ func (p *Producer) Close(execution cihealth.StockJobExecutionObservation, teardo
 // joining the sealed GitHub completion to the producer's original protected
 // resource. The initial ledger read is deliberately outside the producer lock.
 // The later receipt checks are local-only and never consult the store.
+//
+// Close and any subsequent collection and publication must finish under the
+// same still-live caller context. Do not close in a short-lived request and
+// enqueue collection after it returns. The typed window remains bounded by
+// the original registration, the receipt's existing 30-second maximum from
+// the oldest authenticated GitHub observation, and the provider's independent
+// custody deadlines. This method does not renew any of those limits.
 func (p *Producer) CloseFromOriginalRegistration(ctx context.Context, store *admission.SQLiteStore,
 	registration admission.NativeCounterRegistration, receipt demandrepair.ExactJobCompletion) error {
 	if p == nil || store == nil || p.originalResourceID == "" || !freshProbeActive(ctx, time.Now()) {
