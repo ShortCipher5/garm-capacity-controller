@@ -23,7 +23,15 @@ document.addEventListener("visibilitychange", () => {
 });
 function clearMeasurementTimers() { for (const timer of measurementTimers) clearTimeout(timer); measurementTimers = []; wholeHostExpiryChecks = []; }
 
-byID("token").addEventListener("input", () => { ++authorizationGeneration; clearMeasurementTimers(); loaded = false; byID("snapshot").hidden = true; byID("status").textContent = "Enter the dashboard token to load live data."; });
+byID("token").addEventListener("input", () => {
+  ++authorizationGeneration;
+  clearMeasurementTimers();
+  loaded = false;
+  byID("snapshot").hidden = true;
+  byID("incus-reported-pools").hidden = true;
+  for (const id of ["queue", "pools", "hosts", "headroom", "incus-pool-samples"]) byID(id).replaceChildren();
+  byID("status").textContent = "Enter the dashboard token to load live data.";
+});
 setInterval(() => {
   checkWholeHostExpiry();
   if (loaded && !document.hidden && byID("auto").checked && !byID("refresh").disabled) byID("refresh").click();
