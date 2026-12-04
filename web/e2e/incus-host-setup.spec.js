@@ -279,3 +279,45 @@ test("configured Incus handoff marks only a connector present in a fresh discove
   await expect(discovery.getByText(/suggested by Add Server/i)).toHaveCount(0);
   expect(discoveries).toBe(0);
 });
+
+test("Add Server latches a hold from the exact inspected target without enabling connector handoff",async({page})=>{
+  const other={...target,target_id:"other",connector_profile:"other-profile"};
+  const selected={...target,connector_profile:"fixture-project",unresolved_installation_hold:false};
+  let observations=0;
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[selected,other]}});
+    const body=route.request().postDataJSON();
+    expect(body).toEqual({target_id:"testhost",action:"inspect"});
+    observations++;
+    if(observations===1)return route.fulfill({json:{target_id:"other",review_digest:"",
+      unresolved_installation_hold:true, connector_route:"not_checked",connector_profile:"other-profile",
+      report:{outcome:"observed",state:"configured",server_version:"7.0.2",placement_eligible:false}}});
+    return route.fulfill({json:{target_id:"testhost",review_digest:"",
+      ...(observations===2?{unresolved_installation_hold:true}:{}),
+      connector_route:observations===2?"not_checked":"authenticated_same_daemon",connector_profile:"fixture-project",
+      report:{outcome:"observed",state:"configured",server_version:"7.0.2",placement_eligible:false}}});
+  });
+  const panel=await open(page);
+  const select=panel.getByLabel("Incus setup target");
+  const hold=panel.getByText(/Installation on hold/);
+  const next=panel.getByRole("link",{name:/Continue to server discovery/});
+  await inspect(panel);
+  await expect(panel.getByRole("status")).toContainText("Unexpected target in response.");
+  await expect(hold).toHaveCount(0);
+  await select.selectOption("other");
+  await expect(hold).toHaveCount(0);
+  await select.selectOption("testhost");
+
+  await inspect(panel);
+  await expect(panel.getByText(/Preserve this installation/)).toBeVisible();
+  await expect(hold).toBeVisible();
+  await expect(panel.getByText(/Connector handoff is unavailable/)).toBeVisible();
+  await expect(next).toHaveCount(0);
+  await inspect(panel);
+  await expect(panel.getByText(/Preserve this installation/)).toBeVisible();
+  await expect(hold).toBeVisible();
+  await expect(next).toHaveCount(0);
+  await select.selectOption("other");
+  await expect(hold).toHaveCount(0);
+  expect(observations).toBe(3);
+});
