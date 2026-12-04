@@ -31,13 +31,25 @@ type ciHealthHistoryScope struct {
 	Checkpoint   *int64 `json:"start_checkpoint"`
 }
 
+// ciHealthUsageProviderScopeConfiguration pins one separately reviewed managed
+// GARM pool/repository scope for installed provider-custody job usage
+// collection. Never inferred from ambient GARM listings or EnableCIHealthUsage.
+type ciHealthUsageProviderScopeConfiguration struct {
+	SourceIdentity       string `json:"source_identity"`
+	RepositoryID         string `json:"repository_id"`
+	PoolID               string `json:"pool_id"`
+	ProviderName         string `json:"provider_name"`
+	OwnershipFingerprint string `json:"ownership_fingerprint"`
+}
+
 // The usage sidecar reopens only an independently reviewed snapshot in its
 // own directory. It has no initialization path and never shares the timing
 // directory: both owners hold an exclusive directory lock for their own slot.
 type ciHealthUsageConfiguration struct {
-	Directory string `json:"directory"`
-	Device    uint64 `json:"directory_device"`
-	Inode     uint64 `json:"directory_inode"`
+	Directory      string                                    `json:"directory"`
+	Device         uint64                                    `json:"directory_device"`
+	Inode          uint64                                    `json:"directory_inode"`
+	ProviderScopes []ciHealthUsageProviderScopeConfiguration `json:"provider_scopes,omitempty"`
 }
 
 func (c ciHealthUsageConfiguration) directoryReview() cihealth.HistoryDirectoryReview {
@@ -45,13 +57,66 @@ func (c ciHealthUsageConfiguration) directoryReview() cihealth.HistoryDirectoryR
 }
 
 func validateCIHealthUsageConfiguration(c configuration) error {
-	if c.CIHealth == nil || c.CIHealth.Usage == nil && !c.EnableCIHealthUsage {
+	if c.CIHealth == nil || (c.CIHealth.Usage == nil && !c.EnableCIHealthUsage && !c.EnableInstalledProviderJobUsage) {
 		return nil
 	}
 	usage, history := c.CIHealth.Usage, c.CIHealth.History
 	if usage == nil || !c.EnableCIHealthUsage || !c.EnableCIHealthHistory || history == nil ||
 		!usage.directoryReview().Valid() || usage.Device == history.Device && usage.Inode == history.Inode {
 		return errCIHealthConfiguration
+	}
+	if !c.EnableInstalledProviderJobUsage {
+		if len(usage.ProviderScopes) > 0 {
+			return errCIHealthConfiguration
+		}
+		return nil
+	}
+	return validateInstalledProviderJobUsageConfiguration(c)
+}
+
+func validateInstalledProviderJobUsageConfiguration(c configuration) error {
+	if !c.EnableInstalledProviderJobUsage || !c.EnableCIHealth || !c.EnableCIHealthHistory || !c.EnableCIHealthUsage ||
+		!c.EnableJobObserver || c.CIHealth == nil || c.CIHealth.Usage == nil || c.JobObserver == nil ||
+		len(c.JobObserver.ExactRepositoryIDs) == 0 || len(c.JobObserver.Owners) == 0 ||
+		c.Controller == "" || !c.Garm.ManagedProxy || c.Garm.TokenFile != "" ||
+		c.Garm.Endpoint == "" || c.Garm.ProxyServerKeyPin == "" || len(c.Garm.Providers) == 0 {
+		return errCIHealthConfiguration
+	}
+	scopes := c.CIHealth.Usage.ProviderScopes
+	if len(scopes) == 0 || len(scopes) > 64 {
+		return errCIHealthConfiguration
+	}
+	allowedProviders := make(map[string]bool, len(c.Garm.Providers))
+	for _, p := range c.Garm.Providers {
+		if p != "" {
+			allowedProviders[p] = true
+		}
+	}
+	ciRepoIDs := make(map[string]int64, len(c.CIHealth.Repositories))
+	for _, r := range c.CIHealth.Repositories {
+		ciRepoIDs[r.GarmID] = r.GitHubID
+	}
+	seen := make(map[[2]string]bool, len(scopes))
+	for _, s := range scopes {
+		if _, ok := ciHistoryDigest(s.SourceIdentity); !ok {
+			return errCIHealthConfiguration
+		}
+		if _, ok := ciHistoryDigest(s.OwnershipFingerprint); !ok {
+			return errCIHealthConfiguration
+		}
+		if s.RepositoryID == "" || s.PoolID == "" || s.ProviderName == "" || !allowedProviders[s.ProviderName] {
+			return errCIHealthConfiguration
+		}
+		ghID, inCI := ciRepoIDs[s.RepositoryID]
+		obsGHID, inObs := c.JobObserver.ExactRepositoryIDs[s.RepositoryID]
+		if !inCI || !inObs || ghID <= 0 || obsGHID != ghID {
+			return errCIHealthConfiguration
+		}
+		key := [2]string{s.RepositoryID, s.PoolID}
+		if seen[key] {
+			return errCIHealthConfiguration
+		}
+		seen[key] = true
 	}
 	return nil
 }
