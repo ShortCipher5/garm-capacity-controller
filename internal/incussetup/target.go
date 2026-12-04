@@ -66,14 +66,15 @@ func (h BridgeAPTHint) valid() bool {
 }
 
 type Report struct {
-	BridgeAPTHint *BridgeAPTHint `json:"bridge_apt_hint,omitempty"`
-	DaemonLeaf    []byte         `json:"-"`
-	Certificate   string         `json:"server_certificate_sha256,omitempty"`
-	Outcome       string         `json:"outcome"`
-	State         string         `json:"state"`
-	Version       string         `json:"server_version"`
-	Nonce         string         `json:"nonce"`
-	Eligible      *bool          `json:"placement_eligible"`
+	NativeArchitecture string         `json:"native_architecture,omitempty"`
+	BridgeAPTHint      *BridgeAPTHint `json:"bridge_apt_hint,omitempty"`
+	DaemonLeaf         []byte         `json:"-"`
+	Certificate        string         `json:"server_certificate_sha256,omitempty"`
+	Outcome            string         `json:"outcome"`
+	State              string         `json:"state"`
+	Version            string         `json:"server_version"`
+	Nonce              string         `json:"nonce"`
+	Eligible           *bool          `json:"placement_eligible"`
 }
 
 func (t Target) Valid() bool {
@@ -93,12 +94,24 @@ func (r Report) valid(mode, nonce string) bool {
 	if r.Nonce != nonce || r.Eligible == nil || *r.Eligible || len(r.Version) > 80 || (r.State != "missing" && r.Version != "" && !simpleVersion.MatchString(r.Version)) {
 		return false
 	}
-	if r.State == "configured" {
+	// These optional fields are useful only as a pair on a read-only,
+	// pristine missing-helper report. Their absence preserves diagnosis,
+	// but cannot establish the identity required for a package review.
+	bridgeIdentity := mode == "inspect" && r.State == "pristine_missing_dnsmasq" &&
+		(r.Certificate != "" || r.NativeArchitecture != "")
+	if r.State == "configured" || bridgeIdentity {
 		raw, e := hex.DecodeString(r.Certificate)
 		if e != nil || len(raw) != 32 || hex.EncodeToString(raw) != r.Certificate {
 			return false
 		}
 	} else if r.Certificate != "" {
+		return false
+	}
+	if bridgeIdentity {
+		if !bridgeInputNativeArchitecture(r.NativeArchitecture) || !bridgeCanonicalSHA256(r.Certificate) {
+			return false
+		}
+	} else if r.NativeArchitecture != "" {
 		return false
 	}
 	switch r.State {
@@ -118,6 +131,37 @@ func (r Report) valid(mode, nonce string) bool {
 		return r.Outcome == "observed"
 	}
 	return (r.Outcome == "verified" && r.State == "configured") || r.Outcome == "changed" || r.Outcome == "refused"
+}
+
+// The normal Go JSON struct decoder case-folds key names and silently takes
+// the last occurrence. Do not let its normalization mint an identity pair.
+func exactBridgeInspectionIdentityKeys(raw []byte) bool {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if first, err := d.Token(); err != nil || first != json.Delim('{') {
+		return false
+	}
+	seen := map[string]bool{}
+	for d.More() {
+		key, err := d.Token()
+		name, ok := key.(string)
+		if err != nil || !ok {
+			return false
+		}
+		var value json.RawMessage
+		if d.Decode(&value) != nil {
+			return false
+		}
+		for _, canonical := range []string{"native_architecture", "server_certificate_sha256"} {
+			if strings.EqualFold(name, canonical) {
+				if name != canonical || seen[name] || len(value) < 3 || value[0] != '"' || value[len(value)-1] != '"' {
+					return false
+				}
+				seen[name] = true
+			}
+		}
+	}
+	last, err := d.Token()
+	return err == nil && last == json.Delim('}') && d.Decode(new(any)) == io.EOF
 }
 
 type capBuffer struct{ bytes.Buffer }
@@ -192,7 +236,7 @@ func (t Target) run(ctx context.Context, key ssh.Signer, prev *Report, dial func
 		Report
 		DER string `json:"enrolled_public_der,omitempty"`
 	}
-	if dec.Decode(&wireReply) != nil || dec.Decode(new(any)) != io.EOF {
+	if !exactBridgeInspectionIdentityKeys(out.Bytes()) || dec.Decode(&wireReply) != nil || dec.Decode(new(any)) != io.EOF {
 		return Report{}, Err
 	}
 	z = wireReply.Report
