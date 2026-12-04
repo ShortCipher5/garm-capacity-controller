@@ -97,8 +97,14 @@ func (o *executionOwner) retire(ctx context.Context, in admission.NativeRetireme
 	o.mu.Unlock()
 	var operation nativeapi.RetirementOperation
 	if step == admission.NativeRetireStop {
+		if o.counters != nil {
+			o.counters.revokePermit(in.PermitID)
+		}
 		operation, e = o.api.StopForRetirement(ctx, x.prepared, x.quota, o.quota)
 	} else {
+		if o.counters != nil {
+			o.counters.revokePermit(in.PermitID)
+		}
 		operation, e = o.api.DeleteForRetirement(ctx, x.prepared, t.stop.operation, o.quota)
 	}
 	if e != nil {
