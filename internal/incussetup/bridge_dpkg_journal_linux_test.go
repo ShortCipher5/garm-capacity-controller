@@ -4,6 +4,7 @@ package incussetup
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"os"
@@ -83,16 +84,16 @@ func TestReadBridgeDPKGJournalRefusesUnboundOrIncompleteScan(t *testing.T) {
 						}
 						return s, nil
 					},
-					read: func() ([]string, error) {
+					read: func(buf []byte) (int, error) {
 						switch fault {
 						case "read error":
-							return nil, io.ErrUnexpectedEOF
+							return 0, io.ErrUnexpectedEOF
 						case "no EOF":
-							return nil, nil
+							return copy(buf, bridgeFixtureDirent("..", 5)), nil
 						case "canceled":
 							cancel()
 						}
-						return nil, io.EOF
+						return 0, nil
 					},
 					close: func() { closes++ },
 				}, nil
@@ -103,4 +104,76 @@ func TestReadBridgeDPKGJournalRefusesUnboundOrIncompleteScan(t *testing.T) {
 			}
 		})
 	}
+}
+
+func bridgeFixtureDirent(name string, inode uint64) []byte {
+	size := (bridgeDPKGDirName + len(name) + 1 + bridgeDPKGDirAlign - 1) &^ (bridgeDPKGDirAlign - 1)
+	row := make([]byte, size)
+	binary.NativeEndian.PutUint64(row[:8], inode)
+	binary.NativeEndian.PutUint16(row[bridgeDPKGDirReclen:bridgeDPKGDirReclen+2], uint16(size))
+	copy(row[bridgeDPKGDirName:], name)
+	return row
+}
+
+func TestConfirmBridgeDPKGJournalEOFUsesUnfilteredKernelRecords(t *testing.T) {
+	dot := bridgeFixtureDirent(".", 9)
+	dotdot := bridgeFixtureDirent("..", 22)
+	dots := append(append([]byte{}, dot...), dotdot...)
+	beforeEOF := 0
+	err := confirmBridgeDPKGJournalEOF(context.Background(), func(buf []byte) (int, error) {
+		beforeEOF++
+		if beforeEOF == 1 {
+			return copy(buf, dots), nil
+		}
+		return 0, nil
+	})
+	if err != nil || beforeEOF != 2 {
+		t.Fatalf("dot records require real EOF: calls=%d, %v", beforeEOF, err)
+	}
+	for _, name := range []string{"0000", "tmp.i", "...", ".hidden"} {
+		data := append(append([]byte{}, dots...), bridgeFixtureDirent(name, 0)...)
+		err := confirmBridgeDPKGJournalEOF(context.Background(), func(buf []byte) (int, error) {
+			return copy(buf, data), nil
+		})
+		if !errors.Is(err, errBridgeDPKGJournalNotEmpty) {
+			t.Fatalf("inode-zero entry %q did not block: %v", name, err)
+		}
+	}
+	for _, fault := range []struct {
+		n   int
+		err error
+	}{{0, io.EOF}, {-1, nil}, {bridgeDPKGDirReadBytes + 1, nil}} {
+		if err := confirmBridgeDPKGJournalEOF(context.Background(), func([]byte) (int, error) {
+			return fault.n, fault.err
+		}); !errors.Is(err, errBridgeDPKGJournalUnavailable) {
+			t.Fatalf("invalid syscall result accepted: count=%d source err=%v observation err=%v", fault.n, fault.err, err)
+		}
+	}
+}
+
+func TestInspectBridgeDPKGDirentsRejectsMalformedRecords(t *testing.T) {
+	for name, raw := range map[string][]byte{
+		"truncated header": bridgeFixtureDirent(".", 9)[:bridgeDPKGDirName-1],
+		"truncated body":   bridgeFixtureDirent(".", 9)[:bridgeDPKGDirName+1],
+		"no terminator":   bytesWithoutBridgeDirentTerminator(),
+		"empty name":      bridgeFixtureDirent("", 9),
+		"path separator":  bridgeFixtureDirent("./0", 9),
+		"trailing byte":   append(bridgeFixtureDirent(".", 9), 0),
+		"duplicate dot":   append(bridgeFixtureDirent(".", 9), bridgeFixtureDirent(".", 9)...),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var dots uint8
+			if err := inspectBridgeDPKGDirents(raw, &dots); !errors.Is(err, errBridgeDPKGJournalUnavailable) {
+				t.Fatalf("malformed journal record accepted: %v", err)
+			}
+		})
+	}
+}
+
+func bytesWithoutBridgeDirentTerminator() []byte {
+	row := bridgeFixtureDirent(".", 9)
+	for i := bridgeDPKGDirName; i < len(row); i++ {
+		row[i] = '.'
+	}
+	return row
 }
