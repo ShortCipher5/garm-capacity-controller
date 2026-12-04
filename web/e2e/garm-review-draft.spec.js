@@ -61,11 +61,13 @@ for (const scenario of [
   await expect(page.getByRole('heading',{name:'Review actual Garm change'})).toBeVisible();
   await expect(page.getByText('enabled: false',{exact:true})).toHaveCount(scenario.disable?1:0);
   await expect(page.getByText('enabled: true',{exact:true})).toHaveCount(0);
-  await page.getByLabel('Garm management write token').fill('disposable-management-token');
+  const writeToken='b'.repeat(64); // distinct valid synthetic token; no real credential
+  await page.getByLabel('Garm management write token').fill(writeToken);
   const [request]=await Promise.all([
    page.waitForRequest(r=>r.method()==='POST'&&new URL(r.url()).pathname==='/admin/api/v1/garm/pool'),
    page.getByRole('button',{name:'Apply reviewed Garm change'}).click(),
   ]);
+  expect(request.headers().authorization).toBe(`Bearer ${writeToken}`);
   expect(request.postDataJSON()).toMatchObject({target:id,pool:scenario.wanted});
   expect(request.postDataJSON().pool).toEqual(scenario.wanted);
   await expect(page.getByText(/Operation recorded as confirmed/)).toBeVisible();
