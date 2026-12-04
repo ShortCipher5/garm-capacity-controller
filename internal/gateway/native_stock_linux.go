@@ -302,18 +302,3 @@ func (f *NativeStock) RecoverStockProviderCreate(ctx context.Context, b common.B
 	}
 	return recovered, nil
 }
-
-// GetStockProvider, ListStockProvider, and DeleteStockProvider fail closed in
-// Slice 1 until the live StockDeleteCurrentRead, drain, fenced STOP/DELETE, and
-// physical retirement proof boundaries are wired in Slices 3-5.
-func (f *NativeStock) GetStockProvider(ctx context.Context, rawHandle string, authority admission.StockProviderAuthority) (common.ProviderInstance, error) {
-	return common.ProviderInstance{}, ErrUnavailable
-}
-
-func (f *NativeStock) ListStockProvider(ctx context.Context, authority admission.StockProviderAuthority) ([]common.ProviderInstance, error) {
-	return nil, ErrUnavailable
-}
-
-func (f *NativeStock) DeleteStockProvider(ctx context.Context, rawHandle string, authority admission.StockProviderAuthority) (DeletionReceipt, error) {
-	return DeletionReceipt{}, ErrUnavailable
-}

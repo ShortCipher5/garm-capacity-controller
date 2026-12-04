@@ -100,6 +100,40 @@ func (c *Coordinator) CheckGuardedDeleteHandle(ctx context.Context, authority ad
 	return admission.CheckStockDeleteHandle(ctx, authority, rawHandle, c.store.StockDeleteBindingRead(c.StockDeleteCurrentRead()))
 }
 
+// ObserveGuardedInstance verifies live owner-epoch continuity and live physical
+// incarnation identity for one opaque stock handle, refusing stale owners or
+// same-name replacements rather than reporting a replacement as the original.
+func (c *Coordinator) ObserveGuardedInstance(ctx context.Context, authority admission.StockProviderAuthority, handle stockhandle.Handle) (nativeidentity.CurrentIncarnationRecord, error) {
+	if c == nil || c.store == nil || c.ownerEpoch == nil || handle.String() == "" {
+		return nativeidentity.CurrentIncarnationRecord{}, admission.ErrStockDeleteIdentity
+	}
+	liveEpoch, err := c.VerifyOwnerReconnect(ctx)
+	if err != nil {
+		return nativeidentity.CurrentIncarnationRecord{}, err
+	}
+	physical, err := c.store.LookupGuardedStockPhysicalBinding(ctx, authority, handle)
+	if err != nil {
+		return nativeidentity.CurrentIncarnationRecord{}, err
+	}
+	if physical.DomainBindingSequence != c.binding.Sequence ||
+		physical.OwnerIncarnation != liveEpoch.OwnerIncarnation ||
+		physical.OwnerScopeSHA256 != liveEpoch.OwnerScopeSHA256 {
+		return nativeidentity.CurrentIncarnationRecord{}, admission.ErrNativeOwnerFence
+	}
+	obs, err := nativeidentity.ObserveCurrentIncarnation(ctx, c.owner, physical.PermitID)
+	if err != nil || !obs.Valid() {
+		return nativeidentity.CurrentIncarnationRecord{}, admission.ErrStockDeleteIdentity
+	}
+	rec := obs.Record()
+	if rec.ResourceID != physical.ResourceID || rec.Generation != physical.Generation ||
+		rec.StorageBackend != "zfs" || rec.Dataset != physical.Dataset ||
+		rec.DatasetGUID != physical.DatasetGUID || rec.PIDNamespaceInode != physical.PIDNamespaceInode ||
+		rec.CgroupInode != physical.CgroupInode {
+		return nativeidentity.CurrentIncarnationRecord{}, admission.ErrStockDeleteIdentity
+	}
+	return rec, nil
+}
+
 // RetireFenced enforces real job drain, live owner-epoch continuity, and
 // StockDeleteCurrentRead original-incarnation verification before issuing
 // one-use STOP and DELETE against the original owner. Lost acknowledgments on
