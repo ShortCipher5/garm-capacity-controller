@@ -165,7 +165,7 @@ func (s *SQLiteStore) StockDeleteBindingRead(current StockDeleteCurrentRead) Sto
 		}
 		var out StockDeleteHandleObservation
 		err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-			if requireOfflineBroker(tx) != nil || !preparedOfflineStockDispatch(tx) {
+			if s.requireBrokerAuthority(tx) != nil || !s.preparedStockDispatchForStore(tx) {
 				return ErrStockDeleteIdentity
 			}
 			config, ready, epoch, _, err := sqliteMetadata(tx)

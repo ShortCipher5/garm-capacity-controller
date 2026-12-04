@@ -32,7 +32,7 @@ func (c *Coordinator) Retire(ctx context.Context, permit string) (RetirementResu
 	if c == nil || c.store == nil {
 		return result, ErrConfiguration
 	}
-	if c.store.RuntimeLineageBound() {
+	if storeRefusedForNative(c.store) {
 		return result, ErrUnqualified
 	}
 	if c.ownerEpoch != nil {

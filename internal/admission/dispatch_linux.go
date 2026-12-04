@@ -94,8 +94,8 @@ func (s *SQLiteStore) claimDispatchMode(ctx context.Context, req Request, bindin
 	var permit *DispatchPermit
 	var outcome error
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		if offlineHandle && (s.RuntimeLineageBound() || stock == nil || prepared != nil || plan == nil || binding == nil ||
-			!preparedOfflineStockDispatch(tx)) {
+		if offlineHandle && (!s.permitsGuardedTier1Store() || stock == nil || prepared != nil || plan == nil || binding == nil ||
+			!s.preparedStockDispatchForStore(tx)) {
 			return ErrStockCreateHandle
 		}
 		deny := func(kind string, reason error) error {

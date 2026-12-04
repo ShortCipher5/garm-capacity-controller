@@ -53,7 +53,7 @@ func (s *SQLiteStore) RecordNativeIdentity(ctx context.Context, observation nati
 	}
 	r := observation.Record()
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		if !preparedOfflineStockDispatch(tx) {
+		if !s.preparedStockDispatchForStore(tx) {
 			return ErrStockIdentityReceipt
 		}
 		claim, e := nativeOperationRecord(tx, r.StartStepClaimID)
@@ -223,7 +223,7 @@ func confirmedOfflineStockCreateLineage(tx *sql.Tx, authority StockProviderAutho
 	refuse := func() (StockCreateHandleRecord, StockIdentityReceipt, error) {
 		return StockCreateHandleRecord{}, StockIdentityReceipt{}, ErrStockIdentityReceipt
 	}
-	if !preparedOfflineStockDispatch(tx) {
+	if !stockHandleCatalogExact(tx) {
 		return refuse()
 	}
 	record, err := stockCreateHandleRecord(tx, authority, handle)
@@ -270,7 +270,7 @@ FROM audit WHERE kind=? AND request_key=?`, offlineStockConfirmationAudit, permi
 // guards, repeats every original-evidence and scope check, and never rebuilds
 // identity from a name, labels or a current provider listing.
 func (s *SQLiteStore) LookupStockIdentityReceipt(ctx context.Context, authority StockProviderAuthority, handle stockhandle.Handle) (StockIdentityReceipt, error) {
-	if s == nil || ctx == nil || s.RuntimeLineageBound() || handle.String() == "" {
+	if s == nil || ctx == nil || !s.permitsGuardedTier1Store() || handle.String() == "" {
 		return StockIdentityReceipt{}, ErrStockIdentityReceipt
 	}
 	var out StockIdentityReceipt

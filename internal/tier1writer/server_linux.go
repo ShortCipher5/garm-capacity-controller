@@ -14,8 +14,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"sync"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
 )
 
 const maxRequestBytes = 256 << 10
@@ -32,7 +34,9 @@ type ServerConfig struct {
 // v33 Tier 1 ledger. Every mutation passes through one BEGIN IMMEDIATE
 // transaction enforcing generation, role, scope, operation ID, digest, and CAS.
 type Server struct {
+	mu                sync.Mutex
 	store             *admission.SQLiteStore
+	nativeStock       *gateway.NativeStock
 	serverLeafFP      string
 	tlsConfig         *tls.Config
 	expectedLineageID string
@@ -232,9 +236,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	role, peerFP, _, auth, status := s.authenticate(r.Context(), r)
+	role, peerFP, act, auth, status := s.authenticate(r.Context(), r)
 	if status != http.StatusOK {
 		writeError(w, status, "auth_refused", "peer or writer authority rejected")
+		return
+	}
+
+	if s.serveOwnerClaim(w, r, role, auth) {
+		return
+	}
+	if s.serveGatewayLifecycle(w, r, role, peerFP, act, auth) {
 		return
 	}
 

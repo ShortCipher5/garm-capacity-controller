@@ -48,11 +48,15 @@ type Coordinator struct {
 	custodian     *CustodianFence
 }
 
+func storeRefusedForNative(s *admission.SQLiteStore) bool {
+	return s == nil || (s.RuntimeLineageBound() && !s.ActiveTier1WriterBound())
+}
+
 func New(ctx context.Context, c Configuration) (*Coordinator, error) {
 	if c.Store == nil || c.DomainBindingSequence <= 0 || !c.Policy.Protected() {
 		return nil, ErrConfiguration
 	}
-	if c.Store.RuntimeLineageBound() {
+	if storeRefusedForNative(c.Store) {
 		return nil, ErrUnqualified
 	}
 	binding, e := c.Store.LookupNativeDomainBinding(ctx, c.DomainBindingSequence)
@@ -148,7 +152,7 @@ func (c *Coordinator) protectedCallback(plan admission.ExecutionPlan, host admis
 	if c == nil || c.store == nil {
 		return nil, ErrConfiguration
 	}
-	if c.store.RuntimeLineageBound() {
+	if storeRefusedForNative(c.store) {
 		return nil, ErrUnqualified
 	}
 	if host.Host != c.binding.Spec.Host || host.Sequence != c.binding.Spec.HostBindingSequence || plan.Request.Host != host.Host || plan.HostBindingSequence != host.Sequence {

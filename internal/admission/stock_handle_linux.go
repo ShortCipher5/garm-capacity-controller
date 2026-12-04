@@ -151,11 +151,11 @@ WHERE tbl_name IN ('offline_stock_create_handles','offline_native_identities','o
 // journal is present, using a physically read-only transaction. It creates
 // nothing and substitutes for no writer-side recheck.
 func (s *SQLiteStore) CheckOfflineStockCreateHandleJournal(ctx context.Context) error {
-	if s == nil || ctx == nil || s.RuntimeLineageBound() {
+	if s == nil || ctx == nil || !s.permitsGuardedTier1Store() {
 		return ErrStockCreateHandle
 	}
 	return s.readTransaction(ctx, func(tx *sql.Tx) error {
-		if !preparedOfflineStockDispatch(tx) {
+		if !s.preparedStockDispatchForStore(tx) {
 			return ErrStockCreateHandle
 		}
 		return nil
@@ -249,7 +249,7 @@ func stockCreateHandleStep(tx *sql.Tx, permit, step, resource string) (NativeOpe
 // dispatch permit, after original CREATE and exact START were confirmed. This
 // experimental primitive is offline-only; no installed executable calls it.
 func (s *SQLiteStore) RecordStockCreateHandle(ctx context.Context, authority StockProviderAuthority, permit DispatchPermit) (StockCreateHandleRecord, error) {
-	if s == nil || ctx == nil || s.RuntimeLineageBound() {
+	if s == nil || ctx == nil || !s.permitsGuardedTier1Store() {
 		return StockCreateHandleRecord{}, ErrStockCreateHandle
 	}
 	var out StockCreateHandleRecord
@@ -268,7 +268,7 @@ func (s *SQLiteStore) recordOfflineStockCreateHandleTx(tx *sql.Tx, authority Sto
 	// The caller may have checked the catalog before native work. Recheck
 	// inside the actual writer transaction so drift cannot commit an unprotected
 	// handle or leave a dispatch confirmation without its original handle.
-	if !preparedOfflineStockDispatch(tx) {
+	if !s.preparedStockDispatchForStore(tx) {
 		return ErrStockCreateHandle
 	}
 	facts, err := originalStockCreate(tx, permit.id, permit.key, authority)
@@ -358,12 +358,12 @@ VALUES(?,?,?,?,?,?,?,?,?,?)`, facts.Handle.String(), permit.id, facts.StockSourc
 // LookupStockCreateHandle uses a physically read-only transaction and repeats
 // all original evidence and scope checks; it never examines today's runner name.
 func (s *SQLiteStore) LookupStockCreateHandle(ctx context.Context, authority StockProviderAuthority, handle stockhandle.Handle) (StockCreateHandleRecord, error) {
-	if s == nil || ctx == nil || s.RuntimeLineageBound() || handle.String() == "" {
+	if s == nil || ctx == nil || !s.permitsGuardedTier1Store() || handle.String() == "" {
 		return StockCreateHandleRecord{}, ErrStockCreateHandle
 	}
 	var out StockCreateHandleRecord
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		if requireOfflineBroker(tx) != nil {
+		if s.requireBrokerAuthority(tx) != nil || !s.preparedStockDispatchForStore(tx) {
 			return ErrStockCreateHandle
 		}
 		var err error

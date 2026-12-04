@@ -21,7 +21,7 @@ func (c *Coordinator) ObservePhysicalRetirement(ctx context.Context, authority a
 	if c == nil || c.store == nil || c.ownerEpoch == nil || ctx == nil || ctx.Err() != nil || handle.String() == "" {
 		return nativeretained.PhysicalProofObservation{}, ErrConfiguration
 	}
-	if c.store.RuntimeLineageBound() {
+	if storeRefusedForNative(c.store) {
 		return nativeretained.PhysicalProofObservation{}, ErrUnqualified
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -123,7 +123,7 @@ func (c *Coordinator) ReleaseGuardedRetired(ctx context.Context, authority admis
 	if c == nil || c.store == nil || c.ownerEpoch == nil || ctx == nil || ctx.Err() != nil || handle.String() == "" {
 		return admission.GuardedStockReleaseResult{}, ErrConfiguration
 	}
-	if c.store.RuntimeLineageBound() {
+	if storeRefusedForNative(c.store) {
 		return admission.GuardedStockReleaseResult{}, ErrUnqualified
 	}
 	proof, err := c.ObservePhysicalRetirement(ctx, authority, handle)

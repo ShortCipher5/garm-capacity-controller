@@ -236,6 +236,72 @@ func (s *SQLiteStore) ExecuteActiveTier1Mutation(
 	return respJSON, replayed, auditSeq, nil
 }
 
+// LookupActiveTier1Operation inspects tier1_writer_operations in a read-only
+// transaction to return an exact committed replay or reject an altered/stale
+// reuse of operationID before executing an external lifecycle step.
+func (s *SQLiteStore) LookupActiveTier1Operation(
+	ctx context.Context,
+	operationID string,
+	generation uint64,
+	role Tier1WriterRole,
+	callerFingerprint, opKind, requestDigest string,
+) (respJSON []byte, found bool, err error) {
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.ActiveTier1WriterBound() ||
+		!nonZeroDigest(operationID) || generation < 1 || !nonZeroDigest(callerFingerprint) || !nonZeroDigest(requestDigest) {
+		return nil, false, ErrTier1WriterAuthority
+	}
+	err = s.readTransaction(ctx, func(tx *sql.Tx) error {
+		act, auth, loadErr := s.loadActiveTier1ActivationAndAuthorityTx(tx, false)
+		if loadErr != nil {
+			return loadErr
+		}
+		if !tier1RoleAuthorized(act, role, callerFingerprint) {
+			return ErrTier1WriterAuthority
+		}
+		var prevGen uint64
+		var prevRole, prevCaller, prevKind, prevDigest, prevState, prevResp, prevRespHash string
+		scanErr := tx.QueryRow(
+			`SELECT generation,role,caller_fingerprint,op_kind,request_digest,state,response_json,response_hash
+ FROM tier1_writer_operations WHERE operation_id=?`,
+			operationID,
+		).Scan(&prevGen, &prevRole, &prevCaller, &prevKind, &prevDigest, &prevState, &prevResp, &prevRespHash)
+		if errors.Is(scanErr, sql.ErrNoRows) {
+			return nil
+		}
+		if scanErr != nil {
+			return scanErr
+		}
+		if prevDigest != requestDigest || prevKind != opKind || prevRole != string(role) || prevCaller != callerFingerprint {
+			return ErrTier1OperationConflict
+		}
+		if prevGen != generation || prevGen != auth.Generation {
+			return ErrTier1WriterAuthority
+		}
+		if prevState == "pending" {
+			return ErrUncertain
+		}
+		if prevState != "committed" || evidenceDigest([]byte(prevResp)) != prevRespHash {
+			return ErrTier1OperationConflict
+		}
+		respJSON = []byte(prevResp)
+		found = true
+		return nil
+	})
+	return respJSON, found, err
+}
+
+// RecordActiveTier1OperationOutcome persists a committed lifecycle outcome
+// atomically into tier1_writer_operations inside one BEGIN IMMEDIATE transaction.
+func (s *SQLiteStore) RecordActiveTier1OperationOutcome(ctx context.Context, env Tier1WriterEnvelope, payload any) ([]byte, bool, int64, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, false, 0, ErrTier1WriterAuthority
+	}
+	return s.ExecuteActiveTier1Mutation(ctx, env, false, func(_ *sql.Tx, _ Tier1ActivationRecord, _ Tier1WriterAuthorityState) ([]byte, error) {
+		return raw, nil
+	})
+}
+
 // ActiveIssueBrokerGrants issues a broker grant batch on the canonical active
 // v33 ledger inside ONE BEGIN IMMEDIATE transaction with writer generation,
 // caller role, pause state, idempotency, owner-epoch binding, and capacity/cap checks.

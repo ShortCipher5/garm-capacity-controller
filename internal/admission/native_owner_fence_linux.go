@@ -167,11 +167,11 @@ WHERE tbl_name IN ('guarded_native_owner_epochs','guarded_stock_create_intents',
 // CheckGuardedStockTier1Journal verifies in a physically read-only transaction
 // that the exact v2 stock handle catalog and Tier 1 owner/physical tables exist.
 func (s *SQLiteStore) CheckGuardedStockTier1Journal(ctx context.Context) error {
-	if s == nil || ctx == nil || ctx.Err() != nil || s.RuntimeLineageBound() {
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() {
 		return ErrNativeOwnerFence
 	}
 	return s.readTransaction(ctx, func(tx *sql.Tx) error {
-		if !preparedGuardedStockTier1(tx) {
+		if !s.preparedGuardedTier1ForStore(tx) {
 			return ErrNativeOwnerFence
 		}
 		return nil
@@ -243,7 +243,7 @@ func validOwnerEpochHash(v string) bool {
 // binding and optional custodian pin. Any mismatch fails closed without
 // altering existing bindings or releasing reservations.
 func (s *SQLiteStore) BindOrVerifyNativeOwnerEpoch(ctx context.Context, domainBindingSequence int64, observation nativeidentity.OwnerEpochObservation, custodian ...OwnerCustodianPin) (NativeOwnerEpochBinding, error) {
-	if s == nil || ctx == nil || ctx.Err() != nil || s.RuntimeLineageBound() || domainBindingSequence <= 0 || !observation.Valid() || len(custodian) > 1 {
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() || domainBindingSequence <= 0 || !observation.Valid() || len(custodian) > 1 {
 		return NativeOwnerEpochBinding{}, ErrNativeOwnerFence
 	}
 	var pin OwnerCustodianPin
@@ -256,7 +256,7 @@ func (s *SQLiteStore) BindOrVerifyNativeOwnerEpoch(ctx context.Context, domainBi
 	live := observation.Record()
 	var out NativeOwnerEpochBinding
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		if !preparedGuardedStockTier1(tx) {
+		if !s.preparedGuardedTier1ForStore(tx) {
 			return ErrNativeOwnerFence
 		}
 		now := s.now()
@@ -345,12 +345,12 @@ VALUES(?,?,?,?,?,?,?)`,
 // LookupNativeOwnerEpoch reads and re-validates the bound owner epoch in a
 // physically read-only transaction.
 func (s *SQLiteStore) LookupNativeOwnerEpoch(ctx context.Context, domainBindingSequence int64) (NativeOwnerEpochBinding, error) {
-	if s == nil || ctx == nil || ctx.Err() != nil || s.RuntimeLineageBound() || domainBindingSequence <= 0 {
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() || domainBindingSequence <= 0 {
 		return NativeOwnerEpochBinding{}, ErrNativeOwnerFence
 	}
 	var out NativeOwnerEpochBinding
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		if !preparedGuardedStockTier1(tx) {
+		if !s.preparedGuardedTier1ForStore(tx) {
 			return ErrNativeOwnerFence
 		}
 		var err error

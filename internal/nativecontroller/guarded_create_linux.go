@@ -21,7 +21,7 @@ func (c *Coordinator) ExecuteGuardedOriginal(ctx context.Context, plan admission
 	if c == nil || c.store == nil || c.ownerEpoch == nil || !source.Valid() {
 		return admission.GuardedStockCreateRecord{}, ErrConfiguration
 	}
-	if c.store.RuntimeLineageBound() {
+	if storeRefusedForNative(c.store) {
 		return admission.GuardedStockCreateRecord{}, ErrUnqualified
 	}
 	if host.Host != c.binding.Spec.Host || host.Sequence != c.binding.Spec.HostBindingSequence ||
@@ -157,7 +157,7 @@ func (c *Coordinator) RecoverGuardedOriginal(ctx context.Context, requestKey str
 	if c == nil || c.store == nil || c.ownerEpoch == nil {
 		return admission.GuardedStockCreateRecord{}, ErrConfiguration
 	}
-	if c.store.RuntimeLineageBound() {
+	if storeRefusedForNative(c.store) {
 		return admission.GuardedStockCreateRecord{}, ErrUnqualified
 	}
 	liveEpoch, err := c.VerifyOwnerReconnect(ctx)
