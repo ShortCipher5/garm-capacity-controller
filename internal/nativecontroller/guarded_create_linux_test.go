@@ -662,11 +662,27 @@ func setupGuardedCreateFixture(t *testing.T, mode string) (testFixture, *guarded
 		Store: s, Policy: policy, Owner: endpoint, DomainBindingSequence: binding.Sequence,
 		PollInterval: 10 * time.Millisecond, TerminalTimeout: time.Second, RequireOwnerEpoch: true,
 	}
-	coord, err := NewGuarded(ctx, cconfig)
+	var initFailure ownerEpochInitFailure
+	coord, err := NewGuarded(context.WithValue(ctx, ownerEpochInitTraceKey{}, &initFailure), cconfig)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("guarded coordinator construction: %v (owner epoch stage: %s)", err, initFailure)
 	}
 	return testFixture{c: coord, s: s, plan: plan, host: host, auth: auth, digest: digest, config: cconfig, path: path}, owner, source
+}
+
+func TestOwnerEpochInitTraceIsPrivateAndPreservesUnknown(t *testing.T) {
+	ctx := t.Context()
+	if got := ownerEpochInitUnknown(ctx, ownerEpochLedgerBindFailed); got != ErrUnknown {
+		t.Fatalf("without trace, changed original sentinel: %v", got)
+	}
+	var phase ownerEpochInitFailure
+	trace := context.WithValue(ctx, ownerEpochInitTraceKey{}, &phase)
+	if got := ownerEpochInitUnknown(trace, ownerEpochLedgerBindFailed); got != ErrUnknown || strings.Contains(got.Error(), phase.String()) {
+		t.Fatalf("trace changed public error: %v (phase %s)", got, phase)
+	}
+	if phase != ownerEpochLedgerBindFailed || phase.String() != "ledger-bind" {
+		t.Fatalf("wrong private phase: %s", phase)
+	}
 }
 
 func TestGuardedCreateBindsPhysicalRunnerAndRecoversStartLostACKWithoutSecondCreate(t *testing.T) {
