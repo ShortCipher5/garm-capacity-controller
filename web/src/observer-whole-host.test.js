@@ -223,3 +223,75 @@ test("observation queue distinguishes no enabled label match from unavailable ma
   assert.equal(ids.queue.textContent, "GARM data is unavailable.");
   assert.equal(requests, 7);
 });
+
+test("changing the observer token clears rendered data and discards a late old response", async () => {
+  const html = readFileSync(new URL("../../internal/observerview/dashboard.html", import.meta.url), "utf8");
+  const js = readFileSync(new URL("../../internal/observerview/dashboard.js", import.meta.url), "utf8");
+  const item = () => ({
+    textContent: "", children: [], handlers: {},
+    append(...v) { this.children.push(...v); },
+    replaceChildren() { this.textContent = ""; this.children = []; },
+    addEventListener(k, f) { this.handlers[k] = f; },
+    click() { return this.handlers.click(); },
+  });
+  const ids = Object.fromEntries([...html.matchAll(/ id="([^"]+)"/g)].map(m => [m[1], item()]));
+  const oldToken = "ab".repeat(32), newToken = "cd".repeat(32);
+  ids.token.value = oldToken;
+  const response = label => ({
+    status: 200,
+    json: async () => ({
+      mode: "observation_only", observed_at: new Date().toISOString(),
+      stock: {jobs: [{candidate_pool_ids: []}], supply: [{pool_id: label + "-supply"}]},
+      hosts: [{host: label + "-guest-host", status: "unavailable"}],
+      whole_hosts: [{
+        host: label + "-whole-host", status: "partial",
+        sample_expires_at: new Date(Date.now() + 60000).toISOString(),
+        sample: {root_available_mib: 4096},
+      }],
+      incus_reported_pools: [{source: label + "-pool-host", pool: "observed", status: "unavailable"}],
+    }),
+  });
+  const tokens = [], cleared = [];
+  let resolveOld;
+  const lateOld = new Promise(resolve => { resolveOld = resolve; });
+  vm.runInNewContext(js, {
+    performance,
+    document: {addEventListener(){}, hidden: false, getElementById: id => ids[id], createElement: item},
+    setInterval: () => {}, setTimeout: () => 1, clearTimeout: id => cleared.push(id),
+    fetch: async (_path, opts) => {
+      tokens.push(opts.headers.Authorization);
+      return tokens.length === 2 ? lateOld : response(tokens.length === 1 ? "old" : "new");
+    },
+  });
+
+  await ids.refresh.click();
+  assert.equal(ids.snapshot.hidden, false);
+  assert.match(ids.queue.textContent, /queued jobs reported/);
+  assert.match(ids.pools.children[0].children[0].textContent, /old-supply/);
+  assert.match(ids.headroom.children[0].textContent, /old-whole-host/);
+  assert.match(ids.hosts.children[0].textContent, /old-guest-host/);
+  assert.match(ids["incus-pool-samples"].children[0].textContent, /old-pool-host/);
+
+  const pending = ids.refresh.click();
+  const scrubbed = () => {
+    assert.equal(ids.snapshot.hidden, true);
+    assert.equal(ids["incus-reported-pools"].hidden, true);
+    assert.match(ids.status.textContent, /^Enter the dashboard token/);
+    for (const id of ["queue", "pools", "hosts", "headroom", "incus-pool-samples"]) {
+      assert.equal(ids[id].textContent, "", id);
+      assert.equal(ids[id].children.length, 0, id);
+    }
+  };
+  ids.token.value = newToken;
+  ids.token.handlers.input();
+  assert.deepEqual(cleared, [1]);
+  scrubbed();
+  resolveOld(response("late-old"));
+  await pending;
+  scrubbed();
+
+  await ids.refresh.click();
+  assert.equal(ids.snapshot.hidden, false);
+  assert.match(ids.headroom.children[0].textContent, /new-whole-host/);
+  assert.deepEqual(tokens, ["Bearer " + oldToken, "Bearer " + oldToken, "Bearer " + newToken]);
+});
