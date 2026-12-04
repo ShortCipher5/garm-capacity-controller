@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
@@ -52,9 +53,12 @@ const (
 )
 
 // freezeObserverPressureCohorts is a pure, cross-role startup preflight. The
-// caller must supply independently reviewed inputs and the existing deployment
-// key/alias reservations: this does not establish independence, load a private
-// key, validate source observations, or grant any authority to poll.
+// caller must supply independently reviewed inputs and deployment key/alias
+// reservations. reservedSPKIs excludes reuse by new pressure SSH or reviewer
+// identities; the enrolled Incus daemon/client pins may already be reserved
+// because they refer to existing Incus roles. Cross-role collisions within
+// the proposed cohorts are still refused. This does not establish genuine
+// independence, load a private key, verify observations, or authorize polling.
 func freezeObserverPressureCohorts(cohorts []observerPressureCohort, reservedSPKIs, reservedAliases []string) ([]observerPressureCohort, error) {
 	if len(cohorts) > maxObserverPressureCohorts || len(reservedSPKIs) > maxObserverPressureReserved || len(reservedAliases) > maxObserverPressureReserved {
 		return nil, gatewayrpc.ErrConfiguration
@@ -108,8 +112,16 @@ func freezeObserverPressureCohorts(cohorts []observerPressureCohort, reservedSPK
 			return nil, gatewayrpc.ErrConfiguration
 		}
 		endpoint := netip.AddrPortFrom(addr, target.Port)
-		if usedTargets[endpoint] || observerPressureSSHHostPin(target.HostKey) != pins.ServerSPKISHA256 ||
-			!claim(e.DaemonSPKISHA256, pressureDaemonKey) || !claim(e.IncusClientSPKISHA256, pressureIncusClientKey) ||
+		// Reuse the exact pure pressure-client constructor checks, including
+		// SSH key algorithms, minimum RSA size and canonical DER host pin.
+		// Discard the result; the resolver cannot read or supply credentials.
+		if _, err := sshinventory.NewPressureClient(c.transport, func(context.Context, string) (ssh.Signer, error) {
+			return nil, sshinventory.ErrInventory
+		}); err != nil {
+			return nil, gatewayrpc.ErrConfiguration
+		}
+		if usedTargets[endpoint] || !claim(e.DaemonSPKISHA256, pressureDaemonKey) ||
+			!claim(e.IncusClientSPKISHA256, pressureIncusClientKey) ||
 			!claim(o.ServerSPKISHA256, pressureSSHServerKey) || !claim(o.ClientSPKISHA256, pressureSSHClientKey) ||
 			!claim(observerPressureReviewerPin(c.enrollmentReviewer), pressureEnrollmentReviewerKey) ||
 			!claim(observerPressureReviewerPin(c.observerReviewer), pressureObserverReviewerKey) {
@@ -137,24 +149,6 @@ func observerPressureReviewerPin(key ed25519.PublicKey) string {
 		return ""
 	}
 	return observerPressureDERPin(key)
-}
-
-func observerPressureSSHHostPin(raw string) string {
-	if len(raw) > 16384 {
-		return ""
-	}
-	key, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(raw))
-	if err != nil || len(options) != 0 || len(bytes.TrimSpace(rest)) != 0 {
-		return ""
-	}
-	if _, cert := key.(*ssh.Certificate); cert {
-		return ""
-	}
-	k, ok := key.(ssh.CryptoPublicKey)
-	if !ok {
-		return ""
-	}
-	return observerPressureDERPin(k.CryptoPublicKey())
 }
 
 func observerPressureDERPin(key any) string {

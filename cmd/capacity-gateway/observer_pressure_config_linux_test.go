@@ -5,6 +5,8 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
 	"errors"
 	"testing"
 
@@ -132,4 +134,28 @@ func TestObserverPressureConfigRefusesHostTargetAndKeyRoleOverlaps(t *testing.T)
 	reject([]observerPressureCohort{a}, []string{a.transport.Pins.ClientSPKISHA256}, nil)
 	reject([]observerPressureCohort{a}, []string{observerPressureReviewerPin(a.observerReviewer)}, nil)
 	reject([]observerPressureCohort{a}, nil, []string{a.transport.Target.CredentialRef})
+}
+
+func TestObserverPressureConfigRefusesParseableShortRSAHostKey(t *testing.T) {
+	c := observerPressureFixture(t, "east", "192.0.2.10", 10)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := ssh.NewPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := observerPressureDERPin(&key.PublicKey)
+	if pin == "" {
+		t.Fatal("synthetic public key has no DER pin")
+	}
+	c.transport.Target.HostKey = string(ssh.MarshalAuthorizedKey(pub))
+	c.transport.Pins.ServerSPKISHA256 = pin
+	c.monitoring.Observer.ServerSPKISHA256 = pin
+	// The key parses and matches both configured pins, but the exact
+	// pressure transport refuses the algorithm parameters before any dial.
+	if v, err := freezeObserverPressureCohorts([]observerPressureCohort{c}, nil, nil); v != nil || !errors.Is(err, gatewayrpc.ErrConfiguration) {
+		t.Fatal("RSA below the pressure transport minimum was accepted")
+	}
 }
