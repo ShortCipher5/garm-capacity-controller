@@ -35,6 +35,52 @@ type SwapCounterSample struct {
 	Counters SwapPageCounters
 }
 
+// SwapPageCounterSample is an authenticated caller's sample without a
+// required page size. Its clock and identity contracts match SwapCounterSample.
+type SwapPageCounterSample struct {
+	Identity HostBootIdentity
+	At       HostMonotonicNanos
+	Counters SwapPageCounters
+}
+
+// SwapPageInterval retains exact page deltas with their positive monotonic interval.
+// A caller can report pages per second without knowing the host's base page size.
+type SwapPageInterval struct {
+	Elapsed           time.Duration
+	PagesIn           uint64
+	PagesOut          uint64
+	PagesInPerSecond  float64
+	PagesOutPerSecond float64
+}
+
+// MeasureSwapPageInterval joins two already-authenticated samples in the
+// same host, boot and monotonic clock domain. Missing baselines, identities,
+// resets, non-positive and unrepresentable durations return unavailable.
+// This is not the polling-window policy; a producer may require narrower
+// intervals before exposing a measurement.
+func MeasureSwapPageInterval(baseline *SwapPageCounterSample, current SwapPageCounterSample) (SwapPageInterval, error) {
+	if baseline == nil || current.Identity.Host == "" || current.Identity.Boot == "" ||
+		baseline.Identity != current.Identity || current.At <= baseline.At ||
+		current.Counters.PagesIn < baseline.Counters.PagesIn ||
+		current.Counters.PagesOut < baseline.Counters.PagesOut {
+		return SwapPageInterval{}, ErrSwapRateUnavailable
+	}
+
+	ns := current.At - baseline.At
+	if ns > math.MaxInt64 {
+		return SwapPageInterval{}, ErrSwapRateUnavailable
+	}
+	elapsed := time.Duration(ns)
+	in := current.Counters.PagesIn - baseline.Counters.PagesIn
+	out := current.Counters.PagesOut - baseline.Counters.PagesOut
+	return SwapPageInterval{
+		Elapsed: elapsed,
+		PagesIn: in, PagesOut: out,
+		PagesInPerSecond:  float64(in) / elapsed.Seconds(),
+		PagesOutPerSecond: float64(out) / elapsed.Seconds(),
+	}, nil
+}
+
 // SwapRate keeps exact byte differences alongside approximate bytes/sec. A
 // successful zero-byte difference is an observed zero, not missing data.
 type SwapRate struct {
@@ -50,29 +96,25 @@ type SwapRate struct {
 // clock regression, unrepresentable interval, counter reset or byte overflow
 // all leave the complete rate unavailable, including the other direction.
 func CalculateSwapRate(baseline *SwapCounterSample, current SwapCounterSample) (SwapRate, error) {
-	if baseline == nil || current.Identity.Host == "" || current.Identity.Boot == "" ||
-		baseline.Identity != current.Identity ||
-		baseline.PageSize != current.PageSize || !validBasePageSize(current.PageSize) ||
-		current.At <= baseline.At ||
-		current.Counters.PagesIn < baseline.Counters.PagesIn ||
-		current.Counters.PagesOut < baseline.Counters.PagesOut {
+	if baseline == nil || baseline.PageSize != current.PageSize || !validBasePageSize(current.PageSize) {
 		return SwapRate{}, ErrSwapRateUnavailable
+	}
+	before := SwapPageCounterSample{Identity: baseline.Identity, At: baseline.At, Counters: baseline.Counters}
+	after := SwapPageCounterSample{Identity: current.Identity, At: current.At, Counters: current.Counters}
+	interval, err := MeasureSwapPageInterval(&before, after)
+	if err != nil {
+		return SwapRate{}, err
 	}
 
-	ns := current.At - baseline.At
-	if ns > math.MaxInt64 {
-		return SwapRate{}, ErrSwapRateUnavailable
-	}
-	inHigh, in := bits.Mul64(current.Counters.PagesIn-baseline.Counters.PagesIn, current.PageSize)
-	outHigh, out := bits.Mul64(current.Counters.PagesOut-baseline.Counters.PagesOut, current.PageSize)
+	inHigh, in := bits.Mul64(interval.PagesIn, current.PageSize)
+	outHigh, out := bits.Mul64(interval.PagesOut, current.PageSize)
 	if inHigh != 0 || outHigh != 0 {
 		return SwapRate{}, ErrSwapRateUnavailable
 	}
 
-	elapsed := time.Duration(ns)
-	seconds := elapsed.Seconds()
+	seconds := interval.Elapsed.Seconds()
 	return SwapRate{
-		Elapsed:           elapsed,
+		Elapsed:           interval.Elapsed,
 		BytesIn:           in,
 		BytesOut:          out,
 		BytesInPerSecond:  float64(in) / seconds,

@@ -80,3 +80,81 @@ func TestCalculateSwapRateRefusesInvalidPairWithoutPartialResult(t *testing.T) {
 		})
 	}
 }
+
+func TestMeasureSwapPageIntervalDoesNotNeedPageSizeOrProducerWindow(t *testing.T) {
+	before := SwapPageCounterSample{
+		Identity: HostBootIdentity{Host: "host-a", Boot: "boot-a"},
+		At:       123,
+		Counters: SwapPageCounters{PagesIn: 4, PagesOut: 15},
+	}
+	for _, elapsed := range []time.Duration{250 * time.Millisecond, 7 * time.Second} {
+		after := before
+		after.At += HostMonotonicNanos(elapsed)
+		after.Counters.PagesIn += 9
+		after.Counters.PagesOut += 3
+		got, err := MeasureSwapPageInterval(&before, after)
+		want := SwapPageInterval{Elapsed: elapsed, PagesIn: 9, PagesOut: 3,
+			PagesInPerSecond: 9 / elapsed.Seconds(), PagesOutPerSecond: 3 / elapsed.Seconds()}
+		if err != nil || got != want {
+			t.Fatalf("got %+v, %v; want page interval %+v", got, err, want)
+		}
+	}
+
+	after := before
+	after.At++
+	got, err := MeasureSwapPageInterval(&before, after)
+	if err != nil || got != (SwapPageInterval{Elapsed: time.Nanosecond}) {
+		t.Fatalf("observed zero became unavailable: %+v, %v", got, err)
+	}
+}
+
+func TestMeasureSwapPageIntervalRefusesUnusablePairs(t *testing.T) {
+	before := SwapPageCounterSample{Identity: HostBootIdentity{Host: "host-a", Boot: "boot-a"},
+		At: 1, Counters: SwapPageCounters{PagesIn: 10, PagesOut: 9}}
+	after := before
+	after.At++
+	if got, err := MeasureSwapPageInterval(nil, after); !errors.Is(err, ErrSwapRateUnavailable) || got != (SwapPageInterval{}) {
+		t.Fatalf("missing baseline became an interval: %+v, %v", got, err)
+	}
+	for _, tc := range []struct {
+		name  string
+		alter func(a, b *SwapPageCounterSample)
+	}{
+		{"different host", func(a, b *SwapPageCounterSample) { b.Identity.Host = "host-b" }},
+		{"different boot", func(a, b *SwapPageCounterSample) { b.Identity.Boot = "boot-b" }},
+		{"unknown boot", func(a, b *SwapPageCounterSample) { a.Identity.Boot, b.Identity.Boot = "", "" }},
+		{"non-positive interval", func(a, b *SwapPageCounterSample) { b.At = a.At }},
+		{"interval overflow", func(a, b *SwapPageCounterSample) { b.At = math.MaxUint64 }},
+		{"swap-in reset", func(a, b *SwapPageCounterSample) { b.Counters.PagesIn-- }},
+		{"swap-out reset", func(a, b *SwapPageCounterSample) { b.Counters.PagesOut-- }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := before, after
+			tc.alter(&a, &b)
+			got, err := MeasureSwapPageInterval(&a, b)
+			if !errors.Is(err, ErrSwapRateUnavailable) || got != (SwapPageInterval{}) {
+				t.Fatalf("invalid pair became an interval: %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestMeasureSwapPageIntervalSurvivesUnavailableByteConversion(t *testing.T) {
+	identity := HostBootIdentity{Host: "host-a", Boot: "boot-a"}
+	a := SwapPageCounterSample{Identity: identity, At: 1}
+	b := SwapPageCounterSample{Identity: identity, At: 1 + HostMonotonicNanos(time.Second),
+		Counters: SwapPageCounters{PagesIn: math.MaxUint64, PagesOut: 1}}
+	got, err := MeasureSwapPageInterval(&a, b)
+	if err != nil || got != (SwapPageInterval{Elapsed: time.Second, PagesIn: math.MaxUint64, PagesOut: 1,
+		PagesInPerSecond: float64(uint64(math.MaxUint64)), PagesOutPerSecond: 1}) {
+		t.Fatalf("valid pages were discarded: %+v, %v", got, err)
+	}
+	for _, pageSize := range []uint64{0, 4096} {
+		before := SwapCounterSample{Identity: identity, At: a.At, PageSize: pageSize, Counters: a.Counters}
+		after := SwapCounterSample{Identity: identity, At: b.At, PageSize: pageSize, Counters: b.Counters}
+		bytes, byteErr := CalculateSwapRate(&before, after)
+		if !errors.Is(byteErr, ErrSwapRateUnavailable) || bytes != (SwapRate{}) {
+			t.Fatalf("unsafe byte conversion from page size %d: %+v, %v", pageSize, bytes, byteErr)
+		}
+	}
+}
