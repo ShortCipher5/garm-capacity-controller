@@ -110,7 +110,7 @@ test("Add Server explains blocked existing hosts without offering a guessed inst
 
 test("Add Server preserves an existing Incus and distinguishes a matched connector from placement",async({page})=>{
   await page.route("**/admin/api/v1/incus-setup",async route=>{
-    if(route.request().method()==="GET")return route.fulfill({json:{targets:[target]}});
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[{...target,connector_profile:"fixture-project"}]}});
     expect(route.request().postDataJSON().action).toBe("inspect");
     return route.fulfill({json:{target_id:target.target_id,review_digest:"",
       connector_route:"authenticated_same_daemon",connector_profile:"fixture-project",report:{
@@ -225,4 +225,55 @@ test("Add Server latches a coded Apply conflict only on the submitted target",as
   await inspect(panel);
   await expect(apply).toBeDisabled();
   expect(applyCount).toBe(1);
+});
+
+test("configured Incus handoff marks only a connector present in a fresh discovery list",async({page})=>{
+  let profiles=["other","fixture-project"];
+  let lists=0, discoveries=0, returnedProfile="fixture-project";
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[{...target,connector_profile:"fixture-project"}]}});
+    expect(route.request().postDataJSON()).toEqual({target_id:"testhost",action:"inspect"});
+    return route.fulfill({json:{target_id:"testhost",review_digest:"",connector_route:"authenticated_same_daemon",
+      connector_profile:returnedProfile,report:{outcome:"observed",state:"configured",server_version:"7.0.2",placement_eligible:false}}});
+  });
+  await page.route("**/admin/api/v1/onboarding",async route=>{
+    expect(route.request().method()).toBe("GET");
+    lists++;
+    return route.fulfill({json:{mode:"read-only-onboarding-preflight",probe_enabled:false,
+      enrollment_supported:false,capacity_qualified:false,profiles:profiles.map(id=>({id}))}});
+  });
+  await page.route("**/admin/api/v1/onboarding/profiles/**",route=>{discoveries++;return route.abort();});
+  const panel=await open(page);
+  const discovery=page.locator("#server-discovery");
+  const expectedRow=discovery.getByRole("listitem").filter({hasText:"fixture-project"});
+  const otherRow=discovery.getByRole("listitem").filter({hasText:"other"});
+  await discovery.getByRole("button",{name:"Load discovery profiles"}).click();
+  await expect(expectedRow).toBeVisible();
+  await inspect(panel);
+  const next=panel.getByRole("link",{name:/Continue to server discovery/});
+  await next.press("Enter");
+  await expect(page).toHaveURL(/#server-discovery$/);
+  expect(lists).toBe(1);
+  await expect(discovery.getByText("Suggested by Add Server",{exact:false})).toHaveCount(0);
+
+  const refresh=discovery.getByRole("button",{name:"Refresh discovery profiles"});
+  await refresh.click();
+  await expect(expectedRow).toContainText("Suggested by Add Server");
+  await expect(otherRow).not.toContainText("Suggested by Add Server");
+  expect(discoveries).toBe(0);
+
+  profiles=["other"];
+  await refresh.click();
+  await expect(discovery.getByText(/not in the current discovery list/)).toBeVisible();
+  await expect(discovery).not.toContainText("fixture-project");
+  await expect(otherRow).not.toContainText("Suggested by Add Server");
+  expect(lists).toBe(3);
+  expect(discoveries).toBe(0);
+
+  returnedProfile="other";
+  await inspect(panel);
+  await expect(panel.getByText(/could not verify/)).toBeVisible();
+  await expect(next).toHaveCount(0);
+  await expect(discovery.getByText(/suggested by Add Server/i)).toHaveCount(0);
+  expect(discoveries).toBe(0);
 });
