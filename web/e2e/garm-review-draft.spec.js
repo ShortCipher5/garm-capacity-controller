@@ -67,7 +67,7 @@ for (const scenario of [
    page.waitForRequest(r=>r.method()==='POST'&&new URL(r.url()).pathname==='/admin/api/v1/garm/pool'),
    page.getByRole('button',{name:'Apply reviewed Garm change'}).click(),
   ]);
-  expect(request.headers().authorization).toBe(`Bearer ${writeToken}`);
+  expect(await request.headerValue('authorization')).toBe(`Bearer ${writeToken}`);
   expect(request.postDataJSON()).toMatchObject({target:id,pool:scenario.wanted});
   expect(request.postDataJSON().pool).toEqual(scenario.wanted);
   await expect(page.getByText(/Operation recorded as confirmed/)).toBeVisible();
