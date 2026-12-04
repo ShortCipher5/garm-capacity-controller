@@ -575,7 +575,20 @@ func checkTypedCounterClose(t *testing.T, store *admission.SQLiteStore, registra
 		}
 		windows[i] = w
 	}
+	expired, cancelExpired := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	if sample, epoch, err := windows[0].Read(expired, 0); !errors.Is(err, jobcounters.ErrUnverified) ||
+		sample != (cihealth.JobResourceSample{}) || epoch != (cihealth.StockRunnerIncarnation{}) {
+		t.Fatal("reader returned samples under an expired read deadline", err)
+	}
 	cancelClose()
+	if sample, epoch, err := windows[0].Read(t.Context(), 0); !errors.Is(err, jobcounters.ErrUnverified) ||
+		sample != (cihealth.JobResourceSample{}) || epoch != (cihealth.StockRunnerIncarnation{}) {
+		t.Fatal("previously issued reader returned samples after close context canceled", err)
+	}
+	if _, _, err := windows[1].Read(t.Context(), 0); err != nil {
+		t.Fatal("a separate still-live reader was affected by the canceled close", err)
+	}
 	if windows[0].Current() || !windows[1].Current() {
 		t.Fatal("canceling one close lifetime affected the wrong publication guard")
 	}
@@ -583,6 +596,10 @@ func checkTypedCounterClose(t *testing.T, store *admission.SQLiteStore, registra
 		t.Fatal("new window issued after Close context canceled")
 	}
 	registration.Revoke()
+	if sample, epoch, err := windows[1].Read(t.Context(), 0); !errors.Is(err, jobcounters.ErrUnverified) ||
+		sample != (cihealth.JobResourceSample{}) || epoch != (cihealth.StockRunnerIncarnation{}) {
+		t.Fatal("previously issued reader returned samples after original registration revoked", err)
+	}
 	if windows[1].Current() {
 		t.Fatal("retained publication guard accepted revoked original registration")
 	}

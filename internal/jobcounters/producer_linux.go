@@ -487,27 +487,47 @@ func (p *Producer) ExactWindow() (ExactWindow, bool) {
 		Initial: p.initial, Closing: *p.closing, Execution: exec,
 		Row: p.row, MaxGap: cihealth.MaxJobResourceGap, Count: len(points),
 	}
+	typed := p.completionCurrent != nil
 	window.Read = func(ctx context.Context, i int) (cihealth.JobResourceSample, cihealth.StockRunnerIncarnation, error) {
 		if ctx == nil || ctx.Err() != nil || i < 0 || i >= len(points) {
 			return cihealth.JobResourceSample{}, cihealth.StockRunnerIncarnation{}, ErrUnverified
+		}
+		// A typed window may outlive the caller's reference to its original
+		// context. Revalidate the receipt and physical custody here as well as
+		// at publication; a previously issued reader is not durable authority.
+		if typed {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if !freshProbeActive(ctx, time.Now()) || !p.retainedWindowCurrentLocked() {
+				return cihealth.JobResourceSample{}, cihealth.StockRunnerIncarnation{}, ErrUnverified
+			}
 		}
 		pt := points[i]
 		sample := cihealth.JobResourceSample{
 			Job: p.job, RunnerIncarnation: p.digest, At: pt.After,
 			CPUTimeNanos: resourceValue(pt.CPUNanos), RAMBytes: resourceValue(pt.MemoryBytes),
 		}
+		if typed && (!p.retainedWindowCurrentLocked() || !freshProbeActive(ctx, time.Now())) {
+			return cihealth.JobResourceSample{}, cihealth.StockRunnerIncarnation{}, ErrUnverified
+		}
 		return sample, p.runtime, nil
 	}
 	window.Current = func() bool {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if !p.closed || p.session.revoked || p.completionCurrent != nil && !p.completionCurrent() {
-			return false
-		}
-		_, ok := p.attest()
-		return ok && (p.completionCurrent == nil || p.completionCurrent())
+		return p.retainedWindowCurrentLocked()
 	}
 	return window, true
+}
+
+// retainedWindowCurrentLocked checks the original receipt around the shared
+// physical-custody check. The caller already holds p.mu.
+func (p *Producer) retainedWindowCurrentLocked() bool {
+	if !p.closed || p.session == nil || p.session.revoked || p.completionCurrent != nil && !p.completionCurrent() {
+		return false
+	}
+	_, ok := p.attest()
+	return ok && (p.completionCurrent == nil || p.completionCurrent())
 }
 
 // Revoke latches custody closed. A revoked producer never serves or publishes
