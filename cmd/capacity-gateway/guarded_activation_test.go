@@ -390,7 +390,7 @@ func (o *gatewayTestGuardedOwner) serve(w http.ResponseWriter, r *http.Request) 
 	if r.URL.Path == nativeidentity.OwnerEpochPath {
 		ch := r.Header.Get(nativeidentity.OwnerEpochChallengeHeader)
 		_ = json.NewEncoder(w).Encode(nativeidentity.OwnerEpochRecord{
-			Version: "native-owner-epoch/v1", DomainID: o.descriptor.DomainID,
+			Version: nativeidentity.OwnerEpochVersion, DomainID: o.descriptor.DomainID,
 			PolicyDigest: o.descriptor.PolicyDigest, OwnerServerLeaf: o.descriptor.OwnerServerLeaf,
 			OwnerClientLeaf: o.descriptor.OwnerClientLeaf, NativeServerKey: o.descriptor.NativeServerKey,
 			NativeOrigin: o.descriptor.NativeOrigin, NativeScope: o.descriptor.NativeScope,

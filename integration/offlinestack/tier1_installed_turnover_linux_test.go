@@ -130,7 +130,7 @@ func (o *tier1GuardedOwner) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		json.NewEncoder(w).Encode(nativeidentity.OwnerEpochRecord{
-			Version:             "native-owner-epoch/v1",
+			Version:             nativeidentity.OwnerEpochVersion,
 			DomainID:            o.descriptor.DomainID,
 			PolicyDigest:        o.descriptor.PolicyDigest,
 			OwnerServerLeaf:     o.descriptor.OwnerServerLeaf,
