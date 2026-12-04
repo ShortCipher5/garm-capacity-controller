@@ -12,7 +12,24 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var errBridgeDPKGWorkerCapture = errors.New("dpkg worker snapshot unavailable")
+var (
+	errBridgeDPKGWorkerCapture  = errors.New("dpkg worker snapshot unavailable")
+	errBridgeDPKGWorkerMustExit = errors.New("dpkg worker ownership or cleanup uncertain; exit without retry")
+)
+
+// bridgeDPKGWorkerTerminal pins any uncertain os.File wrapper with the
+// terminal result. The future supervisor must end the process without any
+// further opens, resumption or retries. It may never use this as a recoverable
+// per-attempt refusal.
+type bridgeDPKGWorkerTerminal struct {
+	cause    error
+	retained [6]bridgeDPKGWorkerLockRef
+}
+
+func (e *bridgeDPKGWorkerTerminal) Error() string { return errBridgeDPKGWorkerMustExit.Error() }
+func (e *bridgeDPKGWorkerTerminal) Unwrap() []error {
+	return []error{errBridgeDPKGWorkerMustExit, e.cause}
+}
 
 // All descriptors are transferred in exact slot order by a future independently
 // reviewed one-shot worker. This function never opens paths or proves host,
@@ -29,26 +46,44 @@ type bridgeDPKGWorkerCapture struct {
 
 // captureBridgeDPKGWorkerCandidate consumes the worker's six directly owned
 // descriptors. The updates FD must be a fresh zero-offset reader, not an alias
-// or shared cursor. Locks never cross this call; success is diagnostic only.
+// or shared cursor. Never create two owning os.File wrappers for a numeric
+// FD. Missing/invalid or duplicate ownership and uncertain release or close
+// are terminal: the worker must exit without further opens or retry.
+// Locks never cross a successful call; success is diagnostic only.
 func captureBridgeDPKGWorkerCandidate(ctx context.Context, set bridgeDPKGWorkerCaptureSet, nativeArch string) (bridgeDPKGWorkerCapture, error) {
 	return captureBridgeDPKGWithClose(ctx, set, nativeArch, (*os.File).Close)
 }
 
 func captureBridgeDPKGWithClose(ctx context.Context, set bridgeDPKGWorkerCaptureSet, nativeArch string, closeFile func(*os.File) error) (result bridgeDPKGWorkerCapture, resultErr error) {
 	refs := [...]bridgeDPKGWorkerLockRef{set.locks.frontend, set.locks.database, set.locks.triggers, set.status, set.updates, set.unincorp}
-	// Capture raw FD identity up front; never close two os.File wrappers for
-	// the same FD. A valid dedicated worker does not retain any aliases.
-	var owned []*os.File
-	seenFD := make(map[uintptr]struct{}, len(refs))
+	// A duplicated numeric FD is quarantined, not closed even once here:
+	// otherwise the other owning wrapper could later close a reused FD.
+	type ownedFD struct {
+		file *os.File
+		fd   uintptr
+	}
+	var owned []ownedFD
+	seenFD := make(map[uintptr]bool, len(refs)) // true means ambiguous
 	bad := false
 	defer func() {
+		terminal := bad || errors.Is(resultErr, errBridgeDPKGRelease)
 		for i := len(owned) - 1; i >= 0; i-- {
-			if closeFile(owned[i]) != nil {
+			if seenFD[owned[i].fd] {
+				continue
+			}
+			if closeFile(owned[i].file) != nil {
+				terminal = true
 				resultErr = errors.Join(resultErr, errBridgeDPKGWorkerCapture)
 			}
 		}
 		if ctx != nil && ctx.Err() != nil {
 			resultErr = errors.Join(resultErr, errBridgeDPKGWorkerCapture)
+		}
+		if terminal {
+			if resultErr == nil {
+				resultErr = errBridgeDPKGWorkerCapture
+			}
+			resultErr = &bridgeDPKGWorkerTerminal{cause: resultErr, retained: refs}
 		}
 		if resultErr != nil {
 			result = bridgeDPKGWorkerCapture{}
@@ -70,11 +105,12 @@ func captureBridgeDPKGWithClose(ctx context.Context, set bridgeDPKGWorkerCapture
 			continue
 		}
 		if _, exists := seenFD[fd]; exists {
+			seenFD[fd] = true
 			bad = true
 			continue
 		}
-		seenFD[fd] = struct{}{}
-		owned = append(owned, ref.file)
+		seenFD[fd] = false
+		owned = append(owned, ownedFD{file: ref.file, fd: fd})
 	}
 	if bad || ctx == nil || ctx.Err() != nil || !bridgeInputNativeArchitecture(nativeArch) {
 		return result, errBridgeDPKGWorkerCapture
@@ -93,6 +129,7 @@ func captureBridgeDPKGWithClose(ctx context.Context, set bridgeDPKGWorkerCapture
 		}
 		for _, earlier := range refs[:i] {
 			if expected.ino == earlier.expected.ino {
+				bad = true
 				return result, errBridgeDPKGWorkerCapture
 			}
 		}

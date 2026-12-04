@@ -7,8 +7,11 @@ import (
 	"crypto/sha256"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -117,8 +120,8 @@ func TestBridgeDPKGWorkerCaptureRefusesWithoutPartialDiagnostic(t *testing.T) {
 				cancel()
 			}
 			got, err := captureBridgeDPKGWorkerCandidate(ctx, set, arch)
-			if err == nil || got != (bridgeDPKGWorkerCapture{}) {
-				t.Fatalf("refusal produced a diagnostic: %+v, %v", got, err)
+			if err == nil || errors.Is(err, errBridgeDPKGWorkerMustExit) != (tc == "same lock identity") || got != (bridgeDPKGWorkerCapture{}) {
+				t.Fatalf("refusal produced a diagnostic or wrong terminal ownership status: %+v, %v", got, err)
 			}
 			bridgeCaptureAssertClosed(t, set)
 		})
@@ -137,8 +140,42 @@ func TestBridgeDPKGWorkerCaptureScrubsOnCleanupFailure(t *testing.T) {
 		}
 		return err
 	})
-	if !errors.Is(err, errBridgeDPKGWorkerCapture) || got != (bridgeDPKGWorkerCapture{}) || len(closed) != 6 {
+	if !errors.Is(err, errBridgeDPKGWorkerCapture) || !errors.Is(err, errBridgeDPKGWorkerMustExit) || got != (bridgeDPKGWorkerCapture{}) || len(closed) != 6 {
 		t.Fatalf("cleanup failure returned a diagnostic or skipped closes: %+v, %v, %d", got, err, len(closed))
 	}
 	bridgeCaptureAssertClosed(t, set)
+}
+
+func TestBridgeDPKGWorkerDuplicateNumericFDIsTerminal(t *testing.T) {
+	const childMarker = "GARM_DPKG_DUPLICATE_FD_TEST_CHILD"
+	if os.Getenv(childMarker) == "1" {
+		raw := "Package: xz-utils\nArchitecture: amd64\nStatus: install ok installed\nVersion: 1.0-1\n\n"
+		set := bridgeCaptureFixture(t, raw, "", false)
+		fd := set.locks.frontend.file.Fd()
+		// Never do this in a continuing process: both wrappers own the same
+		// numeric FD. Keep both until process exit; do not close either.
+		set.locks.database.file = os.NewFile(fd, "duplicate-fixture-owner")
+		got, err := captureBridgeDPKGWorkerCandidate(context.Background(), set, "amd64")
+		if got != (bridgeDPKGWorkerCapture{}) || !errors.Is(err, errBridgeDPKGWorkerMustExit) {
+			os.Exit(2)
+		}
+		if _, fdErr := unix.FcntlInt(fd, unix.F_GETFD, 0); fdErr != nil {
+			os.Exit(3) // ambiguous FD must have been quarantined, not closed
+		}
+		runtime.KeepAlive(err)
+		os.Exit(77) // return no test-runner or application work after quarantine
+	}
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, testBin, "-test.run=^TestBridgeDPKGWorkerDuplicateNumericFDIsTerminal$")
+	cmd.Env = []string{childMarker + "=1", "TMPDIR=" + t.TempDir()}
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 77 || ctx.Err() != nil {
+		t.Fatalf("duplicate owning wrappers did not quarantine in disposable child: %v, %s", err, out)
+	}
 }
