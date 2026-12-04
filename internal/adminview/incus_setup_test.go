@@ -295,9 +295,15 @@ func TestIncusSetupUnresolvedTargetHoldsFreshApprovalAfterRestart(t *testing.T) 
 	if got := status(h, other); *got.Hold || got.LastAttempt != (admission.IncusSetupAttempt{}) {
 		t.Fatalf("different target should have no attempt or hold: %+v", got)
 	}
-	fresh := inspect(h, held)
-	if fresh == first {
-		t.Fatal("fixture did not obtain a new approval digest")
+	w := send(h, "POST", `{"target_id":"`+held+`","action":"inspect"}`)
+	var diagnostic struct {
+		Digest string            `json:"review_digest"`
+		Hold   bool              `json:"unresolved_installation_hold"`
+		Report incussetup.Report `json:"report"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &diagnostic) != nil || diagnostic.Digest != "" ||
+		!diagnostic.Hold || diagnostic.Report.Outcome != "observed" || diagnostic.Report.State != "missing" {
+		t.Fatalf("restart hold must permit diagnosis without granting review: %d %s", w.Code, w.Body)
 	}
 	before, err := store.Snapshot(ctx)
 	if err != nil {
@@ -306,8 +312,8 @@ func TestIncusSetupUnresolvedTargetHoldsFreshApprovalAfterRestart(t *testing.T) 
 	if w := apply(h, held, strings.Repeat("0", 64)); w.Code != 409 || code(w) != "" {
 		t.Fatalf("wrong digest must not be reported as a definite hold: %d %s", w.Code, w.Body)
 	}
-	if w := apply(h, held, fresh); w.Code != 409 || code(w) != "unresolved_installation_hold" || !strings.Contains(w.Body.String(), "earlier installation outcome is unknown") {
-		t.Fatalf("fresh approval for unresolved target: %d %s", w.Code, w.Body)
+	if w := apply(h, held, first); w.Code != 409 || code(w) != "" {
+		t.Fatalf("previous approval must not survive restart: %d %s", w.Code, w.Body)
 	}
 	requireAttempt(store, held, legacyDigest, "verified")
 	if got := status(h, held); !*got.Hold || got.LastAttempt != latest {
@@ -348,4 +354,134 @@ func TestIncusSetupUnresolvedTargetHoldsFreshApprovalAfterRestart(t *testing.T) 
 	if otherApplies.Load() != 2 || heldApplies.Load() != 1 {
 		t.Fatal("executor count does not match the three accepted attempts")
 	}
+}
+
+func TestIncusSetupInspectionFencesConnectorHandoffOnDurableHold(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		before    bool
+		inProbe   bool
+		journal   bool
+		wantRoute string
+		wantProbe int
+	}{
+		{"current target", false, false, true, "authenticated_same_daemon", 1},
+		{"known hold", true, false, true, "not_checked", 0},
+		{"hold during connector probe", false, true, true, "unavailable_or_mismatch", 1},
+		{"journal unavailable", false, false, false, "not_checked", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, store, _ := fixture(t)
+			const id = "server1"
+			if tc.journal {
+				if err := store.InitializeIncusSetup(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			markHeld := func(ctx context.Context) {
+				t.Helper()
+				if err := store.BeginIncusSetup(ctx, id, strings.Repeat("c", 64)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.before {
+				markHeld(t.Context())
+			}
+			calls := 0
+			b := bootstrapFixture(t).Plan
+			target := incussetup.Target{Address: b.Address, Port: b.Port, User: b.AdminUser, HostKey: b.HostKey, AdminFingerprint: b.AdminKeyFingerprint}
+			cert := strings.Repeat("1", 64)
+			const version = "6.0.4"
+			eligible := false
+			token := strings.Repeat("b", 64)
+			stop, err := h.SetIncusSetup(map[string]IncusSetupTarget{
+				id: {
+					Target: target, Profile: "connector-1",
+					Execute: func(_ context.Context, prev *incussetup.Report) (incussetup.Report, error) {
+						if prev != nil {
+							t.Fatal("external mutation from inspection")
+						}
+						return incussetup.Report{State: "configured", Outcome: "observed", Certificate: cert, Version: version, Eligible: &eligible}, nil
+					},
+					VerifyRoute: func(ctx context.Context, gotCert, gotVersion string) bool {
+						calls++
+						if gotCert != cert || gotVersion != version {
+							t.Fatal("verify did not receive the exact host inspection")
+						}
+						if tc.inProbe {
+							markHeld(ctx)
+						}
+						return true
+					},
+				},
+			}, token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			w := incusSetupHoldRequest(h, token, `{"target_id":"server1","action":"inspect"}`)
+			var got struct {
+				Route  string            `json:"connector_route"`
+				Digest string            `json:"review_digest"`
+				Hold   bool              `json:"unresolved_installation_hold"`
+				Report incussetup.Report `json:"report"`
+			}
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Route != tc.wantRoute ||
+				got.Hold != (tc.before || tc.inProbe) || got.Digest != "" || got.Report.State != "configured" || calls != tc.wantProbe {
+				t.Fatalf("unexpected diagnostic and handoff: code %d, response %s, verify calls %d", w.Code, w.Body, calls)
+			}
+		})
+	}
+}
+
+func TestIncusSetupApplyRechecksHoldAfterInspect(t *testing.T) {
+	h, store, _ := fixture(t)
+	if err := store.InitializeIncusSetup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	b := bootstrapFixture(t).Plan
+	target := incussetup.Target{Address: b.Address, Port: b.Port, User: b.AdminUser, HostKey: b.HostKey, AdminFingerprint: b.AdminKeyFingerprint}
+	eligible := false
+	var applied atomic.Bool
+	token := strings.Repeat("b", 64)
+	stop, err := h.SetIncusSetup(map[string]IncusSetupTarget{
+		"server1": {Target: target, Execute: func(_ context.Context, prev *incussetup.Report) (incussetup.Report, error) {
+			if prev != nil {
+				applied.Store(true)
+			}
+			return incussetup.Report{State: "missing", Outcome: "observed", Nonce: strings.Repeat("1", 64), Eligible: &eligible}, nil
+		}},
+	}, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	obs := incusSetupHoldRequest(h, token, `{"target_id":"server1","action":"inspect"}`)
+	var review struct {
+		Digest string `json:"review_digest"`
+	}
+	if obs.Code != 200 || json.Unmarshal(obs.Body.Bytes(), &review) != nil || len(review.Digest) != 64 {
+		t.Fatalf("expected a valid review before the hold: %d %s", obs.Code, obs.Body)
+	}
+	if err := store.BeginIncusSetup(t.Context(), "server1", strings.Repeat("c", 64)); err != nil {
+		t.Fatal(err)
+	}
+	apply := incusSetupHoldRequest(h, token, `{"target_id":"server1","action":"apply","confirm_install":true,"review_digest":"`+review.Digest+`"}`)
+	stop() // Do not infer an absent execution from a still-running goroutine.
+	var response struct {
+		Code string `json:"code"`
+	}
+	if apply.Code != 409 || json.Unmarshal(apply.Body.Bytes(), &response) != nil ||
+		response.Code != incusSetupUnresolvedHoldCode || applied.Load() {
+		t.Fatalf("apply did not preserve the newly established hold: %d %s", apply.Code, apply.Body)
+	}
+}
+
+func incusSetupHoldRequest(h *Handler, token, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("POST", "https://127.0.0.1/admin/api/v1/incus-setup", strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer "+token)
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
 }
