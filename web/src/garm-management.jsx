@@ -179,7 +179,7 @@ export function GarmManagement({ read, readEntities, readEntityPools, readReposi
     {snapshot?.discovery_only && <p>Provider discovery only. No pools are enrolled for management and no management journal or write controls are enabled.</p>}
     {snapshot && !snapshot.discovery_only && !snapshot.settings_available && <p className="error">Remote settings are unavailable. The last available writer status is shown; editing stays disabled.</p>}
     {snapshot?.write_blocked && <p className="error">{snapshot.pending ? "A durable pending or unknown operation blocks Garm writes." : "Garm writes are blocked."} Reading fresh state does not fence a delayed write and cannot safely clear this block.</p>}
-    {snapshot?.pending && <div><p>Unresolved request {snapshot.pending.request_id}: {snapshot.pending.kind} / {snapshot.pending.target}</p>
+    {snapshot?.pending && <div><p>{syncError ? "Last observed unresolved request" : "Unresolved request"} {snapshot.pending.request_id}: {snapshot.pending.kind} / {snapshot.pending.target}</p>
       {snapshot?.pending?.original_ack_readback_available === true ? <form onSubmit={confirmOriginalReadback}>
         <p>Verify the original acknowledged registration by its exact UUID. Only a matching readback can update the local journal. This will not create a repository or activate a pool.</p>
         <label>Registration readback management token<input ref={originalRecoveryToken} type="password" autoComplete="off" spellCheck={false} required disabled={busy||syncError||needsRefresh}/></label>
@@ -188,7 +188,7 @@ export function GarmManagement({ read, readEntities, readEntityPools, readReposi
         <p>Attempt exact receipt-based resolution. An uncertain result remains blocked; this is not a fresh settings edit.</p>
         <label>Resolution management token<input ref={resolutionToken} type="password" autoComplete="off" spellCheck={false} disabled={busy||syncError||needsRefresh||!canEditGarm(snapshot)} required /></label>
         <button className="quiet" type="submit" disabled={busy||syncError||needsRefresh||!canEditGarm(snapshot)}>Resolve pending write</button>
-      </form> : <p>Automatic receipt resolution is unavailable for this operation. {pendingWriteRecoveryGuidance(snapshot)} Do not replay or clear the intent.</p>}
+      </form> : <p>Automatic receipt resolution is unavailable for this operation. {pendingWriteRecoveryGuidance(snapshot, { unavailable: syncError })} Do not replay or clear the intent.</p>}
     </div>}
     {uncertain.current && <p className="error">This session has an uncertain write. Further changes are disabled. Inspect journal status and resolve the external operation before reconnecting.</p>}
     {snapshot && !canEditGarm(snapshot) && <p>Garm editing is unavailable. Discovery only.</p>}

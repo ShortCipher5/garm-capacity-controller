@@ -28,7 +28,7 @@ export function GarmRecoveryPanel({ snapshot, conflict, unavailable, uncertain }
       <li>Stop additional settings edits in other Garm UI, CLI and automation sessions while investigating. Do not stop running jobs or delete runners.</li>
       <li>Preserve the authoritative settings journal and the pending request ID. Download the diagnostic summary below for the operator investigating the writer.</li>
       <li>For an externally coordinated installation, re-establish one settings writer before editing. For a managed installation, a revoked topology or identity boundary must be revalidated by its supervisor; a page refresh does not restore that authority.</li>
-      <li>{pendingWriteRecoveryGuidance(snapshot)}</li>
+      <li>{pendingWriteRecoveryGuidance(snapshot, { unavailable })}</li>
     </ol>
     <button type="button" className="quiet" onClick={download}>Download writer diagnostic summary</button>
     <p>No reset, force-write, credential change or automatic retry is performed here.</p>
