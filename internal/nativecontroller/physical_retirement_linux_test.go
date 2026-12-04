@@ -80,7 +80,7 @@ func TestPhysicalRetirementRequiresZFSKernelAndStorageAbsenceAndReleasesOnce(t *
 		t.Fatal(err)
 	}
 	owner.mu.Lock()
-	owner.journalReady = true
+	owner.journalRecordedAt = compObs.Record().ObservedAt.Add(time.Nanosecond)
 	owner.mu.Unlock()
 
 	if _, err := f.c.RetireFenced(ctx, f.auth, handle.String()); err != nil {
