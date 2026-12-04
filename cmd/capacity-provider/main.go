@@ -15,6 +15,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmprotocol"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
 	common "github.com/cloudbase/garm-provider-common/params"
 )
 
@@ -55,7 +56,7 @@ func runWithDiagnostics(ctx context.Context, getenv func(string) string, input i
 	case "GetConfigJSONSchema":
 		schema := map[string]any{"type": "object", "required": []string{"gateway", "controller", "tls"}, "additionalProperties": false}
 		tlsSchema := map[string]any{"type": "object", "required": []string{"ca", "certificate", "key"}, "additionalProperties": false, "properties": map[string]any{"ca": map[string]string{"type": "string"}, "certificate": map[string]string{"type": "string"}, "key": map[string]string{"type": "string"}}}
-		schema["properties"] = map[string]any{"gateway": map[string]string{"type": "string"}, "controller": map[string]string{"type": "string"}, "tls": tlsSchema, "source_tls": tlsSchema, "stock_tls": tlsSchema, "create_origin": map[string]any{"type": "string", "enum": []string{"prepared", "stock-provider-v1"}}, "bootstrap_mode": map[string]string{"type": "string", "const": "gateway-owned-default-cloudinit/v1"}}
+		schema["properties"] = map[string]any{"gateway": map[string]string{"type": "string"}, "controller": map[string]string{"type": "string"}, "tls": tlsSchema, "source_tls": tlsSchema, "stock_tls": tlsSchema, "create_origin": map[string]any{"type": "string", "enum": []string{"prepared", "stock-provider-v1", "stock-native-original-v1"}}, "bootstrap_mode": map[string]string{"type": "string", "const": "gateway-owned-default-cloudinit/v1"}}
 		if json.NewEncoder(output).Encode(schema) != nil {
 			return 1
 		}
@@ -83,23 +84,41 @@ func runWithDiagnostics(ctx context.Context, getenv func(string) string, input i
 	if gatewayrpc.Decode(bytes.NewReader(raw), &config) != nil || config.Controller == "" || config.Controller != getenv("GARM_CONTROLLER_ID") {
 		return 1
 	}
-	if config.CreateOrigin != "" && config.CreateOrigin != "prepared" && config.CreateOrigin != "stock-provider-v1" {
+	isStockLegacy := config.CreateOrigin == "stock-provider-v1"
+	isStockNative := config.CreateOrigin == "stock-native-original-v1"
+	if config.CreateOrigin != "" && config.CreateOrigin != "prepared" && !isStockLegacy && !isStockNative {
 		return 1
 	}
-	if config.CreateOrigin == "stock-provider-v1" && (config.StockTLS == nil || config.SourceTLS != nil || config.BootstrapMode != "") {
+	if (isStockLegacy || isStockNative) && (config.StockTLS == nil || config.SourceTLS != nil || config.BootstrapMode != "") {
 		return 1
 	}
-	if config.CreateOrigin == "stock-provider-v1" && (command == "AdmitInstance" || command == "CancelAdmission" || command == "RecordPreparation" || command == "ValidatePreparation") {
+	if (isStockLegacy || isStockNative) && (command == "AdmitInstance" || command == "CancelAdmission" || command == "RecordPreparation" || command == "ValidatePreparation") {
 		return 1
 	}
-	if config.CreateOrigin == "stock-provider-v1" && command == "DeleteInstance" {
+	if isStockLegacy && command == "DeleteInstance" {
 		// The stock callback has no independently verified original retirement
 		// subject. Never fall back to the generic name-only DELETE route.
 		_, _ = fmt.Fprintln(diagnostic, "stock runner retirement held: original incarnation and teardown proof unavailable")
 		return 1
 	}
+	var nativeHandle stockhandle.Handle
+	if isStockNative && (command == "DeleteInstance" || command == "GetInstance") {
+		rawID := getenv("GARM_INSTANCE_ID")
+		parsed, handleErr := stockhandle.Parse(rawID)
+		if handleErr != nil {
+			// Stock GARM v0.2.2 failed-CREATE cleanup may pass a runner name instead
+			// of an opaque provider handle. Refuse that fallback before loading TLS.
+			if command == "DeleteInstance" {
+				_, _ = fmt.Fprintln(diagnostic, "stock runner retirement refused: opaque original handle required; name fallback has no authority")
+			} else {
+				_, _ = fmt.Fprintln(diagnostic, "stock runner query refused: opaque original handle required")
+			}
+			return 1
+		}
+		nativeHandle = parsed
+	}
 	files := config.TLS
-	if config.CreateOrigin == "stock-provider-v1" && command == "CreateInstance" {
+	if isStockNative || (isStockLegacy && command == "CreateInstance") {
 		files = *config.StockTLS
 	}
 	sourceCommand := command == "RecordPreparation" || command == "ValidatePreparation"
@@ -185,7 +204,9 @@ func runWithDiagnostics(ctx context.Context, getenv func(string) string, input i
 			return 1
 		}
 		var instance common.ProviderInstance
-		if config.CreateOrigin == "stock-provider-v1" {
+		if isStockNative {
+			instance, err = client.CreateNativeStockProvider(ctx, request)
+		} else if isStockLegacy {
 			instance, err = client.CreateStockProvider(ctx, request)
 		} else {
 			instance, err = client.Create(ctx, request)
@@ -198,6 +219,16 @@ func runWithDiagnostics(ctx context.Context, getenv func(string) string, input i
 		}
 		return 0
 	case "GetInstance":
+		if isStockNative {
+			instance, err := client.GetNativeStockProvider(ctx, gatewayrpc.NativeStockIdentity{Handle: nativeHandle.String(), PoolID: pool})
+			if err != nil {
+				return 1
+			}
+			if json.NewEncoder(output).Encode(instance) != nil {
+				return 1
+			}
+			return 0
+		}
 		name := getenv("GARM_INSTANCE_ID")
 		if name == "" {
 			return 1
@@ -211,7 +242,12 @@ func runWithDiagnostics(ctx context.Context, getenv func(string) string, input i
 		}
 		return 0
 	case "ListInstances":
-		instances, err := client.List(ctx, pool)
+		var instances []common.ProviderInstance
+		if isStockNative {
+			instances, err = client.ListNativeStockProvider(ctx, pool)
+		} else {
+			instances, err = client.List(ctx, pool)
+		}
 		if err != nil {
 			return 1
 		}
@@ -220,11 +256,16 @@ func runWithDiagnostics(ctx context.Context, getenv func(string) string, input i
 		}
 		return 0
 	case "DeleteInstance":
-		name := getenv("GARM_INSTANCE_ID")
-		if name == "" {
-			return 1
+		var response gatewayrpc.DeletionResponse
+		if isStockNative {
+			response, err = client.DeleteNativeStockProvider(ctx, gatewayrpc.NativeStockDeletionRequest{Controller: config.Controller, Handle: nativeHandle.String(), PoolID: pool})
+		} else {
+			name := getenv("GARM_INSTANCE_ID")
+			if name == "" {
+				return 1
+			}
+			response, err = client.Delete(ctx, gatewayrpc.DeletionRequest{Controller: config.Controller, Name: name, PoolID: pool})
 		}
-		response, err := client.Delete(ctx, gatewayrpc.DeletionRequest{Controller: config.Controller, Name: name, PoolID: pool})
 		if err != nil {
 			return 1
 		}

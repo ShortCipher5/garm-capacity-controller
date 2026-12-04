@@ -61,6 +61,9 @@ type configuration struct {
 	AllocatorLoop                 *allocatorLoopConfiguration              `json:"allocator_loop,omitempty"`
 	StockProviderScopes           []gatewayrpc.StockScope                  `json:"stock_provider_scopes,omitempty"`
 	EnableStockProvider           bool                                     `json:"-"`
+	EnableGuardedNativeStock      bool                                     `json:"-"`
+	ActiveTier1Writer             *activeTier1WriterConfiguration          `json:"active_tier1_writer,omitempty"`
+	EnableActiveTier1Writer       bool                                     `json:"-"`
 	PreparationPools              map[string]gateway.PreparationPoolPolicy `json:"preparation_pools,omitempty"`
 	SourceFingerprints            []string                                 `json:"source_fingerprints,omitempty"`
 	BootstrapMode                 string                                   `json:"bootstrap_mode,omitempty"`
@@ -92,6 +95,12 @@ func serve(ctx context.Context, config configuration, provision, monitoring bool
 	if err := validateRemoteRunnerDiskConfiguration(config); err != nil {
 		return err
 	}
+	if err := validateNativeStockActivation(config); err != nil {
+		return err
+	}
+	if err := validateActiveTier1WriterConfig(config, provision); err != nil {
+		return err
+	}
 	if config.NativeClaims != nil || config.NativeRetirement != nil {
 		return errNativeClaimsRuntime
 	} // Refuse before any listener or key read.
@@ -120,11 +129,24 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 	if err := validateIncusObservationMode(config, provision); err != nil {
 		return err
 	}
+	if config.EnableActiveTier1Writer {
+		return serveActiveTier1Writer(ctx, config, provision, monitoring, listener, adminListener)
+	}
+	if err := validateActiveTier1WriterConfig(config, provision); err != nil {
+		listener.Close()
+		if adminListener != nil {
+			adminListener.Close()
+		}
+		return err
+	}
 	defer listener.Close()
 	if err := validateCIHealthConfiguration(config); err != nil {
 		return err
 	}
 	if err := validateRemoteRunnerDiskConfiguration(config); err != nil {
+		return err
+	}
+	if err := validateNativeStockActivation(config); err != nil {
 		return err
 	}
 	if err := validateRepositoryIdentityReviewConfig(config); err != nil {
@@ -552,6 +574,8 @@ func main() {
 	verifiedRetirement := flag.Bool("allow-experimental-verified-retirement", false, "configure observerless retirement diagnostics for existing held intents; does not record a new intent, change reservations or release capacity")
 	jobObserver := flag.Bool("allow-job-observer", false, "enable positive authenticated job/root journal correlation only; no retirement or release")
 	stockProvider := flag.Bool("allow-experimental-stock-provider", false, "enable distinct post-JIT stock-provider admission; no original-preparation guarantee or physical release")
+	guardedNativeStock := flag.Bool("allow-experimental-guarded-native-stock", false, "enable guarded Tier 1 native stock lifecycle (CREATE/Get/List/Delete) and coupled fixed-pool allocator wiring; fails closed without runtime authority, never falls back to unguarded native stock")
+	activeTier1Writer := flag.Bool("allow-experimental-active-tier1-writer", false, "enable stateless Tier 1 active writer RPC mode (gateway stock bridge + active fixed-pool allocator) against a separately operated capacity-tier1-writer service; fails closed without active writer authority, opens no local ledger")
 	provision := flag.Bool("allow-experimental-provisioning", false, "allow one-shot creates after successful reconciliation; requires qualified exclusive scopes and fenced old writers")
 	management := flag.Bool("allow-experimental-management", false, "allow separately authorized ledger-policy edits; not Garm pool registration or runner drain")
 	remoteManagement := flag.Bool("allow-experimental-garm-management", false, "allow separately journalled scoped Garm settings writes; requires qualified gateway routing, exclusive external settings writer, separate upstream token and management opt-in")
@@ -691,6 +715,8 @@ func main() {
 		config.Admin.EnableFirstboot = true
 	}
 	config.EnableStockProvider = *stockProvider
+	config.EnableGuardedNativeStock = *guardedNativeStock
+	config.EnableActiveTier1Writer = *activeTier1Writer
 	config.EnableCIHealth = *ciHealth
 	config.EnableCIHealthHistory = *ciHealthHistory
 	config.EnableCIHealthUsage = *ciHealthUsage

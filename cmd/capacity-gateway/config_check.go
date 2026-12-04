@@ -26,6 +26,15 @@ var errStaticConfig = errors.New("static configuration check failed")
 // It cannot establish persisted policy, reachability, fencing or readiness.
 func checkStaticConfig(c configuration, provision bool) error {
 	fail := func() error { return errStaticConfig }
+	if c.EnableActiveTier1Writer {
+		if checkActiveTier1WriterStaticConfig(c, provision) != nil {
+			return fail()
+		}
+		return nil
+	}
+	if validateActiveTier1WriterConfig(c, provision) != nil {
+		return fail()
+	}
 	adminAddress := ""
 	if c.Admin != nil {
 		adminAddress = c.Admin.Listen

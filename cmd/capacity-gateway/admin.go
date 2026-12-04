@@ -45,7 +45,7 @@ type adminConfiguration struct {
 	EnableNativePreparation     bool                             `json:"-"`
 	BrokerProfileRecipesFile    string                           `json:"broker_profile_recipes_file,omitempty"`
 
-	allocatorRuntime                   *brokerinput.Service
+	allocatorRuntime                   adminview.AllocatorStatusSource
 	allocatorAdvisory                  *brokerinput.AdvisoryLoop
 	Rotation                           *rotationConfiguration     `json:"inventory_key_rotation,omitempty"`
 	EnableRotation                     bool                       `json:"-"`

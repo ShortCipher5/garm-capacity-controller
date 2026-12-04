@@ -15,11 +15,15 @@ import (
 // GuestCgroupRemoval describes only the exact retained cgroup kernel object.
 // It does NOT establish absence of tasks migrated elsewhere or release authority.
 type GuestCgroupRemoval struct {
-	observed time.Time
-	removed  bool
+	observed  time.Time
+	cgroupIno uint64
+	removed   bool
 }
 
-func (o GuestCgroupRemoval) Removed() bool         { return o.removed && !o.observed.IsZero() }
+func (o GuestCgroupRemoval) Removed() bool {
+	return o.removed && o.cgroupIno != 0 && !o.observed.IsZero()
+}
+func (o GuestCgroupRemoval) CgroupInode() uint64   { return o.cgroupIno }
 func (o GuestCgroupRemoval) ObservedAt() time.Time { return o.observed }
 func removedHeldCgroup(fd int, original string) bool {
 	if !strings.HasPrefix(original, "/sys/fs/cgroup/capsule-") || strings.Contains(original, " (deleted)") {
@@ -72,10 +76,10 @@ func (g GuestKernel) ObserveCgroupRemoval(ctx context.Context) (GuestCgroupRemov
 	if unix.Fstat(s.cgroup, &before) != nil || unix.Fstatfs(s.cgroup, &fs) != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC || !removedHeldCgroup(s.cgroup, s.originalCgroupPath) {
 		return GuestCgroupRemoval{}, ErrCapsule
 	}
-	if unix.Fstat(s.cgroup, &after) != nil || before.Dev != after.Dev || before.Ino != after.Ino || s.owner.CheckScope(ctx) != nil {
+	if unix.Fstat(s.cgroup, &after) != nil || before.Ino == 0 || before.Dev != after.Dev || before.Ino != after.Ino || (s.cgroupIno != 0 && before.Ino != s.cgroupIno) || s.owner.CheckScope(ctx) != nil {
 		return GuestCgroupRemoval{}, ErrCapsule
 	}
-	return GuestCgroupRemoval{time.Now().UTC(), true}, nil
+	return GuestCgroupRemoval{observed: time.Now().UTC(), cgroupIno: before.Ino, removed: true}, nil
 }
 
 func removedCgroupEvidence(original, link string, eventError error, after string) bool {
