@@ -8,7 +8,7 @@ import (
 )
 
 func validateStockProviderScopes(c configuration) error {
-	if (c.EnableStockProvider || c.EnableGuardedNativeStock) && len(c.StockProviderScopes) == 0 {
+	if (c.EnableStockProvider || c.EnableGuardedNativeStock || c.EnableActiveTier1Writer) && len(c.StockProviderScopes) == 0 {
 		return gatewayrpc.ErrConfiguration
 	}
 	occupied := map[string]bool{}

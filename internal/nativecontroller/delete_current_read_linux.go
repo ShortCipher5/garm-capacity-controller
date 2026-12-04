@@ -34,7 +34,7 @@ func (c *Coordinator) StockDeleteCurrentRead() admission.StockDeleteCurrentRead 
 		if c == nil || c.store == nil || c.ownerEpoch == nil || ctx == nil || ctx.Err() != nil || handle.String() == "" {
 			return admission.StockDeleteCurrentObservation{}, admission.ErrStockDeleteIdentity
 		}
-		if c.store.RuntimeLineageBound() {
+		if storeRefusedForNative(c.store) {
 			return admission.StockDeleteCurrentObservation{}, ErrUnqualified
 		}
 		if err := c.verifyCustodianReadOnly(ctx); err != nil {
@@ -143,7 +143,7 @@ func (c *Coordinator) RetireFenced(ctx context.Context, authority admission.Stoc
 	if c == nil || c.store == nil || c.ownerEpoch == nil {
 		return FencedRetirementResult{}, ErrConfiguration
 	}
-	if c.store.RuntimeLineageBound() {
+	if storeRefusedForNative(c.store) {
 		return FencedRetirementResult{}, ErrUnqualified
 	}
 	handle, err := stockhandle.Parse(rawHandle)

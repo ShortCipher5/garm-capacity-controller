@@ -64,21 +64,53 @@ test("Add Server does not offer minimal initialization without the installed bri
   const panel=await open(page);
   await inspect(panel);
   await expect(panel.getByText(/needs dnsmasq/)).toContainText("Incus is installed but unconfigured");
-  await expect(panel.getByText(/Unverified local APT candidate/)).toContainText("dnsmasq-base 2.91-1+deb13u2 (amd64)");
+  await expect(panel.getByText(/Install-plan preview/)).toContainText("not approved, not installed, not verified");
+  await expect(panel.getByText(/Install-plan preview/)).toContainText("dnsmasq-base 2.91-1+deb13u2 (amd64)");
+  await expect(panel.getByText(/Install-plan preview/)).toContainText("to satisfy the missing bridge prerequisite");
   await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
   await inspect(panel);
-  await expect(panel.getByText(/local APT did not resolve this as exactly one new install/)).toBeVisible();
+  await expect(panel.getByText(/No install-plan preview: local APT did not resolve this as exactly one new install/)).toBeVisible();
   await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
   await inspect(panel);
   await expect(panel.getByText(/Run its local minimal initialization/)).toBeVisible();
-  await expect(panel.getByText(/Unverified local APT candidate/)).toHaveCount(0);
+  await expect(panel.getByText(/Install-plan preview/)).toHaveCount(0);
   await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toBeDisabled();
+  expect(observed).toBe(3);
+});
+
+test("Add Server explains blocked existing hosts without offering a guessed install",async({page})=>{
+  const observations=[
+    {state:"manual_review",server_version:"6.0.4"},
+    {state:"unsupported"},
+    {state:"pristine_missing_dnsmasq",server_version:"6.0.4",bridge_apt_hint:{status:"local_metadata_unavailable"}},
+  ];
+  let observed=0;
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[target]}});
+    expect(route.request().postDataJSON().action).toBe("inspect");
+    const report=observations[observed++];
+    return route.fulfill({json:{target_id:target.target_id,review_digest:"",
+      report:{outcome:"observed",placement_eligible:false,...report}}});
+  });
+  const panel=await open(page);
+  await inspect(panel);
+  await expect(panel.getByText(/Existing or partial host state was detected/)).toBeVisible();
+  await expect(panel.getByText(/Install-plan preview/)).toHaveCount(0);
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  await inspect(panel);
+  await expect(panel.getByText(/outside this recipe/)).toBeVisible();
+  await expect(panel.getByText(/Install-plan preview/)).toHaveCount(0);
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  await inspect(panel);
+  await expect(panel.getByText(/No install-plan preview: a comparable candidate could not be read/)).toBeVisible();
+  await expect(panel.getByText(/not approved, not installed, not verified/)).toHaveCount(0);
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
   expect(observed).toBe(3);
 });
 
 test("Add Server preserves an existing Incus and distinguishes a matched connector from placement",async({page})=>{
   await page.route("**/admin/api/v1/incus-setup",async route=>{
-    if(route.request().method()==="GET")return route.fulfill({json:{targets:[target]}});
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[{...target,connector_profile:"fixture-project"}]}});
     expect(route.request().postDataJSON().action).toBe("inspect");
     return route.fulfill({json:{target_id:target.target_id,review_digest:"",
       connector_route:"authenticated_same_daemon",connector_profile:"fixture-project",report:{
@@ -104,4 +136,188 @@ test("Add Server shows the exact scope and does not advance an unmatched daemon 
   await inspect(panel);
   await expect(panel.getByText(/could not verify/)).toBeVisible();
   await expect(panel.getByRole("link",{name:/Continue to server discovery/})).toHaveCount(0);
+});
+
+test("Add Server shows an existing installation hold without offering Apply after inspection",async({page})=>{
+  const calls=[];
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[{
+      ...target, unresolved_installation_hold:true, last_attempt:{status:"unknown"}
+    }]}});
+    const body=route.request().postDataJSON();calls.push(body);
+    expect(body).toEqual({target_id:"testhost",action:"inspect"});
+    return route.fulfill({json:{target_id:"testhost",review_digest:digest,
+      report:{outcome:"observed",state:"missing",server_version:"6.0.4",placement_eligible:false}}});
+  });
+  const panel=await open(page);
+  const hold=panel.getByText(/Installation on hold/);
+  await expect(hold).toContainText("inspection does not clear the hold");
+  await inspect(panel);
+  await expect(panel.getByText(/Debian package candidate: 6\.0\.4/)).toBeVisible();
+  await expect(hold).toBeVisible();
+  await expect(panel.getByRole("checkbox")).toHaveCount(0);
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  expect(calls).toHaveLength(1);
+});
+
+test("Add Server latches a coded Apply conflict only on the submitted target",async({page})=>{
+  const other={...target,target_id:"other"};
+  let listHold=false, applyCount=0;
+  let started, finish;
+  const entered=new Promise(resolve=>{started=resolve;});
+  const allowResponse=new Promise(resolve=>{finish=resolve;});
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[
+      {...target, unresolved_installation_hold:listHold}, other
+    ]}});
+    const body=route.request().postDataJSON();
+    if(body.action==="apply"){
+      applyCount++;
+      expect(body.target_id).toBe("testhost");
+      started();
+      await allowResponse;
+      return route.fulfill({status:409,json:{
+        code:"unresolved_installation_hold",error:"An earlier installation outcome is unknown."
+      }});
+    }
+    return route.fulfill({json:{target_id:body.target_id,review_digest:digest,
+      report:{outcome:"observed",state:"missing",server_version:"6.0.4",placement_eligible:false}}});
+  });
+  const panel=await open(page);
+  const hold=panel.getByText(/Installation on hold/);
+  const select=panel.getByLabel("Incus setup target");
+  const apply=panel.getByRole("button",{name:"Apply reviewed Incus setup"});
+  await inspect(panel);
+  await panel.getByRole("checkbox").check();
+  await panel.getByLabel("Incus setup token").fill(token);
+  await apply.click();
+  await entered;
+  try {
+    await expect(select).toBeDisabled();
+  } finally {
+    finish();
+  }
+  await expect(hold).toBeVisible();
+  await expect(panel.getByText(/Outcome unknown\. Reload target status/)).toHaveCount(0);
+  await inspect(panel);
+  await expect(panel.getByText(/Debian package candidate/)).toBeVisible();
+  await expect(hold).toBeVisible();
+  await expect(apply).toHaveCount(0);
+
+  await select.selectOption("other");
+  await expect(hold).toHaveCount(0);
+  await inspect(panel);
+  await expect(apply).toBeDisabled();
+  await select.selectOption("testhost");
+  await expect(hold).toBeVisible();
+
+  // Only an explicit, authoritative refreshed status clears the local hold.
+  listHold=undefined;
+  await panel.getByLabel("Incus setup token").fill(token);
+  await panel.getByRole("button",{name:"Load targets and installation status"}).click();
+  await expect(panel.getByRole("status")).toContainText("Select a target");
+  await expect(hold).toBeVisible();
+  listHold=false;
+  await panel.getByLabel("Incus setup token").fill(token);
+  await panel.getByRole("button",{name:"Load targets and installation status"}).click();
+  await expect(hold).toHaveCount(0);
+  await expect(apply).toHaveCount(0);
+  await inspect(panel);
+  await expect(apply).toBeDisabled();
+  expect(applyCount).toBe(1);
+});
+
+test("configured Incus handoff marks only a connector present in a fresh discovery list",async({page})=>{
+  let profiles=["other","fixture-project"];
+  let lists=0, discoveries=0, returnedProfile="fixture-project";
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[{...target,connector_profile:"fixture-project"}]}});
+    expect(route.request().postDataJSON()).toEqual({target_id:"testhost",action:"inspect"});
+    return route.fulfill({json:{target_id:"testhost",review_digest:"",connector_route:"authenticated_same_daemon",
+      connector_profile:returnedProfile,report:{outcome:"observed",state:"configured",server_version:"7.0.2",placement_eligible:false}}});
+  });
+  await page.route("**/admin/api/v1/onboarding",async route=>{
+    expect(route.request().method()).toBe("GET");
+    lists++;
+    return route.fulfill({json:{mode:"read-only-onboarding-preflight",probe_enabled:false,
+      enrollment_supported:false,capacity_qualified:false,profiles:profiles.map(id=>({id}))}});
+  });
+  await page.route("**/admin/api/v1/onboarding/profiles/**",route=>{discoveries++;return route.abort();});
+  const panel=await open(page);
+  const discovery=page.locator("#server-discovery");
+  const expectedRow=discovery.getByRole("listitem").filter({hasText:"fixture-project"});
+  const otherRow=discovery.getByRole("listitem").filter({hasText:"other"});
+  await discovery.getByRole("button",{name:"Load discovery profiles"}).click();
+  await expect(expectedRow).toBeVisible();
+  await inspect(panel);
+  const next=panel.getByRole("link",{name:/Continue to server discovery/});
+  await next.press("Enter");
+  await expect(page).toHaveURL(/#server-discovery$/);
+  expect(lists).toBe(1);
+  await expect(discovery.getByText(/Load current discovery profiles to check the connector/)).toBeVisible();
+  await expect(expectedRow).not.toContainText("Suggested by Add Server");
+  await expect(otherRow).not.toContainText("Suggested by Add Server");
+
+  const refresh=discovery.getByRole("button",{name:"Refresh discovery profiles"});
+  await refresh.click();
+  await expect(expectedRow).toContainText("Suggested by Add Server");
+  await expect(otherRow).not.toContainText("Suggested by Add Server");
+  expect(discoveries).toBe(0);
+
+  profiles=["other"];
+  await refresh.click();
+  await expect(discovery.getByText(/not in the current discovery list/)).toBeVisible();
+  await expect(discovery).not.toContainText("fixture-project");
+  await expect(otherRow).not.toContainText("Suggested by Add Server");
+  expect(lists).toBe(3);
+  expect(discoveries).toBe(0);
+
+  returnedProfile="other";
+  await inspect(panel);
+  await expect(panel.getByText(/could not verify/)).toBeVisible();
+  await expect(next).toHaveCount(0);
+  await expect(discovery.getByText(/suggested by Add Server/i)).toHaveCount(0);
+  expect(discoveries).toBe(0);
+});
+
+test("Add Server latches a hold from the exact inspected target without enabling connector handoff",async({page})=>{
+  const other={...target,target_id:"other",connector_profile:"other-profile"};
+  const selected={...target,connector_profile:"fixture-project",unresolved_installation_hold:false};
+  let observations=0;
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[selected,other]}});
+    const body=route.request().postDataJSON();
+    expect(body).toEqual({target_id:"testhost",action:"inspect"});
+    observations++;
+    if(observations===1)return route.fulfill({json:{target_id:"other",review_digest:"",
+      unresolved_installation_hold:true, connector_route:"not_checked",connector_profile:"other-profile",
+      report:{outcome:"observed",state:"configured",server_version:"7.0.2",placement_eligible:false}}});
+    return route.fulfill({json:{target_id:"testhost",review_digest:"",
+      ...(observations===2?{unresolved_installation_hold:true}:{}),
+      connector_route:observations===2?"not_checked":"authenticated_same_daemon",connector_profile:"fixture-project",
+      report:{outcome:"observed",state:"configured",server_version:"7.0.2",placement_eligible:false}}});
+  });
+  const panel=await open(page);
+  const select=panel.getByLabel("Incus setup target");
+  const hold=panel.getByText(/Installation on hold/);
+  const next=panel.getByRole("link",{name:/Continue to server discovery/});
+  await inspect(panel);
+  await expect(panel.getByRole("status")).toContainText("Unexpected target in response.");
+  await expect(hold).toHaveCount(0);
+  await select.selectOption("other");
+  await expect(hold).toHaveCount(0);
+  await select.selectOption("testhost");
+
+  await inspect(panel);
+  await expect(panel.getByText(/Preserve this installation/)).toBeVisible();
+  await expect(hold).toBeVisible();
+  await expect(panel.getByText(/Connector handoff is unavailable/)).toBeVisible();
+  await expect(next).toHaveCount(0);
+  await inspect(panel);
+  await expect(panel.getByText(/Preserve this installation/)).toBeVisible();
+  await expect(hold).toBeVisible();
+  await expect(next).toHaveCount(0);
+  await select.selectOption("other");
+  await expect(hold).toHaveCount(0);
+  expect(observations).toBe(3);
 });

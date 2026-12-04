@@ -48,9 +48,22 @@ type StockScope struct {
 	ProviderName      string `json:"provider_name"`
 	ClientFingerprint string `json:"client_fingerprint"`
 }
+
+// NativeStockService is implemented by *gateway.NativeStock and by the active
+// Tier 1 writer RPC gateway bridge (which routes all guarded mutations over
+// mTLS 1.3 to the separately operated writer service without opening the
+// canonical active ledger in the gateway process).
+type NativeStockService interface {
+	AuthorizesStockAuthority(authority admission.StockProviderAuthority) bool
+	CreateStockProvider(ctx context.Context, b common.BootstrapInstance, authority admission.StockProviderAuthority) (common.ProviderInstance, error)
+	GetStockProvider(ctx context.Context, rawHandle string, authority admission.StockProviderAuthority) (common.ProviderInstance, error)
+	ListStockProvider(ctx context.Context, authority admission.StockProviderAuthority) ([]common.ProviderInstance, error)
+	DeleteStockProvider(ctx context.Context, rawHandle string, authority admission.StockProviderAuthority) (gateway.DeletionReceipt, error)
+}
+
 type StockHandler struct {
 	facade   *gateway.Facade
-	native   *gateway.NativeStock
+	native   NativeStockService
 	scopes   map[string]StockScope
 	inFlight chan struct{}
 }
@@ -118,6 +131,81 @@ func NewGuardedNativeStockHandler(base *Handler, native *gateway.NativeStock, sc
 		return nil, ErrConfiguration
 	}
 	return NewNativeStockHandler(base, native, scopes)
+}
+
+// NewActiveNativeStockHandler mounts an active Tier 1 writer RPC bridge behind
+// the exact native-original routes (/v1/stock/native-original/{create,get,list,delete})
+// while preserving strict mTLS leaf role separation from base provider/source
+// credentials and never opening the canonical active ledger inside the gateway.
+func NewActiveNativeStockHandler(base *Handler, active NativeStockService, scopes []StockScope) (*StockHandler, error) {
+	if base == nil || base.facade == nil || active == nil || len(scopes) == 0 {
+		return nil, ErrConfiguration
+	}
+	occupied := map[string]bool{}
+	for fp := range base.fingerprints {
+		occupied[fp] = true
+	}
+	for fp := range base.sourceFingerprints {
+		occupied[fp] = true
+	}
+	h := &StockHandler{facade: base.facade, native: active, scopes: map[string]StockScope{}, inFlight: make(chan struct{}, 64)}
+	for _, s := range scopes {
+		raw, err := hex.DecodeString(s.ClientFingerprint)
+		if err != nil || len(raw) != 32 || hex.EncodeToString(raw) != s.ClientFingerprint || occupied[s.ClientFingerprint] || s.ProviderName == "" || !base.facade.AuthorizesStockScope(s.Controller, s.PoolID) {
+			return nil, ErrConfiguration
+		}
+		if _, exists := h.scopes[s.ClientFingerprint]; exists {
+			return nil, ErrConfiguration
+		}
+		auth := admission.StockProviderAuthority{
+			Controller: s.Controller, PoolID: s.PoolID,
+			ProviderName: s.ProviderName, ClientFingerprint: s.ClientFingerprint,
+		}
+		if !active.AuthorizesStockAuthority(auth) {
+			return nil, ErrConfiguration
+		}
+		h.scopes[s.ClientFingerprint] = s
+	}
+	return h, nil
+}
+
+// NewStandaloneActiveNativeStockHandler mounts an active Tier 1 writer RPC
+// bridge behind /v1/stock/native-original/{create,get,list,delete} without
+// constructing or requiring an offline gateway.Facade or local SQLite ledger.
+func NewStandaloneActiveNativeStockHandler(active NativeStockService, scopes []StockScope, reservedFingerprints []string) (*StockHandler, error) {
+	if active == nil || len(scopes) == 0 {
+		return nil, ErrConfiguration
+	}
+	occupied := map[string]bool{}
+	for _, fp := range reservedFingerprints {
+		if fp == "" {
+			continue
+		}
+		raw, err := hex.DecodeString(fp)
+		if err != nil || len(raw) != 32 || hex.EncodeToString(raw) != fp {
+			return nil, ErrConfiguration
+		}
+		occupied[fp] = true
+	}
+	h := &StockHandler{native: active, scopes: map[string]StockScope{}, inFlight: make(chan struct{}, 64)}
+	for _, s := range scopes {
+		raw, err := hex.DecodeString(s.ClientFingerprint)
+		if err != nil || len(raw) != 32 || hex.EncodeToString(raw) != s.ClientFingerprint || occupied[s.ClientFingerprint] || s.Controller == "" || s.PoolID == "" || s.ProviderName == "" {
+			return nil, ErrConfiguration
+		}
+		if _, exists := h.scopes[s.ClientFingerprint]; exists {
+			return nil, ErrConfiguration
+		}
+		auth := admission.StockProviderAuthority{
+			Controller: s.Controller, PoolID: s.PoolID,
+			ProviderName: s.ProviderName, ClientFingerprint: s.ClientFingerprint,
+		}
+		if !active.AuthorizesStockAuthority(auth) {
+			return nil, ErrConfiguration
+		}
+		h.scopes[s.ClientFingerprint] = s
+	}
+	return h, nil
 }
 
 func (h *StockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

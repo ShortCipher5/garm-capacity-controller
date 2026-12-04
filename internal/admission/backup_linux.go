@@ -1,8 +1,10 @@
 package admission
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -11,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
 	"github.com/mattn/go-sqlite3"
 )
 
@@ -372,6 +375,9 @@ func sqliteCheckArtifact(ctx context.Context, s *SQLiteStore) error {
 	if err := s.checkNativeRetirements(ctx); err != nil {
 		return err
 	}
+	if err := sqliteCheckIndexedSlotReleases(ctx, s); err != nil {
+		return err
+	}
 	if err := s.checkNativeRootFences(ctx); err != nil {
 		return err
 	}
@@ -385,4 +391,106 @@ func sqliteCheckArtifact(ctx context.Context, s *SQLiteStore) error {
 		return err
 	}
 	return sqliteCheckPoolRoutes(ctx, s)
+}
+
+// sqliteCheckIndexedSlotReleases checks the consistency of the durable
+// release journal on an isolated backup/restore copy. A release key excludes
+// that reservation from allocation, so a valid SQLite row alone is insufficient.
+// This does not reauthorize a release, establish physical absence, or fence a
+// prior writer. A v2 receipt and its release audit predate schema 31, which
+// added the two index fields. Use the first migration audit sequence, not wall
+// time or the evidence version, to distinguish those compatible unindexed rows
+// from a modern row whose fields have been lost.
+func sqliteCheckIndexedSlotReleases(ctx context.Context, s *SQLiteStore) error {
+	return s.readTransaction(ctx, func(tx *sql.Tx) error {
+		conflict := fmt.Errorf("invalid indexed slot release in backup: %w", ErrConflict)
+		// sqliteExport has already opened/migrated the isolated artifact to
+		// the current schema. The migration writes this marker atomically.
+		var firstIndexed sql.NullInt64
+		if err := tx.QueryRowContext(ctx, "SELECT min(sequence) FROM audit WHERE kind='schema_migrated_v31' AND request_key=''").Scan(&firstIndexed); err != nil {
+			return err
+		}
+		if !firstIndexed.Valid || firstIndexed.Int64 <= 0 {
+			return conflict
+		}
+		var orphan bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM audit a WHERE a.kind='slot_reuse_released' AND a.sequence>? AND
+ NOT EXISTS(SELECT 1 FROM releases x WHERE x.request_key=a.request_key))`, firstIndexed.Int64).Scan(&orphan); err != nil {
+			return err
+		}
+		if orphan {
+			return conflict
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT x.request_key,x.pool,x.host,x.cpu,x.ram,x.disk,x.runners,
+ x.absence_digest,x.record,x.released_at,x.scoped_resource_id,x.physical_pair,
+ EXISTS(SELECT 1 FROM reservations r WHERE r.request_key=x.request_key AND r.pool=x.pool AND r.host=x.host
+  AND r.cpu=x.cpu AND r.ram=x.ram AND r.disk=x.disk AND r.runners=x.runners),
+ COALESCE(a.n,0),COALESCE(a.recorded_at,''),COALESCE(a.last_sequence,0),COALESCE(a.kind,'')
+FROM releases x LEFT JOIN (
+ SELECT request_key,count(*) AS n,min(recorded_at) AS recorded_at,max(sequence) AS last_sequence,min(kind) AS kind
+ FROM audit WHERE kind IN ('slot_reuse_released','released_confirmed_absence') GROUP BY request_key
+) a ON a.request_key=x.request_key`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var hold Request
+			var digest, releasedAt, scopedID, pair, auditAt, auditKind string
+			var record []byte
+			var hasReservation bool
+			var auditCount, auditSequence int64
+			if err := rows.Scan(&hold.Key, &hold.Pool, &hold.Host, &hold.Resources.CPU,
+				&hold.Resources.RAM, &hold.Resources.Disk, &hold.Resources.Runners,
+				&digest, &record, &releasedAt, &scopedID, &pair, &hasReservation, &auditCount, &auditAt, &auditSequence, &auditKind); err != nil {
+				return err
+			}
+			at, err := time.Parse(time.RFC3339Nano, releasedAt)
+			if err != nil || at.IsZero() || !validRequest(hold) || !hasReservation ||
+				auditCount != 1 || auditAt != releasedAt || auditSequence <= 0 ||
+				len(record) == 0 || len(record) > 16384 ||
+				evidenceDigest(record) != digest {
+				return conflict
+			}
+			var decoded any
+			switch auditKind {
+			case "slot_reuse_released":
+				var evidence SlotReuseEvidence
+				if json.Unmarshal(record, &evidence) != nil || evidence.Version != SlotReuseEvidenceVersion ||
+					!validSlotReuseIdentity(evidence.Identity, hold) {
+					return conflict
+				}
+				if auditSequence < firstIndexed.Int64 {
+					if scopedID != "" || pair != "" {
+						return conflict
+					}
+				} else if auditSequence == firstIndexed.Int64 || scopedID != evidence.Identity.ResourceID ||
+					pair != evidence.Identity.Instance+"/"+evidence.Identity.Generation {
+					return conflict
+				}
+				decoded = evidence
+			case "released_confirmed_absence":
+				var evidence incusapi.ProjectAbsenceRecord
+				if scopedID != "" || pair != "" || json.Unmarshal(record, &evidence) != nil {
+					return conflict
+				}
+				subject := evidence.Identity.Subject
+				if subject.ReservationKey != hold.Key || subject.PoolID != hold.Pool ||
+					subject.CPUMillis != hold.Resources.CPU || subject.RAMMiB != hold.Resources.RAM ||
+					evidence.MatchingPasses != 2 || evidence.SnapshotAtomic || !evidence.ProjectOnly ||
+					evidence.StartedAt.IsZero() || !evidence.CompletedAt.After(evidence.StartedAt) {
+					return conflict
+				}
+				decoded = evidence
+			default:
+				return conflict
+			}
+			canonical, err := json.Marshal(decoded)
+			if err != nil || !bytes.Equal(canonical, record) {
+				return conflict
+			}
+		}
+		return rows.Err()
+	})
 }

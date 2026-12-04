@@ -14,18 +14,84 @@ const value = (n, unit, factor = 1) =>
 let loaded = false;
 let authorizationGeneration = 0;
 let measurementTimers = [];
-let wholeHostExpiryChecks = [];
-function checkWholeHostExpiry() {
-  for (const check of wholeHostExpiryChecks) check();
+let measurementExpiryChecks = [];
+function checkMeasurementExpiry() {
+  for (const check of measurementExpiryChecks) check();
 }
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) checkWholeHostExpiry();
+  if (!document.hidden) checkMeasurementExpiry();
 });
-function clearMeasurementTimers() { for (const timer of measurementTimers) clearTimeout(timer); measurementTimers = []; wholeHostExpiryChecks = []; }
+function clearMeasurementTimers() { for (const timer of measurementTimers) clearTimeout(timer); measurementTimers = []; measurementExpiryChecks = []; }
 
-byID("token").addEventListener("input", () => { ++authorizationGeneration; clearMeasurementTimers(); loaded = false; byID("snapshot").hidden = true; byID("status").textContent = "Enter the dashboard token to load live data."; });
+function clearHostPressure() {
+  byID("host-pressure").hidden = true;
+  byID("host-pressure-rows").replaceChildren();
+}
+
+function renderHostPressure(observed, requestElapsed) {
+  const rows = observed.host_pressure;
+  if (!Array.isArray(rows) || rows.length === 0 || rows.length > 8) return;
+  const labels = new Set();
+  for (const row of rows) {
+    if (typeof row?.host !== "string" || !/^[A-Za-z0-9][A-Za-z0-9-]{0,62}$/.test(row.host) || labels.has(row.host)) return;
+    labels.add(row.host);
+  }
+
+  const serverTime = (raw) => typeof raw === "string" &&
+    /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(raw) ? Date.parse(raw) : NaN;
+  const snapshotAt = serverTime(observed.observed_at);
+  const container = byID("host-pressure-rows");
+  const bytes = (n) => value(Number.isSafeInteger(n) ? n : null, "MiB", 1048576);
+  const psi = (n) => Number.isSafeInteger(n) && n >= 0 && n <= 10000 ? (n / 100).toFixed(2) + " %" : "unobserved";
+  const swap = (n) => {
+    if (!Number.isFinite(n) || n < 0 || n > Number.MAX_SAFE_INTEGER) return "unobserved";
+    return n > 0 && n < 0.1 ? "<0.1 pages/s" : value(n, "pages/s");
+  };
+  rows.forEach((row, i) => {
+    const host = document.createElement("section");
+    const heading = textNode("h3", `Host pressure: ${row.host}`);
+    heading.id = `host-pressure-host-${i}`;
+    host.setAttribute("aria-labelledby", heading.id);
+    const line = textNode("p", "Host pressure measurements are unavailable.");
+    host.append(heading, line);
+    container.append(host);
+
+    const expire = () => { line.textContent = "Host pressure reading is stale. No current measurement."; };
+    if (row.status === "stale") { expire(); return; }
+    if (row.status !== "current" || !row.readings || typeof row.readings !== "object" || Array.isArray(row.readings)) return;
+    const at = serverTime(row.last_observed_at);
+    const expiry = serverTime(row.sample_expires_at);
+    // The gateway sends the earlier of its wall and elapsed deadlines as
+    // a relative budget during serialization. Wall timestamps alone could
+    // overstate it after a gateway clock step. Charge the entire request.
+    const lifetime = row.sample_remaining_ms;
+    if (!Number.isSafeInteger(lifetime) || lifetime <= 0 || lifetime > 90000 ||
+        !(at <= snapshotAt && expiry > snapshotAt && lifetime - requestElapsed() > 0)) { expire(); return; }
+    const p = row.readings;
+    line.textContent = `RAM available ${bytes(p.memoryAvailableBytes)} of ${bytes(p.memoryTotalBytes)}; ` +
+      `unreclaimable slab ${bytes(p.slabUnreclaimableBytes)}; full pressure (10s) memory ${psi(p.memoryFullAvg10Hundredths)}, ` +
+      `I/O ${psi(p.ioFullAvg10Hundredths)}; swap in ${swap(p.swapInPagesPerSecond)}, ` +
+      `out ${swap(p.swapOutPagesPerSecond)}.`;
+    const remaining = lifetime - requestElapsed();
+    if (!(remaining > 0)) { expire(); return; }
+    measurementExpiryChecks.push(() => { if (!(lifetime - requestElapsed() > 0)) expire(); });
+    measurementTimers.push(setTimeout(expire, remaining));
+  });
+  byID("host-pressure").hidden = false;
+}
+
+byID("token").addEventListener("input", () => {
+  ++authorizationGeneration;
+  clearMeasurementTimers();
+  clearHostPressure();
+  loaded = false;
+  byID("snapshot").hidden = true;
+  byID("incus-reported-pools").hidden = true;
+  for (const id of ["queue", "pools", "hosts", "headroom", "incus-pool-samples"]) byID(id).replaceChildren();
+  byID("status").textContent = "Enter the dashboard token to load live data.";
+});
 setInterval(() => {
-  checkWholeHostExpiry();
+  checkMeasurementExpiry();
   if (loaded && !document.hidden && byID("auto").checked && !byID("refresh").disabled) byID("refresh").click();
 }, 30000);
 byID("refresh").addEventListener("click", async () => {
@@ -36,6 +102,7 @@ byID("refresh").addEventListener("click", async () => {
     return;
   }
   clearMeasurementTimers();
+  clearHostPressure();
   byID("refresh").disabled = true;
   byID("snapshot").hidden = true;
   byID("status").textContent = "Loading current observations…";
@@ -118,7 +185,7 @@ byID("refresh").addEventListener("click", async () => {
         const expire = () => {
           paragraph.textContent = `${row.host}: stale. Last observation: ${at}. No current measurement.`;
         };
-        wholeHostExpiryChecks.push(() => { if (requestElapsed() >= lifetime) expire(); });
+        measurementExpiryChecks.push(() => { if (requestElapsed() >= lifetime) expire(); });
         measurementTimers.push(setTimeout(expire, remaining));
       }
       byID("headroom").append(paragraph);
@@ -133,14 +200,21 @@ byID("refresh").addEventListener("click", async () => {
       const unavailable = prefix + "Incus usage is not currently observed.";
       const line = textNode("p", unavailable);
       const sample = row.sample;
-      const now = Date.now(), at = Date.parse(sample?.observed_at), expires = Date.parse(sample?.expires_at);
+      const snapshotAt = Date.parse(observed.observed_at);
+      const at = Date.parse(sample?.observed_at), expires = Date.parse(sample?.expires_at);
+      // Both timestamps are from the gateway. Browser wall skew cannot
+      // decide freshness; subtract conservative elapsed time since request.
+      const lifetime = Math.min(90000, expires - snapshotAt);
+      const remaining = lifetime - requestElapsed();
       const count = n => typeof n === "string" && /^(?:0|[1-9]\d{0,19})$/.test(n);
-      if (row.status === "observed" && at <= now && now < expires &&
+      if (row.status === "observed" && at <= snapshotAt && remaining > 0 &&
           count(sample.total_bytes) && count(sample.used_bytes)) {
         const total = BigInt(sample.total_bytes), used = BigInt(sample.used_bytes);
         if (total > 0n && total <= 18446744073709551615n && used <= total) {
           line.textContent = prefix + `${used.toLocaleString()} of ${total.toLocaleString()} bytes used, observed ${new Date(at).toLocaleString()}.`;
-          measurementTimers.push(setTimeout(() => { line.textContent = unavailable; }, Math.min(expires - now, 2147483647)));
+          const expire = () => { line.textContent = unavailable; };
+          measurementExpiryChecks.push(() => { if (requestElapsed() >= lifetime) expire(); });
+          measurementTimers.push(setTimeout(expire, remaining));
         }
       }
       samples.append(line);
@@ -156,10 +230,12 @@ byID("refresh").addEventListener("click", async () => {
       byID("hosts").append(list);
     }
     if (!observed.hosts?.length) byID("hosts").append(textNode("p", "No Incus telemetry source configured."));
+    renderHostPressure(observed, requestElapsed);
     loaded = true;
     byID("snapshot").hidden = false;
   } catch (error) {
     if (generation !== authorizationGeneration) return;
+    clearHostPressure();
     loaded = false;
     byID("status").textContent = error instanceof Error ? error.message : "Observation is unavailable.";
   } finally {

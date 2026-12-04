@@ -36,26 +36,44 @@ type nativeStockPool struct {
 // NativeStock is a concrete create-only bridge, separate from Facade's prepared
 // and direct-Incus contracts. It cannot authorize native deletion or release.
 type NativeStock struct {
-	store      *admission.SQLiteStore
-	controller string
-	pools      map[string]nativeStockPool
-	guarded    bool
+	store        *admission.SQLiteStore
+	controller   string
+	pools        map[string]nativeStockPool
+	guarded      bool
+	activeWriter bool
+}
+
+// NewActiveGuardedNativeStock constructs the Tier 1 guarded bridge strictly on
+// an activated v33 canonical active writer ledger (never an offline file and
+// never an ordinary v32 OpenRuntimeSQLite handle). Only the separately operated
+// Tier 1 writer service opens this constructor.
+func NewActiveGuardedNativeStock(ctx context.Context, store *admission.SQLiteStore, controller string, pools map[string]NativeStockPool) (*NativeStock, error) {
+	return buildNativeStock(ctx, store, controller, pools, true, true)
 }
 
 // NewGuardedNativeStock constructs the Tier 1 bridge requiring the additive
 // owner-epoch, pre-CREATE intent, and physical kernel/storage binding journal
 // and pinning an explicit live owner epoch on every enrolled host coordinator.
 func NewGuardedNativeStock(ctx context.Context, store *admission.SQLiteStore, controller string, pools map[string]NativeStockPool) (*NativeStock, error) {
-	return buildNativeStock(ctx, store, controller, pools, true)
+	return buildNativeStock(ctx, store, controller, pools, true, false)
 }
 
 func NewNativeStock(ctx context.Context, store *admission.SQLiteStore, controller string, pools map[string]NativeStockPool) (*NativeStock, error) {
-	return buildNativeStock(ctx, store, controller, pools, false)
+	return buildNativeStock(ctx, store, controller, pools, false, false)
 }
 
-func buildNativeStock(ctx context.Context, store *admission.SQLiteStore, controller string, pools map[string]NativeStockPool, requireGuarded bool) (*NativeStock, error) {
-	if store == nil || controller == "" || len(pools) == 0 || store.RuntimeLineageBound() || store.CheckOfflineBroker(ctx) != nil {
+func buildNativeStock(ctx context.Context, store *admission.SQLiteStore, controller string, pools map[string]NativeStockPool, requireGuarded, requireActiveWriter bool) (*NativeStock, error) {
+	if store == nil || controller == "" || len(pools) == 0 {
 		return nil, ErrPolicy
+	}
+	if requireActiveWriter {
+		if !requireGuarded || !store.ActiveTier1WriterBound() || store.CheckBrokerAuthority(ctx) != nil {
+			return nil, ErrPolicy
+		}
+	} else {
+		if store.RuntimeLineageBound() || store.CheckOfflineBroker(ctx) != nil {
+			return nil, ErrPolicy
+		}
 	}
 	// The bridge publishes original identity, so the exact private handle
 	// journal must already exist. It is never installed implicitly here.
@@ -69,7 +87,7 @@ func buildNativeStock(ctx context.Context, store *admission.SQLiteStore, control
 	if e != nil {
 		return nil, ErrUnavailable
 	}
-	f := &NativeStock{store: store, controller: controller, pools: map[string]nativeStockPool{}, guarded: requireGuarded}
+	f := &NativeStock{store: store, controller: controller, pools: map[string]nativeStockPool{}, guarded: requireGuarded, activeWriter: requireActiveWriter}
 	for id, config := range pools {
 		profile, ok := profiles[id]
 		if !ok || profile.Authority.Controller != controller || config.Metadata == nil || !config.Metadata.AuthorizesControllerPool(controller, id) || config.Metadata.ConfiguredSourceIdentity() != profile.SourceIdentity || len(config.Hosts) != len(profile.Domains) {
@@ -134,17 +152,40 @@ func (f *NativeStock) AuthorizesStockScope(controller, pool string) bool {
 	return controller == f.controller && ok
 }
 func (f *NativeStock) RuntimeOriginalPreparationRequired() bool {
-	return f == nil || f.store == nil || f.store.RuntimeLineageBound()
+	return f == nil || f.store == nil || (f.store.RuntimeLineageBound() && !(f.activeWriter && f.store.ActiveTier1WriterBound()))
 }
 
 // Guarded reports whether this facade was constructed via NewGuardedNativeStock
-// with the Tier 1 guarded CREATE/Get/List/Delete lifecycle and owner-epoch fence.
+// or NewActiveGuardedNativeStock with the Tier 1 guarded lifecycle.
 func (f *NativeStock) Guarded() bool {
 	return f != nil && f.guarded
 }
+
+// ActiveGuarded reports whether this facade is bound to the canonical active
+// v33 Tier 1 writer ledger.
+func (f *NativeStock) ActiveGuarded() bool {
+	return f != nil && f.guarded && f.activeWriter && f.store != nil && f.store.ActiveTier1WriterBound()
+}
+
+func (f *NativeStock) checkAuthority(ctx context.Context) error {
+	if f == nil || f.store == nil || f.RuntimeOriginalPreparationRequired() {
+		return ErrUnavailable
+	}
+	if f.activeWriter {
+		if err := f.store.CheckBrokerAuthority(ctx); err != nil {
+			return ErrUnavailable
+		}
+		return nil
+	}
+	if err := f.store.CheckOfflineBroker(ctx); err != nil {
+		return ErrUnavailable
+	}
+	return nil
+}
+
 func (f *NativeStock) CreateStockProvider(ctx context.Context, b common.BootstrapInstance, authority admission.StockProviderAuthority) (common.ProviderInstance, error) {
 	empty := common.ProviderInstance{}
-	if f.RuntimeOriginalPreparationRequired() || f.store.CheckOfflineBroker(ctx) != nil {
+	if f.checkAuthority(ctx) != nil {
 		return empty, ErrUnavailable
 	}
 	route, ok := f.pools[b.PoolID]
@@ -278,7 +319,7 @@ func (f *NativeStock) AuthorizesStockAuthority(authority admission.StockProvider
 // incarnation without re-reading single-use JIT metadata or issuing a second
 // CREATE. Unreconcilable attempts stay charged and blocked.
 func (f *NativeStock) RecoverStockProviderCreate(ctx context.Context, b common.BootstrapInstance, authority admission.StockProviderAuthority) (admission.GuardedStockCreateRecord, error) {
-	if f == nil || !f.guarded || f.RuntimeOriginalPreparationRequired() || f.store.CheckGuardedStockTier1Journal(ctx) != nil {
+	if f == nil || !f.guarded || f.checkAuthority(ctx) != nil || f.store.CheckGuardedStockTier1Journal(ctx) != nil {
 		return admission.GuardedStockCreateRecord{}, ErrUnavailable
 	}
 	route, ok := f.pools[b.PoolID]

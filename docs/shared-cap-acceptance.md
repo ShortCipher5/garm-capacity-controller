@@ -173,3 +173,11 @@ Stop and preserve outstanding charges if a second grant can escape the cap,
 any authority, owner epoch, chronology, original runner/kernel/storage identity
 or receipt is missing or contradictory, or the exact charge cannot be
 reconciled. Keep fixture, installed, and production claims separate.
+
+## Tier 1 production writer service
+
+For the separately operated active v33 Tier 1 writer service
+(`cmd/capacity-tier1-writer`), canonical ledger ownership, v32 -> v33 migration
+and activation, stateless active gateway startup, operator pause/handover
+controls, and expected refusals, see
+[tier1-production-writer.md](tier1-production-writer.md).

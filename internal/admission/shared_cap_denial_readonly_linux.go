@@ -49,7 +49,7 @@ func (s *SQLiteStore) ObserveSharedGroupCapDenialReadOnly(ctx context.Context, c
 	var out SharedGroupCapReadOnlyObservation
 	var denied bool
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		if err := requireOfflineBroker(tx); err != nil {
+		if err := s.requireBrokerAuthority(tx); err != nil {
 			return err
 		}
 		config, ready, epoch, _, err := sqliteMetadata(tx)

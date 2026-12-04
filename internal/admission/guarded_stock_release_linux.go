@@ -59,7 +59,7 @@ type GuardedStockReleaseResult struct {
 // Duplicate, stale, or mismatched proof never releases a second slot or any
 // other reservation.
 func (s *SQLiteStore) ReleaseGuardedOriginalStockRunner(ctx context.Context, authority StockProviderAuthority, handle stockhandle.Handle, proof nativeretained.PhysicalProofObservation, expectedGroupID ...string) (GuardedStockReleaseResult, error) {
-	if s == nil || ctx == nil || ctx.Err() != nil || s.RuntimeLineageBound() || handle.String() == "" || len(expectedGroupID) > 1 {
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() || handle.String() == "" || len(expectedGroupID) > 1 {
 		return GuardedStockReleaseResult{}, ErrStockRelease
 	}
 	if !proof.Valid() {
@@ -82,7 +82,7 @@ func (s *SQLiteStore) ReleaseGuardedOriginalStockRunner(ctx context.Context, aut
 
 	var out GuardedStockReleaseResult
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		if !preparedGuardedStockTier1(tx) {
+		if !s.preparedGuardedTier1ForStore(tx) {
 			return ErrStockRelease
 		}
 		config, ready, epoch, _, err := sqliteMetadata(tx)
@@ -261,6 +261,47 @@ VALUES(?,?,?,?,?,?,?,?,?,?)`,
 		if err := sqliteAudit(tx, guardedStockReleaseAudit, record.RequestKey, at); err != nil {
 			return err
 		}
+		if s.ActiveTier1WriterBound() {
+			var auditSeq int64
+			if err := tx.QueryRow("SELECT max(sequence) FROM audit").Scan(&auditSeq); err != nil {
+				return err
+			}
+			var gen uint64
+			if err := tx.QueryRow("SELECT generation FROM tier1_writer_authority WHERE id=1").Scan(&gen); err != nil {
+				return ErrTier1WriterAuthority
+			}
+			releaseOpID := evidenceDigest([]byte("tier1-active-release-op/v1\x00" + record.RequestKey + "\x00" + digest))
+			activePayload := string(encoded)
+			if len(activePayload) > 8192 {
+				compact, mErr := json.Marshal(map[string]any{
+					"handle":            handle.String(),
+					"request_key":       record.RequestKey,
+					"permit_id":         record.PermitID,
+					"group_id":          groupID,
+					"owner_incarnation": physical.OwnerIncarnation,
+					"resource_id":       physical.ResourceID,
+					"dataset_guid":      physical.DatasetGUID,
+					"proof_digest":      digest,
+					"writer_generation": gen,
+					"operation_id":      releaseOpID,
+				})
+				if mErr != nil {
+					return ErrStockRelease
+				}
+				activePayload = string(compact)
+			}
+			activeHash := evidenceDigest([]byte("tier1-active-release/v1\x00" + handle.String() + "\x00" + activePayload))
+			if _, err := tx.Exec(
+				`INSERT INTO tier1_active_releases(
+ handle,request_key,permit_id,owner_incarnation,owner_scope_sha256,group_id,
+ writer_generation,operation_id,proof_digest,payload,payload_hash,record_sequence
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+				handle.String(), record.RequestKey, record.PermitID, physical.OwnerIncarnation, physical.OwnerScopeSHA256, groupID,
+				gen, releaseOpID, digest, activePayload, activeHash, auditSeq,
+			); err != nil {
+				return err
+			}
+		}
 		out = GuardedStockReleaseResult{
 			Release:          Release{Request: plan.Request, AbsenceDigest: digest, ReleasedAt: at},
 			Handle:           handle,
@@ -297,13 +338,13 @@ func guardedPhysicalProofFresh(d nativeretained.PhysicalProofDescriptor, observe
 // transaction so lost-ACK DeleteInstance retries can converge idempotently
 // without ever releasing a second slot.
 func (s *SQLiteStore) LookupGuardedOriginalStockRelease(ctx context.Context, authority StockProviderAuthority, handle stockhandle.Handle) (GuardedStockReleaseResult, bool, error) {
-	if s == nil || ctx == nil || ctx.Err() != nil || s.RuntimeLineageBound() || handle.String() == "" {
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() || handle.String() == "" {
 		return GuardedStockReleaseResult{}, false, ErrStockRelease
 	}
 	var out GuardedStockReleaseResult
 	var found bool
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		if !preparedGuardedStockTier1(tx) {
+		if !s.preparedGuardedTier1ForStore(tx) {
 			return ErrStockRelease
 		}
 		physical, err := guardedStockPhysicalBindingTx(tx, authority, handle)

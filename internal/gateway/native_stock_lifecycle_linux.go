@@ -50,7 +50,7 @@ func classifyGuardedLifecycleError(err error) NativeStockBlockedReason {
 // fallback handles fail closed with ErrPolicy; owner loss or same-name
 // replacements fail closed with ErrUnavailable (never ErrNotFound).
 func (f *NativeStock) GetStockProvider(ctx context.Context, rawHandle string, authority admission.StockProviderAuthority) (common.ProviderInstance, error) {
-	if f == nil || !f.guarded || f.RuntimeOriginalPreparationRequired() || f.store.CheckGuardedStockTier1Journal(ctx) != nil {
+	if f == nil || !f.guarded || f.checkAuthority(ctx) != nil || f.store.CheckGuardedStockTier1Journal(ctx) != nil {
 		return common.ProviderInstance{}, ErrUnavailable
 	}
 	route, ok := f.pools[authority.PoolID]
@@ -104,7 +104,7 @@ func (f *NativeStock) GetStockProvider(ctx context.Context, rawHandle string, au
 // If any host owner or active runner cannot be authenticated, ListStockProvider
 // fails closed with ErrUnavailable rather than returning a partial or empty list.
 func (f *NativeStock) ListStockProvider(ctx context.Context, authority admission.StockProviderAuthority) ([]common.ProviderInstance, error) {
-	if f == nil || !f.guarded || f.RuntimeOriginalPreparationRequired() || f.store.CheckGuardedStockTier1Journal(ctx) != nil {
+	if f == nil || !f.guarded || f.checkAuthority(ctx) != nil || f.store.CheckGuardedStockTier1Journal(ctx) != nil {
 		return nil, ErrUnavailable
 	}
 	route, ok := f.pools[authority.PoolID]
@@ -161,7 +161,7 @@ func (f *NativeStock) ListStockProvider(ctx context.Context, authority admission
 // release, returning an explicit operator-facing blocked reason whenever it
 // refuses to release the slot.
 func (f *NativeStock) DeleteStockProviderWithReason(ctx context.Context, rawHandle string, authority admission.StockProviderAuthority) (DeletionReceipt, NativeStockBlockedReason, error) {
-	if f == nil || !f.guarded || f.RuntimeOriginalPreparationRequired() || f.store.CheckGuardedStockTier1Journal(ctx) != nil {
+	if f == nil || !f.guarded || f.checkAuthority(ctx) != nil || f.store.CheckGuardedStockTier1Journal(ctx) != nil {
 		return DeletionReceipt{}, NativeStockBlockedPhysicalProof, ErrUnavailable
 	}
 	route, ok := f.pools[authority.PoolID]

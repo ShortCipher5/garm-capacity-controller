@@ -39,12 +39,12 @@ type GuardedRunnerDrainInspection struct {
 // retirement-intent state for one opaque original stock handle in a single
 // read-only SQLite transaction.
 func (s *SQLiteStore) InspectGuardedRunnerDrain(ctx context.Context, authority StockProviderAuthority, handle stockhandle.Handle) (GuardedRunnerDrainInspection, error) {
-	if s == nil || ctx == nil || ctx.Err() != nil || s.RuntimeLineageBound() || handle.String() == "" {
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() || handle.String() == "" {
 		return GuardedRunnerDrainInspection{}, ErrStockDeleteIdentity
 	}
 	var out GuardedRunnerDrainInspection
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		if !preparedGuardedStockTier1(tx) {
+		if !s.preparedGuardedTier1ForStore(tx) {
 			return ErrStockDeleteIdentity
 		}
 		physical, err := guardedStockPhysicalBindingTx(tx, authority, handle)

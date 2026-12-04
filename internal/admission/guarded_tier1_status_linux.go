@@ -64,12 +64,12 @@ type GuardedTier1StatusReport struct {
 // ListActiveGuardedStockBindings returns all non-released, non-cancelled
 // GuardedStockPhysicalBinding records for authority in deterministic order.
 func (s *SQLiteStore) ListActiveGuardedStockBindings(ctx context.Context, authority StockProviderAuthority) ([]GuardedStockPhysicalBinding, error) {
-	if s == nil || ctx == nil || ctx.Err() != nil || s.RuntimeLineageBound() {
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() {
 		return nil, ErrGuardedStockCreate
 	}
 	var out []GuardedStockPhysicalBinding
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		if !preparedGuardedStockTier1(tx) {
+		if !s.preparedGuardedTier1ForStore(tx) {
 			return ErrGuardedStockCreate
 		}
 		rows, err := tx.Query("SELECT handle FROM guarded_stock_physical_bindings ORDER BY record_sequence ASC")
@@ -143,7 +143,7 @@ func nativeUnmarshalHandle(raw string, out *StockCreateHandleRecord) error {
 // all Tier 1 owner epochs, shared-group runner charges, and explicit per-runner
 // blocked or released states without mutating the ledger or contacting hosts.
 func (s *SQLiteStore) InspectGuardedTier1Status(ctx context.Context) (GuardedTier1StatusReport, error) {
-	if s == nil || ctx == nil || ctx.Err() != nil || s.RuntimeLineageBound() {
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() {
 		return GuardedTier1StatusReport{}, ErrNativeOwnerFence
 	}
 	report := GuardedTier1StatusReport{
@@ -151,7 +151,7 @@ func (s *SQLiteStore) InspectGuardedTier1Status(ctx context.Context) (GuardedTie
 		GroupLimits:  map[string]int64{},
 	}
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		if !preparedGuardedStockTier1(tx) {
+		if !s.preparedGuardedTier1ForStore(tx) {
 			return ErrNativeOwnerFence
 		}
 		cfg, ready, epoch, _, err := sqliteMetadata(tx)

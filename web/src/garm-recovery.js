@@ -37,7 +37,14 @@ export function canResolvePendingPoolWrite(snapshot) {
 const requiresOriginalPoolReceipt = snapshot => snapshot?.write_blocked === true &&
   snapshot.pending?.kind === "pool" && snapshot.pending.original_receipt_required === true;
 
-export function pendingWriteRecoveryGuidance(snapshot) {
+export function pendingWriteRecoveryGuidance(snapshot, { unavailable = false } = {}) {
+  if (unavailable) {
+    const guidance = "Earlier journal details are not current evidence. Keep writes blocked and refresh Garm settings before choosing a recovery action.";
+    if (requiresOriginalPoolReceipt(snapshot)) {
+      return `${guidance} The earlier status required an independently verified result for the original request. A matching settings read or resending the request cannot settle it.`;
+    }
+    return guidance;
+  }
   const registrationReason = registrationOriginReason(snapshot);
   if (registrationReason) return registrationOriginGuidance[registrationReason];
   if (requiresOriginalPoolReceipt(snapshot)) {

@@ -124,7 +124,7 @@ func validKernelInode(v uint64) bool {
 // BindGuardedStockCreateIntent persists the durable operation/request identity
 // BEFORE POST /v1/native/executions is sent to the execution owner.
 func (s *SQLiteStore) BindGuardedStockCreateIntent(ctx context.Context, permit DispatchPermit, domainBindingSequence int64, authority StockProviderAuthority, commandDigest, stockSourceIdentity, stockInstanceID string, runnerID int64) (GuardedStockCreateIntent, error) {
-	if s == nil || ctx == nil || ctx.Err() != nil || s.RuntimeLineageBound() ||
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() ||
 		permit.key == "" || permit.id == "" || domainBindingSequence <= 0 ||
 		!bindingFingerprint(commandDigest) || !bindingFingerprint(stockSourceIdentity) ||
 		!stockCreateHandleUUID(stockInstanceID) || runnerID <= 0 {
@@ -132,7 +132,7 @@ func (s *SQLiteStore) BindGuardedStockCreateIntent(ctx context.Context, permit D
 	}
 	var out GuardedStockCreateIntent
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		if !preparedGuardedStockTier1(tx) {
+		if !s.preparedGuardedTier1ForStore(tx) {
 			return ErrGuardedStockCreate
 		}
 		epoch, err := nativeOwnerEpochRecordTx(tx, domainBindingSequence)
@@ -267,7 +267,7 @@ FROM guarded_stock_create_intents WHERE request_key=?`, requestKey).Scan(
 }
 
 func (s *SQLiteStore) recordGuardedStockPhysicalBindingTx(tx *sql.Tx, authority StockProviderAuthority, handleRecord StockCreateHandleRecord, observation nativeidentity.PhysicalIdentityObservation, existingOnly bool, out *GuardedStockPhysicalBinding) error {
-	if !preparedGuardedStockTier1(tx) || handleRecord.Handle.String() == "" || handleRecord.Authority != authority {
+	if !s.preparedGuardedTier1ForStore(tx) || handleRecord.Handle.String() == "" || handleRecord.Authority != authority {
 		return ErrGuardedStockCreate
 	}
 	intent, err := guardedStockCreateIntentTx(tx, handleRecord.RequestKey)
@@ -436,7 +436,7 @@ FROM guarded_stock_physical_bindings WHERE handle=?`, handle.String()).Scan(
 }
 
 func (s *SQLiteStore) confirmGuardedStockCreateTx(tx *sql.Tx, authority StockProviderAuthority, permit DispatchPermit, receipt DispatchReceipt, physicalObs nativeidentity.PhysicalIdentityObservation, allowUnknownRecovery bool) (GuardedStockCreateRecord, error) {
-	if !preparedGuardedStockTier1(tx) || receipt.State != "confirmed" || !validDispatchOutcome(permit, receipt) {
+	if !s.preparedGuardedTier1ForStore(tx) || receipt.State != "confirmed" || !validDispatchOutcome(permit, receipt) {
 		return GuardedStockCreateRecord{}, ErrGuardedStockCreate
 	}
 	intent, err := guardedStockCreateIntentTx(tx, permit.key)
@@ -510,7 +510,7 @@ WHERE mark.kind=? AND mark.request_key=?`, offlineStockConfirmationAudit, permit
 // confirmation, opaque handle, versioned identity receipt, and physical
 // kernel/storage binding. Any uncertainty preserves a charged, blocked state.
 func (s *SQLiteStore) ExecuteGuardedStockDispatch(ctx context.Context, plan ExecutionPlan, binding HostBinding, authority StockProviderAuthority, commandDigest string, execute func(context.Context, DispatchPermit) (GuardedDispatchOutcome, error)) (GuardedStockCreateRecord, error) {
-	if s == nil || ctx == nil || ctx.Err() != nil || s.RuntimeLineageBound() || execute == nil {
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() || execute == nil {
 		return GuardedStockCreateRecord{}, ErrGuardedStockCreate
 	}
 	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
@@ -590,7 +590,7 @@ func (s *SQLiteStore) ExecuteGuardedStockDispatch(ctx context.Context, plan Exec
 // read-only transaction to distinguish a fresh first CREATE from a committed,
 // in-flight recoverable, or permanently blocked attempt without any host call.
 func (s *SQLiteStore) ClassifyGuardedStockCreate(ctx context.Context, key string, authority StockProviderAuthority, commandDigest string) (GuardedStockCreateAttempt, GuardedStockCreateRecord, GuardedStockCreateIntent, error) {
-	if s == nil || ctx == nil || ctx.Err() != nil || s.RuntimeLineageBound() ||
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() ||
 		!bindingFingerprint(key) || !bindingFingerprint(commandDigest) {
 		return GuardedStockCreateBlocked, GuardedStockCreateRecord{}, GuardedStockCreateIntent{}, ErrGuardedStockCreate
 	}
@@ -599,7 +599,7 @@ func (s *SQLiteStore) ClassifyGuardedStockCreate(ctx context.Context, key string
 	var record GuardedStockCreateRecord
 	var intent GuardedStockCreateIntent
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		if !preparedGuardedStockTier1(tx) {
+		if !s.preparedGuardedTier1ForStore(tx) {
 			return ErrGuardedStockCreate
 		}
 		var cancelled bool
@@ -674,7 +674,7 @@ OR EXISTS(SELECT 1 FROM guarded_stock_create_intents WHERE request_key=?)`, key,
 // physical-incarnation receipts from the SAME live owner incarnation. It never
 // creates a new permit or issues any host mutation.
 func (s *SQLiteStore) ConfirmRecoveredGuardedStockCreate(ctx context.Context, plan ExecutionPlan, binding HostBinding, authority StockProviderAuthority, commandDigest string, physical nativeidentity.PhysicalIdentityObservation) (GuardedStockCreateRecord, error) {
-	if s == nil || ctx == nil || ctx.Err() != nil || s.RuntimeLineageBound() || !physical.Valid() {
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() || !physical.Valid() {
 		return GuardedStockCreateRecord{}, ErrGuardedStockCreate
 	}
 	origin := stockProviderOrigin{Authority: authority, CommandDigest: commandDigest}
@@ -687,7 +687,7 @@ func (s *SQLiteStore) ConfirmRecoveredGuardedStockCreate(ctx context.Context, pl
 	r := physical.Record()
 	var out GuardedStockCreateRecord
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		if !preparedGuardedStockTier1(tx) {
+		if !s.preparedGuardedTier1ForStore(tx) {
 			return ErrGuardedStockCreate
 		}
 		storedPlan, err := executionPlanRecord(tx, plan.Request.Key)
@@ -722,11 +722,11 @@ func (s *SQLiteStore) ConfirmRecoveredGuardedStockCreate(ctx context.Context, pl
 // dispatch to 'unknown' when reconnect recovery determines the in-flight attempt
 // cannot be completed without mutating, keeping the reservation charged.
 func (s *SQLiteStore) MarkGuardedStockCreateUnresolved(ctx context.Context, requestKey string) error {
-	if s == nil || ctx == nil || ctx.Err() != nil || s.RuntimeLineageBound() || !bindingFingerprint(requestKey) {
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() || !bindingFingerprint(requestKey) {
 		return ErrGuardedStockCreate
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		if !preparedGuardedStockTier1(tx) {
+		if !s.preparedGuardedTier1ForStore(tx) {
 			return ErrGuardedStockCreate
 		}
 		intent, err := guardedStockCreateIntentTx(tx, requestKey)
@@ -747,12 +747,12 @@ func (s *SQLiteStore) MarkGuardedStockCreateUnresolved(ctx context.Context, requ
 // LookupGuardedStockPhysicalBinding reads and re-validates the committed
 // physical kernel/storage binding for one opaque stock handle in a read-only tx.
 func (s *SQLiteStore) LookupGuardedStockPhysicalBinding(ctx context.Context, authority StockProviderAuthority, handle stockhandle.Handle) (GuardedStockPhysicalBinding, error) {
-	if s == nil || ctx == nil || ctx.Err() != nil || s.RuntimeLineageBound() || handle.String() == "" {
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() || handle.String() == "" {
 		return GuardedStockPhysicalBinding{}, ErrGuardedStockCreate
 	}
 	var out GuardedStockPhysicalBinding
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		if !preparedGuardedStockTier1(tx) {
+		if !s.preparedGuardedTier1ForStore(tx) {
 			return ErrGuardedStockCreate
 		}
 		var err error
@@ -768,14 +768,14 @@ func (s *SQLiteStore) LookupGuardedStockPhysicalBinding(ctx context.Context, aut
 // LookupGuardedExecutionPlan reads and re-validates the stored ExecutionPlan and
 // NativeExecutionEnvelope for an admitted guarded CREATE request in a read-only tx.
 func (s *SQLiteStore) LookupGuardedExecutionPlan(ctx context.Context, requestKey string, authority StockProviderAuthority, commandDigest string) (ExecutionPlan, NativeExecutionEnvelope, error) {
-	if s == nil || ctx == nil || ctx.Err() != nil || s.RuntimeLineageBound() || !bindingFingerprint(requestKey) || !bindingFingerprint(commandDigest) {
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() || !bindingFingerprint(requestKey) || !bindingFingerprint(commandDigest) {
 		return ExecutionPlan{}, NativeExecutionEnvelope{}, ErrGuardedStockCreate
 	}
 	origin := stockProviderOrigin{Authority: authority, CommandDigest: commandDigest}
 	var plan ExecutionPlan
 	var env NativeExecutionEnvelope
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		if !preparedGuardedStockTier1(tx) {
+		if !s.preparedGuardedTier1ForStore(tx) {
 			return ErrGuardedStockCreate
 		}
 		var err error

@@ -57,7 +57,7 @@ func (c *Coordinator) bindOrVerifyOwnerEpoch(ctx context.Context, fence *Custodi
 	if c == nil || c.store == nil || ctx == nil || ctx.Err() != nil {
 		return ErrConfiguration
 	}
-	if c.store.RuntimeLineageBound() {
+	if storeRefusedForNative(c.store) {
 		return ErrUnqualified
 	}
 	if err := c.store.CheckGuardedStockTier1Journal(ctx); err != nil {
