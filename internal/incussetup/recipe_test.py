@@ -210,6 +210,23 @@ class RecipeTests(unittest.TestCase):
                 (known, paths.__getitem__, Mock(side_effect=[0, 1, 1, 2]))):
             self.assertIsNone(recipe.scoped_bridge_apt_hint(root, "6.0.4", source, observe, fetch, clock))
 
+    def test_bridge_review_identity_is_withheld_on_drift_or_missing_architecture(self):
+        paths, _ = pristine_host_api()
+        root = paths[""]
+        root["environment"]["certificate_fingerprint"] = "a" * 64
+        state = lambda: ("pristine_missing_dnsmasq", "6.0.4")
+        arch = lambda: "amd64"
+        identity = recipe.scoped_bridge_review_identity
+        self.assertEqual(identity(root, "6.0.4", arch, state, paths.__getitem__, lambda: 0),
+                         {"server_certificate_sha256": "a" * 64, "native_architecture": "amd64"})
+        changed = dict(root, environment=dict(root["environment"], certificate_fingerprint="b" * 64))
+        for reader, observe, fetch, clock in (
+                (arch, state, lambda _: changed, lambda: 0),
+                (arch, lambda: ("configured", "6.0.4"), paths.__getitem__, lambda: 0),
+                (arch, state, paths.__getitem__, Mock(side_effect=[0, 2])),
+                (Mock(side_effect=recipe.Unknown()), state, paths.__getitem__, lambda: 0)):
+            self.assertIsNone(identity(root, "6.0.4", reader, observe, fetch, clock))
+
     def test_inspect_wire_hint_is_not_an_apply_result(self):
         paths, _ = pristine_host_api()
         paths[""]["environment"]["certificate_fingerprint"] = "a" * 64
@@ -220,6 +237,7 @@ class RecipeTests(unittest.TestCase):
               patch.object(recipe.os.path, "exists", return_value=True),
               patch.object(recipe, "api", side_effect=paths.__getitem__),
               patch.object(shutil, "which", return_value=None),
+              patch.object(recipe, "native_package_architecture", return_value="amd64") as arch,
               patch.object(recipe, "read_bridge_apt_hint", return_value=hint) as read):
             with contextlib.redirect_stdout(io.StringIO()) as stdout:
                 recipe.main(["inspect", "", "", nonce])
@@ -229,14 +247,21 @@ class RecipeTests(unittest.TestCase):
             self.assertEqual(report["nonce"], nonce)
             self.assertIs(report["placement_eligible"], False)
             self.assertNotIn("review_digest", report)
-            self.assertNotIn("server_certificate_sha256", report)
+            self.assertEqual(report["server_certificate_sha256"], "a" * 64)
+            self.assertEqual(report["native_architecture"], "amd64")
+            arch.assert_called_once_with()
+            arch.reset_mock()
             read.assert_called_once_with()
             read.reset_mock()
             with (patch.object(recipe, "apply", return_value=("changed", "pristine_missing_dnsmasq", "6.0.4")),
                   contextlib.redirect_stdout(io.StringIO()) as stdout):
                 recipe.main(["apply", "pristine", "6.0.4", nonce])
-            self.assertNotIn("bridge_apt_hint", json.loads(stdout.getvalue()))
+            report = json.loads(stdout.getvalue())
+            self.assertNotIn("bridge_apt_hint", report)
+            self.assertNotIn("server_certificate_sha256", report)
+            self.assertNotIn("native_architecture", report)
             read.assert_not_called()
+            arch.assert_not_called()
 
     def test_configured_nondefault_pool_preserved(self):
         server={"auth":"trusted","environment":{"server":"incus","server_version":"7.0.2","server_clustered":False},"config":{}}

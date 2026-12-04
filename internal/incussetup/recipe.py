@@ -252,6 +252,42 @@ def scoped_bridge_apt_hint(server, version, source, observe, fetch, clock):
         return None
 
 
+def native_package_architecture():
+    # Fixed read-only local query, independent of the unverified apt candidate.
+    p = subprocess.run(["/usr/bin/dpkg", "--print-architecture"], env=ENV,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, timeout=2, check=False)
+    if p.returncode != 0 or not 0 < len(p.stdout) <= 33:
+        raise Unknown()
+    raw = p.stdout.decode("ascii")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}\n", raw):
+        raise Unknown()
+    arch = raw[:-1]
+    if arch in ("all", "any", "native", "source"):
+        raise Unknown()
+    return arch
+
+
+def scoped_bridge_review_identity(server, version, architecture, observe, fetch, clock):
+    # Read the native architecture only inside an exact pristine observation;
+    # a stale state or a different daemon never earns a review binding.
+    deadline = clock() + 2
+    try:
+        fingerprint = bridge_apt_daemon_fingerprint(server, version)
+        if fingerprint is None or fingerprint == "0" * 64:
+            return None
+        arch = architecture()
+        if clock() >= deadline or observe() != ("pristine_missing_dnsmasq", version):
+            return None
+        if clock() >= deadline or bridge_apt_daemon_fingerprint(fetch(""), version) != fingerprint:
+            return None
+        if clock() >= deadline:
+            return None
+        return {"server_certificate_sha256": fingerprint, "native_architecture": arch}
+    except Exception:
+        return None
+
+
 def run(argv, env=None):
     subprocess.run(argv, env=env or ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL, timeout=240, check=True)
@@ -492,12 +528,15 @@ def main(args):
     if mode not in ("inspect", "apply") or not re.fullmatch("[a-f0-9]{64}", nonce):
         raise Unknown()
     bridge_hint = None
+    bridge_identity = None
     if mode == "inspect":
-        def observe_bridge_hint(server, version):
-            nonlocal bridge_hint
+        def observe_bridge(server, version):
+            nonlocal bridge_hint, bridge_identity
             bridge_hint = scoped_bridge_apt_hint(server, version, read_bridge_apt_hint,
                                                  inspect, api, time.monotonic)
-        result = ("observed", *inspect(observe_bridge_hint))
+            bridge_identity = scoped_bridge_review_identity(server, version, native_package_architecture,
+                                                             inspect, api, time.monotonic)
+        result = ("observed", *inspect(observe_bridge))
     else:
         if expected not in ("missing", "pristine", "configured") or not re.fullmatch(r"[0-9a-zA-Z.+:~-]{0,80}", expected_version):
             raise Unknown()
@@ -505,6 +544,8 @@ def main(args):
     reply = dict(zip(("outcome", "state", "server_version"), result))
     if bridge_hint is not None:
         reply["bridge_apt_hint"] = bridge_hint
+    if bridge_identity is not None:
+        reply.update(bridge_identity)
     if result[1] == "configured":
         env = api("")["environment"]
         fingerprint = env.get("certificate_fingerprint", "")

@@ -66,14 +66,15 @@ func (h BridgeAPTHint) valid() bool {
 }
 
 type Report struct {
-	BridgeAPTHint *BridgeAPTHint `json:"bridge_apt_hint,omitempty"`
-	DaemonLeaf    []byte         `json:"-"`
-	Certificate   string         `json:"server_certificate_sha256,omitempty"`
-	Outcome       string         `json:"outcome"`
-	State         string         `json:"state"`
-	Version       string         `json:"server_version"`
-	Nonce         string         `json:"nonce"`
-	Eligible      *bool          `json:"placement_eligible"`
+	NativeArchitecture string         `json:"native_architecture,omitempty"`
+	BridgeAPTHint      *BridgeAPTHint `json:"bridge_apt_hint,omitempty"`
+	DaemonLeaf         []byte         `json:"-"`
+	Certificate        string         `json:"server_certificate_sha256,omitempty"`
+	Outcome            string         `json:"outcome"`
+	State              string         `json:"state"`
+	Version            string         `json:"server_version"`
+	Nonce              string         `json:"nonce"`
+	Eligible           *bool          `json:"placement_eligible"`
 }
 
 func (t Target) Valid() bool {
@@ -93,12 +94,24 @@ func (r Report) valid(mode, nonce string) bool {
 	if r.Nonce != nonce || r.Eligible == nil || *r.Eligible || len(r.Version) > 80 || (r.State != "missing" && r.Version != "" && !simpleVersion.MatchString(r.Version)) {
 		return false
 	}
-	if r.State == "configured" {
+	// These optional fields are useful only as a pair on a read-only,
+	// pristine missing-helper report. Their absence preserves diagnosis,
+	// but cannot establish the identity required for a package review.
+	bridgeIdentity := mode == "inspect" && r.State == "pristine_missing_dnsmasq" &&
+		(r.Certificate != "" || r.NativeArchitecture != "")
+	if r.State == "configured" || bridgeIdentity {
 		raw, e := hex.DecodeString(r.Certificate)
 		if e != nil || len(raw) != 32 || hex.EncodeToString(raw) != r.Certificate {
 			return false
 		}
 	} else if r.Certificate != "" {
+		return false
+	}
+	if bridgeIdentity {
+		if !bridgeInputNativeArchitecture(r.NativeArchitecture) || !bridgeCanonicalSHA256(r.Certificate) {
+			return false
+		}
+	} else if r.NativeArchitecture != "" {
 		return false
 	}
 	switch r.State {
