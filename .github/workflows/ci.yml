@@ -38,7 +38,7 @@ jobs:
         working-directory: deploy/runtime/protected-guest
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python3 -B -m unittest -v test_assemble test_preflight_artifacts test_elf_diagnostic test_stage_runner test_runner_runtime_metadata test_debian_input_lock test_runner_layout_v3 test_debian_index_compare test_debian_suite_evidence test_debian_bridge_dependency_input test_runner_oci_diff_ids
+        run: python3 -B -m unittest -v test_assemble test_preflight_artifacts test_elf_diagnostic test_stage_runner test_runner_runtime_metadata test_debian_input_lock test_runner_layout_v3 test_debian_index_compare test_debian_suite_evidence test_debian_bridge_dependency_input test_sqv_primary_signers test_runner_oci_diff_ids
       - run: go vet ./...
       - run: go test -race -count=1 ./...
       - name: Verify review-only Worker phase and point fixtures (no installed Worker)
