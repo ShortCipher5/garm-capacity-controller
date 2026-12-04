@@ -16,7 +16,7 @@ import sys
 
 PLATFORM = "linux/amd64"
 TARGETS = ("gateway", "stock-ingress")
-SOURCE_SHA256 = "0236075e53f5ac1fe8e8f4d0d3489ba0dbd31766823e6c89c9692f9a59815b26"
+SOURCE_SHA256 = "02d1a4533f6381b93df70bcc7a646bd646e00def181171fa3634186d0c2a4d19"
 ANCHORS = {
     "frontend": ("# syntax=docker/dockerfile:1", "# syntax=docker.io/docker/dockerfile@{}"),
     "node": (
@@ -24,7 +24,7 @@ ANCHORS = {
         "FROM --platform=linux/amd64 docker.io/library/node@{} AS web-build",
     ),
     "go": (
-        "FROM golang:1.26.10-bookworm AS go-build",
+        "FROM golang:1.26.11-bookworm AS go-build",
         "FROM --platform=linux/amd64 docker.io/library/golang@{} AS go-build",
     ),
     "debian": (

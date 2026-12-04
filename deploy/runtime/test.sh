@@ -45,7 +45,7 @@ python3 - "$work/locked.Dockerfile" "$results/base-images.json" <<'PY'
 import json, pathlib, re, subprocess, sys
 text = pathlib.Path('Dockerfile').read_text()
 locks = {}
-reviewed = {'node:22.23.4-bookworm-slim', 'golang:1.26.10-bookworm', 'debian:bookworm-slim'}
+reviewed = {'node:22.23.4-bookworm-slim', 'golang:1.26.11-bookworm', 'debian:bookworm-slim'}
 aliases, external = set(), set()
 for line in text.splitlines():
     if not re.match(r'(?i)^\s*from(?:\s|$)', line):

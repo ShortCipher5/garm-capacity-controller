@@ -10,7 +10,7 @@ COPY web/src ./src
 COPY internal/observerview/dashboard.html internal/observerview/dashboard.js /src/internal/observerview/
 RUN npm test && npm run build
 
-FROM golang:1.26.10-bookworm AS go-build
+FROM golang:1.26.11-bookworm AS go-build
 WORKDIR /src
 ENV GOTOOLCHAIN=local
 COPY go.mod go.sum ./
