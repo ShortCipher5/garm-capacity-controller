@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 
@@ -54,6 +55,7 @@ type executionOwner struct {
 	claims          *ClaimClient
 	quota           *nativequota.Reader
 	pools           *nativequota.PoolReader
+	counters        *ownerCounterBridge
 	mu              sync.Mutex
 	permits         map[string]*ownerExecution
 	names           map[string]bool
@@ -68,6 +70,28 @@ type executionRequest struct {
 // boundary. Both pinned quota and pool readers are mandatory. It never adopts
 // an owner, retries mutations or releases charge from accounting diagnostics.
 func NewExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string) (*http.Server, error) {
+	return newExecutionServer(api, policy, claims, quota, pools, serverTLS, claimTLS, controllerLeaf, nil)
+}
+
+// NewExecutionServerWithCounters builds the same owner service with the
+// default-off advisory counter custody bridge bound to an independently
+// qualified owner-held procfs root. The returned cleanup func permanently
+// revokes and closes all held duplicate workload descriptors. Never alters
+// CREATE/START/STOP/DELETE/release behavior.
+func NewExecutionServerWithCounters(ctx context.Context, api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string, procRoot *os.File) (*http.Server, func(), error) {
+	bridge, err := newOwnerCounterBridge(ctx, policy.DomainID(), policy.Digest(), procRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+	server, err := newExecutionServer(api, policy, claims, quota, pools, serverTLS, claimTLS, controllerLeaf, bridge)
+	if err != nil {
+		bridge.Close()
+		return nil, nil, err
+	}
+	return server, bridge.Close, nil
+}
+
+func newExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string, counters *ownerCounterBridge) (*http.Server, error) {
 	if !policy.Protected() || api == nil || claims == nil || quota == nil || pools == nil || api.PolicyDigest() != policy.Digest() || claims.config.DomainID != policy.DomainID() || claims.config.PolicyDigest != policy.Digest() || fingerprint(claimTLS) != claims.config.OwnerClientLeaf {
 		return nil, ErrControl
 	}
@@ -84,7 +108,7 @@ func NewExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *
 	if api.ClaimOwner() != nil {
 		return nil, ErrControl
 	}
-	owner := &executionOwner{api: api, policy: policy, claims: claims, quota: quota, pools: pools, permits: map[string]*ownerExecution{}, names: map[string]bool{}, steps: map[string]*ownerExecution{}}
+	owner := &executionOwner{api: api, policy: policy, claims: claims, quota: quota, pools: pools, counters: counters, permits: map[string]*ownerExecution{}, names: map[string]bool{}, steps: map[string]*ownerExecution{}}
 	discovery := server.Handler
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -121,6 +145,9 @@ func NewExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *
 }
 func (o *executionOwner) serve(w http.ResponseWriter, r *http.Request) {
 	if o.serveRetirementOperation(w, r) {
+		return
+	}
+	if o.counters != nil && o.counters.serveCounterWindow(w, r) {
 		return
 	}
 	if r.URL.Path == ExecutionPath && r.Method == http.MethodPost {
@@ -311,6 +338,9 @@ func (o *executionOwner) observe(ctx context.Context, execution *ownerExecution,
 				return
 			}
 			execution.guest = guest
+			if o.counters != nil {
+				o.counters.onGuestStarted(ctx, execution.parent, execution.guest, o.api)
+			}
 		}
 	}
 	step.current.Outcome = op.Outcome()
