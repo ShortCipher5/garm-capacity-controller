@@ -45,6 +45,7 @@ type Coordinator struct {
 	binding       admission.NativeDomainBinding
 	poll, timeout time.Duration
 	ownerEpoch    *admission.NativeOwnerEpochBinding
+	grantOwner    *grantOwnerObservationSource
 	custodian     *CustodianFence
 }
 
@@ -97,6 +98,9 @@ func New(ctx context.Context, c Configuration) (*Coordinator, error) {
 	if c.RequireOwnerEpoch || c.Custodian != nil || c.Owner.ExpectedOwnerEpoch != "" || c.Owner.ExpectedOwnerScope != "" {
 		if err := coord.bindOrVerifyOwnerEpoch(ctx, c.Custodian); err != nil {
 			return nil, err
+		}
+		if c.Store.ActiveTier1WriterBound() {
+			coord.grantOwner = newGrantOwnerObservationSource(coord.owner, *coord.ownerEpoch, coord.custodian)
 		}
 	}
 	return coord, nil

@@ -242,6 +242,19 @@ func scopeAuthorized(act admission.Tier1ActivationRecord, auth admission.StockPr
 // serveGatewayLifecycle dispatches gateway-role guarded CREATE, read-only
 // Recover, Get, List, and drained/ZFS-proved Delete through the writer's
 // canonical active NativeStock coordinator.
+func gatewayCreateIdentity(b common.BootstrapInstance, authority admission.StockProviderAuthority) (admission.Tier1GatewayCreateIdentity, error) {
+	if b.PoolID != authority.PoolID {
+		return admission.Tier1GatewayCreateIdentity{}, gateway.ErrPolicy
+	}
+	digest, err := gateway.StockCommandDigest(authority.Controller, authority.ProviderName, b)
+	if err != nil {
+		return admission.Tier1GatewayCreateIdentity{}, err
+	}
+	return admission.Tier1GatewayCreateIdentity{
+		Authority: authority, RunnerName: b.Name, StockCommandDigest: digest,
+	}, nil
+}
+
 func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, role admission.Tier1WriterRole, peerFP string, act admission.Tier1ActivationRecord, auth admission.Tier1WriterAuthorityState) bool {
 	switch r.URL.Path {
 	case RouteGatewayCreate, RouteGatewayRecover, RouteGatewayGet, RouteGatewayList, RouteGatewayDelete:
@@ -281,52 +294,45 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 			writeError(w, http.StatusForbidden, "scope_forbidden", "pool authority not activated")
 			return true
 		}
-		// Hash only stable non-secret CREATE identity fields (never InstanceToken).
-		digest, err := CanonicalRequestDigest("gateway_create", struct {
-			PoolID    string                           `json:"pool_id"`
-			Name      string                           `json:"name"`
-			Flavor    string                           `json:"flavor"`
-			Image     string                           `json:"image"`
-			OSArch    common.OSArch                    `json:"os_arch"`
-			OSType    common.OSType                    `json:"os_type"`
-			Authority admission.StockProviderAuthority `json:"authority"`
-		}{req.Bootstrap.PoolID, req.Bootstrap.Name, req.Bootstrap.Flavor, req.Bootstrap.Image, req.Bootstrap.OSArch, req.Bootstrap.OSType, req.Authority})
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "bad_request", "cannot hash payload")
+		// Use the exact normalized guarded command, not an abbreviated set
+		// of bootstrap fields. This never persists renewable credentials.
+		subject, err := gatewayCreateIdentity(req.Bootstrap, req.Authority)
+		if err != nil || req.Bootstrap.OSType != common.Linux || !req.Bootstrap.JitConfigEnabled ||
+			req.Bootstrap.UserDataOptions.EnableBootDebug || len(req.Bootstrap.UserDataOptions.ExtraPackages) != 0 ||
+			len(req.Bootstrap.SSHKeys) != 0 {
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid guarded CREATE request")
 			return true
 		}
-		// Check operation ledger for exact replay or altered-payload conflict before executing.
-		if respBytes, found, checkErr := s.store.LookupActiveTier1Operation(r.Context(), req.OperationID, req.Generation, role, peerFP, "gateway_create", digest); checkErr != nil {
-			mapAdmissionError(w, checkErr)
+		if req.OperationID != admission.Tier1GatewayCreateOperationID(subject.Authority, subject.RunnerName) {
+			mapAdmissionError(w, admission.ErrTier1OperationConflict)
 			return true
-		} else if found {
-			var prev common.ProviderInstance
-			if json.Unmarshal(respBytes, &prev) != nil {
-				writeError(w, http.StatusServiceUnavailable, "unavailable", "corrupt operation receipt")
-				return true
+		}
+		attempt, err := s.store.BeginActiveTier1GatewayCreate(r.Context(), req.OperationID, req.Generation, peerFP, subject)
+		if err != nil {
+			switch {
+			case errors.Is(err, admission.ErrTier1HistoricalGatewayCreate):
+				writeError(w, http.StatusConflict, "operation_conflict", "original CREATE is recorded; use exact original recovery")
+			case errors.Is(err, admission.ErrUncertain):
+				writeError(w, http.StatusServiceUnavailable, "create_unavailable", "original CREATE outcome unresolved; use exact original recovery")
+			default:
+				mapAdmissionError(w, err)
 			}
-			writeJSON(w, http.StatusOK, GatewayCreateResponse{
-				MutationReceipt: MutationReceipt{OperationID: req.OperationID, Generation: req.Generation, Replayed: true},
-				Instance:        prev,
-			})
 			return true
 		}
 		inst, err := ns.CreateStockProvider(r.Context(), req.Bootstrap, req.Authority)
 		if err != nil {
+			// A lower refusal is not proof dispatch never happened.
+			// Preserve the pending operation across this response or restart.
 			writeError(w, http.StatusServiceUnavailable, "create_unavailable", "guarded CREATE unavailable; charges retained")
 			return true
 		}
-		env := admission.Tier1WriterEnvelope{
-			OperationID: req.OperationID, Generation: req.Generation,
-			Role: role, CallerFingerprint: peerFP, OpKind: "gateway_create", RequestDigest: digest,
-		}
-		_, replayed, seq, recErr := s.store.RecordActiveTier1OperationOutcome(r.Context(), env, inst)
+		seq, recErr := s.store.CompleteActiveTier1GatewayCreate(r.Context(), attempt, inst.ProviderID)
 		if recErr != nil {
 			mapAdmissionError(w, recErr)
 			return true
 		}
 		writeJSON(w, http.StatusOK, GatewayCreateResponse{
-			MutationReceipt: MutationReceipt{OperationID: req.OperationID, Generation: req.Generation, Replayed: replayed, AuditSequence: seq},
+			MutationReceipt: MutationReceipt{OperationID: req.OperationID, Generation: req.Generation, AuditSequence: seq},
 			Instance:        inst,
 		})
 		return true
@@ -349,15 +355,25 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 			writeError(w, http.StatusForbidden, "scope_forbidden", "pool authority not activated")
 			return true
 		}
+		subject, err := gatewayCreateIdentity(req.Bootstrap, req.Authority)
+		if err != nil || admission.Tier1GatewayCreateOperationID(subject.Authority, subject.RunnerName) == "" {
+			writeError(w, http.StatusBadRequest, "bad_request", "invalid guarded recovery request")
+			return true
+		}
 		rec, err := ns.RecoverStockProviderCreate(r.Context(), req.Bootstrap, req.Authority)
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "recovery_unavailable", "guarded CREATE unresolved; charge retained")
 			return true
 		}
+		original := rec.Handle.Handle.String()
+		if original == "" || s.store.ReconcileActiveTier1GatewayCreate(r.Context(), req.Generation, peerFP, subject, original) != nil {
+			writeError(w, http.StatusServiceUnavailable, "recovery_unavailable", "exact CREATE outcome unresolved; charge retained")
+			return true
+		}
 		writeJSON(w, http.StatusOK, GatewayRecoverResponse{
 			Generation: auth.Generation,
 			Record:     rec,
-			Handle:     rec.Handle.Handle.String(),
+			Handle:     original,
 		})
 		return true
 

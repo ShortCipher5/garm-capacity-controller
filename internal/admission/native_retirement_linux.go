@@ -207,6 +207,9 @@ func (s *SQLiteStore) ClaimNativeRetirement(ctx context.Context, owner NativeOwn
 		return out, ErrRetirementAuthority
 	}
 	e := s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := s.requireCurrentTier1NativeClaim(tx, owner); err != nil {
+			return err
+		}
 		v, hash, e := nativeRetirementIntent(tx, permit)
 		if e != nil || hash != intentDigest {
 			return ErrRetirementAuthority

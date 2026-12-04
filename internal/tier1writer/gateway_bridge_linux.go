@@ -58,7 +58,10 @@ func (b *GatewayStockBridge) CreateStockProvider(ctx context.Context, boot commo
 	if err != nil {
 		return common.ProviderInstance{}, gateway.ErrUnavailable
 	}
-	opID := DeterministicOperationID("gw-create", authority.Controller+"\x00"+authority.PoolID+"\x00"+boot.Name)
+	opID := admission.Tier1GatewayCreateOperationID(authority, boot.Name)
+	if opID == "" {
+		return common.ProviderInstance{}, gateway.ErrPolicy
+	}
 	resp, err := b.client.CreateStockProvider(ctx, opID, gen, boot, authority)
 	if err != nil {
 		return common.ProviderInstance{}, gateway.ErrUnavailable

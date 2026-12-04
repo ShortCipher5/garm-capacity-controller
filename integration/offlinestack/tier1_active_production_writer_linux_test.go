@@ -124,6 +124,10 @@ func (p *activeStackPKI) mint(t *testing.T, cn string, client bool) (*tls.Config
 // the canonical SQLite ledger. Every execution, create, bootstrap, start, and
 // retirement claim is authenticated over real TLS 1.3 mTLS RPC against
 // tier1writer.Server's /v1/native/claims* endpoints.
+type activeBlockedProofRead struct {
+	permit, claim, operation, resource string
+}
+
 type activeRPCOwner struct {
 	t                  *testing.T
 	mu                 sync.Mutex
@@ -138,6 +142,7 @@ type activeRPCOwner struct {
 	deleteACKDrops     int
 	blockedProofPermit string
 	blockedProofReads  int
+	lastBlockedProof   activeBlockedProofRead
 	replacementUUID    map[string]string
 	replacementGen     map[string]string
 	execs              map[string]*tier1ExecState
@@ -563,6 +568,10 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			if o.blockedProofPermit != "" && st.deleteClaim.PermitID == o.blockedProofPermit {
 				o.blockedProofReads++
+				o.lastBlockedProof = activeBlockedProofRead{
+					permit: st.deleteClaim.PermitID, claim: claimID,
+					operation: st.deleteOpID, resource: st.retireIntent.ResourceID,
+				}
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
@@ -629,6 +638,11 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 func TestTier1ActiveProductionWriterEndToEndSharedCapTurnoverAndRecovery(t *testing.T) {
+	exerciseTier1ActiveWriterTurnover(t, nil)
+}
+
+func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1ReleaseAuthorityFixture)) {
+	t.Helper()
 	ctx := context.Background()
 	pki := newActiveStackPKI(t)
 
@@ -968,15 +982,9 @@ func TestTier1ActiveProductionWriterEndToEndSharedCapTurnoverAndRecovery(t *test
 	}
 	t.Cleanup(metaB.Close)
 
-	startWriter := func(srvTLS *tls.Config) (*tier1writer.Server, *httptest.Server) {
-		srv, err := tier1writer.NewServer(ctx, tier1writer.ServerConfig{
-			Database: dbPath, IdentityFile: idPath, ServerTLS: srvTLS,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		hostCfg := nativecontroller.Configuration{
-			Store: srv.Store(), Policy: policy, DomainBindingSequence: domainBinding.Sequence,
+	newHostConfig := func(store *admission.SQLiteStore) nativecontroller.Configuration {
+		return nativecontroller.Configuration{
+			Store: store, Policy: policy, DomainBindingSequence: domainBinding.Sequence,
 			PollInterval: 10 * time.Millisecond, TerminalTimeout: time.Second, RequireOwnerEpoch: true,
 			Owner: nativeidentity.Configuration{
 				Endpoint: ownerSrv.URL, TLS: writerOwnerCallTLS,
@@ -984,6 +992,15 @@ func TestTier1ActiveProductionWriterEndToEndSharedCapTurnoverAndRecovery(t *test
 				OwnerClientLeaf: ownerClientFP, OwnerServerLeaf: ownerServerFP,
 			},
 		}
+	}
+	startWriter := func(srvTLS *tls.Config) (*tier1writer.Server, *httptest.Server) {
+		srv, err := tier1writer.NewServer(ctx, tier1writer.ServerConfig{
+			Database: dbPath, IdentityFile: idPath, ServerTLS: srvTLS,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostCfg := newHostConfig(srv.Store())
 		ns, err := gateway.NewActiveGuardedNativeStock(ctx, srv.Store(), tier1Controller, map[string]gateway.NativeStockPool{
 			tier1PoolA: {Metadata: metaA, Ownership: ownershipA, Hosts: map[string]nativecontroller.Configuration{"host-a": hostCfg}},
 			tier1PoolB: {Metadata: metaB, Ownership: ownershipB, Hosts: map[string]nativecontroller.Configuration{"host-a": hostCfg}},
@@ -1309,7 +1326,8 @@ func TestTier1ActiveProductionWriterEndToEndSharedCapTurnoverAndRecovery(t *test
 		t.Fatalf("same-name replacement triggered STOP/DELETE: stop=%d delete=%d", owner.stopCalls, owner.deleteCalls)
 	}
 
-	// === STEP 6: Lost DELETE ACK is reconciled from history, but charge is held until ZFS absence is verified. ===
+	// === STEP 6: Lost DELETE ACK leaves the exact claim durable. The
+	// original charge cannot be released until ZFS absence is verified. ===
 	permitA := recoveredA.Record.Physical.PermitID
 	owner.mu.Lock()
 	delete(owner.replacementUUID, permitA)
@@ -1317,31 +1335,59 @@ func TestTier1ActiveProductionWriterEndToEndSharedCapTurnoverAndRecovery(t *test
 	owner.blockedProofPermit = permitA
 	owner.mu.Unlock()
 
+	assertBlockedWithoutRelease := func() {
+		t.Helper()
+		if _, found, err := writerSrv.Store().LookupGuardedOriginalStockRelease(ctx, authA, handleA); found || err != nil {
+			t.Fatalf("unexpected release tombstone without physical proof: found=%v err=%v", found, err)
+		}
+	}
 	if _, reason, err := bridge.DeleteStockProviderWithReason(ctx, handleA.String(), authA); !errors.Is(err, gateway.ErrUnavailable) || reason != gateway.NativeStockBlockedPhysicalProof {
-		t.Fatalf("expected release blocked specifically on missing physical proof after lost ACK, got reason=%q err=%v", reason, err)
+		t.Fatalf("expected the lost-ACK request to fail closed, got reason=%q err=%v", reason, err)
 	}
 	owner.mu.Lock()
-	stops, deletes, ackDrops, proofBlocks := owner.stopCalls, owner.deleteCalls, owner.deleteACKDrops, owner.blockedProofReads
+	stops, deletes, ackDrops, proofBlocksBefore := owner.stopCalls, owner.deleteCalls, owner.deleteACKDrops, owner.blockedProofReads
 	var ownerDeleteClaim, ownerDeleteOperation string
 	if st := owner.execs[permitA]; st != nil {
 		ownerDeleteClaim, ownerDeleteOperation = st.deleteClaim.ID, st.deleteOpID
 	}
 	owner.mu.Unlock()
-	if stops != 1 || deletes != 1 || ackDrops != 1 || proofBlocks != 1 || ownerDeleteClaim == "" || ownerDeleteOperation == "" {
-		t.Fatalf("expected one STOP and DELETE with ACK genuinely dropped and proof refused: stop=%d delete=%d drops=%d blocked_reads=%d", stops, deletes, ackDrops, proofBlocks)
+	if stops != 1 || deletes != 1 || ackDrops != 1 || proofBlocksBefore > 1 || ownerDeleteClaim == "" || ownerDeleteOperation == "" {
+		t.Fatalf("expected one STOP and DELETE with ACK genuinely dropped after the original claim: stop=%d delete=%d drops=%d first_proof_reads=%d", stops, deletes, ackDrops, proofBlocksBefore)
 	}
 	claim, err := writerSrv.Store().LookupNativeRetirementClaim(ctx, permitA, admission.NativeRetireDelete)
-	if err != nil || claim.ID != ownerDeleteClaim {
-		t.Fatalf("lost ACK did not resolve to the exact original DELETE claim: %v", err)
+	if err != nil || claim.ID != ownerDeleteClaim || claim.PermitID != permitA {
+		t.Fatalf("original DELETE claim not durable after the lost ACK: %v", err)
+	}
+	assertBlockedWithoutRelease()
+
+	// A physical-proof blocked reason is also the fallback for unresolved
+	// retirement history. Do not infer that the lost-ACK call reached proof.
+	// Run one separate reconciliation with proof still withheld, and require
+	// its exact proof GET to have reached the authenticated owner fixture.
+	if _, reason, err := bridge.DeleteStockProviderWithReason(ctx, handleA.String(), authA); !errors.Is(err, gateway.ErrUnavailable) || reason != gateway.NativeStockBlockedPhysicalProof {
+		t.Fatalf("expected reconciliation to fail only while physical proof is withheld, got reason=%q err=%v", reason, err)
+	}
+	owner.mu.Lock()
+	stops, deletes, ackDrops = owner.stopCalls, owner.deleteCalls, owner.deleteACKDrops
+	proofReads, withheld := owner.blockedProofReads, owner.lastBlockedProof
+	owner.mu.Unlock()
+	expected := activeBlockedProofRead{permit: permitA, claim: claim.ID, operation: ownerDeleteOperation, resource: recoveredA.Record.Physical.ResourceID}
+	if stops != 1 || deletes != 1 || ackDrops != 1 || proofReads != proofBlocksBefore+1 || withheld != expected {
+		t.Fatalf("expected one new refusal for the exact original physical proof without repeating a mutation: stop=%d delete=%d drops=%d previous_reads=%d reads=%d exact=%v", stops, deletes, ackDrops, proofBlocksBefore, proofReads, withheld == expected)
+	}
+	accepted, err := writerSrv.Store().LookupNativeRetirementReceipt(ctx, claim.ID, "accepted")
+	if err != nil || accepted.OwnerServerLeaf != ownerServerFP || accepted.Record.Outcome != "accepted" {
+		t.Fatalf("lost ACK did not reconcile authenticated acceptance for the original DELETE: %v", err)
 	}
 	terminal, err := writerSrv.Store().LookupNativeRetirementReceipt(ctx, claim.ID, "succeeded")
-	if err != nil || terminal.Record.PermitID != permitA || terminal.Record.ResourceID != recoveredA.Record.Physical.ResourceID ||
+	expectedTerminal := accepted.Record
+	expectedTerminal.Outcome = "succeeded"
+	if err != nil || terminal.OwnerServerLeaf != ownerServerFP || terminal.ObservedAt.Before(accepted.ObservedAt) || terminal.Record != expectedTerminal ||
+		terminal.Record.PermitID != permitA || terminal.Record.ResourceID != expected.resource ||
 		terminal.Record.ClaimID != claim.ID || terminal.Record.OperationID != ownerDeleteOperation {
-		t.Fatalf("lost ACK did not reconcile authenticated terminal evidence for the original allocation: %v", err)
+		t.Fatalf("lost ACK did not reconcile matching authenticated terminal evidence for the original allocation: %v", err)
 	}
-	if _, found, err := writerSrv.Store().LookupGuardedOriginalStockRelease(ctx, authA, handleA); found || err != nil {
-		t.Fatalf("unexpected release tombstone without physical proof: found=%v err=%v", found, err)
-	}
+	assertBlockedWithoutRelease()
 	stAfterDrop, err := opClient.Status(ctx)
 	if err != nil || stAfterDrop.HeldChargeCount != 1 || stAfterDrop.GroupCharged[tier1Group] != 1 {
 		t.Fatalf("original reservation and group slot must remain charged without physical proof, got %+v (err=%v)", stAfterDrop, err)
@@ -1357,6 +1403,13 @@ func TestTier1ActiveProductionWriterEndToEndSharedCapTurnoverAndRecovery(t *test
 	owner.mu.Lock()
 	owner.blockedProofPermit = ""
 	owner.mu.Unlock()
+	if atRelease != nil {
+		atRelease(tier1ReleaseAuthorityFixture{
+			ctx: ctx, store: writerSrv.Store(), operator: opClient, host: newHostConfig(writerSrv.Store()),
+			authority: authA, handle: handleA, database: dbPath, identity: idPath, nextAuthority: writer2FP,
+		})
+		return
+	}
 	receipt, _, err := bridge.DeleteStockProviderWithReason(ctx, handleA.String(), authA)
 	if err != nil || receipt.Outcome != gateway.DeletionReleased || receipt.Request.Key != recoveredA.Record.Handle.RequestKey {
 		t.Fatalf("expected release of the original reservation after ZFS physical disappearance proof, got receipt=%+v err=%v", receipt, err)

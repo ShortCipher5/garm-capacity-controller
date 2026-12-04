@@ -220,6 +220,9 @@ func nativeBootstrapClaim(tx *sql.Tx, permit string) (NativeBootstrapClaim, erro
 func (s *SQLiteStore) ClaimNativeBootstrap(ctx context.Context, owner NativeOwnerAuthority, permit, envelopeDigest, parentClaimID string) (NativeBootstrapClaim, error) {
 	var out NativeBootstrapClaim
 	e := s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := s.requireCurrentTier1NativeClaim(tx, owner); err != nil {
+			return err
+		}
 		if _, e := validateNativeOperationParent(tx, owner, permit, envelopeDigest, parentClaimID, s.now()); e != nil {
 			return e
 		}
