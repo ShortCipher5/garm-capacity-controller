@@ -112,45 +112,7 @@ func openCIHistoryRoot(ctx context.Context, review cihealth.HistoryDirectoryRevi
 // Only the real startup path calls this helper. It neither reads credentials
 // nor starts a collector, and hands off ownership only after exact review.
 func attachConfiguredCIHistory(ctx context.Context, c configuration, runtime *ciHealthRuntime) error {
-	if err := validateCIHealthConfiguration(c); err != nil {
-		return err
-	}
-	if !c.EnableCIHealthHistory {
-		return nil
-	}
-	history := *c.CIHealth.History
-	if runtime == nil || !runtime.source.LifetimeActive() {
-		return historySourceUnavailable
-	}
-	if runtime.source.SourceID() != history.SourceID {
-		return historySourceReviewMismatch
-	}
-	root, err := openCIHistoryRoot(ctx, history.directoryReview())
-	if err != nil {
-		return historyCustodyUnverified
-	}
-	defer root.Close()
-	digest, _ := ciHistoryDigest(history.SnapshotSHA256)
-	reviewed := make([]cihealthsource.HistoryExpectation, 0, len(history.Workflows))
-	for _, w := range history.Workflows {
-		reviewed = append(reviewed, cihealthsource.HistoryExpectation{
-			Scope:  cihealth.HistoryScope{Source: history.SourceID, RepositoryID: w.RepositoryID, WorkflowID: w.WorkflowID},
-			Cursor: cihealth.HistoryCursor{Revision: *w.Revision, Checkpoint: *w.Checkpoint},
-		})
-	}
-	owned, exact, err := cihealthsource.ReopenReviewedCycleHistory(ctx, runtime.source, root, digest, reviewed)
-	if err != nil {
-		return historyStartupRefusal(err)
-	}
-	if err := attachConfiguredCIUsage(ctx, c, owned, runtime); err != nil {
-		_ = owned.Close()
-		return err
-	}
-	if ctx.Err() != nil || runtime.attachOwnedHistoryWithTrends(owned, exact) != nil {
-		_ = owned.Close()
-		return errCIHealthConfiguration
-	}
-	return nil
+	return attachConfiguredCIHistoryWithQualifiedUsage(ctx, c, runtime, nil)
 }
 
 // attachConfiguredCIUsage is the same construction-time injection as the
@@ -160,30 +122,7 @@ func attachConfiguredCIHistory(ctx context.Context, c configuration, runtime *ci
 // separately qualified source exists; this never initializes, collects,
 // repairs or registers a producer.
 func attachConfiguredCIUsage(ctx context.Context, c configuration, owned *cihealthsource.OwnedCycleHistory, runtime *ciHealthRuntime) error {
-	if err := validateCIHealthConfiguration(c); err != nil {
-		return err
-	}
-	if !c.EnableCIHealthUsage {
-		return nil
-	}
-	if owned == nil || runtime == nil || !runtime.source.LifetimeActive() {
-		return historySourceUnavailable
-	}
-	root, err := openCIHistoryRoot(ctx, c.CIHealth.Usage.directoryReview())
-	if err != nil {
-		return historyCustodyUnverified
-	}
-	defer root.Close()
-	store, err := owned.OpenUsageAttachments(ctx, root)
-	if err != nil {
-		return historyStartupRefusal(err)
-	}
-	if ctx.Err() != nil {
-		_ = store.Close()
-		return errCIHealthConfiguration
-	}
-	runtime.attachUsage(store)
-	return nil
+	return attachConfiguredCIUsageWithInstall(ctx, c, owned, runtime, nil)
 }
 
 // These fixed failure kinds are the only ones exposed from the serve path.

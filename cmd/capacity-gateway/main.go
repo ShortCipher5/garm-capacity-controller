@@ -46,6 +46,7 @@ type configuration struct {
 	EnableCIHealth                bool                                     `json:"-"`
 	EnableCIHealthHistory         bool                                     `json:"-"`
 	EnableCIHealthUsage           bool                                     `json:"-"`
+	qualifiedUsageCustody         *qualifiedUsageCustodyInstall            `json:"-"`
 	RemoteRunnerDisk              *remoteRunnerDiskConfiguration           `json:"remote_runner_disk,omitempty"`
 	EnableRemoteRunnerDisk        bool                                     `json:"-"`
 	DemandObserverConfigFile      string                                   `json:"demand_observer_config_file,omitempty"`
@@ -169,7 +170,7 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 			return err
 		}
 		defer ciHealth.close()
-		if err := attachConfiguredCIHistory(ctx, config, ciHealth); err != nil {
+		if err := attachConfiguredCIHistoryWithQualifiedUsage(ctx, config, ciHealth, config.qualifiedUsageCustody); err != nil {
 			return err
 		}
 	}

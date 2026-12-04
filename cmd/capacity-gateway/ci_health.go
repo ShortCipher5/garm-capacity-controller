@@ -56,7 +56,8 @@ type ciHealthRuntime struct {
 	// Optional reviewed retained job-usage sidecar; it is constructed only
 	// behind the separate usage opt-in and never collects or initializes.
 	// It shares historyMu so detachment takes ownership of both handles once.
-	usage *cihealth.UsageAttachmentStore
+	usage          *cihealth.UsageAttachmentStore
+	usageCollector *ciHealthUsageCollector
 }
 
 func buildCIHealth(c configuration, dc *demandobserver.Config) (*ciHealthRuntime, error) {
@@ -156,9 +157,12 @@ func (c *ciHealthRuntime) activeHistory() *cihealthsource.BackgroundCycleHistory
 func (c *ciHealthRuntime) disableHistory() {
 	c.historyMu.Lock()
 	c.historyDisabled = true
-	history, usage := c.history, c.usage
-	c.history, c.usage = nil, nil
+	history, usage, collector := c.history, c.usage, c.usageCollector
+	c.history, c.usage, c.usageCollector = nil, nil, nil
 	c.historyMu.Unlock()
+	if collector != nil {
+		collector.close()
+	}
 	if usage != nil {
 		_ = usage.Close()
 	}
