@@ -32,10 +32,8 @@ func TestStockDeleteBindingReadJoinsOriginalUnderOneFence(t *testing.T) {
 			if err := s.db.QueryRow("SELECT COALESCE(MAX(sequence),0) FROM audit").Scan(&maxAudit); err != nil {
 				t.Fatal(err)
 			}
-			// The current evidence fixture reports the exact original
-			// incarnation plus a generation marker the durable side does not
-			// yet retain. It is never copied from the durable record by the
-			// adapter; the reader owns it.
+			// The authenticated current evidence fixture supplies the generation
+			// independently of the durable CREATE result returned by the fence.
 			current := func(ctx context.Context, a StockProviderAuthority, h stockhandle.Handle) (StockDeleteCurrentObservation, error) {
 				if a != authority || h != created.Handle {
 					t.Fatal("fence passed a different scope or handle to the current reader")
@@ -44,7 +42,7 @@ func TestStockDeleteBindingReadJoinsOriginalUnderOneFence(t *testing.T) {
 					Authority: created.Authority, PermitID: created.PermitID, RequestKey: created.RequestKey,
 					Host: created.Host, HostBindingSequence: created.HostBindingSequence, DomainID: created.DomainID,
 					NativeName: created.NativeName, ResourceID: created.ResourceID,
-					Generation:        "12345678-0000-4000-8000-000000000009",
+					Generation:        nativeGeneration,
 					CreateOperationID: created.CreateOperationID, StartOperationID: created.StartOperationID,
 					StockInstanceID: created.StockInstanceID, StockSourceIdentity: created.StockSourceIdentity,
 				}, ObservedAt: time.Now()}, nil
@@ -60,8 +58,19 @@ func TestStockDeleteBindingReadJoinsOriginalUnderOneFence(t *testing.T) {
 				original.CreateOperationID != nativeCreateOp || original.StartOperationID != nativeStartOp {
 				t.Fatalf("fence did not derive the committed original: %+v", observation)
 			}
-			if original.Generation != "" || validStockDeleteReadSubject(original) {
-				t.Fatal("fence populated a generation the binding does not retain")
+			if original.Generation != nativeGeneration || !validStockDeleteReadSubject(original) {
+				t.Fatal("fence did not bind the confirmed incarnation generation")
+			}
+			if err := CheckStockDeleteHandle(ctx, authority, created.Handle.String(), s.StockDeleteBindingRead(current)); err != nil {
+				t.Fatal("exact current and confirmed generations did not join", err)
+			}
+			replacement := func(ctx context.Context, a StockProviderAuthority, h stockhandle.Handle) (StockDeleteCurrentObservation, error) {
+				got, err := current(ctx, a, h)
+				got.Subject.Generation = "12345678-0000-4000-8000-000000000009"
+				return got, err
+			}
+			if err := CheckStockDeleteHandle(ctx, authority, created.Handle.String(), s.StockDeleteBindingRead(replacement)); !errors.Is(err, ErrStockDeleteIdentity) {
+				t.Fatal("different current generation passed", err)
 			}
 			if observation.Disposition != StockDeleteReadClear {
 				t.Fatal("unheld original reported a hold", observation.Disposition)
@@ -102,13 +111,9 @@ func TestStockDeleteBindingReadJoinsOriginalUnderOneFence(t *testing.T) {
 			if _, err := s.StockDeleteBindingRead(current)(ctx, authority, unknown); err == nil {
 				t.Fatal("unknown handle read the original")
 			}
-			// End to end the check still holds: the durable side retains no
-			// independently authenticated incarnation generation, so this is
-			// missing evidence, not a proven mismatch. The replacement, stale
-			// scope and cancellation negatives with complete subjects are
-			// proven by TestScopedStockDeleteReadRejectsUnknownForeignOrReusedIdentity.
+			// Even an exact incarnation must not pass with a ledger hold.
 			if err := CheckStockDeleteHandle(ctx, authority, created.Handle.String(), s.StockDeleteBindingRead(current)); !errors.Is(err, ErrStockDeleteIdentity) {
-				t.Fatal("DELETE identity passed without a retained incarnation marker", err)
+				t.Fatal("DELETE identity passed during the hold", err)
 			}
 			// Apart from the explicit deleting marker above, the fence wrote
 			// nothing: no release, no DELETE, charge and binding retained.
