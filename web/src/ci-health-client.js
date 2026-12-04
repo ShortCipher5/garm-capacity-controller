@@ -170,6 +170,8 @@ export function validateCIHealthSnapshot(value) {
   let jobCount = 0;
   let stepCount = 0;
   const handles = new Set();
+  const invalidUsage = new Set();
+  let validUsage = 0;
   for (const a of value.timing.attempts) {
     if (!exactKeys(a, ["source", "repository_id", "workflow_id", "run_id", "attempt", "observed_at", "status", "jobs"], ["wall", "elapsed", "conclusion", "status_observed_at", "run_link_handle"]) ||
         typeof a.source !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(a.source) || a.source.trim() !== a.source ||
@@ -190,7 +192,6 @@ export function validateCIHealthSnapshot(value) {
       if (!exactKeys(j, ["id", "status", "steps"], ["queue", "waiting", "creation_to_start", "execution", "elapsed", "conclusion", "job_link_handle", "status_observed_at", "resource_usage"]) ||
           !validStatusObservation(j, at) ||
           (Object.hasOwn(j, "job_link_handle") && (!validCIJobHandle(j.job_link_handle) || handles.has(j.job_link_handle))) ||
-          (Object.hasOwn(j, "resource_usage") && validateCIJobResourceUsage(j.resource_usage) === null) ||
           !decimal(j.id) || jobs.has(j.id) || !phases.includes(j.status) || !validConclusion(j) ||
           !validSpan(j, "queue", ["running", "completed"].includes(j.status), true) ||
           !validSpan(j, "waiting", j.status === "queued", true) ||
@@ -198,6 +199,12 @@ export function validateCIHealthSnapshot(value) {
           !validSpan(j, "execution", j.status === "completed") ||
           !validSpan(j, "elapsed", j.status === "running") || !Array.isArray(j.steps) ||
           j.steps.length > 1000 - stepCount) fail();
+      // Usage is supplemental to exact timing and navigation. Refuse a
+      // malformed attachment without discarding the verified identity row.
+      if (Object.hasOwn(j, "resource_usage")) {
+        if (validateCIJobResourceUsage(j.resource_usage) === null) invalidUsage.add(j);
+        else validUsage++;
+      }
       jobs.add(j.id);
       if (j.job_link_handle) handles.add(j.job_link_handle);
       stepCount += j.steps.length;
@@ -213,14 +220,19 @@ export function validateCIHealthSnapshot(value) {
   }
   if (Object.hasOwn(value, "history") &&
       (value.coverage !== "observed_subset" || !validRetainedHistory(value.history, observed, scopes))) fail();
-  // Older producers can supply resource_usage without a display deadline.
-  // Keep timing, history and navigation available when usage cannot be shown.
-  if (ciUsageExpiry(value) === null && (Object.hasOwn(value, "usage_expires_at") ||
-      value.timing.attempts.some(a => a.jobs.some(j => Object.hasOwn(j, "resource_usage"))))) {
-    const {usage_expires_at, ...plain} = value;
-    return {...plain, timing: {attempts: value.timing.attempts.map(a => ({...a, jobs: a.jobs.map(({resource_usage, ...job}) => job)}))}};
-  }
-  return value;
+  // Older producers can supply usage without a display deadline. Drop all
+  // usage without a valid lease, or just the invalid rows with a valid one.
+  // Keep exact timing, history and navigation and never synthesize usage.
+  const dropAllUsage = validUsage === 0 || ciUsageExpiry(value) === null;
+  if (invalidUsage.size === 0 && (!dropAllUsage ||
+      (validUsage === 0 && !Object.hasOwn(value, "usage_expires_at")))) return value;
+  const {usage_expires_at, ...plain} = value;
+  const attemptsWithUsage = value.timing.attempts.map(attempt => ({...attempt, jobs: attempt.jobs.map(job => {
+    if (!Object.hasOwn(job, "resource_usage") || (!dropAllUsage && !invalidUsage.has(job))) return job;
+    const {resource_usage, ...timingJob} = job;
+    return timingJob;
+  })}));
+  return {...(dropAllUsage ? plain : value), timing: {attempts: attemptsWithUsage}};
 }
 
 export function ciAttemptKey(a) {
