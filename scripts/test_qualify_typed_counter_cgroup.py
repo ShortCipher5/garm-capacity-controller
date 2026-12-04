@@ -1,8 +1,12 @@
 """Test pure delegation and result boundaries without touching a cgroup."""
 import json
+import os
 from pathlib import Path
 import runpy
+import signal
+import sys
 import unittest
+from unittest.mock import patch
 
 tool = runpy.run_path(str(Path(__file__).with_name("qualify_typed_counter_cgroup.py")))
 scoped_unit = tool["scoped_unit"]
@@ -43,6 +47,33 @@ class Boundaries(unittest.TestCase):
         ):
             with self.subTest(stream=stream), self.assertRaises(ValueError):
                 exact_pass(stream)
+
+
+class Cleanup(unittest.TestCase):
+    def test_timeout_cleans_group_after_leader_exits_without_reaping_first(self):
+        # The inert leader exits immediately. Its child holds stdout open,
+        # forcing the timeout path, then must be cleaned with the private group.
+        body = "import os,time; pid=os.fork(); os._exit(0) if pid else time.sleep(30)"
+        real_killpg = os.killpg
+        anchors = []
+
+        def inspect_anchor(group, sig):
+            self.assertEqual(sig, signal.SIGKILL)
+            try:
+                info = os.waitid(os.P_PID, group, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                anchors.append(info)
+            finally:
+                real_killpg(group, sig)
+
+        with patch.object(os, "killpg", side_effect=inspect_anchor):
+            with self.assertRaisesRegex(ValueError, "exceeded its deadline"):
+                tool["collect_private_process"]([sys.executable, "-I", "-B", "-c", body], {"PATH": "/usr/bin:/bin"}, 1)
+        self.assertEqual(len(anchors), 1)
+        self.assertIsNotNone(anchors[0], "leader must exit while the descendant holds stdout")
+        self.assertEqual(anchors[0].si_code, os.CLD_EXITED)
+        self.assertEqual(anchors[0].si_status, 0)
+        with self.assertRaises(ChildProcessError):
+            os.waitid(os.P_PID, anchors[0].si_pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
 
 
 if __name__ == "__main__":

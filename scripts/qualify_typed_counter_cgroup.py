@@ -8,6 +8,9 @@ owner enable cpu and memory in that unit's empty delegated cgroup root
 before invoking this helper. The helper never enables controllers, creates a
 systemd unit, or moves an existing process. Pre-stage the reviewed Go binary,
 module/cache inputs and exact working tree; this helper uses no module network.
+The launcher must supply a reviewed PATH/toolchain and preverified module and
+build caches in this disposable VM. The RUNNER_ENVIRONMENT marker is a guard
+against accidental use, not evidence of host identity or authorization.
 
 With no flag it only checks preconditions. Pass --run explicitly to create a
 private leaf and execute the named Go race test once, as the current user.
@@ -141,32 +144,57 @@ def preflight():
     return unit_path, fd
 
 
+def collect_private_process(command, env, timeout):
+    # A child with an unreaped leader still reserves its PID/process group ID.
+    # Don't use Popen.poll/wait until after the final group signal: the leader
+    # can have exited while another member keeps the output pipe open.
+    require(signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL,
+            "requires default child-exit handling")
+    deadline = time.monotonic() + timeout
+    raw = bytearray()
+    process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                require(remaining > 0 and selector.select(remaining), "Go test exceeded its deadline")
+                chunk = os.read(process.stdout.fileno(), min(65536, LIMIT + 1 - len(raw)))
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                require(len(raw) <= LIMIT, "test output too large")
+        while True:
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "Go test exceeded its deadline")
+            status = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if status is not None:
+                require(status.si_code == os.CLD_EXITED and status.si_status == 0, "Go test returned a nonzero exit")
+                return raw
+            time.sleep(min(remaining, 0.05))
+    finally:
+        try:
+            # No code above consumed the child. If the leader is gone, the
+            # unreaped zombie is still the group-ID anchor; never signal a
+            # possibly recycled ID after Popen has reaped it.
+            try:
+                os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError as exc:
+                raise ValueError("private group leader is no longer anchored; refusing to signal") from exc
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        finally:
+            process.stdout.close()
+            process.wait(timeout=5)
+
+
 def run_exact(path, env, go):
     command = [go, "test", "-mod=readonly", "-json", "-race", "-count=1",
                "-timeout=120s", "-run", SELECTOR, "./integration/offlinestack"]
-    deadline = time.monotonic() + 135
-    raw = bytearray()
-    with subprocess.Popen(command, env={**env, "GCC_TYPED_COUNTER_FIXTURE_CGROUP": os.fspath(path)},
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, start_new_session=True) as process:
-        try:
-            with selectors.DefaultSelector() as selector:
-                selector.register(process.stdout, selectors.EVENT_READ)
-                while True:
-                    remaining = deadline - time.monotonic()
-                    require(remaining > 0 and selector.select(remaining), "Go test exceeded its deadline")
-                    chunk = os.read(process.stdout.fileno(), min(65536, LIMIT + 1 - len(raw)))
-                    if not chunk:
-                        break
-                    raw.extend(chunk)
-                    require(len(raw) <= LIMIT, "test output too large")
-            remaining = deadline - time.monotonic()
-            require(remaining > 0 and process.wait(timeout=remaining) == 0, "Go test not successful by deadline")
-        finally:
-            # Only the private process group created by this Popen.
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGKILL)
-    exact_pass(raw)
+    exact_pass(collect_private_process(command, {**env, "GCC_TYPED_COUNTER_FIXTURE_CGROUP": os.fspath(path)}, 135))
 
 
 def main():
