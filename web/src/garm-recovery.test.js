@@ -18,6 +18,19 @@ test("strict conditional hold requires the original result and never offers expe
  assert.equal(writerRecoveryState({snapshot:strict}),"unknown-write");
 });
 
+test("stale journal evidence never recommends experimental receipt resolution", () => {
+ const previous={write_blocked:true,pending:{kind:"pool",state:"unknown",resolution_available:true}};
+ assert.match(pendingWriteRecoveryGuidance(previous),/Use the existing experimental receipt-resolution action/);
+ const stale=pendingWriteRecoveryGuidance(previous,{unavailable:true});
+ assert.match(stale,/Earlier journal details are not current evidence/);
+ assert.match(stale,/Refresh Garm settings before choosing a recovery action/);
+ assert.doesNotMatch(stale,/Use the existing experimental receipt-resolution action/);
+ const strict={...previous,pending:{...previous.pending,original_receipt_required:true}};
+ const staleStrict=pendingWriteRecoveryGuidance(strict,{unavailable:true});
+ assert.match(staleStrict,/independently verified result for the original request/);
+ assert.match(staleStrict,/resending the request cannot settle it/);
+});
+
 test("writer recovery prioritizes unknown writes over refresh conflicts", () => {
  assert.equal(writerRecoveryState(), null);
  assert.equal(writerRecoveryState({ conflict: true }), "external-change");
