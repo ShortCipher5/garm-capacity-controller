@@ -15,7 +15,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"golang.org/x/sys/unix"
 )
 
@@ -51,6 +53,10 @@ type Dossier struct {
 	// Row is the exact authenticated GARM row observation for the original
 	// running registration.
 	Row cihealth.StockRowEvidence
+	// OriginalResourceID is the exact protected CREATE resource key already
+	// retained by the trusted provider. It is not inferred from names or row
+	// IDs. Required for a typed native completion, not legacy collection.
+	OriginalResourceID string
 	// Runtime is the immutable Incus incarnation: daemon peer, member,
 	// project, instance name, volatile UUID, generation, boot ID and the
 	// workload init process start ticks.
@@ -84,13 +90,14 @@ type Dossier struct {
 type Producer struct {
 	mu sync.Mutex
 
-	job       cihealth.JobKey
-	agent     int64
-	enrolled  cihealth.EnrolledRowScope
-	row       cihealth.StockRowEvidence
-	runtime   cihealth.StockRunnerIncarnation
-	createdAt time.Time
-	allocAt   time.Time
+	job                cihealth.JobKey
+	agent              int64
+	enrolled           cihealth.EnrolledRowScope
+	row                cihealth.StockRowEvidence
+	runtime            cihealth.StockRunnerIncarnation
+	createdAt          time.Time
+	allocAt            time.Time
+	originalResourceID string
 
 	cgroup    *os.File
 	initPID   int
@@ -110,9 +117,10 @@ type Producer struct {
 	// point's completion time, never past the read being bracketed.
 	through time.Time
 
-	initial   cihealth.StockJobResourceBinding
-	closing   *cihealth.StockJobResourceBinding
-	execution *cihealth.StockJobExecutionObservation
+	initial           cihealth.StockJobResourceBinding
+	closing           *cihealth.StockJobResourceBinding
+	execution         *cihealth.StockJobExecutionObservation
+	completionCurrent func() bool
 
 	closed  bool
 	stopped bool
@@ -130,7 +138,7 @@ func Open(ctx context.Context, d Dossier) (*Producer, error) {
 	p := &Producer{
 		job: d.Job, agent: d.RunnerAgentID, enrolled: d.Enrolled, row: d.Row,
 		runtime: d.Runtime, createdAt: d.InstanceCreatedAt.UTC(), allocAt: d.AllocationObservedAt.UTC(),
-		cgroup: d.Cgroup, initPID: d.InitPID, boundary: d.Current,
+		cgroup: d.Cgroup, initPID: d.InitPID, boundary: d.Current, originalResourceID: d.OriginalResourceID,
 	}
 	if err := p.confirmIdentity(); err != nil {
 		return nil, err
@@ -345,6 +353,48 @@ func (p *Producer) Run(ctx context.Context, interval time.Duration) error {
 func (p *Producer) Close(execution cihealth.StockJobExecutionObservation, teardown *time.Time) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.closeLocked(execution, teardown, nil)
+}
+
+// CloseFromOriginalRegistration closes only a still-attested live bracket,
+// joining the sealed GitHub completion to the producer's original protected
+// resource. The initial ledger read is deliberately outside the producer lock.
+// The later receipt checks are local-only and never consult the store.
+func (p *Producer) CloseFromOriginalRegistration(ctx context.Context, store *admission.SQLiteStore,
+	registration admission.NativeCounterRegistration, receipt demandrepair.ExactJobCompletion) error {
+	if p == nil || store == nil || p.originalResourceID == "" || !freshProbeActive(ctx, time.Now()) {
+		return ErrUnverified
+	}
+	completion, err := store.JoinCounterCompletion(ctx, registration, receipt)
+	if err != nil {
+		return ErrUnverified
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	facts, ok := completion.Facts()
+	if !ok || !p.matchesOriginalCompletion(facts) {
+		return ErrUnverified
+	}
+	current := func() bool {
+		f, ok := completion.Facts()
+		return ok && f == facts && p.freshCustodyActive(ctx, time.Now())
+	}
+	return p.closeLocked(cihealth.StockJobExecutionObservation{
+		Job: facts.Job, RunnerAgentID: facts.RunnerID, State: cihealth.StockJobObservedEnded,
+		StartedAt: facts.StartedAt, EndedAt: facts.CompletedAt, ObservedAt: facts.ObservedAt,
+	}, nil, current)
+}
+
+func (p *Producer) matchesOriginalCompletion(f admission.CompletedRunnerFacts) bool {
+	return p.originalResourceID != "" && f.ResourceID == p.originalResourceID &&
+		f.Job == p.job && f.RunnerID == p.agent && f.StockSourceID == p.row.SourceIdentity &&
+		f.StockInstanceUUID == p.row.RowID && f.StockPoolUUID == p.row.PoolID
+}
+
+func (p *Producer) closeLocked(execution cihealth.StockJobExecutionObservation, teardown *time.Time, current func() bool) error {
+	if current != nil && !current() {
+		return ErrUnverified
+	}
 	if p.closed || p.session == nil {
 		return fmt.Errorf("%w: custody already closed", ErrProducer)
 	}
@@ -377,8 +427,12 @@ func (p *Producer) Close(execution cihealth.StockJobExecutionObservation, teardo
 	} else if _, ok := p.attest(); !ok {
 		return fmt.Errorf("%w: closing bracket could not reconfirm the epoch", ErrProducer)
 	}
+	if current != nil && !current() {
+		return ErrUnverified
+	}
 	exec := execution
 	p.execution, p.closing, p.closed = &exec, &closing, true
+	p.completionCurrent = current
 	return nil
 }
 
@@ -409,7 +463,8 @@ type ExactWindow struct {
 func (p *Producer) ExactWindow() (ExactWindow, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.closed || p.session == nil || p.closing == nil || p.execution == nil {
+	if !p.closed || p.session == nil || p.closing == nil || p.execution == nil ||
+		p.completionCurrent != nil && !p.completionCurrent() {
 		return ExactWindow{}, false
 	}
 	start, end := p.execution.StartedAt.UTC(), p.execution.EndedAt.UTC()
@@ -439,11 +494,11 @@ func (p *Producer) ExactWindow() (ExactWindow, bool) {
 	window.Current = func() bool {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if !p.closed || p.session.revoked {
+		if !p.closed || p.session.revoked || p.completionCurrent != nil && !p.completionCurrent() {
 			return false
 		}
 		_, ok := p.attest()
-		return ok
+		return ok && (p.completionCurrent == nil || p.completionCurrent())
 	}
 	return window, true
 }
