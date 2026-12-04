@@ -24,6 +24,8 @@ type guestKernel struct {
 	mu                   sync.Mutex
 	owner                *Running
 	pidfd, pidns, cgroup int
+	pidnsDev, pidnsIno   uint64
+	cgroupDev, cgroupIno uint64
 	closed               bool
 	pid, reportedPID     int
 }
@@ -48,6 +50,32 @@ func (g GuestKernel) Close() {
 		unix.Close(s.pidns)
 		unix.Close(s.cgroup)
 	}
+}
+
+func (g GuestKernel) PIDNamespaceInode() uint64 {
+	if g.state == nil {
+		return 0
+	}
+	s := g.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0
+	}
+	return s.pidnsIno
+}
+
+func (g GuestKernel) CgroupInode() uint64 {
+	if g.state == nil {
+		return 0
+	}
+	s := g.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0
+	}
+	return s.cgroupIno
 }
 func guestRead(path string, max int64) ([]byte, error) {
 	f, e := os.Open(path)
@@ -280,6 +308,12 @@ func (r *Running) observeGuestCandidate(pid, reported int, pp []int, parent int,
 	if !sameLimit || readGuestLimits(limitFD, expected) != nil {
 		return GuestKernel{}, ErrCapsule
 	}
+	var nsStat, cgStat unix.Stat_t
+	if unix.Fstat(s.pidns, &nsStat) != nil || nsStat.Ino == 0 || unix.Fstat(s.cgroup, &cgStat) != nil || cgStat.Ino == 0 {
+		return GuestKernel{}, ErrCapsule
+	}
+	s.pidnsDev, s.pidnsIno = nsStat.Dev, nsStat.Ino
+	s.cgroupDev, s.cgroupIno = cgStat.Dev, cgStat.Ino
 	s.originalCgroupPath = link
 	good = true
 	return g, nil
@@ -296,7 +330,13 @@ func (g GuestKernel) VerifyRunning(ctx context.Context, reported int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.owner == nil || s.reportedPID != reported || s.pid <= 1 ||
+		s.pidnsIno == 0 || s.cgroupIno == 0 ||
 		s.owner.CheckScope(ctx) != nil || !pidLive(s.pidfd) {
+		return ErrCapsule
+	}
+	var nsNow, cgNow unix.Stat_t
+	if unix.Fstat(s.pidns, &nsNow) != nil || nsNow.Dev != s.pidnsDev || nsNow.Ino != s.pidnsIno ||
+		unix.Fstat(s.cgroup, &cgNow) != nil || cgNow.Dev != s.cgroupDev || cgNow.Ino != s.cgroupIno {
 		return ErrCapsule
 	}
 	fd, err := unix.Open(fmt.Sprintf("/proc/%d/ns/pid", s.pid), unix.O_RDONLY|unix.O_CLOEXEC, 0)

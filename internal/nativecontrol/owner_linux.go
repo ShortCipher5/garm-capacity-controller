@@ -33,6 +33,7 @@ type ownerExecution struct {
 	quota               nativeapi.StoppedQuota
 	guest               nativeapi.GuestIncarnation
 	originalIdentity    nativeidentity.IdentityRecord
+	physicalIdentity    nativeidentity.PhysicalIdentityRecord
 	datasetLife         nativeapi.DatasetLifetime
 	reclamation         nativeapi.StorageReclamationTracker
 	reclamationCaptured bool
@@ -183,6 +184,10 @@ func (o *executionOwner) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1/native/"), "/")
+	if len(parts) == 3 && parts[0] == "executions" && parts[2] == "recovery" && r.Method == http.MethodGet {
+		o.serveExecutionRecovery(w, r, parts[1])
+		return
+	}
 	if len(parts) == 3 && parts[0] == "executions" && parts[2] == "journal" && r.Method == http.MethodGet {
 		record, e := o.protectedJournal(r.Context(), parts[1])
 		if e != nil {
@@ -278,6 +283,15 @@ func (o *executionOwner) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			execution.originalIdentity = original
 			respond(w, 200, original)
+			return
+		}
+		if parts[0] == "physical-identities" && len(parts) == 2 && step == execution.start {
+			physical, err := o.mintPhysicalIdentity(r.Context(), execution, step)
+			if err != nil {
+				http.Error(w, "held physical incarnation unavailable", 409)
+				return
+			}
+			respond(w, 200, physical)
 			return
 		}
 		if parts[0] == "quotas" && len(parts) == 2 && step == execution.create {

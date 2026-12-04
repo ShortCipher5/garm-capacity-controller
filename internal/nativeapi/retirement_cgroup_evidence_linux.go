@@ -25,8 +25,16 @@ func (o CgroupBoundRetirementEvidence) Fresh() bool {
 	namespace := o.retirement.Namespace()
 	return namespace.Terminated() && cgroupRemovalMatches(o.first, namespace) &&
 		cgroupRemovalMatches(o.last, namespace) &&
+		o.first.CgroupInode() != 0 && o.first.CgroupInode() == o.last.CgroupInode() &&
 		!o.first.ObservedAt().After(o.retirement.ObservedAt()) &&
 		!o.last.ObservedAt().Before(namespace.ObservedAt())
+}
+
+func (o CgroupBoundRetirementEvidence) CgroupInode() uint64 {
+	if !o.Fresh() {
+		return 0
+	}
+	return o.last.CgroupInode()
 }
 
 func cgroupRemovalMatches(cgroup GuestCgroupRemovalObservation, namespace PIDNamespaceTerminationObservation) bool {

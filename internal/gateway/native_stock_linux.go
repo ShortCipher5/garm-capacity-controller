@@ -39,9 +39,21 @@ type NativeStock struct {
 	store      *admission.SQLiteStore
 	controller string
 	pools      map[string]nativeStockPool
+	guarded    bool
+}
+
+// NewGuardedNativeStock constructs the Tier 1 bridge requiring the additive
+// owner-epoch, pre-CREATE intent, and physical kernel/storage binding journal
+// and pinning an explicit live owner epoch on every enrolled host coordinator.
+func NewGuardedNativeStock(ctx context.Context, store *admission.SQLiteStore, controller string, pools map[string]NativeStockPool) (*NativeStock, error) {
+	return buildNativeStock(ctx, store, controller, pools, true)
 }
 
 func NewNativeStock(ctx context.Context, store *admission.SQLiteStore, controller string, pools map[string]NativeStockPool) (*NativeStock, error) {
+	return buildNativeStock(ctx, store, controller, pools, false)
+}
+
+func buildNativeStock(ctx context.Context, store *admission.SQLiteStore, controller string, pools map[string]NativeStockPool, requireGuarded bool) (*NativeStock, error) {
 	if store == nil || controller == "" || len(pools) == 0 || store.RuntimeLineageBound() || store.CheckOfflineBroker(ctx) != nil {
 		return nil, ErrPolicy
 	}
@@ -50,11 +62,14 @@ func NewNativeStock(ctx context.Context, store *admission.SQLiteStore, controlle
 	if store.CheckOfflineStockCreateHandleJournal(ctx) != nil {
 		return nil, ErrPolicy
 	}
+	if requireGuarded && store.CheckGuardedStockTier1Journal(ctx) != nil {
+		return nil, ErrPolicy
+	}
 	profiles, e := store.CurrentBrokerPoolProfiles(ctx)
 	if e != nil {
 		return nil, ErrUnavailable
 	}
-	f := &NativeStock{store: store, controller: controller, pools: map[string]nativeStockPool{}}
+	f := &NativeStock{store: store, controller: controller, pools: map[string]nativeStockPool{}, guarded: requireGuarded}
 	for id, config := range pools {
 		profile, ok := profiles[id]
 		if !ok || profile.Authority.Controller != controller || config.Metadata == nil || !config.Metadata.AuthorizesControllerPool(controller, id) || config.Metadata.ConfiguredSourceIdentity() != profile.SourceIdentity || len(config.Hosts) != len(profile.Domains) {
@@ -91,6 +106,16 @@ func NewNativeStock(ctx context.Context, store *admission.SQLiteStore, controlle
 				return nil, ErrPolicy
 			}
 			host.Store = store
+			if requireGuarded {
+				host.RequireOwnerEpoch = true
+				if store.CheckGuardedStockTier1Journal(ctx) != nil {
+					return nil, ErrPolicy
+				}
+			} else if host.RequireOwnerEpoch || host.Custodian != nil || host.Owner.ExpectedOwnerEpoch != "" || host.Owner.ExpectedOwnerScope != "" {
+				if store.CheckGuardedStockTier1Journal(ctx) != nil {
+					return nil, ErrPolicy
+				}
+			}
 			c, e := nativecontroller.New(ctx, host)
 			if e != nil {
 				return nil, ErrUnavailable
@@ -130,12 +155,17 @@ func (f *NativeStock) CreateStockProvider(ctx context.Context, b common.Bootstra
 	// response verbatim, and current identity/liveness cannot be authenticated
 	// here. The charge is retained; a committed handle stays retrievable only
 	// through the authorized recovery read. No same-name substitute is used.
-	attempt, _, e := f.store.ClassifyOfflineProtectedStockCreate(ctx, key(f.controller, b.PoolID, b.Name), authority, digest)
-	if e != nil {
-		return empty, ErrUnavailable
-	}
-	if attempt != admission.OfflineStockCreateAbsent {
-		return empty, ErrUnavailable
+	requestKey := key(f.controller, b.PoolID, b.Name)
+	if f.guarded {
+		attempt, _, _, err := f.store.ClassifyGuardedStockCreate(ctx, requestKey, authority, digest)
+		if err != nil || attempt != admission.GuardedStockCreateAbsent {
+			return empty, ErrUnavailable
+		}
+	} else {
+		attempt, _, err := f.store.ClassifyOfflineProtectedStockCreate(ctx, requestKey, authority, digest)
+		if err != nil || attempt != admission.OfflineStockCreateAbsent {
+			return empty, ErrUnavailable
+		}
 	}
 	state, e := f.store.ReadBrokerGrantState(ctx)
 	if e != nil {
@@ -192,12 +222,22 @@ func (f *NativeStock) CreateStockProvider(ctx context.Context, b common.Bootstra
 	if !ok {
 		return empty, ErrUnavailable
 	}
-	result, e := host.coordinator.ExecuteProtectedOriginal(ctx, plan, binding, authority, digest, source)
-	if e != nil {
-		// A concurrent identical command claimed the one-shot dispatch first.
-		// This caller's CREATE never ran, so it has no live result to report:
-		// refuse rather than present the other attempt's history as Running.
-		return empty, ErrUnavailable
+	var result admission.StockCreateHandleRecord
+	_, hasEpoch := host.coordinator.BoundOwnerEpoch()
+	if f.guarded || hasEpoch {
+		guardedResult, err := host.coordinator.ExecuteGuardedOriginal(ctx, plan, binding, authority, digest, source)
+		if err != nil {
+			return empty, ErrUnavailable
+		}
+		result = guardedResult.Handle
+	} else {
+		result, e = host.coordinator.ExecuteProtectedOriginal(ctx, plan, binding, authority, digest, source)
+		if e != nil {
+			// A concurrent identical command claimed the one-shot dispatch first.
+			// This caller's CREATE never ran, so it has no live result to report:
+			// refuse rather than present the other attempt's history as Running.
+			return empty, ErrUnavailable
+		}
 	}
 	// Only the attempt that just executed the protected sequence may report a
 	// live CREATE result. The opaque original handle is published because its
@@ -225,6 +265,42 @@ func (f *NativeStock) AuthorizesStockAuthority(authority admission.StockProvider
 	}
 	route, ok := f.pools[authority.PoolID]
 	return ok && route.authority == authority
+}
+
+// RecoverStockProviderCreate reconciles a previously admitted guarded CREATE
+// after controller restart or lost acknowledgment against the same live owner
+// incarnation without re-reading single-use JIT metadata or issuing a second
+// CREATE. Unreconcilable attempts stay charged and blocked.
+func (f *NativeStock) RecoverStockProviderCreate(ctx context.Context, b common.BootstrapInstance, authority admission.StockProviderAuthority) (admission.GuardedStockCreateRecord, error) {
+	if f == nil || !f.guarded || f.RuntimeOriginalPreparationRequired() || f.store.CheckGuardedStockTier1Journal(ctx) != nil {
+		return admission.GuardedStockCreateRecord{}, ErrUnavailable
+	}
+	route, ok := f.pools[b.PoolID]
+	if !ok || authority != route.authority || authority.Controller != f.controller {
+		return admission.GuardedStockCreateRecord{}, ErrPolicy
+	}
+	digest, err := StockCommandDigest(f.controller, authority.ProviderName, b)
+	if err != nil {
+		return admission.GuardedStockCreateRecord{}, ErrPolicy
+	}
+	requestKey := key(f.controller, b.PoolID, b.Name)
+	attempt, committed, intent, err := f.store.ClassifyGuardedStockCreate(ctx, requestKey, authority, digest)
+	if err != nil {
+		return admission.GuardedStockCreateRecord{}, ErrUnavailable
+	}
+	hostName := intent.Host
+	if attempt == admission.GuardedStockCreateCommitted {
+		hostName = committed.Physical.Host
+	}
+	host, ok := route.hosts[hostName]
+	if !ok || host.coordinator == nil {
+		return admission.GuardedStockCreateRecord{}, ErrUnavailable
+	}
+	recovered, err := host.coordinator.RecoverGuardedOriginal(ctx, requestKey, authority, digest)
+	if err != nil {
+		return admission.GuardedStockCreateRecord{}, ErrUnavailable
+	}
+	return recovered, nil
 }
 
 // GetStockProvider, ListStockProvider, and DeleteStockProvider fail closed in
