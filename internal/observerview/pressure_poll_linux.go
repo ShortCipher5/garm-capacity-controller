@@ -1,0 +1,100 @@
+//go:build linux
+
+package observerview
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
+)
+
+// PressurePoller owns at most one held sample for its fixed projection. Only
+// one background Run may be active. This is not a transport, a second review
+// cache, or a route; View never starts acquisition.
+type PressurePoller struct {
+	source *EnrolledPressureProjection
+	mu     sync.RWMutex
+	owner  context.Context
+	held   *HeldPressure
+}
+
+func NewPressurePoller(source *EnrolledPressureProjection) (*PressurePoller, error) {
+	if source == nil || source.gate == nil {
+		return nil, enrolledmonitoring.ErrUnavailable
+	}
+	return &PressurePoller{source: source}, nil
+}
+
+// Run polls immediately, then waits the existing observer cadence after each
+// completed acquisition. Capture owns the qualified twelve-second budget and
+// its shorter parent deadline. There is no overlap, backlog or retry burst.
+func (p *PressurePoller) Run(ctx context.Context) {
+	p.run(ctx, waitPressureInterval)
+}
+
+func waitPressureInterval(ctx context.Context) bool {
+	timer := time.NewTimer(hostInterval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return ctx.Err() == nil
+	}
+}
+
+func (p *PressurePoller) run(ctx context.Context, wait func(context.Context) bool) {
+	if p == nil || p.source == nil || ctx == nil || ctx.Err() != nil {
+		return
+	}
+	p.mu.Lock()
+	if p.owner != nil {
+		p.mu.Unlock()
+		return
+	}
+	p.owner = ctx
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.held = nil
+		p.owner = nil
+		p.mu.Unlock()
+	}()
+
+	for ctx.Err() == nil {
+		h, err := p.source.Capture(ctx)
+		p.mu.Lock()
+		// Uncertain/malformed/cancelled reads supersede any previous value,
+		// even if that value's old review lease has not yet expired.
+		if err != nil || ctx.Err() != nil {
+			h = nil
+		}
+		p.held = h
+		p.mu.Unlock()
+		if ctx.Err() != nil || !wait(ctx) {
+			return
+		}
+	}
+}
+
+// View projects only information which is current at this read. Keep the
+// retention lock through the local check so invalidation and replacement
+// cannot publish a superseded pointer. This is not a serialization lease.
+func (p *PressurePoller) View(ctx context.Context) PressureDashboardView {
+	unavailable := PressureDashboardView{Status: "unavailable"}
+	if p == nil || ctx == nil || ctx.Err() != nil {
+		return unavailable
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.owner == nil || p.owner.Err() != nil || p.held == nil {
+		return unavailable
+	}
+	v := p.held.View(ctx)
+	if p.owner.Err() != nil || ctx.Err() != nil {
+		return unavailable
+	}
+	return v
+}
