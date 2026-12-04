@@ -14,7 +14,7 @@ func TestProcPIDViewRequiresPositiveMatchingSelfPIDAndExactlyOneLevel(t *testing
 	const same = "pos:\t0\nflags:\t02000002\nmnt_id:\t12\nino:\t45\nPid:\t48\nNSpid:\t48\n"
 	for _, tc := range []struct {
 		name, wire string
-		want bool
+		want       bool
 	}{
 		{"same exact view", same, true},
 		{"ancestor even if numeric self collides", strings.Replace(same, "NSpid:\t48", "NSpid:\t48\t48", 1), false},
@@ -44,7 +44,7 @@ func TestProcPIDViewGuestPIDAcceptsOnlyExactFirstPositivePID(t *testing.T) {
 	}
 	for _, invalid := range []string{
 		"Pid:\t91\nNSpid:\t0\t91\n", "Pid:\t91\nNSpid:\t91\t-1\n",
-		"Pid:\t91\nNSpid:\t91\t2147483648\n", "Pid:\t91\nNSpid:\t91"+strings.Repeat("\t1", 32)+"\n",
+		"Pid:\t91\nNSpid:\t91\t2147483648\n", "Pid:\t91\nNSpid:\t91" + strings.Repeat("\t1", 32) + "\n",
 		"Pid:\t91\nNSpid:\t91\t001\n", "Pid:\t91\nNSpid:\t91\t+1\n",
 	} {
 		if exactProcPIDFDInfo([]byte(invalid), 91, false) {
