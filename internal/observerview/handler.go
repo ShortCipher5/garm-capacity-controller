@@ -57,12 +57,13 @@ type source struct {
 }
 
 type Handler struct {
-	token         [32]byte
-	stock         StockSource
-	hosts         []source
-	busy          chan struct{}
-	whole         *HeadroomCache
-	reportedPools *ReportedPoolCache
+	token          [32]byte
+	stock          StockSource
+	hosts          []source
+	busy           chan struct{}
+	whole          *HeadroomCache
+	reportedPools  *ReportedPoolCache
+	encodePressure func(context.Context, *json.Encoder, Snapshot) error
 }
 
 var hostID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,62}$`)
@@ -160,5 +161,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.Stock == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
-	_ = json.NewEncoder(w).Encode(s)
+	enc := json.NewEncoder(w)
+	if h.encodePressure != nil {
+		_ = h.encodePressure(ctx, enc, s)
+		return
+	}
+	_ = enc.Encode(s)
 }
