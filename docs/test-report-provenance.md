@@ -123,6 +123,21 @@ The contract is opt-in and fail-closed:
   (`StoredCaseObservation`, bounded by `MaxCases` per report) so retry
   histories and rankings have real per-case data to work from.
 
+## Offline producer preflight
+
+`PreflightReviewedReportProducers` compares the selected report rows to
+already-authenticated claims about the original artifact (ID, archive size and
+digest, exact XML member and its size and digest, independently reviewed shard,
+framework retry and optional case identities). A separate authorized jobs
+projection must match the numeric job/check-run pair for the exact source,
+repository, workflow, run and attempt. An artifact cannot cover two rows; a
+job can cover different shards with distinct artifacts and one check run.
+Run-only metadata does not pass as a producer claim.
+
+This check does not authenticate producers or either source, discover missing
+upstream shards not in the selected set, verify revocation or durable replay, or
+replace archive verification. It does not change the live availability gate.
+
 ## Normalization and retention
 
 `NewPublication` converts a validated ingestion into the retained form:
