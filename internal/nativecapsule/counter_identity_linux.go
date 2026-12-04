@@ -32,9 +32,11 @@ type counterIdentityState struct {
 type counterGroupKey struct{ dev, ino uint64 }
 
 // ObserveCounterIdentity derives metadata from the existing guest handle and
-// a borrowed, independently reviewed same-host procfs root. The caller must
-// preserve the root until custody ends. This method cannot attest which host
-// supplied procRoot; it refuses unheld or unsupported filesystems and never
+// a borrowed procfs root. Before supplying it, production startup must
+// independently verify that the root is on the same host and exposes the same
+// numeric PID namespace/view used by the retained guest-discovery identity.
+// Procfs magic and a matching boot ID alone prove neither relationship. The
+// caller must preserve the reviewed root until custody ends. This method never
 // falls back to the process's ambient /proc or to a caller-supplied path.
 func (g GuestKernel) ObserveCounterIdentity(ctx context.Context, procRoot *os.File) (CounterIdentity, error) {
 	if g.state == nil || ctx == nil || ctx.Err() != nil || procRoot == nil {
