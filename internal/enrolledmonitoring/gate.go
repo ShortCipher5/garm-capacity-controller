@@ -91,7 +91,23 @@ type Gate[T any] struct {
 }
 
 func New[T any](c OptIn, authority Authority, sampler Sampler[T]) (*Gate[T], error) {
-	if !c.Enabled || !validEnrollment(c.Enrollment) || !validObserver(c.Observer, c.Enrollment) ||
+	return newGate(c, authority, sampler, validObserver)
+}
+
+const (
+	PressureObserverRole = "garm-pressure"
+	PressureObserverMode = "fixed-bound-pressure-v1"
+)
+
+// NewPressure opts in only to display-only pressure observations. The gate
+// does not establish host provenance: its two independent reviewers and
+// actual same-session sampler must establish the current host binding.
+func NewPressure[T any](c OptIn, authority Authority, sampler Sampler[T]) (*Gate[T], error) {
+	return newGate(c, authority, sampler, validPressureObserver)
+}
+
+func newGate[T any](c OptIn, authority Authority, sampler Sampler[T], validate func(Observer, Enrollment) bool) (*Gate[T], error) {
+	if !c.Enabled || !validEnrollment(c.Enrollment) || !validate(c.Observer, c.Enrollment) ||
 		authority == nil || sampler == nil {
 		return nil, ErrUnavailable
 	}
@@ -162,8 +178,15 @@ func validEnrollment(e Enrollment) bool {
 }
 
 func validObserver(o Observer, e Enrollment) bool {
-	return o.Role == "garm-inventory" && o.Mode == "fixed-bound-headroom" &&
-		bootID.MatchString(o.BootID) && o.BootID != "00000000-0000-0000-0000-000000000000" &&
+	return o.Role == "garm-inventory" && o.Mode == "fixed-bound-headroom" && validObserverIdentity(o, e)
+}
+
+func validPressureObserver(o Observer, e Enrollment) bool {
+	return o.Role == PressureObserverRole && o.Mode == PressureObserverMode && validObserverIdentity(o, e)
+}
+
+func validObserverIdentity(o Observer, e Enrollment) bool {
+	return bootID.MatchString(o.BootID) && o.BootID != "00000000-0000-0000-0000-000000000000" &&
 		digest(o.ServerSPKISHA256) && digest(o.ClientSPKISHA256) &&
 		o.ServerSPKISHA256 != o.ClientSPKISHA256 &&
 		o.ServerSPKISHA256 != e.DaemonSPKISHA256 && o.ClientSPKISHA256 != e.DaemonSPKISHA256 &&

@@ -38,11 +38,23 @@ type Challenge struct {
 // issuer implementations. Only independent verifiers may sign it after
 // authenticating their source in response to the current challenge.
 func AttestationMessage(role ReviewRole, challenge Challenge, observed time.Time) ([]byte, error) {
+	return attestationMessage(role, challenge, observed, validObserver, "garm/enrolled-monitoring-verification/v1")
+}
+
+// PressureAttestationMessage signs a separate display-only pressure domain.
+// The reviewers still independently authenticate the current Incus/OS boot
+// link and the pressure-only observer, respectively.
+func PressureAttestationMessage(role ReviewRole, challenge Challenge, observed time.Time) ([]byte, error) {
+	return attestationMessage(role, challenge, observed, validPressureObserver, "garm/enrolled-pressure-verification/v1")
+}
+
+func attestationMessage(role ReviewRole, challenge Challenge, observed time.Time,
+	validate func(Observer, Enrollment) bool, domain string) ([]byte, error) {
 	if (role != EnrollmentReviewer && role != ObserverReviewer) ||
 		challenge.Nonce == ([32]byte{}) || challenge.Generation == 0 ||
 		challenge.Issued.IsZero() || !challenge.Expires.Equal(challenge.Issued.Add(challengeWindow)) ||
 		observed.Before(challenge.Issued) || !observed.Before(challenge.Expires) ||
-		!validEnrollment(challenge.Enrollment) || !validObserver(challenge.Observer, challenge.Enrollment) {
+		!validEnrollment(challenge.Enrollment) || !validate(challenge.Observer, challenge.Enrollment) {
 		return nil, ErrUnavailable
 	}
 	challenge.Issued, challenge.Expires = challenge.Issued.UTC(), challenge.Expires.UTC()
@@ -51,7 +63,7 @@ func AttestationMessage(role ReviewRole, challenge Challenge, observed time.Time
 		Role      ReviewRole
 		Challenge Challenge
 		Observed  time.Time
-	}{"garm/enrolled-monitoring-verification/v1", role, challenge, observed.UTC()})
+	}{domain, role, challenge, observed.UTC()})
 }
 
 type Attestation struct {
@@ -72,16 +84,28 @@ type Projection struct {
 	current                    Review
 	expires                    time.Time
 	last                       time.Time
+	message                    func(ReviewRole, Challenge, time.Time) ([]byte, error)
 	clock                      func() time.Time
 }
 
 func NewProjection(config OptIn, enrollmentKey, observerKey ed25519.PublicKey) (*Projection, error) {
-	if !config.Enabled || !validEnrollment(config.Enrollment) || !validObserver(config.Observer, config.Enrollment) ||
+	return newProjection(config, enrollmentKey, observerKey, validObserver, AttestationMessage)
+}
+
+// NewPressureProjection holds only independent pressure attestations. No
+// headroom approval can supply a pressure lease or authorize a pressure read.
+func NewPressureProjection(config OptIn, enrollmentKey, observerKey ed25519.PublicKey) (*Projection, error) {
+	return newProjection(config, enrollmentKey, observerKey, validPressureObserver, PressureAttestationMessage)
+}
+
+func newProjection(config OptIn, enrollmentKey, observerKey ed25519.PublicKey,
+	validate func(Observer, Enrollment) bool, message func(ReviewRole, Challenge, time.Time) ([]byte, error)) (*Projection, error) {
+	if !config.Enabled || !validEnrollment(config.Enrollment) || !validate(config.Observer, config.Enrollment) ||
 		!separateKeys(config, enrollmentKey, observerKey) {
 		return nil, ErrUnavailable
 	}
 	return &Projection{config: config, enrollmentKey: append(ed25519.PublicKey(nil), enrollmentKey...),
-		observerKey: append(ed25519.PublicKey(nil), observerKey...), clock: time.Now}, nil
+		observerKey: append(ed25519.PublicKey(nil), observerKey...), message: message, clock: time.Now}, nil
 }
 
 func separateKeys(c OptIn, keys ...ed25519.PublicKey) bool {
@@ -141,8 +165,8 @@ func (p *Projection) Accept(challenge Challenge, enrollment, observer Attestatio
 		enrollment.Observed.After(at) || observer.Observed.After(at) {
 		return ErrUnavailable
 	}
-	e, errE := AttestationMessage(EnrollmentReviewer, p.pending, enrollment.Observed)
-	o, errO := AttestationMessage(ObserverReviewer, p.pending, observer.Observed)
+	e, errE := p.message(EnrollmentReviewer, p.pending, enrollment.Observed)
+	o, errO := p.message(ObserverReviewer, p.pending, observer.Observed)
 	if errE != nil || errO != nil || !ed25519.Verify(p.enrollmentKey, e, enrollment.Signature) ||
 		!ed25519.Verify(p.observerKey, o, observer.Signature) {
 		return ErrUnavailable
