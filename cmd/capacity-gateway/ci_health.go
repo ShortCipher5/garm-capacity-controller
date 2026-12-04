@@ -21,7 +21,7 @@ type ciHealthConfiguration struct {
 }
 
 func validateCIHealthConfiguration(c configuration) error {
-	if c.CIHealth == nil && !c.EnableCIHealth && !c.EnableCIHealthHistory && !c.EnableCIHealthUsage {
+	if c.CIHealth == nil && !c.EnableCIHealth && !c.EnableCIHealthHistory && !c.EnableCIHealthUsage && !c.EnableInstalledProviderJobUsage {
 		return nil
 	}
 	if c.CIHealth == nil || !c.EnableCIHealth || c.Admin == nil || c.DemandObserverConfigFile == "" ||
@@ -45,9 +45,14 @@ func validateCIHealthConfiguration(c configuration) error {
 // ciHealthRuntime only polls the already-approved GitHub read source. It
 // does not inspect GARM, schedule jobs, or use the admission database.
 type ciHealthRuntime struct {
-	source   *demandobserver.CIHealthSource
-	snapshot *adminview.CIHealthSnapshot
-	repos    []string
+	source     *demandobserver.CIHealthSource
+	snapshot   *adminview.CIHealthSnapshot
+	repos      []string
+	lifeCtx    context.Context
+	lifeCancel context.CancelFunc
+	// cycleMu serializes periodic timing cycles with bounded on-demand timing
+	// sync triggered off the critical path when an authoritative job completes.
+	cycleMu sync.Mutex
 	// Optional owner-supplied history; ordinary timing construction never opens it.
 	historyMu       sync.Mutex
 	history         *cihealthsource.BackgroundCycleHistory
@@ -58,6 +63,7 @@ type ciHealthRuntime struct {
 	// It shares historyMu so detachment takes ownership of both handles once.
 	usage          *cihealth.UsageAttachmentStore
 	usageCollector *ciHealthUsageCollector
+	closedCol      *ciHealthUsageCollector
 }
 
 func buildCIHealth(c configuration, dc *demandobserver.Config) (*ciHealthRuntime, error) {
@@ -85,13 +91,24 @@ func buildCIHealth(c configuration, dc *demandobserver.Config) (*ciHealthRuntime
 		source.Close()
 		return nil, errCIHealthConfiguration
 	}
-	return &ciHealthRuntime{source: source, snapshot: snapshot, repos: repos}, nil
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
+	return &ciHealthRuntime{source: source, snapshot: snapshot, repos: repos, lifeCtx: lifeCtx, lifeCancel: lifeCancel}, nil
 }
 
 func (c *ciHealthRuntime) close() {
+	if c.lifeCancel != nil {
+		c.lifeCancel()
+	}
 	c.snapshot.Stop()
 	c.source.Close()
 	c.disableHistory()
+	c.historyMu.Lock()
+	col := c.closedCol
+	c.closedCol = nil
+	c.historyMu.Unlock()
+	if col != nil {
+		col.close()
+	}
 }
 
 // attachUsage is a construction-time injection, never a settings action. It
@@ -159,9 +176,15 @@ func (c *ciHealthRuntime) disableHistory() {
 	c.historyDisabled = true
 	history, usage, collector := c.history, c.usage, c.usageCollector
 	c.history, c.usage, c.usageCollector = nil, nil, nil
+	if collector != nil {
+		c.closedCol = collector
+	}
 	c.historyMu.Unlock()
 	if collector != nil {
-		collector.close()
+		// Cancel immediately without blocking on wg.Wait() here so an
+		// off-critical-path cycle failure cannot self-deadlock the worker;
+		// ciHealthRuntime.close() drains collector.close() cleanly.
+		collector.cancelOnly()
 	}
 	if usage != nil {
 		_ = usage.Close()
@@ -204,7 +227,18 @@ func (c *ciHealthRuntime) runCycle(ctx context.Context) bool {
 	return c.runCycleContinuing(ctx, nil)
 }
 
+func (c *ciHealthRuntime) hasUsageCollector() bool {
+	if c == nil {
+		return false
+	}
+	c.historyMu.Lock()
+	defer c.historyMu.Unlock()
+	return !c.historyDisabled && c.usageCollector != nil && c.usage != nil && c.history != nil
+}
+
 func (c *ciHealthRuntime) runCycleContinuing(ctx context.Context, next **cihealthsource.ActiveContinuation) bool {
+	c.cycleMu.Lock()
+	defer c.cycleMu.Unlock()
 	var prior *cihealthsource.ActiveContinuation
 	if next != nil {
 		prior, *next = *next, nil
