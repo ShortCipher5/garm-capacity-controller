@@ -1066,8 +1066,9 @@ func TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences(t *testi
 	// Mock GitHub job API for Repo A (job 1001 on RunnerID 777) and Repo B (job 2002 on RunnerID 888).
 	var ghMu sync.Mutex
 	jobAStatus := "in_progress"
-	startedAt := time.Now().Add(-time.Minute).UTC()
-	completedAt := time.Now().UTC()
+	// A GitHub job on this runner cannot precede its recovered original START record.
+	startedAt := recoveredA.Physical.RecordedAt.UTC().Add(time.Nanosecond)
+	completedAt := startedAt.Add(time.Nanosecond)
 	var ghURL string
 	ghSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ghMu.Lock()

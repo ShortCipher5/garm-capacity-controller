@@ -1207,8 +1207,11 @@ func TestTier1ActiveProductionWriterEndToEndSharedCapTurnoverAndRecovery(t *test
 	// === STEP 5: Busy job refusal, owner-change refusal, and same-name replacement refusal ===
 	var ghMu sync.Mutex
 	jobAStatus := "in_progress"
-	startedAt := time.Now().Add(-time.Minute).UTC()
-	completedAt := time.Now().UTC()
+	if recoveredA.Record.Physical.RecordedAt.IsZero() {
+		t.Fatal("recovery did not preserve the original physical binding time")
+	}
+	startedAt := recoveredA.Record.Physical.RecordedAt.Add(time.Nanosecond).UTC()
+	completedAt := startedAt.Add(time.Nanosecond)
 	var ghURL string
 	ghSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ghMu.Lock()

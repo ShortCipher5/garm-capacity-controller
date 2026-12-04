@@ -1165,14 +1165,38 @@ func TestGuardedNativeStockGatewayAndAllocatorConsumeFixedPoolGrantsEndToEnd(t *
 	if err != nil {
 		t.Fatalf("LookupGuardedStockPhysicalBinding failed: %v", err)
 	}
+	owner.mu.Lock()
+	state := owner.execs[physical.PermitID]
+	var originalStart admission.NativeOperationClaim
+	var originalStartOperation string
+	if state != nil {
+		originalStart = state.start
+		originalStartOperation = state.startOpID
+	}
+	owner.mu.Unlock()
+	if originalStart.ID == "" || originalStart.ID != physical.StartStepClaimID ||
+		originalStart.PermitID != physical.PermitID || originalStartOperation != physical.StartOperationID ||
+		originalStart.ClaimedAt.IsZero() || physical.RecordedAt.Before(originalStart.ClaimedAt) {
+		t.Fatal("fixture does not hold the original physical runner's START claim")
+	}
+	// The positive job begins after the original START is confirmed, not at
+	// an arbitrary clock offset. First publish the otherwise identical job
+	// just before that exact claim to prove it cannot release the charge.
 	var ghURL string
-	startedAt := time.Now().Add(-time.Minute).UTC()
+	var jobMu sync.Mutex
+	premature := true
 	completedAt := time.Now().UTC()
 	ghSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/repos/example/private-repo/actions/jobs/1001" {
 			w.WriteHeader(404)
 			return
 		}
+		jobMu.Lock()
+		startedAt := physical.RecordedAt
+		if premature {
+			startedAt = originalStart.ClaimedAt.Add(-time.Nanosecond)
+		}
+		jobMu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"id": 1001, "run_id": 10, "run_attempt": 1, "runner_id": 777, "runner_name": "runner-a",
 			"url": ghURL + r.URL.Path, "run_url": ghURL + "/repos/example/private-repo/actions/runs/10",
@@ -1208,12 +1232,28 @@ func TestGuardedNativeStockGatewayAndAllocatorConsumeFixedPoolGrantsEndToEnd(t *
 	if err != nil {
 		t.Fatal(err)
 	}
+	earlyObs, err := ghClient.ObserveJobLifecycle(ctx, repoDesc, 1001, jitSource.Observation())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordNativeJob(ctx, physical.PermitID, earlyObs); !errors.Is(err, admission.ErrNativeJob) {
+		t.Fatalf("a GitHub job started before the original START claim must be refused: %v", err)
+	}
+	stillHeld, err := store.ReadSnapshot(ctx)
+	if err != nil || stillHeld.Allocated.Global.Runners != 1 ||
+		stillHeld.Reservations[physical.RequestKey].Request.Key != physical.RequestKey {
+		t.Fatalf("a refused job timestamp did not retain the exact runner charge: %v", err)
+	}
+
+	jobMu.Lock()
+	premature = false
+	jobMu.Unlock()
 	compObs, err := ghClient.ObserveJobLifecycle(ctx, repoDesc, 1001, jitSource.Observation())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := store.RecordNativeJob(ctx, physical.PermitID, compObs); err != nil {
-		t.Fatal(err)
+		t.Fatalf("terminal job for the exact started runner: %v", err)
 	}
 
 	owner.mu.Lock()
