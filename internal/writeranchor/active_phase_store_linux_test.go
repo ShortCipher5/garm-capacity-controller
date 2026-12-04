@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 type activePhaseFixture struct {
@@ -29,11 +31,14 @@ func activePhaseTestFixture(t *testing.T) activePhaseFixture {
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
+	if !activePhaseWritableFS(dir) {
+		t.Skip("phase durability fixture requires a non-TMPFS temp directory")
+	}
 	f := activePhaseFixture{
 		path: filepath.Join(dir, "active-phases.db"), key: key, genesis: Head{1, repeated("4")},
 		binding: ActivePhaseBinding{
 			Custodian:        Binding{repeated("1"), repeated("2"), repeated("3")},
-			WriterGeneration: 4, WriterPublicKey: [ed25519.PublicKeySize]byte(pub),
+			WriterGeneration: 4, WriterPublicKey: [ed25519.PublicKeySize]byte(pub), GenesisSHA256: repeated("4"),
 		},
 	}
 	if err := InitializeActivePhases(context.Background(), f.path, f.binding, f.genesis); err != nil {
@@ -97,8 +102,8 @@ func TestActivePhaseStoreRetainsExactOriginalAcrossReopen(t *testing.T) {
 		t.Fatalf("reader completed hold: %+v %v", got, err)
 	}
 	write := f.open(t, true)
-	if out, err := write.Reserve(ctx, p, f.reserveSig(t, p)); err != nil || out != originalHold {
-		t.Fatalf("replay did not return original hold: %+v %v", out, err)
+	if out, err := write.Reserve(ctx, p, f.reserveSig(t, p)); out != (ActivePhaseReceipt{}) || !errors.Is(err, ErrHeld) {
+		t.Fatalf("held replay returned another reservation success: %+v %v", out, err)
 	}
 	if out, err := write.Reserve(ctx, other, f.reserveSig(t, other)); out != (ActivePhaseReceipt{}) || !errors.Is(err, ErrHeld) {
 		t.Fatalf("different request bypassed hold: %+v %v", out, err)
@@ -213,5 +218,80 @@ func TestActivePhaseStoreRefusesSchemaDriftAndReinitialization(t *testing.T) {
 	}
 	if st, err := s.Inspect(ctx); st != (ActivePhaseStatus{}) || !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("unverified catalog responded: %+v %v", st, err)
+	}
+}
+
+func TestActivePhaseStoreRequiresExternallyPinnedGenesis(t *testing.T) {
+	ctx := context.Background()
+	f := activePhaseTestFixture(t)
+	wrong := f.binding
+	wrong.GenesisSHA256 = repeated("f")
+	if wrong.GenesisSHA256 == f.genesis.CheckpointSHA256 {
+		t.Fatal("wrong-genesis fixture is not distinct")
+	}
+	for _, write := range []bool{false, true} {
+		if s, err := OpenActivePhases(ctx, f.path, wrong, write); s != nil || !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("opened with wrong genesis (write=%v): %v", write, err)
+		}
+	}
+	path := filepath.Join(filepath.Dir(f.path), "wrong-genesis.db")
+	if err := InitializeActivePhases(ctx, path, wrong, f.genesis); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("initialized against mismatched genesis: %v", err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("wrong genesis created a file: %v", err)
+	}
+	s := f.open(t, true)
+	intent := ActivePhaseIntent{repeated("5"), PhaseOwnerClaim, repeated("6"), f.genesis}
+	foreign := f
+	foreign.binding = wrong
+	if out, err := s.Reserve(ctx, intent, foreign.reserveSig(t, intent)); out != (ActivePhaseReceipt{}) || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("same key but different enrolled genesis signed a reservation: %+v %v", out, err)
+	}
+	if got, err := s.Published(ctx); err != nil || got != f.genesis {
+		t.Fatalf("wrong-genesis checks altered correct checkpoint: %+v %v", got, err)
+	}
+}
+
+func TestActivePhaseStoreRefusesVolatileWritableFilesystem(t *testing.T) {
+	var fs unix.Statfs_t
+	if err := unix.Statfs("/dev/shm", &fs); err != nil || uint32(fs.Type) != unix.TMPFS_MAGIC {
+		t.Skip("local TMPFS fixture unavailable")
+	}
+	dir, err := os.MkdirTemp("/dev/shm", "writeranchor-phase-test-")
+	if err != nil {
+		t.Skip("local TMPFS fixture not writable")
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	ctx := context.Background()
+	f := activePhaseTestFixture(t)
+	path := filepath.Join(dir, "phase-fixture.db")
+	if activePhaseWritableFS(dir) {
+		t.Fatal("verified TMPFS path classified as writable durable custody")
+	}
+	if err := InitializeActivePhases(ctx, path, f.binding, f.genesis); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("phase store initialized on TMPFS: %v", err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("TMPFS refusal created a file: %v", err)
+	}
+	raw, err := os.ReadFile(f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := OpenActivePhases(ctx, path, f.binding, true); s != nil || !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("writable reopen admitted staged TMPFS copy: %v", err)
+	}
+	// This targeted restriction does not change diagnostic read access.
+	s, err := OpenActivePhases(ctx, path, f.binding, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if head, err := s.Published(ctx); err != nil || head != f.genesis {
+		t.Fatalf("read-only staged fixture not observable: %+v %v", head, err)
 	}
 }
