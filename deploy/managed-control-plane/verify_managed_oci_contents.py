@@ -298,7 +298,11 @@ def verify_contents(path, target):
     return {**envelope, "diffids_verified": True, "role_executable_path": "/" + requested,
             "role_executable_sha256": executable.sha256, "elf_interpreter": interpreter,
             "interpreter_sha256": loader.sha256 if loader else None,
-            "stored_elf_structure_verified": True, "effective_role_access_verified": False,
+            "stored_elf_structure_verified": True,
+            # These are stored path checks, not a claim about the runtime mount root or effective identity.
+            "stored_numeric_role_nonroot_dac_verified": True,
+            "stored_root_directory_dac_checked": "" in fs,
+            "effective_role_access_verified": False,
             "executable_runtime_verified": False, "dynamic_libraries_verified": False,
             "deployment_authorized": False}
 
