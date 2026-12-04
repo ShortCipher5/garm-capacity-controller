@@ -60,13 +60,28 @@ jobs:
           export GOENV=off GOWORK=off GOTOOLCHAIN=local GOTELEMETRY=off CGO_ENABLED=1
           export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GOMODCACHE="$stage/mods" GOCACHE="$stage/prepcache"
           test "$("$stage/go/bin/go" version)" = 'go version go1.27.4 linux/amd64'
+          # Explicit "download all" may record sums. Give each module a
+          # private scratch pair; neither the checkout nor the offline test
+          # consumes the generated sums.
+          /usr/bin/install -d -m 0700 "$stage/prepmods"
           for role in ctrl up; do
             (
               cd "$stage/$role"
+              scratch="$stage/prepmods/$role"
+              /usr/bin/install -d -m 0700 "$scratch"
+              /usr/bin/install -m 0600 go.mod "$scratch/staging.mod"
+              /usr/bin/install -m 0600 go.sum "$scratch/staging.sum"
               printf 'stock-wire prep: %s dependency-download\n' "$role"
-              "$stage/go/bin/go" mod download all
+              "$stage/go/bin/go" mod download -modfile="$scratch/staging.mod" all
               printf 'stock-wire prep: %s dependency-verification\n' "$role"
-              "$stage/go/bin/go" mod verify
+              "$stage/go/bin/go" mod verify -modfile="$scratch/staging.mod"
+              if ! /usr/bin/cmp -s -- go.mod "$scratch/staging.mod"; then
+                printf 'stock-wire prep: %s module-requirements-drift\n' "$role" >&2
+                exit 1
+              fi
+              /usr/bin/unlink "$scratch/staging.mod"
+              /usr/bin/unlink "$scratch/staging.sum"
+              /usr/bin/rmdir "$scratch"
               printf 'stock-wire prep: %s checkout-status\n' "$role"
               if "${git_cmd[@]}" status --porcelain --untracked-files=all --ignored >"$stage/git-status" 2>/dev/null; then
                 :
@@ -101,6 +116,7 @@ jobs:
               printf 'stock-wire prep: %s clean\n' "$role"
             )
           done
+          /usr/bin/rmdir "$stage/prepmods"
           PREP
 
           # Keep Git's normal exact ownership check intact. Isolate the
