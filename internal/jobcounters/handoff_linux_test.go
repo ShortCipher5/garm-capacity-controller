@@ -182,8 +182,9 @@ func TestEstablishOriginalCustodyRefusesBeforeRegistrationOnPhysicalMismatch(t *
 }
 
 type stubRegistrationHandle struct {
-	facts   admission.NativeCounterRegistrationFacts
-	revoked atomic.Bool
+	facts      admission.NativeCounterRegistrationFacts
+	revoked    atomic.Bool
+	bindActive func(demandrepair.ActiveRunnerAssignment) (admission.NativeCounterAssignment, bool)
 }
 
 func (r *stubRegistrationHandle) Current() bool { return !r.revoked.Load() }
@@ -193,6 +194,12 @@ func (r *stubRegistrationHandle) Facts() (admission.NativeCounterRegistrationFac
 		return admission.NativeCounterRegistrationFacts{}, false
 	}
 	return r.facts, true
+}
+func (r *stubRegistrationHandle) BindActive(receipt demandrepair.ActiveRunnerAssignment) (admission.NativeCounterAssignment, bool) {
+	if r.revoked.Load() || r.bindActive == nil {
+		return admission.NativeCounterAssignment{}, false
+	}
+	return r.bindActive(receipt)
 }
 
 func matchingRegistrationFacts(w *stubHeldWorkload) admission.NativeCounterRegistrationFacts {

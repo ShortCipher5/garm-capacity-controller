@@ -124,6 +124,7 @@ type counterRegistrationHandle interface {
 	Current() bool
 	Revoke()
 	Facts() (admission.NativeCounterRegistrationFacts, bool)
+	BindActive(receipt demandrepair.ActiveRunnerAssignment) (admission.NativeCounterAssignment, bool)
 }
 
 var _ counterRegistrationHandle = admission.NativeCounterRegistration{}
@@ -479,6 +480,29 @@ func (c *OriginalCustody) OpenProducer(ctx context.Context, job cihealth.JobKey)
 		return nil, fmt.Errorf("%w: original custody lost during producer open", ErrProducer)
 	}
 	return p, nil
+}
+
+func (c *OriginalCustody) bindActive(receipt demandrepair.ActiveRunnerAssignment) (admission.NativeCounterAssignment, bool) {
+	if c == nil {
+		return admission.NativeCounterAssignment{}, false
+	}
+	c.mu.Lock()
+	if !c.currentLocked() {
+		c.mu.Unlock()
+		return admission.NativeCounterAssignment{}, false
+	}
+	reg := c.regCheck
+	c.mu.Unlock()
+	bound, ok := reg.BindActive(receipt)
+	if !ok {
+		// If the registration revoked due to a conflicting job, propagate it.
+		_ = c.Current()
+		return admission.NativeCounterAssignment{}, false
+	}
+	if !c.Current() {
+		return admission.NativeCounterAssignment{}, false
+	}
+	return bound, true
 }
 
 func (c *OriginalCustody) kernelKeyLocked() provisionalKernelKey {

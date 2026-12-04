@@ -114,9 +114,22 @@ func (r *provisionalPointRing) snapshot(key provisionalKernelKey) (provisionalRi
 	if r == nil || r.refused || len(r.points) < 2 || r.key != key {
 		return provisionalRingSnapshot{}, errProvisionalRing
 	}
+	return r.snapshotLocked(), nil
+}
+
+// snapshotForPromotion returns a detached copy when at least one pre-start
+// opening observation has been captured for key.
+func (r *provisionalPointRing) snapshotForPromotion(key provisionalKernelKey) (provisionalRingSnapshot, error) {
+	if r == nil || r.refused || len(r.points) < 1 || r.key != key {
+		return provisionalRingSnapshot{}, errProvisionalRing
+	}
+	return r.snapshotLocked(), nil
+}
+
+func (r *provisionalPointRing) snapshotLocked() provisionalRingSnapshot {
 	out := make([]provisionalRingPoint, len(r.points))
 	for i := range out {
 		out[i] = cloneProvisionalPoint(r.points[(r.next+i)%len(r.points)])
 	}
-	return provisionalRingSnapshot{points: out, truncated: r.truncated}, nil
+	return provisionalRingSnapshot{points: out, truncated: r.truncated}
 }
