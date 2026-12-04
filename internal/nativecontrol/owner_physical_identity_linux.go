@@ -51,7 +51,10 @@ func (o *executionOwner) serveExecutionRecovery(w http.ResponseWriter, r *http.R
 		StartOutcome:     "absent",
 	}
 	if execution.create != nil && hash(execution.create.claim.ID) {
-		o.observe(r.Context(), execution, execution.create)
+		if err := o.observe(r.Context(), execution, execution.create); err != nil && o.isFenced() {
+			http.Error(w, "owner surface fenced during recovery read", http.StatusConflict)
+			return
+		}
 		rec.CreateStepClaimID = execution.create.claim.ID
 		rec.CreateOutcome = execution.create.current.Outcome
 	}
@@ -60,9 +63,16 @@ func (o *executionOwner) serveExecutionRecovery(w http.ResponseWriter, r *http.R
 		rec.BootstrapOutcome = execution.bootstrapRecord.Outcome
 	}
 	if execution.start != nil && hash(execution.start.claim.ID) {
-		o.observe(r.Context(), execution, execution.start)
+		if err := o.observe(r.Context(), execution, execution.start); err != nil && o.isFenced() {
+			http.Error(w, "owner surface fenced during recovery read", http.StatusConflict)
+			return
+		}
 		rec.StartStepClaimID = execution.start.claim.ID
 		rec.StartOutcome = execution.start.current.Outcome
+	}
+	if o.isFenced() {
+		http.Error(w, "owner surface fenced", http.StatusConflict)
+		return
 	}
 	if !rec.Valid() {
 		http.Error(w, "execution recovery record invalid", http.StatusConflict)

@@ -71,6 +71,10 @@ func (o *executionOwner) servePhysicalProof(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "owner surface unavailable; retain charges", http.StatusConflict)
 		return true
 	}
+	if err := o.checkManagedSurface(ctx); err != nil || o.isFenced() {
+		http.Error(w, "owner surface fenced; retain charges", http.StatusConflict)
+		return true
+	}
 	if _, err := o.snapshotOwnerEpoch(ctx, o.epoch.scope, o.epoch.incarnation, challenge); err != nil || time.Since(began) > 5*time.Second || !joined.proof.Fresh() {
 		http.Error(w, "owner epoch drifted during physical proof; retain charges", http.StatusConflict)
 		return true

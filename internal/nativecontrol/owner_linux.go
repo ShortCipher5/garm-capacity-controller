@@ -130,6 +130,9 @@ func buildExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims
 		if owner.serveOwnerEpoch(w, r, serverLeaf, claimLeaf) {
 			return
 		}
+		if owner.serveFencedOperation(w, r) {
+			return
+		}
 		if !owner.enforceRequestEpoch(w, r) {
 			return
 		}
@@ -254,7 +257,11 @@ func (o *executionOwner) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if parts[0] == "operations" && len(parts) == 3 && parts[2] == "terminal" {
-			o.observe(r.Context(), execution, step)
+			err := o.observe(r.Context(), execution, step)
+			if err != nil && o.isFenced() {
+				http.Error(w, "native owner fenced; retain charges", http.StatusConflict)
+				return
+			}
 			respond(w, 200, step.current)
 			return
 		}
@@ -272,7 +279,9 @@ func (o *executionOwner) serve(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "held incarnation unavailable", 409)
 				return
 			}
-			if e := o.api.VerifyRunningStorage(r.Context(), execution.prepared, o.quota, execution.quota, execution.guest); e != nil {
+			if e := o.withManagedSurface(r.Context(), func() error {
+				return o.api.VerifyRunningStorage(r.Context(), execution.prepared, o.quota, execution.quota, execution.guest)
+			}); e != nil {
 				http.Error(w, "original storage identity unavailable", 409)
 				return
 			}
@@ -306,8 +315,15 @@ func (o *executionOwner) serve(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "successful create required", 409)
 				return
 			}
-			q, e := o.api.VerifyStoppedQuota(r.Context(), execution.prepared, o.quota)
-			if e != nil || q.ResourceID() != step.current.ResourceID {
+			var q nativeapi.StoppedQuota
+			if e := o.withManagedSurface(r.Context(), func() error {
+				verified, err := o.api.VerifyStoppedQuota(r.Context(), execution.prepared, o.quota)
+				if err != nil || verified.ResourceID() != step.current.ResourceID {
+					return ErrControl
+				}
+				q = verified
+				return nil
+			}); e != nil || !q.Valid() || q.ResourceID() != step.current.ResourceID {
 				http.Error(w, "quota unavailable", 409)
 				return
 			}
@@ -373,6 +389,17 @@ func (o *executionOwner) create(ctx context.Context, in executionRequest) (strin
 		op = created
 		return nil
 	}); e != nil {
+		// If CreateStopped succeeded before the post-operation fence check
+		// failed, preserve the original operation handle and ID under an
+		// uncertain ("unknown") outcome so read-only reconciliation can
+		// observe it without ever retrying CREATE.
+		if op.Valid() {
+			step.op = op
+			step.accepted.OperationID = op.ID()
+			step.current.OperationID = op.ID()
+		}
+		step.accepted.Outcome = "unknown"
+		step.current.Outcome = "unknown"
 		return claim.ID, ErrControl
 	}
 	step.op = op
@@ -394,36 +421,72 @@ func (o *executionOwner) installStep(execution *ownerExecution, claim admission.
 	o.mu.Unlock()
 	return step
 }
-func (o *executionOwner) observe(ctx context.Context, execution *ownerExecution, step *ownerStep) {
-	if step.current.Outcome != "accepted" {
-		return
+func (o *executionOwner) observe(ctx context.Context, execution *ownerExecution, step *ownerStep) error {
+	if step.current.Outcome == "succeeded" || step.current.Outcome == "failed" {
+		return nil
 	}
-	_ = o.withManagedSurface(ctx, func() error {
+	if step.current.Outcome != "accepted" && !(step.current.Outcome == "unknown" && step.op.Valid()) {
+		return nil
+	}
+	var nextOp nativeapi.Operation
+	var nextResourceID string
+	var nextGuest nativeapi.GuestIncarnation
+	var hasGuest bool
+	var nextOutcome string
+	err := o.withManagedSurface(ctx, func() error {
 		op, e := o.api.ObserveOperation(ctx, step.op)
 		if e != nil {
-			step.current.Outcome = "unknown"
 			return e
 		}
-		step.op = op
+		nextOp = op
+		nextOutcome = op.Outcome()
 		if op.Outcome() == "succeeded" {
 			id, e := o.api.ObserveResource(ctx, execution.prepared, step.claim.Step == admission.NativeStart)
 			if e != nil || (step.claim.Step == admission.NativeStart && id != execution.quota.ResourceID()) {
-				step.current.Outcome = "unknown"
 				return ErrControl
 			}
-			step.current.ResourceID = id
+			nextResourceID = id
 			if step.claim.Step == admission.NativeStart {
 				guest, err := o.api.ObserveGuestIncarnation(ctx, execution.prepared, id)
 				if err != nil {
-					step.current.Outcome = "unknown"
 					return err
 				}
-				execution.guest = guest
+				nextGuest = guest
+				hasGuest = true
 			}
 		}
-		step.current.Outcome = op.Outcome()
 		return nil
 	})
+	if err != nil {
+		if hasGuest {
+			nextGuest.Close()
+		}
+		if nextOp.Valid() {
+			step.op = nextOp
+			if step.current.OperationID == "" {
+				step.current.OperationID = nextOp.ID()
+			}
+		}
+		if nextResourceID != "" && step.current.ResourceID == "" {
+			step.current.ResourceID = nextResourceID
+		}
+		step.current.Outcome = "unknown"
+		return ErrControl
+	}
+	if nextOp.Valid() {
+		step.op = nextOp
+		if step.current.OperationID == "" {
+			step.current.OperationID = nextOp.ID()
+		}
+	}
+	if nextResourceID != "" {
+		step.current.ResourceID = nextResourceID
+	}
+	if hasGuest {
+		execution.guest = nextGuest
+	}
+	step.current.Outcome = nextOutcome
+	return nil
 }
 func (o *executionOwner) start(ctx context.Context, permit string) (string, error) {
 	if !permitID(permit) {
@@ -448,27 +511,31 @@ func (o *executionOwner) start(ctx context.Context, permit string) (string, erro
 		return "", ErrControl
 	}
 	var q nativeapi.StoppedQuota
+	var lifetime nativeapi.DatasetLifetime
+	var reclamation nativeapi.StorageReclamationTracker
 	if e := o.withManagedSurface(ctx, func() error {
 		verifiedQuota, err := o.api.VerifyStoppedQuota(ctx, execution.prepared, o.quota)
 		if err != nil || verifiedQuota.ResourceID() != execution.quota.ResourceID() || verifiedQuota.DatasetGUID() != execution.quota.DatasetGUID() || verifiedQuota.Dataset() != execution.quota.Dataset() {
 			return ErrControl
 		}
-		lifetime, err := o.api.CaptureDatasetLifetime(ctx, execution.prepared, verifiedQuota, o.quota)
+		capturedLife, err := o.api.CaptureDatasetLifetime(ctx, execution.prepared, verifiedQuota, o.quota)
 		if err != nil {
 			return err
 		}
-		reclamation, err := o.api.CaptureStorageReclamation(ctx, execution.prepared, verifiedQuota, o.quota, o.pools)
+		capturedRec, err := o.api.CaptureStorageReclamation(ctx, execution.prepared, verifiedQuota, o.quota, o.pools)
 		if err != nil {
 			return err
 		}
-		execution.datasetLife = lifetime
-		execution.reclamation = reclamation
-		execution.reclamationCaptured = true
+		lifetime = capturedLife
+		reclamation = capturedRec
 		q = verifiedQuota
 		return nil
 	}); e != nil {
 		return "", ErrControl
 	}
+	execution.datasetLife = lifetime
+	execution.reclamation = reclamation
+	execution.reclamationCaptured = true
 	claim, e := o.claims.step(ctx, execution.parent, admission.NativeStart)
 	if e != nil {
 		return "", e
@@ -492,6 +559,17 @@ func (o *executionOwner) start(ctx context.Context, permit string) (string, erro
 		op = started
 		return nil
 	}); e != nil {
+		if op.Valid() {
+			step.op = op
+			step.accepted.OperationID = op.ID()
+			step.current.OperationID = op.ID()
+		}
+		if q.Valid() {
+			step.accepted.ResourceID = q.ResourceID()
+			step.current.ResourceID = q.ResourceID()
+		}
+		step.accepted.Outcome = "unknown"
+		step.current.Outcome = "unknown"
 		return claim.ID, ErrControl
 	}
 	step.op = op
