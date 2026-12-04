@@ -136,16 +136,37 @@ func (c *Coordinator) BoundOwnerEpoch() (admission.NativeOwnerEpochBinding, bool
 	return *c.ownerEpoch, true
 }
 
+func (c *Coordinator) verifyCustodianReadOnly(ctx context.Context) error {
+	if c == nil || c.custodian == nil {
+		return nil
+	}
+	if c.custodian.Client == nil || c.custodian.ExpectedEpoch == 0 || c.ownerEpoch == nil {
+		return admission.ErrNativeOwnerFence
+	}
+	checkpoint := c.custodian.Checkpoint
+	if checkpoint == "" {
+		var err error
+		checkpoint, err = GuardedCustodianCheckpoint(c.ownerEpoch.OwnerScopeSHA256, c.ownerEpoch.OwnerIncarnation, c.custodian.Binding, c.custodian.ExpectedEpoch, c.binding.Sequence)
+		if err != nil {
+			return admission.ErrNativeOwnerFence
+		}
+	}
+	if err := c.custodian.Client.Verify(ctx, c.custodian.Binding.Lineage, checkpoint); err != nil {
+		return admission.ErrNativeOwnerFence
+	}
+	return nil
+}
+
 // VerifyOwnerReconnect re-verifies live challenge-bound owner continuity against
 // the durable ledger binding (and optional external custodian). If the owner,
 // socket or Incus daemon became unavailable, stale, replaced or restored, it
-// fails closed and leaves all reservations charged.
+// fails closed with admission.ErrNativeOwnerFence and leaves all reservations charged.
 func (c *Coordinator) VerifyOwnerReconnect(ctx context.Context) (admission.NativeOwnerEpochBinding, error) {
 	if c == nil || c.store == nil || c.ownerEpoch == nil {
-		return admission.NativeOwnerEpochBinding{}, ErrUnknown
+		return admission.NativeOwnerEpochBinding{}, admission.ErrNativeOwnerFence
 	}
 	if err := c.bindOrVerifyOwnerEpoch(ctx, c.custodian); err != nil {
-		return admission.NativeOwnerEpochBinding{}, ErrUnknown
+		return admission.NativeOwnerEpochBinding{}, admission.ErrNativeOwnerFence
 	}
 	return *c.ownerEpoch, nil
 }

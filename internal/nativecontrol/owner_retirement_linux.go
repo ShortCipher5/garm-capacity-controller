@@ -104,8 +104,18 @@ func (o *executionOwner) retire(ctx context.Context, in admission.NativeRetireme
 	if e = o.withManagedSurface(ctx, func() error {
 		var stepErr error
 		if step == admission.NativeRetireStop {
+			if o.fenceState.requireExplicit {
+				if _, err := o.api.ObserveLiveRunningStorage(ctx, x.prepared, o.quota, x.quota, x.guest); err != nil {
+					return err
+				}
+			}
 			operation, stepErr = o.api.StopForRetirement(ctx, x.prepared, x.quota, o.quota)
 		} else {
+			if o.fenceState.requireExplicit {
+				if _, err := o.api.ObserveLiveStoppedStorage(ctx, x.prepared, o.quota, x.quota, x.guest); err != nil {
+					return err
+				}
+			}
 			operation, stepErr = o.api.DeleteForRetirement(ctx, x.prepared, t.stop.operation, o.quota)
 		}
 		return stepErr

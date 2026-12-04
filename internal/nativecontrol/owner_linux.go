@@ -188,6 +188,10 @@ func (o *executionOwner) serve(w http.ResponseWriter, r *http.Request) {
 		o.serveExecutionRecovery(w, r, parts[1])
 		return
 	}
+	if len(parts) == 3 && parts[0] == "executions" && parts[2] == "current-incarnation" && r.Method == http.MethodGet {
+		o.serveCurrentIncarnation(w, r, parts[1])
+		return
+	}
 	if len(parts) == 3 && parts[0] == "executions" && parts[2] == "journal" && r.Method == http.MethodGet {
 		record, e := o.protectedJournal(r.Context(), parts[1])
 		if e != nil {

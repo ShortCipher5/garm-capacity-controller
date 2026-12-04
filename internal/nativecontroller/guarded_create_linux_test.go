@@ -27,6 +27,8 @@ import (
 )
 
 const guardedGeneration = "44444444-4444-4444-8444-444444444444"
+const stopRetireOp = "55555555-5555-4555-8555-555555555555"
+const deleteRetireOp = "66666666-6666-4666-8666-666666666666"
 
 type guardedOwnerFixture struct {
 	t                       *testing.T
@@ -34,14 +36,23 @@ type guardedOwnerFixture struct {
 	mode                    string
 	incarnation             string
 	scopeSHA256             string
+	liveResourceID          string
+	liveGeneration          string
+	liveDatasetGUID         string
+	livePIDNSInode          uint64
+	liveCgroupInode         uint64
+	journalReady            bool
 	descriptor              nativeidentity.Descriptor
 	store                   *admission.SQLiteStore
 	authority               admission.NativeOwnerAuthority
 	parent                  admission.FreshNativeClaim
 	create, start           admission.NativeOperationClaim
 	bootstrap               admission.NativeBootstrapClaim
+	retireIntent            admission.NativeRetirementIntent
+	stopClaim, deleteClaim  admission.NativeRetirementClaim
 	createCalls, startCalls int
 	bootstrapCalls          int
+	stopCalls, deleteCalls  int
 }
 
 func (o *guardedOwnerFixture) serve(w http.ResponseWriter, r *http.Request) {
@@ -263,6 +274,154 @@ func (o *guardedOwnerFixture) serve(w http.ResponseWriter, r *http.Request) {
 			ResourceID: resource, Generation: guardedGeneration,
 			StorageBackend: "zfs", Dataset: "private/containers/" + p.Envelope.NativeName, DatasetGUID: "98765",
 			PIDNamespaceInode: 4026532201, CgroupInode: 819204,
+		})
+		return
+	}
+	if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/current-incarnation") {
+		permit := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/native/executions/"), "/current-incarnation")
+		challenge := r.Header.Get(nativeidentity.OwnerEpochChallengeHeader)
+		if !hash(challenge) || o.parent.Envelope.PermitID != permit || o.start.ID == "" {
+			w.WriteHeader(409)
+			return
+		}
+		liveRes := o.liveResourceID
+		if liveRes == "" {
+			liveRes = resource
+		}
+		liveGen := o.liveGeneration
+		if liveGen == "" {
+			liveGen = guardedGeneration
+		}
+		liveGUID := o.liveDatasetGUID
+		if liveGUID == "" {
+			liveGUID = "98765"
+		}
+		livePIDNS := o.livePIDNSInode
+		if livePIDNS == 0 {
+			livePIDNS = 4026532201
+		}
+		liveCgroup := o.liveCgroupInode
+		if liveCgroup == 0 {
+			liveCgroup = 819204
+		}
+		p := o.parent.Envelope
+		json.NewEncoder(w).Encode(nativeidentity.CurrentIncarnationRecord{
+			PermitID:          p.PermitID,
+			DomainID:          p.DomainID,
+			PolicyDigest:      p.PolicyDigest,
+			OwnerIncarnation:  o.incarnation,
+			OwnerScopeSHA256:  o.scopeSHA256,
+			NativeName:        p.NativeName,
+			CreateOperationID: createOp,
+			StartOperationID:  startOp,
+			ResourceID:        liveRes,
+			Generation:        liveGen,
+			StorageBackend:    "zfs",
+			Dataset:           "private/containers/" + p.NativeName,
+			DatasetGUID:       liveGUID,
+			PIDNamespaceInode: livePIDNS,
+			CgroupInode:       liveCgroup,
+			ContainerState:    "running",
+			Challenge:         challenge,
+		})
+		return
+	}
+	if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/journal") {
+		permit := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/native/executions/"), "/journal")
+		if !o.journalReady || o.parent.Envelope.PermitID != permit {
+			w.WriteHeader(503)
+			return
+		}
+		p := o.parent.Envelope
+		json.NewEncoder(w).Encode(nativeidentity.ProtectedJournalRecord{
+			PermitID:           p.PermitID,
+			EnvelopeDigest:     o.parent.EnvelopeDigest,
+			DomainID:           p.DomainID,
+			PolicyDigest:       p.PolicyDigest,
+			NativeName:         p.NativeName,
+			ResourceID:         resource,
+			ImageFingerprint:   p.Execution.Fingerprint,
+			InitSHA256:         strings.Repeat("3", 64),
+			State:              "process_tree_exited_unqualified",
+			RecordAt:           time.Now().UTC(),
+			GuestNetworkClosed: true,
+			ExitCode:           0,
+		})
+		return
+	}
+	if r.Method == http.MethodPost && (strings.HasSuffix(r.URL.Path, "/retire-stop") || strings.HasSuffix(r.URL.Path, "/retire-delete")) {
+		step := admission.NativeRetireStop
+		if strings.HasSuffix(r.URL.Path, "/retire-delete") {
+			step = admission.NativeRetireDelete
+			o.deleteCalls++
+		} else {
+			o.stopCalls++
+		}
+		var in admission.NativeRetirementIntent
+		if json.NewDecoder(r.Body).Decode(&in) != nil {
+			w.WriteHeader(400)
+			return
+		}
+		rawIntent, _ := json.Marshal(in)
+		intentDigest := nativeidentity.Fingerprint(rawIntent)
+		claim, err := o.store.ClaimNativeRetirement(r.Context(), o.authority, in.PermitID, intentDigest, step)
+		if err != nil {
+			w.WriteHeader(409)
+			return
+		}
+		o.retireIntent = in
+		if step == admission.NativeRetireStop {
+			o.stopClaim = claim
+			if o.mode == "retire-stop-lost-ack" {
+				o.mode = ""
+				w.WriteHeader(500)
+				return
+			}
+		} else {
+			o.deleteClaim = claim
+			if o.mode == "retire-delete-lost-ack" {
+				o.mode = ""
+				w.WriteHeader(500)
+				return
+			}
+		}
+		w.WriteHeader(201)
+		json.NewEncoder(w).Encode(map[string]string{"retirement_claim_id": claim.ID})
+		return
+	}
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/native/retirement-operations/") {
+		rest := strings.TrimPrefix(r.URL.Path, "/v1/native/retirement-operations/")
+		terminal := strings.HasSuffix(rest, "/terminal")
+		claimID := strings.TrimSuffix(rest, "/terminal")
+		claim := o.stopClaim
+		op := stopRetireOp
+		if claimID == o.deleteClaim.ID {
+			claim = o.deleteClaim
+			op = deleteRetireOp
+		}
+		if claimID == "" || claimID != claim.ID {
+			w.WriteHeader(404)
+			return
+		}
+		outcome := "accepted"
+		if terminal {
+			outcome = "succeeded"
+		}
+		in := o.retireIntent
+		json.NewEncoder(w).Encode(nativeidentity.RetirementOperationRecord{
+			PermitID:      in.PermitID,
+			IntentDigest:  claim.IntentDigest,
+			ClaimID:       claim.ID,
+			RequestDigest: claim.RequestDigest,
+			DomainID:      in.DomainID,
+			PolicyDigest:  in.PolicyDigest,
+			NativeName:    in.NativeName,
+			ResourceID:    in.ResourceID,
+			Dataset:       in.Dataset,
+			DatasetGUID:   in.DatasetGUID,
+			Step:          claim.Step,
+			OperationID:   op,
+			Outcome:       outcome,
 		})
 		return
 	}
