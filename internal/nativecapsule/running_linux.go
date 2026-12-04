@@ -216,7 +216,16 @@ func (r *Running) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !capsuleAdminRequestAllowed(req) || r.CheckScope(req.Context()) != nil {
 		return nil, ErrCapsule
 	}
-	return r.transport.RoundTrip(req)
+	checked, ok := prepareCapsuleAdminStateRequest(req)
+	if !ok {
+		return nil, ErrCapsule
+	}
+	// The validated state PUT may have spent time reading the caller body.
+	if checked != req && r.CheckScope(checked.Context()) != nil {
+		_ = checked.Body.Close()
+		return nil, ErrCapsule
+	}
+	return r.transport.RoundTrip(checked)
 }
 
 func (r *Running) EgressDigest() string {
