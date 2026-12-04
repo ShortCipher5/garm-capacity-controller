@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -178,13 +179,14 @@ func (m *Manager) CanResolvePoolIntent(intent Intent) bool {
 // UpdatePool records a durable immutable intent before calling the remote writer.
 // A confirmed request-ID replay returns the recorded observation without reading
 // or writing Garm. The caller must refresh separately to see current settings.
+// ErrQualifiedPoolActivationRequired reports that the general-purpose
+// settings path cannot enable a pool. A qualified activation coordinator,
+// not a stock compatibility update, must own that operation.
+var ErrQualifiedPoolActivationRequired = fmt.Errorf("pool enable requires qualified activation: %w", garmapi.ErrManagementUnsafe)
+
 func (m *Manager) UpdatePool(ctx context.Context, requestID, id, expected string, update garmapi.PoolUpdate, reason string) (garmapi.ManagedPool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if err := m.enter(ctx); err != nil {
-		return garmapi.ManagedPool{}, err
-	}
-	defer m.leave()
 	// Own a stable copy of caller-owned pointer/slice inputs.
 	raw, err := json.Marshal(update)
 	if err != nil {
@@ -194,6 +196,15 @@ func (m *Manager) UpdatePool(ctx context.Context, requestID, id, expected string
 	if json.Unmarshal(raw, &owned) != nil {
 		return garmapi.ManagedPool{}, garmapi.ErrManagementUnsafe
 	}
+	if owned.Enabled != nil && *owned.Enabled {
+		// No ordinary settings write or journal replay may substitute for
+		// a held activation review and its original-operation receipt.
+		return garmapi.ManagedPool{}, ErrQualifiedPoolActivationRequired
+	}
+	if err := m.enter(ctx); err != nil {
+		return garmapi.ManagedPool{}, err
+	}
+	defer m.leave()
 	if owned.Tags != nil {
 		sort.Strings(*owned.Tags)
 	}

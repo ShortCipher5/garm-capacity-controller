@@ -11,8 +11,11 @@ job, provider process, response payload or error log. Writes default off.
 - Read sanitized configured pools/repositories using authenticated GET requests.
   No unscoped repository collection, provider specs, credentials, instance/job
   payloads or raw upstream errors are returned.
-- Update existing pool tags, priority, maximum, minimum idle and enabled state.
-  All inputs are typed and bounded. Minimum idle must not exceed maximum.
+- Update existing pool tags, priority, maximum, and minimum idle, or explicitly
+  disable an existing pool. Generic settings writes cannot enable a pool; see
+  the separately qualified [activation boundary](garm-pool-onboarding.md#required-next-core-contract-not-implemented-here),
+  which is not installed by this tool. All inputs are typed and bounded.
+  Minimum idle must not exceed maximum.
 - Update an existing repository's balancer to `roundrobin` or `pack`.
 - Verify fresh preflight settings against the caller's displayed fingerprint and
   read authoritative settings back after every successful write response.
