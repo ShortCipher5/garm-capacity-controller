@@ -214,14 +214,14 @@ func setupActivatedCLILedger(t *testing.T, pki *cliTestPKI) (dbPath, idPath, lin
 		NativeServerName:    "tier1-host-a",
 		NativeServerVersion: "6.0.4",
 	}
+	fence, err := store.BeginReconciliation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	obsDesc, err := nativeidentity.Observe(ctx, nativeidentity.Configuration{
 		Endpoint: ownerSrv.URL, TLS: ownerCliTLS, DomainID: domain, PolicyDigest: policy.Digest(),
 		OwnerServerLeaf: desc.OwnerServerLeaf, OwnerClientLeaf: desc.OwnerClientLeaf,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fence, err := store.BeginReconciliation(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +399,7 @@ func TestCapacityTier1WriterServeDefaultOffAndValidation(t *testing.T) {
 			poolA: {
 				ProviderName:      "stock",
 				ClientFingerprint: strings.Repeat("c", 64),
-				MetadataURL:       "https://127.0.0.1:9445/meta",
+				MetadataURL:       "https://127.0.0.1:9445/api/v1/metadata",
 				GitHubURL:         "https://github.com/org/repo-a",
 				Hosts: map[string]writerHostConfig{
 					"host-a": {

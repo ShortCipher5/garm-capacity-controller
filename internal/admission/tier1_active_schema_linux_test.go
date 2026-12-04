@@ -174,15 +174,14 @@ func TestTier1ActiveExistingV32MigrationPreservesAllStateAndActivationChecks(t *
 		NativeServerName:    "tier1-host-a",
 		NativeServerVersion: "6.0.4",
 	}
+	fence, err := store.BeginReconciliation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	obsDesc, err := nativeidentity.Observe(ctx, nativeidentity.Configuration{
 		Endpoint: ownerSrv.URL, TLS: ownerCliTLS, DomainID: domain, PolicyDigest: policy.Digest(),
 		OwnerServerLeaf: desc.OwnerServerLeaf, OwnerClientLeaf: desc.OwnerClientLeaf,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	fence, err := store.BeginReconciliation(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
