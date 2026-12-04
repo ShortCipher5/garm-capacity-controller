@@ -17,6 +17,45 @@ import (
 
 const guardedCustodianEpochDomain = "garm-guarded-owner-custodian-checkpoint/v1\x00"
 
+type ownerEpochInitFailure uint8
+
+const (
+	ownerEpochLookupFailed ownerEpochInitFailure = iota + 1
+	ownerEpochChallengeFailed
+	ownerEpochCustodianFailed
+	ownerEpochLedgerBindFailed
+	ownerEpochRecheckFailed
+)
+
+func (f ownerEpochInitFailure) String() string {
+	switch f {
+	case ownerEpochLookupFailed:
+		return "ledger-lookup"
+	case ownerEpochChallengeFailed:
+		return "owner-challenge"
+	case ownerEpochCustodianFailed:
+		return "custodian-check"
+	case ownerEpochLedgerBindFailed:
+		return "ledger-bind"
+	case ownerEpochRecheckFailed:
+		return "owner-recheck"
+	default:
+		return "not-reached"
+	}
+}
+
+// Only package-local model tests install this observer. The coordinator reports
+// a fixed stage on failure, never endpoint, credentials, or live response data.
+// Every caller still receives the exact ErrUnknown sentinel.
+type ownerEpochInitTraceKey struct{}
+
+func ownerEpochInitUnknown(ctx context.Context, failure ownerEpochInitFailure) error {
+	if trace, ok := ctx.Value(ownerEpochInitTraceKey{}).(*ownerEpochInitFailure); ok && trace != nil {
+		*trace = failure
+	}
+	return ErrUnknown
+}
+
 type CustodianFence struct {
 	Client        *writeranchor.Client
 	Binding       writeranchor.Binding
@@ -67,7 +106,7 @@ func (c *Coordinator) bindOrVerifyOwnerEpoch(ctx context.Context, fence *Custodi
 	existing, err := c.store.LookupNativeOwnerEpoch(ctx, c.binding.Sequence)
 	hasExisting := err == nil
 	if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, admission.ErrNativeOwnerFence) {
-		return ErrUnknown
+		return ownerEpochInitUnknown(ctx, ownerEpochLookupFailed)
 	}
 	// Look up via read transaction specifically distinguishing absent vs mismatch.
 	if hasExisting {
@@ -88,7 +127,7 @@ func (c *Coordinator) bindOrVerifyOwnerEpoch(ctx context.Context, fence *Custodi
 	}
 	observed, err := nativeidentity.ObserveOwnerEpoch(ctx, probe)
 	if err != nil || !observed.Valid() {
-		return ErrUnknown
+		return ownerEpochInitUnknown(ctx, ownerEpochChallengeFailed)
 	}
 	live := observed.Record()
 	var checkpoint string
@@ -102,12 +141,12 @@ func (c *Coordinator) bindOrVerifyOwnerEpoch(ctx context.Context, fence *Custodi
 			}
 		}
 		if err := fence.Client.Verify(ctx, fence.Binding.Lineage, checkpoint); err != nil {
-			return ErrUnknown
+			return ownerEpochInitUnknown(ctx, ownerEpochCustodianFailed)
 		}
 	}
 	bound, err := c.store.BindOrVerifyNativeOwnerEpoch(ctx, c.binding.Sequence, observed, pin)
 	if err != nil {
-		return ErrUnknown
+		return ownerEpochInitUnknown(ctx, ownerEpochLedgerBindFailed)
 	}
 	if fence != nil {
 		recheckCfg := probe
@@ -115,10 +154,10 @@ func (c *Coordinator) bindOrVerifyOwnerEpoch(ctx context.Context, fence *Custodi
 		recheckCfg.ExpectedOwnerScope = bound.OwnerScopeSHA256
 		rechecked, err := nativeidentity.ObserveOwnerEpoch(ctx, recheckCfg)
 		if err != nil || !rechecked.Valid() || rechecked.Record().Incarnation != bound.OwnerIncarnation || rechecked.Record().ScopeSHA256 != bound.OwnerScopeSHA256 {
-			return ErrUnknown
+			return ownerEpochInitUnknown(ctx, ownerEpochRecheckFailed)
 		}
 		if err := fence.Client.Verify(ctx, fence.Binding.Lineage, checkpoint); err != nil {
-			return ErrUnknown
+			return ownerEpochInitUnknown(ctx, ownerEpochCustodianFailed)
 		}
 	}
 	c.owner.ExpectedOwnerEpoch = bound.OwnerIncarnation
