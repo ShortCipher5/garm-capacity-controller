@@ -31,7 +31,18 @@ const guardedGeneration = "44444444-4444-4444-8444-444444444444"
 const stopRetireOp = "55555555-5555-4555-8555-555555555555"
 const deleteRetireOp = "66666666-6666-4666-8666-666666666666"
 
+// fixtureOwnerEpochWitness contains only bounded booleans/counters. It never
+// retains endpoint, challenge bytes, credentials, or serialized response data.
+type fixtureOwnerEpochWitness struct {
+	Requests                     int
+	ChallengeShapeOK             bool
+	GotEpochPin, GotScopePin     bool
+	ClientHandshakeComplete      bool
+	ResponseRecordValid, WroteOK bool
+}
+
 type guardedOwnerFixture struct {
+	epochWitness            fixtureOwnerEpochWitness
 	t                       *testing.T
 	mu                      sync.Mutex
 	mode                    string
@@ -73,11 +84,18 @@ func (o *guardedOwnerFixture) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == nativeidentity.OwnerEpochPath {
 		challenge := r.Header.Get(nativeidentity.OwnerEpochChallengeHeader)
-		if !hash(challenge) {
+		o.epochWitness = fixtureOwnerEpochWitness{
+			Requests:                o.epochWitness.Requests + 1,
+			ChallengeShapeOK:        hash(challenge),
+			GotEpochPin:             r.Header.Get(nativeidentity.OwnerEpochHeader) != "",
+			GotScopePin:             r.Header.Get(nativeidentity.OwnerEpochScopeHeader) != "",
+			ClientHandshakeComplete: r.TLS != nil && r.TLS.HandshakeComplete,
+		}
+		if !o.epochWitness.ChallengeShapeOK {
 			w.WriteHeader(400)
 			return
 		}
-		json.NewEncoder(w).Encode(nativeidentity.OwnerEpochRecord{
+		record := nativeidentity.OwnerEpochRecord{
 			Version:             "native-owner-epoch/v1",
 			DomainID:            o.descriptor.DomainID,
 			PolicyDigest:        o.descriptor.PolicyDigest,
@@ -91,7 +109,9 @@ func (o *guardedOwnerFixture) serve(w http.ResponseWriter, r *http.Request) {
 			ScopeSHA256:         o.scopeSHA256,
 			Incarnation:         o.incarnation,
 			Challenge:           challenge,
-		})
+		}
+		o.epochWitness.ResponseRecordValid = record.Valid()
+		o.epochWitness.WroteOK = json.NewEncoder(w).Encode(record) == nil
 		return
 	}
 	if r.URL.Path == nativeidentity.Path {
@@ -665,6 +685,21 @@ func setupGuardedCreateFixture(t *testing.T, mode string) (testFixture, *guarded
 	var initFailure ownerEpochInitFailure
 	coord, err := NewGuarded(context.WithValue(ctx, ownerEpochInitTraceKey{}, &initFailure), cconfig)
 	if err != nil {
+		if initFailure == ownerEpochChallengeFailed {
+			owner.mu.Lock()
+			initial := owner.epochWitness
+			owner.mu.Unlock()
+			// No additional activity in successful tests. This diagnostic only
+			// contacts the same disposable loopback fixture, with a strict bound.
+			retry, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			second, secondErr := nativeidentity.ObserveOwnerEpoch(retry, endpoint)
+			owner.mu.Lock()
+			repeated := owner.epochWitness
+			owner.mu.Unlock()
+			t.Fatalf("guarded coordinator construction: %v (owner epoch stage: %s; fixture first: %+v; fixture repeat: %+v; repeat accepted: %t)",
+				err, initFailure, initial, repeated, secondErr == nil && second.Valid())
+		}
 		t.Fatalf("guarded coordinator construction: %v (owner epoch stage: %s)", err, initFailure)
 	}
 	return testFixture{c: coord, s: s, plan: plan, host: host, auth: auth, digest: digest, config: cconfig, path: path}, owner, source
