@@ -6,9 +6,10 @@ import stat
 import subprocess
 import time
 import unittest
+from unittest.mock import patch
 
 from assemble_sqv_verifier import FILES
-from sqv_child_lifecycle import _finish_owned_child
+from sqv_child_lifecycle import _ChildLost, _abort_own_child, _finish_owned_child
 from sqv_owned_reader_drain import Drained
 from sqv_staging_fds import _owned
 
@@ -111,3 +112,44 @@ class ChildLifecycleTests(unittest.TestCase):
                 self.assertTrue(children[0].stderr.closed)
                 with self.assertRaises(ChildProcessError):
                     os.waitpid(children[0].pid, os.WNOHANG)
+
+
+    def test_abort_refuses_to_signal_on_explicit_ownership_loss(self):
+        class Child:
+            pid = 1234
+            returncode = None
+
+        for pidfd in (None, 6):
+            with self.subTest(pidfd=pidfd), \
+                    patch("sqv_child_lifecycle.os.waitpid", side_effect=ChildProcessError) as wait, \
+                    patch("sqv_child_lifecycle.os.kill") as numeric, \
+                    patch("sqv_child_lifecycle.signal.pidfd_send_signal", create=True) as held:
+                with self.assertRaises(_ChildLost):
+                    _abort_own_child(Child(), pidfd)
+                wait.assert_called_once_with(1234, os.WNOHANG)
+                numeric.assert_not_called()
+                held.assert_not_called()
+
+    def test_abort_reaps_before_signaling_and_prefers_held_identity(self):
+        class Child:
+            pid = 1234
+            returncode = None
+
+        with patch("sqv_child_lifecycle.os.waitpid", return_value=(1234, 0)), \
+                patch("sqv_child_lifecycle.os.kill") as numeric, \
+                patch("sqv_child_lifecycle.signal.pidfd_send_signal", create=True) as held:
+            child = Child()
+            _abort_own_child(child, 6)
+            numeric.assert_not_called()
+            held.assert_not_called()
+            self.assertEqual(child.returncode, 0)
+
+        with patch("sqv_child_lifecycle.os.waitpid",
+                   side_effect=((0, 0), (1234, signal.SIGKILL))), \
+                patch("sqv_child_lifecycle.os.kill") as numeric, \
+                patch("sqv_child_lifecycle.signal.pidfd_send_signal", create=True) as held:
+            child = Child()
+            _abort_own_child(child, 6)
+            numeric.assert_not_called()
+            held.assert_called_once_with(6, signal.SIGKILL)
+            self.assertEqual(child.returncode, -signal.SIGKILL)
