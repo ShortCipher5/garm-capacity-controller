@@ -222,6 +222,28 @@ WHERE name IN ('offline_native_identities','offline_stock_identity_receipts')`).
 			if sqliteSnapshot(t, s).Allocated.Global.Runners != 1 {
 				t.Fatal("v1 legacy handling changed the retained charge")
 			}
+			// A partial newer journal must not silently downgrade to the v1 read.
+			if _, err := s.db.Exec(sqliteOfflineStockJournalObjects[3].sql); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.LookupStockCreateHandle(ctx, authority, handle); !errors.Is(err, ErrStockCreateHandle) {
+				t.Fatal("partial v2 journal served legacy history", err)
+			}
+			if _, err := s.db.Exec("DROP TABLE offline_native_identities"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.db.Exec("DROP TRIGGER offline_stock_create_handle_immutable"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.LookupStockCreateHandle(ctx, authority, handle); !errors.Is(err, ErrStockCreateHandle) {
+				t.Fatal("v1 journal without immutable trigger served legacy history", err)
+			}
+			if _, err := s.db.Exec(sqliteOfflineStockHandleImmutableSQL); err != nil {
+				t.Fatal(err)
+			}
+			if record, err := s.LookupStockCreateHandle(ctx, authority, handle); err != nil || record.Handle != handle {
+				t.Fatal("restoring exact v1 schema failed to restore read-only history", err)
+			}
 		},
 	})
 }
