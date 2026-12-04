@@ -10,6 +10,7 @@ const stamp = (offset) => new Date(serverAt + offset).toISOString();
 const token = "ad".repeat(32);
 const current = (host, timeout, measurements) => ({
   host, status: "current", last_observed_at: stamp(-500), sample_expires_at: stamp(timeout),
+  sample_remaining_ms: Math.min(timeout, 90000),
   readings: measurements,
 });
 
@@ -141,4 +142,36 @@ test("observer caps the pressure lease and clears pressure on token or snapshot 
   assert.equal(f.rows().length, 0);
   assert.equal(f.timers.size, 0);
   assert.equal(f.ids["host-pressure"].hidden, true);
+});
+
+test("relative gateway budget beats a future wall expiry after gateway rollback", async () => {
+  const f = mount([
+    { ...current("rolled-back", 80000, { memoryAvailableBytes: 2097152 }), sample_remaining_ms: 1000 },
+    { ...current("consumed-in-flight", 80000, { memoryAvailableBytes: 3145728 }), sample_remaining_ms: 500 },
+    { ...current("not-proven", 80000, { memoryAvailableBytes: 4194304 }), sample_remaining_ms: undefined },
+  ]);
+  await f.ids.refresh.click();
+  const [ready, expired, unknown] = f.rows();
+  assert.match(ready.children[1].textContent, /RAM available 2 MiB/);
+  for (const row of [expired, unknown]) assert.doesNotMatch(row.children[1].textContent, /MiB/);
+  assert.deepEqual([...f.timers.values()].map(t => t.ms), [200]);
+  f.advance(200);
+  f.wake();
+  assert.match(ready.children[1].textContent, /stale/);
+  assert.doesNotMatch(ready.children[1].textContent, /MiB/);
+});
+
+test("malformed swap values are individually unobserved and cannot break other hosts", async () => {
+  const f = mount([
+    current("one", 8000, { memoryAvailableBytes: 2097152, swapInPagesPerSecond: [], swapOutPagesPerSecond: {} }),
+    current("two", 8000, { swapInPagesPerSecond: true, swapOutPagesPerSecond: "42" }),
+    current("three", 8000, { swapInPagesPerSecond: null, swapOutPagesPerSecond: -5 }),
+    current("four", 8000, { swapInPagesPerSecond: { valueOf: null, toString: null }, swapOutPagesPerSecond: 0 }),
+  ]);
+  await f.ids.refresh.click();
+  const rows = f.rows().map(row => row.children[1].textContent);
+  assert.equal(rows.length, 4);
+  for (const row of rows.slice(0, 3)) assert.match(row, /swap in unobserved, out unobserved\./);
+  assert.match(rows[0], /RAM available 2 MiB/);
+  assert.match(rows[3], /swap in unobserved, out 0 pages\/s\./);
 });

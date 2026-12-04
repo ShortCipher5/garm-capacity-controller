@@ -14,10 +14,11 @@ const maxSafePressureInteger = 1<<53 - 1
 // PressureDashboardView contains only display data. Times are local to the
 // controller; observer credentials, boot and review details are never exported.
 type PressureDashboardView struct {
-	Status          string             `json:"status"`
-	LastObservedAt  *time.Time         `json:"last_observed_at,omitempty"`
-	SampleExpiresAt *time.Time         `json:"sample_expires_at,omitempty"`
-	Readings        map[string]float64 `json:"readings,omitempty"`
+	Status            string             `json:"status"`
+	LastObservedAt    *time.Time         `json:"last_observed_at,omitempty"`
+	SampleExpiresAt   *time.Time         `json:"sample_expires_at,omitempty"`
+	SampleRemainingMS int64              `json:"sample_remaining_ms,omitempty"`
+	Readings          map[string]float64 `json:"readings,omitempty"`
 }
 
 // EnrolledPressureProjection connects an independently operated pressure
@@ -160,11 +161,17 @@ func (h *HeldPressure) viewWithClock(ctx context.Context, clock func() pressureM
 		return PressureDashboardView{Status: unavailable, LastObservedAt: &observed}
 	}
 	finished := clock()
-	if finished.wall.Before(now.wall) || finished.local.Before(now.local) || !h.lease.current(finished) {
+	// During passive serialization the client must receive the earlier of
+	// the two deadlines, not reconstruct it from a wall timestamp. Round
+	// down so a sub-millisecond remainder cannot escape as a live lease.
+	remaining := min(staleAfter, h.lease.wallEnd.Sub(finished.wall), h.lease.localEnd.Sub(finished.local)).Milliseconds()
+	if finished.wall.Before(now.wall) || finished.local.Before(now.local) || remaining <= 0 {
 		return PressureDashboardView{Status: "stale", LastObservedAt: &observed}
 	}
 	expiry := h.lease.wallEnd
-	return PressureDashboardView{Status: "current", LastObservedAt: &observed, SampleExpiresAt: &expiry, Readings: v}
+	return PressureDashboardView{
+		Status: "current", LastObservedAt: &observed, SampleExpiresAt: &expiry, SampleRemainingMS: remaining, Readings: v,
+	}
 }
 
 func pressureReadings(w hosthealth.HostPressureWireV1, boot string) (map[string]float64, bool) {

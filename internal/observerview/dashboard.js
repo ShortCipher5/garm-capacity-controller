@@ -43,8 +43,10 @@ function renderHostPressure(observed, requestElapsed) {
   const container = byID("host-pressure-rows");
   const bytes = (n) => value(Number.isSafeInteger(n) ? n : null, "MiB", 1048576);
   const psi = (n) => Number.isSafeInteger(n) && n >= 0 && n <= 10000 ? (n / 100).toFixed(2) + " %" : "unobserved";
-  const swap = (n) => Number.isFinite(n) && n > 0 && n < 0.1 ? "<0.1 pages/s"
-    : value(n <= Number.MAX_SAFE_INTEGER ? n : null, "pages/s");
+  const swap = (n) => {
+    if (!Number.isFinite(n) || n < 0 || n > Number.MAX_SAFE_INTEGER) return "unobserved";
+    return n > 0 && n < 0.1 ? "<0.1 pages/s" : value(n, "pages/s");
+  };
   rows.forEach((row, i) => {
     const host = document.createElement("section");
     const heading = textNode("h3", `Host pressure: ${row.host}`);
@@ -59,11 +61,12 @@ function renderHostPressure(observed, requestElapsed) {
     if (row.status !== "current" || !row.readings || typeof row.readings !== "object" || Array.isArray(row.readings)) return;
     const at = serverTime(row.last_observed_at);
     const expiry = serverTime(row.sample_expires_at);
-    // Server timestamps establish the maximum lifetime. Subtract all of
-    // the request's elapsed time using the existing conservative clock,
-    // never an absolute comparison to the browser wall clock.
-    const lifetime = Math.min(90000, expiry - snapshotAt);
-    if (!(at <= snapshotAt && lifetime - requestElapsed() > 0)) { expire(); return; }
+    // The gateway sends the earlier of its wall and elapsed deadlines as
+    // a relative budget during serialization. Wall timestamps alone could
+    // overstate it after a gateway clock step. Charge the entire request.
+    const lifetime = row.sample_remaining_ms;
+    if (!Number.isSafeInteger(lifetime) || lifetime <= 0 || lifetime > 90000 ||
+        !(at <= snapshotAt && expiry > snapshotAt && lifetime - requestElapsed() > 0)) { expire(); return; }
     const p = row.readings;
     line.textContent = `RAM available ${bytes(p.memoryAvailableBytes)} of ${bytes(p.memoryTotalBytes)}; ` +
       `unreclaimable slab ${bytes(p.slabUnreclaimableBytes)}; full pressure (10s) memory ${psi(p.memoryFullAvg10Hundredths)}, ` +
