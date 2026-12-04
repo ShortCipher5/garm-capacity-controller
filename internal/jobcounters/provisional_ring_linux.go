@@ -1,0 +1,122 @@
+//go:build linux
+
+package jobcounters
+
+import (
+	"errors"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
+)
+
+// Adapted from the bounded observation ring in draft #503. This private ring
+// owns no process, descriptor, context, reader, job identity or proof. It
+// cannot turn a kernel key or any pre-assignment point into usage authority.
+var errProvisionalRing = errors.New("provisional counter series unavailable")
+
+// At the donor's 30s cadence this retains two hours plus both endpoints.
+const provisionalRingCapacity = 241
+
+// A future trusted owner supplies this exact held kernel identity and
+// revalidates its own custody outside the ring. Matching values alone are not
+// evidence the source still owns a process, cgroup or allocation.
+type provisionalKernelKey struct {
+	bootID               [16]byte
+	initPID              int
+	startTicks           uint64
+	cgroupDev, cgroupIno uint64
+}
+
+type provisionalRingPoint struct {
+	point Point
+	// Local process monotonic bracket around Capture; Point's own UTC wall
+	// times cannot prove elapsed time or be substituted for this bracket.
+	localBefore, localAfter time.Time
+}
+
+type provisionalRingSnapshot struct {
+	points    []provisionalRingPoint // oldest first, detached; not job timestamps
+	truncated bool                   // an earlier reading was evicted; it must not be reconstructed
+}
+
+type provisionalPointRing struct {
+	key                provisionalKernelKey
+	points             []provisionalRingPoint
+	next               int
+	truncated, refused bool
+	lastCPU            uint64
+	hasCPU             bool
+}
+
+func (r *provisionalPointRing) refuse() error {
+	*r = provisionalPointRing{refused: true}
+	return errProvisionalRing
+}
+
+func monotonicProvisionalTime(t time.Time) bool {
+	// Round(0) strips the monotonic reading; equality here intentionally
+	// checks whether the caller actually retained it.
+	return !t.IsZero() && t != t.Round(0)
+}
+
+func cloneProvisionalPoint(p provisionalRingPoint) provisionalRingPoint {
+	if p.point.CPUNanos != nil {
+		v := *p.point.CPUNanos
+		p.point.CPUNanos = &v
+	}
+	if p.point.MemoryBytes != nil {
+		v := *p.point.MemoryBytes
+		p.point.MemoryBytes = &v
+	}
+	return p
+}
+
+func (r *provisionalPointRing) append(key provisionalKernelKey, p provisionalRingPoint) error {
+	if r == nil || r.refused {
+		return errProvisionalRing
+	}
+	o := p.point
+	if key.bootID == ([16]byte{}) || key.initPID <= 0 || key.startTicks == 0 || key.cgroupIno == 0 ||
+		o.CgroupDev != key.cgroupDev || o.CgroupIno != key.cgroupIno ||
+		o.Before.IsZero() || o.After.Before(o.Before) || o.After.Sub(o.Before) > cihealth.MaxJobResourceGap ||
+		(o.CPUNanos == nil && o.MemoryBytes == nil) || o.Device != "" || o.DiskReadBytes != nil || o.DiskWriteBytes != nil ||
+		!monotonicProvisionalTime(p.localBefore) || !monotonicProvisionalTime(p.localAfter) ||
+		p.localAfter.Before(p.localBefore) || p.localAfter.Sub(p.localBefore) > cihealth.MaxJobResourceGap {
+		return r.refuse()
+	}
+	n := len(r.points)
+	if n > 0 {
+		prev := r.points[(r.next+n-1)%n]
+		if r.key != key || p.localBefore.Before(prev.localAfter) || !p.localAfter.After(prev.localAfter) ||
+			p.localAfter.Sub(prev.localBefore) > cihealth.MaxJobResourceGap ||
+			o.Before.Before(prev.point.After) || !o.After.After(prev.point.After) ||
+			(o.CPUNanos != nil && r.hasCPU && *o.CPUNanos < r.lastCPU) {
+			return r.refuse()
+		}
+	} else {
+		r.key = key
+	}
+	if o.CPUNanos != nil {
+		r.lastCPU, r.hasCPU = *o.CPUNanos, true
+	}
+	p = cloneProvisionalPoint(p)
+	if n < provisionalRingCapacity {
+		r.points = append(r.points, p)
+	} else {
+		r.points[r.next] = p
+		r.next = (r.next + 1) % n
+		r.truncated = true
+	}
+	return nil
+}
+
+func (r *provisionalPointRing) snapshot(key provisionalKernelKey) (provisionalRingSnapshot, error) {
+	if r == nil || r.refused || len(r.points) < 2 || r.key != key {
+		return provisionalRingSnapshot{}, errProvisionalRing
+	}
+	out := make([]provisionalRingPoint, len(r.points))
+	for i := range out {
+		out[i] = cloneProvisionalPoint(r.points[(r.next+i)%len(r.points)])
+	}
+	return provisionalRingSnapshot{points: out, truncated: r.truncated}, nil
+}
