@@ -110,6 +110,16 @@ func NewNativeStockHandler(base *Handler, native *gateway.NativeStock, scopes []
 	return h, nil
 }
 
+// NewGuardedNativeStockHandler requires a facade built via
+// gateway.NewGuardedNativeStock so CREATE, Get, List and Delete execute on the
+// guarded Tier 1 lifecycle with no fallback to an unguarded native facade.
+func NewGuardedNativeStockHandler(base *Handler, native *gateway.NativeStock, scopes []StockScope) (*StockHandler, error) {
+	if native == nil || !native.Guarded() {
+		return nil, ErrConfiguration
+	}
+	return NewNativeStockHandler(base, native, scopes)
+}
+
 func (h *StockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")

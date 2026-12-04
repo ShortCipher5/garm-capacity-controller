@@ -30,13 +30,45 @@ type nativeStockPoolConfiguration struct {
 	Hosts       map[string]nativeStockHostConfiguration `json:"hosts"`
 }
 
+// validateNativeStockActivation enforces the single explicit, default-off
+// guarded activation path with zero fallback to the unguarded native facade.
+// An owner-epoch host flag alone never activates guarded mode and cannot
+// silently construct an unguarded NewNativeStock facade.
+func validateNativeStockActivation(c configuration) error {
+	if !c.EnableGuardedNativeStock {
+		for _, pool := range c.NativeStock {
+			for _, host := range pool.Hosts {
+				if host.RequireOwnerEpoch {
+					return gatewayrpc.ErrConfiguration
+				}
+			}
+		}
+		return nil
+	}
+	if len(c.NativeStock) == 0 {
+		return gatewayrpc.ErrConfiguration
+	}
+	if c.AllocatorLoop == nil || validateAllocatorLoop(c.AllocatorLoop) != nil || len(c.AllocatorLoop.RepositoryIDs) == 0 {
+		return gatewayrpc.ErrConfiguration
+	}
+	for _, pool := range c.NativeStock {
+		if len(pool.Hosts) == 0 {
+			return gatewayrpc.ErrConfiguration
+		}
+	}
+	return nil
+}
+
 // nativeStockScopes checks only the local one-scope-per-pool configuration.
 // Non-native stock routing uses a separate per-client-leaf scope contract.
 func nativeStockScopes(c configuration) (map[string]gatewayrpc.StockScope, error) {
+	if err := validateNativeStockActivation(c); err != nil {
+		return nil, err
+	}
 	if len(c.NativeStock) == 0 {
 		return nil, nil
 	}
-	if !c.EnableStockProvider {
+	if !c.EnableStockProvider && !c.EnableGuardedNativeStock {
 		return nil, gatewayrpc.ErrConfiguration
 	}
 	scopes := map[string]gatewayrpc.StockScope{}
@@ -60,9 +92,14 @@ func nativeStockScopes(c configuration) (map[string]gatewayrpc.StockScope, error
 
 // buildNativeStock wires real implementations, but no flag or configuration
 // substitutes for production authority. Active runtime stores are refused before
-// reading owner key files or contacting metadata/native owners.
+// reading owner key files or contacting metadata/native owners. When
+// EnableGuardedNativeStock is set, it constructs only gateway.NewGuardedNativeStock
+// with explicit owner-epoch enforcement and never falls back to NewNativeStock.
 func buildNativeStock(ctx context.Context, store *admission.SQLiteStore, c configuration, token string, trust *tls.Config) (*gateway.NativeStock, func(), error) {
 	closeAll := func() {}
+	if err := validateNativeStockActivation(c); err != nil {
+		return nil, closeAll, err
+	}
 	if len(c.NativeStock) == 0 {
 		return nil, closeAll, nil
 	}
@@ -122,11 +159,18 @@ func buildNativeStock(ctx context.Context, store *admission.SQLiteStore, c confi
 				cleanup()
 				return nil, closeAll, gatewayrpc.ErrConfiguration
 			}
-			pool.Hosts[host] = nativecontroller.Configuration{Store: store, Policy: policy, DomainBindingSequence: config.DomainBindingSequence, RequireOwnerEpoch: config.RequireOwnerEpoch, Owner: nativeidentity.Configuration{Endpoint: config.OwnerEndpoint, TLS: credentials, DomainID: policy.DomainID(), PolicyDigest: policy.Digest(), OwnerClientLeaf: config.OwnerClientLeaf, OwnerServerLeaf: config.OwnerServerLeaf}}
+			requireOwnerEpoch := config.RequireOwnerEpoch || c.EnableGuardedNativeStock
+			pool.Hosts[host] = nativecontroller.Configuration{Store: store, Policy: policy, DomainBindingSequence: config.DomainBindingSequence, RequireOwnerEpoch: requireOwnerEpoch, Owner: nativeidentity.Configuration{Endpoint: config.OwnerEndpoint, TLS: credentials, DomainID: policy.DomainID(), PolicyDigest: policy.Digest(), OwnerClientLeaf: config.OwnerClientLeaf, OwnerServerLeaf: config.OwnerServerLeaf}}
 		}
 		pools[id] = pool
 	}
-	facade, e := gateway.NewNativeStock(ctx, store, c.Controller, pools)
+	var facade *gateway.NativeStock
+	var e error
+	if c.EnableGuardedNativeStock {
+		facade, e = gateway.NewGuardedNativeStock(ctx, store, c.Controller, pools)
+	} else {
+		facade, e = gateway.NewNativeStock(ctx, store, c.Controller, pools)
+	}
 	if e != nil {
 		cleanup()
 		return nil, closeAll, gatewayrpc.ErrConfiguration

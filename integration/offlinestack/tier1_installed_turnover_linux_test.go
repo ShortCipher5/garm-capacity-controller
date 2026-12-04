@@ -937,7 +937,7 @@ func TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences(t *testi
 		if err != nil {
 			t.Fatal(err)
 		}
-		stockRPC, err := gatewayrpc.NewNativeStockHandler(baseRPC, ns, []gatewayrpc.StockScope{
+		stockRPC, err := gatewayrpc.NewGuardedNativeStockHandler(baseRPC, ns, []gatewayrpc.StockScope{
 			{Controller: tier1Controller, PoolID: tier1PoolA, ProviderName: "stock", ClientFingerprint: fpA},
 			{Controller: tier1Controller, PoolID: tier1PoolB, ProviderName: "stock", ClientFingerprint: fpB},
 		})

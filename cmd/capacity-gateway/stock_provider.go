@@ -8,7 +8,7 @@ import (
 )
 
 func validateStockProviderScopes(c configuration) error {
-	if c.EnableStockProvider && len(c.StockProviderScopes) == 0 {
+	if (c.EnableStockProvider || c.EnableGuardedNativeStock) && len(c.StockProviderScopes) == 0 {
 		return gatewayrpc.ErrConfiguration
 	}
 	occupied := map[string]bool{}
@@ -30,10 +30,13 @@ func validateStockProviderScopes(c configuration) error {
 	return nil
 }
 func stockProviderHandler(c configuration, base *gatewayrpc.Handler, native ...*gateway.NativeStock) (http.Handler, error) {
+	if e := validateNativeStockActivation(c); e != nil {
+		return nil, e
+	}
 	if e := validateStockProviderScopes(c); e != nil {
 		return nil, e
 	}
-	if !c.EnableStockProvider {
+	if !c.EnableStockProvider && !c.EnableGuardedNativeStock {
 		if len(c.NativeStock) > 0 {
 			return nil, gatewayrpc.ErrConfiguration
 		}
@@ -42,7 +45,12 @@ func stockProviderHandler(c configuration, base *gatewayrpc.Handler, native ...*
 	isNative := len(c.NativeStock) > 0
 	var stock *gatewayrpc.StockHandler
 	var e error
-	if isNative {
+	if c.EnableGuardedNativeStock {
+		if !isNative || len(native) != 1 || native[0] == nil || !native[0].Guarded() {
+			return nil, gatewayrpc.ErrConfiguration
+		}
+		stock, e = gatewayrpc.NewGuardedNativeStockHandler(base, native[0], c.StockProviderScopes)
+	} else if isNative {
 		if len(native) != 1 || native[0] == nil {
 			return nil, gatewayrpc.ErrConfiguration
 		}
