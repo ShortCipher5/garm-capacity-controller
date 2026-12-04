@@ -5,8 +5,13 @@ package incussetup
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"strings"
+
 	"crypto/sha256"
 	"fmt"
+	"golang.org/x/crypto/ssh"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,12 +19,15 @@ import (
 	"time"
 )
 
-func bridgePackageFixture(t *testing.T, data []byte, differentSigner bool) VerifiedBridgeDependencyInput {
+func bridgePackageFixture(t *testing.T, data []byte, differentSigner bool, suiteExpiry ...string) VerifiedBridgeDependencyInput {
 	t.Helper()
 	raw, pin := verifiedBridgeDocument(t, func(d map[string]any) {
 		p := d["packages"].([]map[string]any)[0]
 		p["size"], p["sha256"] = len(data), fmt.Sprintf("%x", sha256.Sum256(data))
-		d["valid_until"] = "2026-12-03T06:35:00Z"
+		// Stable suites omit expiry; the inspection is still bounded.
+		if len(suiteExpiry) > 0 {
+			d["valid_until"] = suiteExpiry[0]
+		}
 		if differentSigner {
 			d["verified_signer_fingerprints"] = []string{"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"}
 		}
@@ -30,6 +38,40 @@ func bridgePackageFixture(t *testing.T, data []byte, differentSigner bool) Verif
 	}
 	return in
 }
+
+func bridgePackageReviewFixture(t *testing.T, input VerifiedBridgeDependencyInput, nonce string) BridgeDependencyReview {
+	t.Helper()
+	key := func() ssh.PublicKey {
+		pub, _, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k, err := ssh.NewPublicKey(pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	target := Target{Address: "192.0.2.20", Port: 22, User: "bootstrap",
+		HostKey: string(ssh.MarshalAuthorizedKey(key())), AdminFingerprint: ssh.FingerprintSHA256(key())}
+	r, err := target.inspectBridgeDependencyReview(t.Context(), "fixture", input, verifiedBridgeNow,
+		func(context.Context) (Report, error) {
+			no := false
+			return Report{State: "pristine_missing_dnsmasq", Outcome: "observed", Version: "6.0.4",
+				Nonce: nonce, Certificate: strings.Repeat("b", 64), NativeArchitecture: "amd64", Eligible: &no}, nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+type bridgePackageFixtureDeadline struct {
+	context.Context
+	at time.Time
+}
+
+func (c bridgePackageFixtureDeadline) Deadline() (time.Time, bool) { return c.at, true }
 
 func bridgePackageSource(t *testing.T, data []byte) (*os.File, string) {
 	t.Helper()
@@ -49,10 +91,11 @@ func TestBridgePackageArchiveSealsExactReviewedBytes(t *testing.T) {
 	data := bytes.Repeat([]byte("fixture synthetic .deb bytes "), 8192)
 	src, path := bridgePackageSource(t, data)
 	in := bridgePackageFixture(t, data, false)
+	review := bridgePackageReviewFixture(t, in, strings.Repeat("a", 64))
 	if _, e := src.Seek(17, io.SeekStart); e != nil {
 		t.Fatal(e)
 	}
-	held, e := stageBridgePackageArchive(t.Context(), src, in, verifiedBridgeNow)
+	held, e := stageBridgePackageArchiveAt(t.Context(), src, review, verifiedBridgeNow)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -67,7 +110,7 @@ func TestBridgePackageArchiveSealsExactReviewedBytes(t *testing.T) {
 		t.Fatal(e)
 	}
 	copyOfHeld := held
-	f, e := held.take(in, verifiedBridgeNow())
+	f, e := held.takeAt(t.Context(), review, verifiedBridgeNow)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -79,7 +122,7 @@ func TestBridgePackageArchiveSealsExactReviewedBytes(t *testing.T) {
 	if _, e = f.WriteAt([]byte("x"), 0); e == nil {
 		t.Fatal("held reader was writable")
 	}
-	if f, e := copyOfHeld.take(in, verifiedBridgeNow()); f != nil || e == nil {
+	if f, e := copyOfHeld.takeAt(t.Context(), review, verifiedBridgeNow); f != nil || e == nil {
 		t.Fatal("rewound single-owner candidate")
 	}
 }
@@ -88,59 +131,94 @@ func TestBridgePackageArchiveRefusesDriftAndStaleHandoff(t *testing.T) {
 	data := []byte("synthetic")
 	source, path := bridgePackageSource(t, data)
 	in := bridgePackageFixture(t, data, false)
-	mismatch := bridgePackageFixture(t, []byte("different"), false)
-	wrongSize := bridgePackageFixture(t, []byte("short"), false)
+	review := bridgePackageReviewFixture(t, in, strings.Repeat("a", 64))
+	mismatch, wrongSize := review, review
+	mismatch.input = bridgePackageFixture(t, []byte("different"), false)
+	wrongSize.input = bridgePackageFixture(t, []byte("short"), false)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	writer, e := os.OpenFile(path, os.O_RDWR, 0)
-	if e != nil {
-		t.Fatal(e)
+	writer, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
 	defer writer.Close()
+	clockAt := func(at time.Time) func() time.Time { return func() time.Time { return at } }
 	for _, c := range []struct {
 		name   string
 		ctx    context.Context
 		source *os.File
-		input  VerifiedBridgeDependencyInput
+		review BridgeDependencyReview
 		now    func() time.Time
 	}{
 		{"digest", t.Context(), source, mismatch, verifiedBridgeNow},
 		{"size", t.Context(), source, wrongSize, verifiedBridgeNow},
-		{"writable", t.Context(), writer, in, verifiedBridgeNow},
-		{"canceled", ctx, source, in, verifiedBridgeNow},
-		{"no review", t.Context(), source, VerifiedBridgeDependencyInput{}, verifiedBridgeNow},
-		{"rollback during copy", t.Context(), source, in, func() func() time.Time {
+		{"writable", t.Context(), writer, review, verifiedBridgeNow},
+		{"canceled", ctx, source, review, verifiedBridgeNow},
+		{"no review", t.Context(), source, BridgeDependencyReview{}, verifiedBridgeNow},
+		{"expired stable metadata inspection", t.Context(), source, review, clockAt(review.expiry)},
+		{"rollback during copy", t.Context(), source, review, func() func() time.Time {
 			i := 0
-			return func() time.Time { i++; return verifiedBridgeNow().Add(-time.Duration(i) * time.Nanosecond) }
+			return func() time.Time { i++; return verifiedBridgeNow().Add(-time.Duration(i-1) * time.Nanosecond) }
 		}()},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			got, e := stageBridgePackageArchive(c.ctx, c.source, c.input, c.now)
-			if e == nil || got.state != nil {
+			got, err := stageBridgePackageArchiveAt(c.ctx, c.source, c.review, c.now)
+			if err == nil || got.state != nil {
 				_ = got.close()
 				t.Fatal("accepted unqualified package source")
 			}
 		})
 	}
+
+	differentEvidence, differentAttempt, differentHost, differentLease := review, review, review, review
+	differentEvidence.input = bridgePackageFixture(t, data, true)
+	differentAttempt.host.ObservationNonce = strings.Repeat("c", 64)
+	differentHost.host.Daemon.CertificateSHA256 = strings.Repeat("d", 64)
+	differentLease.expiry = review.expiry.Add(-time.Second)
+	soon := bridgePackageReviewFixture(t, bridgePackageFixture(t, data, false, "2026-12-03T06:30:01Z"), strings.Repeat("e", 64))
+	t.Run("suite expiry earlier than default inspection", func(t *testing.T) {
+		expiry := verifiedBridgeNow().Add(time.Second)
+		if !soon.expiry.Equal(expiry) {
+			t.Fatal("fixture lease did not clip to suite")
+		}
+		h, e := stageBridgePackageArchiveAt(t.Context(), source, soon, verifiedBridgeNow)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer h.close()
+		if f, e := h.takeAt(t.Context(), soon, clockAt(expiry)); e == nil || f != nil {
+			t.Fatal("accepted at signed suite expiry")
+		}
+	})
+	now := verifiedBridgeNow()
+	stageDeadline := bridgePackageFixtureDeadline{t.Context(), now.Add(time.Second)}
+	takeDeadline := bridgePackageFixtureDeadline{t.Context(), now.Add(2 * time.Second)}
 	for _, c := range []struct {
-		name     string
-		expected VerifiedBridgeDependencyInput
-		now      time.Time
+		name              string
+		expected          BridgeDependencyReview
+		now               time.Time
+		stageCtx, takeCtx context.Context
 	}{
-		{"different reviewed evidence with equal row", bridgePackageFixture(t, data, true), verifiedBridgeNow()},
-		{"exact expiry", in, verifiedBridgeNow().Add(5 * time.Minute)},
-		{"rollback after stage", in, verifiedBridgeNow().Add(-time.Nanosecond)},
+		{"different reviewed evidence with equal row", differentEvidence, now, t.Context(), t.Context()},
+		{"different attempt with equal reviewed evidence", differentAttempt, now, t.Context(), t.Context()},
+		{"foreign physical host", differentHost, now, t.Context(), t.Context()},
+		{"different lease with same nonce", differentLease, now, t.Context(), t.Context()},
+		{"exact inspection expiry with stable suite", review, review.expiry, t.Context(), t.Context()},
+		{"rollback after stage", review, now.Add(-time.Nanosecond), t.Context(), t.Context()},
+		{"exact original inherited deadline", review, stageDeadline.at, stageDeadline, t.Context()},
+		{"exact current inherited deadline", review, takeDeadline.at, t.Context(), takeDeadline},
+		{"current context canceled", review, now, t.Context(), ctx},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			h, e := stageBridgePackageArchive(t.Context(), source, in, verifiedBridgeNow)
+			h, e := stageBridgePackageArchiveAt(c.stageCtx, source, review, verifiedBridgeNow)
 			if e != nil {
 				t.Fatal(e)
 			}
 			alias := h
-			if f, e := h.take(c.expected, c.now); e == nil || f != nil {
+			if f, e := h.takeAt(c.takeCtx, c.expected, clockAt(c.now)); e == nil || f != nil {
 				t.Fatal("accepted wrong handoff")
 			}
-			if f, e := alias.take(in, verifiedBridgeNow()); e == nil || f != nil {
+			if f, e := alias.takeAt(t.Context(), review, verifiedBridgeNow); e == nil || f != nil {
 				t.Fatal("refusal did not burn aliases")
 			}
 		})

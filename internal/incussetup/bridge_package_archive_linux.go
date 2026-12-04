@@ -26,24 +26,30 @@ type heldBridgePackageArchive struct {
 type bridgePackageArchiveState struct {
 	mu       sync.Mutex
 	file     *os.File
-	input    VerifiedBridgeDependencyInput
+	review   BridgeDependencyReview
 	stagedAt time.Time
+	deadline time.Time
 }
 
 // stageBridgePackageArchive borrows source for the call. It neither closes it
 // nor uses its name or changes its offset. The trusted caller must not close
 // or duplicate ownership concurrently. Context is checked between filesystem
 // operations, not enforced within a stalled kernel read.
-func stageBridgePackageArchive(ctx context.Context, source *os.File, input VerifiedBridgeDependencyInput, now func() time.Time) (heldBridgePackageArchive, error) {
+func stageBridgePackageArchive(ctx context.Context, source *os.File, review BridgeDependencyReview) (heldBridgePackageArchive, error) {
+	return stageBridgePackageArchiveAt(ctx, source, review, time.Now)
+}
+
+func stageBridgePackageArchiveAt(ctx context.Context, source *os.File, review BridgeDependencyReview, now func() time.Time) (heldBridgePackageArchive, error) {
 	var empty heldBridgePackageArchive
 	if ctx == nil || ctx.Err() != nil || source == nil || now == nil {
 		return empty, errBridgePackageArchive
 	}
 	start := now()
-	if !input.valid(start) {
+	deadline, _ := ctx.Deadline()
+	if !bridgePackageArchiveCurrent(ctx, review, start, start, deadline) {
 		return empty, errBridgePackageArchive
 	}
-	p := input.Package()
+	p := review.input.Package()
 	before, err := bridgePackageSourceState(source)
 	if err != nil || before.size != p.Size {
 		return empty, errBridgePackageArchive
@@ -59,10 +65,13 @@ func stageBridgePackageArchive(ctx context.Context, source *os.File, input Verif
 	}()
 	digest := sha256.New()
 	var buf [bridgeDPKGReadChunk]byte
+	latest := start
 	for off := int64(0); off < p.Size; {
-		if ctx.Err() != nil {
+		checked := now()
+		if !bridgePackageArchiveCurrent(ctx, review, checked, latest, deadline) {
 			return empty, errBridgePackageArchive
 		}
+		latest = checked
 		n := int(min(p.Size-off, int64(len(buf))))
 		if got, e := source.ReadAt(buf[:n], off); e != nil || got != n {
 			return empty, errBridgePackageArchive
@@ -121,7 +130,7 @@ func stageBridgePackageArchive(ctx context.Context, source *os.File, input Verif
 	err = unix.Close(writer)
 	writer = -1
 	finish := now()
-	if err != nil || ctx.Err() != nil || finish.Before(start) || finish.Round(0).Before(start.Round(0)) || !input.valid(finish) {
+	if err != nil || ctx.Err() != nil || !bridgePackageArchiveCurrent(ctx, review, finish, latest, deadline) {
 		return empty, errBridgePackageArchive
 	}
 	f := os.NewFile(uintptr(reader), "garm-bridge-package")
@@ -129,7 +138,7 @@ func stageBridgePackageArchive(ctx context.Context, source *os.File, input Verif
 		return empty, errBridgePackageArchive
 	}
 	reader = -1
-	return heldBridgePackageArchive{state: &bridgePackageArchiveState{file: f, input: input, stagedAt: finish}}, nil
+	return heldBridgePackageArchive{state: &bridgePackageArchiveState{file: f, review: review, stagedAt: finish, deadline: deadline}}, nil
 }
 
 func bridgePackageSourceState(f *os.File) (bridgeDPKGDescriptorState, error) {
@@ -168,18 +177,50 @@ func (h heldBridgePackageArchive) close() error {
 	return nil
 }
 
-// take transfers sole local custody once. A different or stale reviewed
-// binding burns the candidate. The next consumer must still own its own
-// authenticated target and actual lock/mutation boundary.
-func (h heldBridgePackageArchive) take(expected VerifiedBridgeDependencyInput, now time.Time) (*os.File, error) {
+// take transfers sole local custody once, within the original inspection and
+// caller deadline. A different or stale inspection burns the candidate. The
+// inspection nonce is not an install approval or durable attempt identity.
+func (h heldBridgePackageArchive) take(ctx context.Context, expected BridgeDependencyReview) (*os.File, error) {
+	return h.takeAt(ctx, expected, time.Now)
+}
+
+func (h heldBridgePackageArchive) takeAt(ctx context.Context, expected BridgeDependencyReview, clock func() time.Time) (*os.File, error) {
 	f := h.detach()
 	if f == nil {
 		return nil, errBridgePackageArchive
 	}
-	if !expected.valid(now) || !h.state.input.valid(now) || now.Before(h.state.stagedAt) || now.Round(0).Before(h.state.stagedAt.Round(0)) ||
-		expected.DocumentSHA256() != h.state.input.DocumentSHA256() ||
-		expected.Package() != h.state.input.Package() {
+	if clock == nil {
+		return nil, errors.Join(errBridgePackageArchive, f.Close())
+	}
+	now := clock()
+	review := h.state.review
+	if review.host != expected.host || review.start != expected.start || review.expiry != expected.expiry ||
+		review.input.DocumentSHA256() != expected.input.DocumentSHA256() ||
+		review.input.Package() != expected.input.Package() ||
+		!bridgePackageArchiveCurrent(ctx, expected, now, h.state.stagedAt, h.state.deadline) ||
+		!bridgePackageArchiveCurrent(ctx, review, now, h.state.stagedAt, h.state.deadline) {
 		return nil, errors.Join(errBridgePackageArchive, f.Close())
 	}
 	return f, nil
+}
+
+// Source-stage and handoff both use the existing two-clock review semantics.
+// Independent suite expiry is enforced by review.current; an omitted suite
+// expiry never widens the inspection deadline.
+func bridgePackageArchiveCurrent(ctx context.Context, review BridgeDependencyReview, now, lower, stagingDeadline time.Time) bool {
+	if ctx == nil || ctx.Err() != nil || now.Before(lower) || now.Round(0).Before(lower.Round(0)) ||
+		!review.current(now) || !bridgeCanonicalSHA256(review.host.ObservationNonce) {
+		return false
+	}
+	for _, cutoff := range [...]time.Time{stagingDeadline, bridgePackageContextDeadline(ctx)} {
+		if !cutoff.IsZero() && (!now.Before(cutoff) || !now.Round(0).Before(cutoff.Round(0))) {
+			return false
+		}
+	}
+	return true
+}
+
+func bridgePackageContextDeadline(ctx context.Context) time.Time {
+	deadline, _ := ctx.Deadline()
+	return deadline
 }
