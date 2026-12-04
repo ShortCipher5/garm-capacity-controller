@@ -25,17 +25,20 @@ function BridgeAPTHint({hint}) {
   return null;
 }
 
-export function IncusHostSetup() {
+export function IncusHostSetup({onDiscoveryHint}) {
   const [targets, setTargets]=useState([]), [id,setID]=useState(""), [review,setReview]=useState(null), [message,setMessage]=useState(""), [busy,setBusy]=useState(false), [approved,setApproved]=useState(false);
   const token=useRef(null), active=useRef(null);
   useEffect(()=>()=>{active.current?.abort();active.current=null;},[]);
   const target=targets.find(t=>t.target_id===id);
   const held=target?.unresolved_installation_hold===true;
+  const profile=review?.connector_profile;
+  const matchedProfile=review?.report.state==="configured"&&review.connector_route==="authenticated_same_daemon"&&
+    typeof profile==="string"&&/^[A-Za-z0-9_-]{1,64}$/.test(profile)&&profile===target?.connector_profile?profile:"";
   async function send(action){
     if(active.current || (action!=="list"&&!target) || (action==="apply"&&(held||!approved||!review?.review_digest)))return;
     const secret=token.current.value.trim();token.current.value="";
     if(!/^[a-f0-9]{64}$/.test(secret)){setMessage("Enter the separate Incus setup token for this action.");return;}
-    const controller=new AbortController();active.current=controller;setBusy(true);setApproved(false);setMessage("");
+    const controller=new AbortController();active.current=controller;setBusy(true);setApproved(false);setMessage("");onDiscoveryHint?.(null);
     const timer=setTimeout(()=>controller.abort(),14000);
     const change=action==="apply";
     let body=action==="list"?null:{target_id:id,action,...(change?{review_digest:review.review_digest,confirm_install:true}:{})};
@@ -71,7 +74,7 @@ export function IncusHostSetup() {
     <p>Use a separately approved administrator SSH credential for this step. Supported recipe: Debian 13 with systemd. By default no remote listener or trust is created. A private connector is configured only if explicitly shown below and only during a fresh initialization. This does not enroll capacity or start runners.</p>
     <label>Incus setup token <input type="password" autoComplete="off" ref={token} disabled={busy}/></label>
     <button type="button" disabled={busy} onClick={()=>send("list")}>Load targets and installation status</button>
-    <label>Incus setup target <select value={id} disabled={busy} onChange={e=>{setID(e.target.value);setReview(null);setApproved(false);setMessage("");}}><option value="">Choose a pinned server</option>{targets.map(t=><option key={t.target_id}>{t.target_id}</option>)}</select></label>
+    <label>Incus setup target <select value={id} disabled={busy} onChange={e=>{setID(e.target.value);setReview(null);setApproved(false);setMessage("");onDiscoveryHint?.(null);}}><option value="">Choose a pinned server</option>{targets.map(t=><option key={t.target_id}>{t.target_id}</option>)}</select></label>
     {target&&<><p>Destination: {target.admin_user}@{target.address}:{target.port}. Host pin: <code>{target.host_key}</code>. Administrator key: <code>{target.admin_key_fingerprint}</code>. Recipe: <code>{target.recipe_sha256}</code>.</p>
     {target.bootstrap&&<p>Fresh host connector: create restricted project <code>{target.bootstrap.project}</code>; attach the verified minimal root pool and managed bridge to its default profile; trust only the client certificate <code>{target.bootstrap.client_certificate_sha256}</code> in this project; then bind the Incus HTTPS listener to <code>{target.bootstrap.listen}</code>. This client can manage resources in the project, not on the entire host. The private key never goes to the server. Existing setups are not modified.</p>}
     <p>Last installation: {target.last_attempt?.status||"none recorded"}{target.running?" (in progress)":""}.{!held&&" An unknown result may include host changes; inspect before retrying and preserve existing data."}</p>
@@ -79,7 +82,7 @@ export function IncusHostSetup() {
     <button type="button" disabled={busy||target.running} onClick={()=>send("inspect")}>Inspect host without installing</button></>}
     {review&&<><p>{states[review.report.state]} {review.report.server_version&&(review.report.state==="missing"?"Debian package candidate: ":"Daemon version: ")+review.report.server_version+"."}</p>
     {review.report.state==="pristine_missing_dnsmasq"&&<BridgeAPTHint hint={review.report.bridge_apt_hint}/>}
-    {review.report.state==="configured"&&<p>Controller connection: {review.connector_route==="authenticated_same_daemon"?"authenticated and matched to this server via "+review.connector_profile:review.connector_route==="unavailable_or_mismatch"?"could not verify that the configured profile connects to this server":"no verified connector profile supplied"}. Placement is not enabled. {review.connector_route==="authenticated_same_daemon"?<a href="#server-discovery">Continue to server discovery and disabled host enrollment</a>:"Verify the configured connector identity before continuing."}</p>}
+    {review.report.state==="configured"&&<p>Controller connection: {matchedProfile?"authenticated and matched to this server via "+matchedProfile:["unavailable_or_mismatch","authenticated_same_daemon"].includes(review.connector_route)?"could not verify that the configured profile connects to this server":"no verified connector profile supplied"}. Placement is not enabled. {matchedProfile?<a href="#server-discovery" onClick={e=>{if(!e.altKey&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey)onDiscoveryHint?.(matchedProfile);}}>Continue to server discovery and disabled host enrollment</a>:"Verify the configured connector identity before continuing."}</p>}
     {!held&&["missing","pristine"].includes(review.report.state)&&review.review_digest&&<><p>Fixed recipe: <code>apt-get install incus=&lt;reviewed Debian package version&gt;</code> only if missing, then <code>incus admin init --minimal</code> only if pristine. No host credentials or custom commands are accepted here. Re-enter the setup token to apply. Installation is a host change; the restricted inventory helper and separate mTLS connector are not elevated by it.</p>
     <label><input type="checkbox" checked={approved} onChange={e=>setApproved(e.target.checked)}/> I approve these host changes for the pinned target above.</label>
     <button type="button" disabled={busy||!approved} onClick={()=>send("apply")}>Apply reviewed Incus setup</button></>}</>}
