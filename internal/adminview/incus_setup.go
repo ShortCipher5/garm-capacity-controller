@@ -159,21 +159,36 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 			fail(503, "Inspection unavailable. Check the host pin, approved admin key, sudo, Python and local Incus socket.")
 			return
 		}
+		// An inspection can diagnose a held host but cannot hand off a
+		// mutable plan or a verified connector while the outcome is unknown.
+		// This snapshot never supersedes the atomic BeginIncusSetup guard.
+		status := func() (held, available bool) {
+			_, held, err := h.store.IncusSetupStatus(ctx, q.ID)
+			return held, err == nil && ctx.Err() == nil
+		}
+		held, available := status()
+		route := "not_checked"
+		if available && !held && result.State == "configured" && t.VerifyRoute != nil {
+			route = "unavailable_or_mismatch"
+			matched := t.VerifyRoute(ctx, result.Certificate, result.Version)
+			held, available = status()
+			if available && !held && matched {
+				route = "authenticated_same_daemon"
+			}
+		}
 		digest := ""
-		if result.Mutable() {
+		if available && !held && result.Mutable() {
 			digest = t.Target.Review(result)
 			s.mu.Lock()
 			s.reviews[q.ID] = setupReview{result, digest, time.Now().Add(5 * time.Minute)}
 			s.mu.Unlock()
 		}
-		route := "not_checked"
-		if result.State == "configured" && t.VerifyRoute != nil {
-			route = "unavailable_or_mismatch"
-			if t.VerifyRoute(ctx, result.Certificate, result.Version) {
-				route = "authenticated_same_daemon"
-			}
+		reply := map[string]any{"target_id": q.ID, "review_digest": digest, "report": result, "connector_route": route, "connector_profile": t.Profile}
+		if available && held {
+			// Additive diagnostic field, also used by the target listing.
+			reply["unresolved_installation_hold"] = true
 		}
-		json.NewEncoder(w).Encode(map[string]any{"target_id": q.ID, "review_digest": digest, "report": result, "connector_route": route, "connector_profile": t.Profile})
+		json.NewEncoder(w).Encode(reply)
 		return
 	}
 	review, ok := s.reviews[q.ID]
