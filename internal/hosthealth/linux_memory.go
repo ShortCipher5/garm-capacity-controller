@@ -15,11 +15,14 @@ import (
 const (
 	maxPressureBytes = 4 << 10
 	maxMeminfoBytes  = 64 << 10
+	maxVMStatBytes   = 64 << 10
 )
 
 var (
 	ErrMemoryPressure = errors.New("Linux memory pressure unavailable or malformed")
 	ErrMeminfo        = errors.New("Linux meminfo unavailable or malformed")
+	ErrIOPressure     = errors.New("Linux I/O pressure unavailable or malformed")
+	ErrSwapCounters   = errors.New("Linux swap counters unavailable or malformed")
 )
 
 // StallWindow stores exact hundredths of one percent (1 = 0.01%, 10000 =
@@ -33,11 +36,25 @@ type StallWindow struct {
 	TotalMicros      uint64
 }
 
-// MemoryPressure follows the Linux PSI distinction: some runnable work was
-// stalled vs all non-idle work was stalled. Neither number is RAM utilization.
+// MemoryPressure follows the Linux PSI distinction: at least one task was
+// stalled vs all non-idle tasks were stalled. Neither is RAM utilization.
 type MemoryPressure struct {
 	Some StallWindow
 	Full StallWindow
+}
+
+// IOPressure holds kernel I/O stall windows, not disk throughput or an
+// attribution to any job, device, or swap activity.
+type IOPressure struct {
+	Some StallWindow
+	Full StallWindow
+}
+
+// SwapPageCounters holds cumulative pages swapped into and out of memory,
+// not byte counts, a rate, or the current swap footprint.
+type SwapPageCounters struct {
+	PagesIn  uint64
+	PagesOut uint64
 }
 
 // Meminfo stores selected Linux /proc/meminfo entries in bytes. Available is a
@@ -54,19 +71,44 @@ type Meminfo struct {
 // evidence of zero pressure. CPU PSI and cgroup PSI can share this text format;
 // only the caller can prove where these bytes came from.
 func ParseMemoryPressure(raw []byte) (MemoryPressure, error) {
-	if !validText(raw, maxPressureBytes) {
+	rows, ok := parsePressure(raw)
+	if !ok {
 		return MemoryPressure{}, ErrMemoryPressure
 	}
-	var result MemoryPressure
+	return MemoryPressure(rows), nil
+}
+
+// ParseIOPressure reads the PSI some/full format expected in /proc/pressure/io.
+// It cannot infer the resource or host origin from that shape; callers must
+// independently bind these bytes to the correct host path, not relabel a
+// memory, CPU or cgroup sample.
+func ParseIOPressure(raw []byte) (IOPressure, error) {
+	rows, ok := parsePressure(raw)
+	if !ok {
+		return IOPressure{}, ErrIOPressure
+	}
+	return IOPressure(rows), nil
+}
+
+type pressureRows struct {
+	Some StallWindow
+	Full StallWindow
+}
+
+func parsePressure(raw []byte) (pressureRows, bool) {
+	if !validText(raw, maxPressureBytes) {
+		return pressureRows{}, false
+	}
+	var result pressureRows
 	var some, full bool
 	for _, row := range bytes.Split(raw[:len(raw)-1], []byte{'\n'}) {
 		fields := strings.Fields(string(row))
 		if len(fields) != 5 {
-			return MemoryPressure{}, ErrMemoryPressure
+			return pressureRows{}, false
 		}
 		value, ok := parseWindow(fields[1:])
 		if !ok {
-			return MemoryPressure{}, ErrMemoryPressure
+			return pressureRows{}, false
 		}
 		switch {
 		case fields[0] == "some" && !some:
@@ -74,13 +116,13 @@ func ParseMemoryPressure(raw []byte) (MemoryPressure, error) {
 		case fields[0] == "full" && !full:
 			result.Full, full = value, true
 		default:
-			return MemoryPressure{}, ErrMemoryPressure
+			return pressureRows{}, false
 		}
 	}
 	if !some || !full {
-		return MemoryPressure{}, ErrMemoryPressure
+		return pressureRows{}, false
 	}
-	return result, nil
+	return result, true
 }
 
 func parseWindow(fields []string) (StallWindow, bool) {
@@ -179,6 +221,47 @@ func ParseMeminfo(raw []byte) (Meminfo, error) {
 		return Meminfo{}, ErrMeminfo
 	}
 	return Meminfo{values[0], values[1], values[2]}, nil
+}
+
+// ParseSwapPageCounters reads only pswpin and pswpout from /proc/vmstat.
+// Both must be present exactly once. A consumer must match the authenticated
+// host and boot, measure elapsed time and verify host page size before deriving
+// throughput from successive samples; this package only decodes the counters.
+func ParseSwapPageCounters(raw []byte) (SwapPageCounters, error) {
+	if !validText(raw, maxVMStatBytes) {
+		return SwapPageCounters{}, ErrSwapCounters
+	}
+	var values [2]uint64
+	var seen uint8
+	for _, row := range bytes.Split(raw[:len(raw)-1], []byte{'\n'}) {
+		fields := strings.Fields(string(row))
+		if len(fields) == 0 {
+			return SwapPageCounters{}, ErrSwapCounters
+		}
+		var i uint8
+		switch fields[0] {
+		case "pswpin":
+			i = 0
+		case "pswpout":
+			i = 1
+		default:
+			continue
+		}
+		bit := uint8(1) << i
+		if len(fields) != 2 || seen&bit != 0 {
+			return SwapPageCounters{}, ErrSwapCounters
+		}
+		seen |= bit
+		n, ok := decimal(fields[1])
+		if !ok {
+			return SwapPageCounters{}, ErrSwapCounters
+		}
+		values[i] = n
+	}
+	if seen != 0b11 {
+		return SwapPageCounters{}, ErrSwapCounters
+	}
+	return SwapPageCounters{PagesIn: values[0], PagesOut: values[1]}, nil
 }
 
 func validText(raw []byte, max int) bool {

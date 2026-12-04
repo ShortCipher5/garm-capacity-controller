@@ -97,3 +97,78 @@ func TestParseMeminfoRejectsUnavailableAndMalformed(t *testing.T) {
 		})
 	}
 }
+
+func TestParseIOPressureSameFormatDoesNotProveResource(t *testing.T) {
+	// This synthetic shape is equally valid as memory and I/O PSI. Neither
+	// parser can tell whether it came from the resource or host it was labeled.
+	// The trust boundary remains with the authenticated caller.
+	parsedIO, ioErr := ParseIOPressure([]byte(pressureFixture))
+	parsedMemory, memErr := ParseMemoryPressure([]byte(pressureFixture))
+	if ioErr != nil || memErr != nil || parsedIO.Some != parsedMemory.Some || parsedIO.Full != parsedMemory.Full {
+		t.Fatalf("same ABI changed by projection: I/O=%+v %v memory=%+v %v", parsedIO, ioErr, parsedMemory, memErr)
+	}
+	got, err := ParseIOPressure([]byte("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n" +
+		"full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"))
+	if err != nil || got != (IOPressure{}) {
+		t.Fatalf("known zero was not preserved: %+v, %v", got, err)
+	}
+}
+
+func TestParseIOPressureRefusesMalformedAndUnknown(t *testing.T) {
+	for _, tc := range []struct{ name, raw string }{
+		{"missing", ""},
+		{"only some", strings.SplitAfter(pressureFixture, "\n")[0]},
+		{"duplicate field", strings.Replace(pressureFixture, "avg10=25.30", "avg60=25.30", 1)},
+		{"duplicate row", pressureFixture + strings.SplitAfter(pressureFixture, "\n")[0]},
+		{"counter overflow", strings.Replace(pressureFixture, "651360479", "18446744073709551616", 1)},
+		{"malformed", strings.Replace(pressureFixture, "avg10=25.30", "avg10=25x30", 1)},
+		{"oversized", strings.Repeat(" ", maxPressureBytes) + pressureFixture},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseIOPressure([]byte(tc.raw))
+			if !errors.Is(err, ErrIOPressure) || got != (IOPressure{}) {
+				t.Fatalf("got %+v, %v; want no partial I/O PSI sample", got, err)
+			}
+		})
+	}
+}
+
+func TestParseSwapPageCountersKeepsCumulativePages(t *testing.T) {
+	raw := "nr_free_pages 314159\npgpgin 30303\npgpgout 60606\npswpin 0\npswpout 21234\npgfault 18232\n"
+	got, err := ParseSwapPageCounters([]byte(raw))
+	if err != nil || got != (SwapPageCounters{PagesIn: 0, PagesOut: 21234}) {
+		t.Fatalf("got %+v, %v; want exact swap page counters", got, err)
+	}
+	got, err = ParseSwapPageCounters([]byte("pswpin 0\npswpout\t0\n"))
+	if err != nil || got != (SwapPageCounters{}) {
+		t.Fatalf("known zero was not preserved: %+v, %v", got, err)
+	}
+	got, err = ParseSwapPageCounters([]byte("pswpout 18446744073709551615\npswpin 42\n"))
+	if err != nil || got != (SwapPageCounters{PagesIn: 42, PagesOut: ^uint64(0)}) {
+		t.Fatalf("max counter was not preserved: %+v, %v", got, err)
+	}
+}
+
+func TestParseSwapPageCountersRejectsMissingDuplicatesAndInvalid(t *testing.T) {
+	for _, tc := range []struct{ name, raw string }{
+		{"empty", ""},
+		{"missing swapin", "pgpgin 18\npswpout 0\n"},
+		{"missing swapout", "pswpin 0\npgpgout 18\n"},
+		{"duplicate input", "pswpin 0\npswpout 1924\npswpin 0\n"},
+		{"duplicate output", "pswpin 19\npswpout 0\npswpout 0\n"},
+		{"truncated", "pswpin 0\npswpout 1"},
+		{"invalid number", "pswpin 2x\npswpout 0\n"},
+		{"extra unit", "pswpin 4 kB\npswpout 0\n"},
+		{"signed number", "pswpin -1\npswpout 0\n"},
+		{"overflow", "pswpin 0\npswpout 18446744073709551616\n"},
+		{"embedded NUL", "pswpin 0\npswpout 1\x00\n"},
+		{"oversized", strings.Repeat(" ", maxVMStatBytes) + "pswpin 0\npswpout 0\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseSwapPageCounters([]byte(tc.raw))
+			if !errors.Is(err, ErrSwapCounters) || got != (SwapPageCounters{}) {
+				t.Fatalf("got %+v, %v; want no partial swap sample", got, err)
+			}
+		})
+	}
+}
