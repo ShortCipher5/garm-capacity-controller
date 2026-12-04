@@ -114,3 +114,44 @@ func TestBridgeDependencyReviewRefusesUnboundInspection(t *testing.T) {
 		})
 	}
 }
+
+func TestSingleBridgeDependencyInspectionDoesNotPromoteTheAPTHint(t *testing.T) {
+	start := verifiedBridgeNow()
+	target, input, report := reviewBridgeTarget(t), reviewBridgeInput(t), bridgeReviewReport()
+	for _, tc := range []struct {
+		name        string
+		input       VerifiedBridgeDependencyInput
+		pause       time.Duration
+		wantPreview bool
+	}{
+		{"exact", input, 0, true},
+		{"absent", VerifiedBridgeDependencyInput{}, 0, false},
+		{"stale evidence never blocks diagnosis", input, time.Minute, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := start
+			calls := 0
+			ctx := context.Background()
+			diagnosis, review, err := target.inspectWithBridgeDependencyReview(ctx, "fixture", tc.input,
+				func() time.Time { return now },
+				func(ctx context.Context) (Report, error) {
+					calls++
+					if _, ok := ctx.Deadline(); !ok {
+						t.Error("single authenticated read was unbounded")
+					}
+					now = now.Add(tc.pause)
+					return report, nil
+				})
+			if err != nil || calls != 1 || diagnosis.State != report.State || diagnosis.Nonce != report.Nonce {
+				t.Fatalf("ordinary diagnosis not retained: calls %d err %v", calls, err)
+			}
+			p, ok := review.previewAt(now)
+			if ok != tc.wantPreview || ok && (p.Package.Version == diagnosis.BridgeAPTHint.Version || p.RemainingMilliseconds != 60_000) {
+				t.Fatalf("unexpected candidate: %+v", p)
+			}
+			if _, ok := review.previewAt(start.Add(time.Minute - time.Nanosecond)); ok {
+				t.Fatal("submillisecond remaining lease was exported as current")
+			}
+		})
+	}
+}

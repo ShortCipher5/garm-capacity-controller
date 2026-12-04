@@ -321,3 +321,29 @@ test("Add Server latches a hold from the exact inspected target without enabling
   await expect(hold).toHaveCount(0);
   expect(observations).toBe(3);
 });
+
+test("a reviewed bridge package is read-only, expires and never trusts the APT hint",async({page})=>{
+  let mode="exact";
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[target]}});
+    expect(route.request().postDataJSON()).toEqual({target_id:"testhost",action:"inspect"});
+    return route.fulfill({json:{target_id:"testhost",review_digest:"",
+      report:{outcome:"observed",state:"pristine_missing_dnsmasq",placement_eligible:false,
+        bridge_apt_hint:{status:"unverified_local_candidate",version:"9.9",architecture:"amd64"}},
+      bridge_dependency_preview:{status:"verified_candidate_pending_package_state",package:"dnsmasq-base",
+        version:"2.91-1+deb13u2",architecture:"amd64",remaining_ms:mode==="exact"?2000:"2000"}}});
+  });
+  const panel=await open(page);
+  await inspect(panel);
+  const reviewed=panel.getByText(/Reviewed Debian candidate:/);
+  await expect(reviewed).toContainText("dnsmasq-base 2.91-1+deb13u2 (amd64)");
+  await expect(reviewed).toContainText("Nothing was installed or approved");
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  await expect(reviewed).toHaveCount(0,{timeout:4500});
+  await expect(panel.getByText(/unverified local APT candidate/)).toContainText("9.9");
+  mode="invalid";
+  await inspect(panel);
+  await expect(panel.getByText(/No current reviewed Debian candidate/)).toBeVisible();
+  await expect(reviewed).toHaveCount(0);
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+});

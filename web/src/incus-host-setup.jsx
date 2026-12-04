@@ -25,12 +25,40 @@ function BridgeAPTHint({hint}) {
   return null;
 }
 
+function bridgePreviewFrom(data, startedAt) {
+  const p=data.bridge_dependency_preview;
+  if (data.report.state!=="pristine_missing_dnsmasq" || data.unresolved_installation_hold===true ||
+      p?.status!=="verified_candidate_pending_package_state" || p.package!=="dnsmasq-base" ||
+      typeof p.version!=="string" || !/^[0-9][0-9A-Za-z.+:~\-]{0,127}$/.test(p.version) ||
+      typeof p.architecture!=="string" || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(p.architecture) ||
+      !Number.isSafeInteger(p.remaining_ms) || p.remaining_ms<=0 || p.remaining_ms>120000)return null;
+  // Conservatively charge the whole existing request, including transfer and
+  // parsing, to the server's remaining window. No browser wall clock is used.
+  const deadline=startedAt+p.remaining_ms;
+  return deadline>performance.now()?{version:p.version,architecture:p.architecture,deadline}:null;
+}
+
 export function IncusHostSetup({onDiscoveryHint}) {
   const [targets, setTargets]=useState([]), [id,setID]=useState(""), [review,setReview]=useState(null), [message,setMessage]=useState(""), [busy,setBusy]=useState(false), [approved,setApproved]=useState(false);
   const token=useRef(null), active=useRef(null);
   useEffect(()=>()=>{active.current?.abort();active.current=null;},[]);
   const target=targets.find(t=>t.target_id===id);
   const held=target?.unresolved_installation_hold===true;
+  const preview=review?.bridgePreview;
+  useEffect(()=>{
+    if(!preview)return;
+    const expire=()=>setReview(current=>current?.bridgePreview===preview?{...current,bridgePreview:null}:current);
+    const check=()=>{if(performance.now()>=preview.deadline)expire();};
+    const timer=setTimeout(expire,Math.max(0,preview.deadline-performance.now()));
+    window.addEventListener("focus",check);
+    document.addEventListener("visibilitychange",check);
+    return ()=>{
+      clearTimeout(timer);
+      window.removeEventListener("focus",check);
+      document.removeEventListener("visibilitychange",check);
+    };
+  },[preview]);
+  const showPreview=!held&&preview&&performance.now()<preview.deadline;
   const profile=review?.connector_profile;
   const matchedProfile=!held&&review?.report.state==="configured"&&review.connector_route==="authenticated_same_daemon"&&
     typeof profile==="string"&&/^[A-Za-z0-9_-]{1,64}$/.test(profile)&&profile===target?.connector_profile?profile:"";
@@ -47,6 +75,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
     let body=action==="list"?null:{target_id:id,action,...(change?{review_digest:review.review_digest,confirm_install:true}:{})};
     setReview(null);
     try{
+      const startedAt=performance.now();
       const response=await fetch("/admin/api/v1/incus-setup",{method:body?"POST":"GET",signal:controller.signal,redirect:"error",cache:"no-store",credentials:"omit",headers:{Authorization:"Bearer "+secret,Accept:"application/json",...(body?{"Content-Type":"application/json"}:{})},...(body?{body:JSON.stringify(body)}:{})});
       const data=await response.json();
       if(active.current!==controller)return;
@@ -72,7 +101,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
       // Inspection can discover a hold the list has not seen; only a new
       // explicit target list can clear it.
       if(data.unresolved_installation_hold===true)latchHold(body.target_id);
-      setReview(data);
+      setReview({...data,bridgePreview:bridgePreviewFrom(data,startedAt)});
     }catch(e){if(active.current===controller)setMessage(change?"Outcome unknown. Reload target status, then inspect. Do not replay a lost request.":String(e.message));}
     finally{clearTimeout(timer);if(active.current===controller){active.current=null;setBusy(false);}}
   }
@@ -87,7 +116,9 @@ export function IncusHostSetup({onDiscoveryHint}) {
     {held&&<p>{holdMessage}</p>}
     <button type="button" disabled={busy||target.running} onClick={()=>send("inspect")}>Inspect host without installing</button></>}
     {review&&<><p>{states[review.report.state]} {review.report.server_version&&(review.report.state==="missing"?"Debian package candidate: ":"Daemon version: ")+review.report.server_version+"."}</p>
-    {review.report.state==="pristine_missing_dnsmasq"&&<BridgeAPTHint hint={review.report.bridge_apt_hint}/>}
+    {review.report.state==="pristine_missing_dnsmasq"&&(showPreview?
+      <p>Reviewed Debian candidate: <code>dnsmasq-base {preview.version} ({preview.architecture})</code>. The package state still needs verification. Nothing was installed or approved.</p>:
+      <><p>No current reviewed Debian candidate for this inspection.</p><BridgeAPTHint hint={review.report.bridge_apt_hint}/></>)}
     {review.report.state==="configured"&&held&&<p>Connector handoff is unavailable while installation is on hold. Placement is not enabled.</p>}
     {review.report.state==="configured"&&!held&&<p>Controller connection: {matchedProfile?"authenticated and matched to this server via "+matchedProfile:["unavailable_or_mismatch","authenticated_same_daemon"].includes(review.connector_route)?"could not verify that the configured profile connects to this server":"no verified connector profile supplied"}. Placement is not enabled. {matchedProfile?<a href="#server-discovery" onClick={e=>{if(!e.altKey&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey)onDiscoveryHint?.(matchedProfile);}}>Continue to server discovery and disabled host enrollment</a>:"Verify the configured connector identity before continuing."}</p>}
     {!held&&["missing","pristine"].includes(review.report.state)&&review.review_digest&&<><p>Fixed recipe: <code>apt-get install incus=&lt;reviewed Debian package version&gt;</code> only if missing, then <code>incus admin init --minimal</code> only if pristine. No host credentials or custom commands are accepted here. Re-enter the setup token to apply. Installation is a host change; the restricted inventory helper and separate mTLS connector are not elevated by it.</p>

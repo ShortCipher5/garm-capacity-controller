@@ -485,3 +485,51 @@ func incusSetupHoldRequest(h *Handler, token, body string) *httptest.ResponseRec
 	h.ServeHTTP(w, r)
 	return w
 }
+
+func TestIncusSetupOptionalInspectionRemainsReadOnlyWithoutQualifiedReview(t *testing.T) {
+	h, store, _ := fixture(t)
+	if err := store.InitializeIncusSetup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	token := strings.Repeat("b", 64)
+	b := bootstrapFixture(t).Plan
+	target := incussetup.Target{Address: b.Address, Port: b.Port, User: b.AdminUser, HostKey: b.HostKey, AdminFingerprint: b.AdminKeyFingerprint}
+	no := false
+	inspects, executes := 0, 0
+	stop, err := h.SetIncusSetup(map[string]IncusSetupTarget{"server1": {Target: target,
+		Execute: func(context.Context, *incussetup.Report) (incussetup.Report, error) {
+			executes++
+			return incussetup.Report{}, nil
+		},
+		Inspect: func(ctx context.Context) (incussetup.Report, incussetup.BridgeDependencyReview, error) {
+			inspects++
+			return incussetup.Report{State: "pristine_missing_dnsmasq", Outcome: "observed", Eligible: &no,
+					BridgeAPTHint: &incussetup.BridgeAPTHint{Status: "unverified_local_candidate", Version: "9.9", Architecture: "amd64"}},
+				incussetup.BridgeDependencyReview{}, nil
+		},
+	}}, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	send := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "https://127.0.0.1/admin/api/v1/incus-setup", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	res := send(`{"target_id":"server1","action":"inspect"}`)
+	var reply map[string]json.RawMessage
+	if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &reply) != nil || reply["bridge_dependency_preview"] != nil ||
+		string(reply["review_digest"]) != `""` || !strings.Contains(string(reply["report"]), "unverified_local_candidate") ||
+		inspects != 1 || executes != 0 || res.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("no-review inspection changed authority or repeated read: %d %s", res.Code, res.Body.String())
+	}
+	if send(`{"target_id":"server1","action":"inspect","bridge_dependency_preview":{}}`).Code != 400 ||
+		send(`{"target_id":"server1","action":"apply","review_digest":"fake","confirm_install":true}`).Code != 409 ||
+		inspects != 1 || executes != 0 {
+		t.Fatal("request supplied bridge authority or invoked a write")
+	}
+}
