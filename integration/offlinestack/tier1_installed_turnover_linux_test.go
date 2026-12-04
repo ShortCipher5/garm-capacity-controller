@@ -979,13 +979,34 @@ func TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences(t *testi
 	owner.dropNextStartACK = true
 	owner.mu.Unlock()
 
-	bootA := common.BootstrapInstance{
-		Name: "runner-a", PoolID: tier1PoolA, Flavor: "small", Image: "prebuilt",
-		OSType: common.Linux, OSArch: common.Amd64, JitConfigEnabled: true,
-		MetadataURL: "https://stock.invalid/api/v1/metadata", InstanceToken: "instance-secret",
+	bootstrap := func(name, pool, repository string) common.BootstrapInstance {
+		osType, arch := string(common.Linux), string(common.Amd64)
+		toolURL := "https://stock.invalid/fixture/actions-runner-linux-x64.tar.gz"
+		toolName, toolSHA := "actions-runner-linux-x64.tar.gz", strings.Repeat("d", 64)
+		b := common.BootstrapInstance{
+			Name: name, PoolID: pool, Flavor: "small", Image: "prebuilt",
+			OSType: common.Linux, OSArch: common.Amd64, JitConfigEnabled: true,
+			RepoURL: repository, CallbackURL: "https://stock.invalid/api/v1/callbacks",
+			MetadataURL: "https://stock.invalid/api/v1/metadata", InstanceToken: "instance-secret",
+			Tools: []common.RunnerApplicationDownload{{
+				OS: &osType, Architecture: &arch, DownloadURL: &toolURL, Filename: &toolName, SHA256Checksum: &toolSHA,
+			}},
+		}
+		if _, err := gateway.StockCommandDigest(tier1Controller, "stock", b); err != nil {
+			t.Fatalf("fixture has invalid stock command identity for %s: %v", name, err)
+		}
+		return b
 	}
+	bootA := bootstrap("runner-a", tier1PoolA, "https://github.com/example/private-repo-a")
 	if _, err := rpcClientA.CreateNativeStockProvider(ctx, bootA); err == nil {
 		t.Fatal("expected lost START ACK to return RPC error")
+	}
+
+	owner.mu.Lock()
+	createCalls, startCalls, missedACK := owner.createCalls, owner.startCalls, !owner.dropNextStartACK
+	owner.mu.Unlock()
+	if createCalls != 1 || startCalls != 1 || !missedACK {
+		t.Fatalf("CREATE failed before the injected START acknowledgment loss: create=%d start=%d acknowledgment lost=%t", createCalls, startCalls, missedACK)
 	}
 
 	// Restart controller: reopen SQLite, rebuild guarded stack, and recover original A without a second CREATE.
@@ -1187,11 +1208,7 @@ func TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences(t *testi
 	runnerBCreated = true
 	garmMu.Unlock()
 
-	bootB := common.BootstrapInstance{
-		Name: "runner-b", PoolID: tier1PoolB, Flavor: "small", Image: "prebuilt",
-		OSType: common.Linux, OSArch: common.Amd64, JitConfigEnabled: true,
-		MetadataURL: "https://stock.invalid/api/v1/metadata", InstanceToken: "instance-secret",
-	}
+	bootB := bootstrap("runner-b", tier1PoolB, "https://github.com/example/private-repo-b")
 	instB, err := rpcClientB.CreateNativeStockProvider(ctx, bootB)
 	if err != nil || instB.Status != common.InstanceRunning {
 		t.Fatalf("CreateNativeStockProvider failed for Repo B: %+v (err=%v)", instB, err)
