@@ -145,7 +145,7 @@ func TestActiveWriterFixedPoolCapOneContentionReadOnlyDenialAndReleaseAdmission(
 		t.Fatal(err)
 	}
 	domain := strings.Repeat("d", 64)
-	files := map[string]string{"bin/Runner.Listener": strings.Repeat("1", 64)}
+	files := map[string]string{"bin/Runner.Listener": strings.Repeat("1", 64), "bin/Runner.Listener.dll": strings.Repeat("2", 64)}
 	rawFiles, _ := json.Marshal(files)
 	img := protectedboot.ImageDescriptor{
 		InitSHA256: strings.Repeat("3", 64), LauncherSHA256: strings.Repeat("4", 64),

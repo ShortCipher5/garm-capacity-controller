@@ -131,7 +131,7 @@ func (p *cliTestPKI) mintFiles(t *testing.T, name string, client bool) (securefi
 }
 
 func makeCLIProtectedPolicySpec(controllerID, host, domainID, poolA string) nativeapi.PolicySpec {
-	files := map[string]string{"bin/Runner.Listener": strings.Repeat("1", 64)}
+	files := map[string]string{"bin/Runner.Listener": strings.Repeat("1", 64), "bin/Runner.Listener.dll": strings.Repeat("2", 64)}
 	rawFiles, _ := json.Marshal(files)
 	img := protectedboot.ImageDescriptor{
 		InitSHA256: strings.Repeat("3", 64), LauncherSHA256: strings.Repeat("4", 64),
@@ -363,6 +363,9 @@ func TestCapacityTier1WriterServeDefaultOffAndValidation(t *testing.T) {
 	pki := newCLITestPKI(t)
 	srvFiles, _, _ := pki.mintFiles(t, "srv-v32", false)
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	dbPath := filepath.Join(dir, "v32.db")
 	idPath := filepath.Join(dir, "v32.id")
 	poolA := "11111111-1111-4111-8111-111111111111"

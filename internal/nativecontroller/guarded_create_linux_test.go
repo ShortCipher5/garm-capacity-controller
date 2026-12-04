@@ -631,6 +631,7 @@ func setupGuardedCreateFixture(t *testing.T, mode string) (testFixture, *guarded
 		Name: "runner-test", PoolID: poolID, Flavor: "small", Image: "prebuilt",
 		OSType: common.Linux, OSArch: common.Amd64, JitConfigEnabled: true,
 		MetadataURL: garmServer.URL + "/api/v1/metadata", InstanceToken: "instance-secret",
+		RepoURL: "https://github.com/example/disposable",
 	}
 	source, err := meta.FetchProtected(ctx, "controller", bootInstance, image, ownership)
 	if err != nil {
