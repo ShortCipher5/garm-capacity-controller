@@ -95,12 +95,29 @@ type Assignment struct {
 	Warm      bool
 	Resources Resources
 }
+
+// RunnerCapProposal is planner-only; it identifies no durable refusal, grant,
+// GitHub assignment, or charge. CandidateJobID is the input-scoped job key.
+type RunnerCapProposal struct {
+	CandidateJobID, Repository, Pool, Host, Group string
+	Size                                          Resources
+}
+
 type Plan struct {
-	Revision    string
-	ObservedAt  time.Time
-	Assignments []Assignment
+	runnerCapProposal *RunnerCapProposal
+	Revision          string
+	ObservedAt        time.Time
+	Assignments       []Assignment
 	// RemainingQueued excludes warm demand. No plan changes existing allocations.
 	RemainingQueued map[string]int64
+}
+
+// ProposedRunnerCap returns a copied suggestion for a separate ledger check.
+func (p Plan) ProposedRunnerCap() (RunnerCapProposal, bool) {
+	if p.runnerCapProposal == nil {
+		return RunnerCapProposal{}, false
+	}
+	return *p.runnerCapProposal, true
 }
 
 func valid(v Resources) bool {
@@ -343,6 +360,32 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				}
 			}
 			if selected == "" {
+				// Only the initial queued phase with one unambiguous demand,
+				// one creation pool, and one host produces a proposal.
+				if phase == 0 && len(out.Assignments) == 0 && jobs != nil && len(jobs.rows) == 1 && s.Groups != nil {
+					j := jobs.rows[0]
+					if !jobs.done[j.ID] && len(j.Candidates) == 1 {
+						id := j.Candidates[0]
+						p := s.Pools[id]
+						r := s.Repositories[p.Repository]
+						if len(p.Hosts) == 1 && (p.Budget == nil || fits(poolResources[id], p.Size, *p.Budget)) &&
+							pools[id] < p.MaxRunners && repos[p.Repository][3] < r.MaxRunners && fits(global, p.Size, s.Global) {
+							h := p.Hosts[0]
+							group := s.Groups.ByPool[id]
+							if group != "" && s.Groups.ByHost[h] == group && s.Hosts[h].AcceptNew &&
+								fits(hosts[h], p.Size, s.Hosts[h].Budget) {
+								headroom := s.Groups.Remaining[group]
+								withoutRunnerCap := headroom
+								withoutRunnerCap[3] = p.Size[3]
+								if !groupFits(id, h, p.Size) && fits(Resources{}, p.Size, withoutRunnerCap) {
+									out.runnerCapProposal = &RunnerCapProposal{
+										CandidateJobID: j.ID, Repository: p.Repository, Pool: id, Host: h, Group: group, Size: p.Size,
+									}
+								}
+							}
+						}
+					}
+				}
 				break
 			}
 			p := s.Pools[selected]
@@ -380,6 +423,9 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 	}
 	for id, n := range queued {
 		out.RemainingQueued[id] = n
+	}
+	if len(out.Assignments) != 0 {
+		out.runnerCapProposal = nil
 	}
 	return out, nil
 }

@@ -1,0 +1,190 @@
+# Manual-only build qualification. Do not dispatch without explicit operator approval.
+name: Managed read-only OCI build only
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: managed-read-only-oci-build-only
+  cancel-in-progress: false
+jobs:
+  managed-oci:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      APP_COMMIT: 88af24207222cc5b8b945a61b8027e9a988bbf9b
+      APP_TREE: 53646913aa4fbcc489d14d2b7be8e60d8548e0cc
+      RENDER_COMMIT: bdea70d5098f2229574c5a53b5a294317930a289
+      INSPECT_COMMIT: 6542a370b50daeb46009765361c14f17c63453ca
+      INSPECT_TREE: a0118adb2ecdad5eaa40ddca1ff0e3a01a37e88a
+      INSPECT_SHA256: 94c96f885eae58af7b9fda34316e8c1d946788705de06bd2d65b2fb911edda7b
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.APP_COMMIT }}
+          persist-credentials: false
+          path: app
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.RENDER_COMMIT }}
+          persist-credentials: false
+          path: recipe-source
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.INSPECT_COMMIT }}
+          persist-credentials: false
+          path: inspection-source
+      - name: Render two fixed OCI artifacts and verify upload integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(uname -s)" = Linux
+          test "$(uname -m)" = x86_64
+          for sha in "$APP_COMMIT" "$APP_TREE" "$RENDER_COMMIT" "$INSPECT_COMMIT" "$INSPECT_TREE"; do
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          done
+          [[ "$INSPECT_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$(git -C app rev-parse HEAD)" = "$APP_COMMIT"
+          test "$(git -C app rev-parse 'HEAD^{tree}')" = "$APP_TREE"
+          test "$(git -C recipe-source rev-parse HEAD)" = "$RENDER_COMMIT"
+          test "$(git -C inspection-source rev-parse HEAD)" = "$INSPECT_COMMIT"
+          test "$(git -C inspection-source rev-parse 'HEAD^{tree}')" = "$INSPECT_TREE"
+          stage="$(mktemp -d "$RUNNER_TEMP/managed-oci.XXXXXXXX")"
+          out="$RUNNER_TEMP/managed-oci-artifacts"
+          mkdir "$stage/ctx" "$stage/recipe" "$stage/config" "$stage/cli" "$out"
+          git -C app archive --format=tar "$APP_COMMIT" | tar -xf - -C "$stage/ctx"
+          git -C recipe-source show "$RENDER_COMMIT:deploy/managed-control-plane/prepare_build_recipe.py" > "$stage/render.py"
+          git -C inspection-source show "$INSPECT_COMMIT:deploy/managed-control-plane/inspect_buildx_oci.py" > "$stage/inspect.py"
+          printf '%s  %s\n' "$INSPECT_SHA256" "$stage/inspect.py" | sha256sum -c -
+          python3 -I -B "$stage/render.py" "$stage/ctx/Dockerfile" --platform linux/amd64 \
+            --frontend sha256:7b32114e84ca21aeb2d6f871a0b62b3a0762193f75d9afd048ee4cbe889f3148 \
+            --node sha256:aaa4b5baf1ecff3b283486bb1f90405cdda225a3e6f79660d2c559fa510a7292 \
+            --go sha256:2dcb1e14f35e4cc1db2186947cba2d19a9fce4d48a27c50658bd203c90fcc183 \
+            --debian sha256:c67e92c8099ba22853ab4cfda7cfb494d253d6012ca82dee98ba8976772af018 \
+            > "$stage/recipe/Dockerfile"
+          cat > "$stage/config/buildkitd.toml" <<'EOF'
+          insecure-entitlements = []
+          root = "/var/lib/buildkit"
+          [grpc]
+            address = ["unix:///run/buildkit-private/buildkitd.sock"]
+            uid = 0
+            gid = 0
+          [worker.oci]
+            enabled = true
+            networkMode = "bridge"
+          [worker.containerd]
+            enabled = false
+          EOF
+          unset DOCKER_CONTEXT DOCKER_DEFAULT_PLATFORM DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_AUTH_CONFIG
+          export DOCKER_CONFIG="$stage/cli" DOCKER_HOST=unix:///var/run/docker.sock
+          docker=/usr/bin/docker
+          image=docker.io/moby/buildkit@sha256:7583a0667093d941826bcd1d2878d6a360dfd08a82c93e6d6a6f6cce78801e12
+          image_config=sha256:d0ff8587a88d8adf2744704927bc567a23f4e8a1f4e732b579d673623a8a0fb2
+          worker="managed-oci-$(basename "$stage")"
+          socket=unix:///run/buildkit-private/buildkitd.sock
+          worker_id=
+          cleanup() {
+            if [[ -n "$worker_id" ]]; then
+              timeout 20 "$docker" rm --force --volumes "$worker_id" >/dev/null
+            elif [[ -f "$stage/create-attempted" ]]; then
+              # Docker create can commit even if its caller times out. This
+              # per-run name derives from the newly created private directory.
+              timeout 20 "$docker" rm --force --volumes "$worker" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup EXIT
+          timeout 180 "$docker" pull --platform linux/amd64 "$image"
+          test "$(timeout 20 "$docker" image inspect --format '{{.Id}} {{.Os}} {{.Architecture}}' "$image")" = "$image_config linux amd64"
+          touch "$stage/create-attempted"
+          worker_id="$(timeout 30 "$docker" create --platform linux/amd64 --pull=never --name "$worker" \
+            --privileged --cgroupns private --network bridge --entrypoint /usr/bin/buildkitd \
+            --tmpfs /run/buildkit-private:rw,noexec,nosuid,nodev,mode=0700,size=16m \
+            --mount "type=bind,src=$stage/config,dst=/managed/config,readonly" \
+            --mount "type=bind,src=$stage/ctx,dst=/managed/context,readonly" \
+            --mount "type=bind,src=$stage/recipe,dst=/managed/recipe,readonly" \
+            --mount "type=bind,src=$out,dst=/managed/output" \
+            "$image" --config /managed/config/buildkitd.toml)"
+          [[ "$worker_id" =~ ^[0-9a-f]{64}$ ]]
+          timeout 20 "$docker" inspect "$worker_id" > "$stage/topology.json"
+          python3 -I -B - "$stage" "$out" "$worker_id" "$image_config" <<'PY'
+          import json, pathlib, sys
+          root, out, ident, image = sys.argv[1:]
+          [c] = json.loads((pathlib.Path(root) / "topology.json").read_bytes())
+          assert c["Id"] == ident and c["Image"] == image
+          assert c["Path"] == "/usr/bin/buildkitd" and c["Args"] == ["--config", "/managed/config/buildkitd.toml"]
+          h = c["HostConfig"]
+          assert h["Privileged"] is True and h["NetworkMode"] == "bridge" and h["CgroupnsMode"] == "private"
+          assert not h["PortBindings"] and not h["PublishAllPorts"] and not h["Binds"]
+          assert set(h["Tmpfs"]) == {"/run/buildkit-private"}
+          expected = {
+              "/managed/config": (root + "/config", False),
+              "/managed/context": (root + "/ctx", False),
+              "/managed/recipe": (root + "/recipe", False),
+              "/managed/output": (out, True),
+          }
+          binds = [m for m in c["Mounts"] if m["Type"] == "bind"]
+          assert len(binds) == len(expected)
+          assert {m["Destination"]: (m["Source"], m["RW"]) for m in binds} == expected
+          # Any worker state volume must be Docker-created anonymous state,
+          # never a host bind or a previously named volume. Review exact image
+          # VOLUME metadata before rollout; only this destination is admissible.
+          other = [m for m in c["Mounts"] if m["Type"] != "bind"]
+          assert len({m["Destination"] for m in other}) == len(other)
+          assert all((m["Type"], m["Destination"]) in {
+              ("volume", "/var/lib/buildkit"),
+              ("tmpfs", "/run/buildkit-private"),
+          } for m in other)
+          PY
+          timeout 30 "$docker" start "$worker_id" >/dev/null
+          timeout 35 bash -c 'until "$1" exec "$2" /usr/bin/buildctl --addr "$3" debug workers >/dev/null 2>&1; do sleep 1; done' _ "$docker" "$worker_id" "$socket"
+          for target in gateway stock-ingress; do
+            timeout 600 "$docker" exec "$worker_id" /usr/bin/buildctl --addr "$socket" build \
+              --frontend dockerfile.v0 --local context=/managed/context --local dockerfile=/managed/recipe \
+              --opt filename=Dockerfile --opt platform=linux/amd64 --opt "target=$target" \
+              --output "type=oci,dest=/managed/output/$target.oci.tar,oci-mediatypes=true,compression=gzip,force-compression=true"
+            # Restore upload/read ownership and mode to this ephemeral job only.
+            timeout 15 "$docker" exec "$worker_id" /bin/busybox chown "$(id -u):$(id -g)" "/managed/output/$target.oci.tar"
+          done
+          cleanup
+          worker_id=
+          trap - EXIT
+          for target in gateway stock-ingress; do
+            python3 -I -B "$stage/inspect.py" "$out/$target.oci.tar" --target "$target" > "$stage/$target.json"
+          done
+          python3 -I -B - "$stage" "$out" <<'PY'
+          import json, os, pathlib, re, sys
+          metadata, out = map(pathlib.Path, sys.argv[1:])
+          targets = ("gateway", "stock-ingress")
+          assert {item.name for item in out.iterdir()} == {t + ".oci.tar" for t in targets}
+          with (out / "SHA256SUMS").open("x", encoding="ascii") as report:
+              for key in ("APP_COMMIT", "APP_TREE", "RENDER_COMMIT", "INSPECT_COMMIT", "INSPECT_TREE", "INSPECT_SHA256"):
+                  value = os.environ[key]
+                  assert re.fullmatch("[0-9a-f]{64}" if key.endswith("SHA256") else "[0-9a-f]{40}", value)
+                  print(f"# {key.lower()}: {value}", file=report)
+              for target in targets:
+                  record = json.loads((metadata / (target + ".json")).read_bytes())
+                  assert record["target"] == target and record["platform"] == "linux/amd64"
+                  assert record["compressed_layer_digests_verified"] is True
+                  assert record["layer_content_verified"] is False and record["deployment_authorized"] is False
+                  assert record["diffids_verified"] is False
+                  assert re.fullmatch("[0-9a-f]{64}", record["archive_sha256"])
+                  for field in ("manifest_digest", "config_digest"):
+                      assert re.fullmatch("sha256:[0-9a-f]{64}", record[field])
+                  print(f'{record["archive_sha256"]}  {target}.oci.tar', file=report)
+                  for field in ("manifest_digest", "config_digest"):
+                      print(f'# {target} {field}: {record[field]}', file=report)
+          PY
+          (cd "$out" && sha256sum -c SHA256SUMS)
+      - name: Retain only the two archives and checksums
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: managed-read-only-oci-pair
+          path: |
+            ${{ runner.temp }}/managed-oci-artifacts/gateway.oci.tar
+            ${{ runner.temp }}/managed-oci-artifacts/stock-ingress.oci.tar
+            ${{ runner.temp }}/managed-oci-artifacts/SHA256SUMS
+          retention-days: 2
+          if-no-files-found: error
+          compression-level: 0

@@ -7,14 +7,16 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/incussetup"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/incussetup"
 )
 
 type IncusSetupTarget struct {
@@ -64,6 +66,9 @@ func (h *Handler) SetIncusSetup(targets map[string]IncusSetupTarget, token strin
 	h.incusSetup = s
 	return func() { s.mu.Lock(); s.closed = true; s.cancel(); s.mu.Unlock(); s.wg.Wait() }, nil
 }
+
+const incusSetupUnresolvedHoldCode = "unresolved_installation_hold"
+
 func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	fail := func(n int, msg string) {
@@ -92,7 +97,7 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		targets := []map[string]any{}
 		for _, id := range ids {
 			t := s.targets[id].Target
-			a, e := h.store.LatestIncusSetup(r.Context(), id)
+			a, pending, e := h.store.IncusSetupStatus(r.Context(), id)
 			if e != nil {
 				fail(503, "installation journal unavailable")
 				return
@@ -100,7 +105,7 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 			s.mu.Lock()
 			busy := s.running[id]
 			s.mu.Unlock()
-			targets = append(targets, map[string]any{"target_id": id, "address": t.Address, "port": t.Port, "connector_profile": s.targets[id].Profile, "admin_user": t.User, "host_key": t.HostKey, "admin_key_fingerprint": t.AdminFingerprint, "recipe_sha256": incussetup.RecipeHash(), "bootstrap": t.Bootstrap, "running": busy, "last_attempt": a})
+			targets = append(targets, map[string]any{"target_id": id, "address": t.Address, "port": t.Port, "connector_profile": s.targets[id].Profile, "admin_user": t.User, "host_key": t.HostKey, "admin_key_fingerprint": t.AdminFingerprint, "recipe_sha256": incussetup.RecipeHash(), "bootstrap": t.Bootstrap, "running": busy, "last_attempt": a, "unresolved_installation_hold": pending})
 		}
 		json.NewEncoder(w).Encode(map[string]any{"targets": targets})
 		return
@@ -178,8 +183,16 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	delete(s.reviews, q.ID)
-	if h.store.BeginIncusSetup(r.Context(), q.ID, q.Digest) != nil {
+	if err := h.store.BeginIncusSetup(r.Context(), q.ID, q.Digest); err != nil {
 		s.mu.Unlock()
+		if errors.Is(err, admission.ErrIncusSetupPending) {
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"code":  incusSetupUnresolvedHoldCode,
+				"error": "An earlier installation outcome is unknown. Installation is on hold for this target. Inspect the host and contact the operator; inspection does not clear the hold.",
+			})
+			return
+		}
 		fail(409, "could not durably journal this request; no action started")
 		return
 	}

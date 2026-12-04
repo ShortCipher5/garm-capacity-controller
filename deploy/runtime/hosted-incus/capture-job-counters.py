@@ -56,26 +56,32 @@ def guest_identity(metadata, guest, project):
     return identity_uuid(config["volatile.uuid"]), identity_uuid(config["volatile.uuid.generation"])
 
 
-def capture(guest, project):
+def capture(guest, project, *, observe_stage=lambda _label: None):
     instance = f"local:/1.0/instances/{guest}"
+    observe_stage("instance-metadata")
     identity = guest_identity(query(instance, project), guest, project)
     observed = datetime.datetime.now(datetime.timezone.utc)
+    observe_stage("initial-state")
     state = query(f"{instance}/state", project)
     if state["status"] != "Running" or state["status_code"] != 103:
         raise ValueError("guest not running")
     pid = positive(state["pid"], "guest PID")
     if not 1 < pid <= 2**31 - 1:
         raise ValueError("invalid guest PID")
+    observe_stage("initial-process-start")
     ticks = process_ticks(pid)
+    observe_stage("confirm-state-and-process")
     confirmed = query(f"{instance}/state", project)
     if confirmed["pid"] != pid or confirmed["status"] != "Running" or process_ticks(pid) != ticks:
         raise ValueError("guest process changed during sample")
+    observe_stage("confirm-incarnation")
     if guest_identity(query(instance, project), guest, project) != identity:
         raise ValueError("guest incarnation changed during sample")
+    observe_stage("boot-clock")
     btime = next(line.split()[1] for line in Path("/proc/stat").read_text().splitlines()
                  if line.startswith("btime "))
     tick_hz = positive(os.sysconf("SC_CLK_TCK"), "kernel tick rate")
-    return {
+    result = {
         "project": project,
         "name": guest,
         "uuid": identity[0],
@@ -86,9 +92,11 @@ def capture(guest, project):
         "started_at": datetime.datetime.fromtimestamp(
             int(btime) + ticks // tick_hz, datetime.timezone.utc).isoformat(),
         "observed_at": observed.isoformat(timespec="microseconds"),
-        "cpu_ns": positive(state["cpu"]["usage"], "CPU counter"),
-        "ram_bytes": positive(state["memory"]["usage"], "RAM gauge"),
     }
+    observe_stage("counters")
+    result["cpu_ns"] = positive(state["cpu"]["usage"], "CPU counter")
+    result["ram_bytes"] = positive(state["memory"]["usage"], "RAM gauge")
+    return result
 
 
 def main():
@@ -104,22 +112,31 @@ def main():
     if work not in output.resolve().parents:
         raise SystemExit("output must stay under runner temp")
     stage = "before-sample"
+    detail = None
+
+    def observe_stage(label):
+        nonlocal detail
+        detail = label
+
     try:
-        before = capture(guest, project)
+        before = capture(guest, project, observe_stage=observe_stage)
         # Run only this finite, known workload on the disposable guest.
+        detail = None
         stage = "workload"
         incus("--project", project, "exec", f"local:{guest}", "--", "/bin/sh", "-ec",
               'i=0; while [ "$i" -lt 20000 ]; do i=$((i+1)); done')
         time.sleep(0.25)
         stage = "after-sample"
-        after = capture(guest, project)
+        after = capture(guest, project, observe_stage=observe_stage)
+        detail = None
         stage = "private-output"
         fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump([before, after], stream, separators=(",", ":"))
     except (IndexError, KeyError, TypeError, ValueError, OSError, StopIteration, subprocess.SubprocessError):
         # Report only the fixed stage, not stderr, metadata, paths, or argv.
-        raise SystemExit(f"could not capture disposable guest counter evidence: {stage}") from None
+        outcome = f"{stage}/{detail}" if detail else stage
+        raise SystemExit(f"could not capture disposable guest counter evidence: {outcome}") from None
     print("Captured private real Incus counters for synthetic job qualification")
 
 

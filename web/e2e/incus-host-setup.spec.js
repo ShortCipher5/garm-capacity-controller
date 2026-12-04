@@ -48,6 +48,66 @@ test("Add Server reviews the package and never replays a lost installation reply
     {target_id:"testhost",action:"apply",review_digest:digest,confirm_install:true}]);
 });
 
+test("Add Server does not offer minimal initialization without the installed bridge prerequisite",async({page})=>{
+  let observed=0;
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[target]}});
+    expect(route.request().postDataJSON().action).toBe("inspect");
+    const count=observed++;
+    const blocked=count<2;
+    const bridge_apt_hint=count===0?{status:"unverified_local_candidate",version:"2.91-1+deb13u2",architecture:"amd64"}
+      :count===1?{status:"additional_changes_require_review"}:undefined;
+    return route.fulfill({json:{target_id:target.target_id,review_digest:blocked?"":digest,
+      report:{outcome:"observed",state:blocked?"pristine_missing_dnsmasq":"pristine",
+        server_version:"6.0.4",placement_eligible:false,bridge_apt_hint}}});
+  });
+  const panel=await open(page);
+  await inspect(panel);
+  await expect(panel.getByText(/needs dnsmasq/)).toContainText("Incus is installed but unconfigured");
+  await expect(panel.getByText(/Install-plan preview/)).toContainText("not approved, not installed, not verified");
+  await expect(panel.getByText(/Install-plan preview/)).toContainText("dnsmasq-base 2.91-1+deb13u2 (amd64)");
+  await expect(panel.getByText(/Install-plan preview/)).toContainText("to satisfy the missing bridge prerequisite");
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  await inspect(panel);
+  await expect(panel.getByText(/No install-plan preview: local APT did not resolve this as exactly one new install/)).toBeVisible();
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  await inspect(panel);
+  await expect(panel.getByText(/Run its local minimal initialization/)).toBeVisible();
+  await expect(panel.getByText(/Install-plan preview/)).toHaveCount(0);
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toBeDisabled();
+  expect(observed).toBe(3);
+});
+
+test("Add Server explains blocked existing hosts without offering a guessed install",async({page})=>{
+  const observations=[
+    {state:"manual_review",server_version:"6.0.4"},
+    {state:"unsupported"},
+    {state:"pristine_missing_dnsmasq",server_version:"6.0.4",bridge_apt_hint:{status:"local_metadata_unavailable"}},
+  ];
+  let observed=0;
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[target]}});
+    expect(route.request().postDataJSON().action).toBe("inspect");
+    const report=observations[observed++];
+    return route.fulfill({json:{target_id:target.target_id,review_digest:"",
+      report:{outcome:"observed",placement_eligible:false,...report}}});
+  });
+  const panel=await open(page);
+  await inspect(panel);
+  await expect(panel.getByText(/Existing or partial host state was detected/)).toBeVisible();
+  await expect(panel.getByText(/Install-plan preview/)).toHaveCount(0);
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  await inspect(panel);
+  await expect(panel.getByText(/outside this recipe/)).toBeVisible();
+  await expect(panel.getByText(/Install-plan preview/)).toHaveCount(0);
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  await inspect(panel);
+  await expect(panel.getByText(/No install-plan preview: a comparable candidate could not be read/)).toBeVisible();
+  await expect(panel.getByText(/not approved, not installed, not verified/)).toHaveCount(0);
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  expect(observed).toBe(3);
+});
+
 test("Add Server preserves an existing Incus and distinguishes a matched connector from placement",async({page})=>{
   await page.route("**/admin/api/v1/incus-setup",async route=>{
     if(route.request().method()==="GET")return route.fulfill({json:{targets:[target]}});

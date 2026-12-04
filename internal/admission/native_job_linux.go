@@ -257,6 +257,23 @@ func nativeJobRecord(tx *sql.Tx, permit, state string) (NativeJobRecord, error) 
 	return v, nil
 }
 
+const nativeJobObservationMaxAge = time.Minute
+
+func nativeJobObservationFresh(observed, now time.Time) bool {
+	// Authenticated observation timestamps are wall instants. Use wall
+	// age even if an injected or future clock also supplies monotonic data.
+	observed, now = observed.Round(0), now.Round(0)
+	return !observed.IsZero() && !now.IsZero() && !observed.After(now) &&
+		now.Sub(observed) <= nativeJobObservationMaxAge
+}
+
+func nativeJobObservationStillFresh(observed, previous, now time.Time) bool {
+	// Time.Before uses monotonic time when both operands carry it, which
+	// must not hide a backward wall step across the observation window.
+	return !now.Before(previous) && !now.Round(0).Before(previous.Round(0)) &&
+		nativeJobObservationFresh(observed, now)
+}
+
 // RecordNativeJob observes terminal GitHub state, not job-safe drain. Missing or
 // contradictory observations never delete history or change capacity accounting.
 func (s *SQLiteStore) RecordNativeJob(ctx context.Context, permit string, observation demandrepair.JobLifecycleObservation) error {
@@ -278,7 +295,8 @@ func (s *SQLiteStore) RecordNativeJob(ctx context.Context, permit string, observ
 		if e != nil || !ready || epoch != env.ReconciliationEpoch {
 			return ErrFence
 		}
-		if o.ObservedAt.After(s.now()) || s.now().Sub(o.ObservedAt) > time.Minute || o.RunnerID != binding.Runner.RunnerID || o.RunnerName != binding.Runner.Name {
+		checkedAt := s.now()
+		if !nativeJobObservationFresh(o.ObservedAt, checkedAt) || o.RunnerID != binding.Runner.RunnerID || o.RunnerName != binding.Runner.Name {
 			return ErrNativeJob
 		}
 		for _, state := range []string{"in_progress", "completed"} {
@@ -297,6 +315,12 @@ func (s *SQLiteStore) RecordNativeJob(ctx context.Context, permit string, observ
 					}
 					if !reflect.DeepEqual(copy, old.Observation) {
 						return ErrConflict
+					}
+					// A replay admits no new row, but the newly supplied
+					// observation must still be fresh. Historical receipt
+					// age is deliberately not part of replay equality.
+					if !nativeJobObservationStillFresh(o.ObservedAt, checkedAt, s.now()) {
+						return ErrNativeJob
 					}
 					return nil
 				}
@@ -319,15 +343,31 @@ func (s *SQLiteStore) RecordNativeJob(ctx context.Context, permit string, observ
 		if e != nil {
 			return e
 		}
-		seq, e := nativeAuditSequence(tx, "native_job_"+o.Status, permit, s.now())
+		// Recheck the original observation after all admission reads and
+		// encoding. A slow transaction or a regressing clock must not turn
+		// stale input into durable job evidence.
+		recordedAt := s.now()
+		if !nativeJobObservationStillFresh(o.ObservedAt, checkedAt, recordedAt) {
+			return ErrNativeJob
+		}
+		seq, e := nativeAuditSequence(tx, "native_job_"+o.Status, permit, recordedAt)
 		if e != nil {
 			return e
 		}
 		if _, e = tx.Exec("INSERT INTO native_job_observations(permit_id,state,payload,payload_hash,record_sequence)VALUES(?,?,?,?,?)", permit, o.Status, raw, hash, seq); e != nil {
 			return e
 		}
-		_, e = nativeJobRecord(tx, permit, o.Status)
-		return e
+		if _, e = nativeJobRecord(tx, permit, o.Status); e != nil {
+			return e
+		}
+		// Last in-transaction sample after reading back the provisional row;
+		// this is not a clock measurement at or after SQLite COMMIT.
+		verifiedAt := s.now()
+		if !nativeJobObservationStillFresh(o.ObservedAt, recordedAt, verifiedAt) {
+			// The enclosing transaction rolls back the row and its audit.
+			return ErrNativeJob
+		}
+		return nil
 	})
 }
 func (s *SQLiteStore) checkNativeJobs(ctx context.Context) error {

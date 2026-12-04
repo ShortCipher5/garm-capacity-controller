@@ -14,10 +14,26 @@ const value = (n, unit, factor = 1) =>
 let loaded = false;
 let authorizationGeneration = 0;
 let measurementTimers = [];
-function clearMeasurementTimers() { for (const timer of measurementTimers) clearTimeout(timer); measurementTimers = []; }
+let wholeHostExpiryChecks = [];
+function checkWholeHostExpiry() {
+  for (const check of wholeHostExpiryChecks) check();
+}
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) checkWholeHostExpiry();
+});
+function clearMeasurementTimers() { for (const timer of measurementTimers) clearTimeout(timer); measurementTimers = []; wholeHostExpiryChecks = []; }
 
-byID("token").addEventListener("input", () => { ++authorizationGeneration; clearMeasurementTimers(); loaded = false; byID("snapshot").hidden = true; byID("status").textContent = "Enter the dashboard token to load live data."; });
+byID("token").addEventListener("input", () => {
+  ++authorizationGeneration;
+  clearMeasurementTimers();
+  loaded = false;
+  byID("snapshot").hidden = true;
+  byID("incus-reported-pools").hidden = true;
+  for (const id of ["queue", "pools", "hosts", "headroom", "incus-pool-samples"]) byID(id).replaceChildren();
+  byID("status").textContent = "Enter the dashboard token to load live data.";
+});
 setInterval(() => {
+  checkWholeHostExpiry();
   if (loaded && !document.hidden && byID("auto").checked && !byID("refresh").disabled) byID("refresh").click();
 }, 30000);
 byID("refresh").addEventListener("click", async () => {
@@ -32,6 +48,21 @@ byID("refresh").addEventListener("click", async () => {
   byID("snapshot").hidden = true;
   byID("status").textContent = "Loading current observations…";
   try {
+    const requestTick = performance.now();
+    const requestWall = Date.now();
+    let lastWall = requestWall;
+    let clockFault = false;
+    const requestElapsed = () => {
+      const ticks = performance.now() - requestTick;
+      const wallNow = Date.now();
+      const wall = wallNow - requestWall;
+      // Monotonic clocks can pause during system sleep. Wall time is used
+      // only as an elapsed-time upper bound, never compared to server time.
+      clockFault ||= !Number.isFinite(wall) || wallNow < lastWall ||
+        !Number.isFinite(ticks) || ticks < 0;
+      lastWall = wallNow;
+      return clockFault ? Infinity : Math.max(ticks, wall);
+    };
     const result = await fetch("/admin/api/v1/observer", {
       headers: { Authorization: `Bearer ${token}` },
       cache: "no-store",
@@ -46,9 +77,31 @@ byID("refresh").addEventListener("click", async () => {
     byID("status").textContent = `Observed at ${new Date(observed.observed_at).toLocaleString()}.`;
     byID("pools").replaceChildren();
     byID("hosts").replaceChildren();
-    byID("queue").textContent = observed.stock
-      ? `${observed.stock.jobs?.length ?? 0} queued jobs reported by GARM. This feed does not prove webhook completeness.`
-      : "GARM data is unavailable.";
+    const queue = byID("queue");
+    const jobs = observed.stock?.jobs;
+    if (!observed.stock) {
+      queue.textContent = "GARM data is unavailable.";
+    } else if (!Array.isArray(jobs)) {
+      queue.textContent = "GARM queue data is unavailable in this snapshot.";
+    } else {
+      let withoutMatch = 0;
+      let unknown = 0;
+      const poolID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+      for (const job of jobs) {
+        const candidates = job?.candidate_pool_ids;
+        if (!Array.isArray(candidates) || candidates.some(id => typeof id !== "string" || !poolID.test(id))) {
+          unknown++;
+        } else if (candidates.length === 0) {
+          withoutMatch++;
+        }
+      }
+      const messages = [`${jobs.length} queued jobs reported by GARM. This feed does not prove webhook completeness.`];
+      if (withoutMatch > 0) {
+        messages.push(`No enabled repository pool in this observation scope matched all reported labels for ${withoutMatch} of these jobs. This does not check other routes or runner availability.`);
+      }
+      if (unknown > 0) messages.push(`Pool match data was unavailable for ${unknown} of these jobs.`);
+      queue.textContent = messages.join(" ");
+    }
     for (const p of observed.stock?.supply ?? []) {
       const row = document.createElement("tr");
       for (const cell of [p.pool_id, p.idle, p.creating, p.busy, p.other]) row.append(textNode("td", cell));
@@ -58,18 +111,24 @@ byID("refresh").addEventListener("click", async () => {
     for (const row of observed.whole_hosts ?? []) {
       const s = row.sample;
       const at = row.last_observed_at ? new Date(row.last_observed_at).toLocaleString() : "never";
-      const now = Date.now();
-      const hostExpires = Date.parse(row.sample_expires_at);
+      // The server derives sample_expires_at using the same clock as
+      // observed_at. Local wall-clock skew must not extend this lease.
+      const lifetime = Math.min(90000, Date.parse(row.sample_expires_at) - Date.parse(observed.observed_at));
+      const remaining = lifetime - requestElapsed();
       const hasSample = s && ["observed", "partial"].includes(row.status);
-      const usable = hasSample && now < hostExpires;
+      const usable = hasSample && remaining > 0;
       const state = hasSample && !usable ? "stale" : row.status;
       const details = usable ? `CPU idle ${value(s.cpu_idle_basis_points, "%", 100)} (non-idle incl. wait/steal: ${value(s.cpu_idle_basis_points == null ? null : 10000 - s.cpu_idle_basis_points, "%", 100)}); RAM available ${value(s.available_ram_mib, "MiB")} of ${value(s.ram_mib, "MiB")}; / available ${value(s.root_available_mib, "MiB")} of ${value(s.root_disk_mib, "MiB")}.` : "No current measurement.";
       const prefix = `${row.host}: ${state}. Last observation: ${at}. `;
       const paragraph = textNode("p", prefix + details);
       // Display expiry is independent of the browser's refresh preference.
-      if (usable) measurementTimers.push(setTimeout(() => {
-        paragraph.textContent = `${row.host}: stale. Last observation: ${at}. No current measurement.`;
-      }, Math.min(hostExpires - now, 2147483647)));
+      if (usable) {
+        const expire = () => {
+          paragraph.textContent = `${row.host}: stale. Last observation: ${at}. No current measurement.`;
+        };
+        wholeHostExpiryChecks.push(() => { if (requestElapsed() >= lifetime) expire(); });
+        measurementTimers.push(setTimeout(expire, remaining));
+      }
       byID("headroom").append(paragraph);
     }
     if (!observed.whole_hosts?.length) byID("headroom").append(textNode("p", "No whole-server source configured."));
