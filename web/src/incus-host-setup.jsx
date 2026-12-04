@@ -3,7 +3,7 @@ import React, {useEffect, useRef, useState} from "react";
 const states = {
   missing: "Incus is absent. Install the Debian 13 Incus package and dependencies, then initialize only if the new daemon is pristine.",
   pristine: "Incus is installed but unconfigured. Run its local minimal initialization. This uses minimal local defaults, not a ZFS requirement. Runner networking is verified separately.",
-  pristine_missing_dnsmasq: "Incus is installed but unconfigured. The managed bridge needs dnsmasq, which is not available on the supported system path. Use your normal host maintenance process to install the signed Debian dnsmasq-base package, then inspect again. No setup change is offered.",
+  pristine_missing_dnsmasq: "Incus is installed but unconfigured. The managed bridge needs dnsmasq, which is not available on the supported system path. No setup change is offered from this inspection.",
   configured: "An existing default profile has a working root storage pool. Preserve this installation; no change is offered.",
   manual_review: "Existing or partial host state was detected. No automatic change is offered. Check the daemon, pool, profile and previous installation before continuing.",
   unsupported: "OS, init system or Incus major version is outside this recipe. No automatic change is offered."
@@ -11,13 +11,13 @@ const states = {
 function BridgeAPTHint({hint}) {
   if (!hint) return null;
   if (hint.status==="unverified_local_candidate" && typeof hint.version==="string" && typeof hint.architecture==="string") {
-    return <p>Unverified local APT candidate: <code>dnsmasq-base {hint.version} ({hint.architecture})</code>. No package plan is approved or offered for installation here.</p>;
+    return <p>Install-plan preview — not approved, not installed, not verified: a separately reviewed step would install exactly <code>dnsmasq-base {hint.version} ({hint.architecture})</code>, this host’s unverified local APT candidate, to satisfy the missing bridge prerequisite, then inspect again. Minimal initialization would still need its own review. No install is offered from this inspection.</p>;
   }
   if (hint.status==="additional_changes_require_review") {
-    return <p>No package plan offered: local APT did not resolve this as exactly one new install. Review the existing package state or additional changes separately.</p>;
+    return <p>No install-plan preview: local APT did not resolve this as exactly one new install. Review the existing package state or additional changes separately; no guessed install or automatic repair is offered.</p>;
   }
   if (hint.status==="local_metadata_unavailable") {
-    return <p>No package plan offered: a comparable candidate could not be read from this host’s local APT metadata.</p>;
+    return <p>No install-plan preview: a comparable candidate could not be read from this host’s local APT metadata. No guessed install or automatic repair is offered.</p>;
   }
   return null;
 }
