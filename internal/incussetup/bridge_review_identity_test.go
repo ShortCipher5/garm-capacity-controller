@@ -38,3 +38,28 @@ func TestBridgeReviewIdentityRemainsInspectionOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestExactBridgeInspectionIdentityKeys(t *testing.T) {
+	for _, raw := range []string{
+		`{}`,
+		`{"native_architecture":"amd64","server_certificate_sha256":"abc"}`,
+		`{"server_certificate_sha256":"abc"}`, // also used by configured Incus.
+	} {
+		if !exactBridgeInspectionIdentityKeys([]byte(raw)) {
+			t.Fatalf("rejected exact key spelling: %s", raw)
+		}
+	}
+	for _, raw := range []string{
+		`{"Native_Architecture":"amd64"}`,
+		`{"Server_Certificate_SHA256":"abc"}`,
+		`{"server_certificate_sha256":"abc","server_certificate_sha256":"def"}`,
+		`{"native_architecture":null}`,
+		`{"server_certificate_sha256":null}`,
+		`{"native_architecture":""}`,
+		`{"native_architecture":"amd64"} {}`,
+	} {
+		if exactBridgeInspectionIdentityKeys([]byte(raw)) {
+			t.Fatalf("accepted ambiguous identity keys: %s", raw)
+		}
+	}
+}

@@ -133,6 +133,37 @@ func (r Report) valid(mode, nonce string) bool {
 	return (r.Outcome == "verified" && r.State == "configured") || r.Outcome == "changed" || r.Outcome == "refused"
 }
 
+// The normal Go JSON struct decoder case-folds key names and silently takes
+// the last occurrence. Do not let its normalization mint an identity pair.
+func exactBridgeInspectionIdentityKeys(raw []byte) bool {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if first, err := d.Token(); err != nil || first != json.Delim('{') {
+		return false
+	}
+	seen := map[string]bool{}
+	for d.More() {
+		key, err := d.Token()
+		name, ok := key.(string)
+		if err != nil || !ok {
+			return false
+		}
+		var value json.RawMessage
+		if d.Decode(&value) != nil {
+			return false
+		}
+		for _, canonical := range []string{"native_architecture", "server_certificate_sha256"} {
+			if strings.EqualFold(name, canonical) {
+				if name != canonical || seen[name] || len(value) < 3 || value[0] != '"' || value[len(value)-1] != '"' {
+					return false
+				}
+				seen[name] = true
+			}
+		}
+	}
+	last, err := d.Token()
+	return err == nil && last == json.Delim('}') && d.Decode(new(any)) == io.EOF
+}
+
 type capBuffer struct{ bytes.Buffer }
 
 func (b *capBuffer) Write(p []byte) (int, error) {
@@ -205,7 +236,7 @@ func (t Target) run(ctx context.Context, key ssh.Signer, prev *Report, dial func
 		Report
 		DER string `json:"enrolled_public_der,omitempty"`
 	}
-	if dec.Decode(&wireReply) != nil || dec.Decode(new(any)) != io.EOF {
+	if !exactBridgeInspectionIdentityKeys(out.Bytes()) || dec.Decode(&wireReply) != nil || dec.Decode(new(any)) != io.EOF {
 		return Report{}, Err
 	}
 	z = wireReply.Report
