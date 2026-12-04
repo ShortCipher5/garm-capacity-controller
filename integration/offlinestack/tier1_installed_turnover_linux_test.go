@@ -1028,7 +1028,8 @@ func TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences(t *testi
 		t.Fatalf("expected 0 grants and 1 SharedCapDenialEvidence for Repo B, got %+v", cycleBBlocked)
 	}
 	denial := cycleBBlocked.SharedCapDenials[0]
-	if denial.PoolID != tier1PoolB || denial.RepositoryID != tier1RepoB || denial.GroupID != tier1Group ||
+	if denial.ObservationKind != admission.SharedGroupCapReadOnlyObservationKind || !denial.ReadOnly || !denial.MatchesDecisionSequence ||
+		denial.PoolID != tier1PoolB || denial.RepositoryID != tier1RepoB || denial.GroupID != tier1Group ||
 		denial.GroupRunnerLimit != 1 || denial.ChargedGroupRunners != 1 ||
 		!denial.OccupyingRunnerBound || denial.OccupyingRunner.RequestKey != recoveredA.Handle.RequestKey {
 		t.Fatalf("unexpected SharedCapDenialEvidence: %+v", denial)
