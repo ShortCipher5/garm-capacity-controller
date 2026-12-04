@@ -145,7 +145,7 @@ func observerPressurePin(pin string) bool {
 }
 
 func observerPressureReviewerPin(key ed25519.PublicKey) string {
-	if len(key) != ed25519.PublicKeySize || bytes.Equal(key, make([]byte, ed25519.PublicKeySize)) {
+	if !observerPressurePrimeOrderKey(key) {
 		return ""
 	}
 	return observerPressureDERPin(key)

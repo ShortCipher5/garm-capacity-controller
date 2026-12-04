@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"filippo.io/edwards25519"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 )
@@ -139,5 +140,52 @@ func TestObserverPressureTrustRefusesNoncanonicalOrUnprotectedFiles(t *testing.T
 		if got, err := loadObserverPressurePublicKey(ok, malformed); got != nil || !errors.Is(err, gatewayrpc.ErrConfiguration) {
 			t.Fatalf("invalid pin accepted: %v", err)
 		}
+	}
+}
+
+func TestObserverPressureTrustRejectsInvalidEdwardsPointsEvenWithExactPins(t *testing.T) {
+	identity := edwards25519.NewIdentityPoint().Bytes()
+	signAlias := bytes.Clone(identity)
+	signAlias[31] = 0x80 // x = 0 must not have the negative sign bit.
+	orderTwo := bytes.Repeat([]byte{0xff}, ed25519.PublicKeySize)
+	orderTwo[0], orderTwo[31] = 0xec, 0x7f // y = p - 1, x = 0.
+	torsion, err := new(edwards25519.Point).SetBytes(orderTwo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixed := new(edwards25519.Point).Add(edwards25519.NewGeneratorPoint(), torsion)
+	// This point passes a nonidentity cofactor-only screen, but is not
+	// in the prime-order subgroup.
+	if new(edwards25519.Point).MultByCofactor(mixed).Equal(edwards25519.NewIdentityPoint()) == 1 {
+		t.Fatal("fixture has no prime-order component")
+	}
+	yAlias := bytes.Clone(orderTwo)
+	yAlias[0] = 0xee // y = p + 1 is a noncanonical encoding of y = 1.
+	for name, value := range map[string][]byte{
+		"identity":               identity,
+		"noncanonical-zero-sign": signAlias,
+		"noncanonical-y":         yAlias,
+		"order-two":              orderTwo,
+		"mixed-order":            mixed.Bytes(),
+		"off-curve":              append([]byte{2}, make([]byte, ed25519.PublicKeySize-1)...),
+	} {
+		t.Run(name, func(t *testing.T) {
+			key := ed25519.PublicKey(value)
+			der := pressureReviewerFixtureDER(t, key)
+			pin := observerPressureDERPin(key) // Exact SPKI hash without point validation.
+			if pin == "" {
+				t.Fatal("fixture is not marshalable SPKI")
+			}
+			path := writePressureReviewerFixture(t, der, 0600)
+			if out, err := loadObserverPressurePublicKey(path, pin); out != nil || !errors.Is(err, gatewayrpc.ErrConfiguration) {
+				t.Fatalf("an exact pin accepted a malformed or wrong-order point: %v", err)
+			}
+
+			cohort := observerPressureFixture(t, "test", "192.0.2.10", 10)
+			cohort.enrollmentReviewer = key
+			if out, err := freezeObserverPressureCohorts([]observerPressureCohort{cohort}, nil, nil); out != nil || !errors.Is(err, gatewayrpc.ErrConfiguration) {
+				t.Fatalf("typed preflight bypassed reviewer point validation: %v", err)
+			}
+		})
 	}
 }

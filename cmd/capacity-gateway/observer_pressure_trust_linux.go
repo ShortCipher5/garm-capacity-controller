@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"path/filepath"
 
+	"filippo.io/edwards25519"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
@@ -94,4 +95,29 @@ func loadObserverPressurePublicKey(path, expectedPin string) (ed25519.PublicKey,
 		return nil, gatewayrpc.ErrConfiguration
 	}
 	return bytes.Clone(public), nil
+}
+
+// observerPressurePrimeOrderKey accepts a canonical, nonidentity point in
+// the Ed25519 prime-order subgroup. ASN.1 SPKI parsing only validates the
+// envelope, and Edwards decoding alone allows aliases and mixed order.
+func observerPressurePrimeOrderKey(key ed25519.PublicKey) bool {
+	if len(key) != ed25519.PublicKeySize {
+		return false
+	}
+	p, err := new(edwards25519.Point).SetBytes(key)
+	if err != nil || !bytes.Equal(p.Bytes(), key) || p.Equal(edwards25519.NewIdentityPoint()) == 1 {
+		return false
+	}
+
+	// Clearing the cofactor removes any torsion component. Inverting 8
+	// modulo the prime order recovers only the original prime-order
+	// component, so equality with p also rejects mixed-order points.
+	eightBytes := [32]byte{8}
+	eight, err := edwards25519.NewScalar().SetCanonicalBytes(eightBytes[:])
+	if err != nil {
+		return false
+	}
+	inverseEight := edwards25519.NewScalar().Invert(eight)
+	cleared := new(edwards25519.Point).MultByCofactor(p)
+	return new(edwards25519.Point).ScalarMult(inverseEight, cleared).Equal(p) == 1
 }
