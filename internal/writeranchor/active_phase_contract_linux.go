@@ -15,18 +15,20 @@ const ActivePhaseProtocol = "garm-independent-active-writer-phase/v1"
 // ActivePhaseBinding is enrolled outside the writer's restore domain. The
 // advancing public key is a distinct operation-signing role, not a caller
 // fingerprint or an inferred identity from the active ledger. V1 binds one
-// writer generation and cannot hand over or rotate this role.
+// writer generation and one externally pinned genesis and cannot hand over
+// or rotate this role. A database cannot supply its own genesis pin.
 type ActivePhaseBinding struct {
 	Custodian        Binding
 	WriterPublicKey  [ed25519.PublicKeySize]byte
 	WriterGeneration uint64
+	GenesisSHA256    string
 }
 
 func (b ActivePhaseBinding) valid() bool {
 	key := b.WriterPublicKey
 	pin := sha256.Sum256(key[:])
 	keyID := hex.EncodeToString(pin[:])
-	return b.Custodian.valid() && key != ([ed25519.PublicKeySize]byte{}) &&
+	return b.Custodian.valid() && digest(b.GenesisSHA256) && key != ([ed25519.PublicKeySize]byte{}) &&
 		b.WriterGeneration > 0 && b.WriterGeneration <= maxEpoch &&
 		keyID != b.Custodian.Authority && keyID != b.Custodian.Scope && keyID != b.Custodian.Lineage
 }
@@ -74,7 +76,8 @@ func (c ActivePhaseCompletion) valid() bool {
 
 // ActivePhaseReceipt is evidence of a custodian storage result only. An exact
 // replay of a completed phase returns the original Next; it grants no ability
-// to repeat a mutation. A hold has no Next and blocks all other reservations.
+// to repeat a mutation. A hold has no Next and grants no dispatch capability.
+// Repeating Reserve against a held row returns ErrHeld, not another success.
 type ActivePhaseReceipt struct {
 	Intent ActivePhaseIntent
 	Held   bool
@@ -108,7 +111,7 @@ func ActivePhaseCompletionMessage(b ActivePhaseBinding, c ActivePhaseCompletion)
 
 func activePhaseMessage(b ActivePhaseBinding, p ActivePhaseIntent, verb string, next *Head) [sha256.Size]byte {
 	h := sha256.New()
-	for _, field := range []string{ActivePhaseProtocol, verb, b.Custodian.Authority, b.Custodian.Scope, b.Custodian.Lineage} {
+	for _, field := range []string{ActivePhaseProtocol, verb, b.Custodian.Authority, b.Custodian.Scope, b.Custodian.Lineage, b.GenesisSHA256} {
 		activePhaseFrame(h, []byte(field))
 	}
 	activePhaseFrame(h, b.WriterPublicKey[:])
