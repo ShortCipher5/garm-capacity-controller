@@ -132,6 +132,7 @@ export function validateCIJobResourceUsage(value) {
   if (Object.hasOwn(measured, "cpu") && !validMetric(measured.cpu, ["average_millicpu", "peak_interval_millicpu"], windowNs)) return null;
   if (Object.hasOwn(measured, "ram")) {
     const ram = measured.ram;
+    if (!object(ram)) return null;
     const optional = [];
     if (Object.hasOwn(ram, "covered_ns")) optional.push("covered_ns", "complete", "mean_bytes");
     if (Object.hasOwn(ram, "sample_peak_bytes")) optional.push("sample_peak_bytes", "gauge_samples");
@@ -140,10 +141,16 @@ export function validateCIJobResourceUsage(value) {
       if (!decimal(ram.covered_ns) || typeof ram.complete !== "boolean" || !decimal(ram.mean_bytes)) return null;
       if (BigInt(ram.covered_ns) > windowNs || ram.complete !== (BigInt(ram.covered_ns) === windowNs)) return null;
     }
-    if (Object.hasOwn(ram, "sample_peak_bytes") &&
-        (!Number.isInteger(ram.gauge_samples) || ram.gauge_samples < 1 || ram.gauge_samples > measured.samples)) return null;
+    if (Object.hasOwn(ram, "sample_peak_bytes")) {
+      // The retained backend constrains both RAM quantities to int63. Keep
+      // them as decimal strings (including zero) and compare without rounding.
+      if (!decimal(ram.sample_peak_bytes) || !Number.isInteger(ram.gauge_samples) ||
+          ram.gauge_samples < 1 || ram.gauge_samples > measured.samples ||
+          (Object.hasOwn(ram, "mean_bytes") && BigInt(ram.mean_bytes) > BigInt(ram.sample_peak_bytes))) return null;
+    }
   }
-  if (!validDisk(measured.disk, windowNs, measured.samples, asOf)) return null;
+  if (!validDisk(measured.disk, windowNs, measured.samples, asOf) ||
+      (!Object.hasOwn(measured, "cpu") && !Object.hasOwn(measured, "ram") && measured.disk.state !== "verified")) return null;
   return value;
 }
 

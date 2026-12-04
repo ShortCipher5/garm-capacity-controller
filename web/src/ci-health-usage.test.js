@@ -61,6 +61,18 @@ test("resource usage wire rejects malformed metric values at the boundary", () =
   assert.equal(usage({}, undefined, {covered_ns: "6000000000", complete: false}), null);
   assert.equal(usage({}, undefined, {gauge_samples: 4}), null);
   assert.equal(usage({}, undefined, {gauge_samples: 0}), null);
+  // The renderer consumes RAM quantities with BigInt. Check the exact
+  // retained int63 range, not Number coercion or permissive BigInt syntax.
+  assert.equal(usage({ram: null}), null);
+  for (const peak of [undefined, null, 50, "watts", "0x10", "01", "-1", "50\n", "9223372036854775808"]) {
+    assert.equal(usage({}, undefined, {sample_peak_bytes: peak}), null);
+  }
+  assert.ok(usage({}, undefined, {mean_bytes: "0", sample_peak_bytes: "0"}));
+  assert.ok(usage({}, undefined, {mean_bytes: "9007199254740992", sample_peak_bytes: "9007199254740993"}));
+  assert.ok(usage({}, undefined, {mean_bytes: "9007199254740993", sample_peak_bytes: "9223372036854775807"}));
+  assert.equal(usage({}, undefined, {mean_bytes: "9007199254740993", sample_peak_bytes: "9007199254740992"}), null);
+  const {cpu: omittedCPU, ram: omittedRAM, ...withoutMetrics} = measured;
+  reject({state: "partial", as_of: at, measured: withoutMetrics});
   // Disk coverage and completeness must agree with the window too.
   assert.equal(usage({}, undefined, undefined, {state: "verified", read_bytes: "50", covered_ns: "6000000001"}), null);
   assert.equal(usage({}, undefined, undefined, {state: "verified", read_bytes: "50", covered_ns: "2000000000", complete: true}), null);
@@ -193,12 +205,25 @@ function usageSnapshot(jobUsage) {
   };
 }
 
-test("ci-health snapshot admits exact per-job usage states and rejects corrupt ones", () => {
+test("ci-health snapshot admits exact per-job usage and omits malformed attachments", () => {
+  const at = "2026-01-02T03:04:35Z";
   assert.doesNotThrow(() => validateCIHealthSnapshot(usageSnapshot(null)));
-  assert.doesNotThrow(() => validateCIHealthSnapshot(usageSnapshot({state: "unavailable", as_of: "2026-01-02T03:04:35Z", reason: "provider_origin_join_unsupported"})));
-  assert.doesNotThrow(() => validateCIHealthSnapshot(usageSnapshot({state: "verified", as_of: "2026-01-02T03:04:35Z", measured})));
-  assert.throws(() => validateCIHealthSnapshot(usageSnapshot({state: "verified", as_of: "2026-01-02T03:04:35Z"})), /unavailable/);
-  assert.throws(() => validateCIHealthSnapshot(usageSnapshot({state: "partial", as_of: "2026-01-02T03:04:35Z", measured: {...measured, samples: 5000}})), /unavailable/);
+  for (const resource of [
+    {state: "unavailable", as_of: at, reason: "provider_origin_join_unsupported"},
+    {state: "verified", as_of: at, measured},
+  ]) {
+    const view = usageSnapshot(resource);
+    assert.equal(validateCIHealthSnapshot(view), view);
+  }
+  for (const resource of [
+    {state: "verified", as_of: at},
+    {state: "partial", as_of: at, measured: {...measured, samples: 5000}},
+    {state: "partial", as_of: at, measured: {...measured, ram: {...measured.ram, sample_peak_bytes: "invalid"}}},
+  ]) {
+    const view = usageSnapshot(resource);
+    assert.deepEqual(validateCIHealthSnapshot(view), usageSnapshot(null));
+    assert.equal(view.timing.attempts[0].jobs[0].resource_usage, resource);
+  }
 });
 
 test("ci-health timing renders per-job usage states without inventing zeros", async () => {
@@ -212,6 +237,13 @@ test("ci-health timing renders per-job usage states without inventing zeros", as
     const none = render(usageSnapshot(null));
     assert.match(none, /Per-job CPU, memory, and disk usage are unavailable: no documented source proves the runner.{0,8}s original provider allocation/);
     assert.doesNotMatch(none, /<dt>Resource usage<\/dt>/);
+
+    const malformed = render(validateCIHealthSnapshot(usageSnapshot({
+      state: "partial", as_of: "2026-01-02T03:04:35Z",
+      measured: {...measured, ram: {...measured.ram, sample_peak_bytes: "not-a-number"}},
+    })));
+    assert.match(malformed, /Snapshot observed/);
+    assert.doesNotMatch(malformed, /<dt>Resource usage<\/dt>|not-a-number/);
 
     const verified = render(usageSnapshot({state: "verified", as_of: "2026-01-02T03:04:35Z", measured}));
     assert.match(verified, /<dt>Resource usage<\/dt><dd><span class="pill">Verified<\/span>/);
