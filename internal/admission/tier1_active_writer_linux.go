@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 )
 
 // Tier1WriterRole identifies the mTLS-authenticated caller role on the
@@ -307,8 +309,9 @@ func (s *SQLiteStore) RecordActiveTier1OperationOutcome(ctx context.Context, env
 // ActiveIssueBrokerGrants issues a broker grant batch on the canonical active
 // v33 ledger inside ONE BEGIN IMMEDIATE transaction with writer generation,
 // caller role, pause state, idempotency, owner-epoch binding, and capacity/cap checks.
-func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1WriterEnvelope, b BrokerGrantBatch, expectedOwnerEpochs ...map[string]string) ([]BrokerGrant, bool, int64, error) {
-	if env.Role != Tier1RoleAllocator || len(expectedOwnerEpochs) > 1 {
+func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1WriterEnvelope, b BrokerGrantBatch,
+	ownerEvidence map[int64]nativeidentity.OwnerEpochObservation, expectedOwnerEpochs map[string]string) ([]BrokerGrant, bool, int64, error) {
+	if env.Role != Tier1RoleAllocator {
 		return nil, false, 0, ErrTier1WriterAuthority
 	}
 	if !bindingFingerprint(b.ID) || b.ExpectedSequence < 0 || b.PolicyRevision < 0 || len(b.Grants) == 0 || len(b.Grants) > 1000 {
@@ -322,10 +325,6 @@ func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1Writ
 	if json.Unmarshal([]byte(raw), &owned) != nil || !validBatchGrantSpecs(owned) {
 		return nil, false, 0, ErrBrokerGrant
 	}
-	var wantEpochs map[string]string
-	if len(expectedOwnerEpochs) == 1 {
-		wantEpochs = expectedOwnerEpochs[0]
-	}
 	env.OpKind = "issue_grants"
 	env.ExpectedSequence = owned.ExpectedSequence
 	env.RequireSequence = true
@@ -334,8 +333,9 @@ func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1Writ
 		if auth.GrantsPaused {
 			return nil, ErrTier1GrantsPaused
 		}
-		// Enforce every grant in batch belongs to an activated scope and, when
-		// expected owner epochs are provided, matches the persisted owner epoch.
+		// Every new grant requires an exact activated route plus independently
+		// observed writer-side owner evidence. An allocator epoch is at most
+		// an additional consistency assertion, not proof.
 		scopeByPool := make(map[string]Tier1ScopePin, len(act.Spec.Scopes))
 		for _, sc := range act.Spec.Scopes {
 			scopeByPool[sc.PoolID] = sc
@@ -344,6 +344,7 @@ func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1Writ
 		for _, ow := range act.Spec.Owners {
 			ownerByHost[ow.Host] = ow
 		}
+		required := make(map[int64]Tier1OwnerIdentityPin)
 		for _, g := range owned.Grants {
 			sc, ok := scopeByPool[g.Authority.PoolID]
 			if !ok || sc.Authority != g.Authority || sc.Host != g.Host {
@@ -353,15 +354,17 @@ func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1Writ
 			if !ok {
 				return nil, ErrTier1NotActivated
 			}
-			if len(wantEpochs) > 0 {
-				wantIncarnation, ok := wantEpochs[g.Host]
-				if !ok || !nonZeroDigest(wantIncarnation) {
-					return nil, ErrNativeOwnerFence
-				}
-				bound, err := nativeOwnerEpochRecordTx(tx, ow.DomainBindingSequence)
-				if err != nil || bound.OwnerIncarnation != wantIncarnation || bound.DomainID != ow.DomainID {
-					return nil, ErrNativeOwnerFence
-				}
+			required[ow.DomainBindingSequence] = ow
+		}
+		for seq, ow := range required {
+			if err := activeGrantOwnerCurrent(tx, s.now(), ow, ownerEvidence[seq], expectedOwnerEpochs); err != nil {
+				return nil, err
+			}
+		}
+		checkedAt := s.now()
+		for seq := range required {
+			if !activeGrantOwnerFresh(tx, checkedAt, ownerEvidence[seq]) {
+				return nil, ErrNativeOwnerFence
 			}
 		}
 		grants, err := s.issueBrokerGrantsObservedTx(tx, owned, raw, hash, 100000, nil, "")
@@ -382,6 +385,45 @@ func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1Writ
 
 // ActiveRetireBrokerGrant retires one expired or superseded unused broker grant
 // atomically on the active v33 ledger. Allowed while grants_paused=true.
+// activeGrantOwnerCurrent is evaluated in the very transaction that would
+// create new grants. The evidence must be fresh on the writer clock and still
+// match the authoritative exact binding and its live host enrollment.
+func activeGrantOwnerCurrent(tx *sql.Tx, now time.Time, owner Tier1OwnerIdentityPin,
+	evidence nativeidentity.OwnerEpochObservation, expectedOwnerEpochs map[string]string) error {
+	if !activeGrantOwnerFresh(tx, now, evidence) {
+		return ErrNativeOwnerFence
+	}
+	bound, err := nativeOwnerEpochRecordTx(tx, owner.DomainBindingSequence)
+	live := evidence.Record()
+	if err != nil || bound.Host != owner.Host || bound.DomainID != owner.DomainID || bound.PolicyDigest != owner.PolicyDigest ||
+		bound.OwnerClientLeaf != owner.OwnerClientLeaf || bound.OwnerServerLeaf != owner.OwnerServerLeaf ||
+		live.DomainID != bound.DomainID || live.PolicyDigest != bound.PolicyDigest || live.OwnerClientLeaf != bound.OwnerClientLeaf ||
+		live.OwnerServerLeaf != bound.OwnerServerLeaf || live.ScopeSHA256 != bound.OwnerScopeSHA256 ||
+		live.Incarnation != bound.OwnerIncarnation || live.NativeServerKey != bound.NativeServerKey ||
+		evidence.ObservedAt().Before(bound.BoundAt) {
+		return ErrNativeOwnerFence
+	}
+	if len(expectedOwnerEpochs) > 0 && expectedOwnerEpochs[owner.Host] != bound.OwnerIncarnation {
+		return ErrNativeOwnerFence
+	}
+	host, err := scanHostBinding(tx.QueryRow(`SELECT host,server_key,origin,scope,server_name,server_version,bound_sequence,bound_at
+ FROM host_bindings WHERE host=?`, owner.Host).Scan)
+	if err != nil || host.Sequence != bound.HostBindingSequence ||
+		!nativeAuditMatches(tx, host.Sequence, "host_identity_bound", host.Host) ||
+		!host.Matches(HostBinding{Host: owner.Host, ServerKeyFingerprint: live.NativeServerKey,
+			OriginFingerprint: live.NativeOrigin, ScopeFingerprint: live.NativeScope,
+			ServerName: live.NativeServerName, ServerVersion: live.NativeServerVersion}) {
+		return ErrNativeOwnerFence
+	}
+	return nil
+}
+
+func activeGrantOwnerFresh(tx *sql.Tx, now time.Time, evidence nativeidentity.OwnerEpochObservation) bool {
+	at := evidence.ObservedAt().Round(0)
+	now = now.Round(0)
+	return evidence.Valid() && nativeEvidenceFresh(tx, at, now) && now.Sub(at) <= 15*time.Second
+}
+
 func (s *SQLiteStore) ActiveRetireBrokerGrant(ctx context.Context, env Tier1WriterEnvelope, grantID string, expire, requireSuperseded bool) (bool, int64, error) {
 	if env.Role != Tier1RoleAllocator || !bindingFingerprint(grantID) {
 		return false, 0, ErrTier1WriterAuthority

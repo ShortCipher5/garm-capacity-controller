@@ -23,15 +23,19 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontroller"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 )
 
@@ -123,6 +127,8 @@ type activeWriterFixture struct {
 	allocatorTLS              *tls.Config
 	operatorTLS               *tls.Config
 	strangerTLS               *tls.Config
+	attachStock               func(*testing.T, *Server)
+	ownerClaimsReplacement    atomic.Bool
 }
 
 func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
@@ -196,7 +202,24 @@ func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
 	}
 
 	var desc nativeidentity.Descriptor
+	fixtureIncarnation, fixtureScope := strings.Repeat("7", 64), strings.Repeat("8", 64)
 	ownerSrv, ownerCliTLS, ownerAuthTLS := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == nativeidentity.OwnerEpochPath {
+			incarnation := fixtureIncarnation
+			if f.ownerClaimsReplacement.Load() {
+				incarnation = strings.Repeat("a", 64)
+			}
+			w.Header().Set(nativeidentity.OwnerEpochHeader, incarnation)
+			w.Header().Set(nativeidentity.OwnerEpochScopeHeader, fixtureScope)
+			_ = json.NewEncoder(w).Encode(nativeidentity.OwnerEpochRecord{
+				Version: nativeidentity.OwnerEpochVersion, DomainID: desc.DomainID, PolicyDigest: desc.PolicyDigest,
+				OwnerServerLeaf: desc.OwnerServerLeaf, OwnerClientLeaf: desc.OwnerClientLeaf,
+				NativeServerKey: desc.NativeServerKey, NativeOrigin: desc.NativeOrigin, NativeScope: desc.NativeScope,
+				NativeServerName: desc.NativeServerName, NativeServerVersion: desc.NativeServerVersion,
+				ScopeSHA256: fixtureScope, Incarnation: incarnation, Challenge: r.Header.Get(nativeidentity.OwnerEpochChallengeHeader),
+			})
+			return
+		}
 		if r.URL.Path == nativeidentity.Path {
 			_ = json.NewEncoder(w).Encode(desc)
 			return
@@ -351,15 +374,41 @@ func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	f.attachStock = func(t *testing.T, srv *Server) {
+		t.Helper()
+		pools := map[string]gateway.NativeStockPool{}
+		for _, pool := range []string{f.poolA, f.poolB} {
+			source := stockidentity.Configuration{Endpoint: stockSrv.URL, Provider: "stock", Pool: pool, TLS: stockTrust, ManagedServerKeyPin: sourcePin, ManagedControllerID: f.controllerID}
+			meta, err := stockjit.NewManaged(ctx, stockjit.Policy{ControllerID: f.controllerID, PoolID: pool,
+				MetadataURL: "https://stock.invalid/api/v1/metadata", GitHubURL: "https://github.com/example/private-repo"}, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(meta.Close)
+			pools[pool] = gateway.NativeStockPool{Metadata: meta, Ownership: source, Hosts: map[string]nativecontroller.Configuration{"host-a": {
+				Store: srv.Store(), Policy: policy, DomainBindingSequence: domainBinding.Sequence, RequireOwnerEpoch: true,
+				Owner: nativeidentity.Configuration{Endpoint: ownerSrv.URL, TLS: ownerCliTLS, DomainID: domain,
+					PolicyDigest: policy.Digest(), OwnerServerLeaf: desc.OwnerServerLeaf, OwnerClientLeaf: desc.OwnerClientLeaf},
+			}}}
+		}
+		nativeStock, err := gateway.NewActiveGuardedNativeStock(ctx, srv.Store(), f.controllerID, pools)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.AttachActiveNativeStock(nativeStock); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return f
 }
 
-func startTestWriterServer(t *testing.T, ctx context.Context, dbPath, idPath string, srvTLS *tls.Config) (*Server, *httptest.Server) {
+func startTestWriterServer(t *testing.T, ctx context.Context, f *activeWriterFixture, srvTLS *tls.Config) (*Server, *httptest.Server) {
 	t.Helper()
-	srv, err := NewServer(ctx, ServerConfig{Database: dbPath, IdentityFile: idPath, ServerTLS: srvTLS})
+	srv, err := NewServer(ctx, ServerConfig{Database: f.dbPath, IdentityFile: f.idPath, ServerTLS: srvTLS})
 	if err != nil {
 		t.Fatalf("NewServer failed: %v", err)
 	}
+	f.attachStock(t, srv)
 	ts := httptest.NewUnstartedServer(srv)
 	ts.Config.ErrorLog = log.New(io.Discard, "", 0)
 	ts.TLS = srv.TLSConfig()
@@ -375,7 +424,7 @@ func TestTier1ActiveWriterVerticalSliceIdempotencyRoleFenceAndHandover(t *testin
 	ctx := context.Background()
 	f := setupActiveTier1Fixture(t)
 
-	_, ts1 := startTestWriterServer(t, ctx, f.dbPath, f.idPath, f.writer1TLS)
+	_, ts1 := startTestWriterServer(t, ctx, f, f.writer1TLS)
 
 	mkClient := func(endpoint, serverFP string, cliTLS *tls.Config) *Client {
 		c, err := NewClient(ClientConfig{
@@ -431,7 +480,19 @@ func TestTier1ActiveWriterVerticalSliceIdempotencyRoleFenceAndHandover(t *testin
 		t.Fatalf("expected ErrConflict for wrong generation, got %v", err)
 	}
 
-	// Valid generation 1 issuance commits atomically.
+	// A caller-known incumbent digest is not live writer-side custody.
+	f.ownerClaimsReplacement.Store(true)
+	refusedOp := DeterministicOperationID("issue-grants", "replaced-owner")
+	if _, err := allocClient.IssueGrants(ctx, refusedOp, 1, batchA, map[string]string{"host-a": strings.Repeat("7", 64)}); !errors.Is(err, ErrFenced) {
+		t.Fatalf("expected a replaced owner's grant to be refused despite the allocator's matching old pin: %v", err)
+	}
+	afterRefusal, err := allocClient.ReadPlanningState(ctx)
+	if err != nil || afterRefusal.State.Sequence != planState.State.Sequence || len(afterRefusal.State.Grants) != len(planState.State.Grants) {
+		t.Fatalf("unavailable live native owner changed canonical grant state: %v", err)
+	}
+	f.ownerClaimsReplacement.Store(false)
+
+	// Valid generation 1 issuance commits without caller-provided epoch proof.
 	issued, err := allocClient.IssueGrants(ctx, issueOpID, 1, batchA)
 	if err != nil || issued.Replayed || len(issued.Grants) != 1 {
 		t.Fatalf("IssueGrants failed: %+v err=%v", issued, err)
@@ -543,7 +604,7 @@ func TestTier1ActiveWriterVerticalSliceIdempotencyRoleFenceAndHandover(t *testin
 	}
 
 	// New writer2 server starts at generation 2 and refuses stale generation 1 client calls.
-	_, ts2 := startTestWriterServer(t, ctx, f.dbPath, f.idPath, f.writer2TLS)
+	_, ts2 := startTestWriterServer(t, ctx, f, f.writer2TLS)
 	allocGen2 := mkClient(ts2.URL, f.writer2FP, f.allocatorTLS)
 	st2, err := allocGen2.Status(ctx)
 	if err != nil || st2.Generation != 2 || st2.AuthorityID != f.writer2FP {
@@ -558,7 +619,7 @@ func TestTier1ActiveWriterVerticalSliceIdempotencyRoleFenceAndHandover(t *testin
 func TestTier1ActiveWriterFenceBlocksFurtherMutationsAndRestoredWriterRefused(t *testing.T) {
 	ctx := context.Background()
 	f := setupActiveTier1Fixture(t)
-	_, ts1 := startTestWriterServer(t, ctx, f.dbPath, f.idPath, f.writer1TLS)
+	_, ts1 := startTestWriterServer(t, ctx, f, f.writer1TLS)
 
 	opClient, err := NewClient(ClientConfig{
 		Endpoint: ts1.URL, ServerLeafFingerprint: f.writer1FP, ExpectedLineageID: f.lineageID,

@@ -30,11 +30,14 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontroller"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 )
@@ -166,7 +169,20 @@ func TestActiveWriterFixedPoolCapOneContentionReadOnlyDenialAndReleaseAdmission(
 	}
 
 	var desc nativeidentity.Descriptor
+	fixtureIncarnation, fixtureScope := strings.Repeat("7", 64), strings.Repeat("8", 64)
 	ownerSrv, ownerCliTLS, ownerAuthTLS := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == nativeidentity.OwnerEpochPath {
+			w.Header().Set(nativeidentity.OwnerEpochHeader, fixtureIncarnation)
+			w.Header().Set(nativeidentity.OwnerEpochScopeHeader, fixtureScope)
+			_ = json.NewEncoder(w).Encode(nativeidentity.OwnerEpochRecord{
+				Version: nativeidentity.OwnerEpochVersion, DomainID: desc.DomainID, PolicyDigest: desc.PolicyDigest,
+				OwnerServerLeaf: desc.OwnerServerLeaf, OwnerClientLeaf: desc.OwnerClientLeaf,
+				NativeServerKey: desc.NativeServerKey, NativeOrigin: desc.NativeOrigin, NativeScope: desc.NativeScope,
+				NativeServerName: desc.NativeServerName, NativeServerVersion: desc.NativeServerVersion,
+				ScopeSHA256: fixtureScope, Incarnation: fixtureIncarnation, Challenge: r.Header.Get(nativeidentity.OwnerEpochChallengeHeader),
+			})
+			return
+		}
 		if r.URL.Path == nativeidentity.Path {
 			_ = json.NewEncoder(w).Encode(desc)
 			return
@@ -354,6 +370,28 @@ func TestActiveWriterFixedPoolCapOneContentionReadOnlyDenialAndReleaseAdmission(
 		Database: dbPath, IdentityFile: idPath, ServerTLS: writerTLS,
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	pools := map[string]gateway.NativeStockPool{}
+	for _, pool := range []string{poolA, poolB} {
+		source := stockidentity.Configuration{Endpoint: stockSrv.URL, Provider: "stock", Pool: pool, TLS: stockTrust, ManagedServerKeyPin: sourcePin, ManagedControllerID: controllerID}
+		meta, err := stockjit.NewManaged(ctx, stockjit.Policy{ControllerID: controllerID, PoolID: pool,
+			MetadataURL: "https://stock.invalid/api/v1/metadata", GitHubURL: "https://github.com/example/private-repo"}, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(meta.Close)
+		pools[pool] = gateway.NativeStockPool{Metadata: meta, Ownership: source, Hosts: map[string]nativecontroller.Configuration{"host-a": {
+			Store: writerSrv.Store(), Policy: policy, DomainBindingSequence: domainBinding.Sequence, RequireOwnerEpoch: true,
+			Owner: nativeidentity.Configuration{Endpoint: ownerSrv.URL, TLS: ownerCliTLS, DomainID: domain,
+				PolicyDigest: policy.Digest(), OwnerServerLeaf: desc.OwnerServerLeaf, OwnerClientLeaf: desc.OwnerClientLeaf},
+		}}}
+	}
+	nativeStock, err := gateway.NewActiveGuardedNativeStock(ctx, writerSrv.Store(), controllerID, pools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writerSrv.AttachActiveNativeStock(nativeStock); err != nil {
 		t.Fatal(err)
 	}
 	ts := httptest.NewUnstartedServer(writerSrv)

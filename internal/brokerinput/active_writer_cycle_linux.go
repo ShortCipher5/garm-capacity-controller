@@ -284,6 +284,8 @@ func (s *ActiveService) Run(ctx context.Context) error {
 		s.mu.Unlock()
 
 		child, cancel := context.WithTimeout(ctx, 90*time.Second)
+		// The writer derives fresh owner evidence from its attached custody.
+		// The allocator sends intent and demand, not expected owner authority.
 		result, err := ActiveGrantCycle(child, s.writer, s.source, s.opt, s.ttl)
 		cancel()
 
