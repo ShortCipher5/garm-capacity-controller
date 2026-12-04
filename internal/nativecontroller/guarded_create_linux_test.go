@@ -43,7 +43,7 @@ type guardedOwnerFixture struct {
 	livePIDNSInode          uint64
 	liveCgroupInode         uint64
 	proofMutator            func(*nativeretained.PhysicalProofDescriptor)
-	journalReady            bool
+	journalRecordedAt       time.Time
 	descriptor              nativeidentity.Descriptor
 	store                   *admission.SQLiteStore
 	authority               admission.NativeOwnerAuthority
@@ -330,7 +330,7 @@ func (o *guardedOwnerFixture) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/journal") {
 		permit := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/native/executions/"), "/journal")
-		if !o.journalReady || o.parent.Envelope.PermitID != permit {
+		if o.journalRecordedAt.IsZero() || o.parent.Envelope.PermitID != permit {
 			w.WriteHeader(503)
 			return
 		}
@@ -345,7 +345,7 @@ func (o *guardedOwnerFixture) serve(w http.ResponseWriter, r *http.Request) {
 			ImageFingerprint:   p.Execution.Fingerprint,
 			InitSHA256:         strings.Repeat("3", 64),
 			State:              "process_tree_exited_unqualified",
-			RecordAt:           time.Now().UTC(),
+			RecordAt:           o.journalRecordedAt,
 			GuestNetworkClosed: true,
 			ExitCode:           0,
 		})
