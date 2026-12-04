@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyGarmChange, validateGarm } from "./garm-client.js";
+import { applyGarmChange, validateDisabledPoolStageReview, validateGarm } from "./garm-client.js";
 import { ReadSession, SessionEnded } from "./client.js";
 const read="a".repeat(64),write="c".repeat(64);
 const settings={settings_available:true,writes_enabled:true,write_blocked:false,history:[],history_truncated:false,settings:{pools:[{id:"00000000-0000-4000-8000-000000000001",provider_name:"capacity",fingerprint:"f".repeat(64),enabled:true,priority:0,max_runners:4,min_idle_runners:1,generation:1,tags:["linux"]}],repositories:[],writes_enabled:true}};
@@ -110,4 +110,62 @@ test("pending evidence is an optional closed enum and does not alter write block
  assert.equal(validateGarm(v),v);
  for(const state of ["pending","unknown"]) {v.pending.state=state;assert.equal(validateGarm(v),v);assert.equal(v.write_blocked,true);}
  for(const state of ["confirmed","rejected","",null,1,{}]) {v.pending.state=state;assert.throws(()=>validateGarm(v),/unsupported/);}
+});
+
+const staged = {
+  request_id: "11111111-1111-4111-8111-111111111111",
+  repository_id: "22222222-2222-4222-8222-222222222222",
+  pool_id: "33333333-3333-4333-8333-333333333333",
+  provider_name: "scoped-provider",
+  forge_endpoint: "private-forge",
+  protocol: "stock-disabled-repository-pool-v1",
+  pool_fingerprint: "a".repeat(64),
+  spec_fingerprint: "b".repeat(64),
+  observed_at: "2026-12-03T10:30:00.000000001Z",
+  pool_disabled: true,
+  activation_allowed: false,
+};
+test("standalone disabled pool stage read validates scope and projects only timestamp", () => {
+  assert.deepEqual(validateDisabledPoolStageReview(staged), {observed_at: staged.observed_at});
+  for (const patch of [{activation_allowed:true},{pool_disabled:false},{write_permit:"value"},
+                       {repository_id:"other"},{observed_at:"never"},{observed_at:"2026-02-30T10:30:00Z"},{protocol:"other"},
+                       {provider_name:"x\ny"},{pool_fingerprint:"missing"}]) {
+    assert.throws(() => validateDisabledPoolStageReview({...staged, ...patch}), /unsupported/);
+  }
+});
+test("stage capability is additive, true only, and rejects writable/discovery state", () => {
+  const v = structuredClone(settings);
+  v.writes_enabled = false;
+  v.settings.writes_enabled = false;
+  v.disabled_pool_stage_review_available = true;
+  assert.equal(validateGarm(v), v);
+  for (const patch of [{writes_enabled:true},{discovery_only:true},{maximum_reduction_only:true},
+                       {disabled_pool_stage_review_available:false}]) {
+    assert.throws(() => validateGarm({...v,...patch}), /unsupported/);
+  }
+  assert.throws(() => validateGarm({...v,settings:{...v.settings,writes_enabled:true}}), /unsupported/);
+});
+test("stage review uses one exact GET and suppresses a stale result after disconnect", async () => {
+  let resolve;
+  let calls = 0;
+  const session = new ReadSession(async (url, options) => {
+    if (url.endsWith("overview")) return {ok:true,status:200,json:async()=>overview};
+    calls++;
+    assert.equal(url,"/admin/api/v1/garm/disabled-pool-stage-review");
+    assert.equal(options.method,"GET");
+    assert.equal(options.body,undefined);
+    assert.equal(options.headers.Authorization,`Bearer ${read}`);
+    assert.equal(options.credentials,"omit");
+    assert.equal(options.cache,"no-store");
+    assert.equal(options.redirect,"error");
+    if (calls === 1) return {ok:true,status:200,json:async()=>staged};
+    return new Promise(done=>resolve=done);
+  });
+  await session.connect(read);
+  assert.deepEqual(await session.disabledPoolStageSnapshot(), {observed_at:staged.observed_at});
+  const pending = session.disabledPoolStageSnapshot();
+  session.disconnect();
+  resolve({ok:true,status:200,json:async()=>staged});
+  await assert.rejects(pending, SessionEnded);
+  assert.equal(calls,2);
 });

@@ -1,3 +1,4 @@
+import { DisabledPoolStagePanel } from "./disabled-pool-stage.jsx";
 import { RepositoryPreactivationPanel } from "./repository-preactivation.jsx";
 import { GarmRecoveryPanel } from "./garm-recovery.jsx";
 import { historicalPendingReference } from "./garm-recovery.js";
@@ -15,7 +16,7 @@ import { canResolvePendingPoolWrite, pendingWriteRecoveryGuidance } from "./garm
 import { applyGarmChange, resolveGarmPending, confirmOriginalRegistrationReadback } from "./garm-client.js";
 import { canEditGarm, GarmSettingsPresentation, GarmPoolInventory } from "./garm-discovery.jsx";
 
-export function GarmManagement({ read, readEntities, readEntityPools, readRepositoryPreactivation }) {
+export function GarmManagement({ read, readEntities, readEntityPools, readRepositoryPreactivation, readDisabledPoolStage }) {
   const [snapshot,setSnapshot] = useState(null), [message,setMessage] = useState(""), [busy,setBusy] = useState(false), [review,setReview] = useState(null), [kind,setKind] = useState("pool"), [target,setTarget] = useState("");
   const [formEpoch,setFormEpoch] = useState(0), [draftDirty,setDraftDirty] = useState(false);
   const [conflictLatest,setConflictLatest] = useState(null);
@@ -164,6 +165,9 @@ export function GarmManagement({ read, readEntities, readEntityPools, readReposi
     {syncError && <p role="alert" className="error">Fresh Garm settings could not be checked. Displayed settings and journal details may be stale; pool and scaleset inventories are unavailable. Editing is blocked until a successful refresh.</p>}
     {snapshot?.repository_preactivation_review_available === true && !syncError && !snapshot.write_blocked &&
       typeof readRepositoryPreactivation === "function" && <RepositoryPreactivationPanel read={readRepositoryPreactivation} />}
+    {snapshot?.disabled_pool_stage_review_available === true && !syncError && !needsRefresh &&
+      !snapshot.write_blocked && !snapshot.pending &&
+      typeof readDisabledPoolStage === "function" && <DisabledPoolStagePanel read={readDisabledPoolStage} />}
     <GarmRecoveryPanel snapshot={snapshot} conflict={needsRefresh} unavailable={syncError} uncertain={uncertain.current} />
     {!snapshot && syncError && historicalPending && <aside className="drain-warning" aria-label="Historical unresolved Garm request">
       <p>Historical unresolved request <code>{historicalPending.requestId}</code> (last observed: {historicalPending.state}). The current status could not be checked.</p>
