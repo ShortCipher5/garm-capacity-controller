@@ -170,13 +170,17 @@ func (p *Projection) beginLocked() (Challenge, error) {
 
 // Accept verifies both independent role claims for exactly the server-held
 // pending challenge. Acceptance consumes that challenge; a stale or refused
-// attempt cannot refresh a lease.
+// attempt cannot refresh a lease. A challenge owned by RefreshPressureReview
+// can only be accepted through that attempt's bounded context.
 func (p *Projection) Accept(challenge Challenge, enrollment, observer Attestation) error {
 	if p == nil {
 		return ErrUnavailable
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if attempt := p.pressureReviewAttempt; attempt != nil && sameChallenge(attempt.challenge, challenge) {
+		return ErrUnavailable
+	}
 	return p.acceptLocked(nil, challenge, enrollment, observer)
 }
 
