@@ -192,7 +192,7 @@ class VerifyContents(unittest.TestCase):
                 self.verify([records + [(self.path, elf())]], explicit=False)
         for replacement, reason in (
             (("usr/local/bin", directory(0o700)), "root-only parent"),
-            (("usr/local/bin", directory(0o701, 65531)), "owner search bit is absent"),
+            (("usr/local/bin", directory(0o601, 65531)), "owner search bit is absent"),
             (("usr/local/bin", directory(0o701, 0, 65531)), "group search bit is absent"),
             ((".", directory(0o700)), "explicit root denies"),
             ((self.path, file(elf(), 0o700)), "root-only program"),
