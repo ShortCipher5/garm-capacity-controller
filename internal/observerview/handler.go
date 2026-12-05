@@ -124,7 +124,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	token           := sha256.Sum256([]byte(strings.TrimPrefix(auth[0], "Bearer ")))
+	token := sha256.Sum256([]byte(strings.TrimPrefix(auth[0], "Bearer ")))
 	if subtle.ConstantTimeCompare(token[:], h.token[:]) != 1 {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
