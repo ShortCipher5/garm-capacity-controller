@@ -6,6 +6,7 @@ import (
 	"context"
 	"sync/atomic"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/observerview"
 )
 
@@ -15,6 +16,7 @@ import (
 type observerPressureRuntime struct {
 	dashboard *observerview.PressureDashboard
 	pollers   []observerview.PressurePoller
+	hosts     []string
 	started   *atomic.Bool // copies of this startup handle cannot start a second owner
 }
 
@@ -42,6 +44,7 @@ func newObserverPressureRuntime(approved []string, sources map[string]*observerv
 			// Use the same canonical worker state as the frozen dashboard.
 			// A copied handle does not create a separate poll or sample cache.
 			r.pollers = append(r.pollers, *poller)
+			r.hosts = append(r.hosts, host)
 		}
 	}
 	return r, nil
@@ -60,15 +63,62 @@ func (r *observerPressureRuntime) attach(handler *observerview.Handler) {
 // Cancellation immediately hides that owner's held data and any late result
 // is discarded by the poller. Samplers must cooperate for resource cleanup.
 func (r *observerPressureRuntime) run(ctx context.Context) {
+	r.runReviewed(ctx, nil)
+}
+
+// reviewedObserverPressureAddon is composed only from an already validated,
+// current-only source roster and its exact independently prepared reviews.
+// It is not selected by installed CLI startup.
+type reviewedObserverPressureAddon struct {
+	runtime *observerPressureRuntime
+	reviews *observerPressureReviewBindings
+}
+
+var _ observerPressureAddon = (*reviewedObserverPressureAddon)(nil)
+
+func newReviewedObserverPressureAddon(sources *observerPressureSources, reviews *observerPressureReviewBindings) (*reviewedObserverPressureAddon, error) {
+	if sources == nil && reviews == nil {
+		return nil, nil
+	}
+	if sources == nil || sources.history != nil || sources.runtime == nil || reviews == nil || reviews.sources != sources ||
+		len(sources.runtime.hosts) == 0 || len(sources.runtime.hosts) != len(sources.runtime.pollers) ||
+		len(sources.runtime.hosts) != len(reviews.refreshers) {
+		return nil, gatewayrpc.ErrConfiguration
+	}
+	for _, host := range sources.runtime.hosts {
+		if reviews.refreshers[host] == nil {
+			return nil, gatewayrpc.ErrConfiguration
+		}
+	}
+	return &reviewedObserverPressureAddon{runtime: sources.runtime, reviews: reviews}, nil
+}
+
+func (a *reviewedObserverPressureAddon) attach(handler *observerview.Handler) {
+	if a != nil {
+		a.runtime.attach(handler)
+	}
+}
+
+func (a *reviewedObserverPressureAddon) run(ctx context.Context) {
+	if a != nil {
+		a.runtime.runReviewed(ctx, a.reviews)
+	}
+}
+
+func (r *observerPressureRuntime) runReviewed(ctx context.Context, reviews *observerPressureReviewBindings) {
 	if r == nil || r.started == nil || ctx == nil || ctx.Err() != nil || !r.started.CompareAndSwap(false, true) {
 		return
 	}
 	// One completion per worker, no blocked sender and no extra waiter
 	// goroutine to outlive the observer if an acquisition never returns.
 	done := make(chan struct{}, len(r.pollers))
-	for _, poller := range r.pollers {
+	for i, poller := range r.pollers {
 		go func() {
-			poller.Run(ctx)
+			if reviews == nil {
+				poller.Run(ctx)
+			} else {
+				poller.RunReviewed(ctx, reviews.refreshers[r.hosts[i]])
+			}
 			done <- struct{}{}
 		}()
 	}
