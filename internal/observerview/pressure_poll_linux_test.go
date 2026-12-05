@@ -169,3 +169,52 @@ func TestPressurePollerConstructorsShareOwnerAndFailedAcquisition(t *testing.T) 
 		}
 	}
 }
+
+func TestReviewedPressureCycleSerialAndClearsOnFailure(t *testing.T) {
+	opt, review, approve := pressureProjectionReview(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var refreshes, samples int
+	var events []string
+	source, err := NewEnrolledPressureProjection(opt, review, pressureProjectionSampler(func(context.Context) (enrolledmonitoring.Sample[hosthealth.HostPressureWireV1], error) {
+		samples++
+		events = append(events, "capture")
+		n := uint64(9)
+		return enrolledmonitoring.Sample[hosthealth.HostPressureWireV1]{Observer: opt.Observer, ObservedAt: time.Now(),
+			Value: hosthealth.HostPressureWireV1{BootID: opt.Observer.BootID, MemoryAvailableBytes: &n}}, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	poller, err := NewPressurePoller(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poller.runCycle(ctx, func(ctx context.Context) bool {
+		if refreshes == 1 {
+			if samples != 1 || poller.View(ctx).Status != "current" {
+				t.Fatal("approved refresh did not publish the capture")
+			}
+			return true
+		}
+		if samples != 1 || poller.View(ctx).Status != "unavailable" {
+			t.Fatal("failed refresh kept readings or triggered a capture")
+		}
+		return false
+	}, func(ctx context.Context) error {
+		refreshes++
+		events = append(events, "refresh")
+		if poller.View(ctx).Status != "unavailable" {
+			t.Fatal("old reading visible during refresh")
+		}
+		if refreshes == 1 {
+			approve()
+			return nil
+		}
+		return errors.New("review refused")
+	})
+	if len(events) != 3 || events[0] != "refresh" || events[1] != "capture" || events[2] != "refresh" ||
+		poller.View(ctx).Status != "unavailable" {
+		t.Fatalf("unexpected reviewed pressure lifecycle: %v", events)
+	}
+}

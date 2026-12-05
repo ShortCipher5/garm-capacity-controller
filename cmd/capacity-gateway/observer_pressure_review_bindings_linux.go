@@ -16,6 +16,7 @@ type observerPressureReviewerBinding struct {
 }
 
 type observerPressureReviewBindings struct {
+	sources    *observerPressureSources
 	refreshers map[string]func(context.Context) error
 }
 
@@ -62,7 +63,7 @@ func prepareObserverPressureReviewBindings(sources *observerPressureSources, bin
 			return p.RefreshPressureReview(ctx, enrollment, observer)
 		}
 	}
-	return &observerPressureReviewBindings{refreshers: refreshers}, nil
+	return &observerPressureReviewBindings{sources: sources, refreshers: refreshers}, nil
 }
 
 func (b *observerPressureReviewBindings) refresh(ctx context.Context, host string) error {

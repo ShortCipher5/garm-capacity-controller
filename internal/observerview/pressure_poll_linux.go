@@ -39,6 +39,14 @@ func (p *PressurePoller) Run(ctx context.Context) {
 	p.run(ctx, waitPressureInterval)
 }
 
+// RunReviewed serializes a fresh authenticated review and a capture under
+// this poller's existing single owner. A missing hook starts no worker.
+func (p *PressurePoller) RunReviewed(ctx context.Context, refresh func(context.Context) error) {
+	if refresh != nil {
+		p.runCycle(ctx, waitPressureInterval, refresh)
+	}
+}
+
 func waitPressureInterval(ctx context.Context) bool {
 	timer := time.NewTimer(hostInterval)
 	defer timer.Stop()
@@ -51,6 +59,10 @@ func waitPressureInterval(ctx context.Context) bool {
 }
 
 func (p *PressurePoller) run(ctx context.Context, wait func(context.Context) bool) {
+	p.runCycle(ctx, wait, nil)
+}
+
+func (p *PressurePoller) runCycle(ctx context.Context, wait func(context.Context) bool, refresh func(context.Context) error) {
 	if p == nil || p.pressurePollState == nil || p.source == nil || ctx == nil || ctx.Err() != nil {
 		return
 	}
@@ -69,7 +81,18 @@ func (p *PressurePoller) run(ctx context.Context, wait func(context.Context) boo
 	}()
 
 	for ctx.Err() == nil {
-		h, err := p.source.Capture(ctx)
+		var h *HeldPressure
+		var err error
+		if refresh != nil {
+			// No old value while independent authorities are being consulted.
+			p.mu.Lock()
+			p.held = nil
+			p.mu.Unlock()
+			err = refresh(ctx)
+		}
+		if err == nil && ctx.Err() == nil {
+			h, err = p.source.Capture(ctx)
+		}
 		p.mu.Lock()
 		// Uncertain/malformed/cancelled reads supersede any previous value,
 		// even if that value's old review lease has not yet expired.
