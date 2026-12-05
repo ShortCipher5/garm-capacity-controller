@@ -11,18 +11,24 @@ import (
 )
 
 var (
-	ErrInvalid       = errors.New("invalid pressure hold transition")
-	ErrConflict      = errors.New("pressure hold revision or state changed")
-	ErrUninitialized = errors.New("pressure hold history unavailable for host")
-	hostID           = regexp.MustCompile("^[a-z0-9][a-z0-9._-]{0,127}$")
-	digest           = regexp.MustCompile("^[a-f0-9]{64}$")
+	ErrInvalid        = errors.New("invalid pressure hold transition")
+	ErrConflict       = errors.New("pressure hold revision or state changed")
+	ErrRetentionLimit = errors.New("pressure hold audit retention limit reached")
+	ErrUninitialized  = errors.New("pressure hold history unavailable for host")
+	hostID            = regexp.MustCompile("^[a-z0-9][a-z0-9._-]{0,127}$")
+	digest            = regexp.MustCompile("^[a-f0-9]{64}$")
 )
 
 // One append-only row is both the transition and the audit record. The latest
 // committed row is authoritative. No expiry column can automatically clear it.
+// An odd limit admits a final latch, never a final clear. Reaching this
+// bound leaves the host held until an independently reviewed retention plan
+// exists. Do not prune online: the rows also prevent evidence replay.
+const maxRevisions int64 = 4095
+
 const schema = `CREATE TABLE IF NOT EXISTS advisory_pressure_hold_v1 (
 	host TEXT NOT NULL,
-	revision INTEGER NOT NULL CHECK (revision > 0),
+	revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 4095),
 	held INTEGER NOT NULL CHECK (held IN (0,1)),
 	evidence TEXT NOT NULL,
 	actor TEXT,
@@ -69,7 +75,7 @@ func (s *Store) Current(ctx context.Context, host string) (State, error) {
 	if err != nil {
 		return State{}, err
 	}
-	if !digest.MatchString(v.EvidenceDigest) || (!v.Held && !digest.MatchString(v.RecoveryActorDigest)) || ns <= 0 {
+	if !digest.MatchString(v.EvidenceDigest) || (!v.Held && !digest.MatchString(v.RecoveryActorDigest)) || ns <= 0 || v.Revision <= 0 || v.Revision > maxRevisions || v.Held != (v.Revision%2 == 1) {
 		return State{}, ErrInvalid
 	}
 	v.RecordedAt = time.Unix(0, ns).UTC()
@@ -79,25 +85,29 @@ func (s *Store) Current(ctx context.Context, host string) (State, error) {
 // Latch records a verified sustained-pressure decision. expected=0 means
 // there is no row yet; it is not a grant or positive health decision.
 func (s *Store) Latch(ctx context.Context, host string, expected int64, evidence string, now time.Time) error {
-	return s.append(ctx, host, expected, true, evidence, nil, now)
+	return s.append(ctx, host, expected, true, evidence, nil, now, now)
 }
 
 // Recover requires independently authorized and verified recovery evidence.
 // evidence is a digest already bound to this exact host, hold revision and
-// fresh complete observation. The caller authenticates actor and evidence;
-// this function enforces the supplied exclusive evidence deadline and CAS.
-func (s *Store) Recover(ctx context.Context, host string, expected int64, evidence, actor string, now, expires time.Time) error {
-	if expected <= 0 || !digest.MatchString(actor) || !now.Before(expires) {
+// fresh complete observation from the current verified boot and enrollment.
+// The caller authenticates actor and evidence and rechecks that identity;
+// this function enforces capture after the hold, deadline, and CAS.
+func (s *Store) Recover(ctx context.Context, host string, expected int64, evidence, actor string, now, captured, expires time.Time) error {
+	if expected <= 0 || !digest.MatchString(actor) || !now.Before(expires) || captured.After(now) {
 		return ErrInvalid
 	}
-	return s.append(ctx, host, expected, false, evidence, actor, now)
+	return s.append(ctx, host, expected, false, evidence, actor, now, captured)
 }
 
-func (s *Store) append(ctx context.Context, host string, expected int64, held bool, evidence string, actor any, now time.Time) error {
-	ns := now.UnixNano()
+func (s *Store) append(ctx context.Context, host string, expected int64, held bool, evidence string, actor any, now, captured time.Time) error {
+	ns, captureNS := now.UnixNano(), captured.UnixNano()
 	if !hostID.MatchString(host) || !digest.MatchString(evidence) || expected < 0 ||
-		expected >= 9007199254740990 || ns <= 0 || !now.Equal(time.Unix(0, ns)) {
+		ns <= 0 || captureNS <= 0 || !now.Equal(time.Unix(0, ns)) || !captured.Equal(time.Unix(0, captureNS)) {
 		return ErrInvalid
+	}
+	if expected >= maxRevisions {
+		return ErrRetentionLimit
 	}
 	// A single SQLite write statement orders the read and append. A failed
 	// insert cannot report a recovered state without its audit record.
@@ -107,8 +117,8 @@ func (s *Store) append(ctx context.Context, host string, expected int64, held bo
 		COALESCE((SELECT MAX(revision) FROM advisory_pressure_hold_v1 WHERE host=?),0)=?
 		AND COALESCE((SELECT held FROM advisory_pressure_hold_v1 WHERE host=? ORDER BY revision DESC LIMIT 1),0)<>?
 		AND NOT EXISTS (SELECT 1 FROM advisory_pressure_hold_v1 WHERE host=? AND evidence=?)
-		AND COALESCE((SELECT recorded_at_ns FROM advisory_pressure_hold_v1 WHERE host=? ORDER BY revision DESC LIMIT 1),0)<=?`,
-		host, expected+1, held, evidence, actor, ns, host, expected, host, held, host, evidence, host, ns)
+		AND COALESCE((SELECT recorded_at_ns FROM advisory_pressure_hold_v1 WHERE host=? ORDER BY revision DESC LIMIT 1),0)<?`,
+		host, expected+1, held, evidence, actor, ns, host, expected, host, held, host, evidence, host, captureNS)
 	if err != nil {
 		return err
 	}
