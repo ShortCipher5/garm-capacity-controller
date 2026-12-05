@@ -44,6 +44,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeretained"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/retirementdiag"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
@@ -885,9 +886,13 @@ func TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences(t *testi
 
 	var rpcHandler atomic.Value
 	var nextReleaseTrace atomic.Pointer[httptrace.ClientTrace]
+	var nextRetirementPhase atomic.Pointer[retirementdiag.Trace]
 	rpcSrv, clientTLSA, clientTLSB, baseFingerprint := tier1RPCServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if trace := nextReleaseTrace.Swap(nil); trace != nil {
 			r = r.WithContext(httptrace.WithClientTrace(r.Context(), trace))
+		}
+		if trace := nextRetirementPhase.Swap(nil); trace != nil {
+			r = r.WithContext(retirementdiag.Bind(r.Context(), trace))
 		}
 		rpcHandler.Load().(http.Handler).ServeHTTP(w, r)
 	}))
@@ -1226,12 +1231,15 @@ func TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences(t *testi
 		},
 		GotFirstResponseByte: func() { ownerResponseStarts.Add(1) },
 	})
+	var failedRetirement retirementdiag.Trace
+	nextRetirementPhase.Store(&failedRetirement)
 	releaseStart := time.Now()
 	delRespA, err := rpcClientA.DeleteNativeStockProvider(ctx, gatewayrpc.NativeStockDeletionRequest{
 		Controller: tier1Controller, Handle: handleA.String(), PoolID: tier1PoolA,
 	})
 	if err != nil || delRespA.Outcome != gatewayrpc.OutcomeReleased {
 		elapsed := time.Since(releaseStart)
+		t.Logf("synthetic DELETE diagnostic: phase=%s", failedRetirement.Failure())
 		t.Logf("synthetic release HTTP: request_writes=%d write_errors=%d response_starts=%d",
 			ownerRequestWrites.Load(), ownerRequestWriteErrors.Load(), ownerResponseStarts.Load())
 		owner.mu.Lock()
