@@ -11,6 +11,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/retirementdiag"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
 )
 
@@ -121,6 +122,9 @@ func (c *Coordinator) retireStep(ctx context.Context, intent admission.NativeRet
 		}
 		if te == nil && (haveAccepted || terminal.Record().Outcome == "unknown") {
 			if e := c.store.RecordNativeRetirementOperation(wait, terminal); e != nil {
+				if step == admission.NativeRetireDelete {
+					retirementdiag.Record(ctx, retirementdiag.TerminalLedgerWrite)
+				}
 				return "unknown", ErrUnknown
 			}
 			state := terminal.Record().Outcome
@@ -135,6 +139,9 @@ func (c *Coordinator) retireStep(ctx context.Context, intent admission.NativeRet
 		select {
 		case <-wait.Done():
 			timer.Stop()
+			if step == admission.NativeRetireDelete && te != nil {
+				retirementdiag.Record(ctx, retirementdiag.TerminalOwnerRead)
+			}
 			return "unknown", ErrUnknown
 		case <-timer.C:
 		}
