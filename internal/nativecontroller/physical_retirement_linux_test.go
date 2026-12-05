@@ -20,7 +20,9 @@ import (
 
 func TestPhysicalRetirementRequiresZFSKernelAndStorageAbsenceAndReleasesOnce(t *testing.T) {
 	ctx := context.Background()
-	f, owner, source := setupGuardedCreateFixture(t, "")
+	// This integration-style fixture exercises physical proof and release,
+	// not elapsed-time refusal. Bound real mTLS and SQLite work under -race.
+	f, owner, source := setupGuardedCreateFixtureWithBudget(t, "", 10*time.Second)
 
 	created, err := f.c.ExecuteGuardedOriginal(ctx, f.plan, f.host, f.auth, f.digest, source)
 	if err != nil {
