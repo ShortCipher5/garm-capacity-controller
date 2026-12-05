@@ -13,7 +13,7 @@ import (
 // not permission to contact an owner, and does not qualify snapshot restore.
 type OfflineNativeDeleteAttempt struct {
 	PermitID, LineageID, OwnerIncarnation, IntentDigest, RequestDigest string
-	DomainBindingSequence, RecordSequence                            int64
+	DomainBindingSequence, RecordSequence                              int64
 }
 
 // PrepareNativeRetirementDispatchAttempt records an exact DELETE attempt in
