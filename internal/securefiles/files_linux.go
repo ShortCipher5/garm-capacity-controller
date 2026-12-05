@@ -64,6 +64,7 @@ func LoadTLSWithRootPEM(files TLSFiles, ca []byte) (*tls.Config, error) {
 	if err != nil {
 		return nil, ErrFile
 	}
+	defer clear(key)
 	return loadTLSFromPEM(ca, cert, key)
 }
 
