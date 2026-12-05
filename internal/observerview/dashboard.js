@@ -43,6 +43,10 @@ function renderHostPressure(observed, requestElapsed) {
   const container = byID("host-pressure-rows");
   const bytes = (n) => value(Number.isSafeInteger(n) ? n : null, "MiB", 1048576);
   const psi = (n) => Number.isSafeInteger(n) && n >= 0 && n <= 10000 ? (n / 100).toFixed(2) + " %" : "unobserved";
+  const fullPressure = (readings, prefix) => [10, 60, 300].map(seconds => {
+    const key = `${prefix}FullAvg${seconds}Hundredths`;
+    return `${seconds}s ${psi(Object.hasOwn(readings, key) ? readings[key] : undefined)}`;
+  }).join(", ");
   const swap = (n) => {
     if (!Number.isFinite(n) || n < 0 || n > Number.MAX_SAFE_INTEGER) return "unobserved";
     return n > 0 && n < 0.1 ? "<0.1 pages/s" : value(n, "pages/s");
@@ -69,8 +73,8 @@ function renderHostPressure(observed, requestElapsed) {
         !(at <= snapshotAt && expiry > snapshotAt && lifetime - requestElapsed() > 0)) { expire(); return; }
     const p = row.readings;
     line.textContent = `RAM available ${bytes(p.memoryAvailableBytes)} of ${bytes(p.memoryTotalBytes)}; ` +
-      `unreclaimable slab ${bytes(p.slabUnreclaimableBytes)}; full pressure (10s) memory ${psi(p.memoryFullAvg10Hundredths)}, ` +
-      `I/O ${psi(p.ioFullAvg10Hundredths)}; swap in ${swap(p.swapInPagesPerSecond)}, ` +
+      `unreclaimable slab ${bytes(p.slabUnreclaimableBytes)}; full pressure memory ${fullPressure(p, "memory")}; ` +
+      `full pressure I/O ${fullPressure(p, "io")}; swap in ${swap(p.swapInPagesPerSecond)}, ` +
       `out ${swap(p.swapOutPagesPerSecond)}.`;
     const remaining = lifetime - requestElapsed();
     if (!(remaining > 0)) { expire(); return; }

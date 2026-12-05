@@ -66,7 +66,11 @@ function mount(initial) {
 
 test("observer renders exact named holds and expires each with the existing snapshot clock", async () => {
   const f = mount([
-    current("east-1", 2000, { memoryAvailableBytes: 0, memoryTotalBytes: 8388608, memoryFullAvg10Hundredths: 5, swapInPagesPerSecond: 0 }),
+    current("east-1", 2000, {
+      memoryAvailableBytes: 0, memoryTotalBytes: 8388608, swapInPagesPerSecond: 0,
+      memoryFullAvg10Hundredths: 5, memoryFullAvg60Hundredths: 1220, memoryFullAvg300Hundredths: 0,
+      ioFullAvg10Hundredths: 200, ioFullAvg60Hundredths: 301, ioFullAvg300Hundredths: 7550,
+    }),
     current("West-2", 7000, { memoryAvailableBytes: 2097152, slabUnreclaimableBytes: 1048576 }),
     { host: "stale", status: "stale", readings: { memoryAvailableBytes: 427819008 } },
   ]);
@@ -78,7 +82,8 @@ test("observer renders exact named holds and expires each with the existing snap
     assert.equal(card.attributes["aria-labelledby"], card.children[0].id);
   }
   assert.match(east.children[1].textContent, /RAM available 0 MiB of 8 MiB/);
-  assert.match(east.children[1].textContent, /memory 0\.05 %/);
+  assert.match(east.children[1].textContent, /full pressure memory 10s 0\.05 %, 60s 12\.20 %, 300s 0\.00 %/);
+  assert.match(east.children[1].textContent, /full pressure I\/O 10s 2\.00 %, 60s 3\.01 %, 300s 75\.50 %/);
   assert.match(east.children[1].textContent, /swap in 0 pages\/s/);
   assert.match(west.children[1].textContent, /RAM available 2 MiB/);
   assert.doesNotMatch(stale.children[1].textContent, /MiB/);
@@ -89,7 +94,7 @@ test("observer renders exact named holds and expires each with the existing snap
   f.advance(1200);
   f.timers.values().next().value.fn();
   assert.match(east.children[1].textContent, /stale/);
-  assert.doesNotMatch(east.children[1].textContent, /MiB|pages\/s/);
+  assert.doesNotMatch(east.children[1].textContent, /MiB|pages\/s|10s|60s|300s|%/);
   assert.match(west.children[1].textContent, /RAM available 2 MiB/);
   f.wake();
   f.advance(0, -500);
@@ -128,10 +133,11 @@ test("observer suppresses slow, ill-formed and ambiguous pressure without losing
 });
 
 test("observer caps the pressure lease and clears pressure on token or snapshot replacement", async () => {
-  const f = mount([current("ready", 100000, { memoryAvailableBytes: 0 })]);
+  const f = mount([current("ready", 100000, { memoryAvailableBytes: 0, memoryFullAvg300Hundredths: 2110 })]);
   f.setNetworkDelay(0);
   await f.ids.refresh.click();
   assert.equal(f.timers.values().next().value.ms, 90000);
+  assert.match(f.rows()[0].children[1].textContent, /300s 21\.10 %/);
   f.ids.token.handlers.input();
   assert.equal(f.rows().length, 0);
   assert.equal(f.timers.size, 0);
@@ -159,6 +165,22 @@ test("relative gateway budget beats a future wall expiry after gateway rollback"
   f.wake();
   assert.match(ready.children[1].textContent, /stale/);
   assert.doesNotMatch(ready.children[1].textContent, /MiB/);
+});
+
+test("full pressure horizons keep missing, malformed and zero values distinct", async () => {
+  const f = mount([
+    current("mixed-windows", 8000, {
+      memoryFullAvg10Hundredths: null, memoryFullAvg60Hundredths: 0, memoryFullAvg300Hundredths: 10001,
+      ioFullAvg10Hundredths: "125", ioFullAvg60Hundredths: 350,
+    }),
+    current("second-host", 8000, { memoryFullAvg300Hundredths: 925 }),
+  ]);
+  await f.ids.refresh.click();
+  const [mixed, other] = f.rows().map(row => row.children[1].textContent);
+  assert.match(mixed, /full pressure memory 10s unobserved, 60s 0\.00 %, 300s unobserved/);
+  assert.match(mixed, /full pressure I\/O 10s unobserved, 60s 3\.50 %, 300s unobserved/);
+  assert.match(other, /full pressure memory 10s unobserved, 60s unobserved, 300s 9\.25 %/);
+  assert.equal(f.requestCount(), 1);
 });
 
 test("malformed swap values are individually unobserved and cannot break other hosts", async () => {
