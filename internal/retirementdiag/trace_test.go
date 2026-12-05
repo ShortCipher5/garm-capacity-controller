@@ -24,3 +24,21 @@ func TestTraceIsScopedAndAcceptsOnlyFixedCategories(t *testing.T) {
 		t.Fatalf("first fixed category not retained: %s", got)
 	}
 }
+
+func TestLedgerTraceRejectsUnknownAndRetainsFirstFact(t *testing.T) {
+	ctx := context.Background()
+	want := LedgerFailure{Stage: LedgerCommit, Class: LedgerUncertain, ContextDone: true}
+	RecordLedgerFailure(ctx, want)
+	var trace Trace
+	bound := Bind(ctx, &trace)
+	RecordLedgerFailure(bound, LedgerFailure{Stage: "invalid", Class: LedgerUncertain})
+	RecordLedgerFailure(bound, LedgerFailure{Stage: LedgerCommit, Class: "invalid"})
+	if got, ok := trace.LedgerFailure(); ok || got != (LedgerFailure{}) {
+		t.Fatalf("invalid stage or class was recorded: %+v", got)
+	}
+	RecordLedgerFailure(bound, want)
+	RecordLedgerFailure(bound, LedgerFailure{Stage: LedgerWrite, Class: LedgerOther})
+	if got, ok := trace.LedgerFailure(); !ok || got != want {
+		t.Fatalf("first ledger failure not retained: %+v", got)
+	}
+}
