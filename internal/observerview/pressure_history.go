@@ -69,8 +69,8 @@ func (h *Handler) servePressureHistory(w http.ResponseWriter, r *http.Request, h
 		out.Points = append(out.Points, historyPoint{
 			ObservedAt: p.ObservedAt, MemoryAvailableBytes: memory,
 			MemoryFullAvg10Hundredths: historyMeasurement(p.MemoryFullAvg10Hundredths),
-			IOFullAvg10Hundredths: historyMeasurement(p.IOFullAvg10Hundredths),
-			HasPredecessor: p.HasPredecessor, ReceiptGap: p.ReceiptGap, BootChanged: p.BootChanged,
+			IOFullAvg10Hundredths:     historyMeasurement(p.IOFullAvg10Hundredths),
+			HasPredecessor:            p.HasPredecessor, ReceiptGap: p.ReceiptGap, BootChanged: p.BootChanged,
 		})
 	}
 	w.Header().Set("Content-Type", "application/json")
