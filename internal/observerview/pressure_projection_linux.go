@@ -15,7 +15,21 @@ const maxSafePressureInteger = 1<<53 - 1
 
 // PressureDashboardView contains only display data. Times are local to the
 // controller; observer credentials, boot and review details are never exported.
+// PressureStage is a fixed current-only operator diagnostic, not an error
+// detail or a placement signal. Unreviewed views leave it unset.
+type PressureStage string
+
+const (
+	PressureAwaitingReview     PressureStage = "awaiting_review"
+	PressureReviewUnavailable  PressureStage = "review_unavailable"
+	PressureAwaitingCapture    PressureStage = "awaiting_capture"
+	PressureCaptureUnavailable PressureStage = "capture_unavailable"
+	PressureCurrent            PressureStage = "current"
+	PressureStale              PressureStage = "stale"
+)
+
 type PressureDashboardView struct {
+	Stage             PressureStage      `json:"stage,omitempty"`
 	Status            string             `json:"status"`
 	LastObservedAt    *time.Time         `json:"last_observed_at,omitempty"`
 	SampleExpiresAt   *time.Time         `json:"sample_expires_at,omitempty"`
