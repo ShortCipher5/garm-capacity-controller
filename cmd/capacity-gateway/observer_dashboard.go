@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"flag"
 	"log"
@@ -103,11 +102,20 @@ func serveObserverDashboard(ctx context.Context, c observerDashboardConfig, list
 }
 
 func serveObserverDashboardWithPressure(ctx context.Context, c observerDashboardConfig, listener net.Listener, pressure observerPressureAddon) error {
+	return serveObserverDashboardWithPreparedTLS(ctx, c, listener, pressure, nil)
+}
+
+// Only an explicit future prepared startup supplies snapshot. Default
+// startup retains the existing file-loading path and order.
+func serveObserverDashboardWithPreparedTLS(ctx context.Context, c observerDashboardConfig, listener net.Listener, pressure observerPressureAddon, snapshot *observerDashboardTLSSnapshot) error {
+	if snapshot != nil && !snapshot.matches(c) {
+		return gatewayrpc.ErrConfiguration
+	}
 	host, _, err := net.SplitHostPort(c.Listen)
 	if ip := net.ParseIP(host); err != nil || !ip.IsLoopback() || len(c.Metrics) > 8 {
 		return gatewayrpc.ErrConfiguration
 	}
-	serverTLS, err := securefiles.LoadTLS(c.ServerTLS)
+	serverTLS, err := loadObserverDashboardTLS(observerDashboardTLSSlot{role: observerTLSDashboard}, c.ServerTLS, snapshot)
 	if err != nil {
 		return err
 	}
@@ -115,7 +123,7 @@ func serveObserverDashboardWithPressure(ctx context.Context, c observerDashboard
 	if err != nil {
 		return err
 	}
-	stockTLS, err := securefiles.LoadTLS(c.Stock.ClientTLS)
+	stockTLS, err := loadObserverDashboardTLS(observerDashboardTLSSlot{role: observerTLSStock}, c.Stock.ClientTLS, snapshot)
 	if err != nil {
 		return err
 	}
@@ -126,15 +134,8 @@ func serveObserverDashboardWithPressure(ctx context.Context, c observerDashboard
 	defer stock.Close()
 	used := map[[32]byte]bool{}
 	reserveKey := func(c *tls.Config) bool {
-		if len(c.Certificates) != 1 || len(c.Certificates[0].Certificate) == 0 {
-			return false
-		}
-		leaf, err := x509.ParseCertificate(c.Certificates[0].Certificate[0])
-		if err != nil {
-			return false
-		}
-		key := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
-		if used[key] {
+		key, ok := observerDashboardTLSLocalPin(c)
+		if !ok || used[key] {
 			return false
 		}
 		used[key] = true
@@ -145,7 +146,7 @@ func serveObserverDashboardWithPressure(ctx context.Context, c observerDashboard
 	}
 	metrics := map[string]observerview.MetricsSource{}
 	for id, cfg := range c.Metrics {
-		trust, err := securefiles.LoadTLS(cfg.ClientTLS)
+		trust, err := loadObserverDashboardTLS(observerDashboardTLSSlot{role: observerTLSMetrics, id: id}, cfg.ClientTLS, snapshot)
 		if err != nil {
 			return err
 		}
@@ -186,7 +187,9 @@ func serveObserverDashboardWithPressure(ctx context.Context, c observerDashboard
 		return gatewayrpc.ErrConfiguration
 	}
 	view.SetHeadroomCache(cache)
-	reportedPools, closeReportedPools, err := buildObserverReportedPools(c.IncusReportedPools, reserveKey)
+	reportedPools, closeReportedPools, err := buildObserverReportedPoolsWithTLS(c.IncusReportedPools, reserveKey, func(id string, files securefiles.TLSFiles) (*tls.Config, error) {
+		return loadObserverDashboardTLS(observerDashboardTLSSlot{role: observerTLSReportedPool, id: id}, files, snapshot)
+	})
 	if err != nil {
 		return err
 	}
