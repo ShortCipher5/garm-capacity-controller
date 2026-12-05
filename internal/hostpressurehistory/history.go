@@ -26,11 +26,11 @@ type Measurement struct {
 }
 
 // Observation is an already-normalized host-only observation. PSI values
-// are thousandths of one percentage point, in the range 0..100000.
+// are hundredths of one percentage point, in the range 0..10000.
 type Observation struct {
-	BootID                                             string
-	ObservedAt                                         time.Time
-	MemoryAvailableBytes, MemoryFullAvg10, IOFullAvg10 Measurement
+	BootID                                                                 string
+	ObservedAt                                                             time.Time
+	MemoryAvailableBytes, MemoryFullAvg10Hundredths, IOFullAvg10Hundredths Measurement
 }
 
 type History struct {
@@ -73,7 +73,7 @@ func validMeasurement(m Measurement, max uint64) bool {
 func (h *History) Record(s Scope, o Observation) error {
 	if !validScope(s) || !validID(o.BootID) || o.ObservedAt.IsZero() ||
 		!validMeasurement(o.MemoryAvailableBytes, ^uint64(0)) ||
-		!validMeasurement(o.MemoryFullAvg10, 100000) || !validMeasurement(o.IOFullAvg10, 100000) {
+		!validMeasurement(o.MemoryFullAvg10Hundredths, 10000) || !validMeasurement(o.IOFullAvg10Hundredths, 10000) {
 		return ErrInvalid
 	}
 	o.ObservedAt = o.ObservedAt.UTC()
