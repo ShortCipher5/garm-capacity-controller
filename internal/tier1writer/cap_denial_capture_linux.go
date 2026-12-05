@@ -37,6 +37,7 @@ type CapDenialCapture struct {
 	ExpectedPolicyRevision int64                        `json:"expected_policy_revision"`
 	DecisionAuditSequence  int64                        `json:"decision_audit_sequence"`
 	CandidateSHA256        string                       `json:"candidate_sha256"`
+	LineageSHA256          string                       `json:"lineage_sha256"`
 	Observation            *CapDenialCaptureObservation `json:"observation,omitempty"`
 }
 
@@ -75,7 +76,7 @@ func capDenialLabel(s string) bool {
 // It does not replace the writer's canonical candidate and role checks.
 func ValidateCapDenialCaptureInput(req ObserveCapDenialRequest, expectedGroupID string) error {
 	spec := req.CandidateSpec
-	if !capDenialLabel(expectedGroupID) || !capDenialCanonicalHash(req.ExpectedChargedRunner) ||
+	if req.ExpectedLineageID != "" || !capDenialLabel(expectedGroupID) || !capDenialCanonicalHash(req.ExpectedChargedRunner) ||
 		req.ExpectedPolicyRevision < 1 || req.DecisionAuditSequence < 1 || spec.HostBindingSequence < 1 ||
 		!capDenialLabel(spec.Host) || !capDenialLabel(spec.Authority.Controller) ||
 		!capDenialLabel(spec.Authority.PoolID) || !capDenialLabel(spec.Authority.ProviderName) ||
@@ -100,7 +101,7 @@ func (c *Client) CaptureSharedCapDenial(ctx context.Context, req ObserveCapDenia
 	if err := ValidateCapDenialCaptureInput(req, expectedGroupID); err != nil {
 		return zero, err
 	}
-	if c == nil || c.http == nil || ctx == nil || ctx.Err() != nil || !capDenialCanonicalHash(c.serverFP) {
+	if c == nil || c.http == nil || ctx == nil || ctx.Err() != nil || !capDenialCanonicalHash(c.serverFP) || !capDenialCanonicalHash(c.lineage) {
 		return zero, ErrUnavailable
 	}
 	u, err := url.Parse(c.endpoint)
@@ -110,6 +111,9 @@ func (c *Client) CaptureSharedCapDenial(ctx context.Context, req ObserveCapDenia
 	}
 	ctx, cancel := context.WithTimeout(ctx, capDenialCaptureBudget)
 	defer cancel()
+	// The independent client config, never the private candidate file, supplies
+	// the required lineage pin. Older writers reject it; no fallback is used.
+	req.ExpectedLineageID = c.lineage
 	raw, err := json.Marshal(req)
 	if err != nil || len(raw) > maxCapDenialWireBytes {
 		return zero, ErrCapDenialCaptureInput
@@ -156,10 +160,15 @@ func (c *Client) CaptureSharedCapDenial(ctx context.Context, req ObserveCapDenia
 	// The existing writer emits one json.Encoder struct record. Requiring those
 	// precise bytes rejects missing/unknown/duplicate keys and shape drift.
 	canonical, err := json.Marshal(response)
-	if err != nil || !bytes.Equal(append(canonical, '\n'), payload) {
+	if err != nil || !bytes.Equal(append(canonical, '\n'), payload) || !equalDigest(response.LineageID, c.lineage) {
 		return zero, ErrUnavailable
 	}
-	return projectCapDenialCapture(req, expectedGroupID, response)
+	out, err := projectCapDenialCapture(req, expectedGroupID, response)
+	if err != nil {
+		return zero, err
+	}
+	out.LineageSHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(response.LineageID)))
+	return out, nil
 }
 
 func projectCapDenialCapture(req ObserveCapDenialRequest, group string, reply ObserveCapDenialResponse) (CapDenialCapture, error) {

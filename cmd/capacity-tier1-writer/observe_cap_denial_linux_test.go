@@ -31,6 +31,7 @@ func TestObserveCapDenialCLIProjectsOnlyMatchedScopedRead(t *testing.T) {
 	operatorFiles, _, _ := pki.mintFiles(t, "capture-operator", true)
 	const group = "fixture-cap-one"
 	key := strings.Repeat("d", 64)
+	lineage := strings.Repeat("3", 64)
 	req := tier1writer.ObserveCapDenialRequest{
 		ExpectedChargedRunner: key, DecisionAuditSequence: 17, ExpectedPolicyRevision: 4,
 		CandidateSpec: admission.BrokerGrantSpec{
@@ -54,7 +55,9 @@ func TestObserveCapDenialCLIProjectsOnlyMatchedScopedRead(t *testing.T) {
 			return
 		}
 		actual, err := io.ReadAll(io.LimitReader(r.Body, 16<<10))
-		want, _ := json.Marshal(req)
+		wireReq := req
+		wireReq.ExpectedLineageID = lineage
+		want, _ := json.Marshal(wireReq)
 		if err != nil || !bytes.Equal(actual, want) || r.Header.Get("Content-Type") != "application/json" {
 			t.Error("exporter changed the approved request")
 			w.WriteHeader(http.StatusBadRequest)
@@ -81,7 +84,7 @@ func TestObserveCapDenialCLIProjectsOnlyMatchedScopedRead(t *testing.T) {
 		case 3:
 			obs.GroupID = "other-group"
 		case 4:
-			_ = json.NewEncoder(w).Encode(tier1writer.ObserveCapDenialResponse{})
+			_ = json.NewEncoder(w).Encode(tier1writer.ObserveCapDenialResponse{LineageID: lineage})
 			return
 		case 5:
 			_, _ = w.Write([]byte(`{"denied":true,"denied":false,"observation":{}}` + "\n"))
@@ -91,8 +94,11 @@ func TestObserveCapDenialCLIProjectsOnlyMatchedScopedRead(t *testing.T) {
 			return
 		case 7:
 			obs.PolicyRevision++
+		case 8:
+			_ = json.NewEncoder(w).Encode(tier1writer.ObserveCapDenialResponse{Denied: true, Observation: obs})
+			return
 		}
-		_ = json.NewEncoder(w).Encode(tier1writer.ObserveCapDenialResponse{Denied: true, Observation: obs})
+		_ = json.NewEncoder(w).Encode(tier1writer.ObserveCapDenialResponse{Denied: true, Observation: obs, LineageID: lineage})
 	}))
 	remote.Config.ErrorLog = log.New(io.Discard, "", 0)
 	remote.TLS = serverTLS.Clone()
@@ -116,7 +122,7 @@ func TestObserveCapDenialCLIProjectsOnlyMatchedScopedRead(t *testing.T) {
 		return p
 	}
 	args := func(name, pin string, creds capDenialAllocatorConfig, input tier1writer.ObserveCapDenialRequest) []string {
-		creds.Endpoint, creds.ServerLeafFingerprint = remote.URL, pin
+		creds.Endpoint, creds.ServerLeafFingerprint, creds.ExpectedLineageID = remote.URL, pin, lineage
 		return []string{"observe-cap-denial", "--config", dump(name+"-config", creds), "--request", dump(name+"-request", input), "--expected-group", group}
 	}
 	invoke := func(args []string) (string, error) {
@@ -138,6 +144,7 @@ func TestObserveCapDenialCLIProjectsOnlyMatchedScopedRead(t *testing.T) {
 		{"duplicate response field", 5, ""},
 		{"oversize response", 6, ""},
 		{"different policy", 7, "not_observed"},
+		{"missing positive lineage echo", 8, ""},
 	} {
 		t.Run(trial.name, func(t *testing.T) {
 			mode.Store(trial.mode)
@@ -157,7 +164,7 @@ func TestObserveCapDenialCLIProjectsOnlyMatchedScopedRead(t *testing.T) {
 				out.Schema != tier1writer.CapDenialCaptureVersion || out.Result != trial.status ||
 				out.ExpectedGroupID != group || out.ExpectedPolicyRevision != 4 || out.DecisionAuditSequence != 17 ||
 				(out.Observation != nil) != (trial.status == "observed") ||
-				strings.Contains(raw, key) || strings.Contains(raw, "fixture-private") || strings.Contains(raw, "fingerprint") {
+				len(out.LineageSHA256) != 64 || strings.Contains(raw, lineage) || strings.Contains(raw, key) || strings.Contains(raw, "fixture-private") || strings.Contains(raw, "fingerprint") {
 				t.Fatalf("unexpected or sensitive diagnostic: %v %s", err, raw)
 			}
 			if obs := out.Observation; obs != nil && (!obs.ReadOnly || !obs.ObservedAt.Equal(observed) ||
@@ -172,6 +179,11 @@ func TestObserveCapDenialCLIProjectsOnlyMatchedScopedRead(t *testing.T) {
 	before := posted.Load()
 	if raw, err := invoke(args("wrong-pin", strings.Repeat("a", 64), capDenialAllocatorConfig{TLS: allocatorFiles}, req)); !errors.Is(err, tier1writer.ErrUnavailable) || raw != "" || posted.Load() != before {
 		t.Fatalf("unpinned writer received request or leaked evidence: %v %q", err, raw)
+	}
+	overridden := req
+	overridden.ExpectedLineageID = strings.Repeat("9", 64)
+	if raw, err := invoke(args("request-overrides-lineage", serverPin, capDenialAllocatorConfig{TLS: allocatorFiles}, overridden)); !errors.Is(err, tier1writer.ErrCapDenialCaptureInput) || raw != "" || posted.Load() != before {
+		t.Fatalf("request file supplied lineage or made a request: %v %q", err, raw)
 	}
 	invalid := req
 	invalid.ExpectedChargedRunner = "runner-name-is-not-the-original-key"

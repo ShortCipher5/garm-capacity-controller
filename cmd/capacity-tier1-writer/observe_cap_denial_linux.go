@@ -17,6 +17,7 @@ import (
 type capDenialAllocatorConfig struct {
 	Endpoint              string               `json:"endpoint"`
 	ServerLeafFingerprint string               `json:"server_leaf_fingerprint"`
+	ExpectedLineageID     string               `json:"expected_lineage_id"`
 	TLS                   securefiles.TLSFiles `json:"tls"`
 }
 
@@ -25,7 +26,7 @@ type capDenialAllocatorConfig struct {
 // candidate_spec, decision_audit_sequence, expected_policy_revision and
 // expected_charged_runner (A's original ledger request key, not its name).
 func runObserveCapDenial(ctx context.Context, fs *flag.FlagSet, args []string, stdout io.Writer) error {
-	cfgPath := fs.String("config", "", "private allocator client config (endpoint, server_leaf_fingerprint, tls)")
+	cfgPath := fs.String("config", "", "private allocator client config (endpoint, server_leaf_fingerprint, expected_lineage_id, tls)")
 	reqPath := fs.String("request", "", "private ObserveCapDenialRequest JSON (candidate and original A charge key)")
 	group := fs.String("expected-group", "", "exact independently reviewed shared group ID (cap one trial)")
 	if err := fs.Parse(args); err != nil {
@@ -48,7 +49,7 @@ func runObserveCapDenial(ctx context.Context, fs *flag.FlagSet, args []string, s
 	}
 	var cfg capDenialAllocatorConfig
 	if gatewayrpc.Decode(bytes.NewReader(raw), &cfg) != nil ||
-		!isHex32(cfg.ServerLeafFingerprint) || strings.Trim(cfg.ServerLeafFingerprint, "0") == "" {
+		!isHex32(cfg.ServerLeafFingerprint) || strings.Trim(cfg.ServerLeafFingerprint, "0") == "" || !isHex32(cfg.ExpectedLineageID) || strings.Trim(cfg.ExpectedLineageID, "0") == "" {
 		return errConfig
 	}
 	tlsConfig, err := securefiles.LoadTLS(cfg.TLS)
@@ -56,7 +57,7 @@ func runObserveCapDenial(ctx context.Context, fs *flag.FlagSet, args []string, s
 		return err
 	}
 	client, err := tier1writer.NewClient(tier1writer.ClientConfig{
-		Endpoint: cfg.Endpoint, ServerLeafFingerprint: cfg.ServerLeafFingerprint,
+		Endpoint: cfg.Endpoint, ServerLeafFingerprint: cfg.ServerLeafFingerprint, ExpectedLineageID: cfg.ExpectedLineageID,
 	}, tlsConfig)
 	if err != nil {
 		return err
