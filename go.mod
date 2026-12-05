@@ -5,6 +5,7 @@ go 1.26.11
 require github.com/mattn/go-sqlite3 v1.14.53
 
 require (
+	filippo.io/edwards25519 v1.2.0
 	github.com/cloudbase/garm-provider-common v0.1.9
 	github.com/felixge/httpsnoop v1.0.4 // indirect
 	github.com/google/uuid v1.6.0 // indirect
