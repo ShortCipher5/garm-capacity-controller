@@ -99,7 +99,7 @@ func TestStoreAdvisoryCheckpointSQLite(t *testing.T) {
 		t.Fatalf("committed hold did not yield checkpoint: %x %v", first, err)
 	}
 	later := now.Add(time.Second)
-	if err := s.Recover(ctx, host.Host, 1, d, d, later, later, later.Add(time.Second)); err != nil {
+	if err := s.Recover(ctx, host.Host, 1, strings.Repeat("b", 64), d, later, later, later.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	second, err := s.AdvisoryCheckpoint(ctx, source)
