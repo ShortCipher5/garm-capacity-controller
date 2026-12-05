@@ -23,6 +23,7 @@ type pressurePollState struct {
 	mu     sync.RWMutex
 	owner  context.Context
 	held   *HeldPressure
+	stage  PressureStage
 }
 
 func NewPressurePoller(source *EnrolledPressureProjection) (*PressurePoller, error) {
@@ -72,26 +73,42 @@ func (p *PressurePoller) runCycle(ctx context.Context, wait func(context.Context
 		return
 	}
 	p.owner = ctx
+	if refresh != nil {
+		p.stage = PressureAwaitingReview
+	}
 	p.mu.Unlock()
 	defer func() {
 		p.mu.Lock()
 		p.held = nil
 		p.owner = nil
+		p.stage = ""
 		p.mu.Unlock()
 	}()
 
 	for ctx.Err() == nil {
 		var h *HeldPressure
 		var err error
+		var stage PressureStage
 		if refresh != nil {
 			// No old value while independent authorities are being consulted.
 			p.mu.Lock()
 			p.held = nil
+			p.stage = PressureAwaitingReview
 			p.mu.Unlock()
 			err = refresh(ctx)
+			stage = PressureReviewUnavailable
 		}
 		if err == nil && ctx.Err() == nil {
+			if refresh != nil {
+				p.mu.Lock()
+				p.stage = PressureAwaitingCapture
+				p.mu.Unlock()
+				stage = PressureCaptureUnavailable
+			}
 			h, err = p.source.Capture(ctx)
+			if refresh != nil && h != nil && err == nil {
+				stage = PressureCurrent
+			}
 		}
 		p.mu.Lock()
 		// Uncertain/malformed/cancelled reads supersede any previous value,
@@ -99,7 +116,10 @@ func (p *PressurePoller) runCycle(ctx context.Context, wait func(context.Context
 		if err != nil || ctx.Err() != nil {
 			h = nil
 		}
-		p.held = h
+		if ctx.Err() != nil {
+			stage = ""
+		}
+		p.held, p.stage = h, stage
 		p.mu.Unlock()
 		if ctx.Err() != nil || !wait(ctx) {
 			return
@@ -117,12 +137,26 @@ func (p *PressurePoller) View(ctx context.Context) PressureDashboardView {
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if p.owner == nil || p.owner.Err() != nil || p.held == nil {
+	if p.owner == nil || p.owner.Err() != nil {
+		return unavailable
+	}
+	if p.held == nil {
+		unavailable.Stage = p.stage
 		return unavailable
 	}
 	v := p.held.View(ctx)
 	if p.owner.Err() != nil || ctx.Err() != nil {
 		return unavailable
+	}
+	if p.stage != "" {
+		switch v.Status {
+		case "current":
+			v.Stage = PressureCurrent
+		case "stale":
+			v.Stage = PressureStale
+		default:
+			v.Stage = PressureReviewUnavailable
+		}
 	}
 	return v
 }
