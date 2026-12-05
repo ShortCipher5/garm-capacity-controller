@@ -95,10 +95,9 @@ func (r *CheckpointRepository) Current(ctx context.Context) (EnrollmentCheckpoin
 	return s.ReadCheckpoint()
 }
 
-// Advance applies exactly one state transition against an explicitly expected
-// generation. The caller must authorize the transition, validate any evidence,
-// and determine whether an ambiguous outcome committed before making a retry.
-func (r *CheckpointRepository) Advance(ctx context.Context, expected uint64, transition func(CheckpointState) (CheckpointState, error)) error {
+// Mutations apply exactly one predefined transition against the expected
+// generation. Callers authorize mutations and reconcile ambiguous commits.
+func (r *CheckpointRepository) advance(ctx context.Context, expected uint64, transition func(CheckpointState) (CheckpointState, error)) error {
 	if expected == 0 || expected == math.MaxUint64 || transition == nil {
 		return ErrInvalid
 	}
@@ -131,4 +130,26 @@ func (r *CheckpointRepository) Advance(ctx context.Context, expected uint64, tra
 		return ErrConflict
 	}
 	return nil
+}
+
+func (r *CheckpointRepository) EnableReadOnly(ctx context.Context, expected uint64) error {
+	return r.advance(ctx, expected, CheckpointState.EnableReadOnly)
+}
+
+func (r *CheckpointRepository) ReplaceRoster(ctx context.Context, expected uint64, roster []RosterHost) error {
+	return r.advance(ctx, expected, func(s CheckpointState) (CheckpointState, error) {
+		return s.ReplaceRoster(roster)
+	})
+}
+
+func (r *CheckpointRepository) BeginRestore(ctx context.Context, expected uint64) error {
+	return r.advance(ctx, expected, CheckpointState.BeginRestore)
+}
+
+// FinishRestore requires independently authenticated reconciliation evidence;
+// this repository checks its restoring checkpoint binding, not its provenance.
+func (r *CheckpointRepository) FinishRestore(ctx context.Context, expected uint64, evidence ReconciledHoldEvidence) error {
+	return r.advance(ctx, expected, func(s CheckpointState) (CheckpointState, error) {
+		return s.FinishRestore(evidence)
+	})
 }
