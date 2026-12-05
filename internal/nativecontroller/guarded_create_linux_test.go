@@ -496,6 +496,11 @@ func (o *guardedOwnerFixture) serve(w http.ResponseWriter, r *http.Request) {
 
 func setupGuardedCreateFixture(t *testing.T, mode string) (testFixture, *guardedOwnerFixture, stockjit.ProtectedBootstrap) {
 	t.Helper()
+	return setupGuardedCreateFixtureWithBudget(t, mode, time.Second)
+}
+
+func setupGuardedCreateFixtureWithBudget(t *testing.T, mode string, terminalBudget time.Duration) (testFixture, *guardedOwnerFixture, stockjit.ProtectedBootstrap) {
+	t.Helper()
 	ctx := context.Background()
 	owner := &guardedOwnerFixture{
 		t:           t,
@@ -660,7 +665,7 @@ func setupGuardedCreateFixture(t *testing.T, mode string) (testFixture, *guarded
 	}
 	cconfig := Configuration{
 		Store: s, Policy: policy, Owner: endpoint, DomainBindingSequence: binding.Sequence,
-		PollInterval: 10 * time.Millisecond, TerminalTimeout: time.Second, RequireOwnerEpoch: true,
+		PollInterval: 10 * time.Millisecond, TerminalTimeout: terminalBudget, RequireOwnerEpoch: true,
 	}
 	coord, err := NewGuarded(ctx, cconfig)
 	if err != nil {
