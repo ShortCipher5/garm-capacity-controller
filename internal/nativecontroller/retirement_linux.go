@@ -77,23 +77,18 @@ func (c *Coordinator) retireStep(ctx context.Context, intent admission.NativeRet
 	if e != nil {
 		return "unknown", ErrUnknown
 	}
-	for _, kind := range []string{"succeeded", "failed", "unknown"} {
-		_, e := c.store.LookupNativeRetirementReceipt(ctx, claim.ID, kind)
-		if e == nil {
-			if kind == "succeeded" {
-				return kind, nil
-			}
-			return kind, ErrUnknown
-		}
-		if !errors.Is(e, sql.ErrNoRows) {
-			return "unknown", ErrUnknown
-		}
-	}
-	savedAccepted, acceptedErr := c.store.LookupNativeRetirementReceipt(ctx, claim.ID, "accepted")
-	haveAccepted := acceptedErr == nil
-	if acceptedErr != nil && !errors.Is(acceptedErr, sql.ErrNoRows) {
+	phase, e := c.store.LookupClaimedNativeRetirementPhase(ctx, intent, claim)
+	if e != nil {
 		return "unknown", ErrUnknown
 	}
+	if kind := phase.Terminal.Record.Outcome; kind != "" {
+		if kind == "succeeded" {
+			return kind, nil
+		}
+		return kind, ErrUnknown
+	}
+	savedAccepted := phase.Accepted
+	haveAccepted := savedAccepted.Record.Outcome == "accepted"
 	wait, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	for {
@@ -114,7 +109,17 @@ func (c *Coordinator) retireStep(ctx context.Context, intent admission.NativeRet
 			}
 		}
 		terminal, te := nativeidentity.ObserveRetirementTerminal(wait, c.owner, claim.ID)
-		if te == nil {
+		if te == nil && !haveAccepted && terminal.Record().Outcome != "unknown" {
+			// The owner can report a terminal result before we have its accepted
+			// receipt. Another reader may already have persisted acceptance.
+			phase, e := c.store.LookupClaimedNativeRetirementPhase(wait, intent, claim)
+			if e != nil {
+				return "unknown", ErrUnknown
+			}
+			savedAccepted = phase.Accepted
+			haveAccepted = savedAccepted.Record.Outcome == "accepted"
+		}
+		if te == nil && (haveAccepted || terminal.Record().Outcome == "unknown") {
 			if e := c.store.RecordNativeRetirementOperation(wait, terminal); e != nil {
 				return "unknown", ErrUnknown
 			}

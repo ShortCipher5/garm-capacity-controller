@@ -148,6 +148,24 @@ func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, jour
 		}
 		return s.RecordNativeRetirementOperation(ctx, o)
 	}
+	assertPhase := func(c NativeRetirementClaim, accepted, terminal string) {
+		t.Helper()
+		phase, e := s.LookupClaimedNativeRetirementPhase(ctx, intent, c)
+		if e != nil || phase.Accepted.Record.Outcome != accepted || phase.Terminal.Record.Outcome != terminal {
+			t.Fatalf("claimed %s phase: accepted=%q terminal=%q err=%v", c.Step, phase.Accepted.Record.Outcome, phase.Terminal.Record.Outcome, e)
+		}
+	}
+	assertPhase(stop, "", "")
+	wrongIntent := intent
+	wrongIntent.ResourceID += "-not-the-original"
+	if phase, e := s.LookupClaimedNativeRetirementPhase(ctx, wrongIntent, stop); !errors.Is(e, ErrRetirementAuthority) || phase.Accepted.Record.Outcome != "" || phase.Terminal.Record.Outcome != "" {
+		t.Fatalf("substituted original intent accepted: %+v, %v", phase, e)
+	}
+	wrongClaim := stop
+	wrongClaim.ID = strings.Repeat("f", 64)
+	if phase, e := s.LookupClaimedNativeRetirementPhase(ctx, intent, wrongClaim); !errors.Is(e, ErrRetirementAuthority) || phase.Terminal.Record.Outcome != "" {
+		t.Fatalf("substituted step claim accepted: %+v, %v", phase, e)
+	}
 	stopID := "44444444-4444-4444-8444-444444444444"
 	if e = record(stop, "succeeded", stopID); e == nil {
 		t.Fatal("terminal without accepted")
@@ -158,9 +176,11 @@ func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, jour
 	if e = record(stop, "accepted", stopID); e != nil {
 		t.Fatal(e)
 	}
+	assertPhase(stop, "accepted", "")
 	if e = record(stop, "succeeded", stopID); e != nil {
 		t.Fatal(e)
 	}
+	assertPhase(stop, "accepted", "succeeded")
 	deleted, e := s.ClaimNativeRetirement(ctx, f.owner, permit, digest, NativeRetireDelete)
 	if e != nil {
 		t.Fatal(e)
@@ -181,6 +201,11 @@ func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, jour
 	if e = record(deleted, terminalOutcome, terminalID); e != nil {
 		t.Fatal(e)
 	}
+	accepted := "accepted"
+	if withoutDeleteAcceptance {
+		accepted = ""
+	}
+	assertPhase(deleted, accepted, terminalOutcome)
 	if terminalOutcome != "succeeded" {
 		if e = record(deleted, "succeeded", deleteID); e == nil {
 			t.Fatal("ambiguous or failed DELETE upgraded")
