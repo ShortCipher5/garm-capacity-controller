@@ -431,8 +431,15 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 			writeError(w, http.StatusConflict, "authority_conflict", "stale generation or invalid operation id")
 			return true
 		}
-		if !scopeAuthorized(act, req.Authority) {
-			writeError(w, http.StatusForbidden, "scope_forbidden", "pool authority not activated")
+		if err := validateGatewayDeleteOperation(act, req); err != nil {
+			switch {
+			case errors.Is(err, ErrForbidden):
+				writeError(w, http.StatusForbidden, "scope_forbidden", "pool authority not activated")
+			case errors.Is(err, admission.ErrTier1OperationConflict):
+				mapAdmissionError(w, err)
+			default:
+				writeError(w, http.StatusBadRequest, "bad_request", "canonical original DELETE handle required")
+			}
 			return true
 		}
 		receipt, blocked, err := ns.DeleteStockProviderWithReason(r.Context(), req.Handle, req.Authority)

@@ -116,14 +116,14 @@ func (b *GatewayStockBridge) DeleteStockProviderWithReason(ctx context.Context, 
 	if !b.AuthorizesStockAuthority(authority) {
 		return gateway.DeletionReceipt{}, gateway.NativeStockBlockedNameFallback, gateway.ErrPolicy
 	}
-	if _, err := stockhandle.Parse(rawHandle); err != nil {
+	opID, err := gatewayDeleteOperationID(authority, rawHandle)
+	if err != nil {
 		return gateway.DeletionReceipt{}, gateway.NativeStockBlockedNameFallback, gateway.ErrPolicy
 	}
 	gen, err := b.activeGeneration(ctx)
 	if err != nil {
 		return gateway.DeletionReceipt{}, gateway.NativeStockBlockedOwnerFence, gateway.ErrUnavailable
 	}
-	opID := DeterministicOperationID("gw-delete", authority.Controller+"\x00"+authority.PoolID+"\x00"+rawHandle)
 	resp, err := b.client.DeleteStockProviderWithReason(ctx, opID, gen, rawHandle, authority)
 	if err != nil {
 		reason := resp.BlockedReason
