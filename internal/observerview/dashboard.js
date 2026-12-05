@@ -155,6 +155,26 @@ function historyRows(data, host) {
   });
 }
 
+// Called only after validation of the bounded v1 response. Compare the
+// adjacent tail receipts, not the last two available values across a hole.
+function pressureHistoryChange(data) {
+  const none = "No comparable consecutive readings.";
+  const before = data.points.at(-2), after = data.points.at(-1);
+  if (!before || !after || !after.hasPredecessor || after.receiptGap || after.bootChanged ||
+      !(Date.parse(after.observedAt) > Date.parse(before.observedAt))) return none;
+  const signed = (n, scaled) => n === 0 ? "0" : (n > 0 ? "+" : "−") + scaled;
+  const labels = ["Available memory", "Memory full pressure", "I/O full pressure"];
+  const deltas = historyFields.flatMap(([key, , divisor], i) => {
+    if (!before[key].available || !after[key].available) return [];
+    const delta = after[key].value - before[key].value;
+    const magnitude = Math.abs(delta) / divisor;
+    const scaled = i === 0 && magnitude > 0 && magnitude < 0.01 ? "<0.01" : magnitude.toFixed(2);
+    const unit = i === 0 ? "MiB" : "percentage points";
+    return [labels[i] + " " + signed(delta, scaled) + " " + unit];
+  });
+  return deltas.length ? "Change since previous receipt: " + deltas.join("; ") + "." : none;
+}
+
 function renderPressureHistoryControl(observed, token, generation) {
   if (observed.host_pressure_history?.version !== 1) return;
   const labels = new Set();
@@ -209,7 +229,8 @@ function renderPressureHistoryControl(observed, token, generation) {
         return;
       }
       if (response.status !== 200) throw new Error("History unavailable.");
-      const rows = historyRows(await response.json(), host);
+      const data = await response.json();
+      const rows = historyRows(data, host);
       if (!current()) return;
       if (!rows.length) {
         status.textContent = "No recorded readings in this window.";
@@ -235,7 +256,7 @@ function renderPressureHistoryControl(observed, token, generation) {
         tbody.append(line);
       }
       table.append(textNode("caption", "Recorded host pressure: " + host), thead, tbody);
-      results.replaceChildren(table);
+      results.replaceChildren(textNode("p", pressureHistoryChange(data)), table);
       results.hidden = false;
       status.textContent = "Recorded readings loaded.";
     } catch {

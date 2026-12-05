@@ -47,7 +47,8 @@ test("capability absence performs no history IO; explicit load sends authenticat
   http[0].resolve(response("node-a"));
   await pending;
   assert.equal(status.textContent,"Recorded readings loaded.");
-  const row=results.children[0].children[2].children[0];
+  assert.equal(results.children[0].textContent,"No comparable consecutive readings.");
+  const row=results.children[1].children[2].children[0];
   assert.deepEqual(row.children.map(cell => cell.textContent),["2026-12-05T00:00:00Z","0","Unavailable","0.5","Reporting gap; Restart"]);
 });
 test("selection and token changes abort/ignore unresolved history", async () => {
@@ -96,4 +97,31 @@ test("a current 401 clears capability and readings; an ordinary 503 does not", a
   assert.equal(get("snapshot").hidden,true);
   assert.equal(results.hidden,true);
   assert.equal(get("status").textContent,"Dashboard token was not accepted.");
+});
+
+test("shows signed adjacent changes without treating measured zero as missing", async () => {
+  const show = async (points) => {
+    const {ctx,get,http}=fixture();
+    ctx.controls(capability,"fixture",0);
+    const [,button,,results]=get("snapshot").children[0].children.slice(1);
+    const pending=button.events.click();
+    http[0].resolve({status:200,json:async()=>({version:1,host:"node-a",points})});
+    await pending;
+    assert.equal(results.hidden,false);
+    return results.children[0].textContent;
+  };
+  const first = {...point(), ioFullAvg10Hundredths:{available:true,value:50}};
+  const second = {...first, observedAt:"2026-12-05T00:00:10Z", receiptGap:false, bootChanged:false,
+    memoryAvailableBytes:{available:true,value:1048576}, ioFullAvg10Hundredths:{available:true,value:0}};
+  assert.equal(await show([first,second]), "Change since previous receipt: Available memory +1.00 MiB; I/O full pressure −0.50 percentage points.");
+  const partial = {...second, memoryAvailableBytes:{available:false,value:0}};
+  assert.equal(await show([first,partial]), "Change since previous receipt: I/O full pressure −0.50 percentage points.");
+  for (const blocked of [{...second,receiptGap:true},{...second,bootChanged:true},
+    {...second,hasPredecessor:false},{...second,observedAt:first.observedAt},
+    {...partial,ioFullAvg10Hundredths:{available:false,value:0}}]) {
+    assert.equal(await show([first,blocked]), "No comparable consecutive readings.");
+  }
+  const middle = {...first, observedAt:"2026-12-05T00:00:05Z",
+    memoryAvailableBytes:{available:false,value:0}, ioFullAvg10Hundredths:{available:false,value:0}};
+  assert.equal(await show([first,middle,second]), "No comparable consecutive readings.");
 });
