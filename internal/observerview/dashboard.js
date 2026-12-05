@@ -75,7 +75,7 @@ function renderHostPressure(observed, requestElapsed) {
     line.textContent = `RAM available ${bytes(p.memoryAvailableBytes)} of ${bytes(p.memoryTotalBytes)}; ` +
       `unreclaimable slab ${bytes(p.slabUnreclaimableBytes)}; full pressure memory ${fullPressure(p, "memory")}; ` +
       `full pressure I/O ${fullPressure(p, "io")}; swap in ${swap(p.swapInPagesPerSecond)}, ` +
-      `out ${swap(p.swapOutPagesPerSecond)}.`;
+      `out ${swap(p.swapOutPagesPerSecond)}. Sample observed at ${new Date(at).toISOString()} (UTC).`;
     const remaining = lifetime - requestElapsed();
     if (!(remaining > 0)) { expire(); return; }
     measurementExpiryChecks.push(() => { if (!(lifetime - requestElapsed() > 0)) expire(); });
