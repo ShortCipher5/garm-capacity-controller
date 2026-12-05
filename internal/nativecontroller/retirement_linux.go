@@ -109,7 +109,17 @@ func (c *Coordinator) retireStep(ctx context.Context, intent admission.NativeRet
 			}
 		}
 		terminal, te := nativeidentity.ObserveRetirementTerminal(wait, c.owner, claim.ID)
-		if te == nil {
+		if te == nil && !haveAccepted && terminal.Record().Outcome != "unknown" {
+			// The owner can report a terminal result before we have its accepted
+			// receipt. Another reader may already have persisted acceptance.
+			phase, e := c.store.LookupClaimedNativeRetirementPhase(wait, intent, claim)
+			if e != nil {
+				return "unknown", ErrUnknown
+			}
+			savedAccepted = phase.Accepted
+			haveAccepted = savedAccepted.Record.Outcome == "accepted"
+		}
+		if te == nil && (haveAccepted || terminal.Record().Outcome == "unknown") {
 			if e := c.store.RecordNativeRetirementOperation(wait, terminal); e != nil {
 				return "unknown", ErrUnknown
 			}
