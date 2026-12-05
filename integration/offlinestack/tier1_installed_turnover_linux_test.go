@@ -87,9 +87,6 @@ type tier1GuardedOwner struct {
 	seq               int
 	dropNextStartACK  bool
 	dropNextDeleteACK bool
-
-	dropNextDeleteAcceptedGET bool
-
 	replacementUUID   map[string]string
 	replacementGen    map[string]string
 	execs             map[string]*tier1ExecState
@@ -99,6 +96,8 @@ type tier1GuardedOwner struct {
 	startCalls        int
 	stopCalls         int
 	deleteCalls       int
+
+	dropNextDeleteAcceptedGET bool
 }
 
 func tier1HexUUID(seq int) string {
