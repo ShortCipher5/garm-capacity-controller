@@ -137,7 +137,7 @@ func (p *PressurePoller) View(ctx context.Context) PressureDashboardView {
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if p.owner == nil || p.owner.Err() != nil {
+	if ctx.Err() != nil || p.owner == nil || p.owner.Err() != nil {
 		return unavailable
 	}
 	if p.held == nil {
