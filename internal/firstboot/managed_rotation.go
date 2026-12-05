@@ -128,12 +128,14 @@ func (s *ManagedRotationService) Close() {
 	s.wg.Wait()
 }
 func (s *ManagedRotationService) Targets(ctx context.Context) ([]ManagedRotationView, error) {
+	// Keep the ledger read and running state in one observation. A worker
+	// clears running only after its last ledger call returns.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	ops, e := s.store.ManagedRotations(ctx)
 	if e != nil {
 		return nil, ErrState
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	out := []ManagedRotationView{}
 	for id, t := range s.targets {
 		v := ManagedRotationView{ID: id, Plan: t.Plan, Digest: ManagedRotationDigest(t.Plan), Running: s.running[id]}
