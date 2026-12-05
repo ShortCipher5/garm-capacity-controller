@@ -30,13 +30,13 @@ type historyMeasurement struct {
 }
 
 type historyPoint struct {
-	ObservedAt                  time.Time          `json:"observedAt"`
-	MemoryAvailableBytes        historyMeasurement `json:"memoryAvailableBytes"`
+	ObservedAt                time.Time          `json:"observedAt"`
+	MemoryAvailableBytes      historyMeasurement `json:"memoryAvailableBytes"`
 	MemoryFullAvg10Hundredths historyMeasurement `json:"memoryFullAvg10Hundredths"`
-	IOFullAvg10Hundredths       historyMeasurement `json:"ioFullAvg10Hundredths"`
-	HasPredecessor              bool               `json:"hasPredecessor"`
-	ReceiptGap                  bool               `json:"receiptGap"`
-	BootChanged                 bool               `json:"bootChanged"`
+	IOFullAvg10Hundredths     historyMeasurement `json:"ioFullAvg10Hundredths"`
+	HasPredecessor            bool               `json:"hasPredecessor"`
+	ReceiptGap                bool               `json:"receiptGap"`
+	BootChanged               bool               `json:"bootChanged"`
 }
 
 type historyResponse struct {
