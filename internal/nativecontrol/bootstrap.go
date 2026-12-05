@@ -113,8 +113,19 @@ func (o *executionOwner) bootstrap(ctx context.Context, permit string) (string, 
 	}
 	o.steps[claim.ID] = execution
 	o.mu.Unlock()
-	observed, e := o.api.DeliverBootstrap(ctx, execution.prepared, resource)
-	if e != nil || !observed.Valid() || observed.ResourceID() != resource {
+	var observed interface {
+		Valid() bool
+		ResourceID() string
+		Digests() [2]protectedboot.File
+	}
+	if e := o.withManagedSurface(ctx, func() error {
+		delivered, err := o.api.DeliverBootstrap(ctx, execution.prepared, resource)
+		if err != nil {
+			return err
+		}
+		observed = delivered
+		return nil
+	}); e != nil || observed == nil || !observed.Valid() || observed.ResourceID() != resource {
 		return claim.ID, ErrControl
 	}
 	actual := observed.Digests()

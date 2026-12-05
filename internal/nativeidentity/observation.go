@@ -63,6 +63,10 @@ type Configuration struct {
 	PolicyDigest    string
 	// DomainID, when configured, forbids enrolling a replacement at that endpoint.
 	DomainID string
+	// ExpectedOwnerEpoch and ExpectedOwnerScope, when configured, bind every
+	// observation and evidence request to the exact live owner process epoch.
+	ExpectedOwnerEpoch string
+	ExpectedOwnerScope string
 }
 
 func Fingerprint(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
@@ -73,7 +77,7 @@ func validHash(s string) bool {
 func validName(s string) bool { return s != "" && len(s) <= 256 && !strings.ContainsAny(s, "\x00\r\n") }
 
 func Observe(ctx context.Context, c Configuration) (Observation, error) {
-	if ctx == nil || ctx.Err() != nil || c.TLS == nil || c.TLS.InsecureSkipVerify || c.TLS.RootCAs == nil || c.TLS.GetClientCertificate != nil || len(c.TLS.Certificates) != 1 || len(c.TLS.Certificates[0].Certificate) == 0 || !validHash(c.OwnerServerLeaf) || !validHash(c.OwnerClientLeaf) || !validHash(c.PolicyDigest) || c.OwnerServerLeaf == c.OwnerClientLeaf || (c.DomainID != "" && !validHash(c.DomainID)) {
+	if ctx == nil || ctx.Err() != nil || c.TLS == nil || c.TLS.InsecureSkipVerify || c.TLS.RootCAs == nil || c.TLS.GetClientCertificate != nil || len(c.TLS.Certificates) != 1 || len(c.TLS.Certificates[0].Certificate) == 0 || !validHash(c.OwnerServerLeaf) || !validHash(c.OwnerClientLeaf) || !validHash(c.PolicyDigest) || c.OwnerServerLeaf == c.OwnerClientLeaf || (c.DomainID != "" && !validHash(c.DomainID)) || !validPinnedEpochConfig(c) {
 		return Observation{}, ErrObservation
 	}
 	u, e := url.Parse(c.Endpoint)
@@ -105,12 +109,13 @@ func Observe(ctx context.Context, c Configuration) (Observation, error) {
 	if e != nil {
 		return Observation{}, ErrObservation
 	}
+	applyExpectedOwnerHeaders(request, c)
 	response, e := client.Do(request)
 	if e != nil {
 		return Observation{}, ErrObservation
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK || response.TLS == nil || !response.TLS.HandshakeComplete {
+	if response.StatusCode != http.StatusOK || response.TLS == nil || !response.TLS.HandshakeComplete || !verifyExpectedOwnerHeaders(response, c) {
 		return Observation{}, ErrObservation
 	}
 	data, e := io.ReadAll(io.LimitReader(response.Body, 16385))

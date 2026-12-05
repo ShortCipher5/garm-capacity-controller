@@ -77,6 +77,19 @@ func nativeStepQuota(t *testing.T, f nativeFixture, c NativeOperationClaim, enve
 	return o
 }
 
+const nativeGeneration = "44444444-4444-4444-8444-444444444444"
+
+func nativeStepIdentity(t *testing.T, f nativeFixture, create, start NativeOperationClaim, envelope NativeExecutionEnvelope, createOp, startOp, resource string) nativeidentity.IdentityObservation {
+	t.Helper()
+	r := nativeidentity.IdentityRecord{PermitID: start.PermitID, EnvelopeDigest: start.EnvelopeDigest, ParentClaimID: start.ParentClaimID, DomainID: envelope.DomainID, PolicyDigest: envelope.PolicyDigest, NativeName: envelope.NativeName, CreateStepClaimID: create.ID, CreateOperationID: createOp, StartStepClaimID: start.ID, StartOperationID: startOp, ResourceID: resource, Generation: nativeGeneration, DatasetGUID: "12345"}
+	f.setEvidence("/v1/native/identities/"+start.ID, r)
+	o, e := nativeidentity.ObserveIdentity(context.Background(), f.evidenceConfig, start.ID)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return o
+}
+
 const nativeCreateOp = "11111111-1111-4111-8111-111111111111"
 const nativeStartOp = "22222222-2222-4222-8222-222222222222"
 const nativeResource = "33333333-3333-4333-8333-333333333333"

@@ -24,8 +24,10 @@ type guestKernel struct {
 	mu                   sync.Mutex
 	owner                *Running
 	pidfd, pidns, cgroup int
+	pidnsDev, pidnsIno   uint64
+	cgroupDev, cgroupIno uint64
 	closed               bool
-	pid                  int
+	pid, reportedPID     int
 }
 type GuestExit struct {
 	observed      time.Time
@@ -48,6 +50,32 @@ func (g GuestKernel) Close() {
 		unix.Close(s.pidns)
 		unix.Close(s.cgroup)
 	}
+}
+
+func (g GuestKernel) PIDNamespaceInode() uint64 {
+	if g.state == nil {
+		return 0
+	}
+	s := g.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0
+	}
+	return s.pidnsIno
+}
+
+func (g GuestKernel) CgroupInode() uint64 {
+	if g.state == nil {
+		return 0
+	}
+	s := g.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0
+	}
+	return s.cgroupIno
 }
 func guestRead(path string, max int64) ([]byte, error) {
 	f, e := os.Open(path)
@@ -181,7 +209,7 @@ func (r *Running) observeGuestCandidate(pid, reported int, pp []int, parent int,
 	if e != nil {
 		return GuestKernel{}, ErrCapsule
 	}
-	s := &guestKernel{owner: r, pid: pid, pidfd: pfd, pidns: -1, cgroup: -1}
+	s := &guestKernel{owner: r, pid: pid, reportedPID: reported, pidfd: pfd, pidns: -1, cgroup: -1}
 	g := GuestKernel{s}
 	good := false
 	defer func() {
@@ -280,10 +308,57 @@ func (r *Running) observeGuestCandidate(pid, reported int, pp []int, parent int,
 	if !sameLimit || readGuestLimits(limitFD, expected) != nil {
 		return GuestKernel{}, ErrCapsule
 	}
+	var nsStat, cgStat unix.Stat_t
+	if unix.Fstat(s.pidns, &nsStat) != nil || nsStat.Ino == 0 || unix.Fstat(s.cgroup, &cgStat) != nil || cgStat.Ino == 0 {
+		return GuestKernel{}, ErrCapsule
+	}
+	s.pidnsDev, s.pidnsIno = nsStat.Dev, nsStat.Ino
+	s.cgroupDev, s.cgroupIno = cgStat.Dev, cgStat.Ino
 	s.originalCgroupPath = link
 	good = true
 	return g, nil
 }
+
+// VerifyRunning checks the current membership of a previously held guest.
+// The reported PID must come from a fresh authenticated state read. This
+// verifies only the held identity now; it cannot fence a later mutation.
+func (g GuestKernel) VerifyRunning(ctx context.Context, reported int) error {
+	if g.state == nil || ctx == nil || ctx.Err() != nil || reported <= 1 {
+		return ErrCapsule
+	}
+	s := g.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.owner == nil || s.reportedPID != reported || s.pid <= 1 ||
+		s.pidnsIno == 0 || s.cgroupIno == 0 ||
+		s.owner.CheckScope(ctx) != nil || !pidLive(s.pidfd) {
+		return ErrCapsule
+	}
+	var nsNow, cgNow unix.Stat_t
+	if unix.Fstat(s.pidns, &nsNow) != nil || nsNow.Dev != s.pidnsDev || nsNow.Ino != s.pidnsIno ||
+		unix.Fstat(s.cgroup, &cgNow) != nil || cgNow.Dev != s.cgroupDev || cgNow.Ino != s.cgroupIno {
+		return ErrCapsule
+	}
+	fd, err := unix.Open(fmt.Sprintf("/proc/%d/ns/pid", s.pid), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return ErrCapsule
+	}
+	defer unix.Close(fd)
+	if !sameFD(fd, s.pidns) {
+		return ErrCapsule
+	}
+	procs, err := readCgroupAt(s.cgroup, "cgroup.procs")
+	if err != nil || !guestHasPID(procs, s.pid) {
+		return ErrCapsule
+	}
+	link, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", s.cgroup))
+	if err != nil || s.originalCgroupPath == "" || link != s.originalCgroupPath ||
+		!pidLive(s.pidfd) || ctx.Err() != nil {
+		return ErrCapsule
+	}
+	return nil
+}
+
 func readCgroupAt(fd int, name string) ([]byte, error) {
 	n, e := unix.Openat(fd, name, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if e != nil {
