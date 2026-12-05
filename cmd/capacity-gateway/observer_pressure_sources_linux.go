@@ -25,13 +25,13 @@ type observerPressureSources struct {
 // handler wiring belongs to this step. Returning a source is not readiness:
 // future runtime authorization still requires independent live evidence.
 func prepareObserverPressureSources(cohorts []observerPressureCohort, reservedSPKIs, reservedAliases []string, resolve sshinventory.KeyResolver) (*observerPressureSources, error) {
-	return prepareObserverPressureSourcesWithHistory(cohorts, reservedSPKIs, reservedAliases, resolve, false)
+	return prepareObserverPressureSourcesWithHistory(cohorts, reservedSPKIs, reservedAliases, resolve, nil, nil)
 }
 
 const observerPressureHistoryRetention = 120
 
 // This opt-in seam is not called by installed startup and publishes no lookup.
-func prepareObserverPressureSourcesWithHistory(cohorts []observerPressureCohort, reservedSPKIs, reservedAliases []string, resolve sshinventory.KeyResolver, captureHistory bool) (*observerPressureSources, error) {
+func prepareObserverPressureSourcesWithHistory(cohorts []observerPressureCohort, reservedSPKIs, reservedAliases []string, resolve sshinventory.KeyResolver, roster observerview.PressureHistoryRoster, epochs map[string]uint64) (*observerPressureSources, error) {
 	frozen, err := freezeObserverPressureCohorts(cohorts, reservedSPKIs, reservedAliases)
 	if err != nil {
 		return nil, err
@@ -44,7 +44,15 @@ func prepareObserverPressureSourcesWithHistory(cohorts []observerPressureCohort,
 	}
 
 	var history *hostpressurehistory.History
-	if captureHistory {
+	if roster != nil || epochs != nil {
+		if roster == nil || len(epochs) != len(frozen) {
+			return nil, gatewayrpc.ErrConfiguration
+		}
+		for _, c := range frozen {
+			if epochs[c.host] == 0 {
+				return nil, gatewayrpc.ErrConfiguration
+			}
+		}
 		history, err = hostpressurehistory.New(len(frozen), observerPressureHistoryRetention)
 		if err != nil {
 			return nil, gatewayrpc.ErrConfiguration
@@ -69,7 +77,7 @@ func prepareObserverPressureSourcesWithHistory(cohorts []observerPressureCohort,
 		}
 		var source *observerview.EnrolledPressureProjection
 		if history != nil {
-			source, err = observerview.NewEnrolledPressureProjectionWithHistory(c.monitoring, review, reader, history)
+			source, err = observerview.NewEnrolledPressureProjectionWithHistory(c.monitoring, review, reader, history, roster, epochs[c.host])
 		} else {
 			source, err = observerview.NewEnrolledPressureProjection(c.monitoring, review, reader)
 		}
