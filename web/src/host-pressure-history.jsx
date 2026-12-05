@@ -16,9 +16,44 @@ export function HostPressureHistory({ points = [] }) {
   const earliest = Math.min(...times);
   const latest = Math.max(...times);
   const x = (time) => earliest === latest ? 160 : 8 + (time - earliest) * 304 / (latest - earliest);
+  const bySeries = series.map(({ segments }) =>
+    new Map(segments.flat().map(({ time, value }) => [time, value])));
+  const rows = new Map();
+  for (const point of points) {
+    const time = typeof point.observedAt === "string" ? Date.parse(point.observedAt) : NaN;
+    if (Number.isFinite(time) && !rows.has(time)) rows.set(time, point);
+  }
   return <section aria-label="Recorded host pressure history">
     <p>Receipt times (UTC). Lines break at missing readings, reporting gaps, and restarts.</p>
     <p>{new Date(earliest).toISOString()} to {new Date(latest).toISOString()}</p>
+    <details>
+      <summary>View recorded readings</summary>
+      <div role="region" aria-label="Scrollable recorded readings" tabIndex={0} style={{ overflowX: "auto" }}>
+        <table>
+          <caption>Recorded host pressure by receipt time</caption>
+          <thead><tr>
+            <th scope="col">Receipt time (UTC)</th>
+            {series.map(({ id }) => <th scope="col" key={id}>{labels[id][0]} ({labels[id][1]})</th>)}
+            <th scope="col">Continuity</th>
+          </tr></thead>
+          <tbody>{Array.from(rows).map(([time, point]) => {
+            const continuity = [
+              point.hasPredecessor !== true && "No prior reading in this window",
+              point.receiptGap && "Reporting gap",
+              point.bootChanged && "Restart",
+            ].filter(Boolean).join("; ");
+            return <tr key={time}>
+              <th scope="row"><time dateTime={new Date(time).toISOString()}>{new Date(time).toISOString()}</time></th>
+              {series.map(({ id }, index) => {
+                const value = bySeries[index].get(time);
+                return <td key={id}>{value === undefined ? "Unavailable" : (value / labels[id][2]).toPrecision(3)}</td>;
+              })}
+              <td>{continuity || "No break flagged"}</td>
+            </tr>;
+          })}</tbody>
+        </table>
+      </div>
+    </details>
     {series.map(({ id, segments }) => {
       const [label, unit, scale] = labels[id];
       const samples = segments.flat();
