@@ -2,10 +2,15 @@ package pressurehold
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3"
 )
 
 type checkpointRead func(context.Context) (EnrollmentCheckpoint, error)
@@ -62,5 +67,48 @@ func TestAdvisoryEnrollmentCheckpoint(t *testing.T) {
 	}
 	if token, err := run(base, base, unavailable); !errors.Is(err, unavailable) || token != ([32]byte{}) {
 		t.Fatal("authority outage yielded a token")
+	}
+}
+
+func TestStoreAdvisoryCheckpointSQLite(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "holds.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s, err := Open(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := strings.Repeat("a", 64)
+	host := RosterHost{"alpha", d}
+	source := checkpointRead(func(context.Context) (EnrollmentCheckpoint, error) {
+		return EnrollmentCheckpoint{[32]byte{1}, 1, []RosterHost{host}}, nil
+	})
+	var zero [32]byte
+	if token, err := s.AdvisoryCheckpoint(ctx, source); !errors.Is(err, ErrUninitialized) || token != zero {
+		t.Fatalf("empty local store yielded checkpoint: %x %v", token, err)
+	}
+	now := time.Unix(1000, 0)
+	if err := s.Latch(ctx, host.Host, 0, d, now); err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.AdvisoryCheckpoint(ctx, source)
+	if err != nil || first == zero {
+		t.Fatalf("committed hold did not yield checkpoint: %x %v", first, err)
+	}
+	later := now.Add(time.Second)
+	if err := s.Recover(ctx, host.Host, 1, d, d, later, later, later.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.AdvisoryCheckpoint(ctx, source)
+	if err != nil || second == zero || second == first {
+		t.Fatalf("committed recovery did not invalidate checkpoint: %x %v", second, err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if token, err := s.AdvisoryCheckpoint(canceled, source); !errors.Is(err, context.Canceled) || token != zero {
+		t.Fatalf("canceled context yielded checkpoint: %x %v", token, err)
 	}
 }
