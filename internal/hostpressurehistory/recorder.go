@@ -38,12 +38,25 @@ func NewRecorder(history *History, config enrolledmonitoring.OptIn,
 	}
 	// Enrollment consists exclusively of string/integer fields. Encode this
 	// fixed struct, not a map or remote identity, and never retain raw pins.
-	encoded, err := json.Marshal(config.Enrollment)
+	scope, err := ScopeForEnrollment(config.Enrollment)
 	if err != nil {
-		return nil, ErrInvalid
+		return nil, err
+	}
+	return &Recorder{gate: gate, history: history, scope: scope, bootID: config.Observer.BootID}, nil
+}
+
+// ScopeForEnrollment derives the opaque storage key only. It does not
+// authenticate the supplied enrollment or authorize reads or writes.
+func ScopeForEnrollment(enrollment enrolledmonitoring.Enrollment) (Scope, error) {
+	if !validID(enrollment.HostID) {
+		return Scope{}, ErrInvalid
+	}
+	encoded, err := json.Marshal(enrollment)
+	if err != nil {
+		return Scope{}, ErrInvalid
 	}
 	digest := sha256.Sum256(append([]byte("garm/host-pressure-history/enrollment/v1\x00"), encoded...))
-	return &Recorder{gate: gate, history: history, scope: Scope{config.Enrollment.HostID, hex.EncodeToString(digest[:])}, bootID: config.Observer.BootID}, nil
+	return Scope{enrollment.HostID, hex.EncodeToString(digest[:])}, nil
 }
 
 // Capture stores only reported values and exact controller receipt time.
