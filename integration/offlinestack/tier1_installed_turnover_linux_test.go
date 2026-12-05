@@ -11,6 +11,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -96,6 +97,13 @@ type tier1GuardedOwner struct {
 	startCalls        int
 	stopCalls         int
 	deleteCalls       int
+	retireReadCounts  tier1RetireReadCounts
+}
+
+// tier1RetireReadCounts tracks only request phases on this synthetic owner.
+type tier1RetireReadCounts struct {
+	StopAccepted, StopTerminal, DeleteAccepted, DeleteTerminal int
+	PhysicalAttempt, PhysicalResponse                          int
 }
 
 func tier1HexUUID(seq int) string {
@@ -479,6 +487,7 @@ func (o *tier1GuardedOwner) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/native/retirement-operations/") {
 		rest := strings.TrimPrefix(r.URL.Path, "/v1/native/retirement-operations/")
 		if strings.HasSuffix(rest, "/physical-proof") {
+			o.retireReadCounts.PhysicalAttempt++
 			claimID := strings.TrimSuffix(rest, "/physical-proof")
 			ch := r.Header.Get(nativeidentity.OwnerEpochChallengeHeader)
 			st := o.byRetireStep[claimID]
@@ -505,6 +514,7 @@ func (o *tier1GuardedOwner) serve(w http.ResponseWriter, r *http.Request) {
 				StorageBackend: "zfs", Dataset: "private/containers/" + p.Envelope.NativeName, DatasetGUID: st.datasetGUID,
 				PIDNamespaceInode: st.pidnsIno, CgroupInode: st.cgroupIno,
 			}
+			o.retireReadCounts.PhysicalResponse++
 			json.NewEncoder(w).Encode(nativeretained.PhysicalProofDescriptor{
 				Version: nativeretained.PhysicalProofVersion, Challenge: ch, IssuedAt: now,
 				OwnerIncarnation: o.incarnation, OwnerScopeSHA256: o.scopeSHA256,
@@ -531,6 +541,15 @@ func (o *tier1GuardedOwner) serve(w http.ResponseWriter, r *http.Request) {
 		if claimID == st.deleteClaim.ID {
 			claim = st.deleteClaim
 			opID = st.deleteOpID
+			if terminal {
+				o.retireReadCounts.DeleteTerminal++
+			} else {
+				o.retireReadCounts.DeleteAccepted++
+			}
+		} else if terminal {
+			o.retireReadCounts.StopTerminal++
+		} else {
+			o.retireReadCounts.StopAccepted++
 		}
 		outcome := "accepted"
 		if terminal {
@@ -1175,10 +1194,27 @@ func TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences(t *testi
 	owner.dropNextDeleteACK = true
 	owner.mu.Unlock()
 
+	releaseStart := time.Now()
 	delRespA, err := rpcClientA.DeleteNativeStockProvider(ctx, gatewayrpc.NativeStockDeletionRequest{
 		Controller: tier1Controller, Handle: handleA.String(), PoolID: tier1PoolA,
 	})
 	if err != nil || delRespA.Outcome != gatewayrpc.OutcomeReleased {
+		elapsed := time.Since(releaseStart)
+		owner.mu.Lock()
+		stopPOST, deletePOST, ackDropArmed := owner.stopCalls, owner.deleteCalls, owner.dropNextDeleteACK
+		reads := owner.retireReadCounts
+		owner.mu.Unlock()
+
+		// Successful runs exercise exactly the original actions and assertions.
+		// Only a failed fixture observes sanitized durable phases; it never retries.
+		diag, cancel := context.WithTimeout(ctx, 5*time.Second)
+		permit := recoveredA.Physical.PermitID
+		stopPhase := tier1FixtureRetirementPhase(diag, store, permit, admission.NativeRetireStop)
+		deletePhase := tier1FixtureRetirementPhase(diag, store, permit, admission.NativeRetireDelete)
+		_, released, releaseErr := store.LookupGuardedOriginalStockRelease(diag, authA, handleA)
+		cancel()
+		t.Logf("synthetic retirement failure: elapsed=%s stop_post=%d delete_post=%d ack_drop_armed=%v reads=%+v stored_stop=%s stored_delete=%s released=%v release_lookup_ok=%v",
+			elapsed, stopPOST, deletePOST, ackDropArmed, reads, stopPhase, deletePhase, released, releaseErr == nil)
 		t.Fatalf("expected OutcomeReleased for drained original A, got %+v (err=%v)", delRespA, err)
 	}
 	if owner.stopCalls != 1 || owner.deleteCalls != 1 {
@@ -1236,4 +1272,24 @@ func TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences(t *testi
 		t.Fatalf("stale A delete replay altered Repo B's charged slot: %+v (err=%v)", snapFinal.Allocated.Global, err)
 	}
 	_ = errors.New
+}
+
+func tier1FixtureRetirementPhase(ctx context.Context, store *admission.SQLiteStore, permit, step string) string {
+	claim, err := store.LookupNativeRetirementClaim(ctx, permit, step)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "no-saved-claim"
+	}
+	if err != nil {
+		return "claim-read-refused"
+	}
+	for _, phase := range []string{"succeeded", "failed", "unknown", "accepted"} {
+		_, err := store.LookupNativeRetirementReceipt(ctx, claim.ID, phase)
+		if err == nil {
+			return phase
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return "receipt-read-refused"
+		}
+	}
+	return "claim-only"
 }
