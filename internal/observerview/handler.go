@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/hostpressurehistory"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
 )
 
@@ -57,13 +58,14 @@ type source struct {
 }
 
 type Handler struct {
-	token          [32]byte
-	stock          StockSource
-	hosts          []source
-	busy           chan struct{}
-	whole          *HeadroomCache
-	reportedPools  *ReportedPoolCache
-	encodePressure func(context.Context, *json.Encoder, Snapshot) error
+	token           [32]byte
+	stock           StockSource
+	hosts           []source
+	busy            chan struct{}
+	whole           *HeadroomCache
+	reportedPools   *ReportedPoolCache
+	encodePressure  func(context.Context, *json.Encoder, Snapshot) error
+	pressureHistory hostpressurehistory.ActiveLookup
 }
 
 var hostID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,62}$`)
@@ -107,7 +109,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if r.URL.RequestURI() != Path {
+	history := h.pressureHistory != nil && r.URL.EscapedPath() == historyPath
+	if !history && r.URL.RequestURI() != Path {
 		http.NotFound(w, r)
 		return
 	}
@@ -121,16 +124,29 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	token := sha256.Sum256([]byte(strings.TrimPrefix(auth[0], "Bearer ")))
+	token           := sha256.Sum256([]byte(strings.TrimPrefix(auth[0], "Bearer ")))
 	if subtle.ConstantTimeCompare(token[:], h.token[:]) != 1 {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
+	}
+	var host string
+	if history {
+		var ok bool
+		host, ok = historyHost(r.URL.RawQuery)
+		if !ok {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 	}
 	select {
 	case h.busy <- struct{}{}:
 		defer func() { <-h.busy }()
 	default:
 		w.WriteHeader(http.StatusTooManyRequests)
+		return
+	}
+	if history {
+		h.servePressureHistory(w, r, host)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
