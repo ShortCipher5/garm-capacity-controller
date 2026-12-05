@@ -129,8 +129,17 @@ func (a *authorizedObserverPressureAddon) attach(handler *observerview.Handler) 
 }
 
 func (a *authorizedObserverPressureAddon) run(shutdown context.Context) {
-	if !a.live() || shutdown == nil || shutdown.Err() != nil {
+	owner, release, ok := a.ownerContext(shutdown)
+	if !ok {
 		return
+	}
+	defer release()
+	a.addon.run(owner)
+}
+
+func (a *authorizedObserverPressureAddon) ownerContext(shutdown context.Context) (context.Context, func(), bool) {
+	if !a.live() || shutdown == nil || shutdown.Err() != nil {
+		return nil, nil, false
 	}
 	// Use the authority as parent, so withdrawal or its earlier deadline
 	// immediately cancels poller ownership. Shutdown relays cancellation
@@ -141,10 +150,13 @@ func (a *authorizedObserverPressureAddon) run(shutdown context.Context) {
 	}
 	owner, cancel := context.WithDeadline(a.authority, deadline)
 	stop := context.AfterFunc(shutdown, cancel)
-	defer stop()
-	defer cancel()
-	if shutdown.Err() != nil || owner.Err() != nil {
-		return
+	release := func() {
+		stop()
+		cancel()
 	}
-	a.addon.run(owner)
+	if shutdown.Err() != nil || owner.Err() != nil {
+		release()
+		return nil, nil, false
+	}
+	return owner, release, true
 }
