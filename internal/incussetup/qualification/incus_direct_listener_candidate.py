@@ -136,15 +136,25 @@ def observation(directory, proc, binary):
                   "unexpected trusted Incus API identity")
             check(os.path.samestat(before, target.lstat()) and core_running(proc, peerfd, binary, start)
                   and os.path.samestat(_BINARY.lstat(), binary), "listener or daemon changed during observation")
-            try:
-                stream.recv(1, socket.MSG_DONTWAIT | socket.MSG_PEEK)
-            except BlockingIOError:
-                pass
-            else:
-                raise RuntimeError("expected live idle held API stream")
+            require_idle_stream(stream)
             yield stream, peerfd, (proc.pid, start)
         finally:
             os.close(peerfd)
+
+
+def require_idle_stream(stream):
+    # Timeout-mode sockets can pre-poll in CPython even with MSG_DONTWAIT.
+    # Change the socket mode itself for this one peek, never consume data.
+    timeout = stream.gettimeout()
+    stream.setblocking(False)
+    try:
+        try:
+            stream.recv(1, socket.MSG_PEEK)
+        except BlockingIOError:
+            return
+        raise RuntimeError("expected live idle held API stream")
+    finally:
+        stream.settimeout(timeout)
 
 
 def core_running(proc, peerfd, binary, start):
