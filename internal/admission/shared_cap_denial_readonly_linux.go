@@ -43,12 +43,31 @@ type SharedGroupCapReadOnlyObservation struct {
 // before this observation runs. expectedOccupyingRequestKey must be the exact
 // charged reservation request_key (never a runner name or dispatch permit ID).
 func (s *SQLiteStore) ObserveSharedGroupCapDenialReadOnly(ctx context.Context, candidate BrokerGrantSpec, policyRevision, decisionSequence int64, expectedOccupyingRequestKey string) (SharedGroupCapReadOnlyObservation, bool, error) {
+	return s.observeSharedGroupCapDenialReadOnly(ctx, candidate, policyRevision, decisionSequence, expectedOccupyingRequestKey, "")
+}
+
+// ObserveSharedGroupCapDenialForLineage additionally requires the independently
+// pinned active v33 lineage in the very read transaction that produces the
+// observation. It does not qualify the installed build or detect a restored
+// copy of the same lineage.
+func (s *SQLiteStore) ObserveSharedGroupCapDenialForLineage(ctx context.Context, candidate BrokerGrantSpec, policyRevision, decisionSequence int64, expectedOccupyingRequestKey, expectedLineageID string) (SharedGroupCapReadOnlyObservation, bool, error) {
+	if !nonZeroDigest(expectedLineageID) {
+		return SharedGroupCapReadOnlyObservation{}, false, ErrTier1WriterAuthority
+	}
+	return s.observeSharedGroupCapDenialReadOnly(ctx, candidate, policyRevision, decisionSequence, expectedOccupyingRequestKey, expectedLineageID)
+}
+
+func (s *SQLiteStore) observeSharedGroupCapDenialReadOnly(ctx context.Context, candidate BrokerGrantSpec, policyRevision, decisionSequence int64, expectedOccupyingRequestKey, expectedLineageID string) (SharedGroupCapReadOnlyObservation, bool, error) {
 	if s == nil || ctx == nil || ctx.Err() != nil {
 		return SharedGroupCapReadOnlyObservation{}, false, ErrBrokerGrant
 	}
 	var out SharedGroupCapReadOnlyObservation
 	var denied bool
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		if expectedLineageID != "" && (!s.ActiveTier1WriterBound() || s.runtimeID != expectedLineageID ||
+			sqliteRuntimeIdentity(tx.QueryRow, expectedLineageID) != nil) {
+			return ErrTier1WriterAuthority
+		}
 		if err := s.requireBrokerAuthority(tx); err != nil {
 			return err
 		}

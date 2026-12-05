@@ -366,7 +366,7 @@ func printJSON(out io.Writer, v any) error {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: capacity-tier1-writer <serve|status|pause|resume|fence|prepare-handover|commit-handover> [flags]")
+		return errors.New("usage: capacity-tier1-writer <serve|status|observe-cap-denial|pause|resume|fence|prepare-handover|commit-handover> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("capacity-tier1-writer "+sub, flag.ContinueOnError)
@@ -401,6 +401,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		return serveWriterWithListener(ctx, cfg, listener)
+
+	case "observe-cap-denial":
+		return runObserveCapDenial(ctx, fs, args[1:], stdout)
 
 	case "status":
 		cfgPath := fs.String("config", "", "private operator client configuration file")
