@@ -66,14 +66,27 @@ func observerModeSelection(flags *flag.FlagSet, path string) (selected, valid bo
 	return selected, selected && !mixed && strings.TrimSpace(path) != ""
 }
 
-func runObserverDashboard(ctx context.Context, configPath string) error {
-	raw, err := securefiles.Read(configPath, 1<<20)
+const maxObserverDashboardConfigBytes = 1 << 20
+
+// readObserverDashboardConfigSnapshot owns the bounded bytes from one
+// protected read. The ordinary decoder and optional authorization digest
+// consume those same exact bytes; parsed configuration is never rehashed.
+func readObserverDashboardConfigSnapshot(path string) (observerDashboardConfig, [sha256.Size]byte, error) {
+	raw, err := securefiles.Read(path, maxObserverDashboardConfigBytes)
 	if err != nil {
-		return err
+		return observerDashboardConfig{}, [sha256.Size]byte{}, err
 	}
 	var c observerDashboardConfig
 	if gatewayrpc.Decode(bytes.NewReader(raw), &c) != nil {
-		return gatewayrpc.ErrConfiguration
+		return observerDashboardConfig{}, [sha256.Size]byte{}, gatewayrpc.ErrConfiguration
+	}
+	return c, sha256.Sum256(raw), nil
+}
+
+func runObserverDashboard(ctx context.Context, configPath string) error {
+	c, _, err := readObserverDashboardConfigSnapshot(configPath)
+	if err != nil {
+		return err
 	}
 	return serveObserverDashboard(ctx, c, nil)
 }
