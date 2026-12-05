@@ -7,6 +7,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hosthealth"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/hostpressurehistory"
 )
 
 const maxSafePressureInteger = 1<<53 - 1
@@ -29,9 +30,24 @@ type EnrolledPressureProjection struct {
 	projection *enrolledmonitoring.Projection
 	gate       *enrolledmonitoring.Gate[hosthealth.HostPressureWireV1]
 	poller     *PressurePoller
+	history    *hostpressurehistory.History
+	historyScope hostpressurehistory.Scope
 }
 
 func NewEnrolledPressureProjection(config enrolledmonitoring.OptIn, projection *enrolledmonitoring.Projection, sampler enrolledmonitoring.Sampler[hosthealth.HostPressureWireV1]) (*EnrolledPressureProjection, error) {
+	return newEnrolledPressureProjection(config, projection, sampler, nil)
+}
+
+// NewEnrolledPressureProjectionWithHistory records the already accepted
+// sample in a bounded store. It publishes no reader or current authority.
+func NewEnrolledPressureProjectionWithHistory(config enrolledmonitoring.OptIn, projection *enrolledmonitoring.Projection, sampler enrolledmonitoring.Sampler[hosthealth.HostPressureWireV1], history *hostpressurehistory.History) (*EnrolledPressureProjection, error) {
+	if history == nil {
+		return nil, enrolledmonitoring.ErrUnavailable
+	}
+	return newEnrolledPressureProjection(config, projection, sampler, history)
+}
+
+func newEnrolledPressureProjection(config enrolledmonitoring.OptIn, projection *enrolledmonitoring.Projection, sampler enrolledmonitoring.Sampler[hosthealth.HostPressureWireV1], history *hostpressurehistory.History) (*EnrolledPressureProjection, error) {
 	if projection == nil || !hostID.MatchString(config.Enrollment.HostID) {
 		return nil, enrolledmonitoring.ErrUnavailable
 	}
@@ -39,7 +55,13 @@ func NewEnrolledPressureProjection(config enrolledmonitoring.OptIn, projection *
 	if err != nil {
 		return nil, err
 	}
-	s := &EnrolledPressureProjection{config: config, projection: projection, gate: gate}
+	s := &EnrolledPressureProjection{config: config, projection: projection, gate: gate, history: history}
+	if history != nil {
+		s.historyScope, err = hostpressurehistory.ScopeForEnrollment(config.Enrollment)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// Initialize once before publishing s; concurrent constructors never race.
 	s.poller = &PressurePoller{&pressurePollState{source: s}}
 	return s, nil
@@ -130,6 +152,25 @@ func (s *EnrolledPressureProjection) Capture(ctx context.Context) (*HeldPressure
 	lease = pressureLeaseAt(start, before.IncusAt, before.ObserverAt, after.IncusAt, after.ObserverAt)
 	if !lease.current(now) {
 		return nil, enrolledmonitoring.ErrUnavailable
+	}
+	if s.history != nil && ctx.Err() == nil {
+		// Preserve raw integer values and the exact gate receipt. The append
+		// is historical and is not atomic with subsequent lease withdrawal.
+		// A retention failure never changes the live display's acceptance.
+		w := sample.Value
+		o := hostpressurehistory.Observation{BootID: w.BootID, ObservedAt: sample.ObservedAt}
+		if w.MemoryAvailableBytes != nil {
+			o.MemoryAvailableBytes = hostpressurehistory.Measurement{Available: true, Value: *w.MemoryAvailableBytes}
+		}
+		if w.MemoryFull != nil {
+			o.MemoryFullAvg10Hundredths = hostpressurehistory.Measurement{Available: true, Value: uint64(w.MemoryFull.Avg10Hundredths)}
+		}
+		if w.IOFull != nil {
+			o.IOFullAvg10Hundredths = hostpressurehistory.Measurement{Available: true, Value: uint64(w.IOFull.Avg10Hundredths)}
+		}
+		if o.MemoryAvailableBytes.Available || o.MemoryFullAvg10Hundredths.Available || o.IOFullAvg10Hundredths.Available {
+			_ = s.history.Record(s.historyScope, o)
+		}
 	}
 	return &HeldPressure{s, before.Generation, sample.ObservedAt, lease, readings}, nil
 }
