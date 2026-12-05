@@ -339,7 +339,6 @@ func nativeRetirementReceipt(tx *sql.Tx, id, kind string) (NativeRetirementRecei
 	if e != nil {
 		return v, e
 	}
-	operation, domain := v.Record.OperationID, v.Record.DomainID
 	c, e := nativeRetirementClaim(tx, id)
 	if e != nil {
 		return v, e
@@ -356,6 +355,14 @@ func nativeRetirementReceipt(tx *sql.Tx, id, kind string) (NativeRetirementRecei
 	if e != nil {
 		return v, e
 	}
+	return validateNativeRetirementReceipt(tx, v, c, intent, binding, kind)
+}
+
+// validateNativeRetirementReceipt checks an already decoded and audited row
+// against provenance independently verified in this same transaction.
+func validateNativeRetirementReceipt(tx *sql.Tx, v NativeRetirementReceipt, c NativeRetirementClaim, intent NativeRetirementIntent, binding NativeDomainBinding, kind string) (NativeRetirementReceipt, error) {
+	id := c.ID
+	operation, domain := v.Record.OperationID, v.Record.DomainID
 	if !nativeRetirementMatches(v.Record, c, intent) || v.OwnerServerLeaf != binding.Spec.OwnerServerLeaf || v.ObservedAt.Before(c.ClaimedAt) {
 		return v, ErrRetirementAuthority
 	}
@@ -426,7 +433,12 @@ func (s *SQLiteStore) RecordNativeRetirementOperation(ctx context.Context, o nat
 		}
 		stage = retirementdiag.LedgerPrior
 		for _, kind := range []string{"accepted", "succeeded", "failed", "unknown"} {
-			old, e := nativeRetirementReceipt(tx, c.ID, kind)
+			old, e := nativeRetirementReceiptRow(tx, c.ID, kind)
+			if e == nil {
+				// No writes have happened yet; reuse the exact canonical claim,
+				// intent and domain just checked in this immediate transaction.
+				old, e = validateNativeRetirementReceipt(tx, old, c, v, domain, kind)
+			}
 			if e == nil {
 				if kind == r.Outcome {
 					if old.Record != r {
