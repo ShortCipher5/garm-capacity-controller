@@ -48,16 +48,20 @@ func TestRestartAndRecoveryAudit(t *testing.T) {
 		t.Fatalf("%+v %v", v, err)
 	}
 	future := now.Add(time.Second)
-	if err := s.Recover(ctx, host, 1, b, actor, future, future); !errors.Is(err, ErrInvalid) {
+	if err := s.Recover(ctx, host, 1, b, actor, future, future, future); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
-	if err := s.Recover(ctx, host, 1, a, actor, now, future); !errors.Is(err, ErrConflict) {
+	if err := s.Recover(ctx, host, 1, a, actor, now, now, future); !errors.Is(err, ErrConflict) {
 		t.Fatal(err)
+	}
+	captured := now.Add(time.Millisecond)
+	if err := s.Recover(ctx, host, 1, b, actor, captured, now, future); !errors.Is(err, ErrConflict) {
+		t.Fatalf("pre-hold capture: %v", err)
 	}
 	var wg sync.WaitGroup
 	results := make(chan error, 2)
 	for range 2 {
-		wg.Go(func() { results <- s.Recover(ctx, host, 1, b, actor, now, future) })
+		wg.Go(func() { results <- s.Recover(ctx, host, 1, b, actor, captured, captured, future) })
 	}
 	wg.Wait()
 	close(results)
@@ -83,8 +87,11 @@ func TestRestartAndRecoveryAudit(t *testing.T) {
 	if err = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM advisory_pressure_hold_v1`).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("count=%d err=%v", count, err)
 	}
-	if err := s.Latch(ctx, host, 2, a, now); !errors.Is(err, ErrConflict) {
+	if err := s.Latch(ctx, host, 2, a, future); !errors.Is(err, ErrConflict) {
 		t.Fatal(err)
+	}
+	if err := s.Recover(ctx, host, maxRevisions, b, actor, captured, captured, future); !errors.Is(err, ErrRetentionLimit) {
+		t.Fatalf("retention cap: %v", err)
 	}
 	if _, err := s.Current(ctx, "other-host"); !errors.Is(err, ErrUninitialized) {
 		t.Fatal(err)
