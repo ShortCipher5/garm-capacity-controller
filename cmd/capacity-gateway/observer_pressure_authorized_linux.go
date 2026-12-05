@@ -45,7 +45,11 @@ var _ observerPressureAddon = (*authorizedObserverPressureAddon)(nil)
 // and role-file snapshots to their approval epoch. Omission stays dormant.
 // The caller may not mutate the bundle while preparation is in progress.
 func prepareAuthorizedObserverPressurePilot(raw []byte, bundle *observerPressurePilotApprovalBundle) (*authorizedObserverPressureAddon, error) {
-	if bundle == nil && len(raw) == 0 {
+	return prepareAuthorizedObserverPressurePilotWithPublisher(raw, bundle, "")
+}
+
+func prepareAuthorizedObserverPressurePilotWithPublisher(raw []byte, bundle *observerPressurePilotApprovalBundle, publisherPin string) (*authorizedObserverPressureAddon, error) {
+	if bundle == nil && len(raw) == 0 && publisherPin == "" {
 		return nil, nil
 	}
 	bad := gatewayrpc.ErrConfiguration
@@ -79,11 +83,35 @@ func prepareAuthorizedObserverPressurePilot(raw []byte, bundle *observerPressure
 	files.reviewers = slices.Clone(files.reviewers)
 	approved.sshKeys = maps.Clone(approved.sshKeys)
 	approved.reviewers = maps.Clone(approved.reviewers)
-	addon, err := prepareObserverPressurePilotFromFiles(cohorts, bundle.reservations.pins, bundle.reservations.aliases, &files, &approved)
+	reservedPins, err := reserveObserverPressurePublisher(cohorts, bundle.reservations.pins, publisherPin)
+	if err != nil {
+		return nil, bad
+	}
+	addon, err := prepareObserverPressurePilotFromFiles(cohorts, reservedPins, bundle.reservations.aliases, &files, &approved)
 	if err != nil || addon == nil || !observerPressureAuthorityLive(authority) || !time.Now().Before(expiry) {
 		return nil, bad
 	}
 	return &authorizedObserverPressureAddon{addon: addon, authority: authority, expiry: expiry}, nil
+}
+
+// The publisher pin is deliberately deny-only. Legacy Incus-role exemptions
+// are not applicable to an independent deployment signer. The existing role
+// preparation also compares this pin against SSH, review signing and the
+// approved reviewer TLS server/client SPKIs before preparing transports.
+func reserveObserverPressurePublisher(cohorts []observerPressureCohort, pins []string, publisherPin string) ([]string, error) {
+	if publisherPin == "" {
+		return pins, nil
+	}
+	if !observerPressurePin(publisherPin) || slices.Contains(pins, publisherPin) || len(pins) >= maxObserverPressureReserved {
+		return nil, gatewayrpc.ErrConfiguration
+	}
+	for _, c := range cohorts {
+		e := c.monitoring.Enrollment
+		if e.DaemonSPKISHA256 == publisherPin || e.IncusClientSPKISHA256 == publisherPin {
+			return nil, gatewayrpc.ErrConfiguration
+		}
+	}
+	return append(slices.Clone(pins), publisherPin), nil
 }
 
 func observerPressureAuthorityLive(ctx context.Context) bool {

@@ -22,11 +22,8 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
 
-func TestAuthorizedObserverPressurePreparationComposesExactDormantInputs(t *testing.T) {
-	if prepared, err := prepareAuthorizedObserverPressurePilot(nil, nil); prepared != nil || err != nil {
-		t.Fatal("default reached pilot preparation")
-	}
-
+func observerPressurePreparedBundleFixture(t *testing.T) ([]byte, *observerPressurePilotApprovalBundle, context.CancelFunc, time.Time) {
+	t.Helper()
 	dir := t.TempDir()
 	write := func(name string, body []byte) (string, [sha256.Size]byte) {
 		t.Helper()
@@ -47,7 +44,7 @@ func TestAuthorizedObserverPressurePreparationComposesExactDormantInputs(t *test
 	c := observerPressureFixture(t, "east", "192.0.2.10", 10)
 	ref := c.transport.Target.CredentialRef
 	authority, withdraw := context.WithCancel(t.Context())
-	defer withdraw()
+	t.Cleanup(withdraw)
 	sshPath, sshDigest := write("pressure-key", key(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{12}, ed25519.SeedSize))))
 	bundle := &observerPressurePilotApprovalBundle{
 		authority: authority, hosts: []string{c.host},
@@ -96,6 +93,14 @@ func TestAuthorizedObserverPressurePreparationComposesExactDormantInputs(t *test
 			EnrollmentReviewer: c.enrollmentReviewer, ObserverReviewer: c.observerReviewer}},
 	})
 	bundle.digest = sha256.Sum256(raw)
+	return raw, bundle, withdraw, expiry
+}
+
+func TestAuthorizedObserverPressurePreparationComposesExactDormantInputs(t *testing.T) {
+	if prepared, err := prepareAuthorizedObserverPressurePilot(nil, nil); prepared != nil || err != nil {
+		t.Fatal("default reached pilot preparation")
+	}
+	raw, bundle, withdraw, expiry := observerPressurePreparedBundleFixture(t)
 	prepared, err := prepareAuthorizedObserverPressurePilot(raw, bundle)
 	if err != nil || prepared == nil || !prepared.expiry.Equal(expiry) || !prepared.live() {
 		t.Fatalf("valid dormant pilot failed: %v", err)
