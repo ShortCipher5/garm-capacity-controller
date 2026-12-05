@@ -192,19 +192,19 @@ func TestReviewedPressureCycleSerialAndClearsOnFailure(t *testing.T) {
 	}
 	poller.runCycle(ctx, func(ctx context.Context) bool {
 		if refreshes == 1 {
-			if samples != 1 || poller.View(ctx).Status != "current" {
+			if samples != 1 || poller.View(ctx).Stage != PressureCurrent {
 				t.Fatal("approved refresh did not publish the capture")
 			}
 			return true
 		}
-		if samples != 1 || poller.View(ctx).Status != "unavailable" {
+		if samples != 1 || poller.View(ctx).Stage != PressureReviewUnavailable {
 			t.Fatal("failed refresh kept readings or triggered a capture")
 		}
 		return false
 	}, func(ctx context.Context) error {
 		refreshes++
 		events = append(events, "refresh")
-		if poller.View(ctx).Status != "unavailable" {
+		if waiting := poller.View(ctx); waiting.Status != "unavailable" || waiting.Stage != PressureAwaitingReview || waiting.Readings != nil {
 			t.Fatal("old reading visible during refresh")
 		}
 		if refreshes == 1 {
@@ -214,7 +214,55 @@ func TestReviewedPressureCycleSerialAndClearsOnFailure(t *testing.T) {
 		return errors.New("review refused")
 	})
 	if len(events) != 3 || events[0] != "refresh" || events[1] != "capture" || events[2] != "refresh" ||
-		poller.View(ctx).Status != "unavailable" {
+		poller.View(ctx).Status != "unavailable" || poller.View(ctx).Stage != "" {
 		t.Fatalf("unexpected reviewed pressure lifecycle: %v", events)
+	}
+}
+
+func TestReviewedPressureTriageConcurrentCancellation(t *testing.T) {
+	opt, review, approve := pressureProjectionReview(t)
+	started := make(chan struct{})
+	release := make(chan struct{}, 1)
+	defer func() { release <- struct{}{} }()
+	source, err := NewEnrolledPressureProjection(opt, review, pressureProjectionSampler(func(context.Context) (enrolledmonitoring.Sample[hosthealth.HostPressureWireV1], error) {
+		close(started)
+		<-release
+		return enrolledmonitoring.Sample[hosthealth.HostPressureWireV1]{}, errors.New("private file path")
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	poller, err := NewPressurePoller(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		poller.runCycle(ctx, func(context.Context) bool { return false }, func(context.Context) error {
+			approve()
+			return nil
+		})
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("capture did not start")
+	}
+	view := poller.View(t.Context())
+	cancel()
+	release <- struct{}{}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("canceled worker did not finish")
+	}
+	if view.Stage != PressureAwaitingCapture || view.Status != "unavailable" || view.Readings != nil {
+		t.Fatalf("uncommitted sample leaked during capture: %+v", view)
+	}
+	if view := poller.View(t.Context()); view.Stage != "" || view.Status != "unavailable" || view.Readings != nil {
+		t.Fatalf("cancelled capture published a stage or reading: %+v", view)
 	}
 }
