@@ -87,6 +87,9 @@ type tier1GuardedOwner struct {
 	seq               int
 	dropNextStartACK  bool
 	dropNextDeleteACK bool
+
+	dropNextDeleteAcceptedGET bool
+
 	replacementUUID   map[string]string
 	replacementGen    map[string]string
 	execs             map[string]*tier1ExecState
@@ -531,6 +534,11 @@ func (o *tier1GuardedOwner) serve(w http.ResponseWriter, r *http.Request) {
 		if claimID == st.deleteClaim.ID {
 			claim = st.deleteClaim
 			opID = st.deleteOpID
+			if !terminal && o.dropNextDeleteAcceptedGET {
+				o.dropNextDeleteAcceptedGET = false
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 		}
 		outcome := "accepted"
 		if terminal {
@@ -1173,6 +1181,7 @@ func TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences(t *testi
 	owner.mu.Lock()
 	delete(owner.replacementUUID, recoveredA.Physical.PermitID)
 	owner.dropNextDeleteACK = true
+	owner.dropNextDeleteAcceptedGET = true
 	owner.mu.Unlock()
 
 	delRespA, err := rpcClientA.DeleteNativeStockProvider(ctx, gatewayrpc.NativeStockDeletionRequest{
