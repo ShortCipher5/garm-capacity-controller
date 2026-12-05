@@ -13,8 +13,9 @@ import (
 // projection is the exact same object consulted by that host's sampler gate.
 // These objects have no valid challenge or issued lease at construction.
 type observerPressureSources struct {
-	runtime *observerPressureRuntime
-	reviews map[string]*enrolledmonitoring.Projection
+	runtime              *observerPressureRuntime
+	reviews              map[string]*enrolledmonitoring.Projection
+	reviewerReservedPins map[string]bool
 }
 
 // prepareObserverPressureSources composes already-reviewed static settings.
@@ -37,7 +38,18 @@ func prepareObserverPressureSources(cohorts []observerPressureCohort, reservedSP
 	hosts := make([]string, 0, len(frozen))
 	sources := make(map[string]*observerview.EnrolledPressureProjection, len(frozen))
 	reviews := make(map[string]*enrolledmonitoring.Projection, len(frozen))
+	reviewerReservedPins := make(map[string]bool, len(reservedSPKIs)+6*len(frozen))
+	for _, pin := range reservedSPKIs {
+		reviewerReservedPins[pin] = true
+	}
 	for _, c := range frozen {
+		for _, pin := range []string{
+			c.monitoring.Enrollment.DaemonSPKISHA256, c.monitoring.Enrollment.IncusClientSPKISHA256,
+			c.monitoring.Observer.ServerSPKISHA256, c.monitoring.Observer.ClientSPKISHA256,
+			observerPressureReviewerPin(c.enrollmentReviewer), observerPressureReviewerPin(c.observerReviewer),
+		} {
+			reviewerReservedPins[pin] = true
+		}
 		client, err := sshinventory.NewPressureClient(c.transport, resolve)
 		if err != nil {
 			return nil, gatewayrpc.ErrConfiguration
@@ -61,5 +73,5 @@ func prepareObserverPressureSources(cohorts []observerPressureCohort, reservedSP
 	if err != nil {
 		return nil, gatewayrpc.ErrConfiguration
 	}
-	return &observerPressureSources{runtime: runtime, reviews: reviews}, nil
+	return &observerPressureSources{runtime: runtime, reviews: reviews, reviewerReservedPins: reviewerReservedPins}, nil
 }
