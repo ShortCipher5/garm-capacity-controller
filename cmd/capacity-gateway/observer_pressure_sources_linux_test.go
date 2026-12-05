@@ -89,7 +89,11 @@ func TestPrepareObserverPressureHistoryRemainsDormant(t *testing.T) {
 	if err != nil || set == nil || set.history != nil {
 		t.Fatal("history is not off by default")
 	}
-	set, err = prepareObserverPressureSourcesWithHistory([]observerPressureCohort{cohort}, nil, nil, resolve, true)
+	set, err = prepareObserverPressureSourcesWithHistory([]observerPressureCohort{cohort}, nil, nil, resolve,
+		func(context.Context, string) (enrolledmonitoring.Enrollment, uint64, error) {
+			t.Fatal("preparation called the roster")
+			return enrolledmonitoring.Enrollment{}, 0, nil
+		}, map[string]uint64{"east": 7})
 	if err != nil || set == nil || set.history == nil || set.runtime.started.Load() {
 		t.Fatalf("opt-in preparation not dormant: %v", err)
 	}
