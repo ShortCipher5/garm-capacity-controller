@@ -26,12 +26,13 @@ type PressureDashboardView struct {
 // review to a same-session sampler and owns its one pressure poller. Neither
 // construction nor rendering starts a goroutine or a remote acquisition.
 type EnrolledPressureProjection struct {
-	config       enrolledmonitoring.OptIn
-	projection   *enrolledmonitoring.Projection
-	gate         *enrolledmonitoring.Gate[hosthealth.HostPressureWireV1]
-	poller       *PressurePoller
-	history      *hostpressurehistory.History
-	historyScope hostpressurehistory.Scope
+	config        enrolledmonitoring.OptIn
+	projection    *enrolledmonitoring.Projection
+	gate          *enrolledmonitoring.Gate[hosthealth.HostPressureWireV1]
+	poller        *PressurePoller
+	history       *hostpressurehistory.History
+	historyScope  hostpressurehistory.Scope
+	historyReader *hostpressurehistory.Recorder
 }
 
 func NewEnrolledPressureProjection(config enrolledmonitoring.OptIn, projection *enrolledmonitoring.Projection, sampler enrolledmonitoring.Sampler[hosthealth.HostPressureWireV1]) (*EnrolledPressureProjection, error) {
@@ -61,10 +62,39 @@ func newEnrolledPressureProjection(config enrolledmonitoring.OptIn, projection *
 		if err != nil {
 			return nil, err
 		}
+		s.historyReader, err = hostpressurehistory.NewScopedReader(history, s.historyScope)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// Initialize once before publishing s; concurrent constructors never race.
 	s.poller = &PressurePoller{&pressurePollState{source: s}}
 	return s, nil
+}
+
+// PressureHistoryRoster resolves the exact current enrollment and its
+// deployment-owned generation. It must fail on uncertainty or revocation and
+// must never reuse a generation across replacement, revocation, or restore.
+type PressureHistoryRoster func(context.Context, string) (enrolledmonitoring.Enrollment, uint64, error)
+
+// ActiveHistoryLookup does not publish a route or grant authority. Its caller
+// must supply a trusted read-time roster, not the captured review generation
+// or the startup configuration. ReadActiveProjection brackets the history
+// read by invoking this lookup again after collecting the rows.
+func (s *EnrolledPressureProjection) ActiveHistoryLookup(current PressureHistoryRoster) hostpressurehistory.ActiveLookup {
+	if s == nil || s.historyReader == nil || current == nil {
+		return nil
+	}
+	return func(ctx context.Context, host string) (hostpressurehistory.ActiveBinding, error) {
+		if ctx == nil || ctx.Err() != nil || host != s.config.Enrollment.HostID {
+			return hostpressurehistory.ActiveBinding{}, hostpressurehistory.ErrInactive
+		}
+		enrollment, generation, err := current(ctx, host)
+		if err != nil || ctx.Err() != nil || generation == 0 || enrollment != s.config.Enrollment {
+			return hostpressurehistory.ActiveBinding{}, hostpressurehistory.ErrInactive
+		}
+		return hostpressurehistory.ActiveBinding{Scope: s.historyScope, Generation: generation, Recorder: s.historyReader}, nil
+	}
 }
 
 // HeldPressure can only be populated by Capture. Its retained data neither
