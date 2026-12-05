@@ -133,8 +133,26 @@ func observerPressureReviewerRoots(raw []byte) ([][]byte, error) {
 		if len(roots) >= 8 || !bytes.HasPrefix(raw, []byte("-----BEGIN CERTIFICATE-----")) {
 			return nil, gatewayrpc.ErrConfiguration
 		}
-		block, rest := pem.Decode(raw)
-		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+		// pem.Decode searches forward after malformed input. First isolate
+		// exactly one stanza; a nested BEGIN must never be skipped.
+		const end = "\n-----END CERTIFICATE-----"
+		i := bytes.Index(raw, []byte(end))
+		if i < 0 || bytes.Contains(raw[1:i], []byte("-----BEGIN ")) {
+			return nil, gatewayrpc.ErrConfiguration
+		}
+		endOffset := i + len(end)
+		if endOffset < len(raw) {
+			switch {
+			case raw[endOffset] == '\n':
+				endOffset++
+			case bytes.HasPrefix(raw[endOffset:], []byte("\r\n")):
+				endOffset += 2
+			default:
+				return nil, gatewayrpc.ErrConfiguration
+			}
+		}
+		block, unconsumed := pem.Decode(raw[:endOffset])
+		if block == nil || len(unconsumed) != 0 || block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
 			return nil, gatewayrpc.ErrConfiguration
 		}
 		cert, err := x509.ParseCertificate(block.Bytes)
@@ -142,7 +160,7 @@ func observerPressureReviewerRoots(raw []byte) ([][]byte, error) {
 			return nil, gatewayrpc.ErrConfiguration
 		}
 		roots = append(roots, block.Bytes)
-		raw = rest
+		raw = raw[endOffset:]
 	}
 	if len(roots) == 0 {
 		return nil, gatewayrpc.ErrConfiguration

@@ -90,3 +90,21 @@ func TestPrepareObserverPressurePilotFromProtectedFiles(t *testing.T) {
 	}
 	deny()
 }
+
+func TestObserverPressureReviewerRootsRejectMalformedLeadingStanza(t *testing.T) {
+	ep := observerPressureReviewBindingEndpoint(t, 1)
+	valid := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ep.RootCertificatesDER[0]})
+	for _, bad := range []string{
+		"-----BEGIN CERTIFICATE-----\n%%%\n",
+		"-----BEGIN CERTIFICATE-----\n%%%\n-----END CERTIFICATE-----\n",
+	} {
+		joined := append([]byte(bad), valid...)
+		if _, err := observerPressureReviewerRoots(joined); !errors.Is(err, gatewayrpc.ErrConfiguration) {
+			t.Fatal("malformed leading stanza was skipped")
+		}
+	}
+	roots, err := observerPressureReviewerRoots(append(bytes.Clone(valid), valid...))
+	if err != nil || len(roots) != 2 {
+		t.Fatalf("two complete certificate stanzas refused: %d %v", len(roots), err)
+	}
+}
