@@ -38,12 +38,34 @@ func NewRecorder(history *History, config enrolledmonitoring.OptIn,
 	}
 	// Enrollment consists exclusively of string/integer fields. Encode this
 	// fixed struct, not a map or remote identity, and never retain raw pins.
-	encoded, err := json.Marshal(config.Enrollment)
+	scope, err := ScopeForEnrollment(config.Enrollment)
 	if err != nil {
-		return nil, ErrInvalid
+		return nil, err
+	}
+	return &Recorder{gate: gate, history: history, scope: scope, bootID: config.Observer.BootID}, nil
+}
+
+// ScopeForEnrollment derives the opaque storage key only. It does not
+// authenticate the supplied enrollment or authorize reads or writes.
+func ScopeForEnrollment(enrollment enrolledmonitoring.Enrollment) (Scope, error) {
+	if !validID(enrollment.HostID) {
+		return Scope{}, ErrInvalid
+	}
+	encoded, err := json.Marshal(enrollment)
+	if err != nil {
+		return Scope{}, ErrInvalid
 	}
 	digest := sha256.Sum256(append([]byte("garm/host-pressure-history/enrollment/v1\x00"), encoded...))
-	return &Recorder{gate: gate, history: history, scope: Scope{config.Enrollment.HostID, hex.EncodeToString(digest[:])}, bootID: config.Observer.BootID}, nil
+	return Scope{enrollment.HostID, hex.EncodeToString(digest[:])}, nil
+}
+
+// NewScopedReader constructs an immutable read adapter with no sampler or
+// capture authority. Callers must still check current roster authority.
+func NewScopedReader(history *History, scope Scope) (*Recorder, error) {
+	if history == nil || !validScope(scope) {
+		return nil, ErrInvalid
+	}
+	return &Recorder{history: history, scope: scope}, nil
 }
 
 // Capture stores only reported values and exact controller receipt time.
@@ -53,7 +75,7 @@ func NewRecorder(history *History, config enrolledmonitoring.OptIn,
 // Revocation can occur after Read returns and before append; recording is not
 // atomic with lease withdrawal and does not imply a live lease or freshness.
 func (r *Recorder) Capture(ctx context.Context) error {
-	if r == nil || ctx == nil || ctx.Err() != nil {
+	if r == nil || r.gate == nil || ctx == nil || ctx.Err() != nil {
 		return ErrInvalid
 	}
 	r.mu.Lock()
