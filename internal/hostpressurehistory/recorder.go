@@ -49,6 +49,9 @@ func NewRecorder(history *History, config enrolledmonitoring.OptIn,
 // Capture stores only reported values and exact controller receipt time.
 // A failed read, a boot mismatch, or an observation with none of this
 // adapter's supported measurements appends nothing.
+// A recorded observation is historical: the gate verified it at read time.
+// Revocation can occur after Read returns and before append; recording is not
+// atomic with lease withdrawal and does not imply a live lease or freshness.
 func (r *Recorder) Capture(ctx context.Context) error {
 	if r == nil || ctx == nil || ctx.Err() != nil {
 		return ErrInvalid
