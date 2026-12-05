@@ -7,10 +7,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"reflect"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/retirementdiag"
+	"github.com/mattn/go-sqlite3"
 )
 
 const NativeRetireStop = "stop"
@@ -387,7 +390,14 @@ func (s *SQLiteStore) RecordNativeRetirementOperation(ctx context.Context, o nat
 		return ErrRetirementAuthority
 	}
 	r := o.Record()
-	return s.transaction(ctx, func(tx *sql.Tx) error {
+	stage := retirementdiag.LedgerBegin
+	err := s.transaction(ctx, func(tx *sql.Tx) (retErr error) {
+		stage = retirementdiag.LedgerAuthority
+		defer func() {
+			if retErr == nil {
+				stage = retirementdiag.LedgerCommit
+			}
+		}()
 		c, e := nativeRetirementClaim(tx, r.ClaimID)
 		if e != nil {
 			return e
@@ -410,6 +420,7 @@ func (s *SQLiteStore) RecordNativeRetirementOperation(ctx context.Context, o nat
 		if !nativeRetirementMatches(r, c, v) || o.OwnerServerLeaf() != domain.Spec.OwnerServerLeaf || o.ObservedAt().Before(c.ClaimedAt) || o.ObservedAt().After(s.now()) || s.now().Sub(o.ObservedAt()) > time.Minute {
 			return ErrRetirementAuthority
 		}
+		stage = retirementdiag.LedgerPrior
 		for _, kind := range []string{"accepted", "succeeded", "failed", "unknown"} {
 			old, e := nativeRetirementReceipt(tx, c.ID, kind)
 			if e == nil {
@@ -438,6 +449,7 @@ func (s *SQLiteStore) RecordNativeRetirementOperation(ctx context.Context, o nat
 				return ErrConflict
 			}
 		}
+		stage = retirementdiag.LedgerAudit
 		var seen bool
 		if e = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM audit WHERE kind='native_retirement_recorded' AND request_key=?)", c.ID+":"+r.Outcome).Scan(&seen); e != nil {
 			return e
@@ -454,13 +466,49 @@ func (s *SQLiteStore) RecordNativeRetirementOperation(ctx context.Context, o nat
 		if e != nil {
 			return e
 		}
+		stage = retirementdiag.LedgerWrite
 		if _, e = tx.Exec("INSERT INTO native_retirement_receipts VALUES(?,?,?,?,?,?,?)", c.ID, r.Outcome, r.OperationID, r.DomainID, raw, hash, seq); e != nil {
 			return e
 		}
+		stage = retirementdiag.LedgerReadback
 		_, e = nativeRetirementReceipt(tx, c.ID, r.Outcome)
 		return e
 	})
+	if err != nil && r.Step == NativeRetireDelete && r.Outcome != "accepted" {
+		retirementdiag.RecordLedgerFailure(ctx, retirementdiag.LedgerFailure{
+			Stage: stage, Class: retirementLedgerErrorClass(err), ContextDone: ctx.Err() != nil,
+		})
+	}
+	return err
 }
+
+func retirementLedgerErrorClass(err error) retirementdiag.LedgerClass {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return retirementdiag.LedgerDeadline
+	case errors.Is(err, context.Canceled):
+		return retirementdiag.LedgerCanceled
+	case errors.Is(err, sql.ErrTxDone):
+		return retirementdiag.LedgerTxDone
+	case errors.Is(err, ErrUncertain):
+		return retirementdiag.LedgerUncertain
+	case errors.Is(err, ErrRetirementAuthority), errors.Is(err, ErrFence):
+		return retirementdiag.LedgerDenied
+	case errors.Is(err, ErrConflict):
+		return retirementdiag.LedgerConflict
+	}
+	var sqliteErr sqlite3.Error
+	if errors.As(err, &sqliteErr) {
+		switch sqliteErr.Code {
+		case sqlite3.ErrConstraint:
+			return retirementdiag.LedgerConstraint
+		case sqlite3.ErrBusy, sqlite3.ErrLocked:
+			return retirementdiag.LedgerUnavailable
+		}
+	}
+	return retirementdiag.LedgerOther
+}
+
 func (s *SQLiteStore) LookupNativeRetirement(ctx context.Context, permit string) (NativeRetirementIntent, string, error) {
 	var v NativeRetirementIntent
 	var h string

@@ -1240,6 +1240,9 @@ func TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences(t *testi
 	if err != nil || delRespA.Outcome != gatewayrpc.OutcomeReleased {
 		elapsed := time.Since(releaseStart)
 		t.Logf("synthetic DELETE diagnostic: phase=%s", failedRetirement.Failure())
+		if ledger, ok := failedRetirement.LedgerFailure(); ok {
+			t.Logf("synthetic DELETE ledger diagnostic: stage=%s class=%s context_done=%v", ledger.Stage, ledger.Class, ledger.ContextDone)
+		}
 		t.Logf("synthetic release HTTP: request_writes=%d write_errors=%d response_starts=%d",
 			ownerRequestWrites.Load(), ownerRequestWriteErrors.Load(), ownerResponseStarts.Load())
 		owner.mu.Lock()
