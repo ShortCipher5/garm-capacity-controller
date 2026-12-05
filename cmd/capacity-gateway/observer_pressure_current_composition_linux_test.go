@@ -219,12 +219,18 @@ func TestReviewedPressureRuntimePublishesOneProtectedCurrentReading(t *testing.T
 	}()
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
-	for read().Status != "current" {
+	row := read()
+	for row.Status != "current" {
 		select {
 		case <-ctx.Done():
 			t.Fatalf("no protected current reading: reviews=%d/%d samples=%d", reviewerCalls[0].Load(), reviewerCalls[1].Load(), samples.Load())
 		case <-ticker.C:
+			row = read()
 		}
+	}
+	if row.Readings["memoryAvailableBytes"] != 42 || row.LastObservedAt == nil || row.SampleExpiresAt == nil ||
+		!row.SampleExpiresAt.After(*row.LastObservedAt) || row.SampleRemainingMS <= 0 {
+		t.Fatalf("current pressure payload lost the verified memory value or receipt window: %+v", row)
 	}
 	if samples.Load() != 1 || reviewerCalls[0].Load() != 1 || reviewerCalls[1].Load() != 1 {
 		t.Fatal("a current pressure reading did not represent exactly one reviewed capture")
