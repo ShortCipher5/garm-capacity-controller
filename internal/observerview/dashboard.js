@@ -28,6 +28,15 @@ function clearHostPressure() {
   byID("host-pressure-rows").replaceChildren();
 }
 
+const hostPressureStageLabels = new Map([
+  ["awaiting_review", ["unavailable", "Checking the host with both reviewers."]],
+  ["review_unavailable", ["unavailable", "Host review is unavailable."]],
+  ["awaiting_capture", ["unavailable", "Waiting for a host pressure reading."]],
+  ["capture_unavailable", ["unavailable", "The host pressure reading could not be collected."]],
+  ["current", ["current", "Host pressure reading is current."]],
+  ["stale", ["stale", "The previous host pressure reading has expired."]],
+]);
+
 function renderHostPressure(observed, requestElapsed) {
   const rows = observed.host_pressure;
   if (!Array.isArray(rows) || rows.length === 0 || rows.length > 8) return;
@@ -60,7 +69,23 @@ function renderHostPressure(observed, requestElapsed) {
     host.append(heading, line);
     container.append(host);
 
-    const expire = () => { line.textContent = "Host pressure reading is stale. No current measurement."; };
+    const label = hostPressureStageLabels.get(row.stage);
+    let stageLine;
+    const showStage = (label) => {
+      if (!stageLine) {
+        stageLine = textNode("p", label);
+        host.append(stageLine);
+      } else {
+        stageLine.textContent = label;
+      }
+    };
+    const expire = () => {
+      line.textContent = "Host pressure reading is stale. No current measurement.";
+      if (stageLine || (label?.[0] === row.status && row.status !== "unavailable")) {
+        showStage(hostPressureStageLabels.get("stale")[1]);
+      }
+    };
+    if (label?.[0] === "unavailable" && row.status === "unavailable") showStage(label[1]);
     if (row.status === "stale") { expire(); return; }
     if (row.status !== "current" || !row.readings || typeof row.readings !== "object" || Array.isArray(row.readings)) return;
     const at = serverTime(row.last_observed_at);
@@ -78,6 +103,7 @@ function renderHostPressure(observed, requestElapsed) {
       `out ${swap(p.swapOutPagesPerSecond)}.`;
     const remaining = lifetime - requestElapsed();
     if (!(remaining > 0)) { expire(); return; }
+    if (label?.[0] === "current") showStage(label[1]);
     measurementExpiryChecks.push(() => { if (!(lifetime - requestElapsed() > 0)) expire(); });
     measurementTimers.push(setTimeout(expire, remaining));
   });
