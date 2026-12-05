@@ -75,8 +75,8 @@ func TestAuthenticatedPartialBreaksBothStreaks(t *testing.T) {
 	s := New(id, Limits{1000, 400, 2000, 500, 2 * time.Second, 2 * time.Second, time.Second, 3 * time.Second})
 	report := func(offset int, memory uint16, complete bool, expected Decision) {
 		t.Helper()
-		now := start.Add(time.Duration(offset)*time.Second)
-		if !s.Observe(now, Evidence{id, now, uint64(offset+1), memory, 0, complete}) || s.View(now) != expected {
+		now := start.Add(time.Duration(offset) * time.Second)
+		if !s.Observe(now, Evidence{id, now, uint64(offset + 1), memory, 0, complete}) || s.View(now) != expected {
 			t.Fatalf("sample %d: got %s, want %s", offset, s.View(now), expected)
 		}
 	}
