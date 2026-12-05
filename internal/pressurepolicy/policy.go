@@ -72,18 +72,25 @@ func (s *State) Rebind(id Identity) bool {
 	return true
 }
 
-// Observe only accepts distinct, current evidence for the exact enrollment.
-// Missing observations break continuity via MaxGap; they never imply health.
+// Observe accepts only authenticated evidence; the caller verifies provenance.
+// Distinct, current incomplete or invalid readings consume their sequence and
+// reset both streaks, but never clear a hold. No capture for longer than
+// MaxGap also breaks continuity; exactly MaxGap is still contiguous.
+// High dwell means either resource is high at every sample (inclusive).
 func (s *State) Observe(now time.Time, e Evidence) bool {
-	if !s.enabled() || !s.valid() || e.Identity != s.id || !e.Complete ||
-		e.Memory > 10000 || e.IO > 10000 || e.Sequence <= s.last.Sequence ||
+	if !s.enabled() || !s.valid() || e.Identity != s.id || e.Sequence <= s.last.Sequence ||
 		!e.Captured.After(s.last.Captured) || !fresh(now, e.Captured, s.limits.MaxAge) {
 		return false
 	}
 	if s.last.Captured.IsZero() || e.Captured.Sub(s.last.Captured) > s.limits.MaxGap {
 		s.highSince, s.lowSince = time.Time{}, time.Time{}
 	}
+	e.Complete = e.Complete && e.Memory <= 10000 && e.IO <= 10000
 	s.last = e
+	if !e.Complete {
+		s.highSince, s.lowSince = time.Time{}, time.Time{}
+		return true
+	}
 	if e.Memory >= s.limits.MemoryHigh || e.IO >= s.limits.IOHigh {
 		if s.highSince.IsZero() {
 			s.highSince = e.Captured
@@ -109,7 +116,7 @@ func (s State) View(now time.Time) Decision {
 	if !s.enabled() {
 		return Disabled
 	}
-	current := s.valid() && fresh(now, s.last.Captured, s.limits.MaxAge)
+	current := s.valid() && s.last.Complete && fresh(now, s.last.Captured, s.limits.MaxAge)
 	if s.held {
 		if current && !s.lowSince.IsZero() && s.last.Captured.Sub(s.lowSince) >= s.limits.HealthyDwell {
 			return RecoveryReady
