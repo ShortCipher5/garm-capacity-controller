@@ -2,7 +2,9 @@ package brokerinput
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/pressurehold"
@@ -42,5 +44,12 @@ func TestConcreteAdvisoryHoldSourceWithholdsUnavailable(t *testing.T) {
 		return ReadPlan{}, nil
 	}, src); err == nil {
 		t.Fatal("missing authority returned an advisory plan")
+	}
+}
+
+func TestStartAdvisoryLoopRejectsZeroValueReader(t *testing.T) {
+	loop, err := StartAdvisoryLoop(context.Background(), &AdvisoryReader{}, 15*time.Second)
+	if loop != nil || !errors.Is(err, capacitybroker.ErrSnapshot) {
+		t.Fatalf("zero-value reader started loop: %v %v", loop, err)
 	}
 }
