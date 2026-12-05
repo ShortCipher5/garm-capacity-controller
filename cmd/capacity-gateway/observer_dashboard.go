@@ -269,14 +269,14 @@ func buildObserverHeadroomSources(c observerDashboardConfig, prepared observerHe
 	sources := map[string]observerview.HeadroomSource{}
 	for id, target := range c.WholeHosts {
 		if target.User != "garm-inventory" {
-			return gatewayrpc.ErrConfiguration
+			return nil, gatewayrpc.ErrConfiguration
 		}
 		if _, ok := c.WholeHostKeyFiles[target.CredentialRef]; !ok {
-			return gatewayrpc.ErrConfiguration
+			return nil, gatewayrpc.ErrConfiguration
 		}
 		client, err := sshinventory.New(target, resolve)
 		if err != nil {
-			return gatewayrpc.ErrConfiguration
+			return nil, gatewayrpc.ErrConfiguration
 		}
 		sources[id] = client
 	}
