@@ -43,6 +43,47 @@ restarts are breaks, not invented measurements or continuity evidence.
    existing operator process. Do not reboot, stop runners, disable pools,
    or change placement in response to this view alone.
 
+## Pressure, preview, and placement authority
+
+- **Host pressure and history are observations.** A fresh host reading has
+  an exact receipt and a current review. A historical point describes
+  its own time only. Host history cannot tell which workflow caused a
+  stall or how much resource an individual job used. Per-job usage needs
+  independently verified job-attempt and runner identity; do not attach
+  host counters to a job by timing or hostname alone.
+- **The stock preview is advice.** Check when it was calculated, which
+  pool and host it describes, and whether that exact stock provider can
+  actually use that host. No result, stale input, or a withheld preview
+  is not a ready capacity decision. An advisory hold can exclude a host
+  from a proposed plan; it is not a production pool pause. A pressure
+  hold does not clear merely because one later reading is low.
+- **Placement authority is separate.** A quiet host and a suggested
+  maximum do not prove that another runner fits or that a mutation is
+  authorized. GitHub queues work; stock GARM owns its runner lifecycle.
+  Writing settings, enforcing a quota, or releasing a slot requires
+  separately qualified authority and the applicable operator process.
+  See the [stock scaling release boundary](stock-scaling-release-boundary.md).
+
+## Escalation and recovery
+
+Treat one idle snapshot or one pressure spike as weak evidence. In the
+affected job window, inspect read-only memory availability, swap activity,
+I/O stalls, and unreclaimable kernel slab where available. Correlate with
+runner start/finish times and check whether the operating-system filesystem
+or the Incus pool is under pressure. Large kernel allocations are not
+automatically attributable to runner containers. Record sustained impact or
+missing authoritative evidence and hand it to the operator; keep active jobs
+running during diagnosis. Do not tune thresholds, clear holds, or reboot
+automatically.
+
+For recovery, look for fresh readings across consecutive observation
+windows, declining pressure or swap activity, and the affected queue or
+CI workloads progressing again. Reconfirm the same host/source and keep
+a gap, a reboot, or changed enrollment explicit. If evidence is stale,
+unavailable, contradictory, or the queued work is still stalled, leave
+recovery unconfirmed. Any return to placement or change to a configured
+limit is a separate operator decision, not a dashboard action.
+
 ## Lab acceptance boundaries
 
 Use a disposable, explicitly authorized host and independently operated
