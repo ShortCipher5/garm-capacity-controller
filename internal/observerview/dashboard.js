@@ -178,6 +178,10 @@ function renderPressureHistoryControl(observed, token, generation) {
         headers: { Authorization: "Bearer " + token },
         cache: "no-store", redirect: "error", credentials: "omit", signal: request.signal,
       });
+      if (response.status === 401 && current()) {
+        invalidateDashboardAuthorization("Dashboard token was not accepted.");
+        return;
+      }
       if (response.status !== 200) throw new Error("History unavailable.");
       const rows = historyRows(await response.json(), host);
       if (!current()) return;
@@ -219,7 +223,7 @@ function renderPressureHistoryControl(observed, token, generation) {
   historyPanel = section;
 }
 
-byID("token").addEventListener("input", () => {
+function invalidateDashboardAuthorization(message) {
   ++authorizationGeneration;
   clearMeasurementTimers();
   clearPressureHistory();
@@ -228,7 +232,10 @@ byID("token").addEventListener("input", () => {
   byID("snapshot").hidden = true;
   byID("incus-reported-pools").hidden = true;
   for (const id of ["queue", "pools", "hosts", "headroom", "incus-pool-samples"]) byID(id).replaceChildren();
-  byID("status").textContent = "Enter the dashboard token to load live data.";
+  byID("status").textContent = message;
+}
+byID("token").addEventListener("input", () => {
+  invalidateDashboardAuthorization("Enter the dashboard token to load live data.");
 });
 setInterval(() => {
   checkMeasurementExpiry();
