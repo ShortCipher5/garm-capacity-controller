@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 )
@@ -58,13 +59,15 @@ type observerPressureSignedBundleV1 struct {
 
 func observerPressureSignedFile(path string, digest [sha256.Size]byte) (observerPressureSignedKeyFile, bool) {
 	ok := len(path) <= 4096 && filepath.IsAbs(path) && path == filepath.Clean(path) &&
-		!strings.ContainsRune(path, 0) && observerPressurePilotDigestSet(digest)
+		utf8.ValidString(path) && !strings.ContainsRune(path, 0) && observerPressurePilotDigestSet(digest)
 	return observerPressureSignedKeyFile{Path: path, SHA256: digest}, ok
 }
 
 // freezeObserverPressureSignedBundle returns one detached bundle and the
 // deterministic SHA-256 the deployment signer must cover. It contains only
 // public descriptions and hashes, never private credential bytes. The
+// All signed strings must be valid UTF-8 or pass exact ASCII validators;
+// encoding/json otherwise replaces invalid bytes, which Linux paths permit.
 // observerConfig is the digest of the exact existing observer configuration
 // snapshot the future installed caller must actually consume.
 func freezeObserverPressureSignedBundle(bundle *observerPressurePilotApprovalBundle, observerConfig [sha256.Size]byte) (*observerPressurePilotApprovalBundle, [sha256.Size]byte, error) {
@@ -94,7 +97,7 @@ func freezeObserverPressureSignedBundle(bundle *observerPressurePilotApprovalBun
 		}
 	}
 	for i, alias := range frozen.reservations.aliases {
-		if alias == "" || len(alias) > 256 || (i > 0 && frozen.reservations.aliases[i-1] == alias) {
+		if alias == "" || len(alias) > 256 || !utf8.ValidString(alias) || (i > 0 && frozen.reservations.aliases[i-1] == alias) {
 			return nil, zero, bad
 		}
 	}
@@ -147,7 +150,9 @@ func freezeObserverPressureSignedBundle(bundle *observerPressurePilotApprovalBun
 		frozen.reservations.claims[pin] = slices.Clone(claims)
 		for _, c := range claims {
 			if !observerPressureID.MatchString(c.id) || c.role < pressureReservedDashboardTLSLocal ||
-				c.role > pressureReservedStockIncusClient || len(c.host) > 63 || len(c.connection) > 128 {
+				c.role > pressureReservedStockIncusClient ||
+				(c.host != "" && !observerPressureHostID.MatchString(c.host)) ||
+				(c.connection != "" && !observerPressureID.MatchString(c.connection)) {
 				return nil, zero, bad
 			}
 			wire.Claims = append(wire.Claims, observerPressureSignedReservationClaim{

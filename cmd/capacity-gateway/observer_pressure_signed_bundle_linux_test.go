@@ -144,3 +144,31 @@ func TestSignedObserverPressurePublisherMayNotReuseCredentialRoles(t *testing.T)
 		t.Fatal("reviewer TLS peer was accepted as publisher")
 	}
 }
+
+func TestSignedObserverPressureBundleRefusesNonUTF8InsteadOfSubstituting(t *testing.T) {
+	_, bundle, _, _ := observerPressurePreparedBundleFixture(t)
+	config := sha256.Sum256([]byte("isolated-config"))
+	if _, _, err := freezeObserverPressureSignedBundle(bundle, config); err != nil {
+		t.Fatal(err)
+	}
+	invalid := string([]byte{0xff})
+	path := bundle.files.reviewerMetadata
+	bundle.files.reviewerMetadata = path + invalid
+	if frozen, _, err := freezeObserverPressureSignedBundle(bundle, config); frozen != nil || !errors.Is(err, gatewayrpc.ErrConfiguration) {
+		t.Fatal("non-UTF-8 path can collide with its Unicode replacement on signed wire")
+	}
+	bundle.files.reviewerMetadata = path
+	slot := observerPressureReservationSlot{id: "inventory-signer", role: pressureReservedInventorySSHSigner}
+	pin := observerPressureReviewerPin(observerPressureFixturePublicKey(53))
+	var err error
+	bundle.reservations, err = assembleObserverPressureReservations(observerPressureReservationTopology{
+		dashboardComplete: true, inventoryComplete: true, stockComplete: true,
+		configured: []observerPressureReservationConfigured{{slot: slot, alias: invalid}},
+	}, []observerPressureReservationEvidence{{slot: slot, alias: invalid, pin: pin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if frozen, _, err := freezeObserverPressureSignedBundle(bundle, config); frozen != nil || !errors.Is(err, gatewayrpc.ErrConfiguration) {
+		t.Fatal("non-UTF-8 alias can collide with its Unicode replacement on signed wire")
+	}
+}
