@@ -3,10 +3,12 @@ package observerview
 import (
 	"context"
 	"maps"
+	"strconv"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hosthealth"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/hostpressurehistory"
 )
 
 const maxSafePressureInteger = 1<<53 - 1
@@ -25,13 +27,31 @@ type PressureDashboardView struct {
 // review to a same-session sampler and owns its one pressure poller. Neither
 // construction nor rendering starts a goroutine or a remote acquisition.
 type EnrolledPressureProjection struct {
-	config     enrolledmonitoring.OptIn
-	projection *enrolledmonitoring.Projection
-	gate       *enrolledmonitoring.Gate[hosthealth.HostPressureWireV1]
-	poller     *PressurePoller
+	config        enrolledmonitoring.OptIn
+	projection    *enrolledmonitoring.Projection
+	gate          *enrolledmonitoring.Gate[hosthealth.HostPressureWireV1]
+	poller        *PressurePoller
+	history       *hostpressurehistory.History
+	historyScope  hostpressurehistory.Scope
+	historyReader *hostpressurehistory.Recorder
+	historyRoster PressureHistoryRoster
+	historyEpoch  uint64
 }
 
 func NewEnrolledPressureProjection(config enrolledmonitoring.OptIn, projection *enrolledmonitoring.Projection, sampler enrolledmonitoring.Sampler[hosthealth.HostPressureWireV1]) (*EnrolledPressureProjection, error) {
+	return newEnrolledPressureProjection(config, projection, sampler, nil, nil, 0)
+}
+
+// NewEnrolledPressureProjectionWithHistory records the already accepted
+// sample in a bounded store. It publishes no reader or current authority.
+func NewEnrolledPressureProjectionWithHistory(config enrolledmonitoring.OptIn, projection *enrolledmonitoring.Projection, sampler enrolledmonitoring.Sampler[hosthealth.HostPressureWireV1], history *hostpressurehistory.History, roster PressureHistoryRoster, epoch uint64) (*EnrolledPressureProjection, error) {
+	if history == nil || roster == nil || epoch == 0 {
+		return nil, enrolledmonitoring.ErrUnavailable
+	}
+	return newEnrolledPressureProjection(config, projection, sampler, history, roster, epoch)
+}
+
+func newEnrolledPressureProjection(config enrolledmonitoring.OptIn, projection *enrolledmonitoring.Projection, sampler enrolledmonitoring.Sampler[hosthealth.HostPressureWireV1], history *hostpressurehistory.History, roster PressureHistoryRoster, epoch uint64) (*EnrolledPressureProjection, error) {
 	if projection == nil || !hostID.MatchString(config.Enrollment.HostID) {
 		return nil, enrolledmonitoring.ErrUnavailable
 	}
@@ -39,10 +59,57 @@ func NewEnrolledPressureProjection(config enrolledmonitoring.OptIn, projection *
 	if err != nil {
 		return nil, err
 	}
-	s := &EnrolledPressureProjection{config: config, projection: projection, gate: gate}
+	s := &EnrolledPressureProjection{config: config, projection: projection, gate: gate, history: history, historyRoster: roster, historyEpoch: epoch}
+	if history != nil {
+		s.historyScope, err = hostpressurehistory.ScopeForEnrollment(config.Enrollment)
+		if err != nil {
+			return nil, err
+		}
+		// The digest is fixed-length hexadecimal. The colon-delimited roster
+		// generation isolates even an identical enrollment after restore.
+		s.historyScope.Enrollment += ":" + strconv.FormatUint(epoch, 16)
+		s.historyReader, err = hostpressurehistory.NewScopedReader(history, s.historyScope)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// Initialize once before publishing s; concurrent constructors never race.
 	s.poller = &PressurePoller{&pressurePollState{source: s}}
 	return s, nil
+}
+
+// PressureHistoryRoster resolves the exact current enrollment and its
+// deployment-owned generation. It must fail on uncertainty or revocation and
+// must never reuse a generation across replacement, revocation, or restore.
+type PressureHistoryRoster func(context.Context, string) (enrolledmonitoring.Enrollment, uint64, error)
+
+// ActiveHistoryLookup does not publish a route or grant authority. Its caller
+// must supply a trusted read-time roster, not the captured review generation
+// or the startup configuration. ReadActiveProjection brackets the history
+// read by invoking this lookup again after collecting the rows.
+func (s *EnrolledPressureProjection) ActiveHistoryLookup() hostpressurehistory.ActiveLookup {
+	if s == nil || s.historyReader == nil || s.historyRoster == nil {
+		return nil
+	}
+	return func(ctx context.Context, host string) (hostpressurehistory.ActiveBinding, error) {
+		if ctx == nil || ctx.Err() != nil || host != s.config.Enrollment.HostID {
+			return hostpressurehistory.ActiveBinding{}, hostpressurehistory.ErrInactive
+		}
+		if !s.historyIsCurrent(ctx) {
+			return hostpressurehistory.ActiveBinding{}, hostpressurehistory.ErrInactive
+		}
+		return hostpressurehistory.ActiveBinding{Scope: s.historyScope, Generation: s.historyEpoch, Recorder: s.historyReader}, nil
+	}
+}
+
+func (s *EnrolledPressureProjection) historyIsCurrent(ctx context.Context) bool {
+	if s.historyRoster == nil || ctx.Err() != nil {
+		return false
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	enrollment, epoch, err := s.historyRoster(lookupCtx, s.config.Enrollment.HostID)
+	return err == nil && lookupCtx.Err() == nil && epoch == s.historyEpoch && enrollment == s.config.Enrollment
 }
 
 // HeldPressure can only be populated by Capture. Its retained data neither
@@ -107,6 +174,7 @@ func (s *EnrolledPressureProjection) Capture(ctx context.Context) (*HeldPressure
 	if !lease.current(pressureNow()) {
 		return nil, enrolledmonitoring.ErrUnavailable
 	}
+	historyCurrent := s.history != nil && s.historyIsCurrent(ctx)
 	sample, err := s.gate.Read(ctx)
 	if err != nil {
 		return nil, enrolledmonitoring.ErrUnavailable
@@ -131,7 +199,36 @@ func (s *EnrolledPressureProjection) Capture(ctx context.Context) (*HeldPressure
 	if !lease.current(now) {
 		return nil, enrolledmonitoring.ErrUnavailable
 	}
+	if historyCurrent && s.historyIsCurrent(ctx) {
+		// The roster check can block on independent authority; recheck the
+		// capture lease after it before retaining this historical receipt.
+		latest, err := s.projection.Current(ctx, s.config.Enrollment.HostID)
+		if err == nil && ctx.Err() == nil && s.matches(latest) &&
+			latest.Generation == before.Generation && lease.current(pressureNow()) {
+			s.recordHistory(sample)
+		}
+	}
 	return &HeldPressure{s, before.Generation, sample.ObservedAt, lease, readings}, nil
+}
+
+func (s *EnrolledPressureProjection) recordHistory(sample enrolledmonitoring.Sample[hosthealth.HostPressureWireV1]) {
+	// Preserve raw integer values and the exact gate receipt. The append
+	// is historical and is not atomic with subsequent lease withdrawal.
+	// A retention failure never changes the live display's acceptance.
+	w := sample.Value
+	o := hostpressurehistory.Observation{BootID: w.BootID, ObservedAt: sample.ObservedAt}
+	if w.MemoryAvailableBytes != nil {
+		o.MemoryAvailableBytes = hostpressurehistory.Measurement{Available: true, Value: *w.MemoryAvailableBytes}
+	}
+	if w.MemoryFull != nil {
+		o.MemoryFullAvg10Hundredths = hostpressurehistory.Measurement{Available: true, Value: uint64(w.MemoryFull.Avg10Hundredths)}
+	}
+	if w.IOFull != nil {
+		o.IOFullAvg10Hundredths = hostpressurehistory.Measurement{Available: true, Value: uint64(w.IOFull.Avg10Hundredths)}
+	}
+	if o.MemoryAvailableBytes.Available || o.MemoryFullAvg10Hundredths.Available || o.IOFullAvg10Hundredths.Available {
+		_ = s.history.Record(s.historyScope, o)
+	}
 }
 
 func (s *EnrolledPressureProjection) matches(r enrolledmonitoring.Review) bool {

@@ -78,3 +78,23 @@ func TestPrepareObserverPressureSourcesRejectsMissingAndForeignBinding(t *testin
 	foreign.transport = a.transport
 	assertRefused([]observerPressureCohort{a, foreign}, nil, resolve)
 }
+
+func TestPrepareObserverPressureHistoryRemainsDormant(t *testing.T) {
+	resolve := func(context.Context, string) (ssh.Signer, error) {
+		t.Error("dormant history attempted credential resolution")
+		return nil, sshinventory.ErrInventory
+	}
+	cohort := observerPressureFixture(t, "east", "192.0.2.10", 10)
+	set, err := prepareObserverPressureSources([]observerPressureCohort{cohort}, nil, nil, resolve)
+	if err != nil || set == nil || set.history != nil {
+		t.Fatal("history is not off by default")
+	}
+	set, err = prepareObserverPressureSourcesWithHistory([]observerPressureCohort{cohort}, nil, nil, resolve,
+		func(context.Context, string) (enrolledmonitoring.Enrollment, uint64, error) {
+			t.Fatal("preparation called the roster")
+			return enrolledmonitoring.Enrollment{}, 0, nil
+		}, map[string]uint64{"east": 7})
+	if err != nil || set == nil || set.history == nil || set.runtime.started.Load() {
+		t.Fatalf("opt-in preparation not dormant: %v", err)
+	}
+}
