@@ -119,7 +119,7 @@ type observerHeadroomStartupSnapshot interface {
 
 func serveObserverDashboardWithPreparedCredentials(ctx context.Context, c observerDashboardConfig, listener net.Listener, pressure observerPressureAddon, snapshot *observerDashboardTLSSnapshot, inventory observerHeadroomStartupSnapshot) error {
 	preparedStart := snapshot != nil || inventory != nil
-	if (preparedStart && (ctx == nil || ctx.Err() != nil)) || (snapshot != nil && !snapshot.matches(c)) {
+	if (preparedStart && (ctx == nil || ctx.Err() != nil || listener != nil)) || (snapshot != nil && !snapshot.matches(c)) {
 		return gatewayrpc.ErrConfiguration
 	}
 	host, _, err := net.SplitHostPort(c.Listen)
@@ -192,21 +192,23 @@ func serveObserverDashboardWithPreparedCredentials(ctx context.Context, c observ
 	}
 	defer closeReportedPools()
 	view.SetReportedPoolCache(reportedPools)
-	if preparedStart && ctx.Err() != nil {
-		return gatewayrpc.ErrConfiguration
-	}
-	if listener == nil {
-		if preparedStart {
-			var lc net.ListenConfig
-			listener, err = lc.Listen(ctx, "tcp", c.Listen)
-		} else {
-			listener, err = net.Listen("tcp", c.Listen)
-		}
+	if preparedStart {
+		var release func()
+		var lc net.ListenConfig
+		listener, release, err = openPreparedObserverListener(ctx, c.Listen, listener, lc.Listen)
 		if err != nil {
 			return err
 		}
+		defer release()
+	} else {
+		if listener == nil {
+			listener, err = net.Listen("tcp", c.Listen)
+			if err != nil {
+				return err
+			}
+		}
+		defer listener.Close()
 	}
-	defer listener.Close()
 	addr, ok := listener.Addr().(*net.TCPAddr)
 	if !ok || !addr.IP.IsLoopback() {
 		return gatewayrpc.ErrConfiguration
@@ -221,6 +223,10 @@ func serveObserverDashboardWithPreparedCredentials(ctx context.Context, c observ
 	}
 	defer server.Close()
 	sampleCtx, cancelSample := context.WithCancel(ctx)
+	if preparedStart && sampleCtx.Err() != nil {
+		cancelSample()
+		return gatewayrpc.ErrConfiguration
+	}
 	var samples sync.WaitGroup
 	samples.Go(func() { cache.Run(sampleCtx) })
 	samples.Go(func() { reportedPools.Run(sampleCtx) })
@@ -230,16 +236,22 @@ func serveObserverDashboardWithPreparedCredentials(ctx context.Context, c observ
 	defer func() { cancelSample(); samples.Wait() }()
 	done := make(chan error, 1)
 	go func() { done <- server.ServeTLS(listener, "", "") }()
-	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
+	shutdownServer := func() error {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
-		if err := server.Shutdown(stopCtx); err != nil {
+		return server.Shutdown(stopCtx)
+	}
+	select {
+	case err := <-done:
+		if preparedStart && ctx.Err() != nil && (errors.Is(err, net.ErrClosed) || errors.Is(err, http.ErrServerClosed)) {
+			return shutdownServer()
+		}
+		return err
+	case <-ctx.Done():
+		if err := shutdownServer(); err != nil {
 			return err
 		}
-		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+		if err := <-done; !errors.Is(err, http.ErrServerClosed) && !(preparedStart && errors.Is(err, net.ErrClosed)) {
 			return err
 		}
 		return nil

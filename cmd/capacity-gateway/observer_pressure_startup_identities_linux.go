@@ -131,6 +131,9 @@ func prepareSignedObserverPressureWithStartupIdentities(ctx context.Context, con
 // it. Failure returns before serving; a withdrawn or expired authorization
 // ends this explicitly isolated observer rather than falling back to default.
 func runExplicitSignedObserverPressure(shutdown context.Context, configPath string, input *observerSignedPressureLaunchInput, listener net.Listener) error {
+	if listener != nil {
+		return gatewayrpc.ErrConfiguration
+	}
 	launch, err := prepareSignedObserverPressureWithStartupIdentities(shutdown, configPath, input)
 	if err != nil {
 		return err
