@@ -13,7 +13,9 @@ const checkpointRecordLimit = 64 * 1024
 // must be linearizable on the same key, with exact-byte comparison, independent
 // durable retention and exclusive writes through this protocol. An ambiguous
 // write outcome must be reported as an error; never retry it blindly. A backend
-// must bound bytes before reading/allocating them. No backend is supplied here.
+// must bound bytes before reading/allocating them and return caller-owned bytes.
+// CAS must compare all bytes and must not mutate or retain either argument.
+// No backend is supplied here.
 type CheckpointRecordBackend interface {
 	Load(ctx context.Context, limit int) ([]byte, error)
 	CompareAndSwap(ctx context.Context, old, next []byte) (bool, error)
@@ -83,6 +85,10 @@ func (r *CheckpointRepository) load(ctx context.Context) ([]byte, CheckpointStat
 	if err := ctx.Err(); err != nil {
 		return nil, CheckpointState{}, err
 	}
+	if len(raw) > checkpointRecordLimit {
+		return nil, CheckpointState{}, ErrInvalid
+	}
+	raw = bytes.Clone(raw)
 	s, err := decodeCheckpointRecord(raw, r.authority)
 	return raw, s, err
 }
