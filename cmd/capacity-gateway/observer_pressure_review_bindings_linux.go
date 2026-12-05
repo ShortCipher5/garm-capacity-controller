@@ -20,17 +20,20 @@ type observerPressureReviewBindings struct {
 }
 
 // prepareObserverPressureReviewBindings freezes the exact roster of prepared
-// sampler projections. reservedSPKIs must include other deployment roles and
-// all sampler/signing identities across the entire roster, not just this host.
+// sampler projections. The validated source roster reserves its own
+// identities; reservedSPKIs adds separately reviewed deployment roles.
 // This function starts no process, opens no listener, and makes no requests.
 func prepareObserverPressureReviewBindings(sources *observerPressureSources, bindings []observerPressureReviewerBinding, reservedSPKIs []string) (*observerPressureReviewBindings, error) {
 	if len(bindings) == 0 {
 		return nil, nil
 	}
-	if sources == nil || len(sources.reviews) != len(bindings) || len(bindings) > maxObserverPressureCohorts || len(reservedSPKIs) > maxObserverPressureReserved {
+	if sources == nil || len(sources.reviewerReservedPins) == 0 || len(sources.reviews) != len(bindings) || len(bindings) > maxObserverPressureCohorts || len(reservedSPKIs) > maxObserverPressureReserved {
 		return nil, gatewayrpc.ErrConfiguration
 	}
-	pins := make(map[string]bool)
+	pins := make(map[string]bool, len(sources.reviewerReservedPins)+len(reservedSPKIs)+4*len(bindings))
+	for pin := range sources.reviewerReservedPins {
+		pins[pin] = true
+	}
 	for _, pin := range reservedSPKIs {
 		if !observerPressurePin(pin) {
 			return nil, gatewayrpc.ErrConfiguration
