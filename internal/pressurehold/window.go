@@ -34,8 +34,8 @@ const (
 
 type WindowIdentity struct {
 	Host, BootID, BindingDigest string
-	Authority                  [32]byte
-	Epoch                      uint64
+	Authority                   [32]byte
+	Epoch                       uint64
 }
 
 // PressureReceipt is input already authenticated by the caller, not a proof
