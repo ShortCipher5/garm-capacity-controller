@@ -230,7 +230,7 @@ type AdvisoryLoop struct {
 }
 
 func StartAdvisoryLoop(ctx context.Context, reader *AdvisoryReader, interval time.Duration) (*AdvisoryLoop, error) {
-	if ctx == nil || ctx.Err() != nil || reader == nil || interval < 15*time.Second || interval > time.Minute {
+	if ctx == nil || ctx.Err() != nil || reader == nil || reader.reader == nil || interval < 15*time.Second || interval > time.Minute {
 		return nil, capacitybroker.ErrSnapshot
 	}
 	if reader.reader.pressureHold != nil {
