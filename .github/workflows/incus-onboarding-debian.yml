@@ -5,6 +5,11 @@ on:
       - 'internal/incussetup/**'
       - '.github/workflows/incus-onboarding-debian.yml'
   workflow_dispatch:
+    inputs:
+      inspect_packaged_listener_after_restart:
+        description: Observe packaged Incus listener identity across one disposable Debian guest service restart
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -16,4 +21,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Install and configure inside an empty Debian 13 VM, then verify preservation
+        env:
+          QUALIFY_PACKAGED_LISTENER_RESTART: ${{ github.event_name == 'workflow_dispatch' && inputs.inspect_packaged_listener_after_restart }}
         run: bash internal/incussetup/qualification/debian-vm.sh
