@@ -18,8 +18,9 @@ type observerSignedPressureLaunchInput struct {
 // serving capability: ordinary observer TLS and legacy inventory key files
 // remain separate, and their actual loaded identities are not proved here.
 type dormantObserverPressureLaunch struct {
-	config   observerDashboardConfig
-	pressure *authorizedObserverPressureAddon
+	config       observerDashboardConfig
+	pressure     *authorizedObserverPressureAddon
+	reservations observerPressureReservationSnapshot
 }
 
 // preflightSignedObserverPressureLaunch performs no bind, acquisition or
@@ -39,9 +40,9 @@ func preflightSignedObserverPressureLaunch(configPath string, input *observerSig
 	if err != nil {
 		return nil, err
 	}
-	pressure, err := prepareSignedObserverPressurePilot(input.manifest, input.envelope, digest, input.bundle, input.trust)
+	pressure, frozen, err := prepareSignedObserverPressurePilotWithBundle(input.manifest, input.envelope, digest, input.bundle, input.trust)
 	if err != nil || pressure == nil || !pressure.live() {
 		return nil, gatewayrpc.ErrConfiguration
 	}
-	return &dormantObserverPressureLaunch{config: config, pressure: pressure}, nil
+	return &dormantObserverPressureLaunch{config: config, pressure: pressure, reservations: frozen.reservations}, nil
 }

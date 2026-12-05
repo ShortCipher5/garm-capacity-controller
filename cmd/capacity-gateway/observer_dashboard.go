@@ -118,7 +118,8 @@ type observerHeadroomStartupSnapshot interface {
 }
 
 func serveObserverDashboardWithPreparedCredentials(ctx context.Context, c observerDashboardConfig, listener net.Listener, pressure observerPressureAddon, snapshot *observerDashboardTLSSnapshot, inventory observerHeadroomStartupSnapshot) error {
-	if snapshot != nil && !snapshot.matches(c) {
+	preparedStart := snapshot != nil || inventory != nil
+	if (preparedStart && (ctx == nil || ctx.Err() != nil)) || (snapshot != nil && !snapshot.matches(c)) {
 		return gatewayrpc.ErrConfiguration
 	}
 	host, _, err := net.SplitHostPort(c.Listen)
@@ -191,8 +192,16 @@ func serveObserverDashboardWithPreparedCredentials(ctx context.Context, c observ
 	}
 	defer closeReportedPools()
 	view.SetReportedPoolCache(reportedPools)
+	if preparedStart && ctx.Err() != nil {
+		return gatewayrpc.ErrConfiguration
+	}
 	if listener == nil {
-		listener, err = net.Listen("tcp", c.Listen)
+		if preparedStart {
+			var lc net.ListenConfig
+			listener, err = lc.Listen(ctx, "tcp", c.Listen)
+		} else {
+			listener, err = net.Listen("tcp", c.Listen)
+		}
 		if err != nil {
 			return err
 		}

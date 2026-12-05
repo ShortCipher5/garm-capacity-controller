@@ -42,9 +42,10 @@ type observerPressureSignedReservationClaim struct {
 	Role       observerPressureReservationRole `json:"role"`
 	Host       string                          `json:"host"`
 	Connection string                          `json:"connection"`
+	Alias      string                          `json:"alias"`
 }
 
-type observerPressureSignedBundleV1 struct {
+type observerPressureSignedBundleV2 struct {
 	Version              int                                      `json:"version"`
 	ManifestSHA256       [sha256.Size]byte                        `json:"manifest_sha256"`
 	ObserverConfigSHA256 [sha256.Size]byte                        `json:"observer_config_sha256"`
@@ -77,6 +78,7 @@ func freezeObserverPressureSignedBundle(bundle *observerPressurePilotApprovalBun
 		len(bundle.files.sshKeys) != len(bundle.hosts) || len(bundle.fileApproval.sshKeys) != len(bundle.hosts) ||
 		len(bundle.files.reviewers) != 2*len(bundle.hosts) || len(bundle.fileApproval.reviewers) != 2*len(bundle.hosts) ||
 		observerConfig == zero || bundle.digest == zero || bundle.reservations.claims == nil ||
+		bundle.reservations.claimAliases == nil || len(bundle.reservations.claimAliases) > maxObserverPressureReserved ||
 		len(bundle.reservations.claims) > maxObserverPressureReserved || len(bundle.reservations.aliases) > maxObserverPressureReserved ||
 		len(bundle.reservations.pins) != len(bundle.reservations.claims) {
 		return nil, zero, bad
@@ -89,6 +91,7 @@ func freezeObserverPressureSignedBundle(bundle *observerPressurePilotApprovalBun
 	frozen.fileApproval.reviewers = maps.Clone(bundle.fileApproval.reviewers)
 	frozen.reservations.pins = sortedObserverPressureStrings(bundle.reservations.pins)
 	frozen.reservations.aliases = sortedObserverPressureStrings(bundle.reservations.aliases)
+	frozen.reservations.claimAliases = maps.Clone(bundle.reservations.claimAliases)
 	frozen.reservations.claims = make(map[string][]observerPressureReservationSlot, len(bundle.reservations.claims))
 
 	for i, host := range frozen.hosts {
@@ -105,8 +108,8 @@ func freezeObserverPressureSignedBundle(bundle *observerPressurePilotApprovalBun
 	if !ok {
 		return nil, zero, bad
 	}
-	wire := observerPressureSignedBundleV1{
-		Version: 1, ManifestSHA256: frozen.digest, ObserverConfigSHA256: observerConfig, Hosts: frozen.hosts,
+	wire := observerPressureSignedBundleV2{
+		Version: 2, ManifestSHA256: frozen.digest, ObserverConfigSHA256: observerConfig, Hosts: frozen.hosts,
 		Metadata: meta, ReservedPins: frozen.reservations.pins, ReservedAliases: frozen.reservations.aliases,
 		SSH:       make([]observerPressureSignedSSHFile, 0, len(frozen.files.sshKeys)),
 		Reviewers: make([]observerPressureSignedReviewerFiles, 0, len(frozen.files.reviewers)),
@@ -149,16 +152,21 @@ func freezeObserverPressureSignedBundle(bundle *observerPressurePilotApprovalBun
 		}
 		frozen.reservations.claims[pin] = slices.Clone(claims)
 		for _, c := range claims {
-			if !observerPressureID.MatchString(c.id) || c.role < pressureReservedDashboardTLSLocal ||
+			alias, ok := frozen.reservations.claimAliases[c]
+			if !ok || (alias != "" && !slices.Contains(frozen.reservations.aliases, alias)) ||
+				!observerPressureID.MatchString(c.id) || c.role < pressureReservedDashboardTLSLocal ||
 				c.role > pressureReservedStockIncusClient ||
 				(c.host != "" && !observerPressureHostID.MatchString(c.host)) ||
 				(c.connection != "" && !observerPressureID.MatchString(c.connection)) {
 				return nil, zero, bad
 			}
 			wire.Claims = append(wire.Claims, observerPressureSignedReservationClaim{
-				Pin: pin, ID: c.id, Role: c.role, Host: c.host, Connection: c.connection,
+				Pin: pin, ID: c.id, Role: c.role, Host: c.host, Connection: c.connection, Alias: alias,
 			})
 		}
+	}
+	if len(wire.Claims) != len(frozen.reservations.claimAliases) {
+		return nil, zero, bad
 	}
 	sort.Slice(wire.Claims, func(i, j int) bool {
 		a, b := wire.Claims[i], wire.Claims[j]
@@ -182,31 +190,36 @@ func sortedObserverPressureStrings(in []string) []string {
 // hashed to the existing dormant preparation path. No files open before the
 // independent authorization is verified. No CLI or deployment source calls it.
 func prepareSignedObserverPressurePilot(raw, envelope []byte, observerConfig [sha256.Size]byte, bundle *observerPressurePilotApprovalBundle, trust observerPressureDeploymentTrust) (*authorizedObserverPressureAddon, error) {
+	prepared, _, err := prepareSignedObserverPressurePilotWithBundle(raw, envelope, observerConfig, bundle, trust)
+	return prepared, err
+}
+
+func prepareSignedObserverPressurePilotWithBundle(raw, envelope []byte, observerConfig [sha256.Size]byte, bundle *observerPressurePilotApprovalBundle, trust observerPressureDeploymentTrust) (*authorizedObserverPressureAddon, *observerPressurePilotApprovalBundle, error) {
 	bad := gatewayrpc.ErrConfiguration
 	if len(raw) == 0 || len(raw) > maxObserverPressureManifestBytes ||
 		len(trust.publisher) != ed25519.PublicKeySize || bundle == nil || !observerPressureAuthorityLive(bundle.authority) {
-		return nil, bad
+		return nil, nil, bad
 	}
 	raw = bytes.Clone(raw)
 	trust.publisher = bytes.Clone(trust.publisher)
 	frozen, digest, err := freezeObserverPressureSignedBundle(bundle, observerConfig)
 	if err != nil || sha256.Sum256(raw) != frozen.digest {
-		return nil, bad
+		return nil, nil, bad
 	}
 	signedExpiry, err := verifyObserverPressureDeploymentEnvelope(envelope, digest, trust, time.Now())
 	if err != nil {
-		return nil, bad
+		return nil, nil, bad
 	}
 	publisherPin := observerPressureReviewerPin(trust.publisher)
 	prepared, err := prepareAuthorizedObserverPressurePilotWithPublisher(raw, frozen, publisherPin)
 	if err != nil || prepared == nil {
-		return nil, bad
+		return nil, nil, bad
 	}
 	if signedExpiry.Before(prepared.expiry) {
 		prepared.expiry = signedExpiry
 	}
 	if !prepared.live() {
-		return nil, bad
+		return nil, nil, bad
 	}
-	return prepared, nil
+	return prepared, frozen, nil
 }

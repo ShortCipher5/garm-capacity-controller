@@ -54,6 +54,7 @@ type observerPressureReservationTopology struct {
 type observerPressureReservationSnapshot struct {
 	pins, aliases []string
 	claims        map[string][]observerPressureReservationSlot
+	claimAliases  map[observerPressureReservationSlot]string
 }
 
 func assembleObserverPressureReservations(topology observerPressureReservationTopology, proof []observerPressureReservationEvidence) (observerPressureReservationSnapshot, error) {
@@ -83,7 +84,8 @@ func assembleObserverPressureReservations(topology observerPressureReservationTo
 	}
 	out := observerPressureReservationSnapshot{
 		pins: make([]string, 0, len(proof)), aliases: make([]string, 0, len(proof)),
-		claims: make(map[string][]observerPressureReservationSlot, len(proof)),
+		claims:       make(map[string][]observerPressureReservationSlot, len(proof)),
+		claimAliases: make(map[observerPressureReservationSlot]string, len(proof)),
 	}
 	aliases := make(map[string]string, len(proof))
 	for _, p := range proof {
@@ -100,6 +102,7 @@ func assembleObserverPressureReservations(topology observerPressureReservationTo
 			aliases[p.alias] = p.pin
 		}
 		out.claims[p.pin] = append(out.claims[p.pin], p.slot)
+		out.claimAliases[p.slot] = p.alias
 	}
 	for pin := range out.claims {
 		out.pins = append(out.pins, pin)
