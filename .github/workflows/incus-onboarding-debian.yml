@@ -10,6 +10,10 @@ on:
         description: Observe packaged Incus listener identity across one disposable Debian guest service restart
         type: boolean
         default: false
+      inspect_direct_packaged_listener:
+        description: Check the packaged daemon's direct private listener in one new disposable Debian guest
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -23,6 +27,7 @@ jobs:
       - name: Install and configure inside an empty Debian 13 VM, then verify preservation
         id: qualification
         env:
+          QUALIFY_DIRECT_PACKAGED_LISTENER: ${{ github.event_name == 'workflow_dispatch' && inputs.inspect_direct_packaged_listener }}
           QUALIFY_PACKAGED_LISTENER_RESTART: ${{ github.event_name == 'workflow_dispatch' && inputs.inspect_packaged_listener_after_restart }}
         run: bash internal/incussetup/qualification/debian-vm.sh
       - name: Summarize optional disposable listener observation
@@ -55,4 +60,23 @@ jobs:
               printf '%s\n' 'Disposable guest observation only. No reboot was tested.'
             fi
             printf '\n%s\n' 'Direct listener authority is not qualified. This does not enable host monitoring, placement, or scaling.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Summarize optional direct packaged listener observation
+        if: always()
+        env:
+          DIRECT_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.inspect_direct_packaged_listener }}
+          QUALIFICATION_OUTCOME: ${{ steps.qualification.outcome }}
+          DIRECT_FINDING: ${{ steps.qualification.outputs.direct_listener_finding }}
+        shell: bash
+        run: |
+          {
+            printf '%s\n\n' '### Disposable Debian direct Incus listener'
+            if [[ "$DIRECT_REQUESTED" != true ]]; then
+              printf '%s\n' 'Not observed: the separate direct-listener check was not requested.'
+            elif [[ "$QUALIFICATION_OUTCOME" == success && "$DIRECT_FINDING" == direct-peer-matched-old-stream-closed-candidate-only ]]; then
+              printf '%s\n' 'Packaged daemon matched the private kernel peer, and the old held stream closed across a guest-only daemon replacement. Candidate only.'
+            else
+              printf '%s\n' 'No accepted observation: the requested check failed or did not complete.'
+            fi
+            printf '\n%s\n' 'Direct listener authority is not qualified. No host monitoring, placement, scaling or reboot was exercised.'
           } >> "$GITHUB_STEP_SUMMARY"
