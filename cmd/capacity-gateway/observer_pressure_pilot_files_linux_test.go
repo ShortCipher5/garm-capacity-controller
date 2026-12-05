@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -19,10 +20,10 @@ import (
 )
 
 func TestPrepareObserverPressurePilotFromProtectedFiles(t *testing.T) {
-	if got, err := prepareObserverPressurePilotFromFiles(nil, nil, nil, nil); got != nil || err != nil {
+	if got, err := prepareObserverPressurePilotFromFiles(nil, nil, nil, nil, nil); got != nil || err != nil {
 		t.Fatal("omission enabled pressure")
 	}
-	if got, err := prepareObserverPressurePilotFromFiles(nil, nil, nil, &observerPressurePilotFiles{}); got != nil || !errors.Is(err, gatewayrpc.ErrConfiguration) {
+	if got, err := prepareObserverPressurePilotFromFiles(nil, nil, nil, &observerPressurePilotFiles{}, nil); got != nil || !errors.Is(err, gatewayrpc.ErrConfiguration) {
 		t.Fatal("explicit empty config did not refuse")
 	}
 	dir := t.TempDir()
@@ -45,6 +46,18 @@ func TestPrepareObserverPressurePilotFromProtectedFiles(t *testing.T) {
 	c := observerPressureFixture(t, "east", "192.0.2.10", 10)
 	pressureKey := key("pressure-key", ed25519.NewKeyFromSeed(bytes.Repeat([]byte{12}, ed25519.SeedSize)))
 	files := &observerPressurePilotFiles{sshKeys: map[string]string{c.transport.Target.CredentialRef: pressureKey}}
+	approvedDigest := func(path string) [sha256.Size]byte {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sha256.Sum256(raw)
+	}
+	approval := &observerPressurePilotFileApproval{
+		sshKeys:   map[string][sha256.Size]byte{c.transport.Target.CredentialRef: approvedDigest(pressureKey)},
+		reviewers: make(map[observerPressureReviewerTLSIdentity]observerPressurePilotTLSDigests),
+	}
 	descriptor := observerPressureReviewerHostConfig{Host: "east"}
 	for i, role := range []enrolledmonitoring.ReviewRole{enrolledmonitoring.EnrollmentReviewer, enrolledmonitoring.ObserverReviewer} {
 		ep := observerPressureReviewBindingEndpoint(t, i+1)
@@ -53,6 +66,10 @@ func TestPrepareObserverPressurePilotFromProtectedFiles(t *testing.T) {
 		files.reviewers = append(files.reviewers, observerPressurePilotReviewerFiles{host: "east", role: role, tls: securefiles.TLSFiles{
 			CA: ca, Certificate: ca, Key: key(label+"-key", ep.ClientCertificate.PrivateKey),
 		}})
+		f := files.reviewers[i].tls
+		approval.reviewers[observerPressureReviewerTLSIdentity{"east", role}] = observerPressurePilotTLSDigests{
+			ca: approvedDigest(f.CA), certificate: approvedDigest(f.Certificate), key: approvedDigest(f.Key),
+		}
 		d := observerPressureReviewerEndpointConfig{Address: ep.Address, ServerName: ep.ServerName, ServerSPKI: ep.ServerSPKI, ClientSPKI: ep.ClientSPKI}
 		if i == 0 {
 			descriptor.Enrollment = d
@@ -65,7 +82,8 @@ func TestPrepareObserverPressurePilotFromProtectedFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	files.reviewerMetadata = write("reviewers.json", raw)
-	prepared, err := prepareObserverPressurePilotFromFiles([]observerPressureCohort{c}, nil, nil, files)
+	approval.reviewerMetadata = sha256.Sum256(raw)
+	prepared, err := prepareObserverPressurePilotFromFiles([]observerPressureCohort{c}, nil, nil, files, approval)
 	if err != nil || prepared == nil || prepared.runtime.started.Load() || prepared.reviews.sources.history != nil {
 		t.Fatalf("exact fixture did not remain dormant: %v", err)
 	}
@@ -74,10 +92,27 @@ func TestPrepareObserverPressurePilotFromProtectedFiles(t *testing.T) {
 	}
 	deny := func() {
 		t.Helper()
-		if got, err := prepareObserverPressurePilotFromFiles([]observerPressureCohort{c}, nil, nil, files); got != nil || !errors.Is(err, gatewayrpc.ErrConfiguration) {
+		if got, err := prepareObserverPressurePilotFromFiles([]observerPressureCohort{c}, nil, nil, files, approval); got != nil || !errors.Is(err, gatewayrpc.ErrConfiguration) {
 			t.Fatalf("invalid role files produced an add-on: %v", err)
 		}
 	}
+	// Same path, owner, mode, schema and valid metadata: exact bytes
+	// still differ, so a rewrite must fail before any endpoint can be used.
+	if err := os.WriteFile(files.reviewerMetadata, append(bytes.Clone(raw), '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	deny()
+	write("reviewers.json", raw)
+	// Use two independently valid protected TLS key files, but switch the
+	// approved role digest. The role may not consume the other key's bytes.
+	first := observerPressureReviewerTLSIdentity{"east", enrolledmonitoring.EnrollmentReviewer}
+	second := observerPressureReviewerTLSIdentity{"east", enrolledmonitoring.ObserverReviewer}
+	original := approval.reviewers[first]
+	changed := original
+	changed.key = approval.reviewers[second].key
+	approval.reviewers[first] = changed
+	deny()
+	approval.reviewers[first] = original
 	roles := files.reviewers[1].role
 	files.reviewers[1].role = files.reviewers[0].role
 	deny()
