@@ -57,10 +57,8 @@ func TestInvalidEvidenceDoesNotOpenHost(t *testing.T) {
 	s := New(id, l)
 	for _, e := range []Evidence{
 		{Identity{"other", "boot", "enroll"}, now, 1, 0, 0, true},
-		{id, now, 1, 0, 0, false},
 		{id, now.Add(time.Second), 1, 0, 0, true},
 		{id, now.Add(-time.Second), 1, 0, 0, true},
-		{id, now, 1, 10001, 0, true},
 	} {
 		if s.Observe(now, e) || s.View(now) != Unobserved {
 			t.Fatal("invalid evidence opened host")
@@ -69,4 +67,27 @@ func TestInvalidEvidenceDoesNotOpenHost(t *testing.T) {
 	if !s.Observe(now, Evidence{id, now, 1, 0, 0, true}) || s.View(now.Add(l.MaxAge)) != Unobserved {
 		t.Fatal("valid zeros or exact expiry mishandled")
 	}
+}
+
+func TestAuthenticatedPartialBreaksBothStreaks(t *testing.T) {
+	id := Identity{"host", "boot", "enroll"}
+	start := time.Unix(1000, 0)
+	s := New(id, Limits{1000, 400, 2000, 500, 2 * time.Second, 2 * time.Second, time.Second, 3 * time.Second})
+	report := func(offset int, memory uint16, complete bool, expected Decision) {
+		t.Helper()
+		now := start.Add(time.Duration(offset)*time.Second)
+		if !s.Observe(now, Evidence{id, now, uint64(offset+1), memory, 0, complete}) || s.View(now) != expected {
+			t.Fatalf("sample %d: got %s, want %s", offset, s.View(now), expected)
+		}
+	}
+	report(0, 1000, true, Open)
+	report(1, 0, false, Unobserved)
+	report(2, 1000, true, Open)
+	report(3, 1000, true, Open)
+	report(4, 1000, true, Held)
+	report(5, 0, true, Held)
+	report(6, 10001, true, Held)
+	report(7, 0, true, Held)
+	report(8, 0, true, Held)
+	report(9, 0, true, RecoveryReady)
 }
