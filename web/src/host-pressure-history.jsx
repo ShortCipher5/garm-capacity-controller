@@ -33,7 +33,7 @@ export function HostPressureHistory({ points = [] }) {
               {segment.length > 1 && <polyline fill="none" stroke="currentColor"
                 points={segment.map(({ time, value }) => x(time) + "," + y(value)).join(" ")} />}
               {segment.map(({ time, value }) => <circle key={time} cx={x(time)} cy={y(value)} r="2.5" fill="currentColor">
-                <title>{new Date(time).toISOString()} · {(value / scale).toPrecision(3)} {unit}</title>
+                <title>{new Date(time).toISOString() + " · " + (value / scale).toPrecision(3) + " " + unit}</title>
               </circle>)}
             </g>)}
           </svg>}
