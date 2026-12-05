@@ -39,7 +39,9 @@ func TestPressureHistoryCapturesOnlyAcceptedSample(t *testing.T) {
 		zero := uint64(0)
 		return enrolledmonitoring.Sample[hosthealth.HostPressureWireV1]{Observer: opt.Observer, ObservedAt: at,
 			Value: hosthealth.HostPressureWireV1{BootID: boot, MemoryAvailableBytes: &zero}}, nil
-	}), history)
+	}), history, func(context.Context, string) (enrolledmonitoring.Enrollment, uint64, error) {
+		return opt.Enrollment, 7, nil
+	}, 7)
 	if err != nil {
 		t.Fatal(err)
 	}
