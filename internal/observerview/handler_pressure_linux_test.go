@@ -75,7 +75,25 @@ func TestPressureHandlerIsOptionalAndRetainsAuthBoundary(t *testing.T) {
 		}
 	}
 
+	for _, auth := range [][]string{
+		{"Bearer " + pressureHandlerTestToken, "Bearer " + pressureHandlerTestToken},
+		{"Bearer " + pressureHandlerTestToken, "Bearer unrelated-role-token"},
+		{"Bearer unrelated-role-token", "Bearer " + pressureHandlerTestToken},
+	} {
+		req := httptest.NewRequest(http.MethodGet, Path, nil)
+		for _, value := range auth {
+			req.Header.Add("Authorization", value)
+		}
+		denied := httptest.NewRecorder()
+		h.ServeHTTP(denied, req)
+		if denied.Code != http.StatusUnauthorized || denied.Body.Len() != 0 ||
+			stockCalls.Load() != before || f.calls.Load() != 1 {
+			t.Fatal("ambiguous Authorization was not refused before observation")
+		}
+	}
+
 	w := pressureHandlerRequest(h, http.MethodGet, Path, pressureHandlerTestToken)
+	assertPressureHandlerWireAllowlist(t, w)
 	rows := decodePressureHandlerRows(t, w, http.StatusOK)
 	if rows[0].Host != "reviewed" || rows[0].Status != "current" || rows[0].SampleExpiresAt == nil {
 		t.Fatal("did not project the reviewed host sample through the authenticated response")
@@ -94,6 +112,33 @@ func TestPressureHandlerIsOptionalAndRetainsAuthBoundary(t *testing.T) {
 	}
 	h.SetPressureDashboard(nil)
 	checkAbsent()
+}
+
+func assertPressureHandlerWireAllowlist(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
+	var wire struct {
+		HostPressure []map[string]json.RawMessage `json:"host_pressure"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &wire); err != nil || len(wire.HostPressure) != 1 {
+		t.Fatalf("expected one wire pressure row: %v", err)
+	}
+	row := wire.HostPressure[0]
+	want := []string{"host", "status", "last_observed_at", "sample_expires_at", "sample_remaining_ms", "readings"}
+	if len(row) != len(want) {
+		t.Fatalf("pressure row has %d fields, want %d", len(row), len(want))
+	}
+	for _, key := range want {
+		if _, ok := row[key]; !ok {
+			t.Fatalf("missing allowlisted pressure row field %q", key)
+		}
+	}
+	var readings map[string]json.RawMessage
+	if err := json.Unmarshal(row["readings"], &readings); err != nil || len(readings) != 1 {
+		t.Fatalf("expected only the measured reading in the response: %v", err)
+	}
+	if _, ok := readings["memoryAvailableBytes"]; !ok {
+		t.Fatal("response did not contain its sole approved measurement")
+	}
 }
 
 func TestPressureHandlerChecksExpiryAfterExistingSourceWork(t *testing.T) {
