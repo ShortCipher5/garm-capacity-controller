@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strings"
@@ -106,6 +107,7 @@ type tier1GuardedOwner struct {
 type tier1RetireReadCounts struct {
 	StopAccepted, StopTerminal, DeleteAccepted, DeleteTerminal int
 	PhysicalAttempt, PhysicalResponse                          int
+	DeleteTerminalEncodeOK, DeleteTerminalCanceled             int
 }
 
 func tier1HexUUID(seq int) string {
@@ -563,12 +565,20 @@ func (o *tier1GuardedOwner) serve(w http.ResponseWriter, r *http.Request) {
 			outcome = "succeeded"
 		}
 		in := st.retireIntent
-		json.NewEncoder(w).Encode(nativeidentity.RetirementOperationRecord{
+		encodeErr := json.NewEncoder(w).Encode(nativeidentity.RetirementOperationRecord{
 			PermitID: in.PermitID, IntentDigest: claim.IntentDigest, ClaimID: claim.ID,
 			RequestDigest: claim.RequestDigest, DomainID: in.DomainID, PolicyDigest: in.PolicyDigest,
 			NativeName: in.NativeName, ResourceID: in.ResourceID, Dataset: in.Dataset,
 			DatasetGUID: in.DatasetGUID, Step: claim.Step, OperationID: opID, Outcome: outcome,
 		})
+		if terminal && claim.Step == admission.NativeRetireDelete {
+			if encodeErr == nil {
+				o.retireReadCounts.DeleteTerminalEncodeOK++
+			}
+			if r.Context().Err() != nil {
+				o.retireReadCounts.DeleteTerminalCanceled++
+			}
+		}
 		return
 	}
 	w.WriteHeader(404)
@@ -874,7 +884,11 @@ func TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences(t *testi
 	sourcePin := hex.EncodeToString(sourceSPKI[:])
 
 	var rpcHandler atomic.Value
+	var nextReleaseTrace atomic.Pointer[httptrace.ClientTrace]
 	rpcSrv, clientTLSA, clientTLSB, baseFingerprint := tier1RPCServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if trace := nextReleaseTrace.Swap(nil); trace != nil {
+			r = r.WithContext(httptrace.WithClientTrace(r.Context(), trace))
+		}
 		rpcHandler.Load().(http.Handler).ServeHTTP(w, r)
 	}))
 	fpA := nativeidentity.Fingerprint(clientTLSA.Certificates[0].Certificate[0])
@@ -1202,12 +1216,24 @@ func TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences(t *testi
 	owner.dropNextDeleteAcceptedGET = true
 	owner.mu.Unlock()
 
+	var ownerRequestWrites, ownerResponseStarts, ownerRequestWriteErrors atomic.Uint64
+	nextReleaseTrace.Store(&httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			ownerRequestWrites.Add(1)
+			if info.Err != nil {
+				ownerRequestWriteErrors.Add(1)
+			}
+		},
+		GotFirstResponseByte: func() { ownerResponseStarts.Add(1) },
+	})
 	releaseStart := time.Now()
 	delRespA, err := rpcClientA.DeleteNativeStockProvider(ctx, gatewayrpc.NativeStockDeletionRequest{
 		Controller: tier1Controller, Handle: handleA.String(), PoolID: tier1PoolA,
 	})
 	if err != nil || delRespA.Outcome != gatewayrpc.OutcomeReleased {
 		elapsed := time.Since(releaseStart)
+		t.Logf("synthetic release HTTP: request_writes=%d write_errors=%d response_starts=%d",
+			ownerRequestWrites.Load(), ownerRequestWriteErrors.Load(), ownerResponseStarts.Load())
 		owner.mu.Lock()
 		stopPOST, deletePOST, ackDropArmed := owner.stopCalls, owner.deleteCalls, owner.dropNextDeleteACK
 		reads := owner.retireReadCounts
