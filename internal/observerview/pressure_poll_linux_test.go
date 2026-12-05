@@ -223,7 +223,12 @@ func TestReviewedPressureTriageConcurrentCancellation(t *testing.T) {
 	opt, review, approve := pressureProjectionReview(t)
 	started := make(chan struct{})
 	release := make(chan struct{}, 1)
-	defer func() { release <- struct{}{} }()
+	defer func() {
+		select {
+		case release <- struct{}{}:
+		default:
+		}
+	}()
 	source, err := NewEnrolledPressureProjection(opt, review, pressureProjectionSampler(func(context.Context) (enrolledmonitoring.Sample[hosthealth.HostPressureWireV1], error) {
 		close(started)
 		<-release
