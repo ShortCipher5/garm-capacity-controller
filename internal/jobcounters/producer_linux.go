@@ -215,7 +215,14 @@ func (p *Producer) confirmIdentity() error {
 // directory, and confirms the workload init is actually a member. The
 // descriptor identity is pinned for the whole custody window.
 func (p *Producer) confirmCgroup() (uint64, uint64, error) {
-	raw, err := p.cgroup.SyscallConn()
+	return cgroupConfirmer(p.cgroup, p.initPID)
+}
+
+func confirmHeldCgroup(cgroup *os.File, initPID int) (uint64, uint64, error) {
+	if cgroup == nil || initPID <= 1 {
+		return 0, 0, fmt.Errorf("%w: workload cgroup descriptor unusable", ErrProducer)
+	}
+	raw, err := cgroup.SyscallConn()
 	if err != nil {
 		return 0, 0, fmt.Errorf("%w: workload cgroup descriptor unusable", ErrProducer)
 	}
@@ -250,7 +257,7 @@ func (p *Producer) confirmCgroup() (uint64, uint64, error) {
 			return
 		}
 		for line := range strings.SplitSeq(strings.TrimSpace(string(data)), "\n") {
-			if pid, err := strconv.Atoi(line); err == nil && pid == p.initPID {
+			if pid, err := strconv.Atoi(line); err == nil && pid == initPID {
 				member = true
 			}
 		}
@@ -262,6 +269,22 @@ func (p *Producer) confirmCgroup() (uint64, uint64, error) {
 		return 0, 0, fmt.Errorf("%w: workload init is not a member of the held cgroup", ErrProducer)
 	}
 	return dev, ino, nil
+}
+
+func checkHeldCgroupAlive(cgroup *os.File, dev, ino uint64) bool {
+	if cgroup == nil {
+		return false
+	}
+	raw, err := cgroup.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var matched bool
+	err = raw.Control(func(fd uintptr) {
+		var st unix.Stat_t
+		matched = unix.Fstat(int(fd), &st) == nil && st.Nlink != 0 && uint64(st.Dev) == dev && st.Ino == ino
+	})
+	return err == nil && matched
 }
 
 // attest revalidates provenance, lease and epoch around every read. The epoch
@@ -288,16 +311,7 @@ func (p *Producer) attest() (attestation, bool) {
 	if ticks, err := ticksReader(p.initPID); err != nil || ticks != p.startTick {
 		return none, false
 	}
-	raw, err := p.cgroup.SyscallConn()
-	if err != nil {
-		return none, false
-	}
-	var matched bool
-	err = raw.Control(func(fd uintptr) {
-		var st unix.Stat_t
-		matched = unix.Fstat(int(fd), &st) == nil && st.Nlink != 0 && uint64(st.Dev) == p.dev && st.Ino == p.ino
-	})
-	if err != nil || !matched {
+	if !cgroupAliveChecker(p.cgroup, p.dev, p.ino) {
 		return none, false
 	}
 	return attestation{p.lease, p.through}, true
@@ -565,12 +579,15 @@ func scopeDigest(e cihealth.EnrolledRowScope) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// bootIDReader and ticksReader are the host epoch readers. Production uses
-// the real /proc readers; package tests may swap them to simulate a host
-// reboot or a replaced workload process epoch.
+// bootIDReader, ticksReader, cgroupConfirmer and cgroupAliveChecker are the
+// host custody readers. Production uses the real /proc and cgroup v2 syscalls;
+// package tests may swap them to simulate a host reboot, replaced epoch, or
+// held cgroup without requiring host cgroup delegation.
 var (
-	bootIDReader = readHostBootID
-	ticksReader  = readProcessStartTicks
+	bootIDReader       = readHostBootID
+	ticksReader        = readProcessStartTicks
+	cgroupConfirmer    = confirmHeldCgroup
+	cgroupAliveChecker = checkHeldCgroupAlive
 )
 
 // readHostBootID reads the host boot ID. A changed boot ID across a read
