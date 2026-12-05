@@ -86,8 +86,9 @@ func observerPressureReviewBindingEndpoint(t *testing.T, i int) enrolledmonitori
 func TestObserverPressureReviewBindingsReserveOtherHostsRoles(t *testing.T) {
 	east := observerPressureFixture(t, "east", "192.0.2.10", 10)
 	west := observerPressureFixture(t, "west", "192.0.2.11", 20)
+	west.enrollmentReviewer = observerPressureFixturePublicKey(242)
 	extra := observerPressureReviewBindingEndpoint(t, 10).ClientSPKI
-	sources, err := prepareObserverPressureSources([]observerPressureCohort{east, west}, []string{extra}, func(context.Context, string) (ssh.Signer, error) {
+	sources, err := prepareObserverPressureSources([]observerPressureCohort{east, west}, []string{extra}, nil, func(context.Context, string) (ssh.Signer, error) {
 		t.Fatal("unexpected credential lookup")
 		return nil, nil
 	})
