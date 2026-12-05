@@ -59,6 +59,15 @@ func ScopeForEnrollment(enrollment enrolledmonitoring.Enrollment) (Scope, error)
 	return Scope{enrollment.HostID, hex.EncodeToString(digest[:])}, nil
 }
 
+// NewScopedReader constructs an immutable read adapter with no sampler or
+// capture authority. Callers must still check current roster authority.
+func NewScopedReader(history *History, scope Scope) (*Recorder, error) {
+	if history == nil || !validScope(scope) {
+		return nil, ErrInvalid
+	}
+	return &Recorder{history: history, scope: scope}, nil
+}
+
 // Capture stores only reported values and exact controller receipt time.
 // A failed read, a boot mismatch, or an observation with none of this
 // adapter's supported measurements appends nothing.
@@ -66,7 +75,7 @@ func ScopeForEnrollment(enrollment enrolledmonitoring.Enrollment) (Scope, error)
 // Revocation can occur after Read returns and before append; recording is not
 // atomic with lease withdrawal and does not imply a live lease or freshness.
 func (r *Recorder) Capture(ctx context.Context) error {
-	if r == nil || ctx == nil || ctx.Err() != nil {
+	if r == nil || r.gate == nil || ctx == nil || ctx.Err() != nil {
 		return ErrInvalid
 	}
 	r.mu.Lock()
