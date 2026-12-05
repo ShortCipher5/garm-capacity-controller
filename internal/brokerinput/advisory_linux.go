@@ -179,15 +179,48 @@ func advisoryStock(snapshot capacitybroker.Snapshot, policy admission.BrokerPoli
 	return stock(snapshot, policy, observed, opt, true)
 }
 
+// advisoryPressureRevision identifies one coherent trusted snapshot of the
+// exact opted-in host set, binding epochs, durable revisions and held bits.
+// A zero revision means unavailable; it never means all hosts are healthy.
+type advisoryPressureRevision [32]byte
+
+type advisoryPressureRevisionSource interface {
+	CurrentAdvisoryPressureRevision(context.Context) (advisoryPressureRevision, error)
+}
+
+func advisoryPressureCurrent(ctx context.Context, source advisoryPressureRevisionSource, expected advisoryPressureRevision) bool {
+	current, err := source.CurrentAdvisoryPressureRevision(ctx)
+	return err == nil && ctx.Err() == nil && current != (advisoryPressureRevision{}) && current == expected
+}
+
+func captureAdvisoryPlan(ctx context.Context, read func(context.Context) (ReadPlan, error), source advisoryPressureRevisionSource) (ReadPlan, advisoryPressureRevision, error) {
+	var revision advisoryPressureRevision
+	if source != nil {
+		var err error
+		revision, err = source.CurrentAdvisoryPressureRevision(ctx)
+		if err != nil || ctx.Err() != nil || revision == (advisoryPressureRevision{}) {
+			return ReadPlan{}, advisoryPressureRevision{}, unavailable("snapshot_changed_or_expired", capacitybroker.ErrSnapshot)
+		}
+	}
+	result, err := read(ctx)
+	if err == nil && source != nil && !advisoryPressureCurrent(ctx, source, revision) {
+		return ReadPlan{}, advisoryPressureRevision{}, unavailable("snapshot_changed_or_expired", capacitybroker.ErrSnapshot)
+	}
+	return result, revision, err
+}
+
 // AdvisoryLoop refreshes a cache of read-only projections. It contains no
 // allocation callback or writer. Failed/expired observations are unavailable,
 // never replaced by a fabricated empty plan.
 type AdvisoryLoop struct {
-	mu      sync.Mutex
-	plan    *ReadPlan
-	failure error
-	cancel  context.CancelFunc
-	done    chan struct{}
+	mu sync.Mutex
+	// pressureSource is fixed at construction; pressureRevision belongs to plan.
+	pressureSource   advisoryPressureRevisionSource
+	pressureRevision advisoryPressureRevision
+	plan             *ReadPlan
+	failure          error
+	cancel           context.CancelFunc
+	done             chan struct{}
 }
 
 func StartAdvisoryLoop(ctx context.Context, reader *AdvisoryReader, interval time.Duration) (*AdvisoryLoop, error) {
@@ -197,8 +230,12 @@ func StartAdvisoryLoop(ctx context.Context, reader *AdvisoryReader, interval tim
 	return startAdvisoryLoop(ctx, reader.ReadPlan, interval, 12*time.Second), nil
 }
 func startAdvisoryLoop(ctx context.Context, read func(context.Context) (ReadPlan, error), interval, pollTimeout time.Duration) *AdvisoryLoop {
+	return startAdvisoryLoopWithPressureRevision(ctx, read, interval, pollTimeout, nil)
+}
+
+func startAdvisoryLoopWithPressureRevision(ctx context.Context, read func(context.Context) (ReadPlan, error), interval, pollTimeout time.Duration, source advisoryPressureRevisionSource) *AdvisoryLoop {
 	ctx, cancel := context.WithCancel(ctx)
-	s := &AdvisoryLoop{cancel: cancel, done: make(chan struct{})}
+	s := &AdvisoryLoop{cancel: cancel, done: make(chan struct{}), pressureSource: source}
 	go func() {
 		defer close(s.done)
 		defer func() {
@@ -213,7 +250,7 @@ func startAdvisoryLoop(ctx context.Context, read func(context.Context) (ReadPlan
 				return
 			}
 			poll, stop := context.WithTimeout(ctx, pollTimeout)
-			result, err := read(poll)
+			result, revision, err := captureAdvisoryPlan(poll, read, source)
 			s.mu.Lock()
 			// A late success cannot replace unavailable or older cached advice.
 			// Check before stopping the child; stop itself cancels that context.
@@ -227,6 +264,7 @@ func startAdvisoryLoop(ctx context.Context, read func(context.Context) (ReadPlan
 			if err == nil && ctx.Err() == nil && result.ExpiresAt.After(now) {
 				copy := cloneReadPlan(result)
 				s.plan = &copy
+				s.pressureRevision = revision
 				s.failure = nil
 			}
 			s.mu.Unlock()
@@ -260,6 +298,22 @@ func (s *AdvisoryLoop) ReadPlan(ctx context.Context) (ReadPlan, error) {
 		return ReadPlan{}, capacitybroker.ErrSnapshot
 	}
 	s.mu.Lock()
+	if s.pressureSource != nil && s.plan != nil {
+		plan, revision := s.plan, s.pressureRevision
+		if !plan.ExpiresAt.After(time.Now()) {
+			s.mu.Unlock()
+			return ReadPlan{}, unavailable("snapshot_changed_or_expired", capacitybroker.ErrSnapshot)
+		}
+		s.mu.Unlock()
+		poll, cancel := context.WithTimeout(ctx, 12*time.Second)
+		current := advisoryPressureCurrent(poll, s.pressureSource, revision)
+		cancel()
+		s.mu.Lock()
+		if !current || ctx.Err() != nil || s.plan != plan {
+			s.mu.Unlock()
+			return ReadPlan{}, unavailable("snapshot_changed_or_expired", capacitybroker.ErrSnapshot)
+		}
+	}
 	defer s.mu.Unlock()
 	if s.plan == nil {
 		if s.failure != nil {
