@@ -43,13 +43,20 @@ type HostTelemetry struct {
 	Guests []incusapi.GuestTelemetry `json:"guests,omitempty"`
 }
 
+// HostPressureHistoryCapability advertises the manually requested endpoint,
+// not host enrollment, available measurements, or a placement decision.
+type HostPressureHistoryCapability struct {
+	Version int `json:"version"`
+}
+
 type Snapshot struct {
-	IncusReportedPools []ReportedPoolRow          `json:"incus_reported_pools,omitempty"`
-	WholeHosts         []HeadroomRow              `json:"whole_hosts,omitempty"`
-	Mode               string                     `json:"mode"`
-	ObservedAt         time.Time                  `json:"observed_at"`
-	Stock              *garmapi.DemandObservation `json:"stock,omitempty"`
-	Hosts              []HostTelemetry            `json:"hosts"`
+	IncusReportedPools  []ReportedPoolRow              `json:"incus_reported_pools,omitempty"`
+	WholeHosts          []HeadroomRow                  `json:"whole_hosts,omitempty"`
+	Mode                string                         `json:"mode"`
+	ObservedAt          time.Time                      `json:"observed_at"`
+	Stock               *garmapi.DemandObservation     `json:"stock,omitempty"`
+	Hosts               []HostTelemetry                `json:"hosts"`
+	HostPressureHistory *HostPressureHistoryCapability `json:"host_pressure_history,omitempty"`
 }
 
 type source struct {
@@ -173,6 +180,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.ObservedAt = time.Now().UTC()
 	s.WholeHosts = h.whole.snapshot(s.ObservedAt)
 	s.IncusReportedPools = h.reportedPools.snapshot(s.ObservedAt)
+	if h.pressureHistory != nil {
+		s.HostPressureHistory = &HostPressureHistoryCapability{Version: 1}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if s.Stock == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
