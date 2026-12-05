@@ -77,3 +77,23 @@ test("response is host-bound, bounded and versioned", () => {
     assert.throws(()=>ctx.parse(bad,"node-a"), /Invalid history/);
   }
 });
+
+test("a current 401 clears capability and readings; an ordinary 503 does not", async () => {
+  const {ctx,get,http}=fixture();
+  ctx.controls(capability,"fixture",0);
+  const [panel]=get("snapshot").children;
+  const [,button,status,results]=panel.children.slice(1);
+  const ordinary=button.events.click();
+  http[0].resolve({status:503}); await ordinary;
+  assert.equal(status.textContent,"Recorded readings are unavailable.");
+  assert.equal(get("snapshot").children.length,1);
+  const stale=button.events.click();
+  const current=button.events.click();
+  http[1].resolve({status:401}); await stale;
+  assert.equal(get("snapshot").children.length,1);
+  http[2].resolve({status:401}); await current;
+  assert.equal(get("snapshot").children.length,0);
+  assert.equal(get("snapshot").hidden,true);
+  assert.equal(results.hidden,true);
+  assert.equal(get("status").textContent,"Dashboard token was not accepted.");
+});
