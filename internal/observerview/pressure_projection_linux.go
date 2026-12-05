@@ -26,11 +26,11 @@ type PressureDashboardView struct {
 // review to a same-session sampler and owns its one pressure poller. Neither
 // construction nor rendering starts a goroutine or a remote acquisition.
 type EnrolledPressureProjection struct {
-	config     enrolledmonitoring.OptIn
-	projection *enrolledmonitoring.Projection
-	gate       *enrolledmonitoring.Gate[hosthealth.HostPressureWireV1]
-	poller     *PressurePoller
-	history    *hostpressurehistory.History
+	config       enrolledmonitoring.OptIn
+	projection   *enrolledmonitoring.Projection
+	gate         *enrolledmonitoring.Gate[hosthealth.HostPressureWireV1]
+	poller       *PressurePoller
+	history      *hostpressurehistory.History
 	historyScope hostpressurehistory.Scope
 }
 
