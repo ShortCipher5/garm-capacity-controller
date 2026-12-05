@@ -110,41 +110,48 @@ func nativeRetirementIntent(tx *sql.Tx, permit string) (NativeRetirementIntent, 
 	return v, hash, nil
 }
 func nativeRetirementCurrent(tx *sql.Tx, v NativeRetirementIntent, now time.Time) error {
+	_, err := nativeRetirementCurrentEnvelope(tx, v, now)
+	return err
+}
+
+// nativeRetirementCurrentEnvelope returns the already verified canonical
+// envelope with the currentness checks, for reuse in the same transaction.
+func nativeRetirementCurrentEnvelope(tx *sql.Tx, v NativeRetirementIntent, now time.Time) (NativeExecutionEnvelope, error) {
 	cfg, ready, epoch, _, e := sqliteMetadata(tx)
 	if e != nil {
-		return e
+		return NativeExecutionEnvelope{}, e
 	}
 	if !ready || epoch != v.Epoch || !sqliteObservationsFresh(cfg, now) {
-		return ErrFence
+		return NativeExecutionEnvelope{}, ErrFence
 	}
 	env, _, e := nativeEnvelopeRecord(tx, v.PermitID)
 	if e != nil {
-		return e
+		return NativeExecutionEnvelope{}, e
 	}
 	var sequence int64
 	if e = tx.QueryRow("SELECT bound_sequence FROM host_bindings WHERE host=?", env.Host).Scan(&sequence); e != nil || sequence != env.HostBindingSequence {
-		return ErrFence
+		return NativeExecutionEnvelope{}, ErrFence
 	}
 	var state, resource, operation string
 	if e = tx.QueryRow("SELECT state,resource_id,operation_id FROM dispatches WHERE permit_id=?", v.PermitID).Scan(&state, &resource, &operation); e != nil || state != "confirmed" || resource != v.ResourceID || operation != v.StartOperationID {
-		return ErrRetirementAuthority
+		return NativeExecutionEnvelope{}, ErrRetirementAuthority
 	}
 	plan, e := executionPlanRecord(tx, v.RequestKey)
 	if e != nil {
-		return e
+		return NativeExecutionEnvelope{}, e
 	}
 	reservations, e := sqliteReservations(tx)
 	if e != nil {
-		return e
+		return NativeExecutionEnvelope{}, e
 	}
 	reservation, ok := reservations[v.RequestKey]
 	if !ok || reservation.Request != plan.Request || (reservation.State != "creating" && reservation.State != "idle" && reservation.State != "running") {
-		return ErrRetirementAuthority
+		return NativeExecutionEnvelope{}, ErrRetirementAuthority
 	}
 	if _, e = releaseRecord(tx, v.RequestKey); !errors.Is(e, sql.ErrNoRows) {
-		return ErrRetirementAuthority
+		return NativeExecutionEnvelope{}, ErrRetirementAuthority
 	}
-	return nil
+	return env, nil
 }
 
 // Request is non-destructive and pins current exact root/job/creation lineage.
@@ -406,10 +413,7 @@ func (s *SQLiteStore) RecordNativeRetirementOperation(ctx context.Context, o nat
 		if e != nil {
 			return e
 		}
-		if e = nativeRetirementCurrent(tx, v, s.now()); e != nil {
-			return e
-		}
-		env, _, e := nativeEnvelopeRecord(tx, c.PermitID)
+		env, e := nativeRetirementCurrentEnvelope(tx, v, s.now())
 		if e != nil {
 			return e
 		}
