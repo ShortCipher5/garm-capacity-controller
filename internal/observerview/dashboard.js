@@ -21,6 +21,11 @@ function checkMeasurementExpiry() {
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) checkMeasurementExpiry();
 });
+// A bfcache restore can resume without a visibility transition. Revalidate
+// all local leases before keeping the restored snapshot on display.
+document.defaultView?.addEventListener("pageshow", (event) => {
+  if (event.persisted) checkMeasurementExpiry();
+});
 function clearMeasurementTimers() { for (const timer of measurementTimers) clearTimeout(timer); measurementTimers = []; measurementExpiryChecks = []; }
 
 function clearHostPressure() {
@@ -75,7 +80,7 @@ function renderHostPressure(observed, requestElapsed) {
     line.textContent = `RAM available ${bytes(p.memoryAvailableBytes)} of ${bytes(p.memoryTotalBytes)}; ` +
       `unreclaimable slab ${bytes(p.slabUnreclaimableBytes)}; full pressure memory ${fullPressure(p, "memory")}; ` +
       `full pressure I/O ${fullPressure(p, "io")}; swap in ${swap(p.swapInPagesPerSecond)}, ` +
-      `out ${swap(p.swapOutPagesPerSecond)}.`;
+      `out ${swap(p.swapOutPagesPerSecond)}. Sample observed at ${new Date(at).toISOString()} (UTC).`;
     const remaining = lifetime - requestElapsed();
     if (!(remaining > 0)) { expire(); return; }
     measurementExpiryChecks.push(() => { if (!(lifetime - requestElapsed() > 0)) expire(); });
