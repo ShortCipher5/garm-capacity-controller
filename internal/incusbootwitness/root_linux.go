@@ -92,7 +92,7 @@ func Capture(ctx context.Context, conn *net.UnixConn, listener ListenerPin, iden
 		return fail()
 	}
 	started := time.Now()
-	pidfd, ok := pinListener(conn, listener)
+	pidfd, _, ok := pinListener(conn, listener)
 	if !ok {
 		return fail()
 	}
@@ -114,12 +114,13 @@ func Capture(ctx context.Context, conn *net.UnixConn, listener ListenerPin, iden
 	return Candidate{facts: Facts{listener, identity, started.UTC(), finished.UTC()}, observed: true}, nil
 }
 
-func pinListener(conn *net.UnixConn, expected ListenerPin) (int, bool) {
+func pinListener(conn *net.UnixConn, expected ListenerPin) (int, LocalPressureDiagnostic, bool) {
 	raw, err := conn.SyscallConn()
 	if err != nil {
-		return -1, false
+		return -1, LocalPressureUnavailable, false
 	}
 	pidfd := -1
+	diagnostic := LocalPressureUnavailable
 	ok := false
 	e := raw.Control(func(fd uintptr) {
 		n := int(fd)
@@ -132,7 +133,12 @@ func pinListener(conn *net.UnixConn, expected ListenerPin) (int, bool) {
 			return
 		}
 		peer, e := unix.GetsockoptUcred(n, unix.SOL_SOCKET, unix.SO_PEERCRED)
-		if e != nil || peer == nil || (ListenerPin{peer.Pid, peer.Uid, peer.Gid}) != expected {
+		if e != nil {
+			return
+		}
+		var matches bool
+		diagnostic, matches = recordedListenerPeer(peer, expected)
+		if !matches {
 			return
 		}
 		got, e := unix.GetsockoptInt(n, unix.SOL_SOCKET, unix.SO_PEERPIDFD)
@@ -147,9 +153,22 @@ func pinListener(conn *net.UnixConn, expected ListenerPin) (int, bool) {
 		if pidfd >= 0 {
 			_ = unix.Close(pidfd)
 		}
-		return -1, false
+		if e != nil {
+			diagnostic = LocalPressureUnavailable
+		}
+		return -1, diagnostic, false
 	}
-	return pidfd, true
+	return pidfd, LocalPressureUnavailable, true
+}
+
+// Native peer credentials describe the recorded listener, not who handled
+// the request. A PID 1 observation is a negative diagnosis only.
+func recordedListenerPeer(peer *unix.Ucred, expected ListenerPin) (LocalPressureDiagnostic, bool) {
+	if peer != nil && peer.Pid == 1 {
+		return LocalPressureRecordedPeerPID1Unqualified, false
+	}
+	return LocalPressureUnavailable, peer != nil && peer.Pid > 1 &&
+		(ListenerPin{peer.Pid, peer.Uid, peer.Gid}) == expected
 }
 
 func pidfdLive(fd int) bool {
