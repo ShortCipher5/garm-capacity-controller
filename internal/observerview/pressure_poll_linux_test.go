@@ -271,3 +271,34 @@ func TestReviewedPressureTriageConcurrentCancellation(t *testing.T) {
 		t.Fatalf("cancelled capture published a stage or reading: %+v", view)
 	}
 }
+
+type pressureViewContext struct {
+	context.Context
+	first chan struct{}
+}
+
+func (c *pressureViewContext) Err() error {
+	err := c.Context.Err()
+	if c.first != nil {
+		close(c.first)
+		c.first = nil
+	}
+	return err
+}
+
+func TestReviewedPressureViewDiscardsStageIfCanceledWaitingForLock(t *testing.T) {
+	poller := &PressurePoller{&pressurePollState{owner: t.Context(), stage: PressureAwaitingReview}}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	initialCheck := make(chan struct{})
+	read := &pressureViewContext{Context: ctx, first: initialCheck}
+	result := make(chan PressureDashboardView, 1)
+	poller.mu.Lock()
+	go func() { result <- poller.View(read) }()
+	<-initialCheck
+	cancel()
+	poller.mu.Unlock()
+	if v := <-result; v.Stage != "" || v.Status != "unavailable" {
+		t.Fatalf("canceled view published a stage: %+v", v)
+	}
+}
