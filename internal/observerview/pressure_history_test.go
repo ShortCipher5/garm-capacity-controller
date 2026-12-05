@@ -82,7 +82,7 @@ func TestPressureHistoryDTOAndCancellation(t *testing.T) {
 		DaemonSPKISHA256: digest("4"), IncusClientSPKISHA256: digest("5")}
 	o := enrolledmonitoring.Observer{Role: enrolledmonitoring.PressureObserverRole, Mode: enrolledmonitoring.PressureObserverMode,
 		ServerSPKISHA256: digest("6"), ClientSPKISHA256: digest("7"), BootID: "01000000-0000-0000-0000-000000000000"}
-	history, err := hostpressurehistory.New(1, 4)
+	history, err := hostpressurehistory.New(1, historyLimit)
 	if err != nil {
 		t.Fatal(err)
 	}
