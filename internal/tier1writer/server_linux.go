@@ -416,14 +416,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON payload")
 			return
 		}
-		obs, denied, err := s.store.ObserveSharedGroupCapDenialReadOnly(
-			r.Context(), req.CandidateSpec, req.ExpectedPolicyRevision, req.DecisionAuditSequence, req.ExpectedChargedRunner,
-		)
+		var obs admission.SharedGroupCapReadOnlyObservation
+		var denied bool
+		var err error
+		if req.ExpectedLineageID != "" {
+			obs, denied, err = s.store.ObserveSharedGroupCapDenialForLineage(
+				r.Context(), req.CandidateSpec, req.ExpectedPolicyRevision, req.DecisionAuditSequence, req.ExpectedChargedRunner, req.ExpectedLineageID,
+			)
+		} else {
+			obs, denied, err = s.store.ObserveSharedGroupCapDenialReadOnly(
+				r.Context(), req.CandidateSpec, req.ExpectedPolicyRevision, req.DecisionAuditSequence, req.ExpectedChargedRunner,
+			)
+		}
 		if err != nil {
 			mapAdmissionError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, ObserveCapDenialResponse{Denied: denied, Observation: obs})
+		writeJSON(w, http.StatusOK, ObserveCapDenialResponse{Denied: denied, Observation: obs, LineageID: req.ExpectedLineageID})
 
 	case RouteStockAdmit:
 		if r.Method != http.MethodPost {

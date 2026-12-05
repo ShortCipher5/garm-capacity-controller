@@ -149,6 +149,21 @@ func nativeExecutionFixtureOnStoreForController(t *testing.T, config Config, s *
 			}
 			return
 		}
+		if r.URL.Path == nativeidentity.OwnerEpochPath {
+			evidenceMu.Lock()
+			raw, ok := evidence[r.URL.Path]
+			evidenceMu.Unlock()
+			var record nativeidentity.OwnerEpochRecord
+			if !ok || json.Unmarshal(raw, &record) != nil {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			record.Challenge = r.Header.Get(nativeidentity.OwnerEpochChallengeHeader)
+			w.Header().Set(nativeidentity.OwnerEpochHeader, record.Incarnation)
+			w.Header().Set(nativeidentity.OwnerEpochScopeHeader, record.ScopeSHA256)
+			_ = json.NewEncoder(w).Encode(record)
+			return
+		}
 		if r.URL.Path != nativeidentity.Path {
 			t.Error("wrong path")
 		}
