@@ -181,6 +181,9 @@ func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, jour
 		t.Fatal(e)
 	}
 	assertPhase(stop, "accepted", "succeeded")
+	if terminalOutcome == "succeeded" && !withoutDeleteAcceptance {
+		exerciseOfflineNativeDeleteAttempt(t, f, intent, digest)
+	}
 	deleted, e := s.ClaimNativeRetirement(ctx, f.owner, permit, digest, NativeRetireDelete)
 	if e != nil {
 		t.Fatal(e)
@@ -279,5 +282,83 @@ func TestNativeRetirementMigration24PreservesCharge(t *testing.T) {
 	snapshot := sqliteSnapshot(t, v)
 	if snapshot.Ready || snapshot.Allocated.Global.Runners != 1 {
 		t.Fatal("migration altered charge/readiness")
+	}
+}
+
+func exerciseOfflineNativeDeleteAttempt(t *testing.T, f nativeFixture, intent NativeRetirementIntent, digest string) {
+	t.Helper()
+	ctx := context.Background()
+	s := f.store
+	if err := s.PrepareGuardedStockTier1Journal(ctx); err != nil {
+		t.Fatal(err)
+	}
+	desc := f.observation.Record()
+	incarnation := strings.Repeat("e", 64)
+	f.setEvidence(nativeidentity.OwnerEpochPath, nativeidentity.OwnerEpochRecord{
+		Version: nativeidentity.OwnerEpochVersion, DomainID: desc.DomainID, PolicyDigest: desc.PolicyDigest,
+		OwnerClientLeaf: desc.OwnerClientLeaf, OwnerServerLeaf: desc.OwnerServerLeaf,
+		ScopeSHA256: strings.Repeat("d", 64), Incarnation: incarnation,
+		NativeServerKey: desc.NativeServerKey, NativeOrigin: desc.NativeOrigin, NativeScope: desc.NativeScope,
+		NativeServerName: desc.NativeServerName, NativeServerVersion: desc.NativeServerVersion,
+	})
+	observed, err := nativeidentity.ObserveOwnerEpoch(ctx, f.evidenceConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BindOrVerifyNativeOwnerEpoch(ctx, f.binding.Sequence, observed); err != nil {
+		t.Fatal(err)
+	}
+	var lineage string
+	if err := s.db.QueryRow("SELECT lineage_id FROM ledger_lineage WHERE id=1").Scan(&lineage); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.prepareOfflineNativeDeleteAttemptCatalog(ctx, lineage); err != nil {
+		t.Fatal(err)
+	}
+	request, err := NativeRetirementRequestDigest(intent, NativeRetireDelete)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, fresh, err := s.PrepareNativeRetirementDispatchAttempt(ctx, f.owner, lineage, intent.PermitID, digest, strings.Repeat("0", 64), incarnation); err == nil || fresh || got != (OfflineNativeDeleteAttempt{}) {
+		t.Fatalf("substituted DELETE digest: fresh=%v err=%v", fresh, err)
+	}
+	type attemptResult struct {
+		attempt OfflineNativeDeleteAttempt
+		fresh   bool
+		err     error
+	}
+	results := make(chan attemptResult, 4)
+	for i := 0; i < cap(results); i++ {
+		go func() {
+			got, fresh, err := s.PrepareNativeRetirementDispatchAttempt(ctx, f.owner, lineage, intent.PermitID, digest, request, incarnation)
+			results <- attemptResult{got, fresh, err}
+		}()
+	}
+	var want OfflineNativeDeleteAttempt
+	freshCount := 0
+	for i := 0; i < cap(results); i++ {
+		result := <-results
+		if result.err != nil || result.attempt.RecordSequence <= 0 {
+			t.Fatalf("attempt result: fresh=%v err=%v", result.fresh, result.err)
+		}
+		if want.RecordSequence != 0 && want != result.attempt {
+			t.Fatal("attempt identity diverged")
+		}
+		want = result.attempt
+		if result.fresh {
+			freshCount++
+		}
+	}
+	if freshCount != 1 {
+		t.Fatalf("fresh attempts=%d, want 1", freshCount)
+	}
+	reopened, err := OpenSQLite(s.path, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	got, fresh, err := reopened.PrepareNativeRetirementDispatchAttempt(ctx, f.owner, lineage, intent.PermitID, digest, request, incarnation)
+	if err != nil || fresh || got != want {
+		t.Fatalf("reopened original ledger did not retain exact attempt: fresh=%v err=%v", fresh, err)
 	}
 }
