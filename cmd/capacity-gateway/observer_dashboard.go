@@ -108,6 +108,16 @@ func serveObserverDashboardWithPressure(ctx context.Context, c observerDashboard
 // Only an explicit future prepared startup supplies snapshot. Default
 // startup retains the existing file-loading path and order.
 func serveObserverDashboardWithPreparedTLS(ctx context.Context, c observerDashboardConfig, listener net.Listener, pressure observerPressureAddon, snapshot *observerDashboardTLSSnapshot) error {
+	return serveObserverDashboardWithPreparedCredentials(ctx, c, listener, pressure, snapshot, nil)
+}
+
+// observerHeadroomStartupSnapshot is an explicit already loaded resolver
+// roster. The ordinary observer supplies no such roster.
+type observerHeadroomStartupSnapshot interface {
+	headroomSources(observerDashboardConfig) (map[string]observerview.HeadroomSource, error)
+}
+
+func serveObserverDashboardWithPreparedCredentials(ctx context.Context, c observerDashboardConfig, listener net.Listener, pressure observerPressureAddon, snapshot *observerDashboardTLSSnapshot, inventory observerHeadroomStartupSnapshot) error {
 	if snapshot != nil && !snapshot.matches(c) {
 		return gatewayrpc.ErrConfiguration
 	}
@@ -164,23 +174,9 @@ func serveObserverDashboardWithPreparedTLS(ctx context.Context, c observerDashbo
 	if err != nil {
 		return err
 	}
-	if len(c.WholeHosts) > 8 || len(c.WholeHostKeyFiles) > 8 {
-		return gatewayrpc.ErrConfiguration
-	}
-	resolve := sshinventory.PrivateKeyFiles(c.WholeHostKeyFiles)
-	sources := map[string]observerview.HeadroomSource{}
-	for id, target := range c.WholeHosts {
-		if target.User != "garm-inventory" {
-			return gatewayrpc.ErrConfiguration
-		}
-		if _, ok := c.WholeHostKeyFiles[target.CredentialRef]; !ok {
-			return gatewayrpc.ErrConfiguration
-		}
-		client, err := sshinventory.New(target, resolve)
-		if err != nil {
-			return gatewayrpc.ErrConfiguration
-		}
-		sources[id] = client
+	sources, err := buildObserverHeadroomSources(c, inventory)
+	if err != nil {
+		return err
 	}
 	cache, err := observerview.NewHeadroomCache(sources)
 	if err != nil {
@@ -239,4 +235,29 @@ func serveObserverDashboardWithPreparedTLS(ctx context.Context, c observerDashbo
 		}
 		return nil
 	}
+}
+
+func buildObserverHeadroomSources(c observerDashboardConfig, prepared observerHeadroomStartupSnapshot) (map[string]observerview.HeadroomSource, error) {
+	if prepared != nil {
+		return prepared.headroomSources(c)
+	}
+	if len(c.WholeHosts) > 8 || len(c.WholeHostKeyFiles) > 8 {
+		return nil, gatewayrpc.ErrConfiguration
+	}
+	resolve := sshinventory.PrivateKeyFiles(c.WholeHostKeyFiles)
+	sources := map[string]observerview.HeadroomSource{}
+	for id, target := range c.WholeHosts {
+		if target.User != "garm-inventory" {
+			return gatewayrpc.ErrConfiguration
+		}
+		if _, ok := c.WholeHostKeyFiles[target.CredentialRef]; !ok {
+			return gatewayrpc.ErrConfiguration
+		}
+		client, err := sshinventory.New(target, resolve)
+		if err != nil {
+			return gatewayrpc.ErrConfiguration
+		}
+		sources[id] = client
+	}
+	return sources, nil
 }
