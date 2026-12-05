@@ -77,5 +77,30 @@ if [[ $qualify_listener == true ]]; then
   ctl exec "$vm" -- /usr/bin/systemctl restart incus.service
   ctl exec "$vm" -- /usr/bin/python3 -I /root/incus_listener_candidate.py > "$work/listener-after.json"
   cat -- "$work/listener-before.json" "$work/listener-after.json" |
-    python3 -I internal/incussetup/qualification/incus_listener_candidate.py --compare
+    python3 -I internal/incussetup/qualification/incus_listener_candidate.py --compare |
+    tee "$work/listener-comparison.json"
+  if [[ -n ${GITHUB_OUTPUT:-} ]]; then
+    # Publish only fixed classifications, not the guest observation payload.
+    python3 -I - "$work/listener-comparison.json" >> "$GITHUB_OUTPUT" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "rb") as source:
+    raw = source.read(8193)
+if len(raw) > 8192:
+    raise RuntimeError("oversized disposable listener comparison")
+report = json.loads(raw)
+allowed = {"pid1-not-qualified", "other-peer-not-qualified", "mainpid-match-candidate-only"}
+if (report.get("scope") != "disposable-debian13-local-observation-only"
+        or report.get("same_boot") is not True
+        or report.get("direct_listener_qualified") is not False
+        or report.get("reboot_tested") is not False):
+    raise RuntimeError("unexpected disposable listener comparison")
+pair = report["before"]["finding"], report["after_restart"]["finding"]
+if not all(finding in allowed for finding in pair):
+    raise RuntimeError("unknown disposable listener finding")
+print("listener_before=" + pair[0])
+print("listener_after=" + pair[1])
+PY
+  fi
 fi
