@@ -285,7 +285,7 @@ function BridgePackage({target, plan, busy, blocked, status, approved, onApprove
     </>}
     <button type="button" disabled={busy} onClick={()=>onSend("bridge_receipt")}>Check bridge package receipt without installing</button>
     {status&&<p role="status">{status==="verified"
-      ? "Package operation closure verified. Inspect the host again before a separate Incus setup review. Placement was not enabled."
+      ? "Package operation closure verified. Reload target status, then inspect the host before a separate Incus setup review. Any reported installation hold still applies. Placement was not enabled."
       : "Package installation may be pending or its outcome is unknown. Check the receipt; do not replay the request."}</p>}
   </section>;
 }
