@@ -432,7 +432,7 @@ function ReviewedDisabledStage({target,blocked,attempt,onAttempt,group=false}) {
   return <section aria-label={name}>
     <h5>{name}</h5>
     {group?<p>Review the exact disabled pool and existing group. This records inactive intent only. It does not change active group policy, enable the pool, start runners or grant placement.</p>
-    :<p>Review the pinned repository, provider and pool template before creating a disabled pool. This never enables the pool, starts runners, adds a group membership or grants placement.</p>}
+    :<><p>Guided staging requires an original repository receipt already verified in the controller’s journal. A repository created manually in Stock GARM cannot use this step, even with its returned UUID. Manage it separately in Stock GARM.</p><p>Review the pinned repository, provider and pool template before creating a disabled pool. This never enables the pool, starts runners, adds a group membership or grants placement.</p></>}
     <label>{group?"Group intent management token":"Stock pool management token"} <input type="password" autoComplete="off" spellCheck={false} ref={token} disabled={busy}/></label>
     {!attempt&&<button type="button" disabled={busy||blocked} onClick={()=>send("review")}>{group?"Review inactive group intent":"Review disabled Stock pool"}</button>}
     {valid&&<>

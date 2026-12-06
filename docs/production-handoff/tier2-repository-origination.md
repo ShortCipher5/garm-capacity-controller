@@ -15,13 +15,21 @@ The audited source is [stock GARM v0.2.2, exact commit `fdb779af3b7e467cb71c6a77
 
 ## Prepared-stock fallback
 
-Keep ordinary stock repository administration manual. Tier 2 can continue with
-an already prepared repository if there is a verified, durably recorded original
-GARM UUID acknowledgement and current exact GitHub and configured GARM readback.
-Use the [existing UUID-only recovery](../repository-registration-origin.md#operator-recovery-for-an-already-acknowledged-registration)
-for an already acknowledged registration. Never adopt a manual row by slug,
-current state, or guessed UUID. Without its original acknowledgement, decline
-automated linkage. Disabled pool staging and dormant linkage are not activation.
+Ordinary stock repository administration is separate from Tier 2. Guided
+staging can start only when the controller's retained management journal
+already has a confirmed original registration receipt, with verified GARM UUID
+acknowledgement and exact readback. A new repository created manually in stock
+GARM does not meet that requirement, even if the operator retains the original
+UUID response: the stock operation does not write the controller journal. There
+is no installed manual handoff or import into guided staging. Keep that
+repository in the separate stock administration workflow.
+
+[Existing UUID-only recovery](../repository-registration-origin.md#operator-recovery-for-an-already-acknowledged-registration)
+can complete readback for an original acknowledgement already captured in the
+same controller journal. It cannot import a stock response, create a missing
+intent or acknowledgement, or recover a lost acknowledgement. Never adopt a
+manual row by UUID, slug, or current state. Disabled pool staging and dormant
+linkage are not activation.
 
 ## Proposed native path, subject to approval
 

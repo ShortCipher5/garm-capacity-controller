@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,8 @@ BASE = "/var/lib/garm-capacity-incus-onboarding"
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C",
        "DEBIAN_FRONTEND": "noninteractive", "HOME": "/root"}
 LIMIT = 1 << 20
+BRIDGE_HELPER = "/usr/sbin/dnsmasq"
+BRIDGE_PACKAGE = "dnsmasq-base"
 STATES = {"missing", "pristine", "pristine_missing_dnsmasq", "configured", "manual_review", "unsupported"}
 
 
@@ -176,6 +179,71 @@ def candidate():
         return ""
 
 
+def bridge_package_query(*args):
+    # Only the two fixed read-only dpkg-query operations below use this path.
+    return subprocess.run(["/usr/bin/dpkg-query", *args], env=ENV,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=2, check=False)
+
+
+def bridge_helper_identity():
+    # lstat rejects a symlink even if its endpoint is executable. Debian places
+    # the native helper here, also on merged-/usr installs.
+    for parent in ("/", "/usr", "/usr/sbin"):
+        p = os.lstat(parent)
+        if not stat.S_ISDIR(p.st_mode) or p.st_uid or p.st_mode & 0o022:
+            raise Unknown()
+    try:
+        f = os.lstat(BRIDGE_HELPER)
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISREG(f.st_mode) or f.st_uid or f.st_gid or f.st_nlink != 1 or f.st_size <= 0 or
+            f.st_mode & 0o7022 or not f.st_mode & stat.S_IXUSR):
+        raise Unknown()
+    return (f.st_dev, f.st_ino, f.st_mode, f.st_uid, f.st_gid, f.st_nlink, f.st_size, f.st_mtime_ns, f.st_ctime_ns)
+
+
+def prepared_bridge_helper_state():
+    """Return installed, absent, or unknown without running the helper.
+
+    Local package ownership and stable file identity are readiness evidence,
+    not a signed image/byte attestation. Foreign arch, diversion, partial
+    packages, missing installed files and ambiguous output are manual cases.
+    """
+    try:
+        chosen = shutil.which("dnsmasq", path=ENV["PATH"])
+        before = bridge_helper_identity()
+        arch = native_package_architecture()
+        names = (BRIDGE_PACKAGE, BRIDGE_PACKAGE + ":" + arch)
+        args = ("-W", "-f=${binary:Package}\t${Architecture}\t${Version}\t${Status}\n", BRIDGE_PACKAGE)
+        package = bridge_package_query(*args)
+        if (package.returncode == 1 and not package.stdout and
+                package.stderr == b"dpkg-query: no packages found matching dnsmasq-base\n"):
+            if chosen is None and before is None and bridge_helper_identity() is None and shutil.which("dnsmasq", path=ENV["PATH"]) is None:
+                return "absent"
+            return "unknown"
+        if (chosen != BRIDGE_HELPER or before is None or package.returncode or package.stderr or
+                not 0 < len(package.stdout) <= 256):
+            return "unknown"
+        fields = re.fullmatch(r"([^\t\n]+)\t([^\t\n]+)\t([0-9][0-9A-Za-z.+:~-]{0,79})\t((?:install|hold) ok installed)\n",
+                              package.stdout.decode("ascii"))
+        if not fields or fields[1] not in names or fields[2] != arch:
+            return "unknown"
+        owner = bridge_package_query("-S", BRIDGE_HELPER)
+        if (owner.returncode or owner.stderr or
+                owner.stdout not in tuple((name + ": " + BRIDGE_HELPER + "\n").encode("ascii") for name in names)):
+            return "unknown"
+        # A partial package transition must not be mistaken for a stable
+        # prepared helper. Recheck metadata and the fixed executable path.
+        after = bridge_package_query(*args)
+        if (after.returncode or after.stderr or after.stdout != package.stdout or
+                bridge_helper_identity() != before or shutil.which("dnsmasq", path=ENV["PATH"]) != BRIDGE_HELPER):
+            return "unknown"
+        return "installed"
+    except (OSError, ValueError, Unknown, subprocess.SubprocessError):
+        return "unknown"
+
+
 def inspect(on_missing_bridge_helper=None):
     if not os_supported():
         return "unsupported", ""
@@ -186,10 +254,14 @@ def inspect(on_missing_bridge_helper=None):
         # For preinstalled Incus, do not approve an initialization that cannot
         # start that bridge, and do not install missing packages on this path.
         # Fresh package installation supplies dnsmasq-base before this recheck.
-        if state == "pristine" and not shutil.which("dnsmasq", path=ENV["PATH"]):
-            if on_missing_bridge_helper is not None:
-                on_missing_bridge_helper(server, version)
-            return "pristine_missing_dnsmasq", version
+        if state == "pristine":
+            helper = prepared_bridge_helper_state()
+            if helper == "absent":
+                if on_missing_bridge_helper is not None:
+                    on_missing_bridge_helper(server, version)
+                return "pristine_missing_dnsmasq", version
+            if helper != "installed":
+                return "manual_review", version
         return state, version
     # An unavailable daemon, live LXD or retained database is not "not installed".
     paths = ("/var/lib/incus", "/var/lib/lxd", "/var/snap/lxd", "/usr/bin/incus",
