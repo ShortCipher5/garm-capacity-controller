@@ -79,14 +79,20 @@ type writerPoolConfig struct {
 }
 
 type writerServeConfig struct {
-	Listen            string                                     `json:"listen"`
-	Controller        string                                     `json:"controller"`
-	Database          string                                     `json:"database"`
-	IdentityFile      string                                     `json:"identity_file"`
-	ServerTLS         securefiles.TLSFiles                       `json:"server_tls"`
-	Garm              writerGarmConfig                           `json:"garm"`
-	Pools             map[string]writerPoolConfig                `json:"pools"`
-	RetirementReaders map[string]installedRetirementReaderConfig `json:"retirement_readers,omitempty"`
+	siteAssignments          bool
+	jobUsageEnabled          bool
+	pressureAdmissionEnabled bool
+	PressureAdmission        *writerPressureAdmissionConfig             `json:"tier3_pressure,omitempty"`
+	JobLifecycle             *writerJobLifecycleConfig                  `json:"job_lifecycle,omitempty"`
+	JobUsage                 *writerJobUsageConfig                      `json:"job_usage,omitempty"`
+	Listen                   string                                     `json:"listen"`
+	Controller               string                                     `json:"controller"`
+	Database                 string                                     `json:"database"`
+	IdentityFile             string                                     `json:"identity_file"`
+	ServerTLS                securefiles.TLSFiles                       `json:"server_tls"`
+	Garm                     writerGarmConfig                           `json:"garm"`
+	Pools                    map[string]writerPoolConfig                `json:"pools"`
+	RetirementReaders        map[string]installedRetirementReaderConfig `json:"retirement_readers,omitempty"`
 }
 
 type writerOperatorConfig struct {
@@ -142,7 +148,7 @@ func validateListenAddr(addr string) error {
 }
 
 func validateServeConfig(cfg writerServeConfig) error {
-	if validateListenAddr(cfg.Listen) != nil {
+	if validateListenAddr(cfg.Listen) != nil || cfg.pressureAdmissionEnabled != (cfg.PressureAdmission != nil) || cfg.jobUsageEnabled != (cfg.JobUsage != nil) || cfg.JobUsage != nil && !cfg.JobUsage.withLifecycle(cfg.JobLifecycle).valid() {
 		return errConfig
 	}
 	if cfg.Controller == "" || strings.ContainsRune(cfg.Controller, 0) || cfg.Database == "" || cfg.IdentityFile == "" {
@@ -325,6 +331,10 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 	if err := validateInstalledRetirementReaderConfig(cfg); err != nil {
 		return err
 	}
+	lifecycle, err := configuredWriterJobLifecycle(cfg)
+	if err != nil {
+		return err
+	}
 	serverTLS, err := securefiles.LoadTLS(cfg.ServerTLS)
 	if err != nil {
 		return err
@@ -347,6 +357,40 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 
 	if err := srv.AttachActiveNativeStock(ns); err != nil {
 		return err
+	}
+	if cfg.siteAssignments {
+		closeAssignments, err := installSiteAssignments(ctx, srv, cfg)
+		if err != nil {
+			return err
+		}
+		defer closeAssignments()
+	}
+
+	if cfg.pressureAdmissionEnabled {
+		closePressure, err := installWriterPressureAdmission(srv, *cfg.PressureAdmission)
+		if err != nil {
+			return err
+		}
+		defer closePressure()
+	}
+
+	if cfg.jobUsageEnabled {
+		jobUsage, err := openWriterJobUsage(ctx, srv, cfg, lifecycle)
+		if err != nil {
+			return err
+		}
+		defer jobUsage.Close()
+		stopView, err := startWriterJobUsageDashboard(jobUsage, cfg.JobUsage.Dashboard)
+		if err != nil {
+			return err
+		}
+		defer stopView()
+	} else {
+		stopLifecycle, err := startWriterJobLifecycle(ctx, srv, cfg, lifecycle)
+		if err != nil {
+			return err
+		}
+		defer stopLifecycle()
 	}
 
 	httpServer := &http.Server{
@@ -418,6 +462,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	case "serve":
 		cfgPath := fs.String("config", "", "private writer service configuration file")
 		allow := fs.Bool("allow-experimental-tier1-writer", false, "explicitly opt in to serving the canonical active v33 Tier 1 writer")
+		pressureAdmission := fs.Bool("allow-tier3-pressure-admission", false, "require fresh installed pressure clearance for new stock placements")
+		jobUsage := fs.Bool("allow-tier3-job-usage", false, "enable writer-owned exact job usage and authenticated retained history")
+		siteAssignments := fs.Bool("allow-tier3-site-assignments", false, "serve read-only verified assignments for one enrolled managed site")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -435,6 +482,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if err := gatewayrpc.Decode(bytes.NewReader(raw), &cfg); err != nil {
 			return errConfig
 		}
+		cfg.siteAssignments = *siteAssignments
+		cfg.jobUsageEnabled = *jobUsage
+		cfg.pressureAdmissionEnabled = *pressureAdmission
 		if err := validateServeConfig(cfg); err != nil {
 			return err
 		}

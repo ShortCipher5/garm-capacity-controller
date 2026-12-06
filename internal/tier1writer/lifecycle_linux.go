@@ -312,7 +312,7 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 			mapAdmissionError(w, admission.ErrTier1OperationConflict)
 			return true
 		}
-		attempt, err := s.store.BeginActiveTier1GatewayCreate(r.Context(), req.OperationID, req.Generation, peerFP, subject)
+		attempt, err := s.store.BeginActiveTier1GatewayCreate(r.Context(), req.OperationID, req.Generation, peerFP, subject, s.readPlacementPressure(r.Context(), req.OperationID, req.Authority)...)
 		if err != nil {
 			switch {
 			case errors.Is(err, admission.ErrTier1HistoricalGatewayCreate):

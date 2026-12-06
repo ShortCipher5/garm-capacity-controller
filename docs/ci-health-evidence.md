@@ -42,14 +42,10 @@ prove archive provenance or prove that it covers all upstream tests.
 
 ## What remains unavailable
 
-- **Verified live job-to-resource attribution.** There is no live producer for
-  the required initial stock binding, the matching end-of-window evidence and
-  a qualified counter series covering that exact job on that incarnation.
-  An assigned GitHub runner, a GARM row and an Incus sample are each useful
-  evidence; their separate existence does not prove the join, and no
-  documented source proves the provider-origin join (see the capability
-  matrix above). Until one exists, the CI Health UI shows an explicit
-  unavailable state for per-job usage instead of numbers.
+- **Stock-only job-to-resource attribution.** The stock reads in the matrix
+  lack original-allocation and job-window evidence. The CI Health UI shows
+  unavailable for those readings. The guarded writer path below supplies its
+  own origin and window evidence when enrolled and qualified.
 - **Live per-test results.** The timing view does not obtain authorized report
   bytes or prove their producing job, attempt and reporter. Artifact metadata
   and an offline parser do not close that gap. The offline contract in
@@ -73,13 +69,56 @@ byte totals and positive covered durations. A sampled used-space peak has
 its own sample count and ordered peak and last-sample timestamps. A measured
 zero stays visible. Missing measurements have no numeric value.
 
-The owner dashboard requests retained usage on the existing authenticated
+The owner dashboard requests usage for current timing rows on the existing authenticated
 CI Health timing GET with `X-GARM-CI-Usage: leased-v1`. A publisher with
 qualified evidence includes the earliest applicable cutoff in the top-level
 `usage_expires_at`. Both disk formats keep their existing per-job payload.
 The browser removes usage at the earlier wall or monotonic cutoff, even
 while the page stays open. Timing, navigation, and any independently
 current history remain available.
+
+## Retained workflow usage
+
+The authenticated owner GET negotiates historical usage with
+`X-GARM-CI-Retained-Usage: leased-v1`. The dashboard groups these readings by
+reviewed workflow and identifies each job by run, attempt, and job ID. The
+publisher selects up to 32 completed jobs from the same bounded history window
+as workflow timing. It checks sidecar repository enrollment and original job
+membership at the committed history revision. The latest retained terminal
+start and end must agree with the recorded allocation's measurement window.
+
+CPU and disk counters display interval coverage and memory displays its sampled
+peak. A numeric zero means the corresponding counter or gauge measured zero.
+Missing evidence is unavailable, expired evidence is stale, and contradictory
+attribution is unverified. Historical usage has an independent display lease.
+
+The running gateway keeps collection gated. Installed qualification needs an
+authorized real job on an isolated native host with independent provider
+allocation, process and cgroup custody across the entire job window. Validate
+the managed repository/runner registration, authenticated observations,
+coverage and revocation on that host. Each disk reading needs its own qualified
+counter or gauge before it appears as measured evidence.
+
+The exact writer-owned path uses
+`capacity-tier1-writer serve --allow-experimental-tier1-writer --allow-tier3-job-usage`.
+The opt-in requires a `job_usage` block with the reviewed GitHub configuration,
+numeric repository and workflow identities, retained-history digest and cursors,
+and distinct pinned history and usage directories. The usage dashboard has a
+separate loopback TLS listener and private read token. Its configured
+repositories must match enrolled Tier 1 repository, pool and provider routes.
+
+The writer shares the exact approved GitHub source with the timing collector.
+It derives managed GARM registration scopes and native counter clients from the
+active routes. In the enrolled `capacity-native-domain` capsule configuration,
+set `control.enable_counter_custody` only for the qualified observer. The
+command requires independent retirement enrollment, sealed capsule authority
+and a qualified local procfs descriptor before it starts the owner listener.
+The owner opens collection after authoritative START and withdraws it on
+retirement or owner fencing. The writer verifies its own generation when
+committing a job observation and closes collection when the generation is lost.
+The active scaling gateway remains stateless. This path stays default-off
+pending isolated real-job CPU/RAM qualification on the installed capsule.
+
 
 | Producer | Dashboard | Result |
 |---|---|---|

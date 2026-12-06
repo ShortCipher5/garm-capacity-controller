@@ -64,6 +64,23 @@ func LoadTLSWithRootPEM(files TLSFiles, ca []byte) (*tls.Config, error) {
 	if err != nil {
 		return nil, ErrFile
 	}
+	defer clear(key)
+	return loadTLSFromPEM(ca, cert, key)
+}
+
+// LoadTLSFromPEM consumes all three already-read PEM snapshots. It makes no
+// filesystem accesses; the caller must secure and, where required, authenticate
+// those exact bytes before calling. The caller retains ownership of the PEM.
+func LoadTLSFromPEM(ca, cert, key []byte) (*tls.Config, error) {
+	const maximum = 1 << 20
+	if len(ca) == 0 || len(ca) > maximum || len(cert) == 0 || len(cert) > maximum ||
+		len(key) == 0 || len(key) > maximum {
+		return nil, ErrFile
+	}
+	return loadTLSFromPEM(ca, cert, key)
+}
+
+func loadTLSFromPEM(ca, cert, key []byte) (*tls.Config, error) {
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(ca) {
 		return nil, ErrFile

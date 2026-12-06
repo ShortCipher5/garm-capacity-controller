@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1001,6 +1002,8 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 			},
 		}
 	}
+	var pressureHeld atomic.Bool
+	var pressureReads atomic.Int64
 	startWriter := func(srvTLS *tls.Config) (*tier1writer.Server, *httptest.Server) {
 		srv, err := tier1writer.NewServer(ctx, tier1writer.ServerConfig{
 			Database: dbPath, IdentityFile: idPath, ServerTLS: srvTLS,
@@ -1017,6 +1020,29 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 			t.Fatal(err)
 		}
 		if err := srv.AttachActiveNativeStock(ns); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.AttachPlacementPressure(func(ctx context.Context, auth admission.StockProviderAuthority) *admission.Tier1PlacementPressure {
+			pressureReads.Add(1)
+			profiles, err := srv.Store().CurrentBrokerPoolProfiles(ctx)
+			if err != nil {
+				return nil
+			}
+			activation, current, err := srv.Store().LookupTier1Activation(ctx)
+			if err != nil {
+				return nil
+			}
+			now := time.Now().UTC()
+			window, err := admission.CaptureTier1PressureWindow()
+			if err != nil {
+				return nil
+			}
+			return &admission.Tier1PlacementPressure{
+				Lineage: activation.Spec.LineageID, Host: "host-a", Generation: current.Generation,
+				DomainBinding: domainBinding.Sequence, PoolRevision: profiles[auth.PoolID].Sequence,
+				Observed: now, Issued: now, Expires: now.Add(time.Second), Held: pressureHeld.Load(), Window: window,
+			}
+		}); err != nil {
 			t.Fatal(err)
 		}
 		httpSrv := httptest.NewUnstartedServer(srv)
@@ -1178,6 +1204,69 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	if _, err := gateway.StockCommandDigest(tier1Controller, authA.ProviderName, bootA); err != nil {
 		t.Fatalf("invalid synthetic stock bootstrap: %v", err)
 	}
+	// Pressure latched AFTER issuance but BEFORE this otherwise eligible
+	// grant could acquire a pending CREATE envelope or a reservation.
+	pressureHeld.Store(true)
+	beforeHold, err := allocClient.ReadPlanningState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opID := admission.Tier1GatewayCreateOperationID(authA, bootA.Name)
+	admitOp := tier1writer.DeterministicOperationID("stock-admit", "pending-grant-while-pressure-held")
+	admitSpec := cycle1.Cycle.Grants[0].Spec
+	admitSpec.Execution.Name = bootA.Name
+	admitKey := sha256.Sum256([]byte(authA.Controller + "\x00" + authA.PoolID + "\x00" + bootA.Name))
+	command, err := gateway.StockCommandDigest(tier1Controller, authA.ProviderName, bootA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitPayload, err := json.Marshal(tier1writer.StockAdmitRequest{
+		MutationHeader: tier1writer.MutationHeader{OperationID: admitOp, Generation: beforeHold.Generation},
+		Placement: admission.PlacementRequest{Key: hex.EncodeToString(admitKey[:]), Pool: authA.PoolID,
+			Resources: admitSpec.Resources, Execution: admitSpec.Execution, Hosts: []string{admitSpec.Host}, Strategy: "first_fit"},
+		Authority: authA, CommandDigest: command,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, writerHTTP.URL+tier1writer.RouteStockAdmit, bytes.NewReader(admitPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitRequest.Header.Set("Content-Type", "application/json")
+	admitTransport := &http.Transport{TLSClientConfig: gwWriterTLS.Clone(), DisableKeepAlives: true}
+	defer admitTransport.CloseIdleConnections()
+	admitResponse, err := (&http.Client{Transport: admitTransport}).Do(admitRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pressureDenial struct {
+		Code string `json:"code"`
+	}
+	decodeErr := json.NewDecoder(io.LimitReader(admitResponse.Body, 4096)).Decode(&pressureDenial)
+	_ = admitResponse.Body.Close()
+	if decodeErr != nil || admitResponse.StatusCode != http.StatusConflict || pressureDenial.Code != "host_pressure_held" ||
+		writerSrv.Store().Tier1PressureOperationSeen(ctx, admitOp) {
+		t.Fatalf("direct stock admission must refuse without journaling specifically for pressure: HTTP %d, %s, %v",
+			admitResponse.StatusCode, pressureDenial.Code, decodeErr)
+	}
+
+	if _, err := rpcClientA.CreateNativeStockProvider(ctx, bootA); err == nil {
+		t.Fatal("unused grant reached new CREATE during authenticated pressure hold")
+	}
+	afterHold, err := allocClient.ReadPlanningState(ctx)
+	if err != nil || beforeHold.State.Sequence != afterHold.State.Sequence ||
+		len(afterHold.State.Grants) != 1 || afterHold.State.Grants[0].State != "unused" ||
+		afterHold.State.Grants[0].RequestKey != "" || writerSrv.Store().Tier1PressureOperationSeen(ctx, opID) {
+		t.Fatalf("pressure refusal created pending state, changed accounting, or consumed the grant: %+v, %v", afterHold.State.Grants, err)
+	}
+	owner.mu.Lock()
+	pressureHeldCreateCalls, pressureHeldStartCalls := owner.createCalls, owner.startCalls
+	owner.mu.Unlock()
+	if pressureHeldCreateCalls != 0 || pressureHeldStartCalls != 0 {
+		t.Fatal("pressure hold reached original owner writes")
+	}
+	pressureHeld.Store(false)
 	_, createErr := rpcClientA.CreateNativeStockProvider(ctx, bootA)
 	if createErr == nil {
 		t.Fatal("expected CREATE error on dropped START ACK")
@@ -1221,7 +1310,14 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	if _, err := rpcClientA.CreateNativeStockProvider(ctx, alteredBoot); err == nil {
 		t.Fatal("an altered retry recovered the original handle")
 	}
+	pressureHeld.Store(true)
+	replayReads := pressureReads.Load()
 	createdA, err := rpcClientA.CreateNativeStockProvider(ctx, bootA)
+	pressureHeld.Store(false)
+	if pressureReads.Load() != replayReads {
+		t.Fatal("existing exact CREATE recovery depended on pressure availability")
+	}
+
 	if err != nil || createdA.Status != common.InstanceRunning {
 		t.Fatalf("installed CREATE retry did not recover the original running instance: %+v %v", createdA, err)
 	}

@@ -11,7 +11,9 @@ const value = (n, unit, factor = 1) =>
     ? `${(n / factor).toLocaleString(undefined, { maximumFractionDigits: 1 })} ${unit}`
     : "unobserved";
 
-let loaded = false;
+// Auto Refresh begins after the first rendered snapshot for this token.
+// A temporary outage clears the snapshot, not the established polling session.
+let autoRefreshSessionReady = false;
 let authorizationGeneration = 0;
 let measurementTimers = [];
 let measurementExpiryChecks = [];
@@ -27,6 +29,23 @@ function clearHostPressure() {
   byID("host-pressure").hidden = true;
   byID("host-pressure-rows").replaceChildren();
 }
+
+const hostPressurePlacementLabels = new Map([
+  ["authority_unavailable", "Placement advisory authority is unavailable."],
+  ["awaiting_current_pressure_window", "Placement advice is waiting for a complete pressure window."],
+  ["sustained_pressure_held", "Sustained pressure holds new placement proposals."],
+  ["healthy_recovery_requires_operator", "A complete healthy window is available. An operator must confirm recovery for this hold."],
+  ["not_blocked_by_pressure", "The latest reviewed window did not block new placement proposals."],
+]);
+
+const hostPressureStageLabels = new Map([
+  ["awaiting_review", ["unavailable", "Checking the host with both reviewers."]],
+  ["review_unavailable", ["unavailable", "Host review is unavailable."]],
+  ["awaiting_capture", ["unavailable", "Waiting for a host pressure reading."]],
+  ["capture_unavailable", ["unavailable", "The host pressure reading could not be collected."]],
+  ["current", ["current", "Host pressure reading is current."]],
+  ["stale", ["stale", "The previous host pressure reading has expired."]],
+]);
 
 function renderHostPressure(observed, requestElapsed) {
   const rows = observed.host_pressure;
@@ -58,9 +77,39 @@ function renderHostPressure(observed, requestElapsed) {
     host.setAttribute("aria-labelledby", heading.id);
     const line = textNode("p", "Host pressure measurements are unavailable.");
     host.append(heading, line);
+    const placement = observed.host_pressure_placement;
+    if (placement?.host === row.host) {
+      const reason = hostPressurePlacementLabels.get(placement.reason);
+      if (reason) {
+        const revision = Number.isSafeInteger(placement.hold_revision) && placement.hold_revision > 0
+          ? ` Hold revision ${placement.hold_revision}.` : "";
+        host.append(textNode("p", reason + revision));
+      }
+    }
+
     container.append(host);
 
-    const expire = () => { line.textContent = "Host pressure reading is stale. No current measurement."; };
+    const label = hostPressureStageLabels.get(row.stage);
+    let stageLine;
+    const showStage = (label) => {
+      if (!stageLine) {
+        stageLine = textNode("p", label);
+        host.append(stageLine);
+      } else {
+        stageLine.textContent = label;
+      }
+    };
+    const expire = () => {
+      line.textContent = "Host pressure reading is stale. No current measurement.";
+      if (stageLine || (label?.[0] === row.status && row.status !== "unavailable")) {
+        showStage(hostPressureStageLabels.get("stale")[1]);
+      }
+    };
+    if (row.status === "unavailable" && row.stage === "source_not_configured") {
+      line.textContent = "No host pressure source is configured.";
+      return;
+    }
+    if (label?.[0] === "unavailable" && row.status === "unavailable") showStage(label[1]);
     if (row.status === "stale") { expire(); return; }
     if (row.status !== "current" || !row.readings || typeof row.readings !== "object" || Array.isArray(row.readings)) return;
     const at = serverTime(row.last_observed_at);
@@ -78,25 +127,190 @@ function renderHostPressure(observed, requestElapsed) {
       `out ${swap(p.swapOutPagesPerSecond)}.`;
     const remaining = lifetime - requestElapsed();
     if (!(remaining > 0)) { expire(); return; }
+    if (label?.[0] === "current") showStage(label[1]);
     measurementExpiryChecks.push(() => { if (!(lifetime - requestElapsed() > 0)) expire(); });
     measurementTimers.push(setTimeout(expire, remaining));
   });
   byID("host-pressure").hidden = false;
 }
 
-byID("token").addEventListener("input", () => {
+
+// History is opt-in and uses only the authenticated snapshot's host labels.
+let historyPanel;
+let historyRequest;
+function clearPressureHistory() {
+  historyRequest?.abort();
+  historyRequest = undefined;
+  historyPanel?.remove();
+  historyPanel = undefined;
+}
+const historyHostLabel = label => typeof label === "string" && /^[A-Za-z0-9][A-Za-z0-9-]{0,62}$/.test(label);
+const historyFields = [
+  ["memoryAvailableBytes", "Available memory (MiB)", 1048576],
+  ["memoryFullAvg10Hundredths", "Memory full pressure (%)", 100],
+  ["ioFullAvg10Hundredths", "I/O full pressure (%)", 100],
+];
+const historyMarkers = ["hasPredecessor", "receiptGap", "bootChanged"];
+const exactKeys = (object, names) => object !== null && typeof object === "object" &&
+  Object.keys(object).length === names.length && names.every(name => Object.hasOwn(object, name));
+
+function historyRows(data, host) {
+  if (!exactKeys(data, ["version", "host", "points"]) || data.version !== 1 || data.host !== host ||
+      !Array.isArray(data.points) || data.points.length > 120) throw new Error("Invalid history.");
+  let previous = -Infinity;
+  return data.points.map(point => {
+    if (!exactKeys(point, ["observedAt", ...historyMarkers, ...historyFields.map(([key]) => key)]) ||
+        typeof point.observedAt !== "string" ||
+        !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(point.observedAt) ||
+        historyMarkers.some(key => typeof point[key] !== "boolean")) throw new Error("Invalid history point.");
+    const at = Date.parse(point.observedAt);
+    if (!Number.isFinite(at) || at < previous) throw new Error("Invalid history timestamp.");
+    previous = at;
+    const readings = historyFields.map(([key, , divisor], index) => {
+      const sample = point[key];
+      if (!exactKeys(sample, ["available", "value"]) || typeof sample.available !== "boolean" ||
+          !Number.isSafeInteger(sample.value) || sample.value < 0 ||
+          (index !== 0 && sample.value > 10000)) throw new Error("Invalid history reading.");
+      return sample.available ? String(sample.value / divisor) : "Unavailable";
+    });
+    const markers = [!point.hasPredecessor && "No prior reading in window", point.receiptGap && "Reporting gap",
+      point.bootChanged && "Restart"].filter(Boolean);
+    return [point.observedAt, ...readings, markers.join("; ") || "No break flagged"];
+  });
+}
+
+// Called only after validation of the bounded v1 response. Compare the
+// adjacent tail receipts, not the last two available values across a hole.
+function pressureHistoryChange(data) {
+  const none = "No comparable consecutive readings.";
+  const before = data.points.at(-2), after = data.points.at(-1);
+  if (!before || !after || !after.hasPredecessor || after.receiptGap || after.bootChanged ||
+      !(Date.parse(after.observedAt) > Date.parse(before.observedAt))) return none;
+  const signed = (n, scaled) => n === 0 ? "0" : (n > 0 ? "+" : "−") + scaled;
+  const labels = ["Available memory", "Memory full pressure", "I/O full pressure"];
+  const deltas = historyFields.flatMap(([key, , divisor], i) => {
+    if (!before[key].available || !after[key].available) return [];
+    const delta = after[key].value - before[key].value;
+    const magnitude = Math.abs(delta) / divisor;
+    const scaled = i === 0 && magnitude > 0 && magnitude < 0.01 ? "<0.01" : magnitude.toFixed(2);
+    const unit = i === 0 ? "MiB" : "percentage points";
+    return [labels[i] + " " + signed(delta, scaled) + " " + unit];
+  });
+  return deltas.length ? "Change since previous receipt: " + deltas.join("; ") + "." : none;
+}
+
+function renderPressureHistoryControl(observed, token, generation) {
+  if (observed.host_pressure_history?.version !== 1) return;
+  const labels = new Set();
+  for (const rows of [observed.hosts, observed.host_pressure]) {
+    if (Array.isArray(rows)) for (const row of rows) if (historyHostLabel(row?.host)) labels.add(row.host);
+  }
+  if (!labels.size) return;
+  const section = document.createElement("section");
+  section.append(textNode("h2", "Recorded host pressure"));
+  const label = textNode("label", "Host ");
+  const select = document.createElement("select");
+  for (const name of labels) {
+    const option = textNode("option", name);
+    option.value = name;
+    select.append(option);
+  }
+  label.append(select);
+  const open = textNode("button", "Load recorded readings");
+  open.type = "button";
+  const status = textNode("p", "");
+  status.setAttribute("role", "status");
+  const results = document.createElement("div");
+  results.style.overflowX = "auto";
+  results.tabIndex = 0;
+  results.hidden = true;
+  results.setAttribute("role", "region");
+  results.setAttribute("aria-label", "Recorded host pressure readings");
+  const clear = () => {
+    historyRequest?.abort();
+    historyRequest = undefined;
+    results.replaceChildren();
+    results.hidden = true;
+    status.textContent = "";
+  };
+  select.addEventListener("change", clear);
+  open.addEventListener("click", async () => {
+    clear();
+    const host = select.value;
+    if (!labels.has(host) || historyPanel !== section || generation !== authorizationGeneration) return;
+    const request = new AbortController();
+    historyRequest = request;
+    const current = () => historyRequest === request && historyPanel === section &&
+      select.value === host && generation === authorizationGeneration;
+    status.textContent = "Loading recorded readings…";
+    try {
+      const response = await fetch("/admin/api/v1/observer/host-pressure-history?host=" + host, {
+        headers: { Authorization: "Bearer " + token },
+        cache: "no-store", redirect: "error", credentials: "omit", signal: request.signal,
+      });
+      if (response.status === 401 && current()) {
+        invalidateDashboardAuthorization("Dashboard token was not accepted.");
+        return;
+      }
+      if (response.status !== 200) throw new Error("History unavailable.");
+      const data = await response.json();
+      const rows = historyRows(data, host);
+      if (!current()) return;
+      if (!rows.length) {
+        status.textContent = "No recorded readings in this window.";
+        return;
+      }
+      const table = document.createElement("table");
+      const header = document.createElement("tr");
+      for (const title of ["Receipt time (UTC)", ...historyFields.map(([, title]) => title), "Continuity"]) {
+        const cell = textNode("th", title);
+        cell.scope = "col";
+        header.append(cell);
+      }
+      const thead = document.createElement("thead");
+      thead.append(header);
+      const tbody = document.createElement("tbody");
+      for (const row of rows) {
+        const line = document.createElement("tr");
+        row.forEach((reading, index) => {
+          const cell = textNode(index ? "td" : "th", reading);
+          if (!index) cell.scope = "row";
+          line.append(cell);
+        });
+        tbody.append(line);
+      }
+      table.append(textNode("caption", "Recorded host pressure: " + host), thead, tbody);
+      results.replaceChildren(textNode("p", pressureHistoryChange(data)), table);
+      results.hidden = false;
+      status.textContent = "Recorded readings loaded.";
+    } catch {
+      if (current()) status.textContent = "Recorded readings are unavailable.";
+    } finally {
+      if (current()) historyRequest = undefined;
+    }
+  });
+  section.append(label, open, status, results);
+  byID("snapshot").append(section);
+  historyPanel = section;
+}
+
+function invalidateDashboardAuthorization(message) {
   ++authorizationGeneration;
   clearMeasurementTimers();
+  clearPressureHistory();
   clearHostPressure();
-  loaded = false;
+  autoRefreshSessionReady = false;
   byID("snapshot").hidden = true;
   byID("incus-reported-pools").hidden = true;
   for (const id of ["queue", "pools", "hosts", "headroom", "incus-pool-samples"]) byID(id).replaceChildren();
-  byID("status").textContent = "Enter the dashboard token to load live data.";
+  byID("status").textContent = message;
+}
+byID("token").addEventListener("input", () => {
+  invalidateDashboardAuthorization("Enter the dashboard token to load live data.");
 });
 setInterval(() => {
   checkMeasurementExpiry();
-  if (loaded && !document.hidden && byID("auto").checked && !byID("refresh").disabled) byID("refresh").click();
+  if (autoRefreshSessionReady && !document.hidden && byID("auto").checked && !byID("refresh").disabled) byID("refresh").click();
 }, 30000);
 byID("refresh").addEventListener("click", async () => {
   const generation = authorizationGeneration;
@@ -106,6 +320,7 @@ byID("refresh").addEventListener("click", async () => {
     return;
   }
   clearMeasurementTimers();
+  clearPressureHistory();
   clearHostPressure();
   byID("refresh").disabled = true;
   byID("snapshot").hidden = true;
@@ -132,7 +347,11 @@ byID("refresh").addEventListener("click", async () => {
       redirect: "error",
       credentials: "omit",
     });
-    if (result.status === 401) throw new Error("Dashboard token was not accepted.");
+    if (generation !== authorizationGeneration) return;
+    if (result.status === 401 || result.status === 403) {
+      autoRefreshSessionReady = false;
+      throw new Error("Dashboard token was not accepted.");
+    }
     if (result.status !== 200 && result.status !== 503) throw new Error("Observation is unavailable. Try again.");
     const observed = await result.json();
     if (generation !== authorizationGeneration) return;
@@ -235,12 +454,13 @@ byID("refresh").addEventListener("click", async () => {
     }
     if (!observed.hosts?.length) byID("hosts").append(textNode("p", "No Incus telemetry source configured."));
     renderHostPressure(observed, requestElapsed);
-    loaded = true;
+    if (result.status === 200) renderPressureHistoryControl(observed, token, generation);
+    autoRefreshSessionReady = true;
     byID("snapshot").hidden = false;
   } catch (error) {
     if (generation !== authorizationGeneration) return;
     clearHostPressure();
-    loaded = false;
+    clearPressureHistory();
     byID("status").textContent = error instanceof Error ? error.message : "Observation is unavailable.";
   } finally {
     byID("refresh").disabled = false;

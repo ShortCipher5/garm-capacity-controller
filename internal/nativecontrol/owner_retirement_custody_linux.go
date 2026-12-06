@@ -44,7 +44,7 @@ func NewCustodyGuardedExecutionServer(api *nativeapi.Client, policy nativeapi.Po
 	if enroll == nil {
 		return nil, ErrControl
 	}
-	return buildExecutionServer(api, policy, claims, quota, pools, serverTLS, claimTLS, controllerLeaf, true, &ownerRetirementCustody{enroll: enroll})
+	return buildExecutionServer(api, policy, claims, quota, pools, serverTLS, claimTLS, controllerLeaf, true, &ownerRetirementCustody{enroll: enroll}, nil)
 }
 
 func (o *executionOwner) retirementEnrolled(ctx context.Context) bool {

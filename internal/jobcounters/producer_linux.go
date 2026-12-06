@@ -165,6 +165,90 @@ func Open(ctx context.Context, d Dossier) (*Producer, error) {
 	return p, nil
 }
 
+// openFromProvisional builds a Producer whose opening bracket was positively
+// captured in a pre-assignment provisional ring before job start, and seeds
+// any validated in-window points already captured before numeric job identity
+// arrived. It never backdates a lease or synthesizes missing points.
+func openFromProvisional(ctx context.Context, d Dossier, openPt provisionalRingPoint, inWindow []Point) (*Producer, error) {
+	if ctx == nil || ctx.Err() != nil {
+		return nil, fmt.Errorf("%w: canceled before custody", ErrProducer)
+	}
+	if !monotonicProvisionalTime(openPt.localAfter) || openPt.point.After.IsZero() || len(inWindow) > maxPoints {
+		return nil, fmt.Errorf("%w: provisional opening bracket invalid", ErrProducer)
+	}
+	p := &Producer{
+		job: d.Job, agent: d.RunnerAgentID, enrolled: d.Enrolled, row: d.Row,
+		runtime: d.Runtime, createdAt: d.InstanceCreatedAt.UTC(), allocAt: d.AllocationObservedAt.UTC(),
+		cgroup: d.Cgroup, initPID: d.InitPID, boundary: d.Current, originalResourceID: d.OriginalResourceID,
+	}
+	if err := p.confirmIdentity(); err != nil {
+		return nil, err
+	}
+	if openPt.point.CgroupDev != p.dev || openPt.point.CgroupIno != p.ino {
+		return nil, fmt.Errorf("%w: provisional opening bracket cgroup mismatch", ErrProducer)
+	}
+	nowMonotonic := time.Now()
+	if !freshProbeActive(ctx, nowMonotonic) {
+		return nil, fmt.Errorf("%w: custody establishment expired", ErrProducer)
+	}
+	nowUTC := nowMonotonic.UTC()
+	openUTC := openPt.point.After.UTC()
+	if openUTC.After(nowUTC) {
+		return nil, fmt.Errorf("%w: provisional opening bracket in the future", ErrProducer)
+	}
+	if elapsed := nowMonotonic.Sub(openPt.localAfter); elapsed < 0 || elapsed >= cihealth.MaxJobResourceWindow {
+		return nil, fmt.Errorf("%w: provisional opening bracket expired", ErrProducer)
+	}
+	p.freshOpenedAt = openPt.localAfter
+	p.lease = lease{
+		job: p.job, runnerID: p.agent,
+		origin: p.digest, scope: scopeDigest(p.enrolled), epoch: p.bootID + "/" + strconv.FormatUint(p.startTick, 10),
+		device: "", dev: p.dev, ino: p.ino,
+		notBefore: openUTC, expires: openUTC.Add(cihealth.MaxJobResourceWindow),
+	}
+	p.session = &captureSession{initial: p.lease, current: p.attest}
+	p.through = p.lease.notBefore
+	p.initial = cihealth.StockJobResourceBinding{
+		Job: p.job, RunnerIncarnation: p.digest, RunnerAgentID: p.agent,
+		StockSourceID: p.row.SourceIdentity, StockInstanceUUID: p.row.RowID, StockPoolUUID: p.row.PoolID,
+		Runtime: p.runtime, ObservedAt: openUTC, State: cihealth.StockRunnerObservedRunning,
+	}
+	if len(inWindow) > 0 {
+		var prevCPU uint64
+		hasCPU := false
+		if openPt.point.CPUNanos != nil {
+			prevCPU, hasCPU = *openPt.point.CPUNanos, true
+		}
+		p.session.points = make([]Point, 0, len(inWindow))
+		for _, pt := range inWindow {
+			if pt.CgroupDev != p.dev || pt.CgroupIno != p.ino || pt.Device != "" ||
+				pt.DiskReadBytes != nil || pt.DiskWriteBytes != nil ||
+				pt.Before.IsZero() || pt.After.Before(pt.Before) || pt.After.After(nowUTC) ||
+				pt.Before.Before(openUTC) || pt.After.After(p.lease.expires) ||
+				pt.After.Sub(pt.Before) > cihealth.MaxJobResourceGap ||
+				(!p.session.last.IsZero() && !pt.Before.After(p.session.last)) ||
+				(pt.CPUNanos == nil && pt.MemoryBytes == nil) {
+				return nil, fmt.Errorf("%w: provisional in-window point invalid", ErrProducer)
+			}
+			if pt.CPUNanos != nil {
+				if hasCPU && *pt.CPUNanos < prevCPU {
+					return nil, fmt.Errorf("%w: provisional CPU counter reset", ErrProducer)
+				}
+				prevCPU, hasCPU = *pt.CPUNanos, true
+			}
+			cloned := clonePoint(pt)
+			p.session.points = append(p.session.points, cloned)
+			p.session.last = cloned.After
+			p.through = cloned.After
+		}
+	}
+	if _, ok := p.attest(); !ok {
+		p.Revoke()
+		return nil, fmt.Errorf("%w: custody lost during provisional promotion", ErrProducer)
+	}
+	return p, nil
+}
+
 // confirmIdentity re-reads the host evidence and requires the dossier to
 // match it exactly. This is the positive identification step: the supplied
 // epoch, workload process and cgroup are verified, not trusted.
@@ -215,7 +299,14 @@ func (p *Producer) confirmIdentity() error {
 // directory, and confirms the workload init is actually a member. The
 // descriptor identity is pinned for the whole custody window.
 func (p *Producer) confirmCgroup() (uint64, uint64, error) {
-	raw, err := p.cgroup.SyscallConn()
+	return cgroupConfirmer(p.cgroup, p.initPID)
+}
+
+func confirmHeldCgroup(cgroup *os.File, initPID int) (uint64, uint64, error) {
+	if cgroup == nil || initPID <= 1 {
+		return 0, 0, fmt.Errorf("%w: workload cgroup descriptor unusable", ErrProducer)
+	}
+	raw, err := cgroup.SyscallConn()
 	if err != nil {
 		return 0, 0, fmt.Errorf("%w: workload cgroup descriptor unusable", ErrProducer)
 	}
@@ -250,7 +341,7 @@ func (p *Producer) confirmCgroup() (uint64, uint64, error) {
 			return
 		}
 		for line := range strings.SplitSeq(strings.TrimSpace(string(data)), "\n") {
-			if pid, err := strconv.Atoi(line); err == nil && pid == p.initPID {
+			if pid, err := strconv.Atoi(line); err == nil && pid == initPID {
 				member = true
 			}
 		}
@@ -262,6 +353,22 @@ func (p *Producer) confirmCgroup() (uint64, uint64, error) {
 		return 0, 0, fmt.Errorf("%w: workload init is not a member of the held cgroup", ErrProducer)
 	}
 	return dev, ino, nil
+}
+
+func checkHeldCgroupAlive(cgroup *os.File, dev, ino uint64) bool {
+	if cgroup == nil {
+		return false
+	}
+	raw, err := cgroup.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var matched bool
+	err = raw.Control(func(fd uintptr) {
+		var st unix.Stat_t
+		matched = unix.Fstat(int(fd), &st) == nil && st.Nlink != 0 && uint64(st.Dev) == dev && st.Ino == ino
+	})
+	return err == nil && matched
 }
 
 // attest revalidates provenance, lease and epoch around every read. The epoch
@@ -288,16 +395,7 @@ func (p *Producer) attest() (attestation, bool) {
 	if ticks, err := ticksReader(p.initPID); err != nil || ticks != p.startTick {
 		return none, false
 	}
-	raw, err := p.cgroup.SyscallConn()
-	if err != nil {
-		return none, false
-	}
-	var matched bool
-	err = raw.Control(func(fd uintptr) {
-		var st unix.Stat_t
-		matched = unix.Fstat(int(fd), &st) == nil && st.Nlink != 0 && uint64(st.Dev) == p.dev && st.Ino == p.ino
-	})
-	if err != nil || !matched {
+	if !cgroupAliveChecker(p.cgroup, p.dev, p.ino) {
 		return none, false
 	}
 	return attestation{p.lease, p.through}, true
@@ -313,7 +411,7 @@ func (p *Producer) Sample(ctx context.Context) error {
 		return fmt.Errorf("%w: custody is closed", ErrProducer)
 	}
 	return p.session.record(ctx, func(device string) (Point, error) {
-		point, err := Capture(ctx, p.cgroup, device)
+		point, err := pointCapturer(ctx, p.cgroup, device)
 		if err == nil {
 			// Exclusive assignment was positively held through this captured
 			// point; advance the lease horizon to its completion time.
@@ -565,12 +663,16 @@ func scopeDigest(e cihealth.EnrolledRowScope) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// bootIDReader and ticksReader are the host epoch readers. Production uses
-// the real /proc readers; package tests may swap them to simulate a host
-// reboot or a replaced workload process epoch.
+// bootIDReader, ticksReader, cgroupConfirmer and cgroupAliveChecker are the
+// host custody readers. Production uses the real /proc and cgroup v2 syscalls;
+// package tests may swap them to simulate a host reboot, replaced epoch, or
+// held cgroup without requiring host cgroup delegation.
 var (
-	bootIDReader = readHostBootID
-	ticksReader  = readProcessStartTicks
+	bootIDReader       = readHostBootID
+	ticksReader        = readProcessStartTicks
+	cgroupConfirmer    = confirmHeldCgroup
+	cgroupAliveChecker = checkHeldCgroupAlive
+	pointCapturer      = Capture
 )
 
 // readHostBootID reads the host boot ID. A changed boot ID across a read

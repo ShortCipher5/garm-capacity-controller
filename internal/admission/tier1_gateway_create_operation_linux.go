@@ -137,7 +137,7 @@ func (a tier1GatewayCreateJournalRow) hasOriginal(original string) bool {
 // BeginActiveTier1GatewayCreate commits a durable pending envelope before the
 // only admitted caller may invoke native CREATE. Neither an identical retry,
 // an altered request, nor restart gives another caller a dispatch capability.
-func (s *SQLiteStore) BeginActiveTier1GatewayCreate(ctx context.Context, opID string, generation uint64, caller string, id Tier1GatewayCreateIdentity) (Tier1GatewayCreateAttempt, error) {
+func (s *SQLiteStore) BeginActiveTier1GatewayCreate(ctx context.Context, opID string, generation uint64, caller string, id Tier1GatewayCreateIdentity, pressure ...*Tier1PlacementPressure) (Tier1GatewayCreateAttempt, error) {
 	var none Tier1GatewayCreateAttempt
 	env := Tier1WriterEnvelope{OperationID: opID, Generation: generation, Role: Tier1RoleGateway,
 		CallerFingerprint: caller, OpKind: tier1GatewayCreateKind, RequestDigest: id.digest()}
@@ -176,13 +176,19 @@ func (s *SQLiteStore) BeginActiveTier1GatewayCreate(ctx context.Context, opID st
 		if created.IsZero() || ctx.Err() != nil {
 			return ErrUncertain
 		}
+		if err := checkTier1PlacementPressureTx(tx, act, auth, id.Authority, s.now, pressure); err != nil {
+			return err
+		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO tier1_writer_operations(
  operation_id,generation,role,caller_fingerprint,op_kind,request_digest,
  expected_sequence,state,response_json,response_hash,audit_sequence,created_at,completed_at
  ) VALUES(?,?,?,?,?,?,0,'pending','{}',?,NULL,?,'')`,
 			opID, generation, string(Tier1RoleGateway), caller, tier1GatewayCreateKind, env.RequestDigest,
 			evidenceDigest([]byte("{}")), created.Format(time.RFC3339Nano))
-		return err
+		if err != nil {
+			return err
+		}
+		return checkTier1PlacementPressureFresh(s.now(), pressure)
 	})
 	if err != nil {
 		return none, err

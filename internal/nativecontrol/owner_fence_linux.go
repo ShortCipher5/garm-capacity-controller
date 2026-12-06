@@ -36,12 +36,13 @@ type ownerFenceState struct {
 // verification, permanent drift fencing, serialized Incus surface mutation,
 // and explicit owner-epoch headers required on every mutating and read route.
 func NewGuardedExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string) (*http.Server, error) {
-	return buildExecutionServer(api, policy, claims, quota, pools, serverTLS, claimTLS, controllerLeaf, true)
+	return buildExecutionServer(api, policy, claims, quota, pools, serverTLS, claimTLS, controllerLeaf, true, nil, nil)
 }
 
 func (o *executionOwner) fence() {
 	if o != nil {
 		o.fenceState.fenced.Store(true)
+		o.counters.Fence()
 	}
 }
 

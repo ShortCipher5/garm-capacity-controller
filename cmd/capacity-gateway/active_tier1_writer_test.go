@@ -190,6 +190,23 @@ func TestActiveTier1WriterDefaultOffAndConflictRefusals(t *testing.T) {
 	if err := checkStaticConfig(valid, false); err != nil {
 		t.Fatalf("expected valid active Tier 1 writer config to pass static check, got %v", err)
 	}
+	withPressure := valid
+	pinnedWriter := *valid.ActiveTier1Writer
+	withPressure.ActiveTier1Writer, withPressure.EnableTier3PressureAdvisory = &pinnedWriter, true
+	tokenPath := filepath.Join(pki.dir, "pressure-token")
+	if err := os.WriteFile(tokenPath, []byte(strings.Repeat("a", 64)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pinnedWriter.PressureAdvisory = &allocatorPressureAdvisoryConfig{Endpoint: "https://127.0.0.1:9446",
+		TLS: securefiles.TLSFiles{CA: pki.caPath}, ServerSPKI: strings.Repeat("b", 64), TokenFile: tokenPath,
+		Host: "host-a", Epoch: 1, Roster: strings.Repeat("c", 64)}
+	if err := checkStaticConfig(withPressure, false); err != nil {
+		t.Fatalf("active pressure inspection did not accept the explicit local trust contract: %v", err)
+	}
+	pinnedWriter.PressureAdvisory.TLS = allocClientFiles
+	if err := checkStaticConfig(withPressure, false); err != errStaticConfig {
+		t.Fatalf("observer reader accepted a writer credential: %v", err)
+	}
 
 	noFlag := valid
 	noFlag.EnableActiveTier1Writer = false
@@ -204,6 +221,12 @@ func TestActiveTier1WriterDefaultOffAndConflictRefusals(t *testing.T) {
 		name   string
 		mutate func(*configuration)
 	}{
+		{"pressure_flag_without_config", func(c *configuration) { c.EnableTier3PressureAdvisory = true }},
+		{"pressure_config_without_flag", func(c *configuration) {
+			cp := *c.ActiveTier1Writer
+			cp.PressureAdvisory = &allocatorPressureAdvisoryConfig{}
+			c.ActiveTier1Writer = &cp
+		}},
 		{"database_set", func(c *configuration) { c.Database = "/tmp/must-not-open.db" }},
 		{"identity_set", func(c *configuration) { c.IdentityFile = "/tmp/must-not-open.id" }},
 		{"guarded_offline_mix", func(c *configuration) { c.EnableGuardedNativeStock = true }},

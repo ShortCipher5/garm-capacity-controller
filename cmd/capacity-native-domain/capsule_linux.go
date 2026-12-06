@@ -376,11 +376,11 @@ func serveConfiguredCapsule(ctx context.Context, path string) (result error) {
 		return e
 	}
 	defer claims.Close()
-	server, e := nativecontrol.NewCustodyGuardedExecutionServer(api, policy, claims, quota, pools, serverTLS, ownerTLS, c.Control.ControllerClientLeaf,
-		retirementOwnerEnrollment(c.Control.RetirementEnrollment, ownerTLS, serverTLS))
+	server, closeOwner, e := newConfiguredGuardedOwner(ctx, api, policy, claims, quota, pools, serverTLS, ownerTLS, c.Control)
 	if e != nil {
 		return e
 	}
+	defer closeOwner()
 	failure = capsuleLiveHeld
 	return serveCapsuleListener(ctx, c.Control.Listen, server, running)
 }

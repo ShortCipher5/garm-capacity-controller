@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observerlease"
+
 	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hosthealth"
 )
@@ -167,5 +169,167 @@ func TestPressurePollerConstructorsShareOwnerAndFailedAcquisition(t *testing.T) 
 		if v := p.View(context.Background()); v.Status != "unavailable" || v.Readings != nil {
 			t.Fatalf("an alias kept a previous sample after acquisition failed: %+v", v)
 		}
+	}
+}
+
+func TestReviewedPressureCycleSerialAndClearsOnFailure(t *testing.T) {
+	opt, review, approve := pressureProjectionReview(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var refreshes, samples int
+	var events []string
+	source, err := NewEnrolledPressureProjection(opt, review, pressureProjectionSampler(func(context.Context) (enrolledmonitoring.Sample[hosthealth.HostPressureWireV1], error) {
+		samples++
+		events = append(events, "capture")
+		n := uint64(9)
+		return enrolledmonitoring.Sample[hosthealth.HostPressureWireV1]{Observer: opt.Observer, ObservedAt: time.Now(),
+			Value: hosthealth.HostPressureWireV1{BootID: opt.Observer.BootID, MemoryAvailableBytes: &n}}, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	poller, err := NewPressurePoller(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poller.runCycle(ctx, func(ctx context.Context) bool {
+		if refreshes == 1 {
+			if samples != 1 || poller.View(ctx).Stage != PressureCurrent {
+				t.Fatal("approved refresh did not publish the capture")
+			}
+			return true
+		}
+		if samples != 1 || poller.View(ctx).Stage != PressureReviewUnavailable {
+			t.Fatal("failed refresh kept readings or triggered a capture")
+		}
+		return false
+	}, func(ctx context.Context) error {
+		refreshes++
+		events = append(events, "refresh")
+		if waiting := poller.View(ctx); waiting.Status != "unavailable" || waiting.Stage != PressureAwaitingReview || waiting.Readings != nil {
+			t.Fatal("old reading visible during refresh")
+		}
+		if refreshes == 1 {
+			approve()
+			return nil
+		}
+		return errors.New("review refused")
+	})
+	if len(events) != 3 || events[0] != "refresh" || events[1] != "capture" || events[2] != "refresh" ||
+		poller.View(ctx).Status != "unavailable" || poller.View(ctx).Stage != "" {
+		t.Fatalf("unexpected reviewed pressure lifecycle: %v", events)
+	}
+}
+
+func TestReviewedPressureTriageConcurrentCancellation(t *testing.T) {
+	opt, review, approve := pressureProjectionReview(t)
+	started := make(chan struct{})
+	release := make(chan struct{}, 1)
+	defer func() {
+		select {
+		case release <- struct{}{}:
+		default:
+		}
+	}()
+	source, err := NewEnrolledPressureProjection(opt, review, pressureProjectionSampler(func(context.Context) (enrolledmonitoring.Sample[hosthealth.HostPressureWireV1], error) {
+		close(started)
+		<-release
+		return enrolledmonitoring.Sample[hosthealth.HostPressureWireV1]{}, errors.New("private file path")
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	poller, err := NewPressurePoller(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		poller.runCycle(ctx, func(context.Context) bool { return false }, func(context.Context) error {
+			approve()
+			return nil
+		})
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("capture did not start")
+	}
+	view := poller.View(t.Context())
+	cancel()
+	release <- struct{}{}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("canceled worker did not finish")
+	}
+	if view.Stage != PressureAwaitingCapture || view.Status != "unavailable" || view.Readings != nil {
+		t.Fatalf("uncommitted sample leaked during capture: %+v", view)
+	}
+	if view := poller.View(t.Context()); view.Stage != "" || view.Status != "unavailable" || view.Readings != nil {
+		t.Fatalf("cancelled capture published a stage or reading: %+v", view)
+	}
+}
+
+type pressureViewContext struct {
+	context.Context
+	first chan struct{}
+}
+
+func (c *pressureViewContext) Err() error {
+	err := c.Context.Err()
+	if c.first != nil {
+		close(c.first)
+		c.first = nil
+	}
+	return err
+}
+
+func TestReviewedPressureViewDiscardsStageIfCanceledWaitingForLock(t *testing.T) {
+	poller := &PressurePoller{&pressurePollState{owner: t.Context(), stage: PressureAwaitingReview}}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	initialCheck := make(chan struct{})
+	read := &pressureViewContext{Context: ctx, first: initialCheck}
+	result := make(chan PressureDashboardView, 1)
+	poller.mu.Lock()
+	go func() { result <- poller.View(read) }()
+	<-initialCheck
+	cancel()
+	poller.mu.Unlock()
+	if v := <-result; v.Stage != "" || v.Status != "unavailable" {
+		t.Fatalf("canceled view published a stage: %+v", v)
+	}
+}
+
+func TestPressurePollRejectsExpiredProofWithoutContextCancellation(t *testing.T) {
+	opt, projection, approve := pressureProjectionReview(t)
+	approve()
+	var fresh atomic.Bool
+	fresh.Store(true)
+	ctx := observerlease.With(context.Background(), fresh.Load)
+	s, err := NewEnrolledPressureProjection(opt, projection, pressureProjectionSampler(
+		func(context.Context) (enrolledmonitoring.Sample[hosthealth.HostPressureWireV1], error) {
+			fresh.Store(false)
+			v := uint64(64)
+			return enrolledmonitoring.Sample[hosthealth.HostPressureWireV1]{
+				ObservedAt: time.Now(), Observer: opt.Observer,
+				Value: hosthealth.HostPressureWireV1{BootID: opt.Observer.BootID, MemoryAvailableBytes: &v},
+			}, nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.poller.runCycleWithEvidence(ctx, func(context.Context) bool {
+		t.Fatal("poll slept after losing authority")
+		return false
+	}, nil, func(context.Context, *HeldPressure) {
+		t.Fatal("expired observation was forwarded to policy")
+	})
+	if ctx.Err() != nil || s.poller.View(context.Background()).Status != "unavailable" {
+		t.Fatal("fixture did not isolate authority loss from cancellation")
 	}
 }

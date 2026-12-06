@@ -8,11 +8,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontrol"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/nativedomain"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/nativequota"
 	"io"
 	"net"
 	"os"
@@ -21,6 +16,12 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontrol"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativedomain"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativequota"
 )
 
 type controlConfig struct {
@@ -36,6 +37,7 @@ type controlConfig struct {
 	OwnerCertificate     string                    `json:"owner_certificate"`
 	OwnerKey             string                    `json:"owner_key"`
 	ControllerCA         string                    `json:"controller_ca"`
+	EnableCounterCustody bool                      `json:"enable_counter_custody,omitempty"`
 }
 
 func rootData(path string, secret bool, limit int64) ([]byte, error) {
@@ -160,10 +162,11 @@ func serveConfiguredOwner(ctx context.Context, path string, domain *nativedomain
 		return e
 	}
 	defer claims.Close()
-	server, e := newConfiguredGuardedOwner(api, policy, claims, boundary.reader, pools, serverTLS, ownerTLS, config)
+	server, closeOwner, e := newConfiguredGuardedOwner(ctx, api, policy, claims, boundary.reader, pools, serverTLS, ownerTLS, config)
 	if e != nil {
 		return e
 	}
+	defer closeOwner()
 	listener, e := net.Listen("tcp", config.Listen)
 	if e != nil {
 		return errOwner

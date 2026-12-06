@@ -20,6 +20,9 @@ import { ciSizingEndpoint, readCISizingBody, validateCISizingSnapshot } from "./
 export const endpoint = "/admin/api/v1/overview";
 export class SessionEnded extends Error {}
 export function validateOverview(value) {
+  if (value?.mode === "ci-health-only" && value.ci_health_available === true && Object.keys(value).length === 2) {
+    return value;
+  }
   const object = (v) => v && typeof v === "object" && !Array.isArray(v);
   const integer = (v) => Number.isSafeInteger(v) && v >= 0;
   const resources = (v) =>
@@ -331,7 +334,7 @@ export class ReadSession {
     try {
       const response = await this.fetcher(ciHealthEndpoint, {
         method: "GET",
-        headers: {Authorization: `Bearer ${this.#token}`, Accept: "application/json", "X-GARM-CI-Usage": "leased-v1"},
+        headers: {Authorization: `Bearer ${this.#token}`, Accept: "application/json", "X-GARM-CI-Usage": "leased-v1", "X-GARM-CI-Retained-Usage": "leased-v1"},
         credentials: "omit", cache: "no-store", redirect: "error", signal: controller.signal,
       });
       active();

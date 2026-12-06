@@ -17,6 +17,7 @@ import (
 	"sync"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
 )
 
@@ -37,6 +38,8 @@ type Server struct {
 	mu                sync.Mutex
 	store             *admission.SQLiteStore
 	nativeStock       *gateway.NativeStock
+	siteAssignments   *garmapi.DemandClient
+	placementPressure PlacementPressureReader
 	serverLeafFP      string
 	tlsConfig         *tls.Config
 	expectedLineageID string
@@ -202,6 +205,10 @@ func mapAdmissionError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "operation_conflict", "operation id reused with conflicting payload")
 	case errors.Is(err, admission.ErrTier1WriterAuthority):
 		writeError(w, http.StatusConflict, "authority_conflict", "stale generation or writer authority mismatch")
+	case errors.Is(err, admission.ErrTier1PlacementPressureHeld):
+		writeError(w, http.StatusConflict, "host_pressure_held", "new placements held for sustained host pressure")
+	case errors.Is(err, admission.ErrTier1PlacementPressureUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "host_pressure_unavailable", "fresh host pressure clearance unavailable")
 	case errors.Is(err, admission.ErrTier1GrantsPaused):
 		writeError(w, http.StatusConflict, "grants_paused", "new grant issuance is paused by operator")
 	case errors.Is(err, admission.ErrTier1UnresolvedHandover):
@@ -265,6 +272,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch r.URL.Path {
+	case RouteSiteAssignments:
+		s.serveSiteAssignments(w, r, role, auth)
 	case RouteStatus:
 		if r.Method != http.MethodGet {
 			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
@@ -482,7 +491,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			OpKind:            "admit_stock_placement",
 			RequestDigest:     digest,
 		}
-		plan, replayed, seq, err := s.store.ActiveAdmitStockProviderPlacement(r.Context(), env, req.Placement, req.Authority, req.CommandDigest)
+		plan, replayed, seq, err := s.store.ActiveAdmitStockProviderPlacement(r.Context(), env, req.Placement, req.Authority, req.CommandDigest, s.readPlacementPressure(r.Context(), req.OperationID, req.Authority)...)
 		if err != nil {
 			mapAdmissionError(w, err)
 			return

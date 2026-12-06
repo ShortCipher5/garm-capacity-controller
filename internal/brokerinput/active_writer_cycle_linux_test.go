@@ -14,6 +14,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"math/big"
@@ -491,9 +492,36 @@ func TestActiveWriterFixedPoolCapOneContentionReadOnlyDenialAndReleaseAdmission(
 		t.Fatalf("slot freeing before read-only observation issued a grant or false denial: %+v err=%v", resRace, err)
 	}
 
-	// Step 4: Now that A is actually released, the next normal cycle issues B's grant and gateway consumes it once.
-	resBAdmit, err := ActiveGrantCycleWithSharedCapEvidence(ctx, allocClient, demand, opt, 5*time.Minute, keyA)
-	if err != nil || len(resBAdmit.Cycle.Grants) != 1 || resBAdmit.Cycle.Grants[0].Spec.Authority.PoolID != poolB {
+	// A free slot can still be held for new placements. The pressure check
+	// sees the exact candidate before the writer receives a new grant request.
+	beforePressure, err := allocClient.ReadPlanningState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorize := func(_ context.Context, state tier1writer.PlanningStateResponse, grants []admission.BrokerGrantSpec) (time.Time, error) {
+		if state.Generation != beforePressure.Generation || len(grants) != 1 || grants[0].Authority.PoolID != poolB || grants[0].Host != "host-a" {
+			t.Fatalf("pressure veto received the wrong grant scope: generation=%d %+v", state.Generation, grants)
+		}
+		return time.Time{}, ErrPlacementPressureHeld
+	}
+	if held, _, err := activeGrantCycleCore(ctx, allocClient, demand, opt, 5*time.Minute, authorize); !errors.Is(err, ErrPlacementPressureHeld) || len(held.Grants) != 0 {
+		t.Fatalf("pressure did not hold new grant: %+v %v", held, err)
+	}
+	if stale, _, err := activeGrantCycleCore(ctx, allocClient, demand, opt, 5*time.Minute,
+		func(context.Context, tier1writer.PlanningStateResponse, []admission.BrokerGrantSpec) (time.Time, error) {
+			return time.Now(), nil
+		}); !errors.Is(err, ErrPlacementPressureUnavailable) || len(stale.Grants) != 0 {
+		t.Fatalf("expired health evidence allowed a new grant: %+v %v", stale, err)
+	}
+	if after, err := allocClient.ReadPlanningState(ctx); err != nil || after.State.Sequence != beforePressure.State.Sequence {
+		t.Fatalf("placement veto changed the canonical ledger: before=%d after=%d %v", beforePressure.State.Sequence, after.State.Sequence, err)
+	}
+	// Step 4: Fresh clearance permits the normal writer RPC and B consumes its grant once.
+	resBAdmit, _, err := activeGrantCycleCore(ctx, allocClient, demand, opt, 5*time.Minute,
+		func(context.Context, tier1writer.PlanningStateResponse, []admission.BrokerGrantSpec) (time.Time, error) {
+			return time.Now().Add(10 * time.Second), nil
+		})
+	if err != nil || len(resBAdmit.Grants) != 1 || resBAdmit.Grants[0].Spec.Authority.PoolID != poolB {
 		t.Fatalf("expected 1 active grant for B after A's release, got %+v err=%v", resBAdmit, err)
 	}
 	execB := execImg

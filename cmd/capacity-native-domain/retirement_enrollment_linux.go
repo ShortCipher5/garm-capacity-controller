@@ -13,6 +13,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecapsule"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontrol"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativequota"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
@@ -105,9 +106,33 @@ func retirementOwnerEnrollment(path string, ownerTLS, serverTLS *tls.Config) nat
 	}
 }
 
-func newConfiguredGuardedOwner(api *nativeapi.Client, policy nativeapi.Policy, claims *nativecontrol.ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, ownerTLS *tls.Config, cfg controlConfig) (*http.Server, error) {
-	if cfg.RetirementEnrollment == "" {
-		return nativecontrol.NewGuardedExecutionServer(api, policy, claims, quota, pools, serverTLS, ownerTLS, cfg.ControllerClientLeaf)
+func newConfiguredGuardedOwner(ctx context.Context, api *nativeapi.Client, policy nativeapi.Policy, claims *nativecontrol.ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, ownerTLS *tls.Config, cfg controlConfig) (*http.Server, func(), error) {
+	var enroll nativecontrol.EnrolledRetirement
+	if cfg.RetirementEnrollment != "" {
+		enroll = retirementOwnerEnrollment(cfg.RetirementEnrollment, ownerTLS, serverTLS)
 	}
-	return nativecontrol.NewCustodyGuardedExecutionServer(api, policy, claims, quota, pools, serverTLS, ownerTLS, cfg.ControllerClientLeaf, retirementOwnerEnrollment(cfg.RetirementEnrollment, ownerTLS, serverTLS))
+	if cfg.EnableCounterCustody {
+		if enroll == nil {
+			return nil, nil, errRetirementEnrollment
+		}
+		procRoot, err := nativecapsule.OpenQualifiedOwnerProcRoot(ctx)
+		if err != nil {
+			return nil, nil, errOwner
+		}
+		server, closeCounters, err := nativecontrol.NewGuardedExecutionServerWithCounters(ctx, api, policy, claims, quota, pools, serverTLS, ownerTLS, cfg.ControllerClientLeaf, procRoot, enroll)
+		if err != nil {
+			_ = procRoot.Close()
+			return nil, nil, err
+		}
+		return server, func() {
+			closeCounters()
+			_ = procRoot.Close()
+		}, nil
+	}
+	if enroll == nil {
+		server, err := nativecontrol.NewGuardedExecutionServer(api, policy, claims, quota, pools, serverTLS, ownerTLS, cfg.ControllerClientLeaf)
+		return server, func() {}, err
+	}
+	server, err := nativecontrol.NewCustodyGuardedExecutionServer(api, policy, claims, quota, pools, serverTLS, ownerTLS, cfg.ControllerClientLeaf, enroll)
+	return server, func() {}, err
 }

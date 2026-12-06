@@ -8,8 +8,16 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
+
+func TestConfiguredCounterOwnerRefusesMissingIndependentEnrollment(t *testing.T) {
+	server, closeOwner, err := newConfiguredGuardedOwner(t.Context(), nil, nativeapi.Policy{}, nil, nil, nil, nil, nil, controlConfig{EnableCounterCustody: true})
+	if server != nil || closeOwner != nil || !errors.Is(err, errRetirementEnrollment) {
+		t.Fatalf("configured counters did not refuse missing retirement enrollment: %v", err)
+	}
+}
 
 func TestRetirementOwnerEnrollmentUnattestedAndMissingStayDisabled(t *testing.T) {
 	check := retirementOwnerEnrollment("/no-installed-retirement-enrollment", nil, nil)

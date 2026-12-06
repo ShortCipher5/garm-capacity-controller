@@ -122,6 +122,9 @@ func (o *executionOwner) retire(ctx context.Context, in admission.NativeRetireme
 					return err
 				}
 			}
+			if o.counters != nil {
+				o.counters.revokePermit(in.PermitID)
+			}
 			operation, stepErr = o.api.StopForRetirement(ctx, x.prepared, x.quota, o.quota)
 		} else {
 			if o.fenceState.requireExplicit {
@@ -138,6 +141,9 @@ func (o *executionOwner) retire(ctx context.Context, in admission.NativeRetireme
 				if o.checkManagedSurface(ctx) != nil {
 					return ErrControl
 				}
+			}
+			if o.counters != nil {
+				o.counters.revokePermit(in.PermitID)
 			}
 			operation, stepErr = o.api.DeleteForRetirement(ctx, x.prepared, t.stop.operation, o.quota)
 			if stepErr == nil && s.custody != nil {

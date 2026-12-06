@@ -218,6 +218,7 @@ func TestCapsuleCommandRendersPrivateConfigurationAndRefusesForeignHost(t *testi
 		_ = os.Remove(dir)
 	})
 	c := capsuleActivationFixture()
+	c.Control.EnableCounterCustody = true
 	if nativecapsule.VerifyHostPin(c.HostIdentitySHA256) == nil {
 		c.HostIdentitySHA256 = strings.Repeat("b", 64)
 	}
