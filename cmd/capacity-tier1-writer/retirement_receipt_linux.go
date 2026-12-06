@@ -32,7 +32,10 @@ type retirementReceiptExpectation struct {
 func verifyRetirementReceipt(receipt nativecontrol.AcceptedRetirementSpend, expected retirementReceiptExpectation) error {
 	op := expected.Accepted
 	if op.Step != "delete" || op.Outcome != "accepted" || op.PermitID != expected.Original.PermitID ||
-		op.OperationID == "" || !isHex32(op.ClaimID) || !isHex32(op.IntentDigest) || !isHex32(op.RequestDigest) ||
+		op.DomainID != expected.Original.DomainID || op.PolicyDigest != expected.Original.PolicyDigest ||
+		op.NativeName != expected.Original.NativeName || op.ResourceID != expected.Original.ResourceID ||
+		op.Dataset != expected.Original.Dataset || op.DatasetGUID != expected.Original.DatasetGUID ||
+		op.OperationID == "" || len(op.OperationID) > 128 || !isHex32(op.ClaimID) || !isHex32(op.IntentDigest) || !isHex32(op.RequestDigest) ||
 		receipt.Operation != op {
 		return errRetirementReceiptMismatch
 	}
