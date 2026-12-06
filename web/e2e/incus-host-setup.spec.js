@@ -879,3 +879,44 @@ test("Add Server does not offer Stock dir fallback on an explicit ZFS request",a
   }
   expect(posts).toEqual(Array.from({length:2},()=>({target_id:"testhost",action:"inspect"})));
 });
+
+test("Add Server shows passive ZFS facts without qualifying topology or trusting conflicting evidence",async({page})=>{
+  const calls=[];
+  const valid={tools:"partial",module:"loaded",imported:"unavailable",importables:"not_observed",incus_reobserved:true};
+  const cases=[{passive:valid},{passive:{...valid,imported:"verified"}},
+    {passive:{...valid,incus_reobserved:false}},{passive:valid,driver:"dir"},{passive:undefined}];
+  let index=0;
+  await page.route("**/admin/api/v1/incus-setup",route=>{
+    const request=route.request();
+    expect(request.headers().authorization).toBe("Bearer "+token);
+    if(request.method()==="GET")return route.fulfill({json:{targets:[target]}});
+    calls.push(request.postDataJSON());
+    const {passive,driver="zfs"}=cases[index++];
+    return route.fulfill({json:{target_id:"testhost",review_digest:"",
+      report:{outcome:"observed",state:"configured",placement_eligible:false,root_storage_driver:"zfs"},
+      host_preflight:{incus:{state:"configured"},
+        zfs:{state:"observation_unavailable",reason_code:"zfs_topology_not_observed",
+          configured_driver:driver,requested_driver:"zfs",passive_storage:passive},
+        monitor:{state:"not_requested"}}}});
+  });
+  const panel=await open(page), evidence=panel.getByRole("region",{name:"Passive ZFS evidence"});
+  await expect(evidence).toHaveCount(0);
+  await inspect(panel);
+  await expect(evidence).toContainText("Only one of the local zfs and zpool tools was observed.");
+  await expect(evidence).toContainText("Kernel module observed loaded.");
+  await expect(evidence).toContainText("Existing Incus root was re-observed");
+  await expect(evidence).toContainText("Imported pool topology is unverified.");
+  await expect(evidence).toContainText("does not qualify ZFS for guarded scaling or authorize changes.");
+  for(let attempt=0;attempt<3;attempt++){
+    await inspect(panel);
+    await expect.poll(()=>index).toBe(attempt+2);
+    await expect(evidence).toContainText("Passive evidence could not be verified.");
+    await expect(evidence).not.toContainText("Kernel module observed loaded.");
+    await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  }
+  await inspect(panel);
+  await expect.poll(()=>index).toBe(5);
+  await expect(panel.getByRole("region",{name:"Host preflight"})).toBeVisible();
+  await expect(evidence).toHaveCount(0);
+  expect(calls).toEqual(Array.from({length:5},()=>({target_id:"testhost",action:"inspect"})));
+});

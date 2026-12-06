@@ -109,7 +109,55 @@ function preflightRow(preflight, key, states, incusState) {
     Object.hasOwn(incusPartialReasons,signal.reason_code) ? [row[0],incusPartialReasons[signal.reason_code]] : row;
 }
 
-function HostPreflight({preflight, incusState}) {
+const passiveTools={
+  present:"Both local zfs and zpool tools were observed.",
+  absent:"Neither local zfs nor zpool tool was observed.",
+  partial:"Only one of the local zfs and zpool tools was observed.",
+  unknown:"Tool presence could not be verified.",
+};
+const passiveModule={
+  loaded:"Kernel module observed loaded.",
+  unloaded:"Kernel module not observed loaded.",
+  unknown:"Kernel module state could not be verified.",
+};
+const passiveStorageFields=["tools","module","imported","importables","incus_reobserved"];
+
+function readPassiveStorage(preflight,incusState,rootDriver) {
+  const zfs=preflight?.zfs;
+  if(!zfs || typeof zfs!=="object" || Array.isArray(zfs) || !Object.hasOwn(zfs,"passive_storage"))return undefined;
+  const raw=zfs.passive_storage;
+  if(!raw || typeof raw!=="object" || Array.isArray(raw) ||
+      Object.keys(raw).length!==passiveStorageFields.length || !passiveStorageFields.every(key=>Object.hasOwn(raw,key)) ||
+      !["observation_unavailable","wrong_driver","uncertain_topology"].includes(zfs.state) ||
+      preflight.incus?.state!==incusState || !Object.hasOwn(incusPreflight,incusState) ||
+      typeof raw.tools!=="string" || !Object.hasOwn(passiveTools,raw.tools) ||
+      typeof raw.module!=="string" || !Object.hasOwn(passiveModule,raw.module) ||
+      raw.imported!=="unavailable" || raw.importables!=="not_observed" ||
+      raw.incus_reobserved!==(incusState==="configured"))return null;
+  const driver=zfs.configured_driver;
+  if((driver!==undefined && (typeof driver!=="string" || !/^[a-z][a-z0-9-]{0,31}$/.test(driver))) ||
+      (driver!==undefined && rootDriver!==undefined && driver!==rootDriver))return null;
+  return {tools:passiveTools[raw.tools],module:passiveModule[raw.module],root:raw.incus_reobserved
+    ? "Existing Incus root was re-observed during the passive check."
+    : "No existing Incus root was re-observed in this check.",
+    driver:raw.incus_reobserved && (driver==="dir"||driver==="zfs") ? driver : null};
+}
+
+function PassiveZFSEvidence({preflight,incusState,rootDriver}) {
+  const evidence=readPassiveStorage(preflight,incusState,rootDriver);
+  if(evidence===undefined)return null;
+  return <section aria-label="Passive ZFS evidence">
+    <h6>Passive ZFS evidence</h6>
+    {evidence ? <dl>
+      <dt>ZFS userspace tools</dt><dd>{evidence.tools}</dd>
+      <dt>ZFS kernel module</dt><dd>{evidence.module}</dd>
+      <dt>Incus root storage</dt><dd>{evidence.root}{evidence.driver&&<> Driver: <code>{evidence.driver}</code>.</>}</dd>
+    </dl> : <p>Passive evidence could not be verified. Do not rely on it for a storage decision.</p>}
+    <p>Imported pool topology is unverified. Importable pools were not inspected. This does not qualify ZFS for guarded scaling or authorize changes.</p>
+  </section>;
+}
+
+function HostPreflight({preflight, incusState, rootDriver}) {
   const rows=[["incus","Incus",incusPreflight],["zfs","ZFS",zfsPreflight],["monitor","Host monitor",monitorPreflight]];
   return <section aria-label="Host preflight">
     <h5>Host preflight</h5>
@@ -121,6 +169,7 @@ function HostPreflight({preflight, incusState}) {
       const [state,next]=preflightRow(preflight,key,states,incusState);
       return <div key={key} role="group" aria-label={label}><dt>{label}</dt><dd><strong>{state}</strong></dd><dd>{next}</dd></div>;
     })}</dl>
+    <PassiveZFSEvidence preflight={preflight} incusState={incusState} rootDriver={rootDriver} />
   </section>;
 }
 
@@ -702,7 +751,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
     {!review&&<SetupWorkflow workflow={target.workflow}/>}
     <button type="button" disabled={busy||target.running} onClick={()=>send("inspect")}>Inspect host without installing</button></>}
     {review&&<><h5>Read-only host observation</h5><SetupWorkflow workflow={review.workflow}/><p>{states[review.report.state]} {review.report.server_version&&(review.report.state==="missing"?"Debian package candidate: ":"Daemon version: ")+review.report.server_version+"."}</p>
-    <HostPreflight preflight={review.host_preflight} incusState={review.report.state}/>
+    <HostPreflight preflight={review.host_preflight} incusState={review.report.state} rootDriver={review.report.root_storage_driver}/>
     {review.report.state==="configured"&&<p>Default profile root storage {typeof review.report.root_storage_driver==="string" && /^[a-z][a-z0-9-]{0,31}$/.test(review.report.root_storage_driver)
       ? <><code>{review.report.root_storage_driver}</code>.</>
       : "could not be verified."} Stock GARM supports <code>dir</code>. Guarded scaling requires separately qualified <code>ZFS</code> storage.</p>}
