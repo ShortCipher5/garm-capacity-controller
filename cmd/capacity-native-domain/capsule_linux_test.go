@@ -119,7 +119,7 @@ func TestCapsuleConfigurationValidatesTemplateWithoutMintingIdentity(t *testing.
 	}
 }
 func TestCapsuleCommandDefaultsOffBeforeAnyReadOrHostEffect(t *testing.T) {
-	if e := run([]string{"--capsule-config=/nonexistent/config.json"}, io.Discard); e != errConfinement {
+	if e := run([]string{"--capsule-config=/nonexistent/config.json"}, io.Discard); e != errCapsuleDisabled {
 		t.Fatal("activation not refused first", e)
 	}
 	if e := run([]string{"--capsule-config=/nonexistent/config.json", "--domain-dir=/tmp/old"}, io.Discard); e != errOwner {

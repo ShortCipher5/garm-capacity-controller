@@ -62,7 +62,7 @@ func run(args []string, output io.Writer) error {
 			return renderCapsuleUnit(*capsulePath, output)
 		}
 		if !*allowCapsule {
-			return errConfinement
+			return errCapsuleDisabled
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()

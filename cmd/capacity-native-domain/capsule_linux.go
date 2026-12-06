@@ -204,11 +204,12 @@ type capsuleFailure struct {
 func (f capsuleFailure) Error() string { return f.reason }
 
 var (
+	errCapsuleDisabled   = capsuleFailure{1, "guarded capsule owner disabled: explicit startup opt-in required"}
 	capsuleConfigRefused = capsuleFailure{78, "capsule startup refused: verify the private configuration, enrolled host, runtime and TLS inputs"}
 	capsuleHostRefused   = capsuleFailure{79, "capsule startup refused: verify the independent service, kernel facilities and enrolled ZFS pool"}
 	capsuleBirthHeld     = capsuleFailure{80, "capsule birth incomplete: retain the original birth journals and inspect the original capsule"}
 	capsuleSealHeld      = capsuleFailure{81, "capsule startup authority unavailable: retain the original birth and verify its confinement and startup records"}
-	capsuleLiveHeld      = capsuleFailure{82, "capsule listener closed: pause grants and inspect the original owner boundary and held operations"}
+	capsuleLiveHeld      = capsuleFailure{82, "capsule listener unavailable: pause grants and inspect the original owner boundary and held operations"}
 )
 
 func ownerExitStatus(err error) int {
