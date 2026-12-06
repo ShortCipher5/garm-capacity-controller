@@ -17,6 +17,7 @@ type observerPressureSources struct {
 	runtime              *observerPressureRuntime
 	reviews              map[string]*enrolledmonitoring.Projection
 	reviewerReservedPins map[string]bool
+	historyLookups       map[string]hostpressurehistory.ActiveLookup
 	history              *hostpressurehistory.History // dormant capture only; not a read authority
 }
 
@@ -45,6 +46,7 @@ func prepareObserverPressureSourcesWithHistory(cohorts []observerPressureCohort,
 	}
 
 	var history *hostpressurehistory.History
+	var historyLookups map[string]hostpressurehistory.ActiveLookup
 	if roster != nil || epochs != nil {
 		if roster == nil || len(epochs) != len(frozen) {
 			return nil, gatewayrpc.ErrConfiguration
@@ -54,6 +56,7 @@ func prepareObserverPressureSourcesWithHistory(cohorts []observerPressureCohort,
 				return nil, gatewayrpc.ErrConfiguration
 			}
 		}
+		historyLookups = make(map[string]hostpressurehistory.ActiveLookup, len(frozen))
 		history, err = hostpressurehistory.New(len(frozen), observerPressureHistoryRetention)
 		if err != nil {
 			return nil, gatewayrpc.ErrConfiguration
@@ -96,6 +99,9 @@ func prepareObserverPressureSourcesWithHistory(cohorts []observerPressureCohort,
 		if err != nil {
 			return nil, gatewayrpc.ErrConfiguration
 		}
+		if history != nil {
+			historyLookups[c.host] = source.ActiveHistoryLookup()
+		}
 		hosts = append(hosts, c.host)
 		sources[c.host], reviews[c.host] = source, review
 	}
@@ -103,5 +109,5 @@ func prepareObserverPressureSourcesWithHistory(cohorts []observerPressureCohort,
 	if err != nil {
 		return nil, gatewayrpc.ErrConfiguration
 	}
-	return &observerPressureSources{runtime: runtime, reviews: reviews, reviewerReservedPins: reviewerReservedPins, history: history}, nil
+	return &observerPressureSources{runtime: runtime, reviews: reviews, reviewerReservedPins: reviewerReservedPins, history: history, historyLookups: historyLookups}, nil
 }
