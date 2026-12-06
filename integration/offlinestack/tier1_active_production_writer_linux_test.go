@@ -1033,10 +1033,14 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 				return nil
 			}
 			now := time.Now().UTC()
+			window, err := admission.CaptureTier1PressureWindow()
+			if err != nil {
+				return nil
+			}
 			return &admission.Tier1PlacementPressure{
 				Lineage: activation.Spec.LineageID, Host: "host-a", Generation: current.Generation,
 				DomainBinding: domainBinding.Sequence, PoolRevision: profiles[auth.PoolID].Sequence,
-				Observed: now, Issued: now, Expires: now.Add(time.Second), Held: pressureHeld.Load(),
+				Observed: now, Issued: now, Expires: now.Add(time.Second), Held: pressureHeld.Load(), Window: window,
 			}
 		}); err != nil {
 			t.Fatal(err)
@@ -1208,6 +1212,20 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 		t.Fatal(err)
 	}
 	opID := admission.Tier1GatewayCreateOperationID(authA, bootA.Name)
+	admitOp := tier1writer.DeterministicOperationID("stock-admit", "pending-grant-while-pressure-held")
+	admitSpec := cycle1.Cycle.Grants[0].Spec
+	admitSpec.Execution.Name = bootA.Name
+	admitKey := sha256.Sum256([]byte(authA.Controller + "\x00" + authA.PoolID + "\x00" + bootA.Name))
+	command, err := gateway.StockCommandDigest(tier1Controller, authA.ProviderName, bootA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gwClient.AdmitStockPlacement(ctx, admitOp, beforeHold.Generation, admission.PlacementRequest{
+		Key: hex.EncodeToString(admitKey[:]), Pool: authA.PoolID, Resources: admitSpec.Resources,
+		Execution: admitSpec.Execution, Hosts: []string{admitSpec.Host}, Strategy: "first_fit",
+	}, authA, command); !errors.Is(err, tier1writer.ErrConflict) || writerSrv.Store().Tier1PressureOperationSeen(ctx, admitOp) {
+		t.Fatalf("direct stock admission consumed or journaled an unused grant while held: %v", err)
+	}
 	if _, err := rpcClientA.CreateNativeStockProvider(ctx, bootA); err == nil {
 		t.Fatal("unused grant reached new CREATE during authenticated pressure hold")
 	}

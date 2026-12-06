@@ -121,6 +121,7 @@ func (s *SQLiteStore) ExecuteActiveTier1Mutation(
 	env Tier1WriterEnvelope,
 	allowWhenHandoverPending bool,
 	mutate func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error),
+	beforeFreshCommit ...func() error,
 ) (respJSON []byte, replayed bool, auditSeq int64, err error) {
 	if s == nil || ctx == nil || ctx.Err() != nil || !s.ActiveTier1WriterBound() || mutate == nil {
 		return nil, false, 0, ErrTier1WriterAuthority
@@ -229,6 +230,15 @@ func (s *SQLiteStore) ExecuteActiveTier1Mutation(
 			lastSeq, nowStr,
 		); err != nil {
 			return err
+		}
+		// Only fresh local mutations reach this point. Exact replay above
+		// must never depend on a new observation or lease.
+		for _, check := range beforeFreshCommit {
+			if check != nil {
+				if err := check(); err != nil {
+					return err
+				}
+			}
 		}
 		respJSON = outBytes
 		replayed = false
@@ -491,7 +501,7 @@ func (s *SQLiteStore) ActiveAdmitStockProviderPlacement(ctx context.Context, env
 		if !matchedScope {
 			return nil, ErrTier1NotActivated
 		}
-		if err := checkTier1PlacementPressureTx(tx, act, auth, authority, s.now().UTC(), pressure); err != nil {
+		if err := checkTier1PlacementPressureTx(tx, act, auth, authority, s.now, pressure); err != nil {
 			return nil, err
 		}
 		plan, outcome, txErr := s.admitPlacementTx(tx, request, &origin)
@@ -502,6 +512,8 @@ func (s *SQLiteStore) ActiveAdmitStockProviderPlacement(ctx context.Context, env
 			return nil, outcome
 		}
 		return json.Marshal(plan)
+	}, func() error {
+		return checkTier1PlacementPressureFresh(s.now(), pressure)
 	})
 	if err != nil {
 		return ExecutionPlan{}, false, 0, err

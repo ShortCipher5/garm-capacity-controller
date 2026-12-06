@@ -176,7 +176,7 @@ func (s *SQLiteStore) BeginActiveTier1GatewayCreate(ctx context.Context, opID st
 		if created.IsZero() || ctx.Err() != nil {
 			return ErrUncertain
 		}
-		if err := checkTier1PlacementPressureTx(tx, act, auth, id.Authority, created, pressure); err != nil {
+		if err := checkTier1PlacementPressureTx(tx, act, auth, id.Authority, s.now, pressure); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO tier1_writer_operations(
@@ -185,7 +185,10 @@ func (s *SQLiteStore) BeginActiveTier1GatewayCreate(ctx context.Context, opID st
  ) VALUES(?,?,?,?,?,?,0,'pending','{}',?,NULL,?,'')`,
 			opID, generation, string(Tier1RoleGateway), caller, tier1GatewayCreateKind, env.RequestDigest,
 			evidenceDigest([]byte("{}")), created.Format(time.RFC3339Nano))
-		return err
+		if err != nil {
+			return err
+		}
+		return checkTier1PlacementPressureFresh(s.now(), pressure)
 	})
 	if err != nil {
 		return none, err

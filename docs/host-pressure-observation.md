@@ -160,8 +160,10 @@ host binding, domain and pool revision before journaling a first CREATE or
 committing direct stock admission. Missing or held clearance refuses fresh
 creation without consuming the grant. The writer reads the independent
 observer before opening the ledger transaction and accepts clearance only
-within both a five-second request window and the normal observation freshness
-limit. This is a short clearance lease, not atomic revocation across services:
+within both a five-second boot-time window (including suspend) and the signed
+observation's wall-clock freshness limit. It rechecks after local authority
+reads and before publishing the first operation; expiry rolls back local
+admission. This is a short clearance lease, not atomic revocation across services:
 an already admitted operation may finish after pressure changes. Exact
 recovery, retirement, consumed placements and running jobs do not depend on
 the pressure observer.

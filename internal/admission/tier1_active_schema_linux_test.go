@@ -458,6 +458,42 @@ func TestTier1ActiveExistingV32MigrationPreservesAllStateAndActivationChecks(t *
 		t.Fatalf("unexpected activation/authority state: act=%+v auth=%+v err=%v", gotAct, gotAuth, err)
 	}
 
+	t.Run("pressure lease expires during local mutation rolls back", func(t *testing.T) {
+		wall := time.Now().UTC()
+		boot := int64(time.Minute)
+		window, err := captureTier1PressureWindow(func() (int64, error) { return boot, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof := []*Tier1PlacementPressure{{
+			Observed: wall.Add(-time.Second), Issued: wall, Expires: wall.Add(5 * time.Second), Window: window,
+		}}
+		env := Tier1WriterEnvelope{OperationID: strings.Repeat("f", 64), Generation: gotAuth.Generation,
+			Role: Tier1RoleGateway, CallerFingerprint: gotAct.Spec.GatewayClientLeaf,
+			OpKind: "admit_stock_placement", RequestDigest: strings.Repeat("a", 64)}
+		didWork := false
+		_, _, _, err = activeStore.ExecuteActiveTier1Mutation(ctx, env, false,
+			func(tx *sql.Tx, _ Tier1ActivationRecord, _ Tier1WriterAuthorityState) ([]byte, error) {
+				if err := checkTier1PlacementPressureFresh(wall, proof); err != nil {
+					return nil, err
+				}
+				if err := sqliteAudit(tx, "fixture_pressure_precommit", env.OperationID, wall); err != nil {
+					return nil, err
+				}
+				didWork = true
+				// Suspend/elapsed time advances while wall stays unchanged.
+				boot += int64(tier1PlacementPressureLifetime)
+				return []byte("{}"), nil
+			}, func() error { return checkTier1PlacementPressureFresh(wall, proof) },
+		)
+		var count int
+		if !didWork || !errors.Is(err, ErrTier1PlacementPressureUnavailable) ||
+			activeStore.Tier1PressureOperationSeen(ctx, env.OperationID) ||
+			activeStore.db.QueryRow("SELECT count(*) FROM audit WHERE kind='fixture_pressure_precommit'").Scan(&count) != nil || count != 0 {
+			t.Fatalf("expired proof committed side effects: worked=%v audit=%d err=%v", didWork, count, err)
+		}
+	})
+
 	// Verify immutability/monotonicity SQLite triggers.
 	if _, err := activeStore.db.Exec("UPDATE tier1_active_activations SET qualification_id=?", strings.Repeat("8", 64)); err == nil {
 		t.Fatal("tier1_active_activations allowed UPDATE")
