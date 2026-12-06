@@ -48,7 +48,7 @@ func TestBridgeTargetMutualPinnedExchange(t *testing.T) {
 		})
 	}()
 	defer func() { cancel(); l.Close(); <-exited }()
-	req := BridgeTargetRequest{Protocol: BridgeTargetProtocol, Method: "produce", Challenge: &BridgePrerequisiteWitnessChallenge{}}
+	req := BridgeTargetRequest{Protocol: BridgeTargetProtocol, Method: "produce", Challenge: &BridgePrerequisiteWitnessChallenge{MachineIDSHA256: bridgeWitnessDigest([]byte("physical target"))}}
 	if _, err := ExchangeBridgeTarget(ctx, l.Addr().String(), impostor, serverPin, req); err == nil {
 		t.Fatal("untrusted client admitted")
 	}
@@ -62,7 +62,7 @@ func TestBridgeTargetMutualPinnedExchange(t *testing.T) {
 }
 
 func TestBridgeTargetFrameRejectsNoncanonicalAndOversize(t *testing.T) {
-	for _, s := range []string{`{"protocol":"garm-bridge-target/v1","method":"produce","method":"dispatch"}`, `{"protocol":"garm-bridge-target/v1","method":"produce","extra":false}`, `{"Protocol":"garm-bridge-target/v1","method":"produce"}`} {
+	for _, s := range []string{`{"protocol":"garm-bridge-target/v2","method":"produce","method":"dispatch"}`, `{"protocol":"garm-bridge-target/v2","method":"produce","extra":false}`, `{"Protocol":"garm-bridge-target/v2","method":"produce"}`} {
 		raw := make([]byte, 4)
 		binary.BigEndian.PutUint32(raw, uint32(len(s)))
 		raw = append(raw, []byte(s)...)
@@ -88,5 +88,31 @@ func TestBridgeTargetResponseRequiresExactOriginalReceipt(t *testing.T) {
 	out.Result.AttemptSHA256 = s.PlanSHA256
 	if out.validFor(req) {
 		t.Fatal("foreign receipt accepted")
+	}
+}
+
+func TestBridgeTargetProtocolRefusesUnpinnedAndMismatchedWire(t *testing.T) {
+	machine := bridgeWitnessDigest([]byte("stable physical target"))
+	request := BridgeTargetRequest{Protocol: BridgeTargetProtocol, Method: "dispatch",
+		Challenge: &BridgePrerequisiteWitnessChallenge{MachineIDSHA256: machine}, Witness: []byte("fixture-witness"),
+		Approval: &BridgePrerequisiteApplyApproval{Statement: BridgePrerequisiteApplyStatement{
+			Protocol: bridgeInstallApprovalProtocol, MachineIDSHA256: machine,
+			AttemptSHA256: bridgeWitnessDigest([]byte("attempt")), PlanSHA256: bridgeWitnessDigest([]byte("plan")),
+		}, Signature: make([]byte, ed25519.SignatureSize)}}
+	if !request.valid() {
+		t.Fatal("exact transport request rejected")
+	}
+	request.Approval.Statement.MachineIDSHA256 = bridgeWitnessDigest([]byte("wrong machine"))
+	if request.valid() {
+		t.Fatal("challenge approval mismatch became dispatchable")
+	}
+	request.Approval.Statement.MachineIDSHA256 = ""
+	if request.valid() {
+		t.Fatal("unpinned approval became dispatchable")
+	}
+	request.Approval.Statement.MachineIDSHA256 = machine
+	request.Protocol = "garm-bridge-target/v1"
+	if request.valid() {
+		t.Fatal("legacy protocol upgraded itself")
 	}
 }

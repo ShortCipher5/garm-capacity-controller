@@ -84,7 +84,8 @@ func TestBridgeWitnessStaticWorkerAndOpaquePlanRoundTrip(t *testing.T) {
 	review := bridgePackageReviewFixture(t, bridgePackageFixture(t, data, false), strings.Repeat("a", 64))
 	review.start = time.Now().Add(-2 * time.Second)
 	review.expiry = review.start.Add(time.Minute)
-	challenge, ok := review.PrerequisiteWitnessChallenge(time.Now())
+	machine := strings.Repeat("c", 64)
+	challenge, ok := review.PrerequisiteWitnessChallenge(time.Now(), machine)
 	if !ok {
 		t.Fatal("fresh fixture challenge withheld")
 	}
@@ -100,18 +101,24 @@ func TestBridgeWitnessStaticWorkerAndOpaquePlanRoundTrip(t *testing.T) {
 		attr.Credential = &syscall.Credential{Uid: uid, Gid: uid}
 	}
 	p := BridgePrerequisiteWitnessPolicy{TargetID: challenge.Host.Target.ID,
-		MachineIDSHA256: strings.Repeat("c", 64), HostKeyFingerprint: challenge.Host.Target.HostKeyFingerprint,
+		MachineIDSHA256: machine, HostKeyFingerprint: challenge.Host.Target.HostKeyFingerprint,
 		WorkerManifestSHA256: bridgeWitnessDigest(manifest), WorkerSourceCommit: source, WorkerArtifactSHA256: pin,
 		WorkerIsolationSHA256: BridgePrerequisiteWorkerIsolationSHA256(), ChildUID: uid, ExpiresAt: review.expiry, Signer: signer}
 	local := func() bool { return true } // exact host path is exercised only on a commissioned target
 	capture := func(ctx context.Context, deadline time.Time, a bridgeDPKGWorkerArtifact, b bridgeDPKGWorkerBinding) (bridgeDPKGWorkerCapture, error) {
 		return captureBridgeWitnessFromRootFD(ctx, deadline, a, b, fd, owner, uid, attr)
 	}
+	changed := challenge
+	changed.MachineIDSHA256 = strings.Repeat("b", 64)
+	foreignLocal := func() bool { t.Fatal("foreign controller pin crossed into local witness"); return false }
+	if _, err := produceBridgePrerequisiteWitness(t.Context(), changed, p, manifest, image, foreignLocal, capture); !errors.Is(err, ErrBridgePrerequisiteEvidence) {
+		t.Fatalf("worker accepted a changed controller machine pin: %v", err)
+	}
 	wire, err := produceBridgePrerequisiteWitness(t.Context(), challenge, p, manifest, image, local, capture)
 	if err != nil {
 		t.Fatalf("read-only diagnostic did not yield a signed, reaped result: %v", err)
 	}
-	trust := BridgePrerequisiteWorkerTrust{PublicKey: pub, WorkerSourceCommit: source, WorkerArtifactSHA256: pin,
+	trust := BridgePrerequisiteWorkerTrust{PublicKey: pub, MachineIDSHA256: machine, WorkerSourceCommit: source, WorkerArtifactSHA256: pin,
 		WorkerIsolationSHA256: p.WorkerIsolationSHA256, ExpiresAt: p.ExpiresAt}
 	evidence, err := VerifyBridgePrerequisiteEvidence(t.Context(), review, archive, wire, trust)
 	if err != nil || evidence.Package().Action != BridgePackageInstall || evidence.StatusSHA256() != bridgeWitnessDigest(status) {

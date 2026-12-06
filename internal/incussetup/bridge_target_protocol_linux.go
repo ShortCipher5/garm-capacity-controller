@@ -23,7 +23,7 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-const BridgeTargetProtocol = "garm-bridge-target/v1"
+const BridgeTargetProtocol = "garm-bridge-target/v2"
 const bridgeTargetFrameMax = 16 << 10
 const bridgeTargetExchangeMax = 30 * time.Second
 
@@ -46,17 +46,20 @@ type BridgeTargetResponse struct {
 }
 
 func (r BridgeTargetRequest) valid() bool {
-	if r.Approval != nil && (len(r.Approval.Signature) != ed25519.SignatureSize || !bridgeCanonicalSHA256(r.Approval.Statement.AttemptSHA256) || !bridgeCanonicalSHA256(r.Approval.Statement.PlanSHA256)) {
+	if r.Approval != nil && (len(r.Approval.Signature) != ed25519.SignatureSize ||
+		r.Approval.Statement.Protocol != bridgeInstallApprovalProtocol || !bridgeCanonicalSHA256(r.Approval.Statement.MachineIDSHA256) ||
+		!bridgeCanonicalSHA256(r.Approval.Statement.AttemptSHA256) || !bridgeCanonicalSHA256(r.Approval.Statement.PlanSHA256)) {
 		return false
 	}
-	if r.Protocol != BridgeTargetProtocol {
+	if r.Protocol != BridgeTargetProtocol || r.Challenge != nil && !bridgeCanonicalSHA256(r.Challenge.MachineIDSHA256) {
 		return false
 	}
 	switch r.Method {
 	case "produce":
 		return r.Challenge != nil && len(r.Witness) == 0 && r.Approval == nil
 	case "dispatch":
-		return r.Challenge != nil && len(r.Witness) > 0 && len(r.Witness) <= bridgePrerequisiteWorkerLimit && r.Approval != nil
+		return r.Challenge != nil && len(r.Witness) > 0 && len(r.Witness) <= bridgePrerequisiteWorkerLimit && r.Approval != nil &&
+			r.Challenge.MachineIDSHA256 == r.Approval.Statement.MachineIDSHA256
 	case "receipt":
 		return r.Challenge == nil && len(r.Witness) == 0 && r.Approval != nil
 	}
@@ -245,7 +248,7 @@ func (o bridgeTargetOwner) review(q BridgePrerequisiteWitnessChallenge, now time
 	a, w := o.config.ApplyPolicy, o.config.WitnessPolicy
 	t := a.LocalTarget
 	key, err := hostbootstrap.PublicKey(t.HostKey)
-	if err != nil || !t.Valid() || !w.accepts(q, now) || q.Host.Target != (bridgePlanTarget{ID: a.TargetID, Address: t.Address, Port: t.Port, AdminUser: t.User, HostKeyFingerprint: ssh.FingerprintSHA256(key), AdminKeyFingerprint: t.AdminFingerprint}) {
+	if err != nil || !t.Valid() || !w.accepts(q, now) || q.MachineIDSHA256 != a.MachineIDSHA256 || q.Host.Target != (bridgePlanTarget{ID: a.TargetID, Address: t.Address, Port: t.Port, AdminUser: t.User, HostKeyFingerprint: ssh.FingerprintSHA256(key), AdminKeyFingerprint: t.AdminFingerprint}) {
 		return BridgeDependencyReview{}, false
 	}
 	input, err := DecodeVerifiedBridgeDependencyInput(o.inputRaw, o.config.InputSHA256, now)
@@ -291,7 +294,7 @@ func (o bridgeTargetOwner) handle(ctx context.Context, req BridgeTargetRequest) 
 		}
 		return out
 	}
-	trust := BridgePrerequisiteWorkerTrust{PublicKey: p.Signer.Public().(ed25519.PublicKey), WorkerSourceCommit: p.WorkerSourceCommit, WorkerArtifactSHA256: p.WorkerArtifactSHA256, WorkerIsolationSHA256: p.WorkerIsolationSHA256, ExpiresAt: p.ExpiresAt}
+	trust := BridgePrerequisiteWorkerTrust{PublicKey: p.Signer.Public().(ed25519.PublicKey), MachineIDSHA256: p.MachineIDSHA256, WorkerSourceCommit: p.WorkerSourceCommit, WorkerArtifactSHA256: p.WorkerArtifactSHA256, WorkerIsolationSHA256: p.WorkerIsolationSHA256, ExpiresAt: p.ExpiresAt}
 	evidence, err := VerifyBridgePrerequisiteEvidence(ctx, review, o.config.ArchiveFile, req.Witness, trust)
 	if err != nil {
 		return out
@@ -325,7 +328,8 @@ func RunBridgeTargetOwner(ctx context.Context, configPath string) error {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
 	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF || len(c.WitnessPolicy.Signer) != 0 || !bridgeCanonicalSHA256(c.ClientCertificateSHA256) || !c.ApplyPolicy.LocalTarget.Valid() ||
-		c.ApplyPolicy.TargetID != c.WitnessPolicy.TargetID || c.ApplyPolicy.MachineIDSHA256 != c.WitnessPolicy.MachineIDSHA256 ||
+		c.ApplyPolicy.TargetID != c.WitnessPolicy.TargetID || !bridgeCanonicalSHA256(c.ApplyPolicy.MachineIDSHA256) ||
+		c.ApplyPolicy.MachineIDSHA256 != c.WitnessPolicy.MachineIDSHA256 ||
 		len(c.ApplyPolicy.ApprovalKey) != ed25519.PublicKeySize {
 		return ErrBridgeTargetExchange
 	}

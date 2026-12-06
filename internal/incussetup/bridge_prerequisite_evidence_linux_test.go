@@ -51,10 +51,10 @@ func TestBridgePrerequisiteOpaqueEvidenceRequiresQualifiedWitness(t *testing.T) 
 	if !ok {
 		t.Fatal("fixture review expired")
 	}
-	trust := BridgePrerequisiteWorkerTrust{PublicKey: pub,
+	trust := BridgePrerequisiteWorkerTrust{PublicKey: pub, MachineIDSHA256: strings.Repeat("a", 64),
 		WorkerSourceCommit: strings.Repeat("9", 40), WorkerArtifactSHA256: strings.Repeat("c", 64),
 		WorkerIsolationSHA256: strings.Repeat("d", 64), ExpiresAt: now.Add(time.Minute)}
-	statement := BridgePrerequisiteWorkerStatement{Protocol: bridgePrerequisiteWorkerProtocol, HostSHA256: host,
+	statement := BridgePrerequisiteWorkerStatement{Protocol: bridgePrerequisiteWorkerProtocol, HostSHA256: host, MachineIDSHA256: trust.MachineIDSHA256,
 		ObservationNonce: review.host.ObservationNonce, InputSHA256: input.DocumentSHA256(), ArchiveSHA256: input.Package().SHA256,
 		WorkerSourceCommit: trust.WorkerSourceCommit, WorkerArtifactSHA256: trust.WorkerArtifactSHA256,
 		WorkerIsolationSHA256: trust.WorkerIsolationSHA256, NativeArchitecture: "amd64", StatusSHA256: strings.Repeat("e", 64), State: BridgePackageAbsent,
@@ -77,7 +77,7 @@ func TestBridgePrerequisiteOpaqueEvidenceRequiresQualifiedWitness(t *testing.T) 
 	}
 	good := sign(statement, priv)
 	evidence, err := verify(review, good, trust)
-	if err != nil || !evidence.Current(now) || evidence.StatusSHA256() != statement.StatusSHA256 || evidence.Package().Action != BridgePackageInstall {
+	if err != nil || !evidence.Current(now) || evidence.StatusSHA256() != statement.StatusSHA256 || evidence.MachineIDSHA256() != trust.MachineIDSHA256 || evidence.Package().Action != BridgePackageInstall {
 		t.Fatalf("legitimate witness did not produce opaque evidence: %v", err)
 	}
 	plan, err := evidence.FreezePlan(target, now)
@@ -109,6 +109,8 @@ func TestBridgePrerequisiteOpaqueEvidenceRequiresQualifiedWitness(t *testing.T) 
 	}
 	for _, change := range []func(*BridgePrerequisiteWorkerStatement){
 		func(s *BridgePrerequisiteWorkerStatement) { s.ReapedUnixMS = 0 },
+		func(s *BridgePrerequisiteWorkerStatement) { s.MachineIDSHA256 = "" },
+		func(s *BridgePrerequisiteWorkerStatement) { s.MachineIDSHA256 = strings.Repeat("f", 64) },
 		func(s *BridgePrerequisiteWorkerStatement) { s.ObservationNonce = strings.Repeat("f", 64) },
 		func(s *BridgePrerequisiteWorkerStatement) { s.InputSHA256 = strings.Repeat("f", 64) },
 		func(s *BridgePrerequisiteWorkerStatement) { s.WorkerIsolationSHA256 = strings.Repeat("f", 64) },
@@ -126,6 +128,11 @@ func TestBridgePrerequisiteOpaqueEvidenceRequiresQualifiedWitness(t *testing.T) 
 		if got, err := verify(review, sign(mutated, priv), trust); !errors.Is(err, ErrBridgePrerequisiteEvidence) || got.Current(now) {
 			t.Fatal("signed mismatch conferred authority", err)
 		}
+	}
+	rotatedController := trust
+	rotatedController.MachineIDSHA256 = strings.Repeat("f", 64)
+	if got, err := verify(review, good, rotatedController); !errors.Is(err, ErrBridgePrerequisiteEvidence) || got.Current(now) {
+		t.Fatal("same pinned witness signer crossed a different configured machine", err)
 	}
 	if got, err := verify(review, good, BridgePrerequisiteWorkerTrust{}); err == nil || got.Current(now) {
 		t.Fatal("withheld signer accepted")

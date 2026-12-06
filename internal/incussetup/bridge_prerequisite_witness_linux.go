@@ -41,18 +41,20 @@ var ErrBridgePrerequisiteWitnessUnconfirmed = errors.New("qualified bridge witne
 // transport. It is not a credential; the producer must still establish the
 // same local host/profile and the gateway must validate its signed result.
 type BridgePrerequisiteWitnessChallenge struct {
-	Host          BridgeDependencyReviewHost `json:"host"`
-	InputSHA256   string                     `json:"input_sha256"`
-	ArchiveSHA256 string                     `json:"archive_sha256"`
-	ObservedAt    time.Time                  `json:"observed_at"`
-	ExpiresAt     time.Time                  `json:"expires_at"`
+	MachineIDSHA256 string                     `json:"machine_id_sha256"`
+	Host            BridgeDependencyReviewHost `json:"host"`
+	InputSHA256     string                     `json:"input_sha256"`
+	ArchiveSHA256   string                     `json:"archive_sha256"`
+	ObservedAt      time.Time                  `json:"observed_at"`
+	ExpiresAt       time.Time                  `json:"expires_at"`
 }
 
-func (r BridgeDependencyReview) PrerequisiteWitnessChallenge(now time.Time) (BridgePrerequisiteWitnessChallenge, bool) {
-	if !r.current(now) {
+func (r BridgeDependencyReview) PrerequisiteWitnessChallenge(now time.Time, machineIDSHA256 string) (BridgePrerequisiteWitnessChallenge, bool) {
+	if !r.current(now) || !bridgeCanonicalSHA256(machineIDSHA256) {
 		return BridgePrerequisiteWitnessChallenge{}, false
 	}
-	return BridgePrerequisiteWitnessChallenge{r.host, r.input.DocumentSHA256(), r.input.Package().SHA256, r.start.UTC(), r.expiry.UTC()}, true
+	return BridgePrerequisiteWitnessChallenge{MachineIDSHA256: machineIDSHA256, Host: r.host, InputSHA256: r.input.DocumentSHA256(),
+		ArchiveSHA256: r.input.Package().SHA256, ObservedAt: r.start.UTC(), ExpiresAt: r.expiry.UTC()}, true
 }
 
 // BridgePrerequisiteWitnessPolicy is root-owned local installation config,
@@ -85,7 +87,7 @@ func bridgeWitnessDigest(raw []byte) string {
 func (p BridgePrerequisiteWitnessPolicy) accepts(c BridgePrerequisiteWitnessChallenge, now time.Time) bool {
 	h := c.Host
 	return bridgeTargetIDPattern.MatchString(p.TargetID) && h.Target.ID == p.TargetID &&
-		bridgeCanonicalSHA256(p.MachineIDSHA256) && bridgeSSHFingerprint(p.HostKeyFingerprint) &&
+		bridgeCanonicalSHA256(p.MachineIDSHA256) && c.MachineIDSHA256 == p.MachineIDSHA256 && bridgeSSHFingerprint(p.HostKeyFingerprint) &&
 		h.Target.HostKeyFingerprint == p.HostKeyFingerprint && h.RecipeSHA256 == RecipeHash() &&
 		h.NativeArchitecture == "amd64" && h.Daemon.State == "pristine_missing_dnsmasq" &&
 		bridgeCanonicalSHA256(h.ObservationNonce) && bridgeCanonicalSHA256(h.Daemon.CertificateSHA256) &&
@@ -212,7 +214,7 @@ func produceBridgePrerequisiteWitness(ctx context.Context, c BridgePrerequisiteW
 	}
 	expiry := minTime(c.ExpiresAt, p.ExpiresAt, start.Add(bridgePrerequisiteWorkerMaxAge)).Truncate(time.Millisecond)
 	s := BridgePrerequisiteWorkerStatement{
-		Protocol: bridgePrerequisiteWorkerProtocol, HostSHA256: bridgeWitnessDigest(host), ObservationNonce: c.Host.ObservationNonce,
+		Protocol: bridgePrerequisiteWorkerProtocol, MachineIDSHA256: p.MachineIDSHA256, HostSHA256: bridgeWitnessDigest(host), ObservationNonce: c.Host.ObservationNonce,
 		InputSHA256: c.InputSHA256, ArchiveSHA256: c.ArchiveSHA256, WorkerSourceCommit: p.WorkerSourceCommit,
 		WorkerArtifactSHA256: p.WorkerArtifactSHA256, WorkerIsolationSHA256: p.WorkerIsolationSHA256,
 		NativeArchitecture: c.Host.NativeArchitecture, StatusSHA256: hex.EncodeToString(snapshot.statusSHA256[:]),

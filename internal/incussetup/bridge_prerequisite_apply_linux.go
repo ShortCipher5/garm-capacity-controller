@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-const bridgeInstallApprovalProtocol = "garm-bridge-prerequisite-install/approval-v1"
+const bridgeInstallApprovalProtocol = "garm-bridge-prerequisite-install/approval-v2"
 const bridgeInstallArtifactRole = "bridge-prerequisite-installer"
 const bridgeInstallArtifactName = "capacity-bridge-install"
 const bridgeInstallArtifactProtocol = "garm-bridge-prerequisite-install/worker-v1"
@@ -42,6 +42,7 @@ type BridgePrerequisiteApplyStatement struct {
 	AttemptSHA256       string `json:"attempt_sha256"`
 	PlanSHA256          string `json:"plan_sha256"`
 	HostSHA256          string `json:"host_sha256"`
+	MachineIDSHA256     string `json:"machine_id_sha256"`
 	ObservationNonce    string `json:"observation_nonce"`
 	VerifiedInputSHA256 string `json:"verified_input_sha256"`
 	WorkerWitnessSHA256 string `json:"worker_witness_sha256"`
@@ -112,7 +113,7 @@ func (e BridgePrerequisiteEvidence) NewApplyStatement(plan BridgeDependencyPlan,
 	}
 	return BridgePrerequisiteApplyStatement{
 		Protocol: bridgeInstallApprovalProtocol, AttemptSHA256: attemptSHA256, PlanSHA256: plan.ReviewDigest(),
-		HostSHA256: host, ObservationNonce: e.review.host.ObservationNonce, VerifiedInputSHA256: e.InputSHA256(),
+		HostSHA256: host, MachineIDSHA256: e.MachineIDSHA256(), ObservationNonce: e.review.host.ObservationNonce, VerifiedInputSHA256: e.InputSHA256(),
 		WorkerWitnessSHA256: e.WitnessSHA256(), BeforeStatusSHA256: e.StatusSHA256(), ArchiveSHA256: e.Package().Archive.ArchiveSHA256,
 		InstallerSHA256: installerSHA256, IsolationSHA256: isolationSHA256, ExpiresUnixMS: expires.UnixMilli(),
 	}, nil
@@ -193,7 +194,8 @@ func dispatchBridgePrerequisiteInstall(ctx context.Context, e BridgePrerequisite
 	now := time.Now()
 	s := approve.Statement
 	expires := time.UnixMilli(s.ExpiresUnixMS)
-	if !now.Before(p.ExpiresAt) || expires.After(p.ExpiresAt) || e.review.host.Target.ID != p.TargetID {
+	if !now.Before(p.ExpiresAt) || expires.After(p.ExpiresAt) || e.review.host.Target.ID != p.TargetID ||
+		!bridgeCanonicalSHA256(p.MachineIDSHA256) || s.MachineIDSHA256 != p.MachineIDSHA256 || e.MachineIDSHA256() != p.MachineIDSHA256 {
 		return out, ErrBridgePrerequisiteEvidence
 	}
 	want, err := e.NewApplyStatement(plan, s.AttemptSHA256, p.InstallerSHA256, p.IsolationSHA256, expires, now)
@@ -264,10 +266,7 @@ func bridgeInstallClosureDigest(s BridgePrerequisiteApplyStatement, closeInput [
 func ReadBridgePrerequisiteInstallResult(ctx context.Context, p BridgePrerequisiteApplyPolicy, approve BridgePrerequisiteApplyApproval) (BridgePrerequisiteApplyResult, error) {
 	s := approve.Statement
 	out := BridgePrerequisiteApplyResult{State: BridgeApplyPossibleEffectHold}
-	if ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 || len(p.ApprovalKey) != ed25519.PublicKeySize ||
-		bytes.Equal(p.ApprovalKey, make([]byte, ed25519.PublicKeySize)) || len(approve.Signature) != ed25519.SignatureSize ||
-		s.Protocol != bridgeInstallApprovalProtocol || !bridgeCanonicalSHA256(s.AttemptSHA256) || !bridgeCanonicalSHA256(s.PlanSHA256) ||
-		s.IsolationSHA256 != p.IsolationSHA256 || !ed25519.Verify(p.ApprovalKey, s.SigningBytes(), approve.Signature) {
+	if ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 || !bridgePrerequisiteReceiptApprovalMatches(p, approve) {
 		return out, ErrBridgePrerequisiteEvidence
 	}
 	machine, ok := rootBridgeWitnessFile("/etc/machine-id", 128)
@@ -281,6 +280,17 @@ func ReadBridgePrerequisiteInstallResult(ctx context.Context, p BridgePrerequisi
 	}
 	defer root.Close()
 	return bridgeInspectRetainedInstall(ctx, s, func(name string) ([]byte, error) { return bridgeReadInstallRecord(root, name) })
+}
+
+// Historical approval still has to bind the commissioned physical target.
+// Expiry intentionally isn't interpreted as an authorization to reinstall.
+func bridgePrerequisiteReceiptApprovalMatches(p BridgePrerequisiteApplyPolicy, approve BridgePrerequisiteApplyApproval) bool {
+	s := approve.Statement
+	return len(p.ApprovalKey) == ed25519.PublicKeySize && !bytes.Equal(p.ApprovalKey, make([]byte, ed25519.PublicKeySize)) &&
+		len(approve.Signature) == ed25519.SignatureSize && s.Protocol == bridgeInstallApprovalProtocol &&
+		bridgeCanonicalSHA256(s.AttemptSHA256) && bridgeCanonicalSHA256(s.PlanSHA256) &&
+		bridgeCanonicalSHA256(p.MachineIDSHA256) && s.MachineIDSHA256 == p.MachineIDSHA256 &&
+		s.IsolationSHA256 == p.IsolationSHA256 && ed25519.Verify(p.ApprovalKey, s.SigningBytes(), approve.Signature)
 }
 
 func bridgeInspectRetainedInstall(ctx context.Context, s BridgePrerequisiteApplyStatement, read func(string) ([]byte, error)) (BridgePrerequisiteApplyResult, error) {

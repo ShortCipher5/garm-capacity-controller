@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -217,5 +218,28 @@ func TestTier2BridgeProtectedFileRefusesAliasesAndSharedPermissions(t *testing.T
 	}
 	if _, err := readTier2BridgeFile(config.ApprovalKeyFile, 64, uid, nil); err == nil {
 		t.Fatal("accepted group-read")
+	}
+}
+
+func TestTier2BridgeReceiptNeverContactsChangedMachine(t *testing.T) {
+	machine := strings.Repeat("a", 64)
+	calls := 0
+	backend := tier2BridgeBackend{config: tier2BridgePrivateConfig{TargetMachineIDSHA256: machine},
+		exchange: func(_ context.Context, _ string, _ tls.Certificate, _ string, r incussetup.BridgeTargetRequest) (incussetup.BridgeTargetResponse, error) {
+			calls++
+			if r.Method != "receipt" || r.Approval.Statement.MachineIDSHA256 != machine {
+				t.Fatalf("unexpected original-approval exchange: %+v", r)
+			}
+			return incussetup.BridgeTargetResponse{Status: "ok", Result: &incussetup.BridgePrerequisiteApplyResult{}}, nil
+		}}
+	approval := incussetup.BridgePrerequisiteApplyApproval{Statement: incussetup.BridgePrerequisiteApplyStatement{
+		MachineIDSHA256: strings.Repeat("b", 64),
+	}}
+	if _, err := backend.Receipt(t.Context(), approval); err == nil || calls != 0 {
+		t.Fatalf("changed machine approached worker: calls=%d err=%v", calls, err)
+	}
+	approval.Statement.MachineIDSHA256 = machine
+	if _, err := backend.Receipt(t.Context(), approval); err != nil || calls != 1 {
+		t.Fatalf("exact original machine receipt was not routed: calls=%d err=%v", calls, err)
 	}
 }
