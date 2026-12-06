@@ -13,6 +13,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -295,5 +297,72 @@ func TestSupervisorReplacesSignedLoopbackObserver(t *testing.T) {
 			t.Fatal("listener remained reachable after reap")
 		}
 		old = g
+	}
+}
+
+func TestPreparedObserverCancelsAcceptedReadOnOwnerWithdrawal(t *testing.T) {
+	for _, prepared := range []bool{true, false} {
+		name := "ordinary"
+		if prepared {
+			name = "prepared"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			owner, revoke := context.WithCancel(ctx)
+			defer revoke()
+			accepted := make(chan context.Context, 1)
+			release := make(chan struct{})
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				accepted <- r.Context()
+				select {
+				case <-r.Context().Done():
+				case <-release:
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			bindPreparedObserverRequests(server.Config, owner, prepared)
+			server.StartTLS()
+			defer server.Close()
+			defer close(release)
+			request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			finished := make(chan error, 1)
+			go func() {
+				resp, err := server.Client().Do(request)
+				if err == nil {
+					_ = resp.Body.Close()
+				}
+				finished <- err
+			}()
+			var read context.Context
+			select {
+			case read = <-accepted:
+			case err := <-finished:
+				t.Fatalf("request completed before it was accepted: %v", err)
+			case <-ctx.Done():
+				t.Fatal("request was not accepted")
+			}
+			revoke()
+			// Cancellation of child contexts is synchronous with revoke.
+			if (read.Err() != nil) != prepared {
+				t.Fatalf("accepted request cancellation = %v; prepared = %v", read.Err(), prepared)
+			}
+			if prepared {
+				select {
+				case err := <-finished:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-ctx.Done():
+					t.Fatal("accepted request did not finish after owner withdrawal")
+				}
+				if err := server.Config.Shutdown(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }
