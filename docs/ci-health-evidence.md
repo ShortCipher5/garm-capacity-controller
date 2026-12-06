@@ -103,14 +103,23 @@ the managed repository/runner registration, authenticated observations,
 coverage and revocation on that host. Each disk reading needs its own qualified
 counter or gauge before it appears as measured evidence.
 
-For the composed guarded owner, the job-observer configuration must pin the
-exact owner epoch and scope as well as its TLS identity. The counter bridge
-opens only with a qualified held procfs descriptor. It begins sampling after
-verified START and withdraws the original permit's counters on STOP, DELETE
-or owner fencing. The stateless Tier 1 gateway refuses a local job observer or
-CI Health collector. Installed composition still needs a writer-owned job
-observation path that preserves single-writer custody and an authorized native
-capsule qualification. Keep the collection opt-ins off until both are reviewed.
+The exact writer-owned path uses
+`capacity-tier1-writer serve --allow-experimental-tier1-writer --allow-tier3-job-usage`.
+The opt-in requires a `job_usage` block with the reviewed GitHub configuration,
+numeric repository and workflow identities, retained-history digest and cursors,
+and distinct pinned history and usage directories. The usage dashboard has a
+separate loopback TLS listener and private read token. Its configured
+repositories must match enrolled Tier 1 repository, pool and provider routes.
+
+The writer shares the exact approved GitHub source with the timing collector.
+It derives managed GARM registration scopes and native counter clients from the
+active routes. The owner requires explicit counter custody and a qualified procfs
+descriptor. It opens collection after authoritative START and withdraws it on
+retirement or owner fencing. The writer verifies its own generation when
+committing a job observation and closes collection when the generation is lost.
+The active scaling gateway remains stateless. This path remains default-off
+pending exact installed capsule and real-job CPU/RAM qualification.
+
 
 | Producer | Dashboard | Result |
 |---|---|---|

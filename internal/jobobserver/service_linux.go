@@ -30,6 +30,7 @@ type Configuration struct {
 	ExactRepositoryIDs map[string]int64
 	Owners             []Owner
 	Lookback, Interval time.Duration
+	WriterGeneration   uint64
 }
 type Service struct {
 	statusMu           sync.RWMutex
@@ -41,6 +42,7 @@ type Service struct {
 	repos              map[string]demandrepair.Repository
 	owners             map[string]Owner
 	lookback, interval time.Duration
+	writerGeneration   uint64
 	after              string
 	usage              *usageLifecycleTracker
 }
@@ -65,7 +67,10 @@ func New(c Configuration) (*Service, error) {
 	if c.Store == nil || c.GitHub == nil || len(c.Repositories) == 0 || len(c.Owners) == 0 || c.Lookback < time.Minute || c.Lookback > 31*24*time.Hour || c.Interval < time.Second {
 		return nil, ErrConfiguration
 	}
-	s := &Service{store: c.Store, github: c.GitHub, repos: map[string]demandrepair.Repository{}, owners: map[string]Owner{}, lookback: c.Lookback, interval: c.Interval}
+	if c.Store.ActiveTier1WriterBound() != (c.WriterGeneration != 0) || c.WriterGeneration != 0 && len(c.ExactRepositoryIDs) == 0 {
+		return nil, ErrConfiguration
+	}
+	s := &Service{store: c.Store, github: c.GitHub, writerGeneration: c.WriterGeneration, repos: map[string]demandrepair.Repository{}, owners: map[string]Owner{}, lookback: c.Lookback, interval: c.Interval}
 	for _, r := range c.Repositories {
 		if r.GarmID == "" || r.Host == "" || r.Owner == "" || r.Name == "" {
 			return nil, ErrConfiguration
@@ -238,7 +243,7 @@ func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
 						}
 						continue
 					}
-					if err = s.store.RecordNativeJob(ctx, b.PermitID, observation); err != nil {
+					if err = s.recordExactJob(ctx, b.PermitID, observation); err != nil {
 						if receiptCancel != nil {
 							receiptCancel()
 						}
@@ -273,6 +278,10 @@ func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
 			out.Unresolved++
 			continue
 		}
+		if s.writerGeneration != 0 {
+			// Active Tier 1 retirement retains ownership of physical fencing.
+			continue
+		}
 		journal, err := nativeidentity.ObserveProtectedJournal(ctx, owner.Connection, b.PermitID)
 		if err != nil {
 			out.Unresolved++
@@ -288,4 +297,13 @@ func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
 		s.after = ""
 	}
 	return out, nil
+}
+
+// The installed collector always settles positive lifecycle evidence within
+// its own writer generation. Legacy observation keeps its existing API.
+func (s *Service) recordExactJob(ctx context.Context, permit string, observation demandrepair.JobLifecycleObservation) error {
+	if s.writerGeneration != 0 {
+		return s.store.RecordTier1NativeJob(ctx, s.writerGeneration, permit, observation)
+	}
+	return s.store.RecordNativeJob(ctx, permit, observation)
 }

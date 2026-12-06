@@ -80,6 +80,8 @@ type writerPoolConfig struct {
 
 type writerServeConfig struct {
 	siteAssignments   bool
+	jobUsageEnabled   bool
+	JobUsage          *writerJobUsageConfig                      `json:"job_usage,omitempty"`
 	Listen            string                                     `json:"listen"`
 	Controller        string                                     `json:"controller"`
 	Database          string                                     `json:"database"`
@@ -143,7 +145,7 @@ func validateListenAddr(addr string) error {
 }
 
 func validateServeConfig(cfg writerServeConfig) error {
-	if validateListenAddr(cfg.Listen) != nil {
+	if validateListenAddr(cfg.Listen) != nil || cfg.jobUsageEnabled != (cfg.JobUsage != nil) || cfg.JobUsage != nil && !cfg.JobUsage.valid() {
 		return errConfig
 	}
 	if cfg.Controller == "" || strings.ContainsRune(cfg.Controller, 0) || cfg.Database == "" || cfg.IdentityFile == "" {
@@ -357,6 +359,19 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 		defer closeAssignments()
 	}
 
+	if cfg.jobUsageEnabled {
+		jobUsage, err := openWriterJobUsage(ctx, srv, cfg)
+		if err != nil {
+			return err
+		}
+		defer jobUsage.Close()
+		stopView, err := startWriterJobUsageDashboard(jobUsage, cfg.JobUsage.Dashboard)
+		if err != nil {
+			return err
+		}
+		defer stopView()
+	}
+
 	httpServer := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           srv,
@@ -426,6 +441,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	case "serve":
 		cfgPath := fs.String("config", "", "private writer service configuration file")
 		allow := fs.Bool("allow-experimental-tier1-writer", false, "explicitly opt in to serving the canonical active v33 Tier 1 writer")
+		jobUsage := fs.Bool("allow-tier3-job-usage", false, "enable writer-owned exact job usage and authenticated retained history")
 		siteAssignments := fs.Bool("allow-tier3-site-assignments", false, "serve read-only verified assignments for one enrolled managed site")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
@@ -445,6 +461,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return errConfig
 		}
 		cfg.siteAssignments = *siteAssignments
+		cfg.jobUsageEnabled = *jobUsage
 		if err := validateServeConfig(cfg); err != nil {
 			return err
 		}
