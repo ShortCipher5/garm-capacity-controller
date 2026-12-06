@@ -75,6 +75,14 @@ func TestRetirementTransportRequiresIndependentHeadAndFreshOwner(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if err := c.VerifyCurrent(t.Context(), first); err != nil {
+				t.Fatalf("startup refused exact independent head: %v", err)
+			}
+			wrong := first
+			wrong.CheckpointSHA256 = repeated("f")
+			if c.VerifyCurrent(t.Context(), wrong) == nil {
+				t.Fatal("startup adopted custodian head in place of incorrect independent pin")
+			}
 			req := RetirementSpend{ExpectedHead: first, Allocation: repeated("1"), Incarnation: repeated("2"), Generation: enrolled.OwnerGeneration}
 			next, err := c.Spend(t.Context(), req)
 			if lost {
@@ -83,6 +91,9 @@ func TestRetirementTransportRequiresIndependentHeadAndFreshOwner(t *testing.T) {
 				}
 			} else if err != nil || next.Epoch != first.Epoch+1 {
 				t.Fatalf("first spend: %+v %v", next, err)
+			}
+			if c.VerifyCurrent(t.Context(), first) == nil {
+				t.Fatal("accepted stale or torn startup after reservation")
 			}
 			if replay, err := c.Spend(t.Context(), req); err == nil || replay != (Head{}) {
 				t.Fatalf("replayed spend: %+v %v", replay, err)

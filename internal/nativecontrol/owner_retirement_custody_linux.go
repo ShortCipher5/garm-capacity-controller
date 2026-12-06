@@ -61,7 +61,8 @@ func (o *executionOwner) retirementEnrolled(ctx context.Context) bool {
 		return true
 	}
 	client, head, err := c.enroll(ctx, o.epoch.incarnation, o.epoch.scope.scopeHash())
-	if err != nil || client == nil || head.Epoch == 0 || !hash(head.CheckpointSHA256) {
+	if err != nil || client == nil || head.Epoch == 0 || !hash(head.CheckpointSHA256) ||
+		!client.MatchesOwnerEnrollment(o.epoch.incarnation, o.epoch.scope.scopeHash()) || client.VerifyCurrent(ctx, head) != nil {
 		return false
 	}
 	c.client, c.head = client, head

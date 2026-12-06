@@ -24,6 +24,7 @@ import (
 )
 
 type controlConfig struct {
+	RetirementEnrollment string                    `json:"retirement_enrollment,omitempty"`
 	PoolReader           nativequota.Configuration `json:"pool_reader"`
 	Listen               string                    `json:"listen"`
 	Policy               nativeapi.PolicySpec      `json:"policy"`
@@ -159,7 +160,7 @@ func serveConfiguredOwner(ctx context.Context, path string, domain *nativedomain
 		return e
 	}
 	defer claims.Close()
-	server, e := nativecontrol.NewGuardedExecutionServer(api, policy, claims, boundary.reader, pools, serverTLS, ownerTLS, config.ControllerClientLeaf)
+	server, e := newConfiguredGuardedOwner(api, policy, claims, boundary.reader, pools, serverTLS, ownerTLS, config)
 	if e != nil {
 		return e
 	}

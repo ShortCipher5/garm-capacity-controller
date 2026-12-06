@@ -79,10 +79,14 @@ func NewRetirementServer(address string, s *Store, trust *tls.Config, enrolled R
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		if r.Method != http.MethodPost || (r.URL.Path != retirementRoute && r.URL.Path != retirementAcceptedRoute) || r.URL.RawPath != "" || r.URL.IsAbs() || r.URL.RawQuery != "" || r.URL.ForceQuery ||
+		if r.Method != http.MethodPost || (r.URL.Path != retirementRoute && r.URL.Path != retirementAcceptedRoute && r.URL.Path != retirementHeadRoute) || r.URL.RawPath != "" || r.URL.IsAbs() || r.URL.RawQuery != "" || r.URL.ForceQuery ||
 			r.Header.Get("Content-Type") != "application/json" || r.ContentLength <= 0 || r.ContentLength > maxReply || len(r.TransferEncoding) != 0 ||
 			!keyEqual(enrolled.OwnerSPKISHA256, CheckpointKey(verifiedLeaf(r.TLS))) {
 			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if r.URL.Path == retirementHeadRoute {
+			serveRetirementHead(w, r, s, enrolled, heads)
 			return
 		}
 		if r.URL.Path == retirementAcceptedRoute {
