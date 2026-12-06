@@ -78,6 +78,22 @@ func retirementCommitment(domain string, parts ...string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// DeriveRetirementSpend binds the original physical runner and owner to a
+// retirement request. It is shared by the owner and writer verifier; it does
+// not validate authorization or grant dispatch authority.
+func DeriveRetirementSpend(physical nativeidentity.PhysicalIdentityRecord, head writeranchor.Head) (writeranchor.RetirementSpend, error) {
+	if !physical.Valid() || head.Epoch == 0 || !hash(head.CheckpointSHA256) {
+		return writeranchor.RetirementSpend{}, ErrControl
+	}
+	raw, err := json.Marshal(physical)
+	if err != nil {
+		return writeranchor.RetirementSpend{}, ErrControl
+	}
+	return writeranchor.RetirementSpend{ExpectedHead: head, Generation: physical.OwnerIncarnation,
+		Allocation:  retirementCommitment("native-retirement-allocation/v1", physical.DomainID, physical.ResourceID, physical.CreateOperationID),
+		Incarnation: retirementCommitment("native-retirement-incarnation/v1", string(raw))}, nil
+}
+
 func (o *executionOwner) reserveRetirement(ctx context.Context, x *ownerExecution, in admission.NativeRetirementIntent) (*AcceptedRetirementSpend, error) {
 	if !o.retirementEnrolled(ctx) {
 		return nil, ErrControl
@@ -93,13 +109,10 @@ func (o *executionOwner) reserveRetirement(ctx context.Context, x *ownerExecutio
 		physical.NativeName != in.NativeName {
 		return nil, ErrControl
 	}
-	raw, err := json.Marshal(physical)
+	req, err := DeriveRetirementSpend(physical, c.head)
 	if err != nil {
 		return nil, ErrControl
 	}
-	req := writeranchor.RetirementSpend{ExpectedHead: c.head, Generation: physical.OwnerIncarnation,
-		Allocation:  retirementCommitment("native-retirement-allocation/v1", physical.DomainID, physical.ResourceID, physical.CreateOperationID),
-		Incarnation: retirementCommitment("native-retirement-incarnation/v1", string(raw))}
 	head, err := c.client.Spend(ctx, req)
 	if err != nil || ctx.Err() != nil {
 		c.held = true
