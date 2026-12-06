@@ -10,6 +10,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -67,6 +68,7 @@ func TestManagedDemandAndOwnershipShareActualSource(t *testing.T) {
 }
 
 func TestManagedAssignmentsIncludesPoolsOutsideDemandRepository(t *testing.T) {
+	var readOnly atomic.Bool
 	controller := "11111111-1111-1111-1111-111111111111"
 	foreignPool := "22222222-2222-2222-2222-222222222222"
 	foreignRepo := "33333333-3333-3333-3333-333333333333"
@@ -80,6 +82,9 @@ func TestManagedAssignmentsIncludesPoolsOutsideDemandRepository(t *testing.T) {
 		w.Header().Set(managedsource.ControllerHeader, controller)
 		w.Header().Set(managedsource.SiteGuardHeader, strings.Repeat("c", 64))
 		w.Header().Set(managedsource.SiteEpochHeader, "1")
+		if readOnly.Load() {
+			w.Header().Set(managedsource.SiteCollectorHeader, "readonly-v1")
+		}
 		foreign := demandPool(foreignPool)
 		foreign["repo_id"], foreign["enabled"] = foreignRepo, false
 		_ = json.NewEncoder(w).Encode([]any{demandPool(managedPoolID), foreign})
@@ -101,5 +106,12 @@ func TestManagedAssignmentsIncludesPoolsOutsideDemandRepository(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("managed assignment view did not preserve the foreign repository")
+	}
+	if _, err := c.ObserveCollectorAssignments(t.Context()); err == nil {
+		t.Fatal("general mutation credential accepted for the collector")
+	}
+	readOnly.Store(true)
+	if _, err := c.ObserveCollectorAssignments(t.Context()); err != nil {
+		t.Fatal("dedicated reader refused", err)
 	}
 }

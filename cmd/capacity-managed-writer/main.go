@@ -33,6 +33,8 @@ type writerAnchorConfiguration struct {
 type configuration struct {
 	SiteCutover                    *siteCutoverConfig               `json:"tier3_site_cutover,omitempty"`
 	SiteAssignments                bool                             `json:"tier3_site_assignments,omitempty"`
+	SiteCollectorLeaf              string                           `json:"tier3_collector_leaf,omitempty"`
+	SiteCollectorCertificate       string                           `json:"tier3_collector_certificate_file,omitempty"`
 	ReadOnly                       bool                             `json:"read_only"`
 	SourceInspectorLeaf            string                           `json:"source_inspector_leaf,omitempty"`
 	SourceInspectorCertificateFile string                           `json:"source_inspector_certificate_file,omitempty"`
@@ -67,6 +69,10 @@ func run(ctx context.Context, args []string) error {
 		return managedgarm.ErrBoundary
 	}
 	if c.SiteAssignments != (c.SiteCutover != nil) || c.SiteAssignments && (c.LocalCustody != nil || c.WriterAnchor != nil) {
+		return managedgarm.ErrBoundary
+	}
+	if c.SiteAssignments != (c.SiteCollectorLeaf != "" && c.SiteCollectorCertificate != "") ||
+		(c.SiteCollectorLeaf == "") != (c.SiteCollectorCertificate == "") {
 		return managedgarm.ErrBoundary
 	}
 	if c.WriterAnchor != nil && (!c.ReadOnly || c.LocalCustody == nil || c.WriterAnchor.Binding.Lineage != c.JournalLineage) {
@@ -131,6 +137,19 @@ func run(ctx context.Context, args []string) error {
 			return managedgarm.ErrBoundary
 		}
 		roles = append(roles, inspector)
+	}
+	if c.SiteAssignments {
+		collector, err := readRoleCertificate(c.SiteCollectorCertificate, c.SiteCollectorLeaf)
+		if err != nil {
+			return managedgarm.ErrBoundary
+		}
+		for _, other := range roles {
+			if bytes.Equal(collector.RawSubjectPublicKeyInfo, other.RawSubjectPublicKeyInfo) {
+				return managedgarm.ErrBoundary
+			}
+		}
+		options.SiteCollectorLeaf = c.SiteCollectorLeaf
+		roles = append(roles, collector)
 	}
 	var anchor *writeranchor.Client
 	if c.WriterAnchor != nil {

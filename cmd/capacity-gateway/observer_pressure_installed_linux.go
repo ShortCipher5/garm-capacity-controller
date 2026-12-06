@@ -78,7 +78,7 @@ type installedPressureLaunch struct {
 }
 
 func runInstalledPressureController(ctx context.Context, path string) error {
-	if os.Geteuid() != 0 || ctx.Err() != nil {
+	if os.Geteuid() != 0 || ctx.Err() != nil || !installedObserverNoNewPrivileges() {
 		return gatewayrpc.ErrConfiguration
 	}
 	raw, err := securefiles.Read(path, 64<<10)
@@ -88,6 +88,9 @@ func runInstalledPressureController(ctx context.Context, path string) error {
 	var cfg installedPressureControllerConfig
 	if gatewayrpc.Decode(bytes.NewReader(raw), &cfg) != nil || !cfg.valid() {
 		return gatewayrpc.ErrConfiguration
+	}
+	if err := installedObserverInputs(cfg.ObserverConfig); err != nil {
+		return err
 	}
 	trust, err := readObserverPressureOperatorTrust()
 	if err != nil {
@@ -121,14 +124,6 @@ func runInstalledPressureController(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	// Check that startup inputs match the live roster before consuming a
-	// generation. The child repeats this proof from its inherited input.
-	check, stop := context.WithCancel(ctx)
-	if _, err := prepareInstalledPressure(check, cfg.ObserverConfig, report, trust, false); err != nil {
-		stop()
-		return err
-	}
-	stop()
 	installation, err := observerpressureowner.OpenInstallation(cfg.EpochDirectory, cfg.EpochDevice, cfg.EpochInode,
 		trust.epoch, digest, envelope, observerpressureowner.WriterPin{Lineage: cfg.Writer.ExpectedLineageID, ServerLeaf: cfg.Writer.ServerLeafFingerprint, Generation: cfg.Writer.ExpectedGeneration})
 	if err != nil {
@@ -181,7 +176,7 @@ func monitorInstalledPressure(ctx context.Context, writer *tier1writer.Client, t
 }
 
 func runInstalledPressureChild(ctx context.Context) error {
-	if os.Geteuid() != 0 || ctx.Err() != nil {
+	if !installedObserverProcess() || ctx.Err() != nil || observerpressureowner.VerifyInheritedSupervisor(5) != nil {
 		return gatewayrpc.ErrConfiguration
 	}
 	raw, err := observerpressureowner.ReadLaunchInput(4)
@@ -192,6 +187,9 @@ func runInstalledPressureChild(ctx context.Context) error {
 	if gatewayrpc.Decode(bytes.NewReader(raw), &input) != nil {
 		return gatewayrpc.ErrConfiguration
 	}
+	if err := installedObserverInputs(input.ObserverConfig); err != nil {
+		return err
+	}
 	trust, err := readObserverPressureOperatorTrust()
 	if err != nil || trust.epoch != input.Epoch || hex.EncodeToString(trust.envelopeSHA256[:]) != input.Envelope {
 		return gatewayrpc.ErrConfiguration
@@ -201,7 +199,7 @@ func runInstalledPressureChild(ctx context.Context) error {
 		return err
 	}
 	defer stop()
-	launch, err := prepareInstalledPressure(authority, input.ObserverConfig, input.Report, trust, true)
+	launch, err := prepareInstalledPressure(authority, input.ObserverConfig, input.Report, trust)
 	if err != nil {
 		return err
 	}
@@ -211,7 +209,7 @@ func runInstalledPressureChild(ctx context.Context) error {
 	return servePreparedSignedObserverPressure(authority, launch, nil)
 }
 
-func prepareInstalledPressure(ctx context.Context, configPath string, report tier1writer.SiteAssignmentReport, trust observerPressureDeploymentTrust, activate bool) (*preparedSignedObserverPressureLaunch, error) {
+func prepareInstalledPressure(ctx context.Context, configPath string, report tier1writer.SiteAssignmentReport, trust observerPressureDeploymentTrust) (*preparedSignedObserverPressureLaunch, error) {
 	config, err := readSignedObserverConfig(configPath)
 	if err != nil {
 		return nil, err
@@ -219,7 +217,7 @@ func prepareInstalledPressure(ctx context.Context, configPath string, report tie
 	if report.Site.Epoch != trust.epoch || !observerPressurePin(report.Site.Guard) || !matchesManagedObserverScope(config.config, report) {
 		return nil, gatewayrpc.ErrConfiguration
 	}
-	if err := verifyManagedObserverSource(ctx, config.config.Stock, report); err != nil {
+	if err := installedObserverConfigFiles(config.config); err != nil {
 		return nil, err
 	}
 	bundle, err := readInstalledPressureBundle(ctx, report, trust.epoch)
@@ -234,8 +232,11 @@ func prepareInstalledPressure(ctx context.Context, configPath string, report tie
 	if err != nil {
 		return nil, err
 	}
+	if err := verifyManagedObserverSource(ctx, config.config.Stock, report); err != nil {
+		return nil, err
+	}
 	launch, err := prepareSignedObserverPressureStartupFromDormant(ctx, base)
-	if err != nil || !activate || bundle.installed.advisory == nil {
+	if err != nil || bundle.installed.advisory == nil {
 		return launch, err
 	}
 	addon, ok := base.pressure.addon.(*reviewedObserverPressureAddon)
@@ -271,7 +272,7 @@ func verifyManagedObserverSource(ctx context.Context, stock observerStockConfig,
 	defer managed.Close()
 	probe, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	view, err := managed.ObserveManagedAssignments(probe)
+	view, err := managed.ObserveCollectorAssignments(probe)
 	if err != nil || view.Source != report.Site.Source || view.Guard != report.Site.Guard || view.Epoch != report.Site.Epoch ||
 		len(view.Pools) != len(report.Site.Assignments) {
 		return gatewayrpc.ErrConfiguration
@@ -316,6 +317,15 @@ func readInstalledPressureBundle(ctx context.Context, report tier1writer.SiteAss
 		wire.SiteRosterSHA256 != digest || len(wire.Hosts) != 1 || wire.Hosts[0] != report.Site.Host ||
 		len(wire.Claims) > maxObserverPressureReserved || len(wire.SSH) != 1 || len(wire.Reviewers) != 2 {
 		return nil, gatewayrpc.ErrConfiguration
+	}
+	files := []string{wire.Metadata.Path, wire.SSH[0].File.Path}
+	for _, role := range wire.Reviewers {
+		files = append(files, role.CA.Path, role.Certificate.Path, role.Key.Path)
+	}
+	for _, file := range files {
+		if err := installedObserverFile(file, observerpressureowner.CollectorUID, 0600); err != nil {
+			return nil, err
+		}
 	}
 	// These role descriptions still have to match their independently signed
 	// envelope and the live TLS/SSH material loaded by the startup composer.

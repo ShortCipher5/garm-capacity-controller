@@ -9,6 +9,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // Supervisor owns one direct child at a time. The trusted caller must retain
@@ -34,10 +37,10 @@ var errGeneration = errors.New("observer generation is active, stale, or not pro
 // executable receives its sole lifetime reader on fd 3. Validation of the
 // executable, arguments, installation and immutable mounts belongs upstream.
 func (s *Supervisor) Start(path string, args ...string) (*Generation, error) {
-	return s.start(path, nil, args...)
+	return s.start(path, nil, nil, args...)
 }
 
-func (s *Supervisor) start(path string, input *os.File, args ...string) (*Generation, error) {
+func (s *Supervisor) start(path string, input *os.File, cred *syscall.Credential, args ...string) (*Generation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.active != nil {
@@ -53,9 +56,23 @@ func (s *Supervisor) start(path string, input *os.File, args ...string) (*Genera
 	defer r.Close()
 	cmd := exec.Command(path, args...)
 	cmd.Env = []string{}
+	if cred != nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred}
+	}
 	cmd.ExtraFiles = []*os.File{r}
 	if input != nil {
 		cmd.ExtraFiles = append(cmd.ExtraFiles, input)
+	}
+	if cred != nil {
+		pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			w.Close()
+			return nil, err
+		}
+		defer unix.Close(pair[0])
+		peer := os.NewFile(uintptr(pair[1]), "pressure-supervisor-peer")
+		defer peer.Close()
+		cmd.ExtraFiles = append(cmd.ExtraFiles, peer)
 	}
 	if err := cmd.Start(); err != nil {
 		w.Close()
@@ -72,6 +89,23 @@ func (s *Supervisor) start(path string, input *os.File, args ...string) (*Genera
 		close(g.done)
 	}()
 	return g, nil
+}
+
+// VerifyInheritedSupervisor consumes the capability created by the installed
+// root supervisor. A pipe and a sealed payload alone cannot authenticate who
+// launched a collector under the service UID.
+func VerifyInheritedSupervisor(fd int) error {
+	if fd != 5 {
+		return ErrLifetime
+	}
+	defer unix.Close(fd)
+	kind, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TYPE)
+	peer, peerErr := unix.GetsockoptUcred(fd, unix.SOL_SOCKET, unix.SO_PEERCRED)
+	if err != nil || kind != unix.SOCK_SEQPACKET || peerErr != nil ||
+		peer.Uid != 0 || peer.Pid <= 1 || int(peer.Pid) != os.Getppid() {
+		return ErrLifetime
+	}
+	return nil
 }
 
 // Revoke closes the only writer and waits for actual direct-child exit. The

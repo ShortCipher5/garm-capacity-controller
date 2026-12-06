@@ -5,6 +5,7 @@ package observerpressureowner
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -36,7 +37,16 @@ func TestInstalledPressureEpochRequiresOriginalReapAndIndependentContinuity(t *t
 		other.Close()
 		t.Fatal("duplicate live supervisor")
 	}
-	child, err := one.Start([]byte("fixture"), "-test.run=^TestInstalledPressureChildExits$")
+	witnessDir, err := os.MkdirTemp("", "garm-collector-uid-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(witnessDir)
+	if err := os.Chown(witnessDir, CollectorUID, CollectorUID); err != nil {
+		t.Fatal(err)
+	}
+	witness := filepath.Join(witnessDir, "identity")
+	child, err := one.Start([]byte("fixture"), "-test.run=^TestInstalledPressureChildExits$", "--", "collector-test", witness)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,6 +54,9 @@ func TestInstalledPressureEpochRequiresOriginalReapAndIndependentContinuity(t *t
 	case <-child.Exited():
 	case <-time.After(5 * time.Second):
 		t.Fatal("original child did not exit")
+	}
+	if evidence, err := os.ReadFile(witness); err != nil || string(evidence) != "dedicated identity" {
+		t.Fatalf("launcher did not prove the child credential drop: %q %v", evidence, err)
 	}
 	reap, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
@@ -84,7 +97,24 @@ func TestInstalledPressureEpochRequiresOriginalReapAndIndependentContinuity(t *t
 	}
 }
 
-func TestInstalledPressureChildExits(t *testing.T) {}
+func TestInstalledPressureChildExits(t *testing.T) {
+	if len(os.Args) < 3 || os.Args[len(os.Args)-2] != "collector-test" {
+		return
+	}
+	ruid, euid, suid := unix.Getresuid()
+	rgid, egid, sgid := unix.Getresgid()
+	groups, err := os.Getgroups()
+	if ruid != CollectorUID || euid != CollectorUID || suid != CollectorUID ||
+		rgid != CollectorUID || egid != CollectorUID || sgid != CollectorUID || err != nil || len(groups) != 0 {
+		t.Fatal("collector did not drop the supervisor identity")
+	}
+	if err := VerifyInheritedSupervisor(5); err != nil {
+		t.Fatal("collector did not authenticate the actual root supervisor", err)
+	}
+	if err := os.WriteFile(os.Args[len(os.Args)-1], []byte("dedicated identity"), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestManagedSiteOwnerStaysExclusiveAfterCutoverLockExits(t *testing.T) {
 	if os.Geteuid() != 0 {

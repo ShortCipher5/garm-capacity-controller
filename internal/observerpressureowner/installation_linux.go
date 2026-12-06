@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -49,6 +50,7 @@ type installationRecord struct {
 
 const maxInstallationEpoch = 4096
 const managedSiteOwnerLock = "managed-owner.lock"
+const CollectorUID = 65532
 
 func installationName(epoch uint64, suffix string) string {
 	return fmt.Sprintf("%020d.%s.json", epoch, suffix)
@@ -233,7 +235,8 @@ func (i *Installation) Start(input []byte, args ...string) (*Generation, error) 
 	if err := i.write("started"); err != nil {
 		return nil, err
 	}
-	i.active, err = i.supervisor.start("/proc/self/exe", file, args...)
+	credential := &syscall.Credential{Uid: CollectorUID, Gid: CollectorUID}
+	i.active, err = i.supervisor.start("/proc/self/exe", file, credential, args...)
 	return i.active, err
 }
 

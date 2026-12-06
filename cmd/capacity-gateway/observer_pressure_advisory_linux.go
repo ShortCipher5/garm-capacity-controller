@@ -12,6 +12,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observerpressureowner"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/observerview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/pressurehold"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
@@ -58,11 +59,13 @@ func openInstalledPressureAdvisory(ctx context.Context, cfg signedPressureAdviso
 		}
 		placement.PoolRevisions[row.Pool] = row.ProfileRevision
 	}
-	if !cfg.valid() || managedgarm.ValidateSupervisorFilePath(cfg.Database) != nil || ctx.Err() != nil {
+	directory := filepath.Dir(cfg.Database)
+	if !cfg.valid() || managedgarm.ValidateSupervisorFilePath(directory) != nil || ctx.Err() != nil {
 		return nil, bad
 	}
-	var st unix.Stat_t
-	if unix.Lstat(cfg.Database, &st) != nil || st.Uid != 0 || st.Mode != unix.S_IFREG|0600 ||
+	var dir, st unix.Stat_t
+	if unix.Lstat(directory, &dir) != nil || dir.Uid != observerpressureowner.CollectorUID || dir.Mode != unix.S_IFDIR|0700 ||
+		unix.Lstat(cfg.Database, &st) != nil || st.Uid != observerpressureowner.CollectorUID || st.Mode != unix.S_IFREG|0600 ||
 		st.Dev != cfg.Device || st.Ino != cfg.Inode || st.Nlink != 1 {
 		return nil, bad
 	}

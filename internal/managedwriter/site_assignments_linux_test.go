@@ -3,9 +3,34 @@
 package managedwriter
 
 import (
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
+
+func TestSiteCollectorCredentialCannotReachManagement(t *testing.T) {
+	cert := &x509.Certificate{Raw: []byte("collector")}
+	pin := sha256.Sum256(cert.Raw)
+	h := &Handler{siteAssignments: true, siteCollector: &pin}
+	for _, item := range []struct{ method, path string }{
+		{http.MethodPost, siteAssignmentsPath},
+		{http.MethodPost, "/v1/managed/metadata/runner"},
+		{http.MethodPost, "/v1/managed/pools/pool/pause"},
+		{http.MethodGet, "/v1/managed/settings"},
+	} {
+		r := httptest.NewRequest(item.method, item.path, nil)
+		r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}, VerifiedChains: [][]*x509.Certificate{{cert}}}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("collector reached %s %s: %d", item.method, item.path, w.Code)
+		}
+	}
+}
 
 func TestManagedSiteProjectionRefusesInventoryItWouldOtherwiseFilter(t *testing.T) {
 	const pool = `{"id":"first","provider_name":"site-provider","repo_id":"repo"}`

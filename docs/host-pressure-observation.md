@@ -89,10 +89,22 @@ operator role with `--allow-tier3-site-assignments`.
 `capacity-gateway --tier3-pressure-control /private/pressure-controller.json`
 uses the pinned writer client and an independently retained, root-private
 collector epoch directory. The signed bundle covers the verified site roster
-digest, exact observer configuration and role files. A separate collector
-process receives only the roster and the revocable lifetime, then verifies
-the signed bundle and live transport identities before listening. It can
-retain bounded history when the signed manifest explicitly supplies retention.
+digest, exact observer configuration and role files. The supervisor launches
+the collector with UID and GID 65532, no supplementary groups or capabilities,
+and inherited `NoNewPrivileges`. The collector authenticates its root parent
+over a private socket and verifies its revocable lifetime, signed bundle and
+live transport identities before listening. It can retain bounded history
+when the signed manifest explicitly supplies retention.
+
+The optional [systemd service](../deploy/managed-control-plane/garm-tier3-pressure-supervisor.service)
+uses a read-only configuration mount. Keep the private observer inputs at
+mode 0600 under root-controlled parents, owned by UID 65532. The collector
+refuses files on writable mounts. The operator trust record stays root-owned
+at mode 0444. Keep writer operator TLS keys in root-only files. Give the
+collector a separate managed read certificate enrolled with
+`tier3_collector_leaf` and `tier3_collector_certificate_file`; it can read the
+approved managed inventory and roster. The collector does not receive source
+credentials with settings-write or registration access.
 
 The supervisor withdraws a collector when trust or the live roster changes.
 It waits for the original process to be reaped before recording the epoch's
@@ -118,7 +130,11 @@ and evidence digest, and a separate recovery key digest. The database belongs
 to the advisory authority and its backup domain, separate from the capacity
 ledger. An interrupted window never clears a durable hold. Recovery requires
 the exact hold revision, independently authenticated operator, and fresh
-uninterrupted healthy measurements taken after the hold.
+uninterrupted healthy measurements taken after the hold. Place the optional
+pressure database in its separate writable UID 65532 directory (mode 0700)
+with root-controlled parents. Keep the root-only epoch journal and the hold
+database together with their independently retained pins during backup and
+restore.
 
 The optional `--allow-tier3-pressure-advisory` uses the pinned observer TLS
 with `tls.ca`, a read token, host, roster digest and epoch. On the preview gateway, provide

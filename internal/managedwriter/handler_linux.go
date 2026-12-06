@@ -22,10 +22,11 @@ import (
 // Options is immutable for a handler/service lifetime. ReadOnly removes mutation
 // routes; it never expands the existing authenticated read allowlist.
 type Options struct {
-	ReadOnly        bool
-	SiteAssignments bool
-	SiteGuard       string
-	SiteEpoch       uint64
+	ReadOnly          bool
+	SiteAssignments   bool
+	SiteGuard         string
+	SiteEpoch         uint64
+	SiteCollectorLeaf string
 }
 
 type Handler struct {
@@ -34,6 +35,7 @@ type Handler struct {
 	siteGuard       string
 	siteEpoch       uint64
 	inspector       *[32]byte
+	siteCollector   *[32]byte
 	providers       map[string]bool
 	repositories    map[string]bool
 	pools           map[string]bool
@@ -83,6 +85,16 @@ func newHandler(ctx context.Context, session *managedgarm.Session, journal *garm
 		h.pools[id] = true
 	}
 	copy(h.leaf[:], raw)
+	if options.SiteCollectorLeaf != "" {
+		collector, err := hex.DecodeString(options.SiteCollectorLeaf)
+		if !h.siteAssignments || err != nil || len(collector) != 32 || hex.EncodeToString(collector) != options.SiteCollectorLeaf ||
+			subtle.ConstantTimeCompare(collector, h.leaf[:]) == 1 || [32]byte(collector) == ([32]byte{}) {
+			remote.Close()
+			return nil, managedgarm.ErrBoundary
+		}
+		pin := [32]byte(collector)
+		h.siteCollector = &pin
+	}
 	return h, nil
 }
 
@@ -117,6 +129,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	leaf := sha256.Sum256(r.TLS.PeerCertificates[0].Raw)
 	if r.URL.Path == "/v1/managed/source" {
 		h.serveSource(w, r, leaf)
+		return
+	}
+	if h.siteCollector != nil && subtle.ConstantTimeCompare(leaf[:], h.siteCollector[:]) == 1 {
+		h.serveSiteCollector(w, r, fail)
 		return
 	}
 	if subtle.ConstantTimeCompare(leaf[:], h.leaf[:]) != 1 {

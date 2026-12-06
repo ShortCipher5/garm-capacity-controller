@@ -58,3 +58,21 @@ func projectCompleteSite(raw []byte, providers, repos, pools map[string]bool) ([
 }
 
 const siteAssignmentsPath = managedsource.SiteAssignmentsPath
+
+func (h *Handler) serveSiteCollector(w http.ResponseWriter, r *http.Request, fail func(int)) {
+	if r.Method != http.MethodGet || r.ContentLength != 0 || len(r.TransferEncoding) != 0 || r.URL.ForceQuery {
+		fail(http.StatusForbidden)
+		return
+	}
+	switch r.URL.Path {
+	case siteAssignmentsPath:
+		w.Header().Set(managedsource.SiteCollectorHeader, "readonly-v1")
+		h.serveSiteAssignments(w, r)
+	case "/api/v1/instances":
+		h.serveInventory(w, r)
+	case "/api/v1/pools", "/api/v1/jobs":
+		h.serveDemand(w, r)
+	default:
+		fail(http.StatusForbidden)
+	}
+}

@@ -39,9 +39,10 @@ func (p DiscoveredPool) HasExplicitMinimumIdle() bool {
 }
 
 type PoolDiscovery struct {
-	siteGuard string
-	siteEpoch uint64
-	Pools     []DiscoveredPool `json:"pools"`
+	siteGuard     string
+	siteEpoch     uint64
+	siteCollector bool
+	Pools         []DiscoveredPool `json:"pools"`
 	// Missing means absent from this provider-scoped complete observation. It is
 	// not proof of deletion: a pool may have moved to another provider. No pool
 	// or runner is recreated, deleted, reconciled or released from this result.
@@ -116,6 +117,8 @@ func (m *ManagementClient) discoverPools(ctx context.Context, endpoint string) (
 			return PoolDiscovery{}, ErrManagement
 		}
 		out.siteEpoch, out.siteGuard = v, guard[0]
+		collector := res.Header.Values(managedsource.SiteCollectorHeader)
+		out.siteCollector = len(collector) == 1 && collector[0] == "readonly-v1"
 	}
 	seen := map[string]bool{}
 	observed := map[string]bool{}

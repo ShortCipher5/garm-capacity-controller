@@ -3,13 +3,40 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observerpressureowner"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 )
+
+func TestInstalledPressureRefusesRootCollectorAndWritableInputs(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("fixture uses root-controlled parents and the collector UID")
+	}
+	if installedObserverProcess() {
+		t.Fatal("root accepted as collector")
+	}
+	dir, err := os.MkdirTemp("/run", "garm-pressure-input-fixture-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "private.input")
+	if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(path, observerpressureowner.CollectorUID, observerpressureowner.CollectorUID); err != nil {
+		t.Fatal(err)
+	}
+	if installedObserverFile(path, observerpressureowner.CollectorUID, 0600) == nil {
+		t.Fatal("ordinary writable file accepted as a protected deployment input")
+	}
+}
 
 func TestInstalledPressureMatchesWriterScopeAndPhysicalRoute(t *testing.T) {
 	pin := strings.Repeat("d", 64)
