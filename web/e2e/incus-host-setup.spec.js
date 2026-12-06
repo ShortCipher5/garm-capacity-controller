@@ -445,9 +445,10 @@ const linkScope = {
   pool:"22222222-2222-4222-8222-222222222222",
   group:"33333333-3333-4333-8333-333333333333",
 };
+const enrolledHost = {host_id:"enrolled-stock-host",endpoint:"https://192.0.2.45:8443"};
 const reviewedLink = (extra={}) => ({
   target:"testhost",status:"reviewed_dormant_only",review_token:linkReviewToken,
-  expires_at:new Date(Date.now()+60000).toISOString(),...linkScope,...extra,
+  expires_at:new Date(Date.now()+60000).toISOString(),...linkScope,...enrolledHost,...extra,
 });
 async function useLinkManagement(panel, action) {
   await panel.getByLabel("Link management token",{exact:true}).fill(linkCredential);
@@ -484,6 +485,7 @@ for (const needsPolicyReview of [true,false]) {
     await useLinkManagement(link,"Review dormant link");
     await expect(link.getByLabel("Link management token")).toHaveValue("");
     for (const id of Object.values(linkScope)) await expect(link.getByText(id,{exact:true})).toBeVisible();
+    for (const identity of Object.values(enrolledHost)) await expect(link.getByText(identity,{exact:true})).toBeVisible();
     await expect(link).not.toContainText(linkReviewToken);
     await expect(link).not.toContainText("never-show-this-actor");
     const confirm=link.getByRole("button",{name:"Record reviewed dormant link",exact:true});
@@ -545,4 +547,100 @@ test("Add Server discards foreign or expired link reviews and does not repeat an
   await setup.getByLabel("Incus setup target").selectOption("testhost");
   await expect(link.getByRole("status")).toContainText("No retry was sent.");
   expect([reviews,confirmations]).toEqual([4,1]);
+});
+
+const bridgeDigest="e".repeat(64);
+const bridgePlan = extra=>({target_id:target.target_id,package:"dnsmasq-base",version:"2.91-1+deb13u2",architecture:"amd64",
+  digest:bridgeDigest,expires_at:new Date(Date.now()+60_000).toISOString(),...extra});
+async function sendBridge(panel, action) {
+  await panel.getByLabel("Incus setup token",{exact:true}).fill(token);
+  await panel.getByRole("button",{name:action,exact:true}).click();
+  await expect(panel.getByLabel("Incus setup token",{exact:true})).toHaveValue("");
+}
+
+test("Add Server separates reviewed bridge package install from Incus setup and receipt",async({page})=>{
+  const calls=[];
+  let advertised="true", receipts=0, legacyHold=false;
+  await page.route("**/admin/api/v1/incus-setup",route=>{
+    const request=route.request();
+    expect(request.headers().authorization).toBe("Bearer "+token);
+    if(request.method()==="GET")return route.fulfill({json:{targets:[{...target,bridge_apply_configured:advertised,unresolved_installation_hold:legacyHold}]}});
+    const body=request.postDataJSON();calls.push(body);
+    const target_id=target.target_id;
+    switch(body.action) {
+      case "inspect":return route.fulfill({json:{target_id,review_digest:digest,unresolved_installation_hold:legacyHold,
+        report:{outcome:"observed",state:"pristine",placement_eligible:false}}});
+      case "bridge_review":return route.fulfill({json:{target_id,bridge_plan:bridgePlan()}});
+      case "bridge_apply":return route.fulfill({status:202,json:{target_id,bridge_result:{status:"pending"}}});
+      case "bridge_receipt":return ++receipts===1
+        ? route.fulfill({status:409,json:{target_id,bridge_result:{status:"pending"}}})
+        : route.fulfill({json:{target_id,bridge_result:{status:"verified_finite_closure",after_status:"c".repeat(64)}}});
+      default: throw Error("Unexpected action");
+    }
+  });
+  const setup=await open(page);
+  const bridge=setup.getByRole("region",{name:"Bridge package prerequisite"});
+  await expect(bridge).toHaveCount(0);
+  advertised=true;
+  await sendBridge(setup,"Load targets and installation status");
+  await expect(bridge).toBeVisible();
+  await sendBridge(setup,"Review bridge package");
+  await expect(bridge.getByText("dnsmasq-base 2.91-1+deb13u2 (amd64)",{exact:true})).toBeVisible();
+  const apply=bridge.getByRole("button",{name:"Install reviewed bridge package"});
+  await expect(apply).toBeDisabled();
+  await bridge.getByRole("checkbox").check();
+  await sendBridge(setup,"Install reviewed bridge package");
+  await expect(bridge.getByRole("status")).toContainText("may be pending");
+  await expect(apply).toHaveCount(0);
+  await expect(bridge.getByRole("button",{name:"Review bridge package"})).toBeDisabled();
+  await sendBridge(setup,"Check bridge package receipt without installing");
+  await expect(bridge.getByRole("status")).toContainText("may be pending");
+  await sendBridge(setup,"Check bridge package receipt without installing");
+  await expect(bridge.getByRole("status")).toContainText("Reload target status, then inspect the host");
+  await expect(bridge).not.toContainText("c".repeat(64));
+  legacyHold=true;
+  await sendBridge(setup,"Load targets and installation status");
+  await expect(setup.getByText(/Last installation: Held/)).toBeVisible();
+  await inspect(setup);
+  await expect(setup.getByRole("heading",{name:"Read-only host observation"})).toBeVisible();
+  await expect(setup.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  expect(calls).toEqual([
+    {target_id:target.target_id,action:"bridge_review"},
+    {target_id:target.target_id,action:"bridge_apply",review_digest:bridgeDigest,confirm_install:true},
+    ...Array.from({length:2},()=>({target_id:target.target_id,action:"bridge_receipt"})),
+    {target_id:target.target_id,action:"inspect"},
+  ]);
+});
+
+test("Add Server refuses stale, foreign or incompatible package reviews and never retries an ambiguous package install",async({page})=>{
+  let reviews=0, writes=0;
+  await page.route("**/admin/api/v1/incus-setup",route=>{
+    const request=route.request();expect(request.headers().authorization).toBe("Bearer "+token);
+    if(request.method()==="GET")return route.fulfill({json:{targets:[{...target,bridge_apply_configured:true}]}});
+    const body=request.postDataJSON(), target_id=target.target_id;
+    switch(body.action) {
+      case "bridge_review":return route.fulfill({json:{target_id,bridge_plan:bridgePlan(++reviews===1
+        ? {target_id:"foreign"} : reviews===2 ? {expires_at:new Date(Date.now()-1_000).toISOString()} : reviews===3 ? {architecture:"arm64"} : {})}});
+      case "bridge_apply":writes++;return route.abort();
+      case "bridge_receipt":return route.fulfill({status:404,json:{}});
+      default: throw Error("Unexpected action");
+    }
+  });
+  const setup=await open(page);
+  const bridge=setup.getByRole("region",{name:"Bridge package prerequisite"});
+  const apply=bridge.getByRole("button",{name:"Install reviewed bridge package"});
+  for (let i=0;i<3;i++){
+    await sendBridge(setup,"Review bridge package");
+    await expect(setup.getByRole("status")).toContainText("No verified bridge package information");
+    await expect(apply).toHaveCount(0);
+  }
+  await sendBridge(setup,"Review bridge package");
+  await bridge.getByRole("checkbox").check();
+  await sendBridge(setup,"Install reviewed bridge package");
+  await expect(bridge.getByRole("status")).toContainText("may be pending");
+  await sendBridge(setup,"Check bridge package receipt without installing");
+  await expect(setup.getByText(/No durable package receipt was found/)).toBeVisible();
+  await expect(bridge.getByRole("button",{name:"Review bridge package"})).toBeDisabled();
+  await expect(apply).toHaveCount(0);
+  expect(writes).toBe(1);
 });

@@ -190,7 +190,7 @@ func TestTier2DormantLinkageFailsClosedAndBoundsInput(t *testing.T) {
 func TestTier2DormantLinkageDynamicPinsConfirmationWithoutResolvingAgain(t *testing.T) {
 	target, stock := linkFixture()
 	original := target.Enrollment
-	target.HostID, target.ConnectionID = original.HostID, original.ConnectionID
+	target.HostID, target.ConnectionID, target.Endpoint = original.HostID, original.ConnectionID, "https://192.0.2.10:8443"
 	target.Enrollment = admission.Tier2LinkEnrollmentRef{}
 	target.CheckReview = nil
 	// Production constructor can mount before any enrollment exists.
@@ -237,7 +237,12 @@ func TestTier2DormantLinkageDynamicPinsConfirmationWithoutResolvingAgain(t *test
 		t.Fatal(w.Code, first.stock)
 	}
 	current = original
-	token := linkToken(t, linkAuthorized(h.Review, review))
+	subject := linkAuthorized(h.Review, review)
+	token := linkToken(t, subject)
+	var reviewed map[string]any
+	if err := json.Unmarshal(subject.Body.Bytes(), &reviewed); err != nil || reviewed["host_id"] != original.HostID || reviewed["endpoint"] != target.Endpoint {
+		t.Fatalf("wrong reviewed enrollment subject: %s, %v", subject.Body, err)
+	}
 	current.ID = strings.Repeat("b", 64)
 	backend = second
 	first.commitErr = admission.ErrTier2LinkConflict

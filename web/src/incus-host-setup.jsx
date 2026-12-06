@@ -104,16 +104,22 @@ const linkUUID = value => typeof value === "string" &&
   /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value) && value !== "00000000-0000-0000-0000-000000000000";
 const linkUTC = value => typeof value === "string" &&
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(value) ? Date.parse(value) : NaN;
+const safeHostID = value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(value);
+function safeLinkEndpoint(value) {
+  if (typeof value !== "string" || value.length>300 ||
+      !/^https:\/\/(?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9a-fA-F:]+\])(?::[0-9]{1,5})?\/?$/.test(value)) return false;
+  try { return Boolean(new URL(value).hostname); } catch { return false; }
+}
 const linkScopes = ["repository", "pool", "group"];
 const hasDormantLinkage = target => typeof target?.target_id === "string" &&
   /^[A-Za-z0-9_-]{1,64}$/.test(target.target_id) && target.dormant_linkage_target === target.target_id;
 
 function readDormantLinkReview(value, target, startedAt) {
   if (!startedAt || value?.target !== target.target_id || value.status !== "reviewed_dormant_only" ||
-      !validReviewDigest(value.review_token) || !linkScopes.every(key=>linkUUID(value[key]))) return null;
+      !validReviewDigest(value.review_token) || !safeHostID(value.host_id) || !safeLinkEndpoint(value.endpoint) || !linkScopes.every(key=>linkUUID(value[key]))) return null;
   const expiresAt = linkUTC(value.expires_at), receivedAt = readBridgePreviewClock();
   if (!Number.isFinite(expiresAt)) return null;
-  const review = { bound:target, token:value.review_token, expiresAt,
+  const review = { bound:target, token:value.review_token, expiresAt, hostID:value.host_id, endpoint:value.endpoint,
     ...Object.fromEntries(linkScopes.map(key=>[key,value[key]])), startedAt, receivedAt,
     remainingMs:Math.min(expiresAt-startedAt.wall,120000) };
   return bridgePreviewRemaining(review,receivedAt,startedAt)>0 ? review : null;
@@ -123,12 +129,14 @@ function readDormantLinkReceipt(value, review) {
   if (value?.target !== review.bound.target_id || value.status !== "historical_dormant_link" ||
       typeof value.needs_policy_review !== "boolean" || !Number.isFinite(linkUTC(value.recorded_at)) ||
       !linkScopes.every(key=>value[key]===review[key])) return null;
-  return { stage:"recorded", needsPolicyReview:value.needs_policy_review, recordedAt:linkUTC(value.recorded_at),
+  return { stage:"recorded", needsPolicyReview:value.needs_policy_review, hostID:review.hostID, endpoint:review.endpoint, recordedAt:linkUTC(value.recorded_at),
     ...Object.fromEntries(linkScopes.map(key=>[key,review[key]])) };
 }
 
 function DormantLinkScope({scope}) {
   return <dl>
+    <dt>Enrolled host ID</dt><dd><code>{scope.hostID}</code></dd>
+    <dt>Enrolled Incus endpoint</dt><dd><code>{scope.endpoint}</code></dd>
     <dt>Repository ID</dt><dd><code>{scope.repository}</code></dd>
     <dt>Pool ID</dt><dd><code>{scope.pool}</code></dd>
     <dt>Group ID</dt><dd><code>{scope.group}</code></dd>
@@ -253,15 +261,46 @@ function DormantLinkage({target, blocked, attempt, onAttempt}) {
   </section>;
 }
 
+function readBridgePlan(plan, target, startedAt) {
+  if (!startedAt || plan?.target_id!==target.target_id || plan.package!=="dnsmasq-base" || plan.architecture!=="amd64" ||
+      !validDebianVersion(plan.version) || !validReviewDigest(plan.digest)) return null;
+  const expiresAt=linkUTC(plan.expires_at), receivedAt=readBridgePreviewClock();
+  if (!Number.isFinite(expiresAt)) return null;
+  const review={ target, version:plan.version, architecture:plan.architecture, digest:plan.digest, expiresAt, startedAt, receivedAt,
+    remainingMs:Math.min(expiresAt-startedAt.wall,120000) };
+  return bridgePreviewRemaining(review,receivedAt,startedAt)>0 ? review : null;
+}
+
+function BridgePackage({target, plan, busy, blocked, status, approved, onApprove, onSend}) {
+  const current=plan?.target===target && !blocked && !status &&
+    bridgePreviewRemaining(plan,readBridgePreviewClock(),plan.receivedAt)>0 ? plan : null;
+  return <section aria-label="Bridge package prerequisite">
+    <h5>Bridge package prerequisite</h5>
+    <p>This separately reviewed change installs only the exact Debian <code>dnsmasq-base</code> package. It does not initialize Incus, enroll a host or enable placement. Re-enter the Incus setup token for each request.</p>
+    <button type="button" disabled={busy||blocked||Boolean(status)} onClick={()=>onSend("bridge_review")}>Review bridge package</button>
+    {current&&<>
+      <p>Package awaiting approval: <code>dnsmasq-base {current.version} ({current.architecture})</code> for <code>{target.target_id}</code>. Nothing was installed. Review expires at <time dateTime={new Date(current.expiresAt).toISOString()}>{new Date(current.expiresAt).toLocaleTimeString()}</time>.</p>
+      <label><input type="checkbox" checked={approved} disabled={busy} onChange={e=>onApprove(e.target.checked)}/> I approve installing only this bridge package on the pinned target.</label>
+      <button type="button" disabled={busy||!approved} onClick={()=>onSend("bridge_apply")}>Install reviewed bridge package</button>
+    </>}
+    <button type="button" disabled={busy} onClick={()=>onSend("bridge_receipt")}>Check bridge package receipt without installing</button>
+    {status&&<p role="status">{status==="verified"
+      ? "Package operation closure verified. Reload target status, then inspect the host before a separate Incus setup review. Any reported installation hold still applies. Placement was not enabled."
+      : "Package installation may be pending or its outcome is unknown. Check the receipt; do not replay the request."}</p>}
+  </section>;
+}
+
 export function IncusHostSetup({onDiscoveryHint}) {
   const [targets, setTargets]=useState([]), [id,setID]=useState(""), [review,setReview]=useState(null), [message,setMessage]=useState(""), [busy,setBusy]=useState(false), [approved,setApproved]=useState(false);
   const [linkAttempts,setLinkAttempts]=useState({});
+  const [bridgePlan,setBridgePlan]=useState(null), [bridgeApproved,setBridgeApproved]=useState(false), [bridgeAttempts,setBridgeAttempts]=useState({});
   const token=useRef(null), active=useRef(null), previewEpoch=useRef(0);
   useEffect(()=>{
     const restored=event=>{
       if(!event.persisted)return;
       // Also fence a preview whose request began before a BFCache restore.
       previewEpoch.current++;
+      setBridgePlan(null);setBridgeApproved(false);
       setReview(current=>current?.bridgePreview?{...current,bridgePreview:null}:current);
     };
     window.addEventListener("pageshow",restored);
@@ -273,7 +312,10 @@ export function IncusHostSetup({onDiscoveryHint}) {
   const target=targets.find(t=>t.target_id===id);
   const held=target?.unresolved_installation_hold===true;
   const preview=review?.bridgePreview;
-  const reviewAvailable=!held && !target?.running && review?.target_id===id &&
+  const bridgeStatus=Object.hasOwn(bridgeAttempts,id)?bridgeAttempts[id]:null;
+  const bridgeUnresolved=Boolean(bridgeStatus&&bridgeStatus!=="verified");
+  const bridgeBlocked=held||target?.running===true;
+  const reviewAvailable=!held && !bridgeUnresolved && !target?.running && review?.target_id===id &&
     canApplyState(review.report?.state) && validReviewDigest(review.review_digest) &&
     (review.report.state!=="missing" || validDebianVersion(review.report.server_version));
   useEffect(()=>{
@@ -302,27 +344,76 @@ export function IncusHostSetup({onDiscoveryHint}) {
       document.removeEventListener("visibilitychange",check);
     };
   },[preview]);
+  useEffect(()=>{
+    if (!bridgePlan) return;
+    let previous=bridgePlan.receivedAt, timer;
+    const check=()=>{
+      clearTimeout(timer);
+      const now=readBridgePreviewClock(), remaining=bridgePreviewRemaining(bridgePlan,now,previous);
+      if (remaining<=0) {setBridgePlan(null);setBridgeApproved(false);return;}
+      previous=now;timer=setTimeout(check,Math.min(remaining,1000));
+    };
+    window.addEventListener("focus",check);document.addEventListener("visibilitychange",check);
+    check();
+    return ()=>{clearTimeout(timer);window.removeEventListener("focus",check);document.removeEventListener("visibilitychange",check);};
+  },[bridgePlan]);
   const showPreview=!held&&preview&&bridgePreviewRemaining(preview,readBridgePreviewClock(),preview.receivedAt)>0;
   const profile=review?.connector_profile;
-  const matchedProfile=!held&&review?.report.state==="configured"&&review.connector_route==="authenticated_same_daemon"&&
+  const matchedProfile=!held&&!bridgeUnresolved&&review?.report.state==="configured"&&review.connector_route==="authenticated_same_daemon"&&
     typeof profile==="string"&&/^[A-Za-z0-9_-]{1,64}$/.test(profile)&&profile===target?.connector_profile?profile:"";
   function latchHold(targetID){
     setTargets(previous=>previous.map(t=>t.target_id===targetID?{...t,unresolved_installation_hold:true}:t));
   }
   async function send(action){
     if(active.current || (action!=="list"&&!target) || (action==="apply"&&(!reviewAvailable||!approved)))return;
+    const bridge=["bridge_review","bridge_apply","bridge_receipt"].includes(action);
+    const bridgeChange=action==="bridge_apply";
+    if (bridge && (target.bridge_apply_configured!==true ||
+        (action!=="bridge_receipt" && (bridgeBlocked||bridgeStatus)))) return;
+    if (bridgeChange && (!bridgeApproved || bridgePlan?.target!==target ||
+        bridgePreviewRemaining(bridgePlan,readBridgePreviewClock(),bridgePlan.receivedAt)<=0)) {
+      setBridgePlan(null);setBridgeApproved(false);
+      setMessage("Bridge package review expired. Request a fresh review.");
+      return;
+    }
     const secret=token.current.value.trim();token.current.value="";
     if(!/^[a-f0-9]{64}$/.test(secret)){setMessage("Enter the separate Incus setup token for this action.");return;}
     const controller=new AbortController();active.current=controller;setBusy(true);setApproved(false);setMessage("");onDiscoveryHint?.(null);
     const timer=setTimeout(()=>controller.abort(),14000);
     const change=action==="apply";
-    let body=action==="list"?null:{target_id:id,action,...(change?{review_digest:review.review_digest,confirm_install:true}:{})};
+    const body=action==="list"?null:{target_id:id,action,
+      ...(change||bridgeChange?{review_digest:change?review.review_digest:bridgePlan.digest,confirm_install:true}:{})};
+    const recordBridge=status=>setBridgeAttempts(previous=>({...previous,[id]:status}));
+    if (bridgeChange) recordBridge("pending");
+    setBridgePlan(null);setBridgeApproved(false);
     setReview(null);
     try{
       const epoch=previewEpoch.current, startedAt=readBridgePreviewClock();
       const response=await fetch("/admin/api/v1/incus-setup",{method:body?"POST":"GET",signal:controller.signal,redirect:"error",cache:"no-store",credentials:"omit",headers:{Authorization:"Bearer "+secret,Accept:"application/json",...(body?{"Content-Type":"application/json"}:{})},...(body?{body:JSON.stringify(body)}:{})});
       const data=await response.json();
       if(active.current!==controller)return;
+      if (bridge) {
+        const result=data?.bridge_result;
+        if (action==="bridge_review") {
+          const plan=response.ok && data?.target_id===id && epoch===previewEpoch.current &&
+            readBridgePlan(data.bridge_plan,target,startedAt);
+          if (!plan) throw Error("No verified bridge package review.");
+          setBridgePlan(plan);return;
+        }
+        if (action==="bridge_receipt" && response.status===404) {
+          setMessage(bridgeUnresolved?"No durable package receipt was found. The earlier request may still be unresolved; do not replay it."
+            :"No prior package operation receipt was found.");
+          return;
+        }
+        if (data?.target_id!==id) throw Error("Unexpected package target.");
+        if (result?.status==="pending" && (response.status===409 ||
+            response.status===(bridgeChange?202:200))) {recordBridge("pending");return;}
+        if (action==="bridge_receipt" && response.status===200 && result?.status==="verified_finite_closure" &&
+            (result.after_status===undefined || validReviewDigest(result.after_status))) {
+          recordBridge("verified");return;
+        }
+        throw Error("No trustworthy bridge package receipt.");
+      }
       if(change&&response.status===409&&data?.code===unresolvedHoldCode){
         // The receipt belongs to the submitted request, not a later selection.
         latchHold(body.target_id);
@@ -356,7 +447,9 @@ export function IncusHostSetup({onDiscoveryHint}) {
     }catch(e){
        if(active.current===controller){
          if(change)latchHold(body.target_id);
-         setMessage(change?"Outcome unknown. Reload target status, then inspect. Do not replay a lost request.":String(e.message));
+         setMessage(bridgeChange?"Package request outcome unavailable. Check the receipt without installing; do not replay the request."
+           :bridge?"No verified bridge package information is available. No installation request was sent."
+           :change?"Outcome unknown. Reload target status, then inspect. Do not replay a lost request.":String(e.message));
        }
      }
     finally{clearTimeout(timer);if(active.current===controller){active.current=null;setBusy(false);}}
@@ -365,7 +458,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
     <p>Use a separately approved administrator SSH credential for this step. Supported recipe: Debian 13 with systemd. By default no remote listener or trust is created. A private connector is configured only if explicitly shown below and only during a fresh initialization. This does not enroll capacity or start runners.</p>
     <label>Incus setup token <input type="password" autoComplete="off" ref={token} disabled={busy}/></label>
     <button type="button" disabled={busy} onClick={()=>send("list")}>Load targets and installation status</button>
-    <label>Incus setup target <select value={id} disabled={busy} onChange={e=>{setID(e.target.value);setReview(null);setApproved(false);setMessage("");onDiscoveryHint?.(null);}}><option value="">Choose a pinned server</option>{targets.map(t=><option key={t.target_id}>{t.target_id}</option>)}</select></label>
+    <label>Incus setup target <select value={id} disabled={busy} onChange={e=>{setID(e.target.value);setReview(null);setBridgePlan(null);setBridgeApproved(false);setApproved(false);setMessage("");onDiscoveryHint?.(null);}}><option value="">Choose a pinned server</option>{targets.map(t=><option key={t.target_id}>{t.target_id}</option>)}</select></label>
     {target&&<><p>Destination: {target.admin_user}@{target.address}:{target.port}. Host pin: <code>{target.host_key}</code>. Administrator key: <code>{target.admin_key_fingerprint}</code>. Recipe: <code>{target.recipe_sha256}</code>.</p>
     {target.bootstrap&&<p>Fresh host connector: create restricted project <code>{target.bootstrap.project}</code>; attach the verified minimal root pool and managed bridge to its default profile; trust only the client certificate <code>{target.bootstrap.client_certificate_sha256}</code> in this project; then bind the Incus HTTPS listener to <code>{target.bootstrap.listen}</code>. This client can manage resources in the project, not on the entire host. The private key never goes to the server. Existing setups are not modified.</p>}
     <p>Last installation: {installationStatus(target)}</p>
@@ -380,12 +473,14 @@ export function IncusHostSetup({onDiscoveryHint}) {
       <p>Reviewed Debian candidate: <code>dnsmasq-base {preview.version} ({preview.architecture})</code>.
         {preview.archiveVerified&&" The local archive matched the reviewed checksum."} The package state still needs verification. Nothing was installed or approved.</p>:
       <><p>No current reviewed Debian candidate for this inspection.</p><BridgeAPTHint hint={review.report.bridge_apt_hint}/></>)}
-    {review.report.state==="configured"&&held&&<p>Connector handoff is unavailable while installation is on hold. Placement is not enabled.</p>}
-    {review.report.state==="configured"&&!held&&<p>Controller connection: {matchedProfile?"authenticated and matched to this server via "+matchedProfile:["unavailable_or_mismatch","authenticated_same_daemon"].includes(review.connector_route)?"could not verify that the configured profile connects to this server":"no verified connector profile supplied"}. Placement is not enabled. {matchedProfile?<a href="#server-discovery" onClick={e=>{if(!e.altKey&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey)onDiscoveryHint?.(matchedProfile);}}>Continue to server discovery and disabled host enrollment</a>:"Verify the configured connector identity before continuing."}</p>}
+    {review.report.state==="configured"&&(held||bridgeUnresolved)&&<p>Connector handoff is unavailable while installation is on hold. Placement is not enabled.</p>}
+    {review.report.state==="configured"&&!held&&!bridgeUnresolved&&<p>Controller connection: {matchedProfile?"authenticated and matched to this server via "+matchedProfile:["unavailable_or_mismatch","authenticated_same_daemon"].includes(review.connector_route)?"could not verify that the configured profile connects to this server":"no verified connector profile supplied"}. Placement is not enabled. {matchedProfile?<a href="#server-discovery" onClick={e=>{if(!e.altKey&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey)onDiscoveryHint?.(matchedProfile);}}>Continue to server discovery and disabled host enrollment</a>:"Verify the configured connector identity before continuing."}</p>}
     {reviewAvailable&&<><h5>Changes awaiting approval</h5><p>Fixed recipe: {review.report.state==="missing"&&<><code>apt-get install incus={review.report.server_version}</code>, then verify the daemon is pristine. </>}<code>incus admin init --minimal</code> runs only while pristine. No custom commands are accepted here. Re-enter the setup token to apply. Installation changes the pinned host; it does not elevate inventory credentials, enroll capacity or start runners.</p>
     <label><input type="checkbox" checked={approved} onChange={e=>setApproved(e.target.checked)}/> I approve these host changes for the pinned target above.</label>
     <button type="button" disabled={busy||!approved} onClick={()=>send("apply")}>Apply reviewed Incus setup</button></>}</>}
-    {hasDormantLinkage(target)&&<DormantLinkage key={target.target_id} target={target} blocked={busy||target.running===true||held}
+    {target?.bridge_apply_configured===true&&<BridgePackage target={target} plan={bridgePlan} busy={busy} blocked={bridgeBlocked}
+      status={bridgeStatus} approved={bridgeApproved} onApprove={setBridgeApproved} onSend={send}/>}
+    {hasDormantLinkage(target)&&<DormantLinkage key={target.target_id} target={target} blocked={busy||target.running===true||held||bridgeUnresolved}
       attempt={Object.hasOwn(linkAttempts,target.target_id)?linkAttempts[target.target_id]:null} onAttempt={(targetID,attempt)=>setLinkAttempts(previous=>({...previous,[targetID]:attempt}))}/>}
     {message&&<p role="status">{message}</p>}
   </section>

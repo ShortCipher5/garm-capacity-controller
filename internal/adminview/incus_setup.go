@@ -20,6 +20,7 @@ import (
 )
 
 type IncusSetupTarget struct {
+	Bridge      BridgeSetupBackend
 	Profile     string
 	EnrollFresh func(context.Context, string, incussetup.Report) error
 	VerifyRoute func(context.Context, string, string) bool
@@ -35,15 +36,16 @@ type setupReview struct {
 	until  time.Time
 }
 type setupHandler struct {
-	hash    [32]byte
-	targets map[string]IncusSetupTarget
-	mu      sync.Mutex
-	running map[string]bool
-	reviews map[string]setupReview
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
-	closed  bool
+	hash          [32]byte
+	targets       map[string]IncusSetupTarget
+	mu            sync.Mutex
+	running       map[string]bool
+	reviews       map[string]setupReview
+	bridgeReviews map[string]BridgeSetupReview
+	ctx           context.Context
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	closed        bool
 }
 
 func (h *Handler) SetIncusSetup(targets map[string]IncusSetupTarget, token string) (func(), error) {
@@ -59,13 +61,13 @@ func (h *Handler) SetIncusSetup(targets map[string]IncusSetupTarget, token strin
 	}
 	owned := map[string]IncusSetupTarget{}
 	for id, t := range targets {
-		if !admission.ValidOnboardingProfileID(id) || !t.Target.Valid() || t.Execute == nil {
+		if !admission.ValidOnboardingProfileID(id) || !t.Target.Valid() || t.Execute == nil || (t.Bridge != nil && (t.Inspect == nil || t.Bridge.TargetID() != id)) {
 			return nil, ErrConfiguration
 		}
 		owned[id] = t
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &setupHandler{hash: hash, targets: owned, running: map[string]bool{}, reviews: map[string]setupReview{}, ctx: ctx, cancel: cancel}
+	s := &setupHandler{hash: hash, targets: owned, running: map[string]bool{}, reviews: map[string]setupReview{}, bridgeReviews: map[string]BridgeSetupReview{}, ctx: ctx, cancel: cancel}
 	h.incusSetup = s
 	return func() { s.mu.Lock(); s.closed = true; s.cancel(); s.mu.Unlock(); s.wg.Wait() }, nil
 }
@@ -125,6 +127,9 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 				hasConnector: s.targets[id].Profile != "",
 			})
 			view := map[string]any{"target_id": id, "address": t.Address, "port": t.Port, "connector_profile": s.targets[id].Profile, "admin_user": t.User, "host_key": t.HostKey, "admin_key_fingerprint": t.AdminFingerprint, "recipe_sha256": incussetup.RecipeHash(), "bootstrap": t.Bootstrap, "running": busy, "last_attempt": a, "unresolved_installation_hold": pending}
+			if s.targets[id].Bridge != nil {
+				view["bridge_apply_configured"] = true
+			}
 			if h.tier2Linkage != nil && h.tier2LinkageTarget == id {
 				view["dormant_linkage_target"] = id
 				workflow.Linkage = incusSetupWorkflowStep{"review_required", "A management credential must review the enrolled host and the exact disabled pool."}
@@ -163,6 +168,10 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		fail(400, "unknown setup target")
 		return
 	}
+	if q.Action == "bridge_review" || q.Action == "bridge_apply" || q.Action == "bridge_receipt" {
+		h.serveBridgeSetup(w, r, s, t, q.ID, q.Action, q.Digest, q.Confirm, fail)
+		return
+	}
 	s.mu.Lock()
 	if s.closed || s.running[q.ID] {
 		s.mu.Unlock()
@@ -172,6 +181,7 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 	if q.Action == "inspect" && !q.Confirm && q.Digest == "" {
 		s.running[q.ID] = true
 		delete(s.reviews, q.ID)
+		delete(s.bridgeReviews, q.ID)
 		s.wg.Add(1)
 		s.mu.Unlock()
 		defer func() { s.mu.Lock(); delete(s.running, q.ID); s.mu.Unlock(); s.wg.Done() }()
@@ -244,6 +254,7 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	delete(s.reviews, q.ID)
+	delete(s.bridgeReviews, q.ID)
 	if err := h.store.BeginIncusSetup(r.Context(), q.ID, q.Digest); err != nil {
 		s.mu.Unlock()
 		if errors.Is(err, admission.ErrIncusSetupPending) {

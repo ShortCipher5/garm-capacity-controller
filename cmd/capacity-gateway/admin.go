@@ -485,6 +485,15 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 			cleanup()
 			return nil, noop, err
 		}
+		for _, target := range targets {
+			if target.Bridge != nil {
+				if err := store.InitializePrerequisiteJournal(context.Background()); err != nil {
+					cleanup()
+					return nil, noop, err
+				}
+				break
+			}
+		}
 		stop, e := handler.SetIncusSetup(targets, tok)
 		if e != nil {
 			cleanup()

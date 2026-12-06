@@ -36,11 +36,12 @@ type incusSetupBridgeEvidence struct {
 }
 
 type incusSetupEntry struct {
-	BridgeEvidence *incusSetupBridgeEvidence `json:"bridge_evidence,omitempty"`
-	Bootstrap      *incusSetupBootstrap      `json:"connector_bootstrap,omitempty"`
-	Target         incussetup.Target         `json:"target"`
-	Profile        string                    `json:"onboarding_profile,omitempty"`
-	Alias          string                    `json:"admin_credential_alias"`
+	BridgeApplyConfigFile string                    `json:"bridge_apply_configuration_file,omitempty"`
+	BridgeEvidence        *incusSetupBridgeEvidence `json:"bridge_evidence,omitempty"`
+	Bootstrap             *incusSetupBootstrap      `json:"connector_bootstrap,omitempty"`
+	Target                incussetup.Target         `json:"target"`
+	Profile               string                    `json:"onboarding_profile,omitempty"`
+	Alias                 string                    `json:"admin_credential_alias"`
 }
 
 func loadIncusSetup(a *adminConfiguration) (map[string]adminview.IncusSetupTarget, string, error) {
@@ -163,8 +164,23 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 			}
 			return t.Run(ctx, k, prev)
 		}}
-		if input, ok := loadIncusSetupBridgeEvidence(entry.BridgeEvidence, time.Now()); ok {
-			archive := entry.BridgeEvidence.ArchiveFile
+		input, hasInput := loadIncusSetupBridgeEvidence(entry.BridgeEvidence, time.Now())
+		archive := ""
+		if hasInput {
+			archive = entry.BridgeEvidence.ArchiveFile
+		}
+		if entry.BridgeApplyConfigFile != "" {
+			if entry.BridgeEvidence != nil {
+				return nil, "", adminview.ErrConfiguration
+			}
+			backend, err := loadTier2BridgeBackend(entry.BridgeApplyConfigFile)
+			if err != nil || backend == nil || backend.TargetID() != id || !backend.MatchesTarget(t) {
+				return nil, "", adminview.ErrConfiguration
+			}
+			configured.Bridge = backend
+			input, hasInput = backend.ReviewInput(), true
+		}
+		if hasInput {
 			configured.Inspect = func(ctx context.Context) (incussetup.Report, incussetup.BridgeDependencyReview, error) {
 				k, err := resolve(ctx, entry.Alias)
 				if err != nil {

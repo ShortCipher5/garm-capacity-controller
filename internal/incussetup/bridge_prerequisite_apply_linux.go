@@ -33,9 +33,10 @@ const (
 )
 
 // BridgePrerequisiteApplyStatement is the exact controller journal intent.
-// The pinned controller may sign it only after reserving the attempt in its
-// durable controller journal. The target independently spends the same
-// attempt before allowing a child to exist. No unsigned draft is executable.
+// The pinned controller constructs it only after exact operator confirmation
+// and may transmit it only after committing the original signed bytes to its
+// durable journal. The target independently spends the same attempt before
+// allowing a child to exist. No unsigned draft is executable.
 type BridgePrerequisiteApplyStatement struct {
 	Protocol            string `json:"protocol"`
 	AttemptSHA256       string `json:"attempt_sha256"`

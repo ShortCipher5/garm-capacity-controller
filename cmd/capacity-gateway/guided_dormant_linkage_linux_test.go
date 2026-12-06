@@ -14,11 +14,14 @@ func TestGuidedDormantLinkageConfigurationRequiresPrivateFixedScope(t *testing.T
 	makeConfig := func() *adminConfiguration {
 		return &adminConfiguration{
 			EnableExperimentalManagement: true, EnableExperimentalOnboardingProbes: true,
-			EnableIncusSetup: true, IncusSetup: &incusSetupConfiguration{Targets: map[string]incusSetupEntry{"target-one": {}}},
+			EnableIncusSetup: true, IncusSetup: &incusSetupConfiguration{Targets: map[string]incusSetupEntry{"target-one": {Profile: "setup-profile"}}},
 			IncusOnboarding: &onboardingConfiguration{
 				GuidedEnrollment: true,
+				Profiles: map[string]onboardingProfileConfiguration{
+					"setup-profile": {Endpoint: "https://192.0.2.10:8443", Project: "runners"},
+				},
 				Targets: map[string]onboardingProfileConfiguration{
-					"reviewed-alias": {Project: "runners", StoragePool: "exact-pool"},
+					"reviewed-alias": {Endpoint: "https://192.0.2.10:8443", Project: "runners", StoragePool: "exact-pool"},
 				},
 				DormantLinkage: &adminview.GuidedDormantLinkageScope{
 					TargetID: "target-one", HostID: "host-one", ConnectionID: "conn-one",
@@ -39,13 +42,24 @@ func TestGuidedDormantLinkageConfigurationRequiresPrivateFixedScope(t *testing.T
 		t.Fatal("refused configured reviewed scope or default-off runtime")
 	}
 	for name, intervene := range map[string]func(*adminConfiguration){
-		"no management":   func(c *adminConfiguration) { c.EnableExperimentalManagement = false },
-		"guided off":      func(c *adminConfiguration) { c.IncusOnboarding.GuidedEnrollment = false },
-		"stock writer":    func(c *adminConfiguration) { c.EnableExperimentalGarmManagement = true },
-		"wrong project":   func(c *adminConfiguration) { c.IncusOnboarding.DormantLinkage.Project = "foreign" },
-		"wrong provider":  func(c *adminConfiguration) { c.IncusOnboarding.DormantLinkage.Provider = "foreign" },
-		"no setup target": func(c *adminConfiguration) { delete(c.IncusSetup.Targets, "target-one") },
-		"no stage":        func(c *adminConfiguration) { c.GarmManagement.DisabledPoolStageReview = nil },
+		"no management":    func(c *adminConfiguration) { c.EnableExperimentalManagement = false },
+		"guided off":       func(c *adminConfiguration) { c.IncusOnboarding.GuidedEnrollment = false },
+		"stock writer":     func(c *adminConfiguration) { c.EnableExperimentalGarmManagement = true },
+		"wrong project":    func(c *adminConfiguration) { c.IncusOnboarding.DormantLinkage.Project = "foreign" },
+		"wrong provider":   func(c *adminConfiguration) { c.IncusOnboarding.DormantLinkage.Provider = "foreign" },
+		"no setup target":  func(c *adminConfiguration) { delete(c.IncusSetup.Targets, "target-one") },
+		"no setup profile": func(c *adminConfiguration) { delete(c.IncusOnboarding.Profiles, "setup-profile") },
+		"different route": func(c *adminConfiguration) {
+			p := c.IncusOnboarding.Profiles["setup-profile"]
+			p.Endpoint = "https://192.0.2.11:8443"
+			c.IncusOnboarding.Profiles["setup-profile"] = p
+		},
+		"different setup project": func(c *adminConfiguration) {
+			p := c.IncusOnboarding.Profiles["setup-profile"]
+			p.Project = "another-project"
+			c.IncusOnboarding.Profiles["setup-profile"] = p
+		},
+		"no stage": func(c *adminConfiguration) { c.GarmManagement.DisabledPoolStageReview = nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := makeConfig()

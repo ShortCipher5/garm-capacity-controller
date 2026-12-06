@@ -162,3 +162,21 @@ enroll certificates, enable the route on hosts or qualify the live package
 transaction. Collect the current witness after obtaining operator intent; do
 not stretch the short witness freshness window to accommodate an idle review
 screen, silently refresh approval, or reuse a changed plan.
+
+The Add Server setup bearer role can review a package change, confirm its
+exact expiring digest, or look up the retained receipt. Ordinary dashboard
+credentials are insufficient. The allowlisted setup target must explicitly
+name its protected `bridge_apply_configuration_file`; omit that field for
+read-only archive previews. The setup configuration supplies no executable
+through HTTP. The gateway waits to dispatch until it commits the exact
+confirmed approval in its journal. It does not restart dispatch if an HTTP
+response is lost or the gateway restarts. A refusal without the target's
+durable finite receipt remains held. Only receipt lookup may settle it.
+
+The separate stock Incus operation requires a new authenticated inspection
+and explicit confirmation after package closure. The gateway serializes
+legacy setup mutations against unresolved package intents. Preserve both
+journals across restart and backup; if either journal or its original
+commissioned identity is unavailable, keep package apply disabled and
+reconcile with the original owner out of band. Do not use restored controller
+state as evidence that a host was unchanged.
