@@ -1,6 +1,9 @@
 import contextlib
 import io
 import json
+import os
+from pathlib import Path
+import tempfile
 import shutil
 import stat
 import sys
@@ -83,6 +86,7 @@ class RecipeTests(unittest.TestCase):
         paths, profile = pristine_host_api()
         install, initialize, journal = Mock(), Mock(), Mock()
         with (patch.object(recipe, "os_supported", return_value=True),
+              patch.object(recipe, "inspect_resource_monitor_hint", return_value=None),
               patch.object(recipe, "incus_socket_identity", return_value=(1, 3, 4)),
               patch.object(recipe, "api", side_effect=paths.__getitem__),
               patch.object(recipe, "prepared_bridge_helper_state", return_value="installed") as helper):
@@ -338,6 +342,7 @@ class RecipeTests(unittest.TestCase):
         nonce = "1" * 64
         with (patch.object(recipe.os, "geteuid", return_value=0),
               patch.object(recipe, "os_supported", return_value=True),
+              patch.object(recipe, "inspect_resource_monitor_hint", return_value=None),
               patch.object(recipe, "incus_socket_identity", return_value=(1, 3, 4)),
               patch.object(recipe, "api", side_effect=paths.__getitem__),
               patch.object(recipe, "prepared_bridge_helper_state", return_value="absent"),
@@ -368,6 +373,73 @@ class RecipeTests(unittest.TestCase):
             self.assertNotIn("native_architecture", report)
             read.assert_not_called()
             arch.assert_not_called()
+
+    def test_fixed_monitor_hint_checks_metadata_only_and_refuses_unsafe_slots(self):
+        fixture_owner = os.getuid()
+        expected = {"state": "present_unverified",
+                    "collector": "capacity-host-inventory/garm-host-pressure-v1"}
+        for variant in ("ordinary", "missing", "only other binary", "symlink", "fifo",
+                        "hardlink", "not executable", "setuid", "writable parent",
+                        "swapped artifact", "wrong owner"):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as root:
+                path = Path(root).joinpath(*recipe.RESOURCE_MONITOR_PARTS)
+                path.parent.mkdir(parents=True)
+                original = path.parent / "other"
+                if variant not in ("missing", "only other binary"):
+                    path.write_text("synthetic file, never execute or read")
+                    path.chmod(0o755)
+                if variant == "only other binary":
+                    original.write_text("another product")
+                    original.chmod(0o755)
+                if variant == "symlink":
+                    path.rename(original)
+                    path.symlink_to(original)
+                if variant == "fifo":
+                    path.unlink()
+                    os.mkfifo(path, 0o755)
+                if variant == "hardlink":
+                    os.link(path, original)
+                if variant == "not executable":
+                    path.chmod(0o644)
+                if variant == "setuid":
+                    path.chmod(0o4755)
+                if variant == "writable parent":
+                    path.parent.chmod(0o777)
+                owner = (fixture_owner + 1 if variant == "wrong owner" else fixture_owner)
+                if variant == "swapped artifact":
+                    # Replace the leaf after the fd was opened, before path recheck.
+                    real_stat = os.stat
+                    def check(name, *args, **kwargs):
+                        if name == recipe.RESOURCE_MONITOR_PARTS[-1] and "dir_fd" in kwargs:
+                            path.rename(original)
+                            path.write_text("replacement")
+                            path.chmod(0o755)
+                        return real_stat(name, *args, **kwargs)
+                    with patch.object(recipe.os, "stat", side_effect=check):
+                        actual = recipe.inspect_resource_monitor_hint(root, owner)
+                else:
+                    with patch.object(recipe.os, "read", side_effect=AssertionError("leaf read")):
+                        actual = recipe.inspect_resource_monitor_hint(root, owner)
+                self.assertEqual(actual, expected if variant == "ordinary" else None)
+
+    def test_inspect_entrypoint_wire_only_marks_unverified_monitor_hint(self):
+        nonce = "1" * 64
+        expected = {"state": "present_unverified",
+                    "collector": "capacity-host-inventory/garm-host-pressure-v1"}
+        for mode, state, wanted in (("inspect", "missing", True), ("inspect", "manual_review", True),
+                                    ("inspect", "unsupported", False), ("apply", "pristine", False)):
+            with (self.subTest(mode=mode, state=state),
+                  patch.object(recipe.os, "geteuid", return_value=0),
+                  patch.object(recipe, "inspect", return_value=(state, "")),
+                  patch.object(recipe, "apply", return_value=("changed", state, "")),
+                  patch.object(recipe, "inspect_resource_monitor_hint", return_value=expected) as observe,
+                  contextlib.redirect_stdout(io.StringIO()) as stdout):
+                recipe.main([mode, "pristine", "", nonce])
+                report = json.loads(stdout.getvalue())
+                self.assertEqual(report.get("resource_monitor_hint"), expected if wanted else None)
+                self.assertEqual(observe.call_count, 1 if wanted else 0)
+                self.assertEqual(report["nonce"], nonce)
+                self.assertIs(report["placement_eligible"], False)
 
     def test_inspect_socket_does_not_follow_alias_or_accept_file(self):
         safe_dir = SimpleNamespace(st_mode=stat.S_IFDIR | 0o711, st_uid=0)
@@ -429,6 +501,7 @@ class RecipeTests(unittest.TestCase):
         def inspect_result(socket, foot, fetch, availability=True):
             with (patch.object(recipe.os, "geteuid", return_value=0),
                   patch.object(recipe, "os_supported", return_value=availability),
+                  patch.object(recipe, "inspect_resource_monitor_hint", return_value=None),
                   patch.object(recipe, "incus_socket_identity", side_effect=socket),
                   patch.object(recipe, "inactive_incus_state", return_value=foot),
                   patch.object(recipe, "candidate", return_value="6.0.4-2+deb13u12") as candidate,
