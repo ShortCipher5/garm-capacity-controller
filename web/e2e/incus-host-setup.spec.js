@@ -690,6 +690,7 @@ test("Add Server stages only reviewed disabled Stock pool and recovers without c
   await panel.getByLabel("Incus setup token",{exact:true}).fill(token);
   await panel.getByRole("button",{name:"Load targets and installation status",exact:true}).click();
   await expect(stage).toBeVisible();
+  await expect(stage.getByText("Guided staging requires an original repository receipt already verified in the controller’s journal. A repository created manually in Stock GARM cannot use this step, even with its returned UUID. Manage it separately in Stock GARM.",{exact:true})).toBeVisible();
   const secret=stage.getByLabel("Stock pool management token");
   const use=async name=>{await secret.fill(management);await stage.getByRole("button",{name,exact:true}).click();await expect(secret).toHaveValue("");};
   await use("Review disabled Stock pool");

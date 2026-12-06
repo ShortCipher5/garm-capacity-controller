@@ -4,6 +4,15 @@ This is an opt-in administrative workflow. It never enables a runner pool,
 creates placement capacity, or changes the live broker policy. It is not
 permission to run the workflow on an enrolled server.
 
+**Entry requirement:** Guided stock staging is available only when this
+controller's retained management journal already contains a verified, confirmed
+original repository registration receipt. Ordinary stock administration stays
+separate. Creating a new repository manually in stock GARM, even if stock
+returns its original UUID, does not write this controller's journal. There is
+no import or adoption path, so that new repository cannot continue through
+guided staging, linkage, or inactive group staging. Use ordinary stock
+administration separately; do not substitute a pasted UUID or a current lookup.
+
 1. **Inspect and enroll.** Use the exact authorized setup target and its
    independently approved Incus connection. The latest review must agree with
    endpoint, project, daemon key, storage pool and available resources. Initial
