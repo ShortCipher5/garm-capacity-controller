@@ -100,8 +100,162 @@ function bridgePreviewFrom(data, startedAt) {
   return bridgePreviewRemaining(preview,receivedAt,startedAt)>0?preview:null;
 }
 
+const linkUUID = value => typeof value === "string" &&
+  /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value) && value !== "00000000-0000-0000-0000-000000000000";
+const linkUTC = value => typeof value === "string" &&
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(value) ? Date.parse(value) : NaN;
+const linkScopes = ["repository", "pool", "group"];
+const hasDormantLinkage = target => typeof target?.target_id === "string" &&
+  /^[A-Za-z0-9_-]{1,64}$/.test(target.target_id) && target.dormant_linkage_target === target.target_id;
+
+function readDormantLinkReview(value, target, startedAt) {
+  if (!startedAt || value?.target !== target.target_id || value.status !== "reviewed_dormant_only" ||
+      !validReviewDigest(value.review_token) || !linkScopes.every(key=>linkUUID(value[key]))) return null;
+  const expiresAt = linkUTC(value.expires_at), receivedAt = readBridgePreviewClock();
+  if (!Number.isFinite(expiresAt)) return null;
+  const review = { bound:target, token:value.review_token, expiresAt,
+    ...Object.fromEntries(linkScopes.map(key=>[key,value[key]])), startedAt, receivedAt,
+    remainingMs:Math.min(expiresAt-startedAt.wall,120000) };
+  return bridgePreviewRemaining(review,receivedAt,startedAt)>0 ? review : null;
+}
+
+function readDormantLinkReceipt(value, review) {
+  if (value?.target !== review.bound.target_id || value.status !== "historical_dormant_link" ||
+      typeof value.needs_policy_review !== "boolean" || !Number.isFinite(linkUTC(value.recorded_at)) ||
+      !linkScopes.every(key=>value[key]===review[key])) return null;
+  return { stage:"recorded", needsPolicyReview:value.needs_policy_review, recordedAt:linkUTC(value.recorded_at),
+    ...Object.fromEntries(linkScopes.map(key=>[key,review[key]])) };
+}
+
+function DormantLinkScope({scope}) {
+  return <dl>
+    <dt>Repository ID</dt><dd><code>{scope.repository}</code></dd>
+    <dt>Pool ID</dt><dd><code>{scope.pool}</code></dd>
+    <dt>Group ID</dt><dd><code>{scope.group}</code></dd>
+  </dl>;
+}
+
+function DormantLinkage({target, blocked, attempt, onAttempt}) {
+  const token=useRef(null), active=useRef(null), pageEpoch=useRef(0);
+  const [review,setReview]=useState(null), [approved,setApproved]=useState(false);
+  const [busy,setBusy]=useState(false), [message,setMessage]=useState("");
+  useEffect(()=>{
+    setBusy(false);setReview(null);setApproved(false);setMessage("");
+    const restored=event=>{
+      if (!event.persisted) return;
+      pageEpoch.current++;
+      setReview(null);setApproved(false);
+    };
+    window.addEventListener("pageshow",restored);
+    return ()=>{
+      active.current?.abort();active.current=null;
+      if (token.current) token.current.value="";
+      window.removeEventListener("pageshow",restored);
+    };
+  },[target]);
+  const shown=review?.bound===target && !blocked && !attempt &&
+    bridgePreviewRemaining(review,readBridgePreviewClock(),review.receivedAt)>0 ? review : null;
+  useEffect(()=>{
+    if (!review) return;
+    let previous=review.receivedAt, timer;
+    const check=()=>{
+      clearTimeout(timer);
+      const now=readBridgePreviewClock(), remaining=bridgePreviewRemaining(review,now,previous);
+      if (remaining<=0) {
+        setReview(current=>current===review?null:current);setApproved(false);
+        setMessage("Dormant link review expired. Request a fresh review.");
+        return;
+      }
+      previous=now;
+      timer=setTimeout(check,Math.min(remaining,1000));
+    };
+    window.addEventListener("focus",check);document.addEventListener("visibilitychange",check);
+    check();
+    return ()=>{
+      clearTimeout(timer);window.removeEventListener("focus",check);
+      document.removeEventListener("visibilitychange",check);
+    };
+  },[review]);
+  async function send(confirming) {
+    if (blocked || attempt || active.current || !hasDormantLinkage(target)) return;
+    if (confirming && (!shown || !approved || bridgePreviewRemaining(
+      shown,readBridgePreviewClock(),shown.receivedAt)<=0)) {
+      setReview(null);setApproved(false);setMessage("Dormant link review expired. Request a fresh review.");
+      return;
+    }
+    const credential=token.current.value.trim();
+    token.current.value="";
+    if (!validReviewDigest(credential)) {setMessage("Enter the separate management token for this action.");return;}
+    const startedAt=readBridgePreviewClock(), epoch=pageEpoch.current;
+    if (!startedAt) {setReview(null);setApproved(false);setMessage("Cannot verify review time. No request was sent.");return;}
+    const controller=new AbortController();
+    active.current=controller;setBusy(true);setReview(null);setApproved(false);setMessage("");
+    const timer=setTimeout(()=>controller.abort(),14000);
+    if (confirming) onAttempt(target.target_id,{stage:"pending"});
+    try {
+      const body=confirming ? {target:target.target_id,review_token:shown.token,confirm:true} : {target:target.target_id};
+      const response=await fetch(confirming?"/admin/api/v1/incus-setup/link/confirm":"/admin/api/v1/incus-setup/link/review",
+        {method:"POST",signal:controller.signal,redirect:"error",cache:"no-store",credentials:"omit",
+          headers:{Authorization:"Bearer "+credential,"Content-Type":"application/json",Accept:"application/json"},body:JSON.stringify(body)});
+      const value=await response.json();
+      if (active.current!==controller) return;
+      if (confirming) {
+        if (response.status===409 && value?.status==="review_required") {
+          onAttempt(target.target_id,null);
+          setMessage("This review is no longer current. Request a fresh dormant link review.");
+          return;
+        }
+        if (!response.ok) throw Error("Dormant link result unavailable.");
+        const receipt=readDormantLinkReceipt(value,shown);
+        if (!receipt) throw Error("Dormant link receipt did not match the review.");
+        onAttempt(target.target_id,receipt);
+        return;
+      }
+      if (epoch!==pageEpoch.current) {
+        setMessage("Review was interrupted. No confirmation is available.");
+        return;
+      }
+      const next=response.ok && readDormantLinkReview(value,target,startedAt);
+      if (next) setReview(next);
+      else setMessage("No current dormant link review was verified. No link was recorded.");
+    } catch {
+      if (active.current===controller) {
+        if (confirming) onAttempt(target.target_id,{stage:"unknown"});
+        else setMessage("The read-only dormant link review is unavailable. No confirmation was sent.");
+      }
+    } finally {
+      clearTimeout(timer);
+      if (active.current===controller) {active.current=null;setBusy(false);}
+    }
+  }
+  return <section aria-label="Dormant repository and pool linkage">
+    <h5>Dormant repository and pool linkage</h5>
+    <p>Review the exact repository, pool and group for this pinned target. A confirmed dormant link does not enable the pool, start runners or grant placement.</p>
+    {blocked && <p>Linkage is unavailable while this target is busy or its setup is held.</p>}
+    {attempt?.stage==="recorded" ? <>
+      <DormantLinkScope scope={attempt}/>
+      <p role="status">Dormant link recorded. {attempt.needsPolicyReview
+        ? "A separate group policy review is still required."
+        : "The association was already in the reviewed group policy."} This did not enable placement.
+        {" Recorded at "}<time dateTime={new Date(attempt.recordedAt).toISOString()}>{new Date(attempt.recordedAt).toLocaleString()}</time>.</p>
+    </> : attempt ? <p role="status">{busy ? "Recording the reviewed dormant link…" :
+      "The confirmation outcome is unknown. Verify the durable status before submitting again. No retry was sent."}</p> : <>
+      <label>Link management token <input type="password" autoComplete="off" spellCheck={false} ref={token} disabled={blocked||busy}/></label>
+      <button type="button" disabled={blocked||busy} onClick={()=>send(false)}>Review dormant link</button>
+      {shown&&<>
+        <DormantLinkScope scope={shown}/>
+        <p>Review expires at <time dateTime={new Date(shown.expiresAt).toISOString()}>{new Date(shown.expiresAt).toLocaleTimeString()}</time>. No link has been recorded.</p>
+        <label><input type="checkbox" checked={approved} disabled={busy} onChange={e=>setApproved(e.target.checked)}/> I confirm this exact dormant link only.</label>
+        <button type="button" disabled={blocked||busy||!approved} onClick={()=>send(true)}>Record reviewed dormant link</button>
+      </>}
+    </>}
+    {message&&<p role="status">{message}</p>}
+  </section>;
+}
+
 export function IncusHostSetup({onDiscoveryHint}) {
   const [targets, setTargets]=useState([]), [id,setID]=useState(""), [review,setReview]=useState(null), [message,setMessage]=useState(""), [busy,setBusy]=useState(false), [approved,setApproved]=useState(false);
+  const [linkAttempts,setLinkAttempts]=useState({});
   const token=useRef(null), active=useRef(null), previewEpoch=useRef(0);
   useEffect(()=>{
     const restored=event=>{
@@ -231,6 +385,8 @@ export function IncusHostSetup({onDiscoveryHint}) {
     {reviewAvailable&&<><h5>Changes awaiting approval</h5><p>Fixed recipe: {review.report.state==="missing"&&<><code>apt-get install incus={review.report.server_version}</code>, then verify the daemon is pristine. </>}<code>incus admin init --minimal</code> runs only while pristine. No custom commands are accepted here. Re-enter the setup token to apply. Installation changes the pinned host; it does not elevate inventory credentials, enroll capacity or start runners.</p>
     <label><input type="checkbox" checked={approved} onChange={e=>setApproved(e.target.checked)}/> I approve these host changes for the pinned target above.</label>
     <button type="button" disabled={busy||!approved} onClick={()=>send("apply")}>Apply reviewed Incus setup</button></>}</>}
+    {hasDormantLinkage(target)&&<DormantLinkage key={target.target_id} target={target} blocked={busy||target.running===true||held}
+      attempt={Object.hasOwn(linkAttempts,target.target_id)?linkAttempts[target.target_id]:null} onAttempt={(targetID,attempt)=>setLinkAttempts(previous=>({...previous,[targetID]:attempt}))}/>}
     {message&&<p role="status">{message}</p>}
   </section>
 }
