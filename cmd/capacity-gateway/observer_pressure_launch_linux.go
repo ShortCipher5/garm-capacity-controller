@@ -2,7 +2,11 @@
 
 package main
 
-import "github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
+import (
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
+)
 
 // observerSignedPressureLaunchInput must come from an independent deployment
 // boundary. None of its authorization inputs are fields of observer config.
@@ -11,6 +15,8 @@ type observerSignedPressureLaunchInput struct {
 	envelope []byte
 	bundle   *observerPressurePilotApprovalBundle
 	trust    observerPressureDeploymentTrust
+	// Verified by the policy-aware artifact loader; never read from config.
+	historyRetention time.Duration
 }
 
 // dormantObserverPressureLaunch keeps the exact normally decoded observer
@@ -31,7 +37,9 @@ func preflightSignedObserverPressureLaunch(configPath string, input *observerSig
 	if input == nil {
 		return nil, nil
 	}
-	if input.bundle == nil || !observerPressureAuthorityLive(input.bundle.authority) ||
+	// This composer can prepare only a current-pressure owner. Refuse a
+	// positive policy before opening even the observer configuration.
+	if input.historyRetention != 0 || input.bundle == nil || !observerPressureAuthorityLive(input.bundle.authority) ||
 		len(input.manifest) == 0 || len(input.manifest) > maxObserverPressureManifestBytes ||
 		len(input.envelope) == 0 || len(input.envelope) > maxObserverPressureDeploymentEnvelopeBytes {
 		return nil, gatewayrpc.ErrConfiguration

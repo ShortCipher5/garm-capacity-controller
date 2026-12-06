@@ -151,3 +151,54 @@ func TestObserverPressureArtifactLoaderRefusesWithoutCompleteEpochAndStopsAtFirs
 		})
 	}
 }
+
+func TestObserverPressureArtifactPolicyRetainedButCurrentLaunchRefused(t *testing.T) {
+	raw, bundle, _, expiry := observerPressurePreparedBundleFixture(t)
+	var v1 observerPressureManifest
+	if err := json.Unmarshal(raw, &v1); err != nil {
+		t.Fatal(err)
+	}
+	v1.Version = 2
+	ttl := int64(900)
+	manifest, err := json.Marshal(observerPressureHistoryManifestV2{observerPressureManifest: v1, RetentionSeconds: &ttl})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle.digest = sha256.Sum256(manifest)
+	config := sha256.Sum256([]byte("exact fixture observer config"))
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{83}, ed25519.SeedSize))
+	envelope, trust := signObserverPressureBundleFixture(t, bundle, config, key, expiry)
+	topology := observerPressureCanonicalArtifactFixture(t, bundle, config)
+	reads := 0
+	reader := func(path string, _ int64) ([]byte, error) {
+		reads++
+		switch path {
+		case observerPressureDeploymentEnvelopePath:
+			return envelope, nil
+		case observerPressureDeploymentBundlePath:
+			return topology, nil
+		case observerPressureDeploymentManifestPath:
+			return manifest, nil
+		default:
+			t.Fatalf("artifact loader attempted a credential read: %q", path)
+			return nil, errors.New("unexpected read")
+		}
+	}
+	if got, err := loadObserverPressureDeploymentArtifacts(bundle, config, trust, reader, time.Now); got != nil || !errors.Is(err, gatewayrpc.ErrConfiguration) || reads != 3 {
+		t.Fatalf("legacy loader did not refuse version-two policy: %d %v", reads, err)
+	}
+	reads = 0
+	prepared, err := loadObserverPressureDeploymentArtifactsWithRetention(bundle, config, trust, reader, time.Now)
+	if err != nil || prepared == nil || prepared.historyRetention != 15*time.Minute || reads != 3 {
+		t.Fatalf("policy-aware loader did not return verified duration: %d %v", reads, err)
+	}
+	// The path is deliberately invalid. Policy refusal is configuration,
+	// not a file error, so the current-only composer opened no config file.
+	if got, err := preflightSignedObserverPressureLaunch("", prepared); got != nil || !errors.Is(err, gatewayrpc.ErrConfiguration) {
+		t.Fatalf("current-only composer accepted retain-history policy: %v", err)
+	}
+	manifest = bytes.Replace(manifest, []byte(`"host_history_retention_seconds":900`), []byte(`"host_history_retention_seconds":901`), 1)
+	if got, err := loadObserverPressureDeploymentArtifactsWithRetention(bundle, config, trust, reader, time.Now); got != nil || !errors.Is(err, gatewayrpc.ErrConfiguration) {
+		t.Fatalf("modified policy bytes bypassed detached approval: %v", err)
+	}
+}

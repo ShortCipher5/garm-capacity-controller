@@ -46,6 +46,18 @@ func readObserverPressureDeploymentArtifacts(bundle *observerPressurePilotApprov
 // artifact. The envelope is checked before reading either detached artifact.
 func loadObserverPressureDeploymentArtifacts(bundle *observerPressurePilotApprovalBundle, observerConfig [sha256.Size]byte, trust observerPressureDeploymentTrust,
 	read observerPressureArtifactReader, now func() time.Time) (*observerSignedPressureLaunchInput, error) {
+	return loadObserverPressureDeploymentArtifactsByPolicy(bundle, observerConfig, trust, read, now, false)
+}
+
+// The explicit policy-aware candidate retains approval without enabling a
+// history composer. The existing protected-file caller remains v1-only.
+func loadObserverPressureDeploymentArtifactsWithRetention(bundle *observerPressurePilotApprovalBundle, observerConfig [sha256.Size]byte, trust observerPressureDeploymentTrust,
+	read observerPressureArtifactReader, now func() time.Time) (*observerSignedPressureLaunchInput, error) {
+	return loadObserverPressureDeploymentArtifactsByPolicy(bundle, observerConfig, trust, read, now, true)
+}
+
+func loadObserverPressureDeploymentArtifactsByPolicy(bundle *observerPressurePilotApprovalBundle, observerConfig [sha256.Size]byte, trust observerPressureDeploymentTrust,
+	read observerPressureArtifactReader, now func() time.Time, allowV2 bool) (*observerSignedPressureLaunchInput, error) {
 	bad := gatewayrpc.ErrConfiguration
 	if bundle == nil || !observerPressureAuthorityLive(bundle.authority) || read == nil || now == nil {
 		return nil, bad
@@ -77,13 +89,13 @@ func loadObserverPressureDeploymentArtifacts(bundle *observerPressurePilotApprov
 	if sha256.Sum256(manifest) != frozen.digest {
 		return nil, bad
 	}
-	if _, err := frozen.reservations.preflightManifest(manifest, frozen.digest, frozen.hosts, now()); err != nil ||
-		!observerPressureArtifactEpochLive(frozen, expires, now()) {
+	_, retention, err := frozen.reservations.preflightManifestByPolicy(manifest, frozen.digest, frozen.hosts, now(), allowV2)
+	if err != nil || !observerPressureArtifactEpochLive(frozen, expires, now()) {
 		return nil, bad
 	}
-	// Retain only verified detached inputs. Existing signed launch preflight
-	// re-verifies them with the actual observer snapshot and owner deadline.
-	return &observerSignedPressureLaunchInput{manifest: manifest, envelope: envelope, bundle: frozen, trust: trust}, nil
+	// Retain only verified detached inputs. The current-only launch refuses
+	// positive history policy and re-verifies legacy inputs before accepting.
+	return &observerSignedPressureLaunchInput{manifest: manifest, envelope: envelope, bundle: frozen, trust: trust, historyRetention: retention}, nil
 }
 
 func observerPressureArtifactEpochLive(bundle *observerPressurePilotApprovalBundle, expires, now time.Time) bool {

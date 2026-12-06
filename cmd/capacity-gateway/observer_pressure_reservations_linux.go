@@ -121,23 +121,28 @@ func assembleObserverPressureReservations(topology observerPressureReservationTo
 // host set and clock are still independently supplied. This grants no live
 // authority, performs no reads/dials, and is intentionally not used at startup.
 func (s observerPressureReservationSnapshot) preflightManifest(raw []byte, digest [sha256.Size]byte, approvedHosts []string, now time.Time) ([]observerPressureCohort, error) {
+	cohorts, _, err := s.preflightManifestByPolicy(raw, digest, approvedHosts, now, false)
+	return cohorts, err
+}
+
+func (s observerPressureReservationSnapshot) preflightManifestByPolicy(raw []byte, digest [sha256.Size]byte, approvedHosts []string, now time.Time, allowV2 bool) ([]observerPressureCohort, time.Duration, error) {
 	if s.claims == nil {
-		return nil, gatewayrpc.ErrConfiguration
+		return nil, 0, gatewayrpc.ErrConfiguration
 	}
-	cohorts, err := preflightObserverPressureManifest(raw, observerPressureManifestApproval{
+	cohorts, retention, err := validateObserverPressureManifest(raw, observerPressureManifestApproval{
 		digest: digest, hosts: approvedHosts, reservedSPKIs: s.pins, reservedAliases: s.aliases,
-	}, now)
+	}, now, allowV2)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	for _, c := range cohorts {
 		e := c.monitoring.Enrollment
 		if !s.permitsExistingIncus(e.DaemonSPKISHA256, pressureReservedStockIncusDaemon, e.HostID, e.ConnectionID) ||
 			!s.permitsExistingIncus(e.IncusClientSPKISHA256, pressureReservedStockIncusClient, e.HostID, e.ConnectionID) {
-			return nil, gatewayrpc.ErrConfiguration
+			return nil, 0, gatewayrpc.ErrConfiguration
 		}
 	}
-	return cohorts, nil
+	return cohorts, retention, nil
 }
 
 func (s observerPressureReservationSnapshot) permitsExistingIncus(pin string, role observerPressureReservationRole, host, connection string) bool {
