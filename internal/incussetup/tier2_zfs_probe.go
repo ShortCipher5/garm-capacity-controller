@@ -163,6 +163,9 @@ func (t Target) runTier2StorageReadSSH(ctx context.Context, key ssh.Signer, wire
 	if err != nil || host.Type() != ssh.KeyAlgoED25519 {
 		return nil, ErrTier2StorageObservation
 	}
+	if !tier2StorageProbeAuthorized(ctx, stillAuthorized) {
+		return nil, ErrTier2StorageObservation
+	}
 	conn, err := dial(ctx, "tcp", net.JoinHostPort(t.Address, strconv.Itoa(int(t.Port))))
 	if err != nil {
 		return nil, ErrTier2StorageObservation

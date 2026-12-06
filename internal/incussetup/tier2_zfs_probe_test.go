@@ -2,7 +2,12 @@ package incussetup
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"net"
+
 	"encoding/json"
+	"golang.org/x/crypto/ssh"
 	"strings"
 	"testing"
 	"time"
@@ -140,5 +145,44 @@ func TestTier2StorageExecGuardRechecksCancellation(t *testing.T) {
 		return nil
 	}) {
 		t.Fatal("valid guard withheld fixed command")
+	}
+}
+
+type tier2ProbeSetupSigner struct {
+	ssh.Signer
+	onPublicKey func()
+}
+
+func (s tier2ProbeSetupSigner) PublicKey() ssh.PublicKey {
+	s.onPublicKey()
+	return s.Signer.PublicKey()
+}
+
+func TestTier2StorageGuardWithdrawnDuringPinSetupNeverDials(t *testing.T) {
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := tier2TestTarget(t)
+	target.AdminFingerprint = ssh.FingerprintSHA256(signer.PublicKey())
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	authorized := true
+	guard := func(context.Context) bool { return authorized }
+	if !tier2StorageProbeAuthorized(ctx, guard) {
+		t.Fatal("initial authorization refused")
+	}
+	_, err = target.runTier2StorageReadSSH(ctx, tier2ProbeSetupSigner{
+		Signer: signer, onPublicKey: func() { authorized = false },
+	}, nil, guard, func(context.Context, string, string) (net.Conn, error) {
+		t.Fatal("revoked receipt reached dial")
+		return nil, ErrTier2StorageObservation
+	})
+	if authorized || err != ErrTier2StorageObservation {
+		t.Fatalf("authorized=%v err=%v", authorized, err)
 	}
 }
