@@ -43,6 +43,7 @@ type guardedOwnerFixture struct {
 	livePIDNSInode          uint64
 	liveCgroupInode         uint64
 	proofMutator            func(*nativeretained.PhysicalProofDescriptor)
+	proofNotFound           bool
 	journalRecordedAt       time.Time
 	descriptor              nativeidentity.Descriptor
 	store                   *admission.SQLiteStore
@@ -394,6 +395,10 @@ func (o *guardedOwnerFixture) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/native/retirement-operations/") {
 		rest := strings.TrimPrefix(r.URL.Path, "/v1/native/retirement-operations/")
 		if strings.HasSuffix(rest, "/physical-proof") {
+			if o.proofNotFound {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
 			claimID := strings.TrimSuffix(rest, "/physical-proof")
 			challenge := r.Header.Get(nativeidentity.OwnerEpochChallengeHeader)
 			if !hash(challenge) || o.deleteClaim.ID == "" || claimID != o.deleteClaim.ID {

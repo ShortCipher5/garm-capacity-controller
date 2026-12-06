@@ -130,5 +130,8 @@ func (c *Coordinator) ReleaseGuardedRetired(ctx context.Context, authority admis
 	if err != nil {
 		return admission.GuardedStockReleaseResult{}, err
 	}
+	if err := c.verifyCustodianReadOnly(ctx); err != nil {
+		return admission.GuardedStockReleaseResult{}, err
+	}
 	return c.store.ReleaseGuardedOriginalStockRunner(ctx, authority, handle, proof, expectedGroupID...)
 }
