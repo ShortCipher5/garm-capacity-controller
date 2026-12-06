@@ -290,7 +290,8 @@ function BridgePackage({target, plan, busy, blocked, status, approved, onApprove
   </section>;
 }
 
-const hasStockStage = target => safeHostID(target?.target_id) && target.stock_stage_target===target.target_id;
+const hasStockStage = target => typeof target?.target_id==="string" && /^[A-Za-z0-9_-]{1,64}$/.test(target.target_id) &&
+  target.stock_stage_target===target.target_id;
 const stockStageLabel = value => typeof value==="string" && value.length<=128 && value.trim()===value && /^[ -~]+$/.test(value);
 
 function readStockStageReview(value,target,startedAt) {
