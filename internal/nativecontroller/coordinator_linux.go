@@ -12,7 +12,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
 	"io"
 	"net"
 	"net/http"
@@ -22,6 +21,8 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
 
 var ErrConfiguration = errors.New("exact native coordinator enrollment required")
@@ -37,6 +38,7 @@ type Configuration struct {
 	TerminalTimeout       time.Duration
 	RequireOwnerEpoch     bool
 	Custodian             *CustodianFence
+	RetirementCustody     *writeranchor.RetirementReceiptReader
 }
 type Coordinator struct {
 	store         *admission.SQLiteStore
@@ -47,6 +49,7 @@ type Coordinator struct {
 	ownerEpoch    *admission.NativeOwnerEpochBinding
 	grantOwner    *grantOwnerObservationSource
 	custodian     *CustodianFence
+	retirementCustody *writeranchor.RetirementReceiptReader
 }
 
 func storeRefusedForNative(s *admission.SQLiteStore) bool {
@@ -59,6 +62,9 @@ func New(ctx context.Context, c Configuration) (*Coordinator, error) {
 	}
 	if storeRefusedForNative(c.Store) {
 		return nil, ErrUnqualified
+	}
+	if c.RetirementCustody != nil && (!c.Store.ActiveTier1WriterBound() || !c.RequireOwnerEpoch) {
+		return nil, ErrConfiguration
 	}
 	binding, e := c.Store.LookupNativeDomainBinding(ctx, c.DomainBindingSequence)
 	if e != nil {
@@ -94,7 +100,7 @@ func New(ctx context.Context, c Configuration) (*Coordinator, error) {
 	if e != nil || actual.Sequence != spec.HostBindingSequence || !actual.Matches(measured) {
 		return nil, ErrConfiguration
 	}
-	coord := &Coordinator{store: c.Store, policy: c.Policy, owner: owner, binding: binding, poll: c.PollInterval, timeout: c.TerminalTimeout}
+	coord := &Coordinator{store: c.Store, policy: c.Policy, owner: owner, binding: binding, poll: c.PollInterval, timeout: c.TerminalTimeout, retirementCustody: c.RetirementCustody}
 	if c.RequireOwnerEpoch || c.Custodian != nil || c.Owner.ExpectedOwnerEpoch != "" || c.Owner.ExpectedOwnerScope != "" {
 		if err := coord.bindOrVerifyOwnerEpoch(ctx, c.Custodian); err != nil {
 			return nil, err
