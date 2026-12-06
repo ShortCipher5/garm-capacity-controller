@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
@@ -102,6 +103,9 @@ func buildNativeStock(ctx context.Context, store *admission.SQLiteStore, c confi
 	}
 	if len(c.NativeStock) == 0 {
 		return nil, closeAll, nil
+	}
+	if store != nil && store.RuntimeLineageBound() && c.EnableGuardedNativeStock {
+		return nil, closeAll, fmt.Errorf("%w: installed guarded stock requires the separate Tier 1 writer and independently pinned owner write-attempt custody", gatewayrpc.ErrConfiguration)
 	}
 	if store == nil || store.RuntimeLineageBound() {
 		return nil, closeAll, gatewayrpc.ErrConfiguration

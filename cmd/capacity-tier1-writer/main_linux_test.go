@@ -359,7 +359,8 @@ func TestCapacityTier1WriterServeDefaultOffAndValidation(t *testing.T) {
 		}
 	}
 
-	// Unmigrated v32 ledger must be refused by serveWriterWithListener.
+	// An explicit opt-in with valid static configuration still requires
+	// independently pinned owner custody before reading any runtime files.
 	pki := newCLITestPKI(t)
 	srvFiles, _, _ := pki.mintFiles(t, "srv-v32", false)
 	dir := t.TempDir()
@@ -414,8 +415,9 @@ func TestCapacityTier1WriterServeDefaultOffAndValidation(t *testing.T) {
 			},
 		},
 	}
-	if err := serveWriterWithListener(ctx, badCfg, ln); err == nil {
-		t.Fatal("expected unmigrated v32 ledger to be refused by serveWriterWithListener")
+	badCfg.ServerTLS = securefiles.TLSFiles{}
+	if err := serveWriterWithListener(ctx, badCfg, ln); !errors.Is(err, errGuardedOwnerCustody) {
+		t.Fatalf("expected missing custody before runtime file reads, got %v", err)
 	}
 }
 

@@ -7,8 +7,8 @@
 //
 // Activation is strictly default-off: serving requires an explicit
 // --allow-experimental-tier1-writer opt-in against an already migrated and
-// explicitly activated canonical v33 ledger. It never auto-initializes, never
-// promotes backups, and never falls back to offline ledgers.
+// explicitly activated canonical v33 ledger. Installed serving remains
+// blocked pending independently pinned owner write-attempt custody.
 package main
 
 import (
@@ -43,8 +43,9 @@ import (
 )
 
 var (
-	errOptInRequired = errors.New("tier1 writer serving is default-off; pass --allow-experimental-tier1-writer explicitly")
-	errConfig        = errors.New("invalid tier1 writer configuration")
+	errOptInRequired       = errors.New("tier1 writer serving is default-off; pass --allow-experimental-tier1-writer explicitly")
+	errConfig              = errors.New("invalid tier1 writer configuration")
+	errGuardedOwnerCustody = errors.New("installed Tier 1 scaling disabled: independently pinned owner write-attempt custody is unavailable")
 )
 
 type writerGarmConfig struct {
@@ -283,6 +284,9 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 	if !ok || (!addr.IP.IsLoopback() && !addr.IP.IsPrivate()) {
 		return errConfig
 	}
+	if err := requireInstalledGuardedCustody(); err != nil {
+		return err
+	}
 	serverTLS, err := securefiles.LoadTLS(cfg.ServerTLS)
 	if err != nil {
 		return err
@@ -336,6 +340,13 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 		return nil
 	}
 	return err
+}
+
+// The installed writer must establish the authenticated owner spend path
+// before opening the ledger or starting either the grant or lifecycle routes.
+// The v33 activation and static owner epoch do not establish that custody.
+func requireInstalledGuardedCustody() error {
+	return errGuardedOwnerCustody
 }
 
 func loadOperatorClient(path string) (*tier1writer.Client, error) {
