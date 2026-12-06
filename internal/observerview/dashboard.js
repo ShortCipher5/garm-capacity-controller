@@ -87,6 +87,10 @@ function renderHostPressure(observed, requestElapsed) {
         showStage(hostPressureStageLabels.get("stale")[1]);
       }
     };
+    if (row.status === "unavailable" && row.stage === "source_not_configured") {
+      line.textContent = "No host pressure source is configured.";
+      return;
+    }
     if (label?.[0] === "unavailable" && row.status === "unavailable") showStage(label[1]);
     if (row.status === "stale") { expire(); return; }
     if (row.status !== "current" || !row.readings || typeof row.readings !== "object" || Array.isArray(row.readings)) return;

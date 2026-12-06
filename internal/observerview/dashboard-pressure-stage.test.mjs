@@ -67,3 +67,14 @@ test("stale snapshots never display readings", () => {
   assert.match(children[1].textContent, /stale/);
   assert.equal(children[2].textContent, "The previous host pressure reading has expired.");
 });
+
+test("an unconfigured pressure source is distinct from generic unavailability", () => {
+  const absent = fixture({ status: "unavailable", stage: "source_not_configured",
+    readings: { memoryAvailableBytes: 0 } });
+  assert.equal(absent.children[1].textContent, "No host pressure source is configured.");
+  assert.equal(absent.children.length, 2);
+  const failed = fixture({ status: "unavailable" });
+  assert.equal(failed.children[1].textContent, "Host pressure measurements are unavailable.");
+  const stale = fixture({ status: "stale", stage: "source_not_configured" });
+  assert.match(stale.children[1].textContent, /stale/);
+});
