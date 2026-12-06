@@ -95,3 +95,33 @@ func TestPressureWindowLatchDoesNotRecoverOrReplay(t *testing.T) {
 		t.Fatal("old window was allowed to replay after recovery", err)
 	}
 }
+
+func TestPressureRecoveryRefusesWindowAtCommitExpiry(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "holds.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s, err := Open(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, receipts, now := pressureWindowFixture()
+	if err := s.LatchPressureWindow(ctx, id, 0, EvaluatePressureWindow(id, receipts, now), now); err != nil {
+		t.Fatal(err)
+	}
+	for i := range receipts {
+		receipts[i].MemoryFull = 0
+		receipts[i].ObservedAt = receipts[i].ObservedAt.Add(2 * time.Minute)
+	}
+	now = now.Add(2 * time.Minute)
+	low := EvaluatePressureWindow(id, receipts, now)
+	actor := strings.Repeat("f", 64)
+	if err := s.RecoverPressureWindow(ctx, id, 1, low, actor, now.Add(maxLatestSampleAge)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("recovery without time to commit accepted: %v", err)
+	}
+	if state, err := s.Current(ctx, id.Host); err != nil || !state.Held || state.Revision != 1 {
+		t.Fatalf("expired evidence changed the hold: %+v %v", state, err)
+	}
+}

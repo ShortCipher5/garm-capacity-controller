@@ -135,12 +135,14 @@ func (p *InstalledPolicy) Status(ctx context.Context, now time.Time) (PolicyStat
 // revision they observed. Revalidation and the durable CAS are serialized
 // with sample ingestion.
 func (p *InstalledPolicy) Recover(ctx context.Context, revision int64, actor string, now time.Time) error {
+	started := time.Now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	state, err := p.readCurrent(ctx)
 	if err != nil || state.Revision != revision || !state.Held {
 		return ErrConflict
 	}
+	now = now.Add(time.Since(started))
 	d := EvaluatePressureWindow(p.identity, p.window, now)
 	if err := p.store.RecoverPressureWindow(ctx, p.identity, revision, d, actor, now); err != nil {
 		return err

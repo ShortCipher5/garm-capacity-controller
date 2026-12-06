@@ -123,9 +123,12 @@ func (s *Store) LatchPressureWindow(ctx context.Context, current WindowIdentity,
 // RecoverPressureWindow consumes only a contiguous all-healthy window from
 // the current authenticated identity. The whole window must follow the hold.
 func (s *Store) RecoverPressureWindow(ctx context.Context, current WindowIdentity, expected int64, d WindowDecision, actor string, now time.Time) error {
+	remaining := maxLatestSampleAge - now.Sub(d.last)
 	if s == nil || ctx == nil || expected <= 0 || d.band != WindowSustainedLow || d.identity != current ||
-		d.last.After(now) || now.Sub(d.last) > maxLatestSampleAge || !digest.MatchString(actor) {
+		d.last.After(now) || remaining <= 0 || !digest.MatchString(actor) {
 		return ErrInvalid
 	}
+	ctx, cancel := context.WithTimeout(ctx, remaining)
+	defer cancel()
 	return s.append(ctx, current.Host, expected, false, d.evidence, actor, now, d.first)
 }
