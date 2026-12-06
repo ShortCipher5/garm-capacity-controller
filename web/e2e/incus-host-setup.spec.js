@@ -38,14 +38,20 @@ test("Add Server reviews the package and never replays a lost installation reply
   await inspect(panel);
   await expect(panel.getByText(/Debian package candidate: 6\.0\.4/)).toBeVisible();
   const apply=panel.getByRole("button",{name:"Apply reviewed Incus setup"});
+  await expect(panel.getByText(/Fixed recipe:/)).toContainText("apt-get install incus=6.0.4+deb13u1");
   await expect(apply).toBeDisabled();
   await panel.getByRole("checkbox").check();
   await panel.getByLabel("Incus setup token").fill(token);
   await apply.click();
   await expect(panel.getByRole("status")).toContainText("Outcome unknown");
+  await expect(panel.getByText(/Last installation: Held/)).toBeVisible();
+  await expect(apply).toHaveCount(0);
+  await inspect(panel);
+  await expect(panel.getByRole("heading",{name:"Read-only host observation"})).toBeVisible();
   await expect(apply).toHaveCount(0);
   expect(calls).toEqual([{target_id:"testhost",action:"inspect"},
-    {target_id:"testhost",action:"apply",review_digest:digest,confirm_install:true}]);
+    {target_id:"testhost",action:"apply",review_digest:digest,confirm_install:true},
+    {target_id:"testhost",action:"inspect"}]);
 });
 
 test("Add Server does not offer minimal initialization without the installed bridge prerequisite",async({page})=>{
@@ -72,7 +78,11 @@ test("Add Server does not offer minimal initialization without the installed bri
   await expect(panel.getByText(/No install-plan preview: local APT did not resolve this as exactly one new install/)).toBeVisible();
   await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
   await inspect(panel);
-  await expect(panel.getByText(/Run its local minimal initialization/)).toBeVisible();
+  await expect(panel.getByRole("heading",{name:"Changes awaiting approval"})).toBeVisible();
+  const plan=panel.getByText(/Fixed recipe:/);
+  await expect(plan).toContainText("incus admin init --minimal");
+  await expect(plan).toContainText("runs only while pristine");
+  await expect(plan).not.toContainText("apt-get install");
   await expect(panel.getByText(/Install-plan preview/)).toHaveCount(0);
   await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toBeDisabled();
   expect(observed).toBe(3);
@@ -121,6 +131,32 @@ test("Add Server preserves an existing Incus and distinguishes a matched connect
   await expect(panel.getByText(/Preserve this installation/)).toBeVisible();
   await expect(panel.getByText(/authenticated and matched to this server via fixture-project/)).toBeVisible();
   await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+});
+
+test("Add Server distinguishes a reported setup workflow from absent authority and actions",async({page})=>{
+  const calls=[];
+  await page.route("**/admin/api/v1/incus-setup",async route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[{...target,last_attempt:{status:"changed"}}]}});
+    calls.push(route.request().postDataJSON());
+    return route.fulfill({json:{target_id:target.target_id,review_digest:"",workflow:{
+      verify:{state:"verified",detail:"Never expose raw command output"},
+      prerequisites:{state:"review_required"},
+      enrollment:{state:"held"},
+      linkage:{state:"not-a-known-state"}
+    },report:{outcome:"observed",state:"configured",root_storage_driver:"zfs",placement_eligible:false}}});
+  });
+  const panel=await open(page);
+  await expect(panel.getByText(/Stopped — the host changed since review/)).toBeVisible();
+  await inspect(panel);
+  const progress=panel.locator("dl");
+  await expect(progress.getByRole("term")).toHaveText(["Host verification","Package and setup prerequisites","Host enrollment","Repository and pool linkage"]);
+  await expect(progress.getByRole("definition")).toHaveText(["Verified.","Stopped for review.","Held; do not retry until resolved.","Not reported."]);
+  await expect(panel.getByText("Never expose raw command output")).toHaveCount(0);
+  await expect(panel.getByText(/Default profile root storage/)).toContainText("zfs");
+  await expect(panel.getByText(/Default profile root storage/)).toContainText("Guarded scaling requires separately qualified ZFS");
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  await expect(panel.getByRole("link",{name:/Continue to server discovery/})).toHaveCount(0);
+  expect(calls).toEqual([{target_id:"testhost",action:"inspect"}]);
 });
 
 test("Add Server shows the exact scope and does not advance an unmatched daemon to enrollment",async({page})=>{
