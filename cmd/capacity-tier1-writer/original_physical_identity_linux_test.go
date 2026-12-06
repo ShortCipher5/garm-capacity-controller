@@ -68,7 +68,7 @@ func TestReconstructOriginalPhysicalIdentity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			v := r
 			tc.edit(&v)
-			if _, err := reconstructOriginalPhysicalIdentity(v); !errors.Is(err, errRetirementReceiptMismatch) {
+			if _, err := reconstructOriginalPhysicalIdentity(v); !errors.Is(err, errOriginalPhysicalIdentityMismatch) {
 				t.Fatalf("expected mismatch, got %v", err)
 			}
 		})

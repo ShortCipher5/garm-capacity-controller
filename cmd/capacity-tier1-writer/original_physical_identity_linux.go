@@ -3,9 +3,13 @@
 package main
 
 import (
+	"errors"
+
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 )
+
+var errOriginalPhysicalIdentityMismatch = errors.New("guarded CREATE record does not match the original physical identity")
 
 // reconstructOriginalPhysicalIdentity consumes only a GuardedStockCreateRecord
 // returned by the canonical admission ledger. It does not authenticate an
@@ -24,7 +28,7 @@ func reconstructOriginalPhysicalIdentity(r admission.GuardedStockCreateRecord) (
 		i.EnvelopeDigest != id.EnvelopeDigest || b.ResourceID != h.ResourceID ||
 		b.CreateOperationID != h.CreateOperationID || b.StartOperationID != h.StartOperationID ||
 		i.StockSourceIdentity != h.StockSourceIdentity || i.StockInstanceID != h.StockInstanceID {
-		return nativeidentity.PhysicalIdentityRecord{}, errRetirementReceiptMismatch
+		return nativeidentity.PhysicalIdentityRecord{}, errOriginalPhysicalIdentityMismatch
 	}
 	p := nativeidentity.PhysicalIdentityRecord{
 		PermitID: b.PermitID, EnvelopeDigest: id.EnvelopeDigest, ParentClaimID: id.ParentClaimID,
@@ -36,7 +40,7 @@ func reconstructOriginalPhysicalIdentity(r admission.GuardedStockCreateRecord) (
 		Dataset: b.Dataset, DatasetGUID: b.DatasetGUID, PIDNamespaceInode: b.PIDNamespaceInode, CgroupInode: b.CgroupInode,
 	}
 	if !p.Valid() || p.IdentityRecord() != id {
-		return nativeidentity.PhysicalIdentityRecord{}, errRetirementReceiptMismatch
+		return nativeidentity.PhysicalIdentityRecord{}, errOriginalPhysicalIdentityMismatch
 	}
 	return p, nil
 }
