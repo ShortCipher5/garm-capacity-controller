@@ -775,3 +775,30 @@ func TestGuardedCreatePreservesChargedBlockedStateOnIncompleteLostACK(t *testing
 		t.Fatalf("expected reservation to remain charged at 1 runner, got %+v (err=%v)", snap.Allocated.Global, err)
 	}
 }
+
+func TestGuardedOwnerReconnectKeepsTheStartupBindingReadOnly(t *testing.T) {
+	f, _, _ := setupGuardedCreateFixture(t, "")
+	ctx := t.Context()
+	before, err := f.s.ReadBrokerGrantState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, ok := f.c.BoundOwnerEpoch()
+	if !ok {
+		t.Fatal("missing startup owner binding")
+	}
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Go(func() {
+			got, err := f.c.VerifyOwnerReconnect(ctx)
+			if err != nil || got != want {
+				t.Errorf("reconnect changed or rejected the startup binding: %v", err)
+			}
+		})
+	}
+	readers.Wait()
+	after, err := f.s.ReadBrokerGrantState(ctx)
+	if err != nil || after.Sequence != before.Sequence {
+		t.Fatalf("reconnect changed the ledger audit sequence: %v", err)
+	}
+}
