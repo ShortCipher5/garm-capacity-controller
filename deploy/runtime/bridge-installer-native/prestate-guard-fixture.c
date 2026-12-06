@@ -1,0 +1,142 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#define _GNU_SOURCE
+#include "prestate-guard.h"
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <openssl/evp.h>
+
+static const char status[] = "Package: fixture\nStatus: install ok installed\n";
+
+static void
+put(int dir, const char *name, const char *text)
+{
+    int f = openat(dir, name, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    assert(f >= 0);
+    assert(write(f, text, strlen(text)) == (ssize_t)strlen(text));
+    assert(close(f) == 0);
+}
+
+static uint64_t
+now_boot(void)
+{
+    struct timespec t;
+    assert(clock_gettime(CLOCK_BOOTTIME, &t) == 0 && t.tv_sec >= 0);
+    return (uint64_t)t.tv_sec * 1000000000U + (uint64_t)t.tv_nsec;
+}
+
+static int
+set_lock(int fd)
+{
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    return fcntl(fd, F_SETLK, &lock);
+}
+
+static void
+expect_contender(int fd, int blocked)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        int ret = set_lock(fd);
+        _exit(blocked ? !(ret == -1 && (errno == EACCES || errno == EAGAIN)) : ret != 0);
+    }
+    int state;
+    assert(waitpid(child, &state, 0) == child);
+    assert(WIFEXITED(state) && WEXITSTATUS(state) == 0);
+}
+
+int
+main(void)
+{
+    char folder[] = "./locked-fixture.XXXXXX";
+    assert(mkdtemp(folder));
+    int root = open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(root >= 0);
+    assert(mkdirat(root, "triggers", 0700) == 0);
+    assert(mkdirat(root, "updates", 0700) == 0);
+    int triggers = openat(root, "triggers", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int updates = openat(root, "updates", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(triggers >= 0 && updates >= 0);
+    put(root, "lock", "lock sentinel");
+    put(triggers, "Lock", "trigger sentinel");
+    put(triggers, "Unincorp", "");
+    put(root, "status", status);
+    struct stat identity;
+    assert(fstat(root, &identity) == 0);
+    struct garm_bridge_prestate e = {
+        .db_dir = root, .db_lock = openat(root, "lock", O_RDWR | O_NOFOLLOW | O_CLOEXEC),
+        .triggers_dir = triggers, .triggers_lock = openat(triggers, "Lock", O_RDWR | O_NOFOLLOW | O_CLOEXEC),
+        .uid = getuid(), .db_device = (uint64_t)identity.st_dev, .db_inode = (uint64_t)identity.st_ino,
+        .boot_deadline_ns = now_boot() + 10000000000U,
+    };
+    assert(e.db_lock >= 0 && e.triggers_lock >= 0);
+    assert(EVP_Digest(status, strlen(status), e.status_sha256, NULL, EVP_sha256(), NULL) == 1);
+    assert(garm_bridge_prestate_lock(&e) == 0);
+    expect_contender(e.db_lock, 1);
+    expect_contender(e.triggers_lock, 1);
+    assert(garm_bridge_prestate_unlock(&e) == 0);
+    expect_contender(e.db_lock, 0);
+    expect_contender(e.triggers_lock, 0);
+
+    int ready[2], release[2];
+    assert(pipe(ready) == 0 && pipe(release) == 0);
+    pid_t writer = fork();
+    assert(writer >= 0);
+    if (!writer) {
+        char token;
+        assert(set_lock(e.triggers_lock) == 0);
+        assert(write(ready[1], "1", 1) == 1);
+        assert(read(release[0], &token, 1) == 1);
+        _exit(0);
+    }
+    char token;
+    assert(read(ready[0], &token, 1) == 1);
+    assert(garm_bridge_prestate_lock(&e) != 0);
+    expect_contender(e.db_lock, 0);
+    expect_contender(e.triggers_lock, 1);
+    assert(write(release[1], "1", 1) == 1 && waitpid(writer, NULL, 0) == writer);
+    close(ready[0]); close(ready[1]); close(release[0]); close(release[1]);
+
+    e.boot_deadline_ns = now_boot() - 1;
+    assert(garm_bridge_prestate_lock(&e) != 0);
+    e.boot_deadline_ns = now_boot() + 10000000000U;
+    put(root, "status", "modified");
+    assert(garm_bridge_prestate_lock(&e) != 0);
+    put(root, "status", status);
+    put(triggers, "Unincorp", "deferred fixture");
+    assert(garm_bridge_prestate_lock(&e) != 0);
+    put(triggers, "Unincorp", "");
+    put(updates, "0000", "pending fixture");
+    assert(garm_bridge_prestate_lock(&e) != 0);
+    assert(unlinkat(updates, "0000", 0) == 0);
+    expect_contender(e.db_lock, 0);
+    expect_contender(e.triggers_lock, 0);
+    assert(renameat(root, "lock", root, "old-lock") == 0);
+    put(root, "lock", "replacement");
+    assert(garm_bridge_prestate_lock(&e) != 0);
+    assert(unlinkat(root, "lock", 0) == 0 && renameat(root, "old-lock", root, "lock") == 0);
+    assert(garm_bridge_prestate_lock(&e) == 0);
+    assert(garm_bridge_prestate_unlock(&e) == 0);
+    char sentinel[13];
+    assert(pread(e.db_lock, sentinel, sizeof(sentinel), 0) == sizeof(sentinel));
+    assert(memcmp(sentinel, "lock sentinel", sizeof(sentinel)) == 0);
+
+    close(e.db_lock);
+    close(e.triggers_lock);
+    assert(unlinkat(root, "lock", 0) == 0 && unlinkat(root, "status", 0) == 0);
+    assert(unlinkat(triggers, "Lock", 0) == 0 && unlinkat(triggers, "Unincorp", 0) == 0);
+    close(updates);
+    close(triggers);
+    assert(unlinkat(root, "updates", AT_REMOVEDIR) == 0 && unlinkat(root, "triggers", AT_REMOVEDIR) == 0);
+    close(root);
+    assert(rmdir(folder) == 0);
+    puts("native prestate fixture: PASS");
+}

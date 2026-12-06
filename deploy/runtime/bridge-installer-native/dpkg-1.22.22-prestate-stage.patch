@@ -1,0 +1,48 @@
+--- a/lib/dpkg/dbmodify.c
++++ b/lib/dpkg/dbmodify.c
+@@ -45,6 +45,18 @@
+ #include <dpkg/file.h>
+ #include <dpkg/dir.h>
+ #include <dpkg/triglib.h>
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++#include "prestate-guard.h"
++
++/* A future restricted entry supplies validated descriptors and does not call
++ * generic modstatdb_open. No write continuation is shipped in this stage. */
++int
++garm_bridge_dpkg_prestate(const struct garm_bridge_prestate *expected)
++{
++  return garm_bridge_prestate_lock(expected);
++}
++#endif
++
+ 
+ static bool db_initialized;
+ 
+@@ -311,6 +323,11 @@
+ 
+   cflags = readwritereq & msdbrw_available_mask;
+   readwritereq &= ~msdbrw_available_mask;
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++  if (readwritereq != msdbrw_readonly || cflags >= msdbrw_available_write)
++    ohshit(_("guarded bridge staging does not permit a native write continuation"));
++#endif
++
+ 
+   switch (readwritereq) {
+   case msdbrw_needsuperuser:
+--- a/src/main/main.c
++++ b/src/main/main.c
+@@ -754,6 +754,12 @@
+   char *force_string;
+   int ret;
+ 
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++  /* Refuse ordinary command-line use before reading config or invoking hooks.
++   * A dedicated runner entry and measured runtime are not implemented here. */
++  return 2;
++#endif
++
+   dpkg_locales_init(PACKAGE);
+   dpkg_program_init("dpkg");
+   set_force_default(FORCE_ALL);
