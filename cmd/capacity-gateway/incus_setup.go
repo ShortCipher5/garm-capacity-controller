@@ -36,12 +36,14 @@ type incusSetupBridgeEvidence struct {
 }
 
 type incusSetupEntry struct {
-	BridgeApplyConfigFile string                    `json:"bridge_apply_configuration_file,omitempty"`
-	BridgeEvidence        *incusSetupBridgeEvidence `json:"bridge_evidence,omitempty"`
-	Bootstrap             *incusSetupBootstrap      `json:"connector_bootstrap,omitempty"`
-	Target                incussetup.Target         `json:"target"`
-	Profile               string                    `json:"onboarding_profile,omitempty"`
-	Alias                 string                    `json:"admin_credential_alias"`
+	// Optional operator-owned diagnosis target, not a disk or driver change.
+	StoragePreflightDriver string                    `json:"storage_preflight_driver,omitempty"`
+	BridgeApplyConfigFile  string                    `json:"bridge_apply_configuration_file,omitempty"`
+	BridgeEvidence         *incusSetupBridgeEvidence `json:"bridge_evidence,omitempty"`
+	Bootstrap              *incusSetupBootstrap      `json:"connector_bootstrap,omitempty"`
+	Target                 incussetup.Target         `json:"target"`
+	Profile                string                    `json:"onboarding_profile,omitempty"`
+	Alias                  string                    `json:"admin_credential_alias"`
 }
 
 func loadIncusSetup(a *adminConfiguration) (map[string]adminview.IncusSetupTarget, string, error) {
@@ -85,6 +87,11 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 	seen := map[string]bool{}
 	for id, entry := range c.Targets {
 		t := entry.Target
+		switch entry.StoragePreflightDriver {
+		case "", "dir", "zfs":
+		default:
+			return nil, "", adminview.ErrConfiguration
+		}
 		if b := entry.Bootstrap; b != nil {
 			raw, err := securefiles.Read(b.ClientCertificateFile, 16384)
 			if err != nil {
@@ -157,7 +164,7 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 				}
 			}
 		}
-		configured := adminview.IncusSetupTarget{Target: t, Profile: entry.Profile, VerifyRoute: verify, EnrollFresh: enroll, Execute: func(ctx context.Context, prev *incussetup.Report) (incussetup.Report, error) {
+		configured := adminview.IncusSetupTarget{Target: t, Profile: entry.Profile, StoragePreflightDriver: entry.StoragePreflightDriver, VerifyRoute: verify, EnrollFresh: enroll, Execute: func(ctx context.Context, prev *incussetup.Report) (incussetup.Report, error) {
 			k, err := resolve(ctx, entry.Alias)
 			if err != nil {
 				return incussetup.Report{}, err
