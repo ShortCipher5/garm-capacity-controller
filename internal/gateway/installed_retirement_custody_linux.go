@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -13,6 +14,9 @@ import (
 )
 
 const retirementCustodyStartupTimeout = 30 * time.Second
+
+// A fixed bound permits multiple sites without unbounded simultaneous mTLS handshakes.
+const retirementCustodyProbeWorkers = 4
 
 // VerifyInstalledRetirementCustody checks current route enrollment and contacts
 // each independently pinned custodian once per host. It does not grant
@@ -39,10 +43,10 @@ func (f *NativeStock) VerifyInstalledRetirementCustody(ctx context.Context) erro
 		keys = append(keys, host)
 	}
 	sort.Strings(keys)
-	for _, host := range keys {
-		if ctx.Err() != nil || hosts[host].VerifyInstalledRetirementCustody(ctx) != nil {
-			return fmt.Errorf("%w: installed retirement custody proof failed for host %q", ErrUnavailable, host)
-		}
+	if err := probeRetirementCustodyHosts(ctx, keys, func(ctx context.Context, host string) error {
+		return hosts[host].VerifyInstalledRetirementCustody(ctx)
+	}); err != nil {
+		return err
 	}
 	// Do not report readiness against a profile changed while probing custody.
 	if ctx.Err() != nil || f.checkAuthority(ctx) != nil {
@@ -93,4 +97,55 @@ func (f *NativeStock) retirementCustodyHosts(profiles map[string]admission.Broke
 		return nil, ErrPolicy
 	}
 	return hosts, nil
+}
+
+// probeRetirementCustodyHosts shares the caller's aggregate deadline, cancels
+// outstanding reads on the first failure, and always joins the bounded workers.
+func probeRetirementCustodyHosts(ctx context.Context, hosts []string, verify func(context.Context, string) error) error {
+	if ctx == nil || ctx.Err() != nil || len(hosts) == 0 || verify == nil {
+		return ErrUnavailable
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan string)
+	failed := make(chan error, 1)
+	var workers sync.WaitGroup
+	for range min(retirementCustodyProbeWorkers, len(hosts)) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for host := range jobs {
+				if workCtx.Err() != nil {
+					return
+				}
+				if verify(workCtx, host) != nil {
+					select {
+					case failed <- fmt.Errorf("%w: installed retirement custody proof failed for host %q", ErrUnavailable, host):
+					default:
+					}
+					cancel()
+					return
+				}
+			}
+		}()
+	}
+send:
+	for _, host := range hosts {
+		select {
+		case <-workCtx.Done():
+			break send
+		case jobs <- host:
+		}
+	}
+	close(jobs)
+	workers.Wait()
+	select {
+	case err := <-failed:
+		return err
+	default:
+	}
+	if workCtx.Err() != nil {
+		return ErrUnavailable
+	}
+	return nil
 }
