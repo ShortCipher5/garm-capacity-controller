@@ -82,9 +82,12 @@ certificate fingerprint against the immutable `tier1_active_activations` record
   GARM token file).
 
   Each host requires `expected_owner_epoch` and `expected_owner_scope` and an
-  enrolled ZFS policy for its guarded pool. The installed writer and gateway
-  entry points currently refuse serving until independent owner write-attempt
-  custody is wired.
+  enrolled ZFS policy for its guarded pool. Install the capacity-native-domain
+  owner with its root-owned `retirement_enrollment` file and enroll a separate
+  read-only custodian role under `retirement_readers` for each activated host.
+  The writer and gateway require fresh proof of this exact custody before
+  serving. Fresh grants also require current custody for the selected host.
+  See the [retirement custodian configuration](../cmd/capacity-retirement-custodian/README.md).
 - **Gateway service (active Tier 1 writer mode):**
   ```bash
   capacity-gateway --config /private/gateway-active.json --allow-experimental-active-tier1-writer
@@ -152,6 +155,14 @@ All operator controls authenticate with the pinned `operator` leaf via
   replies keep the original charge held (`state="pending_outcome"`). Gateway
   restart reconnects to the same writer authority and reconciles by read-only
   observation without blindly retrying CREATE, STOP, or DELETE.
+- **Independent owner attempt custody:** The enrolled owner spends the exact
+  write opportunity before physical CREATE, bootstrap, START, STOP, and
+  DELETE. A lost spend response leaves the operation held. For DELETE the
+  writer must also read back the exact independently anchored acceptance
+  before requesting fresh physical retirement proof. If custody, original
+  acceptance, or storage evidence is unavailable, preserve the charge and
+  use authenticated readback of that operation. Escalate a missing or stale
+  pin for isolated requalification. Leave the existing journals in place.
 - **Physical identity and exact one-time release:** Same-name replacements are
   refused (`NativeStockBlockedReplacement`) without stopping or deleting the
   replacement. Busy jobs (`NativeStockBlockedBusyJob`) and undrained runners
