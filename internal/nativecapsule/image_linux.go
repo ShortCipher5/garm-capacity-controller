@@ -64,16 +64,11 @@ func PrepareRuntimeImage(ctx context.Context, artifacts nativezfs.HostArtifactRo
 		os.Mkdir(runtimeImageRoot, 0700) != nil || syncDir(filepath.Dir(runtimeImageRoot)) != nil {
 		return nil, ErrCapsule
 	}
-	control, err := unix.Open("/dev/loop-control", unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	control, err := openLoopControl()
 	if err != nil {
 		return nil, ErrCapsule
 	}
 	defer unix.Close(control)
-	var ctl unix.Stat_t
-	if unix.Fstat(control, &ctl) != nil || ctl.Mode&unix.S_IFMT != unix.S_IFCHR ||
-		ctl.Uid != 0 || unix.Major(ctl.Rdev) != 10 || unix.Minor(ctl.Rdev) != 237 {
-		return nil, ErrCapsule
-	}
 	number, err := unix.IoctlRetInt(control, unix.LOOP_CTL_GET_FREE)
 	if err != nil || number < 0 {
 		return nil, ErrCapsule
@@ -116,6 +111,20 @@ func PrepareRuntimeImage(ctx context.Context, artifacts nativezfs.HostArtifactRo
 	}
 	ok = true
 	return image, nil
+}
+
+func openLoopControl() (int, error) {
+	fd, err := unix.Open("/dev/loop-control", unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return -1, ErrCapsule
+	}
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFCHR ||
+		st.Uid != 0 || unix.Major(st.Rdev) != 10 || unix.Minor(st.Rdev) != 237 {
+		unix.Close(fd)
+		return -1, ErrCapsule
+	}
+	return fd, nil
 }
 
 func openMountRoot(path string) (*os.File, error) {

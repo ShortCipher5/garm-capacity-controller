@@ -97,6 +97,49 @@ func Start(ctx context.Context, c Configuration, limits nativeboundary.Observati
 func StartWithPartition(ctx context.Context, c Configuration, limits nativeboundary.Observation, devices nativedevice.Boundary, budgets capsulepeer.PartitionSpec) (*Staged, error) {
 	return nil, ErrCapsule // The actual host artifact root is mandatory.
 }
+
+// PreflightLauncher checks the exact host executables and kernel facilities
+// before the installation can create a dataset. The pinned version probe
+// executes no launcher or storage operation.
+func PreflightLauncher(ctx context.Context, c Configuration) error {
+	if ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 || secure("/run/garm", true) != nil {
+		return ErrCapsule
+	}
+	run, err := os.Stat("/run/garm")
+	if err != nil || run.Mode().Perm() != 0700 {
+		return ErrCapsule
+	}
+	fd, err := unix.Openat2(unix.AT_FDCWD, "/run/garm", &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_CLOEXEC | unix.O_DIRECTORY,
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		return ErrCapsule
+	}
+	defer unix.Close(fd)
+	var stat unix.Statx_t
+	if unix.Statx(fd, "", unix.AT_EMPTY_PATH, unix.STATX_MNT_ID_UNIQUE, &stat) != nil ||
+		stat.Mask&unix.STATX_MNT_ID_UNIQUE == 0 {
+		return ErrCapsule
+	}
+	control, err := openLoopControl()
+	if err != nil {
+		return err
+	}
+	defer unix.Close(control)
+	nspawn, err := pinned(c.Nspawn, c.NspawnSHA256, 128<<20, true)
+	if err != nil {
+		return err
+	}
+	defer nspawn.Close()
+	helper, err := pinned(c.Launcher, c.LauncherSHA256, 128<<20, true)
+	if err != nil {
+		return err
+	}
+	defer helper.Close()
+	return probeNspawn(ctx, nspawn, helper)
+}
+
 func startWithArtifacts(ctx context.Context, c Configuration, limits nativeboundary.Observation, devices nativedevice.Boundary, budgets capsulepeer.PartitionSpec, artifacts nativezfs.HostArtifactRoot, image *RuntimeImage) (*Staged, error) {
 	if _, e := artifacts.Observe(ctx); e != nil {
 		return nil, ErrCapsule

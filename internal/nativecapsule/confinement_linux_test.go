@@ -3,8 +3,16 @@
 package nativecapsule
 
 import (
+	"errors"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -31,6 +39,77 @@ func TestPrivateAdminRequiresSameRestrictedZFSMount(t *testing.T) {
 			t.Fatal("unsafe socket pathname accepted")
 		}
 	}
+}
+
+func TestKernelKeepsAdminSocketBehindDirectoryPermissions(t *testing.T) {
+	if path := os.Getenv("CAPSULE_DAC_FIXTURE_SOCKET"); path != "" {
+		c, err := net.DialTimeout("unix", path, time.Second)
+		if c != nil {
+			c.Close()
+		}
+		if os.Getenv("CAPSULE_DAC_FIXTURE_CHECK") == "denied" {
+			if !errors.Is(err, unix.EACCES) {
+				t.Fatalf("foreign process expected a kernel DAC refusal: %v", err)
+			}
+		} else if err != nil {
+			t.Fatalf("DAC positive control could not reach the test socket: %v", err)
+		}
+		return
+	}
+	if os.Geteuid() != 0 {
+		t.Skip("changing credentials of the local test subprocess requires root")
+	}
+	dir, err := os.MkdirTemp("", "garm-capsule-dac-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	admin := filepath.Join(dir, "admin")
+	path := filepath.Join(admin, "unix.socket")
+	if err := os.Chmod(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(admin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := os.Chmod(path, 0660); err != nil {
+		t.Fatal(err)
+	}
+	self, err := os.Open("/proc/self/exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer self.Close()
+	helper := filepath.Join(dir, "test-client")
+	file, err := os.OpenFile(helper, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, copyErr := io.Copy(file, self)
+	if err := file.Close(); copyErr != nil || err != nil {
+		t.Fatalf("copy fixture executable: %v %v", copyErr, err)
+	}
+	check := func(want string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), helper, "-test.run=^TestKernelKeepsAdminSocketBehindDirectoryPermissions$")
+		// Keep the socket's group so only the private directory's mode
+		// distinguishes this process from its owner.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 0}}
+		cmd.Env = []string{"CAPSULE_DAC_FIXTURE_SOCKET=" + path, "CAPSULE_DAC_FIXTURE_CHECK=" + want}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("DAC fixture %s: %v %s", want, err, out)
+		}
+	}
+	check("denied")
+	if err := os.Chmod(admin, 0750); err != nil {
+		t.Fatal(err)
+	}
+	check("allowed")
 }
 
 func TestConfinementRejectsNativeLibraryOverlayAndForeignRuntime(t *testing.T) {

@@ -231,6 +231,9 @@ func serveConfiguredCapsule(ctx context.Context, path string) error {
 	if e = verifyManagerMode(true); e != nil {
 		return e
 	}
+	if nativecapsule.PreflightLauncher(ctx, c.Launch) != nil || nativedevice.Preflight(ctx, c.DevicePinRoot) != nil {
+		return errConfinement
+	}
 	quota, e := nativequota.New(c.QuotaReader)
 	if e != nil {
 		return e
