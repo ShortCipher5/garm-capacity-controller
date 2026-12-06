@@ -5,6 +5,7 @@ package adminview
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -241,6 +242,22 @@ func tier2LinkUnavailable(w http.ResponseWriter, err error) {
 	}
 }
 
+// The token authenticates short-lived intent; this ID only deduplicates
+// an already authenticated identical request across process restarts.
+// Keep the domain/version and encoded field order stable for durable replay.
+func tier2LinkRequestID(t Tier2DormantLinkageTarget, req admission.Tier2DormantPoolLinkRequest) string {
+	req.RequestID, req.Actor = "", t.Actor
+	b, _ := json.Marshal(struct {
+		Target, Project, Provider string
+		Request                   admission.Tier2DormantPoolLinkRequest
+	}{t.ID, t.Project, t.Provider, req})
+	id := sha256.Sum256(append([]byte("garm/adminview/tier2-dormant-link/request-id/v1\x00"), b...))
+	id[6] = (id[6] & 0x0f) | 0x80 // RFC 9562 v8: application-specific hash.
+	id[8] = (id[8] & 0x3f) | 0x80
+	h := hex.EncodeToString(id[:16])
+	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+}
+
 // Review obtains fresh local and upstream evidence, but does not mutate
 // either system. One pending token per target bounds memory and concurrency.
 func (h *Tier2DormantLinkage) Review(w http.ResponseWriter, r *http.Request) {
@@ -264,23 +281,15 @@ func (h *Tier2DormantLinkage) Review(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if t.pending.token == "" || !h.now().Before(t.pending.expires) || t.pending.req.Stock != pins || t.pending.req.Enrollment != enrollment {
-		var id [16]byte
 		var token [32]byte
-		if _, err = rand.Read(id[:]); err != nil {
-			tier2LinkUnavailable(w, err)
-			return
-		}
 		if _, err = rand.Read(token[:]); err != nil {
 			tier2LinkUnavailable(w, err)
 			return
 		}
-		id[6] = (id[6] & 0x0f) | 0x40
-		id[8] = (id[8] & 0x3f) | 0x80
-		hexID := hex.EncodeToString(id[:])
 		req := admission.Tier2DormantPoolLinkRequest{
-			RequestID: hexID[:8] + "-" + hexID[8:12] + "-" + hexID[12:16] + "-" + hexID[16:20] + "-" + hexID[20:],
-			GroupID:   t.GroupID, GroupPolicyRevision: t.GroupRevision, Enrollment: enrollment, Stock: pins,
+			GroupID: t.GroupID, GroupPolicyRevision: t.GroupRevision, Enrollment: enrollment, Stock: pins,
 		}
+		req.RequestID = tier2LinkRequestID(t.Tier2DormantLinkageTarget, req)
 		t.pending = tier2LinkReview{token: hex.EncodeToString(token[:]), expires: h.now().Add(tier2LinkageTTL), req: req, backend: backend}
 	}
 	tier2LinkRespond(w, 200, struct {
@@ -300,7 +309,8 @@ func tier2LinkMatches(a, b string) bool {
 
 // Confirm revalidates inside the linker before a fresh commit. Successful
 // exact repeats return a historical receipt only (even after token expiry).
-// Tokens are process-local; a restart revokes authority for fresh writes.
+// Tokens are process-local; a restart invalidates old confirmation tokens.
+// Fresh proof and a new token can recover an identical durable receipt.
 func (h *Tier2DormantLinkage) Confirm(w http.ResponseWriter, r *http.Request) {
 	t, in := h.start(w, r, true)
 	if t == nil {

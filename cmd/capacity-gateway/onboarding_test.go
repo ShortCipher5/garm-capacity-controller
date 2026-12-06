@@ -260,3 +260,67 @@ func TestOnboardingDynamicStoragePoolIsDeploymentOwned(t *testing.T) {
 		}
 	}
 }
+
+func TestDynamicGuidedOnboardingFactoryCanEnrollAndReadOnlyRestartDoesNotRevoke(t *testing.T) {
+	const mib = 1 << 20
+	ctx := t.Context()
+	daemon := testsupport.NewFakeIncus(t, "guided-startup-actual-factory")
+	daemon.SetHostResources(8, 16*1024*mib, [][2]int64{{20000 * mib, 1000 * mib}})
+	daemon.SetConnectedEnrollmentPool("dir", 12000*mib, 2000*mib)
+	endpoint := daemon.Server.URL
+	credentials := daemon.ConnectedEnrollmentTLSFiles(t)
+	ident, err := daemon.Client.PhysicalIdentity(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &adminConfiguration{
+		EnableExperimentalManagement: true, EnableExperimentalOnboardingProbes: true,
+		IncusOnboarding: &onboardingConfiguration{GuidedEnrollment: true,
+			Targets: map[string]onboardingProfileConfiguration{"exact-target": {
+				Endpoint: endpoint, Project: "runners", StoragePool: "runner-pool", TLS: credentials,
+			}},
+		},
+	}
+	store := managementStore(t)
+	manager, stop, err := newOnboardingControl(cfg, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	svc := manager.Connections()
+	c, err := svc.Put(ctx, admission.Connection{ID: "guided-connector", CredentialRef: "exact-target",
+		Endpoint: endpoint, Project: "runners", ServerKeySHA256: ident.ServerKeyFingerprint()}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err = svc.Transition(ctx, c.ID, c.Revision, "approved", c.ServerKeySHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := onboarding.Request{RequestID: "11111111-1111-4111-8111-111111111111", ProfileID: c.ID, Reason: "disposable exact guided discovery"}
+	result, err := manager.Discover(ctx, req)
+	if err != nil || result.ConnectedEnrollmentCapability == nil || result.ConnectedEnrollmentCapability.StoragePool != "runner-pool" {
+		t.Fatalf("configured runtime did not produce exact read-only pool proof: %+v, %v", result.ConnectedEnrollmentCapability, err)
+	}
+	snapshot, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	review, err := store.RecordConnectionDiscoveryReviewWithOrigin(ctx, req.RequestID, c.ID, result.ObservedAt,
+		snapshot, nil, c.Revision, result.ConnectionOrigin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrolled, err := svc.EnrollReviewedHost(ctx, review, "guided-host", admission.Resources{CPU: 1000, RAM: 2048, Disk: 1024, Runners: 1}, "disabled")
+	if err != nil || enrolled.StorageDriver != "dir" || enrolled.ConnectorRole != "stock-observer" {
+		t.Fatalf("exact configured observer did not enroll disabled host: %+v, %v", enrolled, err)
+	}
+	if _, cleanup, err := newOnboardingControl(nil, store); err != nil {
+		t.Fatal(err)
+	} else {
+		cleanup()
+	}
+	if active, err := store.ActiveConnectedHostEnrollment(ctx, enrolled.HostID); err != nil || active.ID != enrolled.ID {
+		t.Fatalf("no-admin startup revoked an already enrolled host: %+v, %v", active, err)
+	}
+}

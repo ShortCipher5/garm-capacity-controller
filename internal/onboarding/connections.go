@@ -2,7 +2,6 @@ package onboarding
 
 import (
 	"context"
-	"errors"
 	"sort"
 	"sync"
 
@@ -53,17 +52,26 @@ func NewConnectionService(store *admission.SQLiteStore, targets map[string]Conne
 			return nil, ErrConfiguration
 		}
 	}
-	if err := store.RevalidateConnectedEnrollmentTargets(context.Background(), func(c admission.Connection, pool string) bool {
-		target, present := s.targets[c.CredentialRef]
-		return present && s.allowed(c) && target.StoragePool != "" && target.StoragePool == pool
-	}); err != nil && !errors.Is(err, admission.ErrConnectedEnrollmentUnavailable) {
-		return nil, err
-	}
 	if err := store.InvalidateConnectionReviews(context.Background()); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
+
+// RevalidateGuidedEnrollment applies the frozen deployment policy only during
+// explicitly authorized guided-management startup, after its migration and
+// before serving requests. A read-only discovery constructor must not revoke
+// existing enrollments simply because its optional pool targets are absent.
+func (s *ConnectionService) RevalidateGuidedEnrollment(ctx context.Context) error {
+	if s == nil || s.store == nil || ctx == nil {
+		return ErrConfiguration
+	}
+	return s.store.RevalidateConnectedEnrollmentTargets(ctx, func(c admission.Connection, pool string) bool {
+		target, present := s.targets[c.CredentialRef]
+		return present && s.allowed(c) && target.StoragePool != "" && target.StoragePool == pool
+	})
+}
+
 func (s *ConnectionService) allowed(c admission.Connection) bool {
 	t, ok := s.targets[c.CredentialRef]
 	return ok && !s.static[c.ID] && c.Endpoint == t.Endpoint && c.Project == t.Project && (t.ExpectedKey == "" || c.ServerKeySHA256 == t.ExpectedKey)

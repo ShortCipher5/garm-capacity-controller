@@ -19,6 +19,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +28,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
 
 // FakeIncusCreateOperation and FakeIncusDeleteOperation are the fixed operation
@@ -167,6 +170,30 @@ func (f *FakeIncus) ConnectedEnrollmentObserver(t testing.TB, pool string) *incu
 	}
 	t.Cleanup(client.Close)
 	return client
+}
+
+// ConnectedEnrollmentTLSFiles materializes only disposable fixture credentials
+// for production-shaped startup configuration tests.
+func (f *FakeIncus) ConnectedEnrollmentTLSFiles(t testing.TB) securefiles.TLSFiles {
+	t.Helper()
+	dir := t.TempDir()
+	pair := f.enrollingTLS.Certificates[0]
+	key, err := x509.MarshalPKCS8PrivateKey(pair.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, kind string, data []byte) string {
+		file := filepath.Join(dir, name)
+		if err := os.WriteFile(file, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	return securefiles.TLSFiles{
+		CA:          write("ca.pem", "CERTIFICATE", pair.Certificate[1]),
+		Certificate: write("client.pem", "CERTIFICATE", pair.Certificate[0]),
+		Key:         write("client.key", "PRIVATE KEY", key),
+	}
 }
 
 func (f *FakeIncus) SetConnectedEnrollmentPool(driver string, total, used int64) {

@@ -49,6 +49,12 @@ func (h *Handler) EnableGuidedOnboarding(ctx context.Context) error {
 	if err != nil || !ready {
 		return ErrConfiguration
 	}
+	// Only an authenticated-management startup may withdraw exact targets
+	// after trusted deployment configuration changes. Building a read-only
+	// discovery manager does not revoke any committed enrollment.
+	if err := h.onboarding.Connections().RevalidateGuidedEnrollment(ctx); err != nil {
+		return err
+	}
 	h.guidedOnboarding = true
 	return nil
 }

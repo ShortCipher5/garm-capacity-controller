@@ -437,3 +437,112 @@ test("the reviewed bridge candidate fails closed on sleep, rollback and BFCache 
   await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
   expect(inspections).toBe(4);
 });
+
+const linkCredential = "c".repeat(64);
+const linkReviewToken = "e".repeat(64);
+const linkScope = {
+  repository:"11111111-1111-4111-8111-111111111111",
+  pool:"22222222-2222-4222-8222-222222222222",
+  group:"33333333-3333-4333-8333-333333333333",
+};
+const reviewedLink = (extra={}) => ({
+  target:"testhost",status:"reviewed_dormant_only",review_token:linkReviewToken,
+  expires_at:new Date(Date.now()+60000).toISOString(),...linkScope,...extra,
+});
+async function useLinkManagement(panel, action) {
+  await panel.getByLabel("Link management token",{exact:true}).fill(linkCredential);
+  await panel.getByRole("button",{name:action,exact:true}).click();
+}
+
+for (const needsPolicyReview of [true,false]) {
+  test("Add Server records only the reviewed dormant link, policy review "+needsPolicyReview,async({page})=>{
+    let advertised="other";
+    const requests=[];
+    await page.route("**/admin/api/v1/incus-setup",route=>{
+      expect(route.request().method()).toBe("GET");
+      expect(route.request().headers().authorization).toBe("Bearer "+token);
+      return route.fulfill({json:{targets:[{...target,dormant_linkage_target:advertised}]}});
+    });
+    await page.route("**/admin/api/v1/incus-setup/link/*",route=>{
+      const request=route.request();
+      expect(request.method()).toBe("POST");
+      expect(request.headers().authorization).toBe("Bearer "+linkCredential);
+      requests.push(request.postDataJSON());
+      if (request.url().endsWith("/review"))return route.fulfill({json:reviewedLink({actor:"never-show-this-actor"})});
+      return route.fulfill({json:{target:"testhost",...linkScope,status:"historical_dormant_link",
+        recorded_at:new Date().toISOString(),needs_policy_review:needsPolicyReview,
+        binding:"never-show-this-binding"}});
+    });
+    const setup=await open(page);
+    const link=setup.getByRole("region",{name:"Dormant repository and pool linkage"});
+    await expect(link).toHaveCount(0);
+    advertised="testhost";
+    await setup.getByLabel("Incus setup token").fill(token);
+    await setup.getByRole("button",{name:"Load targets and installation status"}).click();
+    await expect(link).toBeVisible();
+    await expect(link.getByLabel("Link management token")).toHaveValue("");
+    await useLinkManagement(link,"Review dormant link");
+    await expect(link.getByLabel("Link management token")).toHaveValue("");
+    for (const id of Object.values(linkScope)) await expect(link.getByText(id,{exact:true})).toBeVisible();
+    await expect(link).not.toContainText(linkReviewToken);
+    await expect(link).not.toContainText("never-show-this-actor");
+    const confirm=link.getByRole("button",{name:"Record reviewed dormant link",exact:true});
+    await expect(confirm).toBeDisabled();
+    await link.getByRole("checkbox",{name:"I confirm this exact dormant link only."}).check();
+    await confirm.click();
+    await expect(link.getByRole("status")).toContainText("Enter the separate management token");
+    expect(requests).toEqual([{target:"testhost"}]);
+    await useLinkManagement(link,"Record reviewed dormant link");
+    await expect(link.getByRole("status")).toContainText("This did not enable placement.");
+    await expect(link.getByRole("status")).toContainText(needsPolicyReview
+      ? "A separate group policy review is still required."
+      : "The association was already in the reviewed group policy.");
+    await expect(link).not.toContainText("never-show-this-binding");
+    expect(requests).toEqual([{target:"testhost"},{target:"testhost",review_token:linkReviewToken,confirm:true}]);
+  });
+}
+
+test("Add Server discards foreign or expired link reviews and does not repeat an uncertain confirmation",async({page})=>{
+  let reviews=0, confirmations=0;
+  await page.route("**/admin/api/v1/incus-setup",route=>route.fulfill({json:{targets:[
+    {...target,dormant_linkage_target:"testhost"},{...target,target_id:"other"}]}}));
+  await page.route("**/admin/api/v1/incus-setup/link/*",route=>{
+    const request=route.request();
+    expect(request.headers().authorization).toBe("Bearer "+linkCredential);
+    if (request.url().endsWith("/confirm")) {
+      confirmations++;
+      expect(request.postDataJSON()).toEqual({target:"testhost",review_token:linkReviewToken,confirm:true});
+      return route.abort();
+    }
+    expect(request.postDataJSON()).toEqual({target:"testhost"});
+    reviews++;
+    return route.fulfill({json:reviews===1?reviewedLink({target:"other"}):
+      reviews===2?reviewedLink({expires_at:new Date(Date.now()-1000).toISOString()}):reviewedLink()});
+  });
+  const setup=await open(page);
+  const link=setup.getByRole("region",{name:"Dormant repository and pool linkage"});
+  const confirm=link.getByRole("button",{name:"Record reviewed dormant link",exact:true});
+  for (let i=0;i<2;i++) {
+    await useLinkManagement(link,"Review dormant link");
+    await expect(link.getByRole("status")).toContainText("No current dormant link review was verified.");
+    await expect(confirm).toHaveCount(0);
+  }
+  await useLinkManagement(link,"Review dormant link");
+  await expect(confirm).toBeDisabled();
+  // An otherwise valid review cannot be carried to a different selection
+  // or reused when that previous target is selected again.
+  await setup.getByLabel("Incus setup target").selectOption("other");
+  await expect(link).toHaveCount(0);
+  await setup.getByLabel("Incus setup target").selectOption("testhost");
+  await expect(confirm).toHaveCount(0);
+  await useLinkManagement(link,"Review dormant link");
+  await link.getByRole("checkbox",{name:"I confirm this exact dormant link only."}).check();
+  await useLinkManagement(link,"Record reviewed dormant link");
+  await expect(link.getByRole("status")).toContainText("The confirmation outcome is unknown.");
+  await expect(link.getByRole("button",{name:"Review dormant link",exact:true})).toHaveCount(0);
+  await setup.getByLabel("Incus setup target").selectOption("other");
+  await expect(link).toHaveCount(0);
+  await setup.getByLabel("Incus setup target").selectOption("testhost");
+  await expect(link.getByRole("status")).toContainText("No retry was sent.");
+  expect([reviews,confirmations]).toEqual([4,1]);
+});

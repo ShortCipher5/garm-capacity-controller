@@ -85,6 +85,18 @@ func TestBridgePrerequisiteOpaqueEvidenceRequiresQualifiedWitness(t *testing.T) 
 		!strings.Contains(plan.CanonicalJSON(), evidence.StatusSHA256()) || !strings.Contains(plan.CanonicalJSON(), evidence.InputSHA256()) {
 		t.Fatalf("plan digest omitted witness binding: %v", err)
 	}
+	// A separately authenticated target verifies the same signed witness at a
+	// different clock instant and must reconstruct the original approval plan.
+	later := now.Add(125 * time.Millisecond)
+	targetEvidence, err := verifyBridgePrerequisiteEvidenceAt(t.Context(), review, path, good, trust, func() time.Time { return later })
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetPlan, err := targetEvidence.FreezePlan(target, later)
+	if err != nil || targetPlan.CanonicalJSON() != plan.CanonicalJSON() {
+		t.Fatalf("target reconstruction changed canonical plan: %v", err)
+	}
+
 	foreign := target
 	foreign.Port++
 	if _, err := evidence.FreezePlan(foreign, now); err == nil {

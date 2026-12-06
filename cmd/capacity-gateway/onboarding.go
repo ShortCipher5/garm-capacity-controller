@@ -36,26 +36,14 @@ func newOnboardingControl(config *adminConfiguration, store *admission.SQLiteSto
 		len(config.IncusOnboarding.Targets) == 0) {
 		return nil, noop, adminview.ErrConfiguration
 	}
-	if store != nil {
-		ctx := context.Background()
-		if guided {
-			if err := store.InitializeGuidedOnboarding(ctx); err != nil {
-				return nil, noop, err
-			}
-		} else {
-			installed, err := store.GuidedOnboardingSchemaInstalled(ctx)
-			if err != nil {
-				return nil, noop, err
-			}
-			if installed {
-				if err := store.RevalidateConnectedEnrollmentTargets(ctx, func(admission.Connection, string) bool { return false }); err != nil {
-					return nil, noop, err
-				}
-			}
+	if guided {
+		if err := store.InitializeGuidedOnboarding(context.Background()); err != nil {
+			return nil, noop, err
 		}
 	}
-	// Every startup is a new authority-policy epoch, including withdrawing all
-	// dynamic targets or disabling onboarding entirely.
+	// Restart invalidates unconsumed discovery reviews, not already enrolled
+	// capacity. Durable scope withdrawal belongs to explicitly authorized
+	// guided management startup or a reviewed connector revoke/edit action.
 	if store != nil {
 		if err := store.InvalidateConnectionReviews(context.Background()); err != nil {
 			return nil, noop, adminview.ErrConfiguration
@@ -203,7 +191,16 @@ func onboardingDynamicClient(p onboardingProfileConfiguration) (*incusapi.Client
 	if err != nil {
 		return nil, err
 	}
-	client, err := incusapi.New(p.Endpoint, p.Project, creds)
+	var client *incusapi.Client
+	if p.StoragePool != "" && p.ServerKeySHA256 != "" {
+		// A daemon that supplies enrollment facts must use the pinned,
+		// GET-only observer transport, not just a TLS connection with a pool name.
+		client, err = incusapi.NewObserver(p.Endpoint, p.Project, p.ServerKeySHA256, creds)
+	} else {
+		// An unapproved configuration can be locally validated, but its
+		// approved runtime factory uses the durable connection's exact pin.
+		client, err = incusapi.New(p.Endpoint, p.Project, creds)
+	}
 	if err != nil {
 		return nil, err
 	}
