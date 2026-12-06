@@ -58,14 +58,17 @@ func (t Target) Tier2StorageProbeHostSHA256(targetID string) (string, bool) {
 	return c.HostSHA256, ok
 }
 
-func (t Target) InspectTier2StorageWithSSHProbe(ctx context.Context, key ssh.Signer, targetID string, intent Tier2StorageIntent, policy Tier2StorageProbePolicy) (Report, Tier2StoragePlan, Tier2StorageProbeEvidence, error) {
-	return t.inspectTier2StorageWithProbe(ctx, targetID, intent, policy, time.Now,
+// InspectTier2StorageWithSSHProbeGuarded uses a trusted, local-only receipt
+// recheck immediately before the fixed probe connection and again before exec.
+// A withheld check leaves only the separately authenticated Incus report.
+func (t Target) InspectTier2StorageWithSSHProbeGuarded(ctx context.Context, key ssh.Signer, targetID string, intent Tier2StorageIntent, policy Tier2StorageProbePolicy, stillAuthorized func(context.Context) bool) (Report, Tier2StoragePlan, Tier2StorageProbeEvidence, error) {
+	return t.inspectTier2StorageWithProbe(ctx, targetID, intent, policy, stillAuthorized, time.Now,
 		func(scope context.Context) (Report, error) { return t.Run(scope, key, nil) },
 		func(scope context.Context, wire []byte) ([]byte, error) {
-			return t.runTier2StorageReadSSH(scope, key, wire, (&net.Dialer{Timeout: 5 * time.Second}).DialContext)
+			return t.runTier2StorageReadSSH(scope, key, wire, stillAuthorized, (&net.Dialer{Timeout: 5 * time.Second}).DialContext)
 		})
 }
-func (t Target) inspectTier2StorageWithProbe(ctx context.Context, targetID string, intent Tier2StorageIntent, policy Tier2StorageProbePolicy, clock func() time.Time, inspect func(context.Context) (Report, error), observe func(context.Context, []byte) ([]byte, error)) (Report, Tier2StoragePlan, Tier2StorageProbeEvidence, error) {
+func (t Target) inspectTier2StorageWithProbe(ctx context.Context, targetID string, intent Tier2StorageIntent, policy Tier2StorageProbePolicy, stillAuthorized func(context.Context) bool, clock func() time.Time, inspect func(context.Context) (Report, error), observe func(context.Context, []byte) ([]byte, error)) (Report, Tier2StoragePlan, Tier2StorageProbeEvidence, error) {
 	var empty Tier2StorageProbeEvidence
 	if ctx == nil || ctx.Err() != nil || !t.Valid() || !intent.Valid() || !bridgeTargetIDPattern.MatchString(targetID) {
 		return Report{}, Tier2StoragePlan{}, empty, ErrTier2StorageObservation
@@ -97,7 +100,7 @@ func (t Target) inspectTier2StorageWithProbe(ctx context.Context, targetID strin
 		return report, plan, empty, nil
 	}
 	wire, err := json.Marshal(tier2StorageProbeRequest{Protocol: tier2StorageProbeProtocol, Challenge: challenge, IncusVersion: report.Version, Policy: policy})
-	if err != nil {
+	if err != nil || !tier2StorageProbeAuthorized(scope, stillAuthorized) {
 		return report, plan, empty, nil
 	}
 	raw, err := observe(scope, wire)
@@ -152,7 +155,7 @@ func decodeTier2StorageProbe(raw, wire []byte, ch Tier2StorageChallenge, now tim
 	return r.Evidence, r.Inventory, true
 }
 
-func (t Target) runTier2StorageReadSSH(ctx context.Context, key ssh.Signer, wire []byte, dial func(context.Context, string, string) (net.Conn, error)) ([]byte, error) {
+func (t Target) runTier2StorageReadSSH(ctx context.Context, key ssh.Signer, wire []byte, stillAuthorized func(context.Context) bool, dial func(context.Context, string, string) (net.Conn, error)) ([]byte, error) {
 	if !t.Valid() || ctx == nil || ctx.Err() != nil || key == nil || ssh.FingerprintSHA256(key.PublicKey()) != t.AdminFingerprint {
 		return nil, ErrTier2StorageObservation
 	}
@@ -186,8 +189,16 @@ func (t Target) runTier2StorageReadSSH(ctx context.Context, key ssh.Signer, wire
 	out := new(capBuffer)
 	remote.Stdout = out
 	remote.Stderr = io.Discard
-	if remote.Run(tier2StorageProbeCommand) != nil || ctx.Err() != nil {
+	if !runAuthorizedTier2StorageProbe(ctx, stillAuthorized, remote.Run) {
 		return nil, ErrTier2StorageObservation
 	}
 	return out.Bytes(), nil
+}
+
+func tier2StorageProbeAuthorized(ctx context.Context, stillAuthorized func(context.Context) bool) bool {
+	return ctx != nil && ctx.Err() == nil && stillAuthorized != nil && stillAuthorized(ctx) && ctx.Err() == nil
+}
+
+func runAuthorizedTier2StorageProbe(ctx context.Context, stillAuthorized func(context.Context) bool, run func(string) error) bool {
+	return tier2StorageProbeAuthorized(ctx, stillAuthorized) && run(tier2StorageProbeCommand) == nil && ctx.Err() == nil
 }

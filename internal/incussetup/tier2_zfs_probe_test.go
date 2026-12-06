@@ -30,7 +30,7 @@ func TestTier2StorageFixedProbeDoesNotReplayPriorInspection(t *testing.T) {
 		return json.Marshal(tier2StorageProbeReply{Protocol: tier2StorageProbeProtocol, RequestSHA256: tier2StorageDigest(raw),
 			Evidence: Tier2StorageProbeEvidence{Tools: inv.Tools, Module: inv.Module, Imported: inv.Imported, Importables: inv.Importables}, Inventory: inv})
 	}
-	_, plan, evidence, err := target.inspectTier2StorageWithProbe(t.Context(), "runner", tier2Intent(), requested, clock, inspect, observe)
+	_, plan, evidence, err := target.inspectTier2StorageWithProbe(t.Context(), "runner", tier2Intent(), requested, func(context.Context) bool { return true }, clock, inspect, observe)
 	if err != nil || inspectCalls != 1 || observeCalls != 1 || evidence.IncusReobserved || evidence.Tools != "present" || plan.InventoryVerified || plan.Status != "zfs_inventory_unverified" {
 		t.Fatalf("%+v %+v %v", plan, evidence, err)
 	}
@@ -39,7 +39,7 @@ func TestTier2StorageFixedProbeDoesNotReplayPriorInspection(t *testing.T) {
 		now = now.Add(20 * time.Second)
 		return r, e
 	}
-	_, plan, evidence, err = target.inspectTier2StorageWithProbe(t.Context(), "runner", tier2Intent(), requested, clock, late, observe)
+	_, plan, evidence, err = target.inspectTier2StorageWithProbe(t.Context(), "runner", tier2Intent(), requested, func(context.Context) bool { return true }, clock, late, observe)
 	if err != nil || observeCalls != 1 || evidence.Tools != "" || plan.InventoryVerified {
 		t.Fatalf("late inspection reached probe: %+v %+v %v", plan, evidence, err)
 	}
@@ -74,5 +74,71 @@ func TestTier2StorageFixedProbeRejectsUnownedTopologyAssertions(t *testing.T) {
 	raw, _ := json.Marshal(valid)
 	if _, _, ok := decodeTier2StorageProbe(raw, wire, ch, now); ok {
 		t.Fatal("passive profile accepted imported pool assertions")
+	}
+}
+
+func TestTier2StorageGuardWithholdsFixedDispatch(t *testing.T) {
+	target := tier2TestTarget(t)
+	requested := Tier2StorageProbePolicy{ReceiptSHA256: strings.Repeat("a", 64)}
+	report := tier2Report("pristine", "")
+	for _, tc := range []struct {
+		name         string
+		nilGuard     bool
+		allowInitial bool
+		wantSession  int
+	}{
+		{name: "no guard", nilGuard: true},
+		{name: "withdrawn after first read"},
+		{name: "withdrawn during session handshake", allowInitial: true, wantSession: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inspected, sessions, runs := false, 0, 0
+			authorized := tc.allowInitial
+			guard := func(context.Context) bool {
+				if !inspected {
+					t.Fatal("probe guard ran before exact Incus inspection")
+				}
+				return authorized
+			}
+			if tc.nilGuard {
+				guard = nil
+			}
+			inspect := func(context.Context) (Report, error) {
+				inspected = true
+				return report, nil
+			}
+			observe := func(ctx context.Context, _ []byte) ([]byte, error) {
+				sessions++
+				authorized = false
+				if runAuthorizedTier2StorageProbe(ctx, guard, func(string) error { runs++; return nil }) {
+					t.Fatal("withdrawn guard admitted fixed command")
+				}
+				return nil, ErrTier2StorageObservation
+			}
+			got, plan, evidence, err := target.inspectTier2StorageWithProbe(t.Context(), "runner", tier2Intent(), requested, guard, time.Now, inspect, observe)
+			if err != nil || got.Nonce != report.Nonce || plan.Status != "zfs_inventory_unverified" ||
+				evidence != (Tier2StorageProbeEvidence{}) || !inspected || sessions != tc.wantSession || runs != 0 {
+				t.Fatalf("report=%+v plan=%+v evidence=%+v sessions=%d runs=%d err=%v", got, plan, evidence, sessions, runs, err)
+			}
+		})
+	}
+}
+
+func TestTier2StorageExecGuardRechecksCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if runAuthorizedTier2StorageProbe(ctx, func(context.Context) bool { cancel(); return true }, func(string) error {
+		t.Fatal("canceled scope reached exec")
+		return nil
+	}) {
+		t.Fatal("canceled scope permitted exec")
+	}
+	if !runAuthorizedTier2StorageProbe(t.Context(), func(context.Context) bool { return true }, func(command string) error {
+		if command != tier2StorageProbeCommand {
+			t.Fatalf("unexpected command: %q", command)
+		}
+		return nil
+	}) {
+		t.Fatal("valid guard withheld fixed command")
 	}
 }

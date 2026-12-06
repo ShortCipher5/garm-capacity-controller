@@ -41,7 +41,9 @@ uncommissioned target pass.
 ## Evidence limits
 
 The controller opens the existing pinned SSH inspection itself and bounds
-both observations with one short lease. It will not promote a deserialized
+both observations with one short lease. The gateway rechecks the exact local
+receipt after the first inspection before dialing for the probe and again after
+pinned SSH authentication immediately before executing the fixed command. It will not promote a deserialized
 or previously stored report into a new fresh probe. The second exact session
 reads passive tool filesystem metadata, actual module/device-node metadata
 (no open or ioctl of the node), and when the first read saw configured Incus,
