@@ -118,7 +118,10 @@ func (s State) View(now time.Time) Decision {
 	}
 	current := s.valid() && s.last.Complete && fresh(now, s.last.Captured, s.limits.MaxAge)
 	if s.held {
-		if current && !s.lowSince.IsZero() && s.last.Captured.Sub(s.lowSince) >= s.limits.HealthyDwell {
+		// Missing the next expected sample breaks recovery continuity even
+		// while the last observation is within its general freshness lease.
+		if current && now.Sub(s.last.Captured) <= s.limits.MaxGap && !s.lowSince.IsZero() &&
+			s.last.Captured.Sub(s.lowSince) >= s.limits.HealthyDwell {
 			return RecoveryReady
 		}
 		return Held
