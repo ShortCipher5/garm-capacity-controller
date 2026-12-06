@@ -16,7 +16,7 @@ var ErrLifetime = errors.New("invalid pressure owner lifetime")
 
 // Watch takes ownership of readEnd, including when validation fails. The
 // launcher must create an anonymous pipe and retain its only writer. Pass
-// only the reader to the child, and close the launcher's reader after spawn.
+// only the pollable nonblocking reader to the child, and close the launcher's reader after spawn.
 // Closing the writer, or any byte or read error, cancels the returned context.
 // Parent cancellation and expiry also close the reader to unblock the watch.
 //
@@ -37,8 +37,18 @@ func Watch(parent context.Context, readEnd *os.File, expires time.Time) (context
 	if err != nil || info.Mode()&os.ModeNamedPipe == 0 {
 		return bad()
 	}
-	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, readEnd.Fd(), syscall.F_GETFL, 0)
-	if errno != 0 || flags&syscall.O_ACCMODE != syscall.O_RDONLY {
+	raw, err := readEnd.SyscallConn()
+	if err != nil {
+		return bad()
+	}
+	var readable bool
+	if err := raw.Control(func(fd uintptr) {
+		flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, fd, syscall.F_GETFL, 0)
+		readable = errno == 0 && flags&syscall.O_ACCMODE == syscall.O_RDONLY
+	}); err != nil || !readable {
+		return bad()
+	}
+	if err := readEnd.SetReadDeadline(expires); err != nil {
 		return bad()
 	}
 	ctx, cancel := context.WithDeadline(parent, expires)
