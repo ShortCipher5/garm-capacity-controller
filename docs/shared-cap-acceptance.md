@@ -122,6 +122,10 @@ capacity-ledger tier1-status --source /path/to/private/qualification.db
   authenticated owner must spend the exact write opportunity before each
   operation. Release also requires anchored original DELETE acceptance and
   fresh physical proof.
+  The native-domain command still refuses capsule activation. Before an
+  installed acceptance run, bind startup to independently reviewed
+  confinement evidence for the exact disposable build. Loopback protocol
+  fixtures do not supply that evidence.
 - **Shared-cap allocator evidence (`internal/brokerinput.GrantCycleWithSharedCapEvidence`):**
   Observes fixed-label pools via `garmapi.DemandClient` without mutating GARM
   pools, runs the single grant-issuance decision in `GrantCycle`, and on zero

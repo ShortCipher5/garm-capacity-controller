@@ -1,6 +1,7 @@
 # Tier 3: installed pressure observer qualification (not yet qualified)
 
-**Status:** Acceptance contract, not a deployment procedure. Scope: read-only current host pressure. Tier 1 runner placement and slot reuse are separate; Tier 2 onboarding is paused. Success here does not qualify per-job accounting, pressure history, or automatic placement decisions.
+This acceptance contract covers read-only current host pressure. Qualify per-job
+accounting, pressure history, and new-placement holds independently.
 
 ## What can run today
 

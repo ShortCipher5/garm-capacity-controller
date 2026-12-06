@@ -727,7 +727,9 @@ func (o *gatewayTestGuardedOwner) serve(w http.ResponseWriter, r *http.Request) 
 }
 
 func TestGuardedNativeStockGatewayAndAllocatorConsumeFixedPoolGrantsEndToEnd(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	// Bound the whole loopback scenario independently of the write and
+	// readback deadlines exercised below.
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 
 	const (

@@ -103,6 +103,15 @@ the managed repository/runner registration, authenticated observations,
 coverage and revocation on that host. Each disk reading needs its own qualified
 counter or gauge before it appears as measured evidence.
 
+For the composed guarded owner, the job-observer configuration must pin the
+exact owner epoch and scope as well as its TLS identity. The counter bridge
+opens only with a qualified held procfs descriptor. It begins sampling after
+verified START and withdraws the original permit's counters on STOP, DELETE
+or owner fencing. The stateless Tier 1 gateway refuses a local job observer or
+CI Health collector. Installed composition still needs a writer-owned job
+observation path that preserves single-writer custody and an authorized native
+capsule qualification. Keep the collection opt-ins off until both are reviewed.
+
 | Producer | Dashboard | Result |
 |---|---|---|
 | Earlier timing-only producer | Updated | Timing and any retained history render normally. |
