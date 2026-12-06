@@ -29,6 +29,25 @@ func TestInstalledPressureEpochRequiresOriginalReapAndIndependentContinuity(t *t
 	open := func(epoch uint64) (*Installation, error) {
 		return OpenInstallation(dir, info.Dev, info.Ino, epoch, digest, digest, WriterPin{digest, digest, 9})
 	}
+	startSite := func(epoch uint64) *os.File {
+		t.Helper()
+		lock, err := LockSiteReplacement(dir, info.Dev, info.Ino, epoch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+		owner, err := lock.ClaimManagedOwner()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = owner.Close() })
+		return owner
+	}
+	if premature, err := open(1); err == nil {
+		premature.Close()
+		t.Fatal("collector started without managed enrollment")
+	}
+	firstOwner := startSite(1)
 	one, err := open(1)
 	if err != nil {
 		t.Fatal(err)
@@ -70,6 +89,10 @@ func TestInstalledPressureEpochRequiresOriginalReapAndIndependentContinuity(t *t
 		old.Close()
 		t.Fatal("consumed signed epoch replayed")
 	}
+	if err := firstOwner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	startSite(2)
 	two, err := open(2)
 	if err != nil {
 		t.Fatal(err)
@@ -84,14 +107,14 @@ func TestInstalledPressureEpochRequiresOriginalReapAndIndependentContinuity(t *t
 	if err := two.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if next, err := open(3); err == nil {
+	if next, err := LockSiteReplacement(dir, info.Dev, info.Ino, 3); err == nil {
 		next.Close()
 		t.Fatal("ambiguous prior generation allowed replacement")
 	}
 	if err := os.Remove(dir + "/" + installationName(2, "started")); err != nil {
 		t.Fatal(err)
 	}
-	if next, err := open(3); err == nil {
+	if next, err := LockSiteReplacement(dir, info.Dev, info.Ino, 3); err == nil {
 		next.Close()
 		t.Fatal("restored older journal accepted against advanced epoch pin")
 	}
@@ -128,14 +151,10 @@ func TestManagedSiteOwnerStaysExclusiveAfterCutoverLockExits(t *testing.T) {
 	if err := unix.Stat(dir, &st); err != nil {
 		t.Fatal(err)
 	}
-	open := func() *Installation {
-		i, err := LockSiteReplacement(dir, st.Dev, st.Ino, 1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return i
+	first, err := LockSiteReplacement(dir, st.Dev, st.Ino, 1)
+	if err != nil {
+		t.Fatal(err)
 	}
-	first := open()
 	owner, err := first.ClaimManagedOwner()
 	if err != nil {
 		t.Fatal(err)
@@ -144,13 +163,28 @@ func TestManagedSiteOwnerStaysExclusiveAfterCutoverLockExits(t *testing.T) {
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
 	}
-	second := open()
-	defer second.Close()
+	digest := strings.Repeat("a", 64)
+	second, err := OpenInstallation(dir, st.Dev, st.Ino, 1, digest, digest, WriterPin{digest, digest, 9})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !second.ManagedOwnerPresent() {
 		t.Fatal("active assignment owner lost its independent lock")
 	}
 	if duplicate, err := second.ClaimManagedOwner(); err == nil {
 		duplicate.Close()
 		t.Fatal("another process could acquire managed assignment authority")
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, epoch := range []uint64{1, 2} {
+		if replay, err := LockSiteReplacement(dir, st.Dev, st.Ino, epoch); err == nil {
+			replay.Close()
+			t.Fatal("managed startup without a collector reap allowed replacement", epoch)
+		}
 	}
 }

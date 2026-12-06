@@ -29,6 +29,7 @@ type Installation struct {
 	prior      WriterPin
 	supervisor Supervisor
 	active     *Generation
+	collector  bool
 }
 
 type WriterPin struct {
@@ -67,7 +68,7 @@ func OpenInstallation(path string, dev, ino, epoch uint64, roster, envelope stri
 	if !validInstallationDigest(roster) || !validInstallationDigest(envelope) || !writer.valid() {
 		return nil, ErrLifetime
 	}
-	i, err := LockSiteReplacement(path, dev, ino, epoch)
+	i, err := lockSiteEpoch(path, dev, ino, epoch, true)
 	if err != nil {
 		return nil, err
 	}
@@ -87,6 +88,10 @@ func SiteDirectoryIdentity(dev, ino uint64) string {
 // epoch after all earlier children were positively reaped. The caller still
 // must establish that the previous admission writer is fenced.
 func LockSiteReplacement(path string, dev, ino, epoch uint64) (*Installation, error) {
+	return lockSiteEpoch(path, dev, ino, epoch, false)
+}
+
+func lockSiteEpoch(path string, dev, ino, epoch uint64, collector bool) (*Installation, error) {
 	if os.Geteuid() != 0 || !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" ||
 		dev == 0 || ino == 0 || epoch == 0 || epoch > maxInstallationEpoch {
 		return nil, ErrLifetime
@@ -111,7 +116,7 @@ func LockSiteReplacement(path string, dev, ino, epoch uint64) (*Installation, er
 		st.Dev != dev || st.Ino != ino || unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB) != nil {
 		return nil, ErrLifetime
 	}
-	i := &Installation{root: root, record: installationRecord{Epoch: epoch}}
+	i := &Installation{root: root, record: installationRecord{Epoch: epoch}, collector: collector}
 	if i.checkPriorEpochs() != nil {
 		return nil, ErrLifetime
 	}
@@ -120,11 +125,12 @@ func LockSiteReplacement(path string, dev, ino, epoch uint64) (*Installation, er
 }
 
 func (i *Installation) checkPriorEpochs() error {
-	names, err := i.root.Readdirnames(2*maxInstallationEpoch + 1)
+	names, err := i.root.Readdirnames(3*maxInstallationEpoch + 2)
 	if err != nil && err != io.EOF {
 		return ErrLifetime
 	}
 	records := 0
+	currentManaged := false
 	for _, name := range names {
 		if name == managedSiteOwnerLock {
 			var st unix.Stat_t
@@ -138,12 +144,20 @@ func (i *Installation) checkPriorEpochs() error {
 			return ErrLifetime
 		}
 		epoch, err := strconv.ParseUint(name[:20], 10, 64)
-		if err != nil || epoch == 0 || epoch >= i.record.Epoch {
+		if err != nil || epoch == 0 || epoch > i.record.Epoch {
 			return ErrLifetime
+		}
+		managed := installationName(epoch, "managed")
+		if epoch == i.record.Epoch {
+			if !i.collector || name != managed || !i.checkManagedBirth(epoch, managed) {
+				return ErrLifetime
+			}
+			currentManaged = true
+			continue
 		}
 		start := installationName(epoch, "started")
 		end := installationName(epoch, "reaped")
-		if name != start && name != end {
+		if name != start && name != end && name != managed || !i.checkManagedBirth(epoch, managed) {
 			return ErrLifetime
 		}
 		a, err := i.read(start)
@@ -166,25 +180,42 @@ func (i *Installation) checkPriorEpochs() error {
 			i.prior = record.Writer
 		}
 	}
-	if uint64(records) != 2*(i.record.Epoch-1) {
+	expected := 3 * (i.record.Epoch - 1)
+	if i.collector {
+		expected++
+	}
+	if uint64(records) != expected || currentManaged != i.collector {
 		return ErrLifetime
 	}
 	return nil
+}
+
+func managedBirth(epoch uint64) []byte {
+	return []byte(strconv.FormatUint(epoch, 10) + "\n")
+}
+
+func (i *Installation) checkManagedBirth(epoch uint64, name string) bool {
+	raw, err := i.read(name)
+	return err == nil && bytes.Equal(raw, managedBirth(epoch))
 }
 
 func validManagedSiteLock(st unix.Stat_t) bool {
 	return st.Uid == 0 && st.Mode == unix.S_IFREG|0600 && st.Nlink == 1 && st.Size == 0
 }
 
-// ClaimManagedOwner pins the sole managed assignment responder until its
-// service is closed. The cutover lock can then be released independently.
+// ClaimManagedOwner durably consumes the managed birth before loading runtime
+// credentials and pins the sole responder until its service is closed.
 func (i *Installation) ClaimManagedOwner() (*os.File, error) {
+	if i.collector {
+		return nil, ErrLifetime
+	}
 	fd, err := unix.Openat(int(i.root.Fd()), managedSiteOwnerLock, unix.O_RDONLY|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, ErrLifetime
 	}
 	var st unix.Stat_t
-	if unix.Fstat(fd, &st) != nil || !validManagedSiteLock(st) || unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB) != nil || i.root.Sync() != nil {
+	if unix.Fstat(fd, &st) != nil || !validManagedSiteLock(st) || unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB) != nil ||
+		i.writeRecord(installationName(i.record.Epoch, "managed"), managedBirth(i.record.Epoch)) != nil {
 		unix.Close(fd)
 		return nil, ErrLifetime
 	}
@@ -227,6 +258,9 @@ func (i *Installation) read(name string) ([]byte, error) {
 // Start consumes this epoch before opening the collector. An uncertain start
 // keeps the durable record, even if the process was never observed.
 func (i *Installation) Start(input []byte, args ...string) (*Generation, error) {
+	if !i.collector || !i.ManagedOwnerPresent() {
+		return nil, ErrLifetime
+	}
 	file, err := sealLaunchInput(input)
 	if err != nil {
 		return nil, err
@@ -252,7 +286,10 @@ func (i *Installation) write(suffix string) error {
 	if err != nil {
 		return ErrLifetime
 	}
-	name := installationName(i.record.Epoch, suffix)
+	return i.writeRecord(installationName(i.record.Epoch, suffix), raw)
+}
+
+func (i *Installation) writeRecord(name string, raw []byte) error {
 	fd, err := unix.Openat(int(i.root.Fd()), name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, 0600)
 	if err != nil {
 		return ErrLifetime

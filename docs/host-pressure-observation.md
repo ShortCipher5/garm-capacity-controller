@@ -121,7 +121,10 @@ The previous epoch must have a matching reaped record. After the first epoch,
 the prior writer client must pin the exact retained writer identity and read
 its fenced generation. Configure the next epoch only with the separately
 approved managed assignments and credentials. The managed writer holds a separate
-exclusive owner lock for the service lifetime.
+exclusive owner lock for the service lifetime. It records the managed birth
+before loading each generation's credentials. An interrupted startup with a
+managed birth and no matching collector reap keeps the site unavailable for
+replacement. Retain the birth and custody records for operator investigation.
 
 Physical PSI feeds the sustained-pressure policy only after both independent
 reviews and the authenticated sampler succeed. Enable the optional policy by
