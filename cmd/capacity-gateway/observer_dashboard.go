@@ -239,7 +239,13 @@ func serveObserverDashboardWithPreparedCredentials(ctx context.Context, c observ
 	shutdownServer := func() error {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
-		return server.Shutdown(stopCtx)
+		err := server.Shutdown(stopCtx)
+		// The prepared listener also closes immediately on owner cancellation.
+		// Shutdown still drains connections, but can report that earlier close.
+		if preparedStart && ctx.Err() != nil && errors.Is(err, net.ErrClosed) {
+			return nil
+		}
+		return err
 	}
 	select {
 	case err := <-done:
