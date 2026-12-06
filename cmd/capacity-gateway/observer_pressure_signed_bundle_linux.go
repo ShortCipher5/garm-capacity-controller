@@ -56,6 +56,7 @@ type observerPressureSignedBundleV2 struct {
 	ReservedPins         []string                                 `json:"reserved_pins"`
 	ReservedAliases      []string                                 `json:"reserved_aliases"`
 	Claims               []observerPressureSignedReservationClaim `json:"claims"`
+	Advisory             *signedPressureAdvisory                  `json:"advisory,omitempty"`
 	SiteRosterSHA256     string                                   `json:"site_roster_sha256,omitempty"`
 }
 
@@ -121,6 +122,12 @@ func freezeObserverPressureSignedBundle(bundle *observerPressurePilotApprovalBun
 			return nil, zero, bad
 		}
 		wire.SiteRosterSHA256 = frozen.installed.digest
+		if frozen.installed.advisory != nil {
+			if !frozen.installed.advisory.valid() {
+				return nil, zero, bad
+			}
+			wire.Advisory = frozen.installed.advisory
+		}
 	}
 
 	for alias, path := range frozen.files.sshKeys {

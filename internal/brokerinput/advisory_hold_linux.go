@@ -17,26 +17,43 @@ func NewAdvisoryReaderWithPressureHolds(store *admission.SQLiteStore, source *ga
 	if holds == nil || checkpoint == nil {
 		return nil, capacitybroker.ErrSnapshot
 	}
+	return NewAdvisoryReaderWithPressureSource(store, source, false, func(ctx context.Context) (pressurehold.Snapshot, error) {
+		return holds.AdvisorySnapshot(ctx, checkpoint)
+	})
+}
+
+// NewAdvisoryReaderWithPressureSource installs a separately authenticated
+// placement advisory source. It never mounts the active grant or lifecycle path.
+func NewAdvisoryReaderWithPressureSource(store *admission.SQLiteStore, source *garmapi.DemandClient, proposal bool, read func(context.Context) (pressurehold.Snapshot, error)) (*AdvisoryReader, error) {
+	if read == nil {
+		return nil, capacitybroker.ErrSnapshot
+	}
 	r, err := newAdvisoryReader(store, source, false)
 	if err != nil {
 		return nil, err
 	}
-	r.reader.pressureHold = &advisoryHoldSource{holds, checkpoint}
+	r.reader.allocatorProposal = proposal
+	r.reader.pressureHold = &advisoryHoldSource{read}
 	return r, nil
 }
 
 type advisoryHoldSource struct {
-	holds      *pressurehold.Store
-	checkpoint *pressurehold.CheckpointRepository
+	read func(context.Context) (pressurehold.Snapshot, error)
 }
 
 func (s *advisoryHoldSource) CurrentAdvisoryPressureRevision(ctx context.Context) (advisoryPressureRevision, error) {
-	token, err := s.holds.AdvisoryCheckpoint(ctx, s.checkpoint)
-	return advisoryPressureRevision(token), err
+	if s == nil || s.read == nil {
+		return advisoryPressureRevision{}, capacitybroker.ErrSnapshot
+	}
+	snapshot, err := s.read(ctx)
+	return advisoryPressureRevision(snapshot.Token), err
 }
 
 func (s *advisoryHoldSource) veto(ctx context.Context, stock capacitybroker.Snapshot, blocked map[string]bool) (advisoryPressureRevision, error) {
-	v, err := s.holds.AdvisorySnapshot(ctx, s.checkpoint)
+	if s == nil || s.read == nil {
+		return advisoryPressureRevision{}, capacitybroker.ErrSnapshot
+	}
+	v, err := s.read(ctx)
 	if err != nil {
 		return advisoryPressureRevision{}, err
 	}

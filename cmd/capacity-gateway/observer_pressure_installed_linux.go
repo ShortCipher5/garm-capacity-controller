@@ -18,14 +18,16 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/observerpressureowner"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/pressurehold"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 )
 
 type installedPressureRoster struct {
-	epoch  uint64
-	digest string
-	report tier1writer.SiteAssignmentReport
+	epoch    uint64
+	digest   string
+	report   tier1writer.SiteAssignmentReport
+	advisory *signedPressureAdvisory
 }
 
 func (r installedPressureRoster) matches(cohorts []observerPressureCohort) bool {
@@ -106,6 +108,10 @@ func runInstalledPressureController(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
+	if report.Site.Epoch != trust.epoch ||
+		report.Site.Guard != observerpressureowner.SiteDirectoryIdentity(cfg.EpochDevice, cfg.EpochInode) {
+		return gatewayrpc.ErrConfiguration
+	}
 	digest, err := siteRosterDigest(report)
 	if err != nil {
 		return err
@@ -118,22 +124,25 @@ func runInstalledPressureController(ctx context.Context, path string) error {
 	// Check that startup inputs match the live roster before consuming a
 	// generation. The child repeats this proof from its inherited input.
 	check, stop := context.WithCancel(ctx)
-	if _, err := prepareInstalledPressure(check, cfg.ObserverConfig, report, trust); err != nil {
+	if _, err := prepareInstalledPressure(check, cfg.ObserverConfig, report, trust, false); err != nil {
 		stop()
 		return err
 	}
 	stop()
 	installation, err := observerpressureowner.OpenInstallation(cfg.EpochDirectory, cfg.EpochDevice, cfg.EpochInode,
-		trust.epoch, digest, envelope)
+		trust.epoch, digest, envelope, observerpressureowner.WriterPin{Lineage: cfg.Writer.ExpectedLineageID, ServerLeaf: cfg.Writer.ServerLeafFingerprint, Generation: cfg.Writer.ExpectedGeneration})
 	if err != nil {
 		return err
 	}
 	defer installation.Close()
+	if !installation.ManagedOwnerPresent() {
+		return gatewayrpc.ErrConfiguration
+	}
 	generation, err := installation.Start(wire, "--tier3-pressure-child")
 	if err != nil {
 		return err
 	}
-	runErr := monitorInstalledPressure(ctx, writer, trust, digest, generation.Exited())
+	runErr := monitorInstalledPressure(ctx, writer, trust, digest, generation.Exited(), installation.ManagedOwnerPresent)
 	reap, stopReap := context.WithTimeout(context.Background(), 20*time.Second)
 	defer stopReap()
 	if err := installation.Reap(reap); err != nil {
@@ -142,7 +151,7 @@ func runInstalledPressureController(ctx context.Context, path string) error {
 	return runErr
 }
 
-func monitorInstalledPressure(ctx context.Context, writer *tier1writer.Client, trust observerPressureDeploymentTrust, expected string, exited <-chan struct{}) error {
+func monitorInstalledPressure(ctx context.Context, writer *tier1writer.Client, trust observerPressureDeploymentTrust, expected string, exited <-chan struct{}, ownerLive func() bool) error {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -152,6 +161,9 @@ func monitorInstalledPressure(ctx context.Context, writer *tier1writer.Client, t
 		case <-exited:
 			return errors.New("signed pressure collector exited")
 		case <-ticker.C:
+			if !ownerLive() {
+				return errors.New("managed site owner withdrawn")
+			}
 			current, err := readObserverPressureOperatorTrust()
 			if err != nil || current.epoch != trust.epoch || current.envelopeSHA256 != trust.envelopeSHA256 ||
 				!bytes.Equal(current.publisher, trust.publisher) {
@@ -189,19 +201,22 @@ func runInstalledPressureChild(ctx context.Context) error {
 		return err
 	}
 	defer stop()
-	launch, err := prepareInstalledPressure(authority, input.ObserverConfig, input.Report, trust)
+	launch, err := prepareInstalledPressure(authority, input.ObserverConfig, input.Report, trust, true)
 	if err != nil {
 		return err
+	}
+	if addon, ok := launch.base.pressure.addon.(*reviewedObserverPressureAddon); ok && addon.advisory != nil {
+		defer addon.advisory.db.Close()
 	}
 	return servePreparedSignedObserverPressure(authority, launch, nil)
 }
 
-func prepareInstalledPressure(ctx context.Context, configPath string, report tier1writer.SiteAssignmentReport, trust observerPressureDeploymentTrust) (*preparedSignedObserverPressureLaunch, error) {
+func prepareInstalledPressure(ctx context.Context, configPath string, report tier1writer.SiteAssignmentReport, trust observerPressureDeploymentTrust, activate bool) (*preparedSignedObserverPressureLaunch, error) {
 	config, err := readSignedObserverConfig(configPath)
 	if err != nil {
 		return nil, err
 	}
-	if !matchesManagedObserverScope(config.config, report) {
+	if report.Site.Epoch != trust.epoch || !observerPressurePin(report.Site.Guard) || !matchesManagedObserverScope(config.config, report) {
 		return nil, gatewayrpc.ErrConfiguration
 	}
 	if err := verifyManagedObserverSource(ctx, config.config.Stock, report); err != nil {
@@ -219,7 +234,28 @@ func prepareInstalledPressure(ctx context.Context, configPath string, report tie
 	if err != nil {
 		return nil, err
 	}
-	return prepareSignedObserverPressureStartupFromDormant(ctx, base)
+	launch, err := prepareSignedObserverPressureStartupFromDormant(ctx, base)
+	if err != nil || !activate || bundle.installed.advisory == nil {
+		return launch, err
+	}
+	addon, ok := base.pressure.addon.(*reviewedObserverPressureAddon)
+	cohorts, _, err := bundle.reservations.preflightManifestByPolicy(input.manifest, bundle.digest, bundle.hosts, time.Now(), true)
+	if !ok || err != nil || len(cohorts) != 1 {
+		return nil, gatewayrpc.ErrConfiguration
+	}
+	identity := pressurehold.WindowIdentity{
+		Host: report.Site.Host, BootID: cohorts[0].monitoring.Observer.BootID, BindingDigest: bundle.installed.digest,
+		Authority: sha256.Sum256(trust.publisher), Epoch: trust.epoch,
+	}
+	lease, cancel := context.WithDeadline(ctx, base.pressure.expiry)
+	if advice, err := openInstalledPressureAdvisory(lease, *bundle.installed.advisory, identity); err != nil {
+		cancel()
+		return nil, err
+	} else {
+		addon.advisory = advice
+		context.AfterFunc(ctx, cancel)
+	}
+	return launch, nil
 }
 
 func verifyManagedObserverSource(ctx context.Context, stock observerStockConfig, report tier1writer.SiteAssignmentReport) error {
@@ -236,7 +272,8 @@ func verifyManagedObserverSource(ctx context.Context, stock observerStockConfig,
 	probe, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	view, err := managed.ObserveManagedAssignments(probe)
-	if err != nil || view.Source != report.Site.Source || len(view.Pools) != len(report.Site.Assignments) {
+	if err != nil || view.Source != report.Site.Source || view.Guard != report.Site.Guard || view.Epoch != report.Site.Epoch ||
+		len(view.Pools) != len(report.Site.Assignments) {
 		return gatewayrpc.ErrConfiguration
 	}
 	for i, pool := range view.Pools {
@@ -304,7 +341,7 @@ func readInstalledPressureBundle(ctx context.Context, report tier1writer.SiteAss
 		return nil, gatewayrpc.ErrConfiguration
 	}
 	bundle := &observerPressurePilotApprovalBundle{authority: ctx, digest: wire.ManifestSHA256, hosts: wire.Hosts, reservations: reservations,
-		installed: &installedPressureRoster{epoch, digest, report}}
+		installed: &installedPressureRoster{epoch, digest, report, wire.Advisory}}
 	key := wire.SSH[0]
 	bundle.files.reviewerMetadata = wire.Metadata.Path
 	bundle.files.sshKeys = map[string]string{key.Alias: key.File.Path}

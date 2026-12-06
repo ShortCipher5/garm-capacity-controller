@@ -5,7 +5,7 @@ import vm from "node:vm";
 
 const source = readFileSync(new URL("./dashboard.js", import.meta.url), "utf8");
 
-function fixture(row) {
+function fixture(row, placement) {
   const nodes = new Map();
   const node = () => ({ children: [], append(...items) { this.children.push(...items); },
     addEventListener() {}, setAttribute() {} });
@@ -22,6 +22,7 @@ function fixture(row) {
   context.render({
     observed_at: "2026-12-05T10:00:01Z",
     host_pressure: [{ host: "east", ...row }],
+    host_pressure_placement: placement,
   }, () => elapsed);
   const children = get("host-pressure-rows").children[0].children;
   return { children, expire() { elapsed = 1000; context.expire(); } };
@@ -77,4 +78,15 @@ test("an unconfigured pressure source is distinct from generic unavailability", 
   assert.equal(failed.children[1].textContent, "Host pressure measurements are unavailable.");
   const stale = fixture({ status: "stale", stage: "source_not_configured" });
   assert.match(stale.children[1].textContent, /stale/);
+});
+
+test("the current host shows the held advisory and exact recovery revision", () => {
+  const { children } = fixture({ status: "unavailable" }, {
+    host: "east", reason: "healthy_recovery_requires_operator", hold_revision: 7,
+  });
+  assert.match(children[2].textContent, /operator must confirm recovery.*Hold revision 7/);
+  const foreign = fixture({ status: "unavailable" }, {
+    host: "different", reason: "sustained_pressure_held", hold_revision: 7,
+  });
+  assert.equal(foreign.children.length, 2);
 });

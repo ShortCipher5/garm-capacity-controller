@@ -30,6 +30,14 @@ function clearHostPressure() {
   byID("host-pressure-rows").replaceChildren();
 }
 
+const hostPressurePlacementLabels = new Map([
+  ["authority_unavailable", "Placement advisory authority is unavailable."],
+  ["awaiting_current_pressure_window", "Placement advice is waiting for a complete pressure window."],
+  ["sustained_pressure_held", "Sustained pressure holds new placement proposals."],
+  ["healthy_recovery_requires_operator", "A complete healthy window is available. An operator must confirm recovery for this hold."],
+  ["not_blocked_by_pressure", "The latest reviewed window did not block new placement proposals."],
+]);
+
 const hostPressureStageLabels = new Map([
   ["awaiting_review", ["unavailable", "Checking the host with both reviewers."]],
   ["review_unavailable", ["unavailable", "Host review is unavailable."]],
@@ -69,6 +77,16 @@ function renderHostPressure(observed, requestElapsed) {
     host.setAttribute("aria-labelledby", heading.id);
     const line = textNode("p", "Host pressure measurements are unavailable.");
     host.append(heading, line);
+    const placement = observed.host_pressure_placement;
+    if (placement?.host === row.host) {
+      const reason = hostPressurePlacementLabels.get(placement.reason);
+      if (reason) {
+        const revision = Number.isSafeInteger(placement.hold_revision) && placement.hold_revision > 0
+          ? ` Hold revision ${placement.hold_revision}.` : "";
+        host.append(textNode("p", reason + revision));
+      }
+    }
+
     container.append(host);
 
     const label = hostPressureStageLabels.get(row.stage);

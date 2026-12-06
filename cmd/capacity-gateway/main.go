@@ -42,6 +42,7 @@ type garmConfiguration struct {
 	ScaleSets         map[uint64]string    `json:"scalesets"`
 }
 type configuration struct {
+	EnableTier3PressureAdvisory     bool                                     `json:"-"`
 	CIHealth                        *ciHealthConfiguration                   `json:"ci_health,omitempty"`
 	EnableCIHealth                  bool                                     `json:"-"`
 	EnableCIHealthHistory           bool                                     `json:"-"`
@@ -588,6 +589,7 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 	return err
 }
 func main() {
+	pressureAdvisory := flag.Bool("allow-tier3-pressure-advisory", false, "enable an authenticated new-placement advisory veto only")
 	pressureControl := flag.String("tier3-pressure-control", "", "explicitly supervise one enrolled signed pressure collector")
 	pressureChild := flag.Bool("tier3-pressure-child", false, "internal inherited signed collector launch")
 	observerConfigPath := flag.String("observer-config", "", "run only the protected GARM and Incus observation dashboard")
@@ -662,6 +664,11 @@ func main() {
 	var config configuration
 	if gatewayrpc.Decode(bytes.NewReader(raw), &config) != nil {
 		fmt.Fprintln(os.Stderr, "gateway configuration unavailable")
+		os.Exit(1)
+	}
+	config.EnableTier3PressureAdvisory = *pressureAdvisory
+	if *pressureAdvisory && config.AllocatorAdvisory == nil {
+		fmt.Fprintln(os.Stderr, "pressure advisory requires an explicit allocator advisory configuration")
 		os.Exit(1)
 	}
 	if *repositoryCatalog {

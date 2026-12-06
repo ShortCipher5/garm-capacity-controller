@@ -70,9 +70,10 @@ func (r *observerPressureRuntime) run(ctx context.Context) {
 // current-only source roster and its exact independently prepared reviews.
 // It is not selected by installed CLI startup.
 type reviewedObserverPressureAddon struct {
-	runtime *observerPressureRuntime
-	reviews *observerPressureReviewBindings
-	history *observerPressureHistoryOwner
+	runtime  *observerPressureRuntime
+	reviews  *observerPressureReviewBindings
+	history  *observerPressureHistoryOwner
+	advisory *installedPressureAdvisory
 }
 
 var _ observerPressureAddon = (*reviewedObserverPressureAddon)(nil)
@@ -111,6 +112,9 @@ func newReviewedPressureWorkers(sources *observerPressureSources, reviews *obser
 func (a *reviewedObserverPressureAddon) attach(handler *observerview.Handler) {
 	if a != nil {
 		a.runtime.attach(handler)
+		if a.advisory != nil {
+			a.advisory.attach(handler)
+		}
 		if a.history != nil {
 			a.history.attachHistory(handler)
 		}
@@ -120,7 +124,7 @@ func (a *reviewedObserverPressureAddon) attach(handler *observerview.Handler) {
 func (a *reviewedObserverPressureAddon) run(ctx context.Context) {
 	if a != nil {
 		if a.history == nil {
-			a.runtime.runReviewed(ctx, a.reviews)
+			a.runtime.runWithAdvisory(ctx, a.reviews, a.advisory)
 			return
 		}
 		life, cancel := context.WithCancel(ctx)
@@ -129,13 +133,17 @@ func (a *reviewedObserverPressureAddon) run(ctx context.Context) {
 			defer close(done)
 			a.history.runHistory(life)
 		}()
-		a.runtime.runReviewed(life, a.reviews)
+		a.runtime.runWithAdvisory(life, a.reviews, a.advisory)
 		cancel()
 		<-done
 	}
 }
 
 func (r *observerPressureRuntime) runReviewed(ctx context.Context, reviews *observerPressureReviewBindings) {
+	r.runWithAdvisory(ctx, reviews, nil)
+}
+
+func (r *observerPressureRuntime) runWithAdvisory(ctx context.Context, reviews *observerPressureReviewBindings, advisory *installedPressureAdvisory) {
 	if r == nil || r.started == nil || ctx == nil || ctx.Err() != nil || !r.started.CompareAndSwap(false, true) {
 		return
 	}
@@ -146,6 +154,8 @@ func (r *observerPressureRuntime) runReviewed(ctx context.Context, reviews *obse
 		go func() {
 			if reviews == nil {
 				poller.Run(ctx)
+			} else if advisory != nil && r.hosts[i] == advisory.identity.Host {
+				poller.RunReviewedAdvisory(ctx, reviews.refreshers[r.hosts[i]], advisory.identity, advisory.policy)
 			} else {
 				poller.RunReviewed(ctx, reviews.refreshers[r.hosts[i]])
 			}

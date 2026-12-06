@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/pressurehold"
 )
 
 // PressurePoller owns at most one held sample for its fixed projection. Only
@@ -44,7 +45,7 @@ func (p *PressurePoller) Run(ctx context.Context) {
 // this poller's existing single owner. A missing hook starts no worker.
 func (p *PressurePoller) RunReviewed(ctx context.Context, refresh func(context.Context) error) {
 	if refresh != nil {
-		p.runCycle(ctx, waitPressureInterval, refresh)
+		p.runCycleWithEvidence(ctx, waitPressureInterval, refresh, nil)
 	}
 }
 
@@ -64,6 +65,28 @@ func (p *PressurePoller) run(ctx context.Context, wait func(context.Context) boo
 }
 
 func (p *PressurePoller) runCycle(ctx context.Context, wait func(context.Context) bool, refresh func(context.Context) error) {
+	p.runCycleWithEvidence(ctx, wait, refresh, nil)
+}
+
+// RunReviewedAdvisory feeds only already verified exact samples. Failed
+// review and capture attempts break both streaks immediately.
+func (p *PressurePoller) RunReviewedAdvisory(ctx context.Context, refresh func(context.Context) error, identity pressurehold.WindowIdentity, policy *pressurehold.InstalledPolicy) {
+	if refresh == nil || policy == nil {
+		return
+	}
+	p.runCycleWithEvidence(ctx, waitPressureInterval, refresh, func(ctx context.Context, h *HeldPressure) {
+		var receipt *pressurehold.PressureReceipt
+		if h != nil && h.psi != nil && h.source.config.Enrollment.HostID == identity.Host &&
+			h.source.config.Observer.BootID == identity.BootID && h.View(ctx).Status == "current" {
+			verified := *h.psi
+			verified.Identity = identity
+			receipt = &verified
+		}
+		_ = policy.Observe(ctx, receipt, time.Now())
+	})
+}
+
+func (p *PressurePoller) runCycleWithEvidence(ctx context.Context, wait func(context.Context) bool, refresh func(context.Context) error, observe func(context.Context, *HeldPressure)) {
 	if p == nil || p.pressurePollState == nil || p.source == nil || ctx == nil || ctx.Err() != nil {
 		return
 	}
@@ -121,6 +144,9 @@ func (p *PressurePoller) runCycle(ctx context.Context, wait func(context.Context
 		}
 		p.held, p.stage = h, stage
 		p.mu.Unlock()
+		if observe != nil {
+			observe(ctx, h)
+		}
 		if ctx.Err() != nil || !wait(ctx) {
 			return
 		}

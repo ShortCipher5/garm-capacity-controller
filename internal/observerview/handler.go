@@ -50,13 +50,14 @@ type HostPressureHistoryCapability struct {
 }
 
 type Snapshot struct {
-	IncusReportedPools  []ReportedPoolRow              `json:"incus_reported_pools,omitempty"`
-	WholeHosts          []HeadroomRow                  `json:"whole_hosts,omitempty"`
-	Mode                string                         `json:"mode"`
-	ObservedAt          time.Time                      `json:"observed_at"`
-	Stock               *garmapi.DemandObservation     `json:"stock,omitempty"`
-	Hosts               []HostTelemetry                `json:"hosts"`
-	HostPressureHistory *HostPressureHistoryCapability `json:"host_pressure_history,omitempty"`
+	IncusReportedPools    []ReportedPoolRow              `json:"incus_reported_pools,omitempty"`
+	WholeHosts            []HeadroomRow                  `json:"whole_hosts,omitempty"`
+	Mode                  string                         `json:"mode"`
+	ObservedAt            time.Time                      `json:"observed_at"`
+	Stock                 *garmapi.DemandObservation     `json:"stock,omitempty"`
+	Hosts                 []HostTelemetry                `json:"hosts"`
+	HostPressureHistory   *HostPressureHistoryCapability `json:"host_pressure_history,omitempty"`
+	HostPressurePlacement *PressurePlacementView         `json:"host_pressure_placement,omitempty"`
 }
 
 type source struct {
@@ -65,14 +66,15 @@ type source struct {
 }
 
 type Handler struct {
-	token           [32]byte
-	stock           StockSource
-	hosts           []source
-	busy            chan struct{}
-	whole           *HeadroomCache
-	reportedPools   *ReportedPoolCache
-	encodePressure  func(context.Context, *json.Encoder, Snapshot) error
-	pressureHistory hostpressurehistory.ActiveLookup
+	token            [32]byte
+	stock            StockSource
+	hosts            []source
+	busy             chan struct{}
+	whole            *HeadroomCache
+	reportedPools    *ReportedPoolCache
+	encodePressure   func(context.Context, *json.Encoder, Snapshot) error
+	pressureHistory  hostpressurehistory.ActiveLookup
+	pressureAdvisory *pressureAdvisory
 }
 
 var hostID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,62}$`)
@@ -116,12 +118,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	advisory := h.pressureAdvisory != nil && r.URL.RequestURI() == PressureAdvisoryPath
 	history := h.pressureHistory != nil && r.URL.EscapedPath() == historyPath
-	if !history && r.URL.RequestURI() != Path {
+	if !history && !advisory && r.URL.RequestURI() != Path {
 		http.NotFound(w, r)
 		return
 	}
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodGet && !(advisory && r.Method == http.MethodPost) {
 		w.Header().Set("Allow", "GET")
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -134,6 +137,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	token := sha256.Sum256([]byte(strings.TrimPrefix(auth[0], "Bearer ")))
 	if subtle.ConstantTimeCompare(token[:], h.token[:]) != 1 {
 		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if advisory {
+		h.servePressureAdvisory(w, r)
 		return
 	}
 	var host string
@@ -182,6 +189,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.IncusReportedPools = h.reportedPools.snapshot(s.ObservedAt)
 	if h.pressureHistory != nil {
 		s.HostPressureHistory = &HostPressureHistoryCapability{Version: 1}
+	}
+	if a := h.pressureAdvisory; a != nil {
+		view := PressurePlacementView{Host: a.identity.Host, Reason: "authority_unavailable"}
+		if a.live.Err() == nil {
+			if status, err := a.policy.Status(ctx, time.Now()); err == nil && a.live.Err() == nil {
+				view.Reason, view.Revision = status.Status, status.Revision
+			}
+		}
+		s.HostPressurePlacement = &view
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if s.Stock == nil {

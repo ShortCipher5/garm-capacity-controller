@@ -99,3 +99,29 @@ It waits for the original process to be reaped before recording the epoch's
 completion. A missing completion record or rolled-back epoch directory
 requires independent investigation before restarting. The ordinary observer
 and the host-pressure placement option remain disabled by default.
+
+### Managed replacement and advisory placement
+
+The managed supervisor's `tier3_site_cutover` identifies the same independently
+retained epoch directory by its device and inode. Site replacement startup
+takes its exclusive cutover lock before loading the new TLS and site configuration.
+The previous epoch must have a matching reaped record. After the first epoch,
+the prior writer client must pin the exact retained writer identity and read
+its fenced generation. Configure the next epoch only with the separately
+approved managed assignments and credentials. The managed writer holds a separate
+exclusive owner lock for the service lifetime.
+
+Physical PSI feeds the sustained-pressure policy only after both independent
+reviews and the authenticated sampler succeed. Enable the optional policy by
+signing the advisory database identity, independently retained hold revision
+and evidence digest, and a separate recovery key digest. The database belongs
+to the advisory authority and its backup domain, separate from the capacity
+ledger. An interrupted window never clears a durable hold. Recovery requires
+the exact hold revision, independently authenticated operator, and fresh
+uninterrupted healthy measurements taken after the hold.
+
+The optional `--allow-tier3-pressure-advisory` on the advisory gateway uses
+its configured `allocator_advisory.tier3_pressure` pinned observer TLS, read token,
+host, roster digest and epoch. It affects only new placement proposals. A
+stale clear observation, changed identity or unavailable authority withholds
+those proposals. Running jobs and stock GARM state remain untouched.

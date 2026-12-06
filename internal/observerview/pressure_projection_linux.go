@@ -2,6 +2,9 @@ package observerview
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"maps"
 	"strconv"
 	"time"
@@ -9,6 +12,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hosthealth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hostpressurehistory"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/pressurehold"
 )
 
 const maxSafePressureInteger = 1<<53 - 1
@@ -135,6 +139,7 @@ type HeldPressure struct {
 	observed   time.Time
 	lease      pressureLease
 	readings   map[string]float64
+	psi        *pressurehold.PressureReceipt
 }
 
 // wall is for checking signed review timestamps. local preserves the process
@@ -222,7 +227,19 @@ func (s *EnrolledPressureProjection) Capture(ctx context.Context) (*HeldPressure
 			s.recordHistory(sample)
 		}
 	}
-	return &HeldPressure{s, before.Generation, sample.ObservedAt, lease, readings}, nil
+	retained := &HeldPressure{source: s, generation: before.Generation, observed: sample.ObservedAt, lease: lease, readings: readings}
+	if m, io := sample.Value.MemoryFull, sample.Value.IOFull; m != nil && io != nil {
+		wire, err := json.Marshal(sample)
+		if err == nil {
+			digest := sha256.Sum256(wire)
+			retained.psi = &pressurehold.PressureReceipt{
+				ObservedAt: sample.ObservedAt, EvidenceDigest: hex.EncodeToString(digest[:]),
+				MemoryFull: m.Avg10Hundredths, IOFull: io.Avg10Hundredths,
+				MemoryAvailable: true, IOAvailable: true,
+			}
+		}
+	}
+	return retained, nil
 }
 
 func (s *EnrolledPressureProjection) recordHistory(sample enrolledmonitoring.Sample[hosthealth.HostPressureWireV1]) {
