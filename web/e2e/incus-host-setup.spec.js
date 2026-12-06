@@ -550,7 +550,7 @@ test("Add Server discards foreign or expired link reviews and does not repeat an
 });
 
 const bridgeDigest="e".repeat(64);
-const bridgePlan = extra=>({target_id:target.target_id,package:"dnsmasq-base",version:"2.91-1+deb13u2",
+const bridgePlan = extra=>({target_id:target.target_id,package:"dnsmasq-base",version:"2.91-1+deb13u2",architecture:"amd64",
   digest:bridgeDigest,expires_at:new Date(Date.now()+60_000).toISOString(),...extra});
 async function sendBridge(panel, action) {
   await panel.getByLabel("Incus setup token",{exact:true}).fill(token);
@@ -585,7 +585,7 @@ test("Add Server separates reviewed bridge package install from Incus setup and 
   await sendBridge(setup,"Load targets and installation status");
   await expect(bridge).toBeVisible();
   await sendBridge(setup,"Review bridge package");
-  await expect(bridge.getByText("dnsmasq-base 2.91-1+deb13u2",{exact:true})).toBeVisible();
+  await expect(bridge.getByText("dnsmasq-base 2.91-1+deb13u2 (amd64)",{exact:true})).toBeVisible();
   const apply=bridge.getByRole("button",{name:"Install reviewed bridge package"});
   await expect(apply).toBeDisabled();
   await bridge.getByRole("checkbox").check();
@@ -612,7 +612,7 @@ test("Add Server separates reviewed bridge package install from Incus setup and 
   ]);
 });
 
-test("Add Server refuses stale or foreign package reviews and never retries an ambiguous package install",async({page})=>{
+test("Add Server refuses stale, foreign or incompatible package reviews and never retries an ambiguous package install",async({page})=>{
   let reviews=0, writes=0;
   await page.route("**/admin/api/v1/incus-setup",route=>{
     const request=route.request();expect(request.headers().authorization).toBe("Bearer "+token);
@@ -620,7 +620,7 @@ test("Add Server refuses stale or foreign package reviews and never retries an a
     const body=request.postDataJSON(), target_id=target.target_id;
     switch(body.action) {
       case "bridge_review":return route.fulfill({json:{target_id,bridge_plan:bridgePlan(++reviews===1
-        ? {target_id:"foreign"} : reviews===2 ? {expires_at:new Date(Date.now()-1_000).toISOString()} : {})}});
+        ? {target_id:"foreign"} : reviews===2 ? {expires_at:new Date(Date.now()-1_000).toISOString()} : reviews===3 ? {architecture:"arm64"} : {})}});
       case "bridge_apply":writes++;return route.abort();
       case "bridge_receipt":return route.fulfill({status:404,json:{}});
       default: throw Error("Unexpected action");
@@ -629,7 +629,7 @@ test("Add Server refuses stale or foreign package reviews and never retries an a
   const setup=await open(page);
   const bridge=setup.getByRole("region",{name:"Bridge package prerequisite"});
   const apply=bridge.getByRole("button",{name:"Install reviewed bridge package"});
-  for (let i=0;i<2;i++){
+  for (let i=0;i<3;i++){
     await sendBridge(setup,"Review bridge package");
     await expect(setup.getByRole("status")).toContainText("No verified bridge package information");
     await expect(apply).toHaveCount(0);
