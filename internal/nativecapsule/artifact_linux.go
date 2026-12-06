@@ -14,7 +14,7 @@ import (
 // actual host-only quota root. Caller directory strings cannot supply a proof.
 func StartWithArtifacts(ctx context.Context, c Configuration, limits nativeboundary.Observation, devices nativedevice.Boundary, budgets capsulepeer.PartitionSpec, artifacts nativezfs.HostArtifactRoot, image *RuntimeImage) (*Staged, error) {
 	paths, e := artifacts.Paths(ctx)
-	if e != nil || artifacts.ImageSHA256() != c.ImageSHA256 || !image.check() || image.sha256 != c.ImageSHA256 {
+	if e != nil || artifacts.ImageSHA256() != c.ImageSHA256 || !image.check() || image.sha256 != c.ImageSHA256 || !hash(image.manifestSHA256) {
 		return nil, ErrCapsule
 	}
 	c.Image = paths.Image

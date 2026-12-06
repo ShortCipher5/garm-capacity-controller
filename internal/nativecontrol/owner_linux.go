@@ -109,6 +109,9 @@ func buildExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims
 	if requireExplicitEpoch && (!epoch.scope.valid() || !hash(epoch.incarnation) || !hash(epoch.scope.scopeHash())) {
 		return nil, ErrControl
 	}
+	if api.BindCapsuleOwner(context.Background(), epoch.incarnation, epoch.scope.scopeHash()) != nil {
+		return nil, ErrControl
+	}
 	owner := &executionOwner{
 		epoch:          epoch,
 		epochServer:    server,

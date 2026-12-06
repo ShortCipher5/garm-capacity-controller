@@ -33,7 +33,7 @@ var ErrCapsule = errors.New("native capsule construction incomplete; retain birt
 const StagePath = "/usr/lib/garm-capacity/native-stage"
 const BootstrapSocket = "/run/garm-capacity/bootstrap.sock"
 
-type Configuration struct{ Nspawn, NspawnSHA256, Launcher, LauncherSHA256, Image, ImageSHA256, StageSHA256, Registry, StateParent string }
+type Configuration struct{ Nspawn, NspawnSHA256, Launcher, LauncherSHA256, Image, ImageSHA256, StageSHA256, Registry, StateParent, HostIdentitySHA256 string }
 type launchSpec struct {
 	Root   string `json:"root"`
 	Socket string `json:"socket"`
@@ -54,6 +54,7 @@ type Staged struct {
 	partition    *birthPartition
 	artifacts    nativezfs.HostArtifactRoot
 	image        *RuntimeImage
+	host         hostIdentity
 }
 
 func (s *Staged) Peer() *capsulepeer.Peer {
@@ -109,6 +110,10 @@ func startWithArtifacts(ctx context.Context, c Configuration, limits nativebound
 	actual, e := nativeboundary.Observe(limits.Limits())
 	if e != nil || actual.NamespaceInode() != limits.NamespaceInode() || actual.RootInode() != limits.RootInode() {
 		return nil, ErrCapsule
+	}
+	host, e := observeHost(c.HostIdentitySHA256)
+	if e != nil {
+		return nil, e
 	}
 	nspawn, e := pinned(c.Nspawn, c.NspawnSHA256, 128<<20, true)
 	if e != nil {
@@ -248,7 +253,7 @@ func startWithArtifacts(ctx context.Context, c Configuration, limits nativebound
 			return nil, ErrCapsule
 		}
 		partitionOK = true
-		return &Staged{peer: peer, conn: conn, birth: birth, directory: directory, limits: limits, stageSHA: c.StageSHA256, imageSHA: c.ImageSHA256, devices: devices, guestDevices: guestDevices, partition: partition, artifacts: artifacts, image: image}, nil
+		return &Staged{peer: peer, conn: conn, birth: birth, directory: directory, limits: limits, stageSHA: c.StageSHA256, imageSHA: c.ImageSHA256, devices: devices, guestDevices: guestDevices, partition: partition, artifacts: artifacts, image: image, host: host}, nil
 	}
 }
 func pidLive(fd int) bool {
@@ -350,7 +355,7 @@ func ExecLauncher() error {
 	}
 	if len(os.Args) == 2 && os.Args[1] == "--probe-nspawn-version" {
 		var st unix.Stat_t
-		if unix.Fstat(3, &st) != nil || st.Uid != 0 || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0022 != 0 || unix.CloseRange(4, ^uint(0), unix.CLOSE_RANGE_CLOEXEC) != nil {
+		if unix.Fstat(3, &st) != nil || st.Uid != 0 || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0022 != 0 || unix.CloseRange(3, ^uint(0), unix.CLOSE_RANGE_CLOEXEC) != nil {
 			return ErrCapsule
 		}
 		return syscall.Exec("/proc/self/fd/3", []string{"systemd-nspawn", "--version"}, []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"})
@@ -381,7 +386,7 @@ func ExecLauncher() error {
 	if e != nil {
 		return e
 	}
-	if unix.CloseRange(4, ^uint(0), unix.CLOSE_RANGE_CLOEXEC) != nil {
+	if unix.CloseRange(3, ^uint(0), unix.CLOSE_RANGE_CLOEXEC) != nil {
 		return ErrCapsule
 	}
 	return syscall.Exec("/proc/self/fd/3", argv, []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C", "SYSTEMD_NSPAWN_UNIFIED_HIERARCHY=1", "SYSTEMD_NSPAWN_USE_CGNS=0"})

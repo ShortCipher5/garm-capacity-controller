@@ -10,6 +10,19 @@ import (
 
 const privateAdminSample = `{"type":"sync","status_code":200,"metadata":{"api_version":"1.0","public":false,"auth":"trusted","auth_user_method":"unix","auth_user_name":"root","config":{"user.comment":"fixture"},"environment":{"server_version":"6.0.4","server_clustered":false,"addresses":[]}}}`
 
+func TestCapsuleAdminReportRequiresMappedHostOwner(t *testing.T) {
+	mapped := strings.Replace(privateAdminSample, `"auth_user_name":"root"`, `"auth_user_name":"uid=65534"`, 1)
+	if checkReportedPrivateAdmin([]byte(mapped), true) != nil ||
+		checkReportedPrivateAdminV2([]byte(mapped)) == nil ||
+		checkReportedPrivateAdmin([]byte(privateAdminSample), true) == nil {
+		t.Fatal("capsule and legacy credentials crossed scopes")
+	}
+	missingConfig := strings.Replace(mapped, `"config":{"user.comment":"fixture"},`, "", 1)
+	if checkReportedPrivateAdmin([]byte(missingConfig), true) == nil {
+		t.Fatal("mapped user with a filtered config was trusted")
+	}
+}
+
 func TestReportedPrivateAdminV2(t *testing.T) {
 	for _, raw := range []string{
 		privateAdminSample,

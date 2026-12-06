@@ -22,9 +22,11 @@ type adminSurface struct {
 }
 
 type confinement struct {
-	mu      sync.Mutex
-	surface adminSurface
-	failed  bool
+	mu            sync.Mutex
+	surface       adminSurface
+	failed        bool
+	startupDigest string
+	owner         startupOwnerRecord
 }
 
 func (r *Running) checkLocalConfinement(ctx context.Context) error {

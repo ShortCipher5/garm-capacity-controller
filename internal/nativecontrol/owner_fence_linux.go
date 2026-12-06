@@ -95,7 +95,8 @@ func (o *executionOwner) verifyLiveOwnerSurface(parent context.Context) (nativea
 	if ctx.Err() != nil {
 		return nativeapi.Identity{}, ErrControl
 	}
-	if o.epoch.scope.valid() && !o.holdsOwnerEpochScope(o.epoch.scope) {
+	if o.epoch.scope.valid() && (!o.holdsOwnerEpochScope(o.epoch.scope) ||
+		!o.api.MatchesCapsuleOwner(o.epoch.incarnation, o.epoch.scope.scopeHash())) {
 		o.fence()
 		return nativeapi.Identity{}, ErrControl
 	}

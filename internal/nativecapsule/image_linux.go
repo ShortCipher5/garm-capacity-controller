@@ -9,24 +9,36 @@ import (
 	"path/filepath"
 	"strconv"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeimage"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativezfs"
 	"golang.org/x/sys/unix"
 )
 
-const runtimeImageRoot = "/run/garm-capsule-image/root"
+const runtimeImageRoot = "/run/garm/image/root"
 
 // RuntimeImage holds the read-only loop device and mount of the reviewed
 // runtime image. Only the trusted owner opens the block device, before the
 // device filter is installed. None of these descriptors reaches nspawn.
 type RuntimeImage struct {
-	backing *os.File
-	loop    *os.File
-	root    *os.File
-	fileID  unix.Stat_t
-	device  uint64
-	inode   uint64
-	mountID uint64
-	sha256  string
+	backing        *os.File
+	loop           *os.File
+	root           *os.File
+	fileID         unix.Stat_t
+	device         uint64
+	inode          uint64
+	mountID        uint64
+	sha256         string
+	manifestSHA256 string
+}
+
+// VerifyInventory joins the reviewed manifest to this exact mounted image.
+// The same kernel backing must remain held throughout the read.
+func (i *RuntimeImage) VerifyInventory(ctx context.Context, manifestPath, manifestSHA256 string) error {
+	if !i.check() || i.manifestSHA256 != "" || nativeimage.CheckMountedRuntime(ctx, runtimeImageRoot, manifestPath, manifestSHA256) != nil || !i.check() {
+		return ErrCapsule
+	}
+	i.manifestSHA256 = manifestSHA256
+	return nil
 }
 
 // PrepareRuntimeImage never adopts an old loop or mount. The host artifact
@@ -48,7 +60,7 @@ func PrepareRuntimeImage(ctx context.Context, artifacts nativezfs.HostArtifactRo
 		}
 	}()
 	if unix.Fstat(int(backing.Fd()), &image.fileID) != nil ||
-		secure("/run", true) != nil || os.Mkdir(filepath.Dir(runtimeImageRoot), 0700) != nil ||
+		secure("/run/garm", true) != nil || os.Mkdir(filepath.Dir(runtimeImageRoot), 0700) != nil ||
 		os.Mkdir(runtimeImageRoot, 0700) != nil || syncDir(filepath.Dir(runtimeImageRoot)) != nil {
 		return nil, ErrCapsule
 	}
