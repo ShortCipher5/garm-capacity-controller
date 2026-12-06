@@ -106,7 +106,14 @@ func prepareSignedObserverPressureWithStartupIdentities(ctx context.Context, con
 	if err != nil {
 		return nil, err
 	}
-	if base == nil || !base.pressure.live() || ctx.Err() != nil {
+	return prepareSignedObserverPressureStartupFromDormant(ctx, base)
+}
+
+// Bind the ordinary loaded TLS and SSH identities to the exact claims in
+// the already prepared launch, without reopening the configuration path.
+func prepareSignedObserverPressureStartupFromDormant(ctx context.Context, base *dormantObserverPressureLaunch) (*preparedSignedObserverPressureLaunch, error) {
+	bad := gatewayrpc.ErrConfiguration
+	if ctx == nil || ctx.Err() != nil || base == nil || !base.pressure.live() {
 		return nil, bad
 	}
 	owner, release, ok := base.pressure.ownerContext(ctx)
@@ -138,7 +145,13 @@ func runExplicitSignedObserverPressure(shutdown context.Context, configPath stri
 	if err != nil {
 		return err
 	}
-	if launch == nil {
+	return servePreparedSignedObserverPressure(shutdown, launch, listener)
+}
+
+// Both dormant preparation routes must pass the same identity checks before
+// calling this serving boundary. Keep caller-supplied listeners disallowed.
+func servePreparedSignedObserverPressure(shutdown context.Context, launch *preparedSignedObserverPressureLaunch, listener net.Listener) error {
+	if listener != nil || launch == nil || launch.base == nil {
 		return gatewayrpc.ErrConfiguration
 	}
 	owner, release, ok := launch.base.pressure.ownerContext(shutdown)
