@@ -90,7 +90,7 @@ func watchProof(parent context.Context, reader *os.File, expires time.Time) (con
 		return nil, nil, ErrLifetime
 	}
 	state := &proofState{expires: last}
-	authority := observerlease.With(ctx, state.live)
+	authority := observerlease.WithWindow(ctx, state.remaining)
 	go func() {
 		for {
 			next, err := readProof(reader, last, last)
@@ -137,10 +137,17 @@ func (s *proofState) currentLocked() bool {
 	return !s.withdrawn
 }
 
-func (s *proofState) live() bool {
+func (s *proofState) remaining() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.currentLocked()
+	now, err := proofClock()
+	if err != nil || now >= s.expires {
+		s.withdrawn = true
+	}
+	if s.withdrawn {
+		return 0
+	}
+	return time.Duration(s.expires - now)
 }
 
 func (s *proofState) renew(next int64) bool {

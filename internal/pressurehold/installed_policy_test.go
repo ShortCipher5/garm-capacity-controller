@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/observerlease"
+	"github.com/mattn/go-sqlite3"
 )
 
 func TestInstalledPressureHoldNeedsUninterruptedRecoveryAfterHold(t *testing.T) {
@@ -142,5 +143,80 @@ func TestInstalledRecoveryCannotClearHoldAfterLeaseExpiry(t *testing.T) {
 	}
 	if err := p.Recover(ctx, 1, strings.Repeat("a", 64), healthy); err == nil {
 		t.Fatal("retry reused a healthy window after authority loss")
+	}
+}
+
+func TestGuardedRecoveryDoesNotWaitForSQLiteCommitReadLock(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "rollback-journal.db")
+	db, err := sql.Open("sqlite3", path+"?_journal_mode=DELETE&_busy_timeout=1000&_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	store, err := Open(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, high, now := pressureWindowFixture()
+	p, err := NewInstalledPolicy(store, id.Host, State{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range high {
+		if err := p.Observe(ctx, &r, r.ObservedAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 1; i <= 4; i++ {
+		at := now.Add(time.Duration(i) * 30 * time.Second)
+		hash := sha256.Sum256([]byte(fmt.Sprint(i)))
+		r := PressureReceipt{id, at, hex.EncodeToString(hash[:]), 0, 0, true, true}
+		if err := p.Observe(ctx, &r, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reader, err := sql.Open("sqlite3", path+"?_journal_mode=DELETE&_busy_timeout=1000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	readTx, err := reader.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readTx.Rollback()
+	var snapshot int
+	if err := readTx.QueryRowContext(ctx, "SELECT COUNT(*) FROM advisory_pressure_hold_v1").Scan(&snapshot); err != nil || snapshot != 1 {
+		t.Fatalf("separate reader did not observe latched state: %d, %v", snapshot, err)
+	}
+	// The reader permits BEGIN IMMEDIATE and INSERT, but denies the
+	// exclusive lock COMMIT requires. Release it only after proof expires.
+	expiry := time.Now().Add(350 * time.Millisecond)
+	lease := observerlease.WithWindow(ctx, func() time.Duration { return time.Until(expiry) })
+	release := make(chan error, 1)
+	go func() {
+		time.Sleep(time.Until(expiry) + 100*time.Millisecond)
+		release <- readTx.Rollback()
+	}()
+	err = p.Recover(lease, 1, strings.Repeat("a", 64), now.Add(2*time.Minute))
+	var sqliteErr sqlite3.Error
+	if !errors.As(err, &sqliteErr) || sqliteErr.Code != sqlite3.ErrBusy {
+		t.Fatalf("guarded recovery waited for reader instead of refusing: %v", err)
+	}
+	if lease.Err() != nil {
+		t.Fatalf("Go cancellation cannot prove this test: %v", lease.Err())
+	}
+	if err := <-release; err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Current(ctx, id.Host)
+	if err != nil || !st.Held || st.Revision != 1 {
+		t.Fatalf("busy commit cleared the durable hold: %+v, %v", st, err)
+	}
+	var timeout int
+	if err := db.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&timeout); err != nil || timeout != 1000 {
+		t.Fatalf("ordinary connection timeout not restored: %d, %v", timeout, err)
 	}
 }

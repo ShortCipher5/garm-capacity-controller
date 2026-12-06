@@ -6,11 +6,13 @@ package observerlease
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 var ErrExpired = errors.New("installed observation authority expired")
 
 type key struct{}
+type windowKey struct{}
 type Guard func() bool
 
 // With adds a final freshness test. The existing cancellation and any earlier
@@ -44,3 +46,32 @@ func Check(ctx context.Context) error {
 }
 
 func Live(ctx context.Context) bool { return Check(ctx) == nil }
+
+// WithWindow attaches the trusted local time left in the same lease. It also
+// installs a normal withdrawal guard and never extends an inherited window.
+func WithWindow(ctx context.Context, remaining func() time.Duration) context.Context {
+	prior, _ := ctx.Value(windowKey{}).(func() time.Duration)
+	left := func() time.Duration {
+		if remaining == nil {
+			return 0
+		}
+		now := remaining()
+		if prior != nil {
+			return min(now, prior())
+		}
+		return now
+	}
+	return context.WithValue(With(ctx, func() bool { return left() > 0 }), windowKey{}, left)
+}
+
+// CheckHeadroom requires extra time at a commit edge when the installed
+// owner supplies a measurable lease window. Other guards still have to pass.
+func CheckHeadroom(ctx context.Context, minimum time.Duration) error {
+	if err := Check(ctx); err != nil {
+		return err
+	}
+	if remaining, ok := ctx.Value(windowKey{}).(func() time.Duration); ok && remaining() <= minimum {
+		return ErrExpired
+	}
+	return nil
+}
