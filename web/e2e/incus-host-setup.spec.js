@@ -560,14 +560,16 @@ async function sendBridge(panel, action) {
 
 test("Add Server separates reviewed bridge package install from Incus setup and receipt",async({page})=>{
   const calls=[];
-  let advertised="true", receipts=0;
+  let advertised="true", receipts=0, legacyHold=false;
   await page.route("**/admin/api/v1/incus-setup",route=>{
     const request=route.request();
     expect(request.headers().authorization).toBe("Bearer "+token);
-    if(request.method()==="GET")return route.fulfill({json:{targets:[{...target,bridge_apply_configured:advertised}]}});
+    if(request.method()==="GET")return route.fulfill({json:{targets:[{...target,bridge_apply_configured:advertised,unresolved_installation_hold:legacyHold}]}});
     const body=request.postDataJSON();calls.push(body);
     const target_id=target.target_id;
     switch(body.action) {
+      case "inspect":return route.fulfill({json:{target_id,review_digest:digest,unresolved_installation_hold:legacyHold,
+        report:{outcome:"observed",state:"pristine",placement_eligible:false}}});
       case "bridge_review":return route.fulfill({json:{target_id,bridge_plan:bridgePlan()}});
       case "bridge_apply":return route.fulfill({status:202,json:{target_id,bridge_result:{status:"pending"}}});
       case "bridge_receipt":return ++receipts===1
@@ -594,12 +596,19 @@ test("Add Server separates reviewed bridge package install from Incus setup and 
   await sendBridge(setup,"Check bridge package receipt without installing");
   await expect(bridge.getByRole("status")).toContainText("may be pending");
   await sendBridge(setup,"Check bridge package receipt without installing");
-  await expect(bridge.getByRole("status")).toContainText("Inspect the host again");
+  await expect(bridge.getByRole("status")).toContainText("Reload target status, then inspect the host");
   await expect(bridge).not.toContainText("c".repeat(64));
+  legacyHold=true;
+  await sendBridge(setup,"Load targets and installation status");
+  await expect(setup.getByText(/Last installation: Held/)).toBeVisible();
+  await inspect(setup);
+  await expect(setup.getByRole("heading",{name:"Read-only host observation"})).toBeVisible();
+  await expect(setup.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
   expect(calls).toEqual([
     {target_id:target.target_id,action:"bridge_review"},
     {target_id:target.target_id,action:"bridge_apply",review_digest:bridgeDigest,confirm_install:true},
     ...Array.from({length:2},()=>({target_id:target.target_id,action:"bridge_receipt"})),
+    {target_id:target.target_id,action:"inspect"},
   ]);
 });
 
