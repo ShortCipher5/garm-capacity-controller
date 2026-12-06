@@ -38,6 +38,21 @@ func (h *Handler) SetOnboarding(manager *onboarding.Manager, token string) error
 	h.onboardingProbe = allowProbe
 	return nil
 }
+
+// EnableGuidedOnboarding is startup-only, after explicit management and
+// feature schema installation. Probes alone can never enable enrollment.
+func (h *Handler) EnableGuidedOnboarding(ctx context.Context) error {
+	if h == nil || !h.management || !h.onboardingProbe || h.onboarding == nil || h.onboarding.Connections() == nil {
+		return ErrConfiguration
+	}
+	ready, err := h.store.GuidedOnboardingSchemaInstalled(ctx)
+	if err != nil || !ready {
+		return ErrConfiguration
+	}
+	h.guidedOnboarding = true
+	return nil
+}
+
 func (h *Handler) serveOnboarding(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	fail := func(status int, message string) {

@@ -132,6 +132,7 @@ type Handler struct {
 	sshHash                     [32]byte
 	onboarding                  *onboarding.Manager
 	onboardingProbe             bool
+	guidedOnboarding            bool
 	onboardingHash              [32]byte
 	runnerDiskHealth            RunnerDiskHealthSource
 	ciHealth                    atomic.Pointer[CIHealthSnapshot]

@@ -23,12 +23,36 @@ type onboardingProfileConfiguration struct {
 	TLS                securefiles.TLSFiles `json:"tls"`
 }
 type onboardingConfiguration struct {
-	Targets  map[string]onboardingProfileConfiguration `json:"connection_targets,omitempty"`
-	Profiles map[string]onboardingProfileConfiguration `json:"profiles"`
+	GuidedEnrollment bool                                      `json:"guided_host_enrollment,omitempty"`
+	Targets          map[string]onboardingProfileConfiguration `json:"connection_targets,omitempty"`
+	Profiles         map[string]onboardingProfileConfiguration `json:"profiles"`
 }
 
 func newOnboardingControl(config *adminConfiguration, store *admission.SQLiteStore) (*onboarding.Manager, func(), error) {
 	noop := func() {}
+	guided := config != nil && config.IncusOnboarding != nil && config.IncusOnboarding.GuidedEnrollment
+	if guided && (store == nil || !config.EnableExperimentalManagement || !config.EnableExperimentalOnboardingProbes ||
+		len(config.IncusOnboarding.Targets) == 0) {
+		return nil, noop, adminview.ErrConfiguration
+	}
+	if store != nil {
+		ctx := context.Background()
+		if guided {
+			if err := store.InitializeGuidedOnboarding(ctx); err != nil {
+				return nil, noop, err
+			}
+		} else {
+			installed, err := store.GuidedOnboardingSchemaInstalled(ctx)
+			if err != nil {
+				return nil, noop, err
+			}
+			if installed {
+				if err := store.RevalidateConnectedEnrollmentTargets(ctx, func(admission.Connection, string) bool { return false }); err != nil {
+					return nil, noop, err
+				}
+			}
+		}
+	}
 	// Every startup is a new authority-policy epoch, including withdrawing all
 	// dynamic targets or disabling onboarding entirely.
 	if store != nil {
@@ -105,9 +129,15 @@ func newOnboardingControl(config *adminConfiguration, store *admission.SQLiteSto
 				return nil, noop, adminview.ErrConfiguration
 			}
 			checked.Close()
-			targets[id] = onboarding.ConnectionTarget{Endpoint: target.Endpoint, Project: target.Project, ExpectedKey: target.ServerKeySHA256, Factory: func(c admission.Connection) (onboarding.Observer, func(), error) {
+			pool := ""
+			if guided {
+				pool = target.StoragePool
+			}
+			targets[id] = onboarding.ConnectionTarget{Endpoint: target.Endpoint, Project: target.Project, ExpectedKey: target.ServerKeySHA256, StoragePool: pool, Factory: func(c admission.Connection) (onboarding.Observer, func(), error) {
 				configured := target
 				configured.ServerKeySHA256 = c.ServerKeySHA256
+				// Read-only discovery may show a configured pool even when the
+				// guided enrollment policy itself is not enabled.
 				if c.Endpoint != configured.Endpoint || c.Project != configured.Project {
 					return nil, nil, adminview.ErrConfiguration
 				}

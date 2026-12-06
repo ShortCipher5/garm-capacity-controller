@@ -438,6 +438,9 @@ func checkStaticConfig(c configuration, provision bool) error {
 		return fail()
 	}
 	if a.IncusOnboarding != nil {
+		if a.IncusOnboarding.GuidedEnrollment && (!a.EnableExperimentalManagement || !a.EnableExperimentalOnboardingProbes || len(a.IncusOnboarding.Targets) == 0) {
+			return fail()
+		}
 		if (len(a.IncusOnboarding.Profiles) == 0 && len(a.IncusOnboarding.Targets) == 0) || len(a.IncusOnboarding.Profiles) > 32 || len(a.IncusOnboarding.Targets) > 32 {
 			return fail()
 		}

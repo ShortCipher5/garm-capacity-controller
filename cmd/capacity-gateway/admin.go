@@ -258,7 +258,13 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 			cleanup()
 			return nil, noop, err
 		}
-	} else if config.EnableExperimentalOnboardingProbes {
+		if config.IncusOnboarding.GuidedEnrollment {
+			if err := handler.EnableGuidedOnboarding(context.Background()); err != nil {
+				cleanup()
+				return nil, noop, err
+			}
+		}
+	} else if config.EnableExperimentalOnboardingProbes || (config.IncusOnboarding != nil && config.IncusOnboarding.GuidedEnrollment) {
 		cleanup()
 		return nil, noop, adminview.ErrConfiguration
 	}
