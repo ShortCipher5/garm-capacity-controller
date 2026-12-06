@@ -89,6 +89,10 @@ func (j *Journal) capturePoolReceipt(ctx context.Context, intent Intent, hash, e
 // Repository-kind intents target the repository subresource, explicitly recording
 // operation=create_disabled_pool; this shares the existing global stop barrier.
 func (m *Manager) CreateDisabledPool(ctx context.Context, requestID, repositoryID, expected string, spec garmapi.DisabledPoolSpec, reason string) (StagedPool, error) {
+	return m.createDisabledPool(ctx, requestID, repositoryID, expected, spec, reason, nil)
+}
+
+func (m *Manager) createDisabledPool(ctx context.Context, requestID, repositoryID, expected string, spec garmapi.DisabledPoolSpec, reason string, beforePost func(context.Context) error) (StagedPool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := m.enter(ctx); err != nil {
@@ -140,6 +144,16 @@ func (m *Manager) CreateDisabledPool(ctx context.Context, requestID, repositoryI
 		return decodeRecorded(replayed)
 	}
 	result := StagedPool{Protocol: protocol, ProviderName: owned.ProviderName, ManagementIdentity: m.remote.ManagementIdentity(), JournalLineage: m.journal.Lineage(), RequestID: requestID, RepositoryID: repositoryID, SpecFingerprint: garmapi.DisabledPoolSpecFingerprint(owned), RouteRequired: true}
+	if beforePost != nil {
+		if err := beforePost(ctx); err != nil || ctx.Err() != nil {
+			persist, finish := context.WithTimeout(context.Background(), 5*time.Second)
+			defer finish()
+			if m.journal.finish(persist, requestID, "rejected", encoded(result)) != nil {
+				return StagedPool{}, ErrOutcomeUnknown
+			}
+			return StagedPool{}, garmapi.ErrManagementNotDispatched
+		}
+	}
 	receipt, remoteErr := remote.PostDisabledRepoPool(ctx, repositoryID, expected, owned)
 	if receipt.PoolID() != "" {
 		result.PoolID = receipt.PoolID()
