@@ -91,7 +91,7 @@ func (m *ManagementClient) MatchesValidatedDisabledPoolPost(r DisabledPoolReceip
 }
 
 func (m *ManagementClient) DisabledPoolCreationEnabled() bool {
-	return m.writes && (m.disabledPoolCreation || m.stockDisabledPoolCreation)
+	return m != nil && (m.stockStageSpecFingerprint != "" || m.writes && (m.disabledPoolCreation || m.stockDisabledPoolCreation))
 }
 
 // PostDisabledRepoPool is deliberately separate from readback so the caller can
@@ -101,7 +101,11 @@ func (m *ManagementClient) PostDisabledRepoPool(ctx context.Context, repo, expec
 		return DisabledPoolReceipt{}, ErrManagementNotDispatched
 	}
 	defer m.mu.Unlock()
-	if !m.writes || (spec.TemplateID == 0 && !m.disabledPoolCreation) ||
+	if m.stockStageSpecFingerprint != "" {
+		if spec.TemplateID == 0 || DisabledPoolSpecFingerprint(spec) != m.stockStageSpecFingerprint {
+			return DisabledPoolReceipt{}, ErrManagementDisabled
+		}
+	} else if !m.writes || (spec.TemplateID == 0 && !m.disabledPoolCreation) ||
 		(spec.TemplateID > 0 && !m.stockDisabledPoolCreation) {
 		return DisabledPoolReceipt{}, ErrManagementDisabled
 	}

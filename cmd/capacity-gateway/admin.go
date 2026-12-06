@@ -59,8 +59,10 @@ type adminConfiguration struct {
 	IncusOnboarding                    *onboardingConfiguration   `json:"incus_onboarding,omitempty"`
 	EnableExperimentalOnboardingProbes bool                       `json:"-"`
 	onboardingRuntime                  *onboarding.Manager
-	GarmManagement                     *garmManagementConfiguration `json:"garm_management,omitempty"`
-	EnableExperimentalGarmManagement   bool                         `json:"-"`
+	GarmManagement                     *garmManagementConfiguration  `json:"garm_management,omitempty"`
+	Tier2StockStage                    *tier2StockStageConfiguration `json:"guided_stock_pool_stage,omitempty"`
+	tier2StockStageRuntime             *tier2StockStageRuntime
+	EnableExperimentalGarmManagement   bool `json:"-"`
 	garmRuntime                        adminview.GarmManager
 	EnableExperimentalManagement       bool                 `json:"-"`
 	Listen                             string               `json:"listen"`
@@ -95,7 +97,7 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 		}
 		return nil, noop, nil
 	}
-	if !nativeRegistrationModeAllowed(config) || !validGuidedDormantLinkage(config) {
+	if _, ok := tier2StockStagePin(config); !ok || !nativeRegistrationModeAllowed(config) || !validGuidedDormantLinkage(config) {
 		return nil, noop, adminview.ErrConfiguration
 	}
 	host, _, err := net.SplitHostPort(config.Listen)
@@ -262,6 +264,13 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 			if err := handler.EnableGuidedOnboarding(context.Background()); err != nil {
 				cleanup()
 				return nil, noop, err
+			}
+			if config.Tier2StockStage != nil {
+				runtime := config.tier2StockStageRuntime
+				if runtime == nil || handler.ConfigureReviewedTier2StockStaging(runtime.target, runtime.stager, runtime.checkEnrollment) != nil {
+					cleanup()
+					return nil, noop, adminview.ErrConfiguration
+				}
 			}
 			if scope := config.IncusOnboarding.DormantLinkage; scope != nil {
 				target := config.IncusOnboarding.Targets[scope.CredentialRef]

@@ -130,6 +130,9 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 			if s.targets[id].Bridge != nil {
 				view["bridge_apply_configured"] = true
 			}
+			if h.tier2StockStage != nil && h.tier2StockStage.target == id {
+				view["stock_stage_target"] = id
+			}
 			if h.tier2Linkage != nil && h.tier2LinkageTarget == id {
 				view["dormant_linkage_target"] = id
 				workflow.Linkage = incusSetupWorkflowStep{"review_required", "A management credential must review the enrolled host and the exact disabled pool."}

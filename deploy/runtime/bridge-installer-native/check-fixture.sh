@@ -1,0 +1,41 @@
+#!/bin/sh
+# Read-only review of one pinned Debian source, and no installed dpkg runs.
+set -eu
+[ "$#" -eq 1 ] || { echo "usage: check-fixture.sh /path/to/dpkg_1.22.22.tar.xz" >&2; exit 2; }
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+archive=$(realpath -- "$1")
+expected=d5ea9f132deec8030b50ab2a02ade2b49f0c7a195805a302c8301156fe833a57
+sum=$(sha256sum < "$archive")
+[ "${sum%% *}" = "$expected" ] || { echo "reviewed source checksum mismatch" >&2; exit 1; }
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+cd -- "$tmp"
+tar --no-same-owner --no-same-permissions -xJf "$archive"
+cd dpkg-1.22.22
+patch --batch --forward --fuzz=0 -p1 < "$here/dpkg-1.22.22-prestate-stage.patch"
+cp -- "$here/prestate-guard.h" lib/dpkg/prestate-guard.h
+# Compile the exact patched translation units with fixture-only config.
+# Do not link an installer or run dpkg. No full build/installed manifest
+# is claimed from these synthetic Platform macros.
+cat > config.h <<'CONFIG'
+#define _GNU_SOURCE 1
+#define HAVE_C_VARARRAYS 1
+#define HAVE_OFFSETOF 1
+#define HAVE_VA_COPY 1
+#define HAVE_STRERROR 1
+#define HAVE_STRSIGNAL 1
+#define HAVE_SCANDIR 1
+#define HAVE_ALPHASORT 1
+#define LIBDPKG_VOLATILE_API 1
+#define PACKAGE "dpkg"
+#define PACKAGE_VERSION "1.22.22-synthetic-only"
+#define PACKAGE_RELEASE "synthetic-only"
+#define ADMINDIR "/nonexistent/garm-synthetic"
+CONFIG
+cc -DGARM_BRIDGE_PRESTATE_STAGE -I. -Ilib -Ilib/compat -c lib/dpkg/dbmodify.c -o ../dbmodify.o
+cc -DGARM_BRIDGE_PRESTATE_STAGE -I. -Ilib -Ilib/compat -Isrc/main -Isrc/common -c src/main/main.c -o ../main.o
+cd ..
+# Compile the standalone guard and fixture. No Debian installer, dpkg, or package
+# tool executes; any file writes below are disposable synthetic fixtures.
+cc -std=c11 -O2 -Wall -Wextra -Werror "$here/prestate-guard.c" "$here/prestate-guard-fixture.c" -lcrypto -o guard-fixture
+./guard-fixture

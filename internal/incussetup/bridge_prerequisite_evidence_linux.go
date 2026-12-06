@@ -16,7 +16,7 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-const bridgePrerequisiteWorkerProtocol = "garm-dpkg-qualified-prerequisite/v1"
+const bridgePrerequisiteWorkerProtocol = "garm-dpkg-qualified-prerequisite/v2"
 const bridgePrerequisiteWorkerLimit = 4 << 10
 const bridgePrerequisiteWorkerMaxAge = 30 * time.Second
 
@@ -29,6 +29,7 @@ var ErrBridgePrerequisiteEvidence = errors.New("qualified bridge prerequisite ev
 // their qualification from a success bit or construct a signing key.
 type BridgePrerequisiteWorkerTrust struct {
 	PublicKey             ed25519.PublicKey
+	MachineIDSHA256       string
 	WorkerSourceCommit    string
 	WorkerArtifactSHA256  string
 	WorkerIsolationSHA256 string
@@ -42,6 +43,7 @@ type BridgePrerequisiteWorkerTrust struct {
 type BridgePrerequisiteWorkerStatement struct {
 	Protocol              string             `json:"protocol"`
 	HostSHA256            string             `json:"host_sha256"`
+	MachineIDSHA256       string             `json:"machine_id_sha256"`
 	ObservationNonce      string             `json:"observation_nonce"`
 	InputSHA256           string             `json:"input_sha256"`
 	ArchiveSHA256         string             `json:"archive_sha256"`
@@ -81,21 +83,23 @@ func (r BridgeDependencyReview) PrerequisiteHostSHA256(now time.Time) (string, b
 // does not hold apt's locks, install anything, permit a retry or authorize
 // enrollment. Zero values cannot freeze a plan. No JSON import can create it.
 type BridgePrerequisiteEvidence struct {
-	review        BridgeDependencyReview
-	packageRow    BridgeDependencyPackage
-	acceptedAt    time.Time
-	observedAt    time.Time
-	expiresAt     time.Time
-	statusSHA256  string
-	witnessSHA256 string
+	review          BridgeDependencyReview
+	packageRow      BridgeDependencyPackage
+	acceptedAt      time.Time
+	observedAt      time.Time
+	expiresAt       time.Time
+	machineIDSHA256 string
+	statusSHA256    string
+	witnessSHA256   string
 }
 
 func (e BridgePrerequisiteEvidence) Current(now time.Time) bool {
 	return e.review.current(now) && bridgeReviewTimeWithin(now, e.acceptedAt, e.expiresAt) &&
-		bridgeCanonicalSHA256(e.statusSHA256) && bridgeCanonicalSHA256(e.witnessSHA256)
+		bridgeCanonicalSHA256(e.machineIDSHA256) && bridgeCanonicalSHA256(e.statusSHA256) && bridgeCanonicalSHA256(e.witnessSHA256)
 }
 
 func (e BridgePrerequisiteEvidence) InputSHA256() string              { return e.review.input.DocumentSHA256() }
+func (e BridgePrerequisiteEvidence) MachineIDSHA256() string          { return e.machineIDSHA256 }
 func (e BridgePrerequisiteEvidence) StatusSHA256() string             { return e.statusSHA256 }
 func (e BridgePrerequisiteEvidence) WitnessSHA256() string            { return e.witnessSHA256 }
 func (e BridgePrerequisiteEvidence) Package() BridgeDependencyPackage { return e.packageRow }
@@ -115,7 +119,8 @@ func verifyBridgePrerequisiteEvidenceAt(ctx context.Context, review BridgeDepend
 	if ctx == nil || ctx.Err() != nil || clock == nil || len(signedWorker) == 0 || len(signedWorker) > bridgePrerequisiteWorkerLimit ||
 		len(trust.PublicKey) != ed25519.PublicKeySize || bytes.Equal(trust.PublicKey, make([]byte, ed25519.PublicKeySize)) ||
 		!bridgeDPKGWorkerSourceCommit(trust.WorkerSourceCommit) ||
-		!bridgeCanonicalSHA256(trust.WorkerArtifactSHA256) || !bridgeCanonicalSHA256(trust.WorkerIsolationSHA256) {
+		!bridgeCanonicalSHA256(trust.WorkerArtifactSHA256) || !bridgeCanonicalSHA256(trust.WorkerIsolationSHA256) ||
+		!bridgeCanonicalSHA256(trust.MachineIDSHA256) {
 		return none, ErrBridgePrerequisiteEvidence
 	}
 	start := clock()
@@ -137,7 +142,7 @@ func verifyBridgePrerequisiteEvidenceAt(ctx context.Context, review BridgeDepend
 		return none, ErrBridgePrerequisiteEvidence
 	}
 	p := review.input.Package()
-	if s.Protocol != bridgePrerequisiteWorkerProtocol || s.HostSHA256 != host ||
+	if s.Protocol != bridgePrerequisiteWorkerProtocol || s.HostSHA256 != host || s.MachineIDSHA256 != trust.MachineIDSHA256 ||
 		s.ObservationNonce != review.host.ObservationNonce || s.InputSHA256 != review.input.DocumentSHA256() || s.ArchiveSHA256 != p.SHA256 ||
 		s.WorkerSourceCommit != trust.WorkerSourceCommit || s.WorkerArtifactSHA256 != trust.WorkerArtifactSHA256 ||
 		s.WorkerIsolationSHA256 != trust.WorkerIsolationSHA256 || s.NativeArchitecture != review.host.NativeArchitecture ||
@@ -174,7 +179,7 @@ func verifyBridgePrerequisiteEvidenceAt(ctx context.Context, review BridgeDepend
 	}
 	witnessSHA := sha256.Sum256(canonical)
 	out := BridgePrerequisiteEvidence{review: review, packageRow: row, acceptedAt: start, observedAt: reaped, expiresAt: expires,
-		statusSHA256: s.StatusSHA256, witnessSHA256: hex.EncodeToString(witnessSHA[:])}
+		machineIDSHA256: s.MachineIDSHA256, statusSHA256: s.StatusSHA256, witnessSHA256: hex.EncodeToString(witnessSHA[:])}
 	if scope.Err() != nil || !out.Current(clock()) {
 		return none, ErrBridgePrerequisiteEvidence
 	}

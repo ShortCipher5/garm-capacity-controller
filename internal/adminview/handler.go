@@ -135,6 +135,7 @@ type Handler struct {
 	guidedOnboarding            bool
 	tier2Linkage                *Tier2DormantLinkage
 	tier2LinkageTarget          string
+	tier2StockStage             *tier2StockStageControl
 	onboardingHash              [32]byte
 	runnerDiskHealth            RunnerDiskHealthSource
 	ciHealth                    atomic.Pointer[CIHealthSnapshot]
@@ -248,6 +249,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/admin/api/v1/inventory-key-rotation" {
 		h.serveManagedRotation(w, r)
+		return
+	}
+	if r.URL.Path == tier2StockStageReviewPath || r.URL.Path == tier2StockStageConfirmPath || r.URL.Path == tier2StockStageStatusPath {
+		h.serveReviewedTier2StockStage(w, r)
 		return
 	}
 	if r.URL.Path == "/admin/api/v1/incus-setup/link/review" || r.URL.Path == "/admin/api/v1/incus-setup/link/confirm" {

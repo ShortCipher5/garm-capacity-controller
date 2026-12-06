@@ -28,7 +28,7 @@ func (s StockRegistrationReadbackScope) valid() bool {
 // PermitsStockRegistrationReadback checks only installed local configuration;
 // it is not proof of the remote controller or repository identity.
 func (m *ManagementClient) PermitsStockRegistrationReadback(repositoryID string) bool {
-	return m != nil && m.client != nil && !m.writes && !m.disabledPoolCreation && !m.stockDisabledPoolCreation &&
+	return m != nil && m.client != nil && !m.writes && !m.disabledPoolCreation && !m.stockDisabledPoolCreation && m.stockStageSpecFingerprint == "" &&
 		m.managedSource == nil && m.managedIdentity == "" && m.repositories[repositoryID]
 }
 

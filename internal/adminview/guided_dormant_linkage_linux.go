@@ -45,16 +45,16 @@ func (h *Handler) ConfigureGuidedDormantLinkage(scope GuidedDormantLinkageScope,
 	authorize := func(r *http.Request) (string, bool) {
 		return scope.Actor, h.management && adminAuthenticated(r, h.writeHash) && sameOrigin(r)
 	}
-	resolve := func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, *garmmanagement.Tier2DormantPoolLinker, error) {
+	resolve := func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, *garmmanagement.Tier2DormantPoolLinker, tier2LinkGroupState, error) {
 		var empty admission.Tier2LinkEnrollmentRef
 		e, err := h.store.ActiveConnectedHostEnrollment(ctx, scope.HostID)
 		if err != nil || e.ConnectionID != scope.ConnectionID || e.StoragePool != storagePool {
-			return empty, nil, admission.ErrTier2LinkManual
+			return empty, nil, "", admission.ErrTier2LinkManual
 		}
 		c, err := h.store.Connection(ctx, e.ConnectionID)
 		if err != nil || c.State != "approved" || c.Project != scope.Project || c.Endpoint != endpoint ||
 			c.CredentialRef != scope.CredentialRef || c.Revision != e.ConnectionRevision {
-			return empty, nil, admission.ErrTier2LinkConflict
+			return empty, nil, "", admission.ErrTier2LinkConflict
 		}
 		ref := admission.Tier2LinkEnrollmentRef{
 			ID: e.ID, HostID: e.HostID, ReviewID: e.ReviewID, ReviewRevision: e.ReviewRevision,
@@ -65,15 +65,20 @@ func (h *Handler) ConfigureGuidedDormantLinkage(scope GuidedDormantLinkageScope,
 			Enrollment: ref, GroupID: scope.GroupID, GroupPolicyRevision: scope.GroupRevision,
 			Stock: admission.Tier2LinkStockPins{RepositoryID: stage.RepositoryID, PoolID: stage.PoolID},
 		}
-		if _, err := h.store.CheckTier2DormantPoolLinkReview(ctx, review, scope.Project); err != nil {
-			return empty, nil, err
+		needsPolicyReview, err := h.store.CheckTier2DormantPoolLinkReview(ctx, review, scope.Project)
+		if err != nil {
+			return empty, nil, "", err
+		}
+		groupState := tier2LinkGroupPresent
+		if needsPolicyReview {
+			groupState = tier2LinkGroupPolicyRequired
 		}
 		linker, err := garmmanagement.NewTier2DormantPoolLinker(h.store, journal.preactivation,
 			admission.LookupTier2LinkEnrollment, ref, scope.Provider)
 		if err != nil {
-			return empty, nil, err
+			return empty, nil, "", err
 		}
-		return ref, linker, nil
+		return ref, linker, groupState, nil
 	}
 	linkage, err := NewTier2DormantLinkage([]Tier2DormantLinkageTarget{{
 		ID: scope.TargetID, HostID: scope.HostID, ConnectionID: scope.ConnectionID, Endpoint: endpoint,

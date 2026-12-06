@@ -154,7 +154,7 @@ func loadTier2BridgeBackendAt(path string, now time.Time, owner uint32) (*tier2B
 	route := []byte("garm-bridge-setup-physical-target/v1\x00" + c.TargetMachineIDSHA256)
 
 	return &tier2BridgeBackend{config: c, binding: tier2BridgeDigest(route), input: input, identity: identity, approvalKey: approvalKey,
-		witnessTrust: incussetup.BridgePrerequisiteWorkerTrust{PublicKey: witnessPub, WorkerSourceCommit: c.WitnessSourceCommit, WorkerArtifactSHA256: c.WitnessArtifactSHA256, WorkerIsolationSHA256: c.WitnessIsolationSHA256, ExpiresAt: c.WitnessExpiresAt},
+		witnessTrust: incussetup.BridgePrerequisiteWorkerTrust{PublicKey: witnessPub, MachineIDSHA256: c.TargetMachineIDSHA256, WorkerSourceCommit: c.WitnessSourceCommit, WorkerArtifactSHA256: c.WitnessArtifactSHA256, WorkerIsolationSHA256: c.WitnessIsolationSHA256, ExpiresAt: c.WitnessExpiresAt},
 		exchange:     incussetup.ExchangeBridgeTarget}, nil
 }
 
@@ -185,7 +185,7 @@ func (b *tier2BridgeBackend) Inspect(ctx context.Context, target incussetup.Targ
 	t := b.config.Target
 	pinned, _ := tier2BridgeTargetKey(t)
 
-	challenge, ok := review.PrerequisiteWitnessChallenge(now)
+	challenge, ok := review.PrerequisiteWitnessChallenge(now, b.config.TargetMachineIDSHA256)
 	if !ok || challenge.Host.Target.ID != b.TargetID() || challenge.Host.Target.Address != t.Address ||
 		challenge.Host.Target.Port != t.Port || challenge.Host.Target.AdminUser != t.User ||
 		challenge.Host.Target.AdminKeyFingerprint != t.AdminFingerprint ||
@@ -248,6 +248,9 @@ func (b *tier2BridgeBackend) Inspect(ctx context.Context, target incussetup.Targ
 func (b *tier2BridgeBackend) Receipt(ctx context.Context, approval incussetup.BridgePrerequisiteApplyApproval) (incussetup.BridgePrerequisiteApplyResult, error) {
 	s := approval.Statement
 	out := incussetup.BridgePrerequisiteApplyResult{State: incussetup.BridgeApplyPossibleEffectHold, AttemptSHA256: s.AttemptSHA256, PlanSHA256: s.PlanSHA256}
+	if s.MachineIDSHA256 != b.config.TargetMachineIDSHA256 {
+		return out, incussetup.ErrBridgeTargetExchange
+	}
 	// Receipt does not renew or re-sign the historical original approval.
 	// Historical authority is authenticated independently by the target owner.
 	r, err := b.call(ctx, incussetup.BridgeTargetRequest{Protocol: incussetup.BridgeTargetProtocol, Method: "receipt", Approval: &approval})

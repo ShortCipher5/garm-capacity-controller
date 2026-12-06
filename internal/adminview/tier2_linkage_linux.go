@@ -38,7 +38,7 @@ type Tier2DormantLinkageTarget struct {
 	ID, Project, Provider, Actor, GroupID string
 	GroupRevision                         int64
 	HostID, ConnectionID, Endpoint        string
-	ResolveReview                         func(context.Context) (admission.Tier2LinkEnrollmentRef, *garmmanagement.Tier2DormantPoolLinker, error)
+	ResolveReview                         func(context.Context) (admission.Tier2LinkEnrollmentRef, *garmmanagement.Tier2DormantPoolLinker, tier2LinkGroupState, error)
 	Enrollment                            admission.Tier2LinkEnrollmentRef
 	CheckReview                           func(context.Context) error
 	Linker                                *garmmanagement.Tier2DormantPoolLinker
@@ -49,7 +49,14 @@ type tier2LinkBackend interface {
 	Commit(context.Context, string, admission.Tier2DormantPoolLinkRequest) (admission.Tier2DormantPoolLink, error)
 }
 
-type tier2LinkResolver func(context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, error)
+type tier2LinkGroupState string
+
+const (
+	tier2LinkGroupPresent        tier2LinkGroupState = "membership_present"
+	tier2LinkGroupPolicyRequired tier2LinkGroupState = "policy_review_required"
+)
+
+type tier2LinkResolver func(context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, error)
 
 type tier2LinkTarget struct {
 	Tier2DormantLinkageTarget
@@ -61,10 +68,11 @@ type tier2LinkTarget struct {
 }
 
 type tier2LinkReview struct {
-	token   string
-	expires time.Time
-	req     admission.Tier2DormantPoolLinkRequest
-	backend tier2LinkBackend
+	groupState tier2LinkGroupState
+	token      string
+	expires    time.Time
+	req        admission.Tier2DormantPoolLinkRequest
+	backend    tier2LinkBackend
 }
 
 type tier2LinkReceipt struct {
@@ -96,12 +104,12 @@ func NewTier2DormantLinkage(targets []Tier2DormantLinkageTarget, authorize func(
 		if t.ResolveReview == nil {
 			return nil
 		}
-		return func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, error) {
-			e, l, err := t.ResolveReview(ctx)
+		return func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, error) {
+			e, l, groupState, err := t.ResolveReview(ctx)
 			if l == nil {
-				return e, nil, err
+				return e, nil, "", err
 			}
-			return e, l, err
+			return e, l, groupState, err
 		}
 	})
 }
@@ -133,9 +141,9 @@ func newTier2DormantLinkage(targets []Tier2DormantLinkageTarget, authorize func(
 				return nil, ErrConfiguration
 			}
 			t.HostID, t.ConnectionID = t.Enrollment.HostID, t.Enrollment.ConnectionID
-			resolve = func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, error) {
+			resolve = func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, error) {
 				err := t.CheckReview(ctx)
-				return t.Enrollment, b, err
+				return t.Enrollment, b, "", err
 			}
 		}
 		h.targets[t.ID] = &tier2LinkTarget{Tier2DormantLinkageTarget: t, resolve: resolve}
@@ -268,9 +276,10 @@ func (h *Tier2DormantLinkage) Review(w http.ResponseWriter, r *http.Request) {
 	defer t.mu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), tier2LinkageOperation)
 	defer cancel()
-	enrollment, backend, err := t.resolve(ctx)
+	enrollment, backend, groupState, err := t.resolve(ctx)
 	if err != nil || ctx.Err() != nil || backend == nil || !validTier2LinkEnrollment(enrollment) ||
-		enrollment.HostID != t.HostID || enrollment.ConnectionID != t.ConnectionID {
+		enrollment.HostID != t.HostID || enrollment.ConnectionID != t.ConnectionID ||
+		(t.Endpoint != "" && groupState != tier2LinkGroupPresent && groupState != tier2LinkGroupPolicyRequired) {
 		tier2LinkUnavailable(w, err)
 		return
 	}
@@ -280,7 +289,7 @@ func (h *Tier2DormantLinkage) Review(w http.ResponseWriter, r *http.Request) {
 		tier2LinkUnavailable(w, err)
 		return
 	}
-	if t.pending.token == "" || !h.now().Before(t.pending.expires) || t.pending.req.Stock != pins || t.pending.req.Enrollment != enrollment {
+	if t.pending.token == "" || !h.now().Before(t.pending.expires) || t.pending.req.Stock != pins || t.pending.req.Enrollment != enrollment || t.pending.groupState != groupState {
 		var token [32]byte
 		if _, err = rand.Read(token[:]); err != nil {
 			tier2LinkUnavailable(w, err)
@@ -290,19 +299,21 @@ func (h *Tier2DormantLinkage) Review(w http.ResponseWriter, r *http.Request) {
 			GroupID: t.GroupID, GroupPolicyRevision: t.GroupRevision, Enrollment: enrollment, Stock: pins,
 		}
 		req.RequestID = tier2LinkRequestID(t.Tier2DormantLinkageTarget, req)
-		t.pending = tier2LinkReview{token: hex.EncodeToString(token[:]), expires: h.now().Add(tier2LinkageTTL), req: req, backend: backend}
+		t.pending = tier2LinkReview{groupState: groupState, token: hex.EncodeToString(token[:]), expires: h.now().Add(tier2LinkageTTL), req: req, backend: backend}
 	}
 	tier2LinkRespond(w, 200, struct {
-		Target      string    `json:"target"`
-		HostID      string    `json:"host_id"`
-		Endpoint    string    `json:"endpoint,omitempty"`
-		ReviewToken string    `json:"review_token"`
-		ExpiresAt   time.Time `json:"expires_at"`
-		Repository  string    `json:"repository"`
-		Pool        string    `json:"pool"`
-		Group       string    `json:"group"`
-		Status      string    `json:"status"`
-	}{t.ID, t.pending.req.Enrollment.HostID, t.Endpoint, t.pending.token, t.pending.expires.UTC(), pins.RepositoryID, pins.PoolID, t.GroupID, "reviewed_dormant_only"})
+		Target              string              `json:"target"`
+		HostID              string              `json:"host_id"`
+		Endpoint            string              `json:"endpoint,omitempty"`
+		ReviewToken         string              `json:"review_token"`
+		ExpiresAt           time.Time           `json:"expires_at"`
+		Repository          string              `json:"repository"`
+		Pool                string              `json:"pool"`
+		Group               string              `json:"group"`
+		GroupPolicyRevision int64               `json:"group_policy_revision"`
+		GroupMembership     tier2LinkGroupState `json:"group_membership,omitempty"`
+		Status              string              `json:"status"`
+	}{t.ID, t.pending.req.Enrollment.HostID, t.Endpoint, t.pending.token, t.pending.expires.UTC(), pins.RepositoryID, pins.PoolID, t.GroupID, t.pending.req.GroupPolicyRevision, t.pending.groupState, "reviewed_dormant_only"})
 }
 
 func tier2LinkMatches(a, b string) bool {

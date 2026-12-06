@@ -1,0 +1,102 @@
+//go:build linux
+
+package garmmanagement
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
+)
+
+func TestReviewedTier2StockStageReusesExactAckWithoutAnotherPost(t *testing.T) {
+	for _, tc := range []string{"exact", "identity changes after review", "original POST unreadable"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx := t.Context()
+			writer, j, client, f, path := stageSetup(t, false, true)
+			f.templateID, f.stockRegistration = 12, true
+			if tc == "original POST unreadable" {
+				f.postStatus = 504
+			}
+			readClient, err := garmapi.NewManagement(garmapi.ManagementConfig{
+				Endpoint: f.endpoint, Token: "private-stage-fixture-token", Trust: f.trust,
+				Providers: []string{"capacity"}, RepositoryIDs: []string{repoID},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer readClient.Close()
+			reader, err := New(readClient, j)
+			if err != nil {
+				t.Fatal(err)
+			}
+			github, origin, fixture, calls, drift := originFixtureAtAuthority(t, j, client, "github.com")
+			spec := nativeStageSpec()
+			spec.TemplateID = 12
+			scope := Tier2StockStageScope{origin.key(), repoID, origin.ForgeEndpoint, spec}
+			s, err := NewReviewedTier2StockStager(reader, writer, github, scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Review(ctx); !errors.Is(err, ErrTier2StockStageUnavailable) || f.posts != 0 || f.reads != 0 {
+				t.Fatal("unacknowledged original was adopted", err)
+			}
+			if _, err := writer.registerRepositoryOrigin(ctx, origin, github, fixture); err != nil {
+				t.Fatal(err)
+			}
+			review, err := s.Review(ctx)
+			if err != nil || review.Summary().RepositoryID != repoID || review.Summary().StageID == "" {
+				t.Fatalf("review %+v %v", review.Summary(), err)
+			}
+			if tc == "identity changes after review" {
+				drift.Store(calls.Load() + 1)
+			}
+			pool, err := s.Stage(ctx, review)
+			switch tc {
+			case "identity changes after review":
+				if !errors.Is(err, garmapi.ErrManagementNotDispatched) || f.posts != 0 {
+					t.Fatal("changed immutable github identity reached stage POST", err, f.posts)
+				}
+				return
+			case "original POST unreadable":
+				if !errors.Is(err, ErrOutcomeUnknown) || f.posts != 1 {
+					t.Fatal("lost ack should remain unknown", err, f.posts)
+				}
+				if _, retryErr := s.Stage(ctx, review); !errors.Is(retryErr, ErrBlocked) || f.posts != 1 {
+					t.Fatal("attempt replayed", retryErr)
+				}
+				if _, receiptErr := s.Receipt(ctx); !errors.Is(receiptErr, ErrTier2StockStageUnavailable) {
+					t.Fatal("unproven original acknowledgement returned", receiptErr)
+				}
+				return
+			}
+			if err != nil || pool.PoolID != poolID || !pool.DisabledReadback || pool.RouteInstalled || pool.ActivationAllowed || f.posts != 1 {
+				t.Fatalf("pool %+v %v (%d posts)", pool, err, f.posts)
+			}
+			reopen, err := OpenJournal(path, j.Lineage())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopen.Close()
+			writer, err = New(client, reopen)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader, err = New(readClient, reopen)
+			if err != nil {
+				t.Fatal(err)
+			}
+			restarted, err := NewReviewedTier2StockStager(reader, writer, github, scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := restarted.Receipt(ctx)
+			if err != nil || got != pool || f.posts != 1 {
+				t.Fatalf("restart receipt %+v %v (%d posts)", got, err, f.posts)
+			}
+			if _, err := restarted.Review(ctx); !errors.Is(err, ErrTier2StockStageUnavailable) || f.posts != 1 {
+				t.Fatalf("spent scope offered another staging review: %v (%d posts)", err, f.posts)
+			}
+		})
+	}
+}

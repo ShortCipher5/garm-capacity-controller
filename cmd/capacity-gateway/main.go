@@ -371,8 +371,14 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 		return err
 	}
 	defer closeRemote()
+	stageRuntime, closeStage, err := buildTier2StockStageRuntime(config.Admin, store, repositoryIdentity, string(bytes.TrimSpace(token)), config.Database)
+	if err != nil {
+		return err
+	}
+	defer closeStage()
 	if config.Admin != nil {
 		config.Admin.garmRuntime = remoteManager
+		config.Admin.tier2StockStageRuntime = stageRuntime
 	}
 	onboardingManager, closeOnboarding, err := newOnboardingControl(config.Admin, store)
 	if err != nil {

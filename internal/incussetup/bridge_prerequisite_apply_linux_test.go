@@ -117,7 +117,7 @@ func main(){
 		Architecture: pkg.Architecture, Before: BridgePackageAbsent, Action: BridgePackageInstall, Version: pkg.Version,
 		Archive: DebianBridgeArchivePin{pkg.Suite, pkg.ReleaseSHA256, pkg.IndexSHA256, pkg.SHA256}},
 		acceptedAt: accepted, observedAt: accepted, expiresAt: accepted.Add(25 * time.Second), statusSHA256: bridgeWitnessDigest(status),
-		witnessSHA256: strings.Repeat("f", 64)}
+		witnessSHA256: strings.Repeat("f", 64), machineIDSHA256: p.MachineIDSHA256}
 	plan, err := evidence.FreezePlan(target, accepted)
 	if err != nil {
 		t.Fatal(err)
@@ -164,6 +164,15 @@ func main(){
 		t.Fatal(err)
 	} else {
 		f.Close()
+	}
+	foreignPin := good
+	foreignPin.Statement.MachineIDSHA256 = strings.Repeat("b", 64)
+	foreignPin.Signature = ed25519.Sign(priv, foreignPin.Statement.SigningBytes())
+	if out, err := dispatch(foreignPin); err == nil || out.State != BridgeApplyRefusedBeforeSpawn || spent || started {
+		t.Fatalf("same signer could spend on a foreign machine: %+v %v", out, err)
+	}
+	if !bridgePrerequisiteReceiptApprovalMatches(p, good) || bridgePrerequisiteReceiptApprovalMatches(p, foreignPin) {
+		t.Fatal("historical approval crossed a different machine pin")
 	}
 	foreign := good
 	foreign.Statement.ObservationNonce = strings.Repeat("2", 64)
