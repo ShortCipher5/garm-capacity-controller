@@ -221,6 +221,7 @@ func serveObserverDashboardWithPreparedCredentials(ctx context.Context, c observ
 		ReadTimeout: 10 * time.Second, WriteTimeout: 16 * time.Second, IdleTimeout: 30 * time.Second,
 		MaxHeaderBytes: 8 << 10, ErrorLog: log.New(redactedConnectionLog{}, "", 0),
 	}
+	bindPreparedObserverRequests(server, ctx, preparedStart)
 	defer server.Close()
 	sampleCtx, cancelSample := context.WithCancel(ctx)
 	if preparedStart && sampleCtx.Err() != nil {
@@ -261,6 +262,14 @@ func serveObserverDashboardWithPreparedCredentials(ctx context.Context, c observ
 			return err
 		}
 		return nil
+	}
+}
+
+// Requests on accepted connections otherwise inherit a background context,
+// even when the prepared listener stops accepting on owner withdrawal.
+func bindPreparedObserverRequests(server *http.Server, owner context.Context, prepared bool) {
+	if prepared {
+		server.BaseContext = func(net.Listener) context.Context { return owner }
 	}
 }
 
