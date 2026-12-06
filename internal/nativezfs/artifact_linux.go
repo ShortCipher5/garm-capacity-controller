@@ -22,7 +22,7 @@ import (
 const ArtifactRegistry = "/var/lib/garm-capacity/host-artifact-birth"
 
 // Short fixed mount path leaves room for birth-scoped Unix socket addresses.
-const ArtifactMount = "/run/garm-ctl"
+const ArtifactMount = "/run/garm/art"
 
 type ArtifactConfiguration struct {
 	Binary, BinarySHA256, Helper, HelperSHA256, ParentDataset, ParentGUID string

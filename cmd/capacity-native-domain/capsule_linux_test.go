@@ -135,6 +135,46 @@ func TestCapsuleCommandStillRefusesBeforeAnyReadOrHostEffect(t *testing.T) {
 	}
 }
 
+func TestCapsuleOptInReachesConfigurationBeforeManager(t *testing.T) {
+	path, flag := "--capsule-config=/nonexistent/config.json", "--allow-experimental-capsule-owner"
+	if err := run([]string{path, flag}, io.Discard); err != errOwner {
+		t.Fatalf("explicit startup did not reach private configuration validation: %v", err)
+	}
+	for _, args := range [][]string{{flag}, {path, flag, "--check-capsule-config"}, {path, flag, "--render-bounded-unit"}} {
+		if err := run(args, io.Discard); err == nil {
+			t.Fatalf("mixed or absent activation input accepted: %v", args)
+		}
+	}
+}
+
+func TestInstalledCapsuleUnitRequiresExactHostPoolAndImage(t *testing.T) {
+	c := capsuleFixture()
+	c.HostIdentitySHA256 = strings.Repeat("a", 64)
+	c.ExpectedZPoolGUID = "325"
+	c.RuntimeManifest = "/private/runtime-manifest.json"
+	c.RuntimeManifestSHA256 = strings.Repeat("b", 64)
+	c.Control.RetirementEnrollment = "/private/capsule-enrollment.json"
+	const path = "/private/capsule.json"
+	unit, err := capsuleUnit(c, path)
+	if err != nil || !strings.Contains(unit, "--allow-experimental-capsule-owner --capsule-config="+path) ||
+		!strings.Contains(unit, "ProtectControlGroups=private") || !strings.Contains(unit, "RuntimeDirectoryMode=0700") {
+		t.Fatalf("prepared source did not render the exact independent service: %v", err)
+	}
+	for _, change := range []func(*capsuleConfiguration){
+		func(c *capsuleConfiguration) { c.HostIdentitySHA256 = "" },
+		func(c *capsuleConfiguration) { c.ExpectedZPoolGUID = "0" },
+		func(c *capsuleConfiguration) { c.Storage.RootDataset = "foreign/native" },
+		func(c *capsuleConfiguration) { c.RuntimeManifestSHA256 = "" },
+		func(c *capsuleConfiguration) { c.Control.RetirementEnrollment = "" },
+	} {
+		bad := c
+		change(&bad)
+		if _, err := capsuleUnit(bad, path); err == nil {
+			t.Fatal("incomplete or conflicting scope rendered an activation unit")
+		}
+	}
+}
+
 func TestCapsuleRolesCannotShareLeafIdentity(t *testing.T) {
 	leaves := []string{strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64), strings.Repeat("d", 64)}
 	if !distinctCapsuleRoles(leaves...) {

@@ -42,7 +42,8 @@ func run(args []string, output io.Writer) error {
 	binary := flags.String("incusd", "", "qualified root-owned Incus daemon executable")
 	helper := flags.String("launcher", "", "qualified root-owned capacity-native-launch executable")
 	checkCapsule := flags.Bool("check-capsule-config", false, "read and validate private capsule configuration and TLS roles only; never start")
-	capsulePath := flags.String("capsule-config", "", "root0600 fresh capsule configuration (activation refused)")
+	capsulePath := flags.String("capsule-config", "", "root0600 fresh capsule configuration")
+	allowCapsule := flags.Bool("allow-experimental-capsule-owner", false, "explicitly start the confined capsule owner with independent write custody")
 	controlPath := flags.String("control-config", "", "root0600 experimental authenticated owner control configuration")
 	renderUnit := flags.Bool("render-bounded-unit", false, "print required manager unit; never install or start")
 	boundaryPath := flags.String("boundary-config", "", "root0600 finite domain-boundary configuration (experimental, no activation)")
@@ -50,16 +51,24 @@ func run(args []string, output io.Writer) error {
 		return err
 	}
 	if *capsulePath != "" {
-		if flags.NArg() != 0 || *directory != "" || *binary != "" || *helper != "" || *controlPath != "" || *boundaryPath != "" || *renderUnit {
+		if flags.NArg() != 0 || *directory != "" || *binary != "" || *helper != "" || *controlPath != "" || *boundaryPath != "" ||
+			(*checkCapsule && (*allowCapsule || *renderUnit)) || (*allowCapsule && *renderUnit) {
 			return errOwner
 		}
 		if *checkCapsule {
 			return checkCapsuleConfig(*capsulePath, output)
 		}
-		// No config read, manager request, device install or native birth.
-		return errConfinement
+		if *renderUnit {
+			return renderCapsuleUnit(*capsulePath, output)
+		}
+		if !*allowCapsule {
+			return errConfinement
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		return serveConfiguredCapsule(ctx, *capsulePath)
 	}
-	if *checkCapsule {
+	if *checkCapsule || *allowCapsule {
 		return errOwner
 	}
 	if flags.NArg() != 0 || *directory == "" || *binary == "" || *helper == "" {
