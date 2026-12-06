@@ -10,6 +10,7 @@ const object = (value) => value && typeof value === "object" && !Array.isArray(v
 const integer = (value) => Number.isSafeInteger(value) && value >= 0;
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
 const optionalPositive = (value) => value === undefined || positive(value);
+const optionalUsed = (value) => value === undefined || integer(value);
 const time = (value) => typeof value === "string" && Number.isFinite(Date.parse(value));
 const profileID = (value) => typeof value === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(value);
 const validProposal = (value) => object(value) && value.version === 1 && object(value.budget) && object(value.reserve)
@@ -70,10 +71,10 @@ export function validateDiscoveryResult(value) {
         !optionalPositive(value.totals.cpu_millis) ||
         !optionalPositive(value.totals.ram_mib) ||
         !optionalPositive(value.totals.disk_mib) ||
-        !optionalPositive(value.totals.disk_mib_used) ||
+        !optionalUsed(value.totals.disk_mib_used) ||
         (value.totals.storage_pool !== undefined && typeof value.totals.storage_pool !== "string") ||
         !optionalPositive(value.totals.storage_pool_disk_mib) ||
-        !optionalPositive(value.totals.storage_pool_disk_mib_used))) ||
+        !optionalUsed(value.totals.storage_pool_disk_mib_used))) ||
     !Array.isArray(value.guests) ||
     value.guests.length > 512 ||
     !value.guests.every(
