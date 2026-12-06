@@ -33,10 +33,48 @@ func createAttemptSpend(parent admission.FreshNativeClaim, claim admission.Nativ
 // lost spend response cannot authorize physical delivery. Once spent, an
 // interrupted operation stays held for read-only reconciliation.
 func (o *executionOwner) reserveCreateAttempt(ctx context.Context, parent admission.FreshNativeClaim, claim admission.NativeOperationClaim) error {
-	c := o.retirementCustody
-	if c == nil {
+	if o.retirementCustody == nil {
 		return nil // Offline owner; installed startup independently requires custody.
 	}
+	req, err := createAttemptSpend(parent, claim, o.epoch.incarnation, writeranchor.Head{})
+	if err != nil {
+		return err
+	}
+	return o.reserveWriteAttempt(ctx, req)
+}
+
+func (o *executionOwner) reserveExistingWriteAttempt(ctx context.Context, parent admission.FreshNativeClaim, step, claimID, requestDigest, original string) error {
+	if o.retirementCustody == nil {
+		return nil
+	}
+	req, err := existingWriteAttemptSpend(parent, step, claimID, requestDigest, original, o.epoch.incarnation)
+	if err != nil {
+		return err
+	}
+	return o.reserveWriteAttempt(ctx, req)
+}
+
+// Each later step has one stable spend key for the original request. The
+// commitment also binds its claim and verified original physical coordinates.
+func existingWriteAttemptSpend(parent admission.FreshNativeClaim, step, claimID, requestDigest, original, generation string) (writeranchor.RetirementSpend, error) {
+	if !hash(parent.Envelope.RequestKey) || !hash(parent.EnvelopeDigest) || !hash(parent.ClaimID) ||
+		!permitID(parent.Envelope.PermitID) || !hash(claimID) || !hash(requestDigest) || !hash(original) || !hash(generation) {
+		return writeranchor.RetirementSpend{}, ErrControl
+	}
+	switch step {
+	case admission.NativeStart, admission.NativeRetireStop, "bootstrap":
+	default:
+		return writeranchor.RetirementSpend{}, ErrControl
+	}
+	return writeranchor.RetirementSpend{
+		Generation:  generation,
+		Allocation:  retirementCommitment("native-write-allocation/v1", parent.Envelope.RequestKey, step),
+		Incarnation: retirementCommitment("native-write-attempt/v1", parent.Envelope.PermitID, parent.EnvelopeDigest, parent.ClaimID, claimID, requestDigest, original),
+	}, nil
+}
+
+func (o *executionOwner) reserveWriteAttempt(ctx context.Context, req writeranchor.RetirementSpend) error {
+	c := o.retirementCustody
 	if ctx.Err() != nil || !o.retirementEnrolled(ctx) {
 		return ErrControl
 	}
@@ -45,10 +83,7 @@ func (o *executionOwner) reserveCreateAttempt(ctx context.Context, parent admiss
 	if c.held {
 		return ErrControl
 	}
-	req, err := createAttemptSpend(parent, claim, o.epoch.incarnation, c.head)
-	if err != nil {
-		return err
-	}
+	req.ExpectedHead = c.head
 	if _, err := c.spendLocked(ctx, req); err != nil {
 		return err
 	}

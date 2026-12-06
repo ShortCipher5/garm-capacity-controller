@@ -568,6 +568,10 @@ func (o *executionOwner) start(ctx context.Context, permit string) (string, erro
 		if err != nil || reverified.ResourceID() != q.ResourceID() || reverified.DatasetGUID() != q.DatasetGUID() || reverified.Dataset() != q.Dataset() {
 			return ErrControl
 		}
+		original := retirementCommitment("native-stopped-original/v1", execution.create.op.ID(), q.ResourceID(), q.Dataset(), q.DatasetGUID())
+		if err := o.reserveExistingWriteAttempt(ctx, execution.parent, claim.Step, claim.ID, claim.RequestDigest, original); err != nil {
+			return err
+		}
 		started, err := o.api.Start(ctx, execution.prepared, reverified)
 		if err != nil {
 			return err

@@ -110,6 +110,18 @@ func (o *executionOwner) retire(ctx context.Context, in admission.NativeRetireme
 					return err
 				}
 			}
+			if o.retirementCustody != nil {
+				physical := x.physicalIdentity
+				_, original, err := retirementPhysicalCommitments(physical)
+				if err != nil || physical.OwnerIncarnation != o.epoch.incarnation ||
+					physical.OwnerScopeSHA256 != o.epoch.scope.scopeHash() || physical.PermitID != in.PermitID ||
+					physical.ResourceID != in.ResourceID || physical.Dataset != in.Dataset || physical.DatasetGUID != in.DatasetGUID {
+					return ErrControl
+				}
+				if err := o.reserveExistingWriteAttempt(ctx, x.parent, claim.Step, claim.ID, claim.RequestDigest, original); err != nil {
+					return err
+				}
+			}
 			operation, stepErr = o.api.StopForRetirement(ctx, x.prepared, x.quota, o.quota)
 		} else {
 			if o.fenceState.requireExplicit {

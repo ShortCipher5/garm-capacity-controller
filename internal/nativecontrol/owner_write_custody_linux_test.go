@@ -64,6 +64,25 @@ func TestGuardedCreateSpendSurvivesRestoredClaimAndPermit(t *testing.T) {
 	if _, err := store.SpendRetirement(ctx, binding, replay); err == nil {
 		t.Fatal("restored request earned a second physical CREATE")
 	}
+	for _, step := range []string{"bootstrap", admission.NativeStart, admission.NativeRetireStop} {
+		mutation, err := existingWriteAttemptSpend(parent, step, claim.ID, claim.RequestDigest, digest("b"), digest("9"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		mutation.ExpectedHead = next
+		next, err = store.SpendRetirement(ctx, binding, mutation)
+		if err != nil {
+			t.Fatalf("first %s spend: %v", step, err)
+		}
+		replacement, err := existingWriteAttemptSpend(parent, step, digest("a"), claim.RequestDigest, digest("c"), digest("9"))
+		if err != nil || replacement.Allocation != mutation.Allocation || replacement.Incarnation == mutation.Incarnation {
+			t.Fatalf("%s lost original allocation or replacement identity: %v", step, err)
+		}
+		replacement.ExpectedHead = next
+		if _, err := store.SpendRetirement(ctx, binding, replacement); err == nil {
+			t.Fatalf("replacement earned a second %s", step)
+		}
+	}
 	parent.Envelope.RequestKey = digest("0")
 	sibling, err := createAttemptSpend(parent, claim, digest("9"), next)
 	if err != nil || sibling.Allocation == spend.Allocation {
