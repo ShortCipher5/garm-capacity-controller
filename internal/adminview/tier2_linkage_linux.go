@@ -30,9 +30,14 @@ const (
 // it from an HTTP request. Actor names a deployment-authenticated principal
 // (which may be a credential, not a person). CheckReview must verify live
 // local enrollment, project and exact saved group revision before stock I/O.
+// A guided target instead fixes HostID and ConnectionID and supplies
+// ResolveReview, which must perform the same local checks and construct
+// the exact trusted linker for the active enrollment without stock I/O.
 type Tier2DormantLinkageTarget struct {
 	ID, Project, Provider, Actor, GroupID string
 	GroupRevision                         int64
+	HostID, ConnectionID                  string
+	ResolveReview                         func(context.Context) (admission.Tier2LinkEnrollmentRef, *garmmanagement.Tier2DormantPoolLinker, error)
 	Enrollment                            admission.Tier2LinkEnrollmentRef
 	CheckReview                           func(context.Context) error
 	Linker                                *garmmanagement.Tier2DormantPoolLinker
@@ -43,9 +48,11 @@ type tier2LinkBackend interface {
 	Commit(context.Context, string, admission.Tier2DormantPoolLinkRequest) (admission.Tier2DormantPoolLink, error)
 }
 
+type tier2LinkResolver func(context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, error)
+
 type tier2LinkTarget struct {
 	Tier2DormantLinkageTarget
-	backend   tier2LinkBackend
+	resolve   tier2LinkResolver
 	mu        sync.Mutex
 	pending   tier2LinkReview
 	lastToken string
@@ -56,6 +63,7 @@ type tier2LinkReview struct {
 	token   string
 	expires time.Time
 	req     admission.Tier2DormantPoolLinkRequest
+	backend tier2LinkBackend
 }
 
 type tier2LinkReceipt struct {
@@ -83,28 +91,61 @@ func NewTier2DormantLinkage(targets []Tier2DormantLinkageTarget, authorize func(
 			return nil
 		}
 		return t.Linker
+	}, func(t Tier2DormantLinkageTarget) tier2LinkResolver {
+		if t.ResolveReview == nil {
+			return nil
+		}
+		return func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, error) {
+			e, l, err := t.ResolveReview(ctx)
+			if l == nil {
+				return e, nil, err
+			}
+			return e, l, err
+		}
 	})
 }
 
-func newTier2DormantLinkage(targets []Tier2DormantLinkageTarget, authorize func(*http.Request) (string, bool), backend func(Tier2DormantLinkageTarget) tier2LinkBackend) (*Tier2DormantLinkage, error) {
+func newTier2DormantLinkage(targets []Tier2DormantLinkageTarget, authorize func(*http.Request) (string, bool), backend func(Tier2DormantLinkageTarget) tier2LinkBackend, dynamic func(Tier2DormantLinkageTarget) tier2LinkResolver) (*Tier2DormantLinkage, error) {
 	if authorize == nil || len(targets) == 0 || len(targets) > tier2LinkageMaxTargets {
 		return nil, ErrConfiguration
 	}
 	h := &Tier2DormantLinkage{targets: make(map[string]*tier2LinkTarget, len(targets)), authorize: authorize, now: time.Now}
 	for _, t := range targets {
-		b, e := backend(t), t.Enrollment
 		if !admission.ValidOnboardingProfileID(t.ID) || !admission.ValidConnectionProject(t.Project) ||
 			!tier2LinkLabel(t.Provider) || !tier2LinkLabel(t.Actor) || !admission.ValidOnboardingRequestID(t.GroupID) ||
-			t.GroupID == "00000000-0000-0000-0000-000000000000" || t.GroupRevision < 0 ||
-			!tier2LinkLabel(e.HostID) || !admission.ValidOnboardingProfileID(e.ConnectionID) || e.ConnectionRevision <= 0 ||
-			!admission.ValidOnboardingRequestID(e.ReviewID) || !tier2LinkDigest(e.ID) || !tier2LinkDigest(e.ReviewRevision) ||
-			!tier2LinkDigest(e.OriginSHA256) || !tier2LinkDigest(e.ScopeSHA256) || !tier2LinkDigest(e.DaemonSPKISHA256) ||
-			t.CheckReview == nil || b == nil || h.targets[t.ID] != nil {
+			t.GroupID == "00000000-0000-0000-0000-000000000000" || t.GroupRevision < 0 || h.targets[t.ID] != nil {
 			return nil, ErrConfiguration
 		}
-		h.targets[t.ID] = &tier2LinkTarget{Tier2DormantLinkageTarget: t, backend: b}
+		var resolve tier2LinkResolver
+		if dynamic != nil {
+			resolve = dynamic(t)
+		}
+		if resolve != nil {
+			if !tier2LinkLabel(t.HostID) || !admission.ValidOnboardingProfileID(t.ConnectionID) ||
+				t.Enrollment != (admission.Tier2LinkEnrollmentRef{}) || t.Linker != nil || t.CheckReview != nil {
+				return nil, ErrConfiguration
+			}
+		} else {
+			b := backend(t)
+			if t.ResolveReview != nil || t.HostID != "" || t.ConnectionID != "" || t.CheckReview == nil || b == nil ||
+				!validTier2LinkEnrollment(t.Enrollment) {
+				return nil, ErrConfiguration
+			}
+			t.HostID, t.ConnectionID = t.Enrollment.HostID, t.Enrollment.ConnectionID
+			resolve = func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, error) {
+				err := t.CheckReview(ctx)
+				return t.Enrollment, b, err
+			}
+		}
+		h.targets[t.ID] = &tier2LinkTarget{Tier2DormantLinkageTarget: t, resolve: resolve}
 	}
 	return h, nil
+}
+
+func validTier2LinkEnrollment(e admission.Tier2LinkEnrollmentRef) bool {
+	return tier2LinkLabel(e.HostID) && admission.ValidOnboardingProfileID(e.ConnectionID) && e.ConnectionRevision > 0 &&
+		admission.ValidOnboardingRequestID(e.ReviewID) && tier2LinkDigest(e.ID) && tier2LinkDigest(e.ReviewRevision) &&
+		tier2LinkDigest(e.OriginSHA256) && tier2LinkDigest(e.ScopeSHA256) && tier2LinkDigest(e.DaemonSPKISHA256)
 }
 
 func tier2LinkLabel(s string) bool {
@@ -210,17 +251,19 @@ func (h *Tier2DormantLinkage) Review(w http.ResponseWriter, r *http.Request) {
 	defer t.mu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), tier2LinkageOperation)
 	defer cancel()
-	if err := t.CheckReview(ctx); err != nil || ctx.Err() != nil {
+	enrollment, backend, err := t.resolve(ctx)
+	if err != nil || ctx.Err() != nil || backend == nil || !validTier2LinkEnrollment(enrollment) ||
+		enrollment.HostID != t.HostID || enrollment.ConnectionID != t.ConnectionID {
 		tier2LinkUnavailable(w, err)
 		return
 	}
-	pins, err := t.backend.ReviewStockPins(ctx)
+	pins, err := backend.ReviewStockPins(ctx)
 	if err != nil || ctx.Err() != nil || pins.ProviderName != t.Provider ||
 		!admission.ValidOnboardingRequestID(pins.RepositoryID) || !admission.ValidOnboardingRequestID(pins.PoolID) {
 		tier2LinkUnavailable(w, err)
 		return
 	}
-	if t.pending.token == "" || !h.now().Before(t.pending.expires) || t.pending.req.Stock != pins {
+	if t.pending.token == "" || !h.now().Before(t.pending.expires) || t.pending.req.Stock != pins || t.pending.req.Enrollment != enrollment {
 		var id [16]byte
 		var token [32]byte
 		if _, err = rand.Read(id[:]); err != nil {
@@ -236,9 +279,9 @@ func (h *Tier2DormantLinkage) Review(w http.ResponseWriter, r *http.Request) {
 		hexID := hex.EncodeToString(id[:])
 		req := admission.Tier2DormantPoolLinkRequest{
 			RequestID: hexID[:8] + "-" + hexID[8:12] + "-" + hexID[12:16] + "-" + hexID[16:20] + "-" + hexID[20:],
-			GroupID:   t.GroupID, GroupPolicyRevision: t.GroupRevision, Enrollment: t.Enrollment, Stock: pins,
+			GroupID:   t.GroupID, GroupPolicyRevision: t.GroupRevision, Enrollment: enrollment, Stock: pins,
 		}
-		t.pending = tier2LinkReview{token: hex.EncodeToString(token[:]), expires: h.now().Add(tier2LinkageTTL), req: req}
+		t.pending = tier2LinkReview{token: hex.EncodeToString(token[:]), expires: h.now().Add(tier2LinkageTTL), req: req, backend: backend}
 	}
 	tier2LinkRespond(w, 200, struct {
 		Target      string    `json:"target"`
@@ -277,7 +320,7 @@ func (h *Tier2DormantLinkage) Confirm(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	ctx, stop := context.WithTimeout(ctx, tier2LinkageOperation)
 	defer stop()
-	out, err := t.backend.Commit(ctx, t.Actor, p.req)
+	out, err := p.backend.Commit(ctx, t.Actor, p.req)
 	if err != nil {
 		tier2LinkUnavailable(w, err)
 		return

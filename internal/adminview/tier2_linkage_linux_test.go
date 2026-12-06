@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/garmmanagement"
 )
 
 const (
@@ -63,7 +64,7 @@ func linkSend(fn http.HandlerFunc, method, body, actor, origin string, authorize
 }
 func (b *linkTestBackend) linker(t *testing.T, target Tier2DormantLinkageTarget) *Tier2DormantLinkage {
 	t.Helper()
-	h, err := newTier2DormantLinkage([]Tier2DormantLinkageTarget{target}, testLinkAuth, func(Tier2DormantLinkageTarget) tier2LinkBackend { return b })
+	h, err := newTier2DormantLinkage([]Tier2DormantLinkageTarget{target}, testLinkAuth, func(Tier2DormantLinkageTarget) tier2LinkBackend { return b }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +156,7 @@ func TestTier2DormantLinkageFailsClosedAndBoundsInput(t *testing.T) {
 			t.Fatalf("%+v: %d %s", tc, w.Code, w.Body)
 		}
 	}
-	if h2, err := newTier2DormantLinkage([]Tier2DormantLinkageTarget{target, target}, testLinkAuth, func(Tier2DormantLinkageTarget) tier2LinkBackend { return b }); h2 != nil || err == nil {
+	if h2, err := newTier2DormantLinkage([]Tier2DormantLinkageTarget{target, target}, testLinkAuth, func(Tier2DormantLinkageTarget) tier2LinkBackend { return b }, nil); h2 != nil || err == nil {
 		t.Fatal("duplicate targets accepted")
 	}
 	if h2, err := NewTier2DormantLinkage([]Tier2DormantLinkageTarget{target}, testLinkAuth); h2 != nil || err == nil {
@@ -181,5 +182,74 @@ func TestTier2DormantLinkageFailsClosedAndBoundsInput(t *testing.T) {
 	newToken := linkToken(t, linkAuthorized(h.Review, valid))
 	if token == newToken {
 		t.Fatal("expired review not renewed")
+	}
+}
+
+func TestTier2DormantLinkageDynamicPinsConfirmationWithoutResolvingAgain(t *testing.T) {
+	target, stock := linkFixture()
+	original := target.Enrollment
+	target.HostID, target.ConnectionID = original.HostID, original.ConnectionID
+	target.Enrollment = admission.Tier2LinkEnrollmentRef{}
+	target.CheckReview = nil
+	// Production constructor can mount before any enrollment exists.
+	target.ResolveReview = func(context.Context) (admission.Tier2LinkEnrollmentRef, *garmmanagement.Tier2DormantPoolLinker, error) {
+		return admission.Tier2LinkEnrollmentRef{}, nil, admission.ErrTier2LinkManual
+	}
+	mounted, err := NewTier2DormantLinkage([]Tier2DormantLinkageTarget{target}, testLinkAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const review = `{"target":"target-1"}`
+	if w := linkAuthorized(mounted.Review, review); w.Code != 503 {
+		t.Fatal(w.Code)
+	}
+	mixed := target
+	mixed.Enrollment = original
+	if _, err := NewTier2DormantLinkage([]Tier2DormantLinkageTarget{mixed}, testLinkAuth); err == nil {
+		t.Fatal("mixed configuration accepted")
+	}
+
+	var current admission.Tier2LinkEnrollmentRef
+	first := &linkTestBackend{pins: stock.pins}
+	second := &linkTestBackend{pins: stock.pins}
+	backend := first
+	resolved := 0
+	h, err := newTier2DormantLinkage([]Tier2DormantLinkageTarget{target}, testLinkAuth, nil, func(Tier2DormantLinkageTarget) tier2LinkResolver {
+		return func(context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, error) {
+			resolved++
+			return current, backend, nil
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := linkSend(h.Review, http.MethodPost, review, "operator A", "https://wrong.test", true); w.Code != 403 || resolved != 0 {
+		t.Fatal(w.Code, resolved)
+	}
+	if w := linkAuthorized(h.Review, review); w.Code != 503 || first.stock != 0 {
+		t.Fatal(w.Code, first.stock)
+	}
+	current = original
+	current.ConnectionID = "wrong-connection"
+	if w := linkAuthorized(h.Review, review); w.Code != 503 || first.stock != 0 {
+		t.Fatal(w.Code, first.stock)
+	}
+	current = original
+	token := linkToken(t, linkAuthorized(h.Review, review))
+	current.ID = strings.Repeat("b", 64)
+	backend = second
+	first.commitErr = admission.ErrTier2LinkConflict
+	if w := linkAuthorized(h.Confirm, linkConfirmation(token)); w.Code != 409 || first.commit != 1 || second.commit != 0 || resolved != 3 || first.request.Enrollment != original {
+		t.Fatal(w.Code, first.commit, second.commit, resolved)
+	}
+	newToken := linkToken(t, linkAuthorized(h.Review, review))
+	if token == newToken {
+		t.Fatal("re-enrollment reused original token")
+	}
+	if w := linkAuthorized(h.Confirm, linkConfirmation(token)); w.Code != 409 || first.commit != 1 || second.commit != 0 {
+		t.Fatal(w.Code, first.commit, second.commit)
+	}
+	if w := linkAuthorized(h.Confirm, linkConfirmation(newToken)); w.Code != 200 || second.commit != 1 || resolved != 4 || second.request.Enrollment != current {
+		t.Fatal(w.Code, second.commit, resolved)
 	}
 }
