@@ -166,7 +166,8 @@ func TestInstalledCapsuleUnitRequiresExactHostPoolAndImage(t *testing.T) {
 	const path = "/private/capsule.json"
 	unit, err := capsuleUnit(c, path)
 	if err != nil || !strings.Contains(unit, "--allow-experimental-capsule-owner --capsule-config="+path) ||
-		!strings.Contains(unit, "ProtectControlGroups=private") || !strings.Contains(unit, "RuntimeDirectoryMode=0700") {
+		!strings.Contains(unit, "ProtectControlGroups=private") || !strings.Contains(unit, "RuntimeDirectoryMode=0700") ||
+		!strings.Contains(unit, "TemporaryFileSystem="+nativecapsule.NspawnScratchPath+":mode=0700,size=1M,nr_inodes=64,nodev,nosuid,noexec") {
 		t.Fatalf("prepared source did not render the exact independent service: %v", err)
 	}
 	for _, change := range []func(*capsuleConfiguration){

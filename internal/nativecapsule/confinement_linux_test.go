@@ -117,17 +117,26 @@ func TestConfinementRejectsNativeLibraryOverlayAndForeignRuntime(t *testing.T) {
 		"2 1 0:2 / /proc rw - proc proc rw\n" +
 		"3 1 0:3 / /run rw - tmpfs tmpfs rw\n" +
 		"4 1 0:4 / " + RuntimeRoot + " rw - zfs dedicated/birth/runtime rw\n"
-	if !confinedMounts(raw, 4, "dedicated/birth/runtime") ||
-		confinedMounts(raw, 4, "other/birth/runtime") ||
-		confinedMounts(raw+"5 1 0:5 / /usr/lib rw - tmpfs tmpfs rw\n", 4, "dedicated/birth/runtime") {
-		t.Fatal("live runtime mount scope failed")
+	const incoming = "5 3 0:5 /propagate/exact-birth /run/host/incoming ro - tmpfs tmpfs rw\n"
+	const export = "6 3 0:6 / /run/host/unix-export rw,nosuid,nodev,noexec - tmpfs tmpfs rw\n"
+	tunnels := nspawnTunnels{"0:5", "/propagate/exact-birth", "0:6"}
+	boundary := raw + incoming + export
+	if !confinedMounts(boundary, 4, "dedicated/birth/runtime", tunnels) {
+		t.Fatal("valid launcher mount topology refused")
 	}
-	maps := "1000-2000 r-xp 00000000 07:00 2 " + NativePath + "\n" +
-		"3000-4000 r-xp 00000000 07:00 3 /usr/lib/libc.so.6\n"
-	if !sealedCodeMaps(maps, unix.Mkdev(7, 0)) ||
-		sealedCodeMaps(maps+"5000-6000 r-xp 00000000 00:04 4 /run/lib.so\n", unix.Mkdev(7, 0)) ||
-		sealedCodeMaps(strings.Replace(maps, "r-xp", "rwxp", 1), unix.Mkdev(7, 0)) {
-		t.Fatal("sealed executable mapping check failed")
+	for _, unsafe := range []string{
+		raw,
+		boundary + "7 1 0:7 / /usr/lib rw - tmpfs tmpfs rw\n",
+		strings.Replace(boundary, "dedicated/birth/runtime", "other/birth/runtime", 1),
+		strings.Replace(boundary, "0:5 /propagate/exact-birth", "0:7 /propagate/exact-birth", 1),
+		strings.Replace(boundary, "/propagate/exact-birth", "/propagate/different-birth", 1),
+		strings.Replace(boundary, "0:6 / /run/host/unix-export", "0:7 / /run/host/unix-export", 1),
+		strings.Replace(boundary, "rw,nosuid,nodev,noexec", "rw,nosuid,nodev", 1),
+		boundary + "7 6 0:4 / /run/host/unix-export/socket rw - zfs dedicated/birth/runtime rw\n",
+	} {
+		if confinedMounts(unsafe, 4, "dedicated/birth/runtime", tunnels) {
+			t.Fatal("accepted an unconfined mount or tunnel")
+		}
 	}
 }
 

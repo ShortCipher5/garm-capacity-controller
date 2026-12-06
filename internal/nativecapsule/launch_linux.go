@@ -55,6 +55,7 @@ type Staged struct {
 	artifacts    nativezfs.HostArtifactRoot
 	image        *RuntimeImage
 	host         hostIdentity
+	scratch      nspawnScratch
 }
 
 func (s *Staged) Peer() *capsulepeer.Peer {
@@ -122,6 +123,9 @@ func PreflightLauncher(ctx context.Context, c Configuration) error {
 		stat.Mask&unix.STATX_MNT_ID_UNIQUE == 0 {
 		return ErrCapsule
 	}
+	if _, err := observeNspawnScratch(); err != nil {
+		return err
+	}
 	control, err := openLoopControl()
 	if err != nil {
 		return err
@@ -153,6 +157,10 @@ func startWithArtifacts(ctx context.Context, c Configuration, limits nativebound
 	actual, e := nativeboundary.Observe(limits.Limits())
 	if e != nil || actual.NamespaceInode() != limits.NamespaceInode() || actual.RootInode() != limits.RootInode() {
 		return nil, ErrCapsule
+	}
+	scratch, e := observeNspawnScratch()
+	if e != nil {
+		return nil, e
 	}
 	host, e := observeHost(c.HostIdentitySHA256)
 	if e != nil {
@@ -296,7 +304,7 @@ func startWithArtifacts(ctx context.Context, c Configuration, limits nativebound
 			return nil, ErrCapsule
 		}
 		partitionOK = true
-		return &Staged{peer: peer, conn: conn, birth: birth, directory: directory, limits: limits, stageSHA: c.StageSHA256, imageSHA: c.ImageSHA256, devices: devices, guestDevices: guestDevices, partition: partition, artifacts: artifacts, image: image, host: host}, nil
+		return &Staged{peer: peer, conn: conn, birth: birth, directory: directory, limits: limits, stageSHA: c.StageSHA256, imageSHA: c.ImageSHA256, devices: devices, guestDevices: guestDevices, partition: partition, artifacts: artifacts, image: image, host: host, scratch: scratch}, nil
 	}
 }
 func pidLive(fd int) bool {

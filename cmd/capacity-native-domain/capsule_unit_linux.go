@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecapsule"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativezfs"
 )
 
@@ -47,6 +48,7 @@ ProtectSystem=strict
 RuntimeDirectory=garm
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
+TemporaryFileSystem=%s:mode=0700,size=1M,nr_inodes=64,nodev,nosuid,noexec
 ReadWritePaths=%s %s
 MemoryMax=%d
 MemorySwapMax=0
@@ -59,6 +61,6 @@ TimeoutStopSec=infinity
 OOMPolicy=continue
 StandardOutput=null
 StandardError=null
-`, path, nativezfs.ArtifactRegistry, c.DevicePinRoot, c.Limits.MemoryBytes,
+`, path, nativecapsule.NspawnScratchPath, nativezfs.ArtifactRegistry, c.DevicePinRoot, c.Limits.MemoryBytes,
 		c.Limits.CPUMilli/10, c.Limits.CPUMilli%10, c.Limits.Tasks), nil
 }

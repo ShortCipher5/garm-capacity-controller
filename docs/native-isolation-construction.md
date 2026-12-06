@@ -26,7 +26,10 @@ design assumes trusted host root throughout the capsule lifetime.
   stage, Incus, patched liblxc, ZFS and quota tools, and daemon helpers such as
   dnsmasq. The exact runtime remains read-only, nodev and nosuid. The startup
   check verifies the running daemon's executable mappings against that mount
-  and rejects executable overlays. [systemd-nspawn 257](https://www.freedesktop.org/software/systemd/man/257/systemd-nspawn.html)
+  and rejects executable overlays. nspawn's mount and Unix export tunnels
+  use an owner-only bounded tmpfs private to the systemd unit. The owner
+  requires the actual tunnel mounts and an empty Unix export directory.
+  [systemd-nspawn 257](https://www.freedesktop.org/software/systemd/man/257/systemd-nspawn.html)
 - Stage PID 1 becomes the pinned Incus daemon inside fresh user, process,
   mount and network namespaces with a reserved non-host UID/GID range. The
   runtime dataset and its Incus state directory are mode 0700 under the

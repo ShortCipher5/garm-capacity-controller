@@ -19,6 +19,7 @@ import (
 
 type adminSurface struct {
 	Mount, RuntimeInode, DirectoryInode, SocketInode uint64
+	ExportDevice                                     string
 }
 
 type confinement struct {
@@ -109,8 +110,12 @@ func (r *Running) sampleAdminSurface() (adminSurface, error) {
 	if unix.Fstatfs(dir, &fs) != nil || fs.Type != zfsMagic || fs.Flags&privateFlags != privateFlags {
 		return adminSurface{}, ErrCapsule
 	}
+	tunnels, err := r.staged.observeNspawnTunnels()
+	if err != nil {
+		return adminSurface{}, ErrCapsule
+	}
 	mounts, err := confinementRead(proc+"/mountinfo", 2<<20)
-	if err != nil || !confinedMounts(string(mounts), mount.Mnt_id, r.storage.Record().Dataset+"/runtime") {
+	if err != nil || !confinedMounts(string(mounts), mount.Mnt_id, r.storage.Record().Dataset+"/runtime", tunnels) {
 		return adminSurface{}, ErrCapsule
 	}
 	var unique unix.Statx_t
@@ -135,7 +140,7 @@ func (r *Running) sampleAdminSurface() (adminSurface, error) {
 	if !p.Alive() {
 		return adminSurface{}, ErrCapsule
 	}
-	return adminSurface{unique.Mnt_id, mount.Ino, inner.Ino, sock.Ino}, nil
+	return adminSurface{unique.Mnt_id, mount.Ino, inner.Ino, sock.Ino, tunnels.exportDevice}, nil
 }
 
 func privateAdminStats(runtime, admin, socket unix.Statx_t, uid, gid uint32) bool {
@@ -152,8 +157,8 @@ func privateAdminStats(runtime, admin, socket unix.Statx_t, uid, gid uint32) boo
 		socket.Mode == unix.S_IFSOCK|0660 && socket.Nlink == 1
 }
 
-func confinedMounts(raw string, runtimeID uint64, dataset string) bool {
-	runtime, proc, run := false, false, false
+func confinedMounts(raw string, runtimeID uint64, dataset string, tunnels nspawnTunnels) bool {
+	var runtime, proc, run, incoming, export bool
 	for _, line := range strings.Split(strings.TrimSuffix(raw, "\n"), "\n") {
 		left, right, ok := strings.Cut(line, " - ")
 		fields, source := strings.Fields(left), strings.Fields(right)
@@ -179,6 +184,18 @@ func confinedMounts(raw string, runtimeID uint64, dataset string) bool {
 				return false
 			}
 			run = true
+		case target == "/run/host/incoming":
+			if incoming || source[0] != "tmpfs" || fields[2] != tunnels.incomingDevice ||
+				fields[3] != tunnels.incomingRoot || !strings.Contains(options, ",ro,") {
+				return false
+			}
+			incoming = true
+		case target == "/run/host/unix-export":
+			if export || source[0] != "tmpfs" || fields[2] != tunnels.exportDevice || fields[3] != "/" ||
+				!strings.Contains(options, ",nodev,") || !strings.Contains(options, ",nosuid,") || !strings.Contains(options, ",noexec,") {
+				return false
+			}
+			export = true
 		case target == "/etc/machine-id":
 			if !strings.Contains(options, ",ro,") || !strings.Contains(options, ",noexec,") {
 				return false
@@ -188,15 +205,14 @@ func confinedMounts(raw string, runtimeID uint64, dataset string) bool {
 			return false
 		case strings.HasPrefix(target, RuntimeRoot+"/"), strings.HasPrefix(target, "/proc/"),
 			strings.HasPrefix(target, "/sys/"), strings.HasPrefix(target, "/dev/"):
-		case target == BootstrapSocket || target == "/run/host" || target == "/run/host/os-release" ||
-			target == "/run/host/incoming" || target == "/run/host/unix-export":
+		case target == BootstrapSocket || target == "/run/host" || target == "/run/host/os-release":
 		default:
 			// In particular no mounts over executable, loader, library or
 			// configuration paths in the pinned read-only root.
 			return false
 		}
 	}
-	return runtime && proc && run
+	return runtime && proc && run && incoming && export
 }
 
 func sealedCodeMaps(raw string, device uint64) bool {
