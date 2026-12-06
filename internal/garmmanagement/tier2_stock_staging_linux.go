@@ -205,3 +205,23 @@ func (s *ReviewedTier2StockStager) Receipt(ctx context.Context) (StagedPool, err
 	}
 	return verified.stage, nil
 }
+
+// PreactivationForReceipt derives a read-only reviewer from the original,
+// locally confirmed creation receipt. The browser cannot choose a pool UUID.
+// The returned reviewer must still re-observe exact stock and GitHub state
+// before any later linkage review; this constructor does no upstream I/O.
+func (s *ReviewedTier2StockStager) PreactivationForReceipt(ctx context.Context) (*RepositoryPreactivationReviewer, DisabledPoolStageScope, error) {
+	stage, err := s.Receipt(ctx)
+	if err != nil {
+		return nil, DisabledPoolStageScope{}, err
+	}
+	scope := DisabledPoolStageScope{
+		RequestID: stage.RequestID, RepositoryID: stage.RepositoryID,
+		PoolID: stage.PoolID, ForgeEndpoint: s.scope.ForgeEndpoint,
+	}
+	reviewer, err := NewRepositoryPreactivationReviewer(s.reader, s.scope.OriginRequestID, scope, s.github)
+	if err != nil {
+		return nil, DisabledPoolStageScope{}, ErrTier2StockStageUnavailable
+	}
+	return reviewer, scope, nil
+}

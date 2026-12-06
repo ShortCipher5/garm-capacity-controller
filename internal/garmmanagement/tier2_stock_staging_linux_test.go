@@ -44,6 +44,9 @@ func TestReviewedTier2StockStageReusesExactAckWithoutAnotherPost(t *testing.T) {
 			if _, err := writer.registerRepositoryOrigin(ctx, origin, github, fixture); err != nil {
 				t.Fatal(err)
 			}
+			if r, stage, err := s.PreactivationForReceipt(ctx); r != nil || stage != (DisabledPoolStageScope{}) || !errors.Is(err, ErrTier2StockStageUnavailable) {
+				t.Fatalf("confirmed repository without stage produced a reviewer: %+v, %v", stage, err)
+			}
 			review, err := s.Review(ctx)
 			if err != nil || review.Summary().RepositoryID != repoID || review.Summary().StageID == "" {
 				t.Fatalf("review %+v %v", review.Summary(), err)
@@ -67,6 +70,9 @@ func TestReviewedTier2StockStageReusesExactAckWithoutAnotherPost(t *testing.T) {
 				}
 				if _, receiptErr := s.Receipt(ctx); !errors.Is(receiptErr, ErrTier2StockStageUnavailable) {
 					t.Fatal("unproven original acknowledgement returned", receiptErr)
+				}
+				if r, stage, err := s.PreactivationForReceipt(ctx); r != nil || stage != (DisabledPoolStageScope{}) || !errors.Is(err, ErrTier2StockStageUnavailable) {
+					t.Fatalf("unknown pool acknowledgement produced a reviewer: %+v, %v", stage, err)
 				}
 				return
 			}
@@ -93,6 +99,20 @@ func TestReviewedTier2StockStageReusesExactAckWithoutAnotherPost(t *testing.T) {
 			got, err := restarted.Receipt(ctx)
 			if err != nil || got != pool || f.posts != 1 {
 				t.Fatalf("restart receipt %+v %v (%d posts)", got, err, f.posts)
+			}
+			priorReads, priorGets, priorPosts, priorGitHub := f.reads, f.gets, f.posts, calls.Load()
+			r, stage, err := restarted.PreactivationForReceipt(ctx)
+			want := DisabledPoolStageScope{RequestID: pool.RequestID, RepositoryID: repoID, PoolID: poolID, ForgeEndpoint: origin.ForgeEndpoint}
+			if err != nil || stage != want || r == nil || r.manager != reader || r.originRequestID != origin.key() || r.stage != want || r.github != github {
+				t.Fatalf("restart reviewer escaped the exact original receipt or read-only identity: %+v, %v", stage, err)
+			}
+			if f.reads != priorReads || f.gets != priorGets || f.posts != priorPosts || calls.Load() != priorGitHub {
+				t.Fatal("local reviewer construction performed upstream I/O")
+			}
+			if _, err := r.Review(ctx); err == nil {
+				// The fixture pool advertises a different forge than the
+				// acknowledged repository. Construction cannot qualify it.
+				t.Fatal("a local receipt bypassed fresh forge verification")
 			}
 			if _, err := restarted.Review(ctx); !errors.Is(err, ErrTier2StockStageUnavailable) || f.posts != 1 {
 				t.Fatalf("spent scope offered another staging review: %v (%d posts)", err, f.posts)
