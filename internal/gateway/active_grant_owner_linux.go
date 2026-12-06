@@ -35,7 +35,7 @@ func (f *NativeStock) ObserveActiveGrantEvidence(ctx context.Context, b admissio
 			return admission.ActiveBrokerGrantEvidence{}
 		}
 		if _, seen := out.Owners[host.binding]; !seen {
-			if err := host.coordinator.VerifyInstalledRetirementCustody(ctx); err != nil {
+			if f.installedCustody && host.coordinator.VerifyInstalledRetirementCustody(ctx) != nil {
 				return admission.ActiveBrokerGrantEvidence{}
 			}
 			obs, err := host.coordinator.ObserveGrantOwnerEpoch(ctx)

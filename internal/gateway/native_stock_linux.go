@@ -36,17 +36,19 @@ type nativeStockPool struct {
 // NativeStock is a concrete create-only bridge, separate from Facade's prepared
 // and direct-Incus contracts. It cannot authorize native deletion or release.
 type NativeStock struct {
-	store        *admission.SQLiteStore
-	controller   string
-	pools        map[string]nativeStockPool
-	guarded      bool
-	activeWriter bool
+	store            *admission.SQLiteStore
+	controller       string
+	pools            map[string]nativeStockPool
+	guarded          bool
+	activeWriter     bool
+	installedCustody bool
 }
 
 // NewActiveGuardedNativeStock constructs the Tier 1 guarded bridge strictly on
 // an activated v33 canonical active writer ledger (never an offline file and
-// never an ordinary v32 OpenRuntimeSQLite handle). Only the separately operated
-// Tier 1 writer service opens this constructor.
+// never an ordinary v32 OpenRuntimeSQLite handle). This constructor allows
+// exercising the ledger in isolation. The installed writer must also prove
+// custody with NewInstalledActiveGuardedNativeStock.
 func NewActiveGuardedNativeStock(ctx context.Context, store *admission.SQLiteStore, controller string, pools map[string]NativeStockPool) (*NativeStock, error) {
 	return buildNativeStock(ctx, store, controller, pools, true, true)
 }

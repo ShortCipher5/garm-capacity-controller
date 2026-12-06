@@ -1009,15 +1009,12 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 			t.Fatal(err)
 		}
 		hostCfg := newHostConfig(srv.Store())
-		ns, err := gateway.NewActiveGuardedNativeStock(ctx, srv.Store(), tier1Controller, map[string]gateway.NativeStockPool{
+		ns, err := gateway.NewInstalledActiveGuardedNativeStock(ctx, srv.Store(), tier1Controller, map[string]gateway.NativeStockPool{
 			tier1PoolA: {Metadata: metaA, Ownership: ownershipA, Hosts: map[string]nativecontroller.Configuration{"host-a": hostCfg}},
 			tier1PoolB: {Metadata: metaB, Ownership: ownershipB, Hosts: map[string]nativecontroller.Configuration{"host-a": hostCfg}},
 		})
 		if err != nil {
 			t.Fatal(err)
-		}
-		if err := ns.VerifyInstalledRetirementCustody(ctx); err != nil {
-			t.Fatalf("fixture installed retirement custody is unavailable: %v", err)
 		}
 		if err := srv.AttachActiveNativeStock(ns); err != nil {
 			t.Fatal(err)

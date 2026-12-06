@@ -302,9 +302,12 @@ func buildActiveNativeStock(ctx context.Context, srv *tier1writer.Server, cfg wr
 		}
 	}
 
-	ns, err := gateway.NewActiveGuardedNativeStock(ctx, store, cfg.Controller, pools)
+	ns, err := gateway.NewInstalledActiveGuardedNativeStock(ctx, store, cfg.Controller, pools)
 	if err != nil {
 		cleanup()
+		if errors.Is(err, gateway.ErrInstalledRetirementCustody) {
+			return nil, noop, errGuardedOwnerCustody
+		}
 		return nil, noop, err
 	}
 	return ns, cleanup, nil
@@ -342,12 +345,6 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 	}
 	defer cleanupStock()
 
-	probeCtx, cancelProbe := context.WithTimeout(ctx, 15*time.Second)
-	err = ns.VerifyInstalledRetirementCustody(probeCtx)
-	cancelProbe()
-	if err != nil {
-		return errGuardedOwnerCustody
-	}
 	if err := srv.AttachActiveNativeStock(ns); err != nil {
 		return err
 	}

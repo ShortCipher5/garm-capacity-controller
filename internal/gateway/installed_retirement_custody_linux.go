@@ -4,6 +4,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -13,6 +14,29 @@ import (
 )
 
 const retirementCustodyStartupTimeout = 30 * time.Second
+
+var ErrInstalledRetirementCustody = errors.New("installed Tier 1 owner custody unavailable")
+
+// NewInstalledActiveGuardedNativeStock requires complete current custody
+// before returning the bridge used by the installed writer. Later grant
+// cycles recheck the selected host. Ledger-only fixtures use the model
+// constructor without advertising installed custody.
+func NewInstalledActiveGuardedNativeStock(ctx context.Context, store *admission.SQLiteStore, controller string, pools map[string]NativeStockPool) (*NativeStock, error) {
+	if ctx == nil {
+		return nil, ErrPolicy
+	}
+	f, err := NewActiveGuardedNativeStock(ctx, store, controller, pools)
+	if err != nil {
+		return nil, err
+	}
+	probe, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := f.VerifyInstalledRetirementCustody(probe); err != nil {
+		return nil, ErrInstalledRetirementCustody
+	}
+	f.installedCustody = true
+	return f, nil
+}
 
 // VerifyInstalledRetirementCustody checks current route enrollment and contacts
 // each independently pinned custodian once per host. It does not grant
