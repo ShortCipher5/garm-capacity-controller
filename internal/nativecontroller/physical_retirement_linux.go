@@ -130,14 +130,31 @@ func (c *Coordinator) ObservePhysicalRetirement(ctx context.Context, authority a
 
 // ReleaseGuardedRetired obtains fresh authenticated ZFS physical retirement
 // proof from the pinned owner and executes the one-time transactional ledger
-// release for (authority, handle, expectedGroupID). Duplicate release attempts
-// fail closed with admission.ErrStockAlreadyReleased.
+// release for (authority, handle, expectedGroupID). A verified existing release
+// converges from the durable record even when the owner can no longer prove
+// physical disappearance.
 func (c *Coordinator) ReleaseGuardedRetired(ctx context.Context, authority admission.StockProviderAuthority, handle stockhandle.Handle, expectedGroupID ...string) (admission.GuardedStockReleaseResult, error) {
 	if c == nil || c.store == nil || c.ownerEpoch == nil || ctx == nil || ctx.Err() != nil || handle.String() == "" {
 		return admission.GuardedStockReleaseResult{}, ErrConfiguration
 	}
 	if storeRefusedForNative(c.store) {
 		return admission.GuardedStockReleaseResult{}, ErrUnqualified
+	}
+	if len(expectedGroupID) > 1 {
+		return admission.GuardedStockReleaseResult{}, admission.ErrStockRelease
+	}
+	tombstone, released, err := c.store.LookupGuardedOriginalStockRelease(ctx, authority, handle)
+	if err != nil {
+		return admission.GuardedStockReleaseResult{}, err
+	}
+	if released {
+		if tombstone.OwnerIncarnation != c.ownerEpoch.OwnerIncarnation {
+			return admission.GuardedStockReleaseResult{}, admission.ErrNativeOwnerFence
+		}
+		if len(expectedGroupID) == 1 && expectedGroupID[0] != "" && expectedGroupID[0] != tombstone.GroupID {
+			return admission.GuardedStockReleaseResult{}, admission.ErrStockRelease
+		}
+		return admission.GuardedStockReleaseResult{}, admission.ErrStockAlreadyReleased
 	}
 	proof, err := c.ObservePhysicalRetirement(ctx, authority, handle)
 	if err != nil {
