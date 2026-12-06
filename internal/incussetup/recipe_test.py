@@ -305,6 +305,8 @@ class RecipeTests(unittest.TestCase):
                 self.assertIsNone(observe([found | {"name": "another-pool"}]))
                 self.assertIsNone(observe([found], {"environment": server["environment"] |
                                                    {"certificate_fingerprint": "b" * 64}}))
+        fetch = Mock(side_effect=[server, recipe.http.client.RemoteDisconnected()])
+        self.assertIsNone(recipe.configured_storage_driver(fetch, "6.0.4", fingerprint))
 
     def test_existing_network_only_is_not_pristine(self):
         server={"auth":"trusted","environment":{"server":"incus","server_version":"7.0.2","server_clustered":False},"config":{}}

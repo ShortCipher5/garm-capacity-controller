@@ -124,7 +124,7 @@ def configured_storage_driver(fetch, version, fingerprint):
         after = fetch("")["environment"]
         if (after.get("server_version"), after.get("certificate_fingerprint")) == (version, fingerprint):
             return driver
-    except (AttributeError, KeyError, TypeError, Unknown, OSError, ValueError):
+    except (AttributeError, KeyError, TypeError, Unknown, OSError, ValueError, http.client.HTTPException):
         return None
     return None
 
