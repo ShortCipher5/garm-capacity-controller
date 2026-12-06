@@ -264,7 +264,7 @@ func (c *ciHealthRuntime) publishCycleWithPersistence(ctx context.Context, cycle
 		}
 	}
 	if history != nil && cycle.State() == cihealthsource.CycleObserved && c.hasHistoryTrends() {
-		result, err := history.SummarizeObservedTrends(ctx, cycle)
+		result, err := history.SummarizeObservedTrendsWithUsage(ctx, cycle, store)
 		if err != nil || (result.Current() && c.snapshot.PublishRetainedTrends(result) != nil) {
 			c.disableHistory()
 		}
