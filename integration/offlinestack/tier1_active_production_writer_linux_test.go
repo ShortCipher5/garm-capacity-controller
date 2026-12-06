@@ -136,6 +136,7 @@ type activeRPCOwner struct {
 	incarnation        string
 	scopeSHA256        string
 	descriptor         nativeidentity.Descriptor
+	custody            *fixtureRetirementCustody
 	seq                int
 	dropNextStartACK   bool
 	dropNextDeleteACK  bool
@@ -175,6 +176,20 @@ func (o *activeRPCOwner) postClaim(ctx context.Context, route string, body any, 
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
+func (o *activeRPCOwner) originalPhysicalIdentity(st *tier1ExecState) nativeidentity.PhysicalIdentityRecord {
+	p := st.parent
+	return nativeidentity.PhysicalIdentityRecord{
+		PermitID: p.Envelope.PermitID, EnvelopeDigest: p.EnvelopeDigest, ParentClaimID: p.ClaimID,
+		DomainID: p.Envelope.DomainID, PolicyDigest: p.Envelope.PolicyDigest,
+		OwnerIncarnation: o.incarnation, OwnerScopeSHA256: o.scopeSHA256,
+		NativeName: p.Envelope.NativeName, CreateStepClaimID: st.create.ID, CreateOperationID: st.createOpID,
+		StartStepClaimID: st.start.ID, StartOperationID: st.startOpID,
+		ResourceID: st.resourceID, Generation: st.generation,
+		StorageBackend: "zfs", Dataset: "private/containers/" + p.Envelope.NativeName, DatasetGUID: st.datasetGUID,
+		PIDNamespaceInode: st.pidnsIno, CgroupInode: st.cgroupIno,
+	}
+}
+
 func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -212,6 +227,11 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get(nativeidentity.OwnerEpochHeader) != o.incarnation ||
 		r.Header.Get(nativeidentity.OwnerEpochScopeHeader) != o.scopeSHA256 {
 		w.WriteHeader(409)
+		return
+	}
+
+	if r.Method == http.MethodGet && r.URL.Path == "/v1/native/retirement-armed" {
+		o.custody.serveArmed(w, r, o.descriptor.DomainID, o.descriptor.PolicyDigest, o.incarnation, o.scopeSHA256)
 		return
 	}
 
@@ -493,17 +513,7 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(404)
 			return
 		}
-		p := st.parent
-		_ = json.NewEncoder(w).Encode(nativeidentity.PhysicalIdentityRecord{
-			PermitID: p.Envelope.PermitID, EnvelopeDigest: p.EnvelopeDigest, ParentClaimID: p.ClaimID,
-			DomainID: p.Envelope.DomainID, PolicyDigest: p.Envelope.PolicyDigest,
-			OwnerIncarnation: o.incarnation, OwnerScopeSHA256: o.scopeSHA256,
-			NativeName: p.Envelope.NativeName, CreateStepClaimID: st.create.ID, CreateOperationID: st.createOpID,
-			StartStepClaimID: st.start.ID, StartOperationID: st.startOpID,
-			ResourceID: st.resourceID, Generation: st.generation,
-			StorageBackend: "zfs", Dataset: "private/containers/" + p.Envelope.NativeName, DatasetGUID: st.datasetGUID,
-			PIDNamespaceInode: st.pidnsIno, CgroupInode: st.cgroupIno,
-		})
+		_ = json.NewEncoder(w).Encode(o.originalPhysicalIdentity(st))
 		return
 	}
 
@@ -514,9 +524,6 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 		if isDelete {
 			route = tier1writer.RouteOwnerClaimRetireDelete
 			permit = strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/native/executions/"), "/retire-delete")
-			o.deleteCalls++
-		} else {
-			o.stopCalls++
 		}
 		st := o.execs[permit]
 		if st == nil || o.replacementUUID[permit] != "" || o.replacementGen[permit] != "" {
@@ -540,8 +547,14 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 		st.retireIntent = in
 		o.byRetireStep[claim.ID] = st
 		if !isDelete {
+			o.stopCalls++
 			st.stopClaim = claim
 		} else {
+			if err := o.custody.acceptDelete(r.Context(), o.originalPhysicalIdentity(st), in, claim, st.deleteOpID); err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			o.deleteCalls++
 			st.deleteClaim = claim
 			if o.dropNextDeleteACK {
 				o.dropNextDeleteACK = false
@@ -576,7 +589,6 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			now := time.Now().UTC()
-			p := st.parent
 			in := st.retireIntent
 			delRec := nativeidentity.RetirementOperationRecord{
 				PermitID: in.PermitID, IntentDigest: st.deleteClaim.IntentDigest, ClaimID: st.deleteClaim.ID,
@@ -584,20 +596,10 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 				NativeName: in.NativeName, ResourceID: in.ResourceID, Dataset: in.Dataset,
 				DatasetGUID: in.DatasetGUID, Step: admission.NativeRetireDelete, OperationID: st.deleteOpID, Outcome: "succeeded",
 			}
-			origRec := nativeidentity.PhysicalIdentityRecord{
-				PermitID: p.Envelope.PermitID, EnvelopeDigest: p.EnvelopeDigest, ParentClaimID: p.ClaimID,
-				DomainID: p.Envelope.DomainID, PolicyDigest: p.Envelope.PolicyDigest,
-				OwnerIncarnation: o.incarnation, OwnerScopeSHA256: o.scopeSHA256,
-				NativeName: p.Envelope.NativeName, CreateStepClaimID: st.create.ID, CreateOperationID: st.createOpID,
-				StartStepClaimID: st.start.ID, StartOperationID: st.startOpID,
-				ResourceID: st.resourceID, Generation: st.generation,
-				StorageBackend: "zfs", Dataset: "private/containers/" + p.Envelope.NativeName, DatasetGUID: st.datasetGUID,
-				PIDNamespaceInode: st.pidnsIno, CgroupInode: st.cgroupIno,
-			}
 			_ = json.NewEncoder(w).Encode(nativeretained.PhysicalProofDescriptor{
 				Version: nativeretained.PhysicalProofVersion, Challenge: ch, IssuedAt: now,
 				OwnerIncarnation: o.incarnation, OwnerScopeSHA256: o.scopeSHA256,
-				Owner: o.descriptor, Original: origRec, Delete: delRec, StorageBackend: "zfs",
+				Owner: o.descriptor, Original: o.originalPhysicalIdentity(st), Delete: delRec, StorageBackend: "zfs",
 				CgroupInode: st.cgroupIno, CgroupRemoved: true, CgroupObservedAt: now,
 				NamespaceInode: st.pidnsIno, NamespaceTerminated: true, NamespaceObservedAt: now,
 				InstanceAbsent: true, InstanceObservedAt: now,
@@ -817,6 +819,8 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 		byStep:          map[string]*tier1ExecState{},
 		byRetireStep:    map[string]*tier1ExecState{},
 	}
+	owner.custody = newFixtureRetirementCustody(t, pki, owner.incarnation, owner.scopeSHA256)
+	enrolledOwner := owner.custody.heads.enrollment
 	ownerSrv := httptest.NewUnstartedServer(http.HandlerFunc(owner.serve))
 	ownerSrv.Config.ErrorLog = log.New(io.Discard, "", 0)
 	ownerSrv.TLS = &tls.Config{
@@ -988,10 +992,12 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 		return nativecontroller.Configuration{
 			Store: store, Policy: policy, DomainBindingSequence: domainBinding.Sequence,
 			PollInterval: 10 * time.Millisecond, TerminalTimeout: 10 * time.Second, RequireOwnerEpoch: true,
+			RetirementCustody: owner.custody.reader, RetirementArmed: &owner.custody.pin,
 			Owner: nativeidentity.Configuration{
 				Endpoint: ownerSrv.URL, TLS: writerOwnerCallTLS,
 				DomainID: policy.DomainID(), PolicyDigest: policy.Digest(),
 				OwnerClientLeaf: ownerClientFP, OwnerServerLeaf: ownerServerFP,
+				ExpectedOwnerEpoch: enrolledOwner.OwnerGeneration, ExpectedOwnerScope: enrolledOwner.Binding.Scope,
 			},
 		}
 	}
@@ -1009,6 +1015,9 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 		})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if err := ns.VerifyInstalledRetirementCustody(ctx); err != nil {
+			t.Fatalf("fixture installed retirement custody is unavailable: %v", err)
 		}
 		if err := srv.AttachActiveNativeStock(ns); err != nil {
 			t.Fatal(err)
@@ -1336,6 +1345,19 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	owner.dropNextDeleteACK = true
 	owner.blockedProofPermit = permitA
 	owner.mu.Unlock()
+
+	owner.custody.heads.setUnavailable(true)
+	_, reason, holdErr := bridge.DeleteStockProviderWithReason(ctx, handleA.String(), authA)
+	owner.custody.heads.setUnavailable(false)
+	if !errors.Is(holdErr, gateway.ErrUnavailable) || reason != gateway.NativeStockBlockedRetirementCustody {
+		t.Fatalf("expected missing independent custody to block retirement: %s, %v", reason, holdErr)
+	}
+	owner.mu.Lock()
+	beforeStop, beforeDelete := owner.stopCalls, owner.deleteCalls
+	owner.mu.Unlock()
+	if beforeStop != 0 || beforeDelete != 0 {
+		t.Fatalf("unknown custody dispatched STOP or DELETE: %d/%d", beforeStop, beforeDelete)
+	}
 
 	assertBlockedWithoutRelease := func() {
 		t.Helper()
