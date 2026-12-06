@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import shutil
+import stat
 import sys
 import unittest
 from types import SimpleNamespace
@@ -84,28 +85,114 @@ class RecipeTests(unittest.TestCase):
         with (patch.object(recipe, "os_supported", return_value=True),
               patch.object(recipe.os.path, "exists", return_value=True),
               patch.object(recipe, "api", side_effect=paths.__getitem__),
-              patch.object(shutil, "which", return_value="/usr/sbin/dnsmasq") as which):
+              patch.object(recipe, "prepared_bridge_helper_state", return_value="installed") as helper):
             approved = recipe.inspect()
             self.assertEqual(approved, ("pristine", "6.0.4"))
-            which.return_value = None
+            helper.return_value = "absent"
             self.assertEqual(recipe.inspect(), ("pristine_missing_dnsmasq", "6.0.4"))
             self.assertEqual(recipe.transition(approved, recipe.inspect, install, initialize, journal),
                              ("changed", "pristine_missing_dnsmasq", "6.0.4"))
-            which.assert_called_with("dnsmasq", path=recipe.ENV["PATH"])
+            helper.assert_called_with()
+            helper.return_value = "unknown"
+            missing = Mock()
+            self.assertEqual(recipe.inspect(missing), ("manual_review", "6.0.4"))
+            missing.assert_not_called()
+            self.assertEqual(recipe.transition(approved, recipe.inspect, install, initialize, journal),
+                             ("changed", "manual_review", "6.0.4"))
             profile["devices"] = {"root": {"type": "disk", "pool": "existing", "path": "/"}}
             paths["/storage-pools?recursion=1"] = [{"name": "existing", "status": "Created", "driver": "dir"}]
-            which.reset_mock()
+            helper.reset_mock()
             self.assertEqual(recipe.inspect(), ("configured", "6.0.4"))
-            which.assert_not_called()
+            helper.assert_not_called()
         for call in (install, initialize, journal):
             call.assert_not_called()
+
+    def test_prepared_helper_requires_exact_native_package_and_unmodified_metadata(self):
+        def reply(out=b"", err=b"", code=0):
+            return SimpleNamespace(returncode=code, stdout=out, stderr=err)
+        installed = reply(b"dnsmasq-base:amd64\tamd64\t2.91-1+deb13u2\tinstall ok installed\n")
+        owned = reply(b"dnsmasq-base:amd64: /usr/sbin/dnsmasq\n")
+        present = (1, 4)
+        with (patch.object(shutil, "which", return_value=recipe.BRIDGE_HELPER) as which,
+              patch.object(recipe, "native_package_architecture", return_value="amd64"),
+              patch.object(recipe, "bridge_helper_identity", return_value=present) as stat_path,
+              patch.object(recipe.subprocess, "run") as run):
+            run.side_effect = [installed, owned, installed]
+            self.assertEqual(recipe.prepared_bridge_helper_state(), "installed")
+            status = ["/usr/bin/dpkg-query", "-W",
+                      "-f=${binary:Package}\t${Architecture}\t${Version}\t${Status}\n", "dnsmasq-base"]
+            self.assertEqual([entry.args[0] for entry in run.call_args_list],
+                             [status, ["/usr/bin/dpkg-query", "-S", recipe.BRIDGE_HELPER], status])
+            self.assertTrue(all(entry.kwargs["env"] is recipe.ENV and entry.kwargs["timeout"] == 2
+                                for entry in run.call_args_list))
+            for bad in (reply(installed.stdout.replace(b"amd64", b"arm64")),
+                        reply(installed.stdout.replace(b"ok installed", b"ok unpacked")),
+                        reply(installed.stdout * 2), reply(installed.stdout, b"warning"),
+                        reply(installed.stdout.replace(b"2.91", b"\xff"))):
+                run.side_effect = [bad]
+                self.assertEqual(recipe.prepared_bridge_helper_state(), "unknown")
+            for wrong in (reply(b"dnsmasq-base, dnsmasq-alt: /usr/sbin/dnsmasq\n"),
+                          reply(b"diversion by local: /usr/sbin/dnsmasq\n"),
+                          reply(b"dnsmasq-base:arm64: /usr/sbin/dnsmasq\n"),
+                          reply(b"dnsmasq-base: /usr/bin/dnsmasq\n")):
+                run.side_effect = [installed, wrong]
+                self.assertEqual(recipe.prepared_bridge_helper_state(), "unknown")
+            run.side_effect = [installed, owned, reply(installed.stdout.replace(b"2.91", b"2.90"))]
+            self.assertEqual(recipe.prepared_bridge_helper_state(), "unknown")
+            stat_path.side_effect = [present, (1, 7)]
+            run.side_effect = [installed, owned, installed]
+            self.assertEqual(recipe.prepared_bridge_helper_state(), "unknown")
+            stat_path.side_effect = None
+            which.return_value = "/usr/bin/dnsmasq"
+            run.side_effect = [installed]
+            self.assertEqual(recipe.prepared_bridge_helper_state(), "unknown")
+
+    def test_prepared_helper_requires_root_protected_regular_executable(self):
+        good = dict(st_dev=1, st_ino=2, st_mode=stat.S_IFREG | 0o755, st_uid=0, st_gid=0,
+                    st_nlink=1, st_size=1600, st_mtime_ns=4, st_ctime_ns=5)
+        directory = SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
+        with patch.object(recipe.os, "lstat") as lstat:
+            lstat.side_effect = [directory] * 3 + [SimpleNamespace(**good)]
+            self.assertIsNotNone(recipe.bridge_helper_identity())
+            self.assertEqual([entry.args[0] for entry in lstat.call_args_list],
+                             ["/", "/usr", "/usr/sbin", recipe.BRIDGE_HELPER])
+            for bad in ({"st_mode": stat.S_IFLNK | 0o777}, {"st_mode": stat.S_IFREG | 0o775},
+                        {"st_mode": stat.S_IFREG | 0o644}, {"st_mode": stat.S_IFREG | 0o4755},
+                        {"st_uid": 1000}, {"st_gid": 1000}, {"st_nlink": 2}, {"st_size": 0}):
+                lstat.side_effect = [directory] * 3 + [SimpleNamespace(**(good | bad))]
+                with self.assertRaises(recipe.Unknown):
+                    recipe.bridge_helper_identity()
+            lstat.side_effect = [directory, SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o777)]
+            with self.assertRaises(recipe.Unknown):
+                recipe.bridge_helper_identity()
+            lstat.side_effect = [directory] * 3 + [FileNotFoundError()]
+            self.assertIsNone(recipe.bridge_helper_identity())
+
+    def test_absence_is_not_corrupt_or_incomplete_installed_state(self):
+        missing = SimpleNamespace(returncode=1, stdout=b"",
+                                  stderr=b"dpkg-query: no packages found matching dnsmasq-base\n")
+        with (patch.object(shutil, "which", return_value=None),
+              patch.object(recipe, "native_package_architecture", return_value="amd64"),
+              patch.object(recipe, "bridge_helper_identity", return_value=None) as stat_path,
+              patch.object(recipe, "bridge_package_query", return_value=missing) as query):
+            self.assertEqual(recipe.prepared_bridge_helper_state(), "absent")
+            stat_path.return_value = (1, 4)
+            self.assertEqual(recipe.prepared_bridge_helper_state(), "unknown")
+            stat_path.return_value = None
+            query.return_value = SimpleNamespace(returncode=1, stdout=b"", stderr=b"database unavailable")
+            self.assertEqual(recipe.prepared_bridge_helper_state(), "unknown")
+            query.return_value = SimpleNamespace(returncode=0, stderr=b"",
+                                                 stdout=b"dnsmasq-base\tamd64\t2.91-1\tinstall ok installed\n")
+            self.assertEqual(recipe.prepared_bridge_helper_state(), "unknown")
+            query.side_effect = recipe.subprocess.TimeoutExpired("dpkg-query", 2)
+            self.assertEqual(recipe.prepared_bridge_helper_state(), "unknown")
 
     def test_missing_daemon_installs_before_rechecking_bridge_helper(self):
         paths, profile = pristine_host_api()
         calls = []
         def available(*args, **kwargs):
             calls.append("check helper")
-            return "/usr/sbin/dnsmasq" if "start socket" in calls else None
+            return "installed" if "start socket" in calls else "absent"
         def run(argv, env=None):
             if argv[0] == "/usr/bin/apt-get":
                 self.assertEqual(argv[-2:], ["incus=6.0.4-2+deb13u12", "dnsmasq-base"])
@@ -126,7 +213,7 @@ class RecipeTests(unittest.TestCase):
               patch.object(recipe.subprocess, "run", return_value=Mock(returncode=1)),
               patch.object(recipe, "candidate", return_value="6.0.4-2+deb13u12"),
               patch.object(recipe, "api", side_effect=paths.__getitem__),
-              patch.object(shutil, "which", side_effect=available),
+              patch.object(recipe, "prepared_bridge_helper_state", side_effect=available),
               patch.object(recipe.tempfile, "TemporaryDirectory") as temp,
               patch.object(recipe, "run", side_effect=run)):
             temp.return_value.__enter__.return_value = "/fixture"
@@ -254,7 +341,7 @@ class RecipeTests(unittest.TestCase):
               patch.object(recipe, "os_supported", return_value=True),
               patch.object(recipe.os.path, "exists", return_value=True),
               patch.object(recipe, "api", side_effect=paths.__getitem__),
-              patch.object(shutil, "which", return_value=None),
+              patch.object(recipe, "prepared_bridge_helper_state", return_value="absent"),
               patch.object(recipe, "native_package_architecture", return_value="amd64") as arch,
               patch.object(recipe, "read_bridge_apt_hint", return_value=hint) as read):
             with contextlib.redirect_stdout(io.StringIO()) as stdout:
