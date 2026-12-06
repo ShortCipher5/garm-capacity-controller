@@ -58,6 +58,71 @@ function SetupWorkflow({workflow}) {
     })}</dl></>;
 }
 
+const preflightCommon = {
+  not_requested:["Not requested","This check was not configured for this inspection. No action was taken."],
+  observation_unavailable:["Unknown","The check could not be verified. Keep the current setup unchanged until it is reviewed."],
+};
+const incusPreflight = {
+  missing:["Absent","Incus was not found. Review the separate installation plan if one is offered."],
+  pristine:["Partial","Incus is installed but not initialized. Any initialization requires a separate reviewed change."],
+  pristine_missing_dnsmasq:["Partial","Incus is not initialized and its bridge prerequisite is missing. Review that prerequisite separately."],
+  configured:["Ready for review","An existing Incus installation was observed. Preserve it; check the connector separately."],
+  manual_review:["Partial or existing configuration","Preserve the existing state and review it manually before any change."],
+  unsupported:["Unsupported for this recipe","Do not apply the guided recipe to this host."],
+};
+const incusPartialReasons = {
+  daemon_inactive:"Incus was observed, but its local daemon is inactive. Preserve the current setup and review the service.",
+  daemon_unavailable:"The Incus daemon could not be verified. Preserve the current setup and review it manually.",
+  local_inventory_unknown:"The local package inventory could not be verified. Check it separately without changing the host.",
+  bridge_prerequisite_unverified:"The bridge prerequisite could not be verified. Check it before reviewing initialization.",
+  no_supported_package_candidate:"The inspection could not find a supported Incus package candidate. Keep the host unchanged.",
+};
+const zfsPreflight = {
+  stock_dir_existing:["Existing stock dir storage","Preserve the observed dir pool. It is not evidence that ZFS is absent or qualified."],
+  stock_dir_separate_lane:["Stock dir review only","Stock dir and guarded ZFS are separate. This result does not verify ZFS or authorize a storage change."],
+  wrong_driver:["Different storage driver","The observed root driver does not match the requested driver. Preserve it and review storage separately; no conversion is offered."],
+  uncertain_topology:["Partial or unverified topology","The inspection could not establish the requested ZFS topology. Preserve the host and review storage separately."],
+};
+const monitorPreflight = {
+  absent:["Absent","The host monitor was not observed. Review monitor setup separately if you want health collection."],
+  installed_inactive:["Partial","The monitor is installed but inactive. Review its local service state before starting or changing it."],
+  installed_not_enrolled:["Partial","The monitor is installed, but enrollment is not verified. Review enrollment separately."],
+  installed_health_unknown:["Unknown","The monitor is installed, but current health could not be verified. Check the enrolled source before relying on it."],
+  stale:["Stale","Monitor observations are no longer current. Verify collection and wait for a fresh report before relying on them."],
+  ownership_mismatch:["Identity mismatch","Preserve the existing service. Review which host owns the monitor enrollment before making changes."],
+  ready:["Ready for review","Current monitor signals were observed for this host. This alone does not enable placement."],
+};
+const unreportedPreflight = ["Not reported","This inspection does not report this check. Its state is unknown."];
+const unfamiliarPreflight = ["Unknown","The inspection did not return a recognized result. Review it separately before any change."];
+function preflightRow(preflight, key, states, incusState) {
+  if(!preflight || typeof preflight!=="object" || Array.isArray(preflight) || !Object.hasOwn(preflight,key)) {
+    // Old gateways still provide the explicit existing Incus report. Never
+    // infer ZFS or monitor readiness from Incus or a root driver name.
+    return key==="incus" && Object.hasOwn(states,incusState) ? states[incusState] : unreportedPreflight;
+  }
+  const signal=preflight[key];
+  if(!signal || typeof signal!=="object" || Array.isArray(signal) || typeof signal.state!=="string")return unfamiliarPreflight;
+  if(Object.hasOwn(preflightCommon,signal.state))return preflightCommon[signal.state];
+  if(key==="incus" && signal.state!==incusState)return unfamiliarPreflight;
+  const row=Object.hasOwn(states,signal.state)?states[signal.state]:unfamiliarPreflight;
+  return key==="incus" && signal.state==="manual_review" && typeof signal.reason_code==="string" &&
+    Object.hasOwn(incusPartialReasons,signal.reason_code) ? [row[0],incusPartialReasons[signal.reason_code]] : row;
+}
+
+function HostPreflight({preflight, incusState}) {
+  const rows=[["incus","Incus",incusPreflight],["zfs","ZFS",zfsPreflight],["monitor","Host monitor",monitorPreflight]];
+  return <section aria-label="Host preflight">
+    <h5>Host preflight</h5>
+    <p>Read-only observations for this pinned host. Inspection does not install, repair or qualify anything, and it does not enable placement.</p>
+    <dl>{rows.map(([key,label,states])=>{
+      // Only fixed vetted labels are printed, never remote command output,
+      // reason text, or action names supplied by the server response.
+      const [state,next]=preflightRow(preflight,key,states,incusState);
+      return <div key={key} role="group" aria-label={label}><dt>{label}</dt><dd><strong>{state}</strong></dd><dd>{next}</dd></div>;
+    })}</dl>
+  </section>;
+}
+
 function BridgeAPTHint({hint}) {
   if (!hint) return null;
   if (hint.status==="unverified_local_candidate" && typeof hint.version==="string" && typeof hint.architecture==="string") {
@@ -636,6 +701,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
     {!review&&<SetupWorkflow workflow={target.workflow}/>}
     <button type="button" disabled={busy||target.running} onClick={()=>send("inspect")}>Inspect host without installing</button></>}
     {review&&<><h5>Read-only host observation</h5><SetupWorkflow workflow={review.workflow}/><p>{states[review.report.state]} {review.report.server_version&&(review.report.state==="missing"?"Debian package candidate: ":"Daemon version: ")+review.report.server_version+"."}</p>
+    <HostPreflight preflight={review.host_preflight} incusState={review.report.state}/>
     {review.report.state==="configured"&&<p>Default profile root storage {typeof review.report.root_storage_driver==="string" && /^[a-z][a-z0-9-]{0,31}$/.test(review.report.root_storage_driver)
       ? <><code>{review.report.root_storage_driver}</code>.</>
       : "could not be verified."} Stock GARM supports <code>dir</code>. Guarded scaling requires separately qualified <code>ZFS</code> storage.</p>}
