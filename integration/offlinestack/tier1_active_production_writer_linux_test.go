@@ -983,9 +983,11 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	t.Cleanup(metaB.Close)
 
 	newHostConfig := func(store *admission.SQLiteStore) nativecontroller.Configuration {
+		// This positive lifecycle fixture measures accepted-write recovery. Give
+		// its loopback mTLS and SQLite terminal observations time under -race.
 		return nativecontroller.Configuration{
 			Store: store, Policy: policy, DomainBindingSequence: domainBinding.Sequence,
-			PollInterval: 10 * time.Millisecond, TerminalTimeout: time.Second, RequireOwnerEpoch: true,
+			PollInterval: 10 * time.Millisecond, TerminalTimeout: 10 * time.Second, RequireOwnerEpoch: true,
 			Owner: nativeidentity.Configuration{
 				Endpoint: ownerSrv.URL, TLS: writerOwnerCallTLS,
 				DomainID: policy.DomainID(), PolicyDigest: policy.Digest(),
