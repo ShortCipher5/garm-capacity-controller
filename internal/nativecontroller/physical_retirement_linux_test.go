@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -144,7 +145,10 @@ func TestPhysicalRetirementRequiresZFSKernelAndStorageAbsenceAndReleasesOnce(t *
 	owner.mu.Lock()
 	owner.proofMutator = nil
 	owner.mu.Unlock()
-	backupDir := t.TempDir()
+	backupDir := filepath.Join(t.TempDir(), "private")
+	if err := os.Mkdir(backupDir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	backup := filepath.Join(backupDir, "backup.db")
 	restoredPath := filepath.Join(backupDir, "restored.db")
 	if err := f.s.BackupSQLite(ctx, backup); err != nil {
