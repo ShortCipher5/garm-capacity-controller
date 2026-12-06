@@ -5,6 +5,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdbool.h>
+#include <signal.h>
+#include <sys/resource.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -53,6 +56,55 @@ expect_contender(int fd, int blocked)
     assert(WIFEXITED(state) && WEXITSTATUS(state) == 0);
 }
 
+extern bool modstatdb_can_lock(void);
+extern void garm_fixture_call_native_db_open(void);
+extern void garm_fixture_call_native_trigger_start(void);
+
+static void
+expect_stage_abort(void (*call)(void))
+{
+    pid_t p = fork();
+    assert(p >= 0);
+    if (!p) {
+        const struct rlimit limit = {0, 0};
+        assert(setrlimit(RLIMIT_CORE, &limit) == 0);
+        call();
+        _exit(0);
+    }
+    int state;
+    assert(waitpid(p, &state, 0) == p && WIFSIGNALED(state) && WTERMSIG(state) == SIGABRT);
+}
+
+struct continuation_fixture {
+    struct garm_bridge_prestate *expected;
+    int calls;
+    int result;
+};
+
+static int
+during_native_adoption(void *arg)
+{
+    struct continuation_fixture *c = arg;
+    struct garm_bridge_prestate *e = c->expected;
+    c->calls++;
+    assert(garm_bridge_dpkg_stage_current(e->db_lock, e->triggers_lock));
+    assert(garm_bridge_trigger_stage_current(e->triggers_lock));
+    assert(!garm_bridge_dpkg_stage_current(e->triggers_lock, e->db_lock));
+    assert(!modstatdb_can_lock());
+    expect_stage_abort(garm_fixture_call_native_db_open);
+    expect_stage_abort(garm_fixture_call_native_trigger_start);
+    assert(garm_bridge_dpkg_stage_continue(e, during_native_adoption, c) == EINVAL);
+    expect_contender(e->db_lock, 1);
+    expect_contender(e->triggers_lock, 1);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child)
+        _exit(garm_bridge_dpkg_stage_current(e->db_lock, e->triggers_lock) != 0);
+    int state;
+    assert(waitpid(child, &state, 0) == child && WIFEXITED(state) && WEXITSTATUS(state) == 0);
+    return c->result;
+}
+
 int
 main(void)
 {
@@ -86,6 +138,17 @@ main(void)
     expect_contender(e.db_lock, 0);
     expect_contender(e.triggers_lock, 0);
 
+    struct continuation_fixture c = {.expected = &e};
+    assert(garm_bridge_dpkg_stage_continue(&e, during_native_adoption, &c) == 0);
+    assert(c.calls == 1 && !garm_bridge_dpkg_stage_current(e.db_lock, e.triggers_lock));
+    expect_contender(e.db_lock, 0);
+    expect_contender(e.triggers_lock, 0);
+    c.result = ECANCELED;
+    assert(garm_bridge_dpkg_stage_continue(&e, during_native_adoption, &c) == ECANCELED);
+    assert(c.calls == 2 && !garm_bridge_trigger_stage_current(e.triggers_lock));
+    expect_contender(e.db_lock, 0);
+    expect_contender(e.triggers_lock, 0);
+
     int ready[2], release[2];
     assert(pipe(ready) == 0 && pipe(release) == 0);
     pid_t writer = fork();
@@ -110,6 +173,8 @@ main(void)
     e.boot_deadline_ns = now_boot() + 10000000000U;
     put(root, "status", "modified");
     assert(garm_bridge_prestate_lock(&e) != 0);
+    assert(garm_bridge_dpkg_stage_continue(&e, during_native_adoption, &c) != 0);
+    assert(c.calls == 2);
     put(root, "status", status);
     put(triggers, "Unincorp", "deferred fixture");
     assert(garm_bridge_prestate_lock(&e) != 0);

@@ -213,3 +213,10 @@ garm_bridge_prestate_unlock(const struct garm_bridge_prestate *e)
     int two = set_lock(e->db_lock, F_UNLCK);
     return one ? one : two;
 }
+
+int
+garm_bridge_prestate_identity_held(const struct garm_bridge_prestate *e)
+{
+    struct stat root;
+    return identity(e, &root) && live(e->boot_deadline_ns) ? 0 : ESTALE;
+}

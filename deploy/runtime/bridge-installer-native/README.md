@@ -4,7 +4,8 @@ This directory contains one lock-coupled, descriptor-only prestate check and an
 exactly pinned Debian 1.22.22 source patch to provide the guarded entry seam.
 It never invokes dpkg, enables a route, unpacks a package, or grants any
 permission to continue mutation. A build with `GARM_BRIDGE_PRESTATE_STAGE`
-refuses generic CLI use before config/hooks and refuses native write opens.
+refuses generic CLI use before config/hooks and refuses generic native database
+and trigger opens, including reads.
 No production binary or enabling instructions are supplied.
 
 On Linux, the guard uses the exact whole-file traditional POSIX write locks
@@ -24,7 +25,14 @@ the database lock, and that changed status, pending updates/deferred triggers,
 an expired boot deadline, or replaced lock identity refuse. The source
 staging check verifies the official Debian tar's exact SHA-256, applies the
 patch with no fuzz, compiles the patched translation units with a clearly
-synthetic configuration, and builds only the guard fixture. Run
+synthetic configuration, and links only the descriptor-adoption and denial
+sections into a guard fixture. The exact patched native db and trigger slots
+borrow the originally held descriptors while one compile-time, nonmutating
+callback runs. Nested custody and use from a different PID refuse; a separate
+process sees both original locks inside the callback, and both are released
+after a normal return or refusal. The fixture invokes only the stage-abort
+branches of the generic source APIs, demonstrating no generic lock create,
+config recovery or trigger discovery can substitute for adoption. Run
 `sh check-fixture.sh /path/to/dpkg_1.22.22.tar.xz` from this directory or any
 working directory. The script does not fetch dependencies, link a Debian
 package manager, or invoke any package or host commands. A candidate release
@@ -51,3 +59,26 @@ Still required before a write path exists:
   reviewed build and independent isolated installed qualification. A compiled
   object, Linux synthetic contention test, and offline asset inventory are not
   equivalent to installed qualification.
+
+## Production architecture decision
+
+A generic dpkg continuation cannot safely inherit these two slots unchanged.
+`trigdef_update_start` may independently open/create/truncate the lock, registers
+a per-call cleanup that unlocks it, and reopens the deferred queue by name.
+`trig_incorporate` runs not only at database open but around script execution;
+`modstatdb_shutdown` checkpoints and releases via the generic cleanup stack.
+Merely setting the lock file descriptors does not move those side effects
+under the caller's policy. The stage therefore forbids all those generic
+entry points instead of substituting borrowed lock data into stock flow.
+
+Recommended if automatic install is required: maintain a fixed, versioned
+Debian engine patch with descriptor-scoped journal/trigger adapters and an
+explicit reviewed trigger effect graph; adopt the observed original descriptors
+through all durable transitions. A more limited supported image could instead
+declare and independently verify **zero eligible activations**, with a native
+guard at every trigger-enqueue path that denies exceptions, plus pinned script
+runtime and explicit package journal integration. That is not the same as
+ignoring triggers, and requires proof that the exact Debian binary package
+and image meet the profile. If not maintaining either profile, keep dependency
+installation outside GARM and use ordinary onboarding of prepared targets;
+do not expose a generic dpkg fallback as safe automatic onboarding.
