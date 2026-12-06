@@ -2,6 +2,7 @@ package onboarding
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"sync"
 
@@ -15,6 +16,9 @@ type ConnectionTarget struct {
 	Endpoint    string
 	Project     string
 	ExpectedKey string
+	// StoragePool is deployment-owned. Empty means read-only preflight
+	// remains available, but the route cannot enroll capacity.
+	StoragePool string
 	Factory     func(admission.Connection) (Observer, func(), error)
 }
 type ConnectionService struct {
@@ -35,7 +39,7 @@ func NewConnectionService(store *admission.SQLiteStore, targets map[string]Conne
 		s.static[id] = true
 	}
 	for id, t := range targets {
-		if !admission.ValidOnboardingProfileID(id) || !admission.ValidConnectionEndpoint(t.Endpoint) || !admission.ValidConnectionProject(t.Project) || t.Factory == nil {
+		if !admission.ValidOnboardingProfileID(id) || !admission.ValidConnectionEndpoint(t.Endpoint) || !admission.ValidConnectionProject(t.Project) || t.StoragePool != "" && !admission.ValidConnectionProject(t.StoragePool) || t.Factory == nil {
 			return nil, ErrConfiguration
 		}
 		s.targets[id] = t
@@ -48,6 +52,12 @@ func NewConnectionService(store *admission.SQLiteStore, targets map[string]Conne
 		if s.static[c.ID] {
 			return nil, ErrConfiguration
 		}
+	}
+	if err := store.RevalidateConnectedEnrollmentTargets(context.Background(), func(c admission.Connection, pool string) bool {
+		target, present := s.targets[c.CredentialRef]
+		return present && s.allowed(c) && target.StoragePool != "" && target.StoragePool == pool
+	}); err != nil && !errors.Is(err, admission.ErrConnectedEnrollmentUnavailable) {
+		return nil, err
 	}
 	if err := store.InvalidateConnectionReviews(context.Background()); err != nil {
 		return nil, err
