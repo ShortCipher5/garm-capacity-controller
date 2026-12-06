@@ -920,3 +920,42 @@ test("Add Server shows passive ZFS facts without qualifying topology or trusting
   await expect(evidence).toHaveCount(0);
   expect(calls).toEqual(Array.from({length:5},()=>({target_id:"testhost",action:"inspect"})));
 });
+
+test("Add Server treats a passive collector executable only as an unverified wiring hint",async({page})=>{
+  const artifact={state:"present_unverified",collector:"capacity-host-inventory/garm-host-pressure-v1"};
+  const hint={state:"observation_unavailable",reason_code:"monitor_artifact_present_unverified",artifact_hint:artifact};
+  const monitors=[
+    hint,
+    {...hint,artifact_hint:{...artifact,collector:"foreign-collector-name"}},
+    {state:"ready",artifact_hint:artifact},
+    {state:"not_requested"},
+  ];
+  let inspections=0;
+  await page.route("**/admin/api/v1/incus-setup",route=>{
+    const request=route.request();
+    expect(request.headers().authorization).toBe("Bearer "+token);
+    if(request.method()==="GET")return route.fulfill({json:{targets:[target]}});
+    expect(request.postDataJSON()).toEqual({target_id:"testhost",action:"inspect"});
+    return route.fulfill({json:{target_id:"testhost",report:{outcome:"observed",state:"configured",placement_eligible:false,
+      resource_monitor_hint:artifact},host_preflight:{incus:{state:"configured"},monitor:monitors[inspections++]}}});
+  });
+  const panel=await open(page);
+  const monitor=panel.getByRole("region",{name:"Host preflight"}).getByRole("group",{name:"Host monitor",exact:true});
+  await inspect(panel);
+  await expect(monitor).toContainText("A collector executable was observed.");
+  await expect(monitor).toContainText("Its identity, enrollment and health were not verified.");
+  await expect(monitor).toContainText("Review its wiring separately.");
+  await expect(monitor).not.toContainText("Ready");
+  await expect(monitor.getByRole("button")).toHaveCount(0);
+  await inspect(panel);
+  await expect(monitor).toContainText("Unknown");
+  await expect(monitor).not.toContainText("collector executable");
+  await expect(monitor).not.toContainText("foreign-collector-name");
+  await inspect(panel);
+  await expect(monitor).toContainText("Ready for review");
+  await expect(monitor).not.toContainText("collector executable");
+  await inspect(panel);
+  await expect(monitor).toContainText("Not requested");
+  await expect(monitor).not.toContainText("collector executable");
+  expect(inspections).toBe(4);
+});

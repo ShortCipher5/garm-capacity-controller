@@ -23,6 +23,8 @@ ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C",
 LIMIT = 1 << 20
 BRIDGE_HELPER = "/usr/sbin/dnsmasq"
 BRIDGE_PACKAGE = "dnsmasq-base"
+RESOURCE_MONITOR_PARTS = ("usr", "local", "libexec", "capacity-host-inventory")
+RESOURCE_MONITOR_COLLECTOR = "capacity-host-inventory/garm-host-pressure-v1"
 INCUS_PACKAGES = ("incus", "incus-base", "incus-client", "lxd", "lxd-client")
 RETAINED_INCUS_PATHS = (
     "/var/lib/incus", "/var/lib/lxd", "/var/snap/lxd", "/snap/lxd/current", "/etc/incus", "/etc/lxd",
@@ -727,6 +729,64 @@ def apply(expected, digest, connector=None):
         os.close(d)
 
 
+def protected_monitor_directory(identity, owner):
+    return (stat.S_ISDIR(identity.st_mode) and identity.st_uid == owner
+            and not identity.st_mode & 0o022)
+
+
+def monitor_path_identity(identity):
+    return (identity.st_dev, identity.st_ino, identity.st_uid, identity.st_gid,
+            identity.st_mode, identity.st_nlink, identity.st_size,
+            identity.st_mtime_ns, identity.st_ctime_ns)
+
+
+def inspect_resource_monitor_hint(root="/", owner=0):
+    """A fixed-slot metadata hint, not authenticated artifact or live health.
+
+    The controller executes this whole recipe on an already-approved pinned
+    SSH inspect target. Never open the leaf for input, follow an alias, run
+    it, inspect its environment, or interpret a missing path as absence.
+    root and owner are private fixture seams, never wire arguments.
+    """
+    held = []
+    try:
+        directory_flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        held.append(os.open(root, directory_flags))
+        if not protected_monitor_directory(os.fstat(held[-1]), owner):
+            return None
+        for name in RESOURCE_MONITOR_PARTS[:-1]:
+            held.append(os.open(name, directory_flags, dir_fd=held[-1]))
+            if not protected_monitor_directory(os.fstat(held[-1]), owner):
+                return None
+        leaf = RESOURCE_MONITOR_PARTS[-1]
+        held.append(os.open(leaf, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            dir_fd=held[-1]))
+        artifact = os.fstat(held[-1])
+        if (not stat.S_ISREG(artifact.st_mode) or artifact.st_uid != owner
+                or artifact.st_mode & 0o7022 or artifact.st_mode & 0o111 != 0o111
+                or artifact.st_nlink != 1 or artifact.st_size <= 0):
+            return None
+        # Confirm every held inode is still named by the same parent dirfd.
+        # File replacement or an ancestor move leaves this observation unknown.
+        named = os.stat(leaf, dir_fd=held[-2], follow_symlinks=False)
+        if monitor_path_identity(artifact) != monitor_path_identity(named):
+            return None
+        for index, name in reversed(tuple(enumerate(RESOURCE_MONITOR_PARTS[:-1]))):
+            opened = os.fstat(held[index + 1])
+            named = os.stat(name, dir_fd=held[index], follow_symlinks=False)
+            if (not protected_monitor_directory(opened, owner)
+                    or monitor_path_identity(opened) != monitor_path_identity(named)):
+                return None
+        if not protected_monitor_directory(os.fstat(held[0]), owner):
+            return None
+        return {"state": "present_unverified", "collector": RESOURCE_MONITOR_COLLECTOR}
+    except (OSError, AttributeError, NotImplementedError):
+        return None
+    finally:
+        for descriptor in reversed(held):
+            os.close(descriptor)
+
+
 def main(args):
     if os.geteuid() != 0 or len(args) not in (4, 5):
         raise Unknown()
@@ -760,6 +820,10 @@ def main(args):
             raise Unknown()
         result = apply((expected, expected_version), nonce, connector)
     reply = dict(zip(("outcome", "state", "server_version"), result))
+    if mode == "inspect" and result[1] != "unsupported":
+        monitor_hint = inspect_resource_monitor_hint()
+        if monitor_hint is not None:
+            reply["resource_monitor_hint"] = monitor_hint
     if preflight_reason is not None:
         reply["incus_preflight_reason"] = preflight_reason
     if result[1] == "pristine_missing_dnsmasq" and bridge_hint is not None:

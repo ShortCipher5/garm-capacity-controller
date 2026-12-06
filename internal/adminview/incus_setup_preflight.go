@@ -21,6 +21,7 @@ type incusSetupPreflightStep struct {
 	RequestedDriver  string                                `json:"requested_driver,omitempty"`
 	Activation       string                                `json:"activation,omitempty"`
 	PassiveStorage   *incussetup.Tier2StorageProbeEvidence `json:"passive_storage,omitempty"`
+	ArtifactHint     *incussetup.ResourceMonitorHint       `json:"artifact_hint,omitempty"`
 }
 
 func validIncusSetupStoragePreflight(driver string) bool {
@@ -82,6 +83,17 @@ func projectIncusSetupPreflight(ctx context.Context, id string, target IncusSetu
 					monitor = observed
 				}
 			}
+		}
+	}
+	// A producer from the same ordinary Incus inspection may witness only
+	// the protected slot's metadata. This never stands in for the independent
+	// monitor observer, and must not promote or contradict its health result.
+	if ctx.Err() == nil && (monitor.State == "not_requested" || monitor.State == "observation_unavailable") &&
+		incus.State != "observation_unavailable" && r.ResourceMonitorHint != nil && r.ResourceMonitorHint.Valid() {
+		hint := *r.ResourceMonitorHint
+		monitor = incusSetupPreflightStep{
+			State: "observation_unavailable", ReasonCode: "monitor_artifact_present_unverified",
+			NextAction: "verify_evidence", ArtifactHint: &hint,
 		}
 	}
 	withholdStock := target.StoragePreflightDriver == "zfs" && r.Mutable()
