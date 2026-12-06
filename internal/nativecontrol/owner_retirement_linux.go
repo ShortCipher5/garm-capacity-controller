@@ -16,6 +16,8 @@ import (
 type ownerRetirementStep struct {
 	claim             admission.NativeRetirementClaim
 	operation         nativeapi.RetirementOperation
+	beforeDeleteExit  nativeapi.PIDNamespaceTerminationObservation
+	custody           *AcceptedRetirementSpend
 	accepted, current nativeidentity.RetirementOperationRecord
 }
 type ownerRetirement struct {
@@ -53,6 +55,7 @@ func (o *executionOwner) retire(ctx context.Context, in admission.NativeRetireme
 		return "", ErrControl
 	}
 	t := x.retirement
+	var beforeDeleteExit nativeapi.PIDNamespaceTerminationObservation
 	switch step {
 	case admission.NativeRetireStop:
 		if t.stopUsed {
@@ -71,6 +74,9 @@ func (o *executionOwner) retire(ctx context.Context, in admission.NativeRetireme
 		if e != nil || !exit.Terminated() || exit.ResourceID() != in.ResourceID || exit.DomainID() != in.DomainID {
 			return "", ErrControl
 		}
+		// Already required for DELETE. Retain the opaque original evidence
+		// on this attempt only; do not repeat or extend the native reads.
+		beforeDeleteExit = exit
 	default:
 		return "", ErrControl
 	}
@@ -79,7 +85,7 @@ func (o *executionOwner) retire(ctx context.Context, in admission.NativeRetireme
 		return "", ErrControl
 	}
 	record := nativeidentity.RetirementOperationRecord{PermitID: in.PermitID, IntentDigest: claim.IntentDigest, ClaimID: claim.ID, RequestDigest: claim.RequestDigest, DomainID: in.DomainID, PolicyDigest: in.PolicyDigest, NativeName: in.NativeName, ResourceID: in.ResourceID, Dataset: in.Dataset, DatasetGUID: in.DatasetGUID, Step: step, Outcome: "unknown"}
-	s := &ownerRetirementStep{claim: claim, accepted: record, current: record}
+	s := &ownerRetirementStep{claim: claim, accepted: record, current: record, beforeDeleteExit: beforeDeleteExit}
 	if step == admission.NativeRetireStop {
 		t.stop = s
 	} else {
@@ -96,18 +102,77 @@ func (o *executionOwner) retire(ctx context.Context, in admission.NativeRetireme
 	o.retirementSteps[claim.ID] = x
 	o.mu.Unlock()
 	var operation nativeapi.RetirementOperation
-	if step == admission.NativeRetireStop {
-		operation, e = o.api.StopForRetirement(ctx, x.prepared, x.quota, o.quota)
-	} else {
-		operation, e = o.api.DeleteForRetirement(ctx, x.prepared, t.stop.operation, o.quota)
-	}
-	if e != nil {
+	if e = o.withManagedSurface(ctx, func() error {
+		var stepErr error
+		if step == admission.NativeRetireStop {
+			if o.fenceState.requireExplicit {
+				if _, err := o.api.ObserveLiveRunningStorage(ctx, x.prepared, o.quota, x.quota, x.guest); err != nil {
+					return err
+				}
+			}
+			if o.retirementCustody != nil {
+				physical := x.physicalIdentity
+				_, original, err := retirementPhysicalCommitments(physical)
+				if err != nil || physical.OwnerIncarnation != o.epoch.incarnation ||
+					physical.OwnerScopeSHA256 != o.epoch.scope.scopeHash() || physical.PermitID != in.PermitID ||
+					physical.ResourceID != in.ResourceID || physical.Dataset != in.Dataset || physical.DatasetGUID != in.DatasetGUID {
+					return ErrControl
+				}
+				if err := o.reserveExistingWriteAttempt(ctx, x.parent, claim.Step, claim.ID, claim.RequestDigest, original); err != nil {
+					return err
+				}
+			}
+			operation, stepErr = o.api.StopForRetirement(ctx, x.prepared, x.quota, o.quota)
+		} else {
+			if o.fenceState.requireExplicit {
+				if _, err := o.api.ObserveLiveStoppedStorage(ctx, x.prepared, o.quota, x.quota, x.guest); err != nil {
+					return err
+				}
+			}
+			if o.retirementCustody != nil {
+				reserved, err := o.reserveRetirement(ctx, x, in)
+				if err != nil {
+					return err
+				}
+				s.custody = reserved
+				if o.checkManagedSurface(ctx) != nil {
+					return ErrControl
+				}
+			}
+			operation, stepErr = o.api.DeleteForRetirement(ctx, x.prepared, t.stop.operation, o.quota)
+			if stepErr == nil && s.custody != nil {
+				if !operation.Valid() || o.checkManagedSurface(ctx) != nil {
+					return ErrControl
+				}
+				accepted := s.accepted
+				accepted.OperationID = operation.OperationID()
+				accepted.Outcome = "accepted"
+				if o.anchorRetirementAcceptance(ctx, s.custody, accepted) != nil {
+					return ErrControl
+				}
+			}
+		}
+		return stepErr
+	}); e != nil {
+		// Preserve the submitted STOP/DELETE operation handle and ID even when
+		// the post-operation fence check fails, returning an uncertain/fenced
+		// outcome without ever retrying STOP or DELETE.
+		if operation.Valid() {
+			s.operation = operation
+			s.accepted.OperationID = operation.OperationID()
+			s.current.OperationID = operation.OperationID()
+		}
+		s.accepted.Outcome = "unknown"
+		s.current.Outcome = "unknown"
 		return claim.ID, ErrControl
 	}
 	s.operation = operation
 	s.accepted.OperationID = operation.OperationID()
 	s.accepted.Outcome = "accepted"
 	s.current = s.accepted
+	if s.custody != nil {
+		s.custody.Operation = s.accepted
+	}
 	return claim.ID, nil
 }
 func (o *executionOwner) serveRetirementOperation(w http.ResponseWriter, r *http.Request) bool {
@@ -138,7 +203,7 @@ func (o *executionOwner) serveRetirementOperation(w http.ResponseWriter, r *http
 	if (len(parts) != 2 && len(parts) != 3) || parts[0] != "retirement-operations" {
 		return false
 	}
-	if r.Method != http.MethodGet || !hash(parts[1]) || (len(parts) == 3 && parts[2] != "terminal" && parts[2] != "storage-accounting") {
+	if r.Method != http.MethodGet || !hash(parts[1]) || (len(parts) == 3 && parts[2] != "terminal" && parts[2] != "storage-accounting" && parts[2] != "accepted-spend") {
 		http.Error(w, "invalid operation read", 400)
 		return true
 	}
@@ -161,6 +226,14 @@ func (o *executionOwner) serveRetirementOperation(w http.ResponseWriter, r *http
 		http.NotFound(w, r)
 		return true
 	}
+	if len(parts) == 3 && parts[2] == "accepted-spend" {
+		if s.custody == nil || s.custody.AcceptanceCheckpoint.Epoch == 0 || !s.operation.Valid() || s.accepted.Outcome != "accepted" || s.custody.Operation != s.accepted || s.operation.OperationID() != s.accepted.OperationID || o.checkManagedSurface(r.Context()) != nil {
+			http.Error(w, "accepted retirement spend unavailable", http.StatusConflict)
+			return true
+		}
+		respond(w, http.StatusOK, s.custody)
+		return true
+	}
 	if len(parts) == 3 && parts[2] == "storage-accounting" {
 		report, e := o.retirementStorageAccounting(r.Context(), x, s)
 		if e != nil {
@@ -174,13 +247,33 @@ func (o *executionOwner) serveRetirementOperation(w http.ResponseWriter, r *http
 		respond(w, 200, s.accepted)
 		return true
 	}
-	if s.current.Outcome == "accepted" {
-		op, e := o.api.ObserveRetirementOperation(r.Context(), x.prepared, s.operation)
-		if e != nil {
+	if s.current.Outcome == "accepted" || (s.current.Outcome == "unknown" && s.operation.Valid()) {
+		var nextOp nativeapi.RetirementOperation
+		if err := o.withManagedSurface(r.Context(), func() error {
+			op, e := o.api.ObserveRetirementOperation(r.Context(), x.prepared, s.operation)
+			if e != nil {
+				return e
+			}
+			nextOp = op
+			return nil
+		}); err != nil {
+			if nextOp.Valid() {
+				s.operation = nextOp
+				if s.current.OperationID == "" {
+					s.current.OperationID = nextOp.OperationID()
+				}
+			}
 			s.current.Outcome = "unknown"
-		} else {
-			s.operation = op
-			s.current.Outcome = op.Outcome()
+			if o.isFenced() {
+				http.Error(w, "native owner fenced; retain charges", http.StatusConflict)
+				return true
+			}
+		} else if nextOp.Valid() {
+			s.operation = nextOp
+			if s.current.OperationID == "" {
+				s.current.OperationID = nextOp.OperationID()
+			}
+			s.current.Outcome = nextOp.Outcome()
 		}
 	}
 	respond(w, 200, s.current)

@@ -3,12 +3,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
-	"encoding/json"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -18,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/capsulepeer"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeboundary"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecapsule"
@@ -25,18 +25,24 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativedevice"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeegress"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeimage"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativequota"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativezfs"
 )
 
 // capsuleConfiguration describes inputs, never observed authority. DomainID,
 // per-pool dataset and EgressDigest are derived only from actual fresh births.
-// The command refuses this mode before loading this configuration until the
-// independent execution boundary is qualified. No enable flag overrides it.
+// Activation requires the separate host and reviewed runtime pins plus the
+// kernel-enforced boundary from this process's fresh capsule birth.
 type capsuleConfiguration struct {
-	Artifacts      nativezfs.ArtifactConfiguration `json:"artifacts"`
-	Partition      capsulepeer.PartitionSpec       `json:"partition"`
-	StorageBudgets nativezfs.CategoryBudgets       `json:"storage_budgets"`
+	Artifacts             nativezfs.ArtifactConfiguration `json:"artifacts"`
+	Partition             capsulepeer.PartitionSpec       `json:"partition"`
+	StorageBudgets        nativezfs.CategoryBudgets       `json:"storage_budgets"`
+	HostIdentitySHA256    string                          `json:"host_identity_sha256,omitempty"`
+	ExpectedZPoolGUID     string                          `json:"expected_zpool_guid,omitempty"`
+	RuntimeManifest       string                          `json:"runtime_manifest,omitempty"`
+	RuntimeManifestSHA256 string                          `json:"runtime_manifest_sha256,omitempty"`
+	RunnerImages          map[string]string               `json:"runner_images,omitempty"`
 
 	Control                  controlConfig               `json:"control"`
 	Limits                   nativeboundary.Limits       `json:"limits"`
@@ -56,9 +62,7 @@ func loadCapsuleControl(path string) (capsuleConfiguration, error) {
 	if err != nil {
 		return c, err
 	}
-	d := json.NewDecoder(strings.NewReader(string(raw)))
-	d.DisallowUnknownFields()
-	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF {
+	if gatewayrpc.Decode(bytes.NewReader(raw), &c) != nil {
 		return c, errOwner
 	}
 	return c, validateCapsuleConfiguration(c)
@@ -77,6 +81,7 @@ func validateCapsuleConfiguration(c capsuleConfiguration) error {
 	}
 	// These paths are exclusively produced by the live host artifact root.
 	if c.Launch.Image != "" || c.Launch.Registry != "" || c.Launch.StateParent != "" || c.Storage.Registry != "" || c.NetworkTools.Registry != "" || c.DeviceRegistry != "" ||
+		c.Launch.HostIdentitySHA256 != "" ||
 		c.Artifacts.ImageSHA256 != c.Launch.ImageSHA256 || c.Artifacts.Binary != c.Storage.Binary || c.Artifacts.BinarySHA256 != c.Storage.BinarySHA256 || c.Artifacts.Helper != c.Storage.Helper || c.Artifacts.HelperSHA256 != c.Storage.HelperSHA256 {
 		return errOwner
 	}
@@ -137,6 +142,23 @@ func validateCapsuleConfiguration(c capsuleConfiguration) error {
 	return nil
 }
 
+func isAbsoluteClean(path string) bool {
+	return filepath.IsAbs(path) && filepath.Clean(path) == path
+}
+
+func validateCapsuleActivation(c capsuleConfiguration) error {
+	guid, err := strconv.ParseUint(c.ExpectedZPoolGUID, 10, 64)
+	artifactPool, _, _ := strings.Cut(c.Artifacts.ParentDataset, "/")
+	storagePool, _, _ := strings.Cut(c.Storage.RootDataset, "/")
+	if err != nil || guid == 0 || strconv.FormatUint(guid, 10) != c.ExpectedZPoolGUID || artifactPool != storagePool ||
+		!capsuleHash(c.HostIdentitySHA256) || !capsuleHash(c.RuntimeManifestSHA256) ||
+		!isAbsoluteClean(c.RuntimeManifest) || !isAbsoluteClean(c.Control.RetirementEnrollment) ||
+		!c.Control.Policy.MatchesRunnerImages(c.RunnerImages) {
+		return errConfinement
+	}
+	return nil
+}
+
 func distinctCapsuleRoles(leaves ...string) bool {
 	seen := map[string]bool{}
 	for _, leaf := range leaves {
@@ -171,24 +193,79 @@ func capsuleTrust(c controlConfig) (*tls.Config, *tls.Config, error) {
 	return &tls.Config{Certificates: []tls.Certificate{server}, ClientCAs: roots, MinVersion: tls.VersionTLS13}, &tls.Config{Certificates: []tls.Certificate{owner}, RootCAs: roots, MinVersion: tls.VersionTLS13}, nil
 }
 
+// The manager records a bounded status without forwarding daemon, configuration
+// or provider output to an external journal. The stage determines whether an
+// operator must retain a possible partial birth before investigating.
+type capsuleFailure struct {
+	code   int
+	reason string
+}
+
+func (f capsuleFailure) Error() string { return f.reason }
+
+var (
+	errCapsuleDisabled   = capsuleFailure{1, "guarded capsule owner disabled: explicit startup opt-in required"}
+	capsuleConfigRefused = capsuleFailure{78, "capsule startup refused: verify the private configuration, enrolled host, runtime and TLS inputs"}
+	capsuleHostRefused   = capsuleFailure{79, "capsule startup refused: verify the independent service, kernel facilities and enrolled ZFS pool"}
+	capsuleBirthHeld     = capsuleFailure{80, "capsule birth incomplete: retain the original birth journals and inspect the original capsule"}
+	capsuleSealHeld      = capsuleFailure{81, "capsule startup authority unavailable: retain the original birth and verify its confinement and startup records"}
+	capsuleLiveHeld      = capsuleFailure{82, "capsule listener unavailable: pause grants and inspect the original owner boundary and held operations"}
+)
+
+func ownerExitStatus(err error) int {
+	if failure, ok := err.(capsuleFailure); ok {
+		return failure.code
+	}
+	return 1
+}
+
 // serveConfiguredCapsule owns the concrete construction order. There are no
 // injected authority callbacks, imported receipts or retry/adoption paths.
 // Any failure after birth leaves its permanent journals and resources intact.
-// The public command gate and NewExecutionServer boundary gate remain closed.
-func serveConfiguredCapsule(ctx context.Context, path string) error {
+func serveConfiguredCapsule(ctx context.Context, path string) (result error) {
+	failure := capsuleConfigRefused
+	defer func() {
+		if result != nil {
+			result = failure
+		}
+	}()
 	if ctx == nil || ctx.Err() != nil {
 		return errOwner
-	}
-	if e := verifyManagerMode(true); e != nil {
-		return e
 	}
 	c, e := loadCapsuleControl(path)
 	if e != nil {
 		return e
 	}
+	if validateCapsuleActivation(c) != nil || nativecapsule.VerifyHostPin(c.HostIdentitySHA256) != nil {
+		return errConfinement
+	}
+	manifest, e := nativeimage.ReadApprovedManifest(ctx, c.RuntimeManifest, c.RuntimeManifestSHA256)
+	if e != nil || manifest.Files[strings.TrimPrefix(nativecapsule.NativePath, "/")].SHA256 != c.Control.Policy.NativeSHA256 ||
+		manifest.Files[strings.TrimPrefix(nativecapsule.StagePath, "/")].SHA256 != c.Launch.StageSHA256 ||
+		manifest.Files[strings.TrimPrefix(nativecapsule.QuotaPath, "/")].SHA256 != c.RuntimeQuotaHelperSHA256 ||
+		manifest.Files[strings.TrimPrefix(nativecapsule.ZFSPath, "/")].SHA256 != c.Storage.BinarySHA256 {
+		return errConfinement
+	}
+	for _, tool := range []string{"ip", "rsync", "setfattr", "tar", "unsquashfs", "xz", "dnsmasq", "nft", "zpool"} {
+		if !manifest.HasRuntimeTool(tool) {
+			return errConfinement
+		}
+	}
+	runnerImages, e := nativeapi.OpenRunnerImages(ctx, c.Control.Policy, c.RunnerImages, c.StorageBudgets.Runtime)
+	if e != nil {
+		return e
+	}
+	defer runnerImages.Close()
 	serverTLS, ownerTLS, e := capsuleTrust(c.Control)
 	if e != nil {
 		return e
+	}
+	failure = capsuleHostRefused
+	if e = verifyManagerMode(true); e != nil {
+		return e
+	}
+	if nativecapsule.PreflightLauncher(ctx, c.Launch) != nil || nativedevice.Preflight(ctx, c.DevicePinRoot) != nil {
+		return errConfinement
 	}
 	quota, e := nativequota.New(c.QuotaReader)
 	if e != nil {
@@ -198,6 +275,11 @@ func serveConfiguredCapsule(ctx context.Context, path string) error {
 	if e != nil {
 		return e
 	}
+	poolName, _, _ := strings.Cut(c.Storage.RootDataset, "/")
+	pool, e := pools.Read(ctx, poolName)
+	if e != nil || pool.GUID() != c.ExpectedZPoolGUID {
+		return errConfinement
+	}
 	networkPolicy, e := nativeegress.Compile(c.Network)
 	if e != nil {
 		return e
@@ -206,22 +288,31 @@ func serveConfiguredCapsule(ctx context.Context, path string) error {
 	if e != nil {
 		return e
 	}
-	// This is a self-placement transition in the already verified private
-	// manager hierarchy, not movement of a sampled child PID. It is one-use.
-	if e = nativeboundary.PlaceOwner(limits); e != nil {
-		return e
-	}
+	failure = capsuleBirthHeld
 	artifacts, e := nativezfs.CreateHostArtifactRoot(ctx, c.Artifacts, pools)
 	if e != nil {
 		return e
 	}
 	// Closing drops retained descriptors only, never unmounts or deletes.
 	defer artifacts.Close()
+	currentPool, e := artifacts.Observe(ctx)
+	if e != nil || currentPool.PoolGUID() != c.ExpectedZPoolGUID || currentPool.PoolLoadGUID() != pool.LoadGUID() {
+		return errConfinement
+	}
+	image, e := nativecapsule.PrepareRuntimeImage(ctx, artifacts)
+	if e != nil {
+		return e
+	}
+	defer image.Close()
+	if e = image.VerifyInventory(ctx, c.RuntimeManifest, c.RuntimeManifestSHA256); e != nil {
+		return e
+	}
 	paths, e := artifacts.Paths(ctx)
 	if e != nil {
 		return e
 	}
 	c.Launch.Image, c.Launch.Registry, c.Launch.StateParent = paths.Image, paths.IDs, paths.State
+	c.Launch.HostIdentitySHA256 = c.HostIdentitySHA256
 	c.Storage.Registry, c.NetworkTools.Registry, c.DeviceRegistry = paths.ZFS, paths.Egress, paths.Devices
 	// Image copying may outlast an observation; refresh the same exact manager.
 	freshLimits, e := nativeboundary.Observe(c.Limits)
@@ -233,7 +324,12 @@ func serveConfiguredCapsule(ctx context.Context, path string) error {
 	if e != nil {
 		return e
 	}
-	staged, e := nativecapsule.StartWithArtifacts(ctx, c.Launch, limits, devices, c.Partition, artifacts)
+	// Install on the still-empty root before the owner moves into its
+	// subgroup. The read-only backing device was opened before the filter.
+	if e = nativeboundary.PlaceOwner(limits); e != nil {
+		return e
+	}
+	staged, e := nativecapsule.StartWithArtifacts(ctx, c.Launch, limits, devices, c.Partition, artifacts, image)
 	if e != nil {
 		return e
 	}
@@ -268,20 +364,29 @@ func serveConfiguredCapsule(ctx context.Context, path string) error {
 	if e = running.SealStorageBudgets(ctx, c.StorageBudgets); e != nil {
 		return e
 	}
+	if e = api.BootstrapRunnerImages(ctx, runnerImages); e != nil {
+		return e
+	}
+	failure = capsuleSealHeld
+	if e = api.SealCapsuleBoundary(ctx); e != nil {
+		return e
+	}
 	claims, e := nativecontrol.NewClaimClient(nativecontrol.ClaimConfiguration{Endpoint: c.Control.ControllerURL, TLS: ownerTLS, ControllerServerLeaf: c.Control.ControllerServerLeaf, OwnerClientLeaf: nativeidentity.Fingerprint(ownerTLS.Certificates[0].Certificate[0]), DomainID: policy.DomainID(), PolicyDigest: policy.Digest()})
 	if e != nil {
 		return e
 	}
 	defer claims.Close()
-	server, e := nativecontrol.NewExecutionServer(api, policy, claims, quota, pools, serverTLS, ownerTLS, c.Control.ControllerClientLeaf)
+	server, e := nativecontrol.NewCustodyGuardedExecutionServer(api, policy, claims, quota, pools, serverTLS, ownerTLS, c.Control.ControllerClientLeaf,
+		retirementOwnerEnrollment(c.Control.RetirementEnrollment, ownerTLS, serverTLS))
 	if e != nil {
 		return e
-	} // Current capsule boundary is deliberately refused.
+	}
+	failure = capsuleLiveHeld
 	return serveCapsuleListener(ctx, c.Control.Listen, server, running)
 }
 
 func serveCapsuleListener(ctx context.Context, address string, server *http.Server, running *nativecapsule.Running) error {
-	if ctx == nil || server == nil || running == nil || running.CheckScope(ctx) != nil {
+	if ctx == nil || server == nil || running == nil || running.CheckStartup(ctx) != nil {
 		return errOwner
 	}
 	listener, e := net.Listen("tcp", address)
@@ -307,12 +412,12 @@ func serveCapsuleListener(ctx context.Context, address string, server *http.Serv
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil
 		case <-ended:
 			serverEnded = true
 			return errOwner
 		case <-ticker.C:
-			if running.CheckScope(ctx) != nil {
+			if running.CheckStartup(ctx) != nil {
 				return errOwner
 			}
 		}

@@ -24,6 +24,7 @@ import (
 )
 
 type controlConfig struct {
+	RetirementEnrollment string                    `json:"retirement_enrollment,omitempty"`
 	PoolReader           nativequota.Configuration `json:"pool_reader"`
 	Listen               string                    `json:"listen"`
 	Policy               nativeapi.PolicySpec      `json:"policy"`
@@ -149,6 +150,9 @@ func serveConfiguredOwner(ctx context.Context, path string, domain *nativedomain
 	if !roots.AppendCertsFromPEM(ca) {
 		return errOwner
 	}
+	if !distinctCapsuleRoles(nativeidentity.Fingerprint(serverCert.Certificate[0]), nativeidentity.Fingerprint(ownerCert.Certificate[0]), config.ControllerClientLeaf, config.ControllerServerLeaf) {
+		return errOwner
+	}
 	serverTLS := &tls.Config{Certificates: []tls.Certificate{serverCert}, ClientCAs: roots, MinVersion: tls.VersionTLS13}
 	ownerTLS := &tls.Config{Certificates: []tls.Certificate{ownerCert}, RootCAs: roots, MinVersion: tls.VersionTLS13}
 	claims, e := nativecontrol.NewClaimClient(nativecontrol.ClaimConfiguration{Endpoint: config.ControllerURL, TLS: ownerTLS, ControllerServerLeaf: config.ControllerServerLeaf, OwnerClientLeaf: nativeidentity.Fingerprint(ownerCert.Certificate[0]), DomainID: policy.DomainID(), PolicyDigest: policy.Digest()})
@@ -156,7 +160,7 @@ func serveConfiguredOwner(ctx context.Context, path string, domain *nativedomain
 		return e
 	}
 	defer claims.Close()
-	server, e := nativecontrol.NewExecutionServer(api, policy, claims, boundary.reader, pools, serverTLS, ownerTLS, config.ControllerClientLeaf)
+	server, e := newConfiguredGuardedOwner(api, policy, claims, boundary.reader, pools, serverTLS, ownerTLS, config)
 	if e != nil {
 		return e
 	}

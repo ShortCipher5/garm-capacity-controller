@@ -24,6 +24,10 @@ const usage = `Usage:
   capacity-ledger refresh-overhead --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_OWNERS_JSON
   capacity-ledger register-pool-profile --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_REGISTRATION_JSON
   capacity-ledger enroll-native --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_OWNERS_JSON [--bind-initial-hosts]
+  capacity-ledger prepare-tier1-journal --source EXISTING_OFFLINE_LEDGER
+  capacity-ledger tier1-status --source EXISTING_OFFLINE_LEDGER
+  capacity-ledger migrate-tier1-active --source EXISTING_ACTIVE_LEDGER --identity-file PRIVATE_IDENTITY
+  capacity-ledger activate-tier1-active --source MIGRATED_ACTIVE_LEDGER --identity-file PRIVATE_IDENTITY --activation PRIVATE_ACTIVATION_JSON
   capacity-ledger compact-grants --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY [--limit 20]
   capacity-ledger backup --source EXISTING_LEDGER --destination NEW_BACKUP
   capacity-ledger restore --source BACKUP --destination NEW_LEDGER --old-writers-fenced
@@ -64,6 +68,18 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if len(args) > 0 && args[0] == "assess-recovery" {
 		return assessRecovery(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "tier1-status" {
+		return tier1Status(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "prepare-tier1-journal" {
+		return prepareTier1Journal(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "migrate-tier1-active" {
+		return migrateTier1Active(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "activate-tier1-active" {
+		return activateTier1Active(ctx, args[1:], stdout, stderr)
 	}
 	if len(args) > 0 && args[0] == "initialize" {
 		return initialize(ctx, args[1:], stdout, stderr)

@@ -3,11 +3,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -115,8 +118,8 @@ func TestCapsuleConfigurationValidatesTemplateWithoutMintingIdentity(t *testing.
 		})
 	}
 }
-func TestCapsuleCommandStillRefusesBeforeAnyReadOrHostEffect(t *testing.T) {
-	if e := run([]string{"--capsule-config=/nonexistent/config.json"}, io.Discard); e != errConfinement {
+func TestCapsuleCommandDefaultsOffBeforeAnyReadOrHostEffect(t *testing.T) {
+	if e := run([]string{"--capsule-config=/nonexistent/config.json"}, io.Discard); e != errCapsuleDisabled {
 		t.Fatal("activation not refused first", e)
 	}
 	if e := run([]string{"--capsule-config=/nonexistent/config.json", "--domain-dir=/tmp/old"}, io.Discard); e != errOwner {
@@ -135,6 +138,54 @@ func TestCapsuleCommandStillRefusesBeforeAnyReadOrHostEffect(t *testing.T) {
 	}
 }
 
+func TestCapsuleOptInReachesConfigurationBeforeManager(t *testing.T) {
+	path, flag := "--capsule-config=/nonexistent/config.json", "--allow-experimental-capsule-owner"
+	if err := run([]string{path, flag}, io.Discard); err != capsuleConfigRefused || ownerExitStatus(err) != 78 {
+		t.Fatalf("explicit startup did not reach private configuration validation: %v", err)
+	}
+	for _, args := range [][]string{{flag}, {path, flag, "--check-capsule-config"}, {path, flag, "--render-bounded-unit"}} {
+		if err := run(args, io.Discard); err == nil {
+			t.Fatalf("mixed or absent activation input accepted: %v", args)
+		}
+	}
+}
+
+func capsuleActivationFixture() capsuleConfiguration {
+	c := capsuleFixture()
+	c.HostIdentitySHA256 = strings.Repeat("a", 64)
+	c.ExpectedZPoolGUID = "325"
+	c.RuntimeManifest = "/private/runtime-manifest.json"
+	c.RuntimeManifestSHA256 = strings.Repeat("b", 64)
+	c.Control.RetirementEnrollment = "/private/capsule-enrollment.json"
+	c.RunnerImages = map[string]string{c.Control.Policy.Pools["pool"].Fingerprint: "/private/runner-image.tar"}
+	return c
+}
+
+func TestInstalledCapsuleUnitRequiresExactHostPoolAndImage(t *testing.T) {
+	c := capsuleActivationFixture()
+	const path = "/private/capsule.json"
+	unit, err := capsuleUnit(c, path)
+	if err != nil || !strings.Contains(unit, "--allow-experimental-capsule-owner --capsule-config="+path) ||
+		!strings.Contains(unit, "ProtectControlGroups=private") || !strings.Contains(unit, "RuntimeDirectoryMode=0700") ||
+		!strings.Contains(unit, "TemporaryFileSystem="+nativecapsule.NspawnScratchPath+":mode=0700,size=1M,nr_inodes=64,nodev,nosuid,noexec") {
+		t.Fatalf("prepared source did not render the exact independent service: %v", err)
+	}
+	for _, change := range []func(*capsuleConfiguration){
+		func(c *capsuleConfiguration) { c.HostIdentitySHA256 = "" },
+		func(c *capsuleConfiguration) { c.ExpectedZPoolGUID = "0" },
+		func(c *capsuleConfiguration) { c.Storage.RootDataset = "foreign/native" },
+		func(c *capsuleConfiguration) { c.RuntimeManifestSHA256 = "" },
+		func(c *capsuleConfiguration) { c.Control.RetirementEnrollment = "" },
+		func(c *capsuleConfiguration) { c.RunnerImages = nil },
+	} {
+		bad := c
+		change(&bad)
+		if _, err := capsuleUnit(bad, path); err == nil {
+			t.Fatal("incomplete or conflicting scope rendered an activation unit")
+		}
+	}
+}
+
 func TestCapsuleRolesCannotShareLeafIdentity(t *testing.T) {
 	leaves := []string{strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64), strings.Repeat("d", 64)}
 	if !distinctCapsuleRoles(leaves...) {
@@ -148,5 +199,42 @@ func TestCapsuleRolesCannotShareLeafIdentity(t *testing.T) {
 				t.Fatal("role overlap accepted", i, j)
 			}
 		}
+	}
+}
+
+func TestCapsuleCommandRendersPrivateConfigurationAndRefusesForeignHost(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("installed root-private input requires root")
+	}
+	// The production loader rejects the usual /tmp directory because it is
+	// writable by other users. This directory holds only synthetic config.
+	dir, err := os.MkdirTemp("/run", "capsule-command-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "capsule.json")
+	t.Cleanup(func() {
+		_ = os.Remove(path)
+		_ = os.Remove(dir)
+	})
+	c := capsuleActivationFixture()
+	if nativecapsule.VerifyHostPin(c.HostIdentitySHA256) == nil {
+		c.HostIdentitySHA256 = strings.Repeat("b", 64)
+	}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	flag := "--capsule-config=" + path
+	var rendered bytes.Buffer
+	if err := run([]string{flag, "--render-bounded-unit"}, &rendered); err != nil ||
+		!strings.Contains(rendered.String(), "--allow-experimental-capsule-owner "+flag) {
+		t.Fatalf("read-only command did not render opt-in startup: %v", err)
+	}
+	if err := run([]string{flag, "--allow-experimental-capsule-owner"}, io.Discard); err != capsuleConfigRefused {
+		t.Fatalf("the installed entry point did not refuse a mismatched host before host setup: %v", err)
 	}
 }

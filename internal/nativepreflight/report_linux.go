@@ -39,6 +39,7 @@ type inputs struct {
 	uid          int
 	read         func(string) (string, error)
 	cgroup       func() bool
+	privateBirth func(context.Context) (Check, error)
 }
 
 func Collect(ctx context.Context) (Report, error) {
@@ -46,7 +47,7 @@ func Collect(ctx context.Context) (Report, error) {
 	if e := unix.Uname(&u); e != nil {
 		return Report{}, e
 	}
-	return collect(ctx, inputs{kernel: unix.ByteSliceToString(u.Release[:]), arch: unix.ByteSliceToString(u.Machine[:]), uid: os.Geteuid(), read: readFixed, library: inspectLibrary, cgroup: func() bool {
+	return collect(ctx, inputs{kernel: unix.ByteSliceToString(u.Release[:]), arch: unix.ByteSliceToString(u.Machine[:]), uid: os.Geteuid(), read: readFixed, library: inspectLibrary, privateBirth: inspectFreshPrivateBirth, cgroup: func() bool {
 		var s unix.Statfs_t
 		return unix.Statfs("/sys/fs/cgroup", &s) == nil && s.Type == unix.CGROUP2_SUPER_MAGIC
 	}})
@@ -105,6 +106,13 @@ func collect(ctx context.Context, in inputs) (Report, error) {
 	}
 	observe("zfs_module_presence", presence, "optional backend diagnostic: stock GARM/Incus dir does not require ZFS; native ZFS backend requires separately qualified ZFS", e == nil)
 	observe("zfs_module_version", version, "loaded module version observation only; kernel ABI and actual storage capabilities require qualification", e == nil)
+	if in.privateBirth != nil {
+		check, err := in.privateBirth(ctx)
+		if err != nil {
+			return Report{}, err
+		}
+		r.Checks = append(r.Checks, check)
+	}
 	r.Checks = append(r.Checks, Check{"incus_version", "not_exercised", "", "no daemon contact or binary execution; actual daemon version must be observed during separately authorized verification"})
 	lockdown, e := in.read("/sys/kernel/security/lockdown")
 	if e == nil {
