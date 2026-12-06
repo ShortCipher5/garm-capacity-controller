@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -142,11 +143,16 @@ func openWriterJobUsage(parent context.Context, writer *tier1writer.Server, cfg 
 		return nil, err
 	}
 	u.collector = cihealthsource.NewBoundedUsageWorker(life, 0, nil)
-	if u.observer.SetExactUsageCompletionHook(life, u.submit) != nil || !u.current(parent) {
+	if u.observer.SetExactUsageCompletionHook(life, u.submit) != nil {
+		return nil, errConfig
+	}
+	stopObserver, err := u.observer.StartBoundTier1(life, u.authority)
+	if err != nil {
+		u.observer.CloseUsageBridge()
 		return nil, errConfig
 	}
 	ok = true
-	go u.run()
+	go u.run(stopObserver)
 	return u, nil
 }
 
@@ -239,51 +245,64 @@ func (u *writerJobUsage) openHistory(ctx context.Context, cfg writerJobUsageConf
 	return err
 }
 
-func (u *writerJobUsage) current(ctx context.Context) bool {
-	if u.life.Err() != nil || ctx.Err() != nil {
-		return false
+func (u *writerJobUsage) authorityState(ctx context.Context) error {
+	if err := u.life.Err(); err != nil {
+		return err
 	}
-	_, current, err := u.store.LookupTier1Activation(ctx)
-	return err == nil && current.Status == "active" && current.Generation == u.generation && current.AuthorityID == u.authority
+	return u.observer.CheckBoundTier1(ctx, u.authority)
 }
 
-func (u *writerJobUsage) watchWriterFence() {
+func (u *writerJobUsage) current(ctx context.Context) bool {
+	return u.authorityState(ctx) == nil
+}
+
+// An unreadable authority withdraws publication but does not kill the
+// mandatory lifecycle reader. Only a positive fence may retire the wrapper.
+func checkWriterUsagePublication(err error, withdraw, retire func()) bool {
+	if err == nil {
+		return true
+	}
+	withdraw()
+	if errors.Is(err, jobobserver.ErrBoundWriterWithdrawn) {
+		retire()
+	}
+	return false
+}
+
+func (u *writerJobUsage) watchWriterFence(recovered chan<- struct{}) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	wasUnknown := false
 	for {
 		select {
 		case <-u.life.Done():
 			return
 		case <-ticker.C:
-			probe, cancel := context.WithTimeout(u.life, 2*time.Second)
-			active := u.current(probe)
-			cancel()
-			if !active {
-				u.snapshot.Withdraw()
-				u.cancel()
-				return
+			active := checkWriterUsagePublication(u.authorityState(u.life), u.snapshot.Withdraw, u.cancel)
+			if active && wasUnknown {
+				select {
+				case recovered <- struct{}{}:
+				default:
+				}
 			}
+			wasUnknown = !active
 		}
 	}
 }
 
-func (u *writerJobUsage) run() {
+func (u *writerJobUsage) run(stopObserver func()) {
 	defer close(u.done)
 	defer u.snapshot.Withdraw()
 	fenceDone := make(chan struct{})
+	recovered := make(chan struct{}, 1)
 	go func() {
 		defer close(fenceDone)
-		u.watchWriterFence()
-	}()
-	observerDone := make(chan struct{})
-	go func() {
-		defer close(observerDone)
-		_ = u.observer.Run(u.life)
+		u.watchWriterFence(recovered)
 	}()
 	defer func() {
 		u.cancel()
 		<-fenceDone
-		<-observerDone
+		stopObserver()
 		u.observer.CloseUsageBridge()
 	}()
 	timer := time.NewTimer(0)
@@ -292,12 +311,15 @@ func (u *writerJobUsage) run() {
 		select {
 		case <-u.life.Done():
 			return
+		case <-recovered:
+			timer.Reset(0)
 		case <-timer.C:
-			if !u.current(u.life) {
-				return
+			if checkWriterUsagePublication(u.authorityState(u.life), u.snapshot.Withdraw, u.cancel) {
+				u.publish(u.life)
+				timer.Reset(time.Minute)
+			} else {
+				timer.Reset(time.Second)
 			}
-			u.publish(u.life)
-			timer.Reset(time.Minute)
 		}
 	}
 }
@@ -314,6 +336,10 @@ func (u *writerJobUsage) publish(ctx context.Context) bool {
 	end := time.Now().UTC().Truncate(time.Second)
 	cycle, err := cihealthsource.ReadCycle(ctx, u.source, u.repos, end.Add(-24*time.Hour), end)
 	if err != nil || cycle.State() != cihealthsource.CycleObserved {
+		u.snapshot.Withdraw()
+		return false
+	}
+	if !u.current(ctx) {
 		u.snapshot.Withdraw()
 		return false
 	}

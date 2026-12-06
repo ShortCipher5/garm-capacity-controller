@@ -9,7 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/jobobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
 
@@ -74,5 +76,21 @@ func TestWriterUsageViewRefusesWritesAndFencedAuthorizedReads(t *testing.T) {
 	check(http.MethodGet, "/assets/admin.js", nil, http.StatusOK, true)
 	if body := check(http.MethodGet, overview, auth, http.StatusOK, false); body != "{\"mode\":\"ci-health-only\",\"ci_health_available\":true}\n" {
 		t.Fatalf("usage-only overview included unexpected data: %s", body)
+	}
+}
+
+func TestWriterUsageWithdrawsOnUnknownAndRetiresOnlyOnPositiveFence(t *testing.T) {
+	life, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	withdrawn := 0
+	withdraw := func() { withdrawn++ }
+	if checkWriterUsagePublication(admission.ErrTier1NotActivated, withdraw, cancel) || life.Err() != nil || withdrawn != 1 {
+		t.Fatal("unverified authority must withdraw publication without stopping mandatory lifecycle")
+	}
+	if !checkWriterUsagePublication(nil, withdraw, cancel) || life.Err() != nil || withdrawn != 1 {
+		t.Fatal("same authority should resume publication without restarting lifecycle")
+	}
+	if checkWriterUsagePublication(jobobserver.ErrBoundWriterWithdrawn, withdraw, cancel) || life.Err() != context.Canceled || withdrawn != 2 {
+		t.Fatal("positive lost authority must withdraw and permanently retire")
 	}
 }

@@ -257,7 +257,7 @@ func (s *Service) cycle(ctx context.Context, checkWriter func(context.Context) e
 						if receiptCancel != nil {
 							receiptCancel()
 						}
-						if errors.Is(err, errBoundWriterUnknown) || errors.Is(err, errBoundWriterWithdrawn) {
+						if errors.Is(err, errBoundWriterUnknown) || errors.Is(err, ErrBoundWriterWithdrawn) {
 							// Retry the interrupted page rather than consuming this permit.
 							s.after = previous
 							return out, err

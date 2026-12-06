@@ -11,8 +11,9 @@ import (
 )
 
 var (
-	errBoundWriterUnknown   = errors.New("job observer writer authority is unverified")
-	errBoundWriterWithdrawn = errors.New("job observer writer authority was withdrawn or replaced")
+	errBoundWriterUnknown = errors.New("job observer writer authority is unverified")
+	// ErrBoundWriterWithdrawn means a successful inspection fenced this writer.
+	ErrBoundWriterWithdrawn = errors.New("job observer writer authority was withdrawn or replaced")
 )
 
 type writerAuthorityLookup func(context.Context) (admission.Tier1ActivationRecord, admission.Tier1WriterAuthorityState, error)
@@ -28,7 +29,7 @@ func boundWriterProbe(lookup writerAuthorityLookup, generation uint64, authority
 		// The lookup returns WriterAuthority only after validating the row
 		// and finding an authority ID other than the store's bound ID.
 		if errors.Is(err, admission.ErrTier1WriterAuthority) {
-			return errBoundWriterWithdrawn
+			return ErrBoundWriterWithdrawn
 		}
 		// NotActivated also wraps ambiguous query and scan failures. Never
 		// treat a failed read as positive withdrawal or allow it to ingest.
@@ -36,10 +37,19 @@ func boundWriterProbe(lookup writerAuthorityLookup, generation uint64, authority
 			return errBoundWriterUnknown
 		}
 		if current.Status != "active" || current.Generation != generation || current.AuthorityID != authorityID {
-			return errBoundWriterWithdrawn
+			return ErrBoundWriterWithdrawn
 		}
 		return nil
 	}
+}
+
+// CheckBoundTier1 verifies the same pinned authority used by StartBoundTier1.
+// The caller must pause on any error; ErrBoundWriterWithdrawn is terminal.
+func (s *Service) CheckBoundTier1(ctx context.Context, authorityID string) error {
+	if s == nil || s.store == nil || ctx == nil || s.writerGeneration == 0 || authorityID == "" {
+		return ErrConfiguration
+	}
+	return boundWriterProbe(s.store.LookupTier1Activation, s.writerGeneration, authorityID)(ctx)
 }
 
 // StartBoundTier1 starts exactly one core writer-owned lifecycle poller.
@@ -50,7 +60,7 @@ func (s *Service) StartBoundTier1(parent context.Context, authorityID string) (f
 	if s == nil || s.store == nil || parent == nil || parent.Err() != nil || s.writerGeneration == 0 || authorityID == "" {
 		return noop, ErrConfiguration
 	}
-	check := boundWriterProbe(s.store.LookupTier1Activation, s.writerGeneration, authorityID)
+	check := func(ctx context.Context) error { return s.CheckBoundTier1(ctx, authorityID) }
 	if check(parent) != nil {
 		return noop, ErrConfiguration
 	}
@@ -83,7 +93,7 @@ func runBoundWriter(ctx context.Context, interval time.Duration, cycle func(cont
 		err := cycle(ctx)
 		delay := interval
 		switch {
-		case errors.Is(err, errBoundWriterWithdrawn):
+		case errors.Is(err, ErrBoundWriterWithdrawn):
 			return
 		case errors.Is(err, errBoundWriterUnknown):
 			delay = retry

@@ -86,8 +86,8 @@ func TestBoundWriterProbeDistinguishesWithdrawalAndAmbiguousReads(t *testing.T) 
 		state     admission.Tier1WriterAuthorityState
 		err, want error
 	}{
-		{"withdrawn", admission.Tier1WriterAuthorityState{Generation: 7, AuthorityID: "original", Status: "fenced"}, nil, errBoundWriterWithdrawn},
-		{"different protected store ID", admission.Tier1WriterAuthorityState{}, admission.ErrTier1WriterAuthority, errBoundWriterWithdrawn},
+		{"withdrawn", admission.Tier1WriterAuthorityState{Generation: 7, AuthorityID: "original", Status: "fenced"}, nil, ErrBoundWriterWithdrawn},
+		{"different protected store ID", admission.Tier1WriterAuthorityState{}, admission.ErrTier1WriterAuthority, ErrBoundWriterWithdrawn},
 		{"read failure", admission.Tier1WriterAuthorityState{}, admission.ErrTier1NotActivated, errBoundWriterUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
