@@ -17,6 +17,7 @@ type ownerRetirementStep struct {
 	claim             admission.NativeRetirementClaim
 	operation         nativeapi.RetirementOperation
 	beforeDeleteExit  nativeapi.PIDNamespaceTerminationObservation
+	custody           *AcceptedRetirementSpend
 	accepted, current nativeidentity.RetirementOperationRecord
 }
 type ownerRetirement struct {
@@ -116,6 +117,16 @@ func (o *executionOwner) retire(ctx context.Context, in admission.NativeRetireme
 					return err
 				}
 			}
+			if o.retirementCustody != nil {
+				reserved, err := o.reserveRetirement(ctx, x, in)
+				if err != nil {
+					return err
+				}
+				s.custody = reserved
+				if o.checkManagedSurface(ctx) != nil {
+					return ErrControl
+				}
+			}
 			operation, stepErr = o.api.DeleteForRetirement(ctx, x.prepared, t.stop.operation, o.quota)
 		}
 		return stepErr
@@ -136,6 +147,9 @@ func (o *executionOwner) retire(ctx context.Context, in admission.NativeRetireme
 	s.accepted.OperationID = operation.OperationID()
 	s.accepted.Outcome = "accepted"
 	s.current = s.accepted
+	if s.custody != nil {
+		s.custody.Operation = s.accepted
+	}
 	return claim.ID, nil
 }
 func (o *executionOwner) serveRetirementOperation(w http.ResponseWriter, r *http.Request) bool {
@@ -166,7 +180,7 @@ func (o *executionOwner) serveRetirementOperation(w http.ResponseWriter, r *http
 	if (len(parts) != 2 && len(parts) != 3) || parts[0] != "retirement-operations" {
 		return false
 	}
-	if r.Method != http.MethodGet || !hash(parts[1]) || (len(parts) == 3 && parts[2] != "terminal" && parts[2] != "storage-accounting") {
+	if r.Method != http.MethodGet || !hash(parts[1]) || (len(parts) == 3 && parts[2] != "terminal" && parts[2] != "storage-accounting" && parts[2] != "accepted-spend") {
 		http.Error(w, "invalid operation read", 400)
 		return true
 	}
@@ -187,6 +201,14 @@ func (o *executionOwner) serveRetirementOperation(w http.ResponseWriter, r *http
 	}
 	if s == nil {
 		http.NotFound(w, r)
+		return true
+	}
+	if len(parts) == 3 && parts[2] == "accepted-spend" {
+		if s.custody == nil || !s.operation.Valid() || s.accepted.Outcome != "accepted" || s.custody.Operation != s.accepted || s.operation.OperationID() != s.accepted.OperationID || o.checkManagedSurface(r.Context()) != nil {
+			http.Error(w, "accepted retirement spend unavailable", http.StatusConflict)
+			return true
+		}
+		respond(w, http.StatusOK, s.custody)
 		return true
 	}
 	if len(parts) == 3 && parts[2] == "storage-accounting" {

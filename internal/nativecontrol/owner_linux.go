@@ -50,20 +50,21 @@ type ownerStep struct {
 	current  nativeidentity.OperationRecord
 }
 type executionOwner struct {
-	epoch           ownerEpoch
-	epochServer     *http.Server
-	fenceState      ownerFenceState
-	controllerLeaf  string
-	retirementSteps map[string]*ownerExecution
-	api             *nativeapi.Client
-	policy          nativeapi.Policy
-	claims          *ClaimClient
-	quota           *nativequota.Reader
-	pools           *nativequota.PoolReader
-	mu              sync.Mutex
-	permits         map[string]*ownerExecution
-	names           map[string]bool
-	steps           map[string]*ownerExecution
+	epoch             ownerEpoch
+	epochServer       *http.Server
+	fenceState        ownerFenceState
+	controllerLeaf    string
+	retirementSteps   map[string]*ownerExecution
+	retirementCustody *ownerRetirementCustody
+	api               *nativeapi.Client
+	policy            nativeapi.Policy
+	claims            *ClaimClient
+	quota             *nativequota.Reader
+	pools             *nativequota.PoolReader
+	mu                sync.Mutex
+	permits           map[string]*ownerExecution
+	names             map[string]bool
+	steps             map[string]*ownerExecution
 }
 type executionRequest struct {
 	Envelope admission.NativeExecutionEnvelope `json:"envelope"`
@@ -77,7 +78,10 @@ func NewExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *
 	return buildExecutionServer(api, policy, claims, quota, pools, serverTLS, claimTLS, controllerLeaf, false)
 }
 
-func buildExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string, requireExplicitEpoch bool) (*http.Server, error) {
+func buildExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string, requireExplicitEpoch bool, custody ...*ownerRetirementCustody) (*http.Server, error) {
+	if len(custody) > 1 || (len(custody) == 1 && (!requireExplicitEpoch || custody[0] == nil)) {
+		return nil, ErrControl
+	}
 	if !policy.Protected() || api == nil || claims == nil || quota == nil || pools == nil || api.PolicyDigest() != policy.Digest() || claims.config.DomainID != policy.DomainID() || claims.config.PolicyDigest != policy.Digest() || fingerprint(claimTLS) != claims.config.OwnerClientLeaf {
 		return nil, ErrControl
 	}
@@ -118,6 +122,9 @@ func buildExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims
 		permits:        map[string]*ownerExecution{},
 		names:          map[string]bool{},
 		steps:          map[string]*ownerExecution{},
+	}
+	if len(custody) == 1 {
+		owner.retirementCustody = custody[0]
 	}
 	serverLeaf, claimLeaf := fingerprint(serverTLS), fingerprint(claimTLS)
 	discovery := server.Handler
@@ -160,6 +167,10 @@ func buildExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims
 		}
 		if r.URL.RawQuery != "" {
 			http.Error(w, "query not supported", 400)
+			return
+		}
+		if owner.retirementCustody != nil && r.Method == http.MethodPost && !owner.retirementEnrolled(r.Context()) {
+			http.Error(w, "retirement owner enrollment unavailable; retain charges", http.StatusServiceUnavailable)
 			return
 		}
 		owner.serve(w, r)
