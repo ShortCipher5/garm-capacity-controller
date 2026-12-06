@@ -154,6 +154,7 @@ func TestInstalledCapsuleUnitRequiresExactHostPoolAndImage(t *testing.T) {
 	c.RuntimeManifest = "/private/runtime-manifest.json"
 	c.RuntimeManifestSHA256 = strings.Repeat("b", 64)
 	c.Control.RetirementEnrollment = "/private/capsule-enrollment.json"
+	c.RunnerImages = map[string]string{c.Control.Policy.Pools["pool"].Fingerprint: "/private/runner-image.tar"}
 	const path = "/private/capsule.json"
 	unit, err := capsuleUnit(c, path)
 	if err != nil || !strings.Contains(unit, "--allow-experimental-capsule-owner --capsule-config="+path) ||
@@ -166,6 +167,7 @@ func TestInstalledCapsuleUnitRequiresExactHostPoolAndImage(t *testing.T) {
 		func(c *capsuleConfiguration) { c.Storage.RootDataset = "foreign/native" },
 		func(c *capsuleConfiguration) { c.RuntimeManifestSHA256 = "" },
 		func(c *capsuleConfiguration) { c.Control.RetirementEnrollment = "" },
+		func(c *capsuleConfiguration) { c.RunnerImages = nil },
 	} {
 		bad := c
 		change(&bad)

@@ -42,6 +42,7 @@ type capsuleConfiguration struct {
 	ExpectedZPoolGUID     string                          `json:"expected_zpool_guid,omitempty"`
 	RuntimeManifest       string                          `json:"runtime_manifest,omitempty"`
 	RuntimeManifestSHA256 string                          `json:"runtime_manifest_sha256,omitempty"`
+	RunnerImages          map[string]string               `json:"runner_images,omitempty"`
 
 	Control                  controlConfig               `json:"control"`
 	Limits                   nativeboundary.Limits       `json:"limits"`
@@ -151,7 +152,8 @@ func validateCapsuleActivation(c capsuleConfiguration) error {
 	storagePool, _, _ := strings.Cut(c.Storage.RootDataset, "/")
 	if err != nil || guid == 0 || strconv.FormatUint(guid, 10) != c.ExpectedZPoolGUID || artifactPool != storagePool ||
 		!capsuleHash(c.HostIdentitySHA256) || !capsuleHash(c.RuntimeManifestSHA256) ||
-		!isAbsoluteClean(c.RuntimeManifest) || !isAbsoluteClean(c.Control.RetirementEnrollment) {
+		!isAbsoluteClean(c.RuntimeManifest) || !isAbsoluteClean(c.Control.RetirementEnrollment) ||
+		!c.Control.Policy.MatchesRunnerImages(c.RunnerImages) {
 		return errConfinement
 	}
 	return nil
@@ -217,6 +219,11 @@ func serveConfiguredCapsule(ctx context.Context, path string) error {
 			return errConfinement
 		}
 	}
+	runnerImages, e := nativeapi.OpenRunnerImages(ctx, c.Control.Policy, c.RunnerImages, c.StorageBudgets.Runtime)
+	if e != nil {
+		return e
+	}
+	defer runnerImages.Close()
 	serverTLS, ownerTLS, e := capsuleTrust(c.Control)
 	if e != nil {
 		return e
@@ -318,6 +325,9 @@ func serveConfiguredCapsule(ctx context.Context, path string) error {
 		return e
 	}
 	if e = running.SealStorageBudgets(ctx, c.StorageBudgets); e != nil {
+		return e
+	}
+	if e = api.BootstrapRunnerImages(ctx, runnerImages); e != nil {
 		return e
 	}
 	if e = api.SealCapsuleBoundary(ctx); e != nil {

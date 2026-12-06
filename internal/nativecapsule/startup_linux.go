@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -62,6 +63,7 @@ type startupRecord struct {
 	Version                                                                                       int
 	HostIdentity                                                                                  hostIdentity
 	Host, Birth, PolicyDigest, NativeKey, NativeSHA256, ImageSHA256, EgressDigest, ManifestSHA256 string
+	RunnerImagesDigest                                                                            string
 	Dataset, DatasetGUID, RuntimeGUID, PoolDatasetGUID                                            string
 	DelegatedUserNamespace, GuestCgroup                                                           uint64
 	GuestDeviceLink                                                                               uint32
@@ -89,15 +91,16 @@ func (r *Running) SealStartup(ctx context.Context, host, policyDigest, nativeKey
 	g := r.confinement
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.failed || g.surface == (adminSurface{}) || g.startupDigest != "" {
+	if g.failed || g.surface == (adminSurface{}) || g.startupDigest != "" || !hash(g.imagesDigest) || g.updatesImage != "" {
 		return ErrCapsule
 	}
 	disk, devices := r.storage.Record(), r.staged.guestDevices.Record()
 	record := startupRecord{
 		Version: 1, HostIdentity: machine, Host: host, Birth: r.BirthID(), PolicyDigest: policyDigest,
 		NativeKey: nativeKey, NativeSHA256: r.nativeSHA, ImageSHA256: r.staged.imageSHA, EgressDigest: r.EgressDigest(),
-		ManifestSHA256: r.staged.image.manifestSHA256,
-		Dataset:        disk.Dataset, DatasetGUID: disk.GUID, RuntimeGUID: disk.RuntimeGUID, PoolDatasetGUID: disk.PoolGUID,
+		ManifestSHA256:     r.staged.image.manifestSHA256,
+		RunnerImagesDigest: g.imagesDigest,
+		Dataset:            disk.Dataset, DatasetGUID: disk.GUID, RuntimeGUID: disk.RuntimeGUID, PoolDatasetGUID: disk.PoolGUID,
 		DelegatedUserNamespace: disk.UserNamespace, GuestCgroup: devices.CgroupID, GuestDeviceLink: devices.LinkID, Admin: g.surface,
 	}
 	raw, err := json.Marshal(record)
@@ -107,6 +110,62 @@ func (r *Running) SealStartup(ctx context.Context, host, policyDigest, nativeKey
 	}
 	sum := sha256.Sum256(raw)
 	g.startupDigest = hex.EncodeToString(sum[:])
+	return nil
+}
+
+// PrepareImageUpload durably consumes exactly one startup upload. The request
+// gate clears that authority on first use before any byte can reach Incus.
+func (r *Running) PrepareImageUpload(ctx context.Context, fingerprint string) error {
+	if !hash(fingerprint) || r.CheckScope(ctx) != nil {
+		return ErrCapsule
+	}
+	g := r.confinement
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.failed || g.updatesImage != "" || g.startupDigest != "" || g.imagesDigest != "" ||
+		writeStartupRecord(r.staged.directory, "runner-image-"+fingerprint+"-attempt", []byte(fingerprint)) != nil {
+		return ErrCapsule
+	}
+	g.updatesImage = fingerprint
+	return nil
+}
+
+func (r *Running) authorizesImageUpload(fingerprint string) bool {
+	g := r.confinement
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.failed || g.startupDigest != "" || g.updatesImage != fingerprint {
+		return false
+	}
+	g.updatesImage = ""
+	return true
+}
+
+func (r *Running) RecordRunnerImages(ctx context.Context, fingerprints []string) error {
+	if len(fingerprints) == 0 || !slices.IsSorted(fingerprints) || r.CheckScope(ctx) != nil {
+		return ErrCapsule
+	}
+	g := r.confinement
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.failed || g.updatesImage != "" || g.startupDigest != "" || g.imagesDigest != "" {
+		return ErrCapsule
+	}
+	for i, fp := range fingerprints {
+		if !hash(fp) || (i > 0 && fp == fingerprints[i-1]) {
+			return ErrCapsule
+		}
+		raw, err := confinementRead(filepath.Join(r.staged.directory, "runner-image-"+fp+"-attempt"), 64)
+		if err != nil || string(raw) != fp {
+			return ErrCapsule
+		}
+	}
+	raw, err := json.Marshal(fingerprints)
+	if err != nil || ctx.Err() != nil || writeStartupRecord(r.staged.directory, "runner-images-complete.json", raw) != nil {
+		return ErrCapsule
+	}
+	digest := sha256.Sum256(raw)
+	g.imagesDigest = hex.EncodeToString(digest[:])
 	return nil
 }
 

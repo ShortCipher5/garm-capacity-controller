@@ -26,6 +26,8 @@ type confinement struct {
 	surface       adminSurface
 	failed        bool
 	startupDigest string
+	updatesImage  string
+	imagesDigest  string
 	owner         startupOwnerRecord
 }
 

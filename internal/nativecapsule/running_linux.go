@@ -221,6 +221,9 @@ func (r *Running) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !capsuleAdminRequestAllowed(req) || r.CheckScope(req.Context()) != nil {
 		return nil, ErrCapsule
 	}
+	if req.Method == http.MethodPost && req.URL.Path == "/1.0/images" && !r.authorizesImageUpload(req.Header.Get("X-Incus-Fingerprint")) {
+		return nil, ErrCapsule
+	}
 	checked, ok := prepareCapsuleAdminStateRequest(req)
 	if !ok {
 		return nil, ErrCapsule
