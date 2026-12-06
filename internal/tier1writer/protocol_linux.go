@@ -50,6 +50,10 @@ type MutationHeader struct {
 	Generation  uint64 `json:"generation"`
 }
 
+func (h MutationHeader) writerGeneration() uint64 { return h.Generation }
+
+const expectedWriterLineageHeader = "X-Garm-Tier1-Expected-Lineage"
+
 type MutationReceipt struct {
 	OperationID   string `json:"operation_id"`
 	Generation    uint64 `json:"generation"`

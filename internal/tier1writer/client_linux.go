@@ -23,14 +23,16 @@ type ClientConfig struct {
 	Endpoint              string `json:"endpoint"`
 	ServerLeafFingerprint string `json:"server_leaf_fingerprint"`
 	ExpectedLineageID     string `json:"expected_lineage_id,omitempty"`
+	ExpectedGeneration    uint64 `json:"expected_generation,omitempty"`
 }
 
 // Client is a role-separated mTLS 1.3 RPC client to the Tier 1 writer service.
 type Client struct {
-	endpoint string
-	serverFP string
-	lineage  string
-	http     *http.Client
+	endpoint   string
+	serverFP   string
+	lineage    string
+	generation uint64
+	http       *http.Client
 }
 
 // NewClient constructs a strict TLS 1.3 mTLS client pinned to the exact writer
@@ -39,7 +41,8 @@ func NewClient(cfg ClientConfig, tlsCfg *tls.Config) (*Client, error) {
 	u, err := url.Parse(cfg.Endpoint)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "" ||
 		len(cfg.ServerLeafFingerprint) != 64 || tlsCfg == nil || tlsCfg.InsecureSkipVerify ||
-		tlsCfg.RootCAs == nil || len(tlsCfg.Certificates) != 1 {
+		tlsCfg.RootCAs == nil || len(tlsCfg.Certificates) != 1 ||
+		(cfg.ExpectedGeneration != 0 && !isHexLen(cfg.ExpectedLineageID, 32)) {
 		return nil, ErrUnavailable
 	}
 	pinnedFP := cfg.ServerLeafFingerprint
@@ -67,9 +70,10 @@ func NewClient(cfg ClientConfig, tlsCfg *tls.Config) (*Client, error) {
 		MaxResponseHeaderBytes: 8192,
 	}
 	return &Client{
-		endpoint: strings.TrimRight(cfg.Endpoint, "/"),
-		serverFP: pinnedFP,
-		lineage:  cfg.ExpectedLineageID,
+		endpoint:   strings.TrimRight(cfg.Endpoint, "/"),
+		serverFP:   pinnedFP,
+		lineage:    cfg.ExpectedLineageID,
+		generation: cfg.ExpectedGeneration,
 		http: &http.Client{
 			Transport: tr,
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
@@ -77,6 +81,16 @@ func NewClient(cfg ClientConfig, tlsCfg *tls.Config) (*Client, error) {
 			},
 		},
 	}, nil
+}
+
+func (c *Client) matchesGeneration(generation uint64) bool {
+	return c.generation == 0 || c.generation == generation
+}
+
+func (c *Client) addLineagePin(req *http.Request) {
+	if c.generation != 0 {
+		req.Header.Set(expectedWriterLineageHeader, c.lineage)
+	}
 }
 
 // Close closes idle transport connections.
@@ -89,6 +103,9 @@ func (c *Client) Close() {
 func (c *Client) doJSON(ctx context.Context, method, route string, in, out any) error {
 	if c == nil || c.http == nil || ctx == nil {
 		return ErrUnavailable
+	}
+	if mutation, ok := in.(interface{ writerGeneration() uint64 }); ok && !c.matchesGeneration(mutation.writerGeneration()) {
+		return ErrConflict
 	}
 	var body io.Reader
 	if in != nil {
@@ -106,6 +123,7 @@ func (c *Client) doJSON(ctx context.Context, method, route string, in, out any) 
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Accept", "application/json")
+	c.addLineagePin(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return ErrUnavailable
@@ -158,7 +176,7 @@ func (c *Client) Status(ctx context.Context) (admission.Tier1ActiveStatusReport,
 	if err := c.doJSON(ctx, http.MethodGet, RouteStatus, nil, &out); err != nil {
 		return admission.Tier1ActiveStatusReport{}, err
 	}
-	if c.lineage != "" && out.LineageID != c.lineage {
+	if (c.lineage != "" && out.LineageID != c.lineage) || !c.matchesGeneration(out.Generation) {
 		return admission.Tier1ActiveStatusReport{}, ErrConflict
 	}
 	return out, nil
@@ -166,8 +184,13 @@ func (c *Client) Status(ctx context.Context) (admission.Tier1ActiveStatusReport,
 
 func (c *Client) ReadPlanningState(ctx context.Context) (PlanningStateResponse, error) {
 	var out PlanningStateResponse
-	err := c.doJSON(ctx, http.MethodGet, RoutePlanningState, nil, &out)
-	return out, err
+	if err := c.doJSON(ctx, http.MethodGet, RoutePlanningState, nil, &out); err != nil {
+		return PlanningStateResponse{}, err
+	}
+	if !c.matchesGeneration(out.Generation) {
+		return PlanningStateResponse{}, ErrConflict
+	}
+	return out, nil
 }
 
 func (c *Client) ReadGrantState(ctx context.Context) (GrantStateResponse, error) {

@@ -252,6 +252,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, "auth_refused", "peer or writer authority rejected")
 		return
 	}
+	if pins := r.Header.Values(expectedWriterLineageHeader); len(pins) != 0 &&
+		(len(pins) != 1 || !equalDigest(act.Spec.LineageID, pins[0])) {
+		writeError(w, http.StatusConflict, "authority_conflict", "writer lineage differs from the enrolled client pin")
+		return
+	}
 
 	if s.serveOwnerClaim(w, r, role, auth) {
 		return

@@ -503,6 +503,9 @@ func (c *Client) DeleteStockProviderWithReason(ctx context.Context, opID string,
 	if c == nil || c.http == nil || ctx == nil {
 		return out, ErrUnavailable
 	}
+	if !c.matchesGeneration(generation) {
+		return out, ErrConflict
+	}
 	rawIn, err := json.Marshal(GatewayDeleteRequest{
 		MutationHeader: MutationHeader{OperationID: opID, Generation: generation},
 		Handle:         handle,
@@ -517,6 +520,7 @@ func (c *Client) DeleteStockProviderWithReason(ctx context.Context, opID string,
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	c.addLineagePin(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return out, ErrUnavailable

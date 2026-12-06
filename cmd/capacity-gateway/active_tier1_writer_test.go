@@ -176,7 +176,9 @@ func TestActiveTier1WriterDefaultOffAndConflictRefusals(t *testing.T) {
 		ActiveTier1Writer: &activeTier1WriterConfiguration{
 			Endpoint:                "https://127.0.0.1:9444",
 			ServerLeafFingerprint:   writerFP,
+			ExpectedLineageID:       strings.Repeat("d", 64),
 			ExpectedQualificationID: strings.Repeat("e", 64),
+			ExpectedGeneration:      1,
 			GatewayTLS:              gwClientFiles,
 			AllocatorTLS:            allocClientFiles,
 		},
@@ -208,6 +210,11 @@ func TestActiveTier1WriterDefaultOffAndConflictRefusals(t *testing.T) {
 		{"legacy_stock_mix", func(c *configuration) { c.EnableStockProvider = true }},
 		{"native_stock_map_mix", func(c *configuration) { c.NativeStock = map[string]nativeStockPoolConfiguration{poolID: {}} }},
 		{"missing_writer_block", func(c *configuration) { c.ActiveTier1Writer = nil }},
+		{"missing_writer_generation", func(c *configuration) {
+			cp := *c.ActiveTier1Writer
+			cp.ExpectedGeneration = 0
+			c.ActiveTier1Writer = &cp
+		}},
 		{"reused_gateway_allocator_leaf", func(c *configuration) {
 			cp := *c.ActiveTier1Writer
 			cp.AllocatorTLS = cp.GatewayTLS
@@ -545,6 +552,7 @@ func TestActiveTier1WriterStartupFailClosedAndLiveRPCBridge(t *testing.T) {
 			ServerLeafFingerprint:   writerFP,
 			ExpectedLineageID:       lineageID,
 			ExpectedQualificationID: qualID,
+			ExpectedGeneration:      1,
 			GatewayTLS:              gwClientFiles,
 			AllocatorTLS:            allocClientFiles,
 		},
@@ -561,6 +569,27 @@ func TestActiveTier1WriterStartupFailClosedAndLiveRPCBridge(t *testing.T) {
 	}
 	if err := serveOnListener(ctx, badQualCfg, false, false, lnBad); !errors.Is(err, tier1writer.ErrConflict) {
 		t.Fatalf("expected ErrConflict on mismatched qualification ID, got %v", err)
+	}
+	for _, change := range []struct {
+		name string
+		edit func(*activeTier1WriterConfiguration)
+	}{
+		{"generation", func(c *activeTier1WriterConfiguration) { c.ExpectedGeneration++ }},
+		{"lineage", func(c *activeTier1WriterConfiguration) { c.ExpectedLineageID = strings.Repeat("f", 64) }},
+	} {
+		t.Run(change.name, func(t *testing.T) {
+			wrong := gwCfg
+			pin := *gwCfg.ActiveTier1Writer
+			change.edit(&pin)
+			wrong.ActiveTier1Writer = &pin
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := serveOnListener(ctx, wrong, false, false, ln); !errors.Is(err, tier1writer.ErrConflict) {
+				t.Fatalf("expected stale writer pin to prevent startup, got %v", err)
+			}
+		})
 	}
 
 	// 2. Fail closed when writer endpoint is unavailable.

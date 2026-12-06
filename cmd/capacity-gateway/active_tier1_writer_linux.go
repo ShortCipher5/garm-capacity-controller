@@ -30,8 +30,9 @@ import (
 type activeTier1WriterConfiguration struct {
 	Endpoint                string               `json:"endpoint"`
 	ServerLeafFingerprint   string               `json:"server_leaf_fingerprint"`
-	ExpectedLineageID       string               `json:"expected_lineage_id,omitempty"`
-	ExpectedQualificationID string               `json:"expected_qualification_id,omitempty"`
+	ExpectedLineageID       string               `json:"expected_lineage_id"`
+	ExpectedQualificationID string               `json:"expected_qualification_id"`
+	ExpectedGeneration      uint64               `json:"expected_generation"`
 	GatewayTLS              securefiles.TLSFiles `json:"gateway_tls"`
 	AllocatorTLS            securefiles.TLSFiles `json:"allocator_tls"`
 }
@@ -97,7 +98,7 @@ func validateActiveTier1WriterConfig(c configuration, provision bool) error {
 	if !isLowerHex32(w.ServerLeafFingerprint) {
 		return gatewayrpc.ErrConfiguration
 	}
-	if w.ExpectedLineageID != "" && !isLowerHex32(w.ExpectedLineageID) {
+	if !isLowerHex32(w.ExpectedLineageID) || !isLowerHex32(w.ExpectedQualificationID) || w.ExpectedGeneration == 0 {
 		return gatewayrpc.ErrConfiguration
 	}
 	if validateStockProviderScopes(c) != nil {
@@ -111,6 +112,15 @@ func validateActiveTier1WriterConfig(c configuration, provision bool) error {
 		seenPools[s.PoolID] = true
 	}
 	return nil
+}
+
+func (w activeTier1WriterConfiguration) clientConfig() tier1writer.ClientConfig {
+	return tier1writer.ClientConfig{
+		Endpoint:              w.Endpoint,
+		ServerLeafFingerprint: w.ServerLeafFingerprint,
+		ExpectedLineageID:     w.ExpectedLineageID,
+		ExpectedGeneration:    w.ExpectedGeneration,
+	}
 }
 
 func loadAndVerifyActiveTier1WriterTLS(c configuration) (serverTLS, gatewayTLS, allocatorTLS *tls.Config, reserved []string, err error) {
@@ -187,20 +197,13 @@ func checkActiveTier1WriterStaticConfig(c configuration, provision bool) error {
 	if _, err := gatewayrpc.ServerTLS(serverTLS.Certificates[0], serverTLS.RootCAs); err != nil {
 		return err
 	}
-	gwClient, err := tier1writer.NewClient(tier1writer.ClientConfig{
-		Endpoint:              c.ActiveTier1Writer.Endpoint,
-		ServerLeafFingerprint: c.ActiveTier1Writer.ServerLeafFingerprint,
-		ExpectedLineageID:     c.ActiveTier1Writer.ExpectedLineageID,
-	}, gatewayTLS)
+	clientCfg := c.ActiveTier1Writer.clientConfig()
+	gwClient, err := tier1writer.NewClient(clientCfg, gatewayTLS)
 	if err != nil {
 		return err
 	}
 	gwClient.Close()
-	allocClient, err := tier1writer.NewClient(tier1writer.ClientConfig{
-		Endpoint:              c.ActiveTier1Writer.Endpoint,
-		ServerLeafFingerprint: c.ActiveTier1Writer.ServerLeafFingerprint,
-		ExpectedLineageID:     c.ActiveTier1Writer.ExpectedLineageID,
-	}, allocatorTLS)
+	allocClient, err := tier1writer.NewClient(clientCfg, allocatorTLS)
 	if err != nil {
 		return err
 	}
@@ -243,11 +246,7 @@ func serveActiveTier1Writer(ctx context.Context, config configuration, provision
 		return err
 	}
 	wCfg := config.ActiveTier1Writer
-	clientCfg := tier1writer.ClientConfig{
-		Endpoint:              wCfg.Endpoint,
-		ServerLeafFingerprint: wCfg.ServerLeafFingerprint,
-		ExpectedLineageID:     wCfg.ExpectedLineageID,
-	}
+	clientCfg := wCfg.clientConfig()
 	gwClient, err := tier1writer.NewClient(clientCfg, gatewayTLS)
 	if err != nil {
 		return err
@@ -264,17 +263,17 @@ func serveActiveTier1Writer(ctx context.Context, config configuration, provision
 	// generation, lineage, controller binding, or qualification is unavailable.
 	checkCtx, cancelCheck := context.WithTimeout(ctx, 15*time.Second)
 	defer cancelCheck()
-	gwStatus, err := gwClient.Status(checkCtx)
-	if err != nil || !gwStatus.Activated || gwStatus.Fenced || gwStatus.HandoverPending ||
-		gwStatus.Generation < 1 || gwStatus.ControllerID != config.Controller || gwStatus.QualificationID == "" {
-		return tier1writer.ErrUnavailable
-	}
-	if wCfg.ExpectedQualificationID != "" && gwStatus.QualificationID != wCfg.ExpectedQualificationID {
-		return tier1writer.ErrConflict
-	}
-	allocStatus, err := allocClient.Status(checkCtx)
-	if err != nil || !allocStatus.Activated || allocStatus.Generation != gwStatus.Generation || allocStatus.LineageID != gwStatus.LineageID {
-		return tier1writer.ErrUnavailable
+	for _, client := range []*tier1writer.Client{gwClient, allocClient} {
+		status, err := client.Status(checkCtx)
+		if err != nil {
+			return err
+		}
+		if !status.Activated || status.Fenced || status.HandoverPending {
+			return tier1writer.ErrUnavailable
+		}
+		if status.ControllerID != config.Controller || status.QualificationID != wCfg.ExpectedQualificationID {
+			return tier1writer.ErrConflict
+		}
 	}
 
 	authorities := make([]admission.StockProviderAuthority, 0, len(config.StockProviderScopes))

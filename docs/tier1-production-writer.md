@@ -86,6 +86,10 @@ certificate fingerprint against the immutable `tier1_active_activations` record
   ```
   - Default-off (`EnableActiveTier1Writer = false`).
   - Refuses `active_tier1_writer` configuration without the explicit CLI flag.
+  - Requires `expected_lineage_id`, `expected_qualification_id` and
+    `expected_generation` in the gateway's `active_tier1_writer` configuration.
+    Gateway and allocator writes stay pinned to that generation. Re-enroll the
+    gateway configuration after an authorized writer handover.
   - Refuses local `database` or `identity_file`, `native_stock`,
     `--allow-experimental-guarded-native-stock`, `--allow-experimental-stock-provider`,
     `--allow-experimental-provisioning`, or reused role leaf certificates.
