@@ -30,13 +30,14 @@ var errInstalledTier1Custody = errors.New("installed Tier 1 scaling disabled: in
 // capacity-tier1-writer service. It is strictly default-off and requires
 // --allow-experimental-active-tier1-writer.
 type activeTier1WriterConfiguration struct {
-	Endpoint                string               `json:"endpoint"`
-	ServerLeafFingerprint   string               `json:"server_leaf_fingerprint"`
-	ExpectedLineageID       string               `json:"expected_lineage_id"`
-	ExpectedQualificationID string               `json:"expected_qualification_id"`
-	ExpectedGeneration      uint64               `json:"expected_generation"`
-	GatewayTLS              securefiles.TLSFiles `json:"gateway_tls"`
-	AllocatorTLS            securefiles.TLSFiles `json:"allocator_tls"`
+	PressureAdvisory        *allocatorPressureAdvisoryConfig `json:"tier3_pressure,omitempty"`
+	Endpoint                string                           `json:"endpoint"`
+	ServerLeafFingerprint   string                           `json:"server_leaf_fingerprint"`
+	ExpectedLineageID       string                           `json:"expected_lineage_id"`
+	ExpectedQualificationID string                           `json:"expected_qualification_id"`
+	ExpectedGeneration      uint64                           `json:"expected_generation"`
+	GatewayTLS              securefiles.TLSFiles             `json:"gateway_tls"`
+	AllocatorTLS            securefiles.TLSFiles             `json:"allocator_tls"`
 }
 
 func isLowerHex32(s string) bool {
@@ -69,7 +70,7 @@ func validateActiveTier1WriterConfig(c configuration, provision bool) error {
 		return nil
 	}
 	w := c.ActiveTier1Writer
-	if w == nil || provision {
+	if w == nil || provision || (w.PressureAdvisory != nil) != c.EnableTier3PressureAdvisory {
 		return gatewayrpc.ErrConfiguration
 	}
 	// Never mix active Tier 1 writer mode with local writable ledgers, offline
@@ -217,6 +218,13 @@ func checkActiveTier1WriterStaticConfig(c configuration, provision bool) error {
 	if demandSource != nil {
 		demandSource.Close()
 	}
+	if c.ActiveTier1Writer.PressureAdvisory != nil {
+		_, closeClient, err := buildActivePressureVeto(*c.ActiveTier1Writer.PressureAdvisory, clientCfg.ExpectedLineageID)
+		if err != nil {
+			return err
+		}
+		closeClient()
+	}
 	return nil
 }
 
@@ -308,12 +316,22 @@ func serveActiveTier1Writer(ctx context.Context, config configuration, provision
 	}
 	defer demandSource.Close()
 
-	allocatorSvc, err := brokerinput.NewActiveService(
+	var veto brokerinput.ActivePlacementVeto
+	if wCfg.PressureAdvisory != nil {
+		var closePressure func()
+		veto, closePressure, err = buildActivePressureVeto(*wCfg.PressureAdvisory, wCfg.ExpectedLineageID)
+		if err != nil {
+			return err
+		}
+		defer closePressure()
+	}
+	allocatorSvc, err := brokerinput.NewActiveServiceWithPlacementVeto(
 		allocClient,
 		demandSource,
 		capacitybroker.Options{MaxAge: time.Minute, MaxAssignments: 1000},
 		time.Duration(config.AllocatorLoop.GrantTTLSeconds)*time.Second,
 		time.Duration(config.AllocatorLoop.IntervalSeconds)*time.Second,
+		veto,
 	)
 	if err != nil {
 		return err

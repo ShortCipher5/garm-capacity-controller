@@ -14,6 +14,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/observerview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/pressurehold"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 	"golang.org/x/sys/unix"
 )
 
@@ -35,19 +36,28 @@ func (c signedPressureAdvisory) valid() bool {
 }
 
 type installedPressureAdvisory struct {
-	db       *sql.DB
-	policy   *pressurehold.InstalledPolicy
-	live     context.Context
-	identity pressurehold.WindowIdentity
-	recovery [32]byte
+	db        *sql.DB
+	policy    *pressurehold.InstalledPolicy
+	live      context.Context
+	identity  pressurehold.WindowIdentity
+	recovery  [32]byte
+	placement observerview.PressurePlacementAuthority
 }
 
 func (a *installedPressureAdvisory) attach(handler *observerview.Handler) {
-	handler.SetPressureAdvisory(a.live, a.policy, a.identity, a.recovery)
+	handler.SetPressureAdvisory(a.live, a.policy, a.identity, a.recovery, a.placement)
 }
 
-func openInstalledPressureAdvisory(ctx context.Context, cfg signedPressureAdvisory, identity pressurehold.WindowIdentity) (*installedPressureAdvisory, error) {
+func openInstalledPressureAdvisory(ctx context.Context, cfg signedPressureAdvisory, identity pressurehold.WindowIdentity, report tier1writer.SiteAssignmentReport) (*installedPressureAdvisory, error) {
 	bad := gatewayrpc.ErrConfiguration
+	placement := observerview.PressurePlacementAuthority{WriterLineage: report.WriterLineage, WriterGeneration: report.WriterGeneration,
+		DomainBinding: report.Site.Owner.BindingRevision, PoolRevisions: make(map[string]int64, len(report.Site.Assignments))}
+	for _, row := range report.Site.Assignments {
+		if row.ProfileRevision <= 0 || placement.PoolRevisions[row.Pool] != 0 {
+			return nil, bad
+		}
+		placement.PoolRevisions[row.Pool] = row.ProfileRevision
+	}
 	if !cfg.valid() || managedgarm.ValidateSupervisorFilePath(cfg.Database) != nil || ctx.Err() != nil {
 		return nil, bad
 	}
@@ -91,5 +101,5 @@ func openInstalledPressureAdvisory(ctx context.Context, cfg signedPressureAdviso
 		return nil, bad
 	}
 	ok = true
-	return &installedPressureAdvisory{db, policy, ctx, identity, recovery}, nil
+	return &installedPressureAdvisory{db, policy, ctx, identity, recovery, placement}, nil
 }

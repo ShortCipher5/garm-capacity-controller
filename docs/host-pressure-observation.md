@@ -120,8 +120,12 @@ ledger. An interrupted window never clears a durable hold. Recovery requires
 the exact hold revision, independently authenticated operator, and fresh
 uninterrupted healthy measurements taken after the hold.
 
-The optional `--allow-tier3-pressure-advisory` on the advisory gateway uses
-its configured `allocator_advisory.tier3_pressure` pinned observer TLS, read token,
-host, roster digest and epoch. It affects only new placement proposals. A
-stale clear observation, changed identity or unavailable authority withholds
-those proposals. Running jobs and stock GARM state remain untouched.
+The optional `--allow-tier3-pressure-advisory` uses the pinned observer TLS
+with `tls.ca`, a read token, host, roster digest and epoch. On the preview gateway, provide
+`allocator_advisory.tier3_pressure`. On the stateless active gateway, provide
+`active_tier1_writer.tier3_pressure` for the bounded site. The active allocator
+checks authenticated pressure immediately before issuing a fresh grant batch.
+The writer generation and each candidate's current host, native domain and
+pool revision must match the signed site. Pressure, stale clearance or missing
+authority stops the new batch. Existing grants and runners keep their normal
+lifecycle. The pressure reader has no writer or stock GARM credentials.

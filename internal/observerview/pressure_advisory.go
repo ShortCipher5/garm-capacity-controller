@@ -22,10 +22,18 @@ type PressurePlacementView struct {
 }
 
 type PressureAdvice struct {
-	Host   string                    `json:"host"`
-	Roster string                    `json:"roster_sha256"`
-	Epoch  uint64                    `json:"epoch"`
-	State  pressurehold.PolicyStatus `json:"state"`
+	Host      string                     `json:"host"`
+	Roster    string                     `json:"roster_sha256"`
+	Epoch     uint64                     `json:"epoch"`
+	State     pressurehold.PolicyStatus  `json:"state"`
+	Placement PressurePlacementAuthority `json:"placement"`
+}
+
+type PressurePlacementAuthority struct {
+	WriterLineage    string           `json:"writer_lineage"`
+	WriterGeneration uint64           `json:"writer_generation"`
+	DomainBinding    int64            `json:"domain_binding_revision"`
+	PoolRevisions    map[string]int64 `json:"pool_revisions"`
 }
 
 type pressureAdvisory struct {
@@ -33,11 +41,12 @@ type pressureAdvisory struct {
 	policy      *pressurehold.InstalledPolicy
 	identity    pressurehold.WindowIdentity
 	recoveryKey [32]byte
+	placement   PressurePlacementAuthority
 }
 
-func (h *Handler) SetPressureAdvisory(live context.Context, policy *pressurehold.InstalledPolicy, identity pressurehold.WindowIdentity, recovery [32]byte) {
+func (h *Handler) SetPressureAdvisory(live context.Context, policy *pressurehold.InstalledPolicy, identity pressurehold.WindowIdentity, recovery [32]byte, placement PressurePlacementAuthority) {
 	if live != nil && live.Done() != nil && policy != nil && identity.Epoch != 0 && identity.Host != "" && recovery != ([32]byte{}) {
-		h.pressureAdvisory = &pressureAdvisory{live, policy, identity, recovery}
+		h.pressureAdvisory = &pressureAdvisory{live, policy, identity, recovery, placement}
 	}
 }
 
@@ -78,5 +87,6 @@ func (h *Handler) servePressureAdvisory(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(PressureAdvice{a.identity.Host, a.identity.BindingDigest, a.identity.Epoch, status})
+	_ = json.NewEncoder(w).Encode(PressureAdvice{Host: a.identity.Host, Roster: a.identity.BindingDigest, Epoch: a.identity.Epoch,
+		State: status, Placement: a.placement})
 }

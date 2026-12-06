@@ -667,7 +667,7 @@ func main() {
 		os.Exit(1)
 	}
 	config.EnableTier3PressureAdvisory = *pressureAdvisory
-	if *pressureAdvisory && config.AllocatorAdvisory == nil {
+	if *pressureAdvisory && config.AllocatorAdvisory == nil && (!*activeTier1Writer || config.ActiveTier1Writer == nil) {
 		fmt.Fprintln(os.Stderr, "pressure advisory requires an explicit allocator advisory configuration")
 		os.Exit(1)
 	}

@@ -248,7 +248,7 @@ func prepareInstalledPressure(ctx context.Context, configPath string, report tie
 		Authority: sha256.Sum256(trust.publisher), Epoch: trust.epoch,
 	}
 	lease, cancel := context.WithDeadline(ctx, base.pressure.expiry)
-	if advice, err := openInstalledPressureAdvisory(lease, *bundle.installed.advisory, identity); err != nil {
+	if advice, err := openInstalledPressureAdvisory(lease, *bundle.installed.advisory, identity, report); err != nil {
 		cancel()
 		return nil, err
 	} else {
