@@ -3,11 +3,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -147,7 +150,7 @@ func TestCapsuleOptInReachesConfigurationBeforeManager(t *testing.T) {
 	}
 }
 
-func TestInstalledCapsuleUnitRequiresExactHostPoolAndImage(t *testing.T) {
+func capsuleActivationFixture() capsuleConfiguration {
 	c := capsuleFixture()
 	c.HostIdentitySHA256 = strings.Repeat("a", 64)
 	c.ExpectedZPoolGUID = "325"
@@ -155,6 +158,11 @@ func TestInstalledCapsuleUnitRequiresExactHostPoolAndImage(t *testing.T) {
 	c.RuntimeManifestSHA256 = strings.Repeat("b", 64)
 	c.Control.RetirementEnrollment = "/private/capsule-enrollment.json"
 	c.RunnerImages = map[string]string{c.Control.Policy.Pools["pool"].Fingerprint: "/private/runner-image.tar"}
+	return c
+}
+
+func TestInstalledCapsuleUnitRequiresExactHostPoolAndImage(t *testing.T) {
+	c := capsuleActivationFixture()
 	const path = "/private/capsule.json"
 	unit, err := capsuleUnit(c, path)
 	if err != nil || !strings.Contains(unit, "--allow-experimental-capsule-owner --capsule-config="+path) ||
@@ -190,5 +198,42 @@ func TestCapsuleRolesCannotShareLeafIdentity(t *testing.T) {
 				t.Fatal("role overlap accepted", i, j)
 			}
 		}
+	}
+}
+
+func TestCapsuleCommandRendersPrivateConfigurationAndRefusesForeignHost(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("installed root-private input requires root")
+	}
+	// The production loader rejects the usual /tmp directory because it is
+	// writable by other users. This directory holds only synthetic config.
+	dir, err := os.MkdirTemp("/run", "capsule-command-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "capsule.json")
+	t.Cleanup(func() {
+		_ = os.Remove(path)
+		_ = os.Remove(dir)
+	})
+	c := capsuleActivationFixture()
+	if nativecapsule.VerifyHostPin(c.HostIdentitySHA256) == nil {
+		c.HostIdentitySHA256 = strings.Repeat("b", 64)
+	}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	flag := "--capsule-config=" + path
+	var rendered bytes.Buffer
+	if err := run([]string{flag, "--render-bounded-unit"}, &rendered); err != nil ||
+		!strings.Contains(rendered.String(), "--allow-experimental-capsule-owner "+flag) {
+		t.Fatalf("read-only command did not render opt-in startup: %v", err)
+	}
+	if err := run([]string{flag, "--allow-experimental-capsule-owner"}, io.Discard); err != capsuleConfigRefused {
+		t.Fatalf("the installed entry point did not refuse a mismatched host before host setup: %v", err)
 	}
 }

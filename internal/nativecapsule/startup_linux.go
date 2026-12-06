@@ -60,14 +60,15 @@ func nonZeroID(value string) bool {
 }
 
 type startupRecord struct {
-	Version                                                                                       int
-	HostIdentity                                                                                  hostIdentity
-	Host, Birth, PolicyDigest, NativeKey, NativeSHA256, ImageSHA256, EgressDigest, ManifestSHA256 string
-	RunnerImagesDigest                                                                            string
-	Dataset, DatasetGUID, RuntimeGUID, PoolDatasetGUID                                            string
-	DelegatedUserNamespace, GuestCgroup                                                           uint64
-	GuestDeviceLink                                                                               uint32
-	Admin                                                                                         adminSurface
+	Version                                                                     int
+	HostIdentity                                                                hostIdentity
+	Host, Birth, PolicyDigest, NativeKey                                        string
+	NativeSHA256, ImageSHA256, ManifestSHA256, EgressDigest, RunnerImagesDigest string
+	ArtifactDatasetGUID, ZPoolGUID, ZPoolLoadGUID                               string
+	Dataset, DatasetGUID, RuntimeGUID, PoolDatasetGUID                          string
+	DelegatedUserNamespace, ParentCgroup, GuestCgroup                           uint64
+	ParentDeviceLink, GuestDeviceLink                                           uint32
+	Admin                                                                       adminSurface
 }
 
 type startupOwnerRecord struct {
@@ -88,20 +89,25 @@ func (r *Running) SealStartup(ctx context.Context, host, policyDigest, nativeKey
 	if !sealed || err != nil || machine != r.staged.host || !hash(r.staged.image.manifestSHA256) || ctx.Err() != nil {
 		return ErrCapsule
 	}
+	artifacts, err := r.staged.artifacts.Observe(ctx)
+	if err != nil || !artifacts.Fresh() {
+		return ErrCapsule
+	}
 	g := r.confinement
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.failed || g.surface == (adminSurface{}) || g.startupDigest != "" || !hash(g.imagesDigest) || g.updatesImage != "" {
 		return ErrCapsule
 	}
-	disk, devices := r.storage.Record(), r.staged.guestDevices.Record()
+	disk, parent, guests := r.storage.Record(), r.staged.devices.Record(), r.staged.guestDevices.Record()
 	record := startupRecord{
 		Version: 1, HostIdentity: machine, Host: host, Birth: r.BirthID(), PolicyDigest: policyDigest,
 		NativeKey: nativeKey, NativeSHA256: r.nativeSHA, ImageSHA256: r.staged.imageSHA, EgressDigest: r.EgressDigest(),
-		ManifestSHA256:     r.staged.image.manifestSHA256,
-		RunnerImagesDigest: g.imagesDigest,
-		Dataset:            disk.Dataset, DatasetGUID: disk.GUID, RuntimeGUID: disk.RuntimeGUID, PoolDatasetGUID: disk.PoolGUID,
-		DelegatedUserNamespace: disk.UserNamespace, GuestCgroup: devices.CgroupID, GuestDeviceLink: devices.LinkID, Admin: g.surface,
+		ManifestSHA256: r.staged.image.manifestSHA256, RunnerImagesDigest: g.imagesDigest,
+		ArtifactDatasetGUID: artifacts.RootGUID(), ZPoolGUID: artifacts.PoolGUID(), ZPoolLoadGUID: artifacts.PoolLoadGUID(),
+		Dataset: disk.Dataset, DatasetGUID: disk.GUID, RuntimeGUID: disk.RuntimeGUID, PoolDatasetGUID: disk.PoolGUID,
+		DelegatedUserNamespace: disk.UserNamespace, ParentCgroup: parent.CgroupID, GuestCgroup: guests.CgroupID,
+		ParentDeviceLink: parent.LinkID, GuestDeviceLink: guests.LinkID, Admin: g.surface,
 	}
 	raw, err := json.Marshal(record)
 	if err != nil || ctx.Err() != nil || writeStartupRecord(r.staged.directory, "confinement-startup.json", raw) != nil {

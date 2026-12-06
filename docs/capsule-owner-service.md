@@ -62,9 +62,10 @@ independent enrollment.
 | Uncertain original operation | Pause grants and use the authenticated original-operation readback. Preserve the original allocation, custody records and charge. |
 | Awaiting physical reclamation | Recheck the original kernel process/cgroup and enrolled ZFS dataset using the guarded proof path. Preserve the charge when either proof is unavailable. |
 
-Pause grant issuance before taking the service down. Drain any running jobs
-with the approved GARM procedure, then fence the writer before administrator
-intervention. Keep owner journals, independent custody and charged
+Pause grant issuance and drain running jobs with the approved GARM
+procedure. Fence the writer and stop the enrolled owner. Confirm the owner
+listener and original capsule processes have stopped before an administrator
+changes native resources. Keep owner journals, independent custody and charged
 allocations. Stopping the owner unit can terminate the capsule and affect
 running jobs. A stop, missing name or daemon failure cannot authorize
 capacity release. See [the confinement design](native-isolation-construction.md)
