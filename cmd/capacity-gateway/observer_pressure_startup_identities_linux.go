@@ -161,3 +161,21 @@ func servePreparedSignedObserverPressure(shutdown context.Context, launch *prepa
 	defer release()
 	return serveObserverDashboardWithPreparedCredentials(owner, launch.base.config, listener, launch.base.pressure, launch.tls, launch.ssh)
 }
+
+// runCurrentObserverPressureFromFiles is an explicit, dormant composition.
+// The caller supplies an independent approved topology and owner epoch.
+// No installed mode or CLI calls it.
+func runCurrentObserverPressureFromFiles(shutdown context.Context, configPath string, bundle *observerPressurePilotApprovalBundle) error {
+	if shutdown == nil || shutdown.Err() != nil {
+		return gatewayrpc.ErrConfiguration
+	}
+	base, err := prepareCurrentObserverPressureFromFiles(configPath, bundle)
+	if err != nil {
+		return err
+	}
+	launch, err := prepareSignedObserverPressureStartupFromDormant(shutdown, base)
+	if err != nil {
+		return err
+	}
+	return servePreparedSignedObserverPressure(shutdown, launch, nil)
+}
