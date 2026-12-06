@@ -115,7 +115,7 @@ func TestCapsuleConfigurationValidatesTemplateWithoutMintingIdentity(t *testing.
 		})
 	}
 }
-func TestCapsuleCommandStillRefusesBeforeAnyReadOrHostEffect(t *testing.T) {
+func TestCapsuleCommandDefaultsOffBeforeAnyReadOrHostEffect(t *testing.T) {
 	if e := run([]string{"--capsule-config=/nonexistent/config.json"}, io.Discard); e != errConfinement {
 		t.Fatal("activation not refused first", e)
 	}
@@ -137,7 +137,7 @@ func TestCapsuleCommandStillRefusesBeforeAnyReadOrHostEffect(t *testing.T) {
 
 func TestCapsuleOptInReachesConfigurationBeforeManager(t *testing.T) {
 	path, flag := "--capsule-config=/nonexistent/config.json", "--allow-experimental-capsule-owner"
-	if err := run([]string{path, flag}, io.Discard); err != errOwner {
+	if err := run([]string{path, flag}, io.Discard); err != capsuleConfigRefused || ownerExitStatus(err) != 78 {
 		t.Fatalf("explicit startup did not reach private configuration validation: %v", err)
 	}
 	for _, args := range [][]string{{flag}, {path, flag, "--check-capsule-config"}, {path, flag, "--render-bounded-unit"}} {

@@ -87,8 +87,10 @@ certificate fingerprint against the immutable `tier1_active_activations` record
   read-only custodian role under `retirement_readers` for each activated host.
   The writer and gateway require fresh proof of this exact custody before
   serving. Fresh grants also require current custody for the selected host.
-  The capsule startup refuses activation pending the
-  [installed exclusive writer boundary](original-incarnation-fence.md).
+  The dedicated capsule owner requires explicit
+  [confined startup and independent enrollment](capsule-owner-service.md).
+  Leave the owner, writer and gateway opt-ins off until operator qualification
+  and rollout approval.
   See the [retirement custodian configuration](../cmd/capacity-retirement-custodian/README.md).
 - **Gateway service (active Tier 1 writer mode):**
   ```bash

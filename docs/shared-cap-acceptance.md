@@ -14,7 +14,7 @@ production flags, mutate pool settings, or run against shared/live hosts.
    config and is never accepted as authority). Consequently, race-free first-read
    binding cannot be claimed against an unowned multi-writer stock Incus socket.
    Instead, the owned `capacity-native-domain` execution server
-   (`internal/nativecontrol.NewGuardedExecutionServer`) enforces single-writer
+   (`internal/nativecontrol.NewCustodyGuardedExecutionServer`) enforces single-writer
    custody over its private capsule Incus admin Unix socket (`SO_PEERCRED` +
    `statx` mount/inode continuity + locked network namespace with zero
    non-loopback links/sockets + `surfaceMu` serialization + pre-`CREATE`
@@ -97,7 +97,7 @@ capacity-ledger tier1-status --source /path/to/private/qualification.db
   loading TLS or contacting the gateway (protecting against stock GARM `v0.2.2`
   failed-`CREATE` cleanup name fallback).
 - **Execution owner (`cmd/capacity-native-domain`):** Runs
-  `nativecontrol.NewGuardedExecutionServer`, serving challenge-bound
+  `nativecontrol.NewCustodyGuardedExecutionServer`, serving challenge-bound
   `/v1/native/owner-epoch`, `/v1/native/physical-identities/<start_claim>`,
   `/v1/native/executions/<permit>/recovery`,
   `/v1/native/executions/<permit>/current-incarnation`, and
@@ -122,11 +122,10 @@ capacity-ledger tier1-status --source /path/to/private/qualification.db
   authenticated owner must spend the exact write opportunity before each
   operation. Release also requires anchored original DELETE acceptance and
   fresh physical proof.
-  The native-domain command still refuses capsule activation. Complete the
-  [installed confinement source](original-incarnation-fence.md) before
-  qualifying the exact disposable build. Both active writer flags are off by
-  default. Keep the offline guarded-native and generic provisioning flags off
-  in the active writer configuration.
+  Use the [confined owner startup](capsule-owner-service.md) on the
+  authorized dedicated host. The guarded owner, active writer and active
+  gateway opt-ins are off by default. Keep the offline guarded-native and
+  generic provisioning flags off in the active writer configuration.
 - **Shared-cap allocator evidence (`internal/brokerinput.GrantCycleWithSharedCapEvidence`):**
   Observes fixed-label pools via `garmapi.DemandClient` without mutating GARM
   pools, runs the single grant-issuance decision in `GrantCycle`, and on zero

@@ -193,10 +193,41 @@ func capsuleTrust(c controlConfig) (*tls.Config, *tls.Config, error) {
 	return &tls.Config{Certificates: []tls.Certificate{server}, ClientCAs: roots, MinVersion: tls.VersionTLS13}, &tls.Config{Certificates: []tls.Certificate{owner}, RootCAs: roots, MinVersion: tls.VersionTLS13}, nil
 }
 
+// The manager records a bounded status without forwarding daemon, configuration
+// or provider output to an external journal. The stage determines whether an
+// operator must retain a possible partial birth before investigating.
+type capsuleFailure struct {
+	code   int
+	reason string
+}
+
+func (f capsuleFailure) Error() string { return f.reason }
+
+var (
+	capsuleConfigRefused = capsuleFailure{78, "capsule startup refused: verify the private configuration, enrolled host, runtime and TLS inputs"}
+	capsuleHostRefused   = capsuleFailure{79, "capsule startup refused: verify the independent service, kernel facilities and enrolled ZFS pool"}
+	capsuleBirthHeld     = capsuleFailure{80, "capsule birth incomplete: retain the original birth journals and inspect the original capsule"}
+	capsuleSealHeld      = capsuleFailure{81, "capsule startup authority unavailable: retain the original birth and verify its confinement and startup records"}
+	capsuleLiveHeld      = capsuleFailure{82, "capsule listener closed: pause grants and inspect the original owner boundary and held operations"}
+)
+
+func ownerExitStatus(err error) int {
+	if failure, ok := err.(capsuleFailure); ok {
+		return failure.code
+	}
+	return 1
+}
+
 // serveConfiguredCapsule owns the concrete construction order. There are no
 // injected authority callbacks, imported receipts or retry/adoption paths.
 // Any failure after birth leaves its permanent journals and resources intact.
-func serveConfiguredCapsule(ctx context.Context, path string) error {
+func serveConfiguredCapsule(ctx context.Context, path string) (result error) {
+	failure := capsuleConfigRefused
+	defer func() {
+		if result != nil {
+			result = failure
+		}
+	}()
 	if ctx == nil || ctx.Err() != nil {
 		return errOwner
 	}
@@ -228,6 +259,7 @@ func serveConfiguredCapsule(ctx context.Context, path string) error {
 	if e != nil {
 		return e
 	}
+	failure = capsuleHostRefused
 	if e = verifyManagerMode(true); e != nil {
 		return e
 	}
@@ -255,6 +287,7 @@ func serveConfiguredCapsule(ctx context.Context, path string) error {
 	if e != nil {
 		return e
 	}
+	failure = capsuleBirthHeld
 	artifacts, e := nativezfs.CreateHostArtifactRoot(ctx, c.Artifacts, pools)
 	if e != nil {
 		return e
@@ -333,6 +366,7 @@ func serveConfiguredCapsule(ctx context.Context, path string) error {
 	if e = api.BootstrapRunnerImages(ctx, runnerImages); e != nil {
 		return e
 	}
+	failure = capsuleSealHeld
 	if e = api.SealCapsuleBoundary(ctx); e != nil {
 		return e
 	}
@@ -346,6 +380,7 @@ func serveConfiguredCapsule(ctx context.Context, path string) error {
 	if e != nil {
 		return e
 	}
+	failure = capsuleLiveHeld
 	return serveCapsuleListener(ctx, c.Control.Listen, server, running)
 }
 
@@ -376,7 +411,7 @@ func serveCapsuleListener(ctx context.Context, address string, server *http.Serv
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil
 		case <-ended:
 			serverEnded = true
 			return errOwner

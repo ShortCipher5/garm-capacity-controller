@@ -32,7 +32,7 @@ var properties = []string{"StandardOutput", "StandardError", "ProtectSystem", "P
 func main() {
 	if err := run(os.Args[1:], os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		os.Exit(ownerExitStatus(err))
 	}
 }
 func run(args []string, output io.Writer) error {

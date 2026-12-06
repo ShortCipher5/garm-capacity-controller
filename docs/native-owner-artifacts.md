@@ -1,9 +1,8 @@
 # Native owner executable artifacts and private configuration check
 
-This is an executable packaging path, not an activation path. The capsule owner
-still refuses normal `--capsule-config` execution before reading configuration or
-making any host changes. The legacy `deploy/native-domain` unit starts a different
-bare-domain mode; do not use it as a capsule unit.
+This export packages executables for review. The separately rendered
+[capsule service](capsule-owner-service.md) provides explicit guarded startup.
+The legacy `deploy/native-domain` unit starts the bare-domain mode.
 
 ## Build the same-source artifacts
 
@@ -56,8 +55,8 @@ head. `activation_authorized` and `host_qualified` are always false.
 For the active Tier 1 path, `capacity-tier1-writer` owns the canonical ledger
 and the authenticated owner claim routes. The gateway is stateless in that
 mode. The [writer guide](tier1-production-writer.md) lists the enrollment, stock
-profile and exact role pins. A capsule systemd rendering and installation path
-requires the reviewed filesystem mount contract.
+profile and exact role pins. Use the capsule command's read-only unit renderer
+when preparing the independently managed service.
 
 ## Read-only diagnostic artifacts
 
