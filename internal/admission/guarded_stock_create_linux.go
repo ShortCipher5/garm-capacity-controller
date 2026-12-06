@@ -84,6 +84,16 @@ type GuardedStockPhysicalBinding struct {
 	RecordedAt            time.Time              `json:"recorded_at"`
 }
 
+// MatchesCurrentIncarnation joins a fresh owner read to every physical
+// coordinate of the original binding, including the accepted CREATE and START.
+func (b GuardedStockPhysicalBinding) MatchesCurrentIncarnation(r nativeidentity.CurrentIncarnationRecord) bool {
+	return r.Valid() && r.PermitID == b.PermitID && r.DomainID == b.DomainID && r.PolicyDigest == b.PolicyDigest &&
+		r.OwnerIncarnation == b.OwnerIncarnation && r.OwnerScopeSHA256 == b.OwnerScopeSHA256 && r.NativeName == b.NativeName &&
+		r.CreateOperationID == b.CreateOperationID && r.StartOperationID == b.StartOperationID &&
+		r.ResourceID == b.ResourceID && r.Generation == b.Generation && r.StorageBackend == b.StorageBackend &&
+		r.Dataset == b.Dataset && r.DatasetGUID == b.DatasetGUID && r.PIDNamespaceInode == b.PIDNamespaceInode && r.CgroupInode == b.CgroupInode
+}
+
 // GuardedStockCreateRecord joins the durable handle, identity receipt, pre-CREATE
 // intent, and physical kernel/storage binding for one original runner.
 type GuardedStockCreateRecord struct {
@@ -673,8 +683,8 @@ OR EXISTS(SELECT 1 FROM guarded_stock_create_intents WHERE request_key=?)`, key,
 // CREATE after a reconnected controller has reconciled all read-only step and
 // physical-incarnation receipts from the SAME live owner incarnation. It never
 // creates a new permit or issues any host mutation.
-func (s *SQLiteStore) ConfirmRecoveredGuardedStockCreate(ctx context.Context, plan ExecutionPlan, binding HostBinding, authority StockProviderAuthority, commandDigest string, physical nativeidentity.PhysicalIdentityObservation) (GuardedStockCreateRecord, error) {
-	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() || !physical.Valid() {
+func (s *SQLiteStore) ConfirmRecoveredGuardedStockCreate(ctx context.Context, plan ExecutionPlan, binding HostBinding, authority StockProviderAuthority, commandDigest string, physical nativeidentity.PhysicalIdentityObservation, current nativeidentity.CurrentIncarnationObservation) (GuardedStockCreateRecord, error) {
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() || !physical.Valid() || !current.Valid() {
 		return GuardedStockCreateRecord{}, ErrGuardedStockCreate
 	}
 	origin := stockProviderOrigin{Authority: authority, CommandDigest: commandDigest}
@@ -710,7 +720,14 @@ func (s *SQLiteStore) ConfirmRecoveredGuardedStockCreate(ctx context.Context, pl
 		}
 		receipt := DispatchReceipt{State: "confirmed", OperationID: r.StartOperationID, ResourceID: r.ResourceID}
 		out, err = s.confirmGuardedStockCreateTx(tx, authority, DispatchPermit{key: plan.Request.Key, id: intent.PermitID}, receipt, physical, true)
-		return err
+		if err != nil {
+			return err
+		}
+		if current.OwnerServerLeaf() != physical.OwnerServerLeaf() || current.ObservedAt().Before(physical.ObservedAt()) ||
+			!nativeEvidenceFresh(tx, current.ObservedAt(), s.now()) || !out.Physical.MatchesCurrentIncarnation(current.Record()) {
+			return ErrStockDeleteIdentity
+		}
+		return nil
 	})
 	if err != nil {
 		return GuardedStockCreateRecord{}, err

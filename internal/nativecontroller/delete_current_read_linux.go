@@ -115,23 +115,20 @@ func (c *Coordinator) ObserveGuardedInstance(ctx context.Context, authority admi
 	if err != nil {
 		return nativeidentity.CurrentIncarnationRecord{}, err
 	}
+	return c.observeGuardedPhysical(ctx, physical, liveEpoch)
+}
+
+func (c *Coordinator) observeGuardedPhysical(ctx context.Context, physical admission.GuardedStockPhysicalBinding, liveEpoch admission.NativeOwnerEpochBinding) (nativeidentity.CurrentIncarnationRecord, error) {
 	if physical.DomainBindingSequence != c.binding.Sequence ||
 		physical.OwnerIncarnation != liveEpoch.OwnerIncarnation ||
 		physical.OwnerScopeSHA256 != liveEpoch.OwnerScopeSHA256 {
 		return nativeidentity.CurrentIncarnationRecord{}, admission.ErrNativeOwnerFence
 	}
 	obs, err := nativeidentity.ObserveCurrentIncarnation(ctx, c.owner, physical.PermitID)
-	if err != nil || !obs.Valid() {
+	if err != nil || !obs.Valid() || !physical.MatchesCurrentIncarnation(obs.Record()) {
 		return nativeidentity.CurrentIncarnationRecord{}, admission.ErrStockDeleteIdentity
 	}
-	rec := obs.Record()
-	if rec.ResourceID != physical.ResourceID || rec.Generation != physical.Generation ||
-		rec.StorageBackend != "zfs" || rec.Dataset != physical.Dataset ||
-		rec.DatasetGUID != physical.DatasetGUID || rec.PIDNamespaceInode != physical.PIDNamespaceInode ||
-		rec.CgroupInode != physical.CgroupInode {
-		return nativeidentity.CurrentIncarnationRecord{}, admission.ErrStockDeleteIdentity
-	}
-	return rec, nil
+	return obs.Record(), nil
 }
 
 // RetireFenced enforces real job drain, live owner-epoch continuity, and

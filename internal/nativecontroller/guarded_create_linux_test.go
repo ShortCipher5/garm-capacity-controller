@@ -701,6 +701,26 @@ func TestGuardedCreateBindsPhysicalRunnerAndRecoversStartLostACKWithoutSecondCre
 	if err != nil {
 		t.Fatalf("reconnect coordinator failed: %v", err)
 	}
+	// The retained START and physical receipts still describe the original.
+	// A fresh same-name read with a different generation cannot publish it.
+	owner.mu.Lock()
+	owner.liveGeneration = "abababab-abab-4bab-8bab-abababababab"
+	owner.mu.Unlock()
+	if _, err := reconnected.RecoverGuardedOriginal(ctx, f.plan.Request.Key, f.auth, f.digest); !errors.Is(err, admission.ErrGuardedStockCreateUnresolved) {
+		t.Fatalf("expected a held same-name replacement after lost ACK, got %v", err)
+	}
+	state, unresolved, _, err := reopened.ClassifyGuardedStockCreate(ctx, f.plan.Request.Key, f.auth, f.digest)
+	if err != nil || state != admission.GuardedStockCreateInFlight || unresolved.Handle.Handle.String() != "" {
+		t.Fatalf("mismatched physical evidence settled the CREATE: state=%d err=%v", state, err)
+	}
+	snapshot, err := reopened.Snapshot(ctx)
+	if err != nil || snapshot.Allocated.Global.Runners != 1 {
+		t.Fatalf("mismatched physical evidence changed the original charge: %v", err)
+	}
+	owner.mu.Lock()
+	owner.liveGeneration = ""
+	owner.mu.Unlock()
+
 	recovered, err := reconnected.RecoverGuardedOriginal(ctx, f.plan.Request.Key, f.auth, f.digest)
 	if err != nil {
 		t.Fatalf("RecoverGuardedOriginal failed: %v", err)
@@ -717,6 +737,12 @@ func TestGuardedCreateBindsPhysicalRunnerAndRecoversStartLostACKWithoutSecondCre
 	owner.mu.Unlock()
 	if creates != 1 || boots != 1 || starts != 1 {
 		t.Fatalf("recovery reissued owner mutations: creates=%d boots=%d starts=%d", creates, boots, starts)
+	}
+	owner.mu.Lock()
+	owner.liveDatasetGUID = "98766"
+	owner.mu.Unlock()
+	if _, err := reconnected.RecoverGuardedOriginal(ctx, f.plan.Request.Key, f.auth, f.digest); !errors.Is(err, admission.ErrStockDeleteIdentity) {
+		t.Fatalf("expected historical CREATE recovery to refuse changed live storage, got %v", err)
 	}
 
 	// Replacement owner after commit is refused on reconnect.
