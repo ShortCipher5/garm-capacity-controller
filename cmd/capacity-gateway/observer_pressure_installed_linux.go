@@ -130,14 +130,14 @@ func runInstalledPressureController(ctx context.Context, path string) error {
 		return err
 	}
 	defer installation.Close()
-	if !installation.ManagedOwnerPresent() {
-		return gatewayrpc.ErrConfiguration
-	}
-	generation, err := installation.Start(wire, "--tier3-pressure-child")
+	verify := installedPressureVerifier{writer.ReadSiteAssignments, readObserverPressureOperatorTrust, installation.ManagedOwnerPresent, trust, digest}
+	generation, err := startInstalledPressure(ctx, verify, func() (*observerpressureowner.Generation, error) {
+		return installation.Start(wire, "--tier3-pressure-child")
+	})
 	if err != nil {
 		return err
 	}
-	runErr := monitorInstalledPressure(ctx, writer, trust, digest, generation.Exited(), installation.ManagedOwnerPresent)
+	runErr := monitorInstalledPressure(ctx, verify, generation.Exited(), installation.RenewProof)
 	reap, stopReap := context.WithTimeout(context.Background(), 20*time.Second)
 	defer stopReap()
 	if err := installation.Reap(reap); err != nil {
@@ -146,8 +146,51 @@ func runInstalledPressureController(ctx context.Context, path string) error {
 	return runErr
 }
 
-func monitorInstalledPressure(ctx context.Context, writer *tier1writer.Client, trust observerPressureDeploymentTrust, expected string, exited <-chan struct{}, ownerLive func() bool) error {
-	ticker := time.NewTicker(5 * time.Second)
+type installedPressureVerifier struct {
+	read      func(context.Context) (tier1writer.SiteAssignmentReport, error)
+	trustRead func() (observerPressureDeploymentTrust, error)
+	ownerLive func() bool
+	trust     observerPressureDeploymentTrust
+	expected  string
+}
+
+func (v installedPressureVerifier) current(ctx context.Context) (observerpressureowner.ProofWindow, error) {
+	if ctx.Err() != nil || !v.ownerLive() {
+		return observerpressureowner.ProofWindow{}, errors.New("managed site owner withdrawn")
+	}
+	proof, err := observerpressureowner.CaptureProofWindow()
+	if err != nil {
+		return proof, err
+	}
+	probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	report, err := v.read(probe)
+	digest, digestErr := siteRosterDigest(report)
+	if err != nil || digestErr != nil || digest != v.expected || probe.Err() != nil || !v.ownerLive() {
+		return observerpressureowner.ProofWindow{}, errors.New("managed site assignment authority unavailable or changed")
+	}
+	current, err := v.trustRead()
+	if err != nil || current.epoch != v.trust.epoch || current.envelopeSHA256 != v.trust.envelopeSHA256 ||
+		!bytes.Equal(current.publisher, v.trust.publisher) || probe.Err() != nil {
+		return observerpressureowner.ProofWindow{}, errors.New("signed pressure authorization withdrawn")
+	}
+	return proof, nil
+}
+
+// The caller holds the collector epoch lock throughout verification, spawn,
+// monitoring and reap. The initial pre-lock roster may propose identity only.
+func startInstalledPressure(ctx context.Context, verify installedPressureVerifier, start func() (*observerpressureowner.Generation, error)) (*observerpressureowner.Generation, error) {
+	if _, err := verify.current(ctx); err != nil {
+		return nil, err
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return start()
+}
+
+func monitorInstalledPressure(ctx context.Context, verify installedPressureVerifier, exited <-chan struct{}, renew func(observerpressureowner.ProofWindow) error) error {
+	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -155,22 +198,23 @@ func monitorInstalledPressure(ctx context.Context, writer *tier1writer.Client, t
 			return nil
 		case <-exited:
 			return errors.New("signed pressure collector exited")
+		default:
+		}
+		// The first check is immediate. A child cannot publish until it has
+		// received a short proof from this post-spawn canonical observation.
+		proof, err := verify.current(ctx)
+		if err != nil {
+			return err
+		}
+		if err := renew(proof); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-exited:
+			return errors.New("signed pressure collector exited")
 		case <-ticker.C:
-			if !ownerLive() {
-				return errors.New("managed site owner withdrawn")
-			}
-			current, err := readObserverPressureOperatorTrust()
-			if err != nil || current.epoch != trust.epoch || current.envelopeSHA256 != trust.envelopeSHA256 ||
-				!bytes.Equal(current.publisher, trust.publisher) {
-				return errors.New("signed pressure authorization withdrawn")
-			}
-			ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			report, err := writer.ReadSiteAssignments(ctx)
-			cancel()
-			digest, digestErr := siteRosterDigest(report)
-			if err != nil || digestErr != nil || digest != expected {
-				return errors.New("managed site assignment authority unavailable or changed")
-			}
 		}
 	}
 }
@@ -194,7 +238,7 @@ func runInstalledPressureChild(ctx context.Context) error {
 	if err != nil || trust.epoch != input.Epoch || hex.EncodeToString(trust.envelopeSHA256[:]) != input.Envelope {
 		return gatewayrpc.ErrConfiguration
 	}
-	authority, stop, err := observerpressureowner.WatchInherited(ctx, 3, time.Now().Add(maxObserverPressureManifestAge))
+	authority, stop, err := observerpressureowner.WatchInheritedProof(ctx, 3, time.Now().Add(maxObserverPressureManifestAge))
 	if err != nil {
 		return err
 	}

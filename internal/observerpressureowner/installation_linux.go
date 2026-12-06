@@ -274,6 +274,12 @@ func (i *Installation) Start(input []byte, args ...string) (*Generation, error) 
 	return i.active, err
 }
 
+// RenewProof sends only boot-relative expiry on the existing anonymous pipe;
+// the child never receives the canonical writer's credentials.
+func (i *Installation) RenewProof(proof ProofWindow) error {
+	return i.supervisor.renewProof(i.active, proof)
+}
+
 func (i *Installation) Reap(ctx context.Context) error {
 	if i.supervisor.Revoke(ctx, i.active) != nil {
 		return ErrLifetime

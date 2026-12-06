@@ -19,12 +19,20 @@ import (
 // so the Go runtime can register it for deadlines and interruptible reads.
 // The launcher must not share the open file description with another reader.
 func WatchInherited(parent context.Context, fd int, expires time.Time) (context.Context, context.CancelFunc, error) {
-	if fd < 3 {
-		return nil, nil, ErrLifetime
+	reader, err := inheritedLifetimeReader(fd)
+	if err != nil {
+		return nil, nil, err
 	}
-	bad := func() (context.Context, context.CancelFunc, error) {
+	return Watch(parent, reader, expires)
+}
+
+func inheritedLifetimeReader(fd int) (*os.File, error) {
+	if fd < 3 {
+		return nil, ErrLifetime
+	}
+	bad := func() (*os.File, error) {
 		_ = syscall.Close(fd)
-		return nil, nil, ErrLifetime
+		return nil, ErrLifetime
 	}
 	var st syscall.Stat_t
 	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFL, 0)
@@ -42,7 +50,7 @@ func WatchInherited(parent context.Context, fd int, expires time.Time) (context.
 	if reader == nil {
 		return bad()
 	}
-	return Watch(parent, reader, expires)
+	return reader, nil
 }
 
 var ErrLifetime = errors.New("invalid pressure owner lifetime")

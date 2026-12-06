@@ -222,6 +222,9 @@ func serveObserverDashboardWithPreparedCredentials(ctx context.Context, c observ
 		MaxHeaderBytes: 8 << 10, ErrorLog: log.New(redactedConnectionLog{}, "", 0),
 	}
 	bindPreparedObserverRequests(server, ctx, preparedStart)
+	if guard, ok := pressure.(interface{ live() bool }); preparedStart && ok {
+		server.Handler = guardedObserverResponse(view, guard.live)
+	}
 	defer server.Close()
 	sampleCtx, cancelSample := context.WithCancel(ctx)
 	if preparedStart && sampleCtx.Err() != nil {
@@ -271,6 +274,49 @@ func bindPreparedObserverRequests(server *http.Server, owner context.Context, pr
 	if prepared {
 		server.BaseContext = func(net.Listener) context.Context { return owner }
 	}
+}
+
+// A signed dashboard response must still have authority at publication,
+// not only when the request first entered or when its listener was opened.
+func guardedObserverResponse(next http.Handler, live func() bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !live() || r.Context().Err() != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		next.ServeHTTP(&observerAuthorityResponse{ResponseWriter: w, live: func() bool {
+			return r.Context().Err() == nil && live()
+		}}, r)
+	})
+}
+
+type observerAuthorityResponse struct {
+	http.ResponseWriter
+	live            func() bool
+	started, denied bool
+}
+
+func (r *observerAuthorityResponse) WriteHeader(code int) {
+	if r.started {
+		return
+	}
+	r.started = true
+	if !r.live() {
+		r.denied = true
+		r.Header().Del("Content-Length")
+		code = http.StatusServiceUnavailable
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *observerAuthorityResponse) Write(body []byte) (int, error) {
+	if !r.started {
+		r.WriteHeader(http.StatusOK)
+	}
+	if r.denied || !r.live() {
+		return 0, context.Canceled
+	}
+	return r.ResponseWriter.Write(body)
 }
 
 func buildObserverHeadroomSources(c observerDashboardConfig, prepared observerHeadroomStartupSnapshot) (map[string]observerview.HeadroomSource, error) {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observerpressureowner"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/observerview"
 )
 
@@ -136,7 +137,7 @@ func reserveObserverPressurePublisher(cohorts []observerPressureCohort, pins []s
 }
 
 func observerPressureAuthorityLive(ctx context.Context) bool {
-	return ctx != nil && ctx.Done() != nil && ctx.Err() == nil
+	return ctx != nil && ctx.Done() != nil && ctx.Err() == nil && observerpressureowner.ProofFresh(ctx)
 }
 
 func (a *authorizedObserverPressureAddon) live() bool {

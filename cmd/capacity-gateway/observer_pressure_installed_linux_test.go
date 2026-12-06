@@ -3,10 +3,15 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
@@ -80,5 +85,75 @@ func TestInstalledPressureMatchesWriterScopeAndPhysicalRoute(t *testing.T) {
 	different, err := siteRosterDigest(site)
 	if err != nil || different == digest {
 		t.Fatal("assignment change retained the old signed identity")
+	}
+}
+
+func installedVerifierFixture(t *testing.T) (installedPressureVerifier, tier1writer.SiteAssignmentReport) {
+	t.Helper()
+	pin := strings.Repeat("d", 64)
+	r := tier1writer.SiteAssignmentReport{WriterGeneration: 1, WriterLineage: pin, Activation: pin,
+		Site: gateway.SiteAssignments{Host: "site", Assignments: []gateway.SiteAssignment{{Repository: "repo", Pool: "pool"}}}}
+	digest, err := siteRosterDigest(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trust := observerPressureDeploymentTrust{epoch: 1}
+	return installedPressureVerifier{
+		trust: trust, expected: digest, ownerLive: func() bool { return true },
+		trustRead: func() (observerPressureDeploymentTrust, error) { return trust, nil },
+	}, r
+}
+
+func TestInstalledPressureRefusesWithdrawnWriterBeforeSpawnEvenWithManagedLock(t *testing.T) {
+	v, original := installedVerifierFixture(t)
+	// The identity read before lock acquisition saw this report. The proxy
+	// still holds its own lock after the canonical writer was withdrawn.
+	if digest, err := siteRosterDigest(original); err != nil || digest != v.expected {
+		t.Fatal("fixture")
+	}
+	v.read = func(context.Context) (tier1writer.SiteAssignmentReport, error) {
+		return tier1writer.SiteAssignmentReport{}, errors.New("writer withdrawn")
+	}
+	if child, err := startInstalledPressure(context.Background(), v, func() (*observerpressureowner.Generation, error) {
+		t.Fatal("supervisor started child without canonical writer under lock")
+		return nil, nil
+	}); child != nil || err == nil {
+		t.Fatal("stale proposal retained authority", err)
+	}
+}
+
+func TestInstalledPressureMonitorRenewsImmediatelyAndStopsOnWriterWithdrawal(t *testing.T) {
+	v, original := installedVerifierFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	readCount, renewCount := 0, 0
+	v.read = func(probe context.Context) (tier1writer.SiteAssignmentReport, error) {
+		if _, ok := probe.Deadline(); !ok {
+			t.Fatal("unbounded writer read")
+		}
+		readCount++
+		if readCount > 1 {
+			return tier1writer.SiteAssignmentReport{}, errors.New("writer withdrawn")
+		}
+		return original, nil
+	}
+	if err := monitorInstalledPressure(ctx, v, make(chan struct{}), func(observerpressureowner.ProofWindow) error {
+		renewCount++
+		return nil
+	}); err == nil || readCount != 2 || renewCount != 1 {
+		t.Fatalf("monitor reused old proof or waited before first verification: reads=%d renewals=%d err=%v", readCount, renewCount, err)
+	}
+}
+
+func TestPreparedDashboardCannotPublishAfterOwnerWithdrawal(t *testing.T) {
+	live := true
+	w := httptest.NewRecorder()
+	h := guardedObserverResponse(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		live = false
+		_, _ = w.Write([]byte("stale"))
+	}), func() bool { return live })
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/admin/api/observer", nil))
+	if w.Code != http.StatusServiceUnavailable || w.Body.Len() != 0 {
+		t.Fatal("withdrawn owner emitted a dashboard response", w.Result().Status)
 	}
 }
