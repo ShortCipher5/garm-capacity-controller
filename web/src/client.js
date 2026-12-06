@@ -331,7 +331,7 @@ export class ReadSession {
     try {
       const response = await this.fetcher(ciHealthEndpoint, {
         method: "GET",
-        headers: {Authorization: `Bearer ${this.#token}`, Accept: "application/json", "X-GARM-CI-Usage": "leased-v1"},
+        headers: {Authorization: `Bearer ${this.#token}`, Accept: "application/json", "X-GARM-CI-Usage": "leased-v1", "X-GARM-CI-Retained-Usage": "leased-v1"},
         credentials: "omit", cache: "no-store", redirect: "error", signal: controller.signal,
       });
       active();

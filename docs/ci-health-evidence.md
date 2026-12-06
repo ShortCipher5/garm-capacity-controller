@@ -73,13 +73,35 @@ byte totals and positive covered durations. A sampled used-space peak has
 its own sample count and ordered peak and last-sample timestamps. A measured
 zero stays visible. Missing measurements have no numeric value.
 
-The owner dashboard requests retained usage on the existing authenticated
+The owner dashboard requests usage for current timing rows on the existing authenticated
 CI Health timing GET with `X-GARM-CI-Usage: leased-v1`. A publisher with
 qualified evidence includes the earliest applicable cutoff in the top-level
 `usage_expires_at`. Both disk formats keep their existing per-job payload.
 The browser removes usage at the earlier wall or monotonic cutoff, even
 while the page stays open. Timing, navigation, and any independently
 current history remain available.
+
+## Retained workflow usage
+
+The authenticated owner GET negotiates historical usage with
+`X-GARM-CI-Retained-Usage: leased-v1`. The dashboard groups these readings by
+reviewed workflow and identifies each job by run, attempt, and job ID. The
+publisher selects up to 32 completed jobs from the same bounded history window
+as workflow timing. It checks sidecar repository enrollment and original job
+membership at the committed history revision. The latest retained terminal
+start and end must agree with the recorded allocation's measurement window.
+
+CPU and disk counters display interval coverage and memory displays its sampled
+peak. A numeric zero means the corresponding counter or gauge measured zero.
+Missing evidence is unavailable, expired evidence is stale, and contradictory
+attribution is unverified. Historical usage has an independent display lease.
+
+The running gateway keeps collection gated. Installed qualification needs an
+authorized real job on an isolated native host with independent provider
+allocation, process and cgroup custody across the entire job window. Validate
+the managed repository/runner registration, authenticated observations,
+coverage and revocation on that host. Each disk reading needs its own qualified
+counter or gauge before it appears as measured evidence.
 
 | Producer | Dashboard | Result |
 |---|---|---|

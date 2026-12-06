@@ -198,7 +198,7 @@ test("CI Health uses a fixed authenticated GET only after an explicit caller", a
     assert.equal(options.credentials, "omit");
     assert.equal(options.cache, "no-store");
     assert.equal(options.redirect, "error");
-    assert.deepEqual(options.headers, {Authorization: "Bearer " + token, Accept: "application/json", "X-GARM-CI-Usage": "leased-v1"});
+    assert.deepEqual(options.headers, {Authorization: "Bearer " + token, Accept: "application/json", "X-GARM-CI-Usage": "leased-v1", "X-GARM-CI-Retained-Usage": "leased-v1"});
     return wire(snapshot());
   });
   await assert.rejects(session.ciHealthSnapshot(), SessionEnded);
