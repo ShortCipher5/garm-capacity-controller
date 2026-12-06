@@ -273,7 +273,7 @@ func serveConfiguredCapsule(ctx context.Context, path string) error {
 		return e
 	}
 	defer claims.Close()
-	server, e := nativecontrol.NewGuardedExecutionServer(api, policy, claims, quota, pools, serverTLS, ownerTLS, c.Control.ControllerClientLeaf)
+	server, e := newConfiguredGuardedOwner(api, policy, claims, quota, pools, serverTLS, ownerTLS, c.Control)
 	if e != nil {
 		return e
 	} // Current capsule boundary is deliberately refused.
