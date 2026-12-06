@@ -117,6 +117,37 @@ func bridgeTargetVerifyPeer(pin string, usage x509.ExtKeyUsage) func(tls.Connect
 	}
 }
 
+// The installed owner verifies separate role keys from actual public
+// materials. The remote client DER pin is not a public key: compare its
+// presented public key only after the exact leaf and TLS role verify.
+func bridgeTargetOwnerKeyRoles(identity tls.Certificate, witness, approval ed25519.PublicKey, clientPin string) (func(tls.ConnectionState) error, error) {
+	if len(identity.Certificate) != 1 || len(witness) != ed25519.PublicKeySize ||
+		len(approval) != ed25519.PublicKeySize || bytes.Equal(witness, approval) ||
+		bytes.Equal(approval, make([]byte, ed25519.PublicKeySize)) || !bridgeCanonicalSHA256(clientPin) {
+		return nil, ErrBridgeTargetExchange
+	}
+	leaf, err := x509.ParseCertificate(identity.Certificate[0])
+	if err != nil {
+		return nil, ErrBridgeTargetExchange
+	}
+	server, ok := leaf.PublicKey.(ed25519.PublicKey)
+	if !ok || bytes.Equal(server, witness) || bytes.Equal(server, approval) {
+		return nil, ErrBridgeTargetExchange
+	}
+	witness, approval = bytes.Clone(witness), bytes.Clone(approval)
+	verify := bridgeTargetVerifyPeer(clientPin, x509.ExtKeyUsageClientAuth)
+	return func(cs tls.ConnectionState) error {
+		if err := verify(cs); err != nil {
+			return err
+		}
+		client, ok := cs.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
+		if !ok || bytes.Equal(client, server) || bytes.Equal(client, witness) || bytes.Equal(client, approval) {
+			return ErrBridgeTargetExchange
+		}
+		return nil
+	}, nil
+}
+
 func bridgeTargetRead(r io.Reader, v any) error {
 	var header [4]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
@@ -319,8 +350,12 @@ func RunBridgeTargetOwner(ctx context.Context, configPath string) error {
 	c.WitnessPolicy.Signer = ed25519.PrivateKey(witness)
 	identity, err := tls.X509KeyPair(cert, priv)
 	clear(priv)
-	if err != nil || len(identity.Certificate) != 1 {
+	if err != nil {
 		return ErrBridgeTargetExchange
+	}
+	verifyClient, err := bridgeTargetOwnerKeyRoles(identity, c.WitnessPolicy.Signer.Public().(ed25519.PublicKey), c.ApplyPolicy.ApprovalKey, c.ClientCertificateSHA256)
+	if err != nil {
+		return err
 	}
 	o := bridgeTargetOwner{config: c, inputRaw: load(c.InputFile, verifiedBridgeInputMaxBytes),
 		witnessManifest: load(c.WitnessManifestFile, bridgeDPKGWorkerArtifactManifestMax), witnessImage: load(c.WitnessArtifactFile, bridgeDPKGWorkerArtifactMax),
@@ -340,7 +375,7 @@ func RunBridgeTargetOwner(ctx context.Context, configPath string) error {
 		return ErrBridgeTargetExchange
 	}
 	listener, err := tls.Listen("tcp", c.Listen, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{identity}, ClientAuth: tls.RequireAnyClientCert,
-		VerifyConnection: bridgeTargetVerifyPeer(c.ClientCertificateSHA256, x509.ExtKeyUsageClientAuth), SessionTicketsDisabled: true})
+		VerifyConnection: verifyClient, SessionTicketsDisabled: true})
 	if err != nil {
 		return ErrBridgeTargetExchange
 	}
