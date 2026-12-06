@@ -259,3 +259,39 @@ func TestIncusSetupFixedStorageUsesSingleOwnedInspection(t *testing.T) {
 		t.Fatalf("fixed storage projection lost scope or created authority: %d %s reads=%d", w.Code, w.Body.String(), reads)
 	}
 }
+
+func TestIncusSetupMonitorArtifactHintDoesNotOverrideSourceOrClaimHealth(t *testing.T) {
+	no := false
+	r := incussetup.Report{
+		Nonce: strings.Repeat("1", 64), Outcome: "observed", State: "pristine", Version: "6.0.4", Eligible: &no,
+	}
+	emptyStorage := incussetup.Tier2StorageProbeEvidence{}
+	project := func(tgt IncusSetupTarget) incusSetupPreflightStep {
+		return projectIncusSetupPreflight(t.Context(), "server1", tgt, r, emptyStorage).Monitor
+	}
+	if got := project(IncusSetupTarget{}); got.State != "not_requested" || got.ArtifactHint != nil {
+		t.Fatalf("missing optional hint inferred absence: %+v", got)
+	}
+	hint := incussetup.ResourceMonitorHint{State: "present_unverified", Collector: incussetup.Tier2PressureCollector}
+	r.ResourceMonitorHint = &hint
+	if got := project(IncusSetupTarget{}); got.State != "observation_unavailable" ||
+		got.ReasonCode != "monitor_artifact_present_unverified" || got.NextAction != "verify_evidence" ||
+		got.Activation != "" || got.ArtifactHint == nil || *got.ArtifactHint != hint {
+		t.Fatalf("artifact-only state overclaimed or lost: %+v", got)
+	}
+	for _, review := range []incussetup.Tier2MonitorReview{
+		{State: incussetup.Tier2MonitorReady, NextAction: "preserve", Activation: incussetup.Tier2MonitorFixedSSH},
+		{State: incussetup.Tier2MonitorAbsent, NextAction: "review_install", Activation: incussetup.Tier2MonitorFixedSSH},
+	} {
+		tgt := IncusSetupTarget{ObserveMonitor: func(context.Context, string, incussetup.Target, incussetup.Report) incussetup.Tier2MonitorReview {
+			return review
+		}}
+		if got := project(tgt); got.State != string(review.State) || got.ArtifactHint != nil {
+			t.Fatalf("unverified hint overrode or contradicted commissioned source: %+v", got)
+		}
+	}
+	hint.Collector = "foreign"
+	if got := project(IncusSetupTarget{}); got.State != "not_requested" || got.ArtifactHint != nil {
+		t.Fatalf("foreign artifact evidence accepted: %+v", got)
+	}
+}

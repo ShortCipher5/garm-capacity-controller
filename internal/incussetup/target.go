@@ -66,18 +66,31 @@ func (h BridgeAPTHint) valid() bool {
 	}
 }
 
+// ResourceMonitorHint describes only metadata in the fixed collector slot on
+// the authenticated inspection host. No code identity, activation, health,
+// enrollment authority, or proof of absence is represented.
+type ResourceMonitorHint struct {
+	State     string `json:"state"`
+	Collector string `json:"collector"`
+}
+
+func (h ResourceMonitorHint) Valid() bool {
+	return h.State == "present_unverified" && h.Collector == Tier2PressureCollector
+}
+
 type Report struct {
-	IncusPreflightReason string         `json:"incus_preflight_reason,omitempty"`
-	NativeArchitecture   string         `json:"native_architecture,omitempty"`
-	RootStorageDriver    string         `json:"root_storage_driver,omitempty"`
-	BridgeAPTHint        *BridgeAPTHint `json:"bridge_apt_hint,omitempty"`
-	DaemonLeaf           []byte         `json:"-"`
-	Certificate          string         `json:"server_certificate_sha256,omitempty"`
-	Outcome              string         `json:"outcome"`
-	State                string         `json:"state"`
-	Version              string         `json:"server_version"`
-	Nonce                string         `json:"nonce"`
-	Eligible             *bool          `json:"placement_eligible"`
+	ResourceMonitorHint  *ResourceMonitorHint `json:"resource_monitor_hint,omitempty"`
+	IncusPreflightReason string               `json:"incus_preflight_reason,omitempty"`
+	NativeArchitecture   string               `json:"native_architecture,omitempty"`
+	RootStorageDriver    string               `json:"root_storage_driver,omitempty"`
+	BridgeAPTHint        *BridgeAPTHint       `json:"bridge_apt_hint,omitempty"`
+	DaemonLeaf           []byte               `json:"-"`
+	Certificate          string               `json:"server_certificate_sha256,omitempty"`
+	Outcome              string               `json:"outcome"`
+	State                string               `json:"state"`
+	Version              string               `json:"server_version"`
+	Nonce                string               `json:"nonce"`
+	Eligible             *bool                `json:"placement_eligible"`
 }
 
 func (t Target) Valid() bool {
@@ -116,6 +129,9 @@ func ValidIncusPreflightReason(state, reason string) bool {
 }
 
 func (r Report) valid(mode, nonce string) bool {
+	if r.ResourceMonitorHint != nil && (mode != "inspect" || !r.ResourceMonitorHint.Valid()) {
+		return false
+	}
 	if r.IncusPreflightReason != "" && (mode != "inspect" || !ValidIncusPreflightReason(r.State, r.IncusPreflightReason)) {
 		return false
 	}
@@ -169,7 +185,8 @@ func (r Report) valid(mode, nonce string) bool {
 }
 
 // The normal Go JSON struct decoder case-folds key names and silently takes
-// the last occurrence. Do not let its normalization mint an identity pair.
+// the last occurrence. Do not let its normalization mint an identity pair
+// or promote auxiliary observations from an ambiguous wire document.
 func exactBridgeInspectionIdentityKeys(raw []byte) bool {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	if first, err := d.Token(); err != nil || first != json.Delim('{') {
@@ -186,6 +203,13 @@ func exactBridgeInspectionIdentityKeys(raw []byte) bool {
 		if d.Decode(&value) != nil {
 			return false
 		}
+		const monitorKey = "resource_monitor_hint"
+		if strings.EqualFold(name, monitorKey) {
+			if name != monitorKey || seen[name] || !exactResourceMonitorHintJSON(value) {
+				return false
+			}
+			seen[name] = true
+		}
 		for _, canonical := range []string{"native_architecture", "server_certificate_sha256", "root_storage_driver", "incus_preflight_reason"} {
 			if strings.EqualFold(name, canonical) {
 				if name != canonical || seen[name] || len(value) < 3 || value[0] != '"' || value[len(value)-1] != '"' {
@@ -197,6 +221,19 @@ func exactBridgeInspectionIdentityKeys(raw []byte) bool {
 	}
 	last, err := d.Token()
 	return err == nil && last == json.Delim('}') && d.Decode(new(any)) == io.EOF
+}
+
+func exactResourceMonitorHintJSON(value []byte) bool {
+	if !uniqueBridgeInputJSONFields(value) {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(value, &fields) != nil || len(fields) != 2 {
+		return false
+	}
+	var hint ResourceMonitorHint
+	return json.Unmarshal(fields["state"], &hint.State) == nil &&
+		json.Unmarshal(fields["collector"], &hint.Collector) == nil && hint.Valid()
 }
 
 type capBuffer struct{ bytes.Buffer }
