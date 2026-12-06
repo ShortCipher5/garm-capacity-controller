@@ -179,15 +179,19 @@ func serveConfiguredCapsule(ctx context.Context, path string) error {
 	if ctx == nil || ctx.Err() != nil {
 		return errOwner
 	}
-	if e := verifyManagerMode(true); e != nil {
-		return e
-	}
 	c, e := loadCapsuleControl(path)
 	if e != nil {
 		return e
 	}
+	enrollmentPath := c.Control.RetirementEnrollment
+	if !filepath.IsAbs(enrollmentPath) || filepath.Clean(enrollmentPath) != enrollmentPath {
+		return errRetirementEnrollment
+	}
 	serverTLS, ownerTLS, e := capsuleTrust(c.Control)
 	if e != nil {
+		return e
+	}
+	if e = verifyManagerMode(true); e != nil {
 		return e
 	}
 	quota, e := nativequota.New(c.QuotaReader)
@@ -273,7 +277,8 @@ func serveConfiguredCapsule(ctx context.Context, path string) error {
 		return e
 	}
 	defer claims.Close()
-	server, e := newConfiguredGuardedOwner(api, policy, claims, quota, pools, serverTLS, ownerTLS, c.Control)
+	server, e := nativecontrol.NewCustodyGuardedExecutionServer(api, policy, claims, quota, pools, serverTLS, ownerTLS, c.Control.ControllerClientLeaf,
+		retirementOwnerEnrollment(enrollmentPath, ownerTLS, serverTLS))
 	if e != nil {
 		return e
 	} // Current capsule boundary is deliberately refused.

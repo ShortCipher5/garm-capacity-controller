@@ -3,19 +3,22 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
-	"io"
+	"errors"
 	"net/http"
 	"strings"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontrol"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativequota"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
+
+var errRetirementEnrollment = errors.New("native retirement custody enrollment missing, invalid, or stale; verify the independently retained head for the enrolled owner")
 
 type retirementOwnerFile struct {
 	Scope         string               `json:"owner_scope_sha256"`
@@ -37,44 +40,66 @@ func retirementRoleLeaf(conf *tls.Config) (*x509.Certificate, error) {
 	return x509.ParseCertificate(conf.Certificates[0].Certificate[0])
 }
 
+func decodeRetirementOwnerFile(raw []byte) (retirementOwnerFile, error) {
+	var in retirementOwnerFile
+	if err := gatewayrpc.Decode(bytes.NewReader(raw), &in); err != nil ||
+		!capsuleHash(in.Generation) || !capsuleHash(in.Scope) || in.Binding.Scope != in.Scope ||
+		in.Head.Epoch == 0 || !capsuleHash(in.Head.CheckpointSHA256) || in.Head.CheckpointSHA256 == strings.Repeat("0", 64) {
+		return retirementOwnerFile{}, errRetirementEnrollment
+	}
+	return in, nil
+}
+
+func loadRetirementOwnerFile(path string) (retirementOwnerFile, error) {
+	raw, err := rootData(path, true, 16<<10)
+	if err != nil {
+		return retirementOwnerFile{}, errRetirementEnrollment
+	}
+	return decodeRetirementOwnerFile(raw)
+}
+
+// client validates the pinned roles and constructs the transport without
+// dialing. The live owner verifies the independent head after matching epoch.
+func (in retirementOwnerFile) client(ownerTLS, serverTLS *tls.Config) (*writeranchor.RetirementClient, error) {
+	pair, err := rootPair(in.Certificate, in.Key)
+	if err != nil {
+		return nil, errRetirementEnrollment
+	}
+	ca, err := rootData(in.CA, false, 1<<20)
+	pool := x509.NewCertPool()
+	if err != nil || !pool.AppendCertsFromPEM(ca) {
+		return nil, errRetirementEnrollment
+	}
+	ctrlOwner, err := retirementRoleLeaf(ownerTLS)
+	if err != nil {
+		return nil, errRetirementEnrollment
+	}
+	ctrlServer, err := retirementRoleLeaf(serverTLS)
+	if err != nil {
+		return nil, errRetirementEnrollment
+	}
+	tlsConfig := &tls.Config{RootCAs: pool, Certificates: []tls.Certificate{pair}}
+	c, err := writeranchor.NewRetirementClient(writeranchor.ClientConfig{
+		Endpoint: in.Endpoint, Binding: in.Binding, CustodianSPKISHA256: in.CustodianSPKI, ExpectedEpoch: in.Head.Epoch,
+	}, tlsConfig, writeranchor.RetirementEnrollment{Binding: in.Binding, OwnerSPKISHA256: in.OwnerSPKI, OwnerGeneration: in.Generation})
+	if err != nil || !c.SeparateRoleKeys(ctrlOwner, ctrlServer) {
+		return nil, errRetirementEnrollment
+	}
+	return c, nil
+}
+
 func retirementOwnerEnrollment(path string, ownerTLS, serverTLS *tls.Config) nativecontrol.EnrolledRetirement {
 	return func(ctx context.Context, generation, scope string) (*writeranchor.RetirementClient, writeranchor.Head, error) {
 		if ctx == nil || ctx.Err() != nil || !capsuleHash(generation) || !capsuleHash(scope) {
-			return nil, writeranchor.Head{}, errOwner
+			return nil, writeranchor.Head{}, errRetirementEnrollment
 		}
-		raw, err := rootData(path, true, 16<<10)
+		in, err := loadRetirementOwnerFile(path)
+		if err != nil || in.Generation != generation || in.Scope != scope {
+			return nil, writeranchor.Head{}, errRetirementEnrollment
+		}
+		c, err := in.client(ownerTLS, serverTLS)
 		if err != nil {
-			return nil, writeranchor.Head{}, errOwner
-		}
-		var in retirementOwnerFile
-		d := json.NewDecoder(strings.NewReader(string(raw)))
-		d.DisallowUnknownFields()
-		if d.Decode(&in) != nil || d.Decode(new(any)) != io.EOF || in.Generation != generation || in.Scope != scope || in.Binding.Scope != scope {
-			return nil, writeranchor.Head{}, errOwner
-		}
-		pair, err := rootPair(in.Certificate, in.Key)
-		if err != nil {
-			return nil, writeranchor.Head{}, errOwner
-		}
-		ca, err := rootData(in.CA, false, 1<<20)
-		pool := x509.NewCertPool()
-		if err != nil || !pool.AppendCertsFromPEM(ca) {
-			return nil, writeranchor.Head{}, errOwner
-		}
-		ctrlOwner, err := retirementRoleLeaf(ownerTLS)
-		if err != nil {
-			return nil, writeranchor.Head{}, errOwner
-		}
-		ctrlServer, err := retirementRoleLeaf(serverTLS)
-		if err != nil {
-			return nil, writeranchor.Head{}, errOwner
-		}
-		tlsConfig := &tls.Config{RootCAs: pool, Certificates: []tls.Certificate{pair}}
-		c, err := writeranchor.NewRetirementClient(writeranchor.ClientConfig{
-			Endpoint: in.Endpoint, Binding: in.Binding, CustodianSPKISHA256: in.CustodianSPKI, ExpectedEpoch: in.Head.Epoch,
-		}, tlsConfig, writeranchor.RetirementEnrollment{Binding: in.Binding, OwnerSPKISHA256: in.OwnerSPKI, OwnerGeneration: in.Generation})
-		if err != nil || !c.SeparateRoleKeys(ctrlOwner, ctrlServer) {
-			return nil, writeranchor.Head{}, errOwner
+			return nil, writeranchor.Head{}, err
 		}
 		return c, in.Head, nil
 	}
