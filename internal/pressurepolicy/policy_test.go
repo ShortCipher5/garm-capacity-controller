@@ -91,3 +91,48 @@ func TestAuthenticatedPartialBreaksBothStreaks(t *testing.T) {
 	report(8, 0, true, Held)
 	report(9, 0, true, RecoveryReady)
 }
+
+func TestRecoveryDwellExpiresAtObservationGap(t *testing.T) {
+	id := Identity{"host", "boot", "enroll"}
+	start := time.Unix(1000, 0)
+	limits := Limits{1000, 400, 2000, 500, 2 * time.Second, 2 * time.Second, time.Second, 3 * time.Second}
+	initial := New(id, limits)
+
+	observe := func(state *State, captured time.Time, seq uint64, memory uint16) {
+		t.Helper()
+		if !state.Observe(captured, Evidence{id, captured, seq, memory, 0, true}) {
+			t.Fatalf("observation %d refused", seq)
+		}
+	}
+	for i := range 6 {
+		var memory uint16
+		if i < 3 {
+			memory = 1000
+		}
+		observe(&initial, start.Add(time.Duration(i)*time.Second), uint64(i+1), memory)
+	}
+	last := start.Add(5 * time.Second)
+	boundary := last.Add(limits.MaxGap)
+	atBoundary := initial
+	if atBoundary.View(boundary) != RecoveryReady || !atBoundary.Recover(boundary, id, 6) {
+		t.Fatal("exact MaxGap must still allow explicit recovery")
+	}
+
+	afterGap := boundary.Add(time.Nanosecond)
+	got := initial.View(afterGap)
+	accepted := initial.Recover(afterGap, id, 6)
+	if got != Held || accepted {
+		t.Fatalf("missed sample must preserve hold: view=%q recovery accepted=%v", got, accepted)
+	}
+	observe(&initial, afterGap, 7, 0)
+	observe(&initial, afterGap.Add(time.Second), 8, 0)
+	if now := afterGap.Add(time.Second); initial.View(now) != Held || initial.Recover(now, id, 8) {
+		t.Fatal("first new observations must not reuse pre-gap healthy dwell")
+	}
+	recovered := afterGap.Add(2 * time.Second)
+	observe(&initial, recovered, 9, 0)
+	if initial.View(recovered) != RecoveryReady || initial.Recover(recovered, id, 8) ||
+		!initial.Recover(recovered, id, 9) || initial.View(recovered) != Open {
+		t.Fatal("a fresh continuous dwell must allow recovery only for its exact latest evidence")
+	}
+}
