@@ -936,7 +936,7 @@ func TestDeployableInstalledProviderUsageEndToEndStartupToCIHealthViews(t *testi
 	legacyResp := httptest.NewRecorder()
 	h.ServeHTTP(legacyResp, legacyReq)
 	if legacyResp.Code != http.StatusOK || strings.Contains(legacyResp.Body.String(), `"resource_usage"`) ||
-		!strings.Contains(legacyResp.Body.String(), `"history":`) {
+		strings.Contains(legacyResp.Body.String(), `"retained_usage"`) || !strings.Contains(legacyResp.Body.String(), `"history":`) {
 		t.Fatalf("legacy client response unexpected: %d %s", legacyResp.Code, legacyResp.Body.String())
 	}
 
@@ -954,5 +954,36 @@ func TestDeployableInstalledProviderUsageEndToEndStartupToCIHealthViews(t *testi
 		!strings.Contains(body, `"disk_not_independently_measured"`) ||
 		!strings.Contains(body, `"history":`) {
 		t.Fatalf("usage CI Health view missing verified job metrics or workflow history: %d %s", usageResp.Code, body)
+	}
+
+	historyReq := httptest.NewRequest(http.MethodGet, "https://127.0.0.1/admin/api/v1/ci-health", nil)
+	historyReq.Header.Set("Authorization", "Bearer "+adminToken)
+	historyReq.Header.Set("X-GARM-CI-Retained-Usage", "leased-v1")
+	historyResp := httptest.NewRecorder()
+	h.ServeHTTP(historyResp, historyReq)
+	var historical struct {
+		Retained struct {
+			Jobs []struct {
+				Repository string        `json:"repository_id"`
+				Workflow   string        `json:"workflow_id"`
+				Run        string        `json:"run_id"`
+				Attempt    string        `json:"attempt"`
+				Job        string        `json:"job_id"`
+				Usage      cihealth.Wire `json:"resource_usage"`
+			} `json:"jobs"`
+		} `json:"retained_usage"`
+	}
+	if err := json.Unmarshal(historyResp.Body.Bytes(), &historical); historyResp.Code != http.StatusOK || err != nil || len(historical.Retained.Jobs) != 1 {
+		t.Fatalf("qualified completion did not appear in retained history: status=%d jobs=%d err=%v", historyResp.Code, len(historical.Retained.Jobs), err)
+	}
+	original := historical.Retained.Jobs[0]
+	if original.Repository != fmt.Sprint(githubRepoID) || original.Workflow != fmt.Sprint(workflowID) ||
+		original.Run != fmt.Sprint(runID) || original.Attempt != "1" || original.Job != fmt.Sprint(jobID) {
+		t.Fatal("retained completion is attached to the wrong exact job")
+	}
+	measured := original.Usage.Measured
+	if measured == nil || measured.CPU == nil || measured.CPU.AverageMilliCPU != "0" ||
+		measured.RAM == nil || measured.RAM.SamplePeakBytes != "67108864" || measured.Disk.State != cihealth.VerifiedUsageUnavailable {
+		t.Fatal("retained history did not preserve exact CPU, memory and unsupported disk evidence")
 	}
 }
