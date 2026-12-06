@@ -14,7 +14,7 @@ import (
 // cannot turn a kernel key or any pre-assignment point into usage authority.
 var errProvisionalRing = errors.New("provisional counter series unavailable")
 
-// At the donor's 30s cadence this retains two hours plus both endpoints.
+// Legacy short-window producer; the native owner passes its own longer cap.
 const provisionalRingCapacity = 241
 
 // A future trusted owner supplies this exact held kernel identity and
@@ -40,6 +40,7 @@ type provisionalRingSnapshot struct {
 }
 
 type provisionalPointRing struct {
+	capacity           int
 	key                provisionalKernelKey
 	points             []provisionalRingPoint
 	next               int
@@ -49,7 +50,7 @@ type provisionalPointRing struct {
 }
 
 func (r *provisionalPointRing) refuse() error {
-	*r = provisionalPointRing{refused: true}
+	*r = provisionalPointRing{refused: true, capacity: r.capacity}
 	return errProvisionalRing
 }
 
@@ -84,6 +85,10 @@ func (r *provisionalPointRing) append(key provisionalKernelKey, p provisionalRin
 		p.localAfter.Before(p.localBefore) || p.localAfter.Sub(p.localBefore) > cihealth.MaxJobResourceGap {
 		return r.refuse()
 	}
+	limit := r.capacity
+	if limit == 0 {
+		limit = provisionalRingCapacity
+	}
 	n := len(r.points)
 	if n > 0 {
 		prev := r.points[(r.next+n-1)%n]
@@ -100,7 +105,14 @@ func (r *provisionalPointRing) append(key provisionalKernelKey, p provisionalRin
 		r.lastCPU, r.hasCPU = *o.CPUNanos, true
 	}
 	p = cloneProvisionalPoint(p)
-	if n < provisionalRingCapacity {
+	if n < limit {
+		// Allocate only as needed without increasing the backing capacity
+		// beyond the declared maximum on the last growth.
+		if n == cap(r.points) && n*2 >= limit {
+			bounded := make([]provisionalRingPoint, n, limit)
+			copy(bounded, r.points)
+			r.points = bounded
+		}
 		r.points = append(r.points, p)
 	} else {
 		r.points[r.next] = p

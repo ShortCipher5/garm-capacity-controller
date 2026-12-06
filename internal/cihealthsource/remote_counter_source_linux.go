@@ -63,6 +63,12 @@ func (s remoteOwnerCounterSource) openExclusive(ctx context.Context, x cihealth.
 		return exclusiveCounterWindow{}, cihealth.UsageOmissionEvidenceMismatch
 	}
 
+	// The existing owner hold is strictly shorter than or equal to 24h,
+	// and must cover the pre-start observation through the closing check.
+	// Do not promise an exact-duration window without that custody.
+	if x.EndedAt.Sub(x.StartedAt) >= cihealth.MaxJobResourceWindow {
+		return exclusiveCounterWindow{}, cihealth.UsageOmissionUnbracketed
+	}
 	resp, err := s.req.Owner.ReadCounterWindow(ctx, regFacts.PermitID, regFacts.ResourceID, x.StartedAt, x.EndedAt)
 	if err != nil {
 		return exclusiveCounterWindow{}, cihealth.UsageOmissionCollectionUnavailable

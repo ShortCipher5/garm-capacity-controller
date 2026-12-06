@@ -281,7 +281,11 @@ func (s *ProvisionalSession) checkPhysicalCustody() (*os.File, string, int, uint
 // non-straddling in-window points up to maxPoints. Missing or evicted pre-start
 // brackets and excessive gaps or point counts refuse closed.
 func selectProvisionalBracket(snap provisionalRingSnapshot, startedAt time.Time) (provisionalRingPoint, []Point, error) {
-	if len(snap.points) == 0 || startedAt.IsZero() {
+	return selectProvisionalBracketBounded(snap, startedAt, time.Time{}, maxPoints)
+}
+
+func selectProvisionalBracketBounded(snap provisionalRingSnapshot, startedAt, endedAt time.Time, limit int) (provisionalRingPoint, []Point, error) {
+	if len(snap.points) == 0 || startedAt.IsZero() || limit <= 0 {
 		return provisionalRingPoint{}, nil, fmt.Errorf("%w: provisional opening bracket missing", ErrProducer)
 	}
 	openIdx := -1
@@ -301,14 +305,19 @@ func selectProvisionalBracket(snap provisionalRingSnapshot, startedAt time.Time)
 	if startedAt.Sub(openPt.point.After.UTC()) > cihealth.MaxJobResourceGap {
 		return provisionalRingPoint{}, nil, fmt.Errorf("%w: opening observation outside allowed cadence before job start", ErrProducer)
 	}
-	inWindow := make([]Point, 0, len(snap.points)-openIdx-1)
+	inWindow := make([]Point, 0, min(limit, len(snap.points)-openIdx-1))
 	for i := openIdx + 1; i < len(snap.points); i++ {
 		pt := snap.points[i].point
+		// The retained ring is strictly ordered by completed observations.
+		// Do not count a post-end/straddling point against the job bound.
+		if !endedAt.IsZero() && pt.After.UTC().After(endedAt) {
+			break
+		}
 		if pt.Before.UTC().Before(startedAt) {
 			// Straddling point (began before job start, finished after): never served.
 			continue
 		}
-		if len(inWindow) >= maxPoints {
+		if len(inWindow) >= limit {
 			return provisionalRingPoint{}, nil, fmt.Errorf("%w: provisional in-window point bound exceeded", ErrProducer)
 		}
 		inWindow = append(inWindow, clonePoint(pt))

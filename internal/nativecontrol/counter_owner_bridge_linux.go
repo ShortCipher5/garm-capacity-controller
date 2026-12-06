@@ -21,7 +21,7 @@ import (
 
 const (
 	maxOwnerCounterExecutions  = 64
-	ownerCounterSampleInterval = 15 * time.Second
+	ownerCounterSampleInterval = cihealth.NativeOwnerCounterCadence
 )
 
 // ownerCounterBridge connects an executionOwner's live retained

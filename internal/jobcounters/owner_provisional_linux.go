@@ -120,6 +120,7 @@ func OpenOwnerProvisional(ctx context.Context, workload HeldWorkload) (*OwnerPro
 		cgroup:     cgroup,
 		dev:        dev,
 		ino:        ino,
+		ring:       provisionalPointRing{capacity: cihealth.NativeOwnerCounterRingCapacity},
 		key: provisionalKernelKey{
 			bootID:     bootBytes,
 			initPID:    initPID,
@@ -209,21 +210,16 @@ func (o *OwnerProvisional) SnapshotWindow(ctx context.Context, startedAt, endedA
 	if err != nil {
 		return OwnerCounterWindow{}, fmt.Errorf("%w: no provisional opening observation available", ErrProducer)
 	}
-	openPt, afterOpen, err := selectProvisionalBracket(snap, start)
+	openPt, inWindow, err := selectProvisionalBracketBounded(snap, start, end, cihealth.NativeOwnerCounterPointLimit)
 	if err != nil {
 		return OwnerCounterWindow{}, err
 	}
-	inWindow := make([]Point, 0, len(afterOpen))
 	var prevCPU uint64
 	hasCPU := false
 	if openPt.point.CPUNanos != nil {
 		prevCPU, hasCPU = *openPt.point.CPUNanos, true
 	}
-	for _, pt := range afterOpen {
-		if pt.After.UTC().After(end) {
-			// Points straddling or after job end are never served.
-			continue
-		}
+	for _, pt := range inWindow {
 		if pt.CPUNanos != nil {
 			if hasCPU && *pt.CPUNanos < prevCPU {
 				o.revokeAndCloseLocked()
@@ -231,10 +227,6 @@ func (o *OwnerProvisional) SnapshotWindow(ctx context.Context, startedAt, endedA
 			}
 			prevCPU, hasCPU = *pt.CPUNanos, true
 		}
-		if len(inWindow) >= maxPoints {
-			return OwnerCounterWindow{}, fmt.Errorf("%w: in-window point bound exceeded", ErrProducer)
-		}
-		inWindow = append(inWindow, clonePoint(pt))
 	}
 	if !o.physicalCurrentLocked(ctx) {
 		o.revokeAndCloseLocked()

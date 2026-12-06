@@ -25,8 +25,8 @@ const (
 	counterWindowVersion    = "native-counter-window/v1"
 	counterWindowBudget     = 5 * time.Second
 	counterWindowReqBound   = 4096
-	counterWindowReplyBound = 256 << 10
-	counterWindowMaxPoints  = 120
+	counterWindowReplyBound = 512 << 10
+	counterWindowMaxPoints  = cihealth.NativeOwnerCounterPointLimit
 )
 
 // CounterWindowRequest identifies one exact original native allocation and the
