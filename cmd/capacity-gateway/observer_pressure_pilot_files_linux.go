@@ -11,6 +11,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observerview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/sshinventory"
 	"golang.org/x/crypto/ssh"
@@ -65,6 +66,10 @@ func readObserverPressureApprovedFile(path string, maximum int64, digest [sha256
 // add-on. Omission accesses no files; partial input refuses before startup.
 // No stock or inventory key resolver is reused and no request or dial is made.
 func prepareObserverPressurePilotFromFiles(cohorts []observerPressureCohort, reservedSPKIs, reservedAliases []string, files *observerPressurePilotFiles, approval *observerPressurePilotFileApproval) (*reviewedObserverPressureAddon, error) {
+	return prepareObserverPressurePilotFromFilesWithHistory(cohorts, reservedSPKIs, reservedAliases, files, approval, nil, nil)
+}
+
+func prepareObserverPressurePilotFromFilesWithHistory(cohorts []observerPressureCohort, reservedSPKIs, reservedAliases []string, files *observerPressurePilotFiles, approval *observerPressurePilotFileApproval, roster observerview.PressureHistoryRoster, epochs map[string]uint64) (*reviewedObserverPressureAddon, error) {
 	if files == nil && approval == nil {
 		return nil, nil
 	}
@@ -131,13 +136,13 @@ func prepareObserverPressurePilotFromFiles(cohorts []observerPressureCohort, res
 		}
 		signers[ref] = signer
 	}
-	sources, err := prepareObserverPressureSources(frozen, reservedSPKIs, reservedAliases, func(ctx context.Context, credential string) (ssh.Signer, error) {
+	sources, err := prepareObserverPressureSourcesWithHistory(frozen, reservedSPKIs, reservedAliases, func(ctx context.Context, credential string) (ssh.Signer, error) {
 		signer := signers[credential]
 		if ctx == nil || ctx.Err() != nil || signer == nil {
 			return nil, sshinventory.ErrInventory
 		}
 		return signer, nil
-	})
+	}, roster, epochs)
 	if err != nil {
 		return nil, bad
 	}
@@ -170,6 +175,9 @@ func prepareObserverPressurePilotFromFiles(cohorts []observerPressureCohort, res
 	reviews, err := prepareObserverPressureReviewerMetadata(sources, cfg, materials, reservedSPKIs)
 	if err != nil {
 		return nil, bad
+	}
+	if roster != nil {
+		return newHistoryReviewedObserverPressureAddon(sources, reviews)
 	}
 	return newReviewedObserverPressureAddon(sources, reviews)
 }

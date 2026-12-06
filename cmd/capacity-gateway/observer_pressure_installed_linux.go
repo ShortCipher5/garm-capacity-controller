@@ -1,0 +1,322 @@
+//go:build linux
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observerpressureowner"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
+)
+
+type installedPressureRoster struct {
+	epoch  uint64
+	digest string
+	report tier1writer.SiteAssignmentReport
+}
+
+func (r installedPressureRoster) matches(cohorts []observerPressureCohort) bool {
+	if len(cohorts) != 1 || cohorts[0].host != r.report.Site.Host {
+		return false
+	}
+	e, owner := cohorts[0].monitoring.Enrollment, r.report.Site.Owner
+	return e.HostID == r.report.Site.Host && e.ConnectionRevision == owner.BindingRevision &&
+		e.DaemonSPKISHA256 == owner.NativeKey && e.OriginSHA256 == owner.NativeOrigin &&
+		e.ScopeSHA256 == owner.NativeRoute
+}
+
+func siteRosterDigest(report tier1writer.SiteAssignmentReport) (string, error) {
+	if report.WriterGeneration == 0 || !observerPressurePin(report.Activation) ||
+		!observerPressurePin(report.WriterLineage) || !observerPressureHostID.MatchString(report.Site.Host) ||
+		len(report.Site.Assignments) == 0 || len(report.Site.Assignments) > 128 {
+		return "", gatewayrpc.ErrConfiguration
+	}
+	raw, err := json.Marshal(report)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+type installedPressureControllerConfig struct {
+	ObserverConfig string                   `json:"observer_config"`
+	EpochDirectory string                   `json:"epoch_directory"`
+	EpochDevice    uint64                   `json:"epoch_device"`
+	EpochInode     uint64                   `json:"epoch_inode"`
+	Writer         tier1writer.ClientConfig `json:"writer"`
+	WriterTLS      securefiles.TLSFiles     `json:"writer_tls"`
+}
+
+func (c installedPressureControllerConfig) valid() bool {
+	return filepath.IsAbs(c.ObserverConfig) && filepath.Clean(c.ObserverConfig) == c.ObserverConfig &&
+		filepath.IsAbs(c.EpochDirectory) && c.EpochDevice != 0 && c.EpochInode != 0 &&
+		c.Writer.ExpectedGeneration > 0 && observerPressurePin(c.Writer.ExpectedLineageID) &&
+		observerPressurePin(c.Writer.ServerLeafFingerprint)
+}
+
+type installedPressureLaunch struct {
+	ObserverConfig string                           `json:"observer_config"`
+	Epoch          uint64                           `json:"epoch"`
+	Envelope       string                           `json:"envelope_sha256"`
+	Report         tier1writer.SiteAssignmentReport `json:"report"`
+}
+
+func runInstalledPressureController(ctx context.Context, path string) error {
+	if os.Geteuid() != 0 || ctx.Err() != nil {
+		return gatewayrpc.ErrConfiguration
+	}
+	raw, err := securefiles.Read(path, 64<<10)
+	if err != nil {
+		return err
+	}
+	var cfg installedPressureControllerConfig
+	if gatewayrpc.Decode(bytes.NewReader(raw), &cfg) != nil || !cfg.valid() {
+		return gatewayrpc.ErrConfiguration
+	}
+	trust, err := readObserverPressureOperatorTrust()
+	if err != nil {
+		return err
+	}
+	writerTLS, err := securefiles.LoadTLS(cfg.WriterTLS)
+	if err != nil {
+		return err
+	}
+	writer, err := tier1writer.NewClient(cfg.Writer, writerTLS)
+	if err != nil {
+		return err
+	}
+	defer writer.Close()
+	probe, cancel := context.WithTimeout(ctx, 30*time.Second)
+	report, err := writer.ReadSiteAssignments(probe)
+	cancel()
+	if err != nil {
+		return err
+	}
+	digest, err := siteRosterDigest(report)
+	if err != nil {
+		return err
+	}
+	envelope := hex.EncodeToString(trust.envelopeSHA256[:])
+	wire, err := json.Marshal(installedPressureLaunch{cfg.ObserverConfig, trust.epoch, envelope, report})
+	if err != nil {
+		return err
+	}
+	// Check that startup inputs match the live roster before consuming a
+	// generation. The child repeats this proof from its inherited input.
+	check, stop := context.WithCancel(ctx)
+	if _, err := prepareInstalledPressure(check, cfg.ObserverConfig, report, trust); err != nil {
+		stop()
+		return err
+	}
+	stop()
+	installation, err := observerpressureowner.OpenInstallation(cfg.EpochDirectory, cfg.EpochDevice, cfg.EpochInode,
+		trust.epoch, digest, envelope)
+	if err != nil {
+		return err
+	}
+	defer installation.Close()
+	generation, err := installation.Start(wire, "--tier3-pressure-child")
+	if err != nil {
+		return err
+	}
+	runErr := monitorInstalledPressure(ctx, writer, trust, digest, generation.Exited())
+	reap, stopReap := context.WithTimeout(context.Background(), 20*time.Second)
+	defer stopReap()
+	if err := installation.Reap(reap); err != nil {
+		return err
+	}
+	return runErr
+}
+
+func monitorInstalledPressure(ctx context.Context, writer *tier1writer.Client, trust observerPressureDeploymentTrust, expected string, exited <-chan struct{}) error {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-exited:
+			return errors.New("signed pressure collector exited")
+		case <-ticker.C:
+			current, err := readObserverPressureOperatorTrust()
+			if err != nil || current.epoch != trust.epoch || current.envelopeSHA256 != trust.envelopeSHA256 ||
+				!bytes.Equal(current.publisher, trust.publisher) {
+				return errors.New("signed pressure authorization withdrawn")
+			}
+			ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			report, err := writer.ReadSiteAssignments(ctx)
+			cancel()
+			digest, digestErr := siteRosterDigest(report)
+			if err != nil || digestErr != nil || digest != expected {
+				return errors.New("managed site assignment authority unavailable or changed")
+			}
+		}
+	}
+}
+
+func runInstalledPressureChild(ctx context.Context) error {
+	if os.Geteuid() != 0 || ctx.Err() != nil {
+		return gatewayrpc.ErrConfiguration
+	}
+	raw, err := observerpressureowner.ReadLaunchInput(4)
+	if err != nil {
+		return err
+	}
+	var input installedPressureLaunch
+	if gatewayrpc.Decode(bytes.NewReader(raw), &input) != nil {
+		return gatewayrpc.ErrConfiguration
+	}
+	trust, err := readObserverPressureOperatorTrust()
+	if err != nil || trust.epoch != input.Epoch || hex.EncodeToString(trust.envelopeSHA256[:]) != input.Envelope {
+		return gatewayrpc.ErrConfiguration
+	}
+	authority, stop, err := observerpressureowner.WatchInherited(ctx, 3, time.Now().Add(maxObserverPressureManifestAge))
+	if err != nil {
+		return err
+	}
+	defer stop()
+	launch, err := prepareInstalledPressure(authority, input.ObserverConfig, input.Report, trust)
+	if err != nil {
+		return err
+	}
+	return servePreparedSignedObserverPressure(authority, launch, nil)
+}
+
+func prepareInstalledPressure(ctx context.Context, configPath string, report tier1writer.SiteAssignmentReport, trust observerPressureDeploymentTrust) (*preparedSignedObserverPressureLaunch, error) {
+	config, err := readSignedObserverConfig(configPath)
+	if err != nil {
+		return nil, err
+	}
+	if !matchesManagedObserverScope(config.config, report) {
+		return nil, gatewayrpc.ErrConfiguration
+	}
+	if err := verifyManagedObserverSource(ctx, config.config.Stock, report); err != nil {
+		return nil, err
+	}
+	bundle, err := readInstalledPressureBundle(ctx, report, trust.epoch)
+	if err != nil {
+		return nil, err
+	}
+	input, err := loadObserverPressureDeploymentArtifactsWithRetention(bundle, config.digest, trust, securefiles.Read, time.Now)
+	if err != nil {
+		return nil, err
+	}
+	base, err := preflightSignedObserverPressureSnapshot(config, input)
+	if err != nil {
+		return nil, err
+	}
+	return prepareSignedObserverPressureStartupFromDormant(ctx, base)
+}
+
+func verifyManagedObserverSource(ctx context.Context, stock observerStockConfig, report tier1writer.SiteAssignmentReport) error {
+	tls, err := securefiles.LoadTLS(stock.ClientTLS)
+	if err != nil {
+		return err
+	}
+	managed, err := garmapi.NewManagedDemandWithServerName(stock.Endpoint, stock.ServerKeyPin, stock.Controller, stock.ServerName,
+		tls, stock.Providers, stock.Repositories)
+	if err != nil {
+		return err
+	}
+	defer managed.Close()
+	probe, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	view, err := managed.ObserveManagedAssignments(probe)
+	if err != nil || view.Source != report.Site.Source || len(view.Pools) != len(report.Site.Assignments) {
+		return gatewayrpc.ErrConfiguration
+	}
+	for i, pool := range view.Pools {
+		row := report.Site.Assignments[i]
+		if pool.Pool != row.Pool || pool.Provider != row.Provider || pool.OwnerKind != "repository" ||
+			pool.Owner != row.Repository || pool.OwnershipFingerprint != row.PoolIdentity {
+			return gatewayrpc.ErrConfiguration
+		}
+	}
+	return nil
+}
+
+// The ordinary observer's source must select the same complete repo and
+// provider scope as the authenticated canonical writer.
+func matchesManagedObserverScope(config observerDashboardConfig, report tier1writer.SiteAssignmentReport) bool {
+	var repos, providers []string
+	for _, scope := range report.Site.Assignments {
+		repos = append(repos, scope.Repository)
+		providers = append(providers, scope.Provider)
+	}
+	r, p := slices.Clone(config.Stock.Repositories), slices.Clone(config.Stock.Providers)
+	slices.Sort(r)
+	slices.Sort(p)
+	slices.Sort(repos)
+	slices.Sort(providers)
+	return slices.Equal(r, slices.Compact(repos)) && slices.Equal(p, slices.Compact(providers))
+}
+
+func readInstalledPressureBundle(ctx context.Context, report tier1writer.SiteAssignmentReport, epoch uint64) (*observerPressurePilotApprovalBundle, error) {
+	digest, err := siteRosterDigest(report)
+	if err != nil || !observerPressureAuthorityLive(ctx) {
+		return nil, gatewayrpc.ErrConfiguration
+	}
+	raw, err := securefiles.Read(observerPressureDeploymentBundlePath, maxObserverPressureDeploymentBundleBytes)
+	if err != nil {
+		return nil, err
+	}
+	var wire observerPressureSignedBundleV2
+	if gatewayrpc.Decode(bytes.NewReader(raw), &wire) != nil || wire.Version != 2 ||
+		wire.SiteRosterSHA256 != digest || len(wire.Hosts) != 1 || wire.Hosts[0] != report.Site.Host ||
+		len(wire.Claims) > maxObserverPressureReserved || len(wire.SSH) != 1 || len(wire.Reviewers) != 2 {
+		return nil, gatewayrpc.ErrConfiguration
+	}
+	// These role descriptions still have to match their independently signed
+	// envelope and the live TLS/SSH material loaded by the startup composer.
+	var topology observerPressureReservationTopology
+	topology.dashboardComplete, topology.inventoryComplete, topology.stockComplete = true, true, true
+	var evidence []observerPressureReservationEvidence
+	for _, claim := range wire.Claims {
+		switch claim.Role {
+		case pressureReservedStockIncusDaemon:
+			if claim.Host != report.Site.Host || claim.Pin != report.Site.Owner.NativeKey {
+				return nil, gatewayrpc.ErrConfiguration
+			}
+		case pressureReservedStockIncusClient:
+			// The enrolled capsule exposes only its private Unix endpoint.
+			return nil, gatewayrpc.ErrConfiguration
+		}
+		slot := observerPressureReservationSlot{claim.ID, claim.Role, claim.Host, claim.Connection}
+		topology.configured = append(topology.configured, observerPressureReservationConfigured{slot, claim.Alias, claim.Pin})
+		evidence = append(evidence, observerPressureReservationEvidence{slot, claim.Alias, claim.Pin})
+	}
+	reservations, err := assembleObserverPressureReservations(topology, evidence)
+	if err != nil || !slices.Equal(wire.ReservedPins, reservations.pins) || !slices.Equal(wire.ReservedAliases, reservations.aliases) {
+		return nil, gatewayrpc.ErrConfiguration
+	}
+	bundle := &observerPressurePilotApprovalBundle{authority: ctx, digest: wire.ManifestSHA256, hosts: wire.Hosts, reservations: reservations,
+		installed: &installedPressureRoster{epoch, digest, report}}
+	key := wire.SSH[0]
+	bundle.files.reviewerMetadata = wire.Metadata.Path
+	bundle.files.sshKeys = map[string]string{key.Alias: key.File.Path}
+	bundle.fileApproval.reviewerMetadata = wire.Metadata.SHA256
+	bundle.fileApproval.sshKeys = map[string][32]byte{key.Alias: key.File.SHA256}
+	bundle.fileApproval.reviewers = make(map[observerPressureReviewerTLSIdentity]observerPressurePilotTLSDigests)
+	for _, row := range wire.Reviewers {
+		role := enrolledmonitoring.ReviewRole(row.Role)
+		configured := observerPressurePilotReviewerFiles{host: row.Host, role: role,
+			tls: securefiles.TLSFiles{CA: row.CA.Path, Certificate: row.Certificate.Path, Key: row.Key.Path}}
+		bundle.files.reviewers = append(bundle.files.reviewers, configured)
+		bundle.fileApproval.reviewers[observerPressureReviewerTLSIdentity{row.Host, role}] = observerPressurePilotTLSDigests{row.CA.SHA256, row.Certificate.SHA256, row.Key.SHA256}
+	}
+	return bundle, nil
+}

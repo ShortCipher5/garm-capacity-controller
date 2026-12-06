@@ -72,15 +72,30 @@ func (r *observerPressureRuntime) run(ctx context.Context) {
 type reviewedObserverPressureAddon struct {
 	runtime *observerPressureRuntime
 	reviews *observerPressureReviewBindings
+	history *observerPressureHistoryOwner
 }
 
 var _ observerPressureAddon = (*reviewedObserverPressureAddon)(nil)
 
 func newReviewedObserverPressureAddon(sources *observerPressureSources, reviews *observerPressureReviewBindings) (*reviewedObserverPressureAddon, error) {
+	if sources != nil && sources.history != nil {
+		return nil, gatewayrpc.ErrConfiguration
+	}
+	return newReviewedPressureWorkers(sources, reviews)
+}
+
+func newHistoryReviewedObserverPressureAddon(sources *observerPressureSources, reviews *observerPressureReviewBindings) (*reviewedObserverPressureAddon, error) {
+	if sources == nil || sources.history == nil {
+		return nil, gatewayrpc.ErrConfiguration
+	}
+	return newReviewedPressureWorkers(sources, reviews)
+}
+
+func newReviewedPressureWorkers(sources *observerPressureSources, reviews *observerPressureReviewBindings) (*reviewedObserverPressureAddon, error) {
 	if sources == nil && reviews == nil {
 		return nil, nil
 	}
-	if sources == nil || sources.history != nil || sources.runtime == nil || reviews == nil || reviews.sources != sources ||
+	if sources == nil || sources.runtime == nil || reviews == nil || reviews.sources != sources ||
 		len(sources.runtime.hosts) == 0 || len(sources.runtime.hosts) != len(sources.runtime.pollers) ||
 		len(sources.runtime.hosts) != len(reviews.refreshers) {
 		return nil, gatewayrpc.ErrConfiguration
@@ -96,12 +111,27 @@ func newReviewedObserverPressureAddon(sources *observerPressureSources, reviews 
 func (a *reviewedObserverPressureAddon) attach(handler *observerview.Handler) {
 	if a != nil {
 		a.runtime.attach(handler)
+		if a.history != nil {
+			a.history.attachHistory(handler)
+		}
 	}
 }
 
 func (a *reviewedObserverPressureAddon) run(ctx context.Context) {
 	if a != nil {
-		a.runtime.runReviewed(ctx, a.reviews)
+		if a.history == nil {
+			a.runtime.runReviewed(ctx, a.reviews)
+			return
+		}
+		life, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.history.runHistory(life)
+		}()
+		a.runtime.runReviewed(life, a.reviews)
+		cancel()
+		<-done
 	}
 }
 

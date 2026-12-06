@@ -77,7 +77,7 @@ func preflightSignedObserverPressureSnapshot(snapshot *signedObserverConfig, inp
 }
 
 func currentObserverPressureInputReady(input *observerSignedPressureLaunchInput) bool {
-	return input != nil && input.historyRetention == 0 && input.bundle != nil &&
+	return input != nil && input.bundle != nil && (input.historyRetention == 0 || input.bundle.installed != nil) &&
 		observerPressureAuthorityLive(input.bundle.authority) &&
 		len(input.manifest) > 0 && len(input.manifest) <= maxObserverPressureManifestBytes &&
 		len(input.envelope) > 0 && len(input.envelope) <= maxObserverPressureDeploymentEnvelopeBytes

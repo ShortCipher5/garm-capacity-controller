@@ -11,6 +11,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/observerview"
 )
@@ -28,6 +29,7 @@ type observerPressurePilotApprovalBundle struct {
 	reservations observerPressureReservationSnapshot
 	files        observerPressurePilotFiles
 	fileApproval observerPressurePilotFileApproval
+	installed    *installedPressureRoster
 }
 
 // authorizedObserverPressureAddon supervises exactly one prepared current-only
@@ -61,7 +63,7 @@ func prepareAuthorizedObserverPressurePilotWithPublisher(raw []byte, bundle *obs
 		return nil, bad
 	}
 	raw = bytes.Clone(raw)
-	cohorts, err := bundle.reservations.preflightManifest(raw, bundle.digest, bundle.hosts, time.Now())
+	cohorts, retention, err := bundle.reservations.preflightManifestByPolicy(raw, bundle.digest, bundle.hosts, time.Now(), bundle.installed != nil)
 	if err != nil {
 		return nil, bad
 	}
@@ -87,7 +89,26 @@ func prepareAuthorizedObserverPressurePilotWithPublisher(raw []byte, bundle *obs
 	if err != nil {
 		return nil, bad
 	}
-	addon, err := prepareObserverPressurePilotFromFiles(cohorts, reservedPins, bundle.reservations.aliases, &files, &approved)
+	var addon *reviewedObserverPressureAddon
+	if bundle.installed == nil {
+		addon, err = prepareObserverPressurePilotFromFiles(cohorts, reservedPins, bundle.reservations.aliases, &files, &approved)
+	} else if !bundle.installed.matches(cohorts) {
+		return nil, bad
+	} else if retention == 0 {
+		addon, err = prepareObserverPressurePilotFromFiles(cohorts, reservedPins, bundle.reservations.aliases, &files, &approved)
+	} else {
+		host := cohorts[0].host
+		lookup := func(ctx context.Context, name string) (enrolledmonitoring.Enrollment, uint64, error) {
+			if ctx.Err() != nil || !observerPressureAuthorityLive(authority) || name != host {
+				return enrolledmonitoring.Enrollment{}, 0, bad
+			}
+			return cohorts[0].monitoring.Enrollment, bundle.installed.epoch, nil
+		}
+		addon, err = prepareObserverPressurePilotFromFilesWithHistory(cohorts, reservedPins, bundle.reservations.aliases, &files, &approved, lookup, map[string]uint64{host: bundle.installed.epoch})
+		if err == nil && addon != nil {
+			addon.history, err = newObserverPressureHistoryOwner(addon.reviews.sources, authority, expiry, retention)
+		}
+	}
 	if err != nil || addon == nil || !observerPressureAuthorityLive(authority) || !time.Now().Before(expiry) {
 		return nil, bad
 	}

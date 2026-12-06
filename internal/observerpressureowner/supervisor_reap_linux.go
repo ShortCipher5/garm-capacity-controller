@@ -34,6 +34,10 @@ var errGeneration = errors.New("observer generation is active, stale, or not pro
 // executable receives its sole lifetime reader on fd 3. Validation of the
 // executable, arguments, installation and immutable mounts belongs upstream.
 func (s *Supervisor) Start(path string, args ...string) (*Generation, error) {
+	return s.start(path, nil, args...)
+}
+
+func (s *Supervisor) start(path string, input *os.File, args ...string) (*Generation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.active != nil {
@@ -50,6 +54,9 @@ func (s *Supervisor) Start(path string, args ...string) (*Generation, error) {
 	cmd := exec.Command(path, args...)
 	cmd.Env = []string{}
 	cmd.ExtraFiles = []*os.File{r}
+	if input != nil {
+		cmd.ExtraFiles = append(cmd.ExtraFiles, input)
+	}
 	if err := cmd.Start(); err != nil {
 		w.Close()
 		return nil, err
@@ -70,6 +77,9 @@ func (s *Supervisor) Start(path string, args ...string) (*Generation, error) {
 // Revoke closes the only writer and waits for actual direct-child exit. The
 // context must have a finite deadline. Timeout never permits replacement;
 // retry with the same token. No force kill or mutation of host authority.
+// Exited becomes readable only after Wait has reaped the original child.
+func (g *Generation) Exited() <-chan struct{} { return g.done }
+
 func (s *Supervisor) Revoke(ctx context.Context, g *Generation) error {
 	if ctx == nil {
 		return errors.New("bounded revoke context required")

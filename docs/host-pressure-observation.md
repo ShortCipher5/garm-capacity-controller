@@ -77,3 +77,25 @@ command), `internal/sshinventory/client.go` (pinned fixed transport and byte
 caps), and `internal/observerview/headroom.go` (background reads and scrubbed
 availability states). Existing headroom already displays MemAvailable; the
 new value is not a fallback for missing headroom or proof of Incus pool usage.
+
+## Guarded writer site
+
+The managed GARM supervisor can opt into the exact roster read with
+`tier3_site_assignments`. It compares the entire GARM pool collection with
+the dedicated site's enrolled pool set before applying its public projection.
+The canonical writer can then serve the verified roster to its pinned
+operator role with `--allow-tier3-site-assignments`.
+
+`capacity-gateway --tier3-pressure-control /private/pressure-controller.json`
+uses the pinned writer client and an independently retained, root-private
+collector epoch directory. The signed bundle covers the verified site roster
+digest, exact observer configuration and role files. A separate collector
+process receives only the roster and the revocable lifetime, then verifies
+the signed bundle and live transport identities before listening. It can
+retain bounded history when the signed manifest explicitly supplies retention.
+
+The supervisor withdraws a collector when trust or the live roster changes.
+It waits for the original process to be reaped before recording the epoch's
+completion. A missing completion record or rolled-back epoch directory
+requires independent investigation before restarting. The ordinary observer
+and the host-pressure placement option remain disabled by default.

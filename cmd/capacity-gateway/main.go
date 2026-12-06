@@ -588,6 +588,8 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 	return err
 }
 func main() {
+	pressureControl := flag.String("tier3-pressure-control", "", "explicitly supervise one enrolled signed pressure collector")
+	pressureChild := flag.Bool("tier3-pressure-child", false, "internal inherited signed collector launch")
 	observerConfigPath := flag.String("observer-config", "", "run only the protected GARM and Incus observation dashboard")
 	configPath := flag.String("config", "", "private gateway configuration file")
 	ciHealth := flag.Bool("allow-ci-health-timing", false, "enable explicitly enrolled read-only GitHub Actions timing observations")
@@ -620,6 +622,25 @@ func main() {
 	sshInventory := flag.Bool("allow-read-only-ssh-inventory", false, "allow separately authorized pinned SSH inventory only; no installation or enrollment")
 	monitoring := flag.Bool("allow-experimental-monitoring", false, "allow periodic host utilization sampling into the admission usage history; monitoring data never gates admission, fits or retirement")
 	flag.Parse()
+	if *pressureControl != "" || *pressureChild {
+		if flag.NFlag() != 1 || flag.NArg() != 0 {
+			fmt.Fprintln(os.Stderr, "invalid signed pressure startup mode")
+			os.Exit(1)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		var err error
+		if *pressureChild {
+			err = runInstalledPressureChild(ctx)
+		} else {
+			err = runInstalledPressureController(ctx, *pressureControl)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "signed pressure authority unavailable")
+			os.Exit(1)
+		}
+		return
+	}
 	if selected, valid := observerModeSelection(flag.CommandLine, *observerConfigPath); selected {
 		if !valid {
 			fmt.Fprintln(os.Stderr, "observer configuration must run without other modes or flags")

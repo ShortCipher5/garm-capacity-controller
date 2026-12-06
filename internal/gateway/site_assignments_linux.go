@@ -44,8 +44,8 @@ type SiteAssignments struct {
 }
 
 type SiteOwner struct {
-	Domain, Policy, Incarnation, Scope, NativeKey, NativeRoute, ClientLeaf, ServerLeaf string
-	BindingRevision                                                                    int64
+	Domain, Policy, Incarnation, Scope, NativeKey, NativeOrigin, NativeRoute, ClientLeaf, ServerLeaf string
+	BindingRevision                                                                                  int64
 }
 
 // ReadInstalledSiteAssignments joins the entire managed provider snapshot to
@@ -103,7 +103,7 @@ func siteOwner(pin admission.Tier1OwnerIdentityPin, owner nativeidentity.OwnerEp
 		return SiteOwner{}, false
 	}
 	return SiteOwner{Domain: owner.DomainID, Policy: owner.PolicyDigest, Incarnation: owner.Incarnation, Scope: owner.ScopeSHA256,
-		NativeKey: owner.NativeServerKey, NativeRoute: owner.NativeScope, ClientLeaf: owner.OwnerClientLeaf,
+		NativeKey: owner.NativeServerKey, NativeOrigin: owner.NativeOrigin, NativeRoute: owner.NativeScope, ClientLeaf: owner.OwnerClientLeaf,
 		ServerLeaf: owner.OwnerServerLeaf, BindingRevision: pin.DomainBindingSequence}, true
 }
 
