@@ -292,8 +292,16 @@ func TestTier2DormantLinkageRecoversCommittedReceiptAfterHandlerRestart(t *testi
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err = db.Exec(admission.Tier2DormantPoolLinkSchema); err != nil {
+	// The isolated linkage lane lacks the numbered integration migration;
+	// the combined gateway build creates this table in OpenSQLite.
+	var migrated bool
+	if err = db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='onboarding_dormant_pool_links')").Scan(&migrated); err != nil {
 		t.Fatal(err)
+	}
+	if !migrated {
+		if _, err = db.Exec(admission.Tier2DormantPoolLinkSchema); err != nil {
+			t.Fatal(err)
+		}
 	}
 	ctx := t.Context()
 	fence, err := store.BeginReconciliation(ctx)
