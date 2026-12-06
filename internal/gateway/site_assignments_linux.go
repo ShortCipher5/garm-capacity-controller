@@ -19,6 +19,8 @@ type ManagedAssignment struct {
 }
 
 type ManagedAssignments struct {
+	Guard  string
+	Epoch  uint64
 	Source string
 	Pools  []ManagedAssignment
 }
@@ -37,6 +39,8 @@ type SiteAssignment struct {
 }
 
 type SiteAssignments struct {
+	Guard       string           `json:"site_guard"`
+	Epoch       uint64           `json:"site_epoch"`
 	Host        string           `json:"host"`
 	Source      string           `json:"source"`
 	Owner       SiteOwner        `json:"owner"`
@@ -91,10 +95,11 @@ func (f *NativeStock) ReadInstalledSiteAssignments(ctx context.Context, act admi
 		return bad, ErrSiteAssignments
 	}
 	last, err := matchSiteAssignments(pin, act.Spec.Scopes, current, after)
-	if err != nil || before.Source != after.Source || !slices.Equal(first, last) || ctx.Err() != nil {
+	if err != nil || before.Source != after.Source || before.Guard == "" || before.Epoch == 0 ||
+		before.Guard != after.Guard || before.Epoch != after.Epoch || !slices.Equal(first, last) || ctx.Err() != nil {
 		return bad, ErrSiteAssignments
 	}
-	return SiteAssignments{Host: pin.Host, Source: after.Source, Owner: owner, Assignments: last}, nil
+	return SiteAssignments{Host: pin.Host, Source: after.Source, Guard: after.Guard, Epoch: after.Epoch, Owner: owner, Assignments: last}, nil
 }
 
 func siteOwner(pin admission.Tier1OwnerIdentityPin, owner nativeidentity.OwnerEpochRecord) (SiteOwner, bool) {

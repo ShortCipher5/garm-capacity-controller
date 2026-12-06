@@ -5,6 +5,7 @@ package managedwriter
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedprojection"
@@ -22,7 +23,13 @@ func (h *Handler) serveSiteAssignments(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "complete managed assignments unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if h.siteGuard == "" || h.siteEpoch == 0 || r.Context().Err() != nil {
+		http.Error(w, "complete managed assignments unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	h.sourceHeaders(w)
+	w.Header().Set(managedsource.SiteGuardHeader, h.siteGuard)
+	w.Header().Set(managedsource.SiteEpochHeader, strconv.FormatUint(h.siteEpoch, 10))
 	_, _ = w.Write(projected)
 }
 

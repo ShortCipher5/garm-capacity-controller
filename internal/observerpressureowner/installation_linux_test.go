@@ -26,7 +26,7 @@ func TestInstalledPressureEpochRequiresOriginalReapAndIndependentContinuity(t *t
 	}
 	digest := strings.Repeat("a", 64)
 	open := func(epoch uint64) (*Installation, error) {
-		return OpenInstallation(dir, info.Dev, info.Ino, epoch, digest, digest)
+		return OpenInstallation(dir, info.Dev, info.Ino, epoch, digest, digest, WriterPin{digest, digest, 9})
 	}
 	one, err := open(1)
 	if err != nil {
@@ -61,6 +61,9 @@ func TestInstalledPressureEpochRequiresOriginalReapAndIndependentContinuity(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
+	if two.PreviousWriter() != (WriterPin{digest, digest, 9}) {
+		t.Fatal("replacement did not retain exact prior writer lineage")
+	}
 	// Simulate a crash after durable consumption and before a reap record.
 	if _, err := two.Start([]byte("fixture"), "-test.run=^TestInstalledPressureChildExits$"); err != nil {
 		t.Fatal(err)
@@ -82,3 +85,42 @@ func TestInstalledPressureEpochRequiresOriginalReapAndIndependentContinuity(t *t
 }
 
 func TestInstalledPressureChildExits(t *testing.T) {}
+
+func TestManagedSiteOwnerStaysExclusiveAfterCutoverLockExits(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("root is required for the managed-site lock")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(dir, &st); err != nil {
+		t.Fatal(err)
+	}
+	open := func() *Installation {
+		i, err := LockSiteReplacement(dir, st.Dev, st.Ino, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return i
+	}
+	first := open()
+	owner, err := first.ClaimManagedOwner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second := open()
+	defer second.Close()
+	if !second.ManagedOwnerPresent() {
+		t.Fatal("active assignment owner lost its independent lock")
+	}
+	if duplicate, err := second.ClaimManagedOwner(); err == nil {
+		duplicate.Close()
+		t.Fatal("another process could acquire managed assignment authority")
+	}
+}

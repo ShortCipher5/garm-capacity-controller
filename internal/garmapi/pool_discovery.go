@@ -11,6 +11,9 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
 	"strings"
 	"unicode/utf8"
 )
@@ -36,7 +39,9 @@ func (p DiscoveredPool) HasExplicitMinimumIdle() bool {
 }
 
 type PoolDiscovery struct {
-	Pools []DiscoveredPool `json:"pools"`
+	siteGuard string
+	siteEpoch uint64
+	Pools     []DiscoveredPool `json:"pools"`
 	// Missing means absent from this provider-scoped complete observation. It is
 	// not proof of deletion: a pool may have moved to another provider. No pool
 	// or runner is recreated, deleted, reconciled or released from this result.
@@ -98,6 +103,20 @@ func (m *ManagementClient) discoverPools(ctx context.Context, endpoint string) (
 		return PoolDiscovery{}, ErrManagement
 	}
 	out := PoolDiscovery{Pools: []DiscoveredPool{}, MissingConfiguredPoolIDs: []string{}}
+	if strings.HasSuffix(endpoint, managedsource.SiteAssignmentsPath) {
+		guard := res.Header.Values(managedsource.SiteGuardHeader)
+		epoch := res.Header.Values(managedsource.SiteEpochHeader)
+		if len(guard) != 1 || len(epoch) != 1 {
+			return PoolDiscovery{}, ErrManagement
+		}
+		raw, err := hex.DecodeString(guard[0])
+		v, parseErr := strconv.ParseUint(epoch[0], 10, 64)
+		if err != nil || len(raw) != 32 || guard[0] != hex.EncodeToString(raw) ||
+			parseErr != nil || v == 0 || strconv.FormatUint(v, 10) != epoch[0] {
+			return PoolDiscovery{}, ErrManagement
+		}
+		out.siteEpoch, out.siteGuard = v, guard[0]
+	}
 	seen := map[string]bool{}
 	observed := map[string]bool{}
 	size := 0

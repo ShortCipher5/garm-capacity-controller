@@ -5,6 +5,8 @@ package observerpressureowner
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -23,17 +25,30 @@ import (
 type Installation struct {
 	root       *os.File
 	record     installationRecord
+	prior      WriterPin
 	supervisor Supervisor
 	active     *Generation
 }
 
+type WriterPin struct {
+	Lineage    string `json:"lineage"`
+	ServerLeaf string `json:"server_leaf"`
+	Generation uint64 `json:"generation"`
+}
+
+func (p WriterPin) valid() bool {
+	return p.Generation > 0 && validInstallationDigest(p.Lineage) && validInstallationDigest(p.ServerLeaf)
+}
+
 type installationRecord struct {
-	Epoch    uint64 `json:"epoch"`
-	Roster   string `json:"roster_sha256"`
-	Envelope string `json:"envelope_sha256"`
+	Writer   WriterPin `json:"writer"`
+	Epoch    uint64    `json:"epoch"`
+	Roster   string    `json:"roster_sha256"`
+	Envelope string    `json:"envelope_sha256"`
 }
 
 const maxInstallationEpoch = 4096
+const managedSiteOwnerLock = "managed-owner.lock"
 
 func installationName(epoch uint64, suffix string) string {
 	return fmt.Sprintf("%020d.%s.json", epoch, suffix)
@@ -46,12 +61,35 @@ func validInstallationDigest(s string) bool {
 
 // OpenInstallation joins the external epoch pin to the actual protected
 // retained directory. A missing, rolled-back or uncertain prior epoch refuses.
-func OpenInstallation(path string, dev, ino, epoch uint64, roster, envelope string) (*Installation, error) {
-	if os.Geteuid() != 0 || !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" ||
-		dev == 0 || ino == 0 || epoch == 0 || epoch > maxInstallationEpoch ||
-		!validInstallationDigest(roster) || !validInstallationDigest(envelope) {
+func OpenInstallation(path string, dev, ino, epoch uint64, roster, envelope string, writer WriterPin) (*Installation, error) {
+	if !validInstallationDigest(roster) || !validInstallationDigest(envelope) || !writer.valid() {
 		return nil, ErrLifetime
 	}
+	i, err := LockSiteReplacement(path, dev, ino, epoch)
+	if err != nil {
+		return nil, err
+	}
+	i.record.Roster, i.record.Envelope, i.record.Writer = roster, envelope, writer
+	return i, nil
+}
+
+// SiteDirectoryIdentity lets the managed source and the collector prove
+// that their two startup paths use the same retained cutover object.
+func SiteDirectoryIdentity(dev, ino uint64) string {
+	raw := binary.BigEndian.AppendUint64([]byte("garm/tier3/site-directory/v1\x00"), dev)
+	sum := sha256.Sum256(binary.BigEndian.AppendUint64(raw, ino))
+	return hex.EncodeToString(sum[:])
+}
+
+// LockSiteReplacement authorizes one exclusive startup inspection of a new
+// epoch after all earlier children were positively reaped. The caller still
+// must establish that the previous admission writer is fenced.
+func LockSiteReplacement(path string, dev, ino, epoch uint64) (*Installation, error) {
+	if os.Geteuid() != 0 || !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" ||
+		dev == 0 || ino == 0 || epoch == 0 || epoch > maxInstallationEpoch {
+		return nil, ErrLifetime
+	}
+
 	fd, err := unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{
 		Flags:   unix.O_RDONLY | unix.O_CLOEXEC | unix.O_DIRECTORY,
 		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
@@ -71,7 +109,7 @@ func OpenInstallation(path string, dev, ino, epoch uint64, roster, envelope stri
 		st.Dev != dev || st.Ino != ino || unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB) != nil {
 		return nil, ErrLifetime
 	}
-	i := &Installation{root: root, record: installationRecord{epoch, roster, envelope}}
+	i := &Installation{root: root, record: installationRecord{Epoch: epoch}}
 	if i.checkPriorEpochs() != nil {
 		return nil, ErrLifetime
 	}
@@ -80,11 +118,20 @@ func OpenInstallation(path string, dev, ino, epoch uint64, roster, envelope stri
 }
 
 func (i *Installation) checkPriorEpochs() error {
-	names, err := i.root.Readdirnames(2 * maxInstallationEpoch)
-	if err != nil && err != io.EOF || uint64(len(names)) != 2*(i.record.Epoch-1) {
+	names, err := i.root.Readdirnames(2*maxInstallationEpoch + 1)
+	if err != nil && err != io.EOF {
 		return ErrLifetime
 	}
+	records := 0
 	for _, name := range names {
+		if name == managedSiteOwnerLock {
+			var st unix.Stat_t
+			if unix.Fstatat(int(i.root.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW) != nil || !validManagedSiteLock(st) {
+				return ErrLifetime
+			}
+			continue
+		}
+		records++
 		if len(name) < 21 {
 			return ErrLifetime
 		}
@@ -107,14 +154,54 @@ func (i *Installation) checkPriorEpochs() error {
 		}
 		var record installationRecord
 		if json.Unmarshal(a, &record) != nil || record.Epoch != epoch ||
-			!validInstallationDigest(record.Roster) || !validInstallationDigest(record.Envelope) {
+			!validInstallationDigest(record.Roster) || !validInstallationDigest(record.Envelope) || !record.Writer.valid() {
 			return ErrLifetime
 		}
 		if canonical, err := json.Marshal(record); err != nil || !bytes.Equal(a, canonical) {
 			return ErrLifetime
 		}
+		if epoch+1 == i.record.Epoch {
+			i.prior = record.Writer
+		}
+	}
+	if uint64(records) != 2*(i.record.Epoch-1) {
+		return ErrLifetime
 	}
 	return nil
+}
+
+func validManagedSiteLock(st unix.Stat_t) bool {
+	return st.Uid == 0 && st.Mode == unix.S_IFREG|0600 && st.Nlink == 1 && st.Size == 0
+}
+
+// ClaimManagedOwner pins the sole managed assignment responder until its
+// service is closed. The cutover lock can then be released independently.
+func (i *Installation) ClaimManagedOwner() (*os.File, error) {
+	fd, err := unix.Openat(int(i.root.Fd()), managedSiteOwnerLock, unix.O_RDONLY|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
+	if err != nil {
+		return nil, ErrLifetime
+	}
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || !validManagedSiteLock(st) || unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB) != nil || i.root.Sync() != nil {
+		unix.Close(fd)
+		return nil, ErrLifetime
+	}
+	return os.NewFile(uintptr(fd), managedSiteOwnerLock), nil
+}
+
+// PreviousWriter identifies the exact admission writer that must already
+// have been fenced before this replacement can consume new credentials.
+func (i *Installation) PreviousWriter() WriterPin { return i.prior }
+
+func (i *Installation) ManagedOwnerPresent() bool {
+	fd, err := unix.Openat(int(i.root.Fd()), managedSiteOwnerLock, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	return unix.Fstat(fd, &st) == nil && validManagedSiteLock(st) &&
+		unix.Flock(fd, unix.LOCK_SH|unix.LOCK_NB) == unix.EWOULDBLOCK
 }
 
 func (i *Installation) read(name string) ([]byte, error) {

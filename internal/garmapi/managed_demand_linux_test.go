@@ -78,6 +78,8 @@ func TestManagedAssignmentsIncludesPoolsOutsideDemandRepository(t *testing.T) {
 		}
 		w.Header().Set(managedsource.SourceHeader, strings.Repeat("a", 64))
 		w.Header().Set(managedsource.ControllerHeader, controller)
+		w.Header().Set(managedsource.SiteGuardHeader, strings.Repeat("c", 64))
+		w.Header().Set(managedsource.SiteEpochHeader, "1")
 		foreign := demandPool(foreignPool)
 		foreign["repo_id"], foreign["enabled"] = foreignRepo, false
 		_ = json.NewEncoder(w).Encode([]any{demandPool(managedPoolID), foreign})
@@ -90,7 +92,7 @@ func TestManagedAssignmentsIncludesPoolsOutsideDemandRepository(t *testing.T) {
 	}
 	defer c.Close()
 	view, err := c.ObserveManagedAssignments(t.Context())
-	if err != nil || view.Source == "" || view.Source != c.SourceIdentity() || len(view.Pools) != 2 {
+	if err != nil || view.Source == "" || view.Source != c.SourceIdentity() || view.Epoch != 1 || view.Guard != strings.Repeat("c", 64) || len(view.Pools) != 2 {
 		t.Fatalf("managed assignment view omitted the extra pool: %#v %v", view, err)
 	}
 	found := false

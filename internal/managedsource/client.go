@@ -17,6 +17,8 @@ import (
 )
 
 const SiteAssignmentsPath = "/v1/managed/site-assignments"
+const SiteGuardHeader = "X-Capacity-Site-Guard"
+const SiteEpochHeader = "X-Capacity-Site-Epoch"
 
 const SourceHeader = "X-Capacity-Source-ID"
 const ControllerHeader = "X-Capacity-Controller-ID"

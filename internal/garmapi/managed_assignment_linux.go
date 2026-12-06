@@ -25,7 +25,7 @@ func (c *DemandClient) ObserveManagedAssignments(ctx context.Context) (gateway.M
 		len(pools.MissingConfiguredPoolIDs) != 0 || ctx.Err() != nil || c.registrationOwner.closed.Load() {
 		return gateway.ManagedAssignments{}, ErrManagement
 	}
-	out := gateway.ManagedAssignments{Source: source, Pools: make([]gateway.ManagedAssignment, 0, len(pools.Pools))}
+	out := gateway.ManagedAssignments{Source: source, Guard: pools.siteGuard, Epoch: pools.siteEpoch, Pools: make([]gateway.ManagedAssignment, 0, len(pools.Pools))}
 	for _, pool := range pools.Pools {
 		out.Pools = append(out.Pools, gateway.ManagedAssignment{
 			Pool: pool.ID, Provider: pool.ProviderName, OwnerKind: pool.OwnerKind, Owner: pool.OwnerID,

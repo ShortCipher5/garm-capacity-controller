@@ -24,11 +24,15 @@ import (
 type Options struct {
 	ReadOnly        bool
 	SiteAssignments bool
+	SiteGuard       string
+	SiteEpoch       uint64
 }
 
 type Handler struct {
 	readOnly        bool
 	siteAssignments bool
+	siteGuard       string
+	siteEpoch       uint64
 	inspector       *[32]byte
 	providers       map[string]bool
 	repositories    map[string]bool
@@ -59,7 +63,7 @@ func newHandler(ctx context.Context, session *managedgarm.Session, journal *garm
 	if e != nil {
 		return nil, e
 	}
-	h := &Handler{readOnly: options.ReadOnly, siteAssignments: options.SiteAssignments, session: session, providers: map[string]bool{}, repositories: map[string]bool{}, pools: map[string]bool{}}
+	h := &Handler{readOnly: options.ReadOnly, siteAssignments: options.SiteAssignments, siteGuard: options.SiteGuard, siteEpoch: options.SiteEpoch, session: session, providers: map[string]bool{}, repositories: map[string]bool{}, pools: map[string]bool{}}
 	if custody != nil {
 		h.custodied, e = garmmanagement.NewCustodiedSettingsView(ctx, remote, custody, journal)
 	} else {

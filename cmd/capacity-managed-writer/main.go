@@ -31,6 +31,7 @@ type writerAnchorConfiguration struct {
 }
 
 type configuration struct {
+	SiteCutover                    *siteCutoverConfig               `json:"tier3_site_cutover,omitempty"`
 	SiteAssignments                bool                             `json:"tier3_site_assignments,omitempty"`
 	ReadOnly                       bool                             `json:"read_only"`
 	SourceInspectorLeaf            string                           `json:"source_inspector_leaf,omitempty"`
@@ -65,7 +66,7 @@ func run(ctx context.Context, args []string) error {
 	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF {
 		return managedgarm.ErrBoundary
 	}
-	if c.SiteAssignments && (c.LocalCustody != nil || c.WriterAnchor != nil) {
+	if c.SiteAssignments != (c.SiteCutover != nil) || c.SiteAssignments && (c.LocalCustody != nil || c.WriterAnchor != nil) {
 		return managedgarm.ErrBoundary
 	}
 	if c.WriterAnchor != nil && (!c.ReadOnly || c.LocalCustody == nil || c.WriterAnchor.Binding.Lineage != c.JournalLineage) {
@@ -79,6 +80,18 @@ func run(ctx context.Context, args []string) error {
 			!configOutsideJournalStorage(args[0], c.Journal) {
 			return garmmanagement.ErrWriterCustodyUnavailable
 		}
+	}
+	options := managedwriter.Options{ReadOnly: c.ReadOnly}
+	releaseSite := func() {}
+	if c.SiteAssignments {
+		var err error
+		var releaseOwner func()
+		options, releaseSite, releaseOwner, err = prepareManagedSite(ctx, *c.SiteCutover, c.ReadOnly)
+		if err != nil {
+			return err
+		}
+		defer releaseSite()
+		defer releaseOwner()
 	}
 	for _, path := range []string{c.TLS.CA, c.TLS.Certificate, c.TLS.Key, c.ClientCertificateFile, c.Journal} {
 		if managedgarm.ValidateSupervisorFilePath(path) != nil {
@@ -161,10 +174,11 @@ func run(ctx context.Context, args []string) error {
 		return e
 	}
 	defer journal.Close()
-	service, e := managedwriter.NewServiceWithOptions(ctx, c.Boundary, journal, trust, c.ClientLeaf, c.SourceInspectorLeaf, c.Providers, c.Pools, c.Repositories, managedwriter.Options{ReadOnly: c.ReadOnly, SiteAssignments: c.SiteAssignments})
+	service, e := managedwriter.NewServiceWithOptions(ctx, c.Boundary, journal, trust, c.ClientLeaf, c.SourceInspectorLeaf, c.Providers, c.Pools, c.Repositories, options)
 	if e != nil {
 		return e
 	}
+	releaseSite()
 	defer service.Close()
 	return service.Wait(ctx)
 }
