@@ -22,7 +22,9 @@ import (
 
 func TestStockDeleteCurrentReadAndFencedRetirementRefuseFallbacksBusyStaleAndReplacements(t *testing.T) {
 	ctx := context.Background()
-	f, owner, source := setupGuardedCreateFixture(t, "")
+	// Race builds can take longer for SQLite and the authenticated reads
+	// that settle the intentionally lost DELETE response.
+	f, owner, source := setupGuardedCreateFixtureWithBudget(t, "", 10*time.Second)
 
 	created, err := f.c.ExecuteGuardedOriginal(ctx, f.plan, f.host, f.auth, f.digest, source)
 	if err != nil {

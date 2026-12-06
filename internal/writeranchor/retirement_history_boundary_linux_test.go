@@ -18,7 +18,10 @@ import (
 
 func TestRetirementHistoryWindowBoundaryAndCancellation(t *testing.T) {
 	ctx := t.Context()
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "receipts")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	var fs unix.Statfs_t
 	if unix.Statfs(dir, &fs) == nil && fs.Type == unix.TMPFS_MAGIC {
 		t.Skip("retirement receipts require durable storage")
