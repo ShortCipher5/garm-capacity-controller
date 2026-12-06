@@ -148,7 +148,7 @@ test("Add Server distinguishes a reported setup workflow from absent authority a
   const panel=await open(page);
   await expect(panel.getByText(/Stopped — the host changed since review/)).toBeVisible();
   await inspect(panel);
-  const progress=panel.locator("dl");
+  const progress=panel.locator("dl").filter({has:page.getByRole("term").filter({hasText:/^Host verification$/})});
   await expect(progress.getByRole("term")).toHaveText(["Host verification","Package and setup prerequisites","Host enrollment","Repository and pool linkage"]);
   await expect(progress.getByRole("definition")).toHaveText(["Verified.","Stopped for review.","Held; do not retry until resolved.","Not reported."]);
   await expect(panel.getByText("Never expose raw command output")).toHaveCount(0);
