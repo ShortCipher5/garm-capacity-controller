@@ -67,16 +67,17 @@ func (h BridgeAPTHint) valid() bool {
 }
 
 type Report struct {
-	NativeArchitecture string         `json:"native_architecture,omitempty"`
-	RootStorageDriver  string         `json:"root_storage_driver,omitempty"`
-	BridgeAPTHint      *BridgeAPTHint `json:"bridge_apt_hint,omitempty"`
-	DaemonLeaf         []byte         `json:"-"`
-	Certificate        string         `json:"server_certificate_sha256,omitempty"`
-	Outcome            string         `json:"outcome"`
-	State              string         `json:"state"`
-	Version            string         `json:"server_version"`
-	Nonce              string         `json:"nonce"`
-	Eligible           *bool          `json:"placement_eligible"`
+	IncusPreflightReason string         `json:"incus_preflight_reason,omitempty"`
+	NativeArchitecture   string         `json:"native_architecture,omitempty"`
+	RootStorageDriver    string         `json:"root_storage_driver,omitempty"`
+	BridgeAPTHint        *BridgeAPTHint `json:"bridge_apt_hint,omitempty"`
+	DaemonLeaf           []byte         `json:"-"`
+	Certificate          string         `json:"server_certificate_sha256,omitempty"`
+	Outcome              string         `json:"outcome"`
+	State                string         `json:"state"`
+	Version              string         `json:"server_version"`
+	Nonce                string         `json:"nonce"`
+	Eligible             *bool          `json:"placement_eligible"`
 }
 
 func (t Target) Valid() bool {
@@ -89,7 +90,35 @@ func (t Target) Review(r Report) string {
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 func (r Report) Mutable() bool { return r.State == "missing" || r.State == "pristine" }
+
+// ValidIncusPreflightReason only classifies an observed state. The reason is
+// not a plan, does not widen Mutable, and has no role in apply authorization.
+func ValidIncusPreflightReason(state, reason string) bool {
+	switch state {
+	case "missing":
+		return reason == "clean_candidate"
+	case "pristine":
+		return reason == "ready_for_initialization"
+	case "configured":
+		return reason == "configured_preserve"
+	case "pristine_missing_dnsmasq":
+		return reason == "bridge_prerequisite_missing"
+	case "unsupported":
+		return reason == "unsupported_platform" || reason == "unsupported_daemon_version"
+	case "manual_review":
+		switch reason {
+		case "daemon_inactive", "retained_or_partial", "daemon_unavailable", "local_inventory_unknown",
+			"bridge_prerequisite_unverified", "no_supported_package_candidate":
+			return true
+		}
+	}
+	return false
+}
+
 func (r Report) valid(mode, nonce string) bool {
+	if r.IncusPreflightReason != "" && (mode != "inspect" || !ValidIncusPreflightReason(r.State, r.IncusPreflightReason)) {
+		return false
+	}
 	if r.BridgeAPTHint != nil && (mode != "inspect" || r.State != "pristine_missing_dnsmasq" || !r.BridgeAPTHint.valid()) {
 		return false
 	}
@@ -157,7 +186,7 @@ func exactBridgeInspectionIdentityKeys(raw []byte) bool {
 		if d.Decode(&value) != nil {
 			return false
 		}
-		for _, canonical := range []string{"native_architecture", "server_certificate_sha256", "root_storage_driver"} {
+		for _, canonical := range []string{"native_architecture", "server_certificate_sha256", "root_storage_driver", "incus_preflight_reason"} {
 			if strings.EqualFold(name, canonical) {
 				if name != canonical || seen[name] || len(value) < 3 || value[0] != '"' || value[len(value)-1] != '"' {
 					return false

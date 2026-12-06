@@ -29,6 +29,13 @@ type IncusSetupTarget struct {
 	// Inspect, when configured, replaces only the ordinary no-previous-report
 	// call. It derives a preview from the same single authenticated inspection.
 	Inspect func(context.Context) (incussetup.Report, incussetup.BridgeDependencyReview, error)
+	// StoragePreflightDriver is deployment intent only; it cannot affect the
+	// stock recipe, enrollment, placement, or mint any installation plan.
+	// ZFS intent withholds the separate stock-dir setup rather than silently falling back.
+	StoragePreflightDriver string
+	// ObserveMonitor is an optional commissioned, exact-target read-only
+	// source. Generic SSH Incus reports cannot establish monitor inventory.
+	ObserveMonitor func(context.Context, string, incussetup.Target, incussetup.Report) incussetup.Tier2MonitorReview
 }
 type setupReview struct {
 	r      incussetup.Report
@@ -61,7 +68,7 @@ func (h *Handler) SetIncusSetup(targets map[string]IncusSetupTarget, token strin
 	}
 	owned := map[string]IncusSetupTarget{}
 	for id, t := range targets {
-		if !admission.ValidOnboardingProfileID(id) || !t.Target.Valid() || t.Execute == nil || (t.Bridge != nil && (t.Inspect == nil || t.Bridge.TargetID() != id)) {
+		if !admission.ValidOnboardingProfileID(id) || !t.Target.Valid() || t.Execute == nil || !validIncusSetupStoragePreflight(t.StoragePreflightDriver) || (t.Bridge != nil && (t.Inspect == nil || t.Bridge.TargetID() != id)) {
 			return nil, ErrConfiguration
 		}
 		owned[id] = t
@@ -206,6 +213,7 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 			fail(503, "Inspection unavailable. Check the host pin, approved admin key, sudo, Python and local Incus socket.")
 			return
 		}
+		preflight := projectIncusSetupPreflight(ctx, q.ID, t, result)
 		// An inspection can diagnose a held host but cannot hand off a
 		// mutable plan or a verified connector while the outcome is unknown.
 		// This snapshot never supersedes the atomic BeginIncusSetup guard.
@@ -224,13 +232,13 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		digest := ""
-		if available && !held && result.Mutable() {
+		if available && !held && result.Mutable() && !preflight.StockDirApplyWithheld {
 			digest = t.Target.Review(result)
 			s.mu.Lock()
 			s.reviews[q.ID] = setupReview{result, digest, time.Now().Add(5 * time.Minute)}
 			s.mu.Unlock()
 		}
-		reply := map[string]any{"target_id": q.ID, "review_digest": digest, "report": result, "connector_route": route, "connector_profile": t.Profile}
+		reply := map[string]any{"target_id": q.ID, "review_digest": digest, "report": result, "connector_route": route, "connector_profile": t.Profile, "host_preflight": preflight}
 		if available && held {
 			// Additive diagnostic field, also used by the target listing.
 			reply["unresolved_installation_hold"] = true
@@ -251,6 +259,14 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 			routeVerified: route == "authenticated_same_daemon", hasConnector: t.Profile != "",
 		})
 		json.NewEncoder(w).Encode(reply)
+		return
+	}
+	// This endpoint applies only the stock-dir initialization/remediation
+	// recipe. Do not spend even a previously retained stock review for ZFS.
+	if q.Action == "apply" && t.StoragePreflightDriver == "zfs" {
+		delete(s.reviews, q.ID)
+		s.mu.Unlock()
+		fail(409, "ZFS was requested; stock dir setup is withheld. Review ZFS separately; no changes started.")
 		return
 	}
 	review, ok := s.reviews[q.ID]

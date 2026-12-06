@@ -41,6 +41,22 @@ func TestIncusSetupRejectsAliasedHostPinsAndOtherRoles(t *testing.T) {
 	if targets, _, err := loadIncusSetup(a); err != nil || len(targets) != 1 {
 		t.Fatal("valid offline configuration", err)
 	}
+	for _, driver := range []string{"", "dir", "zfs"} {
+		withIntent := entry
+		withIntent.StoragePreflightDriver = driver
+		a.IncusSetup.Targets["target-one"] = withIntent
+		if targets, _, err := loadIncusSetup(a); err != nil || targets["target-one"].StoragePreflightDriver != driver ||
+			targets["target-one"].ObserveMonitor != nil {
+			t.Fatalf("read-only intent %q not preserved, or monitor magically commissioned: %v", driver, err)
+		}
+	}
+	invalid := entry
+	invalid.StoragePreflightDriver = "/dev/example"
+	a.IncusSetup.Targets["target-one"] = invalid
+	if _, _, err := loadIncusSetup(a); err == nil {
+		t.Fatal("device path accepted as diagnostic storage intent")
+	}
+	a.IncusSetup.Targets["target-one"] = entry
 	other := entry
 	other.Target.HostKey += " comment"
 	other.Target.Address = "192.0.2.2"

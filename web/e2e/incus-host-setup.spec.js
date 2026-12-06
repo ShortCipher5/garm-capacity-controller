@@ -770,3 +770,112 @@ test("Add Server confirms only exact inactive group intent and recovers via hist
     ["confirm",{target:"testhost",review_token:reviewToken,confirm:true}],
     ["status",{target:"testhost"}],["status",{target:"testhost"}]]);
 });
+
+test("Add Server preflight distinguishes clean, preserved, and partial hosts without dispatching changes",async({page})=>{
+  const fixture=[
+    {incus:"missing",reason:"clean_candidate",zfs:"stock_dir_separate_lane",monitor:"not_requested",last:null},
+    {incus:"configured",reason:"configured_preserve",zfs:"stock_dir_existing",monitor:"ready",last:"verified"},
+    {incus:"manual_review",reason:"daemon_inactive",zfs:"uncertain_topology",monitor:"installed_not_enrolled",last:"unknown"},
+  ];
+  let selected=0;
+  const calls=[];
+  await page.route("**/admin/api/v1/incus-setup",route=>{
+    const request=route.request();
+    expect(request.headers().authorization).toBe("Bearer "+token);
+    const row=fixture[selected];
+    if(request.method()==="GET")return route.fulfill({json:{targets:[{
+      ...target,...(row.last?{last_attempt:{status:row.last}}:{})
+    }]}});
+    calls.push(request.postDataJSON());
+    const status=(state,reason_code)=>({state,reason_code,next_action:"never-display-untrusted-action"});
+    return route.fulfill({json:{target_id:"testhost",report:{state:row.incus,outcome:"observed",placement_eligible:false},
+      host_preflight:{incus:status(row.incus,row.reason),zfs:status(row.zfs),monitor:status(row.monitor)}}});
+  });
+  const panel=await open(page);
+  const preflight=panel.getByRole("region",{name:"Host preflight"});
+  const row=name=>preflight.getByRole("group",{name,exact:true});
+  async function listAgain(){
+    await panel.getByLabel("Incus setup token").fill(token);
+    await panel.getByRole("button",{name:"Load targets and installation status"}).click();
+    await expect(preflight).toHaveCount(0);
+  }
+  await expect(preflight).toHaveCount(0);
+  await inspect(panel);
+  await expect(row("Incus")).toContainText("Absent");
+  await expect(row("ZFS")).toContainText("does not verify ZFS");
+  await expect(row("Host monitor")).toContainText("Not requested");
+  await expect(preflight).not.toContainText("never-display-untrusted-action");
+  selected=1;
+  await listAgain();
+  await inspect(panel);
+  await expect(row("Incus")).toContainText("Preserve it");
+  await expect(row("ZFS")).toContainText("Existing stock dir storage");
+  await expect(row("Host monitor")).toContainText("Ready for review");
+  await expect(panel.getByText(/Last installation: Verified/)).toBeVisible();
+  await expect(preflight).toContainText("does not enable placement");
+  selected=2;
+  await listAgain();
+  await inspect(panel);
+  await expect(row("Incus")).toContainText("local daemon is inactive");
+  await expect(row("ZFS")).toContainText("Partial");
+  await expect(row("Host monitor")).toContainText("enrollment is not verified");
+  await expect(panel.getByText(/Last installation: Unknown/)).toBeVisible();
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  expect(calls).toEqual(Array.from({length:3},()=>({target_id:"testhost",action:"inspect"})));
+});
+
+test("Add Server preflight stays honest for legacy and malformed inspect responses",async({page})=>{
+  let legacy=true;
+  await page.route("**/admin/api/v1/incus-setup",route=>{
+    const request=route.request();
+    expect(request.headers().authorization).toBe("Bearer "+token);
+    if(request.method()==="GET")return route.fulfill({json:{targets:[target]}});
+    expect(request.postDataJSON()).toEqual({target_id:"testhost",action:"inspect"});
+    return route.fulfill({json:{target_id:"testhost",report:{state:"configured",root_storage_driver:"zfs",
+      outcome:"observed",placement_eligible:false},...(legacy?{}:{host_preflight:{
+        incus:{state:"missing",reason_code:"contradiction"},
+        zfs:{state:"observation_unavailable",reason_code:"private-diagnostic"},
+        monitor:{state:"constructor",reason_code:"private-monitor-diagnostic"},
+      }})}});
+  });
+  const panel=await open(page), preflight=panel.getByRole("region",{name:"Host preflight"});
+  const row=name=>preflight.getByRole("group",{name,exact:true});
+  await inspect(panel);
+  await expect(row("Incus")).toContainText("Preserve it");
+  await expect(row("ZFS")).toContainText("Not reported");
+  await expect(row("Host monitor")).toContainText("Not reported");
+  legacy=false;
+  await inspect(panel);
+  await expect(row("Incus")).toContainText("Unknown");
+  await expect(row("ZFS")).toContainText("Unknown");
+  await expect(row("Host monitor")).toContainText("Unknown");
+  await expect(preflight).not.toContainText("private-");
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+});
+
+test("Add Server does not offer Stock dir fallback on an explicit ZFS request",async({page})=>{
+  const posts=[];
+  let oldDigest=false;
+  await page.route("**/admin/api/v1/incus-setup",route=>{
+    const request=route.request();
+    expect(request.headers().authorization).toBe("Bearer "+token);
+    if(request.method()==="GET")return route.fulfill({json:{targets:[target]}});
+    posts.push(request.postDataJSON());
+    return route.fulfill({json:{target_id:"testhost",review_digest:oldDigest?digest:"",
+      report:{state:"missing",server_version:"6.0.4+deb13u1",outcome:"observed",placement_eligible:false},
+      host_preflight:{stock_dir_apply_withheld:true,
+        incus:{state:"missing",reason_code:"clean_candidate"},
+        zfs:{state:"observation_unavailable",reason_code:"zfs_inventory_unverified",next_action:"review_zfs_without_stock_dir",requested_driver:"zfs"},
+        monitor:{state:"not_requested"}}}});
+  });
+  const panel=await open(page);
+  const review=panel.getByRole("region",{name:"Host preflight"});
+  for(const includeStaleDigest of [false,true]){
+    oldDigest=includeStaleDigest;
+    await inspect(panel);
+    await expect(review.getByText(/Guided ZFS setup is not offered, and Stock dir will not be used as a fallback/)).toBeVisible();
+    await expect(panel.getByRole("heading",{name:"Changes awaiting approval"})).toHaveCount(0);
+    await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  }
+  expect(posts).toEqual(Array.from({length:2},()=>({target_id:"testhost",action:"inspect"})));
+});
