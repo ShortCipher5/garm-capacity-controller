@@ -79,14 +79,18 @@ func NewRetirementServer(address string, s *Store, trust *tls.Config, enrolled R
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		if r.Method != http.MethodPost || r.URL.Path != retirementRoute || r.URL.RawPath != "" || r.URL.IsAbs() || r.URL.RawQuery != "" || r.URL.ForceQuery ||
+		if r.Method != http.MethodPost || (r.URL.Path != retirementRoute && r.URL.Path != retirementAcceptedRoute) || r.URL.RawPath != "" || r.URL.IsAbs() || r.URL.RawQuery != "" || r.URL.ForceQuery ||
 			r.Header.Get("Content-Type") != "application/json" || r.ContentLength <= 0 || r.ContentLength > maxReply || len(r.TransferEncoding) != 0 ||
 			!keyEqual(enrolled.OwnerSPKISHA256, CheckpointKey(verifiedLeaf(r.TLS))) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
+		if r.URL.Path == retirementAcceptedRoute {
+			serveRetirementAccepted(w, r, s, enrolled, heads)
+			return
+		}
 		var in retirementRequest
-		if !retirementBody(r.Body, &in) || !digest(in.Nonce) || in.Binding != enrolled.Binding || in.Spend.Generation != enrolled.OwnerGeneration {
+		if !retirementBody(r.Body, &in) || !digest(in.Nonce) || in.Binding != enrolled.Binding || in.Spend.Generation != enrolled.OwnerGeneration || in.Spend.ExpectedHead.Epoch >= maxEpoch-1 {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -138,7 +142,7 @@ func NewRetirementClient(conf ClientConfig, trust *tls.Config, enrolled Retireme
 // the caller without authority to issue DELETE or reclaim the runner charge.
 func (c *RetirementClient) Spend(ctx context.Context, spend RetirementSpend) (Head, error) {
 	if c == nil || c.inner == nil || spend.Generation != c.enrolled.OwnerGeneration || !spend.ExpectedHead.valid() ||
-		spend.ExpectedHead.Epoch == maxEpoch || !digest(spend.Allocation) || !digest(spend.Incarnation) {
+		spend.ExpectedHead.Epoch >= maxEpoch-1 || !digest(spend.Allocation) || !digest(spend.Incarnation) {
 		return Head{}, ErrConflict
 	}
 	ctx, cancel, alive := cut(ctx)

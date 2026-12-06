@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 )
 
@@ -86,6 +87,22 @@ func TestRetirementTransportRequiresIndependentHeadAndFreshOwner(t *testing.T) {
 			if replay, err := c.Spend(t.Context(), req); err == nil || replay != (Head{}) {
 				t.Fatalf("replayed spend: %+v %v", replay, err)
 			}
+			if !lost {
+				unconfirmed := nativeidentity.RetirementOperationRecord{Step: "delete", Outcome: "unknown", ClaimID: repeated("b"), IntentDigest: repeated("c"), RequestDigest: repeated("d"), PermitID: repeated("e"), OperationID: "original-incus-delete-operation"}
+				if _, err := c.RecordAccepted(t.Context(), req, next, unconfirmed); err == nil {
+					t.Fatal("unconfirmed native operation committed")
+				}
+				accepted := unconfirmed
+				accepted.Outcome = "accepted"
+				recorded, err := c.RecordAccepted(t.Context(), req, next, accepted)
+				if err != nil || recorded.Epoch != next.Epoch+1 {
+					t.Fatalf("acceptance commit: %+v %v", recorded, err)
+				}
+				if replay, err := c.RecordAccepted(t.Context(), req, next, accepted); err == nil || replay != (Head{}) {
+					t.Fatal("replayed accepted acknowledgement")
+				}
+			}
+
 			req.Allocation = repeated("3")
 			if lost {
 				if bypass, err := c.Spend(t.Context(), req); err == nil || bypass != (Head{}) {

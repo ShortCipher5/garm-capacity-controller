@@ -128,6 +128,17 @@ func (o *executionOwner) retire(ctx context.Context, in admission.NativeRetireme
 				}
 			}
 			operation, stepErr = o.api.DeleteForRetirement(ctx, x.prepared, t.stop.operation, o.quota)
+			if stepErr == nil && s.custody != nil {
+				if !operation.Valid() || o.checkManagedSurface(ctx) != nil {
+					return ErrControl
+				}
+				accepted := s.accepted
+				accepted.OperationID = operation.OperationID()
+				accepted.Outcome = "accepted"
+				if o.anchorRetirementAcceptance(ctx, s.custody, accepted) != nil {
+					return ErrControl
+				}
+			}
 		}
 		return stepErr
 	}); e != nil {
@@ -204,7 +215,7 @@ func (o *executionOwner) serveRetirementOperation(w http.ResponseWriter, r *http
 		return true
 	}
 	if len(parts) == 3 && parts[2] == "accepted-spend" {
-		if s.custody == nil || !s.operation.Valid() || s.accepted.Outcome != "accepted" || s.custody.Operation != s.accepted || s.operation.OperationID() != s.accepted.OperationID || o.checkManagedSurface(r.Context()) != nil {
+		if s.custody == nil || s.custody.AcceptanceCheckpoint.Epoch == 0 || !s.operation.Valid() || s.accepted.Outcome != "accepted" || s.custody.Operation != s.accepted || s.operation.OperationID() != s.accepted.OperationID || o.checkManagedSurface(r.Context()) != nil {
 			http.Error(w, "accepted retirement spend unavailable", http.StatusConflict)
 			return true
 		}

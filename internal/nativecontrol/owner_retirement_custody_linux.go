@@ -34,9 +34,10 @@ type ownerRetirementCustody struct {
 // AcceptedRetirementSpend is owner readback for one acknowledged reservation
 // and one accepted physical DELETE. It is not release or disappearance proof.
 type AcceptedRetirementSpend struct {
-	Spend      writeranchor.RetirementSpend             `json:"spend"`
-	Checkpoint writeranchor.Head                        `json:"checkpoint"`
-	Operation  nativeidentity.RetirementOperationRecord `json:"operation"`
+	Spend                writeranchor.RetirementSpend             `json:"spend"`
+	Checkpoint           writeranchor.Head                        `json:"checkpoint"`
+	AcceptanceCheckpoint writeranchor.Head                        `json:"acceptance_checkpoint"`
+	Operation            nativeidentity.RetirementOperationRecord `json:"operation"`
 }
 
 func NewCustodyGuardedExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string, enroll EnrolledRetirement) (*http.Server, error) {
@@ -106,4 +107,22 @@ func (o *executionOwner) reserveRetirement(ctx context.Context, x *ownerExecutio
 	}
 	c.head = head
 	return &AcceptedRetirementSpend{Spend: req, Checkpoint: head}, nil
+}
+
+func (o *executionOwner) anchorRetirementAcceptance(ctx context.Context, receipt *AcceptedRetirementSpend, accepted nativeidentity.RetirementOperationRecord) error {
+	c := o.retirementCustody
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.held || c.client == nil || c.head != receipt.Checkpoint {
+		c.held = true
+		return ErrControl
+	}
+	head, err := c.client.RecordAccepted(ctx, receipt.Spend, receipt.Checkpoint, accepted)
+	if err != nil || ctx.Err() != nil {
+		c.held = true
+		return ErrControl
+	}
+	c.head = head
+	receipt.AcceptanceCheckpoint = head
+	return nil
 }
