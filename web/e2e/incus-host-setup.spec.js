@@ -445,10 +445,11 @@ const linkScope = {
   pool:"22222222-2222-4222-8222-222222222222",
   group:"33333333-3333-4333-8333-333333333333",
 };
+const linkGroupRevision = 19;
 const enrolledHost = {host_id:"enrolled-stock-host",endpoint:"https://192.0.2.45:8443"};
 const reviewedLink = (extra={}) => ({
   target:"testhost",status:"reviewed_dormant_only",review_token:linkReviewToken,
-  expires_at:new Date(Date.now()+60000).toISOString(),...linkScope,...enrolledHost,...extra,
+  expires_at:new Date(Date.now()+60000).toISOString(),...linkScope,...enrolledHost,group_policy_revision:linkGroupRevision,...extra,
 });
 async function useLinkManagement(panel, action) {
   await panel.getByLabel("Link management token",{exact:true}).fill(linkCredential);
@@ -470,7 +471,7 @@ for (const needsPolicyReview of [true,false]) {
       expect(request.headers().authorization).toBe("Bearer "+linkCredential);
       requests.push(request.postDataJSON());
       if (request.url().endsWith("/review"))return route.fulfill({json:reviewedLink({actor:"never-show-this-actor"})});
-      return route.fulfill({json:{target:"testhost",...linkScope,status:"historical_dormant_link",
+      return route.fulfill({json:{target:"testhost",...linkScope,...enrolledHost,group_policy_revision:linkGroupRevision,status:"historical_dormant_link",
         recorded_at:new Date().toISOString(),needs_policy_review:needsPolicyReview,
         binding:"never-show-this-binding"}});
     });
@@ -505,7 +506,7 @@ for (const needsPolicyReview of [true,false]) {
 }
 
 test("Add Server discards foreign or expired link reviews and does not repeat an uncertain confirmation",async({page})=>{
-  let reviews=0, confirmations=0;
+  let reviews=0, confirmations=0, history=0;
   await page.route("**/admin/api/v1/incus-setup",route=>route.fulfill({json:{targets:[
     {...target,dormant_linkage_target:"testhost"},{...target,target_id:"other"}]}}));
   await page.route("**/admin/api/v1/incus-setup/link/*",route=>{
@@ -517,6 +518,12 @@ test("Add Server discards foreign or expired link reviews and does not repeat an
       return route.abort();
     }
     expect(request.postDataJSON()).toEqual({target:"testhost"});
+    if (request.url().endsWith("/status")) {
+      if (++history===1) return route.fulfill({status:409,json:{status:"no_verified_link_receipt_hold"}});
+      return route.fulfill({json:{target:"testhost",...linkScope,...enrolledHost,
+        status:"historical_dormant_link",recorded_at:new Date().toISOString(),needs_policy_review:false,
+        group_policy_revision:history===2?linkGroupRevision+1:linkGroupRevision}});
+    }
     reviews++;
     return route.fulfill({json:reviews===1?reviewedLink({target:"other"}):
       reviews===2?reviewedLink({expires_at:new Date(Date.now()-1000).toISOString()}):reviewedLink()});
@@ -546,7 +553,15 @@ test("Add Server discards foreign or expired link reviews and does not repeat an
   await expect(link).toHaveCount(0);
   await setup.getByLabel("Incus setup target").selectOption("testhost");
   await expect(link.getByRole("status")).toContainText("No retry was sent.");
-  expect([reviews,confirmations]).toEqual([4,1]);
+  for(let i=0;i<2;i++){
+    await useLinkManagement(link,"Check historical dormant link without recording");
+    await expect(link.getByText(/No matching historical dormant link receipt/)).toBeVisible();
+    await expect(confirm).toHaveCount(0);
+  }
+  await useLinkManagement(link,"Check historical dormant link without recording");
+  await expect(link.getByText(/Historical dormant link recorded. This is not current membership or a confirmation retry/)).toBeVisible();
+  await expect(confirm).toHaveCount(0);
+  expect([reviews,confirmations,history]).toEqual([4,1,3]);
 });
 
 const bridgeDigest="e".repeat(64);
