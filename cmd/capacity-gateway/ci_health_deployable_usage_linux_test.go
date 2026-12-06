@@ -641,10 +641,9 @@ func TestDeployableInstalledProviderUsageEndToEndStartupToCIHealthViews(t *testi
 	ownerBoundAt = binding.BoundAt
 	ownerMu.Unlock()
 
-	jobStart := time.Now().UTC().Truncate(time.Second)
-	for !jobStart.After(binding.BoundAt) {
-		jobStart = jobStart.Add(time.Second)
-	}
+	// GitHub rounds the fixture clock to seconds. Runner registration was
+	// bound before START, so round forward from the completed CREATE readback.
+	jobStart := time.Now().UTC().Truncate(time.Second).Add(time.Second)
 	if wait := time.Until(jobStart.Add(20 * time.Millisecond)); wait > 0 {
 		time.Sleep(wait)
 	}

@@ -224,10 +224,8 @@ func TestTier3UsageLifecycleEndToEndAndRegressions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jobStart := time.Now().UTC().Truncate(time.Second)
-	for !jobStart.After(binding.BoundAt) {
-		jobStart = jobStart.Add(time.Second)
-	}
+	// The binding predates START. Round forward from the completed allocation.
+	jobStart := time.Now().UTC().Truncate(time.Second).Add(time.Second)
 	if wait := time.Until(jobStart.Add(20 * time.Millisecond)); wait > 0 {
 		time.Sleep(wait)
 	}
@@ -688,14 +686,10 @@ func TestTier3UsageLifecycleQueueSaturationReleasesReceipt(t *testing.T) {
 	const runnerID int64 = 123
 
 	f, permit, _, _ := provisionRealNativeRunnerBinding(t, controller, repository)
-	binding, err := f.s.LookupNativeRunnerBinding(t.Context(), permit)
-	if err != nil {
+	if _, err := f.s.LookupNativeRunnerBinding(t.Context(), permit); err != nil {
 		t.Fatal(err)
 	}
-	jobStart := time.Now().UTC().Truncate(time.Second)
-	for !jobStart.After(binding.BoundAt) {
-		jobStart = jobStart.Add(time.Second)
-	}
+	jobStart := time.Now().UTC().Truncate(time.Second).Add(time.Second)
 	if wait := time.Until(jobStart.Add(20 * time.Millisecond)); wait > 0 {
 		time.Sleep(wait)
 	}
