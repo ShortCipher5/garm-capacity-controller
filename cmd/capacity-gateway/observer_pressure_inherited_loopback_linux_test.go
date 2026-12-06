@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -55,8 +56,12 @@ func runInheritedPressureLoopbackFixture(t *testing.T, addr, dir string) {
 	defer stop()
 	bundle.authority = owner
 	config, _ := observerPressureLoopbackConfigFixture(t, addr)
-	config.Stock.Providers = []string{"fixture-provider"}
-	config.Stock.Repositories = []string{"fixture/repo"}
+	config.Stock.Controller = "11111111-1111-4111-8111-111111111111"
+	config.Stock.Providers = []string{"fixture"}
+	config.Stock.Repositories = []string{"22222222-2222-4222-8222-222222222222"}
+	if err := os.WriteFile(config.TokenFile, []byte(strings.Repeat("b", 64)), 0600); err != nil {
+		t.Fatal(err)
+	}
 	proof := combinedObserverPressureApprovalFixture(t, config)
 	bundle.reservations = combinedObserverPressureReservationsFixture(t, proof)
 	body, err := json.Marshal(config)
