@@ -37,7 +37,7 @@ type Running struct {
 // Finish consumes the birth before writing to its bootstrap connection. No ACK,
 // timeout, process loss or partial write permits a retry or adoption.
 func (s *Staged) Finish(ctx context.Context, storage nativezfs.Birth, nativeSHA, quotaHelperSHA string, network nativeegress.Birth) (*Running, error) {
-	if ctx == nil || ctx.Err() != nil || s == nil || s.peer == nil || s.conn == nil || s.partition.recheck(ctx) != nil || s.guestDevices.Recheck(ctx) != nil || !s.peer.Paused() || !hash(nativeSHA) || !hash(quotaHelperSHA) {
+	if ctx == nil || ctx.Err() != nil || s == nil || s.peer == nil || s.conn == nil || s.partition.recheck(ctx) != nil || s.guestDevices.Recheck(ctx) != nil || !s.peer.Paused() || !s.image.checkProcessRoot(s.peer.PID()) || !hash(nativeSHA) || !hash(quotaHelperSHA) {
 		return nil, ErrCapsule
 	}
 	if _, e := s.artifacts.Observe(ctx); e != nil {
@@ -158,7 +158,7 @@ func (r *Running) ClaimClient() bool {
 	return r != nil && r.clientClaimed != nil && r.staged != nil && r.staged.peer != nil && r.staged.peer.Executable(r.nativeSHA) && r.clientClaimed.CompareAndSwap(false, true)
 }
 func (r *Running) CheckScope(ctx context.Context) error {
-	if ctx == nil || r == nil || r.staged == nil || r.staged.partition.recheck(ctx) != nil || r.staged.guestDevices.Recheck(ctx) != nil || r.network.Recheck(ctx) != nil || !r.staged.peer.Executable(r.nativeSHA) {
+	if ctx == nil || r == nil || r.staged == nil || r.staged.partition.recheck(ctx) != nil || r.staged.guestDevices.Recheck(ctx) != nil || r.network.Recheck(ctx) != nil || !r.staged.peer.Executable(r.nativeSHA) || !r.staged.image.checkProcessRoot(r.staged.peer.PID()) {
 		return ErrCapsule
 	}
 	artifact, e := r.staged.artifacts.Observe(ctx)

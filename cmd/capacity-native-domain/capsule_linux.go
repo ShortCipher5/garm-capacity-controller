@@ -210,17 +210,17 @@ func serveConfiguredCapsule(ctx context.Context, path string) error {
 	if e != nil {
 		return e
 	}
-	// This is a self-placement transition in the already verified private
-	// manager hierarchy, not movement of a sampled child PID. It is one-use.
-	if e = nativeboundary.PlaceOwner(limits); e != nil {
-		return e
-	}
 	artifacts, e := nativezfs.CreateHostArtifactRoot(ctx, c.Artifacts, pools)
 	if e != nil {
 		return e
 	}
 	// Closing drops retained descriptors only, never unmounts or deletes.
 	defer artifacts.Close()
+	image, e := nativecapsule.PrepareRuntimeImage(ctx, artifacts)
+	if e != nil {
+		return e
+	}
+	defer image.Close()
 	paths, e := artifacts.Paths(ctx)
 	if e != nil {
 		return e
@@ -237,7 +237,12 @@ func serveConfiguredCapsule(ctx context.Context, path string) error {
 	if e != nil {
 		return e
 	}
-	staged, e := nativecapsule.StartWithArtifacts(ctx, c.Launch, limits, devices, c.Partition, artifacts)
+	// Install on the still-empty root before the owner moves into its
+	// subgroup. The read-only backing device was opened before the filter.
+	if e = nativeboundary.PlaceOwner(limits); e != nil {
+		return e
+	}
+	staged, e := nativecapsule.StartWithArtifacts(ctx, c.Launch, limits, devices, c.Partition, artifacts, image)
 	if e != nil {
 		return e
 	}

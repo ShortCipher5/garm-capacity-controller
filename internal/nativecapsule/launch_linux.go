@@ -35,7 +35,7 @@ const BootstrapSocket = "/run/garm-capacity/bootstrap.sock"
 
 type Configuration struct{ Nspawn, NspawnSHA256, Launcher, LauncherSHA256, Image, ImageSHA256, StageSHA256, Registry, StateParent string }
 type launchSpec struct {
-	Image  string `json:"image"`
+	Root   string `json:"root"`
 	Socket string `json:"socket"`
 	Birth  string `json:"birth"`
 	Start  uint64 `json:"start"`
@@ -53,6 +53,7 @@ type Staged struct {
 	guestDevices nativedevice.GuestBoundary
 	partition    *birthPartition
 	artifacts    nativezfs.HostArtifactRoot
+	image        *RuntimeImage
 }
 
 func (s *Staged) Peer() *capsulepeer.Peer {
@@ -95,7 +96,7 @@ func Start(ctx context.Context, c Configuration, limits nativeboundary.Observati
 func StartWithPartition(ctx context.Context, c Configuration, limits nativeboundary.Observation, devices nativedevice.Boundary, budgets capsulepeer.PartitionSpec) (*Staged, error) {
 	return nil, ErrCapsule // The actual host artifact root is mandatory.
 }
-func startWithArtifacts(ctx context.Context, c Configuration, limits nativeboundary.Observation, devices nativedevice.Boundary, budgets capsulepeer.PartitionSpec, artifacts nativezfs.HostArtifactRoot) (*Staged, error) {
+func startWithArtifacts(ctx context.Context, c Configuration, limits nativeboundary.Observation, devices nativedevice.Boundary, budgets capsulepeer.PartitionSpec, artifacts nativezfs.HostArtifactRoot, image *RuntimeImage) (*Staged, error) {
 	if _, e := artifacts.Observe(ctx); e != nil {
 		return nil, ErrCapsule
 	}
@@ -122,11 +123,6 @@ func startWithArtifacts(ctx context.Context, c Configuration, limits nativebound
 	if probeNspawn(ctx, nspawn, helper) != nil {
 		return nil, ErrCapsule
 	}
-	image, e := pinned(c.Image, c.ImageSHA256, 16<<30, false)
-	if e != nil {
-		return nil, e
-	}
-	image.Close()
 	ids, e := nativeids.Reserve(c.Registry)
 	if e != nil {
 		return nil, ErrCapsule
@@ -153,7 +149,7 @@ func startWithArtifacts(ctx context.Context, c Configuration, limits nativebound
 	if os.Chmod(socket, 0600) != nil || os.Chown(socket, int(birth.UIDStart), int(birth.GIDStart)) != nil {
 		return nil, ErrCapsule
 	}
-	spec := launchSpec{c.Image, socket, birth.BirthID, birth.UIDStart, birth.Count}
+	spec := launchSpec{runtimeImageRoot, socket, birth.BirthID, birth.UIDStart, birth.Count}
 	specRaw, _ := json.Marshal(spec)
 	specPath := filepath.Join(directory, "launch.json")
 	sf, e := os.OpenFile(specPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
@@ -193,7 +189,7 @@ func startWithArtifacts(ctx context.Context, c Configuration, limits nativebound
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
-	if ctx.Err() != nil || cmd.Start() != nil {
+	if ctx.Err() != nil || !image.check() || cmd.Start() != nil {
 		return nil, ErrCapsule
 	}
 	// No CommandContext: cancellation must never kill a surviving native domain.
@@ -230,6 +226,11 @@ func startWithArtifacts(ctx context.Context, c Configuration, limits nativebound
 			conn.Close()
 			return nil, ErrCapsule
 		}
+		if !image.checkProcessRoot(peer.PID()) {
+			conn.Close()
+			peer.Close()
+			return nil, ErrCapsule
+		}
 		// This listener admits exactly one consumed birth, never a reconnect/adoption.
 		var hello struct {
 			Version int `json:"version"`
@@ -247,7 +248,7 @@ func startWithArtifacts(ctx context.Context, c Configuration, limits nativebound
 			return nil, ErrCapsule
 		}
 		partitionOK = true
-		return &Staged{peer: peer, conn: conn, birth: birth, directory: directory, limits: limits, stageSHA: c.StageSHA256, imageSHA: c.ImageSHA256, devices: devices, guestDevices: guestDevices, partition: partition, artifacts: artifacts}, nil
+		return &Staged{peer: peer, conn: conn, birth: birth, directory: directory, limits: limits, stageSHA: c.StageSHA256, imageSHA: c.ImageSHA256, devices: devices, guestDevices: guestDevices, partition: partition, artifacts: artifacts, image: image}, nil
 	}
 }
 func pidLive(fd int) bool {
@@ -333,10 +334,12 @@ func syncDir(path string) error {
 	return f.Sync()
 }
 func args(s launchSpec) ([]string, error) {
-	if !safe(s.Image) || !safe(s.Socket) || !hash(s.Birth) || s.Start == 0 || s.Count != nativeids.BlockSize || s.Start > 1<<32-1 || s.Count > 1<<32-1-s.Start {
+	if s.Root != runtimeImageRoot || !hash(s.Birth) ||
+		s.Socket != filepath.Join(nativezfs.ArtifactMount, "state", s.Birth, "bootstrap.sock") ||
+		s.Start == 0 || s.Count != nativeids.BlockSize || s.Start > 1<<32-1 || s.Count > 1<<32-1-s.Start {
 		return nil, ErrCapsule
 	}
-	return []string{"systemd-nspawn", "--settings=no", "--register=no", "--keep-unit", "--private-users=" + strconv.FormatUint(s.Start, 10) + ":" + strconv.FormatUint(s.Count, 10), "--private-users-ownership=map", "--private-network", "--read-only", "--image=" + s.Image, "--machine=" + s.Birth, "--console=passive", "--link-journal=no", "--resolv-conf=off", "--timezone=off", "--suppress-sync=no", "--bind=" + s.Socket + ":" + BootstrapSocket, "--bind=/dev/zfs:/dev/zfs", "--bind=/sys/fs/cgroup:/sys/fs/cgroup", StagePath}, nil
+	return []string{"systemd-nspawn", "--settings=no", "--register=no", "--keep-unit", "--private-users=" + strconv.FormatUint(s.Start, 10) + ":" + strconv.FormatUint(s.Count, 10), "--private-users-ownership=map", "--private-network", "--read-only", "--directory=" + s.Root, "--machine=" + s.Birth, "--console=passive", "--link-journal=no", "--resolv-conf=off", "--timezone=off", "--suppress-sync=no", "--bind=" + s.Socket + ":" + BootstrapSocket, "--bind=/dev/zfs:/dev/zfs", "--bind=/sys/fs/cgroup:/sys/fs/cgroup", StagePath}, nil
 }
 
 // ExecLauncher runs only in the dedicated root helper with fixed descriptors.

@@ -12,15 +12,15 @@ import (
 
 // StartWithArtifacts derives image and shared UID/journal paths only from the
 // actual host-only quota root. Caller directory strings cannot supply a proof.
-func StartWithArtifacts(ctx context.Context, c Configuration, limits nativeboundary.Observation, devices nativedevice.Boundary, budgets capsulepeer.PartitionSpec, artifacts nativezfs.HostArtifactRoot) (*Staged, error) {
+func StartWithArtifacts(ctx context.Context, c Configuration, limits nativeboundary.Observation, devices nativedevice.Boundary, budgets capsulepeer.PartitionSpec, artifacts nativezfs.HostArtifactRoot, image *RuntimeImage) (*Staged, error) {
 	paths, e := artifacts.Paths(ctx)
-	if e != nil || artifacts.ImageSHA256() != c.ImageSHA256 {
+	if e != nil || artifacts.ImageSHA256() != c.ImageSHA256 || !image.check() || image.sha256 != c.ImageSHA256 {
 		return nil, ErrCapsule
 	}
 	c.Image = paths.Image
 	c.Registry = paths.IDs
 	c.StateParent = paths.State
-	return startWithArtifacts(ctx, c, limits, devices, budgets, artifacts)
+	return startWithArtifacts(ctx, c, limits, devices, budgets, artifacts, image)
 }
 
 // ArtifactRoot observes the same retained construction root, never one selected
