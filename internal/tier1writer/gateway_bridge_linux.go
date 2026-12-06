@@ -131,7 +131,7 @@ func (b *GatewayStockBridge) DeleteStockProviderWithReason(ctx context.Context, 
 			if errors.Is(err, ErrFenced) || errors.Is(err, ErrConflict) {
 				reason = gateway.NativeStockBlockedOwnerFence
 			} else {
-				reason = gateway.NativeStockBlockedPhysicalProof
+				reason = gateway.NativeStockBlockedRetirementOutcome
 			}
 		}
 		return gateway.DeletionReceipt{}, reason, gateway.ErrUnavailable

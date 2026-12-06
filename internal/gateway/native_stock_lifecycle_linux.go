@@ -24,6 +24,7 @@ const (
 	NativeStockBlockedUndrained         NativeStockBlockedReason = "blocked_runner_not_drained"
 	NativeStockBlockedReplacement       NativeStockBlockedReason = "blocked_same_name_replacement_or_identity_drift"
 	NativeStockBlockedUnqualifiedDisk   NativeStockBlockedReason = "blocked_unqualified_storage_backend"
+	NativeStockBlockedRetirementOutcome NativeStockBlockedReason = "blocked_retirement_outcome_unknown"
 	NativeStockBlockedPhysicalProof     NativeStockBlockedReason = "blocked_awaiting_zfs_physical_retirement_proof"
 	NativeStockBlockedReconciliation    NativeStockBlockedReason = "blocked_controller_reconciliation_required"
 	NativeStockBlockedRetirementCustody NativeStockBlockedReason = "blocked_original_retirement_custody"
@@ -43,6 +44,8 @@ func (reason NativeStockBlockedReason) OperatorAction() string {
 		return "Keep the charge and reconcile the original allocation by its permit and physical identity. Leave the replacement untouched."
 	case NativeStockBlockedUnqualifiedDisk:
 		return "Keep the charge and review the allocation's ZFS qualification with the owner."
+	case NativeStockBlockedRetirementOutcome:
+		return "Keep the charge and reconcile the original STOP or DELETE from authenticated owner and custody records."
 	case NativeStockBlockedPhysicalProof:
 		return "Keep the charge and read back the original accepted DELETE and fresh ZFS retirement proof from the owner."
 	case NativeStockBlockedRetirementCustody:
@@ -60,6 +63,8 @@ func classifyGuardedLifecycleError(err error) NativeStockBlockedReason {
 		return NativeStockNotBlocked
 	case errors.Is(err, nativecontroller.ErrRetirementCustodyHold):
 		return NativeStockBlockedRetirementCustody
+	case errors.Is(err, nativecontroller.ErrRetirementProofPending):
+		return NativeStockBlockedPhysicalProof
 	case errors.Is(err, admission.ErrNativeOwnerFence), errors.Is(err, admission.ErrTier1NotActivated):
 		return NativeStockBlockedOwnerFence
 	case errors.Is(err, admission.ErrRunnerBusy):
@@ -73,7 +78,7 @@ func classifyGuardedLifecycleError(err error) NativeStockBlockedReason {
 	case errors.Is(err, admission.ErrReconciliation):
 		return NativeStockBlockedReconciliation
 	default:
-		return NativeStockBlockedPhysicalProof
+		return NativeStockBlockedRetirementOutcome
 	}
 }
 
@@ -194,7 +199,7 @@ func (f *NativeStock) ListStockProvider(ctx context.Context, authority admission
 // refuses to release the slot.
 func (f *NativeStock) DeleteStockProviderWithReason(ctx context.Context, rawHandle string, authority admission.StockProviderAuthority) (DeletionReceipt, NativeStockBlockedReason, error) {
 	if f == nil || !f.guarded || f.checkAuthority(ctx) != nil || f.store.CheckGuardedStockTier1Journal(ctx) != nil {
-		return DeletionReceipt{}, NativeStockBlockedPhysicalProof, ErrUnavailable
+		return DeletionReceipt{}, NativeStockBlockedReconciliation, ErrUnavailable
 	}
 	route, ok := f.pools[authority.PoolID]
 	if !ok || authority != route.authority || authority.Controller != f.controller {
@@ -208,7 +213,7 @@ func (f *NativeStock) DeleteStockProviderWithReason(ctx context.Context, rawHand
 	// DeletionAlreadyReleased (mapped to provider-common NotFound) without
 	// releasing a second slot or touching any replacement.
 	if tombstone, released, err := f.store.LookupGuardedOriginalStockRelease(ctx, authority, handle); err != nil {
-		return DeletionReceipt{}, NativeStockBlockedPhysicalProof, ErrUnavailable
+		return DeletionReceipt{}, NativeStockBlockedReconciliation, ErrUnavailable
 	} else if released {
 		return DeletionReceipt{
 			Outcome:    DeletionAlreadyReleased,

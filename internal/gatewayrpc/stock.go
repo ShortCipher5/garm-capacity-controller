@@ -1,11 +1,13 @@
 package gatewayrpc
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -65,6 +67,33 @@ type nativeStockDeleteBlocked struct {
 	Error          string                           `json:"error"`
 	BlockedReason  gateway.NativeStockBlockedReason `json:"blocked_reason"`
 	OperatorAction string                           `json:"operator_action"`
+}
+
+// NativeStockDeleteHold is an authenticated failure to release a guarded slot.
+// Its text comes from the client's fixed reason list.
+type NativeStockDeleteHold struct {
+	Reason gateway.NativeStockBlockedReason
+}
+
+func (e *NativeStockDeleteHold) Error() string {
+	return string(e.Reason) + ". " + e.Reason.OperatorAction()
+}
+
+func (e *NativeStockDeleteHold) Unwrap() error { return ErrUnavailable }
+
+func readNativeStockDeleteHold(body io.Reader) error {
+	const maxHold = 4096
+	raw, err := io.ReadAll(io.LimitReader(body, maxHold+1))
+	var blocked nativeStockDeleteBlocked
+	if err != nil || len(raw) > maxHold || Decode(bytes.NewReader(raw), &blocked) != nil ||
+		blocked.Error != "stock provider outcome unavailable" {
+		return ErrUnavailable
+	}
+	action := blocked.BlockedReason.OperatorAction()
+	if action == "" || blocked.OperatorAction != action {
+		return ErrUnavailable
+	}
+	return &NativeStockDeleteHold{Reason: blocked.BlockedReason}
 }
 
 type StockHandler struct {
