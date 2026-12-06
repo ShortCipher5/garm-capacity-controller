@@ -25,6 +25,7 @@ const (
 	tier2LinkageTTL        = 2 * time.Minute
 	tier2LinkageOperation  = 10 * time.Second
 	tier2LinkageMaxTargets = 32
+	tier2LinkStatusPath    = "/admin/api/v1/incus-setup/link/status"
 )
 
 // Tier2DormantLinkageTarget is private startup configuration; never decode
@@ -38,7 +39,7 @@ type Tier2DormantLinkageTarget struct {
 	ID, Project, Provider, Actor, GroupID string
 	GroupRevision                         int64
 	HostID, ConnectionID, Endpoint        string
-	ResolveReview                         func(context.Context) (admission.Tier2LinkEnrollmentRef, *garmmanagement.Tier2DormantPoolLinker, tier2LinkGroupState, error)
+	ResolveReview                         func(context.Context) (admission.Tier2LinkEnrollmentRef, *garmmanagement.Tier2DormantPoolLinker, tier2LinkGroupState, int64, error)
 	Enrollment                            admission.Tier2LinkEnrollmentRef
 	CheckReview                           func(context.Context) error
 	Linker                                *garmmanagement.Tier2DormantPoolLinker
@@ -56,7 +57,7 @@ const (
 	tier2LinkGroupPolicyRequired tier2LinkGroupState = "policy_review_required"
 )
 
-type tier2LinkResolver func(context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, error)
+type tier2LinkResolver func(context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, int64, error)
 
 type tier2LinkTarget struct {
 	Tier2DormantLinkageTarget
@@ -76,22 +77,27 @@ type tier2LinkReview struct {
 }
 
 type tier2LinkReceipt struct {
-	Target            string    `json:"target"`
-	Repository        string    `json:"repository"`
-	Pool              string    `json:"pool"`
-	Group             string    `json:"group"`
-	Status            string    `json:"status"`
-	RecordedAt        time.Time `json:"recorded_at"`
-	NeedsPolicyReview bool      `json:"needs_policy_review"`
+	HostID              string    `json:"host_id"`
+	Endpoint            string    `json:"endpoint,omitempty"`
+	GroupPolicyRevision int64     `json:"group_policy_revision"`
+	Target              string    `json:"target"`
+	Repository          string    `json:"repository"`
+	Pool                string    `json:"pool"`
+	Group               string    `json:"group"`
+	Status              string    `json:"status"`
+	RecordedAt          time.Time `json:"recorded_at"`
+	NeedsPolicyReview   bool      `json:"needs_policy_review"`
 }
 
 // Tier2DormantLinkage exposes dormant bookkeeping, not host, provider or
 // broker writes. Nothing is mounted by this constructor. The injected
 // authorization must require management access AND verified same origin.
 type Tier2DormantLinkage struct {
-	targets   map[string]*tier2LinkTarget
-	authorize func(*http.Request) (string, bool)
-	now       func() time.Time
+	history      func(context.Context) (admission.Tier2DormantPoolLink, bool, error)
+	dynamicStage bool
+	targets      map[string]*tier2LinkTarget
+	authorize    func(*http.Request) (string, bool)
+	now          func() time.Time
 }
 
 func NewTier2DormantLinkage(targets []Tier2DormantLinkageTarget, authorize func(*http.Request) (string, bool)) (*Tier2DormantLinkage, error) {
@@ -104,12 +110,12 @@ func NewTier2DormantLinkage(targets []Tier2DormantLinkageTarget, authorize func(
 		if t.ResolveReview == nil {
 			return nil
 		}
-		return func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, error) {
-			e, l, groupState, err := t.ResolveReview(ctx)
+		return func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, int64, error) {
+			e, l, groupState, revision, err := t.ResolveReview(ctx)
 			if l == nil {
-				return e, nil, "", err
+				return e, nil, "", 0, err
 			}
-			return e, l, groupState, err
+			return e, l, groupState, revision, err
 		}
 	})
 }
@@ -141,9 +147,9 @@ func newTier2DormantLinkage(targets []Tier2DormantLinkageTarget, authorize func(
 				return nil, ErrConfiguration
 			}
 			t.HostID, t.ConnectionID = t.Enrollment.HostID, t.Enrollment.ConnectionID
-			resolve = func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, error) {
+			resolve = func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, int64, error) {
 				err := t.CheckReview(ctx)
-				return t.Enrollment, b, "", err
+				return t.Enrollment, b, "", t.GroupRevision, err
 			}
 		}
 		h.targets[t.ID] = &tier2LinkTarget{Tier2DormantLinkageTarget: t, resolve: resolve}
@@ -276,8 +282,8 @@ func (h *Tier2DormantLinkage) Review(w http.ResponseWriter, r *http.Request) {
 	defer t.mu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), tier2LinkageOperation)
 	defer cancel()
-	enrollment, backend, groupState, err := t.resolve(ctx)
-	if err != nil || ctx.Err() != nil || backend == nil || !validTier2LinkEnrollment(enrollment) ||
+	enrollment, backend, groupState, revision, err := t.resolve(ctx)
+	if err != nil || ctx.Err() != nil || backend == nil || revision < 0 || !validTier2LinkEnrollment(enrollment) ||
 		enrollment.HostID != t.HostID || enrollment.ConnectionID != t.ConnectionID ||
 		(t.Endpoint != "" && groupState != tier2LinkGroupPresent && groupState != tier2LinkGroupPolicyRequired) {
 		tier2LinkUnavailable(w, err)
@@ -289,14 +295,14 @@ func (h *Tier2DormantLinkage) Review(w http.ResponseWriter, r *http.Request) {
 		tier2LinkUnavailable(w, err)
 		return
 	}
-	if t.pending.token == "" || !h.now().Before(t.pending.expires) || t.pending.req.Stock != pins || t.pending.req.Enrollment != enrollment || t.pending.groupState != groupState {
+	if t.pending.token == "" || !h.now().Before(t.pending.expires) || t.pending.req.Stock != pins || t.pending.req.Enrollment != enrollment || t.pending.groupState != groupState || t.pending.req.GroupPolicyRevision != revision {
 		var token [32]byte
 		if _, err = rand.Read(token[:]); err != nil {
 			tier2LinkUnavailable(w, err)
 			return
 		}
 		req := admission.Tier2DormantPoolLinkRequest{
-			GroupID: t.GroupID, GroupPolicyRevision: t.GroupRevision, Enrollment: enrollment, Stock: pins,
+			GroupID: t.GroupID, GroupPolicyRevision: revision, Enrollment: enrollment, Stock: pins,
 		}
 		req.RequestID = tier2LinkRequestID(t.Tier2DormantLinkageTarget, req)
 		t.pending = tier2LinkReview{groupState: groupState, token: hex.EncodeToString(token[:]), expires: h.now().Add(tier2LinkageTTL), req: req, backend: backend}
@@ -355,7 +361,51 @@ func (h *Tier2DormantLinkage) Confirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t.lastToken = in.Token
-	t.last = tier2LinkReceipt{t.ID, p.req.Stock.RepositoryID, p.req.Stock.PoolID, t.GroupID, "historical_dormant_link", out.RecordedAt.UTC(), out.NeedsPolicyReview}
+	t.last = tier2LinkHistoricalReceipt(t, out)
 	t.pending = tier2LinkReview{}
 	tier2LinkRespond(w, 200, t.last)
+}
+
+func tier2LinkHistoricalReceipt(t *tier2LinkTarget, out admission.Tier2DormantPoolLink) tier2LinkReceipt {
+	p := out.Request
+	return tier2LinkReceipt{
+		Target: t.ID, HostID: p.Enrollment.HostID, Endpoint: t.Endpoint, Repository: p.Stock.RepositoryID,
+		Pool: p.Stock.PoolID, Group: p.GroupID, GroupPolicyRevision: p.GroupPolicyRevision, Status: "historical_dormant_link",
+		RecordedAt: out.RecordedAt.UTC(), NeedsPolicyReview: out.NeedsPolicyReview,
+	}
+}
+
+// Status authenticates the configured target and reads the exact original
+// durable record only. It neither reauthorizes a withdrawn enrollment nor
+// creates a review, repeats a confirmation, or contacts the stock service.
+func (h *Tier2DormantLinkage) Status(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Origin") == "" || !sameOrigin(r) {
+		tier2LinkError(w, 403, "denied")
+		return
+	}
+	if r.URL.ForceQuery || r.URL.EscapedPath() != r.URL.Path {
+		tier2LinkError(w, 400, "invalid_request")
+		return
+	}
+	t, _ := h.start(w, r, false)
+	if t == nil {
+		return
+	}
+	defer t.mu.Unlock()
+	ctx, cancel := context.WithTimeout(r.Context(), tier2LinkageOperation)
+	defer cancel()
+	if h.history == nil {
+		tier2LinkError(w, 409, "no_verified_link_receipt_hold")
+		return
+	}
+	out, found, err := h.history(ctx)
+	p := out.Request
+	if err != nil || ctx.Err() != nil || !found || p.Actor != t.Actor || p.GroupID != t.GroupID ||
+		p.Enrollment.HostID != t.HostID || p.Enrollment.ConnectionID != t.ConnectionID || p.Stock.ProviderName != t.Provider ||
+		p.GroupPolicyRevision < 0 || !validTier2LinkEnrollment(p.Enrollment) || !admission.ValidOnboardingRequestID(p.Stock.RepositoryID) ||
+		!admission.ValidOnboardingRequestID(p.Stock.PoolID) || out.AuditSequence <= 0 || out.RecordedAt.IsZero() {
+		tier2LinkError(w, 409, "no_verified_link_receipt_hold")
+		return
+	}
+	tier2LinkRespond(w, 200, tier2LinkHistoricalReceipt(t, out))
 }

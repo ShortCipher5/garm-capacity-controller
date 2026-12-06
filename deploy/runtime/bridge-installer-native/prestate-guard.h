@@ -27,4 +27,17 @@ struct garm_bridge_prestate {
  */
 int garm_bridge_prestate_lock(const struct garm_bridge_prestate *);
 int garm_bridge_prestate_unlock(const struct garm_bridge_prestate *);
+/* Confirm the path/descriptor identity and boot bound at an in-process
+ * ownership boundary. Does not independently prove a caller has locks. */
+int garm_bridge_prestate_identity_held(const struct garm_bridge_prestate *);
+
+/* Deliberately fixture-only: a statically linked, nonmutating continuation.
+ * No stock install or trigger handler is exposed by this staged build. */
+typedef int (*garm_bridge_stage_fixture)(void *);
+int garm_bridge_dpkg_stage_continue(const struct garm_bridge_prestate *,
+                                    garm_bridge_stage_fixture, void *);
+int garm_bridge_dpkg_stage_current(int, int);
+int garm_bridge_trigger_stage_adopt(int);
+int garm_bridge_trigger_stage_current(int);
+int garm_bridge_trigger_stage_release(int);
 #endif

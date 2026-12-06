@@ -116,21 +116,30 @@ const hasDormantLinkage = target => typeof target?.target_id === "string" &&
 
 function readDormantLinkReview(value, target, startedAt) {
   if (!startedAt || value?.target !== target.target_id || value.status !== "reviewed_dormant_only" ||
-      !validReviewDigest(value.review_token) || !safeHostID(value.host_id) || !safeLinkEndpoint(value.endpoint) || !linkScopes.every(key=>linkUUID(value[key]))) return null;
+      !validReviewDigest(value.review_token) || !safeHostID(value.host_id) || !safeLinkEndpoint(value.endpoint) || !Number.isSafeInteger(value.group_policy_revision) || value.group_policy_revision<0 ||
+      !linkScopes.every(key=>linkUUID(value[key]))) return null;
   const expiresAt = linkUTC(value.expires_at), receivedAt = readBridgePreviewClock();
   if (!Number.isFinite(expiresAt)) return null;
-  const review = { bound:target, token:value.review_token, expiresAt, hostID:value.host_id, endpoint:value.endpoint,
+  const review = { bound:target, token:value.review_token, expiresAt, hostID:value.host_id, endpoint:value.endpoint, revision:value.group_policy_revision,
     ...Object.fromEntries(linkScopes.map(key=>[key,value[key]])), startedAt, receivedAt,
     remainingMs:Math.min(expiresAt-startedAt.wall,120000) };
   return bridgePreviewRemaining(review,receivedAt,startedAt)>0 ? review : null;
 }
 
-function readDormantLinkReceipt(value, review) {
-  if (value?.target !== review.bound.target_id || value.status !== "historical_dormant_link" ||
+function dormantLinkExpected(scope) {
+  return {hostID:scope.hostID,endpoint:scope.endpoint,revision:scope.revision,
+    ...Object.fromEntries(linkScopes.map(key=>[key,scope[key]]))};
+}
+
+function readDormantLinkReceipt(value, target, expected, historical) {
+  if (value?.target !== target.target_id || value.status !== "historical_dormant_link" ||
+      !safeHostID(value.host_id) || !safeLinkEndpoint(value.endpoint) ||
+      !Number.isSafeInteger(value.group_policy_revision) || value.group_policy_revision<0 ||
       typeof value.needs_policy_review !== "boolean" || !Number.isFinite(linkUTC(value.recorded_at)) ||
-      !linkScopes.every(key=>value[key]===review[key])) return null;
-  return { stage:"recorded", needsPolicyReview:value.needs_policy_review, hostID:review.hostID, endpoint:review.endpoint, recordedAt:linkUTC(value.recorded_at),
-    ...Object.fromEntries(linkScopes.map(key=>[key,review[key]])) };
+      !linkScopes.every(key=>linkUUID(value[key]))) return null;
+  const scope=dormantLinkExpected({...value,hostID:value.host_id,endpoint:value.endpoint,revision:value.group_policy_revision});
+  if(expected && Object.keys(scope).some(key=>scope[key]!==expected[key])) return null;
+  return {stage:"recorded",historical,expected:scope,...scope,needsPolicyReview:value.needs_policy_review,recordedAt:linkUTC(value.recorded_at)};
 }
 
 function DormantLinkScope({scope}) {
@@ -140,6 +149,7 @@ function DormantLinkScope({scope}) {
     <dt>Repository ID</dt><dd><code>{scope.repository}</code></dd>
     <dt>Pool ID</dt><dd><code>{scope.pool}</code></dd>
     <dt>Group ID</dt><dd><code>{scope.group}</code></dd>
+    {scope.revision!==undefined&&<><dt>Reviewed group policy revision</dt><dd><code>{scope.revision}</code></dd></>}
   </dl>;
 }
 
@@ -184,8 +194,9 @@ function DormantLinkage({target, blocked, attempt, onAttempt}) {
       document.removeEventListener("visibilitychange",check);
     };
   },[review]);
-  async function send(confirming) {
-    if (blocked || attempt || active.current || !hasDormantLinkage(target)) return;
+  async function send(action) {
+    const confirming=action==="confirm", reading=action==="status";
+    if ((!reading&&(blocked||attempt)) || active.current || !hasDormantLinkage(target)) return;
     if (confirming && (!shown || !approved || bridgePreviewRemaining(
       shown,readBridgePreviewClock(),shown.receivedAt)<=0)) {
       setReview(null);setApproved(false);setMessage("Dormant link review expired. Request a fresh review.");
@@ -195,26 +206,27 @@ function DormantLinkage({target, blocked, attempt, onAttempt}) {
     token.current.value="";
     if (!validReviewDigest(credential)) {setMessage("Enter the separate management token for this action.");return;}
     const startedAt=readBridgePreviewClock(), epoch=pageEpoch.current;
-    if (!startedAt) {setReview(null);setApproved(false);setMessage("Cannot verify review time. No request was sent.");return;}
+    if (action==="review"&&!startedAt) {setReview(null);setApproved(false);setMessage("Cannot verify review time. No request was sent.");return;}
     const controller=new AbortController();
     active.current=controller;setBusy(true);setReview(null);setApproved(false);setMessage("");
     const timer=setTimeout(()=>controller.abort(),14000);
-    if (confirming) onAttempt(target.target_id,{stage:"pending"});
+    const expected=confirming?dormantLinkExpected(shown):attempt?.expected;
+    if (confirming) onAttempt(target.target_id,{stage:"pending",expected});
     try {
       const body=confirming ? {target:target.target_id,review_token:shown.token,confirm:true} : {target:target.target_id};
-      const response=await fetch(confirming?"/admin/api/v1/incus-setup/link/confirm":"/admin/api/v1/incus-setup/link/review",
+      const response=await fetch("/admin/api/v1/incus-setup/link/"+action,
         {method:"POST",signal:controller.signal,redirect:"error",cache:"no-store",credentials:"omit",
           headers:{Authorization:"Bearer "+credential,"Content-Type":"application/json",Accept:"application/json"},body:JSON.stringify(body)});
       const value=await response.json();
       if (active.current!==controller) return;
-      if (confirming) {
-        if (response.status===409 && value?.status==="review_required") {
+      if (confirming||reading) {
+        if (confirming && response.status===409 && value?.status==="review_required") {
           onAttempt(target.target_id,null);
           setMessage("This review is no longer current. Request a fresh dormant link review.");
           return;
         }
-        if (!response.ok) throw Error("Dormant link result unavailable.");
-        const receipt=readDormantLinkReceipt(value,shown);
+        if (response.status!==200) throw Error("Dormant link result unavailable.");
+        const receipt=readDormantLinkReceipt(value,target,expected,reading);
         if (!receipt) throw Error("Dormant link receipt did not match the review.");
         onAttempt(target.target_id,receipt);
         return;
@@ -228,7 +240,8 @@ function DormantLinkage({target, blocked, attempt, onAttempt}) {
       else setMessage("No current dormant link review was verified. No link was recorded.");
     } catch {
       if (active.current===controller) {
-        if (confirming) onAttempt(target.target_id,{stage:"unknown"});
+        if (confirming) onAttempt(target.target_id,{stage:"unknown",expected});
+        else if(reading) setMessage("No matching historical dormant link receipt was verified. This does not establish that nothing changed; use read-only status for recovery.");
         else setMessage("The read-only dormant link review is unavailable. No confirmation was sent.");
       }
     } finally {
@@ -239,22 +252,23 @@ function DormantLinkage({target, blocked, attempt, onAttempt}) {
   return <section aria-label="Dormant repository and pool linkage">
     <h5>Dormant repository and pool linkage</h5>
     <p>Review the exact repository, pool and group for this pinned target. A confirmed dormant link does not enable the pool, start runners or grant placement.</p>
-    {blocked && <p>Linkage is unavailable while this target is busy or its setup is held.</p>}
+    {blocked && <p>New linkage is unavailable while this target is busy or its setup is held. Historical status is read-only.</p>}
+    <label>Link management token <input type="password" autoComplete="off" spellCheck={false} ref={token} disabled={busy}/></label>
+    <button type="button" disabled={busy} onClick={()=>send("status")}>Check historical dormant link without recording</button>
     {attempt?.stage==="recorded" ? <>
       <DormantLinkScope scope={attempt}/>
-      <p role="status">Dormant link recorded. {attempt.needsPolicyReview
+      <p role="status">{attempt.historical?"Historical dormant link recorded. This is not current membership or a confirmation retry. ":"Dormant link recorded. "}{attempt.needsPolicyReview
         ? "A separate group policy review is still required."
         : "The association was already in the reviewed group policy."} This did not enable placement.
         {" Recorded at "}<time dateTime={new Date(attempt.recordedAt).toISOString()}>{new Date(attempt.recordedAt).toLocaleString()}</time>.</p>
     </> : attempt ? <p role="status">{busy ? "Recording the reviewed dormant link…" :
-      "The confirmation outcome is unknown. Verify the durable status before submitting again. No retry was sent."}</p> : <>
-      <label>Link management token <input type="password" autoComplete="off" spellCheck={false} ref={token} disabled={blocked||busy}/></label>
-      <button type="button" disabled={blocked||busy} onClick={()=>send(false)}>Review dormant link</button>
+      "The confirmation outcome is unknown. Check historical status without recording again. No retry was sent."}</p> : <>
+      <button type="button" disabled={blocked||busy} onClick={()=>send("review")}>Review dormant link</button>
       {shown&&<>
         <DormantLinkScope scope={shown}/>
         <p>Review expires at <time dateTime={new Date(shown.expiresAt).toISOString()}>{new Date(shown.expiresAt).toLocaleTimeString()}</time>. No link has been recorded.</p>
         <label><input type="checkbox" checked={approved} disabled={busy} onChange={e=>setApproved(e.target.checked)}/> I confirm this exact dormant link only.</label>
-        <button type="button" disabled={blocked||busy||!approved} onClick={()=>send(true)}>Record reviewed dormant link</button>
+        <button type="button" disabled={blocked||busy||!approved} onClick={()=>send("confirm")}>Record reviewed dormant link</button>
       </>}
     </>}
     {message&&<p role="status">{message}</p>}
@@ -316,7 +330,44 @@ function readStockStageReceipt(value,target,expected) {
     expected:{repository:value.repository,provider:value.provider,stageID:value.stage_id}};
 }
 
-function StockDisabledStage({target,blocked,attempt,onAttempt}) {
+const hasGroupStage = target => typeof target?.target_id==="string" && /^[A-Za-z0-9_-]{1,64}$/.test(target.target_id) &&
+  target.group_stage_target===target.target_id;
+const groupFields=["host_id","repository","provider","pool","group","group_policy_revision"];
+
+function groupStageScope(value,target,status) {
+  if(value?.target!==target.target_id || value.status!==status || value.activation_allowed!==false ||
+      typeof value.host_id!=="string" || !/^[A-Za-z0-9_-]{1,64}$/.test(value.host_id) || !stockStageLabel(value.provider) ||
+      ![value.repository,value.pool,value.group].every(linkUUID) ||
+      !Number.isSafeInteger(value.group_policy_revision) || value.group_policy_revision<0) return null;
+  return Object.fromEntries(groupFields.map(key=>[key,value[key]]));
+}
+
+function readGroupStageReview(value,target,startedAt) {
+  const scope=groupStageScope(value,target,"reviewed_inactive_group_only");
+  if (!scope || !startedAt || !validReviewDigest(value.review_token)) return null;
+  const expiresAt=linkUTC(value.expires_at), receivedAt=readBridgePreviewClock();
+  if(!Number.isFinite(expiresAt)) return null;
+  const reviewed={bound:target,token:value.review_token,expected:scope,expiresAt,startedAt,receivedAt,
+    remainingMs:Math.min(expiresAt-startedAt.wall,120000)};
+  return bridgePreviewRemaining(reviewed,receivedAt,startedAt)>0 ? reviewed : null;
+}
+
+function readGroupStageReceipt(value,target,expected) {
+  const scope=groupStageScope(value,target,"historical_inactive_group_stage");
+  if(!scope || (expected && groupFields.some(key=>scope[key]!==expected[key]))) return null;
+  return {stage:"recorded",expected:scope};
+}
+
+function GroupStageScope({scope}) {
+  const labels=["Enrolled host ID","Repository ID","Stock provider","Disabled pool ID","Group ID","Reviewed group policy revision"];
+  return <dl>{groupFields.map((field,i)=><React.Fragment key={field}><dt>{labels[i]}</dt><dd><code>{scope[field]}</code></dd></React.Fragment>)}</dl>;
+}
+
+function ReviewedDisabledStage({target,blocked,attempt,onAttempt,group=false}) {
+  const gated=group?hasGroupStage:hasStockStage;
+  const path=group?"group-stage":"stock-stage";
+  const name=group?"Inactive group intent":"Stage a disabled Stock pool";
+  const confirmLabel=group?"Record reviewed inactive group intent":"Create reviewed disabled Stock pool";
   const token=useRef(null), active=useRef(null), epoch=useRef(0);
   const [review,setReview]=useState(null), [approved,setApproved]=useState(false);
   const [busy,setBusy]=useState(false), [message,setMessage]=useState("");
@@ -333,27 +384,27 @@ function StockDisabledStage({target,blocked,attempt,onAttempt}) {
     const check=()=>{
       clearTimeout(timer);
       const now=readBridgePreviewClock(), remaining=bridgePreviewRemaining(review,now,previous);
-      if(remaining<=0){setReview(null);setApproved(false);setMessage("Stock pool stage review expired.");return;}
+      if(remaining<=0){setReview(null);setApproved(false);setMessage(group?"Inactive group intent review expired.":"Stock pool stage review expired.");return;}
       previous=now;timer=setTimeout(check,Math.min(remaining,1000));
     };
     window.addEventListener("focus",check);document.addEventListener("visibilitychange",check);check();
     return ()=>{clearTimeout(timer);window.removeEventListener("focus",check);document.removeEventListener("visibilitychange",check);};
   },[review]);
   async function send(action) {
-    if(active.current || !hasStockStage(target) || (action!=="status" && (blocked||attempt)) ||
+    if(active.current || !gated(target) || (action!=="status" && (blocked||attempt)) ||
         (action==="confirm" && (!valid||!approved||bridgePreviewRemaining(valid,readBridgePreviewClock(),valid.receivedAt)<=0))) return;
     const credential=token.current.value.trim();token.current.value="";
-    if(!validReviewDigest(credential)){setMessage("Enter the separate management token for this Stock pool request.");return;}
+    if(!validReviewDigest(credential)){setMessage(group?"Enter the separate management token for this group intent request.":"Enter the separate management token for this Stock pool request.");return;}
     const startedAt=readBridgePreviewClock(), currentEpoch=epoch.current;
     const controller=new AbortController();
     if(action==="review"&&!startedAt){setMessage("The review clock is unavailable. No request was sent.");return;}
     active.current=controller;setBusy(true);setMessage("");setReview(null);setApproved(false);
-    const expected=action==="confirm"?{repository:valid.repository,provider:valid.provider,stageID:valid.stageID}:attempt?.expected;
+    const expected=action==="confirm"?(group?valid.expected:{repository:valid.repository,provider:valid.provider,stageID:valid.stageID}):attempt?.expected;
     if(action==="confirm")onAttempt(target.target_id,{stage:"unknown",expected});
     const timer=setTimeout(()=>controller.abort(),14000);
     try {
       const body=action==="confirm"?{target:target.target_id,review_token:valid.token,confirm:true}:{target:target.target_id};
-      const response=await fetch("/admin/api/v1/incus-setup/stock-stage/"+action,{
+      const response=await fetch("/admin/api/v1/incus-setup/"+path+"/"+action,{
         method:"POST",signal:controller.signal,redirect:"error",cache:"no-store",credentials:"omit",
         headers:{Authorization:"Bearer "+credential,"Content-Type":"application/json",Accept:"application/json"},body:JSON.stringify(body)});
       const data=await response.json();
@@ -362,41 +413,47 @@ function StockDisabledStage({target,blocked,attempt,onAttempt}) {
         if(response.status===409&&data?.status==="read_status_only"){
           onAttempt(target.target_id,{stage:"unknown"});return;
         }
-        const next=response.status===200 && epoch.current===currentEpoch && readStockStageReview(data,target,startedAt);
+        const next=response.status===200 && epoch.current===currentEpoch &&
+          (group?readGroupStageReview:readStockStageReview)(data,target,startedAt);
         if(!next)throw Error("No verified stock stage review.");
         setReview(next);return;
       }
-      const receipt=response.status===200 && readStockStageReceipt(data,target,expected);
+      const receipt=response.status===200 && (group?readGroupStageReceipt:readStockStageReceipt)(data,target,expected);
       if(!receipt)throw Error("No verified stock stage receipt.");
       onAttempt(target.target_id,receipt);
     }catch{
-      if(active.current===controller)setMessage(action==="review"?"No exact disabled pool review was available. No confirmation was sent."
+      if(active.current===controller)setMessage(group?(action==="review"?"No exact inactive group intent review was available. No confirmation was sent."
+        : action==="status"?"No matching historical group intent was verified. This does not establish that nothing changed."
+        :"The group intent outcome is uncertain. Check historical status without recording again.") : action==="review"?"No exact disabled pool review was available. No confirmation was sent."
         : action==="status"?"No matching historical disabled-stage receipt was verified. This does not establish that nothing changed."
         :"The pool creation outcome is uncertain. Check the historical stage status without creating again.");
     }finally{clearTimeout(timer);if(active.current===controller){active.current=null;setBusy(false);}}
   }
-  return <section aria-label="Stage a disabled Stock pool">
-    <h5>Stage a disabled Stock pool</h5>
-    <p>Review the pinned repository, provider and pool template before creating a disabled pool. This never enables the pool, starts runners, adds a group membership or grants placement.</p>
-    <label>Stock pool management token <input type="password" autoComplete="off" spellCheck={false} ref={token} disabled={busy}/></label>
-    {!attempt&&<button type="button" disabled={busy||blocked} onClick={()=>send("review")}>Review disabled Stock pool</button>}
+  return <section aria-label={name}>
+    <h5>{name}</h5>
+    {group?<p>Review the exact disabled pool and existing group. This records inactive intent only. It does not change active group policy, enable the pool, start runners or grant placement.</p>
+    :<p>Review the pinned repository, provider and pool template before creating a disabled pool. This never enables the pool, starts runners, adds a group membership or grants placement.</p>}
+    <label>{group?"Group intent management token":"Stock pool management token"} <input type="password" autoComplete="off" spellCheck={false} ref={token} disabled={busy}/></label>
+    {!attempt&&<button type="button" disabled={busy||blocked} onClick={()=>send("review")}>{group?"Review inactive group intent":"Review disabled Stock pool"}</button>}
     {valid&&<>
-      <dl><dt>Repository ID</dt><dd><code>{valid.repository}</code></dd>
+      {group?<GroupStageScope scope={valid.expected}/>:<dl><dt>Repository ID</dt><dd><code>{valid.repository}</code></dd>
         <dt>Stock provider</dt><dd><code>{valid.provider}</code></dd>
         <dt>Forge</dt><dd><code>{valid.forge}</code></dd>
         <dt>Stage ID</dt><dd><code>{valid.stageID}</code></dd>
         <dt>Repository fingerprint</dt><dd><code>{valid.repositoryFingerprint}</code></dd>
-        <dt>Pool template/spec fingerprint</dt><dd><code>{valid.specFingerprint}</code></dd></dl>
-      <p>Review expires at <time dateTime={new Date(valid.expiresAt).toISOString()}>{new Date(valid.expiresAt).toLocaleTimeString()}</time>. No creation has been requested.</p>
-      <label><input type="checkbox" checked={approved} disabled={busy} onChange={e=>setApproved(e.target.checked)}/> I approve creating only this disabled Stock pool.</label>
-      <button type="button" disabled={busy||!approved} onClick={()=>send("confirm")}>Create reviewed disabled Stock pool</button>
+        <dt>Pool template/spec fingerprint</dt><dd><code>{valid.specFingerprint}</code></dd></dl>}
+      <p>Review expires at <time dateTime={new Date(valid.expiresAt).toISOString()}>{new Date(valid.expiresAt).toLocaleTimeString()}</time>. {group?"No group intent has been requested.":"No creation has been requested."}</p>
+      <label><input type="checkbox" checked={approved} disabled={busy} onChange={e=>setApproved(e.target.checked)}/> {group?"I approve recording only this inactive group intent.":"I approve creating only this disabled Stock pool."}</label>
+      <button type="button" disabled={busy||!approved} onClick={()=>send("confirm")}>{confirmLabel}</button>
     </>}
-    <button type="button" disabled={busy} onClick={()=>send("status")}>Check historical Stock pool stage without creating</button>
-    {attempt?.stage==="recorded"?<>
+    <button type="button" disabled={busy} onClick={()=>send("status")}>{group?"Check historical group intent without recording":"Check historical Stock pool stage without creating"}</button>
+    {attempt?.stage==="recorded"?(group?<><GroupStageScope scope={attempt.expected}/>
+      <p role="status">Historical inactive group intent recorded. This is not active membership, qualification or authorization for placement.</p></>:<>
       <dl><dt>Repository ID</dt><dd><code>{attempt.repository}</code></dd><dt>Stock provider</dt><dd><code>{attempt.provider}</code></dd>
         <dt>Pool ID</dt><dd><code>{attempt.pool}</code></dd><dt>Stage ID</dt><dd><code>{attempt.stageID}</code></dd></dl>
       <p role="status">Historical disabled Stock pool stage recorded. This is not current qualification, activation or group membership.</p>
-    </>:attempt&&<p role="status">{busy?"Checking the Stock stage outcome…":"Stock stage held for read-only recovery. No retry was sent."}</p>}
+    </>):attempt&&<p role="status">{group?(busy?"Checking the group intent outcome…":"Group intent held for read-only recovery. No retry was sent.")
+      :(busy?"Checking the Stock stage outcome…":"Stock stage held for read-only recovery. No retry was sent.")}</p>}
     {message&&<p role="status">{message}</p>}
   </section>;
 }
@@ -405,6 +462,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
   const [targets, setTargets]=useState([]), [id,setID]=useState(""), [review,setReview]=useState(null), [message,setMessage]=useState(""), [busy,setBusy]=useState(false), [approved,setApproved]=useState(false);
   const [linkAttempts,setLinkAttempts]=useState({});
   const [stockAttempts,setStockAttempts]=useState({});
+  const [groupAttempts,setGroupAttempts]=useState({});
   const [bridgePlan,setBridgePlan]=useState(null), [bridgeApproved,setBridgeApproved]=useState(false), [bridgeAttempts,setBridgeAttempts]=useState({});
   const token=useRef(null), active=useRef(null), previewEpoch=useRef(0);
   useEffect(()=>{
@@ -592,8 +650,10 @@ export function IncusHostSetup({onDiscoveryHint}) {
     <button type="button" disabled={busy||!approved} onClick={()=>send("apply")}>Apply reviewed Incus setup</button></>}</>}
     {target?.bridge_apply_configured===true&&<BridgePackage target={target} plan={bridgePlan} busy={busy} blocked={bridgeBlocked}
       status={bridgeStatus} approved={bridgeApproved} onApprove={setBridgeApproved} onSend={send}/>}
-    {hasStockStage(target)&&<StockDisabledStage key={target.target_id} target={target} blocked={busy||target.running===true||held||bridgeUnresolved}
+    {hasStockStage(target)&&<ReviewedDisabledStage key={target.target_id} target={target} blocked={busy||target.running===true||held||bridgeUnresolved}
       attempt={Object.hasOwn(stockAttempts,target.target_id)?stockAttempts[target.target_id]:null} onAttempt={(targetID,attempt)=>setStockAttempts(previous=>({...previous,[targetID]:attempt}))}/>}
+    {hasGroupStage(target)&&<ReviewedDisabledStage group key={"group-"+target.target_id} target={target} blocked={busy||target.running===true||held||bridgeUnresolved}
+      attempt={Object.hasOwn(groupAttempts,target.target_id)?groupAttempts[target.target_id]:null} onAttempt={(targetID,attempt)=>setGroupAttempts(previous=>({...previous,[targetID]:attempt}))}/>}
     {hasDormantLinkage(target)&&<DormantLinkage key={target.target_id} target={target} blocked={busy||target.running===true||held||bridgeUnresolved}
       attempt={Object.hasOwn(linkAttempts,target.target_id)?linkAttempts[target.target_id]:null} onAttempt={(targetID,attempt)=>setLinkAttempts(previous=>({...previous,[targetID]:attempt}))}/>}
     {message&&<p role="status">{message}</p>}

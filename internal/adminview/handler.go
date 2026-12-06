@@ -136,6 +136,7 @@ type Handler struct {
 	tier2Linkage                *Tier2DormantLinkage
 	tier2LinkageTarget          string
 	tier2StockStage             *tier2StockStageControl
+	tier2DormantGroup           *tier2DormantGroupControl
 	onboardingHash              [32]byte
 	runnerDiskHealth            RunnerDiskHealthSource
 	ciHealth                    atomic.Pointer[CIHealthSnapshot]
@@ -251,11 +252,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveManagedRotation(w, r)
 		return
 	}
+	if r.URL.Path == tier2GroupReviewPath || r.URL.Path == tier2GroupConfirmPath || r.URL.Path == tier2GroupStatusPath {
+		h.serveReviewedTier2DormantGroup(w, r)
+		return
+	}
 	if r.URL.Path == tier2StockStageReviewPath || r.URL.Path == tier2StockStageConfirmPath || r.URL.Path == tier2StockStageStatusPath {
 		h.serveReviewedTier2StockStage(w, r)
 		return
 	}
-	if r.URL.Path == "/admin/api/v1/incus-setup/link/review" || r.URL.Path == "/admin/api/v1/incus-setup/link/confirm" {
+	if r.URL.Path == "/admin/api/v1/incus-setup/link/review" || r.URL.Path == "/admin/api/v1/incus-setup/link/confirm" || r.URL.Path == tier2LinkStatusPath {
 		h.serveGuidedDormantLinkage(w, r, r.URL.Path == "/admin/api/v1/incus-setup/link/confirm")
 		return
 	}

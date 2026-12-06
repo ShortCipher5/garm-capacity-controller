@@ -194,8 +194,8 @@ func TestTier2DormantLinkageDynamicPinsConfirmationWithoutResolvingAgain(t *test
 	target.Enrollment = admission.Tier2LinkEnrollmentRef{}
 	target.CheckReview = nil
 	// Production constructor can mount before any enrollment exists.
-	target.ResolveReview = func(context.Context) (admission.Tier2LinkEnrollmentRef, *garmmanagement.Tier2DormantPoolLinker, tier2LinkGroupState, error) {
-		return admission.Tier2LinkEnrollmentRef{}, nil, "", admission.ErrTier2LinkManual
+	target.ResolveReview = func(context.Context) (admission.Tier2LinkEnrollmentRef, *garmmanagement.Tier2DormantPoolLinker, tier2LinkGroupState, int64, error) {
+		return admission.Tier2LinkEnrollmentRef{}, nil, "", 0, admission.ErrTier2LinkManual
 	}
 	mounted, err := NewTier2DormantLinkage([]Tier2DormantLinkageTarget{target}, testLinkAuth)
 	if err != nil {
@@ -217,9 +217,9 @@ func TestTier2DormantLinkageDynamicPinsConfirmationWithoutResolvingAgain(t *test
 	backend := first
 	resolved := 0
 	h, err := newTier2DormantLinkage([]Tier2DormantLinkageTarget{target}, testLinkAuth, nil, func(Tier2DormantLinkageTarget) tier2LinkResolver {
-		return func(context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, error) {
+		return func(context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, int64, error) {
 			resolved++
-			return current, backend, tier2LinkGroupPolicyRequired, nil
+			return current, backend, tier2LinkGroupPolicyRequired, target.GroupRevision + 1, nil
 		}
 	})
 	if err != nil {
@@ -241,7 +241,7 @@ func TestTier2DormantLinkageDynamicPinsConfirmationWithoutResolvingAgain(t *test
 	token := linkToken(t, subject)
 	var reviewed map[string]any
 	if err := json.Unmarshal(subject.Body.Bytes(), &reviewed); err != nil || reviewed["host_id"] != original.HostID || reviewed["endpoint"] != target.Endpoint ||
-		reviewed["group_membership"] != string(tier2LinkGroupPolicyRequired) || reviewed["group_policy_revision"] != float64(target.GroupRevision) {
+		reviewed["group_membership"] != string(tier2LinkGroupPolicyRequired) || reviewed["group_policy_revision"] != float64(target.GroupRevision+1) {
 		t.Fatalf("wrong reviewed enrollment subject: %s, %v", subject.Body, err)
 	}
 	current.ID = strings.Repeat("b", 64)
@@ -392,5 +392,38 @@ func TestTier2DormantLinkageRecoversCommittedReceiptAfterHandlerRestart(t *testi
 	var rows int
 	if err = db.QueryRow("SELECT count(*) FROM onboarding_dormant_pool_links").Scan(&rows); err != nil || rows != 1 {
 		t.Fatal(rows, err)
+	}
+}
+
+func TestDormantLinkStatusAuthenticatesAndReadsOnlyHistoricalScopeAfterRestart(t *testing.T) {
+	target, b := linkFixture()
+	target.GroupRevision = 99
+	h := b.linker(t, target)
+	out := admission.Tier2DormantPoolLink{Request: admission.Tier2DormantPoolLinkRequest{
+		Actor: target.Actor, GroupID: target.GroupID, GroupPolicyRevision: 42, Enrollment: target.Enrollment, Stock: b.pins,
+	}, RecordedAt: time.Unix(12, 0), AuditSequence: 1, NeedsPolicyReview: true}
+	reads := 0
+	h.history = func(context.Context) (admission.Tier2DormantPoolLink, bool, error) {
+		reads++
+		return out, true, nil
+	}
+	const request = `{"target":"target-1"}`
+	if w := linkSend(h.Status, http.MethodPost, request, target.Actor, "https://bad.test", true); w.Code != 403 || reads != 0 {
+		t.Fatalf("wrong origin reached history: %d", w.Code)
+	}
+	if w := linkAuthorized(h.Status, `{"target":"target-1","confirm":true}`); w.Code != 400 || reads != 0 {
+		t.Fatalf("status accepted extra scope: %d", w.Code)
+	}
+	w := linkAuthorized(h.Status, request)
+	var receipt tier2LinkReceipt
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &receipt) != nil || receipt.Status != "historical_dormant_link" ||
+		receipt.HostID != target.Enrollment.HostID || receipt.GroupPolicyRevision != 42 ||
+		receipt.Repository != b.pins.RepositoryID || receipt.Pool != b.pins.PoolID || !receipt.RecordedAt.Equal(out.RecordedAt) ||
+		b.commit != 0 || b.stock != 0 || reads != 1 {
+		t.Fatalf("bad local history: %d %s", w.Code, w.Body)
+	}
+	out.Request.Enrollment.HostID = "other-host"
+	if w := linkAuthorized(h.Status, request); w.Code != 409 || b.commit != 0 || b.stock != 0 {
+		t.Fatalf("foreign history: %d %s", w.Code, w.Body)
 	}
 }

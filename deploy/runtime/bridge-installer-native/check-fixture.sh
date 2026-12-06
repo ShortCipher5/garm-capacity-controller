@@ -32,10 +32,19 @@ cat > config.h <<'CONFIG'
 #define PACKAGE_RELEASE "synthetic-only"
 #define ADMINDIR "/nonexistent/garm-synthetic"
 CONFIG
-cc -DGARM_BRIDGE_PRESTATE_STAGE -I. -Ilib -Ilib/compat -c lib/dpkg/dbmodify.c -o ../dbmodify.o
-cc -DGARM_BRIDGE_PRESTATE_STAGE -I. -Ilib -Ilib/compat -Isrc/main -Isrc/common -c src/main/main.c -o ../main.o
+cc -O2 -ffunction-sections -fdata-sections -DGARM_BRIDGE_PRESTATE_STAGE -I. -Ilib -Ilib/compat -c lib/dpkg/dbmodify.c -o ../dbmodify.o
+cc -O2 -ffunction-sections -fdata-sections -DGARM_BRIDGE_PRESTATE_STAGE -I. -Ilib -Ilib/compat -Isrc/main -Isrc/common -c src/main/main.c -o ../main.o
+cc -O2 -ffunction-sections -fdata-sections -DGARM_BRIDGE_PRESTATE_STAGE -I. -Ilib -Ilib/compat -c lib/dpkg/trigdeferred.c -o ../trigdeferred.o
+cat > synthetic-native-entry.c <<'SOURCE'
+#include <config.h>
+#include <dpkg/dpkg-db.h>
+#include <dpkg/trigdeferred.h>
+void garm_fixture_call_native_db_open(void) { (void)modstatdb_open(msdbrw_write); }
+void garm_fixture_call_native_trigger_start(void) { (void)trigdef_update_start(TDUF_WRITE); }
+SOURCE
+cc -I. -Ilib -Ilib/compat -c synthetic-native-entry.c -o ../synthetic-native-entry.o
 cd ..
-# Compile the standalone guard and fixture. No Debian installer, dpkg, or package
+# Link only the isolated descriptor-adoption sections, not a package tool. No Debian installer, dpkg, or package
 # tool executes; any file writes below are disposable synthetic fixtures.
-cc -std=c11 -O2 -Wall -Wextra -Werror "$here/prestate-guard.c" "$here/prestate-guard-fixture.c" -lcrypto -o guard-fixture
+cc -std=c11 -O2 -Wall -Wextra -Werror "$here/prestate-guard.c" "$here/prestate-guard-fixture.c" dbmodify.o trigdeferred.o synthetic-native-entry.o -Wl,--gc-sections -lcrypto -o guard-fixture
 ./guard-fixture

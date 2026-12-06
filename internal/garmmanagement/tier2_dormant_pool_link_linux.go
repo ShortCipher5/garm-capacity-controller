@@ -38,6 +38,46 @@ func (l *Tier2DormantPoolLinker) ReviewStockPins(ctx context.Context) (admission
 	return p, err
 }
 
+// ReviewStockObservation returns the exact disabled-pool pins and the
+// independently observed stock time; it does not use the local receipt clock.
+// The result remains a scoped observation, not placement or write authority.
+func (l *Tier2DormantPoolLinker) ReviewStockObservation(ctx context.Context) (admission.Tier2LinkStockPins, time.Time, error) {
+	return l.observe(ctx)
+}
+
+func (l *Tier2DormantPoolLinker) matchesLink(in admission.Tier2DormantPoolLinkRequest) bool {
+	r := l.reviewer
+	return in.Enrollment == l.target && in.Stock.ProviderName == l.provider &&
+		in.Stock.RegistrationID == r.originRequestID && in.Stock.StageID == r.stage.RequestID &&
+		in.Stock.RepositoryID == r.stage.RepositoryID && in.Stock.PoolID == r.stage.PoolID &&
+		in.Stock.ForgeEndpoint == r.stage.ForgeEndpoint
+}
+
+// StageDormantGroup takes separately authenticated confirmation of the exact
+// original local link and current reviewed group revision. The only possible
+// effect is an inert local staging receipt. Fresh writes require the actual
+// upstream disabled observation; historical exact retries need no source I/O.
+func (l *Tier2DormantPoolLinker) StageDormantGroup(ctx context.Context, actor string, in admission.Tier2DormantGroupMembershipRequest) (admission.Tier2DormantGroupMembership, error) {
+	var none admission.Tier2DormantGroupMembership
+	if l == nil || l.store == nil || l.reviewer == nil || ctx == nil || ctx.Err() != nil || actor == "" {
+		return none, admission.ErrTier2LinkManual
+	}
+	if actor != in.Link.Actor || !l.matchesLink(in.Link) {
+		return none, admission.ErrTier2LinkConflict
+	}
+	if prior, found, err := l.store.LookupTier2DormantGroupMembership(ctx, in); err != nil || found {
+		return prior, err
+	}
+	pins, observed, err := l.ReviewStockObservation(ctx)
+	if err != nil {
+		return none, err
+	}
+	if pins != in.Link.Stock {
+		return none, admission.ErrTier2LinkConflict
+	}
+	return l.store.StageTier2DormantGroupMembership(ctx, in, observed)
+}
+
 // Commit takes actor from the authenticated admin boundary; JSON may not
 // impersonate the actor. Identical retries can read historical acknowledgment
 // without contacting GARM, but no historical result attests current state.
@@ -46,9 +86,7 @@ func (l *Tier2DormantPoolLinker) Commit(ctx context.Context, actor string, in ad
 		return admission.Tier2DormantPoolLink{}, admission.ErrTier2LinkManual
 	}
 	in.Actor = actor
-	r := l.reviewer
-	if in.Enrollment != l.target || in.Stock.ProviderName != l.provider || in.Stock.RegistrationID != r.originRequestID || in.Stock.StageID != r.stage.RequestID ||
-		in.Stock.RepositoryID != r.stage.RepositoryID || in.Stock.PoolID != r.stage.PoolID || in.Stock.ForgeEndpoint != r.stage.ForgeEndpoint {
+	if !l.matchesLink(in) {
 		return admission.Tier2DormantPoolLink{}, admission.ErrTier2LinkConflict
 	}
 	if previous, found, err := l.store.LookupTier2DormantPoolLink(ctx, in); err != nil || found {

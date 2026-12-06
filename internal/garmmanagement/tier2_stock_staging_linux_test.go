@@ -3,23 +3,25 @@
 package garmmanagement
 
 import (
+	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 )
 
 func TestReviewedTier2StockStageReusesExactAckWithoutAnotherPost(t *testing.T) {
-	for _, tc := range []string{"exact", "identity changes after review", "original POST unreadable"} {
+	for _, tc := range []string{"exact", "identity changes after review", "original POST unreadable", "enrollment revoked after reservation"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx := t.Context()
 			writer, j, client, f, path := stageSetup(t, false, true)
-			f.templateID, f.stockRegistration = 12, true
+			f.templateID, f.stockRegistration, f.stockReadToken = 12, true, "private-stage-read-fixture"
 			if tc == "original POST unreadable" {
 				f.postStatus = 504
 			}
 			readClient, err := garmapi.NewManagement(garmapi.ManagementConfig{
-				Endpoint: f.endpoint, Token: "private-stage-fixture-token", Trust: f.trust,
+				Endpoint: f.endpoint, Token: f.stockReadToken, Trust: f.trust,
 				Providers: []string{"capacity"}, RepositoryIDs: []string{repoID},
 			})
 			if err != nil {
@@ -44,12 +46,41 @@ func TestReviewedTier2StockStageReusesExactAckWithoutAnotherPost(t *testing.T) {
 			if _, err := writer.registerRepositoryOrigin(ctx, origin, github, fixture); err != nil {
 				t.Fatal(err)
 			}
+			if r, stage, err := s.PreactivationForReceipt(ctx); r != nil || stage != (DisabledPoolStageScope{}) || !errors.Is(err, ErrTier2StockStageUnavailable) {
+				t.Fatalf("confirmed repository without stage produced a reviewer: %+v, %v", stage, err)
+			}
 			review, err := s.Review(ctx)
 			if err != nil || review.Summary().RepositoryID != repoID || review.Summary().StageID == "" {
 				t.Fatalf("review %+v %v", review.Summary(), err)
 			}
 			if tc == "identity changes after review" {
 				drift.Store(calls.Load() + 1)
+			}
+			if tc == "enrollment revoked after reservation" {
+				if _, err := s.StageWithEnrollmentGuard(ctx, review, nil); !errors.Is(err, ErrTier2StockStageUnavailable) {
+					t.Fatalf("missing enrollment guard was accepted: %v", err)
+				}
+				beforeSourceChecks, guardCalls := calls.Load(), 0
+				var stageReads atomic.Int32
+				f.afterStageRepoRead = func() { stageReads.Add(1) }
+				_, err := s.StageWithEnrollmentGuard(ctx, review, func(check context.Context) error {
+					guardCalls++
+					pending, err := j.Pending(check)
+					if err != nil || len(pending) != 1 || pending[0].RequestID != review.Summary().StageID || f.posts != 0 {
+						t.Fatalf("guard is not at the reserved before-POST boundary: %+v %v (%d posts)", pending, err, f.posts)
+					}
+					if calls.Load() <= beforeSourceChecks || stageReads.Load() != 2 {
+						t.Fatalf("guard ran before the final transport GET: %d writer repository reads", stageReads.Load())
+					}
+					return errors.New("fixture enrollment was revoked during the final repository GET")
+				})
+				if !errors.Is(err, garmapi.ErrManagementNotDispatched) || f.posts != 0 || guardCalls != 1 {
+					t.Fatal("failed enrollment guard did not prevent physical dispatch", err, f.posts, guardCalls)
+				}
+				if _, err := s.StageWithEnrollmentGuard(ctx, review, func(context.Context) error { t.Fatal("rejected review reused"); return nil }); !errors.Is(err, ErrRequestConflict) || f.posts != 0 {
+					t.Fatal("rejected reservation reopened staging authority", err, f.posts)
+				}
+				return
 			}
 			pool, err := s.Stage(ctx, review)
 			switch tc {
@@ -67,6 +98,9 @@ func TestReviewedTier2StockStageReusesExactAckWithoutAnotherPost(t *testing.T) {
 				}
 				if _, receiptErr := s.Receipt(ctx); !errors.Is(receiptErr, ErrTier2StockStageUnavailable) {
 					t.Fatal("unproven original acknowledgement returned", receiptErr)
+				}
+				if r, stage, err := s.PreactivationForReceipt(ctx); r != nil || stage != (DisabledPoolStageScope{}) || !errors.Is(err, ErrTier2StockStageUnavailable) {
+					t.Fatalf("unknown pool acknowledgement produced a reviewer: %+v, %v", stage, err)
 				}
 				return
 			}
@@ -93,6 +127,20 @@ func TestReviewedTier2StockStageReusesExactAckWithoutAnotherPost(t *testing.T) {
 			got, err := restarted.Receipt(ctx)
 			if err != nil || got != pool || f.posts != 1 {
 				t.Fatalf("restart receipt %+v %v (%d posts)", got, err, f.posts)
+			}
+			priorReads, priorGets, priorPosts, priorGitHub := f.reads, f.gets, f.posts, calls.Load()
+			r, stage, err := restarted.PreactivationForReceipt(ctx)
+			want := DisabledPoolStageScope{RequestID: pool.RequestID, RepositoryID: repoID, PoolID: poolID, ForgeEndpoint: origin.ForgeEndpoint}
+			if err != nil || stage != want || r == nil || r.manager != reader || r.originRequestID != origin.key() || r.stage != want || r.github != github {
+				t.Fatalf("restart reviewer escaped the exact original receipt or read-only identity: %+v, %v", stage, err)
+			}
+			if f.reads != priorReads || f.gets != priorGets || f.posts != priorPosts || calls.Load() != priorGitHub {
+				t.Fatal("local reviewer construction performed upstream I/O")
+			}
+			if _, err := r.Review(ctx); err == nil {
+				// The fixture pool advertises a different forge than the
+				// acknowledged repository. Construction cannot qualify it.
+				t.Fatal("a local receipt bypassed fresh forge verification")
 			}
 			if _, err := restarted.Review(ctx); !errors.Is(err, ErrTier2StockStageUnavailable) || f.posts != 1 {
 				t.Fatalf("spent scope offered another staging review: %v (%d posts)", err, f.posts)

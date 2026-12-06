@@ -271,12 +271,35 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 					cleanup()
 					return nil, noop, adminview.ErrConfiguration
 				}
+				if stage := config.Tier2StockStage; stage.DormantGroup != nil {
+					pin, _ := tier2StockStagePin(config)
+					scope := tier2StockStageGroupScope(stage, pin)
+					if store.InitializeTier2DormantGroupStaging(context.Background()) != nil ||
+						handler.ConfigureGuidedDormantLinkageFromStage(scope, pin.Endpoint, pin.StoragePool, stage.OriginRequestID, runtime.stager) != nil ||
+						handler.ConfigureGuidedDormantGroupFromStage(scope, pin.Endpoint, pin.StoragePool, stage.OriginRequestID, runtime.stager) != nil {
+						cleanup()
+						return nil, noop, adminview.ErrConfiguration
+					}
+				}
 			}
 			if scope := config.IncusOnboarding.DormantLinkage; scope != nil {
 				target := config.IncusOnboarding.Targets[scope.CredentialRef]
-				if err := handler.ConfigureGuidedDormantLinkage(*scope, target.Endpoint, target.StoragePool); err != nil {
+				if err := handler.ConfigureGuidedDormantLinkage(*scope, target.Endpoint, target.StoragePool, *config.GarmManagement.RepositoryPreactivationOriginRequestID); err != nil {
 					cleanup()
 					return nil, noop, err
+				}
+				stock := config.GarmManagement
+				stage := stock.DisabledPoolStageReview
+				exact := admission.Tier2DormantGroupScope{
+					Actor: scope.Actor, HostID: scope.HostID, ConnectionID: scope.ConnectionID, GroupID: scope.GroupID,
+					RegistrationID: *stock.RepositoryPreactivationOriginRequestID, StageID: stage.RequestID,
+					RepositoryID: stage.RepositoryID, PoolID: stage.PoolID, ProviderName: scope.Provider, ForgeEndpoint: stage.ForgeEndpoint,
+					ExpectedEndpoint: target.Endpoint, ExpectedProject: scope.Project,
+				}
+				if store.InitializeTier2DormantGroupStaging(context.Background()) != nil ||
+					handler.ConfigureGuidedDormantGroup(*scope, target.StoragePool, exact) != nil {
+					cleanup()
+					return nil, noop, adminview.ErrConfiguration
 				}
 			}
 		}

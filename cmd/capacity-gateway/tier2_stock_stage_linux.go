@@ -23,17 +23,24 @@ import (
 // Configuring this separate lane commissions exactly one stock disabled-pool
 // staging capability for an already acknowledged repository. It cannot grant
 // general management writes, provider creation, repository adoption, or placement.
+type tier2StockDormantGroupConfig struct {
+	ConnectionID string `json:"connection_id"`
+	GroupID      string `json:"group_id"`
+	Actor        string `json:"management_actor"`
+}
+
 type tier2StockStageConfiguration struct {
-	TargetID         string                   `json:"target_id"`
-	HostID           string                   `json:"host_id"`
-	CredentialRef    string                   `json:"credential_ref"`
-	OriginRequestID  string                   `json:"origin_request_id"`
-	RepositoryID     string                   `json:"repository_id"`
-	ForgeEndpoint    string                   `json:"forge_endpoint"`
-	Spec             garmapi.DisabledPoolSpec `json:"spec"`
-	WriterTokenFile  string                   `json:"writer_token_file"`
-	WriterTLS        securefiles.TLSFiles     `json:"writer_tls"`
-	ServerLeafSHA256 string                   `json:"server_leaf_sha256"`
+	TargetID         string                        `json:"target_id"`
+	HostID           string                        `json:"host_id"`
+	CredentialRef    string                        `json:"credential_ref"`
+	OriginRequestID  string                        `json:"origin_request_id"`
+	RepositoryID     string                        `json:"repository_id"`
+	ForgeEndpoint    string                        `json:"forge_endpoint"`
+	Spec             garmapi.DisabledPoolSpec      `json:"spec"`
+	WriterTokenFile  string                        `json:"writer_token_file"`
+	WriterTLS        securefiles.TLSFiles          `json:"writer_tls"`
+	ServerLeafSHA256 string                        `json:"server_leaf_sha256"`
+	DormantGroup     *tier2StockDormantGroupConfig `json:"dormant_group,omitempty"`
 }
 
 func tier2StockStagePin(a *adminConfiguration) (admission.Tier2StockStageTargetPin, bool) {
@@ -70,7 +77,20 @@ func tier2StockStagePin(a *adminConfiguration) (admission.Tier2StockStageTargetP
 	}
 	pin := admission.Tier2StockStageTargetPin{HostID: c.HostID, CredentialRef: c.CredentialRef, Endpoint: target.Endpoint,
 		Project: target.Project, StoragePool: target.StoragePool, DaemonSPKISHA256: target.ServerKeySHA256}
+	if c.DormantGroup != nil &&
+		(o.DormantLinkage != nil || !tier2StockStageGroupScope(c, pin).Valid()) {
+		return empty, false
+	}
 	return pin, pin.Valid()
+}
+
+func tier2StockStageGroupScope(c *tier2StockStageConfiguration, pin admission.Tier2StockStageTargetPin) adminview.GuidedDormantLinkageScope {
+	g := c.DormantGroup
+	return adminview.GuidedDormantLinkageScope{
+		TargetID: c.TargetID, HostID: c.HostID, ConnectionID: g.ConnectionID, CredentialRef: c.CredentialRef,
+		Project: pin.Project, Provider: c.Spec.ProviderName, Actor: g.Actor, GroupID: g.GroupID,
+		// Dynamic group evidence loads current policy at review, never from config.
+	}
 }
 
 func canonicalTier2StageHex(s string) bool {

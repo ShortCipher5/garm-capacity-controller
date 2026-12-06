@@ -131,14 +131,31 @@ func (s *ReviewedTier2StockStager) Review(ctx context.Context) (Tier2StockStageR
 	return Tier2StockStageReview{s, origin, Tier2StockStageSummary{
 		RepositoryID: s.scope.RepositoryID, StageID: s.stageID, ProviderName: s.scope.Spec.ProviderName, ForgeEndpoint: s.scope.ForgeEndpoint,
 		RepositoryFingerprint: repo.Fingerprint, SpecFingerprint: garmapi.DisabledPoolSpecFingerprint(s.scope.Spec),
-		ExpiresAt: time.Now().UTC().Add(2 * time.Minute),
+		ExpiresAt: time.Now().Add(2 * time.Minute),
 	}}, nil
 }
 
-// Stage spends the exact server-held review after a separate explicit operator
-// confirmation. The original pool UUID response is journalled before readback.
-// Exact historical replay reports that immutable receipt, not current state.
+// Stage is the plain staging primitive. Any route that derives its authority
+// from live enrollment must instead call StageWithEnrollmentGuard.
 func (s *ReviewedTier2StockStager) Stage(ctx context.Context, review Tier2StockStageReview) (StagedPool, error) {
+	return s.stage(ctx, review, nil)
+}
+
+// StageWithEnrollmentGuard spends the exact server-held review after separate
+// explicit operator confirmation. The guard must recheck the exact retained
+// enrollment. A new dispatch calls it after final source identity verification
+// and the transport’s final repository GET, with the journal intent reserved.
+// This local check cannot make the
+// remote stock POST atomic with local revocation. Exact historical replay
+// returns the retained receipt without calling the guard or sending the POST.
+func (s *ReviewedTier2StockStager) StageWithEnrollmentGuard(ctx context.Context, review Tier2StockStageReview, guard func(context.Context) error) (StagedPool, error) {
+	if guard == nil {
+		return StagedPool{}, ErrTier2StockStageUnavailable
+	}
+	return s.stage(ctx, review, guard)
+}
+
+func (s *ReviewedTier2StockStager) stage(ctx context.Context, review Tier2StockStageReview, guard func(context.Context) error) (StagedPool, error) {
 	if s == nil || ctx == nil || ctx.Err() != nil || review.owner != s || !time.Now().Before(review.summary.ExpiresAt) {
 		return StagedPool{}, ErrTier2StockStageUnavailable
 	}
@@ -149,6 +166,9 @@ func (s *ReviewedTier2StockStager) Stage(ctx context.Context, review Tier2StockS
 		if err != nil || o != review.origin || !reviewRegistrationOrigin(ctx, s.github, o.Scope) || !s.stockOriginal(ctx, o) ||
 			!reviewRegistrationOrigin(ctx, s.github, o.Scope) || !s.manager.journal.overviewReadPathMatches() {
 			return ErrTier2StockStageUnavailable
+		}
+		if guard != nil {
+			return guard(ctx)
 		}
 		return nil
 	}
@@ -204,4 +224,24 @@ func (s *ReviewedTier2StockStager) Receipt(ctx context.Context) (StagedPool, err
 		return StagedPool{}, ErrTier2StockStageUnavailable
 	}
 	return verified.stage, nil
+}
+
+// PreactivationForReceipt derives a read-only reviewer from the original,
+// locally confirmed creation receipt. The browser cannot choose a pool UUID.
+// The returned reviewer must still re-observe exact stock and GitHub state
+// before any later linkage review; this constructor does no upstream I/O.
+func (s *ReviewedTier2StockStager) PreactivationForReceipt(ctx context.Context) (*RepositoryPreactivationReviewer, DisabledPoolStageScope, error) {
+	stage, err := s.Receipt(ctx)
+	if err != nil {
+		return nil, DisabledPoolStageScope{}, err
+	}
+	scope := DisabledPoolStageScope{
+		RequestID: stage.RequestID, RepositoryID: stage.RepositoryID,
+		PoolID: stage.PoolID, ForgeEndpoint: s.scope.ForgeEndpoint,
+	}
+	reviewer, err := NewRepositoryPreactivationReviewer(s.reader, s.scope.OriginRequestID, scope, s.github)
+	if err != nil {
+		return nil, DisabledPoolStageScope{}, ErrTier2StockStageUnavailable
+	}
+	return reviewer, scope, nil
 }

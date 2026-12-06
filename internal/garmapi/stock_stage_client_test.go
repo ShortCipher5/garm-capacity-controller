@@ -51,7 +51,7 @@ func TestSingleStockStageCapabilityRejectsAllOtherWritesBeforeNetwork(t *testing
 			t.Fatalf("template drift: %v", err)
 		}
 	}
-	if _, err := c.PostDisabledRepoPool(ctx, foreign, digest, spec); !errors.Is(err, ErrManagementUnsafe) {
+	if _, err := c.PostDisabledRepoPoolGuarded(ctx, foreign, digest, spec, func(context.Context) error { return nil }); !errors.Is(err, ErrManagementUnsafe) {
 		t.Fatalf("repository drift: %v", err)
 	}
 	if attempts.Load() != 0 {
@@ -61,5 +61,48 @@ func TestSingleStockStageCapabilityRejectsAllOtherWritesBeforeNetwork(t *testing
 	other.AllowWrites = true
 	if _, err := NewStockPoolStageClient(other, spec); !errors.Is(err, ErrManagementUnsafe) {
 		t.Fatal("constructor admitted broad management grant")
+	}
+}
+
+func TestStockStageGuardRunsAfterFinalRepositoryRead(t *testing.T) {
+	repo := "00000000-0000-4000-8000-000000000123"
+	var reads, posts atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && r.URL.Path == "/api/v1/repositories/"+repo {
+			reads.Add(1)
+			_, _ = w.Write([]byte(`{"id":"` + repo + `","owner":"fixture","name":"known","pool_balancing_type":"roundrobin"}`))
+			return
+		}
+		posts.Add(1)
+		w.WriteHeader(503)
+	}))
+	defer server.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	config := ManagementConfig{Endpoint: server.URL, Token: "synthetic", Trust: &tls.Config{RootCAs: roots}, Providers: []string{"capacity"}, RepositoryIDs: []string{repo}}
+	spec := DisabledPoolSpec{ProviderName: "capacity", MaxRunners: 2, Image: "exact", Flavor: "small", Arch: "amd64", Tags: []string{"reviewed"}, TemplateID: 7}
+	c, err := NewStockPoolStageClient(config, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx := context.Background()
+	r, err := c.Repository(ctx, repo)
+	if err != nil || reads.Load() != 1 {
+		t.Fatalf("read: %v %d", err, reads.Load())
+	}
+	if _, err = c.PostDisabledRepoPool(ctx, repo, r.Fingerprint, spec); !errors.Is(err, ErrManagementNotDispatched) || reads.Load() != 1 {
+		t.Fatalf("dedicated stage accepted unguarded operation: %v", err)
+	}
+	calls := 0
+	_, err = c.PostDisabledRepoPoolGuarded(ctx, repo, r.Fingerprint, spec, func(context.Context) error {
+		calls++
+		if reads.Load() != 2 {
+			t.Fatal("last stock read did not finish before the guard")
+		}
+		return ErrManagementUnsafe
+	})
+	if !errors.Is(err, ErrManagementNotDispatched) || calls != 1 || posts.Load() != 0 {
+		t.Fatalf("revoked no-dispatch check: error=%v guards=%d posts=%d", err, calls, posts.Load())
 	}
 }

@@ -445,10 +445,11 @@ const linkScope = {
   pool:"22222222-2222-4222-8222-222222222222",
   group:"33333333-3333-4333-8333-333333333333",
 };
+const linkGroupRevision = 19;
 const enrolledHost = {host_id:"enrolled-stock-host",endpoint:"https://192.0.2.45:8443"};
 const reviewedLink = (extra={}) => ({
   target:"testhost",status:"reviewed_dormant_only",review_token:linkReviewToken,
-  expires_at:new Date(Date.now()+60000).toISOString(),...linkScope,...enrolledHost,...extra,
+  expires_at:new Date(Date.now()+60000).toISOString(),...linkScope,...enrolledHost,group_policy_revision:linkGroupRevision,...extra,
 });
 async function useLinkManagement(panel, action) {
   await panel.getByLabel("Link management token",{exact:true}).fill(linkCredential);
@@ -470,7 +471,7 @@ for (const needsPolicyReview of [true,false]) {
       expect(request.headers().authorization).toBe("Bearer "+linkCredential);
       requests.push(request.postDataJSON());
       if (request.url().endsWith("/review"))return route.fulfill({json:reviewedLink({actor:"never-show-this-actor"})});
-      return route.fulfill({json:{target:"testhost",...linkScope,status:"historical_dormant_link",
+      return route.fulfill({json:{target:"testhost",...linkScope,...enrolledHost,group_policy_revision:linkGroupRevision,status:"historical_dormant_link",
         recorded_at:new Date().toISOString(),needs_policy_review:needsPolicyReview,
         binding:"never-show-this-binding"}});
     });
@@ -505,7 +506,7 @@ for (const needsPolicyReview of [true,false]) {
 }
 
 test("Add Server discards foreign or expired link reviews and does not repeat an uncertain confirmation",async({page})=>{
-  let reviews=0, confirmations=0;
+  let reviews=0, confirmations=0, history=0;
   await page.route("**/admin/api/v1/incus-setup",route=>route.fulfill({json:{targets:[
     {...target,dormant_linkage_target:"testhost"},{...target,target_id:"other"}]}}));
   await page.route("**/admin/api/v1/incus-setup/link/*",route=>{
@@ -517,6 +518,12 @@ test("Add Server discards foreign or expired link reviews and does not repeat an
       return route.abort();
     }
     expect(request.postDataJSON()).toEqual({target:"testhost"});
+    if (request.url().endsWith("/status")) {
+      if (++history===1) return route.fulfill({status:409,json:{status:"no_verified_link_receipt_hold"}});
+      return route.fulfill({json:{target:"testhost",...linkScope,...enrolledHost,
+        status:"historical_dormant_link",recorded_at:new Date().toISOString(),needs_policy_review:false,
+        group_policy_revision:history===2?linkGroupRevision+1:linkGroupRevision}});
+    }
     reviews++;
     return route.fulfill({json:reviews===1?reviewedLink({target:"other"}):
       reviews===2?reviewedLink({expires_at:new Date(Date.now()-1000).toISOString()}):reviewedLink()});
@@ -546,7 +553,15 @@ test("Add Server discards foreign or expired link reviews and does not repeat an
   await expect(link).toHaveCount(0);
   await setup.getByLabel("Incus setup target").selectOption("testhost");
   await expect(link.getByRole("status")).toContainText("No retry was sent.");
-  expect([reviews,confirmations]).toEqual([4,1]);
+  for(let i=0;i<2;i++){
+    await useLinkManagement(link,"Check historical dormant link without recording");
+    await expect(link.getByText(/No matching historical dormant link receipt/)).toBeVisible();
+    await expect(confirm).toHaveCount(0);
+  }
+  await useLinkManagement(link,"Check historical dormant link without recording");
+  await expect(link.getByText(/Historical dormant link recorded. This is not current membership or a confirmation retry/)).toBeVisible();
+  await expect(confirm).toHaveCount(0);
+  expect([reviews,confirmations,history]).toEqual([4,1,3]);
 });
 
 const bridgeDigest="e".repeat(64);
@@ -699,4 +714,58 @@ test("Add Server stages only reviewed disabled Stock pool and recovers without c
   expect(calls).toEqual([["review",{target:"testhost"}],
     ["confirm",{target:"testhost",review_token:stageToken,confirm:true}],
     ...Array.from({length:3},()=>["status",{target:"testhost"}])]);
+});
+
+test("Add Server confirms only exact inactive group intent and recovers via historical read",async({page})=>{
+  const exact={target:"testhost",host_id:"enrolled-stock",repository:"11111111-1111-4111-8111-111111111111",
+    provider:"stock-incus",pool:"22222222-2222-4222-8222-222222222222",group:"33333333-3333-4333-8333-333333333333",
+    group_policy_revision:37,activation_allowed:false};
+  const reviewToken="e".repeat(64), management="c".repeat(64), calls=[];
+  let advertised="other", reviews=0, checks=0;
+  await page.route("**/admin/api/v1/incus-setup",route=>{
+    expect(route.request().headers().authorization).toBe("Bearer "+token);
+    expect(route.request().method()).toBe("GET");
+    return route.fulfill({json:{targets:[{...target,group_stage_target:advertised}]}});
+  });
+  await page.route("**/admin/api/v1/incus-setup/group-stage/*",route=>{
+    const request=route.request(), action=new URL(request.url()).pathname.split("/").at(-1);
+    expect(request.method()).toBe("POST");
+    expect(request.headers().authorization).toBe("Bearer "+management);
+    calls.push([action,request.postDataJSON()]);
+    if(action==="review")return route.fulfill({json:{...exact,
+      activation_allowed:++reviews===1,status:"reviewed_inactive_group_only",
+      review_token:reviewToken,expires_at:new Date(Date.now()+60_000).toISOString()}});
+    if(action==="confirm")return route.abort();
+    return route.fulfill({json:{...exact,group_policy_revision:++checks===1?38:37,status:"historical_inactive_group_stage"}});
+  });
+  const setup=await open(page), panel=setup.getByRole("region",{name:"Inactive group intent"});
+  await expect(panel).toHaveCount(0);
+  advertised="testhost";
+  await setup.getByLabel("Incus setup token").fill(token);
+  await setup.getByRole("button",{name:"Load targets and installation status"}).click();
+  await expect(panel).toBeVisible();
+  const secret=panel.getByLabel("Group intent management token");
+  await expect(secret).toHaveValue("");
+  const use=async name=>{await secret.fill(management);await panel.getByRole("button",{name,exact:true}).click();await expect(secret).toHaveValue("");};
+  const record=panel.getByRole("button",{name:"Record reviewed inactive group intent"});
+  await use("Review inactive group intent");
+  await expect(panel.getByText(/No exact inactive group intent review/)).toBeVisible();
+  await expect(record).toHaveCount(0);
+  await use("Review inactive group intent");
+  for(const value of [exact.repository,exact.pool,exact.provider,exact.group,exact.host_id,"37"])
+    await expect(panel.getByText(value,{exact:true})).toBeVisible();
+  await expect(panel).not.toContainText(reviewToken);
+  await expect(record).toBeDisabled();
+  await panel.getByRole("checkbox").check();
+  await use("Record reviewed inactive group intent");
+  await expect(panel.getByText(/Group intent held for read-only recovery/)).toBeVisible();
+  await expect(record).toHaveCount(0);
+  await use("Check historical group intent without recording");
+  await expect(panel.getByText(/No matching historical group intent/)).toBeVisible();
+  await expect(record).toHaveCount(0);
+  await use("Check historical group intent without recording");
+  await expect(panel.getByText(/Historical inactive group intent recorded. This is not active membership/)).toBeVisible();
+  expect(calls).toEqual([["review",{target:"testhost"}],["review",{target:"testhost"}],
+    ["confirm",{target:"testhost",review_token:reviewToken,confirm:true}],
+    ["status",{target:"testhost"}],["status",{target:"testhost"}]]);
 });
