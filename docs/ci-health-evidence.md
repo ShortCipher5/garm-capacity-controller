@@ -42,14 +42,10 @@ prove archive provenance or prove that it covers all upstream tests.
 
 ## What remains unavailable
 
-- **Verified live job-to-resource attribution.** There is no live producer for
-  the required initial stock binding, the matching end-of-window evidence and
-  a qualified counter series covering that exact job on that incarnation.
-  An assigned GitHub runner, a GARM row and an Incus sample are each useful
-  evidence; their separate existence does not prove the join, and no
-  documented source proves the provider-origin join (see the capability
-  matrix above). Until one exists, the CI Health UI shows an explicit
-  unavailable state for per-job usage instead of numbers.
+- **Stock-only job-to-resource attribution.** The stock reads in the matrix
+  lack original-allocation and job-window evidence. The CI Health UI shows
+  unavailable for those readings. The guarded writer path below supplies its
+  own origin and window evidence when enrolled and qualified.
 - **Live per-test results.** The timing view does not obtain authorized report
   bytes or prove their producing job, attempt and reporter. Artifact metadata
   and an offline parser do not close that gap. The offline contract in
@@ -113,12 +109,15 @@ repositories must match enrolled Tier 1 repository, pool and provider routes.
 
 The writer shares the exact approved GitHub source with the timing collector.
 It derives managed GARM registration scopes and native counter clients from the
-active routes. The owner requires explicit counter custody and a qualified procfs
-descriptor. It opens collection after authoritative START and withdraws it on
+active routes. In the enrolled `capacity-native-domain` capsule configuration,
+set `control.enable_counter_custody` only for the qualified observer. The
+command requires independent retirement enrollment, sealed capsule authority
+and a qualified local procfs descriptor before it starts the owner listener.
+The owner opens collection after authoritative START and withdraws it on
 retirement or owner fencing. The writer verifies its own generation when
 committing a job observation and closes collection when the generation is lost.
-The active scaling gateway remains stateless. This path remains default-off
-pending exact installed capsule and real-job CPU/RAM qualification.
+The active scaling gateway remains stateless. This path stays default-off
+pending isolated real-job CPU/RAM qualification on the installed capsule.
 
 
 | Producer | Dashboard | Result |

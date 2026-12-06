@@ -93,8 +93,8 @@ func TestPhysicalRetirementRequiresZFSKernelAndStorageAbsenceAndReleasesOnce(t *
 	owner.mu.Lock()
 	owner.proofNotFound = true
 	owner.mu.Unlock()
-	if _, err := f.c.ReleaseGuardedRetired(ctx, f.auth, handle); err == nil {
-		t.Fatal("retirement proof endpoint 404 released the slot")
+	if _, err := f.c.ReleaseGuardedRetired(ctx, f.auth, handle); !errors.Is(err, ErrRetirementProofPending) {
+		t.Fatalf("retirement proof endpoint 404 did not hold the slot awaiting proof: %v", err)
 	}
 	if _, found, err := f.s.LookupGuardedOriginalStockRelease(ctx, f.auth, handle); err != nil || found {
 		t.Fatalf("proof 404 changed the release tombstone: found=%v err=%v", found, err)
@@ -195,8 +195,14 @@ func TestPhysicalRetirementRequiresZFSKernelAndStorageAbsenceAndReleasesOnce(t *
 	if _, err := f.s.ReleaseGuardedOriginalStockRunner(ctx, f.auth, handle, observeProof()); !errors.Is(err, admission.ErrStockAlreadyReleased) {
 		t.Fatalf("expected ErrStockAlreadyReleased on replayed proof, got %v", err)
 	}
+	owner.mu.Lock()
+	owner.proofNotFound = true
+	owner.mu.Unlock()
 	if _, err := f.c.ReleaseGuardedRetired(ctx, f.auth, handle); !errors.Is(err, admission.ErrStockAlreadyReleased) {
-		t.Fatalf("expected ErrStockAlreadyReleased on second ReleaseGuardedRetired, got %v", err)
+		t.Fatalf("repeat release with unavailable owner proof did not converge from the committed release: %v", err)
+	}
+	if _, err := f.c.ReleaseGuardedRetired(ctx, f.auth, handle, "wrong-group"); !errors.Is(err, admission.ErrStockRelease) {
+		t.Fatalf("repeat release accepted a mismatched group: %v", err)
 	}
 
 	// 5. LookupGuardedOriginalStockRelease converges across restart.

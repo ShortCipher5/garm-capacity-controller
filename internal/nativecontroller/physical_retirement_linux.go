@@ -19,6 +19,10 @@ import (
 // anchored original DELETE acceptance cannot be verified.
 var ErrRetirementCustodyHold = errors.New("installed DELETE custody unverified; hold original runner charge")
 
+// ErrRetirementProofPending means the original DELETE succeeded and its
+// custody was verified, but fresh physical disappearance remains unproved.
+var ErrRetirementProofPending = errors.New("original DELETE verified; physical retirement proof unavailable")
+
 // ObservePhysicalRetirement reads the challenge-bound physical retirement proof
 // (held cgroup removal, held PID-namespace termination, post-DELETE 404 absence,
 // and ZFS dataset/GUID absence with Freeing==0) from the pinned owner after
@@ -115,7 +119,7 @@ func (c *Coordinator) ObservePhysicalRetirement(ctx context.Context, authority a
 		if errors.Is(err, nativeretained.ErrUnqualifiedBackend) {
 			return nativeretained.PhysicalProofObservation{}, admission.ErrUnqualifiedStorageBackend
 		}
-		return nativeretained.PhysicalProofObservation{}, ErrUnknown
+		return nativeretained.PhysicalProofObservation{}, ErrRetirementProofPending
 	}
 	recheckHost, err := c.store.LookupHostBinding(ctx, c.binding.Spec.Host)
 	if err != nil || recheckHost.Sequence != hostBinding.Sequence || !recheckHost.Matches(measuredHost) || ctx.Err() != nil || !proofObs.Valid() {
@@ -126,14 +130,31 @@ func (c *Coordinator) ObservePhysicalRetirement(ctx context.Context, authority a
 
 // ReleaseGuardedRetired obtains fresh authenticated ZFS physical retirement
 // proof from the pinned owner and executes the one-time transactional ledger
-// release for (authority, handle, expectedGroupID). Duplicate release attempts
-// fail closed with admission.ErrStockAlreadyReleased.
+// release for (authority, handle, expectedGroupID). A verified existing release
+// converges from the durable record even when the owner can no longer prove
+// physical disappearance.
 func (c *Coordinator) ReleaseGuardedRetired(ctx context.Context, authority admission.StockProviderAuthority, handle stockhandle.Handle, expectedGroupID ...string) (admission.GuardedStockReleaseResult, error) {
 	if c == nil || c.store == nil || c.ownerEpoch == nil || ctx == nil || ctx.Err() != nil || handle.String() == "" {
 		return admission.GuardedStockReleaseResult{}, ErrConfiguration
 	}
 	if storeRefusedForNative(c.store) {
 		return admission.GuardedStockReleaseResult{}, ErrUnqualified
+	}
+	if len(expectedGroupID) > 1 {
+		return admission.GuardedStockReleaseResult{}, admission.ErrStockRelease
+	}
+	tombstone, released, err := c.store.LookupGuardedOriginalStockRelease(ctx, authority, handle)
+	if err != nil {
+		return admission.GuardedStockReleaseResult{}, err
+	}
+	if released {
+		if tombstone.OwnerIncarnation != c.ownerEpoch.OwnerIncarnation {
+			return admission.GuardedStockReleaseResult{}, admission.ErrNativeOwnerFence
+		}
+		if len(expectedGroupID) == 1 && expectedGroupID[0] != "" && expectedGroupID[0] != tombstone.GroupID {
+			return admission.GuardedStockReleaseResult{}, admission.ErrStockRelease
+		}
+		return admission.GuardedStockReleaseResult{}, admission.ErrStockAlreadyReleased
 	}
 	proof, err := c.ObservePhysicalRetirement(ctx, authority, handle)
 	if err != nil {

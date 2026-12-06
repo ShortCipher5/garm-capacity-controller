@@ -17,13 +17,17 @@ func (c *Client) CheckReportedPrivateAdminV2(ctx context.Context) error {
 		return ErrNative
 	}
 	raw, err := c.read(ctx, "/1.0")
-	if err != nil || checkReportedPrivateAdminV2(raw) != nil || ctx.Err() != nil {
+	if err != nil || checkReportedPrivateAdmin(raw, c.capsule != nil) != nil || ctx.Err() != nil {
 		return ErrNative
 	}
 	return nil
 }
 
 func checkReportedPrivateAdminV2(raw []byte) error {
+	return checkReportedPrivateAdmin(raw, false)
+}
+
+func checkReportedPrivateAdmin(raw []byte, mappedCapsule bool) error {
 	meta, err := syncMetadata(raw)
 	if err != nil {
 		return ErrNative
@@ -33,8 +37,16 @@ func checkReportedPrivateAdminV2(raw []byte) error {
 	user, ue := field[string](meta, "auth_user_name")
 	version, ve := field[string](meta, "api_version")
 	public, pe := field[bool](meta, "public")
+	// Stock Incus 6.0.4 authorizes a local Unix client by socket access. In
+	// the capsule its peer UID translation reports the unmapped host owner
+	// as the kernel overflow UID. The concrete capsule transport already
+	// verified private pathname access, process identity and confinement.
+	validUser := user == "root" || user == "uid=0"
+	if mappedCapsule {
+		validUser = user == "nobody" || user == "uid=65534"
+	}
 	if ae != nil || me != nil || ue != nil || ve != nil || pe != nil ||
-		auth != "trusted" || method != "unix" || (user != "root" && user != "uid=0") ||
+		auth != "trusted" || method != "unix" || !validUser ||
 		version != "1.0" || public {
 		return ErrNative
 	}

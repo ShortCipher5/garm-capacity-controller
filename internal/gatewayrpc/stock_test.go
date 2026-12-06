@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -73,6 +74,11 @@ func TestGuardedStockDeleteReportsHeldReasonWithoutAcknowledgingRelease(t *testi
 	if err := Decode(resp.Body, &result); err != nil || resp.StatusCode != http.StatusServiceUnavailable ||
 		result.BlockedReason != gateway.NativeStockBlockedPhysicalProof || result.OperatorAction != result.BlockedReason.OperatorAction() || result.OperatorAction == "" {
 		t.Fatalf("bad guarded hold response: status=%d reason=%q err=%v", resp.StatusCode, result.BlockedReason, err)
+	}
+	out, err := client.DeleteNativeStockProvider(t.Context(), NativeStockDeletionRequest{Controller: stock.authority.Controller, PoolID: stock.authority.PoolID, Handle: handle.String()})
+	var hold *NativeStockDeleteHold
+	if out.Outcome != "" || !errors.Is(err, ErrUnavailable) || !errors.As(err, &hold) || hold.Reason != gateway.NativeStockBlockedPhysicalProof {
+		t.Fatalf("client lost authenticated hold or confirmed a release: %+v %v", out, err)
 	}
 }
 

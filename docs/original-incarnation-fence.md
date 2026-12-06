@@ -1,6 +1,6 @@
 # Original-incarnation fence: installed ownership boundary and race-free first read
 
-Status: installed Tier 1 guarded architecture and stock Incus 6.0.4 blocker analysis. Write/scaling flags and runtime-lineage activation remain disabled by default.
+Tier 1 uses a dedicated guarded owner for stock Incus 6.0.4. Write and scaling flags remain off by default.
 
 ## 1. Installed ownership boundary trace
 
@@ -17,14 +17,14 @@ The installed Tier 1 path spans five explicit trust and custody boundaries:
    - Before any `CREATE`, `START`, or retirement step, binds or verifies the live owner's CSPRNG process commitment (`OwnerIncarnation` + `OwnerScopeSHA256`) in `guarded_native_owner_epochs` (and optional external `writeranchor` checkpoint custodian).
    - Sends `X-Garm-Native-Owner-Epoch` and `X-Garm-Native-Owner-Scope` on every HTTP operation and requires matching authenticated headers on every reply.
    - On **controller restart**, a reconnected controller resumes against the **same still-authoritative owner** only when the live owner answers a fresh 32-byte CSPRNG challenge on `/v1/native/owner-epoch` with the exact persisted `OwnerIncarnation`, `OwnerScopeSHA256`, and `NativeServerKey`. A restarted, replaced, or restored backup owner cannot reproduce the in-memory CSPRNG `OwnerIncarnation` (nor advance past a held/mismatched `writeranchor` epoch) and is denied while reservations stay charged.
-4. **Guarded Execution Owner (`cmd/capacity-native-domain` → `internal/nativecontrol.NewGuardedExecutionServer`):**
-   - Claims the single `nativeapi.Client` (`ClaimOwner` / `ClaimClient`), verifies four distinct role keys (`serverLeaf`, `claimLeaf`, `controllerClientLeaf`, `controllerServerLeaf`) with distinct local SPKIs, verifies `CheckReportedPrivateAdminV2` (`/1.0` over Unix root with `addresses == []` and no HTTPS/debug/metrics/cluster listeners), and mints its one-time CSPRNG `ownerEpoch` in memory.
+4. **Guarded Execution Owner (`cmd/capacity-native-domain` → `internal/nativecontrol.NewCustodyGuardedExecutionServer`):**
+   - Claims the single `nativeapi.Client` (`ClaimOwner` / `ClaimClient`), verifies four distinct role keys (`serverLeaf`, `claimLeaf`, `controllerClientLeaf`, `controllerServerLeaf`) with distinct local SPKIs, verifies `CheckReportedPrivateAdminV2` (`/1.0` over the verified private Unix peer with `addresses == []` and no HTTPS/debug/metrics/cluster listeners), and mints its one-time CSPRNG `ownerEpoch` in memory.
    - Serializes every managed Incus surface transition under `withManagedSurface` (`surfaceMu` + pre/post boundary and daemon identity checks).
    - Permanently latches `fenced = true` if the cgroup/namespace/storage boundary, Unix socket inode (`topologyLost`), `SO_PEERCRED` `(uid, gid, pid)`, `/proc/<pid>/starttime`, `pidfd` liveness, or private listener config ever becomes unavailable or drifts. Exclusivity is never claimed from a socket inode, endpoint config, role certificate, Go mutex, or route allowlist alone.
 5. **Private Incus 6.0.4 Daemon & Guest Kernel Objects (`internal/nativedomain` / `internal/nativecapsule`):**
    - Launched fresh once from a SHA256-verified root FD (`birth.json` `O_EXCL`) with no network listeners; guest PID1 pidfd, PID namespace FD (`PIDNamespaceInode`), cgroup2 directory FD (`CgroupInode`), and ZFS dataset GUID are held in kernel descriptors across `START`, drain, `STOP`, `DELETE`, and storage reclamation.
 
-## 2. Exact design for a race-free first read (and the stock Incus 6.0.4 blocker)
+## 2. Exact design for a race-free first read
 
 ### Why stock Incus 6.0.4 alone cannot prove `CREATE → physical UUID` to the ledger
 
@@ -40,13 +40,15 @@ Within the guarded owner (`executionOwner`), the single-owner interval is fenced
 2. **Compiled-spec + ZFS GUID stopped bracket:** Terminal `CREATE` observation and `VerifyStoppedQuota` verify stopped state, full compiled config/device/base-image equality (including the per-attempt bootstrap payload), `volatile.uuid`, and root-read ZFS `Dataset` + `DatasetGUID` bracketed by identical stopped instance reads.
 3. **Held kernel + running storage bracket:** `Start` re-verifies the stopped `ResourceID` + `DatasetGUID` under `withManagedSurface`; `ObserveGuestIncarnation` opens and holds kernel `pidfd`, `pidns` (`PIDNamespaceInode`), and `cgroup2` (`CgroupInode`) FDs while reading `volatile.uuid` and `volatile.uuid.generation` on **both** sides; `VerifyRunningStorage` re-verifies running `ResourceID`, `Generation`, live `VerifyRunning(pid)`, and ZFS `DatasetGUID` before minting the receipt.
 
-### Precise missing capability and owned-component requirement
+### Installed exclusive boundary
 
-- **Genuine code/upstream blocker (distinct from future isolated-host qualification):** Unmodified stock Incus 6.0.4 provides no daemon-authenticated `{create_operation_id → volatile.uuid, volatile.uuid.generation, dataset_guid}` receipt, and host-level capsule confinement (`cmd/capacity-native-domain --capsule-config`, `errConfinement`) remains gated until an owned component closes writer exclusion across the `CREATE → first read` interval.
-- **What an owned component must provide to lift the runtime gate:**
-  1. **Owned Incus creation receipt (preferred minimal daemon/patch contract):** Emit in `api.Operation.Metadata` (or a daemon-signed creation journal written inside the same `incusd` DB + ZFS creation transaction) the immutable tuple `{create_operation_id, instance_uuid, generation_uuid, storage_pool, dataset, dataset_guid}` assigned by that exact `POST /1.0/instances`, verified directly by `nativeapi` before `VerifyStoppedQuota`; **or**
-  2. **Qualified sealed capsule mount/network/PID confinement:** Complete qualification of the private capsule mount/user/PID/network namespace (`nativecapsule.Running` + `admin_socket` + `admin_routes` + `startup_listeners`) proving that the guarded `executionOwner` holds the sole file descriptor path capable of connecting to the private `incusd` socket from before `Birth` through retirement, with no host process outside the trusted TCB able to enter the namespace or mutate the delegated ZFS dataset.
-- Until one of those two owned capabilities is qualified and separately approved on an isolated disposable host (`docs/shared-cap-acceptance.md`), `RuntimeLineageBound()` and `errConfinement` remain fail-closed and write/scaling flags remain off by default.
+The [dedicated capsule](native-isolation-construction.md) establishes the
+private socket DAC, scoped ZFS delegation, guest device restriction and sealed
+runtime at birth. The owner pins this live startup authority to its generation.
+`nativeapi.CheckBoundary` rechecks it before each guarded physical operation.
+The separately retained authenticated custody spend authorizes only that
+generation's exact original attempt. The installed isolated-host rehearsal
+must exercise this boundary and the [shared-cap lifecycle](shared-cap-acceptance.md).
 
 ## 3. Coordination with newer `main` commits and in-flight PRs
 

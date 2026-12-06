@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -267,6 +268,10 @@ func runWithDiagnostics(ctx context.Context, getenv func(string) string, input i
 			response, err = client.Delete(ctx, gatewayrpc.DeletionRequest{Controller: config.Controller, Name: name, PoolID: pool})
 		}
 		if err != nil {
+			var held *gatewayrpc.NativeStockDeleteHold
+			if isStockNative && errors.As(err, &held) {
+				_, _ = fmt.Fprintln(diagnostic, held)
+			}
 			return 1
 		}
 		switch response.Outcome {

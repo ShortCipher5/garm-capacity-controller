@@ -139,6 +139,10 @@ func (c *Client) doJSON(ctx context.Context, method, route string, in, out any) 
 	if resp.StatusCode != http.StatusOK {
 		var errEnv errorEnvelope
 		_ = json.Unmarshal(raw, &errEnv)
+		if route == RouteGatewayCreate && errEnv.Code == gatewayCreateRecoveryRequired &&
+			(resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusServiceUnavailable) {
+			return errGatewayCreateRecoveryRequired
+		}
 		switch resp.StatusCode {
 		case http.StatusUnauthorized:
 			return ErrUnauthorized
