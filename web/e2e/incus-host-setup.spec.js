@@ -700,3 +700,57 @@ test("Add Server stages only reviewed disabled Stock pool and recovers without c
     ["confirm",{target:"testhost",review_token:stageToken,confirm:true}],
     ...Array.from({length:3},()=>["status",{target:"testhost"}])]);
 });
+
+test("Add Server confirms only exact inactive group intent and recovers via historical read",async({page})=>{
+  const exact={target:"testhost",host_id:"enrolled-stock",repository:"11111111-1111-4111-8111-111111111111",
+    provider:"stock-incus",pool:"22222222-2222-4222-8222-222222222222",group:"33333333-3333-4333-8333-333333333333",
+    group_policy_revision:37,activation_allowed:false};
+  const reviewToken="e".repeat(64), management="c".repeat(64), calls=[];
+  let advertised="other", reviews=0, checks=0;
+  await page.route("**/admin/api/v1/incus-setup",route=>{
+    expect(route.request().headers().authorization).toBe("Bearer "+token);
+    expect(route.request().method()).toBe("GET");
+    return route.fulfill({json:{targets:[{...target,group_stage_target:advertised}]}});
+  });
+  await page.route("**/admin/api/v1/incus-setup/group-stage/*",route=>{
+    const request=route.request(), action=new URL(request.url()).pathname.split("/").at(-1);
+    expect(request.method()).toBe("POST");
+    expect(request.headers().authorization).toBe("Bearer "+management);
+    calls.push([action,request.postDataJSON()]);
+    if(action==="review")return route.fulfill({json:{...exact,
+      activation_allowed:++reviews===1,status:"reviewed_inactive_group_only",
+      review_token:reviewToken,expires_at:new Date(Date.now()+60_000).toISOString()}});
+    if(action==="confirm")return route.abort();
+    return route.fulfill({json:{...exact,group_policy_revision:++checks===1?38:37,status:"historical_inactive_group_stage"}});
+  });
+  const setup=await open(page), panel=setup.getByRole("region",{name:"Inactive group intent"});
+  await expect(panel).toHaveCount(0);
+  advertised="testhost";
+  await setup.getByLabel("Incus setup token").fill(token);
+  await setup.getByRole("button",{name:"Load targets and installation status"}).click();
+  await expect(panel).toBeVisible();
+  const secret=panel.getByLabel("Group intent management token");
+  await expect(secret).toHaveValue("");
+  const use=async name=>{await secret.fill(management);await panel.getByRole("button",{name,exact:true}).click();await expect(secret).toHaveValue("");};
+  const record=panel.getByRole("button",{name:"Record reviewed inactive group intent"});
+  await use("Review inactive group intent");
+  await expect(panel.getByText(/No exact inactive group intent review/)).toBeVisible();
+  await expect(record).toHaveCount(0);
+  await use("Review inactive group intent");
+  for(const value of [exact.repository,exact.pool,exact.provider,exact.group,exact.host_id,"37"])
+    await expect(panel.getByText(value,{exact:true})).toBeVisible();
+  await expect(panel).not.toContainText(reviewToken);
+  await expect(record).toBeDisabled();
+  await panel.getByRole("checkbox").check();
+  await use("Record reviewed inactive group intent");
+  await expect(panel.getByText(/Group intent held for read-only recovery/)).toBeVisible();
+  await expect(record).toHaveCount(0);
+  await use("Check historical group intent without recording");
+  await expect(panel.getByText(/No matching historical group intent/)).toBeVisible();
+  await expect(record).toHaveCount(0);
+  await use("Check historical group intent without recording");
+  await expect(panel.getByText(/Historical inactive group intent recorded. This is not active membership/)).toBeVisible();
+  expect(calls).toEqual([["review",{target:"testhost"}],["review",{target:"testhost"}],
+    ["confirm",{target:"testhost",review_token:reviewToken,confirm:true}],
+    ["status",{target:"testhost"}],["status",{target:"testhost"}]]);
+});
