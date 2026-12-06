@@ -76,7 +76,7 @@ func (h *Handler) ConfigureGuidedDormantLinkage(scope GuidedDormantLinkageScope,
 		return ref, linker, nil
 	}
 	linkage, err := NewTier2DormantLinkage([]Tier2DormantLinkageTarget{{
-		ID: scope.TargetID, HostID: scope.HostID, ConnectionID: scope.ConnectionID,
+		ID: scope.TargetID, HostID: scope.HostID, ConnectionID: scope.ConnectionID, Endpoint: endpoint,
 		Project: scope.Project, Provider: scope.Provider, Actor: scope.Actor,
 		GroupID: scope.GroupID, GroupRevision: scope.GroupRevision, ResolveReview: resolve,
 	}}, authorize)
