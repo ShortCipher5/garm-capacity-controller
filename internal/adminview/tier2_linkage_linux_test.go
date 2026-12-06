@@ -4,10 +4,12 @@ package adminview
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -251,5 +253,130 @@ func TestTier2DormantLinkageDynamicPinsConfirmationWithoutResolvingAgain(t *test
 	}
 	if w := linkAuthorized(h.Confirm, linkConfirmation(newToken)); w.Code != 200 || second.commit != 1 || resolved != 4 || second.request.Enrollment != current {
 		t.Fatal(w.Code, second.commit, resolved)
+	}
+}
+
+type linkSQLiteBackend struct {
+	linkTestBackend
+	store  *admission.SQLiteStore
+	active admission.Tier2LinkEnrollmentRef
+	last   admission.Tier2DormantPoolLink
+}
+
+func (b *linkSQLiteBackend) Commit(ctx context.Context, actor string, p admission.Tier2DormantPoolLinkRequest) (admission.Tier2DormantPoolLink, error) {
+	p.Actor = actor
+	out, err := b.store.CommitTier2DormantPoolLink(ctx, p, time.Now(), func(context.Context, *sql.Tx, string) (admission.Tier2LinkEnrollmentRef, error) { return b.active, nil })
+	b.last = out
+	return out, err
+}
+
+func TestTier2DormantLinkageRecoversCommittedReceiptAfterHandlerRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "linkage.db")
+	target, fixture := linkFixture()
+	budget := admission.Resources{CPU: 1000, RAM: 2048, Runners: 1}
+	store, err := admission.OpenSQLite(path, admission.Config{
+		Global: budget,
+		Hosts: map[string]admission.Host{
+			target.Enrollment.HostID: {Budget: budget, Mode: "disabled", ObservedAt: time.Now()},
+			"other-host":             {Budget: budget, Mode: "enabled", Healthy: true, ObservedAt: time.Now()},
+		},
+		Pools:             map[string]admission.Pool{"initial-pool": {Budget: budget, Hosts: []string{"other-host"}}},
+		MaxObservationAge: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec(admission.Tier2DormantPoolLinkSchema); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	fence, err := store.BeginReconciliation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.CompleteReconciliation(ctx, fence, admission.InventorySnapshot{Hosts: []admission.HostObservation{
+		{Host: target.Enrollment.HostID, ObservedAt: time.Now(), GarmComplete: true, IncusComplete: true, OperationsComplete: true, Bounded: true},
+		{Host: "other-host", ObservedAt: time.Now(), Healthy: true, GarmComplete: true, IncusComplete: true, OperationsComplete: true, Bounded: true},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.ReplaceBrokerPolicy(ctx, admission.BrokerPolicy{Repositories: []admission.BrokerRepositoryPolicy{},
+		Groups: []admission.ServerGroup{{ID: target.GroupID, Name: "Builders", Hosts: []string{"other-host"},
+			Repositories: []string{}, Pools: []string{}, Limit: budget}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	target.GroupRevision = 1
+	c, err := store.PutConnection(ctx, admission.Connection{ID: target.Enrollment.ConnectionID, CredentialRef: "fixture",
+		Endpoint: "https://192.0.2.10:8443", Project: target.Project, ServerKeySHA256: target.Enrollment.DaemonSPKISHA256}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err = store.TransitionConnection(ctx, c.ID, c.Revision, "approved", c.ServerKeySHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.Enrollment.ConnectionRevision = c.Revision
+	pins := &fixture.pins
+	pins.RegistrationID = "44444444-4444-4444-8444-444444444444"
+	pins.StageID = "33333333-3333-4333-8333-333333333333"
+	pins.ForgeEndpoint = "fixture-forge"
+	pins.ManagementIdentity, pins.JournalLineage, pins.GitHubSource = strings.Repeat("1", 64), strings.Repeat("2", 64), strings.Repeat("3", 64)
+	pins.PoolFingerprint, pins.SpecFingerprint = strings.Repeat("4", 64), strings.Repeat("5", 64)
+	pins.GitHubRepositoryID, pins.GitHubOwnerID, pins.PoolGeneration = 1, 2, 3
+	b := &linkSQLiteBackend{linkTestBackend: *fixture, store: store, active: target.Enrollment}
+	newHandler := func(target Tier2DormantLinkageTarget) *Tier2DormantLinkage {
+		h, e := newTier2DormantLinkage([]Tier2DormantLinkageTarget{target}, testLinkAuth, func(Tier2DormantLinkageTarget) tier2LinkBackend { return b }, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return h
+	}
+	const review = `{"target":"target-1"}`
+	first := newHandler(target)
+	token := linkToken(t, linkAuthorized(first.Review, review))
+	w := linkAuthorized(first.Confirm, linkConfirmation(token))
+	if w.Code != 200 || b.last.AuditSequence <= 0 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	saved := b.last
+	restarted := newHandler(target)
+	if old := linkAuthorized(restarted.Confirm, linkConfirmation(token)); old.Code != 409 {
+		t.Fatal(old.Code)
+	}
+	reviewToken := linkToken(t, linkAuthorized(restarted.Review, review))
+	if reviewToken == token {
+		t.Fatal("restart did not issue independent token")
+	}
+	replay := linkAuthorized(restarted.Confirm, linkConfirmation(reviewToken))
+	if replay.Code != 200 || replay.Body.String() != w.Body.String() || b.last != saved {
+		t.Fatalf("original durable receipt not recovered: %d %s %+v", replay.Code, replay.Body, b.last)
+	}
+	// Same immutable stock/GARM pool but different actor/config may not
+	// inherit another approved scope or get a second linkage.
+	other := target
+	other.Actor = "operator B"
+	different := newHandler(other)
+	otherReview := linkSend(different.Review, http.MethodPost, review, other.Actor, "https://example.test", true)
+	otherToken := linkToken(t, otherReview)
+	refused := linkSend(different.Confirm, http.MethodPost, linkConfirmation(otherToken), other.Actor, "https://example.test", true)
+	if refused.Code != 409 {
+		t.Fatalf("wrong scope retrieved a receipt: %d %s", refused.Code, refused.Body)
+	}
+	b.pins.PoolGeneration++
+	changed := newHandler(target)
+	changedToken := linkToken(t, linkAuthorized(changed.Review, review))
+	if refused = linkAuthorized(changed.Confirm, linkConfirmation(changedToken)); refused.Code != 409 {
+		t.Fatalf("changed stock retrieved a receipt: %d %s", refused.Code, refused.Body)
+	}
+	var rows int
+	if err = db.QueryRow("SELECT count(*) FROM onboarding_dormant_pool_links").Scan(&rows); err != nil || rows != 1 {
+		t.Fatal(rows, err)
 	}
 }
