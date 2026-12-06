@@ -36,6 +36,9 @@ type IncusSetupTarget struct {
 	// ObserveMonitor is an optional commissioned, exact-target read-only
 	// source. Generic SSH Incus reports cannot establish monitor inventory.
 	ObserveMonitor func(context.Context, string, incussetup.Target, incussetup.Report) incussetup.Tier2MonitorReview
+	// InspectStorage owns the same initial authenticated report and the
+	// bounded optional passive follow-up; never run after another inspection.
+	InspectStorage func(context.Context) (incussetup.Report, incussetup.Tier2StorageProbeEvidence, error)
 }
 type setupReview struct {
 	r      incussetup.Report
@@ -68,7 +71,9 @@ func (h *Handler) SetIncusSetup(targets map[string]IncusSetupTarget, token strin
 	}
 	owned := map[string]IncusSetupTarget{}
 	for id, t := range targets {
-		if !admission.ValidOnboardingProfileID(id) || !t.Target.Valid() || t.Execute == nil || !validIncusSetupStoragePreflight(t.StoragePreflightDriver) || (t.Bridge != nil && (t.Inspect == nil || t.Bridge.TargetID() != id)) {
+		if !admission.ValidOnboardingProfileID(id) || !t.Target.Valid() || t.Execute == nil || !validIncusSetupStoragePreflight(t.StoragePreflightDriver) ||
+			(t.InspectStorage != nil && (t.StoragePreflightDriver != "zfs" || t.Inspect != nil || t.Bridge != nil)) ||
+			(t.Bridge != nil && (t.Inspect == nil || t.Bridge.TargetID() != id)) {
 			return nil, ErrConfiguration
 		}
 		owned[id] = t
@@ -204,7 +209,10 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		defer stop()
 		var result incussetup.Report
 		var dependency incussetup.BridgeDependencyReview
-		if t.Inspect != nil {
+		var passive incussetup.Tier2StorageProbeEvidence
+		if t.InspectStorage != nil {
+			result, passive, e = t.InspectStorage(ctx)
+		} else if t.Inspect != nil {
 			result, dependency, e = t.Inspect(ctx)
 		} else {
 			result, e = t.Execute(ctx, nil)
@@ -213,7 +221,7 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 			fail(503, "Inspection unavailable. Check the host pin, approved admin key, sudo, Python and local Incus socket.")
 			return
 		}
-		preflight := projectIncusSetupPreflight(ctx, q.ID, t, result)
+		preflight := projectIncusSetupPreflight(ctx, q.ID, t, result, passive)
 		// An inspection can diagnose a held host but cannot hand off a
 		// mutable plan or a verified connector while the outcome is unknown.
 		// This snapshot never supersedes the atomic BeginIncusSetup guard.

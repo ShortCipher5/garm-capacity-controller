@@ -14,12 +14,13 @@ type incusSetupPreflight struct {
 }
 
 type incusSetupPreflightStep struct {
-	State            string `json:"state"`
-	ReasonCode       string `json:"reason_code"`
-	NextAction       string `json:"next_action"`
-	ConfiguredDriver string `json:"configured_driver,omitempty"`
-	RequestedDriver  string `json:"requested_driver,omitempty"`
-	Activation       string `json:"activation,omitempty"`
+	State            string                                `json:"state"`
+	ReasonCode       string                                `json:"reason_code"`
+	NextAction       string                                `json:"next_action"`
+	ConfiguredDriver string                                `json:"configured_driver,omitempty"`
+	RequestedDriver  string                                `json:"requested_driver,omitempty"`
+	Activation       string                                `json:"activation,omitempty"`
+	PassiveStorage   *incussetup.Tier2StorageProbeEvidence `json:"passive_storage,omitempty"`
 }
 
 func validIncusSetupStoragePreflight(driver string) bool {
@@ -28,7 +29,7 @@ func validIncusSetupStoragePreflight(driver string) bool {
 
 // projectIncusSetupPreflight is diagnostic only and does not participate in
 // deriving a review digest, route proof, placement guard, or mutation.
-func projectIncusSetupPreflight(ctx context.Context, id string, target IncusSetupTarget, r incussetup.Report) incusSetupPreflight {
+func projectIncusSetupPreflight(ctx context.Context, id string, target IncusSetupTarget, r incussetup.Report, passive incussetup.Tier2StorageProbeEvidence) incusSetupPreflight {
 	incus := incusSetupPreflightStep{State: "observation_unavailable", ReasonCode: "incus_observation_unavailable", NextAction: "verify_evidence"}
 	actions := map[string]string{
 		"missing": "review_stock_prerequisites", "pristine": "review_initialization",
@@ -57,6 +58,18 @@ func projectIncusSetupPreflight(ctx context.Context, id string, target IncusSetu
 			case "root_driver_unverified", "root_pool_unverified", "zfs_inventory_unverified":
 				zfs.State = "observation_unavailable"
 			}
+		}
+	}
+	if target.InspectStorage != nil && target.StoragePreflightDriver == "zfs" && ctx.Err() == nil {
+		if incus.State != "observation_unavailable" && passiveStorageReviewed(r, passive) {
+			zfs.PassiveStorage = &passive
+			// Passive tool and module evidence never covers imported pools,
+			// physical GUIDs, importables, or Tier 1 qualification.
+			if zfs.ReasonCode == "zfs_inventory_unverified" {
+				zfs.ReasonCode, zfs.NextAction = "zfs_topology_not_observed", "review_passive_evidence"
+			}
+		} else if zfs.ReasonCode == "zfs_inventory_unverified" {
+			zfs.ReasonCode, zfs.NextAction = "zfs_passive_probe_unavailable", "verify_fixed_probe_transport"
 		}
 	}
 	monitor := incusSetupPreflightStep{State: "not_requested", ReasonCode: "monitor_source_not_configured", NextAction: "none"}
@@ -107,4 +120,24 @@ func projectIncusSetupMonitor(r incussetup.Tier2MonitorReview) (incusSetupPrefli
 	return incusSetupPreflightStep{
 		State: string(r.State), ReasonCode: string(r.State), NextAction: next, Activation: string(r.Activation),
 	}, true
+}
+
+// This is a display-only narrowing of the fixed transport's evidence, never
+// the general complete-inventory classifier or an apply witness.
+func passiveStorageReviewed(r incussetup.Report, v incussetup.Tier2StorageProbeEvidence) bool {
+	if v.Imported != "unavailable" || v.Importables != "not_observed" ||
+		v.IncusReobserved != (r.State == "configured") {
+		return false
+	}
+	switch v.Tools {
+	case "unknown", "present", "absent", "partial":
+	default:
+		return false
+	}
+	switch v.Module {
+	case "unknown", "loaded", "unloaded":
+		return true
+	default:
+		return false
+	}
 }

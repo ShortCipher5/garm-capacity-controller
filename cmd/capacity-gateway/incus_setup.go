@@ -38,6 +38,8 @@ type incusSetupBridgeEvidence struct {
 type incusSetupEntry struct {
 	// Optional operator-owned diagnosis target, not a disk or driver change.
 	StoragePreflightDriver string                    `json:"storage_preflight_driver,omitempty"`
+	ZFSProbeReceiptFile    string                    `json:"zfs_probe_receipt_file,omitempty"`
+	ZFSProbeReceiptSHA256  string                    `json:"zfs_probe_receipt_sha256,omitempty"`
 	BridgeApplyConfigFile  string                    `json:"bridge_apply_configuration_file,omitempty"`
 	BridgeEvidence         *incusSetupBridgeEvidence `json:"bridge_evidence,omitempty"`
 	Bootstrap              *incusSetupBootstrap      `json:"connector_bootstrap,omitempty"`
@@ -171,6 +173,20 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 			}
 			return t.Run(ctx, k, prev)
 		}}
+		zfsSource, e := newTier2ZFSReceiptSource(entry, id, t)
+		if e != nil {
+			return nil, "", e
+		}
+		if zfsSource != nil {
+			configured.InspectStorage = zfsSource.inspect(configured.Execute, func(ctx context.Context, policy incussetup.Tier2StorageProbePolicy, stillAuthorized func(context.Context) bool) (incussetup.Report, incussetup.Tier2StorageProbeEvidence, error) {
+				k, err := resolve(ctx, entry.Alias)
+				if err != nil {
+					return incussetup.Report{}, incussetup.Tier2StorageProbeEvidence{}, err
+				}
+				report, _, evidence, err := t.InspectTier2StorageWithSSHProbeGuarded(ctx, k, id, incussetup.Tier2StorageIntent{Driver: "zfs"}, policy, stillAuthorized)
+				return report, evidence, err
+			})
+		}
 		input, hasInput := loadIncusSetupBridgeEvidence(entry.BridgeEvidence, time.Now())
 		archive := ""
 		if hasInput {

@@ -75,7 +75,7 @@ func TestIncusSetupMissingSourcesDoNotInventInventory(t *testing.T) {
 		Eligible: &no, IncusPreflightReason: "clean_candidate",
 	}
 	ctx := t.Context()
-	p := projectIncusSetupPreflight(ctx, "server1", IncusSetupTarget{}, r)
+	p := projectIncusSetupPreflight(ctx, "server1", IncusSetupTarget{}, r, incussetup.Tier2StorageProbeEvidence{})
 	if p.Incus.State != "missing" || p.ZFS.State != "not_requested" || p.Monitor.State != "not_requested" {
 		t.Fatalf("empty deployment inventory falsely observed: %+v", p)
 	}
@@ -85,7 +85,7 @@ func TestIncusSetupMissingSourcesDoNotInventInventory(t *testing.T) {
 			return incussetup.Tier2MonitorReview{State: incussetup.Tier2MonitorUnknown, NextAction: "verify_evidence"}
 		},
 	}
-	p = projectIncusSetupPreflight(ctx, "server1", tgt, r)
+	p = projectIncusSetupPreflight(ctx, "server1", tgt, r, incussetup.Tier2StorageProbeEvidence{})
 	if p.ZFS.State != "observation_unavailable" || p.ZFS.ReasonCode != "zfs_inventory_unverified" ||
 		p.Monitor.State != "observation_unavailable" {
 		t.Fatalf("commissioned but missing evidence inferred absence: %+v", p)
@@ -152,5 +152,110 @@ func TestIncusSetupZFSIntentNeverIssuesOrSpendsStockDirApproval(t *testing.T) {
 				t.Fatalf("blocked fallback created intent: %+v %t %v", attempt, held, err)
 			}
 		})
+	}
+}
+
+func TestIncusSetupPassiveStorageDoesNotClaimTopologyOrReleaseNoFallback(t *testing.T) {
+	no := false
+	r := incussetup.Report{
+		Nonce: strings.Repeat("1", 64), Outcome: "observed", State: "configured", Version: "6.0.4",
+		Certificate: strings.Repeat("a", 64), RootStorageDriver: "zfs", Eligible: &no,
+	}
+	tgt := IncusSetupTarget{StoragePreflightDriver: "zfs",
+		InspectStorage: func(context.Context) (incussetup.Report, incussetup.Tier2StorageProbeEvidence, error) {
+			t.Fatal("projection must not invoke another inspection")
+			return incussetup.Report{}, incussetup.Tier2StorageProbeEvidence{}, nil
+		}}
+	empty := incussetup.Tier2StorageProbeEvidence{}
+	p := projectIncusSetupPreflight(t.Context(), "server1", tgt, r, empty)
+	if p.ZFS.State != "observation_unavailable" || p.ZFS.ReasonCode != "zfs_passive_probe_unavailable" ||
+		p.ZFS.PassiveStorage != nil || p.Monitor.State != "not_requested" {
+		t.Fatalf("missing fixed receiver reported healthy: %+v", p)
+	}
+	passive := incussetup.Tier2StorageProbeEvidence{
+		Tools: "present", Module: "loaded", Imported: "unavailable", Importables: "not_observed", IncusReobserved: true,
+	}
+	p = projectIncusSetupPreflight(t.Context(), "server1", tgt, r, passive)
+	if p.ZFS.State != "observation_unavailable" || p.ZFS.ReasonCode != "zfs_topology_not_observed" ||
+		p.ZFS.PassiveStorage == nil || *p.ZFS.PassiveStorage != passive || p.StockDirApplyWithheld {
+		t.Fatalf("passive evidence overclaimed or was lost: %+v", p)
+	}
+	passive.Imported = "complete"
+	if p := projectIncusSetupPreflight(t.Context(), "server1", tgt, r, passive); p.ZFS.PassiveStorage != nil {
+		t.Fatal("whole topology was accepted from the passive path")
+	}
+	r.State, r.RootStorageDriver, r.Certificate = "pristine", "", ""
+	passive.Imported, passive.IncusReobserved = "unavailable", false
+	p = projectIncusSetupPreflight(t.Context(), "server1", tgt, r, passive)
+	if p.ZFS.PassiveStorage == nil || !p.StockDirApplyWithheld || p.ZFS.NextAction != "review_zfs_without_stock_dir" {
+		t.Fatalf("positive passive evidence released no-fallback gate: %+v", p)
+	}
+}
+
+func TestIncusSetupFixedStorageUsesSingleOwnedInspection(t *testing.T) {
+	h, store, readToken := fixture(t)
+	if err := store.InitializeIncusSetup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	b := bootstrapFixture(t).Plan
+	physical := incussetup.Target{Address: b.Address, Port: b.Port, User: b.AdminUser, HostKey: b.HostKey, AdminFingerprint: b.AdminKeyFingerprint}
+	no, reads := false, 0
+	report := incussetup.Report{
+		Nonce: strings.Repeat("1", 64), State: "pristine", Version: "6.0.4", Outcome: "observed", Eligible: &no,
+	}
+	evidence := incussetup.Tier2StorageProbeEvidence{
+		Tools: "present", Module: "unloaded", Imported: "unavailable", Importables: "not_observed",
+	}
+	tgt := IncusSetupTarget{
+		Target: physical, StoragePreflightDriver: "zfs",
+		Execute: func(context.Context, *incussetup.Report) (incussetup.Report, error) {
+			t.Fatal("fixed storage route repeated ordinary SSH or attempted apply")
+			return incussetup.Report{}, nil
+		},
+		InspectStorage: func(ctx context.Context) (incussetup.Report, incussetup.Tier2StorageProbeEvidence, error) {
+			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 10*time.Second {
+				t.Fatal("fixed storage route lost outer inspection budget")
+			}
+			reads++
+			return report, evidence, nil
+		},
+	}
+	token := strings.Repeat("b", 64)
+	tgt.Inspect = func(context.Context) (incussetup.Report, incussetup.BridgeDependencyReview, error) {
+		return report, incussetup.BridgeDependencyReview{}, nil
+	}
+	if stop, err := h.SetIncusSetup(map[string]IncusSetupTarget{"server1": tgt}, token); err == nil {
+		stop()
+		t.Fatal("two separate owners accepted for a single inspection")
+	}
+	tgt.Inspect = nil
+	stop, err := h.SetIncusSetup(map[string]IncusSetupTarget{"server1": tgt}, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	send := func(cred, data string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", "https://127.0.0.1/admin/api/v1/incus-setup", strings.NewReader(data))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer "+cred)
+		h.ServeHTTP(w, r)
+		return w
+	}
+	body := `{"target_id":"server1","action":"inspect"}`
+	if w := send(readToken, body); w.Code != 401 || reads != 0 {
+		t.Fatalf("unprivileged token selected fixed storage observer: %d reads=%d", w.Code, reads)
+	}
+	if w := send(token, `{"target_id":"server1","action":"inspect","receipt_sha256":"synthetic"}`); w.Code != 400 || reads != 0 {
+		t.Fatalf("browser-supplied receipt reached fixed observer: %d reads=%d", w.Code, reads)
+	}
+	w := send(token, body)
+	var reply struct {
+		Preflight incusSetupPreflight `json:"host_preflight"`
+		Digest    string              `json:"review_digest"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &reply) != nil || reads != 1 || reply.Digest != "" ||
+		!reply.Preflight.StockDirApplyWithheld || reply.Preflight.ZFS.PassiveStorage == nil || *reply.Preflight.ZFS.PassiveStorage != evidence {
+		t.Fatalf("fixed storage projection lost scope or created authority: %d %s reads=%d", w.Code, w.Body.String(), reads)
 	}
 }
