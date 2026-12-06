@@ -1,0 +1,295 @@
+//go:build linux
+
+package adminview
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/garmmanagement"
+)
+
+const (
+	tier2LinkageTTL        = 2 * time.Minute
+	tier2LinkageOperation  = 10 * time.Second
+	tier2LinkageMaxTargets = 32
+)
+
+// Tier2DormantLinkageTarget is private startup configuration; never decode
+// it from an HTTP request. Actor names a deployment-authenticated principal
+// (which may be a credential, not a person). CheckReview must verify live
+// local enrollment, project and exact saved group revision before stock I/O.
+type Tier2DormantLinkageTarget struct {
+	ID, Project, Provider, Actor, GroupID string
+	GroupRevision                         int64
+	Enrollment                            admission.Tier2LinkEnrollmentRef
+	CheckReview                           func(context.Context) error
+	Linker                                *garmmanagement.Tier2DormantPoolLinker
+}
+
+type tier2LinkBackend interface {
+	ReviewStockPins(context.Context) (admission.Tier2LinkStockPins, error)
+	Commit(context.Context, string, admission.Tier2DormantPoolLinkRequest) (admission.Tier2DormantPoolLink, error)
+}
+
+type tier2LinkTarget struct {
+	Tier2DormantLinkageTarget
+	backend   tier2LinkBackend
+	mu        sync.Mutex
+	pending   tier2LinkReview
+	lastToken string
+	last      tier2LinkReceipt
+}
+
+type tier2LinkReview struct {
+	token   string
+	expires time.Time
+	req     admission.Tier2DormantPoolLinkRequest
+}
+
+type tier2LinkReceipt struct {
+	Target            string    `json:"target"`
+	Repository        string    `json:"repository"`
+	Pool              string    `json:"pool"`
+	Group             string    `json:"group"`
+	Status            string    `json:"status"`
+	RecordedAt        time.Time `json:"recorded_at"`
+	NeedsPolicyReview bool      `json:"needs_policy_review"`
+}
+
+// Tier2DormantLinkage exposes dormant bookkeeping, not host, provider or
+// broker writes. Nothing is mounted by this constructor. The injected
+// authorization must require management access AND verified same origin.
+type Tier2DormantLinkage struct {
+	targets   map[string]*tier2LinkTarget
+	authorize func(*http.Request) (string, bool)
+	now       func() time.Time
+}
+
+func NewTier2DormantLinkage(targets []Tier2DormantLinkageTarget, authorize func(*http.Request) (string, bool)) (*Tier2DormantLinkage, error) {
+	return newTier2DormantLinkage(targets, authorize, func(t Tier2DormantLinkageTarget) tier2LinkBackend {
+		if t.Linker == nil {
+			return nil
+		}
+		return t.Linker
+	})
+}
+
+func newTier2DormantLinkage(targets []Tier2DormantLinkageTarget, authorize func(*http.Request) (string, bool), backend func(Tier2DormantLinkageTarget) tier2LinkBackend) (*Tier2DormantLinkage, error) {
+	if authorize == nil || len(targets) == 0 || len(targets) > tier2LinkageMaxTargets {
+		return nil, ErrConfiguration
+	}
+	h := &Tier2DormantLinkage{targets: make(map[string]*tier2LinkTarget, len(targets)), authorize: authorize, now: time.Now}
+	for _, t := range targets {
+		b, e := backend(t), t.Enrollment
+		if !admission.ValidOnboardingProfileID(t.ID) || !admission.ValidConnectionProject(t.Project) ||
+			!tier2LinkLabel(t.Provider) || !tier2LinkLabel(t.Actor) || !admission.ValidOnboardingRequestID(t.GroupID) ||
+			t.GroupID == "00000000-0000-0000-0000-000000000000" || t.GroupRevision < 0 ||
+			!tier2LinkLabel(e.HostID) || !admission.ValidOnboardingProfileID(e.ConnectionID) || e.ConnectionRevision <= 0 ||
+			!admission.ValidOnboardingRequestID(e.ReviewID) || !tier2LinkDigest(e.ID) || !tier2LinkDigest(e.ReviewRevision) ||
+			!tier2LinkDigest(e.OriginSHA256) || !tier2LinkDigest(e.ScopeSHA256) || !tier2LinkDigest(e.DaemonSPKISHA256) ||
+			t.CheckReview == nil || b == nil || h.targets[t.ID] != nil {
+			return nil, ErrConfiguration
+		}
+		h.targets[t.ID] = &tier2LinkTarget{Tier2DormantLinkageTarget: t, backend: b}
+	}
+	return h, nil
+}
+
+func tier2LinkLabel(s string) bool {
+	if s == "" || len(s) > 128 || strings.TrimSpace(s) != s {
+		return false
+	}
+	for _, r := range s {
+		if r < ' ' || r > '~' {
+			return false
+		}
+	}
+	return true
+}
+
+func tier2LinkDigest(s string) bool {
+	if len(s) != 64 || s == strings.Repeat("0", 64) || s != strings.ToLower(s) {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+func tier2LinkRespond(w http.ResponseWriter, code int, data any) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func tier2LinkError(w http.ResponseWriter, code int, label string) {
+	tier2LinkRespond(w, code, map[string]string{"status": label})
+}
+
+type tier2LinkInput struct {
+	Target  string `json:"target"`
+	Token   string `json:"review_token"`
+	Confirm bool   `json:"confirm"`
+}
+
+func (h *Tier2DormantLinkage) start(w http.ResponseWriter, r *http.Request, confirm bool) (*tier2LinkTarget, tier2LinkInput) {
+	var in tier2LinkInput
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		tier2LinkError(w, 405, "post_required")
+		return nil, in
+	}
+	if h == nil || h.authorize == nil {
+		tier2LinkError(w, 404, "unavailable")
+		return nil, in
+	}
+	actor, ok := h.authorize(r)
+	if !ok || actor == "" {
+		tier2LinkError(w, 403, "denied")
+		return nil, in
+	}
+	ct, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || ct != "application/json" || len(r.Header.Values("Content-Type")) != 1 || r.Body == nil || r.URL.RawQuery != "" {
+		tier2LinkError(w, 400, "invalid_request")
+		return nil, in
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
+	if err != nil || !uniqueJSON(body) {
+		tier2LinkError(w, 400, "invalid_request")
+		return nil, in
+	}
+	var exact map[string]json.RawMessage
+	err = json.Unmarshal(body, &exact)
+	if err != nil || json.Unmarshal(body, &in) != nil || exact["target"] == nil ||
+		(!confirm && len(exact) != 1) ||
+		(confirm && (len(exact) != 3 || exact["review_token"] == nil || exact["confirm"] == nil || !in.Confirm || !tier2LinkDigest(in.Token))) ||
+		!admission.ValidOnboardingProfileID(in.Target) {
+		tier2LinkError(w, 400, "invalid_request")
+		return nil, in
+	}
+	t := h.targets[in.Target]
+	if t == nil || t.Actor != actor {
+		tier2LinkError(w, 404, "unavailable")
+		return nil, in
+	}
+	if !t.mu.TryLock() {
+		tier2LinkError(w, 409, "operation_in_progress")
+		return nil, in
+	}
+	return t, in
+}
+
+func tier2LinkUnavailable(w http.ResponseWriter, err error) {
+	if errors.Is(err, admission.ErrTier2LinkConflict) {
+		tier2LinkError(w, 409, "review_conflict")
+	} else {
+		tier2LinkError(w, 503, "exact_link_unavailable")
+	}
+}
+
+// Review obtains fresh local and upstream evidence, but does not mutate
+// either system. One pending token per target bounds memory and concurrency.
+func (h *Tier2DormantLinkage) Review(w http.ResponseWriter, r *http.Request) {
+	t, _ := h.start(w, r, false)
+	if t == nil {
+		return
+	}
+	defer t.mu.Unlock()
+	ctx, cancel := context.WithTimeout(r.Context(), tier2LinkageOperation)
+	defer cancel()
+	if err := t.CheckReview(ctx); err != nil || ctx.Err() != nil {
+		tier2LinkUnavailable(w, err)
+		return
+	}
+	pins, err := t.backend.ReviewStockPins(ctx)
+	if err != nil || ctx.Err() != nil || pins.ProviderName != t.Provider ||
+		!admission.ValidOnboardingRequestID(pins.RepositoryID) || !admission.ValidOnboardingRequestID(pins.PoolID) {
+		tier2LinkUnavailable(w, err)
+		return
+	}
+	if t.pending.token == "" || !h.now().Before(t.pending.expires) || t.pending.req.Stock != pins {
+		var id [16]byte
+		var token [32]byte
+		if _, err = rand.Read(id[:]); err != nil {
+			tier2LinkUnavailable(w, err)
+			return
+		}
+		if _, err = rand.Read(token[:]); err != nil {
+			tier2LinkUnavailable(w, err)
+			return
+		}
+		id[6] = (id[6] & 0x0f) | 0x40
+		id[8] = (id[8] & 0x3f) | 0x80
+		hexID := hex.EncodeToString(id[:])
+		req := admission.Tier2DormantPoolLinkRequest{
+			RequestID: hexID[:8] + "-" + hexID[8:12] + "-" + hexID[12:16] + "-" + hexID[16:20] + "-" + hexID[20:],
+			GroupID:   t.GroupID, GroupPolicyRevision: t.GroupRevision, Enrollment: t.Enrollment, Stock: pins,
+		}
+		t.pending = tier2LinkReview{token: hex.EncodeToString(token[:]), expires: h.now().Add(tier2LinkageTTL), req: req}
+	}
+	tier2LinkRespond(w, 200, struct {
+		Target      string    `json:"target"`
+		ReviewToken string    `json:"review_token"`
+		ExpiresAt   time.Time `json:"expires_at"`
+		Repository  string    `json:"repository"`
+		Pool        string    `json:"pool"`
+		Group       string    `json:"group"`
+		Status      string    `json:"status"`
+	}{t.ID, t.pending.token, t.pending.expires.UTC(), pins.RepositoryID, pins.PoolID, t.GroupID, "reviewed_dormant_only"})
+}
+
+func tier2LinkMatches(a, b string) bool {
+	return len(a) == 64 && len(b) == 64 && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+// Confirm revalidates inside the linker before a fresh commit. Successful
+// exact repeats return a historical receipt only (even after token expiry).
+// Tokens are process-local; a restart revokes authority for fresh writes.
+func (h *Tier2DormantLinkage) Confirm(w http.ResponseWriter, r *http.Request) {
+	t, in := h.start(w, r, true)
+	if t == nil {
+		return
+	}
+	defer t.mu.Unlock()
+	if tier2LinkMatches(t.lastToken, in.Token) {
+		tier2LinkRespond(w, 200, t.last)
+		return
+	}
+	p := t.pending
+	if !tier2LinkMatches(p.token, in.Token) || !h.now().Before(p.expires) {
+		tier2LinkError(w, 409, "review_required")
+		return
+	}
+	ctx, cancel := context.WithDeadline(r.Context(), p.expires)
+	defer cancel()
+	ctx, stop := context.WithTimeout(ctx, tier2LinkageOperation)
+	defer stop()
+	out, err := t.backend.Commit(ctx, t.Actor, p.req)
+	if err != nil {
+		tier2LinkUnavailable(w, err)
+		return
+	}
+	expected := p.req
+	expected.Actor = t.Actor
+	if out.Request != expected || out.AuditSequence <= 0 || out.RecordedAt.IsZero() {
+		tier2LinkUnavailable(w, nil)
+		return
+	}
+	t.lastToken = in.Token
+	t.last = tier2LinkReceipt{t.ID, p.req.Stock.RepositoryID, p.req.Stock.PoolID, t.GroupID, "historical_dormant_link", out.RecordedAt.UTC(), out.NeedsPolicyReview}
+	t.pending = tier2LinkReview{}
+	tier2LinkRespond(w, 200, t.last)
+}
