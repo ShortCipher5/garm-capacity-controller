@@ -83,7 +83,7 @@ class RecipeTests(unittest.TestCase):
         paths, profile = pristine_host_api()
         install, initialize, journal = Mock(), Mock(), Mock()
         with (patch.object(recipe, "os_supported", return_value=True),
-              patch.object(recipe.os.path, "exists", return_value=True),
+              patch.object(recipe, "incus_socket_identity", return_value=(1, 3, 4)),
               patch.object(recipe, "api", side_effect=paths.__getitem__),
               patch.object(recipe, "prepared_bridge_helper_state", return_value="installed") as helper):
             approved = recipe.inspect()
@@ -208,9 +208,8 @@ class RecipeTests(unittest.TestCase):
             profile["devices"] = {"root": {"type": "disk", "pool": "local", "path": "/"}}
             paths["/storage-pools?recursion=1"] = [{"name": "local", "status": "Created", "driver": "dir"}]
         with (patch.object(recipe, "os_supported", return_value=True),
-              patch.object(recipe.os.path, "exists", side_effect=lambda path: "start socket" in calls),
-              patch.object(recipe.os.path, "lexists", return_value=False),
-              patch.object(recipe.subprocess, "run", return_value=Mock(returncode=1)),
+              patch.object(recipe, "incus_socket_identity", side_effect=lambda: (1, 3, 4) if "start socket" in calls else None),
+              patch.object(recipe, "inactive_incus_state", return_value="absent"),
               patch.object(recipe, "candidate", return_value="6.0.4-2+deb13u12"),
               patch.object(recipe, "api", side_effect=paths.__getitem__),
               patch.object(recipe, "prepared_bridge_helper_state", side_effect=available),
@@ -339,7 +338,7 @@ class RecipeTests(unittest.TestCase):
         nonce = "1" * 64
         with (patch.object(recipe.os, "geteuid", return_value=0),
               patch.object(recipe, "os_supported", return_value=True),
-              patch.object(recipe.os.path, "exists", return_value=True),
+              patch.object(recipe, "incus_socket_identity", return_value=(1, 3, 4)),
               patch.object(recipe, "api", side_effect=paths.__getitem__),
               patch.object(recipe, "prepared_bridge_helper_state", return_value="absent"),
               patch.object(recipe, "native_package_architecture", return_value="amd64") as arch,
@@ -349,6 +348,7 @@ class RecipeTests(unittest.TestCase):
             report = json.loads(stdout.getvalue())
             self.assertEqual(report["bridge_apt_hint"], hint)
             self.assertEqual(report["state"], "pristine_missing_dnsmasq")
+            self.assertEqual(report["incus_preflight_reason"], "bridge_prerequisite_missing")
             self.assertEqual(report["nonce"], nonce)
             self.assertIs(report["placement_eligible"], False)
             self.assertNotIn("review_digest", report)
@@ -362,11 +362,111 @@ class RecipeTests(unittest.TestCase):
                   contextlib.redirect_stdout(io.StringIO()) as stdout):
                 recipe.main(["apply", "pristine", "6.0.4", nonce])
             report = json.loads(stdout.getvalue())
+            self.assertNotIn("incus_preflight_reason", report)
             self.assertNotIn("bridge_apt_hint", report)
             self.assertNotIn("server_certificate_sha256", report)
             self.assertNotIn("native_architecture", report)
             read.assert_not_called()
             arch.assert_not_called()
+
+    def test_inspect_socket_does_not_follow_alias_or_accept_file(self):
+        safe_dir = SimpleNamespace(st_mode=stat.S_IFDIR | 0o711, st_uid=0)
+        socket = SimpleNamespace(st_mode=stat.S_IFSOCK | 0o660, st_uid=0, st_dev=1, st_ino=2, st_ctime_ns=3)
+        with patch.object(recipe.os, "lstat") as lstat:
+            lstat.side_effect = [safe_dir] * 4 + [socket]
+            self.assertEqual(recipe.incus_socket_identity(), (1, 2, 3))
+            for invalid in (SimpleNamespace(st_mode=stat.S_IFLNK, st_uid=0),
+                            SimpleNamespace(st_mode=stat.S_IFREG, st_uid=0),
+                            SimpleNamespace(st_mode=stat.S_IFSOCK, st_uid=600)):
+                lstat.side_effect = [safe_dir] * 4 + [invalid]
+                with self.assertRaises(recipe.Unknown):
+                    recipe.incus_socket_identity()
+            lstat.side_effect = [safe_dir] * 4 + [FileNotFoundError()]
+            self.assertIsNone(recipe.incus_socket_identity())
+            lstat.side_effect = [safe_dir] * 3 + [PermissionError()]
+            with self.assertRaises(PermissionError):
+                recipe.incus_socket_identity()
+
+    def test_inactive_package_scan_refuses_uncertain_and_partial_installations(self):
+        def scan(answers, retained=False):
+            def run(args, **kwargs):
+                self.assertEqual(args[:3], ["/usr/bin/dpkg-query", "-W", "-f=${db:Status-Abbrev}\n"])
+                self.assertIs(kwargs["env"], recipe.ENV)
+                self.assertEqual(kwargs["timeout"], 2)
+                name = args[-1]
+                if name in answers:
+                    return answers[name]
+                return SimpleNamespace(returncode=1, stdout=b"", stderr=f"dpkg-query: no packages found matching {name}\n".encode("ascii"))
+            with (patch.object(recipe, "retained_incus_path", return_value=retained),
+                  patch.object(recipe.subprocess, "run", side_effect=run)):
+                return recipe.inactive_incus_state()
+        def info(data=b"", err=b"", code=0):
+            return SimpleNamespace(returncode=code, stdout=data, stderr=err)
+        self.assertEqual(scan({}), "absent")
+        self.assertEqual(scan({}, retained=True), "retained_or_partial")
+        self.assertEqual(scan({"incus": info(b"ii \n")}), "daemon_inactive")
+        self.assertEqual(scan({"incus": info(b"iU \n"), "incus-base": info(b"ii \n")}), "retained_or_partial")
+        self.assertEqual(scan({"lxd": info(b"ii \n")}), "retained_or_partial")
+        self.assertEqual(scan({"incus-client": info(b"rc \n")}), "retained_or_partial")
+        self.assertEqual(scan({"incus": info(err=b"database unreadable", code=1)}), "local_inventory_unknown")
+        self.assertEqual(scan({"incus": info(b"ii \nii \n")}), "local_inventory_unknown")
+
+    def test_retained_unit_and_dangling_marker_never_count_as_clean(self):
+        for retained in ("/etc/default/incus", "/run/systemd/transient/incus.service",
+                         "/etc/systemd/system/incus.socket", "/var/lib/lxd"):
+            def marker(name):
+                if name == retained:
+                    return SimpleNamespace(st_mode=stat.S_IFLNK)
+                raise FileNotFoundError()
+            with patch.object(recipe.os, "lstat", side_effect=marker):
+                self.assertTrue(recipe.retained_incus_path())
+        with patch.object(recipe.os, "lstat", side_effect=PermissionError()):
+            with self.assertRaises(PermissionError):
+                recipe.retained_incus_path()
+
+    def test_inspect_wire_distinguishes_clean_existing_partial_and_failed_daemon(self):
+        nonce = "3" * 64
+        def inspect_result(socket, foot, fetch, availability=True):
+            with (patch.object(recipe.os, "geteuid", return_value=0),
+                  patch.object(recipe, "os_supported", return_value=availability),
+                  patch.object(recipe, "incus_socket_identity", side_effect=socket),
+                  patch.object(recipe, "inactive_incus_state", return_value=foot),
+                  patch.object(recipe, "candidate", return_value="6.0.4-2+deb13u12") as candidate,
+                  patch.object(recipe, "prepared_bridge_helper_state", return_value="installed"),
+                  patch.object(recipe, "api", side_effect=fetch),
+                  contextlib.redirect_stdout(io.StringIO()) as stdout):
+                recipe.main(["inspect", "", "", nonce])
+            info = json.loads(stdout.getvalue())
+            self.assertEqual(info["nonce"], nonce)
+            self.assertIs(info["placement_eligible"], False)
+            return info["state"], info["incus_preflight_reason"], candidate.call_count
+
+        paths, profile = pristine_host_api()
+        stable = (1, 3, 4)
+        self.assertEqual(inspect_result([None, None], "absent", AssertionError()),
+                         ("missing", "clean_candidate", 1))
+        self.assertEqual(inspect_result([None, stable], "absent", AssertionError()),
+                         ("manual_review", "daemon_unavailable", 1))
+        self.assertEqual(inspect_result([None], "daemon_inactive", AssertionError()),
+                         ("manual_review", "daemon_inactive", 0))
+        self.assertEqual(inspect_result([None], "local_inventory_unknown", AssertionError()),
+                         ("manual_review", "local_inventory_unknown", 0))
+        self.assertEqual(inspect_result([], "absent", AssertionError(), False),
+                         ("unsupported", "unsupported_platform", 0))
+        self.assertEqual(inspect_result([stable], "absent", ConnectionRefusedError()),
+                         ("manual_review", "daemon_unavailable", 0))
+        self.assertEqual(inspect_result([stable, stable], "absent", paths.__getitem__),
+                         ("pristine", "ready_for_initialization", 0))
+        self.assertEqual(inspect_result([stable, (1, 7, 4)], "absent", paths.__getitem__),
+                         ("manual_review", "daemon_unavailable", 0))
+
+        paths["/storage-pools?recursion=1"] = [{"name": "retained", "status": "Created", "driver": "dir"}]
+        self.assertEqual(inspect_result([stable, stable], "absent", paths.__getitem__),
+                         ("manual_review", "retained_or_partial", 0))
+        profile["devices"] = {"root": {"type": "disk", "pool": "retained", "path": "/"}}
+        paths[""]["environment"]["certificate_fingerprint"] = "a" * 64
+        self.assertEqual(inspect_result([stable, stable], "absent", paths.__getitem__),
+                         ("configured", "configured_preserve", 0))
 
     def test_configured_nondefault_pool_preserved(self):
         server={"auth":"trusted","environment":{"server":"incus","server_version":"7.0.2","server_clustered":False},"config":{}}
