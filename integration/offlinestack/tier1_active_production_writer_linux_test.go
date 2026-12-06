@@ -38,6 +38,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontrol"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontroller"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeretained"
@@ -47,6 +48,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 	common "github.com/cloudbase/garm-provider-common/params"
 )
 
@@ -139,6 +141,10 @@ type activeRPCOwner struct {
 	seq                int
 	dropNextStartACK   bool
 	dropNextDeleteACK  bool
+	retirementArmed    bool
+	retirementPins     nativecontrol.RetirementArmedExpectation
+	retirementClient   *writeranchor.RetirementClient
+	retirementHead     writeranchor.Head
 	deleteACKDrops     int
 	blockedProofPermit string
 	blockedProofReads  int
@@ -152,6 +158,133 @@ type activeRPCOwner struct {
 	startCalls         int
 	stopCalls          int
 	deleteCalls        int
+}
+
+// fixtureRetirementHeads tracks independent acknowledgements separately from
+// the SQLite journal. It is intentionally a process-local test model, not
+// evidence of production checkpoint durability or device separation.
+type fixtureRetirementHeads struct {
+	mu         sync.Mutex
+	enrollment writeranchor.RetirementEnrollment
+	head       writeranchor.Head
+}
+
+func (a *fixtureRetirementHeads) CurrentRetirementHead(ctx context.Context, b writeranchor.Binding, generation string) (writeranchor.Head, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if ctx.Err() != nil || a.enrollment.Binding != b || a.enrollment.OwnerGeneration != generation {
+		return writeranchor.Head{}, writeranchor.ErrConflict
+	}
+	return a.head, nil
+}
+
+func (a *fixtureRetirementHeads) AdvanceRetirementHead(ctx context.Context, b writeranchor.Binding, generation string, before, after writeranchor.Head) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if ctx.Err() != nil || a.enrollment.Binding != b || a.enrollment.OwnerGeneration != generation ||
+		a.head != before || after.Epoch != before.Epoch+1 {
+		return writeranchor.ErrConflict
+	}
+	a.head = after
+	return nil
+}
+
+func startFixtureRetirementCustody(t *testing.T, pki *activeStackPKI, owner *activeRPCOwner) *writeranchor.RetirementReceiptReader {
+	t.Helper()
+	ctx := t.Context()
+	serverTLS, _ := pki.mint(t, "retirement-custodian", false)
+	ownerTLS, _ := pki.mint(t, "retirement-owner-exclusive", true)
+	readerTLS, _ := pki.mint(t, "retirement-reader-exclusive", true)
+	spki := func(cfg *tls.Config) string {
+		t.Helper()
+		leaf, err := x509.ParseCertificate(cfg.Certificates[0].Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return writeranchor.CheckpointKey(leaf)
+	}
+	binding := writeranchor.Binding{Authority: strings.Repeat("a", 64), Scope: owner.scopeSHA256, Lineage: strings.Repeat("b", 64)}
+	enrollment := writeranchor.RetirementEnrollment{Binding: binding, OwnerSPKISHA256: spki(ownerTLS), OwnerGeneration: owner.incarnation}
+	first := writeranchor.Head{Epoch: 1, CheckpointSHA256: strings.Repeat("c", 64)}
+	private := filepath.Join(t.TempDir(), "custody")
+	if err := os.Mkdir(private, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	receipts := filepath.Join(private, "receipts")
+	if err := os.Mkdir(receipts, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(private, "retirement.db")
+	if err := writeranchor.Initialize(ctx, path, binding, first); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := writeranchor.Open(ctx, path, binding, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = journal.Close() })
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	heads := &fixtureRetirementHeads{enrollment: enrollment, head: first}
+	server, err := writeranchor.NewDurableRetirementServer(listener.Addr().String(), journal, serverTLS, enrollment, heads, receipts, spki(readerTLS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- server.ServeTLS(listener, "", "") }()
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = listener.Close()
+		if err := <-done; err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+			t.Error(err)
+		}
+	})
+	config := writeranchor.ClientConfig{Endpoint: "https://" + listener.Addr().String(), Binding: binding, CustodianSPKISHA256: spki(serverTLS), ExpectedEpoch: first.Epoch}
+	owner.retirementPins = nativecontrol.RetirementArmedExpectation{Binding: binding, OwnerSPKISHA256: enrollment.OwnerSPKISHA256, CustodianSPKISHA256: config.CustodianSPKISHA256, CustodianEndpoint: config.Endpoint}
+	owner.retirementClient, err = writeranchor.NewRetirementClient(config, ownerTLS, enrollment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.ExpectedEpoch = 0
+	reader, err := writeranchor.NewRetirementReceiptReader(config, readerTLS, enrollment, spki(readerTLS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.retirementClient.VerifyCurrent(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.VerifyReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	owner.retirementHead = first
+	owner.retirementArmed = true
+	return reader
+}
+
+func (o *activeRPCOwner) physicalRecord(st *tier1ExecState) nativeidentity.PhysicalIdentityRecord {
+	p := st.parent
+	return nativeidentity.PhysicalIdentityRecord{
+		PermitID: p.Envelope.PermitID, EnvelopeDigest: p.EnvelopeDigest, ParentClaimID: p.ClaimID,
+		DomainID: p.Envelope.DomainID, PolicyDigest: p.Envelope.PolicyDigest,
+		OwnerIncarnation: o.incarnation, OwnerScopeSHA256: o.scopeSHA256,
+		NativeName: p.Envelope.NativeName, CreateStepClaimID: st.create.ID, CreateOperationID: st.createOpID,
+		StartStepClaimID: st.start.ID, StartOperationID: st.startOpID,
+		ResourceID: st.resourceID, Generation: st.generation,
+		StorageBackend: "zfs", Dataset: "private/containers/" + p.Envelope.NativeName, DatasetGUID: st.datasetGUID,
+		PIDNamespaceInode: st.pidnsIno, CgroupInode: st.cgroupIno,
+	}
+}
+
+func activeRetirementRecord(in admission.NativeRetirementIntent, claim admission.NativeRetirementClaim, opID, outcome string) nativeidentity.RetirementOperationRecord {
+	return nativeidentity.RetirementOperationRecord{
+		PermitID: in.PermitID, IntentDigest: claim.IntentDigest, ClaimID: claim.ID,
+		RequestDigest: claim.RequestDigest, DomainID: in.DomainID, PolicyDigest: in.PolicyDigest,
+		NativeName: in.NativeName, ResourceID: in.ResourceID, Dataset: in.Dataset,
+		DatasetGUID: in.DatasetGUID, Step: claim.Step, OperationID: opID, Outcome: outcome,
+	}
 }
 
 func (o *activeRPCOwner) postClaim(ctx context.Context, route string, body any, out any) error {
@@ -212,6 +345,35 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get(nativeidentity.OwnerEpochHeader) != o.incarnation ||
 		r.Header.Get(nativeidentity.OwnerEpochScopeHeader) != o.scopeSHA256 {
 		w.WriteHeader(409)
+		return
+	}
+
+	if r.Method == http.MethodGet && r.URL.Path == "/v1/native/retirement-armed" {
+		challenges := r.Header.Values(nativeidentity.OwnerEpochChallengeHeader)
+		if r.TLS == nil || !o.retirementArmed || o.retirementClient == nil ||
+			len(challenges) != 1 || !tier1Hash64(challenges[0]) ||
+			o.retirementClient.VerifyRetainedCurrent(r.Context(), o.retirementHead) != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		// Exact wire response from a synthetic owner, backed by the concrete
+		// custody transport rather than a test-only controller bypass.
+		raw, err := json.Marshal(struct {
+			Version      string                                   `json:"version"`
+			DomainID     string                                   `json:"domain_id"`
+			PolicyDigest string                                   `json:"policy_digest"`
+			Generation   string                                   `json:"generation"`
+			Scope        string                                   `json:"scope"`
+			Nonce        string                                   `json:"nonce"`
+			Expectation  nativecontrol.RetirementArmedExpectation `json:"expectation"`
+		}{"native-retirement-armed/v1", o.descriptor.DomainID, o.descriptor.PolicyDigest,
+			o.incarnation, o.scopeSHA256, challenges[0], o.retirementPins})
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(raw)
 		return
 	}
 
@@ -493,17 +655,7 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(404)
 			return
 		}
-		p := st.parent
-		_ = json.NewEncoder(w).Encode(nativeidentity.PhysicalIdentityRecord{
-			PermitID: p.Envelope.PermitID, EnvelopeDigest: p.EnvelopeDigest, ParentClaimID: p.ClaimID,
-			DomainID: p.Envelope.DomainID, PolicyDigest: p.Envelope.PolicyDigest,
-			OwnerIncarnation: o.incarnation, OwnerScopeSHA256: o.scopeSHA256,
-			NativeName: p.Envelope.NativeName, CreateStepClaimID: st.create.ID, CreateOperationID: st.createOpID,
-			StartStepClaimID: st.start.ID, StartOperationID: st.startOpID,
-			ResourceID: st.resourceID, Generation: st.generation,
-			StorageBackend: "zfs", Dataset: "private/containers/" + p.Envelope.NativeName, DatasetGUID: st.datasetGUID,
-			PIDNamespaceInode: st.pidnsIno, CgroupInode: st.cgroupIno,
-		})
+		_ = json.NewEncoder(w).Encode(o.physicalRecord(st))
 		return
 	}
 
@@ -542,6 +694,23 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 		if !isDelete {
 			st.stopClaim = claim
 		} else {
+			spend, err := nativecontrol.DeriveRetirementSpend(o.physicalRecord(st), o.retirementHead)
+			if err != nil || !o.retirementArmed || o.retirementClient == nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			spent, err := o.retirementClient.Spend(r.Context(), spend)
+			if err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			accepted := activeRetirementRecord(in, claim, st.deleteOpID, "accepted")
+			next, err := o.retirementClient.RecordAccepted(r.Context(), spend, spent, accepted)
+			if err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			o.retirementHead = next
 			st.deleteClaim = claim
 			if o.dropNextDeleteACK {
 				o.dropNextDeleteACK = false
@@ -625,13 +794,7 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 		if terminal {
 			outcome = "succeeded"
 		}
-		in := st.retireIntent
-		_ = json.NewEncoder(w).Encode(nativeidentity.RetirementOperationRecord{
-			PermitID: in.PermitID, IntentDigest: claim.IntentDigest, ClaimID: claim.ID,
-			RequestDigest: claim.RequestDigest, DomainID: in.DomainID, PolicyDigest: in.PolicyDigest,
-			NativeName: in.NativeName, ResourceID: in.ResourceID, Dataset: in.Dataset,
-			DatasetGUID: in.DatasetGUID, Step: claim.Step, OperationID: opID, Outcome: outcome,
-		})
+		_ = json.NewEncoder(w).Encode(activeRetirementRecord(st.retireIntent, claim, opID, outcome))
 		return
 	}
 	w.WriteHeader(404)
@@ -817,6 +980,7 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 		byStep:          map[string]*tier1ExecState{},
 		byRetireStep:    map[string]*tier1ExecState{},
 	}
+	retirementReader := startFixtureRetirementCustody(t, pki, owner)
 	ownerSrv := httptest.NewUnstartedServer(http.HandlerFunc(owner.serve))
 	ownerSrv.Config.ErrorLog = log.New(io.Discard, "", 0)
 	ownerSrv.TLS = &tls.Config{
@@ -988,7 +1152,9 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 		return nativecontroller.Configuration{
 			Store: store, Policy: policy, DomainBindingSequence: domainBinding.Sequence,
 			PollInterval: 10 * time.Millisecond, TerminalTimeout: 10 * time.Second, RequireOwnerEpoch: true,
+			RetirementCustody: retirementReader, RetirementArmed: &owner.retirementPins,
 			Owner: nativeidentity.Configuration{
+				ExpectedOwnerEpoch: strings.Repeat("7", 64), ExpectedOwnerScope: strings.Repeat("8", 64),
 				Endpoint: ownerSrv.URL, TLS: writerOwnerCallTLS,
 				DomainID: policy.DomainID(), PolicyDigest: policy.Digest(),
 				OwnerClientLeaf: ownerClientFP, OwnerServerLeaf: ownerServerFP,
@@ -1333,6 +1499,17 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	permitA := recoveredA.Record.Physical.PermitID
 	owner.mu.Lock()
 	delete(owner.replacementUUID, permitA)
+	owner.retirementArmed = false
+	owner.mu.Unlock()
+	if _, reason, err := bridge.DeleteStockProviderWithReason(ctx, handleA.String(), authA); !errors.Is(err, gateway.ErrUnavailable) || reason != gateway.NativeStockBlockedRetirementCustody {
+		t.Fatalf("unarmed synthetic owner did not hold the original charge: reason=%q err=%v", reason, err)
+	}
+	owner.mu.Lock()
+	if owner.stopCalls != 0 || owner.deleteCalls != 0 {
+		owner.mu.Unlock()
+		t.Fatal("unarmed owner received a retirement mutation")
+	}
+	owner.retirementArmed = true
 	owner.dropNextDeleteACK = true
 	owner.blockedProofPermit = permitA
 	owner.mu.Unlock()
