@@ -23,6 +23,19 @@ ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C",
 LIMIT = 1 << 20
 BRIDGE_HELPER = "/usr/sbin/dnsmasq"
 BRIDGE_PACKAGE = "dnsmasq-base"
+INCUS_PACKAGES = ("incus", "incus-base", "incus-client", "lxd", "lxd-client")
+RETAINED_INCUS_PATHS = (
+    "/var/lib/incus", "/var/lib/lxd", "/var/snap/lxd", "/snap/lxd/current", "/etc/incus", "/etc/lxd",
+    "/etc/default/incus", "/etc/default/lxd", "/usr/bin/incus", "/usr/bin/incusd", "/usr/bin/lxc",
+    "/usr/local/bin/incus", "/usr/local/bin/incusd", "/opt/incus", "/usr/libexec/incus",
+)
+UNIT_PATHS = ("/etc/systemd/system", "/run/systemd/system", "/run/systemd/transient",
+              "/run/systemd/generator", "/run/systemd/generator.early", "/run/systemd/generator.late",
+              "/usr/local/lib/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system")
+INCUS_UNITS = ("incus.service", "incus.socket", "lxd.service", "lxd.socket", "snap.lxd.daemon.service",
+               "snap.lxd.daemon.unix.socket")
+INSPECTION_ERRORS = (OSError, ValueError, AttributeError, KeyError, TypeError, http.client.HTTPException,
+                     subprocess.SubprocessError)
 STATES = {"missing", "pristine", "pristine_missing_dnsmasq", "configured", "manual_review", "unsupported"}
 
 
@@ -75,9 +88,11 @@ def classify(server, pools, profile, fetch):
         raise Unknown()
     roots = [v.get("pool") for v in profile["devices"].values()
              if v.get("type") == "disk" and v.get("path") == "/"]
-    if len(roots) == 1 and any(isinstance(p, dict) and p.get("name") == roots[0]
-         and p.get("status") == "Created" and p.get("driver") for p in pools):
-        return "configured", version
+    if len(roots) == 1 and isinstance(roots[0], str) and roots[0]:
+        rows = [p for p in pools if isinstance(p, dict) and p.get("name") == roots[0]]
+        if (len(rows) == 1 and rows[0].get("status") == "Created" and
+                isinstance(rows[0].get("driver"), str) and rows[0]["driver"]):
+            return "configured", version
     if (pools or profile["devices"] or profile.get("config") != {} or
             profile.get("name") != "default" or server.get("config") != {} or
             server["environment"].get("server_clustered") is not False):
@@ -244,40 +259,125 @@ def prepared_bridge_helper_state():
         return "unknown"
 
 
-def inspect(on_missing_bridge_helper=None):
-    if not os_supported():
-        return "unsupported", ""
-    if os.path.exists(SOCKET):
-        server = api("")
-        state, version = classify(server, api("/storage-pools?recursion=1"), api("/profiles/default"), api)
-        # Minimal initialization of a pristine daemon creates a managed bridge.
-        # For preinstalled Incus, do not approve an initialization that cannot
-        # start that bridge, and do not install missing packages on this path.
-        # Fresh package installation supplies dnsmasq-base before this recheck.
-        if state == "pristine":
-            helper = prepared_bridge_helper_state()
-            if helper == "absent":
-                if on_missing_bridge_helper is not None:
-                    on_missing_bridge_helper(server, version)
-                return "pristine_missing_dnsmasq", version
-            if helper != "installed":
-                return "manual_review", version
-        return state, version
-    # An unavailable daemon, live LXD or retained database is not "not installed".
-    paths = ("/var/lib/incus", "/var/lib/lxd", "/var/snap/lxd", "/usr/bin/incus",
-             "/usr/local/bin/incus", "/opt/incus", "/usr/libexec/incus")
-    if any(os.path.lexists(p) for p in paths):
-        return "manual_review", ""
-    for pkg in ("incus", "incus-base", "incus-client", "lxd"):
-        p = subprocess.run(["/usr/bin/dpkg-query", "-W", "-f=${db:Status-Abbrev}", pkg],
-                           env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, timeout=10, check=False)
-        if p.returncode == 0:
-            return "manual_review", ""
-        if p.returncode != 1:
+def incus_socket_identity():
+    """Check the fixed packaged daemon socket without following alias paths."""
+    for name in ("/", "/var", "/var/lib", "/var/lib/incus"):
+        try:
+            node = os.lstat(name)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISDIR(node.st_mode) or node.st_uid or node.st_mode & 0o022:
             raise Unknown()
-    version = candidate()
-    return ("missing", version) if version else ("manual_review", "")
+    try:
+        node = os.lstat(SOCKET)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISSOCK(node.st_mode) or node.st_uid:
+        raise Unknown()
+    return node.st_dev, node.st_ino, node.st_ctime_ns
+
+
+def retained_incus_path():
+    # lstat also detects a dangling symlink or a masked unit. Permission,
+    # I/O, or invalid path errors are unknown, not affirmative absence.
+    candidates = (*RETAINED_INCUS_PATHS,
+                  *(directory + "/" + unit for directory in UNIT_PATHS for unit in INCUS_UNITS))
+    for name in candidates:
+        try:
+            os.lstat(name)
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
+def inactive_incus_state():
+    # Short, fixed, read-only queries. Exit 1 alone does not prove absence.
+    # Incus packages or retained markers never become safe to initialize from
+    # a failed daemon connection. Unknown packages are not clean declarations.
+    retained = retained_incus_path()
+    installed_daemon = partial_package = uncertain = False
+    for pkg in INCUS_PACKAGES:
+        p = subprocess.run(["/usr/bin/dpkg-query", "-W", "-f=${db:Status-Abbrev}\n", pkg],
+                           env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=2, check=False)
+        absent = ("dpkg-query: no packages found matching " + pkg + "\n").encode("ascii")
+        if p.returncode == 1 and not p.stdout and p.stderr == absent:
+            continue
+        if p.returncode or p.stderr or not re.fullmatch(rb"[uihrp][nciUFWtH][ R]\n", p.stdout):
+            uncertain = True
+            continue
+        if p.stdout in (b"ii \n", b"hi \n"):
+            installed_daemon |= pkg in ("incus", "incus-base")
+            partial_package |= pkg in ("lxd", "lxd-client")
+        else:
+            partial_package = True
+        retained = True
+    if partial_package:
+        return "retained_or_partial"
+    if uncertain:
+        return "local_inventory_unknown"
+    if installed_daemon:
+        return "daemon_inactive"
+    return "retained_or_partial" if retained else "absent"
+
+
+def inspect(on_missing_bridge_helper=None, on_reason=None):
+    def observed(state, version, reason):
+        if on_reason is not None:
+            on_reason(reason)
+        return state, version
+
+    try:
+        if not os_supported():
+            return observed("unsupported", "", "unsupported_platform")
+        before = incus_socket_identity()
+    except (Unknown, *INSPECTION_ERRORS):
+        return observed("manual_review", "", "local_inventory_unknown")
+
+    if before is not None:
+        try:
+            server = api("")
+            state, version = classify(server, api("/storage-pools?recursion=1"), api("/profiles/default"), api)
+            helper = prepared_bridge_helper_state() if state == "pristine" else None
+            if incus_socket_identity() != before:
+                raise Unknown()
+            # Only review-package absence after stable, authorized daemon reads.
+            if state == "pristine":
+                if helper == "absent":
+                    if on_missing_bridge_helper is not None:
+                        on_missing_bridge_helper(server, version)
+                    if incus_socket_identity() != before:
+                        raise Unknown()
+                    return observed("pristine_missing_dnsmasq", version, "bridge_prerequisite_missing")
+                if helper != "installed":
+                    return observed("manual_review", version, "bridge_prerequisite_unverified")
+                return observed("pristine", version, "ready_for_initialization")
+            if state == "configured":
+                return observed(state, version, "configured_preserve")
+            if state == "unsupported":
+                return observed(state, version, "unsupported_daemon_version")
+            return observed("manual_review", version, "retained_or_partial")
+        except (Unknown, *INSPECTION_ERRORS):
+            return observed("manual_review", "", "daemon_unavailable")
+
+    try:
+        footprint = inactive_incus_state()
+        if footprint != "absent":
+            return observed("manual_review", "", footprint)
+        version = candidate()
+        if not version:
+            return observed("manual_review", "", "no_supported_package_candidate")
+        # A concurrent native setup invalidates even a valid cached candidate.
+        if incus_socket_identity() is not None:
+            return observed("manual_review", "", "daemon_unavailable")
+        footprint = inactive_incus_state()
+        if footprint != "absent":
+            return observed("manual_review", "", footprint)
+        return observed("missing", version, "clean_candidate")
+    except (Unknown, *INSPECTION_ERRORS):
+        return observed("manual_review", "", "local_inventory_unknown")
+
 
 
 def inspect_bridge_apt_cache(cache, architecture):
@@ -641,13 +741,17 @@ def main(args):
     bridge_hint = None
     bridge_identity = None
     diagnostic_fingerprint = None
+    preflight_reason = None
     if mode == "inspect":
         def observe_bridge(server, version):
             nonlocal bridge_hint, diagnostic_fingerprint
             diagnostic_fingerprint = bridge_apt_daemon_fingerprint(server, version)
             bridge_hint = scoped_bridge_apt_hint(server, version, read_bridge_apt_hint,
                                                  inspect, api, time.monotonic)
-        result = ("observed", *inspect(observe_bridge))
+        def observe_reason(reason):
+            nonlocal preflight_reason
+            preflight_reason = reason
+        result = ("observed", *inspect(observe_bridge, observe_reason))
         if result[1] == "pristine_missing_dnsmasq":
             bridge_identity = scoped_bridge_review_identity(native_package_architecture, inspect,
                                                              api, time.monotonic)
@@ -656,7 +760,9 @@ def main(args):
             raise Unknown()
         result = apply((expected, expected_version), nonce, connector)
     reply = dict(zip(("outcome", "state", "server_version"), result))
-    if bridge_hint is not None:
+    if preflight_reason is not None:
+        reply["incus_preflight_reason"] = preflight_reason
+    if result[1] == "pristine_missing_dnsmasq" and bridge_hint is not None:
         reply["bridge_apt_hint"] = bridge_hint
     if (bridge_identity is not None and bridge_identity[0] == result[2] and
             bridge_identity[1]["server_certificate_sha256"] == diagnostic_fingerprint):
