@@ -37,20 +37,48 @@ func preflightSignedObserverPressureLaunch(configPath string, input *observerSig
 	if input == nil {
 		return nil, nil
 	}
-	// This composer can prepare only a current-pressure owner. Refuse a
-	// positive policy before opening even the observer configuration.
-	if input.historyRetention != 0 || input.bundle == nil || !observerPressureAuthorityLive(input.bundle.authority) ||
-		len(input.manifest) == 0 || len(input.manifest) > maxObserverPressureManifestBytes ||
-		len(input.envelope) == 0 || len(input.envelope) > maxObserverPressureDeploymentEnvelopeBytes {
+	if !currentObserverPressureInputReady(input) {
 		return nil, gatewayrpc.ErrConfiguration
 	}
-	config, digest, err := readObserverDashboardConfigSnapshot(configPath)
+	snapshot, err := readSignedObserverConfig(configPath)
 	if err != nil {
 		return nil, err
 	}
-	pressure, frozen, err := prepareSignedObserverPressurePilotWithBundle(input.manifest, input.envelope, digest, input.bundle, input.trust)
+	return preflightSignedObserverPressureSnapshot(snapshot, input)
+}
+
+// signedObserverConfig pairs the digest and normal parse from one protected
+// read. Keep the pair private; neither part is an independent assertion.
+type signedObserverConfig struct {
+	config observerDashboardConfig
+	digest [32]byte
+}
+
+func readSignedObserverConfig(path string) (*signedObserverConfig, error) {
+	config, digest, err := readObserverDashboardConfigSnapshot(path)
+	if err != nil {
+		return nil, err
+	}
+	return &signedObserverConfig{config: config, digest: digest}, nil
+}
+
+func preflightSignedObserverPressureSnapshot(snapshot *signedObserverConfig, input *observerSignedPressureLaunchInput) (*dormantObserverPressureLaunch, error) {
+	if input == nil {
+		return nil, nil
+	}
+	if snapshot == nil || !currentObserverPressureInputReady(input) {
+		return nil, gatewayrpc.ErrConfiguration
+	}
+	pressure, frozen, err := prepareSignedObserverPressurePilotWithBundle(input.manifest, input.envelope, snapshot.digest, input.bundle, input.trust)
 	if err != nil || pressure == nil || !pressure.live() {
 		return nil, gatewayrpc.ErrConfiguration
 	}
-	return &dormantObserverPressureLaunch{config: config, pressure: pressure, reservations: frozen.reservations}, nil
+	return &dormantObserverPressureLaunch{config: snapshot.config, pressure: pressure, reservations: frozen.reservations}, nil
+}
+
+func currentObserverPressureInputReady(input *observerSignedPressureLaunchInput) bool {
+	return input != nil && input.historyRetention == 0 && input.bundle != nil &&
+		observerPressureAuthorityLive(input.bundle.authority) &&
+		len(input.manifest) > 0 && len(input.manifest) <= maxObserverPressureManifestBytes &&
+		len(input.envelope) > 0 && len(input.envelope) <= maxObserverPressureDeploymentEnvelopeBytes
 }
