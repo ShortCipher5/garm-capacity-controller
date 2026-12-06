@@ -16,7 +16,7 @@ import (
 )
 
 func TestReviewedDormantGroupIsSeparateExactAndHistorical(t *testing.T) {
-	now := time.Now()
+	now := time.Now().Add(-tier2LinkageTTL + 4*time.Second)
 	target, b := linkFixture()
 	scope := GuidedDormantLinkageScope{
 		TargetID: target.ID, HostID: target.Enrollment.HostID, ConnectionID: target.Enrollment.ConnectionID, Project: target.Project,
@@ -36,7 +36,10 @@ func TestReviewedDormantGroupIsSeparateExactAndHistorical(t *testing.T) {
 			scope: scope, now: func() time.Time { return now },
 			resolve: func(context.Context) (tier2DormantGroupReview, error) {
 				reviews++
-				return tier2DormantGroupReview{input: input, stage: func(context.Context) (admission.Tier2DormantGroupMembership, error) {
+				return tier2DormantGroupReview{input: input, stage: func(ctx context.Context) (admission.Tier2DormantGroupMembership, error) {
+					if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(now.Add(tier2LinkageTTL)) {
+						t.Fatalf("commit exceeded review lease: %v", deadline)
+					}
 					commits++
 					historical = admission.Tier2DormantGroupMembership{Request: input, RecordedAt: now, AuditSequence: 2}
 					return historical, nil

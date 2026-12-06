@@ -21,7 +21,7 @@ func TestReviewedTier2StageRequiresExactEnrollmentAndNeverRetriesUncertainStage(
 	now := time.Now()
 	d := strings.Repeat("a", 64)
 	const request, pool = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
-	stages, reviews, lookups := 0, 0, 0
+	stages, reviews, lookups, guards := 0, 0, 0, 0
 	var result garmmanagement.StagedPool
 	target, _ := linkFixture()
 	enrollment := target.Enrollment
@@ -34,10 +34,17 @@ func TestReviewedTier2StageRequiresExactEnrollmentAndNeverRetriesUncertainStage(
 			return tier2StockStageAttempt{
 				summary: garmmanagement.Tier2StockStageSummary{
 					RepositoryID: linkTestRepo, StageID: request, ProviderName: "provider", ForgeEndpoint: "forge",
-					RepositoryFingerprint: d, SpecFingerprint: d, ExpiresAt: now.Add(time.Minute),
+					RepositoryFingerprint: d, SpecFingerprint: d, ExpiresAt: now.Add(4 * time.Second),
 				},
-				stage: func(context.Context) (garmmanagement.StagedPool, error) {
+				stage: func(ctx context.Context, guard func(context.Context) error) (garmmanagement.StagedPool, error) {
 					stages++
+					if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(now.Add(4*time.Second)) {
+						t.Fatalf("stage exceeded review lease: %v", deadline)
+					}
+					guards++
+					if err := guard(ctx); err != nil {
+						t.Fatal(err)
+					}
 					return garmmanagement.StagedPool{}, errors.New("lost acknowledgement")
 				},
 			}, nil
@@ -79,7 +86,7 @@ func TestReviewedTier2StageRequiresExactEnrollmentAndNeverRetriesUncertainStage(
 	if current == stale {
 		t.Fatal("fresh review did not replace token")
 	}
-	if w := send(tier2StockStageConfirmPath, linkConfirmation(current)); w.Code != 409 || stages != 1 {
+	if w := send(tier2StockStageConfirmPath, linkConfirmation(current)); w.Code != 409 || stages != 1 || guards != 1 {
 		t.Fatalf("uncertain stage not held: %d", w.Code)
 	}
 	if w := send(tier2StockStageConfirmPath, linkConfirmation(current)); w.Code != 409 || stages != 1 {

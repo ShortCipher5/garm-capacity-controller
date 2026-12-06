@@ -26,7 +26,7 @@ const (
 type tier2StockStageAttempt struct {
 	summary    garmmanagement.Tier2StockStageSummary
 	enrollment admission.Tier2LinkEnrollmentRef
-	stage      func(context.Context) (garmmanagement.StagedPool, error)
+	stage      func(context.Context, func(context.Context) error) (garmmanagement.StagedPool, error)
 }
 
 type tier2StockStageControl struct {
@@ -57,8 +57,8 @@ func (h *Handler) ConfigureReviewedTier2StockStaging(target string, stager *garm
 			if err != nil {
 				return tier2StockStageAttempt{}, err
 			}
-			return tier2StockStageAttempt{summary: review.Summary(), stage: func(call context.Context) (garmmanagement.StagedPool, error) {
-				return stager.Stage(call, review)
+			return tier2StockStageAttempt{summary: review.Summary(), stage: func(call context.Context, guard func(context.Context) error) (garmmanagement.StagedPool, error) {
+				return stager.StageWithEnrollmentGuard(call, review, guard)
 			}}, nil
 		},
 	}
@@ -185,8 +185,20 @@ func (h *Handler) serveReviewedTier2StockStage(w http.ResponseWriter, r *http.Re
 			return
 		}
 		pending := s.pending
-		enrolled, err := s.checkEnrollment(ctx)
-		if err != nil || ctx.Err() != nil || enrolled != pending.enrollment {
+		ctx, stop := context.WithDeadline(ctx, s.expires)
+		defer stop()
+		if ctx.Err() != nil {
+			tier2LinkError(w, 409, "fresh_exact_review_required_or_read_status")
+			return
+		}
+		guard := func(call context.Context) error {
+			enrolled, err := s.checkEnrollment(call)
+			if err != nil || call.Err() != nil || enrolled != pending.enrollment {
+				return admission.ErrTier2LinkConflict
+			}
+			return nil
+		}
+		if guard(ctx) != nil {
 			s.token, s.pending = "", tier2StockStageAttempt{}
 			tier2LinkError(w, 409, "exact_disabled_enrollment_required")
 			return
@@ -195,7 +207,7 @@ func (h *Handler) serveReviewedTier2StockStage(w http.ResponseWriter, r *http.Re
 		// it on cancellation, an unavailable result, or a lost response.
 		s.attempted = true
 		s.token, s.pending = "", tier2StockStageAttempt{}
-		p, err := pending.stage(ctx)
+		p, err := pending.stage(ctx, guard)
 		v := pending.summary
 		if err != nil || ctx.Err() != nil || !tier2StageReceiptValid(p) || p.RequestID != v.StageID ||
 			p.RepositoryID != v.RepositoryID || p.ProviderName != v.ProviderName || p.SpecFingerprint != v.SpecFingerprint {

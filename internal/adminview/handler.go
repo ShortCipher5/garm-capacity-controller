@@ -260,7 +260,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveReviewedTier2StockStage(w, r)
 		return
 	}
-	if r.URL.Path == "/admin/api/v1/incus-setup/link/review" || r.URL.Path == "/admin/api/v1/incus-setup/link/confirm" {
+	if r.URL.Path == "/admin/api/v1/incus-setup/link/review" || r.URL.Path == "/admin/api/v1/incus-setup/link/confirm" || r.URL.Path == tier2LinkStatusPath {
 		h.serveGuidedDormantLinkage(w, r, r.URL.Path == "/admin/api/v1/incus-setup/link/confirm")
 		return
 	}

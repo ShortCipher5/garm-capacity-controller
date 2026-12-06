@@ -34,16 +34,20 @@ func (s GuidedDormantLinkageScope) Valid() bool {
 
 type guidedStageReceiptResolver func(context.Context) (*garmmanagement.RepositoryPreactivationReviewer, garmmanagement.DisabledPoolStageScope, error)
 
-func (h *Handler) ConfigureGuidedDormantLinkage(scope GuidedDormantLinkageScope, endpoint, storagePool string) error {
-	if h == nil {
+func (h *Handler) ConfigureGuidedDormantLinkage(scope GuidedDormantLinkageScope, endpoint, storagePool string, original ...string) error {
+	if h == nil || len(original) > 1 || (len(original) == 1 && !admission.ValidOnboardingRequestID(original[0])) {
 		return ErrConfiguration
+	}
+	originRequestID := ""
+	if len(original) == 1 {
+		originRequestID = original[0]
 	}
 	journal, ok := h.garm.(*journalledGarm)
 	if !ok || journal.writes || journal.stageReview == nil || !journal.repositoryPreactivationEnabled() {
 		return ErrConfiguration
 	}
 	stage := *journal.stageReview
-	return h.configureGuidedDormantLinkage(scope, endpoint, storagePool, false, func(context.Context) (*garmmanagement.RepositoryPreactivationReviewer, garmmanagement.DisabledPoolStageScope, error) {
+	return h.configureGuidedDormantLinkage(scope, endpoint, storagePool, originRequestID, false, func(context.Context) (*garmmanagement.RepositoryPreactivationReviewer, garmmanagement.DisabledPoolStageScope, error) {
 		return journal.preactivation, stage, nil
 	})
 }
@@ -55,10 +59,10 @@ func (h *Handler) ConfigureGuidedDormantLinkageFromStage(scope GuidedDormantLink
 	if stager == nil || !admission.ValidOnboardingRequestID(originRequestID) {
 		return ErrConfiguration
 	}
-	return h.configureGuidedDormantLinkage(scope, endpoint, storagePool, true, stager.PreactivationForReceipt)
+	return h.configureGuidedDormantLinkage(scope, endpoint, storagePool, originRequestID, true, stager.PreactivationForReceipt)
 }
 
-func (h *Handler) configureGuidedDormantLinkage(scope GuidedDormantLinkageScope, endpoint, storagePool string, dynamic bool, stageReceipt guidedStageReceiptResolver) error {
+func (h *Handler) configureGuidedDormantLinkage(scope GuidedDormantLinkageScope, endpoint, storagePool, originRequestID string, dynamic bool, stageReceipt guidedStageReceiptResolver) error {
 	if h == nil || h.store == nil || !h.guidedOnboarding || !h.management || h.garmWrites ||
 		h.tier2Linkage != nil || (h.tier2DormantGroup != nil && h.tier2DormantGroup.dynamicStage != dynamic) || !scope.Valid() ||
 		!admission.ValidConnectionEndpoint(endpoint) || !admission.ValidConnectionProject(storagePool) || stageReceipt == nil {
@@ -123,6 +127,21 @@ func (h *Handler) configureGuidedDormantLinkage(scope GuidedDormantLinkageScope,
 		return err
 	}
 	linkage.dynamicStage = dynamic
+	if originRequestID != "" {
+		linkage.history = func(ctx context.Context) (admission.Tier2DormantPoolLink, bool, error) {
+			// Dynamic resolver uses only the original local stage receipt.
+			// Never call the reviewer or contact stock for historical status.
+			_, stage, err := stageReceipt(ctx)
+			if err != nil || ctx.Err() != nil || !stage.Valid() {
+				return admission.Tier2DormantPoolLink{}, false, admission.ErrTier2LinkConflict
+			}
+			return h.store.ResolveTier2DormantGroupOriginal(ctx, admission.Tier2DormantGroupScope{
+				Actor: scope.Actor, HostID: scope.HostID, ConnectionID: scope.ConnectionID, GroupID: scope.GroupID,
+				RegistrationID: originRequestID, StageID: stage.RequestID, RepositoryID: stage.RepositoryID, PoolID: stage.PoolID,
+				ProviderName: scope.Provider, ForgeEndpoint: stage.ForgeEndpoint, ExpectedEndpoint: endpoint, ExpectedProject: scope.Project,
+			})
+		}
+	}
 	h.tier2Linkage = linkage
 	h.tier2LinkageTarget = scope.TargetID
 	return nil
@@ -131,6 +150,10 @@ func (h *Handler) configureGuidedDormantLinkage(scope GuidedDormantLinkageScope,
 func (h *Handler) serveGuidedDormantLinkage(w http.ResponseWriter, r *http.Request, confirm bool) {
 	if h.tier2Linkage == nil {
 		http.NotFound(w, r)
+		return
+	}
+	if r.URL.Path == tier2LinkStatusPath {
+		h.tier2Linkage.Status(w, r)
 		return
 	}
 	if confirm {

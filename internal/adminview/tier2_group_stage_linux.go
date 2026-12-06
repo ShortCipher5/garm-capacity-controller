@@ -278,6 +278,12 @@ func (h *Handler) serveReviewedTier2DormantGroup(w http.ResponseWriter, r *http.
 			tier2LinkError(w, 409, "fresh_exact_review_required_or_read_status")
 			return
 		}
+		ctx, stop := context.WithDeadline(ctx, p.expires)
+		defer stop()
+		if ctx.Err() != nil {
+			tier2LinkError(w, 409, "fresh_exact_review_required_or_read_status")
+			return
+		}
 		s.pending = tier2DormantGroupReview{}
 		out, err := p.stage(ctx)
 		if err != nil || ctx.Err() != nil || out.Request != p.input || out.AuditSequence <= 0 || out.RecordedAt.IsZero() {

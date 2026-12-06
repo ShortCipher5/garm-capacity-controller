@@ -394,3 +394,36 @@ func TestTier2DormantLinkageRecoversCommittedReceiptAfterHandlerRestart(t *testi
 		t.Fatal(rows, err)
 	}
 }
+
+func TestDormantLinkStatusAuthenticatesAndReadsOnlyHistoricalScopeAfterRestart(t *testing.T) {
+	target, b := linkFixture()
+	target.GroupRevision = 99
+	h := b.linker(t, target)
+	out := admission.Tier2DormantPoolLink{Request: admission.Tier2DormantPoolLinkRequest{
+		Actor: target.Actor, GroupID: target.GroupID, GroupPolicyRevision: 42, Enrollment: target.Enrollment, Stock: b.pins,
+	}, RecordedAt: time.Unix(12, 0), AuditSequence: 1, NeedsPolicyReview: true}
+	reads := 0
+	h.history = func(context.Context) (admission.Tier2DormantPoolLink, bool, error) {
+		reads++
+		return out, true, nil
+	}
+	const request = `{"target":"target-1"}`
+	if w := linkSend(h.Status, http.MethodPost, request, target.Actor, "https://bad.test", true); w.Code != 403 || reads != 0 {
+		t.Fatalf("wrong origin reached history: %d", w.Code)
+	}
+	if w := linkAuthorized(h.Status, `{"target":"target-1","confirm":true}`); w.Code != 400 || reads != 0 {
+		t.Fatalf("status accepted extra scope: %d", w.Code)
+	}
+	w := linkAuthorized(h.Status, request)
+	var receipt tier2LinkReceipt
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &receipt) != nil || receipt.Status != "historical_dormant_link" ||
+		receipt.HostID != target.Enrollment.HostID || receipt.GroupPolicyRevision != 42 ||
+		receipt.Repository != b.pins.RepositoryID || receipt.Pool != b.pins.PoolID || !receipt.RecordedAt.Equal(out.RecordedAt) ||
+		b.commit != 0 || b.stock != 0 || reads != 1 {
+		t.Fatalf("bad local history: %d %s", w.Code, w.Body)
+	}
+	out.Request.Enrollment.HostID = "other-host"
+	if w := linkAuthorized(h.Status, request); w.Code != 409 || b.commit != 0 || b.stock != 0 {
+		t.Fatalf("foreign history: %d %s", w.Code, w.Body)
+	}
+}
