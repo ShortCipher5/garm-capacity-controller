@@ -240,11 +240,25 @@ func observeTerminal(t *testing.T, f *nativeBridgeFixture, repository, permit st
 		if err != nil {
 			t.Fatal(err)
 		}
+		regFacts, regOK := legacy.Facts()
+		if !legacy.Current() || !regOK || regFacts.PermitID != permit || regFacts.ResourceID != b.ResourceID ||
+			regFacts.DomainID != b.DomainID || regFacts.PolicyDigest != b.PolicyDigest ||
+			regFacts.InstanceName != b.Instance.Name || regFacts.Row.AgentID != b.Runner.RunnerID ||
+			regFacts.Enrolled.GitHubSource != source.SourceID() || regFacts.Enrolled.GitHubRepositoryID != 22 ||
+			regFacts.Enrolled.OwnershipFingerprint == "" || regFacts.Row.OwnershipFingerprint != regFacts.Enrolled.OwnershipFingerprint {
+			t.Fatalf("original registration facts incomplete: %+v ok=%v", regFacts, regOK)
+		}
 		legacyAssignment, ok := legacy.BindActive(r)
 		if facts, current := legacyAssignment.Facts(); !ok || !current || facts.Job != key || facts.CheckRunID != 0 {
 			t.Fatal("ordinary numeric registration changed", facts)
 		}
 		legacy.Revoke()
+		if legacy.Current() {
+			t.Fatal("revoked original registration still reported current")
+		}
+		if _, ok := legacy.Facts(); ok {
+			t.Fatal("revoked original registration still returned facts")
+		}
 		if _, ok := counter.BindActive(r); ok {
 			t.Fatal("unsealed numeric job receipt downgraded the Check Run registration")
 		}

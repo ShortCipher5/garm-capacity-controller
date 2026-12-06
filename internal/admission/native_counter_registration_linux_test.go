@@ -68,8 +68,52 @@ func TestCounterRegistrationRefusesLostEpoch(t *testing.T) {
 	}
 	var zero NativeCounterRegistration
 	zero.Revoke()
+	if zero.Current() {
+		t.Fatal("zero registration reported current")
+	}
+	if _, ok := zero.Facts(); ok {
+		t.Fatal("zero registration returned facts")
+	}
 	if _, ok := zero.BindActive(demandrepair.ActiveRunnerAssignment{}); ok {
 		t.Fatal("zero registration accepted")
+	}
+}
+
+func TestCounterRegistrationCurrentAndFactsRespectCustody(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	now := time.Now().UTC().Truncate(time.Second)
+	s := &counterRegistrationState{
+		ctx: ctx, store: &SQLiteStore{},
+		permit: "permit-1", resource: "11111111-1111-4111-8111-111111111111",
+		repository: "22222222-2222-4222-8222-222222222222", stockSource: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		row: "33333333-3333-4333-8333-333333333333", pool: "44444444-4444-4444-8444-444444444444",
+		githubSource: "gh-source", domainID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		policyDigest: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+		controllerID: "55555555-5555-4555-8555-555555555555", providerName: "native-provider",
+		ownershipFingerprint: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+		instanceName:         "runner-one", githubRepo: 99, runner: 42,
+		boundAt: now, runnerObservedAt: now.Add(-time.Second),
+	}
+	r := NativeCounterRegistration{s}
+	if !r.Current() {
+		t.Fatal("live registration reported not current")
+	}
+	facts, ok := r.Facts()
+	if !ok || facts.PermitID != "permit-1" || facts.ResourceID != s.resource ||
+		facts.DomainID != s.domainID || facts.PolicyDigest != s.policyDigest ||
+		facts.InstanceName != "runner-one" || facts.Row.AgentID != 42 ||
+		facts.Enrolled.GitHubSource != "gh-source" || facts.Enrolled.GitHubRepositoryID != 99 ||
+		facts.Enrolled.OwnershipFingerprint != s.ownershipFingerprint ||
+		facts.Row.OwnershipFingerprint != s.ownershipFingerprint || !facts.BoundAt.Equal(now) {
+		t.Fatalf("unexpected registration facts: %+v ok=%v", facts, ok)
+	}
+	r.Revoke()
+	if r.Current() {
+		t.Fatal("revoked registration still current")
+	}
+	if _, ok := r.Facts(); ok {
+		t.Fatal("revoked registration still exposed facts")
 	}
 }
 

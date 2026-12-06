@@ -9,12 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecapsule"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontrol"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativedomain"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativequota"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -35,6 +37,7 @@ type controlConfig struct {
 	OwnerCertificate     string                    `json:"owner_certificate"`
 	OwnerKey             string                    `json:"owner_key"`
 	ControllerCA         string                    `json:"controller_ca"`
+	EnableCounterCustody bool                      `json:"enable_counter_custody,omitempty"`
 }
 
 func rootData(path string, secret bool, limit int64) ([]byte, error) {
@@ -156,9 +159,24 @@ func serveConfiguredOwner(ctx context.Context, path string, domain *nativedomain
 		return e
 	}
 	defer claims.Close()
-	server, e := nativecontrol.NewExecutionServer(api, policy, claims, boundary.reader, pools, serverTLS, ownerTLS, config.ControllerClientLeaf)
-	if e != nil {
-		return e
+	var server *http.Server
+	if config.EnableCounterCustody {
+		procRoot, err := nativecapsule.OpenQualifiedOwnerProcRoot(ctx)
+		if err != nil {
+			return errOwner
+		}
+		defer procRoot.Close()
+		var closeCounters func()
+		server, closeCounters, e = nativecontrol.NewExecutionServerWithCounters(ctx, api, policy, claims, boundary.reader, pools, serverTLS, ownerTLS, config.ControllerClientLeaf, procRoot)
+		if e != nil {
+			return e
+		}
+		defer closeCounters()
+	} else {
+		server, e = nativecontrol.NewExecutionServer(api, policy, claims, boundary.reader, pools, serverTLS, ownerTLS, config.ControllerClientLeaf)
+		if e != nil {
+			return e
+		}
 	}
 	listener, e := net.Listen("tcp", config.Listen)
 	if e != nil {
