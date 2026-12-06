@@ -136,8 +136,10 @@ func TestRetirementTransportRequiresIndependentHeadAndFreshOwner(t *testing.T) {
 				if _, err := wrongRole.Read(t.Context(), req, next, expected); err == nil {
 					t.Fatal("owner TLS credential read archived bytes")
 				}
-				readerWriter := &RetirementClient{inner: archive.inner, enrolled: enrolled}
-				if readerWriter.VerifyCurrent(t.Context(), first) == nil {
+				onlyReader := *archive.inner
+				onlyReader.conf.ExpectedEpoch = recorded.Epoch
+				readerWriter := &RetirementClient{inner: &onlyReader, enrolled: enrolled}
+				if readerWriter.VerifyCurrent(t.Context(), recorded) == nil {
 					t.Fatal("reader TLS credential armed owner")
 				}
 				if replay, err := c.RecordAccepted(t.Context(), req, next, accepted); err == nil || replay != (Head{}) {
