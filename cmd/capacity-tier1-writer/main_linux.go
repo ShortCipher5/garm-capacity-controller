@@ -46,6 +46,8 @@ var (
 	errOptInRequired       = errors.New("tier1 writer serving is default-off; pass --allow-experimental-tier1-writer explicitly")
 	errConfig              = errors.New("invalid tier1 writer configuration")
 	errGuardedOwnerCustody = errors.New("installed Tier 1 scaling disabled: independently pinned owner write-attempt custody is unavailable")
+	errGuardedOwnerEpoch   = errors.New("installed Tier 1 scaling disabled: the exact enrolled owner incarnation and scope are required")
+	errGuardedZFS          = errors.New("installed Tier 1 scaling disabled: the exact owner policy must enroll a ZFS dataset for each guarded pool")
 )
 
 type writerGarmConfig struct {
@@ -62,6 +64,8 @@ type writerHostConfig struct {
 	OwnerTLS              securefiles.TLSFiles `json:"owner_tls"`
 	OwnerClientLeaf       string               `json:"owner_client_leaf"`
 	OwnerServerLeaf       string               `json:"owner_server_leaf"`
+	ExpectedOwnerEpoch    string               `json:"expected_owner_epoch"`
+	ExpectedOwnerScope    string               `json:"expected_owner_scope"`
 }
 
 type writerPoolConfig struct {
@@ -159,6 +163,13 @@ func validateServeConfig(cfg writerServeConfig) error {
 			if err != nil || !policy.Protected() || policy.Controller() != cfg.Controller || policy.Host() != host {
 				return errConfig
 			}
+			if !isHex32(hc.ExpectedOwnerEpoch) || !isHex32(hc.ExpectedOwnerScope) ||
+				hc.ExpectedOwnerEpoch == strings.Repeat("0", 64) || hc.ExpectedOwnerScope == strings.Repeat("0", 64) {
+				return errGuardedOwnerEpoch
+			}
+			if hc.Policy.Pools[poolID].ZFSDataset == "" {
+				return errGuardedZFS
+			}
 		}
 	}
 	return nil
@@ -251,12 +262,14 @@ func buildActiveNativeStock(ctx context.Context, srv *tier1writer.Server, cfg wr
 				DomainBindingSequence: hc.DomainBindingSequence,
 				RequireOwnerEpoch:     true,
 				Owner: nativeidentity.Configuration{
-					Endpoint:        hc.OwnerEndpoint,
-					TLS:             ownerCreds,
-					DomainID:        policy.DomainID(),
-					PolicyDigest:    policy.Digest(),
-					OwnerClientLeaf: hc.OwnerClientLeaf,
-					OwnerServerLeaf: hc.OwnerServerLeaf,
+					Endpoint:           hc.OwnerEndpoint,
+					TLS:                ownerCreds,
+					DomainID:           policy.DomainID(),
+					PolicyDigest:       policy.Digest(),
+					OwnerClientLeaf:    hc.OwnerClientLeaf,
+					OwnerServerLeaf:    hc.OwnerServerLeaf,
+					ExpectedOwnerEpoch: hc.ExpectedOwnerEpoch,
+					ExpectedOwnerScope: hc.ExpectedOwnerScope,
 				},
 			}
 		}

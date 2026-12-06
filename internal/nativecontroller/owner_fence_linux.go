@@ -71,6 +71,10 @@ func (c *Coordinator) bindOrVerifyOwnerEpoch(ctx context.Context, fence *Custodi
 	}
 	// Look up via read transaction specifically distinguishing absent vs mismatch.
 	if hasExisting {
+		if (probe.ExpectedOwnerEpoch != "" && existing.OwnerIncarnation != probe.ExpectedOwnerEpoch) ||
+			(probe.ExpectedOwnerScope != "" && existing.OwnerScopeSHA256 != probe.ExpectedOwnerScope) {
+			return admission.ErrNativeOwnerFence
+		}
 		probe.ExpectedOwnerEpoch = existing.OwnerIncarnation
 		probe.ExpectedOwnerScope = existing.OwnerScopeSHA256
 	}

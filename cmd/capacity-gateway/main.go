@@ -101,6 +101,11 @@ func serve(ctx context.Context, config configuration, provision, monitoring bool
 	if err := validateActiveTier1WriterConfig(config, provision); err != nil {
 		return err
 	}
+	if config.EnableActiveTier1Writer {
+		// The current writer status describes its controller ledger. Installed
+		// startup also needs the owner spend contract outside that ledger.
+		return errInstalledTier1Custody
+	}
 	if config.NativeClaims != nil || config.NativeRetirement != nil {
 		return errNativeClaimsRuntime
 	} // Refuse before any listener or key read.
@@ -747,9 +752,11 @@ func main() {
 	}
 }
 
-// Keep unrelated serve errors private. Only fixed history refusal messages
-// from the existing reviewed reopen path are operator-visible.
+// Keep unrelated serve errors private and expose fixed startup refusal messages.
 func gatewayStartupFailureMessage(err error) string {
+	if errors.Is(err, errInstalledTier1Custody) {
+		return errInstalledTier1Custody.Error()
+	}
 	var historyRefusal historyStartupRefusalKind
 	if errors.As(err, &historyRefusal) && historyRefusal.message() != "" {
 		return "CI Health history startup refused: " + historyRefusal.message()

@@ -190,6 +190,9 @@ func TestActiveTier1WriterDefaultOffAndConflictRefusals(t *testing.T) {
 	if err := checkStaticConfig(valid, false); err != nil {
 		t.Fatalf("expected valid active Tier 1 writer config to pass static check, got %v", err)
 	}
+	if err := serve(t.Context(), valid, false, false); !errors.Is(err, errInstalledTier1Custody) {
+		t.Fatalf("installed gateway reached startup without the owner write custody contract: %v", err)
+	}
 
 	noFlag := valid
 	noFlag.EnableActiveTier1Writer = false

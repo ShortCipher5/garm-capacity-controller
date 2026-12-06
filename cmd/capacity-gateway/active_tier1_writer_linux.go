@@ -23,6 +23,8 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 )
 
+var errInstalledTier1Custody = errors.New("installed Tier 1 scaling disabled: independently pinned owner write-attempt custody is unavailable")
+
 // activeTier1WriterConfiguration configures cmd/capacity-gateway to operate as
 // a stateless mTLS 1.3 RPC client of the separately operated
 // capacity-tier1-writer service. It is strictly default-off and requires

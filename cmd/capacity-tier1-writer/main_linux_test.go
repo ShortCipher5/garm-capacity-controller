@@ -410,6 +410,8 @@ func TestCapacityTier1WriterServeDefaultOffAndValidation(t *testing.T) {
 						OwnerTLS:              srvFiles,
 						OwnerClientLeaf:       strings.Repeat("d", 64),
 						OwnerServerLeaf:       strings.Repeat("e", 64),
+						ExpectedOwnerEpoch:    strings.Repeat("7", 64),
+						ExpectedOwnerScope:    strings.Repeat("8", 64),
 					},
 				},
 			},
@@ -418,6 +420,21 @@ func TestCapacityTier1WriterServeDefaultOffAndValidation(t *testing.T) {
 	badCfg.ServerTLS = securefiles.TLSFiles{}
 	if err := serveWriterWithListener(ctx, badCfg, ln); !errors.Is(err, errGuardedOwnerCustody) {
 		t.Fatalf("expected missing custody before runtime file reads, got %v", err)
+	}
+	hosts := badCfg.Pools[poolA].Hosts
+	host := hosts["host-a"]
+	missingEpoch := host
+	missingEpoch.ExpectedOwnerEpoch = ""
+	hosts["host-a"] = missingEpoch
+	if err := validateServeConfig(badCfg); !errors.Is(err, errGuardedOwnerEpoch) {
+		t.Fatalf("expected a specific missing owner pin refusal, got %v", err)
+	}
+	pool := host.Policy.Pools[poolA]
+	pool.ZFSDataset = ""
+	host.Policy.Pools[poolA] = pool
+	hosts["host-a"] = host
+	if err := validateServeConfig(badCfg); !errors.Is(err, errGuardedZFS) {
+		t.Fatalf("expected a specific unqualified storage refusal, got %v", err)
 	}
 }
 

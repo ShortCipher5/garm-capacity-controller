@@ -80,6 +80,11 @@ certificate fingerprint against the immutable `tier1_active_activations` record
   wildcard/public listen addresses, refuses unmigrated/unactivated/fenced or
   wrong-authority ledgers, and requires `garm.managed_proxy = true` (no raw
   GARM token file).
+
+  Each host requires `expected_owner_epoch` and `expected_owner_scope` and an
+  enrolled ZFS policy for its guarded pool. The installed writer and gateway
+  entry points currently refuse serving until independent owner write-attempt
+  custody is wired.
 - **Gateway service (active Tier 1 writer mode):**
   ```bash
   capacity-gateway --config /private/gateway-active.json --allow-experimental-active-tier1-writer

@@ -792,6 +792,16 @@ func TestGuardedOwnerReconnectKeepsTheStartupBindingReadOnly(t *testing.T) {
 	if !ok {
 		t.Fatal("missing startup owner binding")
 	}
+	pinned := f.config
+	pinned.Owner.ExpectedOwnerEpoch = want.OwnerIncarnation
+	pinned.Owner.ExpectedOwnerScope = want.OwnerScopeSHA256
+	if _, err := NewGuarded(ctx, pinned); err != nil {
+		t.Fatalf("exact installed owner pins could not reconnect: %v", err)
+	}
+	pinned.Owner.ExpectedOwnerEpoch = strings.Repeat("9", 64)
+	if coord, err := NewGuarded(ctx, pinned); err == nil || coord != nil {
+		t.Fatal("startup substituted the ledger epoch for a stale configured pin")
+	}
 	var readers sync.WaitGroup
 	for range 4 {
 		readers.Go(func() {
