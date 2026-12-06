@@ -55,6 +55,11 @@ type Domain struct {
 	clientClaimed   atomic.Bool
 	cgroupNamespace uint64
 	transport       *http.Transport
+	birthDirectory  os.FileInfo
+	adminDirectory  os.FileInfo
+	topologyMu      sync.Mutex
+	adminSocket     os.FileInfo
+	topologyLost    atomic.Bool
 }
 
 // ClaimClient permanently binds this live domain object to one native adapter.
@@ -113,6 +118,14 @@ func StartFresh(ctx context.Context, directory, executable, launcher string) (*D
 	if err != nil {
 		return nil, err
 	}
+	birthDirectory, err := privateDomainDirectory(directory)
+	if err != nil {
+		return nil, ErrUnknown
+	}
+	adminDirectory, err := privateDomainDirectory(filepath.Join(directory, "incus"))
+	if err != nil {
+		return nil, ErrUnknown
+	}
 	if os.Mkdir(filepath.Join(directory, "tmp"), 0700) != nil {
 		return nil, ErrUnknown
 	}
@@ -133,7 +146,7 @@ func StartFresh(ctx context.Context, directory, executable, launcher string) (*D
 	if err = cmd.Start(); err != nil {
 		return nil, ErrUnknown
 	}
-	d := &Domain{cgroupNamespace: namespace, birth: birth, directory: directory, pid: cmd.Process.Pid, pidfd: pidfd, done: make(chan struct{})}
+	d := &Domain{cgroupNamespace: namespace, birth: birth, directory: directory, pid: cmd.Process.Pid, pidfd: pidfd, done: make(chan struct{}), birthDirectory: birthDirectory, adminDirectory: adminDirectory}
 	if pidfd < 0 {
 		go func() { _ = cmd.Wait() }()
 		return nil, ErrUnknown
@@ -256,8 +269,86 @@ func processStart(pid int) (string, error) {
 	return fields[19], nil
 }
 
+// privateRootDirectory only describes the sampled filesystem path/mode. It
+// does not prove absence of other daemon listeners or exported socket FDs.
+func privateRootDirectory(info os.FileInfo) bool {
+	if info == nil || info.Mode() != os.ModeDir|0700 {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && st.Uid == 0
+}
+
+func privateDomainDirectory(path string) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if err != nil || !privateRootDirectory(info) {
+		return nil, ErrUnknown
+	}
+	return info, nil
+}
+
+func (d *Domain) samePrivateDirectories() bool {
+	if d.topologyLost.Load() || d.birthDirectory == nil || d.adminDirectory == nil {
+		return false
+	}
+	if securePath(filepath.Dir(d.directory), true) != nil {
+		d.topologyLost.Store(true)
+		return false
+	}
+	outer, outerErr := privateDomainDirectory(d.directory)
+	inner, innerErr := privateDomainDirectory(filepath.Join(d.directory, "incus"))
+	if outerErr != nil || innerErr != nil || !os.SameFile(d.birthDirectory, outer) ||
+		!os.SameFile(d.adminDirectory, inner) {
+		d.topologyLost.Store(true)
+		return false
+	}
+	return true
+}
+
+func rootAdminSocket(path string) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		return nil, ErrUnknown
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != 0 {
+		return nil, ErrUnknown
+	}
+	return info, nil
+}
+
+// expectAdminSocket checks a sampled socket against any existing pin before
+// dialing. Before the first authenticated pin, a missing socket is normal
+// during startup; after a pin, absence or replacement latches a refusal.
+func (d *Domain) expectAdminSocket(sample os.FileInfo) bool {
+	d.topologyMu.Lock()
+	defer d.topologyMu.Unlock()
+	if d.topologyLost.Load() {
+		return false
+	}
+	if d.adminSocket != nil && (sample == nil || !os.SameFile(d.adminSocket, sample)) {
+		d.topologyLost.Store(true)
+		return false
+	}
+	return sample != nil
+}
+
+// bindAdminSocket pins the first socket only after the authenticated peer
+// checks. A later sampled socket identity change permanently fences this owner.
+func (d *Domain) bindAdminSocket(before, after os.FileInfo) bool {
+	d.topologyMu.Lock()
+	defer d.topologyMu.Unlock()
+	if d.topologyLost.Load() || before == nil || after == nil ||
+		!os.SameFile(before, after) || d.adminSocket != nil && !os.SameFile(d.adminSocket, after) {
+		d.topologyLost.Store(true)
+		return false
+	}
+	d.adminSocket = after
+	return true
+}
+
 func (d *Domain) dial(ctx context.Context, network, address string) (net.Conn, error) {
-	if d == nil || !d.alive() || d.pid <= 0 || d.startTime == "" {
+	if d == nil || !d.alive() || d.pid <= 0 || d.startTime == "" || !d.samePrivateDirectories() {
 		return nil, ErrUnknown
 	}
 	start, err := processStart(d.pid)
@@ -266,8 +357,8 @@ func (d *Domain) dial(ctx context.Context, network, address string) (net.Conn, e
 	}
 	// No caller-supplied URL/host can select another daemon or network listener.
 	socket := filepath.Join(d.directory, "incus", "unix.socket")
-	info, err := os.Lstat(socket)
-	if err != nil || info.Mode()&os.ModeSocket == 0 || info.Sys().(*syscall.Stat_t).Uid != 0 {
+	info, _ := rootAdminSocket(socket)
+	if !d.expectAdminSocket(info) {
 		return nil, ErrUnknown
 	}
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
@@ -300,6 +391,14 @@ func (d *Domain) dial(ctx context.Context, network, address string) (net.Conn, e
 	}
 	start, err = processStart(d.pid)
 	if err != nil || start != d.startTime {
+		conn.Close()
+		return nil, ErrUnknown
+	}
+	after, err := rootAdminSocket(socket)
+	if err != nil {
+		d.topologyLost.Store(true)
+	}
+	if !d.samePrivateDirectories() || !d.bindAdminSocket(info, after) || !d.alive() {
 		conn.Close()
 		return nil, ErrUnknown
 	}

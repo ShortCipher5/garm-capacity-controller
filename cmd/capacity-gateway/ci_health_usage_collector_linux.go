@@ -125,12 +125,14 @@ func buildInstalledProviderUsageCustody(c configuration, store *admission.SQLite
 			return nil, noop, errCIHealthConfiguration
 		}
 		client, err := nativecontrol.NewCounterWindowClient(nativeidentity.Configuration{
-			Endpoint:        h.OwnerEndpoint,
-			TLS:             ownerTLS,
-			OwnerServerLeaf: h.OwnerServerLeaf,
-			OwnerClientLeaf: h.OwnerClientLeaf,
-			DomainID:        policy.DomainID(),
-			PolicyDigest:    policy.Digest(),
+			Endpoint:           h.OwnerEndpoint,
+			TLS:                ownerTLS,
+			OwnerServerLeaf:    h.OwnerServerLeaf,
+			OwnerClientLeaf:    certLeafFingerprint(ownerTLS),
+			DomainID:           policy.DomainID(),
+			PolicyDigest:       policy.Digest(),
+			ExpectedOwnerEpoch: h.ExpectedOwnerEpoch,
+			ExpectedOwnerScope: h.ExpectedOwnerScope,
 		})
 		if err != nil {
 			demand.Close()

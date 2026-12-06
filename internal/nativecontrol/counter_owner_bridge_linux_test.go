@@ -122,6 +122,7 @@ func TestCounterWindowTransportValidationAndRevocation(t *testing.T) {
 		StartedAt:         start.Add(-time.Minute),
 	}
 	var mutateReply func(*CounterWindowResponse)
+	ownerEpoch, ownerScope := strings.Repeat("7", 64), strings.Repeat("8", 64)
 	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req CounterWindowRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -146,6 +147,8 @@ func TestCounterWindowTransportValidationAndRevocation(t *testing.T) {
 		}
 		raw, _ := json.Marshal(reply)
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(nativeidentity.OwnerEpochHeader, ownerEpoch)
+		w.Header().Set(nativeidentity.OwnerEpochScopeHeader, ownerScope)
 		_, _ = w.Write(raw)
 	})
 	customHandler.Store(&h)
@@ -186,6 +189,27 @@ func TestCounterWindowTransportValidationAndRevocation(t *testing.T) {
 	}
 	mutateReply = nil
 
+	guarded := nativeidentity.Configuration{
+		Endpoint: srv.URL, TLS: controllerTLS, DomainID: domain, PolicyDigest: policy,
+		OwnerServerLeaf: serverTLSLeaf, OwnerClientLeaf: controllerLeaf,
+		ExpectedOwnerEpoch: ownerEpoch, ExpectedOwnerScope: ownerScope,
+	}
+	pinned, err := NewCounterWindowClient(guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pinned.ReadCounterWindow(t.Context(), permit, resourceID, start, end); err != nil {
+		t.Fatalf("current guarded owner could not serve the exact window: %v", err)
+	}
+	guarded.ExpectedOwnerEpoch = strings.Repeat("9", 64)
+	stale, err := NewCounterWindowClient(guarded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stale.ReadCounterWindow(t.Context(), permit, resourceID, start, end); !errors.Is(err, ErrControl) {
+		t.Fatalf("stale guarded owner pin accepted a counter window: %v", err)
+	}
+
 	// Verify nonce replay rejection on the real bridge handler.
 	customHandler.Store(nil)
 	reqObj := CounterWindowRequest{
@@ -213,7 +237,7 @@ func TestCounterWindowTransportValidationAndRevocation(t *testing.T) {
 		t.Fatalf("revoked permit accepted re-registration: %v", err)
 	}
 	// Fence and Close permanently disable bridge; new bridge simulates restart with new epoch.
-	bridge.Fence()
+	(&executionOwner{counters: bridge}).fence()
 	if bridge.current() {
 		t.Fatal("fenced bridge stayed current")
 	}

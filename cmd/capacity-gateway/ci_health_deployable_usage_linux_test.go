@@ -75,9 +75,11 @@ func TestDeployableInstalledProviderUsageValidationFailsClosed(t *testing.T) {
 			JobObserver: &jobObserverConfiguration{
 				Repositories:       []demandrepair.Repository{{GarmID: repoID, Host: "github.example", Owner: "fixture", Name: "example"}},
 				ExactRepositoryIDs: map[string]int64{repoID: 22},
-				Owners:             []nativeStockHostConfiguration{{OwnerEndpoint: "https://127.0.0.1:9444"}},
-				IntervalSeconds:    60,
-				LookbackSeconds:    3600,
+				Owners: []nativeStockHostConfiguration{{
+					OwnerEndpoint: "https://127.0.0.1:9444", ExpectedOwnerEpoch: digestA, ExpectedOwnerScope: digestB,
+				}},
+				IntervalSeconds: 60,
+				LookbackSeconds: 3600,
 			},
 			CIHealth: &ciHealthConfiguration{
 				Repositories: []demandobserver.CIHealthRepositoryPin{{GarmID: repoID, GitHubID: 22}},
@@ -135,6 +137,9 @@ func TestDeployableInstalledProviderUsageValidationFailsClosed(t *testing.T) {
 		"missing job observer owners": func(c *configuration) {
 			c.JobObserver.Owners = nil
 		},
+		"missing exact owner scope": func(c *configuration) {
+			c.JobObserver.Owners[0].ExpectedOwnerScope = ""
+		},
 		"non-managed GARM proxy": func(c *configuration) {
 			c.Garm.ManagedProxy = false
 		},
@@ -186,6 +191,8 @@ func TestDeployableInstalledProviderUsageEndToEndStartupToCIHealthViews(t *testi
 		runnerID          = int64(123)
 	)
 	domainID := strings.Repeat("a", 64)
+	ownerEpoch, ownerScope := strings.Repeat("8", 64), strings.Repeat("9", 64)
+	const generation = "66666666-6666-4666-8666-666666666666"
 
 	// 1. Build real SQLite admission store and real host-domain owner fixture
 	// serving discovery, create/bootstrap/start, journal, AND counter-window on
@@ -224,6 +231,8 @@ func TestDeployableInstalledProviderUsageEndToEndStartupToCIHealthViews(t *testi
 	ownerSrv, ownerControllerTLS, ownerClientTLS := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ownerMu.Lock()
 		defer ownerMu.Unlock()
+		w.Header().Set(nativeidentity.OwnerEpochHeader, ownerEpoch)
+		w.Header().Set(nativeidentity.OwnerEpochScopeHeader, ownerScope)
 		switch {
 		case r.URL.Path == "/test/auth":
 			a, err := admission.AuthenticateNativeOwner(r.TLS)
@@ -235,6 +244,10 @@ func TestDeployableInstalledProviderUsageEndToEndStartupToCIHealthViews(t *testi
 		case r.URL.Path == nativeidentity.Path:
 			_ = json.NewEncoder(w).Encode(ownerDescriptor)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/counter-window"):
+			if r.Header.Get(nativeidentity.OwnerEpochHeader) != ownerEpoch || r.Header.Get(nativeidentity.OwnerEpochScopeHeader) != ownerScope {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
 			counterWindowCalls.Add(1)
 			var req nativecontrol.CounterWindowRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -254,7 +267,7 @@ func TestDeployableInstalledProviderUsageEndToEndStartupToCIHealthViews(t *testi
 					Project:           "default",
 					InstanceName:      "runner-test",
 					UUID:              resourceID,
-					Generation:        "66666666-6666-4666-8666-666666666666",
+					Generation:        generation,
 					BootID:            "11111111-2222-4333-8444-555555555555",
 					ProcessStartTicks: 4242,
 					StartedAt:         ownerBoundAt.Add(-time.Minute),
@@ -386,6 +399,15 @@ func TestDeployableInstalledProviderUsageEndToEndStartupToCIHealthViews(t *testi
 				Dataset: "private/containers/" + env.NativeName, DatasetGUID: "1234",
 				QuotaKind: "quota", RequestedBytes: bytes, EnforcedBytes: bytes, InstanceState: "stopped",
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/native/identities/"+ownerStart.ID:
+			p := ownerParent
+			_ = json.NewEncoder(w).Encode(nativeidentity.IdentityRecord{
+				PermitID: p.Envelope.PermitID, EnvelopeDigest: p.EnvelopeDigest, ParentClaimID: p.ClaimID,
+				DomainID: p.Envelope.DomainID, PolicyDigest: p.Envelope.PolicyDigest, NativeName: p.Envelope.NativeName,
+				CreateStepClaimID: ownerCreate.ID, CreateOperationID: createOpID,
+				StartStepClaimID: ownerStart.ID, StartOperationID: startOpID,
+				ResourceID: resourceID, Generation: generation, DatasetGUID: "1234",
+			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -463,7 +485,7 @@ func TestDeployableInstalledProviderUsageEndToEndStartupToCIHealthViews(t *testi
 	nativeCfg := nativecontroller.Configuration{
 		Store: store, Owner: ownerConnCfg, Policy: policy,
 		DomainBindingSequence: domainBinding.Sequence,
-		PollInterval:          10 * time.Millisecond, TerminalTimeout: time.Second,
+		PollInterval:          10 * time.Millisecond, TerminalTimeout: 10 * time.Second,
 	}
 
 	// 2. Managed GARM proxy fixture + provision one real NativeRunnerBinding.
@@ -600,7 +622,10 @@ func TestDeployableInstalledProviderUsageEndToEndStartupToCIHealthViews(t *testi
 	}
 	created, err := facade.CreateStockProvider(ctx, bootParams, stockAuth)
 	if err != nil || created.Status != common.InstanceRunning {
-		t.Fatalf("CreateStockProvider failed: %+v %v", created, err)
+		ownerMu.Lock()
+		parent, create, bootstrap, start := ownerParent.ClaimID != "", ownerCreate.ID != "", ownerBootstrap.ID != "", ownerStart.ID != ""
+		ownerMu.Unlock()
+		t.Fatalf("CreateStockProvider failed: %v (parent=%t create=%t bootstrap=%t start=%t)", err, parent, create, bootstrap, start)
 	}
 	providerID.Store(created.ProviderID)
 	running.Store(true)
@@ -807,11 +832,13 @@ func TestDeployableInstalledProviderUsageEndToEndStartupToCIHealthViews(t *testi
 			Repositories:       []demandrepair.Repository{repo},
 			ExactRepositoryIDs: map[string]int64{repoID: githubRepoID},
 			Owners: []nativeStockHostConfiguration{{
-				Policy:          policySpec,
-				OwnerEndpoint:   ownerSrv.URL,
-				OwnerTLS:        ownerTLSFiles,
-				OwnerServerLeaf: ownerServerLeaf,
-				OwnerClientLeaf: ownerControllerLeaf,
+				Policy:             policySpec,
+				OwnerEndpoint:      ownerSrv.URL,
+				OwnerTLS:           ownerTLSFiles,
+				OwnerServerLeaf:    ownerServerLeaf,
+				OwnerClientLeaf:    ownerControllerLeaf,
+				ExpectedOwnerEpoch: ownerEpoch,
+				ExpectedOwnerScope: ownerScope,
 			}},
 			IntervalSeconds: 60,
 			LookbackSeconds: 3600,

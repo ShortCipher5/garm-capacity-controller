@@ -82,6 +82,14 @@ func validateInstalledProviderJobUsageConfiguration(c configuration) error {
 		c.Garm.Endpoint == "" || c.Garm.ProxyServerKeyPin == "" || len(c.Garm.Providers) == 0 {
 		return errCIHealthConfiguration
 	}
+	for _, owner := range c.JobObserver.Owners {
+		if _, ok := ciHistoryDigest(owner.ExpectedOwnerEpoch); !ok {
+			return errCIHealthConfiguration
+		}
+		if _, ok := ciHistoryDigest(owner.ExpectedOwnerScope); !ok {
+			return errCIHealthConfiguration
+		}
+	}
 	scopes := c.CIHealth.Usage.ProviderScopes
 	if len(scopes) == 0 || len(scopes) > 64 {
 		return errCIHealthConfiguration

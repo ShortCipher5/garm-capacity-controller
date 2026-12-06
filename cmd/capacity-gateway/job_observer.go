@@ -103,7 +103,10 @@ func buildJobObserver(c configuration, store *admission.SQLiteStore) (*jobobserv
 		if e != nil {
 			return fail()
 		}
-		owners = append(owners, jobobserver.Owner{Policy: policy, Connection: nativeidentity.Configuration{Endpoint: h.OwnerEndpoint, TLS: trust, OwnerServerLeaf: h.OwnerServerLeaf, OwnerClientLeaf: h.OwnerClientLeaf, DomainID: policy.DomainID(), PolicyDigest: policy.Digest()}})
+		owners = append(owners, jobobserver.Owner{Policy: policy, Connection: nativeidentity.Configuration{
+			Endpoint: h.OwnerEndpoint, TLS: trust, OwnerServerLeaf: h.OwnerServerLeaf, OwnerClientLeaf: h.OwnerClientLeaf,
+			DomainID: policy.DomainID(), PolicyDigest: policy.Digest(), ExpectedOwnerEpoch: h.ExpectedOwnerEpoch, ExpectedOwnerScope: h.ExpectedOwnerScope,
+		}})
 	}
 	service, e := jobobserver.New(jobobserver.Configuration{Store: store, GitHub: github, Repositories: v.Repositories, ExactRepositoryIDs: v.ExactRepositoryIDs, Owners: owners, Lookback: time.Duration(v.LookbackSeconds) * time.Second, Interval: time.Duration(v.IntervalSeconds) * time.Second})
 	if e != nil {

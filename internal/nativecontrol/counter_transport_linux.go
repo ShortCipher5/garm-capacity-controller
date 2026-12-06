@@ -156,7 +156,7 @@ func (b *ownerCounterBridge) serveCounterWindow(w http.ResponseWriter, r *http.R
 		Points:               points,
 	}
 	encoded, err := json.Marshal(reply)
-	if err != nil || len(encoded) > counterWindowReplyBound || !b.current() || !entry.held.Current() {
+	if err != nil || len(encoded) > counterWindowReplyBound || !b.current() || entry.revoked.Load() || !entry.held.Current() {
 		fail()
 		return true
 	}
@@ -173,6 +173,8 @@ type CounterWindowClient struct {
 	policyDigest string
 	endpoint     string
 	ownerLeaf    string
+	ownerEpoch   string
+	ownerScope   string
 	client       *http.Client
 	busy         sync.Mutex
 }
@@ -191,6 +193,11 @@ func NewCounterWindowClient(cfg nativeidentity.Configuration) (*CounterWindowCli
 		cfg.TLS == nil || cfg.TLS.RootCAs == nil ||
 		(cfg.TLS.ServerName != "" && cfg.TLS.ServerName != u.Hostname()) {
 		return nil, ErrControl
+	}
+	if cfg.ExpectedOwnerEpoch != "" || cfg.ExpectedOwnerScope != "" {
+		if !retirementArmedPin(cfg.ExpectedOwnerEpoch) || !retirementArmedPin(cfg.ExpectedOwnerScope) {
+			return nil, ErrControl
+		}
 	}
 	frozen, err := freezeFreshTLS(cfg.TLS)
 	if err != nil || fingerprint(frozen) != cfg.OwnerClientLeaf {
@@ -225,6 +232,8 @@ func NewCounterWindowClient(cfg nativeidentity.Configuration) (*CounterWindowCli
 		policyDigest: cfg.PolicyDigest,
 		endpoint:     strings.TrimRight(u.String(), "/"),
 		ownerLeaf:    cfg.OwnerServerLeaf,
+		ownerEpoch:   cfg.ExpectedOwnerEpoch,
+		ownerScope:   cfg.ExpectedOwnerScope,
 		client:       client,
 	}, nil
 }
@@ -273,6 +282,10 @@ func (c *CounterWindowClient) ReadCounterWindow(ctx context.Context, permit, res
 	httpReq.GetBody = nil
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
+	if c.ownerEpoch != "" {
+		httpReq.Header.Set(nativeidentity.OwnerEpochHeader, c.ownerEpoch)
+		httpReq.Header.Set(nativeidentity.OwnerEpochScopeHeader, c.ownerScope)
+	}
 
 	resp, err := c.client.Do(httpReq)
 	if err != nil {
@@ -281,6 +294,12 @@ func (c *CounterWindowClient) ReadCounterWindow(ctx context.Context, permit, res
 	defer resp.Body.Close()
 	if !peer(resp.TLS, c.ownerLeaf) || resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "application/json" {
 		return none, ErrControl
+	}
+	if c.ownerEpoch != "" {
+		epoch, scope := resp.Header.Values(nativeidentity.OwnerEpochHeader), resp.Header.Values(nativeidentity.OwnerEpochScopeHeader)
+		if len(epoch) != 1 || epoch[0] != c.ownerEpoch || len(scope) != 1 || scope[0] != c.ownerScope {
+			return none, ErrControl
+		}
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, counterWindowReplyBound+1))
 	if err != nil || len(raw) == 0 || len(raw) > counterWindowReplyBound {
