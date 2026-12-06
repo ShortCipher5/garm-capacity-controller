@@ -852,3 +852,30 @@ test("Add Server preflight stays honest for legacy and malformed inspect respons
   await expect(preflight).not.toContainText("private-");
   await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
 });
+
+test("Add Server does not offer Stock dir fallback on an explicit ZFS request",async({page})=>{
+  const posts=[];
+  let oldDigest=false;
+  await page.route("**/admin/api/v1/incus-setup",route=>{
+    const request=route.request();
+    expect(request.headers().authorization).toBe("Bearer "+token);
+    if(request.method()==="GET")return route.fulfill({json:{targets:[target]}});
+    posts.push(request.postDataJSON());
+    return route.fulfill({json:{target_id:"testhost",review_digest:oldDigest?digest:"",
+      report:{state:"missing",server_version:"6.0.4+deb13u1",outcome:"observed",placement_eligible:false},
+      host_preflight:{stock_dir_apply_withheld:true,
+        incus:{state:"missing",reason_code:"clean_candidate"},
+        zfs:{state:"observation_unavailable",reason_code:"zfs_inventory_unverified",next_action:"review_zfs_without_stock_dir",requested_driver:"zfs"},
+        monitor:{state:"not_requested"}}}});
+  });
+  const panel=await open(page);
+  const review=panel.getByRole("region",{name:"Host preflight"});
+  for(const includeStaleDigest of [false,true]){
+    oldDigest=includeStaleDigest;
+    await inspect(panel);
+    await expect(review.getByText(/Guided ZFS setup is not offered, and Stock dir will not be used as a fallback/)).toBeVisible();
+    await expect(panel.getByRole("heading",{name:"Changes awaiting approval"})).toHaveCount(0);
+    await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  }
+  expect(posts).toEqual(Array.from({length:2},()=>({target_id:"testhost",action:"inspect"})));
+});

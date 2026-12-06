@@ -114,6 +114,7 @@ function HostPreflight({preflight, incusState}) {
   return <section aria-label="Host preflight">
     <h5>Host preflight</h5>
     <p>Read-only observations for this pinned host. Inspection does not install, repair or qualify anything, and it does not enable placement.</p>
+    {preflight?.stock_dir_apply_withheld===true&&<p>ZFS was requested. Guided ZFS setup is not offered, and Stock dir will not be used as a fallback. Review storage separately.</p>}
     <dl>{rows.map(([key,label,states])=>{
       // Only fixed vetted labels are printed, never remote command output,
       // reason text, or action names supplied by the server response.
@@ -551,7 +552,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
   const bridgeUnresolved=Boolean(bridgeStatus&&bridgeStatus!=="verified");
   const bridgeBlocked=held||target?.running===true;
   const reviewAvailable=!held && !bridgeUnresolved && !target?.running && review?.target_id===id &&
-    canApplyState(review.report?.state) && validReviewDigest(review.review_digest) &&
+    review?.host_preflight?.stock_dir_apply_withheld!==true && canApplyState(review.report?.state) && validReviewDigest(review.review_digest) &&
     (review.report.state!=="missing" || validDebianVersion(review.report.server_version));
   useEffect(()=>{
     if(!preview)return;
