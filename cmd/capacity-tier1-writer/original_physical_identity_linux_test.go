@@ -19,10 +19,10 @@ func TestReconstructOriginalPhysicalIdentity(t *testing.T) {
 		DomainID: d("4"), PolicyDigest: d("5"), OwnerIncarnation: d("6"), OwnerScopeSHA256: d("7"),
 		NativeName: "runner-fixture", CreateStepClaimID: d("8"), StartStepClaimID: d("9"),
 		CreateOperationID: "11111111-1111-4111-8111-111111111111",
-		StartOperationID: "22222222-2222-4222-8222-222222222222",
-		ResourceID: "33333333-3333-4333-8333-333333333333",
-		Generation: "44444444-4444-4444-8444-444444444444",
-		StorageBackend: "zfs", Dataset: "fixture/runner", DatasetGUID: "12",
+		StartOperationID:  "22222222-2222-4222-8222-222222222222",
+		ResourceID:        "33333333-3333-4333-8333-333333333333",
+		Generation:        "44444444-4444-4444-8444-444444444444",
+		StorageBackend:    "zfs", Dataset: "fixture/runner", DatasetGUID: "12",
 		PIDNamespaceInode: 21, CgroupInode: 22,
 	}
 	handle, err := stockhandle.New()

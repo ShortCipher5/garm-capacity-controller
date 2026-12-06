@@ -24,7 +24,10 @@ func (receiptTestHeads) AdvanceRetirementHead(context.Context, Binding, string, 
 
 func TestRetirementReceiptBytesRequireAnchoredExactAcceptance(t *testing.T) {
 	ctx := t.Context()
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "receipts")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	var fs unix.Statfs_t
 	if unix.Statfs(dir, &fs) == nil && fs.Type == unix.TMPFS_MAGIC {
 		t.Skip("receipt bytes require durable rather than tmpfs storage")

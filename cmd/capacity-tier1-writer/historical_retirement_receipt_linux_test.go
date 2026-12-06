@@ -20,9 +20,9 @@ func TestMatchesAnchoredRetirementAcceptance(t *testing.T) {
 		ID: "claim", PermitID: original.PermitID, IntentDigest: "intent", Step: "delete", RequestDigest: "request",
 	}
 	r := writeranchor.RetirementHistoricalReceipt{
-		Spent: writeranchor.Head{Epoch: 2},
+		Spent:              writeranchor.Head{Epoch: 2},
 		AcceptancePrevious: writeranchor.Head{Epoch: 5},
-		AcceptanceHead: writeranchor.Head{Epoch: 6},
+		AcceptanceHead:     writeranchor.Head{Epoch: 6},
 		Operation: nativeidentity.RetirementOperationRecord{
 			ClaimID: claim.ID, PermitID: claim.PermitID, IntentDigest: claim.IntentDigest, RequestDigest: claim.RequestDigest,
 			DomainID: original.DomainID, PolicyDigest: original.PolicyDigest, NativeName: original.NativeName,
