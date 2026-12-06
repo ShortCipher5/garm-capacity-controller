@@ -8,8 +8,10 @@ The legacy v3 loader remains unchanged; capsule configuration accepts only v5.
 
 The private implementation composes the actual components in this order:
 
-1. Verify the real independent system manager identity/private cgroup mode;
-   validate configuration, root-owned TLS material and pinned quota reader.
+1. Read the private capsule configuration, require an absolute
+   `control.retirement_enrollment` path, validate root-owned controller TLS
+   material, then verify the independent system manager and private cgroup
+   mode. Construct the pinned quota reader.
 2. Observe actual finite cgroup limits and install the concrete device boundary.
 3. Start the pinned staged capsule, obtain its actual peer and permanent birth.
 4. Create fresh ZFS storage and explicit egress using that same peer.
@@ -17,14 +19,26 @@ The private implementation composes the actual components in this order:
 6. Derive domain ID, per-pool dataset and egress digest from those live births.
    The input may not supply these identities. Compile the protected v5 policy.
 7. Build the private capsule native client, provision its fresh resources, then
-   construct the pinned claim client and authenticated execution server.
+   construct the pinned claim client and the custody-only execution server.
 8. Only if the unchanged execution boundary gate passes, open the listener.
    Periodically recheck the actual capsule scope; context cancellation or scope
    failure shuts down the listener and joins its serve loop.
 
-The execution-server boundary gate currently refuses capsule authority. This
-composition does **not** remove that gate, enable gateway provisioning, issue a
-capacity permit, register a host, or qualify real root/Incus/ZFS operation.
+The local `--check-capsule-config` command checks a supplied retirement
+enrollment file, including the exact generation, scope and checkpoint format
+and separate TLS role keys, without dialing the custodian. The authenticated
+owner arms writes only when the file matches its live owner epoch and scope and
+the custodian confirms the independently retained head. A template checked
+before birth may omit the file.
+
+The public command and `nativeapi.Client.CheckBoundary` both refuse capsule
+activation. To connect them, the next source change needs a reviewed kernel
+boundary that excludes other writers from the Incus administration socket and
+delegated ZFS dataset throughout the original CREATE-to-first-verified-read
+interval. It must bind the exact host, owner, mounted runtime and executable
+dependency closure to the live capsule. See the
+[original-incarnation fence](original-incarnation-fence.md). Keep the gates
+closed when that boundary cannot be verified.
 
 Configuration has `control`, `limits`, `launch`, `storage`, `network`,
 `network_tools`, `quota_reader`, `runtime_quota_helper_sha256`,
@@ -47,8 +61,8 @@ by the command tests; tests cover input rejection and the pre-effect guard.
 
 `partition` supplies finite bootstrap, daemon, monitor and guest CPU, memory and task
 budgets. The shared kernel-side validator checks their total against the parent
-capsule limits before birth. Construction uses the one-use birth-time
-`StartWithPartition` path, never a later numeric-PID migration.
+capsule limits before birth. The composer uses `StartWithArtifacts` to retain
+the actual artifact root and place the launcher in its birth cgroup.
 
 `storage_budgets` supplies a positive runtime budget plus every fixed stock
 category, including deleted categories. The shared ZFS validator rejects missing,

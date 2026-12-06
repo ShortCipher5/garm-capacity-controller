@@ -47,17 +47,17 @@ results and the `local-read-only` mode. It does not print keys, endpoints or con
 It does not contact the controller, create a listener, run helpers, inspect or
 change a manager, create datasets/images, or enroll anything.
 
-`configuration_valid` and `tls_roles_valid` describe syntax and local role material
-only. `activation_authorized` and `host_qualified` are always false. This check does
-not prove certificate validity at a remote peer, executable hashes, real physical
-budgets, daemon confinement, guest networking, ABI compatibility or readiness.
+`configuration_valid` and `tls_roles_valid` describe syntax and local role
+material. `retirement_enrollment_supplied` is true only when the named private
+enrollment file and its local TLS role pins pass inspection. The live owner
+still has to match the enrolled epoch and independently verify the retained
+head. `activation_authorized` and `host_qualified` are always false.
 
-The gateway continues to own a separate ledger and owner-only claim listener. Use
-its existing enrollment/stock/profile configuration and exact role pins; neither
-artifact export nor this check generates gateway authority, changes pool maxima,
-removes runtime refusal or couples the owner's lifetime to gateway restarts. A
-capsule systemd rendering/install path still requires the real qualified filesystem
-mount contract; this package intentionally does not invent writable ZFS paths.
+For the active Tier 1 path, `capacity-tier1-writer` owns the canonical ledger
+and the authenticated owner claim routes. The gateway is stateless in that
+mode. The [writer guide](tier1-production-writer.md) lists the enrollment, stock
+profile and exact role pins. A capsule systemd rendering and installation path
+requires the reviewed filesystem mount contract.
 
 ## Read-only diagnostic artifacts
 

@@ -87,6 +87,8 @@ certificate fingerprint against the immutable `tier1_active_activations` record
   read-only custodian role under `retirement_readers` for each activated host.
   The writer and gateway require fresh proof of this exact custody before
   serving. Fresh grants also require current custody for the selected host.
+  The capsule startup refuses activation pending the
+  [installed exclusive writer boundary](original-incarnation-fence.md).
   See the [retirement custodian configuration](../cmd/capacity-retirement-custodian/README.md).
 - **Gateway service (active Tier 1 writer mode):**
   ```bash
@@ -99,9 +101,10 @@ certificate fingerprint against the immutable `tier1_active_activations` record
     Gateway and allocator writes stay pinned to that generation. Re-enroll the
     gateway configuration after an authorized writer handover.
   - A refused original-handle DELETE returns HTTP 503. Its authenticated
-    `blocked_reason` and `operator_action` describe the held allocation. For
-    lost acknowledgments, preserve the charge and read back the original
-    accepted operation and current retirement proof through the enrolled owner.
+    `blocked_reason` and `operator_action` reach the provider's stderr. The
+    provider returns failure while the charge is held. An unknown STOP or
+    DELETE calls for original-operation readback. After verified DELETE, check
+    the original process/cgroup and ZFS disappearance.
   - Refuses local `database` or `identity_file`, `native_stock`,
     `--allow-experimental-guarded-native-stock`, `--allow-experimental-stock-provider`,
     `--allow-experimental-provisioning`, or reused role leaf certificates.
@@ -110,7 +113,11 @@ certificate fingerprint against the immutable `tier1_active_activations` record
     handover-pending, controller-mismatched, or qualification-mismatched.
   - Mounts `/v1/stock/native-original/{create,get,list,delete}` strictly on
     `tier1writer.GatewayStockBridge` with zero offline fallback, and runs
-    `brokerinput.ActiveService` against the same writer authority.
+    `brokerinput.ActiveService` against the same writer authority. If the
+    pinned writer recognizes an exact repeated CREATE, the gateway calls
+    the original recovery route and reports success only after a fresh
+    read confirms the same opaque handle is running. A changed command or
+    a missing original stays held.
 - **Prior read-only and ordinary stock gateway modes** remain completely
   preserved when `--allow-experimental-active-tier1-writer` is not selected.
 
@@ -125,7 +132,9 @@ All operator controls authenticate with the pinned `operator` leaf via
   `qualification_id`, `audit_sequence`, `pending_operation_count`,
   `unresolved_create_count`, `unresolved_dispatch_count`,
   `unresolved_retirement_count`, `held_charge_count`, `active_grant_count`,
-  `group_charged`, and `pending_handover`.
+  `group_charged`, `pending_handover`, and `retirement_custody_ready`.
+  A false custody value means the installed authority is unavailable even
+  when the ledger reports an active generation.
 - `pause --config /private/operator.json` — atomically sets `grants_paused=1`
   so new grant issuance stops (`ErrGrantsPaused`, allocator reports
   `state="paused"`) **without stopping or disrupting existing running jobs**.
@@ -166,7 +175,7 @@ All operator controls authenticate with the pinned `operator` leaf via
 - **Physical identity and exact one-time release:** Same-name replacements are
   refused (`NativeStockBlockedReplacement`) without stopping or deleting the
   replacement. Busy jobs (`NativeStockBlockedBusyJob`) and undrained runners
-  (`NativeStockBlockedNotDrained`) retain their charges. Capacity is released
+  (`NativeStockBlockedUndrained`) retain their charges. Capacity is released
   **exactly once** (`releases` + `tier1_active_releases`) only after
   authoritative Incus/ZFS physical disappearance proof — never on DELETE HTTP
   200, 404, TTL, empty list, or controller restart alone.

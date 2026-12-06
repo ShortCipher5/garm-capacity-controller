@@ -122,10 +122,11 @@ capacity-ledger tier1-status --source /path/to/private/qualification.db
   authenticated owner must spend the exact write opportunity before each
   operation. Release also requires anchored original DELETE acceptance and
   fresh physical proof.
-  The native-domain command still refuses capsule activation. Before an
-  installed acceptance run, bind startup to independently reviewed
-  confinement evidence for the exact disposable build. Loopback protocol
-  fixtures do not supply that evidence.
+  The native-domain command still refuses capsule activation. Complete the
+  [installed confinement source](original-incarnation-fence.md) before
+  qualifying the exact disposable build. Both active writer flags are off by
+  default. Keep the offline guarded-native and generic provisioning flags off
+  in the active writer configuration.
 - **Shared-cap allocator evidence (`internal/brokerinput.GrantCycleWithSharedCapEvidence`):**
   Observes fixed-label pools via `garmapi.DemandClient` without mutating GARM
   pools, runs the single grant-issuance decision in `GrantCycle`, and on zero
@@ -148,7 +149,9 @@ capacity-ledger tier1-status --source /path/to/private/qualification.db
 | `blocked_runner_not_drained` / `Tier1StateBlockedUndrainedRunner` | Idle or unsealed runner lacks terminal job completion + guest `process_tree_exited_unqualified` & `guest_network_closed` root fence; retirement refused because idle stock runners can still accept jobs. |
 | `blocked_same_name_replacement_or_identity_drift` | Live host `(ResourceID, Generation, DatasetGUID, PIDNamespaceInode, CgroupInode)` does not match original physical binding; replacement is never stopped or deleted, original charge retained. |
 | `blocked_unqualified_storage_backend` / `Tier1StateBlockedUnqualifiedBackend` | Storage backend is not `"zfs"`; release refused, charge retained. |
-| `blocked_awaiting_zfs_physical_retirement_proof` / `Tier1StateBlockedAwaitingPhysProof` | Retirement intent recorded, awaiting cgroup removal + PID-namespace termination + direct `404` absence + ZFS dataset/GUID reclamation (`PoolFreeingBytes == 0`); charge retained. |
+| `blocked_retirement_outcome_unknown` | No verified successful original DELETE. Reconcile the original STOP or DELETE from authenticated owner and custody records. |
+| `blocked_original_retirement_custody` | The exact independent owner arming or DELETE acceptance could not be verified. Check the retained pins and original records before reading back again. |
+| `blocked_awaiting_zfs_physical_retirement_proof` / `Tier1StateBlockedAwaitingPhysProof` | Original DELETE succeeded. Keep the charge until the original cgroup and PID namespace are gone, the owner verifies direct instance absence, and the exact dataset/GUID has been reclaimed with `PoolFreeingBytes == 0`. |
 | `released_once` (`Tier1StateReleasedOnce`) | One-time ZFS physical retirement proof verified and committed; subsequent `DeleteInstance` retries return `already_released` (`NotFound` exit `30`) without releasing a second slot. |
 
 ## Acceptance sequence (after prerequisites are qualified)
@@ -198,11 +201,19 @@ reconciled. Keep fixture, installed, and production claims separate.
 For rollback, pause new grants with the active writer's operator role. Retain
 existing runner charges, allow busy jobs to finish, and preserve the original
 ledger and custody records. Keep authenticated readback available for
-ambiguous operations. Withdraw the experimental gateway and writer flags
+ambiguous operations. Idle or undrained runners may still accept jobs after
+grants have paused. Check the exact original drain and hold states. Withdraw
+the experimental gateway and writer flags
 after the isolation and held-charge status have been checked. Re-enroll only
 after reviewing the unchanged exact lineage and completing a fresh bounded
 reconciliation. Record the tested build, scope, scenario IDs and disposition
 of each held allocation.
+
+Operator qualification follows source review. Obtain authorized access to the
+disposable ZFS candidate, verify the exact build and dependency provenance,
+and record the confinement evidence, independent custody and the full
+two-repository rehearsal. Keep the issue open for hosted sign-off and the
+separate rollout decision.
 
 ## Tier 1 production writer service
 
