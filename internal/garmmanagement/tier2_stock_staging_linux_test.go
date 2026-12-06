@@ -3,6 +3,7 @@
 package garmmanagement
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -10,7 +11,7 @@ import (
 )
 
 func TestReviewedTier2StockStageReusesExactAckWithoutAnotherPost(t *testing.T) {
-	for _, tc := range []string{"exact", "identity changes after review", "original POST unreadable"} {
+	for _, tc := range []string{"exact", "identity changes after review", "original POST unreadable", "enrollment revoked after reservation"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx := t.Context()
 			writer, j, client, f, path := stageSetup(t, false, true)
@@ -53,6 +54,30 @@ func TestReviewedTier2StockStageReusesExactAckWithoutAnotherPost(t *testing.T) {
 			}
 			if tc == "identity changes after review" {
 				drift.Store(calls.Load() + 1)
+			}
+			if tc == "enrollment revoked after reservation" {
+				if _, err := s.StageWithEnrollmentGuard(ctx, review, nil); !errors.Is(err, ErrTier2StockStageUnavailable) {
+					t.Fatalf("missing enrollment guard was accepted: %v", err)
+				}
+				beforeSourceChecks, guardCalls := calls.Load(), 0
+				_, err := s.StageWithEnrollmentGuard(ctx, review, func(check context.Context) error {
+					guardCalls++
+					pending, err := j.Pending(check)
+					if err != nil || len(pending) != 1 || pending[0].RequestID != review.Summary().StageID || f.posts != 0 {
+						t.Fatalf("guard is not at the reserved before-POST boundary: %+v %v (%d posts)", pending, err, f.posts)
+					}
+					if calls.Load() <= beforeSourceChecks {
+						t.Fatal("guard ran before the final external identity check")
+					}
+					return errors.New("fixture enrollment was revoked while verifying sources")
+				})
+				if !errors.Is(err, garmapi.ErrManagementNotDispatched) || f.posts != 0 || guardCalls != 1 {
+					t.Fatal("failed enrollment guard did not prevent physical dispatch", err, f.posts, guardCalls)
+				}
+				if _, err := s.StageWithEnrollmentGuard(ctx, review, func(context.Context) error { t.Fatal("rejected review reused"); return nil }); !errors.Is(err, ErrRequestConflict) || f.posts != 0 {
+					t.Fatal("rejected reservation reopened staging authority", err, f.posts)
+				}
+				return
 			}
 			pool, err := s.Stage(ctx, review)
 			switch tc {
