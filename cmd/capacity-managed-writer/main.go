@@ -31,6 +31,7 @@ type writerAnchorConfiguration struct {
 }
 
 type configuration struct {
+	SiteAssignments                bool                             `json:"tier3_site_assignments,omitempty"`
 	ReadOnly                       bool                             `json:"read_only"`
 	SourceInspectorLeaf            string                           `json:"source_inspector_leaf,omitempty"`
 	SourceInspectorCertificateFile string                           `json:"source_inspector_certificate_file,omitempty"`
@@ -62,6 +63,9 @@ func run(ctx context.Context, args []string) error {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
 	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF {
+		return managedgarm.ErrBoundary
+	}
+	if c.SiteAssignments && (c.LocalCustody != nil || c.WriterAnchor != nil) {
 		return managedgarm.ErrBoundary
 	}
 	if c.WriterAnchor != nil && (!c.ReadOnly || c.LocalCustody == nil || c.WriterAnchor.Binding.Lineage != c.JournalLineage) {
@@ -157,7 +161,7 @@ func run(ctx context.Context, args []string) error {
 		return e
 	}
 	defer journal.Close()
-	service, e := managedwriter.NewServiceWithOptions(ctx, c.Boundary, journal, trust, c.ClientLeaf, c.SourceInspectorLeaf, c.Providers, c.Pools, c.Repositories, managedwriter.Options{ReadOnly: c.ReadOnly})
+	service, e := managedwriter.NewServiceWithOptions(ctx, c.Boundary, journal, trust, c.ClientLeaf, c.SourceInspectorLeaf, c.Providers, c.Pools, c.Repositories, managedwriter.Options{ReadOnly: c.ReadOnly, SiteAssignments: c.SiteAssignments})
 	if e != nil {
 		return e
 	}

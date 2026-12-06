@@ -71,7 +71,7 @@ func TestManagedAssignmentsIncludesPoolsOutsideDemandRepository(t *testing.T) {
 	foreignPool := "22222222-2222-2222-2222-222222222222"
 	foreignRepo := "33333333-3333-3333-3333-333333333333"
 	server, trust := fixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/pools" || r.Header.Get("Authorization") != "" {
+		if r.URL.Path != managedsource.SiteAssignmentsPath || r.Header.Get("Authorization") != "" {
 			t.Errorf("unexpected managed assignment request: %s", r.URL.Path)
 			w.WriteHeader(400)
 			return

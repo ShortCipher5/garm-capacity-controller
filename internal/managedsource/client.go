@@ -16,6 +16,8 @@ import (
 	"time"
 )
 
+const SiteAssignmentsPath = "/v1/managed/site-assignments"
+
 const SourceHeader = "X-Capacity-Source-ID"
 const ControllerHeader = "X-Capacity-Controller-ID"
 
@@ -137,7 +139,7 @@ func (c *Client) verifySource(res *http.Response) error {
 	return nil
 }
 func readPath(p string) bool {
-	if p == SourcePath {
+	if p == SourcePath || p == SiteAssignmentsPath {
 		return true
 	}
 	if p == "/api/v1/instances" || p == "/api/v1/pools" || p == "/api/v1/jobs" {

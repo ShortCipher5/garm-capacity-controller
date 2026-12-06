@@ -48,6 +48,13 @@ type PoolDiscovery struct {
 // fresh, not a cached or atomic multi-object revision. Failures return no partial
 // discovery. No setting, route, allowlist or capacity-accounting state changes.
 func (m *ManagementClient) DiscoverPools(ctx context.Context) (PoolDiscovery, error) {
+	if m == nil {
+		return PoolDiscovery{}, ErrManagement
+	}
+	return m.discoverPools(ctx, m.base+"/pools")
+}
+
+func (m *ManagementClient) discoverPools(ctx context.Context, endpoint string) (PoolDiscovery, error) {
 	// Scope maps/base are constructor-owned and immutable. Collection reads do
 	// not need the mutation mutex (and do not promise atomic upstream state).
 	// Keep one client-side discovery attempt active without uninterruptible
@@ -64,7 +71,7 @@ func (m *ManagementClient) DiscoverPools(ctx context.Context) (PoolDiscovery, er
 	if ctx.Err() != nil {
 		return PoolDiscovery{}, ErrManagement
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.base+"/pools", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return PoolDiscovery{}, ErrManagement
 	}

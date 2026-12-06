@@ -4,7 +4,10 @@ package garmapi
 
 import (
 	"context"
+	"strings"
+
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
 )
 
 // ObserveManagedAssignments includes disabled and foreign-repository pools
@@ -15,7 +18,8 @@ func (c *DemandClient) ObserveManagedAssignments(ctx context.Context) (gateway.M
 		c.discovery == nil || c.discovery.management.managedSource == nil || ctx == nil || ctx.Err() != nil {
 		return gateway.ManagedAssignments{}, ErrManagement
 	}
-	pools, err := c.discovery.DiscoverPools(ctx)
+	client := c.discovery.management
+	pools, err := client.discoverPools(ctx, strings.TrimSuffix(client.base, "/api/v1")+managedsource.SiteAssignmentsPath)
 	source := c.SourceIdentity()
 	if err != nil || len(pools.Pools) == 0 || len(pools.Pools) > 128 || source == "" ||
 		len(pools.MissingConfiguredPoolIDs) != 0 || ctx.Err() != nil || c.registrationOwner.closed.Load() {

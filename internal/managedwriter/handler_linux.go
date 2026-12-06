@@ -21,18 +21,22 @@ import (
 
 // Options is immutable for a handler/service lifetime. ReadOnly removes mutation
 // routes; it never expands the existing authenticated read allowlist.
-type Options struct{ ReadOnly bool }
+type Options struct {
+	ReadOnly        bool
+	SiteAssignments bool
+}
 
 type Handler struct {
-	readOnly     bool
-	inspector    *[32]byte
-	providers    map[string]bool
-	repositories map[string]bool
-	pools        map[string]bool
-	session      *managedgarm.Session
-	manager      *garmmanagement.Manager
-	custodied    *garmmanagement.CustodiedSettingsView
-	leaf         [32]byte
+	readOnly        bool
+	siteAssignments bool
+	inspector       *[32]byte
+	providers       map[string]bool
+	repositories    map[string]bool
+	pools           map[string]bool
+	session         *managedgarm.Session
+	manager         *garmmanagement.Manager
+	custodied       *garmmanagement.CustodiedSettingsView
+	leaf            [32]byte
 }
 
 func New(session *managedgarm.Session, journal *garmmanagement.Journal, clientLeaf string, providers, pools, repositories []string) (*Handler, error) {
@@ -55,7 +59,7 @@ func newHandler(ctx context.Context, session *managedgarm.Session, journal *garm
 	if e != nil {
 		return nil, e
 	}
-	h := &Handler{readOnly: options.ReadOnly, session: session, providers: map[string]bool{}, repositories: map[string]bool{}, pools: map[string]bool{}}
+	h := &Handler{readOnly: options.ReadOnly, siteAssignments: options.SiteAssignments, session: session, providers: map[string]bool{}, repositories: map[string]bool{}, pools: map[string]bool{}}
 	if custody != nil {
 		h.custodied, e = garmmanagement.NewCustodiedSettingsView(ctx, remote, custody, journal)
 	} else {
@@ -123,6 +127,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/managed/metadata/") {
 		h.serveMetadata(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == siteAssignmentsPath && h.siteAssignments {
+		h.serveSiteAssignments(w, r)
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.Path == "/api/v1/instances" {
