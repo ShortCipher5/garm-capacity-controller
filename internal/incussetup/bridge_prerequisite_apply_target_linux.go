@@ -163,7 +163,21 @@ func bridgeSpendInstallAttempt(ctx context.Context, p BridgePrerequisiteApplyPol
 	if err != nil {
 		return nil, err
 	}
-	if err := bridgeWriteInstallRecord(p, s.AttemptSHA256+".started", raw); err != nil {
+	root, err := bridgeOpenInstallJournal(p)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	// The installed owner holds the lifetime flock on this directory. Also
+	// hold its process-local dispatch latch while inspecting and appending;
+	// after a process restart the durable journal, not that latch, rules.
+	names, err := root.Readdirnames(bridgeInstallJournalMaxEntries + 1)
+	if (err != nil && !errors.Is(err, io.EOF)) || !bridgeInstallJournalClosed(ctx, names, func(name string) ([]byte, error) {
+		return bridgeReadInstallRecord(root, name)
+	}) || ctx.Err() != nil {
+		return nil, errBridgeInstallOwnerUnconfirmed
+	}
+	if err := bridgeWriteInstallRecordAt(root, s.AttemptSHA256+".started", raw); err != nil {
 		return nil, err
 	}
 	return func(out BridgePrerequisiteApplyResult) error {
@@ -179,15 +193,65 @@ func bridgeSpendInstallAttempt(ctx context.Context, p BridgePrerequisiteApplyPol
 	}, nil
 }
 
-func bridgeWriteInstallRecord(p BridgePrerequisiteApplyPolicy, name string, raw []byte) error {
-	if len(raw) == 0 || len(raw) > bridgePrerequisiteWorkerLimit {
-		return ErrBridgePrerequisiteEvidence
+// Bound startup/restart inspection conservatively. An oversized or unknown
+// journal holds new dispatch; it does not disable exact receipt lookup.
+const bridgeInstallJournalMaxEntries = 2048
+
+func bridgeInstallJournalClosed(ctx context.Context, names []string, read func(string) ([]byte, error)) bool {
+	if ctx == nil || ctx.Err() != nil || read == nil || len(names) > bridgeInstallJournalMaxEntries-2 {
+		return false
 	}
+	states := make(map[string]uint8, len(names))
+	for _, name := range names {
+		attempt, kind, ok := strings.Cut(name, ".")
+		if ctx.Err() != nil || !ok || !bridgeCanonicalSHA256(attempt) {
+			return false
+		}
+		var bit uint8
+		switch kind {
+		case "started":
+			bit = 1
+		case "closed":
+			bit = 2
+		default:
+			return false
+		}
+		if states[attempt]&bit != 0 {
+			return false
+		}
+		states[attempt] |= bit
+	}
+	for attempt, state := range states {
+		if ctx.Err() != nil || state != 3 {
+			return false
+		}
+		raw, err := read(attempt + ".started")
+		var s BridgePrerequisiteApplyStatement
+		if err != nil || json.Unmarshal(raw, &s) != nil || s.Protocol != bridgeInstallApprovalProtocol ||
+			s.AttemptSHA256 != attempt || !bridgeCanonicalSHA256(s.PlanSHA256) {
+			return false
+		}
+		out, err := bridgeInspectRetainedInstall(ctx, s, read)
+		if err != nil || out.State != BridgeApplyVerifiedFiniteClosure {
+			return false
+		}
+	}
+	return ctx.Err() == nil
+}
+
+func bridgeWriteInstallRecord(p BridgePrerequisiteApplyPolicy, name string, raw []byte) error {
 	root, err := bridgeOpenInstallJournal(p)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
+	return bridgeWriteInstallRecordAt(root, name, raw)
+}
+
+func bridgeWriteInstallRecordAt(root *os.File, name string, raw []byte) error {
+	if len(raw) == 0 || len(raw) > bridgePrerequisiteWorkerLimit {
+		return ErrBridgePrerequisiteEvidence
+	}
 	fd := int(root.Fd())
 	file, err := unix.Openat(fd, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 	if err != nil {
