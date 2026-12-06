@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 )
 
 // Tier1WriterRole identifies the mTLS-authenticated caller role on the
@@ -310,7 +311,7 @@ func (s *SQLiteStore) RecordActiveTier1OperationOutcome(ctx context.Context, env
 // v33 ledger inside ONE BEGIN IMMEDIATE transaction with writer generation,
 // caller role, pause state, idempotency, owner-epoch binding, and capacity/cap checks.
 func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1WriterEnvelope, b BrokerGrantBatch,
-	ownerEvidence map[int64]nativeidentity.OwnerEpochObservation, expectedOwnerEpochs map[string]string) ([]BrokerGrant, bool, int64, error) {
+	evidence ActiveBrokerGrantEvidence, expectedOwnerEpochs map[string]string) ([]BrokerGrant, bool, int64, error) {
 	if env.Role != Tier1RoleAllocator {
 		return nil, false, 0, ErrTier1WriterAuthority
 	}
@@ -345,6 +346,7 @@ func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1Writ
 			ownerByHost[ow.Host] = ow
 		}
 		required := make(map[int64]Tier1OwnerIdentityPin)
+		pools := make(map[string]activeBrokerPoolEvidence)
 		for _, g := range owned.Grants {
 			sc, ok := scopeByPool[g.Authority.PoolID]
 			if !ok || sc.Authority != g.Authority || sc.Host != g.Host {
@@ -355,19 +357,20 @@ func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1Writ
 				return nil, ErrTier1NotActivated
 			}
 			required[ow.DomainBindingSequence] = ow
+			pools[sc.PoolID] = activeBrokerPoolEvidence{scope: sc, ownership: evidence.Pools[sc.PoolID]}
 		}
 		for seq, ow := range required {
-			if err := activeGrantOwnerCurrent(tx, s.now(), ow, ownerEvidence[seq], expectedOwnerEpochs); err != nil {
+			if err := activeGrantOwnerCurrent(tx, s.now(), ow, evidence.Owners[seq], expectedOwnerEpochs); err != nil {
 				return nil, err
 			}
 		}
 		checkedAt := s.now()
 		for seq := range required {
-			if !activeGrantOwnerFresh(tx, checkedAt, ownerEvidence[seq]) {
+			if !activeGrantOwnerFresh(tx, checkedAt, evidence.Owners[seq]) {
 				return nil, ErrNativeOwnerFence
 			}
 		}
-		grants, err := s.issueBrokerGrantsObservedTx(tx, owned, raw, hash, 100000, nil, "")
+		grants, err := s.issueBrokerGrantsObservedTx(tx, owned, raw, hash, 100000, nil, "", pools)
 		if err != nil {
 			return nil, err
 		}
@@ -381,6 +384,29 @@ func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1Writ
 		return nil, false, 0, ErrUncertain
 	}
 	return grants, replayed, seq, nil
+}
+
+// ActiveBrokerGrantEvidence carries writer-observed owner epochs and provider
+// pool ownership. The observation types are minted by their mTLS read paths.
+type ActiveBrokerGrantEvidence struct {
+	Owners map[int64]nativeidentity.OwnerEpochObservation
+	Pools  map[string]stockidentity.Observation
+}
+
+type activeBrokerPoolEvidence struct {
+	scope     Tier1ScopePin
+	ownership stockidentity.Observation
+}
+
+func (e activeBrokerPoolEvidence) matches(shared *sharedAdmission) bool {
+	if !e.ownership.Valid() || !shared.matchesTier1Scope(e.scope) {
+		return false
+	}
+	profile := shared.profiles[e.scope.PoolID]
+	facts := e.ownership.Facts()
+	return e.ownership.ControllerID() == e.scope.Authority.Controller && e.ownership.SourceIdentity() == profile.SourceIdentity &&
+		facts.Pool == e.scope.PoolID && facts.Repository == e.scope.RepositoryID && facts.Provider == e.scope.Authority.ProviderName &&
+		facts.Fingerprint() == profile.PoolFingerprint
 }
 
 // ActiveRetireBrokerGrant retires one expired or superseded unused broker grant

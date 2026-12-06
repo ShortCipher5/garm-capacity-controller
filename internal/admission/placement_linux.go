@@ -225,6 +225,22 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 		if err != nil {
 			return deny("placement_denied_broker_grant", err)
 		}
+		if s.ActiveTier1WriterBound() {
+			act, _, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
+			if err != nil {
+				return ExecutionPlan{}, nil, err
+			}
+			approved := false
+			for _, scope := range act.Spec.Scopes {
+				if scope.Authority == stock.Authority && scope.Host == selectedGrant.Spec.Host && shared.matchesTier1Scope(scope) {
+					approved = true
+					break
+				}
+			}
+			if !approved {
+				return deny("placement_denied_tier1_scope", ErrTier1NotActivated)
+			}
+		}
 		stockGrant = &selectedGrant
 		// Replace exactly one existing grant charge, never add a second or
 		// ignore other unused grants. Rollback retains it on any later error.

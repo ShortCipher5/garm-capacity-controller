@@ -18,7 +18,6 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 )
 
 const maxRequestBytes = 256 << 10
@@ -342,16 +341,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ExpectedSequence:  req.Batch.ExpectedSequence,
 			RequireSequence:   true,
 		}
-		// A config pin, old stored binding, or allocator field cannot prove
-		// a live owner. Resolve fresh observations only through this writer's
-		// attached native custody; the transaction independently requires one.
-		var owners map[int64]nativeidentity.OwnerEpochObservation
+		// Resolve fresh owner and stock provider evidence through the writer's
+		// enrolled routes. Request fields cannot supply either observation.
+		var evidence admission.ActiveBrokerGrantEvidence
 		if auth.Status == "active" && !auth.GrantsPaused && auth.Generation == req.Generation {
 			if ns := s.activeNativeStock(); ns != nil {
-				owners, _ = ns.ObserveActiveGrantOwners(r.Context(), req.Batch)
+				evidence = ns.ObserveActiveGrantEvidence(r.Context(), req.Batch)
 			}
 		}
-		grants, replayed, seq, err := s.store.ActiveIssueBrokerGrants(r.Context(), env, req.Batch, owners, req.ExpectedOwnerEpochs)
+		grants, replayed, seq, err := s.store.ActiveIssueBrokerGrants(r.Context(), env, req.Batch, evidence, req.ExpectedOwnerEpochs)
 		if err != nil {
 			mapAdmissionError(w, err)
 			return

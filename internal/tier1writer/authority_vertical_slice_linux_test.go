@@ -16,6 +16,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -129,6 +130,7 @@ type activeWriterFixture struct {
 	strangerTLS               *tls.Config
 	attachStock               func(*testing.T, *Server)
 	ownerClaimsReplacement    atomic.Bool
+	poolAClaimsSiblingRepo    atomic.Bool
 }
 
 func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
@@ -290,6 +292,12 @@ func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
 		w.Header().Set(managedsource.ControllerHeader, f.controllerID)
 		switch r.URL.Path {
 		case "/api/v1/pools/" + f.poolA:
+			if f.poolAClaimsSiblingRepo.Load() {
+				drifted := maps.Clone(poolAJSON)
+				drifted["repo_id"] = f.repoB
+				_ = json.NewEncoder(w).Encode(drifted)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(poolAJSON)
 		case "/api/v1/pools/" + f.poolB:
 			_ = json.NewEncoder(w).Encode(poolBJSON)
@@ -424,7 +432,7 @@ func TestTier1ActiveWriterVerticalSliceIdempotencyRoleFenceAndHandover(t *testin
 	ctx := context.Background()
 	f := setupActiveTier1Fixture(t)
 
-	_, ts1 := startTestWriterServer(t, ctx, f, f.writer1TLS)
+	srv1, ts1 := startTestWriterServer(t, ctx, f, f.writer1TLS)
 
 	mkClient := func(endpoint, serverFP string, cliTLS *tls.Config) *Client {
 		c, err := NewClient(ClientConfig{
@@ -491,6 +499,46 @@ func TestTier1ActiveWriterVerticalSliceIdempotencyRoleFenceAndHandover(t *testin
 		t.Fatalf("unavailable live native owner changed canonical grant state: %v", err)
 	}
 	f.ownerClaimsReplacement.Store(false)
+
+	// Even with free capacity and a correctly authenticated allocator, a stock
+	// pool claiming the sibling repository cannot issue against the old scope.
+	f.poolAClaimsSiblingRepo.Store(true)
+	if _, err := allocClient.IssueGrants(ctx, issueOpID, 1, batchA); !errors.Is(err, ErrDenied) {
+		t.Fatalf("expected the repo mismatch to deny issuance, got %v", err)
+	}
+	if after, err := allocClient.ReadPlanningState(ctx); err != nil || after.State.Sequence != planState.State.Sequence || len(after.State.Grants) != 0 {
+		t.Fatalf("mismatched ownership changed the cap ledger: %v", err)
+	}
+	f.poolAClaimsSiblingRepo.Store(false)
+
+	// Moving an empty group in policy does not requalify the activated scope,
+	// even when the new group has exactly the same hosts, repos and free slots.
+	policy := planState.State.Policy
+	policy.Groups[0].ID = "99999999-9999-4999-8999-999999999999"
+	if err := srv1.Store().ReplaceBrokerPolicy(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
+	drifted, err := allocClient.ReadPlanningState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batchA.ExpectedSequence, batchA.PolicyRevision = drifted.State.Sequence, drifted.State.Policy.Revision
+	if _, err := allocClient.IssueGrants(ctx, issueOpID, 1, batchA); !errors.Is(err, ErrDenied) {
+		t.Fatalf("expected an unapproved group to deny issuance, got %v", err)
+	}
+	if after, err := allocClient.ReadPlanningState(ctx); err != nil || after.State.Sequence != drifted.State.Sequence || len(after.State.Grants) != 0 {
+		t.Fatalf("unapproved group changed the cap ledger: %v", err)
+	}
+	policy = drifted.State.Policy
+	policy.Groups[0].ID = f.groupID
+	if err := srv1.Store().ReplaceBrokerPolicy(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
+	planState, err = allocClient.ReadPlanningState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batchA.ExpectedSequence, batchA.PolicyRevision = planState.State.Sequence, planState.State.Policy.Revision
 
 	// Valid generation 1 issuance commits without caller-provided epoch proof.
 	issued, err := allocClient.IssueGrants(ctx, issueOpID, 1, batchA)

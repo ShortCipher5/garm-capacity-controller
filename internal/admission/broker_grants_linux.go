@@ -543,7 +543,7 @@ func (s *SQLiteStore) issueBrokerGrantsObserved(ctx context.Context, b BrokerGra
 	var result []BrokerGrant
 	e = s.transaction(ctx, func(tx *sql.Tx) error {
 		var txErr error
-		result, txErr = s.issueBrokerGrantsObservedTx(tx, b, raw, hash, historyLimit, observation, expectedChargedRunner)
+		result, txErr = s.issueBrokerGrantsObservedTx(tx, b, raw, hash, historyLimit, observation, expectedChargedRunner, nil)
 		return txErr
 	})
 	if e != nil {
@@ -552,7 +552,7 @@ func (s *SQLiteStore) issueBrokerGrantsObserved(ctx context.Context, b BrokerGra
 	return result, nil
 }
 
-func (s *SQLiteStore) issueBrokerGrantsObservedTx(tx *sql.Tx, b BrokerGrantBatch, raw, hash string, historyLimit int, observation *BrokerGrantDenialObservation, expectedChargedRunner string) ([]BrokerGrant, error) {
+func (s *SQLiteStore) issueBrokerGrantsObservedTx(tx *sql.Tx, b BrokerGrantBatch, raw, hash string, historyLimit int, observation *BrokerGrantDenialObservation, expectedChargedRunner string, activePools map[string]activeBrokerPoolEvidence) ([]BrokerGrant, error) {
 	var result []BrokerGrant
 	var stored string
 	err := tx.QueryRow("SELECT payload_hash FROM broker_grant_batches WHERE batch_id=?", b.ID).Scan(&stored)
@@ -649,6 +649,17 @@ func (s *SQLiteStore) issueBrokerGrantsObservedTx(tx *sql.Tx, b BrokerGrantBatch
 			expires = g.ExpiresAt
 		}
 		id := g.Authority.PoolID
+		if s.ActiveTier1WriterBound() {
+			evidence := activePools[id]
+			at := evidence.ownership.ObservedAt()
+			cutoff := at.Add(min(15*time.Second, config.MaxObservationAge))
+			if !evidence.matches(shared) || at.After(now) || !cutoff.After(now) {
+				return nil, ErrBrokerGrant
+			}
+			if cutoff.Before(expires) {
+				expires = cutoff
+			}
+		}
 		if !shared.permitsCharge(id, g.Resources, g.Resources.Runners, allocated.Pools[id].Runners) ||
 			!shared.permitsExecution(id, g.Execution, &g.Authority) {
 			return nil, ErrBrokerGrant
