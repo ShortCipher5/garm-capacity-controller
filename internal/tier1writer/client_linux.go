@@ -171,13 +171,27 @@ func (c *Client) doJSON(ctx context.Context, method, route string, in, out any) 
 	return nil
 }
 
+// StatusReport adds an installed custody result to the ordinary writer status.
+// Missing readiness is false, including for model-only and older servers.
+type StatusReport struct {
+	admission.Tier1ActiveStatusReport
+	RetirementCustodyReady bool `json:"retirement_custody_ready,omitempty"`
+}
+
 func (c *Client) Status(ctx context.Context) (admission.Tier1ActiveStatusReport, error) {
-	var out admission.Tier1ActiveStatusReport
+	out, err := c.InstalledStatus(ctx)
+	return out.Tier1ActiveStatusReport, err
+}
+
+// InstalledStatus reads the authenticated writer status, with the installed
+// custody result used by the gateway and allocator before routing work.
+func (c *Client) InstalledStatus(ctx context.Context) (StatusReport, error) {
+	var out StatusReport
 	if err := c.doJSON(ctx, http.MethodGet, RouteStatus, nil, &out); err != nil {
-		return admission.Tier1ActiveStatusReport{}, err
+		return StatusReport{}, err
 	}
 	if (c.lineage != "" && out.LineageID != c.lineage) || !c.matchesGeneration(out.Generation) {
-		return admission.Tier1ActiveStatusReport{}, ErrConflict
+		return StatusReport{}, ErrConflict
 	}
 	return out, nil
 }
