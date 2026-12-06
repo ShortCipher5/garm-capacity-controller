@@ -356,7 +356,15 @@ func closeBridgeWitnessSources(files [6]*os.File) {
 	}
 }
 
-func bridgeDPKGOpenWitnessSources(parent int, owner uint32) (out [6]*os.File, resultErr error) {
+func bridgeDPKGOpenWitnessSources(parent int, owner uint32) ([6]*os.File, error) {
+	return bridgeDPKGOpenScopedSources(parent, owner, false)
+}
+
+func bridgeDPKGOpenWitnessSourcesExceptFrontend(parent int, owner uint32) ([6]*os.File, error) {
+	return bridgeDPKGOpenScopedSources(parent, owner, true)
+}
+
+func bridgeDPKGOpenScopedSources(parent int, owner uint32, omitFrontend bool) (out [6]*os.File, resultErr error) {
 	var p unix.Stat_t
 	if unix.Fstat(parent, &p) != nil || p.Uid != owner || p.Mode&0022 != 0 || p.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return out, ErrBridgePrerequisiteEvidence
@@ -383,6 +391,9 @@ func bridgeDPKGOpenWitnessSources(parent int, owner uint32) (out [6]*os.File, re
 		return out, ErrBridgePrerequisiteEvidence
 	}
 	for i, slot := range bridgeDPKGWorkerDescriptorSchema() {
+		if i == 0 && omitFrontend {
+			continue
+		}
 		flags, kind := uint64(unix.O_RDONLY), uint32(unix.S_IFREG)
 		if slot.readWrite {
 			flags = unix.O_RDWR // only the worker's POSIX exclusion writes

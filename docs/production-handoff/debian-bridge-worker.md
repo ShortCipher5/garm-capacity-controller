@@ -51,3 +51,59 @@ procfs, capability to create the required child namespaces, and explicit
 outer process containment. Existing source tests compile and run the actual
 worker only against a disposable package database. They do not qualify a
 real installed target, namespace policy, signing key, or bridge application.
+
+## Separately approved apply artifact
+
+`DispatchBridgePrerequisiteInstall` is the opt-in target-side entry point
+for the **one** qualified bridge package. Maintain the existing stock setup
+route separately. The controller authenticates the operator, journals and
+signs `BridgePrerequisiteApplyStatement.SigningBytes()` before dispatch, and
+never retries an uncertain intent. The target consumes the same exact
+attempt into a private, device/inode-pinned journal, durably before launch.
+Keep that journal independently retained when restoring the controller.
+
+Commission an independently reviewed static amd64 installer image and
+its canonical, LF-terminated manifest (`bridge-prerequisite-installer` role,
+`capacity-bridge-install` name, `garm-bridge-prerequisite-install/worker-v1`
+protocol, version 1 and mode 0555). Pin the manifest, source commit, image,
+the code-defined installation isolation digest, exact root target and
+machine ID, valid-until, and the controller approval public key. The
+qualified static worker owns the exact one-package physical action and
+its independently reviewed subordinate runtime, package manager
+configuration, filesystem/loader/helper/maintainer-script closure, trigger
+policy, and DB-lock semantics. It must never resolve ambient PATH, accept
+an arbitrary path/command, reach a package network or restart Incus.
+No stock dpkg command or uncommissioned installer image is a fallback.
+
+The exact child receives argv `<name> <protocol> <attempt-sha> <plan-sha>
+<status-before-sha> <archive-sha> <native-version>`; inherited FD 3 is
+the sealed static executable and FD 4 the sealed archive. It must make
+mount propagation private, mount fresh proc for its new PID namespace,
+then send byte 1 on FD 6 and close it. It may read the archive and act
+only after receiving byte 1 on FD 5. Missing readiness, EOF, or failure
+to verify private namespaces and the live pinned target withholds release.
+The parent retains the frontend lock; the installer must independently
+recheck the given pre-state under its exact dpkg internal lock and refuse
+anything other than the approved native package absent. The worker runs
+in a kernel-created PID namespace: the parent checks the original PID1
+and fresh proc mount, waits for exact exit, then confirms the exact
+installed version and no pending package or trigger state while still
+holding frontend exclusion.
+
+- `refused_before_spawn`: no process was created in this invocation.
+  A spent attempt is still never reusable.
+- `possible_effect_hold`: prior spend, post-launch uncertainty, timeout,
+  incomplete package state, bad postcondition, or durable closure failure.
+  Keep the original intent and do not retry automatically. A stuck owner
+  needs outer reaping/reconciliation; no success inference from package presence.
+- `verified_finite_closure`: original exact child reaped, scoped postcondition
+  verified, and canonical original receipt durably retained at the target.
+
+A lost reply may be reconciled via authenticated
+`ReadBridgePrerequisiteInstallResult` for the exact original signed intent,
+including after the approval expires. This never dispatches. Missing or
+tampered records are held. The integration remains default-off. The
+provided fixtures use a synthetic sealed installer that only updates
+temporary package-state bytes; the commissioned production installer
+artifact, outer owner, and real isolated install are separate deployment
+and qualification gates, not evidence supplied by the fixtures.
