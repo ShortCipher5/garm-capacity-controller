@@ -11,7 +11,9 @@ const value = (n, unit, factor = 1) =>
     ? `${(n / factor).toLocaleString(undefined, { maximumFractionDigits: 1 })} ${unit}`
     : "unobserved";
 
-let loaded = false;
+// Auto Refresh begins after the first rendered snapshot for this token.
+// A temporary outage clears the snapshot, not the established polling session.
+let autoRefreshSessionReady = false;
 let authorizationGeneration = 0;
 let measurementTimers = [];
 let measurementExpiryChecks = [];
@@ -275,7 +277,7 @@ function invalidateDashboardAuthorization(message) {
   clearMeasurementTimers();
   clearPressureHistory();
   clearHostPressure();
-  loaded = false;
+  autoRefreshSessionReady = false;
   byID("snapshot").hidden = true;
   byID("incus-reported-pools").hidden = true;
   for (const id of ["queue", "pools", "hosts", "headroom", "incus-pool-samples"]) byID(id).replaceChildren();
@@ -286,7 +288,7 @@ byID("token").addEventListener("input", () => {
 });
 setInterval(() => {
   checkMeasurementExpiry();
-  if (loaded && !document.hidden && byID("auto").checked && !byID("refresh").disabled) byID("refresh").click();
+  if (autoRefreshSessionReady && !document.hidden && byID("auto").checked && !byID("refresh").disabled) byID("refresh").click();
 }, 30000);
 byID("refresh").addEventListener("click", async () => {
   const generation = authorizationGeneration;
@@ -323,7 +325,11 @@ byID("refresh").addEventListener("click", async () => {
       redirect: "error",
       credentials: "omit",
     });
-    if (result.status === 401) throw new Error("Dashboard token was not accepted.");
+    if (generation !== authorizationGeneration) return;
+    if (result.status === 401 || result.status === 403) {
+      autoRefreshSessionReady = false;
+      throw new Error("Dashboard token was not accepted.");
+    }
     if (result.status !== 200 && result.status !== 503) throw new Error("Observation is unavailable. Try again.");
     const observed = await result.json();
     if (generation !== authorizationGeneration) return;
@@ -427,13 +433,12 @@ byID("refresh").addEventListener("click", async () => {
     if (!observed.hosts?.length) byID("hosts").append(textNode("p", "No Incus telemetry source configured."));
     renderHostPressure(observed, requestElapsed);
     if (result.status === 200) renderPressureHistoryControl(observed, token, generation);
-    loaded = true;
+    autoRefreshSessionReady = true;
     byID("snapshot").hidden = false;
   } catch (error) {
     if (generation !== authorizationGeneration) return;
     clearHostPressure();
     clearPressureHistory();
-    loaded = false;
     byID("status").textContent = error instanceof Error ? error.message : "Observation is unavailable.";
   } finally {
     byID("refresh").disabled = false;
