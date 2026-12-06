@@ -471,7 +471,7 @@ func (s *SQLiteStore) ActiveRetireBrokerGrant(ctx context.Context, env Tier1Writ
 // ActiveAdmitStockProviderPlacement consumes an issued grant and records the
 // reservation, execution plan, and stock-provider origin atomically inside ONE
 // BEGIN IMMEDIATE transaction on the canonical active v33 ledger.
-func (s *SQLiteStore) ActiveAdmitStockProviderPlacement(ctx context.Context, env Tier1WriterEnvelope, request PlacementRequest, authority StockProviderAuthority, commandDigest string) (ExecutionPlan, bool, int64, error) {
+func (s *SQLiteStore) ActiveAdmitStockProviderPlacement(ctx context.Context, env Tier1WriterEnvelope, request PlacementRequest, authority StockProviderAuthority, commandDigest string, pressure ...*Tier1PlacementPressure) (ExecutionPlan, bool, int64, error) {
 	if env.Role != Tier1RoleGateway {
 		return ExecutionPlan{}, false, 0, ErrTier1WriterAuthority
 	}
@@ -480,7 +480,7 @@ func (s *SQLiteStore) ActiveAdmitStockProviderPlacement(ctx context.Context, env
 		return ExecutionPlan{}, false, 0, ErrStockProviderOrigin
 	}
 	env.OpKind = "admit_stock_placement"
-	respBytes, replayed, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, _ Tier1WriterAuthorityState) ([]byte, error) {
+	respBytes, replayed, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error) {
 		matchedScope := false
 		for _, sc := range act.Spec.Scopes {
 			if sc.PoolID == request.Pool && sc.Authority == authority {
@@ -490,6 +490,9 @@ func (s *SQLiteStore) ActiveAdmitStockProviderPlacement(ctx context.Context, env
 		}
 		if !matchedScope {
 			return nil, ErrTier1NotActivated
+		}
+		if err := checkTier1PlacementPressureTx(tx, act, auth, authority, s.now().UTC(), pressure); err != nil {
+			return nil, err
 		}
 		plan, outcome, txErr := s.admitPlacementTx(tx, request, &origin)
 		if txErr != nil {

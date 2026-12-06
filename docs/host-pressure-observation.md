@@ -146,5 +146,22 @@ with `tls.ca`, a read token, host, roster digest and epoch. On the preview gatew
 checks authenticated pressure immediately before issuing a fresh grant batch.
 The writer generation and each candidate's current host, native domain and
 pool revision must match the signed site. Pressure, stale clearance or missing
-authority stops the new batch. Existing grants and runners keep their normal
-lifecycle. The pressure reader has no writer or stock GARM credentials.
+authority stops the new batch. The pressure reader has no writer or stock GARM
+credentials.
+
+An unused grant is only a capacity commitment. To hold its conversion to a
+new runner as well, configure the same reviewed read-only observer pins in the
+active writer's `tier3_pressure` block and pass
+`capacity-tier1-writer serve --allow-tier3-pressure-admission` alongside the
+existing writer opt-in. The gateway's advisory flag alone does not prevent a
+previously issued grant from reaching CREATE. When the writer gate is enabled,
+it checks the bounded authenticated clearance against the current generation,
+host binding, domain and pool revision before journaling a first CREATE or
+committing direct stock admission. Missing or held clearance refuses fresh
+creation without consuming the grant. The writer reads the independent
+observer before opening the ledger transaction and accepts clearance only
+within both a five-second request window and the normal observation freshness
+limit. This is a short clearance lease, not atomic revocation across services:
+an already admitted operation may finish after pressure changes. Exact
+recovery, retirement, consumed placements and running jobs do not depend on
+the pressure observer.
