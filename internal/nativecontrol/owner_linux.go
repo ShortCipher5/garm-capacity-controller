@@ -396,6 +396,9 @@ func (o *executionOwner) create(ctx context.Context, in executionRequest) (strin
 		if err := o.api.ObserveAbsent(ctx, prepared); err != nil {
 			return err
 		}
+		if err := o.reserveCreateAttempt(ctx, parent, claim); err != nil {
+			return err
+		}
 		created, err := o.api.CreateStopped(ctx, prepared)
 		if err != nil {
 			return err

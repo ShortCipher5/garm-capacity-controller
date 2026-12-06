@@ -138,6 +138,10 @@ func (o *executionOwner) reserveRetirement(ctx context.Context, x *ownerExecutio
 	if err != nil {
 		return nil, ErrControl
 	}
+	return c.spendLocked(ctx, req)
+}
+
+func (c *ownerRetirementCustody) spendLocked(ctx context.Context, req writeranchor.RetirementSpend) (*AcceptedRetirementSpend, error) {
 	head, err := c.client.Spend(ctx, req)
 	if err != nil || ctx.Err() != nil {
 		c.held = true
