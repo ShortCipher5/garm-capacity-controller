@@ -92,6 +92,13 @@ const monitorPreflight = {
   ownership_mismatch:["Identity mismatch","Preserve the existing service. Review which host owns the monitor enrollment before making changes."],
   ready:["Ready for review","Current monitor signals were observed for this host. This alone does not enable placement."],
 };
+function observedMonitorArtifact(signal) {
+  const hint=signal.artifact_hint;
+  return signal.state==="observation_unavailable" && signal.reason_code==="monitor_artifact_present_unverified" &&
+    hint && typeof hint==="object" && !Array.isArray(hint) && Object.keys(hint).length===2 &&
+    Object.hasOwn(hint,"state") && hint.state==="present_unverified" &&
+    Object.hasOwn(hint,"collector") && hint.collector==="capacity-host-inventory/garm-host-pressure-v1";
+}
 const unreportedPreflight = ["Not reported","This inspection does not report this check. Its state is unknown."];
 const unfamiliarPreflight = ["Unknown","The inspection did not return a recognized result. Review it separately before any change."];
 function preflightRow(preflight, key, states, incusState) {
@@ -102,6 +109,8 @@ function preflightRow(preflight, key, states, incusState) {
   }
   const signal=preflight[key];
   if(!signal || typeof signal!=="object" || Array.isArray(signal) || typeof signal.state!=="string")return unfamiliarPreflight;
+  if(key==="monitor" && observedMonitorArtifact(signal))return ["Unverified",
+    "A collector executable was observed. Its identity, enrollment and health were not verified. Review its wiring separately."];
   if(Object.hasOwn(preflightCommon,signal.state))return preflightCommon[signal.state];
   if(key==="incus" && signal.state!==incusState)return unfamiliarPreflight;
   const row=Object.hasOwn(states,signal.state)?states[signal.state]:unfamiliarPreflight;
