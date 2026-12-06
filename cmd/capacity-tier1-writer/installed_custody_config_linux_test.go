@@ -28,6 +28,7 @@ func TestValidateInstalledCustodyExpectations(t *testing.T) {
 		edit func(*installedCustodyExpectation)
 	}{
 		{"missing retirement lineage", func(p *installedCustodyExpectation) { p.RetirementLineage = "" }},
+		{"retirement aliases owner checkpoint lineage", func(p *installedCustodyExpectation) { p.RetirementLineage = p.OwnerCustodian.Lineage }},
 		{"zero checkpoint", func(p *installedCustodyExpectation) { p.Checkpoint = digest("0") }},
 		{"missing writer generation", func(p *installedCustodyExpectation) { p.WriterGeneration = 0 }},
 		{"missing custodian epoch", func(p *installedCustodyExpectation) { p.OwnerCustodian.Epoch = 0 }},
