@@ -50,6 +50,13 @@ test("invalid tokens never sent", async () => {
   for (const invalid of ["", " a".repeat(64), "A".repeat(64), token + "?"])
     assert.throws(() => session.connect(invalid));
 });
+test("accepts the scoped CI Health overview without a ledger snapshot", async () => {
+  const scoped = {mode: "ci-health-only", ci_health_available: true};
+  const session = new ReadSession(async () => ({ok: true, status: 200, json: async () => scoped}));
+  assert.deepEqual(await session.connect(token), scoped);
+  assert.throws(() => validateOverview({...scoped, ci_health_available: false}));
+  assert.throws(() => validateOverview({...scoped, hosts: []}));
+});
 test("all failures erase read token and cannot silently retry", async () => {
   for (const fetcher of [
     async () => ({ ok: false, status: 401 }),

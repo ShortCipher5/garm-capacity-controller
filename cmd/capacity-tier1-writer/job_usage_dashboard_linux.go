@@ -87,16 +87,41 @@ func startWriterJobUsageDashboard(usage *writerJobUsage, cfg writerJobUsageDashb
 
 func readOnlyUsageDashboard(handler http.Handler, token string, current func(context.Context) bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		if r.URL.Path == "/admin/api/v1/ci-health" &&
-			subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) == 1 &&
-			!current(r.Context()) {
-			w.Header().Set("Cache-Control", "no-store")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
+		switch r.URL.Path {
+		case "/admin/api/v1/overview", "/admin/api/v1/ci-health":
+			if r.TLS == nil || r.URL.RawPath != "" || r.URL.RawQuery != "" || r.URL.ForceQuery {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			values := r.Header.Values("Authorization")
+			if len(values) != 1 || subtle.ConstantTimeCompare([]byte(values[0]), []byte("Bearer "+token)) != 1 {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if !current(r.Context()) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if r.URL.Path == "/admin/api/v1/overview" {
+				if r.Method != http.MethodGet {
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				_, _ = w.Write([]byte("{\"mode\":\"ci-health-only\",\"ci_health_available\":true}\n"))
+				return
+			}
+		default:
+			if r.URL.Path != "/" && !strings.HasPrefix(r.URL.Path, "/assets/") {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
 		}
 		handler.ServeHTTP(w, r)
 	})

@@ -45,19 +45,34 @@ func TestWriterUsageViewRefusesWritesAndFencedAuthorizedReads(t *testing.T) {
 	active := false
 	view := readOnlyUsageDashboard(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }), "token",
 		func(context.Context) bool { return active })
-	check := func(method string, want int, calledHandler bool) {
+	check := func(method, path string, auth []string, want int, calledHandler bool) string {
 		t.Helper()
 		called = false
-		req := httptest.NewRequest(method, "https://localhost/admin/api/v1/ci-health", nil)
-		req.Header.Set("Authorization", "Bearer token")
+		req := httptest.NewRequest(method, "https://localhost"+path, nil)
+		for _, value := range auth {
+			req.Header.Add("Authorization", value)
+		}
 		w := httptest.NewRecorder()
 		view.ServeHTTP(w, req)
 		if w.Code != want || called != calledHandler {
-			t.Fatalf("response %d, reached dashboard %t", w.Code, called)
+			t.Fatalf("%s %s: response %d, reached dashboard %t", method, path, w.Code, called)
 		}
+		return w.Body.String()
 	}
-	check(http.MethodPost, http.StatusMethodNotAllowed, false)
-	check(http.MethodGet, http.StatusServiceUnavailable, false)
+	auth := []string{"Bearer token"}
+	const overview = "/admin/api/v1/overview"
+	const history = "/admin/api/v1/ci-health"
+	check(http.MethodPost, history, auth, http.StatusMethodNotAllowed, false)
+	check(http.MethodGet, history, nil, http.StatusUnauthorized, false)
+	check(http.MethodGet, history, []string{"Bearer token", "Bearer token"}, http.StatusUnauthorized, false)
+	check(http.MethodGet, history, auth, http.StatusServiceUnavailable, false)
+	check(http.MethodGet, overview, auth, http.StatusServiceUnavailable, false)
 	active = true
-	check(http.MethodGet, http.StatusOK, true)
+	check(http.MethodGet, history, auth, http.StatusOK, true)
+	check(http.MethodGet, "/admin/api/v1/hosts", auth, http.StatusNotFound, false)
+	check(http.MethodGet, "/admin/api/v1/profiles", auth, http.StatusNotFound, false)
+	check(http.MethodGet, "/assets/admin.js", nil, http.StatusOK, true)
+	if body := check(http.MethodGet, overview, auth, http.StatusOK, false); body != "{\"mode\":\"ci-health-only\",\"ci_health_available\":true}\n" {
+		t.Fatalf("usage-only overview included unexpected data: %s", body)
+	}
 }

@@ -359,6 +359,17 @@ export function App() {
       if (request === generation.current) setBusy(false);
     }
   }
+  if (data?.mode === "ci-health-only") {
+    return (
+      <>
+        <aside className="sidebar"><Brand /><a className="nav" href="#ci-health">CI Health</a></aside>
+        <main>
+          <div className="topline"><span>Workflow resource history</span><button className="quiet" onClick={disconnect}>Disconnect</button></div>
+          <CIHealthPanel enabled={true} read={readCIHealth} />
+        </main>
+      </>
+    );
+  }
   if (data)
     return (
       <Dashboard
