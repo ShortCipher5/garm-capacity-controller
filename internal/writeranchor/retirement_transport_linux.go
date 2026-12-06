@@ -100,15 +100,19 @@ func newRetirementServer(address string, s *Store, trust *tls.Config, enrolled R
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		if r.Method != http.MethodPost || (r.URL.Path != retirementRoute && r.URL.Path != retirementAcceptedRoute && r.URL.Path != retirementHeadRoute && r.URL.Path != retirementReceiptRoute) || r.URL.RawPath != "" || r.URL.IsAbs() || r.URL.RawQuery != "" || r.URL.ForceQuery ||
+		if r.Method != http.MethodPost || (r.URL.Path != retirementRoute && r.URL.Path != retirementAcceptedRoute && r.URL.Path != retirementHeadRoute && r.URL.Path != retirementReceiptRoute && r.URL.Path != retirementLookupRoute) || r.URL.RawPath != "" || r.URL.IsAbs() || r.URL.RawQuery != "" || r.URL.ForceQuery ||
 			r.Header.Get("Content-Type") != "application/json" || r.ContentLength <= 0 || r.ContentLength > maxReply || len(r.TransferEncoding) != 0 {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
 		actual := CheckpointKey(verifiedLeaf(r.TLS))
-		if r.URL.Path == retirementReceiptRoute {
+		if r.URL.Path == retirementReceiptRoute || r.URL.Path == retirementLookupRoute {
 			if receiptDirectory == "" || !digest(actual) || !keyEqual(readerSPKI, actual) {
 				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			if r.URL.Path == retirementLookupRoute {
+				serveRetirementLookup(w, r, s, enrolled, heads, receiptDirectory)
 				return
 			}
 			serveRetirementReceipt(w, r, s, enrolled, heads, receiptDirectory)
@@ -137,6 +141,14 @@ func newRetirementServer(address string, s *Store, trust *tls.Config, enrolled R
 		if err != nil || !alive() || current != in.Spend.ExpectedHead {
 			w.WriteHeader(http.StatusConflict)
 			return
+		}
+		if receiptDirectory != "" {
+			journal, err := s.Published(ctx)
+			meta := retirementTransition{Kind: "spend", Spend: in.Spend, Previous: current}
+			if err != nil || journal != current || !alive() || stageRetirementTransition(receiptDirectory, enrolled.Binding, meta) != nil || !alive() {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
 		}
 		next, err := s.SpendRetirement(ctx, enrolled.Binding, in.Spend)
 		if err != nil || !alive() || heads.AdvanceRetirementHead(ctx, enrolled.Binding, enrolled.OwnerGeneration, current, next) != nil || !alive() {

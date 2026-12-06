@@ -83,16 +83,40 @@ func retirementCommitment(domain string, parts ...string) string {
 // retirement request. It is shared by the owner and writer verifier; it does
 // not validate authorization or grant dispatch authority.
 func DeriveRetirementSpend(physical nativeidentity.PhysicalIdentityRecord, head writeranchor.Head) (writeranchor.RetirementSpend, error) {
-	if !physical.Valid() || head.Epoch == 0 || !hash(head.CheckpointSHA256) {
+	if head.Epoch == 0 || !hash(head.CheckpointSHA256) {
 		return writeranchor.RetirementSpend{}, ErrControl
+	}
+	a, i, err := retirementPhysicalCommitments(physical)
+	if err != nil {
+		return writeranchor.RetirementSpend{}, err
+	}
+	return writeranchor.RetirementSpend{ExpectedHead: head, Generation: physical.OwnerIncarnation, Allocation: a, Incarnation: i}, nil
+}
+
+// DeriveRetirementLookupIdentity uses the same physical commitments as the
+// live owner; the caller must supply the immutable, independently held DELETE
+// claim, not an operation ID or digest reconstructed from current Incus state.
+func DeriveRetirementLookupIdentity(physical nativeidentity.PhysicalIdentityRecord, claimID string) (writeranchor.RetirementLookupIdentity, error) {
+	if !hash(claimID) {
+		return writeranchor.RetirementLookupIdentity{}, ErrControl
+	}
+	a, i, err := retirementPhysicalCommitments(physical)
+	if err != nil {
+		return writeranchor.RetirementLookupIdentity{}, err
+	}
+	return writeranchor.RetirementLookupIdentity{Allocation: a, Incarnation: i, Generation: physical.OwnerIncarnation, ClaimID: claimID}, nil
+}
+
+func retirementPhysicalCommitments(physical nativeidentity.PhysicalIdentityRecord) (string, string, error) {
+	if !physical.Valid() {
+		return "", "", ErrControl
 	}
 	raw, err := json.Marshal(physical)
 	if err != nil {
-		return writeranchor.RetirementSpend{}, ErrControl
+		return "", "", ErrControl
 	}
-	return writeranchor.RetirementSpend{ExpectedHead: head, Generation: physical.OwnerIncarnation,
-		Allocation:  retirementCommitment("native-retirement-allocation/v1", physical.DomainID, physical.ResourceID, physical.CreateOperationID),
-		Incarnation: retirementCommitment("native-retirement-incarnation/v1", string(raw))}, nil
+	return retirementCommitment("native-retirement-allocation/v1", physical.DomainID, physical.ResourceID, physical.CreateOperationID),
+		retirementCommitment("native-retirement-incarnation/v1", string(raw)), nil
 }
 
 func (o *executionOwner) reserveRetirement(ctx context.Context, x *ownerExecution, in admission.NativeRetirementIntent) (*AcceptedRetirementSpend, error) {

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -141,6 +142,30 @@ func TestRetirementTransportRequiresIndependentHeadAndFreshOwner(t *testing.T) {
 				readerWriter := &RetirementClient{inner: &onlyReader, enrolled: enrolled}
 				if readerWriter.VerifyCurrent(t.Context(), recorded) == nil {
 					t.Fatal("reader TLS credential armed owner")
+				}
+				q := RetirementLookupIdentity{Allocation: req.Allocation, Incarnation: req.Incarnation, Generation: req.Generation, ClaimID: accepted.ClaimID}
+				later := req
+				later.Allocation = repeated("8")
+				later.Incarnation = repeated("9")
+				later.ExpectedHead = recorded
+				laterHead, err := c.Spend(t.Context(), later)
+				if err != nil {
+					t.Fatal(err)
+				}
+				history, err := archive.Lookup(t.Context(), q)
+				if err != nil || history.Operation != accepted || history.Spent != next || history.AcceptanceHead != recorded {
+					t.Fatalf("lookup through later spend: %+v %v", history, err)
+				}
+				wrongClaim := q
+				wrongClaim.ClaimID = repeated("7")
+				if _, err := archive.Lookup(t.Context(), wrongClaim); err == nil {
+					t.Fatal("lookup adopted unrelated claim")
+				}
+				if err := os.Remove(filepath.Join(dir, laterHead.CheckpointSHA256)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := archive.Lookup(t.Context(), q); err == nil {
+					t.Fatal("lookup trusted epoch numbers without intervening checkpoint inputs")
 				}
 				if replay, err := c.RecordAccepted(t.Context(), req, next, accepted); err == nil || replay != (Head{}) {
 					t.Fatal("replayed accepted acknowledgement")

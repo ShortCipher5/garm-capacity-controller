@@ -71,8 +71,8 @@ func NewRetirementReceiptReader(conf ClientConfig, trust *tls.Config, enrolled R
 
 // Read requires exact independently retained operation identity and digest.
 // There is deliberately no search by name, latest operation, or Incus state.
-// A future separately reviewed lookup can index by exact spent allocation and
-// claim under the independently anchored journal. Without that exact binding
+// Lookup serves that different contract: exact spent allocation and claim
+// under the independently anchored journal. Without that exact binding
 // no accepted bytes are discoverable here and the slot remains held.
 func (r *RetirementReceiptReader) Read(ctx context.Context, spend RetirementSpend, spent Head, want RetirementAccepted) (nativeidentity.RetirementOperationRecord, error) {
 	var zero nativeidentity.RetirementOperationRecord

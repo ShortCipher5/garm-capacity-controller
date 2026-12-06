@@ -60,7 +60,8 @@ func serveRetirementAccepted(w http.ResponseWriter, r *http.Request, s *Store, e
 			return
 		}
 		staged, err := StageRetirementAccepted(receiptDirectory, in.Record)
-		if err != nil || staged != accepted || !alive() {
+		meta := retirementTransition{Kind: "accepted", Spend: in.Spend, Spent: in.Spent, Previous: current, Accepted: accepted}
+		if err != nil || staged != accepted || !alive() || stageRetirementTransition(receiptDirectory, enrolled.Binding, meta) != nil || !alive() {
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
