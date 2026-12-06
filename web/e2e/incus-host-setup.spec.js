@@ -644,3 +644,59 @@ test("Add Server refuses stale, foreign or incompatible package reviews and neve
   await expect(apply).toHaveCount(0);
   expect(writes).toBe(1);
 });
+
+test("Add Server stages only reviewed disabled Stock pool and recovers without confirming again",async({page})=>{
+  const exact={repository:"11111111-1111-4111-8111-111111111111",provider:"stock-incus",stage_id:"22222222-2222-4222-8222-222222222222"};
+  const pool="33333333-3333-4333-8333-333333333333";
+  const stageToken="e".repeat(64), management="c".repeat(64), spec="f".repeat(64), calls=[];
+  let advertised="other", statusChecks=0;
+  await page.route("**/admin/api/v1/incus-setup",route=>{
+    expect(route.request().method()).toBe("GET");
+    expect(route.request().headers().authorization).toBe("Bearer "+token);
+    return route.fulfill({json:{targets:[{...target,stock_stage_target:advertised}]}});
+  });
+  await page.route("**/admin/api/v1/incus-setup/stock-stage/*",route=>{
+    const req=route.request(), action=new URL(req.url()).pathname.split("/").at(-1), body=req.postDataJSON();
+    expect(req.method()).toBe("POST");
+    expect(req.headers().authorization).toBe("Bearer "+management);
+    calls.push([action,body]);
+    if(action==="review")return route.fulfill({json:{target:"testhost",status:"reviewed_disabled_only",
+      ...exact,forge:"GitHub",review_token:stageToken,repository_fingerprint:"a".repeat(64),
+      spec_fingerprint:spec,expires_at:new Date(Date.now()+60_000).toISOString()}});
+    if(action==="confirm")return route.abort();
+    if(++statusChecks===1)return route.fulfill({status:409,json:{status:"no_verified_receipt_hold"}});
+    if(statusChecks===2)return route.fulfill({json:{target:"testhost",status:"historical_disabled_stage",...exact,provider:"foreign",pool}});
+    return route.fulfill({json:{target:"testhost",status:"historical_disabled_stage",...exact,pool}});
+  });
+  const panel=await open(page);
+  const stage=panel.getByRole("region",{name:"Stage a disabled Stock pool"});
+  await expect(stage).toHaveCount(0);
+  advertised="testhost";
+  await panel.getByLabel("Incus setup token",{exact:true}).fill(token);
+  await panel.getByRole("button",{name:"Load targets and installation status",exact:true}).click();
+  await expect(stage).toBeVisible();
+  const secret=stage.getByLabel("Stock pool management token");
+  const use=async name=>{await secret.fill(management);await stage.getByRole("button",{name,exact:true}).click();await expect(secret).toHaveValue("");};
+  await use("Review disabled Stock pool");
+  await expect(stage.getByText(spec,{exact:true})).toBeVisible();
+  await expect(stage.getByText(exact.provider,{exact:true})).toBeVisible();
+  await expect(stage.getByText(exact.repository,{exact:true})).toBeVisible();
+  await expect(stage).not.toContainText(stageToken);
+  const create=stage.getByRole("button",{name:"Create reviewed disabled Stock pool"});
+  await expect(create).toBeDisabled();
+  await stage.getByRole("checkbox").check();
+  await use("Create reviewed disabled Stock pool");
+  await expect(stage.getByText("Stock stage held for read-only recovery. No retry was sent.")).toBeVisible();
+  await expect(create).toHaveCount(0);
+  for(let i=0;i<2;i++){
+    await use("Check historical Stock pool stage without creating");
+    await expect(stage.getByText(/No matching historical disabled-stage receipt was verified/)).toBeVisible();
+    await expect(create).toHaveCount(0);
+  }
+  await use("Check historical Stock pool stage without creating");
+  await expect(stage.getByText(pool,{exact:true})).toBeVisible();
+  await expect(stage.getByText(/This is not current qualification, activation or group membership/)).toBeVisible();
+  expect(calls).toEqual([["review",{target:"testhost"}],
+    ["confirm",{target:"testhost",review_token:stageToken,confirm:true}],
+    ...Array.from({length:3},()=>["status",{target:"testhost"}])]);
+});
