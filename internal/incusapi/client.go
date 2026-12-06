@@ -32,15 +32,19 @@ var ErrUnbounded = errors.New("Incus allocation cannot be bounded")
 
 const maxBody = 8 << 20
 
+// frozenStockCredential is constructor evidence, not proof of handshake selection.
+type frozenStockCredential struct{ spki [sha256.Size]byte }
+
 // Client owns its TLS/HTTP configuration. Endpoint and project must come from
 // trusted administration, never a job, repository label or provider request.
 type Client struct {
-	base        url.URL
-	project     string
-	storagePool string
-	observer    bool
-	http        *http.Client
-	pin         *identityPinState
+	base            url.URL
+	project         string
+	storagePool     string
+	observer        bool
+	http            *http.Client
+	pin             *identityPinState
+	stockCredential *frozenStockCredential
 }
 
 func New(endpoint, project string, credentials *tls.Config) (*Client, error) {
