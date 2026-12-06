@@ -116,7 +116,7 @@ func main(){
 	evidence := BridgePrerequisiteEvidence{review: review, packageRow: BridgeDependencyPackage{Name: pkg.Name,
 		Architecture: pkg.Architecture, Before: BridgePackageAbsent, Action: BridgePackageInstall, Version: pkg.Version,
 		Archive: DebianBridgeArchivePin{pkg.Suite, pkg.ReleaseSHA256, pkg.IndexSHA256, pkg.SHA256}},
-		acceptedAt: accepted, expiresAt: accepted.Add(25 * time.Second), statusSHA256: bridgeWitnessDigest(status),
+		acceptedAt: accepted, observedAt: accepted, expiresAt: accepted.Add(25 * time.Second), statusSHA256: bridgeWitnessDigest(status),
 		witnessSHA256: strings.Repeat("f", 64)}
 	plan, err := evidence.FreezePlan(target, accepted)
 	if err != nil {

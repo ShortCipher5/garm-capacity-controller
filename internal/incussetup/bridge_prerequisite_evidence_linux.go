@@ -84,6 +84,7 @@ type BridgePrerequisiteEvidence struct {
 	review        BridgeDependencyReview
 	packageRow    BridgeDependencyPackage
 	acceptedAt    time.Time
+	observedAt    time.Time
 	expiresAt     time.Time
 	statusSHA256  string
 	witnessSHA256 string
@@ -172,7 +173,7 @@ func verifyBridgePrerequisiteEvidenceAt(ctx context.Context, review BridgeDepend
 		return none, ErrBridgePrerequisiteEvidence
 	}
 	witnessSHA := sha256.Sum256(canonical)
-	out := BridgePrerequisiteEvidence{review: review, packageRow: row, acceptedAt: start, expiresAt: expires,
+	out := BridgePrerequisiteEvidence{review: review, packageRow: row, acceptedAt: start, observedAt: reaped, expiresAt: expires,
 		statusSHA256: s.StatusSHA256, witnessSHA256: hex.EncodeToString(witnessSHA[:])}
 	if scope.Err() != nil || !out.Current(clock()) {
 		return none, ErrBridgePrerequisiteEvidence
@@ -196,7 +197,7 @@ func (e BridgePrerequisiteEvidence) FreezePlan(target Target, now time.Time) (Br
 	}
 	plan, err := FreezeBridgeDependencyPlan(BridgeDependencyPlanInput{TargetID: h.Target.ID, Target: target,
 		RecipeSHA256: h.RecipeSHA256, ObservationNonce: h.ObservationNonce, Daemon: h.Daemon, NativeArchitecture: h.NativeArchitecture,
-		ObservedAt: e.acceptedAt, ExpiresAt: e.expiresAt, Packages: []BridgeDependencyPackage{e.packageRow}}, now)
+		ObservedAt: e.observedAt, ExpiresAt: e.expiresAt, Packages: []BridgeDependencyPackage{e.packageRow}}, now)
 	if err != nil {
 		return BridgeDependencyPlan{}, err
 	}

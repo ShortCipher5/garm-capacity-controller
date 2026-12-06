@@ -107,3 +107,58 @@ provided fixtures use a synthetic sealed installer that only updates
 temporary package-state bytes; the commissioned production installer
 artifact, outer owner, and real isolated install are separate deployment
 and qualification gates, not evidence supplied by the fixtures.
+
+## Commissioned target transport (default off)
+
+Build `cmd/capacity-bridge-target-owner` separately. It listens only when invoked
+with `--enable-commissioned-target-owner` and an independently commissioned
+`/etc/garm/bridge-target-owner.json`. Neither the gateway nor existing
+onboarding runs or installs the target owner. Use a dedicated target root
+service and an externally owned lifetime boundary; bind a specific management
+IP and numeric port, never a wildcard or public ingress. The target retains an
+exclusive flock on its exact protected journal directory throughout service.
+
+The root-owned JSON file uses the exported `BridgeTargetOwnerConfig` field
+names. Set `Listen`, the gateway client leaf's SHA-256 DER digest
+(`ClientCertificateSHA256`), the target TLS certificate and key file, and both
+existing `WitnessPolicy` and `ApplyPolicy` profiles (with matching target and
+machine pins). Provide `WitnessKeyFile` as the raw 64-byte Ed25519 private key;
+do not set `WitnessPolicy.Signer` in configuration. Set independently pinned
+`InputSHA256` and `InputFile`, the reviewed `ArchiveFile`, and separate exact
+`WitnessManifestFile`, `WitnessArtifactFile`, `InstallerManifestFile` and
+`InstallerArtifactFile`. Private keys need root-only permissions. The gateway
+independently enrolls the owner endpoint, the exact target server leaf's SHA-256
+DER digest, and its own dedicated client identity. Both leaf certificates are
+Ed25519, non-CA, time-bounded, explicitly permit digital signatures and have
+the appropriate ClientAuth/ServerAuth EKU; exchange only the single leaf
+certificate, not a chain. Do not reuse SSH keys or approval/witness keys as TLS
+credentials. TLS 1.3 is mutually authenticated to exact leaf pins, with no CA,
+TOFU, certificate replacement or plaintext fallback. Commission and rotate
+the pins out of band; do not send secrets as request data.
+
+The gateway calls `incussetup.ExchangeBridgeTarget` with the independently
+configured endpoint, its connection identity and exact target leaf pin. The
+only admitted operations on `BridgeTargetProtocol` are:
+
+- `produce` accepts only the exact challenge from an authenticated live preview.
+  The reply carries the signed, bounded witness, not raw package state.
+- `dispatch` accepts that same challenge, its signed witness, and the exact
+  independently signed original approval, already reserved in the gateway's
+  durable journal. The owner reconstitutes opaque evidence from pinned local
+  source bytes and sealed archive checks. The canonical review plan uses the
+  witness's signed reaping instant, not verifier-local receipt time; both
+  verifiers separately check their local lease. Reconstitution is not a new
+  approval. Even without a client connection the owner finishes only within
+  its bounded scope. All errors and nonverified dispatch outcomes stay held.
+- `receipt` accepts only the original signed approval for authenticated
+  read-only lookup; it cannot repeat the attempt, and can identify expired
+  approvals. Only an exact finite journal closure clears a hold.
+
+One canonical size-capped frame per fresh TLS connection, bounded read/write
+and work deadlines, no configured operations or paths from the wire, no child
+keys, no automatic redispatch. Per-attempt target records persist across
+restarts. This source does not supply a commissioned production installer,
+enroll certificates, enable the route on hosts or qualify the live package
+transaction. Collect the current witness after obtaining operator intent; do
+not stretch the short witness freshness window to accommodate an idle review
+screen, silently refresh approval, or reuse a changed plan.
