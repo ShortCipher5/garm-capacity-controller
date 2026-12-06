@@ -14,6 +14,7 @@ var (
 	ErrCapacity   = errors.New("host pressure history scope capacity reached")
 	ErrOutOfOrder = errors.New("host pressure observation is not newer than the retained tail")
 	ErrConflict   = errors.New("conflicting host pressure observation")
+	ErrExpired    = errors.New("host pressure observation predates retention cutoff")
 )
 
 // Scope identifies an enrollment, not just a reusable host name.
@@ -37,6 +38,7 @@ type History struct {
 	mu                    sync.RWMutex
 	scopes                map[Scope]*window
 	maxScopes, maxSamples int
+	retainedSince         time.Time
 }
 type window struct {
 	samples []Observation
@@ -79,6 +81,9 @@ func (h *History) Record(s Scope, o Observation) error {
 	o.ObservedAt = o.ObservedAt.UTC()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if !h.retainedSince.IsZero() && o.ObservedAt.Before(h.retainedSince) {
+		return ErrExpired
+	}
 	w := h.scopes[s]
 	if w == nil {
 		if len(h.scopes) >= h.maxScopes {
@@ -132,4 +137,47 @@ func (h *History) Recent(s Scope, since time.Time, limit int) ([]Observation, er
 		}
 	}
 	return out, nil
+}
+
+// PruneBefore evicts observations strictly older than cutoff; observations
+// at the cutoff remain eligible. The trusted caller owns the cutoff clock and
+// policy. The cutoff never moves backward, and pruned receipts cannot be
+// written back. Pruning reserves existing scope identities, including empty
+// scopes, so it never frees capacity for a different enrollment. It does not
+// run by itself, alter read authority, or persist a deletion across restarts.
+func (h *History) PruneBefore(cutoff time.Time) (int, error) {
+	if h == nil || cutoff.IsZero() {
+		return 0, ErrInvalid
+	}
+	cutoff = cutoff.UTC()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.retainedSince.IsZero() && !cutoff.After(h.retainedSince) {
+		return 0, nil
+	}
+	h.retainedSince = cutoff
+	removed := 0
+	for _, w := range h.scopes {
+		n := len(w.samples)
+		start := 0
+		for start < n && w.samples[(w.next+start)%n].ObservedAt.Before(cutoff) {
+			start++
+		}
+		if start == 0 {
+			continue
+		}
+		var kept []Observation
+		if start < n {
+			// Normalize any wrapped ring before the next append. The
+			// allocation is bounded by the existing retained sample cap.
+			kept = make([]Observation, n-start)
+			for i := range kept {
+				kept[i] = w.samples[(w.next+start+i)%n]
+			}
+		}
+		clear(w.samples)
+		w.samples, w.next = kept, 0
+		removed += start
+	}
+	return removed, nil
 }
