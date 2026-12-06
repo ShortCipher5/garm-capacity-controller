@@ -190,9 +190,9 @@ func (b *ownerCounterBridge) registerHeldWorkload(permit string, held jobcounter
 	}
 	b.seen[permit] = true
 	b.entries[permit] = entry
+	b.wg.Add(1)
 	b.mu.Unlock()
 
-	b.wg.Add(1)
 	go func() {
 		defer b.wg.Done()
 		defer func() {

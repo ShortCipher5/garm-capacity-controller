@@ -144,7 +144,6 @@ func openWriterJobUsage(parent context.Context, writer *tier1writer.Server, cfg 
 		return nil, errConfig
 	}
 	ok = true
-	go u.watchWriterFence()
 	go u.run()
 	return u, nil
 }
@@ -302,6 +301,11 @@ func (u *writerJobUsage) watchWriterFence() {
 func (u *writerJobUsage) run() {
 	defer close(u.done)
 	defer u.snapshot.Withdraw()
+	fenceDone := make(chan struct{})
+	go func() {
+		defer close(fenceDone)
+		u.watchWriterFence()
+	}()
 	observerDone := make(chan struct{})
 	go func() {
 		defer close(observerDone)
@@ -309,6 +313,7 @@ func (u *writerJobUsage) run() {
 	}()
 	defer func() {
 		u.cancel()
+		<-fenceDone
 		<-observerDone
 		u.observer.CloseUsageBridge()
 	}()
