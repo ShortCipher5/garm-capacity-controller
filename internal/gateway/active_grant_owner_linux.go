@@ -14,6 +14,7 @@ import (
 // ObserveActiveGrantEvidence uses only the writer-owned activated pool/host
 // coordinates. Allocator request fields select an enrolled pair but cannot
 // supply an endpoint, an expected incarnation, or an authenticated observation.
+// A newly issued grant requires current installed custody for its selected host.
 func (f *NativeStock) ObserveActiveGrantEvidence(ctx context.Context, b admission.BrokerGrantBatch) admission.ActiveBrokerGrantEvidence {
 	if !f.ActiveGuarded() || ctx == nil || ctx.Err() != nil || len(b.Grants) == 0 || len(b.Grants) > 1000 {
 		return admission.ActiveBrokerGrantEvidence{}
@@ -34,6 +35,9 @@ func (f *NativeStock) ObserveActiveGrantEvidence(ctx context.Context, b admissio
 			return admission.ActiveBrokerGrantEvidence{}
 		}
 		if _, seen := out.Owners[host.binding]; !seen {
+			if err := host.coordinator.VerifyInstalledRetirementCustody(ctx); err != nil {
+				return admission.ActiveBrokerGrantEvidence{}
+			}
 			obs, err := host.coordinator.ObserveGrantOwnerEpoch(ctx)
 			if err != nil || !obs.Valid() {
 				return admission.ActiveBrokerGrantEvidence{}

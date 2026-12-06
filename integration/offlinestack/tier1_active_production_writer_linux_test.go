@@ -1100,6 +1100,21 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	t.Cleanup(demandClient.Close)
 	brokerOpts := capacitybroker.Options{MaxAge: time.Minute, MaxAssignments: 100}
 
+	beforeUnavailable, err := allocClient.ReadPlanningState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.custody.heads.setUnavailable(true)
+	unavailable, issueErr := brokerinput.ActiveGrantCycleWithSharedCapEvidence(ctx, allocClient, demandClient, brokerOpts, time.Minute, "")
+	owner.custody.heads.setUnavailable(false)
+	if issueErr == nil || len(unavailable.Cycle.Grants) != 0 {
+		t.Fatalf("missing independent custody must refuse fresh grants: %+v err=%v", unavailable.Cycle.Grants, issueErr)
+	}
+	afterUnavailable, err := allocClient.ReadPlanningState(ctx)
+	if err != nil || beforeUnavailable.State.Sequence != afterUnavailable.State.Sequence {
+		t.Fatalf("denied grant changed the audit sequence: %v", err)
+	}
+
 	// === STEP 1: Competing Repo A & Repo B jobs under shared cap=1 -> Repo A admitted, Repo B gets 0 grants ===
 	cycle1, err := brokerinput.ActiveGrantCycleWithSharedCapEvidence(ctx, allocClient, demandClient, brokerOpts, time.Minute, "")
 	if err != nil {
