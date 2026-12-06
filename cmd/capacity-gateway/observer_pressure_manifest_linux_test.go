@@ -125,3 +125,51 @@ func TestObserverPressureManifestRejectsExpiredFutureAndOverbroadValidity(t *tes
 		t.Fatal("overbroad validity window accepted")
 	}
 }
+
+func TestObserverPressureApprovedHistoryRetentionWire(t *testing.T) {
+	m, a, now := observerPressureManifestFixture(t)
+	m.ExpiresUnix = now.Add(time.Minute).Unix() // authority lifetime is not the row TTL
+	for _, tc := range []struct {
+		version int
+		suffix  string
+		want    time.Duration
+		ok      bool
+	}{
+		{1, "", 0, true},
+		{2, "", 0, true},
+		{2, `,"host_history_retention_seconds":1`, time.Second, true},
+		{2, `,"host_history_retention_seconds":3600`, time.Hour, true},
+		{1, `,"host_history_retention_seconds":1`, 0, false},
+		{2, `,"host_history_retention_seconds":0`, 0, false},
+		{2, `,"host_history_retention_seconds":-1`, 0, false},
+		{2, `,"host_history_retention_seconds":3601`, 0, false},
+		{2, `,"host_history_retention_seconds":null`, 0, false},
+		{2, `,"host_history_retention_seconds":1.0`, 0, false},
+		{2, `,"host_history_retention_seconds":1,"host_history_retention_seconds":1`, 0, false},
+		{3, "", 0, false},
+	} {
+		m.Version = tc.version
+		raw := marshalObserverPressureManifest(t, m)
+		raw = append(raw[:len(raw)-1], tc.suffix+"}"...)
+		a.digest = sha256.Sum256(raw)
+		rows, got, err := preflightObserverPressureManifestWithRetention(raw, a, now)
+		if tc.ok {
+			if err != nil || len(rows) != 2 || got != tc.want {
+				t.Fatalf("version %d suffix %q: rows=%d ttl=%v err=%v", tc.version, tc.suffix, len(rows), got, err)
+			}
+		} else if rows != nil || got != 0 || !errors.Is(err, gatewayrpc.ErrConfiguration) {
+			t.Fatalf("accepted invalid version %d suffix %q", tc.version, tc.suffix)
+		}
+		if tc.version != 1 {
+			if rows, err := preflightObserverPressureManifest(raw, a, now); rows != nil || err == nil {
+				t.Fatal("current-only startup silently accepted a new manifest version")
+			}
+		}
+		if tc.ok {
+			a.digest[0] ^= 1
+			if rows, ttl, err := preflightObserverPressureManifestWithRetention(raw, a, now); rows != nil || ttl != 0 || err == nil {
+				t.Fatal("policy returned without exact manifest approval")
+			}
+		}
+	}
+}
