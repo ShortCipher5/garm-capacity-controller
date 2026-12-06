@@ -19,6 +19,8 @@ const result = {
 };
 test("discovery validation accepts the real wire shape and refuses inventions", () => {
   assert.deepEqual(validateDiscoveryResult(result), result);
+  const freshStorage = {...result,totals:{...result.totals,disk_mib_used:0,storage_pool_disk_mib_used:0}};
+  assert.deepEqual(validateDiscoveryResult(freshStorage),freshStorage);
   const minimal = { profile_id: "candidate-b", observed_at: "2026-01-01T00:00:00Z", identity: { observation_available: true, server_version: "6.0.4", stored_binding_class: "no_match_observed" }, guests: [], suggested_budget: { cpu_millis: 0, ram_mib: 0, disk_mib: 0, runners: 0 }, warnings: [], blockers: ["physical_capacity_scope_unqualified"] };
   assert.deepEqual(validateDiscoveryResult(minimal), minimal);
   for (const mutate of [
