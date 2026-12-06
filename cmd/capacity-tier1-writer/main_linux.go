@@ -460,11 +460,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		defer client.Close()
-		st, err := client.Status(ctx)
+		st, err := client.InstalledStatus(ctx)
 		if err != nil {
 			return err
 		}
-		return printJSON(stdout, st)
+		return printJSON(stdout, struct {
+			admission.Tier1ActiveStatusReport
+			RetirementCustodyReady bool `json:"retirement_custody_ready"`
+		}{st.Tier1ActiveStatusReport, st.RetirementCustodyReady})
 
 	case "pause", "resume":
 		cfgPath := fs.String("config", "", "private operator client configuration file")

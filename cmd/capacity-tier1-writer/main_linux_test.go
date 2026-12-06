@@ -484,6 +484,12 @@ func TestCapacityTier1WriterOperatorCLILifecycle(t *testing.T) {
 	if st.State != "active" || !st.Activated || st.Generation != 1 || st.GrantsPaused || st.HeldChargeCount != 0 {
 		t.Fatalf("unexpected initial status: %+v", st)
 	}
+	var readiness struct {
+		RetirementCustodyReady *bool `json:"retirement_custody_ready"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &readiness); err != nil || readiness.RetirementCustodyReady == nil || *readiness.RetirementCustodyReady {
+		t.Fatalf("CLI did not explicitly report missing installed custody: %s", &stdout)
+	}
 
 	// 2. Pause new grants without stopping existing jobs.
 	stdout.Reset()

@@ -26,7 +26,7 @@ import (
 const unit = "garm-capacity-native-domain.service"
 
 var errOwner = errors.New("independently managed native-domain service required")
-var errConfinement = errors.New("native control activation refused: exclusive native process, device and network confinement is not qualified for activation")
+var errConfinement = errors.New("native control activation refused: installed exclusive Incus administration and ZFS writer boundary unavailable")
 var properties = []string{"StandardOutput", "StandardError", "ProtectSystem", "ProtectControlGroups", "Id", "MainPID", "ControlGroup", "ExitType", "Restart", "Delegate", "KillMode", "SendSIGKILL", "TimeoutStopUSec", "StopWhenUnneeded", "PartOf", "BindsTo", "BoundBy", "ConsistsOf", "PropagatesStopTo", "StopPropagatedFrom", "TriggeredBy", "ExecStop", "ExecStopPost", "ExecReload", "WatchdogUSec", "RuntimeMaxUSec", "RestartForceExitStatus", "OOMPolicy", "Requires", "Requisite", "Wants", "Conflicts", "ConflictedBy", "OnFailure", "OnSuccess", "UpheldBy", "Upholds", "WantedBy", "RequiredBy", "RequisiteOf", "Triggers", "Type", "ExecStartPre", "ExecStartPost", "ExecCondition", "FailureAction", "SuccessAction", "StartLimitAction", "JobTimeoutAction"}
 
 func main() {

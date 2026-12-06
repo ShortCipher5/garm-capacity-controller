@@ -20,6 +20,7 @@ const (
 	Tier1StateBlockedCreateUnresolved   GuardedTier1AllocationState = "blocked_create_unresolved_retain_charge"
 	Tier1StateBlockedBusyJob            GuardedTier1AllocationState = "blocked_runner_job_in_progress"
 	Tier1StateBlockedUndrainedRunner    GuardedTier1AllocationState = "blocked_runner_not_drained"
+	Tier1StateBlockedRetirementOutcome  GuardedTier1AllocationState = "blocked_retirement_outcome_unknown"
 	Tier1StateBlockedAwaitingPhysProof  GuardedTier1AllocationState = "blocked_awaiting_zfs_physical_retirement_proof"
 	Tier1StateBlockedOwnerFence         GuardedTier1AllocationState = "blocked_owner_epoch_unavailable_or_replaced"
 	Tier1StateBlockedSameNameTurnover   GuardedTier1AllocationState = "blocked_same_name_replacement_detected"
@@ -306,8 +307,16 @@ func classifyDurableRunnerStateTx(tx *sql.Tx, phys GuardedStockPhysicalBinding) 
 	if phys.StorageBackend != "zfs" {
 		return Tier1StateBlockedUnqualifiedBackend
 	}
-	if _, _, err := nativeRetirementIntent(tx, phys.PermitID); err == nil {
-		return Tier1StateBlockedAwaitingPhysProof
+	if _, _, err := nativeRetirementIntent(tx, phys.PermitID); !errors.Is(err, sql.ErrNoRows) {
+		if err == nil {
+			deleted, err := nativeRetirementClaimByStep(tx, phys.PermitID, NativeRetireDelete)
+			if err == nil {
+				if _, err := nativeRetirementReceipt(tx, deleted.ID, "succeeded"); err == nil {
+					return Tier1StateBlockedAwaitingPhysProof
+				}
+			}
+		}
+		return Tier1StateBlockedRetirementOutcome
 	}
 	_, inProgErr := nativeJobRecord(tx, phys.PermitID, "in_progress")
 	_, compErr := nativeJobRecord(tx, phys.PermitID, "completed")

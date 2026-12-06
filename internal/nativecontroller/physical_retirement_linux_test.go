@@ -93,8 +93,8 @@ func TestPhysicalRetirementRequiresZFSKernelAndStorageAbsenceAndReleasesOnce(t *
 	owner.mu.Lock()
 	owner.proofNotFound = true
 	owner.mu.Unlock()
-	if _, err := f.c.ReleaseGuardedRetired(ctx, f.auth, handle); err == nil {
-		t.Fatal("retirement proof endpoint 404 released the slot")
+	if _, err := f.c.ReleaseGuardedRetired(ctx, f.auth, handle); !errors.Is(err, ErrRetirementProofPending) {
+		t.Fatalf("retirement proof endpoint 404 did not hold the slot awaiting proof: %v", err)
 	}
 	if _, found, err := f.s.LookupGuardedOriginalStockRelease(ctx, f.auth, handle); err != nil || found {
 		t.Fatalf("proof 404 changed the release tombstone: found=%v err=%v", found, err)

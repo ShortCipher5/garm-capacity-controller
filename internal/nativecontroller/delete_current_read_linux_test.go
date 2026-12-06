@@ -239,6 +239,18 @@ func TestStockDeleteCurrentReadAndFencedRetirementRefuseFallbacksBusyStaleAndRep
 	if err := f.c.CheckGuardedDeleteHandle(ctx, f.auth, rawHandle); err != nil {
 		t.Fatalf("CheckGuardedDeleteHandle failed on valid original: %v", err)
 	}
+	if _, err := f.s.RequestNativeRetirement(ctx, created.Physical.PermitID, secondJournal, f.c.policy); err != nil {
+		t.Fatalf("recording the original retirement intent: %v", err)
+	}
+	assertHeldState := func(want admission.GuardedTier1AllocationState) {
+		t.Helper()
+		report, err := f.s.InspectGuardedTier1Status(ctx)
+		if err != nil || len(report.RunnerAllocations) != 1 || report.RunnerAllocations[0].PermitID != created.Physical.PermitID ||
+			report.RunnerAllocations[0].ChargedRunners != 1 || report.RunnerAllocations[0].State != want {
+			t.Fatalf("status did not distinguish %s for the original held runner: %+v (err=%v)", want, report.RunnerAllocations, err)
+		}
+	}
+	assertHeldState(admission.Tier1StateBlockedRetirementOutcome)
 	retired, err := f.c.RetireFenced(ctx, f.auth, rawHandle)
 	if err != nil {
 		t.Fatalf("RetireFenced failed to reconcile lost DELETE ACK: %v", err)
@@ -246,6 +258,7 @@ func TestStockDeleteCurrentReadAndFencedRetirementRefuseFallbacksBusyStaleAndRep
 	if retired.StopState != "succeeded" || retired.DeleteState != "succeeded" || retired.ReleaseAuthorized || retired.DeleteClaimID == "" {
 		t.Fatalf("unexpected FencedRetirementResult: %+v", retired)
 	}
+	assertHeldState(admission.Tier1StateBlockedAwaitingPhysProof)
 	// Idempotent retry after completion never repeats STOP or DELETE.
 	retiredAgain, err := f.c.RetireFenced(ctx, f.auth, rawHandle)
 	if err != nil || retiredAgain != retired {
