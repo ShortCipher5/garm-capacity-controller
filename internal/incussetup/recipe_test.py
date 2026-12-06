@@ -287,6 +287,27 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(recipe.classify(server,[{"name":"pool1","driver":"btrfs","status":"Created"}],root,Mock(side_effect=AssertionError)),("configured","7.0.2"))
         self.assertEqual(recipe.classify(server,[{"name":"pool1","driver":"btrfs","status":"Unavailable"}],root,Mock(side_effect=AssertionError))[0],"manual_review")
 
+    def test_root_storage_requires_exact_pool_and_daemon(self):
+        fingerprint = "a" * 64
+        server = {"environment": {"server_version": "6.0.4", "certificate_fingerprint": fingerprint}}
+        profile = {"devices": {"root": {"type": "disk", "path": "/", "pool": "root-pool"}}}
+
+        def observe(rows, last=server):
+            fetch = Mock(side_effect=[server, profile, rows, last])
+            return recipe.configured_storage_driver(fetch, "6.0.4", fingerprint)
+
+        for driver in ("dir", "zfs"):
+            with self.subTest(driver=driver):
+                found = {"name": "root-pool", "status": "Created", "driver": driver}
+                self.assertEqual(observe([found]), driver)
+                self.assertIsNone(observe([found, found]))
+                self.assertIsNone(observe([found | {"status": "Unavailable"}]))
+                self.assertIsNone(observe([found | {"name": "another-pool"}]))
+                self.assertIsNone(observe([found], {"environment": server["environment"] |
+                                                   {"certificate_fingerprint": "b" * 64}}))
+        fetch = Mock(side_effect=[server, recipe.http.client.RemoteDisconnected()])
+        self.assertIsNone(recipe.configured_storage_driver(fetch, "6.0.4", fingerprint))
+
     def test_existing_network_only_is_not_pristine(self):
         server={"auth":"trusted","environment":{"server":"incus","server_version":"7.0.2","server_clustered":False},"config":{}}
         root={"name":"default","devices":{},"config":{}}

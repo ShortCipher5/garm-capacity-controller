@@ -234,7 +234,7 @@ test("configured Incus handoff marks only a connector present in a fresh discove
     if(route.request().method()==="GET")return route.fulfill({json:{targets:[{...target,connector_profile:"fixture-project"}]}});
     expect(route.request().postDataJSON()).toEqual({target_id:"testhost",action:"inspect"});
     return route.fulfill({json:{target_id:"testhost",review_digest:"",connector_route:"authenticated_same_daemon",
-      connector_profile:returnedProfile,report:{outcome:"observed",state:"configured",server_version:"7.0.2",placement_eligible:false}}});
+      connector_profile:returnedProfile,report:{outcome:"observed",state:"configured",server_version:"7.0.2",root_storage_driver:"dir",placement_eligible:false}}});
   });
   await page.route("**/admin/api/v1/onboarding",async route=>{
     expect(route.request().method()).toBe("GET");
@@ -250,6 +250,8 @@ test("configured Incus handoff marks only a connector present in a fresh discove
   await discovery.getByRole("button",{name:"Load discovery profiles"}).click();
   await expect(expectedRow).toBeVisible();
   await inspect(panel);
+  await expect(panel.getByText(/Default profile root storage/)).toContainText("dir");
+  await expect(panel.getByText(/Default profile root storage/)).toContainText("Guarded scaling requires separately qualified ZFS");
   const next=panel.getByRole("link",{name:/Continue to server discovery/});
   await next.press("Enter");
   await expect(page).toHaveURL(/#server-discovery$/);
@@ -331,12 +333,13 @@ test("a reviewed bridge package is read-only, expires and never trusts the APT h
       report:{outcome:"observed",state:"pristine_missing_dnsmasq",placement_eligible:false,
         bridge_apt_hint:{status:"unverified_local_candidate",version:"9.9",architecture:"amd64"}},
       bridge_dependency_preview:{status:"verified_candidate_pending_package_state",package:"dnsmasq-base",
-        version:"2.91-1+deb13u2",architecture:"amd64",remaining_ms:mode==="exact"?2000:"2000"}}});
+        version:"2.91-1+deb13u2",architecture:"amd64",archive_verified:true,remaining_ms:mode==="exact"?2000:"2000"}}});
   });
   const panel=await open(page);
   await inspect(panel);
   const reviewed=panel.getByText(/Reviewed Debian candidate:/);
   await expect(reviewed).toContainText("dnsmasq-base 2.91-1+deb13u2 (amd64)");
+  await expect(reviewed).toContainText("The local archive matched the reviewed checksum");
   await expect(reviewed).toContainText("Nothing was installed or approved");
   await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
   await expect(reviewed).toHaveCount(0,{timeout:4500});

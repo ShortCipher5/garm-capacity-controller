@@ -75,6 +75,7 @@ type incusSetupBridgePreview struct {
 	Package               string `json:"package"`
 	Version               string `json:"version"`
 	Architecture          string `json:"architecture"`
+	ArchiveVerified       bool   `json:"archive_verified,omitempty"`
 	RemainingMilliseconds int64  `json:"remaining_ms"`
 }
 
@@ -212,7 +213,7 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 				p.Host.Daemon.Version == result.Version && p.Host.NativeArchitecture == result.NativeArchitecture {
 				reply["bridge_dependency_preview"] = incusSetupBridgePreview{
 					Status: p.Status, Package: p.Package.Name, Version: p.Package.Version,
-					Architecture: p.Package.Architecture, RemainingMilliseconds: p.RemainingMilliseconds,
+					Architecture: p.Package.Architecture, ArchiveVerified: p.ArchiveVerified, RemainingMilliseconds: p.RemainingMilliseconds,
 				}
 			}
 		}
