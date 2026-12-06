@@ -83,6 +83,7 @@ type writerServeConfig struct {
 	jobUsageEnabled          bool
 	pressureAdmissionEnabled bool
 	PressureAdmission        *writerPressureAdmissionConfig             `json:"tier3_pressure,omitempty"`
+	JobLifecycle             *writerJobLifecycleConfig                  `json:"job_lifecycle,omitempty"`
 	JobUsage                 *writerJobUsageConfig                      `json:"job_usage,omitempty"`
 	Listen                   string                                     `json:"listen"`
 	Controller               string                                     `json:"controller"`
@@ -147,7 +148,7 @@ func validateListenAddr(addr string) error {
 }
 
 func validateServeConfig(cfg writerServeConfig) error {
-	if validateListenAddr(cfg.Listen) != nil || cfg.pressureAdmissionEnabled != (cfg.PressureAdmission != nil) || cfg.jobUsageEnabled != (cfg.JobUsage != nil) || cfg.JobUsage != nil && !cfg.JobUsage.valid() {
+	if validateListenAddr(cfg.Listen) != nil || cfg.pressureAdmissionEnabled != (cfg.PressureAdmission != nil) || cfg.jobUsageEnabled != (cfg.JobUsage != nil) || cfg.JobUsage != nil && !cfg.JobUsage.withLifecycle(cfg.JobLifecycle).valid() {
 		return errConfig
 	}
 	if cfg.Controller == "" || strings.ContainsRune(cfg.Controller, 0) || cfg.Database == "" || cfg.IdentityFile == "" {
@@ -330,6 +331,10 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 	if err := validateInstalledRetirementReaderConfig(cfg); err != nil {
 		return err
 	}
+	lifecycle, err := configuredWriterJobLifecycle(cfg)
+	if err != nil {
+		return err
+	}
 	serverTLS, err := securefiles.LoadTLS(cfg.ServerTLS)
 	if err != nil {
 		return err
@@ -370,7 +375,7 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 	}
 
 	if cfg.jobUsageEnabled {
-		jobUsage, err := openWriterJobUsage(ctx, srv, cfg)
+		jobUsage, err := openWriterJobUsage(ctx, srv, cfg, lifecycle)
 		if err != nil {
 			return err
 		}
@@ -380,6 +385,12 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 			return err
 		}
 		defer stopView()
+	} else {
+		stopLifecycle, err := startWriterJobLifecycle(ctx, srv, cfg, lifecycle)
+		if err != nil {
+			return err
+		}
+		defer stopLifecycle()
 	}
 
 	httpServer := &http.Server{

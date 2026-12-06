@@ -16,9 +16,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/jobobserver"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontrol"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 )
@@ -48,6 +46,14 @@ type jobUsageWorkflow struct {
 	Workflow   int64 `json:"workflow_id"`
 	Revision   int64 `json:"revision"`
 	Checkpoint int64 `json:"checkpoint"`
+}
+
+func (cfg writerJobUsageConfig) withLifecycle(common *writerJobLifecycleConfig) writerJobUsageConfig {
+	if common != nil && cfg.GitHubConfig == "" && len(cfg.Repositories) == 0 {
+		cfg.GitHubConfig = common.GitHubConfig
+		cfg.Repositories = common.Repositories
+	}
+	return cfg
 }
 
 func (cfg writerJobUsageConfig) valid() bool {
@@ -96,21 +102,17 @@ type writerJobUsage struct {
 	cycle      sync.Mutex
 }
 
-func openWriterJobUsage(parent context.Context, writer *tier1writer.Server, cfg writerServeConfig) (*writerJobUsage, error) {
-	if cfg.JobUsage == nil || !cfg.JobUsage.valid() {
+func openWriterJobUsage(parent context.Context, writer *tier1writer.Server, cfg writerServeConfig, input writerJobLifecycleConfig) (*writerJobUsage, error) {
+	if cfg.JobUsage == nil || !cfg.JobUsage.withLifecycle(&input).valid() {
 		return nil, errConfig
 	}
-	config := *cfg.JobUsage
+	config := cfg.JobUsage.withLifecycle(&input)
 	store := writer.Store()
 	active, authority, err := store.LookupTier1Activation(parent)
 	if err != nil || authority.Status != "active" {
 		return nil, errConfig
 	}
-	demand, err := demandobserver.Load(config.GitHubConfig)
-	if err != nil {
-		return nil, errConfig
-	}
-	source, err := demandobserver.NewCIHealthSource(demand, demandobserver.CIHealthInput{Enabled: true, Repositories: config.Repositories})
+	source, err := openWriterLifecycleSource(input)
 	if err != nil {
 		return nil, errConfig
 	}
@@ -149,70 +151,37 @@ func openWriterJobUsage(parent context.Context, writer *tier1writer.Server, cfg 
 }
 
 func (u *writerJobUsage) loadRoutes(ctx context.Context, cfg writerServeConfig, enrolled admission.Tier1ActivationSpec) error {
-	repos := map[string]string{}
-	for _, r := range u.source.Repositories() {
-		repos[r.GarmID] = "https://" + r.Host + "/" + r.Owner + "/" + r.Name
-	}
 	profiles, err := u.store.CurrentBrokerPoolProfiles(ctx)
+	if err != nil {
+		return err
+	}
+	routes, err := verifiedWriterLifecycleRoutes(cfg, enrolled, profiles, u.source.Repositories())
 	if err != nil {
 		return err
 	}
 	var providers, repositoryIDs []string
 	var owners []jobobserver.Owner
-	pins := make(map[string]admission.Tier1OwnerIdentityPin, len(enrolled.Owners))
-	for _, owner := range enrolled.Owners {
-		pins[owner.Host] = owner
-	}
 	u.scopes = make(map[string]garmapi.ManagedRunningRegistrationScope)
 	u.owners = make(map[string]*nativecontrol.CounterWindowClient)
-	covered := map[string]bool{}
-	for _, scope := range enrolled.Scopes {
-		githubURL, selected := repos[scope.RepositoryID]
-		if !selected {
-			continue
-		}
-		pool, configured := cfg.Pools[scope.PoolID]
-		profile, found := profiles[scope.PoolID]
-		host, matched := pool.Hosts[scope.Host]
-		pin := pins[scope.Host]
-		if !configured || !found || !matched || pool.GitHubURL != githubURL || profile.Repository != scope.RepositoryID ||
-			profile.Authority != scope.Authority || !isHex32(profile.SourceIdentity) || !isHex32(profile.PoolFingerprint) ||
-			len(profile.Domains) != 1 || profile.Domains[0].Host != scope.Host ||
-			profile.Domains[0].Sequence != pin.DomainBindingSequence || profile.Domains[0].DomainID != pin.DomainID ||
-			profile.Domains[0].PolicyDigest != pin.PolicyDigest {
-			return errConfig
-		}
-		covered[scope.RepositoryID] = true
+	for _, route := range routes {
+		scope, profile, pin := route.scope, route.profile, route.pin
 		providers = append(providers, scope.Authority.ProviderName)
 		repositoryIDs = append(repositoryIDs, scope.RepositoryID)
-		u.scopes[scope.PoolID] = garmapi.ManagedRunningRegistrationScope{
-			SourceIdentity: profile.SourceIdentity, RepositoryID: scope.RepositoryID, PoolID: scope.PoolID,
-			ProviderName: scope.Authority.ProviderName, ControllerID: cfg.Controller, OwnershipFingerprint: profile.PoolFingerprint,
-		}
+		u.scopes[scope.PoolID] = garmapi.ManagedRunningRegistrationScope{SourceIdentity: profile.SourceIdentity, RepositoryID: scope.RepositoryID,
+			PoolID: scope.PoolID, ProviderName: scope.Authority.ProviderName, ControllerID: cfg.Controller, OwnershipFingerprint: profile.PoolFingerprint}
 		if u.owners[pin.DomainID] != nil {
 			continue
 		}
-		policy, err := nativeapi.NewPolicy(host.Policy)
-		if err != nil || policy.DomainID() != pin.DomainID || policy.Digest() != pin.PolicyDigest {
-			return errConfig
-		}
-		tls, err := securefiles.LoadTLS(host.OwnerTLS)
+		owner, err := route.owner(cfg.Controller)
 		if err != nil {
 			return err
 		}
-		connection := nativeidentity.Configuration{Endpoint: host.OwnerEndpoint, TLS: tls,
-			OwnerClientLeaf: pin.OwnerClientLeaf, OwnerServerLeaf: pin.OwnerServerLeaf,
-			DomainID: pin.DomainID, PolicyDigest: pin.PolicyDigest,
-			ExpectedOwnerEpoch: host.ExpectedOwnerEpoch, ExpectedOwnerScope: host.ExpectedOwnerScope}
-		counter, err := nativecontrol.NewCounterWindowClient(connection)
+		counter, err := nativecontrol.NewCounterWindowClient(owner.Connection)
 		if err != nil {
 			return err
 		}
 		u.owners[pin.DomainID] = counter
-		owners = append(owners, jobobserver.Owner{Policy: policy, Connection: connection})
-	}
-	if len(covered) != len(repos) {
-		return errConfig
+		owners = append(owners, owner)
 	}
 	trust, err := securefiles.LoadTLS(cfg.Garm.TLS)
 	if err != nil {
@@ -225,7 +194,7 @@ func (u *writerJobUsage) loadRoutes(ctx context.Context, cfg writerServeConfig, 
 	if err != nil {
 		return err
 	}
-	u.observer, err = u.source.BindTier1JobObserver(u.store, u.generation, owners, 15*time.Second, 24*time.Hour)
+	u.observer, err = u.source.BindTier1JobObserver(u.store, u.generation, owners, writerJobLifecycleInterval, writerJobLifecycleLookback)
 	return err
 }
 

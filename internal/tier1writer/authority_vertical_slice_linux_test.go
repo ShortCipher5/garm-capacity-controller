@@ -30,6 +30,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/jobobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontroller"
@@ -129,6 +130,7 @@ type activeWriterFixture struct {
 	operatorTLS               *tls.Config
 	strangerTLS               *tls.Config
 	attachStock               func(*testing.T, *Server)
+	lifecycleOwner            jobobserver.Owner
 	ownerClaimsReplacement    atomic.Bool
 	poolAClaimsSiblingRepo    atomic.Bool
 }
@@ -238,6 +240,11 @@ func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
 		NativeServerName:    "tier1-host-a",
 		NativeServerVersion: "6.0.4",
 	}
+	f.lifecycleOwner = jobobserver.Owner{Policy: policy, Connection: nativeidentity.Configuration{
+		Endpoint: ownerSrv.URL, TLS: ownerCliTLS, DomainID: domain, PolicyDigest: policy.Digest(),
+		OwnerServerLeaf: desc.OwnerServerLeaf, OwnerClientLeaf: desc.OwnerClientLeaf,
+		ExpectedOwnerEpoch: fixtureIncarnation, ExpectedOwnerScope: fixtureScope,
+	}}
 	fence, err := store.BeginReconciliation(ctx)
 	if err != nil {
 		t.Fatal(err)

@@ -35,3 +35,20 @@ hold and all existing joins remain valid. An exact 24-hour job cannot guarantee
 both brackets and remains unbracketed; longer jobs are unsupported. Missing
 edges or counter/gauge gaps remain partial or unavailable. Native cadence and
 retention changes do not qualify additional metrics or other producers.
+
+### Tier 1 lifecycle without Tier 3 metrics
+
+The active `capacity-tier1-writer serve` write lane requires a reviewed
+`job_lifecycle` object with `github_config` (the approved private GitHub
+reader configuration file) and a complete `repositories` list of
+`{garm_id, github_id}` pins covering that writer's activated scopes. Retain
+the exact original owner TLS and registration pins already required by the
+writer. Stock-only and read-only gateway modes do not use this configuration.
+
+A previous `job_usage` section that already contains the same exact source
+may supply that core input; if both sections name a source, they must match.
+The writer starts exactly one lifecycle service. With Tier 3 flags off it does
+not open a usage history store, counter transport or dashboard. It records
+only generation-checked positive GitHub job evidence. Guarded drain and
+retirement still require their original owner, physical proof and release gates;
+recording a job or replaying its exact observation releases nothing by itself.
