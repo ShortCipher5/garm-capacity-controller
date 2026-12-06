@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observerlease"
 )
 
 func TestPruneBeforeNormalizesWrappedWindowAndKeepsBoundary(t *testing.T) {
@@ -99,5 +101,33 @@ func TestPruneBeforeProtectsReservedScopesAndNewReceipts(t *testing.T) {
 	}
 	if err := h.Record(scope, fresh); err != nil {
 		t.Fatalf("same scope could not resume at cutoff: %v", err)
+	}
+}
+
+func TestExpiredObserverLeaseCannotRecordOrPruneHistory(t *testing.T) {
+	h, err := New(1, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := Scope{Host: "east", Enrollment: "lease-guarded"}
+	at := time.Now()
+	old := Observation{BootID: "boot", ObservedAt: at.Add(-time.Minute)}
+	if err := h.Record(scope, old); err != nil {
+		t.Fatal(err)
+	}
+	lease := observerlease.With(t.Context(), func() bool { return false })
+	newer := Observation{BootID: "boot", ObservedAt: at}
+	if err := h.RecordGuarded(lease, scope, newer); !errors.Is(err, observerlease.ErrExpired) {
+		t.Fatal("expired record not refused", err)
+	}
+	retention, err := NewRetention(h, 30*time.Second, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := retention.TickGuarded(lease, at, 0); !errors.Is(err, observerlease.ErrExpired) {
+		t.Fatal("expired prune not refused", err)
+	}
+	if rows, err := h.Recent(scope, time.Time{}, 3); err != nil || len(rows) != 1 || !rows[0].ObservedAt.Equal(old.ObservedAt) {
+		t.Fatalf("expired guard changed history: %+v %v", rows, err)
 	}
 }

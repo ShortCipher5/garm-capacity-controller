@@ -5,6 +5,8 @@ import (
 	"errors"
 	"sync"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observerlease"
 )
 
 // PolicyStatus is advisory for new placement only. Available distinguishes
@@ -40,7 +42,11 @@ func NewInstalledPolicy(store *Store, host string, retained State) (*InstalledPo
 func (p *InstalledPolicy) Observe(ctx context.Context, r *PressureReceipt, now time.Time) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if ctx.Err() != nil || r == nil || r.Identity.Host != p.host || !r.MemoryAvailable || !r.IOAvailable ||
+	if err := observerlease.Check(ctx); err != nil {
+		p.window = nil
+		return err
+	}
+	if r == nil || r.Identity.Host != p.host || !r.MemoryAvailable || !r.IOAvailable ||
 		r.ObservedAt.IsZero() || r.ObservedAt.After(now) || now.Sub(r.ObservedAt) > maxLatestSampleAge ||
 		!digest.MatchString(r.EvidenceDigest) {
 		p.window = nil
@@ -69,11 +75,18 @@ func (p *InstalledPolicy) Observe(ctx context.Context, r *PressureReceipt, now t
 	if err != nil {
 		return err
 	}
+	if err := observerlease.Check(ctx); err != nil {
+		p.window = nil
+		return err
+	}
 	if state.Held {
 		return nil
 	}
 	if err := p.store.LatchPressureWindow(ctx, p.identity, state.Revision, decision, now); err != nil {
-		p.broken = true
+		// Expiry before the commit rolls back; it is not ambiguous.
+		if !errors.Is(err, observerlease.ErrExpired) {
+			p.broken = true
+		}
 		p.window = nil
 		return err
 	}
@@ -110,8 +123,14 @@ func (p *InstalledPolicy) followTransition(ctx context.Context) error {
 func (p *InstalledPolicy) Status(ctx context.Context, now time.Time) (PolicyStatus, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if err := observerlease.Check(ctx); err != nil {
+		return PolicyStatus{}, err
+	}
 	state, err := p.readCurrent(ctx)
 	if err != nil {
+		return PolicyStatus{}, err
+	}
+	if err := observerlease.Check(ctx); err != nil {
 		return PolicyStatus{}, err
 	}
 	view := PolicyStatus{Status: "awaiting_current_pressure_window", Held: state.Held, Revision: state.Revision}
@@ -138,13 +157,24 @@ func (p *InstalledPolicy) Recover(ctx context.Context, revision int64, actor str
 	started := time.Now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if err := observerlease.Check(ctx); err != nil {
+		p.window = nil
+		return err
+	}
 	state, err := p.readCurrent(ctx)
 	if err != nil || state.Revision != revision || !state.Held {
 		return ErrConflict
 	}
+	if err := observerlease.Check(ctx); err != nil {
+		p.window = nil
+		return err
+	}
 	now = now.Add(time.Since(started))
 	d := EvaluatePressureWindow(p.identity, p.window, now)
 	if err := p.store.RecoverPressureWindow(ctx, p.identity, revision, d, actor, now); err != nil {
+		if errors.Is(err, observerlease.ErrExpired) {
+			p.window = nil
+		}
 		return err
 	}
 	return p.followTransition(ctx)

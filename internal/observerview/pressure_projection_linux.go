@@ -12,6 +12,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hosthealth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hostpressurehistory"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observerlease"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/pressurehold"
 )
 
@@ -110,7 +111,7 @@ func (s *EnrolledPressureProjection) ActiveHistoryLookup() hostpressurehistory.A
 		return nil
 	}
 	return func(ctx context.Context, host string) (hostpressurehistory.ActiveBinding, error) {
-		if ctx == nil || ctx.Err() != nil || host != s.config.Enrollment.HostID {
+		if !observerlease.Live(ctx) || host != s.config.Enrollment.HostID {
 			return hostpressurehistory.ActiveBinding{}, hostpressurehistory.ErrInactive
 		}
 		if !s.historyIsCurrent(ctx) {
@@ -121,13 +122,13 @@ func (s *EnrolledPressureProjection) ActiveHistoryLookup() hostpressurehistory.A
 }
 
 func (s *EnrolledPressureProjection) historyIsCurrent(ctx context.Context) bool {
-	if s.historyRoster == nil || ctx.Err() != nil {
+	if s.historyRoster == nil || !observerlease.Live(ctx) {
 		return false
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
 	enrollment, epoch, err := s.historyRoster(lookupCtx, s.config.Enrollment.HostID)
-	return err == nil && lookupCtx.Err() == nil && epoch == s.historyEpoch && enrollment == s.config.Enrollment
+	return err == nil && observerlease.Live(lookupCtx) && epoch == s.historyEpoch && enrollment == s.config.Enrollment
 }
 
 // HeldPressure can only be populated by Capture. Its retained data neither
@@ -179,14 +180,14 @@ func (l pressureLease) current(now pressureMoment) bool {
 // check the generation surrounding the gate read to bind the expiry to the
 // exact review; neither a newer review nor later rendering extends the sample.
 func (s *EnrolledPressureProjection) Capture(ctx context.Context) (*HeldPressure, error) {
-	if s == nil || s.gate == nil || ctx == nil || ctx.Err() != nil {
+	if s == nil || s.gate == nil || !observerlease.Live(ctx) {
 		return nil, enrolledmonitoring.ErrUnavailable
 	}
 	start := pressureNow()
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	before, err := s.projection.Current(ctx, s.config.Enrollment.HostID)
-	if err != nil || !s.matches(before) {
+	if err != nil || !observerlease.Live(ctx) || !s.matches(before) {
 		return nil, enrolledmonitoring.ErrUnavailable
 	}
 	lease := pressureLeaseAt(start, before.IncusAt, before.ObserverAt)
@@ -194,8 +195,11 @@ func (s *EnrolledPressureProjection) Capture(ctx context.Context) (*HeldPressure
 		return nil, enrolledmonitoring.ErrUnavailable
 	}
 	historyCurrent := s.history != nil && s.historyIsCurrent(ctx)
+	if !observerlease.Live(ctx) {
+		return nil, enrolledmonitoring.ErrUnavailable
+	}
 	sample, err := s.gate.Read(ctx)
-	if err != nil {
+	if err != nil || !observerlease.Live(ctx) {
 		return nil, enrolledmonitoring.ErrUnavailable
 	}
 	readings, ok := pressureReadings(sample.Value, sample.Observer.BootID)
@@ -208,7 +212,7 @@ func (s *EnrolledPressureProjection) Capture(ctx context.Context) (*HeldPressure
 	after, err := s.projection.Current(ctx, s.config.Enrollment.HostID)
 	now := pressureNow()
 	deadline, _ := ctx.Deadline()
-	if err != nil || ctx.Err() != nil || !now.local.Before(deadline) || !s.matches(after) ||
+	if err != nil || !observerlease.Live(ctx) || !now.local.Before(deadline) || !s.matches(after) ||
 		before.Generation != after.Generation || sample.Observer != before.Observer ||
 		sample.ObservedAt.Before(start.local) || sample.ObservedAt.After(now.local) ||
 		sample.ObservedAt.UTC().Before(start.wall) || sample.ObservedAt.UTC().After(now.wall) {
@@ -222,9 +226,9 @@ func (s *EnrolledPressureProjection) Capture(ctx context.Context) (*HeldPressure
 		// The roster check can block on independent authority; recheck the
 		// capture lease after it before retaining this historical receipt.
 		latest, err := s.projection.Current(ctx, s.config.Enrollment.HostID)
-		if err == nil && ctx.Err() == nil && s.matches(latest) &&
+		if err == nil && observerlease.Live(ctx) && s.matches(latest) &&
 			latest.Generation == before.Generation && lease.current(pressureNow()) {
-			s.recordHistory(sample)
+			s.recordHistory(ctx, sample)
 		}
 	}
 	retained := &HeldPressure{source: s, generation: before.Generation, observed: sample.ObservedAt, lease: lease, readings: readings}
@@ -239,10 +243,13 @@ func (s *EnrolledPressureProjection) Capture(ctx context.Context) (*HeldPressure
 			}
 		}
 	}
+	if !observerlease.Live(ctx) {
+		return nil, enrolledmonitoring.ErrUnavailable
+	}
 	return retained, nil
 }
 
-func (s *EnrolledPressureProjection) recordHistory(sample enrolledmonitoring.Sample[hosthealth.HostPressureWireV1]) {
+func (s *EnrolledPressureProjection) recordHistory(ctx context.Context, sample enrolledmonitoring.Sample[hosthealth.HostPressureWireV1]) {
 	// Preserve raw integer values and the exact gate receipt. The append
 	// is historical and is not atomic with subsequent lease withdrawal.
 	// A retention failure never changes the live display's acceptance.
@@ -258,7 +265,7 @@ func (s *EnrolledPressureProjection) recordHistory(sample enrolledmonitoring.Sam
 		o.IOFullAvg10Hundredths = hostpressurehistory.Measurement{Available: true, Value: uint64(w.IOFull.Avg10Hundredths)}
 	}
 	if o.MemoryAvailableBytes.Available || o.MemoryFullAvg10Hundredths.Available || o.IOFullAvg10Hundredths.Available {
-		_ = s.history.Record(s.historyScope, o)
+		_ = s.history.RecordGuarded(ctx, s.historyScope, o)
 	}
 }
 
@@ -274,7 +281,7 @@ func (h *HeldPressure) View(ctx context.Context) PressureDashboardView {
 
 func (h *HeldPressure) viewWithClock(ctx context.Context, clock func() pressureMoment) PressureDashboardView {
 	const unavailable = "unavailable"
-	if h == nil || h.source == nil || ctx == nil || ctx.Err() != nil {
+	if h == nil || h.source == nil || !observerlease.Live(ctx) {
 		return PressureDashboardView{Status: unavailable}
 	}
 	observed := h.observed
@@ -285,7 +292,7 @@ func (h *HeldPressure) viewWithClock(ctx context.Context, clock func() pressureM
 	v := maps.Clone(h.readings)
 	s := h.source
 	r, err := s.projection.Current(ctx, s.config.Enrollment.HostID)
-	if err != nil || ctx.Err() != nil || !s.matches(r) || r.Generation != h.generation {
+	if err != nil || !observerlease.Live(ctx) || !s.matches(r) || r.Generation != h.generation {
 		return PressureDashboardView{Status: unavailable, LastObservedAt: &observed}
 	}
 	finished := clock()

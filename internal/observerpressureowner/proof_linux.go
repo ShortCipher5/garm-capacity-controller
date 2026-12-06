@@ -7,9 +7,10 @@ import (
 	"encoding/binary"
 	"io"
 	"os"
-	"sync/atomic"
+	"sync"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observerlease"
 	"golang.org/x/sys/unix"
 )
 
@@ -88,17 +89,15 @@ func watchProof(parent context.Context, reader *os.File, expires time.Time) (con
 		closeWatch()
 		return nil, nil, ErrLifetime
 	}
-	fresh := &atomic.Int64{}
-	fresh.Store(last)
-	authority := context.WithValue(ctx, proofExpiryKey{}, fresh)
+	state := &proofState{expires: last}
+	authority := observerlease.With(ctx, state.live)
 	go func() {
 		for {
 			next, err := readProof(reader, last, last)
-			if err != nil {
+			if err != nil || !state.renew(next) {
 				closeWatch()
 				return
 			}
-			fresh.Store(next)
 			last = next
 		}
 	}()
@@ -122,17 +121,38 @@ func readProof(reader *os.File, until, last int64) (int64, error) {
 	return next, nil
 }
 
-type proofExpiryKey struct{}
+// Once an expired proof has been observed it cannot revive, even if a
+// goroutine already read a renewal from the pipe before being descheduled.
+type proofState struct {
+	mu        sync.Mutex
+	expires   int64
+	withdrawn bool
+}
+
+func (s *proofState) currentLocked() bool {
+	now, err := proofClock()
+	if err != nil || now >= s.expires {
+		s.withdrawn = true
+	}
+	return !s.withdrawn
+}
+
+func (s *proofState) live() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.currentLocked()
+}
+
+func (s *proofState) renew(next int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.currentLocked() || next <= s.expires {
+		return false
+	}
+	s.expires = next
+	return true
+}
 
 // ProofFresh complements cancellation at publication gates (including after
 // machine suspend). Ordinary, non-installed contexts do not use this lease.
-func ProofFresh(ctx context.Context) bool {
-	if ctx == nil || ctx.Err() != nil {
-		return false
-	}
-	if expiry, ok := ctx.Value(proofExpiryKey{}).(*atomic.Int64); ok {
-		now, err := proofClock()
-		return err == nil && now < expiry.Load()
-	}
-	return true
-}
+func ProofFresh(ctx context.Context) bool { return observerlease.Live(ctx) }

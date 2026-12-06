@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observerlease"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/pressurehold"
 )
 
@@ -56,7 +57,7 @@ func waitPressureInterval(ctx context.Context) bool {
 	case <-ctx.Done():
 		return false
 	case <-timer.C:
-		return ctx.Err() == nil
+		return observerlease.Live(ctx)
 	}
 }
 
@@ -87,7 +88,7 @@ func (p *PressurePoller) RunReviewedAdvisory(ctx context.Context, refresh func(c
 }
 
 func (p *PressurePoller) runCycleWithEvidence(ctx context.Context, wait func(context.Context) bool, refresh func(context.Context) error, observe func(context.Context, *HeldPressure)) {
-	if p == nil || p.pressurePollState == nil || p.source == nil || ctx == nil || ctx.Err() != nil {
+	if p == nil || p.pressurePollState == nil || p.source == nil || !observerlease.Live(ctx) {
 		return
 	}
 	p.mu.Lock()
@@ -108,7 +109,7 @@ func (p *PressurePoller) runCycleWithEvidence(ctx context.Context, wait func(con
 		p.mu.Unlock()
 	}()
 
-	for ctx.Err() == nil {
+	for observerlease.Live(ctx) {
 		var h *HeldPressure
 		var err error
 		var stage PressureStage
@@ -121,7 +122,7 @@ func (p *PressurePoller) runCycleWithEvidence(ctx context.Context, wait func(con
 			err = refresh(ctx)
 			stage = PressureReviewUnavailable
 		}
-		if err == nil && ctx.Err() == nil {
+		if err == nil && observerlease.Live(ctx) {
 			if refresh != nil {
 				p.mu.Lock()
 				p.stage = PressureAwaitingCapture
@@ -136,18 +137,18 @@ func (p *PressurePoller) runCycleWithEvidence(ctx context.Context, wait func(con
 		p.mu.Lock()
 		// Uncertain/malformed/cancelled reads supersede any previous value,
 		// even if that value's old review lease has not yet expired.
-		if err != nil || ctx.Err() != nil {
+		if err != nil || !observerlease.Live(ctx) {
 			h = nil
 		}
-		if ctx.Err() != nil {
+		if !observerlease.Live(ctx) {
 			stage = ""
 		}
 		p.held, p.stage = h, stage
 		p.mu.Unlock()
-		if observe != nil {
+		if observe != nil && observerlease.Live(ctx) {
 			observe(ctx, h)
 		}
-		if ctx.Err() != nil || !wait(ctx) {
+		if !observerlease.Live(ctx) || !wait(ctx) {
 			return
 		}
 	}
@@ -158,12 +159,12 @@ func (p *PressurePoller) runCycleWithEvidence(ctx context.Context, wait func(con
 // cannot publish a superseded pointer. This is not a serialization lease.
 func (p *PressurePoller) View(ctx context.Context) PressureDashboardView {
 	unavailable := PressureDashboardView{Status: "unavailable"}
-	if p == nil || p.pressurePollState == nil || ctx == nil || ctx.Err() != nil {
+	if p == nil || p.pressurePollState == nil || !observerlease.Live(ctx) {
 		return unavailable
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if ctx.Err() != nil || p.owner == nil || p.owner.Err() != nil {
+	if !observerlease.Live(ctx) || p.owner == nil || !observerlease.Live(p.owner) {
 		return unavailable
 	}
 	if p.held == nil {
@@ -171,7 +172,7 @@ func (p *PressurePoller) View(ctx context.Context) PressureDashboardView {
 		return unavailable
 	}
 	v := p.held.View(ctx)
-	if p.owner.Err() != nil || ctx.Err() != nil {
+	if !observerlease.Live(p.owner) || !observerlease.Live(ctx) {
 		return unavailable
 	}
 	if p.stage != "" {

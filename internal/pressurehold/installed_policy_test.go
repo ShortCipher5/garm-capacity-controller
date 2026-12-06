@@ -4,11 +4,14 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observerlease"
 )
 
 func TestInstalledPressureHoldNeedsUninterruptedRecoveryAfterHold(t *testing.T) {
@@ -86,5 +89,58 @@ func TestInstalledPressureHoldNeedsUninterruptedRecoveryAfterHold(t *testing.T) 
 	}
 	if _, err := p.Status(ctx, healthy); err == nil {
 		t.Fatal("rolled-back local state accepted")
+	}
+}
+
+func TestInstalledRecoveryCannotClearHoldAfterLeaseExpiry(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "guarded-hold.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store, err := Open(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, high, now := pressureWindowFixture()
+	p, err := NewInstalledPolicy(store, id.Host, State{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range high {
+		if err := p.Observe(ctx, &r, r.ObservedAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 1; i <= 4; i++ {
+		at := now.Add(time.Duration(i) * 30 * time.Second)
+		hash := sha256.Sum256([]byte(fmt.Sprint(i)))
+		r := PressureReceipt{id, at, hex.EncodeToString(hash[:]), 0, 0, true, true}
+		if err := p.Observe(ctx, &r, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	healthy := now.Add(2 * time.Minute)
+	status, err := p.Status(ctx, healthy)
+	if err != nil || status.Status != "healthy_recovery_requires_operator" {
+		t.Fatalf("fixture is not eligible, %+v %v", status, err)
+	}
+	checks := 0
+	lease := observerlease.With(ctx, func() bool {
+		checks++
+		// Policy's post-lock and post-read checks and the transaction's
+		// pre- and post-begin checks all pass. Expiry occurs after INSERT.
+		return checks < 5
+	})
+	if err := p.Recover(lease, 1, strings.Repeat("a", 64), healthy); !errors.Is(err, observerlease.ErrExpired) || checks != 5 || lease.Err() != nil {
+		t.Fatalf("expiry before commit not observed: %d, %v, cancel=%v", checks, err, lease.Err())
+	}
+	state, err := store.Current(ctx, id.Host)
+	if err != nil || !state.Held || state.Revision != 1 {
+		t.Fatalf("expired recovery changed the durable hold: %+v %v", state, err)
+	}
+	if err := p.Recover(ctx, 1, strings.Repeat("a", 64), healthy); err == nil {
+		t.Fatal("retry reused a healthy window after authority loss")
 	}
 }

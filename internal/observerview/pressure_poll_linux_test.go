@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observerlease"
+
 	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hosthealth"
 )
@@ -300,5 +302,34 @@ func TestReviewedPressureViewDiscardsStageIfCanceledWaitingForLock(t *testing.T)
 	poller.mu.Unlock()
 	if v := <-result; v.Stage != "" || v.Status != "unavailable" {
 		t.Fatalf("canceled view published a stage: %+v", v)
+	}
+}
+
+func TestPressurePollRejectsExpiredProofWithoutContextCancellation(t *testing.T) {
+	opt, projection, approve := pressureProjectionReview(t)
+	approve()
+	var fresh atomic.Bool
+	fresh.Store(true)
+	ctx := observerlease.With(context.Background(), fresh.Load)
+	s, err := NewEnrolledPressureProjection(opt, projection, pressureProjectionSampler(
+		func(context.Context) (enrolledmonitoring.Sample[hosthealth.HostPressureWireV1], error) {
+			fresh.Store(false)
+			v := uint64(64)
+			return enrolledmonitoring.Sample[hosthealth.HostPressureWireV1]{
+				ObservedAt: time.Now(), Observer: opt.Observer,
+				Value: hosthealth.HostPressureWireV1{BootID: opt.Observer.BootID, MemoryAvailableBytes: &v},
+			}, nil
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.poller.runCycleWithEvidence(ctx, func(context.Context) bool {
+		t.Fatal("poll slept after losing authority")
+		return false
+	}, nil, func(context.Context, *HeldPressure) {
+		t.Fatal("expired observation was forwarded to policy")
+	})
+	if ctx.Err() != nil || s.poller.View(context.Background()).Status != "unavailable" {
+		t.Fatal("fixture did not isolate authority loss from cancellation")
 	}
 }

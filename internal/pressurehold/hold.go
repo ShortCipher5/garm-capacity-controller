@@ -8,6 +8,8 @@ import (
 	"errors"
 	"regexp"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observerlease"
 )
 
 var (
@@ -109,9 +111,27 @@ func (s *Store) append(ctx context.Context, host string, expected int64, held bo
 	if expected >= maxRevisions {
 		return ErrRetentionLimit
 	}
-	// A single SQLite write statement orders the read and append. A failed
-	// insert cannot report a recovered state without its audit record.
-	result, err := s.db.ExecContext(ctx, `INSERT INTO advisory_pressure_hold_v1
+	// Keep one CAS statement as the only transition/audit write. A guarded
+	// caller uses a transaction so a lock wait cannot commit an expired
+	// decision; the final authority check can still roll the insert back.
+	exec := s.db.ExecContext
+	var tx *sql.Tx
+	if observerlease.Bound(ctx) {
+		if err := observerlease.Check(ctx); err != nil {
+			return err
+		}
+		var err error
+		tx, err = s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := observerlease.Check(ctx); err != nil {
+			return err
+		}
+		exec = tx.ExecContext
+	}
+	result, err := exec(ctx, `INSERT INTO advisory_pressure_hold_v1
 		(host,revision,held,evidence,actor,recorded_at_ns)
 		SELECT ?,?,?,?, ?,? WHERE
 		COALESCE((SELECT MAX(revision) FROM advisory_pressure_hold_v1 WHERE host=?),0)=?
@@ -128,6 +148,12 @@ func (s *Store) append(ctx context.Context, host string, expected int64, held bo
 	}
 	if n != 1 {
 		return ErrConflict
+	}
+	if tx != nil {
+		if err := observerlease.Check(ctx); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	return nil
 }

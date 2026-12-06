@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observerlease"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/pressurehold"
 )
 
@@ -52,11 +53,12 @@ func (h *Handler) SetPressureAdvisory(live context.Context, policy *pressurehold
 
 func (h *Handler) servePressureAdvisory(w http.ResponseWriter, r *http.Request) {
 	a := h.pressureAdvisory
-	if a == nil || a.live.Err() != nil || r.Context().Err() != nil {
+	if a == nil || !observerlease.Live(a.live) || r.Context().Err() != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	ctx = observerlease.With(ctx, func() bool { return observerlease.Live(a.live) })
 	detach := context.AfterFunc(a.live, cancel)
 	defer func() { detach(); cancel() }()
 	if r.Method == http.MethodPost {
@@ -82,7 +84,7 @@ func (h *Handler) servePressureAdvisory(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	status, err := a.policy.Status(ctx, time.Now())
-	if err != nil || a.live.Err() != nil || ctx.Err() != nil {
+	if err != nil || !observerlease.Live(a.live) || !observerlease.Live(ctx) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}

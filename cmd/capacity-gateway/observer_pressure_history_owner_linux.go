@@ -10,6 +10,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hostpressurehistory"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observerlease"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/observerview"
 )
 
@@ -74,7 +75,8 @@ func (o *observerPressureHistoryOwner) lookup(ctx context.Context, host string) 
 	}
 	// Prune before a bounded read as well as during idle periods. Take both
 	// clock values under the same lock, so concurrent lookups cannot reorder them.
-	_, err := o.retention.Tick(now, now.Sub(o.anchor))
+	guarded := observerlease.With(ctx, func() bool { return o.activeLocked(time.Now()) })
+	_, err := o.retention.TickGuarded(guarded, now, now.Sub(o.anchor))
 	o.mu.Unlock()
 	if err != nil {
 		return none, hostpressurehistory.ErrInactive
@@ -130,7 +132,8 @@ func (o *observerPressureHistoryOwner) runHistory(shutdown context.Context) {
 				o.mu.Unlock()
 				return
 			}
-			_, _ = o.retention.Tick(now, now.Sub(o.anchor))
+			guarded := observerlease.With(shutdown, func() bool { return o.activeLocked(time.Now()) })
+			_, _ = o.retention.TickGuarded(guarded, now, now.Sub(o.anchor))
 			o.mu.Unlock()
 		}
 	}

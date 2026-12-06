@@ -4,9 +4,12 @@
 package hostpressurehistory
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/observerlease"
 )
 
 var (
@@ -73,6 +76,11 @@ func validMeasurement(m Measurement, max uint64) bool {
 // retained observations are idempotent. Older arrivals never evict newer rows.
 // The caller owns trustworthy time, enrollment binding and freshness policy.
 func (h *History) Record(s Scope, o Observation) error {
+	return h.RecordGuarded(context.Background(), s, o)
+}
+
+// RecordGuarded rechecks an installed observer's lease under the store lock.
+func (h *History) RecordGuarded(ctx context.Context, s Scope, o Observation) error {
 	if !validScope(s) || !validID(o.BootID) || o.ObservedAt.IsZero() ||
 		!validMeasurement(o.MemoryAvailableBytes, ^uint64(0)) ||
 		!validMeasurement(o.MemoryFullAvg10Hundredths, 10000) || !validMeasurement(o.IOFullAvg10Hundredths, 10000) {
@@ -81,6 +89,9 @@ func (h *History) Record(s Scope, o Observation) error {
 	o.ObservedAt = o.ObservedAt.UTC()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if err := observerlease.Check(ctx); err != nil {
+		return err
+	}
 	if !h.retainedSince.IsZero() && o.ObservedAt.Before(h.retainedSince) {
 		return ErrExpired
 	}
@@ -146,12 +157,19 @@ func (h *History) Recent(s Scope, since time.Time, limit int) ([]Observation, er
 // scopes, so it never frees capacity for a different enrollment. It does not
 // run by itself, alter read authority, or persist a deletion across restarts.
 func (h *History) PruneBefore(cutoff time.Time) (int, error) {
+	return h.pruneBefore(context.Background(), cutoff)
+}
+
+func (h *History) pruneBefore(ctx context.Context, cutoff time.Time) (int, error) {
 	if h == nil || cutoff.IsZero() {
 		return 0, ErrInvalid
 	}
 	cutoff = cutoff.UTC()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if err := observerlease.Check(ctx); err != nil {
+		return 0, err
+	}
 	if !h.retainedSince.IsZero() && !cutoff.After(h.retainedSince) {
 		return 0, nil
 	}
