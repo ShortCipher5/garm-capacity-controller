@@ -144,17 +144,17 @@ func (m *Manager) createDisabledPool(ctx context.Context, requestID, repositoryI
 		return decodeRecorded(replayed)
 	}
 	result := StagedPool{Protocol: protocol, ProviderName: owned.ProviderName, ManagementIdentity: m.remote.ManagementIdentity(), JournalLineage: m.journal.Lineage(), RequestID: requestID, RepositoryID: repositoryID, SpecFingerprint: garmapi.DisabledPoolSpecFingerprint(owned), RouteRequired: true}
-	if beforePost != nil {
-		if err := beforePost(ctx); err != nil || ctx.Err() != nil {
-			persist, finish := context.WithTimeout(context.Background(), 5*time.Second)
-			defer finish()
-			if m.journal.finish(persist, requestID, "rejected", encoded(result)) != nil {
-				return StagedPool{}, ErrOutcomeUnknown
-			}
-			return StagedPool{}, garmapi.ErrManagementNotDispatched
-		}
+	var receipt garmapi.DisabledPoolReceipt
+	var remoteErr error
+	if beforePost == nil {
+		receipt, remoteErr = remote.PostDisabledRepoPool(ctx, repositoryID, expected, owned)
+	} else if client, ok := m.remote.(*garmapi.ManagementClient); ok {
+		// The client invokes the guard after its final repository GET, at
+		// the transport boundary. Never call it early and fall back to POST.
+		receipt, remoteErr = client.PostDisabledRepoPoolGuarded(ctx, repositoryID, expected, owned, beforePost)
+	} else {
+		remoteErr = garmapi.ErrManagementNotDispatched
 	}
-	receipt, remoteErr := remote.PostDisabledRepoPool(ctx, repositoryID, expected, owned)
 	if receipt.PoolID() != "" {
 		result.PoolID = receipt.PoolID()
 		persist, finish := context.WithTimeout(context.Background(), 5*time.Second)

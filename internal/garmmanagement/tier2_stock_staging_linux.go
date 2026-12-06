@@ -131,7 +131,7 @@ func (s *ReviewedTier2StockStager) Review(ctx context.Context) (Tier2StockStageR
 	return Tier2StockStageReview{s, origin, Tier2StockStageSummary{
 		RepositoryID: s.scope.RepositoryID, StageID: s.stageID, ProviderName: s.scope.Spec.ProviderName, ForgeEndpoint: s.scope.ForgeEndpoint,
 		RepositoryFingerprint: repo.Fingerprint, SpecFingerprint: garmapi.DisabledPoolSpecFingerprint(s.scope.Spec),
-		ExpiresAt: time.Now().UTC().Add(2 * time.Minute),
+		ExpiresAt: time.Now().Add(2 * time.Minute),
 	}}, nil
 }
 
@@ -144,7 +144,8 @@ func (s *ReviewedTier2StockStager) Stage(ctx context.Context, review Tier2StockS
 // StageWithEnrollmentGuard spends the exact server-held review after separate
 // explicit operator confirmation. The guard must recheck the exact retained
 // enrollment. A new dispatch calls it after final source identity verification
-// and after the journal intent is reserved. This local check cannot make the
+// and the transport’s final repository GET, with the journal intent reserved.
+// This local check cannot make the
 // remote stock POST atomic with local revocation. Exact historical replay
 // returns the retained receipt without calling the guard or sending the POST.
 func (s *ReviewedTier2StockStager) StageWithEnrollmentGuard(ctx context.Context, review Tier2StockStageReview, guard func(context.Context) error) (StagedPool, error) {

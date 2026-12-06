@@ -33,6 +33,8 @@ type stageFixture struct {
 	badPost               bool
 	templateID            uint64
 	stockRegistration     bool
+	stockReadToken        string
+	afterStageRepoRead    func()
 	endpoint              string
 	trust                 *tls.Config
 	failRead              int
@@ -51,7 +53,9 @@ func stageSetup(t *testing.T, enabled ...bool) (*Manager, *Journal, *garmapi.Man
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if r.Header.Get("Authorization") != "Bearer private-stage-fixture-token" {
+		stageRequest := r.Header.Get("Authorization") == "Bearer private-stage-fixture-token"
+		readRequest := f.stockReadToken != "" && r.Header.Get("Authorization") == "Bearer "+f.stockReadToken && r.Method == "GET"
+		if !stageRequest && !readRequest {
 			t.Error("wrong separate bearer")
 			w.WriteHeader(401)
 			return
@@ -74,6 +78,9 @@ func stageSetup(t *testing.T, enabled ...bool) (*Manager, *Journal, *garmapi.Man
 				repo["credentials"] = map[string]any{"name": "reviewed-app", "id": 27, "forge_type": "github", "auth-type": "app", "endpoint": end}
 			}
 			json.NewEncoder(w).Encode(repo)
+			if stageRequest && f.afterStageRepoRead != nil {
+				f.afterStageRepoRead()
+			}
 			return
 		}
 		if r.Method == "POST" && r.URL.Path == "/api/v1/repositories/"+repoID+"/pools" {
