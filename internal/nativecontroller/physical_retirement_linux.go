@@ -5,13 +5,19 @@ package nativecontroller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontrol"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeretained"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
 )
+
+// ErrRetirementCustodyHold retains the active runner charge when independently
+// anchored original DELETE acceptance cannot be verified.
+var ErrRetirementCustodyHold = errors.New("installed DELETE custody unverified; hold original runner charge")
 
 // ObservePhysicalRetirement reads the challenge-bound physical retirement proof
 // (held cgroup removal, held PID-namespace termination, post-DELETE 404 absence,
@@ -93,6 +99,9 @@ func (c *Coordinator) ObservePhysicalRetirement(ctx context.Context, authority a
 		PIDNamespaceInode: physical.PIDNamespaceInode,
 		CgroupInode:       physical.CgroupInode,
 	}
+	if err := c.verifyInstalledDeleteCustody(ctx, originalRecord, deleteClaim, deleteReceipt.Record); err != nil {
+		return nativeretained.PhysicalProofObservation{}, err
+	}
 	proofObs, err := nativeretained.ObservePhysicalProof(ctx, nativeretained.PhysicalProofConfiguration{
 		Endpoint:           c.owner.Endpoint,
 		TLS:                c.owner.TLS,
@@ -134,4 +143,42 @@ func (c *Coordinator) ReleaseGuardedRetired(ctx context.Context, authority admis
 		return admission.GuardedStockReleaseResult{}, err
 	}
 	return c.store.ReleaseGuardedOriginalStockRunner(ctx, authority, handle, proof, expectedGroupID...)
+}
+
+func (c *Coordinator) verifyInstalledDeleteCustody(ctx context.Context, original nativeidentity.PhysicalIdentityRecord, claim admission.NativeRetirementClaim, terminal nativeidentity.RetirementOperationRecord) error {
+	if !c.store.ActiveTier1WriterBound() {
+		return nil
+	}
+	if c.retirementCustody == nil || ctx.Err() != nil || !original.Valid() ||
+		claim.Step != admission.NativeRetireDelete || claim.PermitID != original.PermitID ||
+		terminal.PermitID != original.PermitID || terminal.DomainID != original.DomainID ||
+		terminal.PolicyDigest != original.PolicyDigest || terminal.NativeName != original.NativeName ||
+		terminal.ResourceID != original.ResourceID || terminal.Dataset != original.Dataset ||
+		terminal.DatasetGUID != original.DatasetGUID || terminal.OperationID == original.StartOperationID ||
+		terminal.OperationID == original.CreateOperationID {
+		return ErrRetirementCustodyHold
+	}
+	id, err := nativecontrol.DeriveRetirementLookupIdentity(original, claim.ID)
+	if err != nil {
+		return ErrRetirementCustodyHold
+	}
+	historical, err := c.retirementCustody.Lookup(ctx, id)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrRetirementCustodyHold, err)
+	}
+	if ctx.Err() != nil || !acceptedMatchesSucceededDelete(claim, historical.Operation, terminal) {
+		return ErrRetirementCustodyHold
+	}
+	return nil
+}
+
+func acceptedMatchesSucceededDelete(claim admission.NativeRetirementClaim, accepted, terminal nativeidentity.RetirementOperationRecord) bool {
+	if claim.Step != admission.NativeRetireDelete || terminal.Step != claim.Step ||
+		terminal.ClaimID != claim.ID || terminal.PermitID != claim.PermitID ||
+		terminal.IntentDigest != claim.IntentDigest || terminal.RequestDigest != claim.RequestDigest ||
+		terminal.OperationID == "" || terminal.Outcome != "succeeded" || accepted.Outcome != "accepted" {
+		return false
+	}
+	accepted.Outcome = terminal.Outcome
+	return accepted == terminal
 }

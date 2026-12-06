@@ -7,6 +7,7 @@ import (
 	"errors"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontroller"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
 	common "github.com/cloudbase/garm-provider-common/params"
 )
@@ -16,15 +17,16 @@ import (
 type NativeStockBlockedReason string
 
 const (
-	NativeStockNotBlocked             NativeStockBlockedReason = ""
-	NativeStockBlockedNameFallback    NativeStockBlockedReason = "blocked_missing_or_name_fallback_handle"
-	NativeStockBlockedOwnerFence      NativeStockBlockedReason = "blocked_owner_epoch_unavailable_or_replaced"
-	NativeStockBlockedBusyJob         NativeStockBlockedReason = "blocked_runner_job_in_progress"
-	NativeStockBlockedUndrained       NativeStockBlockedReason = "blocked_runner_not_drained"
-	NativeStockBlockedReplacement     NativeStockBlockedReason = "blocked_same_name_replacement_or_identity_drift"
-	NativeStockBlockedUnqualifiedDisk NativeStockBlockedReason = "blocked_unqualified_storage_backend"
-	NativeStockBlockedPhysicalProof   NativeStockBlockedReason = "blocked_awaiting_zfs_physical_retirement_proof"
-	NativeStockBlockedReconciliation  NativeStockBlockedReason = "blocked_controller_reconciliation_required"
+	NativeStockNotBlocked               NativeStockBlockedReason = ""
+	NativeStockBlockedNameFallback      NativeStockBlockedReason = "blocked_missing_or_name_fallback_handle"
+	NativeStockBlockedOwnerFence        NativeStockBlockedReason = "blocked_owner_epoch_unavailable_or_replaced"
+	NativeStockBlockedBusyJob           NativeStockBlockedReason = "blocked_runner_job_in_progress"
+	NativeStockBlockedUndrained         NativeStockBlockedReason = "blocked_runner_not_drained"
+	NativeStockBlockedReplacement       NativeStockBlockedReason = "blocked_same_name_replacement_or_identity_drift"
+	NativeStockBlockedUnqualifiedDisk   NativeStockBlockedReason = "blocked_unqualified_storage_backend"
+	NativeStockBlockedPhysicalProof     NativeStockBlockedReason = "blocked_awaiting_zfs_physical_retirement_proof"
+	NativeStockBlockedReconciliation    NativeStockBlockedReason = "blocked_controller_reconciliation_required"
+	NativeStockBlockedRetirementCustody NativeStockBlockedReason = "blocked_original_retirement_custody"
 )
 
 // OperatorAction supplies fixed guidance suitable for the authenticated stock
@@ -43,6 +45,8 @@ func (reason NativeStockBlockedReason) OperatorAction() string {
 		return "Keep the charge and review the allocation's ZFS qualification with the owner."
 	case NativeStockBlockedPhysicalProof:
 		return "Keep the charge and read back the original accepted DELETE and fresh ZFS retirement proof from the owner."
+	case NativeStockBlockedRetirementCustody:
+		return "Keep the charge. Check exact owner arming and independently retained retirement evidence before retrying readback. Do not redispatch DELETE."
 	case NativeStockBlockedReconciliation:
 		return "Keep the charge. Establish a fresh durable reconciliation barrier before collecting complete authoritative inventory."
 	default:
@@ -54,6 +58,8 @@ func classifyGuardedLifecycleError(err error) NativeStockBlockedReason {
 	switch {
 	case err == nil:
 		return NativeStockNotBlocked
+	case errors.Is(err, nativecontroller.ErrRetirementCustodyHold):
+		return NativeStockBlockedRetirementCustody
 	case errors.Is(err, admission.ErrNativeOwnerFence), errors.Is(err, admission.ErrTier1NotActivated):
 		return NativeStockBlockedOwnerFence
 	case errors.Is(err, admission.ErrRunnerBusy):

@@ -100,15 +100,19 @@ func newRetirementServer(address string, s *Store, trust *tls.Config, enrolled R
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		if r.Method != http.MethodPost || (r.URL.Path != retirementRoute && r.URL.Path != retirementAcceptedRoute && r.URL.Path != retirementHeadRoute && r.URL.Path != retirementReceiptRoute && r.URL.Path != retirementLookupRoute) || r.URL.RawPath != "" || r.URL.IsAbs() || r.URL.RawQuery != "" || r.URL.ForceQuery ||
+		if r.Method != http.MethodPost || (r.URL.Path != retirementRoute && r.URL.Path != retirementAcceptedRoute && r.URL.Path != retirementHeadRoute && r.URL.Path != retirementReceiptRoute && r.URL.Path != retirementLookupRoute && r.URL.Path != retirementReadyRoute) || r.URL.RawPath != "" || r.URL.IsAbs() || r.URL.RawQuery != "" || r.URL.ForceQuery ||
 			r.Header.Get("Content-Type") != "application/json" || r.ContentLength <= 0 || r.ContentLength > maxReply || len(r.TransferEncoding) != 0 {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
 		actual := CheckpointKey(verifiedLeaf(r.TLS))
-		if r.URL.Path == retirementReceiptRoute || r.URL.Path == retirementLookupRoute {
+		if r.URL.Path == retirementReceiptRoute || r.URL.Path == retirementLookupRoute || r.URL.Path == retirementReadyRoute {
 			if receiptDirectory == "" || !digest(actual) || !keyEqual(readerSPKI, actual) {
 				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			if r.URL.Path == retirementReadyRoute {
+				serveRetirementReady(w, r, s, enrolled, heads, receiptDirectory)
 				return
 			}
 			if r.URL.Path == retirementLookupRoute {

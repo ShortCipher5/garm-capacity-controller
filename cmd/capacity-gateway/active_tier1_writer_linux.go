@@ -266,7 +266,7 @@ func serveActiveTier1Writer(ctx context.Context, config configuration, provision
 	checkCtx, cancelCheck := context.WithTimeout(ctx, 15*time.Second)
 	defer cancelCheck()
 	for _, client := range []*tier1writer.Client{gwClient, allocClient} {
-		status, err := client.Status(checkCtx)
+		status, err := client.InstalledStatus(checkCtx)
 		if err != nil {
 			return err
 		}
@@ -275,6 +275,9 @@ func serveActiveTier1Writer(ctx context.Context, config configuration, provision
 		}
 		if status.ControllerID != config.Controller || status.QualificationID != wCfg.ExpectedQualificationID {
 			return tier1writer.ErrConflict
+		}
+		if !status.RetirementCustodyReady {
+			return errInstalledTier1Custody
 		}
 	}
 

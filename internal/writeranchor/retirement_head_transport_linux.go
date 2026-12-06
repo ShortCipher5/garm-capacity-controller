@@ -67,7 +67,15 @@ func (c *RetirementClient) SeparateRoleKeys(leaves ...*x509.Certificate) bool {
 // supplied by the operator for this exact installed process. It does not
 // discover or adopt a head, and it is not a mutation or a write reservation.
 func (c *RetirementClient) VerifyCurrent(ctx context.Context, expected Head) error {
-	if c == nil || c.inner == nil || !expected.valid() || expected.Epoch != c.inner.conf.ExpectedEpoch {
+	if c == nil || c.inner == nil || expected.Epoch != c.inner.conf.ExpectedEpoch {
+		return ErrConflict
+	}
+	return c.VerifyRetainedCurrent(ctx, expected)
+}
+
+// VerifyRetainedCurrent verifies an exact rolling head already retained by the enrolled owner; it never discovers or adopts a head.
+func (c *RetirementClient) VerifyRetainedCurrent(ctx context.Context, expected Head) error {
+	if c == nil || c.inner == nil || !expected.valid() || expected.Epoch < c.inner.conf.ExpectedEpoch {
 		return ErrConflict
 	}
 	ctx, cancel, alive := cut(ctx)
@@ -108,4 +116,12 @@ func (c *RetirementClient) VerifyCurrent(ctx context.Context, expected Head) err
 func (c *RetirementClient) MatchesOwnerEnrollment(generation, scope string) bool {
 	return c != nil && c.inner != nil && digest(generation) && digest(scope) &&
 		generation == c.enrolled.OwnerGeneration && scope == c.enrolled.Binding.Scope
+}
+
+// TransportPins returns the immutable public pins of this exact enrolled client.
+func (c *RetirementClient) TransportPins() (RetirementEnrollment, string, string, bool) {
+	if c == nil || c.inner == nil || !c.enrolled.valid() {
+		return RetirementEnrollment{}, "", "", false
+	}
+	return c.enrolled, c.inner.conf.CustodianSPKISHA256, c.inner.conf.Endpoint, true
 }

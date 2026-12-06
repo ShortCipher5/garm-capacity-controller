@@ -143,6 +143,9 @@ func buildExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims
 		if !owner.enforceRequestEpoch(w, r) {
 			return
 		}
+		if owner.serveRetirementArmed(w, r) {
+			return
+		}
 		if r.URL.Path == cachePath {
 			serveCache(w, r, api)
 			return

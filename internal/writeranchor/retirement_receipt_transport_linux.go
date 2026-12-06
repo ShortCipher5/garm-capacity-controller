@@ -62,7 +62,8 @@ func NewRetirementReceiptReader(conf ClientConfig, trust *tls.Config, enrolled R
 	if conf.Binding != enrolled.Binding || !enrolled.valid() || !digest(readerSPKI) || keyEqual(readerSPKI, enrolled.OwnerSPKISHA256) {
 		return nil, ErrUnavailable
 	}
-	c, err := NewClient(conf, trust)
+	conf.ExpectedEpoch = 0 // archival readers never pin or adopt a journal head
+	c, err := newPinnedClient(conf, trust)
 	if err != nil || !keyEqual(readerSPKI, c.clientKey) {
 		return nil, ErrUnavailable
 	}

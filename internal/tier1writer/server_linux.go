@@ -275,7 +275,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			mapAdmissionError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, report)
+		out := StatusReport{Tier1ActiveStatusReport: report}
+		if auth.Status == "active" && report.Generation == auth.Generation {
+			s.mu.Lock()
+			stock := s.nativeStock
+			s.mu.Unlock()
+			if stock != nil && stock.VerifyInstalledRetirementCustody(r.Context()) == nil {
+				_, _, _, current, checked := s.authenticate(r.Context(), r)
+				s.mu.Lock()
+				sameStock := s.nativeStock == stock
+				s.mu.Unlock()
+				out.RetirementCustodyReady = checked == http.StatusOK && current.Status == "active" &&
+					current.Generation == auth.Generation && sameStock && r.Context().Err() == nil
+			}
+		}
+		writeJSON(w, http.StatusOK, out)
 
 	case RoutePlanningState:
 		if r.Method != http.MethodGet {

@@ -101,11 +101,6 @@ func serve(ctx context.Context, config configuration, provision, monitoring bool
 	if err := validateActiveTier1WriterConfig(config, provision); err != nil {
 		return err
 	}
-	if config.EnableActiveTier1Writer {
-		// The current writer status describes its controller ledger. Installed
-		// startup also needs the owner spend contract outside that ledger.
-		return errInstalledTier1Custody
-	}
 	if config.NativeClaims != nil || config.NativeRetirement != nil {
 		return errNativeClaimsRuntime
 	} // Refuse before any listener or key read.

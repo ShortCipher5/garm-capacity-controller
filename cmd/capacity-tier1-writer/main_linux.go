@@ -7,14 +7,15 @@
 //
 // Activation is strictly default-off: serving requires an explicit
 // --allow-experimental-tier1-writer opt-in against an already migrated and
-// explicitly activated canonical v33 ledger. Installed serving remains
-// blocked pending independently pinned owner write-attempt custody.
+// explicitly activated canonical v33 ledger. Installed serving also requires
+// fresh proof of independently pinned owner write-attempt custody.
 package main
 
 import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontrol"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontroller"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
@@ -77,13 +79,14 @@ type writerPoolConfig struct {
 }
 
 type writerServeConfig struct {
-	Listen       string                      `json:"listen"`
-	Controller   string                      `json:"controller"`
-	Database     string                      `json:"database"`
-	IdentityFile string                      `json:"identity_file"`
-	ServerTLS    securefiles.TLSFiles        `json:"server_tls"`
-	Garm         writerGarmConfig            `json:"garm"`
-	Pools        map[string]writerPoolConfig `json:"pools"`
+	Listen            string                                     `json:"listen"`
+	Controller        string                                     `json:"controller"`
+	Database          string                                     `json:"database"`
+	IdentityFile      string                                     `json:"identity_file"`
+	ServerTLS         securefiles.TLSFiles                       `json:"server_tls"`
+	Garm              writerGarmConfig                           `json:"garm"`
+	Pools             map[string]writerPoolConfig                `json:"pools"`
+	RetirementReaders map[string]installedRetirementReaderConfig `json:"retirement_readers,omitempty"`
 }
 
 type writerOperatorConfig struct {
@@ -175,7 +178,7 @@ func validateServeConfig(cfg writerServeConfig) error {
 	return nil
 }
 
-func buildActiveNativeStock(ctx context.Context, srv *tier1writer.Server, cfg writerServeConfig) (*gateway.NativeStock, func(), error) {
+func buildActiveNativeStock(ctx context.Context, srv *tier1writer.Server, cfg writerServeConfig, serverTLS *tls.Config) (*gateway.NativeStock, func(), error) {
 	noop := func() {}
 	store := srv.Store()
 	if store == nil || !store.ActiveTier1WriterBound() {
@@ -196,6 +199,14 @@ func buildActiveNativeStock(ctx context.Context, srv *tier1writer.Server, cfg wr
 	activatedOwners := map[string]admission.Tier1OwnerIdentityPin{}
 	for _, ow := range act.Spec.Owners {
 		activatedOwners[ow.Host] = ow
+	}
+	if len(activatedOwners) != len(cfg.RetirementReaders) {
+		return nil, noop, errGuardedOwnerCustody
+	}
+	for host := range cfg.RetirementReaders {
+		if _, ok := activatedOwners[host]; !ok {
+			return nil, noop, errGuardedOwnerCustody
+		}
 	}
 
 	garmTrust, err := securefiles.LoadTLS(cfg.Garm.TLS)
@@ -256,7 +267,18 @@ func buildActiveNativeStock(ctx context.Context, srv *tier1writer.Server, cfg wr
 				cleanup()
 				return nil, noop, err
 			}
+			retirementCfg := cfg.RetirementReaders[host]
+			retirement, err := installedRetirementReader(retirementCfg, hc, ownerCreds, serverTLS, garmTrust)
+			if err != nil {
+				cleanup()
+				return nil, noop, err
+			}
 			hostCfgs[host] = nativecontroller.Configuration{
+				RetirementCustody: retirement,
+				RetirementArmed: &nativecontrol.RetirementArmedExpectation{
+					Binding: retirementCfg.Binding, OwnerSPKISHA256: retirementCfg.OwnerSPKI,
+					CustodianSPKISHA256: retirementCfg.CustodianSPKI, CustodianEndpoint: retirementCfg.Endpoint,
+				},
 				Store:                 store,
 				Policy:                policy,
 				DomainBindingSequence: hc.DomainBindingSequence,
@@ -297,7 +319,7 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 	if !ok || (!addr.IP.IsLoopback() && !addr.IP.IsPrivate()) {
 		return errConfig
 	}
-	if err := requireInstalledGuardedCustody(); err != nil {
+	if err := validateInstalledRetirementReaderConfig(cfg); err != nil {
 		return err
 	}
 	serverTLS, err := securefiles.LoadTLS(cfg.ServerTLS)
@@ -314,12 +336,18 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 	}
 	defer srv.Close()
 
-	ns, cleanupStock, err := buildActiveNativeStock(ctx, srv, cfg)
+	ns, cleanupStock, err := buildActiveNativeStock(ctx, srv, cfg, serverTLS)
 	if err != nil {
 		return err
 	}
 	defer cleanupStock()
 
+	probeCtx, cancelProbe := context.WithTimeout(ctx, 15*time.Second)
+	err = ns.VerifyInstalledRetirementCustody(probeCtx)
+	cancelProbe()
+	if err != nil {
+		return errGuardedOwnerCustody
+	}
 	if err := srv.AttachActiveNativeStock(ns); err != nil {
 		return err
 	}
@@ -353,13 +381,6 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 		return nil
 	}
 	return err
-}
-
-// The installed writer must establish the authenticated owner spend path
-// before opening the ledger or starting either the grant or lifecycle routes.
-// The v33 activation and static owner epoch do not establish that custody.
-func requireInstalledGuardedCustody() error {
-	return errGuardedOwnerCustody
 }
 
 func loadOperatorClient(path string) (*tier1writer.Client, error) {

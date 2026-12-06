@@ -190,9 +190,6 @@ func TestActiveTier1WriterDefaultOffAndConflictRefusals(t *testing.T) {
 	if err := checkStaticConfig(valid, false); err != nil {
 		t.Fatalf("expected valid active Tier 1 writer config to pass static check, got %v", err)
 	}
-	if err := serve(t.Context(), valid, false, false); !errors.Is(err, errInstalledTier1Custody) {
-		t.Fatalf("installed gateway reached startup without the owner write custody contract: %v", err)
-	}
 
 	noFlag := valid
 	noFlag.EnableActiveTier1Writer = false
@@ -241,7 +238,7 @@ func TestActiveTier1WriterDefaultOffAndConflictRefusals(t *testing.T) {
 	}
 }
 
-func TestActiveTier1WriterStartupFailClosedAndLiveRPCBridge(t *testing.T) {
+func TestActiveTier1WriterStartupRequiresInstalledCustody(t *testing.T) {
 	ctx := context.Background()
 	pki := newActiveGWTestPKI(t)
 
@@ -257,7 +254,7 @@ func TestActiveTier1WriterStartupFailClosedAndLiveRPCBridge(t *testing.T) {
 	gwClientFiles, _, gwFP := pki.mint(t, "gw-writer-client", true)
 	allocClientFiles, _, allocFP := pki.mint(t, "alloc-writer-client", true)
 	_, opTLS, opFP := pki.mint(t, "operator-client", true)
-	_, stockClientTLS, stockLeafFP := pki.mint(t, "stock-provider-a", true)
+	_, _, stockLeafFP := pki.mint(t, "stock-provider-a", true)
 	_, _, ownerClientFP := pki.mint(t, "owner-client", true)
 	_, ownerObserverTLS, _ := pki.mint(t, "owner-observer", true)
 	_, ownerServerTLS, ownerServerFP := pki.mint(t, "owner-server", false)
@@ -608,49 +605,16 @@ func TestActiveTier1WriterStartupFailClosedAndLiveRPCBridge(t *testing.T) {
 		t.Fatalf("expected ErrUnavailable when writer is unreachable, got %v", err)
 	}
 
-	// 3. Start real cmd/capacity-gateway in active Tier 1 writer mode and invoke
-	// ListNativeStockProvider over mTLS 1.3 via gatewayrpc.Client.
+	// A valid model writer still lacks proof of installed custody.
 	gwLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	gwAddr := gwLn.Addr().String()
-	runCtx, cancelGW := context.WithCancel(ctx)
-	gwErr := make(chan error, 1)
-	go func() {
-		gwErr <- serveOnListener(runCtx, gwCfg, false, false, gwLn)
-	}()
-
-	rpcClient, err := gatewayrpc.NewClient("https://"+gwAddr, stockClientTLS)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rpcClient.Close()
-
-	var list []common.ProviderInstance
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		list, err = rpcClient.ListNativeStockProvider(ctx, poolA)
-		if err == nil || time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if err != nil {
-		cancelGW()
-		t.Fatalf("ListNativeStockProvider through active Tier 1 gateway failed: %v", err)
-	}
-	if len(list) != 0 {
-		cancelGW()
-		t.Fatalf("expected empty active instance list, got %d", len(list))
+	if err := serveOnListener(ctx, gwCfg, false, false, gwLn); !errors.Is(err, errInstalledTier1Custody) {
+		t.Fatalf("expected custody refusal for an unattested writer, got %v", err)
 	}
 
-	cancelGW()
-	if err := <-gwErr; err != nil {
-		t.Fatalf("active gateway shutdown returned error: %v", err)
-	}
-
-	// 4. Fence writer authority and confirm gateway refuses to start (fail closed).
+	// Fence writer authority and confirm gateway refuses to start (fail closed).
 	opClient, err := tier1writer.NewClient(tier1writer.ClientConfig{
 		Endpoint: writerHTTP.URL, ServerLeafFingerprint: writerFP, ExpectedLineageID: lineageID,
 	}, opTLS)
