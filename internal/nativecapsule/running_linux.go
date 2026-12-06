@@ -32,6 +32,7 @@ type Running struct {
 	clientClaimed *atomic.Bool
 	budgets       *storageBudgetState
 	adminSocket   *adminSocketContinuity
+	confinement   *confinement
 }
 
 // Finish consumes the birth before writing to its bootstrap connection. No ACK,
@@ -82,7 +83,7 @@ func (s *Staged) Finish(ctx context.Context, storage nativezfs.Birth, nativeSHA,
 	if sendNativeRelease(ctx, s.conn, deadline, append(raw, '\n')) != nil {
 		return nil, ErrCapsule
 	}
-	r := &Running{staged: s, storage: storage, nativeSHA: nativeSHA, clientClaimed: new(atomic.Bool), network: network, budgets: &storageBudgetState{}, adminSocket: new(adminSocketContinuity)}
+	r := &Running{staged: s, storage: storage, nativeSHA: nativeSHA, clientClaimed: new(atomic.Bool), network: network, budgets: &storageBudgetState{}, adminSocket: new(adminSocketContinuity), confinement: new(confinement)}
 	r.transport = &http.Transport{Proxy: nil, DisableKeepAlives: true, DialContext: r.dial, ResponseHeaderTimeout: 30 * time.Second}
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil || !s.peer.Alive() {
@@ -167,7 +168,7 @@ func (r *Running) CheckScope(ctx context.Context) error {
 	}
 	old := r.staged.limits
 	now, e := nativeboundary.Observe(old.Limits())
-	if e != nil || now.NamespaceInode() != old.NamespaceInode() || now.RootInode() != old.RootInode() || r.checkStorage(ctx) != nil || !r.staged.peer.Executable(r.nativeSHA) || !artifact.Fresh() {
+	if e != nil || now.NamespaceInode() != old.NamespaceInode() || now.RootInode() != old.RootInode() || r.checkStorage(ctx) != nil || !r.staged.peer.Executable(r.nativeSHA) || !artifact.Fresh() || r.checkLocalConfinement(ctx) != nil {
 		return ErrCapsule
 	}
 	return nil
@@ -177,6 +178,10 @@ func (r *Running) dial(ctx context.Context, _, _ string) (net.Conn, error) {
 		return nil, ErrCapsule
 	}
 	p := r.staged.peer
+	kernelSurface, e := r.sampleAdminSurface()
+	if e != nil || r.checkLocalConfinement(ctx) != nil {
+		return nil, ErrCapsule
+	}
 	path := fmt.Sprintf("/proc/%d/root%s/incus/unix.socket", p.PID(), RuntimeRoot)
 	before := sampleAdminSocket(path)
 	if !r.adminSocket.permits(before) {
@@ -206,7 +211,7 @@ func (r *Running) dial(ctx context.Context, _, _ string) (net.Conn, error) {
 	if e != nil || ce != nil || cred == nil || int(cred.Pid) != p.PID() || cred.Uid != p.UID() || cred.Gid != p.GID() || !p.Executable(r.nativeSHA) {
 		return nil, ErrCapsule
 	}
-	if !r.adminSocket.bindAuthenticated(before, sampleAdminSocket(path)) || !p.Executable(r.nativeSHA) {
+	if !r.adminSocket.bindAuthenticated(before, sampleAdminSocket(path)) || !p.Executable(r.nativeSHA) || !r.bindAdminSurface(kernelSurface) {
 		return nil, ErrCapsule
 	}
 	good = true

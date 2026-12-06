@@ -155,7 +155,7 @@ func RunStage() error {
 	if unix.Stat(RuntimeRoot, &before) != nil {
 		return ErrCapsule
 	}
-	if unix.Mount(b.Dataset+"/runtime", RuntimeRoot, "zfs", unix.MS_NODEV|unix.MS_NOSUID, "") != nil {
+	if unix.Mount(b.Dataset+"/runtime", RuntimeRoot, "zfs", unix.MS_NODEV|unix.MS_NOSUID|unix.MS_NOEXEC, "") != nil {
 		return ErrCapsule
 	}
 	var after unix.Stat_t
