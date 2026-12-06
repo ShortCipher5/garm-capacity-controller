@@ -32,6 +32,7 @@ type incusSetupBootstrap struct {
 type incusSetupBridgeEvidence struct {
 	DocumentFile   string `json:"document_file"`
 	DocumentSHA256 string `json:"document_sha256"`
+	ArchiveFile    string `json:"archive_file,omitempty"`
 }
 
 type incusSetupEntry struct {
@@ -163,12 +164,17 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 			return t.Run(ctx, k, prev)
 		}}
 		if input, ok := loadIncusSetupBridgeEvidence(entry.BridgeEvidence, time.Now()); ok {
+			archive := entry.BridgeEvidence.ArchiveFile
 			configured.Inspect = func(ctx context.Context) (incussetup.Report, incussetup.BridgeDependencyReview, error) {
 				k, err := resolve(ctx, entry.Alias)
 				if err != nil {
 					return incussetup.Report{}, incussetup.BridgeDependencyReview{}, err
 				}
-				return t.InspectWithBridgeDependencyReview(ctx, k, id, input)
+				report, review, err := t.InspectWithBridgeDependencyReview(ctx, k, id, input)
+				if err == nil && archive != "" {
+					review = review.VerifyLocalArchive(ctx, archive)
+				}
+				return report, review, err
 			}
 		}
 		out[id] = configured

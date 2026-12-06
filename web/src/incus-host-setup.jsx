@@ -48,7 +48,8 @@ function bridgePreviewFrom(data, startedAt) {
   // Both clocks debit the full request from the server's window. Some
   // monotonic clocks pause across OS sleep; wall time may jump or roll back.
   const receivedAt=readBridgePreviewClock();
-  const preview={version:p.version,architecture:p.architecture,remainingMs:p.remaining_ms,startedAt,receivedAt};
+  const preview={version:p.version,architecture:p.architecture,archiveVerified:p.archive_verified===true,
+    remainingMs:p.remaining_ms,startedAt,receivedAt};
   return bridgePreviewRemaining(preview,receivedAt,startedAt)>0?preview:null;
 }
 
@@ -161,7 +162,8 @@ export function IncusHostSetup({onDiscoveryHint}) {
       ? <><code>{review.report.root_storage_driver}</code>.</>
       : "could not be verified."} Stock GARM supports <code>dir</code>. Guarded scaling requires separately qualified <code>ZFS</code> storage.</p>}
     {review.report.state==="pristine_missing_dnsmasq"&&(showPreview?
-      <p>Reviewed Debian candidate: <code>dnsmasq-base {preview.version} ({preview.architecture})</code>. The package state still needs verification. Nothing was installed or approved.</p>:
+      <p>Reviewed Debian candidate: <code>dnsmasq-base {preview.version} ({preview.architecture})</code>.
+        {preview.archiveVerified&&" The local archive matched the reviewed checksum."} The package state still needs verification. Nothing was installed or approved.</p>:
       <><p>No current reviewed Debian candidate for this inspection.</p><BridgeAPTHint hint={review.report.bridge_apt_hint}/></>)}
     {review.report.state==="configured"&&held&&<p>Connector handoff is unavailable while installation is on hold. Placement is not enabled.</p>}
     {review.report.state==="configured"&&!held&&<p>Controller connection: {matchedProfile?"authenticated and matched to this server via "+matchedProfile:["unavailable_or_mismatch","authenticated_same_daemon"].includes(review.connector_route)?"could not verify that the configured profile connects to this server":"no verified connector profile supplied"}. Placement is not enabled. {matchedProfile?<a href="#server-discovery" onClick={e=>{if(!e.altKey&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey)onDiscoveryHint?.(matchedProfile);}}>Continue to server discovery and disabled host enrollment</a>:"Verify the configured connector identity before continuing."}</p>}

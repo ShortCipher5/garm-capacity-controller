@@ -333,12 +333,13 @@ test("a reviewed bridge package is read-only, expires and never trusts the APT h
       report:{outcome:"observed",state:"pristine_missing_dnsmasq",placement_eligible:false,
         bridge_apt_hint:{status:"unverified_local_candidate",version:"9.9",architecture:"amd64"}},
       bridge_dependency_preview:{status:"verified_candidate_pending_package_state",package:"dnsmasq-base",
-        version:"2.91-1+deb13u2",architecture:"amd64",remaining_ms:mode==="exact"?2000:"2000"}}});
+        version:"2.91-1+deb13u2",architecture:"amd64",archive_verified:true,remaining_ms:mode==="exact"?2000:"2000"}}});
   });
   const panel=await open(page);
   await inspect(panel);
   const reviewed=panel.getByText(/Reviewed Debian candidate:/);
   await expect(reviewed).toContainText("dnsmasq-base 2.91-1+deb13u2 (amd64)");
+  await expect(reviewed).toContainText("The local archive matched the reviewed checksum");
   await expect(reviewed).toContainText("Nothing was installed or approved");
   await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
   await expect(reviewed).toHaveCount(0,{timeout:4500});
