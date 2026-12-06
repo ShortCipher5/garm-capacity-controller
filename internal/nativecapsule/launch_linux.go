@@ -42,16 +42,17 @@ type launchSpec struct {
 	Count  uint64 `json:"count"`
 }
 type Staged struct {
-	peer      *capsulepeer.Peer
-	conn      *net.UnixConn
-	birth     nativeids.Record
-	directory string
-	limits    nativeboundary.Observation
-	stageSHA  string
-	imageSHA  string
-	devices   nativedevice.Boundary
-	partition *birthPartition
-	artifacts nativezfs.HostArtifactRoot
+	peer         *capsulepeer.Peer
+	conn         *net.UnixConn
+	birth        nativeids.Record
+	directory    string
+	limits       nativeboundary.Observation
+	stageSHA     string
+	imageSHA     string
+	devices      nativedevice.Boundary
+	guestDevices nativedevice.GuestBoundary
+	partition    *birthPartition
+	artifacts    nativezfs.HostArtifactRoot
 }
 
 func (s *Staged) Peer() *capsulepeer.Peer {
@@ -176,6 +177,10 @@ func startWithArtifacts(ctx context.Context, c Configuration, limits nativebound
 			partition.close()
 		}
 	}()
+	guestDevices, e := devices.RestrictGuests(ctx, birth.BirthID, directory, partition.inodes["guests"])
+	if e != nil {
+		return nil, e
+	}
 	if partition.delegate(uint32(birth.UIDStart), uint32(birth.GIDStart)) != nil {
 		return nil, ErrCapsule
 	}
@@ -236,13 +241,13 @@ func startWithArtifacts(ctx context.Context, c Configuration, limits nativebound
 			return nil, ErrCapsule
 		}
 		conn.SetDeadline(time.Time{})
-		if partition.recheck(ctx) != nil {
+		if partition.recheck(ctx) != nil || guestDevices.Recheck(ctx) != nil {
 			peer.Close()
 			conn.Close()
 			return nil, ErrCapsule
 		}
 		partitionOK = true
-		return &Staged{peer: peer, conn: conn, birth: birth, directory: directory, limits: limits, stageSHA: c.StageSHA256, imageSHA: c.ImageSHA256, devices: devices, partition: partition, artifacts: artifacts}, nil
+		return &Staged{peer: peer, conn: conn, birth: birth, directory: directory, limits: limits, stageSHA: c.StageSHA256, imageSHA: c.ImageSHA256, devices: devices, guestDevices: guestDevices, partition: partition, artifacts: artifacts}, nil
 	}
 }
 func pidLive(fd int) bool {
