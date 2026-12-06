@@ -264,7 +264,8 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 				return nil, noop, err
 			}
 			if scope := config.IncusOnboarding.DormantLinkage; scope != nil {
-				if err := handler.ConfigureGuidedDormantLinkage(*scope); err != nil {
+				target := config.IncusOnboarding.Targets[scope.CredentialRef]
+				if err := handler.ConfigureGuidedDormantLinkage(*scope, target.Endpoint, target.StoragePool); err != nil {
 					cleanup()
 					return nil, noop, err
 				}

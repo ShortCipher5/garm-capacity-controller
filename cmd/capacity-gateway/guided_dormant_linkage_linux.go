@@ -11,7 +11,11 @@ func validGuidedDormantLinkage(config *adminConfiguration) bool {
 	onboarding := config.IncusOnboarding
 	scope := onboarding.DormantLinkage
 	if !onboarding.GuidedEnrollment || !config.EnableExperimentalManagement ||
-		!config.EnableExperimentalOnboardingProbes || !scope.Valid() || config.EnableExperimentalGarmManagement {
+		!config.EnableExperimentalOnboardingProbes || !config.EnableIncusSetup || config.IncusSetup == nil ||
+		!scope.Valid() || config.EnableExperimentalGarmManagement {
+		return false
+	}
+	if _, exists := config.IncusSetup.Targets[scope.TargetID]; !exists {
 		return false
 	}
 	target, exists := onboarding.Targets[scope.CredentialRef]

@@ -32,8 +32,9 @@ func (s GuidedDormantLinkageScope) Valid() bool {
 		admission.ValidOnboardingRequestID(s.GroupID) && s.GroupID != "00000000-0000-0000-0000-000000000000" && s.GroupRevision >= 0
 }
 
-func (h *Handler) ConfigureGuidedDormantLinkage(scope GuidedDormantLinkageScope) error {
-	if h == nil || !h.guidedOnboarding || !h.management || h.tier2Linkage != nil || !scope.Valid() {
+func (h *Handler) ConfigureGuidedDormantLinkage(scope GuidedDormantLinkageScope, endpoint, storagePool string) error {
+	if h == nil || !h.guidedOnboarding || !h.management || h.tier2Linkage != nil || !scope.Valid() ||
+		!admission.ValidConnectionEndpoint(endpoint) || !admission.ValidConnectionProject(storagePool) {
 		return ErrConfiguration
 	}
 	journal, ok := h.garm.(*journalledGarm)
@@ -47,11 +48,11 @@ func (h *Handler) ConfigureGuidedDormantLinkage(scope GuidedDormantLinkageScope)
 	resolve := func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, *garmmanagement.Tier2DormantPoolLinker, error) {
 		var empty admission.Tier2LinkEnrollmentRef
 		e, err := h.store.ActiveConnectedHostEnrollment(ctx, scope.HostID)
-		if err != nil || e.ConnectionID != scope.ConnectionID {
+		if err != nil || e.ConnectionID != scope.ConnectionID || e.StoragePool != storagePool {
 			return empty, nil, admission.ErrTier2LinkManual
 		}
 		c, err := h.store.Connection(ctx, e.ConnectionID)
-		if err != nil || c.State != "approved" || c.Project != scope.Project ||
+		if err != nil || c.State != "approved" || c.Project != scope.Project || c.Endpoint != endpoint ||
 			c.CredentialRef != scope.CredentialRef || c.Revision != e.ConnectionRevision {
 			return empty, nil, admission.ErrTier2LinkConflict
 		}
@@ -83,6 +84,7 @@ func (h *Handler) ConfigureGuidedDormantLinkage(scope GuidedDormantLinkageScope)
 		return err
 	}
 	h.tier2Linkage = linkage
+	h.tier2LinkageTarget = scope.TargetID
 	return nil
 }
 

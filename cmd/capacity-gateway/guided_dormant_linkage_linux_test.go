@@ -14,6 +14,7 @@ func TestGuidedDormantLinkageConfigurationRequiresPrivateFixedScope(t *testing.T
 	makeConfig := func() *adminConfiguration {
 		return &adminConfiguration{
 			EnableExperimentalManagement: true, EnableExperimentalOnboardingProbes: true,
+			EnableIncusSetup: true, IncusSetup: &incusSetupConfiguration{Targets: map[string]incusSetupEntry{"target-one": {}}},
 			IncusOnboarding: &onboardingConfiguration{
 				GuidedEnrollment: true,
 				Targets: map[string]onboardingProfileConfiguration{
@@ -38,12 +39,13 @@ func TestGuidedDormantLinkageConfigurationRequiresPrivateFixedScope(t *testing.T
 		t.Fatal("refused configured reviewed scope or default-off runtime")
 	}
 	for name, intervene := range map[string]func(*adminConfiguration){
-		"no management":  func(c *adminConfiguration) { c.EnableExperimentalManagement = false },
-		"guided off":     func(c *adminConfiguration) { c.IncusOnboarding.GuidedEnrollment = false },
-		"stock writer":   func(c *adminConfiguration) { c.EnableExperimentalGarmManagement = true },
-		"wrong project":  func(c *adminConfiguration) { c.IncusOnboarding.DormantLinkage.Project = "foreign" },
-		"wrong provider": func(c *adminConfiguration) { c.IncusOnboarding.DormantLinkage.Provider = "foreign" },
-		"no stage":       func(c *adminConfiguration) { c.GarmManagement.DisabledPoolStageReview = nil },
+		"no management":   func(c *adminConfiguration) { c.EnableExperimentalManagement = false },
+		"guided off":      func(c *adminConfiguration) { c.IncusOnboarding.GuidedEnrollment = false },
+		"stock writer":    func(c *adminConfiguration) { c.EnableExperimentalGarmManagement = true },
+		"wrong project":   func(c *adminConfiguration) { c.IncusOnboarding.DormantLinkage.Project = "foreign" },
+		"wrong provider":  func(c *adminConfiguration) { c.IncusOnboarding.DormantLinkage.Provider = "foreign" },
+		"no setup target": func(c *adminConfiguration) { delete(c.IncusSetup.Targets, "target-one") },
+		"no stage":        func(c *adminConfiguration) { c.GarmManagement.DisabledPoolStageReview = nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := makeConfig()

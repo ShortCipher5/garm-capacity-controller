@@ -124,7 +124,13 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 				freshReview:  reviewed && time.Now().Before(fresh.until),
 				hasConnector: s.targets[id].Profile != "",
 			})
-			targets = append(targets, map[string]any{"target_id": id, "address": t.Address, "port": t.Port, "connector_profile": s.targets[id].Profile, "admin_user": t.User, "host_key": t.HostKey, "admin_key_fingerprint": t.AdminFingerprint, "recipe_sha256": incussetup.RecipeHash(), "bootstrap": t.Bootstrap, "running": busy, "last_attempt": a, "unresolved_installation_hold": pending, "workflow": workflow})
+			view := map[string]any{"target_id": id, "address": t.Address, "port": t.Port, "connector_profile": s.targets[id].Profile, "admin_user": t.User, "host_key": t.HostKey, "admin_key_fingerprint": t.AdminFingerprint, "recipe_sha256": incussetup.RecipeHash(), "bootstrap": t.Bootstrap, "running": busy, "last_attempt": a, "unresolved_installation_hold": pending}
+			if h.tier2Linkage != nil && h.tier2LinkageTarget == id {
+				view["dormant_linkage_target"] = id
+				workflow.Linkage = incusSetupWorkflowStep{"review_required", "A management credential must review the enrolled host and the exact disabled pool."}
+			}
+			view["workflow"] = workflow
+			targets = append(targets, view)
 		}
 		json.NewEncoder(w).Encode(map[string]any{"targets": targets})
 		return

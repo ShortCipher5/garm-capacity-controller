@@ -134,6 +134,7 @@ type Handler struct {
 	onboardingProbe             bool
 	guidedOnboarding            bool
 	tier2Linkage                *Tier2DormantLinkage
+	tier2LinkageTarget          string
 	onboardingHash              [32]byte
 	runnerDiskHealth            RunnerDiskHealthSource
 	ciHealth                    atomic.Pointer[CIHealthSnapshot]
