@@ -29,6 +29,10 @@ func installWriterPressureAdmission(s *tier1writer.Server, cfg writerPressureAdm
 		if err != nil || ctx.Err() != nil {
 			return nil
 		}
+		window, err = window.MarkReceipt()
+		if err != nil {
+			return nil
+		}
 		return writerPlacementProof(cfg, advice, authority.PoolID, started, time.Now().UTC(), window)
 	}); err != nil {
 		closeReader()
@@ -52,6 +56,10 @@ func writerPlacementProof(cfg writerPressureAdmissionConfig, advice observerview
 			return nil
 		}
 		deadline = minTime(deadline, state.Observed.Add(30*time.Second))
+	}
+	window, err := window.LimitRemaining(deadline.Sub(received))
+	if err != nil {
+		return nil
 	}
 	return &admission.Tier1PlacementPressure{
 		Lineage: placement.WriterLineage, Host: advice.Host, Generation: placement.WriterGeneration,

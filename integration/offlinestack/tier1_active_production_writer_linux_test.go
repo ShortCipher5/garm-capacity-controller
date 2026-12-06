@@ -1220,12 +1220,37 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := gwClient.AdmitStockPlacement(ctx, admitOp, beforeHold.Generation, admission.PlacementRequest{
-		Key: hex.EncodeToString(admitKey[:]), Pool: authA.PoolID, Resources: admitSpec.Resources,
-		Execution: admitSpec.Execution, Hosts: []string{admitSpec.Host}, Strategy: "first_fit",
-	}, authA, command); !errors.Is(err, tier1writer.ErrConflict) || writerSrv.Store().Tier1PressureOperationSeen(ctx, admitOp) {
-		t.Fatalf("direct stock admission consumed or journaled an unused grant while held: %v", err)
+	admitPayload, err := json.Marshal(tier1writer.StockAdmitRequest{
+		MutationHeader: tier1writer.MutationHeader{OperationID: admitOp, Generation: beforeHold.Generation},
+		Placement: admission.PlacementRequest{Key: hex.EncodeToString(admitKey[:]), Pool: authA.PoolID,
+			Resources: admitSpec.Resources, Execution: admitSpec.Execution, Hosts: []string{admitSpec.Host}, Strategy: "first_fit"},
+		Authority: authA, CommandDigest: command,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
+	admitRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, writerHTTP.URL+tier1writer.RouteStockAdmit, bytes.NewReader(admitPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitRequest.Header.Set("Content-Type", "application/json")
+	admitTransport := &http.Transport{TLSClientConfig: gwWriterTLS.Clone(), DisableKeepAlives: true}
+	defer admitTransport.CloseIdleConnections()
+	admitResponse, err := (&http.Client{Transport: admitTransport}).Do(admitRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pressureDenial struct {
+		Code string `json:"code"`
+	}
+	decodeErr := json.NewDecoder(io.LimitReader(admitResponse.Body, 4096)).Decode(&pressureDenial)
+	_ = admitResponse.Body.Close()
+	if decodeErr != nil || admitResponse.StatusCode != http.StatusConflict || pressureDenial.Code != "host_pressure_held" ||
+		writerSrv.Store().Tier1PressureOperationSeen(ctx, admitOp) {
+		t.Fatalf("direct stock admission must refuse without journaling specifically for pressure: HTTP %d, %s, %v",
+			admitResponse.StatusCode, pressureDenial.Code, decodeErr)
+	}
+
 	if _, err := rpcClientA.CreateNativeStockProvider(ctx, bootA); err == nil {
 		t.Fatal("unused grant reached new CREATE during authenticated pressure hold")
 	}

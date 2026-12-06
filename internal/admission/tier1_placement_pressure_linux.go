@@ -22,8 +22,9 @@ const tier1PlacementPressureLifetime = 5 * time.Second
 // before reading the observer. The deadline includes suspend and cannot be
 // lengthened by a later wall-clock change or a slow successful response.
 type Tier1PressureWindow struct {
-	expires int64
-	clock   func() (int64, error)
+	expires, receiptAt int64
+	receiptMarked      bool
+	clock              func() (int64, error)
 }
 
 func tier1PressureBootClock() (int64, error) {
@@ -55,7 +56,46 @@ func (w Tier1PressureWindow) Current() bool {
 		return false
 	}
 	now, err := w.clock()
-	return err == nil && now >= 0 && now < w.expires && w.expires-now <= tier1PlacementPressureLifetime.Nanoseconds()
+	return err == nil && w.currentAt(now)
+}
+
+func (w Tier1PressureWindow) currentAt(now int64) bool {
+	return now >= 0 && now < w.expires && w.expires-now <= tier1PlacementPressureLifetime.Nanoseconds()
+}
+
+// MarkReceipt records boot time just before taking the matching wall-clock
+// reading. Validation or suspension between receipt and clamping cannot
+// mint extra lifetime.
+func (w Tier1PressureWindow) MarkReceipt() (Tier1PressureWindow, error) {
+	if w.clock == nil || w.receiptMarked {
+		return Tier1PressureWindow{}, ErrTier1PlacementPressureUnavailable
+	}
+	now, err := w.clock()
+	if err != nil || !w.currentAt(now) {
+		return Tier1PressureWindow{}, ErrTier1PlacementPressureUnavailable
+	}
+	w.receiptAt, w.receiptMarked = now, true
+	return w, nil
+}
+
+// LimitRemaining clamps the already captured boot deadline at observation
+// receipt. The caller supplies the remaining signed wall-clock lifetime as
+// observed then; a later backward wall adjustment cannot extend that lifetime.
+func (w Tier1PressureWindow) LimitRemaining(remaining time.Duration) (Tier1PressureWindow, error) {
+	if w.clock == nil || !w.receiptMarked || remaining <= 0 || remaining > tier1PlacementPressureLifetime {
+		return Tier1PressureWindow{}, ErrTier1PlacementPressureUnavailable
+	}
+	now, err := w.clock()
+	if err != nil || !w.currentAt(now) || now < w.receiptAt {
+		return Tier1PressureWindow{}, ErrTier1PlacementPressureUnavailable
+	}
+	if left := w.expires - w.receiptAt; remaining.Nanoseconds() < left {
+		w.expires = w.receiptAt + remaining.Nanoseconds()
+	}
+	if !w.currentAt(now) {
+		return Tier1PressureWindow{}, ErrTier1PlacementPressureUnavailable
+	}
+	return w, nil
 }
 
 // Tier1PlacementPressure is process-local evidence read by the installed

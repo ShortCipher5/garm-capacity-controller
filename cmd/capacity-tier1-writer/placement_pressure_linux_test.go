@@ -18,6 +18,10 @@ func TestWriterPressureProofKeepsHeldAndUnprovenSeparate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	window, err = window.MarkReceipt()
+	if err != nil {
+		t.Fatal(err)
+	}
 	cfg := writerPressureAdmissionConfig{Host: "host-a", Epoch: 2, Roster: strings.Repeat("9", 64)}
 	advice := observerview.PressureAdvice{
 		Host: cfg.Host, Epoch: cfg.Epoch, Roster: cfg.Roster,
