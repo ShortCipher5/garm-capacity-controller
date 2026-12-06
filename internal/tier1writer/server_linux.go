@@ -17,6 +17,7 @@ import (
 	"sync"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
 )
 
@@ -37,6 +38,7 @@ type Server struct {
 	mu                sync.Mutex
 	store             *admission.SQLiteStore
 	nativeStock       *gateway.NativeStock
+	siteAssignments   *garmapi.DemandClient
 	serverLeafFP      string
 	tlsConfig         *tls.Config
 	expectedLineageID string
@@ -265,6 +267,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch r.URL.Path {
+	case RouteSiteAssignments:
+		s.serveSiteAssignments(w, r, role, auth)
 	case RouteStatus:
 		if r.Method != http.MethodGet {
 			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")

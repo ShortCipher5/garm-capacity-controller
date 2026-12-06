@@ -65,3 +65,39 @@ func TestManagedDemandAndOwnershipShareActualSource(t *testing.T) {
 		t.Fatal("mismatched source provenance")
 	}
 }
+
+func TestManagedAssignmentsIncludesPoolsOutsideDemandRepository(t *testing.T) {
+	controller := "11111111-1111-1111-1111-111111111111"
+	foreignPool := "22222222-2222-2222-2222-222222222222"
+	foreignRepo := "33333333-3333-3333-3333-333333333333"
+	server, trust := fixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/pools" || r.Header.Get("Authorization") != "" {
+			t.Errorf("unexpected managed assignment request: %s", r.URL.Path)
+			w.WriteHeader(400)
+			return
+		}
+		w.Header().Set(managedsource.SourceHeader, strings.Repeat("a", 64))
+		w.Header().Set(managedsource.ControllerHeader, controller)
+		foreign := demandPool(foreignPool)
+		foreign["repo_id"], foreign["enabled"] = foreignRepo, false
+		_ = json.NewEncoder(w).Encode([]any{demandPool(managedPoolID), foreign})
+	}))
+	trust.Certificates = []tls.Certificate{server.TLS.Certificates[0]}
+	pin := sha256.Sum256(server.Certificate().RawSubjectPublicKeyInfo)
+	c, err := NewManagedDemand(server.URL, hex.EncodeToString(pin[:]), controller, trust, []string{"capacity"}, []string{managedRepoID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	view, err := c.ObserveManagedAssignments(t.Context())
+	if err != nil || view.Source == "" || view.Source != c.SourceIdentity() || len(view.Pools) != 2 {
+		t.Fatalf("managed assignment view omitted the extra pool: %#v %v", view, err)
+	}
+	found := false
+	for _, p := range view.Pools {
+		found = found || p.Pool == foreignPool && p.Owner == foreignRepo
+	}
+	if !found {
+		t.Fatal("managed assignment view did not preserve the foreign repository")
+	}
+}

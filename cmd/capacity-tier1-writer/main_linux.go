@@ -79,6 +79,7 @@ type writerPoolConfig struct {
 }
 
 type writerServeConfig struct {
+	siteAssignments   bool
 	Listen            string                                     `json:"listen"`
 	Controller        string                                     `json:"controller"`
 	Database          string                                     `json:"database"`
@@ -348,6 +349,13 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 	if err := srv.AttachActiveNativeStock(ns); err != nil {
 		return err
 	}
+	if cfg.siteAssignments {
+		closeAssignments, err := installSiteAssignments(ctx, srv, cfg)
+		if err != nil {
+			return err
+		}
+		defer closeAssignments()
+	}
 
 	httpServer := &http.Server{
 		Addr:              cfg.Listen,
@@ -418,6 +426,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	case "serve":
 		cfgPath := fs.String("config", "", "private writer service configuration file")
 		allow := fs.Bool("allow-experimental-tier1-writer", false, "explicitly opt in to serving the canonical active v33 Tier 1 writer")
+		siteAssignments := fs.Bool("allow-tier3-site-assignments", false, "serve read-only verified assignments for one enrolled managed site")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -435,6 +444,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if err := gatewayrpc.Decode(bytes.NewReader(raw), &cfg); err != nil {
 			return errConfig
 		}
+		cfg.siteAssignments = *siteAssignments
 		if err := validateServeConfig(cfg); err != nil {
 			return err
 		}
