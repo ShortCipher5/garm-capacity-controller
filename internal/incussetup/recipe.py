@@ -103,6 +103,32 @@ def os_supported():
     return rel.get("ID") == "debian" and rel.get("VERSION_ID") == "13" and os.path.isdir("/run/systemd/system")
 
 
+def configured_storage_driver(fetch, version, fingerprint):
+    """Report one default-profile root driver from the same local daemon."""
+    try:
+        before = fetch("")["environment"]
+        if (before.get("server_version"), before.get("certificate_fingerprint")) != (version, fingerprint):
+            return None
+        profile = fetch("/profiles/default")
+        roots = [device.get("pool") for device in profile["devices"].values()
+                 if device.get("type") == "disk" and device.get("path") == "/"]
+        if len(roots) != 1 or type(roots[0]) is not str or not roots[0]:
+            return None
+        pools = fetch("/storage-pools?recursion=1")
+        rows = [pool for pool in pools if pool.get("name") == roots[0]]
+        if len(rows) != 1 or rows[0].get("status") != "Created":
+            return None
+        driver = rows[0].get("driver")
+        if type(driver) is not str or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", driver):
+            return None
+        after = fetch("")["environment"]
+        if (after.get("server_version"), after.get("certificate_fingerprint")) == (version, fingerprint):
+            return driver
+    except (AttributeError, KeyError, TypeError, Unknown, OSError, ValueError):
+        return None
+    return None
+
+
 def distro_origin(origin):
     stable = origin.origin == "Debian" and origin.codename in (
         "trixie", "trixie-updates", "trixie-security")
@@ -569,6 +595,10 @@ def main(args):
         if not re.fullmatch(r"[0-9a-f]{64}", fingerprint) or env.get("server_version") != result[2]:
             raise Unknown()
         reply["server_certificate_sha256"] = fingerprint
+        if mode == "inspect":
+            driver = configured_storage_driver(api, result[2], fingerprint)
+            if driver is not None:
+                reply["root_storage_driver"] = driver
         if connector is not None and result[0] == "verified":
             public = ssl.PEM_cert_to_DER_cert(env["certificate"])
             if not 0 < len(public) <= 8192 or hashlib.sha256(public).hexdigest() != fingerprint:

@@ -234,7 +234,7 @@ test("configured Incus handoff marks only a connector present in a fresh discove
     if(route.request().method()==="GET")return route.fulfill({json:{targets:[{...target,connector_profile:"fixture-project"}]}});
     expect(route.request().postDataJSON()).toEqual({target_id:"testhost",action:"inspect"});
     return route.fulfill({json:{target_id:"testhost",review_digest:"",connector_route:"authenticated_same_daemon",
-      connector_profile:returnedProfile,report:{outcome:"observed",state:"configured",server_version:"7.0.2",placement_eligible:false}}});
+      connector_profile:returnedProfile,report:{outcome:"observed",state:"configured",server_version:"7.0.2",root_storage_driver:"dir",placement_eligible:false}}});
   });
   await page.route("**/admin/api/v1/onboarding",async route=>{
     expect(route.request().method()).toBe("GET");
@@ -250,6 +250,8 @@ test("configured Incus handoff marks only a connector present in a fresh discove
   await discovery.getByRole("button",{name:"Load discovery profiles"}).click();
   await expect(expectedRow).toBeVisible();
   await inspect(panel);
+  await expect(panel.getByText(/Default profile root storage/)).toContainText("dir");
+  await expect(panel.getByText(/Default profile root storage/)).toContainText("Guarded scaling requires separately qualified ZFS");
   const next=panel.getByRole("link",{name:/Continue to server discovery/});
   await next.press("Enter");
   await expect(page).toHaveURL(/#server-discovery$/);

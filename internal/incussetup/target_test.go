@@ -79,7 +79,7 @@ func TestIncusSetupBridgeAPTHintIsInspectionOnly(t *testing.T) {
 }
 
 func TestIncusSetupSSHInspect(t *testing.T) {
-	for _, scenario := range []string{"success", "wrong-pin", "wrong-nonce", "fake-placement", "missing-certificate"} {
+	for _, scenario := range []string{"success", "wrong-pin", "wrong-nonce", "fake-placement", "missing-certificate", "invalid-driver"} {
 		t.Run(scenario, func(t *testing.T) {
 			admin, host := signer(t), signer(t)
 			target := Target{Address: "192.0.2.20", Port: 22, User: "bootstrap", HostKey: string(ssh.MarshalAuthorizedKey(host.PublicKey())), AdminFingerprint: ssh.FingerprintSHA256(admin.PublicKey())}
@@ -145,7 +145,11 @@ func TestIncusSetupSSHInspect(t *testing.T) {
 						if scenario == "missing-certificate" {
 							cert = ""
 						}
-						json.NewEncoder(ch).Encode(Report{Nonce: nonce, Outcome: "observed", State: "configured", Version: "7.0.2", Eligible: &allow, Certificate: cert})
+						driver := "dir"
+						if scenario == "invalid-driver" {
+							driver = "zfs;dir"
+						}
+						json.NewEncoder(ch).Encode(Report{Nonce: nonce, Outcome: "observed", State: "configured", Version: "7.0.2", Eligible: &allow, Certificate: cert, RootStorageDriver: driver})
 						ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 						return
 					}
@@ -153,7 +157,7 @@ func TestIncusSetupSSHInspect(t *testing.T) {
 			}()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_, e = target.run(ctx, admin, nil, func(ctx context.Context, network, addr string) (net.Conn, error) {
+			report, e := target.run(ctx, admin, nil, func(ctx context.Context, network, addr string) (net.Conn, error) {
 				if addr != "192.0.2.20:22" {
 					t.Fatalf("unexpected destination %q", addr)
 				}
@@ -162,6 +166,9 @@ func TestIncusSetupSSHInspect(t *testing.T) {
 			reached := <-seen
 			if (e == nil) != (scenario == "success") {
 				t.Fatalf("unexpected result: %v", e)
+			}
+			if scenario == "success" && (report.RootStorageDriver != "dir" || report.Mutable()) {
+				t.Fatal("authenticated readback did not preserve the storage driver and read-only state")
 			}
 			if reached == (scenario == "wrong-pin") {
 				t.Fatal("unexpected authenticated command execution status")

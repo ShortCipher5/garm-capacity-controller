@@ -30,6 +30,7 @@ var Err = errors.New("Incus setup unavailable; inspect before retrying")
 var simpleUser = regexp.MustCompile("^[a-z_][a-z0-9_-]{0,31}$")
 var pkgVersion = regexp.MustCompile(`^[0-9][0-9a-zA-Z.+:~-]{0,79}$`)
 var simpleVersion = regexp.MustCompile("^[0-9]+[.][0-9]+([.][0-9]+)?([-+][a-zA-Z0-9.+~-]+)?$")
+var rootStorageDriver = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 
 type Target struct {
 	Address          string              `json:"address"`
@@ -67,6 +68,7 @@ func (h BridgeAPTHint) valid() bool {
 
 type Report struct {
 	NativeArchitecture string         `json:"native_architecture,omitempty"`
+	RootStorageDriver  string         `json:"root_storage_driver,omitempty"`
 	BridgeAPTHint      *BridgeAPTHint `json:"bridge_apt_hint,omitempty"`
 	DaemonLeaf         []byte         `json:"-"`
 	Certificate        string         `json:"server_certificate_sha256,omitempty"`
@@ -92,6 +94,10 @@ func (r Report) valid(mode, nonce string) bool {
 		return false
 	}
 	if r.Nonce != nonce || r.Eligible == nil || *r.Eligible || len(r.Version) > 80 || (r.State != "missing" && r.Version != "" && !simpleVersion.MatchString(r.Version)) {
+		return false
+	}
+	if r.RootStorageDriver != "" && (mode != "inspect" || r.State != "configured" ||
+		!rootStorageDriver.MatchString(r.RootStorageDriver)) {
 		return false
 	}
 	// These optional fields are useful only as a pair on a read-only,
@@ -151,7 +157,7 @@ func exactBridgeInspectionIdentityKeys(raw []byte) bool {
 		if d.Decode(&value) != nil {
 			return false
 		}
-		for _, canonical := range []string{"native_architecture", "server_certificate_sha256"} {
+		for _, canonical := range []string{"native_architecture", "server_certificate_sha256", "root_storage_driver"} {
 			if strings.EqualFold(name, canonical) {
 				if name != canonical || seen[name] || len(value) < 3 || value[0] != '"' || value[len(value)-1] != '"' {
 					return false
