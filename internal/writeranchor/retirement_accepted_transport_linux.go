@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -30,20 +29,11 @@ type retirementAcceptedResponse struct {
 }
 
 func retirementAcceptance(record nativeidentity.RetirementOperationRecord) (RetirementAccepted, bool) {
-	if record.Step != "delete" || record.Outcome != "accepted" || !digest(record.ClaimID) ||
-		!digest(record.PermitID) || !digest(record.IntentDigest) || !digest(record.RequestDigest) ||
-		record.OperationID == "" || len(record.OperationID) > 128 {
-		return RetirementAccepted{}, false
-	}
-	data, err := json.Marshal(record)
-	if err != nil {
-		return RetirementAccepted{}, false
-	}
-	sum := sha256.Sum256(data)
-	return RetirementAccepted{ClaimID: record.ClaimID, OperationID: record.OperationID, RecordSHA256: hex.EncodeToString(sum[:])}, true
+	_, accepted, err := canonicalRetirementAccepted(record)
+	return accepted, err == nil
 }
 
-func serveRetirementAccepted(w http.ResponseWriter, r *http.Request, s *Store, enrolled RetirementEnrollment, heads RetirementHeadAuthority) {
+func serveRetirementAccepted(w http.ResponseWriter, r *http.Request, s *Store, enrolled RetirementEnrollment, heads RetirementHeadAuthority, receiptDirectory string) {
 	var in retirementAcceptedRequest
 	if !retirementBody(r.Body, &in) || !digest(in.Nonce) || in.Binding != enrolled.Binding || in.Spend.Generation != enrolled.OwnerGeneration {
 		w.WriteHeader(http.StatusForbidden)
@@ -60,6 +50,20 @@ func serveRetirementAccepted(w http.ResponseWriter, r *http.Request, s *Store, e
 	if err != nil || !alive() || current != in.Spent {
 		w.WriteHeader(http.StatusConflict)
 		return
+	}
+	if receiptDirectory != "" {
+		id := retirementHash("garm-retirement-allocation/v1", in.Spend.Allocation)
+		original, err := s.Original(ctx, id)
+		if err != nil || !alive() || original == nil || original.State != "committed" ||
+			original.Advance.Previous != in.Spend.ExpectedHead || original.Advance.Next != in.Spent {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		staged, err := StageRetirementAccepted(receiptDirectory, in.Record)
+		if err != nil || staged != accepted || !alive() {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
 	}
 	next, err := s.RecordRetirementAccepted(ctx, enrolled.Binding, in.Spend, in.Spent, current, accepted)
 	if err != nil || !alive() || heads.AdvanceRetirementHead(ctx, enrolled.Binding, enrolled.OwnerGeneration, current, next) != nil || !alive() {

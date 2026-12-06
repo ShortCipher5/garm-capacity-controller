@@ -21,7 +21,12 @@ type retirementHeadProof struct {
 	Nonce      string
 }
 
-func serveRetirementHead(w http.ResponseWriter, r *http.Request, s *Store, enrolled RetirementEnrollment, heads RetirementHeadAuthority) {
+func serveRetirementHead(w http.ResponseWriter, r *http.Request, s *Store, enrolled RetirementEnrollment, heads RetirementHeadAuthority, receiptDirectory string) {
+	d, err := retirementReceiptDirectory(receiptDirectory)
+	if err != nil || d.Close() != nil {
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
 	var in retirementHeadProof
 	if !retirementBody(r.Body, &in) || !digest(in.Nonce) || in.Binding != enrolled.Binding ||
 		in.Generation != enrolled.OwnerGeneration || !in.Expected.valid() {

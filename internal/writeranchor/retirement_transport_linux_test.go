@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"testing"
 
@@ -60,7 +61,12 @@ func TestRetirementTransportRequiresIndependentHeadAndFreshOwner(t *testing.T) {
 			if unavailable, _ := NewRetirementServer(l.Addr().String(), s, serverTrust, enrolled, nil); unavailable != nil {
 				t.Fatal("server started without independent authority")
 			}
-			server, err := NewRetirementServer(l.Addr().String(), s, serverTrust, enrolled, heads)
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			readerSPKI := CheckpointKey(leaf(t, other))
+			server, err := NewDurableRetirementServer(l.Addr().String(), s, serverTrust, enrolled, heads, dir, readerSPKI)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -99,7 +105,7 @@ func TestRetirementTransportRequiresIndependentHeadAndFreshOwner(t *testing.T) {
 				t.Fatalf("replayed spend: %+v %v", replay, err)
 			}
 			if !lost {
-				unconfirmed := nativeidentity.RetirementOperationRecord{Step: "delete", Outcome: "unknown", ClaimID: repeated("b"), IntentDigest: repeated("c"), RequestDigest: repeated("d"), PermitID: repeated("e"), OperationID: "original-incus-delete-operation"}
+				unconfirmed := nativeidentity.RetirementOperationRecord{Step: "delete", Outcome: "unknown", ClaimID: repeated("b"), IntentDigest: repeated("c"), RequestDigest: repeated("d"), PermitID: repeated("e"), OperationID: "original-incus-delete-operation", PolicyDigest: repeated("f"), DomainID: "domain", NativeName: "runner", ResourceID: "physical", Dataset: "pool/runner", DatasetGUID: "guid"}
 				if _, err := c.RecordAccepted(t.Context(), req, next, unconfirmed); err == nil {
 					t.Fatal("unconfirmed native operation committed")
 				}
@@ -108,6 +114,31 @@ func TestRetirementTransportRequiresIndependentHeadAndFreshOwner(t *testing.T) {
 				recorded, err := c.RecordAccepted(t.Context(), req, next, accepted)
 				if err != nil || recorded.Epoch != next.Epoch+1 {
 					t.Fatalf("acceptance commit: %+v %v", recorded, err)
+				}
+				_, expected, err := canonicalRetirementAccepted(accepted)
+				if err != nil {
+					t.Fatal(err)
+				}
+				archive, err := NewRetirementReceiptReader(conf, other, enrolled, readerSPKI)
+				if err != nil {
+					t.Fatal(err)
+				}
+				read, err := archive.Read(t.Context(), req, next, expected)
+				if err != nil || read != accepted {
+					t.Fatalf("archived exact receipt: %+v %v", read, err)
+				}
+				falsified := expected
+				falsified.RecordSHA256 = repeated("1")
+				if _, err := archive.Read(t.Context(), req, next, falsified); err == nil {
+					t.Fatal("receipt reader substituted another digest")
+				}
+				wrongRole := &RetirementReceiptReader{inner: c.inner, enrolled: enrolled}
+				if _, err := wrongRole.Read(t.Context(), req, next, expected); err == nil {
+					t.Fatal("owner TLS credential read archived bytes")
+				}
+				readerWriter := &RetirementClient{inner: archive.inner, enrolled: enrolled}
+				if readerWriter.VerifyCurrent(t.Context(), first) == nil {
+					t.Fatal("reader TLS credential armed owner")
 				}
 				if replay, err := c.RecordAccepted(t.Context(), req, next, accepted); err == nil || replay != (Head{}) {
 					t.Fatal("replayed accepted acknowledgement")

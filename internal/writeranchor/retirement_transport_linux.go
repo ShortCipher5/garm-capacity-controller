@@ -58,18 +58,39 @@ func retirementBody(r io.Reader, dst any) bool {
 // NewRetirementServer serves only the enrolled generation on a dedicated
 // retirement store. A committed spend without confirmed external CAS is held;
 // it must never be translated into another delivery opportunity.
+// NewRetirementServer exposes the commitment-only model. It cannot arm an installed owner.
 func NewRetirementServer(address string, s *Store, trust *tls.Config, enrolled RetirementEnrollment, heads RetirementHeadAuthority) (*http.Server, error) {
+	return newRetirementServer(address, s, trust, enrolled, heads, "", "")
+}
+
+// NewDurableRetirementServer requires operator-provisioned receipt storage and a distinct read-only role.
+func NewDurableRetirementServer(address string, s *Store, trust *tls.Config, enrolled RetirementEnrollment, heads RetirementHeadAuthority, receiptDirectory, readerSPKI string) (*http.Server, error) {
+	if !digest(readerSPKI) || keyEqual(readerSPKI, enrolled.OwnerSPKISHA256) {
+		return nil, ErrUnavailable
+	}
+	d, err := retirementReceiptDirectory(receiptDirectory)
+	if err != nil {
+		return nil, err
+	}
+	if d.Close() != nil {
+		return nil, ErrUnavailable
+	}
+	return newRetirementServer(address, s, trust, enrolled, heads, receiptDirectory, readerSPKI)
+}
+
+func newRetirementServer(address string, s *Store, trust *tls.Config, enrolled RetirementEnrollment, heads RetirementHeadAuthority, receiptDirectory, readerSPKI string) (*http.Server, error) {
 	if !literalHostPort(address) || s == nil || !s.writable || heads == nil || !enrolled.valid() || s.binding != enrolled.Binding {
 		return nil, ErrUnavailable
 	}
 	fixed, key, err := freezeTLS(trust)
-	if err != nil || keyEqual(enrolled.OwnerSPKISHA256, key) {
+	if err != nil || keyEqual(enrolled.OwnerSPKISHA256, key) || keyEqual(readerSPKI, key) {
 		return nil, ErrUnavailable
 	}
 	fixed.ClientAuth = tls.RequireAndVerifyClientCert
 	fixed.ClientCAs = fixed.RootCAs
 	fixed.VerifyConnection = func(st tls.ConnectionState) error {
-		if !keyEqual(enrolled.OwnerSPKISHA256, CheckpointKey(verifiedLeaf(&st))) {
+		actual := CheckpointKey(verifiedLeaf(&st))
+		if !digest(actual) || (!keyEqual(enrolled.OwnerSPKISHA256, actual) && !keyEqual(readerSPKI, actual)) {
 			return ErrUnavailable
 		}
 		return nil
@@ -79,18 +100,30 @@ func NewRetirementServer(address string, s *Store, trust *tls.Config, enrolled R
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		if r.Method != http.MethodPost || (r.URL.Path != retirementRoute && r.URL.Path != retirementAcceptedRoute && r.URL.Path != retirementHeadRoute) || r.URL.RawPath != "" || r.URL.IsAbs() || r.URL.RawQuery != "" || r.URL.ForceQuery ||
-			r.Header.Get("Content-Type") != "application/json" || r.ContentLength <= 0 || r.ContentLength > maxReply || len(r.TransferEncoding) != 0 ||
-			!keyEqual(enrolled.OwnerSPKISHA256, CheckpointKey(verifiedLeaf(r.TLS))) {
+		if r.Method != http.MethodPost || (r.URL.Path != retirementRoute && r.URL.Path != retirementAcceptedRoute && r.URL.Path != retirementHeadRoute && r.URL.Path != retirementReceiptRoute) || r.URL.RawPath != "" || r.URL.IsAbs() || r.URL.RawQuery != "" || r.URL.ForceQuery ||
+			r.Header.Get("Content-Type") != "application/json" || r.ContentLength <= 0 || r.ContentLength > maxReply || len(r.TransferEncoding) != 0 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		actual := CheckpointKey(verifiedLeaf(r.TLS))
+		if r.URL.Path == retirementReceiptRoute {
+			if receiptDirectory == "" || !digest(actual) || !keyEqual(readerSPKI, actual) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			serveRetirementReceipt(w, r, s, enrolled, heads, receiptDirectory)
+			return
+		}
+		if !keyEqual(enrolled.OwnerSPKISHA256, actual) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
 		if r.URL.Path == retirementHeadRoute {
-			serveRetirementHead(w, r, s, enrolled, heads)
+			serveRetirementHead(w, r, s, enrolled, heads, receiptDirectory)
 			return
 		}
 		if r.URL.Path == retirementAcceptedRoute {
-			serveRetirementAccepted(w, r, s, enrolled, heads)
+			serveRetirementAccepted(w, r, s, enrolled, heads, receiptDirectory)
 			return
 		}
 		var in retirementRequest
