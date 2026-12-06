@@ -1060,32 +1060,36 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	if err != nil {
 		t.Fatal(err)
 	}
-	stockHandler, err := gatewayrpc.NewStandaloneActiveNativeStockHandler(bridge, []gatewayrpc.StockScope{
-		{Controller: tier1Controller, PoolID: tier1PoolA, ProviderName: "stock", ClientFingerprint: fpA},
-		{Controller: tier1Controller, PoolID: tier1PoolB, ProviderName: "stock", ClientFingerprint: fpB},
-	}, []string{writer1FP, gwWriterFP, allocWriterFP, opWriterFP})
-	if err != nil {
-		t.Fatal(err)
+	startGateway := func(bridge *tier1writer.GatewayStockBridge) (*httptest.Server, *gatewayrpc.Client, *gatewayrpc.Client) {
+		t.Helper()
+		handler, err := gatewayrpc.NewStandaloneActiveNativeStockHandler(bridge, []gatewayrpc.StockScope{
+			{Controller: tier1Controller, PoolID: tier1PoolA, ProviderName: "stock", ClientFingerprint: fpA},
+			{Controller: tier1Controller, PoolID: tier1PoolB, ProviderName: "stock", ClientFingerprint: fpB},
+		}, []string{writer1FP, gwWriterFP, allocWriterFP, opWriterFP})
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := httptest.NewUnstartedServer(handler)
+		server.Config.ErrorLog = log.New(io.Discard, "", 0)
+		server.TLS = &tls.Config{
+			Certificates: gwRPCServerTLS.Certificates, ClientCAs: pki.roots.Clone(),
+			ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13,
+		}
+		server.StartTLS()
+		t.Cleanup(server.Close)
+		clientA, err := gatewayrpc.NewClient(server.URL, stockATLS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(clientA.Close)
+		clientB, err := gatewayrpc.NewClient(server.URL, stockBTLS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(clientB.Close)
+		return server, clientA, clientB
 	}
-	gwRPCSrv := httptest.NewUnstartedServer(stockHandler)
-	gwRPCSrv.Config.ErrorLog = log.New(io.Discard, "", 0)
-	gwRPCSrv.TLS = &tls.Config{
-		Certificates: gwRPCServerTLS.Certificates, ClientCAs: pki.roots.Clone(),
-		ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13,
-	}
-	gwRPCSrv.StartTLS()
-	t.Cleanup(gwRPCSrv.Close)
-
-	rpcClientA, err := gatewayrpc.NewClient(gwRPCSrv.URL, stockATLS)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(rpcClientA.Close)
-	rpcClientB, err := gatewayrpc.NewClient(gwRPCSrv.URL, stockBTLS)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(rpcClientB.Close)
+	gwRPCSrv, rpcClientA, rpcClientB := startGateway(bridge)
 	if listB, err := rpcClientB.ListNativeStockProvider(ctx, tier1PoolB); err != nil || len(listB) != 0 {
 		t.Fatalf("initial Pool B list failed: list=%+v err=%v", listB, err)
 	}
@@ -1194,6 +1198,7 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	}
 
 	// Simulate writer authority interruption & clean restart on the same canonical v33 ledger (generation 1).
+	gwRPCSrv.Close()
 	writerHTTP.Close()
 	_ = writerSrv.Close()
 	writerSrv, writerHTTP = startWriter(writer1TLS)
@@ -1209,7 +1214,17 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 		t.Fatal(err)
 	}
 
-	// Reconnect with read-only recovery: must recover original handle WITHOUT repeating CREATE or START.
+	// Reconnect through the installed stock RPC and recover the same CREATE.
+	_, rpcClientA, rpcClientB = startGateway(bridge)
+	alteredBoot := bootA
+	alteredBoot.Image = "different-image"
+	if _, err := rpcClientA.CreateNativeStockProvider(ctx, alteredBoot); err == nil {
+		t.Fatal("an altered retry recovered the original handle")
+	}
+	createdA, err := rpcClientA.CreateNativeStockProvider(ctx, bootA)
+	if err != nil || createdA.Status != common.InstanceRunning {
+		t.Fatalf("installed CREATE retry did not recover the original running instance: %+v %v", createdA, err)
+	}
 	recoveredA, err := bridge.RecoverStockProviderCreate(ctx, bootA, authA)
 	if err != nil {
 		t.Fatalf("RecoverStockProviderCreate after authority restart failed: %v", err)
@@ -1218,8 +1233,8 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 		t.Fatalf("read-only recovery repeated CREATE/START: create=%d start=%d", owner.createCalls, owner.startCalls)
 	}
 	handleA, err := stockhandle.Parse(recoveredA.Handle)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || handleA.String() != createdA.ProviderID {
+		t.Fatalf("stock CREATE retry did not return the original committed handle: %v", err)
 	}
 	gotA, err := bridge.GetStockProvider(ctx, handleA.String(), authA)
 	if err != nil || gotA.ProviderID != handleA.String() {
@@ -1342,6 +1357,9 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	owner.incarnation = origEpoch
 	owner.replacementUUID[recoveredA.Record.Physical.PermitID] = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 	owner.mu.Unlock()
+	if _, err := rpcClientA.CreateNativeStockProvider(ctx, bootA); err == nil {
+		t.Fatal("replayed CREATE accepted a same-name replacement")
+	}
 	if _, reason, err := bridge.DeleteStockProviderWithReason(ctx, handleA.String(), authA); err == nil || reason != gateway.NativeStockBlockedReplacement {
 		t.Fatalf("expected NativeStockBlockedReplacement, got reason=%q err=%v", reason, err)
 	}

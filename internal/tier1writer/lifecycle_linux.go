@@ -34,7 +34,11 @@ const (
 	RouteGatewayGet     = "/v1/tier1/gateway/get"
 	RouteGatewayList    = "/v1/tier1/gateway/list"
 	RouteGatewayDelete  = "/v1/tier1/gateway/delete"
+
+	gatewayCreateRecoveryRequired = "original_create_recovery_required"
 )
+
+var errGatewayCreateRecoveryRequired = errors.New("exact original CREATE requires readback")
 
 type GatewayCreateRequest struct {
 	MutationHeader
@@ -312,9 +316,9 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 		if err != nil {
 			switch {
 			case errors.Is(err, admission.ErrTier1HistoricalGatewayCreate):
-				writeError(w, http.StatusConflict, "operation_conflict", "original CREATE is recorded; use exact original recovery")
+				writeError(w, http.StatusConflict, gatewayCreateRecoveryRequired, "original CREATE is recorded; use exact original recovery")
 			case errors.Is(err, admission.ErrUncertain):
-				writeError(w, http.StatusServiceUnavailable, "create_unavailable", "original CREATE outcome unresolved; use exact original recovery")
+				writeError(w, http.StatusServiceUnavailable, gatewayCreateRecoveryRequired, "original CREATE outcome unresolved; use exact original recovery")
 			default:
 				mapAdmissionError(w, err)
 			}
