@@ -3,10 +3,13 @@
 package nativecontroller
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontrol"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
 
 func TestAcceptedMatchesSucceededDelete(t *testing.T) {
@@ -46,5 +49,34 @@ func TestAcceptedMatchesSucceededDelete(t *testing.T) {
 	r.Outcome = "accepted"
 	if acceptedMatchesSucceededDelete(claim, r, both) {
 		t.Fatal("agreement of both receipts cannot replace the writer's exact claim")
+	}
+}
+
+func TestFreezeRetirementArmedRequiresExactOwnerScopeAndDistinctKeys(t *testing.T) {
+	pin := func(v string) string { return strings.Repeat(v, 64) }
+	owner := nativeidentity.Configuration{ExpectedOwnerEpoch: pin("1"), ExpectedOwnerScope: pin("2")}
+	expected := nativecontrol.RetirementArmedExpectation{
+		Binding:         writeranchor.Binding{Authority: pin("3"), Scope: pin("2"), Lineage: pin("4")},
+		OwnerSPKISHA256: pin("5"), CustodianSPKISHA256: pin("6"), CustodianEndpoint: "https://127.0.0.1:9931",
+	}
+	if got, err := freezeRetirementArmed(owner, nil); got != nil || err != nil {
+		t.Fatalf("offline configuration: %v %v", got, err)
+	}
+	for _, bad := range []nativecontrol.RetirementArmedExpectation{
+		{},
+		{Binding: writeranchor.Binding{Authority: pin("3"), Scope: pin("7"), Lineage: pin("4")}, OwnerSPKISHA256: pin("5"), CustodianSPKISHA256: pin("6"), CustodianEndpoint: expected.CustodianEndpoint},
+		{Binding: expected.Binding, OwnerSPKISHA256: pin("5"), CustodianSPKISHA256: pin("5"), CustodianEndpoint: expected.CustodianEndpoint},
+	} {
+		if got, err := freezeRetirementArmed(owner, &bad); got != nil || err != ErrConfiguration {
+			t.Fatalf("invalid installed pins accepted: %v %v", got, err)
+		}
+	}
+	frozen, err := freezeRetirementArmed(owner, &expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected.Binding.Scope = pin("7")
+	if frozen.Binding.Scope != owner.ExpectedOwnerScope {
+		t.Fatal("caller changed a frozen owner arming expectation")
 	}
 }
