@@ -143,10 +143,10 @@ func (s *ReviewedTier2StockStager) Stage(ctx context.Context, review Tier2StockS
 
 // StageWithEnrollmentGuard spends the exact server-held review after separate
 // explicit operator confirmation. The guard must recheck the exact retained
-// enrollment. A new dispatch calls it after final source identity verification
-// and the transport’s final repository GET, with the journal intent reserved.
-// This local check cannot make the
-// remote stock POST atomic with local revocation. Exact historical replay
+// enrollment without remote I/O. After reservation, source identity is
+// reproved before the writer's final exact repository GET; only the local
+// check and deadline enforcement remain between that GET and POST. This
+// cannot make the POST atomic with local revocation. Exact historical replay
 // returns the retained receipt without calling the guard or sending the POST.
 func (s *ReviewedTier2StockStager) StageWithEnrollmentGuard(ctx context.Context, review Tier2StockStageReview, guard func(context.Context) error) (StagedPool, error) {
 	if guard == nil {
@@ -161,10 +161,16 @@ func (s *ReviewedTier2StockStager) stage(ctx context.Context, review Tier2StockS
 	}
 	ctx, cancel := context.WithDeadline(ctx, review.summary.ExpiresAt)
 	defer cancel()
-	before := func(ctx context.Context) error {
+	reprove := func(ctx context.Context) error {
 		o, err := s.exactOrigin(ctx, false)
 		if err != nil || o != review.origin || !reviewRegistrationOrigin(ctx, s.github, o.Scope) || !s.stockOriginal(ctx, o) ||
 			!reviewRegistrationOrigin(ctx, s.github, o.Scope) || !s.manager.journal.overviewReadPathMatches() {
+			return ErrTier2StockStageUnavailable
+		}
+		return nil
+	}
+	local := func(ctx context.Context) error {
+		if ctx.Err() != nil || !time.Now().Before(review.summary.ExpiresAt) || !s.manager.journal.overviewReadPathMatches() {
 			return ErrTier2StockStageUnavailable
 		}
 		if guard != nil {
@@ -173,7 +179,7 @@ func (s *ReviewedTier2StockStager) stage(ctx context.Context, review Tier2StockS
 		return nil
 	}
 	pool, err := s.manager.createDisabledPool(ctx, s.stageID, s.scope.RepositoryID, review.summary.RepositoryFingerprint, s.scope.Spec,
-		"stage reviewed disabled stock pool for original "+s.scope.OriginRequestID, before)
+		"stage reviewed disabled stock pool for original "+s.scope.OriginRequestID, disabledPoolDispatchChecks{reprove: reprove, local: local})
 	if err != nil {
 		return StagedPool{}, err
 	}

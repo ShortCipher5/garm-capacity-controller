@@ -89,10 +89,18 @@ func (j *Journal) capturePoolReceipt(ctx context.Context, intent Intent, hash, e
 // Repository-kind intents target the repository subresource, explicitly recording
 // operation=create_disabled_pool; this shares the existing global stop barrier.
 func (m *Manager) CreateDisabledPool(ctx context.Context, requestID, repositoryID, expected string, spec garmapi.DisabledPoolSpec, reason string) (StagedPool, error) {
-	return m.createDisabledPool(ctx, requestID, repositoryID, expected, spec, reason, nil)
+	return m.createDisabledPool(ctx, requestID, repositoryID, expected, spec, reason, disabledPoolDispatchChecks{})
 }
 
-func (m *Manager) createDisabledPool(ctx context.Context, requestID, repositoryID, expected string, spec garmapi.DisabledPoolSpec, reason string, beforePost func(context.Context) error) (StagedPool, error) {
+type disabledPoolDispatchChecks struct {
+	// reprove runs network-backed source checks after durable reservation, but
+	// before the writer performs its final exact repository read.
+	reprove func(context.Context) error
+	// local runs at the transport cutoff. It must not perform remote I/O.
+	local func(context.Context) error
+}
+
+func (m *Manager) createDisabledPool(ctx context.Context, requestID, repositoryID, expected string, spec garmapi.DisabledPoolSpec, reason string, checks disabledPoolDispatchChecks) (StagedPool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := m.enter(ctx); err != nil {
@@ -146,14 +154,17 @@ func (m *Manager) createDisabledPool(ctx context.Context, requestID, repositoryI
 	result := StagedPool{Protocol: protocol, ProviderName: owned.ProviderName, ManagementIdentity: m.remote.ManagementIdentity(), JournalLineage: m.journal.Lineage(), RequestID: requestID, RepositoryID: repositoryID, SpecFingerprint: garmapi.DisabledPoolSpecFingerprint(owned), RouteRequired: true}
 	var receipt garmapi.DisabledPoolReceipt
 	var remoteErr error
-	if beforePost == nil {
+	if checks.reprove == nil && checks.local == nil {
 		receipt, remoteErr = remote.PostDisabledRepoPool(ctx, repositoryID, expected, owned)
-	} else if client, ok := m.remote.(*garmapi.ManagementClient); ok {
-		// The client invokes the guard after its final repository GET, at
-		// the transport boundary. Never call it early and fall back to POST.
-		receipt, remoteErr = client.PostDisabledRepoPoolGuarded(ctx, repositoryID, expected, owned, beforePost)
 	} else {
+		client, concrete := m.remote.(*garmapi.ManagementClient)
 		remoteErr = garmapi.ErrManagementNotDispatched
+		if concrete && checks.reprove != nil && checks.local != nil && ctx.Err() == nil &&
+			checks.reprove(ctx) == nil && ctx.Err() == nil {
+			// Never fall back: only the local check can run between the
+			// writer's final exact repository fingerprint read and POST.
+			receipt, remoteErr = client.PostDisabledRepoPoolGuarded(ctx, repositoryID, expected, owned, checks.local)
+		}
 	}
 	if receipt.PoolID() != "" {
 		result.PoolID = receipt.PoolID()

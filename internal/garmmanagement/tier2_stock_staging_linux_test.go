@@ -12,7 +12,7 @@ import (
 )
 
 func TestReviewedTier2StockStageReusesExactAckWithoutAnotherPost(t *testing.T) {
-	for _, tc := range []string{"exact", "identity changes after review", "original POST unreadable", "enrollment revoked after reservation"} {
+	for _, tc := range []string{"exact", "identity changes after review", "original POST unreadable", "enrollment revoked after reservation", "fingerprint changes during upstream reproof"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx := t.Context()
 			writer, j, client, f, path := stageSetup(t, false, true)
@@ -61,16 +61,25 @@ func TestReviewedTier2StockStageReusesExactAckWithoutAnotherPost(t *testing.T) {
 					t.Fatalf("missing enrollment guard was accepted: %v", err)
 				}
 				beforeSourceChecks, guardCalls := calls.Load(), 0
-				var stageReads atomic.Int32
-				f.afterStageRepoRead = func() { stageReads.Add(1) }
+				var stageReads, stockReads, sourceAtLastWriterRead, stockAtLastWriterRead atomic.Int32
+				f.stockRepoRead = func(map[string]any) { stockReads.Add(1) }
+				f.afterStageRepoRead = func() {
+					if stageReads.Add(1) == 2 {
+						sourceAtLastWriterRead.Store(calls.Load())
+						stockAtLastWriterRead.Store(stockReads.Load())
+					}
+				}
 				_, err := s.StageWithEnrollmentGuard(ctx, review, func(check context.Context) error {
 					guardCalls++
 					pending, err := j.Pending(check)
 					if err != nil || len(pending) != 1 || pending[0].RequestID != review.Summary().StageID || f.posts != 0 {
 						t.Fatalf("guard is not at the reserved before-POST boundary: %+v %v (%d posts)", pending, err, f.posts)
 					}
-					if calls.Load() <= beforeSourceChecks || stageReads.Load() != 2 {
-						t.Fatalf("guard ran before the final transport GET: %d writer repository reads", stageReads.Load())
+					if stageReads.Load() != 2 || calls.Load() != beforeSourceChecks+2 ||
+						calls.Load() != sourceAtLastWriterRead.Load() || stockReads.Load() == 0 ||
+						stockReads.Load() != stockAtLastWriterRead.Load() {
+						t.Fatalf("remote I/O was missing or ran after the final writer GET: writer=%d, source=%d/%d, stock=%d/%d",
+							stageReads.Load(), calls.Load(), sourceAtLastWriterRead.Load(), stockReads.Load(), stockAtLastWriterRead.Load())
 					}
 					return errors.New("fixture enrollment was revoked during the final repository GET")
 				})
@@ -79,6 +88,34 @@ func TestReviewedTier2StockStageReusesExactAckWithoutAnotherPost(t *testing.T) {
 				}
 				if _, err := s.StageWithEnrollmentGuard(ctx, review, func(context.Context) error { t.Fatal("rejected review reused"); return nil }); !errors.Is(err, ErrRequestConflict) || f.posts != 0 {
 					t.Fatal("rejected reservation reopened staging authority", err, f.posts)
+				}
+				return
+			}
+			if tc == "fingerprint changes during upstream reproof" {
+				beforeSourceChecks := calls.Load()
+				var writerReads atomic.Int32
+				// Mount a read-side-only change in the shared stock fixture:
+				// registration readback deliberately doesn't bind pool balancing,
+				// but the writer's exact full repository fingerprint must.
+				f.stockRepoRead = func(repo map[string]any) {
+					if writerReads.Load() != 1 {
+						t.Errorf("stock reproof outside initial writer/final writer bracket: %d", writerReads.Load())
+					}
+					f.stockRepoBalancer = "pack"
+					repo["pool_balancing_type"] = f.stockRepoBalancer
+				}
+				f.afterStageRepoRead = func() { writerReads.Add(1) }
+				_, err := s.StageWithEnrollmentGuard(ctx, review, func(context.Context) error {
+					t.Error("local enrollment guard ran with a changed repository fingerprint")
+					return nil
+				})
+				if !errors.Is(err, garmapi.ErrManagementConflict) || f.posts != 0 ||
+					writerReads.Load() != 2 || calls.Load() != beforeSourceChecks+2 {
+					t.Fatalf("full-fingerprint drift reached POST or bypassed final read: %v (posts=%d writer reads=%d source reads=%d)",
+						err, f.posts, writerReads.Load(), calls.Load()-beforeSourceChecks)
+				}
+				if _, err := s.Stage(ctx, review); !errors.Is(err, ErrRequestConflict) || f.posts != 0 {
+					t.Fatalf("rejected fingerprint opened retry authority: %v", err)
 				}
 				return
 			}

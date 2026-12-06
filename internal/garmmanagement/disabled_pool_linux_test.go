@@ -35,6 +35,8 @@ type stageFixture struct {
 	stockRegistration     bool
 	stockReadToken        string
 	afterStageRepoRead    func()
+	stockRepoRead         func(map[string]any)
+	stockRepoBalancer     string
 	endpoint              string
 	trust                 *tls.Config
 	failRead              int
@@ -76,6 +78,12 @@ func stageSetup(t *testing.T, enabled ...bool) (*Manager, *Journal, *garmapi.Man
 				repo["owner"], repo["name"], repo["endpoint"] = "team", "repo", end
 				repo["credentials_name"], repo["credentials_id"] = "reviewed-app", 27
 				repo["credentials"] = map[string]any{"name": "reviewed-app", "id": 27, "forge_type": "github", "auth-type": "app", "endpoint": end}
+			}
+			if f.stockRepoBalancer != "" {
+				repo["pool_balancing_type"] = f.stockRepoBalancer
+			}
+			if readRequest && f.stockRepoRead != nil {
+				f.stockRepoRead(repo)
 			}
 			json.NewEncoder(w).Encode(repo)
 			if stageRequest && f.afterStageRepoRead != nil {
