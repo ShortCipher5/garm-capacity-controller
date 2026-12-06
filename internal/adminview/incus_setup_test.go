@@ -73,10 +73,15 @@ func TestIncusSetupReviewedAPIAndJournal(t *testing.T) {
 	}
 	obs := send("POST", `{"target_id":"server1","action":"inspect"}`, token, "")
 	var reply struct {
-		Digest string `json:"review_digest"`
+		Digest   string             `json:"review_digest"`
+		Workflow incusSetupWorkflow `json:"workflow"`
 	}
 	if obs.Code != 200 || json.Unmarshal(obs.Body.Bytes(), &reply) != nil || len(reply.Digest) != 64 {
 		t.Fatal(obs.Code, obs.Body.String())
+	}
+	if reply.Workflow.Verify.State != "verified" || reply.Workflow.Prerequisites.State != "awaiting_approval" ||
+		reply.Workflow.Enrollment.State != "not_configured" || reply.Workflow.Linkage.State != "not_configured" {
+		t.Fatalf("inspect should report only its authorized scope: %+v", reply.Workflow)
 	}
 	raw := `{"target_id":"server1","action":"apply","confirm_install":true,"review_digest":"` + reply.Digest + `"}`
 	if send("POST", strings.Replace(raw, reply.Digest, strings.Repeat("0", 64), 1), token, "").Code != 409 {
@@ -86,6 +91,16 @@ func TestIncusSetupReviewedAPIAndJournal(t *testing.T) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	<-started
+	var listing struct {
+		Targets []struct {
+			Workflow incusSetupWorkflow `json:"workflow"`
+		} `json:"targets"`
+	}
+	w := send("GET", "", token, "")
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &listing) != nil || len(listing.Targets) != 1 ||
+		listing.Targets[0].Workflow.Prerequisites.State != "pending" {
+		t.Fatalf("expected approved operation to be visibly pending: %d %s", w.Code, w.Body.String())
+	}
 	if send("POST", raw, token, "").Code != 409 {
 		t.Fatal("review replay")
 	}

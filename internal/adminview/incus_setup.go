@@ -117,8 +117,14 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 			}
 			s.mu.Lock()
 			busy := s.running[id]
+			fresh, reviewed := s.reviews[id]
 			s.mu.Unlock()
-			targets = append(targets, map[string]any{"target_id": id, "address": t.Address, "port": t.Port, "connector_profile": s.targets[id].Profile, "admin_user": t.User, "host_key": t.HostKey, "admin_key_fingerprint": t.AdminFingerprint, "recipe_sha256": incussetup.RecipeHash(), "bootstrap": t.Bootstrap, "running": busy, "last_attempt": a, "unresolved_installation_hold": pending})
+			workflow := projectIncusSetupWorkflow(incusSetupWorkflowInput{
+				attempt: a, journalKnown: true, held: pending, running: busy,
+				freshReview:  reviewed && time.Now().Before(fresh.until),
+				hasConnector: s.targets[id].Profile != "",
+			})
+			targets = append(targets, map[string]any{"target_id": id, "address": t.Address, "port": t.Port, "connector_profile": s.targets[id].Profile, "admin_user": t.User, "host_key": t.HostKey, "admin_key_fingerprint": t.AdminFingerprint, "recipe_sha256": incussetup.RecipeHash(), "bootstrap": t.Bootstrap, "running": busy, "last_attempt": a, "unresolved_installation_hold": pending, "workflow": workflow})
 		}
 		json.NewEncoder(w).Encode(map[string]any{"targets": targets})
 		return
@@ -181,16 +187,16 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		// An inspection can diagnose a held host but cannot hand off a
 		// mutable plan or a verified connector while the outcome is unknown.
 		// This snapshot never supersedes the atomic BeginIncusSetup guard.
-		status := func() (held, available bool) {
-			_, held, err := h.store.IncusSetupStatus(ctx, q.ID)
-			return held, err == nil && ctx.Err() == nil
+		status := func() (attempt admission.IncusSetupAttempt, held, available bool) {
+			attempt, held, err := h.store.IncusSetupStatus(ctx, q.ID)
+			return attempt, held, err == nil && ctx.Err() == nil
 		}
-		held, available := status()
+		attempt, held, available := status()
 		route := "not_checked"
 		if available && !held && result.State == "configured" && t.VerifyRoute != nil {
 			route = "unavailable_or_mismatch"
 			matched := t.VerifyRoute(ctx, result.Certificate, result.Version)
-			held, available = status()
+			attempt, held, available = status()
 			if available && !held && matched {
 				route = "authenticated_same_daemon"
 			}
@@ -217,6 +223,11 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		reply["workflow"] = projectIncusSetupWorkflow(incusSetupWorkflowInput{
+			attempt: attempt, journalKnown: available, held: held, inspected: true,
+			freshReview: digest != "", dependencyProof: reply["bridge_dependency_preview"] != nil,
+			routeVerified: route == "authenticated_same_daemon", hasConnector: t.Profile != "",
+		})
 		json.NewEncoder(w).Encode(reply)
 		return
 	}
