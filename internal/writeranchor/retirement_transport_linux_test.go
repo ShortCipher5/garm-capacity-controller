@@ -90,6 +90,27 @@ func TestRetirementTransportRequiresIndependentHeadAndFreshOwner(t *testing.T) {
 			if c.VerifyCurrent(t.Context(), wrong) == nil {
 				t.Fatal("startup adopted custodian head in place of incorrect independent pin")
 			}
+			readerConfig := conf
+			readerConfig.ExpectedEpoch = 0
+			archive, err := NewRetirementReceiptReader(readerConfig, other, enrolled, readerSPKI)
+			if err != nil || archive.VerifyReady(t.Context()) != nil {
+				t.Fatalf("exact reader did not verify current durable service: %v", err)
+			}
+			otherArchive, err := NewRetirementReceiptReader(conf, other, enrolled, readerSPKI)
+			if err != nil || !archive.SameEnrollment(otherArchive) || archive.SeparateRoleKeys(leaf(t, owner)) ||
+				archive.SeparateRoleKeys(leaf(t, serverTrust)) || archive.SeparateRoleKeys(leaf(t, other)) {
+				t.Fatalf("reader enrollment equivalence or role separation failed: %v", err)
+			}
+			wrongEnrollment := enrolled
+			wrongEnrollment.OwnerGeneration = repeated("b")
+			wrongReader, err := NewRetirementReceiptReader(readerConfig, other, wrongEnrollment, readerSPKI)
+			if err != nil || archive.SameEnrollment(wrongReader) || wrongReader.VerifyReady(t.Context()) == nil {
+				t.Fatal("reader accepted a substituted native owner generation")
+			}
+			ownerAsReader := &RetirementReceiptReader{inner: c.inner, enrolled: enrolled}
+			if ownerAsReader.VerifyReady(t.Context()) == nil {
+				t.Fatal("owner credential was granted reader readiness")
+			}
 			req := RetirementSpend{ExpectedHead: first, Allocation: repeated("1"), Incarnation: repeated("2"), Generation: enrolled.OwnerGeneration}
 			next, err := c.Spend(t.Context(), req)
 			if lost {
@@ -98,6 +119,10 @@ func TestRetirementTransportRequiresIndependentHeadAndFreshOwner(t *testing.T) {
 				}
 			} else if err != nil || next.Epoch != first.Epoch+1 {
 				t.Fatalf("first spend: %+v %v", next, err)
+			}
+			readyErr := archive.VerifyReady(t.Context())
+			if (readyErr != nil) != lost {
+				t.Fatalf("reader readiness did not track current independent agreement: %v", readyErr)
 			}
 			if c.VerifyCurrent(t.Context(), first) == nil {
 				t.Fatal("accepted stale or torn startup after reservation")
@@ -117,10 +142,6 @@ func TestRetirementTransportRequiresIndependentHeadAndFreshOwner(t *testing.T) {
 					t.Fatalf("acceptance commit: %+v %v", recorded, err)
 				}
 				_, expected, err := canonicalRetirementAccepted(accepted)
-				if err != nil {
-					t.Fatal(err)
-				}
-				archive, err := NewRetirementReceiptReader(conf, other, enrolled, readerSPKI)
 				if err != nil {
 					t.Fatal(err)
 				}
