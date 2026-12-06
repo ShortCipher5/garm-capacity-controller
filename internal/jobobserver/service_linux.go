@@ -150,7 +150,11 @@ func (s *Service) Run(ctx context.Context) error {
 		}
 	}
 }
-func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
+func (s *Service) Cycle(ctx context.Context) (Result, error) {
+	return s.cycle(ctx, nil)
+}
+
+func (s *Service) cycle(ctx context.Context, checkWriter func(context.Context) error) (result Result, err error) {
 	if s == nil || ctx == nil || ctx.Err() != nil {
 		return Result{}, ErrConfiguration
 	}
@@ -163,6 +167,11 @@ func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
 	}()
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
+	if checkWriter != nil {
+		if err := checkWriter(ctx); err != nil {
+			return Result{}, err
+		}
+	}
 	bindings, e := s.store.NativeRunnerBindings(ctx, s.after, 64)
 	if e != nil {
 		return Result{}, e
@@ -182,6 +191,7 @@ func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
 			return out, ctx.Err()
 		}
 		out.Examined++
+		previous := s.after
 		s.after = b.PermitID
 		repo, ok := s.repos[b.Instance.Repository]
 		owner, owned := s.owners[b.DomainID]
@@ -243,9 +253,14 @@ func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
 						}
 						continue
 					}
-					if err = s.recordExactJob(ctx, b.PermitID, observation); err != nil {
+					if err = s.recordExactJob(ctx, b.PermitID, observation, checkWriter); err != nil {
 						if receiptCancel != nil {
 							receiptCancel()
+						}
+						if errors.Is(err, errBoundWriterUnknown) || errors.Is(err, errBoundWriterWithdrawn) {
+							// Retry the interrupted page rather than consuming this permit.
+							s.after = previous
+							return out, err
 						}
 						continue
 					}
@@ -301,7 +316,12 @@ func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
 
 // The installed collector always settles positive lifecycle evidence within
 // its own writer generation. Legacy observation keeps its existing API.
-func (s *Service) recordExactJob(ctx context.Context, permit string, observation demandrepair.JobLifecycleObservation) error {
+func (s *Service) recordExactJob(ctx context.Context, permit string, observation demandrepair.JobLifecycleObservation, checkWriter func(context.Context) error) error {
+	if checkWriter != nil {
+		if err := checkWriter(ctx); err != nil {
+			return err
+		}
+	}
 	if s.writerGeneration != 0 {
 		return s.store.RecordTier1NativeJob(ctx, s.writerGeneration, permit, observation)
 	}

@@ -4,46 +4,95 @@ package jobobserver
 
 import (
 	"context"
+	"errors"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 )
 
-// StartBoundTier1 starts the core writer-owned observer, not the optional
-// usage bridge. Check the exact generation and authority before startup and
-// relinquish this reader when that writer is fenced/replaced. RecordTier1NativeJob
-// independently makes the same generation check inside settlement.
+var (
+	errBoundWriterUnknown   = errors.New("job observer writer authority is unverified")
+	errBoundWriterWithdrawn = errors.New("job observer writer authority was withdrawn or replaced")
+)
+
+type writerAuthorityLookup func(context.Context) (admission.Tier1ActivationRecord, admission.Tier1WriterAuthorityState, error)
+
+func boundWriterProbe(lookup writerAuthorityLookup, generation uint64, authorityID string) func(context.Context) error {
+	return func(ctx context.Context) error {
+		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		_, current, err := lookup(probe)
+		if probe.Err() != nil {
+			return errBoundWriterUnknown
+		}
+		// The lookup returns WriterAuthority only after validating the row
+		// and finding an authority ID other than the store's bound ID.
+		if errors.Is(err, admission.ErrTier1WriterAuthority) {
+			return errBoundWriterWithdrawn
+		}
+		// NotActivated also wraps ambiguous query and scan failures. Never
+		// treat a failed read as positive withdrawal or allow it to ingest.
+		if err != nil {
+			return errBoundWriterUnknown
+		}
+		if current.Status != "active" || current.Generation != generation || current.AuthorityID != authorityID {
+			return errBoundWriterWithdrawn
+		}
+		return nil
+	}
+}
+
+// StartBoundTier1 starts exactly one core writer-owned lifecycle poller.
+// Boot requires positive authority; runtime uncertainty pauses new cycles and
+// settlement until the same pinned writer is proved again.
 func (s *Service) StartBoundTier1(parent context.Context, authorityID string) (func(), error) {
 	noop := func() {}
 	if s == nil || s.store == nil || parent == nil || parent.Err() != nil || s.writerGeneration == 0 || authorityID == "" {
 		return noop, ErrConfiguration
 	}
-	current := func(ctx context.Context) bool {
-		_, active, err := s.store.LookupTier1Activation(ctx)
-		return err == nil && active.Status == "active" && active.Generation == s.writerGeneration && active.AuthorityID == authorityID
-	}
-	if !current(parent) {
+	check := boundWriterProbe(s.store.LookupTier1Activation, s.writerGeneration, authorityID)
+	if check(parent) != nil {
 		return noop, ErrConfiguration
 	}
 	life, cancel := context.WithCancel(parent)
-	done, watchDone := make(chan struct{}), make(chan struct{})
+	done := make(chan struct{})
 	go func() {
-		defer close(watchDone)
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-life.Done():
-				return
-			case <-ticker.C:
-				probe, stop := context.WithTimeout(life, 2*time.Second)
-				active := current(probe)
-				stop()
-				if !active {
-					cancel()
-					return
-				}
-			}
-		}
+		defer close(done)
+		runBoundWriter(life, s.interval, func(ctx context.Context) error {
+			_, err := s.cycle(ctx, check)
+			return err
+		}, waitBoundWriter)
 	}()
-	go func() { defer close(done); defer cancel(); _ = s.Run(life) }()
-	return func() { cancel(); <-done; <-watchDone }, nil
+	return func() { cancel(); <-done }, nil
+}
+
+func waitBoundWriter(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return ctx.Err() == nil
+	}
+}
+
+func runBoundWriter(ctx context.Context, interval time.Duration, cycle func(context.Context) error, wait func(context.Context, time.Duration) bool) {
+	retry := time.Second
+	for ctx.Err() == nil {
+		err := cycle(ctx)
+		delay := interval
+		switch {
+		case errors.Is(err, errBoundWriterWithdrawn):
+			return
+		case errors.Is(err, errBoundWriterUnknown):
+			delay = retry
+			retry = min(2*retry, 8*time.Second)
+		default:
+			retry = time.Second
+		}
+		if !wait(ctx, delay) {
+			return
+		}
+	}
 }
