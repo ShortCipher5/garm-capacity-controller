@@ -38,7 +38,7 @@ type Tier2DormantLinkageTarget struct {
 	ID, Project, Provider, Actor, GroupID string
 	GroupRevision                         int64
 	HostID, ConnectionID, Endpoint        string
-	ResolveReview                         func(context.Context) (admission.Tier2LinkEnrollmentRef, *garmmanagement.Tier2DormantPoolLinker, tier2LinkGroupState, error)
+	ResolveReview                         func(context.Context) (admission.Tier2LinkEnrollmentRef, *garmmanagement.Tier2DormantPoolLinker, tier2LinkGroupState, int64, error)
 	Enrollment                            admission.Tier2LinkEnrollmentRef
 	CheckReview                           func(context.Context) error
 	Linker                                *garmmanagement.Tier2DormantPoolLinker
@@ -56,7 +56,7 @@ const (
 	tier2LinkGroupPolicyRequired tier2LinkGroupState = "policy_review_required"
 )
 
-type tier2LinkResolver func(context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, error)
+type tier2LinkResolver func(context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, int64, error)
 
 type tier2LinkTarget struct {
 	Tier2DormantLinkageTarget
@@ -89,9 +89,10 @@ type tier2LinkReceipt struct {
 // broker writes. Nothing is mounted by this constructor. The injected
 // authorization must require management access AND verified same origin.
 type Tier2DormantLinkage struct {
-	targets   map[string]*tier2LinkTarget
-	authorize func(*http.Request) (string, bool)
-	now       func() time.Time
+	dynamicStage bool
+	targets      map[string]*tier2LinkTarget
+	authorize    func(*http.Request) (string, bool)
+	now          func() time.Time
 }
 
 func NewTier2DormantLinkage(targets []Tier2DormantLinkageTarget, authorize func(*http.Request) (string, bool)) (*Tier2DormantLinkage, error) {
@@ -104,12 +105,12 @@ func NewTier2DormantLinkage(targets []Tier2DormantLinkageTarget, authorize func(
 		if t.ResolveReview == nil {
 			return nil
 		}
-		return func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, error) {
-			e, l, groupState, err := t.ResolveReview(ctx)
+		return func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, int64, error) {
+			e, l, groupState, revision, err := t.ResolveReview(ctx)
 			if l == nil {
-				return e, nil, "", err
+				return e, nil, "", 0, err
 			}
-			return e, l, groupState, err
+			return e, l, groupState, revision, err
 		}
 	})
 }
@@ -141,9 +142,9 @@ func newTier2DormantLinkage(targets []Tier2DormantLinkageTarget, authorize func(
 				return nil, ErrConfiguration
 			}
 			t.HostID, t.ConnectionID = t.Enrollment.HostID, t.Enrollment.ConnectionID
-			resolve = func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, error) {
+			resolve = func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, int64, error) {
 				err := t.CheckReview(ctx)
-				return t.Enrollment, b, "", err
+				return t.Enrollment, b, "", t.GroupRevision, err
 			}
 		}
 		h.targets[t.ID] = &tier2LinkTarget{Tier2DormantLinkageTarget: t, resolve: resolve}
@@ -276,8 +277,8 @@ func (h *Tier2DormantLinkage) Review(w http.ResponseWriter, r *http.Request) {
 	defer t.mu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), tier2LinkageOperation)
 	defer cancel()
-	enrollment, backend, groupState, err := t.resolve(ctx)
-	if err != nil || ctx.Err() != nil || backend == nil || !validTier2LinkEnrollment(enrollment) ||
+	enrollment, backend, groupState, revision, err := t.resolve(ctx)
+	if err != nil || ctx.Err() != nil || backend == nil || revision < 0 || !validTier2LinkEnrollment(enrollment) ||
 		enrollment.HostID != t.HostID || enrollment.ConnectionID != t.ConnectionID ||
 		(t.Endpoint != "" && groupState != tier2LinkGroupPresent && groupState != tier2LinkGroupPolicyRequired) {
 		tier2LinkUnavailable(w, err)
@@ -289,14 +290,14 @@ func (h *Tier2DormantLinkage) Review(w http.ResponseWriter, r *http.Request) {
 		tier2LinkUnavailable(w, err)
 		return
 	}
-	if t.pending.token == "" || !h.now().Before(t.pending.expires) || t.pending.req.Stock != pins || t.pending.req.Enrollment != enrollment || t.pending.groupState != groupState {
+	if t.pending.token == "" || !h.now().Before(t.pending.expires) || t.pending.req.Stock != pins || t.pending.req.Enrollment != enrollment || t.pending.groupState != groupState || t.pending.req.GroupPolicyRevision != revision {
 		var token [32]byte
 		if _, err = rand.Read(token[:]); err != nil {
 			tier2LinkUnavailable(w, err)
 			return
 		}
 		req := admission.Tier2DormantPoolLinkRequest{
-			GroupID: t.GroupID, GroupPolicyRevision: t.GroupRevision, Enrollment: enrollment, Stock: pins,
+			GroupID: t.GroupID, GroupPolicyRevision: revision, Enrollment: enrollment, Stock: pins,
 		}
 		req.RequestID = tier2LinkRequestID(t.Tier2DormantLinkageTarget, req)
 		t.pending = tier2LinkReview{groupState: groupState, token: hex.EncodeToString(token[:]), expires: h.now().Add(tier2LinkageTTL), req: req, backend: backend}

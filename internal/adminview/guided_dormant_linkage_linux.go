@@ -32,9 +32,10 @@ func (s GuidedDormantLinkageScope) Valid() bool {
 		admission.ValidOnboardingRequestID(s.GroupID) && s.GroupID != "00000000-0000-0000-0000-000000000000" && s.GroupRevision >= 0
 }
 
+type guidedStageReceiptResolver func(context.Context) (*garmmanagement.RepositoryPreactivationReviewer, garmmanagement.DisabledPoolStageScope, error)
+
 func (h *Handler) ConfigureGuidedDormantLinkage(scope GuidedDormantLinkageScope, endpoint, storagePool string) error {
-	if h == nil || !h.guidedOnboarding || !h.management || h.tier2Linkage != nil || !scope.Valid() ||
-		!admission.ValidConnectionEndpoint(endpoint) || !admission.ValidConnectionProject(storagePool) {
+	if h == nil {
 		return ErrConfiguration
 	}
 	journal, ok := h.garm.(*journalledGarm)
@@ -42,43 +43,76 @@ func (h *Handler) ConfigureGuidedDormantLinkage(scope GuidedDormantLinkageScope,
 		return ErrConfiguration
 	}
 	stage := *journal.stageReview
-	authorize := func(r *http.Request) (string, bool) {
-		return scope.Actor, h.management && adminAuthenticated(r, h.writeHash) && sameOrigin(r)
+	return h.configureGuidedDormantLinkage(scope, endpoint, storagePool, false, func(context.Context) (*garmmanagement.RepositoryPreactivationReviewer, garmmanagement.DisabledPoolStageScope, error) {
+		return journal.preactivation, stage, nil
+	})
+}
+
+// ConfigureGuidedDormantLinkageFromStage resolves only the independently
+// journaled original stage receipt. It needs no preconfigured pool UUID or
+// static pool reviewer; each operation still observes the current stock pool.
+func (h *Handler) ConfigureGuidedDormantLinkageFromStage(scope GuidedDormantLinkageScope, endpoint, storagePool, originRequestID string, stager *garmmanagement.ReviewedTier2StockStager) error {
+	if stager == nil || !admission.ValidOnboardingRequestID(originRequestID) {
+		return ErrConfiguration
 	}
-	resolve := func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, *garmmanagement.Tier2DormantPoolLinker, tier2LinkGroupState, error) {
+	return h.configureGuidedDormantLinkage(scope, endpoint, storagePool, true, stager.PreactivationForReceipt)
+}
+
+func (h *Handler) configureGuidedDormantLinkage(scope GuidedDormantLinkageScope, endpoint, storagePool string, dynamic bool, stageReceipt guidedStageReceiptResolver) error {
+	if h == nil || h.store == nil || !h.guidedOnboarding || !h.management || h.garmWrites ||
+		h.tier2Linkage != nil || (h.tier2DormantGroup != nil && h.tier2DormantGroup.dynamicStage != dynamic) || !scope.Valid() ||
+		!admission.ValidConnectionEndpoint(endpoint) || !admission.ValidConnectionProject(storagePool) || stageReceipt == nil {
+		return ErrConfiguration
+	}
+	authorize := func(r *http.Request) (string, bool) {
+		return scope.Actor, h.management && adminAuthenticated(r, h.writeHash) && (!dynamic || r.Header.Get("Origin") != "") && sameOrigin(r)
+	}
+	resolve := func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, *garmmanagement.Tier2DormantPoolLinker, tier2LinkGroupState, int64, error) {
 		var empty admission.Tier2LinkEnrollmentRef
 		e, err := h.store.ActiveConnectedHostEnrollment(ctx, scope.HostID)
 		if err != nil || e.ConnectionID != scope.ConnectionID || e.StoragePool != storagePool {
-			return empty, nil, "", admission.ErrTier2LinkManual
+			return empty, nil, "", 0, admission.ErrTier2LinkManual
 		}
 		c, err := h.store.Connection(ctx, e.ConnectionID)
 		if err != nil || c.State != "approved" || c.Project != scope.Project || c.Endpoint != endpoint ||
 			c.CredentialRef != scope.CredentialRef || c.Revision != e.ConnectionRevision {
-			return empty, nil, "", admission.ErrTier2LinkConflict
+			return empty, nil, "", 0, admission.ErrTier2LinkConflict
 		}
 		ref := admission.Tier2LinkEnrollmentRef{
 			ID: e.ID, HostID: e.HostID, ReviewID: e.ReviewID, ReviewRevision: e.ReviewRevision,
 			ConnectionID: e.ConnectionID, ConnectionRevision: e.ConnectionRevision,
 			OriginSHA256: e.OriginSHA256, ScopeSHA256: e.ScopeSHA256, DaemonSPKISHA256: e.DaemonSPKISHA256,
 		}
+		reviewer, stage, err := stageReceipt(ctx)
+		if err != nil || reviewer == nil || ctx.Err() != nil || !stage.Valid() {
+			return empty, nil, "", 0, admission.ErrTier2LinkManual
+		}
+		revision := scope.GroupRevision
+		if dynamic {
+			state, err := h.store.ReadBrokerGrantState(ctx)
+			if err != nil || state.Config.Hosts[scope.HostID].Mode != "disabled" {
+				return empty, nil, "", 0, admission.ErrTier2LinkConflict
+			}
+			revision = state.Policy.Revision
+		}
 		review := admission.Tier2DormantPoolLinkRequest{
-			Enrollment: ref, GroupID: scope.GroupID, GroupPolicyRevision: scope.GroupRevision,
+			Enrollment: ref, GroupID: scope.GroupID, GroupPolicyRevision: revision,
 			Stock: admission.Tier2LinkStockPins{RepositoryID: stage.RepositoryID, PoolID: stage.PoolID},
 		}
 		needsPolicyReview, err := h.store.CheckTier2DormantPoolLinkReview(ctx, review, scope.Project)
 		if err != nil {
-			return empty, nil, "", err
+			return empty, nil, "", 0, err
 		}
 		groupState := tier2LinkGroupPresent
 		if needsPolicyReview {
 			groupState = tier2LinkGroupPolicyRequired
 		}
-		linker, err := garmmanagement.NewTier2DormantPoolLinker(h.store, journal.preactivation,
+		linker, err := garmmanagement.NewTier2DormantPoolLinker(h.store, reviewer,
 			admission.LookupTier2LinkEnrollment, ref, scope.Provider)
 		if err != nil {
-			return empty, nil, "", err
+			return empty, nil, "", 0, err
 		}
-		return ref, linker, groupState, nil
+		return ref, linker, groupState, revision, nil
 	}
 	linkage, err := NewTier2DormantLinkage([]Tier2DormantLinkageTarget{{
 		ID: scope.TargetID, HostID: scope.HostID, ConnectionID: scope.ConnectionID, Endpoint: endpoint,
@@ -88,6 +122,7 @@ func (h *Handler) ConfigureGuidedDormantLinkage(scope GuidedDormantLinkageScope,
 	if err != nil {
 		return err
 	}
+	linkage.dynamicStage = dynamic
 	h.tier2Linkage = linkage
 	h.tier2LinkageTarget = scope.TargetID
 	return nil

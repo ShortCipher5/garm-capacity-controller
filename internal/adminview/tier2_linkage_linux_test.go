@@ -194,8 +194,8 @@ func TestTier2DormantLinkageDynamicPinsConfirmationWithoutResolvingAgain(t *test
 	target.Enrollment = admission.Tier2LinkEnrollmentRef{}
 	target.CheckReview = nil
 	// Production constructor can mount before any enrollment exists.
-	target.ResolveReview = func(context.Context) (admission.Tier2LinkEnrollmentRef, *garmmanagement.Tier2DormantPoolLinker, tier2LinkGroupState, error) {
-		return admission.Tier2LinkEnrollmentRef{}, nil, "", admission.ErrTier2LinkManual
+	target.ResolveReview = func(context.Context) (admission.Tier2LinkEnrollmentRef, *garmmanagement.Tier2DormantPoolLinker, tier2LinkGroupState, int64, error) {
+		return admission.Tier2LinkEnrollmentRef{}, nil, "", 0, admission.ErrTier2LinkManual
 	}
 	mounted, err := NewTier2DormantLinkage([]Tier2DormantLinkageTarget{target}, testLinkAuth)
 	if err != nil {
@@ -217,9 +217,9 @@ func TestTier2DormantLinkageDynamicPinsConfirmationWithoutResolvingAgain(t *test
 	backend := first
 	resolved := 0
 	h, err := newTier2DormantLinkage([]Tier2DormantLinkageTarget{target}, testLinkAuth, nil, func(Tier2DormantLinkageTarget) tier2LinkResolver {
-		return func(context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, error) {
+		return func(context.Context) (admission.Tier2LinkEnrollmentRef, tier2LinkBackend, tier2LinkGroupState, int64, error) {
 			resolved++
-			return current, backend, tier2LinkGroupPolicyRequired, nil
+			return current, backend, tier2LinkGroupPolicyRequired, target.GroupRevision + 1, nil
 		}
 	})
 	if err != nil {
@@ -241,7 +241,7 @@ func TestTier2DormantLinkageDynamicPinsConfirmationWithoutResolvingAgain(t *test
 	token := linkToken(t, subject)
 	var reviewed map[string]any
 	if err := json.Unmarshal(subject.Body.Bytes(), &reviewed); err != nil || reviewed["host_id"] != original.HostID || reviewed["endpoint"] != target.Endpoint ||
-		reviewed["group_membership"] != string(tier2LinkGroupPolicyRequired) || reviewed["group_policy_revision"] != float64(target.GroupRevision) {
+		reviewed["group_membership"] != string(tier2LinkGroupPolicyRequired) || reviewed["group_policy_revision"] != float64(target.GroupRevision+1) {
 		t.Fatalf("wrong reviewed enrollment subject: %s, %v", subject.Body, err)
 	}
 	current.ID = strings.Repeat("b", 64)

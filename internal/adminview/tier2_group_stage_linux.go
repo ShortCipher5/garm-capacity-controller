@@ -34,12 +34,13 @@ type tier2DormantGroupReview struct {
 }
 
 type tier2DormantGroupControl struct {
-	scope   GuidedDormantLinkageScope
-	resolve func(context.Context) (tier2DormantGroupReview, error)
-	receipt tier2DormantGroupReceiptReader
-	now     func() time.Time
-	mu      sync.Mutex
-	pending tier2DormantGroupReview
+	dynamicStage bool
+	scope        GuidedDormantLinkageScope
+	resolve      func(context.Context) (tier2DormantGroupReview, error)
+	receipt      tier2DormantGroupReceiptReader
+	now          func() time.Time
+	mu           sync.Mutex
+	pending      tier2DormantGroupReview
 }
 
 // ConfigureReviewedTier2DormantGroup is startup-only. The server resolves
@@ -92,8 +93,44 @@ func (h *Handler) ConfigureGuidedDormantGroup(scope GuidedDormantLinkageScope, s
 		exact.PoolID != journal.stageReview.PoolID || exact.ForgeEndpoint != journal.stageReview.ForgeEndpoint {
 		return ErrConfiguration
 	}
-	return h.ConfigureReviewedTier2DormantGroup(scope, func(ctx context.Context) (admission.Tier2DormantPoolLink, admission.Tier2DormantGroupMembershipRequest, *garmmanagement.Tier2DormantPoolLinker, error) {
+	return h.configureGuidedDormantGroupWithStage(scope, storagePool, false, func(context.Context) (*garmmanagement.RepositoryPreactivationReviewer, admission.Tier2DormantGroupScope, error) {
+		return journal.preactivation, exact, nil
+	})
+}
+
+// ConfigureGuidedDormantGroupFromStage binds an independent inert membership
+// workflow to the local original stock-stage receipt. It never infers a pool
+// ID from a browser request, current fleet listing, or deployment file edit.
+func (h *Handler) ConfigureGuidedDormantGroupFromStage(scope GuidedDormantLinkageScope, endpoint, storagePool, originRequestID string, stager *garmmanagement.ReviewedTier2StockStager) error {
+	if stager == nil || !scope.Valid() || !admission.ValidConnectionEndpoint(endpoint) ||
+		!admission.ValidConnectionProject(storagePool) || !admission.ValidOnboardingRequestID(originRequestID) {
+		return ErrConfiguration
+	}
+	return h.configureGuidedDormantGroupWithStage(scope, storagePool, true, func(ctx context.Context) (*garmmanagement.RepositoryPreactivationReviewer, admission.Tier2DormantGroupScope, error) {
+		reviewer, stage, err := stager.PreactivationForReceipt(ctx)
+		if err != nil || reviewer == nil || ctx.Err() != nil || !stage.Valid() {
+			return nil, admission.Tier2DormantGroupScope{}, admission.ErrTier2LinkConflict
+		}
+		return reviewer, admission.Tier2DormantGroupScope{
+			Actor: scope.Actor, HostID: scope.HostID, ConnectionID: scope.ConnectionID, GroupID: scope.GroupID,
+			RegistrationID: originRequestID, StageID: stage.RequestID, RepositoryID: stage.RepositoryID, PoolID: stage.PoolID,
+			ProviderName: scope.Provider, ForgeEndpoint: stage.ForgeEndpoint, ExpectedEndpoint: endpoint, ExpectedProject: scope.Project,
+		}, nil
+	})
+}
+
+type guidedGroupScopeResolver func(context.Context) (*garmmanagement.RepositoryPreactivationReviewer, admission.Tier2DormantGroupScope, error)
+
+func (h *Handler) configureGuidedDormantGroupWithStage(scope GuidedDormantLinkageScope, storagePool string, dynamic bool, stageScope guidedGroupScopeResolver) error {
+	if h == nil || h.store == nil || (h.tier2Linkage != nil && h.tier2Linkage.dynamicStage != dynamic) || stageScope == nil {
+		return ErrConfiguration
+	}
+	err := h.ConfigureReviewedTier2DormantGroup(scope, func(ctx context.Context) (admission.Tier2DormantPoolLink, admission.Tier2DormantGroupMembershipRequest, *garmmanagement.Tier2DormantPoolLinker, error) {
 		var none admission.Tier2DormantGroupMembershipRequest
+		reviewer, exact, err := stageScope(ctx)
+		if err != nil || reviewer == nil || ctx.Err() != nil {
+			return admission.Tier2DormantPoolLink{}, none, nil, admission.ErrTier2LinkConflict
+		}
 		link, found, err := h.store.ResolveTier2DormantGroupOriginal(ctx, exact)
 		if err != nil || !found {
 			return link, none, nil, admission.ErrTier2LinkConflict
@@ -121,11 +158,21 @@ func (h *Handler) ConfigureGuidedDormantGroup(scope GuidedDormantLinkageScope, s
 		if _, err := h.store.CheckTier2DormantPoolLinkReview(ctx, check, scope.Project); err != nil {
 			return link, none, nil, err
 		}
-		linker, err := garmmanagement.NewTier2DormantPoolLinker(h.store, journal.preactivation, admission.LookupTier2LinkEnrollment, ref, scope.Provider)
+		linker, err := garmmanagement.NewTier2DormantPoolLinker(h.store, reviewer, admission.LookupTier2LinkEnrollment, ref, scope.Provider)
 		return link, admission.Tier2DormantGroupMembershipRequest{Link: link.Request, ExpectedProject: scope.Project, ExpectedGroupRevision: state.Policy.Revision}, linker, err
 	}, func(ctx context.Context) (admission.Tier2DormantGroupMembership, bool, error) {
+		// Dynamic scope resolution is a local immutable receipt read. Do not
+		// call the returned reviewer here: historical status never reads stock.
+		_, exact, err := stageScope(ctx)
+		if err != nil || ctx.Err() != nil {
+			return admission.Tier2DormantGroupMembership{}, false, admission.ErrTier2LinkConflict
+		}
 		return h.store.ResolveTier2DormantGroupHistory(ctx, exact)
 	})
+	if err == nil {
+		h.tier2DormantGroup.dynamicStage = dynamic
+	}
+	return err
 }
 
 func groupStageMatches(scope GuidedDormantLinkageScope, in admission.Tier2DormantGroupMembershipRequest) bool {
