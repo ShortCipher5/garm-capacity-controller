@@ -230,3 +230,33 @@ func TestRemovingAllDynamicTargetsInvalidatesExistingReviews(t *testing.T) {
 		t.Fatal("removed runtime policy left review current", err)
 	}
 }
+
+func TestOnboardingDynamicStoragePoolIsDeploymentOwned(t *testing.T) {
+	fixture := testsupport.Identity(t, "disposable-guided-onboarding-daemon")
+	raw, err := os.ReadFile(fixture.Configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var transport struct {
+		Endpoint string               `json:"endpoint"`
+		TLS      securefiles.TLSFiles `json:"tls"`
+	}
+	if json.Unmarshal(raw, &transport) != nil {
+		t.Fatal("fixture configuration")
+	}
+	base := onboardingProfileConfiguration{Endpoint: transport.Endpoint, Project: "runners", TLS: transport.TLS}
+	for _, tc := range []struct {
+		pool string
+		ok   bool
+	}{{"", true}, {"reviewed-runners", true}, {"untrusted/alternate", false}} {
+		p := base
+		p.StoragePool = tc.pool
+		client, err := onboardingDynamicClient(p)
+		if (err == nil) != tc.ok {
+			t.Fatalf("pool %q: accepted=%v want %v", tc.pool, err == nil, tc.ok)
+		}
+		if client != nil {
+			client.Close()
+		}
+	}
+}

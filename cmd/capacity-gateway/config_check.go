@@ -442,21 +442,17 @@ func checkStaticConfig(c configuration, provision bool) error {
 			return fail()
 		}
 		for id, p := range a.IncusOnboarding.Targets {
-			if p.TrustFromSetup != "" || p.VerifiedServerName != "" || !admission.ValidOnboardingProfileID(id) || !admission.ValidConnectionEndpoint(p.Endpoint) {
+			if !admission.ValidOnboardingProfileID(id) {
 				return fail()
 			}
-			trust, e := onboardingTLS(p)
-			if e != nil {
-				return fail()
-			}
-			ic, e := incusapi.New(p.Endpoint, p.Project, trust)
+			ic, e := onboardingDynamicClient(p)
 			if e != nil {
 				return fail()
 			}
 			ic.Close()
 		}
 		for id, p := range a.IncusOnboarding.Profiles {
-			if !admission.ValidOnboardingProfileID(id) {
+			if !admission.ValidOnboardingProfileID(id) || p.StoragePool != "" {
 				return fail()
 			}
 			if p.TrustFromSetup != "" {
