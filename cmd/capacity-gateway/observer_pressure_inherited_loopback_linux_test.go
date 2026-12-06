@@ -55,6 +55,8 @@ func runInheritedPressureLoopbackFixture(t *testing.T, addr, dir string) {
 	defer stop()
 	bundle.authority = owner
 	config, _ := observerPressureLoopbackConfigFixture(t, addr)
+	config.Stock.Providers = []string{"fixture-provider"}
+	config.Stock.Repositories = []string{"fixture/repo"}
 	proof := combinedObserverPressureApprovalFixture(t, config)
 	bundle.reservations = combinedObserverPressureReservationsFixture(t, proof)
 	body, err := json.Marshal(config)
