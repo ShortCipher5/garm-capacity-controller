@@ -17,6 +17,12 @@
  * from a wire request. A future launcher supplies a bounded boot deadline.
  */
 #define GARM_STATUS_MAX (64U * 1024U * 1024U)
+/* Matches verifiedBridgePackageMaxSize and bridgeDPKGWorkerRequestSeals. */
+#define GARM_ARCHIVE_MAX (64U * 1024U * 1024U)
+#ifndef F_SEAL_EXEC
+#define F_SEAL_EXEC 0x0020
+#endif
+#define GARM_ARCHIVE_SEALS (F_SEAL_EXEC | F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)
 
 static bool
 live(uint64_t deadline)
@@ -219,4 +225,68 @@ garm_bridge_prestate_identity_held(const struct garm_bridge_prestate *e)
 {
     struct stat root;
     return identity(e, &root) && live(e->boot_deadline_ns) ? 0 : ESTALE;
+}
+
+static bool
+same_inode(const struct stat *a, const struct stat *b)
+{
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+
+static bool
+archive_state(const struct garm_bridge_prestate *e, const struct garm_bridge_archive *a,
+              struct stat *st)
+{
+    struct stat db, triggers;
+    if (!e || !a || a->fd < 0 || a->size == 0 || a->size > GARM_ARCHIVE_MAX ||
+        !live(e->boot_deadline_ns) || fstat(a->fd, st) != 0 || !S_ISREG(st->st_mode) ||
+        st->st_size <= 0 || (uint64_t)st->st_size != a->size || st->st_nlink != 0 ||
+        (st->st_mode & 0111) || st->st_uid != e->uid ||
+        fstat(e->db_lock, &db) != 0 || fstat(e->triggers_lock, &triggers) != 0 ||
+        same_inode(st, &db) || same_inode(st, &triggers))
+        return false;
+    int flags = fcntl(a->fd, F_GETFL);
+    if (flags < 0 || (flags & (O_ACCMODE | O_PATH)) != O_RDONLY ||
+        fcntl(a->fd, F_GET_SEALS) != GARM_ARCHIVE_SEALS)
+        return false;
+    return live(e->boot_deadline_ns);
+}
+
+int
+garm_bridge_archive_identity_held(const struct garm_bridge_prestate *e,
+                                  const struct garm_bridge_archive *a,
+                                  const struct stat *identity)
+{
+    struct stat current;
+    return identity && archive_state(e, a, &current) && stable(identity, &current) ? 0 : ESTALE;
+}
+
+int
+garm_bridge_archive_verify(const struct garm_bridge_prestate *e,
+                            const struct garm_bridge_archive *a,
+                            struct stat *identity)
+{
+    struct stat first;
+    if (!identity || !archive_state(e, a, &first))
+        return EINVAL;
+    EVP_MD_CTX *md = EVP_MD_CTX_new();
+    bool ok = md && EVP_DigestInit_ex(md, EVP_sha256(), NULL) == 1;
+    unsigned char buffer[16384], digest[GARM_BRIDGE_SHA256_LEN];
+    unsigned int len = 0;
+    for (off_t at = 0; ok && at < first.st_size;) {
+        size_t count = (size_t)(first.st_size - at);
+        if (count > sizeof(buffer))
+            count = sizeof(buffer);
+        ok = live(e->boot_deadline_ns) && pread(a->fd, buffer, count, at) == (ssize_t)count &&
+             EVP_DigestUpdate(md, buffer, count) == 1;
+        at += (off_t)count;
+    }
+    ok = ok && EVP_DigestFinal_ex(md, digest, &len) == 1 && len == sizeof(digest) &&
+         CRYPTO_memcmp(digest, a->sha256, sizeof(digest)) == 0 &&
+         garm_bridge_archive_identity_held(e, a, &first) == 0;
+    EVP_MD_CTX_free(md);
+    if (!ok)
+        return ESTALE;
+    *identity = first;
+    return 0;
 }

@@ -8,6 +8,17 @@ refuses generic CLI use before config/hooks and refuses generic native database
 and trigger opens, including reads.
 No production binary or enabling instructions are supplied.
 
+The native handoff requires the launcher's exact reviewed archive size and
+SHA-256, and borrows only a fully sealed, non-executable, anonymous read-only
+descriptor. It applies the same fixed 64 MiB limit and exact seal set as the Go
+package review, hashes with positional reads under both retained locks and
+the monotonic boot deadline, and refuses to call the continuation on any
+mismatch. It does not search a package path, reopen or close the borrowed
+descriptor, or change its offset. The fixture receives the same descriptor;
+the guard checks its identity again before releasing either lock. This
+validates custody of approved bytes, not Debian format, script/trigger
+closure, or the effect of installing them.
+
 On Linux, the guard uses the exact whole-file traditional POSIX write locks
 used by the pinned dpkg source. The future dedicated caller must provide
 protected, independently pinned target descriptors and run with no earlier
@@ -30,7 +41,10 @@ sections into a guard fixture. The exact patched native db and trigger slots
 borrow the originally held descriptors while one compile-time, nonmutating
 callback runs. Nested custody and use from a different PID refuse; a separate
 process sees both original locks inside the callback, and both are released
-after a normal return or refusal. The fixture invokes only the stage-abort
+after a normal return or refusal. The fixture also gives it sealed synthetic
+bytes rather than a real package, rejects a wrong digest/size, unsealed or
+writable descriptors and a native lock alias, and detects even a same-content
+replacement descriptor at handoff return. The fixture invokes only the stage-abort
 branches of the generic source APIs, demonstrating no generic lock create,
 config recovery or trigger discovery can substitute for adoption. Run
 `sh check-fixture.sh /path/to/dpkg_1.22.22.tar.xz` from this directory or any
