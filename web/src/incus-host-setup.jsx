@@ -262,11 +262,11 @@ function DormantLinkage({target, blocked, attempt, onAttempt}) {
 }
 
 function readBridgePlan(plan, target, startedAt) {
-  if (!startedAt || plan?.target_id!==target.target_id || plan.package!=="dnsmasq-base" ||
+  if (!startedAt || plan?.target_id!==target.target_id || plan.package!=="dnsmasq-base" || plan.architecture!=="amd64" ||
       !validDebianVersion(plan.version) || !validReviewDigest(plan.digest)) return null;
   const expiresAt=linkUTC(plan.expires_at), receivedAt=readBridgePreviewClock();
   if (!Number.isFinite(expiresAt)) return null;
-  const review={ target, version:plan.version, digest:plan.digest, expiresAt, startedAt, receivedAt,
+  const review={ target, version:plan.version, architecture:plan.architecture, digest:plan.digest, expiresAt, startedAt, receivedAt,
     remainingMs:Math.min(expiresAt-startedAt.wall,120000) };
   return bridgePreviewRemaining(review,receivedAt,startedAt)>0 ? review : null;
 }
@@ -279,7 +279,7 @@ function BridgePackage({target, plan, busy, blocked, status, approved, onApprove
     <p>This separately reviewed change installs only the exact Debian <code>dnsmasq-base</code> package. It does not initialize Incus, enroll a host or enable placement. Re-enter the Incus setup token for each request.</p>
     <button type="button" disabled={busy||blocked||Boolean(status)} onClick={()=>onSend("bridge_review")}>Review bridge package</button>
     {current&&<>
-      <p>Package awaiting approval: <code>dnsmasq-base {current.version}</code> for <code>{target.target_id}</code>. Nothing was installed. Review expires at <time dateTime={new Date(current.expiresAt).toISOString()}>{new Date(current.expiresAt).toLocaleTimeString()}</time>.</p>
+      <p>Package awaiting approval: <code>dnsmasq-base {current.version} ({current.architecture})</code> for <code>{target.target_id}</code>. Nothing was installed. Review expires at <time dateTime={new Date(current.expiresAt).toISOString()}>{new Date(current.expiresAt).toLocaleTimeString()}</time>.</p>
       <label><input type="checkbox" checked={approved} disabled={busy} onChange={e=>onApprove(e.target.checked)}/> I approve installing only this bridge package on the pinned target.</label>
       <button type="button" disabled={busy||!approved} onClick={()=>onSend("bridge_apply")}>Install reviewed bridge package</button>
     </>}
