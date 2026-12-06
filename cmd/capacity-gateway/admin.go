@@ -95,7 +95,7 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 		}
 		return nil, noop, nil
 	}
-	if !nativeRegistrationModeAllowed(config) {
+	if !nativeRegistrationModeAllowed(config) || !validGuidedDormantLinkage(config) {
 		return nil, noop, adminview.ErrConfiguration
 	}
 	host, _, err := net.SplitHostPort(config.Listen)
@@ -262,6 +262,12 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 			if err := handler.EnableGuidedOnboarding(context.Background()); err != nil {
 				cleanup()
 				return nil, noop, err
+			}
+			if scope := config.IncusOnboarding.DormantLinkage; scope != nil {
+				if err := handler.ConfigureGuidedDormantLinkage(*scope); err != nil {
+					cleanup()
+					return nil, noop, err
+				}
 			}
 		}
 	} else if config.EnableExperimentalOnboardingProbes || (config.IncusOnboarding != nil && config.IncusOnboarding.GuidedEnrollment) {

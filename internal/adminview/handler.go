@@ -133,6 +133,7 @@ type Handler struct {
 	onboarding                  *onboarding.Manager
 	onboardingProbe             bool
 	guidedOnboarding            bool
+	tier2Linkage                *Tier2DormantLinkage
 	onboardingHash              [32]byte
 	runnerDiskHealth            RunnerDiskHealthSource
 	ciHealth                    atomic.Pointer[CIHealthSnapshot]
@@ -246,6 +247,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/admin/api/v1/inventory-key-rotation" {
 		h.serveManagedRotation(w, r)
+		return
+	}
+	if r.URL.Path == "/admin/api/v1/incus-setup/link/review" || r.URL.Path == "/admin/api/v1/incus-setup/link/confirm" {
+		h.serveGuidedDormantLinkage(w, r, r.URL.Path == "/admin/api/v1/incus-setup/link/confirm")
 		return
 	}
 	if r.URL.Path == "/admin/api/v1/incus-setup" {

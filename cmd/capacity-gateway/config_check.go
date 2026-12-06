@@ -437,6 +437,9 @@ func checkStaticConfig(c configuration, provision bool) error {
 	if a.EnableExperimentalOnboardingProbes && a.IncusOnboarding == nil {
 		return fail()
 	}
+	if !validGuidedDormantLinkage(a) {
+		return fail()
+	}
 	if a.IncusOnboarding != nil {
 		if a.IncusOnboarding.GuidedEnrollment && (!a.EnableExperimentalManagement || !a.EnableExperimentalOnboardingProbes || len(a.IncusOnboarding.Targets) == 0) {
 			return fail()

@@ -24,6 +24,7 @@ type onboardingProfileConfiguration struct {
 }
 type onboardingConfiguration struct {
 	GuidedEnrollment bool                                      `json:"guided_host_enrollment,omitempty"`
+	DormantLinkage   *adminview.GuidedDormantLinkageScope      `json:"dormant_pool_linkage,omitempty"`
 	Targets          map[string]onboardingProfileConfiguration `json:"connection_targets,omitempty"`
 	Profiles         map[string]onboardingProfileConfiguration `json:"profiles"`
 }
