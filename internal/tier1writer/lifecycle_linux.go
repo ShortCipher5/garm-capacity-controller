@@ -76,8 +76,9 @@ type GatewayDeleteRequest struct {
 
 type GatewayDeleteResponse struct {
 	MutationReceipt
-	Receipt       gateway.DeletionReceipt          `json:"receipt"`
-	BlockedReason gateway.NativeStockBlockedReason `json:"blocked_reason,omitempty"`
+	Receipt        gateway.DeletionReceipt          `json:"receipt"`
+	BlockedReason  gateway.NativeStockBlockedReason `json:"blocked_reason,omitempty"`
+	OperatorAction string                           `json:"operator_action,omitempty"`
 }
 
 type ownerClaimExecReq struct {
@@ -447,6 +448,7 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 			writeJSON(w, http.StatusConflict, GatewayDeleteResponse{
 				MutationReceipt: MutationReceipt{OperationID: req.OperationID, Generation: req.Generation},
 				BlockedReason:   blocked,
+				OperatorAction:  blocked.OperatorAction(),
 			})
 			return true
 		}

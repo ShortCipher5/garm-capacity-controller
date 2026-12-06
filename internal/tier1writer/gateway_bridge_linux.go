@@ -127,7 +127,7 @@ func (b *GatewayStockBridge) DeleteStockProviderWithReason(ctx context.Context, 
 	resp, err := b.client.DeleteStockProviderWithReason(ctx, opID, gen, rawHandle, authority)
 	if err != nil {
 		reason := resp.BlockedReason
-		if reason == "" {
+		if reason.OperatorAction() == "" {
 			if errors.Is(err, ErrFenced) || errors.Is(err, ErrConflict) {
 				reason = gateway.NativeStockBlockedOwnerFence
 			} else {

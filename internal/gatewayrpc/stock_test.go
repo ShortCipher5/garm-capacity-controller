@@ -1,6 +1,7 @@
 package gatewayrpc
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,9 +13,68 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
 	common "github.com/cloudbase/garm-provider-common/params"
 )
+
+type blockedStockService struct {
+	NativeStockService
+	authority admission.StockProviderAuthority
+}
+
+func (s blockedStockService) AuthorizesStockAuthority(authority admission.StockProviderAuthority) bool {
+	return authority == s.authority
+}
+
+func (s blockedStockService) DeleteStockProviderWithReason(context.Context, string, admission.StockProviderAuthority) (gateway.DeletionReceipt, gateway.NativeStockBlockedReason, error) {
+	return gateway.DeletionReceipt{}, gateway.NativeStockBlockedPhysicalProof, gateway.ErrUnavailable
+}
+
+func TestGuardedStockDeleteReportsHeldReasonWithoutAcknowledgingRelease(t *testing.T) {
+	var handler *StockHandler
+	server, credentials, _ := rpcTLSRolesFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handler.ServeHTTP(w, r) }))
+	fingerprint := sha256.Sum256(credentials.Certificates[0].Certificate[0])
+	stock := blockedStockService{authority: admission.StockProviderAuthority{
+		Controller: "controller", PoolID: "pool", ProviderName: "stock", ClientFingerprint: hex.EncodeToString(fingerprint[:]),
+	}}
+	var err error
+	handler, err = NewStandaloneActiveNativeStockHandler(stock, []StockScope{{
+		Controller: stock.authority.Controller, PoolID: stock.authority.PoolID,
+		ProviderName: stock.authority.ProviderName, ClientFingerprint: stock.authority.ClientFingerprint,
+	}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewClient(server.URL, credentials)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	handle, err := stockhandle.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(NativeStockDeletionRequest{Controller: stock.authority.Controller, PoolID: stock.authority.PoolID, Handle: handle.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+NativeStockDeletePath, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.http.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var result nativeStockDeleteBlocked
+	if err := Decode(resp.Body, &result); err != nil || resp.StatusCode != http.StatusServiceUnavailable ||
+		result.BlockedReason != gateway.NativeStockBlockedPhysicalProof || result.OperatorAction != result.BlockedReason.OperatorAction() || result.OperatorAction == "" {
+		t.Fatalf("bad guarded hold response: status=%d reason=%q err=%v", resp.StatusCode, result.BlockedReason, err)
+	}
+}
 
 func TestStockSeparateLeafAndExactPoolWire(t *testing.T) {
 	f, b, store := facadeStore(t)

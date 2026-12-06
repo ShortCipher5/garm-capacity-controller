@@ -24,13 +24,37 @@ const (
 	NativeStockBlockedReplacement     NativeStockBlockedReason = "blocked_same_name_replacement_or_identity_drift"
 	NativeStockBlockedUnqualifiedDisk NativeStockBlockedReason = "blocked_unqualified_storage_backend"
 	NativeStockBlockedPhysicalProof   NativeStockBlockedReason = "blocked_awaiting_zfs_physical_retirement_proof"
+	NativeStockBlockedReconciliation  NativeStockBlockedReason = "blocked_controller_reconciliation_required"
 )
+
+// OperatorAction supplies fixed guidance suitable for the authenticated stock
+// response. Unknown remote codes have no displayable text.
+func (reason NativeStockBlockedReason) OperatorAction() string {
+	switch reason {
+	case NativeStockBlockedNameFallback:
+		return "Recover the opaque handle from the exact original allocation."
+	case NativeStockBlockedOwnerFence:
+		return "Keep the charge and reconcile the original owner generation and independent custody before resuming writes."
+	case NativeStockBlockedBusyJob, NativeStockBlockedUndrained:
+		return "Keep the charge until the original runner has authenticated job completion and drain evidence."
+	case NativeStockBlockedReplacement:
+		return "Keep the charge and reconcile the original allocation by its permit and physical identity. Leave the replacement untouched."
+	case NativeStockBlockedUnqualifiedDisk:
+		return "Keep the charge and review the allocation's ZFS qualification with the owner."
+	case NativeStockBlockedPhysicalProof:
+		return "Keep the charge and read back the original accepted DELETE and fresh ZFS retirement proof from the owner."
+	case NativeStockBlockedReconciliation:
+		return "Keep the charge. Establish a fresh durable reconciliation barrier before collecting complete authoritative inventory."
+	default:
+		return ""
+	}
+}
 
 func classifyGuardedLifecycleError(err error) NativeStockBlockedReason {
 	switch {
 	case err == nil:
 		return NativeStockNotBlocked
-	case errors.Is(err, admission.ErrNativeOwnerFence):
+	case errors.Is(err, admission.ErrNativeOwnerFence), errors.Is(err, admission.ErrTier1NotActivated):
 		return NativeStockBlockedOwnerFence
 	case errors.Is(err, admission.ErrRunnerBusy):
 		return NativeStockBlockedBusyJob
@@ -40,6 +64,8 @@ func classifyGuardedLifecycleError(err error) NativeStockBlockedReason {
 		return NativeStockBlockedUnqualifiedDisk
 	case errors.Is(err, admission.ErrStockDeleteIdentity):
 		return NativeStockBlockedReplacement
+	case errors.Is(err, admission.ErrReconciliation):
+		return NativeStockBlockedReconciliation
 	default:
 		return NativeStockBlockedPhysicalProof
 	}

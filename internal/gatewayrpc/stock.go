@@ -58,7 +58,13 @@ type NativeStockService interface {
 	CreateStockProvider(ctx context.Context, b common.BootstrapInstance, authority admission.StockProviderAuthority) (common.ProviderInstance, error)
 	GetStockProvider(ctx context.Context, rawHandle string, authority admission.StockProviderAuthority) (common.ProviderInstance, error)
 	ListStockProvider(ctx context.Context, authority admission.StockProviderAuthority) ([]common.ProviderInstance, error)
-	DeleteStockProvider(ctx context.Context, rawHandle string, authority admission.StockProviderAuthority) (gateway.DeletionReceipt, error)
+	DeleteStockProviderWithReason(ctx context.Context, rawHandle string, authority admission.StockProviderAuthority) (gateway.DeletionReceipt, gateway.NativeStockBlockedReason, error)
+}
+
+type nativeStockDeleteBlocked struct {
+	Error          string                           `json:"error"`
+	BlockedReason  gateway.NativeStockBlockedReason `json:"blocked_reason"`
+	OperatorAction string                           `json:"operator_action"`
 }
 
 type StockHandler struct {
@@ -315,9 +321,17 @@ func (h *StockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				fail(http.StatusBadRequest)
 				return
 			}
-			receipt, err := h.native.DeleteStockProvider(r.Context(), req.Handle, authority)
+			receipt, blocked, err := h.native.DeleteStockProviderWithReason(r.Context(), req.Handle, authority)
 			if err != nil {
-				fail(http.StatusServiceUnavailable)
+				action := blocked.OperatorAction()
+				if action == "" {
+					fail(http.StatusServiceUnavailable)
+					return
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(nativeStockDeleteBlocked{
+					Error: "stock provider outcome unavailable", BlockedReason: blocked, OperatorAction: action,
+				})
 				return
 			}
 			response := DeletionResponse{Name: req.Handle, PoolID: req.PoolID, Outcome: string(receipt.Outcome)}
