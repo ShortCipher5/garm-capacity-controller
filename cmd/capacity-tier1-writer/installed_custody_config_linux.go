@@ -46,7 +46,7 @@ func validateInstalledCustodyExpectations(enrolled []admission.Tier1OwnerIdentit
 		if !validHash(c.Authority) || !validHash(c.Scope) || !validHash(c.Lineage) ||
 			c.Authority == c.Scope || c.Authority == c.Lineage || c.Scope == c.Lineage ||
 			c.Epoch == 0 || c.Epoch > 1<<53-1 || pin.WriterGeneration == 0 ||
-			!validHash(pin.RetirementLineage) || !validHash(pin.Checkpoint) {
+			!validHash(pin.RetirementLineage) || pin.RetirementLineage == c.Lineage || !validHash(pin.Checkpoint) {
 			return errGuardedOwnerCustody
 		}
 	}
