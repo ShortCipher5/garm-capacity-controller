@@ -173,6 +173,49 @@ func matchesIncusSetupMonitorEnrollment(s enrolledmonitoring.Tier2CommissioningS
 		route.VerifiedServerName == "" && (route.ServerKeySHA256 == "" || route.ServerKeySHA256 == want.DaemonSPKISHA256)
 }
 
+// strictMonitorServerCAPEM examines each exact protected certificate before
+// passing the very same bytes to the existing secure TLS loader. A CertPool
+// equality test cannot detect overlap when the server bundle has extra roots.
+func strictMonitorServerCAPEM(raw []byte, dedicatedClientCA string) bool {
+	const begin = "-----BEGIN CERTIFICATE-----"
+	const end = "-----END CERTIFICATE-----"
+	if len(raw) == 0 || len(raw) > 64<<10 || !observerDashboardTLSPeerPin(dedicatedClientCA) {
+		return false
+	}
+	roots := 0
+	seen := make(map[string]bool)
+	rest := bytes.TrimSpace(raw)
+	for len(rest) != 0 {
+		if roots == 16 || !bytes.HasPrefix(rest, []byte(begin)) {
+			return false
+		}
+		cut := bytes.Index(rest, []byte(end))
+		if cut < len(begin) || bytes.Contains(rest[len(begin):cut], []byte("-----BEGIN")) {
+			return false
+		}
+		cut += len(end)
+		if cut < len(rest) && rest[cut] != '\n' && rest[cut] != '\r' {
+			return false
+		}
+		block, residual := pem.Decode(rest[:cut])
+		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 || len(residual) != 0 {
+			return false
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || !cert.IsCA || !cert.BasicConstraintsValid {
+			return false
+		}
+		pin := fmtMonitorDigest(cert.RawSubjectPublicKeyInfo)
+		if pin == dedicatedClientCA || seen[pin] {
+			return false
+		}
+		seen[pin] = true
+		roots++
+		rest = bytes.TrimSpace(rest[cut:])
+	}
+	return roots != 0
+}
+
 func (f incusSetupMonitorCommissioningFiles) loadTimestampTLS(s enrolledmonitoring.Tier2CommissioningScope, now time.Time) (*tls.Config, error) {
 	raw, err := securefiles.Read(f.TimestampClientCAFile, 64<<10)
 	if err != nil {
@@ -187,7 +230,11 @@ func (f incusSetupMonitorCommissioningFiles) loadTimestampTLS(s enrolledmonitori
 		return nil, adminview.ErrConfiguration
 	}
 	// The client-issuing CA is not the listener's server trust root.
-	cfg, err := securefiles.LoadTLS(f.TimestampTLS)
+	serverPEM, err := securefiles.Read(f.TimestampTLS.CA, 64<<10)
+	if err != nil || !strictMonitorServerCAPEM(serverPEM, s.TimestampClientCASPKISHA256) {
+		return nil, adminview.ErrConfiguration
+	}
+	cfg, err := securefiles.LoadTLSWithRootPEM(f.TimestampTLS, serverPEM)
 	if err != nil {
 		return nil, adminview.ErrConfiguration
 	}
@@ -208,9 +255,6 @@ func (f incusSetupMonitorCommissioningFiles) loadTimestampTLS(s enrolledmonitori
 			return nil, adminview.ErrConfiguration
 		}
 		intermediates.AddCert(cert)
-	}
-	if cfg.RootCAs == nil || roots.Equal(cfg.RootCAs) {
-		return nil, adminview.ErrConfiguration
 	}
 	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, Intermediates: intermediates, CurrentTime: now,
 		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
@@ -266,6 +310,19 @@ func (g *incusSetupMonitorCommissioning) current(ctx context.Context, now time.T
 		credential: configured, timestampTLS: tlsCredentials}, nil
 }
 
+func exactMonitorIncusTLSAnchor(state tls.ConnectionState, der []byte) bool {
+	if len(der) == 0 || len(state.PeerCertificates) == 0 || state.PeerCertificates[0] == nil ||
+		!bytes.Equal(state.PeerCertificates[0].Raw, der) {
+		return false
+	}
+	for _, chain := range state.VerifiedChains {
+		if len(chain) != 0 && chain[0] != nil && bytes.Equal(chain[0].Raw, der) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkIncus is deliberately separate from any timestamp request. The
 // configured Incus key must actually be selected by a TLS handshake on the
 // exact protected dynamic connection, and the verified daemon must match the
@@ -275,6 +332,14 @@ func (g *incusSetupMonitorCommissioning) checkIncus(ctx context.Context, before 
 		return adminview.ErrConfiguration
 	}
 	s := before.evidence.Scope
+	der, err := g.store.IncusSetupAnchor(ctx, g.anchor.id, g.anchor.binding)
+	if err != nil || len(der) == 0 || len(der) > 8192 {
+		return adminview.ErrConfiguration
+	}
+	anchor, err := x509.ParseCertificate(der)
+	if err != nil || fmtMonitorDigest(anchor.RawSubjectPublicKeyInfo) != s.Enrollment.DaemonSPKISHA256 {
+		return adminview.ErrConfiguration
+	}
 	tlsCredentials, err := onboardingTLS(before.credential)
 	if err != nil {
 		return adminview.ErrConfiguration
@@ -283,6 +348,16 @@ func (g *incusSetupMonitorCommissioning) checkIncus(ctx context.Context, before 
 	if !ok || hex.EncodeToString(pin[:]) != s.Enrollment.IncusClientSPKISHA256 ||
 		tlsCredentials.GetClientCertificate != nil || tlsCredentials.ClientSessionCache != nil {
 		return adminview.ErrConfiguration
+	}
+	prior := tlsCredentials.VerifyConnection
+	tlsCredentials.VerifyConnection = func(state tls.ConnectionState) error {
+		if ctx.Err() != nil || !exactMonitorIncusTLSAnchor(state, der) {
+			return adminview.ErrConfiguration
+		}
+		if prior != nil {
+			return prior(state)
+		}
+		return nil
 	}
 	var selected atomic.Bool
 	tlsCredentials.GetClientCertificate = func(request *tls.CertificateRequestInfo) (*tls.Certificate, error) {
@@ -298,15 +373,15 @@ func (g *incusSetupMonitorCommissioning) checkIncus(ctx context.Context, before 
 		return adminview.ErrConfiguration
 	}
 	defer client.Close()
-	der, err := g.store.IncusSetupAnchor(ctx, g.anchor.id, g.anchor.binding)
-	if err != nil {
-		return adminview.ErrConfiguration
-	}
 	identity, err := client.PhysicalIdentity(ctx)
 	if err != nil || ctx.Err() != nil || !selected.Load() || !identity.Valid() ||
 		identity.CertificateFingerprint() != fmtMonitorDigest(der) ||
 		identity.ServerKeyFingerprint() != s.Enrollment.DaemonSPKISHA256 ||
 		identity.OriginFingerprint() != s.Enrollment.OriginSHA256 || identity.ScopeFingerprint() != s.Enrollment.ScopeSHA256 {
+		return adminview.ErrConfiguration
+	}
+	after, err := g.store.IncusSetupAnchor(ctx, g.anchor.id, g.anchor.binding)
+	if err != nil || ctx.Err() != nil || !bytes.Equal(der, after) {
 		return adminview.ErrConfiguration
 	}
 	return nil
