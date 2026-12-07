@@ -25,7 +25,8 @@ func channelMonitorReceipt(at time.Time) []byte {
 
 func TestHeldMonitorChannelUsesOnlyHeldSampleAndOneRequest(t *testing.T) {
 	f, _, grant := ownerMonitorPeerFixture(t)
-	receiver, requester := ownerMonitorSocketpair(t, true)
+	_, _ = ownerMonitorSocketpair(t, true)
+	receiver, requester := ownerMonitorSocketpair(t, false)
 	checks := 0
 	reader, err := newHeldMonitorReplyReader(t.Context(), requester, grant, func(ctx context.Context, opt enrolledmonitoring.OptIn, gen uint64) bool {
 		checks++
@@ -41,8 +42,13 @@ func TestHeldMonitorChannelUsesOnlyHeldSampleAndOneRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer q.Close()
+	responder, err := q.PrepareResponder(receiver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer responder.Close()
 	done := make(chan error, 1)
-	go func() { done <- q.ReplyOnce(t.Context(), receiver) }()
+	go func() { done <- responder.ReplyOnce(t.Context()) }()
 	got, err := reader.ReadOnce(t.Context())
 	if other := <-done; err != nil || other != nil || !got.Equal(f.p.held.observed) || checks != 2 || f.calls.Load() != 1 {
 		t.Fatalf("held sample unavailable or polled again: %v %v %v", got, err, other)
@@ -170,5 +176,49 @@ func TestHeldMonitorChannelChildFixture(t *testing.T) {
 	defer o.Close()
 	if _, err := f.Write(channelMonitorReceipt(time.Now())); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestHeldMonitorChannelQueuedBeforeReplyUsesPreparedDescriptor(t *testing.T) {
+	f, _, grant := ownerMonitorPeerFixture(t)
+	q, err := newHeldMonitorPeerQuery(t.Context(), f.p, grant, uint32(os.Geteuid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	// Probe kernel support on a different pair, since the tested pair must
+	// start anonymous before either side enables packet credentials.
+	_, _ = ownerMonitorSocketpair(t, true)
+	receiver, requester := ownerMonitorSocketpair(t, false)
+	responder, err := q.PrepareResponder(receiver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer responder.Close()
+	if err := supervisorsender.PrepareEndpoint(requester); err != nil {
+		t.Fatal(err)
+	}
+	_ = receiver.Close() // only the prepared duplicate can answer now.
+	if _, err := requester.Write([]byte{heldMonitorQueryV1}); err != nil {
+		t.Fatal(err)
+	}
+	// Request definitely reached sendmsg before any responder call. On
+	// kernels where this autobinds a name, later name checks are invalid.
+	copyOfResponder := *responder
+	if err := responder.ReplyOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	o, err := supervisorsender.Observe(t.Context(), requester, heldMonitorReplySize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.Close()
+	from, raw, valid := o.Snapshot()
+	at, err := ParseHeldMonitorPeerReply(raw, time.Now())
+	if !valid || err != nil || from != grant.Sender || !at.Equal(f.p.held.observed) {
+		t.Fatalf("response did not match current held sample: %v %v", at, err)
+	}
+	if err := copyOfResponder.ReplyOnce(t.Context()); !errors.Is(err, enrolledmonitoring.ErrUnavailable) {
+		t.Fatal("responder copy reused the descriptor")
 	}
 }
