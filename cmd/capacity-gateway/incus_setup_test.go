@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,7 +14,9 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/incussetup"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/sshinventory"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -111,5 +114,72 @@ func TestIncusSetupBridgeEvidenceImportsOnlyExactDeploymentPin(t *testing.T) {
 	}
 	if _, ok := loadIncusSetupBridgeEvidence(spec, now.Add(time.Minute)); ok {
 		t.Fatal("expired source produced evidence")
+	}
+}
+
+func TestIncusSetupLegacyPreparedDiagnosticFlagMountsNoProbe(t *testing.T) {
+	a := registrationStartupFixture(t)
+	a.EnableIncusSetup = true
+	files := a.NativeRegistration.AdminCredentialFiles
+	admin, err := sshinventory.PrivateKeyFiles(files)(context.Background(), "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := ssh.NewSignerFromKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := testsupport.Identity(t, "synthetic-prepared")
+	raw, err := os.ReadFile(f.Configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tlsFixture struct{ TLS securefiles.TLSFiles }
+	if err := json.Unmarshal(raw, &tlsFixture); err != nil {
+		t.Fatal(err)
+	}
+	tlsFixture.TLS.CA = ""
+	const id, profile, listen = "target-one", "profile-one", "192.168.1.5:8443"
+	scratch := t.TempDir()
+	tokenFile := filepath.Join(scratch, "setup-token")
+	if err := os.WriteFile(tokenFile, []byte(strings.Repeat("9", 64)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	entry := incusSetupEntry{
+		Target: incussetup.Target{Address: "192.0.2.1", Port: 22, User: "setup",
+			HostKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(host.PublicKey()))), AdminFingerprint: ssh.FingerprintSHA256(admin.PublicKey())},
+		Alias: "admin", Profile: profile, StoragePreflightDriver: "dir",
+		Bootstrap: &incusSetupBootstrap{Project: "runners", Listen: listen, ClientCertificateFile: tlsFixture.TLS.Certificate},
+		// The prepared profile is otherwise eligible for startup wiring. Its
+		// live receipts need not be read to prove the legacy flag mounts no probe.
+		CleanBaseline: &incusSetupCleanBaselineSource{File: filepath.Join(scratch, "baseline"), HostReceiptFile: filepath.Join(scratch, "receipt"), SHA256: strings.Repeat("a", 64)},
+	}
+	a.IncusSetup = &incusSetupConfiguration{TokenFile: tokenFile, Credentials: files,
+		Targets: map[string]incusSetupEntry{id: entry}}
+	a.IncusOnboarding = &onboardingConfiguration{Profiles: map[string]onboardingProfileConfiguration{
+		profile: {TrustFromSetup: id, Endpoint: "https://" + listen, Project: "runners",
+			VerifiedServerName: "prepared.example.test", TLS: tlsFixture.TLS},
+	}}
+	store := managementStore(t)
+	for _, enabled := range []bool{false, true} {
+		entry.PreparedConfiguredDiagnostics = enabled
+		a.IncusSetup.Targets[id] = entry
+		targets, _, err := loadIncusSetupWithStore(a, store)
+		if err != nil {
+			t.Fatalf("legacy flag %t broke offline startup: %v", enabled, err)
+		}
+		target, ok := targets[id]
+		if !ok || target.ObservePreparedConfigured != nil || target.ObserveMonitor != nil {
+			t.Fatalf("legacy flag %t mounted an uncommissioned callback", enabled)
+		}
+		// The ordinary inspection and connector verification still exist.
+		// No callback is invoked: the whole startup fixture is offline.
+		if target.Execute == nil || target.VerifyRoute == nil || target.CleanBaselineReview == nil {
+			t.Fatalf("legacy flag %t disabled ordinary setup/inspection", enabled)
+		}
 	}
 }
