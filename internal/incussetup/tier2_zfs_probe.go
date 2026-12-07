@@ -29,12 +29,36 @@ func positiveTier2Pin(v string) bool          { return bridgeCanonicalSHA256(v) 
 // IncusReobserved is false, earlier missing/pristine/partial state must
 // not be treated as unchanged by the remote probe.
 type Tier2StorageProbeEvidence struct {
-	Tools           string `json:"tools"`
-	Module          string `json:"module"`
-	Imported        string `json:"imported"`
-	Importables     string `json:"importables"`
-	IncusReobserved bool   `json:"incus_reobserved"`
+	Tools           string                     `json:"tools"`
+	Module          string                     `json:"module"`
+	Imported        string                     `json:"imported"`
+	Importables     string                     `json:"importables"`
+	IncusReobserved bool                       `json:"incus_reobserved"`
+	configuredZFS   tier2ConfiguredZFSEvidence // populated locally; not part of probe wire
 }
+
+// Tier2ConfiguredZFSSource names logical Incus settings only, not an
+// observed physical pool, a mounted dataset, or permission to use either.
+type Tier2ConfiguredZFSSource struct {
+	IncusRootPool       string `json:"incus_root_pool"`
+	ConfiguredZFSSource string `json:"configured_zfs_source"`
+}
+
+type tier2ConfiguredZFSEvidence struct {
+	source                          Tier2ConfiguredZFSSource
+	id, nonce, certificate, version string
+}
+
+func (e Tier2StorageProbeEvidence) ConfiguredZFSSource(targetID string, report Report) (Tier2ConfiguredZFSSource, bool) {
+	v := e.configuredZFS
+	if !e.IncusReobserved || v.source == (Tier2ConfiguredZFSSource{}) || targetID != v.id ||
+		report.State != "configured" || report.RootStorageDriver != "zfs" || report.Nonce != v.nonce ||
+		report.Certificate != v.certificate || report.Version != v.version {
+		return Tier2ConfiguredZFSSource{}, false
+	}
+	return v.source, true
+}
+
 type tier2StorageProbeRequest struct {
 	Protocol     string                  `json:"protocol"`
 	Challenge    Tier2StorageChallenge   `json:"challenge"`
@@ -117,7 +141,19 @@ func (t Target) inspectTier2StorageWithProbe(ctx context.Context, targetID strin
 	if !evidence.IncusReobserved {
 		return report, plan, evidence, nil
 	}
-	return report, classifyTier2Storage(targetID, intent, report, &inventory), evidence, nil
+	if intent.Driver == "zfs" && challenge.RootDriver == "zfs" && inventory.IncusRoot.Driver == "zfs" &&
+		tier2StorageProbeAuthorized(scope, stillAuthorized) {
+		observed := clock().UnixMilli()
+		if observed >= challenge.NotBeforeUnixMS && observed < challenge.ExpiresUnixMS {
+			evidence.configuredZFS = tier2ConfiguredZFSEvidence{
+				source: Tier2ConfiguredZFSSource{IncusRootPool: inventory.IncusRoot.Pool, ConfiguredZFSSource: inventory.IncusRoot.Dataset},
+				id:     targetID, nonce: report.Nonce, certificate: report.Certificate, version: report.Version,
+			}
+		}
+	}
+	// A passive report did not verify physical inventory. Keep the original
+	// observation-only plan, even after a logical config re-read.
+	return report, plan, evidence, nil
 }
 
 func exactTier2ProbeJSON(raw []byte, out any) bool {

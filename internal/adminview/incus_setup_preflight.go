@@ -20,6 +20,7 @@ type incusSetupPreflightStep struct {
 	ConfiguredDriver string                                `json:"configured_driver,omitempty"`
 	RequestedDriver  string                                `json:"requested_driver,omitempty"`
 	Activation       string                                `json:"activation,omitempty"`
+	ConfiguredZFS    *incussetup.Tier2ConfiguredZFSSource  `json:"configured_zfs,omitempty"`
 	PassiveStorage   *incussetup.Tier2StorageProbeEvidence `json:"passive_storage,omitempty"`
 	ArtifactHint     *incussetup.ResourceMonitorHint       `json:"artifact_hint,omitempty"`
 }
@@ -64,6 +65,11 @@ func projectIncusSetupPreflight(ctx context.Context, id string, target IncusSetu
 	if target.InspectStorage != nil && target.StoragePreflightDriver == "zfs" && ctx.Err() == nil {
 		if incus.State != "observation_unavailable" && passiveStorageReviewed(r, passive) {
 			zfs.PassiveStorage = &passive
+			if r.State == "configured" && r.RootStorageDriver == "zfs" {
+				if source, ok := passive.ConfiguredZFSSource(id, r); ok {
+					zfs.ConfiguredZFS = &source
+				}
+			}
 			// Passive tool and module evidence never covers imported pools,
 			// physical GUIDs, importables, or Tier 1 qualification.
 			if zfs.ReasonCode == "zfs_inventory_unverified" {
