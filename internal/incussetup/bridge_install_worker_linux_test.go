@@ -14,6 +14,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/klauspost/compress/zstd"
+	"github.com/ulikunitz/xz"
 )
 
 func buildSyntheticDeb(t *testing.T, controlFiles, payloadFiles map[string][]byte, controlMemberName string) []byte {
@@ -270,9 +273,9 @@ func TestBoundedBridgePrerequisiteRefusesUnsupportedCasesBeforeAnyWrite(t *testi
 			wantCode: RefusalPrestateDriftOrDirty,
 		},
 		{
-			name: "unsupported_xz_compression",
+			name: "unsupported_bz2_compression",
 			setup: func(_ string) ([]byte, string) {
-				return buildSyntheticDeb(t, map[string][]byte{"./control": []byte(baseControl)}, basePayload, "control.tar.xz"), ""
+				return buildSyntheticDeb(t, map[string][]byte{"./control": []byte(baseControl)}, basePayload, "control.tar.bz2"), ""
 			},
 			wantCode: RefusalArchiveCompression,
 		},
@@ -299,6 +302,201 @@ func TestBoundedBridgePrerequisiteRefusesUnsupportedCasesBeforeAnyWrite(t *testi
 			// Verify ZERO payload files were created on refusal.
 			if _, statErr := os.Lstat(filepath.Join(root, "usr/sbin/dnsmasq")); !os.IsNotExist(statErr) {
 				t.Fatalf("refused apply wrote payload file: %v", statErr)
+			}
+		})
+	}
+}
+
+func buildCompressedTar(t *testing.T, files map[string][]byte, symlinks map[string]string, format string) []byte {
+	t.Helper()
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	for name, content := range files {
+		hdr := &tar.Header{
+			Name:     name,
+			Mode:     0755,
+			Size:     int64(len(content)),
+			Typeflag: tar.TypeReg,
+		}
+		if strings.HasSuffix(name, "/") {
+			hdr.Typeflag = tar.TypeDir
+			hdr.Size = 0
+			content = nil
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if len(content) > 0 {
+			if _, err := tw.Write(content); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for name, target := range symlinks {
+		hdr := &tar.Header{
+			Name:     name,
+			Mode:     0777,
+			Typeflag: tar.TypeSymlink,
+			Linkname: target,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return compressBytes(t, tarBuf.Bytes(), format)
+}
+
+func compressBytes(t *testing.T, raw []byte, format string) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	switch format {
+	case "tar":
+		return raw
+	case "gz":
+		gw := gzip.NewWriter(&out)
+		if _, err := gw.Write(raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := gw.Close(); err != nil {
+			t.Fatal(err)
+		}
+	case "xz":
+		xw, err := xz.NewWriter(&out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := xw.Write(raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := xw.Close(); err != nil {
+			t.Fatal(err)
+		}
+	case "zst":
+		zw, err := zstd.NewWriter(&out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := zw.Write(raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatalf("unknown format %q", format)
+	}
+	return out.Bytes()
+}
+
+func assembleArDeb(controlName string, controlData []byte, dataName string, dataData []byte) []byte {
+	writeArMember := func(out *bytes.Buffer, name string, data []byte) {
+		header := fmt.Sprintf("%-16s%-12d%-6d%-6d%-8o%-10d`\n", name, 0, 0, 0, 0100644, len(data))
+		out.WriteString(header)
+		out.Write(data)
+		if len(data)%2 == 1 {
+			out.WriteByte('\n')
+		}
+	}
+	var ar bytes.Buffer
+	ar.WriteString(bridgeDebArMagic)
+	writeArMember(&ar, "debian-binary", []byte("2.0\n"))
+	writeArMember(&ar, controlName, controlData)
+	writeArMember(&ar, dataName, dataData)
+	return ar.Bytes()
+}
+
+func TestBoundedBridgeNativeXZAndZstdArchivesAndMalformedInputs(t *testing.T) {
+	ctx := context.Background()
+	baseStatus := "Package: libc6\nStatus: install ok installed\nArchitecture: amd64\nVersion: 2.41-1\n\n"
+	baseControl := map[string][]byte{
+		"./control": []byte("Package: dnsmasq-base\nArchitecture: amd64\nVersion: 2.91-1\nDepends: libc6\nDescription: native xz/zstd test\n"),
+	}
+	basePayload := map[string][]byte{
+		"./usr/sbin/":        nil,
+		"./usr/sbin/dnsmasq": []byte("#!/bin/authentic-compressed-dnsmasq\n"),
+	}
+	baseSymlinks := map[string]string{
+		"./usr/sbin/dnsmasq-alias": "dnsmasq",
+	}
+	pin := func(c string) string { return strings.Repeat(c, 64) }
+
+	// 1. Authentic .tar.xz, .tar.zst, and mixed .tar.xz/.tar.zst Debian archives.
+	for _, combo := range []struct {
+		name, ctrlExt, dataExt string
+	}{
+		{"both_xz", "xz", "xz"},
+		{"both_zst", "zst", "zst"},
+		{"mixed_xz_zst", "xz", "zst"},
+	} {
+		t.Run(combo.name, func(t *testing.T) {
+			ctrlBytes := buildCompressedTar(t, baseControl, nil, combo.ctrlExt)
+			dataBytes := buildCompressedTar(t, basePayload, baseSymlinks, combo.dataExt)
+			deb := assembleArDeb("control.tar."+combo.ctrlExt, ctrlBytes, "data.tar."+combo.dataExt, dataBytes)
+			sum := sha256.Sum256(deb)
+
+			root, statusSHA := setupFakeDPKGRoot(t, baseStatus)
+			out, refusal, err := ExecuteBoundedBridgePrerequisiteApply(ctx, BoundedBridgeApplyRequest{
+				RootFS: root, OwnerUID: uint32(os.Getuid()), TargetID: "edge-1",
+				HostSHA256: pin("1"), MachineIDSHA256: pin("2"),
+				AttemptSHA256: pin("3"), PlanSHA256: pin("4"),
+				BeforeStatusSHA: statusSHA, ArchiveSHA256: hex.EncodeToString(sum[:]), ArchiveBytes: deb,
+				Package: "dnsmasq-base", Architecture: "amd64", Version: "2.91-1",
+			})
+			if err != nil || refusal != nil {
+				t.Fatalf("%s apply failed: refusal=%v err=%v", combo.name, refusal, err)
+			}
+			if out.AfterStatusSHA256 == statusSHA {
+				t.Fatal("status digest did not advance")
+			}
+			got, err := os.ReadFile(filepath.Join(root, "usr/sbin/dnsmasq"))
+			if err != nil || !bytes.Equal(got, basePayload["./usr/sbin/dnsmasq"]) {
+				t.Fatalf("extracted payload mismatch: %q %v", got, err)
+			}
+			linkTarget, err := os.Readlink(filepath.Join(root, "usr/sbin/dnsmasq-alias"))
+			if err != nil || linkTarget != "dnsmasq" {
+				t.Fatalf("extracted symlink mismatch: %q %v", linkTarget, err)
+			}
+		})
+	}
+
+	// 2. Corrupt, truncated, and decompression-bomb .xz and .zst inputs must refuse before writing.
+	validXZ := buildCompressedTar(t, baseControl, nil, "xz")
+	validZST := buildCompressedTar(t, baseControl, nil, "zst")
+	validDataGZ := buildCompressedTar(t, basePayload, nil, "gz")
+	bombRaw := bytes.Repeat([]byte{0}, bridgeDebMaxControlBytes+4096)
+	bombXZ := compressBytes(t, bombRaw, "xz")
+	bombZST := compressBytes(t, bombRaw, "zst")
+
+	malformedCases := []struct {
+		name string
+		deb  []byte
+	}{
+		{"corrupt_xz", assembleArDeb("control.tar.xz", []byte("not-a-valid-xz-stream"), "data.tar.gz", validDataGZ)},
+		{"truncated_xz", assembleArDeb("control.tar.xz", validXZ[:len(validXZ)/2], "data.tar.gz", validDataGZ)},
+		{"corrupt_zst", assembleArDeb("control.tar.zst", []byte("not-a-valid-zstd-stream"), "data.tar.gz", validDataGZ)},
+		{"truncated_zst", assembleArDeb("control.tar.zst", validZST[:len(validZST)/2], "data.tar.gz", validDataGZ)},
+		{"decompression_bomb_xz", assembleArDeb("control.tar.xz", bombXZ, "data.tar.gz", validDataGZ)},
+		{"decompression_bomb_zst", assembleArDeb("control.tar.zst", bombZST, "data.tar.gz", validDataGZ)},
+	}
+	for _, tc := range malformedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			sum := sha256.Sum256(tc.deb)
+			root, statusSHA := setupFakeDPKGRoot(t, baseStatus)
+			_, refusal, err := ExecuteBoundedBridgePrerequisiteApply(ctx, BoundedBridgeApplyRequest{
+				RootFS: root, OwnerUID: uint32(os.Getuid()), TargetID: "edge-1",
+				HostSHA256: pin("1"), MachineIDSHA256: pin("2"),
+				AttemptSHA256: pin("3"), PlanSHA256: pin("4"),
+				BeforeStatusSHA: statusSHA, ArchiveSHA256: hex.EncodeToString(sum[:]), ArchiveBytes: tc.deb,
+				Package: "dnsmasq-base", Architecture: "amd64", Version: "2.91-1",
+			})
+			if err != nil || refusal == nil || refusal.Code != RefusalArchiveMalformed {
+				t.Fatalf("%s expected RefusalArchiveMalformed, got refusal=%v err=%v", tc.name, refusal, err)
+			}
+			if _, statErr := os.Lstat(filepath.Join(root, "usr/sbin/dnsmasq")); !os.IsNotExist(statErr) {
+				t.Fatalf("%s wrote payload file on refusal", tc.name)
 			}
 		})
 	}

@@ -301,6 +301,22 @@ func ExecuteBoundedBridgePrerequisiteApply(ctx context.Context, req BoundedBridg
 			listLines = append(listLines, entry.Path)
 			continue
 		}
+		if entry.Kind == "symlink" {
+			if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+				return empty, nil, err
+			}
+			if _, err := os.Lstat(dest); err == nil {
+				return empty, nil, ErrBridgePrerequisiteEvidence
+			}
+			if err := os.Symlink(entry.LinkTarget, dest); err != nil {
+				return empty, nil, err
+			}
+			if err := syncDir(filepath.Dir(dest)); err != nil {
+				return empty, nil, err
+			}
+			listLines = append(listLines, entry.Path)
+			continue
+		}
 		if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
 			return empty, nil, err
 		}

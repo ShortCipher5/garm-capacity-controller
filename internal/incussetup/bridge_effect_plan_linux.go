@@ -21,6 +21,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/klauspost/compress/zstd"
+	"github.com/ulikunitz/xz"
 )
 
 const (
@@ -63,11 +66,12 @@ func (r *BridgeEffectPlanRefusal) Error() string {
 
 type BridgeEffectPath struct {
 	Path       string `json:"path"`
-	Kind       string `json:"kind"` // "directory" or "file"
+	Kind       string `json:"kind"` // "directory", "file", or "symlink"
 	Mode       string `json:"mode"`
 	Size       int64  `json:"size"`
 	SHA256     string `json:"sha256,omitempty"`
 	MD5        string `json:"md5,omitempty"`
+	LinkTarget string `json:"link_target,omitempty"`
 	IsConffile bool   `json:"is_conffile,omitempty"`
 }
 
@@ -274,7 +278,7 @@ func parseBridgeDebArchive(raw []byte, expectedPkg, expectedArch, expectedVersio
 			return nil, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "duplicate or excessive payload entries"}
 		}
 		seenData[absPath] = true
-		if hdr.Uid != 0 || hdr.Gid != 0 || hdr.Mode&0o7022 != 0 {
+		if hdr.Uid != 0 || hdr.Gid != 0 || (hdr.Typeflag != tar.TypeSymlink && hdr.Mode&0o7022 != 0) {
 			return nil, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "unsupported ownership or mode on payload path: " + absPath}
 		}
 		switch hdr.Typeflag {
@@ -302,6 +306,26 @@ func parseBridgeDebArchive(raw []byte, expectedPkg, expectedArch, expectedVersio
 			if isBridgeServicePath(absPath) {
 				out.ServiceActions = append(out.ServiceActions, absPath)
 			}
+		case tar.TypeSymlink:
+			linkTarget := hdr.Linkname
+			if linkTarget == "" || len(linkTarget) > 512 || strings.ContainsRune(linkTarget, 0) {
+				return nil, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "unsafe symlink target on: " + absPath}
+			}
+			resolved := linkTarget
+			if !strings.HasPrefix(resolved, "/") {
+				resolved = filepath.Clean(filepath.Join(filepath.Dir(absPath), linkTarget))
+			} else {
+				resolved = filepath.Clean(resolved)
+			}
+			if !strings.HasPrefix(resolved, "/") || resolved == "/" {
+				return nil, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "escaping symlink target on: " + absPath}
+			}
+			out.Payload = append(out.Payload, BridgeEffectPath{
+				Path: absPath, Kind: "symlink", Mode: "0777", LinkTarget: linkTarget,
+			})
+			if isBridgeServicePath(absPath) || isBridgeServicePath(resolved) {
+				out.ServiceActions = append(out.ServiceActions, absPath)
+			}
 		default:
 			return nil, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "unsupported non-regular payload entry type on: " + absPath}
 		}
@@ -313,6 +337,12 @@ func parseBridgeDebArchive(raw []byte, expectedPkg, expectedArch, expectedVersio
 	}
 	return out, nil
 }
+
+const (
+	bridgeXZMaxDictBytes    = 16 << 20
+	bridgeZstdMaxWindowSize = 8 << 20
+	bridgeZstdMaxMemory     = 32 << 20
+)
 
 func decodeBridgeTarMember(name, prefix string, raw []byte, limit int64) ([]byte, *BridgeEffectPlanRefusal) {
 	switch name {
@@ -326,18 +356,62 @@ func decodeBridgeTarMember(name, prefix string, raw []byte, limit int64) ([]byte
 		if err != nil {
 			return nil, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "corrupt gzip in " + name}
 		}
+		gr.Multistream(false)
 		defer gr.Close()
 		out, err := io.ReadAll(io.LimitReader(gr, limit+1))
-		if err != nil || int64(len(out)) > limit {
+		if err != nil {
+			return nil, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "corrupt gzip stream in " + name}
+		}
+		if int64(len(out)) > limit {
+			return nil, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "decompressed " + name + " exceeds size limit"}
+		}
+		if err := gr.Close(); err != nil {
+			return nil, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "corrupt gzip trailer in " + name}
+		}
+		return out, nil
+	case prefix + ".tar.xz":
+		xr, err := (xz.ReaderConfig{
+			SingleStream: true,
+			DictCap:      bridgeXZMaxDictBytes,
+		}).NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "corrupt xz header in " + name}
+		}
+		out, err := io.ReadAll(io.LimitReader(xr, limit+1))
+		if err != nil {
+			return nil, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "corrupt xz stream in " + name}
+		}
+		if int64(len(out)) > limit {
 			return nil, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "decompressed " + name + " exceeds size limit"}
 		}
 		return out, nil
-	case prefix + ".tar.xz", prefix + ".tar.zst":
-		return nil, &BridgeEffectPlanRefusal{
-			Code:   RefusalArchiveCompression,
-			Reason: "bounded native Go worker supports uncompressed or gzip Debian members; " + name + " requires a separately pinned native decompressor",
+	case prefix + ".tar.zst":
+		zr, err := zstd.NewReader(
+			bytes.NewReader(raw),
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderMaxWindow(bridgeZstdMaxWindowSize),
+			zstd.WithDecoderMaxMemory(bridgeZstdMaxMemory),
+			zstd.WithDecoderLowmem(true),
+		)
+		if err != nil {
+			return nil, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "corrupt zstd header in " + name}
 		}
+		defer zr.Close()
+		out, err := io.ReadAll(io.LimitReader(zr, limit+1))
+		if err != nil {
+			return nil, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "corrupt zstd stream in " + name}
+		}
+		if int64(len(out)) > limit {
+			return nil, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "decompressed " + name + " exceeds size limit"}
+		}
+		return out, nil
 	default:
+		if strings.HasPrefix(name, prefix+".tar.") {
+			return nil, &BridgeEffectPlanRefusal{
+				Code:   RefusalArchiveCompression,
+				Reason: "unsupported Debian archive compression member: " + name,
+			}
+		}
 		return nil, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "unexpected archive member: " + name}
 	}
 }
