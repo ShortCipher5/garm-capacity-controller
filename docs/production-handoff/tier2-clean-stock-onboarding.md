@@ -16,7 +16,13 @@ install on, or change a live host.
    [offline clean-bootstrap verifier](../../deploy/runtime/tier2-clean-bootstrap/README.md)
    to check the reviewed profile, image bytes, inspection and exact recipe
    pins. Its output authorizes nothing on a real host. Distribution or
-   building of image bytes is separate from verification.
+   building of image bytes is separate from verification. The source-only
+   [mkosi profile renderer](../../deploy/runtime/tier2-clean-bootstrap/mkosi/README.md)
+   and [independent disk inspector](../../deploy/runtime/tier2-clean-bootstrap/inspection/README.md)
+   cover one Debian 13 amd64 BIOS-free KVM/UEFI raw disk format. They do not
+   authorize a build, host import, or provisioning. Qualify actual isolated
+   signing/expiry enforcement, image bootability, and per-instance issuance
+   separately; synthetic suites exercise only contract and rejection cases.
 2. Have an authorized provisioner bind one issued image to one exact
    independently identified target, with a fresh machine ID, boot identity,
    SSH host key and distinct daemon/client keys, never copied credentials
