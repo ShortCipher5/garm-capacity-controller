@@ -222,3 +222,21 @@ func TestHeldMonitorChannelQueuedBeforeReplyUsesPreparedDescriptor(t *testing.T)
 		t.Fatal("responder copy reused the descriptor")
 	}
 }
+
+func TestHeldMonitorChannelUnnamedAddressNotEmptyAbstractAlias(t *testing.T) {
+	left, right := ownerMonitorSocketpair(t, false)
+	if !anonymousHeldMonitorEndpoint(left) || !anonymousHeldMonitorEndpoint(right) {
+		t.Fatal("kernel anonymous sockaddr lengths were not accepted")
+	}
+	// x/sys interprets "@" as the empty abstract name, whose sockaddr length
+	// includes one NUL byte. No listener or filesystem path is created.
+	if err := unix.Bind(int(left.Fd()), &unix.SockaddrUnix{Name: "@"}); err != nil {
+		if err == unix.EADDRINUSE {
+			t.Skip("empty abstract name already occupied in test namespace")
+		}
+		t.Fatal(err)
+	}
+	if anonymousHeldMonitorEndpoint(left) || anonymousHeldMonitorEndpoint(right) {
+		t.Fatal("an empty abstract address was accepted as unnamed")
+	}
+}
