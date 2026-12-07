@@ -101,6 +101,40 @@ class TestArchiveEvidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             scanner.xz(lzma.compress(bytes(512)), 511)
 
+    def test_valid_checksums_cannot_hide_raw_tar_alias_or_unsupported_mode(self):
+        def rewrite(raw, offset, fields):
+            blob = bytearray(raw)
+            h = bytearray(blob[offset:offset + 512])
+            for at, value in fields:
+                h[at:at + len(value)] = value
+            h[148:156] = b" " * 8
+            h[148:156] = f"{sum(h):06o}".encode() + bytes(1) + b" "
+            # Existing reader accepts the envelope/checksum. The strict
+            # policy must reject its raw spelling rather than trust normalization.
+            tarfile.TarInfo.frombuf(bytes(h), "ascii", "strict")
+            blob[offset:offset + 512] = h
+            return bytes(blob)
+
+        fixtures = (
+            [(22, b"hidden-name-tail")],
+            [(365, b"hidden-prefix-tail")],
+            [(175, b"hidden-link-tail")],
+            [(100, b"0010755" + bytes(1))],
+            [(257, b"ustar  " + bytes(1)), (350, b"1")],
+        )
+        for fields in fixtures:
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.inspect(deb(data=lzma.compress(rewrite(payload(), 1024, fields))))
+        with self.assertRaises(ValueError):
+            self.inspect(deb(data=lzma.compress(rewrite(payload(), 512, [(0, b"./usr//" + bytes(1))]))))
+
+    def test_ar_metadata_uses_bounded_raw_decimal_and_octal(self):
+        for at in (16, 28, 34, 40):
+            raw = bytearray(deb())
+            raw[len(scanner.AR) + at] = ord("x")
+            with self.subTest(field=at), self.assertRaises(ValueError):
+                self.inspect(raw)
+
     def test_cli_invalid_input_emits_no_partial_facts(self):
         raw = deb()
         self.file.write_bytes(raw)

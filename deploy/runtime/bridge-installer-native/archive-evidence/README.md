@@ -25,8 +25,13 @@ there were no explicit declarations in this archive, not no host activation.
 The first supported structural profile is strict, ordered Debian 2.0 ar with
 `control.tar.xz` and `data.tar.xz`, one integrity-checked XZ stream each,
 and simple ustar/GNU-octal headers containing only regular files/directories.
-The tool limits input to 64 MiB, expanded control to 2 MiB, expanded data
-to 128 MiB, controls to 32 entries and payload to 2,048 entries. Unknown
+Raw path and POSIX prefix NUL padding must be zero, the raw link slot must
+be all zero, and the GNU repurposed prefix/tail area must be all zero.
+The sanitized path must match the library parse; modes outside 0000–0777
+and malformed ar numeric framing are refused.
+The tool limits input to 64 MiB, expanded control to 1 MiB (inherited exact-control gate), expanded data
+to 128 MiB, the manifest control file to 64 KiB, the control XZ decoder to
+32 MiB of workspace, controls to 32 entries and payload to 2,048 entries. Unknown
 controls, long-name/PAX/sparse/link/special records, alternate compression,
 duplicate or ambiguous names, malformed padding/terminators and archive
 extensions are deliberately refused even where Debian supports more. See

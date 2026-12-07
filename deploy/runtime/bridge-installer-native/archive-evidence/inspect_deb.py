@@ -12,12 +12,12 @@ import tarfile
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "protected-guest"))
-from debian_package_bytes import _verify_control
+from debian_package_bytes import _CONTROL_TAR_MAX, _CONTROL_XZ_MEMORY, _verify_control
 
 PACKAGE = "dnsmasq-base"
 ARCH = "amd64"
 DEB_MAX = 64 << 20
-CONTROL_MAX = 2 << 20
+CONTROL_MAX = _CONTROL_TAR_MAX
 DATA_MAX = 128 << 20
 XZ_MEM = 64 << 20
 MAX_FILES = 2048
@@ -69,7 +69,9 @@ def ar_members(raw):
         h = bytes(raw[offset:offset + 60])
         require(len(h) == 60 and h[58:] == b"`\n" and
                 h[:16].rstrip(b" ").removesuffix(b"/") == name and
-                re.fullmatch(rb"[0-9]{1,10} *", h[48:58]))
+                all(re.fullmatch(rb"(?:0|[1-9][0-9]*) *", h[a:b])
+                    for a, b in ((16, 28), (28, 34), (34, 40), (48, 58))) and
+                re.fullmatch(rb"[0-7]+ *", h[40:48]))
         length = int(h[48:58])
         start = offset + 60
         stop = start + length
@@ -81,8 +83,8 @@ def ar_members(raw):
     return members[1], members[2]
 
 
-def xz(raw, limit):
-    d = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=XZ_MEM)
+def xz(raw, limit, *, memory=XZ_MEM):
+    d = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=memory)
     value = d.decompress(raw, max_length=limit + 1)
     require(len(value) <= limit and d.eof and not d.unused_data and d.check in
             (lzma.CHECK_CRC32, lzma.CHECK_CRC64, lzma.CHECK_SHA256))
@@ -104,6 +106,12 @@ def path(name, *, directory=False):
     return name
 
 
+def tar_text(raw):
+    text, _, padding = raw.partition(b"\0")
+    require(not any(padding))
+    return text.decode("ascii", "strict")
+
+
 def files(raw, control=False):
     require(len(raw) % BLOCK == 0)
     items = {}
@@ -121,12 +129,23 @@ def files(raw, control=False):
                 len(items) < (32 if control else MAX_FILES))
         for start, stop in ((100, 108), (108, 116), (116, 124), (124, 136), (136, 148)):
             require(re.fullmatch(rb"[0-7]+[\0 ]*", header[start:stop].lstrip(b" ")))
-        binary = tarfile.TarInfo.frombuf(header, "ascii", "strict")
         directory = kind == b"5"
-        name = path(binary.name, directory=directory)
-        require(name not in items and not binary.linkname and
+        raw_name = tar_text(header[:100])
+        require(raw_name and not any(header[157:257]))
+        if header[257:265] == b"ustar\00000":
+            prefix = tar_text(header[345:500])
+            require(not any(header[500:]))
+            if prefix:
+                raw_name = prefix + "/" + raw_name
+        else:
+            # Old simple GNU framing only: no atime/ctime, continuation,
+            # sparse maps, or other repurposed USTAR prefix/tail fields.
+            require(not any(header[345:]))
+        name = path(raw_name, directory=directory)
+        binary = tarfile.TarInfo.frombuf(header, "ascii", "strict")
+        require(name == path(binary.name, directory=directory) and name not in items and not binary.linkname and
                 0 <= binary.size <= (CONTROL_MAX if control else DATA_MAX) and
-                binary.mode & 0o7000 == 0 and (not directory or binary.size == 0) and
+                0 <= binary.mode <= 0o777 and (not directory or binary.size == 0) and
                 (not control or not name or (not directory and name in CONTROL_NAMES)))
         begin = cursor + BLOCK
         end = begin + binary.size
@@ -177,7 +196,7 @@ def inspect(fd, *, expected_size, expected_sha256, expected_version):
     # Reuse the earlier exact identity gate. The strict walkers below are
     # the additional evidence for named control files and full data extent.
     _verify_control(whole, SimpleNamespace(name=PACKAGE, version=expected_version, architecture=ARCH))
-    c = files(xz(control, CONTROL_MAX), control=True)
+    c = files(xz(control, CONTROL_MAX, memory=_CONTROL_XZ_MEMORY), control=True)
     d = files(xz(payload, DATA_MAX))
     require("control" in c and any(record["type"] == "file" for record, _ in d.values()))
     declarations = trigger_facts(c["triggers"][1]) if "triggers" in c else []
