@@ -376,9 +376,15 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 		return err
 	}
 	defer closeStage()
+	repoOriginRuntime, closeRepoOrigin, err := buildTier2RepoOriginRuntime(config.Admin, repositoryIdentity, string(bytes.TrimSpace(token)), config.Database)
+	if err != nil {
+		return err
+	}
+	defer closeRepoOrigin()
 	if config.Admin != nil {
 		config.Admin.garmRuntime = remoteManager
 		config.Admin.tier2StockStageRuntime = stageRuntime
+		config.Admin.tier2RepoOriginRuntime = repoOriginRuntime
 	}
 	onboardingManager, closeOnboarding, err := newOnboardingControl(config.Admin, store)
 	if err != nil {

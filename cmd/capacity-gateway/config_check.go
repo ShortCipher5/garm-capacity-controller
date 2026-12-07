@@ -440,6 +440,9 @@ func checkStaticConfig(c configuration, provision bool) error {
 	if _, ok := tier2StockStagePin(a); !ok {
 		return fail()
 	}
+	if !validTier2RepoOriginConfig(a) {
+		return fail()
+	}
 	if !validGuidedDormantLinkage(a) {
 		return fail()
 	}

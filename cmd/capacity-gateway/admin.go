@@ -62,6 +62,8 @@ type adminConfiguration struct {
 	GarmManagement                     *garmManagementConfiguration  `json:"garm_management,omitempty"`
 	Tier2StockStage                    *tier2StockStageConfiguration `json:"guided_stock_pool_stage,omitempty"`
 	tier2StockStageRuntime             *tier2StockStageRuntime
+	Tier2RepoOrigin                    *tier2RepoOriginConfiguration `json:"guided_repository_origin,omitempty"`
+	tier2RepoOriginRuntime             *tier2RepoOriginRuntime
 	EnableExperimentalGarmManagement   bool `json:"-"`
 	garmRuntime                        adminview.GarmManager
 	EnableExperimentalManagement       bool                 `json:"-"`
@@ -97,7 +99,7 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 		}
 		return nil, noop, nil
 	}
-	if _, ok := tier2StockStagePin(config); !ok || !nativeRegistrationModeAllowed(config) || !validGuidedDormantLinkage(config) {
+	if _, ok := tier2StockStagePin(config); !ok || !validTier2RepoOriginConfig(config) || !nativeRegistrationModeAllowed(config) || !validGuidedDormantLinkage(config) {
 		return nil, noop, adminview.ErrConfiguration
 	}
 	host, _, err := net.SplitHostPort(config.Listen)
@@ -264,6 +266,13 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 			if err := handler.EnableGuidedOnboarding(context.Background()); err != nil {
 				cleanup()
 				return nil, noop, err
+			}
+			if config.Tier2RepoOrigin != nil {
+				runtime := config.tier2RepoOriginRuntime
+				if runtime == nil || handler.ConfigureReviewedTier2RepositoryOrigin(runtime.target, runtime.registrar) != nil {
+					cleanup()
+					return nil, noop, adminview.ErrConfiguration
+				}
 			}
 			if config.Tier2StockStage != nil {
 				runtime := config.tier2StockStageRuntime
