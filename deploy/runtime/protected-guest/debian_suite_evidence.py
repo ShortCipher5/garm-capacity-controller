@@ -22,6 +22,8 @@ MAX_COMPRESSED = 32 * 1024 * 1024
 MAX_PACKAGES = 128 * 1024 * 1024
 MAX_XZ_MEMORY = 64 * 1024 * 1024
 MAX_LINE = 64 * 1024
+# Debian can emit large Provides lists in authenticated Packages indexes.
+MAX_PACKAGES_PROVIDES_LINE = 128 * 1024
 MAX_FIELDS = 128
 
 FIELD = re.compile(rb"[!-9;-~]{1,128}")
@@ -113,20 +115,23 @@ def _compare(raw, pin, limit, what):
     return measured
 
 
-def _stanzas(payload, fields, folded=frozenset()):
+def _stanzas(payload, fields, folded=frozenset(), *, allow_long_provides=False):
     """Strict bounded Deb822 reader; never collapses duplicate field names."""
     src = io.BytesIO(payload)
+    read_limit = MAX_PACKAGES_PROVIDES_LINE if allow_long_provides else MAX_LINE
     while True:
         seen = set()
         captured = {}
         active = None
         while True:
-            raw = src.readline(MAX_LINE + 1)
+            raw = src.readline(read_limit + 1)
             if not raw:
                 if seen:
                     yield captured
                 return
-            _need(len(raw) <= MAX_LINE and raw.endswith(b"\n"), "oversized or unterminated Debian metadata line")
+            _need(len(raw) <= read_limit and raw.endswith(b"\n"), "oversized or unterminated Debian metadata line")
+            if len(raw) > MAX_LINE:
+                _need(raw[:9].lower() == b"provides:", "oversized or unterminated Debian metadata line")
             line = raw[:-1].removesuffix(b"\r")
             _need(b"\r" not in line and b"\x00" not in line, "invalid Debian metadata control byte")
             if not line:
@@ -235,7 +240,7 @@ def _packages(xz):
 def _parse_packages(data):
     required = {b"package", b"version", b"architecture", b"filename", b"size", b"sha256"}
     result = []
-    for row in _stanzas(data, required | {b"source"}):
+    for row in _stanzas(data, required | {b"source"}, allow_long_provides=True):
         _need(required <= set(row) and len(result) < MAX_INDEX_ROWS, "missing or too many Packages stanza records")
         selected = [row[k] for k in (b"package", b"version", b"architecture", b"filename")]
         _need(all(len(field) <= 512 for field in selected), "oversized Packages stanza value")
