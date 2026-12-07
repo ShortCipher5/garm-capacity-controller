@@ -27,6 +27,13 @@ FORBIDDEN_STATE = (
 )
 RUNNER = re.compile(r"garm|capacity[-_]?(?:gateway|controller|tier)|runner[-_]?(?:placement|monitor|enrollment)",
                     re.I)
+# Standard Debian/e2fsprogs clean ext4 subset; do not silently admit a new
+# feature set. needs_recovery, orphan_present and journal_dev are not allowed.
+EXT4_FEATURES = frozenset((
+    "has_journal", "ext_attr", "resize_inode", "dir_index", "filetype", "extent", "64bit",
+    "flex_bg", "sparse_super", "large_file", "huge_file", "dir_nlink", "extra_isize",
+    "metadata_csum", "metadata_csum_seed", "orphan_file",
+))
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]{0,95}")
 VERSION = re.compile(r"(?:[0-9]+:)?[0-9][A-Za-z0-9.+~-]{0,78}")
 FIELD = re.compile(r"[A-Za-z0-9][-A-Za-z0-9]*")
@@ -121,10 +128,12 @@ def checked_review(raw, image_size, image_pin, recipe_pin):
         exact(row, "version architecture deb_sha256 inrelease_sha256 packages_index_sha256 "
                    + ("payload_sha256" if name in PAYLOADS else ""))
         need(row["architecture"] == "amd64" and isinstance(row["version"], str)
-             and VERSION.fullmatch(row["version"]) and not row["version"].endswith("-"),
+             and len(row["version"]) <= 80 and VERSION.fullmatch(row["version"]) and not row["version"].endswith("-"),
              "reviewed binary package version or architecture refused")
         for key in set(row) - {"version", "architecture"}:
             sha(row[key])
+    incus_body = packages["incus"]["version"].split(":")[-1]
+    need(re.match(r"^[67][.][0-9]", incus_body), "unsupported Incus major version")
     return packages
 
 
@@ -272,6 +281,26 @@ def check_root(tree, packages):
     tree.absent("/root/.ssh")
 
 
+def require_clean_ext4(g):
+    # List-only API, before any mount; never use tune2fs mutation or e2fsck.
+    fields = g.tune2fs_l("/dev/sda2")
+    need(type(fields) is list and 1 <= len(fields) <= 128, "unsupported ext4 superblock report")
+    result = {}
+    for pair in fields:
+        need(type(pair) in (list, tuple) and len(pair) == 2, "invalid ext4 report field")
+        key, value = pair
+        need(type(key) is str and type(value) is str and 1 <= len(key) <= 128
+             and len(value) <= 4096 and key not in result, "ambiguous ext4 report")
+        result[key] = value
+    need(result.get("Filesystem state") == "clean" and result.get("Journal inode") == "8"
+         and not ({"Journal UUID", "Journal device", "First orphan inode"} & result.keys()),
+         "ext4 is not clean with an internal journal")
+    features = result.get("Filesystem features", "").split(" ")
+    seen = set(features)
+    need(len(features) == len(seen) and {"has_journal", "extent"} <= seen <= EXT4_FEATURES,
+         "unknown ext4 features or pending recovery")
+
+
 def inspect_filesystems(g, packages):
     disks = g.list_devices()
     need(disks == ["/dev/sda"] and g.part_get_parttype("/dev/sda") == "gpt"
@@ -280,6 +309,7 @@ def inspect_filesystems(g, packages):
         device = "/dev/sda" + str(part)
         need(g.part_get_gpt_type("/dev/sda", part).lower() == tag and g.vfs_type(device) == fs,
              "unsupported disk partition role or filesystem")
+    require_clean_ext4(g)
     tree = GuestTree(g)
     g.mount_ro("/dev/sda1", "/")
     check_efi(tree)
@@ -302,7 +332,9 @@ def inspect_appliance(image, packages):
         need(st.st_uid == 0 and st.st_mode & 0o7022 == 0 and stat.S_ISREG(st.st_mode),
              "untrusted fixed appliance file")
     import guestfs
-    g = guestfs.GuestFS(python_return_dict=True, environment=False)
+    # Preserve duplicate tune2fs hash keys for fail-closed parsing. Stat
+    # structs are still dictionaries in the Python binding.
+    g = guestfs.GuestFS(python_return_dict=False, environment=False)
     try:
         g.set_backend("direct")
         g.set_path(str(APPLIANCE))

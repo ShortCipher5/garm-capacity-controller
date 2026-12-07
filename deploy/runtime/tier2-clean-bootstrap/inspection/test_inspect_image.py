@@ -41,6 +41,8 @@ class DummyGuest:
         self.current = None
         self.calls = []
         self.partitions = ["/dev/sda1", "/dev/sda2"]
+        self.superblock = [("Filesystem state", "clean"), ("Journal inode", "8"),
+                           ("Filesystem features", "has_journal extent metadata_csum")]
         self.efi = {"/EFI/BOOT/BOOTX64.EFI": pe32()}
         rows = proof["packages"]
         self.root = {
@@ -73,6 +75,11 @@ class DummyGuest:
 
     def vfs_type(self, part):
         return {"/dev/sda1": "vfat", "/dev/sda2": "ext4"}[part]
+
+    def tune2fs_l(self, device):
+        assert device == "/dev/sda2" and self.current is None
+        self.calls.append("ext4-superblock-read-only")
+        return self.superblock
 
     def mount_ro(self, device, point):
         assert device == "/dev/sda1" and point == "/" and self.current is None
@@ -127,7 +134,7 @@ class Inspection(unittest.TestCase):
                 scan.inspect_filesystems(guest, packages)
 
             out = scan.emit(root, hash_bytes(image), "a" * 64, hash_bytes(evidence), check)
-            self.assertEqual(guest.calls, ["esp-read-only", "root-read-only-no-replay"])
+            self.assertEqual(guest.calls, ["ext4-superblock-read-only", "esp-read-only", "root-read-only-no-replay"])
             self.assertEqual(set(out), set("schema image_sha256 recipe_sha256 packages package_journal incus runner_plane".split()))
             self.assertEqual(out["schema"], scan.SCHEMA)
             self.assertEqual(out["packages"]["incus"]["provenance"], "debian-archive")
@@ -170,6 +177,46 @@ class Inspection(unittest.TestCase):
             alteration(guest)
             with self.assertRaises(scan.Refused):
                 scan.inspect_filesystems(guest, proof["packages"])
+
+    def test_superblock_refuses_recovery_unclean_missing_or_ambiguous(self):
+        for key, value in (
+            ("Filesystem state", "clean with errors"),
+            ("Filesystem state", "not clean"),
+            ("Filesystem state", None),
+            ("Filesystem features", "has_journal extent needs_recovery"),
+            ("Filesystem features", "has_journal extent orphan_present"),
+            ("Filesystem features", "has_journal extent unreviewed"),
+            ("Filesystem features", "has_journal extent extent"),
+            ("Journal device", "0x0002"),
+            ("First orphan inode", "12"),
+        ):
+            proof = review(b"fixture")
+            guest = DummyGuest(proof)
+            guest.superblock = [(k, v) for k, v in guest.superblock if k != key]
+            if value is not None:
+                guest.superblock.append((key, value))
+            with self.subTest(key=key, value=value), self.assertRaises(scan.Refused):
+                scan.inspect_filesystems(guest, proof["packages"])
+            self.assertEqual(guest.calls, ["ext4-superblock-read-only"])
+        proof = review(b"fixture")
+        guest = DummyGuest(proof)
+        guest.superblock.append(("Filesystem state", "clean"))
+        with self.assertRaises(scan.Refused):
+            scan.inspect_filesystems(guest, proof["packages"])
+
+    def test_incus_version_matches_phase_one_contract(self):
+        image = b"fixture"
+        proof = review(image)
+        DummyGuest(proof)
+        def validate(version):
+            proof["packages"]["incus"]["version"] = version
+            encoded = json.dumps(proof, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+            return scan.checked_review(encoded, len(image), hash_bytes(image), "a" * 64)
+        for valid in ("6.0.4-2", "1:7.0.1-5~bpo13+1"):
+            self.assertEqual(validate(valid)["incus"]["version"], valid)
+        for invalid in ("5.4-1", "8.0-1", "7", "7.a", "7.0-"):
+            with self.subTest(version=invalid), self.assertRaises(scan.Refused):
+                validate(invalid)
 
     def test_status_refuses_unpacked_duplicate_and_pending_trigger(self):
         row = b"Package: x\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1\n"

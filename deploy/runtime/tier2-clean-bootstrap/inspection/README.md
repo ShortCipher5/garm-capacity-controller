@@ -27,8 +27,17 @@ The scanner hashes the image before and after and supplies only its held
 descriptor's kernel path to QEMU as a local file, explicitly `raw` and
 read-only. It uses one GPT disk with two partitions only: a FAT EFI system
 partition containing the fixed fallback amd64 PE/EFI application and a
-Linux root-x86-64 ext4 partition (mounted inside the appliance with
-`ro,noload`). No guest execution, host or FUSE mount, host devices, machine
+Linux root-x86-64 ext4 partition. Before **any** mount, the appliance call
+`tune2fs_l("/dev/sda2")` reads the superblock through its fixed list-only
+`tune2fs -l` API. The supported e2fsprogs output must show exactly
+`Filesystem state: clean`, an internal `Journal inode: 8`, and the
+allowlisted Debian ext4 feature subset. A duplicate field, missing field,
+external journal, orphan state, `needs_recovery`, unknown feature, or
+unrecognized filesystem state refuses inspection before mounting. The
+root is still mounted inside the appliance with `ro,noload`. This is
+not a full filesystem consistency check or a promise about a differently
+versioned appliance; qualify the installed API and its output separately.
+No guest execution, host or FUSE mount, host devices, machine
 boot, or disk format autodetection is requested. The PE header alone
 does not verify firmware bootability, UKI contents or Secure Boot.
 
@@ -54,7 +63,7 @@ LF, an exact object:
 - `image_sha256`, `image_size`, `recipe_sha256` (independently reviewed
   exact controller pristine-init source), `build_attestation_sha256`
 - `packages`: exactly `incus`, `incus-base`, `incus-client`, and
-  `dnsmasq-base`. Each has exact `version`, `architecture: "amd64"`,
+  `dnsmasq-base`. Each has exact `version` (Incus 6.x or 7.x), `architecture: "amd64"`,
   `deb_sha256`, `inrelease_sha256`, and `packages_index_sha256`.
   Add `payload_sha256` only for incus-base (/usr/libexec/incus/incusd),
   incus-client (/usr/bin/incus), and dnsmasq-base (/usr/sbin/dnsmasq).
@@ -87,6 +96,8 @@ python3 -B -m unittest -v test_inspect_image.py
 ```
 
 Source contracts: [libguestfs Python API](https://libguestfs.org/guestfs-python.3.html),
-[libguestfs API and fixed appliance](https://libguestfs.org/guestfs.3.html),
+[libguestfs list-only tune2fs_l API](https://libguestfs.org/guestfs.3.html#guestfs_tune2fs_l),
+[e2fsprogs 1.47.2 superblock labels](https://github.com/tytso/e2fsprogs/blob/v1.47.2/lib/e2p/ls.c),
+[e2fsprogs 1.47.2 feature names](https://github.com/tytso/e2fsprogs/blob/v1.47.2/lib/e2p/feature.c),
 [Debian apt-secure](https://manpages.debian.org/trixie/apt/apt-secure.8.en.html),
 and [Debian archive authenticity chain](https://www.debian.org/doc/manuals/debian-handbook/sect.package-authentication.en.html).
