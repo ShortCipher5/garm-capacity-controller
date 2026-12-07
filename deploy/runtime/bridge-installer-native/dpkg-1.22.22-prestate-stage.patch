@@ -189,3 +189,130 @@
    dpkg_locales_init(PACKAGE);
    dpkg_program_init("dpkg");
    set_force_default(FORCE_ALL);
+--- a/lib/dpkg/trignote.c
++++ b/lib/dpkg/trignote.c
+@@ -22,6 +22,10 @@
+ 
+ #include <config.h>
+ #include <compat.h>
++
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++#include <stdlib.h>
++#endif
+ 
+ #include <string.h>
+ 
+@@ -63,6 +67,10 @@
+ bool
+ trig_note_pend(struct pkginfo *pend, const char *trig)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	if (!trig_note_pend_core(pend, trig))
+ 		return false;
+ 
+@@ -84,6 +92,10 @@
+ bool
+ trig_note_aw(struct pkginfo *pend, struct pkginfo *aw)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	struct trigaw *ta;
+ 
+ 	/* We search through aw's list because that's probably shorter. */
+--- a/lib/dpkg/triglib.c
++++ b/lib/dpkg/triglib.c
+@@ -229,6 +229,10 @@
+ static void
+ trig_activate_start(const char *name)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	dtki = trig_classify_byname(name);
+ 	trig_activating_name = nfstrsave(name);
+ 	dtki->activate_start();
+@@ -510,6 +514,10 @@
+ void
+ trig_file_interests_save(void)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	if (filetriggers_edited <= 0)
+ 		return;
+ 
+@@ -572,6 +580,10 @@
+ void
+ trig_file_activate_byname(const char *trig, struct pkginfo *aw)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	struct fsys_namenode *fnn = trigh.namenode_find(trig, 1);
+ 
+ 	if (fnn)
+@@ -581,6 +593,10 @@
+ void
+ trig_file_activate(struct fsys_namenode *trig, struct pkginfo *aw)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	struct trigfileint *tfi;
+ 
+ 	for (tfi = *trigh.namenode_interested(trig); tfi;
+@@ -656,6 +672,10 @@
+                           struct pkgbin *pkgbin, int signum,
+                           enum trig_options opts)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	const struct trigkindinfo *tki = trig_classify_byname(trig);
+ 
+ 	if (filetriggers_edited < 0)
+@@ -792,6 +812,10 @@
+ void
+ trig_incorporate(enum modstatdb_rw cstatus)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	enum trigdef_update_status ur;
+ 	enum trigdef_update_flags tduf;
+ 
+--- a/src/main/trigproc.c
++++ b/src/main/trigproc.c
+@@ -94,6 +94,10 @@
+ static void
+ trigproc_enqueue_deferred(struct pkginfo *pend)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	if (f_triggers < 0)
+ 		return;
+ 	ensure_package_clientdata(pend);
+@@ -146,6 +150,10 @@
+ void
+ trigproc_run_deferred(void)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	jmp_buf ejbuf;
+ 
+ 	debug(dbg_triggers, "trigproc_run_deferred");

@@ -66,6 +66,13 @@ expect_contender(int fd, int blocked)
 extern bool modstatdb_can_lock(void);
 extern void garm_fixture_call_native_db_open(void);
 extern void garm_fixture_call_native_trigger_start(void);
+extern void garm_fixture_call_native_trigger_record(void);
+extern void garm_fixture_call_native_trigger_awaiter(void);
+extern void garm_fixture_call_native_trigger_file(void);
+extern void garm_fixture_call_native_trigger_recovery(void);
+extern void garm_fixture_call_native_trigger_registry(void);
+extern void garm_fixture_call_native_trigger_interest(void);
+extern void garm_fixture_call_native_trigger_run(void);
 
 static void
 expect_stage_abort(void (*call)(void))
@@ -123,6 +130,13 @@ during_native_adoption(int archive, void *arg)
     assert(!modstatdb_can_lock());
     expect_stage_abort(garm_fixture_call_native_db_open);
     expect_stage_abort(garm_fixture_call_native_trigger_start);
+    expect_stage_abort(garm_fixture_call_native_trigger_record);
+    expect_stage_abort(garm_fixture_call_native_trigger_awaiter);
+    expect_stage_abort(garm_fixture_call_native_trigger_file);
+    expect_stage_abort(garm_fixture_call_native_trigger_recovery);
+    expect_stage_abort(garm_fixture_call_native_trigger_registry);
+    expect_stage_abort(garm_fixture_call_native_trigger_interest);
+    expect_stage_abort(garm_fixture_call_native_trigger_run);
     assert(garm_bridge_dpkg_stage_continue(e, c->archive, during_native_adoption, c) == EINVAL);
     expect_contender(e->db_lock, 1);
     expect_contender(e->triggers_lock, 1);

@@ -74,6 +74,25 @@ Still required before a write path exists:
   object, Linux synthetic contention test, and offline asset inventory are not
   equivalent to installed qualification.
 
+## Native trigger quarantine in the staged build
+
+The staged source now terminates before generic trigger activation, pending
+and awaiter state recording, file-interest persistence or control-file
+interest changes, deferred-trigger incorporation/recovery, and deferred
+enqueue/run. These are separate deny points: not running deferred scripts
+alone would still allow status changes and queue or registry writes. The
+synthetic callback exercises representative entry points while the parent
+retains the original database and trigger locks; the fixture checks that
+the aborting child cannot replace that custody.
+
+This is not a zero-trigger approval. There is no permitted mutating
+continuation, and a future installer must establish exact file/explicit
+trigger eligibility before its first possible effect or use a reviewed
+descriptor-scoped trigger adapter. Package payload writes, durable database
+transitions/recovery, loader/executable confinement, and maintainer-script
+effects still need independent enforcement. A refusal after any possible
+effect is an ambiguous hold, not proof of rollback or permission to retry.
+
 ## Production architecture decision
 
 A generic dpkg continuation cannot safely inherit these two slots unchanged.
