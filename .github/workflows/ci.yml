@@ -29,6 +29,9 @@ jobs:
           python3 -B -m unittest discover -s deploy/runtime/tier2-clean-bootstrap -p 'test_*.py' -v
           (cd deploy/runtime/tier2-clean-bootstrap/mkosi && python3 -B -m unittest discover -p 'test_*.py' -v)
           python3 -B -m unittest discover -s deploy/runtime/tier2-clean-bootstrap/inspection -p 'test_*.py' -v
+      - name: Verify declared Debian archive evidence (synthetic only)
+        working-directory: deploy/runtime/bridge-installer-native/archive-evidence
+        run: python3 -B -m unittest discover -p 'test_*.py' -v
       - name: Prepared diagnostic parser and hash checks (no root execution)
         run: python3 -B -m unittest discover -s internal/nativeprovision -p diagnostic_test.py -v
       - name: Validate bounded native asset upload recipe
