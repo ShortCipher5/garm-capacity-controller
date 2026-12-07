@@ -140,3 +140,73 @@ test("BridgePackage renders frozen effect summary before approval and vetted pre
     await server.close();
   }
 });
+
+test("ReviewedRepositoryOrigin renders immutable numeric GitHub identity, receipt next step, and graceful stock GARM 501 fallback", async () => {
+  const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: "custom" });
+  try {
+    const { ReviewedRepositoryOrigin } = await server.ssrLoadModule("/src/incus-host-setup.jsx");
+    const target = { target_id: "edge-1", repository_origin_target: "edge-1" };
+    const now = Date.now();
+    const initialReview = {
+      bound: target,
+      token: "c".repeat(64),
+      originRequestID: "11111111-2222-4333-8444-555555555555",
+      githubID: 901234,
+      githubOwnerID: 4200,
+      owner: "fixture-org",
+      name: "fixture-repo",
+      credentialName: "github-app-cred",
+      credentialID: 7,
+      credentialRevision: "rev-2026-01",
+      forgeEndpoint: "github.com",
+      expiresAt: now + 60000,
+      startedAt: { monotonic: 0, wall: now },
+      receivedAt: { monotonic: 0, wall: now },
+      remainingMs: 60000,
+    };
+
+    // 1. Compatible origin review shows numeric GitHub IDs, credential revision, and dormant default.
+    const reviewHTML = renderToStaticMarkup(React.createElement(ReviewedRepositoryOrigin, {
+      target, blocked: false, attempt: null, onAttempt: () => {}, initialReview,
+    }));
+    assert.match(reviewHTML, /Immutable numeric GitHub repository ID/);
+    assert.match(reviewHTML, /<code>901234<\/code>/);
+    assert.match(reviewHTML, /<code>4200<\/code>/);
+    assert.match(reviewHTML, /rev-2026-01/);
+    assert.match(reviewHTML, /dormant\/disabled by default/);
+
+    // 2. Stock GARM v0.2.2 graceful 501 manual administration notice.
+    const unsupportedHTML = renderToStaticMarkup(React.createElement(ReviewedRepositoryOrigin, {
+      target, blocked: false, attempt: null, onAttempt: () => {}, initialUnsupported: true,
+    }));
+    assert.match(unsupportedHTML, /Automatic new-repository registration is unavailable on stock GARM v0\.2\.2/);
+    assert.match(unsupportedHTML, /manual creation and pasted UUIDs do not create an automatic controller receipt/);
+
+    // 3. Confirmed original receipt shows repository UUID + next step (disabled Stock pool staging).
+    const recordedHTML = renderToStaticMarkup(React.createElement(ReviewedRepositoryOrigin, {
+      target, blocked: false,
+      attempt: {
+        stage: "recorded",
+        repositoryID: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        originRequestID: "11111111-2222-4333-8444-555555555555",
+        githubID: 901234,
+        githubOwnerID: 4200,
+        owner: "fixture-org",
+        name: "fixture-repo",
+        forgeEndpoint: "github.com",
+      },
+      onAttempt: () => {},
+    }));
+    assert.match(recordedHTML, /Original repository acknowledgment verified/);
+    assert.match(recordedHTML, /stage a disabled Stock pool/);
+    assert.match(recordedHTML, /aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/);
+
+    // 4. Ambiguous / held attempt directs to read-only receipt recovery without retry.
+    const heldHTML = renderToStaticMarkup(React.createElement(ReviewedRepositoryOrigin, {
+      target, blocked: false, attempt: { stage: "unknown" }, onAttempt: () => {},
+    }));
+    assert.match(heldHTML, /held for read-only receipt recovery\. No retry was sent\./);
+  } finally {
+    await server.close();
+  }
+});

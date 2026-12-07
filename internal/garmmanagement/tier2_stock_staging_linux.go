@@ -42,6 +42,10 @@ type Tier2StockStageReview struct {
 type Tier2StockStageSummary struct {
 	RepositoryID, StageID, ProviderName, ForgeEndpoint string
 	RepositoryFingerprint, SpecFingerprint             string
+	GitHubID, GitHubOwnerID                            int64
+	Owner, Name                                        string
+	CredentialName                                     string
+	CredentialID                                       uint64
 	ExpiresAt                                          time.Time
 }
 
@@ -131,6 +135,9 @@ func (s *ReviewedTier2StockStager) Review(ctx context.Context) (Tier2StockStageR
 	return Tier2StockStageReview{s, origin, Tier2StockStageSummary{
 		RepositoryID: s.scope.RepositoryID, StageID: s.stageID, ProviderName: s.scope.Spec.ProviderName, ForgeEndpoint: s.scope.ForgeEndpoint,
 		RepositoryFingerprint: repo.Fingerprint, SpecFingerprint: garmapi.DisabledPoolSpecFingerprint(s.scope.Spec),
+		GitHubID: origin.Scope.GitHubID, GitHubOwnerID: origin.Scope.GitHubOwnerID,
+		Owner: origin.Scope.Owner, Name: origin.Scope.Name,
+		CredentialName: origin.Scope.CredentialName, CredentialID: origin.Scope.CredentialID,
 		ExpiresAt: time.Now().Add(2 * time.Minute),
 	}}, nil
 }

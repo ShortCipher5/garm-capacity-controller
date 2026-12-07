@@ -14,6 +14,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmmanagement"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/incussetup"
 )
 
 func TestReviewedTier2RepositoryOriginFailsClosedOnStockGARMAndRejectsPastedUUID(t *testing.T) {
@@ -109,5 +110,46 @@ func TestReviewedTier2RepositoryOriginFailsClosedOnStockGARMAndRejectsPastedUUID
 	w = call(tier2RepoOriginStatusPath, `{"target":"target-1"}`)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "confirmed_original_acknowledgment") {
 		t.Fatalf("status failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// Verify GET /admin/api/v1/incus-setup advertises repository_origin_target for the exact pinned target only.
+	fullHandler, store, _ := fixture(t)
+	if err := store.InitializeIncusSetup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	cred := strings.Repeat("e", 64)
+	plan := bootstrapFixture(t).Plan
+	target := incussetup.Target{Address: plan.Address, Port: plan.Port, User: plan.AdminUser, HostKey: plan.HostKey, AdminFingerprint: plan.AdminKeyFingerprint}
+	stop, err := fullHandler.SetIncusSetup(map[string]IncusSetupTarget{
+		"target-1": {Target: target, Execute: func(context.Context, *incussetup.Report) (incussetup.Report, error) {
+			return incussetup.Report{}, nil
+		}},
+		"target-2": {Target: target, Execute: func(context.Context, *incussetup.Report) (incussetup.Report, error) {
+			return incussetup.Report{}, nil
+		}},
+	}, cred)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	fullHandler.tier2RepoOrigin = &tier2RepoOriginControl{target: "target-1", now: time.Now}
+	getReq := httptest.NewRequest(http.MethodGet, "https://127.0.0.1/admin/api/v1/incus-setup", nil)
+	getReq.Header.Set("Authorization", "Bearer "+cred)
+	getW := httptest.NewRecorder()
+	fullHandler.ServeHTTP(getW, getReq)
+	if getW.Code != 200 {
+		t.Fatalf("list targets failed: %d %s", getW.Code, getW.Body.String())
+	}
+	var listed struct {
+		Targets []map[string]any `json:"targets"`
+	}
+	if err := json.Unmarshal(getW.Body.Bytes(), &listed); err != nil || len(listed.Targets) != 2 {
+		t.Fatalf("unexpected target list: %v %s", err, getW.Body.String())
+	}
+	if listed.Targets[0]["repository_origin_target"] != "target-1" {
+		t.Fatalf("target-1 missing repository_origin_target: %+v", listed.Targets[0])
+	}
+	if _, leaked := listed.Targets[1]["repository_origin_target"]; leaked {
+		t.Fatalf("target-2 unexpectedly advertised repository_origin_target: %+v", listed.Targets[1])
 	}
 }

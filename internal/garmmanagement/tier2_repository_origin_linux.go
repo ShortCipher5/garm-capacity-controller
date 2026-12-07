@@ -34,16 +34,17 @@ type Tier2RepositoryOriginScope struct {
 }
 
 type Tier2RepositoryOriginSummary struct {
-	OriginRequestID string    `json:"origin_request_id"`
-	GitHubHost      string    `json:"github_host"`
-	GitHubID        int64     `json:"github_id"`
-	GitHubOwnerID   int64     `json:"github_owner_id"`
-	Owner           string    `json:"owner"`
-	Name            string    `json:"name"`
-	CredentialName  string    `json:"credential_name"`
-	CredentialID    uint64    `json:"credential_id"`
-	ForgeEndpoint   string    `json:"forge_endpoint"`
-	ExpiresAt       time.Time `json:"expires_at"`
+	OriginRequestID    string    `json:"origin_request_id"`
+	GitHubHost         string    `json:"github_host"`
+	GitHubID           int64     `json:"github_id"`
+	GitHubOwnerID      int64     `json:"github_owner_id"`
+	Owner              string    `json:"owner"`
+	Name               string    `json:"name"`
+	CredentialName     string    `json:"credential_name"`
+	CredentialID       uint64    `json:"credential_id"`
+	CredentialRevision string    `json:"credential_revision"`
+	ForgeEndpoint      string    `json:"forge_endpoint"`
+	ExpiresAt          time.Time `json:"expires_at"`
 }
 
 type Tier2RepositoryOriginReview struct {
@@ -146,16 +147,17 @@ func (r *ReviewedRepositoryOriginRegistrar) Review(ctx context.Context) (Tier2Re
 	return Tier2RepositoryOriginReview{
 		owner: r,
 		summary: Tier2RepositoryOriginSummary{
-			OriginRequestID: r.scope.key(),
-			GitHubHost:      r.scope.GitHubHost,
-			GitHubID:        r.scope.GitHubID,
-			GitHubOwnerID:   r.scope.GitHubOwnerID,
-			Owner:           r.scope.Owner,
-			Name:            r.scope.Name,
-			CredentialName:  r.scope.CredentialName,
-			CredentialID:    r.scope.CredentialID,
-			ForgeEndpoint:   r.scope.ForgeEndpoint,
-			ExpiresAt:       time.Now().Add(2 * time.Minute),
+			OriginRequestID:    r.scope.key(),
+			GitHubHost:         r.scope.GitHubHost,
+			GitHubID:           r.scope.GitHubID,
+			GitHubOwnerID:      r.scope.GitHubOwnerID,
+			Owner:              r.scope.Owner,
+			Name:               r.scope.Name,
+			CredentialName:     r.scope.CredentialName,
+			CredentialID:       r.scope.CredentialID,
+			CredentialRevision: r.credRev,
+			ForgeEndpoint:      r.scope.ForgeEndpoint,
+			ExpiresAt:          time.Now().Add(2 * time.Minute),
 		},
 	}, nil
 }

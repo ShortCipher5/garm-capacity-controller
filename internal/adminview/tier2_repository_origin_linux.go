@@ -146,19 +146,20 @@ func (h *Handler) serveReviewedTier2RepositoryOrigin(w http.ResponseWriter, r *h
 		s := rev.Summary()
 		c.token, c.pending, c.expires = hex.EncodeToString(entropy[:]), rev, s.ExpiresAt
 		tier2LinkRespond(w, 200, map[string]any{
-			"target":            c.target,
-			"review_token":      c.token,
-			"expires_at":        c.expires.UTC(),
-			"origin_request_id": s.OriginRequestID,
-			"github_host":       s.GitHubHost,
-			"github_id":         s.GitHubID,
-			"github_owner_id":   s.GitHubOwnerID,
-			"owner":             s.Owner,
-			"name":              s.Name,
-			"credential_name":   s.CredentialName,
-			"credential_id":     s.CredentialID,
-			"forge_endpoint":    s.ForgeEndpoint,
-			"status":            "reviewed_dormant_origin",
+			"target":              c.target,
+			"review_token":        c.token,
+			"expires_at":          c.expires.UTC(),
+			"origin_request_id":   s.OriginRequestID,
+			"github_host":         s.GitHubHost,
+			"github_id":           s.GitHubID,
+			"github_owner_id":     s.GitHubOwnerID,
+			"owner":               s.Owner,
+			"name":                s.Name,
+			"credential_name":     s.CredentialName,
+			"credential_id":       s.CredentialID,
+			"credential_revision": s.CredentialRevision,
+			"forge_endpoint":      s.ForgeEndpoint,
+			"status":              "reviewed_dormant_origin",
 		})
 	case tier2RepoOriginConfirmPath:
 		if c.attempted || !c.now().Before(c.expires) || !tier2LinkMatches(in.Token, c.token) {

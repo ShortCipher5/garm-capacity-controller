@@ -551,6 +551,139 @@ export function BridgePackage({target, plan, refusalCode, busy, blocked, status,
   </section>;
 }
 
+const hasRepoOrigin = target => typeof target?.target_id==="string" && /^[A-Za-z0-9_-]{1,64}$/.test(target.target_id) &&
+  target.repository_origin_target===target.target_id;
+const positiveInt = v => Number.isSafeInteger(v) && v > 0;
+const safeGitHubSegment = v => typeof v==="string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(v);
+
+function readRepoOriginReview(value, target, startedAt) {
+  if (!startedAt || value?.target!==target.target_id || value.status!=="reviewed_dormant_origin" ||
+      !validReviewDigest(value.review_token) || !linkUUID(value.origin_request_id) ||
+      !positiveInt(value.github_id) || !positiveInt(value.github_owner_id) ||
+      !safeGitHubSegment(value.owner) || !safeGitHubSegment(value.name) ||
+      !stockStageLabel(value.credential_name) || !positiveInt(value.credential_id) ||
+      !stockStageLabel(value.forge_endpoint) ||
+      (value.credential_revision!==undefined && !stockStageLabel(value.credential_revision))) return null;
+  const expiresAt=linkUTC(value.expires_at), receivedAt=readBridgePreviewClock();
+  if (!Number.isFinite(expiresAt)) return null;
+  const reviewed={
+    bound:target, token:value.review_token, originRequestID:value.origin_request_id,
+    githubID:value.github_id, githubOwnerID:value.github_owner_id,
+    owner:value.owner, name:value.name,
+    credentialName:value.credential_name, credentialID:value.credential_id,
+    credentialRevision:value.credential_revision || "",
+    forgeEndpoint:value.forge_endpoint,
+    expiresAt, startedAt, receivedAt, remainingMs:Math.min(expiresAt-startedAt.wall,120000),
+  };
+  return bridgePreviewRemaining(reviewed,receivedAt,startedAt)>0 ? reviewed : null;
+}
+
+function readRepoOriginReceipt(value, target, expected) {
+  if (value?.target!==target.target_id || value.status!=="confirmed_original_acknowledgment" ||
+      !linkUUID(value.origin_request_id) || !linkUUID(value.repository_id) ||
+      !positiveInt(value.github_id) || !positiveInt(value.github_owner_id) ||
+      !safeGitHubSegment(value.owner) || !safeGitHubSegment(value.name) ||
+      !stockStageLabel(value.forge_endpoint)) return null;
+  if (expected && (value.origin_request_id!==expected.originRequestID || value.github_id!==expected.githubID ||
+      value.github_owner_id!==expected.githubOwnerID)) return null;
+  return {
+    stage:"recorded", originRequestID:value.origin_request_id, repositoryID:value.repository_id,
+    githubID:value.github_id, githubOwnerID:value.github_owner_id,
+    owner:value.owner, name:value.name, forgeEndpoint:value.forge_endpoint,
+    expected:{originRequestID:value.origin_request_id, githubID:value.github_id, githubOwnerID:value.github_owner_id},
+  };
+}
+
+export function ReviewedRepositoryOrigin({target, blocked, attempt, onAttempt, initialReview=null, initialUnsupported=false}) {
+  const token=useRef(null), active=useRef(null), epoch=useRef(0);
+  const [review,setReview]=useState(initialReview), [approved,setApproved]=useState(false);
+  const [unsupported,setUnsupported]=useState(initialUnsupported);
+  const [busy,setBusy]=useState(false), [message,setMessage]=useState("");
+  useEffect(()=>{
+    const restored=e=>{if(e.persisted){epoch.current++;setReview(null);setApproved(false);if(token.current)token.current.value="";}};
+    window.addEventListener("pageshow",restored);
+    return ()=>{active.current?.abort();active.current=null;window.removeEventListener("pageshow",restored);};
+  },[target.target_id]);
+  const valid=review?.bound===target && !attempt && !blocked &&
+    bridgePreviewRemaining(review,readBridgePreviewClock(),review.receivedAt)>0 ? review : null;
+  async function send(action) {
+    if(active.current || !hasRepoOrigin(target) || (action!=="status" && (blocked||attempt)) ||
+        (action==="confirm" && (!valid||!approved||bridgePreviewRemaining(valid,readBridgePreviewClock(),valid.receivedAt)<=0))) return;
+    const credential=token.current.value.trim();token.current.value="";
+    if(!validReviewDigest(credential)){setMessage("Enter the separate management token for this repository registration request.");return;}
+    const startedAt=readBridgePreviewClock(), currentEpoch=epoch.current;
+    if(action==="review"&&!startedAt){setMessage("The review clock is unavailable. No request was sent.");return;}
+    const controller=new AbortController();
+    active.current=controller;setBusy(true);setMessage("");setReview(null);setApproved(false);
+    const expected=action==="confirm"?{originRequestID:valid.originRequestID,githubID:valid.githubID,githubOwnerID:valid.githubOwnerID}:attempt?.expected;
+    if(action==="confirm")onAttempt(target.target_id,{stage:"unknown",expected});
+    const timer=setTimeout(()=>controller.abort(),14000);
+    try {
+      const body=action==="confirm"?{target:target.target_id,review_token:valid.token,confirm:true}:{target:target.target_id};
+      const response=await fetch("/admin/api/v1/incus-setup/repository-origin/"+action,{
+        method:"POST",signal:controller.signal,redirect:"error",cache:"no-store",credentials:"omit",
+        headers:{Authorization:"Bearer "+credential,"Content-Type":"application/json",Accept:"application/json"},body:JSON.stringify(body)});
+      const data=await response.json();
+      if(active.current!==controller)return;
+      if(response.status===501 && data?.status==="unsupported_stock_garm_origin_capability"){
+        setUnsupported(true);
+        if(action==="confirm")onAttempt(target.target_id,null);
+        return;
+      }
+      if(action==="confirm" && response.status===409 && data?.status==="origin_conflict"){
+        setMessage("Duplicate or conflicting repository registration already exists upstream. No second write was sent; check original receipt status or resolve manually in GARM.");
+        return;
+      }
+      if(action==="review"){
+        if(response.status===409 && data?.status==="read_status_only"){
+          onAttempt(target.target_id,{stage:"unknown"});return;
+        }
+        const next=response.status===200 && epoch.current===currentEpoch && readRepoOriginReview(data,target,startedAt);
+        if(!next)throw Error("No verified repository origination review.");
+        setUnsupported(false);setReview(next);return;
+      }
+      const receipt=response.status===200 && readRepoOriginReceipt(data,target,expected);
+      if(!receipt)throw Error("No verified repository origination receipt.");
+      setUnsupported(false);onAttempt(target.target_id,receipt);
+    }catch{
+      if(active.current===controller)setMessage(action==="review"
+        ?"No compatible repository origination review was available. No registration was requested."
+        :action==="status"?"No matching original repository receipt was verified. This does not establish that nothing changed."
+        :"The repository registration outcome is uncertain. Check original receipt status without sending a second write.");
+    }finally{clearTimeout(timer);if(active.current===controller){active.current=null;setBusy(false);}}
+  }
+  return <section aria-label="New repository original acknowledgment">
+    <h5>New repository original acknowledgment</h5>
+    <p>Automatic new-repository registration requires an upstream GARM server supporting atomic request-keyed receipts and immutable numeric GitHub owner/repository identity binding. Slugs and pasted UUIDs are never accepted as proof.</p>
+    {unsupported&&<p role="status">Automatic new-repository registration is unavailable on stock GARM v0.2.2 (missing atomic request-keyed origination and immutable numeric GitHub identity receipt). Register and manage new repositories manually in Stock GARM; manual creation and pasted UUIDs do not create an automatic controller receipt.</p>}
+    <label>Repository origination management token <input type="password" autoComplete="off" spellCheck={false} ref={token} disabled={busy}/></label>
+    {!attempt&&<button type="button" disabled={busy||blocked} onClick={()=>send("review")}>Review new repository registration</button>}
+    {valid&&<>
+      <dl>
+        <dt>GitHub repository</dt><dd><code>{valid.owner}/{valid.name}</code></dd>
+        <dt>Immutable numeric GitHub repository ID</dt><dd><code>{valid.githubID}</code></dd>
+        <dt>Immutable numeric GitHub owner ID</dt><dd><code>{valid.githubOwnerID}</code></dd>
+        <dt>Credential scope</dt><dd><code>{valid.credentialName}</code> (ID <code>{valid.credentialID}</code>{valid.credentialRevision&&<>, revision <code>{valid.credentialRevision}</code></>})</dd>
+        <dt>Forge endpoint</dt><dd><code>{valid.forgeEndpoint}</code></dd>
+        <dt>Origin request ID</dt><dd><code>{valid.originRequestID}</code></dd>
+      </dl>
+      <p>Review expires at <time dateTime={new Date(valid.expiresAt).toISOString()}>{new Date(valid.expiresAt).toLocaleTimeString()}</time>. Repository will be registered dormant/disabled by default.</p>
+      <label><input type="checkbox" checked={approved} disabled={busy} onChange={e=>setApproved(e.target.checked)}/> I approve registering only this pinned numeric GitHub repository identity in dormant mode.</label>
+      <button type="button" disabled={busy||!approved} onClick={()=>send("confirm")}>Register reviewed repository</button>
+    </>}
+    <button type="button" disabled={busy} onClick={()=>send("status")}>Check original repository receipt without registering</button>
+    {attempt?.stage==="recorded"?<>
+      <dl>
+        <dt>Original GARM repository ID</dt><dd><code>{attempt.repositoryID}</code></dd>
+        <dt>Origin request ID</dt><dd><code>{attempt.originRequestID}</code></dd>
+        <dt>Immutable numeric GitHub IDs</dt><dd>repo <code>{attempt.githubID}</code>, owner <code>{attempt.githubOwnerID}</code> (<code>{attempt.owner}/{attempt.name}</code>)</dd>
+      </dl>
+      <p role="status">Original repository acknowledgment verified. Next step: review and stage a disabled Stock pool for this acknowledged repository. Placement is not enabled.</p>
+    </>:attempt&&<p role="status">{busy?"Checking original repository receipt…":"Repository registration held for read-only receipt recovery. No retry was sent."}</p>}
+    {message&&<p role="status">{message}</p>}
+  </section>;
+}
+
 const hasStockStage = target => typeof target?.target_id==="string" && /^[A-Za-z0-9_-]{1,64}$/.test(target.target_id) &&
   target.stock_stage_target===target.target_id;
 const stockStageLabel = value => typeof value==="string" && value.length<=128 && value.trim()===value && /^[ -~]+$/.test(value);
@@ -562,9 +695,15 @@ function readStockStageReview(value,target,startedAt) {
       ![value.review_token,value.repository_fingerprint,value.spec_fingerprint].every(validReviewDigest)) return null;
   const expiresAt=linkUTC(value.expires_at), receivedAt=readBridgePreviewClock();
   if (!Number.isFinite(expiresAt)) return null;
+  const githubIdentity = positiveInt(value.github_id) && positiveInt(value.github_owner_id) &&
+    safeGitHubSegment(value.owner) && safeGitHubSegment(value.name)
+    ? {githubID:value.github_id, githubOwnerID:value.github_owner_id, owner:value.owner, name:value.name,
+      credentialName:stockStageLabel(value.credential_name)?value.credential_name:"",
+      credentialID:positiveInt(value.credential_id)?value.credential_id:0}
+    : null;
   const reviewed={bound:target,token:value.review_token,repository:value.repository,provider:value.provider,forge:value.forge,
     stageID:value.stage_id,repositoryFingerprint:value.repository_fingerprint,specFingerprint:value.spec_fingerprint,
-    expiresAt,startedAt,receivedAt,remainingMs:Math.min(expiresAt-startedAt.wall,120000)};
+    githubIdentity, expiresAt,startedAt,receivedAt,remainingMs:Math.min(expiresAt-startedAt.wall,120000)};
   return bridgePreviewRemaining(reviewed,receivedAt,startedAt)>0 ? reviewed : null;
 }
 
@@ -684,6 +823,8 @@ function ReviewedDisabledStage({target,blocked,attempt,onAttempt,group=false}) {
     {!attempt&&<button type="button" disabled={busy||blocked} onClick={()=>send("review")}>{group?"Review inactive group intent":"Review disabled Stock pool"}</button>}
     {valid&&<>
       {group?<GroupStageScope scope={valid.expected}/>:<dl><dt>Repository ID</dt><dd><code>{valid.repository}</code></dd>
+        {valid.githubIdentity&&<><dt>Verified numeric GitHub identity</dt><dd><code>{valid.githubIdentity.owner}/{valid.githubIdentity.name}</code> (repo ID <code>{valid.githubIdentity.githubID}</code>, owner ID <code>{valid.githubIdentity.githubOwnerID}</code>)</dd>
+        {valid.githubIdentity.credentialName&&<><dt>Verified credential scope</dt><dd><code>{valid.githubIdentity.credentialName}</code>{valid.githubIdentity.credentialID>0&&<> (ID <code>{valid.githubIdentity.credentialID}</code>)</>}</dd></>}</>}
         <dt>Stock provider</dt><dd><code>{valid.provider}</code></dd>
         <dt>Forge</dt><dd><code>{valid.forge}</code></dd>
         <dt>Stage ID</dt><dd><code>{valid.stageID}</code></dd>
@@ -708,6 +849,7 @@ function ReviewedDisabledStage({target,blocked,attempt,onAttempt,group=false}) {
 export function IncusHostSetup({onDiscoveryHint}) {
   const [targets, setTargets]=useState([]), [id,setID]=useState(""), [review,setReview]=useState(null), [message,setMessage]=useState(""), [busy,setBusy]=useState(false), [approved,setApproved]=useState(false);
   const [linkAttempts,setLinkAttempts]=useState({});
+  const [originAttempts,setOriginAttempts]=useState({});
   const [stockAttempts,setStockAttempts]=useState({});
   const [groupAttempts,setGroupAttempts]=useState({});
   const [bridgePlan,setBridgePlan]=useState(null), [bridgeRefusal,setBridgeRefusal]=useState(null), [bridgeApproved,setBridgeApproved]=useState(false), [bridgeAttempts,setBridgeAttempts]=useState({});
@@ -935,6 +1077,8 @@ export function IncusHostSetup({onDiscoveryHint}) {
     <button type="button" disabled={busy||!approved} onClick={()=>send("apply")}>Apply reviewed Incus setup</button></>}</>}
     {target?.bridge_apply_configured===true&&<BridgePackage target={target} plan={bridgePlan} refusalCode={bridgeRefusal} busy={busy} blocked={bridgeBlocked}
       status={bridgeStatus} approved={bridgeApproved} onApprove={setBridgeApproved} onSend={send}/>}
+    {hasRepoOrigin(target)&&<ReviewedRepositoryOrigin key={"origin-"+target.target_id} target={target} blocked={busy||target.running===true||held||bridgeUnresolved}
+      attempt={Object.hasOwn(originAttempts,target.target_id)?originAttempts[target.target_id]:null} onAttempt={(targetID,attempt)=>setOriginAttempts(previous=>({...previous,[targetID]:attempt}))}/>}
     {hasStockStage(target)&&<ReviewedDisabledStage key={target.target_id} target={target} blocked={busy||target.running===true||held||bridgeUnresolved}
       attempt={Object.hasOwn(stockAttempts,target.target_id)?stockAttempts[target.target_id]:null} onAttempt={(targetID,attempt)=>setStockAttempts(previous=>({...previous,[targetID]:attempt}))}/>}
     {hasGroupStage(target)&&<ReviewedDisabledStage group key={"group-"+target.target_id} target={target} blocked={busy||target.running===true||held||bridgeUnresolved}

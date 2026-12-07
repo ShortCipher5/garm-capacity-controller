@@ -177,8 +177,15 @@ func (h *Handler) serveReviewedTier2StockStage(w http.ResponseWriter, r *http.Re
 			StageID               string    `json:"stage_id"`
 			RepositoryFingerprint string    `json:"repository_fingerprint"`
 			SpecFingerprint       string    `json:"spec_fingerprint"`
+			GitHubID              int64     `json:"github_id,omitempty"`
+			GitHubOwnerID         int64     `json:"github_owner_id,omitempty"`
+			Owner                 string    `json:"owner,omitempty"`
+			Name                  string    `json:"name,omitempty"`
+			CredentialName        string    `json:"credential_name,omitempty"`
+			CredentialID          uint64    `json:"credential_id,omitempty"`
 			Status                string    `json:"status"`
-		}{s.target, s.token, s.expires.UTC(), v.RepositoryID, v.ProviderName, v.ForgeEndpoint, v.StageID, v.RepositoryFingerprint, v.SpecFingerprint, "reviewed_disabled_only"})
+		}{s.target, s.token, s.expires.UTC(), v.RepositoryID, v.ProviderName, v.ForgeEndpoint, v.StageID, v.RepositoryFingerprint, v.SpecFingerprint,
+			v.GitHubID, v.GitHubOwnerID, v.Owner, v.Name, v.CredentialName, v.CredentialID, "reviewed_disabled_only"})
 	case tier2StockStageConfirmPath:
 		if s.attempted || s.pending.stage == nil || !s.now().Before(s.expires) || !tier2LinkMatches(in.Token, s.token) {
 			tier2LinkError(w, 409, "fresh_exact_review_required_or_read_status")

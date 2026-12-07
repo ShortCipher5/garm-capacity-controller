@@ -181,6 +181,9 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 			if s.targets[id].Bridge != nil {
 				view["bridge_apply_configured"] = true
 			}
+			if h.tier2RepoOrigin != nil && h.tier2RepoOrigin.target == id {
+				view["repository_origin_target"] = id
+			}
 			if h.tier2StockStage != nil && h.tier2StockStage.target == id {
 				view["stock_stage_target"] = id
 			}
