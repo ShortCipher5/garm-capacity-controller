@@ -117,7 +117,19 @@ type observerHeadroomStartupSnapshot interface {
 	headroomSources(observerDashboardConfig) (map[string]observerview.HeadroomSource, error)
 }
 
+type observerDashboardTimestampRoute struct {
+	role    *observerTimestampTLS
+	handler http.Handler
+}
+
 func serveObserverDashboardWithPreparedCredentials(ctx context.Context, c observerDashboardConfig, listener net.Listener, pressure observerPressureAddon, snapshot *observerDashboardTLSSnapshot, inventory observerHeadroomStartupSnapshot) error {
+	return serveObserverDashboardWithTimestamp(ctx, c, listener, pressure, snapshot, inventory, nil)
+}
+
+func serveObserverDashboardWithTimestamp(ctx context.Context, c observerDashboardConfig, listener net.Listener, pressure observerPressureAddon, snapshot *observerDashboardTLSSnapshot, inventory observerHeadroomStartupSnapshot, timestamp *observerDashboardTimestampRoute) error {
+	if timestamp != nil && (snapshot == nil || pressure == nil || timestamp.role == nil || timestamp.handler == nil) {
+		return gatewayrpc.ErrConfiguration
+	}
 	preparedStart := snapshot != nil || inventory != nil
 	if (preparedStart && (ctx == nil || ctx.Err() != nil || listener != nil)) || (snapshot != nil && !snapshot.matches(c)) {
 		return gatewayrpc.ErrConfiguration
@@ -224,6 +236,10 @@ func serveObserverDashboardWithPreparedCredentials(ctx context.Context, c observ
 	bindPreparedObserverRequests(server, ctx, preparedStart)
 	if guard, ok := pressure.(interface{ live() bool }); preparedStart && ok {
 		server.Handler = guardedObserverResponse(view, guard.live)
+	}
+	if timestamp != nil {
+		server.TLSConfig = timestamp.role.config
+		server.Handler = timestamp.role.route(server.Handler, timestamp.handler)
 	}
 	defer server.Close()
 	sampleCtx, cancelSample := context.WithCancel(ctx)
