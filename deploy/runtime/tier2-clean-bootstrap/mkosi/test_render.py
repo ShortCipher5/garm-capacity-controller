@@ -43,7 +43,7 @@ class RenderTest(unittest.TestCase):
         self.root = Path(temp.name)
         self.lock = make_lock()
 
-    def stage(self, extra=None, tamper=None, append=b""):
+    def stage(self, extra=None, tamper=None, append=b"", release_edit=None):
         encoded = json.dumps(self.lock).encode()
         (self.root / "debian-input-lock.json").write_bytes(encoded)
         index = bytearray()
@@ -58,10 +58,10 @@ class RenderTest(unittest.TestCase):
                 index.extend(f"Package: {row['name']}\nVersion: {row['version']}\nArchitecture: {row['architecture']}\nFilename: {row['filename']}\nSize: {row['size']}\nSHA256: {row['sha256']}\n\n".encode())
             add(render.INDEX, bytes(index))
             releases = (b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nCodename: trixie\n"
-                        b"Valid-Until: Wed, 07 Jan 2026 00:00:00 UTC\nSHA256:\n " +
+                        b"Date: Fri, 02 Jan 2026 00:00:00 UTC\nValid-Until: Wed, 07 Jan 2026 00:00:00 UTC\nSHA256:\n " +
                         sha(index).encode() + b" " + str(len(index)).encode() + b" main/binary-amd64/Packages\n"
                         b"-----BEGIN PGP SIGNATURE-----\ninvalid fixture signature\n-----END PGP SIGNATURE-----\n")
-            add(render.RELEASE, releases)
+            add(render.RELEASE, release_edit(releases) if release_edit else releases)
             if extra:
                 add(*extra)
         with (self.root / "mirror.tar").open("ab") as f:
@@ -88,6 +88,20 @@ class RenderTest(unittest.TestCase):
         self.assertNotIn("Trusted:", src)
         self.assertIn('Dir::Etc::sourceparts "-";', conf)
 
+    def test_pinned_two_partition_uki_layout(self):
+        here = Path(__file__).resolve().parent
+        files = sorted((here / "mkosi.repart").glob("*.conf"))
+        self.assertEqual([x.name for x in files], ["10-esp.conf", "20-root.conf"])
+        self.assertEqual(files[0].read_text().splitlines(),
+                         ["[Partition]", "Type=esp", "Format=vfat", "CopyFiles=/efi:/",
+                          "SizeMinBytes=512M", "SizeMaxBytes=512M"])
+        self.assertEqual(files[1].read_text().splitlines(),
+                         ["[Partition]", "Type=root-x86-64", "Format=ext4", "CopyFiles=/:",
+                          "SizeMinBytes=8G", "SizeMaxBytes=8G"])
+        rendered = render.render(self.root, *self.stage())
+        self.assertIn("Bootloader=uki\n", rendered)
+        self.assertIn("BiosBootloader=none\n", rendered)
+
     def test_wrong_package_or_extra_mirror_inputs_fail(self):
         for kwargs in ({"tamper": "incus"}, {"extra": ("unapproved.deb", b"x")},
                        {"extra": ("dists/trixie/InRelease", b"duplicate")},
@@ -95,6 +109,18 @@ class RenderTest(unittest.TestCase):
                        {"append": b"hidden trailing bytes"}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 render.render(self.root, *self.stage(**kwargs))
+
+    def test_bad_validity_field_or_unrelated_checksum_refused(self):
+        valid = b"Valid-Until: Wed, 07 Jan 2026 00:00:00 UTC"
+        for bad in (b"Valid-Until:", b"Valid-Until: ", b"Valid-Until: never",
+                    b"Valid-Until: Fri, 02 Jan 2026 00:00:00 UTC",
+                    valid + b"\nvalid-until: Wed, 07 Jan 2026 00:00:00 UTC"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                render.render(self.root, *self.stage(release_edit=lambda s: s.replace(valid, bad)))
+        def moved(raw):
+            return raw.replace(b"SHA256:\n ", b"SHA256:\nUnrelated:\n ")
+        with self.assertRaises(ValueError):
+            render.render(self.root, *self.stage(release_edit=moved))
 
     def test_wrong_independent_builder_key_or_mirror_pins_fail(self):
         pins = self.stage()

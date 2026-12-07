@@ -58,7 +58,8 @@ trees in a standalone clean build directory. A later qualified launcher must
 supply the exact checked mirror and key read-only at the fixed
 `/run/garm-clean-build/{mirror,mirror-keyring.gpg}` sandbox paths, use only the
 pinned builder, and give the build no network or ambient configuration,
-sources, package caches, repository keys or profile overrides. Do not use
+sources, package caches/directories (including ambient mkosi.packages),
+repository keys or profile overrides. Do not use
 a second unverified extract or fall back to a broader configuration on error.
 The checked-in APT sandbox replaces mkosi 25.3's stock LocalMirror source,
 which [otherwise sets no Signed-By](https://raw.githubusercontent.com/systemd/mkosi/v25.3/mkosi/distributions/debian.py)

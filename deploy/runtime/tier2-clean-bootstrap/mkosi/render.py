@@ -10,7 +10,7 @@ import tarfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "protected-guest"))
 from debian_input_lock import MAX_LOCK_BYTES, decode_lock
-from debian_suite_evidence import _parse_packages
+from debian_suite_evidence import _date, _parse_packages, _stanzas
 
 REQ = frozenset(("incus", "incus-base", "incus-client", "dnsmasq-base",
                  "linux-image-amd64", "systemd", "systemd-boot-efi", "systemd-ukify", "openssh-server"))
@@ -100,11 +100,15 @@ def verify_mirror(file, packages):
     header, sep, content = envelope.partition(b"\n\n")
     release = content.split(b"\n-----BEGIN PGP SIGNATURE-----\n", 1)[0]
     needle = hashlib.sha256(found[INDEX]).hexdigest().encode()
-    fields = release.splitlines()
-    sha_lines = [i for i, line in enumerate(fields) if line == b"SHA256:"]
-    need(sep and b"Hash: SHA256" in header.splitlines() and fields.count(b"Codename: trixie") == 1 and
-         len(sha_lines) == 1 and sum(line.startswith(b"Valid-Until: ") for line in fields) == 1)
-    exact = [parts for line in fields[sha_lines[0] + 1:] if (parts := line.split()) and
+    required = {b"codename", b"date", b"valid-until", b"sha256"}
+    stanzas = list(_stanzas(release + b"\n", required, folded={b"sha256"}))
+    need(sep and b"Hash: SHA256" in header.splitlines() and len(stanzas) == 1)
+    fields = stanzas[0]
+    need(set(fields) == required and fields[b"codename"] == b"trixie" and
+         _date(fields[b"date"]) < _date(fields[b"valid-until"]))
+    # Only an entry physically inside the parsed SHA256 continuation belongs
+    # to that field; unrelated stanza continuations cannot vouch for bytes.
+    exact = [parts for line in fields[b"sha256"] if (parts := line.split()) and
              parts[-1] == b"main/binary-amd64/Packages"]
     need(exact == [[needle, str(len(found[INDEX])).encode(), b"main/binary-amd64/Packages"]])
     # Checking structure and every authored row is not a signature check.
