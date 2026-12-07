@@ -2,10 +2,14 @@ package incussetup
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,44 +43,175 @@ func TestPreparedConfiguredFacts(t *testing.T) {
 	}
 }
 
-func TestPreparedConfiguredScopeRefusesBeforeDial(t *testing.T) {
-	host, admin := signer(t), signer(t)
-	target := Target{Address: "192.0.2.1", Port: 22, User: "bootstrap",
-		HostKey: string(ssh.MarshalAuthorizedKey(host.PublicKey())), AdminFingerprint: ssh.FingerprintSHA256(admin.PublicKey())}
-	b := testCleanBaseline()
-	p := PreparedConfiguredPin{"192.168.20.5:8443", strings.Repeat("b", 64), "6.0.4"}
-	dial := func(context.Context, string, string) (net.Conn, error) {
-		t.Fatal("unapproved observation crossed the dial boundary")
-		return nil, Err
+type configuredCommissionFixture struct {
+	host               ssh.Signer
+	operator           ssh.Signer
+	principal          ssh.Signer
+	target             Target
+	baseline           CleanBaseline
+	pin                PreparedConfiguredPin
+	source             *PreparedConfiguredCommissioningSource
+	observer, approver ed25519.PrivateKey
+	statement          preparedConfiguredCommissioningStatement
+	record             []byte
+	withdrawn          atomic.Bool
+}
+
+func makeConfiguredCommissionFixture(t *testing.T) *configuredCommissionFixture {
+	t.Helper()
+	f := &configuredCommissionFixture{host: signer(t), operator: signer(t), principal: signer(t), baseline: testCleanBaseline(),
+		pin: PreparedConfiguredPin{"192.168.20.5:8443", strings.Repeat("b", 64), "6.0.4"},
 	}
-	if _, err := target.observePreparedConfigured(context.Background(), admin, b, p, nil, dial); err == nil {
-		t.Fatal("nil authorization callback accepted")
+	der := []byte("synthetic public connector")
+	f.target = Target{Address: "192.0.2.1", Port: 22, User: "bootstrap",
+		HostKey: string(ssh.MarshalAuthorizedKey(f.host.PublicKey())), AdminFingerprint: ssh.FingerprintSHA256(f.operator.PublicKey()),
+		Bootstrap: &ConnectorBootstrap{Project: "garm-stock", Listen: f.pin.Listen,
+			Fingerprint: preparedDataDigest(der), PublicDER: base64.StdEncoding.EncodeToString(der)},
 	}
-	if _, err := target.observePreparedConfigured(context.Background(), admin, b, p, func(context.Context) bool { return false }, dial); err == nil {
-		t.Fatal("withdrawn authorization accepted")
+	op, os, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, listen := range []string{"localhost:8443", "127.0.0.1:8443", "192.168.20.5:08443", "[fc00::1%eth0]:8443", "[::ffff:192.168.20.5]:8443", "192.168.20.5:0"} {
-		p.Listen = listen
-		if _, err := target.observePreparedConfigured(context.Background(), admin, b, p, func(context.Context) bool { return true }, dial); err == nil {
-			t.Fatalf("bad endpoint accepted: %s", listen)
+	rp, rs, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.observer, f.approver = os, rs
+	rawBaseline, err := json.Marshal(f.baseline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.source, err = NewPreparedConfiguredCommissioningSource(PreparedConfiguredCommissioningPins{
+		TargetID: "clean-1", ProfileID: "stock-1", SetupDigest: strings.Repeat("7", 64), BaselineSHA256: preparedDataDigest(rawBaseline), RetainedLeafSHA256: f.pin.LeafSHA256,
+		InterpreterSHA256: strings.Repeat("8", 64), RootCustodySHA256: strings.Repeat("9", 64),
+		ExecutionEnvelopeSHA256: strings.Repeat("a", 64), InstalledObserver: op, OperatorApprover: rp,
+	}, func(context.Context) ([]byte, error) {
+		if f.withdrawn.Load() {
+			return nil, Err
 		}
+		return f.record, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := f.source.expectedScope(f.target, f.principal, f.baseline, f.pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	f.statement = preparedConfiguredCommissioningStatement{preparedCommissioningSchema, now.Add(-time.Second), now.Add(time.Minute), s}
+	f.sign(t)
+	return f
+}
+
+func (f *configuredCommissionFixture) sign(t *testing.T) {
+	t.Helper()
+	raw, err := json.Marshal(f.statement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs := ed25519.Sign(f.observer, preparedObservationMessage(raw))
+	rev := ed25519.Sign(f.approver, preparedApprovalMessage(raw, obs))
+	f.record, err = json.Marshal(preparedConfiguredCommissioningEnvelope{f.statement, base64.StdEncoding.EncodeToString(obs), base64.StdEncoding.EncodeToString(rev)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.record = append(f.record, '\n')
+}
+
+func TestPreparedConfiguredScopeRefusesBeforeDial(t *testing.T) {
+	for _, scenario := range []string{"missing source", "expired", "future", "overlong", "wrong boot", "wrong instance", "wrong helper hash", "wrong interpreter",
+		"wrong root custody", "wrong clean env", "wrong principal", "wrong principal key", "wrong target", "wrong journal", "wrong leaf",
+		"wrong host key", "wrong owner", "wrong mode", "tampered signature", "wrong signing key", "withdrawn", "held journal", "admin key reuse", "duplicate field"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := makeConfiguredCommissionFixture(t)
+			authorized := true
+			key := f.principal
+			switch scenario {
+			case "missing source":
+				f.source = nil
+			case "expired":
+				f.statement.ObservedAt = f.statement.ObservedAt.Add(-time.Minute)
+				f.statement.ExpiresAt = f.statement.ObservedAt.Add(time.Second)
+			case "future":
+				f.statement.ObservedAt = f.statement.ObservedAt.Add(time.Minute)
+			case "overlong":
+				f.statement.ExpiresAt = f.statement.ObservedAt.Add(preparedCommissioningTTL + time.Second)
+			case "wrong boot":
+				f.statement.Scope.BootID = "704c99fe-b941-4ab5-8255-8563e6eac2d6"
+			case "wrong instance":
+				f.statement.Scope.ProvisionSHA256 = strings.Repeat("c", 64)
+			case "wrong helper hash":
+				f.statement.Scope.HelperSHA256 = strings.Repeat("c", 64)
+			case "wrong interpreter":
+				f.statement.Scope.InterpreterSHA256 = strings.Repeat("c", 64)
+			case "wrong root custody":
+				f.statement.Scope.RootCustodySHA256 = strings.Repeat("c", 64)
+			case "wrong clean env":
+				f.statement.Scope.ExecutionEnvelopeSHA256 = strings.Repeat("c", 64)
+			case "wrong principal":
+				f.statement.Scope.Principal = "bootstrap"
+			case "wrong principal key":
+				f.statement.Scope.PrincipalKey = f.target.AdminFingerprint
+			case "wrong target":
+				f.statement.Scope.TargetID = "other"
+			case "wrong journal":
+				f.statement.Scope.SetupDigest = strings.Repeat("c", 64)
+			case "wrong leaf":
+				f.statement.Scope.LeafSHA256 = strings.Repeat("c", 64)
+			case "wrong host key":
+				f.statement.Scope.HostKey = f.target.AdminFingerprint
+			case "wrong owner":
+				f.statement.Scope.HelperUID = 1000
+			case "wrong mode":
+				f.statement.Scope.HelperMode = "0755"
+			case "wrong signing key":
+				f.approver = f.observer
+			case "withdrawn":
+				f.withdrawn.Store(true)
+			case "held journal":
+				authorized = false
+			case "admin key reuse":
+				key = f.operator
+			}
+			f.sign(t)
+			if scenario == "tampered signature" {
+				var envelope preparedConfiguredCommissioningEnvelope
+				if err := json.Unmarshal(f.record, &envelope); err != nil {
+					t.Fatal(err)
+				}
+				envelope.ApprovalSignature = base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+				raw, _ := json.Marshal(envelope)
+				f.record = append(raw, '\n')
+			}
+			if scenario == "duplicate field" {
+				f.record = append([]byte(`{"operator_approver_signature":"untrusted",`), f.record[1:]...)
+			}
+			if _, err := f.target.observePreparedConfigured(context.Background(), key, f.baseline, f.pin, f.source, func(context.Context) bool { return authorized },
+				func(context.Context, string, string) (net.Conn, error) {
+					t.Fatal("unqualified observation attempted to dial")
+					return nil, Err
+				}); err == nil {
+				t.Fatal("unqualified observation accepted")
+			}
+		})
+	}
+	f := makeConfiguredCommissionFixture(t)
+	if _, err := f.target.ObservePreparedConfigured(context.Background(), f.operator, f.baseline, f.pin, func(context.Context) bool { return true }); err == nil {
+		t.Fatal("old bool-only admin interpreter path remained available")
 	}
 }
 
 func TestPreparedConfiguredFixedSSHDispatch(t *testing.T) {
-	t.Run("report", func(t *testing.T) { checkPreparedConfiguredFixedSSHDispatch(t, true) })
-	t.Run("authorization withdrawn after observation", func(t *testing.T) {
-		checkPreparedConfiguredFixedSSHDispatch(t, false)
-	})
+	for _, scenario := range []string{"report", "withdrawn after auth", "withdrawn after response", "local journal held after response"} {
+		t.Run(scenario, func(t *testing.T) { checkPreparedConfiguredFixedSSHDispatch(t, scenario) })
+	}
 }
 
-func checkPreparedConfiguredFixedSSHDispatch(t *testing.T, allowFinal bool) {
+func checkPreparedConfiguredFixedSSHDispatch(t *testing.T, scenario string) {
 	t.Helper()
-	host, admin := signer(t), signer(t)
-	target := Target{Address: "192.0.2.1", Port: 22, User: "bootstrap",
-		HostKey: string(ssh.MarshalAuthorizedKey(host.PublicKey())), AdminFingerprint: ssh.FingerprintSHA256(admin.PublicKey())}
-	b := testCleanBaseline()
-	p := PreparedConfiguredPin{"192.168.20.5:8443", strings.Repeat("b", 64), "6.0.4"}
+	f := makeConfiguredCommissionFixture(t)
+	target, b, p := f.target, f.baseline, f.pin
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	local, err := net.Listen("tcp", "127.0.0.1:0")
@@ -86,12 +221,15 @@ func checkPreparedConfiguredFixedSSHDispatch(t *testing.T, allowFinal bool) {
 	defer local.Close()
 	result := make(chan error, 1)
 	cfg := &ssh.ServerConfig{PublicKeyCallback: func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-		if meta.User() != target.User || ssh.FingerprintSHA256(key) != target.AdminFingerprint {
+		if meta.User() != PreparedConfiguredPrincipal || ssh.FingerprintSHA256(key) != ssh.FingerprintSHA256(f.principal.PublicKey()) {
 			return nil, Err
+		}
+		if scenario == "withdrawn after auth" {
+			f.withdrawn.Store(true)
 		}
 		return nil, nil
 	}}
-	cfg.AddHostKey(host)
+	cfg.AddHostKey(f.host)
 	go func() {
 		result <- func() error {
 			conn, err := local.Accept()
@@ -115,11 +253,17 @@ func checkPreparedConfiguredFixedSSHDispatch(t *testing.T, allowFinal bool) {
 			}
 			defer ch.Close()
 			exec, ok := <-requests
+			if scenario == "withdrawn after auth" {
+				if ok {
+					return Err
+				}
+				return nil
+			}
 			if !ok || exec.Type != "exec" {
 				return Err
 			}
 			var requested struct{ Command string }
-			if ssh.Unmarshal(exec.Payload, &requested) != nil || requested.Command != preparedConfiguredCommand() ||
+			if ssh.Unmarshal(exec.Payload, &requested) != nil || requested.Command != PreparedConfiguredHelperPath ||
 				strings.Contains(requested.Command, p.Listen) {
 				return Err
 			}
@@ -143,24 +287,34 @@ func checkPreparedConfiguredFixedSSHDispatch(t *testing.T, allowFinal bool) {
 			if err := json.NewEncoder(ch).Encode(PreparedConfiguredFacts{wire.Nonce, p.ServerVersion, p.LeafSHA256, "garm-dir", strings.Repeat("c", 64)}); err != nil {
 				return err
 			}
+			if scenario == "withdrawn after response" {
+				f.withdrawn.Store(true)
+			}
 			_, err = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 			return err
 		}()
 	}()
 	guards := 0
-	out, err := target.observePreparedConfigured(ctx, admin, b, p, func(context.Context) bool {
+	out, err := target.observePreparedConfigured(ctx, f.principal, b, p, f.source, func(context.Context) bool {
 		guards++
-		return guards < 3 || allowFinal
+		return guards < 3 || scenario != "local journal held after response"
 	}, func(c context.Context, _, address string) (net.Conn, error) {
 		if address != "192.0.2.1:22" {
 			return nil, Err
 		}
 		return (&net.Dialer{}).DialContext(c, "tcp", local.Addr().String())
 	})
-	if guards != 3 {
-		t.Fatalf("expected pre-dial, post-SSH and final guards, got %d", guards)
+	wantGuards := 3
+	if scenario == "withdrawn after auth" {
+		wantGuards = 1
 	}
-	if allowFinal {
+	if scenario == "withdrawn after response" {
+		wantGuards = 2
+	}
+	if guards != wantGuards {
+		t.Fatalf("expected %d live journal cutoffs, got %d", wantGuards, guards)
+	}
+	if scenario == "report" {
 		if err != nil || out.RootPool != "garm-dir" {
 			t.Fatalf("authorized point-in-time result refused: out=%+v err=%v", out, err)
 		}
