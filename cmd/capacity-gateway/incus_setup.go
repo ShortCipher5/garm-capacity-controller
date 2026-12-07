@@ -36,7 +36,9 @@ type incusSetupBridgeEvidence struct {
 }
 
 type incusSetupEntry struct {
-	// Opt-in, diagnostic only. Never enables setup or monitor enrollment.
+	// Legacy opt-in is accepted for compatibility but inert. Startup must
+	// not mount the diagnostic until a real independent installed
+	// commissioning source and restricted helper principal are available.
 	PreparedConfiguredDiagnostics bool `json:"prepared_configured_diagnostics,omitempty"`
 
 	// This optional independently pinned file selects only the no-package
@@ -230,13 +232,6 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 					return ""
 				}
 				return t.CleanReview(baseline, report)
-			}
-		}
-		if entry.PreparedConfiguredDiagnostics && entry.StoragePreflightDriver != "zfs" {
-			if observer := newPreparedConfiguredObserver(id, t, clean, anchor, func(ctx context.Context) (ssh.Signer, error) {
-				return resolve(ctx, entry.Alias)
-			}); observer != nil {
-				configured.ObservePreparedConfigured = observer.observe
 			}
 		}
 		zfsSource, e := newTier2ZFSReceiptSource(entry, id, t)

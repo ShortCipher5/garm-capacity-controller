@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	_ "embed"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -13,15 +11,11 @@ import (
 	"net/netip"
 	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hostbootstrap"
 	"golang.org/x/crypto/ssh"
 )
-
-//go:embed prepared_configured.py
-var preparedConfiguredRecipe string
 
 // PreparedConfiguredPin is independent protected enrollment input, never a
 // requested endpoint or a leaf returned by the same witness. It is scoped to
@@ -94,23 +88,33 @@ func configuredFacts(raw []byte, nonce string, pin PreparedConfiguredPin) (Prepa
 	return z, nil
 }
 
-// ObservePreparedConfigured is intentionally an unmounted companion. Its
-// caller must independently bind the protected baseline and enrolled listener
-// to this exact pinned SSH target, and validate the current approval in
-// stillAuthorized. It uses the existing operator SSH account without changing
-// login or sudo permissions. Never retry it as a package/apply operation.
-func (t Target) ObservePreparedConfigured(ctx context.Context, key ssh.Signer, baseline CleanBaseline, pin PreparedConfiguredPin, stillAuthorized func(context.Context) bool) (PreparedConfiguredFacts, error) {
-	return t.observePreparedConfigured(ctx, key, baseline, pin, stillAuthorized,
+// ObservePreparedConfigured retains the old uncommissioned signature only
+// while the gateway has no installed authority provider. It never connects.
+func (t Target) ObservePreparedConfigured(context.Context, ssh.Signer, CleanBaseline, PreparedConfiguredPin, func(context.Context) bool) (PreparedConfiguredFacts, error) {
+	return PreparedConfiguredFacts{}, Err
+}
+
+// ObservePreparedConfiguredCommissioned requests the one fixed executable over
+// the independently commissioned restricted SSH principal. Source proofs
+// cannot replace the caller's current journal and retained-anchor check,
+// and the current local check alone cannot enable dispatch.
+func (t Target) ObservePreparedConfiguredCommissioned(ctx context.Context, key ssh.Signer, baseline CleanBaseline,
+	pin PreparedConfiguredPin, source *PreparedConfiguredCommissioningSource, stillAuthorized func(context.Context) bool,
+) (PreparedConfiguredFacts, error) {
+	return t.observePreparedConfigured(ctx, key, baseline, pin, source, stillAuthorized,
 		(&net.Dialer{Timeout: 5 * time.Second}).DialContext)
 }
 
 func (t Target) observePreparedConfigured(ctx context.Context, key ssh.Signer, baseline CleanBaseline, pin PreparedConfiguredPin,
-	stillAuthorized func(context.Context) bool, dial func(context.Context, string, string) (net.Conn, error),
+	source *PreparedConfiguredCommissioningSource, stillAuthorized func(context.Context) bool, dial func(context.Context, string, string) (net.Conn, error),
 ) (PreparedConfiguredFacts, error) {
 	var z PreparedConfiguredFacts
 	now := time.Now()
-	if ctx == nil || !t.Valid() || key == nil || t.AdminFingerprint != ssh.FingerprintSHA256(key.PublicKey()) ||
-		!baseline.Valid(now) || !pin.valid() || stillAuthorized == nil || dial == nil {
+	if ctx == nil || ctx.Err() != nil || !t.Valid() || !baseline.Valid(now) || source == nil || stillAuthorized == nil || dial == nil {
+		return z, Err
+	}
+	expected, err := source.expectedScope(t, key, baseline, pin)
+	if err != nil {
 		return z, Err
 	}
 	deadline := now.Add(30 * time.Second)
@@ -119,12 +123,26 @@ func (t Target) observePreparedConfigured(ctx context.Context, key ssh.Signer, b
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	guard := func() bool { return ctx.Err() == nil && stillAuthorized(ctx) && ctx.Err() == nil }
+	// Never initiate any network activity on absent, expired, unsigned or
+	// withdrawn authority, even if the ordinary setup/admin route is valid.
+	before, err := source.current(ctx, expected, time.Now())
+	if err != nil || ctx.Err() != nil {
+		return z, Err
+	}
+	if before.expiresAt.Before(deadline) {
+		var cancelReceipt context.CancelFunc
+		ctx, cancelReceipt = context.WithDeadline(ctx, before.expiresAt)
+		defer cancelReceipt()
+	}
+	guard := func() bool {
+		now, err := source.current(ctx, expected, time.Now())
+		return err == nil && now == before && ctx.Err() == nil && stillAuthorized(ctx) && ctx.Err() == nil
+	}
 	if !guard() {
 		return z, Err
 	}
 	nonce := make([]byte, 32)
-	if _, err := rand.Read(nonce); err != nil {
+	if _, err := rand.Read(nonce); err != nil || ctx.Err() != nil {
 		return z, Err
 	}
 	request := struct {
@@ -150,7 +168,7 @@ func (t Target) observePreparedConfigured(ctx context.Context, key ssh.Signer, b
 	defer stop()
 	host, _ := hostbootstrap.PublicKey(t.HostKey)
 	c, ch, req, err := ssh.NewClientConn(conn, address, &ssh.ClientConfig{
-		User: t.User, Auth: []ssh.AuthMethod{ssh.PublicKeys(key)}, HostKeyCallback: ssh.FixedHostKey(host),
+		User: PreparedConfiguredPrincipal, Auth: []ssh.AuthMethod{ssh.PublicKeys(key)}, HostKeyCallback: ssh.FixedHostKey(host),
 		HostKeyAlgorithms: []string{ssh.KeyAlgoED25519},
 	})
 	if err != nil {
@@ -165,19 +183,8 @@ func (t Target) observePreparedConfigured(ctx context.Context, key ssh.Signer, b
 	defer session.Close()
 	out := new(capBuffer)
 	session.Stdin, session.Stdout, session.Stderr = bytes.NewReader(raw), out, io.Discard
-	if !guard() || session.Run(preparedConfiguredCommand()) != nil || !guard() || !baseline.Valid(time.Now()) {
+	if !guard() || session.Run(PreparedConfiguredHelperPath) != nil || !guard() || !baseline.Valid(time.Now()) {
 		return z, Err
 	}
 	return configuredFacts(out.Bytes(), request.Nonce, pin)
-}
-
-func preparedConfiguredCommand() string {
-	// Execute the compiled-in original recipe as a library with its __main__
-	// entry point inactive. The companion is the only dispatched entry point.
-	// Requests are JSON on stdin and never part of the shell command.
-	loader := "import base64\n_recipe = {'__name__': '_pinned_onboarding_recipe'}\n" +
-		"exec(compile(base64.b64decode('" + base64.StdEncoding.EncodeToString([]byte(recipe)) +
-		"'), '<pinned onboarding recipe>', 'exec'), _recipe)\n"
-	source := loader + preparedConfiguredRecipe
-	return "/usr/bin/sudo -n /usr/bin/python3 -I -c '" + strings.ReplaceAll(source, "'", "'\"'\"'") + "'"
 }
