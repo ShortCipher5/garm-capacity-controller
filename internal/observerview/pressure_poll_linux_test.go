@@ -25,7 +25,7 @@ type pressurePollFixture struct {
 	calls   atomic.Int32
 }
 
-func newPressurePollFixture(t *testing.T, failSecond bool) (*pressurePollFixture, *enrolledmonitoring.Projection) {
+func newPressurePollFixture(t *testing.T, failSecond bool, reviewed ...bool) (*pressurePollFixture, *enrolledmonitoring.Projection) {
 	t.Helper()
 	opt, review, approve := pressureProjectionReview(t)
 	approve()
@@ -64,7 +64,7 @@ func newPressurePollFixture(t *testing.T, failSecond bool) (*pressurePollFixture
 	})
 	go func() {
 		defer close(f.done)
-		f.p.run(f.ctx, func(ctx context.Context) bool {
+		wait := func(ctx context.Context) bool {
 			select {
 			case f.waiting <- struct{}{}:
 			case <-ctx.Done():
@@ -76,7 +76,12 @@ func newPressurePollFixture(t *testing.T, failSecond bool) (*pressurePollFixture
 			case <-ctx.Done():
 				return false
 			}
-		})
+		}
+		if len(reviewed) > 0 && reviewed[0] {
+			f.p.runCycle(f.ctx, wait, func(context.Context) error { approve(); return nil })
+		} else {
+			f.p.run(f.ctx, wait)
+		}
 	}()
 	awaitPressurePoll(t, f.waiting)
 	return f, review
