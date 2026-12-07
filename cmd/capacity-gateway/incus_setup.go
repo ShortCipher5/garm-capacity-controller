@@ -55,15 +55,17 @@ type incusSetupEntry struct {
 	CleanBaseline *incusSetupCleanBaselineSource `json:"clean_baseline,omitempty"`
 
 	// Optional operator-owned diagnosis target, not a disk or driver change.
-	StoragePreflightDriver string                    `json:"storage_preflight_driver,omitempty"`
-	ZFSProbeReceiptFile    string                    `json:"zfs_probe_receipt_file,omitempty"`
-	ZFSProbeReceiptSHA256  string                    `json:"zfs_probe_receipt_sha256,omitempty"`
-	BridgeApplyConfigFile  string                    `json:"bridge_apply_configuration_file,omitempty"`
-	BridgeEvidence         *incusSetupBridgeEvidence `json:"bridge_evidence,omitempty"`
-	Bootstrap              *incusSetupBootstrap      `json:"connector_bootstrap,omitempty"`
-	Target                 incussetup.Target         `json:"target"`
-	Profile                string                    `json:"onboarding_profile,omitempty"`
-	Alias                  string                    `json:"admin_credential_alias"`
+	StoragePreflightDriver string                         `json:"storage_preflight_driver,omitempty"`
+	StorageIntent          *incussetup.Tier2StorageIntent `json:"storage_intent,omitempty"`
+	ZFSWitness             *tier2ZFSWitnessConfig         `json:"zfs_witness,omitempty"`
+	ZFSProbeReceiptFile    string                         `json:"zfs_probe_receipt_file,omitempty"`
+	ZFSProbeReceiptSHA256  string                         `json:"zfs_probe_receipt_sha256,omitempty"`
+	BridgeApplyConfigFile  string                         `json:"bridge_apply_configuration_file,omitempty"`
+	BridgeEvidence         *incusSetupBridgeEvidence      `json:"bridge_evidence,omitempty"`
+	Bootstrap              *incusSetupBootstrap           `json:"connector_bootstrap,omitempty"`
+	Target                 incussetup.Target              `json:"target"`
+	Profile                string                         `json:"onboarding_profile,omitempty"`
+	Alias                  string                         `json:"admin_credential_alias"`
 }
 
 func loadIncusSetup(a *adminConfiguration) (map[string]adminview.IncusSetupTarget, string, error) {
@@ -304,6 +306,19 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 				report, _, evidence, err := t.InspectTier2StorageWithSSHProbeGuarded(ctx, k, id, incussetup.Tier2StorageIntent{Driver: "zfs"}, policy, stillAuthorized)
 				return report, evidence, err
 			})
+		}
+		zfsWitness, zfsIntent, e := newTier2ZFSWitness(entry)
+		if e != nil {
+			return nil, "", e
+		}
+		if zfsWitness != nil {
+			configured.InspectStoragePlan = func(ctx context.Context) (incussetup.Report, incussetup.Tier2StoragePlan, error) {
+				k, err := resolve(ctx, entry.Alias)
+				if err != nil {
+					return incussetup.Report{}, incussetup.Tier2StoragePlan{}, err
+				}
+				return t.InspectTier2Storage(ctx, k, id, zfsIntent, zfsWitness)
+			}
 		}
 		input, hasInput := loadIncusSetupBridgeEvidence(entry.BridgeEvidence, time.Now())
 		archive := ""

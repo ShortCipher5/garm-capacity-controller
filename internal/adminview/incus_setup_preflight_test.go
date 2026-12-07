@@ -295,3 +295,67 @@ func TestIncusSetupMonitorArtifactHintDoesNotOverrideSourceOrClaimHealth(t *test
 		t.Fatalf("foreign artifact evidence accepted: %+v", got)
 	}
 }
+
+func TestIncusSetupPreflightProjectsAuthoritativeZFSPlanAndIndependentCategories(t *testing.T) {
+	no := false
+	ctx := t.Context()
+
+	// 1. Stock OpenZFS site without authoritative witness reports exact limitation & unknown category.
+	rPristine := incussetup.Report{
+		Nonce: strings.Repeat("1", 64), Outcome: "observed", State: "pristine", Version: "6.0.4",
+		Eligible: &no, IncusPreflightReason: "ready_for_initialization",
+	}
+	stockZFS := projectIncusSetupPreflightWithPlan(ctx, "server1", IncusSetupTarget{
+		StoragePreflightDriver: "zfs",
+	}, rPristine, incussetup.Tier2StorageProbeEvidence{}, nil)
+	if stockZFS.Incus.Category != "clean" || stockZFS.ZFS.Category != "unknown" ||
+		stockZFS.ZFS.Limitation != stockOpenZFSTopologyLimitation || !stockZFS.StockDirApplyWithheld ||
+		stockZFS.Monitor.Category != "not_requested" {
+		t.Fatalf("stock ZFS limitation/categories wrong: %+v", stockZFS)
+	}
+
+	// 2. Authoritative verified ZFS witness classifies exact states without stock limitation and never claims Tier 1 qualification.
+	for _, tc := range []struct {
+		name     string
+		status   string
+		next     string
+		pools    int
+		wantCat  string
+		incusRep incussetup.Report
+	}{
+		{
+			name: "clean_zfs", status: "zfs_no_tools_or_pools", next: "manual_prerequisite_review",
+			wantCat: "clean", incusRep: rPristine,
+		},
+		{
+			name: "configured_exact_zfs", status: "zfs_existing_exact_root", next: "keep_existing_binding_independent_scaling_qualification_required",
+			pools: 1, wantCat: "configured",
+			incusRep: incussetup.Report{
+				Nonce: strings.Repeat("1", 64), Outcome: "observed", State: "configured", Version: "6.0.4",
+				Eligible: &no, Certificate: strings.Repeat("a", 64), RootStorageDriver: "zfs", IncusPreflightReason: "configured_preserve",
+			},
+		},
+		{
+			name: "partial_importable", status: "zfs_partial_or_importable", next: "leave_devices_untouched_operator_review",
+			wantCat: "partial", incusRep: rPristine,
+		},
+		{
+			name: "foreign_conflicting", status: "zfs_foreign_topology", next: "leave_foreign_pool_untouched",
+			pools: 1, wantCat: "foreign_conflicting", incusRep: rPristine,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := incussetup.Tier2StoragePlan{
+				TargetID: "server1", RequestedDriver: "zfs", Status: tc.status, Next: tc.next,
+				ImportedPoolCount: tc.pools, InventoryVerified: true,
+			}
+			got := projectIncusSetupPreflightWithPlan(ctx, "server1", IncusSetupTarget{
+				StoragePreflightDriver: "zfs",
+			}, tc.incusRep, incussetup.Tier2StorageProbeEvidence{}, &plan)
+			if got.ZFS.State != tc.status || got.ZFS.Category != tc.wantCat || !got.ZFS.InventoryVerified ||
+				got.ZFS.ImportedPoolCount != tc.pools || got.ZFS.Limitation != "" {
+				t.Fatalf("authoritative ZFS projection mismatch: %+v", got.ZFS)
+			}
+		})
+	}
+}

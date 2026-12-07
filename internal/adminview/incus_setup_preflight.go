@@ -14,25 +14,85 @@ type incusSetupPreflight struct {
 }
 
 type incusSetupPreflightStep struct {
-	State            string                                `json:"state"`
-	ReasonCode       string                                `json:"reason_code"`
-	NextAction       string                                `json:"next_action"`
-	ConfiguredDriver string                                `json:"configured_driver,omitempty"`
-	RequestedDriver  string                                `json:"requested_driver,omitempty"`
-	Activation       string                                `json:"activation,omitempty"`
-	Adopted          bool                                  `json:"adopted,omitempty"`
-	ConfiguredZFS    *incussetup.Tier2ConfiguredZFSSource  `json:"configured_zfs,omitempty"`
-	PassiveStorage   *incussetup.Tier2StorageProbeEvidence `json:"passive_storage,omitempty"`
-	ArtifactHint     *incussetup.ResourceMonitorHint       `json:"artifact_hint,omitempty"`
+	State             string                                `json:"state"`
+	Category          string                                `json:"category,omitempty"`
+	ReasonCode        string                                `json:"reason_code"`
+	NextAction        string                                `json:"next_action"`
+	Limitation        string                                `json:"limitation,omitempty"`
+	ConfiguredDriver  string                                `json:"configured_driver,omitempty"`
+	RequestedDriver   string                                `json:"requested_driver,omitempty"`
+	InventoryVerified bool                                  `json:"inventory_verified,omitempty"`
+	ImportedPoolCount int                                   `json:"imported_pool_count,omitempty"`
+	Activation        string                                `json:"activation,omitempty"`
+	Adopted           bool                                  `json:"adopted,omitempty"`
+	ConfiguredZFS     *incussetup.Tier2ConfiguredZFSSource  `json:"configured_zfs,omitempty"`
+	PassiveStorage    *incussetup.Tier2StorageProbeEvidence `json:"passive_storage,omitempty"`
+	ArtifactHint      *incussetup.ResourceMonitorHint       `json:"artifact_hint,omitempty"`
 }
+
+const stockOpenZFSTopologyLimitation = "stock_openzfs_no_safe_noload_topology_source"
 
 func validIncusSetupStoragePreflight(driver string) bool {
 	return driver == "" || driver == "dir" || driver == "zfs"
 }
 
+func classifyIncusCategory(state string) string {
+	switch state {
+	case "missing", "pristine":
+		return "clean"
+	case "configured":
+		return "configured"
+	case "pristine_missing_dnsmasq":
+		return "partial"
+	case "unsupported":
+		return "foreign_conflicting"
+	default:
+		return "unknown"
+	}
+}
+
+func classifyStorageCategory(state string) string {
+	switch state {
+	case "not_requested":
+		return "not_requested"
+	case "zfs_no_tools_or_pools", "stock_dir_separate_lane":
+		return "clean"
+	case "zfs_existing_exact_root", "stock_dir_existing":
+		return "configured"
+	case "zfs_tools_only", "zfs_tools_only_no_pools", "zfs_existing_pool_not_bound",
+		"zfs_existing_unreviewed", "zfs_partial_or_importable", "zfs_partial_or_uncertain":
+		return "partial"
+	case "zfs_foreign_topology", "zfs_root_binding_conflict", "wrong_driver":
+		return "foreign_conflicting"
+	default:
+		return "unknown"
+	}
+}
+
+func classifyMonitorCategory(state string) string {
+	switch state {
+	case "not_requested":
+		return "not_requested"
+	case "absent":
+		return "clean"
+	case "ready":
+		return "configured"
+	case "installed_inactive", "installed_not_enrolled", "stale":
+		return "partial"
+	case "ownership_mismatch":
+		return "foreign_conflicting"
+	default:
+		return "unknown"
+	}
+}
+
 // projectIncusSetupPreflight is diagnostic only and does not participate in
 // deriving a review digest, route proof, placement guard, or mutation.
 func projectIncusSetupPreflight(ctx context.Context, id string, target IncusSetupTarget, r incussetup.Report, passive incussetup.Tier2StorageProbeEvidence) incusSetupPreflight {
+	return projectIncusSetupPreflightWithPlan(ctx, id, target, r, passive, nil)
+}
+
+func projectIncusSetupPreflightWithPlan(ctx context.Context, id string, target IncusSetupTarget, r incussetup.Report, passive incussetup.Tier2StorageProbeEvidence, verifiedPlan *incussetup.Tier2StoragePlan) incusSetupPreflight {
 	incus := incusSetupPreflightStep{State: "observation_unavailable", ReasonCode: "incus_observation_unavailable", NextAction: "verify_evidence"}
 	actions := map[string]string{
 		"missing": "review_stock_prerequisites", "pristine": "review_initialization",
@@ -55,12 +115,25 @@ func projectIncusSetupPreflight(ctx context.Context, id string, target IncusSetu
 	if target.StoragePreflightDriver != "" {
 		zfs.RequestedDriver = target.StoragePreflightDriver
 		zfs.State, zfs.ReasonCode, zfs.NextAction = "observation_unavailable", "storage_observation_unavailable", "verify_evidence"
-		if plan, err := incussetup.PlanTier2ObservedDriver(id, incussetup.Tier2StorageIntent{Driver: target.StoragePreflightDriver}, r); err == nil {
+		if verifiedPlan != nil && verifiedPlan.InventoryVerified && verifiedPlan.TargetID == id &&
+			verifiedPlan.RequestedDriver == target.StoragePreflightDriver &&
+			!verifiedPlan.AutomaticStorageChange && !verifiedPlan.ZFSScalingQualified {
+			zfs.State, zfs.ReasonCode, zfs.NextAction = verifiedPlan.Status, verifiedPlan.Status, verifiedPlan.Next
+			zfs.InventoryVerified = true
+			zfs.ImportedPoolCount = verifiedPlan.ImportedPoolCount
+			switch verifiedPlan.Status {
+			case "root_driver_unverified", "root_pool_unverified", "zfs_inventory_unverified":
+				zfs.State = "observation_unavailable"
+			}
+		} else if plan, err := incussetup.PlanTier2ObservedDriver(id, incussetup.Tier2StorageIntent{Driver: target.StoragePreflightDriver}, r); err == nil {
 			zfs.State, zfs.ReasonCode, zfs.NextAction = plan.Status, plan.Status, plan.Next
 			switch plan.Status {
 			case "root_driver_unverified", "root_pool_unverified", "zfs_inventory_unverified":
 				zfs.State = "observation_unavailable"
 			}
+		}
+		if target.StoragePreflightDriver == "zfs" && !zfs.InventoryVerified {
+			zfs.Limitation = stockOpenZFSTopologyLimitation
 		}
 	}
 	if target.InspectStorage != nil && target.StoragePreflightDriver == "zfs" && ctx.Err() == nil {
@@ -107,6 +180,9 @@ func projectIncusSetupPreflight(ctx context.Context, id string, target IncusSetu
 	if withholdStock {
 		zfs.NextAction = "review_zfs_without_stock_dir"
 	}
+	incus.Category = classifyIncusCategory(incus.State)
+	zfs.Category = classifyStorageCategory(zfs.State)
+	monitor.Category = classifyMonitorCategory(monitor.State)
 	return incusSetupPreflight{Incus: incus, ZFS: zfs, Monitor: monitor, StockDirApplyWithheld: withholdStock}
 }
 

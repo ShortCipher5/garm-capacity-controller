@@ -47,6 +47,10 @@ type IncusSetupTarget struct {
 	// InspectStorage owns the same initial authenticated report and the
 	// bounded optional passive follow-up; never run after another inspection.
 	InspectStorage func(context.Context) (incussetup.Report, incussetup.Tier2StorageProbeEvidence, error)
+	// InspectStoragePlan is an optional commissioned authoritative read-only
+	// storage witness path ONLY for sites where a safe active-only no-load
+	// source is supported. Never falls back to stock dir or mutates storage.
+	InspectStoragePlan func(context.Context) (incussetup.Report, incussetup.Tier2StoragePlan, error)
 }
 
 // IncusSetupPreparedDiagnostic carries only display-safe point-in-time data.
@@ -98,9 +102,10 @@ func (h *Handler) SetIncusSetup(targets map[string]IncusSetupTarget, token strin
 	owned := map[string]IncusSetupTarget{}
 	for id, t := range targets {
 		if !admission.ValidOnboardingProfileID(id) || !t.Target.Valid() || t.Execute == nil || !validIncusSetupStoragePreflight(t.StoragePreflightDriver) ||
-			(t.InspectStorage != nil && (t.StoragePreflightDriver != "zfs" || t.Inspect != nil || t.Bridge != nil)) ||
+			(t.InspectStorage != nil && (t.StoragePreflightDriver != "zfs" || t.InspectStoragePlan != nil || t.Inspect != nil || t.Bridge != nil)) ||
+			(t.InspectStoragePlan != nil && (t.StoragePreflightDriver != "zfs" || t.InspectStorage != nil || t.Inspect != nil || t.Bridge != nil)) ||
 			(t.Bridge != nil && (t.Inspect == nil || t.Bridge.TargetID() != id)) ||
-			(t.CleanBaselineReview != nil && (t.StoragePreflightDriver == "zfs" || t.Inspect != nil || t.InspectStorage != nil || t.Bridge != nil || t.Target.Bootstrap == nil || t.EnrollFresh == nil)) {
+			(t.CleanBaselineReview != nil && (t.StoragePreflightDriver == "zfs" || t.Inspect != nil || t.InspectStorage != nil || t.InspectStoragePlan != nil || t.Bridge != nil || t.Target.Bootstrap == nil || t.EnrollFresh == nil)) {
 			return nil, ErrConfiguration
 		}
 		owned[id] = t
@@ -248,7 +253,14 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		var result incussetup.Report
 		var dependency incussetup.BridgeDependencyReview
 		var passive incussetup.Tier2StorageProbeEvidence
-		if t.InspectStorage != nil {
+		var storagePlan *incussetup.Tier2StoragePlan
+		if t.InspectStoragePlan != nil {
+			var plan incussetup.Tier2StoragePlan
+			result, plan, e = t.InspectStoragePlan(ctx)
+			if e == nil {
+				storagePlan = &plan
+			}
+		} else if t.InspectStorage != nil {
 			result, passive, e = t.InspectStorage(ctx)
 		} else if t.Inspect != nil {
 			result, dependency, e = t.Inspect(ctx)
@@ -259,7 +271,7 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 			fail(503, "Inspection unavailable. Check the host pin, approved admin key, sudo, Python and local Incus socket.")
 			return
 		}
-		preflight := projectIncusSetupPreflight(ctx, q.ID, t, result, passive)
+		preflight := projectIncusSetupPreflightWithPlan(ctx, q.ID, t, result, passive, storagePlan)
 		// An inspection can diagnose a held host but cannot hand off a
 		// mutable plan or a verified connector while the outcome is unknown.
 		// This snapshot never supersedes the atomic BeginIncusSetup guard.
