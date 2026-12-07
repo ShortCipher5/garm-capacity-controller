@@ -11,7 +11,9 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,6 +38,9 @@ type IncusSetupTarget struct {
 	// stock recipe, enrollment, placement, or mint any installation plan.
 	// ZFS intent withholds the separate stock-dir setup rather than silently falling back.
 	StoragePreflightDriver string
+	// ObservePreparedConfigured is optional, stock-dir report-only evidence.
+	// Missing or withdrawn evidence never disables the ordinary inspection.
+	ObservePreparedConfigured func(context.Context, incussetup.Report, admission.IncusSetupAttempt) (IncusSetupPreparedDiagnostic, bool)
 	// ObserveMonitor is an optional commissioned, exact-target read-only
 	// source. Generic SSH Incus reports cannot establish monitor inventory.
 	ObserveMonitor func(context.Context, string, incussetup.Target, incussetup.Report) incussetup.Tier2MonitorReview
@@ -43,6 +48,24 @@ type IncusSetupTarget struct {
 	// bounded optional passive follow-up; never run after another inspection.
 	InspectStorage func(context.Context) (incussetup.Report, incussetup.Tier2StorageProbeEvidence, error)
 }
+
+// IncusSetupPreparedDiagnostic carries only display-safe point-in-time data.
+type IncusSetupPreparedDiagnostic struct {
+	RootPool            string `json:"root_pool"`
+	IncusPackageVersion string `json:"incus_package_version"`
+	DNSMasqBaseVersion  string `json:"dnsmasq_base_version"`
+}
+
+var preparedDiagnosticPool = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
+var preparedDiagnosticIncus = regexp.MustCompile(`^(?:[0-9]+:)?[67][.][0-9][0-9A-Za-z.+~-]*$`)
+var preparedDiagnosticDebian = regexp.MustCompile(`^(?:[0-9]+:)?[0-9][0-9A-Za-z.+~-]*$`)
+
+func (d IncusSetupPreparedDiagnostic) valid() bool {
+	return preparedDiagnosticPool.MatchString(d.RootPool) &&
+		len(d.IncusPackageVersion) <= 80 && preparedDiagnosticIncus.MatchString(d.IncusPackageVersion) && !strings.HasSuffix(d.IncusPackageVersion, "-") &&
+		len(d.DNSMasqBaseVersion) <= 80 && preparedDiagnosticDebian.MatchString(d.DNSMasqBaseVersion) && !strings.HasSuffix(d.DNSMasqBaseVersion, "-")
+}
+
 type setupReview struct {
 	r      incussetup.Report
 	digest string
@@ -274,6 +297,30 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		publicReport := result
 		publicReport.CleanBaselineReceipt = "" // Keep the wire-bound receipt on the server.
 		reply := map[string]any{"target_id": q.ID, "review_digest": digest, "report": publicReport, "connector_route": route, "connector_profile": t.Profile, "host_preflight": preflight}
+		if available && !held && attempt.Target == q.ID && attempt.Status == "verified" && route == "authenticated_same_daemon" &&
+			t.CleanBaselineReview != nil && result.Outcome == "observed" && result.State == "configured" && result.RootStorageDriver == "dir" &&
+			t.ObservePreparedConfigured != nil {
+			// Stay within the ordinary request's 10-second deadline and
+			// leave time for its final journal read. Never replace the
+			// ordinary setup report or include protected witness inputs.
+			deadline, _ := ctx.Deadline()
+			diagnosticCtx, cancelDiagnostic := context.WithDeadline(ctx, deadline.Add(-250*time.Millisecond))
+			diagnostic, observed := t.ObservePreparedConfigured(diagnosticCtx, result, attempt)
+			currentDiagnostic := observed && diagnosticCtx.Err() == nil && diagnostic.valid()
+			cancelDiagnostic()
+			after, afterHeld, afterAvailable := status()
+			if afterAvailable && !afterHeld && after == attempt {
+				if currentDiagnostic {
+					reply["prepared_configured_diagnostic"] = diagnostic
+				}
+			} else {
+				// The optional delay must not expose a connector that an
+				// intervening journal hold or unknown result invalidated.
+				route = "unavailable_or_mismatch"
+				reply["connector_route"] = route
+				attempt, held, available = after, afterHeld, afterAvailable
+			}
+		}
 		if available && held {
 			// Additive diagnostic field, also used by the target listing.
 			reply["unresolved_installation_hold"] = true
