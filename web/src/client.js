@@ -9,7 +9,7 @@ import { validateAllocatorStatus } from "./allocator-status.js";
 import { validateCapacityStates } from "./capacity-states.js";
 import { validateBrokerView } from "./broker-policy-client.js";
 import { validateOnboardingDiscovery, OnboardingResponseError } from "./onboarding-client.js";
-import { validateGarm, validateDisabledPoolStageReview, validateRepositoryPreactivation } from "./garm-client.js";
+import { validateGarm, validateDisabledPoolStageReview, validateRepositoryPreactivation, fetchRepositoryLifecycle } from "./garm-client.js";
 import { repositoryCatalogEndpoint, repositoryCatalogID, readRepositoryCatalogBody } from "./repository-catalog-client.js";
 import { validateProfilesList } from "./profiles-client.js";
 import { validateUsageHistory } from "./usage-client.js";
@@ -540,6 +540,10 @@ export class ReadSession {
       signal?.removeEventListener("abort", abort);
       if (this.#repositoryPreactivationRequest === controller) this.#repositoryPreactivationRequest = undefined;
     }
+  }
+  async repositoryLifecycle(repositoryID, { signal } = {}) {
+    if (!this.#token || signal?.aborted) throw new SessionEnded();
+    return fetchRepositoryLifecycle(this.#token, repositoryID, { signal, fetcher: this.fetcher });
   }
   async disabledPoolStageSnapshot({signal} = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();

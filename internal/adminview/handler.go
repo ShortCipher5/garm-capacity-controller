@@ -99,6 +99,7 @@ type Overview struct {
 }
 type Handler struct {
 	repositoryIdentityReader    repositoryIdentityReader
+	repositoryRemoval           RepositoryRemovalBackend
 	incusSetup                  *setupHandler
 	nativeAssets                map[string]NativeAssetsTarget
 	nativeAssetsHash            [32]byte

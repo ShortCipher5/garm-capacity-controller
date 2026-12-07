@@ -1,4 +1,5 @@
 import { DisabledPoolStagePanel } from "./disabled-pool-stage.jsx";
+import { RepositoryLifecyclePanel } from "./repository-lifecycle.jsx";
 import { RepositoryPreactivationPanel } from "./repository-preactivation.jsx";
 import { GarmRecoveryPanel } from "./garm-recovery.jsx";
 import { historicalPendingReference } from "./garm-recovery.js";
@@ -23,7 +24,7 @@ function PoolDisableChoice({ enabled }) {
     <p>Leave unchecked to keep the pool enabled.</p></>;
 }
 
-export function GarmManagement({ read, readEntities, readEntityPools, readRepositoryPreactivation, readDisabledPoolStage }) {
+export function GarmManagement({ read, readEntities, readEntityPools, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle }) {
   const [snapshot,setSnapshot] = useState(null), [message,setMessage] = useState(""), [busy,setBusy] = useState(false), [review,setReview] = useState(null), [kind,setKind] = useState("pool"), [target,setTarget] = useState("");
   const [formEpoch,setFormEpoch] = useState(0), [draftDirty,setDraftDirty] = useState(false);
   const [conflictLatest,setConflictLatest] = useState(null);
@@ -226,6 +227,9 @@ export function GarmManagement({ read, readEntities, readEntityPools, readReposi
     {reductionOnly&&snapshot?.managed_history_available===true&&snapshot.history.length===0&&<p>The last successful scoped supervisor read returned no recent receipts. This bounded view is not proof that no earlier operation occurred.</p>}
     {snapshot?.history_truncated && <p>Only bounded recent history is displayed. Older receipts remain in the authoritative journal; absence from this page does not mean an operation never happened.</p>}
     {snapshot?.history?.length > 0 && (!reductionOnly||snapshot.managed_history_available===true) && <div className="garm-audit"><h3>Historical Garm writer receipts</h3><p>Up to 25 scoped durable operation receipts from the last successful authenticated read. A confirmed receipt describes that original request, not current settings, runner retirement, free capacity or permission to increase capacity. Confirmation of another request never clears an unknown or pending write.</p><p>Shared management role, not individual operator attribution. On failed refresh these receipts are stale; preserve the authoritative journal and original request ID. Do not reset, replay, or infer an unknown outcome from matching current settings.</p>{snapshot.history.map((event)=><details key={event.request_id}><summary>{event.state}: {event.kind} / {event.target}</summary><p>{event.reason}</p><p>Request {event.request_id} · {event.created_at}</p><p>Before: {JSON.stringify(event.before)}</p><p>Desired: {JSON.stringify(event.desired)}</p>{event.result && <p>Recorded result: {JSON.stringify(event.result)}</p>}</details>)}</div>}
+    {snapshot?.settings?.repositories?.length > 0 && typeof readRepositoryLifecycle === "function" && (
+      <RepositoryLifecyclePanel repositories={snapshot.settings.repositories} readLifecycle={readRepositoryLifecycle} />
+    )}
     {message&&<p role="status">{message}</p>}
   </section>;
 }

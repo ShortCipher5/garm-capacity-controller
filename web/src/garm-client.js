@@ -150,3 +150,74 @@ export async function resolveGarmPending(token, requestID, { signal, fetcher = g
   try { if ((await response.json()).recorded_confirmed !== true) throw new Error(); }
   catch { throw new Error("Garm resolution confirmation unavailable. Refresh journal status."); }
 }
+
+const repoUUIDRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+export async function fetchRepositoryLifecycle(token, repositoryID, { signal, fetcher = globalThis.fetch } = {}) {
+  if (!repoUUIDRe.test(repositoryID)) throw new Error("Invalid repository UUID.");
+  const response = await fetcher.call(globalThis, `/admin/api/v1/garm/repository-lifecycle/${repositoryID}`, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+    credentials: "omit",
+    cache: "no-store",
+    redirect: "error",
+    signal,
+  });
+  if (response.status === 401) throw new Error("Read token rejected.");
+  if (!response.ok) throw new Error("Repository lifecycle details are unavailable.");
+  return response.json();
+}
+
+export async function pauseRepositoryClaims(token, { revision, repository_id, reason }, { signal, fetcher = globalThis.fetch } = {}) {
+  if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
+  const response = await fetcher.call(globalThis, "/admin/api/v1/garm/repository-pause", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ revision, repository_id, reason }),
+    credentials: "omit",
+    cache: "no-store",
+    redirect: "error",
+    signal,
+  });
+  if (response.status === 401) throw new Error("Management token rejected.");
+  if (response.status === 409) throw new Error("Broker policy changed; refresh repository lifecycle before retrying.");
+  if (!response.ok) throw new Error("Repository claim pause failed.");
+  return response.json();
+}
+
+export async function unlinkRepository(token, { revision, repository_id, reason }, { signal, fetcher = globalThis.fetch } = {}) {
+  if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
+  const response = await fetcher.call(globalThis, "/admin/api/v1/garm/repository-unlink", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ revision, repository_id, reason }),
+    credentials: "omit",
+    cache: "no-store",
+    redirect: "error",
+    signal,
+  });
+  if (response.status === 401) throw new Error("Management token rejected.");
+  if (response.status === 409) throw new Error("Broker policy changed; refresh repository lifecycle before retrying.");
+  if (response.status === 422) throw new Error("Repository unlink blocked: pause claims and clear active charges, live inventory, and server group links first.");
+  if (!response.ok) throw new Error("Repository unlink failed.");
+  return response.json();
+}
+
+export async function removeGarmRepository(token, { request_id, repository_id, reason }, { signal, fetcher = globalThis.fetch } = {}) {
+  if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
+  const response = await fetcher.call(globalThis, "/admin/api/v1/garm/repository-remove", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ request_id, repository_id, reason }),
+    credentials: "omit",
+    cache: "no-store",
+    redirect: "error",
+    signal,
+  });
+  if (response.status === 401) throw new Error("Management token rejected.");
+  if (response.status === 501) throw new Error("Automatic GARM repository registration removal is unavailable on stock GARM v0.2.2. Unlink in the controller first, then remove the registration manually in Stock GARM (GitHub repository is never deleted).");
+  if (response.status === 422) throw new Error("Unlink this repository from controller policy before removing its GARM registration.");
+  if (response.status === 409) throw new Error("Upstream GARM registration removal conflicted with existing pools or runners.");
+  if (!response.ok) throw new Error("Upstream GARM registration removal outcome unknown; do not retry blindly.");
+  return response.json();
+}

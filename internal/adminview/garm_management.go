@@ -162,6 +162,13 @@ func (h *Handler) serveGarm(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(code)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
 	}
+	if strings.HasPrefix(r.URL.Path, "/admin/api/v1/garm/repository-lifecycle/") ||
+		r.URL.Path == "/admin/api/v1/garm/repository-pause" ||
+		r.URL.Path == "/admin/api/v1/garm/repository-unlink" ||
+		r.URL.Path == "/admin/api/v1/garm/repository-remove" {
+		h.serveRepositoryLifecycle(w, r)
+		return
+	}
 	if h.garm == nil {
 		fail(http.StatusNotFound, "Garm management unavailable")
 		return
