@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sort"
 	"time"
 )
 
@@ -77,12 +78,42 @@ func sqliteAddDiskColumn(tx *sql.Tx, table string) error {
 // Profile is one runner-size profile. CPU is whole vCPUs expressed as millis;
 // a zero Disk means the profile does not constrain disk.
 type Profile struct {
-	Name      string    `json:"name"`
-	CPUMillis int64     `json:"cpu_millis"`
-	RAMMiB    int64     `json:"ram_mib"`
-	DiskMiB   int64     `json:"disk_mib"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Name             string     `json:"name"`
+	CPUMillis        int64      `json:"cpu_millis"`
+	RAMMiB           int64      `json:"ram_mib"`
+	DiskMiB          int64      `json:"disk_mib"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+	Retired          bool       `json:"retired,omitempty"`
+	RetiredAt        *time.Time `json:"retired_at,omitempty"`
+	RetiredReason    string     `json:"retired_reason,omitempty"`
+	ReferencingPools []string   `json:"referencing_pools,omitempty"`
+}
+
+const profileRetirementsSchemaSQL = `
+CREATE TABLE IF NOT EXISTS profile_retirements (
+	name TEXT PRIMARY KEY NOT NULL REFERENCES profiles(name) ON DELETE CASCADE,
+	retired_at TEXT NOT NULL,
+	reason TEXT NOT NULL
+) STRICT;
+`
+
+func profileRetirementsInstalled(tx *sql.Tx) (bool, error) {
+	var count int
+	err := tx.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='profile_retirements'").Scan(&count)
+	return count == 1, err
+}
+
+func profileRetiredTx(tx *sql.Tx, name string) (bool, error) {
+	installed, err := profileRetirementsInstalled(tx)
+	if err != nil || !installed {
+		return false, err
+	}
+	var count int
+	if err := tx.QueryRow("SELECT count(*) FROM profile_retirements WHERE name=?", name).Scan(&count); err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 // UsageSample is one measured host utilization observation. Absence of samples
@@ -125,6 +156,34 @@ ON CONFLICT(name) DO UPDATE SET cpu=excluded.cpu,ram=excluded.ram,disk=excluded.
 	})
 }
 
+// ProfileRetire marks an existing runner-size profile retired inside one BEGIN
+// IMMEDIATE transaction. Retiring stops new pool-profile selections without
+// rewriting live runners or breaking existing immutable pool mappings.
+func (s *SQLiteStore) ProfileRetire(ctx context.Context, name, reason string) error {
+	if !profileName(name) || !validAdminText(reason, 256) {
+		return ErrDenied
+	}
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		var exists int
+		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM profiles WHERE name=?", name).Scan(&exists); err != nil {
+			return err
+		}
+		if exists != 1 {
+			return ErrProfile
+		}
+		if _, err := tx.ExecContext(ctx, profileRetirementsSchemaSQL); err != nil {
+			return err
+		}
+		now := s.now().UTC()
+		if _, err := tx.ExecContext(ctx, `INSERT INTO profile_retirements(name,retired_at,reason) VALUES(?,?,?)
+ON CONFLICT(name) DO UPDATE SET retired_at=excluded.retired_at,reason=excluded.reason`,
+			name, now.Format(time.RFC3339Nano), reason); err != nil {
+			return err
+		}
+		return sqliteAudit(tx, "profile_retired", name, now)
+	})
+}
+
 // ProfileDelete removes one runner-size profile. Unknown names fail closed.
 func (s *SQLiteStore) ProfileDelete(ctx context.Context, name string) error {
 	if !profileName(name) {
@@ -143,10 +202,52 @@ func (s *SQLiteStore) ProfileDelete(ctx context.Context, name string) error {
 	})
 }
 
-// Profiles lists every runner-size profile ordered by name.
+// Profiles lists every runner-size profile ordered by name, enriched with
+// optional retirement state and referencing immutable pool mappings.
 func (s *SQLiteStore) Profiles(ctx context.Context) ([]Profile, error) {
 	var result []Profile
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		retiredByName := map[string]struct {
+			at     time.Time
+			reason string
+		}{}
+		if installed, err := profileRetirementsInstalled(tx); err != nil {
+			return err
+		} else if installed {
+			rRows, err := tx.Query("SELECT name,retired_at,reason FROM profile_retirements")
+			if err != nil {
+				return err
+			}
+			for rRows.Next() {
+				var name, atStr, reason string
+				if err := rRows.Scan(&name, &atStr, &reason); err != nil {
+					rRows.Close()
+					return err
+				}
+				if parsed, err := time.Parse(time.RFC3339Nano, atStr); err == nil {
+					retiredByName[name] = struct {
+						at     time.Time
+						reason string
+					}{at: parsed, reason: reason}
+				}
+			}
+			if err := rRows.Err(); err != nil {
+				rRows.Close()
+				return err
+			}
+			_ = rRows.Close()
+		}
+
+		refPools := map[string][]string{}
+		if mappings, err := sqliteBrokerPoolProfiles(tx); err == nil {
+			for poolID, mapping := range mappings {
+				refPools[mapping.SizeProfile] = append(refPools[mapping.SizeProfile], poolID)
+			}
+			for k := range refPools {
+				sort.Strings(refPools[k])
+			}
+		}
+
 		rows, err := tx.Query("SELECT name,cpu,ram,disk,created_at,updated_at FROM profiles ORDER BY name")
 		if err != nil {
 			return err
@@ -166,6 +267,15 @@ func (s *SQLiteStore) Profiles(ctx context.Context) ([]Profile, error) {
 			}
 			if !profileName(profile.Name) || profile.CPUMillis <= 0 || profile.CPUMillis%1000 != 0 || profile.RAMMiB <= 0 || profile.DiskMiB < 0 {
 				return errors.New("invalid stored profile")
+			}
+			if r, ok := retiredByName[profile.Name]; ok {
+				atCopy := r.at
+				profile.Retired = true
+				profile.RetiredAt = &atCopy
+				profile.RetiredReason = r.reason
+			}
+			if pools := refPools[profile.Name]; len(pools) > 0 {
+				profile.ReferencingPools = pools
 			}
 			result = append(result, profile)
 		}

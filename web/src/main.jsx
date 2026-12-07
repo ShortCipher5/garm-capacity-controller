@@ -14,6 +14,7 @@ import { ReadSession, SessionEnded } from "./client.js";
 import "./style.css";
 import { OnboardingPreflight } from "./onboarding.jsx";
 import { GarmManagement } from "./garm-management.jsx";
+import { ScalingLimitsSummary } from "./scaling-limits.jsx";
 import { RepositoryCatalog } from "./repository-catalog.jsx";
 import { repositoryCatalogNavigationAvailable } from "./repository-catalog-client.js";
 import { filterHosts } from "./host-filter.js";
@@ -75,7 +76,7 @@ function CapacityWarnings({ data }) {
     </div>
   );
 }
-export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readRepositoryCatalog, readOnboarding, readEntityInventory, readProfiles, readMix, readUsage, readBrokerPolicy, readCapacityStates, readPoolMappings, readAllocatorStatus, readDemandObserverStatus, readAllocatorPlan, readOverheadRefresh, readNativeEnrollment, readRetirementStatus, ciHealthAvailable, readCIHealth, ciHealthSizingAvailable, readCISizing }) {
+export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readScalingSummary, readRepositoryCatalog, readOnboarding, readEntityInventory, readProfiles, readMix, readUsage, readBrokerPolicy, readCapacityStates, readPoolMappings, readAllocatorStatus, readDemandObserverStatus, readAllocatorPlan, readOverheadRefresh, readNativeEnrollment, readRetirementStatus, ciHealthAvailable, readCIHealth, ciHealthSizingAvailable, readCISizing }) {
   const entityReaders = useMemo(() => typeof readEntityInventory === "function" ? createEntityInventoryReader(readEntityInventory) : {}, [readEntityInventory]);
   const [hostFilter, setHostFilter] = useState("all");
   const visibleHosts = filterHosts(data.hosts, hostFilter);
@@ -156,6 +157,7 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepos
         {showCISizing && <CISizingPanel enabled={ciHealthSizingAvailable} read={readCISizing} />}
         <Lifecycle data={data} readRetirementStatus={readRetirementStatus} />
         {data.garm_management_available && <GarmManagement read={readGarm} readRepositoryPreactivation={readRepositoryPreactivation} readDisabledPoolStage={readDisabledPoolStage} readRepositoryLifecycle={readRepositoryLifecycle} {...entityReaders} />}
+        {typeof readScalingSummary === "function" && <ScalingLimitsSummary read={readScalingSummary} />}
         {showRepositoryCatalog && <RepositoryCatalog read={readRepositoryCatalog} />}
         {data.onboarding_preflight_available && <OnboardingPreflight read={readOnboarding} />}
         <div className="metrics">
@@ -429,6 +431,10 @@ export function App() {
         }}
         readRepositoryLifecycle={async (repositoryID, options) => {
           try { return await session.current.repositoryLifecycle(repositoryID, options); }
+          catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
+        }}
+        readScalingSummary={async (options) => {
+          try { return await session.current.scalingSummary(options); }
           catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
         }}
         readGarm={async () => {

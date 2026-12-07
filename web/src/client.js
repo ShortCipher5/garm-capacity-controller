@@ -545,6 +545,20 @@ export class ReadSession {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     return fetchRepositoryLifecycle(this.#token, repositoryID, { signal, fetcher: this.fetcher });
   }
+  async scalingSummary({ signal } = {}) {
+    if (!this.#token || signal?.aborted) throw new SessionEnded();
+    const response = await this.fetcher("/admin/api/v1/scaling-summary", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${this.#token}`, Accept: "application/json" },
+      credentials: "omit",
+      cache: "no-store",
+      redirect: "error",
+      signal,
+    });
+    if (response.status === 401) { this.disconnect(); throw new SessionEnded("Read authorization ended. Reconnect to the admin service."); }
+    if (!response.ok) throw new Error("Scaling and limit summary is unavailable.");
+    return response.json();
+  }
   async disabledPoolStageSnapshot({signal} = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     this.#disabledPoolStageRequest?.abort();

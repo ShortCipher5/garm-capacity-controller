@@ -353,6 +353,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveBrokerPolicy(w, r)
 		return
 	}
+	if r.URL.Path == "/admin/api/v1/scaling-summary" {
+		h.serveScalingSummary(w, r)
+		return
+	}
 	if r.URL.Path == "/admin/api/v1/policy" {
 		h.servePolicy(w, r)
 		return

@@ -1,6 +1,6 @@
 import { RunnerMix } from "./runner-mix.jsx";
 import React, { useEffect, useRef, useState } from "react";
-import { fetchProfiles, upsertProfile, deleteProfile, validateProfileInput } from "./profiles-client.js";
+import { fetchProfiles, upsertProfile, deleteProfile, retireProfile, validateProfileInput } from "./profiles-client.js";
 
 const fmt = (n) => n.toLocaleString();
 const date = (value) => new Date(value).toLocaleString();
@@ -24,14 +24,16 @@ export function Profiles({ readProfiles, readMix, hosts, managementEnabled }) {
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(null); // null | {name, cpu_millis, ram_mib, disk_mib} (name "" = create)
   const [confirming, setConfirming] = useState("");
+  const [retiring, setRetiring] = useState("");
+  const [retireReason, setRetireReason] = useState("");
   const canManage = managementEnabled === true;
   const capability = useRef(canManage), activeWrite = useRef(null), capabilityEpoch = useRef(0);
   if (capability.current !== canManage) capabilityEpoch.current++;
   capability.current = canManage;
-  const mounted = useRef(true), generation = useRef(0), active = useRef(null), writeToken = useRef(null), deleteToken = useRef(null);
+  const mounted = useRef(true), generation = useRef(0), active = useRef(null), writeToken = useRef(null), deleteToken = useRef(null), retireToken = useRef(null);
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; generation.current++; active.current?.abort(); if (writeToken.current) writeToken.current.value = ""; if (deleteToken.current) deleteToken.current.value = ""; };
+    return () => { mounted.current = false; generation.current++; active.current?.abort(); if (writeToken.current) writeToken.current.value = ""; if (deleteToken.current) deleteToken.current.value = ""; if (retireToken.current) retireToken.current.value = ""; };
   }, []);
   useEffect(() => {
     if (canManage) return;
@@ -136,6 +138,37 @@ export function Profiles({ readProfiles, readMix, hosts, managementEnabled }) {
       if (mounted.current && writeEpoch === capabilityEpoch.current && capability.current && current === generation.current) setBusy(false);
     }
   }
+  async function retire(event) {
+    event.preventDefault();
+    if (active.current || !retiring || !capability.current) return;
+    const writeEpoch = capabilityEpoch.current;
+    const credential = retireToken.current?.value || "";
+    const controller = new AbortController(); active.current = controller; activeWrite.current = controller;
+    const current = ++generation.current;
+    const timeout = setTimeout(() => controller.abort(), 15000);
+    setBusy(true); setMessage("");
+    try {
+      await retireProfile(credential, retiring, retireReason, { signal: controller.signal });
+      if (mounted.current && writeEpoch === capabilityEpoch.current && capability.current && current === generation.current) {
+        const name = retiring;
+        active.current = null; activeWrite.current = null; clearTimeout(timeout);
+        if (retireToken.current) retireToken.current.value = "";
+        setRetiring(""); setRetireReason("");
+        await load();
+        if (mounted.current && writeEpoch === capabilityEpoch.current && capability.current) {
+          setMessage(`Runner-size profile ${name} retired. New pool mappings cannot select it; existing runners and immutable pool mappings remain unchanged.`);
+        }
+      }
+    } catch (error) {
+      if (mounted.current && writeEpoch === capabilityEpoch.current && capability.current && current === generation.current) setMessage(error.message);
+    } finally {
+      clearTimeout(timeout);
+      if (active.current === controller) active.current = null;
+      if (activeWrite.current === controller) activeWrite.current = null;
+      if (writeEpoch === capabilityEpoch.current && retireToken.current) retireToken.current.value = "";
+      if (mounted.current && writeEpoch === capabilityEpoch.current && capability.current && current === generation.current) setBusy(false);
+    }
+  }
   return (
     <section id="profiles">
       {readMix && <RunnerMix hosts={hosts} readMix={readMix} />}
@@ -164,14 +197,29 @@ export function Profiles({ readProfiles, readMix, hosts, managementEnabled }) {
                 <tbody>
                   {view.profiles.map((profile) => (
                     <tr key={profile.name}>
-                      <td><strong>{profile.name}</strong></td>
+                      <td>
+                        <strong>{profile.name}</strong>
+                        {profile.retired && <> <span className="pill amber">Retired</span></>}
+                        {profile.retired_reason && <div className="muted">Retired: {profile.retired_reason}</div>}
+                        {profile.referencing_pools?.length > 0 && <div className="muted">Referenced by pool(s): <code>{profile.referencing_pools.join(", ")}</code></div>}
+                      </td>
                       <td>{fmt(profile.cpu_millis / 1000)} vCPU</td>
                       <td>{fmt(profile.ram_mib)} MiB</td>
                       <td>{profile.disk_mib === 0 ? "ignored" : `${fmt(profile.disk_mib)} MiB`}</td>
                       <td><ProfileEstimates estimates={profile.estimates} /></td>
                       <td className="muted">{date(profile.updated_at)}</td>
                       {canManage && <td>
-                        <button className="quiet" type="button" disabled={busy} onClick={() => { if(!capability.current)return; setEditing(profile); setConfirming(""); setMessage(""); }}>Edit</button>{" "}
+                        <button className="quiet" type="button" disabled={busy} onClick={() => { if(!capability.current)return; setEditing(profile); setConfirming(""); setRetiring(""); setMessage(""); }}>Edit</button>{" "}
+                        {!profile.retired && (retiring === profile.name ? (
+                          <form className="inline-confirm" onSubmit={retire}>
+                            <label>Retire reason<input aria-label="Profile retire reason" value={retireReason} onChange={(e) => setRetireReason(e.target.value)} maxLength="256" required disabled={busy} placeholder="Stops new selections only" /></label>
+                            <label>Management token<input aria-label="Retire management token" ref={retireToken} type="password" autoComplete="off" spellCheck={false} required disabled={busy} /></label>
+                            <button className="primary" type="submit" disabled={busy}>{busy ? "Working…" : `Confirm retire ${profile.name}`}</button>
+                            <button className="quiet" type="button" disabled={busy} onClick={() => { setRetiring(""); setRetireReason(""); if (retireToken.current) retireToken.current.value = ""; }}>Cancel</button>
+                          </form>
+                        ) : (
+                          <><button className="quiet" type="button" disabled={busy} onClick={() => { if(!capability.current)return; setRetiring(profile.name); setConfirming(""); setEditing(null); setMessage(""); }}>Retire</button>{" "}</>
+                        ))}
                         {confirming === profile.name ? (
                           <form className="inline-confirm" onSubmit={remove}>
                             <label>Deletion management token<input aria-label="Deletion management token" ref={deleteToken} type="password" autoComplete="off" spellCheck={false} required disabled={busy} /></label>
@@ -179,7 +227,7 @@ export function Profiles({ readProfiles, readMix, hosts, managementEnabled }) {
                             <button className="quiet" type="button" disabled={busy} onClick={() => { setConfirming(""); if (deleteToken.current) deleteToken.current.value = ""; }}>Cancel</button>
                           </form>
                         ) : (
-                          <button className="quiet" type="button" disabled={busy} onClick={() => { if(!capability.current)return; setConfirming(profile.name); setEditing(null); setMessage(""); }}>Delete</button>
+                          <button className="quiet" type="button" disabled={busy} onClick={() => { if(!capability.current)return; setConfirming(profile.name); setRetiring(""); setEditing(null); setMessage(""); }}>Delete</button>
                         )}
                       </td>}
                     </tr>
