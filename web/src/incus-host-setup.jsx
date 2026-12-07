@@ -91,7 +91,26 @@ const zfsPreflight = {
   stock_dir_separate_lane:["Stock dir review only","Stock dir and guarded ZFS are separate. This result does not verify ZFS or authorize a storage change."],
   wrong_driver:["Different storage driver","The observed root driver does not match the requested driver. Preserve it and review storage separately; no conversion is offered."],
   uncertain_topology:["Partial or unverified topology","The inspection could not establish the requested ZFS topology. Preserve the host and review storage separately."],
+  zfs_no_tools_or_pools:["Clean (ZFS absent)","Verified read-only ZFS witness found no ZFS tools or imported pools. Prepare ZFS storage separately; Stock dir will not be substituted."],
+  zfs_existing_exact_root:["Configured (verified ZFS root)","Verified read-only ZFS witness matched the expected physical pool and dataset identity. Preserve this storage; this alone does not qualify Tier 1 scaling."],
+  zfs_tools_only:["Partial (ZFS tools only)","ZFS userspace tools were observed without an imported pool. Preserve the host and review ZFS pool provisioning separately."],
+  zfs_tools_only_no_pools:["Partial (ZFS tools only)","ZFS userspace tools were observed with zero imported pools. Preserve the host and review ZFS pool provisioning separately."],
+  zfs_existing_pool_not_bound:["Partial (ZFS pool not bound)","An imported ZFS pool was verified, but Incus is not bound to it. Preserve existing pools and review storage linkage separately."],
+  zfs_existing_unreviewed:["Partial (unreviewed ZFS pool)","Imported ZFS storage was observed without a matching expected GUID pin. Preserve existing pools and review topology manually."],
+  zfs_partial_or_importable:["Partial or importable ZFS topology","Partial or importable ZFS storage was observed. Preserve storage; discovery never imports, loads, or reformats pools."],
+  zfs_partial_or_uncertain:["Partial or uncertain ZFS topology","Partial or uncertain ZFS state was observed. Preserve storage and review manually before any change."],
+  zfs_foreign_topology:["Foreign or conflicting ZFS topology","Imported ZFS pools do not match the expected pool or dataset identity. Preserve foreign storage; no automatic change is offered."],
+  zfs_root_binding_conflict:["Foreign or conflicting ZFS root binding","Incus root storage conflicts with the verified physical ZFS pool and dataset identity. Preserve the host and resolve manually."],
 };
+const preflightCategories = {
+  clean:"Clean",
+  configured:"Configured",
+  partial:"Partial",
+  foreign_conflicting:"Foreign or conflicting",
+  unknown:"Unknown",
+  not_requested:"Not requested",
+};
+const zfsLimitationMessage = "Stock OpenZFS limitation: stock OpenZFS 2.2.6 has no safe read-only no-load kernel source for authoritative pool and dataset GUIDs. Unverified ZFS stays unknown and manual; Stock dir is never substituted.";
 const monitorPreflight = {
   absent:["Absent","The host monitor was not observed. Review monitor setup separately if you want health collection."],
   installed_inactive:["Partial","The monitor is installed but inactive. Review its local service state before starting or changing it."],
@@ -123,8 +142,18 @@ function preflightRow(preflight, key, states, incusState) {
   if(Object.hasOwn(preflightCommon,signal.state))return preflightCommon[signal.state];
   if(key==="incus" && signal.state!==incusState)return unfamiliarPreflight;
   const row=Object.hasOwn(states,signal.state)?states[signal.state]:unfamiliarPreflight;
-  return key==="incus" && signal.state==="manual_review" && typeof signal.reason_code==="string" &&
-    Object.hasOwn(incusPartialReasons,signal.reason_code) ? [row[0],incusPartialReasons[signal.reason_code]] : row;
+  if(key==="incus" && signal.state==="manual_review" && typeof signal.reason_code==="string" &&
+    Object.hasOwn(incusPartialReasons,signal.reason_code))return [row[0],incusPartialReasons[signal.reason_code]];
+  if(key==="monitor" && signal.state==="ready" && signal.adopted===true) {
+    return [row[0], row[1]+" Compatible monitor adopted and bound to this exact host, boot, and enrollment; host revocation or re-enrollment revokes adoption automatically."];
+  }
+  return row;
+}
+
+function preflightCategoryLabel(preflight, key) {
+  const cat = preflight && typeof preflight==="object" && !Array.isArray(preflight) && Object.hasOwn(preflight,key)
+    ? preflight[key]?.category : undefined;
+  return typeof cat==="string" && Object.hasOwn(preflightCategories,cat) ? preflightCategories[cat] : null;
 }
 
 const passiveTools={
@@ -198,18 +227,38 @@ function PassiveZFSEvidence({preflight,incusState,rootDriver}) {
   </section>;
 }
 
-function HostPreflight({preflight, incusState, rootDriver}) {
+function VerifiedZFSWitness({preflight}) {
+  const zfs=preflight?.zfs;
+  if(!zfs || typeof zfs!=="object" || Array.isArray(zfs) || zfs.inventory_verified!==true ||
+      !Object.hasOwn(zfsPreflight,zfs.state))return null;
+  const count=Number.isSafeInteger(zfs.imported_pool_count) && zfs.imported_pool_count>=0 ? zfs.imported_pool_count : null;
+  const driver=zfs.configured_driver==="dir"||zfs.configured_driver==="zfs" ? zfs.configured_driver : null;
+  return <section aria-label="Verified ZFS witness">
+    <h6>Verified ZFS witness</h6>
+    <p>Authoritative read-only witness verified physical pool and dataset identity without loading, importing, migrating, or reformatting pools. No automatic storage change or Tier 1 scaling qualification is granted.</p>
+    <dl>
+      {count!==null&&<><dt>Verified imported pools</dt><dd><code>{count}</code></dd></>}
+      {driver&&<><dt>Logical Incus root driver</dt><dd><code>{driver}</code></dd></>}
+    </dl>
+  </section>;
+}
+
+export function HostPreflight({preflight, incusState, rootDriver}) {
   const rows=[["incus","Incus",incusPreflight],["zfs","ZFS",zfsPreflight],["monitor","Host monitor",monitorPreflight]];
+  const stockZFSLimitation = preflight?.zfs?.limitation==="stock_openzfs_no_safe_noload_topology_source";
   return <section aria-label="Host preflight">
     <h5>Host preflight</h5>
     <p>Read-only observations for this pinned host. Inspection does not install, repair or qualify anything, and it does not enable placement.</p>
     {preflight?.stock_dir_apply_withheld===true&&<p>ZFS was requested. Guided ZFS setup is not offered, and Stock dir will not be used as a fallback. Review storage separately.</p>}
+    {stockZFSLimitation&&<p>{zfsLimitationMessage}</p>}
     <dl>{rows.map(([key,label,states])=>{
       // Only fixed vetted labels are printed, never remote command output,
       // reason text, or action names supplied by the server response.
       const [state,next]=preflightRow(preflight,key,states,incusState);
-      return <div key={key} role="group" aria-label={label}><dt>{label}</dt><dd><strong>{state}</strong></dd><dd>{next}</dd></div>;
+      const category=preflightCategoryLabel(preflight,key);
+      return <div key={key} role="group" aria-label={label}><dt>{label}</dt><dd><strong>{state}</strong>{category&&<> ({category})</>}</dd><dd>{next}</dd></div>;
     })}</dl>
+    <VerifiedZFSWitness preflight={preflight} />
     <PassiveZFSEvidence preflight={preflight} incusState={incusState} rootDriver={rootDriver} />
   </section>;
 }
