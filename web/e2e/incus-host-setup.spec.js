@@ -1012,3 +1012,42 @@ test("prepared clean baseline only initializes a freshly reviewed pristine targe
     {target_id:"testhost",action:"apply",review_digest:digest,confirm_install:true}
   ]);
 });
+
+test("Add Server shows only a complete logical ZFS reference from the matching passive check",async({page})=>{
+  const pool="incus-zfs-"+ "p".repeat(42), source="tank/"+("dataset-"+ "s".repeat(50)+"/").repeat(3)+"root";
+  const tuple={incus_root_pool:pool,configured_zfs_source:source};
+  const cases=[
+    {tuple}, {tuple:{incus_root_pool:pool}}, {tuple:{...tuple,configured_zfs_source:"tank/../other"}},
+    {tuple:{...tuple,configured_zfs_source:"tank/root\n"}}, {tuple:{...tuple,guid:"123"}}, {tuple,driver:"dir"},
+    {tuple,noPassive:true},
+  ];
+  let index=0;
+  await page.route("**/admin/api/v1/incus-setup",route=>{
+    if(route.request().method()==="GET")return route.fulfill({json:{targets:[target]}});
+    expect(route.request().postDataJSON()).toEqual({target_id:"testhost",action:"inspect"});
+    const {tuple,driver="zfs",noPassive}=cases[index++];
+    return route.fulfill({json:{target_id:"testhost",review_digest:"",
+      report:{outcome:"observed",state:"configured",placement_eligible:false,root_storage_driver:"zfs"},
+      host_preflight:{incus:{state:"configured"},
+        zfs:{state:"observation_unavailable",reason_code:"zfs_topology_not_observed",requested_driver:"zfs",
+          configured_driver:driver,configured_zfs:tuple,
+          passive_storage:noPassive?undefined:{tools:"present",module:"loaded",imported:"unavailable",importables:"not_observed",incus_reobserved:true}},
+        monitor:{state:"not_requested"}}}});
+  });
+  const panel=await open(page);
+  await page.setViewportSize({width:390,height:844});
+  await inspect(panel);
+  const evidence=panel.getByRole("region",{name:"Passive ZFS evidence"});
+  await expect(evidence.getByText(pool,{exact:true})).toBeVisible();
+  const sourceText=evidence.getByText(source,{exact:true});
+  await expect(sourceText).toBeVisible();
+  await expect(sourceText).toHaveCSS("overflow-wrap","anywhere");
+  await expect(evidence).toContainText("The physical ZFS pool and dataset were not verified.");
+  for(let count=2;count<=cases.length;count++){
+    await inspect(panel);
+    await expect.poll(()=>index).toBe(count);
+    await expect(panel.getByText("Configured Incus root pool",{exact:true})).toHaveCount(0);
+    await expect(panel.getByText("Configured ZFS source",{exact:true})).toHaveCount(0);
+    await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+  }
+});
