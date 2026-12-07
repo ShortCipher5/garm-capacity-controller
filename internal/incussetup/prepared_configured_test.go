@@ -64,6 +64,14 @@ func TestPreparedConfiguredScopeRefusesBeforeDial(t *testing.T) {
 }
 
 func TestPreparedConfiguredFixedSSHDispatch(t *testing.T) {
+	t.Run("report", func(t *testing.T) { checkPreparedConfiguredFixedSSHDispatch(t, true) })
+	t.Run("authorization withdrawn after observation", func(t *testing.T) {
+		checkPreparedConfiguredFixedSSHDispatch(t, false)
+	})
+}
+
+func checkPreparedConfiguredFixedSSHDispatch(t *testing.T, allowFinal bool) {
+	t.Helper()
 	host, admin := signer(t), signer(t)
 	target := Target{Address: "192.0.2.1", Port: 22, User: "bootstrap",
 		HostKey: string(ssh.MarshalAuthorizedKey(host.PublicKey())), AdminFingerprint: ssh.FingerprintSHA256(admin.PublicKey())}
@@ -142,15 +150,22 @@ func TestPreparedConfiguredFixedSSHDispatch(t *testing.T) {
 	guards := 0
 	out, err := target.observePreparedConfigured(ctx, admin, b, p, func(context.Context) bool {
 		guards++
-		return true
+		return guards < 3 || allowFinal
 	}, func(c context.Context, _, address string) (net.Conn, error) {
 		if address != "192.0.2.1:22" {
 			return nil, Err
 		}
 		return (&net.Dialer{}).DialContext(c, "tcp", local.Addr().String())
 	})
-	if err != nil || guards != 3 || out.RootPool != "garm-dir" {
-		t.Fatalf("expected three checks and a point-in-time result: guards=%d out=%+v err=%v", guards, out, err)
+	if guards != 3 {
+		t.Fatalf("expected pre-dial, post-SSH and final guards, got %d", guards)
+	}
+	if allowFinal {
+		if err != nil || out.RootPool != "garm-dir" {
+			t.Fatalf("authorized point-in-time result refused: out=%+v err=%v", out, err)
+		}
+	} else if err == nil || out != (PreparedConfiguredFacts{}) {
+		t.Fatalf("observed facts leaked after withdrawal: out=%+v err=%v", out, err)
 	}
 	select {
 	case err := <-result:

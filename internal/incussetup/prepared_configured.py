@@ -11,9 +11,11 @@ import ipaddress
 import json
 import os
 import re
+import signal
 import socket
 import ssl
 import sys
+import time
 
 
 def unique_object(items):
@@ -164,11 +166,54 @@ def observe(request, read=unix_api, listener=actual_listener_leaf):
             "leaf_sha256": leaf, "root_pool": pool, "package_state_sha256": packages}
 
 
-def main():
+# Keep a strictly smaller remote observation limit than the caller's SSH cap.
+# Socket read timeouts alone are inactivity limits, not an overall deadline.
+REMOTE_BUDGET_SECONDS = 22.0
+
+
+class WitnessDeadline(TimeoutError):
+    pass
+
+
+def bounded_observation(work, seconds=REMOTE_BUDGET_SECONDS):
+    deadline = time.monotonic() + seconds
+
+    def expired(_signal, _frame):
+        raise WitnessDeadline("prepared configured observation deadline")
+
+    # This fixed helper is submitted as a fresh single-threaded Python process.
+    # Refuse an inherited timer rather than taking ownership of another alarm.
+    if signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0):
+        raise WitnessDeadline("unexpected active timer")
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise WitnessDeadline("prepared configured observation deadline")
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        result = work()
+        if time.monotonic() >= deadline:
+            raise WitnessDeadline("prepared configured observation deadline")
+        return result
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def read_request():
     raw = sys.stdin.buffer.read(16385)
-    if os.geteuid() != 0 or len(raw) > 16384:
+    if len(raw) > 16384:
+        raise ValueError("unqualified request")
+    return observe(json.loads(raw, object_pairs_hook=unique_object))
+
+
+def main():
+    if os.geteuid() != 0:
         raise ValueError("unqualified runtime")
-    print(json.dumps(observe(json.loads(raw, object_pairs_hook=unique_object)), separators=(",", ":")))
+    # The timer includes input, both TLS handshakes, the buffered HTTP body
+    # reads, fixed package queries, and the final protected boot/host reread.
+    result = bounded_observation(read_request)
+    print(json.dumps(result, separators=(",", ":")))
 
 
 if __name__ == "__main__":

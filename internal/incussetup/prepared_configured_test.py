@@ -1,5 +1,9 @@
 import copy
 import hashlib
+import http.client
+import signal
+import socket
+import threading
 from pathlib import Path
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -95,3 +99,42 @@ class ConfiguredWitness(TestCase):
         self.assertEqual(witness["checked_endpoint"]("[fd12::2]:8443"), ("fd12::2", 8443))
         with self.assertRaisesRegex(ValueError, "duplicate"):
             witness["unique_object"]([("nonce", token), ("nonce", token)])
+
+
+    def test_remote_deadline_applies_to_partial_http_body(self):
+        outer, peer = socket.socketpair()
+        thread_stop = threading.Event()
+
+        class FixtureHTTP(http.client.HTTPConnection):
+            def connect(self):
+                outer.settimeout(5)
+                self.sock = outer
+
+        def dribble():
+            try:
+                # Continuously send body bytes with no five-second inactivity
+                # gap, but never finish the declared response before the cap.
+                peer.recv(4096)
+                while not thread_stop.wait(0.02):
+                    peer.sendall(b" ")
+            except OSError:
+                pass  # The deadline closes the synthetic client.
+
+        thread = threading.Thread(target=dribble, daemon=True)
+        previous = signal.getsignal(signal.SIGALRM)
+        with outer, peer, patch.dict(witness, {"_recipe": {"UnixHTTP": FixtureHTTP, "LIMIT": 1024}}):
+            peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n{")
+            thread.start()
+            try:
+                with self.assertRaises(witness["WitnessDeadline"]):
+                    witness["bounded_observation"](lambda: witness["unix_api"]("/1.0"), seconds=0.25)
+                self.assertEqual(signal.getsignal(signal.SIGALRM), previous)
+                self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+            finally:
+                thread_stop.set()
+                try:
+                    peer.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                thread.join(1)
+        self.assertFalse(thread.is_alive())
