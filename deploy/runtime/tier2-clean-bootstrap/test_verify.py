@@ -100,6 +100,18 @@ class PreparedBootstrapTest(unittest.TestCase):
         with self.assertRaises(verify.Refused):
             self.verify()
 
+    def test_exact_debian_versions_reject_embedded_epochs_and_empty_revision(self):
+        for bad in ("1:2:7.0-1", "6.0:7.0-1", ":6.0-1", "6.0-1:", "6.0-", "v6.0-1", "6.0-1_"):
+            with self.subTest(bad=bad):
+                self.profile["incus_version"] = bad
+                self.inspection["packages"]["incus"]["version"] = bad
+                with self.assertRaises(verify.Refused):
+                    self.verify()
+        incus = "1:7.0~rc2-alpha-1+deb13u1"
+        self.profile["incus_version"] = incus
+        self.inspection["packages"]["incus"]["version"] = incus
+        self.assertEqual(self.verify()["incus_version"], incus)
+
     def test_named_artifact_only_no_links_special_files_or_owned_mode_drift(self):
         p = self.stage()
         image = self.bundle / "image.raw"

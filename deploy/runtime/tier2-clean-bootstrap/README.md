@@ -22,6 +22,14 @@ absence of arbitrary preinstalled behavior. Do not generate an inspection
 from the desired properties or accept pins from the same unreviewed delivery
 as the image. Do not copy test fixture values into real commissioning.
 
+Image review is not live host attestation. Never clone an image's existing
+machine ID, SSH host keys, Incus daemon keys or enrollment/monitor credentials
+to a newly provisioned server. The image commissioning process must verify
+that those identities are not baked into the reusable image. Generate fresh
+per-instance identities using a separately trusted provisioning path, then
+independently commission and verify them against the live boot and target
+observations. A matching receipt cannot fill in any missing live identity.
+
 Provide one locally protected directory with exactly these consumed names
 (the verifier does not discover or process other files):
 

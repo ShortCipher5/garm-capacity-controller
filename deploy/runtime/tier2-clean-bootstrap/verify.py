@@ -13,7 +13,7 @@ RECEIPT = "garm-tier2-clean-bootstrap-receipt/v1"
 RECIPE = "pristine-incus-bridge"
 METADATA_MAX = 64 * 1024
 IMAGE_MAX = 128 * 1024**3
-VERS = re.compile(r"(?:[0-9]+:)?[0-9][a-zA-Z0-9.+~:-]{0,79}")
+VERS = re.compile(r"(?:[0-9]+:)?(?P<body>[0-9][a-zA-Z0-9.+~-]*)")
 HASH = re.compile(r"[0-9a-f]{64}")
 
 
@@ -84,8 +84,15 @@ def read(root, name, expected_hash, limit, expected_size=None, keep=False):
 
 
 def version(v):
-    require(type(v) is str and VERS.fullmatch(v))
-    return v
+    # A deliberately narrow Debian version subset for supported fresh images:
+    # one optional numeric epoch, a digit-led upstream, and a nonempty
+    # Debian revision if there is a final hyphen. No embedded colon.
+    require(type(v) is str and 0 < len(v) <= 80)
+    match = VERS.fullmatch(v)
+    require(match is not None)
+    body = match.group("body")
+    require(not body.endswith("-"))
+    return body
 
 
 def verify(bundle, profile_sha256, image_sha256, recipe_sha256):
@@ -100,8 +107,9 @@ def verify(bundle, profile_sha256, image_sha256, recipe_sha256):
                 (PROFILE, "debian", "trixie", "amd64"))
         recipe = obj(profile["recipe"], "id sha256")
         require((recipe["id"], digest(recipe["sha256"])) == (RECIPE, recipe_sha256))
-        incus, dnsmasq = version(profile["incus_version"]), version(profile["dnsmasq_base_version"])
-        require(re.match(r"^[67][.][0-9]", incus.split(":")[-1]))
+        incus, dnsmasq = profile["incus_version"], profile["dnsmasq_base_version"]
+        require(re.match(r"^[67][.][0-9]", version(incus)))
+        version(dnsmasq)
         image_size, image_pin = pin(profile["image"], IMAGE_MAX)
         require(image_sha256 == image_pin)
         inspection_size, inspection_pin = pin(profile["inspection"], METADATA_MAX)
