@@ -186,3 +186,52 @@ func TestTier2StorageGuardWithdrawnDuringPinSetupNeverDials(t *testing.T) {
 		t.Fatalf("authorized=%v err=%v", authorized, err)
 	}
 }
+
+func TestTier2ConfiguredZFSSourceRequiresBoundFreshLogicalObservation(t *testing.T) {
+	target := tier2TestTarget(t)
+	policy := Tier2StorageProbePolicy{ReceiptSHA256: strings.Repeat("a", 64)}
+	for _, name := range []string{"bound", "withdrawn", "expired", "wrong_request", "foreign_driver", "invalid_source", "ambiguous_wire"} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Now().Truncate(time.Millisecond)
+			active := true
+			report := tier2Report("configured", "zfs")
+			observe := func(_ context.Context, raw []byte) ([]byte, error) {
+				root := &Tier2IncusRootStorage{Pool: "default", Driver: "zfs", State: "created", Dataset: "tank/incus"}
+				evidence := Tier2StorageProbeEvidence{Tools: "present", Module: "loaded", Imported: "unavailable", Importables: "not_observed", IncusReobserved: true}
+				inv := Tier2StorageInventory{Tools: evidence.Tools, Module: evidence.Module, Imported: evidence.Imported, Importables: evidence.Importables, Pools: []Tier2ZFSObservedPool{}, IncusRoot: root}
+				reply := tier2StorageProbeReply{Protocol: tier2StorageProbeProtocol, RequestSHA256: tier2StorageDigest(raw), Inventory: inv, Evidence: evidence}
+				switch name {
+				case "withdrawn":
+					active = false
+				case "expired":
+					now = now.Add(tier2StorageProbeBudget)
+				case "wrong_request":
+					reply.RequestSHA256 = strings.Repeat("b", 64)
+				case "foreign_driver":
+					root.Driver, root.Dataset = "dir", ""
+				case "invalid_source":
+					root.Dataset = "tank/../elsewhere"
+				}
+				encoded, _ := json.Marshal(reply)
+				if name == "ambiguous_wire" {
+					encoded = append([]byte(`{"configured_zfs":{"incus_root_pool":"fake","configured_zfs_source":"fake"},`), encoded[1:]...)
+				}
+				return encoded, nil
+			}
+			_, plan, evidence, err := target.inspectTier2StorageWithProbe(t.Context(), "runner", tier2Intent(), policy, func(context.Context) bool { return active }, func() time.Time { return now }, func(context.Context) (Report, error) { return report, nil }, observe)
+			source, ok := evidence.ConfiguredZFSSource("runner", report)
+			altered := report
+			altered.Nonce = strings.Repeat("b", 64)
+			if _, ok := evidence.ConfiguredZFSSource("runner", altered); ok {
+				t.Fatal("tuple accepted for another inspection")
+			}
+			if _, ok := evidence.ConfiguredZFSSource("other", report); ok {
+				t.Fatal("tuple accepted for another target")
+			}
+			if err != nil || ok != (name == "bound") || ok && source != (Tier2ConfiguredZFSSource{"default", "tank/incus"}) ||
+				plan.InventoryVerified || plan.Status != "zfs_inventory_unverified" || plan.AutomaticStorageChange || plan.ZFSScalingQualified {
+				t.Fatalf("source=%+v has_source=%v plan=%+v err=%v", source, ok, plan, err)
+			}
+		})
+	}
+}

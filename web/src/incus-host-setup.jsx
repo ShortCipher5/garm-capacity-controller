@@ -161,9 +161,25 @@ function readPassiveStorage(preflight,incusState,rootDriver) {
     driver:raw.incus_reobserved && (driver==="dir"||driver==="zfs") ? driver : null};
 }
 
+function readConfiguredZFSSource(zfs,evidence,rootDriver) {
+  if(evidence?.driver!=="zfs" || rootDriver!=="zfs" || zfs.requested_driver!=="zfs" ||
+      zfs.state!=="observation_unavailable" || zfs.reason_code!=="zfs_topology_not_observed" ||
+      !Object.hasOwn(zfs,"configured_zfs"))return null;
+  const raw=zfs.configured_zfs;
+  if(!raw || typeof raw!=="object" || Array.isArray(raw) || Object.keys(raw).length!==2 ||
+      !Object.hasOwn(raw,"incus_root_pool") || !Object.hasOwn(raw,"configured_zfs_source"))return null;
+  const {incus_root_pool:pool,configured_zfs_source:source}=raw;
+  const validPool=name=>typeof name==="string" && /^[A-Za-z][A-Za-z0-9_.-]{0,62}$(?![\s\S])/.test(name);
+  if(!validPool(pool) || typeof source!=="string" || source.length>256)return null;
+  const [zpool,...parts]=source.split("/");
+  if(!validPool(zpool) || !parts.every(part=>/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,62}$(?![\s\S])/.test(part)))return null;
+  return {pool,source};
+}
+
 function PassiveZFSEvidence({preflight,incusState,rootDriver}) {
   const evidence=readPassiveStorage(preflight,incusState,rootDriver);
   if(evidence===undefined)return null;
+  const configured=readConfiguredZFSSource(preflight.zfs,evidence,rootDriver);
   return <section aria-label="Passive ZFS evidence">
     <h6>Passive ZFS evidence</h6>
     {evidence ? <dl>
@@ -171,6 +187,13 @@ function PassiveZFSEvidence({preflight,incusState,rootDriver}) {
       <dt>ZFS kernel module</dt><dd>{evidence.module}</dd>
       <dt>Incus root storage</dt><dd>{evidence.root}{evidence.driver&&<> Driver: <code>{evidence.driver}</code>.</>}</dd>
     </dl> : <p>Passive evidence could not be verified. Do not rely on it for a storage decision.</p>}
+    {configured&&<>
+      <p>This is what Incus is configured to use. The physical ZFS pool and dataset were not verified.</p>
+      <dl>
+        <dt>Configured Incus root pool</dt><dd><code style={{overflowWrap:"anywhere",whiteSpace:"normal"}}>{configured.pool}</code></dd>
+        <dt>Configured ZFS source</dt><dd><code style={{overflowWrap:"anywhere",whiteSpace:"normal"}}>{configured.source}</code></dd>
+      </dl>
+    </>}
     <p>Imported pool topology is unverified. Importable pools were not inspected. This does not qualify ZFS for guarded scaling or authorize changes.</p>
   </section>;
 }

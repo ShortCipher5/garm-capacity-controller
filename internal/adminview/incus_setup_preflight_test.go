@@ -177,7 +177,7 @@ func TestIncusSetupPassiveStorageDoesNotClaimTopologyOrReleaseNoFallback(t *test
 	}
 	p = projectIncusSetupPreflight(t.Context(), "server1", tgt, r, passive)
 	if p.ZFS.State != "observation_unavailable" || p.ZFS.ReasonCode != "zfs_topology_not_observed" ||
-		p.ZFS.PassiveStorage == nil || *p.ZFS.PassiveStorage != passive || p.StockDirApplyWithheld {
+		p.ZFS.PassiveStorage == nil || *p.ZFS.PassiveStorage != passive || p.ZFS.ConfiguredZFS != nil || p.StockDirApplyWithheld {
 		t.Fatalf("passive evidence overclaimed or was lost: %+v", p)
 	}
 	passive.Imported = "complete"
