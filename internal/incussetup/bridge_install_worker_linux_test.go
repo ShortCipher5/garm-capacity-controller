@@ -1,0 +1,305 @@
+//go:build linux && go1.26
+
+package incussetup
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func buildSyntheticDeb(t *testing.T, controlFiles, payloadFiles map[string][]byte, controlMemberName string) []byte {
+	t.Helper()
+	makeTar := func(files map[string][]byte, gzipped bool) []byte {
+		var buf bytes.Buffer
+		var tw *tar.Writer
+		var gw *gzip.Writer
+		if gzipped {
+			gw = gzip.NewWriter(&buf)
+			tw = tar.NewWriter(gw)
+		} else {
+			tw = tar.NewWriter(&buf)
+		}
+		for name, content := range files {
+			hdr := &tar.Header{
+				Name:     name,
+				Mode:     0755,
+				Size:     int64(len(content)),
+				Typeflag: tar.TypeReg,
+			}
+			if strings.HasSuffix(name, "/") {
+				hdr.Typeflag = tar.TypeDir
+				hdr.Size = 0
+				content = nil
+			}
+			if err := tw.WriteHeader(hdr); err != nil {
+				t.Fatal(err)
+			}
+			if len(content) > 0 {
+				if _, err := tw.Write(content); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if gw != nil {
+			if err := gw.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return buf.Bytes()
+	}
+
+	writeArMember := func(out *bytes.Buffer, name string, data []byte) {
+		header := fmt.Sprintf("%-16s%-12d%-6d%-6d%-8o%-10d`\n", name, 0, 0, 0, 0100644, len(data))
+		out.WriteString(header)
+		out.Write(data)
+		if len(data)%2 == 1 {
+			out.WriteByte('\n')
+		}
+	}
+
+	var ar bytes.Buffer
+	ar.WriteString(bridgeDebArMagic)
+	writeArMember(&ar, "debian-binary", []byte("2.0\n"))
+	if controlMemberName == "" {
+		controlMemberName = "control.tar.gz"
+	}
+	ctrlData := makeTar(controlFiles, strings.HasSuffix(controlMemberName, ".gz"))
+	writeArMember(&ar, controlMemberName, ctrlData)
+	dataMember := makeTar(payloadFiles, true)
+	writeArMember(&ar, "data.tar.gz", dataMember)
+	return ar.Bytes()
+}
+
+func setupFakeDPKGRoot(t *testing.T, statusText string) (root string, statusSHA string) {
+	t.Helper()
+	root = t.TempDir()
+	dpkg := filepath.Join(root, "var/lib/dpkg")
+	for _, sub := range []string{"updates", "triggers", "info"} {
+		if err := os.MkdirAll(filepath.Join(dpkg, sub), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"lock-frontend", "lock", "triggers/Lock", "triggers/Unincorp"} {
+		if err := os.WriteFile(filepath.Join(dpkg, name), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dpkg, "status"), []byte(statusText), 0644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(statusText))
+	return root, hex.EncodeToString(sum[:])
+}
+
+func TestBoundedBridgePrerequisiteApplyFreezesEffectPlanInstallsAndHoldsPartial(t *testing.T) {
+	ctx := context.Background()
+	baseStatus := "Package: libc6\nStatus: install ok installed\nArchitecture: amd64\nVersion: 2.41-1\n\n"
+	baseControl := "Package: dnsmasq-base\nArchitecture: amd64\nVersion: 2.91-1\nDepends: libc6\nDescription: bounded test\n"
+	basePayload := map[string][]byte{
+		"./usr/sbin/":        nil,
+		"./usr/sbin/dnsmasq": []byte("#!/bin/synthetic-dnsmasq\n"),
+	}
+	validDeb := buildSyntheticDeb(t, map[string][]byte{"./control": []byte(baseControl)}, basePayload, "control.tar.gz")
+	debSum := sha256.Sum256(validDeb)
+	debSHA := hex.EncodeToString(debSum[:])
+
+	pin := func(c string) string { return strings.Repeat(c, 64) }
+
+	// 1. Clean bounded apply succeeds, updates status/info/payload atomically, and freezes exact effect plan.
+	root, statusSHA := setupFakeDPKGRoot(t, baseStatus)
+	out, refusal, err := ExecuteBoundedBridgePrerequisiteApply(ctx, BoundedBridgeApplyRequest{
+		RootFS: root, OwnerUID: uint32(os.Getuid()), TargetID: "edge-1",
+		HostSHA256: pin("1"), MachineIDSHA256: pin("2"),
+		AttemptSHA256: pin("3"), PlanSHA256: pin("4"),
+		BeforeStatusSHA: statusSHA, ArchiveSHA256: debSHA, ArchiveBytes: validDeb,
+		Package: "dnsmasq-base", Architecture: "amd64", Version: "2.91-1",
+	})
+	if err != nil || refusal != nil {
+		t.Fatalf("clean bounded apply failed: refusal=%v err=%v", refusal, err)
+	}
+	if out.EffectPlan.Schema != BridgeEffectPlanSchema || out.EffectPlan.StaticDeclarationsOnly ||
+		!bridgeCanonicalSHA256(out.EffectPlan.EffectPlanSHA256) || out.AfterStatusSHA256 == statusSHA {
+		t.Fatalf("unexpected effect plan / poststate: %+v", out)
+	}
+	gotBin, err := os.ReadFile(filepath.Join(root, "usr/sbin/dnsmasq"))
+	if err != nil || !bytes.Equal(gotBin, basePayload["./usr/sbin/dnsmasq"]) {
+		t.Fatalf("installed payload mismatch: %q %v", gotBin, err)
+	}
+	afterStatus, err := os.ReadFile(filepath.Join(root, "var/lib/dpkg/status"))
+	if err != nil || !strings.Contains(string(afterStatus), "Package: dnsmasq-base\nStatus: install ok installed\n") {
+		t.Fatalf("updated dpkg status missing installed package: %q", afterStatus)
+	}
+	if empty, err := dirIsEmpty(filepath.Join(root, "var/lib/dpkg/updates")); err != nil || !empty {
+		t.Fatalf("updates journal not cleaned after verified commit: empty=%t err=%v", empty, err)
+	}
+
+	// Replaying against already-installed state must refuse without overwriting.
+	_, refusal, err = ExecuteBoundedBridgePrerequisiteApply(ctx, BoundedBridgeApplyRequest{
+		RootFS: root, OwnerUID: uint32(os.Getuid()), TargetID: "edge-1",
+		HostSHA256: pin("1"), MachineIDSHA256: pin("2"),
+		AttemptSHA256: pin("5"), PlanSHA256: pin("4"),
+		BeforeStatusSHA: out.AfterStatusSHA256, ArchiveSHA256: debSHA, ArchiveBytes: validDeb,
+		Package: "dnsmasq-base", Architecture: "amd64", Version: "2.91-1",
+	})
+	if err != nil || refusal == nil || refusal.Code != RefusalExistingPackageState {
+		t.Fatalf("expected existing_package_state_unsupported on replay, got refusal=%v err=%v", refusal, err)
+	}
+
+	// 2. Partial apply / disconnect leaves durable journal marker in updates/ and holds subsequent attempts.
+	partialRoot, partialStatusSHA := setupFakeDPKGRoot(t, baseStatus)
+	_, _, partialErr := ExecuteBoundedBridgePrerequisiteApply(ctx, BoundedBridgeApplyRequest{
+		RootFS: partialRoot, OwnerUID: uint32(os.Getuid()), TargetID: "edge-1",
+		HostSHA256: pin("1"), MachineIDSHA256: pin("2"),
+		AttemptSHA256: pin("6"), PlanSHA256: pin("4"),
+		BeforeStatusSHA: partialStatusSHA, ArchiveSHA256: debSHA, ArchiveBytes: validDeb,
+		Package: "dnsmasq-base", Architecture: "amd64", Version: "2.91-1",
+		FailAfterStage: "payload_staged",
+	})
+	if partialErr == nil {
+		t.Fatal("expected simulated partial apply error")
+	}
+	if empty, _ := dirIsEmpty(filepath.Join(partialRoot, "var/lib/dpkg/updates")); empty {
+		t.Fatal("partial apply failed to leave durable updates/ hold marker")
+	}
+	// Blind retry on the same host must fail closed with prestate_drift_or_dirty_journal.
+	_, retryRefusal, err := ExecuteBoundedBridgePrerequisiteApply(ctx, BoundedBridgeApplyRequest{
+		RootFS: partialRoot, OwnerUID: uint32(os.Getuid()), TargetID: "edge-1",
+		HostSHA256: pin("1"), MachineIDSHA256: pin("2"),
+		AttemptSHA256: pin("7"), PlanSHA256: pin("4"),
+		BeforeStatusSHA: partialStatusSHA, ArchiveSHA256: debSHA, ArchiveBytes: validDeb,
+		Package: "dnsmasq-base", Architecture: "amd64", Version: "2.91-1",
+	})
+	if err != nil || retryRefusal == nil || retryRefusal.Code != RefusalPrestateDriftOrDirty {
+		t.Fatalf("blind retry after partial apply was not held: refusal=%v err=%v", retryRefusal, err)
+	}
+}
+
+func TestBoundedBridgePrerequisiteRefusesUnsupportedCasesBeforeAnyWrite(t *testing.T) {
+	ctx := context.Background()
+	baseStatus := "Package: libc6\nStatus: install ok installed\nArchitecture: amd64\nVersion: 2.41-1\n\n"
+	baseControl := "Package: dnsmasq-base\nArchitecture: amd64\nVersion: 2.91-1\nDepends: libc6\n"
+	basePayload := map[string][]byte{
+		"./usr/sbin/":        nil,
+		"./usr/sbin/dnsmasq": []byte("bin"),
+	}
+	pin := func(c string) string { return strings.Repeat(c, 64) }
+
+	cases := []struct {
+		name     string
+		setup    func(root string) ([]byte, string)
+		wantCode BridgeEffectPlanRefusalCode
+	}{
+		{
+			name: "maintainer_script",
+			setup: func(_ string) ([]byte, string) {
+				deb := buildSyntheticDeb(t, map[string][]byte{
+					"./control":  []byte(baseControl),
+					"./postinst": []byte("#!/bin/sh\nexit 0\n"),
+				}, basePayload, "control.tar.gz")
+				return deb, ""
+			},
+			wantCode: RefusalMaintainerScripts,
+		},
+		{
+			name: "service_unit",
+			setup: func(_ string) ([]byte, string) {
+				p := map[string][]byte{
+					"./usr/sbin/dnsmasq":                   []byte("bin"),
+					"./lib/systemd/system/dnsmasq.service": []byte("[Unit]\n"),
+				}
+				return buildSyntheticDeb(t, map[string][]byte{"./control": []byte(baseControl)}, p, "control.tar.gz"), ""
+			},
+			wantCode: RefusalServiceActions,
+		},
+		{
+			name: "explicit_trigger",
+			setup: func(_ string) ([]byte, string) {
+				deb := buildSyntheticDeb(t, map[string][]byte{
+					"./control":  []byte(baseControl),
+					"./triggers": []byte("activate-noawait ldconfig\n"),
+				}, basePayload, "control.tar.gz")
+				return deb, ""
+			},
+			wantCode: RefusalTransitiveTriggers,
+		},
+		{
+			name: "file_interest_trigger",
+			setup: func(root string) ([]byte, string) {
+				if err := os.WriteFile(filepath.Join(root, "var/lib/dpkg/triggers/File"), []byte("/usr/sbin man-db\n"), 0644); err != nil {
+					t.Fatal(err)
+				}
+				return buildSyntheticDeb(t, map[string][]byte{"./control": []byte(baseControl)}, basePayload, "control.tar.gz"), ""
+			},
+			wantCode: RefusalTransitiveTriggers,
+		},
+		{
+			name: "diversion_conflict",
+			setup: func(root string) ([]byte, string) {
+				if err := os.WriteFile(filepath.Join(root, "var/lib/dpkg/diversions"), []byte("/usr/sbin/dnsmasq\n/usr/sbin/dnsmasq.real\nlocal\n"), 0644); err != nil {
+					t.Fatal(err)
+				}
+				return buildSyntheticDeb(t, map[string][]byte{"./control": []byte(baseControl)}, basePayload, "control.tar.gz"), ""
+			},
+			wantCode: RefusalPathOrDiversionConflict,
+		},
+		{
+			name: "unsatisfied_dependency",
+			setup: func(_ string) ([]byte, string) {
+				ctrl := "Package: dnsmasq-base\nArchitecture: amd64\nVersion: 2.91-1\nDepends: libc6, libmissing99\n"
+				return buildSyntheticDeb(t, map[string][]byte{"./control": []byte(ctrl)}, basePayload, "control.tar.gz"), ""
+			},
+			wantCode: RefusalUnsatisfiedDepends,
+		},
+		{
+			name: "prestate_status_drift",
+			setup: func(_ string) ([]byte, string) {
+				return buildSyntheticDeb(t, map[string][]byte{"./control": []byte(baseControl)}, basePayload, "control.tar.gz"), pin("e")
+			},
+			wantCode: RefusalPrestateDriftOrDirty,
+		},
+		{
+			name: "unsupported_xz_compression",
+			setup: func(_ string) ([]byte, string) {
+				return buildSyntheticDeb(t, map[string][]byte{"./control": []byte(baseControl)}, basePayload, "control.tar.xz"), ""
+			},
+			wantCode: RefusalArchiveCompression,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root, statusSHA := setupFakeDPKGRoot(t, baseStatus)
+			deb, overrideStatusSHA := tc.setup(root)
+			if overrideStatusSHA != "" {
+				statusSHA = overrideStatusSHA
+			}
+			debSum := sha256.Sum256(deb)
+			_, refusal, err := ExecuteBoundedBridgePrerequisiteApply(ctx, BoundedBridgeApplyRequest{
+				RootFS: root, OwnerUID: uint32(os.Getuid()), TargetID: "edge-1",
+				HostSHA256: pin("1"), MachineIDSHA256: pin("2"),
+				AttemptSHA256: pin("3"), PlanSHA256: pin("4"),
+				BeforeStatusSHA: statusSHA, ArchiveSHA256: hex.EncodeToString(debSum[:]), ArchiveBytes: deb,
+				Package: "dnsmasq-base", Architecture: "amd64", Version: "2.91-1",
+			})
+			if err != nil || refusal == nil || refusal.Code != tc.wantCode {
+				t.Fatalf("got refusal=%v err=%v, want code=%q", refusal, err, tc.wantCode)
+			}
+			// Verify ZERO payload files were created on refusal.
+			if _, statErr := os.Lstat(filepath.Join(root, "usr/sbin/dnsmasq")); !os.IsNotExist(statErr) {
+				t.Fatalf("refused apply wrote payload file: %v", statErr)
+			}
+		})
+	}
+}
