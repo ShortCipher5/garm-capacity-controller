@@ -57,8 +57,9 @@ type Host struct {
 	// Detected is the last discovered physical capacity for this host, when
 	// onboarding discovery recorded it. Absent means not discovered; it is
 	// display data and never an admission input.
-	Detected         *admission.Resources   `json:"detected,omitempty"`
-	RunnerDiskHealth []runnerDiskHealthView `json:"runner_disk_health,omitempty"`
+	Detected         *admission.Resources    `json:"detected,omitempty"`
+	Metadata         *admission.HostMetadata `json:"metadata,omitempty"`
+	RunnerDiskHealth []runnerDiskHealthView  `json:"runner_disk_health,omitempty"`
 	Allocation
 }
 type Pool struct {
@@ -359,6 +360,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveHosts(w, r)
 		return
 	}
+	if strings.HasPrefix(r.URL.Path, "/admin/api/v1/hosts/") && strings.HasSuffix(r.URL.Path, "/lifecycle") {
+		h.serveHostLifecycle(w, r)
+		return
+	}
 	if r.URL.Path == "/admin/api/v1/profiles" || strings.HasPrefix(r.URL.Path, "/admin/api/v1/profiles/") {
 		h.serveProfiles(w, r)
 		return
@@ -483,7 +488,7 @@ func overview(state admission.SQLiteSnapshot, provision bool, now time.Time) (Ov
 		age := now.Sub(host.ObservedAt)
 		fresh := age >= 0 && age <= state.Config.MaxObservationAge
 		bindingStatus := backendBindingStatus(state, id)
-		result.Hosts = append(result.Hosts, Host{BackendBindingStatus: bindingStatus, Drain: drain, ID: id, Mode: host.Mode, Healthy: host.Healthy, Fresh: fresh, ObservedAt: host.ObservedAt, AdmissionPaused: bindingStatus != "bound_observation" || !provision || !state.Ready || host.Mode != "enabled" || !host.Healthy || !fresh, CPUCapMillis: host.CPUCapMillis, Detected: host.Detected, Allocation: Allocation{host.Budget, state.Allocated.Hosts[id]}})
+		result.Hosts = append(result.Hosts, Host{BackendBindingStatus: bindingStatus, Drain: drain, ID: id, Mode: host.Mode, Healthy: host.Healthy, Fresh: fresh, ObservedAt: host.ObservedAt, AdmissionPaused: bindingStatus != "bound_observation" || !provision || !state.Ready || host.Mode != "enabled" || !host.Healthy || !fresh, CPUCapMillis: host.CPUCapMillis, Detected: host.Detected, Metadata: host.Metadata, Allocation: Allocation{host.Budget, state.Allocated.Hosts[id]}})
 	}
 	sort.Slice(result.Hosts, func(i, j int) bool { return result.Hosts[i].ID < result.Hosts[j].ID })
 	for id, pool := range state.Config.Pools {

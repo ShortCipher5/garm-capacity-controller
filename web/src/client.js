@@ -35,6 +35,12 @@ export function validateOverview(value) {
     object(v) &&
     ["cpu_millis", "ram_mib", "disk_mib", "runners"].every((k) => integer(v[k]));
   const detected = (v) => v === undefined || resourcesFull(v);
+  const metadata = (v) =>
+    v === undefined ||
+    (object(v) &&
+      (v.label === undefined || string(v.label)) &&
+      (v.notes === undefined || string(v.notes)) &&
+      (v.eligible_groups === undefined || (Array.isArray(v.eligible_groups) && v.eligible_groups.every(string))));
   const cpuCap = (v) => v === undefined || integer(v);
   const bool = (v) => typeof v === "boolean";
   const string = (v) => typeof v === "string";
@@ -69,6 +75,7 @@ export function validateOverview(value) {
         bool(h.observation_fresh) &&
         cpuCap(h.cpu_cap_millis) &&
         detected(h.detected) &&
+        metadata(h.metadata) &&
         bool(h.new_claims_paused) &&
         (h.new_claims_paused || (h.mode === "enabled" && h.last_observed_healthy && h.observation_fresh && value.admission_ready && value.experimental_provisioning_enabled)) &&
         time(h.observed_at),
@@ -859,7 +866,9 @@ export async function applyPolicyChange(token, change, { signal, fetcher = globa
   if (response.status === 422) {
     throw new Error(change.action === "host_draft_remove"
       ? "Server draft removal refused. Inspect enrollment and retained state."
-      : "Host placement prerequisites are unavailable. Refresh backend and placement status.");
+      : change.action === "host_decommission"
+        ? "Server decommission blocked. Ensure the server is paused or draining with zero active runners, charges, inventory, or pool/group links."
+        : "Host placement prerequisites are unavailable. Refresh backend and placement status.");
   }
   if (response.status === 404) throw new Error("Management is disabled on this server.");
   if (!response.ok) throw new Error("Change outcome unavailable. Refresh policy and audit before attempting another change. No automatic retry was made.");
@@ -868,4 +877,22 @@ export async function applyPolicyChange(token, change, { signal, fetcher = globa
   } catch {
     throw new Error("Change confirmation unavailable. Refresh policy and audit before attempting another change. No automatic retry was made.");
   }
+}
+
+export async function fetchHostLifecycle(token, hostID, { signal, fetcher = globalThis.fetch } = {}) {
+  if (typeof hostID !== "string" || !hostID.trim() || hostID.includes("/")) {
+    throw new Error("Invalid server identifier.");
+  }
+  const response = await fetcher.call(globalThis, `/admin/api/v1/hosts/${encodeURIComponent(hostID)}/lifecycle`, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+    credentials: "omit",
+    cache: "no-store",
+    redirect: "error",
+    signal,
+  });
+  if (response.status === 401) throw new SessionEnded("Read token rejected.");
+  if (response.status === 404) throw new Error("Server not found.");
+  if (!response.ok) throw new Error("Server lifecycle details are unavailable.");
+  return response.json();
 }
