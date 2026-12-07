@@ -9,6 +9,7 @@ import (
 	"os"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/observerlease"
@@ -24,14 +25,22 @@ func anonymousHeldMonitorEndpoint(file *os.File) bool {
 	var ok bool
 	err = raw.Control(func(fd uintptr) {
 		kind, kindErr := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_TYPE)
-		local, localErr := unix.Getsockname(int(fd))
-		peer, peerErr := unix.Getpeername(int(fd))
-		l, lok := local.(*unix.SockaddrUnix)
-		p, pok := peer.(*unix.SockaddrUnix)
-		ok = kindErr == nil && kind == unix.SOCK_SEQPACKET && localErr == nil && peerErr == nil &&
-			lok && pok && l.Name == "" && p.Name == ""
+		ok = kindErr == nil && kind == unix.SOCK_SEQPACKET &&
+			unnamedHeldMonitorAddress(fd, unix.SYS_GETSOCKNAME) &&
+			unnamedHeldMonitorAddress(fd, unix.SYS_GETPEERNAME)
 	})
 	return err == nil && ok
+}
+
+// Linux socklen_t is an unsigned 32-bit count. An unnamed sockaddr_un returns
+// only its family prefix; an abstract address (even an empty abstract name)
+// includes at least the leading NUL in sun_path. x/sys normalizes both forms
+// on some versions, so the converted SockaddrUnix.Name is not a proof.
+func unnamedHeldMonitorAddress(fd, operation uintptr) bool {
+	var address unix.RawSockaddrUnix
+	size := uint32(unsafe.Sizeof(address))
+	_, _, err := unix.Syscall(operation, fd, uintptr(unsafe.Pointer(&address)), uintptr(unsafe.Pointer(&size)))
+	return err == 0 && address.Family == unix.AF_UNIX && size == uint32(unsafe.Offsetof(address.Path))
 }
 
 func liveHeldMonitorChannel(ctx context.Context) bool {
