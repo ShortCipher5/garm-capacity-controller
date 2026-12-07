@@ -65,7 +65,16 @@ func TestObserverTier2TimestampReusesCanonicalHeldSample(t *testing.T) {
 		t.Fatal("HTTP request started a sample")
 	}
 	done := make(chan struct{})
-	go func() { defer close(done); run.run(ctx) }()
+	go func() {
+		defer close(done)
+		run.pollers[0].RunReviewed(ctx, func(scope context.Context) error {
+			review, err := authority.Current(scope, base.Enrollment.HostID)
+			if err != nil || review != base {
+				return enrolledmonitoring.ErrUnavailable
+			}
+			return nil
+		})
+	}()
 	finish := time.NewTimer(5 * time.Second)
 	defer finish.Stop()
 	tick := time.NewTicker(2 * time.Millisecond)
@@ -76,7 +85,7 @@ func TestObserverTier2TimestampReusesCanonicalHeldSample(t *testing.T) {
 			t.Fatal("runtime never held a sample")
 		case <-tick.C:
 		}
-		if run.dashboard.Snapshot(ctx)[0].Status == "current" {
+		if v := run.pollers[0].View(ctx); v.Status == "current" && v.Stage == observerview.PressureCurrent {
 			break
 		}
 	}
