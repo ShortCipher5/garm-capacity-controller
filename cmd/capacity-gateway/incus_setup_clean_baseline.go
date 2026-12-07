@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"path/filepath"
@@ -181,10 +182,9 @@ func buildCleanBaselineEnrollmentGuard(a *adminConfiguration, store *admission.S
 			return admission.ErrConflict
 		}
 		binding, matched := byProfile[review.Profile]
-		if !matched {
-			if conn, err := store.Connection(ctx, review.Profile); err == nil {
-				binding, matched = byEndpointProject[conn.Endpoint+"\x00"+conn.Project]
-			}
+		conn, connErr := store.Connection(ctx, review.Profile)
+		if !matched && connErr == nil {
+			binding, matched = byEndpointProject[conn.Endpoint+"\x00"+conn.Project]
 		}
 		if !matched {
 			return nil
@@ -200,6 +200,18 @@ func buildCleanBaselineEnrollmentGuard(a *adminConfiguration, store *admission.S
 		der, err := store.IncusSetupAnchor(ctx, binding.anchor.id, binding.anchor.binding)
 		if err != nil || len(der) == 0 || len(der) > 8192 {
 			return admission.ErrConflict
+		}
+		cert, err := x509.ParseCertificate(der)
+		if err != nil || len(cert.RawSubjectPublicKeyInfo) == 0 {
+			return admission.ErrConflict
+		}
+		anchorSPKI := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+		anchorSPKIHex := hex.EncodeToString(anchorSPKI[:])
+		if connErr == nil {
+			if conn.State != "approved" || conn.Endpoint != binding.endpoint || conn.Project != binding.project ||
+				conn.ServerKeySHA256 != anchorSPKIHex {
+				return admission.ErrConflict
+			}
 		}
 		after, err := binding.clean.loadFor(time.Now(), binding.targetID, binding.target)
 		if err != nil || after != before || ctx.Err() != nil {

@@ -209,6 +209,133 @@ class LaunchTest(unittest.TestCase):
                 run_builder=lambda **kw: kw["output_dir"] / "image.raw",
             )
 
+    def _write_real_builder_tar(self, marker_bytes):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+            m = tarfile.TarInfo("usr/bin/mkosi-marker")
+            m.type, m.mode, m.size = tarfile.REGTYPE, 0o644, len(marker_bytes)
+            tf.addfile(m, io.BytesIO(marker_bytes))
+        raw = buf.getvalue()
+        (self.bundle / "builder.tar").write_bytes(raw)
+        return test_render.sha(raw)
+
+    def _make_fake_bwrap(self, marker_out):
+        script = self.base / "fake-bwrap"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "ro_root = pathlib.Path(args[args.index('--ro-bind') + 1])\n"
+            "out_dir = pathlib.Path(args[args.index('--bind') + 1])\n"
+            f"pathlib.Path({str(marker_out)!r}).write_bytes((ro_root / 'usr/bin/mkosi-marker').read_bytes())\n"
+            "(out_dir / 'image.raw').write_bytes(b'default-runner-verified-image')\n",
+            encoding="ascii",
+        )
+        os.chmod(script, 0o700)
+        return script
+
+    def test_default_runner_stages_private_builder_and_refuses_replacement_after_render_validation(self):
+        lock_pin, _, repo_pin, keyring_pin = self.stage_bundle()
+        builder_pin = self._write_real_builder_tar(b"authentic-builder-payload")
+        seen_marker = self.base / "seen-marker"
+        fake_bwrap = self._make_fake_bwrap(seen_marker)
+
+        # Positive default-runner path: consumes privately staged verified builder.tar.
+        res = launch.launch_build(
+            str(self.bundle), str(self.out),
+            lock_pin=lock_pin, builder_pin=builder_pin, repo_pin=repo_pin, keyring_pin=keyring_pin,
+            signers=[SIGNER], window=_window(),
+            policy_as_of=dt.datetime(2026, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc),
+            verify_signature=self._fake_verify,
+            run_builder=None,
+            bwrap_binary=str(fake_bwrap),
+        )
+        self.assertEqual(seen_marker.read_bytes(), b"authentic-builder-payload")
+        self.assertEqual((self.out / "image.raw").read_bytes(), b"default-runner-verified-image")
+        self.assertEqual(res["attestation"]["builder_sha256"], builder_pin)
+
+        # Default-path TOCTOU regression: replace bundle/builder.tar AFTER render.py
+        # has validated and closed it (during verify_signature). The default launcher
+        # must refuse before extracting or spawning bwrap.
+        out2 = self.base / "out2"
+        out2.mkdir(mode=0o700)
+        seen_marker.unlink()
+
+        def swap_builder_after_render(inrelease, keyring, *, window, policy_as_of, signers):
+            self._write_real_builder_tar(b"tampered-builder-payload")
+            return _extract_cleartext(inrelease), tuple(signers)
+
+        with self.assertRaises((ValueError, launch.LaunchRefused)):
+            launch.launch_build(
+                str(self.bundle), str(out2),
+                lock_pin=lock_pin, builder_pin=builder_pin, repo_pin=repo_pin, keyring_pin=keyring_pin,
+                signers=[SIGNER], window=_window(),
+                policy_as_of=dt.datetime(2026, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc),
+                verify_signature=swap_builder_after_render,
+                run_builder=None,
+                bwrap_binary=str(fake_bwrap),
+            )
+        self.assertFalse(seen_marker.exists(), "default runner must never execute replaced builder.tar")
+        self.assertFalse((out2 / "image.raw").exists())
+
+    def test_default_builder_runner_refuses_tampered_staged_archive_before_extract(self):
+        stage = self.base / "direct-stage"
+        build_dir = stage / "build"
+        mirror_root = stage / "mirror"
+        output_dir = stage / "output"
+        for d in (build_dir, mirror_root, output_dir):
+            d.mkdir(mode=0o700, parents=True)
+        staged_tar = stage / "builder.tar"
+        expected_pin = self._write_real_builder_tar(b"authentic-builder-payload")
+        tampered_buf = io.BytesIO()
+        with tarfile.open(fileobj=tampered_buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+            m = tarfile.TarInfo("usr/bin/mkosi-marker")
+            m.type, m.mode, m.size = tarfile.REGTYPE, 0o644, 8
+            tf.addfile(m, io.BytesIO(b"tampered"))
+        staged_tar.write_bytes(tampered_buf.getvalue())
+        os.chmod(staged_tar, 0o400)
+        seen_marker = self.base / "direct-seen"
+        fake_bwrap = self._make_fake_bwrap(seen_marker)
+
+        with self.assertRaises(launch.LaunchRefused):
+            launch._default_builder_runner(
+                build_dir=build_dir,
+                mirror_root=mirror_root,
+                output_dir=output_dir,
+                builder_tar=staged_tar,
+                builder_pin=expected_pin,
+                timeout_seconds=30,
+                bwrap_binary=str(fake_bwrap),
+            )
+        self.assertFalse(seen_marker.exists())
+        self.assertFalse((stage / "builder-root" / "usr/bin/mkosi-marker").exists())
+
+    def test_custom_runner_receives_private_staged_copy_not_bundle_path(self):
+        lock_pin, builder_pin, repo_pin, keyring_pin = self.stage_bundle()
+        observed = {}
+
+        def fake_builder(*, build_dir, mirror_root, output_dir, builder_tar, timeout_seconds):
+            observed["path"] = Path(builder_tar)
+            observed["mode"] = os.stat(builder_tar).st_mode & 0o777
+            # Mutating original bundle/builder.tar cannot alter staged copy.
+            (self.bundle / "builder.tar").write_bytes(b"post-stage-mutation")
+            observed["staged_bytes"] = Path(builder_tar).read_bytes()
+            out = output_dir / "image.raw"
+            out.write_bytes(b"img")
+            return out
+
+        launch.launch_build(
+            str(self.bundle), str(self.out),
+            lock_pin=lock_pin, builder_pin=builder_pin, repo_pin=repo_pin, keyring_pin=keyring_pin,
+            signers=[SIGNER], window=_window(),
+            policy_as_of=dt.datetime(2026, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc),
+            verify_signature=self._fake_verify,
+            run_builder=fake_builder,
+        )
+        self.assertNotEqual(observed["path"], self.bundle / "builder.tar")
+        self.assertEqual(observed["mode"], 0o400)
+        self.assertEqual(observed["staged_bytes"], b"synthetic builder")
+
 
 if __name__ == "__main__":
     unittest.main()

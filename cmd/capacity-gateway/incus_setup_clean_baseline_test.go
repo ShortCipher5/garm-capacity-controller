@@ -12,6 +12,7 @@ import (
 	"encoding/pem"
 	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -352,5 +353,248 @@ func TestCleanBaselineEnrollmentGuardAndAnchorWithdrawOnReceiptLoss(t *testing.T
 	// Unrelated profiles are unaffected by the clean-baseline guard.
 	if err := guard(ctx, admission.DiscoveryReview{Profile: "other-profile"}); err != nil {
 		t.Fatalf("guard blocked unrelated profile: %v", err)
+	}
+}
+
+func TestCleanHandoffPythonOutputsLoadVerbatimInGatewayAndGuardRejectsDaemonSPKIDrift(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	handoffScript, err := filepath.Abs(filepath.Join("..", "..", "deploy", "runtime", "tier2-clean-bootstrap", "handoff", "handoff.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(handoffScript); err != nil {
+		t.Fatalf("handoff.py missing: %v", err)
+	}
+
+	base := t.TempDir()
+	if err := os.Chmod(base, 0700); err != nil {
+		t.Fatal(err)
+	}
+	bundleDir := filepath.Join(base, "bundle")
+	ctrlDir := filepath.Join(base, "controller")
+	hostDir := filepath.Join(base, "host")
+	for _, d := range []string{bundleDir, ctrlDir, hostDir} {
+		if err := os.Mkdir(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(priv.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostKeyLine := strings.TrimSuffix(string(ssh.MarshalAuthorizedKey(sshPub)), "\n")
+	now := time.Now().UTC().Truncate(time.Second)
+	observedAt := now.Add(-2 * time.Minute).Format(time.RFC3339)
+	issuedAt := now.Add(-1 * time.Minute).Format(time.RFC3339)
+	expiresAt := now.Add(2 * time.Hour).Format(time.RFC3339)
+
+	pyDriver := `
+import datetime as dt, hashlib, json, os, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import handoff
+
+bundle = Path(sys.argv[2])
+ctrl = Path(sys.argv[3])
+host = Path(sys.argv[4])
+host_key = sys.argv[5]
+recipe_sha = sys.argv[6]
+observed_at, issued_at, expires_at = sys.argv[7], sys.argv[8], sys.argv[9]
+now_dt = dt.datetime.fromisoformat(issued_at[:-1] + "+00:00") + dt.timedelta(seconds=30)
+
+artifact = {
+    "schema": handoff.clean_issue.ARTIFACT,
+    "status": "prepared_artifacts_verified",
+    "profile_sha256": "1" * 64,
+    "image_sha256": "2" * 64,
+    "inspection_sha256": "3" * 64,
+    "recipe_sha256": recipe_sha,
+    "incus_version": "6.0.4+deb13u1",
+    "dnsmasq_base_version": "2.91-1+deb13u2",
+    "deployment_authorized": False,
+}
+art_raw = (json.dumps(artifact, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+art_pin = hashlib.sha256(art_raw).hexdigest()
+(bundle / "artifact-receipt.json").write_bytes(art_raw)
+os.chmod(bundle / "artifact-receipt.json", 0o600)
+
+obs = {
+    "schema": handoff.OBSERVATION_SCHEMA,
+    "artifact_receipt_sha256": art_pin,
+    "image_sha256": "2" * 64,
+    "instance_id": "inst-e2e-1",
+    "target_id": "clean-e2e",
+    "ssh_host_key": host_key,
+    "machine_id_sha256": "4" * 64,
+    "boot_id": "704c99fe-b941-4ab5-8255-8563e6eac2d6",
+    "observation_channel": "provider_serial_console",
+    "reviewer_role": "platform_launch_auditor",
+    "first_boot_unique": True,
+    "observed_at": observed_at,
+    "issued_at": issued_at,
+    "expires_at": expires_at,
+}
+obs_raw = (json.dumps(obs, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+obs_pin = hashlib.sha256(obs_raw).hexdigest()
+(bundle / "launch-observation.json").write_bytes(obs_raw)
+os.chmod(bundle / "launch-observation.json", 0o600)
+
+rev = handoff.prepare_launch_review(str(bundle), artifact_receipt_pin=art_pin, launch_observation_pin=obs_pin, clock=lambda: now_dt)
+(bundle / "launch-review.json").write_bytes(rev["launch_review"].encode("ascii"))
+os.chmod(bundle / "launch-review.json", 0o600)
+
+delivered = handoff.deliver_issuance(
+    str(bundle), str(ctrl), str(host),
+    artifact_receipt_pin=art_pin, launch_review_pin=rev["launch_review_sha256"],
+    clock=lambda: now_dt,
+)
+print(json.dumps({"baseline_sha": delivered["controller_baseline_sha256"]}))
+`
+	cmd := exec.Command(python, "-B", "-c", pyDriver, handoffScript, bundleDir, ctrlDir, hostDir, hostKeyLine, incussetup.RecipeHash(), observedAt, issuedAt, expiresAt)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("handoff.py driver failed: %v\n%s", err, string(out))
+	}
+	var res struct {
+		BaselineSHA string `json:"baseline_sha"`
+	}
+	if err := json.Unmarshal(out, &res); err != nil || res.BaselineSHA == "" {
+		t.Fatalf("unexpected handoff output: %q (%v)", string(out), err)
+	}
+
+	source := incusSetupCleanBaselineSource{
+		File:            filepath.Join(ctrlDir, "clean-baseline.json"),
+		SHA256:          res.BaselineSHA,
+		HostReceiptFile: filepath.Join(ctrlDir, "host-receipt.json"),
+	}
+	target := incussetup.Target{HostKey: hostKeyLine}
+	loaded, err := source.loadFor(now, "clean-e2e", target)
+	if err != nil {
+		t.Fatalf("gateway loadFor rejected verbatim handoff.py delivery outputs: %v", err)
+	}
+	if loaded.BootID != "704c99fe-b941-4ab5-8255-8563e6eac2d6" || loaded.MachineIDSHA256 != strings.Repeat("4", 64) {
+		t.Fatalf("unexpected loaded baseline: %+v", loaded)
+	}
+
+	// Verify enrollment guard refuses a dynamic connection whose daemon SPKI
+	// differs from the verified setup anchor certificate.
+	ctx := context.Background()
+	store := managementStore(t)
+	if err := store.InitializeIncusSetup(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	writeSelfSigned := func(prefix string) (string, string, []byte, string) {
+		_, k, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(1),
+			Subject:      pkix.Name{CommonName: prefix},
+			NotBefore:    now.Add(-time.Hour),
+			NotAfter:     now.Add(24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, k.Public(), k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certParsed, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spki := sha256.Sum256(certParsed.RawSubjectPublicKeyInfo)
+		cp := filepath.Join(base, prefix+".crt")
+		kp := filepath.Join(base, prefix+".key")
+		pk, err := x509.MarshalPKCS8PrivateKey(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cp, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(kp, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pk}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return cp, kp, der, hex.EncodeToString(spki[:])
+	}
+	clientCert, clientKey, _, _ := writeSelfSigned("client")
+	_, _, daemonDER, daemonSPKI := writeSelfSigned("daemon")
+	_, _, _, wrongSPKI := writeSelfSigned("wrong-daemon")
+
+	const listen = "10.22.0.5:8443"
+	targetFull := incussetup.Target{
+		Address: "10.22.0.5", Port: 22, User: "bootstrap",
+		HostKey: hostKeyLine, AdminFingerprint: ssh.FingerprintSHA256(sshPub),
+	}
+	cfg := &adminConfiguration{
+		EnableIncusSetup: true,
+		IncusOnboarding: &onboardingConfiguration{
+			Profiles: map[string]onboardingProfileConfiguration{
+				"clean-profile": {
+					TrustFromSetup: "clean-e2e",
+					Endpoint:       "https://" + listen,
+					Project:        "setup-clean",
+					TLS:            securefiles.TLSFiles{Certificate: clientCert, Key: clientKey},
+				},
+			},
+		},
+		IncusSetup: &incusSetupConfiguration{
+			Targets: map[string]incusSetupEntry{
+				"clean-e2e": {
+					Profile: "clean-profile",
+					Target:  targetFull,
+					Bootstrap: &incusSetupBootstrap{
+						Project:               "setup-clean",
+						Listen:                listen,
+						ClientCertificateFile: clientCert,
+					},
+					CleanBaseline: &source,
+				},
+			},
+		},
+	}
+	anchor, err := setupProfileAnchor(cfg, "clean-profile", cfg.IncusOnboarding.Profiles["clean-profile"], store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := strings.Repeat("9", 64)
+	if err := store.BeginIncusSetup(ctx, "clean-e2e", digest); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishIncusSetupAnchor(ctx, "clean-e2e", digest, anchor.binding, daemonDER); err != nil {
+		t.Fatal(err)
+	}
+	// Put approved dynamic connections with wrong and right daemon SPKIs.
+	putApproved := func(id, spki string) {
+		t.Helper()
+		c, err := store.PutConnection(ctx, admission.Connection{
+			ID: id, Endpoint: "https://" + listen, Project: "setup-clean",
+			CredentialRef: "cred-1", ServerKeySHA256: spki,
+		}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.TransitionConnection(ctx, id, c.Revision, "approved", spki); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putApproved("dyn-wrong", wrongSPKI)
+	putApproved("dyn-right", daemonSPKI)
+	guard := buildCleanBaselineEnrollmentGuard(cfg, store)
+	if err := guard(ctx, admission.DiscoveryReview{Profile: "dyn-wrong"}); err == nil {
+		t.Fatal("guard allowed enrollment when dynamic connection daemon SPKI drifted from setup anchor")
+	}
+	if err := guard(ctx, admission.DiscoveryReview{Profile: "dyn-right"}); err != nil {
+		t.Fatalf("guard refused matching dynamic connection daemon SPKI: %v", err)
 	}
 }

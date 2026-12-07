@@ -308,20 +308,139 @@ def _stage_build_workspace(stage_root, mkosi_conf, bundle_fd, repo_pin, keyring_
     return build_dir, mirror_root, out_dir, _sha256(conf_bytes)
 
 
-def _default_builder_runner(*, build_dir, mirror_root, output_dir, builder_tar, timeout_seconds):
+def _stage_verified_builder_archive(bundle_fd, builder_pin, stage_root):
+    """Copy the pinned builder.tar into a private mode-0400 staged file and re-verify its digest."""
+    staged = stage_root / "builder.tar"
+
+    def _copy(fileobj):
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o400)
+        h = hashlib.sha256()
+        try:
+            os.fchmod(fd, 0o400)
+            while True:
+                block = fileobj.read(1 << 20)
+                if not block:
+                    break
+                h.update(block)
+                view = memoryview(block)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    need(n > 0, "short write staging builder.tar")
+                    written += n
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        need(h.hexdigest() == builder_pin, "staged builder.tar digest mismatch")
+
+    mkosi_render.checked(bundle_fd, "builder.tar", builder_pin, mkosi_render.MAX_TOOLCHAIN, _copy)
+    return staged
+
+
+def _extract_builder_tar_safely(tf, builder_root):
+    """Safely unpack verified builder.tar members inside builder_root without path escapes."""
+    root_resolved = builder_root.resolve()
+    for member in tf:
+        raw_name = member.name.lstrip("./") if member.name.startswith("./") else member.name
+        if not raw_name or raw_name == ".":
+            continue
+        parts = Path(raw_name).parts
+        need(bool(parts) and not Path(raw_name).is_absolute() and ".." not in parts and "." not in parts,
+             "unsafe builder.tar member path")
+        dest = builder_root / raw_name
+        need(dest.parent.resolve() == root_resolved or root_resolved in dest.parent.resolve().parents,
+             "builder.tar member escapes staging root")
+        if member.isdir():
+            dest.mkdir(parents=True, exist_ok=True)
+            os.chmod(dest, member.mode & 0o755)
+        elif member.isfile():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tf.extractfile(member) as member_src:
+                data = member_src.read()
+            need(len(data) == member.size, "truncated builder.tar file member")
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         member.mode & 0o755)
+            try:
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    need(n > 0, "short write extracting builder.tar")
+                    written += n
+            finally:
+                os.close(fd)
+        elif member.issym():
+            need(member.linkname and not Path(member.linkname).is_absolute(),
+                 "absolute symlink in builder.tar refused")
+            target = (dest.parent / member.linkname).resolve()
+            need(target == root_resolved or root_resolved in target.parents,
+                 "escaping symlink in builder.tar refused")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(member.linkname, dest)
+        elif member.islnk():
+            link_parts = Path(member.linkname).parts
+            need(bool(link_parts) and not Path(member.linkname).is_absolute() and ".." not in link_parts,
+                 "unsafe hardlink in builder.tar refused")
+            target = (builder_root / member.linkname).resolve()
+            need(root_resolved in target.parents and target.is_file(),
+                 "escaping hardlink in builder.tar refused")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.link(target, dest)
+        else:
+            raise LaunchRefused("unsupported special member in builder.tar")
+
+
+def _default_builder_runner(*, build_dir, mirror_root, output_dir, builder_tar, builder_pin,
+                            timeout_seconds, bwrap_binary="/usr/bin/bwrap"):
     """Isolated builder launcher contract.
 
-    Requires an explicit commissioned bubblewrap/namespace launcher in the
-    host environment; never invokes ambient mkosi or host APT caches.
+    Consumes only the exact verified bytes of the privately staged builder.tar
+    from one open file descriptor re-checked against builder_pin before
+    extraction. Never invokes ambient mkosi or host APT caches.
     """
-    bwrap = "/usr/bin/bwrap"
-    need(os.path.exists(bwrap) and os.path.isfile(bwrap), "isolated builder launcher (/usr/bin/bwrap) unavailable")
+    mkosi_render.digest(builder_pin)
+    need(os.path.isabs(bwrap_binary) and os.path.normpath(bwrap_binary) == bwrap_binary,
+         "isolated builder launcher path must be absolute")
+    bwrap_fd = os.open(bwrap_binary, FLAGS)
+    try:
+        bst = os.fstat(bwrap_fd)
+        need(stat.S_ISREG(bst.st_mode) and bst.st_uid in (0, os.geteuid()) and bst.st_mode & 0o022 == 0,
+             "isolated builder launcher (/usr/bin/bwrap) unavailable or unprotected")
+    finally:
+        os.close(bwrap_fd)
+
     builder_root = output_dir.parent / "builder-root"
     builder_root.mkdir(mode=0o700, exist_ok=False)
-    with tarfile.open(builder_tar, mode="r:", ignore_zeros=False) as tf:
-        tf.extractall(builder_root, filter="data")
+
+    tar_fd = os.open(builder_tar, FLAGS)
+    with os.fdopen(tar_fd, "rb") as src:
+        before = os.fstat(tar_fd)
+        need(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and
+             before.st_uid in (0, os.geteuid()) and before.st_mode & 0o077 == 0 and
+             0 < before.st_size <= mkosi_render.MAX_TOOLCHAIN,
+             "staged builder.tar is unsafe or unprotected")
+        h = hashlib.sha256()
+        remaining = before.st_size
+        while remaining:
+            block = src.read(min(remaining, 1 << 20))
+            need(bool(block), "short read verifying staged builder.tar")
+            h.update(block)
+            remaining -= len(block)
+        need(not src.read(1) and h.hexdigest() == builder_pin,
+             "staged builder.tar digest mismatch before extraction")
+        mid = os.fstat(tar_fd)
+        named = os.stat(builder_tar, follow_symlinks=False)
+        need(mkosi_render.state(before) == mkosi_render.state(mid) == mkosi_render.state(named),
+             "staged builder.tar changed before extraction")
+        src.seek(0)
+        with tarfile.open(fileobj=src, mode="r:", ignore_zeros=False) as tf:
+            _extract_builder_tar_safely(tf, builder_root)
+        after = os.fstat(tar_fd)
+        need(mkosi_render.state(before) == mkosi_render.state(after),
+             "staged builder.tar changed during extraction")
+
     cmd = [
-        bwrap,
+        bwrap_binary,
         "--unshare-all",
         "--die-with-parent",
         "--clearenv",
@@ -363,7 +482,8 @@ def launch_build(bundle, output_dir, *, lock_pin, builder_pin, repo_pin, keyring
                  signers, window, policy_as_of, profile=PROFILE_V1,
                  sqv_binary="/usr/bin/sqv", sqv_sha256=None,
                  helper_file=None, helper_sha256=None, helper_manifest_sha256=None,
-                 verify_signature=None, run_builder=None, timeout_seconds=1800):
+                 verify_signature=None, run_builder=None, timeout_seconds=1800,
+                 bwrap_binary="/usr/bin/bwrap"):
     """Verify signed inputs, stage an isolated workspace, run the pinned builder, and emit attestation."""
     need(profile in (PROFILE_V1, PROFILE_V2), "unsupported clean-image profile")
     for p in (lock_pin, builder_pin, repo_pin, keyring_pin):
@@ -422,14 +542,25 @@ def launch_build(bundle, output_dir, *, lock_pin, builder_pin, repo_pin, keyring
             build_dir, mirror_root, staged_out, conf_sha = _stage_build_workspace(
                 stage_root, mkosi_conf, root, repo_pin, keyring_raw, helper_raw=helper_raw,
             )
-            builder_runner = run_builder or _default_builder_runner
-            produced = Path(builder_runner(
-                build_dir=build_dir,
-                mirror_root=mirror_root,
-                output_dir=staged_out,
-                builder_tar=Path(bundle) / "builder.tar",
-                timeout_seconds=timeout_seconds,
-            ))
+            staged_builder = _stage_verified_builder_archive(root, builder_pin, stage_root)
+            if run_builder is None:
+                produced = Path(_default_builder_runner(
+                    build_dir=build_dir,
+                    mirror_root=mirror_root,
+                    output_dir=staged_out,
+                    builder_tar=staged_builder,
+                    builder_pin=builder_pin,
+                    timeout_seconds=timeout_seconds,
+                    bwrap_binary=bwrap_binary,
+                ))
+            else:
+                produced = Path(run_builder(
+                    build_dir=build_dir,
+                    mirror_root=mirror_root,
+                    output_dir=staged_out,
+                    builder_tar=staged_builder,
+                    timeout_seconds=timeout_seconds,
+                ))
             need(produced.is_absolute() and produced.parent == staged_out and produced.name == "image.raw",
                  "builder must emit image.raw in staged output directory")
             fd = os.open(produced, FLAGS)
