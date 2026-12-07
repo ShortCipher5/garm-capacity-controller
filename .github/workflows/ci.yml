@@ -30,6 +30,7 @@ jobs:
           (cd deploy/runtime/tier2-clean-bootstrap/mkosi && python3 -B -m unittest discover -p 'test_*.py' -v)
           python3 -B -m unittest discover -s deploy/runtime/tier2-clean-bootstrap/inspection -p 'test_*.py' -v
           python3 -B -m unittest discover -s deploy/runtime/tier2-clean-bootstrap/issuance -p 'test_*.py' -v
+          python3 -B -m unittest discover -s deploy/runtime/tier2-clean-bootstrap/handoff -p 'test_*.py' -v
       - name: Verify prepared image v2 filesystem delta (synthetic only)
         run: python3 -B -m unittest discover -s deploy/runtime/tier2-clean-bootstrap/inspection_v2 -p 'test_inspect_prepared_image.py' -v
       - name: Verify fixed prepared diagnostic helper bundle (synthetic only)

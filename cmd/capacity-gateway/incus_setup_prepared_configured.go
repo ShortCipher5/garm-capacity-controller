@@ -154,3 +154,49 @@ func fmtPreparedLeafDigest(der []byte) string {
 	digest := sha256.Sum256(der)
 	return hex.EncodeToString(digest[:])
 }
+
+func newCommissionedPreparedConfiguredObserver(id, profile string, target incussetup.Target, clean *incusSetupCleanBaselineSource,
+	anchor *setupAnchorSource, cfg incusSetupPreparedCommissioningConfig, restrictedSigner func(context.Context) (ssh.Signer, error),
+) (*preparedConfiguredObserver, error) {
+	if restrictedSigner == nil || !admission.ValidOnboardingProfileID(profile) {
+		return nil, adminview.ErrConfiguration
+	}
+	files := cfg.files()
+	if _, _, err := files.loadKeys(); err != nil {
+		return nil, adminview.ErrConfiguration
+	}
+	if !cleanIssuanceSHA.MatchString(cfg.InterpreterSHA256) || !cleanIssuanceSHA.MatchString(cfg.RootCustodySHA256) ||
+		!cleanIssuanceSHA.MatchString(cfg.ExecutionEnvelopeSHA256) || cfg.RootCustodySHA256 == cfg.ExecutionEnvelopeSHA256 {
+		return nil, adminview.ErrConfiguration
+	}
+	observer := newPreparedConfiguredObserver(id, target, clean, anchor, restrictedSigner)
+	if observer == nil {
+		return nil, adminview.ErrConfiguration
+	}
+	frozenTarget := target
+	bootstrap := *target.Bootstrap
+	frozenTarget.Bootstrap = &bootstrap
+	observer.witness = func(ctx context.Context, baseline incussetup.CleanBaseline, pin incussetup.PreparedConfiguredPin, stillAuthorized func(context.Context) bool) (incussetup.PreparedConfiguredFacts, error) {
+		current, err := observer.current(ctx)
+		if err != nil || current.baseline != baseline {
+			return incussetup.PreparedConfiguredFacts{}, adminview.ErrConfiguration
+		}
+		src, err := files.source(incussetup.PreparedConfiguredCommissioningPins{
+			TargetID:                id,
+			ProfileID:               profile,
+			SetupDigest:             current.attempt.Digest,
+			InterpreterSHA256:       cfg.InterpreterSHA256,
+			RootCustodySHA256:       cfg.RootCustodySHA256,
+			ExecutionEnvelopeSHA256: cfg.ExecutionEnvelopeSHA256,
+		}, observer, current)
+		if err != nil {
+			return incussetup.PreparedConfiguredFacts{}, adminview.ErrConfiguration
+		}
+		key, err := restrictedSigner(ctx)
+		if err != nil || key == nil {
+			return incussetup.PreparedConfiguredFacts{}, adminview.ErrConfiguration
+		}
+		return frozenTarget.ObservePreparedConfiguredCommissioned(ctx, key, baseline, pin, src, stillAuthorized)
+	}
+	return observer, nil
+}

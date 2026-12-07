@@ -1,6 +1,7 @@
 package adminview
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -21,6 +22,15 @@ type enrollHostRequest struct {
 	Budget admission.Resources        `json:"budget"`
 	Review *admission.DiscoveryReview `json:"review,omitempty"`
 	Mode   string                     `json:"mode"`
+}
+
+// SetHostEnrollmentGuard attaches a startup-only authority check invoked before
+// enrolling a host from a discovery review (e.g., clean-baseline receipt expiry
+// or withdrawal enforcement across review -> apply -> enrollment).
+func (h *Handler) SetHostEnrollmentGuard(guard func(context.Context, admission.DiscoveryReview) error) {
+	if h != nil {
+		h.hostEnrollGuard = guard
+	}
 }
 
 // serveHosts enrolls a NEW ledger host. It requires the separately authorized
@@ -79,6 +89,12 @@ func (h *Handler) serveHosts(w http.ResponseWriter, r *http.Request) {
 	var enrollErr error
 	var connected *admission.ConnectedHostEnrollment
 	if request.Review != nil {
+		if h.hostEnrollGuard != nil {
+			if err := h.hostEnrollGuard(r.Context(), *request.Review); err != nil {
+				fail(http.StatusConflict, "host already enrolled or discovery review expired, superseded, mismatched or consumed; refresh before retrying")
+				return
+			}
+		}
 		// Only the durable source classification selects a dynamic enrollment.
 		// The caller can choose a saved review, not a transport, pool or proof.
 		_, lookupErr := h.store.Connection(r.Context(), request.Review.Profile)

@@ -52,7 +52,7 @@ func TestAuthenticatedSSHLeafBecomesDurableTrustOnlyForExactReviewedInstall(t *t
 	if e = store.InitializeIncusSetup(ctx); e != nil {
 		t.Fatal(e)
 	}
-	s := &setupAnchorSource{"setup-a", strings.Repeat("b", 64), onboardingProfileConfiguration{Endpoint: cfg.Endpoint, Project: "runners", TLS: cfg.TLS}, store}
+	s := &setupAnchorSource{id: "setup-a", binding: strings.Repeat("b", 64), profile: onboardingProfileConfiguration{Endpoint: cfg.Endpoint, Project: "runners", TLS: cfg.TLS}, store: store}
 	digest := strings.Repeat("c", 64)
 	if _, e = s.PhysicalIdentity(ctx); e == nil {
 		t.Fatal("unregistered remote was trusted")

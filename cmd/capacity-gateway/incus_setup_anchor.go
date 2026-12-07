@@ -22,6 +22,7 @@ type setupAnchorSource struct {
 	id, binding string
 	profile     onboardingProfileConfiguration
 	store       *admission.SQLiteStore
+	authorize   func(context.Context) bool
 }
 
 func setupProfileAnchor(a *adminConfiguration, profileID string, p onboardingProfileConfiguration, store *admission.SQLiteStore) (*setupAnchorSource, error) {
@@ -46,7 +47,16 @@ func setupProfileAnchor(a *adminConfiguration, profileID string, p onboardingPro
 	if e != nil {
 		return nil, e
 	}
-	src := &setupAnchorSource{p.TrustFromSetup, fmt.Sprintf("%x", sha256.Sum256(raw)), p, store}
+	src := &setupAnchorSource{id: p.TrustFromSetup, binding: fmt.Sprintf("%x", sha256.Sum256(raw)), profile: p, store: store}
+	if t.CleanBaseline != nil {
+		clean := *t.CleanBaseline
+		target := t.Target
+		target.Bootstrap = b
+		targetID := p.TrustFromSetup
+		src.authorize = func(ctx context.Context) bool {
+			return clean.authorized(ctx, targetID, target)
+		}
+	}
 	// Offline: validate the complete route policy and matching client key without
 	// dialing. This temporary root is not retained or used by Open.
 	leaf, _ := pem.Decode(cert)
@@ -75,12 +85,12 @@ func (s *setupAnchorSource) client(der []byte) (*incusapi.Client, error) {
 	return incusapi.NewObserverWithServerName(s.profile.Endpoint, s.profile.Project, fmt.Sprintf("%x", sha256.Sum256(cert.RawSubjectPublicKeyInfo)), s.profile.VerifiedServerName, creds)
 }
 func (s *setupAnchorSource) Open(ctx context.Context) (onboarding.Observer, func(), error) {
-	if s.store == nil {
+	if s.store == nil || (s.authorize != nil && !s.authorize(ctx)) {
 		return nil, nil, adminview.ErrConfiguration
 	}
 	der, e := s.store.IncusSetupAnchor(ctx, s.id, s.binding)
-	if e != nil {
-		return nil, nil, e
+	if e != nil || (s.authorize != nil && !s.authorize(ctx)) {
+		return nil, nil, adminview.ErrConfiguration
 	}
 	c, e := s.client(der)
 	if e != nil {

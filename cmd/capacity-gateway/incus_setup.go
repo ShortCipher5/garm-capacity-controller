@@ -41,6 +41,10 @@ type incusSetupEntry struct {
 	// commissioning source and restricted helper principal are available.
 	PreparedConfiguredDiagnostics bool `json:"prepared_configured_diagnostics,omitempty"`
 
+	// Optional, strictly separate commissioned fixed-helper diagnostic profile
+	// (distinct from pristine v1 and from the inert legacy flag above).
+	PreparedConfiguredCommissioning *incusSetupPreparedCommissioningConfig `json:"prepared_configured_commissioning,omitempty"`
+
 	// This optional independently pinned file selects only the no-package
 	// initialization of a positively attested prepared clean baseline.
 	CleanBaseline *incusSetupCleanBaselineSource `json:"clean_baseline,omitempty"`
@@ -233,6 +237,29 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 				}
 				return t.CleanReview(baseline, report)
 			}
+		}
+		if entry.PreparedConfiguredCommissioning != nil {
+			cfg := *entry.PreparedConfiguredCommissioning
+			if clean == nil || anchor == nil || entry.Profile == "" ||
+				!admission.ValidOnboardingProfileID(cfg.RestrictedCredentialAlias) ||
+				cfg.RestrictedCredentialAlias == entry.Alias {
+				return nil, "", adminview.ErrConfiguration
+			}
+			restrictedKey, err := resolve(context.Background(), cfg.RestrictedCredentialAlias)
+			if err != nil || restrictedKey == nil || restrictedKey.PublicKey().Type() != ssh.KeyAlgoED25519 {
+				return nil, "", adminview.ErrConfiguration
+			}
+			restrictedFP := ssh.FingerprintSHA256(restrictedKey.PublicKey())
+			if forbidden[restrictedFP] || restrictedFP == t.AdminFingerprint || restrictedFP == hostFP {
+				return nil, "", adminview.ErrConfiguration
+			}
+			observer, err := newCommissionedPreparedConfiguredObserver(id, entry.Profile, t, clean, anchor, cfg, func(ctx context.Context) (ssh.Signer, error) {
+				return resolve(ctx, cfg.RestrictedCredentialAlias)
+			})
+			if err != nil {
+				return nil, "", err
+			}
+			configured.ObservePreparedConfigured = observer.observe
 		}
 		zfsSource, e := newTier2ZFSReceiptSource(entry, id, t)
 		if e != nil {

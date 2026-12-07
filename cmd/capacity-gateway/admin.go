@@ -531,6 +531,9 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 			cleanup()
 			return nil, noop, e
 		}
+		if guard := buildCleanBaselineEnrollmentGuard(config, store); guard != nil {
+			handler.SetHostEnrollmentGuard(guard)
+		}
 		old := cleanup
 		cleanup = func() { stop(); old() }
 	}

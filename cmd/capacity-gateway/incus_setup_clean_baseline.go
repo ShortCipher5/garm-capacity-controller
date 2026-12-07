@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hostbootstrap"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/incussetup"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
@@ -128,4 +129,82 @@ func (s incusSetupCleanBaselineSource) authorized(ctx context.Context, targetID 
 	}
 	_, err := s.loadFor(time.Now(), targetID, target)
 	return err == nil && ctx.Err() == nil
+}
+
+type cleanBaselineEnrollBinding struct {
+	targetID string
+	endpoint string
+	project  string
+	target   incussetup.Target
+	clean    incusSetupCleanBaselineSource
+	anchor   *setupAnchorSource
+}
+
+// buildCleanBaselineEnrollmentGuard binds Add Server host enrollment to the
+// same current clean-baseline receipt, verified setup journal, and retained
+// setup anchor so a stale review or withdrawn/expired receipt cannot mint a
+// fresh host enrollment.
+func buildCleanBaselineEnrollmentGuard(a *adminConfiguration, store *admission.SQLiteStore) func(context.Context, admission.DiscoveryReview) error {
+	if a == nil || !a.EnableIncusSetup || a.IncusSetup == nil || a.IncusOnboarding == nil || store == nil {
+		return nil
+	}
+	byProfile := map[string]cleanBaselineEnrollBinding{}
+	byEndpointProject := map[string]cleanBaselineEnrollBinding{}
+	for id, entry := range a.IncusSetup.Targets {
+		if entry.CleanBaseline == nil || entry.Profile == "" || entry.Bootstrap == nil {
+			continue
+		}
+		profile, ok := a.IncusOnboarding.Profiles[entry.Profile]
+		if !ok || profile.TrustFromSetup != id {
+			continue
+		}
+		anchor, err := setupProfileAnchor(a, entry.Profile, profile, store)
+		if err != nil {
+			continue
+		}
+		binding := cleanBaselineEnrollBinding{
+			targetID: id,
+			endpoint: profile.Endpoint,
+			project:  profile.Project,
+			target:   entry.Target,
+			clean:    *entry.CleanBaseline,
+			anchor:   anchor,
+		}
+		byProfile[entry.Profile] = binding
+		byEndpointProject[profile.Endpoint+"\x00"+profile.Project] = binding
+	}
+	if len(byProfile) == 0 {
+		return nil
+	}
+	return func(ctx context.Context, review admission.DiscoveryReview) error {
+		if ctx == nil || ctx.Err() != nil {
+			return admission.ErrConflict
+		}
+		binding, matched := byProfile[review.Profile]
+		if !matched {
+			if conn, err := store.Connection(ctx, review.Profile); err == nil {
+				binding, matched = byEndpointProject[conn.Endpoint+"\x00"+conn.Project]
+			}
+		}
+		if !matched {
+			return nil
+		}
+		before, err := binding.clean.loadFor(time.Now(), binding.targetID, binding.target)
+		if err != nil {
+			return admission.ErrConflict
+		}
+		attempt, held, err := store.IncusSetupStatus(ctx, binding.targetID)
+		if err != nil || held || !preparedVerifiedAttempt(binding.targetID, attempt) {
+			return admission.ErrConflict
+		}
+		der, err := store.IncusSetupAnchor(ctx, binding.anchor.id, binding.anchor.binding)
+		if err != nil || len(der) == 0 || len(der) > 8192 {
+			return admission.ErrConflict
+		}
+		after, err := binding.clean.loadFor(time.Now(), binding.targetID, binding.target)
+		if err != nil || after != before || ctx.Err() != nil {
+			return admission.ErrConflict
+		}
+		return nil
+	}
 }

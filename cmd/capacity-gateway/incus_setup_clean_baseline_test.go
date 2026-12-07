@@ -1,17 +1,25 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/incussetup"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -160,5 +168,189 @@ func TestCleanIssuanceBindsControllerTargetAndProtectedPair(t *testing.T) {
 	}
 	if _, err := source.loadFor(now, "clean-1", target); err == nil {
 		t.Fatal("unprotected copy accepted")
+	}
+}
+
+func TestCleanBaselineEnrollmentGuardAndAnchorWithdrawOnReceiptLoss(t *testing.T) {
+	ctx := context.Background()
+	store := managementStore(t)
+	if err := store.InitializeIncusSetup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	base := t.TempDir()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientPub, clientPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "clean-client"},
+		NotBefore:    now.Add(-time.Minute),
+		NotAfter:     now.Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	clientDER, err := x509.CreateCertificate(rand.Reader, clientTemplate, clientTemplate, clientPub, clientPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientKeyDER, err := x509.MarshalPKCS8PrivateKey(clientPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPath := filepath.Join(base, "client.crt")
+	keyPath := filepath.Join(base, "client.key")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientDER}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: clientKeyDER}), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	daemonTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "clean-daemon"},
+		NotBefore:    now.Add(-time.Minute),
+		NotAfter:     now.Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	daemonDER, err := x509.CreateCertificate(rand.Reader, daemonTemplate, daemonTemplate, pub, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const targetID = "clean-1"
+	const profileID = "clean-prof"
+	const listen = "10.22.0.5:8443"
+	hostKeyText := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostSigner.PublicKey())))
+	pin := func(ch string) string { return strings.Repeat(ch, 64) }
+	b := incussetup.CleanBaseline{
+		ProfileSHA256: pin("1"), ImageSHA256: pin("2"), InspectionSHA256: pin("3"),
+		RecipeSHA256: incussetup.RecipeHash(), MachineIDSHA256: pin("4"),
+		BootID: "704c99fe-b941-4ab5-8255-8563e6eac2d6", IncusPackageVersion: "6.0.4-1",
+		DNSMasqPackageVersion: "2.91-1", IssuedAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Hour),
+	}
+	receipt := map[string]string{
+		"schema": "garm-tier2-clean-instance-issuance/v1", "target_id": targetID, "ssh_host_key": hostKeyText,
+		"instance_id": "inst-clean-1", "artifact_receipt_sha256": pin("5"), "launch_review_sha256": pin("6"),
+		"profile_sha256": b.ProfileSHA256, "image_sha256": b.ImageSHA256, "inspection_sha256": b.InspectionSHA256,
+		"recipe_sha256": b.RecipeSHA256, "machine_id_sha256": b.MachineIDSHA256, "boot_id": b.BootID,
+		"incus_version": b.IncusPackageVersion, "dnsmasq_base_version": b.DNSMasqPackageVersion,
+		"issued_at": b.IssuedAt.Format(time.RFC3339), "expires_at": b.ExpiresAt.Format(time.RFC3339),
+	}
+	receiptRaw, err := json.Marshal(receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiptRaw = append(receiptRaw, '\n')
+	receiptHash := sha256.Sum256(receiptRaw)
+	b.HostProvisionSHA256 = hex.EncodeToString(receiptHash[:])
+	baselineRaw, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baselineHash := sha256.Sum256(baselineRaw)
+
+	baselinePath := filepath.Join(base, "clean-baseline.json")
+	receiptPath := filepath.Join(base, "host-receipt.json")
+	if err := os.WriteFile(baselinePath, baselineRaw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(receiptPath, receiptRaw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	target := incussetup.Target{
+		Address: "10.22.0.5", Port: 22, User: "bootstrap",
+		HostKey:          hostKeyText,
+		AdminFingerprint: ssh.FingerprintSHA256(hostSigner.PublicKey()),
+	}
+	cfg := &adminConfiguration{
+		EnableIncusSetup: true,
+		IncusOnboarding: &onboardingConfiguration{
+			Profiles: map[string]onboardingProfileConfiguration{
+				profileID: {
+					TrustFromSetup: targetID,
+					Endpoint:       "https://" + listen,
+					Project:        "setup-clean",
+					TLS:            securefiles.TLSFiles{Certificate: certPath, Key: keyPath},
+				},
+			},
+		},
+		IncusSetup: &incusSetupConfiguration{
+			Targets: map[string]incusSetupEntry{
+				targetID: {
+					Profile: profileID,
+					Target:  target,
+					Bootstrap: &incusSetupBootstrap{
+						Project:               "setup-clean",
+						Listen:                listen,
+						ClientCertificateFile: certPath,
+					},
+					CleanBaseline: &incusSetupCleanBaselineSource{
+						File:            baselinePath,
+						SHA256:          hex.EncodeToString(baselineHash[:]),
+						HostReceiptFile: receiptPath,
+					},
+				},
+			},
+		},
+	}
+
+	anchor, err := setupProfileAnchor(cfg, profileID, cfg.IncusOnboarding.Profiles[profileID], store)
+	if err != nil {
+		t.Fatalf("setupProfileAnchor failed: %v", err)
+	}
+	guard := buildCleanBaselineEnrollmentGuard(cfg, store)
+	if guard == nil {
+		t.Fatal("expected clean baseline enrollment guard")
+	}
+
+	review := admission.DiscoveryReview{Profile: profileID}
+	// Before verified setup anchor exists, guard refuses enrollment.
+	if err := guard(ctx, review); err == nil {
+		t.Fatal("guard allowed enrollment before verified setup anchor")
+	}
+	digest := pin("9")
+	if err := store.BeginIncusSetup(ctx, targetID, digest); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishIncusSetupAnchor(ctx, targetID, digest, anchor.binding, daemonDER); err != nil {
+		t.Fatal(err)
+	}
+	// With valid receipt and verified anchor, guard permits enrollment and anchor opens.
+	if err := guard(ctx, review); err != nil {
+		t.Fatalf("guard refused valid clean baseline enrollment: %v", err)
+	}
+	if obs, closeFn, err := anchor.Open(ctx); err != nil {
+		t.Fatalf("anchor.Open refused valid clean baseline: %v", err)
+	} else {
+		_ = obs
+		closeFn()
+	}
+	// Withdrawing the receipt immediately blocks both anchor.Open and enrollment guard.
+	if err := os.Remove(receiptPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := guard(ctx, review); err == nil {
+		t.Fatal("guard allowed enrollment after clean baseline receipt withdrawal")
+	}
+	if _, _, err := anchor.Open(ctx); err == nil {
+		t.Fatal("anchor.Open succeeded after clean baseline receipt withdrawal")
+	}
+	// Unrelated profiles are unaffected by the clean-baseline guard.
+	if err := guard(ctx, admission.DiscoveryReview{Profile: "other-profile"}); err != nil {
+		t.Fatalf("guard blocked unrelated profile: %v", err)
 	}
 }

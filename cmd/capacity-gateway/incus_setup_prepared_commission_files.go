@@ -14,6 +14,32 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
 
+// incusSetupPreparedCommissioningConfig is an explicit, optional, default-off
+// profile strictly separate from pristine v1 and from the inert legacy
+// prepared_configured_diagnostics flag. It requires two independent Ed25519
+// commissioning keys and a distinct restricted SSH credential alias.
+type incusSetupPreparedCommissioningConfig struct {
+	RecordFile                 string `json:"record_file"`
+	InstalledObserverKeyFile   string `json:"installed_observer_key_file"`
+	InstalledObserverKeySHA256 string `json:"installed_observer_key_sha256"`
+	OperatorApproverKeyFile    string `json:"operator_approver_key_file"`
+	OperatorApproverKeySHA256  string `json:"operator_approver_key_sha256"`
+	InterpreterSHA256          string `json:"interpreter_sha256"`
+	RootCustodySHA256          string `json:"root_custody_sha256"`
+	ExecutionEnvelopeSHA256    string `json:"execution_envelope_sha256"`
+	RestrictedCredentialAlias  string `json:"restricted_credential_alias"`
+}
+
+func (c incusSetupPreparedCommissioningConfig) files() preparedConfiguredCommissionFiles {
+	return preparedConfiguredCommissionFiles{
+		record:                 c.RecordFile,
+		instObserverKey:        c.InstalledObserverKeyFile,
+		instObserverSHA256:     c.InstalledObserverKeySHA256,
+		operatorApproverKey:    c.OperatorApproverKeyFile,
+		operatorApproverSHA256: c.OperatorApproverKeySHA256,
+	}
+}
+
 // preparedConfiguredCommissionFiles is intentionally not a mounted config
 // option. A future installed commissioner must supply these independently
 // protected sources and pins. Do not provision keys, mint receipts or use the

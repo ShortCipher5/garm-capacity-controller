@@ -3,6 +3,7 @@
 package adminview
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -133,6 +134,7 @@ type Handler struct {
 	onboarding                  *onboarding.Manager
 	onboardingProbe             bool
 	guidedOnboarding            bool
+	hostEnrollGuard             func(context.Context, admission.DiscoveryReview) error
 	tier2Linkage                *Tier2DormantLinkage
 	tier2LinkageTarget          string
 	tier2StockStage             *tier2StockStageControl
