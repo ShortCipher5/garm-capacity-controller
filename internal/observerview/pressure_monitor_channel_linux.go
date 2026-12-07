@@ -58,21 +58,53 @@ func sendHeldMonitorPacket(ctx context.Context, endpoint *os.File, packet []byte
 	return err == nil && ok && liveHeldMonitorChannel(ctx)
 }
 
-// ReplyOnce serves one fresh exclusively held socketpair endpoint. Startup
-// must prepare the receiving endpoint before the peer sends and must not
-// reuse either endpoint. No listener, selection by packet, polling, or retry.
-func (q *HeldMonitorPeerQuery) ReplyOnce(ctx context.Context, endpoint *os.File) error {
-	if q == nil || q.state == nil || !observerlease.Live(ctx) {
-		return enrolledmonitoring.ErrUnavailable
+// HeldMonitorResponder is a one-use end of a startup-owned socketpair.
+// Copies share consumption and shutdown state.
+type HeldMonitorResponder struct{ state *heldMonitorResponderState }
+
+type heldMonitorResponderState struct {
+	query *HeldMonitorPeerQuery
+	fd    *os.File
+	used  atomic.Bool
+}
+
+// PrepareResponder checks topology before socket options and before any
+// traffic, then captures that descriptor. Linux may autobind an abstract
+// name on first send; such mutable names are not packet identity.
+func (q *HeldMonitorPeerQuery) PrepareResponder(endpoint *os.File) (*HeldMonitorResponder, error) {
+	if q == nil || q.state == nil || !observerlease.Live(q.state.owner) {
+		return nil, enrolledmonitoring.ErrUnavailable
 	}
 	fd := dupHeldMonitorFile(endpoint)
 	if fd == nil {
+		return nil, enrolledmonitoring.ErrUnavailable
+	}
+	if !anonymousHeldMonitorEndpoint(fd) || supervisorsender.PrepareEndpoint(fd) != nil {
+		_ = fd.Close()
+		return nil, enrolledmonitoring.ErrUnavailable
+	}
+	return &HeldMonitorResponder{state: &heldMonitorResponderState{query: q, fd: fd}}, nil
+}
+
+func (r *HeldMonitorResponder) Close() error {
+	if r != nil && r.state != nil {
+		r.state.used.Store(true)
+		_ = r.state.fd.Close()
+	}
+	return nil
+}
+
+// ReplyOnce uses the already-validated exclusive endpoint. No listener,
+// selection by packet, polling, or retry.
+func (r *HeldMonitorResponder) ReplyOnce(ctx context.Context) error {
+	if r == nil || r.state == nil || !r.state.used.CompareAndSwap(false, true) {
 		return enrolledmonitoring.ErrUnavailable
 	}
-	defer fd.Close()
-	if !anonymousHeldMonitorEndpoint(fd) {
+	defer r.Close()
+	if !observerlease.Live(ctx) {
 		return enrolledmonitoring.ErrUnavailable
 	}
+	q, fd := r.state.query, r.state.fd
 	ctx, cancel := context.WithTimeout(ctx, heldMonitorReadBudget)
 	defer cancel()
 	s := q.state
