@@ -28,35 +28,48 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+type tier2BridgeDependencyArchiveConfig struct {
+	Package      string `json:"package"`
+	Architecture string `json:"architecture"`
+	Version      string `json:"version"`
+	ArchiveFile  string `json:"archive_file"`
+	SHA256       string `json:"sha256"`
+}
+
 type tier2BridgePrivateConfig struct {
-	TargetID                 string            `json:"target_id"`
-	Target                   incussetup.Target `json:"target"`
-	TargetMachineIDSHA256    string            `json:"target_machine_id_sha256"`
-	Endpoint                 string            `json:"endpoint"`
-	ServerLeafSHA256         string            `json:"server_leaf_sha256"`
-	ClientCertificateFile    string            `json:"client_certificate_file"`
-	ClientKeyFile            string            `json:"client_key_file"`
-	InputFile                string            `json:"input_file"`
-	InputSHA256              string            `json:"input_sha256"`
-	ArchiveFile              string            `json:"archive_file"`
-	WitnessPublicKey         []byte            `json:"witness_public_key"`
-	WitnessSourceCommit      string            `json:"witness_source_commit"`
-	WitnessArtifactSHA256    string            `json:"witness_artifact_sha256"`
-	WitnessIsolationSHA256   string            `json:"witness_isolation_sha256"`
-	WitnessExpiresAt         time.Time         `json:"witness_expires_at"`
-	ApprovalKeyFile          string            `json:"approval_key_file"`
-	InstallerSHA256          string            `json:"installer_sha256"`
-	InstallerIsolationSHA256 string            `json:"installer_isolation_sha256"`
+	TargetID                 string                               `json:"target_id"`
+	Target                   incussetup.Target                    `json:"target"`
+	TargetMachineIDSHA256    string                               `json:"target_machine_id_sha256"`
+	Endpoint                 string                               `json:"endpoint"`
+	ServerLeafSHA256         string                               `json:"server_leaf_sha256"`
+	ClientCertificateFile    string                               `json:"client_certificate_file"`
+	ClientKeyFile            string                               `json:"client_key_file"`
+	InputFile                string                               `json:"input_file"`
+	InputSHA256              string                               `json:"input_sha256"`
+	ArchiveFile              string                               `json:"archive_file"`
+	DependencyArchives       []tier2BridgeDependencyArchiveConfig `json:"dependency_archives,omitempty"`
+	ConfinedEffectsFile      string                               `json:"confined_effects_file,omitempty"`
+	ConfinedEffectsSHA256    string                               `json:"confined_effects_sha256,omitempty"`
+	WitnessPublicKey         []byte                               `json:"witness_public_key"`
+	WitnessSourceCommit      string                               `json:"witness_source_commit"`
+	WitnessArtifactSHA256    string                               `json:"witness_artifact_sha256"`
+	WitnessIsolationSHA256   string                               `json:"witness_isolation_sha256"`
+	WitnessExpiresAt         time.Time                            `json:"witness_expires_at"`
+	ApprovalKeyFile          string                               `json:"approval_key_file"`
+	InstallerSHA256          string                               `json:"installer_sha256"`
+	InstallerIsolationSHA256 string                               `json:"installer_isolation_sha256"`
 }
 
 type tier2BridgeBackend struct {
-	config       tier2BridgePrivateConfig
-	binding      string
-	input        incussetup.VerifiedBridgeDependencyInput
-	witnessTrust incussetup.BridgePrerequisiteWorkerTrust
-	identity     tls.Certificate
-	approvalKey  ed25519.PrivateKey
-	exchange     func(context.Context, string, tls.Certificate, string, incussetup.BridgeTargetRequest) (incussetup.BridgeTargetResponse, error)
+	config           tier2BridgePrivateConfig
+	binding          string
+	input            incussetup.VerifiedBridgeDependencyInput
+	confinedManifest *incussetup.BridgeConfinedEffectManifest
+	depArchives      []incussetup.BoundedBridgePackageArchive
+	witnessTrust     incussetup.BridgePrerequisiteWorkerTrust
+	identity         tls.Certificate
+	approvalKey      ed25519.PrivateKey
+	exchange         func(context.Context, string, tls.Certificate, string, incussetup.BridgeTargetRequest) (incussetup.BridgeTargetResponse, error)
 }
 
 var tier2BridgeTargetID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -99,6 +112,37 @@ func loadTier2BridgeBackendAt(path string, now time.Time, owner uint32) (*tier2B
 	packageRow := input.Package()
 	if _, err := readTier2BridgeFile(c.ArchiveFile, 64<<20, owner, &packageRow); err != nil {
 		return nil, refusal
+	}
+	var confinedManifest *incussetup.BridgeConfinedEffectManifest
+	if c.ConfinedEffectsFile != "" || c.ConfinedEffectsSHA256 != "" {
+		if c.ConfinedEffectsFile == "" || !tier2BridgePin(c.ConfinedEffectsSHA256, 32) {
+			return nil, refusal
+		}
+		manifestRaw, err := readTier2BridgeFile(c.ConfinedEffectsFile, 64<<10, owner, nil)
+		if err != nil {
+			return nil, refusal
+		}
+		confinedManifest, err = incussetup.DecodeBridgeConfinedEffectManifest(manifestRaw, c.ConfinedEffectsSHA256)
+		if err != nil {
+			return nil, refusal
+		}
+	}
+	var depArchives []incussetup.BoundedBridgePackageArchive
+	if len(c.DependencyArchives) > 16 {
+		return nil, refusal
+	}
+	for _, dep := range c.DependencyArchives {
+		if dep.Package == "" || dep.Architecture != "amd64" || dep.Version == "" || !tier2BridgePin(dep.SHA256, 32) {
+			return nil, refusal
+		}
+		depRaw, err := readTier2BridgeFile(dep.ArchiveFile, 64<<20, owner, nil)
+		if err != nil || tier2BridgeDigest(depRaw) != dep.SHA256 {
+			return nil, refusal
+		}
+		depArchives = append(depArchives, incussetup.BoundedBridgePackageArchive{
+			Package: dep.Package, Architecture: dep.Architecture, Version: dep.Version,
+			ArchiveSHA256: dep.SHA256, ArchiveBytes: depRaw,
+		})
 	}
 	cert, err := readTier2BridgeFile(c.ClientCertificateFile, 8<<10, owner, nil)
 	if err != nil {
@@ -153,7 +197,9 @@ func loadTier2BridgeBackendAt(path string, now time.Time, owner uint32) (*tier2B
 	// unresolved physical holds must not disappear on a route or role rotation.
 	route := []byte("garm-bridge-setup-physical-target/v1\x00" + c.TargetMachineIDSHA256)
 
-	return &tier2BridgeBackend{config: c, binding: tier2BridgeDigest(route), input: input, identity: identity, approvalKey: approvalKey,
+	return &tier2BridgeBackend{config: c, binding: tier2BridgeDigest(route), input: input,
+		confinedManifest: confinedManifest, depArchives: depArchives,
+		identity: identity, approvalKey: approvalKey,
 		witnessTrust: incussetup.BridgePrerequisiteWorkerTrust{PublicKey: witnessPub, MachineIDSHA256: c.TargetMachineIDSHA256, WorkerSourceCommit: c.WitnessSourceCommit, WorkerArtifactSHA256: c.WitnessArtifactSHA256, WorkerIsolationSHA256: c.WitnessIsolationSHA256, ExpiresAt: c.WitnessExpiresAt},
 		exchange:     incussetup.ExchangeBridgeTarget}, nil
 }
@@ -210,8 +256,9 @@ func (b *tier2BridgeBackend) Inspect(ctx context.Context, target incussetup.Targ
 		return empty, reject
 	}
 	pkg := evidence.Package()
-	effectSummary, effectRefusal, err := incussetup.InspectBridgeArchiveEffects(
+	effectSummary, effectRefusal, err := incussetup.InspectBridgeClosureEffects(
 		b.config.ArchiveFile, pkg.Name, pkg.Architecture, pkg.Version, pkg.Archive.ArchiveSHA256,
+		b.depArchives, b.confinedManifest,
 	)
 	if err != nil {
 		return empty, reject

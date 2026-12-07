@@ -231,6 +231,9 @@ type BridgeTargetOwnerConfig struct {
 	InputSHA256             string
 	InputFile               string
 	ArchiveFile             string
+	DependencyArchives      []BridgeDependencyArchivePin
+	ConfinedEffectsFile     string
+	ConfinedEffectsSHA256   string
 	WitnessManifestFile     string
 	WitnessArtifactFile     string
 	InstallerManifestFile   string
@@ -360,6 +363,33 @@ func RunBridgeTargetOwner(ctx context.Context, configPath string) error {
 	verifyClient, err := bridgeTargetOwnerKeyRoles(identity, c.WitnessPolicy.Signer.Public().(ed25519.PublicKey), c.ApplyPolicy.ApprovalKey, c.ClientCertificateSHA256)
 	if err != nil {
 		return err
+	}
+	if c.ConfinedEffectsFile != "" || c.ConfinedEffectsSHA256 != "" {
+		if c.ConfinedEffectsFile == "" || !bridgeCanonicalSHA256(c.ConfinedEffectsSHA256) {
+			return ErrBridgeTargetExchange
+		}
+		manifestRaw := load(c.ConfinedEffectsFile, bridgeConfinedManifestMaxBytes)
+		manifest, err := DecodeBridgeConfinedEffectManifest(manifestRaw, c.ConfinedEffectsSHA256)
+		if err != nil {
+			return ErrBridgeTargetExchange
+		}
+		c.ApplyPolicy.ConfinedManifest = manifest
+	}
+	if len(c.DependencyArchives) > 16 {
+		return ErrBridgeTargetExchange
+	}
+	for _, dep := range c.DependencyArchives {
+		if dep.Package == "" || dep.Architecture != "amd64" || dep.Version == "" || !bridgeCanonicalSHA256(dep.SHA256) {
+			return ErrBridgeTargetExchange
+		}
+		depRaw := load(dep.ArchiveFile, bridgeDebMaxArchiveBytes)
+		if len(depRaw) == 0 || bridgeWitnessDigest(depRaw) != dep.SHA256 {
+			return ErrBridgeTargetExchange
+		}
+		c.ApplyPolicy.DependencyArchives = append(c.ApplyPolicy.DependencyArchives, BoundedBridgePackageArchive{
+			Package: dep.Package, Architecture: dep.Architecture, Version: dep.Version,
+			ArchiveSHA256: dep.SHA256, ArchiveBytes: depRaw,
+		})
 	}
 	o := bridgeTargetOwner{config: c, inputRaw: load(c.InputFile, verifiedBridgeInputMaxBytes),
 		witnessManifest: load(c.WitnessManifestFile, bridgeDPKGWorkerArtifactManifestMax), witnessImage: load(c.WitnessArtifactFile, bridgeDPKGWorkerArtifactMax),

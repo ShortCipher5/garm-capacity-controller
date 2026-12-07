@@ -63,6 +63,16 @@ func (s BridgePrerequisiteApplyStatement) SigningBytes() []byte {
 	return append([]byte(bridgeInstallApprovalProtocol+"\x00"), raw...)
 }
 
+// BridgeDependencyArchivePin identifies one root-owned immutable dependency
+// .deb archive provisioned on the target host for bounded prerequisite closure.
+type BridgeDependencyArchivePin struct {
+	Package      string `json:"package"`
+	Architecture string `json:"architecture"`
+	Version      string `json:"version"`
+	ArchiveFile  string `json:"archive_file"`
+	SHA256       string `json:"sha256"`
+}
+
 // BridgePrerequisiteApplyPolicy is protected, independently enrolled local
 // deployment configuration. It does not admit arbitrary commands, paths,
 // child roles or package names. The journal root is an independently held
@@ -80,6 +90,10 @@ type BridgePrerequisiteApplyPolicy struct {
 	JournalDevice           uint64
 	JournalInode            uint64
 	ExpiresAt               time.Time
+	// ConfinedManifest and DependencyArchives are loaded and digest-verified
+	// exclusively from root-owned commissioning files by RunBridgeTargetOwner.
+	ConfinedManifest   *BridgeConfinedEffectManifest `json:"-"`
+	DependencyArchives []BoundedBridgePackageArchive `json:"-"`
 }
 
 // BridgePrerequisiteApplyResult is authenticated by the target transport.
@@ -174,7 +188,7 @@ func DispatchBridgePrerequisiteInstall(ctx context.Context, e BridgePrerequisite
 	run := func(scope context.Context, req BridgePrerequisiteApplyStatement, artifact bridgeDPKGWorkerArtifact, archive *os.File) (string, bool, error) {
 		isolate := &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL,
 			Cloneflags: syscall.CLONE_NEWNET | syscall.CLONE_NEWIPC | syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS}
-		return bridgeLaunchReviewedInstall(scope, req, e.Package().Version, artifact, archive, "/var/lib/dpkg", 0, check, isolate, true)
+		return bridgeLaunchReviewedInstallWithClosure(scope, req, e.Package().Version, artifact, archive, p.ConfinedManifest, p.DependencyArchives, "/var/lib/dpkg", 0, check, isolate, true)
 	}
 	result, err := dispatchBridgePrerequisiteInstall(ctx, e, plan, approve, p, installerManifest, installerImage, archivePath, check, begin, run)
 	releaseOwner = result.State != BridgeApplyPossibleEffectHold && !errors.Is(err, errBridgeInstallOwnerUnconfirmed)

@@ -210,3 +210,39 @@ test("ReviewedRepositoryOrigin renders immutable numeric GitHub identity, receip
     await server.close();
   }
 });
+
+test("BridgePackage surfaces confined Debian 13 closure packages, scripts, and pinned triggers", async () => {
+  const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: "custom" });
+  try {
+    const { BridgePackage } = await server.ssrLoadModule("/src/incus-host-setup.jsx");
+    const target = { target_id: "deb13-edge", bridge_apply_configured: true };
+    const now = Date.now();
+    const plan = {
+      target,
+      version: "2.91-1+deb13u2",
+      architecture: "amd64",
+      digest: "d".repeat(64),
+      effectSummary: {
+        archiveSHA256: "e".repeat(64),
+        files: 4, dirs: 3, symlinks: 0, conffiles: 0, dependencies: 2,
+        closurePackages: ["libnetfilter-conntrack3=1.1.0-1", "dnsmasq-base=2.91-1+deb13u2"],
+        confinedScripts: ["dnsmasq-base:postinst"],
+        confinedTriggers: ["file_interest:/usr/share/man"],
+      },
+      expiresAt: now + 60000,
+      startedAt: { monotonic: 0, wall: now },
+      receivedAt: { monotonic: 0, wall: now },
+      remainingMs: 60000,
+    };
+    const html = renderToStaticMarkup(React.createElement(BridgePackage, {
+      target, plan, refusalCode: null, busy: false, blocked: false, status: null, approved: false,
+      onApprove: () => {}, onSend: () => {},
+    }));
+    assert.match(html, /Ordered package closure/);
+    assert.match(html, /libnetfilter-conntrack3=1\.1\.0-1, dnsmasq-base=2\.91-1\+deb13u2/);
+    assert.match(html, /1 pinned script\(s\), 1 pinned trigger tool\(s\)/);
+    assert.match(html, /zero unpinned scripts/);
+  } finally {
+    await server.close();
+  }
+});

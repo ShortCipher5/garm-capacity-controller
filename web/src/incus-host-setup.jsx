@@ -495,15 +495,20 @@ const bridgeRefusalMessages = {
 function readBridgeEffectSummary(raw) {
   if (!raw || typeof raw!=="object" || Array.isArray(raw)) return null;
   const nonNeg = v => Number.isSafeInteger(v) && v >= 0;
+  const safeList = v => v === undefined || (Array.isArray(v) && v.length <= 32 && v.every(s => typeof s === "string" && s.length > 0 && s.length <= 160 && /^[A-Za-z0-9._:+=/~-]+$/.test(s)));
   if (!validReviewDigest(raw.archive_sha256) || raw.static_declarations_only !== false ||
       !nonNeg(raw.affected_file_count) || !nonNeg(raw.affected_dir_count) ||
       !nonNeg(raw.affected_symlink_count) || !nonNeg(raw.conffile_count) ||
-      !nonNeg(raw.dependency_count)) return null;
+      !nonNeg(raw.dependency_count) || !safeList(raw.closure_packages) ||
+      !safeList(raw.confined_scripts) || !safeList(raw.confined_triggers)) return null;
   if ((raw.maintainer_scripts && raw.maintainer_scripts.length > 0) ||
       (raw.service_actions && raw.service_actions.length > 0) ||
       (raw.explicit_triggers && raw.explicit_triggers.length > 0)) return null;
   return {
     archiveSHA256: raw.archive_sha256,
+    closurePackages: raw.closure_packages || [],
+    confinedScripts: raw.confined_scripts || [],
+    confinedTriggers: raw.confined_triggers || [],
     files: raw.affected_file_count,
     dirs: raw.affected_dir_count,
     symlinks: raw.affected_symlink_count,
@@ -538,8 +543,11 @@ export function BridgePackage({target, plan, refusalCode, busy, blocked, status,
       <p>Package awaiting approval: <code>dnsmasq-base {current.version} ({current.architecture})</code> for <code>{target.target_id}</code>. Nothing was installed. Review expires at <time dateTime={new Date(current.expiresAt).toISOString()}>{new Date(current.expiresAt).toLocaleTimeString()}</time>.</p>
       {current.effectSummary&&<dl>
         <dt>Reviewed archive SHA-256</dt><dd><code>{current.effectSummary.archiveSHA256}</code></dd>
+        {current.effectSummary.closurePackages?.length>0&&<><dt>Ordered package closure</dt><dd><code>{current.effectSummary.closurePackages.join(", ")}</code></dd></>}
         <dt>Frozen payload scope</dt><dd>{current.effectSummary.files} file(s), {current.effectSummary.dirs} directorie(s), {current.effectSummary.symlinks} symlink(s), {current.effectSummary.conffiles} conffile(s), {current.effectSummary.dependencies} declared dependency clause(s).</dd>
-        <dt>Confined execution checks</dt><dd>Zero maintainer scripts, zero service actions, and zero explicit triggers verified in archive; live dpkg prestate, locks, diversions, and file triggers are rechecked under held locks before any write.</dd>
+        <dt>Confined execution checks</dt><dd>{current.effectSummary.confinedScripts?.length>0||current.effectSummary.confinedTriggers?.length>0
+          ? <>Audited SHA-256-pinned confined effects active ({current.effectSummary.confinedScripts?.length||0} pinned script(s), {current.effectSummary.confinedTriggers?.length||0} pinned trigger tool(s)); zero unpinned scripts, zero service actions, and live dpkg prestate, locks, diversions, and triggers are rechecked under held locks before any write.</>
+          : "Zero maintainer scripts, zero service actions, and zero explicit triggers verified in archive; live dpkg prestate, locks, diversions, and file triggers are rechecked under held locks before any write."}</dd>
       </dl>}
       <label><input type="checkbox" checked={approved} disabled={busy} onChange={e=>onApprove(e.target.checked)}/> I approve installing only this bridge package on the pinned target.</label>
       <button type="button" disabled={busy||!approved} onClick={()=>onSend("bridge_apply")}>Install reviewed bridge package</button>

@@ -93,27 +93,51 @@ type BridgeEffectExistingState struct {
 	UnincorpEmpty      bool   `json:"unincorp_empty"`
 }
 
+// BoundedBridgePackageArchive identifies one immutable pinned .deb archive
+// inside an ordered prerequisite dependency closure.
+type BoundedBridgePackageArchive struct {
+	Package       string
+	Architecture  string
+	Version       string
+	ArchiveSHA256 string
+	ArchiveBytes  []byte
+}
+
+// BridgeEffectPackageStep records one exact ordered package step in a frozen
+// prerequisite effect plan (either "already_satisfied" or "install").
+type BridgeEffectPackageStep struct {
+	Package         string                       `json:"package"`
+	Architecture    string                       `json:"architecture"`
+	Version         string                       `json:"version"`
+	ArchiveSHA256   string                       `json:"archive_sha256"`
+	Action          string                       `json:"action"` // "install" or "already_satisfied"
+	AffectedPaths   []BridgeEffectPath           `json:"affected_paths,omitempty"`
+	ConfinedScripts []BridgeConfinedScriptPolicy `json:"confined_scripts,omitempty"`
+}
+
 // BridgePrerequisiteEffectPlan freezes the exact target, package/artifact
 // version, resolved dependency closure, live existing prestate, affected
 // files/config, maintainer scripts, service actions, and transitive triggers.
 // Static archive declarations alone cannot construct a valid effect plan.
 type BridgePrerequisiteEffectPlan struct {
-	Schema                 string                    `json:"schema"`
-	TargetID               string                    `json:"target_id"`
-	HostSHA256             string                    `json:"host_sha256"`
-	MachineIDSHA256        string                    `json:"machine_id_sha256"`
-	Package                string                    `json:"package"`
-	Architecture           string                    `json:"architecture"`
-	Version                string                    `json:"version"`
-	ArchiveSHA256          string                    `json:"archive_sha256"`
-	Dependencies           []string                  `json:"dependencies"`
-	ExistingState          BridgeEffectExistingState `json:"existing_state"`
-	AffectedPaths          []BridgeEffectPath        `json:"affected_paths"`
-	MaintainerScripts      []BridgeEffectScript      `json:"maintainer_scripts"`
-	ServiceActions         []string                  `json:"service_actions"`
-	TransitiveTriggers     []BridgeEffectTrigger     `json:"transitive_triggers"`
-	StaticDeclarationsOnly bool                      `json:"static_declarations_only"`
-	EffectPlanSHA256       string                    `json:"effect_plan_sha256,omitempty"`
+	Schema                 string                        `json:"schema"`
+	TargetID               string                        `json:"target_id"`
+	HostSHA256             string                        `json:"host_sha256"`
+	MachineIDSHA256        string                        `json:"machine_id_sha256"`
+	Package                string                        `json:"package"`
+	Architecture           string                        `json:"architecture"`
+	Version                string                        `json:"version"`
+	ArchiveSHA256          string                        `json:"archive_sha256"`
+	Dependencies           []string                      `json:"dependencies"`
+	ClosureSteps           []BridgeEffectPackageStep     `json:"closure_steps,omitempty"`
+	ExistingState          BridgeEffectExistingState     `json:"existing_state"`
+	AffectedPaths          []BridgeEffectPath            `json:"affected_paths"`
+	MaintainerScripts      []BridgeEffectScript          `json:"maintainer_scripts"`
+	ServiceActions         []string                      `json:"service_actions"`
+	TransitiveTriggers     []BridgeEffectTrigger         `json:"transitive_triggers"`
+	ConfinedTriggers       []BridgeConfinedTriggerPolicy `json:"confined_triggers,omitempty"`
+	StaticDeclarationsOnly bool                          `json:"static_declarations_only"`
+	EffectPlanSHA256       string                        `json:"effect_plan_sha256,omitempty"`
 }
 
 type parsedBridgeDeb struct {
@@ -491,6 +515,8 @@ type BridgeEffectPlanInput struct {
 	Version              string
 	ArchiveSHA256        string
 	ArchiveBytes         []byte
+	DependencyArchives   []BoundedBridgePackageArchive
+	ConfinedManifest     *BridgeConfinedEffectManifest
 	ExpectedBeforeStatus string
 	BeforeStatusRaw      []byte
 	UpdatesEmpty         bool
@@ -537,9 +563,8 @@ func BuildBridgePrerequisiteEffectPlan(ctx context.Context, in BridgeEffectPlanI
 		}, nil
 	}
 
-	parsed, refusal := parseBridgeDebArchive(in.ArchiveBytes, in.Package, in.Architecture, in.Version)
-	if refusal != nil {
-		return empty, refusal, nil
+	if in.ConfinedManifest != nil && !in.ConfinedManifest.Valid() {
+		return empty, &BridgeEffectPlanRefusal{Code: RefusalPrestateDriftOrDirty, Reason: "confined effect manifest failed validation"}, nil
 	}
 
 	installed := parseInstalledPackages(in.BeforeStatusRaw)
@@ -556,121 +581,219 @@ func BuildBridgePrerequisiteEffectPlan(ctx context.Context, in BridgeEffectPlanI
 		}, nil
 	}
 
-	// Check Conflicts/Breaks against installed packages.
-	var conflictHits []string
-	for _, clause := range append(append([]string{}, parsed.Conflicts...), parsed.Breaks...) {
-		name := debDependencyPkgName(clause)
-		if st, ok := installed[name]; ok && st.installed {
-			conflictHits = append(conflictHits, name)
-		}
-	}
-	if len(conflictHits) > 0 {
-		return empty, &BridgeEffectPlanRefusal{
-			Code:   RefusalExistingPackageState,
-			Reason: "package conflicts or breaks an already-installed package",
-			Detail: conflictHits,
-		}, nil
-	}
-
-	// Verify all Depends / Pre-Depends are already installed (zero additional installs).
-	allDeps := append(append([]string{}, parsed.PreDepends...), parsed.Depends...)
-	sort.Strings(allDeps)
-	var unmet []string
-	for _, clause := range allDeps {
-		if !debDependencySatisfied(clause, installed) {
-			unmet = append(unmet, clause)
-		}
-	}
-	if len(unmet) > 0 {
-		return empty, &BridgeEffectPlanRefusal{
-			Code:   RefusalUnsatisfiedDepends,
-			Reason: "bounded single-package apply requires all dependencies to be pre-installed",
-			Detail: unmet,
-		}, nil
-	}
-
-	// Check maintainer scripts (cannot be safely executed without confined script runtime).
-	if len(parsed.MaintainerScripts) > 0 {
-		var names []string
-		for _, s := range parsed.MaintainerScripts {
-			names = append(names, s.Name)
-		}
-		return empty, &BridgeEffectPlanRefusal{
-			Code:   RefusalMaintainerScripts,
-			Reason: "package ships maintainer scripts requiring separately reviewed script confinement runtime",
-			Detail: names,
-		}, nil
-	}
-
-	// Check service units / init scripts.
-	if len(parsed.ServiceActions) > 0 {
-		return empty, &BridgeEffectPlanRefusal{
-			Code:   RefusalServiceActions,
-			Reason: "package introduces systemd/init service files; service mutations are unsupported in bounded apply",
-			Detail: parsed.ServiceActions,
-		}, nil
-	}
-
-	// Check explicit and file-interest transitive triggers.
-	var triggers []BridgeEffectTrigger
-	for _, line := range parsed.TriggerLines {
-		triggers = append(triggers, BridgeEffectTrigger{Kind: "explicit", Trigger: line})
-	}
-	fileInterests := parseDPKGFileTriggers(in.TriggersFileRaw)
-	for _, p := range parsed.Payload {
-		for _, interest := range fileInterests {
-			if p.Path == interest.prefix || strings.HasPrefix(p.Path, interest.prefix+"/") {
-				triggers = append(triggers, BridgeEffectTrigger{
-					Kind: "file_interest", Trigger: interest.prefix, Owner: interest.owner,
-				})
-			}
-		}
-	}
-	if len(triggers) > 0 {
-		var details []string
-		for _, tr := range triggers {
-			details = append(details, tr.Kind+":"+tr.Trigger)
-		}
-		sort.Strings(details)
-		return empty, &BridgeEffectPlanRefusal{
-			Code:   RefusalTransitiveTriggers,
-			Reason: "package activates explicit or file-interest dpkg triggers requiring a reviewed trigger runtime",
-			Detail: details,
-		}, nil
-	}
-
-	// Check path collisions against dpkg ownership, diversions, statoverride, and live rootfs files.
 	diversions := parseDPKGDiversions(in.DiversionsRaw)
 	statoverrides := parseDPKGStatoverrides(in.StatoverrideRaw)
-	var collisions []string
-	for _, entry := range parsed.Payload {
-		if diversions[entry.Path] {
-			collisions = append(collisions, "diversion:"+entry.Path)
-		}
-		if statoverrides[entry.Path] {
-			collisions = append(collisions, "statoverride:"+entry.Path)
-		}
-		if entry.Kind == "file" {
-			if owner, owned := in.OwnedPaths[entry.Path]; owned && owner != in.Package {
-				collisions = append(collisions, "owned("+owner+"):"+entry.Path)
+	fileInterests := parseDPKGFileTriggers(in.TriggersFileRaw)
+
+	// Build ordered closure: missing dependency archives first, root target package last.
+	simulatedInstalled := make(map[string]installedPkgRecord, len(installed)+len(in.DependencyArchives)+1)
+	for k, v := range installed {
+		simulatedInstalled[k] = v
+	}
+	plannedPaths := make(map[string]string)
+	var closureSteps []BridgeEffectPackageStep
+	var allAffectedPaths []BridgeEffectPath
+	var allScripts []BridgeEffectScript
+	var allTriggers []BridgeEffectTrigger
+	var confinedTriggers []BridgeConfinedTriggerPolicy
+	seenConfinedTriggers := map[string]bool{}
+	seenClosurePkgs := map[string]bool{}
+
+	evaluatePackage := func(pkg, arch, version, archiveSHA string, archiveBytes []byte, isRoot bool) (*parsedBridgeDeb, *BridgeEffectPlanRefusal) {
+		if !isRoot {
+			if pkg == in.Package || seenClosurePkgs[pkg] || !bridgePackageNamePattern.MatchString(pkg) ||
+				!bridgeDebianVersion(version) || !bridgeCanonicalSHA256(archiveSHA) {
+				return nil, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "invalid or duplicate dependency package in closure: " + pkg}
 			}
-			if in.RootFS != "" {
-				full := filepath.Join(in.RootFS, filepath.FromSlash(strings.TrimPrefix(entry.Path, "/")))
-				if _, err := os.Lstat(full); err == nil {
-					collisions = append(collisions, "existing_file:"+entry.Path)
-				} else if !errors.Is(err, os.ErrNotExist) {
-					collisions = append(collisions, "unreadable_path:"+entry.Path)
+			seenClosurePkgs[pkg] = true
+			if st, exists := simulatedInstalled[pkg]; exists {
+				if st.installed {
+					// Dependency is already installed on the host; preserve it untouched.
+					closureSteps = append(closureSteps, BridgeEffectPackageStep{
+						Package: pkg, Architecture: arch, Version: st.version, ArchiveSHA256: archiveSHA, Action: "already_satisfied",
+					})
+					return nil, nil
+				}
+				if st.status != "unknown ok not-installed" {
+					return nil, &BridgeEffectPlanRefusal{
+						Code:   RefusalExistingPackageState,
+						Reason: fmt.Sprintf("dependency package %s has partial state %q; manual review required", pkg, st.status),
+					}
 				}
 			}
 		}
+		if bridgeWitnessDigest(archiveBytes) != archiveSHA {
+			return nil, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "archive bytes do not match pinned SHA-256 for " + pkg}
+		}
+		parsed, refusal := parseBridgeDebArchive(archiveBytes, pkg, arch, version)
+		if refusal != nil {
+			return nil, refusal
+		}
+
+		// Check Conflicts/Breaks against live + already-planned packages.
+		var conflictHits []string
+		for _, clause := range append(append([]string{}, parsed.Conflicts...), parsed.Breaks...) {
+			name := debDependencyPkgName(clause)
+			if st, ok := simulatedInstalled[name]; ok && st.installed {
+				conflictHits = append(conflictHits, name)
+			}
+		}
+		if len(conflictHits) > 0 {
+			return nil, &BridgeEffectPlanRefusal{
+				Code:   RefusalExistingPackageState,
+				Reason: "package " + pkg + " conflicts or breaks an installed or planned package",
+				Detail: conflictHits,
+			}
+		}
+
+		// Verify all Depends / Pre-Depends are satisfied by live + prior ordered closure packages.
+		pkgDeps := append(append([]string{}, parsed.PreDepends...), parsed.Depends...)
+		sort.Strings(pkgDeps)
+		var unmet []string
+		for _, clause := range pkgDeps {
+			if !debDependencySatisfied(clause, simulatedInstalled) {
+				unmet = append(unmet, clause)
+			}
+		}
+		if len(unmet) > 0 {
+			return nil, &BridgeEffectPlanRefusal{
+				Code:   RefusalUnsatisfiedDepends,
+				Reason: "missing prerequisite dependencies not present on host or in pinned ordered closure for " + pkg,
+				Detail: unmet,
+			}
+		}
+
+		// Check maintainer scripts against exact SHA-256 confined manifest pins.
+		var stepScripts []BridgeConfinedScriptPolicy
+		var unpinnedScripts []string
+		for _, s := range parsed.MaintainerScripts {
+			if policy, ok := in.ConfinedManifest.matchScript(pkg, version, s.Name, s.SHA256); ok {
+				stepScripts = append(stepScripts, policy)
+				allScripts = append(allScripts, s)
+			} else {
+				unpinnedScripts = append(unpinnedScripts, pkg+":"+s.Name)
+			}
+		}
+		if len(unpinnedScripts) > 0 {
+			return nil, &BridgeEffectPlanRefusal{
+				Code:   RefusalMaintainerScripts,
+				Reason: "package ships unpinned maintainer scripts requiring confined effect manifest approval",
+				Detail: unpinnedScripts,
+			}
+		}
+
+		// Check service units / init scripts (still refused; no systemd mutation inside bounded worker).
+		if len(parsed.ServiceActions) > 0 {
+			return nil, &BridgeEffectPlanRefusal{
+				Code:   RefusalServiceActions,
+				Reason: "package introduces systemd/init service files; service mutations are unsupported in bounded apply",
+				Detail: parsed.ServiceActions,
+			}
+		}
+
+		// Check explicit and file-interest transitive triggers against exact pinned confined triggers.
+		var pkgTriggers []BridgeEffectTrigger
+		for _, line := range parsed.TriggerLines {
+			pkgTriggers = append(pkgTriggers, BridgeEffectTrigger{Kind: "explicit", Trigger: line})
+		}
+		for _, p := range parsed.Payload {
+			for _, interest := range fileInterests {
+				if p.Path == interest.prefix || strings.HasPrefix(p.Path, interest.prefix+"/") {
+					pkgTriggers = append(pkgTriggers, BridgeEffectTrigger{
+						Kind: "file_interest", Trigger: interest.prefix, Owner: interest.owner,
+					})
+				}
+			}
+		}
+		var unpinnedTriggers []string
+		for _, tr := range pkgTriggers {
+			if policy, ok := in.ConfinedManifest.matchTrigger(tr, installed); ok {
+				allTriggers = append(allTriggers, tr)
+				tKey := policy.Kind + "\x00" + policy.Trigger + "\x00" + policy.OwnerPackage
+				if !seenConfinedTriggers[tKey] {
+					seenConfinedTriggers[tKey] = true
+					confinedTriggers = append(confinedTriggers, policy)
+				}
+			} else {
+				unpinnedTriggers = append(unpinnedTriggers, tr.Kind+":"+tr.Trigger)
+			}
+		}
+		if len(unpinnedTriggers) > 0 {
+			sort.Strings(unpinnedTriggers)
+			return nil, &BridgeEffectPlanRefusal{
+				Code:   RefusalTransitiveTriggers,
+				Reason: "package activates unpinned explicit or file-interest dpkg triggers",
+				Detail: unpinnedTriggers,
+			}
+		}
+
+		// Check path collisions against dpkg ownership, diversions, statoverride, prior closure pkgs, and live rootfs.
+		var collisions []string
+		for _, entry := range parsed.Payload {
+			if diversions[entry.Path] {
+				collisions = append(collisions, "diversion:"+entry.Path)
+			}
+			if statoverrides[entry.Path] {
+				collisions = append(collisions, "statoverride:"+entry.Path)
+			}
+			if entry.Kind == "file" || entry.Kind == "symlink" {
+				if owner, owned := in.OwnedPaths[entry.Path]; owned && owner != pkg {
+					collisions = append(collisions, "owned("+owner+"):"+entry.Path)
+				}
+				if prevPkg, clash := plannedPaths[entry.Path]; clash && prevPkg != pkg {
+					collisions = append(collisions, "closure_conflict("+prevPkg+"):"+entry.Path)
+				}
+				if in.RootFS != "" {
+					full := filepath.Join(in.RootFS, filepath.FromSlash(strings.TrimPrefix(entry.Path, "/")))
+					if _, err := os.Lstat(full); err == nil {
+						collisions = append(collisions, "existing_file:"+entry.Path)
+					} else if !errors.Is(err, os.ErrNotExist) {
+						collisions = append(collisions, "unreadable_path:"+entry.Path)
+					}
+				}
+				plannedPaths[entry.Path] = pkg
+			}
+		}
+		if len(collisions) > 0 {
+			sort.Strings(collisions)
+			return nil, &BridgeEffectPlanRefusal{
+				Code:   RefusalPathOrDiversionConflict,
+				Reason: "payload path collides with existing file, package ownership, diversion, or statoverride",
+				Detail: collisions,
+			}
+		}
+
+		simulatedInstalled[pkg] = installedPkgRecord{status: "install ok installed", version: version, installed: true}
+		closureSteps = append(closureSteps, BridgeEffectPackageStep{
+			Package:         pkg,
+			Architecture:    arch,
+			Version:         version,
+			ArchiveSHA256:   archiveSHA,
+			Action:          "install",
+			AffectedPaths:   parsed.Payload,
+			ConfinedScripts: stepScripts,
+		})
+		allAffectedPaths = append(allAffectedPaths, parsed.Payload...)
+		return parsed, nil
 	}
-	if len(collisions) > 0 {
-		sort.Strings(collisions)
-		return empty, &BridgeEffectPlanRefusal{
-			Code:   RefusalPathOrDiversionConflict,
-			Reason: "payload path collides with existing file, package ownership, diversion, or statoverride",
-			Detail: collisions,
-		}, nil
+
+	for _, dep := range in.DependencyArchives {
+		if _, ref := evaluatePackage(dep.Package, dep.Architecture, dep.Version, dep.ArchiveSHA256, dep.ArchiveBytes, false); ref != nil {
+			return empty, ref, nil
+		}
+	}
+	rootParsed, rootRefusal := evaluatePackage(in.Package, in.Architecture, in.Version, in.ArchiveSHA256, in.ArchiveBytes, true)
+	if rootRefusal != nil {
+		return empty, rootRefusal, nil
+	}
+
+	allDeps := append(append([]string{}, rootParsed.PreDepends...), rootParsed.Depends...)
+	sort.Strings(allDeps)
+	if allScripts == nil {
+		allScripts = []BridgeEffectScript{}
+	}
+	if allTriggers == nil {
+		allTriggers = []BridgeEffectTrigger{}
 	}
 
 	plan := BridgePrerequisiteEffectPlan{
@@ -683,16 +806,18 @@ func BuildBridgePrerequisiteEffectPlan(ctx context.Context, in BridgeEffectPlanI
 		Version:         in.Version,
 		ArchiveSHA256:   in.ArchiveSHA256,
 		Dependencies:    allDeps,
+		ClosureSteps:    closureSteps,
 		ExistingState: BridgeEffectExistingState{
 			BeforeStatusSHA256: actualStatus,
 			TargetPackageState: "absent",
 			UpdatesEmpty:       true,
 			UnincorpEmpty:      true,
 		},
-		AffectedPaths:          parsed.Payload,
-		MaintainerScripts:      []BridgeEffectScript{},
+		AffectedPaths:          allAffectedPaths,
+		MaintainerScripts:      allScripts,
 		ServiceActions:         []string{},
-		TransitiveTriggers:     []BridgeEffectTrigger{},
+		TransitiveTriggers:     allTriggers,
+		ConfinedTriggers:       confinedTriggers,
 		StaticDeclarationsOnly: false,
 	}
 	rawPlan, err := json.Marshal(plan)
@@ -815,26 +940,38 @@ type BridgeArchiveEffectSummary struct {
 	Package                string   `json:"package"`
 	Version                string   `json:"version"`
 	Architecture           string   `json:"architecture"`
+	ClosurePackages        []string `json:"closure_packages,omitempty"`
 	AffectedFileCount      int      `json:"affected_file_count"`
 	AffectedDirCount       int      `json:"affected_dir_count"`
 	AffectedSymlinkCount   int      `json:"affected_symlink_count"`
 	ConffileCount          int      `json:"conffile_count"`
 	DependencyCount        int      `json:"dependency_count"`
 	MaintainerScripts      []string `json:"maintainer_scripts,omitempty"`
+	ConfinedScripts        []string `json:"confined_scripts,omitempty"`
 	ServiceActions         []string `json:"service_actions,omitempty"`
 	ExplicitTriggers       []string `json:"explicit_triggers,omitempty"`
+	ConfinedTriggers       []string `json:"confined_triggers,omitempty"`
 	StaticDeclarationsOnly bool     `json:"static_declarations_only"`
 }
 
 // InspectBridgeArchiveEffects opens the pinned local .deb archive (bounded and
 // symlink-free), verifies its exact SHA-256 against expectedArchiveSHA, parses
 // its control and data members (.tar, .tar.gz, .tar.xz, .tar.zst), and returns
-// both the frozen summary and any pre-effect refusal (maintainer scripts,
-// service units, explicit triggers, or malformed archive) before approval.
+// both the frozen summary and any pre-effect refusal before approval.
 func InspectBridgeArchiveEffects(archivePath, expectedPkg, expectedArch, expectedVersion, expectedArchiveSHA string) (BridgeArchiveEffectSummary, *BridgeEffectPlanRefusal, error) {
+	return InspectBridgeClosureEffects(archivePath, expectedPkg, expectedArch, expectedVersion, expectedArchiveSHA, nil, nil)
+}
+
+// InspectBridgeClosureEffects extends InspectBridgeArchiveEffects to inspect an
+// ordered dependency closure and optional immutable SHA-256-pinned confined
+// effect manifest for Add Server bridge_review.
+func InspectBridgeClosureEffects(archivePath, expectedPkg, expectedArch, expectedVersion, expectedArchiveSHA string, depArchives []BoundedBridgePackageArchive, manifest *BridgeConfinedEffectManifest) (BridgeArchiveEffectSummary, *BridgeEffectPlanRefusal, error) {
 	var empty BridgeArchiveEffectSummary
 	if !filepath.IsAbs(archivePath) || filepath.Clean(archivePath) != archivePath || !bridgeCanonicalSHA256(expectedArchiveSHA) {
 		return empty, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "invalid archive path or digest pin"}, nil
+	}
+	if manifest != nil && !manifest.Valid() {
+		return empty, &BridgeEffectPlanRefusal{Code: RefusalPrestateDriftOrDirty, Reason: "confined effect manifest failed validation"}, nil
 	}
 	raw, err := os.ReadFile(archivePath)
 	if err != nil {
@@ -847,45 +984,76 @@ func InspectBridgeArchiveEffects(archivePath, expectedPkg, expectedArch, expecte
 	if hex.EncodeToString(sum[:]) != expectedArchiveSHA {
 		return empty, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "archive bytes do not match pinned SHA-256"}, nil
 	}
-	parsed, refusal := parseBridgeDebArchive(raw, expectedPkg, expectedArch, expectedVersion)
-	if refusal != nil {
-		return empty, refusal, nil
-	}
+
 	summary := BridgeArchiveEffectSummary{
 		ArchiveSHA256:          expectedArchiveSHA,
 		Package:                expectedPkg,
 		Version:                expectedVersion,
 		Architecture:           expectedArch,
-		DependencyCount:        len(parsed.Depends) + len(parsed.PreDepends),
 		StaticDeclarationsOnly: false,
 	}
-	for _, entry := range parsed.Payload {
-		switch entry.Kind {
-		case "file":
-			summary.AffectedFileCount++
-		case "directory":
-			summary.AffectedDirCount++
-		case "symlink":
-			summary.AffectedSymlinkCount++
+
+	allInputs := append(append([]BoundedBridgePackageArchive(nil), depArchives...), BoundedBridgePackageArchive{
+		Package: expectedPkg, Architecture: expectedArch, Version: expectedVersion,
+		ArchiveSHA256: expectedArchiveSHA, ArchiveBytes: raw,
+	})
+	var unpinnedScripts []string
+	var unpinnedTriggers []string
+	for _, item := range allInputs {
+		if bridgeWitnessDigest(item.ArchiveBytes) != item.ArchiveSHA256 {
+			return empty, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "dependency archive bytes do not match pinned SHA-256: " + item.Package}, nil
 		}
-		if entry.IsConffile {
-			summary.ConffileCount++
+		parsed, refusal := parseBridgeDebArchive(item.ArchiveBytes, item.Package, item.Architecture, item.Version)
+		if refusal != nil {
+			return empty, refusal, nil
+		}
+		summary.ClosurePackages = append(summary.ClosurePackages, item.Package+"="+item.Version)
+		summary.DependencyCount += len(parsed.Depends) + len(parsed.PreDepends)
+		for _, entry := range parsed.Payload {
+			switch entry.Kind {
+			case "file":
+				summary.AffectedFileCount++
+			case "directory":
+				summary.AffectedDirCount++
+			case "symlink":
+				summary.AffectedSymlinkCount++
+			}
+			if entry.IsConffile {
+				summary.ConffileCount++
+			}
+		}
+		for _, s := range parsed.MaintainerScripts {
+			if _, ok := manifest.matchScript(item.Package, item.Version, s.Name, s.SHA256); ok {
+				summary.ConfinedScripts = append(summary.ConfinedScripts, item.Package+":"+s.Name)
+			} else {
+				summary.MaintainerScripts = append(summary.MaintainerScripts, s.Name)
+				unpinnedScripts = append(unpinnedScripts, item.Package+":"+s.Name)
+			}
+		}
+		if len(parsed.ServiceActions) > 0 {
+			summary.ServiceActions = append(summary.ServiceActions, parsed.ServiceActions...)
+		}
+		for _, line := range parsed.TriggerLines {
+			if _, ok := manifest.matchTrigger(BridgeEffectTrigger{Kind: "explicit", Trigger: line}, nil); ok {
+				summary.ConfinedTriggers = append(summary.ConfinedTriggers, "explicit:"+line)
+			} else {
+				summary.ExplicitTriggers = append(summary.ExplicitTriggers, line)
+				unpinnedTriggers = append(unpinnedTriggers, "explicit:"+line)
+			}
 		}
 	}
-	for _, s := range parsed.MaintainerScripts {
-		summary.MaintainerScripts = append(summary.MaintainerScripts, s.Name)
+	if manifest != nil {
+		for _, tr := range manifest.Triggers {
+			if tr.Kind == "file_interest" {
+				summary.ConfinedTriggers = append(summary.ConfinedTriggers, tr.OwnerPackage+":"+tr.Trigger)
+			}
+		}
 	}
-	if len(parsed.ServiceActions) > 0 {
-		summary.ServiceActions = append([]string(nil), parsed.ServiceActions...)
-	}
-	if len(parsed.TriggerLines) > 0 {
-		summary.ExplicitTriggers = append([]string(nil), parsed.TriggerLines...)
-	}
-	if len(summary.MaintainerScripts) > 0 {
+	if len(unpinnedScripts) > 0 {
 		return summary, &BridgeEffectPlanRefusal{
 			Code:   RefusalMaintainerScripts,
-			Reason: "package ships maintainer scripts requiring an audited confined script runtime",
-			Detail: summary.MaintainerScripts,
+			Reason: "package ships unpinned maintainer scripts requiring confined effect manifest approval",
+			Detail: unpinnedScripts,
 		}, nil
 	}
 	if len(summary.ServiceActions) > 0 {
@@ -895,11 +1063,11 @@ func InspectBridgeArchiveEffects(archivePath, expectedPkg, expectedArch, expecte
 			Detail: summary.ServiceActions,
 		}, nil
 	}
-	if len(summary.ExplicitTriggers) > 0 {
+	if len(unpinnedTriggers) > 0 {
 		return summary, &BridgeEffectPlanRefusal{
 			Code:   RefusalTransitiveTriggers,
-			Reason: "package declares explicit dpkg triggers requiring a reviewed trigger runtime",
-			Detail: summary.ExplicitTriggers,
+			Reason: "package declares unpinned explicit dpkg triggers requiring a reviewed trigger runtime",
+			Detail: unpinnedTriggers,
 		}, nil
 	}
 	return summary, nil, nil

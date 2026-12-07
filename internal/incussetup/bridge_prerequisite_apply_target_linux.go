@@ -309,6 +309,12 @@ func bridgeReadInstallRecord(root *os.File, name string) ([]byte, error) {
 
 func bridgeLaunchReviewedInstall(ctx context.Context, s BridgePrerequisiteApplyStatement, version string, worker bridgeDPKGWorkerArtifact,
 	archive *os.File, dir string, owner uint32, host func(context.Context) bool, proc *syscall.SysProcAttr, requireNamespaces bool) (after string, possible bool, resultErr error) {
+	return bridgeLaunchReviewedInstallWithClosure(ctx, s, version, worker, archive, nil, nil, dir, owner, host, proc, requireNamespaces)
+}
+
+func bridgeLaunchReviewedInstallWithClosure(ctx context.Context, s BridgePrerequisiteApplyStatement, version string, worker bridgeDPKGWorkerArtifact,
+	archive *os.File, confinedManifest *BridgeConfinedEffectManifest, depArchives []BoundedBridgePackageArchive,
+	dir string, owner uint32, host func(context.Context) bool, proc *syscall.SysProcAttr, requireNamespaces bool) (after string, possible bool, resultErr error) {
 	if ctx == nil || ctx.Err() != nil || host == nil || !bridgeDebianVersion(version) || archive == nil || proc == nil ||
 		(requireNamespaces && (owner != 0 || !bridgeWitnessProtectedDirectory(dir, owner))) {
 		return "", false, ErrBridgePrerequisiteEvidence
@@ -358,7 +364,7 @@ func bridgeLaunchReviewedInstall(ctx context.Context, s BridgePrerequisiteApplyS
 	if !matchedRoot() || !sameFrontend() || ctx.Err() != nil {
 		return "", false, ErrBridgePrerequisiteEvidence
 	}
-	child, err := bridgeSpawnInstallWorker(ctx, deadline, s, version, worker, archive, proc, requireNamespaces, func() bool {
+	child, err := bridgeSpawnInstallWorker(ctx, deadline, s, version, worker, archive, confinedManifest, depArchives, proc, requireNamespaces, func() bool {
 		return matchedRoot() && sameFrontend() && host(ctx)
 	})
 	if err != nil || !child {
@@ -413,13 +419,23 @@ func bridgeInspectInstallerDPKGState(ctx context.Context, files [6]*os.File) (ou
 }
 
 func bridgeSpawnInstallWorker(ctx context.Context, deadline time.Time, s BridgePrerequisiteApplyStatement,
-	version string, worker bridgeDPKGWorkerArtifact, archive *os.File, proc *syscall.SysProcAttr,
-	requireNamespaces bool, permit func() bool) (bool, error) {
+	version string, worker bridgeDPKGWorkerArtifact, archive *os.File,
+	confinedManifest *BridgeConfinedEffectManifest, depArchives []BoundedBridgePackageArchive,
+	proc *syscall.SysProcAttr, requireNamespaces bool, permit func() bool) (bool, error) {
 	executable, err := sealBridgeWitnessExecutable(worker)
 	if err != nil {
 		return false, err
 	}
 	defer executable.Close()
+	var closureFile *os.File
+	var closureSHA string
+	if confinedManifest != nil || len(depArchives) > 0 {
+		closureFile, closureSHA, err = sealBridgeWorkerClosureBundle(confinedManifest, depArchives)
+		if err != nil {
+			return false, err
+		}
+		defer closureFile.Close()
+	}
 	gateRead, gateWrite, err := os.Pipe()
 	if err != nil {
 		return false, err
@@ -441,10 +457,15 @@ func bridgeSpawnInstallWorker(ctx context.Context, deadline time.Time, s BridgeP
 		return false, ErrBridgePrerequisiteEvidence
 	}
 	args := []string{bridgeInstallArtifactName, bridgeInstallArtifactProtocol, s.AttemptSHA256, s.PlanSHA256, s.BeforeStatusSHA256, s.ArchiveSHA256, version}
+	files := []*os.File{null, null, null, executable, archive, gateRead, readyWrite}
+	if closureFile != nil {
+		args = append(args, closureSHA)
+		files = append(files, closureFile)
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	child, err := os.StartProcess("/proc/self/fd/3", args, &os.ProcAttr{Dir: "/", Env: []string{"LC_ALL=C", "LANG=C"},
-		Files: []*os.File{null, null, null, executable, archive, gateRead, readyWrite}, Sys: proc})
+		Files: files, Sys: proc})
 	if err != nil {
 		return false, err
 	}

@@ -36,7 +36,7 @@ type bridgeWorkerProgressRecord struct {
 // protocol (`garm-bridge-prerequisite-install/worker-v1`) spawned by
 // bridgeSpawnInstallWorker. It never invokes apt, dpkg, or a shell.
 func RunBridgeInstallWorker(args []string) error {
-	if os.Geteuid() != 0 || len(args) != 7 || args[1] != bridgeInstallArtifactProtocol {
+	if os.Geteuid() != 0 || (len(args) != 7 && len(args) != 8) || args[1] != bridgeInstallArtifactProtocol {
 		return ErrBridgePrerequisiteEvidence
 	}
 	attemptSHA, planSHA, beforeStatusSHA, archiveSHA, version := args[2], args[3], args[4], args[5], args[6]
@@ -44,6 +44,13 @@ func RunBridgeInstallWorker(args []string) error {
 		!bridgeCanonicalSHA256(beforeStatusSHA) || !bridgeCanonicalSHA256(archiveSHA) ||
 		!bridgeDebianVersion(version) {
 		return ErrBridgePrerequisiteEvidence
+	}
+	var closureSHA string
+	if len(args) == 8 {
+		closureSHA = args[7]
+		if !bridgeCanonicalSHA256(closureSHA) {
+			return ErrBridgePrerequisiteEvidence
+		}
 	}
 
 	// Step 1: Private mount namespace + fresh /proc handshake with parent.
@@ -82,22 +89,40 @@ func RunBridgeInstallWorker(args []string) error {
 		return err
 	}
 
+	// Optional Step 2b: Verify sealed read-only closure bundle (confined manifest +
+	// dependency .deb archives) on fd 7 when provisioned by capacity-bridge-target-owner.
+	var confinedManifest *BridgeConfinedEffectManifest
+	var depArchives []BoundedBridgePackageArchive
+	if closureSHA != "" {
+		closureFile := os.NewFile(7, "sealed-closure")
+		if closureFile == nil {
+			return ErrBridgePrerequisiteEvidence
+		}
+		defer closureFile.Close()
+		confinedManifest, depArchives, err = readSealedBridgeWorkerClosureBundle(closureFile, closureSHA)
+		if err != nil {
+			return err
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	_, refusal, err := ExecuteBoundedBridgePrerequisiteApply(ctx, BoundedBridgeApplyRequest{
-		RootFS:          "/",
-		OwnerUID:        0,
-		TargetID:        "local-target",
-		HostSHA256:      planSHA,
-		MachineIDSHA256: attemptSHA,
-		AttemptSHA256:   attemptSHA,
-		PlanSHA256:      planSHA,
-		BeforeStatusSHA: beforeStatusSHA,
-		ArchiveSHA256:   archiveSHA,
-		ArchiveBytes:    archiveBytes,
-		Package:         "dnsmasq-base",
-		Architecture:    "amd64",
-		Version:         version,
+		RootFS:             "/",
+		OwnerUID:           0,
+		TargetID:           "local-target",
+		HostSHA256:         planSHA,
+		MachineIDSHA256:    attemptSHA,
+		AttemptSHA256:      attemptSHA,
+		PlanSHA256:         planSHA,
+		BeforeStatusSHA:    beforeStatusSHA,
+		ArchiveSHA256:      archiveSHA,
+		ArchiveBytes:       archiveBytes,
+		DependencyArchives: depArchives,
+		ConfinedManifest:   confinedManifest,
+		Package:            "dnsmasq-base",
+		Architecture:       "amd64",
+		Version:            version,
 	})
 	if err != nil || refusal != nil {
 		if refusal != nil {
@@ -106,6 +131,99 @@ func RunBridgeInstallWorker(args []string) error {
 		return err
 	}
 	return nil
+}
+
+type bridgeWorkerClosureBundle struct {
+	Schema             string                        `json:"schema"`
+	ConfinedManifest   *BridgeConfinedEffectManifest `json:"confined_manifest,omitempty"`
+	DependencyArchives []BoundedBridgePackageArchive `json:"dependency_archives,omitempty"`
+}
+
+const bridgeWorkerClosureBundleSchema = "garm-bridge-worker-closure/v1"
+const bridgeWorkerClosureBundleMaxBytes = 64 << 20
+
+func sealBridgeWorkerClosureBundle(manifest *BridgeConfinedEffectManifest, deps []BoundedBridgePackageArchive) (*os.File, string, error) {
+	raw, err := json.Marshal(bridgeWorkerClosureBundle{
+		Schema:             bridgeWorkerClosureBundleSchema,
+		ConfinedManifest:   manifest,
+		DependencyArchives: deps,
+	})
+	if err != nil || len(raw) == 0 || len(raw) > bridgeWorkerClosureBundleMaxBytes {
+		return nil, "", ErrBridgePrerequisiteEvidence
+	}
+	writer, err := unix.MemfdCreate("garm-bridge-closure", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING|unix.MFD_NOEXEC_SEAL)
+	if err != nil {
+		return nil, "", err
+	}
+	defer unix.Close(writer)
+	for remaining := raw; len(remaining) > 0; {
+		n, writeErr := unix.Write(writer, remaining)
+		if writeErr != nil || n <= 0 || n > len(remaining) {
+			return nil, "", ErrBridgePrerequisiteEvidence
+		}
+		remaining = remaining[n:]
+	}
+	if _, err := unix.FcntlInt(uintptr(writer), unix.F_ADD_SEALS, bridgeDPKGWorkerRequestSeals); err != nil {
+		return nil, "", err
+	}
+	reader, err := unix.Open("/proc/self/fd/"+strconv.Itoa(writer), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, "", err
+	}
+	return os.NewFile(uintptr(reader), "sealed-closure"), bridgeWitnessDigest(raw), nil
+}
+
+func readSealedBridgeWorkerClosureBundle(f *os.File, expectedSHA string) (*BridgeConfinedEffectManifest, []BoundedBridgePackageArchive, error) {
+	if f == nil || !bridgeCanonicalSHA256(expectedSHA) {
+		return nil, nil, ErrBridgePrerequisiteEvidence
+	}
+	fd := int(f.Fd())
+	seals, err := unix.FcntlInt(uintptr(fd), unix.F_GET_SEALS, 0)
+	if err != nil || seals != bridgeDPKGWorkerRequestSeals {
+		return nil, nil, ErrBridgePrerequisiteEvidence
+	}
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Size <= 0 || st.Size > bridgeWorkerClosureBundleMaxBytes {
+		return nil, nil, ErrBridgePrerequisiteEvidence
+	}
+	raw := make([]byte, st.Size)
+	for off := int64(0); off < st.Size; {
+		n, err := f.ReadAt(raw[off:], off)
+		if n <= 0 || (err != nil && !errors.Is(err, io.EOF)) {
+			return nil, nil, ErrBridgePrerequisiteEvidence
+		}
+		off += int64(n)
+	}
+	if bridgeWitnessDigest(raw) != expectedSHA {
+		return nil, nil, ErrBridgePrerequisiteEvidence
+	}
+	var bundle bridgeWorkerClosureBundle
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&bundle); err != nil || dec.Decode(new(any)) != io.EOF || bundle.Schema != bridgeWorkerClosureBundleSchema {
+		return nil, nil, ErrBridgePrerequisiteEvidence
+	}
+	if len(bundle.DependencyArchives) > 16 {
+		return nil, nil, ErrBridgePrerequisiteEvidence
+	}
+	for _, dep := range bundle.DependencyArchives {
+		if dep.Package == "" || dep.Architecture != "amd64" || dep.Version == "" || !bridgeCanonicalSHA256(dep.ArchiveSHA256) ||
+			len(dep.ArchiveBytes) == 0 || bridgeWitnessDigest(dep.ArchiveBytes) != dep.ArchiveSHA256 {
+			return nil, nil, ErrBridgePrerequisiteEvidence
+		}
+	}
+	if bundle.ConfinedManifest != nil {
+		manifestRaw, err := json.Marshal(bundle.ConfinedManifest)
+		if err != nil {
+			return nil, nil, ErrBridgePrerequisiteEvidence
+		}
+		validated, err := DecodeBridgeConfinedEffectManifest(manifestRaw, bridgeWitnessDigest(manifestRaw))
+		if err != nil {
+			return nil, nil, ErrBridgePrerequisiteEvidence
+		}
+		bundle.ConfinedManifest = validated
+	}
+	return bundle.ConfinedManifest, bundle.DependencyArchives, nil
 }
 
 func readSealedBridgeWorkerArchive(f *os.File, expectedSHA string) ([]byte, error) {
@@ -133,21 +251,24 @@ func readSealedBridgeWorkerArchive(f *os.File, expectedSHA string) ([]byte, erro
 }
 
 type BoundedBridgeApplyRequest struct {
-	RootFS          string
-	OwnerUID        uint32
-	TargetID        string
-	HostSHA256      string
-	MachineIDSHA256 string
-	AttemptSHA256   string
-	PlanSHA256      string
-	BeforeStatusSHA string
-	ArchiveSHA256   string
-	ArchiveBytes    []byte
-	Package         string
-	Architecture    string
-	Version         string
-	// FailAfterStage is an optional test hook ("payload_staged") to simulate
-	// crash/disconnect/partial apply and verify durable hold semantics.
+	RootFS             string
+	OwnerUID           uint32
+	TargetID           string
+	HostSHA256         string
+	MachineIDSHA256    string
+	AttemptSHA256      string
+	PlanSHA256         string
+	BeforeStatusSHA    string
+	ArchiveSHA256      string
+	ArchiveBytes       []byte
+	DependencyArchives []BoundedBridgePackageArchive
+	ConfinedManifest   *BridgeConfinedEffectManifest
+	Package            string
+	Architecture       string
+	Version            string
+	// FailAfterStage is an optional test hook ("payload_staged", "scripts_applied",
+	// or "triggers_started") to simulate crash/disconnect/partial apply and verify
+	// durable hold semantics.
 	FailAfterStage string
 }
 
@@ -241,6 +362,8 @@ func ExecuteBoundedBridgePrerequisiteApply(ctx context.Context, req BoundedBridg
 		Version:              req.Version,
 		ArchiveSHA256:        req.ArchiveSHA256,
 		ArchiveBytes:         req.ArchiveBytes,
+		DependencyArchives:   req.DependencyArchives,
+		ConfinedManifest:     req.ConfinedManifest,
 		ExpectedBeforeStatus: req.BeforeStatusSHA,
 		BeforeStatusRaw:      statusRaw,
 		UpdatesEmpty:         updatesEmpty,
@@ -255,9 +378,29 @@ func ExecuteBoundedBridgePrerequisiteApply(ctx context.Context, req BoundedBridg
 		return empty, refusal, err
 	}
 
-	parsed, parseRefusal := parseBridgeDebArchive(req.ArchiveBytes, req.Package, req.Architecture, req.Version)
-	if parseRefusal != nil {
-		return empty, parseRefusal, nil
+	// Parse all archives scheduled for installation before journaling or writing anything.
+	archivesByPkg := make(map[string]BoundedBridgePackageArchive, len(req.DependencyArchives)+1)
+	for _, dep := range req.DependencyArchives {
+		archivesByPkg[dep.Package] = dep
+	}
+	archivesByPkg[req.Package] = BoundedBridgePackageArchive{
+		Package: req.Package, Architecture: req.Architecture, Version: req.Version,
+		ArchiveSHA256: req.ArchiveSHA256, ArchiveBytes: req.ArchiveBytes,
+	}
+	parsedByPkg := make(map[string]*parsedBridgeDeb, len(plan.ClosureSteps))
+	for _, step := range plan.ClosureSteps {
+		if step.Action != "install" {
+			continue
+		}
+		item, ok := archivesByPkg[step.Package]
+		if !ok {
+			return empty, nil, ErrBridgePrerequisiteEvidence
+		}
+		p, parseRefusal := parseBridgeDebArchive(item.ArchiveBytes, item.Package, item.Architecture, item.Version)
+		if parseRefusal != nil {
+			return empty, parseRefusal, nil
+		}
+		parsedByPkg[step.Package] = p
 	}
 
 	// Journal progress BEFORE first filesystem effect so crash/disconnect/reboot
@@ -284,91 +427,167 @@ func ExecuteBoundedBridgePrerequisiteApply(ctx context.Context, req BoundedBridg
 		return empty, nil, err
 	}
 
-	// Stage payload directories and regular files atomically.
-	var listLines []string
-	var md5Lines []string
-	for _, entry := range plan.AffectedPaths {
-		rel := strings.TrimPrefix(entry.Path, "/")
-		dest := filepath.Join(req.RootFS, filepath.FromSlash(rel))
-		modeVal, err := strconv.ParseUint(entry.Mode, 8, 32)
-		if err != nil {
-			return empty, nil, ErrBridgePrerequisiteEvidence
-		}
-		if entry.Kind == "directory" {
-			if err := os.MkdirAll(dest, os.FileMode(modeVal)); err != nil {
-				return empty, nil, err
-			}
-			listLines = append(listLines, entry.Path)
-			continue
-		}
-		if entry.Kind == "symlink" {
-			if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
-				return empty, nil, err
-			}
-			if _, err := os.Lstat(dest); err == nil {
-				return empty, nil, ErrBridgePrerequisiteEvidence
-			}
-			if err := os.Symlink(entry.LinkTarget, dest); err != nil {
-				return empty, nil, err
-			}
-			if err := syncDir(filepath.Dir(dest)); err != nil {
-				return empty, nil, err
-			}
-			listLines = append(listLines, entry.Path)
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
-			return empty, nil, err
-		}
-		body, ok := parsed.PayloadBytes[entry.Path]
-		if !ok {
-			return empty, nil, ErrBridgePrerequisiteEvidence
-		}
-		if err := atomicWriteFileExclusiveNew(dest, body, os.FileMode(modeVal)); err != nil {
-			return empty, nil, err
-		}
-		listLines = append(listLines, entry.Path)
-		md5Lines = append(md5Lines, fmt.Sprintf("%s  %s", entry.MD5, rel))
-	}
-
-	if err := writeProgress("payload_staged"); err != nil {
-		return empty, nil, err
-	}
-	if req.FailAfterStage == "payload_staged" {
-		// Deliberate partial-apply interruption: journal remains in updates/
-		// so subsequent inspections hold for review instead of blindly replaying.
-		return empty, nil, errors.New("simulated disconnect after payload_staged; durable hold retained")
-	}
-
-	// Write dpkg info metadata (.list and .md5sums).
 	infoDir := filepath.Join(dpkgDir, "info")
 	if err := os.MkdirAll(infoDir, 0755); err != nil {
 		return empty, nil, err
 	}
-	listData := []byte(strings.Join(listLines, "\n") + "\n")
-	if err := atomicWriteFile(filepath.Join(infoDir, req.Package+".list"), listData, 0644); err != nil {
-		return empty, nil, err
-	}
-	md5Data := []byte(strings.Join(md5Lines, "\n") + "\n")
-	if err := atomicWriteFile(filepath.Join(infoDir, req.Package+".md5sums"), md5Data, 0644); err != nil {
-		return empty, nil, err
-	}
+	currentStatus := bytes.Clone(statusRaw)
 
-	// Commit updated /var/lib/dpkg/status atomically.
-	newStanza := buildInstalledStatusStanza(parsed.ControlStanza)
-	var nextStatus bytes.Buffer
-	trimmedBefore := bytes.TrimRight(statusRaw, "\n")
-	if len(trimmedBefore) > 0 {
-		nextStatus.Write(trimmedBefore)
+	// Install each planned closure package in topological order (missing dependencies first, root last).
+	for _, step := range plan.ClosureSteps {
+		if step.Action != "install" {
+			continue
+		}
+		parsed := parsedByPkg[step.Package]
+		if parsed == nil {
+			return empty, nil, ErrBridgePrerequisiteEvidence
+		}
+		if err := writeProgress("payload_staging:" + step.Package); err != nil {
+			return empty, nil, err
+		}
+		var listLines []string
+		var md5Lines []string
+		for _, entry := range step.AffectedPaths {
+			rel := strings.TrimPrefix(entry.Path, "/")
+			dest := filepath.Join(req.RootFS, filepath.FromSlash(rel))
+			modeVal, err := strconv.ParseUint(entry.Mode, 8, 32)
+			if err != nil {
+				return empty, nil, ErrBridgePrerequisiteEvidence
+			}
+			if entry.Kind == "directory" {
+				if err := os.MkdirAll(dest, os.FileMode(modeVal)); err != nil {
+					return empty, nil, err
+				}
+				listLines = append(listLines, entry.Path)
+				continue
+			}
+			if entry.Kind == "symlink" {
+				if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+					return empty, nil, err
+				}
+				if _, err := os.Lstat(dest); err == nil {
+					return empty, nil, ErrBridgePrerequisiteEvidence
+				}
+				if err := os.Symlink(entry.LinkTarget, dest); err != nil {
+					return empty, nil, err
+				}
+				if err := syncDir(filepath.Dir(dest)); err != nil {
+					return empty, nil, err
+				}
+				listLines = append(listLines, entry.Path)
+				continue
+			}
+			if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+				return empty, nil, err
+			}
+			body, ok := parsed.PayloadBytes[entry.Path]
+			if !ok {
+				return empty, nil, ErrBridgePrerequisiteEvidence
+			}
+			if err := atomicWriteFileExclusiveNew(dest, body, os.FileMode(modeVal)); err != nil {
+				return empty, nil, err
+			}
+			listLines = append(listLines, entry.Path)
+			md5Lines = append(md5Lines, fmt.Sprintf("%s  %s", entry.MD5, rel))
+		}
+
+		if err := writeProgress("payload_staged:" + step.Package); err != nil {
+			return empty, nil, err
+		}
+		if req.FailAfterStage == "payload_staged" {
+			return empty, nil, errors.New("simulated disconnect after payload_staged; durable hold retained")
+		}
+
+		// Execute audited, SHA-256-pinned confined declarative script actions (zero shell/adduser).
+		for _, scriptPolicy := range step.ConfinedScripts {
+			for _, action := range scriptPolicy.Actions {
+				if err := executeConfinedScriptAction(req.RootFS, req.OwnerUID, action); err != nil {
+					return empty, nil, err
+				}
+			}
+		}
+		if len(step.ConfinedScripts) > 0 {
+			if err := writeProgress("scripts_applied:" + step.Package); err != nil {
+				return empty, nil, err
+			}
+			if req.FailAfterStage == "scripts_applied" {
+				return empty, nil, errors.New("simulated disconnect after scripts_applied; durable hold retained")
+			}
+		}
+
+		// Write dpkg info metadata (.list and .md5sums).
+		listData := []byte(strings.Join(listLines, "\n") + "\n")
+		if err := atomicWriteFile(filepath.Join(infoDir, step.Package+".list"), listData, 0644); err != nil {
+			return empty, nil, err
+		}
+		md5Data := []byte(strings.Join(md5Lines, "\n") + "\n")
+		if err := atomicWriteFile(filepath.Join(infoDir, step.Package+".md5sums"), md5Data, 0644); err != nil {
+			return empty, nil, err
+		}
+
+		// Commit updated /var/lib/dpkg/status atomically with Debian '\n\n' terminator.
+		newStanza := buildInstalledStatusStanza(parsed.ControlStanza)
+		var nextStatus bytes.Buffer
+		trimmedBefore := bytes.TrimRight(currentStatus, "\n")
+		if len(trimmedBefore) > 0 {
+			nextStatus.Write(trimmedBefore)
+			nextStatus.WriteString("\n\n")
+		}
+		nextStatus.WriteString(newStanza)
 		nextStatus.WriteString("\n\n")
-	}
-	nextStatus.WriteString(newStanza)
-	nextStatus.WriteString("\n\n")
-	if err := atomicWriteFile(filepath.Join(dpkgDir, "status"), nextStatus.Bytes(), 0644); err != nil {
-		return empty, nil, err
+		currentStatus = nextStatus.Bytes()
+		if err := atomicWriteFile(filepath.Join(dpkgDir, "status"), currentStatus, 0644); err != nil {
+			return empty, nil, err
+		}
+		if err := writeProgress("status_committed:" + step.Package); err != nil {
+			return empty, nil, err
+		}
 	}
 
-	// Clean up durable in-progress journal marker only after status commit succeeded.
+	// Execute manifest-pinned confined trigger tools (e.g. verified /usr/bin/mandb fd).
+	if len(plan.ConfinedTriggers) > 0 {
+		if err := writeProgress("triggers_started"); err != nil {
+			return empty, nil, err
+		}
+		if req.FailAfterStage == "triggers_started" {
+			return empty, nil, errors.New("simulated disconnect after triggers_started; durable hold retained")
+		}
+		for _, trigPolicy := range plan.ConfinedTriggers {
+			if err := verifyAndExecutePinnedTriggerTool(ctx, req.RootFS, req.OwnerUID, trigPolicy); err != nil {
+				return empty, nil, err
+			}
+		}
+		if err := writeProgress("triggers_completed"); err != nil {
+			return empty, nil, err
+		}
+	}
+
+	// Verify poststate under still-held locks BEFORE removing the durable journal marker.
+	afterRaw, err := readOptionalDPKGFile(dpkgDir, "status", 16<<20, true)
+	if err != nil {
+		return empty, nil, err
+	}
+	unincorpAfter, err := readOptionalDPKGFile(filepath.Join(dpkgDir, "triggers"), "Unincorp", 1<<20, false)
+	if err != nil || len(unincorpAfter) != 0 {
+		return empty, nil, ErrBridgePrerequisiteEvidence
+	}
+	afterDigest := sha256.Sum256(afterRaw)
+	afterHex := hex.EncodeToString(afterDigest[:])
+	installedAfter := parseInstalledPackages(afterRaw)
+	for _, step := range plan.ClosureSteps {
+		if step.Action != "install" {
+			continue
+		}
+		rec, ok := installedAfter[step.Package]
+		if !ok || !rec.installed || rec.version != step.Version {
+			return empty, nil, ErrBridgePrerequisiteEvidence
+		}
+	}
+	if afterHex == req.BeforeStatusSHA {
+		return empty, nil, ErrBridgePrerequisiteEvidence
+	}
+
+	// Clean up durable in-progress journal marker only after full poststate verification succeeded.
 	if err := os.Remove(journalPath); err != nil {
 		return empty, nil, err
 	}
@@ -376,18 +595,6 @@ func ExecuteBoundedBridgePrerequisiteApply(ctx context.Context, req BoundedBridg
 		return empty, nil, err
 	}
 
-	// Verify poststate under the still-held locks.
-	afterRaw, err := readOptionalDPKGFile(dpkgDir, "status", 16<<20, true)
-	if err != nil {
-		return empty, nil, err
-	}
-	afterDigest := sha256.Sum256(afterRaw)
-	afterHex := hex.EncodeToString(afterDigest[:])
-	installedAfter := parseInstalledPackages(afterRaw)
-	rec, ok := installedAfter[req.Package]
-	if !ok || !rec.installed || rec.version != req.Version || afterHex == req.BeforeStatusSHA {
-		return empty, nil, ErrBridgePrerequisiteEvidence
-	}
 	return BoundedBridgeApplyOutcome{
 		EffectPlan:        plan,
 		AfterStatusSHA256: afterHex,
