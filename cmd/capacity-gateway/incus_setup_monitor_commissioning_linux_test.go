@@ -4,12 +4,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -177,5 +179,182 @@ func TestIncusSetupMonitorIncusAnchorBindsActualLeafBytes(t *testing.T) {
 		if exactMonitorIncusTLSAnchor(bad, old.Raw) {
 			t.Fatal("same-key replacement or unverified actual certificate accepted")
 		}
+	}
+}
+
+func TestIncusSetupMonitorObserverStatesAdoptionAndRevocation(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	store := managementStore(t)
+	if err := store.InitializeGuidedOnboarding(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InitializeTier2MonitorAdoptions(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	pin := func(ch string) string { return strings.Repeat(ch, 64) }
+	bootID := "704c99fe-b941-4ab5-8255-8563e6eac2d6"
+	machineSHA := pin("a")
+	collectorSHA := pin("b")
+
+	// Seed an approved connection in SQLite.
+	conn, err := store.PutConnection(ctx, admission.Connection{
+		ID: "conn-mon", Endpoint: "https://10.40.0.5:8443", Project: "proj-mon",
+		CredentialRef: "cred-mon", ServerKeySHA256: pin("1"),
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err = store.TransitionConnection(ctx, conn.ID, conn.Revision, "approved", conn.ServerKeySHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Populate a minimal observer harness directly exercising all monitor states.
+	scope := enrolledmonitoring.Tier2CommissioningScope{
+		SetupTargetID:         "target-mon-1",
+		MachineIDSHA256:       machineSHA,
+		ConnectedEnrollmentID: pin("c"),
+		Enrollment: enrolledmonitoring.Enrollment{
+			HostID:                "host-mon-1",
+			ReviewID:              "11111111-2222-4333-8444-555555555555",
+			ReviewRevision:        pin("2"),
+			ConnectionID:          conn.ID,
+			ConnectionRevision:    conn.Revision,
+			OriginSHA256:          pin("3"),
+			ScopeSHA256:           pin("4"),
+			DaemonSPKISHA256:      pin("1"),
+			IncusClientSPKISHA256: pin("5"),
+		},
+		Observer: enrolledmonitoring.Observer{
+			BootID:           bootID,
+			Role:             enrolledmonitoring.PressureObserverRole,
+			Mode:             enrolledmonitoring.PressureObserverMode,
+			ServerSPKISHA256: pin("6"),
+			ClientSPKISHA256: pin("7"),
+		},
+	}
+	prepared := incusSetupMonitorPrepared{
+		evidence: enrolledmonitoring.Tier2CommissioningEvidence{
+			Scope:     scope,
+			NotBefore: now.Add(-time.Minute),
+			Expires:   now.Add(time.Hour),
+		},
+	}
+
+	makeObserver := func(inv incussetup.Tier2MonitorInventory, invErr error, rosterAbsent bool, sampleAt time.Time, sampleErr error) *incusSetupMonitorObserver {
+		o := &incusSetupMonitorObserver{
+			commissioning: &incusSetupMonitorCommissioning{targetID: "target-mon-1"},
+			cfg: incusSetupMonitorConfig{
+				CollectorArtifactSHA256: collectorSHA,
+				RosterAbsent:            rosterAbsent,
+			},
+			prepareFn: func(context.Context) (incusSetupMonitorPrepared, error) {
+				return prepared, nil
+			},
+			inventoryFn: func(context.Context, incussetup.Tier2MonitorTarget) (incussetup.Tier2MonitorInventory, error) {
+				return inv, invErr
+			},
+			pressureFn: func(_ context.Context, _ incusSetupMonitorPrepared, opt enrolledmonitoring.OptIn) (enrolledmonitoring.Observer, time.Time, error) {
+				return opt.Observer, sampleAt, sampleErr
+			},
+		}
+		return o
+	}
+
+	baseInv := incussetup.Tier2MonitorInventory{
+		HostID:          scope.Enrollment.HostID,
+		MachineIDSHA256: machineSHA,
+		BootID:          bootID,
+		Collector:       incussetup.Tier2PressureCollector,
+		ArtifactSHA256:  collectorSHA,
+		Activation:      incussetup.Tier2MonitorFixedSSH,
+		ObservedAt:      time.Now(),
+		Complete:        true,
+		Installed:       true,
+		ActivationKnown: true,
+		Active:          true,
+	}
+
+	cases := []struct {
+		name         string
+		inv          incussetup.Tier2MonitorInventory
+		invErr       error
+		rosterAbsent bool
+		sampleAt     time.Time
+		sampleErr    error
+		wantState    incussetup.Tier2MonitorState
+	}{
+		{
+			name: "confirmed_absent",
+			inv: incussetup.Tier2MonitorInventory{
+				HostID: scope.Enrollment.HostID, MachineIDSHA256: machineSHA, BootID: bootID,
+				Collector: incussetup.Tier2PressureCollector, Activation: incussetup.Tier2MonitorFixedSSH,
+				ObservedAt: time.Now(), Complete: true, Installed: false,
+			},
+			wantState: incussetup.Tier2MonitorAbsent,
+		},
+		{
+			name:         "installed_not_enrolled",
+			inv:          baseInv,
+			rosterAbsent: true,
+			wantState:    incussetup.Tier2MonitorNotEnrolled,
+		},
+		{
+			name: "installed_inactive",
+			inv: func() incussetup.Tier2MonitorInventory {
+				v := baseInv
+				v.Active = false
+				return v
+			}(),
+			wantState: incussetup.Tier2MonitorInactive,
+		},
+		{
+			name:      "stale",
+			inv:       baseInv,
+			sampleAt:  time.Now().Add(-5 * time.Minute),
+			wantState: incussetup.Tier2MonitorStale,
+		},
+		{
+			name:      "healthy_ready",
+			inv:       baseInv,
+			sampleAt:  time.Now(),
+			wantState: incussetup.Tier2MonitorReady,
+		},
+		{
+			name: "mismatch_artifact",
+			inv: func() incussetup.Tier2MonitorInventory {
+				v := baseInv
+				v.ArtifactSHA256 = pin("f")
+				return v
+			}(),
+			sampleAt:  time.Now(),
+			wantState: incussetup.Tier2MonitorMismatch,
+		},
+		{
+			name: "mismatch_replaced_boot",
+			inv: func() incussetup.Tier2MonitorInventory {
+				v := baseInv
+				v.BootID = "99999999-b941-4ab5-8255-8563e6eac2d6"
+				return v
+			}(),
+			sampleAt:  time.Now(),
+			wantState: incussetup.Tier2MonitorMismatch,
+		},
+		{
+			name:      "unknown_probe_error",
+			invErr:    enrolledmonitoring.ErrUnavailable,
+			wantState: incussetup.Tier2MonitorUnknown,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			obs := makeObserver(tc.inv, tc.invErr, tc.rosterAbsent, tc.sampleAt, tc.sampleErr)
+			got := obs.observe(ctx, "target-mon-1", incussetup.Target{}, incussetup.Report{})
+			if got.State != tc.wantState {
+				t.Fatalf("state=%q want=%q (%+v)", got.State, tc.wantState, got)
+			}
+		})
 	}
 }

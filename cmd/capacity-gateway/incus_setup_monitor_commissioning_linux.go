@@ -418,3 +418,257 @@ func (g *incusSetupMonitorCommissioning) prepare(ctx context.Context) (incusSetu
 	}
 	return after, nil
 }
+
+// incusSetupMonitorConfig is an optional, default-off commissioning block
+// binding Add Server monitor inspection and adoption to the existing observer
+// TLS listener (/internal/v1/tier2/held-monitor-timestamp) and the fixed
+// restricted monitor inventory probe. It never reuses dashboard, writer, or
+// setup/admin credentials, and never starts a second sampler.
+type incusSetupMonitorConfig struct {
+	Commissioning               incusSetupMonitorCommissioningFiles `json:"commissioning"`
+	TimestampListenerAddress    string                              `json:"timestamp_listener_address"`
+	TimestampListenerServerName string                              `json:"timestamp_listener_server_name"`
+	CollectorArtifactSHA256     string                              `json:"collector_artifact_sha256"`
+	ProbeReceiptFile            string                              `json:"probe_receipt_file"`
+	ProbeReceiptSHA256          string                              `json:"probe_receipt_sha256"`
+	ProbeCredentialAlias        string                              `json:"probe_credential_alias"`
+	RosterAbsent                bool                                `json:"roster_absent,omitempty"`
+}
+
+type incusSetupMonitorObserver struct {
+	commissioning *incusSetupMonitorCommissioning
+	cfg           incusSetupMonitorConfig
+	probeHostSHA  string
+	probePolicy   incussetup.Tier2MonitorProbePolicy
+	signer        func(context.Context) (ssh.Signer, error)
+	// Optional seams for offline composition tests; default to real transports.
+	inventoryFn func(context.Context, incussetup.Tier2MonitorTarget) (incussetup.Tier2MonitorInventory, error)
+	prepareFn   func(context.Context) (incusSetupMonitorPrepared, error)
+	pressureFn  func(context.Context, incusSetupMonitorPrepared, enrolledmonitoring.OptIn) (enrolledmonitoring.Observer, time.Time, error)
+}
+
+func newIncusSetupMonitorObserver(cfg incusSetupMonitorConfig, clean incusSetupCleanBaselineSource,
+	id, profile string, target incussetup.Target, anchor *setupAnchorSource, db *admission.SQLiteStore,
+	dynamic map[string]onboardingProfileConfiguration, restrictedKey ssh.Signer,
+	resolveRestricted func(context.Context) (ssh.Signer, error),
+) (*incusSetupMonitorObserver, error) {
+	if restrictedKey == nil || restrictedKey.PublicKey().Type() != ssh.KeyAlgoED25519 || resolveRestricted == nil ||
+		!observerDashboardTLSPeerPin(cfg.CollectorArtifactSHA256) || !observerDashboardTLSPeerPin(cfg.ProbeReceiptSHA256) ||
+		!validMonitorCommissioningPath(cfg.ProbeReceiptFile) ||
+		cfg.TimestampListenerAddress == "" || !incusMonitorTLSName.MatchString(cfg.TimestampListenerServerName) {
+		return nil, adminview.ErrConfiguration
+	}
+	probeHostSHA, ok := target.Tier2MonitorProbeHostSHA256(id, ssh.FingerprintSHA256(restrictedKey.PublicKey()))
+	if !ok {
+		return nil, adminview.ErrConfiguration
+	}
+	commissioning, err := newIncusSetupMonitorCommissioning(cfg.Commissioning, clean, id, profile, target, anchor, db, dynamic)
+	if err != nil {
+		return nil, err
+	}
+	policy := incussetup.Tier2MonitorProbePolicy{ReceiptSHA256: cfg.ProbeReceiptSHA256}
+	if !policy.Valid() {
+		return nil, adminview.ErrConfiguration
+	}
+	o := &incusSetupMonitorObserver{
+		commissioning: commissioning,
+		cfg:           cfg,
+		probeHostSHA:  probeHostSHA,
+		probePolicy:   policy,
+		signer:        resolveRestricted,
+	}
+	o.prepareFn = commissioning.prepare
+	o.inventoryFn = o.probeRemoteInventory
+	o.pressureFn = o.queryHeldTimestamp
+	return o, nil
+}
+
+func (o *incusSetupMonitorObserver) probeReceiptCurrent(now time.Time) bool {
+	raw, err := securefiles.Read(o.cfg.ProbeReceiptFile, 8192)
+	if err != nil || fmtMonitorDigest(raw) != o.cfg.ProbeReceiptSHA256 {
+		return false
+	}
+	var rec struct {
+		Protocol         string `json:"protocol"`
+		Profile          string `json:"profile"`
+		Enabled          bool   `json:"enabled"`
+		TargetID         string `json:"target_id"`
+		TargetHostSHA256 string `json:"target_host_sha256"`
+		ExpiresUnixMS    int64  `json:"expires_unix_ms"`
+	}
+	if json.Unmarshal(raw, &rec) != nil || !rec.Enabled ||
+		rec.Protocol != "garm-tier2-monitor-inspect/v1" || rec.Profile != "garm-tier2-monitor-inventory-linux/v1" ||
+		rec.TargetID != o.commissioning.targetID || rec.TargetHostSHA256 != o.probeHostSHA ||
+		rec.ExpiresUnixMS <= now.UnixMilli() {
+		return false
+	}
+	return true
+}
+
+func (o *incusSetupMonitorObserver) probeRemoteInventory(ctx context.Context, monTarget incussetup.Tier2MonitorTarget) (incussetup.Tier2MonitorInventory, error) {
+	if !o.probeReceiptCurrent(time.Now()) {
+		return incussetup.Tier2MonitorInventory{}, enrolledmonitoring.ErrUnavailable
+	}
+	key, err := o.signer(ctx)
+	if err != nil || key == nil {
+		return incussetup.Tier2MonitorInventory{}, enrolledmonitoring.ErrUnavailable
+	}
+	return o.commissioning.target.InspectTier2MonitorWithSSHProbeGuarded(ctx, key, o.commissioning.targetID, monTarget, o.probePolicy, func(scope context.Context) bool {
+		return scope != nil && scope.Err() == nil && o.probeReceiptCurrent(time.Now())
+	})
+}
+
+type incusSetupMonitorAuthority struct {
+	prepare  func(context.Context) (incusSetupMonitorPrepared, error)
+	expected enrolledmonitoring.Tier2CommissioningScope
+}
+
+func (a incusSetupMonitorAuthority) Current(ctx context.Context, host string) (enrolledmonitoring.Review, error) {
+	p, err := a.prepare(ctx)
+	if err != nil || p.evidence.Scope != a.expected || p.evidence.Scope.Enrollment.HostID != host {
+		return enrolledmonitoring.Review{}, enrolledmonitoring.ErrUnavailable
+	}
+	now := time.Now()
+	return enrolledmonitoring.Review{
+		Allowed:    true,
+		Generation: p.evidence.Scope.SiteEpoch,
+		Enrollment: p.evidence.Scope.Enrollment,
+		Observer:   p.evidence.Scope.Observer,
+		IncusAt:    now,
+		ObserverAt: now,
+	}, nil
+}
+
+func (o *incusSetupMonitorObserver) queryHeldTimestamp(ctx context.Context, prepared incusSetupMonitorPrepared, opt enrolledmonitoring.OptIn) (enrolledmonitoring.Observer, time.Time, error) {
+	s := prepared.evidence.Scope
+	client, err := newIncusMonitorTLSClient(incusMonitorTLSRoute{
+		address:    o.cfg.TimestampListenerAddress,
+		serverName: o.cfg.TimestampListenerServerName,
+		clientPin:  s.TimestampClientSPKISHA256,
+		serverPin:  s.TimestampServerSPKISHA256,
+		approved:   opt,
+		authority:  incusSetupMonitorAuthority{prepare: o.prepareFn, expected: s},
+	}, prepared.timestampTLS)
+	if err != nil {
+		return enrolledmonitoring.Observer{}, time.Time{}, err
+	}
+	return client.livePressure(ctx, opt)
+}
+
+func (o *incusSetupMonitorObserver) observe(ctx context.Context, id string, _ incussetup.Target, _ incussetup.Report) incussetup.Tier2MonitorReview {
+	unknown := incussetup.Tier2MonitorReview{State: incussetup.Tier2MonitorUnknown, NextAction: "verify_evidence"}
+	if o == nil || ctx == nil || ctx.Err() != nil || id != o.commissioning.targetID {
+		return unknown
+	}
+	now := time.Now()
+	prepared, prepErr := o.prepareFn(ctx)
+
+	var monTarget incussetup.Tier2MonitorTarget
+	if prepErr == nil {
+		s := prepared.evidence.Scope
+		monTarget = incussetup.Tier2MonitorTarget{
+			HostID:          s.Enrollment.HostID,
+			MachineIDSHA256: s.MachineIDSHA256,
+			BootID:          s.Observer.BootID,
+			Collector:       incussetup.Tier2PressureCollector,
+			ArtifactSHA256:  o.cfg.CollectorArtifactSHA256,
+			Activation:      incussetup.Tier2MonitorFixedSSH,
+			Enrollment:      s.Enrollment,
+		}
+	} else {
+		// When the host is not yet enrolled in the active Tier 3 pressure
+		// roster (or roster is explicitly absent), still allow confirmed
+		// absence / installed_inactive / installed_not_enrolled / mismatch
+		// classification bound to the current clean baseline identity.
+		baseline, err := o.commissioning.clean.loadFor(now, o.commissioning.targetID, o.commissioning.target)
+		if err != nil {
+			return unknown
+		}
+		monTarget = incussetup.Tier2MonitorTarget{
+			HostID:          id,
+			MachineIDSHA256: baseline.MachineIDSHA256,
+			BootID:          baseline.BootID,
+			Collector:       incussetup.Tier2PressureCollector,
+			ArtifactSHA256:  o.cfg.CollectorArtifactSHA256,
+			Activation:      incussetup.Tier2MonitorFixedSSH,
+		}
+	}
+
+	sources := incussetup.Tier2MonitorSources{
+		Inventory: o.inventoryFn,
+		Roster: func(scope context.Context, target incussetup.Tier2MonitorTarget) (incussetup.Tier2MonitorRoster, error) {
+			if o.cfg.RosterAbsent {
+				return incussetup.Tier2MonitorRoster{CheckedAt: time.Now(), Absent: true}, nil
+			}
+			cur, err := o.prepareFn(scope)
+			if err != nil {
+				return incussetup.Tier2MonitorRoster{}, err
+			}
+			// If an active adoption exists for this host, ensure the current
+			// commissioning/enrollment matches it; a replaced host cannot
+			// answer for an already-adopted original identity.
+			if o.commissioning.store != nil {
+				if adopted, found, err := o.commissioning.store.ActiveTier2MonitorAdoption(scope, cur.evidence.Scope.Enrollment.HostID); err != nil {
+					return incussetup.Tier2MonitorRoster{}, err
+				} else if found {
+					s := cur.evidence.Scope
+					if adopted.ConnectedEnrollmentID != s.ConnectedEnrollmentID ||
+						adopted.MachineIDSHA256 != s.MachineIDSHA256 ||
+						adopted.BootID != s.Observer.BootID ||
+						adopted.ArtifactSHA256 != o.cfg.CollectorArtifactSHA256 ||
+						adopted.ObserverServerSPKISHA != s.Observer.ServerSPKISHA256 ||
+						adopted.ObserverClientSPKISHA != s.Observer.ClientSPKISHA256 {
+						return incussetup.Tier2MonitorRoster{
+							CheckedAt: time.Now(),
+							OptIn: enrolledmonitoring.OptIn{
+								Enabled:    true,
+								Enrollment: enrolledmonitoring.Enrollment{HostID: adopted.HostID},
+								Observer:   enrolledmonitoring.Observer{BootID: adopted.BootID, Role: enrolledmonitoring.PressureObserverRole, Mode: enrolledmonitoring.PressureObserverMode},
+							},
+						}, nil
+					}
+				}
+			}
+			return incussetup.Tier2MonitorRoster{
+				CheckedAt: time.Now(),
+				OptIn: enrolledmonitoring.OptIn{
+					Enabled:    true,
+					Enrollment: cur.evidence.Scope.Enrollment,
+					Observer:   cur.evidence.Scope.Observer,
+				},
+			}, nil
+		},
+		LivePressure: func(scope context.Context, opt enrolledmonitoring.OptIn) (enrolledmonitoring.Observer, time.Time, error) {
+			cur, err := o.prepareFn(scope)
+			if err != nil {
+				return enrolledmonitoring.Observer{}, time.Time{}, err
+			}
+			return o.pressureFn(scope, cur, opt)
+		},
+	}
+
+	review := incussetup.InspectTier2Monitor(ctx, monTarget, sources)
+	if review.State == incussetup.Tier2MonitorReady && prepErr == nil && o.commissioning.store != nil {
+		s := prepared.evidence.Scope
+		_, err := o.commissioning.store.RecordTier2MonitorAdoption(ctx, admission.Tier2MonitorAdoption{
+			HostID:                s.Enrollment.HostID,
+			ConnectedEnrollmentID: s.ConnectedEnrollmentID,
+			MachineIDSHA256:       s.MachineIDSHA256,
+			BootID:                s.Observer.BootID,
+			Collector:             incussetup.Tier2PressureCollector,
+			ArtifactSHA256:        o.cfg.CollectorArtifactSHA256,
+			ObserverServerSPKISHA: s.Observer.ServerSPKISHA256,
+			ObserverClientSPKISHA: s.Observer.ClientSPKISHA256,
+		})
+		if err != nil {
+			// Identity conflict or revoked enrollment during adoption downgrades to mismatch.
+			return incussetup.Tier2MonitorReview{
+				State:      incussetup.Tier2MonitorMismatch,
+				NextAction: "review_ownership",
+				Activation: incussetup.Tier2MonitorFixedSSH,
+			}
+		}
+		review.Adopted = true
+	}
+	return review
+}

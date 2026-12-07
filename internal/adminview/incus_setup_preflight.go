@@ -20,6 +20,7 @@ type incusSetupPreflightStep struct {
 	ConfiguredDriver string                                `json:"configured_driver,omitempty"`
 	RequestedDriver  string                                `json:"requested_driver,omitempty"`
 	Activation       string                                `json:"activation,omitempty"`
+	Adopted          bool                                  `json:"adopted,omitempty"`
 	ConfiguredZFS    *incussetup.Tier2ConfiguredZFSSource  `json:"configured_zfs,omitempty"`
 	PassiveStorage   *incussetup.Tier2StorageProbeEvidence `json:"passive_storage,omitempty"`
 	ArtifactHint     *incussetup.ResourceMonitorHint       `json:"artifact_hint,omitempty"`
@@ -137,6 +138,7 @@ func projectIncusSetupMonitor(r incussetup.Tier2MonitorReview) (incusSetupPrefli
 	}
 	return incusSetupPreflightStep{
 		State: string(r.State), ReasonCode: string(r.State), NextAction: next, Activation: string(r.Activation),
+		Adopted: r.State == incussetup.Tier2MonitorReady && r.Adopted,
 	}, true
 }
 

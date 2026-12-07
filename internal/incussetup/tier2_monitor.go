@@ -37,6 +37,7 @@ type Tier2MonitorReview struct {
 	State      Tier2MonitorState      `json:"state"`
 	NextAction Tier2MonitorAction     `json:"next_action"`
 	Activation Tier2MonitorActivation `json:"activation,omitempty"`
+	Adopted    bool                   `json:"adopted,omitempty"`
 }
 
 func tier2MonitorResult(state Tier2MonitorState, activation Tier2MonitorActivation) Tier2MonitorReview {

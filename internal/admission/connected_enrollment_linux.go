@@ -372,6 +372,9 @@ func (s *SQLiteStore) revokeConnectedHostTx(tx *sql.Tx, connectionID string) err
 	if _, err := tx.Exec("UPDATE onboarding_connection_enrollments SET revoked_at=? WHERE id=?", now.Format(time.RFC3339Nano), id); err != nil {
 		return err
 	}
+	if err := revokeMonitorAdoptionTx(tx, hostID, id, now); err != nil {
+		return err
+	}
 	return sqliteAudit(tx, "onboarding_connected_host_revoked", id, now)
 }
 

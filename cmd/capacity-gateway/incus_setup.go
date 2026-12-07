@@ -45,6 +45,11 @@ type incusSetupEntry struct {
 	// (distinct from pristine v1 and from the inert legacy flag above).
 	PreparedConfiguredCommissioning *incusSetupPreparedCommissioningConfig `json:"prepared_configured_commissioning,omitempty"`
 
+	// Optional, default-off commissioned monitor onboarding/adoption binding
+	// using the existing observer TLS listener's timestamp-only role and the
+	// fixed restricted monitor inventory probe.
+	MonitorCommissioning *incusSetupMonitorConfig `json:"monitor_commissioning,omitempty"`
+
 	// This optional independently pinned file selects only the no-package
 	// initialization of a positively attested prepared clean baseline.
 	CleanBaseline *incusSetupCleanBaselineSource `json:"clean_baseline,omitempty"`
@@ -260,6 +265,31 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 				return nil, "", err
 			}
 			configured.ObservePreparedConfigured = observer.observe
+		}
+		if entry.MonitorCommissioning != nil {
+			mcfg := *entry.MonitorCommissioning
+			if clean == nil || anchor == nil || store == nil || entry.Profile == "" || a.IncusOnboarding == nil ||
+				len(a.IncusOnboarding.Targets) == 0 ||
+				!admission.ValidOnboardingProfileID(mcfg.ProbeCredentialAlias) ||
+				mcfg.ProbeCredentialAlias == entry.Alias ||
+				(entry.PreparedConfiguredCommissioning != nil && mcfg.ProbeCredentialAlias == entry.PreparedConfiguredCommissioning.RestrictedCredentialAlias) {
+				return nil, "", adminview.ErrConfiguration
+			}
+			probeKey, err := resolve(context.Background(), mcfg.ProbeCredentialAlias)
+			if err != nil || probeKey == nil || probeKey.PublicKey().Type() != ssh.KeyAlgoED25519 {
+				return nil, "", adminview.ErrConfiguration
+			}
+			probeFP := ssh.FingerprintSHA256(probeKey.PublicKey())
+			if forbidden[probeFP] || probeFP == t.AdminFingerprint || probeFP == hostFP {
+				return nil, "", adminview.ErrConfiguration
+			}
+			monObserver, err := newIncusSetupMonitorObserver(mcfg, *clean, id, entry.Profile, t, anchor, store, a.IncusOnboarding.Targets, probeKey, func(ctx context.Context) (ssh.Signer, error) {
+				return resolve(ctx, mcfg.ProbeCredentialAlias)
+			})
+			if err != nil {
+				return nil, "", err
+			}
+			configured.ObserveMonitor = monObserver.observe
 		}
 		zfsSource, e := newTier2ZFSReceiptSource(entry, id, t)
 		if e != nil {
