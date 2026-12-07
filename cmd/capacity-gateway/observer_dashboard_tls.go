@@ -285,15 +285,21 @@ func observerTimestampVerifiedPeer(state *tls.ConnectionState, pin string, now t
 	return false
 }
 
+func denyObserverTimestampTLS(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", "0")
+	w.WriteHeader(http.StatusNotFound)
+}
+
 func (role *observerTimestampTLS) route(dashboard, timestamp http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || !r.TLS.HandshakeComplete {
-			http.NotFound(w, r)
+			denyObserverTimestampTLS(w)
 			return
 		}
 		if len(r.TLS.PeerCertificates) == 0 {
 			if r.URL.Path == observerTimestampTLSPath || dashboard == nil {
-				http.NotFound(w, r)
+				denyObserverTimestampTLS(w)
 				return
 			}
 			dashboard.ServeHTTP(w, r)
@@ -302,7 +308,7 @@ func (role *observerTimestampTLS) route(dashboard, timestamp http.Handler) http.
 		if role == nil || timestamp == nil || r.Method != http.MethodPost ||
 			r.RequestURI != observerTimestampTLSPath || r.URL.Path != observerTimestampTLSPath ||
 			!observerTimestampVerifiedPeer(r.TLS, role.clientPin, time.Now()) {
-			http.NotFound(w, r)
+			denyObserverTimestampTLS(w)
 			return
 		}
 		ctx := context.WithValue(r.Context(), observerTimestampTLSContextKey{}, role.clientPin)

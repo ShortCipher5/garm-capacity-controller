@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -269,7 +270,16 @@ func TestObserverTimestampTLSRoutesOnlyTheDedicatedCertificate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			body, readErr := io.ReadAll(res.Body)
 			res.Body.Close()
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if tc.want == http.StatusNotFound &&
+				(len(body) != 0 || res.Header.Get("Cache-Control") != "no-store" ||
+					res.Header.Get("Content-Length") != "0" || res.Header.Get("Content-Type") != "") {
+				t.Fatalf("unexpected denial: headers=%v body=%q", res.Header, body)
+			}
 			if res.StatusCode != tc.want {
 				t.Fatalf("status %d, want %d", res.StatusCode, tc.want)
 			}
