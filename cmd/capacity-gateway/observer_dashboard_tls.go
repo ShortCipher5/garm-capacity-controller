@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"net/http"
 	"regexp"
 	"sort"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
@@ -186,4 +189,123 @@ func loadObserverDashboardTLS(slot observerDashboardTLSSlot, files securefiles.T
 	}
 	// Never fall back to disk for a partial or changed prepared set.
 	return row.config.Clone(), nil
+}
+
+const observerTimestampTLSPath = "/internal/v1/tier2/held-monitor-timestamp"
+
+type observerTimestampTLSContextKey struct{}
+
+func observerTimestampTLSIdentity(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	pin, ok := ctx.Value(observerTimestampTLSContextKey{}).(string)
+	return pin, ok && observerDashboardTLSPeerPin(pin)
+}
+
+type observerTimestampTLS struct {
+	config    *tls.Config
+	clientPin string
+}
+
+// Opt-in only. This local configuration neither creates a listener nor
+// changes the ordinary dashboard's bearer check.
+func prepareObserverTimestampTLS(server *tls.Config, clientCA *x509.CertPool, clientPin string, reservedPins []string) (*observerTimestampTLS, error) {
+	local, ok := observerDashboardTLSLocalPin(server)
+	if !ok || clientCA == nil || len(clientCA.Subjects()) == 0 || !observerDashboardTLSPeerPin(clientPin) ||
+		clientPin == hex.EncodeToString(local[:]) || clientCA.Equal(server.RootCAs) ||
+		server.ClientAuth != tls.NoClientCert || server.ClientCAs != nil || server.GetConfigForClient != nil ||
+		server.GetCertificate != nil || server.VerifyConnection != nil || server.VerifyPeerCertificate != nil {
+		return nil, gatewayrpc.ErrConfiguration
+	}
+	for _, pin := range reservedPins {
+		if !observerDashboardTLSPeerPin(pin) || pin == clientPin {
+			return nil, gatewayrpc.ErrConfiguration
+		}
+	}
+	cfg := server.Clone()
+	cfg.ClientCAs = clientCA.Clone()
+	cfg.ClientAuth = tls.VerifyClientCertIfGiven
+	cfg.SessionTicketsDisabled = true
+	ordinaryRoots := server.RootCAs
+	if ordinaryRoots != nil {
+		ordinaryRoots = ordinaryRoots.Clone()
+	}
+	cfg.VerifyConnection = func(state tls.ConnectionState) error {
+		if len(state.PeerCertificates) == 0 {
+			return nil
+		}
+		if !observerTimestampVerifiedPeer(&state, clientPin, time.Now()) {
+			return gatewayrpc.ErrConfiguration
+		}
+		// Also refuse a timestamp credential chaining to the dashboard's
+		// separately configured ordinary roots (even overlapping CA pools).
+		if ordinaryRoots != nil {
+			intermediates := x509.NewCertPool()
+			for _, cert := range state.PeerCertificates[1:] {
+				intermediates.AddCert(cert)
+			}
+			if _, err := state.PeerCertificates[0].Verify(x509.VerifyOptions{
+				Roots: ordinaryRoots, Intermediates: intermediates, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+			}); err == nil {
+				return gatewayrpc.ErrConfiguration
+			}
+		}
+		return nil
+	}
+	return &observerTimestampTLS{config: cfg, clientPin: clientPin}, nil
+}
+
+func observerTimestampVerifiedPeer(state *tls.ConnectionState, pin string, now time.Time) bool {
+	if state == nil || state.Version < tls.VersionTLS13 || state.DidResume || len(state.PeerCertificates) == 0 {
+		return false
+	}
+	leaf := state.PeerCertificates[0]
+	sum := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	if hex.EncodeToString(sum[:]) != pin || leaf.IsCA ||
+		len(leaf.ExtKeyUsage) != 1 || leaf.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth || len(leaf.UnknownExtKeyUsage) != 0 {
+		return false
+	}
+	for _, chain := range state.VerifiedChains {
+		if len(chain) < 2 || !chain[0].Equal(leaf) {
+			continue
+		}
+		current := true
+		for depth, cert := range chain {
+			if now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) ||
+				(depth > 0 && sha256.Sum256(cert.RawSubjectPublicKeyInfo) == sum) {
+				current = false
+				break
+			}
+		}
+		if current {
+			return true
+		}
+	}
+	return false
+}
+
+func (role *observerTimestampTLS) route(dashboard, timestamp http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || !r.TLS.HandshakeComplete {
+			http.NotFound(w, r)
+			return
+		}
+		if len(r.TLS.PeerCertificates) == 0 {
+			if r.URL.Path == observerTimestampTLSPath || dashboard == nil {
+				http.NotFound(w, r)
+				return
+			}
+			dashboard.ServeHTTP(w, r)
+			return
+		}
+		if role == nil || timestamp == nil || r.Method != http.MethodPost ||
+			r.RequestURI != observerTimestampTLSPath || r.URL.Path != observerTimestampTLSPath ||
+			!observerTimestampVerifiedPeer(r.TLS, role.clientPin, time.Now()) {
+			http.NotFound(w, r)
+			return
+		}
+		ctx := context.WithValue(r.Context(), observerTimestampTLSContextKey{}, role.clientPin)
+		timestamp.ServeHTTP(w, r.WithContext(ctx))
+	})
 }
