@@ -85,9 +85,10 @@ func matchObserverPressureStartupPositions(approved observerPressureReservationS
 }
 
 type preparedSignedObserverPressureLaunch struct {
-	base *dormantObserverPressureLaunch
-	tls  *observerDashboardTLSSnapshot
-	ssh  *observerDashboardSSHSnapshot
+	base      *dormantObserverPressureLaunch
+	tls       *observerDashboardTLSSnapshot
+	ssh       *observerDashboardSSHSnapshot
+	timestamp *observerDashboardTimestampRoute
 }
 
 // prepareSignedObserverPressureWithStartupIdentities authenticates the
@@ -159,7 +160,7 @@ func servePreparedSignedObserverPressure(shutdown context.Context, launch *prepa
 		return gatewayrpc.ErrConfiguration
 	}
 	defer release()
-	return serveObserverDashboardWithPreparedCredentials(owner, launch.base.config, listener, launch.base.pressure, launch.tls, launch.ssh)
+	return serveObserverDashboardWithTimestamp(owner, launch.base.config, listener, launch.base.pressure, launch.tls, launch.ssh, launch.timestamp)
 }
 
 // runCurrentObserverPressureFromFiles is an explicit, dormant composition.

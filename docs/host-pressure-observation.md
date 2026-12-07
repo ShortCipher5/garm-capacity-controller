@@ -3,14 +3,21 @@
 Display-only diagnostics. This contract does not enable monitoring, change
 SSH or Incus configuration, grant capacity, or feed admission/autoscaling.
 The existing `garm-host-headroom-v1` protocol and dashboard remain unchanged.
+The shipped `capacity-host-inventory` and `capacity-inventory-shell` binaries
+reject `garm-host-pressure-v1`. Add Server's passive binary-presence hint does
+not establish command support, SSH authorization, enrollment, or health.
+The protected handoff in [Pressure-only SSH launcher](pressure-ssh-launcher-handoff.md)
+is not implemented.
 
 ## Producer and wire
 
 - Accept only the literal SSH forced command `garm-host-pressure-v1` with
   empty stdin, no arguments, shell, PTY, forwarded sockets, or caller-supplied
-  paths. Use the unprivileged reviewed inventory account. Read only locally
-  fixed host procfs entries through the approved host observer. Missing
-  authority is not a missing metric; refuse the whole command.
+  paths. The intended launcher uses a separately reviewed non-root SSH
+  principal and credential dedicated to pressure, never the ordinary
+  inventory account. Read only fixed host procfs entries through the approved
+  held descriptor. Missing authority is not a missing metric; refuse the
+  whole command.
 - Return one ASCII JSON object followed by LF and EOF, at most 4096 bytes
   including LF, and normal exit. Decoder rejects extra records, unknown or
   duplicate keys (including nested), missing keys, wrong types, malformed
