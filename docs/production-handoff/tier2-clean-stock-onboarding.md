@@ -29,7 +29,7 @@ install on, or change a live host.
    from the image. Provisioning must yield an independently protected
    per-host issuance receipt at the fixed root-owned path
    `/etc/garm/tier2-clean-host.json`, bound by the controller’s independent
-   `host_provision_sha256` pin. An offline image hash alone cannot identify
+   `host_provision_sha256` pin. Use the [offline issuance renderer](../../deploy/runtime/tier2-clean-bootstrap/issuance/README.md) with two separately pinned inputs; it does not provision machines or establish launch facts. An offline image hash alone cannot identify
    what an existing server booted. Do not infer a clean machine from an
    absent daemon, empty package query, a username or an IP address.
 3. On the controller, configure the existing pinned SSH target and setup
@@ -37,7 +37,11 @@ install on, or change a live host.
    `incus_onboarding` profile with `trust_from_setup` pointing back to that
    target. Only the server-owned optional `clean_baseline` configuration
    selects this lane. Its `file` is an absolute owner-only file and `sha256`
-   is an independently predetermined pin for its exact bytes. The canonical
+   is an independently predetermined pin for its exact bytes. Set
+   `host_receipt_file` to the protected controller-side copy of the exact host
+   issuance bytes. The controller checks its baseline hash, validity window,
+   configured target ID and actual pinned SSH public key before use. Missing or
+   expired issuance keeps only that clean setup unavailable. The canonical
    document is an `incussetup.CleanBaseline` JSON value, with this field
    order: `profile_sha256`, `image_sha256`, `inspection_sha256`,
    `recipe_sha256`, `host_provision_sha256`, `machine_id_sha256`, `boot_id`,

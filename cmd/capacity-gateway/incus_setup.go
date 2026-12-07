@@ -173,6 +173,7 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 			}
 		}
 		clean := entry.CleanBaseline
+		stillAuthorized := func(ctx context.Context) bool { return clean != nil && clean.authorized(ctx, id, t) }
 		if clean != nil {
 			// A separate commissioner must issue the prepared image/host
 			// binding. Do not combine it with package apply or infer ZFS
@@ -181,17 +182,19 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 				entry.BridgeApplyConfigFile != "" || entry.BridgeEvidence != nil || t.Bootstrap == nil || anchor == nil {
 				return nil, "", adminview.ErrConfiguration
 			}
-			if _, err := clean.load(time.Now()); err != nil {
-				return nil, "", err
+			// Receipt absence, expiry or withdrawal disables only this lane.
+			// Other configured servers must remain available across restarts.
+			if !clean.configuredFor(id) {
+				return nil, "", adminview.ErrConfiguration
 			}
 			enroll = func(ctx context.Context, digest string, report incussetup.Report) error {
-				baseline, err := clean.load(time.Now())
+				baseline, err := clean.loadFor(time.Now(), id, t)
 				if err != nil {
 					return err
 				}
 				scope, cancel := context.WithDeadline(ctx, baseline.ExpiresAt)
 				defer cancel()
-				return anchor.enrollGuarded(scope, digest, report, clean.authorized)
+				return anchor.enrollGuarded(scope, digest, report, stillAuthorized)
 			}
 		}
 		configured := adminview.IncusSetupTarget{Target: t, Profile: entry.Profile, StoragePreflightDriver: entry.StoragePreflightDriver, VerifyRoute: verify, EnrollFresh: enroll, Execute: func(ctx context.Context, prev *incussetup.Report) (incussetup.Report, error) {
@@ -200,17 +203,17 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 				return incussetup.Report{}, err
 			}
 			if clean != nil {
-				baseline, err := clean.load(time.Now())
+				baseline, err := clean.loadFor(time.Now(), id, t)
 				if err != nil {
 					return incussetup.Report{}, err
 				}
 				scope, cancel := context.WithDeadline(ctx, baseline.ExpiresAt)
 				defer cancel()
-				report, err := t.RunCleanGuarded(scope, k, baseline, prev, clean.authorized)
+				report, err := t.RunCleanGuarded(scope, k, baseline, prev, stillAuthorized)
 				if err != nil {
 					return incussetup.Report{}, err
 				}
-				if !clean.authorized(scope) {
+				if !stillAuthorized(scope) {
 					return incussetup.Report{}, adminview.ErrConfiguration
 				}
 				return report, nil
@@ -219,7 +222,7 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 		}}
 		if clean != nil {
 			configured.CleanBaselineReview = func(report incussetup.Report) string {
-				baseline, err := clean.load(time.Now())
+				baseline, err := clean.loadFor(time.Now(), id, t)
 				if err != nil {
 					return ""
 				}
