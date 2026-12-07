@@ -3,7 +3,7 @@ module github.com/ShortCipher5/garm-capacity-controller
 go 1.26.11
 
 require (
-	github.com/klauspost/compress v1.18.0
+	github.com/klauspost/compress v1.20.2
 	github.com/mattn/go-sqlite3 v1.14.53
 	github.com/ulikunitz/xz v0.5.15
 )
