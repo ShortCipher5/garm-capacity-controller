@@ -3,7 +3,15 @@
 package main
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"math/big"
 	"testing"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
@@ -108,6 +116,66 @@ func TestIncusSetupMonitorEnrollmentRequiresExactDisabledConnectedRoute(t *testi
 		alter(&r, &c, &p)
 		if check(r, c, p, "disabled") {
 			t.Fatal("accepted a drifted current enrollment")
+		}
+	}
+}
+
+func syntheticMonitorCertificate(t *testing.T, keyByte byte, serial int64) *x509.Certificate {
+	t.Helper()
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{keyByte}, ed25519.SeedSize))
+	template := &x509.Certificate{SerialNumber: big.NewInt(serial), IsCA: true,
+		BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		NotBefore: time.Unix(1700000000, 0), NotAfter: time.Unix(1800000000, 0)}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert
+}
+
+func TestIncusSetupMonitorServerTrustRejectsAnyDedicatedClientCA(t *testing.T) {
+	client := syntheticMonitorCertificate(t, 1, 1)
+	server := syntheticMonitorCertificate(t, 2, 2)
+	other := syntheticMonitorCertificate(t, 3, 3)
+	alias := syntheticMonitorCertificate(t, 1, 4) // same client CA public key, distinct DER
+	pin := fmtMonitorDigest(client.RawSubjectPublicKeyInfo)
+	wrap := func(cert *x509.Certificate) []byte {
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+	}
+	join := func(a, b *x509.Certificate) []byte { return append(wrap(a), wrap(b)...) }
+	if !strictMonitorServerCAPEM(join(server, other), pin) {
+		t.Fatal("two valid distinct server anchors refused")
+	}
+	for _, malformed := range [][]byte{
+		join(server, client), join(client, server), join(server, alias), join(server, server),
+		append([]byte("unparsed content\n"), wrap(server)...),
+		append(wrap(server), []byte("-----BEGIN CERTIFICATE-----END CERTIFICATE-----")...),
+	} {
+		if strictMonitorServerCAPEM(malformed, pin) {
+			t.Fatal("overlap, key alias, or non-certificate bytes entered server trust")
+		}
+	}
+}
+
+func TestIncusSetupMonitorIncusAnchorBindsActualLeafBytes(t *testing.T) {
+	old := syntheticMonitorCertificate(t, 1, 1)
+	replacement := syntheticMonitorCertificate(t, 1, 2)
+	if !bytes.Equal(old.RawSubjectPublicKeyInfo, replacement.RawSubjectPublicKeyInfo) || bytes.Equal(old.Raw, replacement.Raw) {
+		t.Fatal("fixture must preserve the public key while replacing certificate bytes")
+	}
+	state := func(leaf *x509.Certificate, chain ...*x509.Certificate) tls.ConnectionState {
+		return tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{chain}}
+	}
+	if !exactMonitorIncusTLSAnchor(state(old, old), old.Raw) {
+		t.Fatal("exact verified leaf refused")
+	}
+	for _, bad := range []tls.ConnectionState{state(replacement, replacement), state(replacement, old), state(old, replacement), state(old)} {
+		if exactMonitorIncusTLSAnchor(bad, old.Raw) {
+			t.Fatal("same-key replacement or unverified actual certificate accepted")
 		}
 	}
 }
