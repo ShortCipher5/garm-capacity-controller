@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -187,5 +188,21 @@ func TestObserverTimestampProtectedLoaderRefusesOrdinaryFiles(t *testing.T) {
 	}
 	if _, err := readInstalledObserverTimestampFile(path, 1024); err == nil {
 		t.Fatal("accepted a user-owned or non-read-only mounted input")
+	}
+}
+
+func TestObserverTimestampWriterClientMustBeDistinctFromListenerAndOtherLocalRoles(t *testing.T) {
+	dashboardPin, stockPin, independent := strings.Repeat("1", 64), strings.Repeat("2", 64), strings.Repeat("3", 64)
+	snapshot := &observerDashboardTLSSnapshot{credentials: map[observerDashboardTLSSlot]observerDashboardTLSCredential{
+		{role: observerTLSDashboard}: {identity: observerDashboardTLSIdentity{localPin: dashboardPin}},
+		{role: observerTLSStock}:     {identity: observerDashboardTLSIdentity{localPin: stockPin}},
+	}}
+	if observerTimestampWriterClientDistinct(dashboardPin, snapshot) || observerTimestampWriterClientDistinct(stockPin, snapshot) ||
+		observerTimestampWriterClientDistinct("", snapshot) || !observerTimestampWriterClientDistinct(independent, snapshot) {
+		t.Fatal("unexpected writer client separation decision")
+	}
+	delete(snapshot.credentials, observerDashboardTLSSlot{role: observerTLSDashboard})
+	if observerTimestampWriterClientDistinct(independent, snapshot) {
+		t.Fatal("allowed without a known listener role")
 	}
 }

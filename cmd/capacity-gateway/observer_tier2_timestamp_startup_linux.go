@@ -95,6 +95,24 @@ func installedObserverTimestampCA(raw []byte, pin string, now time.Time) (*x509.
 	return roots, true
 }
 
+// The inherited writer client is not part of the observer TLS snapshot's
+// internal de-duplication. It must not also serve the listener TLS identity
+// of the existing dashboard/timestamp listener or another local TLS role.
+func observerTimestampWriterClientDistinct(writerPin string, snapshot *observerDashboardTLSSnapshot) bool {
+	if !observerDashboardTLSPeerPin(writerPin) || snapshot == nil {
+		return false
+	}
+	if _, ok := snapshot.credentials[observerDashboardTLSSlot{role: observerTLSDashboard}]; !ok {
+		return false
+	}
+	for _, row := range snapshot.credentials {
+		if !observerDashboardTLSPeerPin(row.identity.localPin) || row.identity.localPin == writerPin {
+			return false
+		}
+	}
+	return true
+}
+
 func prepareInstalledObserverHeldTimestamp(ctx context.Context, source string, config *signedObserverConfig,
 	launch *preparedSignedObserverPressureLaunch, report tier1writer.SiteAssignmentReport,
 	trust observerPressureDeploymentTrust, input *observerSignedPressureLaunchInput, writerClientSPKI string,
@@ -126,7 +144,7 @@ func prepareInstalledObserverHeldTimestamp(ctx context.Context, source string, c
 	if err != nil || meta == nil || len(meta.Hosts) != 1 || meta.Hosts[0].Host != report.Site.Host {
 		return nil
 	}
-	if !observerDashboardTLSPeerPin(writerClientSPKI) {
+	if !observerTimestampWriterClientDistinct(writerClientSPKI, launch.tls) {
 		return nil
 	}
 	// The supervisor can export the actual loaded writer client SPKI over
