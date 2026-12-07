@@ -209,8 +209,27 @@ func (b *tier2BridgeBackend) Inspect(ctx context.Context, target incussetup.Targ
 	if err != nil {
 		return empty, reject
 	}
+	pkg := evidence.Package()
+	effectSummary, effectRefusal, err := incussetup.InspectBridgeArchiveEffects(
+		b.config.ArchiveFile, pkg.Name, pkg.Architecture, pkg.Version, pkg.Archive.ArchiveSHA256,
+	)
+	if err != nil {
+		return empty, reject
+	}
+	if effectRefusal != nil {
+		// Fail closed before issuing approval or dispatch authority: surface
+		// the exact reviewed refusal code and archive effect summary.
+		summaryCopy := effectSummary
+		return adminview.BridgeSetupReview{
+			Plan:          plan,
+			EffectSummary: &summaryCopy,
+			Refusal:       effectRefusal,
+		}, nil
+	}
+	summaryCopy := effectSummary
 	return adminview.BridgeSetupReview{
-		Plan: plan,
+		Plan:          plan,
+		EffectSummary: &summaryCopy,
 		Approve: func(attempt string, now time.Time) (incussetup.BridgePrerequisiteApplyApproval, error) {
 			var out incussetup.BridgePrerequisiteApplyApproval
 			if now.UnixMilli() >= evidence.ExpiresAt().UnixMilli() {

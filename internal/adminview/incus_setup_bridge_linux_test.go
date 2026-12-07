@@ -149,3 +149,101 @@ func TestReviewedBridgeLostReplyOnlyRecoversExactReceipt(t *testing.T) {
 		t.Fatalf("separate stock confirmation cannot proceed after exact closure: %v", err)
 	}
 }
+
+func TestReviewedBridgePreEffectSummaryAndActionableRefusal(t *testing.T) {
+	h, store, _ := fixture(t)
+	ctx := context.Background()
+	if err := store.InitializeIncusSetup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InitializePrerequisiteJournal(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cred := strings.Repeat("d", 64)
+	part := func(ch string) string { return strings.Repeat(ch, 64) }
+	plan := bootstrapFixture(t).Plan
+	target := incussetup.Target{Address: plan.Address, Port: plan.Port, User: plan.AdminUser, HostKey: plan.HostKey, AdminFingerprint: plan.AdminKeyFingerprint}
+
+	refuseMode := true
+	b := &bridgeSetupFixtureBackend{
+		inspect: func(target incussetup.Target, now time.Time) (BridgeSetupReview, error) {
+			p, err := incussetup.FreezeBridgeDependencyPlan(incussetup.BridgeDependencyPlanInput{
+				TargetID: "server1", Target: target, RecipeSHA256: incussetup.RecipeHash(), ObservationNonce: part("1"),
+				Daemon:             incussetup.BridgeDaemonObservation{State: "pristine_missing_dnsmasq", CertificateSHA256: part("2"), Version: "6.0.4"},
+				NativeArchitecture: "amd64", ObservedAt: now, ExpiresAt: now.Add(time.Minute),
+				Packages: []incussetup.BridgeDependencyPackage{
+					{Name: "dnsmasq-base", Architecture: "amd64", Before: incussetup.BridgePackageAbsent, Action: incussetup.BridgePackageInstall, Version: "2.91-1",
+						Archive: incussetup.DebianBridgeArchivePin{Suite: "trixie", ReleaseSHA256: part("4"), IndexSHA256: part("5"), ArchiveSHA256: part("6")}},
+				},
+			}, now)
+			if err != nil {
+				return BridgeSetupReview{}, err
+			}
+			if refuseMode {
+				return BridgeSetupReview{
+					Plan: p,
+					EffectSummary: &incussetup.BridgeArchiveEffectSummary{
+						ArchiveSHA256: part("6"), Package: "dnsmasq-base", Version: "2.91-1", Architecture: "amd64",
+						AffectedFileCount: 2, MaintainerScripts: []string{"postinst"}, StaticDeclarationsOnly: false,
+					},
+					Refusal: &incussetup.BridgeEffectPlanRefusal{
+						Code: incussetup.RefusalMaintainerScripts, Reason: "package ships maintainer scripts", Detail: []string{"postinst"},
+					},
+				}, nil
+			}
+			return BridgeSetupReview{
+				Plan: p,
+				EffectSummary: &incussetup.BridgeArchiveEffectSummary{
+					ArchiveSHA256: part("6"), Package: "dnsmasq-base", Version: "2.91-1", Architecture: "amd64",
+					AffectedFileCount: 2, AffectedDirCount: 1, AffectedSymlinkCount: 1, DependencyCount: 1, StaticDeclarationsOnly: false,
+				},
+				Approve: func(id string, _ time.Time) (incussetup.BridgePrerequisiteApplyApproval, error) {
+					return incussetup.BridgePrerequisiteApplyApproval{Statement: incussetup.BridgePrerequisiteApplyStatement{AttemptSHA256: id, PlanSHA256: p.ReviewDigest(), BeforeStatusSHA256: part("7")}, Signature: make([]byte, 64)}, nil
+				},
+				Dispatch: func(context.Context, incussetup.BridgePrerequisiteApplyApproval) (incussetup.BridgePrerequisiteApplyResult, error) {
+					return incussetup.BridgePrerequisiteApplyResult{}, errors.New("unused")
+				},
+			}, nil
+		},
+	}
+	stop, err := h.SetIncusSetup(map[string]IncusSetupTarget{
+		"server1": {
+			Target: target, Bridge: b,
+			Inspect: func(context.Context) (incussetup.Report, incussetup.BridgeDependencyReview, error) {
+				return incussetup.Report{State: "pristine_missing_dnsmasq"}, incussetup.BridgeDependencyReview{}, nil
+			},
+			Execute: func(context.Context, *incussetup.Report) (incussetup.Report, error) {
+				return incussetup.Report{}, errors.New("unexpected")
+			},
+		},
+	}, cred)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+
+	post := func(body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "https://127.0.0.1/admin/api/v1/incus-setup", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+cred)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+
+	// 1. Archive with maintainer scripts fails closed with 409 + structured refusal code and caches no review.
+	w := post(`{"target_id":"server1","action":"bridge_review"}`)
+	if w.Code != 409 || !strings.Contains(w.Body.String(), `"maintainer_scripts_require_confined_runtime"`) {
+		t.Fatalf("expected structured pre-effect refusal 409, got %d %s", w.Code, w.Body.String())
+	}
+	if w := post(`{"target_id":"server1","action":"bridge_apply","confirm_install":true,"review_digest":"` + part("a") + `"}`); w.Code != 409 {
+		t.Fatalf("apply succeeded after refusal: %d", w.Code)
+	}
+
+	// 2. Confined archive returns 200 with frozen effect_summary.
+	refuseMode = false
+	w = post(`{"target_id":"server1","action":"bridge_review"}`)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"affected_file_count":2`) || !strings.Contains(w.Body.String(), `"static_declarations_only":false`) {
+		t.Fatalf("expected 200 with effect_summary, got %d %s", w.Code, w.Body.String())
+	}
+}

@@ -480,25 +480,67 @@ function DormantLinkage({target, blocked, attempt, onAttempt}) {
   </section>;
 }
 
+const bridgeRefusalMessages = {
+  maintainer_scripts_require_confined_runtime:"Pre-effect refusal: this Debian package ships maintainer scripts (such as postinst) requiring an audited confined script runtime. Prepare this host manually via Debian administration or use the Phase 1 clean image; no package write was started.",
+  service_actions_unsupported:"Pre-effect refusal: this package includes systemd or init service units, which the bounded worker will not execute. Prepare this host manually or use the Phase 1 clean image.",
+  transitive_triggers_require_reviewed_trigger_runtime:"Pre-effect refusal: this package activates dpkg triggers (such as man-db file interests) outside the bounded worker runtime. Prepare this host manually or use the Phase 1 clean image.",
+  path_conflict_or_diversion_detected:"Pre-effect refusal: an existing file, package ownership conflict, or dpkg diversion was detected on a target path. Preserve the host and review manually.",
+  unsatisfied_dependencies:"Pre-effect refusal: required package dependencies are not satisfied in the host dpkg database. Prepare prerequisites manually; no generic apt fallback is used.",
+  prestate_drift_or_dirty_journal:"Pre-effect refusal: the host dpkg status drifted or an earlier journal or trigger queue is dirty. Inspect and resolve host package state before retrying.",
+  existing_package_state_unsupported:"Pre-effect refusal: the package is already present or partially installed in dpkg status. Preserve the host and review manually.",
+  unsupported_archive_compression_requires_pinned_decompressor:"Pre-effect refusal: unsupported archive compression member. Only uncompressed, gzip, xz, and zstd Debian members are supported.",
+  unsupported_or_malformed_archive:"Pre-effect refusal: the pinned package archive failed structural or checksum verification before any host write.",
+};
+
+function readBridgeEffectSummary(raw) {
+  if (!raw || typeof raw!=="object" || Array.isArray(raw)) return null;
+  const nonNeg = v => Number.isSafeInteger(v) && v >= 0;
+  if (!validReviewDigest(raw.archive_sha256) || raw.static_declarations_only !== false ||
+      !nonNeg(raw.affected_file_count) || !nonNeg(raw.affected_dir_count) ||
+      !nonNeg(raw.affected_symlink_count) || !nonNeg(raw.conffile_count) ||
+      !nonNeg(raw.dependency_count)) return null;
+  if ((raw.maintainer_scripts && raw.maintainer_scripts.length > 0) ||
+      (raw.service_actions && raw.service_actions.length > 0) ||
+      (raw.explicit_triggers && raw.explicit_triggers.length > 0)) return null;
+  return {
+    archiveSHA256: raw.archive_sha256,
+    files: raw.affected_file_count,
+    dirs: raw.affected_dir_count,
+    symlinks: raw.affected_symlink_count,
+    conffiles: raw.conffile_count,
+    dependencies: raw.dependency_count,
+  };
+}
+
 function readBridgePlan(plan, target, startedAt) {
   if (!startedAt || plan?.target_id!==target.target_id || plan.package!=="dnsmasq-base" || plan.architecture!=="amd64" ||
       !validDebianVersion(plan.version) || !validReviewDigest(plan.digest)) return null;
   const expiresAt=linkUTC(plan.expires_at), receivedAt=readBridgePreviewClock();
   if (!Number.isFinite(expiresAt)) return null;
-  const review={ target, version:plan.version, architecture:plan.architecture, digest:plan.digest, expiresAt, startedAt, receivedAt,
-    remainingMs:Math.min(expiresAt-startedAt.wall,120000) };
+  const effectSummary = plan.effect_summary !== undefined ? readBridgeEffectSummary(plan.effect_summary) : null;
+  if (plan.effect_summary !== undefined && !effectSummary) return null;
+  const review={ target, version:plan.version, architecture:plan.architecture, digest:plan.digest, effectSummary,
+    expiresAt, startedAt, receivedAt, remainingMs:Math.min(expiresAt-startedAt.wall,120000) };
   return bridgePreviewRemaining(review,receivedAt,startedAt)>0 ? review : null;
 }
 
-function BridgePackage({target, plan, busy, blocked, status, approved, onApprove, onSend}) {
+export function BridgePackage({target, plan, refusalCode, busy, blocked, status, approved, onApprove, onSend}) {
   const current=plan?.target===target && !blocked && !status &&
     bridgePreviewRemaining(plan,readBridgePreviewClock(),plan.receivedAt)>0 ? plan : null;
+  const refusalText=typeof refusalCode==="string" && Object.hasOwn(bridgeRefusalMessages,refusalCode)
+    ? bridgeRefusalMessages[refusalCode] : null;
   return <section aria-label="Bridge package prerequisite">
     <h5>Bridge package prerequisite</h5>
     <p>This separately reviewed change installs only the exact Debian <code>dnsmasq-base</code> package. It does not initialize Incus, enroll a host or enable placement. Re-enter the Incus setup token for each request.</p>
     <button type="button" disabled={busy||blocked||Boolean(status)} onClick={()=>onSend("bridge_review")}>Review bridge package</button>
+    {refusalText&&<p role="status">{refusalText}</p>}
     {current&&<>
       <p>Package awaiting approval: <code>dnsmasq-base {current.version} ({current.architecture})</code> for <code>{target.target_id}</code>. Nothing was installed. Review expires at <time dateTime={new Date(current.expiresAt).toISOString()}>{new Date(current.expiresAt).toLocaleTimeString()}</time>.</p>
+      {current.effectSummary&&<dl>
+        <dt>Reviewed archive SHA-256</dt><dd><code>{current.effectSummary.archiveSHA256}</code></dd>
+        <dt>Frozen payload scope</dt><dd>{current.effectSummary.files} file(s), {current.effectSummary.dirs} directorie(s), {current.effectSummary.symlinks} symlink(s), {current.effectSummary.conffiles} conffile(s), {current.effectSummary.dependencies} declared dependency clause(s).</dd>
+        <dt>Confined execution checks</dt><dd>Zero maintainer scripts, zero service actions, and zero explicit triggers verified in archive; live dpkg prestate, locks, diversions, and file triggers are rechecked under held locks before any write.</dd>
+      </dl>}
       <label><input type="checkbox" checked={approved} disabled={busy} onChange={e=>onApprove(e.target.checked)}/> I approve installing only this bridge package on the pinned target.</label>
       <button type="button" disabled={busy||!approved} onClick={()=>onSend("bridge_apply")}>Install reviewed bridge package</button>
     </>}
@@ -668,7 +710,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
   const [linkAttempts,setLinkAttempts]=useState({});
   const [stockAttempts,setStockAttempts]=useState({});
   const [groupAttempts,setGroupAttempts]=useState({});
-  const [bridgePlan,setBridgePlan]=useState(null), [bridgeApproved,setBridgeApproved]=useState(false), [bridgeAttempts,setBridgeAttempts]=useState({});
+  const [bridgePlan,setBridgePlan]=useState(null), [bridgeRefusal,setBridgeRefusal]=useState(null), [bridgeApproved,setBridgeApproved]=useState(false), [bridgeAttempts,setBridgeAttempts]=useState({});
   const token=useRef(null), active=useRef(null), previewEpoch=useRef(0);
   useEffect(()=>{
     const restored=event=>{
@@ -783,7 +825,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
       ...(change||bridgeChange?{review_digest:change?review.review_digest:bridgePlan.digest,confirm_install:true}:{})};
     const recordBridge=status=>setBridgeAttempts(previous=>({...previous,[id]:status}));
     if (bridgeChange) recordBridge("pending");
-    setBridgePlan(null);setBridgeApproved(false);
+    setBridgePlan(null);setBridgeRefusal(null);setBridgeApproved(false);
     setReview(null);
     try{
       const epoch=previewEpoch.current, startedAt=readBridgePreviewClock();
@@ -793,6 +835,10 @@ export function IncusHostSetup({onDiscoveryHint}) {
       if (bridge) {
         const result=data?.bridge_result;
         if (action==="bridge_review") {
+          if (response.status===409 && data?.target_id===id && typeof data?.bridge_refusal?.code==="string" &&
+              Object.hasOwn(bridgeRefusalMessages,data.bridge_refusal.code)) {
+            setBridgeRefusal(data.bridge_refusal.code);return;
+          }
           const plan=response.ok && data?.target_id===id && epoch===previewEpoch.current &&
             readBridgePlan(data.bridge_plan,target,startedAt);
           if (!plan) throw Error("No verified bridge package review.");
@@ -864,7 +910,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
     <p>Use a separately approved administrator SSH credential for this step. Supported recipe: Debian 13 with systemd. By default no remote listener or trust is created. A private connector is configured only if explicitly shown below and only during a fresh initialization. This does not enroll capacity or start runners.</p>
     <label>Incus setup token <input type="password" autoComplete="off" ref={token} disabled={busy}/></label>
     <button type="button" disabled={busy} onClick={()=>send("list")}>Load targets and installation status</button>
-    <label>Incus setup target <select value={id} disabled={busy} onChange={e=>{setID(e.target.value);setReview(null);setBridgePlan(null);setBridgeApproved(false);setApproved(false);setMessage("");onDiscoveryHint?.(null);}}><option value="">Choose a pinned server</option>{targets.map(t=><option key={t.target_id}>{t.target_id}</option>)}</select></label>
+    <label>Incus setup target <select value={id} disabled={busy} onChange={e=>{setID(e.target.value);setReview(null);setBridgePlan(null);setBridgeRefusal(null);setBridgeApproved(false);setApproved(false);setMessage("");onDiscoveryHint?.(null);}}><option value="">Choose a pinned server</option>{targets.map(t=><option key={t.target_id}>{t.target_id}</option>)}</select></label>
     {target&&<><p>Destination: {target.admin_user}@{target.address}:{target.port}. Host pin: <code>{target.host_key}</code>. Administrator key: <code>{target.admin_key_fingerprint}</code>. Recipe: <code>{target.recipe_sha256}</code>.</p>
     {target.bootstrap&&<p>Fresh host connector: create restricted project <code>{target.bootstrap.project}</code>; attach the verified minimal root pool and managed bridge to its default profile; trust only the client certificate <code>{target.bootstrap.client_certificate_sha256}</code> in this project; then bind the Incus HTTPS listener to <code>{target.bootstrap.listen}</code>. This client can manage resources in the project, not on the entire host. The private key never goes to the server. Existing setups are not modified.</p>}
     {cleanBaseline&&<p>Prepared clean-image target. This route checks for an existing pristine Incus installation and does not install packages.</p>}
@@ -887,7 +933,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
     {reviewAvailable&&<><h5>Changes awaiting approval</h5>{cleanBaseline?<p>Prepared initialization only: run <code>incus admin init --minimal</code> on this pinned host while Incus is pristine. No APT commands or package changes are part of this initialization. Re-enter the setup token to apply. This does not enroll capacity or start runners.</p>:<p>Fixed recipe: {review.report.state==="missing"&&<><code>apt-get install incus={review.report.server_version}</code>, then verify the daemon is pristine. </>}<code>incus admin init --minimal</code> runs only while pristine. No custom commands are accepted here. Re-enter the setup token to apply. Installation changes the pinned host; it does not elevate inventory credentials, enroll capacity or start runners.</p>}
     <label><input type="checkbox" checked={approved} onChange={e=>setApproved(e.target.checked)}/> {cleanBaseline?"I approve only the reviewed prepared initialization on this pinned host.":"I approve these host changes for the pinned target above."}</label>
     <button type="button" disabled={busy||!approved} onClick={()=>send("apply")}>Apply reviewed Incus setup</button></>}</>}
-    {target?.bridge_apply_configured===true&&<BridgePackage target={target} plan={bridgePlan} busy={busy} blocked={bridgeBlocked}
+    {target?.bridge_apply_configured===true&&<BridgePackage target={target} plan={bridgePlan} refusalCode={bridgeRefusal} busy={busy} blocked={bridgeBlocked}
       status={bridgeStatus} approved={bridgeApproved} onApprove={setBridgeApproved} onSend={send}/>}
     {hasStockStage(target)&&<ReviewedDisabledStage key={target.target_id} target={target} blocked={busy||target.running===true||held||bridgeUnresolved}
       attempt={Object.hasOwn(stockAttempts,target.target_id)?stockAttempts[target.target_id]:null} onAttempt={(targetID,attempt)=>setStockAttempts(previous=>({...previous,[targetID]:attempt}))}/>}

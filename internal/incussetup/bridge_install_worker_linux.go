@@ -363,7 +363,7 @@ func ExecuteBoundedBridgePrerequisiteApply(ctx context.Context, req BoundedBridg
 		nextStatus.WriteString("\n\n")
 	}
 	nextStatus.WriteString(newStanza)
-	nextStatus.WriteString("\n")
+	nextStatus.WriteString("\n\n")
 	if err := atomicWriteFile(filepath.Join(dpkgDir, "status"), nextStatus.Bytes(), 0644); err != nil {
 		return empty, nil, err
 	}

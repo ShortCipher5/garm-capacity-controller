@@ -23,18 +23,21 @@ type BridgeSetupBackend interface {
 }
 
 type BridgeSetupReview struct {
-	Plan     incussetup.BridgeDependencyPlan
-	Approve  func(string, time.Time) (incussetup.BridgePrerequisiteApplyApproval, error)
-	Dispatch func(context.Context, incussetup.BridgePrerequisiteApplyApproval) (incussetup.BridgePrerequisiteApplyResult, error)
+	Plan          incussetup.BridgeDependencyPlan
+	EffectSummary *incussetup.BridgeArchiveEffectSummary
+	Refusal       *incussetup.BridgeEffectPlanRefusal
+	Approve       func(string, time.Time) (incussetup.BridgePrerequisiteApplyApproval, error)
+	Dispatch      func(context.Context, incussetup.BridgePrerequisiteApplyApproval) (incussetup.BridgePrerequisiteApplyResult, error)
 }
 
 type bridgeSetupPlanView struct {
-	Digest       string    `json:"digest"`
-	Package      string    `json:"package"`
-	Version      string    `json:"version"`
-	Architecture string    `json:"architecture"`
-	TargetID     string    `json:"target_id"`
-	Expires      time.Time `json:"expires_at"`
+	Digest        string                                 `json:"digest"`
+	Package       string                                 `json:"package"`
+	Version       string                                 `json:"version"`
+	Architecture  string                                 `json:"architecture"`
+	TargetID      string                                 `json:"target_id"`
+	Expires       time.Time                              `json:"expires_at"`
+	EffectSummary *incussetup.BridgeArchiveEffectSummary `json:"effect_summary,omitempty"`
 }
 
 func bridgeSetupPlanSummary(plan incussetup.BridgeDependencyPlan, id string, now time.Time) (bridgeSetupPlanView, bool) {
@@ -48,7 +51,7 @@ func bridgeSetupPlanSummary(plan incussetup.BridgeDependencyPlan, id string, now
 		return bridgeSetupPlanView{}, false
 	}
 	pkg := doc.Packages[0]
-	return bridgeSetupPlanView{plan.ReviewDigest(), pkg.Name, pkg.Version, pkg.Architecture, id, doc.Expires}, true
+	return bridgeSetupPlanView{Digest: plan.ReviewDigest(), Package: pkg.Name, Version: pkg.Version, Architecture: pkg.Architecture, TargetID: id, Expires: doc.Expires}, true
 }
 
 func (h *Handler) serveBridgeSetup(w http.ResponseWriter, r *http.Request, s *setupHandler, t IncusSetupTarget, id, action, digest string, confirm bool, fail func(int, string)) {
@@ -104,11 +107,25 @@ func (h *Handler) serveBridgeSetup(w http.ResponseWriter, r *http.Request, s *se
 			return
 		}
 		review, err = b.Inspect(ctx, t.Target, dependency, time.Now())
+		if err == nil && ctx.Err() == nil && review.Refusal != nil {
+			w.WriteHeader(http.StatusConflict)
+			refusalPayload := map[string]any{"code": string(review.Refusal.Code)}
+			if review.EffectSummary != nil {
+				refusalPayload["effect_summary"] = review.EffectSummary
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"target_id":      id,
+				"error":          "Reviewed package archive refused before effect; no changes started",
+				"bridge_refusal": refusalPayload,
+			})
+			return
+		}
 		view, ok := bridgeSetupPlanSummary(review.Plan, id, time.Now())
 		if err != nil || ctx.Err() != nil || !ok || review.Approve == nil || review.Dispatch == nil {
 			fail(409, "Exact signed package evidence could not be verified; no changes started")
 			return
 		}
+		view.EffectSummary = review.EffectSummary
 		s.mu.Lock()
 		s.bridgeReviews[id] = review
 		s.mu.Unlock()

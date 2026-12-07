@@ -96,3 +96,47 @@ test("HostPreflight renders independent Incus, ZFS witness, stock OpenZFS limita
     await server.close();
   }
 });
+
+test("BridgePackage renders frozen effect summary before approval and vetted pre-effect refusal codes", async () => {
+  const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: "custom" });
+  try {
+    const { BridgePackage } = await server.ssrLoadModule("/src/incus-host-setup.jsx");
+    const target = { target_id: "edge-1", bridge_apply_configured: true };
+    const now = Date.now();
+    const archiveSHA = "a".repeat(64);
+    const plan = {
+      target,
+      version: "2.91-1",
+      architecture: "amd64",
+      digest: "b".repeat(64),
+      effectSummary: { archiveSHA256: archiveSHA, files: 3, dirs: 2, symlinks: 1, conffiles: 0, dependencies: 1 },
+      expiresAt: now + 60000,
+      startedAt: { monotonic: 0, wall: now },
+      receivedAt: { monotonic: 0, wall: now },
+      remainingMs: 60000,
+    };
+    const planHTML = renderToStaticMarkup(React.createElement(BridgePackage, {
+      target, plan, refusalCode: null, busy: false, blocked: false, status: null, approved: false,
+      onApprove: () => {}, onSend: () => {},
+    }));
+    assert.match(planHTML, /Reviewed archive SHA-256/);
+    assert.match(planHTML, new RegExp(archiveSHA));
+    assert.match(planHTML, /3 file\(s\), 2 directorie\(s\), 1 symlink\(s\), 0 conffile\(s\), 1 declared dependency clause\(s\)/);
+    assert.match(planHTML, /Zero maintainer scripts, zero service actions, and zero explicit triggers verified/);
+
+    const refusalHTML = renderToStaticMarkup(React.createElement(BridgePackage, {
+      target, plan: null, refusalCode: "maintainer_scripts_require_confined_runtime",
+      busy: false, blocked: false, status: null, approved: false, onApprove: () => {}, onSend: () => {},
+    }));
+    assert.match(refusalHTML, /Pre-effect refusal: this Debian package ships maintainer scripts/);
+    assert.doesNotMatch(refusalHTML, /Install reviewed bridge package/);
+
+    const untrustedRefusalHTML = renderToStaticMarkup(React.createElement(BridgePackage, {
+      target, plan: null, refusalCode: "untrusted-raw-code",
+      busy: false, blocked: false, status: null, approved: false, onApprove: () => {}, onSend: () => {},
+    }));
+    assert.doesNotMatch(untrustedRefusalHTML, /untrusted-raw-code/);
+  } finally {
+    await server.close();
+  }
+});

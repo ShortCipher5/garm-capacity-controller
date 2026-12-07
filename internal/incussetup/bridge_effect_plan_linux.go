@@ -806,3 +806,101 @@ func parseDPKGStatoverrides(raw []byte) map[string]bool {
 	}
 	return out
 }
+
+// BridgeArchiveEffectSummary freezes the exact display-safe archive effect
+// counts and control-side boundaries inspected before any Add Server bridge
+// approval or dispatch can be issued.
+type BridgeArchiveEffectSummary struct {
+	ArchiveSHA256          string   `json:"archive_sha256"`
+	Package                string   `json:"package"`
+	Version                string   `json:"version"`
+	Architecture           string   `json:"architecture"`
+	AffectedFileCount      int      `json:"affected_file_count"`
+	AffectedDirCount       int      `json:"affected_dir_count"`
+	AffectedSymlinkCount   int      `json:"affected_symlink_count"`
+	ConffileCount          int      `json:"conffile_count"`
+	DependencyCount        int      `json:"dependency_count"`
+	MaintainerScripts      []string `json:"maintainer_scripts,omitempty"`
+	ServiceActions         []string `json:"service_actions,omitempty"`
+	ExplicitTriggers       []string `json:"explicit_triggers,omitempty"`
+	StaticDeclarationsOnly bool     `json:"static_declarations_only"`
+}
+
+// InspectBridgeArchiveEffects opens the pinned local .deb archive (bounded and
+// symlink-free), verifies its exact SHA-256 against expectedArchiveSHA, parses
+// its control and data members (.tar, .tar.gz, .tar.xz, .tar.zst), and returns
+// both the frozen summary and any pre-effect refusal (maintainer scripts,
+// service units, explicit triggers, or malformed archive) before approval.
+func InspectBridgeArchiveEffects(archivePath, expectedPkg, expectedArch, expectedVersion, expectedArchiveSHA string) (BridgeArchiveEffectSummary, *BridgeEffectPlanRefusal, error) {
+	var empty BridgeArchiveEffectSummary
+	if !filepath.IsAbs(archivePath) || filepath.Clean(archivePath) != archivePath || !bridgeCanonicalSHA256(expectedArchiveSHA) {
+		return empty, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "invalid archive path or digest pin"}, nil
+	}
+	raw, err := os.ReadFile(archivePath)
+	if err != nil {
+		return empty, nil, err
+	}
+	if int64(len(raw)) == 0 || int64(len(raw)) > bridgeDebMaxArchiveBytes {
+		return empty, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "archive size out of bounds"}, nil
+	}
+	sum := sha256.Sum256(raw)
+	if hex.EncodeToString(sum[:]) != expectedArchiveSHA {
+		return empty, &BridgeEffectPlanRefusal{Code: RefusalArchiveMalformed, Reason: "archive bytes do not match pinned SHA-256"}, nil
+	}
+	parsed, refusal := parseBridgeDebArchive(raw, expectedPkg, expectedArch, expectedVersion)
+	if refusal != nil {
+		return empty, refusal, nil
+	}
+	summary := BridgeArchiveEffectSummary{
+		ArchiveSHA256:          expectedArchiveSHA,
+		Package:                expectedPkg,
+		Version:                expectedVersion,
+		Architecture:           expectedArch,
+		DependencyCount:        len(parsed.Depends) + len(parsed.PreDepends),
+		StaticDeclarationsOnly: false,
+	}
+	for _, entry := range parsed.Payload {
+		switch entry.Kind {
+		case "file":
+			summary.AffectedFileCount++
+		case "directory":
+			summary.AffectedDirCount++
+		case "symlink":
+			summary.AffectedSymlinkCount++
+		}
+		if entry.IsConffile {
+			summary.ConffileCount++
+		}
+	}
+	for _, s := range parsed.MaintainerScripts {
+		summary.MaintainerScripts = append(summary.MaintainerScripts, s.Name)
+	}
+	if len(parsed.ServiceActions) > 0 {
+		summary.ServiceActions = append([]string(nil), parsed.ServiceActions...)
+	}
+	if len(parsed.TriggerLines) > 0 {
+		summary.ExplicitTriggers = append([]string(nil), parsed.TriggerLines...)
+	}
+	if len(summary.MaintainerScripts) > 0 {
+		return summary, &BridgeEffectPlanRefusal{
+			Code:   RefusalMaintainerScripts,
+			Reason: "package ships maintainer scripts requiring an audited confined script runtime",
+			Detail: summary.MaintainerScripts,
+		}, nil
+	}
+	if len(summary.ServiceActions) > 0 {
+		return summary, &BridgeEffectPlanRefusal{
+			Code:   RefusalServiceActions,
+			Reason: "package includes systemd/init service actions outside the bounded worker scope",
+			Detail: summary.ServiceActions,
+		}, nil
+	}
+	if len(summary.ExplicitTriggers) > 0 {
+		return summary, &BridgeEffectPlanRefusal{
+			Code:   RefusalTransitiveTriggers,
+			Reason: "package declares explicit dpkg triggers requiring a reviewed trigger runtime",
+			Detail: summary.ExplicitTriggers,
+		}, nil
+	}
+	return summary, nil, nil
+}

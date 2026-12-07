@@ -17,6 +17,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/ulikunitz/xz"
+	"golang.org/x/sys/unix"
 )
 
 func buildSyntheticDeb(t *testing.T, controlFiles, payloadFiles map[string][]byte, controlMemberName string) []byte {
@@ -499,5 +500,102 @@ func TestBoundedBridgeNativeXZAndZstdArchivesAndMalformedInputs(t *testing.T) {
 				t.Fatalf("%s wrote payload file on refusal", tc.name)
 			}
 		})
+	}
+}
+
+func TestBoundedBridgeWorkerCouplesWithTargetOwnerFrontendLockAndPoststateParser(t *testing.T) {
+	ctx := context.Background()
+	baseStatus := "Package: libc6\nStatus: install ok installed\nArchitecture: amd64\nVersion: 2.41-1\n\n"
+	baseControl := map[string][]byte{
+		"./control": []byte("Package: dnsmasq-base\nArchitecture: amd64\nVersion: 2.91-1\nDepends: libc6\nDescription: lock-coupled test\n"),
+	}
+	basePayload := map[string][]byte{
+		"./usr/sbin/":        nil,
+		"./usr/sbin/dnsmasq": []byte("#!/bin/lock-coupled-dnsmasq\n"),
+	}
+	ctrlBytes := buildCompressedTar(t, baseControl, nil, "xz")
+	dataBytes := buildCompressedTar(t, basePayload, nil, "xz")
+	deb := assembleArDeb("control.tar.xz", ctrlBytes, "data.tar.xz", dataBytes)
+	debSum := sha256.Sum256(deb)
+	debSHA := hex.EncodeToString(debSum[:])
+
+	// Also verify InspectBridgeArchiveEffects on disk accepts the clean .tar.xz .deb
+	// and refuses one with a postinst maintainer script.
+	debFile := filepath.Join(t.TempDir(), "dnsmasq-base.deb")
+	if err := os.WriteFile(debFile, deb, 0600); err != nil {
+		t.Fatal(err)
+	}
+	summary, refusal, err := InspectBridgeArchiveEffects(debFile, "dnsmasq-base", "amd64", "2.91-1", debSHA)
+	if err != nil || refusal != nil || summary.AffectedFileCount != 1 || summary.AffectedDirCount != 1 || summary.DependencyCount != 1 {
+		t.Fatalf("InspectBridgeArchiveEffects clean .tar.xz failed: summary=%+v refusal=%v err=%v", summary, refusal, err)
+	}
+
+	scriptDeb := assembleArDeb("control.tar.xz", buildCompressedTar(t, map[string][]byte{
+		"./control":  baseControl["./control"],
+		"./postinst": []byte("#!/bin/sh\nadduser --system dnsmasq\n"),
+	}, nil, "xz"), "data.tar.xz", dataBytes)
+	scriptSum := sha256.Sum256(scriptDeb)
+	scriptFile := filepath.Join(t.TempDir(), "dnsmasq-base-postinst.deb")
+	if err := os.WriteFile(scriptFile, scriptDeb, 0600); err != nil {
+		t.Fatal(err)
+	}
+	scriptSummary, scriptRefusal, err := InspectBridgeArchiveEffects(scriptFile, "dnsmasq-base", "amd64", "2.91-1", hex.EncodeToString(scriptSum[:]))
+	if err != nil || scriptRefusal == nil || scriptRefusal.Code != RefusalMaintainerScripts || len(scriptSummary.MaintainerScripts) != 1 {
+		t.Fatalf("InspectBridgeArchiveEffects did not refuse postinst: summary=%+v refusal=%v err=%v", scriptSummary, scriptRefusal, err)
+	}
+
+	// Simulate exact bridgeLaunchReviewedInstall lock sequence:
+	// 1) Target owner holds lock-frontend across the entire apply.
+	// 2) Target owner checks prestate with bridgeInspectInstallerDPKGState.
+	// 3) Worker executes ExecuteBoundedBridgePrerequisiteApply under lock + triggers/Lock.
+	// 4) Target owner reopens witness sources excluding lock-frontend and verifies poststate.
+	root, statusSHA := setupFakeDPKGRoot(t, baseStatus)
+	dpkgDir := filepath.Join(root, "var/lib/dpkg")
+	owner := uint32(os.Getuid())
+	dirFD, err := unix.Openat2(unix.AT_FDCWD, dpkgDir, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(dirFD)
+
+	files, err := bridgeDPKGOpenWitnessSources(dirFD, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeBridgeWitnessSources(files)
+	if err := setBridgeDPKGWorkerLock(files[0], true); err != nil {
+		t.Fatal(err)
+	}
+	defer setBridgeDPKGWorkerLock(files[0], false)
+
+	before, err := bridgeInspectInstallerDPKGState(ctx, files)
+	if err != nil || before.packageRow.state != bridgeDPKGNotPresent || fmt.Sprintf("%x", before.statusSHA256) != statusSHA {
+		t.Fatalf("unexpected prestate: %+v err=%v", before, err)
+	}
+
+	pin := func(c string) string { return strings.Repeat(c, 64) }
+	out, applyRefusal, err := ExecuteBoundedBridgePrerequisiteApply(ctx, BoundedBridgeApplyRequest{
+		RootFS: root, OwnerUID: owner, TargetID: "edge-1",
+		HostSHA256: pin("1"), MachineIDSHA256: pin("2"),
+		AttemptSHA256: pin("3"), PlanSHA256: pin("4"),
+		BeforeStatusSHA: statusSHA, ArchiveSHA256: debSHA, ArchiveBytes: deb,
+		Package: "dnsmasq-base", Architecture: "amd64", Version: "2.91-1",
+	})
+	if err != nil || applyRefusal != nil {
+		t.Fatalf("worker apply failed under held frontend lock: refusal=%v err=%v", applyRefusal, err)
+	}
+
+	postFiles, err := bridgeDPKGOpenWitnessSourcesExceptFrontend(dirFD, owner)
+	if err != nil {
+		t.Fatalf("reopening poststate sources failed: %v", err)
+	}
+	defer closeBridgeWitnessSources(postFiles)
+	live, err := bridgeInspectInstallerDPKGState(ctx, postFiles)
+	if err != nil || live.packageRow.state != bridgeDPKGInstalled || live.packageRow.version != "2.91-1" ||
+		fmt.Sprintf("%x", live.statusSHA256) != out.AfterStatusSHA256 {
+		t.Fatalf("target owner poststate parser mismatch: live=%+v wantSHA=%s err=%v", live, out.AfterStatusSHA256, err)
 	}
 }
