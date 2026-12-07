@@ -79,6 +79,7 @@ func (h ResourceMonitorHint) Valid() bool {
 }
 
 type Report struct {
+	CleanBaselineReceipt string               `json:"clean_baseline_receipt,omitempty"`
 	ResourceMonitorHint  *ResourceMonitorHint `json:"resource_monitor_hint,omitempty"`
 	IncusPreflightReason string               `json:"incus_preflight_reason,omitempty"`
 	NativeArchitecture   string               `json:"native_architecture,omitempty"`
@@ -129,6 +130,9 @@ func ValidIncusPreflightReason(state, reason string) bool {
 }
 
 func (r Report) valid(mode, nonce string) bool {
+	if r.CleanBaselineReceipt != "" && (mode != "inspect" || r.State != "pristine" || r.Outcome != "observed" || !bridgeCanonicalSHA256(r.CleanBaselineReceipt)) {
+		return false
+	}
 	if r.ResourceMonitorHint != nil && (mode != "inspect" || !r.ResourceMonitorHint.Valid()) {
 		return false
 	}
@@ -210,7 +214,7 @@ func exactBridgeInspectionIdentityKeys(raw []byte) bool {
 			}
 			seen[name] = true
 		}
-		for _, canonical := range []string{"native_architecture", "server_certificate_sha256", "root_storage_driver", "incus_preflight_reason"} {
+		for _, canonical := range []string{"native_architecture", "server_certificate_sha256", "root_storage_driver", "incus_preflight_reason", "clean_baseline_receipt"} {
 			if strings.EqualFold(name, canonical) {
 				if name != canonical || seen[name] || len(value) < 3 || value[0] != '"' || value[len(value)-1] != '"' {
 					return false
@@ -248,16 +252,37 @@ func (t Target) Run(ctx context.Context, key ssh.Signer, previous *Report) (Repo
 	return t.run(ctx, key, previous, (&net.Dialer{Timeout: 5 * time.Second}).DialContext)
 }
 func (t Target) run(ctx context.Context, key ssh.Signer, prev *Report, dial func(context.Context, string, string) (net.Conn, error)) (Report, error) {
+	return t.runWithClean(ctx, key, prev, nil, dial)
+}
+func (t Target) runWithClean(ctx context.Context, key ssh.Signer, prev *Report, baseline *CleanBaseline, dial func(context.Context, string, string) (net.Conn, error)) (Report, error) {
+	return t.runWithCleanGuard(ctx, key, prev, baseline, dial, nil)
+}
+func (t Target) runWithCleanGuard(ctx context.Context, key ssh.Signer, prev *Report, baseline *CleanBaseline, dial func(context.Context, string, string) (net.Conn, error), stillAuthorized func(context.Context) bool) (Report, error) {
 	var z Report
-	if !t.Valid() || key == nil || ssh.FingerprintSHA256(key.PublicKey()) != t.AdminFingerprint {
+	if ctx == nil || ctx.Err() != nil || !t.Valid() || key == nil || ssh.FingerprintSHA256(key.PublicKey()) != t.AdminFingerprint {
 		return z, Err
 	}
 	mode, state, version := "inspect", "", ""
 	if prev != nil {
-		if !prev.Mutable() || !prev.valid("inspect", prev.Nonce) {
+		if !prev.Mutable() || !prev.valid("inspect", prev.Nonce) || (baseline == nil && prev.CleanBaselineReceipt != "") {
 			return z, Err
 		}
 		mode, state, version = "apply", prev.State, prev.Version
+	}
+
+	var clean cleanBaselineWire
+	if baseline != nil {
+		if !baseline.Valid(time.Now()) || (prev != nil && t.CleanReview(*baseline, *prev) == "") {
+			return z, Err
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, baseline.ExpiresAt)
+		defer cancel()
+		clean.Baseline = *baseline
+		if prev != nil {
+			clean.ReviewNonce = prev.Nonce
+			clean.ReviewReceipt = prev.CleanBaselineReceipt
+		}
 	}
 	n := make([]byte, 32)
 	if _, e := rand.Read(n); e != nil {
@@ -265,6 +290,12 @@ func (t Target) run(ctx context.Context, key ssh.Signer, prev *Report, dial func
 	}
 	nonce := hex.EncodeToString(n)
 	address := net.JoinHostPort(t.Address, strconv.Itoa(int(t.Port)))
+	guard := func() bool {
+		return ctx.Err() == nil && (stillAuthorized == nil || stillAuthorized(ctx)) && ctx.Err() == nil
+	}
+	if !guard() {
+		return z, Err
+	}
 	conn, e := dial(ctx, "tcp", address)
 	if e != nil {
 		return z, Err
@@ -289,7 +320,15 @@ func (t Target) run(ctx context.Context, key ssh.Signer, prev *Report, dial func
 	}
 	defer s.Close()
 	// No request field enters a shell command. Both script and command are compiled in.
-	wire := []any{mode, state, version, nonce}
+	wireMode := mode
+	if baseline != nil {
+		wireMode += "-clean"
+	}
+	wire := []any{wireMode, state, version, nonce}
+	if baseline != nil {
+		wire = append(wire, clean)
+	}
+
 	if t.Bootstrap != nil && mode == "apply" {
 		wire = append(wire, map[string]string{"project": t.Bootstrap.Project, "listen": t.Bootstrap.Listen, "fingerprint": t.Bootstrap.Fingerprint, "public_der": t.Bootstrap.PublicDER})
 	}
@@ -299,7 +338,7 @@ func (t Target) run(ctx context.Context, key ssh.Signer, prev *Report, dial func
 	s.Stdout = out
 	s.Stderr = io.Discard
 	command := "/usr/bin/sudo -n /usr/bin/python3 -I -c '" + strings.ReplaceAll(recipe, "'", "'\"'\"'") + "'"
-	if s.Run(command) != nil {
+	if !guard() || s.Run(command) != nil {
 		return z, Err
 	}
 	dec := json.NewDecoder(bytes.NewReader(out.Bytes()))
@@ -324,7 +363,9 @@ func (t Target) run(ctx context.Context, key ssh.Signer, prev *Report, dial func
 	} else if t.Bootstrap != nil && mode == "apply" && z.Outcome == "verified" {
 		return Report{}, Err
 	}
-	if !z.valid(mode, nonce) {
+	if !z.valid(mode, nonce) || (baseline == nil && z.CleanBaselineReceipt != "") ||
+		(baseline != nil && (!baseline.Valid(time.Now()) || mode == "inspect" && !validCleanInspection(z) && !validCleanDiagnostic(z) ||
+			mode == "apply" && (z.Outcome != "verified" || z.State != "configured"))) {
 		return Report{}, Err
 	}
 	return z, nil

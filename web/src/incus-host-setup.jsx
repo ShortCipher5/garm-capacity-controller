@@ -8,6 +8,15 @@ const states = {
   manual_review: "Existing or partial host state was detected. No automatic change is offered. Check the daemon, pool, profile and previous installation before continuing.",
   unsupported: "OS, init system or Incus major version is outside this recipe. No automatic change is offered."
 };
+const cleanBaselineSummary = {
+  missing:"Prepared Incus was not found. This clean-image route does not install packages. Recheck the supported image before continuing.",
+  pristine:"Incus is present and pristine on this prepared host. Initialization requires its own current review and approval.",
+  pristine_missing_dnsmasq:"The prepared host is missing a bridge prerequisite. Guided clean initialization is not offered; review the existing state separately.",
+  configured:"Incus is already configured. Preserve this installation; this clean-image route will not initialize it again.",
+  manual_review:"Existing, partial or uncertain Incus state was observed. Preserve it and review the host manually.",
+  unsupported:"This host does not match the supported clean baseline. Preserve it; guided initialization is not offered.",
+};
+const cleanReviewLimitMs = 5 * 60 * 1000;
 const unresolvedHoldCode = "unresolved_installation_hold";
 const holdMessage = "Installation on hold: an earlier installation outcome is unknown. You can inspect this host, but inspection does not clear the hold. Contact the operator before trying again.";
 
@@ -595,7 +604,8 @@ export function IncusHostSetup({onDiscoveryHint}) {
       // Also fence a preview whose request began before a BFCache restore.
       previewEpoch.current++;
       setBridgePlan(null);setBridgeApproved(false);
-      setReview(current=>current?.bridgePreview?{...current,bridgePreview:null}:current);
+      setReview(current=>current&&(current.bridgePreview||current.cleanReviewWindow)?
+        {...current,bridgePreview:null,cleanReviewWindow:null}:current);
     };
     window.addEventListener("pageshow",restored);
     return ()=>{
@@ -604,14 +614,36 @@ export function IncusHostSetup({onDiscoveryHint}) {
     };
   },[]);
   const target=targets.find(t=>t.target_id===id);
+  const cleanBaseline=target?.clean_baseline_profile===true;
+  const cleanReviewWindow=review?.cleanReviewWindow;
   const held=target?.unresolved_installation_hold===true;
   const preview=review?.bridgePreview;
   const bridgeStatus=Object.hasOwn(bridgeAttempts,id)?bridgeAttempts[id]:null;
   const bridgeUnresolved=Boolean(bridgeStatus&&bridgeStatus!=="verified");
   const bridgeBlocked=held||target?.running===true;
-  const reviewAvailable=!held && !bridgeUnresolved && !target?.running && review?.target_id===id &&
+  function cleanReviewCurrent() {
+    return cleanReviewWindow?.target===target && review?.report.state==="pristine" &&
+      bridgePreviewRemaining(cleanReviewWindow,readBridgePreviewClock(),cleanReviewWindow.receivedAt)>0;
+  }
+  const reviewAvailable=(!cleanBaseline || cleanReviewCurrent()) && !held && !bridgeUnresolved && !target?.running && review?.target_id===id &&
     review?.host_preflight?.stock_dir_apply_withheld!==true && canApplyState(review.report?.state) && validReviewDigest(review.review_digest) &&
     (review.report.state!=="missing" || validDebianVersion(review.report.server_version));
+  useEffect(()=>{
+    if(!cleanReviewWindow)return;
+    let previous=cleanReviewWindow.receivedAt,timer;
+    const check=()=>{
+      clearTimeout(timer);
+      const now=readBridgePreviewClock(), remaining=bridgePreviewRemaining(cleanReviewWindow,now,previous);
+      if(remaining<=0){
+        setApproved(false);
+        setReview(current=>current?.cleanReviewWindow===cleanReviewWindow?{...current,cleanReviewWindow:null}:current);
+        return;
+      }
+      previous=now;timer=setTimeout(check,Math.min(1000,remaining));
+    };
+    window.addEventListener("focus",check);document.addEventListener("visibilitychange",check);check();
+    return ()=>{clearTimeout(timer);window.removeEventListener("focus",check);document.removeEventListener("visibilitychange",check);};
+  },[cleanReviewWindow]);
   useEffect(()=>{
     if(!preview)return;
     let previous=preview.receivedAt;
@@ -659,7 +691,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
     setTargets(previous=>previous.map(t=>t.target_id===targetID?{...t,unresolved_installation_hold:true}:t));
   }
   async function send(action){
-    if(active.current || (action!=="list"&&!target) || (action==="apply"&&(!reviewAvailable||!approved)))return;
+    if(active.current || (action!=="list"&&!target) || (action==="apply"&&(!reviewAvailable||!approved||(cleanBaseline&&!cleanReviewCurrent()))))return;
     const bridge=["bridge_review","bridge_apply","bridge_receipt"].includes(action);
     const bridgeChange=action==="bridge_apply";
     if (bridge && (target.bridge_apply_configured!==true ||
@@ -737,13 +769,21 @@ export function IncusHostSetup({onDiscoveryHint}) {
       if(data.unresolved_installation_hold===true)latchHold(body.target_id);
       const bridgePreview=epoch===previewEpoch.current?bridgePreviewFrom(data,startedAt):null;
       delete data.bridge_dependency_preview;
-      setReview({...data,bridgePreview});
+      const receivedAt=readBridgePreviewClock();
+      // Bound clean approval to this exact target and inspection; the
+      // gateway still rechecks the prepared receipt and may refuse earlier.
+      const windowDraft=cleanBaseline&&data.report.state==="pristine"&&validReviewDigest(data.review_digest)&&
+        epoch===previewEpoch.current&&startedAt&&receivedAt?
+        {target,startedAt,receivedAt,remainingMs:cleanReviewLimitMs}:null;
+      const cleanReviewWindow=windowDraft&&bridgePreviewRemaining(windowDraft,receivedAt,startedAt)>0?windowDraft:null;
+      setReview({...data,bridgePreview,cleanReviewWindow});
     }catch(e){
        if(active.current===controller){
          if(change)latchHold(body.target_id);
          setMessage(bridgeChange?"Package request outcome unavailable. Check the receipt without installing; do not replay the request."
            :bridge?"No verified bridge package information is available. No installation request was sent."
-           :change?"Outcome unknown. Reload target status, then inspect. Do not replay a lost request.":String(e.message));
+           :change?"Outcome unknown. Reload target status, then inspect. Do not replay a lost request."
+           :cleanBaseline&&action==="inspect"?"The prepared host could not be verified. Preserve it; initialization is not offered.":String(e.message));
        }
      }
     finally{clearTimeout(timer);if(active.current===controller){active.current=null;setBusy(false);}}
@@ -755,11 +795,12 @@ export function IncusHostSetup({onDiscoveryHint}) {
     <label>Incus setup target <select value={id} disabled={busy} onChange={e=>{setID(e.target.value);setReview(null);setBridgePlan(null);setBridgeApproved(false);setApproved(false);setMessage("");onDiscoveryHint?.(null);}}><option value="">Choose a pinned server</option>{targets.map(t=><option key={t.target_id}>{t.target_id}</option>)}</select></label>
     {target&&<><p>Destination: {target.admin_user}@{target.address}:{target.port}. Host pin: <code>{target.host_key}</code>. Administrator key: <code>{target.admin_key_fingerprint}</code>. Recipe: <code>{target.recipe_sha256}</code>.</p>
     {target.bootstrap&&<p>Fresh host connector: create restricted project <code>{target.bootstrap.project}</code>; attach the verified minimal root pool and managed bridge to its default profile; trust only the client certificate <code>{target.bootstrap.client_certificate_sha256}</code> in this project; then bind the Incus HTTPS listener to <code>{target.bootstrap.listen}</code>. This client can manage resources in the project, not on the entire host. The private key never goes to the server. Existing setups are not modified.</p>}
+    {cleanBaseline&&<p>Prepared clean-image target. This route checks for an existing pristine Incus installation and does not install packages.</p>}
     <p>Last installation: {installationStatus(target)}</p>
     {held&&<p>{holdMessage}</p>}
     {!review&&<SetupWorkflow workflow={target.workflow}/>}
     <button type="button" disabled={busy||target.running} onClick={()=>send("inspect")}>Inspect host without installing</button></>}
-    {review&&<><h5>Read-only host observation</h5><SetupWorkflow workflow={review.workflow}/><p>{states[review.report.state]} {review.report.server_version&&(review.report.state==="missing"?"Debian package candidate: ":"Daemon version: ")+review.report.server_version+"."}</p>
+    {review&&<><h5>Read-only host observation</h5><SetupWorkflow workflow={review.workflow}/><p>{(cleanBaseline?cleanBaselineSummary:states)[review.report.state]} {(!cleanBaseline||review.report.state!=="missing")&&review.report.server_version&&(review.report.state==="missing"?"Debian package candidate: ":"Daemon version: ")+review.report.server_version+"."}</p>
     <HostPreflight preflight={review.host_preflight} incusState={review.report.state} rootDriver={review.report.root_storage_driver}/>
     {review.report.state==="configured"&&<p>Default profile root storage {typeof review.report.root_storage_driver==="string" && /^[a-z][a-z0-9-]{0,31}$/.test(review.report.root_storage_driver)
       ? <><code>{review.report.root_storage_driver}</code>.</>
@@ -770,8 +811,9 @@ export function IncusHostSetup({onDiscoveryHint}) {
       <><p>No current reviewed Debian candidate for this inspection.</p><BridgeAPTHint hint={review.report.bridge_apt_hint}/></>)}
     {review.report.state==="configured"&&(held||bridgeUnresolved)&&<p>Connector handoff is unavailable while installation is on hold. Placement is not enabled.</p>}
     {review.report.state==="configured"&&!held&&!bridgeUnresolved&&<p>Controller connection: {matchedProfile?"authenticated and matched to this server via "+matchedProfile:["unavailable_or_mismatch","authenticated_same_daemon"].includes(review.connector_route)?"could not verify that the configured profile connects to this server":"no verified connector profile supplied"}. Placement is not enabled. {matchedProfile?<a href="#server-discovery" onClick={e=>{if(!e.altKey&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey)onDiscoveryHint?.(matchedProfile);}}>Continue to server discovery and disabled host enrollment</a>:"Verify the configured connector identity before continuing."}</p>}
-    {reviewAvailable&&<><h5>Changes awaiting approval</h5><p>Fixed recipe: {review.report.state==="missing"&&<><code>apt-get install incus={review.report.server_version}</code>, then verify the daemon is pristine. </>}<code>incus admin init --minimal</code> runs only while pristine. No custom commands are accepted here. Re-enter the setup token to apply. Installation changes the pinned host; it does not elevate inventory credentials, enroll capacity or start runners.</p>
-    <label><input type="checkbox" checked={approved} onChange={e=>setApproved(e.target.checked)}/> I approve these host changes for the pinned target above.</label>
+    {cleanBaseline&&review.report.state==="pristine"&&!reviewAvailable&&<p>No current prepared initialization is offered. Inspect again or review any reported hold. Nothing was installed.</p>}
+    {reviewAvailable&&<><h5>Changes awaiting approval</h5>{cleanBaseline?<p>Prepared initialization only: run <code>incus admin init --minimal</code> on this pinned host while Incus is pristine. No APT commands or package changes are part of this initialization. Re-enter the setup token to apply. This does not enroll capacity or start runners.</p>:<p>Fixed recipe: {review.report.state==="missing"&&<><code>apt-get install incus={review.report.server_version}</code>, then verify the daemon is pristine. </>}<code>incus admin init --minimal</code> runs only while pristine. No custom commands are accepted here. Re-enter the setup token to apply. Installation changes the pinned host; it does not elevate inventory credentials, enroll capacity or start runners.</p>}
+    <label><input type="checkbox" checked={approved} onChange={e=>setApproved(e.target.checked)}/> {cleanBaseline?"I approve only the reviewed prepared initialization on this pinned host.":"I approve these host changes for the pinned target above."}</label>
     <button type="button" disabled={busy||!approved} onClick={()=>send("apply")}>Apply reviewed Incus setup</button></>}</>}
     {target?.bridge_apply_configured===true&&<BridgePackage target={target} plan={bridgePlan} busy={busy} blocked={bridgeBlocked}
       status={bridgeStatus} approved={bridgeApproved} onApprove={setBridgeApproved} onSend={send}/>}

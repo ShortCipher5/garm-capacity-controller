@@ -1,5 +1,6 @@
 """Fixed Debian 13 Incus onboarding recipe. This module is never imported from the host."""
 import base64
+import datetime
 import hashlib
 import ipaddress
 import ssl
@@ -681,7 +682,174 @@ def transition(expected, observe, install_pkg, init, before_write, configure=Non
     return "verified", state, version
 
 
-def apply(expected, digest, connector=None):
+def clean_fixed_bytes(path, limit):
+    parts = path.split("/")[1:]
+    held = []
+    try:
+        flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        held.append(os.open("/", flags))
+        for name in parts[:-1]:
+            if not protected_monitor_directory(os.fstat(held[-1]), 0):
+                raise Unknown()
+            held.append(os.open(name, flags, dir_fd=held[-1]))
+        if not protected_monitor_directory(os.fstat(held[-1]), 0):
+            raise Unknown()
+        held.append(os.open(parts[-1], os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=held[-1]))
+        first = os.fstat(held[-1])
+        if not stat.S_ISREG(first.st_mode) or first.st_uid or first.st_mode & 0o022 or first.st_nlink != 1:
+            raise Unknown()
+        with open("/proc/self/fd/" + str(held[-1]), "rb") as reader:
+            value = reader.read(limit + 1)
+            if not value or len(value) > limit or monitor_path_identity(os.fstat(reader.fileno())) != monitor_path_identity(first):
+                raise Unknown()
+        for index, name in reversed(tuple(enumerate(parts))):
+            pinned = os.fstat(held[index + 1])
+            if (monitor_path_identity(pinned) != monitor_path_identity(os.stat(name, dir_fd=held[index], follow_symlinks=False))
+                    or index == len(parts) - 1 and monitor_path_identity(pinned) != monitor_path_identity(first)):
+                raise Unknown()
+        return value
+    finally:
+        for descriptor in reversed(held):
+            os.close(descriptor)
+
+
+def clean_expected(clock, clean, applying):
+    keys = {"baseline", "review_nonce", "review_receipt"} if applying else {"baseline"}
+    if not isinstance(clean, dict) or set(clean) != keys or not isinstance(clean["baseline"], dict):
+        raise Unknown()
+    baseline = clean["baseline"]
+    pins = {"profile_sha256", "image_sha256", "inspection_sha256", "recipe_sha256",
+            "host_provision_sha256", "machine_id_sha256"}
+    if set(baseline) != pins | {"boot_id", "incus_version", "dnsmasq_base_version", "issued_at", "expires_at"}:
+        raise Unknown()
+    for field in pins:
+        if not re.fullmatch(r"[a-f0-9]{64}", baseline[field]) or baseline[field] == "0" * 64:
+            raise Unknown()
+    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", baseline["boot_id"]) or baseline["boot_id"].replace("-", "") == "0" * 32:
+        raise Unknown()
+    if (len(baseline["incus_version"]) > 80 or len(baseline["dnsmasq_base_version"]) > 80
+            or baseline["incus_version"].endswith("-") or baseline["dnsmasq_base_version"].endswith("-")
+            or not re.fullmatch(r"(?:[0-9]+:)?[67][.][0-9][0-9A-Za-z.+~-]*", baseline["incus_version"])
+            or not re.fullmatch(r"(?:[0-9]+:)?[0-9][0-9A-Za-z.+~-]*", baseline["dnsmasq_base_version"])):
+        raise Unknown()
+    issued = datetime.datetime.fromisoformat(baseline["issued_at"])
+    expires = datetime.datetime.fromisoformat(baseline["expires_at"])
+    if not issued <= clock() < expires or expires - issued > datetime.timedelta(hours=24):
+        raise Unknown()
+    if applying and any(not re.fullmatch(r"[a-f0-9]{64}", clean[field]) or clean[field] == "0" * 64
+                        for field in ("review_nonce", "review_receipt")):
+        raise Unknown()
+    return baseline
+
+
+def clean_packages(baseline):
+    if native_package_architecture() != "amd64":
+        raise Unknown()
+    for package, want in (("incus", baseline["incus_version"]),
+                          ("dnsmasq-base", baseline["dnsmasq_base_version"])):
+        row = bridge_package_query("-W", "-f=${binary:Package}\t${Architecture}\t${Version}\t${Status}\n", package)
+        allowed = {f"{name}\tamd64\t{want}\t{status} ok installed\n".encode("ascii")
+                   for name in (package, package + ":amd64") for status in ("install", "hold")}
+        if row.returncode or row.stderr or row.stdout not in allowed:
+            raise Unknown()
+    audit = subprocess.run(["/usr/bin/dpkg", "--audit"], env=ENV, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3, check=False)
+    if audit.returncode or audit.stdout or audit.stderr or prepared_bridge_helper_state() != "installed":
+        raise Unknown()
+    package_db = clean_fixed_bytes("/var/lib/dpkg/status", 16 << 20)
+    if re.search(rb"(?m)^Triggers-(?:Pending|Awaited):", package_db):
+        raise Unknown()
+    return hashlib.sha256(package_db).hexdigest()
+
+
+def clean_daemon_leaf(version):
+    daemon = api("")["environment"]
+    cert = daemon.get("certificate_fingerprint", "")
+    pem = daemon.get("certificate", "")
+    if (daemon.get("server_version") != version or not re.fullmatch(r"[0-9a-f]{64}", cert)
+            or not isinstance(pem, str) or not 0 < len(pem) <= 12000):
+        raise Unknown()
+    der = ssl.PEM_cert_to_DER_cert(pem)
+    if not 0 < len(der) <= 8192 or hashlib.sha256(der).hexdigest() != cert:
+        raise Unknown()
+    return cert, der
+
+
+def clean_daemon_certificate(version):
+    return clean_daemon_leaf(version)[0]
+
+
+def clean_observation(clean, nonce, applying=False, readonly_diagnostics=False, with_identity=False):
+    utc_now = lambda: datetime.datetime.now(datetime.timezone.utc)
+    baseline = clean_expected(utc_now, clean, applying)
+    provision_path = "/etc/garm/tier2-clean-host.json"
+    provision = hashlib.sha256(clean_fixed_bytes(provision_path, 16 << 10)).hexdigest()
+    if provision != baseline["host_provision_sha256"]:
+        raise Unknown()
+    machine = hashlib.sha256(clean_fixed_bytes("/etc/machine-id", 128)).hexdigest()
+    # Kernel boot identity is a fixed procfs read, never a request path.
+    boot = clean_fixed_bytes("/proc/sys/kernel/random/boot_id", 64).decode("ascii").rstrip("\n")
+    def matching_scope():
+        return (hashlib.sha256(clean_fixed_bytes(provision_path, 16 << 10)).hexdigest() == provision
+                and hashlib.sha256(clean_fixed_bytes("/etc/machine-id", 128)).hexdigest() == machine
+                and clean_fixed_bytes("/proc/sys/kernel/random/boot_id", 64).decode("ascii").rstrip("\n") == boot
+                and clean_expected(utc_now, clean, applying) == baseline)
+
+    if machine != baseline["machine_id_sha256"] or boot != baseline["boot_id"]:
+        raise Unknown()
+    daemon_socket = incus_socket_identity()
+    if daemon_socket is None:
+        if readonly_diagnostics and not applying and matching_scope() and incus_socket_identity() is None:
+            return "manual_review", "", None  # not absence, no APT candidate lookup
+        raise Unknown()
+    state, version = inspect()
+    if state != "pristine":
+        if (readonly_diagnostics and not applying
+                and state in ("configured", "pristine_missing_dnsmasq", "manual_review", "unsupported")
+                and matching_scope() and incus_socket_identity() == daemon_socket):
+            return state, version, None
+        raise Unknown()
+    package_state = clean_packages(baseline)
+    cert = clean_daemon_certificate(version)
+    if (incus_socket_identity() != daemon_socket or package_state != clean_packages(baseline)
+            or not matching_scope()
+            or clean_daemon_certificate(version) != cert or incus_socket_identity() != daemon_socket):
+        raise Unknown()
+    if clean_expected(utc_now, clean, applying) != baseline:
+        raise Unknown()
+    # Package, provisioning and boot checks can be slow. Re-read actual
+    # pristine/default resources last and bracket that final inventory with
+    # daemon identity; these reads cannot lock out independent operators.
+    if (incus_socket_identity() != daemon_socket or inspect() != ("pristine", version)
+            or clean_daemon_certificate(version) != cert or incus_socket_identity() != daemon_socket):
+        raise Unknown()
+    if clean_expected(utc_now, clean, applying) != baseline:
+        raise Unknown()
+    challenged = clean["review_nonce"] if applying else nonce
+    receipt = hashlib.sha256(json.dumps(["garm-tier2-clean-bootstrap-observation/v1",
+                                       baseline, challenged, daemon_socket, version, cert, package_state],
+                                      sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+    if applying and receipt != clean["review_receipt"]:
+        raise Unknown()
+    observation = (state, version, receipt)
+    return (*observation, (daemon_socket, cert, version)) if with_identity else observation
+
+
+def clean_configured_reply(identity, include_leaf=False):
+    daemon_socket, cert, version = identity
+    if (incus_socket_identity() != daemon_socket or inspect() != ("configured", version)
+            or configured_storage_driver(api, version, cert) != "dir"):
+        raise Unknown()
+    fingerprint, der = clean_daemon_leaf(version)
+    if fingerprint != cert or incus_socket_identity() != daemon_socket:
+        raise Unknown()
+    reply = {"server_certificate_sha256": cert}
+    if include_leaf:
+        reply["enrolled_public_der"] = base64.b64encode(der).decode("ascii")
+    return reply
+
+
+def apply(expected, digest, connector=None, clean=None):
     # A fixed, root-only file records unknown BEFORE touching APT/Incus. A lost
     # response is not permission to repeat an install or delete partial state.
     try:
@@ -718,8 +886,28 @@ def apply(expected, digest, connector=None):
                     os.fsync(parent)
                 finally:
                     os.close(parent)
-            result = transition(expected, inspect, install, initialize, lambda: record("unknown"),
-                                (lambda: bootstrap_connector(connector)) if connector else None)
+            if clean is None:
+                result = transition(expected, inspect, install, initialize, lambda: record("unknown"),
+                                    (lambda: bootstrap_connector(connector)) if connector else None)
+            else:
+                # The same existing operation journal serializes normal and
+                # clean initializers. Refuse without effects before the receipt
+                # matches, then recheck again after persisting uncertain intent.
+                if expected[0] != "pristine" or clean_observation(clean, digest, True)[:2] != expected:
+                    raise Unknown()
+                record("unknown")
+                prepared = clean_observation(clean, digest, True, with_identity=True)
+                if prepared[:2] != expected:
+                    raise Unknown()
+                original_daemon = prepared[3]
+                initialize()
+                verified_reply = clean_configured_reply(original_daemon)
+                if connector is not None:
+                    bootstrap_connector(connector)
+                    verified_reply = clean_configured_reply(original_daemon, include_leaf=True)
+                # Capture the already verified identity/leaves inside the
+                # journal, never re-probe an arbitrary new daemon for reply.
+                result = ("verified", "configured", expected[1], verified_reply)
             if result[0] == "verified":
                 record("verified")
             return result
@@ -788,21 +976,42 @@ def inspect_resource_monitor_hint(root="/", owner=0):
 
 
 def main(args):
-    if os.geteuid() != 0 or len(args) not in (4, 5):
+    if os.geteuid() != 0 or not isinstance(args, list) or len(args) not in (4, 5, 6):
         raise Unknown()
     mode, expected, expected_version, nonce = args[:4]
-    connector = args[4] if len(args) == 5 else None
-    if len(args) == 5:
+    clean_mode = mode in ("inspect-clean", "apply-clean")
+    clean = None
+    if clean_mode:
+        if len(args) < 5:
+            raise Unknown()
+        clean = args[4]
+        mode = mode.removesuffix("-clean")
+        connector = args[5] if len(args) == 6 else None
+        clean_expected(lambda: datetime.datetime.now(datetime.timezone.utc), clean, mode == "apply")
+        if mode == "inspect" and (expected != "" or expected_version != "" or connector is not None or len(args) != 5):
+            raise Unknown()
+    else:
+        if len(args) > 5:
+            raise Unknown()
+        connector = args[4] if len(args) == 5 else None
+    if connector is not None:
         if mode != "apply" or expected not in ("missing", "pristine"):
             raise Unknown()
         checked_connector(connector)
+    if not clean_mode and len(args) == 5 and connector is None:
+        raise Unknown()
     if mode not in ("inspect", "apply") or not re.fullmatch("[a-f0-9]{64}", nonce):
         raise Unknown()
+    clean_receipt = None
+    verified_clean_reply = None
     bridge_hint = None
     bridge_identity = None
     diagnostic_fingerprint = None
     preflight_reason = None
-    if mode == "inspect":
+    if mode == "inspect" and clean_mode:
+        state, version, clean_receipt = clean_observation(clean, nonce, readonly_diagnostics=True)
+        result = ("observed", state, version)
+    elif mode == "inspect":
         def observe_bridge(server, version):
             nonlocal bridge_hint, diagnostic_fingerprint
             diagnostic_fingerprint = bridge_apt_daemon_fingerprint(server, version)
@@ -818,12 +1027,22 @@ def main(args):
     else:
         if expected not in ("missing", "pristine", "configured") or not re.fullmatch(r"[0-9a-zA-Z.+:~-]{0,80}", expected_version):
             raise Unknown()
-        result = apply((expected, expected_version), nonce, connector)
+        if clean_mode:
+            if expected != "pristine" or not expected_version:
+                raise Unknown()
+            if clean_observation(clean, nonce, True)[:2] != (expected, expected_version):
+                raise Unknown()
+            outcome, state, version, verified_clean_reply = apply((expected, expected_version), nonce, connector, clean)
+            result = (outcome, state, version)
+        else:
+            result = apply((expected, expected_version), nonce, connector)
     reply = dict(zip(("outcome", "state", "server_version"), result))
     if mode == "inspect" and result[1] != "unsupported":
         monitor_hint = inspect_resource_monitor_hint()
         if monitor_hint is not None:
             reply["resource_monitor_hint"] = monitor_hint
+    if clean_receipt is not None:
+        reply["clean_baseline_receipt"] = clean_receipt
     if preflight_reason is not None:
         reply["incus_preflight_reason"] = preflight_reason
     if result[1] == "pristine_missing_dnsmasq" and bridge_hint is not None:
@@ -831,7 +1050,9 @@ def main(args):
     if (bridge_identity is not None and bridge_identity[0] == result[2] and
             bridge_identity[1]["server_certificate_sha256"] == diagnostic_fingerprint):
         reply.update(bridge_identity[1])
-    if result[1] == "configured":
+    if verified_clean_reply is not None:
+        reply.update(verified_clean_reply)
+    elif result[1] == "configured":
         env = api("")["environment"]
         fingerprint = env.get("certificate_fingerprint", "")
         if not re.fullmatch(r"[0-9a-f]{64}", fingerprint) or env.get("server_version") != result[2]:

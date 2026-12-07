@@ -959,3 +959,56 @@ test("Add Server treats a passive collector executable only as an unverified wir
   await expect(monitor).not.toContainText("collector executable");
   expect(inspections).toBe(4);
 });
+
+test("prepared clean baseline only initializes a freshly reviewed pristine target without package writes",async({page})=>{
+  const snapshots=[
+    {state:"missing",review_digest:digest,version:"6.0.4+deb13u1"},
+    {state:"pristine_missing_dnsmasq",review_digest:digest,version:"6.0.4"},
+    {state:"configured",review_digest:digest,version:"6.0.4"},
+    {state:"manual_review",review_digest:digest},
+    {state:"unknown",review_digest:digest},
+    {state:"pristine",review_digest:""},
+    {state:"pristine",review_digest:digest},
+    {state:"pristine",review_digest:digest},
+  ];
+  const calls=[];
+  let observations=0;
+  await page.route("**/admin/api/v1/incus-setup",route=>{
+    const request=route.request();
+    expect(request.headers().authorization).toBe("Bearer "+token);
+    if(request.method()==="GET")return route.fulfill({json:{targets:[{...target,clean_baseline_profile:true}]}});
+    const body=request.postDataJSON();calls.push(body);
+    if(body.action==="apply")return route.fulfill({status:202,json:{target_id:"testhost",status:"unknown",review_digest:digest}});
+    const p=snapshots[observations++];
+    return route.fulfill({json:{target_id:"testhost",review_digest:p.review_digest,
+      report:{outcome:"observed",state:p.state,server_version:p.version,placement_eligible:false}}});
+  });
+  const panel=await open(page);
+  const apply=panel.getByRole("button",{name:"Apply reviewed Incus setup",exact:true});
+  await expect(panel.getByText(/Prepared clean-image target/)).toBeVisible();
+  for(const message of [/Prepared Incus was not found/,/missing a bridge prerequisite/,/Preserve this installation/,
+    /Existing, partial or uncertain Incus state/,/prepared host could not be verified/,/No current prepared initialization is offered/]){
+    await inspect(panel);
+    await expect(panel.getByText(message)).toBeVisible();
+    await expect(apply).toHaveCount(0);
+    await expect(panel.getByText(/apt-get install incus/)).toHaveCount(0);
+  }
+  await inspect(panel);
+  await expect(apply).toBeDisabled();
+  await expect(panel.getByText(/Prepared initialization only:/)).toContainText("No APT commands or package changes");
+  await panel.getByRole("checkbox",{name:"I approve only the reviewed prepared initialization on this pinned host."}).check();
+  await expect(apply).toBeEnabled();
+  await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent("pageshow",{persisted:true})));
+  await expect(apply).toHaveCount(0);
+  await expect(panel.getByText(/No current prepared initialization is offered/)).toBeVisible();
+  await inspect(panel);
+  await expect(apply).toBeDisabled();
+  await panel.getByRole("checkbox",{name:"I approve only the reviewed prepared initialization on this pinned host."}).check();
+  await panel.getByLabel("Incus setup token").fill(token);
+  await apply.click();
+  await expect(panel.getByText(/Installation request recorded; completion is not verified/)).toBeVisible();
+  expect(calls).toEqual([
+    ...Array.from({length:snapshots.length},()=>({target_id:"testhost",action:"inspect"})),
+    {target_id:"testhost",action:"apply",review_digest:digest,confirm_install:true}
+  ]);
+});

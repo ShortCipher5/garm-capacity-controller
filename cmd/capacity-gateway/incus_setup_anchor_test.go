@@ -75,6 +75,24 @@ func TestAuthenticatedSSHLeafBecomesDurableTrustOnlyForExactReviewedInstall(t *t
 	if e != nil || a.Status != "unknown" {
 		t.Fatal(a, e)
 	}
+	// The last case withdraws after the transaction has staged both writes
+	// and its audit. The whole transaction must roll back.
+	for validThrough := 0; validThrough <= 3; validThrough++ {
+		checks := 0
+		if e := s.enrollGuarded(ctx, digest, report, func(context.Context) bool {
+			checks++
+			return checks <= validThrough
+		}); e == nil || checks != validThrough+1 {
+			t.Fatalf("guarded enrollment ignored withdrawal at %d: checks=%d, err=%v", validThrough+1, checks, e)
+		}
+		a, e := store.LatestIncusSetup(ctx, s.id)
+		if e != nil || a.Status != "unknown" {
+			t.Fatalf("withdrawal committed the staged status: %+v %v", a, e)
+		}
+		if _, e := store.IncusSetupAnchor(ctx, s.id, s.binding); e == nil {
+			t.Fatal("withdrawal left a connector anchor behind")
+		}
+	}
 	if e = s.enroll(ctx, digest, report); e != nil {
 		t.Fatal(e)
 	}

@@ -97,6 +97,20 @@ func (s *setupAnchorSource) PhysicalIdentity(ctx context.Context) (incusapi.Phys
 	return c.PhysicalIdentity(ctx)
 }
 func (s *setupAnchorSource) enroll(ctx context.Context, digest string, report incussetup.Report) error {
+	return s.enrollChecked(ctx, digest, report, nil)
+}
+
+func (s *setupAnchorSource) enrollGuarded(ctx context.Context, digest string, report incussetup.Report, authorized func(context.Context) bool) error {
+	if authorized == nil {
+		return adminview.ErrConfiguration
+	}
+	return s.enrollChecked(ctx, digest, report, authorized)
+}
+
+func (s *setupAnchorSource) enrollChecked(ctx context.Context, digest string, report incussetup.Report, authorized func(context.Context) bool) error {
+	if authorized != nil && !authorized(ctx) {
+		return adminview.ErrConfiguration
+	}
 	if s.store == nil || report.Outcome != "verified" || report.State != "configured" || len(report.DaemonLeaf) == 0 || fmt.Sprintf("%x", sha256.Sum256(report.DaemonLeaf)) != report.Certificate {
 		return adminview.ErrConfiguration
 	}
@@ -105,9 +119,15 @@ func (s *setupAnchorSource) enroll(ctx context.Context, digest string, report in
 		return e
 	}
 	defer c.Close()
+	if authorized != nil && !authorized(ctx) {
+		return adminview.ErrConfiguration
+	}
 	ident, e := c.PhysicalIdentity(ctx)
 	if e != nil || !ident.Valid() || ident.CertificateFingerprint() != report.Certificate || ident.ServerVersion() != report.Version {
 		return adminview.ErrConfiguration
+	}
+	if authorized != nil {
+		return s.store.FinishIncusSetupAnchorGuarded(ctx, s.id, digest, s.binding, report.DaemonLeaf, authorized)
 	}
 	return s.store.FinishIncusSetupAnchor(ctx, s.id, digest, s.binding, report.DaemonLeaf)
 }

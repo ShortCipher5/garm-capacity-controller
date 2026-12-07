@@ -26,6 +26,9 @@ type IncusSetupTarget struct {
 	VerifyRoute func(context.Context, string, string) bool
 	Target      incussetup.Target
 	Execute     func(context.Context, *incussetup.Report) (incussetup.Report, error)
+	// Optional server-owned scope. A configured target never falls back
+	// to a stock package-install review if this function refuses.
+	CleanBaselineReview func(incussetup.Report) string
 	// Inspect, when configured, replaces only the ordinary no-previous-report
 	// call. It derives a preview from the same single authenticated inspection.
 	Inspect func(context.Context) (incussetup.Report, incussetup.BridgeDependencyReview, error)
@@ -73,7 +76,8 @@ func (h *Handler) SetIncusSetup(targets map[string]IncusSetupTarget, token strin
 	for id, t := range targets {
 		if !admission.ValidOnboardingProfileID(id) || !t.Target.Valid() || t.Execute == nil || !validIncusSetupStoragePreflight(t.StoragePreflightDriver) ||
 			(t.InspectStorage != nil && (t.StoragePreflightDriver != "zfs" || t.Inspect != nil || t.Bridge != nil)) ||
-			(t.Bridge != nil && (t.Inspect == nil || t.Bridge.TargetID() != id)) {
+			(t.Bridge != nil && (t.Inspect == nil || t.Bridge.TargetID() != id)) ||
+			(t.CleanBaselineReview != nil && (t.StoragePreflightDriver == "zfs" || t.Inspect != nil || t.InspectStorage != nil || t.Bridge != nil || t.Target.Bootstrap == nil || t.EnrollFresh == nil)) {
 			return nil, ErrConfiguration
 		}
 		owned[id] = t
@@ -133,12 +137,19 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 			busy := s.running[id]
 			fresh, reviewed := s.reviews[id]
 			s.mu.Unlock()
+			currentReview := reviewed && time.Now().Before(fresh.until)
+			if cleanReview := s.targets[id].CleanBaselineReview; currentReview && cleanReview != nil {
+				currentReview = cleanReview(fresh.r) == fresh.digest
+			}
 			workflow := projectIncusSetupWorkflow(incusSetupWorkflowInput{
 				attempt: a, journalKnown: true, held: pending, running: busy,
-				freshReview:  reviewed && time.Now().Before(fresh.until),
+				freshReview:  currentReview,
 				hasConnector: s.targets[id].Profile != "",
 			})
 			view := map[string]any{"target_id": id, "address": t.Address, "port": t.Port, "connector_profile": s.targets[id].Profile, "admin_user": t.User, "host_key": t.HostKey, "admin_key_fingerprint": t.AdminFingerprint, "recipe_sha256": incussetup.RecipeHash(), "bootstrap": t.Bootstrap, "running": busy, "last_attempt": a, "unresolved_installation_hold": pending}
+			if s.targets[id].CleanBaselineReview != nil {
+				view["clean_baseline_profile"] = true
+			}
 			if s.targets[id].Bridge != nil {
 				view["bridge_apply_configured"] = true
 			}
@@ -187,6 +198,10 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if q.Action == "bridge_review" || q.Action == "bridge_apply" || q.Action == "bridge_receipt" {
+		if t.CleanBaselineReview != nil {
+			fail(409, "The prepared clean profile never installs packages.")
+			return
+		}
 		h.serveBridgeSetup(w, r, s, t, q.ID, q.Action, q.Digest, q.Confirm, fail)
 		return
 	}
@@ -241,12 +256,24 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		}
 		digest := ""
 		if available && !held && result.Mutable() && !preflight.StockDirApplyWithheld {
-			digest = t.Target.Review(result)
-			s.mu.Lock()
-			s.reviews[q.ID] = setupReview{result, digest, time.Now().Add(5 * time.Minute)}
-			s.mu.Unlock()
+			if t.CleanBaselineReview != nil {
+				// The stock 'missing' state must not mint a review for this
+				// profile. Only positive, exact pristine preparation can.
+				if result.State == "pristine" && result.CleanBaselineReceipt != "" {
+					digest = t.CleanBaselineReview(result)
+				}
+			} else {
+				digest = t.Target.Review(result)
+			}
+			if digest != "" {
+				s.mu.Lock()
+				s.reviews[q.ID] = setupReview{result, digest, time.Now().Add(5 * time.Minute)}
+				s.mu.Unlock()
+			}
 		}
-		reply := map[string]any{"target_id": q.ID, "review_digest": digest, "report": result, "connector_route": route, "connector_profile": t.Profile, "host_preflight": preflight}
+		publicReport := result
+		publicReport.CleanBaselineReceipt = "" // Keep the wire-bound receipt on the server.
+		reply := map[string]any{"target_id": q.ID, "review_digest": digest, "report": publicReport, "connector_route": route, "connector_profile": t.Profile, "host_preflight": preflight}
 		if available && held {
 			// Additive diagnostic field, also used by the target listing.
 			reply["unresolved_installation_hold"] = true
@@ -285,6 +312,11 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	delete(s.reviews, q.ID)
 	delete(s.bridgeReviews, q.ID)
+	if t.CleanBaselineReview != nil && (review.r.State != "pristine" || review.r.CleanBaselineReceipt == "" || t.CleanBaselineReview(review.r) != review.digest) {
+		s.mu.Unlock()
+		fail(409, "The prepared baseline review is no longer current; no changes started.")
+		return
+	}
 	if err := h.store.BeginIncusSetup(r.Context(), q.ID, q.Digest); err != nil {
 		s.mu.Unlock()
 		if errors.Is(err, admission.ErrIncusSetupPending) {
@@ -307,6 +339,9 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		res, e := t.Execute(ctx, &review.r)
 		if e == nil && res.Outcome == "verified" && t.EnrollFresh != nil {
+			if t.CleanBaselineReview != nil && t.CleanBaselineReview(review.r) != q.Digest {
+				return // An uncertain effect stays held; never publish withdrawn trust.
+			}
 			_ = t.EnrollFresh(ctx, q.Digest, res) // unknown remains durable if mTLS or storage failed
 		} else if e == nil {
 			_ = h.store.FinishIncusSetup(ctx, q.ID, q.Digest, res.Outcome)

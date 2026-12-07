@@ -36,6 +36,10 @@ type incusSetupBridgeEvidence struct {
 }
 
 type incusSetupEntry struct {
+	// This optional independently pinned file selects only the no-package
+	// initialization of a positively attested prepared clean baseline.
+	CleanBaseline *incusSetupCleanBaselineSource `json:"clean_baseline,omitempty"`
+
 	// Optional operator-owned diagnosis target, not a disk or driver change.
 	StoragePreflightDriver string                    `json:"storage_preflight_driver,omitempty"`
 	ZFSProbeReceiptFile    string                    `json:"zfs_probe_receipt_file,omitempty"`
@@ -127,6 +131,7 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 		}
 		seen[hostFP] = true
 		var enroll func(context.Context, string, incussetup.Report) error
+		var anchor *setupAnchorSource
 		var verify func(context.Context, string, string) bool
 		if entry.Profile != "" {
 			if a.IncusOnboarding == nil {
@@ -144,6 +149,7 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 				if e != nil {
 					return nil, "", e
 				}
+				anchor = src
 				enroll = src.enroll
 				verify = func(ctx context.Context, cert, version string) bool {
 					ident, e := src.PhysicalIdentity(ctx)
@@ -166,13 +172,60 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 				}
 			}
 		}
+		clean := entry.CleanBaseline
+		if clean != nil {
+			// A separate commissioner must issue the prepared image/host
+			// binding. Do not combine it with package apply or infer ZFS
+			// support from the existing stock-dir connector.
+			if entry.StoragePreflightDriver == "zfs" || entry.ZFSProbeReceiptFile != "" || entry.ZFSProbeReceiptSHA256 != "" ||
+				entry.BridgeApplyConfigFile != "" || entry.BridgeEvidence != nil || t.Bootstrap == nil || anchor == nil {
+				return nil, "", adminview.ErrConfiguration
+			}
+			if _, err := clean.load(time.Now()); err != nil {
+				return nil, "", err
+			}
+			enroll = func(ctx context.Context, digest string, report incussetup.Report) error {
+				baseline, err := clean.load(time.Now())
+				if err != nil {
+					return err
+				}
+				scope, cancel := context.WithDeadline(ctx, baseline.ExpiresAt)
+				defer cancel()
+				return anchor.enrollGuarded(scope, digest, report, clean.authorized)
+			}
+		}
 		configured := adminview.IncusSetupTarget{Target: t, Profile: entry.Profile, StoragePreflightDriver: entry.StoragePreflightDriver, VerifyRoute: verify, EnrollFresh: enroll, Execute: func(ctx context.Context, prev *incussetup.Report) (incussetup.Report, error) {
 			k, err := resolve(ctx, entry.Alias)
 			if err != nil {
 				return incussetup.Report{}, err
 			}
+			if clean != nil {
+				baseline, err := clean.load(time.Now())
+				if err != nil {
+					return incussetup.Report{}, err
+				}
+				scope, cancel := context.WithDeadline(ctx, baseline.ExpiresAt)
+				defer cancel()
+				report, err := t.RunCleanGuarded(scope, k, baseline, prev, clean.authorized)
+				if err != nil {
+					return incussetup.Report{}, err
+				}
+				if !clean.authorized(scope) {
+					return incussetup.Report{}, adminview.ErrConfiguration
+				}
+				return report, nil
+			}
 			return t.Run(ctx, k, prev)
 		}}
+		if clean != nil {
+			configured.CleanBaselineReview = func(report incussetup.Report) string {
+				baseline, err := clean.load(time.Now())
+				if err != nil {
+					return ""
+				}
+				return t.CleanReview(baseline, report)
+			}
+		}
 		zfsSource, e := newTier2ZFSReceiptSource(entry, id, t)
 		if e != nil {
 			return nil, "", e
