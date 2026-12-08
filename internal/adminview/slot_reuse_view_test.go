@@ -81,7 +81,7 @@ func TestSlotReuseHoldsDiagnosticsClassification(t *testing.T) {
 			Instance: "11111111-1111-4111-8111-111111111111", Generation: "22222222-2222-4222-8222-222222222222"},
 	}
 	view := slotReuseHoldsDiagnostics(records, now)
-	if view.Source != "charged-ledger" || !view.ObservedAt.Equal(now) || len(view.Holds) != 3 {
+	if view.Source != "legacy-incarnation-ledger" || !view.ObservedAt.Equal(now) || len(view.Holds) != 3 {
 		t.Fatalf("view header: %+v", view)
 	}
 	wantFlags := []struct {
@@ -155,6 +155,9 @@ func TestSlotReuseHoldsReadOnlyRoute(t *testing.T) {
 		w := request(t, h, "GET", path, token)
 		if w.Code != 200 {
 			t.Fatal(w.Code, w.Body.String())
+		}
+		if w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("charged holds must not be cached")
 		}
 		after, err := store.ReadSnapshot(ctx)
 		if err != nil {

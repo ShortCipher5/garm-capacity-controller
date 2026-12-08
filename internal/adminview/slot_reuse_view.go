@@ -28,9 +28,7 @@ type SlotReuseHoldDiagnostic struct {
 	SlotReuse                   admission.SlotReuseVerdict `json:"slot_reuse"`
 }
 
-// SlotReuseHoldsDiagnostics lists every charged hold once, ordered by request
-// key, so an operator can see why each hold stays charged without presenting
-// a credential, raw token or unsafe fallback.
+// SlotReuseHoldsDiagnostics lists the legacy ledger holds in one bounded read.
 type SlotReuseHoldsDiagnostics struct {
 	ObservedAt time.Time                 `json:"observed_at"`
 	Source     string                    `json:"source"`
@@ -45,7 +43,7 @@ type SlotReuseHoldsDiagnostics struct {
 // reach candidate_evidence_complete here. Only the guarded transition in
 // admission consumes real evidence.
 func slotReuseHoldsDiagnostics(records []admission.SlotReuseHoldRecord, now time.Time) SlotReuseHoldsDiagnostics {
-	out := SlotReuseHoldsDiagnostics{Source: "charged-ledger", Holds: []SlotReuseHoldDiagnostic{}}
+	out := SlotReuseHoldsDiagnostics{Source: "legacy-incarnation-ledger", Holds: []SlotReuseHoldDiagnostic{}}
 	for _, record := range records {
 		evidence := admission.SlotReuseEvidence{
 			Version: admission.SlotReuseEvidenceVersion,

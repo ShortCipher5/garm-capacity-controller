@@ -2,6 +2,7 @@ package admission
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 	"time"
 )
@@ -99,5 +100,24 @@ func TestReadSlotReuseHoldsExcludesReleasedAndEmptyStores(t *testing.T) {
 	records, err = empty.ReadSlotReuseHolds(ctx)
 	if err != nil || len(records) != 0 {
 		t.Fatalf("empty store reported holds: %+v %v", records, err)
+	}
+}
+
+func TestReadSlotReuseHoldsReturnsNoPartialSnapshot(t *testing.T) {
+	ctx := t.Context()
+	store := sqliteFixtureStore(t, fixture(time.Now()), false)
+	if err := store.transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `WITH RECURSIVE row(n) AS (
+ SELECT 1 UNION ALL SELECT n+1 FROM row WHERE n < ?
+)
+ INSERT INTO reservations(request_key,pool,host,cpu,ram,disk,runners,state,created_at,accounting_version)
+ SELECT printf('hold-%04d', n),'pool-a','host-a',1000,2048,0,1,'unknown',?,27 FROM row`,
+			maxSlotReuseHolds+1, time.Now().UTC().Format(time.RFC3339Nano))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if holds, err := store.ReadSlotReuseHolds(ctx); err == nil || holds != nil {
+		t.Fatalf("oversized snapshot returned %d rows, err %v", len(holds), err)
 	}
 }

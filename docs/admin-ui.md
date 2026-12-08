@@ -122,13 +122,11 @@ timestamp is independent of the overview snapshot; refresh each as required.
 
 ### Charged-hold slot-reuse diagnostics
 
-`GET /admin/api/v1/slot-reuse-holds` lists every charged hold once with the
-sanitized slot-reuse classification the durable ledger and the offline
-classifier already produce: the status name and fixed reason code (for example
-`unsupported_source` / `source_class_unqualified` while no evidence source is
-qualified), plus the ledger lineage flags reconciliation recorded (linked
-charged inventory, recorded incarnation, permanent incarnation conflict). It
-exposes no credentials, evidence blobs, instance UUIDs or route/daemon/project
-fingerprints, and the status is diagnostic only: the guarded release
-transition is unchanged and this view never releases, retains or admits
-anything. Released history is excluded.
+Authenticated `GET /admin/api/v1/slot-reuse-holds` shows charged reservations in
+the legacy incarnation ledger. Use the inventory linkage and recorded incarnation
+conflict flags to locate the original for reconciliation. A conflict calls for
+original-owner readback while the charge stays held. The classifier has no
+qualified evidence source in this diagnostic, so its verdict conveys no release
+authority. The endpoint returns the complete bounded result or HTTP 503.
+Released history is excluded. For guarded dir, use the hold counts and next
+action in the [Tier 1 writer's status](guarded-dir-scaling.md).

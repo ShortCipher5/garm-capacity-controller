@@ -26,28 +26,38 @@ type SlotReuseHoldRecord struct {
 	ObservedAt          time.Time
 }
 
-// ReadSlotReuseHolds returns the durable slot-reuse record of every charged
-// hold in one read transaction. Holds answered by an immutable release
-// tombstone are no longer charged and are excluded. The result is ordered by
-// request key so the view is deterministic. It never releases, retains or
-// reclassifies anything.
+const maxSlotReuseHolds = 512
+
+// ReadSlotReuseHolds returns a bounded, complete read of the charged
+// reservations in the legacy incarnation ledger. Guarded dir originals use
+// their own phase records and appear in the authenticated Tier 1 writer status.
 func (s *SQLiteStore) ReadSlotReuseHolds(ctx context.Context) ([]SlotReuseHoldRecord, error) {
 	var out []SlotReuseHoldRecord
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		released, err := sqliteReleasedKeys(tx)
-		if err != nil {
+		var guardedDir bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+ WHERE type='table' AND name='guarded_dir_charges')`).Scan(&guardedDir); err != nil {
 			return err
 		}
-		rows, err := tx.Query(`SELECT r.request_key,r.pool,r.host,r.cpu,r.ram,r.disk,r.runners,r.state,r.created_at,
+		excludeDir := ""
+		if guardedDir {
+			excludeDir = " AND NOT EXISTS(SELECT 1 FROM guarded_dir_charges d WHERE d.request_key=r.request_key)"
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT r.request_key,r.pool,r.host,r.cpu,r.ram,r.disk,r.runners,r.state,r.created_at,
  COALESCE(i.resource_id,''),COALESCE(i.slot_subject,''),COALESCE(i.physical_pair,''),COALESCE(i.identity_epoch,0),
  COALESCE(i.incarnation_conflict,0),COALESCE(i.last_seen_at,'')
- FROM reservations r LEFT JOIN inventory i ON i.reservation_key=r.request_key ORDER BY r.request_key`)
+ FROM reservations r LEFT JOIN inventory i ON i.reservation_key=r.request_key
+ WHERE NOT EXISTS(SELECT 1 FROM releases l WHERE l.request_key=r.request_key)`+excludeDir+`
+ ORDER BY r.request_key LIMIT ?`, maxSlotReuseHolds+1)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		out = []SlotReuseHoldRecord{}
 		for rows.Next() {
+			if len(out) == maxSlotReuseHolds {
+				return errors.New("charged hold snapshot exceeds the read limit")
+			}
 			var record SlotReuseHoldRecord
 			var pair, seenAt, created string
 			var conflict int
@@ -61,9 +71,6 @@ func (s *SQLiteStore) ReadSlotReuseHolds(ctx context.Context) ([]SlotReuseHoldRe
 			record.Reservation.CreatedAt, err = time.Parse(time.RFC3339Nano, created)
 			if err != nil || !validRequest(record.Reservation.Request) || !validState(record.Reservation.State) {
 				return errors.New("invalid stored reservation")
-			}
-			if released[record.Reservation.Request.Key] {
-				continue
 			}
 			if record.ResourceID != "" {
 				record.InventoryPresent = true
@@ -96,5 +103,8 @@ func (s *SQLiteStore) ReadSlotReuseHolds(ctx context.Context) ([]SlotReuseHoldRe
 		}
 		return rows.Err()
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
