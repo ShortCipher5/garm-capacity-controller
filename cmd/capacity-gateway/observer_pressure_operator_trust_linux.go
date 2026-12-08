@@ -28,10 +28,9 @@ type observerPressureOperatorTrustRecord struct {
 	CurrentEnvelopeSHA256     string `json:"current_envelope_sha256"`
 }
 
-// readObserverPressureOperatorTrust is an explicit dormant seam. It accepts
-// neither a caller path nor env/config trust. Nothing in current observer
-// startup calls it. This record selects the current root-approved envelope;
-// it does not supply a live authority context or withdraw a running owner.
+// readObserverPressureOperatorTrust reads the protected operator record for
+// installed observer startup. The record selects the reviewed envelope.
+// Startup independently establishes and checks the active writer authority.
 func readObserverPressureOperatorTrust() (observerPressureDeploymentTrust, error) {
 	raw, err := securefiles.ReadRootPublicRecord(observerPressureOperatorTrustPath)
 	if err != nil {

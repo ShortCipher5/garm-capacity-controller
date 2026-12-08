@@ -56,6 +56,9 @@ func TestObserverPressureOperatorTrustRecordMapsOnlyExactCurrentPermit(t *testin
 		"bad scope":      func(r *observerPressureOperatorTrustRecord) { r.Deployment = "../fixture" },
 		"missing env":    func(r *observerPressureOperatorTrustRecord) { r.Environment = "" },
 		"all-zero key":   func(r *observerPressureOperatorTrustRecord) { r.PublisherEd25519PublicKey = strings.Repeat("0", 64) },
+		"identity point": func(r *observerPressureOperatorTrustRecord) {
+			r.PublisherEd25519PublicKey = "01" + strings.Repeat("00", 31)
+		},
 		"uppercase key": func(r *observerPressureOperatorTrustRecord) {
 			r.PublisherEd25519PublicKey = strings.ToUpper(r.PublisherEd25519PublicKey)
 		},
