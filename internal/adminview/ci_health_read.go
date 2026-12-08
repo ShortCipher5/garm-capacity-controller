@@ -37,7 +37,7 @@ type CIHealthRepository struct {
 }
 
 // CIHealthSnapshot is an optional view publisher for background collectors.
-// Request handling reads a bounded pre-encoded snapshot from memory only.
+// Request handling serves bounded, pre-encoded data from memory only.
 // A zero-value instance is not a configured source.
 type CIHealthSnapshot struct {
 	scopes     []ciViewScope
@@ -223,9 +223,9 @@ func (s *CIHealthSnapshot) fenceLocked() {
 	}
 }
 
-func (s *CIHealthSnapshot) read() []byte { return s.timingResponse(false) }
+func (s *CIHealthSnapshot) read() []byte { return s.timingResponse(false, false) }
 
-func (s *CIHealthSnapshot) timingResponse(leasedUsage bool) []byte {
+func (s *CIHealthSnapshot) timingResponse(leasedUsage, leasedRetainedUsage bool) []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now, stable := s.wallLocked()
@@ -241,10 +241,21 @@ func (s *CIHealthSnapshot) timingResponse(leasedUsage bool) []byte {
 	}
 	if s.history.body != nil {
 		if now.Before(s.history.expires) && s.history.source.Current() {
+			body := s.history.body
 			if leasedUsage && s.usage.body != nil && s.history.withUsage != nil {
-				return s.history.withUsage
+				body = s.history.withUsage
 			}
-			return s.history.body
+			const field = `,"retained_usage":`
+			if extra := s.history.retainedUsage; leasedRetainedUsage && len(extra) > 0 &&
+				now.Before(s.history.retainedUsageExpiry) && len(body)+len(field)+len(extra) <= maxCIResponseBytes &&
+				s.history.source.RetainedUsageCurrent() {
+				out := make([]byte, 0, len(body)+len(field)+len(extra))
+				out = append(out, body[:len(body)-1]...)
+				out = append(out, field...)
+				out = append(out, extra...)
+				return append(out, '}')
+			}
+			return body
 		}
 		s.history = ciHistoryResponse{}
 	}
@@ -284,9 +295,12 @@ func (h *Handler) serveCIHealth(w http.ResponseWriter, r *http.Request, source *
 	}
 	// Older clients reject new top-level keys. Opt-in changes only the
 	// representation for the already authenticated owner GET.
-	versions := r.Header.Values("X-GARM-CI-Usage")
-	leasedUsage := len(versions) == 1 && versions[0] == "leased-v1" && sameOrigin(r)
-	body := source.timingResponse(leasedUsage)
+	local := sameOrigin(r)
+	requested := func(header string) bool {
+		versions := r.Header.Values(header)
+		return local && len(versions) == 1 && versions[0] == "leased-v1"
+	}
+	body := source.timingResponse(requested("X-GARM-CI-Usage"), requested("X-GARM-CI-Retained-Usage"))
 	if body == nil {
 		_, _ = w.Write([]byte("{\"state\":\"unavailable\",\"timing\":{\"attempts\":[]}}\n"))
 		return

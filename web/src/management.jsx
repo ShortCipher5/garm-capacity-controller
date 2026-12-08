@@ -2,7 +2,16 @@ import React, { useEffect, useRef, useState } from "react";
 import { readBudget, budgetWarnings } from "./budget-review.js";
 import { applyPolicyChange } from "./client.js";
 
-const labels = { global_budget: "Global budget", host_budget: "Host budget", host_mode: "Server lifecycle", host_draft_remove: "Remove unused server enrollment", pool_budget: "Ledger pool budget" };
+const labels = {
+  global_budget: "Global budget",
+  host_budget: "Host budget",
+  host_mode: "Server lifecycle",
+  host_metadata: "Server metadata & group eligibility",
+  host_decommission: "Decommission server from controller",
+  host_draft_remove: "Remove unused server enrollment",
+  pool_budget: "Ledger pool budget",
+  pool_detach_host: "Detach stopped host from ledger pool",
+};
 
 function activationBlockers(host, data) {
   if (!host || host.mode === "enabled") return [];
@@ -16,9 +25,12 @@ function activationBlockers(host, data) {
   ].filter(Boolean);
 }
 
-export function Management({ data, refresh, hostRequest }) {
+export function Management({ data, refresh, hostRequest, readHostLifecycle }) {
   const [action, setAction] = useState("host_mode"), [target, setTarget] = useState(data.hosts[0]?.id || ""), [review, setReview] = useState(null), [message, setMessage] = useState(""), [busy, setBusy] = useState(false);
   const [budgetDraft,setBudgetDraft] = useState(null);
+  const [lifecycle,setLifecycle] = useState(null), [lifecycleMessage,setLifecycleMessage] = useState("");
+  const lifecycleReader = useRef(readHostLifecycle);
+  lifecycleReader.current = readHostLifecycle;
   const token = useRef(null), active = useRef(null), mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; active.current?.abort(); if (token.current) token.current.value = ""; }; }, []);
   useEffect(() => {
@@ -30,16 +42,40 @@ export function Management({ data, refresh, hostRequest }) {
     setBudgetDraft(null);
     setMessage("");
   }, [hostRequest]);
-  const choices = action === "pool_budget" ? data.pools : data.hosts;
+  useEffect(() => {
+    if (!["host_decommission","host_mode"].includes(action) || !target || !data.management_enabled || !lifecycleReader.current) return;
+    const controller = new AbortController();
+    const timeout = setTimeout(()=>controller.abort(),10000);
+    let active = true;
+    setLifecycle(null);
+    setLifecycleMessage("Loading verified server lifecycle state.");
+    lifecycleReader.current(target,{signal:controller.signal}).then(value=>{
+      if (active && !controller.signal.aborted && value.host_id===target && value.policy_revision===data.policy_revision) {
+        setLifecycle(value);
+        setLifecycleMessage("");
+      } else if (active) setLifecycleMessage("Server lifecycle could not be verified against this revision. Refresh the dashboard.");
+    }).catch(()=>{
+      if (active) setLifecycleMessage("Server lifecycle unavailable. Refresh the dashboard before decommissioning.");
+    }).finally(()=>clearTimeout(timeout));
+    return ()=>{active=false;clearTimeout(timeout);controller.abort();};
+  },[action,target,data.management_enabled,data.policy_revision,data.epoch,data.observed_at]);
+  const choices = action.startsWith("pool_") ? data.pools : data.hosts;
   const selected = action === "global_budget" ? data.global : choices.find((v) => v.id === target);
-  const blockers = action === "host_mode" ? activationBlockers(selected, data) : [];
+  const current = lifecycle?.host_id===target && lifecycle.policy_revision===data.policy_revision ? lifecycle : null;
+  const reportedBlockers = current?.activation_blockers?.map(blocker => blocker === "No ledger pool includes this server."
+    ? "No ledger pool is configured to place runners here." : blocker);
+  const blockers = action === "host_mode" ? reportedBlockers || activationBlockers(selected, data) : [];
+  const retireBlockers = action === "host_decommission" ? current?.decommission_blockers || [lifecycleMessage || "Verified server lifecycle is required."] : [];
   const activationUnavailable = review?.mode === "enabled" && blockers.length > 0;
   const budgetAction = action.endsWith("_budget");
+  const detachHosts = action === "pool_detach_host" && selected?.hosts?.length>1 ?
+    data.hosts.filter(host=>selected.hosts.includes(host.id) && ["disabled","draining"].includes(host.mode)) : [];
   const draftRemovable = !data.experimental_provisioning_enabled && selected?.mode === "disabled"
     && selected.backend_binding_status === "unbound" && !selected.last_observed_healthy
     && !data.pools.some(pool => pool.hosts?.includes(target)) && data.hosts.length > 1;
+  const decommissionable = action === "host_decommission" && selected && current?.decommission_ready === true && retireBlockers.length === 0;
   function changeAction(value) {
-    const nextChoices = value === "pool_budget" ? data.pools : data.hosts;
+    const nextChoices = value.startsWith("pool_") ? data.pools : data.hosts;
     setBudgetDraft(null);
     setAction(value);
     if (!nextChoices.some(choice => choice.id === target)) setTarget(nextChoices[0]?.id || "");
@@ -51,17 +87,26 @@ export function Management({ data, refresh, hostRequest }) {
     if (action === "host_mode") {
       change.mode = String(form.get("mode"));
       if (change.mode === "enabled" && blockers.length) return;
-    }
-    else if (budgetAction) {
+    } else if (action === "host_metadata") {
+      const label = String(form.get("meta_label") || "").trim();
+      const notes = String(form.get("meta_notes") || "").trim();
+      const groupsRaw = String(form.get("meta_groups") || "").trim();
+      const eligible_groups = groupsRaw ? groupsRaw.split(",").map(s => s.trim()).filter(Boolean) : [];
+      change.metadata = { label, notes, eligible_groups };
+    } else if (action === "pool_detach_host") {
+      change.host = String(form.get("detached_host") || "");
+      if (!detachHosts.some(host=>host.id===change.host)) return;
+    } else if (budgetAction) {
       try { change.budget = readBudget(form); } catch (error) { setMessage(error.message); return; }
     }
     if (action === "host_draft_remove" && !draftRemovable) return;
+    if (action === "host_decommission" && !decommissionable) return;
     if (!change.reason) { setMessage("A reason is required for the audit trail."); return; }
     setMessage(""); setReview(change);
   }
   async function apply(event) {
     event.preventDefault();
-    if (active.current || activationUnavailable || (review.action === "host_draft_remove" && !draftRemovable)) return;
+    if (active.current || activationUnavailable || (review.action === "host_draft_remove" && !draftRemovable) || (review.action === "host_decommission" && !decommissionable)) return;
     const credential = token.current.value; token.current.value = "";
     const controller = new AbortController(); active.current = controller; setBusy(true); setMessage("");
     const timeout = setTimeout(() => controller.abort(), 15000);
@@ -69,9 +114,14 @@ export function Management({ data, refresh, hostRequest }) {
       await applyPolicyChange(credential, review, { signal: controller.signal });
       if (!mounted.current) return;
       setReview(null); setBudgetDraft(null);
-      if (review.action === "host_draft_remove") setTarget(data.hosts.find(host => host.id !== review.target)?.id || "");
-      setMessage(review.action === "host_draft_remove" ? "Unused discovery enrollment removed. Its alias remains reserved." :
-        "Policy saved. Admission changes require fresh authoritative reconciliation. Existing resources remain charged.");
+      if (review.action === "host_draft_remove" || review.action === "host_decommission") setTarget(data.hosts.find(host => host.id !== review.target)?.id || "");
+      setMessage(review.action === "host_draft_remove"
+        ? "Unused discovery enrollment removed. Its alias remains reserved."
+        : review.action === "host_decommission"
+          ? "Server decommissioned from controller management. Active controller enrollment and monitor adoption were revoked, audit history was preserved, and host infrastructure was not modified or destroyed."
+          : review.action === "host_metadata"
+            ? "Operator metadata saved. Verified connection, trust, boot, and storage identity were not modified."
+            : "Policy saved. Admission changes require fresh authoritative reconciliation. Existing resources remain charged.");
       await refresh();
     } catch (error) { if (mounted.current) setMessage(error.message); }
     finally { clearTimeout(timeout); active.current = null; if (mounted.current) setBusy(false); }
@@ -83,29 +133,54 @@ export function Management({ data, refresh, hostRequest }) {
     {action === "host_mode" && selected?.backend_binding_status === "legacy_scope_import_required" && <p className="error">This host has a legacy scope exclusion. A mode change cannot import, reset or clear it. Qualified scope import is not implemented.</p>}
     <p className="drain-warning">Pause and request drain close new ledger claims. Already admitted work can finish and existing idle runners may still receive jobs. Drain confirmation and removal of placed servers require authoritative retirement evidence.</p>
     {blockers.length > 0 && <div aria-label="Server placement prerequisites"><p>Activation is blocked.</p><ul>{blockers.map(blocker => <li key={blocker}>{blocker}</li>)}</ul></div>}
-    {!review ? <form onSubmit={prepare} onChange={event=>{if(budgetAction){try{setBudgetDraft({key:`${action}:${target}:${data.policy_revision}`,value:readBudget(new FormData(event.currentTarget))});}catch{setBudgetDraft(null);}}}}>
+    {!review ? <form key="edit-policy" onSubmit={prepare} onChange={event=>{if(budgetAction){try{setBudgetDraft({key:`${action}:${target}:${data.policy_revision}`,value:readBudget(new FormData(event.currentTarget))});}catch{setBudgetDraft(null);}}}}>
       <label>Policy control<select value={action} onChange={(e) => changeAction(e.target.value)}>{Object.entries(labels).map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
       {action !== "global_budget" && <label>Policy target<select value={target} onChange={(e) => {setBudgetDraft(null);setTarget(e.target.value);}}>{choices.map((v) => <option key={v.id} value={v.id}>{v.id}</option>)}</select></label>}
-      {action === "host_mode" ? <label>New host mode<select key={target} name="mode" defaultValue="disabled"><option value="disabled">Pause new claims</option><option value="draining">Request drain</option><option value="enabled" disabled={blockers.length > 0}>Enable placement after reconciliation</option></select></label> : budgetAction && <div className="budget-fields" key={`${action}:${target}:${data.policy_revision}`}>
+      {action === "host_mode" ? <label>New host mode<select key={target} name="mode" defaultValue="disabled"><option value="disabled">Pause new claims</option><option value="draining">Request drain</option><option value="enabled" disabled={blockers.length > 0}>Enable placement after reconciliation</option></select></label> : action === "host_metadata" ? <div className="metadata-fields" key={`meta:${target}:${data.policy_revision}`}>
+        <p className="muted">Use <a href="#broker-policy">server group policy</a> to assign this host. Edit connection and trust through re-enrollment.</p>
+        <label>Operator label<input name="meta_label" maxLength="80" defaultValue={selected?.metadata?.label ?? ""} placeholder="Optional human label (no secrets)" /></label>
+        <label>Operator notes<input name="meta_notes" maxLength="256" defaultValue={selected?.metadata?.notes ?? ""} placeholder="Optional maintenance or rack notes" /></label>
+        <label>Group preferences (comma-separated)<input name="meta_groups" maxLength="256" defaultValue={selected?.metadata?.eligible_groups?.join(", ") ?? ""} placeholder="e.g. linux-small, linux-medium" /></label>
+      </div> : budgetAction && <div className="budget-fields" key={`${action}:${target}:${data.policy_revision}`}>
         {[["cpu_millis", "Budget CPU millicores"], ["ram_mib", "Budget memory MiB"], ["disk_mib", "Budget disk MiB"], ["runners", "Budget runners"]].map(([key, label]) => <label key={key}>{label}<input type="number" name={key} min="0" max={Number.MAX_SAFE_INTEGER} step="1" defaultValue={selected?.budget[key] ?? ""} required /></label>)}
+      </div>}
+      {action === "pool_detach_host" && <>
+        <p>The pool must retain another host. The ledger checks reservations, inventory, grants and immutable bindings before updating membership.</p>
+        {detachHosts.length>0 && <label>Stopped pool host<select name="detached_host" key={target}>
+          {detachHosts.map(host=><option key={host.id}>{host.id}</option>)}
+        </select></label>}
+      </>}
+      {current && ["host_mode","host_decommission"].includes(action) && <dl aria-label="Verified server lifecycle">
+        <dt>Controller charges</dt><dd>{current.active_reservations} active, {current.unknown_reservations} unknown or failed, {current.unused_grants} unused grant(s)</dd>
+        <dt>Observed inventory</dt><dd>{current.inventory_count}</dd>
+        <dt>Ledger pools</dt><dd>{current.pools.join(", ") || "None"}</dd>
+        <dt>Server groups</dt><dd>{current.groups.join(", ") || "None"}</dd>
+        <dt>Native domain bindings</dt><dd>{current.native_domain_bindings}</dd>
+        <dt>Connected enrollment</dt><dd>{current.connected_enrollment?.id || "None"}</dd>
+        <dt>Monitor adoption</dt><dd>{current.monitor_adoption?.collector || "Unavailable"}</dd>
+      </dl>}
+      {action === "host_decommission" && <div aria-label="Server controller decommission readiness">
+        <p>Controller decommission removes this server from controller management, revokes active controller enrollment and monitor adoption, and preserves audit history. It does not wipe, power off, or destroy the server or its storage.</p>
+        {retireBlockers.length > 0 ? <div><p>Controller decommission is blocked:</p><ul>{retireBlockers.map(blocker => <li key={blocker}>{blocker}</li>)}</ul></div> : <p>Pre-checks passed in this snapshot; the ledger re-verifies zero reservations, zero live inventory, and zero pool/group links atomically before committing.</p>}
       </div>}
       {action === "host_draft_remove" && <p>{draftRemovable
         ? "The ledger checks for retained state before removing an unused discovery enrollment."
         : "Removal is blocked. Only an unused, unbound, disabled discovery enrollment can be removed here."}</p>}
       {budgetAction && <BudgetWarnings selected={selected} budget={budgetDraft?.key === `${action}:${target}:${data.policy_revision}` ? budgetDraft.value : selected?.budget} host={action === "host_budget"} />}
       <label>Audit reason<input name="reason" maxLength="256" required placeholder="No credentials or sensitive data" /></label>
-      <button className="primary" type="submit" disabled={!selected || (action === "host_draft_remove" && !draftRemovable)}>Review change</button>
-    </form> : <form onSubmit={apply}>
+      <button className="primary" type="submit" disabled={!selected || (action === "pool_detach_host" && detachHosts.length===0) || (action === "host_draft_remove" && !draftRemovable) || (action === "host_decommission" && !decommissionable)}>Review change</button>
+    </form> : <form key="review-policy" onSubmit={apply}>
       <h3>Review policy change</h3>
-      <p>{labels[review.action]}{review.target ? `: ${review.target}` : ""}</p>
-      {review.mode ? <p>New mode: {review.mode}{review.mode === "draining" && " (awaiting retirement evidence)"}</p> : review.budget && <p>New declared budget: {review.budget.cpu_millis} millicores, {review.budget.ram_mib} MiB memory, {review.budget.disk_mib === 0 ? "unconstrained disk" : `${review.budget.disk_mib} MiB disk`}, {review.budget.runners} runners</p>}
+      <p>{labels[review.action]}{review.target ? `: ${review.target}` : ""}{review.host ? ` · ${review.host}` : ""}</p>
+      {review.mode ? <p>New mode: {review.mode}{review.mode === "draining" && " (awaiting retirement evidence)"}</p> : review.metadata ? <p>Operator metadata: label={review.metadata.label || "(none)"}, notes={review.metadata.notes || "(none)"}, eligible groups={review.metadata.eligible_groups?.length ? review.metadata.eligible_groups.join(", ") : "(none)"}. Connection, trust, boot, and storage identity remain untouched.</p> : review.budget && <p>New declared budget: {review.budget.cpu_millis} millicores, {review.budget.ram_mib} MiB memory, {review.budget.disk_mib === 0 ? "unconstrained disk" : `${review.budget.disk_mib} MiB disk`}, {review.budget.runners} runners</p>}
+      {review.action === "host_decommission" && <p className="drain-warning">Confirm controller decommission for <code>{review.target}</code>: removes the server record from active controller management and atomically revokes its controller enrollment and monitor adoption while preserving audit history. Physical host/storage infrastructure is NOT wiped or destroyed.</p>}
       {review.action === "host_draft_remove" && <p>This permanently removes the unused local enrollment and reserves its alias. Any configured connection stays in the connection catalog.</p>}
       {review.budget && <BudgetWarnings selected={selected} budget={review.budget} host={review.action === "host_budget"} />}
       <p>Audit reason: {review.reason}</p>
       {review.revision !== data.policy_revision && <p className="error">Policy changed since review. Cancel and review again.</p>}
       <label>Management write token<input ref={token} type="password" autoComplete="off" spellCheck={false} required disabled={busy} /></label>
       <p className="muted">Distinct from the read token. Used once and cleared when submitted. Never stored.</p>
-      <button className="primary" type="submit" disabled={busy || activationUnavailable || (review.action === "host_draft_remove" && !draftRemovable) || review.revision !== data.policy_revision}>{busy ? "Applying…" : "Apply reviewed change"}</button>
+      <button className="primary" type="submit" disabled={busy || activationUnavailable || (review.action === "host_draft_remove" && !draftRemovable) || (review.action === "host_decommission" && !decommissionable) || review.revision !== data.policy_revision}>{busy ? "Applying…" : "Apply reviewed change"}</button>
       <button className="quiet" type="button" disabled={busy} onClick={() => { if (token.current) token.current.value = ""; setReview(null); setBudgetDraft(null); setMessage(""); }}>Cancel review</button>
     </form>}
     {message && <p role="status">{message}</p>}

@@ -118,7 +118,12 @@ func TestLocalIncusRootHTTPBounds(t *testing.T) {
 
 func unixFixture(t *testing.T) (*net.UnixConn, *net.UnixConn) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "sock")
+	dir, err := os.MkdirTemp("", "incus-peer-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "sock")
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		t.Fatal(err)

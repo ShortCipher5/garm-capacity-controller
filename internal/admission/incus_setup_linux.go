@@ -29,6 +29,12 @@ func (s *SQLiteStore) BeginIncusSetup(ctx context.Context, id, digest string) er
 		return ErrDenied
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := CheckLegacyIncusSetupPrerequisiteHoldTx(ctx, tx); err != nil {
+			if errors.Is(err, ErrPrerequisiteAmbiguous) {
+				return ErrIncusSetupPending
+			}
+			return err
+		}
 		var total int
 		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM incus_setup_v1").Scan(&total); err != nil || total >= 2048 {
 			return ErrDenied
@@ -102,6 +108,14 @@ func (s *SQLiteStore) IncusSetupStatus(ctx context.Context, id string) (latest I
 			return readErr
 		}
 		pending, readErr = incusSetupHasPending(ctx, tx, id)
+		if readErr != nil || pending {
+			return readErr
+		}
+		readErr = CheckLegacyIncusSetupPrerequisiteHoldTx(ctx, tx)
+		if errors.Is(readErr, ErrPrerequisiteAmbiguous) {
+			pending = true
+			return nil
+		}
 		return readErr
 	})
 	if err != nil {

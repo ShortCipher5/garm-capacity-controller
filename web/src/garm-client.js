@@ -150,3 +150,107 @@ export async function resolveGarmPending(token, requestID, { signal, fetcher = g
   try { if ((await response.json()).recorded_confirmed !== true) throw new Error(); }
   catch { throw new Error("Garm resolution confirmation unavailable. Refresh journal status."); }
 }
+
+const repoUUIDRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+export async function fetchRepositoryLifecycle(token, repositoryID, { signal, fetcher = globalThis.fetch } = {}) {
+  if (!repoUUIDRe.test(repositoryID)) throw new Error("Invalid repository UUID.");
+  const response = await fetcher.call(globalThis, `/admin/api/v1/garm/repository-lifecycle/${repositoryID}`, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+    credentials: "omit",
+    cache: "no-store",
+    redirect: "error",
+    signal,
+  });
+  if (response.status === 401) throw new Error("Read token rejected.");
+  if (!response.ok) throw new Error("Repository lifecycle details are unavailable.");
+  return response.json();
+}
+
+export async function pauseRepositoryClaims(token, { revision, repository_id, reason }, { signal, fetcher = globalThis.fetch } = {}) {
+  if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
+  const response = await fetcher.call(globalThis, "/admin/api/v1/garm/repository-pause", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ revision, repository_id, reason }),
+    credentials: "omit",
+    cache: "no-store",
+    redirect: "error",
+    signal,
+  });
+  if (response.status === 401) throw new Error("Management token rejected.");
+  if (response.status === 409) throw new Error("Broker policy changed; refresh repository lifecycle before retrying.");
+  if (!response.ok) throw new Error("Repository claim pause failed.");
+  return response.json();
+}
+
+export async function unlinkRepository(token, { revision, repository_id, reason, dormant_revision }, { signal, fetcher = globalThis.fetch } = {}) {
+  if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
+  const response = await fetcher.call(globalThis, "/admin/api/v1/garm/repository-unlink", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ revision, repository_id, reason, dormant_revision }),
+    credentials: "omit",
+    cache: "no-store",
+    redirect: "error",
+    signal,
+  });
+  if (response.status === 401) throw new Error("Management token rejected.");
+  if (response.status === 409) throw new Error("Broker policy changed; refresh repository lifecycle before retrying.");
+  if (response.status === 422) throw new Error("Repository unlink blocked: pause claims and clear active charges, live inventory, and server group links first.");
+  if (!response.ok) throw new Error("Repository unlink failed.");
+  const view = await response.json();
+  if (dormant_revision && (view?.unlinked !== true || view.repository_id !== repository_id || view.dormant_revision !== dormant_revision)) {
+    throw new Error("The inactive link withdrawal could not be verified. Refresh status.");
+  }
+  return view;
+}
+
+export async function removeGarmRepository(token, { request_id, repository_id, reason }, { signal, fetcher = globalThis.fetch } = {}) {
+  if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
+  const response = await fetcher.call(globalThis, "/admin/api/v1/garm/repository-remove", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ request_id, repository_id, reason }),
+    credentials: "omit",
+    cache: "no-store",
+    redirect: "error",
+    signal,
+  });
+  if (response.status === 401) throw new Error("Management token rejected.");
+  if (response.status === 501) throw new Error("Automatic GARM repository registration removal is unavailable on stock GARM v0.2.2. Unlink in the controller first, then remove the registration manually in Stock GARM (GitHub repository is never deleted).");
+  if (response.status === 422) throw new Error("Unlink this repository from controller policy before removing its GARM registration.");
+  if (response.status === 409) throw new Error("Upstream GARM registration removal conflicted with existing pools or runners.");
+  if (!response.ok) throw new Error("Upstream GARM registration removal outcome unknown; do not retry blindly.");
+  return response.json();
+}
+
+export async function applyStockRepositoryLifecycle(token, action, request, { signal, fetcher = globalThis.fetch } = {}) {
+  if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
+  if (!repoUUIDRe.test(request.repository_id) || !["link-policy", "verify-removal"].includes(action)) {
+    throw new Error("Invalid repository lifecycle request.");
+  }
+  const response = await fetcher.call(globalThis, "/admin/api/v1/garm/repository-"+action, {
+    method:"POST", headers:{Authorization:`Bearer ${token}`,"Content-Type":"application/json",Accept:"application/json"},
+    body:JSON.stringify(request), credentials:"omit", cache:"no-store", redirect:"error", signal,
+  });
+  if (response.status===401 || response.status===403) throw new Error("Management authorization rejected.");
+  if (!response.ok || signal?.aborted) throw new Error(action==="verify-removal"?
+    "Native GARM removal could not be verified. Check the original registration in native GARM and refresh.":
+    "The policy link could not be confirmed. Refresh lifecycle status and review the exact disabled pool assignment.");
+  const view=await response.json();
+  if (action === "link-policy" && request.stage_only) {
+    if (view?.repository_id !== request.repository_id || view.pool_id !== request.pool_id || view.host_id !== request.host_id ||
+        view.state !== "linked" || !Number.isSafeInteger(view.revision) || view.revision < 1) {
+      throw new Error("The inactive link could not be verified. Refresh status.");
+    }
+    return view;
+  }
+  if (view?.repository_id!==request.repository_id || (action==="verify-removal"?
+    view.status!=="verified_native_removal" || !Number.isFinite(Date.parse(view.observed_at)):
+    view.linked!==true || view.pool_id!==request.pool_id || view.policy_revision!==request.revision+1)) {
+    throw new Error("The repository lifecycle result could not be verified. Refresh status.");
+  }
+  return view;
+}

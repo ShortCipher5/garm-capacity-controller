@@ -49,13 +49,23 @@ func TestPrivateJournalPublicationAndCrashResidue(t *testing.T) {
 func TestRejectMutableAndSymlinkArtifactPath(t *testing.T) {
 	d := t.TempDir()
 	p := filepath.Join(d, "launcher")
-	os.WriteFile(p, []byte("bad"), 0700)
+	if err := os.WriteFile(p, []byte("bad"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(d, 0777); err != nil {
+		t.Fatal(err)
+	}
 	if f, e := rootFile(p, true); e == nil {
 		f.Close()
 		t.Fatal("world writable ancestor accepted")
 	}
+	if err := os.Chmod(d, 0700); err != nil {
+		t.Fatal(err)
+	}
 	link := filepath.Join(d, "link")
-	os.Symlink("/bin/true", link)
+	if err := os.Symlink("/bin/true", link); err != nil {
+		t.Fatal(err)
+	}
 	if f, e := rootFile(link, true); e == nil {
 		f.Close()
 		t.Fatal("symlink accepted")

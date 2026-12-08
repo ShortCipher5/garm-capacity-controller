@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
@@ -18,17 +19,31 @@ type onboardingProfileConfiguration struct {
 	ServerKeySHA256    string               `json:"server_key_sha256,omitempty"`
 	Endpoint           string               `json:"endpoint"`
 	Project            string               `json:"project"`
+	StoragePool        string               `json:"storage_pool,omitempty"`
 	TLS                securefiles.TLSFiles `json:"tls"`
 }
 type onboardingConfiguration struct {
-	Targets  map[string]onboardingProfileConfiguration `json:"connection_targets,omitempty"`
-	Profiles map[string]onboardingProfileConfiguration `json:"profiles"`
+	GuidedEnrollment bool                                      `json:"guided_host_enrollment,omitempty"`
+	DormantLinkage   *adminview.GuidedDormantLinkageScope      `json:"dormant_pool_linkage,omitempty"`
+	Targets          map[string]onboardingProfileConfiguration `json:"connection_targets,omitempty"`
+	Profiles         map[string]onboardingProfileConfiguration `json:"profiles"`
 }
 
 func newOnboardingControl(config *adminConfiguration, store *admission.SQLiteStore) (*onboarding.Manager, func(), error) {
 	noop := func() {}
-	// Every startup is a new authority-policy epoch, including withdrawing all
-	// dynamic targets or disabling onboarding entirely.
+	guided := config != nil && config.IncusOnboarding != nil && config.IncusOnboarding.GuidedEnrollment
+	if guided && (store == nil || !config.EnableExperimentalManagement || !config.EnableExperimentalOnboardingProbes ||
+		len(config.IncusOnboarding.Targets) == 0) {
+		return nil, noop, adminview.ErrConfiguration
+	}
+	if guided {
+		if err := store.InitializeGuidedOnboarding(context.Background()); err != nil {
+			return nil, noop, err
+		}
+	}
+	// Restart invalidates unconsumed discovery reviews, not already enrolled
+	// capacity. Durable scope withdrawal belongs to explicitly authorized
+	// guided management startup or a reviewed connector revoke/edit action.
 	if store != nil {
 		if err := store.InvalidateConnectionReviews(context.Background()); err != nil {
 			return nil, noop, adminview.ErrConfiguration
@@ -68,7 +83,7 @@ func newOnboardingControl(config *adminConfiguration, store *admission.SQLiteSto
 		}
 	}
 	for id, profile := range profiles {
-		if !admission.ValidOnboardingProfileID(id) || profile.Project == "" {
+		if !admission.ValidOnboardingProfileID(id) || profile.Project == "" || profile.StoragePool != "" {
 			closeAll()
 			return nil, noop, adminview.ErrConfiguration
 		}
@@ -93,29 +108,29 @@ func newOnboardingControl(config *adminConfiguration, store *admission.SQLiteSto
 	if len(config.IncusOnboarding.Targets) > 0 {
 		targets := map[string]onboarding.ConnectionTarget{}
 		for id, target := range config.IncusOnboarding.Targets {
-			if target.TrustFromSetup != "" || target.VerifiedServerName != "" || !admission.ValidConnectionEndpoint(target.Endpoint) {
+			if !admission.ValidOnboardingProfileID(id) {
 				closeAll()
 				return nil, noop, adminview.ErrConfiguration
 			}
-			trust, err := onboardingTLS(target)
-			if err != nil {
-				closeAll()
-				return nil, noop, adminview.ErrConfiguration
-			}
-			checked, err := incusapi.New(target.Endpoint, target.Project, trust)
+			checked, err := onboardingDynamicClient(target)
 			if err != nil {
 				closeAll()
 				return nil, noop, adminview.ErrConfiguration
 			}
 			checked.Close()
-			targets[id] = onboarding.ConnectionTarget{Endpoint: target.Endpoint, Project: target.Project, ExpectedKey: target.ServerKeySHA256, Factory: func(c admission.Connection) (onboarding.Observer, func(), error) {
+			pool := ""
+			if guided {
+				pool = target.StoragePool
+			}
+			targets[id] = onboarding.ConnectionTarget{Endpoint: target.Endpoint, Project: target.Project, ExpectedKey: target.ServerKeySHA256, StoragePool: pool, Factory: func(c admission.Connection) (onboarding.Observer, func(), error) {
 				configured := target
 				configured.ServerKeySHA256 = c.ServerKeySHA256
-				credentials, err := onboardingTLS(configured)
-				if err != nil {
-					return nil, nil, err
+				// Read-only discovery may show a configured pool even when the
+				// guided enrollment policy itself is not enabled.
+				if c.Endpoint != configured.Endpoint || c.Project != configured.Project {
+					return nil, nil, adminview.ErrConfiguration
 				}
-				client, err := incusapi.New(c.Endpoint, c.Project, credentials)
+				client, err := onboardingDynamicClient(configured)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -162,6 +177,42 @@ func onboardingTLS(profile onboardingProfileConfiguration) (*tls.Config, error) 
 		return securefiles.WithServerKeyPin(credentials, profile.ServerKeySHA256)
 	}
 	return credentials, nil
+}
+
+// onboardingDynamicClient uses the deployment-owned credential alias,
+// endpoint/project and optional pool. Neither approval nor a browser review
+// can substitute another pool. An absent pool permits inspection only; it
+// cannot supply connector enrollment headroom.
+func onboardingDynamicClient(p onboardingProfileConfiguration) (*incusapi.Client, error) {
+	if p.TrustFromSetup != "" || p.VerifiedServerName != "" || !admission.ValidConnectionEndpoint(p.Endpoint) {
+		return nil, adminview.ErrConfiguration
+	}
+	creds, err := onboardingTLS(p)
+	if err != nil {
+		return nil, err
+	}
+	var client *incusapi.Client
+	if p.StoragePool != "" && p.ServerKeySHA256 != "" {
+		// A daemon that supplies enrollment facts must use the pinned,
+		// GET-only observer transport, not just a TLS connection with a pool name.
+		client, err = incusapi.NewObserver(p.Endpoint, p.Project, p.ServerKeySHA256, creds)
+	} else {
+		// An unapproved configuration can be locally validated, but its
+		// approved runtime factory uses the durable connection's exact pin.
+		client, err = incusapi.New(p.Endpoint, p.Project, creds)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if p.StoragePool == "" {
+		return client, nil
+	}
+	withPool, err := client.WithStoragePool(p.StoragePool)
+	if err != nil {
+		client.Close()
+		return nil, err
+	}
+	return withPool, nil
 }
 
 // onboardingProfileClient binds both Add Server's route check and subsequent

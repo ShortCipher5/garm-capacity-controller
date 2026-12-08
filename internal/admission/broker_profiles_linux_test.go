@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
@@ -26,6 +27,11 @@ const profileRepo = "22222222-2222-4222-8222-222222222222"
 
 func poolProfileFixture(t *testing.T, images ...protectedboot.ImageDescriptor) (nativeFixture, BrokerPoolProfileRequest, stockidentity.Observation, map[int64]nativeapi.Policy) {
 	t.Helper()
+	return poolProfileFixtureWithInventoryAge(t, time.Minute, images...)
+}
+
+func poolProfileFixtureWithInventoryAge(t *testing.T, inventoryAge time.Duration, images ...protectedboot.ImageDescriptor) (nativeFixture, BrokerPoolProfileRequest, stockidentity.Observation, map[int64]nativeapi.Policy) {
+	t.Helper()
 	spec := nativeapi.PolicySpec{Version: nativeapi.PolicyVersion, Controller: "controller", Host: "a", DomainID: strings.Repeat("a", 64),
 		NativeSHA256: strings.Repeat("b", 64), LauncherSHA256: strings.Repeat("c", 64), ServerVersion: nativeapi.NativeVersion,
 		Pools: map[string]nativeapi.Pool{profilePool: {Flavor: "small", Image: "prebuilt", Fingerprint: strings.Repeat("a", 64), Type: "container", Arch: "amd64", ExpectedProfiles: []string{"runner"}, StoragePool: "storage", Bridge: "bridge"}}}
@@ -39,13 +45,15 @@ func poolProfileFixture(t *testing.T, images ...protectedboot.ImageDescriptor) (
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := nativeExecutionFixture(t, policy.Digest())
+	config := fixture(time.Now())
+	config.MaxObservationAge = inventoryAge
+	f := nativeExecutionFixtureOnStore(t, config, sqliteFixtureStore(t, config, false), policy.Digest())
 	s := f.store
 	state, err := s.Snapshot(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	config := state.Config
+	config = state.Config
 	config.Pools[profilePool] = Pool{Budget: Resources{CPU: 4000, RAM: 8192, Disk: 16384, Runners: 4}, Hosts: []string{"a"}}
 	raw, _ := json.Marshal(config)
 	if _, err = s.db.Exec("UPDATE metadata SET config=?", raw); err != nil {
@@ -97,6 +105,13 @@ func TestBrokerProfileUsesObservedOwnershipAndSavedSizeAndImmutablePolicy(t *tes
 	}
 	if err = f.store.ProfileUpsert(ctx, "small", 2000, 2048, 8192); err != nil {
 		t.Fatal(err)
+	}
+	accounting, profiles, err := f.store.ReadScalingAccounting(ctx)
+	if err != nil || accounting.Sequence <= state.Sequence || accounting.PoolProfiles[profilePool].Sequence != v.Sequence || accounting.PoolProfiles[profilePool].Resources != v.Resources {
+		t.Fatalf("scaling accounting lost immutable mapping after catalog edit: %+v, %v", accounting.PoolProfiles, err)
+	}
+	if len(profiles) != 1 || profiles[0].CPUMillis != 2000 || len(profiles[0].ReferencingPools) != 1 || profiles[0].ReferencingPools[0] != profilePool {
+		t.Fatalf("scaling accounting omitted current catalog or exact reference: %+v", profiles)
 	}
 	if _, err = f.store.RegisterBrokerPoolProfile(ctx, r, o, p); err == nil {
 		t.Fatal("stale CAS replaced mapping")

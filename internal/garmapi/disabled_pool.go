@@ -91,17 +91,39 @@ func (m *ManagementClient) MatchesValidatedDisabledPoolPost(r DisabledPoolReceip
 }
 
 func (m *ManagementClient) DisabledPoolCreationEnabled() bool {
-	return m.writes && (m.disabledPoolCreation || m.stockDisabledPoolCreation)
+	return m != nil && (m.stockStageSpecFingerprint != "" || m.writes && (m.disabledPoolCreation || m.stockDisabledPoolCreation))
 }
 
 // PostDisabledRepoPool is deliberately separate from readback so the caller can
 // durably capture a returned UUID first. It does not add it to writable scopes.
 func (m *ManagementClient) PostDisabledRepoPool(ctx context.Context, repo, expected string, spec DisabledPoolSpec) (DisabledPoolReceipt, error) {
-	if !m.mu.lockContext(ctx) {
+	return m.postDisabledRepoPool(ctx, repo, expected, spec, nil)
+}
+
+// PostDisabledRepoPoolGuarded calls a trusted local authorization recheck
+// after the last stock repository read and just before sending the POST. The
+// callback must not call back into this write client. It is not an atomic
+// lock against external stock changes after the request is sent.
+func (m *ManagementClient) PostDisabledRepoPoolGuarded(ctx context.Context, repo, expected string, spec DisabledPoolSpec, before func(context.Context) error) (DisabledPoolReceipt, error) {
+	if before == nil {
+		return DisabledPoolReceipt{}, ErrManagementNotDispatched
+	}
+	return m.postDisabledRepoPool(ctx, repo, expected, spec, before)
+}
+
+func (m *ManagementClient) postDisabledRepoPool(ctx context.Context, repo, expected string, spec DisabledPoolSpec, beforePost func(context.Context) error) (DisabledPoolReceipt, error) {
+	if ctx == nil || !m.mu.lockContext(ctx) {
 		return DisabledPoolReceipt{}, ErrManagementNotDispatched
 	}
 	defer m.mu.Unlock()
-	if !m.writes || (spec.TemplateID == 0 && !m.disabledPoolCreation) ||
+	if m.stockStageSpecFingerprint != "" {
+		if spec.TemplateID == 0 || DisabledPoolSpecFingerprint(spec) != m.stockStageSpecFingerprint {
+			return DisabledPoolReceipt{}, ErrManagementDisabled
+		}
+		if beforePost == nil {
+			return DisabledPoolReceipt{}, ErrManagementNotDispatched
+		}
+	} else if !m.writes || (spec.TemplateID == 0 && !m.disabledPoolCreation) ||
 		(spec.TemplateID > 0 && !m.stockDisabledPoolCreation) {
 		return DisabledPoolReceipt{}, ErrManagementDisabled
 	}
@@ -125,6 +147,9 @@ func (m *ManagementClient) PostDisabledRepoPool(ctx context.Context, repo, expec
 		EnableShell    bool            `json:"enable_shell"`
 		TemplateID     uint64          `json:"template_id"`
 	}{canonical, 0, false, "linux", json.RawMessage(`{}`), false, canonical.TemplateID}
+	if (beforePost != nil && beforePost(ctx) != nil) || ctx.Err() != nil {
+		return DisabledPoolReceipt{}, ErrManagementNotDispatched
+	}
 	fields, err := m.exchange(ctx, http.MethodPost, "/repositories/"+url.PathEscape(repo)+"/pools", body)
 	if err != nil {
 		return DisabledPoolReceipt{}, ErrManagementOutcomeUnknown

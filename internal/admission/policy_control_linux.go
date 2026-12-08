@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -15,17 +16,22 @@ import (
 var ErrPolicyConflict = errors.New("policy changed; refresh before retrying")
 var ErrHostActivation = errors.New("host placement prerequisites are unavailable")
 var ErrHostDraftRemoval = errors.New("disabled server draft still has a binding or retained state")
+var ErrPoolDetachBlocked = errors.New("pool host detach requires stopped, uncharged capacity with no immutable route binding")
+var ErrHostDecommissionBlocked = errors.New("server decommission blocked by active runners, charges, links, or mode")
 
-// PolicyChange edits existing ledger policy and can discard an unused disabled
-// discovery enrollment. It never contacts Garm or deletes resources.
+// PolicyChange edits existing ledger policy, operator host metadata, and safe
+// controller decommission/draft removal. It never contacts Garm or destroys
+// host infrastructure.
 type PolicyChange struct {
-	Revision     string     `json:"revision"`
-	Action       string     `json:"action"`
-	Target       string     `json:"target"`
-	Budget       *Resources `json:"budget,omitempty"`
-	CPUCapMillis *int64     `json:"cpu_cap_millis,omitempty"`
-	Mode         string     `json:"mode,omitempty"`
-	Reason       string     `json:"reason"`
+	Revision     string        `json:"revision"`
+	Action       string        `json:"action"`
+	Target       string        `json:"target"`
+	Host         string        `json:"host,omitempty"`
+	Budget       *Resources    `json:"budget,omitempty"`
+	CPUCapMillis *int64        `json:"cpu_cap_millis,omitempty"`
+	Mode         string        `json:"mode,omitempty"`
+	Metadata     *HostMetadata `json:"metadata,omitempty"`
+	Reason       string        `json:"reason"`
 }
 
 // PolicyRevision excludes health observations, so periodic reconciliation does
@@ -34,9 +40,10 @@ type PolicyChange struct {
 // transaction, not in the HTTP handler.
 func PolicyRevision(config Config) string {
 	type hostPolicy struct {
-		Budget       Resources `json:"budget"`
-		Mode         string    `json:"mode"`
-		CPUCapMillis int64     `json:"cpu_cap_millis,omitempty"`
+		Budget       Resources     `json:"budget"`
+		Mode         string        `json:"mode"`
+		CPUCapMillis int64         `json:"cpu_cap_millis,omitempty"`
+		Metadata     *HostMetadata `json:"metadata,omitempty"`
 	}
 	type policy struct {
 		Global Resources
@@ -46,7 +53,7 @@ func PolicyRevision(config Config) string {
 	}
 	value := policy{config.Global, map[string]hostPolicy{}, config.Pools, int64(config.MaxObservationAge)}
 	for id, host := range config.Hosts {
-		value.Hosts[id] = hostPolicy{host.Budget, host.Mode, host.CPUCapMillis}
+		value.Hosts[id] = hostPolicy{host.Budget, host.Mode, host.CPUCapMillis, host.Metadata}
 	}
 	data, _ := json.Marshal(value)
 	sum := sha256.Sum256(data)
@@ -81,6 +88,9 @@ func (s *SQLiteStore) ApplyAdminPolicyChange(ctx context.Context, change PolicyC
 }
 
 func (s *SQLiteStore) applyPolicyChange(ctx context.Context, change PolicyChange, managed, provisioning bool) error {
+	if change.Action != "pool_detach_host" && change.Host != "" {
+		return ErrDenied
+	}
 	if len(change.Revision) != 64 || !validAdminText(change.Reason, 256) || len(change.Target) > 256 || (change.Target != "" && !validAdminText(change.Target, 256)) {
 		return ErrDenied
 	}
@@ -96,14 +106,14 @@ func (s *SQLiteStore) applyPolicyChange(ctx context.Context, change PolicyChange
 		var old any
 		switch change.Action {
 		case "global_budget":
-			if change.Target != "" || change.Budget == nil || change.Mode != "" || change.CPUCapMillis != nil {
+			if change.Target != "" || change.Budget == nil || change.Mode != "" || change.CPUCapMillis != nil || change.Metadata != nil {
 				return ErrDenied
 			}
 			old = config.Global
 			config.Global = *change.Budget
 		case "host_budget", "host_mode":
 			host, ok := config.Hosts[change.Target]
-			if !ok {
+			if !ok || change.Metadata != nil {
 				return ErrDenied
 			}
 			if change.Action == "host_budget" {
@@ -133,8 +143,33 @@ func (s *SQLiteStore) applyPolicyChange(ctx context.Context, change PolicyChange
 				host.Mode = change.Mode
 			}
 			config.Hosts[change.Target] = host
+		case "host_metadata":
+			host, ok := config.Hosts[change.Target]
+			if !ok || change.Budget != nil || change.CPUCapMillis != nil || change.Mode != "" || change.Metadata == nil {
+				return ErrDenied
+			}
+			normalized, ok := normalizeHostMetadata(change.Metadata)
+			if !ok {
+				return ErrDenied
+			}
+			old = host.Metadata
+			host.Metadata = normalized
+			config.Hosts[change.Target] = host
+		case "host_decommission":
+			if change.Budget != nil || change.CPUCapMillis != nil || change.Mode != "" || change.Metadata != nil {
+				return ErrDenied
+			}
+			host, exists := config.Hosts[change.Target]
+			if !exists {
+				return ErrDenied
+			}
+			if err := s.decommissionHostTx(ctx, tx, config, change.Target, change.Reason); err != nil {
+				return err
+			}
+			old = host
+			delete(config.Hosts, change.Target)
 		case "host_draft_remove":
-			if change.Budget != nil || change.CPUCapMillis != nil || change.Mode != "" {
+			if change.Budget != nil || change.CPUCapMillis != nil || change.Mode != "" || change.Metadata != nil {
 				return ErrDenied
 			}
 			host, exists := config.Hosts[change.Target]
@@ -150,9 +185,27 @@ func (s *SQLiteStore) applyPolicyChange(ctx context.Context, change PolicyChange
 			if err := sqliteAudit(tx, "host_draft_removed", change.Target, s.now()); err != nil {
 				return err
 			}
+		case "pool_detach_host":
+			if !managed || !validHostID(change.Host) || change.Mode != "" || change.Budget != nil || change.CPUCapMillis != nil || change.Metadata != nil {
+				return ErrDenied
+			}
+			pool, ok := config.Pools[change.Target]
+			host, enrolled := config.Hosts[change.Host]
+			if !ok || !enrolled || !slices.Contains(pool.Hosts, change.Host) {
+				return ErrDenied
+			}
+			if len(pool.Hosts) == 1 || (host.Mode != "disabled" && host.Mode != "draining") {
+				return ErrPoolDetachBlocked
+			}
+			if err := checkPoolHostDetach(ctx, tx, change.Target, change.Host); err != nil {
+				return err
+			}
+			old = pool.Hosts
+			pool.Hosts = slices.DeleteFunc(slices.Clone(pool.Hosts), func(host string) bool { return host == change.Host })
+			config.Pools[change.Target] = pool
 		case "pool_budget":
 			pool, ok := config.Pools[change.Target]
-			if !ok || change.Mode != "" || change.Budget == nil || change.CPUCapMillis != nil {
+			if !ok || change.Mode != "" || change.Budget == nil || change.CPUCapMillis != nil || change.Metadata != nil {
 				return ErrDenied
 			}
 			old = pool.Budget
@@ -253,6 +306,38 @@ func checkHostDraftRemoval(tx *sql.Tx, id string) error {
 	}
 	if !discovery || retained {
 		return ErrHostDraftRemoval
+	}
+	return nil
+}
+
+func checkPoolHostDetach(ctx context.Context, tx *sql.Tx, pool, host string) error {
+	var held bool
+	if err := tx.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM reservations r LEFT JOIN releases x USING(request_key) WHERE r.pool=? AND r.host=? AND x.request_key IS NULL) OR
+		EXISTS(SELECT 1 FROM inventory WHERE host=? AND pool=?) OR
+		EXISTS(SELECT 1 FROM pool_routes WHERE pool_id=?)`, pool, host, host, pool, pool).Scan(&held); err != nil {
+		return err
+	}
+	if held {
+		return ErrPoolDetachBlocked
+	}
+	profiles, err := sqliteBrokerPoolProfiles(tx)
+	if err != nil {
+		return err
+	}
+	for _, domain := range profiles[pool].Domains {
+		if domain.Host == host {
+			return ErrPoolDetachBlocked
+		}
+	}
+	grants, err := sqliteBrokerGrants(tx)
+	if err != nil {
+		return err
+	}
+	for _, grant := range grants {
+		if grant.State == "unused" && grant.Spec.Host == host && grant.Spec.Authority.PoolID == pool {
+			return ErrPoolDetachBlocked
+		}
 	}
 	return nil
 }

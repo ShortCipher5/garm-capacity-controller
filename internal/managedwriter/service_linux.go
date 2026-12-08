@@ -79,6 +79,9 @@ func newService(ctx context.Context, boundary managedgarm.Specification, journal
 	if clientLeaf == serverPin || clientLeaf == boundary.GarmServerFingerprint || (inspectorLeaf != "" && (inspectorLeaf == clientLeaf || inspectorLeaf == serverPin || inspectorLeaf == boundary.GarmServerFingerprint)) {
 		return nil, managedgarm.ErrBoundary
 	}
+	if leaf := options.SiteCollectorLeaf; leaf != "" && (leaf == inspectorLeaf || leaf == serverPin || leaf == boundary.GarmServerFingerprint) {
+		return nil, managedgarm.ErrBoundary
+	}
 	trust = trust.Clone()
 	if trust.MinVersion < tls.VersionTLS13 {
 		trust.MinVersion = tls.VersionTLS13

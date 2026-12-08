@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { validateDiscoveryResult, fetchProfileDiscovery, enrollHost, DiscoveryResponseError } from "./discovery-client.js";
+import { connectedBudgetFits, connectedEnrollmentStatus, validateDiscoveryResult, fetchProfileDiscovery, enrollHost, DiscoveryResponseError } from "./discovery-client.js";
 
 const write = "c".repeat(64);
 const result = {
@@ -19,6 +19,8 @@ const result = {
 };
 test("discovery validation accepts the real wire shape and refuses inventions", () => {
   assert.deepEqual(validateDiscoveryResult(result), result);
+  const freshStorage = {...result,totals:{...result.totals,disk_mib_used:0,storage_pool_disk_mib_used:0}};
+  assert.deepEqual(validateDiscoveryResult(freshStorage),freshStorage);
   const minimal = { profile_id: "candidate-b", observed_at: "2026-01-01T00:00:00Z", identity: { observation_available: true, server_version: "6.0.4", stored_binding_class: "no_match_observed" }, guests: [], suggested_budget: { cpu_millis: 0, ram_mib: 0, disk_mib: 0, runners: 0 }, warnings: [], blockers: ["physical_capacity_scope_unqualified"] };
   assert.deepEqual(validateDiscoveryResult(minimal), minimal);
   for (const mutate of [
@@ -67,4 +69,48 @@ test('discovery validates versioned server budget and saved size proposal', () =
  const proposal={version:1,budget:{cpu_millis:1000,ram_mib:2048,disk_mib:10000},reserve:{cpu_millis:1000},warnings:[],sizes:[{name:'custom',cpu_millis:1000,ram_mib:2048,disk_mib:0}],size_source:'saved-profiles'};
  assert.deepEqual(validateDiscoveryResult({...result,proposal}).proposal,proposal);
  for(const change of [{version:2},{budget:{disk_mib:0}},{sizes:[{name:'custom',cpu_millis:0,ram_mib:1,disk_mib:1}]},{size_source:'qualified'}]) assert.throws(()=>validateDiscoveryResult({...result,proposal:{...proposal,...change}}),DiscoveryResponseError);
+});
+
+const capability={
+  connector_role:"stock-observer", storage_pool:"runner-data", storage_driver:"dir",
+  cpu_millis_total:8000, ram_mib_total:16384, pool_mib_total:100000, pool_mib_used:0,
+};
+const goodReview={id:"11111111-1111-4111-8111-111111111111",revision:"a".repeat(64),profile_id:result.profile_id};
+const observed={...result, identity:{...result.identity,observation_available:true},
+  connection_revision:7, review:goodReview, review_expires_at:"2026-01-01T00:02:00Z",
+  connected_enrollment_capability:{...capability, runner_identity:"not displayable"}};
+const now=Date.parse("2026-01-01T00:01:00Z");
+
+test("connected capability is scoped, bounded, read-only and never inferred from legacy totals",()=>{
+  const connected=connectedEnrollmentStatus(observed,now);
+  assert.deepEqual(connected.capability,capability);
+  assert.deepEqual(connected.limits,{cpu_millis:6000,ram_mib:14336,disk_mib:90000});
+  assert.equal(connected.reason,null);
+  assert.equal(connectedEnrollmentStatus(result,now),null);
+  assert.equal(connectedEnrollmentStatus({...observed,connected_enrollment_capability:undefined},now).reason,"unverified");
+  for (const override of [
+    {storage_pool:"unsafe/secret"}, {storage_driver:"btrfs"}, {connector_role:"provisioner"},
+    {cpu_millis_total:-1}, {ram_mib_total:1.1}, {pool_mib_used:100001}, {pool_mib_used:undefined},
+  ]) assert.equal(connectedEnrollmentStatus({...observed,connected_enrollment_capability:{...capability,...override}},now).capability,null);
+  for (const revision of [0,-1,"7",undefined]) assert.equal(connectedEnrollmentStatus({...observed,connection_revision:revision},now).reason,"unverified");
+  assert.equal(connectedEnrollmentStatus({...observed,review:{...goodReview,profile_id:"another"}},now).reason,"review");
+  assert.equal(connectedEnrollmentStatus(observed,Date.parse(observed.review_expires_at)).reason,"review");
+  assert.equal(connectedEnrollmentStatus({...observed,connected_enrollment_capability:{...capability,pool_mib_used:95000}},now).reason,"headroom");
+  assert.equal(connectedEnrollmentStatus({...observed,blockers:[...observed.blockers,"connected_enrollment_capability_unavailable"]},now).capability,null);
+  assert.equal(connectedBudgetFits({cpu_millis:1000,ram_mib:2048,disk_mib:4096,runners:1},connected.limits),true);
+  assert.equal(connectedBudgetFits({cpu_millis:1000,ram_mib:2048,disk_mib:4096,runners:0},connected.limits),false);
+  assert.equal(connectedBudgetFits({cpu_millis:6001,ram_mib:2048,disk_mib:4096,runners:1},connected.limits),false);
+});
+
+test("discovery rejects the wrong profile; enrollment emits only the allowed request fields",async()=>{
+  await assert.rejects(fetchProfileDiscovery(write,"other",{fetcher:async()=>({ok:true,json:async()=>observed})}),/Unsupported discovery observation/);
+  const budget={cpu_millis:1000,ram_mib:2048,disk_mib:4096,runners:1};
+  await enrollHost(write,{name:"fixture",budget:{...budget,storage_driver:"dir"},review:{...goodReview,connection_revision:7},
+    connected_enrollment_capability:capability,mode:"disabled"},{
+    fetcher:async(url,options)=>{
+      assert.equal(url,"/admin/api/v1/hosts");
+      assert.deepEqual(JSON.parse(options.body),{name:"fixture",budget,review:goodReview,mode:"disabled"});
+      return {ok:true,status:201};
+    }
+  });
 });

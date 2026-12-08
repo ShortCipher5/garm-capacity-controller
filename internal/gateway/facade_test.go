@@ -367,11 +367,14 @@ func TestNilSourceAlsoClosesReconciliationBarrier(t *testing.T) {
 	}
 }
 
-type slowGarmSource struct{ called bool }
+type slowGarmSource struct {
+	delay  time.Duration
+	called bool
+}
 
 func (s *slowGarmSource) Instances(ctx context.Context) ([]GarmInstance, error) {
 	s.called = true
-	timer := time.NewTimer(200 * time.Millisecond)
+	timer := time.NewTimer(s.delay)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -381,10 +384,11 @@ func (s *slowGarmSource) Instances(ctx context.Context) ([]GarmInstance, error) 
 	}
 }
 func TestSlowCollectionCannotRenewEarlierEvidenceFreshness(t *testing.T) {
-	// No unrelated 100ms warmup reconciliation: this test must reach the slow
-	// collection itself, even when fixture initialization is slow under -race.
-	f, store, _, _ := facadeFixtureReadiness(t, 100*time.Millisecond, false)
-	source := &slowGarmSource{}
+	// Give the real TLS identity probe and SQLite binding time to finish.
+	// Only the later collection deliberately exceeds the freshness window.
+	const freshnessWindow = 3 * time.Second
+	f, store, _, _ := facadeFixtureReadiness(t, freshnessWindow, false)
+	source := &slowGarmSource{delay: freshnessWindow + time.Millisecond}
 	if err := f.Reconcile(context.Background(), source); err == nil {
 		t.Fatal("slow collection relabelled stale source evidence as fresh")
 	}

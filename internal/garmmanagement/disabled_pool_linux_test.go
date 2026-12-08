@@ -32,6 +32,15 @@ type stageFixture struct {
 	postStatus, getStatus int
 	badPost               bool
 	templateID            uint64
+	stockRegistration     bool
+	stockReadToken        string
+	afterStageRepoRead    func()
+	stockRepoRead         func(map[string]any)
+	stockRepoBalancer     string
+	stockRepoListCount    int
+	stockRepoAbsent       bool
+	endpoint              string
+	trust                 *tls.Config
 	failRead              int
 	beforePost, beforeGet func()
 }
@@ -48,22 +57,75 @@ func stageSetup(t *testing.T, enabled ...bool) (*Manager, *Journal, *garmapi.Man
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if r.Header.Get("Authorization") != "Bearer private-stage-fixture-token" {
+		stageRequest := r.Header.Get("Authorization") == "Bearer private-stage-fixture-token"
+		readRequest := f.stockReadToken != "" && r.Header.Get("Authorization") == "Bearer "+f.stockReadToken && r.Method == "GET"
+		if !stageRequest && !readRequest {
 			t.Error("wrong separate bearer")
 			w.WriteHeader(401)
 			return
 		}
-		if r.Method == "GET" && r.URL.Path == "/api/v1/repositories/"+repoID {
+		if f.stockRegistration && r.Method == "GET" && r.URL.Path == "/api/v1/controller" {
+			json.NewEncoder(w).Encode(map[string]any{"controller_id": "11111111-1111-4111-8111-111111111111", "version": "v0.2.2"})
+			return
+		}
+		list := readRequest && f.stockRegistration && r.URL.Path == "/api/v1/repositories"
+		if r.Method == "GET" && (r.URL.Path == "/api/v1/repositories/"+repoID || list) {
 			f.reads++
 			if f.reads == f.failRead {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			json.NewEncoder(w).Encode(map[string]any{"id": repoID, "owner": "example", "name": "app", "pool_balancing_type": "roundrobin"})
+			repo := map[string]any{"id": repoID, "owner": "example", "name": "app", "pool_balancing_type": "roundrobin"}
+			if f.stockRegistration {
+				end := map[string]any{"name": "reviewed-github", "endpoint_type": "github", "base_url": "https://github.com", "api_base_url": "https://api.github.com"}
+				repo["owner"], repo["name"], repo["endpoint"] = "team", "repo", end
+				repo["credentials_name"], repo["credentials_id"] = "reviewed-app", 27
+				repo["credentials"] = map[string]any{"name": "reviewed-app", "id": 27, "forge_type": "github", "auth-type": "app", "endpoint": end, "updated_at": "2026-01-01T00:00:00Z"}
+			}
+			if f.stockRepoBalancer != "" {
+				repo["pool_balancing_type"] = f.stockRepoBalancer
+			}
+			if readRequest && f.stockRepoRead != nil {
+				f.stockRepoRead(repo)
+			}
+			if list || (readRequest && f.stockRepoAbsent) {
+				w.Header().Set("Content-Type", "application/json")
+				if !list {
+					w.WriteHeader(http.StatusNotFound)
+					json.NewEncoder(w).Encode(map[string]string{"error": "Not Found", "details": "error fetching repository: error fetching repo: not found"})
+					return
+				}
+				q := r.URL.Query()
+				if len(q) != 3 || q.Get("owner") != "team" || q.Get("name") != "repo" || q.Get("endpoint") != "reviewed-github" {
+					t.Error("unexpected native filter", q)
+				}
+				rows := make([]map[string]any, f.stockRepoListCount)
+				for i := range rows {
+					rows[i] = repo
+				}
+				json.NewEncoder(w).Encode(rows)
+				return
+			}
+			json.NewEncoder(w).Encode(repo)
+			if stageRequest && f.afterStageRepoRead != nil {
+				f.afterStageRepoRead()
+			}
 			return
 		}
 		if r.Method == "POST" && r.URL.Path == "/api/v1/repositories/"+repoID+"/pools" {
 			f.posts++
+			if f.stockRegistration {
+				var request struct {
+					Enabled  bool
+					MinIdle  uint64 `json:"min_idle_runners"`
+					Template uint64 `json:"template_id"`
+				}
+				if json.NewDecoder(r.Body).Decode(&request) != nil || request.Enabled || request.MinIdle != 0 || request.Template != f.templateID {
+					t.Error("guided stage exceeded exact disabled stock template")
+					w.WriteHeader(400)
+					return
+				}
+			}
 			if f.beforePost != nil {
 				f.beforePost()
 			}
@@ -112,7 +174,8 @@ func stageSetup(t *testing.T, enabled ...bool) (*Manager, *Journal, *garmapi.Man
 	t.Cleanup(server.Close)
 	roots := x509.NewCertPool()
 	roots.AddCert(server.Certificate())
-	client, err := garmapi.NewManagement(garmapi.ManagementConfig{Endpoint: server.URL, Token: "private-stage-fixture-token", Trust: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}, Providers: []string{"capacity"}, RepositoryIDs: []string{repoID}, AllowWrites: true, AllowDisabledPoolCreation: len(enabled) == 0 || enabled[0], AllowStockDisabledPoolCreation: len(enabled) > 1 && enabled[1]})
+	f.endpoint, f.trust = server.URL, &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	client, err := garmapi.NewManagement(garmapi.ManagementConfig{Endpoint: server.URL, Token: "private-stage-fixture-token", Trust: f.trust, Providers: []string{"capacity"}, RepositoryIDs: []string{repoID}, AllowWrites: true, AllowDisabledPoolCreation: len(enabled) == 0 || enabled[0], AllowStockDisabledPoolCreation: len(enabled) > 1 && enabled[1]})
 	if err != nil {
 		t.Fatal(err)
 	}

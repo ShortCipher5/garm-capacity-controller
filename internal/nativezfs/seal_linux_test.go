@@ -198,10 +198,10 @@ func TestFailedSealRecheckPermanentlyPoisonsCopies(t *testing.T) {
 		t.Fatal("invalid handle accepted")
 	}
 	called := false
-	if e := b.state.check(func() error { called = true; return nil }); e == nil || called {
+	if e := b.state.observe(context.Background(), func(context.Context) error { called = true; return nil }); e == nil || called {
 		t.Fatal("copied handle revived")
 	}
-	if e := state.check(func() error { return nil }); e == nil {
+	if e := state.observe(context.Background(), func(context.Context) error { return nil }); e == nil {
 		t.Fatal("failure reset")
 	}
 }
@@ -223,5 +223,27 @@ func TestConfigurationBudgetValidationNeedsNoBirth(t *testing.T) {
 	delete(b.Categories, "images")
 	if ValidateCategoryBudgets(100, b) == nil {
 		t.Fatal("unknown replaces required category")
+	}
+}
+
+func TestSealCallerCancellationDoesNotPoisonReadback(t *testing.T) {
+	for _, drift := range []bool{false, true} {
+		s := &sealState{}
+		ctx, cancel := context.WithCancel(context.Background())
+		if s.observe(ctx, func(check context.Context) error {
+			cancel()
+			if check.Err() != nil {
+				t.Fatal("caller canceled the independent evidence read")
+			}
+			if drift {
+				return ErrUnknown
+			}
+			return nil
+		}) == nil {
+			t.Fatal("canceled caller resolved the guard")
+		}
+		if err := s.observe(context.Background(), func(context.Context) error { return nil }); (err != nil) != drift {
+			t.Fatal("original seal did not retain only genuine drift", err, drift)
+		}
 	}
 }

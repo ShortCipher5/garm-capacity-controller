@@ -48,6 +48,7 @@ type localReview struct {
 	inode                uint64
 	until                time.Time
 	serverKey, clientKey [32]byte
+	privateMountRoot     bool
 }
 
 func parseLocalReview(raw []byte, now time.Time) (localReview, bool) {

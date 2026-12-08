@@ -50,6 +50,10 @@ func capsuleAdminRequestAllowed(r *http.Request) bool {
 		return r.Method == http.MethodGet
 	case 1:
 		switch path[0] {
+		case "images":
+			return r.Method == http.MethodPost && r.ContentLength > 0 && r.GetBody == nil && len(r.Header) == 2 &&
+				len(r.Header.Values("Content-Type")) == 1 && r.Header.Get("Content-Type") == "application/octet-stream" &&
+				len(r.Header.Values("X-Incus-Fingerprint")) == 1 && hash(r.Header.Get("X-Incus-Fingerprint"))
 		case "instances", "storage-pools", "networks":
 			// Native resource bootstrap requires the latter two collection
 			// POSTs. Its own durable consume/complete guard remains in force.
@@ -57,6 +61,8 @@ func capsuleAdminRequestAllowed(r *http.Request) bool {
 		}
 	case 2:
 		switch path[0] {
+		case "images":
+			return hash(path[1]) && r.Method == http.MethodGet
 		case "instances":
 			return capsuleAdminName(path[1]) && (r.Method == http.MethodGet || r.Method == http.MethodDelete)
 		case "storage-pools", "networks":

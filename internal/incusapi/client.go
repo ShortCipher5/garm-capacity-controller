@@ -213,7 +213,7 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 }
 
 func (c *Client) requestBeforeSource(ctx context.Context, method, path string, query url.Values, input any, beforeSource func() bool) (envelope, error) {
-	if c.observer && (input != nil || !observerRoute(method, path, query)) {
+	if c.observer && (input != nil || (!observerRoute(method, path, query) && !c.connectedEnrollmentReadRoute(method, path, query))) {
 		return envelope{}, ErrUnsupported
 	}
 	target := c.base

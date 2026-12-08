@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/hex"
 	"path/filepath"
 	"strings"
@@ -103,7 +104,16 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string, r
 		}
 
 	}
-	token, err := securefiles.Read(remote.TokenFile, 16384)
+	tokenFile, tlsFiles := remote.TokenFile, remote.TLS
+	var tier2Writer *tier2StockSettingsWriter
+	if stage := config.Tier2StockStage; stage != nil && config.EnableExperimentalGarmManagement {
+		if _, ok := tier2StockStagePin(config); !ok || stage.SettingsWriter == nil {
+			return nil, noop, adminview.ErrConfiguration
+		}
+		tier2Writer = stage.SettingsWriter
+		tokenFile, tlsFiles = tier2Writer.TokenFile, tier2Writer.TLS
+	}
+	token, err := securefiles.Read(tokenFile, 16384)
 	if err != nil {
 		return nil, noop, adminview.ErrConfiguration
 	}
@@ -120,8 +130,11 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string, r
 			return nil, noop, adminview.ErrConfiguration
 		}
 	}
-	trust, err := securefiles.LoadTLS(remote.TLS)
+	trust, err := securefiles.LoadTLS(tlsFiles)
 	if err != nil {
+		return nil, noop, adminview.ErrConfiguration
+	}
+	if tier2Writer != nil && !stockSettingsCredentialsDistinct(config, token, trust) {
 		return nil, noop, adminview.ErrConfiguration
 	}
 	if remote.DiscoveryOnly {
@@ -298,4 +311,28 @@ func validateGarmManagementRouting(config configuration) error {
 		}
 	}
 	return nil
+}
+
+// The native pool-stage writer and its dedicated readback client retain their
+// security roles when the separate settings route is commissioned.
+func stockSettingsCredentialsDistinct(a *adminConfiguration, token []byte, trust *tls.Config) bool {
+	stage, remote := a.Tier2StockStage, a.GarmManagement
+	if len(token) == 0 || tier2PinStockStageTLS(trust, stage.ServerLeafSHA256) != nil ||
+		len(trust.Certificates) != 1 || trust.Certificates[0].Leaf == nil {
+		return false
+	}
+	for _, file := range []string{remote.TokenFile, stage.WriterTokenFile, a.IncusSetup.TokenFile} {
+		other, err := securefiles.Read(file, 16384)
+		if err != nil || bytes.Equal(token, bytes.TrimSpace(other)) {
+			return false
+		}
+	}
+	for _, files := range []securefiles.TLSFiles{remote.TLS, stage.WriterTLS} {
+		other, err := securefiles.LoadTLS(files)
+		if err != nil || len(other.Certificates) != 1 || other.Certificates[0].Leaf == nil ||
+			bytes.Equal(trust.Certificates[0].Leaf.RawSubjectPublicKeyInfo, other.Certificates[0].Leaf.RawSubjectPublicKeyInfo) {
+			return false
+		}
+	}
+	return true
 }

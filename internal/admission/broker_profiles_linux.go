@@ -220,6 +220,9 @@ func (s *SQLiteStore) RegisterBrokerPoolProfile(ctx context.Context, r BrokerPoo
 		if err = tx.QueryRow("SELECT cpu,ram,disk FROM profiles WHERE name=?", r.SizeProfile).Scan(&v.Resources.CPU, &v.Resources.RAM, &v.Resources.Disk); err != nil {
 			return ErrBrokerProfile
 		}
+		if retired, err := profileRetiredTx(tx, r.SizeProfile); err != nil || retired {
+			return ErrBrokerProfile
+		}
 		if r.ExpectedResources != (Resources{}) && r.ExpectedResources != v.Resources {
 			return ErrBrokerProfile
 		}

@@ -19,6 +19,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +28,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
 
 // FakeIncusCreateOperation and FakeIncusDeleteOperation are the fixed operation
@@ -59,8 +62,11 @@ type fakeHostResources struct {
 // polling) and never leaves the test process. It simulates faults; it is not a
 // behavioral model of a real daemon.
 type FakeIncus struct {
-	Server *httptest.Server
-	Client *incusapi.Client
+	Server                                  *httptest.Server
+	Client                                  *incusapi.Client
+	enrollingTLS                            *tls.Config
+	enrollmentDriver                        string
+	enrollmentPoolTotal, enrollmentPoolUsed int64
 
 	mu               sync.Mutex
 	configs          map[string]map[string]string
@@ -143,8 +149,59 @@ func NewFakeIncus(t testing.TB, serverName string) *FakeIncus {
 	server.StartTLS()
 	t.Cleanup(server.Close)
 	fake.Server = server
-	fake.Client = incusClient(t, server, certificate(3, x509.ExtKeyUsageClientAuth), roots)
+	leaf := certificate(3, x509.ExtKeyUsageClientAuth)
+	fake.Client = incusClient(t, server, leaf, roots)
+	fake.enrollingTLS = &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{leaf}, MinVersion: tls.VersionTLS12}
 	return fake
+}
+
+// ConnectedEnrollmentObserver uses the same fake credentials and server while
+// exercising the actual pinned read-only constructor.
+func (f *FakeIncus) ConnectedEnrollmentObserver(t testing.TB, pool string) *incusapi.Client {
+	t.Helper()
+	key := sha256.Sum256(f.Server.Certificate().RawSubjectPublicKeyInfo)
+	client, err := incusapi.NewObserver(f.Server.URL, "runners", fmt.Sprintf("%x", key), f.enrollingTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err = client.WithStoragePool(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	return client
+}
+
+// ConnectedEnrollmentTLSFiles materializes only disposable fixture credentials
+// for production-shaped startup configuration tests.
+func (f *FakeIncus) ConnectedEnrollmentTLSFiles(t testing.TB) securefiles.TLSFiles {
+	t.Helper()
+	dir := t.TempDir()
+	pair := f.enrollingTLS.Certificates[0]
+	key, err := x509.MarshalPKCS8PrivateKey(pair.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, kind string, data []byte) string {
+		file := filepath.Join(dir, name)
+		if err := os.WriteFile(file, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	return securefiles.TLSFiles{
+		CA:          write("ca.pem", "CERTIFICATE", pair.Certificate[1]),
+		Certificate: write("client.pem", "CERTIFICATE", pair.Certificate[0]),
+		Key:         write("client.key", "PRIVATE KEY", key),
+	}
+}
+
+func (f *FakeIncus) SetConnectedEnrollmentPool(driver string, total, used int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.enrollmentDriver = driver
+	f.enrollmentPoolTotal = total
+	f.enrollmentPoolUsed = used
 }
 
 func incusClient(t testing.TB, server *httptest.Server, certificate tls.Certificate, roots *x509.CertPool) *incusapi.Client {
@@ -298,6 +355,29 @@ func (f *FakeIncus) serve(w http.ResponseWriter, r *http.Request) {
 			disks = append(disks, map[string]any{"size": disk[0], "usage": disk[1]})
 		}
 		f.writeSync(w, map[string]any{"cpu": map[string]any{"total": resources.cpuTotal}, "memory": map[string]any{"total": resources.memoryBytes}, "disk": disks})
+	case "/1.0/projects/runners":
+		if r.Method != http.MethodGet {
+			http.Error(w, "wrong method", 405)
+			return
+		}
+		f.writeSync(w, map[string]any{"name": "runners"})
+	case "/1.0/storage-pools/runner-pool", "/1.0/storage-pools/runner-pool/resources":
+		if r.Method != http.MethodGet {
+			http.Error(w, "wrong method", 405)
+			return
+		}
+		f.mu.Lock()
+		driver, total, used := f.enrollmentDriver, f.enrollmentPoolTotal, f.enrollmentPoolUsed
+		f.mu.Unlock()
+		if driver == "" {
+			http.NotFound(w, r)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/resources") {
+			f.writeSync(w, map[string]any{"space": map[string]any{"total": total, "used": used}})
+		} else {
+			f.writeSync(w, map[string]any{"name": "runner-pool", "status": "Created", "driver": driver})
+		}
 	case "/1.0/instances":
 		if r.URL.Query().Get("recursion") != "1" {
 			http.Error(w, "incomplete inventory query", http.StatusBadRequest)
