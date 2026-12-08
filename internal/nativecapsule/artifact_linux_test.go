@@ -12,7 +12,7 @@ import (
 )
 
 func TestArtifactPathsCannotReplaceActualRoot(t *testing.T) {
-	if _, e := StartWithArtifacts(context.Background(), Configuration{Image: "/tmp/arbitrary", Registry: "/tmp/ids", StateParent: "/tmp/state"}, nativeboundary.Observation{}, nativedevice.Boundary{}, capsulepeer.PartitionSpec{}, nativezfs.HostArtifactRoot{}); e == nil {
+	if _, e := StartWithArtifacts(context.Background(), Configuration{Image: "/tmp/arbitrary", Registry: "/tmp/ids", StateParent: "/tmp/state"}, nativeboundary.Observation{}, nativedevice.Boundary{}, capsulepeer.PartitionSpec{}, nativezfs.HostArtifactRoot{}, nil); e == nil {
 		t.Fatal("fake root")
 	}
 	var r *Running

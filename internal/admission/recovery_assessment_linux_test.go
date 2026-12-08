@@ -139,3 +139,45 @@ func TestRecoveryAssessmentFlagsHistoricalRelease(t *testing.T) {
 		t.Fatal("assessment rewrote historical release")
 	}
 }
+
+func TestRecoveryAssessmentShowsChargedInventoryAfterRelease(t *testing.T) {
+	registerSlotReuseFixtureSource(t)
+	ctx := t.Context()
+	store, req, epoch := slotReuseHold(t)
+	if err := os.Chmod(filepath.Dir(store.path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	evidence := slotReuseFixtureEvidence(req, epoch, store.now())
+	if decision, err := store.ReleaseRetiredSlot(ctx, req, evidence); err != nil || decision.Replay {
+		t.Fatalf("fixture release: %+v %v", decision, err)
+	}
+
+	check := func(wantInventory bool, count int) {
+		t.Helper()
+		before := sqliteSnapshot(t, store)
+		report, err := AssessRecoverySQLiteFile(ctx, store.path, "", 100)
+		if err != nil || report.ResumeAuthorized || len(report.Entries) != 1 {
+			t.Fatalf("unsafe recovery assessment: %+v %v", report, err)
+		}
+		entry := report.Entries[0]
+		if entry.RequestKey != req.Key || !entry.HistoricalRelease || entry.LedgerCharged ||
+			entry.LinkedInventoryCount != count || entry.HistoricalReleaseWithChargedInventory != wantInventory ||
+			entry.RequiredAction != "review_historical_release_against_authoritative_inventory" {
+			t.Fatalf("historical release and current inventory were conflated: %+v", entry)
+		}
+		if after := sqliteSnapshot(t, store); !reflect.DeepEqual(before, after) {
+			t.Fatal("assessment changed ledger state")
+		}
+	}
+	check(false, 0)
+
+	// Reappearance of a linked row is charged as inventory independently of
+	// the historical reservation release. This is not proof of incarnation.
+	reconcileSQLite(t, store, []InventoryResource{{ID: evidence.Identity.ResourceID,
+		Host: req.Host, Pool: req.Pool, ReservationKey: req.Key, Resources: req.Resources, State: "unknown"}})
+	view, err := store.ReadCapacityStates(ctx)
+	if err != nil || len(view.Rows) != 1 || view.Rows[0].State != "orphan" || view.Rows[0].Resources != req.Resources {
+		t.Fatalf("reappearing inventory lost its orphan charge: %+v %v", view, err)
+	}
+	check(true, 1)
+}

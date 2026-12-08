@@ -30,6 +30,14 @@ type Resources struct {
 	Runners int64 `json:"runners"`
 }
 
+// HostMetadata holds operator-editable organizational annotations kept strictly
+// separate from connection, TLS/SSH trust, boot, and storage identity.
+type HostMetadata struct {
+	Label          string   `json:"label,omitempty"`
+	Notes          string   `json:"notes,omitempty"`
+	EligibleGroups []string `json:"eligible_groups,omitempty"`
+}
+
 type Host struct {
 	Budget     Resources `json:"budget"`
 	Mode       string    `json:"mode"`
@@ -44,6 +52,9 @@ type Host struct {
 	// display data only: admission budgets and fits never read it, and a missing
 	// value never implies a confirmed-zero physical capacity.
 	Detected *Resources `json:"detected,omitempty"`
+	// Metadata holds optional operator-editable metadata (label, notes, group
+	// eligibility) kept separate from verified connection/trust/boot/storage identity.
+	Metadata *HostMetadata `json:"metadata,omitempty"`
 }
 
 type Pool struct {

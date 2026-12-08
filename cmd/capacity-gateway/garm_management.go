@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/hex"
 	"path/filepath"
 	"strings"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmmanagement"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
@@ -32,8 +34,11 @@ type garmManagementConfiguration struct {
 	// Acknowledges separate installed qualification of ALL affected demand,
 	// including every pool/provider a managed repository balancer can select,
 	// not only the console's pool_ids. This field does not prove that graph.
-	QualifiedAdmissionRouting bool `json:"qualified_admission_routing"`
-	ExclusiveSettingsWriter   bool `json:"exclusive_settings_writer"`
+	QualifiedAdmissionRouting              bool                                   `json:"qualified_admission_routing"`
+	ExclusiveSettingsWriter                bool                                   `json:"exclusive_settings_writer"`
+	DisabledPoolStageReview                *garmmanagement.DisabledPoolStageScope `json:"disabled_pool_stage_review,omitempty"`
+	RepositoryPreactivationOriginRequestID *string                                `json:"repository_preactivation_origin_request_id,omitempty"`
+	OriginalRegistrationRecoveryRequestID  *string                                `json:"original_registration_recovery_request_id,omitempty"`
 	// ExperimentalConditionalSettings opts the settings tuple writes
 	// (priority, max_runners, min_idle_runners) on repository-scoped pools
 	// into the native conditional API (If-Match + durable request receipts)
@@ -42,7 +47,7 @@ type garmManagementConfiguration struct {
 	ExperimentalConditionalSettings bool `json:"experimental_conditional_settings"`
 }
 
-func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (adminview.GarmManager, func(), error) {
+func newGarmControl(config *adminConfiguration, inventoryToken, ledger string, reviewSource ...*demandobserver.RepositoryIdentityReader) (adminview.GarmManager, func(), error) {
 	noop := func() {}
 	if config == nil {
 		return nil, noop, nil
@@ -54,6 +59,12 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (
 		return nil, noop, nil
 	}
 	remote := config.GarmManagement
+	if !validDisabledStageReviewConfiguration(config) || !validRepositoryPreactivationConfiguration(config) || !validOriginalRegistrationRecoveryConfiguration(config) || len(reviewSource) > 1 {
+		return nil, noop, adminview.ErrConfiguration
+	}
+	if (remote.RepositoryPreactivationOriginRequestID != nil || remote.OriginalRegistrationRecoveryRequestID != nil) && (len(reviewSource) != 1 || reviewSource[0] == nil) {
+		return nil, noop, adminview.ErrConfiguration
+	}
 	if remote.PolicyCapIntervalSeconds != 0 && !remote.ManagedSupervisor {
 		return nil, noop, adminview.ErrConfiguration
 	}
@@ -93,7 +104,16 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (
 		}
 
 	}
-	token, err := securefiles.Read(remote.TokenFile, 16384)
+	tokenFile, tlsFiles := remote.TokenFile, remote.TLS
+	var tier2Writer *tier2StockSettingsWriter
+	if stage := config.Tier2StockStage; stage != nil && config.EnableExperimentalGarmManagement {
+		if _, ok := tier2StockStagePin(config); !ok || stage.SettingsWriter == nil {
+			return nil, noop, adminview.ErrConfiguration
+		}
+		tier2Writer = stage.SettingsWriter
+		tokenFile, tlsFiles = tier2Writer.TokenFile, tier2Writer.TLS
+	}
+	token, err := securefiles.Read(tokenFile, 16384)
 	if err != nil {
 		return nil, noop, adminview.ErrConfiguration
 	}
@@ -110,8 +130,11 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (
 			return nil, noop, adminview.ErrConfiguration
 		}
 	}
-	trust, err := securefiles.LoadTLS(remote.TLS)
+	trust, err := securefiles.LoadTLS(tlsFiles)
 	if err != nil {
+		return nil, noop, adminview.ErrConfiguration
+	}
+	if tier2Writer != nil && !stockSettingsCredentialsDistinct(config, token, trust) {
 		return nil, noop, adminview.ErrConfiguration
 	}
 	if remote.DiscoveryOnly {
@@ -153,7 +176,17 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (
 		client.Close()
 		return nil, noop, adminview.ErrConfiguration
 	}
-	adapter, err := adminview.NewJournalledGarm(manager, config.EnableExperimentalGarmManagement, remote.PoolIDs, remote.RepositoryIDs)
+	var stageReviews []garmmanagement.DisabledPoolStageScope
+	if remote.DisabledPoolStageReview != nil {
+		stageReviews = append(stageReviews, *remote.DisabledPoolStageReview)
+	}
+	adapter, err := adminview.NewJournalledGarm(manager, config.EnableExperimentalGarmManagement, remote.PoolIDs, remote.RepositoryIDs, stageReviews...)
+	if err == nil && remote.RepositoryPreactivationOriginRequestID != nil {
+		err = adapter.ConfigureRepositoryPreactivation(*remote.RepositoryPreactivationOriginRequestID, reviewSource[0])
+	}
+	if err == nil && remote.OriginalRegistrationRecoveryRequestID != nil {
+		err = adapter.ConfigureOriginalRegistrationRecovery(*remote.OriginalRegistrationRecoveryRequestID, config.RepositoryIdentityReview.GarmID, reviewSource[0])
+	}
 	if err != nil {
 		if conditional != nil {
 			conditional.Close()
@@ -169,6 +202,59 @@ func newGarmControl(config *adminConfiguration, inventoryToken, ledger string) (
 		client.Close()
 		journal.Close()
 	}, nil
+}
+
+func originalRegistrationRecoveryConfigured(a *adminConfiguration) bool {
+	return a != nil && a.GarmManagement != nil && a.GarmManagement.OriginalRegistrationRecoveryRequestID != nil
+}
+
+func validOriginalRegistrationRecoveryConfiguration(a *adminConfiguration) bool {
+	if !originalRegistrationRecoveryConfigured(a) {
+		return true
+	}
+	m := a.GarmManagement
+	p := a.RepositoryIdentityReview
+	id := *m.OriginalRegistrationRecoveryRequestID
+	if a.ManagementTokenFile == "" || p == nil || !p.Valid() || !garmmanagement.ValidOriginalRegistrationRecoveryScope(id, p.GarmID) ||
+		a.EnableExperimentalGarmManagement || m.DiscoveryOnly || m.ManagedSupervisor || m.ExperimentalConditionalSettings ||
+		(m.RepositoryPreactivationOriginRequestID != nil && *m.RepositoryPreactivationOriginRequestID != id) {
+		return false
+	}
+	for _, scope := range m.RepositoryIDs {
+		if scope == p.GarmID {
+			return true
+		}
+	}
+	return false
+}
+
+func validRepositoryPreactivationConfiguration(a *adminConfiguration) bool {
+	if a == nil || a.GarmManagement == nil || a.GarmManagement.RepositoryPreactivationOriginRequestID == nil {
+		return true
+	}
+	m := a.GarmManagement
+	return m.DisabledPoolStageReview != nil && validDisabledStageReviewConfiguration(a) &&
+		a.RepositoryIdentityReview != nil && a.RepositoryIdentityReview.Valid() &&
+		a.RepositoryIdentityReview.GarmID == m.DisabledPoolStageReview.RepositoryID &&
+		garmmanagement.ValidRepositoryPreactivationRequestID(*m.RepositoryPreactivationOriginRequestID, *m.DisabledPoolStageReview)
+}
+
+// The read-only route never adopts a writer/supervisor or a discovery credential.
+func validDisabledStageReviewConfiguration(a *adminConfiguration) bool {
+	if a == nil || a.GarmManagement == nil || a.GarmManagement.DisabledPoolStageReview == nil {
+		return true
+	}
+	m := a.GarmManagement
+	scope := m.DisabledPoolStageReview
+	if !scope.Valid() || m.DiscoveryOnly || m.ManagedSupervisor || a.EnableExperimentalGarmManagement || m.ExperimentalConditionalSettings {
+		return false
+	}
+	for _, id := range m.RepositoryIDs {
+		if id == scope.RepositoryID {
+			return true
+		}
+	}
+	return false
 }
 
 // validateGarmDiscoveryConfiguration is the shared static/runtime shape
@@ -225,4 +311,28 @@ func validateGarmManagementRouting(config configuration) error {
 		}
 	}
 	return nil
+}
+
+// The native pool-stage writer and its dedicated readback client retain their
+// security roles when the separate settings route is commissioned.
+func stockSettingsCredentialsDistinct(a *adminConfiguration, token []byte, trust *tls.Config) bool {
+	stage, remote := a.Tier2StockStage, a.GarmManagement
+	if len(token) == 0 || tier2PinStockStageTLS(trust, stage.ServerLeafSHA256) != nil ||
+		len(trust.Certificates) != 1 || trust.Certificates[0].Leaf == nil {
+		return false
+	}
+	for _, file := range []string{remote.TokenFile, stage.WriterTokenFile, a.IncusSetup.TokenFile} {
+		other, err := securefiles.Read(file, 16384)
+		if err != nil || bytes.Equal(token, bytes.TrimSpace(other)) {
+			return false
+		}
+	}
+	for _, files := range []securefiles.TLSFiles{remote.TLS, stage.WriterTLS} {
+		other, err := securefiles.LoadTLS(files)
+		if err != nil || len(other.Certificates) != 1 || other.Certificates[0].Leaf == nil ||
+			bytes.Equal(trust.Certificates[0].Leaf.RawSubjectPublicKeyInfo, other.Certificates[0].Leaf.RawSubjectPublicKeyInfo) {
+			return false
+		}
+	}
+	return true
 }

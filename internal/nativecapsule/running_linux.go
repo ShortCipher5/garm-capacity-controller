@@ -31,12 +31,14 @@ type Running struct {
 	transport     *http.Transport
 	clientClaimed *atomic.Bool
 	budgets       *storageBudgetState
+	adminSocket   *adminSocketContinuity
+	confinement   *confinement
 }
 
 // Finish consumes the birth before writing to its bootstrap connection. No ACK,
 // timeout, process loss or partial write permits a retry or adoption.
 func (s *Staged) Finish(ctx context.Context, storage nativezfs.Birth, nativeSHA, quotaHelperSHA string, network nativeegress.Birth) (*Running, error) {
-	if ctx == nil || ctx.Err() != nil || s == nil || s.peer == nil || s.conn == nil || s.partition.recheck(ctx) != nil || !s.peer.Paused() || !hash(nativeSHA) || !hash(quotaHelperSHA) {
+	if ctx == nil || ctx.Err() != nil || s == nil || s.peer == nil || s.conn == nil || s.partition.recheck(ctx) != nil || s.guestDevices.Recheck(ctx) != nil || !s.peer.Paused() || !s.image.checkProcessRoot(s.peer.PID()) || !hash(nativeSHA) || !hash(quotaHelperSHA) {
 		return nil, ErrCapsule
 	}
 	if _, e := s.artifacts.Observe(ctx); e != nil {
@@ -78,15 +80,10 @@ func (s *Staged) Finish(ctx context.Context, storage nativezfs.Birth, nativeSHA,
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
-	s.conn.SetDeadline(deadline)
-	if _, e = s.conn.Write(append(raw, '\n')); e != nil {
+	if sendNativeRelease(ctx, s.conn, deadline, append(raw, '\n')) != nil {
 		return nil, ErrCapsule
 	}
-	ack, e := bufio.NewReaderSize(s.conn, 128).ReadString('\n')
-	if e != nil || ack != "{\"version\":1,\"state\":\"native_exec_pending\"}\n" {
-		return nil, ErrCapsule
-	}
-	r := &Running{staged: s, storage: storage, nativeSHA: nativeSHA, clientClaimed: new(atomic.Bool), network: network, budgets: &storageBudgetState{}}
+	r := &Running{staged: s, storage: storage, nativeSHA: nativeSHA, clientClaimed: new(atomic.Bool), network: network, budgets: &storageBudgetState{}, adminSocket: new(adminSocketContinuity), confinement: new(confinement)}
 	r.transport = &http.Transport{Proxy: nil, DisableKeepAlives: true, DialContext: r.dial, ResponseHeaderTimeout: 30 * time.Second}
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil || !s.peer.Alive() {
@@ -116,6 +113,24 @@ func (s *Staged) Finish(ctx context.Context, storage nativezfs.Birth, nativeSHA,
 	}
 	return nil, ErrCapsule
 }
+
+// sendNativeRelease runs after the durable release marker was created. Any
+// failure is terminal for this birth; callers must not retry or undo the marker.
+func sendNativeRelease(ctx context.Context, conn net.Conn, deadline time.Time, frame []byte) error {
+	if ctx.Err() != nil || conn.SetDeadline(deadline) != nil || ctx.Err() != nil {
+		return ErrCapsule
+	}
+	if n, err := conn.Write(frame); err != nil || n != len(frame) || ctx.Err() != nil {
+		return ErrCapsule
+	}
+	const expected = "{\"version\":1,\"state\":\"native_exec_pending\"}\n"
+	ack, err := bufio.NewReaderSize(conn, len(expected)).ReadSlice('\n')
+	if err != nil || string(ack) != expected || ctx.Err() != nil {
+		return ErrCapsule
+	}
+	return nil
+}
+
 func (r *Running) BirthID() string {
 	if r == nil || r.staged == nil {
 		return ""
@@ -144,7 +159,7 @@ func (r *Running) ClaimClient() bool {
 	return r != nil && r.clientClaimed != nil && r.staged != nil && r.staged.peer != nil && r.staged.peer.Executable(r.nativeSHA) && r.clientClaimed.CompareAndSwap(false, true)
 }
 func (r *Running) CheckScope(ctx context.Context) error {
-	if ctx == nil || r == nil || r.staged == nil || r.staged.partition.recheck(ctx) != nil || r.staged.devices.Recheck(ctx) != nil || r.network.Recheck(ctx) != nil || !r.staged.peer.Executable(r.nativeSHA) {
+	if ctx == nil || r == nil || r.staged == nil || r.staged.partition.recheck(ctx) != nil || r.staged.guestDevices.Recheck(ctx) != nil || r.network.Recheck(ctx) != nil || !r.staged.peer.Executable(r.nativeSHA) || !r.staged.image.checkProcessRoot(r.staged.peer.PID()) {
 		return ErrCapsule
 	}
 	artifact, e := r.staged.artifacts.Observe(ctx)
@@ -153,17 +168,25 @@ func (r *Running) CheckScope(ctx context.Context) error {
 	}
 	old := r.staged.limits
 	now, e := nativeboundary.Observe(old.Limits())
-	if e != nil || now.NamespaceInode() != old.NamespaceInode() || now.RootInode() != old.RootInode() || r.checkStorage(ctx) != nil || !r.staged.peer.Executable(r.nativeSHA) || !artifact.Fresh() {
+	if e != nil || now.NamespaceInode() != old.NamespaceInode() || now.RootInode() != old.RootInode() || r.checkStorage(ctx) != nil || !r.staged.peer.Executable(r.nativeSHA) || !artifact.Fresh() || r.checkLocalConfinement(ctx) != nil {
 		return ErrCapsule
 	}
 	return nil
 }
 func (r *Running) dial(ctx context.Context, _, _ string) (net.Conn, error) {
-	if r == nil || r.staged == nil || !r.staged.peer.Executable(r.nativeSHA) {
+	if r == nil || r.staged == nil || r.adminSocket == nil || !r.staged.peer.Executable(r.nativeSHA) {
 		return nil, ErrCapsule
 	}
 	p := r.staged.peer
+	kernelSurface, e := r.sampleAdminSurface()
+	if e != nil || r.checkLocalConfinement(ctx) != nil {
+		return nil, ErrCapsule
+	}
 	path := fmt.Sprintf("/proc/%d/root%s/incus/unix.socket", p.PID(), RuntimeRoot)
+	before := sampleAdminSocket(path)
+	if !r.adminSocket.permits(before) {
+		return nil, ErrCapsule
+	}
 	c, e := (&net.Dialer{}).DialContext(ctx, "unix", path)
 	if e != nil {
 		return nil, ErrCapsule
@@ -188,14 +211,29 @@ func (r *Running) dial(ctx context.Context, _, _ string) (net.Conn, error) {
 	if e != nil || ce != nil || cred == nil || int(cred.Pid) != p.PID() || cred.Uid != p.UID() || cred.Gid != p.GID() || !p.Executable(r.nativeSHA) {
 		return nil, ErrCapsule
 	}
+	if !r.adminSocket.bindAuthenticated(before, sampleAdminSocket(path)) || !p.Executable(r.nativeSHA) || !r.bindAdminSurface(kernelSurface) {
+		return nil, ErrCapsule
+	}
 	good = true
 	return c, nil
 }
 func (r *Running) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req == nil || req.URL == nil || req.URL.Scheme != "http" || req.URL.Host != "native.invalid" || req.URL.User != nil || req.Host != "" && req.Host != "native.invalid" || r.CheckScope(req.Context()) != nil {
+	if !capsuleAdminRequestAllowed(req) || r.CheckScope(req.Context()) != nil {
 		return nil, ErrCapsule
 	}
-	return r.transport.RoundTrip(req)
+	if req.Method == http.MethodPost && req.URL.Path == "/1.0/images" && !r.authorizesImageUpload(req.Header.Get("X-Incus-Fingerprint")) {
+		return nil, ErrCapsule
+	}
+	checked, ok := prepareCapsuleAdminStateRequest(req)
+	if !ok {
+		return nil, ErrCapsule
+	}
+	// The validated state PUT may have spent time reading the caller body.
+	if checked != req && r.CheckScope(checked.Context()) != nil {
+		_ = checked.Body.Close()
+		return nil, ErrCapsule
+	}
+	return r.transport.RoundTrip(checked)
 }
 
 func (r *Running) EgressDigest() string {

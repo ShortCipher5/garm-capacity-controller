@@ -1,0 +1,318 @@
+--- a/lib/dpkg/dbmodify.c
++++ b/lib/dpkg/dbmodify.c
+@@ -45,6 +45,11 @@
+ #include <dpkg/file.h>
+ #include <dpkg/dir.h>
+ #include <dpkg/triglib.h>
++
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++#include "prestate-guard.h"
++static pid_t garm_bridge_db_owner = -1;
++#endif
+ 
+ static bool db_initialized;
+ 
+@@ -217,6 +222,68 @@
+ static int dblockfd = -1;
+ static int frontendlockfd = -1;
+ 
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++int
++garm_bridge_dpkg_stage_current(int dbfd, int triggerfd)
++{
++  return garm_bridge_db_owner == getpid() && dblockfd == dbfd &&
++         garm_bridge_trigger_stage_current(triggerfd);
++}
++
++/* No authority escapes this synchronous fixture-only continuation. Lock
++ * descriptors enter the native slots but are never reopened or closed here.
++ * A native writer and trigger transition adapter are not shipped in stage. */
++int
++garm_bridge_dpkg_stage_continue(const struct garm_bridge_prestate *expected,
++                               const struct garm_bridge_archive *archive,
++                               garm_bridge_stage_fixture fixture,
++                               void *arg)
++{
++  if (!expected || !archive || !fixture || dblockfd >= 0 || frontendlockfd >= 0 ||
++      db_initialized || garm_bridge_db_owner != -1)
++    return EINVAL;
++
++  struct garm_bridge_prestate scoped = *expected;
++  struct garm_bridge_archive scoped_archive = *archive;
++  expected = &scoped;
++  archive = &scoped_archive;
++  int err = garm_bridge_prestate_lock(expected);
++  if (err != 0)
++    return err;
++
++  dblockfd = expected->db_lock;
++  garm_bridge_db_owner = getpid();
++  err = garm_bridge_trigger_stage_adopt(expected->triggers_lock);
++  if (err != 0) {
++    dblockfd = -1;
++    garm_bridge_db_owner = -1;
++    return garm_bridge_prestate_unlock(expected) == 0 ? err : EIO;
++  }
++
++  struct stat archive_identity;
++  err = garm_bridge_prestate_identity_held(expected);
++  if (err == 0)
++    err = garm_bridge_archive_verify(expected, archive, &archive_identity);
++  if (err == 0)
++    err = garm_bridge_prestate_identity_held(expected);
++  if (err == 0) {
++    err = fixture(archive->fd, arg);
++    if (garm_bridge_archive_identity_held(expected, archive, &archive_identity) != 0)
++      err = ESTALE;
++  }
++  if (!garm_bridge_dpkg_stage_current(expected->db_lock, expected->triggers_lock) ||
++      garm_bridge_prestate_identity_held(expected) != 0)
++    err = ESTALE;
++
++  int trigger_release = garm_bridge_trigger_stage_release(expected->triggers_lock);
++  dblockfd = -1;
++  garm_bridge_db_owner = -1;
++  if (garm_bridge_prestate_unlock(expected) != 0 || trigger_release != 0)
++    return EIO;
++  return err;
++}
++#endif
++
+ bool
+ modstatdb_is_locked(void)
+ {
+@@ -248,6 +315,9 @@
+ bool
+ modstatdb_can_lock(void)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++  return false;
++#endif
+   if (dblockfd >= 0)
+     return true;
+ 
+@@ -293,6 +363,10 @@
+ void
+ modstatdb_unlock(void)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++  if (garm_bridge_db_owner != -1)
++    ohshit(_("guarded bridge fixture cannot relinquish adopted custody"));
++#endif
+   /* Unlock. */
+   pop_cleanup(ehflag_normaltidy);
+   if (frontendlockfd >= 0)
+@@ -306,6 +380,10 @@
+ modstatdb_open(enum modstatdb_rw readwritereq)
+ {
+   bool db_can_access = false;
++
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++  abort(); /* Generic database discovery and continuation are out of scope. */
++#endif
+ 
+   modstatdb_init();
+ 
+--- a/lib/dpkg/trigdeferred.c
++++ b/lib/dpkg/trigdeferred.c
+@@ -39,6 +39,12 @@
+ #include <dpkg/trigdeferred.h>
+ #include <dpkg/triglib.h>
+ 
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++#include <unistd.h>
++#include "prestate-guard.h"
++static pid_t garm_bridge_trigger_owner = -1;
++#endif
++
+ static struct varbuf fn, newfn;
+ 
+ static const struct trigdefmeths *trigdef;
+@@ -49,6 +55,34 @@
+ static int lock_fd = -1;
+ static FILE *old_deferred;
+ static FILE *trig_new_deferred;
++
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++int
++garm_bridge_trigger_stage_adopt(int fd)
++{
++	if (fd < 0 || lock_fd != -1 || garm_bridge_trigger_owner != -1)
++		return EINVAL;
++	lock_fd = fd;
++	garm_bridge_trigger_owner = getpid();
++	return 0;
++}
++
++int
++garm_bridge_trigger_stage_current(int fd)
++{
++	return fd >= 0 && garm_bridge_trigger_owner == getpid() && lock_fd == fd;
++}
++
++int
++garm_bridge_trigger_stage_release(int fd)
++{
++	if (!garm_bridge_trigger_stage_current(fd))
++		return EINVAL;
++	lock_fd = -1;
++	garm_bridge_trigger_owner = -1;
++	return 0;
++}
++#endif
+ 
+ static void
+ constructfn(struct varbuf *vb, const char *dir, const char *tail)
+@@ -72,6 +106,9 @@
+ enum trigdef_update_status
+ trigdef_update_start(enum trigdef_update_flags uf)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	abort(); /* No generic trigger discovery or lock path in the stage. */
++#endif
+ 	free(triggersdir);
+ 	triggersdir = dpkg_db_get_path(TRIGGERSDIR);
+ 
+--- a/src/main/main.c
++++ b/src/main/main.c
+@@ -754,6 +754,13 @@
+   char *force_string;
+   int ret;
+ 
++
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++  /* Refuse ordinary command-line use before reading config or invoking hooks.
++   * A dedicated runner entry and measured runtime are not implemented here. */
++  return 2;
++#endif
++
+   dpkg_locales_init(PACKAGE);
+   dpkg_program_init("dpkg");
+   set_force_default(FORCE_ALL);
+--- a/lib/dpkg/trignote.c
++++ b/lib/dpkg/trignote.c
+@@ -22,6 +22,10 @@
+ 
+ #include <config.h>
+ #include <compat.h>
++
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++#include <stdlib.h>
++#endif
+ 
+ #include <string.h>
+ 
+@@ -63,6 +67,10 @@
+ bool
+ trig_note_pend(struct pkginfo *pend, const char *trig)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	if (!trig_note_pend_core(pend, trig))
+ 		return false;
+ 
+@@ -84,6 +92,10 @@
+ bool
+ trig_note_aw(struct pkginfo *pend, struct pkginfo *aw)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	struct trigaw *ta;
+ 
+ 	/* We search through aw's list because that's probably shorter. */
+--- a/lib/dpkg/triglib.c
++++ b/lib/dpkg/triglib.c
+@@ -229,6 +229,10 @@
+ static void
+ trig_activate_start(const char *name)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	dtki = trig_classify_byname(name);
+ 	trig_activating_name = nfstrsave(name);
+ 	dtki->activate_start();
+@@ -510,6 +514,10 @@
+ void
+ trig_file_interests_save(void)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	if (filetriggers_edited <= 0)
+ 		return;
+ 
+@@ -572,6 +580,10 @@
+ void
+ trig_file_activate_byname(const char *trig, struct pkginfo *aw)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	struct fsys_namenode *fnn = trigh.namenode_find(trig, 1);
+ 
+ 	if (fnn)
+@@ -581,6 +593,10 @@
+ void
+ trig_file_activate(struct fsys_namenode *trig, struct pkginfo *aw)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	struct trigfileint *tfi;
+ 
+ 	for (tfi = *trigh.namenode_interested(trig); tfi;
+@@ -656,6 +672,10 @@
+                           struct pkgbin *pkgbin, int signum,
+                           enum trig_options opts)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	const struct trigkindinfo *tki = trig_classify_byname(trig);
+ 
+ 	if (filetriggers_edited < 0)
+@@ -792,6 +812,10 @@
+ void
+ trig_incorporate(enum modstatdb_rw cstatus)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	enum trigdef_update_status ur;
+ 	enum trigdef_update_flags tduf;
+ 
+--- a/src/main/trigproc.c
++++ b/src/main/trigproc.c
+@@ -94,6 +94,10 @@
+ static void
+ trigproc_enqueue_deferred(struct pkginfo *pend)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	if (f_triggers < 0)
+ 		return;
+ 	ensure_package_clientdata(pend);
+@@ -146,6 +150,10 @@
+ void
+ trigproc_run_deferred(void)
+ {
++#ifdef GARM_BRIDGE_PRESTATE_STAGE
++	/* This stage has no reviewed trigger effect authority. */
++	abort();
++#endif
+ 	jmp_buf ejbuf;
+ 
+ 	debug(dbg_triggers, "trigproc_run_deferred");

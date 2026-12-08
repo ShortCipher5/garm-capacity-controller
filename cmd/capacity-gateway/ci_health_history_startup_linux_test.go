@@ -120,7 +120,7 @@ func testReviewDirectory(t *testing.T) string {
 			continue
 		}
 		t.Cleanup(func() { _ = os.RemoveAll(dir) })
-		root, err := openCIHistoryRoot(t.Context(), testReviewPin(t, dir))
+		root, err := openCIHistoryRoot(t.Context(), testReviewPin(t, dir).directoryReview())
 		if err == nil {
 			root.Close()
 			return dir
@@ -149,7 +149,7 @@ func TestCIHistoryStartupRefusesPathAliasesAndUntrustedAncestors(t *testing.T) {
 			defer os.Remove(link)
 			p := pin
 			p.Directory = test.alias
-			if r, err := openCIHistoryRoot(t.Context(), p); r != nil || err != errCIHealthConfiguration {
+			if r, err := openCIHistoryRoot(t.Context(), p.directoryReview()); r != nil || err != errCIHealthConfiguration {
 				t.Fatal("followed a symlink into the same pinned inode", err)
 			}
 		})
@@ -158,7 +158,7 @@ func TestCIHistoryStartupRefusesPathAliasesAndUntrustedAncestors(t *testing.T) {
 		if err := os.Chmod(base, mode); err != nil {
 			t.Fatal(err)
 		}
-		if r, err := openCIHistoryRoot(t.Context(), pin); r != nil || err != errCIHealthConfiguration {
+		if r, err := openCIHistoryRoot(t.Context(), pin.directoryReview()); r != nil || err != errCIHealthConfiguration {
 			t.Fatal("accepted writable ancestor", err)
 		}
 	}
@@ -168,7 +168,7 @@ func TestCIHistoryStartupRefusesPathAliasesAndUntrustedAncestors(t *testing.T) {
 	if err := os.Chmod(dir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if r, err := openCIHistoryRoot(t.Context(), pin); r != nil || err != errCIHealthConfiguration {
+	if r, err := openCIHistoryRoot(t.Context(), pin.directoryReview()); r != nil || err != errCIHealthConfiguration {
 		t.Fatal("accepted loose directory mode", err)
 	}
 	if err := os.Chmod(dir, 0700); err != nil {
@@ -176,7 +176,7 @@ func TestCIHistoryStartupRefusesPathAliasesAndUntrustedAncestors(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if r, err := openCIHistoryRoot(ctx, pin); r != nil || err != errCIHealthConfiguration {
+	if r, err := openCIHistoryRoot(ctx, pin.directoryReview()); r != nil || err != errCIHealthConfiguration {
 		t.Fatal("canceled readiness retained custody", err)
 	}
 	if err := os.Rename(dir, dir+"-original"); err != nil {
@@ -185,7 +185,7 @@ func TestCIHistoryStartupRefusesPathAliasesAndUntrustedAncestors(t *testing.T) {
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if r, err := openCIHistoryRoot(t.Context(), pin); r != nil || err != errCIHealthConfiguration {
+	if r, err := openCIHistoryRoot(t.Context(), pin.directoryReview()); r != nil || err != errCIHealthConfiguration {
 		t.Fatal("accepted path replacement despite different inode", err)
 	}
 }

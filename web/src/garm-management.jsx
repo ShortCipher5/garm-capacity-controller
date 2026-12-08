@@ -1,3 +1,6 @@
+import { DisabledPoolStagePanel } from "./disabled-pool-stage.jsx";
+import { RepositoryLifecyclePanel } from "./repository-lifecycle.jsx";
+import { RepositoryPreactivationPanel } from "./repository-preactivation.jsx";
 import { GarmRecoveryPanel } from "./garm-recovery.jsx";
 import { historicalPendingReference } from "./garm-recovery.js";
 import {PolicyCapStatus} from "./policy-cap-status.jsx";
@@ -10,10 +13,18 @@ import React, { useEffect, useRef, useState } from "react";
 import { GarmConflictDetails } from "./garm-conflict.jsx";
 import { preserveDraftWithLatestInventory, retainGarmDraftConflict, invalidateGarmInventories } from "./garm-observation.js";
 import { garmSettingsChanged } from "./garm-sync.js";
-import { applyGarmChange, resolveGarmPending } from "./garm-client.js";
+import { canResolvePendingPoolWrite, pendingWriteRecoveryGuidance } from "./garm-recovery.js";
+import { applyGarmChange, resolveGarmPending, confirmOriginalRegistrationReadback } from "./garm-client.js";
 import { canEditGarm, GarmSettingsPresentation, GarmPoolInventory } from "./garm-discovery.jsx";
 
-export function GarmManagement({ read, readEntities, readEntityPools }) {
+function PoolDisableChoice({ enabled }) {
+  const [disable,setDisable]=useState(false);
+  if(enabled!==true)return <p>Pool is disabled. Enabling requires a separately qualified activation workflow.</p>;
+  return <><label><input name="disable_pool" type="checkbox" value="yes" checked={disable} onChange={(event)=>setDisable(event.target.checked)} /> Disable pool (not a drain)</label>
+    <p>Leave unchecked to keep the pool enabled.</p></>;
+}
+
+export function GarmManagement({ read, readEntities, readEntityPools, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, stockRepositoryID }) {
   const [snapshot,setSnapshot] = useState(null), [message,setMessage] = useState(""), [busy,setBusy] = useState(false), [review,setReview] = useState(null), [kind,setKind] = useState("pool"), [target,setTarget] = useState("");
   const [formEpoch,setFormEpoch] = useState(0), [draftDirty,setDraftDirty] = useState(false);
   const [conflictLatest,setConflictLatest] = useState(null);
@@ -22,13 +33,14 @@ export function GarmManagement({ read, readEntities, readEntityPools }) {
   const [historicalPending,setHistoricalPending] = useState(null);
   const lastObservation = useRef(null);
   const dirty = useRef(false), latestLoad = useRef(null);
-  const resolutionToken = useRef(null);
+  const resolutionToken = useRef(null), originalRecoveryToken = useRef(null);
   const active = useRef(null), token = useRef(null), mounted = useRef(true), uncertain = useRef(false), readGeneration=useRef(0);
-  useEffect(() => { mounted.current=true; return () => { mounted.current=false; readGeneration.current++; active.current?.abort(); if(resolutionToken.current) resolutionToken.current.value=""; if(token.current) token.current.value=""; }; }, []);
+  useEffect(() => { mounted.current=true; return () => { mounted.current=false; readGeneration.current++; active.current?.abort(); if(resolutionToken.current) resolutionToken.current.value=""; if(originalRecoveryToken.current) originalRecoveryToken.current.value=""; if(token.current) token.current.value=""; }; }, []);
   async function load(background=false) {
     if(active.current || busy || (background && !snapshot)) return;
     const generation=++readGeneration.current;setBusy(true);
     if(resolutionToken.current)resolutionToken.current.value="";
+    if(originalRecoveryToken.current)originalRecoveryToken.current.value="";
     if(!background){setFormEpoch(value=>value+1);setMessage("");dirty.current=false;setDraftDirty(false);setReview(null);if(token.current)token.current.value="";}
     try {
       const next=await read();
@@ -77,9 +89,10 @@ export function GarmManagement({ read, readEntities, readEntityPools }) {
       if(kind!=="pool"){setMessage("Managed mode permits pool maximum reductions only. Refresh the review.");return;}
       try{change.pool=maximumReduction(selected,String(form.get("max_runners")));}catch(error){setMessage(error.message);return;}
     } else if(kind==="pool") {
-      const update={enabled:form.get("enabled")==="true",priority:Number(form.get("priority")),max_runners:Number(form.get("max_runners")),min_idle_runners:Number(form.get("min_idle_runners")),tags:String(form.get("tags")).split(/\r?\n/).map((v)=>v.trim()).filter(Boolean)};
+      const update={priority:Number(form.get("priority")),max_runners:Number(form.get("max_runners")),min_idle_runners:Number(form.get("min_idle_runners")),tags:String(form.get("tags")).split(/\r?\n/).map((v)=>v.trim()).filter(Boolean)};
       if(![update.priority,update.max_runners,update.min_idle_runners].every((v)=>Number.isSafeInteger(v)&&v>=0&&v<=1000000)||update.min_idle_runners>update.max_runners||update.min_idle_runners<selected.min_idle_runners){setMessage("Use nonnegative safe integers, maximum at least idle minimum, and do not decrease the idle minimum.");return;}
       change.pool=Object.fromEntries(Object.entries(update).filter(([key,value])=>JSON.stringify(value)!==JSON.stringify(selected[key])));
+      if(selected.enabled===true && form.get("disable_pool")==="yes")change.pool.enabled=false;
       if(change.pool.tags && (update.tags.length===0||update.tags.length>100||new Set(update.tags).size!==update.tags.length||update.tags.some((tag)=>new TextEncoder().encode(tag).length>256))){setMessage("Use 1–100 unique future-runner tags, each at most 256 bytes.");return;}
       if(Object.keys(change.pool).length===0){setMessage("No settings differ. Nothing to apply.");return;}
     } else { change.balancer=String(form.get("balancer")); if(change.balancer===selected.pool_balancing_type){setMessage("No settings differ. Nothing to apply.");return;} }
@@ -100,7 +113,7 @@ export function GarmManagement({ read, readEntities, readEntityPools }) {
     finally {clearTimeout(timeout);active.current=null;if(mounted.current)setBusy(false);}
   }
   async function resolvePendingWrite(event) {
-    event.preventDefault();if(active.current || busy || syncError || needsRefresh || !canEditGarm(snapshot) || snapshot?.pending?.resolution_available !== true)return;
+    event.preventDefault();if(active.current || busy || syncError || needsRefresh || !canEditGarm(snapshot) || !canResolvePendingPoolWrite(snapshot))return;
     const credential=resolutionToken.current?.value || "";if(resolutionToken.current)resolutionToken.current.value="";
     const controller=new AbortController();active.current=controller;setBusy(true);setMessage("");
     const timeout=setTimeout(()=>controller.abort(),15000);
@@ -112,6 +125,37 @@ export function GarmManagement({ read, readEntities, readEntityPools }) {
     } catch(error) { if(mounted.current){setMessage(error.message);if(error.message.includes("outcome")||error.message.includes("confirmation")){uncertain.current=true;}} }
     finally {clearTimeout(timeout);active.current=null;if(mounted.current)setBusy(false);}
   }
+  async function confirmOriginalReadback(event) {
+    event.preventDefault();
+    if(active.current || busy || needsRefresh || syncError || snapshot?.pending?.original_ack_readback_available !== true) return;
+    const credential=originalRecoveryToken.current?.value || "";
+    if(originalRecoveryToken.current) originalRecoveryToken.current.value="";
+    const controller=new AbortController(); active.current=controller; setBusy(true); setMessage("");
+    const timeout=setTimeout(()=>controller.abort(),10000);
+    try {
+      await confirmOriginalRegistrationReadback(credential,snapshot.pending.request_id,{signal:controller.signal});
+      if(!mounted.current) return;
+      setMessage("Original acknowledgement readback recorded in the local journal. No upstream settings changed.");
+      try {
+        const fresh=await read();
+        if(mounted.current) setSnapshot(fresh);
+      } catch {
+        if(mounted.current) {
+          setHistoricalPending(historicalPendingReference(snapshot));
+          setSnapshot(null); setSyncError(true); setNeedsRefresh(true);
+          setMessage("Readback was recorded, but the latest journal status is unavailable. Refresh Garm settings.");
+        }
+      }
+    } catch(error) {
+      if(mounted.current) {
+        setMessage(error.message);
+        if(error.message.includes("Refresh journal")) setNeedsRefresh(true);
+      }
+    } finally { clearTimeout(timeout);active.current=null;if(mounted.current)setBusy(false); }
+  }
+  const repositories=snapshot?.settings?.repositories || [];
+  const lifecycleRepositories=stockRepositoryID && !repositories.some(repo=>repo.id===stockRepositoryID)?
+    [...repositories,{id:stockRepositoryID}]:repositories;
   const choices=snapshot?(kind==="pool"?snapshot.settings.pools:snapshot.settings.repositories):[], selected=choices.find((v)=>v.id===target);
   const stale=review && (review.kind==="pool"?snapshot?.settings.pools:snapshot?.settings.repositories)?.find((v)=>v.id===review.change.target)?.fingerprint!==review.change.fingerprint;
   const reductionOnly=maximumReductionOnly(snapshot);
@@ -131,6 +175,11 @@ export function GarmManagement({ read, readEntities, readEntityPools }) {
     {needsRefresh && <p role="alert" className="error">Garm settings changed elsewhere. Your draft is preserved, but applying it is blocked. Discard the draft and refresh before reviewing a new change.</p>}
     {needsRefresh && conflictLatest && <GarmConflictDetails previous={snapshot} latest={conflictLatest} stale={syncError} />}
     {syncError && <p role="alert" className="error">Fresh Garm settings could not be checked. Displayed settings and journal details may be stale; pool and scaleset inventories are unavailable. Editing is blocked until a successful refresh.</p>}
+    {snapshot?.repository_preactivation_review_available === true && !syncError && !snapshot.write_blocked &&
+      typeof readRepositoryPreactivation === "function" && <RepositoryPreactivationPanel read={readRepositoryPreactivation} />}
+    {snapshot?.disabled_pool_stage_review_available === true && !syncError && !needsRefresh &&
+      !snapshot.write_blocked && !snapshot.pending &&
+      typeof readDisabledPoolStage === "function" && <DisabledPoolStagePanel read={readDisabledPoolStage} />}
     <GarmRecoveryPanel snapshot={snapshot} conflict={needsRefresh} unavailable={syncError} uncertain={uncertain.current} />
     {!snapshot && syncError && historicalPending && <aside className="drain-warning" aria-label="Historical unresolved Garm request">
       <p>Historical unresolved request <code>{historicalPending.requestId}</code> (last observed: {historicalPending.state}). The current status could not be checked.</p>
@@ -142,20 +191,24 @@ export function GarmManagement({ read, readEntities, readEntityPools }) {
     {snapshot?.discovery_only && <p>Provider discovery only. No pools are enrolled for management and no management journal or write controls are enabled.</p>}
     {snapshot && !snapshot.discovery_only && !snapshot.settings_available && <p className="error">Remote settings are unavailable. The last available writer status is shown; editing stays disabled.</p>}
     {snapshot?.write_blocked && <p className="error">{snapshot.pending ? "A durable pending or unknown operation blocks Garm writes." : "Garm writes are blocked."} Reading fresh state does not fence a delayed write and cannot safely clear this block.</p>}
-    {snapshot?.pending && <div><p>Unresolved request {snapshot.pending.request_id}: {snapshot.pending.kind} / {snapshot.pending.target}</p>
-      {snapshot.pending.resolution_available === true ? <form onSubmit={resolvePendingWrite}>
+    {snapshot?.pending && <div><p>{syncError ? "Last observed unresolved request" : "Unresolved request"} {snapshot.pending.request_id}: {snapshot.pending.kind} / {snapshot.pending.target}</p>
+      {snapshot?.pending?.original_ack_readback_available === true ? <form onSubmit={confirmOriginalReadback}>
+        <p>Verify the original acknowledged registration by its exact UUID. Only a matching readback can update the local journal. This will not create a repository or activate a pool.</p>
+        <label>Registration readback management token<input ref={originalRecoveryToken} type="password" autoComplete="off" spellCheck={false} required disabled={busy||syncError||needsRefresh}/></label>
+        <button className="quiet" type="submit" disabled={busy||syncError||needsRefresh}>Verify original registration readback</button>
+      </form> : canResolvePendingPoolWrite(snapshot) ? <form onSubmit={resolvePendingWrite}>
         <p>Attempt exact receipt-based resolution. An uncertain result remains blocked; this is not a fresh settings edit.</p>
         <label>Resolution management token<input ref={resolutionToken} type="password" autoComplete="off" spellCheck={false} disabled={busy||syncError||needsRefresh||!canEditGarm(snapshot)} required /></label>
         <button className="quiet" type="submit" disabled={busy||syncError||needsRefresh||!canEditGarm(snapshot)}>Resolve pending write</button>
-      </form> : <p>Automatic receipt resolution is unavailable for this operation. Stock Garm writes cannot be confirmed from matching settings alone. Preserve the journal and investigate the outstanding writer; do not replay or clear the intent.</p>}
+      </form> : <p>Automatic receipt resolution is unavailable for this operation. {pendingWriteRecoveryGuidance(snapshot, { unavailable: syncError })} Do not replay or clear the intent.</p>}
     </div>}
     {uncertain.current && <p className="error">This session has an uncertain write. Further changes are disabled. Inspect journal status and resolve the external operation before reconnecting.</p>}
     {snapshot && !canEditGarm(snapshot) && <p>Garm editing is unavailable. Discovery only.</p>}
     {snapshot && <div hidden={Boolean(review)}><GarmSettingsPresentation snapshot={snapshot}><form key={formEpoch} onSubmit={prepare} onChange={()=>{dirty.current=true;setDraftDirty(true);}}><fieldset disabled={busy || Boolean(review)} style={{border:0,padding:0,margin:0,minWidth:0}}>
       <label>Garm object type<select aria-label="Garm object type" value={kind} onChange={(e)=>{setKind(e.target.value);setTarget((e.target.value==="pool"?snapshot.settings.pools:snapshot.settings.repositories)[0]?.id||"");}}><option value="pool">Pool settings</option>{!reductionOnly&&<option value="repository">Repository balancing</option>}</select></label>
       <label>Garm object<select value={target} onChange={(e)=>setTarget(e.target.value)}>{choices.map((v)=><option key={v.id} value={v.id}>{v.owner?`${v.owner}/${v.name}`:v.id}</option>)}</select></label>
-      {selected && (kind==="pool"?<div className="budget-fields" key={selected.fingerprint}>
-        {!reductionOnly&&<><label>Pool enabled<select name="enabled" defaultValue={String(selected.enabled)}><option value="true">Enabled</option><option value="false">Disabled, not drained</option></select></label>
+      {selected && (kind==="pool"?<div className="budget-fields" key={`${selected.id}:${selected.fingerprint}`}>
+        {!reductionOnly&&<><PoolDisableChoice enabled={selected.enabled} />
         <label>Pool priority<input name="priority" type="number" min="0" max="1000000" step="1" defaultValue={selected.priority} required /></label></>}
         <label>Maximum runners<input name="max_runners" type="number" min={reductionOnly?Math.max(1,selected.min_idle_runners):selected.min_idle_runners} max={reductionOnly?Math.max(0,selected.max_runners-1):1000000} step="1" defaultValue={selected.max_runners} required /></label>
         {reductionOnly?<p>Current maximum {selected.max_runners}; unchanged idle minimum {selected.min_idle_runners}. Only a strictly lower positive maximum is permitted. Pools already at their minimum have no available reduction.</p>:<><label>Minimum idle runners<input name="min_idle_runners" type="number" min={selected.min_idle_runners} max="1000000" step="1" defaultValue={selected.min_idle_runners} required /></label>
@@ -177,6 +230,9 @@ export function GarmManagement({ read, readEntities, readEntityPools }) {
     {reductionOnly&&snapshot?.managed_history_available===true&&snapshot.history.length===0&&<p>The last successful scoped supervisor read returned no recent receipts. This bounded view is not proof that no earlier operation occurred.</p>}
     {snapshot?.history_truncated && <p>Only bounded recent history is displayed. Older receipts remain in the authoritative journal; absence from this page does not mean an operation never happened.</p>}
     {snapshot?.history?.length > 0 && (!reductionOnly||snapshot.managed_history_available===true) && <div className="garm-audit"><h3>Historical Garm writer receipts</h3><p>Up to 25 scoped durable operation receipts from the last successful authenticated read. A confirmed receipt describes that original request, not current settings, runner retirement, free capacity or permission to increase capacity. Confirmation of another request never clears an unknown or pending write.</p><p>Shared management role, not individual operator attribution. On failed refresh these receipts are stale; preserve the authoritative journal and original request ID. Do not reset, replay, or infer an unknown outcome from matching current settings.</p>{snapshot.history.map((event)=><details key={event.request_id}><summary>{event.state}: {event.kind} / {event.target}</summary><p>{event.reason}</p><p>Request {event.request_id} · {event.created_at}</p><p>Before: {JSON.stringify(event.before)}</p><p>Desired: {JSON.stringify(event.desired)}</p>{event.result && <p>Recorded result: {JSON.stringify(event.result)}</p>}</details>)}</div>}
+    {lifecycleRepositories.length > 0 && typeof readRepositoryLifecycle === "function" && (
+      <RepositoryLifecyclePanel repositories={lifecycleRepositories} readLifecycle={readRepositoryLifecycle} />
+    )}
     {message&&<p role="status">{message}</p>}
   </section>;
 }

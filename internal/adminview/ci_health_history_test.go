@@ -3,8 +3,10 @@ package adminview
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealthsource"
 )
 
 func TestCIHealthHistoryProjectionShowsExactCompletedCoverage(t *testing.T) {
@@ -32,5 +34,34 @@ func TestCIHealthHistoryProjectionShowsExactCompletedCoverage(t *testing.T) {
 		if got := string(wire.Initial[key]); got != want {
 			t.Errorf("%s: got %s; want %s", key, got, want)
 		}
+	}
+}
+
+func TestRetainedUsageProjectionRejectsForeignAndDuplicateJobs(t *testing.T) {
+	now := time.Now().UTC()
+	scope := cihealth.TrendScope{Source: "fixture", RepositoryID: 9007199254740993, WorkflowID: 7}
+	approved := map[cihealth.TrendScope]bool{scope: true}
+	row := cihealthsource.RetainedJobUsage{
+		Job:  cihealth.JobKey{Attempt: cihealth.AttemptKey{Source: scope.Source, RepositoryID: scope.RepositoryID, WorkflowID: scope.WorkflowID, RunID: 8, Attempt: 1}, JobID: 9007199254740995},
+		Wire: json.RawMessage(`{"state":"unavailable","as_of":null,"reason":"collection_unavailable"}`),
+	}
+	project := func(jobs ...cihealthsource.RetainedJobUsage) []byte {
+		return projectRetainedUsage(jobs, false, approved, now, now.Add(time.Minute), now.Add(2*time.Minute))
+	}
+	retry := row
+	retry.Job.Attempt.Attempt = 2
+	var decoded ciRetainedUsageView
+	if raw := project(row, retry); json.Unmarshal(raw, &decoded) != nil || len(decoded.Jobs) != 2 ||
+		decoded.Jobs[0].Repository != "9007199254740993" || decoded.Jobs[0].Job != "9007199254740995" ||
+		decoded.Jobs[0].Attempt == decoded.Jobs[1].Attempt {
+		t.Fatalf("exact identities were lost: %s", raw)
+	}
+	if raw := project(row, row); raw != nil {
+		t.Fatalf("duplicate exact job was published: %s", raw)
+	}
+	foreign := row
+	foreign.Job.Attempt.RepositoryID++
+	if raw := project(row, foreign); raw != nil {
+		t.Fatalf("foreign scope was published: %s", raw)
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeassembly"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 	"io"
 	"math/big"
 	"net"
@@ -146,12 +147,7 @@ func assemblyTestELF() []byte {
 func assemblyTestFixture(t *testing.T) (*nativeassembly.Service, *nativeplanning.Service, map[string]nativeassembly.Recipe, nativeplanning.Saved) {
 	t.Helper()
 	inventory, binding := assemblyTestInventory(t)
-	cwd, _ := os.Getwd()
-	root, e := os.MkdirTemp(cwd, ".assembly-test-")
-	if e != nil {
-		t.Fatal(e)
-	}
-	t.Cleanup(func() { os.RemoveAll(root) })
+	root := testsupport.ProtectedTempDir(t)
 	dir := func(n string) string {
 		p := filepath.Join(root, n)
 		if os.Mkdir(p, 0700) != nil {

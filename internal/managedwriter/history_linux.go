@@ -10,7 +10,8 @@ import (
 )
 
 func (h *Handler) serveHistory(w http.ResponseWriter, r *http.Request) {
-	if h.manager == nil || h.session == nil {
+	reader := h.settingsView()
+	if reader == nil || h.session == nil {
 		http.Error(w, "managed history unavailable", 503)
 		return
 	}
@@ -18,7 +19,7 @@ func (h *Handler) serveHistory(w http.ResponseWriter, r *http.Request) {
 	for id := range h.pools {
 		pools = append(pools, id)
 	}
-	rows, e := h.manager.RecentScopedIntents(r.Context(), 26, pools, nil)
+	rows, e := reader.RecentScopedIntents(r.Context(), 26, pools, nil)
 	if e != nil {
 		http.Error(w, "managed history unavailable", 503)
 		return

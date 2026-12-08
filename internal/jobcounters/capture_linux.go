@@ -1,0 +1,197 @@
+// Package jobcounters reads limited raw observations for a separately
+// authenticated provider. An observation is NOT a job-usage attachment.
+package jobcounters
+
+import (
+	"context"
+	"errors"
+	"io"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+var ErrUnverified = errors.New("cgroup counter source unavailable")
+
+const limit = 64 * 1024
+
+// Point contains independent quantities read between Before and After. Nil
+// means unavailable; a kernel-reported zero remains zero. Disk counters apply
+// only to Device, never to the whole guest or filesystem occupancy.
+type Point struct {
+	Before, After time.Time
+
+	CgroupDev, CgroupIno uint64
+
+	CPUNanos, MemoryBytes *uint64
+
+	Device string
+
+	DiskReadBytes, DiskWriteBytes *uint64
+}
+
+// Capture reads only fixed accounting files relative to an already-opened,
+// non-root cgroup v2 directory. The caller must independently establish its
+// origin, exact process epoch, exclusive job window and device topology.
+// Never select the directory or device from a job name or untrusted payload.
+func Capture(ctx context.Context, group *os.File, device string) (Point, error) {
+	if ctx == nil || ctx.Err() != nil || group == nil || device != "" && !validDevice(device) {
+		return Point{}, ErrUnverified
+	}
+	raw, err := group.SyscallConn()
+	if err != nil {
+		return Point{}, ErrUnverified
+	}
+	var point Point
+	var readErr error
+	err = raw.Control(func(fd uintptr) {
+		dir := int(fd)
+		var fs unix.Statfs_t
+		var st, parent unix.Stat_t
+		if unix.Fstatfs(dir, &fs) != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC ||
+			unix.Fstat(dir, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR ||
+			unix.Fstatat(dir, "..", &parent, unix.AT_SYMLINK_NOFOLLOW) != nil ||
+			st.Dev != parent.Dev || st.Ino == parent.Ino || st.Nlink == 0 {
+			readErr = ErrUnverified
+			return
+		}
+		point, readErr = capture(ctx, device, func(name string) (string, error) {
+			n, err := unix.Openat2(dir, name, &unix.OpenHow{
+				Flags:   unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK,
+				Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
+			})
+			if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EOPNOTSUPP) {
+				return "", nil
+			}
+			if err != nil {
+				return "", ErrUnverified
+			}
+			file := os.NewFile(uintptr(n), name)
+			defer file.Close()
+			var actual unix.Stat_t
+			if unix.Fstat(n, &actual) != nil || actual.Mode&unix.S_IFMT != unix.S_IFREG || actual.Dev != st.Dev {
+				return "", ErrUnverified
+			}
+			data, err := io.ReadAll(io.LimitReader(file, limit+1))
+			if err != nil || len(data) > limit {
+				return "", ErrUnverified
+			}
+			return string(data), nil
+		})
+		if readErr == nil {
+			var after unix.Stat_t
+			if unix.Fstat(dir, &after) != nil || after.Nlink == 0 || after.Dev != st.Dev || after.Ino != st.Ino {
+				readErr = ErrUnverified
+				return
+			}
+			point.CgroupDev, point.CgroupIno = uint64(st.Dev), st.Ino
+		}
+	})
+	if err != nil || readErr != nil || ctx.Err() != nil {
+		return Point{}, ErrUnverified
+	}
+	return point, nil
+}
+
+func number(s string) (*uint64, error) {
+	if s == "" || (len(s) > 1 && s[0] == '0') {
+		return nil, ErrUnverified
+	}
+	n, err := strconv.ParseUint(s, 10, 64)
+	if err != nil || strconv.FormatUint(n, 10) != s {
+		return nil, ErrUnverified
+	}
+	return &n, nil
+}
+
+func validDevice(s string) bool {
+	a, b, ok := strings.Cut(s, ":")
+	if !ok {
+		return false
+	}
+	x, e := number(a)
+	y, f := number(b)
+	return e == nil && f == nil && *x <= math.MaxUint32 && *y <= math.MaxUint32
+}
+
+func capture(ctx context.Context, device string, read func(string) (string, error)) (Point, error) {
+	p := Point{Before: time.Now().UTC(), Device: device}
+	names := []string{"cpu.stat", "memory.current"}
+	if device != "" {
+		names = append(names, "io.stat")
+	}
+	for _, name := range names {
+		if ctx.Err() != nil {
+			return Point{}, ErrUnverified
+		}
+		data, err := read(name)
+		if err != nil || len(data) > limit {
+			return Point{}, ErrUnverified
+		}
+		switch name {
+		case "cpu.stat":
+			for line := range strings.SplitSeq(data, "\n") {
+				fields := strings.Fields(line)
+				if len(fields) == 0 || fields[0] != "usage_usec" {
+					continue
+				}
+				if p.CPUNanos != nil || len(fields) != 2 {
+					return Point{}, ErrUnverified
+				}
+				us, err := number(fields[1])
+				if err != nil || *us > math.MaxUint64/1000 {
+					return Point{}, ErrUnverified
+				}
+				*us *= 1000
+				p.CPUNanos = us
+			}
+		case "memory.current":
+			if data != "" {
+				p.MemoryBytes, err = number(strings.TrimSpace(data))
+			}
+		case "io.stat":
+			found := false
+			for line := range strings.SplitSeq(data, "\n") {
+				fields := strings.Fields(line)
+				if len(fields) == 0 || fields[0] != device {
+					continue
+				}
+				if found {
+					return Point{}, ErrUnverified
+				}
+				found = true
+				for _, token := range fields[1:] {
+					name, val, ok := strings.Cut(token, "=")
+					var dst **uint64
+					switch name {
+					case "rbytes":
+						dst = &p.DiskReadBytes
+					case "wbytes":
+						dst = &p.DiskWriteBytes
+					default:
+						continue
+					}
+					if !ok || *dst != nil {
+						return Point{}, ErrUnverified
+					}
+					*dst, err = number(val)
+					if err != nil {
+						return Point{}, ErrUnverified
+					}
+				}
+			}
+		}
+		if err != nil {
+			return Point{}, ErrUnverified
+		}
+	}
+	p.After = time.Now().UTC()
+	if ctx.Err() != nil || p.After.Before(p.Before) || p.CPUNanos == nil && p.MemoryBytes == nil && p.DiskReadBytes == nil && p.DiskWriteBytes == nil {
+		return Point{}, ErrUnverified
+	}
+	return p, nil
+}

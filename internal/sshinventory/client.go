@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
@@ -133,6 +134,11 @@ func (c *Client) Probe(ctx context.Context) (Result, error) {
 
 // Only package-owned fixed commands can reach the transport.
 func (c *Client) runFixed(ctx context.Context, command, stdin string) ([]byte, error) {
+	return c.runFixedObserved(ctx, command, stdin, nil)
+}
+
+// runFixedObserved only exposes observed evidence after the bounded command succeeds.
+func (c *Client) runFixedObserved(ctx context.Context, command, stdin string, observed *RolePins) ([]byte, error) {
 	if c == nil || ctx == nil || ctx.Err() != nil {
 		return nil, ErrInventory
 	}
@@ -141,6 +147,17 @@ func (c *Client) runFixed(ctx context.Context, command, stdin string) ([]byte, e
 	signer, e := c.resolve(ctx, c.config.CredentialRef)
 	if e != nil || signer == nil || ctx.Err() != nil {
 		return nil, ErrInventory
+	}
+	var actual RolePins
+	var usedClientKey bool
+	var firstServerKey sync.Once
+	if observed != nil {
+		actual.ClientSPKISHA256 = observedRolePin(signer.PublicKey())
+		var ok bool
+		signer, ok = observePressureSigner(signer, &usedClientKey)
+		if !ok || actual.ClientSPKISHA256 == "" {
+			return nil, ErrInventory
+		}
 	}
 	address := net.JoinHostPort(c.config.Address, strconv.Itoa(int(c.config.Port)))
 	conn, e := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", address)
@@ -165,6 +182,13 @@ func (c *Client) runFixed(ctx context.Context, command, stdin string) ([]byte, e
 		if subtle.ConstantTimeCompare(key.Marshal(), c.hostKey.Marshal()) != 1 {
 			return ErrInventory
 		}
+		if observed != nil {
+			pin := observedRolePin(key)
+			if pin == "" {
+				return ErrInventory
+			}
+			firstServerKey.Do(func() { actual.ServerSPKISHA256 = pin })
+		}
 		return nil
 	}}
 	connection, channels, requests, e := ssh.NewClientConn(conn, address, config)
@@ -173,6 +197,12 @@ func (c *Client) runFixed(ctx context.Context, command, stdin string) ([]byte, e
 	}
 	client := ssh.NewClient(connection, channels, requests)
 	defer client.Close()
+	if observed != nil {
+		firstServerKey.Do(func() {})
+		if !usedClientKey || actual.ServerSPKISHA256 == "" {
+			return nil, ErrInventory
+		}
+	}
 	session, e := client.NewSession()
 	if e != nil {
 		return nil, ErrInventory
@@ -185,6 +215,9 @@ func (c *Client) runFixed(ctx context.Context, command, stdin string) ([]byte, e
 	session.Stdin = strings.NewReader(stdin)
 	if e = session.Run(command); e != nil || ctx.Err() != nil || stdout.exceeded || stderr.exceeded {
 		return nil, ErrInventory
+	}
+	if observed != nil {
+		*observed = actual
 	}
 	return stdout.data.Bytes(), nil
 }

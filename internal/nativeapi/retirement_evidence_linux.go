@@ -7,6 +7,8 @@ import (
 	"time"
 )
 
+const retirementEvidenceWindow = 5 * time.Second
+
 // RetirementEvidence is a joined observation of the original retained resource,
 // not physical release authority. In particular, historical shared extents and
 // host-global kernel/cache memory are not attributed by these observations.
@@ -20,9 +22,35 @@ type RetirementEvidence struct {
 }
 
 func (o RetirementEvidence) Fresh() bool {
-	age := time.Since(o.began)
-	return !o.began.IsZero() && age >= 0 && age <= 5*time.Second && o.absent.Valid() && o.absent.ResourceID() == o.deleted.ResourceID() && o.deleted.Valid() && o.deleted.Step() == "delete" && o.deleted.Outcome() == "succeeded" && o.namespace.Terminated() && o.storage.Accounting().Fresh() && o.namespace.ResourceID() == o.deleted.ResourceID() && o.storage.ResourceID() == o.deleted.ResourceID() && o.namespace.DomainID() == o.storage.DomainID() && o.namespace.PolicyDigest() == o.storage.PolicyDigest() && o.namespace.Name() == o.storage.Name()
+	return retirementSamplesCurrent(o.began, time.Now(), o.storage.ObservedAt(), o.namespace.ObservedAt(), o.absent.ObservedAt()) && o.absent.Valid() && o.absent.ResourceID() == o.deleted.ResourceID() && o.deleted.Valid() && o.deleted.Step() == "delete" && o.deleted.Outcome() == "succeeded" && o.namespace.Terminated() && o.storage.Accounting().Fresh() && o.namespace.ResourceID() == o.deleted.ResourceID() && o.storage.ResourceID() == o.deleted.ResourceID() && o.namespace.DomainID() == o.storage.DomainID() && o.namespace.PolicyDigest() == o.storage.PolicyDigest() && o.namespace.Name() == o.storage.Name()
 }
+
+// retirementSamplesCurrent checks both elapsed freshness and the wall
+// timestamps exported in the joined diagnostic. A wall-clock discontinuity
+// must not leave reordered, future or out-of-window evidence looking fresh.
+func retirementSamplesCurrent(began, checked, storage, namespace, absence time.Time) bool {
+	elapsed := checked.Sub(began)
+	if elapsed < 0 || elapsed > retirementEvidenceWindow {
+		return false
+	}
+	began, checked = began.Round(0), checked.Round(0)
+	wallElapsed := checked.Sub(began)
+	if began.IsZero() || checked.IsZero() || wallElapsed < 0 || wallElapsed > retirementEvidenceWindow {
+		return false
+	}
+	prior := began
+	// ObserveRetirementEvidence samples storage, then rechecks namespace,
+	// then takes the final name-absence sample. Earlier checks aren't exported.
+	for _, sample := range [...]time.Time{storage, namespace, absence} {
+		sample = sample.Round(0)
+		if sample.IsZero() || sample.Before(prior) || sample.After(checked) {
+			return false
+		}
+		prior = sample
+	}
+	return true
+}
+
 func (o RetirementEvidence) InstanceAbsence() DeletedInstanceObservation {
 	if !o.Fresh() {
 		return DeletedInstanceObservation{}
@@ -63,7 +91,7 @@ func (c *Client) ObserveRetirementEvidence(ctx context.Context, p Prepared, dele
 		return RetirementEvidence{}, ErrNative
 	}
 	began := time.Now()
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, retirementEvidenceWindow)
 	defer cancel()
 	if c.CheckBoundary(ctx) != nil {
 		return RetirementEvidence{}, ErrNative

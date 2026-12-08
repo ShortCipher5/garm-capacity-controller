@@ -1,54 +1,82 @@
-# Concrete capsule owner service composition (activation refused)
+# Installed Tier 1 capsule owner service
 
-`capacity-native-domain --capsule-config=/absolute/root-private.json` deliberately
-returns the confinement refusal **before configuration reads, manager requests,
-device installation, process launch, storage or network changes**. It cannot be
-combined with the legacy domain/control/boundary flags. There is no override.
-The legacy v3 loader remains unchanged; capsule configuration accepts only v5.
+The guarded owner uses the separate `garm-capacity-native-domain.service`.
+It is off by default. The legacy unit in `deploy/native-domain` is for the
+unconfined bare-domain command.
 
-The private implementation composes the actual components in this order:
+```sh
+capacity-native-domain --capsule-config=/private/capsule.json --check-capsule-config
+capacity-native-domain --capsule-config=/private/capsule.json --render-bounded-unit
+```
 
-1. Verify the real independent system manager identity/private cgroup mode;
-   validate configuration, root-owned TLS material and pinned quota reader.
-2. Observe actual finite cgroup limits and install the concrete device boundary.
-3. Start the pinned staged capsule, obtain its actual peer and permanent birth.
-4. Create fresh ZFS storage and explicit egress using that same peer.
-5. Finish the staged image once, checking its native/guest quota helper hashes.
-6. Derive domain ID, per-pool dataset and egress digest from those live births.
-   The input may not supply these identities. Compile the protected v5 policy.
-7. Build the private capsule native client, provision its fresh resources, then
-   construct the pinned claim client and authenticated execution server.
-8. Only if the unchanged execution boundary gate passes, open the listener.
-   Periodically recheck the actual capsule scope; context cancellation or scope
-   failure shuts down the listener and joins its serve loop.
+The first command checks local configuration files and TLS roles. The second
+renders the unit for review and includes the explicit
+`--allow-experimental-capsule-owner` startup flag. Both are read-only. Neither
+installs the service or enrolls an owner. Do not combine them with the startup
+flag or the legacy configuration flags.
 
-The execution-server boundary gate currently refuses capsule authority. This
-composition does **not** remove that gate, enable gateway provisioning, issue a
-capacity permit, register a host, or qualify real root/Incus/ZFS operation.
+The installed sequence validates the local host and prerequisites, checks
+the dedicated pool and finite service, creates the fresh artifact root, mounts
+the reviewed runtime read-only, and installs the parent and guest device
+boundaries. It launches the paused capsule, creates and delegates fresh ZFS
+storage, and admits the explicitly bounded egress. It provisions the fixed
+Incus bridge and pool, seals storage budgets, and imports the approved local
+runner images before opening the native owner mTLS listener. The listener
+requires current confinement and publishes the exact generation for
+independent enrollment.
 
-Configuration has `control`, `limits`, `launch`, `storage`, `network`,
-`network_tools`, `quota_reader`, `runtime_quota_helper_sha256`,
-`device_registry`, and `device_pin_root`. Nested component configuration fields
-are the components' existing exported field names. `control.policy` must use
-`garm-native-policy/v5`, blank `domain_id`/`egress_digest`, and blank pool
-`zfs_dataset`; actual values are never accepted from a receipt or operator flag.
-The policy launcher hash must equal the staged image helper hash. The host and
-image quota helper must be the same pinned artifact; the host quota-reader ZFS
-hash must equal the storage constructor's ZFS hash. Native policy remains bound
-to the actual image/native executable checks performed by the capsule.
+## Activation inputs
 
-Failures after any birth preserve permanent journals and uncertain resources.
-Closing descriptors/listeners is not process termination, storage deletion,
-namespace reclamation, allocation release or automatic retry. Existing domains
-are never adopted. Positive root-host qualification is intentionally not mocked
-by the command tests; tests cover input rejection and the pre-effect guard.
+- `host_identity_sha256` is the SHA-256 of the enrolled, lowercase
+  32-character Linux machine ID without the trailing newline.
+  `expected_zpool_guid` is the decimal GUID of the dedicated ZFS pool.
+  `artifacts.ParentDataset` and `storage.RootDataset` must belong to that pool.
+  Their separate dataset GUIDs remain required.
+- `runtime_manifest` is the root-controlled canonical native runtime manifest.
+  `runtime_manifest_sha256` is its independently approved digest, separate
+  from the raw ext4 image digest. The reviewed image contains the pinned
+  stage, Incus, patched liblxc, ZFS, quota reader and their working dependencies.
+- `runner_images` maps each fixed policy image fingerprint to its approved
+  absolute local unified Incus container archive. Supply the exact set of
+  policy fingerprints. The owner hashes each local archive and checks the
+  exact private Incus image operation and readback before serving runner writes.
+- `control.retirement_enrollment` is the absolute path to the root-private
+  independent custody enrollment. It is verified against the live owner epoch
+  and scope and a fresh authenticated retained head. A prepared configuration
+  can name the intended file before enrollment. An absent or stale file holds
+  all runner writes. The writer and gateway also require fresh custody.
+- Supply the existing fixed v5 policy, resource and storage budgets, tool
+  pins, TLS identities, egress plan and independent service configuration.
+  Leave `control.policy.domain_id`, `egress_digest` and per-pool `zfs_dataset`
+  blank. Those identities come from the actual capsule birth.
+
+## Startup and held-slot diagnosis
+
+| State | Operator action |
+| --- | --- |
+| Disabled by configuration | Keep the owner, active writer and active gateway opt-ins absent until the candidate is authorized. |
+| Refused before birth (exit 78 or 79) | Use `systemctl show --property=ExecMainStatus garm-capacity-native-domain.service`. For 78, verify the private configuration, host, runtime and TLS inputs. For 79, verify the independent systemd unit, kernel prerequisites and enrolled ZFS pool. |
+| Startup incomplete (exit 80 or 81) | Retain the original birth journals. For 80, inspect the original capsule construction. For 81, verify its sealed startup authority and generation records. |
+| Listener lost (exit 82) | Pause grants and inspect the original owner boundary and held operations. |
+| Awaiting independent enrollment | Compare the authenticated owner generation and scope with the independent authority and approve only the exact fresh enrolled generation. |
+| Uncertain original operation | Pause grants and use the authenticated original-operation readback. Preserve the original allocation, custody records and charge. |
+| Awaiting physical reclamation | Recheck the original kernel process/cgroup and enrolled ZFS dataset using the guarded proof path. Preserve the charge when either proof is unavailable. |
+
+Pause grant issuance and drain running jobs with the approved GARM
+procedure. Fence the writer and stop the enrolled owner. Confirm the owner
+listener and original capsule processes have stopped before an administrator
+changes native resources. Keep owner journals, independent custody and charged
+allocations. Stopping the owner unit can terminate the capsule and affect
+running jobs. A stop, missing name or daemon failure cannot authorize
+capacity release. See [the confinement design](native-isolation-construction.md)
+and [the writer guide](tier1-production-writer.md).
 
 ## Mandatory resource configuration
 
 `partition` supplies finite bootstrap, daemon, monitor and guest CPU, memory and task
 budgets. The shared kernel-side validator checks their total against the parent
-capsule limits before birth. Construction uses the one-use birth-time
-`StartWithPartition` path, never a later numeric-PID migration.
+capsule limits before birth. The composer uses `StartWithArtifacts` to retain
+the actual artifact root and place the launcher in its birth cgroup.
 
 `storage_budgets` supplies a positive runtime budget plus every fixed stock
 category, including deleted categories. The shared ZFS validator rejects missing,
@@ -59,10 +87,8 @@ log-file quota.
 
 `control.pool_reader` supplies a separately pinned root-owned zpool executable
 and helper. It is mandatory in both capsule and legacy owner constructors; there
-is no nil/optional accounting path. These inputs create no physical absence or
-release authority. The command and owner execution boundary remain disabled until
-the remaining namespace, containment and lifecycle proofs are implemented and
-qualified.
+is no nil/optional accounting path. Physical release requires the original
+operation and the authenticated process/cgroup and ZFS disappearance proofs.
 
 Bootstrap charges remain permanently bounded after stage self-placement; moving the task does not move historical memory charges. Policy v5 emits only fixed LXC sibling paths. This construction remains guarded and is not live-kernel qualification.
 

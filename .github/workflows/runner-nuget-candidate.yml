@@ -1,0 +1,98 @@
+# Review-only recovery R4. No external run until the reviewed input commit is pinned.
+name: Runner NuGet candidate capture
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  capture:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      REVIEW_INPUTS_COMMIT: 76545e52da7aae0a2ba11ab940d8429c02fe692f
+      RUNNER_COMMIT: d1eb12d4b115c301201de27d667284e1a80f2ab5
+      RUNNER_TREE: 075e4c79499caa829dbac393c33549dfacbc8277
+      OVERLAY_SHA256: 8a900c67e4fc1c8bf5f0f7bc24f3ef90c34782ea07721d6b010aeb700afe6f91
+      POLICY_SHA256: 53b4eab0e82c831228dda7dbe430bdfdc6c68a85121393d942f4b6bcc71925b0
+    steps:
+      - name: Require separately approved immutable inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_OS/$RUNNER_ARCH" == Linux/X64 ]]
+          [[ "$REVIEW_INPUTS_COMMIT" =~ ^[0-9a-f]{40}$ ]] || {
+            echo 'Reviewed immutable inputs are not pinned; refused before checkout or restore.'
+            exit 1
+          }
+      - name: Read reviewed restore inputs
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.REVIEW_INPUTS_COMMIT }}
+          persist-credentials: false
+          submodules: false
+          fetch-depth: 1
+          path: reviewed
+      - name: Read exact official Runner source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: actions/runner
+          ref: ${{ env.RUNNER_COMMIT }}
+          persist-credentials: false
+          submodules: false
+          fetch-depth: 1
+          path: upstream
+      - name: Verify inputs before network restore
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$(git -C reviewed rev-parse HEAD)" == "$REVIEW_INPUTS_COMMIT" ]]
+          [[ "$(git -C upstream rev-parse HEAD)" == "$RUNNER_COMMIT" ]]
+          [[ "$(git -C upstream rev-parse HEAD^{tree})" == "$RUNNER_TREE" ]]
+          [[ -z "$(git -C upstream status --porcelain --untracked-files=all)" ]]
+          inputs="$PWD/reviewed/qualification/runner-nuget-review"
+          for file in restore_candidate_r4.py worker-prestep.patch NuGet.review.Config; do
+            [[ -f "$inputs/$file" && ! -L "$inputs/$file" ]]
+          done
+          printf '%s  %s\n' "$OVERLAY_SHA256" "$inputs/worker-prestep.patch" | sha256sum --check --status
+          printf '%s  %s\n' "$POLICY_SHA256" "$inputs/NuGet.review.Config" | sha256sum --check --status
+          python3 -I "$inputs/restore_candidate_r4.py" preflight "$PWD/upstream"
+          git -C upstream -c core.hooksPath=/dev/null apply --check "$inputs/worker-prestep.patch"
+          git -C upstream -c core.hooksPath=/dev/null apply "$inputs/worker-prestep.patch"
+          python3 -I "$inputs/restore_candidate_r4.py" patched "$PWD/upstream"
+      - name: Restore and capture unqualified candidate evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          inputs="$PWD/reviewed/qualification/runner-nuget-review"
+          work="$(mktemp -d "$RUNNER_TEMP/nuget-r4.XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -m 0700 "$work"/{home,sdk,packages,http,scratch,plugins}
+          sdk="$work/dotnet-sdk.tar.gz"
+          curl -q --proto '=https' --tlsv1.2 --silent --show-error --fail \
+            --max-filesize 250000000 --max-time 120 --output "$sdk" \
+            https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.427/dotnet-sdk-8.0.427-linux-x64.tar.gz
+          sdk_sha=85725692f465f5024b9b42a159a29d9f73e8c57ad9e8bfe1e7028a505d18031d68931e8aa3f9de44145b08170dde897c8a78e1aa18d4219698b6891af7095d39
+          printf '%s  %s\n' "$sdk_sha" "$sdk" | sha512sum --check --status
+          tar --no-same-owner --no-same-permissions -xzf "$sdk" -C "$work/sdk"
+          python3 -I "$inputs/restore_candidate_r4.py" capture "$PWD/upstream" \
+            "$inputs/NuGet.review.Config" "$work" "$RUNNER_TEMP/nuget-review-output" \
+            "$REVIEW_INPUTS_COMMIT"
+      - name: Retain exactly seven candidate locks and the digest manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: unqualified-runner-nuget-candidate
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/nuget-review-output/locks/src/Test/packages.lock.json
+            ${{ runner.temp }}/nuget-review-output/locks/src/Runner.Worker/packages.lock.json
+            ${{ runner.temp }}/nuget-review-output/locks/src/Runner.Common/packages.lock.json
+            ${{ runner.temp }}/nuget-review-output/locks/src/Runner.Sdk/packages.lock.json
+            ${{ runner.temp }}/nuget-review-output/locks/src/Sdk/packages.lock.json
+            ${{ runner.temp }}/nuget-review-output/locks/src/Runner.Listener/packages.lock.json
+            ${{ runner.temp }}/nuget-review-output/locks/src/Runner.Plugins/packages.lock.json
+            ${{ runner.temp }}/nuget-review-output/locks/candidate-digests.json

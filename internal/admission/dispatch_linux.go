@@ -87,9 +87,17 @@ func (s *SQLiteStore) ClaimDispatchBound(ctx context.Context, req Request, bindi
 	return s.claimDispatch(ctx, req, &binding, nil, nil, nil)
 }
 func (s *SQLiteStore) claimDispatch(ctx context.Context, req Request, binding *HostBinding, plan *ExecutionPlan, prepared *preparedDispatch, stock *stockProviderOrigin) (*DispatchPermit, error) {
+	return s.claimDispatchMode(ctx, req, binding, plan, prepared, stock, false)
+}
+
+func (s *SQLiteStore) claimDispatchMode(ctx context.Context, req Request, binding *HostBinding, plan *ExecutionPlan, prepared *preparedDispatch, stock *stockProviderOrigin, offlineHandle bool) (*DispatchPermit, error) {
 	var permit *DispatchPermit
 	var outcome error
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		if offlineHandle && (!s.permitsGuardedTier1Store() || stock == nil || prepared != nil || plan == nil || binding == nil ||
+			!s.preparedStockDispatchForStore(tx)) {
+			return ErrStockCreateHandle
+		}
 		deny := func(kind string, reason error) error {
 			outcome = reason
 			return sqliteAudit(tx, kind, "", s.now())
@@ -272,43 +280,56 @@ func validOperationID(value string) bool {
 // RecordDispatchOutcome cannot authorize another external attempt or release
 // capacity. Confirmed results cannot be downgraded, and identities cannot change.
 func (s *SQLiteStore) RecordDispatchOutcome(ctx context.Context, permit DispatchPermit, receipt DispatchReceipt) error {
-	if permit.key == "" || permit.id == "" || (receipt.State != "submitted" && receipt.State != "confirmed" && receipt.State != "unknown") {
-		return ErrConflict
-	}
-	if receipt.State != "unknown" && (!validOperationID(receipt.OperationID) || !validDispatchIdentity(receipt.ResourceID)) {
-		return ErrConflict
-	}
-	if receipt.OperationID != "" && !validOperationID(receipt.OperationID) {
-		return ErrConflict
-	}
-	if receipt.ResourceID != "" && !validDispatchIdentity(receipt.ResourceID) {
+	if !validDispatchOutcome(permit, receipt) {
 		return ErrConflict
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		current, id, err := dispatchRecord(tx, permit.key)
-		if err != nil {
-			return err
-		}
-		if id != permit.id || (current.State == "confirmed" && receipt.State != "confirmed") {
-			return ErrConflict
-		}
-		if current.OperationID != "" && receipt.OperationID != "" && current.OperationID != receipt.OperationID {
-			return ErrConflict
-		}
-		if current.ResourceID != "" && receipt.ResourceID != "" && current.ResourceID != receipt.ResourceID {
-			return ErrConflict
-		}
-		if receipt.OperationID == "" {
-			receipt.OperationID = current.OperationID
-		}
-		if receipt.ResourceID == "" {
-			receipt.ResourceID = current.ResourceID
-		}
-		if _, err := tx.Exec("UPDATE dispatches SET state=?,operation_id=?,resource_id=?,updated_at=? WHERE reservation_key=?", receipt.State, receipt.OperationID, receipt.ResourceID, s.now().UTC().Format(time.RFC3339Nano), permit.key); err != nil {
-			return err
-		}
-		return sqliteAudit(tx, "dispatch_"+receipt.State, permit.key, s.now())
+		return s.recordDispatchOutcomeTx(tx, permit, receipt)
 	})
+}
+
+func validDispatchOutcome(permit DispatchPermit, receipt DispatchReceipt) bool {
+	if permit.key == "" || permit.id == "" || (receipt.State != "submitted" && receipt.State != "confirmed" && receipt.State != "unknown") {
+		return false
+	}
+	if receipt.State != "unknown" && (!validOperationID(receipt.OperationID) || !validDispatchIdentity(receipt.ResourceID)) {
+		return false
+	}
+	if receipt.OperationID != "" && !validOperationID(receipt.OperationID) {
+		return false
+	}
+	if receipt.ResourceID != "" && !validDispatchIdentity(receipt.ResourceID) {
+		return false
+	}
+	return true
+}
+
+// recordDispatchOutcomeTx only updates the exact original dispatch. The caller
+// must have validated the outcome and own the existing write transaction.
+func (s *SQLiteStore) recordDispatchOutcomeTx(tx *sql.Tx, permit DispatchPermit, receipt DispatchReceipt) error {
+	current, id, err := dispatchRecord(tx, permit.key)
+	if err != nil {
+		return err
+	}
+	if id != permit.id || (current.State == "confirmed" && receipt.State != "confirmed") {
+		return ErrConflict
+	}
+	if current.OperationID != "" && receipt.OperationID != "" && current.OperationID != receipt.OperationID {
+		return ErrConflict
+	}
+	if current.ResourceID != "" && receipt.ResourceID != "" && current.ResourceID != receipt.ResourceID {
+		return ErrConflict
+	}
+	if receipt.OperationID == "" {
+		receipt.OperationID = current.OperationID
+	}
+	if receipt.ResourceID == "" {
+		receipt.ResourceID = current.ResourceID
+	}
+	if _, err := tx.Exec("UPDATE dispatches SET state=?,operation_id=?,resource_id=?,updated_at=? WHERE reservation_key=?", receipt.State, receipt.OperationID, receipt.ResourceID, s.now().UTC().Format(time.RFC3339Nano), permit.key); err != nil {
+		return err
+	}
+	return sqliteAudit(tx, "dispatch_"+receipt.State, permit.key, s.now())
 }
 
 func (s *SQLiteStore) LookupDispatch(ctx context.Context, key string) (DispatchRecord, error) {
@@ -349,10 +370,14 @@ func (s *SQLiteStore) ExecutePlannedDispatch(ctx context.Context, plan Execution
 }
 
 func (s *SQLiteStore) executeDispatch(ctx context.Context, req Request, binding *HostBinding, plan *ExecutionPlan, prepared *preparedDispatch, stock *stockProviderOrigin, execute func(context.Context, DispatchPermit) (DispatchReceipt, error)) (DispatchRecord, error) {
+	return s.executeDispatchMode(ctx, req, binding, plan, prepared, stock, execute, nil)
+}
+
+func (s *SQLiteStore) executeDispatchMode(ctx context.Context, req Request, binding *HostBinding, plan *ExecutionPlan, prepared *preparedDispatch, stock *stockProviderOrigin, execute func(context.Context, DispatchPermit) (DispatchReceipt, error), offlineHandle *StockCreateHandleRecord) (DispatchRecord, error) {
 	if execute == nil {
 		return DispatchRecord{}, ErrDenied
 	}
-	permit, err := s.claimDispatch(ctx, req, binding, plan, prepared, stock)
+	permit, err := s.claimDispatchMode(ctx, req, binding, plan, prepared, stock, offlineHandle != nil)
 	if err != nil {
 		return DispatchRecord{}, err
 	}
@@ -364,6 +389,11 @@ func (s *SQLiteStore) executeDispatch(ctx context.Context, req Request, binding 
 		}()
 		if ctx.Err() != nil {
 			return receipt, ctx.Err()
+		}
+		if offlineHandle != nil {
+			if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+				return receipt, context.DeadlineExceeded
+			}
 		}
 		return execute(ctx, *permit)
 	}()
@@ -380,7 +410,15 @@ func (s *SQLiteStore) executeDispatch(ctx context.Context, req Request, binding 
 	}
 	persist, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := s.RecordDispatchOutcome(persist, *permit, receipt); err != nil {
+	var committed StockCreateHandleRecord
+	if offlineHandle != nil && executionErr == nil && receipt.State == "confirmed" {
+		// Persist the original result and handle atomically even if the
+		// caller disconnected. No ordinary confirmation fallback is safe.
+		committed, err = s.confirmOfflineStockDispatchWithHandle(persist, stock.Authority, *permit, receipt)
+	} else {
+		err = s.RecordDispatchOutcome(persist, *permit, receipt)
+	}
+	if err != nil {
 		// The original intent remains durable/charged, even if saving outcome fails.
 		return DispatchRecord{}, ErrDispatchUnknown
 	}
@@ -390,6 +428,17 @@ func (s *SQLiteStore) executeDispatch(ctx context.Context, req Request, binding 
 	record, err := s.LookupDispatch(persist, req.Key)
 	if err != nil {
 		return DispatchRecord{}, ErrDispatchUnknown
+	}
+	if offlineHandle != nil {
+		persistDeadline, _ := persist.Deadline()
+		if persist.Err() != nil || !time.Now().Before(persistDeadline) || ctx.Err() != nil || committed.Handle.String() == "" ||
+			record.State != "confirmed" || record.OperationID != receipt.OperationID || record.ResourceID != committed.ResourceID {
+			return DispatchRecord{}, ErrDispatchUnknown
+		}
+		if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			return DispatchRecord{}, ErrDispatchUnknown
+		}
+		*offlineHandle = committed
 	}
 	return record, nil
 }

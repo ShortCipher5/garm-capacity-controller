@@ -1,11 +1,12 @@
 import { usageScope } from "./usage-client.js";
+import { followHistory, watchUsage } from "./usage-follow.js";
 import {NativeEnrollment} from "./native-enrollment.jsx";
 import {OverheadCollection} from "./overhead-collection.jsx";
 import { SSHTargetRegistration } from "./ssh-targets.jsx";
 import { SSHInventory } from "./ssh-inventory.jsx";
 import { ConnectionManager } from "./connections.jsx";
 import React, { useEffect, useRef, useState } from "react";
-import { fetchProfileDiscovery, enrollHost } from "./discovery-client.js";
+import { connectedBudgetFits, connectedEnrollmentStatus, fetchProfileDiscovery, enrollHost } from "./discovery-client.js";
 import { hostBudgetGuidance, assessBudget, runnerMix, runnerProfileMaximum, DIMENSIONS, RUNNER_PRESETS, plannedRunnerLimit, reviewedRunnerBudget, runnerPlanningReviewWindow } from "./host-budget.js";
 import { Usage } from "./usage-bars.jsx";
 import { Management } from "./management.jsx";
@@ -16,23 +17,90 @@ import { UsageChart, USAGE_DIMENSIONS, formatSampleAge } from "./usage-chart.jsx
 const fmt = (n) => n.toLocaleString();
 const date = (value) => new Date(value).toLocaleString();
 const total = (value, unit) => (value === undefined ? `unknown ${unit}` : `${fmt(value)} ${unit}`);
-export function UsagePanel({ host, readUsage }) {
+export function UsagePanel({ host, readUsage, follow, onFollow, activeFollow }) {
   const [samples, setSamples] = useState(undefined);
   const [error, setError] = useState("");
   const [dimension, setDimension] = useState(USAGE_DIMENSIONS[0][0]);
   const [source, setSource] = useState("");
+  const [followState, setFollowState] = useState("");
+  const panel = useRef(null);
+  const initial = useRef(null);
+  const followFailure = useRef(false);
+  const latest = useRef(undefined);
   useEffect(() => {
     let cancelled = false;
     const controller = new AbortController();
-    setSamples(undefined);
+    initial.current = controller;
+    if (!latest.current?.length) setSamples(undefined);
     setError("");
     readUsage(host, { limit: 500, order: "recent", signal: controller.signal })
-      .then((history) => { if (!cancelled) setSamples(history); })
-      .catch((failure) => { if (!cancelled && !controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Usage history is unavailable."); });
+      .then((history) => {
+        if (cancelled) return;
+        const next = followHistory(latest.current, history);
+        if (next.state === "unavailable" && latest.current?.length) {
+          setError("No valid newer usage history is available. Showing the last recorded observations.");
+          return;
+        }
+        latest.current = next.samples ?? [];
+        setSamples(latest.current);
+      })
+      .catch((failure) => { if (!cancelled && !controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Usage history is unavailable."); })
+      .finally(() => { if (initial.current === controller) initial.current = null; });
     return () => { cancelled = true; controller.abort(); };
   }, [host, readUsage]);
+
+  useEffect(() => {
+    if (!follow) {
+      followFailure.current = false;
+      setFollowState("");
+      return;
+    }
+    // Manual overview refresh replaces readUsage. That rebind must not
+    // resume automatic reads after this host's opted-in follow failed.
+    if (followFailure.current || !panel.current || !activeFollow) return;
+    setFollowState("");
+    if (typeof IntersectionObserver !== "function") {
+      setFollowState("unsupported");
+      return;
+    }
+    let visible = false;
+    const watcher = watchUsage({
+      slot: activeFollow,
+      failure: followFailure,
+      eligible: () => {
+        if (!visible || document.visibilityState !== "visible" || !panel.current?.isConnected) return false;
+        const r = panel.current.getBoundingClientRect();
+        return r.bottom > 0 && r.right > 0 && r.top < window.innerHeight && r.left < window.innerWidth;
+      },
+      // Leave manual snapshot reads independent. Do not start another read
+      // for this card until its initial/manual request has unwound.
+      read: signal => initial.current
+        ? Promise.resolve(undefined)
+        : readUsage(host, { limit: 500, order: "recent", signal }),
+      onResult: history => {
+        if (history === undefined) return;
+        const next = followHistory(latest.current, history);
+        latest.current = next.samples;
+        setSamples(next.samples ?? []);
+        setError("");
+        setFollowState(next.state);
+      },
+      onError: () => setFollowState("failed"),
+    });
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry?.isIntersecting === true;
+      watcher.sync();
+    });
+    observer.observe(panel.current);
+    document.addEventListener("visibilitychange", watcher.sync);
+    return () => {
+      document.removeEventListener("visibilitychange", watcher.sync);
+      observer.disconnect();
+      watcher.close();
+    };
+  }, [host, readUsage, follow, activeFollow]);
   return (
-    <div className="usage-panel">
+    <div className="usage-panel" ref={panel}>
       <div className="usage-panel-heading">
         <h3>Resource observations</h3>
         {samples && samples.length > 0 && (
@@ -41,6 +109,13 @@ export function UsagePanel({ host, readUsage }) {
           </select>
         )}
       </div>
+      {onFollow && <label><input type="checkbox" checked={follow === true} onChange={onFollow} /> Follow observations</label>}
+      {follow && <p className="muted" role="status">{{
+        failed: "Follow stopped after a read failure. Any chart is recorded history, not current data. Turn off and back on to retry.",
+        unavailable: "Latest observation unavailable. Any chart is recorded history, not current data.",
+        unchanged: "No newer observation was recorded. Showing recorded history, not current data.",
+        unsupported: "Automatic refresh needs viewport detection. Use Refresh snapshot.",
+      }[followState] ?? "Refreshes recorded observations about once a minute while this card is visible."}</p>}
       {samples === undefined && !error && <p className="muted">Loading resource observations…</p>}
       {!samples?.length && <p className="muted">{usageScope(samples)}</p>}
       <p className="muted">Sampling cadence and interval coverage are not supplied. Individual points show recorded observations, not verified continuous telemetry; no line or zero value is inferred between samples.</p>
@@ -49,14 +124,14 @@ export function UsagePanel({ host, readUsage }) {
         <p className="empty">Usage history unavailable: no measured samples exist for this host. A monitoring gap is never drawn as zeros.</p>
       )}
       {samples && samples.length > 0 && (
-        <UsageHistoryDetail samples={samples} dimension={dimension} source={source} onSourceChange={setSource} />
+        <UsageHistoryDetail samples={samples} dimension={dimension} source={source} onSourceChange={setSource} absoluteTime={follow} />
       )}
     </div>
   );
 }
 // The bounded history response is chronological. Group on exact source IDs
 // rather than treating a collector change as a change in resource load.
-export function UsageHistoryDetail({ samples, dimension, source, onSourceChange, now = new Date() }) {
+export function UsageHistoryDetail({ samples, dimension, source, onSourceChange, now = new Date(), absoluteTime = false }) {
   if (!samples.length) return null;
   const groups = new Map();
   for (const sample of samples) {
@@ -87,14 +162,14 @@ export function UsageHistoryDetail({ samples, dimension, source, onSourceChange,
         <div className="chart-key">
           <span className="dot" aria-hidden="true" />
           <span>{selected[1]} — recorded, not allocated</span>
-          <span className="muted">Last sample <time dateTime={latest.sampled_at}>{formatSampleAge(now, latest.sampled_at)}</time> · source {selectedSource}</span>
+          <span className="muted">Last sample <time dateTime={latest.sampled_at}>{absoluteTime ? latest.sampled_at : formatSampleAge(now, latest.sampled_at)}</time> · source {selectedSource}</span>
         </div>
         <UsageChart samples={visible} dimension={selected[0]} label={selected[1]} unit={selected[2]} />
       </div>
     </>
   );
 }
-export function ServerCard({ host, readUsage, onManage }) {
+export function ServerCard({ host, readUsage, onManage, follow, onFollow, activeFollow }) {
   const drain = drainView(host.drain_assessment);
   const bound = host.backend_binding_status === "bound_observation";
   const observed = bound && host.observation_fresh;
@@ -103,7 +178,7 @@ export function ServerCard({ host, readUsage, onManage }) {
       <div className="host-heading">
         <div className="host-icon" aria-hidden="true">▤</div>
         <div>
-          <h3>{host.id}</h3>
+          <h3>{host.id}{host.metadata?.label ? ` · ${host.metadata.label}` : ""}</h3>
           <span className="muted">Configured mode: {host.mode}</span>
         </div>
         <span className={`pill ${host.new_claims_paused ? "amber" : "green"}`}>
@@ -118,6 +193,12 @@ export function ServerCard({ host, readUsage, onManage }) {
       <p className="muted">Backend binding: {bound
         ? "Authenticated daemon observed"
         : (host.backend_binding_status === "legacy_scope_import_required" ? "Qualified scope import required" : "Unbound")}</p>
+      {host.metadata && (host.metadata.notes || host.metadata.eligible_groups?.length > 0) && (
+        <div className="host-metadata" aria-label="Server operator metadata">
+          {host.metadata.notes && <p className="muted">Operator notes: {host.metadata.notes}</p>}
+          {host.metadata.eligible_groups?.length > 0 && <p className="muted">Eligible groups: <code>{host.metadata.eligible_groups.join(", ")}</code></p>}
+        </div>
+      )}
       {onManage && <a href="#management" onClick={() => onManage(host.id)}>Manage {host.id} in Ledger policy management</a>}
       {host.mode === "draining" && <p className="drain-warning">Drain requested. Existing runners may still receive jobs. {drain ? `${drain.tracked} tracked allocation(s) still charged.` : "Allocation status unavailable."} <a href="#lifecycle">Inspect retirement blockers</a>.</p>}
       <Usage allocation={host} />
@@ -136,7 +217,7 @@ export function ServerCard({ host, readUsage, onManage }) {
         <p className="muted">CPU fair-use cap: {fmt(host.cpu_cap_millis)} millicores. Display only; admission does not enforce it.</p>
       ) : null}
       {!host.observation_fresh && <p className="drain-warning">Stale or unavailable observation. Health here is the last recorded observation, not live state.</p>}
-      <UsagePanel host={host.id} readUsage={readUsage} />
+      <UsagePanel key={host.id} host={host.id} readUsage={readUsage} follow={follow} onFollow={onFollow} activeFollow={activeFollow} />
       <RunnerDiskHealth readings={host.runner_disk_health} />
     </article>
   );
@@ -158,6 +239,18 @@ function ProjectGuestUsage({ utilization }) {
     </>
   );
 }
+function ConnectedCapabilityView({ capability }) {
+  if (!capability) return null;
+  return <section aria-label="Reviewed connected enrollment capability">
+    <h4>Reviewed connected enrollment capability</h4>
+    <p>Connector role: <code>{capability.connector_role}</code>. Pool <code>{capability.storage_pool}</code> uses <code>{capability.storage_driver}</code>.</p>
+    <p>Backend totals: CPU {fmt(capability.cpu_millis_total)} millicores · Memory {fmt(capability.ram_mib_total)} MiB · Pool {fmt(capability.pool_mib_total)} MiB total, {fmt(capability.pool_mib_used)} MiB used.</p>
+    <p>{capability.storage_driver === "dir"
+      ? "Directory storage is a stock GARM capability only."
+      : "ZFS was observed; this does not qualify guarded Tier 1 scaling."} Placement remains disabled.</p>
+  </section>;
+}
+
 export function DiscoveryResultView({ result }) {
   const inventoryUnavailable = result.blockers.includes("guest_inventory_unavailable");
   const unmanaged = inventoryUnavailable ? 0 : result.guests.filter((guest) => !guest.managed).length;
@@ -179,6 +272,7 @@ export function DiscoveryResultView({ result }) {
         <p>Backend totals unknown — no resource totals were reported during this run.</p>
       )}
       {result.totals && <p className="muted">These resource observations do not verify whole-host capacity, current headroom or runner limits.</p>}
+      <ConnectedCapabilityView capability={connectedEnrollmentStatus(result)?.capability} />
       <ProjectGuestUsage utilization={result.utilization} />
       {unmanaged > 0 && (
         <p className="drain-warning" data-unmanaged={unmanaged}>{unmanaged} unmanaged guest(s) observed without runner-controller attribution: the shared limit may not cover them.</p>
@@ -241,7 +335,7 @@ export function DiscoveryResultView({ result }) {
     </div>
   );
 }
-export function BudgetPlanner({ result, budget, onChange, allowPlan = true }) {
+export function BudgetPlanner({ result, budget, onChange, allowPlan = true, connected = null }) {
   const guidance = hostBudgetGuidance(result);
   const sizes = result.proposal ? result.proposal.sizes : RUNNER_PRESETS;
   const [counts, setCounts] = useState(() => sizes.map(() => 0));
@@ -267,10 +361,11 @@ export function BudgetPlanner({ result, budget, onChange, allowPlan = true }) {
   const reviewFresh = reviewWindow && now >= observed && now < expires;
   return <div className="budget-planner">
     <h4>Plan shared runner capacity</h4>
-    <p>Suggested system reserve: 10% per dimension, with minimum headroom of 1 vCPU, 2 GiB RAM and 10 GiB disk (capped at host totals). Observed guest limits are also reserved. Adjust these proposed budgets for your workload.</p>
+    {connected ? <p>Reviewed enrollment limits after reserves: {fmt(connected.limits.cpu_millis)} millicores, {fmt(connected.limits.ram_mib)} MiB RAM and {fmt(connected.limits.disk_mib)} MiB from the named pool. These bounds do not guarantee admission.</p> :
+      <p>Suggested system reserve: 10% per dimension, with minimum headroom of 1 vCPU, 2 GiB RAM and 10 GiB disk (capped at host totals). Observed guest limits are also reserved. Adjust these proposed budgets for your workload.</p>}
     <div className="budget-fields">
       {[["cpu_millis", "cpu", "Budget CPU millicores"], ["ram_mib", "ram", "Budget memory MiB"], ["disk_mib", "disk", "Budget disk MiB"], ["runners", "runners", "Budget runners"]].map(([key, name, label]) =>
-        <label key={key}>{label}<input aria-label={label} name={name} type="number" min="0" max={Number.MAX_SAFE_INTEGER} step="1" value={budget[key]} onChange={event => onChange({...budget, [key]:event.target.value})} required /></label>)}
+        <label key={key}>{label}<input aria-label={label} name={name} type="number" min={connected ? 1 : 0} max={connected?.limits[key] ?? Number.MAX_SAFE_INTEGER} step="1" value={budget[key]} onChange={event => onChange({...budget, [key]:event.target.value})} required /></label>)}
     </div>
     <ul className="warning-list">{guidance.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>
     {warnings.length > 0 && <div role="status"><strong>Budget needs review</strong><ul>{warnings.map(warning => <li key={warning}>{warning}</li>)}</ul></div>}
@@ -293,27 +388,78 @@ export function BudgetPlanner({ result, budget, onChange, allowPlan = true }) {
     <p>Runner count limit is separate. Set it to cover the desired mix; zero CPU, RAM or runner budget blocks new claims. Planning does not transfer or free existing allocations.</p>
   </div>;
 }
-function EnrollForm({ result, busy, allowPlan, onSubmit, onCancel }) {
+function EnrollForm({ result, connected, busy, allowPlan, existingHosts, onSubmit, onCancel }) {
+  const [previousHost, setPreviousHost] = useState("");
+  const candidates = connected ? existingHosts.filter(host => host.mode === "disabled") : [];
+  const existing = candidates.find(host => host.id === previousHost);
   const [budget, setBudget] = useState(() => {
     const proposed = hostBudgetGuidance(result).budget;
-    return {cpu_millis:proposed.cpu_millis ?? "",ram_mib:proposed.ram_mib ?? "",disk_mib:proposed.disk_mib ?? "",runners:0};
+    const offered = key => proposed[key] === undefined
+      ? ""
+      : connected ? Math.min(proposed[key], connected.limits[key]) : proposed[key];
+    return {cpu_millis:offered("cpu_millis"),ram_mib:offered("ram_mib"),disk_mib:offered("disk_mib"),runners:0};
   });
   return (
     <form className="enroll-form" onSubmit={(event) => onSubmit(event, result)}>
-      <h4>Enroll as a new ledger host</h4>
-      <p className="drain-warning">Enrollment records a disabled or draining host budget. It never adopts or rewrites an existing host, and it is not activation: enabling stays a separate reviewed action after qualification.</p>
-      <label>New host name<input aria-label="New host name" name="name" defaultValue={result.profile_id} required maxLength={256} /></label>
-      <BudgetPlanner result={result} budget={budget} onChange={setBudget} allowPlan={allowPlan && !busy} />
-      <label>Initial host mode<select aria-label="Initial host mode" name="mode" defaultValue="disabled"><option value="disabled">Disabled: pause new claims</option><option value="draining">Draining</option></select></label>
+      <h4>{existing ? "Re-enroll disabled host" : "Enroll as a new ledger host"}</h4>
+      <p className="drain-warning">{connected
+        ? "Connected enrollment records a disabled host. Placement and guarded scaling have separate prerequisites."
+        : "Enrollment records a disabled or draining host budget. It never adopts or rewrites an existing host, and it is not activation: enabling stays a separate reviewed action after qualification."}</p>
+      {candidates.length>0 && <label>Enrollment target<select value={previousHost} disabled={busy} onChange={e=>setPreviousHost(e.target.value)}>
+        <option value="">Enroll a new host</option>
+        {candidates.map(host=><option key={host.id} value={host.id}>Re-enroll {host.id}</option>)}
+      </select></label>}
+      {existing ? <>
+        <p>Confirm the same approved connector, daemon and storage identity after revocation. Re-enrollment preserves this host’s existing budget.</p>
+        <input type="hidden" name="name" value={existing.id}/>
+        <input type="hidden" name="reenroll" value="yes"/>
+        {[["cpu","cpu_millis"],["ram","ram_mib"],["disk","disk_mib"],["runners","runners"]].map(([name,key])=>
+          <input key={name} type="hidden" name={name} value={existing.budget[key] ?? 0}/>) }
+        <p>{existing.budget.cpu_millis} millicores · {existing.budget.ram_mib} MiB memory · {existing.budget.disk_mib || 0} MiB disk · {existing.budget.runners} runners</p>
+      </> : <>
+        <label>New host name<input aria-label="New host name" name="name" defaultValue={result.profile_id} required maxLength={256} /></label>
+        <BudgetPlanner result={result} budget={budget} onChange={setBudget} allowPlan={allowPlan && !busy} connected={connected} />
+      </>}
+      {connected ? <p>Initial host mode: <strong>Disabled</strong>. Enter positive CPU, RAM, disk and runner budgets within the reviewed limits.</p> :
+        <label>Initial host mode<select aria-label="Initial host mode" name="mode" defaultValue="disabled"><option value="disabled">Disabled: pause new claims</option><option value="draining">Draining</option></select></label>}
       <label>Enrollment management token<input aria-label="Enrollment management token" name="token" type="password" autoComplete="off" spellCheck={false} required disabled={busy} /></label>
       <p className="muted">Used once and cleared on submission. Known proposed budgets are prefilled after headroom and observed workload allowance; unknown dimensions remain blank for manual review. The server checks that this discovery review is current, unused and fresh. Complete detected totals are recorded without marking the host healthy.</p>
-      <button className="primary" type="submit" disabled={busy}>{busy ? "Enrolling…" : "Enroll host"}</button>
+      <button className="primary" type="submit" disabled={busy || (connected && !connectedBudgetFits(
+        existing?.budget || Object.fromEntries(Object.entries(budget).map(([key,value])=>[key,Number(value)])), connected.limits))}>{busy ? "Enrolling…" : existing ? "Re-enroll host" : "Enroll host"}</button>
       <button className="quiet" type="button" disabled={busy} onClick={onCancel}>Cancel enrollment</button>
     </form>
   );
 }
-export function Servers({ data, readOnboarding, readUsage, refresh, readOverheadRefresh, readNativeEnrollment }) {
+function EnrollmentAction({result,busy,managementEnabled,enrolling,existingHosts,onOpen,onSubmit,onCancel}) {
+  const [, refreshClock]=useState(0);
+  const connected=connectedEnrollmentStatus(result);
+  const expires=connected?.expires;
+  useEffect(()=>{
+    const wait=expires-Date.now();
+    if (!Number.isFinite(wait) || wait<=0) return;
+    const wake=setTimeout(()=>refreshClock(value=>value+1),Math.min(wait,2147483647));
+    return ()=>clearTimeout(wake);
+  },[result,expires]);
+  if (connected?.reason) {
+    const message=connected.reason==="review" ? "A fresh durable discovery review is required. Run discovery again." :
+      connected.reason==="headroom" ? "The reviewed CPU, RAM or pool headroom leaves no safe runner budget." :
+        "The connected capability or pool headroom could not be verified.";
+    return <p className="drain-warning">Guided enrollment unavailable. {message} Placement remains disabled.</p>;
+  }
+  return enrolling
+    ? <EnrollForm result={result} connected={connected} busy={busy || !managementEnabled} allowPlan={managementEnabled} existingHosts={existingHosts} onSubmit={onSubmit} onCancel={onCancel} />
+    : <button className="quiet" type="button" disabled={busy || !managementEnabled} onClick={onOpen}>Enroll this host</button>;
+}
+
+export function Servers({ data, readOnboarding, readUsage, readHostLifecycle, refresh, readOverheadRefresh, readNativeEnrollment }) {
+  const [followingHost, setFollowingHost] = useState("");
+  const activeFollow = useRef(undefined);
+  useEffect(() => {
+    if (followingHost && !data.hosts.some(host => host.id === followingHost)) setFollowingHost("");
+  }, [data.hosts, followingHost]);
   const [profiles, setProfiles] = useState(null);
+  const [discoveryHint, setDiscoveryHint] = useState(null);
+  const [loadedForHint, setLoadedForHint] = useState(null);
   const [results, setResults] = useState({});
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -324,13 +470,21 @@ export function Servers({ data, readOnboarding, readUsage, refresh, readOverhead
     mounted.current = true;
     return () => { mounted.current = false; generation.current++; active.current?.abort(); if (token.current) token.current.value = ""; };
   }, []);
+  function acceptDiscoveryHint(profile) {
+    setDiscoveryHint(profile ? {profile} : null);
+    setLoadedForHint(null);
+  }
   async function loadProfiles() {
     if (active.current) return;
     const current = ++generation.current;
-    setBusy(true); setMessage("");
+    const requestedHint = discoveryHint;
+    setBusy(true); setMessage(""); setLoadedForHint(null);
     try {
       const view = await readOnboarding();
-      if (mounted.current && current === generation.current) setProfiles(view);
+      if (mounted.current && current === generation.current) {
+        setProfiles(view);
+        setLoadedForHint(requestedHint);
+      }
     } catch (error) {
       if (mounted.current && current === generation.current) setMessage(error.message);
     } finally { if (mounted.current && current === generation.current) setBusy(false); }
@@ -356,21 +510,27 @@ export function Servers({ data, readOnboarding, readUsage, refresh, readOverhead
   }
   async function enroll(event, result) {
     event.preventDefault();
-    if (active.current) return;
+    if (active.current || !data.management_enabled) return;
     const form = new FormData(event.currentTarget);
     const credential = String(form.get("token") || "");
     const name = String(form.get("name")).trim();
     const budget = Object.fromEntries(["cpu", "ram", "disk", "runners"].map((key) => [key === "cpu" ? "cpu_millis" : key === "ram" ? "ram_mib" : key === "disk" ? "disk_mib" : "runners", Number(form.get(key))]));
+    const connected = connectedEnrollmentStatus(result);
+    if (connected && (connected.reason || !connectedBudgetFits(budget, connected.limits))) {
+      setMessage("Connected enrollment requires a fresh verified review and positive budgets within its limits.");
+      return;
+    }
     const controller = new AbortController(); active.current = controller;
     const current = ++generation.current;
     const timeout = setTimeout(() => controller.abort(), 15000);
     setBusy(true); setMessage("");
     try {
       if (!result.review) throw new Error("Discovery review unavailable. Refresh discovery before enrolling.");
-      await enrollHost(credential, { name, budget, review: result.review, mode: String(form.get("mode")) }, { signal: controller.signal });
+      await enrollHost(credential, { name, budget, review: result.review, mode: connected ? "disabled" : String(form.get("mode")) }, { signal: controller.signal });
       if (mounted.current && current === generation.current) {
         setEnrolling("");
-        setMessage(`Host ${name} enrolled using the reviewed discovery snapshot. It remains paused. Review placement prerequisites in Ledger policy management.`);
+        const action = form.get("reenroll") === "yes" ? "re-enrolled" : "enrolled";
+        setMessage(`Host ${name} ${action} using the reviewed discovery snapshot. It remains paused. Review placement prerequisites in Ledger policy management.`);
         await refresh();
       }
     } catch (error) {
@@ -386,15 +546,21 @@ export function Servers({ data, readOnboarding, readUsage, refresh, readOverhead
         <h2>Servers <small>{data.hosts.length}</small></h2>
         <span className="muted">Backend-reported totals, resource observations and explicit enrollment</span>
       </div>
-      <SSHTargetRegistration />
+      <SSHTargetRegistration onDiscoveryHint={acceptDiscoveryHint} />
       <SSHInventory />
       <NativeEnrollment read={readNativeEnrollment} onRecorded={refresh}/>
       <OverheadCollection read={readOverheadRefresh} onRecorded={refresh}/>
-      {data.management_enabled && <ConnectionManager onChanged={()=>{setResults({});setEnrolling("");setProfiles(null)}} />}
+      {data.management_enabled && <ConnectionManager onChanged={()=>{setResults({});setEnrolling("");setProfiles(null);setLoadedForHint(null)}} />}
       <div className="card management" id="server-discovery">
         <h2>Server discovery</h2>
         <p>Read-only discovery runs against allowlisted onboarding profiles. It suggests a budget but never applies one: discovery never applies configuration. Explicit enrollment stays disabled or draining.</p>
         <p className="drain-warning">No discovery observation is physical-hardware, whole-project, parent-quota or capacity qualification.</p>
+        {discoveryHint && (loadedForHint!==discoveryHint
+          ? <p>Load current discovery profiles to check the connector suggested by Add Server. No profile has been selected.</p>
+          : !profiles?.profiles.some(entry=>entry.id===discoveryHint.profile)
+            ? <p>The profile suggested by Add Server is not in the current discovery list. Nothing was selected.</p>
+            : <p>The matching connector is marked below. Discover it explicitly; this hint does not authorize enrollment.</p>)}
+        {discoveryHint && profiles && <button className="quiet" type="button" disabled={busy} onClick={loadProfiles}>Refresh discovery profiles</button>}
         {!profiles ? (
           <button className="quiet" type="button" disabled={busy} onClick={loadProfiles}>{busy ? "Working…" : "Load discovery profiles"}</button>
         ) : (
@@ -410,15 +576,14 @@ export function Servers({ data, readOnboarding, readUsage, refresh, readOverhead
                   {profiles.profiles.map((entry) => (
                     <li key={entry.id}>
                       <strong>{entry.id}</strong>
+                      {discoveryHint && loadedForHint===discoveryHint && entry.id===discoveryHint.profile &&
+                        <span className="muted"> · Suggested by Add Server</span>}
                       <button className="quiet" type="button" disabled={busy || !data.management_enabled} onClick={() => discover(entry.id)}>{busy ? "Working…" : `Discover ${entry.id}`}</button>
                       {results[entry.id] && (
                         <div className="profile-result">
                           <DiscoveryResultView result={results[entry.id]} />
-                          {enrolling === entry.id ? (
-                            <EnrollForm result={results[entry.id]} busy={busy} allowPlan={data.management_enabled === true} onSubmit={enroll} onCancel={() => setEnrolling("")} />
-                          ) : (
-                            <button className="quiet" type="button" disabled={busy || !data.management_enabled} onClick={() => { setEnrolling(entry.id); setMessage(""); }}>Enroll this host</button>
-                          )}
+                          <EnrollmentAction result={results[entry.id]} busy={busy} managementEnabled={data.management_enabled === true} existingHosts={data.hosts}
+                            enrolling={enrolling === entry.id} onOpen={()=>{setEnrolling(entry.id);setMessage("");}} onSubmit={enroll} onCancel={()=>setEnrolling("")} />
                         </div>
                       )}
                     </li>
@@ -430,12 +595,14 @@ export function Servers({ data, readOnboarding, readUsage, refresh, readOverhead
         )}
         {message && <p role="status">{message}</p>}
       </div>
-      <Management data={data} refresh={refresh} hostRequest={policyTarget} />
+      <Management data={data} refresh={refresh} hostRequest={policyTarget} readHostLifecycle={readHostLifecycle} />
       {data.hosts.length === 0 ? (
         <p className="empty">No hosts configured in this ledger.</p>
       ) : (
         <div className="hosts">
-          {data.hosts.map((host) => <ServerCard key={host.id} host={host} readUsage={readUsage} onManage={data.management_enabled
+          {data.hosts.map((host) => <ServerCard key={host.id} host={host} readUsage={readUsage}
+            follow={followingHost === host.id} activeFollow={activeFollow}
+            onFollow={event => setFollowingHost(event.target.checked ? host.id : "")} onManage={data.management_enabled
             ? id => setPolicyTarget({ host: id })
             : undefined} />)}
         </div>

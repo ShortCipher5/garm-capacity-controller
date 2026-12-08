@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/hostpressurehistory"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
 )
 
@@ -42,13 +43,21 @@ type HostTelemetry struct {
 	Guests []incusapi.GuestTelemetry `json:"guests,omitempty"`
 }
 
+// HostPressureHistoryCapability advertises the manually requested endpoint,
+// not host enrollment, available measurements, or a placement decision.
+type HostPressureHistoryCapability struct {
+	Version int `json:"version"`
+}
+
 type Snapshot struct {
-	IncusReportedPools []ReportedPoolRow          `json:"incus_reported_pools,omitempty"`
-	WholeHosts         []HeadroomRow              `json:"whole_hosts,omitempty"`
-	Mode               string                     `json:"mode"`
-	ObservedAt         time.Time                  `json:"observed_at"`
-	Stock              *garmapi.DemandObservation `json:"stock,omitempty"`
-	Hosts              []HostTelemetry            `json:"hosts"`
+	IncusReportedPools    []ReportedPoolRow              `json:"incus_reported_pools,omitempty"`
+	WholeHosts            []HeadroomRow                  `json:"whole_hosts,omitempty"`
+	Mode                  string                         `json:"mode"`
+	ObservedAt            time.Time                      `json:"observed_at"`
+	Stock                 *garmapi.DemandObservation     `json:"stock,omitempty"`
+	Hosts                 []HostTelemetry                `json:"hosts"`
+	HostPressureHistory   *HostPressureHistoryCapability `json:"host_pressure_history,omitempty"`
+	HostPressurePlacement *PressurePlacementView         `json:"host_pressure_placement,omitempty"`
 }
 
 type source struct {
@@ -57,12 +66,15 @@ type source struct {
 }
 
 type Handler struct {
-	token         [32]byte
-	stock         StockSource
-	hosts         []source
-	busy          chan struct{}
-	whole         *HeadroomCache
-	reportedPools *ReportedPoolCache
+	token            [32]byte
+	stock            StockSource
+	hosts            []source
+	busy             chan struct{}
+	whole            *HeadroomCache
+	reportedPools    *ReportedPoolCache
+	encodePressure   func(context.Context, *json.Encoder, Snapshot) error
+	pressureHistory  hostpressurehistory.ActiveLookup
+	pressureAdvisory *pressureAdvisory
 }
 
 var hostID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,62}$`)
@@ -106,11 +118,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if r.URL.RequestURI() != Path {
+	advisory := h.pressureAdvisory != nil && r.URL.RequestURI() == PressureAdvisoryPath
+	history := h.pressureHistory != nil && r.URL.EscapedPath() == historyPath
+	if !history && !advisory && r.URL.RequestURI() != Path {
 		http.NotFound(w, r)
 		return
 	}
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodGet && !(advisory && r.Method == http.MethodPost) {
 		w.Header().Set("Allow", "GET")
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -125,11 +139,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	if advisory {
+		h.servePressureAdvisory(w, r)
+		return
+	}
+	var host string
+	if history {
+		var ok bool
+		host, ok = historyHost(r.URL.RawQuery)
+		if !ok {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+	}
 	select {
 	case h.busy <- struct{}{}:
 		defer func() { <-h.busy }()
 	default:
 		w.WriteHeader(http.StatusTooManyRequests)
+		return
+	}
+	if history {
+		h.servePressureHistory(w, r, host)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
@@ -156,9 +187,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.ObservedAt = time.Now().UTC()
 	s.WholeHosts = h.whole.snapshot(s.ObservedAt)
 	s.IncusReportedPools = h.reportedPools.snapshot(s.ObservedAt)
+	if h.pressureHistory != nil {
+		s.HostPressureHistory = &HostPressureHistoryCapability{Version: 1}
+	}
+	if a := h.pressureAdvisory; a != nil {
+		view := PressurePlacementView{Host: a.identity.Host, Reason: "authority_unavailable"}
+		if a.live.Err() == nil {
+			if status, err := a.policy.Status(ctx, time.Now()); err == nil && a.live.Err() == nil {
+				view.Reason, view.Revision = status.Status, status.Revision
+			}
+		}
+		s.HostPressurePlacement = &view
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if s.Stock == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
-	_ = json.NewEncoder(w).Encode(s)
+	enc := json.NewEncoder(w)
+	if h.encodePressure != nil {
+		_ = h.encodePressure(ctx, enc, s)
+		return
+	}
+	_ = enc.Encode(s)
 }

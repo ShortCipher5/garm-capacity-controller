@@ -16,6 +16,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeartifacts"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeenforcement"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeretained"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 )
 
@@ -42,9 +43,19 @@ DELETE FROM audit WHERE kind IN ('native_domain_enrolled','native_execution_boun
 
 func nativeExecutionFixture(t *testing.T, policyDigests ...string) nativeFixture {
 	t.Helper()
-	ctx := context.Background()
 	config := fixture(time.Now())
 	s := sqliteFixtureStore(t, config, false)
+	return nativeExecutionFixtureOnStore(t, config, s, policyDigests...)
+}
+
+func nativeExecutionFixtureOnStore(t *testing.T, config Config, s *SQLiteStore, policyDigests ...string) nativeFixture {
+	t.Helper()
+	return nativeExecutionFixtureOnStoreForController(t, config, s, "controller", policyDigests...)
+}
+
+func nativeExecutionFixtureOnStoreForController(t *testing.T, config Config, s *SQLiteStore, controller string, policyDigests ...string) nativeFixture {
+	t.Helper()
+	ctx := context.Background()
 	fence, bindings := bindingFixture(t, s)
 	var descriptor nativeidentity.Descriptor
 	var evidenceMu sync.Mutex
@@ -105,7 +116,29 @@ func nativeExecutionFixture(t *testing.T, policyDigests ...string) nativeFixture
 			json.NewEncoder(w).Encode(d)
 			return
 		}
-		if (strings.HasPrefix(r.URL.Path, "/v1/native/executions/") && strings.HasSuffix(r.URL.Path, "/journal")) || strings.HasPrefix(r.URL.Path, "/v1/native/retirement-operations/") || strings.HasPrefix(r.URL.Path, "/v1/native/operations/") || strings.HasPrefix(r.URL.Path, "/v1/native/quotas/") || strings.HasPrefix(r.URL.Path, "/v1/native/bootstraps/") {
+		if strings.HasPrefix(r.URL.Path, "/v1/native/retirement-operations/") && strings.HasSuffix(r.URL.Path, "/evidence") {
+			evidenceMu.Lock()
+			raw, ok := evidence[r.URL.Path]
+			evidenceMu.Unlock()
+			if !ok {
+				w.WriteHeader(404)
+				return
+			}
+			var d nativeretained.Descriptor
+			if json.Unmarshal(raw, &d) != nil {
+				w.WriteHeader(500)
+				return
+			}
+			now := time.Now().UTC()
+			d.Nonce = r.URL.Query().Get("nonce")
+			d.IssuedAt = now
+			d.NamespaceObservedAt = now
+			d.InstanceObservedAt = now
+			d.StorageObservedAt = now
+			json.NewEncoder(w).Encode(d)
+			return
+		}
+		if (strings.HasPrefix(r.URL.Path, "/v1/native/executions/") && strings.HasSuffix(r.URL.Path, "/journal")) || strings.HasPrefix(r.URL.Path, "/v1/native/retirement-operations/") || strings.HasPrefix(r.URL.Path, "/v1/native/operations/") || strings.HasPrefix(r.URL.Path, "/v1/native/quotas/") || strings.HasPrefix(r.URL.Path, "/v1/native/bootstraps/") || strings.HasPrefix(r.URL.Path, "/v1/native/identities/") {
 			evidenceMu.Lock()
 			raw, ok := evidence[r.URL.Path]
 			evidenceMu.Unlock()
@@ -114,6 +147,21 @@ func nativeExecutionFixture(t *testing.T, policyDigests ...string) nativeFixture
 			} else {
 				w.Write(raw)
 			}
+			return
+		}
+		if r.URL.Path == nativeidentity.OwnerEpochPath {
+			evidenceMu.Lock()
+			raw, ok := evidence[r.URL.Path]
+			evidenceMu.Unlock()
+			var record nativeidentity.OwnerEpochRecord
+			if !ok || json.Unmarshal(raw, &record) != nil {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			record.Challenge = r.Header.Get(nativeidentity.OwnerEpochChallengeHeader)
+			w.Header().Set(nativeidentity.OwnerEpochHeader, record.Incarnation)
+			w.Header().Set(nativeidentity.OwnerEpochScopeHeader, record.ScopeSHA256)
+			_ = json.NewEncoder(w).Encode(record)
 			return
 		}
 		if r.URL.Path != nativeidentity.Path {
@@ -147,7 +195,7 @@ func nativeExecutionFixture(t *testing.T, policyDigests ...string) nativeFixture
 	if e != nil {
 		t.Fatal(e)
 	}
-	spec := NativeDomainSpec{Controller: "controller", Host: "a", HostBindingSequence: bound.Sequence, DomainID: domain, PolicyDigest: descriptor.PolicyDigest, OwnerClientLeaf: descriptor.OwnerClientLeaf, OwnerServerLeaf: descriptor.OwnerServerLeaf}
+	spec := NativeDomainSpec{Controller: controller, Host: "a", HostBindingSequence: bound.Sequence, DomainID: domain, PolicyDigest: descriptor.PolicyDigest, OwnerClientLeaf: descriptor.OwnerClientLeaf, OwnerServerLeaf: descriptor.OwnerServerLeaf}
 	enrolled, e := s.EnrollNativeDomain(ctx, spec, observation)
 	if e != nil {
 		t.Fatal(e)

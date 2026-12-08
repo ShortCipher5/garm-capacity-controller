@@ -7,6 +7,19 @@ Production trackers [#53](https://github.com/ShortCipher5/garm-capacity-controll
 - Record main, reviewed head and merge SHA, checkout SHA from each job, and the model CI, disposable packaging, read-only admin UI and pinned GARM compatibility results. Repeat affected review and all four workflows on a new integrated candidate when the base or tested tree changes.
 - Record the installed controller, unmodified GARM, provider, runner and backend artifacts with digests and source revisions. Identify the permitted repository pools, provider routes, backend projects and qualified resource profiles. Document the other create, restart and settings paths and how each is independently excluded or held to the same boundary. Keep synthetic fixtures, public source findings and installed-stack evidence labeled in the report.
 - Capture the initial held CPU, RAM, runner and applicable storage commitments, with pending and unknown operations separately counted. Use only sanitized references and resource totals in the report. Keep runner and job records private, and keep GitHub assignment and GARM lifecycle in place.
+- With controller writes off, checking a capped, preconfigured stock pool
+  without launching a runner or dispatching a job can verify its declared cap,
+  labels, and route only. Record such checks and simulated results as
+  diagnostics, not installed proof of shared-budget enforcement, job execution,
+  or physical slot reuse. To qualify a capability that runs jobs, verify the
+  exact installed runner and that its actual runtime is supported on the target
+  platform, and collect positive evidence from that installation for that
+  capability. For example, Actions Runner v2.338.2 builds a self-contained
+  [.NET 8 Listener](https://github.com/actions/runner/blob/d1eb12d4b115c301201de27d667284e1a80f2ab5/src/Runner.Listener/Runner.Listener.csproj#L3-L8)
+  and [.NET 8 Worker](https://github.com/actions/runner/blob/d1eb12d4b115c301201de27d667284e1a80f2ab5/src/Runner.Worker/Runner.Worker.csproj#L3-L8);
+  [Microsoft lists .NET 8 as out of support](https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core#out-of-support-versions).
+  Successful package restore, artifact provenance, or a newer host SDK does not
+  qualify that bundled runtime.
 
 ## Shared admission under competing demand
 

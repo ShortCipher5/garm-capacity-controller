@@ -53,4 +53,35 @@ func TestExplicitStockPluginUsesSeparateCreateRoute(t *testing.T) {
 	if run(context.Background(), environment(env), strings.NewReader("{}"), &out) != 1 || calls != 1 {
 		t.Fatal("stock mode allowed prepared command")
 	}
+
+	env["GARM_COMMAND"] = "DeleteInstance"
+	env["GARM_INSTANCE_ID"] = "r"
+	out.Reset()
+	var diagnostic bytes.Buffer
+	getenv := func(k string) string {
+		if k == "GARM_POOL_ID" || k == "GARM_INSTANCE_ID" {
+			t.Fatal("held stock retirement inspected a pool or runner selector")
+		}
+		return env[k]
+	}
+	// With valid credentials and a reachable local route, any legacy fallback
+	// would be visible to the recorder. The held reply is not success/not-found.
+	if exit := runWithDiagnostics(t.Context(), getenv, strings.NewReader(""), &out, &diagnostic); exit != 1 ||
+		out.Len() != 0 || calls != 1 || diagnostic.String() != "stock runner retirement held: original incarnation and teardown proof unavailable\n" {
+		t.Fatal("stock retirement did not hold before legacy transport", exit, calls)
+	}
+	// The same specific refusal with missing credential files shows that
+	// the refusal precedes TLS loading, not just the first HTTP request.
+	config.TLS = securefiles.TLSFiles{}
+	config.StockTLS = &config.TLS
+	raw, e = json.Marshal(config)
+	if e != nil {
+		t.Fatal(e)
+	}
+	env["GARM_PROVIDER_CONFIG_FILE"] = write("invalid-credentials", raw)
+	diagnostic.Reset()
+	if exit := runWithDiagnostics(t.Context(), getenv, strings.NewReader(""), &out, &diagnostic); exit != 1 ||
+		out.Len() != 0 || calls != 1 || diagnostic.String() != "stock runner retirement held: original incarnation and teardown proof unavailable\n" {
+		t.Fatal("stock retirement did not hold before credential loading", exit, calls)
+	}
 }

@@ -110,7 +110,11 @@ func (c *Client) canonicalOrigin() (string, error) {
 // proxy aliases with unrelated front keys. Direct daemon HTTPS is the only
 // qualified topology. A compromised server/admin can lie; this is not attestation.
 func (c *Client) PhysicalIdentity(ctx context.Context) (PhysicalServerIdentity, error) {
-	response, err := c.request(ctx, http.MethodGet, "/1.0", nil, nil)
+	return c.physicalIdentityBeforeSource(ctx, nil)
+}
+
+func (c *Client) physicalIdentityBeforeSource(ctx context.Context, beforeSource func() bool) (PhysicalServerIdentity, error) {
+	response, err := c.requestBeforeSource(ctx, http.MethodGet, "/1.0", nil, nil, beforeSource)
 	if err != nil {
 		return PhysicalServerIdentity{}, err
 	}

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeprepare"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeprovision"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 	"golang.org/x/crypto/ssh"
 	"net/http/httptest"
 	"os"
@@ -18,12 +19,7 @@ import (
 
 func preparationFixture(t *testing.T) *nativeprovision.Service {
 	t.Helper()
-	cwd, _ := os.Getwd()
-	dir, e := os.MkdirTemp(cwd, ".preparation-test-")
-	if e != nil {
-		t.Fatal(e)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
+	dir := testsupport.ProtectedTempDir(t)
 	bundleDir := filepath.Join(dir, "bundle")
 	journal := filepath.Join(dir, "journal")
 	os.Mkdir(bundleDir, 0700)
