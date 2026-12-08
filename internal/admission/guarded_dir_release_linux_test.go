@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -132,5 +134,27 @@ func TestDirAtomicReleaseKeepsOneSharedSlotUntilExactProof(t *testing.T) {
 	state, err := s.ReadSnapshot(t.Context())
 	if err != nil || state.Allocated.Global.Runners != 1 || state.Allocated.Pools[poolB].Runners != 1 {
 		t.Fatal("repeat release consumed the successor", err)
+	}
+}
+
+func TestDirGrantCannotFallBackToLegacyStockPlacement(t *testing.T) {
+	store := placementFixture(t)
+	request := placementRequest("dir-affinity")
+	grant := issueStockTestGrant(t, store, request.Execution.Name)
+	if err := store.transaction(t.Context(), func(tx *sql.Tx) error {
+		if err := initGuardedDirCatalog(tx); err != nil {
+			return err
+		}
+		_, err := tx.Exec("INSERT INTO guarded_dir_grant_links VALUES(?,?,?)", grant.ID, strings.Repeat("a", 64), request.Key)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AdmitStockProviderPlacement(t.Context(), request, stockAuthority(), stockDigest()); !errors.Is(err, ErrGuardedDirLifecycle) {
+		t.Fatalf("legacy stock path did not refuse the dir grant: %v", err)
+	}
+	state, err := store.ReadBrokerGrantState(t.Context())
+	if err != nil || len(state.Grants) != 1 || state.Grants[0].State != "unused" || len(state.Reservations) != 0 {
+		t.Fatalf("dir grant or reservation changed on refusal: %+v %v", state.Grants, err)
 	}
 }
