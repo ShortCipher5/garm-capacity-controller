@@ -92,6 +92,34 @@ func validDirRetirementTime(completed, observed, expires, now time.Time) bool {
 		!observed.Before(completed) && !now.Before(observed) && now.Before(expires) && expires.Sub(observed) <= 10*time.Second
 }
 
+// VerifyDirProcessRetirement checks the native owner's half before the storage
+// custodian attempts retirement. The canonical writer still joins this with
+// the independently retained storage result before releasing any charge.
+func VerifyDirProcessRetirement(raw []byte, original DirIncarnation, trust DirRetirementTrust, now time.Time) (DirProcessRetirement, error) {
+	var none DirProcessRetirement
+	if !original.Valid() || now.IsZero() || !dirDigest(trust.Challenge) || !dirDigest(trust.DeleteClaim) ||
+		!dirUUID(trust.DeleteID) || len(raw) == 0 || len(raw) > 4096 {
+		return none, ErrDirCustody
+	}
+	var owner DirProcessRetirementEnvelope
+	if json.Unmarshal(raw, &owner) != nil {
+		return none, ErrDirCustody
+	}
+	canonical, err := json.Marshal(owner)
+	o := owner.Statement
+	if err != nil || !bytes.Equal(raw, canonical) ||
+		!validDirSignature(DirProcessRetirementVersion+"\x00", owner.Signature, o, trust.OwnerKey) ||
+		o.Version != DirProcessRetirementVersion || o.StorageBackend != DirStorageBackend || o.OriginalSHA256 != original.Digest() ||
+		o.Challenge != trust.Challenge || o.DeleteClaim != trust.DeleteClaim || o.DeleteOperation != trust.DeleteID ||
+		trust.DeleteID == original.PreStart.CreateOperation || trust.DeleteID == original.StartOperation ||
+		o.DeleteOutcome != "succeeded" || o.ResourceID != original.PreStart.ResourceID || !o.CgroupRemoved || !o.NamespaceEnded ||
+		o.CgroupInode != original.CgroupInode || o.PIDNamespaceInode != original.PIDNamespaceInode || !dirDigest(o.TerminalRecord) ||
+		!validDirRetirementTime(o.CompletedAt, o.ObservedAt, o.ExpiresAt, now) {
+		return none, ErrDirCustody
+	}
+	return o, nil
+}
+
 // VerifyDirRetirement joins exact process and storage evidence under the same
 // original and current retained checkpoint. The opaque result is only the
 // proof input to an atomic release transaction. It does not release a charge.
@@ -102,31 +130,21 @@ func VerifyDirRetirement(ownerRaw, storageRaw []byte, original DirIncarnation, t
 		len(ownerRaw) == 0 || len(ownerRaw) > 4096 || len(storageRaw) == 0 || len(storageRaw) > 4096 {
 		return none, ErrDirCustody
 	}
-	var owner DirProcessRetirementEnvelope
+	o, err := VerifyDirProcessRetirement(ownerRaw, original, trust, now)
 	var storage DirStorageRetirementEnvelope
-	if json.Unmarshal(ownerRaw, &owner) != nil || json.Unmarshal(storageRaw, &storage) != nil {
+	if err != nil || json.Unmarshal(storageRaw, &storage) != nil {
 		return none, ErrDirCustody
 	}
-	op, opErr := json.Marshal(owner)
 	st, stErr := json.Marshal(storage)
-	if opErr != nil || stErr != nil || !bytes.Equal(ownerRaw, op) || !bytes.Equal(storageRaw, st) ||
-		!validDirSignature(DirProcessRetirementVersion+"\x00", owner.Signature, owner.Statement, trust.OwnerKey) ||
-		!validDirSignature(DirStorageRetirementVersion+"\x00", storage.Signature, storage.Statement, trust.CustodianKey) {
-		return none, ErrDirCustody
-	}
-	o, s, a := owner.Statement, storage.Statement, original.PreStart.Allocation
+	s, a := storage.Statement, original.PreStart.Allocation
 	id := original.Digest()
-	if o.Version != DirProcessRetirementVersion || s.Version != DirStorageRetirementVersion ||
-		o.StorageBackend != DirStorageBackend || s.StorageBackend != DirStorageBackend || o.OriginalSHA256 != id || s.OriginalSHA256 != id ||
+	if stErr != nil || !bytes.Equal(storageRaw, st) ||
+		!validDirSignature(DirStorageRetirementVersion+"\x00", storage.Signature, s, trust.CustodianKey) ||
+		s.Version != DirStorageRetirementVersion || s.StorageBackend != DirStorageBackend || s.OriginalSHA256 != id ||
 		s.AllocationSHA256 != a.Digest() || s.CheckpointSHA256 != trust.CheckpointSHA256 || s.CheckpointEpoch != trust.CheckpointEpoch ||
-		o.Challenge != trust.Challenge || s.Challenge != trust.Challenge || o.DeleteClaim != trust.DeleteClaim || s.DeleteClaim != trust.DeleteClaim ||
-		o.DeleteOperation != trust.DeleteID || s.DeleteOperation != trust.DeleteID || trust.DeleteID == original.PreStart.CreateOperation ||
-		trust.DeleteID == original.StartOperation || o.DeleteOutcome != "succeeded" || o.ResourceID != original.PreStart.ResourceID ||
-		!o.CgroupRemoved || !o.NamespaceEnded || o.CgroupInode != original.CgroupInode || o.PIDNamespaceInode != original.PIDNamespaceInode ||
+		s.Challenge != trust.Challenge || s.DeleteClaim != trust.DeleteClaim || s.DeleteOperation != trust.DeleteID ||
 		s.LoopIndex != a.LoopIndex || s.OriginalDiskSeq != a.DiskSequence || s.LoopResult != DirLoopWithdrawn || s.BackingResult != DirBackingRetired ||
-		!dirDigest(o.TerminalRecord) || !dirDigest(s.TerminalRecord) ||
-		!validDirRetirementTime(o.CompletedAt, o.ObservedAt, o.ExpiresAt, now) ||
-		!validDirRetirementTime(s.CompletedAt, s.ObservedAt, s.ExpiresAt, now) || s.CompletedAt.Before(o.CompletedAt) {
+		!dirDigest(s.TerminalRecord) || !validDirRetirementTime(s.CompletedAt, s.ObservedAt, s.ExpiresAt, now) || s.CompletedAt.Before(o.CompletedAt) {
 		return none, ErrDirCustody
 	}
 	observed, expires := o.ObservedAt, o.ExpiresAt
