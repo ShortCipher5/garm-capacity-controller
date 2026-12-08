@@ -71,12 +71,17 @@ func TestInstalledPressureMatchesWriterScopeAndPhysicalRoute(t *testing.T) {
 	}
 	cohorts := []observerPressureCohort{{host: "site", monitoring: enrolledmonitoring.OptIn{
 		Enrollment: enrolledmonitoring.Enrollment{
-			HostID: "site", ConnectionRevision: 4, OriginSHA256: pin, ScopeSHA256: pin, DaemonSPKISHA256: pin,
+			HostID: "site", ConnectionRevision: 13, OriginSHA256: pin, ScopeSHA256: pin, DaemonSPKISHA256: pin,
 		},
 	}}}
 	if !roster.matches(cohorts) {
-		t.Fatal("same original physical route refused")
+		t.Fatal("same original physical route refused across independent revision counters")
 	}
+	cohorts[0].monitoring.Enrollment.ConnectionRevision = 0
+	if roster.matches(cohorts) {
+		t.Fatal("missing connection revision was accepted")
+	}
+	cohorts[0].monitoring.Enrollment.ConnectionRevision = 13
 	cohorts[0].monitoring.Enrollment.DaemonSPKISHA256 = strings.Repeat("e", 64)
 	if roster.matches(cohorts) {
 		t.Fatal("a same-name replacement daemon inherited the signed roster")
