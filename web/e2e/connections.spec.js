@@ -39,6 +39,7 @@ test("connected discovery shows exact reviewed capability and only sends a disab
     return route.fulfill({status:201,json:{}});
   });
   await page.goto("/");
+  const liveOverview = page.waitForResponse(response=>new URL(response.url()).pathname==="/admin/api/v1/overview");
   await page.getByLabel("Admin read token",{exact:true}).fill(read);
   await page.getByRole("button",{name:"Connect read-only",exact:true}).click();
   await page.getByRole("link",{name:"Servers",exact:true}).click();
@@ -82,4 +83,20 @@ test("connected discovery shows exact reviewed capability and only sends a disab
   await expect(discovery.getByText(/enrolled using the reviewed discovery snapshot/)).toBeVisible();
   expect(requests).toEqual([{name:"connected-fixture", mode:"disabled", review,
     budget:{cpu_millis:2000,ram_mib:4096,disk_mib:10000,runners:1}}]);
+
+  const overview = await (await liveOverview).json();
+  const host = overview.hosts[0];
+  const budget = {cpu_millis:2000,ram_mib:4096,disk_mib:10000,runners:1};
+  await page.route("**/admin/api/v1/overview",route=>route.fulfill({json:{...overview,
+    hosts:overview.hosts.map(entry=>entry.id===host.id?{...entry,mode:"disabled",budget}:entry)}}));
+  await page.getByRole("button",{name:"Refresh snapshot",exact:true}).click();
+  review.id="22222222-2222-4222-8222-222222222222";
+  await discover();
+  await enroll.click();
+  await discovery.getByLabel("Enrollment target").selectOption(host.id);
+  await expect(discovery.getByLabel("New host name")).toHaveCount(0);
+  await discovery.getByLabel("Enrollment management token").fill(write);
+  await discovery.getByRole("button",{name:"Re-enroll host",exact:true}).click();
+  await expect(discovery.getByText(/re-enrolled using the reviewed discovery snapshot/)).toBeVisible();
+  expect(requests[1]).toEqual({name:host.id,mode:"disabled",review,budget});
 });
