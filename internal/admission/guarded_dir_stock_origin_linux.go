@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
 )
 
@@ -57,9 +58,12 @@ type GuardedDirStockOrigin struct {
 	StockSource   string                 `json:"stock_source"`
 	StockInstance string                 `json:"stock_instance"`
 	Runner        stockjit.Record        `json:"runner"`
+	CreateSHA     string                 `json:"create_sha256,omitempty"`
+	BootstrapSHA  string                 `json:"bootstrap_sha256,omitempty"`
 }
 
-func dirStockCreateOrigin(request PlacementRequest, provenance stockProviderOrigin, pin GuardedDirRoute, source stockjit.ProtectedBootstrap) (GuardedDirStockOrigin, error) {
+func dirStockCreateOrigin(request PlacementRequest, provenance stockProviderOrigin, pin GuardedDirRoute,
+	source stockjit.ProtectedBootstrap, policy nativeapi.Policy) (GuardedDirStockOrigin, error) {
 	a := pin.Allocation
 	if !a.Staged() || !source.Valid() || !source.Instance().Valid() || request.Key == a.RequestKey {
 		return GuardedDirStockOrigin{}, ErrGuardedDirLifecycle
@@ -72,10 +76,23 @@ func dirStockCreateOrigin(request PlacementRequest, provenance stockProviderOrig
 		!nonZeroDigest(source.Instance().SourceIdentity()) || !nonZeroDigest(provenance.CommandDigest) {
 		return GuardedDirStockOrigin{}, ErrGuardedDirLifecycle
 	}
+	e, r := request.Execution, request.Resources
+	prepared, err := nativeapi.PrepareGuardedDir(policy, a, nativeapi.Allocation{
+		Controller: e.Controller, Host: a.Host, Pool: request.Pool, Name: e.Name, RequestKey: request.Key,
+		CPU: r.CPU, RAM: r.RAM, Disk: r.Disk, Runners: r.Runners, Flavor: e.Flavor, Image: e.Image,
+		Fingerprint: e.Fingerprint, Type: e.Type, Arch: e.Arch, Profiles: e.Profiles,
+	}, source.Payload())
+	if err != nil {
+		return GuardedDirStockOrigin{}, ErrGuardedDirLifecycle
+	}
+	create, err := nativeapi.GuardedDirAction(prepared, "create")
+	if err != nil {
+		return GuardedDirStockOrigin{}, ErrGuardedDirLifecycle
+	}
 	return GuardedDirStockOrigin{
 		RequestKey: request.Key, AllocationSHA: a.Digest(), Authority: provenance.Authority,
 		CommandDigest: provenance.CommandDigest, StockSource: source.Instance().SourceIdentity(),
-		StockInstance: instance.ID, Runner: runner,
+		StockInstance: instance.ID, Runner: runner, CreateSHA: create.Digest(), BootstrapSHA: evidenceDigest([]byte(source.Payload())),
 	}, nil
 }
 

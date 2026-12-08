@@ -240,12 +240,23 @@ func (c *GuardedDirClient) Prepare(a Allocation, userData string) (Prepared, err
 	if c == nil || c.transport == nil {
 		return Prepared{}, ErrPolicy
 	}
-	original := c.daemon.Allocation
-	if a.RequestKey != original.RequestKey || a.Pool != original.GARMPoolID ||
+	return PrepareGuardedDir(c.transport.policy, c.daemon.Allocation, a, userData)
+}
+
+// PrepareGuardedDir computes the exact same body at the writer and owner.
+// Staged CREATEs carry only the allocation marker and keep JIT files in memory.
+func PrepareGuardedDir(policy Policy, original nativeidentity.DirAllocation, a Allocation, userData string) (Prepared, error) {
+	expected := original.RequestKey
+	if original.Staged() {
+		expected = nativeidentity.Fingerprint([]byte(a.Controller + "\x00" + a.Pool + "\x00" + a.Name))
+	}
+	if !original.Valid() || policy.spec.Version != GuardedDirPolicyVersion || policy.Digest() != original.PolicyDigest ||
+		policy.DomainID() != original.DomainID || policy.Host() != original.Host || policy.Controller() != original.Controller ||
+		a.RequestKey != expected || a.Pool != original.GARMPoolID || policy.spec.Pools[a.Pool].StoragePool != original.NativePool ||
 		a.Disk <= 0 || a.Disk > (1<<50)/(1<<20) || uint64(a.Disk)*(1<<20) < original.AllocatedBytes {
 		return Prepared{}, ErrPolicy
 	}
-	p, err := c.transport.policy.Compile(a, userData)
+	p, err := policy.Compile(a, userData)
 	if err != nil {
 		return Prepared{}, err
 	}
@@ -255,6 +266,10 @@ func (c *GuardedDirClient) Prepare(a Allocation, userData string) (Prepared, err
 		return Prepared{}, ErrPolicy
 	}
 	config["user.garm-capacity.dir-allocation"] = original.Digest()
+	if original.Staged() {
+		delete(config, "user.user-data")
+		p.stagedBootstrap = userData
+	}
 	body["config"], _ = json.Marshal(config)
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -307,7 +322,11 @@ func (r DirNativeResult) Outcome() string     { return r.operation.Outcome() }
 func (r DirNativeResult) Phase() string       { return r.phase }
 
 func (c *GuardedDirClient) exactPrepared(p Prepared) bool {
-	recompiled, err := c.Prepare(p.allocation, preparedUserData(p))
+	userData := p.stagedBootstrap
+	if !c.daemon.Allocation.Staged() {
+		userData = preparedUserData(p)
+	}
+	recompiled, err := c.Prepare(p.allocation, userData)
 	return err == nil && recompiled.digest == p.digest && recompiled.body == p.body
 }
 
@@ -320,6 +339,11 @@ func (c *GuardedDirClient) SubmitGuardedDir(ctx context.Context, p Prepared, act
 		return DirNativeResult{}, ErrNative
 	}
 	a := c.daemon.Allocation
+	// Staged runners need a separately claimed protected bootstrap before any
+	// START. This path may prepare a stopped original while that phase is held.
+	if a.Staged() && action.phase != "create" {
+		return DirNativeResult{}, ErrNative
+	}
 	computed, err := GuardedDirAction(p, action.phase)
 	if err != nil || computed.digest != action.digest || c.scope(ctx) != nil {
 		return DirNativeResult{}, ErrNative

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
 )
@@ -191,11 +192,11 @@ func (s *SQLiteStore) ActiveAdmitGuardedDirStockPlacement(ctx context.Context, e
 // ActiveAdmitStagedDirStockCreate joins the original provider command and JIT
 // registration to an independently staged allocation while consuming its grant.
 func (s *SQLiteStore) ActiveAdmitStagedDirStockCreate(ctx context.Context, env Tier1WriterEnvelope, request PlacementRequest,
-	authority StockProviderAuthority, digest string, pin GuardedDirRoute, source stockjit.ProtectedBootstrap,
+	authority StockProviderAuthority, digest string, pin GuardedDirRoute, source stockjit.ProtectedBootstrap, policy nativeapi.Policy,
 	owner nativeidentity.OwnerEpochObservation, lease nativeidentity.DirCustodyLease, sample nativeidentity.DirHeadroomEvidence,
 	pressure ...*Tier1PlacementPressure) (ExecutionPlan, bool, int64, error) {
 	origin := stockProviderOrigin{Authority: authority, CommandDigest: digest}
-	stock, err := dirStockCreateOrigin(request, origin, pin, source)
+	stock, err := dirStockCreateOrigin(request, origin, pin, source, policy)
 	if err != nil {
 		return ExecutionPlan{}, false, 0, err
 	}
@@ -203,6 +204,8 @@ func (s *SQLiteStore) ActiveAdmitStagedDirStockCreate(ctx context.Context, env T
 	// Observation times and renewable bootstrap credentials are never inputs.
 	identity := stock
 	identity.Runner.ObservedAt = time.Time{}
+	identity.CreateSHA = ""
+	identity.BootstrapSHA = ""
 	raw, err := json.Marshal([]any{env.RequestDigest, identity})
 	if err != nil || !nonZeroDigest(env.RequestDigest) {
 		return ExecutionPlan{}, false, 0, ErrGuardedDirLifecycle
@@ -356,9 +359,7 @@ type GuardedDirLifecycleReport struct {
 }
 
 func (s *SQLiteStore) ActiveRecordGuardedDirLifecycle(ctx context.Context, env Tier1WriterEnvelope, pin GuardedDirRoute, in GuardedDirLifecycleReport) (bool, int64, error) {
-	// The staged route needs writer-issued phase claims before owner reports
-	// can become lifecycle evidence.
-	if env.Role != Tier1RoleOwner || !pin.Valid() || pin.Allocation.Staged() {
+	if env.Role != Tier1RoleOwner || !pin.Valid() {
 		return false, 0, ErrGuardedDirLifecycle
 	}
 	env.OpKind = "record_guarded_dir_lifecycle"
@@ -367,8 +368,15 @@ func (s *SQLiteStore) ActiveRecordGuardedDirLifecycle(ctx context.Context, env T
 		if !guardedDirRouteMatches(act, pin, env.CallerFingerprint, nil) {
 			return nil, ErrGuardedDirLifecycle
 		}
-		if _, err := guardedDirCharge(tx, pin, auth.Generation); err != nil {
+		req, err := guardedDirCharge(tx, pin, auth.Generation)
+		if err != nil {
 			return nil, ErrGuardedDirLifecycle
+		}
+		if a.Staged() {
+			if err := recordStagedDirPreStart(tx, pin, req, in); err != nil {
+				return nil, err
+			}
+			return []byte("{}"), sqliteAudit(tx, "dir_original_lifecycle_recorded", req.Key, s.now())
 		}
 		if _, err := releaseRecord(tx, a.RequestKey); !errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrGuardedDirLifecycle

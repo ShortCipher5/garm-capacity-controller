@@ -90,3 +90,7 @@ func validDirSignature(domain, encoded string, statement any, key ed25519.Public
 func (l DirCustodyLease) SignedBy(key ed25519.PublicKey) bool {
 	return l.statement.Version == DirLeaseVersion && len(key) == ed25519.PublicKeySize && bytes.Equal(l.signer[:], key)
 }
+
+func (l DirCustodyLease) MatchesChallenge(challenge string) bool {
+	return dirDigest(challenge) && l.statement.Version == DirLeaseVersion && l.statement.Challenge == challenge
+}

@@ -120,7 +120,8 @@ func (p Policy) Host() string       { return p.spec.Host }
 // that a live image or boot environment has been independently qualified.
 func (p Policy) ProtectedImage(pool string) (protectedboot.ImageDescriptor, bool) {
 	v, ok := p.spec.Pools[pool]
-	if !ok || (p.spec.Version != ProtectedPolicyVersion && p.spec.Version != EgressPolicyVersion && p.spec.Version != PartitionPolicyVersion) || v.ProtectedImage == nil {
+	if !ok || (p.spec.Version != ProtectedPolicyVersion && p.spec.Version != EgressPolicyVersion &&
+		p.spec.Version != PartitionPolicyVersion && p.spec.Version != GuardedDirPolicyVersion) || v.ProtectedImage == nil {
 		return protectedboot.ImageDescriptor{}, false
 	}
 	return protectedboot.CloneDescriptor(*v.ProtectedImage), true
@@ -139,11 +140,12 @@ type Allocation struct {
 	Profiles                                 []string
 }
 type Prepared struct {
-	body       string
-	digest     string
-	name       string
-	pool       Pool
-	allocation Allocation
+	body            string
+	digest          string
+	name            string
+	pool            Pool
+	allocation      Allocation
+	stagedBootstrap string
 }
 
 func (p Prepared) Body() []byte   { return []byte(p.body) }

@@ -112,14 +112,14 @@ func TestStagedDirGrantBindsAuthenticStockCreate(t *testing.T) {
 	if _, _, _, err := store.ActiveAdmitGuardedDirStockPlacement(ctx, createEnv, request, f.authA, command, pin, owner, lease, headroom); !errors.Is(err, admission.ErrGuardedDirLifecycle) {
 		t.Fatalf("staged grant accepted unbound placement: %v", err)
 	}
-	if _, _, _, err := store.ActiveAdmitStagedDirStockCreate(ctx, createEnv, request, f.authA, command, pin, stockjit.ProtectedBootstrap{}, owner, lease, headroom); !errors.Is(err, admission.ErrGuardedDirLifecycle) {
+	if _, _, _, err := store.ActiveAdmitStagedDirStockCreate(ctx, createEnv, request, f.authA, command, pin, stockjit.ProtectedBootstrap{}, f.lifecycleOwner.Policy, owner, lease, headroom); !errors.Is(err, admission.ErrGuardedDirLifecycle) {
 		t.Fatalf("staged grant accepted unverified stock identity: %v", err)
 	}
-	plan, replay, sequence, err := store.ActiveAdmitStagedDirStockCreate(ctx, createEnv, request, f.authA, command, pin, source, owner, lease, headroom)
+	plan, replay, sequence, err := store.ActiveAdmitStagedDirStockCreate(ctx, createEnv, request, f.authA, command, pin, source, f.lifecycleOwner.Policy, owner, lease, headroom)
 	if err != nil || replay || plan.Request.Key != request.Key {
 		t.Fatalf("staged admission failed: replay=%v error=%v", replay, err)
 	}
-	_, replay, replaySequence, err := store.ActiveAdmitStagedDirStockCreate(ctx, createEnv, request, f.authA, command, pin, source, owner, lease, headroom)
+	_, replay, replaySequence, err := store.ActiveAdmitStagedDirStockCreate(ctx, createEnv, request, f.authA, command, pin, source, f.lifecycleOwner.Policy, owner, lease, headroom)
 	if err != nil || !replay || replaySequence != sequence {
 		t.Fatalf("staged admission replay changed the operation: %v", err)
 	}
@@ -127,5 +127,50 @@ func TestStagedDirGrantBindsAuthenticStockCreate(t *testing.T) {
 	if err != nil || len(out.Reservations) != 1 || out.Allocated.Global.Runners != 1 || len(out.Grants) != 1 ||
 		out.Grants[0].State != "consumed" || out.Grants[0].RequestKey != request.Key {
 		t.Fatalf("canonical reservation and grant must commit together: grants=%+v charges=%+v err=%v", out.Grants, out.Allocated.Global, err)
+	}
+	writer := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{8}, ed25519.SeedSize))
+	ownerLeaf := active.Spec.Owners[0].OwnerClientLeaf
+	if _, err := store.AuthorizeGuardedDirCreate(ctx, pin, 1, ownerLeaf, strings.Repeat("a", 64), owner, lease, headroom, writer); err == nil {
+		t.Fatal("CREATE claim accepted a different custody challenge")
+	}
+	if _, err := store.AuthorizeGuardedDirCreate(ctx, pin, 2, ownerLeaf, challenge, owner, lease, headroom, writer); err == nil {
+		t.Fatal("CREATE claim accepted a stale writer generation")
+	}
+	claim, err := store.AuthorizeGuardedDirCreate(ctx, pin, 1, ownerLeaf, challenge, owner, lease, headroom, writer)
+	if err != nil || claim.RequestKey != request.Key || claim.NativeName != boot.Name {
+		t.Fatalf("could not issue exact stopped CREATE: %v", err)
+	}
+	again, err := store.AuthorizeGuardedDirCreate(ctx, pin, 1, ownerLeaf, challenge, owner, lease, headroom, writer)
+	if err != nil || again.ParentClaim != claim.ParentClaim || again.Authority.Statement.ClaimSHA256 != claim.Authority.Statement.ClaimSHA256 {
+		t.Fatalf("lost CREATE claim response minted a new claim: %v", err)
+	}
+	raw, err = json.Marshal(claim.Authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statement := claim.Authority.Statement
+	verified, err := nativeidentity.VerifyDirWriteAuthorization(raw, writer.Public().(ed25519.PublicKey), challenge, time.Now())
+	if err != nil || !verified.IndependentOf(lease) || !verified.Permits("create", allocation.Digest(), statement.ClaimSHA256,
+		statement.DispatchSHA256, headroom.Digest(), "", "", time.Now()) {
+		t.Fatalf("signed claim failed verification: %v", err)
+	}
+	root := allocation.SourceDirectory
+	root.Inode++
+	pre := nativeidentity.DirPreStart{
+		Allocation: allocation, NativeName: claim.NativeName, ParentClaim: claim.ParentClaim,
+		CreateClaim: statement.ClaimSHA256, CreateOperation: f.repoB, ResourceID: f.poolB, Root: root,
+	}
+	recordEnv := admission.Tier1WriterEnvelope{OperationID: strings.Repeat("8", 64), Generation: 1,
+		Role: admission.Tier1RoleOwner, CallerFingerprint: ownerLeaf, RequestDigest: strings.Repeat("7", 64)}
+	wrong := pre
+	wrong.NativeName = "runner-replacement"
+	if _, _, err := store.ActiveRecordGuardedDirLifecycle(ctx, recordEnv, pin, admission.GuardedDirLifecycleReport{PreStart: &wrong}); err == nil {
+		t.Fatal("staged original accepted a replacement CREATE result")
+	}
+	if _, _, err := store.ActiveRecordGuardedDirLifecycle(ctx, recordEnv, pin, admission.GuardedDirLifecycleReport{PreStart: &pre}); err != nil {
+		t.Fatalf("original CREATE result refused: %v", err)
+	}
+	if _, err := store.AuthorizeGuardedDirCreate(ctx, pin, 1, ownerLeaf, challenge, owner, lease, headroom, writer); err == nil {
+		t.Fatal("writer reauthorized CREATE after retaining the original stopped instance")
 	}
 }

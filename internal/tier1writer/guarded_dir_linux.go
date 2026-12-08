@@ -20,11 +20,12 @@ import (
 )
 
 const (
-	RouteGuardedDirGrant    = "/v1/tier1/dir/grant"
-	RouteGuardedDirAdmit    = "/v1/tier1/dir/admit"
-	RouteGuardedDirRecord   = "/v1/tier1/dir/record"
-	RouteGuardedDirRetained = "/v1/tier1/dir/retained-delete"
-	RouteGuardedDirRelease  = "/v1/tier1/dir/release"
+	RouteGuardedDirGrant       = "/v1/tier1/dir/grant"
+	RouteGuardedDirAdmit       = "/v1/tier1/dir/admit"
+	RouteGuardedDirCreateClaim = "/v1/tier1/dir/create-claim"
+	RouteGuardedDirRecord      = "/v1/tier1/dir/record"
+	RouteGuardedDirRetained    = "/v1/tier1/dir/retained-delete"
+	RouteGuardedDirRelease     = "/v1/tier1/dir/release"
 )
 
 type GuardedDirWriterEnrollment struct {
@@ -33,6 +34,7 @@ type GuardedDirWriterEnrollment struct {
 	Reader        *dircustody.Client
 	OwnerEndpoint string
 	OwnerTLS      *tls.Config
+	CreateSigner  ed25519.PrivateKey
 	ObservePool   func(context.Context, admission.StockProviderAuthority) (stockidentity.Observation, error)
 	owner         nativeidentity.Configuration
 }
@@ -53,6 +55,17 @@ type GuardedDirRecordRequest struct {
 	MutationHeader
 	RequestKey string                              `json:"request_key"`
 	Report     admission.GuardedDirLifecycleReport `json:"report"`
+}
+
+type GuardedDirCreateClaimRequest struct {
+	Generation   uint64                  `json:"generation"`
+	RequestKey   string                  `json:"request_key"`
+	LeaseRequest dircustody.LeaseRequest `json:"lease_request"`
+}
+
+type GuardedDirCreateClaimResponse struct {
+	Claim   admission.GuardedDirCreateClaim `json:"claim"`
+	Storage dircustody.LeaseReply           `json:"storage"`
 }
 
 type GuardedDirRetainedDeleteRequest struct {
@@ -88,6 +101,15 @@ func (s *Server) AttachGuardedDirWriter(ctx context.Context, entries []GuardedDi
 		if !ok || entry.Lease == nil || entry.Reader == nil || entry.ObservePool == nil || scopes[a.RequestKey].Lease != nil {
 			return ErrUnavailable
 		}
+		if len(entry.CreateSigner) != 0 {
+			if !a.Staged() || len(entry.CreateSigner) != ed25519.PrivateKeySize {
+				return ErrUnavailable
+			}
+			key := hex.EncodeToString(entry.CreateSigner.Public().(ed25519.PublicKey))
+			if key == entry.Route.OwnerKey || key == entry.Route.StorageKey {
+				return ErrUnavailable
+			}
+		}
 		entry.owner = nativeidentity.Configuration{
 			Endpoint: entry.OwnerEndpoint, TLS: entry.OwnerTLS, DomainID: owner.DomainID, PolicyDigest: owner.PolicyDigest,
 			OwnerClientLeaf: owner.OwnerClientLeaf, OwnerServerLeaf: owner.OwnerServerLeaf, StorageBackend: nativeidentity.DirStorageBackend,
@@ -120,7 +142,7 @@ func (s *Server) dirEntry(key string) GuardedDirWriterEnrollment {
 func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role admission.Tier1WriterRole, peer string) bool {
 	expected := admission.Tier1RoleOwner
 	switch r.URL.Path {
-	case RouteGuardedDirRecord, RouteGuardedDirRelease, RouteGuardedDirRetained:
+	case RouteGuardedDirRecord, RouteGuardedDirRelease, RouteGuardedDirRetained, RouteGuardedDirCreateClaim:
 	case RouteGuardedDirGrant:
 		expected = admission.Tier1RoleAllocator
 	case RouteGuardedDirAdmit:
@@ -210,6 +232,39 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			return true
 		}
 		writeJSON(w, http.StatusOK, StockAdmitResponse{MutationReceipt: good(in.MutationHeader, replay, seq), Plan: plan})
+	case RouteGuardedDirCreateClaim:
+		var in GuardedDirCreateClaimRequest
+		if _, err := decodeStrictJSON(w, r, &in); err != nil || in.LeaseRequest.PreStart != nil {
+			failed()
+			return true
+		}
+		lane := s.dirEntry(in.RequestKey)
+		if lane.Lease == nil || len(lane.CreateSigner) == 0 || peer != lane.owner.OwnerClientLeaf {
+			failed()
+			return true
+		}
+		reply, err := lane.Lease.Lease(ctx, in.LeaseRequest)
+		if err != nil {
+			failed()
+			return true
+		}
+		lease, headroom, err := verifyDirPlacementWitness(lane.Route, reply, in.LeaseRequest.Challenge)
+		if err != nil {
+			failed()
+			return true
+		}
+		owner, err := nativeidentity.ObserveOwnerEpoch(ctx, lane.owner)
+		if err != nil {
+			failed()
+			return true
+		}
+		claim, err := s.store.AuthorizeGuardedDirCreate(ctx, lane.Route, in.Generation, peer, in.LeaseRequest.Challenge,
+			owner, lease, headroom, lane.CreateSigner)
+		if err != nil {
+			failed()
+			return true
+		}
+		writeJSON(w, http.StatusOK, GuardedDirCreateClaimResponse{Claim: claim, Storage: reply})
 	case RouteGuardedDirRecord:
 		var in GuardedDirRecordRequest
 		if _, err := decodeStrictJSON(w, r, &in); err != nil {
@@ -325,6 +380,12 @@ func (c *Client) RecordGuardedDir(ctx context.Context, request GuardedDirRecordR
 	return out, err
 }
 
+func (c *Client) ClaimGuardedDirCreate(ctx context.Context, request GuardedDirCreateClaimRequest) (GuardedDirCreateClaimResponse, error) {
+	var out GuardedDirCreateClaimResponse
+	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirCreateClaim, request, &out)
+	return out, err
+}
+
 func (c *Client) ReleaseGuardedDir(ctx context.Context, request GuardedDirReleaseRequest) (GuardedDirReleaseResponse, error) {
 	var out GuardedDirReleaseResponse
 	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirRelease, request, &out)
@@ -336,12 +397,16 @@ func dirPlacementWitness(ctx context.Context, lane GuardedDirWriterEnrollment, i
 	if err != nil {
 		return nativeidentity.DirCustodyLease{}, nativeidentity.DirHeadroomEvidence{}, err
 	}
-	key, _ := hex.DecodeString(lane.Route.StorageKey)
+	return verifyDirPlacementWitness(lane.Route, reply, in.Challenge)
+}
+
+func verifyDirPlacementWitness(pin admission.GuardedDirRoute, reply dircustody.LeaseReply, challenge string) (nativeidentity.DirCustodyLease, nativeidentity.DirHeadroomEvidence, error) {
+	key, _ := hex.DecodeString(pin.StorageKey)
 	now := time.Now()
 	leaseRaw, _ := json.Marshal(reply.Lease)
 	headroomRaw, _ := json.Marshal(reply.Headroom)
-	lease, le := nativeidentity.VerifyDirCustodyLease(leaseRaw, key, in.Challenge, now)
-	headroom, he := nativeidentity.VerifyDirHeadroom(headroomRaw, key, in.Challenge, now)
+	lease, le := nativeidentity.VerifyDirCustodyLease(leaseRaw, key, challenge, now)
+	headroom, he := nativeidentity.VerifyDirHeadroom(headroomRaw, key, challenge, now)
 	if le != nil || he != nil {
 		return nativeidentity.DirCustodyLease{}, nativeidentity.DirHeadroomEvidence{}, ErrConflict
 	}
