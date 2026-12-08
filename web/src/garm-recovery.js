@@ -18,6 +18,44 @@ export function historicalPendingReference(snapshot) {
   return { requestId: request_id, state: pendingState(state) || "unclassified" };
 }
 
+const registrationOriginGuidance = {
+  recent_history_ack_not_recorded: "The recent journal view has no acknowledgement recorded for the original registration. It is not complete history and does not show whether a row was created. A name match cannot resolve the original request.",
+  recent_history_ack_readback_unconfirmed: "The recent journal view shows a registration acknowledgement but no confirmed readback. It is not complete history or proof of the remote outcome, and cannot clear the block.",
+  recent_history_unverified: "The recent journal view did not establish the expected registration evidence. Keep writes blocked and preserve the journal.",
+};
+const registrationOriginReason = snapshot => {
+  const reason = snapshot?.pending?.registration_origin_recovery;
+  return snapshot?.write_blocked === true && typeof reason === "string" && Object.hasOwn(registrationOriginGuidance, reason) ? reason : "";
+};
+
+export function canResolvePendingPoolWrite(snapshot) {
+  return snapshot?.write_blocked === true && snapshot.pending?.kind === "pool" &&
+    snapshot.pending.resolution_available === true && snapshot.pending.original_receipt_required !== true &&
+    !registrationOriginReason(snapshot);
+}
+
+const requiresOriginalPoolReceipt = snapshot => snapshot?.write_blocked === true &&
+  snapshot.pending?.kind === "pool" && snapshot.pending.original_receipt_required === true;
+
+export function pendingWriteRecoveryGuidance(snapshot, { unavailable = false } = {}) {
+  if (unavailable) {
+    const guidance = "Earlier journal details are not current evidence. Keep writes blocked and refresh Garm settings before choosing a recovery action.";
+    if (requiresOriginalPoolReceipt(snapshot)) {
+      return `${guidance} The earlier status required an independently verified result for the original request. A matching settings read or resending the request cannot settle it.`;
+    }
+    return guidance;
+  }
+  const registrationReason = registrationOriginReason(snapshot);
+  if (registrationReason) return registrationOriginGuidance[registrationReason];
+  if (requiresOriginalPoolReceipt(snapshot)) {
+    return "This conditional settings write can only be settled by an independently verified result for the original request. Keep writes blocked. A matching settings read or resending the request cannot settle it.";
+  }
+  if (canResolvePendingPoolWrite(snapshot)) {
+    return "Use the existing experimental receipt-resolution action only for the recorded request. If it remains uncertain, keep it blocked.";
+  }
+  return "Investigate the original writer and preserve the block. Current settings alone cannot safely resolve an unresolved write.";
+}
+
 const managedClientWriteHold = snapshot => snapshot?.managed_client_write_hold === true && snapshot.pending === undefined;
 
 // Report the evidence basis separately from the existing write-block state.
@@ -63,6 +101,7 @@ export function writerRecoveryReport(input = {}, now = new Date()) {
   return { format: "garm-writer-recovery/v1", captured_at: now.toISOString(), state, evidence: writerRecoveryEvidence(input),
     snapshot_freshness: input.unavailable ? "unavailable-or-stale" : "last-successful-read-not-live-proof",
     write_blocked: input.snapshot?.write_blocked === true, uncertain_session: input.uncertain === true,
-    pending: pending ? { ...operation(pending), state: pendingState(pending.state) } : null, recent_operations: history.slice(0, 25).map(operation),
+    pending: pending ? { ...operation(pending), state: pendingState(pending.state),
+      ...(requiresOriginalPoolReceipt(input.snapshot) && { original_receipt_required: true }) } : null, recent_operations: history.slice(0, 25).map(operation),
     note: "Diagnostic summary only. Matching current settings does not prove an unknown write failed or succeeded. Preserve the authoritative journal; do not clear, replay or bypass ownership checks." };
 }

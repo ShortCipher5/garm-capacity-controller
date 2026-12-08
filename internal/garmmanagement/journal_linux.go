@@ -68,6 +68,8 @@ PRAGMA user_version=3;
 type Journal struct {
 	db      *sql.DB
 	lineage string
+	path    string
+	file    os.FileInfo
 }
 
 // InitializeJournal creates a NEW owner-private journal exactly once. Never use
@@ -200,7 +202,7 @@ func openJournalFile(absolute, expected string, initialize bool) (*Journal, erro
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	j := &Journal{db: db, lineage: expected}
+	j := &Journal{db: db, lineage: expected, path: absolute, file: info}
 	err = j.transaction(context.Background(), func(tx *sql.Tx) error {
 		var mode string
 		var synchronous, foreignKeys int

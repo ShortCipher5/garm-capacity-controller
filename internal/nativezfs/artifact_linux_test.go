@@ -124,3 +124,34 @@ func TestArtifactConfigurationPreflightPinsEveryTool(t *testing.T) {
 		}
 	}
 }
+
+func TestArtifactCallerCancellationDoesNotPoisonReadback(t *testing.T) {
+	for _, drift := range []bool{false, true} {
+		s := &artifactState{}
+		ctx, cancel := context.WithCancel(context.Background())
+		out, err := s.observe(ctx, func(check context.Context, began time.Time) (ArtifactRootObservation, error) {
+			cancel()
+			if check.Err() != nil {
+				t.Fatal("caller canceled the independent evidence read")
+			}
+			if drift {
+				return ArtifactRootObservation{}, ErrUnknown
+			}
+			return ArtifactRootObservation{at: began}, nil
+		})
+		if err == nil || out.Fresh() {
+			t.Fatal("canceled caller received an observation")
+		}
+		called := false
+		out, err = s.observe(context.Background(), func(_ context.Context, began time.Time) (ArtifactRootObservation, error) {
+			called = true
+			return ArtifactRootObservation{at: began}, nil
+		})
+		if drift && (err == nil || called) {
+			t.Fatal("actual drift did not stay fenced")
+		}
+		if !drift && (err != nil || !called || !out.Fresh()) {
+			t.Fatal("caller cancellation poisoned the original artifact", err)
+		}
+	}
+}

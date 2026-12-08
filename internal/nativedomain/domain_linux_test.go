@@ -104,6 +104,9 @@ func TestStartFreshRejectsBeforeMutation(t *testing.T) {
 }
 func TestSecurePathRejectsWritableAndSymlinkAncestors(t *testing.T) {
 	parent := t.TempDir()
+	if err := os.Chmod(parent, 0770); err != nil {
+		t.Fatal(err)
+	}
 	if err := securePath(parent, true); !errors.Is(err, ErrDomain) {
 		t.Fatal("accepted writable ancestor", err)
 	}
@@ -170,5 +173,81 @@ func TestBirthPidfdRemainsDeadAfterReap(t *testing.T) {
 	}
 	if _, err := d.dial(context.Background(), "tcp", "native.invalid:80"); !errors.Is(err, ErrUnknown) {
 		t.Fatal("reaped birth authorized peer", err)
+	}
+}
+
+type testDomainDirectoryInfo struct {
+	os.FileInfo
+	mode os.FileMode
+	uid  uint32
+}
+
+func (f testDomainDirectoryInfo) Mode() os.FileMode { return f.mode }
+func (f testDomainDirectoryInfo) Sys() any          { return &syscall.Stat_t{Uid: f.uid} }
+
+func TestPrivateRootDirectoryRequiresExactPrivateMode(t *testing.T) {
+	for _, tc := range []struct {
+		info os.FileInfo
+		want bool
+	}{
+		{nil, false},
+		{testDomainDirectoryInfo{mode: os.ModeDir | 0700}, true},
+		{testDomainDirectoryInfo{mode: os.ModeDir | 0700, uid: 1000}, false},
+		{testDomainDirectoryInfo{mode: os.ModeDir | 0710}, false},
+		{testDomainDirectoryInfo{mode: os.ModeSymlink | 0700}, false},
+		{testDomainDirectoryInfo{mode: os.ModeDir | os.ModeSetgid | 0700}, false},
+	} {
+		if privateRootDirectory(tc.info) != tc.want {
+			t.Errorf("private directory policy = %v; want %v", !tc.want, tc.want)
+		}
+	}
+}
+
+func TestAdminSocketIdentityPinsAndPermanentlyRefusesDrift(t *testing.T) {
+	// These real filesystem identities stand in for already-authenticated
+	// socket stats; socket type and peer authentication are separate guards.
+	dir := t.TempDir()
+	a, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := os.Lstat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var d Domain
+	if !d.bindAdminSocket(a, again) || !d.bindAdminSocket(again, a) {
+		t.Fatal("exact inode did not survive unchanged")
+	}
+	if d.bindAdminSocket(other, other) || d.bindAdminSocket(a, again) || !d.topologyLost.Load() {
+		t.Fatal("replacement did not permanently fence the owner")
+	}
+	var fresh Domain
+	if fresh.bindAdminSocket(a, other) || fresh.bindAdminSocket(a, again) {
+		t.Fatal("mid-observation inode replacement was allowed")
+	}
+}
+
+func TestSampledSocketDriftLatchesBeforeDial(t *testing.T) {
+	a, err := os.Lstat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := os.Lstat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, replacement := range []os.FileInfo{nil, other} {
+		var d Domain
+		if d.expectAdminSocket(nil) || d.topologyLost.Load() || !d.expectAdminSocket(a) || !d.bindAdminSocket(a, a) {
+			t.Fatal("initial startup or pin gate failed")
+		}
+		if d.expectAdminSocket(replacement) || !d.topologyLost.Load() || d.expectAdminSocket(a) || d.bindAdminSocket(a, a) {
+			t.Fatal("socket drift did not latch before dialing")
+		}
 	}
 }

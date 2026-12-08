@@ -13,6 +13,13 @@ const (
 	EvidenceGitHubAttemptJobs       AttributionEvidenceClass = "github_attempt_jobs"
 	EvidenceGARMRunningRegistration AttributionEvidenceClass = "garm_running_registration"
 	EvidenceIncusRuntimeHealth      AttributionEvidenceClass = "incus_runtime_health"
+	// EvidenceProviderJobCustody is the installed provider-local exact-job
+	// custody source (internal/jobcounters). Unlike the documented stock
+	// readers, it runs inside the trusted provider boundary: it holds the
+	// workload cgroup descriptor, positively confirms the workload process
+	// epoch against the host, and maintains a revocable exclusive-assignment
+	// lease for the sampled window.
+	EvidenceProviderJobCustody AttributionEvidenceClass = "provider_job_custody"
 )
 
 // AttributionFact is one positive fact a source read can document about an
@@ -156,6 +163,43 @@ func DocumentedMatrix() AttributionCapabilityMatrix {
 			},
 		},
 	}}
+}
+
+// ProviderCustodyMatrix extends the documented matrix with the installed
+// provider-local custody source. DocumentedMatrix stays the stock-only
+// production contract and keeps the provider-origin join unsupported; this
+// qualified matrix is used only by a deployment that has separately reviewed
+// and installed the custody producer, never by the default readers. The
+// custody source proves the original provider-allocation join, the workload
+// process epoch and exclusive exact-job assignment for the sampled window,
+// and the workload cgroup's cumulative CPU time and current-memory counters.
+// It proves no disk quantity: per-job disk stays out of scope, so every disk
+// fact remains unproven even here.
+func ProviderCustodyMatrix() AttributionCapabilityMatrix {
+	m := DocumentedMatrix()
+	m.Sources = append(m.Sources, AttributionCapability{
+		Class: EvidenceProviderJobCustody,
+		Proves: []AttributionFact{
+			FactProviderOriginJoin,
+			FactProcessEpoch,
+			FactExclusiveJobWindow,
+			FactCPUCounters,
+			FactRAMCounters,
+		},
+		NeverProves: []AttributionFact{
+			FactExactJobIdentity,
+			FactPositiveRunnerRegistration,
+			FactExactStockRow,
+			FactPositiveStockRowAgent,
+			FactStockProviderName,
+			FactIncusIncarnation,
+			FactDiskCounters,
+			FactDiskReadBytes,
+			FactDiskWriteBytes,
+			FactDiskUsedBytes,
+		},
+	})
+	return m
 }
 
 // Supports reports whether any documented source positively proves the fact.

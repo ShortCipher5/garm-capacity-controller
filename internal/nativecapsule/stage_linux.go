@@ -155,7 +155,7 @@ func RunStage() error {
 	if unix.Stat(RuntimeRoot, &before) != nil {
 		return ErrCapsule
 	}
-	if unix.Mount(b.Dataset+"/runtime", RuntimeRoot, "zfs", unix.MS_NODEV|unix.MS_NOSUID, "") != nil {
+	if unix.Mount(b.Dataset+"/runtime", RuntimeRoot, "zfs", unix.MS_NODEV|unix.MS_NOSUID|unix.MS_NOEXEC, "") != nil {
 		return ErrCapsule
 	}
 	var after unix.Stat_t
@@ -191,7 +191,7 @@ func RunStage() error {
 	if unix.CloseRange(3, ^uint(0), unix.CLOSE_RANGE_CLOEXEC) != nil {
 		return ErrCapsule
 	}
-	return syscall.Exec(target, []string{"incusd"}, []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C", "INCUS_DIR=" + RuntimeRoot + "/incus", "TMPDIR=" + RuntimeRoot + "/tmp", "INCUS_EXEC_PATH=/proc/self/exe"})
+	return syscall.Exec(target, []string{"incusd", "--group=root"}, []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C", "INCUS_DIR=" + RuntimeRoot + "/incus", "TMPDIR=" + RuntimeRoot + "/tmp", "INCUS_EXEC_PATH=/proc/self/exe"})
 }
 func nonHostMap(raw []byte) bool {
 	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")

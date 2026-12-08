@@ -21,5 +21,6 @@ func NewManagedLocal(session *managedgarm.Session, providers, pools, repositorie
 	}
 	m.client.http.Transport = session
 	m.managedIdentity = session.Identity()
+	m.bindManagedMaximumReview = session.BindMaximumReductionReview
 	return m, nil
 }

@@ -157,6 +157,7 @@ type ConditionalManagementClient struct {
 	base         string
 	pools        map[string]bool
 	repositories map[string]bool
+	strictWrites bool
 	mu           sync.Mutex
 }
 
@@ -175,7 +176,7 @@ func NewConditionalManagement(config ManagementConfig) (*ConditionalManagementCl
 	if err != nil {
 		return nil, ErrManagement
 	}
-	m := &ConditionalManagementClient{client: c, base: strings.TrimSuffix(c.endpoint, "/instances"), pools: map[string]bool{}, repositories: map[string]bool{}}
+	m := &ConditionalManagementClient{client: c, base: strings.TrimSuffix(c.endpoint, "/instances"), pools: map[string]bool{}, repositories: map[string]bool{}, strictWrites: config.AllowWrites}
 	for _, pair := range []struct {
 		ids   []string
 		scope map[string]bool
@@ -300,7 +301,7 @@ func decodeConditionalReplay(data []byte, etag string) (ReplayOutcome, bool) {
 // header and bounded body so callers apply typed semantics per method. Reads
 // fail with ErrManagement; writes fail with ErrManagementOutcomeUnknown because
 // a dispatched write may have committed.
-func (m *ConditionalManagementClient) conditionalDispatch(ctx context.Context, method, path string, body any, etag, requestID string) (int, string, []byte, error) {
+func (m *ConditionalManagementClient) conditionalDispatch(ctx context.Context, method, path string, body any, etag, requestID string, once bool) (int, string, []byte, error) {
 	failure := ErrManagement
 	if method != http.MethodGet {
 		failure = ErrManagementOutcomeUnknown
@@ -316,6 +317,13 @@ func (m *ConditionalManagementClient) conditionalDispatch(ctx context.Context, m
 	req, err := http.NewRequestWithContext(ctx, method, m.base+path, reader)
 	if err != nil {
 		return 0, "", nil, failure
+	}
+	if once {
+		// A body plus an Idempotency-Key otherwise allows net/http to
+		// rewind PATCH on certain reused-connection failures. This path
+		// must preserve a possibly sent operation without resubmission.
+		req.GetBody = nil
+		req.Close = true
 	}
 	req.Header.Set("Authorization", "Bearer "+m.client.token)
 	req.Header.Set("Accept", "application/json")
@@ -371,7 +379,7 @@ func (m *ConditionalManagementClient) GetConditionalSettings(ctx context.Context
 	if err != nil {
 		return SettingsResult{}, err
 	}
-	status, etag, data, err := m.conditionalDispatch(ctx, http.MethodGet, path, nil, "", "")
+	status, etag, data, err := m.conditionalDispatch(ctx, http.MethodGet, path, nil, "", "", false)
 	if err != nil {
 		return SettingsResult{}, err
 	}
@@ -402,6 +410,32 @@ func (m *ConditionalManagementClient) GetConditionalSettings(ctx context.Context
 // request receipt for a re-presented (key, payload) — the receipt carries no
 // settings tuple, so re-GET deliberately if the tuple is needed.
 func (m *ConditionalManagementClient) PatchConditionalSettings(ctx context.Context, ref EntityRef, poolID, etag, requestID string, patch PoolSettingsPatch) (ConditionalPatchResult, error) {
+	return m.patchConditionalSettings(ctx, ref, poolID, etag, requestID, patch, false)
+}
+
+// CheckPoolSettingsWriteScope consults immutable client configuration without
+// contacting GARM. It is not evidence of installed writer authority.
+func (m *ConditionalManagementClient) CheckPoolSettingsWriteScope(ref EntityRef, poolID string) error {
+	if m == nil || m.client == nil || !m.strictWrites {
+		return ErrConditionalManagementDisabled
+	}
+	_, err := m.conditionalPath(ref, poolID)
+	return err
+}
+
+// PatchConditionalSettingsOnce requires explicit client write scope and uses a
+// non-rewindable request body. It exposes no legacy fallback or receipt lookup.
+func (m *ConditionalManagementClient) PatchConditionalSettingsOnce(ctx context.Context, ref EntityRef, poolID, etag, requestID string, patch PoolSettingsPatch) (ConditionalPatchResult, error) {
+	if err := m.CheckPoolSettingsWriteScope(ref, poolID); err != nil {
+		return ConditionalPatchResult{}, err
+	}
+	if requestID == "" {
+		return ConditionalPatchResult{}, ErrManagementUnsafe
+	}
+	return m.patchConditionalSettings(ctx, ref, poolID, etag, requestID, patch, true)
+}
+
+func (m *ConditionalManagementClient) patchConditionalSettings(ctx context.Context, ref EntityRef, poolID, etag, requestID string, patch PoolSettingsPatch, once bool) (ConditionalPatchResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	path, err := m.conditionalPath(ref, poolID)
@@ -426,7 +460,7 @@ func (m *ConditionalManagementClient) PatchConditionalSettings(ctx context.Conte
 	if requestID != "" && !boundedSettingText(requestID, 256) {
 		return ConditionalPatchResult{}, ErrManagementUnsafe
 	}
-	status, newETag, data, err := m.conditionalDispatch(ctx, http.MethodPatch, path, patch, etag, requestID)
+	status, newETag, data, err := m.conditionalDispatch(ctx, http.MethodPatch, path, patch, etag, requestID, once)
 	if err != nil {
 		return ConditionalPatchResult{}, err
 	}

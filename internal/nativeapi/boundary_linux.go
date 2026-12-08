@@ -36,7 +36,16 @@ func NewBounded(ctx context.Context, d *nativedomain.Domain, p Policy, cg native
 // CheckBoundary is actual readback, not a stored readiness flag. It never repairs
 // or relaxes limits and cannot authorize allocation or retirement on its own.
 func (c *Client) CheckBoundary(ctx context.Context) error {
-	if c == nil || c.domain == nil || c.boundary == nil {
+	if c == nil || ctx == nil || ctx.Err() != nil {
+		return ErrNative
+	}
+	if c.capsule != nil {
+		if c.domain != nil || c.boundary != nil || c.capsule.CheckStartup(ctx) != nil {
+			return ErrNative
+		}
+		return nil
+	}
+	if c.domain == nil || c.boundary == nil {
 		return ErrNative
 	}
 	b := c.boundary
@@ -48,4 +57,29 @@ func (c *Client) CheckBoundary(ctx context.Context) error {
 		return ErrNative
 	}
 	return nil
+}
+
+func (c *Client) SealCapsuleBoundary(ctx context.Context) error {
+	if c == nil || c.capsule == nil || c.domain != nil || !c.identity.Valid() {
+		return ErrNative
+	}
+	live, err := c.readIdentity(ctx, true)
+	if err != nil || live.ServerKey() != c.identity.ServerKey() {
+		return ErrNative
+	}
+	return c.capsule.SealStartup(ctx, c.policy.Host(), c.policy.Digest(), live.ServerKey())
+}
+
+func (c *Client) BindCapsuleOwner(ctx context.Context, generation, scope string) error {
+	if c == nil {
+		return ErrNative
+	}
+	if c.capsule == nil {
+		return nil
+	}
+	return c.capsule.BindOwner(ctx, generation, scope)
+}
+
+func (c *Client) MatchesCapsuleOwner(generation, scope string) bool {
+	return c != nil && (c.capsule == nil || c.capsule.MatchesOwner(generation, scope))
 }

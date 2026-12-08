@@ -1,7 +1,7 @@
 # Fresh host-owned artifact quota
 
 `nativezfs.CreateHostArtifactRoot` creates one fresh host-only ZFS dataset with a
-finite quota, mounts it at the fixed short `/run/garm-ctl`, copies the reviewed
+finite quota, mounts it at the fixed short `/run/garm/art`, copies the reviewed
 runtime image by exact length and SHA256, and creates shared ids/state/zfs/egress/
 devices registries. It never delegates this dataset to a user namespace. The
 root-local zoned=off property, root-only paths, actual held mount identity and

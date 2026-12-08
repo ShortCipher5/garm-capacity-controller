@@ -89,6 +89,7 @@ func (f *fakeConditionalNative) ServeHTTP(w http.ResponseWriter, r *http.Request
 	switch r.Method {
 	case http.MethodGet:
 		f.mu.Lock()
+		f.getCalls++
 		body, _ := json.Marshal(f.settings)
 		f.mu.Unlock()
 		w.Header().Set("ETag", cur)
@@ -566,5 +567,56 @@ func TestJournalMigratesV2ToV3DispatchColumn(t *testing.T) {
 	}
 	if err := j.finish(context.Background(), requestID, "confirmed", []byte(`{}`)); err != nil {
 		t.Fatalf("finish after migration: %v", err)
+	}
+}
+
+func TestUpdatePoolRejectsPositiveEnableWithoutDispatch(t *testing.T) {
+	for _, conditional := range []bool{false, true} {
+		name := "stock settings"
+		if conditional {
+			name = "conditional option"
+		}
+		t.Run(name, func(t *testing.T) {
+			var m *Manager
+			var j *Journal
+			var source *fakeRemote
+			var native *fakeConditionalNative
+			if conditional {
+				m, j, source, native, _ = conditionalFixture(t, newFakeConditionalNative())
+			} else {
+				m, j, source, _ = setup(t)
+			}
+			ctx := context.Background()
+			for _, change := range []garmapi.PoolUpdate{
+				{Enabled: ptr(true)},
+				{Enabled: ptr(true), Priority: ptr(uint64(9))},
+			} {
+				got, err := m.UpdatePool(ctx, requestID, poolID, fingerprint, change, "generic enable must not dispatch")
+				if !errors.Is(err, ErrQualifiedPoolActivationRequired) || !errors.Is(err, garmapi.ErrManagementUnsafe) || got.ID != "" {
+					t.Fatalf("positive enable was not distinctly refused: %+v, %v", got, err)
+				}
+			}
+			if source.reads != 0 || source.writes != 0 {
+				t.Fatalf("enable reached stock transport: reads %d, writes %d", source.reads, source.writes)
+			}
+			if native != nil {
+				native.mu.Lock()
+				gets, patches := native.getCalls, native.patchCalls
+				native.mu.Unlock()
+				if gets != 0 || patches != 0 {
+					t.Fatalf("enable reached conditional transport: GET %d, PATCH %d", gets, patches)
+				}
+			}
+			history, err := j.History(ctx, 0, 10)
+			if err != nil || len(history) != 0 {
+				t.Fatalf("refused before dispatch but changed journal: %+v, %v", history, err)
+			}
+			// Reuse the original request ID to show no forbidden intent held
+			// the journal. Explicit disable still follows the existing path.
+			before, err := m.UpdatePool(ctx, requestID, poolID, fingerprint, garmapi.PoolUpdate{Enabled: ptr(false)}, "explicit pause")
+			if err != nil || before.ID != poolID || before.Enabled || source.writes != 1 {
+				t.Fatalf("explicit pause did not retain legacy settings behavior: %+v, writes %d, %v", before, source.writes, err)
+			}
+		})
 	}
 }

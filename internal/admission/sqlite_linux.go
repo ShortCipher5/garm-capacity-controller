@@ -25,18 +25,42 @@ var ErrFence = errors.New("stale or inactive reconciliation fence")
 // SQLiteStore is a local, single-controller-machine allocation ledger.
 // It is an offline core, not a provider adapter or production enforcement mode.
 type SQLiteStore struct {
-	path         string
-	db           *sql.DB
-	poisoned     atomic.Bool
-	closed       atomic.Bool
-	stockWaiters atomic.Int32
-	now          func() time.Time
-	runtimeID    string
-	runtimeFile  os.FileInfo
-	initialized  bool
+	path              string
+	db                *sql.DB
+	poisoned          atomic.Bool
+	closed            atomic.Bool
+	now               func() time.Time
+	runtimeID         string
+	runtimeFile       os.FileInfo
+	initialized       bool
+	expectedVersion   int
+	activeTier1Writer bool
+	writerAuthorityID string
 }
 
 const sqliteCurrentVersion = 32
+
+func (s *SQLiteStore) expectedSchemaVersion() int {
+	if s != nil && s.expectedVersion > 0 {
+		return s.expectedVersion
+	}
+	return sqliteCurrentVersion
+}
+
+// ActiveTier1WriterBound reports whether this store handle was opened by the
+// dedicated Tier 1 active writer service against a v33 active runtime ledger.
+func (s *SQLiteStore) ActiveTier1WriterBound() bool {
+	return s != nil && s.activeTier1Writer && s.runtimeID != "" && s.expectedVersion == sqliteTier1ActiveVersion
+}
+
+// WriterAuthorityID returns the pinned writer authority digest bound to this
+// active Tier 1 writer handle, or "" for ordinary/offline handles.
+func (s *SQLiteStore) WriterAuthorityID() string {
+	if s == nil {
+		return ""
+	}
+	return s.writerAuthorityID
+}
 
 func sqliteSupportedVersion(version int) bool { return version >= 1 && version <= sqliteCurrentVersion }
 
@@ -103,7 +127,7 @@ func openSQLite(path string, initial Config, initializeID, runtimeID string) (*S
 			return nil, err
 		}
 	}
-	if err := sqlitePreflight(location); err != nil {
+	if err := sqlitePreflightOpen(location, runtimeID != ""); err != nil {
 		return nil, err
 	}
 	query := url.Values{
@@ -137,6 +161,13 @@ func openSQLite(path string, initial Config, initializeID, runtimeID string) (*S
 		}
 		if sqliteSupportedVersion(version) && application != 0x47434331 {
 			return errors.New("database belongs to a different application")
+		}
+		if runtimeID != "" {
+			// Enforce again under the SQLite writer reservation. The
+			// observational preflight alone is not a migration fence.
+			if err := sqliteRuntimeSchemaOpen(version, sqliteCurrentVersion); err != nil {
+				return err
+			}
 		}
 		if version == 0 {
 			if err := sqliteEmptyDatabase(tx, application); err != nil {
@@ -557,7 +588,15 @@ func openSQLite(path string, initial Config, initializeID, runtimeID string) (*S
 }
 
 // sqlitePreflight does not configure persistent pragmas or create schema.
+// It is used for observing an export source; only the new private copy may
+// migrate during backup or restore.
 func sqlitePreflight(location url.URL) error {
+	return sqlitePreflightOpen(location, false)
+}
+
+func sqlitePreflightOpen(location url.URL, existingRuntime bool) error {
+	// Read the SQLite view (including committed WAL), not only the main-file
+	// header used by the separate immutable lineage check.
 	location.RawQuery = "mode=ro&_busy_timeout=5000"
 	db, err := sql.Open("sqlite3", location.String())
 	if err != nil {
@@ -583,6 +622,9 @@ func sqlitePreflight(location url.URL) error {
 	}
 	if !sqliteSupportedVersion(version) || application != 0x47434331 {
 		return errors.New("unsupported or foreign SQLite database")
+	}
+	if existingRuntime {
+		return sqliteRuntimeSchemaOpen(version, sqliteCurrentVersion)
 	}
 	return nil
 }
@@ -633,7 +675,7 @@ func (s *SQLiteStore) transaction(ctx context.Context, fn func(*sql.Tx) error) e
 	}
 	if s.initialized {
 		var version int
-		if tx.QueryRow("PRAGMA user_version").Scan(&version) != nil || version != sqliteCurrentVersion {
+		if tx.QueryRow("PRAGMA user_version").Scan(&version) != nil || version != s.expectedSchemaVersion() {
 			return ErrBrokerGrant
 		}
 	}
@@ -1197,7 +1239,7 @@ func (s *SQLiteStore) Snapshot(ctx context.Context) (SQLiteSnapshot, error) {
 			if err := rows.Scan(&event.Sequence, &event.Kind, &event.RequestKey, &at); err != nil {
 				return err
 			}
-			if strings.HasPrefix(event.Kind, "host_mode_") || event.Kind == "host_draft_removed" {
+			if strings.HasPrefix(event.Kind, "host_mode_") || event.Kind == "host_draft_removed" || event.Kind == "host_decommissioned" {
 				event.Host = event.RequestKey
 				event.RequestKey = ""
 			}

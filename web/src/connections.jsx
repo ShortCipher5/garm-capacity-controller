@@ -32,7 +32,7 @@ export function ConnectionManager({onChanged}){
     {c.state==='draft'&&<button type="button" disabled={busy||blocked} onClick={()=>{setSelected(c);setDraft(null);setVerified(false)}}>Review key for {c.id}</button>}
     {c.state!=='revoked'&&<button type="button" disabled={busy||blocked} onClick={()=>run({action:'revoke',id:c.id,expected_revision:c.revision})}>Revoke local connection {c.id}</button>}
    </li>)}</ul>
-   <p>Local revocation blocks further controller discovery and invalidates old reviews. It does not remove the client certificate from Incus or stop existing runners.</p>
+   <p>Revoking a connection invalidates prior reviews, pauses its connected host and revokes its monitor adoption. To re-enroll the same host, edit and approve the exact connection again, then run a new discovery review. Retire any existing runners through the authorized native workflow.</p>
   </>}
   {draft&&<form onSubmit={save}>
    <label>Connection profile ID<input aria-label="Connection profile ID" value={draft.id} disabled={busy||!!draft.revision} onChange={e=>setDraft({...draft,id:e.target.value})} required/></label>

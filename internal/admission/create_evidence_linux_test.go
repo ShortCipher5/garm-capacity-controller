@@ -87,14 +87,11 @@ type createEvidenceFixture struct {
 	permit           DispatchPermit
 	writes           atomic.Int32
 	generation       atomic.Value
-	instanceUUID     atomic.Value
-	instanceMissing  atomic.Bool
 }
 
 func newCreateEvidenceFixture(t *testing.T, state string, bound bool) *createEvidenceFixture {
 	t.Helper()
 	f := &createEvidenceFixture{request: request(evidenceDigest([]byte("controller-1\x00app\x00runner-1")))}
-	f.instanceUUID.Store(evidenceInstanceUUID)
 	f.generation.Store(evidenceGeneration)
 	f.serverName.Store("evidence-daemon")
 	f.kind.Store("Creating instance")
@@ -139,11 +136,7 @@ func newCreateEvidenceFixture(t *testing.T, state string, bound bool) *createEvi
 			digest := sha256.Sum256(leaf.Raw)
 			write(w, map[string]any{"api_version": "1.0", "auth": "trusted", "api_extensions": []string{"instance_create_start"}, "environment": map[string]any{"server_clustered": false, "server_name": f.serverName.Load(), "server_version": "6.0.4", "certificate": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})), "certificate_fingerprint": fmt.Sprintf("%x", digest)}})
 		case "/1.0/instances/runner-1":
-			if f.instanceMissing.Load() {
-				http.NotFound(w, r)
-				return
-			}
-			write(w, map[string]any{"name": "runner-1", "status_code": 103, "created_at": "2026-01-01T00:00:00Z", "expanded_config": map[string]any{"limits.cpu": "1", "limits.memory": "2048MiB", "user.runner-controller-id": "controller-1", "user.runner-pool-id": f.request.Pool, "user.garm-capacity.reservation": f.request.Key, "volatile.uuid": f.instanceUUID.Load(), "volatile.uuid.generation": f.generation.Load(), "user.user-data": "bootstrap-secret-not-journaled"}})
+			write(w, map[string]any{"name": "runner-1", "status_code": 103, "created_at": "2026-01-01T00:00:00Z", "expanded_config": map[string]any{"limits.cpu": "1", "limits.memory": "2048MiB", "user.runner-controller-id": "controller-1", "user.runner-pool-id": f.request.Pool, "user.garm-capacity.reservation": f.request.Key, "volatile.uuid": evidenceInstanceUUID, "volatile.uuid.generation": f.generation.Load(), "user.user-data": "bootstrap-secret-not-journaled"}})
 		case "/1.0/operations/" + f.operation.Load().(string):
 			write(w, map[string]any{"id": f.operation.Load().(string), "class": "task", "description": f.kind.Load(), "status_code": 200, "status": "Success", "err": "", "created_at": "2026-01-01T00:00:00Z", "updated_at": f.operationUpdated.Load().(string), "resources": map[string][]string{"instances": {"/1.0/instances/runner-1?project=runners"}}, "metadata": map[string]any{"private": "operation-secret-not-journaled"}})
 		default:

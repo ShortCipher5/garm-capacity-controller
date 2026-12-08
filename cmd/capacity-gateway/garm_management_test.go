@@ -142,8 +142,19 @@ func TestGarmRuntimeRealTLSJournalledRoutesAndRestartUncertainty(t *testing.T) {
 	if err != nil || !view.SettingsAvailable || !view.WritesEnabled {
 		t.Fatalf("initial discovery unavailable: %+v %v", view, err)
 	}
-	enabled := false
-	change := adminview.GarmChange{RequestID: "11111111-1111-4111-8111-111111111111", Target: testManagedPool, Fingerprint: view.Settings.Pools[0].Fingerprint, Reason: "pause new pool creation", Pool: &garmapi.PoolUpdate{Enabled: &enabled}}
+	enabled := true
+	change := adminview.GarmChange{RequestID: "11111111-1111-4111-8111-111111111111", Target: testManagedPool, Fingerprint: view.Settings.Pools[0].Fingerprint, Reason: "explicit enable is not a generic edit", Pool: &garmapi.PoolUpdate{Enabled: &enabled}}
+	if send("pool", change) != 400 {
+		t.Fatal("generic route accepted an explicit enable")
+	}
+	mu.Lock()
+	enabledPUTs := puts
+	mu.Unlock()
+	if enabledPUTs != 0 {
+		t.Fatal("refused explicit enable reached stock transport")
+	}
+	enabled = false
+	change.Reason = "pause new pool creation"
 	if send("pool", change) != 200 {
 		t.Fatal("actual pool update failed")
 	}
@@ -169,9 +180,11 @@ func TestGarmRuntimeRealTLSJournalledRoutesAndRestartUncertainty(t *testing.T) {
 	mu.Lock()
 	failWrite = true
 	mu.Unlock()
-	enabled = true
+	priority := uint64(9)
 	change.RequestID = "33333333-3333-4333-8333-333333333333"
 	change.Fingerprint = view.Settings.Pools[0].Fingerprint
+	change.Reason = "reviewed priority edit with lost acknowledgement"
+	change.Pool = &garmapi.PoolUpdate{Priority: &priority}
 	if send("pool", change) != 503 {
 		t.Fatal("ambiguous committed write reported as success/rejection")
 	}
@@ -185,8 +198,8 @@ func TestGarmRuntimeRealTLSJournalledRoutesAndRestartUncertainty(t *testing.T) {
 	if err != nil || !view.WriteBlocked || view.Pending == nil || view.Pending.RequestID != change.RequestID {
 		t.Fatalf("uncertainty lost across restart: %+v %v", view, err)
 	}
-	if !view.Settings.Pools[0].Enabled {
-		t.Fatal("fixture did not actually commit ambiguous PUT")
+	if view.Settings.Pools[0].Priority != priority || view.Settings.Pools[0].Enabled {
+		t.Fatal("fixture did not actually commit ambiguous priority PUT while preserving the existing disabled state")
 	}
 	mu.Lock()
 	failRead = true

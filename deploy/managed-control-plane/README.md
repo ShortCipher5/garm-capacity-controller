@@ -22,6 +22,11 @@ namespace under separate non-root identities, read-only filesystems, no added
 capabilities and no-new-privileges. No Docker socket is mounted in those services.
 The operator must supply reviewed immutable local images, ingress TLS material
 and initially read-only controller configuration. No stack is started by prepare.
+The exact stock GARM v0.2.2 amd64 command is
+`/bin/garm --config /etc/garm/garm.toml`. The generated command overrides the
+upstream default config path and explicitly clears the image entrypoint.
+Inspection requires the same configured and observed command, not an alias or
+fallback. This path contract is not installed-stack qualification.
 
 `capacity-managed-garm inspect PRIVATE.json` is a root-supervisor read-only step:
 it authenticates the local root-owned Docker socket peer, inspects exact pinned

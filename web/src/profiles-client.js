@@ -22,6 +22,9 @@ export function validateProfilesList(value) {
         integer(profile.disk_mib) &&
         Number.isFinite(Date.parse(profile.created_at)) &&
         Number.isFinite(Date.parse(profile.updated_at)) &&
+        (profile.retired === undefined || typeof profile.retired === "boolean") &&
+        (profile.retired_reason === undefined || typeof profile.retired_reason === "string") &&
+        (profile.referencing_pools === undefined || (Array.isArray(profile.referencing_pools) && profile.referencing_pools.every((p) => typeof p === "string"))) &&
         Array.isArray(profile.estimates) &&
         profile.estimates.every(
           (estimate) => object(estimate) && typeof estimate.host === "string" && estimate.host.length > 0 && integer(estimate.estimate),
@@ -97,4 +100,15 @@ export async function deleteProfile(token, name, options = {}) {
   if (response.status === 404) throw new ProfileResponseError(await serverError(response, "Runner-size profile unknown. No change was applied."));
   if (response.status === 400) throw new ProfileResponseError(await serverError(response, "Invalid runner-size profile name. No change was applied."));
   if (!response.ok) throw new ProfileResponseError(await serverError(response, "Profile outcome unknown. Refresh before attempting another change. No automatic retry was made."));
+}
+export async function retireProfile(token, name, reason, options = {}) {
+  const cleanReason = String(reason ?? "").trim();
+  if (!cleanReason) throw new ProfileResponseError("An audit reason is required to retire a profile.");
+  const response = await request(token, "POST", `/admin/api/v1/profiles/${encodeURIComponent(name)}/retire`, { reason: cleanReason }, options);
+  if (response.status === 401) throw new ProfileResponseError("Management token rejected. The read token cannot authorize profile writes.");
+  if (response.status === 403) throw new ProfileResponseError(await serverError(response, "Same origin required. This console only writes to its own admin API."));
+  if (response.status === 404) throw new ProfileResponseError(await serverError(response, "Runner-size profile unknown. No change was applied."));
+  if (response.status === 400) throw new ProfileResponseError(await serverError(response, "Invalid profile retirement request. No change was applied."));
+  if (!response.ok) throw new ProfileResponseError(await serverError(response, "Profile retirement outcome unknown. Refresh before attempting another change. No automatic retry was made."));
+  return response.json();
 }

@@ -112,6 +112,98 @@ test("usage chart renders observations without inventing interval coverage", asy
   await expect(quiet.locator("polyline.history-line")).toHaveCount(0);
 });
 
+test("Servers follows only the selected visible host and keeps validated history on read failure", async ({ page }) => {
+  const installedAt = new Date();
+  await page.clock.install({ time: installedAt });
+  await page.clock.pauseAt(new Date(installedAt.getTime() + 1000));
+  await page.addInitScript(() => {
+    // Deterministically control tab visibility and scroll observation, while
+    // the live view also checks the actual element's viewport rectangle.
+    let tab = "visible";
+    Object.defineProperty(document, "visibilityState", { get: () => tab });
+    window.fixtureTab = value => {
+      tab = value;
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+    window.IntersectionObserver = class {
+      constructor(update) { this.update = update; }
+      observe() { this.update([{ isIntersecting: true }]); }
+      disconnect() {}
+    };
+  });
+
+  const at = delta => new Date(installedAt.getTime() + delta).toISOString();
+  const row = (host, delta) => ({
+    host, sampled_at: at(delta), source: "fixture-collector",
+    cpu_used_millis: 100, ram_used_mib: 256, disk_used_mib: 512,
+  });
+  let a = 0, b = 0;
+  await page.route("**/admin/api/v1/usage/host-a?*", route => {
+    a++;
+    expect(route.request().method()).toBe("GET");
+    expect(new URL(route.request().url()).search).toBe("?limit=500&order=recent");
+    if (a === 1) return route.fulfill({ json: [row("host-a", -1000)] });
+    if (a === 2) return route.fulfill({ json: [row("host-a", 0)] });
+    if (a === 4) return route.fulfill({ json: [row("host-a", -1000)] });
+    if (a === 3) return route.fulfill({ status: 503 });
+    return route.fulfill({ json: [row("host-a", 100)] });
+  });
+  await page.route("**/admin/api/v1/usage/host-b?*", route => {
+    b++;
+    return route.fulfill({ json: [] });
+  });
+
+  await connect(page);
+  const first = page.locator('#servers [data-host="host-a"] .usage-panel');
+  const second = page.locator('#servers [data-host="host-b"] .usage-panel');
+  const follow = first.getByRole("checkbox", { name: "Follow observations" });
+  await expect(first.locator("time").first()).toHaveAttribute("datetime", at(-1000));
+  await expect(second.getByText(/no measured samples exist/)).toBeVisible();
+  await expect(follow).not.toBeChecked();
+  await page.clock.runFor(60_000);
+  expect([a, b]).toEqual([1, 1]);
+
+  await follow.scrollIntoViewIfNeeded();
+  await follow.check();
+  await expect(first.getByRole("status")).toContainText("once a minute");
+  await page.evaluate(() => window.fixtureTab("hidden"));
+  await page.clock.runFor(60_000);
+  expect([a, b]).toEqual([1, 1]);
+  await page.evaluate(() => window.fixtureTab("visible"));
+  await page.clock.runFor(60_000);
+  await expect(first.locator("time").first()).toHaveAttribute("datetime", at(0));
+  await expect(first.locator("time").first()).toHaveText(at(0));
+  await page.clock.runFor(60_000);
+  await expect(first.getByRole("status")).toContainText("Follow stopped after a read failure");
+  await expect(first.locator("time").first()).toHaveAttribute("datetime", at(0));
+  await expect(first.locator("svg")).toHaveCount(1);
+  await page.clock.runFor(120_000);
+  expect([a, b]).toEqual([3, 1]);
+
+  // A manual overview refresh rebinds readUsage and reads both cards once.
+  // It must not restart opted-in automatic follow after its prior failure.
+  await page.getByRole("button", { name: "Refresh snapshot", exact: true }).click();
+  await expect.poll(() => [a, b]).toEqual([4, 2]);
+  await follow.scrollIntoViewIfNeeded();
+  await expect(follow).toBeChecked();
+  await expect(first.getByRole("status").filter({ hasText: "Follow stopped" })).toBeVisible();
+  await expect(first.getByText("No valid newer usage history is available.", { exact: false })).toBeVisible();
+  await expect(first.locator("time").first()).toHaveText(at(0));
+  await page.clock.runFor(120_000);
+  expect([a, b]).toEqual([4, 2]);
+
+  await follow.uncheck();
+  await follow.check();
+  await page.clock.runFor(60_000);
+  await expect(first.locator("time").first()).toHaveAttribute("datetime", at(100));
+  expect([a, b]).toEqual([5, 2]);
+
+  await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+  await expect(first).toHaveCount(0);
+  await page.clock.runFor(120_000);
+  expect([a, b]).toEqual([5, 2]);
+});
+
 test("usage history deadline ends loading for only the held server card", async ({ page }) => {
   const installedAt = new Date();
   await page.clock.install({ time: installedAt });

@@ -315,7 +315,7 @@ test("resolves the exact job only on click, and discards a late destination afte
   expect(external).toBe(1);
 });
 
-test("measured disk and legacy snapshots display independently through producer changes", async ({page}) => {
+test("measured and legacy disk display independently; malformed usage preserves exact timing", async ({page}) => {
   const asOf = new Date();
   const at = asOf.toISOString();
   const peak = new Date(asOf.getTime() - 6000).toISOString();
@@ -330,12 +330,15 @@ test("measured disk and legacy snapshots display independently through producer 
   const legacy = {state: "verified", read_bytes: "50", write_bytes: "3", covered_ns: "2000000000"};
   let disk = legacy;
   let leased = true;
+  let executionNs = "2000000000";
   await page.route(overviewRoute, (route) =>
     route.fulfill({json: {...overview, ci_health_available: true}}));
   await page.route(timingRoute, (route) => {
     const snapshot = timing(at);
     if (leased) snapshot.usage_expires_at = new Date(asOf.getTime() + 120_000).toISOString();
-    snapshot.timing.attempts[0].jobs[1].resource_usage = {
+    const job = snapshot.timing.attempts[0].jobs[1];
+    job.steps[0].execution.nanoseconds = executionNs;
+    job.resource_usage = {
       state: "partial", as_of: at, measured: {samples: 3, window_ns: "6000000000", disk},
     };
     return route.fulfill({json: snapshot});
@@ -381,7 +384,19 @@ test("measured disk and legacy snapshots display independently through producer 
   await expect(panel.getByText("Disk written", {exact: true})).toHaveCount(0);
   await expect(panel.getByRole("heading", {name: "Longest measured steps in this snapshot"})).toBeVisible();
   leased = true;
+  executionNs = "5000000000";
   await refresh({...split, read_bytes: "50"});
-  await expect(panel).toContainText("CI Health timing is unavailable");
-  await expect(panel.getByText("Disk written", {exact: true})).toHaveCount(0);
+  const timingTable = panel.getByRole("table", {name: "Longest measured steps in this snapshot"});
+  const row = timingTable.getByRole("row").filter({has: page.getByRole("rowheader", {name: "Job 9007199254740998, step 7", exact: true})});
+  // This new duration proves the malformed attachment did not leave the previous snapshot onscreen.
+  await expect(row.getByRole("cell", {name: "5 s", exact: true})).toBeVisible();
+  const drill = row.getByRole("button", {name: "View step 7, job 9007199254740998, run 9007199254740995, attempt 2, workflow 7, repository 9007199254740993, source fixture", exact: true});
+  const focusedStep = page.locator(`[id="${await drill.getAttribute("aria-controls")}"]`);
+  await drill.click();
+  await expect(focusedStep).toBeFocused();
+  await expect(focusedStep.getByRole("rowheader", {name: "Step 7", exact: true})).toBeVisible();
+  await expect(panel).not.toContainText("CI Health timing is unavailable");
+  await expect(panel.getByText("Resource usage", {exact: true})).toHaveCount(0);
+  await expect(panel.getByText(/^(Disk|Disk read|Disk written|Disk used)$/)).toHaveCount(0);
+  await expect(panel).not.toContainText(/(?:50 B|2 KiB|sampled peak 1 MiB)/);
 });

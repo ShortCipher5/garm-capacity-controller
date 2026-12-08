@@ -28,7 +28,7 @@ func topologyFixture() (Specification, [3]container) {
 		v.HostConfig.NetworkMode = "container:" + s.GarmID
 	}
 	out[0].HostConfig.NetworkMode = "managed_default"
-	out[0].Config.Cmd = []string{"/usr/bin/garm", "-config", "/etc/garm/garm.toml"}
+	out[0].Config.Cmd = []string{"/bin/garm", "--config", "/etc/garm/garm.toml"}
 	out[1].Config.Cmd = []string{"/usr/local/bin/capacity-gateway", "-config", "/run/controlplane/config/gateway.json"}
 	out[2].Config.Cmd = []string{"/usr/local/bin/capacity-stock-ingress", "/run/controlplane/ingress/ingress.json"}
 	for i := range out {
@@ -107,6 +107,43 @@ func TestOwnedTopologyRejectsBypasses(t *testing.T) {
 		})
 	}
 }
+func TestOwnedTopologyRequiresExactManagedStockArgv(t *testing.T) {
+	for _, scenario := range []struct {
+		name string
+		edit func(*container)
+	}{
+		{"previous executable", func(c *container) {
+			c.Config.Cmd[0], c.Path = "/usr/bin/garm", "/usr/bin/garm"
+		}},
+		{"previous flag", func(c *container) {
+			c.Config.Cmd[1], c.Args[0] = "-config", "-config"
+		}},
+		{"upstream default config", func(c *container) {
+			c.Config.Cmd[2], c.Args[1] = "/etc/garm/config.toml", "/etc/garm/config.toml"
+		}},
+		{"inherited entrypoint", func(c *container) {
+			c.Config.Entrypoint = []string{"/bin/garm", "--config", "/etc/garm/config.toml"}
+		}},
+		{"observed executable only", func(c *container) {
+			c.Path = "/usr/bin/garm"
+		}},
+		{"observed args only", func(c *container) {
+			c.Args[0] = "-config"
+		}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			s, c := topologyFixture()
+			if err := validateContainers(s, c); err != nil {
+				t.Fatalf("exact stock command refused: %v", err)
+			}
+			scenario.edit(&c[0])
+			if validateContainers(s, c) == nil {
+				t.Fatal("alternate stock command accepted")
+			}
+		})
+	}
+}
+
 func TestMissingActualEvidenceCannotMintObservation(t *testing.T) {
 	s, _ := topologyFixture()
 	s.DockerSocket = filepath.Join(t.TempDir(), "missing.sock")
@@ -172,8 +209,14 @@ func TestProcessStartParser(t *testing.T) {
 }
 
 func TestPrivilegedAncestorsRejectWritableParent(t *testing.T) {
-	// /tmp is deliberately writable even when its child is mode0700.
-	d := t.TempDir()
+	parent := t.TempDir()
+	d := filepath.Join(parent, "private-child")
+	if err := os.Mkdir(d, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0770); err != nil {
+		t.Fatal(err)
+	}
 	if err := rootControlledAncestors(d); err == nil {
 		t.Fatal("writable ancestor trusted")
 	}

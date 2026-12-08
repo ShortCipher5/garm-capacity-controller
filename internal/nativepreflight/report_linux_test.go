@@ -163,3 +163,44 @@ func TestUnavailableVersionsDoNotImplyCompatibility(t *testing.T) {
 		t.Fatal("missing unavailable checks", r)
 	}
 }
+
+func TestCollectedPrivateBirthPrerequisiteDoesNotAuthorizeActivation(t *testing.T) {
+	for _, reason := range []string{
+		"fresh_birth_paths_observed",
+		"prior_birth_state_present",
+		"artifact_mount_path_occupied",
+		"private_birth_paths_unavailable",
+	} {
+		t.Run(reason, func(t *testing.T) {
+			in := fixture()
+			calls := 0
+			want := freshBirthResult(reason)
+			in.privateBirth = func(ctx context.Context) (Check, error) {
+				calls++
+				if ctx.Err() != nil {
+					t.Fatal("canceled probe")
+				}
+				return want, nil
+			}
+			r, err := collect(context.Background(), in)
+			if err != nil || calls != 1 || r.Version != "native-host-preflight/v1" || r.State != "unqualified_no_activation" {
+				t.Fatalf("unexpected unqualified report: calls=%d err=%v state=%s", calls, err, r.State)
+			}
+			checks := 0
+			for _, got := range r.Checks {
+				if got.Name == "private_birth_paths" {
+					checks++
+					if got != want {
+						t.Fatalf("wrong prerequisite: %+v", got)
+					}
+				}
+				if got.Name == "execution_boundary" && got.State != "unqualified" {
+					t.Fatal("observed path upgraded activation")
+				}
+			}
+			if checks != 1 {
+				t.Fatalf("reported %d private birth prerequisites", checks)
+			}
+		})
+	}
+}

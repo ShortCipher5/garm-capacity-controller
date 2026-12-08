@@ -1,14 +1,19 @@
 name: experimental-incus-702-runtime-reader
 on:
   workflow_dispatch:
+    inputs:
+      capture_original_operations:
+        description: Observe the original CREATE and DELETE receipts in the disposable fixture
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/experimental-incus-702-runtime-reader.yml
       - deploy/runtime/hosted-incus/exact-noble-runtime.sh
       - deploy/runtime/hosted-incus/install-noble-incus-702.sh
+      - deploy/runtime/hosted-incus/runtime_health_702_test.go
       - deploy/runtime/hosted-incus/capture_original_702.py
       - deploy/runtime/hosted-incus/test_capture_original_702.py
-      - deploy/runtime/hosted-incus/runtime_health_702_test.go
       - internal/incusapi/**
       - go.mod
       - go.sum
@@ -29,13 +34,15 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Verify original-operation rejection controls
-        run: python3 -m unittest discover -s deploy/runtime/hosted-incus -p test_capture_original_702.py
+      - name: Verify original operation receipt parsing
+        run: python3 -B -m unittest discover -s deploy/runtime/hosted-incus -p test_capture_original_702.py
       - name: Compile the runtime reader fixture
         shell: bash
         run: CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/gcc-incus-runtime.test" ./deploy/runtime/hosted-incus
       - name: Exercise the exact native Ubuntu daemon with a networkless fixture
         shell: bash
+        env:
+          GCC_CAPTURE_ORIGINAL_OPERATIONS: ${{ github.event_name == 'workflow_dispatch' && inputs.capture_original_operations }}
         run: bash deploy/runtime/hosted-incus/exact-noble-runtime.sh "$RUNNER_TEMP/gcc-incus-runtime.test"
       - name: State the experiment boundary
         if: always()

@@ -103,7 +103,7 @@ func validateContainers(s Specification, c [3]container) error {
 	ids := []string{s.GarmID, s.ControllerID, s.IngressID}
 	images := []string{s.GarmImage, s.ControllerImage, s.IngressImage}
 	users := []string{"65530:65530", "65532:65532", "65531:65531"}
-	commands := [][]string{{"/usr/bin/garm", "-config", "/etc/garm/garm.toml"}, {"/usr/local/bin/capacity-gateway", "-config", "/run/controlplane/config/gateway.json"}, {"/usr/local/bin/capacity-stock-ingress", "/run/controlplane/ingress/ingress.json"}}
+	commands := [][]string{managedStockCommand(), {"/usr/local/bin/capacity-gateway", "-config", "/run/controlplane/config/gateway.json"}, {"/usr/local/bin/capacity-stock-ingress", "/run/controlplane/ingress/ingress.json"}}
 	sources := map[string]string{"/etc/garm": "garm-config", "/var/lib/garm": "garm-state", "/run/controlplane/config": "controller-config", "/var/lib/capacity-gateway": "controller-state", "/run/controlplane/ingress": "ingress"}
 	mounts := []map[string]bool{{"/etc/garm": false, "/var/lib/garm": true}, {"/run/controlplane/config": false, "/var/lib/capacity-gateway": true}, {"/run/controlplane/ingress": false}}
 	for i, v := range c {

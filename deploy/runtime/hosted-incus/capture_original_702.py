@@ -17,7 +17,8 @@ def require(condition, msg):
 
 
 def canonical_id(value):
-    require(isinstance(value, str) and str(uuid.UUID(value)) == value, "invalid UUID")
+    require(isinstance(value, str) and str(uuid.UUID(value)) == value
+            and value != "00000000-0000-0000-0000-000000000000", "invalid UUID")
     return value
 
 
@@ -48,6 +49,9 @@ def terminal(op, expected_id, kind, resource):
 def main():
     env = os.environ
     require(env.get("GITHUB_ACTIONS") == "true" and env.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and env.get("GCC_CAPTURE_ORIGINAL_OPERATIONS") == "true"
+            and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+            and env.get("GITHUB_REF") == "refs/heads/main"
             and env.get("GCC_HOSTED_INCUS_AUTH_ENDPOINT") == "https://127.0.0.1:8443", "not hosted loopback")
     project, existing = env["GCC_HOSTED_INCUS_AUTH_PROJECT"], env["GCC_HOSTED_INCUS_AUTH_GUEST"]
     image, pool = sys.argv[1:]

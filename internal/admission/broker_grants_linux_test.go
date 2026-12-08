@@ -8,11 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
 )
 
 const brokerGrantDowngradeSQL = nativeExecutionDowngradeSQL + `
@@ -547,5 +550,654 @@ func TestBrokerGrantHistoryBoundRejectsBeforePoisoningLedger(t *testing.T) {
 	json.Unmarshal([]byte(raw), &b)
 	if result, e := s.issueBrokerGrants(ctx, b, 1); e != nil || len(result) != 1 || result[0].State != "revoked" {
 		t.Fatalf("bounded replay %+v %v", result, e)
+	}
+}
+
+func TestBrokerGrantNamedGroupRunnerDiagnosticUsesSameRefusingTransaction(t *testing.T) {
+	ctx := t.Context()
+	f, req, observation, policies := poolProfileFixture(t)
+	s := f.store
+	state, err := s.ReadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := state.Config
+	budget := Resources{CPU: 4000, RAM: 8192, Disk: 16384, Runners: 4}
+	config.Global = budget
+	host := config.Hosts["a"]
+	host.Budget = budget
+	config.Hosts["a"] = host
+	pool := config.Pools[profilePool]
+	pool.Budget = budget
+	config.Pools[profilePool] = pool
+	raw, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, "UPDATE metadata SET config=? WHERE id=1", raw); err != nil {
+		t.Fatal(err)
+	}
+	profile, err := s.RegisterBrokerPoolProfile(ctx, req, observation, policies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconcileSQLite(t, s, nil)
+	group := ServerGroup{ID: "55555555-5555-4555-8555-555555555555", Name: "Isolated group", Hosts: []string{"a"},
+		Repositories: []string{profileRepo}, Pools: []string{}, Limit: Resources{CPU: budget.CPU, RAM: budget.RAM, Runners: 1}}
+	if err := s.ReplaceBrokerPolicy(ctx, BrokerPolicy{
+		Repositories: []BrokerRepositoryPolicy{{ID: profileRepo, Weight: 1, MaxRunners: 4,
+			Pools: []BrokerPoolPolicy{{ID: profilePool, MaxRunners: 4}}}},
+		Groups: []ServerGroup{group},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reconcileSQLite(t, s, nil)
+	get := func() BrokerGrantState {
+		t.Helper()
+		v, err := s.ReadBrokerGrantState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	binding, err := s.LookupHostBinding(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := BrokerGrantSpec{Authority: profile.Authority, Host: "a", HostBindingSequence: binding.Sequence,
+		Resources: profile.Resources, Execution: profile.Execution, ExpiresAt: s.now().Add(time.Hour)}
+	batch := func(id string) BrokerGrantBatch {
+		v := get()
+		now := s.now().UTC()
+		return BrokerGrantBatch{ID: strings.Repeat(id, 64), ExpectedSequence: v.Sequence, PolicyRevision: v.Policy.Revision,
+			EvidenceNotBefore: &now, Grants: []BrokerGrantSpec{spec}}
+	}
+	a := batch("a")
+	issued, reason, err := s.IssueBrokerGrantsWithDiagnostic(ctx, a)
+	if err != nil || reason != BrokerGrantNoDiagnostic || len(issued) != 1 {
+		t.Fatalf("A did not occupy the slot: %v %v (%d grants)", err, reason, len(issued))
+	}
+	if replay, reason, err := s.IssueBrokerGrantsWithDiagnostic(ctx, a); err != nil || reason != BrokerGrantNoDiagnostic ||
+		len(replay) != 1 || replay[0].ID != issued[0].ID {
+		t.Fatalf("existing batch replay gained a refusal or charge: %v %v", err, reason)
+	}
+	b := batch("b")
+	before := get()
+	if grants, err := s.IssueBrokerGrants(ctx, b); err != ErrBrokerGrant || len(grants) != 0 {
+		t.Fatalf("ordinary issuance wire-facing error changed: %v", err)
+	}
+	assertRefusal := func(candidate BrokerGrantBatch, expectedErr error, expected BrokerGrantIssuanceDiagnostic) {
+		t.Helper()
+		grants, observed, err := s.IssueBrokerGrantsWithDiagnostic(ctx, candidate)
+		if err != expectedErr || observed != expected || len(grants) != 0 {
+			t.Fatalf("wrong refusal: diagnostic %v want %v; err %v want %v; grants %d",
+				observed, expected, err, expectedErr, len(grants))
+		}
+	}
+	assertRefusal(b, ErrBrokerGrant, BrokerGrantNamedGroupRunnerLimit)
+	grants, denialObservation, err := s.IssueBrokerGrantsWithDenialObservation(ctx, b)
+	snapshot, observed := denialObservation.Snapshot()
+	_, digest, digestErr := grantHash(b)
+	if err != ErrBrokerGrant || len(grants) != 0 || !observed || digestErr != nil ||
+		snapshot.CandidateBatchDigest != digest || snapshot.AuditSequence != before.Sequence ||
+		snapshot.PolicyRevision != before.Policy.Revision || snapshot.GroupID != group.ID ||
+		snapshot.RequestedRunners != 1 || snapshot.GroupRunnerLimit != 1 || snapshot.ChargedGroupRunners != 1 ||
+		snapshot.ChargedGlobalRunners != 1 || snapshot.ChargedHostRunners != 1 || snapshot.ChargedPoolRunners != 1 ||
+		snapshot.ObservedAt.IsZero() {
+		t.Fatalf("wrong single-candidate refusal snapshot: %+v, %v", snapshot, err)
+	}
+	snapshot.ChargedGroupRunners = 99
+	if again, _ := denialObservation.Snapshot(); again.ChargedGroupRunners != 1 {
+		t.Fatal("changing the returned copy changed the retained observation")
+	}
+	stale := b
+	stale.ExpectedSequence--
+	assertRefusal(stale, ErrBrokerConflict, BrokerGrantNoDiagnostic)
+	if grants, none, err := s.IssueBrokerGrantsWithDenialObservation(ctx, stale); err != ErrBrokerConflict || len(grants) != 0 {
+		t.Fatalf("stale candidate returned the wrong refusal: %v", err)
+	} else if snapshot, ok := none.Snapshot(); ok || snapshot != (BrokerGrantDenialSnapshot{}) {
+		t.Fatal("stale candidate returned a populated observation")
+	}
+	foreign := batch("c")
+	foreign.Grants[0].Authority.ClientFingerprint = strings.Repeat("e", 64)
+	assertRefusal(foreign, ErrBrokerGrant, BrokerGrantNoDiagnostic)
+	expired := batch("d")
+	earlier := s.now().Add(-2 * time.Second)
+	expired.EvidenceNotBefore = &earlier
+	expired.Grants[0].ExpiresAt = earlier.Add(time.Second)
+	assertRefusal(expired, ErrBrokerGrant, BrokerGrantNoDiagnostic)
+	multiple := batch("e")
+	multiple.Grants = append(multiple.Grants, spec)
+	assertRefusal(multiple, ErrBrokerGrant, BrokerGrantNoDiagnostic)
+
+	// These observations are valid at the transaction's opening read. If the
+	// final diagnostic clock sees expiry, rollback or stale inventory, keep
+	// the old ErrBrokerGrant but withhold positive capacity attribution.
+	clock := s.now
+	reference := clock()
+	for _, tc := range []struct {
+		name    string
+		end     time.Time
+		expires time.Time
+	}{
+		{"exact grant expiry", reference.Add(time.Second), reference.Add(time.Second)},
+		{"clock rollback", reference.Add(-time.Nanosecond), spec.ExpiresAt},
+		{"inventory expired", reference.Add(before.Config.MaxObservationAge + time.Nanosecond), spec.ExpiresAt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := b
+			candidate.Grants = []BrokerGrantSpec{spec}
+			candidate.Grants[0].ExpiresAt = tc.expires
+			ticks := 0
+			s.now = func() time.Time {
+				ticks++
+				if ticks == 1 {
+					return reference
+				}
+				return tc.end
+			}
+			defer func() { s.now = clock }()
+			grants, reason, err := s.IssueBrokerGrantsWithDiagnostic(ctx, candidate)
+			if ticks != 2 || reason != BrokerGrantNoDiagnostic || err != ErrBrokerGrant || len(grants) != 0 {
+				t.Fatalf("late clock failure got positive attribution or changed the old result: %v %v (%d reads)", err, reason, ticks)
+			}
+		})
+	}
+
+	var refusedBatches int
+	err = s.db.QueryRowContext(ctx, "SELECT count(*) FROM broker_grant_batches WHERE batch_id<>?", a.ID).Scan(&refusedBatches)
+	after := get()
+	if err != nil || refusedBatches != 0 || after.Sequence != before.Sequence || len(after.Grants) != 1 ||
+		after.Grants[0].ID != issued[0].ID || after.Allocated.Global != profile.Resources {
+		t.Fatalf("refusal changed durable accounting, audit or manifest: %v", err)
+	}
+
+	changeLimits := func(cpu, runners int64) {
+		t.Helper()
+		policy, err := s.BrokerPolicy(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy.Groups[0].Limit.CPU = cpu
+		policy.Groups[0].Limit.Runners = runners
+		if err := s.ReplaceBrokerPolicy(ctx, policy); err != nil {
+			t.Fatal(err)
+		}
+		reconcileSQLite(t, s, nil)
+	}
+	// Both CPU and runner count fail: the runner limit is not the sole cause.
+	changeLimits(profile.Resources.CPU, 1)
+	assertRefusal(batch("b"), ErrBrokerGrant, BrokerGrantNoDiagnostic)
+	changeLimits(budget.CPU, 1)
+	assertRefusal(batch("b"), ErrBrokerGrant, BrokerGrantNamedGroupRunnerLimit)
+	// Changing only that last predicate admits the same grant with A still charged.
+	changeLimits(budget.CPU, 2)
+	more, denialObservation, err := s.IssueBrokerGrantsWithDenialObservation(ctx, batch("b"))
+	if snapshot, ok := denialObservation.Snapshot(); err != nil || ok || snapshot != (BrokerGrantDenialSnapshot{}) ||
+		len(more) != 1 || get().Allocated.Global.Runners != 2 {
+		t.Fatalf("only the named count limit should have blocked B: %v (%d grants)", err, len(more))
+	}
+}
+
+// An offline acceptance caller names the original allocation it believes
+// occupies a shared group's runner slot. That identity has to be resolved
+// inside the very transaction that refuses the next candidate, from the same
+// reservation and inventory rows and with the same accounting rules the cap
+// decision used - never by runner name, never backwards from the aggregate
+// count, never in a second read. A wrong or released identity, or an occupancy
+// the accounting cannot attribute to that one reservation, omits the evidence
+// while leaving the refusal itself untouched. This proves ledger occupancy
+// only: no physical Incus identity, no incarnation and no retirement.
+func TestOfflineSharedCapDenialBindsExactChargedRunner(t *testing.T) {
+	ctx := t.Context()
+	f, req, observation, policies := poolProfileFixture(t)
+	s := f.store
+	state, err := s.ReadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := state.Config
+	budget := Resources{CPU: 4000, RAM: 8192, Disk: 16384, Runners: 4}
+	config.Global = budget
+	host := config.Hosts["a"]
+	host.Budget = budget
+	config.Hosts["a"] = host
+	pool := config.Pools[profilePool]
+	pool.Budget = budget
+	config.Pools[profilePool] = pool
+	raw, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, "UPDATE metadata SET config=? WHERE id=1", raw); err != nil {
+		t.Fatal(err)
+	}
+	profile, err := s.RegisterBrokerPoolProfile(ctx, req, observation, policies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconcileSQLite(t, s, nil)
+	group := ServerGroup{ID: "55555555-5555-4555-8555-555555555555", Name: "Isolated group", Hosts: []string{"a"},
+		Repositories: []string{profileRepo}, Pools: []string{}, Limit: Resources{CPU: budget.CPU, RAM: budget.RAM, Runners: 1}}
+	if err := s.ReplaceBrokerPolicy(ctx, BrokerPolicy{
+		Repositories: []BrokerRepositoryPolicy{{ID: profileRepo, Weight: 1, MaxRunners: 4,
+			Pools: []BrokerPoolPolicy{{ID: profilePool, MaxRunners: 4}}}},
+		Groups: []ServerGroup{group},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reconcileSQLite(t, s, nil)
+	binding, err := s.LookupHostBinding(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A occupies the group's single runner slot as an ordinary ledger
+	// reservation charged by the normal admission path. It is not a grant and
+	// its identity is the immutable request key the ledger already stores.
+	aKey := strings.Repeat("a", 64)
+	if _, err := s.Admit(ctx, Request{Key: aKey, Pool: profilePool, Host: "a", Resources: profile.Resources}); err != nil {
+		t.Fatalf("A did not reserve the shared slot: %v", err)
+	}
+	spec := BrokerGrantSpec{Authority: profile.Authority, Host: "a", HostBindingSequence: binding.Sequence,
+		Resources: profile.Resources, Execution: profile.Execution, ExpiresAt: s.now().Add(time.Hour)}
+	get := func() BrokerGrantState {
+		t.Helper()
+		v, err := s.ReadBrokerGrantState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	batch := func(id string) BrokerGrantBatch {
+		v := get()
+		now := s.now().UTC()
+		return BrokerGrantBatch{ID: strings.Repeat(id, 64), ExpectedSequence: v.Sequence, PolicyRevision: v.Policy.Revision,
+			EvidenceNotBefore: &now, Grants: []BrokerGrantSpec{spec}}
+	}
+	// Every candidate below is refused by exactly the group's runner limit.
+	// Only the bound evidence is allowed to differ between them.
+	refuse := func(id, expected string, wantCharged int64) (BrokerGrantDenialObservation, BrokerGrantDenialSnapshot) {
+		t.Helper()
+		grants, denial, err := s.IssueBrokerGrantsWithBoundDenialObservation(ctx, batch(id), expected)
+		snapshot, ok := denial.Snapshot()
+		if err != ErrBrokerGrant || len(grants) != 0 || !ok {
+			t.Fatalf("expected the ordinary single-candidate refusal for %q: err %v grants %d snapshot %v", expected, err, len(grants), ok)
+		}
+		if snapshot.CandidateBatchDigest == "" || snapshot.PolicyRevision != get().Policy.Revision ||
+			snapshot.GroupID != group.ID || snapshot.RequestedRunners != 1 || snapshot.GroupRunnerLimit != 1 ||
+			snapshot.ChargedGroupRunners != wantCharged || snapshot.ChargedGlobalRunners != wantCharged ||
+			snapshot.ChargedHostRunners != wantCharged || snapshot.ChargedPoolRunners != wantCharged ||
+			snapshot.ObservedAt.IsZero() {
+			t.Fatalf("refusal snapshot changed for %q: %+v", expected, snapshot)
+		}
+		return denial, snapshot
+	}
+	// The refusal decision itself: everything except the candidate's own
+	// digest and the observation clock.
+	decision := func(v BrokerGrantDenialSnapshot) BrokerGrantDenialSnapshot {
+		v.CandidateBatchDigest = ""
+		v.ObservedAt = time.Time{}
+		return v
+	}
+
+	// A well-formed key that resolves to no reservation at all. This fixture
+	// cannot express a resolvable out-of-group key: the observed profile
+	// domains cover only host "a" and indexGroups partitions hosts and pools,
+	// so any reservation Admit accepts already maps into this group. A
+	// resolvable but foreign identity is therefore rejected earlier, and an
+	// unresolvable one must simply bind nothing.
+	wrong := strings.Repeat("b", 64)
+	wrongDenial, wrongSnap := refuse("b", wrong, 1)
+	if charged, ok := wrongDenial.ChargedRunner(); ok || charged != (BrokerGrantDenialChargedRunner{}) {
+		t.Fatalf("an unresolvable key gained bound evidence: %+v", charged)
+	}
+
+	t.Run("exact expiry with an otherwise attributable charge", func(t *testing.T) {
+		candidate := batch("3")
+		clock := s.now
+		reference := clock()
+		candidate.Grants[0].ExpiresAt = reference.Add(time.Second)
+		ticks := 0
+		s.now = func() time.Time {
+			ticks++
+			if ticks == 1 {
+				return reference
+			}
+			return candidate.Grants[0].ExpiresAt
+		}
+		defer func() { s.now = clock }()
+
+		grants, denial, err := s.IssueBrokerGrantsWithBoundDenialObservation(ctx, candidate, aKey)
+		_, observed := denial.Snapshot()
+		_, bound := denial.ChargedRunner()
+		if ticks != 2 || err != ErrBrokerGrant || len(grants) != 0 || observed || bound {
+			t.Fatalf("final expiry changed refusal or produced attribution: %v (%d grants, %d clock reads)", err, len(grants), ticks)
+		}
+	})
+
+	rightDenial, rightSnap := refuse("c", aKey, 1)
+	charged, bound := rightDenial.ChargedRunner()
+	if !bound {
+		t.Fatal("the exact charged runner was not bound to the refusing transaction")
+	}
+	if charged.RequestKey != aKey || charged.GroupID != group.ID || charged.Host != "a" || charged.Pool != profilePool ||
+		charged.ChargedRunners != 1 || charged.GroupRunners != 1 {
+		t.Fatalf("wrong bound runner: %+v", charged)
+	}
+	if !charged.ObservedAt.Equal(rightSnap.ObservedAt) {
+		t.Fatalf("bound evidence carries another transaction's clock: %v vs %v", charged.ObservedAt, rightSnap.ObservedAt)
+	}
+	// Binding the identity changes nothing about the refusal itself.
+	if decision(wrongSnap) != decision(rightSnap) {
+		t.Fatalf("the identity check changed the refusal snapshot: %+v vs %+v", wrongSnap, rightSnap)
+	}
+	// Returned evidence is a detached copy.
+	charged.RequestKey = strings.Repeat("z", 64)
+	if again, ok := rightDenial.ChargedRunner(); !ok || again.RequestKey != aKey {
+		t.Fatalf("changing the returned copy changed the retained evidence: %+v", again)
+	}
+	// The pre-existing entry point keeps its contract: it never invents the
+	// bound evidence, even for an identity that would resolve.
+	if _, denial, err := s.IssueBrokerGrantsWithDenialObservation(ctx, batch("d")); err != ErrBrokerGrant {
+		t.Fatalf("existing entry point changed its refusal: %v", err)
+	} else if _, ok := denial.ChargedRunner(); ok {
+		t.Fatal("the existing denial-observation entry point gained bound evidence")
+	}
+	// A plain issuance call still reports the same wire-facing error.
+	if grants, err := s.IssueBrokerGrants(ctx, batch("e")); err != ErrBrokerGrant || len(grants) != 0 {
+		t.Fatalf("ordinary issuance changed: %v (%d grants)", err, len(grants))
+	}
+
+	// Retire A's identity with the immutable release tombstone, then occupy
+	// the slot again with a successor so the refusal survives. The released
+	// key must bind nothing while the successor is a positive control.
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO releases(request_key,pool,host,cpu,ram,disk,runners,absence_digest,record,released_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		aKey, profilePool, "a", profile.Resources.CPU, profile.Resources.RAM, profile.Resources.Disk, 1,
+		strings.Repeat("d", 64), []byte("{}"), s.now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	successor := strings.Repeat("e", 64)
+	if _, err := s.Admit(ctx, Request{Key: successor, Pool: profilePool, Host: "a", Resources: profile.Resources}); err != nil {
+		t.Fatalf("successor did not take the slot: %v", err)
+	}
+	releasedDenial, releasedSnap := refuse("f", aKey, 1)
+	if charged, ok := releasedDenial.ChargedRunner(); ok || charged != (BrokerGrantDenialChargedRunner{}) {
+		t.Fatalf("a released key gained bound evidence: %+v", charged)
+	}
+	successorDenial, successorSnap := refuse("1", successor, 1)
+	successorCharged, ok := successorDenial.ChargedRunner()
+	if !ok || successorCharged.RequestKey != successor || successorCharged.GroupID != group.ID ||
+		successorCharged.ChargedRunners != 1 || successorCharged.GroupRunners != 1 {
+		t.Fatalf("successor control did not bind: %+v (%v)", successorCharged, ok)
+	}
+	if decision(releasedSnap) != decision(successorSnap) {
+		t.Fatalf("the released-key check changed the refusal snapshot: %+v vs %+v", releasedSnap, successorSnap)
+	}
+
+	// A second, unattributable runner charge in the same group makes the
+	// occupied count larger than any single reservation, so the ledger cannot
+	// claim this identity explains the slot. The refusal itself is unchanged.
+	orphan := InventoryResource{ID: strings.Repeat("9", 64), Host: "a", Pool: profilePool,
+		Resources: Resources{CPU: 500, RAM: 512, Disk: 0, Runners: 1}, State: "idle"}
+	reconcileSQLite(t, s, []InventoryResource{orphan})
+	crowdedDenial, crowdedSnap := refuse("2", successor, 2)
+	if charged, ok := crowdedDenial.ChargedRunner(); ok || charged != (BrokerGrantDenialChargedRunner{}) {
+		t.Fatalf("a second charge still bound evidence: %+v", charged)
+	}
+	if crowdedSnap.ChargedGroupRunners != 2 {
+		t.Fatalf("the second charge was not counted by the cap decision: %+v", crowdedSnap)
+	}
+}
+
+func TestObserveOfflineRunnerCapChecksExactAWithoutMutation(t *testing.T) {
+	ctx := t.Context()
+	f, req, observation, policies := poolProfileFixture(t)
+	s := f.store
+	state, err := s.ReadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := state.Config
+	budget := Resources{CPU: 4000, RAM: 8192, Disk: 16384, Runners: 4}
+	config.Global = budget
+	host := config.Hosts["a"]
+	host.Budget = budget
+	config.Hosts["a"] = host
+	pool := config.Pools[profilePool]
+	pool.Budget = budget
+	config.Pools[profilePool] = pool
+	raw, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, "UPDATE metadata SET config=? WHERE id=1", raw); err != nil {
+		t.Fatal(err)
+	}
+	profile, err := s.RegisterBrokerPoolProfile(ctx, req, observation, policies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconcileSQLite(t, s, nil)
+	group := ServerGroup{ID: "55555555-5555-4555-8555-555555555555", Name: "Isolated group", Hosts: []string{"a"},
+		Repositories: []string{profileRepo}, Pools: []string{}, Limit: Resources{CPU: budget.CPU, RAM: budget.RAM, Runners: 1}}
+	if err := s.ReplaceBrokerPolicy(ctx, BrokerPolicy{
+		Repositories: []BrokerRepositoryPolicy{{ID: profileRepo, Weight: 1, MaxRunners: 4,
+			Pools: []BrokerPoolPolicy{{ID: profilePool, MaxRunners: 4}}}},
+		Groups: []ServerGroup{group},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reconcileSQLite(t, s, nil)
+	binding, err := s.LookupHostBinding(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const runnerA = "readonly-cap-runner-a"
+	aKey := evidenceDigest([]byte(strings.Join([]string{profile.Authority.Controller, profilePool, runnerA}, "\x00")))
+	spec := BrokerGrantSpec{Authority: profile.Authority, Host: "a", HostBindingSequence: binding.Sequence,
+		Resources: profile.Resources, Execution: profile.Execution, ExpiresAt: s.now().Add(time.Hour)}
+	read := func() BrokerGrantState {
+		t.Helper()
+		out, err := s.ReadBrokerGrantState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	candidate := func() OfflineRunnerCapCandidate {
+		v := read()
+		return OfflineRunnerCapCandidate{Spec: spec, ExpectedAuditSequence: v.Sequence,
+			ExpectedPolicyRevision: v.Policy.Revision, EvidenceNotBefore: s.now().UTC(), HeldRequestKey: aKey}
+	}
+	batchCount := func() int {
+		t.Helper()
+		var n int
+		if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM broker_grant_batches").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	noMutation := func(before BrokerGrantState, beforeBatches int) {
+		t.Helper()
+		if after := read(); !reflect.DeepEqual(before, after) || batchCount() != beforeBatches {
+			t.Fatal("read-only candidate check changed the coherent ledger or batch history")
+		}
+	}
+	expect := func(input OfflineRunnerCapCandidate, wantErr error) {
+		t.Helper()
+		before, beforeBatches := read(), batchCount()
+		got, err := s.ObserveOfflineRunnerCap(ctx, input)
+		if err != wantErr {
+			t.Fatalf("unexpected observation result: %+v, %v; want %v", got, err, wantErr)
+		}
+		if wantErr == nil {
+			_, digest, err := grantHash(input)
+			if err != nil || got.CandidateDigest != digest || got.AuditSequence != input.ExpectedAuditSequence ||
+				got.PolicyRevision != input.ExpectedPolicyRevision || got.GroupID != group.ID ||
+				got.Limit != 1 || got.HeldRequestKey != input.HeldRequestKey || got.ObservedAt.IsZero() {
+				t.Fatalf("observation failed to bind the exact offline inputs: %+v, %v", got, err)
+			}
+		} else if got != (OfflineRunnerCapObservation{}) {
+			t.Fatalf("failed check produced an observation: %+v", got)
+		}
+		noMutation(before, beforeBatches)
+	}
+
+	// The same candidate can fit before A's normal ledger admission. The
+	// observational API must never grant it or invent a reservation.
+	expect(candidate(), ErrBrokerGrant)
+	pendingInput := candidate()
+	pending, err := s.IssueBrokerGrants(ctx, BrokerGrantBatch{ID: strings.Repeat("d", 64),
+		ExpectedSequence: pendingInput.ExpectedAuditSequence, PolicyRevision: pendingInput.ExpectedPolicyRevision,
+		EvidenceNotBefore: &pendingInput.EvidenceNotBefore, Grants: []BrokerGrantSpec{pendingInput.Spec}})
+	if err != nil || len(pending) != 1 || pending[0].State != "unused" {
+		t.Fatal("could not create unrelated pending fixture grant", pending, err)
+	}
+	if pendingState := read(); pendingState.Allocated.Global.Runners != 1 || len(pendingState.Reservations) != 0 {
+		t.Fatal("a pending grant must charge the group without a reservation")
+	}
+	expect(candidate(), ErrBrokerGrant)
+	pendingAsA := candidate()
+	pendingAsA.HeldRequestKey = pending[0].ID
+	expect(pendingAsA, ErrBrokerGrant)
+	if err := s.RetireUnusedBrokerGrant(ctx, pending[0].ID, false); err != nil {
+		t.Fatal(err)
+	}
+	hold := Request{Key: aKey, Pool: profilePool, Host: "a", Resources: profile.Resources}
+	if _, err := s.Admit(ctx, hold); err != nil {
+		t.Fatal("ordinary ledger admission failed to charge A", err)
+	}
+	expect(candidate(), nil)
+	staleSequence := candidate()
+	staleSequence.ExpectedAuditSequence--
+	expect(staleSequence, ErrBrokerConflict)
+	wrongPolicy := candidate()
+	wrongPolicy.ExpectedPolicyRevision++
+	expect(wrongPolicy, ErrBrokerConflict)
+	unknownA := candidate()
+	unknownA.HeldRequestKey = strings.Repeat("b", 64)
+	expect(unknownA, ErrBrokerGrant)
+	unqualified := candidate()
+	unqualified.Spec.Authority.ClientFingerprint = strings.Repeat("e", 64)
+	expect(unqualified, ErrBrokerGrant)
+
+	clock := s.now
+	beforeClock, beforeClockBatches := read(), batchCount()
+	for _, tc := range []struct {
+		name string
+		last func(time.Time) time.Time
+	}{
+		{"at expiry", func(start time.Time) time.Time { return start.Add(time.Second) }},
+		{"clock regression", func(start time.Time) time.Time { return start.Add(-time.Nanosecond) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := candidate()
+			start := clock()
+			input.Spec.ExpiresAt = start.Add(time.Second)
+			ticks := 0
+			s.now = func() time.Time {
+				ticks++
+				if ticks == 1 {
+					return start
+				}
+				return tc.last(start)
+			}
+			defer func() { s.now = clock }()
+			got, err := s.ObserveOfflineRunnerCap(ctx, input)
+			if err != ErrBrokerGrant || got != (OfflineRunnerCapObservation{}) || ticks != 2 {
+				t.Fatalf("late sample produced an observation: %+v, %v (%d reads)", got, err, ticks)
+			}
+		})
+	}
+	noMutation(beforeClock, beforeClockBatches)
+
+	// Keep the count failure but introduce another group failure.
+	policy, err := s.BrokerPolicy(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.Groups[0].Limit.CPU = profile.Resources.CPU
+	if err := s.ReplaceBrokerPolicy(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
+	reconcileSQLite(t, s, nil)
+	expect(candidate(), ErrBrokerGrant)
+	policy, err = s.BrokerPolicy(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.Groups[0].Limit.CPU = budget.CPU
+	if err := s.ReplaceBrokerPolicy(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
+	reconcileSQLite(t, s, nil)
+
+	retireOfflineCapFixtureA(t, s, hold, profile.Authority.Controller, runnerA, binding)
+	successor := hold
+	successor.Key = strings.Repeat("f", 64)
+	if _, err := s.Admit(ctx, successor); err != nil {
+		t.Fatal("ordinary successor admission failed", err)
+	}
+	afterRetirement := read()
+	if !afterRetirement.Released[aKey] || afterRetirement.Allocated.Global.Runners != 1 {
+		t.Fatal("turnover fixture did not leave exactly the successor charged")
+	}
+	expect(candidate(), ErrBrokerGrant)
+	exactSuccessor := candidate()
+	exactSuccessor.HeldRequestKey = successor.Key
+	expect(exactSuccessor, nil)
+}
+
+// Offline source fixtures model the independently observed incarnation and
+// teardown only. Real reconciliation, ledger retirement and tombstone
+// accounting run unchanged; the test inserts no reservations or release rows.
+func retireOfflineCapFixtureA(t *testing.T, s *SQLiteStore, hold Request, controller, name string, binding HostBinding) {
+	t.Helper()
+	registerSlotReuseFixtureSource(t)
+	ctx := t.Context()
+	identity := slotReuseFixtureEvidence(hold, 0, s.now()).Identity
+	identity.Controller, identity.Route = controller, binding.OriginFingerprint
+	identity.Daemon, identity.Project = binding.ServerKeyFingerprint, binding.ScopeFingerprint
+	identity.ResourceID = slotReuseResourceID(identity)
+	observe := func(state string) Fence {
+		t.Helper()
+		fence, err := s.BeginReconciliation(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := s.now()
+		row := InventoryResource{ID: identity.ResourceID, Host: hold.Host, Pool: hold.Pool,
+			ReservationKey: hold.Key, Resources: hold.Resources, State: state,
+			listed: incusapi.ListedInstanceObservation{
+				StartedAt: at, CompletedAt: at, FenceDigest: sha256.Sum256([]byte(fence.Nonce)),
+				Subject: incusapi.InstanceIdentitySubject{BackendKeyFingerprint: identity.Daemon,
+					ScopeFingerprint: identity.Project, OriginFingerprint: identity.Route,
+					ServerName: binding.ServerName, ServerVersion: binding.ServerVersion,
+					UUID: identity.Instance, Generation: identity.Generation, ControllerID: identity.Controller,
+					Name: name, Project: "default", PoolID: hold.Pool, ReservationKey: hold.Key,
+					CPUMillis: hold.Resources.CPU, RAMMiB: hold.Resources.RAM, CreatedAt: time.Unix(1, 0).UTC()},
+			}}
+		config := sqliteSnapshot(t, s).Config
+		if err := s.CompleteReconciliation(ctx, fence, InventorySnapshot{Hosts: observations(config, at), Resources: []InventoryResource{row}}); err != nil {
+			t.Fatal(err)
+		}
+		return fence
+	}
+	observe("idle")
+	if _, err := s.MarkDeleting(ctx, hold); err != nil {
+		t.Fatal(err)
+	}
+	fence := observe("deleting")
+	evidence := slotReuseFixtureEvidence(hold, fence.Epoch, s.now())
+	identity.Epoch, identity.ObservedAt = fence.Epoch, evidence.Identity.ObservedAt
+	evidence.Identity = identity
+	digest := slotReuseIdentityDigest(identity)
+	evidence.Settlement.IdentityDigest = digest
+	evidence.Teardown.IdentityDigest = digest
+	evidence.Fence.IdentityDigest = digest
+	released, err := s.ReleaseRetiredSlot(ctx, hold, evidence)
+	if err != nil || released.Replay || released.Request != hold || released.EvidenceDigest == "" {
+		t.Fatal("fixture failed to establish its real one-time tombstone", released, err)
 	}
 }
