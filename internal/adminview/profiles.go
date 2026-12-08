@@ -72,6 +72,13 @@ func (h *Handler) serveProfiles(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.deleteProfile(w, r, parts[0])
+	case len(parts) == 2 && parts[0] != "" && parts[1] == "retire":
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			fail(http.StatusMethodNotAllowed, "POST required")
+			return
+		}
+		h.retireProfile(w, r, parts[0])
 	case len(parts) == 2 && parts[0] != "" && parts[1] == "estimate":
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", "GET")
@@ -204,6 +211,10 @@ func (h *Handler) upsertProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.store.ProfileUpsert(r.Context(), request.Name, request.CPUMillis, request.RAMMiB, request.DiskMiB); err != nil {
+		if errors.Is(err, admission.ErrProfileRetired) {
+			fail(http.StatusConflict, "profile is retired; save the new size under a new name")
+			return
+		}
 		if errors.Is(err, admission.ErrDenied) {
 			fail(http.StatusBadRequest, "invalid runner-size profile")
 			return
@@ -230,6 +241,8 @@ func (h *Handler) deleteProfile(w http.ResponseWriter, r *http.Request, name str
 	}
 	if err := h.store.ProfileDelete(r.Context(), name); err != nil {
 		switch {
+		case errors.Is(err, admission.ErrProfileRetired):
+			fail(http.StatusConflict, "retired profiles are retained for audit")
 		case errors.Is(err, admission.ErrProfile):
 			fail(http.StatusNotFound, "runner-size profile unknown")
 		case errors.Is(err, admission.ErrDenied):
@@ -241,6 +254,56 @@ func (h *Handler) deleteProfile(w http.ResponseWriter, r *http.Request, name str
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"deleted": true, "name": name, "comment": "pool policies referencing this profile fail closed at next dispatch; recreate the profile or reconfigure the pool"})
+}
+
+func (h *Handler) retireProfile(w http.ResponseWriter, r *http.Request, name string) {
+	fail := func(status int, message string) {
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
+	}
+	if !h.profileWriteAuthenticated(w, r) {
+		return
+	}
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || media != "application/json" {
+		fail(http.StatusUnsupportedMediaType, "JSON required")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4097))
+	if err != nil || len(body) > 4096 {
+		fail(http.StatusRequestEntityTooLarge, "request too large")
+		return
+	}
+	if !uniqueJSON(body) {
+		fail(http.StatusBadRequest, "invalid profile retirement request")
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	dec := json.NewDecoder(strings.NewReader(string(body)))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF {
+		fail(http.StatusBadRequest, "invalid profile retirement request")
+		return
+	}
+	err = h.store.ProfileRetire(r.Context(), name, req.Reason)
+	switch {
+	case errors.Is(err, admission.ErrDenied):
+		fail(http.StatusBadRequest, "invalid profile name or audit reason")
+	case errors.Is(err, admission.ErrProfile):
+		fail(http.StatusNotFound, "runner-size profile not found")
+	case err != nil:
+		h.audit("profile retirement unavailable")
+		fail(http.StatusServiceUnavailable, "profile retirement outcome unavailable; refresh profiles before retrying")
+	default:
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"retired":                     true,
+			"name":                        name,
+			"existing_runners_unchanged":  true,
+			"existing_mappings_unchanged": true,
+		})
+	}
 }
 
 // estimateProfile reports the profile fit for one host, or for every enabled

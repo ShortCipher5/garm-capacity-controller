@@ -31,7 +31,7 @@ func (g GuestKernel) ObservePIDNamespaceTermination(ctx context.Context) (PIDNam
 	s := g.state
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.owner.CheckScope(ctx) != nil {
+	if s.closed || s.checkScope(ctx) != nil {
 		return PIDNamespaceTermination{}, ErrCapsule
 	}
 	var before, after unix.Stat_t
@@ -39,7 +39,7 @@ func (g GuestKernel) ObservePIDNamespaceTermination(ctx context.Context) (PIDNam
 	if e != nil || kind != unix.CLONE_NEWPID || unix.Fstat(s.pidns, &before) != nil || before.Ino == 0 || !pidfdTerminated(s.pidfd) {
 		return PIDNamespaceTermination{}, ErrCapsule
 	}
-	if unix.Fstat(s.pidns, &after) != nil || before.Dev != after.Dev || before.Ino != after.Ino || s.owner.CheckScope(ctx) != nil || !pidfdTerminated(s.pidfd) {
+	if unix.Fstat(s.pidns, &after) != nil || before.Dev != after.Dev || before.Ino != after.Ino || s.checkScope(ctx) != nil || !pidfdTerminated(s.pidfd) {
 		return PIDNamespaceTermination{}, ErrCapsule
 	}
 	return PIDNamespaceTermination{before.Ino, time.Now().UTC()}, nil

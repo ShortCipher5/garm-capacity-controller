@@ -15,6 +15,9 @@ type ConnectionTarget struct {
 	Endpoint    string
 	Project     string
 	ExpectedKey string
+	// StoragePool is deployment-owned. Empty means read-only preflight
+	// remains available, but the route cannot enroll capacity.
+	StoragePool string
 	Factory     func(admission.Connection) (Observer, func(), error)
 }
 type ConnectionService struct {
@@ -35,7 +38,7 @@ func NewConnectionService(store *admission.SQLiteStore, targets map[string]Conne
 		s.static[id] = true
 	}
 	for id, t := range targets {
-		if !admission.ValidOnboardingProfileID(id) || !admission.ValidConnectionEndpoint(t.Endpoint) || !admission.ValidConnectionProject(t.Project) || t.Factory == nil {
+		if !admission.ValidOnboardingProfileID(id) || !admission.ValidConnectionEndpoint(t.Endpoint) || !admission.ValidConnectionProject(t.Project) || t.StoragePool != "" && !admission.ValidConnectionProject(t.StoragePool) || t.Factory == nil {
 			return nil, ErrConfiguration
 		}
 		s.targets[id] = t
@@ -54,6 +57,21 @@ func NewConnectionService(store *admission.SQLiteStore, targets map[string]Conne
 	}
 	return s, nil
 }
+
+// RevalidateGuidedEnrollment applies the frozen deployment policy only during
+// explicitly authorized guided-management startup, after its migration and
+// before serving requests. A read-only discovery constructor must not revoke
+// existing enrollments simply because its optional pool targets are absent.
+func (s *ConnectionService) RevalidateGuidedEnrollment(ctx context.Context) error {
+	if s == nil || s.store == nil || ctx == nil {
+		return ErrConfiguration
+	}
+	return s.store.RevalidateConnectedEnrollmentTargets(ctx, func(c admission.Connection, pool string) bool {
+		target, present := s.targets[c.CredentialRef]
+		return present && s.allowed(c) && target.StoragePool != "" && target.StoragePool == pool
+	})
+}
+
 func (s *ConnectionService) allowed(c admission.Connection) bool {
 	t, ok := s.targets[c.CredentialRef]
 	return ok && !s.static[c.ID] && c.Endpoint == t.Endpoint && c.Project == t.Project && (t.ExpectedKey == "" || c.ServerKeySHA256 == t.ExpectedKey)

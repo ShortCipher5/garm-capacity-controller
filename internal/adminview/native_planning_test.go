@@ -6,9 +6,9 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeplanning"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeprovision"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/sshinventory"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 	"golang.org/x/crypto/ssh"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 )
@@ -24,12 +24,7 @@ func TestNativePlanningExplicitReadSaveAndSeparateAuthority(t *testing.T) {
 	if h.SetSSHInventory(inventory, strings.Repeat("c", 64)) != nil {
 		t.Fatal("inventory")
 	}
-	cwd, _ := os.Getwd()
-	dir, e := os.MkdirTemp(cwd, ".planning-api-")
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer os.RemoveAll(dir)
+	dir := testsupport.ProtectedTempDir(t)
 	binding := nativeplanning.Binding{PreparationID: strings.Repeat("a", 64), Host: "host-one", InventoryTarget: inventory.Targets()[0], NativeTarget: nativeprovision.Target{Address: fixture.Plan.Address, Port: 22, AdminUser: fixture.Plan.AdminUser, HostKey: fixture.Plan.HostKey, AdminKeyFingerprint: fixture.Plan.AdminKeyFingerprint}}
 	bindings := map[string]nativeplanning.Binding{"one": binding}
 	if h.ConfigureNativePlanning(bindings, dir, read) == nil {

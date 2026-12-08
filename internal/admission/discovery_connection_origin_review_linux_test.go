@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -20,8 +21,14 @@ var reviewedDiscoveryOriginSQL string
 func TestDiscoveryConnectionOriginAuthenticatedFixture(t *testing.T) {
 	ctx := context.Background()
 	store := detectFixture(t)
-	if _, err := store.db.Exec(reviewedDiscoveryOriginSQL); err != nil {
+	var productionEnrollment bool
+	if err := store.db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='onboarding_connection_enrollments')").Scan(&productionEnrollment); err != nil {
 		t.Fatal(err)
+	}
+	if !productionEnrollment {
+		if _, err := store.db.Exec(reviewedDiscoveryOriginSQL); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var schemaVersion int
 	if err := store.db.QueryRow("PRAGMA user_version").Scan(&schemaVersion); err != nil || schemaVersion != sqliteCurrentVersion {
@@ -29,6 +36,9 @@ func TestDiscoveryConnectionOriginAuthenticatedFixture(t *testing.T) {
 	}
 
 	daemon := testsupport.NewFakeIncus(t, "origin-fixture")
+	daemon.SetHostResources(8, 16384<<20, nil)
+	daemon.SetConnectedEnrollmentPool("dir", 12000<<20, 2000<<20)
+	observer := daemon.ConnectedEnrollmentObserver(t, "runner-pool")
 	subject, err := daemon.Client.PhysicalIdentity(ctx)
 	if err != nil || !subject.Valid() {
 		t.Fatalf("authenticated fixture identity unavailable: %v", err)
@@ -54,6 +64,20 @@ func TestDiscoveryConnectionOriginAuthenticatedFixture(t *testing.T) {
 	}
 	start := time.Now().UTC()
 	data := []byte(`{"fixture":"safe"}`)
+	if productionEnrollment {
+		capBracket, _, err := observer.BeginDiscoveryOrigin(ctx, id, c.ID, c.Revision)
+		if err != nil {
+			t.Fatal(err)
+		}
+		capability, err := observer.ReadConnectedReviewCapability(ctx, capBracket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := capBracket.Finish(); err != nil {
+			t.Fatal(err)
+		}
+		data, _ = json.Marshal(map[string]any{"connected_enrollment_capability": capability})
+	}
 	makeOrigin := func(requestID string, r int64) incusapi.DiscoveryOriginProof {
 		t.Helper()
 		owner, first, err := daemon.Client.BeginDiscoveryOrigin(ctx, requestID, c.ID, r)
@@ -85,7 +109,18 @@ func TestDiscoveryConnectionOriginAuthenticatedFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	budget := Resources{CPU: 1000, RAM: 2048, Disk: 4096, Runners: 1}
-	if err := store.EnrollHostFromReview(ctx, "origin-host", budget, "disabled", result); err != nil {
+	enroll := func(host string, reviewed DiscoveryReview) error {
+		if !productionEnrollment {
+			return store.EnrollHostFromReview(ctx, host, budget, "disabled", reviewed)
+		}
+		proof, err := observer.ObserveConnectedEnrollment(ctx, reviewed.ID, reviewed.Revision, reviewed.Profile, c.Revision)
+		if err != nil {
+			return err
+		}
+		_, err = store.EnrollConnectedHostFromReview(ctx, host, budget, "disabled", reviewed, proof)
+		return err
+	}
+	if err := enroll("origin-host", result); err != nil {
 		t.Fatal(err)
 	}
 	var host, spki string
@@ -94,7 +129,7 @@ JOIN onboarding_review_connection_identity AS i ON i.review_id=r.id WHERE r.id=?
 		host != "origin-host" || spki != subject.ServerKeyFingerprint() {
 		t.Fatalf("enrollment subject mismatch: %v", err)
 	}
-	if err := store.EnrollHostFromReview(ctx, "replay-host", budget, "disabled", result); !errors.Is(err, ErrConflict) {
+	if err := enroll("replay-host", result); !errors.Is(err, ErrConflict) {
 		t.Fatalf("origin proof replay: %v", err)
 	}
 	const revokedID = "22222222-2222-4222-8222-222222222222"
@@ -106,7 +141,7 @@ JOIN onboarding_review_connection_identity AS i ON i.review_id=r.id WHERE r.id=?
 	if _, err := store.TransitionConnection(ctx, c.ID, c.Revision, "revoked", c.ServerKeySHA256); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.EnrollHostFromReview(ctx, "revoked-host", budget, "disabled", expiring); !errors.Is(err, ErrConflict) {
+	if err := enroll("revoked-host", expiring); !errors.Is(err, ErrConflict) {
 		t.Fatalf("revoked review enrollment: %v", err)
 	}
 }

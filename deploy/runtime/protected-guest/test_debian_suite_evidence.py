@@ -196,6 +196,39 @@ class SuiteEvidenceTest(TestCase):
         with mock.patch.object(evidence, "MAX_XZ_MEMORY", 1), self.assertRaises(ValueError):
             evidence.build_suite_evidence(**setup())
 
+    def test_authenticated_packages_admits_long_provides_without_changing_rows(self):
+        long_provides = b"Provides: " + b", ".join(
+            f"librust-winapi+feature{i:04d}-dev".encode() for i in range(2400)
+        ) + b"\n"
+        prefix = b"pRoViDeS: "
+        at_cap = prefix + b"a" * (128 * 1024 - len(prefix) - 1) + b"\n"
+        self.assertGreater(len(long_provides), 64 * 1024)
+        self.assertLess(len(long_provides), len(at_cap))
+        baseline = evidence.build_suite_evidence(**setup())
+        for line in (long_provides, at_cap):
+            args = setup(package_data=line + ROWS[0])
+            matched = evidence.build_suite_evidence(**args)
+            self.assertEqual(tuple(s.rows for s in matched), tuple(s.rows for s in baseline))
+            lock = decode_lock(args["lock_bytes"])
+            self.assertEqual(tuple(p.package for p in match_package_inputs(lock, matched)), lock.packages)
+
+    def test_long_provides_does_not_relax_other_metadata_framing(self):
+        long_value = b"a" * (64 * 1024)
+        cap = 128 * 1024
+        at_cap = b"Provides: " + b"a" * (cap - 11) + b"\n"
+        for name, raw in (
+            ("above hard cap", at_cap[:-1] + b"a\n" + ROWS[0]),
+            ("unterminated", ROWS[0].removesuffix(b"\n") + at_cap[:-1]),
+            ("control", at_cap[:-2] + b"\x00\n" + ROWS[0]),
+            ("duplicate", b"pROVIDEs: a\n" + at_cap + ROWS[0]),
+            ("continuation", b"Provides: a\n " + long_value + b"\n" + ROWS[0]),
+            ("description", b"Description: " + long_value + b"\n" + ROWS[0]),
+        ):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                evidence.build_suite_evidence(**setup(package_data=raw))
+        with self.assertRaisesRegex(ValueError, "oversized or unterminated"):
+            evidence.build_suite_evidence(**setup(alter_release=lambda release: at_cap + release))
+
     def test_complete_rows_preserve_duplicate_stanzas_for_comparator(self):
         args = setup(package_data=ROWS[0] + ROWS[0])
         results = evidence.build_suite_evidence(**args)

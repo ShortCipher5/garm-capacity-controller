@@ -127,6 +127,32 @@ func TestBridgePackageArchiveSealsExactReviewedBytes(t *testing.T) {
 	}
 }
 
+func TestBridgePackageArchivePreviewRequiresCurrentExactBytes(t *testing.T) {
+	data := []byte("reviewed synthetic archive")
+	_, path := bridgePackageSource(t, data)
+	review := bridgePackageReviewFixture(t, bridgePackageFixture(t, data, false), strings.Repeat("a", 64))
+	ctx := t.Context()
+
+	check := func(path string, verified bool) {
+		t.Helper()
+		got := review.verifyLocalArchiveAt(ctx, path, verifiedBridgeNow)
+		preview, ok := got.previewAt(verifiedBridgeNow())
+		if !ok || preview.ArchiveVerified != verified || !preview.PackageStateInspectionRequired || preview.Applied {
+			t.Fatalf("unexpected archive preview: %+v", preview)
+		}
+	}
+	check(path, true)
+	link := filepath.Join(filepath.Dir(path), "alternate")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	check(link, false)
+	if err := os.WriteFile(path, bytes.Repeat([]byte("X"), len(data)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(path, false)
+}
+
 func TestBridgePackageArchiveRefusesDriftAndStaleHandoff(t *testing.T) {
 	data := []byte("synthetic")
 	source, path := bridgePackageSource(t, data)

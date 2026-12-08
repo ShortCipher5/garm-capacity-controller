@@ -29,8 +29,12 @@ func (s *SQLiteStore) confirmOfflineStockDispatchWithHandle(ctx context.Context,
 			return ErrStockCreateHandle
 		}
 		var markers, boundMarkers int
+		// The confirmation marker belongs to this handle's commit: exactly one
+		// marker, recorded after the handle's audit row with the same commit
+		// timestamp. The versioned identity receipt audit row may sit between
+		// the handle audit row and the marker within that same commit.
 		if err := tx.QueryRow(`SELECT COUNT(*),
-COALESCE(SUM(CASE WHEN mark.sequence=initial.sequence+1 AND mark.recorded_at=initial.recorded_at THEN 1 ELSE 0 END),0)
+COALESCE(SUM(CASE WHEN mark.sequence>initial.sequence AND mark.recorded_at=initial.recorded_at THEN 1 ELSE 0 END),0)
 FROM audit AS mark
 LEFT JOIN offline_stock_create_handles AS h ON h.permit_id=mark.request_key
 LEFT JOIN audit AS initial ON initial.sequence=h.record_sequence

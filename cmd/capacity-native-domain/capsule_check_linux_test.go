@@ -20,7 +20,7 @@ func TestCapsuleInspectionIsExplicitAndNeverStarts(t *testing.T) {
 		}
 	}
 	var out bytes.Buffer
-	if err := run([]string{"--capsule-config=/missing"}, &out); err != errConfinement || out.Len() != 0 {
+	if err := run([]string{"--capsule-config=/missing"}, &out); err != errCapsuleDisabled || out.Len() != 0 {
 		t.Fatal("normal path lost early refusal", err)
 	}
 }

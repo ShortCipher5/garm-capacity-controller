@@ -169,6 +169,10 @@ func pin(path, want string) (*os.File, error) {
 	return f, nil
 }
 func inspect(root string, m Manifest) error {
+	return inspectTree(root, m, false)
+}
+
+func inspectTree(root string, m Manifest, mountedImage bool) error {
 	mounts, e := os.ReadFile("/proc/self/mountinfo")
 	if e != nil {
 		return ErrImage
@@ -177,7 +181,7 @@ func inspect(root string, m Manifest) error {
 		f := strings.Fields(line)
 		if len(f) > 4 {
 			p := strings.NewReplacer("\\040", " ", "\\011", "\t", "\\012", "\n", "\\134", "\\").Replace(f[4])
-			if p == root || strings.HasPrefix(p, root+"/") {
+			if (p == root && !mountedImage) || strings.HasPrefix(p, root+"/") {
 				return ErrImage
 			}
 		}
@@ -208,6 +212,13 @@ func inspect(root string, m Manifest) error {
 		if d.IsDir() {
 			if st.Mode().Perm()&0022 != 0 {
 				return ErrImage
+			}
+			if mountedImage && rel == "lost+found" && st.Mode().Perm() == 0700 {
+				entries, err := os.ReadDir(p)
+				if err != nil || len(entries) != 0 {
+					return ErrImage
+				}
+				return nil
 			}
 			for f := range m.Files {
 				if strings.HasPrefix(f, rel+"/") {

@@ -3,6 +3,7 @@ package admission
 import (
 	"database/sql"
 	"reflect"
+	"slices"
 )
 
 // A saved policy restricts new ledger commitments. Its repository IDs are never
@@ -14,6 +15,16 @@ type sharedAdmission struct {
 	repoLimits map[string]int64
 	poolLimits map[string]int64
 	runners    map[string]int64
+}
+
+func (s *sharedAdmission) matchesTier1Scope(scope Tier1ScopePin) bool {
+	if s == nil || s.groups == nil || scope.GroupID == "" ||
+		s.groups.byHost[scope.Host] != scope.GroupID || s.groups.byPool[scope.PoolID] != scope.GroupID {
+		return false
+	}
+	profile, ok := s.profiles[scope.PoolID]
+	return ok && profile.Authority == scope.Authority && profile.Repository == scope.RepositoryID &&
+		slices.Contains(s.groups.groups[scope.GroupID].Repositories, scope.RepositoryID)
 }
 
 func readSharedAdmission(tx *sql.Tx, policy BrokerPolicy, allocated Allocations) (*sharedAdmission, error) {

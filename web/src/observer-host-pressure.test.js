@@ -36,7 +36,8 @@ function mount(initial) {
   };
   const timers = new Map();
   let monotonic = 0, wall = serverAt - 62 * 60000, requests = 0, next = 0, refresh;
-  let snapshot = initial, networkDelay = 800;
+  let snapshot = initial, networkDelay = 800, responseStatus = 200, lastClick;
+  ids.refresh.click = () => (lastClick = ids.refresh.handlers.click());
   class BrowserDate extends Date { static now() { return wall; } }
   const advance = (ms, wallStep = ms) => { monotonic += ms; wall += wallStep; };
   vm.runInNewContext(js, {
@@ -51,15 +52,16 @@ function mount(initial) {
       assert.equal(target, "/admin/api/v1/observer");
       assert.equal(options.headers.Authorization, "Bearer " + token);
       advance(networkDelay);
-      return { status: 200, json: async () => ({
+      return { status: responseStatus, json: async () => ({
         mode: "observation_only", observed_at: stamp(0), hosts: [],
         ...(snapshot === undefined ? {} : { host_pressure: snapshot }),
       }) };
     },
   });
   return {
-    ids, timers, advance, tick: () => refresh(), wake: () => events.visibilitychange(),
+    ids, timers, advance, tick: () => { refresh(); return lastClick; }, wake: () => events.visibilitychange(),
     restore: () => events.pageshow({ persisted: true }),
+    setResponseStatus(status) { responseStatus = status; },
     setRows(rows) { snapshot = rows; }, requestCount: () => requests,
     setNetworkDelay(ms) { networkDelay = ms; },
     rows: () => ids["host-pressure-rows"].children,
@@ -199,6 +201,69 @@ test("malformed swap values are individually unobserved and cannot break other h
   assert.match(rows[0], /RAM available 2 MiB/);
   assert.match(rows[3], /swap in unobserved, out 0 pages\/s\./);
 });
+
+test("auto refresh recovers after a temporary observation failure without retaining readings", async () => {
+  const f = mount([current("ready", 8000, { memoryAvailableBytes: 2097152 })]);
+  f.ids.auto.checked = true;
+  await f.tick();
+  assert.equal(f.requestCount(), 0, "checking Auto cannot start requests before manual refresh");
+
+  f.setResponseStatus(502);
+  await f.ids.refresh.click();
+  await f.tick();
+  assert.equal(f.requestCount(), 1, "an initial unsuccessful refresh cannot arm Auto");
+
+  f.setResponseStatus(200);
+  await f.ids.refresh.click();
+  assert.match(f.rows()[0].children[1].textContent, /RAM available 2 MiB/);
+
+  f.setResponseStatus(502);
+  const failedRequest = f.tick();
+  assert.equal(f.rows().length, 0, "clear previous pressure immediately");
+  assert.equal(f.ids.snapshot.hidden, true);
+  await f.tick();
+  await failedRequest;
+  assert.equal(f.requestCount(), 3, "do not overlap an in-flight auto refresh");
+  assert.equal(f.rows().length, 0);
+  assert.equal(f.ids["host-pressure"].hidden, true);
+  assert.equal(f.timers.size, 0);
+  assert.match(f.ids.status.textContent, /unavailable/i);
+
+  f.setResponseStatus(200);
+  f.setRows([current("ready", 8000, { memoryAvailableBytes: 3145728 })]);
+  f.ids.auto.checked = false;
+  await f.tick();
+  assert.equal(f.requestCount(), 3, "respect Auto being off");
+  f.ids.auto.checked = true;
+  await f.tick();
+  assert.equal(f.requestCount(), 4);
+  assert.match(f.rows()[0].children[1].textContent, /RAM available 3 MiB/);
+
+  f.ids.token.value = "ab".repeat(32);
+  f.ids.token.handlers.input();
+  await f.tick();
+  assert.equal(f.requestCount(), 4, "a different token requires another manual refresh");
+  assert.equal(f.rows().length, 0);
+});
+
+for (const status of [401, 403]) {
+  test(`auto refresh stops after HTTP ${status} until another successful manual refresh`, async () => {
+    const f = mount([current("ready", 8000, { memoryAvailableBytes: 2097152 })]);
+    f.ids.auto.checked = true;
+    await f.ids.refresh.click();
+    f.setResponseStatus(status);
+    await f.tick();
+    assert.match(f.ids.status.textContent, /token was not accepted/i);
+    assert.equal(f.rows().length, 0);
+    f.setResponseStatus(200);
+    await f.tick();
+    assert.equal(f.requestCount(), 2, "never retry a rejected credential unattended");
+    await f.ids.refresh.click();
+    await f.tick();
+    assert.equal(f.requestCount(), 4, "manual refresh can restore polling");
+    assert.match(f.rows()[0].children[1].textContent, /RAM available 2 MiB/);
+  });
+}
 
 test("pressure shows the current host sample time in UTC, not snapshot or browser time", async () => {
   const f = mount([
