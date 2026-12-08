@@ -47,7 +47,7 @@ func (h *Handler) stockRepositoryLifecycle(ctx context.Context, summary admissio
 		proof, err := c.stager.ReviewVerifiedPolicyLink(ctx)
 		if err == nil {
 			view.PoolID, view.Provider = proof.PoolID, proof.Provider
-			view.PolicyLinkReady = h.store.StockRepositoryPolicyLinkReady(ctx, proof.RepositoryID, proof.PoolID, proof.Provider)
+			view.PolicyLinkReady = h.store.StockRepositoryPolicyLinkReady(ctx, c.pin, proof.RepositoryID, proof.PoolID, proof.Provider)
 		}
 	}
 	return view
@@ -66,7 +66,7 @@ func (h *Handler) linkStockRepositoryPolicy(ctx context.Context, req repositoryP
 	if err != nil || proof.PoolID != req.PoolID || proof.RepositoryID != req.RepositoryID {
 		return 0, garmmanagement.ErrStockRepositoryHandoff
 	}
-	return h.store.LinkStockRepositoryPolicy(ctx, req.Revision, proof.RepositoryID, proof.PoolID, proof.Provider, req.Reason, proof.ObservedAt)
+	return h.store.LinkStockRepositoryPolicy(ctx, c.pin, req.Revision, proof.RepositoryID, proof.PoolID, proof.Provider, req.Reason, proof.ObservedAt)
 }
 
 func repositoryPolicyError(err error) (int, string) {

@@ -28,34 +28,39 @@ func (s *SQLiteStore) Tier2StockStageEnrollment(ctx context.Context, p Tier2Stoc
 		return ref, ErrTier2LinkManual
 	}
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		e, err := readActiveConnectedHostEnrollmentTx(ctx, tx, p.HostID)
-		if err != nil || e.StoragePool != p.StoragePool ||
-			(p.DaemonSPKISHA256 != "" && e.DaemonSPKISHA256 != p.DaemonSPKISHA256) {
-			return ErrTier2LinkConflict
-		}
-		var conn Connection
-		if err := readConnection(tx, e.ConnectionID, &conn); err != nil ||
-			conn.State != "approved" || conn.Revision != e.ConnectionRevision ||
-			conn.CredentialRef != p.CredentialRef || conn.Endpoint != p.Endpoint || conn.Project != p.Project {
-			return ErrTier2LinkConflict
-		}
-		config, _, _, _, err := sqliteMetadata(tx)
-		if err != nil {
-			return err
-		}
-		h, ok := config.Hosts[p.HostID]
-		if !ok || h.Mode != "disabled" {
-			return ErrTier2LinkManual
-		}
-		ref = Tier2LinkEnrollmentRef{
-			ID: e.ID, HostID: e.HostID, ReviewID: e.ReviewID, ReviewRevision: e.ReviewRevision,
-			ConnectionID: e.ConnectionID, ConnectionRevision: e.ConnectionRevision, OriginSHA256: e.OriginSHA256,
-			ScopeSHA256: e.ScopeSHA256, DaemonSPKISHA256: e.DaemonSPKISHA256,
-		}
-		return nil
+		var err error
+		ref, err = tier2StockStageEnrollmentTx(ctx, tx, p)
+		return err
 	})
 	if err != nil {
 		return Tier2LinkEnrollmentRef{}, err
 	}
 	return ref, nil
+}
+
+func tier2StockStageEnrollmentTx(ctx context.Context, tx *sql.Tx, p Tier2StockStageTargetPin) (Tier2LinkEnrollmentRef, error) {
+	e, err := readActiveConnectedHostEnrollmentTx(ctx, tx, p.HostID)
+	if err != nil || e.StoragePool != p.StoragePool ||
+		(p.DaemonSPKISHA256 != "" && e.DaemonSPKISHA256 != p.DaemonSPKISHA256) {
+		return Tier2LinkEnrollmentRef{}, ErrTier2LinkConflict
+	}
+	var conn Connection
+	if err := readConnection(tx, e.ConnectionID, &conn); err != nil ||
+		conn.State != "approved" || conn.Revision != e.ConnectionRevision ||
+		conn.CredentialRef != p.CredentialRef || conn.Endpoint != p.Endpoint || conn.Project != p.Project {
+		return Tier2LinkEnrollmentRef{}, ErrTier2LinkConflict
+	}
+	config, _, _, _, err := sqliteMetadata(tx)
+	if err != nil {
+		return Tier2LinkEnrollmentRef{}, err
+	}
+	h, ok := config.Hosts[p.HostID]
+	if !ok || h.Mode != "disabled" {
+		return Tier2LinkEnrollmentRef{}, ErrTier2LinkManual
+	}
+	return Tier2LinkEnrollmentRef{
+		ID: e.ID, HostID: e.HostID, ReviewID: e.ReviewID, ReviewRevision: e.ReviewRevision,
+		ConnectionID: e.ConnectionID, ConnectionRevision: e.ConnectionRevision, OriginSHA256: e.OriginSHA256,
+		ScopeSHA256: e.ScopeSHA256, DaemonSPKISHA256: e.DaemonSPKISHA256,
+	}, nil
 }

@@ -149,7 +149,8 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 		fail(http.StatusUnauthorized, "management token rejected")
 		return
 	}
-	if r.Header.Get("Origin") == "" || !sameOrigin(r) {
+	stockAction := r.URL.Path == "/admin/api/v1/garm/repository-link-policy" || r.URL.Path == "/admin/api/v1/garm/repository-verify-removal"
+	if !sameOrigin(r) || (stockAction && r.Header.Get("Origin") == "") {
 		fail(http.StatusForbidden, "same origin required")
 		return
 	}

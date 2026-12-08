@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -18,12 +19,15 @@ CREATE TABLE IF NOT EXISTS stock_repository_policy_links (
 ) STRICT;
 `
 
-func stockRepositoryPolicyAssignment(tx *sql.Tx, repoID, poolID, provider string) error {
+func stockRepositoryPolicyAssignment(ctx context.Context, tx *sql.Tx, pin Tier2StockStageTargetPin, repoID, poolID, provider string) error {
 	config, _, _, _, err := sqliteMetadata(tx)
 	if err != nil {
 		return err
 	}
-	if _, ok := config.Pools[poolID]; !ok {
+	if pool, ok := config.Pools[poolID]; !ok || !slices.Contains(pool.Hosts, pin.HostID) {
+		return ErrDenied
+	}
+	if _, err := tier2StockStageEnrollmentTx(ctx, tx, pin); err != nil {
 		return ErrDenied
 	}
 	profiles, err := sqliteBrokerPoolProfiles(tx)
@@ -37,17 +41,17 @@ func stockRepositoryPolicyAssignment(tx *sql.Tx, repoID, poolID, provider string
 	return nil
 }
 
-func (s *SQLiteStore) StockRepositoryPolicyLinkReady(ctx context.Context, repoID, poolID, provider string) bool {
+func (s *SQLiteStore) StockRepositoryPolicyLinkReady(ctx context.Context, pin Tier2StockStageTargetPin, repoID, poolID, provider string) bool {
 	return s.readTransaction(ctx, func(tx *sql.Tx) error {
-		return stockRepositoryPolicyAssignment(tx, repoID, poolID, provider)
+		return stockRepositoryPolicyAssignment(ctx, tx, pin, repoID, poolID, provider)
 	}) == nil
 }
 
 // LinkStockRepositoryPolicy publishes an exact verified disabled association
 // with both caps at zero. The caller is the admin handler that re-proved the
 // manual registration and original disabled pool immediately before this call.
-func (s *SQLiteStore) LinkStockRepositoryPolicy(ctx context.Context, revision int64, repoID, poolID, provider, reason string, observedAt time.Time) (int64, error) {
-	if !routeUUID(repoID) || !routeUUID(poolID) || revision < 0 || revision >= 9007199254740990 ||
+func (s *SQLiteStore) LinkStockRepositoryPolicy(ctx context.Context, pin Tier2StockStageTargetPin, revision int64, repoID, poolID, provider, reason string, observedAt time.Time) (int64, error) {
+	if !pin.Valid() || !routeUUID(repoID) || !routeUUID(poolID) || revision < 0 || revision >= 9007199254740990 ||
 		!validAdminText(reason, 256) || !validAdminText(provider, 128) {
 		return 0, ErrDenied
 	}
@@ -63,7 +67,7 @@ func (s *SQLiteStore) LinkStockRepositoryPolicy(ctx context.Context, revision in
 		if policy.Revision != revision {
 			return ErrBrokerConflict
 		}
-		if err := stockRepositoryPolicyAssignment(tx, repoID, poolID, provider); err != nil {
+		if err := stockRepositoryPolicyAssignment(ctx, tx, pin, repoID, poolID, provider); err != nil {
 			return err
 		}
 		for _, repo := range policy.Repositories {
