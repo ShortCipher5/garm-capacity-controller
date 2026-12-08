@@ -484,8 +484,12 @@ func newIncusSetupMonitorObserver(cfg incusSetupMonitorConfig, clean incusSetupC
 }
 
 func (o *incusSetupMonitorObserver) probeReceiptCurrent(now time.Time) bool {
-	raw, err := securefiles.Read(o.cfg.ProbeReceiptFile, 8192)
-	if err != nil || fmtMonitorDigest(raw) != o.cfg.ProbeReceiptSHA256 {
+	return currentTier2MonitorProbeReceipt(o.cfg.ProbeReceiptFile, o.cfg.ProbeReceiptSHA256, o.commissioning.targetID, o.probeHostSHA, now)
+}
+
+func currentTier2MonitorProbeReceipt(file, digest, target, hostPin string, now time.Time) bool {
+	raw, err := securefiles.Read(file, 8192)
+	if err != nil || fmtMonitorDigest(raw) != digest {
 		return false
 	}
 	var rec struct {
@@ -498,7 +502,7 @@ func (o *incusSetupMonitorObserver) probeReceiptCurrent(now time.Time) bool {
 	}
 	if json.Unmarshal(raw, &rec) != nil || !rec.Enabled ||
 		rec.Protocol != "garm-tier2-monitor-inspect/v1" || rec.Profile != "garm-tier2-monitor-inventory-linux/v1" ||
-		rec.TargetID != o.commissioning.targetID || rec.TargetHostSHA256 != o.probeHostSHA ||
+		rec.TargetID != target || rec.TargetHostSHA256 != hostPin ||
 		rec.ExpiresUnixMS <= now.UnixMilli() {
 		return false
 	}
