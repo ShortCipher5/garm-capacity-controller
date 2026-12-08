@@ -1,9 +1,9 @@
 # Tier 2: Repository origination boundary
 
-**Decision pending.** Keep automatic repository creation disabled on stock GARM. The
-prepared-stock path does not require a fork. An automatic native-origination path
-is proposed, not approved; do not modify or replace GARM until Chris explicitly
-accepts the scope and deployment tradeoff.
+Register and unregister in native GARM on stock v0.2.2. The controller guides
+the verified handoff, records the exact association, and manages the linked
+scope. Automatic origination requires an explicitly commissioned compatible
+endpoint.
 
 ## What the pinned stock build can prove
 
@@ -13,25 +13,21 @@ The audited source is [stock GARM v0.2.2, exact commit `fdb779af3b7e467cb71c6a77
 - [Runner create](https://github.com/cloudbase/garm/blob/fdb779af3b7e467cb71c6a77be2187e41bdfcef8/runner/repositories.go#L32-L87): requires admin, resolves the credential by name, checks the slug and starts a repository pool manager. [Storage](https://github.com/cloudbase/garm/blob/fdb779af3b7e467cb71c6a77be2187e41bdfcef8/database/sql/repositories.go#L33-L77) and [repository model](https://github.com/cloudbase/garm/blob/fdb779af3b7e467cb71c6a77be2187e41bdfcef8/database/sql/models.go#L308-L331) retain the slug, forge endpoint and credential relationship, not the immutable GitHub IDs.
 - [API response](https://github.com/cloudbase/garm/blob/fdb779af3b7e467cb71c6a77be2187e41bdfcef8/apiserver/controllers/repositories.go#L53-L64): can return the original GARM UUID, but stock has no request-keyed original acknowledgement to recover after a lost reply. GitHub reads before and after a stock create cannot close that gap or lock a mutable slug or credential across systems.
 
-## Prepared-stock fallback
+## Native stock handoff
 
-Ordinary stock repository administration is separate from Tier 2. Guided
-staging can start only when the controller's retained management journal
-already has a confirmed original registration receipt, with verified GARM UUID
-acknowledgement and exact readback. A new repository created manually in stock
-GARM does not meet that requirement, even if the operator retains the original
-UUID response: the stock operation does not write the controller journal. There
-is no installed manual handoff or import into guided staging. Keep that
-repository in the separate stock administration workflow.
+Commission the exact UUID captured from native administration and independently
+pin the numeric GitHub repository and owner, forge and GARM App credential
+metadata. Add Server checks authenticated GitHub observations, the pinned
+native controller and credential revision, and the exact registration. The
+operator confirms the verified local link or refreshes it against the current
+readback. A confirmed manual link can feed disabled pool staging and dormant
+group review. Resolve an ambiguous native operation in native GARM before
+commissioning a link. See [guided enrollment](tier2-prepared-stock-onboarding.md).
 
-[Existing UUID-only recovery](../repository-registration-origin.md#operator-recovery-for-an-already-acknowledged-registration)
-can complete readback for an original acknowledgement already captured in the
-same controller journal. It cannot import a stock response, create a missing
-intent or acknowledgement, or recover a lost acknowledgement. Never adopt a
-manual row by UUID, slug, or current state. Disabled pool staging and dormant
-linkage are not activation.
+[Original acknowledgment recovery](../repository-registration-origin.md#operator-recovery-for-an-already-acknowledged-registration)
+continues to use the separate controller origination journal.
 
-## Proposed native path, subject to approval
+## Optional compatible origination
 
 Commission a separate default-off, installed origin writer at the GARM
 transaction boundary. This requires a compatible managed build or an upstream
