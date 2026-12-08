@@ -14,12 +14,12 @@ import types
 PROFILE = "debian-trixie-amd64-clean-uefi-fixed-helper/v2"
 BUILD_SCHEMA = "garm-tier2-clean-bootstrap-fixed-helper-build-review/v2"
 SCHEMA = "garm-tier2-clean-bootstrap-fixed-helper-filesystem-observation/v2"
-RECIPE_SHA = "73ed4bb8a408d80764fe6df110e7a7d14332a0fb1078151069c2d0ae49002c92"
+RECIPE_SHA = "91352b199b341c4bbf33e678fedba982bb46426ab3702685649a17ea6d3e7bd4"
 V1_INSPECTOR_SHA = "d81985ba14b223f7b6adb1e6ef3d70ccc703142449c46f019d06f162bdbd31be"
 HELPER = "/usr/local/libexec/garm-prepared-configured-v1"
-HELPER_SHA = "aa20a8cdbd942e8658b5c7688d3d4e202a7b1b1a5191e1e80ebc3830d5385379"
+HELPER_SHA = "b1ab0ce89e65a81d629180513a30b4b04adf2bf7c8b1e36c00c62b153c0c299d"
 HELPER_BYTES = 23182
-MANIFEST_SHA = "ae457456eb1310c252830ee2a324f5aec56b043a3e0e3e9185a26668d2210124"
+MANIFEST_SHA = "7034f14f4583c7dede16d70415e5b882b5902ca1ac1cde56027381f07bd4f1b8"
 HELPER_ANCESTORS = frozenset(("/", "/usr", "/usr/local", "/usr/local/libexec"))
 FILE_CAP = 256 * 1024**2
 ROOT_BYTES_CAP = 8 * 1024**3

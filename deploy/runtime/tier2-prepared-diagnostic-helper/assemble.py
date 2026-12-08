@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproduce/verify the fixed prepared-configured diagnostic v1 release bytes."""
+"""Reproduce/verify the fixed prepared-configured diagnostic release bytes."""
 import argparse
 import ast
 import hashlib
@@ -12,15 +12,17 @@ import sys
 HERE = Path(__file__).resolve().parent
 DEFAULT_SOURCE = HERE.parents[2]
 NAME = "garm-prepared-configured-v1"
-MANIFEST_NAME = "manifest-v1.json"
+VERSION = 2
+MANIFEST_NAME = f"manifest-v{VERSION}.json"
 INSTALL_PATH = "/usr/local/libexec/" + NAME
-# Pin the reviewed version; even an assembler change must not republish v1.
-V1_HELPER_SHA256 = "aa20a8cdbd942e8658b5c7688d3d4e202a7b1b1a5191e1e80ebc3830d5385379"
-V1_MANIFEST_SHA256 = "ae457456eb1310c252830ee2a324f5aec56b043a3e0e3e9185a26668d2210124"
+# The fixed install path is part of the restricted execution contract.
+# Pin the release bytes independently of the path and refuse republishing it.
+HELPER_SHA256 = "b1ab0ce89e65a81d629180513a30b4b04adf2bf7c8b1e36c00c62b153c0c299d"
+MANIFEST_SHA256 = "7034f14f4583c7dede16d70415e5b882b5902ca1ac1cde56027381f07bd4f1b8"
 
 RECIPE = ("internal/incussetup/recipe.py",
-          "741acbfb3104fbfa5b491605e8733abc12327da6",
-          "73ed4bb8a408d80764fe6df110e7a7d14332a0fb1078151069c2d0ae49002c92")
+          "dcc8566d379431b66d4528dc6e0646f538df4be3",
+          "91352b199b341c4bbf33e678fedba982bb46426ab3702685649a17ea6d3e7bd4")
 COMPANION = ("internal/incussetup/prepared_configured.py",
              "30541c45df67a8e8d4fa52c9f27e3f085e80a696",
              "fe6720ad6d612416131d02e549539e7586ed91a414a7d100344f61356e2fa638")
@@ -297,8 +299,8 @@ def release_bytes(source):
             + slice_nodes(companion, COMPANION_SYMBOLS) + "\n" + FINISH).encode("utf-8")
     compile(code, INSTALL_PATH, "exec", dont_inherit=True)
     manifest = {
-        "schema": "garm-tier2-prepared-diagnostic-helper-manifest/v1",
-        "version": 1,
+        "schema": f"garm-tier2-prepared-diagnostic-helper-manifest/v{VERSION}",
+        "version": VERSION,
         "sources": [{"path": pin[0], "git_blob_sha1": pin[1], "sha256": pin[2], "size": len(raw)}
                     for pin, raw in ((RECIPE, recipe), (COMPANION, companion))],
         "artifact": {"file": NAME, "path": INSTALL_PATH, "size": len(code), "sha256": sha256(code),
@@ -316,8 +318,8 @@ def release_bytes(source):
 
 def pinned_release(source):
     expected = release_bytes(source)
-    if sha256(expected[NAME]) != V1_HELPER_SHA256 or sha256(expected[MANIFEST_NAME]) != V1_MANIFEST_SHA256:
-        raise Refused("immutable v1 artifact or manifest diverged; review and bump the version")
+    if sha256(expected[NAME]) != HELPER_SHA256 or sha256(expected[MANIFEST_NAME]) != MANIFEST_SHA256:
+        raise Refused(f"immutable v{VERSION} artifact or manifest diverged; review and bump the version")
     return expected
 
 
@@ -359,7 +361,7 @@ def main(argv=None):
         if args.mode == "render":
             stage(args.bundle, expected)
         verify(args.bundle, expected)
-        print(V1_HELPER_SHA256 + "  " + NAME)
+        print(HELPER_SHA256 + "  " + NAME)
         return 0
     except (OSError, ValueError, SyntaxError, Refused) as error:
         print(f"offline release refused: {error}", file=sys.stderr)

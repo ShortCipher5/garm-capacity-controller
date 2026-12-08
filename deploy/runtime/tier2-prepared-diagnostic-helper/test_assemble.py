@@ -20,12 +20,12 @@ class ReleaseTests(TestCase):
         self.assertEqual(generated, assemble.pinned_release(assemble.DEFAULT_SOURCE))
         self.assertEqual(generated[assemble.MANIFEST_NAME], (assemble.HERE / assemble.MANIFEST_NAME).read_bytes())
         manifest = json.loads(generated[assemble.MANIFEST_NAME])
-        self.assertEqual(manifest["version"], 1)
+        self.assertEqual(manifest["version"], assemble.VERSION)
         self.assertEqual(manifest["artifact"], {
             "argv": [], "file": assemble.NAME, "gid": 0,
             "interpreter": ["/usr/bin/python3", "-IS"], "mode": "0500",
             "path": assemble.INSTALL_PATH, "setuid": False,
-            "sha256": assemble.V1_HELPER_SHA256, "size": len(generated[assemble.NAME]), "uid": 0,
+            "sha256": assemble.HELPER_SHA256, "size": len(generated[assemble.NAME]), "uid": 0,
         })
         payload = generated[assemble.NAME].decode()
         self.assertTrue(payload.startswith("#!/usr/bin/python3 -IS\n"))
@@ -93,7 +93,7 @@ class ReleaseTests(TestCase):
             with self.assertRaisesRegex(assemble.Refused, "owner-only"):
                 assemble.verify(link, expected)
 
-    def test_different_recipe_cannot_be_released_as_v1(self):
+    def test_changed_artifact_requires_a_new_release_version(self):
         with patch.object(assemble, "FINISH", assemble.FINISH + "\n# changed staging text\n"):
             with self.assertRaisesRegex(assemble.Refused, "bump the version"):
                 assemble.pinned_release(assemble.DEFAULT_SOURCE)

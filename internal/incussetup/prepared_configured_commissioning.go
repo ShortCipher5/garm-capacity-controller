@@ -19,8 +19,8 @@ import (
 const (
 	PreparedConfiguredHelperPath = "/usr/local/libexec/garm-prepared-configured-v1"
 	PreparedConfiguredPrincipal  = "garm-prepared-diagnostic"
-	preparedHelperSHA256         = "aa20a8cdbd942e8658b5c7688d3d4e202a7b1b1a5191e1e80ebc3830d5385379"
-	preparedManifestSHA256       = "ae457456eb1310c252830ee2a324f5aec56b043a3e0e3e9185a26668d2210124"
+	preparedHelperSHA256         = "b1ab0ce89e65a81d629180513a30b4b04adf2bf7c8b1e36c00c62b153c0c299d"
+	preparedManifestSHA256       = "7034f14f4583c7dede16d70415e5b882b5902ca1ac1cde56027381f07bd4f1b8"
 	preparedCommissioningTTL     = 2 * time.Minute
 	preparedCommissioningSchema  = "garm-tier2-prepared-configured-commissioning/v1"
 	preparedObservationDomain    = "garm-tier2-prepared-installed-observation/v1\x00"
