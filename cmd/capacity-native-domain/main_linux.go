@@ -47,8 +47,15 @@ func run(args []string, output io.Writer) error {
 	controlPath := flags.String("control-config", "", "root0600 experimental authenticated owner control configuration")
 	renderUnit := flags.Bool("render-bounded-unit", false, "print required manager unit; never install or start")
 	boundaryPath := flags.String("boundary-config", "", "root0600 finite domain-boundary configuration (experimental, no activation)")
+	checkDir := flags.String("check-dir-allocation", "", "inspect an already enrolled private dir allocation without starting or changing it")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if *checkDir != "" {
+		if flags.NArg() != 0 || flags.NFlag() != 1 {
+			return errOwner
+		}
+		return checkDirAllocation(*checkDir, output)
 	}
 	if *capsulePath != "" {
 		if flags.NArg() != 0 || *directory != "" || *binary != "" || *helper != "" || *controlPath != "" || *boundaryPath != "" ||

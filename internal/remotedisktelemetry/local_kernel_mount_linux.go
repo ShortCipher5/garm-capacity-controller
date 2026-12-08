@@ -135,6 +135,11 @@ func localMountInfoCrosswalk(raw []byte, ordinary uint64, review localReview) bo
 		if separator < 0 || len(fields) != separator+4 || string(fields[separator+1]) != "ext4" {
 			return false
 		}
+		// Guarded dir observes a complete, privately mounted filesystem.
+		// It cannot use an Incus bind alias, a propagated mount or a subroot.
+		if review.privateMountRoot && (separator != 6 || string(fields[3]) != "/") {
+			return false
+		}
 		seen = true
 	}
 	return seen
