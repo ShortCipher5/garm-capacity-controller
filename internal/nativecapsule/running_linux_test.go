@@ -32,7 +32,7 @@ func TestRunningZeroRefusesAuthority(t *testing.T) {
 }
 func TestNspawnMachineFitsFullBirth(t *testing.T) {
 	b := strings.Repeat("a", 64)
-	args, err := args(launchSpec{Image: "/root/image.raw", Socket: "/root/birth/bootstrap.sock", Birth: b, Start: 1 << 24, Count: 1 << 24})
+	args, err := args(launchSpec{Root: runtimeImageRoot, Socket: nativezfs.ArtifactMount + "/state/" + b + "/bootstrap.sock", Birth: b, Start: 1 << 24, Count: 1 << 24})
 	if err != nil {
 		t.Fatal(err)
 	}

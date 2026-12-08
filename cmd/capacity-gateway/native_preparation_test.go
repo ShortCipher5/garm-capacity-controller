@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeprepare"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeprovision"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 	"golang.org/x/crypto/ssh"
 	"os"
 	"path/filepath"
@@ -17,12 +18,7 @@ import (
 )
 
 func TestNativePreparationDeploymentLoadAndRestrictedKeyRefusal(t *testing.T) {
-	cwd, _ := os.Getwd()
-	dir, e := os.MkdirTemp(cwd, ".preparation-load-")
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer os.RemoveAll(dir)
+	dir := testsupport.ProtectedTempDir(t)
 	bundleDir := filepath.Join(dir, "bundle")
 	journal := filepath.Join(dir, "journal")
 	os.Mkdir(bundleDir, 0700)

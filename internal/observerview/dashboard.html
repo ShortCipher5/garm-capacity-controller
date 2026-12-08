@@ -27,6 +27,11 @@
         <p>Raw used and total bytes for configured pools, including when no runners are active. These are not bytes available to runners and are never used for placement.</p>
         <div id="incus-pool-samples"></div>
       </section>
+      <section id="host-pressure" aria-labelledby="host-pressure-title" hidden>
+        <h2 id="host-pressure-title">Host pressure</h2>
+        <p>Operating-system diagnostics only. Full pressure measures time all non-idle tasks were stalled, not utilization. Zero full pressure does not rule out partial stalls. These readings are not runner usage or permission to place work.</p>
+        <div id="host-pressure-rows"></div>
+      </section>
       <h2>Running guest telemetry</h2>
       <p>CPU is accumulated user and system time since guest start, not a percent. Missing values are not zero.</p>
       <div id="hosts"></div>

@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
 )
 
 const sqliteDiscoveryReviewSchema = `
@@ -37,6 +39,12 @@ func (s *SQLiteStore) RecordDiscoveryReview(ctx context.Context, id, profile str
 // RecordConnectionDiscoveryReview rejects observations that completed after a
 // connection revision/revocation. The check and review persistence are atomic.
 func (s *SQLiteStore) RecordConnectionDiscoveryReview(ctx context.Context, id, profile string, observedAt time.Time, snapshot []byte, detected *Resources, connectionRevision int64) (DiscoveryReview, error) {
+	return s.RecordConnectionDiscoveryReviewWithOrigin(ctx, id, profile, observedAt, snapshot, detected, connectionRevision, incusapi.DiscoveryOriginProof{})
+}
+
+// RecordConnectionDiscoveryReviewWithOrigin keeps the exact same sanitized
+// review. A separately observed origin, when present, is committed atomically.
+func (s *SQLiteStore) RecordConnectionDiscoveryReviewWithOrigin(ctx context.Context, id, profile string, observedAt time.Time, snapshot []byte, detected *Resources, connectionRevision int64, origin incusapi.DiscoveryOriginProof) (DiscoveryReview, error) {
 	review := DiscoveryReview{ID: id, Profile: profile}
 	if !ValidOnboardingRequestID(id) || !ValidOnboardingProfileID(profile) || observedAt.IsZero() || len(snapshot) == 0 || len(snapshot) > 2<<20 || !json.Valid(snapshot) {
 		return review, ErrDenied
@@ -91,6 +99,15 @@ func (s *SQLiteStore) RecordConnectionDiscoveryReview(ctx context.Context, id, p
 		if _, err = tx.Exec("INSERT INTO onboarding_reviews(id,revision,profile,observed_at,snapshot,detected,current) VALUES(?,?,?,?,?,?,1)", id, review.Revision, profile, observedAt.UTC().Format(time.RFC3339Nano), snapshot, totals); err != nil {
 			return err
 		}
+		connectedSchema, err := connectedEnrollmentSchema(tx)
+		if err != nil {
+			return err
+		}
+		if (connectedSchema || OnboardingOriginReviewEnabled) && origin != (incusapi.DiscoveryOriginProof{}) {
+			if err := insertDiscoveryConnectionOrigin(ctx, tx, id, review.Revision, profile, connection, observedAt, s.now(), origin); err != nil {
+				return err
+			}
+		}
 		return sqliteAudit(tx, "onboarding_review_recorded", id, s.now())
 	})
 	return review, err
@@ -129,6 +146,24 @@ func (s *SQLiteStore) EnrollHostFromReview(ctx context.Context, hostID string, b
 		age := s.now().Sub(when)
 		if age < 0 || age > config.MaxObservationAge {
 			return ErrConflict
+		}
+		connectedSchema, err := connectedEnrollmentSchema(tx)
+		if err != nil {
+			return err
+		}
+		if connectedSchema || !OnboardingOriginReviewEnabled {
+			var dynamic bool
+			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM onboarding_connections WHERE id=?)", profile).Scan(&dynamic); err != nil {
+				return err
+			}
+			if dynamic {
+				return ErrDenied // Dynamic enrollment must present the fresh sealed receipt.
+			}
+		}
+		if OnboardingOriginReviewEnabled {
+			if err := checkDiscoveryConnectionOrigin(ctx, tx, review.ID, review.Revision, profile, when, s.now()); err != nil {
+				return err
+			}
 		}
 		var totals *Resources
 		if len(detected) > 0 {

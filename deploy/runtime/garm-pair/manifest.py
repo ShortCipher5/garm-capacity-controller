@@ -10,7 +10,7 @@ import sys
 GARM = '154638445c3949c1958b01812f69d9a1e4d82684'
 PATCH = '87e0d61751d4b9ffa15322cff09557f0a1094fdd68464fe840a12ffe01bb0660'
 FRONTEND = 'docker/dockerfile:1'
-BASES = {'node:22.23.4-bookworm-slim', 'golang:1.26.10-bookworm', 'debian:bookworm-slim'}
+BASES = {'node:22.23.4-bookworm-slim', 'golang:1.26.11-bookworm', 'debian:bookworm-slim'}
 
 
 def sha(path): return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -71,7 +71,7 @@ def validate(record):
     assert set(values['dependency_files']) == {'controller_go_mod', 'controller_go_sum', 'web_lock', 'garm_go_mod', 'garm_go_sum', 'garm_vendor_modules'}
     assert set(values['dockerfiles']) == {'controller', 'garm'}
     assert set(values['binaries']) == {'garm', 'capacity-provider', 'capacity-gateway', 'capacity-ledger', 'pair-probe'}
-    assert values['platform'] == 'linux/amd64' and values['toolchain'] == 'go1.26.10'
+    assert values['platform'] == 'linux/amd64' and values['toolchain'] == 'go1.26.11'
     assert values['runtime_libc'] == 'glibc 2.36'
     expected = version(values, record['images'])
     assert record['bundle_version'] == expected

@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { writerRecoveryEvidence, writerRecoveryEvidenceGuidance, writerRecoveryReport, writerRecoveryState } from "./garm-recovery.js";
+import { pendingWriteRecoveryGuidance, writerRecoveryEvidence, writerRecoveryEvidenceGuidance, writerRecoveryReport, writerRecoveryState } from "./garm-recovery.js";
 import { observePendingPoolSettings, pendingPoolObservationGuidance } from "./garm-pending-pool-observation.js";
 
 export function GarmRecoveryPanel({ snapshot, conflict, unavailable, uncertain }) {
@@ -28,7 +28,7 @@ export function GarmRecoveryPanel({ snapshot, conflict, unavailable, uncertain }
       <li>Stop additional settings edits in other Garm UI, CLI and automation sessions while investigating. Do not stop running jobs or delete runners.</li>
       <li>Preserve the authoritative settings journal and the pending request ID. Download the diagnostic summary below for the operator investigating the writer.</li>
       <li>For an externally coordinated installation, re-establish one settings writer before editing. For a managed installation, a revoked topology or identity boundary must be revalidated by its supervisor; a page refresh does not restore that authority.</li>
-      <li>{snapshot?.pending?.resolution_available === true ? "Use the existing exact receipt-resolution action only for the recorded request. If it remains uncertain, keep it blocked." : "If the stock write has an unknown outcome, investigate the original writer and preserve the block. Current settings alone cannot safely resolve it."}</li>
+      <li>{pendingWriteRecoveryGuidance(snapshot, { unavailable })}</li>
     </ol>
     <button type="button" className="quiet" onClick={download}>Download writer diagnostic summary</button>
     <p>No reset, force-write, credential change or automatic retry is performed here.</p>

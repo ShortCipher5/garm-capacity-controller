@@ -111,8 +111,13 @@ monitoring on this branch:
   and the same verified per-host Incus clients the gateway provisions
   through. It is off by default.
 - Enrollment for this collector is from static gateway host configuration.
-  Approving a dynamic connection in Servers does not start historical
-  collection. Each sweep samples the visible Incus project guests.
+  Approving a dynamic connection or enrolling a disabled host in Servers
+  does not start historical collection. Each configured client must first
+  pass the gateway durable daemon binding and immutable transport pin; if
+  reconciliation cannot bind it, no monitoring reads are sent to that
+  target. A working TLS connection or a discovery response does not qualify.
+  Each later sweep still checks pinned root identity before reading the
+  visible Incus project guests.
   A successful `HostTotals` read is a witness, not the source of a
   history row. These numbers do not measure whole-server CPU, available
   RAM, a backing filesystem, or resource use for an individual CI job.

@@ -120,3 +120,79 @@ func TestGarmJournalLargeHistoryPreservesStatusAndNarrowedScopePrivacy(t *testin
 		t.Fatal("narrowed scope exposed former settings or lost global pending block")
 	}
 }
+
+type failingOverviewRemote struct {
+	*boundedJournalRemote
+	onSnapshot func()
+}
+
+func (r *failingOverviewRemote) Snapshot(context.Context) (garmapi.ManagementSnapshot, error) {
+	r.onSnapshot()
+	return garmapi.ManagementSnapshot{}, errors.New("remote settings unavailable")
+}
+
+func TestGarmJournalUnavailableSettingsReadsTheCurrentHold(t *testing.T) {
+	for _, mode := range []string{"new hold", "journal unreadable"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			const poolID = "00000000-0000-4000-8000-000000000001"
+			const requestID = "00000001-0000-4000-8000-000000000000"
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "journal.db")
+			journal, err := garmmanagement.InitializeJournal(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = journal.Close() })
+			writerRemote := &boundedJournalRemote{unknown: true, pool: garmapi.ManagedPool{
+				ID: poolID, ProviderName: "capacity", Fingerprint: fmt.Sprintf("%064x", 1),
+				Enabled: true, MaxRunners: 4, MinIdleRunners: 1, Generation: 1,
+			}}
+			writer, err := garmmanagement.New(writerRemote, journal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			remote := &failingOverviewRemote{
+				boundedJournalRemote: &boundedJournalRemote{pool: writerRemote.pool},
+				onSnapshot: func() {
+					if mode == "journal unreadable" {
+						if err := journal.Close(); err != nil {
+							t.Fatal(err)
+						}
+						return
+					}
+					// Simulate a local request recording an unresolved result
+					// while this overview is awaiting the remote settings.
+					priority := uint64(1)
+					if _, err := writer.UpdatePool(ctx, requestID, poolID, writerRemote.pool.Fingerprint,
+						garmapi.PoolUpdate{Priority: &priority}, "simulate uncertain result"); !errors.Is(err, garmmanagement.ErrOutcomeUnknown) {
+						t.Fatalf("could not establish the intervening hold: %v", err)
+					}
+				},
+			}
+			manager, err := garmmanagement.New(remote, journal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			adapter, err := NewJournalledGarm(manager, true, []string{poolID}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			view, err := adapter.Snapshot(ctx)
+			if mode == "journal unreadable" {
+				if err == nil {
+					t.Fatalf("unreadable current journal was presented as an available overview: %+v", view)
+				}
+				return
+			}
+			if err != nil || view.SettingsAvailable || view.WritesEnabled || !view.WriteBlocked ||
+				view.Pending == nil || view.Pending.RequestID != requestID || view.Pending.State != "unknown" ||
+				view.Pending.ResolutionAvailable {
+				t.Fatalf("overview lost the intervening hold: %+v, %v", view, err)
+			}
+		})
+	}
+}

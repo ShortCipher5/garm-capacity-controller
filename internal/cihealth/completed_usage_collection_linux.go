@@ -16,10 +16,21 @@ type CompletedUsageWindow struct {
 	start, end, issued           time.Time
 }
 
+// completedUsageActive checks the request deadline itself, even if context
+// cancellation delivery has not caught up. It uses the local controller clock,
+// not the retained observation clock used for expiry and data validation.
+func completedUsageActive(ctx context.Context) bool {
+	if !historyActive(ctx) {
+		return false
+	}
+	due, bounded := ctx.Deadline()
+	return !bounded || time.Now().Before(due)
+}
+
 // tryCollectionLocks keeps a bounded collection from queuing behind file I/O
 // on either store. Check cancellation again after acquiring both locks.
 func (s *UsageAttachmentStore) tryCollectionLocks(ctx context.Context, job JobKey, expected *History) func() {
-	if s == nil || !historyActive(ctx) || !s.mu.TryLock() {
+	if s == nil || !completedUsageActive(ctx) || !s.mu.TryLock() {
 		return nil
 	}
 	h := s.history
@@ -31,7 +42,7 @@ func (s *UsageAttachmentStore) tryCollectionLocks(ctx context.Context, job JobKe
 		h.mu.Unlock()
 		s.mu.Unlock()
 	}
-	if !historyActive(ctx) || s.root == nil || s.currentFD == nil || s.failed || s.now == nil ||
+	if !completedUsageActive(ctx) || s.root == nil || s.currentFD == nil || s.failed || s.now == nil ||
 		h.currentFD == nil || h.failed {
 		unlock()
 		return nil
@@ -59,7 +70,7 @@ func (s *UsageAttachmentStore) BeginCompletedUsage(ctx context.Context, h *Histo
 	// then remain fresh for strictly less than one more gap.
 	if !member || row.Phase != Completed || !validTime(row.StartedAt) || !row.CompletedAt.After(row.StartedAt) ||
 		row.CompletedAt.Sub(row.StartedAt) > MaxJobResourceWindow || row.CompletedAt.After(row.ObservedAt) ||
-		!now.Before(row.CompletedAt.Add(2*MaxJobResourceGap)) {
+		!now.Before(row.CompletedAt.Add(2*MaxJobResourceGap)) || !completedUsageActive(ctx) {
 		return none, false
 	}
 	return CompletedUsageWindow{s, s.currentFD, h.currentFD, job, row.StartedAt.UTC(), row.CompletedAt.UTC(), now}, true
@@ -75,7 +86,7 @@ func (w CompletedUsageWindow) Current(ctx context.Context) bool {
 		return false
 	}
 	defer unlock()
-	return w.currentLocked() && historyActive(ctx)
+	return w.currentLocked() && completedUsageActive(ctx)
 }
 
 func (w CompletedUsageWindow) currentLocked() bool {

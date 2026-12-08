@@ -15,6 +15,16 @@ func (m *ManagementClient) ManagementIdentity() string {
 	if m.managedIdentity != "" {
 		return m.managedIdentity
 	}
-	hash := sha256.Sum256([]byte("garm-v0.2.1-management\x00" + m.base))
+	return managementIdentityForBase(m.base)
+}
+
+// ManagementIdentity describes the configured conditional API destination, not
+// its protocol or authority. Plans must pin an installed build separately.
+func (m *ConditionalManagementClient) ManagementIdentity() string {
+	return managementIdentityForBase(m.base)
+}
+
+func managementIdentityForBase(base string) string {
+	hash := sha256.Sum256([]byte("garm-v0.2.1-management\x00" + base))
 	return hex.EncodeToString(hash[:])
 }

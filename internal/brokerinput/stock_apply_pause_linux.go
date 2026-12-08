@@ -136,13 +136,20 @@ func (c *StockApplyController) RecoverScope(ctx context.Context, scope [sha256.S
 	var recovery StockApplyRecovery
 	err := c.journal.transaction(ctx, func(tx *sql.Tx) error {
 		var err error
-		recovery, err = c.scopeRecovery(tx, key)
-		if err != nil || recovery.Operation == nil {
-			return err
-		}
-		recovery.RecordedReadback, err = lastStockApplyReadback(tx, recovery.Operation)
+		recovery, err = stockApplyRecoveryRead(tx, key, c.journal.lineage)
 		return err
 	})
+	if err != nil {
+		return StockApplyRecovery{}, err
+	}
+	return recovery, nil
+}
+
+func stockApplyRecoveryRead(tx *sql.Tx, key, lineage string) (StockApplyRecovery, error) {
+	recovery, err := stockApplyScopeRecovery(tx, key, lineage)
+	if err == nil && recovery.Operation != nil {
+		recovery.RecordedReadback, err = lastStockApplyReadback(tx, recovery.Operation)
+	}
 	if err != nil {
 		return StockApplyRecovery{}, err
 	}
@@ -241,6 +248,10 @@ func writeStockApplyMode(tx *sql.Tx, key string, paused bool, event, reason stri
 }
 
 func (c *StockApplyController) scopeRecovery(tx *sql.Tx, key string) (StockApplyRecovery, error) {
+	return stockApplyScopeRecovery(tx, key, c.journal.lineage)
+}
+
+func stockApplyScopeRecovery(tx *sql.Tx, key, lineage string) (StockApplyRecovery, error) {
 	recovery := StockApplyRecovery{Scope: key, Inflight: StockApplyInflightNone, Reason: stockApplyReasonNoOpenOperation}
 	state, err := loadStockApplyScope(tx, key, false)
 	if err != nil {
@@ -258,7 +269,7 @@ func (c *StockApplyController) scopeRecovery(tx *sql.Tx, key string) (StockApply
 	} else if err != nil || !state.modeRecorded || seq < 1 || state.paused != (kind != "pause_exited") {
 		return StockApplyRecovery{}, ErrStockApplyJournal
 	}
-	digest := sha256.Sum256([]byte(c.journal.lineage + "/" + key + "/" + strconv.FormatInt(seq, 10)))
+	digest := sha256.Sum256([]byte(lineage + "/" + key + "/" + strconv.FormatInt(seq, 10)))
 	recovery.ModeRevision = hex.EncodeToString(digest[:])
 	recovery.Paused = state.paused
 	recovery.Operation = state.operation

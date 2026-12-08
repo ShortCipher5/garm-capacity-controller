@@ -55,7 +55,7 @@ func newCapsule(ctx context.Context, r *nativecapsule.Running, p Policy, network
 		return nil, ErrNative
 	}
 	c := &Client{capsule: r, policy: p, http: &http.Client{Transport: r, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
-	identity, e := c.Identity(ctx)
+	identity, e := c.readIdentity(ctx, true)
 	if e != nil {
 		return nil, e
 	}

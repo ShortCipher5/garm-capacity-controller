@@ -1,13 +1,11 @@
 """GitHub-hosted, isolated wire-contract experiment; never release capacity here."""
 import datetime
-import hashlib
 import http.client
 import json
 import os
 import pathlib
 import re
 import ssl
-import subprocess
 import sys
 import time
 import uuid
@@ -19,7 +17,8 @@ def require(condition, msg):
 
 
 def canonical_id(value):
-    require(isinstance(value, str) and str(uuid.UUID(value)) == value, "invalid UUID")
+    require(isinstance(value, str) and str(uuid.UUID(value)) == value
+            and value != "00000000-0000-0000-0000-000000000000", "invalid UUID")
     return value
 
 
@@ -50,12 +49,12 @@ def terminal(op, expected_id, kind, resource):
 def main():
     env = os.environ
     require(env.get("GITHUB_ACTIONS") == "true" and env.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and env.get("GCC_CAPTURE_ORIGINAL_OPERATIONS") == "true"
+            and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+            and env.get("GITHUB_REF") == "refs/heads/main"
             and env.get("GCC_HOSTED_INCUS_AUTH_ENDPOINT") == "https://127.0.0.1:8443", "not hosted loopback")
     project, existing = env["GCC_HOSTED_INCUS_AUTH_PROJECT"], env["GCC_HOSTED_INCUS_AUTH_GUEST"]
-    image, pool, test_binary = sys.argv[1:]
-    require(pathlib.Path(test_binary).is_absolute() and pathlib.Path(test_binary).is_file(),
-            "missing prebuilt disposable Go test")
-
+    image, pool = sys.argv[1:]
     suffix = existing.removeprefix("garm-ci-")
     require(re.fullmatch("[a-z0-9]{8}", suffix) and existing == "garm-ci-" + suffix
             and project == "garm-ci-project-" + suffix and pool == "garm-ci-dir-" + suffix
@@ -98,34 +97,17 @@ def main():
     require(root["auth"] == "trusted" and root["environment"]["server_version"] == "7.0.2",
             "unexpected peer version or certificate authorization")
     require(api("GET", resource, statuses=(404,))["error_code"] == 404, "existing fixture")
-    def run_reader(phase, op, subject):
-        testenv = dict(os.environ, GCC_HOSTED_RECEIPT_PHASE=phase, GCC_HOSTED_RECEIPT_ID=op["id"],
-                       GCC_HOSTED_RECEIPT_UUID=subject["volatile.uuid"],
-                       GCC_HOSTED_RECEIPT_GENERATION=subject["volatile.uuid.generation"])
-        r = subprocess.run([test_binary, "-test.run", "^TestHostedOriginalReceiptReader702$", "-test.v"],
-                           env=testenv, check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           text=True, timeout=7)
-        print(r.stdout, end="", flush=True)
-        require(r.returncode == 0 and "--- PASS: TestHostedOriginalReceiptReader702 (" in r.stdout,
-                "Go original operation receipt capture did not pass")
-
     create = capture("POST", "/1.0/instances" + query, {
         "name": name, "type": "container", "profiles": [],
         "source": {"type": "image", "fingerprint": image}, "config": {"limits.cpu": "1",
-        "limits.memory": "256MiB", "security.privileged": "false",
-        "user.runner-controller-id": "fixture-original", "user.runner-pool-id": "fixture-pool",
-        "user.garm-capacity.reservation": hashlib.sha256(name.encode("ascii")).hexdigest()},
+        "limits.memory": "256MiB", "security.privileged": "false"},
         "devices": {"root": {"type": "disk", "path": "/", "pool": pool}}}, "create")
-    try:
-        instance = api("GET", resource)["metadata"]
-        require(instance["name"] == name and instance["status_code"] == 102, "unexpected instance")
-        config = instance["expanded_config"]
-        subject = {k: canonical_id(config[k]) for k in ("volatile.uuid", "volatile.uuid.generation")}
-        stamp(instance["created_at"])
-        run_reader("create", create, subject)
-    finally:
-        delete = capture("DELETE", resource, None, "delete")
-    run_reader("delete", delete, subject)
+    instance = api("GET", resource)["metadata"]
+    require(instance["name"] == name and instance["status_code"] == 102, "unexpected instance")
+    config = instance["expanded_config"]
+    subject = {k: canonical_id(config[k]) for k in ("volatile.uuid", "volatile.uuid.generation")}
+    stamp(instance["created_at"])
+    delete = capture("DELETE", resource, None, "delete")
     require(create["id"] != delete["id"], "reused operation ID")
     require(api("GET", resource, statuses=(404,))["error_code"] == 404, "instance still exists")
     print(json.dumps({"version": "7.0.2", "create": create, "delete": delete,

@@ -111,6 +111,9 @@ func validateNativeOperationParent(tx *sql.Tx, owner NativeOwnerAuthority, permi
 func (s *SQLiteStore) ClaimNativeCreate(ctx context.Context, owner NativeOwnerAuthority, permitID, envelopeDigest, parentClaimID string) (NativeOperationClaim, error) {
 	var result NativeOperationClaim
 	e := s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := s.requireCurrentTier1NativeClaim(tx, owner); err != nil {
+			return err
+		}
 		envelope, e := validateNativeOperationParent(tx, owner, permitID, envelopeDigest, parentClaimID, s.now())
 		if e != nil {
 			return e
@@ -416,6 +419,9 @@ func (s *SQLiteStore) RecordNativeQuota(ctx context.Context, observation nativei
 func (s *SQLiteStore) ClaimNativeStart(ctx context.Context, owner NativeOwnerAuthority, permitID, envelopeDigest, parentClaimID string) (NativeOperationClaim, error) {
 	var out NativeOperationClaim
 	e := s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := s.requireCurrentTier1NativeClaim(tx, owner); err != nil {
+			return err
+		}
 		_, e := validateNativeOperationParent(tx, owner, permitID, envelopeDigest, parentClaimID, s.now())
 		if e != nil {
 			return e

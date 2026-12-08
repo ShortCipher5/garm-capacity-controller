@@ -43,6 +43,32 @@ acceptance. Removing a profile and restarting stops its future configured
 probes, but **does not revoke its certificate at Incus**. Remote revocation and
 in-flight work cancellation remain separate lifecycle implementation.
 
+## Current Add Server review and recovery
+
+The pinned SSH setup target supports inspection on Debian 13 with systemd and
+Incus 6 or 7. A configured host can report its default profile's root storage
+driver. Stock GARM supports `dir`. Tier 1 guarded scaling requires independently
+qualified ZFS. A driver observation does not establish host headroom, pool
+ownership or placement authority.
+
+For a missing bridge prerequisite, a server-owned `bridge_evidence` entry can
+reference the independently reviewed document and its pinned SHA-256. Its
+optional `archive_file` points to a local owner-only package archive. Add Server
+checks that archive against the exact package size and digest during inspection.
+The preview expires with the original host review. A package-state inspection
+under the qualified worker and a fresh, separately approved install plan are
+still required before applying this prerequisite.
+
+An existing configured host can proceed through the current connector and
+disabled-enrollment checks once the authenticated connector matches the observed
+daemon. Keep repo, provider, pool and group links in the existing reviewed admin
+workflow. Only issue an install from a fresh review for the pinned target. If a
+connection drops after submission, inspect the host and preserve the unresolved
+installation record. Keep existing project, bridge and pool data during rollback.
+Revoke only the affected connector through an independently authorized
+operation. This qualification calls for disposable new-host and existing-host
+cases, including package refusal, partial apply, and a replaced host.
+
 ## Required guided flow (not yet implemented)
 
 1. **Draft connection intent:** authenticated operator supplies address, port,

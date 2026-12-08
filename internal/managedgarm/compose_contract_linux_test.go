@@ -14,7 +14,12 @@ import (
 func TestGeneratedComposeMatchesPureTopologyContract(t *testing.T) {
 	spec, _ := topologyFixture()
 	prep := Preparation{Directory: "/private/deployment", GarmImage: spec.GarmImage, ControllerImage: spec.ControllerImage, IngressImage: spec.IngressImage}
-	raw, err := json.Marshal(composeDocument(prep, strings.Repeat("1", 64)))
+	doc := composeDocument(prep, strings.Repeat("1", 64))
+	garm := doc["services"].(map[string]any)["garm"].(map[string]any)
+	if !reflect.DeepEqual(garm["command"], []string{"/bin/garm", "--config", "/etc/garm/garm.toml"}) {
+		t.Fatalf("wrong exact managed stock command: %#v", garm["command"])
+	}
+	raw, err := json.Marshal(doc)
 	if err != nil {
 		t.Fatal(err)
 	}

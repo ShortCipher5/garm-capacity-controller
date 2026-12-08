@@ -149,6 +149,12 @@ func preparationMetadata(p Preparation, id, serverPin string) prepared {
 	return prepared{OmitIngressPublication: p.OmitIngressPublication, GarmServerFingerprint: serverPin, Version: "managed-garm/v1", Deployment: id, State: "prepared_not_initialized", GarmImage: p.GarmImage, ControllerImage: p.ControllerImage, IngressImage: p.IngressImage}
 }
 
+// managedStockCommand names the stock v0.2.2 amd64 executable and the prepared
+// private config. Clear the upstream entrypoint rather than inheriting its config.
+func managedStockCommand() []string {
+	return []string{"/bin/garm", "--config", "/etc/garm/garm.toml"}
+}
+
 func composeDocument(p Preparation, id string) map[string]any {
 	mount := func(src, dst string, ro bool) map[string]any {
 		return map[string]any{"type": "bind", "source": filepath.Join(p.Directory, src), "target": dst, "read_only": ro, "bind": map[string]any{"create_host_path": false}}
@@ -157,7 +163,7 @@ func composeDocument(p Preparation, id string) map[string]any {
 		return map[string]any{"image": image, "entrypoint": []string{}, "working_dir": "/", "environment": []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}, "user": user, "read_only": true, "cap_drop": []string{"ALL"}, "security_opt": []string{"no-new-privileges:true"}, "restart": "no", "pids_limit": 128, "profiles": []string{"managed-control-plane"}, "labels": map[string]string{"capacity.managed-deployment": id, "capacity.role": role}, "tmpfs": []string{"/tmp:rw,noexec,nosuid,nodev,size=64m"}}
 	}
 	garm := base(p.GarmImage, "65530:65530", "garm")
-	garm["command"] = []string{"/usr/bin/garm", "-config", "/etc/garm/garm.toml"}
+	garm["command"] = managedStockCommand()
 	if !p.OmitIngressPublication {
 		garm["ports"] = []string{"8443:8443"}
 	}

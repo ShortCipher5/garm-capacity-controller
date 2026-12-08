@@ -11,8 +11,8 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeretained"
 )
 
-// ObserveRetirementDiagnostics reads fresh retained observations only after an
-// exact canonical successful DELETE. It never changes lifecycle history or
+// ObserveRetirementDiagnostics reads fresh retained observations only after a
+// validated original job and canonical successful STOP and DELETE. It never changes lifecycle history or
 // refunds capacity, and missing evidence cannot cause another native mutation.
 func (c *Coordinator) ObserveRetirementDiagnostics(ctx context.Context, permit string) (nativeretained.Observation, error) {
 	if c == nil || c.store == nil || ctx == nil || ctx.Err() != nil {
@@ -27,12 +27,8 @@ func (c *Coordinator) ObserveRetirementDiagnostics(ctx context.Context, permit s
 	if e != nil || intent.DomainID != c.owner.DomainID || intent.PolicyDigest != c.policy.Digest() {
 		return nativeretained.Observation{}, ErrUnknown
 	}
-	history, e := c.store.LookupNativeRetirementHistory(ctx, permit, intent.RequestKey)
-	if e != nil {
-		return nativeretained.Observation{}, ErrUnknown
-	}
-	receipt := history.DeleteReceipt()
-	if receipt.OwnerServerLeaf != c.owner.OwnerServerLeaf {
+	receipt, e := c.store.LookupNativeRetirementHistory(ctx, permit, intent.RequestKey)
+	if e != nil || receipt.OwnerServerLeaf != c.owner.OwnerServerLeaf {
 		return nativeretained.Observation{}, ErrUnknown
 	}
 	identity, e := nativeidentity.Observe(ctx, c.owner)

@@ -45,18 +45,35 @@ DELETE FROM audit WHERE kind IN ('native_runner_bound','native_job_in_progress',
 `
 
 func TestNativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T) {
-	for _, mode := range []string{"unknown", "succeeded"} {
-		t.Run(mode, func(t *testing.T) { exerciseNativeJobRetirement(t, mode) })
-	}
+	nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t, exerciseStockCreateHandleJournal)
 }
 
-func exerciseNativeJobRetirement(t *testing.T, outcome string) {
+type nativeJobRetirementFollowUp struct {
+	outcome                 string
+	withoutDeleteAcceptance bool
+	afterReopen             func(*testing.T, *SQLiteStore)
+	confirmOriginal         func(*testing.T, *SQLiteStore, StockProviderAuthority, DispatchPermit, DispatchReceipt)
+	dispatchOriginalOnly    func(*testing.T, *SQLiteStore, ExecutionPlan, HostBinding, StockProviderAuthority, func(context.Context, DispatchPermit) (DispatchReceipt, error))
+	afterIdentity           func(*testing.T, nativeFixture, *SQLiteStore, NativeOperationClaim, NativeOperationClaim, NativeExecutionEnvelope, nativeidentity.IdentityObservation)
+	afterRetirement         func(*testing.T, nativeFixture, *SQLiteStore, StockProviderAuthority, string)
+	skipIdentity            bool
+}
+
+func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, observe func(*testing.T, *SQLiteStore, StockProviderAuthority, DispatchPermit), followUp ...nativeJobRetirementFollowUp) {
+	assertions := nativeJobRetirementFollowUp{outcome: "unknown"}
+	if len(followUp) == 1 {
+		assertions = followUp[0]
+	}
+	t.Helper()
 	ctx := context.Background()
 	name := "job-runner"
 	files := map[string]string{"bin/Runner.Listener": strings.Repeat("1", 64), "bin/Runner.Listener.dll": strings.Repeat("2", 64)}
 	raw, _ := json.Marshal(files)
 	image := protectedboot.ImageDescriptor{InitSHA256: strings.Repeat("3", 64), LauncherSHA256: strings.Repeat("3", 64), BundleDigest: protectedboot.Hash(raw), RunnerRelease: "2.321.0", UID: 1001, GID: 1001, Files: files}
-	f, profileRequest, _, policies := poolProfileFixture(t, image)
+	// This fixture exercises the lifecycle across multiple TLS rounds and
+	// SQLite backups. Keep its inventory current under the race runner. The
+	// individual job evidence deadlines and restored-lineage checks stay real.
+	f, profileRequest, _, policies := poolProfileFixtureWithInventoryAge(t, 5*time.Minute, image)
 	s := f.store
 	policy := policies[f.binding.Sequence]
 	var endpoint string
@@ -165,9 +182,19 @@ func exerciseNativeJobRetirement(t *testing.T, outcome string) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	if assertions.dispatchOriginalOnly == nil {
+		if e = s.PrepareOfflineStockCreateHandleJournal(ctx); e != nil {
+			t.Fatal(e)
+		}
+	}
 	var permit string
-	_, e = s.ExecuteStockProviderDispatch(ctx, plan, host, authority, stockDigest(), func(ctx context.Context, d DispatchPermit) (DispatchReceipt, error) {
+	var originalPermit DispatchPermit
+	executeOriginal := func(ctx context.Context, d DispatchPermit) (DispatchReceipt, error) {
 		permit = d.ID()
+		originalPermit = d
+		if result, err := s.RecordStockCreateHandle(ctx, authority, d); !errors.Is(err, ErrStockCreateHandle) || result.Handle.String() != "" {
+			t.Fatal("unconfirmed original dispatch produced a handle", err)
+		}
 		env, digest := protectedEnvelope(t, f, d, policy, source.Payload())
 		parent, e := s.ConsumeNativeExecution(ctx, f.owner, permit, digest)
 		if e != nil {
@@ -230,13 +257,44 @@ func exerciseNativeJobRetirement(t *testing.T, outcome string) {
 				t.Fatal(e)
 			}
 		}
+		if !assertions.skipIdentity {
+			identity := nativeStepIdentity(t, f, create, start, env, nativeCreateOp, nativeStartOp, nativeResource)
+			if e = s.RecordNativeIdentity(ctx, identity); e != nil {
+				t.Fatal(e)
+			}
+			if assertions.afterIdentity != nil {
+				assertions.afterIdentity(t, f, s, create, start, env, identity)
+			}
+		}
 		started = start.ClaimedAt
 		completed = time.Now().UTC()
 		return DispatchReceipt{State: "confirmed", OperationID: nativeStartOp, ResourceID: nativeResource}, nil
-	})
-	if e != nil {
-		t.Fatal(e)
 	}
+	if assertions.dispatchOriginalOnly != nil {
+		assertions.dispatchOriginalOnly(t, s, plan, host, authority, executeOriginal)
+		return
+	}
+	if assertions.confirmOriginal == nil {
+		_, e = s.ExecuteStockProviderDispatch(ctx, plan, host, authority, stockDigest(), executeOriginal)
+		if e != nil {
+			t.Fatal(e)
+		}
+	} else {
+		// Retain the exact original permit and protected terminal proof at
+		// the same before-confirmation boundary, without running the normal
+		// outcome transaction again after the qualification finalizer.
+		origin := stockProviderOrigin{Authority: authority, CommandDigest: stockDigest()}
+		d, err := s.claimDispatch(ctx, plan.Request, &host, &plan, nil, &origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, err := executeOriginal(ctx, *d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertions.confirmOriginal(t, s, authority, *d, receipt)
+	}
+	observe(t, s, authority, originalPermit)
 	o, e := github.ObserveExactJob(ctx, repo, 91)
 	if e != nil {
 		t.Fatal(e)
@@ -278,9 +336,15 @@ func exerciseNativeJobRetirement(t *testing.T, outcome string) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	verifyNativeJobObservationWriteClock(t, s, permit, o)
 	if e = s.RecordNativeJob(ctx, permit, o); e != nil {
 		t.Fatal("terminal", e)
 	}
+	retry, err := github.ObserveExactJob(ctx, repo, 91)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyNativeJobObservationReplayClock(t, s, permit, o, retry)
 	if e = s.RecordNativeJob(ctx, permit, o); e != nil {
 		t.Fatal("exact terminal retry", e)
 	}
@@ -380,7 +444,7 @@ func exerciseNativeJobRetirement(t *testing.T, outcome string) {
 	if e = s.checkNativeRootFences(ctx); e != nil {
 		t.Fatal(e)
 	}
-	exerciseNativeRetirement(t, f, permit, jo, policy, outcome)
+	exerciseNativeRetirement(t, f, permit, jo, policy, assertions.outcome, assertions.withoutDeleteAcceptance)
 	journal.ResourceID = "22222222-2222-4222-8222-222222222222"
 	f.setEvidence("/v1/native/executions/"+permit+"/journal", journal)
 	jo, e = nativeidentity.ObserveProtectedJournal(ctx, f.evidenceConfig, permit)
@@ -396,6 +460,9 @@ func exerciseNativeJobRetirement(t *testing.T, outcome string) {
 	if sqliteSnapshot(t, s).Allocated.Global.Runners != 1 {
 		t.Fatal("job completion released capacity")
 	}
+	if assertions.afterRetirement != nil {
+		assertions.afterRetirement(t, f, s, authority, permit)
+	}
 	path := s.path
 	s.Close()
 	reopened, e := OpenSQLite(path, Config{})
@@ -403,24 +470,21 @@ func exerciseNativeJobRetirement(t *testing.T, outcome string) {
 		t.Fatal(e)
 	}
 	defer reopened.Close()
-	intentAfterRestart, _, e := reopened.LookupNativeRetirement(ctx, permit)
-	if e == nil {
-		history, err := reopened.LookupNativeRetirementHistory(ctx, permit, intentAfterRestart.RequestKey)
-		if outcome == "succeeded" && (err != nil || !bindingFingerprint(history.Digest())) {
-			t.Fatalf("positive history lost on reopen: %v", err)
-		}
-		if outcome == "unknown" && (err == nil || history.Digest() != "") {
-			t.Fatal("unknown history became successful on reopen")
-		}
-	}
-	if e != nil {
+	if _, _, e = reopened.LookupNativeRetirement(ctx, permit); e != nil {
 		t.Fatal("retirement lost on reopen", e)
 	}
 	if e = reopened.checkNativeRetirements(ctx); e != nil {
 		t.Fatal(e)
 	}
+	if assertions.afterReopen != nil {
+		assertions.afterReopen(t, reopened)
+	}
 	if _, e = reopened.LookupNativeRootFence(ctx, permit); e != nil {
 		t.Fatal("fence lost on reopen", e)
+	}
+	o, e = github.ObserveExactJob(ctx, repo, 91)
+	if e != nil {
+		t.Fatal("fresh exact job after reopen", e)
 	}
 	if e = reopened.RecordNativeJob(ctx, permit, o); e != nil {
 		t.Fatal("restart retry", e)
@@ -439,6 +503,111 @@ func exerciseNativeJobRetirement(t *testing.T, outcome string) {
 	}
 	if e = reopened.checkNativeJobs(ctx); e == nil {
 		t.Fatal("missing history ignored")
+	}
+}
+
+// Use the already authenticated fixture observation; only the ledger clock
+// changes. No concurrent test touches the store while its clock is replaced.
+func verifyNativeJobObservationWriteClock(t *testing.T, s *SQLiteStore, permit string, observation demandrepair.JobLifecycleObservation) {
+	t.Helper()
+	ctx := context.Background()
+	observed := observation.Record().ObservedAt
+	edge := observed.Add(time.Minute)
+	totals := func() (int, int64) {
+		t.Helper()
+		var rows int
+		var audit int64
+		if err := s.db.QueryRow("SELECT count(*) FROM native_job_observations").Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.db.QueryRow("SELECT COALESCE(max(sequence),0) FROM audit").Scan(&audit); err != nil {
+			t.Fatal(err)
+		}
+		return rows, audit
+	}
+	beforeRows, beforeAudit := totals()
+	for _, tc := range []struct {
+		name  string
+		times []time.Time
+	}{
+		{"expires before append", []time.Time{edge, edge.Add(time.Nanosecond)}},
+		{"clock regresses before append", []time.Time{observed.Add(time.Nanosecond), observed}},
+		{"expires after provisional append", []time.Time{observed, edge, edge.Add(time.Nanosecond)}},
+		{"clock regresses after provisional append", []time.Time{observed, edge, edge.Add(-time.Nanosecond)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalClock := s.now
+			ticks := 0
+			s.now = func() time.Time {
+				ticks++
+				return tc.times[min(ticks, len(tc.times))-1]
+			}
+			defer func() { s.now = originalClock }()
+			if err := s.RecordNativeJob(ctx, permit, observation); !errors.Is(err, ErrNativeJob) || ticks != len(tc.times) {
+				t.Fatalf("late job observation not refused at the expected boundary: %v (%d clock reads)", err, ticks)
+			}
+			if rows, audit := totals(); rows != beforeRows || audit != beforeAudit {
+				t.Fatal("late job refusal changed the durable row or audit sequence")
+			}
+			var terminalAudit int
+			if err := s.db.QueryRow("SELECT count(*) FROM audit WHERE kind='native_job_completed' AND request_key=?", permit).Scan(&terminalAudit); err != nil || terminalAudit != 0 {
+				t.Fatal("late job refusal left a terminal audit", terminalAudit, err)
+			}
+		})
+	}
+	if !nativeJobObservationFresh(observed, edge) || nativeJobObservationFresh(observed, edge.Add(time.Nanosecond)) {
+		t.Fatal("native job age limit lost its inclusive boundary")
+	}
+}
+
+// Replay should recheck the incoming timestamp rather than trying to refresh
+// history or requiring the persisted observation to meet today's admission age.
+func verifyNativeJobObservationReplayClock(t *testing.T, s *SQLiteStore, permit string, original, replay demandrepair.JobLifecycleObservation) {
+	t.Helper()
+	ctx := context.Background()
+	history, err := s.NativeJobHistory(ctx, permit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var audit int64
+	const lastAudit = "SELECT COALESCE(max(sequence),0) FROM audit"
+	if err := s.db.QueryRow(lastAudit).Scan(&audit); err != nil {
+		t.Fatal(err)
+	}
+	observed := replay.Record().ObservedAt
+	edge := observed.Add(time.Minute)
+	if nativeJobObservationFresh(original.Record().ObservedAt, edge) {
+		t.Fatal("replay fixture has no independently newer observation")
+	}
+	for _, tc := range []struct {
+		name  string
+		times [2]time.Time
+		want  error
+	}{
+		{"incoming replay expires on final check", [2]time.Time{edge, edge.Add(time.Nanosecond)}, ErrNativeJob},
+		{"clock regresses on final replay check", [2]time.Time{observed.Add(time.Nanosecond), observed}, ErrNativeJob},
+		{"fresh replay at inclusive limit accepts stale historical time", [2]time.Time{observed, edge}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalClock := s.now
+			ticks := 0
+			s.now = func() time.Time {
+				ticks++
+				return tc.times[min(ticks, len(tc.times))-1]
+			}
+			defer func() { s.now = originalClock }()
+			if err := s.RecordNativeJob(ctx, permit, replay); !errors.Is(err, tc.want) || ticks != len(tc.times) {
+				t.Fatalf("wrong final replay verdict: %v (%d clock reads), want %v", err, ticks, tc.want)
+			}
+			after, err := s.NativeJobHistory(ctx, permit)
+			if err != nil || !reflect.DeepEqual(after, history) {
+				t.Fatal("terminal replay changed historical evidence", err)
+			}
+			var afterAudit int64
+			if err := s.db.QueryRow(lastAudit).Scan(&afterAudit); err != nil || afterAudit != audit {
+				t.Fatal("terminal replay changed the audit sequence", afterAudit, err)
+			}
+		})
 	}
 }
 

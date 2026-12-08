@@ -54,7 +54,7 @@ func (s *SQLiteStore) readTransaction(ctx context.Context, read func(*sql.Tx) er
 	if err = tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if queryOnly != 1 || application != 0x47434331 || version != sqliteCurrentVersion {
+	if queryOnly != 1 || application != 0x47434331 || version != s.expectedSchemaVersion() {
 		return errors.New("read view requires an owned current ledger")
 	}
 	if s.runtimeID != "" {
@@ -139,7 +139,7 @@ func (s *SQLiteStore) ReadSnapshot(ctx context.Context) (SQLiteSnapshot, error) 
 			if err != nil {
 				return err
 			}
-			if strings.HasPrefix(event.Kind, "host_mode_") {
+			if strings.HasPrefix(event.Kind, "host_mode_") || event.Kind == "host_draft_removed" || event.Kind == "host_decommissioned" {
 				event.Host = event.RequestKey
 				event.RequestKey = ""
 			}

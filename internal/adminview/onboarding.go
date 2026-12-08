@@ -38,6 +38,27 @@ func (h *Handler) SetOnboarding(manager *onboarding.Manager, token string) error
 	h.onboardingProbe = allowProbe
 	return nil
 }
+
+// EnableGuidedOnboarding is startup-only, after explicit management and
+// feature schema installation. Probes alone can never enable enrollment.
+func (h *Handler) EnableGuidedOnboarding(ctx context.Context) error {
+	if h == nil || !h.management || !h.onboardingProbe || h.onboarding == nil || h.onboarding.Connections() == nil {
+		return ErrConfiguration
+	}
+	ready, err := h.store.GuidedOnboardingSchemaInstalled(ctx)
+	if err != nil || !ready {
+		return ErrConfiguration
+	}
+	// Only an authenticated-management startup may withdraw exact targets
+	// after trusted deployment configuration changes. Building a read-only
+	// discovery manager does not revoke any committed enrollment.
+	if err := h.onboarding.Connections().RevalidateGuidedEnrollment(ctx); err != nil {
+		return err
+	}
+	h.guidedOnboarding = true
+	return nil
+}
+
 func (h *Handler) serveOnboarding(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	fail := func(status int, message string) {
@@ -219,7 +240,7 @@ func (h *Handler) serveOnboardingProfileDiscovery(w http.ResponseWriter, r *http
 			fail(http.StatusServiceUnavailable, "discovery review unavailable")
 			return
 		}
-		review, recordErr := h.store.RecordConnectionDiscoveryReview(r.Context(), requestID, parts[0], result.ObservedAt, snapshot, detected, result.ConnectionRevision)
+		review, recordErr := h.store.RecordConnectionDiscoveryReviewWithOrigin(r.Context(), requestID, parts[0], result.ObservedAt, snapshot, detected, result.ConnectionRevision, result.ConnectionOrigin())
 		if recordErr != nil {
 			fail(http.StatusServiceUnavailable, "discovery review unavailable; no enrollment performed")
 			return

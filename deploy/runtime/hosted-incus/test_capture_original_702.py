@@ -1,10 +1,16 @@
 import unittest
-from capture_original_702 import dispatch, terminal
+from capture_original_702 import canonical_id, dispatch, terminal
 
 
 class OriginalOperation(unittest.TestCase):
     op = "11111111-1111-4111-8111-111111111111"
     resource = "/1.0/instances/a?project=alpha"
+
+    def test_reject_nil_and_noncanonical_identity(self):
+        self.assertEqual(canonical_id(self.op), self.op)
+        for value in ("00000000-0000-0000-0000-000000000000", self.op.replace("-", "")):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                canonical_id(value)
 
     def test_reject_mismatched_dispatch(self):
         receipt = {"type": "async", "status_code": 100, "operation": "/1.0/operations/" + self.op,

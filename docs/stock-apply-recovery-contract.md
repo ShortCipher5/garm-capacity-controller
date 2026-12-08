@@ -72,7 +72,11 @@ The journal owner can inspect, pause, and lift the local admission pause
 with `capacity-stock-recovery`. Supply the active journal, its independently
 configured lineage and bound controller identity, and the digest of the
 reviewed scope. The command opens an existing bound journal. It runs
-locally and has no network endpoint or GARM settings client.
+locally and has no network endpoint or GARM settings client. The Dockerfile
+offers the separate `stock-recovery-tool` target. Its default displays help.
+Run it as the journal owner, with the existing private journal and WAL in the
+same directory. The tool reports journal state. Placement pauses in the
+active Tier 1 writer use that writer's own reviewed controls.
 
 ```sh
 go build -o capacity-stock-recovery ./cmd/capacity-stock-recovery

@@ -86,6 +86,47 @@ test("resource usage has an independent bounded lease and falls back to timing",
   assert.ok(ciHealthFresh(view, wall + 1000));
 });
 
+test("malformed usage does not discard exact rows, retained history, or another job's usage", () => {
+  const at = "2026-01-15T00:00:00Z";
+  const view = snapshot(at);
+  view.coverage = "observed_subset";
+  view.usage_expires_at = "2026-01-15T00:00:10Z";
+  const [attempt] = view.timing.attempts;
+  const [first] = attempt.jobs;
+  first.status = "completed";
+  delete first.waiting;
+  first.job_link_handle = "A".repeat(43);
+  first.resource_usage = {state: "partial", as_of: at, measured: {
+    samples: 1, window_ns: "1", ram: {sample_peak_bytes: "not-a-number", gauge_samples: 1},
+    disk: {state: "unavailable", reason: "disk_not_independently_measured"},
+  }};
+  const goodUsage = {state: "partial", as_of: at, measured: {
+    samples: 1, window_ns: "1", ram: {sample_peak_bytes: "9007199254740993", gauge_samples: 1},
+    disk: {state: "unavailable", reason: "disk_not_independently_measured"},
+  }};
+  const second = {id: "9007199254740996", status: "completed", steps: [], resource_usage: goodUsage};
+  attempt.jobs.push(second);
+  const metric = {observed: 0, success: 0, failure: 0, other: 0, active: 0, unknown: 0};
+  const bucket = {distinct_runs: 0, attempts: metric, jobs: metric, steps: metric};
+  view.history = {expires_at: "2026-01-15T00:00:10Z", coverage: "retained_subset", test_results: "unavailable",
+    workflows: [{source: attempt.source, repository_id: attempt.repository_id, workflow_id: attempt.workflow_id,
+      previous: {from: "2026-01-01T00:00:00Z", to: "2026-01-08T00:00:00Z", initial: bucket, retries: bucket},
+      current: {from: "2026-01-08T00:00:00Z", to: at, initial: bucket, retries: bucket}}]};
+  const checked = validateCIHealthSnapshot(view);
+  assert.equal(checked.usage_expires_at, view.usage_expires_at);
+  assert.equal(checked.history, view.history);
+  assert.equal(checked.timing.attempts[0].repository_id, attempt.repository_id);
+  const [bad, good] = checked.timing.attempts[0].jobs;
+  assert.equal(bad.id, first.id);
+  assert.equal(bad.job_link_handle, first.job_link_handle);
+  assert.equal(Object.hasOwn(bad, "resource_usage"), false);
+  assert.equal(good.id, second.id);
+  assert.equal(good.resource_usage, goodUsage);
+  assert.equal(first.resource_usage.measured.ram.sample_peak_bytes, "not-a-number");
+  assert.equal(validateCIHealthSnapshot(checked), checked);
+  assert.throws(() => validateCIHealthSnapshot({...view, timing: {attempts: [{...attempt, jobs: [{...first, id: Number(first.id)}, second]}]}}), /CI Health response unavailable/);
+});
+
 test("malformed, unsafe, unqualified or oversized timing is rejected", () => {
   const bad = [
     (x) => { x.timing.logs = []; },
@@ -157,7 +198,7 @@ test("CI Health uses a fixed authenticated GET only after an explicit caller", a
     assert.equal(options.credentials, "omit");
     assert.equal(options.cache, "no-store");
     assert.equal(options.redirect, "error");
-    assert.deepEqual(options.headers, {Authorization: "Bearer " + token, Accept: "application/json", "X-GARM-CI-Usage": "leased-v1"});
+    assert.deepEqual(options.headers, {Authorization: "Bearer " + token, Accept: "application/json", "X-GARM-CI-Usage": "leased-v1", "X-GARM-CI-Retained-Usage": "leased-v1"});
     return wire(snapshot());
   });
   await assert.rejects(session.ciHealthSnapshot(), SessionEnded);
