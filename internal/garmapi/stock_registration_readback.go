@@ -1,10 +1,16 @@
 package garmapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"mime"
 	"net/http"
+	"net/url"
 	"strings"
+	"time"
+	"unicode/utf8"
 )
 
 // StockRegistrationReadbackScope is constructed from the canonical, positively
@@ -13,6 +19,7 @@ import (
 type StockRegistrationReadbackScope struct {
 	RepositoryID, ControllerID, Owner, Name, ForgeEndpoint, CredentialName string
 	CredentialID                                                           uint64
+	CredentialUpdatedAt                                                    time.Time
 }
 
 func (s StockRegistrationReadbackScope) valid() bool {
@@ -40,9 +47,24 @@ func (m *ManagementClient) VerifyStockRegistrationReadback(ctx context.Context, 
 	return m.verifyStockRegistrationReadback(ctx, s, guard, nil)
 }
 
+// VerifyStockRegistrationHandoff reads the exact commissioned registration and
+// the complete native result for its forge/owner/name. A removal requires both
+// native object-not-found and no matching registration, under the same admin
+// credential and controller pin. This observes registration state only.
+func (m *ManagementClient) VerifyStockRegistrationHandoff(ctx context.Context, s StockRegistrationReadbackScope, guard func() bool, removed bool) error {
+	if s.CredentialUpdatedAt.IsZero() {
+		return ErrManagementUnsafe
+	}
+	return m.checkStockRegistration(ctx, s, guard, nil, true, removed)
+}
+
 // verifyStockRegistrationReadback optionally observes a fixed read within the
 // first and last exact controller checks. Such a read already holds m.mu.
 func (m *ManagementClient) verifyStockRegistrationReadback(ctx context.Context, s StockRegistrationReadbackScope, guard func() bool, within func() error) error {
+	return m.checkStockRegistration(ctx, s, guard, within, false, false)
+}
+
+func (m *ManagementClient) checkStockRegistration(ctx context.Context, s StockRegistrationReadbackScope, guard func() bool, within func() error, manual, removed bool) error {
 	if ctx == nil || ctx.Err() != nil || guard == nil || !s.valid() || !m.PermitsStockRegistrationReadback(s.RepositoryID) ||
 		!guard() || !m.mu.lockContext(ctx) {
 		return ErrManagementUnsafe
@@ -60,37 +82,106 @@ func (m *ManagementClient) verifyStockRegistrationReadback(ctx context.Context, 
 	if !checkController() {
 		return ErrManagementUnsafe
 	}
-	f, err := m.exchangeBeforeSource(ctx, http.MethodGet, "/repositories/"+s.RepositoryID, nil, guard)
-	if err != nil || !canonicalManagementFields(f, "id", "owner", "name", "credentials_name", "credentials_id", "credentials", "endpoint") {
-		return ErrManagementUnsafe
-	}
-	for k, want := range map[string]string{"id": s.RepositoryID, "owner": s.Owner, "name": s.Name, "credentials_name": s.CredentialName} {
-		actual, err := textField(f, k, true)
-		if err != nil || actual != want {
+	if removed {
+		status, raw, err := m.stockRegistrationRead(ctx, "/repositories/"+s.RepositoryID, guard)
+		f, decodeErr := row(raw)
+		kind, kindErr := textField(f, "error", true)
+		details, detailsErr := textField(f, "details", true)
+		if err != nil || decodeErr != nil || status != http.StatusNotFound || len(f) != 2 || kindErr != nil || detailsErr != nil ||
+			kind != "Not Found" || !strings.HasPrefix(details, "error fetching repository: ") {
+			return ErrManagementUnsafe
+		}
+	} else {
+		f, err := m.exchangeBeforeSource(ctx, http.MethodGet, "/repositories/"+s.RepositoryID, nil, guard)
+		if err != nil || !stockRegistrationMatches(f, s) {
 			return ErrManagementUnsafe
 		}
 	}
-	credentialID, idErr := number(f, "credentials_id", true)
-	credential, credentialErr := row(f["credentials"])
-	if idErr != nil || credentialErr != nil || credentialID != s.CredentialID ||
-		!canonicalManagementFields(credential, "id", "name", "forge_type", "auth-type", "endpoint") ||
-		!stockRegistrationEndpoint(f["endpoint"], s.ForgeEndpoint) || !stockRegistrationEndpoint(credential["endpoint"], s.ForgeEndpoint) {
+	if manual && !m.stockRegistrationListMatches(ctx, s, guard, removed) {
 		return ErrManagementUnsafe
-	}
-	nestedID, err := number(credential, "id", true)
-	if err != nil || nestedID != s.CredentialID {
-		return ErrManagementUnsafe
-	}
-	for k, want := range map[string]string{"name": s.CredentialName, "forge_type": "github", "auth-type": "app"} {
-		actual, err := textField(credential, k, true)
-		if err != nil || actual != want {
-			return ErrManagementUnsafe
-		}
 	}
 	if (within != nil && (!guard() || within() != nil)) || !checkController() || ctx.Err() != nil || !guard() {
 		return ErrManagementUnsafe
 	}
 	return nil
+}
+
+func stockRegistrationMatches(f map[string]json.RawMessage, s StockRegistrationReadbackScope) bool {
+	if !canonicalManagementFields(f, "id", "owner", "name", "credentials_name", "credentials_id", "credentials", "endpoint") {
+		return false
+	}
+	for k, want := range map[string]string{"id": s.RepositoryID, "owner": s.Owner, "name": s.Name, "credentials_name": s.CredentialName} {
+		actual, err := textField(f, k, true)
+		if err != nil || actual != want {
+			return false
+		}
+	}
+	credentialID, idErr := number(f, "credentials_id", true)
+	credential, credentialErr := row(f["credentials"])
+	if idErr != nil || credentialErr != nil || credentialID != s.CredentialID ||
+		!canonicalManagementFields(credential, "id", "name", "forge_type", "auth-type", "endpoint", "updated_at") ||
+		!stockRegistrationEndpoint(f["endpoint"], s.ForgeEndpoint) || !stockRegistrationEndpoint(credential["endpoint"], s.ForgeEndpoint) {
+		return false
+	}
+	nestedID, err := number(credential, "id", true)
+	if err != nil || nestedID != s.CredentialID {
+		return false
+	}
+	for k, want := range map[string]string{"name": s.CredentialName, "forge_type": "github", "auth-type": "app"} {
+		actual, err := textField(credential, k, true)
+		if err != nil || actual != want {
+			return false
+		}
+	}
+	if !s.CredentialUpdatedAt.IsZero() {
+		version, err := textField(credential, "updated_at", true)
+		at, parseErr := time.Parse(time.RFC3339Nano, version)
+		if err != nil || parseErr != nil || !at.Equal(s.CredentialUpdatedAt) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *ManagementClient) stockRegistrationListMatches(ctx context.Context, s StockRegistrationReadbackScope, guard func() bool, removed bool) bool {
+	query := url.Values{"owner": {s.Owner}, "name": {s.Name}, "endpoint": {s.ForgeEndpoint}}
+	status, raw, err := m.stockRegistrationRead(ctx, "/repositories?"+query.Encode(), guard)
+	var rows []json.RawMessage
+	if err != nil || status != http.StatusOK || json.Unmarshal(raw, &rows) != nil || rows == nil {
+		return false
+	}
+	if removed {
+		return len(rows) == 0
+	}
+	if len(rows) != 1 {
+		return false
+	}
+	f, err := row(rows[0])
+	return err == nil && stockRegistrationMatches(f, s)
+}
+
+func (m *ManagementClient) stockRegistrationRead(ctx context.Context, path string, guard func() bool) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.base+path, nil)
+	if err != nil || !guard() {
+		return 0, nil, ErrManagementUnsafe
+	}
+	req.Header.Set("Authorization", "Bearer "+m.client.token)
+	req.Header.Set("Accept", "application/json")
+	res, err := m.client.http.Do(req)
+	if err != nil {
+		return 0, nil, ErrManagementUnsafe
+	}
+	defer res.Body.Close()
+	content, _, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
+	if err != nil || content != "application/json" || len(res.Header.Values("Content-Type")) != 1 {
+		return 0, nil, ErrManagementUnsafe
+	}
+	const maximum = 256 << 10
+	raw, err := io.ReadAll(io.LimitReader(res.Body, maximum+1))
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 || len(raw) > maximum || !utf8.Valid(raw) || ctx.Err() != nil || !guard() {
+		return 0, nil, ErrManagementUnsafe
+	}
+	return res.StatusCode, raw, nil
 }
 
 func stockRegistrationEndpoint(raw json.RawMessage, name string) bool {

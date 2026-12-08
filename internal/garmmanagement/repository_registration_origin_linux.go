@@ -109,6 +109,7 @@ type registrationOriginRecord struct {
 	RequestID                string                  `json:"request_id"`
 	Scope                    registrationOriginScope `json:"scope"`
 	AcknowledgedGARMUUID     string                  `json:"acknowledged_garm_uuid,omitempty"`
+	VerifiedManualGARMUUID   string                  `json:"verified_manual_garm_uuid,omitempty"`
 	MatchingReadbackObserved bool                    `json:"matching_readback_observed"`
 }
 

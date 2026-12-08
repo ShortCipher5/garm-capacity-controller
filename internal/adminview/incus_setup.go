@@ -31,6 +31,9 @@ type IncusSetupTarget struct {
 	// Optional server-owned scope. A configured target never falls back
 	// to a stock package-install review if this function refuses.
 	CleanBaselineReview func(incussetup.Report) string
+	// RecoverCompletedSetup verifies a durable terminal receipt belonging to the
+	// exact pending attempt and publishes its connector after mTLS readback.
+	RecoverCompletedSetup func(context.Context, string) error
 	// Inspect, when configured, replaces only the ordinary no-previous-report
 	// call. It derives a preview from the same single authenticated inspection.
 	Inspect func(context.Context) (incussetup.Report, incussetup.BridgeDependencyReview, error)
@@ -51,6 +54,7 @@ type IncusSetupTarget struct {
 	// storage witness path ONLY for sites where a safe active-only no-load
 	// source is supported. Never falls back to stock dir or mutates storage.
 	InspectStoragePlan func(context.Context) (incussetup.Report, incussetup.Tier2StoragePlan, error)
+	ObserveStoragePlan func(context.Context, incussetup.Report) (incussetup.Tier2StoragePlan, error)
 }
 
 // IncusSetupPreparedDiagnostic carries only display-safe point-in-time data.
@@ -104,6 +108,7 @@ func (h *Handler) SetIncusSetup(targets map[string]IncusSetupTarget, token strin
 		if !admission.ValidOnboardingProfileID(id) || !t.Target.Valid() || t.Execute == nil || !validIncusSetupStoragePreflight(t.StoragePreflightDriver) ||
 			(t.InspectStorage != nil && (t.StoragePreflightDriver != "zfs" || t.InspectStoragePlan != nil || t.Inspect != nil || t.Bridge != nil)) ||
 			(t.InspectStoragePlan != nil && (t.StoragePreflightDriver != "zfs" || t.InspectStorage != nil || t.Inspect != nil || t.Bridge != nil)) ||
+			(t.ObserveStoragePlan != nil && (t.StoragePreflightDriver != "zfs" || t.Inspect == nil || t.InspectStorage != nil || t.InspectStoragePlan != nil)) ||
 			(t.Bridge != nil && (t.Inspect == nil || t.Bridge.TargetID() != id)) ||
 			(t.CleanBaselineReview != nil && (t.StoragePreflightDriver == "zfs" || t.Inspect != nil || t.InspectStorage != nil || t.InspectStoragePlan != nil || t.Bridge != nil || t.Target.Bootstrap == nil || t.EnrollFresh == nil)) {
 			return nil, ErrConfiguration
@@ -178,11 +183,17 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 			if s.targets[id].CleanBaselineReview != nil {
 				view["clean_baseline_profile"] = true
 			}
+			if s.targets[id].RecoverCompletedSetup != nil && pending && a.Status == "unknown" {
+				view["completed_setup_recovery_available"] = true
+			}
 			if s.targets[id].Bridge != nil {
 				view["bridge_apply_configured"] = true
 			}
 			if h.tier2RepoOrigin != nil && h.tier2RepoOrigin.target == id {
 				view["repository_origin_target"] = id
+			}
+			if h.stockRepositoryHandoff != nil && h.stockRepositoryHandoff.target == id {
+				view["repository_handoff_target"] = id
 			}
 			if h.tier2StockStage != nil && h.tier2StockStage.target == id {
 				view["stock_stage_target"] = id
@@ -242,6 +253,38 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		fail(409, "target busy or unavailable")
 		return
 	}
+	if q.Action == "recover_completed_setup" && !q.Confirm && q.Digest == "" {
+		if t.RecoverCompletedSetup == nil {
+			s.mu.Unlock()
+			fail(404, "completed setup receipt verification unavailable")
+			return
+		}
+		attempt, held, err := h.store.IncusSetupStatus(r.Context(), q.ID)
+		if err != nil || !held || attempt.Target != q.ID || attempt.Status != "unknown" {
+			s.mu.Unlock()
+			fail(409, "no pending prepared setup attempt to verify")
+			return
+		}
+		s.running[q.ID] = true
+		s.wg.Add(1)
+		s.mu.Unlock()
+		defer func() { s.mu.Lock(); delete(s.running, q.ID); s.mu.Unlock(); s.wg.Done() }()
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		stop := context.AfterFunc(s.ctx, cancel)
+		defer stop()
+		if t.RecoverCompletedSetup(ctx, attempt.Digest) != nil {
+			fail(409, "original completed setup receipt and connector could not be verified; installation remains held")
+			return
+		}
+		updated, held, err := h.store.IncusSetupStatus(ctx, q.ID)
+		if err != nil || held || updated.Digest != attempt.Digest || updated.Status != "verified" {
+			fail(409, "completed setup could not be read back; reload target status")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"target_id": q.ID, "last_attempt": updated, "unresolved_installation_hold": false})
+		return
+	}
 	if q.Action == "inspect" && !q.Confirm && q.Digest == "" {
 		s.running[q.ID] = true
 		delete(s.reviews, q.ID)
@@ -273,6 +316,16 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 		if e != nil {
 			fail(503, "Inspection unavailable. Check the host pin, approved admin key, sudo, Python and local Incus socket.")
 			return
+		}
+		if t.ObserveStoragePlan != nil {
+			// A missing witness cannot consume the deadline for inspecting
+			// and reviewing the independent prerequisite and connector paths.
+			storageCtx, stopStorage := context.WithTimeout(ctx, time.Second)
+			plan, err := t.ObserveStoragePlan(storageCtx, result)
+			stopStorage()
+			if err == nil {
+				storagePlan = &plan
+			}
 		}
 		preflight := projectIncusSetupPreflightWithPlan(ctx, q.ID, t, result, passive, storagePlan)
 		// An inspection can diagnose a held host but cannot hand off a

@@ -47,8 +47,7 @@ func newTier2ZFSWitness(entry incusSetupEntry) (*incussetup.Tier2StorageWitness,
 	}
 	w := *entry.ZFSWitness
 	if entry.StoragePreflightDriver != "zfs" || entry.CleanBaseline != nil ||
-		entry.ZFSProbeReceiptFile != "" || entry.ZFSProbeReceiptSHA256 != "" ||
-		entry.BridgeEvidence != nil || entry.BridgeApplyConfigFile != "" {
+		entry.ZFSProbeReceiptFile != "" || entry.ZFSProbeReceiptSHA256 != "" {
 		return nil, incussetup.Tier2StorageIntent{}, adminview.ErrConfiguration
 	}
 	intent := incussetup.Tier2StorageIntent{Driver: "zfs"}

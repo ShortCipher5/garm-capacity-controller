@@ -172,17 +172,32 @@ func (t Target) inspectTier2Storage(ctx context.Context, targetID string, intent
 	if err != nil || scope.Err() != nil {
 		return Report{}, empty, ErrTier2StorageObservation
 	}
+	plan, err := t.observeTier2Storage(scope, targetID, intent, report, w, clock)
+	return report, plan, err
+}
+
+// ObserveTier2StorageFromInspection reuses the authenticated report from the
+// current setup inspection, including an inspection with prerequisite review.
+// Only the signed witness can add physical inventory to the logical report.
+func (t Target) ObserveTier2StorageFromInspection(ctx context.Context, targetID string, intent Tier2StorageIntent, report Report, w *Tier2StorageWitness) (Tier2StoragePlan, error) {
+	return t.observeTier2Storage(ctx, targetID, intent, report, w, time.Now)
+}
+
+func (t Target) observeTier2Storage(scope context.Context, targetID string, intent Tier2StorageIntent, report Report, w *Tier2StorageWitness, clock func() time.Time) (Tier2StoragePlan, error) {
+	if scope == nil || scope.Err() != nil || !t.Valid() {
+		return Tier2StoragePlan{}, ErrTier2StorageObservation
+	}
 	plan, err := PlanTier2ObservedDriver(targetID, intent, report)
 	if err != nil {
-		return Report{}, empty, ErrTier2StorageObservation
+		return Tier2StoragePlan{}, ErrTier2StorageObservation
 	}
 	if w == nil || w.Observe == nil || len(w.PublicKey) != ed25519.PublicKeySize || bytes.Equal(w.PublicKey, make([]byte, ed25519.PublicKeySize)) {
-		return report, plan, nil
+		return plan, nil
 	}
 	reviewer, err := ssh.NewPublicKey(w.PublicKey)
 	host, _ := hostbootstrap.PublicKey(t.HostKey)
 	if err != nil || ssh.FingerprintSHA256(reviewer) == t.AdminFingerprint || ssh.FingerprintSHA256(reviewer) == ssh.FingerprintSHA256(host) {
-		return report, plan, nil
+		return plan, nil
 	}
 	begin := clock()
 	ceiling := earlierTier2Time(begin.Add(tier2StorageTTL), w.ExpiresAt)
@@ -190,26 +205,26 @@ func (t Target) inspectTier2Storage(ctx context.Context, targetID string, intent
 		ceiling = earlierTier2Time(ceiling, deadline)
 	}
 	if ceiling.UnixMilli() <= begin.UnixMilli() {
-		return report, plan, nil
+		return plan, nil
 	}
 	ch, ok := tier2StorageChallenge(t, targetID, intent, report, begin, ceiling)
 	if !ok {
-		return report, plan, nil
+		return plan, nil
 	}
 	bounded, stop := context.WithDeadline(scope, ceiling)
 	defer stop()
 	raw, err := w.Observe(bounded, ch)
 	if scope.Err() != nil {
-		return Report{}, empty, ErrTier2StorageObservation
+		return Tier2StoragePlan{}, ErrTier2StorageObservation
 	}
 	if err != nil || bounded.Err() != nil {
-		return report, plan, nil
+		return plan, nil
 	}
 	inventory, ok := verifyTier2StorageWitness(raw, ch, w.PublicKey, clock())
 	if !ok || bounded.Err() != nil {
-		return report, plan, nil
+		return plan, nil
 	}
-	return report, classifyTier2Storage(targetID, intent, report, &inventory), nil
+	return classifyTier2Storage(targetID, intent, report, &inventory), nil
 }
 
 func earlierTier2Time(a, b time.Time) time.Time {

@@ -37,6 +37,8 @@ type stageFixture struct {
 	afterStageRepoRead    func()
 	stockRepoRead         func(map[string]any)
 	stockRepoBalancer     string
+	stockRepoListCount    int
+	stockRepoAbsent       bool
 	endpoint              string
 	trust                 *tls.Config
 	failRead              int
@@ -66,7 +68,8 @@ func stageSetup(t *testing.T, enabled ...bool) (*Manager, *Journal, *garmapi.Man
 			json.NewEncoder(w).Encode(map[string]any{"controller_id": "11111111-1111-4111-8111-111111111111", "version": "v0.2.2"})
 			return
 		}
-		if r.Method == "GET" && r.URL.Path == "/api/v1/repositories/"+repoID {
+		list := readRequest && f.stockRegistration && r.URL.Path == "/api/v1/repositories"
+		if r.Method == "GET" && (r.URL.Path == "/api/v1/repositories/"+repoID || list) {
 			f.reads++
 			if f.reads == f.failRead {
 				w.WriteHeader(http.StatusServiceUnavailable)
@@ -77,13 +80,31 @@ func stageSetup(t *testing.T, enabled ...bool) (*Manager, *Journal, *garmapi.Man
 				end := map[string]any{"name": "reviewed-github", "endpoint_type": "github", "base_url": "https://github.com", "api_base_url": "https://api.github.com"}
 				repo["owner"], repo["name"], repo["endpoint"] = "team", "repo", end
 				repo["credentials_name"], repo["credentials_id"] = "reviewed-app", 27
-				repo["credentials"] = map[string]any{"name": "reviewed-app", "id": 27, "forge_type": "github", "auth-type": "app", "endpoint": end}
+				repo["credentials"] = map[string]any{"name": "reviewed-app", "id": 27, "forge_type": "github", "auth-type": "app", "endpoint": end, "updated_at": "2026-01-01T00:00:00Z"}
 			}
 			if f.stockRepoBalancer != "" {
 				repo["pool_balancing_type"] = f.stockRepoBalancer
 			}
 			if readRequest && f.stockRepoRead != nil {
 				f.stockRepoRead(repo)
+			}
+			if list || (readRequest && f.stockRepoAbsent) {
+				w.Header().Set("Content-Type", "application/json")
+				if !list {
+					w.WriteHeader(http.StatusNotFound)
+					json.NewEncoder(w).Encode(map[string]string{"error": "Not Found", "details": "error fetching repository: error fetching repo: not found"})
+					return
+				}
+				q := r.URL.Query()
+				if len(q) != 3 || q.Get("owner") != "team" || q.Get("name") != "repo" || q.Get("endpoint") != "reviewed-github" {
+					t.Error("unexpected native filter", q)
+				}
+				rows := make([]map[string]any, f.stockRepoListCount)
+				for i := range rows {
+					rows[i] = repo
+				}
+				json.NewEncoder(w).Encode(rows)
+				return
 			}
 			json.NewEncoder(w).Encode(repo)
 			if stageRequest && f.afterStageRepoRead != nil {

@@ -4,24 +4,30 @@ This is an opt-in administrative workflow. It never enables a runner pool,
 creates placement capacity, or changes the live broker policy. It is not
 permission to run the workflow on an enrolled server.
 
-**Entry requirement:** Guided stock staging is available only when this
-controller's retained management journal already contains a verified, confirmed
-original repository registration receipt. Ordinary stock administration stays
-separate. Creating a new repository manually in stock GARM, even if stock
-returns its original UUID, does not write this controller's journal. There is
-no import or adoption path, so that new repository cannot continue through
-guided staging, linkage, or inactive group staging. Use ordinary stock
-administration separately; do not substitute a pasted UUID or a current lookup.
+Register in native GARM with the approved GitHub App credential. Commission
+the exact registration returned by native administration alongside the
+independently pinned GitHub repository and owner identities. In Add Server,
+review the authenticated readback and explicitly link or refresh it. An
+ambiguous native result requires resolution in native GARM before commissioning.
+The retained link is a record of a verified manual association. Compatible
+automatic registration uses its own original request acknowledgment.
 
 1. **Inspect and enroll.** Use the exact authorized setup target and its
    independently approved Incus connection. The latest review must agree with
    endpoint, project, daemon key, storage pool and available resources. Initial
    enrollment is disabled. Stock may use `dir`; this is not guarded ZFS
    qualification. In the absence of the separately qualified native package
-   worker, prepare Debian prerequisites manually and inspect again.
+   worker, prepare Debian prerequisites manually and inspect again. If prepared
+   setup was interrupted, use **Verify original completed setup receipt** to
+   read the exact durable host receipt and recheck the restricted connector.
+   An incomplete, expired or mismatched receipt leaves setup held.
 2. **Review and stage the stock pool.** Configure `guided_stock_pool_stage`
-   only for one preapproved repository, approved prior original origin receipt,
-   provider, and canonical stock template specification. Supply separate protected
+   for one preapproved repository, provider, and canonical stock template
+   specification. For a stock manual handoff set `manual_repository_handoff`
+   with `controller`, `github_source`, `github_owner_id`, `credential_name`,
+   `credential_id`, and the native credential's exact `credential_updated_at`.
+   Use the same repository UUID as `github_repository_review` and the GARM
+   read allowlist. Omit `origin_request_id` for this mode. Supply separate protected
    read and stage credentials and leaf pin for the same stock control endpoint.
    The stage capability can submit exactly one reviewed disabled-pool action
    in the retained journal. It cannot write any other settings, create a
@@ -42,10 +48,7 @@ administration separately; do not substitute a pasted UUID or a current lookup.
 Keep the stock journal on the original retained volume; an earlier restored
 copy cannot prove a remote request did not commit. A lost or uncertain response
 requires checking the original receipt, never sending a second create.
-Unavailable receipts stay held. Neither a repository slug nor a matching pool
-found by listing supplies original provenance. See
-[stock repository origination](tier2-repository-origination.md) for the
-separate work required to originate a repository safely.
+Unavailable receipts stay held. See [stock repository origination](tier2-repository-origination.md).
 
 No live action was used to validate source fixtures. Independently commission
 keys, scope, controller identity, backups and isolated acceptance before any

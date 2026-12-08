@@ -7,7 +7,9 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 )
 
@@ -35,7 +37,7 @@ func TestReviewedTier2StockStageReusesExactAckWithoutAnotherPost(t *testing.T) {
 			github, origin, fixture, calls, drift := originFixtureAtAuthority(t, j, client, "github.com")
 			spec := nativeStageSpec()
 			spec.TemplateID = 12
-			scope := Tier2StockStageScope{origin.key(), repoID, origin.ForgeEndpoint, spec}
+			scope := Tier2StockStageScope{OriginRequestID: origin.key(), RepositoryID: repoID, ForgeEndpoint: origin.ForgeEndpoint, Spec: spec}
 			s, err := NewReviewedTier2StockStager(reader, writer, github, scope)
 			if err != nil {
 				t.Fatal(err)
@@ -183,5 +185,83 @@ func TestReviewedTier2StockStageReusesExactAckWithoutAnotherPost(t *testing.T) {
 				t.Fatalf("spent scope offered another staging review: %v (%d posts)", err, f.posts)
 			}
 		})
+	}
+}
+
+func TestStockManualHandoffWiresVerifiedNativeRegistrationIntoDisabledStage(t *testing.T) {
+	ctx := t.Context()
+	writer, j, client, f, _ := stageSetup(t, false, true)
+	f.templateID, f.stockRegistration, f.stockReadToken = 12, true, "private-handoff-read-fixture"
+	f.stockRepoListCount = 2
+	readClient, err := garmapi.NewManagement(garmapi.ManagementConfig{Endpoint: f.endpoint, Token: f.stockReadToken, Trust: f.trust,
+		Providers: []string{"capacity"}, RepositoryIDs: []string{repoID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readClient.Close()
+	reader, err := New(readClient, j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	github, origin, _, _, _ := originFixtureAtAuthority(t, j, client, "github.com")
+	pin := StockRepositoryHandoffPin{Controller: origin.Controller, GitHubSource: origin.GitHubSource, GitHubOwnerID: origin.GitHubOwnerID,
+		CredentialName: origin.CredentialName, CredentialID: origin.CredentialID, CredentialUpdatedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	handoff, err := NewStockRepositoryHandoff(reader, github, demandobserver.RepositoryIdentityPin{GarmID: repoID, GitHubID: origin.GitHubID,
+		Slug: origin.Owner + "/" + origin.Name}, origin.ForgeEndpoint, pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := nativeStageSpec()
+	spec.TemplateID = f.templateID
+	stage, err := NewReviewedTier2StockStager(reader, writer, github, Tier2StockStageScope{OriginRequestID: handoff.LinkID(), RepositoryID: repoID,
+		ForgeEndpoint: origin.ForgeEndpoint, Spec: spec, ManualHandoff: handoff})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handoff.Review(ctx); !errors.Is(err, ErrStockRepositoryHandoff) {
+		t.Fatalf("ambiguous authenticated list was accepted: %v", err)
+	}
+	f.stockRepoListCount = 1
+	if _, err := handoff.Review(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stage.Review(ctx); !errors.Is(err, ErrTier2StockStageUnavailable) {
+		t.Fatalf("read-only review conferred staging authority: %v", err)
+	}
+	view, err := handoff.Confirm(ctx)
+	if err != nil || view.Status != "linked_verified_native_registration" || f.posts != 0 {
+		t.Fatalf("manual link: %+v %v; posts %d", view, err, f.posts)
+	}
+	if _, err := handoff.Status(ctx); err != nil {
+		t.Fatal(err)
+	}
+	review, err := stage.Review(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := stage.Stage(ctx, review)
+	if err != nil || !pool.DisabledReadback || pool.ActivationAllowed || f.posts != 1 {
+		t.Fatalf("stage: %+v, %v; posts %d", pool, err, f.posts)
+	}
+	// Local pool history cannot create an original registration acknowledgment.
+	db, err := j.openOverviewRead()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, _, err := reader.readPreactivationPair(ctx, db, handoff.LinkID(), DisabledPoolStageScope{RequestID: pool.RequestID,
+		RepositoryID: repoID, PoolID: pool.PoolID, ForgeEndpoint: origin.ForgeEndpoint}); err == nil {
+		t.Fatal("manual link was accepted as an original create acknowledgment")
+	}
+	f.stockRepoListCount = 0
+	if _, err := handoff.VerifyRemoval(ctx); !errors.Is(err, ErrStockRepositoryHandoff) {
+		t.Fatalf("empty list substituted for exact removal readback: %v", err)
+	}
+	f.stockRepoAbsent = true
+	if got, err := handoff.VerifyRemoval(ctx); err != nil || got.Status != "verified_native_removal" || f.posts != 1 {
+		t.Fatalf("manual removal: %+v %v; posts %d", got, err, f.posts)
+	}
+	if _, err := handoff.Status(ctx); !errors.Is(err, ErrStockRepositoryHandoff) {
+		t.Fatalf("removed registration remains linked: %v", err)
 	}
 }

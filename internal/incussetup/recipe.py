@@ -875,8 +875,8 @@ def apply(expected, digest, connector=None, clean=None):
             # remains available even if this file is damaged.
             if history and (not history.endswith(b"\n") or not history.splitlines()[-1].startswith(b"verified ")):
                 raise Unknown()
-            def record(tag):
-                raw = (tag + " " + digest + "\n").encode("ascii")
+            def record(tag, extra=""):
+                raw = (tag + " " + digest + extra + "\n").encode("ascii")
                 if os.write(f, raw) != len(raw):
                     raise Unknown()
                 os.fsync(f)
@@ -909,8 +909,69 @@ def apply(expected, digest, connector=None, clean=None):
                 # journal, never re-probe an arbitrary new daemon for reply.
                 result = ("verified", "configured", expected[1], verified_reply)
             if result[0] == "verified":
-                record("verified")
+                extra = ""
+                if clean is not None and connector is not None:
+                    extra = " " + verified_reply["server_certificate_sha256"] + " " + clean_recovery_scope(clean, connector)
+                record("verified", extra)
             return result
+        finally:
+            os.close(f)
+    finally:
+        os.close(d)
+
+
+def clean_recovery_scope(clean, connector):
+    return hashlib.sha256(json.dumps([clean["baseline"], connector], sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def completed_clean_certificate(history, digest, scope):
+    records = history.splitlines()
+    match = re.fullmatch(rb"verified " + digest.encode("ascii") + rb" ([a-f0-9]{64}) " +
+                         scope.encode("ascii"), records[-1]) if records else None
+    if len(history) > 64000 or not history.endswith(b"\n") or match is None or records[-2:-1] != [b"unknown " + digest.encode("ascii")]:
+        raise Unknown()
+    return match[1].decode("ascii")
+
+
+def recover_clean(digest, clean, connector):
+    checked_connector(connector)
+    # A reader never creates a journal, adopts an incomplete operation, or
+    # issues a connector or package command. The shared lock excludes apply.
+    d = os.open(BASE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(d)
+        if st.st_uid or st.st_mode & 0o077:
+            raise Unknown()
+        f = os.open("operation", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=d)
+        try:
+            st = os.fstat(f)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid or st.st_mode & 0o077 or st.st_nlink != 1:
+                raise Unknown()
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            expected_cert = completed_clean_certificate(os.read(f, 64001), digest, clean_recovery_scope(clean, connector))
+            state, version, _ = clean_observation(clean, digest, readonly_diagnostics=True)
+            if state != "configured":
+                raise Unknown()
+            identity = incus_socket_identity(), expected_cert, version
+            reply = clean_configured_reply(identity, include_leaf=True)
+            root = api("")
+            project, fp = connector["project"], connector["fingerprint"]
+            p, cert = api("/projects/" + project), api("/certificates/" + fp)
+            pool, network = fresh_layout()
+            profile = api("/profiles/default?project=" + project)
+            if (root["config"].get("core.https_address") != connector["listen"] or root["config"].get("cluster.https_address") or
+                    p.get("name") != project or p["config"].get("restricted") != "true" or
+                    p["config"].get("features.networks") == "true" or p["config"].get("features.profiles") != "true" or
+                    p["config"].get("restricted.networks.access") != network or
+                    profile.get("config") != {} or profile.get("devices") != {
+                        "root": {"type": "disk", "path": "/", "pool": pool},
+                        "eth0": {"type": "nic", "name": "eth0", "network": network}} or
+                    cert.get("fingerprint") != fp or cert.get("restricted") is not True or
+                    cert.get("type") != "client" or cert.get("projects") != [project] or
+                    clean_configured_reply(identity, include_leaf=True) != reply or
+                    clean_observation(clean, digest, readonly_diagnostics=True)[:2] != (state, version)):
+                raise Unknown()
+            return version, reply
         finally:
             os.close(f)
     finally:
@@ -979,6 +1040,13 @@ def main(args):
     if os.geteuid() != 0 or not isinstance(args, list) or len(args) not in (4, 5, 6):
         raise Unknown()
     mode, expected, expected_version, nonce = args[:4]
+    if mode == "recover-clean":
+        if len(args) != 6 or expected_version != "" or not re.fullmatch("[a-f0-9]{64}", expected) or not re.fullmatch("[a-f0-9]{64}", nonce):
+            raise Unknown()
+        version, reply = recover_clean(expected, args[4], args[5])
+        print(json.dumps(reply | {"outcome": "verified", "state": "configured", "server_version": version,
+                                  "nonce": nonce, "placement_eligible": False}))
+        return
     clean_mode = mode in ("inspect-clean", "apply-clean")
     clean = None
     if clean_mode:

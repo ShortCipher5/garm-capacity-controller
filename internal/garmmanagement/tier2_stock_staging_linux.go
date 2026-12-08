@@ -21,6 +21,7 @@ var ErrTier2StockStageUnavailable = errors.New("reviewed stock staging unavailab
 type Tier2StockStageScope struct {
 	OriginRequestID, RepositoryID, ForgeEndpoint string
 	Spec                                         garmapi.DisabledPoolSpec
+	ManualHandoff                                *StockRepositoryHandoff
 }
 
 // ReviewedTier2StockStager holds a dedicated, commissioned manager. It can
@@ -70,12 +71,23 @@ func NewReviewedTier2StockStager(reader, m *Manager, github *demandobserver.Repo
 		return nil, ErrTier2StockStageUnavailable
 	}
 	scope.Spec = spec
+	if h := scope.ManualHandoff; h != nil && (h.manager != reader || h.github != github || h.LinkID() != scope.OriginRequestID ||
+		h.plan.RepositoryID != scope.RepositoryID || h.plan.Scope.ForgeEndpoint != scope.ForgeEndpoint) {
+		return nil, ErrTier2StockStageUnavailable
+	}
 	// One guided stage per original controller repository. Changing the
 	// spec, fingerprint, or origin cannot generate a fresh POST identifier.
 	sum := sha256.Sum256([]byte("garm/guided-tier2-stock-stage/v1\x00" + remote.ManagementIdentity() + "\x00" + scope.RepositoryID))
 	sum[6], sum[8] = (sum[6]&0xf)|0x80, (sum[8]&0x3f)|0x80
 	id := fmt.Sprintf("%x-%x-%x-%x-%x", sum[:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
 	return &ReviewedTier2StockStager{reader: reader, manager: m, github: github, scope: scope, stageID: id}, nil
+}
+
+func (s *ReviewedTier2StockStager) manualPlan() *manualRepositoryPlan {
+	if s.scope.ManualHandoff == nil {
+		return nil
+	}
+	return &s.scope.ManualHandoff.plan
 }
 
 func (s *ReviewedTier2StockStager) exactOrigin(ctx context.Context, newOnly bool) (registrationOriginRecord, error) {
@@ -99,7 +111,7 @@ func (s *ReviewedTier2StockStager) exactOrigin(ctx context.Context, newOnly bool
 			return none, ErrTier2StockStageUnavailable
 		}
 	}
-	o, err := s.reader.readConfirmedPreactivationOrigin(ctx, tx, s.scope.OriginRequestID, s.scope.RepositoryID, s.scope.ForgeEndpoint)
+	o, err := s.reader.readStockStageRegistration(ctx, tx, s.scope.OriginRequestID, s.scope.RepositoryID, s.scope.ForgeEndpoint, s.manualPlan())
 	if err != nil || !s.github.MatchesSourcePin(o.Scope.GitHubSource, o.Scope.GitHubHost, o.Scope.Owner, o.Scope.Name, o.Scope.GitHubID) ||
 		!s.manager.journal.overviewReadPathMatches() || tx.Commit() != nil {
 		return none, ErrTier2StockStageUnavailable
@@ -200,11 +212,15 @@ func (s *ReviewedTier2StockStager) stage(ctx context.Context, review Tier2StockS
 
 func (s *ReviewedTier2StockStager) stockOriginal(ctx context.Context, o registrationOriginRecord) bool {
 	r := s.reader.remote.(*garmapi.ManagementClient)
+	guard := func() bool { return ctx.Err() == nil && s.reader.journal.overviewReadPathMatches() }
+	if manual := s.manualPlan(); manual != nil {
+		return r.VerifyStockRegistrationHandoff(ctx, manual.readback(), guard, false) == nil
+	}
 	scope := o.Scope
 	return r.VerifyStockRegistrationReadback(ctx, garmapi.StockRegistrationReadbackScope{
 		RepositoryID: s.scope.RepositoryID, ControllerID: scope.Controller, Owner: scope.Owner, Name: scope.Name,
 		ForgeEndpoint: scope.ForgeEndpoint, CredentialName: scope.CredentialName, CredentialID: scope.CredentialID,
-	}, func() bool { return ctx.Err() == nil && s.reader.journal.overviewReadPathMatches() }) == nil
+	}, guard) == nil
 }
 
 // Receipt looks up only an exact, already-confirmed local journal acknowledgement.
@@ -232,7 +248,7 @@ func (s *ReviewedTier2StockStager) Receipt(ctx context.Context) (StagedPool, err
 	}
 	_, verified, err := s.reader.readPreactivationPair(ctx, db, s.scope.OriginRequestID, DisabledPoolStageScope{
 		RequestID: s.stageID, RepositoryID: s.scope.RepositoryID, PoolID: stage.stage.PoolID, ForgeEndpoint: s.scope.ForgeEndpoint,
-	})
+	}, s.manualPlan())
 	if err != nil || verified.signature != stage.signature || !s.reader.journal.overviewReadPathMatches() {
 		return StagedPool{}, ErrTier2StockStageUnavailable
 	}
@@ -256,5 +272,6 @@ func (s *ReviewedTier2StockStager) PreactivationForReceipt(ctx context.Context) 
 	if err != nil {
 		return nil, DisabledPoolStageScope{}, ErrTier2StockStageUnavailable
 	}
+	reviewer.manual = s.manualPlan()
 	return reviewer, scope, nil
 }

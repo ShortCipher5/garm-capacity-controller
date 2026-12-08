@@ -258,6 +258,10 @@ func (t Target) runWithClean(ctx context.Context, key ssh.Signer, prev *Report, 
 	return t.runWithCleanGuard(ctx, key, prev, baseline, dial, nil)
 }
 func (t Target) runWithCleanGuard(ctx context.Context, key ssh.Signer, prev *Report, baseline *CleanBaseline, dial func(context.Context, string, string) (net.Conn, error), stillAuthorized func(context.Context) bool) (Report, error) {
+	return t.runWithSetupReceipt(ctx, key, prev, baseline, dial, stillAuthorized, "", false)
+}
+
+func (t Target) runWithSetupReceipt(ctx context.Context, key ssh.Signer, prev *Report, baseline *CleanBaseline, dial func(context.Context, string, string) (net.Conn, error), stillAuthorized func(context.Context) bool, attempt string, recover bool) (Report, error) {
 	var z Report
 	if ctx == nil || ctx.Err() != nil || !t.Valid() || key == nil || ssh.FingerprintSHA256(key.PublicKey()) != t.AdminFingerprint {
 		return z, Err
@@ -268,6 +272,9 @@ func (t Target) runWithCleanGuard(ctx context.Context, key ssh.Signer, prev *Rep
 			return z, Err
 		}
 		mode, state, version = "apply", prev.State, prev.Version
+	}
+	if attempt != "" && (baseline == nil || t.Bootstrap == nil || !bridgeCanonicalSHA256(attempt) || (prev == nil) != recover) {
+		return z, Err
 	}
 
 	var clean cleanBaselineWire
@@ -289,6 +296,9 @@ func (t Target) runWithCleanGuard(ctx context.Context, key ssh.Signer, prev *Rep
 		return z, Err
 	}
 	nonce := hex.EncodeToString(n)
+	if attempt != "" && !recover {
+		nonce = attempt
+	}
 	address := net.JoinHostPort(t.Address, strconv.Itoa(int(t.Port)))
 	guard := func() bool {
 		return ctx.Err() == nil && (stillAuthorized == nil || stillAuthorized(ctx)) && ctx.Err() == nil
@@ -323,6 +333,9 @@ func (t Target) runWithCleanGuard(ctx context.Context, key ssh.Signer, prev *Rep
 	wireMode := mode
 	if baseline != nil {
 		wireMode += "-clean"
+	}
+	if recover {
+		wireMode, mode, state = "recover-clean", "apply", attempt
 	}
 	wire := []any{wireMode, state, version, nonce}
 	if baseline != nil {
