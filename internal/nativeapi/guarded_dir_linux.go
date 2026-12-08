@@ -1,0 +1,324 @@
+//go:build linux
+
+package nativeapi
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"golang.org/x/sys/unix"
+)
+
+// GuardedDirDaemon binds the isolated daemon socket and its independently
+// measured peer. Creating the scope and fencing other writes are the separate
+// host owner's responsibility. This adapter never starts or adopts a daemon.
+type GuardedDirDaemon struct {
+	Socket        string
+	PID           int
+	LXCVersion    string
+	PoolSource    string
+	Allocation    nativeidentity.DirAllocation
+	OwnerBoundary func(context.Context) error
+}
+
+type GuardedDirClient struct {
+	transport *Client
+	daemon    GuardedDirDaemon
+	pidfd     int
+	mu        sync.Mutex
+}
+
+func openPrivateSocket(path string) (os.FileInfo, error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil, ErrNative
+	}
+	const flags = unix.O_PATH | unix.O_CLOEXEC
+	fd, err := unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{Flags: flags, Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS})
+	if err != nil {
+		return nil, ErrNative
+	}
+	f := os.NewFile(uintptr(fd), "guarded-dir-incus-socket")
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm()&0077 != 0 || info.Sys().(*syscall.Stat_t).Uid != 0 {
+		return nil, ErrNative
+	}
+	return info, nil
+}
+
+func NewGuardedDirClient(ctx context.Context, d GuardedDirDaemon, p Policy) (*GuardedDirClient, error) {
+	a := d.Allocation
+	pool, ok := p.spec.Pools[a.GARMPoolID]
+	if ctx == nil || !a.Valid() || d.PID <= 1 || !validNativeDriverVersion(d.LXCVersion) || d.OwnerBoundary == nil ||
+		d.OwnerBoundary(ctx) != nil || a.NativeProject != "default" || !ok || p.spec.Version != GuardedDirPolicyVersion ||
+		p.Digest() != a.PolicyDigest || p.DomainID() != a.DomainID || p.Host() != a.Host || p.Controller() != a.Controller ||
+		pool.StoragePool != a.NativePool || !filepath.IsAbs(d.PoolSource) || filepath.Clean(d.PoolSource) != d.PoolSource || d.PoolSource == "/" {
+		return nil, ErrNative
+	}
+	pin, err := openPrivateSocket(d.Socket)
+	if err != nil {
+		return nil, err
+	}
+	pidfd, err := unix.PidfdOpen(d.PID, 0)
+	if err != nil {
+		return nil, ErrNative
+	}
+	out := &GuardedDirClient{daemon: d, pidfd: pidfd}
+	rt := &http.Transport{DisableKeepAlives: true, ResponseHeaderTimeout: 3 * time.Second}
+	rt.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		info, err := openPrivateSocket(d.Socket)
+		if err != nil || !os.SameFile(info, pin) || !out.peerAlive() || d.OwnerBoundary(ctx) != nil {
+			return nil, ErrNative
+		}
+		dialer := net.Dialer{Timeout: 2 * time.Second}
+		connection, err := dialer.DialContext(ctx, "unix", d.Socket)
+		if err != nil {
+			return nil, ErrNative
+		}
+		uc := connection.(*net.UnixConn)
+		raw, err := uc.SyscallConn()
+		if err != nil {
+			connection.Close()
+			return nil, ErrNative
+		}
+		var peer *unix.Ucred
+		err = raw.Control(func(fd uintptr) { peer, _ = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) })
+		info, statErr := openPrivateSocket(d.Socket)
+		if err != nil || statErr != nil || peer == nil || peer.Uid != 0 || int(peer.Pid) != d.PID ||
+			!os.SameFile(info, pin) || !out.peerAlive() || d.OwnerBoundary(ctx) != nil {
+			connection.Close()
+			return nil, ErrNative
+		}
+		return connection, nil
+	}
+	out.transport = &Client{policy: p, http: &http.Client{Transport: rt, Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return ErrNative }}}
+	if out.scope(ctx) != nil {
+		out.Close()
+		return nil, ErrNative
+	}
+	return out, nil
+}
+
+func validNativeDriverVersion(v string) bool {
+	if len(v) < 5 || len(v) > 24 {
+		return false
+	}
+	for _, c := range v {
+		if (c < '0' || c > '9') && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *GuardedDirClient) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pidfd >= 0 {
+		_ = unix.Close(c.pidfd)
+		c.pidfd = -1
+	}
+}
+
+func (c *GuardedDirClient) peerAlive() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pidfd < 0 {
+		return false
+	}
+	n, err := unix.Poll([]unix.PollFd{{Fd: int32(c.pidfd), Events: unix.POLLIN}}, 0)
+	return err == nil && n == 0
+}
+
+func (c *GuardedDirClient) scope(ctx context.Context) error {
+	if ctx == nil || ctx.Err() != nil || !c.peerAlive() || c.daemon.OwnerBoundary(ctx) != nil {
+		return ErrNative
+	}
+	a := c.daemon.Allocation
+	raw, err := c.transport.read(ctx, "/1.0")
+	if err != nil || !protectedStartupListenersEmpty(raw) {
+		return ErrNative
+	}
+	id, err := parsePinnedIncusIdentity(raw, a.DomainID, time.Now().UTC(), GuardedDirNativeVersion, c.daemon.LXCVersion, a.NativeProject)
+	if err != nil || id.key != a.NativeServerKey || id.origin != a.NativeOrigin || id.scope != a.NativeScope {
+		return ErrNative
+	}
+	raw, err = c.transport.read(ctx, "/1.0/storage-pools/"+a.NativePool)
+	if err != nil {
+		return ErrNative
+	}
+	m, err := syncMetadata(raw)
+	if err != nil {
+		return ErrNative
+	}
+	for k, want := range map[string]string{"name": a.NativePool, "driver": "dir", "status": "Created"} {
+		fieldValue, err := field[string](m, k)
+		if err != nil || fieldValue != want {
+			return ErrNative
+		}
+	}
+	config, err := stringMap(m["config"])
+	if err != nil || config["source"] != c.daemon.PoolSource {
+		return ErrNative
+	}
+	return nil
+}
+
+// Prepare uses only the existing closed protected runner compiler and binds
+// the exact allocation to its native configuration. No intermediate shell or
+// generic request/command forwarding exists.
+func (c *GuardedDirClient) Prepare(a Allocation, userData string) (Prepared, error) {
+	if c == nil || c.transport == nil {
+		return Prepared{}, ErrPolicy
+	}
+	original := c.daemon.Allocation
+	if a.RequestKey != original.RequestKey || a.Pool != original.GARMPoolID ||
+		a.Disk <= 0 || a.Disk > (1<<50)/(1<<20) || uint64(a.Disk)*(1<<20) < original.AllocatedBytes {
+		return Prepared{}, ErrPolicy
+	}
+	p, err := c.transport.policy.Compile(a, userData)
+	if err != nil {
+		return Prepared{}, err
+	}
+	var body map[string]json.RawMessage
+	var config map[string]string
+	if json.Unmarshal(p.Body(), &body) != nil || json.Unmarshal(body["config"], &config) != nil {
+		return Prepared{}, ErrPolicy
+	}
+	config["user.garm-capacity.dir-allocation"] = original.Digest()
+	body["config"], _ = json.Marshal(config)
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return Prepared{}, ErrPolicy
+	}
+	sum := sha256.Sum256(raw)
+	p.body, p.digest = string(raw), hex.EncodeToString(sum[:])
+	return p, nil
+}
+
+type DirNativeAction struct {
+	phase, method, path, digest string
+	body                        []byte
+}
+
+func (a DirNativeAction) Digest() string { return a.digest }
+
+func GuardedDirAction(p Prepared, phase string) (DirNativeAction, error) {
+	if !name(p.name) || !hash(p.digest) {
+		return DirNativeAction{}, ErrNative
+	}
+	x := DirNativeAction{phase: phase, path: "/1.0/instances/" + p.name}
+	switch phase {
+	case "create":
+		x.method, x.path, x.body = http.MethodPost, "/1.0/instances", p.Body()
+	case "start":
+		x.method, x.path, x.body = http.MethodPut, x.path+"/state", []byte(StartBody)
+	case "stop":
+		x.method, x.path, x.body = http.MethodPut, x.path+"/state", []byte(RetirementStopBody)
+	case "delete":
+		x.method = http.MethodDelete
+	default:
+		return DirNativeAction{}, ErrNative
+	}
+	raw, _ := json.Marshal([]string{phase, x.method, x.path, p.digest, string(x.body)})
+	sum := sha256.Sum256(raw)
+	x.digest = hex.EncodeToString(sum[:])
+	return x, nil
+}
+
+type DirNativeResult struct {
+	operation   Operation
+	phase       string
+	allocation  string
+	incarnation string
+}
+
+func (r DirNativeResult) OperationID() string { return r.operation.ID() }
+func (r DirNativeResult) Outcome() string     { return r.operation.Outcome() }
+func (r DirNativeResult) Phase() string       { return r.phase }
+
+func (c *GuardedDirClient) exactPrepared(p Prepared) bool {
+	recompiled, err := c.Prepare(p.allocation, preparedUserData(p))
+	return err == nil && recompiled.digest == p.digest && recompiled.body == p.body
+}
+
+// SubmitGuardedDir is called only after the external one-attempt owner guard
+// has acknowledged a durable spend. The phase is confined to the compiled
+// method, path and payload. Delete requires the original positive STOP.
+func (c *GuardedDirClient) SubmitGuardedDir(ctx context.Context, p Prepared, action DirNativeAction, pre nativeidentity.DirPreStart,
+	original nativeidentity.DirIncarnation, stop DirNativeResult) (DirNativeResult, error) {
+	if c == nil || !c.exactPrepared(p) {
+		return DirNativeResult{}, ErrNative
+	}
+	a := c.daemon.Allocation
+	computed, err := GuardedDirAction(p, action.phase)
+	if err != nil || computed.digest != action.digest || c.scope(ctx) != nil {
+		return DirNativeResult{}, ErrNative
+	}
+	if action.phase != "create" {
+		if !pre.Valid() || pre.Allocation != a {
+			return DirNativeResult{}, ErrNative
+		}
+		expected := pre.ResourceID
+		if action.phase != "start" {
+			if !original.Valid() || original.PreStart != pre {
+				return DirNativeResult{}, ErrNative
+			}
+			if action.phase == "delete" {
+				if stop.phase != "stop" || stop.operation.Name() != p.Name() || stop.Outcome() != "succeeded" ||
+					stop.allocation != a.Digest() || stop.incarnation != original.Digest() {
+					return DirNativeResult{}, ErrNative
+				}
+				if current, err := c.ObserveGuardedDirOperation(ctx, stop); err != nil || current.Outcome() != "succeeded" {
+					return DirNativeResult{}, ErrNative
+				}
+			}
+		}
+		raw, err := c.transport.read(ctx, "/1.0/instances/"+p.name)
+		if err != nil {
+			return DirNativeResult{}, ErrNative
+		}
+		resource, generation, err := parseInstanceFields(raw, p, action.phase == "stop")
+		if err != nil || resource != expected || (action.phase != "start" && generation != original.RootGeneration) {
+			return DirNativeResult{}, ErrNative
+		}
+	}
+	op, err := c.transport.submit(ctx, computed.method, computed.path, computed.body, p.name)
+	if err != nil {
+		return DirNativeResult{}, err
+	}
+	return DirNativeResult{operation: op, phase: action.phase, allocation: a.Digest(), incarnation: original.Digest()}, nil
+}
+
+func (c *GuardedDirClient) ObserveGuardedDirOperation(ctx context.Context, result DirNativeResult) (DirNativeResult, error) {
+	if c == nil || result.allocation != c.daemon.Allocation.Digest() || c.scope(ctx) != nil {
+		return DirNativeResult{}, ErrNative
+	}
+	operation, err := c.transport.ObserveOperation(ctx, result.operation)
+	if err != nil {
+		return DirNativeResult{}, err
+	}
+	result.operation = operation
+	return result, nil
+}
+
+func (c *GuardedDirClient) MatchesAllocation(a nativeidentity.DirAllocation) bool {
+	return c != nil && c.transport != nil && a.Valid() && c.daemon.Allocation == a
+}

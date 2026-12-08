@@ -23,6 +23,7 @@ type guestKernel struct {
 	originalCgroupPath   string
 	mu                   sync.Mutex
 	owner                *Running
+	dirScope             func(context.Context) error
 	pidfd, pidns, cgroup int
 	pidnsDev, pidnsIno   uint64
 	cgroupDev, cgroupIno uint64
@@ -140,16 +141,61 @@ func openCgroup(path string) (int, error) {
 
 // ObserveGuestPID resolves Incus's namespace-relative PID through real procfs.
 // The caller must bracket this with authenticated UUID/state reads. No mutation.
+type guestProcessScope struct {
+	birth     string
+	daemonPID int
+	owner     *Running
+	check     func(context.Context) error
+}
+
+func (s *guestKernel) checkScope(ctx context.Context) error {
+	if s.owner != nil {
+		return s.owner.CheckScope(ctx)
+	}
+	if s.dirScope != nil {
+		return s.dirScope(ctx)
+	}
+	return ErrCapsule
+}
+
 func (r *Running) ObserveGuestPID(ctx context.Context, reported int, name string, expected nativeboundary.Limits) (GuestKernel, error) {
-	if !validGuestLimits(expected) || !guestName(name) || reported <= 1 || r.CheckScope(ctx) != nil {
+	if ctx == nil || r.CheckScope(ctx) != nil {
 		return GuestKernel{}, ErrCapsule
 	}
-	parent, e := r.staged.peer.PIDNamespace()
-	if e != nil {
+	parent, err := r.staged.peer.PIDNamespace()
+	if err != nil {
 		return GuestKernel{}, ErrCapsule
 	}
 	defer parent.Close()
-	raw, e := guestRead(fmt.Sprintf("/proc/%d/status", r.staged.peer.PID()), 65536)
+	return observeGuestPID(ctx, reported, name, expected, int(parent.Fd()),
+		guestProcessScope{birth: r.BirthID(), daemonPID: r.staged.peer.PID(), owner: r, check: r.CheckScope})
+}
+
+// ObserveGuardedDirGuestPID retains the kernel objects under an independently
+// authenticated daemon boundary. No names, IDs or JSON can restore these fds.
+func ObserveGuardedDirGuestPID(ctx context.Context, daemonPID, reported int, birth, name string,
+	expected nativeboundary.Limits, check func(context.Context) error) (GuestKernel, error) {
+	if ctx == nil || daemonPID <= 1 || len(birth) != 64 || strings.ContainsAny(birth, "/.") || check == nil || check(ctx) != nil {
+		return GuestKernel{}, ErrCapsule
+	}
+	parent, err := unix.Open(fmt.Sprintf("/proc/%d/ns/pid", daemonPID), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return GuestKernel{}, ErrCapsule
+	}
+	defer unix.Close(parent)
+	kind, err := unix.IoctlRetInt(parent, unix.NS_GET_NSTYPE)
+	if err != nil || kind != unix.CLONE_NEWPID || check(ctx) != nil {
+		return GuestKernel{}, ErrCapsule
+	}
+	return observeGuestPID(ctx, reported, name, expected, parent, guestProcessScope{birth: birth, daemonPID: daemonPID, check: check})
+}
+
+func observeGuestPID(ctx context.Context, reported int, name string, expected nativeboundary.Limits, parent int,
+	scope guestProcessScope) (GuestKernel, error) {
+	if !validGuestLimits(expected) || !guestName(name) || reported <= 1 || scope.check(ctx) != nil {
+		return GuestKernel{}, ErrCapsule
+	}
+	raw, e := guestRead(fmt.Sprintf("/proc/%d/status", scope.daemonPID), 65536)
 	if e != nil {
 		return GuestKernel{}, ErrCapsule
 	}
@@ -187,7 +233,7 @@ func (r *Running) ObserveGuestPID(ctx context.Context, reported int, name string
 		if e != nil || !guestPIDMatch(pp, pids, reported, pid) {
 			continue
 		}
-		g, e := r.observeGuestCandidate(pid, reported, pp, int(parent.Fd()), name, expected)
+		g, e := observeGuestCandidate(pid, reported, pp, parent, name, expected, scope)
 		if e != nil {
 			continue
 		}
@@ -198,18 +244,18 @@ func (r *Running) ObserveGuestPID(ctx context.Context, reported int, name string
 		}
 		result = g
 	}
-	if result.state == nil || r.CheckScope(ctx) != nil {
+	if result.state == nil || scope.check(ctx) != nil {
 		result.Close()
 		return GuestKernel{}, ErrCapsule
 	}
 	return result, nil
 }
-func (r *Running) observeGuestCandidate(pid, reported int, pp []int, parent int, name string, expected nativeboundary.Limits) (GuestKernel, error) {
+func observeGuestCandidate(pid, reported int, pp []int, parent int, name string, expected nativeboundary.Limits, scope guestProcessScope) (GuestKernel, error) {
 	pfd, e := unix.PidfdOpen(pid, 0)
 	if e != nil {
 		return GuestKernel{}, ErrCapsule
 	}
-	s := &guestKernel{owner: r, pid: pid, reportedPID: reported, pidfd: pfd, pidns: -1, cgroup: -1}
+	s := &guestKernel{owner: scope.owner, dirScope: scope.check, pid: pid, reportedPID: reported, pidfd: pfd, pidns: -1, cgroup: -1}
 	g := GuestKernel{s}
 	good := false
 	defer func() {
@@ -239,8 +285,8 @@ func (r *Running) observeGuestCandidate(pid, reported int, pp []int, parent int,
 	if e != nil {
 		return GuestKernel{}, ErrCapsule
 	}
-	path, e := guestCgroup(raw, r.BirthID())
-	if e != nil || !exactGuestPath(path, r.BirthID(), name) {
+	path, e := guestCgroup(raw, scope.birth)
+	if e != nil || !exactGuestPath(path, scope.birth, name) {
 		return GuestKernel{}, ErrCapsule
 	}
 	limitPath := strings.TrimSuffix(path, "/payload")
@@ -329,9 +375,9 @@ func (g GuestKernel) VerifyRunning(ctx context.Context, reported int) error {
 	s := g.state
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.owner == nil || s.reportedPID != reported || s.pid <= 1 ||
+	if s.closed || s.reportedPID != reported || s.pid <= 1 ||
 		s.pidnsIno == 0 || s.cgroupIno == 0 ||
-		s.owner.CheckScope(ctx) != nil || !pidLive(s.pidfd) {
+		s.checkScope(ctx) != nil || !pidLive(s.pidfd) {
 		return ErrCapsule
 	}
 	var nsNow, cgNow unix.Stat_t
@@ -399,7 +445,7 @@ func (g GuestKernel) ObserveExit(ctx context.Context) (GuestExit, error) {
 	s := g.state
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.owner.CheckScope(ctx) != nil {
+	if s.closed || s.checkScope(ctx) != nil {
 		return GuestExit{}, ErrCapsule
 	}
 	poll := []unix.PollFd{{Fd: int32(s.pidfd), Events: unix.POLLIN}}
@@ -415,7 +461,7 @@ func (g GuestKernel) ObserveExit(ctx context.Context) (GuestExit, error) {
 	if e != nil || !cgroupUnpopulated(raw) {
 		return GuestExit{}, ErrCapsule
 	}
-	if unix.Fstat(s.cgroup, &after) != nil || before.Ino != after.Ino || before.Dev != after.Dev || before.Nlink != after.Nlink || s.owner.CheckScope(ctx) != nil {
+	if unix.Fstat(s.cgroup, &after) != nil || before.Ino != after.Ino || before.Dev != after.Dev || before.Nlink != after.Nlink || s.checkScope(ctx) != nil {
 		return GuestExit{}, ErrCapsule
 	}
 	return GuestExit{time.Now().UTC(), true, true}, nil

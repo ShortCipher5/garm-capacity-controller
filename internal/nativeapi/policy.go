@@ -22,6 +22,8 @@ const ProtectedPolicyVersion = "garm-native-policy/v3"
 const EgressPolicyVersion = "garm-native-policy/v4"
 const PartitionPolicyVersion = "garm-native-policy/v5"
 const NativeVersion = "6.0.4"
+const GuardedDirNativeVersion = "7.0.2"
+const GuardedDirPolicyVersion = "garm-native-dir-policy/v1"
 
 type PolicySpec struct {
 	EgressDigest   string          `json:"egress_digest,omitempty"`
@@ -52,11 +54,22 @@ type Policy struct {
 	digest string
 }
 
-func NewPolicy(spec PolicySpec) (Policy, error) {
-	if (spec.Version != PolicyVersion && spec.Version != ProtectedPolicyVersion && spec.Version != EgressPolicyVersion && spec.Version != PartitionPolicyVersion) || spec.ServerVersion != NativeVersion || !label(spec.Controller) || !label(spec.Host) || !hash(spec.DomainID) || !hash(spec.NativeSHA256) || !hash(spec.LauncherSHA256) || len(spec.Pools) == 0 || len(spec.Pools) > 256 {
+func NewPolicy(spec PolicySpec) (Policy, error) { return newPolicy(spec, false) }
+
+// NewGuardedDirPolicy is separate from every existing ZFS policy entry
+// point. It compiles one unprivileged container on the one dedicated pool.
+func NewGuardedDirPolicy(spec PolicySpec) (Policy, error) { return newPolicy(spec, true) }
+
+func newPolicy(spec PolicySpec, dir bool) (Policy, error) {
+	expectedVersion := NativeVersion
+	allowed := spec.Version == PolicyVersion || spec.Version == ProtectedPolicyVersion || spec.Version == EgressPolicyVersion || spec.Version == PartitionPolicyVersion
+	if dir {
+		expectedVersion, allowed = GuardedDirNativeVersion, spec.Version == GuardedDirPolicyVersion && len(spec.Pools) == 1
+	}
+	if !allowed || spec.ServerVersion != expectedVersion || !label(spec.Controller) || !label(spec.Host) || !hash(spec.DomainID) || !hash(spec.NativeSHA256) || !hash(spec.LauncherSHA256) || len(spec.Pools) == 0 || len(spec.Pools) > 256 {
 		return Policy{}, ErrPolicy
 	}
-	if spec.Version == EgressPolicyVersion || spec.Version == PartitionPolicyVersion {
+	if spec.Version == EgressPolicyVersion || spec.Version == PartitionPolicyVersion || dir {
 		if !hash(spec.EgressDigest) {
 			return Policy{}, ErrPolicy
 		}
@@ -64,7 +77,10 @@ func NewPolicy(spec PolicySpec) (Policy, error) {
 		return Policy{}, ErrPolicy
 	}
 	for id, p := range spec.Pools {
-		if spec.Version == ProtectedPolicyVersion || spec.Version == EgressPolicyVersion || spec.Version == PartitionPolicyVersion {
+		if dir && p.ZFSDataset != "" {
+			return Policy{}, ErrPolicy
+		}
+		if spec.Version == ProtectedPolicyVersion || spec.Version == EgressPolicyVersion || spec.Version == PartitionPolicyVersion || dir {
 			if p.ProtectedImage == nil || protectedboot.ValidateDescriptor(*p.ProtectedImage) != nil {
 				return Policy{}, ErrPolicy
 			}
@@ -147,7 +163,7 @@ func (p Policy) Compile(a Allocation, userData string) (Prepared, error) {
 		return Prepared{}, ErrPolicy
 	}
 	pool := p.spec.Pools[a.Pool]
-	if p.spec.Version == ProtectedPolicyVersion || p.spec.Version == EgressPolicyVersion || p.spec.Version == PartitionPolicyVersion {
+	if p.spec.Version == ProtectedPolicyVersion || p.spec.Version == EgressPolicyVersion || p.spec.Version == PartitionPolicyVersion || p.spec.Version == GuardedDirPolicyVersion {
 		payload, e := protectedboot.Decode([]byte(userData))
 		if e != nil || payload.RunnerName != a.Name || pool.ProtectedImage == nil || !reflect.DeepEqual(payload.Image, *pool.ProtectedImage) {
 			return Prepared{}, ErrPolicy
@@ -158,7 +174,7 @@ func (p Policy) Compile(a Allocation, userData string) (Prepared, error) {
 		"user.user-data": userData, "user.runner-controller-id": a.Controller, "user.runner-pool-id": a.Pool, "user.garm-capacity.reservation": a.RequestKey, "user.garm-capacity.domain": p.spec.DomainID, "user.garm-capacity.policy": p.digest,
 		"boot.autostart": "false", "boot.autorestart": "false", "snapshots.schedule": "", "security.guestapi": "false",
 	}
-	if p.spec.Version == PartitionPolicyVersion {
+	if p.spec.Version == PartitionPolicyVersion || p.spec.Version == GuardedDirPolicyVersion {
 		// Closed paths only: name validation forbids separators and raw options.
 		config["raw.lxc"] = "lxc.cgroup.relative = 0\nlxc.cgroup.dir.container = guests/" + a.Name + "\nlxc.cgroup.dir.container.inner = payload\nlxc.cgroup.dir.monitor = monitors/" + a.Name + "\nlxc.cgroup.dir.monitor.pivot = monitors\n"
 	}
@@ -185,6 +201,11 @@ func (p Policy) Compile(a Allocation, userData string) (Prepared, error) {
 		"root": {"type": "disk", "path": "/", "pool": pool.StoragePool, "size": strconv.FormatInt(a.Disk, 10) + "MiB"},
 		"eth0": {"type": "nic", "nictype": "bridged", "parent": pool.Bridge, "name": "eth0", "security.mac_filtering": "true", "security.port_isolation": "true"},
 	}, Source: map[string]string{"type": "image", "fingerprint": pool.Fingerprint}, Start: false}
+	if p.spec.Version == GuardedDirPolicyVersion {
+		// The single-runner ext4 image is the physical size boundary.
+		// Incus project quota on a directory is not the allocation limit.
+		delete(payload.Devices["root"], "size")
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return Prepared{}, ErrPolicy

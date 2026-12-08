@@ -143,3 +143,33 @@ func VerifyGuardedDirRoot(ctx context.Context, paths GuardedDirPaths, relative s
 	return currentLocalDirectoryMount(ctx, inner, guardedDirMountReview(a, a.SourceDirectory, true)) &&
 		observedDirMount(int(root.Fd()), preStart.Root, unix.S_IFDIR)
 }
+
+// ObserveGuardedDirRoot records the first exact root after an authenticated
+// native CREATE result. The caller provides a compiled path beneath the enrolled
+// private pool. It never searches by name or tries a different mount.
+func ObserveGuardedDirRoot(ctx context.Context, paths GuardedDirPaths, relative string, a nativeidentity.DirAllocation) (nativeidentity.DirMount, error) {
+	var zero nativeidentity.DirMount
+	if !a.Valid() || !filepath.IsLocal(relative) || relative == "." || filepath.Clean(relative) != relative {
+		return zero, ErrGuardedDirObservation
+	}
+	inner, err := readGuardedDirPath(paths.SourceDirectory, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return zero, err
+	}
+	defer inner.Close()
+	root, err := openGuardedDir(int(inner.Fd()), relative, unix.O_PATH|unix.O_DIRECTORY, unix.RESOLVE_BENEATH|unix.RESOLVE_NO_XDEV)
+	if err != nil {
+		return zero, err
+	}
+	defer root.Close()
+	var st unix.Statx_t
+	const required = unix.STATX_INO | unix.STATX_MNT_ID_UNIQUE | unix.STATX_TYPE
+	if !currentLocalDirectoryMount(ctx, inner, guardedDirMountReview(a, a.SourceDirectory, true)) ||
+		unix.Statx(int(root.Fd()), "", unix.AT_EMPTY_PATH, required, &st) != nil || st.Mask&required != required ||
+		st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Mnt_id != a.SourceDirectory.MountID ||
+		st.Dev_major != a.SourceDirectory.DeviceMajor || st.Dev_minor != a.SourceDirectory.DeviceMinor ||
+		st.Ino == 0 || st.Ino == a.SourceDirectory.Inode {
+		return zero, ErrGuardedDirObservation
+	}
+	return nativeidentity.DirMount{MountID: st.Mnt_id, Inode: st.Ino, DeviceMajor: st.Dev_major, DeviceMinor: st.Dev_minor}, nil
+}

@@ -79,6 +79,37 @@ func TestProtectedPolicyPinsImageAndCanonicalBootPayload(t *testing.T) {
 			t.Fatal("path injection accepted")
 		}
 	}
+	dirSpec := v5spec
+	dirSpec.Version, dirSpec.ServerVersion = GuardedDirPolicyVersion, GuardedDirNativeVersion
+	dirSpec.Pools = map[string]Pool{a.Pool: v5spec.Pools[a.Pool]}
+	dirPool := dirSpec.Pools[a.Pool]
+	dirPool.ZFSDataset = ""
+	dirSpec.Pools[a.Pool] = dirPool
+	if _, err := NewPolicy(dirSpec); err == nil {
+		t.Fatal("legacy policy constructor accepted dir")
+	}
+	dirPolicy, err := NewGuardedDirPolicy(dirSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirPrepared, err := dirPolicy.Compile(a, string(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dirBody struct {
+		Config  map[string]string
+		Devices map[string]map[string]string
+	}
+	if err := json.Unmarshal(dirPrepared.Body(), &dirBody); err != nil || dirBody.Config["raw.lxc"] != want ||
+		dirBody.Config["security.privileged"] != "false" || dirBody.Devices["root"]["pool"] != dirPool.StoragePool ||
+		dirBody.Devices["root"]["size"] != "" {
+		t.Fatalf("wrong guarded dir compiler output: %+v %v", dirBody, err)
+	}
+	create, err := GuardedDirAction(dirPrepared, "create")
+	stop, stopErr := GuardedDirAction(dirPrepared, "stop")
+	if err != nil || stopErr != nil || create.Digest() == stop.Digest() || create.Digest() == "" {
+		t.Fatal("native dispatch bodies are not uniquely committed")
+	}
 	legacy, err := p.Compile(a, string(body))
 	if err != nil || legacy.Digest() == prepared.Digest() {
 		t.Fatal("version not bound")
