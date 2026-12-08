@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
@@ -81,4 +82,58 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 		})
 	}
 	return server.AttachGuardedDirWriter(ctx, entries)
+}
+
+func startWriterGuardedDirJobs(parent context.Context, store *admission.SQLiteStore, configs []writerGuardedDirConfig, config writerJobLifecycleConfig) (func(), error) {
+	active, authority, err := store.LookupTier1Activation(parent)
+	if err != nil || authority.Status != "active" {
+		return nil, errWriterJobLifecycle
+	}
+	var routes []admission.GuardedDirRoute
+	covered := map[string]bool{}
+	for _, entry := range configs {
+		a := entry.Route.Allocation
+		if !a.Staged() {
+			continue
+		}
+		if _, ok := entry.Route.ActivatedOwner(active); !ok {
+			return nil, errWriterJobLifecycle
+		}
+		covered[a.RepositoryID] = true
+		routes = append(routes, entry.Route)
+	}
+	if len(routes) == 0 || len(covered) != len(config.Repositories) {
+		return nil, errWriterJobLifecycle
+	}
+	for _, repo := range config.Repositories {
+		if !covered[repo.GarmID] {
+			return nil, errWriterJobLifecycle
+		}
+	}
+	source, err := openWriterLifecycleSource(config)
+	if err != nil {
+		return nil, err
+	}
+	life, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer source.Close()
+		cursors := make([]int64, len(routes))
+		timer := time.NewTimer(0)
+		defer timer.Stop()
+		for i := 0; ; i = (i + 1) % len(routes) {
+			select {
+			case <-life.Done():
+				return
+			case <-timer.C:
+			}
+			cycle, stop := context.WithTimeout(life, 45*time.Second)
+			cursor, _ := source.ObserveGuardedDirJobs(cycle, store, authority.Generation, routes[i], cursors[i], writerJobLifecycleLookback)
+			stop()
+			cursors[i] = cursor
+			timer.Reset(writerJobLifecycleInterval)
+		}
+	}()
+	return func() { cancel(); <-done }, nil
 }

@@ -84,6 +84,7 @@ type writerServeConfig struct {
 	pressureAdmissionEnabled bool
 	guardedDirEnabled        bool
 	GuardedDir               []writerGuardedDirConfig                   `json:"guarded_dir,omitempty"`
+	GuardedDirJobs           *writerJobLifecycleConfig                  `json:"guarded_dir_jobs,omitempty"`
 	PressureAdmission        *writerPressureAdmissionConfig             `json:"tier3_pressure,omitempty"`
 	JobLifecycle             *writerJobLifecycleConfig                  `json:"job_lifecycle,omitempty"`
 	JobUsage                 *writerJobUsageConfig                      `json:"job_usage,omitempty"`
@@ -152,6 +153,9 @@ func validateListenAddr(addr string) error {
 func validateServeConfig(cfg writerServeConfig) error {
 	if cfg.guardedDirEnabled != (len(cfg.GuardedDir) != 0) || len(cfg.GuardedDir) > 512 {
 		return errConfig
+	}
+	if cfg.GuardedDirJobs != nil && (!cfg.guardedDirEnabled || !cfg.GuardedDirJobs.valid()) {
+		return errWriterJobLifecycle
 	}
 	for _, dir := range cfg.GuardedDir {
 		if !dir.Route.Valid() || dir.Route.Allocation.Controller != cfg.Controller || cfg.Pools[dir.Route.Allocation.GARMPoolID].ProviderName != "" {
@@ -392,6 +396,13 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 		if err := installGuardedDirWriter(ctx, srv, cfg.GuardedDir, cfg.Garm, cfg.Controller); err != nil {
 			return err
 		}
+	}
+	if cfg.GuardedDirJobs != nil {
+		stopJobs, err := startWriterGuardedDirJobs(ctx, srv.Store(), cfg.GuardedDir, *cfg.GuardedDirJobs)
+		if err != nil {
+			return err
+		}
+		defer stopJobs()
 	}
 	if len(cfg.Pools) > 0 {
 		ns, cleanupStock, err := buildActiveNativeStock(ctx, srv, cfg, serverTLS)

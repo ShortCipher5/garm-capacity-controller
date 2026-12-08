@@ -31,6 +31,10 @@ type GuardedDirHeldOriginals struct {
 	StartUnresolved      int64 `json:"start_unresolved"`
 	ExecutionOrDrainHeld int64 `json:"execution_or_drain_held"`
 	ReleaseProofPending  int64 `json:"release_proof_pending"`
+	AssignmentUnobserved int64 `json:"assignment_unobserved,omitempty"`
+	JobCompletionPending int64 `json:"job_completion_pending,omitempty"`
+	IntakeClosurePending int64 `json:"intake_closure_pending,omitempty"`
+	AssignmentConflict   int64 `json:"assignment_conflict,omitempty"`
 }
 
 func readGuardedDirPoolStatus(tx *sql.Tx, spec Tier1ActivationSpec, charges Allocations, groups map[string]int64) ([]GuardedDirPoolStatus, error) {
@@ -59,6 +63,12 @@ func readGuardedDirPoolStatus(tx *sql.Tx, spec Tier1ActivationSpec, charges Allo
 	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='guarded_dir_charges')").Scan(&installed); err != nil || !installed {
 		return pools, err
 	}
+	var stock, jobs bool
+	if err := tx.QueryRow(`SELECT
+ EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='guarded_dir_stock_origins'),
+ EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='guarded_dir_job_events')`).Scan(&stock, &jobs); err != nil {
+		return nil, err
+	}
 	for i := range pools {
 		row := &pools[i]
 		held := &row.HeldOriginals
@@ -82,6 +92,49 @@ SELECT count(*) FILTER (WHERE NOT has_create),
 		if *held != (GuardedDirHeldOriginals{}) {
 			row.NextOperatorAction = "Preserve the original charges and journals. Reconcile retained owner and independent storage evidence before resuming placement."
 		}
+		if stock && held.ExecutionOrDrainHeld != 0 {
+			if err := readGuardedDirJobHolds(tx, row, jobs); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return pools, nil
+}
+
+func readGuardedDirJobHolds(tx *sql.Tx, row *GuardedDirPoolStatus, jobs bool) error {
+	const original = `
+FROM guarded_dir_stock_origins s JOIN reservations r ON r.request_key=s.request_key
+ WHERE r.pool=? AND EXISTS(SELECT 1 FROM guarded_dir_identity_events e WHERE e.request_key=s.request_key AND e.event='started')
+ AND NOT EXISTS(SELECT 1 FROM guarded_dir_identity_events e WHERE e.request_key=s.request_key AND e.event='delete')
+ AND NOT EXISTS(SELECT 1 FROM releases rel WHERE rel.request_key=s.request_key)`
+	held := &row.HeldOriginals
+	if !jobs {
+		if err := tx.QueryRow("SELECT count(*) "+original, row.PoolID).Scan(&held.AssignmentUnobserved); err != nil {
+			return err
+		}
+	} else if err := tx.QueryRow(`
+WITH staged AS (
+ SELECT
+   EXISTS(SELECT 1 FROM guarded_dir_job_events j WHERE j.request_key=s.request_key AND j.kind='assigned') AS assigned,
+   EXISTS(SELECT 1 FROM guarded_dir_job_events j WHERE j.request_key=s.request_key AND j.kind='completed') AS completed,
+   EXISTS(SELECT 1 FROM guarded_dir_job_events j WHERE j.request_key=s.request_key AND j.kind='conflict') AS conflict
+`+original+`)
+SELECT count(*) FILTER (WHERE NOT assigned AND NOT conflict),
+       count(*) FILTER (WHERE assigned AND NOT completed AND NOT conflict),
+       count(*) FILTER (WHERE completed AND NOT conflict),
+       count(*) FILTER (WHERE conflict) FROM staged`, row.PoolID).
+		Scan(&held.AssignmentUnobserved, &held.JobCompletionPending, &held.IntakeClosurePending, &held.AssignmentConflict); err != nil {
+		return err
+	}
+	switch {
+	case held.AssignmentConflict > 0:
+		row.NextOperatorAction = "Preserve the original. Examine conflicting authenticated GitHub job facts for its numeric runner."
+	case held.AssignmentUnobserved > 0:
+		row.NextOperatorAction = "Reconcile the GitHub assignment for the exact original runner. Keep the charge held."
+	case held.JobCompletionPending > 0:
+		row.NextOperatorAction = "Wait for authenticated completion of the original runner's exact job attempt."
+	case held.IntakeClosurePending > 0:
+		row.NextOperatorAction = "Obtain positive closure of intake for the original runner before retirement."
+	}
+	return nil
 }
