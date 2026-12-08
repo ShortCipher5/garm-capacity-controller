@@ -30,12 +30,14 @@ function mount(initial) {
   const document = {
     addEventListener(k, f) { events[k] = f; },
     hidden: false,
+    defaultView: { addEventListener(k, f) { events[k] = f; } },
     createElement: item,
     getElementById: (id) => ids[id],
   };
   const timers = new Map();
   let monotonic = 0, wall = serverAt - 62 * 60000, requests = 0, next = 0, refresh;
-  let snapshot = initial, networkDelay = 800;
+  let snapshot = initial, networkDelay = 800, responseStatus = 200, lastClick;
+  ids.refresh.click = () => (lastClick = ids.refresh.handlers.click());
   class BrowserDate extends Date { static now() { return wall; } }
   const advance = (ms, wallStep = ms) => { monotonic += ms; wall += wallStep; };
   vm.runInNewContext(js, {
@@ -50,14 +52,16 @@ function mount(initial) {
       assert.equal(target, "/admin/api/v1/observer");
       assert.equal(options.headers.Authorization, "Bearer " + token);
       advance(networkDelay);
-      return { status: 200, json: async () => ({
+      return { status: responseStatus, json: async () => ({
         mode: "observation_only", observed_at: stamp(0), hosts: [],
         ...(snapshot === undefined ? {} : { host_pressure: snapshot }),
       }) };
     },
   });
   return {
-    ids, timers, advance, tick: () => refresh(), wake: () => events.visibilitychange(),
+    ids, timers, advance, tick: () => { refresh(); return lastClick; }, wake: () => events.visibilitychange(),
+    restore: () => events.pageshow({ persisted: true }),
+    setResponseStatus(status) { responseStatus = status; },
     setRows(rows) { snapshot = rows; }, requestCount: () => requests,
     setNetworkDelay(ms) { networkDelay = ms; },
     rows: () => ids["host-pressure-rows"].children,
@@ -66,7 +70,11 @@ function mount(initial) {
 
 test("observer renders exact named holds and expires each with the existing snapshot clock", async () => {
   const f = mount([
-    current("east-1", 2000, { memoryAvailableBytes: 0, memoryTotalBytes: 8388608, memoryFullAvg10Hundredths: 5, swapInPagesPerSecond: 0 }),
+    current("east-1", 2000, {
+      memoryAvailableBytes: 0, memoryTotalBytes: 8388608, swapInPagesPerSecond: 0,
+      memoryFullAvg10Hundredths: 5, memoryFullAvg60Hundredths: 1220, memoryFullAvg300Hundredths: 0,
+      ioFullAvg10Hundredths: 200, ioFullAvg60Hundredths: 301, ioFullAvg300Hundredths: 7550,
+    }),
     current("West-2", 7000, { memoryAvailableBytes: 2097152, slabUnreclaimableBytes: 1048576 }),
     { host: "stale", status: "stale", readings: { memoryAvailableBytes: 427819008 } },
   ]);
@@ -78,7 +86,8 @@ test("observer renders exact named holds and expires each with the existing snap
     assert.equal(card.attributes["aria-labelledby"], card.children[0].id);
   }
   assert.match(east.children[1].textContent, /RAM available 0 MiB of 8 MiB/);
-  assert.match(east.children[1].textContent, /memory 0\.05 %/);
+  assert.match(east.children[1].textContent, /full pressure memory 10s 0\.05 %, 60s 12\.20 %, 300s 0\.00 %/);
+  assert.match(east.children[1].textContent, /full pressure I\/O 10s 2\.00 %, 60s 3\.01 %, 300s 75\.50 %/);
   assert.match(east.children[1].textContent, /swap in 0 pages\/s/);
   assert.match(west.children[1].textContent, /RAM available 2 MiB/);
   assert.doesNotMatch(stale.children[1].textContent, /MiB/);
@@ -89,7 +98,7 @@ test("observer renders exact named holds and expires each with the existing snap
   f.advance(1200);
   f.timers.values().next().value.fn();
   assert.match(east.children[1].textContent, /stale/);
-  assert.doesNotMatch(east.children[1].textContent, /MiB|pages\/s/);
+  assert.doesNotMatch(east.children[1].textContent, /MiB|pages\/s|10s|60s|300s|%/);
   assert.match(west.children[1].textContent, /RAM available 2 MiB/);
   f.wake();
   f.advance(0, -500);
@@ -128,10 +137,11 @@ test("observer suppresses slow, ill-formed and ambiguous pressure without losing
 });
 
 test("observer caps the pressure lease and clears pressure on token or snapshot replacement", async () => {
-  const f = mount([current("ready", 100000, { memoryAvailableBytes: 0 })]);
+  const f = mount([current("ready", 100000, { memoryAvailableBytes: 0, memoryFullAvg300Hundredths: 2110 })]);
   f.setNetworkDelay(0);
   await f.ids.refresh.click();
   assert.equal(f.timers.values().next().value.ms, 90000);
+  assert.match(f.rows()[0].children[1].textContent, /300s 21\.10 %/);
   f.ids.token.handlers.input();
   assert.equal(f.rows().length, 0);
   assert.equal(f.timers.size, 0);
@@ -161,6 +171,22 @@ test("relative gateway budget beats a future wall expiry after gateway rollback"
   assert.doesNotMatch(ready.children[1].textContent, /MiB/);
 });
 
+test("full pressure horizons keep missing, malformed and zero values distinct", async () => {
+  const f = mount([
+    current("mixed-windows", 8000, {
+      memoryFullAvg10Hundredths: null, memoryFullAvg60Hundredths: 0, memoryFullAvg300Hundredths: 10001,
+      ioFullAvg10Hundredths: "125", ioFullAvg60Hundredths: 350,
+    }),
+    current("second-host", 8000, { memoryFullAvg300Hundredths: 925 }),
+  ]);
+  await f.ids.refresh.click();
+  const [mixed, other] = f.rows().map(row => row.children[1].textContent);
+  assert.match(mixed, /full pressure memory 10s unobserved, 60s 0\.00 %, 300s unobserved/);
+  assert.match(mixed, /full pressure I\/O 10s unobserved, 60s 3\.50 %, 300s unobserved/);
+  assert.match(other, /full pressure memory 10s unobserved, 60s unobserved, 300s 9\.25 %/);
+  assert.equal(f.requestCount(), 1);
+});
+
 test("malformed swap values are individually unobserved and cannot break other hosts", async () => {
   const f = mount([
     current("one", 8000, { memoryAvailableBytes: 2097152, swapInPagesPerSecond: [], swapOutPagesPerSecond: {} }),
@@ -174,4 +200,106 @@ test("malformed swap values are individually unobserved and cannot break other h
   for (const row of rows.slice(0, 3)) assert.match(row, /swap in unobserved, out unobserved\./);
   assert.match(rows[0], /RAM available 2 MiB/);
   assert.match(rows[3], /swap in unobserved, out 0 pages\/s\./);
+});
+
+test("auto refresh recovers after a temporary observation failure without retaining readings", async () => {
+  const f = mount([current("ready", 8000, { memoryAvailableBytes: 2097152 })]);
+  f.ids.auto.checked = true;
+  await f.tick();
+  assert.equal(f.requestCount(), 0, "checking Auto cannot start requests before manual refresh");
+
+  f.setResponseStatus(502);
+  await f.ids.refresh.click();
+  await f.tick();
+  assert.equal(f.requestCount(), 1, "an initial unsuccessful refresh cannot arm Auto");
+
+  f.setResponseStatus(200);
+  await f.ids.refresh.click();
+  assert.match(f.rows()[0].children[1].textContent, /RAM available 2 MiB/);
+
+  f.setResponseStatus(502);
+  const failedRequest = f.tick();
+  assert.equal(f.rows().length, 0, "clear previous pressure immediately");
+  assert.equal(f.ids.snapshot.hidden, true);
+  await f.tick();
+  await failedRequest;
+  assert.equal(f.requestCount(), 3, "do not overlap an in-flight auto refresh");
+  assert.equal(f.rows().length, 0);
+  assert.equal(f.ids["host-pressure"].hidden, true);
+  assert.equal(f.timers.size, 0);
+  assert.match(f.ids.status.textContent, /unavailable/i);
+
+  f.setResponseStatus(200);
+  f.setRows([current("ready", 8000, { memoryAvailableBytes: 3145728 })]);
+  f.ids.auto.checked = false;
+  await f.tick();
+  assert.equal(f.requestCount(), 3, "respect Auto being off");
+  f.ids.auto.checked = true;
+  await f.tick();
+  assert.equal(f.requestCount(), 4);
+  assert.match(f.rows()[0].children[1].textContent, /RAM available 3 MiB/);
+
+  f.ids.token.value = "ab".repeat(32);
+  f.ids.token.handlers.input();
+  await f.tick();
+  assert.equal(f.requestCount(), 4, "a different token requires another manual refresh");
+  assert.equal(f.rows().length, 0);
+});
+
+for (const status of [401, 403]) {
+  test(`auto refresh stops after HTTP ${status} until another successful manual refresh`, async () => {
+    const f = mount([current("ready", 8000, { memoryAvailableBytes: 2097152 })]);
+    f.ids.auto.checked = true;
+    await f.ids.refresh.click();
+    f.setResponseStatus(status);
+    await f.tick();
+    assert.match(f.ids.status.textContent, /token was not accepted/i);
+    assert.equal(f.rows().length, 0);
+    f.setResponseStatus(200);
+    await f.tick();
+    assert.equal(f.requestCount(), 2, "never retry a rejected credential unattended");
+    await f.ids.refresh.click();
+    await f.tick();
+    assert.equal(f.requestCount(), 4, "manual refresh can restore polling");
+    assert.match(f.rows()[0].children[1].textContent, /RAM available 2 MiB/);
+  });
+}
+
+test("pressure shows the current host sample time in UTC, not snapshot or browser time", async () => {
+  const f = mount([
+    { ...current("one", 2000, {}), last_observed_at: "2026-12-04T16:59:59.500+08:00" },
+    { ...current("two", 7000, {}), last_observed_at: stamp(-200) },
+    { ...current("old", 7000, {}), status: "stale" },
+    { ...current("missing", 7000, {}), status: "unavailable" },
+    { ...current("future", 7000, {}), last_observed_at: stamp(1) },
+  ]);
+  await f.ids.refresh.click();
+  const [one, two, old, missing, future] = f.rows().map(row => row.children[1]);
+  assert.ok(one.textContent.includes("Sample observed at " + stamp(-500) + " (UTC)."));
+  assert.ok(two.textContent.includes("Sample observed at " + stamp(-200) + " (UTC)."));
+  for (const line of [old, missing, future]) assert.doesNotMatch(line.textContent, /Sample observed|2026/);
+  assert.match(old.textContent, /stale/);
+  assert.match(missing.textContent, /unavailable/);
+  assert.match(future.textContent, /stale/);
+  f.advance(1200);
+  f.timers.values().next().value.fn();
+  assert.doesNotMatch(one.textContent, /Sample observed|2026/);
+  assert.match(one.textContent, /stale/);
+  assert.match(two.textContent, /Sample observed/);
+  f.ids.token.handlers.input();
+  assert.equal(f.rows().length, 0);
+  assert.equal(f.requestCount(), 1);
+});
+
+test("back-forward cache restore clears elapsed pressure without timers or network", async () => {
+  const f = mount([current("sleeping", 2000, { memoryAvailableBytes: 2097152 })]);
+  await f.ids.refresh.click();
+  const line = f.rows()[0].children[1];
+  assert.match(line.textContent, /RAM available 2 MiB.*Sample observed/);
+  // Wall time advanced during suspension while the monotonic clock paused.
+  f.advance(0, 4000);
+  f.restore();
+  assert.match(line.textContent, /stale/);
+  assert.doesNotMatch(line.textContent, /MiB|Sample observed/);
+  assert.equal(f.requestCount(), 1);
 });

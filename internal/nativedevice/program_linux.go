@@ -29,7 +29,14 @@ func program(zfsMajor, zfsMinor uint32) ([]byte, error) {
 	if zfsMajor == 0 || zfsMajor > 4095 || zfsMinor > 1048575 {
 		return nil, ErrDevice
 	}
-	rules := [][4]int32{{1, 3, 7, 0}, {1, 5, 7, 0}, {1, 7, 7, 0}, {1, 8, 7, 0}, {1, 9, 7, 0}, {5, 0, 7, 0}, {5, 2, 7, 0}, {136, 0, 7, 1}, {int32(zfsMajor), int32(zfsMinor), 6, 0}}
+	return deviceProgram(append(commonDevices(), [4]int32{int32(zfsMajor), int32(zfsMinor), 6, 0})), nil
+}
+
+func commonDevices() [][4]int32 {
+	return [][4]int32{{1, 3, 7, 0}, {1, 5, 7, 0}, {1, 7, 7, 0}, {1, 8, 7, 0}, {1, 9, 7, 0}, {5, 0, 7, 0}, {5, 2, 7, 0}, {136, 0, 7, 1}}
+}
+
+func deviceProgram(rules [][4]int32) []byte {
 	// No externally configurable wildcard rule or block device exception.
 	code := []instruction{ins(0xb7, 0, 0, 0, 0), ins(0x61, 2, 1, 0, 0), ins(0x57, 2, 0, 0, 65535), ins(0x15, 2, 0, 1, 2), ins(0x95, 0, 0, 0, 0), ins(0x61, 2, 1, 4, 0), ins(0x61, 3, 1, 8, 0), ins(0x61, 4, 1, 0, 0), ins(0x77, 4, 0, 0, 16)}
 	for _, r := range rules {
@@ -53,6 +60,6 @@ func program(zfsMajor, zfsMinor uint32) ([]byte, error) {
 		binary.LittleEndian.PutUint16(p[2:], uint16(v.off))
 		binary.LittleEndian.PutUint32(p[4:], uint32(v.imm))
 	}
-	return raw, nil
+	return raw
 }
 func digest(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }

@@ -209,8 +209,14 @@ func TestProcessStartParser(t *testing.T) {
 }
 
 func TestPrivilegedAncestorsRejectWritableParent(t *testing.T) {
-	// /tmp is deliberately writable even when its child is mode0700.
-	d := t.TempDir()
+	parent := t.TempDir()
+	d := filepath.Join(parent, "private-child")
+	if err := os.Mkdir(d, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0770); err != nil {
+		t.Fatal(err)
+	}
 	if err := rootControlledAncestors(d); err == nil {
 		t.Fatal("writable ancestor trusted")
 	}

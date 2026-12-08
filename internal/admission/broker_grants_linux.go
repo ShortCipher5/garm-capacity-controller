@@ -58,22 +58,23 @@ type BrokerGrantBatch struct {
 	EvidenceNotBefore *time.Time        `json:"evidence_not_before,omitempty"`
 }
 type BrokerGrantState struct {
-	ArtifactOverheads []NativeArtifactOverhead
-	DomainOverheads   []NativeDomainOverhead
-	NativeDomains     map[int64]NativeDomainBinding
-	PoolProfiles      map[string]BrokerPoolProfile
-	Allocated         Allocations
-	HostBindings      map[string]HostBinding
-	ExecutionPlans    map[string]ExecutionPlan
-	Sequence          int64
-	Policy            BrokerPolicy
-	Config            Config
-	Ready             bool
-	Epoch             int64
-	Reservations      map[string]Reservation
-	Inventory         []InventoryResource
-	Released          map[string]bool
-	Grants            []BrokerGrant
+	ArtifactOverheads  []NativeArtifactOverhead
+	DomainOverheads    []NativeDomainOverhead
+	NativeDomains      map[int64]NativeDomainBinding
+	PoolProfiles       map[string]BrokerPoolProfile
+	PoolOwnerConflicts map[string]bool
+	Allocated          Allocations
+	HostBindings       map[string]HostBinding
+	ExecutionPlans     map[string]ExecutionPlan
+	Sequence           int64
+	Policy             BrokerPolicy
+	Config             Config
+	Ready              bool
+	Epoch              int64
+	Reservations       map[string]Reservation
+	Inventory          []InventoryResource
+	Released           map[string]bool
+	Grants             []BrokerGrant
 }
 
 const sqliteBrokerGrantSchema = `
@@ -286,6 +287,21 @@ func sqliteBrokerPolicy(tx *sql.Tx) (BrokerPolicy, error) {
 	return p, nil
 }
 func (s *SQLiteStore) ReadBrokerGrantState(ctx context.Context) (BrokerGrantState, error) {
+	return s.readBrokerGrantState(ctx, nil)
+}
+
+// ReadScalingAccounting captures the runner-size catalog and accounting at the
+// same ledger revision. The catalog includes current retirements and references.
+func (s *SQLiteStore) ReadScalingAccounting(ctx context.Context) (BrokerGrantState, []Profile, error) {
+	var profiles []Profile
+	state, err := s.readBrokerGrantState(ctx, &profiles)
+	if err != nil {
+		return BrokerGrantState{}, nil, err
+	}
+	return state, profiles, nil
+}
+
+func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Profile) (BrokerGrantState, error) {
 	var v BrokerGrantState
 	e := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		var e error
@@ -297,7 +313,8 @@ func (s *SQLiteStore) ReadBrokerGrantState(ctx context.Context) (BrokerGrantStat
 		if v.HostBindings, e = sqliteHostBindings(tx, v.Config); e != nil {
 			return e
 		}
-		if v.PoolProfiles, e = sqliteBrokerPoolProfiles(tx); e != nil {
+		v.PoolOwnerConflicts = map[string]bool{}
+		if v.PoolProfiles, e = readBrokerPoolProfiles(tx, v.PoolOwnerConflicts); e != nil {
 			return e
 		}
 		// Resolve the exact immutable enrollment referenced by each saved profile
@@ -362,6 +379,11 @@ func (s *SQLiteStore) ReadBrokerGrantState(ctx context.Context) (BrokerGrantStat
 				return err
 			}
 			v.ExecutionPlans[g.RequestKey] = p
+		}
+		if profiles != nil {
+			if *profiles, e = readProfilesTx(tx, v.PoolProfiles); e != nil {
+				return e
+			}
 		}
 		return tx.QueryRow("SELECT COALESCE(max(sequence),0) FROM audit").Scan(&v.Sequence)
 	})
@@ -543,7 +565,7 @@ func (s *SQLiteStore) issueBrokerGrantsObserved(ctx context.Context, b BrokerGra
 	var result []BrokerGrant
 	e = s.transaction(ctx, func(tx *sql.Tx) error {
 		var txErr error
-		result, txErr = s.issueBrokerGrantsObservedTx(tx, b, raw, hash, historyLimit, observation, expectedChargedRunner)
+		result, txErr = s.issueBrokerGrantsObservedTx(tx, b, raw, hash, historyLimit, observation, expectedChargedRunner, nil)
 		return txErr
 	})
 	if e != nil {
@@ -552,7 +574,7 @@ func (s *SQLiteStore) issueBrokerGrantsObserved(ctx context.Context, b BrokerGra
 	return result, nil
 }
 
-func (s *SQLiteStore) issueBrokerGrantsObservedTx(tx *sql.Tx, b BrokerGrantBatch, raw, hash string, historyLimit int, observation *BrokerGrantDenialObservation, expectedChargedRunner string) ([]BrokerGrant, error) {
+func (s *SQLiteStore) issueBrokerGrantsObservedTx(tx *sql.Tx, b BrokerGrantBatch, raw, hash string, historyLimit int, observation *BrokerGrantDenialObservation, expectedChargedRunner string, activePools map[string]activeBrokerPoolEvidence) ([]BrokerGrant, error) {
 	var result []BrokerGrant
 	var stored string
 	err := tx.QueryRow("SELECT payload_hash FROM broker_grant_batches WHERE batch_id=?", b.ID).Scan(&stored)
@@ -649,6 +671,17 @@ func (s *SQLiteStore) issueBrokerGrantsObservedTx(tx *sql.Tx, b BrokerGrantBatch
 			expires = g.ExpiresAt
 		}
 		id := g.Authority.PoolID
+		if s.ActiveTier1WriterBound() {
+			evidence := activePools[id]
+			at := evidence.ownership.ObservedAt()
+			cutoff := at.Add(min(15*time.Second, config.MaxObservationAge))
+			if !evidence.matches(shared) || at.After(now) || !cutoff.After(now) {
+				return nil, ErrBrokerGrant
+			}
+			if cutoff.Before(expires) {
+				expires = cutoff
+			}
+		}
 		if !shared.permitsCharge(id, g.Resources, g.Resources.Runners, allocated.Pools[id].Runners) ||
 			!shared.permitsExecution(id, g.Execution, &g.Authority) {
 			return nil, ErrBrokerGrant
@@ -1081,7 +1114,7 @@ func markSupersededGrants(tx *sql.Tx, grants []BrokerGrant, profiles map[string]
 	return nil
 }
 
-func selectStockGrant(tx *sql.Tx, r PlacementRequest, a StockProviderAuthority, now time.Time, config Config, allocated Allocations, shared *sharedAdmission) (BrokerGrant, error) {
+func selectStockGrant(tx *sql.Tx, r PlacementRequest, a StockProviderAuthority, now time.Time, config Config, allocated Allocations, shared *sharedAdmission, dirAllocationKey string) (BrokerGrant, error) {
 	all, e := sqliteBrokerGrants(tx)
 	if e != nil {
 		return BrokerGrant{}, e
@@ -1102,6 +1135,15 @@ func selectStockGrant(tx *sql.Tx, r PlacementRequest, a StockProviderAuthority, 
 	for _, g := range all {
 		if (shared != nil && !g.EvidenceBound) || !g.RedeemableAt(now) || !grantProfileMatches(g.Spec, r, a) {
 			continue
+		}
+		if dirAllocationKey != "" {
+			var exact bool
+			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM guarded_dir_grant_links WHERE grant_id=? AND request_key=?)", g.ID, dirAllocationKey).Scan(&exact); err != nil {
+				return BrokerGrant{}, err
+			}
+			if !exact {
+				continue
+			}
 		}
 		host, hostOK := config.Hosts[g.Spec.Host]
 		pool, poolOK := config.Pools[r.Pool]

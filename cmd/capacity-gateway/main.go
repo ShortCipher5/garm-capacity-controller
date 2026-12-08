@@ -42,43 +42,46 @@ type garmConfiguration struct {
 	ScaleSets         map[uint64]string    `json:"scalesets"`
 }
 type configuration struct {
-	CIHealth                      *ciHealthConfiguration                   `json:"ci_health,omitempty"`
-	EnableCIHealth                bool                                     `json:"-"`
-	EnableCIHealthHistory         bool                                     `json:"-"`
-	EnableCIHealthUsage           bool                                     `json:"-"`
-	RemoteRunnerDisk              *remoteRunnerDiskConfiguration           `json:"remote_runner_disk,omitempty"`
-	EnableRemoteRunnerDisk        bool                                     `json:"-"`
-	DemandObserverConfigFile      string                                   `json:"demand_observer_config_file,omitempty"`
-	NativeRetirement              *nativeRetirementConfiguration           `json:"native_retirement,omitempty"`
-	EnableNativeRetirement        bool                                     `json:"-"`
-	Retirement                    *retirementConfiguration                 `json:"retirement,omitempty"`
-	EnableRetirement              bool                                     `json:"-"`
-	NativeClaims                  *nativeClaimConfiguration                `json:"native_claims,omitempty"`
-	JobObserver                   *jobObserverConfiguration                `json:"job_observer,omitempty"`
-	EnableJobObserver             bool                                     `json:"-"`
-	NativeStock                   map[string]nativeStockPoolConfiguration  `json:"native_stock,omitempty"`
-	AllocatorAdvisory             *allocatorAdvisoryConfiguration          `json:"allocator_advisory,omitempty"`
-	AllocatorLoop                 *allocatorLoopConfiguration              `json:"allocator_loop,omitempty"`
-	StockProviderScopes           []gatewayrpc.StockScope                  `json:"stock_provider_scopes,omitempty"`
-	EnableStockProvider           bool                                     `json:"-"`
-	EnableGuardedNativeStock      bool                                     `json:"-"`
-	ActiveTier1Writer             *activeTier1WriterConfiguration          `json:"active_tier1_writer,omitempty"`
-	EnableActiveTier1Writer       bool                                     `json:"-"`
-	PreparationPools              map[string]gateway.PreparationPoolPolicy `json:"preparation_pools,omitempty"`
-	SourceFingerprints            []string                                 `json:"source_fingerprints,omitempty"`
-	BootstrapMode                 string                                   `json:"bootstrap_mode,omitempty"`
-	Admin                         *adminConfiguration                      `json:"admin,omitempty"`
-	Listen                        string                                   `json:"listen"`
-	Controller                    string                                   `json:"controller"`
-	Database                      string                                   `json:"database"`
-	IdentityFile                  string                                   `json:"identity_file"`
-	InitialPolicy                 admission.Config                         `json:"initial_policy"`
-	Pools                         map[string]gateway.PoolPolicy            `json:"pools"`
-	Hosts                         map[string]hostConfiguration             `json:"hosts"`
-	Garm                          garmConfiguration                        `json:"garm"`
-	ServerTLS                     securefiles.TLSFiles                     `json:"server_tls"`
-	ProviderFingerprints          []string                                 `json:"provider_fingerprints"`
-	ProviderInspectionFingerprint string                                   `json:"provider_inspection_fingerprint,omitempty"`
+	EnableTier3PressureAdvisory     bool                                     `json:"-"`
+	CIHealth                        *ciHealthConfiguration                   `json:"ci_health,omitempty"`
+	EnableCIHealth                  bool                                     `json:"-"`
+	EnableCIHealthHistory           bool                                     `json:"-"`
+	EnableCIHealthUsage             bool                                     `json:"-"`
+	EnableInstalledProviderJobUsage bool                                     `json:"-"`
+	qualifiedUsageCustody           *qualifiedUsageCustodyInstall            `json:"-"`
+	RemoteRunnerDisk                *remoteRunnerDiskConfiguration           `json:"remote_runner_disk,omitempty"`
+	EnableRemoteRunnerDisk          bool                                     `json:"-"`
+	DemandObserverConfigFile        string                                   `json:"demand_observer_config_file,omitempty"`
+	NativeRetirement                *nativeRetirementConfiguration           `json:"native_retirement,omitempty"`
+	EnableNativeRetirement          bool                                     `json:"-"`
+	Retirement                      *retirementConfiguration                 `json:"retirement,omitempty"`
+	EnableRetirement                bool                                     `json:"-"`
+	NativeClaims                    *nativeClaimConfiguration                `json:"native_claims,omitempty"`
+	JobObserver                     *jobObserverConfiguration                `json:"job_observer,omitempty"`
+	EnableJobObserver               bool                                     `json:"-"`
+	NativeStock                     map[string]nativeStockPoolConfiguration  `json:"native_stock,omitempty"`
+	AllocatorAdvisory               *allocatorAdvisoryConfiguration          `json:"allocator_advisory,omitempty"`
+	AllocatorLoop                   *allocatorLoopConfiguration              `json:"allocator_loop,omitempty"`
+	StockProviderScopes             []gatewayrpc.StockScope                  `json:"stock_provider_scopes,omitempty"`
+	EnableStockProvider             bool                                     `json:"-"`
+	EnableGuardedNativeStock        bool                                     `json:"-"`
+	ActiveTier1Writer               *activeTier1WriterConfiguration          `json:"active_tier1_writer,omitempty"`
+	EnableActiveTier1Writer         bool                                     `json:"-"`
+	PreparationPools                map[string]gateway.PreparationPoolPolicy `json:"preparation_pools,omitempty"`
+	SourceFingerprints              []string                                 `json:"source_fingerprints,omitempty"`
+	BootstrapMode                   string                                   `json:"bootstrap_mode,omitempty"`
+	Admin                           *adminConfiguration                      `json:"admin,omitempty"`
+	Listen                          string                                   `json:"listen"`
+	Controller                      string                                   `json:"controller"`
+	Database                        string                                   `json:"database"`
+	IdentityFile                    string                                   `json:"identity_file"`
+	InitialPolicy                   admission.Config                         `json:"initial_policy"`
+	Pools                           map[string]gateway.PoolPolicy            `json:"pools"`
+	Hosts                           map[string]hostConfiguration             `json:"hosts"`
+	Garm                            garmConfiguration                        `json:"garm"`
+	ServerTLS                       securefiles.TLSFiles                     `json:"server_tls"`
+	ProviderFingerprints            []string                                 `json:"provider_fingerprints"`
+	ProviderInspectionFingerprint   string                                   `json:"provider_inspection_fingerprint,omitempty"`
 }
 
 type redactedConnectionLog struct{}
@@ -191,8 +194,12 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 			return err
 		}
 		defer ciHealth.close()
-		if err := attachConfiguredCIHistory(ctx, config, ciHealth); err != nil {
-			return err
+		if !config.EnableInstalledProviderJobUsage {
+			if err := attachConfiguredCIHistoryWithQualifiedUsage(ctx, config, ciHealth, config.qualifiedUsageCustody); err != nil {
+				return err
+			}
+		} else if ciHealth.source.SourceID() != config.CIHealth.History.SourceID {
+			return historySourceReviewMismatch
 		}
 	}
 	store, err := admission.OpenRuntimeSQLite(config.Database, config.IdentityFile)
@@ -218,6 +225,20 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 	defer closeObserver()
 	if config.Admin != nil {
 		config.Admin.jobObserverRuntime = observer
+	}
+	if config.EnableCIHealthHistory && config.EnableInstalledProviderJobUsage {
+		install := config.qualifiedUsageCustody
+		if install == nil {
+			var closeInstall func()
+			install, closeInstall, err = buildInstalledProviderUsageCustody(config, store)
+			if err != nil {
+				return err
+			}
+			defer closeInstall()
+		}
+		if err := attachConfiguredCIHistoryWithQualifiedUsage(ctx, config, ciHealth, install); err != nil {
+			return err
+		}
 	}
 	advisory, closeAdvisory, err := configuredAllocatorAdvisory(ctx, config, store)
 	if err != nil {
@@ -350,8 +371,20 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 		return err
 	}
 	defer closeRemote()
+	stageRuntime, closeStage, err := buildTier2StockStageRuntime(config.Admin, store, repositoryIdentity, string(bytes.TrimSpace(token)), config.Database)
+	if err != nil {
+		return err
+	}
+	defer closeStage()
+	repoOriginRuntime, closeRepoOrigin, err := buildTier2RepoOriginRuntime(config.Admin, repositoryIdentity, string(bytes.TrimSpace(token)), config.Database)
+	if err != nil {
+		return err
+	}
+	defer closeRepoOrigin()
 	if config.Admin != nil {
 		config.Admin.garmRuntime = remoteManager
+		config.Admin.tier2StockStageRuntime = stageRuntime
+		config.Admin.tier2RepoOriginRuntime = repoOriginRuntime
 	}
 	onboardingManager, closeOnboarding, err := newOnboardingControl(config.Admin, store)
 	if err != nil {
@@ -464,6 +497,12 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 	} else {
 		close(retirementDone)
 	}
+	if observer != nil && ciHealth != nil && ciHealth.hasUsageCollector() {
+		if err := observer.SetExactUsageCompletionHook(runctx, ciHealth.submitRemoteCompletedUsage); err != nil {
+			return err
+		}
+		defer observer.CloseUsageBridge()
+	}
 	observerDone := make(chan struct{})
 	if observer != nil {
 		go func() { defer close(observerDone); _ = observer.Run(runctx) }()
@@ -562,11 +601,15 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 	return err
 }
 func main() {
+	pressureAdvisory := flag.Bool("allow-tier3-pressure-advisory", false, "enable an authenticated new-placement advisory veto only")
+	pressureControl := flag.String("tier3-pressure-control", "", "explicitly supervise one enrolled signed pressure collector")
+	pressureChild := flag.Bool("tier3-pressure-child", false, "internal inherited signed collector launch")
 	observerConfigPath := flag.String("observer-config", "", "run only the protected GARM and Incus observation dashboard")
 	configPath := flag.String("config", "", "private gateway configuration file")
 	ciHealth := flag.Bool("allow-ci-health-timing", false, "enable explicitly enrolled read-only GitHub Actions timing observations")
 	ciHealthHistory := flag.Bool("allow-ci-health-retained-history", false, "reopen exactly reviewed dedicated CI history for the existing owner dashboard; never initializes or repairs")
 	ciHealthUsage := flag.Bool("allow-ci-health-usage-attachments", false, "display separately reviewed retained per-job usage attachments beside the owner CI Health timing view; reopens only, never initializes, collects or repairs; requires retained history opt-in")
+	installedProviderJobUsage := flag.Bool("allow-installed-provider-job-usage", false, "enable advisory exact per-job CPU/RAM collection from separately reviewed installed host-domain owners and managed GARM registration; requires CI Health timing, history, usage attachments, exact job observer, and explicit provider_scopes")
 	remoteDisk := flag.Bool("allow-remote-runner-disk-telemetry", false, "display separately reviewed remote runner disk readings; never supplies capacity or changes runners")
 	repositoryCatalog := flag.Bool("allow-github-repository-catalog", false, "enable separately reviewed read-only GitHub App repository catalog; no registration or activation")
 	checkConfig := flag.Bool("check-config", false, "check local configuration only; does not establish runtime or deployment readiness")
@@ -593,6 +636,25 @@ func main() {
 	sshInventory := flag.Bool("allow-read-only-ssh-inventory", false, "allow separately authorized pinned SSH inventory only; no installation or enrollment")
 	monitoring := flag.Bool("allow-experimental-monitoring", false, "allow periodic host utilization sampling into the admission usage history; monitoring data never gates admission, fits or retirement")
 	flag.Parse()
+	if *pressureControl != "" || *pressureChild {
+		if flag.NFlag() != 1 || flag.NArg() != 0 {
+			fmt.Fprintln(os.Stderr, "invalid signed pressure startup mode")
+			os.Exit(1)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		var err error
+		if *pressureChild {
+			err = runInstalledPressureChild(ctx)
+		} else {
+			err = runInstalledPressureController(ctx, *pressureControl)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "signed pressure authority unavailable")
+			os.Exit(1)
+		}
+		return
+	}
 	if selected, valid := observerModeSelection(flag.CommandLine, *observerConfigPath); selected {
 		if !valid {
 			fmt.Fprintln(os.Stderr, "observer configuration must run without other modes or flags")
@@ -614,6 +676,11 @@ func main() {
 	var config configuration
 	if gatewayrpc.Decode(bytes.NewReader(raw), &config) != nil {
 		fmt.Fprintln(os.Stderr, "gateway configuration unavailable")
+		os.Exit(1)
+	}
+	config.EnableTier3PressureAdvisory = *pressureAdvisory
+	if *pressureAdvisory && config.AllocatorAdvisory == nil && (!*activeTier1Writer || config.ActiveTier1Writer == nil) {
+		fmt.Fprintln(os.Stderr, "pressure advisory requires an explicit allocator advisory configuration")
 		os.Exit(1)
 	}
 	if *repositoryCatalog {
@@ -720,6 +787,7 @@ func main() {
 	config.EnableCIHealth = *ciHealth
 	config.EnableCIHealthHistory = *ciHealthHistory
 	config.EnableCIHealthUsage = *ciHealthUsage
+	config.EnableInstalledProviderJobUsage = *installedProviderJobUsage
 	config.EnableRemoteRunnerDisk = *remoteDisk
 	config.EnableJobObserver = *jobObserver
 	config.EnableNativeRetirement = *retirement
@@ -747,9 +815,11 @@ func main() {
 	}
 }
 
-// Keep unrelated serve errors private. Only fixed history refusal messages
-// from the existing reviewed reopen path are operator-visible.
+// Keep unrelated serve errors private and expose fixed startup refusal messages.
 func gatewayStartupFailureMessage(err error) string {
+	if errors.Is(err, errInstalledTier1Custody) {
+		return errInstalledTier1Custody.Error()
+	}
 	var historyRefusal historyStartupRefusalKind
 	if errors.As(err, &historyRefusal) && historyRefusal.message() != "" {
 		return "CI Health history startup refused: " + historyRefusal.message()

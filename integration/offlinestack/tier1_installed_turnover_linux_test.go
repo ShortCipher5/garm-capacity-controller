@@ -22,7 +22,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,7 +43,6 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeretained"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/retirementdiag"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
@@ -99,16 +97,10 @@ type tier1GuardedOwner struct {
 	startCalls        int
 	stopCalls         int
 	deleteCalls       int
-	retireReadCounts  tier1RetireReadCounts
 
 	dropNextDeleteAcceptedGET bool
-}
-
-// tier1RetireReadCounts tracks only request phases on this synthetic owner.
-type tier1RetireReadCounts struct {
-	StopAccepted, StopTerminal, DeleteAccepted, DeleteTerminal int
-	PhysicalAttempt, PhysicalResponse                          int
-	DeleteTerminalEncodeOK, DeleteTerminalCanceled             int
+	terminalDeleteBarrier     chan struct{}
+	physicalProofReads        int
 }
 
 func tier1HexUUID(seq int) string {
@@ -492,7 +484,7 @@ func (o *tier1GuardedOwner) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/native/retirement-operations/") {
 		rest := strings.TrimPrefix(r.URL.Path, "/v1/native/retirement-operations/")
 		if strings.HasSuffix(rest, "/physical-proof") {
-			o.retireReadCounts.PhysicalAttempt++
+			o.physicalProofReads++
 			claimID := strings.TrimSuffix(rest, "/physical-proof")
 			ch := r.Header.Get(nativeidentity.OwnerEpochChallengeHeader)
 			st := o.byRetireStep[claimID]
@@ -519,7 +511,6 @@ func (o *tier1GuardedOwner) serve(w http.ResponseWriter, r *http.Request) {
 				StorageBackend: "zfs", Dataset: "private/containers/" + p.Envelope.NativeName, DatasetGUID: st.datasetGUID,
 				PIDNamespaceInode: st.pidnsIno, CgroupInode: st.cgroupIno,
 			}
-			o.retireReadCounts.PhysicalResponse++
 			json.NewEncoder(w).Encode(nativeretained.PhysicalProofDescriptor{
 				Version: nativeretained.PhysicalProofVersion, Challenge: ch, IssuedAt: now,
 				OwnerIncarnation: o.incarnation, OwnerScopeSHA256: o.scopeSHA256,
@@ -544,42 +535,31 @@ func (o *tier1GuardedOwner) serve(w http.ResponseWriter, r *http.Request) {
 		claim := st.stopClaim
 		opID := st.stopOpID
 		if claimID == st.deleteClaim.ID {
+			if terminal && o.terminalDeleteBarrier != nil {
+				close(o.terminalDeleteBarrier)
+				o.terminalDeleteBarrier = nil
+				<-r.Context().Done()
+				return
+			}
 			claim = st.deleteClaim
 			opID = st.deleteOpID
-			if terminal {
-				o.retireReadCounts.DeleteTerminal++
-			} else {
-				o.retireReadCounts.DeleteAccepted++
-				if o.dropNextDeleteAcceptedGET {
-					o.dropNextDeleteAcceptedGET = false
-					w.WriteHeader(http.StatusServiceUnavailable)
-					return
-				}
+			if !terminal && o.dropNextDeleteAcceptedGET {
+				o.dropNextDeleteAcceptedGET = false
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
 			}
-		} else if terminal {
-			o.retireReadCounts.StopTerminal++
-		} else {
-			o.retireReadCounts.StopAccepted++
 		}
 		outcome := "accepted"
 		if terminal {
 			outcome = "succeeded"
 		}
 		in := st.retireIntent
-		encodeErr := json.NewEncoder(w).Encode(nativeidentity.RetirementOperationRecord{
+		json.NewEncoder(w).Encode(nativeidentity.RetirementOperationRecord{
 			PermitID: in.PermitID, IntentDigest: claim.IntentDigest, ClaimID: claim.ID,
 			RequestDigest: claim.RequestDigest, DomainID: in.DomainID, PolicyDigest: in.PolicyDigest,
 			NativeName: in.NativeName, ResourceID: in.ResourceID, Dataset: in.Dataset,
 			DatasetGUID: in.DatasetGUID, Step: claim.Step, OperationID: opID, Outcome: outcome,
 		})
-		if terminal && claim.Step == admission.NativeRetireDelete {
-			if encodeErr == nil {
-				o.retireReadCounts.DeleteTerminalEncodeOK++
-			}
-			if r.Context().Err() != nil {
-				o.retireReadCounts.DeleteTerminalCanceled++
-			}
-		}
 		return
 	}
 	w.WriteHeader(404)
@@ -650,7 +630,17 @@ func tier1RPCServer(t *testing.T, handler http.Handler) (*httptest.Server, *tls.
 }
 
 func TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences(t *testing.T) {
-	ctx := context.Background()
+	runTier1OfflineTurnover(t, false)
+}
+
+func TestTier1InstalledCanceledDeleteRetainsOriginalCharge(t *testing.T) {
+	runTier1OfflineTurnover(t, true)
+}
+
+func runTier1OfflineTurnover(t *testing.T, cancelTerminalRead bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
 
 	owner := &tier1GuardedOwner{
 		t:               t,
@@ -885,14 +875,14 @@ func TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences(t *testi
 	sourcePin := hex.EncodeToString(sourceSPKI[:])
 
 	var rpcHandler atomic.Value
-	var nextReleaseTrace atomic.Pointer[httptrace.ClientTrace]
-	var nextRetirementPhase atomic.Pointer[retirementdiag.Trace]
+	var cancelReleaseArmed atomic.Bool
+	cancelRelease := make(chan context.CancelFunc, 1)
 	rpcSrv, clientTLSA, clientTLSB, baseFingerprint := tier1RPCServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if trace := nextReleaseTrace.Swap(nil); trace != nil {
-			r = r.WithContext(httptrace.WithClientTrace(r.Context(), trace))
-		}
-		if trace := nextRetirementPhase.Swap(nil); trace != nil {
-			r = r.WithContext(retirementdiag.Bind(r.Context(), trace))
+		if r.URL.Path == gatewayrpc.NativeStockDeletePath && cancelReleaseArmed.Swap(false) {
+			releaseContext, stop := context.WithCancel(r.Context())
+			defer stop()
+			cancelRelease <- stop
+			r = r.WithContext(releaseContext)
 		}
 		rpcHandler.Load().(http.Handler).ServeHTTP(w, r)
 	}))
@@ -958,7 +948,9 @@ func TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences(t *testi
 	buildStack := func(s *admission.SQLiteStore) *gateway.NativeStock {
 		hostCfg := nativecontroller.Configuration{
 			Store: s, Policy: policy, Owner: ownerEndpoint, DomainBindingSequence: domainBinding.Sequence,
-			PollInterval: 10 * time.Millisecond, TerminalTimeout: time.Second, RequireOwnerEpoch: true,
+			// Synthetic integration budget: bound the real mTLS and SQLite hops,
+			// without using race-CI throughput as the cancellation assertion.
+			PollInterval: 10 * time.Millisecond, TerminalTimeout: 10 * time.Second, RequireOwnerEpoch: true,
 		}
 		ns, err := gateway.NewGuardedNativeStock(ctx, s, tier1Controller, map[string]gateway.NativeStockPool{
 			tier1PoolA: {Metadata: metaA, Ownership: ownershipA, Hosts: map[string]nativecontroller.Configuration{"a": hostCfg}},
@@ -1218,48 +1210,84 @@ func TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences(t *testi
 	owner.mu.Lock()
 	delete(owner.replacementUUID, recoveredA.Physical.PermitID)
 	owner.dropNextDeleteACK = true
-	owner.dropNextDeleteAcceptedGET = true
+	owner.dropNextDeleteAcceptedGET = !cancelTerminalRead
+	terminalReached := make(chan struct{})
+	physicalReadsBefore := owner.physicalProofReads
+	if cancelTerminalRead {
+		owner.terminalDeleteBarrier = terminalReached
+	}
 	owner.mu.Unlock()
 
-	var ownerRequestWrites, ownerResponseStarts, ownerRequestWriteErrors atomic.Uint64
-	nextReleaseTrace.Store(&httptrace.ClientTrace{
-		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			ownerRequestWrites.Add(1)
-			if info.Err != nil {
-				ownerRequestWriteErrors.Add(1)
+	if cancelTerminalRead {
+		cancelReleaseArmed.Store(true)
+		releaseCtx, stop := context.WithTimeout(ctx, 30*time.Second)
+		defer stop()
+		result := make(chan error, 1)
+		go func() {
+			_, err := rpcClientA.DeleteNativeStockProvider(releaseCtx, gatewayrpc.NativeStockDeletionRequest{
+				Controller: tier1Controller, Handle: handleA.String(), PoolID: tier1PoolA,
+			})
+			result <- err
+		}()
+		var stopGateway context.CancelFunc
+		select {
+		case stopGateway = <-cancelRelease:
+			defer stopGateway()
+		case err := <-result:
+			t.Fatalf("release returned before gateway accepted the request: %v", err)
+		case <-releaseCtx.Done():
+			t.Fatal("gateway did not accept cancellation fixture request")
+		}
+		select {
+		case <-terminalReached:
+			stopGateway()
+		case err := <-result:
+			t.Fatalf("release returned before DELETE terminal barrier: %v", err)
+		case <-releaseCtx.Done():
+			t.Fatal("DELETE terminal barrier was not reached")
+		}
+		select {
+		case err := <-result:
+			if !errors.Is(err, gatewayrpc.ErrUnavailable) {
+				t.Fatalf("canceled release did not map to unavailable: %v", err)
 			}
-		},
-		GotFirstResponseByte: func() { ownerResponseStarts.Add(1) },
-	})
-	var failedRetirement retirementdiag.Trace
-	nextRetirementPhase.Store(&failedRetirement)
-	releaseStart := time.Now()
+		case <-releaseCtx.Done():
+			t.Fatal("gateway did not finish canceled release")
+		}
+
+		owner.mu.Lock()
+		stopCalls, deleteCalls, physicalReads := owner.stopCalls, owner.deleteCalls, owner.physicalProofReads
+		owner.mu.Unlock()
+		if stopCalls != 1 || deleteCalls != 1 || physicalReads != physicalReadsBefore {
+			t.Fatalf("canceled release changed dispatch or reached proof: stop=%d delete=%d proof=%d", stopCalls, deleteCalls, physicalReads)
+		}
+		claim, err := store.LookupNativeRetirementClaim(ctx, recoveredA.Physical.PermitID, admission.NativeRetireDelete)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if receipt, err := store.LookupNativeRetirementReceipt(ctx, claim.ID, "accepted"); err != nil ||
+			receipt.Record.ClaimID != claim.ID || receipt.Record.RequestDigest != claim.RequestDigest {
+			t.Fatalf("exact accepted DELETE receipt missing after cancellation: %v", err)
+		}
+		for _, kind := range []string{"succeeded", "failed", "unknown"} {
+			if _, err := store.LookupNativeRetirementReceipt(ctx, claim.ID, kind); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("unexpected terminal %q lookup after cancellation: %v", kind, err)
+			}
+		}
+		if _, released, err := store.LookupGuardedOriginalStockRelease(ctx, authA, handleA); err != nil || released {
+			t.Fatalf("canceled DELETE altered release tombstone: released=%v err=%v", released, err)
+		}
+		status, err := admission.InspectGuardedTier1SQLiteFile(ctx, dbPath)
+		if err != nil || status.GroupCharged[tier1Group] != 1 {
+			t.Fatalf("canceled DELETE changed original group charge: %v", err)
+		}
+		return
+	}
+
 	delRespA, err := rpcClientA.DeleteNativeStockProvider(ctx, gatewayrpc.NativeStockDeletionRequest{
 		Controller: tier1Controller, Handle: handleA.String(), PoolID: tier1PoolA,
 	})
 	if err != nil || delRespA.Outcome != gatewayrpc.OutcomeReleased {
-		elapsed := time.Since(releaseStart)
-		t.Logf("synthetic DELETE diagnostic: phase=%s", failedRetirement.Failure())
-		if ledger, ok := failedRetirement.LedgerFailure(); ok {
-			t.Logf("synthetic DELETE ledger diagnostic: stage=%s class=%s context_done=%v", ledger.Stage, ledger.Class, ledger.ContextDone)
-		}
-		t.Logf("synthetic release HTTP: request_writes=%d write_errors=%d response_starts=%d",
-			ownerRequestWrites.Load(), ownerRequestWriteErrors.Load(), ownerResponseStarts.Load())
-		owner.mu.Lock()
-		stopPOST, deletePOST, ackDropArmed := owner.stopCalls, owner.deleteCalls, owner.dropNextDeleteACK
-		reads := owner.retireReadCounts
-		owner.mu.Unlock()
-
-		// Successful runs exercise exactly the original actions and assertions.
-		// Only a failed fixture observes sanitized durable phases; it never retries.
-		diag, cancel := context.WithTimeout(ctx, 5*time.Second)
-		permit := recoveredA.Physical.PermitID
-		stopPhase := tier1FixtureRetirementPhase(diag, store, permit, admission.NativeRetireStop)
-		deletePhase := tier1FixtureRetirementPhase(diag, store, permit, admission.NativeRetireDelete)
-		_, released, releaseErr := store.LookupGuardedOriginalStockRelease(diag, authA, handleA)
-		cancel()
-		t.Logf("synthetic retirement failure: elapsed=%s stop_post=%d delete_post=%d ack_drop_armed=%v reads=%+v stored_stop=%s stored_delete=%s released=%v release_lookup_ok=%v",
-			elapsed, stopPOST, deletePOST, ackDropArmed, reads, stopPhase, deletePhase, released, releaseErr == nil)
 		t.Fatalf("expected OutcomeReleased for drained original A, got %+v (err=%v)", delRespA, err)
 	}
 	if owner.stopCalls != 1 || owner.deleteCalls != 1 {
@@ -1317,24 +1345,4 @@ func TestTier1InstalledTwoRepoSharedCapOneTurnoverWithRecoveryAndFences(t *testi
 		t.Fatalf("stale A delete replay altered Repo B's charged slot: %+v (err=%v)", snapFinal.Allocated.Global, err)
 	}
 	_ = errors.New
-}
-
-func tier1FixtureRetirementPhase(ctx context.Context, store *admission.SQLiteStore, permit, step string) string {
-	claim, err := store.LookupNativeRetirementClaim(ctx, permit, step)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "no-saved-claim"
-	}
-	if err != nil {
-		return "claim-read-refused"
-	}
-	for _, phase := range []string{"succeeded", "failed", "unknown", "accepted"} {
-		_, err := store.LookupNativeRetirementReceipt(ctx, claim.ID, phase)
-		if err == nil {
-			return phase
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return "receipt-read-refused"
-		}
-	}
-	return "claim-only"
 }

@@ -34,7 +34,11 @@ const (
 	RouteGatewayGet     = "/v1/tier1/gateway/get"
 	RouteGatewayList    = "/v1/tier1/gateway/list"
 	RouteGatewayDelete  = "/v1/tier1/gateway/delete"
+
+	gatewayCreateRecoveryRequired = "original_create_recovery_required"
 )
+
+var errGatewayCreateRecoveryRequired = errors.New("exact original CREATE requires readback")
 
 type GatewayCreateRequest struct {
 	MutationHeader
@@ -57,6 +61,12 @@ type GatewayRecoverResponse struct {
 	Generation uint64                             `json:"generation"`
 	Record     admission.GuardedStockCreateRecord `json:"record"`
 	Handle     string                             `json:"handle"`
+	Dir        *GatewayDirRecoverIdentity         `json:"dir,omitempty"`
+}
+
+type GatewayDirRecoverIdentity struct {
+	Authority  admission.StockProviderAuthority `json:"authority"`
+	NativeName string                           `json:"native_name"`
 }
 
 type GatewayGetRequest struct {
@@ -76,8 +86,9 @@ type GatewayDeleteRequest struct {
 
 type GatewayDeleteResponse struct {
 	MutationReceipt
-	Receipt       gateway.DeletionReceipt          `json:"receipt"`
-	BlockedReason gateway.NativeStockBlockedReason `json:"blocked_reason,omitempty"`
+	Receipt        gateway.DeletionReceipt          `json:"receipt"`
+	BlockedReason  gateway.NativeStockBlockedReason `json:"blocked_reason,omitempty"`
+	OperatorAction string                           `json:"operator_action,omitempty"`
 }
 
 type ownerClaimExecReq struct {
@@ -270,10 +281,6 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 		return true
 	}
 	ns := s.activeNativeStock()
-	if ns == nil || !ns.ActiveGuarded() {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "active native stock coordinator not attached")
-		return true
-	}
 
 	switch r.URL.Path {
 	case RouteGatewayCreate:
@@ -294,6 +301,14 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 			writeError(w, http.StatusForbidden, "scope_forbidden", "pool authority not activated")
 			return true
 		}
+		if act.Spec.GuardsDirPool(req.Authority.PoolID) {
+			s.serveGuardedDirProviderCreate(w, r, peerFP, req)
+			return true
+		}
+		if ns == nil || !ns.ActiveGuarded() {
+			writeError(w, http.StatusServiceUnavailable, "unavailable", "active native stock coordinator not attached")
+			return true
+		}
 		// Use the exact normalized guarded command, not an abbreviated set
 		// of bootstrap fields. This never persists renewable credentials.
 		subject, err := gatewayCreateIdentity(req.Bootstrap, req.Authority)
@@ -307,13 +322,13 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 			mapAdmissionError(w, admission.ErrTier1OperationConflict)
 			return true
 		}
-		attempt, err := s.store.BeginActiveTier1GatewayCreate(r.Context(), req.OperationID, req.Generation, peerFP, subject)
+		attempt, err := s.store.BeginActiveTier1GatewayCreate(r.Context(), req.OperationID, req.Generation, peerFP, subject, s.readPlacementPressure(r.Context(), req.OperationID, req.Authority)...)
 		if err != nil {
 			switch {
 			case errors.Is(err, admission.ErrTier1HistoricalGatewayCreate):
-				writeError(w, http.StatusConflict, "operation_conflict", "original CREATE is recorded; use exact original recovery")
+				writeError(w, http.StatusConflict, gatewayCreateRecoveryRequired, "original CREATE is recorded; use exact original recovery")
 			case errors.Is(err, admission.ErrUncertain):
-				writeError(w, http.StatusServiceUnavailable, "create_unavailable", "original CREATE outcome unresolved; use exact original recovery")
+				writeError(w, http.StatusServiceUnavailable, gatewayCreateRecoveryRequired, "original CREATE outcome unresolved; use exact original recovery")
 			default:
 				mapAdmissionError(w, err)
 			}
@@ -360,6 +375,14 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 			writeError(w, http.StatusBadRequest, "bad_request", "invalid guarded recovery request")
 			return true
 		}
+		if act.Spec.GuardsDirPool(req.Authority.PoolID) {
+			s.serveGuardedDirProviderRecover(w, r, peerFP, req.Generation, subject)
+			return true
+		}
+		if ns == nil || !ns.ActiveGuarded() {
+			writeError(w, http.StatusServiceUnavailable, "unavailable", "active native stock coordinator not attached")
+			return true
+		}
 		rec, err := ns.RecoverStockProviderCreate(r.Context(), req.Bootstrap, req.Authority)
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "recovery_unavailable", "guarded CREATE unresolved; charge retained")
@@ -387,6 +410,14 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 			writeError(w, http.StatusForbidden, "scope_forbidden", "pool authority not activated")
 			return true
 		}
+		if act.Spec.GuardsDirPool(req.Authority.PoolID) {
+			s.serveGuardedDirProviderGet(w, r, req)
+			return true
+		}
+		if ns == nil || !ns.ActiveGuarded() {
+			writeError(w, http.StatusServiceUnavailable, "unavailable", "active native stock coordinator not attached")
+			return true
+		}
 		inst, err := ns.GetStockProvider(r.Context(), req.Handle, req.Authority)
 		if err != nil {
 			if errors.Is(err, gateway.ErrNotFound) {
@@ -407,6 +438,14 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 		}
 		if !scopeAuthorized(act, req.Authority) {
 			writeError(w, http.StatusForbidden, "scope_forbidden", "pool authority not activated")
+			return true
+		}
+		if act.Spec.GuardsDirPool(req.Authority.PoolID) {
+			s.serveGuardedDirProviderList(w, r, req)
+			return true
+		}
+		if ns == nil || !ns.ActiveGuarded() {
+			writeError(w, http.StatusServiceUnavailable, "unavailable", "active native stock coordinator not attached")
 			return true
 		}
 		list, err := ns.ListStockProvider(r.Context(), req.Authority)
@@ -442,11 +481,20 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 			}
 			return true
 		}
+		if act.Spec.GuardsDirPool(req.Authority.PoolID) {
+			s.serveGuardedDirProviderDelete(w, r, req)
+			return true
+		}
+		if ns == nil || !ns.ActiveGuarded() {
+			writeError(w, http.StatusServiceUnavailable, "unavailable", "active native stock coordinator not attached")
+			return true
+		}
 		receipt, blocked, err := ns.DeleteStockProviderWithReason(r.Context(), req.Handle, req.Authority)
 		if err != nil {
 			writeJSON(w, http.StatusConflict, GatewayDeleteResponse{
 				MutationReceipt: MutationReceipt{OperationID: req.OperationID, Generation: req.Generation},
 				BlockedReason:   blocked,
+				OperatorAction:  blocked.OperatorAction(),
 			})
 			return true
 		}
@@ -503,6 +551,9 @@ func (c *Client) DeleteStockProviderWithReason(ctx context.Context, opID string,
 	if c == nil || c.http == nil || ctx == nil {
 		return out, ErrUnavailable
 	}
+	if !c.matchesGeneration(generation) {
+		return out, ErrConflict
+	}
 	rawIn, err := json.Marshal(GatewayDeleteRequest{
 		MutationHeader: MutationHeader{OperationID: opID, Generation: generation},
 		Handle:         handle,
@@ -517,6 +568,7 @@ func (c *Client) DeleteStockProviderWithReason(ctx context.Context, opID string,
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	c.addLineagePin(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return out, ErrUnavailable

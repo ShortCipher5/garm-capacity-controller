@@ -43,6 +43,7 @@ type guardedOwnerFixture struct {
 	livePIDNSInode          uint64
 	liveCgroupInode         uint64
 	proofMutator            func(*nativeretained.PhysicalProofDescriptor)
+	proofNotFound           bool
 	journalRecordedAt       time.Time
 	descriptor              nativeidentity.Descriptor
 	store                   *admission.SQLiteStore
@@ -394,6 +395,10 @@ func (o *guardedOwnerFixture) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/native/retirement-operations/") {
 		rest := strings.TrimPrefix(r.URL.Path, "/v1/native/retirement-operations/")
 		if strings.HasSuffix(rest, "/physical-proof") {
+			if o.proofNotFound {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
 			claimID := strings.TrimSuffix(rest, "/physical-proof")
 			challenge := r.Header.Get(nativeidentity.OwnerEpochChallengeHeader)
 			if !hash(challenge) || o.deleteClaim.ID == "" || claimID != o.deleteClaim.ID {
@@ -495,6 +500,11 @@ func (o *guardedOwnerFixture) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 func setupGuardedCreateFixture(t *testing.T, mode string) (testFixture, *guardedOwnerFixture, stockjit.ProtectedBootstrap) {
+	t.Helper()
+	return setupGuardedCreateFixtureWithBudget(t, mode, time.Second)
+}
+
+func setupGuardedCreateFixtureWithBudget(t *testing.T, mode string, terminalBudget time.Duration) (testFixture, *guardedOwnerFixture, stockjit.ProtectedBootstrap) {
 	t.Helper()
 	ctx := context.Background()
 	owner := &guardedOwnerFixture{
@@ -660,7 +670,7 @@ func setupGuardedCreateFixture(t *testing.T, mode string) (testFixture, *guarded
 	}
 	cconfig := Configuration{
 		Store: s, Policy: policy, Owner: endpoint, DomainBindingSequence: binding.Sequence,
-		PollInterval: 10 * time.Millisecond, TerminalTimeout: time.Second, RequireOwnerEpoch: true,
+		PollInterval: 10 * time.Millisecond, TerminalTimeout: terminalBudget, RequireOwnerEpoch: true,
 	}
 	coord, err := NewGuarded(ctx, cconfig)
 	if err != nil {
@@ -696,6 +706,26 @@ func TestGuardedCreateBindsPhysicalRunnerAndRecoversStartLostACKWithoutSecondCre
 	if err != nil {
 		t.Fatalf("reconnect coordinator failed: %v", err)
 	}
+	// The retained START and physical receipts still describe the original.
+	// A fresh same-name read with a different generation cannot publish it.
+	owner.mu.Lock()
+	owner.liveGeneration = "abababab-abab-4bab-8bab-abababababab"
+	owner.mu.Unlock()
+	if _, err := reconnected.RecoverGuardedOriginal(ctx, f.plan.Request.Key, f.auth, f.digest); !errors.Is(err, admission.ErrGuardedStockCreateUnresolved) {
+		t.Fatalf("expected a held same-name replacement after lost ACK, got %v", err)
+	}
+	state, unresolved, _, err := reopened.ClassifyGuardedStockCreate(ctx, f.plan.Request.Key, f.auth, f.digest)
+	if err != nil || state != admission.GuardedStockCreateInFlight || unresolved.Handle.Handle.String() != "" {
+		t.Fatalf("mismatched physical evidence settled the CREATE: state=%d err=%v", state, err)
+	}
+	snapshot, err := reopened.Snapshot(ctx)
+	if err != nil || snapshot.Allocated.Global.Runners != 1 {
+		t.Fatalf("mismatched physical evidence changed the original charge: %v", err)
+	}
+	owner.mu.Lock()
+	owner.liveGeneration = ""
+	owner.mu.Unlock()
+
 	recovered, err := reconnected.RecoverGuardedOriginal(ctx, f.plan.Request.Key, f.auth, f.digest)
 	if err != nil {
 		t.Fatalf("RecoverGuardedOriginal failed: %v", err)
@@ -712,6 +742,12 @@ func TestGuardedCreateBindsPhysicalRunnerAndRecoversStartLostACKWithoutSecondCre
 	owner.mu.Unlock()
 	if creates != 1 || boots != 1 || starts != 1 {
 		t.Fatalf("recovery reissued owner mutations: creates=%d boots=%d starts=%d", creates, boots, starts)
+	}
+	owner.mu.Lock()
+	owner.liveDatasetGUID = "98766"
+	owner.mu.Unlock()
+	if _, err := reconnected.RecoverGuardedOriginal(ctx, f.plan.Request.Key, f.auth, f.digest); !errors.Is(err, admission.ErrStockDeleteIdentity) {
+		t.Fatalf("expected historical CREATE recovery to refuse changed live storage, got %v", err)
 	}
 
 	// Replacement owner after commit is refused on reconnect.
@@ -742,5 +778,42 @@ func TestGuardedCreatePreservesChargedBlockedStateOnIncompleteLostACK(t *testing
 	snap, err := f.s.Snapshot(ctx)
 	if err != nil || snap.Allocated.Global.Runners != 1 {
 		t.Fatalf("expected reservation to remain charged at 1 runner, got %+v (err=%v)", snap.Allocated.Global, err)
+	}
+}
+
+func TestGuardedOwnerReconnectKeepsTheStartupBindingReadOnly(t *testing.T) {
+	f, _, _ := setupGuardedCreateFixture(t, "")
+	ctx := t.Context()
+	before, err := f.s.ReadBrokerGrantState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, ok := f.c.BoundOwnerEpoch()
+	if !ok {
+		t.Fatal("missing startup owner binding")
+	}
+	pinned := f.config
+	pinned.Owner.ExpectedOwnerEpoch = want.OwnerIncarnation
+	pinned.Owner.ExpectedOwnerScope = want.OwnerScopeSHA256
+	if _, err := NewGuarded(ctx, pinned); err != nil {
+		t.Fatalf("exact installed owner pins could not reconnect: %v", err)
+	}
+	pinned.Owner.ExpectedOwnerEpoch = strings.Repeat("9", 64)
+	if coord, err := NewGuarded(ctx, pinned); err == nil || coord != nil {
+		t.Fatal("startup substituted the ledger epoch for a stale configured pin")
+	}
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Go(func() {
+			got, err := f.c.VerifyOwnerReconnect(ctx)
+			if err != nil || got != want {
+				t.Errorf("reconnect changed or rejected the startup binding: %v", err)
+			}
+		})
+	}
+	readers.Wait()
+	after, err := f.s.ReadBrokerGrantState(ctx)
+	if err != nil || after.Sequence != before.Sequence {
+		t.Fatalf("reconnect changed the ledger audit sequence: %v", err)
 	}
 }

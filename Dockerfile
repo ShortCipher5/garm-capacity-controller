@@ -90,6 +90,14 @@ COPY --from=go-build --chmod=0555 /out/capacity-ledger /usr/local/bin/capacity-l
 ENTRYPOINT ["/usr/local/bin/capacity-ledger"]
 CMD ["--help"]
 
+# Local journal recovery is an explicit tool image with no background service.
+FROM go-build AS stock-recovery-build
+RUN CGO_ENABLED=1 go build -trimpath -buildvcs=false -o /out/capacity-stock-recovery ./cmd/capacity-stock-recovery
+FROM runtime-base AS stock-recovery-tool
+COPY --from=stock-recovery-build --chmod=0555 /out/capacity-stock-recovery /usr/local/bin/capacity-stock-recovery
+ENTRYPOINT ["/usr/local/bin/capacity-stock-recovery"]
+CMD ["--help"]
+
 # Explicit first-install tool only. Inherits the gateway UID, but doesn't
 # ship in the gateway or receive credentials, config, or a default operation.
 FROM go-build AS ci-history-init-build

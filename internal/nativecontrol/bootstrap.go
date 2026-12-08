@@ -119,6 +119,17 @@ func (o *executionOwner) bootstrap(ctx context.Context, permit string) (string, 
 		Digests() [2]protectedboot.File
 	}
 	if e := o.withManagedSurface(ctx, func() error {
+		if o.retirementCustody != nil {
+			q, err := o.api.VerifyStoppedQuota(ctx, execution.prepared, o.quota)
+			if err != nil || !execution.quota.Valid() || q.ResourceID() != resource ||
+				q.Dataset() != execution.quota.Dataset() || q.DatasetGUID() != execution.quota.DatasetGUID() {
+				return ErrControl
+			}
+			original := retirementCommitment("native-stopped-original/v1", execution.create.op.ID(), resource, q.Dataset(), q.DatasetGUID())
+			if err := o.reserveExistingWriteAttempt(ctx, parent, "bootstrap", claim.ID, claim.PlanDigest, original); err != nil {
+				return err
+			}
+		}
 		delivered, err := o.api.DeliverBootstrap(ctx, execution.prepared, resource)
 		if err != nil {
 			return err

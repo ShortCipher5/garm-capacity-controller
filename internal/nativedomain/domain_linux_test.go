@@ -104,6 +104,9 @@ func TestStartFreshRejectsBeforeMutation(t *testing.T) {
 }
 func TestSecurePathRejectsWritableAndSymlinkAncestors(t *testing.T) {
 	parent := t.TempDir()
+	if err := os.Chmod(parent, 0770); err != nil {
+		t.Fatal(err)
+	}
 	if err := securePath(parent, true); !errors.Is(err, ErrDomain) {
 		t.Fatal("accepted writable ancestor", err)
 	}

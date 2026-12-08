@@ -359,7 +359,8 @@ func TestCapacityTier1WriterServeDefaultOffAndValidation(t *testing.T) {
 		}
 	}
 
-	// Unmigrated v32 ledger must be refused by serveWriterWithListener.
+	// An explicit opt-in with valid static configuration still requires
+	// independently pinned owner custody before reading any runtime files.
 	pki := newCLITestPKI(t)
 	srvFiles, _, _ := pki.mintFiles(t, "srv-v32", false)
 	dir := t.TempDir()
@@ -409,13 +410,31 @@ func TestCapacityTier1WriterServeDefaultOffAndValidation(t *testing.T) {
 						OwnerTLS:              srvFiles,
 						OwnerClientLeaf:       strings.Repeat("d", 64),
 						OwnerServerLeaf:       strings.Repeat("e", 64),
+						ExpectedOwnerEpoch:    strings.Repeat("7", 64),
+						ExpectedOwnerScope:    strings.Repeat("8", 64),
 					},
 				},
 			},
 		},
 	}
-	if err := serveWriterWithListener(ctx, badCfg, ln); err == nil {
-		t.Fatal("expected unmigrated v32 ledger to be refused by serveWriterWithListener")
+	badCfg.ServerTLS = securefiles.TLSFiles{}
+	if err := serveWriterWithListener(ctx, badCfg, ln); !errors.Is(err, errGuardedOwnerCustody) {
+		t.Fatalf("expected missing custody before runtime file reads, got %v", err)
+	}
+	hosts := badCfg.Pools[poolA].Hosts
+	host := hosts["host-a"]
+	missingEpoch := host
+	missingEpoch.ExpectedOwnerEpoch = ""
+	hosts["host-a"] = missingEpoch
+	if err := validateServeConfig(badCfg); !errors.Is(err, errGuardedOwnerEpoch) {
+		t.Fatalf("expected a specific missing owner pin refusal, got %v", err)
+	}
+	pool := host.Policy.Pools[poolA]
+	pool.ZFSDataset = ""
+	host.Policy.Pools[poolA] = pool
+	hosts["host-a"] = host
+	if err := validateServeConfig(badCfg); !errors.Is(err, errGuardedZFS) {
+		t.Fatalf("expected a specific unqualified storage refusal, got %v", err)
 	}
 }
 
@@ -464,6 +483,12 @@ func TestCapacityTier1WriterOperatorCLILifecycle(t *testing.T) {
 	}
 	if st.State != "active" || !st.Activated || st.Generation != 1 || st.GrantsPaused || st.HeldChargeCount != 0 {
 		t.Fatalf("unexpected initial status: %+v", st)
+	}
+	var readiness struct {
+		RetirementCustodyReady *bool `json:"retirement_custody_ready"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &readiness); err != nil || readiness.RetirementCustodyReady == nil || *readiness.RetirementCustodyReady {
+		t.Fatalf("CLI did not explicitly report missing installed custody: %s", &stdout)
 	}
 
 	// 2. Pause new grants without stopping existing jobs.

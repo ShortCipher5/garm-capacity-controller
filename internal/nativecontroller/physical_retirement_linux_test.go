@@ -10,6 +10,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -20,7 +22,9 @@ import (
 
 func TestPhysicalRetirementRequiresZFSKernelAndStorageAbsenceAndReleasesOnce(t *testing.T) {
 	ctx := context.Background()
-	f, owner, source := setupGuardedCreateFixture(t, "")
+	// This integration-style fixture exercises physical proof and release,
+	// not elapsed-time refusal. Bound real mTLS and SQLite work under -race.
+	f, owner, source := setupGuardedCreateFixtureWithBudget(t, "", 10*time.Second)
 
 	created, err := f.c.ExecuteGuardedOriginal(ctx, f.plan, f.host, f.auth, f.digest, source)
 	if err != nil {
@@ -86,6 +90,18 @@ func TestPhysicalRetirementRequiresZFSKernelAndStorageAbsenceAndReleasesOnce(t *
 	if _, err := f.c.RetireFenced(ctx, f.auth, handle.String()); err != nil {
 		t.Fatalf("RetireFenced failed: %v", err)
 	}
+	owner.mu.Lock()
+	owner.proofNotFound = true
+	owner.mu.Unlock()
+	if _, err := f.c.ReleaseGuardedRetired(ctx, f.auth, handle); !errors.Is(err, ErrRetirementProofPending) {
+		t.Fatalf("retirement proof endpoint 404 did not hold the slot awaiting proof: %v", err)
+	}
+	if _, found, err := f.s.LookupGuardedOriginalStockRelease(ctx, f.auth, handle); err != nil || found {
+		t.Fatalf("proof 404 changed the release tombstone: found=%v err=%v", found, err)
+	}
+	owner.mu.Lock()
+	owner.proofNotFound = false
+	owner.mu.Unlock()
 
 	// 1. Unsupported storage backend ("dir", "btrfs") is refused as unqualified.
 	owner.mu.Lock()
@@ -129,11 +145,41 @@ func TestPhysicalRetirementRequiresZFSKernelAndStorageAbsenceAndReleasesOnce(t *
 	owner.mu.Lock()
 	owner.proofMutator = nil
 	owner.mu.Unlock()
-	proofObs, err := f.c.ObservePhysicalRetirement(ctx, f.auth, handle)
-	if err != nil {
-		t.Fatalf("ObservePhysicalRetirement failed: %v", err)
+	backupDir := filepath.Join(t.TempDir(), "private")
+	if err := os.Mkdir(backupDir, 0700); err != nil {
+		t.Fatal(err)
 	}
-	released, err := f.s.ReleaseGuardedOriginalStockRunner(ctx, f.auth, handle, proofObs)
+	backup := filepath.Join(backupDir, "backup.db")
+	restoredPath := filepath.Join(backupDir, "restored.db")
+	if err := f.s.BackupSQLite(ctx, backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := admission.RestoreSQLite(ctx, backup, restoredPath); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := admission.OpenSQLite(restoredPath, admission.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { restored.Close() })
+	observeProof := func() nativeretained.PhysicalProofObservation {
+		t.Helper()
+		proof, err := f.c.ObservePhysicalRetirement(ctx, f.auth, handle)
+		if err != nil {
+			t.Fatalf("ObservePhysicalRetirement failed: %v", err)
+		}
+		return proof
+	}
+	if _, err := restored.ReleaseGuardedOriginalStockRunner(ctx, f.auth, handle, observeProof()); !errors.Is(err, admission.ErrStockRelease) {
+		t.Fatalf("restored test ledger did not refuse release on its restored lineage: %v", err)
+	}
+	if before, err := restored.Snapshot(ctx); err != nil || before.Ready || before.Allocated.Global.Runners != 1 {
+		t.Fatalf("restore changed the held charge: %v", err)
+	}
+	if _, err := f.s.ReleaseGuardedOriginalStockRunner(ctx, f.auth, handle, observeProof(), "wrong-group"); !errors.Is(err, admission.ErrStockRelease) {
+		t.Fatalf("wrong group accepted an otherwise exact proof: %v", err)
+	}
+	released, err := f.s.ReleaseGuardedOriginalStockRunner(ctx, f.auth, handle, observeProof())
 	if err != nil {
 		t.Fatalf("ReleaseGuardedOriginalStockRunner failed: %v", err)
 	}
@@ -146,11 +192,17 @@ func TestPhysicalRetirementRequiresZFSKernelAndStorageAbsenceAndReleasesOnce(t *
 	}
 
 	// 4. Duplicate proof or second ReleaseGuardedRetired call is refused and never double-credits.
-	if _, err := f.s.ReleaseGuardedOriginalStockRunner(ctx, f.auth, handle, proofObs); !errors.Is(err, admission.ErrStockAlreadyReleased) {
+	if _, err := f.s.ReleaseGuardedOriginalStockRunner(ctx, f.auth, handle, observeProof()); !errors.Is(err, admission.ErrStockAlreadyReleased) {
 		t.Fatalf("expected ErrStockAlreadyReleased on replayed proof, got %v", err)
 	}
+	owner.mu.Lock()
+	owner.proofNotFound = true
+	owner.mu.Unlock()
 	if _, err := f.c.ReleaseGuardedRetired(ctx, f.auth, handle); !errors.Is(err, admission.ErrStockAlreadyReleased) {
-		t.Fatalf("expected ErrStockAlreadyReleased on second ReleaseGuardedRetired, got %v", err)
+		t.Fatalf("repeat release with unavailable owner proof did not converge from the committed release: %v", err)
+	}
+	if _, err := f.c.ReleaseGuardedRetired(ctx, f.auth, handle, "wrong-group"); !errors.Is(err, admission.ErrStockRelease) {
+		t.Fatalf("repeat release accepted a mismatched group: %v", err)
 	}
 
 	// 5. LookupGuardedOriginalStockRelease converges across restart.

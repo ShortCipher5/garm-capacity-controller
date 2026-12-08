@@ -44,6 +44,34 @@ func (b Boundary) Record() Record {
 	}
 	return b.state.record
 }
+
+// Preflight probes the fixed device programs and the host-visible pin
+// directory before setup. It closes the loaded programs without attaching them.
+func Preflight(ctx context.Context, pinRoot string) error {
+	if ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 || secure(pinRoot) != nil {
+		return ErrDevice
+	}
+	if _, err := hostPinMount(pinRoot); err != nil {
+		return err
+	}
+	major, minor, err := zfsDevice()
+	if err != nil {
+		return err
+	}
+	raw, err := program(major, minor)
+	if err != nil {
+		return err
+	}
+	for _, code := range [][]byte{raw, deviceProgram(commonDevices())} {
+		fd, err := load(code)
+		if err != nil {
+			return err
+		}
+		unix.Close(fd)
+	}
+	return ctx.Err()
+}
+
 func Install(ctx context.Context, limits nativeboundary.Observation, registry, pinRoot string) (Boundary, error) {
 	if ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 || !limits.Valid() || secure(registry) != nil || secure(pinRoot) != nil {
 		return Boundary{}, ErrDevice

@@ -119,3 +119,14 @@ These are recorded ledger states, not live job telemetry, measured utilization,
 or evidence that an automatic allocator is running. Broker grants are explicitly
 unavailable. The view neither changes policy nor releases resources. Its read
 timestamp is independent of the overview snapshot; refresh each as required.
+
+### Charged-hold slot-reuse diagnostics
+
+Authenticated `GET /admin/api/v1/slot-reuse-holds` shows charged reservations in
+the legacy incarnation ledger. Use the inventory linkage and recorded incarnation
+conflict flags to locate the original for reconciliation. A conflict calls for
+original-owner readback while the charge stays held. The classifier has no
+qualified evidence source in this diagnostic, so its verdict conveys no release
+authority. The endpoint returns the complete bounded result or HTTP 503.
+Released history is excluded. For guarded dir, use the hold counts and next
+action in the [Tier 1 writer's status](guarded-dir-scaling.md).

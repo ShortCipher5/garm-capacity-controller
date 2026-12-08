@@ -17,8 +17,8 @@ import (
 	"sync"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 )
 
 const maxRequestBytes = 256 << 10
@@ -38,6 +38,9 @@ type Server struct {
 	mu                sync.Mutex
 	store             *admission.SQLiteStore
 	nativeStock       *gateway.NativeStock
+	siteAssignments   *garmapi.DemandClient
+	placementPressure PlacementPressureReader
+	guardedDir        map[string]GuardedDirWriterEnrollment
 	serverLeafFP      string
 	tlsConfig         *tls.Config
 	expectedLineageID string
@@ -203,6 +206,10 @@ func mapAdmissionError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "operation_conflict", "operation id reused with conflicting payload")
 	case errors.Is(err, admission.ErrTier1WriterAuthority):
 		writeError(w, http.StatusConflict, "authority_conflict", "stale generation or writer authority mismatch")
+	case errors.Is(err, admission.ErrTier1PlacementPressureHeld):
+		writeError(w, http.StatusConflict, "host_pressure_held", "new placements held for sustained host pressure")
+	case errors.Is(err, admission.ErrTier1PlacementPressureUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "host_pressure_unavailable", "fresh host pressure clearance unavailable")
 	case errors.Is(err, admission.ErrTier1GrantsPaused):
 		writeError(w, http.StatusConflict, "grants_paused", "new grant issuance is paused by operator")
 	case errors.Is(err, admission.ErrTier1UnresolvedHandover):
@@ -252,7 +259,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, "auth_refused", "peer or writer authority rejected")
 		return
 	}
+	if pins := r.Header.Values(expectedWriterLineageHeader); len(pins) != 0 &&
+		(len(pins) != 1 || !equalDigest(act.Spec.LineageID, pins[0])) {
+		writeError(w, http.StatusConflict, "authority_conflict", "writer lineage differs from the enrolled client pin")
+		return
+	}
 
+	if s.serveGuardedDir(w, r, role, peerFP) {
+		return
+	}
 	if s.serveOwnerClaim(w, r, role, auth) {
 		return
 	}
@@ -261,6 +276,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch r.URL.Path {
+	case RouteSiteAssignments:
+		s.serveSiteAssignments(w, r, role, auth)
 	case RouteStatus:
 		if r.Method != http.MethodGet {
 			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
@@ -271,7 +288,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			mapAdmissionError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, report)
+		out := StatusReport{Tier1ActiveStatusReport: report}
+		if auth.Status == "active" && report.Generation == auth.Generation {
+			s.mu.Lock()
+			stock := s.nativeStock
+			s.mu.Unlock()
+			if stock != nil && stock.VerifyInstalledRetirementCustody(r.Context()) == nil {
+				_, _, _, current, checked := s.authenticate(r.Context(), r)
+				s.mu.Lock()
+				sameStock := s.nativeStock == stock
+				s.mu.Unlock()
+				out.RetirementCustodyReady = checked == http.StatusOK && current.Status == "active" &&
+					current.Generation == auth.Generation && sameStock && r.Context().Err() == nil
+			}
+		}
+		writeJSON(w, http.StatusOK, out)
 
 	case RoutePlanningState:
 		if r.Method != http.MethodGet {
@@ -319,6 +350,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON payload")
 			return
 		}
+		for _, spec := range req.Batch.Grants {
+			if act.Spec.GuardsDirPool(spec.Authority.PoolID) {
+				writeError(w, http.StatusConflict, "dir_held", "guarded dir pool requires commissioned custody")
+				return
+			}
+		}
 		digest, err := CanonicalRequestDigest("issue_grants", struct {
 			Batch               admission.BrokerGrantBatch `json:"batch"`
 			ExpectedOwnerEpochs map[string]string          `json:"expected_owner_epochs,omitempty"`
@@ -337,16 +374,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ExpectedSequence:  req.Batch.ExpectedSequence,
 			RequireSequence:   true,
 		}
-		// A config pin, old stored binding, or allocator field cannot prove
-		// a live owner. Resolve fresh observations only through this writer's
-		// attached native custody; the transaction independently requires one.
-		var owners map[int64]nativeidentity.OwnerEpochObservation
+		// Resolve fresh owner and stock provider evidence through the writer's
+		// enrolled routes. Request fields cannot supply either observation.
+		var evidence admission.ActiveBrokerGrantEvidence
 		if auth.Status == "active" && !auth.GrantsPaused && auth.Generation == req.Generation {
 			if ns := s.activeNativeStock(); ns != nil {
-				owners, _ = ns.ObserveActiveGrantOwners(r.Context(), req.Batch)
+				evidence = ns.ObserveActiveGrantEvidence(r.Context(), req.Batch)
 			}
 		}
-		grants, replayed, seq, err := s.store.ActiveIssueBrokerGrants(r.Context(), env, req.Batch, owners, req.ExpectedOwnerEpochs)
+		grants, replayed, seq, err := s.store.ActiveIssueBrokerGrants(r.Context(), env, req.Batch, evidence, req.ExpectedOwnerEpochs)
 		if err != nil {
 			mapAdmissionError(w, err)
 			return
@@ -416,14 +452,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON payload")
 			return
 		}
-		obs, denied, err := s.store.ObserveSharedGroupCapDenialReadOnly(
-			r.Context(), req.CandidateSpec, req.ExpectedPolicyRevision, req.DecisionAuditSequence, req.ExpectedChargedRunner,
-		)
+		var obs admission.SharedGroupCapReadOnlyObservation
+		var denied bool
+		var err error
+		if req.ExpectedLineageID != "" {
+			obs, denied, err = s.store.ObserveSharedGroupCapDenialForLineage(
+				r.Context(), req.CandidateSpec, req.ExpectedPolicyRevision, req.DecisionAuditSequence, req.ExpectedChargedRunner, req.ExpectedLineageID,
+			)
+		} else {
+			obs, denied, err = s.store.ObserveSharedGroupCapDenialReadOnly(
+				r.Context(), req.CandidateSpec, req.ExpectedPolicyRevision, req.DecisionAuditSequence, req.ExpectedChargedRunner,
+			)
+		}
 		if err != nil {
 			mapAdmissionError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, ObserveCapDenialResponse{Denied: denied, Observation: obs})
+		writeJSON(w, http.StatusOK, ObserveCapDenialResponse{Denied: denied, Observation: obs, LineageID: req.ExpectedLineageID})
 
 	case RouteStockAdmit:
 		if r.Method != http.MethodPost {
@@ -437,6 +482,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var req StockAdmitRequest
 		if _, err := decodeStrictJSON(w, r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON payload")
+			return
+		}
+		if act.Spec.GuardsDirPool(req.Authority.PoolID) {
+			writeError(w, http.StatusConflict, "dir_held", "guarded dir pool requires its commissioned placement path")
 			return
 		}
 		digest, err := CanonicalRequestDigest("admit_stock_placement", struct {
@@ -456,7 +505,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			OpKind:            "admit_stock_placement",
 			RequestDigest:     digest,
 		}
-		plan, replayed, seq, err := s.store.ActiveAdmitStockProviderPlacement(r.Context(), env, req.Placement, req.Authority, req.CommandDigest)
+		plan, replayed, seq, err := s.store.ActiveAdmitStockProviderPlacement(r.Context(), env, req.Placement, req.Authority, req.CommandDigest, s.readPlacementPressure(r.Context(), req.OperationID, req.Authority)...)
 		if err != nil {
 			mapAdmissionError(w, err)
 			return

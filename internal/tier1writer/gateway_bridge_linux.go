@@ -63,10 +63,31 @@ func (b *GatewayStockBridge) CreateStockProvider(ctx context.Context, boot commo
 		return common.ProviderInstance{}, gateway.ErrPolicy
 	}
 	resp, err := b.client.CreateStockProvider(ctx, opID, gen, boot, authority)
+	if errors.Is(err, errGatewayCreateRecoveryRequired) {
+		// The pinned writer recognized an exact prior operation. Recover its
+		// original handle and verify live Running state before reporting success
+		// to stock GARM. Neither read can dispatch another native operation.
+		recovered, err := b.client.RecoverStockProviderCreate(ctx, gen, boot, authority)
+		if err != nil || recovered.Generation != gen || !recovered.matchesOriginal(authority, boot.Name) {
+			return common.ProviderInstance{}, gateway.ErrUnavailable
+		}
+		inst, err := b.GetStockProvider(ctx, recovered.Handle, authority)
+		if err != nil || inst.ProviderID != recovered.Handle || inst.Name != boot.Name || inst.Status != common.InstanceRunning {
+			return common.ProviderInstance{}, gateway.ErrUnavailable
+		}
+		return inst, nil
+	}
 	if err != nil {
 		return common.ProviderInstance{}, gateway.ErrUnavailable
 	}
 	return resp.Instance, nil
+}
+
+func (r GatewayRecoverResponse) matchesOriginal(authority admission.StockProviderAuthority, name string) bool {
+	if r.Dir != nil {
+		return r.Dir.Authority == authority && r.Dir.NativeName == name
+	}
+	return r.Record.Handle.Authority == authority && r.Record.Handle.NativeName == name
 }
 
 func (b *GatewayStockBridge) RecoverStockProviderCreate(ctx context.Context, boot common.BootstrapInstance, authority admission.StockProviderAuthority) (GatewayRecoverResponse, error) {
@@ -127,11 +148,11 @@ func (b *GatewayStockBridge) DeleteStockProviderWithReason(ctx context.Context, 
 	resp, err := b.client.DeleteStockProviderWithReason(ctx, opID, gen, rawHandle, authority)
 	if err != nil {
 		reason := resp.BlockedReason
-		if reason == "" {
+		if reason.OperatorAction() == "" {
 			if errors.Is(err, ErrFenced) || errors.Is(err, ErrConflict) {
 				reason = gateway.NativeStockBlockedOwnerFence
 			} else {
-				reason = gateway.NativeStockBlockedPhysicalProof
+				reason = gateway.NativeStockBlockedRetirementOutcome
 			}
 		}
 		return gateway.DeletionReceipt{}, reason, gateway.ErrUnavailable

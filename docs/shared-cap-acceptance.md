@@ -14,7 +14,7 @@ production flags, mutate pool settings, or run against shared/live hosts.
    config and is never accepted as authority). Consequently, race-free first-read
    binding cannot be claimed against an unowned multi-writer stock Incus socket.
    Instead, the owned `capacity-native-domain` execution server
-   (`internal/nativecontrol.NewGuardedExecutionServer`) enforces single-writer
+   (`internal/nativecontrol.NewCustodyGuardedExecutionServer`) enforces single-writer
    custody over its private capsule Incus admin Unix socket (`SO_PEERCRED` +
    `statx` mount/inode continuity + locked network namespace with zero
    non-loopback links/sockets + `surfaceMu` serialization + pre-`CREATE`
@@ -46,6 +46,16 @@ production flags, mutate pool settings, or run against shared/live hosts.
   (`NewGuardedExecutionServer`), unmodified stock GARM `v0.2.2`, Incus `v6.0.4`,
   and runner artifacts; immutable source/build identities; repository IDs and
   fixture workflow commits; and the enrolled host and resource profiles.
+- Verify the installed Mumbai-equivalent Debian build and record exact Incus,
+  Linux, ZFS and package provenance for the disposable host. Component checks
+  on Incus 7.0.2 do not qualify the full installed writer. Prefer a dedicated
+  underlying zpool. The physical proof observes pool-wide freeing, including
+  async destroys from other Incus storage pools on that same zpool.
+- Review the independently maintained owner attempt journal, its paired
+  monotonic checkpoint and both enrollment roles. Keep their recovery and
+  backup lifecycles outside any gateway or writer database restore. Exercise
+  loss of the checkpoint on the isolated build. Confirm the custody hold
+  causes rejection of a fresh grant and physical dispatch.
 - Use two dedicated private fixture repositories, A and B, with **preconfigured
   fixed isolated stock GARM pools** and distinct reviewed labels (for example,
   `["self-hosted","linux","x64","repo-a-isolated"]` and
@@ -87,7 +97,7 @@ capacity-ledger tier1-status --source /path/to/private/qualification.db
   loading TLS or contacting the gateway (protecting against stock GARM `v0.2.2`
   failed-`CREATE` cleanup name fallback).
 - **Execution owner (`cmd/capacity-native-domain`):** Runs
-  `nativecontrol.NewGuardedExecutionServer`, serving challenge-bound
+  `nativecontrol.NewCustodyGuardedExecutionServer`, serving challenge-bound
   `/v1/native/owner-epoch`, `/v1/native/physical-identities/<start_claim>`,
   `/v1/native/executions/<permit>/recovery`,
   `/v1/native/executions/<permit>/current-incarnation`, and
@@ -102,9 +112,20 @@ capacity-ledger tier1-status --source /path/to/private/qualification.db
   (zero-`POST` reconnect recovery), `StockDeleteCurrentRead` behind
   `admission.CheckStockDeleteHandle`, `RetireFenced` (real job drain + fenced
   `STOP`/`DELETE`), and `ReleaseGuardedRetired` (ZFS physical proof -> one-time
-  `BEGIN IMMEDIATE` release). Active `RuntimeLineageBound()` ledgers remain
-  fail-closed until a rollback-fenced production runtime activation contract
-  replaces `admission.requireOfflineBroker`.
+  `BEGIN IMMEDIATE` release). This offline model entry point refuses active
+  `RuntimeLineageBound()` ledgers.
+- **Installed active writer:** For the isolated candidate use
+  `capacity-gateway --allow-experimental-active-tier1-writer` with
+  `capacity-tier1-writer serve --allow-experimental-tier1-writer`. Use the
+  separate mTLS roles and v33 ledger in the
+  [active writer guide](tier1-production-writer.md). The independently
+  authenticated owner must spend the exact write opportunity before each
+  operation. Release also requires anchored original DELETE acceptance and
+  fresh physical proof.
+  Use the [confined owner startup](capsule-owner-service.md) on the
+  authorized dedicated host. The guarded owner, active writer and active
+  gateway opt-ins are off by default. Keep the offline guarded-native and
+  generic provisioning flags off in the active writer configuration.
 - **Shared-cap allocator evidence (`internal/brokerinput.GrantCycleWithSharedCapEvidence`):**
   Observes fixed-label pools via `garmapi.DemandClient` without mutating GARM
   pools, runs the single grant-issuance decision in `GrantCycle`, and on zero
@@ -127,7 +148,9 @@ capacity-ledger tier1-status --source /path/to/private/qualification.db
 | `blocked_runner_not_drained` / `Tier1StateBlockedUndrainedRunner` | Idle or unsealed runner lacks terminal job completion + guest `process_tree_exited_unqualified` & `guest_network_closed` root fence; retirement refused because idle stock runners can still accept jobs. |
 | `blocked_same_name_replacement_or_identity_drift` | Live host `(ResourceID, Generation, DatasetGUID, PIDNamespaceInode, CgroupInode)` does not match original physical binding; replacement is never stopped or deleted, original charge retained. |
 | `blocked_unqualified_storage_backend` / `Tier1StateBlockedUnqualifiedBackend` | Storage backend is not `"zfs"`; release refused, charge retained. |
-| `blocked_awaiting_zfs_physical_retirement_proof` / `Tier1StateBlockedAwaitingPhysProof` | Retirement intent recorded, awaiting cgroup removal + PID-namespace termination + direct `404` absence + ZFS dataset/GUID reclamation (`PoolFreeingBytes == 0`); charge retained. |
+| `blocked_retirement_outcome_unknown` | No verified successful original DELETE. Reconcile the original STOP or DELETE from authenticated owner and custody records. |
+| `blocked_original_retirement_custody` | The exact independent owner arming or DELETE acceptance could not be verified. Check the retained pins and original records before reading back again. |
+| `blocked_awaiting_zfs_physical_retirement_proof` / `Tier1StateBlockedAwaitingPhysProof` | Original DELETE succeeded. Keep the charge until the original cgroup and PID namespace are gone, the owner verifies direct instance absence, and the exact dataset/GUID has been reclaimed with `PoolFreeingBytes == 0`. |
 | `released_once` (`Tier1StateReleasedOnce`) | One-time ZFS physical retirement proof verified and committed; subsequent `DeleteInstance` retries return `already_released` (`NotFound` exit `30`) without releasing a second slot. |
 
 ## Acceptance sequence (after prerequisites are qualified)
@@ -173,6 +196,23 @@ Stop and preserve outstanding charges if a second grant can escape the cap,
 any authority, owner epoch, chronology, original runner/kernel/storage identity
 or receipt is missing or contradictory, or the exact charge cannot be
 reconciled. Keep fixture, installed, and production claims separate.
+
+For rollback, pause new grants with the active writer's operator role. Retain
+existing runner charges, allow busy jobs to finish, and preserve the original
+ledger and custody records. Keep authenticated readback available for
+ambiguous operations. Idle or undrained runners may still accept jobs after
+grants have paused. Check the exact original drain and hold states. Withdraw
+the experimental gateway and writer flags
+after the isolation and held-charge status have been checked. Re-enroll only
+after reviewing the unchanged exact lineage and completing a fresh bounded
+reconciliation. Record the tested build, scope, scenario IDs and disposition
+of each held allocation.
+
+Operator qualification follows source review. Obtain authorized access to the
+disposable ZFS candidate, verify the exact build and dependency provenance,
+and record the confinement evidence, independent custody and the full
+two-repository rehearsal. Keep the issue open for hosted sign-off and the
+separate rollout decision.
 
 ## Tier 1 production writer service
 

@@ -437,26 +437,34 @@ func checkStaticConfig(c configuration, provision bool) error {
 	if a.EnableExperimentalOnboardingProbes && a.IncusOnboarding == nil {
 		return fail()
 	}
+	if _, ok := tier2StockStagePin(a); !ok {
+		return fail()
+	}
+	if !validTier2RepoOriginConfig(a) {
+		return fail()
+	}
+	if !validGuidedDormantLinkage(a) {
+		return fail()
+	}
 	if a.IncusOnboarding != nil {
+		if a.IncusOnboarding.GuidedEnrollment && (!a.EnableExperimentalManagement || !a.EnableExperimentalOnboardingProbes || len(a.IncusOnboarding.Targets) == 0) {
+			return fail()
+		}
 		if (len(a.IncusOnboarding.Profiles) == 0 && len(a.IncusOnboarding.Targets) == 0) || len(a.IncusOnboarding.Profiles) > 32 || len(a.IncusOnboarding.Targets) > 32 {
 			return fail()
 		}
 		for id, p := range a.IncusOnboarding.Targets {
-			if p.TrustFromSetup != "" || p.VerifiedServerName != "" || !admission.ValidOnboardingProfileID(id) || !admission.ValidConnectionEndpoint(p.Endpoint) {
+			if !admission.ValidOnboardingProfileID(id) {
 				return fail()
 			}
-			trust, e := onboardingTLS(p)
-			if e != nil {
-				return fail()
-			}
-			ic, e := incusapi.New(p.Endpoint, p.Project, trust)
+			ic, e := onboardingDynamicClient(p)
 			if e != nil {
 				return fail()
 			}
 			ic.Close()
 		}
 		for id, p := range a.IncusOnboarding.Profiles {
-			if !admission.ValidOnboardingProfileID(id) {
+			if !admission.ValidOnboardingProfileID(id) || p.StoragePool != "" {
 				return fail()
 			}
 			if p.TrustFromSetup != "" {

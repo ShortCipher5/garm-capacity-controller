@@ -8,44 +8,46 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 )
 
-// ObserveActiveGrantOwners uses only the writer-owned activated pool/host
+// ObserveActiveGrantEvidence uses only the writer-owned activated pool/host
 // coordinates. Allocator request fields select an enrolled pair but cannot
 // supply an endpoint, an expected incarnation, or an authenticated observation.
-func (f *NativeStock) ObserveActiveGrantOwners(ctx context.Context, b admission.BrokerGrantBatch) (map[int64]nativeidentity.OwnerEpochObservation, error) {
-	refuse := func() (map[int64]nativeidentity.OwnerEpochObservation, error) {
-		return nil, admission.ErrNativeOwnerFence
-	}
+// A newly issued grant requires current installed custody for its selected host.
+func (f *NativeStock) ObserveActiveGrantEvidence(ctx context.Context, b admission.BrokerGrantBatch) admission.ActiveBrokerGrantEvidence {
 	if !f.ActiveGuarded() || ctx == nil || ctx.Err() != nil || len(b.Grants) == 0 || len(b.Grants) > 1000 {
-		return refuse()
+		return admission.ActiveBrokerGrantEvidence{}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out := make(map[int64]nativeidentity.OwnerEpochObservation)
+	out := admission.ActiveBrokerGrantEvidence{
+		Owners: make(map[int64]nativeidentity.OwnerEpochObservation),
+		Pools:  make(map[string]stockidentity.Observation),
+	}
 	for _, g := range b.Grants {
-		if ctx.Err() != nil {
-			return refuse()
-		}
 		route, ok := f.pools[g.Authority.PoolID]
-		if !ok || route.authority != g.Authority {
-			return refuse()
+		if ctx.Err() != nil || !ok || route.authority != g.Authority {
+			return admission.ActiveBrokerGrantEvidence{}
 		}
 		host, ok := route.hosts[g.Host]
 		if !ok || host.binding <= 0 || host.coordinator == nil {
-			return refuse()
+			return admission.ActiveBrokerGrantEvidence{}
 		}
-		if _, seen := out[host.binding]; seen {
-			continue
+		if _, seen := out.Owners[host.binding]; !seen {
+			if f.installedCustody && host.coordinator.VerifyInstalledRetirementCustody(ctx) != nil {
+				return admission.ActiveBrokerGrantEvidence{}
+			}
+			obs, err := host.coordinator.ObserveGrantOwnerEpoch(ctx)
+			if err != nil || !obs.Valid() {
+				return admission.ActiveBrokerGrantEvidence{}
+			}
+			out.Owners[host.binding] = obs
 		}
-		obs, err := host.coordinator.ObserveGrantOwnerEpoch(ctx)
-		if err != nil || !obs.Valid() {
-			return refuse()
+		if _, seen := out.Pools[g.Authority.PoolID]; !seen {
+			obs, _ := stockidentity.Observe(ctx, route.ownership)
+			out.Pools[g.Authority.PoolID] = obs
 		}
-		out[host.binding] = obs
 	}
-	if ctx.Err() != nil {
-		return refuse()
-	}
-	return out, nil
+	return out
 }

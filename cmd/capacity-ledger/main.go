@@ -20,6 +20,7 @@ import (
 
 const usage = `Usage:
   capacity-ledger initialize --destination NEW_LEDGER --identity-file NEW_IDENTITY --policy PRIVATE_POLICY_JSON
+  capacity-ledger assess-dir-headroom --source EXISTING_OFFLINE_LEDGER --config PRIVATE_DIR_JSON [--witness SIGNED_HEADROOM]
   capacity-ledger assess-recovery --source EXISTING_LEDGER [--after REQUEST_KEY] [--limit 100]
   capacity-ledger refresh-overhead --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_OWNERS_JSON
   capacity-ledger register-pool-profile --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_REGISTRATION_JSON
@@ -65,6 +66,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if len(args) > 0 && args[0] == "compact-grants" {
 		return compactGrants(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "assess-dir-headroom" {
+		return assessDirHeadroom(ctx, args[1:], stdout, stderr)
 	}
 	if len(args) > 0 && args[0] == "assess-recovery" {
 		return assessRecovery(ctx, args[1:], stdout, stderr)

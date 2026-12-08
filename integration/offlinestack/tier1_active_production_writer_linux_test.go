@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -136,6 +137,7 @@ type activeRPCOwner struct {
 	incarnation        string
 	scopeSHA256        string
 	descriptor         nativeidentity.Descriptor
+	custody            *fixtureRetirementCustody
 	seq                int
 	dropNextStartACK   bool
 	dropNextDeleteACK  bool
@@ -175,6 +177,20 @@ func (o *activeRPCOwner) postClaim(ctx context.Context, route string, body any, 
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
+func (o *activeRPCOwner) originalPhysicalIdentity(st *tier1ExecState) nativeidentity.PhysicalIdentityRecord {
+	p := st.parent
+	return nativeidentity.PhysicalIdentityRecord{
+		PermitID: p.Envelope.PermitID, EnvelopeDigest: p.EnvelopeDigest, ParentClaimID: p.ClaimID,
+		DomainID: p.Envelope.DomainID, PolicyDigest: p.Envelope.PolicyDigest,
+		OwnerIncarnation: o.incarnation, OwnerScopeSHA256: o.scopeSHA256,
+		NativeName: p.Envelope.NativeName, CreateStepClaimID: st.create.ID, CreateOperationID: st.createOpID,
+		StartStepClaimID: st.start.ID, StartOperationID: st.startOpID,
+		ResourceID: st.resourceID, Generation: st.generation,
+		StorageBackend: "zfs", Dataset: "private/containers/" + p.Envelope.NativeName, DatasetGUID: st.datasetGUID,
+		PIDNamespaceInode: st.pidnsIno, CgroupInode: st.cgroupIno,
+	}
+}
+
 func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -212,6 +228,11 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get(nativeidentity.OwnerEpochHeader) != o.incarnation ||
 		r.Header.Get(nativeidentity.OwnerEpochScopeHeader) != o.scopeSHA256 {
 		w.WriteHeader(409)
+		return
+	}
+
+	if r.Method == http.MethodGet && r.URL.Path == "/v1/native/retirement-armed" {
+		o.custody.serveArmed(w, r, o.descriptor.DomainID, o.descriptor.PolicyDigest, o.incarnation, o.scopeSHA256)
 		return
 	}
 
@@ -493,17 +514,7 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(404)
 			return
 		}
-		p := st.parent
-		_ = json.NewEncoder(w).Encode(nativeidentity.PhysicalIdentityRecord{
-			PermitID: p.Envelope.PermitID, EnvelopeDigest: p.EnvelopeDigest, ParentClaimID: p.ClaimID,
-			DomainID: p.Envelope.DomainID, PolicyDigest: p.Envelope.PolicyDigest,
-			OwnerIncarnation: o.incarnation, OwnerScopeSHA256: o.scopeSHA256,
-			NativeName: p.Envelope.NativeName, CreateStepClaimID: st.create.ID, CreateOperationID: st.createOpID,
-			StartStepClaimID: st.start.ID, StartOperationID: st.startOpID,
-			ResourceID: st.resourceID, Generation: st.generation,
-			StorageBackend: "zfs", Dataset: "private/containers/" + p.Envelope.NativeName, DatasetGUID: st.datasetGUID,
-			PIDNamespaceInode: st.pidnsIno, CgroupInode: st.cgroupIno,
-		})
+		_ = json.NewEncoder(w).Encode(o.originalPhysicalIdentity(st))
 		return
 	}
 
@@ -514,9 +525,6 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 		if isDelete {
 			route = tier1writer.RouteOwnerClaimRetireDelete
 			permit = strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/native/executions/"), "/retire-delete")
-			o.deleteCalls++
-		} else {
-			o.stopCalls++
 		}
 		st := o.execs[permit]
 		if st == nil || o.replacementUUID[permit] != "" || o.replacementGen[permit] != "" {
@@ -540,8 +548,14 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 		st.retireIntent = in
 		o.byRetireStep[claim.ID] = st
 		if !isDelete {
+			o.stopCalls++
 			st.stopClaim = claim
 		} else {
+			if err := o.custody.acceptDelete(r.Context(), o.originalPhysicalIdentity(st), in, claim, st.deleteOpID); err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			o.deleteCalls++
 			st.deleteClaim = claim
 			if o.dropNextDeleteACK {
 				o.dropNextDeleteACK = false
@@ -576,7 +590,6 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			now := time.Now().UTC()
-			p := st.parent
 			in := st.retireIntent
 			delRec := nativeidentity.RetirementOperationRecord{
 				PermitID: in.PermitID, IntentDigest: st.deleteClaim.IntentDigest, ClaimID: st.deleteClaim.ID,
@@ -584,20 +597,10 @@ func (o *activeRPCOwner) serve(w http.ResponseWriter, r *http.Request) {
 				NativeName: in.NativeName, ResourceID: in.ResourceID, Dataset: in.Dataset,
 				DatasetGUID: in.DatasetGUID, Step: admission.NativeRetireDelete, OperationID: st.deleteOpID, Outcome: "succeeded",
 			}
-			origRec := nativeidentity.PhysicalIdentityRecord{
-				PermitID: p.Envelope.PermitID, EnvelopeDigest: p.EnvelopeDigest, ParentClaimID: p.ClaimID,
-				DomainID: p.Envelope.DomainID, PolicyDigest: p.Envelope.PolicyDigest,
-				OwnerIncarnation: o.incarnation, OwnerScopeSHA256: o.scopeSHA256,
-				NativeName: p.Envelope.NativeName, CreateStepClaimID: st.create.ID, CreateOperationID: st.createOpID,
-				StartStepClaimID: st.start.ID, StartOperationID: st.startOpID,
-				ResourceID: st.resourceID, Generation: st.generation,
-				StorageBackend: "zfs", Dataset: "private/containers/" + p.Envelope.NativeName, DatasetGUID: st.datasetGUID,
-				PIDNamespaceInode: st.pidnsIno, CgroupInode: st.cgroupIno,
-			}
 			_ = json.NewEncoder(w).Encode(nativeretained.PhysicalProofDescriptor{
 				Version: nativeretained.PhysicalProofVersion, Challenge: ch, IssuedAt: now,
 				OwnerIncarnation: o.incarnation, OwnerScopeSHA256: o.scopeSHA256,
-				Owner: o.descriptor, Original: origRec, Delete: delRec, StorageBackend: "zfs",
+				Owner: o.descriptor, Original: o.originalPhysicalIdentity(st), Delete: delRec, StorageBackend: "zfs",
 				CgroupInode: st.cgroupIno, CgroupRemoved: true, CgroupObservedAt: now,
 				NamespaceInode: st.pidnsIno, NamespaceTerminated: true, NamespaceObservedAt: now,
 				InstanceAbsent: true, InstanceObservedAt: now,
@@ -817,6 +820,8 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 		byStep:          map[string]*tier1ExecState{},
 		byRetireStep:    map[string]*tier1ExecState{},
 	}
+	owner.custody = newFixtureRetirementCustody(t, pki, owner.incarnation, owner.scopeSHA256)
+	enrolledOwner := owner.custody.heads.enrollment
 	ownerSrv := httptest.NewUnstartedServer(http.HandlerFunc(owner.serve))
 	ownerSrv.Config.ErrorLog = log.New(io.Discard, "", 0)
 	ownerSrv.TLS = &tls.Config{
@@ -983,16 +988,22 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	t.Cleanup(metaB.Close)
 
 	newHostConfig := func(store *admission.SQLiteStore) nativecontroller.Configuration {
+		// This positive lifecycle fixture measures accepted-write recovery. Give
+		// its loopback mTLS and SQLite terminal observations time under -race.
 		return nativecontroller.Configuration{
 			Store: store, Policy: policy, DomainBindingSequence: domainBinding.Sequence,
-			PollInterval: 10 * time.Millisecond, TerminalTimeout: time.Second, RequireOwnerEpoch: true,
+			PollInterval: 10 * time.Millisecond, TerminalTimeout: 10 * time.Second, RequireOwnerEpoch: true,
+			RetirementCustody: owner.custody.reader, RetirementArmed: &owner.custody.pin,
 			Owner: nativeidentity.Configuration{
 				Endpoint: ownerSrv.URL, TLS: writerOwnerCallTLS,
 				DomainID: policy.DomainID(), PolicyDigest: policy.Digest(),
 				OwnerClientLeaf: ownerClientFP, OwnerServerLeaf: ownerServerFP,
+				ExpectedOwnerEpoch: enrolledOwner.OwnerGeneration, ExpectedOwnerScope: enrolledOwner.Binding.Scope,
 			},
 		}
 	}
+	var pressureHeld atomic.Bool
+	var pressureReads atomic.Int64
 	startWriter := func(srvTLS *tls.Config) (*tier1writer.Server, *httptest.Server) {
 		srv, err := tier1writer.NewServer(ctx, tier1writer.ServerConfig{
 			Database: dbPath, IdentityFile: idPath, ServerTLS: srvTLS,
@@ -1001,7 +1012,7 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 			t.Fatal(err)
 		}
 		hostCfg := newHostConfig(srv.Store())
-		ns, err := gateway.NewActiveGuardedNativeStock(ctx, srv.Store(), tier1Controller, map[string]gateway.NativeStockPool{
+		ns, err := gateway.NewInstalledActiveGuardedNativeStock(ctx, srv.Store(), tier1Controller, map[string]gateway.NativeStockPool{
 			tier1PoolA: {Metadata: metaA, Ownership: ownershipA, Hosts: map[string]nativecontroller.Configuration{"host-a": hostCfg}},
 			tier1PoolB: {Metadata: metaB, Ownership: ownershipB, Hosts: map[string]nativecontroller.Configuration{"host-a": hostCfg}},
 		})
@@ -1009,6 +1020,29 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 			t.Fatal(err)
 		}
 		if err := srv.AttachActiveNativeStock(ns); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.AttachPlacementPressure(func(ctx context.Context, auth admission.StockProviderAuthority) *admission.Tier1PlacementPressure {
+			pressureReads.Add(1)
+			profiles, err := srv.Store().CurrentBrokerPoolProfiles(ctx)
+			if err != nil {
+				return nil
+			}
+			activation, current, err := srv.Store().LookupTier1Activation(ctx)
+			if err != nil {
+				return nil
+			}
+			now := time.Now().UTC()
+			window, err := admission.CaptureTier1PressureWindow()
+			if err != nil {
+				return nil
+			}
+			return &admission.Tier1PlacementPressure{
+				Lineage: activation.Spec.LineageID, Host: "host-a", Generation: current.Generation,
+				DomainBinding: domainBinding.Sequence, PoolRevision: profiles[auth.PoolID].Sequence,
+				Observed: now, Issued: now, Expires: now.Add(time.Second), Held: pressureHeld.Load(), Window: window,
+			}
+		}); err != nil {
 			t.Fatal(err)
 		}
 		httpSrv := httptest.NewUnstartedServer(srv)
@@ -1052,32 +1086,36 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	if err != nil {
 		t.Fatal(err)
 	}
-	stockHandler, err := gatewayrpc.NewStandaloneActiveNativeStockHandler(bridge, []gatewayrpc.StockScope{
-		{Controller: tier1Controller, PoolID: tier1PoolA, ProviderName: "stock", ClientFingerprint: fpA},
-		{Controller: tier1Controller, PoolID: tier1PoolB, ProviderName: "stock", ClientFingerprint: fpB},
-	}, []string{writer1FP, gwWriterFP, allocWriterFP, opWriterFP})
-	if err != nil {
-		t.Fatal(err)
+	startGateway := func(bridge *tier1writer.GatewayStockBridge) (*httptest.Server, *gatewayrpc.Client, *gatewayrpc.Client) {
+		t.Helper()
+		handler, err := gatewayrpc.NewStandaloneActiveNativeStockHandler(bridge, []gatewayrpc.StockScope{
+			{Controller: tier1Controller, PoolID: tier1PoolA, ProviderName: "stock", ClientFingerprint: fpA},
+			{Controller: tier1Controller, PoolID: tier1PoolB, ProviderName: "stock", ClientFingerprint: fpB},
+		}, []string{writer1FP, gwWriterFP, allocWriterFP, opWriterFP})
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := httptest.NewUnstartedServer(handler)
+		server.Config.ErrorLog = log.New(io.Discard, "", 0)
+		server.TLS = &tls.Config{
+			Certificates: gwRPCServerTLS.Certificates, ClientCAs: pki.roots.Clone(),
+			ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13,
+		}
+		server.StartTLS()
+		t.Cleanup(server.Close)
+		clientA, err := gatewayrpc.NewClient(server.URL, stockATLS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(clientA.Close)
+		clientB, err := gatewayrpc.NewClient(server.URL, stockBTLS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(clientB.Close)
+		return server, clientA, clientB
 	}
-	gwRPCSrv := httptest.NewUnstartedServer(stockHandler)
-	gwRPCSrv.Config.ErrorLog = log.New(io.Discard, "", 0)
-	gwRPCSrv.TLS = &tls.Config{
-		Certificates: gwRPCServerTLS.Certificates, ClientCAs: pki.roots.Clone(),
-		ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13,
-	}
-	gwRPCSrv.StartTLS()
-	t.Cleanup(gwRPCSrv.Close)
-
-	rpcClientA, err := gatewayrpc.NewClient(gwRPCSrv.URL, stockATLS)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(rpcClientA.Close)
-	rpcClientB, err := gatewayrpc.NewClient(gwRPCSrv.URL, stockBTLS)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(rpcClientB.Close)
+	gwRPCSrv, rpcClientA, rpcClientB := startGateway(bridge)
 	if listB, err := rpcClientB.ListNativeStockProvider(ctx, tier1PoolB); err != nil || len(listB) != 0 {
 		t.Fatalf("initial Pool B list failed: list=%+v err=%v", listB, err)
 	}
@@ -1088,6 +1126,21 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	}
 	t.Cleanup(demandClient.Close)
 	brokerOpts := capacitybroker.Options{MaxAge: time.Minute, MaxAssignments: 100}
+
+	beforeUnavailable, err := allocClient.ReadPlanningState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.custody.heads.setUnavailable(true)
+	unavailable, issueErr := brokerinput.ActiveGrantCycleWithSharedCapEvidence(ctx, allocClient, demandClient, brokerOpts, time.Minute, "")
+	owner.custody.heads.setUnavailable(false)
+	if issueErr == nil || len(unavailable.Cycle.Grants) != 0 {
+		t.Fatalf("missing independent custody must refuse fresh grants: %+v err=%v", unavailable.Cycle.Grants, issueErr)
+	}
+	afterUnavailable, err := allocClient.ReadPlanningState(ctx)
+	if err != nil || beforeUnavailable.State.Sequence != afterUnavailable.State.Sequence {
+		t.Fatalf("denied grant changed the audit sequence: %v", err)
+	}
 
 	// === STEP 1: Competing Repo A & Repo B jobs under shared cap=1 -> Repo A admitted, Repo B gets 0 grants ===
 	cycle1, err := brokerinput.ActiveGrantCycleWithSharedCapEvidence(ctx, allocClient, demandClient, brokerOpts, time.Minute, "")
@@ -1151,6 +1204,69 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	if _, err := gateway.StockCommandDigest(tier1Controller, authA.ProviderName, bootA); err != nil {
 		t.Fatalf("invalid synthetic stock bootstrap: %v", err)
 	}
+	// Pressure latched AFTER issuance but BEFORE this otherwise eligible
+	// grant could acquire a pending CREATE envelope or a reservation.
+	pressureHeld.Store(true)
+	beforeHold, err := allocClient.ReadPlanningState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opID := admission.Tier1GatewayCreateOperationID(authA, bootA.Name)
+	admitOp := tier1writer.DeterministicOperationID("stock-admit", "pending-grant-while-pressure-held")
+	admitSpec := cycle1.Cycle.Grants[0].Spec
+	admitSpec.Execution.Name = bootA.Name
+	admitKey := sha256.Sum256([]byte(authA.Controller + "\x00" + authA.PoolID + "\x00" + bootA.Name))
+	command, err := gateway.StockCommandDigest(tier1Controller, authA.ProviderName, bootA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitPayload, err := json.Marshal(tier1writer.StockAdmitRequest{
+		MutationHeader: tier1writer.MutationHeader{OperationID: admitOp, Generation: beforeHold.Generation},
+		Placement: admission.PlacementRequest{Key: hex.EncodeToString(admitKey[:]), Pool: authA.PoolID,
+			Resources: admitSpec.Resources, Execution: admitSpec.Execution, Hosts: []string{admitSpec.Host}, Strategy: "first_fit"},
+		Authority: authA, CommandDigest: command,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, writerHTTP.URL+tier1writer.RouteStockAdmit, bytes.NewReader(admitPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	admitRequest.Header.Set("Content-Type", "application/json")
+	admitTransport := &http.Transport{TLSClientConfig: gwWriterTLS.Clone(), DisableKeepAlives: true}
+	defer admitTransport.CloseIdleConnections()
+	admitResponse, err := (&http.Client{Transport: admitTransport}).Do(admitRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pressureDenial struct {
+		Code string `json:"code"`
+	}
+	decodeErr := json.NewDecoder(io.LimitReader(admitResponse.Body, 4096)).Decode(&pressureDenial)
+	_ = admitResponse.Body.Close()
+	if decodeErr != nil || admitResponse.StatusCode != http.StatusConflict || pressureDenial.Code != "host_pressure_held" ||
+		writerSrv.Store().Tier1PressureOperationSeen(ctx, admitOp) {
+		t.Fatalf("direct stock admission must refuse without journaling specifically for pressure: HTTP %d, %s, %v",
+			admitResponse.StatusCode, pressureDenial.Code, decodeErr)
+	}
+
+	if _, err := rpcClientA.CreateNativeStockProvider(ctx, bootA); err == nil {
+		t.Fatal("unused grant reached new CREATE during authenticated pressure hold")
+	}
+	afterHold, err := allocClient.ReadPlanningState(ctx)
+	if err != nil || beforeHold.State.Sequence != afterHold.State.Sequence ||
+		len(afterHold.State.Grants) != 1 || afterHold.State.Grants[0].State != "unused" ||
+		afterHold.State.Grants[0].RequestKey != "" || writerSrv.Store().Tier1PressureOperationSeen(ctx, opID) {
+		t.Fatalf("pressure refusal created pending state, changed accounting, or consumed the grant: %+v, %v", afterHold.State.Grants, err)
+	}
+	owner.mu.Lock()
+	pressureHeldCreateCalls, pressureHeldStartCalls := owner.createCalls, owner.startCalls
+	owner.mu.Unlock()
+	if pressureHeldCreateCalls != 0 || pressureHeldStartCalls != 0 {
+		t.Fatal("pressure hold reached original owner writes")
+	}
+	pressureHeld.Store(false)
 	_, createErr := rpcClientA.CreateNativeStockProvider(ctx, bootA)
 	if createErr == nil {
 		t.Fatal("expected CREATE error on dropped START ACK")
@@ -1171,6 +1287,7 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	}
 
 	// Simulate writer authority interruption & clean restart on the same canonical v33 ledger (generation 1).
+	gwRPCSrv.Close()
 	writerHTTP.Close()
 	_ = writerSrv.Close()
 	writerSrv, writerHTTP = startWriter(writer1TLS)
@@ -1186,7 +1303,24 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 		t.Fatal(err)
 	}
 
-	// Reconnect with read-only recovery: must recover original handle WITHOUT repeating CREATE or START.
+	// Reconnect through the installed stock RPC and recover the same CREATE.
+	_, rpcClientA, rpcClientB = startGateway(bridge)
+	alteredBoot := bootA
+	alteredBoot.Image = "different-image"
+	if _, err := rpcClientA.CreateNativeStockProvider(ctx, alteredBoot); err == nil {
+		t.Fatal("an altered retry recovered the original handle")
+	}
+	pressureHeld.Store(true)
+	replayReads := pressureReads.Load()
+	createdA, err := rpcClientA.CreateNativeStockProvider(ctx, bootA)
+	pressureHeld.Store(false)
+	if pressureReads.Load() != replayReads {
+		t.Fatal("existing exact CREATE recovery depended on pressure availability")
+	}
+
+	if err != nil || createdA.Status != common.InstanceRunning {
+		t.Fatalf("installed CREATE retry did not recover the original running instance: %+v %v", createdA, err)
+	}
 	recoveredA, err := bridge.RecoverStockProviderCreate(ctx, bootA, authA)
 	if err != nil {
 		t.Fatalf("RecoverStockProviderCreate after authority restart failed: %v", err)
@@ -1195,8 +1329,8 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 		t.Fatalf("read-only recovery repeated CREATE/START: create=%d start=%d", owner.createCalls, owner.startCalls)
 	}
 	handleA, err := stockhandle.Parse(recoveredA.Handle)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || handleA.String() != createdA.ProviderID {
+		t.Fatalf("stock CREATE retry did not return the original committed handle: %v", err)
 	}
 	gotA, err := bridge.GetStockProvider(ctx, handleA.String(), authA)
 	if err != nil || gotA.ProviderID != handleA.String() {
@@ -1319,6 +1453,9 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	owner.incarnation = origEpoch
 	owner.replacementUUID[recoveredA.Record.Physical.PermitID] = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 	owner.mu.Unlock()
+	if _, err := rpcClientA.CreateNativeStockProvider(ctx, bootA); err == nil {
+		t.Fatal("replayed CREATE accepted a same-name replacement")
+	}
 	if _, reason, err := bridge.DeleteStockProviderWithReason(ctx, handleA.String(), authA); err == nil || reason != gateway.NativeStockBlockedReplacement {
 		t.Fatalf("expected NativeStockBlockedReplacement, got reason=%q err=%v", reason, err)
 	}
@@ -1334,6 +1471,19 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	owner.dropNextDeleteACK = true
 	owner.blockedProofPermit = permitA
 	owner.mu.Unlock()
+
+	owner.custody.heads.setUnavailable(true)
+	_, reason, holdErr := bridge.DeleteStockProviderWithReason(ctx, handleA.String(), authA)
+	owner.custody.heads.setUnavailable(false)
+	if !errors.Is(holdErr, gateway.ErrUnavailable) || reason != gateway.NativeStockBlockedRetirementCustody {
+		t.Fatalf("expected missing independent custody to block retirement: %s, %v", reason, holdErr)
+	}
+	owner.mu.Lock()
+	beforeStop, beforeDelete := owner.stopCalls, owner.deleteCalls
+	owner.mu.Unlock()
+	if beforeStop != 0 || beforeDelete != 0 {
+		t.Fatalf("unknown custody dispatched STOP or DELETE: %d/%d", beforeStop, beforeDelete)
+	}
 
 	assertBlockedWithoutRelease := func() {
 		t.Helper()

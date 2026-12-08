@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
@@ -23,6 +24,8 @@ type nativeStockHostConfiguration struct {
 	OwnerClientLeaf       string               `json:"owner_client_leaf"`
 	OwnerServerLeaf       string               `json:"owner_server_leaf"`
 	RequireOwnerEpoch     bool                 `json:"require_owner_epoch,omitempty"`
+	ExpectedOwnerEpoch    string               `json:"expected_owner_epoch,omitempty"`
+	ExpectedOwnerScope    string               `json:"expected_owner_scope,omitempty"`
 }
 type nativeStockPoolConfiguration struct {
 	MetadataURL string                                  `json:"metadata_url"`
@@ -103,6 +106,9 @@ func buildNativeStock(ctx context.Context, store *admission.SQLiteStore, c confi
 	if len(c.NativeStock) == 0 {
 		return nil, closeAll, nil
 	}
+	if store != nil && store.RuntimeLineageBound() && c.EnableGuardedNativeStock {
+		return nil, closeAll, fmt.Errorf("%w: installed guarded stock requires the separate Tier 1 writer and independently pinned owner write-attempt custody", gatewayrpc.ErrConfiguration)
+	}
 	if store == nil || store.RuntimeLineageBound() {
 		return nil, closeAll, gatewayrpc.ErrConfiguration
 	}
@@ -160,7 +166,11 @@ func buildNativeStock(ctx context.Context, store *admission.SQLiteStore, c confi
 				return nil, closeAll, gatewayrpc.ErrConfiguration
 			}
 			requireOwnerEpoch := config.RequireOwnerEpoch || c.EnableGuardedNativeStock
-			pool.Hosts[host] = nativecontroller.Configuration{Store: store, Policy: policy, DomainBindingSequence: config.DomainBindingSequence, RequireOwnerEpoch: requireOwnerEpoch, Owner: nativeidentity.Configuration{Endpoint: config.OwnerEndpoint, TLS: credentials, DomainID: policy.DomainID(), PolicyDigest: policy.Digest(), OwnerClientLeaf: config.OwnerClientLeaf, OwnerServerLeaf: config.OwnerServerLeaf}}
+			pool.Hosts[host] = nativecontroller.Configuration{
+				Store: store, Policy: policy, DomainBindingSequence: config.DomainBindingSequence, RequireOwnerEpoch: requireOwnerEpoch,
+				Owner: nativeidentity.Configuration{Endpoint: config.OwnerEndpoint, TLS: credentials, DomainID: policy.DomainID(), PolicyDigest: policy.Digest(),
+					OwnerClientLeaf: config.OwnerClientLeaf, OwnerServerLeaf: config.OwnerServerLeaf, ExpectedOwnerEpoch: config.ExpectedOwnerEpoch, ExpectedOwnerScope: config.ExpectedOwnerScope},
+			}
 		}
 		pools[id] = pool
 	}

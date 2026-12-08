@@ -1,17 +1,22 @@
 # Pressure-only SSH launcher handoff
 
-Status: design contract only. No pressure launcher, issuer, account or installed
-SSH grant is provided by this document. The legacy inventory/headroom command
-and its reviewed account remain unchanged.
+Status: design contract only. The protected pressure launcher handoff and its
+host-local issuer are not implemented. No pressure account or installed SSH
+grant is provided. The shipped `capacity-host-inventory` and
+`capacity-inventory-shell` binaries reject `garm-host-pressure-v1`; the
+legacy inventory/headroom commands and account remain unchanged. An Add
+Server passive binary-presence hint is not evidence that pressure can run.
 
 [Host pressure v1](host-pressure-observation.md) describes the wire and
 controller review. [The fixed procfs reader](../internal/hostinventory/pressure_proc_linux.go)
-and [executor](../internal/hostinventory/pressure_command_linux.go) already
-require a separately reviewed procfs root descriptor and exact host scope.
-The existing inventory forced command only routes a request using
-`SSH_ORIGINAL_COMMAND`; it does not supply those facts or install a pressure
-principal. A valid request string or a descriptor pointing to procfs is not a
-substitute for the missing handoff.
+and [held executor](../internal/hostinventory/pressure_held_mount_linux.go)
+require a separately reviewed procfs root descriptor, current boot and exact
+host scope. The [local Incus continuity witness](../internal/incusbootwitness/continuity_linux.go)
+can bracket one candidate read with an already-pinned Incus socket. That is
+supporting evidence only: it cannot prove the procfs namespace, exclusive
+listener ownership, boot or enrollment, or authenticate an SSH session. A
+valid request string or a descriptor pointing to procfs is not a substitute
+for the missing handoff.
 
 ## Required handoff
 

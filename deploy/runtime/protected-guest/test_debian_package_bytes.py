@@ -1,8 +1,11 @@
 from contextlib import ExitStack
 from dataclasses import replace
 import hashlib
+import io
+import lzma
 import json
 import os
+import tarfile
 import unittest
 from unittest.mock import patch
 
@@ -38,6 +41,59 @@ class PackageByteObservationTest(unittest.TestCase):
         self.evidence = tuple(self.evidence)
         self.held = tuple(self.held)
         self.blobs = blobs
+
+    def use_control_archives(self, alter=None):
+        doc = fixture()
+        suites = authenticated_fixtures()
+        evidence, held = [], []
+        for i, (pkg, suite) in enumerate(zip(doc["packages"], suites, strict=True)):
+            control = b"".join(key.capitalize().encode() + b": " + pkg[field].encode() + b"\n"
+                               for key, field in (("package", "name"), ("version", "version"),
+                                                  ("architecture", "architecture")))
+            layout, files = b"2.0\n", [("./control", control)]
+            if i == 0 and alter is not None:
+                layout, files = alter(layout, files)
+            clear = io.BytesIO()
+            with tarfile.open(mode="w", fileobj=clear) as archive:
+                for name, data in files:
+                    entry = tarfile.TarInfo(name)
+                    entry.size = len(data)
+                    archive.addfile(entry, io.BytesIO(data))
+            blob = b"!<arch>\n"
+            for name, data in ((b"debian-binary", layout), (b"control.tar.xz", lzma.compress(clear.getvalue())),
+                               (b"data.tar", b"")):
+                blob += (name.ljust(16) + b"0".ljust(12) + b"0".ljust(6) + b"0".ljust(6) +
+                         b"100644".ljust(8) + str(len(data)).encode().ljust(10) + b"`\n" + data)
+                if len(data) % 2:
+                    blob += b"\n"
+            measured = pin(blob)
+            pkg.update(size=measured.size, sha256=measured.sha256)
+            evidence.append(replace(suite, rows=(replace(suite.rows[0], payload=measured),)))
+            _, reader = self.open_data(blob)
+            held.append(HeldDebianPackage(pkg["filename"], reader))
+        self.raw = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+        self.digest, self.evidence, self.held = pin(self.raw).sha256, tuple(evidence), tuple(held)
+
+    def test_optional_control_xz_checks_digest_verified_archives(self):
+        self.use_control_archives()
+        self.assertEqual(self.observe(verify_control_xz=True), self.observe())
+
+    def test_optional_control_xz_rejects_inconsistent_authenticated_bytes(self):
+        for alter in (
+            lambda version, files: (b"1.0\n", files),
+            lambda version, files: (version, [("control", files[0][1]), *files]),
+            lambda version, files: (version, [("control", files[0][1] + b"pAcKaGe: duplicate\n")]),
+            lambda version, files: (version, [("control", files[0][1] + b" continued\n")]),
+            lambda version, files: (version, [("control", b"Package: wrong\n" +
+                                             files[0][1].split(b"\n", 1)[1])]),
+            lambda version, files: (version, [("control", b"x" * 65537)]),
+            lambda version, files: (version, [("other", b"x" * (1024 * 1024)), *files]),
+        ):
+            with self.subTest(alter=alter):
+                self.use_control_archives(alter)
+                self.assertTrue(self.observe())
+                with self.assertRaises(ValueError):
+                    self.observe(verify_control_xz=True)
 
     def open_data(self, payload):
         writer = os.memfd_create("synthetic-deb-fixture", os.MFD_CLOEXEC)

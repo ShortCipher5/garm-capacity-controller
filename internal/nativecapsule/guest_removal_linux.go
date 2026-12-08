@@ -63,7 +63,7 @@ func (g GuestKernel) ObserveCgroupRemoval(ctx context.Context) (GuestCgroupRemov
 	s := g.state
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.owner.CheckScope(ctx) != nil {
+	if s.closed || s.checkScope(ctx) != nil {
 		return GuestCgroupRemoval{}, ErrCapsule
 	}
 	poll := []unix.PollFd{{Fd: int32(s.pidfd), Events: unix.POLLIN}}
@@ -76,7 +76,7 @@ func (g GuestKernel) ObserveCgroupRemoval(ctx context.Context) (GuestCgroupRemov
 	if unix.Fstat(s.cgroup, &before) != nil || unix.Fstatfs(s.cgroup, &fs) != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC || !removedHeldCgroup(s.cgroup, s.originalCgroupPath) {
 		return GuestCgroupRemoval{}, ErrCapsule
 	}
-	if unix.Fstat(s.cgroup, &after) != nil || before.Ino == 0 || before.Dev != after.Dev || before.Ino != after.Ino || (s.cgroupIno != 0 && before.Ino != s.cgroupIno) || s.owner.CheckScope(ctx) != nil {
+	if unix.Fstat(s.cgroup, &after) != nil || before.Ino == 0 || before.Dev != after.Dev || before.Ino != after.Ino || (s.cgroupIno != 0 && before.Ino != s.cgroupIno) || s.checkScope(ctx) != nil {
 		return GuestCgroupRemoval{}, ErrCapsule
 	}
 	return GuestCgroupRemoval{observed: time.Now().UTC(), cgroupIno: before.Ino, removed: true}, nil

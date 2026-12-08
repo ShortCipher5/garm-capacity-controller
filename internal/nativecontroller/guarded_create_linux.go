@@ -170,8 +170,8 @@ func (c *Coordinator) RecoverGuardedOriginal(ctx context.Context, requestKey str
 	}
 	switch attempt {
 	case admission.GuardedStockCreateCommitted:
-		if committed.Physical.OwnerIncarnation != liveEpoch.OwnerIncarnation || committed.Physical.OwnerScopeSHA256 != liveEpoch.OwnerScopeSHA256 {
-			return admission.GuardedStockCreateRecord{}, admission.ErrNativeOwnerFence
+		if _, err := c.observeGuardedPhysical(ctx, committed.Physical, liveEpoch); err != nil {
+			return admission.GuardedStockCreateRecord{}, err
 		}
 		return committed, nil
 	case admission.GuardedStockCreateInFlight:
@@ -231,7 +231,12 @@ func (c *Coordinator) RecoverGuardedOriginal(ctx context.Context, requestKey str
 			_ = c.store.MarkGuardedStockCreateUnresolved(ctx, requestKey)
 			return admission.GuardedStockCreateRecord{}, admission.ErrGuardedStockCreateUnresolved
 		}
-		recovered, err := c.store.ConfirmRecoveredGuardedStockCreate(ctx, plan, host, authority, commandDigest, physical)
+		current, err := nativeidentity.ObserveCurrentIncarnation(ctx, c.owner, intent.PermitID)
+		if err != nil {
+			_ = c.store.MarkGuardedStockCreateUnresolved(ctx, requestKey)
+			return admission.GuardedStockCreateRecord{}, admission.ErrGuardedStockCreateUnresolved
+		}
+		recovered, err := c.store.ConfirmRecoveredGuardedStockCreate(ctx, plan, host, authority, commandDigest, physical, current)
 		if err != nil {
 			_ = c.store.MarkGuardedStockCreateUnresolved(ctx, requestKey)
 			return admission.GuardedStockCreateRecord{}, admission.ErrGuardedStockCreateUnresolved

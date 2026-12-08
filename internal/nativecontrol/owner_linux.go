@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 
@@ -50,20 +51,22 @@ type ownerStep struct {
 	current  nativeidentity.OperationRecord
 }
 type executionOwner struct {
-	epoch           ownerEpoch
-	epochServer     *http.Server
-	fenceState      ownerFenceState
-	controllerLeaf  string
-	retirementSteps map[string]*ownerExecution
-	api             *nativeapi.Client
-	policy          nativeapi.Policy
-	claims          *ClaimClient
-	quota           *nativequota.Reader
-	pools           *nativequota.PoolReader
-	mu              sync.Mutex
-	permits         map[string]*ownerExecution
-	names           map[string]bool
-	steps           map[string]*ownerExecution
+	epoch             ownerEpoch
+	epochServer       *http.Server
+	fenceState        ownerFenceState
+	controllerLeaf    string
+	retirementSteps   map[string]*ownerExecution
+	retirementCustody *ownerRetirementCustody
+	api               *nativeapi.Client
+	policy            nativeapi.Policy
+	claims            *ClaimClient
+	quota             *nativequota.Reader
+	pools             *nativequota.PoolReader
+	counters          *ownerCounterBridge
+	mu                sync.Mutex
+	permits           map[string]*ownerExecution
+	names             map[string]bool
+	steps             map[string]*ownerExecution
 }
 type executionRequest struct {
 	Envelope admission.NativeExecutionEnvelope `json:"envelope"`
@@ -74,10 +77,40 @@ type executionRequest struct {
 // boundary. Both pinned quota and pool readers are mandatory. It never adopts
 // an owner, retries mutations or releases charge from accounting diagnostics.
 func NewExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string) (*http.Server, error) {
-	return buildExecutionServer(api, policy, claims, quota, pools, serverTLS, claimTLS, controllerLeaf, false)
+	return buildExecutionServer(api, policy, claims, quota, pools, serverTLS, claimTLS, controllerLeaf, false, nil, nil)
 }
 
-func buildExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string, requireExplicitEpoch bool) (*http.Server, error) {
+// NewGuardedExecutionServerWithCounters adds the independently qualified
+// advisory sampler to the same epoch-fenced owner and write custody.
+func NewGuardedExecutionServerWithCounters(ctx context.Context, api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string, procRoot *os.File, enroll EnrolledRetirement) (*http.Server, func(), error) {
+	return newExecutionServerWithCounters(ctx, api, policy, claims, quota, pools, serverTLS, claimTLS, controllerLeaf, procRoot, true, enroll)
+}
+
+func NewExecutionServerWithCounters(ctx context.Context, api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string, procRoot *os.File) (*http.Server, func(), error) {
+	return newExecutionServerWithCounters(ctx, api, policy, claims, quota, pools, serverTLS, claimTLS, controllerLeaf, procRoot, false, nil)
+}
+
+func newExecutionServerWithCounters(ctx context.Context, api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string, procRoot *os.File, guarded bool, enroll EnrolledRetirement) (*http.Server, func(), error) {
+	bridge, err := newOwnerCounterBridge(ctx, policy.DomainID(), policy.Digest(), procRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+	var custody *ownerRetirementCustody
+	if enroll != nil {
+		custody = &ownerRetirementCustody{enroll: enroll}
+	}
+	server, err := buildExecutionServer(api, policy, claims, quota, pools, serverTLS, claimTLS, controllerLeaf, guarded, custody, bridge)
+	if err != nil {
+		bridge.Close()
+		return nil, nil, err
+	}
+	return server, bridge.Close, nil
+}
+
+func buildExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims *ClaimClient, quota *nativequota.Reader, pools *nativequota.PoolReader, serverTLS, claimTLS *tls.Config, controllerLeaf string, requireExplicitEpoch bool, custody *ownerRetirementCustody, counters *ownerCounterBridge) (*http.Server, error) {
+	if custody != nil && !requireExplicitEpoch {
+		return nil, ErrControl
+	}
 	if !policy.Protected() || api == nil || claims == nil || quota == nil || pools == nil || api.PolicyDigest() != policy.Digest() || claims.config.DomainID != policy.DomainID() || claims.config.PolicyDigest != policy.Digest() || fingerprint(claimTLS) != claims.config.OwnerClientLeaf {
 		return nil, ErrControl
 	}
@@ -105,19 +138,24 @@ func buildExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims
 	if requireExplicitEpoch && (!epoch.scope.valid() || !hash(epoch.incarnation) || !hash(epoch.scope.scopeHash())) {
 		return nil, ErrControl
 	}
+	if api.BindCapsuleOwner(context.Background(), epoch.incarnation, epoch.scope.scopeHash()) != nil {
+		return nil, ErrControl
+	}
 	owner := &executionOwner{
-		epoch:          epoch,
-		epochServer:    server,
-		fenceState:     ownerFenceState{requireExplicit: requireExplicitEpoch, seenChallenges: make(map[[32]byte]struct{})},
-		controllerLeaf: controllerLeaf,
-		api:            api,
-		policy:         policy,
-		claims:         claims,
-		quota:          quota,
-		pools:          pools,
-		permits:        map[string]*ownerExecution{},
-		names:          map[string]bool{},
-		steps:          map[string]*ownerExecution{},
+		epoch:             epoch,
+		epochServer:       server,
+		fenceState:        ownerFenceState{requireExplicit: requireExplicitEpoch, seenChallenges: make(map[[32]byte]struct{})},
+		controllerLeaf:    controllerLeaf,
+		api:               api,
+		policy:            policy,
+		claims:            claims,
+		quota:             quota,
+		pools:             pools,
+		counters:          counters,
+		retirementCustody: custody,
+		permits:           map[string]*ownerExecution{},
+		names:             map[string]bool{},
+		steps:             map[string]*ownerExecution{},
 	}
 	serverLeaf, claimLeaf := fingerprint(serverTLS), fingerprint(claimTLS)
 	discovery := server.Handler
@@ -134,6 +172,9 @@ func buildExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims
 			return
 		}
 		if !owner.enforceRequestEpoch(w, r) {
+			return
+		}
+		if owner.serveRetirementArmed(w, r) {
 			return
 		}
 		if r.URL.Path == cachePath {
@@ -158,8 +199,15 @@ func buildExecutionServer(api *nativeapi.Client, policy nativeapi.Policy, claims
 		if owner.servePhysicalProof(w, r, serverLeaf, claimLeaf) {
 			return
 		}
+		if owner.counters != nil && owner.counters.serveCounterWindow(w, r) {
+			return
+		}
 		if r.URL.RawQuery != "" {
 			http.Error(w, "query not supported", 400)
+			return
+		}
+		if owner.retirementCustody != nil && r.Method == http.MethodPost && !owner.retirementEnrolled(r.Context()) {
+			http.Error(w, "retirement owner enrollment unavailable; retain charges", http.StatusServiceUnavailable)
 			return
 		}
 		owner.serve(w, r)
@@ -382,6 +430,9 @@ func (o *executionOwner) create(ctx context.Context, in executionRequest) (strin
 		if err := o.api.ObserveAbsent(ctx, prepared); err != nil {
 			return err
 		}
+		if err := o.reserveCreateAttempt(ctx, parent, claim); err != nil {
+			return err
+		}
 		created, err := o.api.CreateStopped(ctx, prepared)
 		if err != nil {
 			return err
@@ -484,6 +535,9 @@ func (o *executionOwner) observe(ctx context.Context, execution *ownerExecution,
 	}
 	if hasGuest {
 		execution.guest = nextGuest
+		if o.counters != nil {
+			o.counters.onGuestStarted(ctx, execution.parent, nextGuest, o.api)
+		}
 	}
 	step.current.Outcome = nextOutcome
 	return nil
@@ -550,6 +604,10 @@ func (o *executionOwner) start(ctx context.Context, permit string) (string, erro
 		reverified, err := o.api.VerifyStoppedQuota(ctx, execution.prepared, o.quota)
 		if err != nil || reverified.ResourceID() != q.ResourceID() || reverified.DatasetGUID() != q.DatasetGUID() || reverified.Dataset() != q.Dataset() {
 			return ErrControl
+		}
+		original := retirementCommitment("native-stopped-original/v1", execution.create.op.ID(), q.ResourceID(), q.Dataset(), q.DatasetGUID())
+		if err := o.reserveExistingWriteAttempt(ctx, execution.parent, claim.Step, claim.ID, claim.RequestDigest, original); err != nil {
+			return err
 		}
 		started, err := o.api.Start(ctx, execution.prepared, reverified)
 		if err != nil {

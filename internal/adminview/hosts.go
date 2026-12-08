@@ -1,6 +1,7 @@
 package adminview
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/onboarding"
 )
 
 // enrollHostRequest is the explicit operator enrollment action. It is distinct
@@ -20,6 +22,15 @@ type enrollHostRequest struct {
 	Budget admission.Resources        `json:"budget"`
 	Review *admission.DiscoveryReview `json:"review,omitempty"`
 	Mode   string                     `json:"mode"`
+}
+
+// SetHostEnrollmentGuard attaches a startup-only authority check invoked before
+// enrolling a host from a discovery review (e.g., clean-baseline receipt expiry
+// or withdrawal enforcement across review -> apply -> enrollment).
+func (h *Handler) SetHostEnrollmentGuard(guard func(context.Context, admission.DiscoveryReview) error) {
+	if h != nil {
+		h.hostEnrollGuard = guard
+	}
 }
 
 // serveHosts enrolls a NEW ledger host. It requires the separately authorized
@@ -76,8 +87,36 @@ func (h *Handler) serveHosts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var enrollErr error
+	var connected *admission.ConnectedHostEnrollment
 	if request.Review != nil {
-		enrollErr = h.store.EnrollHostFromReview(r.Context(), request.Name, request.Budget, request.Mode, *request.Review)
+		if h.hostEnrollGuard != nil {
+			if err := h.hostEnrollGuard(r.Context(), *request.Review); err != nil {
+				fail(http.StatusConflict, "host already enrolled or discovery review expired, superseded, mismatched or consumed; refresh before retrying")
+				return
+			}
+		}
+		// Only the durable source classification selects a dynamic enrollment.
+		// The caller can choose a saved review, not a transport, pool or proof.
+		_, lookupErr := h.store.Connection(r.Context(), request.Review.Profile)
+		switch {
+		case lookupErr == nil:
+			if !h.guidedOnboarding || h.onboarding == nil || h.onboarding.Connections() == nil {
+				fail(http.StatusConflict, "guided host enrollment is not configured for this connector; no host was enrolled")
+				return
+			}
+			receipt, err := h.onboarding.Connections().EnrollReviewedHost(r.Context(), *request.Review, request.Name, request.Budget, request.Mode)
+			enrollErr = err
+			if err == nil {
+				connected = &receipt
+			}
+		case errors.Is(lookupErr, admission.ErrDenied):
+			// Legacy store independently rejects a dynamic review if one was
+			// created after the read-only classification.
+			enrollErr = h.store.EnrollHostFromReview(r.Context(), request.Name, request.Budget, request.Mode, *request.Review)
+		default:
+			fail(http.StatusServiceUnavailable, "current connector identity unavailable; no host was enrolled")
+			return
+		}
 	} else {
 		enrollErr = h.store.EnrollHost(r.Context(), request.Name, request.Budget, request.Mode)
 	}
@@ -85,7 +124,7 @@ func (h *Handler) serveHosts(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, admission.ErrConflict):
 			fail(http.StatusConflict, "host already enrolled or discovery review expired, superseded, mismatched or consumed; refresh before retrying")
-		case errors.Is(err, admission.ErrDenied):
+		case errors.Is(err, admission.ErrDenied), errors.Is(err, onboarding.ErrDenied):
 			fail(http.StatusBadRequest, "invalid host enrollment")
 		default:
 			h.audit("host enrollment outcome unavailable")
@@ -93,6 +132,14 @@ func (h *Handler) serveHosts(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	reply := map[string]any{"enrolled": true, "name": request.Name, "review_recorded": request.Review != nil}
+	if connected != nil {
+		reply["connected_enrollment"] = map[string]any{
+			"id": connected.ID, "connector_role": connected.ConnectorRole,
+			"storage_pool": connected.StoragePool, "storage_driver": connected.StorageDriver,
+			"placement_enabled": false, "guarded_scaling_qualified": false,
+		}
+	}
 	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(map[string]any{"enrolled": true, "name": request.Name, "review_recorded": request.Review != nil})
+	_ = json.NewEncoder(w).Encode(reply)
 }

@@ -243,19 +243,34 @@ func validOwnerEpochHash(v string) bool {
 // binding and optional custodian pin. Any mismatch fails closed without
 // altering existing bindings or releasing reservations.
 func (s *SQLiteStore) BindOrVerifyNativeOwnerEpoch(ctx context.Context, domainBindingSequence int64, observation nativeidentity.OwnerEpochObservation, custodian ...OwnerCustodianPin) (NativeOwnerEpochBinding, error) {
-	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() || domainBindingSequence <= 0 || !observation.Valid() || len(custodian) > 1 {
+	if len(custodian) > 1 {
 		return NativeOwnerEpochBinding{}, ErrNativeOwnerFence
 	}
 	var pin OwnerCustodianPin
 	if len(custodian) == 1 {
 		pin = custodian[0]
-		if !pin.valid() {
-			return NativeOwnerEpochBinding{}, ErrNativeOwnerFence
-		}
+	}
+	return s.checkOrBindNativeOwnerEpoch(ctx, domainBindingSequence, observation, pin, nil)
+}
+
+// VerifyNativeOwnerEpoch checks the exact startup binding in a read-only
+// transaction. Reconnect never reconstructs a missing binding.
+func (s *SQLiteStore) VerifyNativeOwnerEpoch(ctx context.Context, expected NativeOwnerEpochBinding, observation nativeidentity.OwnerEpochObservation) error {
+	_, err := s.checkOrBindNativeOwnerEpoch(ctx, expected.DomainBindingSequence, observation, expected.Custodian, &expected)
+	return err
+}
+
+func (s *SQLiteStore) checkOrBindNativeOwnerEpoch(ctx context.Context, domainBindingSequence int64, observation nativeidentity.OwnerEpochObservation, pin OwnerCustodianPin, expected *NativeOwnerEpochBinding) (NativeOwnerEpochBinding, error) {
+	if s == nil || ctx == nil || ctx.Err() != nil || !s.permitsGuardedTier1Store() || domainBindingSequence <= 0 || !observation.Valid() || !pin.valid() {
+		return NativeOwnerEpochBinding{}, ErrNativeOwnerFence
+	}
+	transact := s.transaction
+	if expected != nil {
+		transact = s.readTransaction
 	}
 	live := observation.Record()
 	var out NativeOwnerEpochBinding
-	err := s.transaction(ctx, func(tx *sql.Tx) error {
+	err := transact(ctx, func(tx *sql.Tx) error {
 		if !s.preparedGuardedTier1ForStore(tx) {
 			return ErrNativeOwnerFence
 		}
@@ -286,7 +301,7 @@ FROM host_bindings WHERE host=?`, spec.Host).Scan)
 
 		existing, err := nativeOwnerEpochRecordTx(tx, domainBindingSequence)
 		if err == nil {
-			if existing.DomainID != live.DomainID || existing.PolicyDigest != live.PolicyDigest ||
+			if (expected != nil && existing != *expected) || existing.DomainID != live.DomainID || existing.PolicyDigest != live.PolicyDigest ||
 				existing.Host != spec.Host || existing.HostBindingSequence != spec.HostBindingSequence ||
 				existing.OwnerClientLeaf != live.OwnerClientLeaf || existing.OwnerServerLeaf != live.OwnerServerLeaf ||
 				existing.NativeServerKey != live.NativeServerKey || existing.OwnerScopeSHA256 != live.ScopeSHA256 ||
@@ -296,7 +311,7 @@ FROM host_bindings WHERE host=?`, spec.Host).Scan)
 			out = existing
 			return nil
 		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		if expected != nil || !errors.Is(err, sql.ErrNoRows) {
 			return ErrNativeOwnerFence
 		}
 		auditKey := spec.DomainID + ":" + jsonInt64(domainBindingSequence)

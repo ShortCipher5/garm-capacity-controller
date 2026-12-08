@@ -13,7 +13,57 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
+
+func TestRecordedListenerPeerDiagnosticNeverGrantsAuthority(t *testing.T) {
+	expected := ListenerPin{PID: 210, UID: 4, GID: 5}
+	for _, tc := range []struct {
+		name       string
+		peer       *unix.Ucred
+		diagnostic LocalPressureDiagnostic
+		matches    bool
+	}{
+		{name: "no observation"},
+		{name: "unmapped PID", peer: &unix.Ucred{Uid: 4, Gid: 5}},
+		{name: "PID 1", peer: &unix.Ucred{Pid: 1, Uid: 4, Gid: 5}, diagnostic: LocalPressureRecordedPeerPID1Unqualified},
+		{name: "another listener", peer: &unix.Ucred{Pid: 211, Uid: 4, Gid: 5}},
+		{name: "wrong UID", peer: &unix.Ucred{Pid: 210, Uid: 9, Gid: 5}},
+		{name: "wrong GID", peer: &unix.Ucred{Pid: 210, Uid: 4, Gid: 9}},
+		{name: "exact peer needs further checks", peer: &unix.Ucred{Pid: 210, Uid: 4, Gid: 5}, matches: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, matches := recordedListenerPeer(tc.peer, expected)
+			if got != tc.diagnostic || matches != tc.matches {
+				t.Fatalf("credential observation gave kind=%v match=%v", got, matches)
+			}
+		})
+	}
+}
+
+func TestLocalPressureDiagnosticKeepsLegacyNilExecutorRefusal(t *testing.T) {
+	for _, withDiagnostic := range []bool{false, true} {
+		c, peer := unixFixture(t)
+		var out LocalPressureContinuity
+		diagnostic := LocalPressureUnavailable
+		var err error
+		if withDiagnostic {
+			out, diagnostic, err = CaptureLocalPressureContinuityWithDiagnostic(context.Background(), c, ListenerPin{}, IdentityPin{}, nil)
+		} else {
+			out, err = CaptureLocalPressureContinuity(context.Background(), c, ListenerPin{}, IdentityPin{}, nil)
+		}
+		if _, _, _, ok := out.LocalSample(); ok || err != ErrUnavailable || diagnostic != LocalPressureUnavailable {
+			t.Fatalf("nil executor changed refusal (diagnostics=%v): kind=%v err=%v", withDiagnostic, diagnostic, err)
+		}
+		if err := peer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := peer.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("refusal did not close its owned stream (diagnostics=%v): n=%d err=%v", withDiagnostic, n, err)
+		}
+	}
+}
 
 func heldReply(t *testing.T, c *net.UnixConn, headers string, body []byte, trailing string) <-chan error {
 	t.Helper()
@@ -82,7 +132,7 @@ func TestLocalPressureContinuityRetainsExactStreamThroughSample(t *testing.T) {
 	done := heldReply(t, s, "", root, "")
 	payload := []byte("inert fixture sample")
 	sampleCalled := false
-	out, err := captureLocalPressureContinuity(context.Background(), c, ownListener(), p, func(context.Context) ([]byte, error) {
+	out, diagnostic, err := captureLocalPressureContinuity(context.Background(), c, ownListener(), p, func(context.Context) ([]byte, error) {
 		sampleCalled = true
 		// Because this test holds the accepted end, a closed client writer's
 		// EOF would return immediately; an owned idle stream reaches deadline.
@@ -95,8 +145,8 @@ func TestLocalPressureContinuityRetainsExactStreamThroughSample(t *testing.T) {
 		}
 		return payload, nil
 	})
-	if err != nil || !sampleCalled {
-		t.Fatalf("could not sample while pinned listener was retained: %v", err)
+	if err != nil || !sampleCalled || diagnostic != LocalPressureDirectContinuityCandidate {
+		t.Fatalf("could not sample while pinned listener was retained: kind=%v err=%v", diagnostic, err)
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -138,7 +188,7 @@ func TestLocalPressureContinuityRefusesAClosedOrUnexpectedStream(t *testing.T) {
 			requirePeerPIDFD(t, c)
 			done := heldReply(t, s, case_.headers, root, case_.trail)
 			calls := 0
-			out, err := captureLocalPressureContinuity(context.Background(), c, ownListener(), p, func(context.Context) ([]byte, error) {
+			out, diagnostic, err := captureLocalPressureContinuity(context.Background(), c, ownListener(), p, func(context.Context) ([]byte, error) {
 				calls++
 				if case_.closeDuring {
 					_ = s.Close()
@@ -153,8 +203,9 @@ func TestLocalPressureContinuityRefusesAClosedOrUnexpectedStream(t *testing.T) {
 			if err := <-done; err != nil {
 				t.Fatal(err)
 			}
-			if _, _, _, ok := out.LocalSample(); ok || !errors.Is(err, ErrUnavailable) || (calls == 1) != (case_.closeDuring || case_.halfCloseDuring) {
-				t.Fatalf("wrong refusal boundary: sample calls=%d error=%v", calls, err)
+			if _, _, _, ok := out.LocalSample(); ok || diagnostic != LocalPressureUnavailable || !errors.Is(err, ErrUnavailable) ||
+				(calls == 1) != (case_.closeDuring || case_.halfCloseDuring) {
+				t.Fatalf("wrong refusal boundary: sample calls=%d kind=%v err=%v", calls, diagnostic, err)
 			}
 		})
 	}
@@ -171,13 +222,13 @@ func TestLocalPressureContinuityCancellationClosesBeforeReadReturns(t *testing.T
 	defer close(release)
 	done := make(chan error, 1)
 	go func() {
-		out, err := captureLocalPressureContinuity(ctx, c, ownListener(), p, func(context.Context) ([]byte, error) {
+		out, diagnostic, err := captureLocalPressureContinuity(ctx, c, ownListener(), p, func(context.Context) ([]byte, error) {
 			close(entered)
 			<-release
 			return []byte("late"), nil
 		})
-		if _, _, _, ok := out.LocalSample(); ok {
-			done <- errors.New("canceled attempt produced a receipt")
+		if _, _, _, ok := out.LocalSample(); ok || diagnostic != LocalPressureUnavailable {
+			done <- errors.New("canceled attempt produced a receipt or specific diagnostic")
 			return
 		}
 		done <- err

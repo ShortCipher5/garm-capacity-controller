@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 )
 
 // Tier1WriterRole identifies the mTLS-authenticated caller role on the
@@ -53,25 +54,26 @@ type Tier1HandoverReceipt struct {
 // Tier1ActiveStatusReport is the operator-facing read-only status view of the
 // canonical active Tier 1 ledger and writer authority.
 type Tier1ActiveStatusReport struct {
-	State                     string                `json:"state"`
-	Activated                 bool                  `json:"activated"`
-	Fenced                    bool                  `json:"fenced"`
-	HandoverPending           bool                  `json:"handover_pending"`
-	GrantsPaused              bool                  `json:"grants_paused"`
-	Generation                uint64                `json:"generation"`
-	AuthorityID               string                `json:"authority_id,omitempty"`
-	LineageID                 string                `json:"lineage_id,omitempty"`
-	ControllerID              string                `json:"controller_id,omitempty"`
-	QualificationID           string                `json:"qualification_id,omitempty"`
-	AuditSequence             int64                 `json:"audit_sequence"`
-	PendingOperationCount     int                   `json:"pending_operation_count"`
-	UnresolvedCreateCount     int                   `json:"unresolved_create_count"`
-	UnresolvedDispatchCount   int                   `json:"unresolved_dispatch_count"`
-	UnresolvedRetirementCount int                   `json:"unresolved_retirement_count"`
-	HeldChargeCount           int                   `json:"held_charge_count"`
-	ActiveGrantCount          int                   `json:"active_grant_count"`
-	GroupCharged              map[string]int64      `json:"group_charged,omitempty"`
-	PendingHandover           *Tier1HandoverReceipt `json:"pending_handover,omitempty"`
+	State                     string                 `json:"state"`
+	Activated                 bool                   `json:"activated"`
+	Fenced                    bool                   `json:"fenced"`
+	HandoverPending           bool                   `json:"handover_pending"`
+	GrantsPaused              bool                   `json:"grants_paused"`
+	Generation                uint64                 `json:"generation"`
+	AuthorityID               string                 `json:"authority_id,omitempty"`
+	LineageID                 string                 `json:"lineage_id,omitempty"`
+	ControllerID              string                 `json:"controller_id,omitempty"`
+	QualificationID           string                 `json:"qualification_id,omitempty"`
+	AuditSequence             int64                  `json:"audit_sequence"`
+	PendingOperationCount     int                    `json:"pending_operation_count"`
+	UnresolvedCreateCount     int                    `json:"unresolved_create_count"`
+	UnresolvedDispatchCount   int                    `json:"unresolved_dispatch_count"`
+	UnresolvedRetirementCount int                    `json:"unresolved_retirement_count"`
+	HeldChargeCount           int                    `json:"held_charge_count"`
+	ActiveGrantCount          int                    `json:"active_grant_count"`
+	GroupCharged              map[string]int64       `json:"group_charged,omitempty"`
+	PendingHandover           *Tier1HandoverReceipt  `json:"pending_handover,omitempty"`
+	GuardedDirPools           []GuardedDirPoolStatus `json:"guarded_dir_pools,omitempty"`
 }
 
 func tier1RoleAuthorized(act Tier1ActivationRecord, role Tier1WriterRole, callerFP string) bool {
@@ -120,6 +122,7 @@ func (s *SQLiteStore) ExecuteActiveTier1Mutation(
 	env Tier1WriterEnvelope,
 	allowWhenHandoverPending bool,
 	mutate func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error),
+	beforeFreshCommit ...func() error,
 ) (respJSON []byte, replayed bool, auditSeq int64, err error) {
 	if s == nil || ctx == nil || ctx.Err() != nil || !s.ActiveTier1WriterBound() || mutate == nil {
 		return nil, false, 0, ErrTier1WriterAuthority
@@ -229,6 +232,15 @@ func (s *SQLiteStore) ExecuteActiveTier1Mutation(
 		); err != nil {
 			return err
 		}
+		// Only fresh local mutations reach this point. Exact replay above
+		// must never depend on a new observation or lease.
+		for _, check := range beforeFreshCommit {
+			if check != nil {
+				if err := check(); err != nil {
+					return err
+				}
+			}
+		}
 		respJSON = outBytes
 		replayed = false
 		auditSeq = newSeq
@@ -310,7 +322,7 @@ func (s *SQLiteStore) RecordActiveTier1OperationOutcome(ctx context.Context, env
 // v33 ledger inside ONE BEGIN IMMEDIATE transaction with writer generation,
 // caller role, pause state, idempotency, owner-epoch binding, and capacity/cap checks.
 func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1WriterEnvelope, b BrokerGrantBatch,
-	ownerEvidence map[int64]nativeidentity.OwnerEpochObservation, expectedOwnerEpochs map[string]string) ([]BrokerGrant, bool, int64, error) {
+	evidence ActiveBrokerGrantEvidence, expectedOwnerEpochs map[string]string) ([]BrokerGrant, bool, int64, error) {
 	if env.Role != Tier1RoleAllocator {
 		return nil, false, 0, ErrTier1WriterAuthority
 	}
@@ -345,29 +357,34 @@ func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1Writ
 			ownerByHost[ow.Host] = ow
 		}
 		required := make(map[int64]Tier1OwnerIdentityPin)
+		pools := make(map[string]activeBrokerPoolEvidence)
 		for _, g := range owned.Grants {
 			sc, ok := scopeByPool[g.Authority.PoolID]
 			if !ok || sc.Authority != g.Authority || sc.Host != g.Host {
 				return nil, ErrTier1NotActivated
+			}
+			if sc.StorageBackend == nativeidentity.DirStorageBackend {
+				return nil, ErrGuardedDirLifecycle
 			}
 			ow, ok := ownerByHost[g.Host]
 			if !ok {
 				return nil, ErrTier1NotActivated
 			}
 			required[ow.DomainBindingSequence] = ow
+			pools[sc.PoolID] = activeBrokerPoolEvidence{scope: sc, ownership: evidence.Pools[sc.PoolID]}
 		}
 		for seq, ow := range required {
-			if err := activeGrantOwnerCurrent(tx, s.now(), ow, ownerEvidence[seq], expectedOwnerEpochs); err != nil {
+			if err := activeGrantOwnerCurrent(tx, s.now(), ow, evidence.Owners[seq], expectedOwnerEpochs); err != nil {
 				return nil, err
 			}
 		}
 		checkedAt := s.now()
 		for seq := range required {
-			if !activeGrantOwnerFresh(tx, checkedAt, ownerEvidence[seq]) {
+			if !activeGrantOwnerFresh(tx, checkedAt, evidence.Owners[seq]) {
 				return nil, ErrNativeOwnerFence
 			}
 		}
-		grants, err := s.issueBrokerGrantsObservedTx(tx, owned, raw, hash, 100000, nil, "")
+		grants, err := s.issueBrokerGrantsObservedTx(tx, owned, raw, hash, 100000, nil, "", pools)
 		if err != nil {
 			return nil, err
 		}
@@ -381,6 +398,29 @@ func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1Writ
 		return nil, false, 0, ErrUncertain
 	}
 	return grants, replayed, seq, nil
+}
+
+// ActiveBrokerGrantEvidence carries writer-observed owner epochs and provider
+// pool ownership. The observation types are minted by their mTLS read paths.
+type ActiveBrokerGrantEvidence struct {
+	Owners map[int64]nativeidentity.OwnerEpochObservation
+	Pools  map[string]stockidentity.Observation
+}
+
+type activeBrokerPoolEvidence struct {
+	scope     Tier1ScopePin
+	ownership stockidentity.Observation
+}
+
+func (e activeBrokerPoolEvidence) matches(shared *sharedAdmission) bool {
+	if !e.ownership.Valid() || !shared.matchesTier1Scope(e.scope) {
+		return false
+	}
+	profile := shared.profiles[e.scope.PoolID]
+	facts := e.ownership.Facts()
+	return e.ownership.ControllerID() == e.scope.Authority.Controller && e.ownership.SourceIdentity() == profile.SourceIdentity &&
+		facts.Pool == e.scope.PoolID && facts.Repository == e.scope.RepositoryID && facts.Provider == e.scope.Authority.ProviderName &&
+		facts.Fingerprint() == profile.PoolFingerprint
 }
 
 // ActiveRetireBrokerGrant retires one expired or superseded unused broker grant
@@ -445,7 +485,7 @@ func (s *SQLiteStore) ActiveRetireBrokerGrant(ctx context.Context, env Tier1Writ
 // ActiveAdmitStockProviderPlacement consumes an issued grant and records the
 // reservation, execution plan, and stock-provider origin atomically inside ONE
 // BEGIN IMMEDIATE transaction on the canonical active v33 ledger.
-func (s *SQLiteStore) ActiveAdmitStockProviderPlacement(ctx context.Context, env Tier1WriterEnvelope, request PlacementRequest, authority StockProviderAuthority, commandDigest string) (ExecutionPlan, bool, int64, error) {
+func (s *SQLiteStore) ActiveAdmitStockProviderPlacement(ctx context.Context, env Tier1WriterEnvelope, request PlacementRequest, authority StockProviderAuthority, commandDigest string, pressure ...*Tier1PlacementPressure) (ExecutionPlan, bool, int64, error) {
 	if env.Role != Tier1RoleGateway {
 		return ExecutionPlan{}, false, 0, ErrTier1WriterAuthority
 	}
@@ -454,7 +494,7 @@ func (s *SQLiteStore) ActiveAdmitStockProviderPlacement(ctx context.Context, env
 		return ExecutionPlan{}, false, 0, ErrStockProviderOrigin
 	}
 	env.OpKind = "admit_stock_placement"
-	respBytes, replayed, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, _ Tier1WriterAuthorityState) ([]byte, error) {
+	respBytes, replayed, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error) {
 		matchedScope := false
 		for _, sc := range act.Spec.Scopes {
 			if sc.PoolID == request.Pool && sc.Authority == authority {
@@ -465,6 +505,12 @@ func (s *SQLiteStore) ActiveAdmitStockProviderPlacement(ctx context.Context, env
 		if !matchedScope {
 			return nil, ErrTier1NotActivated
 		}
+		if act.Spec.GuardsDirPool(request.Pool) {
+			return nil, ErrGuardedDirLifecycle
+		}
+		if err := checkTier1PlacementPressureTx(tx, act, auth, authority, s.now, pressure); err != nil {
+			return nil, err
+		}
 		plan, outcome, txErr := s.admitPlacementTx(tx, request, &origin)
 		if txErr != nil {
 			return nil, txErr
@@ -473,6 +519,8 @@ func (s *SQLiteStore) ActiveAdmitStockProviderPlacement(ctx context.Context, env
 			return nil, outcome
 		}
 		return json.Marshal(plan)
+	}, func() error {
+		return checkTier1PlacementPressureFresh(s.now(), pressure)
 	})
 	if err != nil {
 		return ExecutionPlan{}, false, 0, err
@@ -772,6 +820,10 @@ func (s *SQLiteStore) InspectActiveTier1Status(ctx context.Context) (Tier1Active
 			if used, ok := g.Charged(allocated); ok {
 				out.GroupCharged[g.ID] = used.Runners
 			}
+		}
+		out.GuardedDirPools, err = readGuardedDirPoolStatus(tx, act.Spec, allocated, out.GroupCharged)
+		if err != nil {
+			return err
 		}
 		var h Tier1HandoverReceipt
 		if err := tx.QueryRow(

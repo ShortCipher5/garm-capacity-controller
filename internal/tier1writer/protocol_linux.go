@@ -50,6 +50,10 @@ type MutationHeader struct {
 	Generation  uint64 `json:"generation"`
 }
 
+func (h MutationHeader) writerGeneration() uint64 { return h.Generation }
+
+const expectedWriterLineageHeader = "X-Garm-Tier1-Expected-Lineage"
+
 type MutationReceipt struct {
 	OperationID   string `json:"operation_id"`
 	Generation    uint64 `json:"generation"`
@@ -97,11 +101,13 @@ type ObserveCapDenialRequest struct {
 	DecisionAuditSequence  int64                     `json:"decision_audit_sequence"`
 	ExpectedPolicyRevision int64                     `json:"expected_policy_revision"`
 	ExpectedChargedRunner  string                    `json:"expected_charged_runner"`
+	ExpectedLineageID      string                    `json:"expected_lineage_id,omitempty"`
 }
 
 type ObserveCapDenialResponse struct {
 	Denied      bool                                        `json:"denied"`
 	Observation admission.SharedGroupCapReadOnlyObservation `json:"observation"`
+	LineageID   string                                      `json:"lineage_id,omitempty"`
 }
 
 type StockAdmitRequest struct {

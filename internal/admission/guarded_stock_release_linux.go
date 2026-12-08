@@ -82,6 +82,7 @@ func (s *SQLiteStore) ReleaseGuardedOriginalStockRunner(ctx context.Context, aut
 
 	var out GuardedStockReleaseResult
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		var activation Tier1ActivationRecord
 		var activeAuthority Tier1WriterAuthorityState
 		if s.ActiveTier1WriterBound() {
 			// The proof was fetched outside SQLite. Check the pinned writer's
@@ -90,11 +91,11 @@ func (s *SQLiteStore) ReleaseGuardedOriginalStockRunner(ctx context.Context, aut
 			if s.WriterAuthorityID() == "" {
 				return ErrTier1WriterAuthority
 			}
-			_, current, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
+			var err error
+			activation, activeAuthority, err = s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
 			if err != nil {
 				return err
 			}
-			activeAuthority = current
 		} else if !s.preparedGuardedTier1ForStore(tx) {
 			return ErrStockRelease
 		}
@@ -217,6 +218,23 @@ func (s *SQLiteStore) ReleaseGuardedOriginalStockRunner(ctx context.Context, aut
 		}
 		if wantGroup != "" && groupID != wantGroup {
 			return ErrStockRelease
+		}
+		if s.ActiveTier1WriterBound() {
+			shared, err := readSharedAdmission(tx, policy, Allocations{})
+			if err != nil {
+				return ErrStockRelease
+			}
+			approved := false
+			for _, scope := range activation.Spec.Scopes {
+				if scope.Authority == authority && scope.Host == physical.Host && scope.GroupID == groupID &&
+					shared.matchesTier1Scope(scope) && shared.profiles[scope.PoolID].SourceIdentity == physical.StockSourceIdentity {
+					approved = true
+					break
+				}
+			}
+			if !approved {
+				return ErrStockRelease
+			}
 		}
 
 		reservations, err := sqliteReservations(tx)
@@ -374,14 +392,32 @@ func (s *SQLiteStore) LookupGuardedOriginalStockRelease(ctx context.Context, aut
 			return ErrStockRelease
 		}
 		var ev guardedStockReleaseEvidence
-		if json.Unmarshal(raw, &ev) != nil || ev.Version != "guarded-stock-release/v1" ||
+		if evidenceDigest(raw) != rel.AbsenceDigest || json.Unmarshal(raw, &ev) != nil || ev.Version != "guarded-stock-release/v1" ||
 			ev.Handle != handle.String() || ev.RequestKey != physical.RequestKey ||
-			ev.PermitID != physical.PermitID || ev.OwnerIncarnation != physical.OwnerIncarnation ||
+			ev.PermitID != physical.PermitID || ev.OwnerIncarnation != physical.OwnerIncarnation || ev.OwnerScopeSHA256 != physical.OwnerScopeSHA256 ||
 			ev.ResourceID != physical.ResourceID || ev.Generation != physical.Generation ||
 			ev.StorageBackend != "zfs" || ev.Dataset != physical.Dataset ||
 			ev.DatasetGUID != physical.DatasetGUID || ev.PIDNamespaceIno != physical.PIDNamespaceInode ||
 			ev.CgroupIno != physical.CgroupInode {
 			return ErrStockRelease
+		}
+		plan, err := executionPlanRecord(tx, physical.RequestKey)
+		if err != nil || rel.Request != plan.Request || plan.Request.Host != physical.Host || plan.Request.Pool != authority.PoolID {
+			return ErrStockRelease
+		}
+		if s.ActiveTier1WriterBound() {
+			var proofDigest, operationID, payload, payloadHash string
+			var seq, generation int64
+			err := tx.QueryRow(`SELECT proof_digest,operation_id,payload,payload_hash,record_sequence,writer_generation
+ FROM tier1_active_releases WHERE handle=? AND request_key=? AND permit_id=? AND owner_incarnation=? AND owner_scope_sha256=? AND group_id=?`,
+				handle.String(), physical.RequestKey, physical.PermitID, physical.OwnerIncarnation, physical.OwnerScopeSHA256, ev.GroupID).
+				Scan(&proofDigest, &operationID, &payload, &payloadHash, &seq, &generation)
+			if err != nil || generation < 1 || proofDigest != rel.AbsenceDigest ||
+				operationID != evidenceDigest([]byte("tier1-active-release-op/v1\x00"+physical.RequestKey+"\x00"+proofDigest)) ||
+				payloadHash != evidenceDigest([]byte("tier1-active-release/v1\x00"+handle.String()+"\x00"+payload)) ||
+				!nativeAuditMatches(tx, seq, guardedStockReleaseAudit, physical.RequestKey) {
+				return ErrStockRelease
+			}
 		}
 		found = true
 		out = GuardedStockReleaseResult{

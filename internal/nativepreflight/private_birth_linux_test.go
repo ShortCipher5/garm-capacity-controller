@@ -14,6 +14,7 @@ import (
 )
 
 func TestFreshPrivateBirthRefusesOccupiedOrAmbiguousPaths(t *testing.T) {
+	mountName := filepath.Base(nativezfs.ArtifactMount)
 	for _, tc := range []struct {
 		name, occupied, ambiguous, reason string
 		openErr                           string
@@ -22,11 +23,11 @@ func TestFreshPrivateBirthRefusesOccupiedOrAmbiguousPaths(t *testing.T) {
 		{"unconsumed private paths", "", "", "fresh_birth_paths_observed", "", []int{91, 90}},
 		{"lost acknowledgement attempt", "attempt.json", "", "prior_birth_state_present", "", []int{90}},
 		{"completion without attempt", "complete.json", "", "prior_birth_state_present", "", []int{90}},
-		{"existing mount path", "garm-ctl", "", "artifact_mount_path_occupied", "", []int{91, 90}},
+		{"existing mount path", mountName, "", "artifact_mount_path_occupied", "", []int{91, 90}},
 		{"unseen registry", "", "", "private_birth_registry_unavailable", nativezfs.ArtifactRegistry, nil},
 		{"unseen mount parent", "", "", "private_birth_paths_unavailable", filepath.Dir(nativezfs.ArtifactMount), []int{90}},
 		{"ambiguous registry entry", "", "attempt.json", "private_birth_paths_unavailable", "", []int{90}},
-		{"ambiguous mount path", "", "garm-ctl", "private_birth_paths_unavailable", "", []int{91, 90}},
+		{"ambiguous mount path", "", mountName, "private_birth_paths_unavailable", "", []int{91, 90}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var closed []int

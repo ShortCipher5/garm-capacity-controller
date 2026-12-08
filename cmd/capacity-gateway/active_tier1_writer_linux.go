@@ -23,17 +23,22 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 )
 
+var errInstalledTier1Custody = errors.New("installed Tier 1 scaling disabled: independently pinned owner write-attempt custody is unavailable")
+
 // activeTier1WriterConfiguration configures cmd/capacity-gateway to operate as
 // a stateless mTLS 1.3 RPC client of the separately operated
 // capacity-tier1-writer service. It is strictly default-off and requires
 // --allow-experimental-active-tier1-writer.
 type activeTier1WriterConfiguration struct {
-	Endpoint                string               `json:"endpoint"`
-	ServerLeafFingerprint   string               `json:"server_leaf_fingerprint"`
-	ExpectedLineageID       string               `json:"expected_lineage_id,omitempty"`
-	ExpectedQualificationID string               `json:"expected_qualification_id,omitempty"`
-	GatewayTLS              securefiles.TLSFiles `json:"gateway_tls"`
-	AllocatorTLS            securefiles.TLSFiles `json:"allocator_tls"`
+	GuardedDirIntents       map[string]string                `json:"guarded_dir_intents,omitempty"`
+	PressureAdvisory        *allocatorPressureAdvisoryConfig `json:"tier3_pressure,omitempty"`
+	Endpoint                string                           `json:"endpoint"`
+	ServerLeafFingerprint   string                           `json:"server_leaf_fingerprint"`
+	ExpectedLineageID       string                           `json:"expected_lineage_id"`
+	ExpectedQualificationID string                           `json:"expected_qualification_id"`
+	ExpectedGeneration      uint64                           `json:"expected_generation"`
+	GatewayTLS              securefiles.TLSFiles             `json:"gateway_tls"`
+	AllocatorTLS            securefiles.TLSFiles             `json:"allocator_tls"`
 }
 
 func isLowerHex32(s string) bool {
@@ -66,7 +71,7 @@ func validateActiveTier1WriterConfig(c configuration, provision bool) error {
 		return nil
 	}
 	w := c.ActiveTier1Writer
-	if w == nil || provision {
+	if w == nil || provision || (w.PressureAdvisory != nil) != c.EnableTier3PressureAdvisory {
 		return gatewayrpc.ErrConfiguration
 	}
 	// Never mix active Tier 1 writer mode with local writable ledgers, offline
@@ -77,7 +82,7 @@ func validateActiveTier1WriterConfig(c configuration, provision bool) error {
 		c.Retirement != nil || c.EnableRetirement ||
 		c.JobObserver != nil || c.EnableJobObserver ||
 		c.AllocatorAdvisory != nil || c.Admin != nil ||
-		c.EnableCIHealth || c.EnableCIHealthHistory || c.EnableCIHealthUsage ||
+		c.EnableCIHealth || c.EnableCIHealthHistory || c.EnableCIHealthUsage || c.EnableInstalledProviderJobUsage ||
 		c.EnableRemoteRunnerDisk || c.DemandObserverConfigFile != "" {
 		return gatewayrpc.ErrConfiguration
 	}
@@ -97,7 +102,7 @@ func validateActiveTier1WriterConfig(c configuration, provision bool) error {
 	if !isLowerHex32(w.ServerLeafFingerprint) {
 		return gatewayrpc.ErrConfiguration
 	}
-	if w.ExpectedLineageID != "" && !isLowerHex32(w.ExpectedLineageID) {
+	if !isLowerHex32(w.ExpectedLineageID) || !isLowerHex32(w.ExpectedQualificationID) || w.ExpectedGeneration == 0 {
 		return gatewayrpc.ErrConfiguration
 	}
 	if validateStockProviderScopes(c) != nil {
@@ -110,7 +115,21 @@ func validateActiveTier1WriterConfig(c configuration, provision bool) error {
 		}
 		seenPools[s.PoolID] = true
 	}
+	for pool, path := range w.GuardedDirIntents {
+		if !seenPools[pool] || !validDirIntentPath(path) {
+			return gatewayrpc.ErrConfiguration
+		}
+	}
 	return nil
+}
+
+func (w activeTier1WriterConfiguration) clientConfig() tier1writer.ClientConfig {
+	return tier1writer.ClientConfig{
+		Endpoint:              w.Endpoint,
+		ServerLeafFingerprint: w.ServerLeafFingerprint,
+		ExpectedLineageID:     w.ExpectedLineageID,
+		ExpectedGeneration:    w.ExpectedGeneration,
+	}
 }
 
 func loadAndVerifyActiveTier1WriterTLS(c configuration) (serverTLS, gatewayTLS, allocatorTLS *tls.Config, reserved []string, err error) {
@@ -187,20 +206,13 @@ func checkActiveTier1WriterStaticConfig(c configuration, provision bool) error {
 	if _, err := gatewayrpc.ServerTLS(serverTLS.Certificates[0], serverTLS.RootCAs); err != nil {
 		return err
 	}
-	gwClient, err := tier1writer.NewClient(tier1writer.ClientConfig{
-		Endpoint:              c.ActiveTier1Writer.Endpoint,
-		ServerLeafFingerprint: c.ActiveTier1Writer.ServerLeafFingerprint,
-		ExpectedLineageID:     c.ActiveTier1Writer.ExpectedLineageID,
-	}, gatewayTLS)
+	clientCfg := c.ActiveTier1Writer.clientConfig()
+	gwClient, err := tier1writer.NewClient(clientCfg, gatewayTLS)
 	if err != nil {
 		return err
 	}
 	gwClient.Close()
-	allocClient, err := tier1writer.NewClient(tier1writer.ClientConfig{
-		Endpoint:              c.ActiveTier1Writer.Endpoint,
-		ServerLeafFingerprint: c.ActiveTier1Writer.ServerLeafFingerprint,
-		ExpectedLineageID:     c.ActiveTier1Writer.ExpectedLineageID,
-	}, allocatorTLS)
+	allocClient, err := tier1writer.NewClient(clientCfg, allocatorTLS)
 	if err != nil {
 		return err
 	}
@@ -211,6 +223,13 @@ func checkActiveTier1WriterStaticConfig(c configuration, provision bool) error {
 	}
 	if demandSource != nil {
 		demandSource.Close()
+	}
+	if c.ActiveTier1Writer.PressureAdvisory != nil {
+		_, closeClient, err := buildActivePressureVeto(*c.ActiveTier1Writer.PressureAdvisory, clientCfg.ExpectedLineageID)
+		if err != nil {
+			return err
+		}
+		closeClient()
 	}
 	return nil
 }
@@ -243,11 +262,7 @@ func serveActiveTier1Writer(ctx context.Context, config configuration, provision
 		return err
 	}
 	wCfg := config.ActiveTier1Writer
-	clientCfg := tier1writer.ClientConfig{
-		Endpoint:              wCfg.Endpoint,
-		ServerLeafFingerprint: wCfg.ServerLeafFingerprint,
-		ExpectedLineageID:     wCfg.ExpectedLineageID,
-	}
+	clientCfg := wCfg.clientConfig()
 	gwClient, err := tier1writer.NewClient(clientCfg, gatewayTLS)
 	if err != nil {
 		return err
@@ -264,17 +279,20 @@ func serveActiveTier1Writer(ctx context.Context, config configuration, provision
 	// generation, lineage, controller binding, or qualification is unavailable.
 	checkCtx, cancelCheck := context.WithTimeout(ctx, 15*time.Second)
 	defer cancelCheck()
-	gwStatus, err := gwClient.Status(checkCtx)
-	if err != nil || !gwStatus.Activated || gwStatus.Fenced || gwStatus.HandoverPending ||
-		gwStatus.Generation < 1 || gwStatus.ControllerID != config.Controller || gwStatus.QualificationID == "" {
-		return tier1writer.ErrUnavailable
-	}
-	if wCfg.ExpectedQualificationID != "" && gwStatus.QualificationID != wCfg.ExpectedQualificationID {
-		return tier1writer.ErrConflict
-	}
-	allocStatus, err := allocClient.Status(checkCtx)
-	if err != nil || !allocStatus.Activated || allocStatus.Generation != gwStatus.Generation || allocStatus.LineageID != gwStatus.LineageID {
-		return tier1writer.ErrUnavailable
+	for _, client := range []*tier1writer.Client{gwClient, allocClient} {
+		status, err := client.InstalledStatus(checkCtx)
+		if err != nil {
+			return err
+		}
+		if !status.Activated || status.Fenced || status.HandoverPending {
+			return tier1writer.ErrUnavailable
+		}
+		if status.ControllerID != config.Controller || status.QualificationID != wCfg.ExpectedQualificationID {
+			return tier1writer.ErrConflict
+		}
+		if !status.RetirementCustodyReady {
+			return errInstalledTier1Custody
+		}
 	}
 
 	authorities := make([]admission.StockProviderAuthority, 0, len(config.StockProviderScopes))
@@ -304,17 +322,32 @@ func serveActiveTier1Writer(ctx context.Context, config configuration, provision
 	}
 	defer demandSource.Close()
 
-	allocatorSvc, err := brokerinput.NewActiveService(
+	var veto brokerinput.ActivePlacementVeto
+	if wCfg.PressureAdvisory != nil {
+		var closePressure func()
+		veto, closePressure, err = buildActivePressureVeto(*wCfg.PressureAdvisory, wCfg.ExpectedLineageID)
+		if err != nil {
+			return err
+		}
+		defer closePressure()
+	}
+	allocatorSvc, err := brokerinput.NewActiveServiceWithPlacementVeto(
 		allocClient,
 		demandSource,
 		capacitybroker.Options{MaxAge: time.Minute, MaxAssignments: 1000},
 		time.Duration(config.AllocatorLoop.GrantTTLSeconds)*time.Second,
 		time.Duration(config.AllocatorLoop.IntervalSeconds)*time.Second,
+		veto,
 	)
 	if err != nil {
 		return err
 	}
 
+	if len(wCfg.GuardedDirIntents) != 0 {
+		if err := allocatorSvc.AttachGrantIssuer(guardedDirAllocator(allocClient, wCfg.GuardedDirIntents)); err != nil {
+			return err
+		}
+	}
 	tlsConfig, err := gatewayrpc.ServerTLS(serverCreds.Certificates[0], serverCreds.RootCAs)
 	if err != nil {
 		return err

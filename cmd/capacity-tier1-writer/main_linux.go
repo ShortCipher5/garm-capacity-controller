@@ -7,14 +7,15 @@
 //
 // Activation is strictly default-off: serving requires an explicit
 // --allow-experimental-tier1-writer opt-in against an already migrated and
-// explicitly activated canonical v33 ledger. It never auto-initializes, never
-// promotes backups, and never falls back to offline ledgers.
+// explicitly activated canonical v33 ledger. Installed serving also requires
+// fresh proof of independently pinned owner write-attempt custody.
 package main
 
 import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontrol"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontroller"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
@@ -43,8 +45,11 @@ import (
 )
 
 var (
-	errOptInRequired = errors.New("tier1 writer serving is default-off; pass --allow-experimental-tier1-writer explicitly")
-	errConfig        = errors.New("invalid tier1 writer configuration")
+	errOptInRequired       = errors.New("tier1 writer serving is default-off; pass --allow-experimental-tier1-writer explicitly")
+	errConfig              = errors.New("invalid tier1 writer configuration")
+	errGuardedOwnerCustody = errors.New("installed Tier 1 scaling disabled: independently pinned owner write-attempt custody is unavailable")
+	errGuardedOwnerEpoch   = errors.New("installed Tier 1 scaling disabled: the exact enrolled owner incarnation and scope are required")
+	errGuardedZFS          = errors.New("installed Tier 1 scaling disabled: the exact owner policy must enroll a ZFS dataset for each guarded pool")
 )
 
 type writerGarmConfig struct {
@@ -61,6 +66,8 @@ type writerHostConfig struct {
 	OwnerTLS              securefiles.TLSFiles `json:"owner_tls"`
 	OwnerClientLeaf       string               `json:"owner_client_leaf"`
 	OwnerServerLeaf       string               `json:"owner_server_leaf"`
+	ExpectedOwnerEpoch    string               `json:"expected_owner_epoch"`
+	ExpectedOwnerScope    string               `json:"expected_owner_scope"`
 }
 
 type writerPoolConfig struct {
@@ -72,13 +79,23 @@ type writerPoolConfig struct {
 }
 
 type writerServeConfig struct {
-	Listen       string                      `json:"listen"`
-	Controller   string                      `json:"controller"`
-	Database     string                      `json:"database"`
-	IdentityFile string                      `json:"identity_file"`
-	ServerTLS    securefiles.TLSFiles        `json:"server_tls"`
-	Garm         writerGarmConfig            `json:"garm"`
-	Pools        map[string]writerPoolConfig `json:"pools"`
+	siteAssignments          bool
+	jobUsageEnabled          bool
+	pressureAdmissionEnabled bool
+	guardedDirEnabled        bool
+	GuardedDir               []writerGuardedDirConfig                   `json:"guarded_dir,omitempty"`
+	GuardedDirJobs           *writerJobLifecycleConfig                  `json:"guarded_dir_jobs,omitempty"`
+	PressureAdmission        *writerPressureAdmissionConfig             `json:"tier3_pressure,omitempty"`
+	JobLifecycle             *writerJobLifecycleConfig                  `json:"job_lifecycle,omitempty"`
+	JobUsage                 *writerJobUsageConfig                      `json:"job_usage,omitempty"`
+	Listen                   string                                     `json:"listen"`
+	Controller               string                                     `json:"controller"`
+	Database                 string                                     `json:"database"`
+	IdentityFile             string                                     `json:"identity_file"`
+	ServerTLS                securefiles.TLSFiles                       `json:"server_tls"`
+	Garm                     writerGarmConfig                           `json:"garm"`
+	Pools                    map[string]writerPoolConfig                `json:"pools"`
+	RetirementReaders        map[string]installedRetirementReaderConfig `json:"retirement_readers,omitempty"`
 }
 
 type writerOperatorConfig struct {
@@ -134,7 +151,19 @@ func validateListenAddr(addr string) error {
 }
 
 func validateServeConfig(cfg writerServeConfig) error {
-	if validateListenAddr(cfg.Listen) != nil {
+	if cfg.guardedDirEnabled != (len(cfg.GuardedDir) != 0) || len(cfg.GuardedDir) > 512 {
+		return errConfig
+	}
+	if cfg.GuardedDirJobs != nil && (!cfg.guardedDirEnabled || !cfg.GuardedDirJobs.valid()) {
+		return errWriterJobLifecycle
+	}
+	for _, dir := range cfg.GuardedDir {
+		if !dir.Route.Valid() || dir.Route.Allocation.Controller != cfg.Controller || cfg.Pools[dir.Route.Allocation.GARMPoolID].ProviderName != "" {
+			return errConfig
+		}
+	}
+
+	if validateListenAddr(cfg.Listen) != nil || cfg.pressureAdmissionEnabled != (cfg.PressureAdmission != nil) || cfg.jobUsageEnabled != (cfg.JobUsage != nil) || cfg.JobUsage != nil && !cfg.JobUsage.withLifecycle(cfg.JobLifecycle).valid() {
 		return errConfig
 	}
 	if cfg.Controller == "" || strings.ContainsRune(cfg.Controller, 0) || cfg.Database == "" || cfg.IdentityFile == "" {
@@ -143,8 +172,11 @@ func validateServeConfig(cfg writerServeConfig) error {
 	if !cfg.Garm.ManagedProxy || !isHex32(cfg.Garm.ProxyServerKeyPin) || cfg.Garm.Endpoint == "" {
 		return errConfig
 	}
-	if len(cfg.Pools) == 0 {
+	if len(cfg.Pools) == 0 && !cfg.guardedDirEnabled {
 		return errConfig
+	}
+	if len(cfg.Pools) == 0 && (cfg.JobLifecycle != nil || cfg.JobUsage != nil) {
+		return errWriterJobLifecycle
 	}
 	for poolID, pool := range cfg.Pools {
 		if poolID == "" || pool.ProviderName == "" || !isHex32(pool.ClientFingerprint) || pool.MetadataURL == "" || pool.GitHubURL == "" || len(pool.Hosts) == 0 {
@@ -158,12 +190,19 @@ func validateServeConfig(cfg writerServeConfig) error {
 			if err != nil || !policy.Protected() || policy.Controller() != cfg.Controller || policy.Host() != host {
 				return errConfig
 			}
+			if !isHex32(hc.ExpectedOwnerEpoch) || !isHex32(hc.ExpectedOwnerScope) ||
+				hc.ExpectedOwnerEpoch == strings.Repeat("0", 64) || hc.ExpectedOwnerScope == strings.Repeat("0", 64) {
+				return errGuardedOwnerEpoch
+			}
+			if hc.Policy.Pools[poolID].ZFSDataset == "" {
+				return errGuardedZFS
+			}
 		}
 	}
 	return nil
 }
 
-func buildActiveNativeStock(ctx context.Context, srv *tier1writer.Server, cfg writerServeConfig) (*gateway.NativeStock, func(), error) {
+func buildActiveNativeStock(ctx context.Context, srv *tier1writer.Server, cfg writerServeConfig, serverTLS *tls.Config) (*gateway.NativeStock, func(), error) {
 	noop := func() {}
 	store := srv.Store()
 	if store == nil || !store.ActiveTier1WriterBound() {
@@ -185,6 +224,24 @@ func buildActiveNativeStock(ctx context.Context, srv *tier1writer.Server, cfg wr
 	for _, ow := range act.Spec.Owners {
 		activatedOwners[ow.Host] = ow
 	}
+	zfsHosts := map[string]bool{}
+	for _, pool := range cfg.Pools {
+		for host := range pool.Hosts {
+			zfsHosts[host] = true
+		}
+	}
+	expectedReaders := len(activatedOwners)
+	if cfg.guardedDirEnabled {
+		expectedReaders = len(zfsHosts)
+	}
+	if expectedReaders != len(cfg.RetirementReaders) {
+		return nil, noop, errGuardedOwnerCustody
+	}
+	for host := range cfg.RetirementReaders {
+		if _, ok := activatedOwners[host]; !ok || cfg.guardedDirEnabled && !zfsHosts[host] {
+			return nil, noop, errGuardedOwnerCustody
+		}
+	}
 
 	garmTrust, err := securefiles.LoadTLS(cfg.Garm.TLS)
 	if err != nil {
@@ -201,7 +258,7 @@ func buildActiveNativeStock(ctx context.Context, srv *tier1writer.Server, cfg wr
 	pools := make(map[string]gateway.NativeStockPool, len(cfg.Pools))
 	for poolID, poolCfg := range cfg.Pools {
 		scope, ok := activatedScopes[poolID]
-		if !ok || scope.Authority.Controller != cfg.Controller || scope.Authority.PoolID != poolID ||
+		if !ok || act.Spec.GuardsDirPool(poolID) || scope.Authority.Controller != cfg.Controller || scope.Authority.PoolID != poolID ||
 			scope.Authority.ProviderName != poolCfg.ProviderName || scope.Authority.ClientFingerprint != poolCfg.ClientFingerprint {
 			cleanup()
 			return nil, noop, admission.ErrTier1WriterAuthority
@@ -244,18 +301,31 @@ func buildActiveNativeStock(ctx context.Context, srv *tier1writer.Server, cfg wr
 				cleanup()
 				return nil, noop, err
 			}
+			retirementCfg := cfg.RetirementReaders[host]
+			retirement, err := installedRetirementReader(retirementCfg, hc, ownerCreds, serverTLS, garmTrust)
+			if err != nil {
+				cleanup()
+				return nil, noop, err
+			}
 			hostCfgs[host] = nativecontroller.Configuration{
+				RetirementCustody: retirement,
+				RetirementArmed: &nativecontrol.RetirementArmedExpectation{
+					Binding: retirementCfg.Binding, OwnerSPKISHA256: retirementCfg.OwnerSPKI,
+					CustodianSPKISHA256: retirementCfg.CustodianSPKI, CustodianEndpoint: retirementCfg.Endpoint,
+				},
 				Store:                 store,
 				Policy:                policy,
 				DomainBindingSequence: hc.DomainBindingSequence,
 				RequireOwnerEpoch:     true,
 				Owner: nativeidentity.Configuration{
-					Endpoint:        hc.OwnerEndpoint,
-					TLS:             ownerCreds,
-					DomainID:        policy.DomainID(),
-					PolicyDigest:    policy.Digest(),
-					OwnerClientLeaf: hc.OwnerClientLeaf,
-					OwnerServerLeaf: hc.OwnerServerLeaf,
+					Endpoint:           hc.OwnerEndpoint,
+					TLS:                ownerCreds,
+					DomainID:           policy.DomainID(),
+					PolicyDigest:       policy.Digest(),
+					OwnerClientLeaf:    hc.OwnerClientLeaf,
+					OwnerServerLeaf:    hc.OwnerServerLeaf,
+					ExpectedOwnerEpoch: hc.ExpectedOwnerEpoch,
+					ExpectedOwnerScope: hc.ExpectedOwnerScope,
 				},
 			}
 		}
@@ -266,9 +336,12 @@ func buildActiveNativeStock(ctx context.Context, srv *tier1writer.Server, cfg wr
 		}
 	}
 
-	ns, err := gateway.NewActiveGuardedNativeStock(ctx, store, cfg.Controller, pools)
+	ns, err := gateway.NewInstalledActiveGuardedNativeStock(ctx, store, cfg.Controller, pools)
 	if err != nil {
 		cleanup()
+		if errors.Is(err, gateway.ErrInstalledRetirementCustody) {
+			return nil, noop, errGuardedOwnerCustody
+		}
 		return nil, noop, err
 	}
 	return ns, cleanup, nil
@@ -283,6 +356,17 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 	if !ok || (!addr.IP.IsLoopback() && !addr.IP.IsPrivate()) {
 		return errConfig
 	}
+	if err := validateInstalledRetirementReaderConfig(cfg); err != nil {
+		return err
+	}
+	var lifecycle writerJobLifecycleConfig
+	if len(cfg.Pools) > 0 {
+		var err error
+		lifecycle, err = configuredWriterJobLifecycle(cfg)
+		if err != nil {
+			return err
+		}
+	}
 	serverTLS, err := securefiles.LoadTLS(cfg.ServerTLS)
 	if err != nil {
 		return err
@@ -296,15 +380,73 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 		return err
 	}
 	defer srv.Close()
-
-	ns, cleanupStock, err := buildActiveNativeStock(ctx, srv, cfg)
-	if err != nil {
-		return err
+	if len(cfg.Pools) == 0 {
+		active, _, err := srv.Store().LookupTier1Activation(ctx)
+		if err != nil {
+			return err
+		}
+		for _, scope := range active.Spec.Scopes {
+			if !active.Spec.GuardsDirPool(scope.PoolID) {
+				return errWriterJobLifecycle
+			}
+		}
 	}
-	defer cleanupStock()
 
-	if err := srv.AttachActiveNativeStock(ns); err != nil {
-		return err
+	if cfg.guardedDirEnabled {
+		if err := installGuardedDirWriter(ctx, srv, cfg.GuardedDir, cfg.Garm, cfg.Controller); err != nil {
+			return err
+		}
+	}
+	if cfg.GuardedDirJobs != nil {
+		stopJobs, err := startWriterGuardedDirJobs(ctx, srv.Store(), cfg.GuardedDir, *cfg.GuardedDirJobs)
+		if err != nil {
+			return err
+		}
+		defer stopJobs()
+	}
+	if len(cfg.Pools) > 0 {
+		ns, cleanupStock, err := buildActiveNativeStock(ctx, srv, cfg, serverTLS)
+		if err != nil {
+			return err
+		}
+		defer cleanupStock()
+		if err := srv.AttachActiveNativeStock(ns); err != nil {
+			return err
+		}
+	}
+	if cfg.siteAssignments {
+		closeAssignments, err := installSiteAssignments(ctx, srv, cfg)
+		if err != nil {
+			return err
+		}
+		defer closeAssignments()
+	}
+
+	if cfg.pressureAdmissionEnabled {
+		closePressure, err := installWriterPressureAdmission(srv, *cfg.PressureAdmission)
+		if err != nil {
+			return err
+		}
+		defer closePressure()
+	}
+
+	if cfg.jobUsageEnabled {
+		jobUsage, err := openWriterJobUsage(ctx, srv, cfg, lifecycle)
+		if err != nil {
+			return err
+		}
+		defer jobUsage.Close()
+		stopView, err := startWriterJobUsageDashboard(jobUsage, cfg.JobUsage.Dashboard)
+		if err != nil {
+			return err
+		}
+		defer stopView()
+	} else if len(cfg.Pools) > 0 {
+		stopLifecycle, err := startWriterJobLifecycle(ctx, srv, cfg, lifecycle)
+		if err != nil {
+			return err
+		}
+		defer stopLifecycle()
 	}
 
 	httpServer := &http.Server{
@@ -366,7 +508,7 @@ func printJSON(out io.Writer, v any) error {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: capacity-tier1-writer <serve|status|pause|resume|fence|prepare-handover|commit-handover> [flags]")
+		return errors.New("usage: capacity-tier1-writer <serve|status|observe-cap-denial|pause|resume|fence|prepare-handover|commit-handover> [flags]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("capacity-tier1-writer "+sub, flag.ContinueOnError)
@@ -376,6 +518,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	case "serve":
 		cfgPath := fs.String("config", "", "private writer service configuration file")
 		allow := fs.Bool("allow-experimental-tier1-writer", false, "explicitly opt in to serving the canonical active v33 Tier 1 writer")
+		guardedDir := fs.Bool("allow-experimental-guarded-dir-writer", false, "enable exact enrolled dir writer routes")
+		pressureAdmission := fs.Bool("allow-tier3-pressure-admission", false, "require fresh installed pressure clearance for new stock placements")
+		jobUsage := fs.Bool("allow-tier3-job-usage", false, "enable writer-owned exact job usage and authenticated retained history")
+		siteAssignments := fs.Bool("allow-tier3-site-assignments", false, "serve read-only verified assignments for one enrolled managed site")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -393,6 +539,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if err := gatewayrpc.Decode(bytes.NewReader(raw), &cfg); err != nil {
 			return errConfig
 		}
+		cfg.siteAssignments = *siteAssignments
+		cfg.guardedDirEnabled = *guardedDir
+		cfg.jobUsageEnabled = *jobUsage
+		cfg.pressureAdmissionEnabled = *pressureAdmission
 		if err := validateServeConfig(cfg); err != nil {
 			return err
 		}
@@ -401,6 +551,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		return serveWriterWithListener(ctx, cfg, listener)
+
+	case "observe-cap-denial":
+		return runObserveCapDenial(ctx, fs, args[1:], stdout)
 
 	case "status":
 		cfgPath := fs.String("config", "", "private operator client configuration file")
@@ -415,11 +568,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		defer client.Close()
-		st, err := client.Status(ctx)
+		st, err := client.InstalledStatus(ctx)
 		if err != nil {
 			return err
 		}
-		return printJSON(stdout, st)
+		return printJSON(stdout, struct {
+			admission.Tier1ActiveStatusReport
+			RetirementCustodyReady bool `json:"retirement_custody_ready"`
+		}{st.Tier1ActiveStatusReport, st.RetirementCustodyReady})
 
 	case "pause", "resume":
 		cfgPath := fs.String("config", "", "private operator client configuration file")

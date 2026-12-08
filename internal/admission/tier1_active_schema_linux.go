@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
 
@@ -216,6 +217,15 @@ type Tier1ScopePin struct {
 	PoolID       string                 `json:"pool_id"`
 	Host         string                 `json:"host"`
 	Authority    StockProviderAuthority `json:"authority"`
+	// An omitted backend preserves the original ZFS activation encoding.
+	StorageBackend string `json:"storage_backend,omitempty"`
+}
+
+// GuardsDirPool reports the backend sealed in the canonical activation.
+func (a Tier1ActivationSpec) GuardsDirPool(pool string) bool {
+	return slices.ContainsFunc(a.Scopes, func(scope Tier1ScopePin) bool {
+		return scope.PoolID == pool && scope.StorageBackend == nativeidentity.DirStorageBackend
+	})
 }
 
 // Tier1ActivationSpec is the explicit opt-in activation document binding the
@@ -312,7 +322,8 @@ func ValidateTier1ActivationSpec(spec Tier1ActivationSpec) error {
 	for _, sc := range spec.Scopes {
 		if !bindingName(sc.GroupID) || !bindingName(sc.RepositoryID) || !bindingName(sc.PoolID) || !bindingName(sc.Host) ||
 			sc.Authority.Controller != spec.ControllerID || sc.Authority.PoolID != sc.PoolID ||
-			!bindingName(sc.Authority.ProviderName) || !nonZeroDigest(sc.Authority.ClientFingerprint) {
+			!bindingName(sc.Authority.ProviderName) || !nonZeroDigest(sc.Authority.ClientFingerprint) ||
+			sc.StorageBackend != "" && sc.StorageBackend != nativeidentity.DirStorageBackend {
 			return ErrTier1NotActivated
 		}
 		if _, hostOK := ownersByHost[sc.Host]; !hostOK {
@@ -871,6 +882,10 @@ func ActivateTier1ActiveLedger(ctx context.Context, path, identityPath string, s
 		for _, sc := range spec.Scopes {
 			poolCfg, ok := config.Pools[sc.PoolID]
 			if !ok || !slices.Contains(poolCfg.Hosts, sc.Host) {
+				return ErrTier1NotActivated
+			}
+			isDirDaemon := hostBindings[sc.Host].ServerVersion == nativeidentity.DirIncusVersion
+			if isDirDaemon != (sc.StorageBackend == nativeidentity.DirStorageBackend) {
 				return ErrTier1NotActivated
 			}
 			prof, ok := profiles[sc.PoolID]

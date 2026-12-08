@@ -86,20 +86,21 @@ type DiscoveryUtilization struct {
 // include physical_capacity_scope_unqualified: no discovery observation is
 // physical-hardware, whole-project, parent-quota or capacity qualification.
 type DiscoveryResult struct {
-	ConnectionRevision int64                      `json:"connection_revision,omitempty"`
-	Proposal           *BudgetProposal            `json:"proposal,omitempty"`
-	Review             *admission.DiscoveryReview `json:"review,omitempty"`
-	ReviewExpiresAt    *time.Time                 `json:"review_expires_at,omitempty"`
-	Profile            string                     `json:"profile_id"`
-	ObservedAt         time.Time                  `json:"observed_at"`
-	Identity           DiscoveryIdentity          `json:"identity"`
-	Totals             *DiscoveryTotals           `json:"totals,omitempty"`
-	Guests             []GuestView                `json:"guests"`
-	Utilization        *DiscoveryUtilization      `json:"utilization,omitempty"`
-	SuggestedBudget    admission.Resources        `json:"suggested_budget"`
-	Warnings           []string                   `json:"warnings"`
-	Blockers           []string                   `json:"blockers"`
-	origin             incusapi.DiscoveryOriginProof
+	ConnectedEnrollmentCapability *incusapi.ConnectedEnrollmentCapability `json:"connected_enrollment_capability,omitempty"`
+	ConnectionRevision            int64                                   `json:"connection_revision,omitempty"`
+	Proposal                      *BudgetProposal                         `json:"proposal,omitempty"`
+	Review                        *admission.DiscoveryReview              `json:"review,omitempty"`
+	ReviewExpiresAt               *time.Time                              `json:"review_expires_at,omitempty"`
+	Profile                       string                                  `json:"profile_id"`
+	ObservedAt                    time.Time                               `json:"observed_at"`
+	Identity                      DiscoveryIdentity                       `json:"identity"`
+	Totals                        *DiscoveryTotals                        `json:"totals,omitempty"`
+	Guests                        []GuestView                             `json:"guests"`
+	Utilization                   *DiscoveryUtilization                   `json:"utilization,omitempty"`
+	SuggestedBudget               admission.Resources                     `json:"suggested_budget"`
+	Warnings                      []string                                `json:"warnings"`
+	Blockers                      []string                                `json:"blockers"`
+	origin                        incusapi.DiscoveryOriginProof
 }
 
 func (r DiscoveryResult) ConnectionOrigin() incusapi.DiscoveryOriginProof { return r.origin }
@@ -176,8 +177,21 @@ func (m *Manager) Discover(ctx context.Context, request Request) (DiscoveryResul
 	result.Guests = guests
 	record.GuestCount, record.UnmanagedGuests = len(guests), unmanaged
 	result.Utilization = m.discoverUtilization(ctx, source, &result)
-	if admission.OnboardingOriginReviewEnabled && connectionRevision > 0 && record.ObservationAvailable {
-		result.origin, _ = bracket.Finish()
+	if connectionRevision > 0 && record.ObservationAvailable {
+		observer, canRead := source.(*incusapi.Client)
+		var capability incusapi.ConnectedEnrollmentCapability
+		var capabilityErr error
+		if canRead {
+			probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+			capability, capabilityErr = observer.ReadConnectedReviewCapability(probe, bracket)
+			cancel()
+		}
+		result.origin, capabilityErr = finishConnectedReview(bracket, capabilityErr)
+		if canRead && capabilityErr == nil {
+			result.ConnectedEnrollmentCapability = &capability
+		} else {
+			result.Blockers = append(result.Blockers, "connected_enrollment_capability_unavailable")
+		}
 	}
 
 	result.Warnings = append(result.Warnings, "point-in-time snapshot: observations go stale immediately and are not reconciliation evidence")
@@ -196,7 +210,7 @@ func (m *Manager) discoverIdentity(ctx context.Context, source DiscoverySource, 
 	identity := DiscoveryIdentity{BindingClass: "not_checked"}
 	var observed incusapi.PhysicalServerIdentity
 	var err, readErr error
-	if client, ok := source.(*incusapi.Client); admission.OnboardingOriginReviewEnabled && result.ConnectionRevision > 0 && ok {
+	if client, ok := source.(*incusapi.Client); result.ConnectionRevision > 0 && ok {
 		*bracket, observed, err = client.BeginDiscoveryOrigin(ctx, request.RequestID, request.ProfileID, result.ConnectionRevision)
 		readErr = ctx.Err()
 	} else {
@@ -227,6 +241,14 @@ func (m *Manager) discoverIdentity(ctx context.Context, source DiscoverySource, 
 		result.Warnings = append(result.Warnings, "Same Incus origin and server key, but a different configured project scope from a stored binding. This inventory does not verify the GARM provider route.")
 	}
 	return identity, true, identity.ServerVersion, identity.BindingClass
+}
+
+func finishConnectedReview(bracket incusapi.DiscoveryOriginBracket, capabilityErr error) (incusapi.DiscoveryOriginProof, error) {
+	origin, err := bracket.Finish()
+	if err != nil {
+		return incusapi.DiscoveryOriginProof{}, err
+	}
+	return origin, capabilityErr
 }
 
 // Scope fingerprints commit to origin AND configured project. Distinct scopes

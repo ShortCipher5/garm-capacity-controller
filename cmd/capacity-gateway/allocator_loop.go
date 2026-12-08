@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"time"
+
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/brokerinput"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
-	"time"
 )
 
 // Configuration requests lifecycle supervision, not permission to allocate.
@@ -114,8 +116,11 @@ func startGuardedAllocatorLoopSource(ctx context.Context, c configuration, store
 
 func startConfiguredAllocatorLoop(ctx context.Context, c configuration, store *admission.SQLiteStore) (*brokerinput.Service, func(), error) {
 	if c.EnableGuardedNativeStock {
-		if validateNativeStockActivation(c) != nil || ctx == nil || store == nil || store.RuntimeLineageBound() {
+		if validateNativeStockActivation(c) != nil || ctx == nil || store == nil {
 			return nil, func() {}, brokerinput.ErrRuntimeAuthority
+		}
+		if store.RuntimeLineageBound() {
+			return nil, func() {}, fmt.Errorf("%w: installed guarded allocator requires the separate Tier 1 writer and independently pinned owner write-attempt custody", brokerinput.ErrRuntimeAuthority)
 		}
 		if store.CheckOfflineBroker(ctx) != nil || store.CheckGuardedStockTier1Journal(ctx) != nil {
 			return nil, func() {}, brokerinput.ErrRuntimeAuthority

@@ -71,6 +71,10 @@ func (c *Coordinator) bindOrVerifyOwnerEpoch(ctx context.Context, fence *Custodi
 	}
 	// Look up via read transaction specifically distinguishing absent vs mismatch.
 	if hasExisting {
+		if (probe.ExpectedOwnerEpoch != "" && existing.OwnerIncarnation != probe.ExpectedOwnerEpoch) ||
+			(probe.ExpectedOwnerScope != "" && existing.OwnerScopeSHA256 != probe.ExpectedOwnerScope) {
+			return admission.ErrNativeOwnerFence
+		}
 		probe.ExpectedOwnerEpoch = existing.OwnerIncarnation
 		probe.ExpectedOwnerScope = existing.OwnerScopeSHA256
 	}
@@ -124,7 +128,10 @@ func (c *Coordinator) bindOrVerifyOwnerEpoch(ctx context.Context, fence *Custodi
 	c.owner.ExpectedOwnerEpoch = bound.OwnerIncarnation
 	c.owner.ExpectedOwnerScope = bound.OwnerScopeSHA256
 	c.ownerEpoch = &bound
-	c.custodian = fence
+	if fence != nil {
+		frozen := *fence
+		c.custodian = &frozen
+	}
 	return nil
 }
 
@@ -165,7 +172,8 @@ func (c *Coordinator) VerifyOwnerReconnect(ctx context.Context) (admission.Nativ
 	if c == nil || c.store == nil || c.ownerEpoch == nil {
 		return admission.NativeOwnerEpochBinding{}, admission.ErrNativeOwnerFence
 	}
-	if err := c.bindOrVerifyOwnerEpoch(ctx, c.custodian); err != nil {
+	obs, err := nativeidentity.ObserveOwnerEpoch(ctx, c.owner)
+	if err != nil || c.store.VerifyNativeOwnerEpoch(ctx, *c.ownerEpoch, obs) != nil || c.verifyCustodianReadOnly(ctx) != nil {
 		return admission.NativeOwnerEpochBinding{}, admission.ErrNativeOwnerFence
 	}
 	return *c.ownerEpoch, nil

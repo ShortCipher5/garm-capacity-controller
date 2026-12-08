@@ -14,6 +14,19 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 )
 
+var (
+	ErrPlacementPressureHeld        = errors.New("new placements held for sustained host pressure")
+	ErrPlacementPressureUnavailable = errors.New("current host pressure placement authority unavailable")
+)
+
+// ActivePlacementVeto may withhold a new grant batch or supply the deadline
+// of current authenticated pressure evidence. It has no authority to grant.
+type ActivePlacementVeto func(context.Context, tier1writer.PlanningStateResponse, []admission.BrokerGrantSpec) (time.Time, error)
+
+// ActiveGrantIssuer attaches a backend-specific writer RPC to the already
+// reconciled, capacity-bounded plan. It cannot increase the proposed batch.
+type ActiveGrantIssuer func(context.Context, uint64, admission.BrokerGrantBatch) (GrantCycleResult, error)
+
 // ActiveGrantCycle routes fixed-pool GARM demand observation -> scoped plan ->
 // atomic active-ledger grant retirement & issuance strictly through the
 // separately operated Tier 1 writer RPC (allocator role). It never opens the
@@ -26,7 +39,7 @@ func ActiveGrantCycle(
 	ttl time.Duration,
 	expectedOwnerEpochs ...map[string]string,
 ) (GrantCycleResult, error) {
-	result, _, err := activeGrantCycleCore(ctx, writer, source, opt, ttl, expectedOwnerEpochs...)
+	result, _, err := activeGrantCycleCore(ctx, writer, source, opt, ttl, nil, expectedOwnerEpochs...)
 	return result, err
 }
 
@@ -36,8 +49,14 @@ func activeGrantCycleCore(
 	source *garmapi.DemandClient,
 	opt capacitybroker.Options,
 	ttl time.Duration,
+	veto ActivePlacementVeto,
 	expectedOwnerEpochs ...map[string]string,
 ) (GrantCycleResult, int64, error) {
+	return activeGrantCycleWithIssuer(ctx, writer, source, opt, ttl, veto, nil, expectedOwnerEpochs...)
+}
+
+func activeGrantCycleWithIssuer(ctx context.Context, writer *tier1writer.Client, source *garmapi.DemandClient, opt capacitybroker.Options,
+	ttl time.Duration, veto ActivePlacementVeto, issuer ActiveGrantIssuer, expectedOwnerEpochs ...map[string]string) (GrantCycleResult, int64, error) {
 	if ctx == nil || ctx.Err() != nil || writer == nil || source == nil || ttl < time.Minute || ttl > time.Hour || len(expectedOwnerEpochs) > 1 {
 		return GrantCycleResult{}, 0, capacitybroker.ErrSnapshot
 	}
@@ -89,6 +108,26 @@ func activeGrantCycleCore(
 	if len(batch.Grants) == 0 {
 		return GrantCycleResult{Plan: plan}, planState.State.Sequence, nil
 	}
+	if veto != nil {
+		deadline, err := veto(ctx, planState, batch.Grants)
+		if err != nil {
+			return GrantCycleResult{}, 0, err
+		}
+		if !time.Now().Before(deadline) {
+			return GrantCycleResult{}, 0, ErrPlacementPressureUnavailable
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	if issuer != nil {
+		result, err := issuer(ctx, planState.Generation, batch)
+		if err != nil {
+			return GrantCycleResult{}, 0, err
+		}
+		result.Plan = plan
+		return result, planState.State.Sequence, nil
+	}
 	opID := tier1writer.DeterministicOperationID("active-grant-cycle", batch.ID)
 	issued, err := writer.IssueGrants(ctx, opID, planState.Generation, batch, expectedOwnerEpochs...)
 	if err != nil {
@@ -124,7 +163,7 @@ func activeGrantCycleWithSharedCapEvidence(
 	beforeObserve func(),
 	expectedOwnerEpochs ...map[string]string,
 ) (SharedCapCycleResult, error) {
-	cycle, decisionSeq, err := activeGrantCycleCore(ctx, writer, source, opt, ttl, expectedOwnerEpochs...)
+	cycle, decisionSeq, err := activeGrantCycleCore(ctx, writer, source, opt, ttl, nil, expectedOwnerEpochs...)
 	if err != nil {
 		return SharedCapCycleResult{}, err
 	}
@@ -204,6 +243,8 @@ type ActiveService struct {
 	opt      capacitybroker.Options
 	ttl      time.Duration
 	interval time.Duration
+	veto     ActivePlacementVeto
+	issuer   ActiveGrantIssuer
 
 	mu      sync.Mutex
 	status  LoopStatus
@@ -212,6 +253,10 @@ type ActiveService struct {
 
 // NewActiveService constructs the active-writer allocator loop service.
 func NewActiveService(writer *tier1writer.Client, source *garmapi.DemandClient, opt capacitybroker.Options, ttl, interval time.Duration) (*ActiveService, error) {
+	return NewActiveServiceWithPlacementVeto(writer, source, opt, ttl, interval, nil)
+}
+
+func NewActiveServiceWithPlacementVeto(writer *tier1writer.Client, source *garmapi.DemandClient, opt capacitybroker.Options, ttl, interval time.Duration, veto ActivePlacementVeto) (*ActiveService, error) {
 	if writer == nil || source == nil || ttl < time.Minute || ttl > time.Hour || interval < time.Minute || interval > time.Hour {
 		return nil, capacitybroker.ErrSnapshot
 	}
@@ -221,8 +266,23 @@ func NewActiveService(writer *tier1writer.Client, source *garmapi.DemandClient, 
 		opt:      opt,
 		ttl:      ttl,
 		interval: interval,
+		veto:     veto,
 		status:   LoopStatus{State: "not_started"},
 	}, nil
+}
+
+// AttachGrantIssuer installs the opt-in backend dispatcher before the loop.
+func (s *ActiveService) AttachGrantIssuer(issuer ActiveGrantIssuer) error {
+	if s == nil || issuer == nil {
+		return capacitybroker.ErrSnapshot
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running || s.issuer != nil {
+		return ErrServiceRunning
+	}
+	s.issuer = issuer
+	return nil
 }
 
 // Snapshot returns the current process-local allocator loop status.
@@ -286,7 +346,7 @@ func (s *ActiveService) Run(ctx context.Context) error {
 		child, cancel := context.WithTimeout(ctx, 90*time.Second)
 		// The writer derives fresh owner evidence from its attached custody.
 		// The allocator sends intent and demand, not expected owner authority.
-		result, err := ActiveGrantCycle(child, s.writer, s.source, s.opt, s.ttl)
+		result, _, err := activeGrantCycleWithIssuer(child, s.writer, s.source, s.opt, s.ttl, s.veto, s.issuer)
 		cancel()
 
 		s.mu.Lock()
@@ -303,6 +363,12 @@ func (s *ActiveService) Run(ctx context.Context) error {
 		case errors.Is(err, tier1writer.ErrFenced), errors.Is(err, tier1writer.ErrConflict):
 			s.status.State = "blocked"
 			s.status.ReasonCode = "authority_fenced"
+		case errors.Is(err, ErrPlacementPressureHeld):
+			s.status.State = "blocked"
+			s.status.ReasonCode = "host_pressure_held"
+		case errors.Is(err, ErrPlacementPressureUnavailable):
+			s.status.State = "blocked"
+			s.status.ReasonCode = "host_pressure_unavailable"
 		case err != nil:
 			s.status.State = "failed"
 			s.status.ReasonCode = "cycle_failed"

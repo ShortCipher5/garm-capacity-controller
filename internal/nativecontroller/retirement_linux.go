@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontrol"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/retirementdiag"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
 )
 
@@ -66,6 +66,9 @@ func (c *Coordinator) retireStep(ctx context.Context, intent admission.NativeRet
 		body, be := json.Marshal(intent)
 		if be != nil {
 			return "unknown", ErrUnknown
+		}
+		if err := c.verifyFirstRetirementMutation(ctx); err != nil {
+			return "unknown", err
 		}
 		// A lost response is not permission to POST again. The canonical owner claim
 		// may already exist; read it even when the HTTP exchange failed.
@@ -122,9 +125,6 @@ func (c *Coordinator) retireStep(ctx context.Context, intent admission.NativeRet
 		}
 		if te == nil && (haveAccepted || terminal.Record().Outcome == "unknown") {
 			if e := c.store.RecordNativeRetirementOperation(wait, terminal); e != nil {
-				if step == admission.NativeRetireDelete {
-					retirementdiag.Record(ctx, retirementdiag.TerminalLedgerWrite)
-				}
 				return "unknown", ErrUnknown
 			}
 			state := terminal.Record().Outcome
@@ -139,9 +139,6 @@ func (c *Coordinator) retireStep(ctx context.Context, intent admission.NativeRet
 		select {
 		case <-wait.Done():
 			timer.Stop()
-			if step == admission.NativeRetireDelete && te != nil {
-				retirementdiag.Record(ctx, retirementdiag.TerminalOwnerRead)
-			}
 			return "unknown", ErrUnknown
 		case <-timer.C:
 		}
@@ -169,4 +166,41 @@ func (c *Coordinator) ReleaseRetired(ctx context.Context, permit string, authori
 		return admission.Release{}, ErrUnknown
 	}
 	return release, nil
+}
+
+func freezeRetirementArmed(owner nativeidentity.Configuration, expected *nativecontrol.RetirementArmedExpectation) (*nativecontrol.RetirementArmedExpectation, error) {
+	if expected == nil {
+		return nil, nil
+	}
+	if !hash(owner.ExpectedOwnerEpoch) || !hash(owner.ExpectedOwnerScope) ||
+		expected.Binding.Scope != owner.ExpectedOwnerScope ||
+		!hash(expected.Binding.Authority) || !hash(expected.Binding.Lineage) ||
+		!hash(expected.OwnerSPKISHA256) || !hash(expected.CustodianSPKISHA256) ||
+		expected.OwnerSPKISHA256 == expected.CustodianSPKISHA256 || expected.CustodianEndpoint == "" {
+		return nil, ErrConfiguration
+	}
+	frozen := *expected
+	return &frozen, nil
+}
+
+// verifyFirstRetirementMutation guards the first STOP and the first DELETE,
+// never read-only reconciliation of an already claimed step. The owner still
+// enforces the exact original operation and its own write custody.
+func (c *Coordinator) verifyFirstRetirementMutation(ctx context.Context) error {
+	if !c.store.ActiveTier1WriterBound() {
+		return nil
+	}
+	if ctx == nil || ctx.Err() != nil || c.retirementCustody == nil ||
+		c.retirementArmed == nil || c.ownerEpoch == nil ||
+		c.owner.ExpectedOwnerEpoch != c.ownerEpoch.OwnerIncarnation ||
+		c.owner.ExpectedOwnerScope != c.ownerEpoch.OwnerScopeSHA256 ||
+		c.retirementArmed.Binding.Scope != c.ownerEpoch.OwnerScopeSHA256 {
+		return ErrRetirementCustodyHold
+	}
+	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := nativecontrol.VerifyRetirementArmed(probe, c.owner, *c.retirementArmed); err != nil || probe.Err() != nil {
+		return ErrRetirementCustodyHold
+	}
+	return nil
 }
