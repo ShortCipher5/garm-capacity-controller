@@ -43,6 +43,8 @@ type RepositoryLifecycleSummary struct {
 	ActiveReservations  int      `json:"active_reservations"`
 	UnknownReservations int      `json:"unknown_reservations"`
 	InventoryCount      int      `json:"inventory_count"`
+	UnusedGrants        int      `json:"unused_grants"`
+	UnlinkRecorded      bool     `json:"unlink_recorded"`
 	UnlinkBlockers      []string `json:"unlink_blockers"`
 	UnlinkReady         bool     `json:"unlink_ready"`
 	UnlinkNotice        string   `json:"unlink_notice"`
@@ -77,6 +79,15 @@ func (s *SQLiteStore) ReadRepositoryLifecycle(ctx context.Context, repoID string
 			}
 		}
 		if matched == nil {
+			var installed bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='repository_unlinks')").Scan(&installed); err != nil {
+				return err
+			}
+			if installed {
+				if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM repository_unlinks WHERE repository_id=?)", repoID).Scan(&out.UnlinkRecorded); err != nil {
+					return err
+				}
+			}
 			out.UnlinkBlockers = append(out.UnlinkBlockers, "Repository is not currently linked in controller broker policy.")
 			return nil
 		}
@@ -96,6 +107,10 @@ func (s *SQLiteStore) ReadRepositoryLifecycle(ctx context.Context, repoID string
 		out.ClaimsPaused = allZero
 
 		for _, g := range bp.Groups {
+			if slices.Contains(g.Repositories, repoID) {
+				out.Groups = append(out.Groups, g.ID)
+				continue
+			}
 			for _, pid := range g.Pools {
 				if poolSet[pid] {
 					out.Groups = append(out.Groups, g.ID)
@@ -106,7 +121,7 @@ func (s *SQLiteStore) ReadRepositoryLifecycle(ctx context.Context, repoID string
 		sort.Strings(out.Groups)
 
 		for _, pid := range out.Pools {
-			rows, err := tx.QueryContext(ctx, "SELECT state FROM reservations WHERE pool=?", pid)
+			rows, err := tx.QueryContext(ctx, "SELECT r.state FROM reservations r LEFT JOIN releases x USING(request_key) WHERE r.pool=? AND x.request_key IS NULL", pid)
 			if err != nil {
 				return err
 			}
@@ -136,6 +151,10 @@ func (s *SQLiteStore) ReadRepositoryLifecycle(ctx context.Context, repoID string
 			out.InventoryCount += inv
 		}
 
+		out.UnusedGrants, err = repositoryUnusedGrants(tx, poolSet)
+		if err != nil {
+			return err
+		}
 		out.UnlinkBlockers = computeRepositoryUnlinkBlockers(out)
 		out.UnlinkReady = len(out.UnlinkBlockers) == 0
 		return nil
@@ -159,6 +178,9 @@ func computeRepositoryUnlinkBlockers(s RepositoryLifecycleSummary) []string {
 	}
 	if s.InventoryCount > 0 {
 		blockers = append(blockers, fmt.Sprintf("%d live inventory resource(s) are still observed on linked pool(s).", s.InventoryCount))
+	}
+	if s.UnusedGrants > 0 {
+		blockers = append(blockers, fmt.Sprintf("%d unused broker grant(s) remain charged until durable settlement.", s.UnusedGrants))
 	}
 	if len(s.Groups) > 0 {
 		blockers = append(blockers, fmt.Sprintf("Linked pool(s) are still assigned to %d server group(s): %s.", len(s.Groups), joinSorted(s.Groups)))
@@ -226,7 +248,7 @@ func (s *SQLiteStore) PauseRepositoryClaims(ctx context.Context, revision int64,
 			return ErrBrokerConflict
 		}
 		nextRev = revision + 1
-		return sqliteAudit(tx, "repository_claims_paused", repoID, s.now())
+		return sqliteAudit(tx, "repository_claims_paused", fmt.Sprintf("repository=%s reason=%s", repoID, reason), s.now())
 	})
 	return nextRev, err
 }
@@ -273,6 +295,9 @@ func (s *SQLiteStore) UnlinkRepository(ctx context.Context, revision int64, repo
 		}
 		sort.Strings(poolIDs)
 		for _, g := range old.Groups {
+			if slices.Contains(g.Repositories, repoID) {
+				return ErrRepositoryUnlinkBlocked
+			}
 			for _, pid := range g.Pools {
 				if poolSet[pid] {
 					return ErrRepositoryUnlinkBlocked
@@ -282,13 +307,21 @@ func (s *SQLiteStore) UnlinkRepository(ctx context.Context, revision int64, repo
 		for _, pid := range poolIDs {
 			var active int
 			if err := tx.QueryRowContext(ctx, `SELECT
-				(SELECT count(*) FROM reservations WHERE pool=?) +
+				(SELECT count(*) FROM reservations r LEFT JOIN releases x USING(request_key) WHERE r.pool=? AND x.request_key IS NULL) +
 				(SELECT count(*) FROM inventory WHERE pool=?)`, pid, pid).Scan(&active); err != nil {
 				return err
 			}
 			if active > 0 {
 				return ErrRepositoryUnlinkBlocked
 			}
+		}
+
+		grants, err := repositoryUnusedGrants(tx, poolSet)
+		if err != nil {
+			return err
+		}
+		if grants != 0 {
+			return ErrRepositoryUnlinkBlocked
 		}
 
 		updatedRepos := make([]BrokerRepositoryPolicy, 0, len(old.Repositories)-1)
@@ -322,4 +355,18 @@ func (s *SQLiteStore) UnlinkRepository(ctx context.Context, revision int64, repo
 		return sqliteAudit(tx, "repository_unlinked", repoID, now)
 	})
 	return nextRev, err
+}
+
+func repositoryUnusedGrants(tx *sql.Tx, pools map[string]bool) (int, error) {
+	grants, err := sqliteBrokerGrants(tx)
+	if err != nil {
+		return 0, err
+	}
+	var count int
+	for _, grant := range grants {
+		if grant.State == "unused" && pools[grant.Spec.Authority.PoolID] {
+			count++
+		}
+	}
+	return count, nil
 }

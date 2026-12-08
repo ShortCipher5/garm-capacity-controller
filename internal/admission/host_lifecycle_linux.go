@@ -108,6 +108,7 @@ type HostLifecycleSummary struct {
 	ActiveReservations   int                    `json:"active_reservations"`
 	UnknownReservations  int                    `json:"unknown_reservations"`
 	InventoryCount       int                    `json:"inventory_count"`
+	UnusedGrants         int                    `json:"unused_grants"`
 	Pools                []string               `json:"pools"`
 	Groups               []string               `json:"groups"`
 	NativeDomainBindings int                    `json:"native_domain_bindings"`
@@ -171,7 +172,7 @@ func (s *SQLiteStore) ReadHostLifecycle(ctx context.Context, hostID string, prov
 		}
 		sort.Strings(out.Groups)
 
-		rows, err := tx.QueryContext(ctx, "SELECT cpu,ram,disk,runners,state FROM reservations WHERE host=?", hostID)
+		rows, err := tx.QueryContext(ctx, "SELECT r.cpu,r.ram,r.disk,r.runners,r.state FROM reservations r LEFT JOIN releases x USING(request_key) WHERE r.host=? AND x.request_key IS NULL", hostID)
 		if err != nil {
 			return err
 		}
@@ -200,6 +201,18 @@ func (s *SQLiteStore) ReadHostLifecycle(ctx context.Context, hostID string, prov
 			return err
 		}
 
+		grants, err := sqliteBrokerGrants(tx)
+		if err != nil {
+			return err
+		}
+		for _, grant := range grants {
+			if grant.State == "unused" && grant.Spec.Host == hostID {
+				out.UnusedGrants++
+				if !accumulate(&out.Allocated, grant.Spec.Resources) {
+					return ErrDenied
+				}
+			}
+		}
 		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM inventory WHERE host=?", hostID).Scan(&out.InventoryCount); err != nil {
 			return err
 		}
@@ -305,6 +318,9 @@ func computeHostDecommissionBlockers(config Config, hostID string, summary HostL
 	if summary.InventoryCount > 0 {
 		blockers = append(blockers, fmt.Sprintf("%d live inventory resource(s) are still observed on this server.", summary.InventoryCount))
 	}
+	if summary.UnusedGrants > 0 {
+		blockers = append(blockers, fmt.Sprintf("%d unused broker grant(s) remain charged on this server until durable settlement.", summary.UnusedGrants))
+	}
 	if len(summary.Pools) > 0 {
 		blockers = append(blockers, fmt.Sprintf("Server is still linked to %d ledger pool(s): %s.", len(summary.Pools), strings.Join(summary.Pools, ", ")))
 	}
@@ -341,12 +357,21 @@ func (s *SQLiteStore) decommissionHostTx(ctx context.Context, tx *sql.Tx, config
 	}
 	var activeCount int
 	if err := tx.QueryRowContext(ctx, `SELECT
-		(SELECT count(*) FROM reservations WHERE host=?) +
+		(SELECT count(*) FROM reservations r LEFT JOIN releases x USING(request_key) WHERE r.host=? AND x.request_key IS NULL) +
 		(SELECT count(*) FROM inventory WHERE host=?)`, hostID, hostID).Scan(&activeCount); err != nil {
 		return err
 	}
 	if activeCount > 0 {
 		return ErrHostDecommissionBlocked
+	}
+	grants, err := sqliteBrokerGrants(tx)
+	if err != nil {
+		return err
+	}
+	for _, grant := range grants {
+		if grant.State == "unused" && grant.Spec.Host == hostID {
+			return ErrHostDecommissionBlocked
+		}
 	}
 	var hasNativeDomains int
 	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='native_domain_bindings'").Scan(&hasNativeDomains); err != nil {
