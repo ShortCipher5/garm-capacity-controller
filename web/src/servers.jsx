@@ -382,7 +382,10 @@ export function BudgetPlanner({ result, budget, onChange, allowPlan = true, conn
     <p>Runner count limit is separate. Set it to cover the desired mix; zero CPU, RAM or runner budget blocks new claims. Planning does not transfer or free existing allocations.</p>
   </div>;
 }
-function EnrollForm({ result, connected, busy, allowPlan, onSubmit, onCancel }) {
+function EnrollForm({ result, connected, busy, allowPlan, existingHosts, onSubmit, onCancel }) {
+  const [previousHost, setPreviousHost] = useState("");
+  const candidates = connected ? existingHosts.filter(host => host.mode === "disabled") : [];
+  const existing = candidates.find(host => host.id === previousHost);
   const [budget, setBudget] = useState(() => {
     const proposed = hostBudgetGuidance(result).budget;
     const offered = key => proposed[key] === undefined
@@ -392,23 +395,36 @@ function EnrollForm({ result, connected, busy, allowPlan, onSubmit, onCancel }) 
   });
   return (
     <form className="enroll-form" onSubmit={(event) => onSubmit(event, result)}>
-      <h4>Enroll as a new ledger host</h4>
+      <h4>{existing ? "Re-enroll disabled host" : "Enroll as a new ledger host"}</h4>
       <p className="drain-warning">{connected
-        ? "Connected enrollment only records a disabled host. It never enables placement, adopts an existing host or qualifies guarded scaling."
+        ? "Connected enrollment records a disabled host. Placement and guarded scaling have separate prerequisites."
         : "Enrollment records a disabled or draining host budget. It never adopts or rewrites an existing host, and it is not activation: enabling stays a separate reviewed action after qualification."}</p>
-      <label>New host name<input aria-label="New host name" name="name" defaultValue={result.profile_id} required maxLength={256} /></label>
-      <BudgetPlanner result={result} budget={budget} onChange={setBudget} allowPlan={allowPlan && !busy} connected={connected} />
+      {candidates.length>0 && <label>Enrollment target<select value={previousHost} disabled={busy} onChange={e=>setPreviousHost(e.target.value)}>
+        <option value="">Enroll a new host</option>
+        {candidates.map(host=><option key={host.id} value={host.id}>Re-enroll {host.id}</option>)}
+      </select></label>}
+      {existing ? <>
+        <p>Confirm the same approved connector, daemon and storage identity after revocation. Re-enrollment preserves this host’s existing budget.</p>
+        <input type="hidden" name="name" value={existing.id}/>
+        <input type="hidden" name="reenroll" value="yes"/>
+        {[["cpu","cpu_millis"],["ram","ram_mib"],["disk","disk_mib"],["runners","runners"]].map(([name,key])=>
+          <input key={name} type="hidden" name={name} value={existing.budget[key] ?? 0}/>) }
+        <p>{existing.budget.cpu_millis} millicores · {existing.budget.ram_mib} MiB memory · {existing.budget.disk_mib || 0} MiB disk · {existing.budget.runners} runners</p>
+      </> : <>
+        <label>New host name<input aria-label="New host name" name="name" defaultValue={result.profile_id} required maxLength={256} /></label>
+        <BudgetPlanner result={result} budget={budget} onChange={setBudget} allowPlan={allowPlan && !busy} connected={connected} />
+      </>}
       {connected ? <p>Initial host mode: <strong>Disabled</strong>. Enter positive CPU, RAM, disk and runner budgets within the reviewed limits.</p> :
         <label>Initial host mode<select aria-label="Initial host mode" name="mode" defaultValue="disabled"><option value="disabled">Disabled: pause new claims</option><option value="draining">Draining</option></select></label>}
       <label>Enrollment management token<input aria-label="Enrollment management token" name="token" type="password" autoComplete="off" spellCheck={false} required disabled={busy} /></label>
       <p className="muted">Used once and cleared on submission. Known proposed budgets are prefilled after headroom and observed workload allowance; unknown dimensions remain blank for manual review. The server checks that this discovery review is current, unused and fresh. Complete detected totals are recorded without marking the host healthy.</p>
       <button className="primary" type="submit" disabled={busy || (connected && !connectedBudgetFits(
-        Object.fromEntries(Object.entries(budget).map(([key,value])=>[key,Number(value)])), connected.limits))}>{busy ? "Enrolling…" : "Enroll host"}</button>
+        existing?.budget || Object.fromEntries(Object.entries(budget).map(([key,value])=>[key,Number(value)])), connected.limits))}>{busy ? "Enrolling…" : existing ? "Re-enroll host" : "Enroll host"}</button>
       <button className="quiet" type="button" disabled={busy} onClick={onCancel}>Cancel enrollment</button>
     </form>
   );
 }
-function EnrollmentAction({result,busy,managementEnabled,enrolling,onOpen,onSubmit,onCancel}) {
+function EnrollmentAction({result,busy,managementEnabled,enrolling,existingHosts,onOpen,onSubmit,onCancel}) {
   const [, refreshClock]=useState(0);
   const connected=connectedEnrollmentStatus(result);
   const expires=connected?.expires;
@@ -425,7 +441,7 @@ function EnrollmentAction({result,busy,managementEnabled,enrolling,onOpen,onSubm
     return <p className="drain-warning">Guided enrollment unavailable. {message} Placement remains disabled.</p>;
   }
   return enrolling
-    ? <EnrollForm result={result} connected={connected} busy={busy || !managementEnabled} allowPlan={managementEnabled} onSubmit={onSubmit} onCancel={onCancel} />
+    ? <EnrollForm result={result} connected={connected} busy={busy || !managementEnabled} allowPlan={managementEnabled} existingHosts={existingHosts} onSubmit={onSubmit} onCancel={onCancel} />
     : <button className="quiet" type="button" disabled={busy || !managementEnabled} onClick={onOpen}>Enroll this host</button>;
 }
 
@@ -507,7 +523,8 @@ export function Servers({ data, readOnboarding, readUsage, refresh, readOverhead
       await enrollHost(credential, { name, budget, review: result.review, mode: connected ? "disabled" : String(form.get("mode")) }, { signal: controller.signal });
       if (mounted.current && current === generation.current) {
         setEnrolling("");
-        setMessage(`Host ${name} enrolled using the reviewed discovery snapshot. It remains paused. Review placement prerequisites in Ledger policy management.`);
+        const action = form.get("reenroll") === "yes" ? "re-enrolled" : "enrolled";
+        setMessage(`Host ${name} ${action} using the reviewed discovery snapshot. It remains paused. Review placement prerequisites in Ledger policy management.`);
         await refresh();
       }
     } catch (error) {
@@ -559,7 +576,7 @@ export function Servers({ data, readOnboarding, readUsage, refresh, readOverhead
                       {results[entry.id] && (
                         <div className="profile-result">
                           <DiscoveryResultView result={results[entry.id]} />
-                          <EnrollmentAction result={results[entry.id]} busy={busy} managementEnabled={data.management_enabled === true}
+                          <EnrollmentAction result={results[entry.id]} busy={busy} managementEnabled={data.management_enabled === true} existingHosts={data.hosts}
                             enrolling={enrolling === entry.id} onOpen={()=>{setEnrolling(entry.id);setMessage("");}} onSubmit={enroll} onCancel={()=>setEnrolling("")} />
                         </div>
                       )}
