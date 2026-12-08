@@ -69,3 +69,22 @@ func SubmitGuardedDirOwnerBootstrap(ctx context.Context, client *nativeapi.Guard
 	})
 	return next, files, err
 }
+
+func SubmitGuardedDirOwnerRetirement(ctx context.Context, client *nativeapi.GuardedDirClient, keeper *writeranchor.RetirementClient,
+	head writeranchor.Head, attempt DirWriteAttempt, prepared nativeapi.Prepared, guest nativeapi.GuardedDirGuest,
+	stop nativeapi.DirNativeResult, preflight DirWritePreflight,
+	withIntakeFence func(context.Context, func(context.Context) error) error) (writeranchor.Head, nativeapi.DirNativeResult, error) {
+	var result nativeapi.DirNativeResult
+	action, err := nativeapi.GuardedDirAction(prepared, attempt.Phase)
+	if !attempt.Allocation.Staged() || !client.MatchesAllocation(attempt.Allocation) ||
+		err != nil || action.Digest() != attempt.DispatchHash || guest.Original() != attempt.Incarnation ||
+		withIntakeFence == nil || attempt.Phase != "stop" && attempt.Phase != "delete" {
+		return writeranchor.Head{}, result, ErrControl
+	}
+	next, err := DispatchGuardedDirWrite(ctx, keeper, head, attempt, preflight, func(ctx context.Context) error {
+		var err error
+		result, err = client.SubmitGuardedDirStagedRetirement(ctx, prepared, attempt.Phase, guest, stop, attempt.NamespaceExit, withIntakeFence)
+		return err
+	})
+	return next, result, err
+}

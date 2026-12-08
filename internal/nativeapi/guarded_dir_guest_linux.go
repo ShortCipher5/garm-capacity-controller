@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"sync/atomic"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeboundary"
@@ -219,4 +220,60 @@ func (p DirProcessTerminal) Attest(challenge string, signer ed25519.PrivateKey) 
 		CompletedAt: p.at, ObservedAt: now, ExpiresAt: now.Add(5 * time.Second)}
 	signature, err := signDirOwnerRecord(signer, statement.Version, statement)
 	return nativeidentity.DirProcessRetirementEnvelope{Statement: statement, Signature: signature}, err
+}
+
+// VerifyGuardedDirRunning relies on a retained kernel identity from START.
+// It cannot acquire a new process by the same Incus name.
+func (c *GuardedDirClient) VerifyGuardedDirRunning(ctx context.Context, p Prepared, guest GuardedDirGuest) error {
+	if c == nil || !c.exactPrepared(p) || guest.owner != c || c.scope(ctx) != nil {
+		return ErrNative
+	}
+	i := guest.original
+	raw, err := c.transport.read(ctx, "/1.0/instances/"+p.name)
+	if err != nil {
+		return err
+	}
+	resource, generation, err := parseInstanceFields(raw, p, true)
+	if err != nil || resource != i.PreStart.ResourceID || generation != i.RootGeneration ||
+		c.CheckGuardedDirRetirement(ctx, p, i, guest, "stop") != nil {
+		return ErrNative
+	}
+	return c.scope(ctx)
+}
+
+// SubmitGuardedDirStagedRetirement is entered only after an independent
+// owner-write spend. The closure must hold the installed intake barrier
+// through the exact native submission. Kernel identity is rechecked inside it.
+func (c *GuardedDirClient) SubmitGuardedDirStagedRetirement(ctx context.Context, p Prepared, phase string,
+	guest GuardedDirGuest, stop DirNativeResult, namespaceExit string,
+	withIntakeFence func(context.Context, func(context.Context) error) error) (DirNativeResult, error) {
+	var result DirNativeResult
+	i := guest.original
+	if withIntakeFence == nil || !i.PreStart.Allocation.Staged() ||
+		phase != "stop" && phase != "delete" || !c.MatchesAllocation(i.PreStart.Allocation) {
+		return result, ErrNative
+	}
+	if phase == "delete" && (namespaceExit == "" || namespaceExit != nativeidentity.DirNamespaceExitCommitment(i, stop.OperationID())) {
+		return result, ErrNative
+	}
+	action, err := GuardedDirAction(p, phase)
+	if err != nil {
+		return result, err
+	}
+	var dispatched atomic.Bool
+	err = withIntakeFence(ctx, func(gateContext context.Context) error {
+		if gateContext == nil || gateContext.Err() != nil || ctx.Err() != nil || dispatched.Swap(true) {
+			return ErrNative
+		}
+		if err := c.CheckGuardedDirRetirement(ctx, p, i, guest, phase); err != nil {
+			return err
+		}
+		var err error
+		result, err = c.submitGuardedDir(ctx, p, action, i.PreStart, i, stop, false, true)
+		return err
+	})
+	if err == nil && result.OperationID() == "" {
+		err = ErrNative
+	}
+	return result, err
 }

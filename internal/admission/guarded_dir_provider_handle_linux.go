@@ -60,7 +60,7 @@ func (s *SQLiteStore) PublishGuardedDirProviderStart(ctx context.Context, env Ti
 	env.RequestDigest = evidenceDigest([]byte(subject.digest() + started.Digest()))
 	env.OpKind = "publish_guarded_dir_start"
 	out, replay, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error) {
-		if !guardedDirRouteMatches(act, pin, "", &subject.Authority) || guardedDirOwnerCurrent(tx, s.now(), act, pin, epoch) != nil {
+		if !guardedDirRouteMatches(act, pin, "", &subject.Authority) || guardedDirCheckOwner(tx, s.now(), act, pin, epoch, false) != nil {
 			return nil, ErrGuardedDirLifecycle
 		}
 		r, err := guardedDirCharge(tx, pin, auth.Generation)
@@ -74,6 +74,11 @@ func (s *SQLiteStore) PublishGuardedDirProviderStart(ctx context.Context, env Ti
 			return nil, ErrGuardedDirLifecycle
 		}
 		if _, err := releaseRecord(tx, r.Key); !errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrGuardedDirLifecycle
+		}
+		var retiring bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM guarded_dir_identity_events WHERE request_key=? AND event='delete'
+ UNION ALL SELECT 1 FROM audit WHERE kind='dir_original_stop_claim_issued' AND request_key=?)`, r.Key, r.Key).Scan(&retiring); err != nil || retiring {
 			return nil, ErrGuardedDirLifecycle
 		}
 		if err := initGuardedDirProviderHandles(tx); err != nil {

@@ -124,3 +124,12 @@ func DirStartClaim(pre DirPreStart, bootstrapReceiptSHA, dispatch string) string
 	}
 	return Fingerprint([]byte("dir-start-phase/v1\x00" + pre.Digest() + "\x00" + bootstrapReceiptSHA + "\x00" + dispatch))
 }
+
+// DirNamespaceExitCommitment identifies which original STOP the native
+// owner's retained kernel proof must establish. It is a locator, not proof.
+func DirNamespaceExitCommitment(original DirIncarnation, stopOperation string) string {
+	if !original.Valid() || !dirUUID(stopOperation) {
+		return ""
+	}
+	return dirCommitment("garm-native-dir-namespace-exit/v1", [2]string{original.Digest(), stopOperation})
+}

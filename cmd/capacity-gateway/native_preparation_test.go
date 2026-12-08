@@ -16,13 +16,24 @@ import (
 	"testing"
 )
 
-func TestNativePreparationDeploymentLoadAndRestrictedKeyRefusal(t *testing.T) {
-	cwd, _ := os.Getwd()
-	dir, e := os.MkdirTemp(cwd, ".preparation-load-")
-	if e != nil {
-		t.Fatal(e)
+// Real deployment loaders require protected ancestors. The system temp
+// directory or a checkout beneath it may be world-writable.
+func protectedDeploymentFixture(t *testing.T) string {
+	t.Helper()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
 	}
-	defer os.RemoveAll(dir)
+	dir, err := os.MkdirTemp(home, ".capacity-gateway-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func TestNativePreparationDeploymentLoadAndRestrictedKeyRefusal(t *testing.T) {
+	dir := protectedDeploymentFixture(t)
 	bundleDir := filepath.Join(dir, "bundle")
 	journal := filepath.Join(dir, "journal")
 	os.Mkdir(bundleDir, 0700)

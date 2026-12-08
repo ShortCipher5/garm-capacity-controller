@@ -89,6 +89,17 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 			clear(seed)
 		}
 		var provider *tier1writer.GuardedDirProviderEnrollment
+		var originalOwner tier1writer.GuardedDirProviderOwner
+		if config.RetainedOnly && config.OwnerEndpoint != "" {
+			owner, ok := config.Route.ActivatedOwner(active)
+			if !ok {
+				return errConfig
+			}
+			originalOwner, err = tier1writer.NewGuardedDirOwnerClient(config.OwnerEndpoint, owner.OwnerServerLeaf, ownerTrust)
+			if err != nil {
+				return err
+			}
+		}
 		if config.Provider != nil {
 			a := config.Route.Allocation
 			owner, ok := config.Route.ActivatedOwner(active)
@@ -120,7 +131,7 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 			provider = &tier1writer.GuardedDirProviderEnrollment{Policy: policy, Metadata: metadata, Stock: source, Owner: dispatch}
 		}
 
-		entries = append(entries, tier1writer.GuardedDirWriterEnrollment{Route: config.Route, Lease: lease, Reader: reader, Provider: provider, RetainedOnly: config.RetainedOnly,
+		entries = append(entries, tier1writer.GuardedDirWriterEnrollment{Route: config.Route, Lease: lease, Reader: reader, Provider: provider, RetainedOnly: config.RetainedOnly, OriginalOwner: originalOwner,
 			OwnerEndpoint: config.OwnerEndpoint, OwnerTLS: ownerTrust, CreateSigner: signer,
 			ObservePool: func(ctx context.Context, scope admission.StockProviderAuthority) (stockidentity.Observation, error) {
 				return stockidentity.Observe(ctx, stockidentity.Configuration{Endpoint: garm.Endpoint, TLS: trust,

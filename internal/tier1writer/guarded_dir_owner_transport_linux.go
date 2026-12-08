@@ -21,6 +21,8 @@ import (
 const (
 	dirOwnerPreparePath = "/v1/native/dir/prepare"
 	dirOwnerCreatePath  = "/v1/native/dir/create"
+	dirOwnerObservePath = "/v1/native/dir/observe"
+	dirOwnerRetirePath  = "/v1/native/dir/retire"
 	dirOwnerMaxBody     = 2 << 20
 )
 
@@ -29,6 +31,19 @@ type dirOwnerCreateRequest struct {
 	Allocation nativeidentity.DirAllocation `json:"allocation"`
 	Plan       admission.ExecutionPlan      `json:"plan"`
 	Bootstrap  string                       `json:"bootstrap"`
+}
+
+type guardedDirOriginalObserver interface {
+	Observe(context.Context, nativeidentity.DirIncarnation) error
+}
+
+type guardedDirOriginalRetirer interface {
+	Retire(context.Context, uint64, nativeidentity.DirIncarnation) error
+}
+
+type dirOwnerRetireRequest struct {
+	Generation uint64                        `json:"generation"`
+	Original   nativeidentity.DirIncarnation `json:"original"`
 }
 
 type guardedDirOwnerClient struct {
@@ -96,12 +111,22 @@ func (c *guardedDirOwnerClient) Create(ctx context.Context, g uint64, a nativeid
 	return out, err
 }
 
-// GuardedDirOwnerHandler mounts the two operation-scoped routes behind the
+func (c *guardedDirOwnerClient) Observe(ctx context.Context, original nativeidentity.DirIncarnation) error {
+	return c.call(ctx, dirOwnerObservePath, original, new(struct{}))
+}
+
+func (c *guardedDirOwnerClient) Retire(ctx context.Context, generation uint64, original nativeidentity.DirIncarnation) error {
+	return c.call(ctx, dirOwnerRetirePath, dirOwnerRetireRequest{generation, original}, new(struct{}))
+}
+
+// GuardedDirOwnerHandler mounts operation-scoped routes behind the
 // owner's TLS listener. The writer leaf is separate from the owner's client
 // credential used for ledger claims.
 func GuardedDirOwnerHandler(base http.Handler, owner GuardedDirProviderOwner, writerLeaf string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != dirOwnerPreparePath && r.URL.Path != dirOwnerCreatePath {
+		switch r.URL.Path {
+		case dirOwnerPreparePath, dirOwnerCreatePath, dirOwnerObservePath, dirOwnerRetirePath:
+		default:
 			if base != nil {
 				base.ServeHTTP(w, r)
 			} else {
@@ -137,6 +162,22 @@ func GuardedDirOwnerHandler(base http.Handler, owner GuardedDirProviderOwner, wr
 				return
 			}
 			value, err = owner.Create(r.Context(), in.Generation, in.Allocation, in.Plan, in.Bootstrap)
+		case dirOwnerObservePath:
+			var original nativeidentity.DirIncarnation
+			observer, ok := owner.(guardedDirOriginalObserver)
+			if !ok || !decode(&original) || !original.Valid() {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			err, value = observer.Observe(r.Context(), original), struct{}{}
+		case dirOwnerRetirePath:
+			var in dirOwnerRetireRequest
+			retirer, ok := owner.(guardedDirOriginalRetirer)
+			if !ok || !decode(&in) || in.Generation == 0 || !in.Original.Valid() {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			err, value = retirer.Retire(r.Context(), in.Generation, in.Original), struct{}{}
 		}
 		if err != nil || r.Context().Err() != nil {
 			w.WriteHeader(http.StatusConflict)

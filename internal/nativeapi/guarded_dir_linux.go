@@ -411,7 +411,7 @@ func (c *GuardedDirClient) DeliverGuardedDirBootstrap(ctx context.Context, p Pre
 // method, path and payload. Delete requires the original positive STOP.
 func (c *GuardedDirClient) SubmitGuardedDir(ctx context.Context, p Prepared, action DirNativeAction, pre nativeidentity.DirPreStart,
 	original nativeidentity.DirIncarnation, stop DirNativeResult) (DirNativeResult, error) {
-	return c.submitGuardedDir(ctx, p, action, pre, original, stop, false)
+	return c.submitGuardedDir(ctx, p, action, pre, original, stop, false, false)
 }
 
 // SubmitGuardedDirStart rechecks the retained bootstrap files on the original
@@ -450,19 +450,31 @@ func (c *GuardedDirClient) SubmitGuardedDirStart(ctx context.Context, p Prepared
 	if err != nil {
 		return DirNativeResult{}, err
 	}
-	return c.submitGuardedDir(ctx, p, action, pre, nativeidentity.DirIncarnation{}, DirNativeResult{}, true)
+	return c.submitGuardedDir(ctx, p, action, pre, nativeidentity.DirIncarnation{}, DirNativeResult{}, true, false)
 }
 
 func (c *GuardedDirClient) submitGuardedDir(ctx context.Context, p Prepared, action DirNativeAction, pre nativeidentity.DirPreStart,
-	original nativeidentity.DirIncarnation, stop DirNativeResult, stagedStart bool) (DirNativeResult, error) {
+	original nativeidentity.DirIncarnation, stop DirNativeResult, stagedStart, stagedRetirement bool) (DirNativeResult, error) {
 	if c == nil || !c.exactPrepared(p) {
 		return DirNativeResult{}, ErrNative
 	}
 	a := c.daemon.Allocation
 	// Staged runners need a separately claimed protected bootstrap before any
 	// START. This path may prepare a stopped original while that phase is held.
-	if a.Staged() && action.phase != "create" && (action.phase != "start" || !stagedStart) {
-		return DirNativeResult{}, ErrNative
+	if a.Staged() {
+		switch action.phase {
+		case "create":
+		case "start":
+			if !stagedStart {
+				return DirNativeResult{}, ErrNative
+			}
+		case "stop", "delete":
+			if !stagedRetirement {
+				return DirNativeResult{}, ErrNative
+			}
+		default:
+			return DirNativeResult{}, ErrNative
+		}
 	}
 	computed, err := GuardedDirAction(p, action.phase)
 	if err != nil || computed.digest != action.digest || c.scope(ctx) != nil {
@@ -517,4 +529,20 @@ func (c *GuardedDirClient) ObserveGuardedDirOperation(ctx context.Context, resul
 
 func (c *GuardedDirClient) MatchesAllocation(a nativeidentity.DirAllocation) bool {
 	return c != nil && c.transport != nil && a.Valid() && c.daemon.Allocation == a
+}
+
+// GuardedDirRetirementDigest reconstructs a closed phase from the exact
+// original CREATE body. No caller can supply a different path or payload.
+func GuardedDirRetirementDigest(originalName, createBodySHA, phase string) string {
+	if !name(originalName) || !hash(createBodySHA) {
+		return ""
+	}
+	path := "/1.0/instances/" + originalName
+	switch phase {
+	case "stop":
+		return dirActionDigest(phase, http.MethodPut, path+"/state", createBodySHA, RetirementStopBody)
+	case "delete":
+		return dirActionDigest(phase, http.MethodDelete, path, createBodySHA, "")
+	}
+	return ""
 }

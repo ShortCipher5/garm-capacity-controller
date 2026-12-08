@@ -38,7 +38,7 @@ const dirReleaseAudit = "released_guarded_dir_original"
 
 func (s *SQLiteStore) ActiveReleaseGuardedDir(ctx context.Context, env Tier1WriterEnvelope, pin GuardedDirRoute,
 	evidence GuardedDirReleaseEvidence) (Release, bool, int64, error) {
-	if env.Role != Tier1RoleOwner || !pin.Valid() || pin.Allocation.Staged() {
+	if env.Role != Tier1RoleOwner || !pin.Valid() {
 		return Release{}, false, 0, ErrGuardedDirLifecycle
 	}
 	env.OpKind = "release_guarded_dir_original"
@@ -50,6 +50,21 @@ func (s *SQLiteStore) ActiveReleaseGuardedDir(ctx context.Context, env Tier1Writ
 		if err != nil {
 			return nil, ErrGuardedDirLifecycle
 		}
+		if pin.Allocation.Staged() {
+			claim, err := readDirRetirementClaim(tx, req.Key, "delete")
+			var record DirDeleteRecord
+			var released bool
+			if err != nil || readDirEvent(tx, req.Key, "delete", &record) != nil || claim.Claim != record.Claim ||
+				tx.QueryRow("SELECT EXISTS(SELECT 1 FROM releases WHERE request_key=?)", req.Key).Scan(&released) != nil {
+				return nil, ErrGuardedDirLifecycle
+			}
+			if !released {
+				target, _, err := readDirDrainTarget(tx, pin, auth.Generation)
+				if err != nil || claim.Target != target {
+					return nil, ErrGuardedDirLifecycle
+				}
+			}
+		}
 		r, err := releaseGuardedDirTx(tx, req, pin, evidence, s.now)
 		if err != nil {
 			return nil, err
@@ -60,15 +75,27 @@ func (s *SQLiteStore) ActiveReleaseGuardedDir(ctx context.Context, env Tier1Writ
 		return Release{}, false, 0, err
 	}
 	var release Release
-	if json.Unmarshal(out, &release) != nil || release.Request.Key != pin.Allocation.RequestKey {
+	if json.Unmarshal(out, &release) != nil || release.Request.Pool != pin.Allocation.GARMPoolID ||
+		release.Request.Host != pin.Allocation.Host || !pin.Allocation.Staged() && release.Request.Key != pin.Allocation.RequestKey {
 		return Release{}, false, 0, ErrUncertain
+	}
+	if pin.Allocation.Staged() {
+		if err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+			req, err := guardedDirCharge(tx, pin, env.Generation)
+			if err != nil || req != release.Request {
+				return ErrGuardedDirLifecycle
+			}
+			return nil
+		}); err != nil {
+			return Release{}, false, 0, ErrUncertain
+		}
 	}
 	return release, replay, seq, nil
 }
 
 func releaseGuardedDirTx(tx *sql.Tx, req Request, pin GuardedDirRoute, evidence GuardedDirReleaseEvidence, clock func() time.Time) (Release, error) {
 	a := pin.Allocation
-	if req.Key != a.RequestKey || req.Host != a.Host || req.Pool != a.GARMPoolID || req.Resources.Runners != 1 {
+	if !a.Staged() && req.Key != a.RequestKey || req.Host != a.Host || req.Pool != a.GARMPoolID || req.Resources.Runners != 1 {
 		return Release{}, ErrGuardedDirLifecycle
 	}
 	cfg, ready, _, _, err := sqliteMetadata(tx)

@@ -68,8 +68,7 @@ func (b *GatewayStockBridge) CreateStockProvider(ctx context.Context, boot commo
 		// original handle and verify live Running state before reporting success
 		// to stock GARM. Neither read can dispatch another native operation.
 		recovered, err := b.client.RecoverStockProviderCreate(ctx, gen, boot, authority)
-		if err != nil || recovered.Generation != gen || recovered.Record.Handle.Authority != authority ||
-			recovered.Record.Handle.NativeName != boot.Name {
+		if err != nil || recovered.Generation != gen || !recovered.matchesOriginal(authority, boot.Name) {
 			return common.ProviderInstance{}, gateway.ErrUnavailable
 		}
 		inst, err := b.GetStockProvider(ctx, recovered.Handle, authority)
@@ -82,6 +81,13 @@ func (b *GatewayStockBridge) CreateStockProvider(ctx context.Context, boot commo
 		return common.ProviderInstance{}, gateway.ErrUnavailable
 	}
 	return resp.Instance, nil
+}
+
+func (r GatewayRecoverResponse) matchesOriginal(authority admission.StockProviderAuthority, name string) bool {
+	if r.Dir != nil {
+		return r.Dir.Authority == authority && r.Dir.NativeName == name
+	}
+	return r.Record.Handle.Authority == authority && r.Record.Handle.NativeName == name
 }
 
 func (b *GatewayStockBridge) RecoverStockProviderCreate(ctx context.Context, boot common.BootstrapInstance, authority admission.StockProviderAuthority) (GatewayRecoverResponse, error) {

@@ -3,6 +3,7 @@
 package tier1writer
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
@@ -36,6 +37,8 @@ const (
 type GuardedDirWriterEnrollment struct {
 	Provider      *GuardedDirProviderEnrollment
 	RetainedOnly  bool
+	OriginalOwner GuardedDirProviderOwner
+	Intake        GuardedDirIntakeReader
 	Route         admission.GuardedDirRoute
 	Lease         *dircustody.Client
 	Reader        *dircustody.Client
@@ -208,7 +211,7 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 	expected := admission.Tier1RoleOwner
 	switch r.URL.Path {
 	case RouteGuardedDirRecord, RouteGuardedDirRelease, RouteGuardedDirRetained, RouteGuardedDirCreateClaim, RouteGuardedDirBootstrapClaim, RouteGuardedDirPreStart:
-	case RouteGuardedDirBootstrapRecord, RouteGuardedDirBootstrapRetained, RouteGuardedDirStartClaim:
+	case RouteGuardedDirBootstrapRecord, RouteGuardedDirBootstrapRetained, RouteGuardedDirStartClaim, RouteGuardedDirDrainTarget, RouteGuardedDirRetirementClaim:
 	case RouteGuardedDirGrant:
 		expected = admission.Tier1RoleAllocator
 	case RouteGuardedDirAdmit:
@@ -233,6 +236,8 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 	}
 	ctx := r.Context()
 	switch r.URL.Path {
+	case RouteGuardedDirDrainTarget, RouteGuardedDirRetirementClaim:
+		s.serveDirRetirementClaim(w, r, peer, failed)
 	case RouteGuardedDirGrant:
 		var in GuardedDirGrantRequest
 		if _, err := decodeStrictJSON(w, r, &in); err != nil || in.LeaseRequest.PreStart != nil || len(in.Batch.Grants) != 1 {
@@ -416,6 +421,8 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 				want = dirPreStartOperation(*in.Report.PreStart)
 			} else if in.Report.Started != nil && in.Report.Started.Valid() {
 				want = dirStartedOperation(*in.Report.Started)
+			} else if in.Report.Delete != nil {
+				want = DeterministicOperationID("dir-owner-terminal", in.RequestKey+"\x00"+in.Report.Challenge)
 			}
 			if want == "" || in.OperationID != want || peer != lane.owner.OwnerClientLeaf {
 				failed()
@@ -678,7 +685,11 @@ func (c *Client) CompleteGuardedDirRetirement(ctx context.Context, custody *dirc
 		RequestKey: requestKey, Report: admission.GuardedDirLifecycleReport{Challenge: challenge, OwnerProof: ownerRaw,
 			Delete: &admission.DirDeleteRecord{Claim: s.DeleteClaim, Operation: s.DeleteOperation, ProcessRecord: s.TerminalRecord, RetainedProcess: retainedRaw}}}
 	if _, err := c.RecordGuardedDir(ctx, recorded); err != nil {
-		return none, err
+		actual, readErr := c.ReadGuardedDirRetainedDelete(ctx, GuardedDirRetainedDeleteRequest{Generation: generation, RequestKey: requestKey})
+		if readErr != nil || actual.Claim != s.DeleteClaim || actual.Operation != s.DeleteOperation ||
+			actual.ProcessRecord != s.TerminalRecord || !bytes.Equal(actual.RetainedProcess, retainedRaw) {
+			return none, err
+		}
 	}
 	if len(exclusion) > 0 {
 		// A missing acknowledgement is not an invitation to retry physical

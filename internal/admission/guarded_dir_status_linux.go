@@ -34,6 +34,8 @@ type GuardedDirHeldOriginals struct {
 	AssignmentUnobserved int64 `json:"assignment_unobserved,omitempty"`
 	JobCompletionPending int64 `json:"job_completion_pending,omitempty"`
 	IntakeClosurePending int64 `json:"intake_closure_pending,omitempty"`
+	StopOutcomeHeld      int64 `json:"stop_outcome_held,omitempty"`
+	DeleteOutcomeHeld    int64 `json:"delete_outcome_held,omitempty"`
 	AssignmentConflict   int64 `json:"assignment_conflict,omitempty"`
 }
 
@@ -77,15 +79,19 @@ WITH originals AS (
  SELECT
    EXISTS(SELECT 1 FROM guarded_dir_identity_events e WHERE e.request_key=c.request_key AND e.event='pre_start') AS has_create,
    EXISTS(SELECT 1 FROM guarded_dir_identity_events e WHERE e.request_key=c.request_key AND e.event='started') AS has_start,
-   EXISTS(SELECT 1 FROM guarded_dir_identity_events e WHERE e.request_key=c.request_key AND e.event='delete') AS has_delete
+   EXISTS(SELECT 1 FROM guarded_dir_identity_events e WHERE e.request_key=c.request_key AND e.event='delete') AS has_delete,
+   EXISTS(SELECT 1 FROM audit a WHERE a.request_key=c.request_key AND a.kind='dir_original_stop_claim_issued') AS has_stop_claim,
+   EXISTS(SELECT 1 FROM audit a WHERE a.request_key=c.request_key AND a.kind='dir_original_delete_claim_issued') AS has_delete_claim
  FROM guarded_dir_charges c JOIN reservations r ON r.request_key=c.request_key
  WHERE r.pool=? AND NOT EXISTS(SELECT 1 FROM releases rel WHERE rel.request_key=c.request_key)
 )
 SELECT count(*) FILTER (WHERE NOT has_create),
        count(*) FILTER (WHERE has_create AND NOT has_start),
        count(*) FILTER (WHERE has_start AND NOT has_delete),
-       count(*) FILTER (WHERE has_delete) FROM originals`, row.PoolID).
-			Scan(&held.CreateUnresolved, &held.StartUnresolved, &held.ExecutionOrDrainHeld, &held.ReleaseProofPending)
+       count(*) FILTER (WHERE has_delete),
+       count(*) FILTER (WHERE has_start AND has_stop_claim AND NOT has_delete_claim AND NOT has_delete),
+       count(*) FILTER (WHERE has_start AND has_delete_claim AND NOT has_delete) FROM originals`, row.PoolID).
+			Scan(&held.CreateUnresolved, &held.StartUnresolved, &held.ExecutionOrDrainHeld, &held.ReleaseProofPending, &held.StopOutcomeHeld, &held.DeleteOutcomeHeld)
 		if err != nil {
 			return nil, err
 		}
@@ -96,6 +102,14 @@ SELECT count(*) FILTER (WHERE NOT has_create),
 			if err := readGuardedDirJobHolds(tx, row, jobs); err != nil {
 				return nil, err
 			}
+		}
+		switch {
+		case held.ReleaseProofPending > 0:
+			row.NextOperatorAction = "Read back the original process record and independently retained storage retirement receipt."
+		case held.DeleteOutcomeHeld > 0:
+			row.NextOperatorAction = "Recover the exact original DELETE and retained kernel termination evidence. Keep the charge."
+		case held.StopOutcomeHeld > 0:
+			row.NextOperatorAction = "Recover the original STOP operation and positive PID namespace termination before DELETE."
 		}
 	}
 	return pools, nil

@@ -409,9 +409,17 @@ func (s *SQLiteStore) ActiveRecordGuardedDirLifecycle(ctx context.Context, env T
 			if err := guardedDirCheckOwner(tx, s.now(), act, pin, ownerEpoch[0], false); err != nil {
 				return nil, err
 			}
-			if in.Started != nil {
+			switch {
+			case in.Delete != nil:
+				target, _, checkErr := readDirDrainTarget(tx, pin, auth.Generation)
+				claim, claimErr := readDirRetirementClaim(tx, req.Key, "delete")
+				if checkErr != nil || claimErr != nil || claim.Target != target || claim.Claim != in.Delete.Claim {
+					return nil, ErrGuardedDirLifecycle
+				}
+				err = recordGuardedDirDelete(tx, req.Key, pin, target.Original, in, s.now())
+			case in.Started != nil:
 				err = recordStagedDirStarted(tx, pin, req, in, s.now())
-			} else {
+			default:
 				err = recordStagedDirPreStart(tx, pin, req, in)
 			}
 			if err != nil {
@@ -450,19 +458,26 @@ func recordGuardedDirLifecycle(tx *sql.Tx, pin GuardedDirRoute, in GuardedDirLif
 		if readDirEvent(tx, a.RequestKey, "started", &original) != nil || original.PreStart.Allocation != a {
 			return ErrGuardedDirLifecycle
 		}
-		owner, _ := pin.keys()
-		verified, err := nativeidentity.VerifyDirProcessRetirement(in.OwnerProof, original, nativeidentity.DirRetirementTrust{
-			OwnerKey: owner, DeleteClaim: in.Delete.Claim, DeleteID: in.Delete.Operation, Challenge: in.Challenge,
-		}, now)
-		retained, retainedErr := nativeidentity.VerifyDirRetainedProcess(in.Delete.RetainedProcess, owner, original, in.Delete.Claim, in.Delete.Operation, now)
-		if err != nil || retainedErr != nil || verified.TerminalRecord != in.Delete.ProcessRecord ||
-			retained.TerminalRecord() != in.Delete.ProcessRecord || !retained.CompletedAt.Equal(verified.CompletedAt) {
-			return ErrGuardedDirLifecycle
-		}
-		return dirEvent(tx, a.RequestKey, "delete", in.Delete)
+		return recordGuardedDirDelete(tx, a.RequestKey, pin, original, in, now)
 	default:
 		return ErrGuardedDirLifecycle
 	}
+}
+
+func recordGuardedDirDelete(tx *sql.Tx, key string, pin GuardedDirRoute, original nativeidentity.DirIncarnation, in GuardedDirLifecycleReport, now time.Time) error {
+	if in.PreStart != nil || in.Started != nil || in.Delete == nil || !original.Valid() || original.PreStart.Allocation != pin.Allocation {
+		return ErrGuardedDirLifecycle
+	}
+	owner, _ := pin.keys()
+	verified, err := nativeidentity.VerifyDirProcessRetirement(in.OwnerProof, original, nativeidentity.DirRetirementTrust{
+		OwnerKey: owner, DeleteClaim: in.Delete.Claim, DeleteID: in.Delete.Operation, Challenge: in.Challenge,
+	}, now)
+	retained, retainedErr := nativeidentity.VerifyDirRetainedProcess(in.Delete.RetainedProcess, owner, original, in.Delete.Claim, in.Delete.Operation, now)
+	if err != nil || retainedErr != nil || verified.TerminalRecord != in.Delete.ProcessRecord ||
+		retained.TerminalRecord() != in.Delete.ProcessRecord || !retained.CompletedAt.Equal(verified.CompletedAt) {
+		return ErrGuardedDirLifecycle
+	}
+	return dirEvent(tx, key, "delete", in.Delete)
 }
 
 // The immutable linkage excludes dir grants from legacy placement even if a

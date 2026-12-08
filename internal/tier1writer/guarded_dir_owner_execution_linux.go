@@ -23,32 +23,42 @@ import (
 // for exclusion and cannot bootstrap its own permits.
 type GuardedDirLeaseSource func(context.Context, nativeidentity.DirAllocation, *nativeidentity.DirPreStart) (dircustody.LeaseRequest, error)
 
+// GuardedDirGenerationFence verifies the current constructive owner outside
+// the writer's restorable state. Historical readback and exact retirement
+// intentionally do not use this constructive fence.
+type GuardedDirGenerationFence func(context.Context, nativeidentity.DirAllocation) error
+
 type GuardedDirNativeOwnerConfig struct {
-	Allocation nativeidentity.DirAllocation
-	Paths      remotedisktelemetry.GuardedDirPaths
-	Native     *nativeapi.GuardedDirClient
-	Writer     *Client
-	Keeper     *writeranchor.RetirementClient
-	Head       writeranchor.Head
-	WriterKey  ed25519.PublicKey
-	StorageKey ed25519.PublicKey
-	OwnerKey   ed25519.PrivateKey
-	Lease      GuardedDirLeaseSource
+	Allocation          nativeidentity.DirAllocation
+	Paths               remotedisktelemetry.GuardedDirPaths
+	Native              *nativeapi.GuardedDirClient
+	Writer              *Client
+	Keeper              *writeranchor.RetirementClient
+	Head                writeranchor.Head
+	WriterKey           ed25519.PublicKey
+	StorageKey          ed25519.PublicKey
+	OwnerKey            ed25519.PrivateKey
+	Lease               GuardedDirLeaseSource
+	CurrentGeneration   GuardedDirGenerationFence
+	Custody             *dircustody.Client
+	Intake              GuardedDirIntakeEnforcer
+	RetirementExclusion GuardedDirRetirementExclusion
 }
 
 type GuardedDirNativeOwner struct {
-	config    GuardedDirNativeOwnerConfig
-	mu        sync.Mutex
-	attempted bool
-	guest     nativeapi.GuardedDirGuest
-	prepared  nativeapi.Prepared
+	config     GuardedDirNativeOwnerConfig
+	mu         sync.Mutex
+	attempted  bool
+	guest      nativeapi.GuardedDirGuest
+	prepared   nativeapi.Prepared
+	retirement dirOwnerRetirement
 }
 
 func NewGuardedDirNativeOwner(config GuardedDirNativeOwnerConfig) (*GuardedDirNativeOwner, error) {
 	if !config.Allocation.Staged() || !config.Native.MatchesAllocation(config.Allocation) ||
 		config.Writer == nil || config.Keeper == nil || config.Head.Epoch == 0 || !isHexLen(config.Head.CheckpointSHA256, 32) ||
 		!config.Keeper.MatchesOwnerEnrollment(config.Allocation.OwnerIncarnation, config.Allocation.OwnerScopeSHA256) ||
-		config.Lease == nil || len(config.OwnerKey) != ed25519.PrivateKeySize || len(config.WriterKey) != ed25519.PublicKeySize ||
+		config.Lease == nil || config.CurrentGeneration == nil || len(config.OwnerKey) != ed25519.PrivateKeySize || len(config.WriterKey) != ed25519.PublicKeySize ||
 		len(config.StorageKey) != ed25519.PublicKeySize || config.WriterKey.Equal(config.StorageKey) ||
 		config.OwnerKey.Public().(ed25519.PublicKey).Equal(config.WriterKey) || config.OwnerKey.Public().(ed25519.PublicKey).Equal(config.StorageKey) {
 		return nil, ErrUnavailable
@@ -57,7 +67,7 @@ func NewGuardedDirNativeOwner(config GuardedDirNativeOwnerConfig) (*GuardedDirNa
 }
 
 func (o *GuardedDirNativeOwner) Prepare(ctx context.Context, a nativeidentity.DirAllocation) (dircustody.LeaseRequest, error) {
-	if a != o.config.Allocation {
+	if a != o.config.Allocation || o.config.CurrentGeneration(ctx, a) != nil {
 		return dircustody.LeaseRequest{}, ErrConflict
 	}
 	return o.config.Lease(ctx, a, nil)
@@ -70,6 +80,9 @@ func (o *GuardedDirNativeOwner) phase(ctx context.Context, generation uint64, pr
 	var lease nativeidentity.DirCustodyLease
 	var headroom nativeidentity.DirHeadroomEvidence
 	a := o.config.Allocation
+	if o.config.CurrentGeneration(ctx, a) != nil {
+		return claim, auth, lease, headroom, ErrConflict
+	}
 	in, err := o.config.Lease(ctx, a, pre)
 	if err != nil || (pre == nil) != (in.PreStart == nil) || pre != nil && *pre != *in.PreStart {
 		return claim, auth, lease, headroom, ErrConflict
@@ -237,4 +250,14 @@ func (o *GuardedDirNativeOwner) waitOperation(ctx context.Context, op nativeapi.
 		case <-t.C:
 		}
 	}
+}
+
+func (o *GuardedDirNativeOwner) Observe(ctx context.Context, original nativeidentity.DirIncarnation) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !original.Valid() || original != o.guest.Original() ||
+		o.config.Keeper.VerifyRetainedCurrent(ctx, o.config.Head) != nil {
+		return ErrConflict
+	}
+	return o.config.Native.VerifyGuardedDirRunning(ctx, o.prepared, o.guest)
 }
