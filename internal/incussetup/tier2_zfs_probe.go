@@ -92,6 +92,17 @@ func (t Target) InspectTier2StorageWithSSHProbeGuarded(ctx context.Context, key 
 			return t.runTier2StorageReadSSH(scope, key, wire, stillAuthorized, (&net.Dialer{Timeout: 5 * time.Second}).DialContext)
 		})
 }
+
+// ObserveTier2PassiveStorage uses the authenticated report already obtained
+// for the current prerequisite review. It does not inspect Incus a second time.
+func (t Target) ObserveTier2PassiveStorage(ctx context.Context, key ssh.Signer, targetID string, report Report, policy Tier2StorageProbePolicy, stillAuthorized func(context.Context) bool) Tier2StorageProbeEvidence {
+	_, _, evidence, _ := t.inspectTier2StorageWithProbe(ctx, targetID, Tier2StorageIntent{Driver: "zfs"}, policy, stillAuthorized, time.Now,
+		func(context.Context) (Report, error) { return report, nil },
+		func(scope context.Context, wire []byte) ([]byte, error) {
+			return t.runTier2StorageReadSSH(scope, key, wire, stillAuthorized, (&net.Dialer{Timeout: 5 * time.Second}).DialContext)
+		})
+	return evidence
+}
 func (t Target) inspectTier2StorageWithProbe(ctx context.Context, targetID string, intent Tier2StorageIntent, policy Tier2StorageProbePolicy, stillAuthorized func(context.Context) bool, clock func() time.Time, inspect func(context.Context) (Report, error), observe func(context.Context, []byte) ([]byte, error)) (Report, Tier2StoragePlan, Tier2StorageProbeEvidence, error) {
 	var empty Tier2StorageProbeEvidence
 	if ctx == nil || ctx.Err() != nil || !t.Valid() || !intent.Valid() || !bridgeTargetIDPattern.MatchString(targetID) {

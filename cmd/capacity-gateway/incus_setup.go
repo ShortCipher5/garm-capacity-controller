@@ -392,6 +392,18 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 					return t.ObserveTier2StorageFromInspection(ctx, id, zfsIntent, report, zfsWitness)
 				}
 			}
+			if zfsSource != nil {
+				configured.InspectStorage = nil
+				configured.ObserveStorage = func(ctx context.Context, report incussetup.Report) incussetup.Tier2StorageProbeEvidence {
+					return zfsSource.observe(ctx, func(scope context.Context, policy incussetup.Tier2StorageProbePolicy, guard func(context.Context) bool) incussetup.Tier2StorageProbeEvidence {
+						key, err := resolve(scope, entry.Alias)
+						if err != nil {
+							return incussetup.Tier2StorageProbeEvidence{}
+						}
+						return t.ObserveTier2PassiveStorage(scope, key, id, report, policy, guard)
+					})
+				}
+			}
 		}
 		out[id] = configured
 	}

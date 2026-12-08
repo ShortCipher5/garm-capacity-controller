@@ -41,7 +41,10 @@ uncommissioned target pass.
 ## Evidence limits
 
 The controller opens the existing pinned SSH inspection itself and bounds
-both observations with one short lease. The gateway rechecks the exact local
+both observations with one short lease. When Add Server also reviews the
+bridge prerequisite, the same authenticated inspection feeds the passive
+storage check. An unavailable passive check leaves the prerequisite review
+available. The gateway rechecks the exact local
 receipt after the first inspection before dialing for the probe and again after
 pinned SSH authentication immediately before executing the fixed command. It will not promote a deserialized
 or previously stored report into a new fresh probe. The second exact session

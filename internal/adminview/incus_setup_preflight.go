@@ -139,7 +139,7 @@ func projectIncusSetupPreflightWithPlan(ctx context.Context, id string, target I
 			}
 		}
 	}
-	if target.InspectStorage != nil && target.StoragePreflightDriver == "zfs" && ctx.Err() == nil {
+	if (target.InspectStorage != nil || target.ObserveStorage != nil) && target.StoragePreflightDriver == "zfs" && ctx.Err() == nil {
 		if incus.State != "observation_unavailable" && passiveStorageReviewed(r, passive) {
 			zfs.PassiveStorage = &passive
 			if r.State == "configured" && r.RootStorageDriver == "zfs" {

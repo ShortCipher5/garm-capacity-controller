@@ -258,6 +258,29 @@ func TestIncusSetupFixedStorageUsesSingleOwnedInspection(t *testing.T) {
 		!reply.Preflight.StockDirApplyWithheld || reply.Preflight.ZFS.PassiveStorage == nil || *reply.Preflight.ZFS.PassiveStorage != evidence {
 		t.Fatalf("fixed storage projection lost scope or created authority: %d %s reads=%d", w.Code, w.Body.String(), reads)
 	}
+	stop()
+	tgt.InspectStorage = nil
+	prerequisiteReads := 0
+	tgt.Inspect = func(context.Context) (incussetup.Report, incussetup.BridgeDependencyReview, error) {
+		prerequisiteReads++
+		return report, incussetup.BridgeDependencyReview{}, nil
+	}
+	tgt.ObserveStorage = func(_ context.Context, actual incussetup.Report) incussetup.Tier2StorageProbeEvidence {
+		if actual.Nonce != report.Nonce || prerequisiteReads != 1 {
+			t.Fatal("passive follow-up lost the exact prerequisite inspection")
+		}
+		return evidence
+	}
+	stopComposed, err := h.SetIncusSetup(map[string]IncusSetupTarget{"server1": tgt}, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopComposed()
+	w = send(token, body)
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &reply) != nil || prerequisiteReads != 1 || reply.Digest != "" ||
+		reply.Preflight.ZFS.InventoryVerified || reply.Preflight.ZFS.PassiveStorage == nil || *reply.Preflight.ZFS.PassiveStorage != evidence {
+		t.Fatalf("composed passive storage failed or gained authority: %d %s", w.Code, w.Body.String())
+	}
 }
 
 func TestIncusSetupMonitorArtifactHintDoesNotOverrideSourceOrClaimHealth(t *testing.T) {
