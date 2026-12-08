@@ -358,8 +358,9 @@ type GuardedDirLifecycleReport struct {
 	OwnerProof json.RawMessage                `json:"owner_proof,omitempty"`
 }
 
-func (s *SQLiteStore) ActiveRecordGuardedDirLifecycle(ctx context.Context, env Tier1WriterEnvelope, pin GuardedDirRoute, in GuardedDirLifecycleReport) (bool, int64, error) {
-	if env.Role != Tier1RoleOwner || !pin.Valid() {
+func (s *SQLiteStore) ActiveRecordGuardedDirLifecycle(ctx context.Context, env Tier1WriterEnvelope, pin GuardedDirRoute, in GuardedDirLifecycleReport,
+	ownerEpoch ...nativeidentity.OwnerEpochObservation) (bool, int64, error) {
+	if env.Role != Tier1RoleOwner || !pin.Valid() || pin.Allocation.Staged() && len(ownerEpoch) != 1 {
 		return false, 0, ErrGuardedDirLifecycle
 	}
 	env.OpKind = "record_guarded_dir_lifecycle"
@@ -373,6 +374,9 @@ func (s *SQLiteStore) ActiveRecordGuardedDirLifecycle(ctx context.Context, env T
 			return nil, ErrGuardedDirLifecycle
 		}
 		if a.Staged() {
+			if err := guardedDirOwnerCurrent(tx, s.now(), act, pin, ownerEpoch[0]); err != nil {
+				return nil, err
+			}
 			if err := recordStagedDirPreStart(tx, pin, req, in); err != nil {
 				return nil, err
 			}

@@ -164,13 +164,38 @@ func TestStagedDirGrantBindsAuthenticStockCreate(t *testing.T) {
 		Role: admission.Tier1RoleOwner, CallerFingerprint: ownerLeaf, RequestDigest: strings.Repeat("7", 64)}
 	wrong := pre
 	wrong.NativeName = "runner-replacement"
-	if _, _, err := store.ActiveRecordGuardedDirLifecycle(ctx, recordEnv, pin, admission.GuardedDirLifecycleReport{PreStart: &wrong}); err == nil {
+	if _, _, err := store.ActiveRecordGuardedDirLifecycle(ctx, recordEnv, pin, admission.GuardedDirLifecycleReport{PreStart: &wrong}, owner); err == nil {
 		t.Fatal("staged original accepted a replacement CREATE result")
 	}
-	if _, _, err := store.ActiveRecordGuardedDirLifecycle(ctx, recordEnv, pin, admission.GuardedDirLifecycleReport{PreStart: &pre}); err != nil {
+	if _, _, err := store.ActiveRecordGuardedDirLifecycle(ctx, recordEnv, pin, admission.GuardedDirLifecycleReport{PreStart: &pre}, owner); err != nil {
 		t.Fatalf("original CREATE result refused: %v", err)
 	}
 	if _, err := store.AuthorizeGuardedDirCreate(ctx, pin, 1, ownerLeaf, challenge, owner, lease, headroom, writer); err == nil {
 		t.Fatal("writer reauthorized CREATE after retaining the original stopped instance")
+	}
+	if result, err := store.ReadActiveGuardedDirPreStart(ctx, pin, 1, ownerLeaf, claim.ParentClaim, statement.ClaimSHA256); err != nil || result != pre {
+		t.Fatalf("lost receipt did not recover the original: %+v, %v", result, err)
+	}
+	if _, err := store.ReadActiveGuardedDirPreStart(ctx, pin, 1, ownerLeaf, claim.ParentClaim, strings.Repeat("a", 64)); err == nil {
+		t.Fatal("replacement claim recovered an original")
+	}
+	if _, err := store.AuthorizeGuardedDirBootstrap(ctx, pin, 1, ownerLeaf, challenge, owner, lease, writer, pre); err == nil {
+		t.Fatal("CREATE lease authorized bootstrap on a stopped root")
+	}
+	leaseRecord.PreStartSHA256 = pre.Digest()
+	raw, _ = json.Marshal(nativeidentity.DirLeaseEnvelope{Statement: leaseRecord, Signature: sign(nativeidentity.DirLeaseVersion, leaseRecord)})
+	stoppedLease, err := nativeidentity.VerifyDirCustodyLease(raw, key, challenge, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootstrap, err := store.AuthorizeGuardedDirBootstrap(ctx, pin, 1, ownerLeaf, challenge, owner, stoppedLease, writer, pre)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootStatement := bootstrap.Authority.Statement
+	wantDispatch := nativeidentity.DirBootstrapDispatch(pre, nativeidentity.Fingerprint([]byte(source.Payload())))
+	if bootStatement.Phase != "bootstrap" || bootStatement.OriginalSHA256 != pre.Digest() ||
+		bootStatement.DispatchSHA256 != wantDispatch || bootStatement.ClaimSHA256 == statement.ClaimSHA256 || bootStatement.HeadroomSHA256 != "" {
+		t.Fatalf("bootstrap authorization was not confined to exact stopped original")
 	}
 }

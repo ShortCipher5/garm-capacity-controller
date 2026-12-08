@@ -330,6 +330,33 @@ func (c *GuardedDirClient) exactPrepared(p Prepared) bool {
 	return err == nil && recompiled.digest == p.digest && recompiled.body == p.body
 }
 
+func (c *GuardedDirClient) GuardedDirBootstrapDigest(p Prepared, pre nativeidentity.DirPreStart) string {
+	if c == nil || !c.MatchesAllocation(pre.Allocation) || !c.exactPrepared(p) || p.Name() != pre.NativeName {
+		return ""
+	}
+	return nativeidentity.DirBootstrapDispatch(pre, nativeidentity.Fingerprint([]byte(p.stagedBootstrap)))
+}
+
+// DeliverGuardedDirBootstrap writes only through the private stopped guest
+// file API. The caller first spends the writer-issued bootstrap batch claim.
+func (c *GuardedDirClient) DeliverGuardedDirBootstrap(ctx context.Context, p Prepared, pre nativeidentity.DirPreStart,
+	dispatch string) (BootstrapFiles, error) {
+	if !hash(dispatch) || c.GuardedDirBootstrapDigest(p, pre) != dispatch {
+		return BootstrapFiles{}, ErrNative
+	}
+	stopped := func() (string, error) {
+		if c.scope(ctx) != nil {
+			return "", ErrNative
+		}
+		raw, err := c.transport.read(ctx, "/1.0/instances/"+p.name)
+		if err != nil {
+			return "", ErrNative
+		}
+		return parseStopped(raw, p)
+	}
+	return c.transport.deliverBootstrap(ctx, p, pre.ResourceID, p.stagedBootstrap, stopped)
+}
+
 // SubmitGuardedDir is called only after the external one-attempt owner guard
 // has acknowledged a durable spend. The phase is confined to the compiled
 // method, path and payload. Delete requires the original positive STOP.

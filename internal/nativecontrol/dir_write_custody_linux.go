@@ -40,7 +40,7 @@ func dirWriteSpend(attempt DirWriteAttempt, head writeranchor.Head) (writerancho
 		if attempt.PreStart != (nativeidentity.DirPreStart{}) || attempt.Incarnation != (nativeidentity.DirIncarnation{}) {
 			return writeranchor.RetirementSpend{}, "", ErrControl
 		}
-	case "start":
+	case "bootstrap", "start":
 		if !attempt.PreStart.Valid() || attempt.PreStart.Allocation != a || attempt.Incarnation != (nativeidentity.DirIncarnation{}) {
 			return writeranchor.RetirementSpend{}, "", ErrControl
 		}
@@ -93,7 +93,7 @@ func dispatchDirWrite(ctx context.Context, spend func(context.Context, writeranc
 			if !current || available == 0 || !headroom.SameCustodyChallenge(lease) || !authority.IndependentOf(lease) || !lease.PermitsCreate(attempt.Allocation, now) {
 				return time.Time{}
 			}
-		case "start":
+		case "bootstrap", "start":
 			if !authority.IndependentOf(lease) || !lease.PermitsStart(attempt.PreStart, now) {
 				return time.Time{}
 			}

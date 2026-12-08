@@ -54,7 +54,7 @@ func (a DirWriteAuthorization) IndependentOf(lease DirCustodyLease) bool {
 // the exact current phase authorization and its required storage evidence.
 func (a DirWriteAuthorization) DispatchDeadline(lease DirCustodyLease, headroom DirHeadroomEvidence) time.Time {
 	deadline := a.statement.ExpiresAt
-	if (a.statement.Phase == "create" || a.statement.Phase == "start") && lease.statement.ExpiresAt.Before(deadline) {
+	if (a.statement.Phase == "create" || a.statement.Phase == "bootstrap" || a.statement.Phase == "start") && lease.statement.ExpiresAt.Before(deadline) {
 		deadline = lease.statement.ExpiresAt
 	}
 	if a.statement.Phase == "create" && headroom.statement.ExpiresAt.Before(deadline) {
@@ -81,7 +81,7 @@ func VerifyDirWriteAuthorization(raw []byte, pinned ed25519.PublicKey, challenge
 		if !dirDigest(s.HeadroomSHA256) || s.JobFenceSHA256 != "" || s.NamespaceExit != "" {
 			return DirWriteAuthorization{}, ErrDirCustody
 		}
-	case "start":
+	case "bootstrap", "start":
 		if s.HeadroomSHA256 != "" || s.JobFenceSHA256 != "" || s.NamespaceExit != "" {
 			return DirWriteAuthorization{}, ErrDirCustody
 		}
@@ -100,4 +100,13 @@ func VerifyDirWriteAuthorization(raw []byte, pinned ed25519.PublicKey, challenge
 		return DirWriteAuthorization{}, ErrDirCustody
 	}
 	return DirWriteAuthorization{statement: s, signer: [ed25519.PublicKeySize]byte(pinned)}, nil
+}
+
+// DirBootstrapDispatch binds the fixed file batch to the exact stopped
+// original and the original canonical bootstrap bytes.
+func DirBootstrapDispatch(pre DirPreStart, payloadSHA string) string {
+	if !pre.Valid() || !pre.Allocation.Staged() || !dirDigest(payloadSHA) {
+		return ""
+	}
+	return dirCommitment("garm-native-dir-bootstrap-dispatch/v1", [2]string{pre.Digest(), payloadSHA})
 }
