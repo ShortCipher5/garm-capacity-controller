@@ -481,6 +481,35 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	if resp, err := remove(); err == nil || resp.BlockedReason != gateway.NativeStockBlockedDirIntake || owner.retireWrites.Load() != 0 {
 		t.Fatalf("job completion implied intake closure: %+v %v", resp, err)
 	}
+
+	// Model stock removing its row after a refused DELETE. The job and
+	// original owner remain unchanged.
+	original, err := store.ReadGuardedDirProviderOriginal(ctx, f.authA, recovered.Handle, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row, err := stockidentity.ObserveInstance(ctx, f.dirStockSource, boot.Name); err != nil || !row.Valid() {
+		t.Fatalf("could not observe the fixture stock row before removal: %v", err)
+	}
+	f.dirStockCreatesVisible.Store(false)
+	if row, err := stockidentity.ObserveInstance(ctx, f.dirStockSource, boot.Name); !errors.Is(err, stockidentity.ErrObservation) || row.Valid() {
+		t.Fatalf("removed stock row was still readable: %v", err)
+	}
+	if _, err := stockA.DeleteNativeStockProvider(ctx, deleteRequest); !errors.As(err, &held) || held.Reason != gateway.NativeStockBlockedDirIntake {
+		t.Fatalf("stock row disappearance changed the DELETE refusal: %v", err)
+	}
+	afterRemoval, err := store.ReadGuardedDirProviderOriginal(ctx, f.authA, recovered.Handle, nil)
+	if err != nil || afterRemoval.Original != original.Original || afterRemoval.Handle != original.Handle ||
+		afterRemoval.DeleteRecorded || afterRemoval.Release != nil || owner.retireWrites.Load() != 0 || owner.creates.Load() != 1 {
+		t.Fatalf("stock row disappearance changed the original or its retirement state: %v", err)
+	}
+	state, err = store.ReadBrokerGrantState(ctx)
+	if err != nil || state.Allocated.Global.Runners != 1 || state.Allocated.Pools[f.poolA].Runners != 1 || state.Allocated.Pools[f.poolB].Runners != 0 {
+		t.Fatalf("stock row disappearance changed the shared charge: %+v, %v", state.Allocated, err)
+	}
+	if _, err := issue(b, f.authB, f.dirHostBindingSeqB, "b-waits-after-stock-row-removal"); err == nil {
+		t.Fatal("stock row disappearance credited the original slot")
+	}
 	owner.closed.Store(true)
 	if resp, err := remove(); err == nil || resp.BlockedReason != gateway.NativeStockBlockedDirRetirement || owner.retireWrites.Load() != 1 {
 		t.Fatalf("missing storage proof did not hold the slot: %+v %v", resp, err)
