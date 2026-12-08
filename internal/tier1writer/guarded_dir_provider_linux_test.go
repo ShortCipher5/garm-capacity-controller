@@ -134,4 +134,54 @@ func TestFirstStockDirProviderCreateChargesBeforeOwnerDispatch(t *testing.T) {
 	if err != nil || final.Allocated.Global.Runners != 1 || len(final.Reservations) != 1 || mock.creates.Load() != 1 {
 		t.Fatalf("retry changed original admission or dispatch: %v", err)
 	}
+	// A replaced owner neither consumes the old grant nor inherits its charge.
+	successor := owner.Record()
+	successor.DomainID = strings.Repeat("1", 64)
+	successor.PolicyDigest = strings.Repeat("2", 64)
+	successor.NativeServerKey = strings.Repeat("3", 64)
+	successor.Incarnation = strings.Repeat("4", 64)
+	successor.ScopeSHA256 = strings.Repeat("5", 64)
+	successor.NativeOrigin = nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + successor.DomainID))
+	successor.NativeScope = nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + successor.DomainID + "\x00default"))
+	f.dirSuccessorEpoch.Store(&successor)
+	nextConfig := cfg
+	nextConfig.DomainID, nextConfig.PolicyDigest = successor.DomainID, successor.PolicyDigest
+	nextConfig.ExpectedOwnerEpoch, nextConfig.ExpectedOwnerScope = successor.Incarnation, successor.ScopeSHA256
+	nextEpoch, err := nativeidentity.ObserveOwnerEpoch(ctx, nextConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := pin
+	next.PreviousAllocationSHA = strings.Repeat("6", 64)
+	next.Allocation.ID, next.Allocation.RequestKey = strings.Repeat("d", 64), strings.Repeat("d", 64)
+	next.Allocation.DomainID, next.Allocation.PolicyDigest = successor.DomainID, successor.PolicyDigest
+	next.Allocation.NativeServerKey, next.Allocation.NativeOrigin, next.Allocation.NativeScope = successor.NativeServerKey, successor.NativeOrigin, successor.NativeScope
+	next.Allocation.OwnerIncarnation, next.Allocation.OwnerScopeSHA256 = successor.Incarnation, successor.ScopeSHA256
+	next.Allocation.BackingFile.Inode++
+	next.Allocation.SourceDirectory.MountID++
+	next.Allocation.FilesystemUUID = "8ee0a53a-4c2e-47f2-8356-de709339df36"
+	if err := store.EnrollGuardedDirGeneration(ctx, next, nextEpoch); !errors.Is(err, admission.ErrGuardedDirLifecycle) {
+		t.Fatalf("incorrect predecessor was not fenced: %v", err)
+	}
+	next.PreviousAllocationSHA = a.Digest()
+	if err := store.EnrollGuardedDirGeneration(ctx, next, nextEpoch); err != nil {
+		t.Fatal(err)
+	}
+	currentOwner, err := nativeidentity.ObserveOwnerEpoch(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnrollGuardedDirGeneration(ctx, pin, currentOwner); !errors.Is(err, admission.ErrGuardedDirLifecycle) {
+		t.Fatalf("old configuration could be promoted on rollback: %v", err)
+	}
+	if err := store.VerifyRetainedGuardedDirGeneration(ctx, pin); err != nil {
+		t.Fatalf("original enrollment could no longer be recovered: %v", err)
+	}
+	if _, err := gateway.CreateStockProvider(ctx, op, 1, b, f.authA); !errors.Is(err, errGatewayCreateRecoveryRequired) || mock.creates.Load() != 1 {
+		t.Fatalf("generation change redispatched original CREATE: %v", err)
+	}
+	final, err = store.ReadBrokerGrantState(ctx)
+	if err != nil || final.Allocated.Global.Runners != 1 {
+		t.Fatalf("generation change freed the original charge: %v", err)
+	}
 }

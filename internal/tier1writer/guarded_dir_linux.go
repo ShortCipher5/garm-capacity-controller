@@ -35,6 +35,7 @@ const (
 
 type GuardedDirWriterEnrollment struct {
 	Provider      *GuardedDirProviderEnrollment
+	RetainedOnly  bool
 	Route         admission.GuardedDirRoute
 	Lease         *dircustody.Client
 	Reader        *dircustody.Client
@@ -140,6 +141,9 @@ func (s *Server) AttachGuardedDirWriter(ctx context.Context, entries []GuardedDi
 				return ErrUnavailable
 			}
 		}
+		if entry.RetainedOnly && (!a.Staged() || entry.Provider != nil) {
+			return ErrUnavailable
+		}
 		if entry.Provider != nil {
 			provider := entry.Provider
 			if !a.Staged() || provider.Owner == nil || provider.Metadata == nil ||
@@ -150,16 +154,38 @@ func (s *Server) AttachGuardedDirWriter(ctx context.Context, entries []GuardedDi
 		}
 
 		entry.owner = nativeidentity.Configuration{
-			Endpoint: entry.OwnerEndpoint, TLS: entry.OwnerTLS, DomainID: owner.DomainID, PolicyDigest: owner.PolicyDigest,
+			Endpoint: entry.OwnerEndpoint, TLS: entry.OwnerTLS, DomainID: a.DomainID, PolicyDigest: a.PolicyDigest,
 			OwnerClientLeaf: owner.OwnerClientLeaf, OwnerServerLeaf: owner.OwnerServerLeaf, StorageBackend: nativeidentity.DirStorageBackend,
 			ExpectedOwnerEpoch: a.OwnerIncarnation, ExpectedOwnerScope: a.OwnerScopeSHA256,
+		}
+		if entry.RetainedOnly {
+			if err := s.store.VerifyRetainedGuardedDirGeneration(ctx, entry.Route); err != nil {
+				return err
+			}
+			scopes[a.RequestKey] = entry
+			continue
 		}
 		observed, err := nativeidentity.ObserveOwnerEpoch(ctx, entry.owner)
 		if err != nil || !entry.Route.MatchesOwnerEpoch(observed) {
 			return ErrUnavailable
 		}
-		if _, err := s.store.BindOrVerifyNativeOwnerEpoch(ctx, owner.DomainBindingSequence, observed); err != nil {
-			return err
+		if entry.Route.PreviousAllocationSHA == "" {
+			if _, err := s.store.BindOrVerifyNativeOwnerEpoch(ctx, owner.DomainBindingSequence, observed); err != nil {
+				return err
+			}
+		}
+		if a.Staged() {
+			if entry.Route.PreviousAllocationSHA == "" {
+				// The first observation creates the base fence. Enrollment
+				// needs a separate live challenge after that durable bind.
+				observed, err = nativeidentity.ObserveOwnerEpoch(ctx, entry.owner)
+				if err != nil {
+					return ErrUnavailable
+				}
+			}
+			if err := s.store.EnrollGuardedDirGeneration(ctx, entry.Route, observed); err != nil {
+				return err
+			}
 		}
 		scopes[a.RequestKey] = entry
 	}

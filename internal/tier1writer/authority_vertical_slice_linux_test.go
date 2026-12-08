@@ -132,6 +132,7 @@ type activeWriterFixture struct {
 	attachStock               func(*testing.T, *Server)
 	lifecycleOwner            jobobserver.Owner
 	ownerClaimsReplacement    atomic.Bool
+	dirSuccessorEpoch         atomic.Pointer[nativeidentity.OwnerEpochRecord]
 	poolAClaimsSiblingRepo    atomic.Bool
 	dirStockSource            stockidentity.Configuration
 	dirImage                  protectedboot.ImageDescriptor
@@ -226,6 +227,15 @@ func setupActiveTier1BackendFixture(t *testing.T, backend string) *activeWriterF
 	fixtureIncarnation, fixtureScope := strings.Repeat("7", 64), strings.Repeat("8", 64)
 	ownerSrv, ownerCliTLS, ownerAuthTLS := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == nativeidentity.OwnerEpochPath {
+			if successor := f.dirSuccessorEpoch.Load(); successor != nil &&
+				r.Header.Get(nativeidentity.OwnerEpochHeader) == successor.Incarnation {
+				record := *successor
+				record.Challenge = r.Header.Get(nativeidentity.OwnerEpochChallengeHeader)
+				w.Header().Set(nativeidentity.OwnerEpochHeader, record.Incarnation)
+				w.Header().Set(nativeidentity.OwnerEpochScopeHeader, record.ScopeSHA256)
+				_ = json.NewEncoder(w).Encode(record)
+				return
+			}
 			incarnation := fixtureIncarnation
 			if f.ownerClaimsReplacement.Load() {
 				incarnation = strings.Repeat("a", 64)

@@ -120,7 +120,7 @@ func (s *SQLiteStore) ActiveRecordGuardedDirBootstrap(ctx context.Context, env T
 	env.OpKind = "record_guarded_dir_bootstrap"
 	_, replay, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error) {
 		if !guardedDirRouteMatches(act, pin, env.CallerFingerprint, nil) ||
-			guardedDirOwnerCurrent(tx, s.now(), act, pin, epoch) != nil {
+			guardedDirCheckOwner(tx, s.now(), act, pin, epoch, false) != nil {
 			return nil, ErrGuardedDirLifecycle
 		}
 		req, err := guardedDirCharge(tx, pin, auth.Generation)

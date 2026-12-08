@@ -53,8 +53,7 @@ func (s *SQLiteStore) ActiveIssueGuardedDirGrant(ctx context.Context, env Tier1W
 			return nil, err
 		}
 		b := bindings[a.Host]
-		if b.Sequence != grant.HostBindingSequence || b.ServerVersion != "7.0.2" || b.ServerKeyFingerprint != a.NativeServerKey ||
-			b.OriginFingerprint != a.NativeOrigin || b.ScopeFingerprint != a.NativeScope {
+		if b.Sequence != grant.HostBindingSequence || !guardedDirHostMatches(pin, b) {
 			return nil, ErrGuardedDirLifecycle
 		}
 		reservations, err := sqliteReservations(tx)
@@ -103,4 +102,13 @@ func (s *SQLiteStore) ActiveIssueGuardedDirGrant(ctx context.Context, env Tier1W
 		return BrokerGrant{}, false, 0, ErrUncertain
 	}
 	return result, replay, seq, nil
+}
+
+// A successor has its own authenticated private daemon. The original logical
+// host binding still participates in broker policy and inventory accounting.
+func guardedDirHostMatches(pin GuardedDirRoute, b HostBinding) bool {
+	a := pin.Allocation
+	return b.Host == a.Host && b.ServerVersion == nativeidentity.DirIncusVersion &&
+		(pin.PreviousAllocationSHA != "" || b.ServerKeyFingerprint == a.NativeServerKey &&
+			b.OriginFingerprint == a.NativeOrigin && b.ScopeFingerprint == a.NativeScope)
 }

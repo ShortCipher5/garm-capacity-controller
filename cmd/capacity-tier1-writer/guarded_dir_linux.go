@@ -25,6 +25,7 @@ type writerGuardedDirProviderConfig struct {
 
 type writerGuardedDirConfig struct {
 	Provider      *writerGuardedDirProviderConfig `json:"provider,omitempty"`
+	RetainedOnly  bool                            `json:"retained_only,omitempty"`
 	Route         admission.GuardedDirRoute       `json:"route"`
 	Endpoint      string                          `json:"custodian_endpoint"`
 	ServerSPKI    string                          `json:"custodian_spki_sha256"`
@@ -119,7 +120,7 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 			provider = &tier1writer.GuardedDirProviderEnrollment{Policy: policy, Metadata: metadata, Stock: source, Owner: dispatch}
 		}
 
-		entries = append(entries, tier1writer.GuardedDirWriterEnrollment{Route: config.Route, Lease: lease, Reader: reader, Provider: provider,
+		entries = append(entries, tier1writer.GuardedDirWriterEnrollment{Route: config.Route, Lease: lease, Reader: reader, Provider: provider, RetainedOnly: config.RetainedOnly,
 			OwnerEndpoint: config.OwnerEndpoint, OwnerTLS: ownerTrust, CreateSigner: signer,
 			ObservePool: func(ctx context.Context, scope admission.StockProviderAuthority) (stockidentity.Observation, error) {
 				return stockidentity.Observe(ctx, stockidentity.Configuration{Endpoint: garm.Endpoint, TLS: trust,

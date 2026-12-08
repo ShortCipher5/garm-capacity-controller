@@ -122,7 +122,10 @@ func (s *SQLiteStore) admitPlacement(ctx context.Context, request PlacementReque
 	return result, nil
 }
 
-type placementGuard func(Allocations, HostBinding, Request, *BrokerGrant) error
+type placementGuard struct {
+	dirAllocationKey string
+	check            func(Allocations, HostBinding, Request, *BrokerGrant) error
+}
 
 func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, stock *stockProviderOrigin, guards ...placementGuard) (ExecutionPlan, error, error) {
 	var result ExecutionPlan
@@ -238,7 +241,11 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 	}
 	var stockGrant *BrokerGrant
 	if stock != nil {
-		selectedGrant, err := selectStockGrant(tx, request, stock.Authority, now, config, allocated, shared)
+		var dirAllocationKey string
+		if len(guards) != 0 {
+			dirAllocationKey = guards[0].dirAllocationKey
+		}
+		selectedGrant, err := selectStockGrant(tx, request, stock.Authority, now, config, allocated, shared, dirAllocationKey)
 		if err != nil {
 			return deny("placement_denied_broker_grant", err)
 		}
@@ -310,7 +317,7 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 	req := prototype
 	req.Host = selected
 	for _, guard := range guards {
-		if err := guard(allocated, bindings[selected], req, stockGrant); err != nil {
+		if err := guard.check(allocated, bindings[selected], req, stockGrant); err != nil {
 			return deny("placement_denied_guard", err)
 		}
 	}

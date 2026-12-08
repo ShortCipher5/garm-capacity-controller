@@ -1094,7 +1094,7 @@ func markSupersededGrants(tx *sql.Tx, grants []BrokerGrant, profiles map[string]
 	return nil
 }
 
-func selectStockGrant(tx *sql.Tx, r PlacementRequest, a StockProviderAuthority, now time.Time, config Config, allocated Allocations, shared *sharedAdmission) (BrokerGrant, error) {
+func selectStockGrant(tx *sql.Tx, r PlacementRequest, a StockProviderAuthority, now time.Time, config Config, allocated Allocations, shared *sharedAdmission, dirAllocationKey string) (BrokerGrant, error) {
 	all, e := sqliteBrokerGrants(tx)
 	if e != nil {
 		return BrokerGrant{}, e
@@ -1115,6 +1115,15 @@ func selectStockGrant(tx *sql.Tx, r PlacementRequest, a StockProviderAuthority, 
 	for _, g := range all {
 		if (shared != nil && !g.EvidenceBound) || !g.RedeemableAt(now) || !grantProfileMatches(g.Spec, r, a) {
 			continue
+		}
+		if dirAllocationKey != "" {
+			var exact bool
+			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM guarded_dir_grant_links WHERE grant_id=? AND request_key=?)", g.ID, dirAllocationKey).Scan(&exact); err != nil {
+				return BrokerGrant{}, err
+			}
+			if !exact {
+				continue
+			}
 		}
 		host, hostOK := config.Hosts[g.Spec.Host]
 		pool, poolOK := config.Pools[r.Pool]

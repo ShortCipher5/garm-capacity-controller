@@ -22,15 +22,17 @@ var ErrGuardedDirLifecycle = errors.New("guarded dir original or authority unava
 // GuardedDirRoute is a protected writer-side pin. Never decode it from a
 // provider or owner RPC body. The stock scope must also match active enrollment.
 type GuardedDirRoute struct {
-	Allocation nativeidentity.DirAllocation `json:"allocation"`
-	OwnerKey   string                       `json:"owner_public_key_hex"`
-	StorageKey string                       `json:"storage_public_key_hex"`
-	FreeFloor  uint64                       `json:"free_floor_bytes"`
+	Allocation            nativeidentity.DirAllocation `json:"allocation"`
+	PreviousAllocationSHA string                       `json:"previous_allocation_sha256,omitempty"`
+	OwnerKey              string                       `json:"owner_public_key_hex"`
+	StorageKey            string                       `json:"storage_public_key_hex"`
+	FreeFloor             uint64                       `json:"free_floor_bytes"`
 }
 
 func (r GuardedDirRoute) Valid() bool {
 	return r.Allocation.Valid() && r.Allocation.NativeProject == "default" && nonZeroDigest(r.OwnerKey) && nonZeroDigest(r.StorageKey) &&
-		r.OwnerKey != r.StorageKey && r.FreeFloor > 0
+		r.OwnerKey != r.StorageKey && r.FreeFloor > 0 &&
+		(r.PreviousAllocationSHA == "" || r.Allocation.Staged() && nonZeroDigest(r.PreviousAllocationSHA) && r.PreviousAllocationSHA != r.Allocation.Digest())
 }
 
 func (r GuardedDirRoute) keys() (owner, storage ed25519.PublicKey) {
@@ -107,7 +109,7 @@ func (pin GuardedDirRoute) ActivatedOwner(act Tier1ActivationRecord) (Tier1Owner
 		return Tier1OwnerIdentityPin{}, false
 	}
 	for _, owner := range act.Spec.Owners {
-		if owner.Host == a.Host && owner.DomainID == a.DomainID && owner.PolicyDigest == a.PolicyDigest {
+		if owner.Host == a.Host && (owner.DomainID == a.DomainID && owner.PolicyDigest == a.PolicyDigest || pin.PreviousAllocationSHA != "") {
 			return owner, true
 		}
 	}
@@ -134,9 +136,39 @@ func (pin GuardedDirRoute) MatchesOwnerEpoch(observation nativeidentity.OwnerEpo
 }
 
 func guardedDirOwnerCurrent(tx *sql.Tx, now time.Time, act Tier1ActivationRecord, pin GuardedDirRoute, observation nativeidentity.OwnerEpochObservation) error {
+	return guardedDirCheckOwner(tx, now, act, pin, observation, true)
+}
+
+func guardedDirCheckOwner(tx *sql.Tx, now time.Time, act Tier1ActivationRecord, pin GuardedDirRoute,
+	observation nativeidentity.OwnerEpochObservation, current bool) error {
 	owner, ok := pin.ActivatedOwner(act)
 	if !ok || !pin.MatchesOwnerEpoch(observation) {
 		return ErrGuardedDirLifecycle
+	}
+	if pin.Allocation.Staged() {
+		installed, err := dirGenerationSchema(tx, false)
+		if err != nil {
+			return err
+		}
+		if installed {
+			latest, _, err := latestDirGeneration(tx, pin.Allocation)
+			if err == nil {
+				exact := latest == pin
+				if !current && !exact {
+					exact, err = exactDirGeneration(tx, pin)
+				}
+				if err != nil || !exact || !dirGenerationOwnerMatches(tx, now, act, pin, observation) {
+					return ErrGuardedDirLifecycle
+				}
+				return nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		if pin.PreviousAllocationSHA != "" {
+			return ErrGuardedDirLifecycle
+		}
 	}
 	return activeGrantOwnerCurrent(tx, now, owner, observation, nil)
 }
@@ -254,14 +286,13 @@ func (s *SQLiteStore) admitGuardedDirStockPlacement(ctx context.Context, env Tie
 			}
 			now := s.now()
 			available, _, ok := sample.Current(a, now)
-			if r.Host != a.Host || b.ServerVersion != "7.0.2" || b.ServerKeyFingerprint != a.NativeServerKey || b.OriginFingerprint != a.NativeOrigin ||
-				b.ScopeFingerprint != a.NativeScope || !ok || !sample.SameCustodyChallenge(lease) || !lease.SignedBy(key) || !lease.PermitsCreate(a, now) ||
+			if r.Host != a.Host || !guardedDirHostMatches(pin, b) || !ok || !sample.SameCustodyChallenge(lease) || !lease.SignedBy(key) || !lease.PermitsCreate(a, now) ||
 				!meetsDirHeadroom(available, pin.FreeFloor, a.AllocatedBytes, charges.Hosts[r.Host].Disk) {
 				return ErrGuardedDirLifecycle
 			}
 			return nil
 		}
-		plan, denied, err := s.admitPlacementTx(tx, request, &origin, guard)
+		plan, denied, err := s.admitPlacementTx(tx, request, &origin, placementGuard{dirAllocationKey: a.RequestKey, check: guard})
 		if err != nil {
 			return nil, err
 		}
@@ -375,7 +406,7 @@ func (s *SQLiteStore) ActiveRecordGuardedDirLifecycle(ctx context.Context, env T
 			return nil, ErrGuardedDirLifecycle
 		}
 		if a.Staged() {
-			if err := guardedDirOwnerCurrent(tx, s.now(), act, pin, ownerEpoch[0]); err != nil {
+			if err := guardedDirCheckOwner(tx, s.now(), act, pin, ownerEpoch[0], false); err != nil {
 				return nil, err
 			}
 			if in.Started != nil {
