@@ -12,12 +12,18 @@ const placementHolds = {
   host_observation_unavailable: "Fresh host observation required",
   host_observed_unhealthy: "Host reported unhealthy",
   ledger_pool_unassigned: "Pool has no ledger assignment",
+  pool_profile_unverified: "Verified runner-size mapping required",
+  repository_charge_attribution_incomplete: "Repository charge attribution is incomplete",
   upstream_pool_disabled: "Pool disabled in GARM",
   controller_runner_cap_zero: "Controller runner cap is zero",
   controller_runner_cap_exceeded: "Controller runner cap exceeded",
   controller_runner_cap_reached: "Controller runner cap reached",
 };
 const resources = value => value ? `${value.cpu_millis}m / ${value.ram_mib} MiB / ${value.runners} runner(s)${value.disk_mib>0?` / ${value.disk_mib} MiB disk`:""}` : "Unavailable";
+const upstreamPoolStatus = {
+  ownership_conflict: "GARM pool ownership conflicts with the controller policy",
+  not_observed: "Pool absent from the authenticated settings snapshot",
+};
 
 export function ScalingLimitsSummary({ read, initialView = null }) {
   const [view, setView] = useState(initialView);
@@ -54,23 +60,26 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
       {message && <p role="status" className="error">{message}</p>}
       {view && (
         <div className="scaling-summary-body">
-          <p>Ledger snapshot {view.observed_at ? new Date(view.observed_at).toLocaleString() : "unavailable"} · {view.upstream_observed_at
-            ? `GARM read ${new Date(view.upstream_observed_at).toLocaleString()}` : "Current GARM settings unavailable"}</p>
+          <p>Ledger snapshot {view.observed_at ? new Date(view.observed_at).toLocaleString() : "unavailable"}
+            {Number.isSafeInteger(view.ledger_sequence) && ` · Sequence ${view.ledger_sequence}`}
+            {Number.isSafeInteger(view.broker_policy_revision) && ` · Policy revision ${view.broker_policy_revision}`} · {view.upstream_observed_at
+            ? `GARM settings captured ${new Date(view.upstream_observed_at).toLocaleString()}` : "GARM settings unavailable"}</p>
           <p className="muted">{view.policy_vs_upstream_notice}</p>
           <p className="muted">{view.lowering_cap_notice}</p>
           <p className="muted">{view.profile_change_notice}</p>
+          {view.unattributed_charged_runners > 0 && <p>{view.unattributed_charged_runners} charged runners have unresolved repository ownership and remain included in ledger totals.</p>}
 
-          <h3>Global &amp; host controller budgets vs live usage</h3>
+          <h3>Global and host controller budgets and charges</h3>
           <div className="table-wrap">
             <table>
               <thead>
-                <tr><th>Scope</th><th>Mode</th><th>Desired budget (CPU / RAM / Runners)</th><th>Live charged usage</th><th>Status</th></tr>
+                <tr><th>Scope</th><th>Mode</th><th>Configured budget (CPU / RAM / Runners)</th><th>Ledger charges</th><th>Status</th></tr>
               </thead>
               <tbody>
                 {[view.global, ...(view.hosts || [])].map((entry) => (
                   <tr key={entry.id}>
                     <td><strong>{entry.id}</strong></td>
-                    <td>{entry.mode || "global"}{entry.observation_status && <div>Backend observation {entry.observation_status}{entry.observed_at && ` · ${new Date(entry.observed_at).toLocaleString()}`}</div>}</td>
+                    <td>{entry.mode || "global"}{entry.observation_status && <div>Backend observation at capture: {entry.observation_status}{entry.observed_at && ` · ${new Date(entry.observed_at).toLocaleString()}`}</div>}</td>
                     <td>{resources(entry.budget)}</td>
                     <td>{resources(entry.allocated)}</td>
                     <td>
@@ -95,7 +104,7 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
                     <th>Repository / Pool</th>
                     <th>Desired controller policy</th>
                     <th>Effective upstream GARM</th>
-                    <th>Live charged runners</th>
+                    <th>Charged capacity</th>
                     <th>Status</th>
                   </tr>
                 </thead>
@@ -109,7 +118,7 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
                         </td>
                         <td>Weight {repo.controller_weight} · Cap {repo.controller_max_runners} runners</td>
                         <td>{repo.upstream_pool_balancing_type ? `Balancer: ${repo.upstream_pool_balancing_type}` : (view.upstream_garm_available ? "Not observed in GARM" : "Upstream GARM not connected")}</td>
-                        <td>{repo.live_allocated_runners}</td>
+                        <td>{repo.live_allocated_runners}{repo.charge_attribution === "incomplete" && <div>Partial attribution</div>}</td>
                         <td>
                           {repo.over_limit_new_placements_stopped
                             ? <span className="pill amber">Over limit — new placements stopped</span>
@@ -128,7 +137,7 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
                           <td>
                             {pool.upstream_garm
                               ? `max=${pool.upstream_garm.max_runners}, min_idle=${pool.upstream_garm.min_idle_runners}, priority=${pool.upstream_garm.priority}, ${pool.upstream_garm.enabled ? "enabled" : "disabled"}`
-                              : "Upstream GARM settings unavailable"}
+                              : upstreamPoolStatus[pool.upstream_state] || "Upstream GARM settings unavailable"}
                             {pool.upstream_differs_from_controller && <div className="drain-warning">Differs from controller policy</div>}
                           </td>
                           <td>{pool.ledger_charged ? resources(pool.ledger_charged) : pool.live_allocated_runners}</td>

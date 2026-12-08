@@ -128,11 +128,40 @@ func TestProfileRetireAndScalingSummaryDesiredVsUpstreamAndOverLimit(t *testing.
 	if len(view.Repositories) != 1 || !view.Repositories[0].OverLimitNewPlacementsPaused || view.Repositories[0].ControllerWeight != 3 {
 		t.Fatalf("expected repo over-limit with weight 3, got %+v", view.Repositories)
 	}
+	if view.Repositories[0].ChargeAttribution != "incomplete" || view.UnattributedRunners != 0 {
+		t.Fatalf("policy-only association presented as verified: %+v", view.Repositories[0])
+	}
 	p := view.Repositories[0].Pools[0]
 	if !p.OverLimitNewPlacementsPaused || p.ControllerMaxRunners != 1 || p.UpstreamGarm == nil || p.UpstreamGarm.MaxRunners != 5 || !p.UpstreamDiffersFromPolicy {
 		t.Fatalf("expected pool desired(1) vs upstream(5) divergence and over-limit flag, got %+v", p)
 	}
 	if len(view.Profiles) != 1 || !view.Profiles[0].Retired || view.Profiles[0].RetiredReason != "replaced by linux-v2" {
 		t.Fatalf("expected retired profile in scaling summary, got %+v", view.Profiles)
+	}
+}
+
+func TestScalingRepositoryChargesIncludesHistoricalSiblingsAndWithholdsAmbiguousOwners(t *testing.T) {
+	state := admission.BrokerGrantState{
+		Policy: admission.BrokerPolicy{Repositories: []admission.BrokerRepositoryPolicy{
+			{ID: "repo", Pools: []admission.BrokerPoolPolicy{{ID: "active"}, {ID: "policy-only"}}},
+		}},
+		PoolProfiles: map[string]admission.BrokerPoolProfile{
+			"active":      {Repository: "repo", SourceIdentity: "source"},
+			"old-sibling": {Repository: "repo", SourceIdentity: "source"},
+			"changed":     {Repository: "repo", SourceIdentity: "source"},
+		},
+		PoolOwnerConflicts: map[string]bool{"changed": true},
+		Allocated: admission.Allocations{Pools: map[string]admission.Resources{
+			"active": {Runners: 2}, "old-sibling": {Runners: 3}, "policy-only": {Runners: 1}, "changed": {Runners: 4}, "unknown": {Runners: 1},
+		}},
+	}
+	totals, incomplete, unassigned := scalingRepositoryCharges(state)
+	if totals["repo"] != 6 || !incomplete["repo"] || unassigned != 5 {
+		t.Fatalf("wrong repository accounting: charges=%v incomplete=%v unassigned=%d", totals, incomplete, unassigned)
+	}
+	state.PoolProfiles["old-sibling"] = admission.BrokerPoolProfile{Repository: "repo", SourceIdentity: "other-source"}
+	totals, incomplete, unassigned = scalingRepositoryCharges(state)
+	if totals["repo"] != 1 || !incomplete["repo"] || unassigned != 10 {
+		t.Fatalf("combined incompatible scopes: charges=%v incomplete=%v unassigned=%d", totals, incomplete, unassigned)
 	}
 }

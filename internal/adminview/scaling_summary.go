@@ -40,6 +40,7 @@ type ScalingPoolSummary struct {
 	SizeProfileSequence          int64                `json:"size_profile_sequence,omitempty"`
 	SizeProfileResources         *admission.Resources `json:"size_profile_resources,omitempty"`
 	UpstreamGarm                 *ScalingPoolUpstream `json:"upstream_garm,omitempty"`
+	UpstreamState                string               `json:"upstream_state"`
 	UpstreamDiffersFromPolicy    bool                 `json:"upstream_differs_from_controller"`
 	LedgerBudget                 *admission.Resources `json:"ledger_budget,omitempty"`
 	LedgerCharged                admission.Resources  `json:"ledger_charged"`
@@ -61,6 +62,7 @@ type ScalingRepositorySummary struct {
 	ControllerWeight             uint32               `json:"controller_weight"`
 	ControllerMaxRunners         int64                `json:"controller_max_runners"`
 	LiveAllocatedRunners         int64                `json:"live_allocated_runners"`
+	ChargeAttribution            string               `json:"charge_attribution"`
 	OverLimitNewPlacementsPaused bool                 `json:"over_limit_new_placements_stopped"`
 	UpstreamPoolBalancingType    string               `json:"upstream_pool_balancing_type,omitempty"`
 	Pools                        []ScalingPoolSummary `json:"pools"`
@@ -87,6 +89,7 @@ type ScalingSummaryView struct {
 	BrokerPolicyRevision   int64                      `json:"broker_policy_revision"`
 	UpstreamGarmAvailable  bool                       `json:"upstream_garm_available"`
 	UpstreamObservedAt     *time.Time                 `json:"upstream_observed_at,omitempty"`
+	UnattributedRunners    int64                      `json:"unattributed_charged_runners"`
 	LedgerSequence         int64                      `json:"ledger_sequence"`
 	Global                 ScalingLimitBudget         `json:"global"`
 	Hosts                  []ScalingLimitBudget       `json:"hosts"`
@@ -141,6 +144,7 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 		profiles = []admission.Profile{}
 	}
 	mappings := snap.PoolProfiles
+	repoCharges, incompleteCharges, unassigned := scalingRepositoryCharges(snap)
 
 	upstreamRepos := map[string]garmapi.ManagedRepository{}
 	upstreamPools := map[string]garmapi.ManagedPool{}
@@ -165,6 +169,7 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 		ObservedAt:            now,
 		LedgerSequence:        snap.Sequence,
 		UpstreamObservedAt:    upstreamAt,
+		UnattributedRunners:   unassigned,
 		PolicyRevision:        admission.PolicyRevision(snap.Config),
 		BrokerPolicyRevision:  bp.Revision,
 		UpstreamGarmAvailable: upstreamAt != nil,
@@ -219,6 +224,9 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 			hold = "host_observed_unhealthy"
 		default:
 			hold = scalingBudgetHold(host.Budget, alloc, true)
+			if hold == "" && !snap.Ready {
+				hold = "ledger_reconciliation_required"
+			}
 		}
 		view.Hosts = append(view.Hosts, ScalingLimitBudget{
 			ID:                           id,
@@ -238,7 +246,12 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 			RepositoryID:         repo.ID,
 			ControllerWeight:     repo.Weight,
 			ControllerMaxRunners: repo.MaxRunners,
+			LiveAllocatedRunners: repoCharges[repo.ID],
+			ChargeAttribution:    "verified",
 			Pools:                []ScalingPoolSummary{},
+		}
+		if incompleteCharges[repo.ID] || unassigned > 0 {
+			repoSum.ChargeAttribution = "incomplete"
 		}
 		if upRepo, ok := upstreamRepos[repo.ID]; ok {
 			repoSum.Owner = upRepo.Owner
@@ -248,7 +261,6 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 		for _, pool := range repo.Pools {
 			charged := snap.Allocated.Pools[pool.ID]
 			allocRunners := charged.Runners
-			repoSum.LiveAllocatedRunners += allocRunners
 			pSum := ScalingPoolSummary{
 				PoolID:                       pool.ID,
 				RepositoryID:                 repo.ID,
@@ -256,6 +268,7 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 				ControllerWarmIdle:           pool.WarmIdle,
 				LiveAllocatedRunners:         allocRunners,
 				LedgerCharged:                charged,
+				UpstreamState:                "unavailable",
 				PlacementHold:                scalingRunnerCapHold(pool.MaxRunners, allocRunners),
 				OverLimitNewPlacementsPaused: allocRunners > pool.MaxRunners,
 			}
@@ -268,13 +281,16 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 			} else if pSum.PlacementHold == "" {
 				pSum.PlacementHold = "ledger_pool_unassigned"
 			}
-			if mapping, ok := mappings[pool.ID]; ok {
+			if mapping, ok := mappings[pool.ID]; ok && mapping.Repository == repo.ID && !snap.PoolOwnerConflicts[pool.ID] {
 				res := mapping.Resources
 				pSum.SizeProfile = mapping.SizeProfile
 				pSum.SizeProfileSequence = mapping.Sequence
 				pSum.SizeProfileResources = &res
+			} else if pSum.PlacementHold == "" {
+				pSum.PlacementHold = "pool_profile_unverified"
 			}
 			if upPool, ok := upstreamPools[pool.ID]; ok && upPool.RepositoryID == repo.ID {
+				pSum.UpstreamState = "observed"
 				pSum.UpstreamGarm = &ScalingPoolUpstream{
 					Source:         "upstream_garm",
 					Enabled:        upPool.Enabled,
@@ -288,11 +304,24 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 				if upPool.MaxRunners != uint64(pool.MaxRunners) || upPool.MinIdleRunners != uint64(pool.WarmIdle) {
 					pSum.UpstreamDiffersFromPolicy = true
 				}
+			} else if ok {
+				pSum.UpstreamState = "ownership_conflict"
+			} else if upstreamAt != nil {
+				pSum.UpstreamState = "not_observed"
+			}
+			if pSum.PlacementHold == "" && !snap.Ready {
+				pSum.PlacementHold = "ledger_reconciliation_required"
 			}
 			repoSum.Pools = append(repoSum.Pools, pSum)
 		}
 		repoSum.OverLimitNewPlacementsPaused = repoSum.LiveAllocatedRunners > repo.MaxRunners
 		repoSum.PlacementHold = scalingRunnerCapHold(repo.MaxRunners, repoSum.LiveAllocatedRunners)
+		if repoSum.PlacementHold == "" && repoSum.ChargeAttribution == "incomplete" {
+			repoSum.PlacementHold = "repository_charge_attribution_incomplete"
+		}
+		if repoSum.PlacementHold == "" && !snap.Ready {
+			repoSum.PlacementHold = "ledger_reconciliation_required"
+		}
 		view.Repositories = append(view.Repositories, repoSum)
 	}
 
@@ -322,6 +351,47 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = json.NewEncoder(w).Encode(view)
+}
+
+// Attribute current charges from immutable ownership, including unlisted
+// sibling pools. A configured association alone remains a partial subtotal.
+func scalingRepositoryCharges(snap admission.BrokerGrantState) (map[string]int64, map[string]bool, int64) {
+	configured := map[string]string{}
+	for _, repo := range snap.Policy.Repositories {
+		for _, pool := range repo.Pools {
+			configured[pool.ID] = repo.ID
+		}
+	}
+	owners := map[string]admission.BrokerPoolProfile{}
+	incomplete := map[string]bool{}
+	conflictingRepositories := map[string]bool{}
+	for _, profile := range snap.PoolProfiles {
+		if previous, exists := owners[profile.Repository]; exists && (previous.SourceIdentity != profile.SourceIdentity || previous.Authority.Controller != profile.Authority.Controller) {
+			conflictingRepositories[profile.Repository] = true
+		}
+		owners[profile.Repository] = profile
+	}
+	byRepo := map[string]int64{}
+	var unassigned int64
+	for poolID, charged := range snap.Allocated.Pools {
+		if charged.Runners == 0 {
+			continue
+		}
+		profile, mapped := snap.PoolProfiles[poolID]
+		repoID := configured[poolID]
+		switch {
+		case snap.PoolOwnerConflicts[poolID] || conflictingRepositories[profile.Repository] || (mapped && repoID != "" && profile.Repository != repoID):
+			unassigned += charged.Runners
+		case mapped:
+			byRepo[profile.Repository] += charged.Runners
+		case repoID != "":
+			incomplete[repoID] = true
+			byRepo[repoID] += charged.Runners
+		default:
+			unassigned += charged.Runners
+		}
+	}
+	return byRepo, incomplete, unassigned
 }
 
 func scalingRunnerCapHold(cap, used int64) string {

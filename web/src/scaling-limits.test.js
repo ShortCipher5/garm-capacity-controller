@@ -31,6 +31,7 @@ test("ScalingLimitsSummary displays desired controller policy vs effective upstr
         policy_revision: "a".repeat(64),
         broker_policy_revision: 2,
         upstream_garm_available: true,
+        unattributed_charged_runners: 1,
         policy_vs_upstream_notice: "Desired controller policy is separate from effective upstream Stock GARM settings.",
         lowering_cap_notice: "Lowering a cap blocks new placements without deleting active runners.",
         profile_change_notice: "Profile edits apply only to eligible new runners.",
@@ -56,6 +57,7 @@ test("ScalingLimitsSummary displays desired controller policy vs effective upstr
           controller_weight: 3,
           controller_max_runners: 1,
           live_allocated_runners: 2,
+          charge_attribution: "incomplete",
           over_limit_new_placements_stopped: true,
           upstream_pool_balancing_type: "pack",
           pools: [{
@@ -87,6 +89,8 @@ test("ScalingLimitsSummary displays desired controller policy vs effective upstr
     assert.match(html, /Weight 3 · Cap 1 runners/);
     assert.match(html, /max=5, min_idle=1, priority=100, enabled/);
     assert.match(html, /Size profile: <code>linux-small<\/code> \(rev 4\)/);
+    assert.match(html, /Partial attribution/);
+    assert.match(html, /charged runners have unresolved repository ownership/);
   } finally {
     await server.close();
   }
