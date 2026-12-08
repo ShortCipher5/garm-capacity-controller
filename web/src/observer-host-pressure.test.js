@@ -30,6 +30,7 @@ function mount(initial) {
   const document = {
     addEventListener(k, f) { events[k] = f; },
     hidden: false,
+    defaultView: { addEventListener(k, f) { events[k] = f; } },
     createElement: item,
     getElementById: (id) => ids[id],
   };
@@ -59,6 +60,7 @@ function mount(initial) {
   });
   return {
     ids, timers, advance, tick: () => { refresh(); return lastClick; }, wake: () => events.visibilitychange(),
+    restore: () => events.pageshow({ persisted: true }),
     setResponseStatus(status) { responseStatus = status; },
     setRows(rows) { snapshot = rows; }, requestCount: () => requests,
     setNetworkDelay(ms) { networkDelay = ms; },
@@ -262,3 +264,42 @@ for (const status of [401, 403]) {
     assert.match(f.rows()[0].children[1].textContent, /RAM available 2 MiB/);
   });
 }
+
+test("pressure shows the current host sample time in UTC, not snapshot or browser time", async () => {
+  const f = mount([
+    { ...current("one", 2000, {}), last_observed_at: "2026-12-04T16:59:59.500+08:00" },
+    { ...current("two", 7000, {}), last_observed_at: stamp(-200) },
+    { ...current("old", 7000, {}), status: "stale" },
+    { ...current("missing", 7000, {}), status: "unavailable" },
+    { ...current("future", 7000, {}), last_observed_at: stamp(1) },
+  ]);
+  await f.ids.refresh.click();
+  const [one, two, old, missing, future] = f.rows().map(row => row.children[1]);
+  assert.ok(one.textContent.includes("Sample observed at " + stamp(-500) + " (UTC)."));
+  assert.ok(two.textContent.includes("Sample observed at " + stamp(-200) + " (UTC)."));
+  for (const line of [old, missing, future]) assert.doesNotMatch(line.textContent, /Sample observed|2026/);
+  assert.match(old.textContent, /stale/);
+  assert.match(missing.textContent, /unavailable/);
+  assert.match(future.textContent, /stale/);
+  f.advance(1200);
+  f.timers.values().next().value.fn();
+  assert.doesNotMatch(one.textContent, /Sample observed|2026/);
+  assert.match(one.textContent, /stale/);
+  assert.match(two.textContent, /Sample observed/);
+  f.ids.token.handlers.input();
+  assert.equal(f.rows().length, 0);
+  assert.equal(f.requestCount(), 1);
+});
+
+test("back-forward cache restore clears elapsed pressure without timers or network", async () => {
+  const f = mount([current("sleeping", 2000, { memoryAvailableBytes: 2097152 })]);
+  await f.ids.refresh.click();
+  const line = f.rows()[0].children[1];
+  assert.match(line.textContent, /RAM available 2 MiB.*Sample observed/);
+  // Wall time advanced during suspension while the monotonic clock paused.
+  f.advance(0, 4000);
+  f.restore();
+  assert.match(line.textContent, /stale/);
+  assert.doesNotMatch(line.textContent, /MiB|Sample observed/);
+  assert.equal(f.requestCount(), 1);
+});
