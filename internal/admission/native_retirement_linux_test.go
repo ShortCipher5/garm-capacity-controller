@@ -201,8 +201,22 @@ func exerciseNativeRetirement(t *testing.T, f nativeFixture, permit string, jour
 	} else if e = record(deleted, "accepted", deleteID); e != nil {
 		t.Fatal(e)
 	}
+	if early, err := s.LookupNativeRetirementHistory(ctx, permit, intent.RequestKey); err == nil || early != (NativeRetirementReceipt{}) {
+		t.Fatalf("accepted DELETE was treated as terminal history: %+v, %v", early, err)
+	}
 	if e = record(deleted, terminalOutcome, terminalID); e != nil {
 		t.Fatal(e)
+	}
+	history, historyErr := s.LookupNativeRetirementHistory(ctx, permit, intent.RequestKey)
+	if terminalOutcome == "succeeded" {
+		if historyErr != nil || history.Record.OperationID != terminalID {
+			t.Fatalf("original terminal history was lost: %+v, %v", history, historyErr)
+		}
+		if foreign, err := s.LookupNativeRetirementHistory(ctx, permit, strings.Repeat("f", 64)); err == nil || foreign != (NativeRetirementReceipt{}) {
+			t.Fatalf("foreign hold inherited the original history: %+v, %v", foreign, err)
+		}
+	} else if historyErr == nil || history != (NativeRetirementReceipt{}) {
+		t.Fatalf("unsettled DELETE was treated as terminal success: %+v, %v", history, historyErr)
 	}
 	accepted := "accepted"
 	if withoutDeleteAcceptance {
