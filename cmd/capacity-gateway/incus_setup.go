@@ -48,7 +48,8 @@ type incusSetupEntry struct {
 	// Optional, default-off commissioned monitor onboarding/adoption binding
 	// using the existing observer TLS listener's timestamp-only role and the
 	// fixed restricted monitor inventory probe.
-	MonitorCommissioning *incusSetupMonitorConfig `json:"monitor_commissioning,omitempty"`
+	MonitorCommissioning *incusSetupMonitorConfig     `json:"monitor_commissioning,omitempty"`
+	MonitorInventory     *setupMonitorInventoryConfig `json:"monitor_inventory,omitempty"`
 
 	// This optional independently pinned file selects only the no-package
 	// initialization of a positively attested prepared clean baseline.
@@ -312,6 +313,23 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 				return nil, "", err
 			}
 			configured.ObserveMonitor = monObserver.observe
+		}
+		if entry.MonitorInventory != nil {
+			cfg := *entry.MonitorInventory
+			if configured.ObserveMonitor != nil || cfg.ProbeCredentialAlias == entry.Alias ||
+				(entry.PreparedConfiguredCommissioning != nil && cfg.ProbeCredentialAlias == entry.PreparedConfiguredCommissioning.RestrictedCredentialAlias) {
+				return nil, "", adminview.ErrConfiguration
+			}
+			key, err := resolve(context.Background(), cfg.ProbeCredentialAlias)
+			if err != nil || key == nil || forbidden[ssh.FingerprintSHA256(key.PublicKey())] {
+				return nil, "", adminview.ErrConfiguration
+			}
+			configured.ObserveMonitor, err = cfg.monitorObserver(id, t, key, func(ctx context.Context) (ssh.Signer, error) {
+				return resolve(ctx, cfg.ProbeCredentialAlias)
+			})
+			if err != nil {
+				return nil, "", err
+			}
 		}
 		zfsSource, e := newTier2ZFSReceiptSource(entry, id, t)
 		if e != nil {

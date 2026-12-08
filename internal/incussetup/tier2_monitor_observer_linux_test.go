@@ -31,6 +31,9 @@ func localMonitorFixture(t *testing.T) (localTier2MonitorSource, Tier2MonitorTar
 	if err := os.WriteFile(artifact, binary, 0755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(artifact, 0755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(base, "etc/machine-id"), machine, 0644); err != nil {
 		t.Fatal(err)
 	}
