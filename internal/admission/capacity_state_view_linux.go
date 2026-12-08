@@ -120,6 +120,64 @@ func capacityStates(reservations map[string]Reservation, inventory []InventoryRe
 	}
 	return rows, total, unknown, nil
 }
+
+// GroupChargeDetails describes subsets of a server group's durable runner
+// charges. The entry is absent when the breakdown cannot be reconciled.
+type GroupChargeDetails struct {
+	UnknownRunners     int64 `json:"unknown_runners"`
+	UnusedGrantRunners int64 `json:"unused_grant_runners"`
+}
+
+// GroupChargeDetails computes the breakdown from one broker snapshot and uses
+// the same host grouping and charge accounting as the admission ledger.
+func (s BrokerGrantState) GroupChargeDetails() map[string]GroupChargeDetails {
+	type members struct {
+		reservations map[string]Reservation
+		inventory    []InventoryResource
+		unused       Resources
+		overflow     bool
+	}
+	byHost := make(map[string]*members)
+	byGroup := make(map[string]*members, len(s.Policy.Groups))
+	for _, g := range s.Policy.Groups {
+		m := &members{reservations: make(map[string]Reservation)}
+		byGroup[g.ID] = m
+		for _, h := range g.Hosts {
+			byHost[h] = m
+		}
+	}
+	for key, r := range s.Reservations {
+		if m := byHost[r.Request.Host]; m != nil {
+			m.reservations[key] = r
+		}
+	}
+	for _, r := range s.Inventory {
+		if m := byHost[r.Host]; m != nil {
+			m.inventory = append(m.inventory, r)
+		}
+	}
+	for _, g := range s.Grants {
+		if m := byHost[g.Spec.Host]; m != nil && g.State == "unused" {
+			m.overflow = !accumulate(&m.unused, g.Spec.Resources) || m.overflow
+		}
+	}
+	out := make(map[string]GroupChargeDetails, len(byGroup))
+	for _, g := range s.Policy.Groups {
+		m := byGroup[g.ID]
+		_, total, unknown, err := capacityStates(m.reservations, m.inventory, s.Released)
+		want, ok := g.Charged(s.Allocated)
+		if err != nil || !ok || m.overflow || !accumulate(&total, m.unused) || total != want {
+			continue
+		}
+		details := GroupChargeDetails{UnusedGrantRunners: m.unused.Runners}
+		if unknown != nil {
+			details.UnknownRunners = unknown.RecordedUnknown.Runners + unknown.StateDisagreement.Runners
+		}
+		out[g.ID] = details
+	}
+	return out
+}
+
 func (s *SQLiteStore) ReadCapacityStates(ctx context.Context) (CapacityStateView, error) {
 	out := CapacityStateView{Source: "charged-ledger", GrantsAvailable: true, Rows: []CapacityStateRow{}}
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {

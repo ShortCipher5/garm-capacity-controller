@@ -70,15 +70,17 @@ type ScalingRepositorySummary struct {
 }
 
 type ScalingGroupSummary struct {
-	ID                           string              `json:"id"`
-	Hosts                        []string            `json:"hosts"`
-	Pools                        []string            `json:"pools"`
-	ControllerMaxRunners         int64               `json:"controller_max_runners"`
-	LiveAllocatedRunners         int64               `json:"live_allocated_runners"`
-	OverLimitNewPlacementsPaused bool                `json:"over_limit_new_placements_stopped"`
-	Limit                        admission.Resources `json:"limit"`
-	Charged                      admission.Resources `json:"charged"`
-	PlacementHold                string              `json:"placement_hold,omitempty"`
+	ID                           string                        `json:"id"`
+	Name                         string                        `json:"name"`
+	Hosts                        []string                      `json:"hosts"`
+	Pools                        []string                      `json:"pools"`
+	ControllerMaxRunners         int64                         `json:"controller_max_runners"`
+	LiveAllocatedRunners         int64                         `json:"live_allocated_runners"`
+	OverLimitNewPlacementsPaused bool                          `json:"over_limit_new_placements_stopped"`
+	Limit                        admission.Resources           `json:"limit"`
+	Charged                      admission.Resources           `json:"charged"`
+	PlacementHold                string                        `json:"placement_hold,omitempty"`
+	ChargeDetails                *admission.GroupChargeDetails `json:"charge_details,omitempty"`
 }
 
 // ScalingSummaryView is a read-only unified overview distinguishing Desired
@@ -323,6 +325,7 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 		view.Repositories = append(view.Repositories, repoSum)
 	}
 
+	groupCharges := snap.GroupChargeDetails()
 	for _, g := range bp.Groups {
 		charged, ok := g.Charged(snap.Allocated)
 		if !ok {
@@ -340,12 +343,16 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		sort.Strings(pools)
-		view.Groups = append(view.Groups, ScalingGroupSummary{
-			ID: g.ID, Hosts: append([]string{}, g.Hosts...), Pools: pools,
+		summary := ScalingGroupSummary{
+			ID: g.ID, Name: g.Name, Hosts: append([]string{}, g.Hosts...), Pools: pools,
 			ControllerMaxRunners: g.Limit.Runners, LiveAllocatedRunners: charged.Runners,
 			OverLimitNewPlacementsPaused: budgetOverLimit(g.Limit, charged),
 			Limit:                        g.Limit, Charged: charged, PlacementHold: scalingBudgetHold(g.Limit, charged, false),
-		})
+		}
+		if details, ok := groupCharges[g.ID]; ok {
+			summary.ChargeDetails = &details
+		}
+		view.Groups = append(view.Groups, summary)
 	}
 
 	_ = json.NewEncoder(w).Encode(view)

@@ -785,7 +785,8 @@ test("Add Server preflight distinguishes clean, preserved, and partial hosts wit
     expect(request.headers().authorization).toBe("Bearer "+token);
     const row=fixture[selected];
     if(request.method()==="GET")return route.fulfill({json:{targets:[{
-      ...target,...(row.last?{last_attempt:{status:row.last}}:{})
+      ...target,...(row.last?{last_attempt:{status:row.last}}:{}),
+      unresolved_installation_hold:row.last==="unknown"
     }]}});
     calls.push(request.postDataJSON());
     const status=(state,reason_code)=>({state,reason_code,next_action:"never-display-untrusted-action"});
@@ -803,6 +804,7 @@ test("Add Server preflight distinguishes clean, preserved, and partial hosts wit
   await expect(preflight).toHaveCount(0);
   await inspect(panel);
   await expect(row("Incus")).toContainText("Absent");
+  await expect(panel.getByText(/Keep the host as it is and review the Incus and connector evidence/)).toBeVisible();
   await expect(row("ZFS")).toContainText("does not verify ZFS");
   await expect(row("Host monitor")).toContainText("Not requested");
   await expect(preflight).not.toContainText("never-display-untrusted-action");
@@ -820,7 +822,8 @@ test("Add Server preflight distinguishes clean, preserved, and partial hosts wit
   await expect(row("Incus")).toContainText("local daemon is inactive");
   await expect(row("ZFS")).toContainText("Partial");
   await expect(row("Host monitor")).toContainText("enrollment is not verified");
-  await expect(panel.getByText(/Last installation: Unknown/)).toBeVisible();
+  await expect(panel.getByText(/Last installation: Held/)).toBeVisible();
+  await expect(panel.getByText(/Ask the host operator to reconcile the original setup attempt/)).toBeVisible();
   await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
   expect(calls).toEqual(Array.from({length:3},()=>({target_id:"testhost",action:"inspect"})));
 });
@@ -996,6 +999,7 @@ test("prepared clean baseline only initializes a freshly reviewed pristine targe
   }
   await inspect(panel);
   await expect(apply).toBeDisabled();
+  await expect(panel.getByText(/Review the pinned setup changes below/)).toBeVisible();
   await expect(panel.getByText(/Prepared initialization only:/)).toContainText("No APT commands or package changes");
   await panel.getByRole("checkbox",{name:"I approve only the reviewed prepared initialization on this pinned host."}).check();
   await expect(apply).toBeEnabled();
