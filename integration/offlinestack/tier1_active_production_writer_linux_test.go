@@ -834,6 +834,7 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 	t.Cleanup(ownerSrv.Close)
 
 	// 4. Create v32 active ledger -> migrate to v33 -> activate explicitly.
+	const fixtureObservationMaxAge = time.Hour
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -843,7 +844,7 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 
 	budget := admission.Resources{CPU: 4000, RAM: 8192, Disk: 32768, Runners: 4}
 	if err := admission.InitializeSQLite(dbPath, idPath, admission.Config{
-		MaxObservationAge: time.Hour, Global: budget,
+		MaxObservationAge: fixtureObservationMaxAge, Global: budget,
 		Hosts: map[string]admission.Host{"host-a": {Budget: budget, Mode: "enabled", Healthy: true, ObservedAt: time.Now()}},
 		Pools: map[string]admission.Pool{
 			tier1PoolA: {Budget: budget, Hosts: []string{"host-a"}},
@@ -1125,7 +1126,10 @@ func exerciseTier1ActiveWriterTurnover(t *testing.T, atRelease func(tier1Release
 		t.Fatal(err)
 	}
 	t.Cleanup(demandClient.Close)
-	brokerOpts := capacitybroker.Options{MaxAge: time.Minute, MaxAssignments: 100}
+	// Every cycle fetches new stock demand, but the fixture reconciles its
+	// host inventory once. Use that inventory's configured fixture deadline
+	// so slow race runs still exercise the cap instead of the stale-input path.
+	brokerOpts := capacitybroker.Options{MaxAge: fixtureObservationMaxAge, MaxAssignments: 100}
 
 	beforeUnavailable, err := allocClient.ReadPlanningState(ctx)
 	if err != nil {
