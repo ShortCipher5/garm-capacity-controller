@@ -218,22 +218,28 @@ func (c *GuardedDirClient) scope(ctx context.Context) error {
 	if err != nil {
 		return ErrNative
 	}
-	m, err := syncMetadata(raw)
-	if err != nil {
-		return ErrNative
-	}
-	for k, want := range map[string]string{"name": a.NativePool, "driver": "dir", "status": "Created"} {
-		fieldValue, err := field[string](m, k)
-		if err != nil || fieldValue != want {
-			return ErrNative
-		}
-	}
-	config, err := stringMap(m["config"])
-	if err != nil || config["source"] != c.daemon.PoolSource {
+	if !guardedDirPoolMatches(raw, a.NativePool, c.daemon.PoolSource) {
 		return ErrNative
 	}
 	return nil
 }
+
+func guardedDirPoolMatches(raw []byte, pool, source string) bool {
+	m, err := syncMetadata(raw)
+	if err != nil {
+		return false
+	}
+	for k, want := range map[string]string{"name": pool, "driver": "dir", "status": "Created"} {
+		fieldValue, err := field[string](m, k)
+		if err != nil || fieldValue != want {
+			return false
+		}
+	}
+	config, err := stringMap(m["config"])
+	return err == nil && config["source"] == source
+}
+
+func (c *GuardedDirClient) CheckScope(ctx context.Context) error { return c.scope(ctx) }
 
 // Prepare uses only the existing closed protected runner compiler and binds
 // the exact allocation to its native configuration. No intermediate shell or

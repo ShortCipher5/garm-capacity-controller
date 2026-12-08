@@ -88,6 +88,23 @@ func (d *Domain) ClaimClient() error {
 // establish safe guest policy; callers must NOT enable provisioning from birth
 // alone. Requires independently qualified pinned Incus and host packaging.
 func StartFresh(ctx context.Context, directory, executable, launcher string) (*Domain, error) {
+	return startFresh(ctx, directory, executable, launcher, "", "", nil)
+}
+
+// StartFreshPinned checks the exact opened artifacts and supplied platform
+// boundary before consuming a new birth. The boundary must be enforced by
+// the platform independently of this launch.
+func StartFreshPinned(ctx context.Context, directory, executable, launcher, binaryPin, launcherPin string, boundary func(context.Context) error) (*Domain, error) {
+	if len(binaryPin) != 64 || len(launcherPin) != 64 || boundary == nil {
+		return nil, ErrDomain
+	}
+	return startFresh(ctx, directory, executable, launcher, binaryPin, launcherPin, boundary)
+}
+
+func startFresh(ctx context.Context, directory, executable, launcher, binaryPin, launcherPin string, boundary func(context.Context) error) (*Domain, error) {
+	if ctx == nil {
+		return nil, ErrDomain
+	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -110,6 +127,9 @@ func StartFresh(ctx context.Context, directory, executable, launcher string) (*D
 		return nil, err
 	}
 	defer helper.Close()
+	if boundary != nil && (binaryHash != binaryPin || helperHash != launcherPin || boundary(ctx) != nil) {
+		return nil, ErrDomain
+	}
 	namespace, err := namespaceInode("/proc/self/ns/cgroup")
 	if err != nil {
 		return nil, ErrDomain
@@ -140,7 +160,7 @@ func StartFresh(ctx context.Context, directory, executable, launcher string) (*D
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || boundary != nil && boundary(ctx) != nil {
 		return nil, ErrUnknown
 	}
 	if err = cmd.Start(); err != nil {

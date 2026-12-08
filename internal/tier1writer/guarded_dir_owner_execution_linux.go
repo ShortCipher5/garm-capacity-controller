@@ -47,6 +47,7 @@ type GuardedDirNativeOwner struct {
 func NewGuardedDirNativeOwner(config GuardedDirNativeOwnerConfig) (*GuardedDirNativeOwner, error) {
 	if !config.Allocation.Staged() || !config.Native.MatchesAllocation(config.Allocation) ||
 		config.Writer == nil || config.Keeper == nil || config.Head.Epoch == 0 || !isHexLen(config.Head.CheckpointSHA256, 32) ||
+		!config.Keeper.MatchesOwnerEnrollment(config.Allocation.OwnerIncarnation, config.Allocation.OwnerScopeSHA256) ||
 		config.Lease == nil || len(config.OwnerKey) != ed25519.PrivateKeySize || len(config.WriterKey) != ed25519.PublicKeySize ||
 		len(config.StorageKey) != ed25519.PublicKeySize || config.WriterKey.Equal(config.StorageKey) ||
 		config.OwnerKey.Public().(ed25519.PublicKey).Equal(config.WriterKey) || config.OwnerKey.Public().(ed25519.PublicKey).Equal(config.StorageKey) {
