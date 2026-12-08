@@ -1,0 +1,98 @@
+name: Publish verified GARM observer to GHCR
+on:
+  push:
+    branches: [cj/observer-oci-0602442]
+    paths: [.github/workflows/publish-exact-observer-0602442.yml]
+permissions: {}
+concurrency:
+  group: observer-package-0602442-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'ShortCipher5/garm-capacity-controller' && github.ref == 'refs/heads/cj/observer-oci-0602442' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    env:
+      APP: 06024421166249d5f4888bc89f0687cbf64f2a22
+      TREE: 092351d062074b24122f816864e59569331d32a0
+      ZIP: 4880733e5a9c0169c7cca15e4f5e85b9a66c7f27cb10bb201b200dd4bf6e4a80
+      OCI: d8d5f4e6cc3f88c3ee1786dffdb0c832d488009e348c7d2203e974ff73de594a
+      MANIFEST: sha256:123ffc857833d7e19763d72c74d57449dabb9ad666ecedebfe5afdfedc1bf30b
+      CONFIG: sha256:8756d13fa3533df9ed14aefa31dd5203bfd7a11c6cd416628c58260ba0f8ce51
+      IMAGE: ghcr.io/shortcipher5/garm-capacity-controller-observer
+      TAG: candidate-0602442-123ffc85
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.APP }}
+          path: reviewed
+          persist-credentials: false
+      - name: Ensure OCI client is available on the disposable runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v skopeo >/dev/null; then
+            sudo apt-get -o Acquire::Retries=2 update -qq
+            sudo apt-get install -y --no-install-recommends skopeo
+          fi
+          skopeo --version
+      - name: Verify the original artifact and publish exactly its OCI manifest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git -C reviewed rev-parse HEAD)" = "$APP"
+          test "$(git -C reviewed rev-parse 'HEAD^{tree}')" = "$TREE"
+          stage="$(mktemp -d "$RUNNER_TEMP/observer-publish.XXXXXXXX")"
+          trap 'rm -rf -- "$stage"' EXIT
+          url=https://api.github.com/repos/ShortCipher5/garm-capacity-controller/actions/artifacts/16130338032
+          api() {
+            printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" |
+              curl --config - -fSs --proto '=https' --proto-redir '=https' --max-time 90 "$@"
+          }
+          api --max-filesize 8192 "$url" -o "$stage/meta.json"
+          jq -e --arg h "sha256:$ZIP" '
+            .id == 16130338032 and .name == "managed-observer-candidate-0602442" and
+            .size_in_bytes == 45828483 and .expired == false and .digest == $h and
+            .workflow_run.id == 47975922377 and
+            .workflow_run.head_sha == "b9d7addb546bd4a6402c0ed1986e5a454fe6d29f"
+          ' "$stage/meta.json" >/dev/null
+          api --location --max-redirs 3 --max-filesize 45828483 "$url/zip" -o "$stage/bundle.zip"
+          test "$(stat -c %s "$stage/bundle.zip")" = 45828483
+          printf '%s  %s\n' "$ZIP" "$stage/bundle.zip" | sha256sum -c --strict
+          python3 -I -B - "$stage" <<'PY'
+          import pathlib, shutil, sys, zipfile
+          stage = pathlib.Path(sys.argv[1])
+          with zipfile.ZipFile(stage / "bundle.zip") as z:
+              entries = z.infolist()
+              assert len(entries) == 2 and {e.filename for e in entries} == {"gateway.oci.tar", "SHA256SUMS"}
+              e = z.getinfo("gateway.oci.tar")
+              assert e.file_size == 45827584 and e.external_attr >> 16 & 0o170000 in (0, 0o100000)
+              with z.open(e) as source, (stage / "gateway.oci.tar").open("xb") as out:
+                  shutil.copyfileobj(source, out)
+          PY
+          printf '%s  %s\n' "$OCI" "$stage/gateway.oci.tar" | sha256sum -c --strict
+          python3 -I -B - "$stage/gateway.oci.tar" "$MANIFEST" "$CONFIG" <<'PY'
+          import sys
+          sys.path.insert(0, "reviewed/deploy/managed-control-plane")
+          from verify_managed_oci_contents import verify_contents
+          d = verify_contents(sys.argv[1], "gateway")
+          assert d["manifest_digest"] == sys.argv[2] and d["config_digest"] == sys.argv[3]
+          assert d["diffids_verified"] and d["stored_elf_structure_verified"]
+          PY
+          cred="$stage/auth.json"
+          printf '%s' "$GH_TOKEN" | skopeo login --authfile "$cred" -u "$GITHUB_ACTOR" --password-stdin ghcr.io
+          unset GH_TOKEN
+          skopeo --override-os linux --override-arch amd64 copy --authfile "$cred" --preserve-digests \
+            --digestfile "$stage/published.digest" "oci-archive:$stage/gateway.oci.tar" "docker://$IMAGE:$TAG"
+          test "$(cat "$stage/published.digest")" = "$MANIFEST"
+          skopeo inspect --authfile "$cred" --raw "docker://$IMAGE@$MANIFEST" > "$stage/registered.json"
+          test "sha256:$(sha256sum "$stage/registered.json" | cut -d' ' -f1)" = "$MANIFEST"
+          jq -e --arg c "$CONFIG" '.config.digest == $c' "$stage/registered.json" >/dev/null
+          printf 'PUBLISHED_EXACT_OBSERVER %s@%s\n' "$IMAGE" "$MANIFEST"
