@@ -25,7 +25,7 @@ PROFILE_V1 = "debian-trixie-amd64-clean-uefi/v1"
 PROFILE_V2 = "debian-trixie-amd64-clean-uefi-fixed-helper/v2"
 ATTESTATION_SCHEMA = "garm-tier2-clean-bootstrap-build-attestation/v1"
 HELPER_DEST = "usr/local/libexec/garm-prepared-configured-v1"
-HELPER_MANIFEST_PATH = _HERE.parents[1] / "tier2-prepared-diagnostic-helper" / "manifest-v1.json"
+HELPER_MANIFEST_PATH = _HERE.parents[1] / "tier2-prepared-diagnostic-helper" / "manifest-v2.json"
 IMAGE_MAX = 128 * 1024**3
 SQV_MAX = 64 << 20
 HELPER_MAX = 1 << 20
@@ -222,7 +222,8 @@ def _load_v2_helper(helper_file, helper_sha256, helper_manifest_sha256):
     manifest_raw = _read_pinned_regular(str(HELPER_MANIFEST_PATH), helper_manifest_sha256, 65536)
     manifest = json.loads(manifest_raw.decode("ascii"))
     art = manifest.get("artifact", {})
-    need(manifest.get("schema") == "garm-tier2-prepared-diagnostic-helper-manifest/v1" and
+    need(manifest.get("schema") == "garm-tier2-prepared-diagnostic-helper-manifest/v2" and
+         manifest.get("version") == 2 and
          art.get("path") == "/" + HELPER_DEST and art.get("mode") == "0500" and
          art.get("uid") == 0 and art.get("gid") == 0 and art.get("setuid") is False and
          art.get("sha256") == helper_sha256, "fixed-helper manifest pin mismatch")
