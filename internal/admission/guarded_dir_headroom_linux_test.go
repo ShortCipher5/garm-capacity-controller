@@ -1,6 +1,10 @@
 package admission
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
@@ -62,8 +66,17 @@ func TestDirAssessmentShowsOtherRepoUnknownCharge(t *testing.T) {
 	if err := store.ReplaceBrokerPolicy(t.Context(), policy); err != nil {
 		t.Fatal(err)
 	}
-	reconcileSQLite(t, store, []InventoryResource{{ID: "uncertain-a", Pool: poolA, Host: host, State: "unknown", Resources: budget}})
 	digest := func(c string) string { return strings.Repeat(c, 64) }
+	fence, err := store.BeginReconciliation(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := HostBinding{Host: host, ServerKeyFingerprint: digest("c"), OriginFingerprint: digest("d"), ScopeFingerprint: digest("e"),
+		ServerName: "dedicated", ServerVersion: "7.0.2", ObservedAt: store.now()}
+	if err := store.BindHostIdentities(t.Context(), fence, []HostBinding{binding}); err != nil {
+		t.Fatal(err)
+	}
+	reconcileSQLite(t, store, []InventoryResource{{ID: "uncertain-a", Pool: poolA, Host: host, State: "unknown", Resources: budget}})
 	candidate := nativeidentity.DirAllocation{
 		Version: nativeidentity.DirAllocationVersion, StorageBackend: nativeidentity.DirStorageBackend,
 		ID: digest("a"), RequestKey: digest("b"), Controller: "controller", RepositoryID: repoB, GroupID: group,
@@ -88,6 +101,44 @@ func TestDirAssessmentShowsOtherRepoUnknownCharge(t *testing.T) {
 		out.GroupRunnerStatus != "configured_group_runner_limit_reached" || out.HeadroomStatus != "missing_stale_or_mismatched_headroom" || out.AvailableBytes != nil ||
 		out.WriteEligibility != "held_independent_dir_custody_unavailable" {
 		t.Fatalf("unexpected dir assessment %+v", out)
+	}
+	now := time.Now().UTC()
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize))
+	challenge := digest("8")
+	witness := func(available uint64) nativeidentity.DirHeadroomEvidence {
+		t.Helper()
+		statement := nativeidentity.DirHeadroomStatement{Version: nativeidentity.DirHeadroomVersion,
+			StorageBackend: nativeidentity.DirStorageBackend, AllocationSHA256: candidate.Digest(), BackingDirectory: candidate.BackingDirectory,
+			AvailableBytes: available, Challenge: challenge, ObservedAt: now, ExpiresAt: now.Add(10 * time.Second)}
+		payload, err := json.Marshal(statement)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signature := ed25519.Sign(key, append([]byte(nativeidentity.DirHeadroomVersion+"\x00"), payload...))
+		envelope, err := json.Marshal(nativeidentity.DirHeadroomEnvelope{Statement: statement, Signature: hex.EncodeToString(signature)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		evidence, err := nativeidentity.VerifyDirHeadroom(envelope, key.Public().(ed25519.PublicKey), challenge, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return evidence
+	}
+	for _, check := range []struct {
+		available uint64
+		status    string
+	}{{6 * mib, "headroom_observed"}, {5 * mib, "insufficient_headroom"}, {0, "insufficient_headroom"}} {
+		checked, err := AssessGuardedDirSQLiteFile(t.Context(), store.path, candidate, witness(check.available), mib)
+		if err != nil || checked.AvailableBytes == nil || *checked.AvailableBytes != check.available ||
+			checked.HeadroomStatus != check.status || checked.GroupRunnerStatus != out.GroupRunnerStatus || checked.WriteEligibility != out.WriteEligibility {
+			t.Fatalf("headroom check changed authorities or charges: %+v %v", checked, err)
+		}
+	}
+	candidate.NativeServerKey = digest("9")
+	mismatched, err := AssessGuardedDirSQLiteFile(t.Context(), store.path, candidate, nativeidentity.DirHeadroomEvidence{}, mib)
+	if err != nil || mismatched.HeadroomStatus != "native_scope_unbound_or_mismatched" || mismatched.GroupCharged != out.GroupCharged {
+		t.Fatalf("unbound daemon obscured the charge or appeared qualified: %+v %v", mismatched, err)
 	}
 	after, err := store.ReadSnapshot(t.Context())
 	if err != nil {
