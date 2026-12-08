@@ -50,6 +50,19 @@ func (a DirWriteAuthorization) IndependentOf(lease DirCustodyLease) bool {
 	return a.statement.Version == DirWriteVersion && lease.statement.Version == DirLeaseVersion && a.signer != lease.signer
 }
 
+// DispatchDeadline supplies the earliest expiry after the owner has validated
+// the exact current phase authorization and its required storage evidence.
+func (a DirWriteAuthorization) DispatchDeadline(lease DirCustodyLease, headroom DirHeadroomEvidence) time.Time {
+	deadline := a.statement.ExpiresAt
+	if (a.statement.Phase == "create" || a.statement.Phase == "start") && lease.statement.ExpiresAt.Before(deadline) {
+		deadline = lease.statement.ExpiresAt
+	}
+	if a.statement.Phase == "create" && headroom.statement.ExpiresAt.Before(deadline) {
+		deadline = headroom.statement.ExpiresAt
+	}
+	return deadline
+}
+
 func VerifyDirWriteAuthorization(raw []byte, pinned ed25519.PublicKey, challenge string, now time.Time) (DirWriteAuthorization, error) {
 	var env DirWriteEnvelope
 	if len(raw) == 0 || len(raw) > 4096 || !dirDigest(challenge) || now.IsZero() || json.Unmarshal(raw, &env) != nil {

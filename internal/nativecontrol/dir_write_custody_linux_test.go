@@ -61,7 +61,18 @@ func TestGuardedDirWriteSpendSurvivesLostAcknowledgmentsAndRevocation(t *testing
 						StartOperation: "88888888-8888-4888-8888-888888888888", RootGeneration: a.FilesystemUUID,
 						PIDNamespaceInode: 10, CgroupInode: 20}
 				}
-				dispatch := func(context.Context) error { calls++; return errors.New("native outcome uncertain") }
+				dispatch := func(ctx context.Context) error {
+					calls++
+					deadline, ok := ctx.Deadline()
+					maxLifetime := 15 * time.Second
+					if phase == "create" {
+						maxLifetime = 5 * time.Second
+					}
+					if !ok || time.Until(deadline) > maxLifetime {
+						t.Error("native call outlives its verified evidence")
+					}
+					return errors.New("native outcome uncertain")
+				}
 				var retained writeranchor.Head
 				spend := func(ctx context.Context, req writeranchor.RetirementSpend) (writeranchor.Head, error) {
 					next, err := store.SpendRetirement(ctx, binding, req)

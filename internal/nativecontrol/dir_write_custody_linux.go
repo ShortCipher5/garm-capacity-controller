@@ -81,31 +81,40 @@ func dispatchDirWrite(ctx context.Context, spend func(context.Context, writeranc
 	if err != nil {
 		return writeranchor.Head{}, err
 	}
-	check := func() bool {
+	check := func() time.Time {
 		authority, lease, headroom, err := preflight(ctx, attempt)
 		now := time.Now()
 		if err != nil || ctx.Err() != nil || !authority.Permits(attempt.Phase, original, attempt.Claim, attempt.DispatchHash, headroom.Digest(), attempt.JobFence, attempt.NamespaceExit, now) {
-			return false
+			return time.Time{}
 		}
 		switch attempt.Phase {
 		case "create":
 			available, _, current := headroom.Current(attempt.Allocation, now)
-			return current && available > 0 && headroom.SameCustodyChallenge(lease) && authority.IndependentOf(lease) && lease.PermitsCreate(attempt.Allocation, now)
+			if !current || available == 0 || !headroom.SameCustodyChallenge(lease) || !authority.IndependentOf(lease) || !lease.PermitsCreate(attempt.Allocation, now) {
+				return time.Time{}
+			}
 		case "start":
-			return authority.IndependentOf(lease) && lease.PermitsStart(attempt.PreStart, now)
-		default:
-			return true
+			if !authority.IndependentOf(lease) || !lease.PermitsStart(attempt.PreStart, now) {
+				return time.Time{}
+			}
 		}
+		return authority.DispatchDeadline(lease, headroom)
 	}
-	if !check() {
+	if check().IsZero() {
 		return writeranchor.Head{}, ErrControl
 	}
 	next, err := spend(ctx, req)
 	if err != nil {
 		return writeranchor.Head{}, err
 	}
-	if !check() {
+	deadline := check()
+	if deadline.IsZero() {
 		return next, ErrControl
 	}
-	return next, dispatch(ctx)
+	dispatchCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if dispatchCtx.Err() != nil {
+		return next, ErrControl
+	}
+	return next, dispatch(dispatchCtx)
 }

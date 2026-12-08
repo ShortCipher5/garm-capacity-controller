@@ -7,10 +7,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -32,10 +34,48 @@ type GuardedDirDaemon struct {
 }
 
 type GuardedDirClient struct {
-	transport *Client
-	daemon    GuardedDirDaemon
-	pidfd     int
-	mu        sync.Mutex
+	transport  *Client
+	daemon     GuardedDirDaemon
+	executable *os.File
+	pidfd      int
+	mu         sync.Mutex
+}
+
+func dirDaemonExecutable(pid int) (*os.File, os.FileInfo, error) {
+	f, err := os.Open("/proc/" + strconv.Itoa(pid) + "/exe")
+	if err != nil {
+		return nil, nil, ErrNative
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || info.Mode().Perm()&0111 == 0 ||
+		info.Sys().(*syscall.Stat_t).Uid != 0 || info.Size() <= 0 || info.Size() > 128<<20 {
+		_ = f.Close()
+		return nil, nil, ErrNative
+	}
+	return f, info, nil
+}
+
+func pinDirDaemonExecutable(ctx context.Context, pid int, expected string) (*os.File, os.FileInfo, error) {
+	f, pin, err := dirDaemonExecutable(pid)
+	if err != nil {
+		return nil, nil, err
+	}
+	digest := sha256.New()
+	read, err := io.Copy(digest, io.LimitReader(f, pin.Size()+1))
+	if err != nil || read != pin.Size() || hex.EncodeToString(digest.Sum(nil)) != expected || ctx.Err() != nil {
+		_ = f.Close()
+		return nil, nil, ErrNative
+	}
+	return f, pin, nil
+}
+
+func matchesDirDaemonExecutable(pid int, pin os.FileInfo) bool {
+	f, info, err := dirDaemonExecutable(pid)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	return os.SameFile(info, pin)
 }
 
 func openPrivateSocket(path string) (os.FileInfo, error) {
@@ -74,10 +114,16 @@ func NewGuardedDirClient(ctx context.Context, d GuardedDirDaemon, p Policy) (*Gu
 		return nil, ErrNative
 	}
 	out := &GuardedDirClient{daemon: d, pidfd: pidfd}
+	file, executable, err := pinDirDaemonExecutable(ctx, d.PID, p.spec.NativeSHA256)
+	out.executable = file
+	if err != nil || !out.peerAlive() {
+		out.Close()
+		return nil, ErrNative
+	}
 	rt := &http.Transport{DisableKeepAlives: true, ResponseHeaderTimeout: 3 * time.Second}
 	rt.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		info, err := openPrivateSocket(d.Socket)
-		if err != nil || !os.SameFile(info, pin) || !out.peerAlive() || d.OwnerBoundary(ctx) != nil {
+		if err != nil || !os.SameFile(info, pin) || !out.peerAlive() || !matchesDirDaemonExecutable(d.PID, executable) || d.OwnerBoundary(ctx) != nil {
 			return nil, ErrNative
 		}
 		dialer := net.Dialer{Timeout: 2 * time.Second}
@@ -95,7 +141,7 @@ func NewGuardedDirClient(ctx context.Context, d GuardedDirDaemon, p Policy) (*Gu
 		err = raw.Control(func(fd uintptr) { peer, _ = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) })
 		info, statErr := openPrivateSocket(d.Socket)
 		if err != nil || statErr != nil || peer == nil || peer.Uid != 0 || int(peer.Pid) != d.PID ||
-			!os.SameFile(info, pin) || !out.peerAlive() || d.OwnerBoundary(ctx) != nil {
+			!os.SameFile(info, pin) || !matchesDirDaemonExecutable(d.PID, executable) || !out.peerAlive() || d.OwnerBoundary(ctx) != nil {
 			connection.Close()
 			return nil, ErrNative
 		}
@@ -103,7 +149,9 @@ func NewGuardedDirClient(ctx context.Context, d GuardedDirDaemon, p Policy) (*Gu
 	}
 	out.transport = &Client{policy: p, http: &http.Client{Transport: rt, Timeout: 5 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return ErrNative }}}
-	if out.scope(ctx) != nil {
+	raw, err := out.transport.read(ctx, "/1.0/storage-pools")
+	pools, listErr := resourceList(raw)
+	if err != nil || listErr != nil || len(pools) != 1 || pools[0] != "/1.0/storage-pools/"+a.NativePool || out.scope(ctx) != nil {
 		out.Close()
 		return nil, ErrNative
 	}
@@ -131,6 +179,10 @@ func (c *GuardedDirClient) Close() {
 	if c.pidfd >= 0 {
 		_ = unix.Close(c.pidfd)
 		c.pidfd = -1
+	}
+	if c.executable != nil {
+		_ = c.executable.Close()
+		c.executable = nil
 	}
 }
 
