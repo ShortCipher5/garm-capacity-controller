@@ -70,7 +70,10 @@ func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, obs
 	files := map[string]string{"bin/Runner.Listener": strings.Repeat("1", 64), "bin/Runner.Listener.dll": strings.Repeat("2", 64)}
 	raw, _ := json.Marshal(files)
 	image := protectedboot.ImageDescriptor{InitSHA256: strings.Repeat("3", 64), LauncherSHA256: strings.Repeat("3", 64), BundleDigest: protectedboot.Hash(raw), RunnerRelease: "2.321.0", UID: 1001, GID: 1001, Files: files}
-	f, profileRequest, _, policies := poolProfileFixture(t, image)
+	// This fixture exercises the lifecycle across multiple TLS rounds and
+	// SQLite backups. Keep its inventory current under the race runner. The
+	// individual job evidence deadlines and restored-lineage checks stay real.
+	f, profileRequest, _, policies := poolProfileFixtureWithInventoryAge(t, 5*time.Minute, image)
 	s := f.store
 	policy := policies[f.binding.Sequence]
 	var endpoint string

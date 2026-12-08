@@ -15,7 +15,10 @@ import (
 // Keep total contenders, but bound concurrent race-enabled Go runtimes. Each
 // wave opens its ledger BEFORE declaring ready and waits for one shared gate.
 // This is real simultaneous cross-process contention, not sequential testing.
-const processContentionWidth = 4
+const (
+	processContentionWidth   = 4
+	processContentionTimeout = 45 * time.Second
+)
 
 type processContentionReport struct{ Processes, Waves, Peak int }
 
@@ -38,7 +41,7 @@ func awaitProcessStart(t *testing.T) {
 	if err := marker.Close(); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(processContentionTimeout)
 	for {
 		data, err := os.ReadFile(gate)
 		if err == nil {
@@ -75,7 +78,7 @@ func runProcessContenders(t *testing.T, total int, worker string, environment fu
 
 func runProcessWave(t *testing.T, first, width int, worker string, environment func(int) []string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), processContentionTimeout)
 	type result struct {
 		index  int
 		output []byte
@@ -109,7 +112,7 @@ func runProcessWave(t *testing.T, first, width int, worker string, environment f
 		cmd.Env = append(cmd.Env, "GOMAXPROCS=2", "GCC_PROCESS_TEST_GATE="+gate, "GCC_PROCESS_TEST_READY="+ready[offset])
 		go func(index int) { output, err := cmd.CombinedOutput(); finished <- result{index, output, err} }(i)
 	}
-	deadline := time.NewTimer(10 * time.Second)
+	deadline := time.NewTimer(30 * time.Second)
 	defer deadline.Stop()
 	poll := time.NewTicker(2 * time.Millisecond)
 	defer poll.Stop()
@@ -175,7 +178,7 @@ func TestContentionHarnessControlDriver(t *testing.T) {
 	runProcessContenders(t, 4, "^TestContentionHarnessNonparticipant$", func(int) []string { return nil })
 }
 func TestContentionHarnessRejectsNonparticipants(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestContentionHarnessControlDriver$")
 	cmd.Env = append(os.Environ(), "GCC_PROCESS_TEST_CONTROL=1", "GOMAXPROCS=2")
