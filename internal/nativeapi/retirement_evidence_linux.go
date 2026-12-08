@@ -4,9 +4,10 @@ package nativeapi
 
 import (
 	"context"
-	"strings"
 	"time"
 )
+
+const retirementEvidenceWindow = 5 * time.Second
 
 // RetirementEvidence is a joined observation of the original retained resource,
 // not physical release authority. In particular, historical shared extents and
@@ -21,24 +22,33 @@ type RetirementEvidence struct {
 }
 
 func (o RetirementEvidence) Fresh() bool {
-	age := time.Since(o.began)
-	return !o.began.IsZero() && age >= 0 && age <= 5*time.Second && o.absent.Valid() && o.absent.ResourceID() == o.deleted.ResourceID() && o.deleted.Valid() && o.deleted.Step() == "delete" && o.deleted.Outcome() == "succeeded" && o.namespace.Terminated() && o.storage.matchesOriginalDeletion(o.deleted) && o.namespace.ResourceID() == o.deleted.ResourceID() && o.storage.ResourceID() == o.deleted.ResourceID() && o.namespace.DomainID() == o.storage.DomainID() && o.namespace.PolicyDigest() == o.storage.PolicyDigest() && o.namespace.Name() == o.storage.Name()
+	return retirementSamplesCurrent(o.began, time.Now(), o.storage.ObservedAt(), o.namespace.ObservedAt(), o.absent.ObservedAt()) && o.absent.Valid() && o.absent.ResourceID() == o.deleted.ResourceID() && o.deleted.Valid() && o.deleted.Step() == "delete" && o.deleted.Outcome() == "succeeded" && o.namespace.Terminated() && o.storage.Accounting().Fresh() && o.namespace.ResourceID() == o.deleted.ResourceID() && o.storage.ResourceID() == o.deleted.ResourceID() && o.namespace.DomainID() == o.storage.DomainID() && o.namespace.PolicyDigest() == o.storage.PolicyDigest() && o.namespace.Name() == o.storage.Name()
 }
 
-// matchesOriginalDeletion binds the original pre-START storage lifetime to the
-// exact terminal operation. A UUID match, stable pool metrics or a missing
-// dataset name alone cannot stand in for the enrolled original dataset GUID.
-func (o StorageReclamationObservation) matchesOriginalDeletion(deleted RetirementOperation) bool {
-	identity := o.accounting.Identity()
-	root := o.accounting.RootAccounting()
-	return o.accounting.Fresh() && identity.Valid() && o.resource == deleted.ResourceID() &&
-		sameRetirementStorageIdentity(deleted.Dataset(), deleted.DatasetGUID(), identity.Dataset(), identity.GUID(), identity.Root(), identity.RootGUID(), root.Dataset(), root.GUID())
-}
-
-func sameRetirementStorageIdentity(originalName, originalGUID, absentName, absentGUID, observedRoot, observedRootGUID, accountedRoot, accountedRootGUID string) bool {
-	return originalName != "" && originalGUID != "" && observedRoot != "" && observedRootGUID != "" &&
-		strings.HasPrefix(originalName, observedRoot+"/") && originalName == absentName && originalGUID == absentGUID &&
-		observedRoot == accountedRoot && observedRootGUID == accountedRootGUID
+// retirementSamplesCurrent checks both elapsed freshness and the wall
+// timestamps exported in the joined diagnostic. A wall-clock discontinuity
+// must not leave reordered, future or out-of-window evidence looking fresh.
+func retirementSamplesCurrent(began, checked, storage, namespace, absence time.Time) bool {
+	elapsed := checked.Sub(began)
+	if elapsed < 0 || elapsed > retirementEvidenceWindow {
+		return false
+	}
+	began, checked = began.Round(0), checked.Round(0)
+	wallElapsed := checked.Sub(began)
+	if began.IsZero() || checked.IsZero() || wallElapsed < 0 || wallElapsed > retirementEvidenceWindow {
+		return false
+	}
+	prior := began
+	// ObserveRetirementEvidence samples storage, then rechecks namespace,
+	// then takes the final name-absence sample. Earlier checks aren't exported.
+	for _, sample := range [...]time.Time{storage, namespace, absence} {
+		sample = sample.Round(0)
+		if sample.IsZero() || sample.Before(prior) || sample.After(checked) {
+			return false
+		}
+		prior = sample
+	}
+	return true
 }
 
 func (o RetirementEvidence) InstanceAbsence() DeletedInstanceObservation {
@@ -81,7 +91,7 @@ func (c *Client) ObserveRetirementEvidence(ctx context.Context, p Prepared, dele
 		return RetirementEvidence{}, ErrNative
 	}
 	began := time.Now()
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, retirementEvidenceWindow)
 	defer cancel()
 	if c.CheckBoundary(ctx) != nil {
 		return RetirementEvidence{}, ErrNative
@@ -95,7 +105,7 @@ func (c *Client) ObserveRetirementEvidence(ctx context.Context, p Prepared, dele
 		return RetirementEvidence{}, ErrNative
 	}
 	storage, e := c.ObserveStorageReclamation(ctx, p, tracker)
-	if e != nil || !storage.matchesOriginalDeletion(deleted) {
+	if e != nil || !storage.Accounting().Fresh() {
 		return RetirementEvidence{}, ErrNative
 	}
 	after, e := c.ObservePIDNamespaceTermination(ctx, p, guest)

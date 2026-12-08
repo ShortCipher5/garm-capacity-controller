@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 	"io"
 	"net/http/httptest"
 	"os"
@@ -22,12 +23,7 @@ import (
 
 func assetWorkflowFixture(t *testing.T) (*nativeprovision.Service, *nativeassettransfer.Service, string) {
 	t.Helper()
-	dir, e := os.MkdirTemp(".", ".assets-workflow-")
-	if e != nil {
-		t.Fatal(e)
-	}
-	dir, _ = filepath.Abs(dir)
-	t.Cleanup(func() { os.RemoveAll(dir) })
+	dir := testsupport.ProtectedTempDir(t)
 	for _, n := range []string{"prepare", "assets", "prepare-journal", "asset-journal"} {
 		os.Mkdir(filepath.Join(dir, n), 0700)
 	}

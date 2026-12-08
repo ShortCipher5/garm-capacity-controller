@@ -98,10 +98,23 @@ func TestResolveExactRunnerCompletionUsesOriginalAttempt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			observation, err := source.ResolveExactRunnerCompletion(t.Context(), repo.GarmID, 123, 81, "runner-original")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var resolved ExactRunnerCompletionResolution
+			var observation JobLifecycleObservation
+			if mode == "historical" {
+				// Keep a direct migration regression for the legacy surface.
+				observation, err = source.ResolveExactRunnerCompletion(ctx, repo.GarmID, 123, 81, "runner-original")
+			} else {
+				resolved, err = source.ResolveExactRunnerCompletionWithReceipt(ctx, repo.GarmID, 123, 81, "runner-original")
+				observation = resolved.Lifecycle()
+			}
 			if mode != "historical" && mode != "explicit" {
 				if err == nil || observation.Valid() {
 					t.Fatal("wrong or incomplete history resolved as authoritative")
+				}
+				if _, ok := resolved.Completion(source); ok {
+					t.Fatal("refusal yielded a fresh receipt")
 				}
 				return
 			}
@@ -110,6 +123,44 @@ func TestResolveExactRunnerCompletionUsesOriginalAttempt(t *testing.T) {
 				record.RunnerID != 81 || record.RunnerName != "runner-original" || record.Status != "completed" || record.SourceIdentity == "" ||
 				record.CompletedAt == nil || !record.CompletedAt.Equal(finish) || !record.StartedAt.Equal(start) {
 				t.Fatalf("unexpected lifecycle observation: %+v (%v)", record, err)
+			}
+			if mode == "explicit" {
+				receipt, ok := resolved.Completion(source)
+				facts, live := receipt.Facts(source)
+				if !ok || !live || record.ExactJob == nil || facts.Job != *record.ExactJob ||
+					facts.RunnerID != record.RunnerID || !facts.ObservedAt.Equal(record.ObservedAt) ||
+					!facts.CompletedAt.Equal(finish) {
+					t.Fatalf("receipt and lifecycle diverged: %+v %v", facts, live)
+				}
+				*record.CompletedAt = time.Time{}
+				record.ExactJob.JobID++
+				retained := resolved.Lifecycle().Record()
+				if !retained.CompletedAt.Equal(finish) || *retained.ExactJob != facts.Job {
+					t.Fatal("mutating display data modified the sealed resolution")
+				}
+				other, err := NewCIHealthSource(github, []CIRepository{{Repository: repo, GitHubID: 23}})
+				if err != nil || other == source || other.SourceID() != source.SourceID() {
+					t.Fatalf("fixture needs two distinct readers for the same source: %v", err)
+				}
+				if _, ok := resolved.Completion(other); ok {
+					t.Fatal("different concrete reader accepted the same source label")
+				}
+				if _, ok := receipt.Facts(other); ok {
+					t.Fatal("receipt copy escaped concrete source check")
+				}
+				if _, ok := receipt.factsAt(source, facts.ExpiresAt); ok {
+					t.Fatal("wrapper refreshed the original receipt's expiry")
+				}
+				cancel()
+				if _, ok := resolved.Completion(source); ok {
+					t.Fatal("canceled caller scope retained receipt access")
+				}
+				if _, ok := receipt.Facts(source); ok {
+					t.Fatal("copied receipt remained usable after caller cancellation")
+				}
+				if !resolved.Lifecycle().Valid() {
+					t.Fatal("receipt cancellation invalidated historical lifecycle observation")
+				}
 			}
 			if n := memberships.Load(); jobReads.Load() != 2 || mode == "historical" && n != 3 || mode == "explicit" && n != 1 {
 				t.Fatal("did not resolve and independently verify exact membership", n)

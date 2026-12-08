@@ -79,6 +79,12 @@ func (s *SQLiteStore) BrokerPolicy(ctx context.Context) (BrokerPolicy, error) {
 // response must be reconciled by reading; replay with the old revision cannot
 // overwrite an intervening edit, including an edit that restores old values.
 func (s *SQLiteStore) ReplaceBrokerPolicy(ctx context.Context, p BrokerPolicy) error {
+	return s.ReplaceBrokerPolicyForHandoff(ctx, p, "")
+}
+
+// ReplaceBrokerPolicyForHandoff keeps the commissioned native registration on
+// the verified link path, alongside the persisted identity checks.
+func (s *SQLiteStore) ReplaceBrokerPolicyForHandoff(ctx context.Context, p BrokerPolicy, commissionedRepo string) error {
 	if err := ValidateBrokerPolicy(p); err != nil {
 		return err
 	}
@@ -102,6 +108,9 @@ func (s *SQLiteStore) ReplaceBrokerPolicy(ctx context.Context, p BrokerPolicy) e
 			p.Groups = old.Groups
 		}
 		if err = ValidateBrokerPolicy(p); err != nil {
+			return err
+		}
+		if err := checkStockRepositoryPolicyEdit(ctx, tx, old, p, commissionedRepo); err != nil {
 			return err
 		}
 		if err = checkGroupEdit(tx, old, p, s.now()); err != nil {

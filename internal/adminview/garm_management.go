@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/garmmanagement"
 )
 
 // GarmOverview contains only scoped sanitized settings and journal status, never
@@ -33,20 +34,22 @@ type GarmChangeEvent struct {
 	Result    json.RawMessage `json:"result,omitempty"`
 }
 type GarmOverview struct {
-	PolicyCapReconciler     *brokerinput.CapStatus     `json:"policy_cap_reconciler,omitempty"`
-	ManagedHistoryAvailable bool                       `json:"managed_history_available,omitempty"`
-	MaximumReductionOnly    bool                       `json:"maximum_reduction_only,omitempty"`
-	ScaleSetInventory       *garmapi.ScaleSetDiscovery `json:"scaleset_inventory,omitempty"`
-	DiscoveryOnly           bool                       `json:"discovery_only,omitempty"`
-	PoolInventory           *garmapi.PoolDiscovery     `json:"pool_inventory,omitempty"`
-	HistoryTruncated        bool                       `json:"history_truncated"`
-	History                 []GarmChangeEvent          `json:"history"`
-	SettingsAvailable       bool                       `json:"settings_available"`
-	Settings                garmapi.ManagementSnapshot `json:"settings"`
-	WritesEnabled           bool                       `json:"writes_enabled"`
-	WriteBlocked            bool                       `json:"write_blocked"`
-	ManagedClientWriteHold  bool                       `json:"managed_client_write_hold,omitempty"`
-	Pending                 *GarmPending               `json:"pending,omitempty"`
+	DisabledPoolStageReviewAvailable       bool                       `json:"disabled_pool_stage_review_available,omitempty"`
+	RepositoryPreactivationReviewAvailable bool                       `json:"repository_preactivation_review_available,omitempty"`
+	PolicyCapReconciler                    *brokerinput.CapStatus     `json:"policy_cap_reconciler,omitempty"`
+	ManagedHistoryAvailable                bool                       `json:"managed_history_available,omitempty"`
+	MaximumReductionOnly                   bool                       `json:"maximum_reduction_only,omitempty"`
+	ScaleSetInventory                      *garmapi.ScaleSetDiscovery `json:"scaleset_inventory,omitempty"`
+	DiscoveryOnly                          bool                       `json:"discovery_only,omitempty"`
+	PoolInventory                          *garmapi.PoolDiscovery     `json:"pool_inventory,omitempty"`
+	HistoryTruncated                       bool                       `json:"history_truncated"`
+	History                                []GarmChangeEvent          `json:"history"`
+	SettingsAvailable                      bool                       `json:"settings_available"`
+	Settings                               garmapi.ManagementSnapshot `json:"settings"`
+	WritesEnabled                          bool                       `json:"writes_enabled"`
+	WriteBlocked                           bool                       `json:"write_blocked"`
+	ManagedClientWriteHold                 bool                       `json:"managed_client_write_hold,omitempty"`
+	Pending                                *GarmPending               `json:"pending,omitempty"`
 }
 type GarmPending struct {
 	State               string    `json:"state,omitempty"`
@@ -55,6 +58,12 @@ type GarmPending struct {
 	Kind                string    `json:"kind"`
 	Target              string    `json:"target"`
 	StartedAt           time.Time `json:"started_at"`
+	// OriginalReceiptRequired is a recovery diagnostic, never an action.
+	OriginalReceiptRequired bool `json:"original_receipt_required,omitempty"`
+	// RegistrationOriginRecovery is a fixed evidence code, never a UUID,
+	// credentials, scope details, an action, or a statement of remote outcome.
+	RegistrationOriginRecovery   string `json:"registration_origin_recovery,omitempty"`
+	OriginalAckReadbackAvailable bool   `json:"original_ack_readback_available,omitempty"`
 }
 
 // pendingDisplayState copies only the two unresolved journal states. It is
@@ -131,11 +140,36 @@ func managementText(value string, max int) bool {
 	}
 	return true
 }
+
+type disabledPoolStageReviewReader interface {
+	disabledPoolStageReviewEnabled() bool
+	reviewDisabledPoolStage(context.Context) (garmmanagement.DisabledPoolStageReview, error)
+}
+
+// Both the authenticated overview and the route use this same startup gate.
+// Availability describes configuration, not a confirmed disabled observation.
+func (h *Handler) disabledPoolStageReader() disabledPoolStageReviewReader {
+	reader, ok := h.garm.(disabledPoolStageReviewReader)
+	if !ok || !reader.disabledPoolStageReviewEnabled() || h.garmWrites {
+		return nil
+	}
+	return reader
+}
+
 func (h *Handler) serveGarm(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	fail := func(code int, message string) {
 		w.WriteHeader(code)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
+	}
+	if strings.HasPrefix(r.URL.Path, "/admin/api/v1/garm/repository-lifecycle/") ||
+		r.URL.Path == "/admin/api/v1/garm/repository-pause" ||
+		r.URL.Path == "/admin/api/v1/garm/repository-unlink" ||
+		r.URL.Path == "/admin/api/v1/garm/repository-link-policy" ||
+		r.URL.Path == "/admin/api/v1/garm/repository-verify-removal" ||
+		r.URL.Path == "/admin/api/v1/garm/repository-remove" {
+		h.serveRepositoryLifecycle(w, r)
+		return
 	}
 	if h.garm == nil {
 		fail(http.StatusNotFound, "Garm management unavailable")
@@ -143,6 +177,71 @@ func (h *Handler) serveGarm(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+	if r.URL.Path == repositoryOriginalAckRecoveryPath {
+		h.serveOriginalRegistrationRecovery(w, r)
+		return
+	}
+	if r.URL.Path == "/admin/api/v1/garm/repository-preactivation-review" {
+		w.Header().Set("Cache-Control", "no-store")
+		reader, ok := h.garm.(interface {
+			repositoryPreactivationEnabled() bool
+			reviewRepositoryPreactivation(context.Context) (garmmanagement.RepositoryPreactivationReview, error)
+		})
+		if !ok || !reader.repositoryPreactivationEnabled() || h.garmWrites {
+			fail(http.StatusNotFound, "repository preactivation review unavailable")
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			fail(http.StatusMethodNotAllowed, "GET required")
+			return
+		}
+		if !adminAuthenticated(r, h.tokenHash) {
+			fail(http.StatusUnauthorized, "read token rejected")
+			return
+		}
+		if r.URL.EscapedPath() != r.URL.Path || r.URL.RawQuery != "" || r.URL.ForceQuery || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+			fail(http.StatusBadRequest, "unexpected request input")
+			return
+		}
+		review, err := reader.reviewRepositoryPreactivation(ctx)
+		if err != nil || ctx.Err() != nil || !review.RegistrationAcknowledged || !review.PoolDisabled ||
+			review.ActivationAllowed || review.PoolObservedAt.IsZero() || review.PoolObservedAt.After(time.Now()) {
+			fail(http.StatusServiceUnavailable, "configured repository and disabled pool provenance not confirmed")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(review)
+		return
+	}
+	if r.URL.Path == "/admin/api/v1/garm/disabled-pool-stage-review" {
+		w.Header().Set("Cache-Control", "no-store")
+		reader := h.disabledPoolStageReader()
+		if reader == nil {
+			fail(http.StatusNotFound, "disabled-pool stage review unavailable")
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			fail(http.StatusMethodNotAllowed, "GET required")
+			return
+		}
+		if !adminAuthenticated(r, h.tokenHash) {
+			fail(http.StatusUnauthorized, "read token rejected")
+			return
+		}
+		if r.URL.EscapedPath() != r.URL.Path || r.URL.RawQuery != "" || r.URL.ForceQuery || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+			fail(http.StatusBadRequest, "unexpected request input")
+			return
+		}
+		review, err := reader.reviewDisabledPoolStage(ctx)
+		if err != nil || ctx.Err() != nil || !review.PoolDisabled || review.ActivationAllowed ||
+			review.ObservedAt.IsZero() || review.ObservedAt.After(time.Now()) {
+			fail(http.StatusServiceUnavailable, "exact disabled-pool stage not verified")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(review)
+		return
+	}
 	if r.URL.Path == "/admin/api/v1/garm" {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", "GET")
@@ -161,6 +260,11 @@ func (h *Handler) serveGarm(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		view.WritesEnabled = view.WritesEnabled && h.garmWrites && h.management
+		view.DisabledPoolStageReviewAvailable = h.disabledPoolStageReader() != nil &&
+			!view.WritesEnabled && !view.Settings.WritesEnabled && !view.DiscoveryOnly && !view.MaximumReductionOnly
+		if view.Pending != nil && (!h.garmOriginalAckRecovery || h.garmWrites) {
+			view.Pending.OriginalAckReadbackAvailable = false
+		}
 		view = withBoundedScaleSetInventory(view)
 		data, err := json.Marshal(view)
 		if err != nil || len(data) > 2<<20 {
@@ -261,6 +365,17 @@ func (h *Handler) serveGarm(w http.ResponseWriter, r *http.Request) {
 	default:
 		fail(http.StatusConflict, "another Garm change is in progress; refresh before retrying")
 		return
+	}
+	if c := h.stockRepositoryHandoff; c != nil {
+		if !c.mu.TryLock() {
+			fail(http.StatusConflict, "repository lifecycle operation in progress")
+			return
+		}
+		defer c.mu.Unlock()
+		if !h.stockRepositorySettingsAllowed(ctx, c, change) {
+			fail(http.StatusConflict, "current verified repository link and exact pool policy assignment are required")
+			return
+		}
 	}
 	if change.Pool != nil {
 		_, err = h.garm.UpdatePool(ctx, change.RequestID, change.Target, change.Fingerprint, *change.Pool, change.Reason)

@@ -63,6 +63,14 @@ type Facade struct {
 	hosts             map[string]Backend
 	preparationRoutes map[string]preparationRoute
 	preparationSource PreparationSource
+	retirement        *RetirementSource
+}
+
+// SetRetirementSource installs the trusted retirement-evidence producer that
+// Delete consults for physical retirement. It must be called before the facade
+// serves requests; a nil source keeps the fail-closed refusal.
+func (f *Facade) SetRetirementSource(source *RetirementSource) {
+	f.retirement = source
 }
 
 func key(controller, pool, name string) string {

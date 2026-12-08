@@ -22,7 +22,7 @@ import (
 const ArtifactRegistry = "/var/lib/garm-capacity/host-artifact-birth"
 
 // Short fixed mount path leaves room for birth-scoped Unix socket addresses.
-const ArtifactMount = "/run/garm-ctl"
+const ArtifactMount = "/run/garm/art"
 
 type ArtifactConfiguration struct {
 	Binary, BinarySHA256, Helper, HelperSHA256, ParentDataset, ParentGUID string
@@ -201,27 +201,51 @@ func writeArtifact(name string, r artifactRecord) error {
 	}
 	return syncDirectory(ArtifactRegistry)
 }
-func (b HostArtifactRoot) Observe(ctx context.Context) (out ArtifactRootObservation, err error) {
+func (b HostArtifactRoot) Observe(ctx context.Context) (ArtifactRootObservation, error) {
 	if b.state == nil {
-		return out, ErrRefused
+		return ArtifactRootObservation{}, ErrRefused
 	}
-	s := b.state
+	return b.state.observe(ctx, b.observe)
+}
+
+const artifactObservationTimeout = 5 * time.Second
+
+func (s *artifactState) observe(ctx context.Context, readback func(context.Context, time.Time) (ArtifactRootObservation, error)) (ArtifactRootObservation, error) {
+	if ctx == nil || ctx.Err() != nil {
+		return ArtifactRootObservation{}, ErrRefused
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.failed {
-		return out, ErrUnknown
+		return ArtifactRootObservation{}, ErrUnknown
 	}
-	defer func() {
-		if err != nil {
-			s.failed = true
+	if ctx.Err() != nil {
+		return ArtifactRootObservation{}, ErrRefused
+	}
+	// Read-only evidence must retain its own deadline. Killing its helper on
+	// caller cancellation would turn a lost HTTP ACK into permanent drift.
+	began := time.Now()
+	check, cancel := context.WithDeadline(context.WithoutCancel(ctx), began.Add(artifactObservationTimeout))
+	defer cancel()
+	out, err := readback(check, began)
+	if err != nil || check.Err() != nil || time.Since(began) > artifactObservationTimeout {
+		s.failed = true
+		if err == nil {
+			err = ErrUnknown
 		}
-	}()
-	if ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 || s.root == nil || b.pools == nil {
+		return ArtifactRootObservation{}, err
+	}
+	if ctx.Err() != nil {
+		return ArtifactRootObservation{}, ErrRefused
+	}
+	return out, nil
+}
+
+func (b HostArtifactRoot) observe(ctx context.Context, began time.Time) (out ArtifactRootObservation, err error) {
+	s := b.state
+	if os.Geteuid() != 0 || s.root == nil || b.pools == nil {
 		return out, ErrRefused
 	}
-	began := time.Now()
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
 	binary, e := openBinary(b.config.Binary, b.config.BinarySHA256)
 	if e != nil {
 		return out, e
@@ -260,7 +284,7 @@ func (b HostArtifactRoot) Observe(ctx context.Context) (out ArtifactRootObservat
 		return out, ErrUnknown
 	}
 	pool, e := b.pools.Read(ctx, b.record.Pool)
-	if e != nil || pool.GUID() != b.record.PoolGUID || pool.LoadGUID() != b.record.PoolLoadGUID || ctx.Err() != nil || time.Since(began) > 5*time.Second {
+	if e != nil || pool.GUID() != b.record.PoolGUID || pool.LoadGUID() != b.record.PoolLoadGUID {
 		return out, ErrUnknown
 	}
 	return ArtifactRootObservation{b.record, began}, nil

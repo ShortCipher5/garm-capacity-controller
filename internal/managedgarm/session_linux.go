@@ -229,36 +229,34 @@ func (s *Session) RoundTrip(r *http.Request) (*http.Response, error) {
 	if !allowedPool && !allowedRepo {
 		return nil, ErrBoundary
 	}
-	var body any
+	var raw []byte
+	var err error
 	if r.Method == http.MethodPut && allowedPool {
 		if r.Body == nil {
 			return nil, ErrBoundary
 		}
-		raw, e := io.ReadAll(io.LimitReader(r.Body, 4097))
-		if e != nil || len(raw) > 4096 {
+		payload, e := io.ReadAll(io.LimitReader(r.Body, 4097))
+		if e != nil || len(payload) > 4096 {
 			return nil, ErrBoundary
 		}
-		update, e := decodeStockPoolUpdate(raw)
+		update, e := decodeStockPoolUpdate(payload)
 		if e != nil {
 			return nil, ErrBoundary
 		}
 		if update.Maximum != nil && *update.Maximum > 0 {
-			// Serialize fresh GET + reduction PUT with every other managed
-			// request. Stock has no CAS; exclusive managed topology must remain
-			// valid across both authenticated exchanges. Never use this path
-			// to raise a maximum or lower min-idle.
-			current, e := s.exchange(r.Context(), http.MethodGet, path, s.token, nil)
-			if e != nil || validateMaximumReduction(current, path[len(prefix):], *update.Maximum) != nil {
-				return nil, ErrBoundary
-			}
+			// Stock still has no CAS: serialize the exact final review GET
+			// and reduction PUT under this topology-checked Session.
+			raw, err = s.exchangeMaximumReduction(r.Context(), path[len(prefix):], update, s.exchange)
+		} else {
+			raw, err = s.exchange(r.Context(), r.Method, path, s.token, update)
 		}
-		body = update
-	} else if r.Method != http.MethodGet {
+	} else if r.Method == http.MethodGet {
+		raw, err = s.exchange(r.Context(), r.Method, path, s.token, nil)
+	} else {
 		return nil, ErrBoundary
 	}
-	raw, e := s.exchange(r.Context(), r.Method, path, s.token, body)
-	if e != nil {
-		return nil, e
+	if err != nil {
+		return nil, err
 	}
 	return &http.Response{StatusCode: 200, Status: "200 OK", Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(bytes.NewReader(raw)), ContentLength: int64(len(raw)), Request: r}, nil
 }

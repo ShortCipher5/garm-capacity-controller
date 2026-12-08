@@ -3,13 +3,13 @@ package garmapi
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stocksettingswire"
 	"io"
 	"net/http"
 	"net/url"
@@ -57,6 +57,7 @@ type ManagementConfig struct {
 type ManagementClient struct {
 	managedIdentity           string
 	managedSource             *managedsource.Client
+	bindManagedMaximumReview  func(context.Context, string, string, uint64) context.Context
 	client                    *Client
 	base                      string
 	pools                     map[string]bool
@@ -64,6 +65,7 @@ type ManagementClient struct {
 	writes                    bool
 	disabledPoolCreation      bool
 	stockDisabledPoolCreation bool
+	stockStageSpecFingerprint string
 	mu                        managementMutex
 	discoveryGate             chan struct{}
 }
@@ -140,6 +142,10 @@ func (m *ManagementClient) Close() { m.client.Close() }
 // exchange never redirects, uses ambient proxies, retries writes or returns raw
 // server/network error details. Even a non-200 write may follow a partial commit.
 func (m *ManagementClient) exchange(ctx context.Context, method, path string, value any) (map[string]json.RawMessage, error) {
+	return m.exchangeBeforeSource(ctx, method, path, value, nil)
+}
+
+func (m *ManagementClient) exchangeBeforeSource(ctx context.Context, method, path string, value any, beforeSource func() bool) (map[string]json.RawMessage, error) {
 	var body io.Reader
 	if value != nil {
 		encoded, err := json.Marshal(value)
@@ -156,6 +162,9 @@ func (m *ManagementClient) exchange(ctx context.Context, method, path string, va
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if beforeSource != nil && (method != http.MethodGet || !beforeSource()) {
+		return nil, ErrManagementUnsafe
 	}
 	res, err := m.client.http.Do(req)
 	failure := ErrManagement
@@ -185,15 +194,7 @@ func (m *ManagementClient) exchange(ctx context.Context, method, path string, va
 // fingerprint detects stale edits before dispatch, not an upstream CAS. Exclude
 // runtime children, retain all other settings (including fields not displayed).
 func managementFingerprint(fields map[string]json.RawMessage) string {
-	settings := map[string]json.RawMessage{}
-	for k, v := range fields {
-		if k != "instances" && k != "pool" && k != "events" {
-			settings[k] = v
-		}
-	}
-	encoded, _ := json.Marshal(settings)
-	sum := sha256.Sum256(encoded)
-	return hex.EncodeToString(sum[:])
+	return stocksettingswire.Fingerprint(fields)
 }
 func protectedFingerprint(fields map[string]json.RawMessage, excluded ...string) string {
 	settings := map[string]json.RawMessage{}
@@ -399,7 +400,11 @@ func (m *ManagementClient) UpdatePool(ctx context.Context, id, expected string, 
 		sort.Strings(tags)
 		update.Tags = &tags
 	}
-	if _, err = m.exchange(ctx, http.MethodPut, "/pools/"+url.PathEscape(id), update); err != nil {
+	writeCtx := ctx
+	if m.bindManagedMaximumReview != nil && update.MaxRunners != nil && *update.MaxRunners > 0 {
+		writeCtx = m.bindManagedMaximumReview(ctx, id, expected, *update.MaxRunners)
+	}
+	if _, err = m.exchange(writeCtx, http.MethodPut, "/pools/"+url.PathEscape(id), update); err != nil {
 		return ManagedPool{}, err
 	}
 	after, err := m.pool(ctx, id)

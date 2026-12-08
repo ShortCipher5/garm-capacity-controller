@@ -157,6 +157,60 @@ func TestCompletedWindowAttachRevalidatesAtPublicationAndPreservesStore(t *testi
 	}
 }
 
+// lateCompletedUsageTimer separates the actual deadline from delivery of the
+// canceled context signal so the last publication recheck is deterministic.
+type lateCompletedUsageTimer struct {
+	context.Context
+	due time.Time
+}
+
+func (c *lateCompletedUsageTimer) Deadline() (time.Time, bool) { return c.due, true }
+
+func TestCompletedUsageRefusesElapsedDeadlineAfterStageSync(t *testing.T) {
+	f, cursor := completedWindowFixture(t)
+	ctx := &lateCompletedUsageTimer{t.Context(), time.Now().Add(time.Hour)}
+	h, key := f.in.History, f.claim.Job
+	if err := f.store.SetEnrolled(t.Context(), usageScopeOf(key), true); err != nil {
+		t.Fatal(err)
+	}
+	w, ok := f.store.BeginCompletedUsage(ctx, h, cursor, key)
+	if !ok || !w.Current(ctx) {
+		t.Fatal("initial complete window unavailable")
+	}
+	before, err := f.in.Root.ReadFile(usageAttachmentFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	elapsed := false
+	localProof := func() bool {
+		if _, err := f.in.Root.Stat(usageAttachmentStage); err == nil {
+			elapsed = true
+			ctx.due = time.Now().Add(-time.Second)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		return true // The underlying original-owner receipt has not expired.
+	}
+	if err := w.Attach(ctx, f.claim, f.set, localProof); !errors.Is(err, ErrUsageAttachment) || !elapsed || ctx.Err() != nil {
+		t.Fatalf("elapsed request published: %v; stage seen=%v; ctx.Err=%v", err, elapsed, ctx.Err())
+	}
+	if w.Current(ctx) {
+		t.Fatal("elapsed request kept the window")
+	}
+	if _, found, err := f.store.Read(t.Context(), key); err != nil || found {
+		t.Fatalf("failed attachment became visible: %v; err=%v", found, err)
+	}
+	if after, err := f.in.Root.ReadFile(usageAttachmentFile); err != nil || string(after) != string(before) {
+		t.Fatalf("elapsed request changed the committed sidecar: %v", err)
+	}
+	if _, err := f.in.Root.Stat(usageAttachmentStage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("elapsed stage not discarded: %v", err)
+	}
+	if !w.Current(t.Context()) || w.Attach(t.Context(), f.claim, f.set, func() bool { return true }) != nil {
+		t.Fatal("a fresh request could not safely retry the same original evidence")
+	}
+}
+
 func TestCompletedCollectionNeverWaitsForStoreLocks(t *testing.T) {
 	ctx := t.Context()
 	f, cursor := completedWindowFixture(t)

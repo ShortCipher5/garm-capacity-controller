@@ -203,10 +203,13 @@ func (s *SQLiteStore) RequestNativeRetirement(ctx context.Context, permit string
 // Neither the schema24 record nor a configuration flag can remove that refusal.
 func (s *SQLiteStore) ClaimNativeRetirement(ctx context.Context, owner NativeOwnerAuthority, permit, intentDigest, step string) (NativeRetirementClaim, error) {
 	var out NativeRetirementClaim
-	if s.RuntimeLineageBound() || (step != NativeRetireStop && step != NativeRetireDelete) {
+	if !s.permitsGuardedTier1Store() || (step != NativeRetireStop && step != NativeRetireDelete) {
 		return out, ErrRetirementAuthority
 	}
 	e := s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := s.requireCurrentTier1NativeClaim(tx, owner); err != nil {
+			return err
+		}
 		v, hash, e := nativeRetirementIntent(tx, permit)
 		if e != nil || hash != intentDigest {
 			return ErrRetirementAuthority

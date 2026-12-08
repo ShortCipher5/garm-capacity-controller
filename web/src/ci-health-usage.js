@@ -41,9 +41,9 @@ function timestamp(value) {
   return BigInt(seconds) * 1_000_000n + fraction;
 }
 
-function validMetric(value, kinds, windowNs) {
-  if (!exactKeys(value, ["covered_ns", "complete"], kinds)) return false;
-  if (!decimal(value.covered_ns) || typeof value.complete !== "boolean" ||
+function validMetric(value, kinds, windowNs, samples) {
+  if (samples < 2 || !exactKeys(value, ["covered_ns", "complete"], kinds)) return false;
+  if (!decimal(value.covered_ns, false) || typeof value.complete !== "boolean" ||
       !kinds.every((key) => Object.hasOwn(value, key) && decimal(value[key]))) return false;
   // Cross-field consistency: coverage can never exceed the window, and the
   // completeness flag must agree with exact full coverage. A malformed pair
@@ -129,21 +129,34 @@ export function validateCIJobResourceUsage(value) {
   if (!Number.isInteger(measured.samples) || measured.samples < 1 || measured.samples > maxUsageSamples) return null;
   if (!decimal(measured.window_ns, false)) return null;
   const windowNs = BigInt(measured.window_ns);
-  if (Object.hasOwn(measured, "cpu") && !validMetric(measured.cpu, ["average_millicpu", "peak_interval_millicpu"], windowNs)) return null;
+  if (Object.hasOwn(measured, "cpu") && !validMetric(measured.cpu, ["average_millicpu", "peak_interval_millicpu"], windowNs, measured.samples)) return null;
   if (Object.hasOwn(measured, "ram")) {
     const ram = measured.ram;
+    if (!object(ram)) return null;
     const optional = [];
     if (Object.hasOwn(ram, "covered_ns")) optional.push("covered_ns", "complete", "mean_bytes");
     if (Object.hasOwn(ram, "sample_peak_bytes")) optional.push("sample_peak_bytes", "gauge_samples");
     if (!exactKeys(ram, [], optional) || optional.length === 0) return null;
     if (Object.hasOwn(ram, "covered_ns")) {
-      if (!decimal(ram.covered_ns) || typeof ram.complete !== "boolean" || !decimal(ram.mean_bytes)) return null;
+      // A time-weighted RAM mean requires two known gauge endpoints.
+      if (!decimal(ram.covered_ns, false) || typeof ram.complete !== "boolean" || !decimal(ram.mean_bytes) ||
+          !Object.hasOwn(ram, "sample_peak_bytes") || !Number.isInteger(ram.gauge_samples) || ram.gauge_samples < 2) return null;
       if (BigInt(ram.covered_ns) > windowNs || ram.complete !== (BigInt(ram.covered_ns) === windowNs)) return null;
     }
-    if (Object.hasOwn(ram, "sample_peak_bytes") &&
-        (!Number.isInteger(ram.gauge_samples) || ram.gauge_samples < 1 || ram.gauge_samples > measured.samples)) return null;
+    if (Object.hasOwn(ram, "sample_peak_bytes")) {
+      // The retained backend constrains both RAM quantities to int63. Keep
+      // them as decimal strings (including zero) and compare without rounding.
+      if (!decimal(ram.sample_peak_bytes) || !Number.isInteger(ram.gauge_samples) ||
+          ram.gauge_samples < 1 || ram.gauge_samples > measured.samples ||
+          (Object.hasOwn(ram, "mean_bytes") && BigInt(ram.mean_bytes) > BigInt(ram.sample_peak_bytes))) return null;
+    }
   }
-  if (!validDisk(measured.disk, windowNs, measured.samples, asOf)) return null;
+  if (!validDisk(measured.disk, windowNs, measured.samples, asOf) ||
+      (!Object.hasOwn(measured, "cpu") && !Object.hasOwn(measured, "ram") && measured.disk.state !== "verified")) return null;
+  // Verified describes complete CPU and time-weighted RAM for the whole job,
+  // not an isolated gauge or disk measurement. Keep a producer's conservative
+  // Partial label even if both CPU and RAM look complete (legacy responses).
+  if (value.state === "verified" && (measured.cpu?.complete !== true || measured.ram?.complete !== true)) return null;
   return value;
 }
 

@@ -1,6 +1,7 @@
 package managedgarm
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -94,5 +95,76 @@ func TestFreshMaximumReductionDoesNotInferZeroFromStockOmission(t *testing.T) {
 	raw := []byte(fmt.Sprintf(`{"id":%q,"max_runners":10,"provider_name":"fixture"}`, pool))
 	if err := validateMaximumReduction(raw, pool, 4); err == nil {
 		t.Fatal("missing minimum treated as an authenticated zero")
+	}
+}
+
+func validateMaximumReduction(raw []byte, pool string, target uint64) error {
+	_, err := maximumReductionFingerprint(raw, pool, target)
+	return err
+}
+
+func TestManagedMaximumReductionRequiresExactReviewedPoolAtFinalDispatch(t *testing.T) {
+	const pool = "11111111-1111-4111-8111-111111111111"
+	const otherPool = "11111111-1111-4111-8111-111111111112"
+	const target = uint64(5)
+	raw := func(fields string) []byte { return []byte(fmt.Sprintf(`{"id":%q,%s}`, pool, fields)) }
+	base := raw(`"max_runners":10,"min_idle_runners":2,"generation":11,"provider_name":"fixture","enabled":true`)
+	expected, err := maximumReductionFingerprint(base, pool, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := &Session{token: "synthetic-test-only"}
+	other := &Session{token: "separate-test-owner"}
+	parent := context.Background()
+	bound := owner.BindMaximumReductionReview(parent, pool, expected, target)
+	cases := []struct {
+		name     string
+		ctx      context.Context
+		fresh    []byte
+		get, put int
+	}{
+		{name: "exact review", ctx: bound, fresh: base, get: 1, put: 1},
+		{name: "runtime children do not change settings fingerprint", ctx: bound, fresh: raw(`"max_runners":10,"min_idle_runners":2,"generation":11,"provider_name":"fixture","enabled":true,"instances":[{"id":"new"}]`), get: 1, put: 1},
+		{name: "same UUID different generation", ctx: bound, fresh: raw(`"max_runners":10,"min_idle_runners":2,"generation":12,"provider_name":"fixture","enabled":true`), get: 1},
+		{name: "same UUID different provider", ctx: bound, fresh: raw(`"max_runners":10,"min_idle_runners":2,"generation":11,"provider_name":"another","enabled":true`), get: 1},
+		{name: "different maximum still permits apparent reduction", ctx: bound, fresh: raw(`"max_runners":9,"min_idle_runners":2,"generation":11,"provider_name":"fixture","enabled":true`), get: 1},
+		{name: "missing binding", ctx: parent, fresh: base},
+		{name: "foreign session", ctx: other.BindMaximumReductionReview(parent, pool, expected, target), fresh: base},
+		{name: "foreign pool", ctx: owner.BindMaximumReductionReview(parent, otherPool, expected, target), fresh: base},
+		{name: "different target", ctx: owner.BindMaximumReductionReview(parent, pool, expected, target+1), fresh: base},
+		{name: "noncanonical digest", ctx: owner.BindMaximumReductionReview(parent, pool, strings.ToUpper(expected), target), fresh: base},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			gets, puts := 0, 0
+			targetValue := target
+			update := stockPoolUpdate{Maximum: &targetValue}
+			out, err := owner.exchangeMaximumReduction(c.ctx, pool, update, func(_ context.Context, method, path, token string, body any) ([]byte, error) {
+				if path != "/api/v1/pools/"+pool || token != owner.token {
+					t.Fatalf("wrong fixed exchange path or owner")
+				}
+				switch method {
+				case http.MethodGet:
+					gets++
+					if body != nil {
+						t.Fatal("guarded GET had mutation body")
+					}
+					return c.fresh, nil
+				case http.MethodPut:
+					puts++
+					raw, err := json.Marshal(body)
+					if err != nil || string(raw) != `{"max_runners":5}` || gets != 1 {
+						t.Fatalf("PUT did not follow sole verified read with exact body: %s", raw)
+					}
+					return []byte("applied fixture"), nil
+				default:
+					t.Fatalf("unexpected method: %s", method)
+					return nil, ErrBoundary
+				}
+			})
+			if gets != c.get || puts != c.put || ((err == nil) != (c.put == 1)) || (c.put == 0 && out != nil) {
+				t.Fatalf("wrong staged outcome: GET %d PUT %d data %q error %v", gets, puts, out, err)
+			}
+		})
 	}
 }

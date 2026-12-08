@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -178,13 +179,14 @@ func (m *Manager) CanResolvePoolIntent(intent Intent) bool {
 // UpdatePool records a durable immutable intent before calling the remote writer.
 // A confirmed request-ID replay returns the recorded observation without reading
 // or writing Garm. The caller must refresh separately to see current settings.
+// ErrQualifiedPoolActivationRequired reports that the general-purpose
+// settings path cannot enable a pool. A qualified activation coordinator,
+// not a stock compatibility update, must own that operation.
+var ErrQualifiedPoolActivationRequired = fmt.Errorf("pool enable requires qualified activation: %w", garmapi.ErrManagementUnsafe)
+
 func (m *Manager) UpdatePool(ctx context.Context, requestID, id, expected string, update garmapi.PoolUpdate, reason string) (garmapi.ManagedPool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if err := m.enter(ctx); err != nil {
-		return garmapi.ManagedPool{}, err
-	}
-	defer m.leave()
 	// Own a stable copy of caller-owned pointer/slice inputs.
 	raw, err := json.Marshal(update)
 	if err != nil {
@@ -194,6 +196,15 @@ func (m *Manager) UpdatePool(ctx context.Context, requestID, id, expected string
 	if json.Unmarshal(raw, &owned) != nil {
 		return garmapi.ManagedPool{}, garmapi.ErrManagementUnsafe
 	}
+	if owned.Enabled != nil && *owned.Enabled {
+		// No ordinary settings write or journal replay may substitute for
+		// a held activation review and its original-operation receipt.
+		return garmapi.ManagedPool{}, ErrQualifiedPoolActivationRequired
+	}
+	if err := m.enter(ctx); err != nil {
+		return garmapi.ManagedPool{}, err
+	}
+	defer m.leave()
 	if owned.Tags != nil {
 		sort.Strings(*owned.Tags)
 	}
@@ -512,12 +523,6 @@ type Observation struct {
 }
 
 func equivalent(kind string, observed, desired []byte) bool {
-	var operation struct {
-		Operation string `json:"operation"`
-	}
-	if json.Unmarshal(desired, &operation) == nil && operation.Operation == "create_disabled_pool" {
-		return false
-	} // Repository GET never proves a POST completed or captures its UUID.
 	if kind == "pool" {
 		var a, b garmapi.ManagedPool
 		if json.Unmarshal(observed, &a) != nil || json.Unmarshal(desired, &b) != nil {
@@ -538,6 +543,40 @@ func equivalent(kind string, observed, desired []byte) bool {
 	return bytes.Equal(encoded(a), encoded(b))
 }
 
+// isOrdinaryRepositoryBalancerIntent recognizes the exact typed durable shape
+// emitted by UpdateRepositoryBalancer. Repository registration, activation,
+// disabled-pool creation, and malformed or unknown intents are not settings
+// observations even if their target happens to be a current GARM repository.
+func isOrdinaryRepositoryBalancerIntent(i Intent) bool {
+	// The fixed projection has five strings, including owner/name capped by
+	// the management decoder. Bound decoding even for damaged local rows.
+	if len(i.Before) > 4096 || len(i.Desired) > 4096 || len(i.Dispatch) != 0 {
+		return false
+	}
+	var before, desired garmapi.ManagedRepository
+	if json.Unmarshal(i.Before, &before) != nil || json.Unmarshal(i.Desired, &desired) != nil ||
+		!bytes.Equal(i.Before, encoded(before)) || !bytes.Equal(i.Desired, encoded(desired)) ||
+		before.ID != i.Target || !validJournalLineage(before.Fingerprint) {
+		return false
+	}
+	for _, text := range []string{before.Owner, before.Name} {
+		if len(text) == 0 || len(text) > 256 || strings.IndexFunc(text, unicode.IsControl) >= 0 {
+			return false
+		}
+	}
+	if before.Balancer != "" && before.Balancer != "roundrobin" && before.Balancer != "pack" {
+		return false
+	}
+	if desired.Balancer != "roundrobin" && desired.Balancer != "pack" {
+		return false
+	}
+	if _, err := requestHash(i.RequestID, i.Target, before.Fingerprint, "repository", i.Reason, desired.Balancer); err != nil {
+		return false
+	}
+	before.Balancer = desired.Balancer
+	return before == desired
+}
+
 // ReconcilePending records a fresh authoritative OBSERVATION only. Even matching
 // desired settings cannot prove a delayed PUT has completed or an external writer
 // is fenced. This foundation deliberately provides NO clear/reset/unblock method.
@@ -554,6 +593,20 @@ func (m *Manager) ReconcilePending(ctx context.Context) ([]Observation, error) {
 	}
 	observations := []Observation{}
 	for _, intent := range pending {
+		if RequiresOriginalRepositoryActivationReceipt(intent) {
+			// Current pool settings can never settle an activation attempt.
+			return nil, ErrBlocked
+		}
+		if isRegistrationOriginIntent(intent) {
+			// This target is a controller operation key, NOT a GARM UUID.
+			// Do not observe it by ID or manufacture a normal settings event.
+			return nil, ErrBlocked
+		}
+		if intent.Kind == "repository" && !isOrdinaryRepositoryBalancerIntent(intent) {
+			// Repository settings are not the original outcome of a
+			// repository operation such as disabled pool creation.
+			return nil, ErrBlocked
+		}
 		var data []byte
 		if intent.Kind == "pool" {
 			settings, e := m.remote.Pool(ctx, intent.Target)

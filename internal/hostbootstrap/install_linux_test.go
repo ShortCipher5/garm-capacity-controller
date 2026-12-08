@@ -51,8 +51,14 @@ func TestInstallRefusesUnprivilegedBeforeMutation(t *testing.T) {
 }
 func TestProtectedRejectsWritableAncestorAndSymlink(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0770); err != nil {
+		t.Fatal(err)
+	}
 	if protected(dir, true) == nil {
 		t.Fatal("untrusted temp path accepted")
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
 	}
 	link := dir + "/link"
 	if e := os.Symlink("/", link); e != nil {
@@ -150,6 +156,9 @@ func TestPolicyRejectsDangerousAcceptedEnvironment(t *testing.T) {
 
 func TestTrustedShellRejectsUnprotectedLinkChain(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0770); err != nil {
+		t.Fatal(err)
+	}
 	link := dir + "/sh"
 	if e := os.Symlink("/bin/sh", link); e != nil {
 		t.Fatal(e)

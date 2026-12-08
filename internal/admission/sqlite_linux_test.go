@@ -516,7 +516,10 @@ func TestSQLiteRejectsUnknownSchemaAndUnsafeFile(t *testing.T) {
 		t.Fatal("future schema silently migrated")
 	}
 	unsafe := filepath.Join(t.TempDir(), "world-readable.db")
-	if err := os.WriteFile(unsafe, nil, 0644); err != nil {
+	if err := os.WriteFile(unsafe, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unsafe, 0644); err != nil {
 		t.Fatal(err)
 	}
 	if opened, err := OpenSQLite(unsafe, config); err == nil {

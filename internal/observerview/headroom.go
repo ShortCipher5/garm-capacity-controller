@@ -22,6 +22,7 @@ type HeadroomRow struct {
 	LastObservedAt  *time.Time             `json:"last_observed_at,omitempty"`
 	Status          string                 `json:"status"`
 	Sample          *sshinventory.Headroom `json:"sample,omitempty"`
+	held            *headroomLease
 }
 type headroomTarget struct {
 	host   string
@@ -43,6 +44,9 @@ func NewHeadroomCache(src map[string]HeadroomSource) (*HeadroomCache, error) {
 			return nil, errors.New("invalid whole-host source")
 		}
 
+		if enrolled, ok := s.(*EnrolledHeadroomSource); ok && (enrolled == nil || enrolled.host != id) {
+			return nil, errors.New("unmatched enrolled whole-host source")
+		}
 		c.targets = append(c.targets, headroomTarget{host: id, source: s})
 	}
 	sort.Slice(c.targets, func(i, j int) bool { return c.targets[i].host < c.targets[j].host })
@@ -73,7 +77,14 @@ func (c *HeadroomCache) poll(ctx context.Context) {
 	var wg sync.WaitGroup
 	for i, t := range c.targets {
 		wg.Go(func() {
-			data, e := t.source.ReadHeadroom(ctx)
+			var data sshinventory.Headroom
+			var held *headroomLease
+			var e error
+			if enrolled, ok := t.source.(*EnrolledHeadroomSource); ok {
+				data, held, e = enrolled.readHeld(ctx)
+			} else {
+				data, e = t.source.ReadHeadroom(ctx)
+			}
 			osOK := e == nil && ctx.Err() == nil && !data.ObservedAt.IsZero()
 			c.mu.Lock()
 			defer c.mu.Unlock()
@@ -81,9 +92,11 @@ func (c *HeadroomCache) poll(ctx context.Context) {
 			if !osOK {
 				r.Status = "unavailable"
 				r.Sample = nil
+				r.held = nil
 				return
 			}
 			r.Sample = &data
+			r.held = held
 			r.LastObservedAt = &data.ObservedAt
 			r.Status = "observed"
 			if data.CPUIdleBasisPoints == nil || data.AvailableRAMMiB == nil || data.RootAvailableMiB == nil || data.LogicalCPUs == nil || data.RAMMiB == nil || data.RootDiskMiB == nil {
@@ -103,9 +116,18 @@ func (c *HeadroomCache) snapshot(now time.Time) []HeadroomRow {
 	for i, r := range rows {
 		if r.Status != "unavailable" && r.Sample != nil {
 			expiry := r.Sample.ObservedAt.Add(staleAfter)
+			if r.held != nil && r.held.expires.Before(expiry) {
+				expiry = r.held.expires
+			}
 			if now.Before(r.Sample.ObservedAt) || !now.Before(expiry) {
 				rows[i].Status = "stale"
+			} else if r.held != nil && !r.held.current(now) {
+				rows[i].Status = "unavailable"
 			} else {
+				if r.held != nil {
+					v := copyHeldHeadroom(*r.Sample)
+					rows[i].Sample = &v
+				}
 				rows[i].SampleExpiresAt = &expiry
 			}
 		}

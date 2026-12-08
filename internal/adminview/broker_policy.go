@@ -77,7 +77,11 @@ func (h *Handler) serveBrokerPolicy(w http.ResponseWriter, r *http.Request) {
 			fail(400, "invalid advisory policy")
 			return
 		}
-		err = h.store.ReplaceBrokerPolicy(r.Context(), p)
+		commissionedRepo := ""
+		if h.stockRepositoryHandoff != nil {
+			commissionedRepo = h.stockRepositoryHandoff.handoff.RepositoryID()
+		}
+		err = h.store.ReplaceBrokerPolicyForHandoff(r.Context(), p, commissionedRepo)
 		if errors.Is(err, admission.ErrGroupMembership) {
 			fail(422, "membership changes require a current, charge-free ledger for each affected member")
 			return

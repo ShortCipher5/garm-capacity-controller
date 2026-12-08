@@ -1,36 +1,107 @@
 package gatewayrpc
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
+	common "github.com/cloudbase/garm-provider-common/params"
 )
+
+type blockedStockService struct {
+	NativeStockService
+	authority admission.StockProviderAuthority
+}
+
+func (s blockedStockService) AuthorizesStockAuthority(authority admission.StockProviderAuthority) bool {
+	return authority == s.authority
+}
+
+func (s blockedStockService) DeleteStockProviderWithReason(context.Context, string, admission.StockProviderAuthority) (gateway.DeletionReceipt, gateway.NativeStockBlockedReason, error) {
+	return gateway.DeletionReceipt{}, gateway.NativeStockBlockedPhysicalProof, gateway.ErrUnavailable
+}
+
+func TestGuardedStockDeleteReportsHeldReasonWithoutAcknowledgingRelease(t *testing.T) {
+	var handler *StockHandler
+	server, credentials, _ := rpcTLSRolesFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handler.ServeHTTP(w, r) }))
+	fingerprint := sha256.Sum256(credentials.Certificates[0].Certificate[0])
+	stock := blockedStockService{authority: admission.StockProviderAuthority{
+		Controller: "controller", PoolID: "pool", ProviderName: "stock", ClientFingerprint: hex.EncodeToString(fingerprint[:]),
+	}}
+	var err error
+	handler, err = NewStandaloneActiveNativeStockHandler(stock, []StockScope{{
+		Controller: stock.authority.Controller, PoolID: stock.authority.PoolID,
+		ProviderName: stock.authority.ProviderName, ClientFingerprint: stock.authority.ClientFingerprint,
+	}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewClient(server.URL, credentials)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	handle, err := stockhandle.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(NativeStockDeletionRequest{Controller: stock.authority.Controller, PoolID: stock.authority.PoolID, Handle: handle.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+NativeStockDeletePath, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.http.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var result nativeStockDeleteBlocked
+	if err := Decode(resp.Body, &result); err != nil || resp.StatusCode != http.StatusServiceUnavailable ||
+		result.BlockedReason != gateway.NativeStockBlockedPhysicalProof || result.OperatorAction != result.BlockedReason.OperatorAction() || result.OperatorAction == "" {
+		t.Fatalf("bad guarded hold response: status=%d reason=%q err=%v", resp.StatusCode, result.BlockedReason, err)
+	}
+	out, err := client.DeleteNativeStockProvider(t.Context(), NativeStockDeletionRequest{Controller: stock.authority.Controller, PoolID: stock.authority.PoolID, Handle: handle.String()})
+	var hold *NativeStockDeleteHold
+	if out.Outcome != "" || !errors.Is(err, ErrUnavailable) || !errors.As(err, &hold) || hold.Reason != gateway.NativeStockBlockedPhysicalProof {
+		t.Fatalf("client lost authenticated hold or confirmed a release: %+v %v", out, err)
+	}
+}
 
 func TestStockSeparateLeafAndExactPoolWire(t *testing.T) {
 	f, b, store := facadeStore(t)
 	var h *StockHandler
-	var base *Handler
-	server, credentials, other := rpcTLSRolesFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/stock/create" {
-			h.ServeHTTP(w, r)
-		} else {
-			base.ServeHTTP(w, r)
-		}
-	}))
+	server, credentials, other := rpcTLSRolesFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { h.ServeHTTP(w, r) }))
 	sum := sha256.Sum256(credentials.Certificates[0].Certificate[0])
 	fp := hex.EncodeToString(sum[:])
 	scope := StockScope{Controller: "controller-a", PoolID: "pool-a", ProviderName: "stock-provider", ClientFingerprint: fp}
-	ordinary := other(5)
-	ordinaryFP := sha256.Sum256(ordinary.Certificates[0].Certificate[0])
-	var err error
-	base, err = NewHandler(f, []string{hex.EncodeToString(ordinaryFP[:])}, true)
+	state, e := store.ReadBrokerGrantState(context.Background())
+	if e != nil {
+		t.Fatal(e)
+	}
+	binding, e := store.LookupHostBinding(context.Background(), "a")
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, e = store.IssueBrokerGrants(context.Background(), admission.BrokerGrantBatch{ID: strings.Repeat("c", 64), ExpectedSequence: state.Sequence, PolicyRevision: state.Policy.Revision, Grants: []admission.BrokerGrantSpec{{Authority: admission.StockProviderAuthority{Controller: scope.Controller, PoolID: scope.PoolID, ProviderName: scope.ProviderName, ClientFingerprint: scope.ClientFingerprint}, Host: "a", HostBindingSequence: binding.Sequence, Resources: admission.Resources{CPU: 1000, RAM: 1024, Runners: 1}, Execution: admission.ExecutionImage{Controller: "controller-a", Flavor: "small", Image: "linux", Fingerprint: strings.Repeat("a", 64), Profiles: []string{"base"}, Type: "container", Arch: "amd64"}, ExpiresAt: time.Now().Add(time.Hour)}}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	base, err := NewHandler(f, []string{strings.Repeat("a", 64)}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,63 +120,13 @@ func TestStockSeparateLeafAndExactPoolWire(t *testing.T) {
 	defer client.Close()
 	input := bootstrap()
 	input.RepoURL = "https://github.com/example/disposable"
-	// Separate authenticated create and lifecycle roles are used by the stock
-	// plugin. A refusal before dispatch is not a deletion receipt, even when
-	// the same stock invocation becomes eligible after the next grant.
-	lifecycle, e := NewClient(server.URL, ordinary)
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer lifecycle.Close()
-	if _, err := client.CreateStockProvider(context.Background(), input); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("ungranted create must remain unavailable: %v", err)
-	}
-	if _, err := lifecycle.Delete(context.Background(), DeletionRequest{Controller: scope.Controller, PoolID: input.PoolID, Name: input.Name}); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("no authoritative cleanup receipt was recorded: %v", err)
-	}
-	snapshot, err := store.Snapshot(context.Background())
-	if err != nil || len(snapshot.Reservations) != 0 || b.creates.Load() != 0 {
-		t.Fatalf("pre-dispatch refusal changed capacity or contacted Incus: %v", err)
-	}
-	state, e := store.ReadBrokerGrantState(context.Background())
-	if e != nil {
-		t.Fatal(e)
-	}
-	// The stock plugin is allowed ONE request: do not simulate GARM retrying
-	// Create after an error. Wait for its first admission denial before
-	// issuing a grant, and prove it completes without a cleanup round-trip.
-	waitCtx, stopWaiting := context.WithTimeout(context.Background(), 12*time.Second)
-	defer stopWaiting()
-	done := make(chan error, 1)
-	go func() { _, e := client.CreateStockProvider(waitCtx, input); done <- e }()
-	before := state.Sequence
-	for state.Sequence == before {
-		if waitCtx.Err() != nil {
-			t.Fatal("wire call did not reach admission")
-		}
-		time.Sleep(10 * time.Millisecond)
-		state, e = store.ReadBrokerGrantState(waitCtx)
-		if e != nil {
-			t.Fatal(e)
-		}
-	}
-	if b.creates.Load() != 0 {
-		t.Fatal("waiter dispatched before grant")
-	}
-	binding, e := store.LookupHostBinding(context.Background(), "a")
-	if e != nil {
-		t.Fatal(e)
-	}
-	_, e = store.IssueBrokerGrants(context.Background(), admission.BrokerGrantBatch{ID: strings.Repeat("c", 64), ExpectedSequence: state.Sequence, PolicyRevision: state.Policy.Revision, Grants: []admission.BrokerGrantSpec{{Authority: admission.StockProviderAuthority{Controller: scope.Controller, PoolID: scope.PoolID, ProviderName: scope.ProviderName, ClientFingerprint: scope.ClientFingerprint}, Host: "a", HostBindingSequence: binding.Sequence, Resources: admission.Resources{CPU: 1000, RAM: 1024, Runners: 1}, Execution: admission.ExecutionImage{Controller: "controller-a", Flavor: "small", Image: "linux", Fingerprint: strings.Repeat("a", 64), Profiles: []string{"base"}, Type: "container", Arch: "amd64"}, ExpiresAt: time.Now().Add(time.Hour)}}})
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = <-done; e != nil {
-		t.Fatalf("single stock create did not wait for grant: %v", e)
+	if _, e = client.CreateNativeStockProvider(context.Background(), input); e == nil || b.creates.Load() != 0 {
+		t.Fatal("native CREATE crossed into the legacy handler", e)
 	}
 	for i := 0; i < 2; i++ {
-		if _, e = client.CreateStockProvider(context.Background(), input); e != nil {
-			t.Fatal(e)
+		result, e := client.CreateStockProvider(context.Background(), input)
+		if e != nil || result.ProviderID != input.Name {
+			t.Fatal("legacy wire did not return the original named response", e)
 		}
 	}
 	if b.creates.Load() != 1 {
@@ -126,5 +147,51 @@ func TestStockSeparateLeafAndExactPoolWire(t *testing.T) {
 	}
 	if _, e = client.Create(context.Background(), input); e == nil {
 		t.Fatal("stock listener exposed prepared path")
+	}
+}
+
+func TestStockCreateClientPinsRouteAndResponseShape(t *testing.T) {
+	b := bootstrap()
+	handle, err := stockhandle.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, path, id string
+		native, ok     bool
+	}{
+		{"legacy accepts name", legacyStockCreatePath, b.Name, false, true},
+		{"legacy refuses handle", legacyStockCreatePath, handle.String(), false, false},
+		{"native accepts handle", NativeStockCreatePath, handle.String(), true, true},
+		{"native refuses name", NativeStockCreatePath, b.Name, true, false},
+		{"native refuses malformed handle", NativeStockCreatePath, handle.String() + "=", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server, credentials, _ := rpcTLSRolesFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.Method != http.MethodPost || r.URL.RequestURI() != tc.path {
+					t.Error("request crossed into the wrong CREATE route")
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if err := json.NewEncoder(w).Encode(common.ProviderInstance{ProviderID: tc.id, Name: b.Name, Status: common.InstanceRunning, OSType: b.OSType, OSArch: b.OSArch}); err != nil {
+					t.Error(err)
+				}
+			}))
+			client, err := NewClient(server.URL, credentials)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			create := client.CreateStockProvider
+			if tc.native {
+				create = client.CreateNativeStockProvider
+			}
+			result, err := create(t.Context(), b)
+			if calls.Load() != 1 || (err == nil) != tc.ok || tc.ok && result.ProviderID != tc.id || !tc.ok && result.ProviderID != "" {
+				t.Fatalf("unexpected response or fallback: %v / %q / %d calls", err, result.ProviderID, calls.Load())
+			}
+		})
 	}
 }

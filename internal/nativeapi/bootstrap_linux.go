@@ -5,11 +5,12 @@ package nativeapi
 import (
 	"bytes"
 	"context"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
 )
 
 // BootstrapFiles is actual byte/metadata readback, not fsync/boot/job proof.
@@ -40,7 +41,12 @@ func (c *Client) DeliverBootstrap(ctx context.Context, p Prepared, resource stri
 	if !c.matches(p) || !c.policy.Protected() || !uuid(resource) || c.CheckBoundary(ctx) != nil {
 		return fail()
 	}
-	payload, e := protectedboot.Decode([]byte(preparedUserData(p)))
+	return c.deliverBootstrap(ctx, p, resource, preparedUserData(p), func() (string, error) { return c.stopped(ctx, p) })
+}
+
+func (c *Client) deliverBootstrap(ctx context.Context, p Prepared, resource, userData string, stopped func() (string, error)) (BootstrapFiles, error) {
+	fail := func() (BootstrapFiles, error) { return BootstrapFiles{}, ErrNative }
+	payload, e := protectedboot.Decode([]byte(userData))
 	if e != nil {
 		return fail()
 	}
@@ -49,7 +55,7 @@ func (c *Client) DeliverBootstrap(ctx context.Context, p Prepared, resource stri
 		return fail()
 	}
 	for _, f := range files {
-		id, e := c.stopped(ctx, p)
+		id, e := stopped()
 		if e != nil || id != resource {
 			return fail()
 		}
@@ -105,7 +111,7 @@ func (c *Client) DeliverBootstrap(ctx context.Context, p Prepared, resource stri
 		if e != nil || r.StatusCode != 200 || !rootFileHeaders(r.Header) || int64(len(raw)) != f.Bytes || protectedboot.Hash(raw) != f.SHA256 {
 			return fail()
 		}
-		id, e = c.stopped(ctx, p)
+		id, e = stopped()
 		if e != nil || id != resource {
 			return fail()
 		}

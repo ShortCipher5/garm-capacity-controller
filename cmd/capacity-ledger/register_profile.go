@@ -71,7 +71,7 @@ func registerProfile(ctx context.Context, args []string, out, diagnostic io.Writ
 		if _, exists := policies[domain.Sequence]; exists {
 			return fail()
 		}
-		p, err := nativeapi.NewPolicy(domain.Policy)
+		p, err := enrollmentPolicy(domain.Policy)
 		if err != nil {
 			return fail()
 		}

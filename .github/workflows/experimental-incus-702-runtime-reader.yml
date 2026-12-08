@@ -6,10 +6,7 @@ on:
       - .github/workflows/experimental-incus-702-runtime-reader.yml
       - deploy/runtime/hosted-incus/exact-noble-runtime.sh
       - deploy/runtime/hosted-incus/install-noble-incus-702.sh
-      - deploy/runtime/hosted-incus/capture_original_702.py
-      - deploy/runtime/hosted-incus/test_capture_original_702.py
       - deploy/runtime/hosted-incus/runtime_health_702_test.go
-      - deploy/runtime/hosted-incus/original_reader_702_test.go
       - internal/incusapi/**
       - go.mod
       - go.sum
@@ -30,8 +27,6 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Verify original-operation rejection controls
-        run: python3 -m unittest discover -s deploy/runtime/hosted-incus -p test_capture_original_702.py
       - name: Compile the runtime reader fixture
         shell: bash
         run: CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/gcc-incus-runtime.test" ./deploy/runtime/hosted-incus

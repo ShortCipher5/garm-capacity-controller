@@ -8,11 +8,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontrol"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/nativedomain"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/nativequota"
 	"io"
 	"net"
 	"os"
@@ -21,9 +16,16 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontrol"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativedomain"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativequota"
 )
 
 type controlConfig struct {
+	RetirementEnrollment string                    `json:"retirement_enrollment,omitempty"`
 	PoolReader           nativequota.Configuration `json:"pool_reader"`
 	Listen               string                    `json:"listen"`
 	Policy               nativeapi.PolicySpec      `json:"policy"`
@@ -35,6 +37,7 @@ type controlConfig struct {
 	OwnerCertificate     string                    `json:"owner_certificate"`
 	OwnerKey             string                    `json:"owner_key"`
 	ControllerCA         string                    `json:"controller_ca"`
+	EnableCounterCustody bool                      `json:"enable_counter_custody,omitempty"`
 }
 
 func rootData(path string, secret bool, limit int64) ([]byte, error) {
@@ -149,6 +152,9 @@ func serveConfiguredOwner(ctx context.Context, path string, domain *nativedomain
 	if !roots.AppendCertsFromPEM(ca) {
 		return errOwner
 	}
+	if !distinctCapsuleRoles(nativeidentity.Fingerprint(serverCert.Certificate[0]), nativeidentity.Fingerprint(ownerCert.Certificate[0]), config.ControllerClientLeaf, config.ControllerServerLeaf) {
+		return errOwner
+	}
 	serverTLS := &tls.Config{Certificates: []tls.Certificate{serverCert}, ClientCAs: roots, MinVersion: tls.VersionTLS13}
 	ownerTLS := &tls.Config{Certificates: []tls.Certificate{ownerCert}, RootCAs: roots, MinVersion: tls.VersionTLS13}
 	claims, e := nativecontrol.NewClaimClient(nativecontrol.ClaimConfiguration{Endpoint: config.ControllerURL, TLS: ownerTLS, ControllerServerLeaf: config.ControllerServerLeaf, OwnerClientLeaf: nativeidentity.Fingerprint(ownerCert.Certificate[0]), DomainID: policy.DomainID(), PolicyDigest: policy.Digest()})
@@ -156,10 +162,11 @@ func serveConfiguredOwner(ctx context.Context, path string, domain *nativedomain
 		return e
 	}
 	defer claims.Close()
-	server, e := nativecontrol.NewExecutionServer(api, policy, claims, boundary.reader, pools, serverTLS, ownerTLS, config.ControllerClientLeaf)
+	server, closeOwner, e := newConfiguredGuardedOwner(ctx, api, policy, claims, boundary.reader, pools, serverTLS, ownerTLS, config)
 	if e != nil {
 		return e
 	}
+	defer closeOwner()
 	listener, e := net.Listen("tcp", config.Listen)
 	if e != nil {
 		return errOwner

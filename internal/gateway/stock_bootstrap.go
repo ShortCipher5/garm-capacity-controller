@@ -59,22 +59,16 @@ func normalizeStockBootstrap(b common.BootstrapInstance) (common.BootstrapInstan
 	if _, e = decoder.Token(); e != io.EOF {
 		return b, "", ErrPolicy
 	}
-	isLegacy := bytes.Equal(wrapper, expectedStockWrapper(b))
-	if b.OSType != common.Linux || (!isLegacy && !bytes.Equal(wrapper, expectedStock022Wrapper(b))) {
+	if !bytes.Equal(wrapper, expectedStockWrapper(b)) || b.OSType != common.Linux {
 		return b, "", ErrPolicy
 	}
 	if b.InstanceToken == "" || len(b.InstanceToken) > 16384 || strings.IndexFunc(b.InstanceToken, func(r rune) bool {
 		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("._~-", r))
-	}) >= 0 || strings.ContainsAny(b.MetadataURL, "{}") || (!isLegacy && strings.ContainsAny(b.CallbackURL, "{}")) {
+	}) >= 0 || strings.ContainsAny(b.MetadataURL, "{}") {
 		return b, "", ErrPolicy
 	}
 	safe := "#!/bin/bash\nset +x\nset -e\nset -o pipefail\numask 077\nWORK_DIR=$(mktemp -d)\ntrap 'rm -rf -- \"$WORK_DIR\"' EXIT\nMETADATA_URL=" + shellLiteral(b.MetadataURL) + "\nBEARER_TOKEN=" + shellLiteral(b.InstanceToken) + "\ncurl -H \"Authorization: Bearer $BEARER_TOKEN\" --retry 5 --retry-delay 5 --retry-connrefused --fail \"$METADATA_URL/install-script/\" -o \"$WORK_DIR/install.sh\"\nchmod 700 \"$WORK_DIR/install.sh\"\n\"$WORK_DIR/install.sh\"\n"
 
-	mode := "stock-154638445-linux-wrapper/safe-v1"
-	if !isLegacy {
-		safe = safeStock022Wrapper(b)
-		mode = stock022Mode
-	}
 	data, e := json.Marshal(struct {
 		Wrapper []byte `json:"runner_install_template"`
 	}{[]byte(safe)})
@@ -82,5 +76,5 @@ func normalizeStockBootstrap(b common.BootstrapInstance) (common.BootstrapInstan
 		return b, "", ErrPolicy
 	}
 	b.ExtraSpecs = data
-	return b, mode, nil
+	return b, "stock-154638445-linux-wrapper/safe-v1", nil
 }

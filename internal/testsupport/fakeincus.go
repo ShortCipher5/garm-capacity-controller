@@ -19,7 +19,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
 
 // FakeIncusCreateOperation and FakeIncusDeleteOperation are the fixed operation
@@ -60,15 +62,20 @@ type fakeHostResources struct {
 // polling) and never leaves the test process. It simulates faults; it is not a
 // behavioral model of a real daemon.
 type FakeIncus struct {
-	Server *httptest.Server
-	Client *incusapi.Client
+	Server                                  *httptest.Server
+	Client                                  *incusapi.Client
+	enrollingTLS                            *tls.Config
+	enrollmentDriver                        string
+	enrollmentPoolTotal, enrollmentPoolUsed int64
 
 	mu               sync.Mutex
 	configs          map[string]map[string]string
 	createdAt        map[string]string
+	operations       map[string]string
+	identities       map[string][2]string
+	identitySeq      int
 	usage            map[string]fakeGuestUsage
 	hostResources    fakeHostResources
-	createTarget     string
 	guestVisible     bool
 	deleteFaulty     bool
 	waitFaulty       bool
@@ -76,6 +83,7 @@ type FakeIncus struct {
 	incarnationDrift bool
 	deleteSettled    bool
 
+	RootReads     atomic.Int32
 	CreatePosts   atomic.Int32
 	Deletes       atomic.Int32
 	DeletePolls   atomic.Int32
@@ -107,7 +115,7 @@ func (f *FakeIncus) SetHostResources(cpuTotal, memoryBytes int64, disks [][2]int
 // an already-constructed verified client (project "runners").
 func NewFakeIncus(t testing.TB, serverName string) *FakeIncus {
 	t.Helper()
-	fake := &FakeIncus{configs: map[string]map[string]string{}, createdAt: map[string]string{}, usage: map[string]fakeGuestUsage{}, guestVisible: true}
+	fake := &FakeIncus{configs: map[string]map[string]string{}, createdAt: map[string]string{}, operations: map[string]string{}, identities: map[string][2]string{}, usage: map[string]fakeGuestUsage{}, guestVisible: true}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -141,8 +149,59 @@ func NewFakeIncus(t testing.TB, serverName string) *FakeIncus {
 	server.StartTLS()
 	t.Cleanup(server.Close)
 	fake.Server = server
-	fake.Client = incusClient(t, server, certificate(3, x509.ExtKeyUsageClientAuth), roots)
+	leaf := certificate(3, x509.ExtKeyUsageClientAuth)
+	fake.Client = incusClient(t, server, leaf, roots)
+	fake.enrollingTLS = &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{leaf}, MinVersion: tls.VersionTLS12}
 	return fake
+}
+
+// ConnectedEnrollmentObserver uses the same fake credentials and server while
+// exercising the actual pinned read-only constructor.
+func (f *FakeIncus) ConnectedEnrollmentObserver(t testing.TB, pool string) *incusapi.Client {
+	t.Helper()
+	key := sha256.Sum256(f.Server.Certificate().RawSubjectPublicKeyInfo)
+	client, err := incusapi.NewObserver(f.Server.URL, "runners", fmt.Sprintf("%x", key), f.enrollingTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err = client.WithStoragePool(pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	return client
+}
+
+// ConnectedEnrollmentTLSFiles materializes only disposable fixture credentials
+// for production-shaped startup configuration tests.
+func (f *FakeIncus) ConnectedEnrollmentTLSFiles(t testing.TB) securefiles.TLSFiles {
+	t.Helper()
+	dir := t.TempDir()
+	pair := f.enrollingTLS.Certificates[0]
+	key, err := x509.MarshalPKCS8PrivateKey(pair.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, kind string, data []byte) string {
+		file := filepath.Join(dir, name)
+		if err := os.WriteFile(file, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	return securefiles.TLSFiles{
+		CA:          write("ca.pem", "CERTIFICATE", pair.Certificate[1]),
+		Certificate: write("client.pem", "CERTIFICATE", pair.Certificate[0]),
+		Key:         write("client.key", "PRIVATE KEY", key),
+	}
+}
+
+func (f *FakeIncus) SetConnectedEnrollmentPool(driver string, total, used int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.enrollmentDriver = driver
+	f.enrollmentPoolTotal = total
+	f.enrollmentPoolUsed = used
 }
 
 func incusClient(t testing.TB, server *httptest.Server, certificate tls.Certificate, roots *x509.CertPool) *incusapi.Client {
@@ -204,22 +263,19 @@ func (f *FakeIncus) guestRow(name string) (map[string]any, bool) {
 	if !ok || !f.guestVisible {
 		return nil, false
 	}
-	expanded := map[string]any{"volatile.uuid": fakeInstanceUUID, "volatile.uuid.generation": fakeGeneration}
-	if f.incarnationDrift {
-		expanded["volatile.uuid.generation"] = "33333333-3333-4333-8333-333333333333"
+	identity := f.identities[name]
+	uuid, generation := identity[0], identity[1]
+	if uuid == "" {
+		uuid, generation = fakeInstanceUUID, fakeGeneration
 	}
+	if f.incarnationDrift {
+		generation = "33333333-3333-4333-8333-333333333333"
+	}
+	expanded := map[string]any{"volatile.uuid": uuid, "volatile.uuid.generation": generation}
 	for k, v := range config {
 		expanded[k] = v
 	}
 	return map[string]any{"name": name, "status": "Running", "status_code": 103, "created_at": f.createdAt[name], "expanded_config": expanded}, true
-}
-
-// The fixture has one fixed create operation ID and models a single active
-// create at a time. Return its actual target, including stock-generated names.
-func (f *FakeIncus) createResource() string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return "/1.0/instances/" + url.PathEscape(f.createTarget) + "?project=runners"
 }
 
 func (f *FakeIncus) serve(w http.ResponseWriter, r *http.Request) {
@@ -243,10 +299,25 @@ func (f *FakeIncus) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		f.mu.Lock()
 		f.configs[body.Name] = body.Config
-		f.createTarget = body.Name
 		f.createdAt[body.Name] = time.Now().UTC().Format(time.RFC3339Nano)
+		// Each instance gets its own immutable incarnation identity, like a real
+		// daemon; the first keeps the historical fixture identity.
+		f.identitySeq++
+		uuid, generation := fakeInstanceUUID, fakeGeneration
+		if f.identitySeq > 1 {
+			uuid = fmt.Sprintf("11111111-1111-4111-8111-%012d", f.identitySeq)
+			generation = fmt.Sprintf("22222222-2222-4222-8222-%012d", f.identitySeq)
+		}
+		f.identities[body.Name] = [2]string{uuid, generation}
+		// Each create gets its own operation identity, like a real daemon; the
+		// first keeps the historical fixture ID.
+		operation := FakeIncusCreateOperation
+		if n := len(f.operations) + 1; n > 1 {
+			operation = fmt.Sprintf("12345678-1234-1234-1234-%012d", n)
+		}
+		f.operations[operation] = body.Name
 		f.mu.Unlock()
-		_ = json.NewEncoder(w).Encode(map[string]any{"type": "async", "status_code": 100, "operation": "/1.0/operations/" + FakeIncusCreateOperation + "?project=runners", "metadata": map[string]any{"id": FakeIncusCreateOperation}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"type": "async", "status_code": 100, "operation": "/1.0/operations/" + operation + "?project=runners", "metadata": map[string]any{"id": operation}})
 		return
 	}
 	if r.Method == http.MethodDelete && len(r.URL.Path) > len("/1.0/instances/") {
@@ -272,6 +343,7 @@ func (f *FakeIncus) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/1.0":
+		f.RootReads.Add(1)
 		f.writeSync(w, f.rootMetadata())
 	case "/1.0/resources":
 		f.ResourceReads.Add(1)
@@ -283,6 +355,29 @@ func (f *FakeIncus) serve(w http.ResponseWriter, r *http.Request) {
 			disks = append(disks, map[string]any{"size": disk[0], "usage": disk[1]})
 		}
 		f.writeSync(w, map[string]any{"cpu": map[string]any{"total": resources.cpuTotal}, "memory": map[string]any{"total": resources.memoryBytes}, "disk": disks})
+	case "/1.0/projects/runners":
+		if r.Method != http.MethodGet {
+			http.Error(w, "wrong method", 405)
+			return
+		}
+		f.writeSync(w, map[string]any{"name": "runners"})
+	case "/1.0/storage-pools/runner-pool", "/1.0/storage-pools/runner-pool/resources":
+		if r.Method != http.MethodGet {
+			http.Error(w, "wrong method", 405)
+			return
+		}
+		f.mu.Lock()
+		driver, total, used := f.enrollmentDriver, f.enrollmentPoolTotal, f.enrollmentPoolUsed
+		f.mu.Unlock()
+		if driver == "" {
+			http.NotFound(w, r)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/resources") {
+			f.writeSync(w, map[string]any{"space": map[string]any{"total": total, "used": used}})
+		} else {
+			f.writeSync(w, map[string]any{"name": "runner-pool", "status": "Created", "driver": driver})
+		}
 	case "/1.0/instances":
 		if r.URL.Query().Get("recursion") != "1" {
 			http.Error(w, "incomplete inventory query", http.StatusBadRequest)
@@ -312,12 +407,6 @@ func (f *FakeIncus) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		f.AbsenceReads.Add(1)
 		f.writeSync(w, map[string]any{})
-	case "/1.0/operations/" + FakeIncusCreateOperation + "/wait":
-		target := f.createResource()
-		f.writeSync(w, map[string]any{"id": FakeIncusCreateOperation, "status_code": 200, "resources": map[string][]string{"instances": {target}}})
-	case "/1.0/operations/" + FakeIncusCreateOperation:
-		target := f.createResource()
-		f.writeSync(w, map[string]any{"id": FakeIncusCreateOperation, "class": "task", "description": "Creating instance", "status_code": 200, "status": "Success", "err": "", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z", "resources": map[string][]string{"instances": {target}}, "metadata": map[string]any{"private": "private-operation-metadata"}})
 	case "/1.0/operations/" + FakeIncusDeleteOperation:
 		f.DeletePolls.Add(1)
 		f.mu.Lock()
@@ -336,6 +425,22 @@ func (f *FakeIncus) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		f.writeSync(w, map[string]any{"id": FakeIncusDeleteOperation, "class": "task", "description": "Deleting instance", "status_code": status, "status": "Success", "err": "", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:01Z", "resources": map[string][]string{"instances": {"/1.0/instances/runner-1?project=runners"}}})
 	default:
+		if strings.HasPrefix(r.URL.Path, "/1.0/operations/") {
+			id := strings.TrimPrefix(r.URL.Path, "/1.0/operations/")
+			wait := strings.HasSuffix(id, "/wait")
+			id = strings.TrimSuffix(id, "/wait")
+			f.mu.Lock()
+			name, ok := f.operations[id]
+			f.mu.Unlock()
+			if ok {
+				if wait {
+					f.writeSync(w, map[string]any{"id": id, "status_code": 200, "resources": map[string][]string{"instances": {"/1.0/instances/" + name + "?project=runners"}}})
+					return
+				}
+				f.writeSync(w, map[string]any{"id": id, "class": "task", "description": "Creating instance", "status_code": 200, "status": "Success", "err": "", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z", "resources": map[string][]string{"instances": {"/1.0/instances/" + name + "?project=runners"}}, "metadata": map[string]any{"private": "private-operation-metadata"}})
+				return
+			}
+		}
 		if len(r.URL.Path) > len("/1.0/instances/") && strings.HasSuffix(r.URL.Path, "/state") {
 			name := r.URL.Path[len("/1.0/instances/") : len(r.URL.Path)-len("/state")]
 			if _, ok := f.guestRow(name); ok {
