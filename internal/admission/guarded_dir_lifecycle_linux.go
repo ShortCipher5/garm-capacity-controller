@@ -205,6 +205,7 @@ func (s *SQLiteStore) ActiveAdmitStagedDirStockCreate(ctx context.Context, env T
 	identity := stock
 	identity.Runner.ObservedAt = time.Time{}
 	identity.CreateSHA = ""
+	identity.CreateBodySHA = ""
 	identity.BootstrapSHA = ""
 	raw, err := json.Marshal([]any{env.RequestDigest, identity})
 	if err != nil || !nonZeroDigest(env.RequestDigest) {
@@ -377,7 +378,12 @@ func (s *SQLiteStore) ActiveRecordGuardedDirLifecycle(ctx context.Context, env T
 			if err := guardedDirOwnerCurrent(tx, s.now(), act, pin, ownerEpoch[0]); err != nil {
 				return nil, err
 			}
-			if err := recordStagedDirPreStart(tx, pin, req, in); err != nil {
+			if in.Started != nil {
+				err = recordStagedDirStarted(tx, pin, req, in, s.now())
+			} else {
+				err = recordStagedDirPreStart(tx, pin, req, in)
+			}
+			if err != nil {
 				return nil, err
 			}
 			return []byte("{}"), sqliteAudit(tx, "dir_original_lifecycle_recorded", req.Key, s.now())

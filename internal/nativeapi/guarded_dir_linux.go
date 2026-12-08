@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
 	"golang.org/x/sys/unix"
 )
 
@@ -305,10 +306,23 @@ func GuardedDirAction(p Prepared, phase string) (DirNativeAction, error) {
 	default:
 		return DirNativeAction{}, ErrNative
 	}
-	raw, _ := json.Marshal([]string{phase, x.method, x.path, p.digest, string(x.body)})
-	sum := sha256.Sum256(raw)
-	x.digest = hex.EncodeToString(sum[:])
+	x.digest = dirActionDigest(phase, x.method, x.path, p.digest, string(x.body))
 	return x, nil
+}
+
+func dirActionDigest(phase, method, path, createBodySHA, body string) string {
+	raw, _ := json.Marshal([]string{phase, method, path, createBodySHA, body})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// GuardedDirStartDigest reconstructs the closed START action from the
+// canonical CREATE body commitment and exact original name.
+func GuardedDirStartDigest(originalName, createBodySHA string) string {
+	if !name(originalName) || !hash(createBodySHA) {
+		return ""
+	}
+	return dirActionDigest("start", http.MethodPut, "/1.0/instances/"+originalName+"/state", createBodySHA, StartBody)
 }
 
 type DirNativeResult struct {
@@ -391,13 +405,57 @@ func (c *GuardedDirClient) DeliverGuardedDirBootstrap(ctx context.Context, p Pre
 // method, path and payload. Delete requires the original positive STOP.
 func (c *GuardedDirClient) SubmitGuardedDir(ctx context.Context, p Prepared, action DirNativeAction, pre nativeidentity.DirPreStart,
 	original nativeidentity.DirIncarnation, stop DirNativeResult) (DirNativeResult, error) {
+	return c.submitGuardedDir(ctx, p, action, pre, original, stop, false)
+}
+
+// SubmitGuardedDirStart rechecks the retained bootstrap files on the original
+// stopped instance through the pinned daemon before the one claimed START.
+func (c *GuardedDirClient) SubmitGuardedDirStart(ctx context.Context, p Prepared, pre nativeidentity.DirPreStart,
+	bootstrap []byte, owner ed25519.PublicKey) (DirNativeResult, error) {
+	dispatch := c.GuardedDirBootstrapDigest(p, pre)
+	claim := nativeidentity.DirBootstrapClaim(pre, dispatch)
+	proof, err := nativeidentity.VerifyDirBootstrapReceipt(bootstrap, owner, pre, claim, dispatch, time.Now())
+	if err != nil || c.scope(ctx) != nil {
+		return DirNativeResult{}, ErrNative
+	}
+	for path, want := range map[string]string{protectedboot.ManifestPath: proof.ManifestSHA256, protectedboot.JITPath: proof.JITSHA256} {
+		raw, err := c.transport.read(ctx, "/1.0/instances/"+p.name)
+		if err != nil {
+			return DirNativeResult{}, ErrNative
+		}
+		resource, err := parseStopped(raw, p)
+		if err != nil || resource != pre.ResourceID {
+			return DirNativeResult{}, ErrNative
+		}
+		response, err := c.transport.fileRequest(ctx, p.name, http.MethodGet, path, nil)
+		if err != nil {
+			return DirNativeResult{}, ErrNative
+		}
+		body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20+1))
+		response.Body.Close()
+		matches := err == nil && len(body) > 0 && len(body) <= 1<<20 && response.StatusCode == 200 &&
+			rootFileHeaders(response.Header) && protectedboot.Hash(body) == want
+		clear(body)
+		if !matches {
+			return DirNativeResult{}, ErrNative
+		}
+	}
+	action, err := GuardedDirAction(p, "start")
+	if err != nil {
+		return DirNativeResult{}, err
+	}
+	return c.submitGuardedDir(ctx, p, action, pre, nativeidentity.DirIncarnation{}, DirNativeResult{}, true)
+}
+
+func (c *GuardedDirClient) submitGuardedDir(ctx context.Context, p Prepared, action DirNativeAction, pre nativeidentity.DirPreStart,
+	original nativeidentity.DirIncarnation, stop DirNativeResult, stagedStart bool) (DirNativeResult, error) {
 	if c == nil || !c.exactPrepared(p) {
 		return DirNativeResult{}, ErrNative
 	}
 	a := c.daemon.Allocation
 	// Staged runners need a separately claimed protected bootstrap before any
 	// START. This path may prepare a stopped original while that phase is held.
-	if a.Staged() && action.phase != "create" {
+	if a.Staged() && action.phase != "create" && (action.phase != "start" || !stagedStart) {
 		return DirNativeResult{}, ErrNative
 	}
 	computed, err := GuardedDirAction(p, action.phase)

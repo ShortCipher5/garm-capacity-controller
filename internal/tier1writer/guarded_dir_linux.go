@@ -24,6 +24,7 @@ const (
 	RouteGuardedDirAdmit             = "/v1/tier1/dir/admit"
 	RouteGuardedDirCreateClaim       = "/v1/tier1/dir/create-claim"
 	RouteGuardedDirBootstrapClaim    = "/v1/tier1/dir/bootstrap-claim"
+	RouteGuardedDirStartClaim        = "/v1/tier1/dir/start-claim"
 	RouteGuardedDirBootstrapRecord   = "/v1/tier1/dir/bootstrap-record"
 	RouteGuardedDirBootstrapRetained = "/v1/tier1/dir/retained-bootstrap"
 	RouteGuardedDirPreStart          = "/v1/tier1/dir/pre-start"
@@ -171,7 +172,7 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 	expected := admission.Tier1RoleOwner
 	switch r.URL.Path {
 	case RouteGuardedDirRecord, RouteGuardedDirRelease, RouteGuardedDirRetained, RouteGuardedDirCreateClaim, RouteGuardedDirBootstrapClaim, RouteGuardedDirPreStart:
-	case RouteGuardedDirBootstrapRecord, RouteGuardedDirBootstrapRetained:
+	case RouteGuardedDirBootstrapRecord, RouteGuardedDirBootstrapRetained, RouteGuardedDirStartClaim:
 	case RouteGuardedDirGrant:
 		expected = admission.Tier1RoleAllocator
 	case RouteGuardedDirAdmit:
@@ -261,10 +262,10 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			return true
 		}
 		writeJSON(w, http.StatusOK, StockAdmitResponse{MutationReceipt: good(in.MutationHeader, replay, seq), Plan: plan})
-	case RouteGuardedDirCreateClaim, RouteGuardedDirBootstrapClaim:
+	case RouteGuardedDirCreateClaim, RouteGuardedDirBootstrapClaim, RouteGuardedDirStartClaim:
 		var in GuardedDirCreateClaimRequest
-		bootstrap := r.URL.Path == RouteGuardedDirBootstrapClaim
-		if _, err := decodeStrictJSON(w, r, &in); err != nil || bootstrap != (in.LeaseRequest.PreStart != nil) {
+		afterCreate := r.URL.Path != RouteGuardedDirCreateClaim
+		if _, err := decodeStrictJSON(w, r, &in); err != nil || afterCreate != (in.LeaseRequest.PreStart != nil) {
 			failed()
 			return true
 		}
@@ -289,10 +290,14 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			return true
 		}
 		var claim admission.GuardedDirPhaseClaim
-		if bootstrap {
+		switch r.URL.Path {
+		case RouteGuardedDirBootstrapClaim:
 			claim, err = s.store.AuthorizeGuardedDirBootstrap(ctx, lane.Route, in.Generation, peer, in.LeaseRequest.Challenge,
 				owner, lease, lane.CreateSigner, *in.LeaseRequest.PreStart)
-		} else {
+		case RouteGuardedDirStartClaim:
+			claim, err = s.store.AuthorizeGuardedDirStart(ctx, lane.Route, in.Generation, peer, in.LeaseRequest.Challenge,
+				owner, lease, headroom, lane.CreateSigner, *in.LeaseRequest.PreStart)
+		default:
 			claim, err = s.store.AuthorizeGuardedDirCreate(ctx, lane.Route, in.Generation, peer, in.LeaseRequest.Challenge,
 				owner, lease, headroom, lane.CreateSigner)
 		}
@@ -370,7 +375,13 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 		}
 		var owner []nativeidentity.OwnerEpochObservation
 		if lane.Route.Allocation.Staged() {
-			if in.Report.PreStart == nil || in.OperationID != dirPreStartOperation(*in.Report.PreStart) || peer != lane.owner.OwnerClientLeaf {
+			var want string
+			if in.Report.PreStart != nil && in.Report.PreStart.Valid() {
+				want = dirPreStartOperation(*in.Report.PreStart)
+			} else if in.Report.Started != nil && in.Report.Started.Valid() {
+				want = dirStartedOperation(*in.Report.Started)
+			}
+			if want == "" || in.OperationID != want || peer != lane.owner.OwnerClientLeaf {
 				failed()
 				return true
 			}
@@ -499,6 +510,20 @@ func (c *Client) RecordGuardedDirPreStart(ctx context.Context, generation uint64
 	})
 }
 
+func dirStartedOperation(started nativeidentity.DirIncarnation) string {
+	return DeterministicOperationID("dir-owner-started", started.Digest())
+}
+
+func (c *Client) RecordGuardedDirStarted(ctx context.Context, generation uint64, started nativeidentity.DirIncarnation) (MutationReceipt, error) {
+	if !started.Valid() || !started.PreStart.Allocation.Staged() {
+		return MutationReceipt{}, ErrConflict
+	}
+	return c.RecordGuardedDir(ctx, GuardedDirRecordRequest{
+		MutationHeader: MutationHeader{OperationID: dirStartedOperation(started), Generation: generation},
+		RequestKey:     started.PreStart.Allocation.RequestKey, Report: admission.GuardedDirLifecycleReport{Started: &started},
+	})
+}
+
 func (c *Client) ClaimGuardedDirCreate(ctx context.Context, request GuardedDirCreateClaimRequest) (GuardedDirCreateClaimResponse, error) {
 	var out GuardedDirCreateClaimResponse
 	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirCreateClaim, request, &out)
@@ -508,6 +533,12 @@ func (c *Client) ClaimGuardedDirCreate(ctx context.Context, request GuardedDirCr
 func (c *Client) ClaimGuardedDirBootstrap(ctx context.Context, request GuardedDirCreateClaimRequest) (GuardedDirCreateClaimResponse, error) {
 	var out GuardedDirCreateClaimResponse
 	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirBootstrapClaim, request, &out)
+	return out, err
+}
+
+func (c *Client) ClaimGuardedDirStart(ctx context.Context, request GuardedDirCreateClaimRequest) (GuardedDirCreateClaimResponse, error) {
+	var out GuardedDirCreateClaimResponse
+	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirStartClaim, request, &out)
 	return out, err
 }
 

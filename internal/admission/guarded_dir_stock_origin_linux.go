@@ -60,6 +60,7 @@ type GuardedDirStockOrigin struct {
 	StockInstance string                 `json:"stock_instance"`
 	Runner        stockjit.Record        `json:"runner"`
 	CreateSHA     string                 `json:"create_sha256,omitempty"`
+	CreateBodySHA string                 `json:"create_body_sha256,omitempty"`
 	BootstrapSHA  string                 `json:"bootstrap_sha256,omitempty"`
 }
 
@@ -93,7 +94,8 @@ func dirStockCreateOrigin(request PlacementRequest, provenance stockProviderOrig
 	return GuardedDirStockOrigin{
 		RequestKey: request.Key, AllocationSHA: a.Digest(), Authority: provenance.Authority,
 		CommandDigest: provenance.CommandDigest, StockSource: source.Instance().SourceIdentity(),
-		StockInstance: instance.ID, Runner: runner, CreateSHA: create.Digest(), BootstrapSHA: evidenceDigest([]byte(source.Payload())),
+		StockInstance: instance.ID, Runner: runner, CreateSHA: create.Digest(), CreateBodySHA: prepared.Digest(),
+		BootstrapSHA: evidenceDigest([]byte(source.Payload())),
 	}, nil
 }
 

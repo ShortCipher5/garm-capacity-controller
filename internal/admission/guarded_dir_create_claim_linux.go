@@ -17,6 +17,7 @@ import (
 
 const dirCreateClaimAudit = "dir_original_create_claim_issued"
 const dirBootstrapClaimAudit = "dir_original_bootstrap_claim_issued"
+const dirStartClaimAudit = "dir_original_start_claim_issued"
 
 type GuardedDirPhaseClaim struct {
 	RequestKey  string                          `json:"request_key"`
@@ -73,7 +74,7 @@ func dirOriginalCreateClaims(stock GuardedDirStockOrigin) (parent, create string
 func (s *SQLiteStore) AuthorizeGuardedDirCreate(ctx context.Context, pin GuardedDirRoute, generation uint64, ownerLeaf, challenge string,
 	ownerEpoch nativeidentity.OwnerEpochObservation, lease nativeidentity.DirCustodyLease, headroom nativeidentity.DirHeadroomEvidence,
 	signer ed25519.PrivateKey) (GuardedDirPhaseClaim, error) {
-	return s.authorizeGuardedDirStoppedPhase(ctx, pin, generation, ownerLeaf, challenge, ownerEpoch, lease, headroom, signer, nil)
+	return s.authorizeGuardedDirStoppedPhase(ctx, pin, generation, ownerLeaf, challenge, ownerEpoch, lease, headroom, signer, nil, "create")
 }
 
 // AuthorizeGuardedDirBootstrap requires both the retained CREATE result and a
@@ -81,12 +82,18 @@ func (s *SQLiteStore) AuthorizeGuardedDirCreate(ctx context.Context, pin Guarded
 func (s *SQLiteStore) AuthorizeGuardedDirBootstrap(ctx context.Context, pin GuardedDirRoute, generation uint64, ownerLeaf, challenge string,
 	ownerEpoch nativeidentity.OwnerEpochObservation, lease nativeidentity.DirCustodyLease, signer ed25519.PrivateKey,
 	pre nativeidentity.DirPreStart) (GuardedDirPhaseClaim, error) {
-	return s.authorizeGuardedDirStoppedPhase(ctx, pin, generation, ownerLeaf, challenge, ownerEpoch, lease, nativeidentity.DirHeadroomEvidence{}, signer, &pre)
+	return s.authorizeGuardedDirStoppedPhase(ctx, pin, generation, ownerLeaf, challenge, ownerEpoch, lease, nativeidentity.DirHeadroomEvidence{}, signer, &pre, "bootstrap")
+}
+
+func (s *SQLiteStore) AuthorizeGuardedDirStart(ctx context.Context, pin GuardedDirRoute, generation uint64, ownerLeaf, challenge string,
+	ownerEpoch nativeidentity.OwnerEpochObservation, lease nativeidentity.DirCustodyLease, headroom nativeidentity.DirHeadroomEvidence,
+	signer ed25519.PrivateKey, pre nativeidentity.DirPreStart) (GuardedDirPhaseClaim, error) {
+	return s.authorizeGuardedDirStoppedPhase(ctx, pin, generation, ownerLeaf, challenge, ownerEpoch, lease, headroom, signer, &pre, "start")
 }
 
 func (s *SQLiteStore) authorizeGuardedDirStoppedPhase(ctx context.Context, pin GuardedDirRoute, generation uint64, ownerLeaf, challenge string,
 	ownerEpoch nativeidentity.OwnerEpochObservation, lease nativeidentity.DirCustodyLease, headroom nativeidentity.DirHeadroomEvidence,
-	signer ed25519.PrivateKey, pre *nativeidentity.DirPreStart) (GuardedDirPhaseClaim, error) {
+	signer ed25519.PrivateKey, pre *nativeidentity.DirPreStart, phase string) (GuardedDirPhaseClaim, error) {
 	var out GuardedDirPhaseClaim
 	if s == nil || !s.ActiveTier1WriterBound() || ctx == nil || !pin.Valid() || !pin.Allocation.Staged() ||
 		generation == 0 || !nonZeroDigest(ownerLeaf) || !nonZeroDigest(challenge) || len(signer) != ed25519.PrivateKeySize {
@@ -116,26 +123,45 @@ func (s *SQLiteStore) authorizeGuardedDirStoppedPhase(ctx context.Context, pin G
 		}
 		a := pin.Allocation
 		parent, create := dirOriginalCreateClaims(stock)
-		kind, phase, original, claim, dispatch := dirCreateClaimAudit, "create", a.Digest(), create, stock.CreateSHA
+		kind, original, claim, dispatch := dirCreateClaimAudit, a.Digest(), create, stock.CreateSHA
 		if pre == nil {
 			plan, err := executionPlanRecord(tx, request.Key)
 			if err != nil {
 				return err
 			}
-			if err := guardedDirCanCreate(tx, request, plan, stock.Authority, pin, headroom, checkedAt); err != nil {
+			if err := guardedDirCanAllocate(tx, request, plan, stock.Authority, pin, headroom, checkedAt, true); err != nil {
 				return err
 			}
 		} else {
 			var retained nativeidentity.DirPreStart
-			var hasResult bool
 			if !pre.Valid() || pre.Allocation != a || pre.NativeName != stock.Runner.Name || pre.ParentClaim != parent ||
 				pre.CreateClaim != create || readDirEvent(tx, request.Key, "pre_start", &retained) != nil || retained != *pre ||
-				guardedDirBootstrapClosed(tx, request.Key) ||
-				tx.QueryRow("SELECT EXISTS(SELECT 1 FROM audit WHERE request_key=? AND kind=?)", request.Key, dirBootstrapRetainedAudit).Scan(&hasResult) != nil || hasResult {
+				guardedDirBootstrapClosed(tx, request.Key) {
 				return ErrGuardedDirLifecycle
 			}
-			kind, phase, original = dirBootstrapClaimAudit, "bootstrap", pre.Digest()
-			claim, dispatch = dirBootstrapClaim(*pre, stock)
+			original = pre.Digest()
+			if phase == "start" {
+				kind = dirStartClaimAudit
+				claim, dispatch, err = guardedDirStartClaim(tx, request, pin, *pre, stock, checkedAt)
+				if err != nil {
+					return err
+				}
+				plan, err := executionPlanRecord(tx, request.Key)
+				if err != nil {
+					return err
+				}
+				if err := guardedDirCanAllocate(tx, request, plan, stock.Authority, pin, headroom, checkedAt, false); err != nil {
+					return err
+				}
+			} else {
+				var hasResult bool
+				if tx.QueryRow("SELECT EXISTS(SELECT 1 FROM audit WHERE request_key=? AND kind=?)", request.Key,
+					dirBootstrapRetainedAudit).Scan(&hasResult) != nil || hasResult {
+					return ErrGuardedDirLifecycle
+				}
+				kind = dirBootstrapClaimAudit
+				claim, dispatch = dirBootstrapClaim(*pre, stock)
+			}
 		}
 		var issued int
 		if err := tx.QueryRow("SELECT count(*) FROM audit WHERE kind=? AND request_key=?", kind, request.Key).Scan(&issued); err != nil || issued > 1 {
@@ -154,8 +180,18 @@ func (s *SQLiteStore) authorizeGuardedDirStoppedPhase(ctx context.Context, pin G
 			if _, _, ok := headroom.Current(a, at); !ok || !lease.PermitsCreate(a, at) || !headroom.SameCustodyChallenge(lease) {
 				return ErrGuardedDirLifecycle
 			}
-		} else if !lease.PermitsStart(*pre, at) {
-			return ErrGuardedDirLifecycle
+		} else {
+			if !lease.PermitsStart(*pre, at) {
+				return ErrGuardedDirLifecycle
+			}
+			if phase == "start" {
+				if _, _, ok := headroom.Current(a, at); !ok || !headroom.SameCustodyChallenge(lease) {
+					return ErrGuardedDirLifecycle
+				}
+			}
+			// The signed START or bootstrap dispatch binds the original root;
+			// their existing owner verifier does not consume a headroom digest.
+			headroom = nativeidentity.DirHeadroomEvidence{}
 		}
 		statement := nativeidentity.DirWriteStatement{Version: nativeidentity.DirWriteVersion, StorageBackend: nativeidentity.DirStorageBackend,
 			Phase: phase, OriginalSHA256: original, ClaimSHA256: claim, DispatchSHA256: dispatch,
@@ -177,7 +213,7 @@ func (s *SQLiteStore) authorizeGuardedDirStoppedPhase(ctx context.Context, pin G
 
 func dirBootstrapClaim(pre nativeidentity.DirPreStart, stock GuardedDirStockOrigin) (claim, dispatch string) {
 	dispatch = nativeidentity.DirBootstrapDispatch(pre, stock.BootstrapSHA)
-	claim = evidenceDigest([]byte("dir-bootstrap-phase/v1\x00" + pre.ParentClaim + "\x00" + dispatch))
+	claim = nativeidentity.DirBootstrapClaim(pre, dispatch)
 	return claim, dispatch
 }
 
@@ -190,8 +226,8 @@ func guardedDirBootstrapClosed(tx *sql.Tx, key string) bool {
 	return err != nil || closed
 }
 
-func guardedDirCanCreate(tx *sql.Tx, req Request, plan ExecutionPlan, authority StockProviderAuthority,
-	pin GuardedDirRoute, headroom nativeidentity.DirHeadroomEvidence, now time.Time) error {
+func guardedDirCanAllocate(tx *sql.Tx, req Request, plan ExecutionPlan, authority StockProviderAuthority,
+	pin GuardedDirRoute, headroom nativeidentity.DirHeadroomEvidence, now time.Time, create bool) error {
 	cfg, ready, _, _, err := sqliteMetadata(tx)
 	host, pool := cfg.Hosts[req.Host], cfg.Pools[req.Pool]
 	if err != nil || !ready || !sqliteObservationsFresh(cfg, now) || !host.Healthy || host.Mode != "enabled" ||
@@ -200,9 +236,9 @@ func guardedDirCanCreate(tx *sql.Tx, req Request, plan ExecutionPlan, authority 
 	}
 	var closed bool
 	if err := tx.QueryRow(`SELECT EXISTS(
- SELECT 1 FROM guarded_dir_identity_events WHERE request_key=?
+ SELECT 1 FROM guarded_dir_identity_events WHERE request_key=? AND (event!='pre_start' OR ?)
  UNION ALL SELECT 1 FROM releases WHERE request_key=?
- UNION ALL SELECT 1 FROM cancellations WHERE request_key=?)`, req.Key, req.Key, req.Key).Scan(&closed); err != nil || closed {
+ UNION ALL SELECT 1 FROM cancellations WHERE request_key=?)`, req.Key, create, req.Key, req.Key).Scan(&closed); err != nil || closed {
 		return ErrGuardedDirLifecycle
 	}
 	res, err := sqliteReservations(tx)

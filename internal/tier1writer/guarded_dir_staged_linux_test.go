@@ -4,15 +4,22 @@ package tier1writer
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
@@ -279,5 +286,128 @@ func TestStagedDirGrantBindsAuthenticStockCreate(t *testing.T) {
 	final, err := store.ReadBrokerGrantState(ctx)
 	if err != nil || len(final.Reservations) != 1 || final.Allocated.Global.Runners != 1 {
 		t.Fatal("stock provider retry changed the original charge", err)
+	}
+	startAt := time.Now().UTC()
+	startChallenge := strings.Repeat("5", 64)
+	leaseRecord.Challenge, leaseRecord.ObservedAt, leaseRecord.ExpiresAt = startChallenge, startAt, startAt.Add(5*time.Second)
+	raw, _ = json.Marshal(nativeidentity.DirLeaseEnvelope{Statement: leaseRecord, Signature: sign(nativeidentity.DirLeaseVersion, leaseRecord)})
+	startLease, err := nativeidentity.VerifyDirCustodyLease(raw, key, startChallenge, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	headroomRecord.Challenge, headroomRecord.ObservedAt, headroomRecord.ExpiresAt = startChallenge, startAt, startAt.Add(5*time.Second)
+	raw, _ = json.Marshal(nativeidentity.DirHeadroomEnvelope{Statement: headroomRecord, Signature: sign(nativeidentity.DirHeadroomVersion, headroomRecord)})
+	startHeadroom, err := nativeidentity.VerifyDirHeadroom(raw, key, startChallenge, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, err := store.AuthorizeGuardedDirStart(ctx, pin, 1, ownerLeaf, startChallenge, owner, startLease, startHeadroom, writer, pre)
+	if err != nil {
+		t.Fatalf("could not issue START after retained bootstrap: %v", err)
+	}
+	startStatement := start.Authority.Statement
+	if startStatement.Phase != "start" || startStatement.OriginalSHA256 != pre.Digest() ||
+		startStatement.ClaimSHA256 != nativeidentity.DirStartClaim(pre, nativeidentity.Fingerprint(receipt), startStatement.DispatchSHA256) {
+		t.Fatal("START did not bind the original stopped root and retained bootstrap")
+	}
+	started := nativeidentity.DirIncarnation{PreStart: pre, StartClaim: startStatement.ClaimSHA256, StartOperation: f.poolA,
+		RootGeneration: allocation.FilesystemUUID, PIDNamespaceInode: 20, CgroupInode: 30}
+	startEnv := admission.Tier1WriterEnvelope{OperationID: strings.Repeat("3", 64), Generation: 1,
+		Role: admission.Tier1RoleOwner, CallerFingerprint: ownerLeaf, RequestDigest: strings.Repeat("2", 64)}
+	if _, _, err := store.ActiveRecordGuardedDirLifecycle(ctx, startEnv, pin, admission.GuardedDirLifecycleReport{Started: &started}, owner); err != nil {
+		t.Fatalf("exact START result refused: %v", err)
+	}
+	target, err := store.ReadGuardedDirJobTarget(ctx, pin, 1)
+	if err != nil || target.RunnerID != 123 || target.OriginalSHA != started.Digest() || target.KnownJobID != 0 {
+		t.Fatalf("exact START did not open authenticated assignment discovery: %+v, %v", target, err)
+	}
+	recordStagedFixtureAssignment(t, store, pin, target)
+	status, err := gatewayClient.Status(ctx)
+	if err != nil || len(status.GuardedDirPools) != 1 || status.GuardedDirPools[0].HeldOriginals.IntakeClosurePending != 1 ||
+		status.GuardedDirPools[0].PoolCharged.Runners != 1 {
+		t.Fatalf("completion must keep the exact charge held pending intake: %+v %v", status.GuardedDirPools, err)
+	}
+}
+
+func recordStagedFixtureAssignment(t *testing.T, store *admission.SQLiteStore, pin admission.GuardedDirRoute, target admission.GuardedDirJobTarget) {
+	t.Helper()
+	const repoPath = "/repos/example/repo"
+	const actions = repoPath + "/actions"
+	const jobID = 777
+	var complete atomic.Bool
+	var endpoint string
+	start := time.Now().UTC().Truncate(time.Second).Add(-10 * time.Second)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer fixture-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		status := "in_progress"
+		if complete.Load() {
+			status = "completed"
+		}
+		repo := map[string]any{"id": 23, "full_name": "example/repo"}
+		run := map[string]any{"id": 90, "workflow_id": 17, "run_attempt": 1, "repository": repo,
+			"run_started_at": start, "status": status}
+		job := map[string]any{"id": jobID, "run_id": 90, "run_attempt": 1, "runner_id": target.RunnerID,
+			"runner_name": target.RunnerName, "started_at": start, "status": status,
+			"conclusion": nil, "completed_at": nil,
+			"url": endpoint + actions + "/jobs/777", "run_url": endpoint + actions + "/runs/90"}
+		if status == "completed" {
+			run["conclusion"], job["conclusion"], job["completed_at"] = "success", "success", start.Add(6*time.Second)
+		}
+		var value any
+		switch r.URL.Path {
+		case repoPath:
+			value = repo
+		case actions + "/jobs/777":
+			value = job
+		case actions + "/runs/90/attempts/1":
+			value = run
+		case actions + "/runs/90/attempts/1/jobs":
+			value = map[string]any{"total_count": 1, "jobs": []any{job}}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if err := json.NewEncoder(w).Encode(value); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	endpoint = server.URL
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	repo := demandrepair.Repository{GarmID: target.Repository, Host: "github.example", Owner: "example", Name: "repo"}
+	client, err := demandrepair.NewCIHealthGitHub(endpoint, repo.Host, "fixture", func(context.Context, string) (string, error) {
+		return "fixture-token", nil
+	}, &tls.Config{RootCAs: roots}, []demandrepair.Repository{repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	source, err := demandrepair.NewCIHealthSource(client, []demandrepair.CIRepository{{Repository: repo, GitHubID: 23}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	active, err := source.ResolveExactActiveRunnerAssignment(ctx, repo.GarmID, jobID, target.RunnerID, target.RunnerName)
+	if err != nil {
+		t.Fatalf("resolve authenticated actual assignment: %v", err)
+	}
+	if err := store.RecordGuardedDirAssignment(ctx, pin, 1, target, source, active); err != nil {
+		t.Fatal(err)
+	}
+	complete.Store(true)
+	resolved, err := source.ResolveExactRunnerCompletionWithReceipt(ctx, repo.GarmID, jobID, target.RunnerID, target.RunnerName)
+	if err != nil {
+		t.Fatalf("resolve completion of actual assignment: %v", err)
+	}
+	receipt, ok := resolved.Completion(source)
+	if !ok {
+		t.Fatal("missing exact job completion receipt")
+	}
+	if err := store.RecordGuardedDirCompletion(ctx, pin, 1, target, source, receipt); err != nil {
+		t.Fatal(err)
 	}
 }

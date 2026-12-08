@@ -4,8 +4,10 @@ package nativecontrol
 
 import (
 	"context"
+	"crypto/ed25519"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
 
@@ -28,6 +30,24 @@ func SubmitGuardedDirOwnerPhase(ctx context.Context, client *nativeapi.GuardedDi
 			}
 		}
 		result, err = client.SubmitGuardedDir(ctx, prepared, action, attempt.PreStart, attempt.Incarnation, stop)
+		return err
+	})
+	return next, result, err
+}
+
+func SubmitGuardedDirOwnerStart(ctx context.Context, client *nativeapi.GuardedDirClient, keeper *writeranchor.RetirementClient,
+	head writeranchor.Head, attempt DirWriteAttempt, prepared nativeapi.Prepared, bootstrap []byte, owner ed25519.PublicKey,
+	preflight DirWritePreflight) (writeranchor.Head, nativeapi.DirNativeResult, error) {
+	var result nativeapi.DirNativeResult
+	action, err := nativeapi.GuardedDirAction(prepared, "start")
+	if err != nil || attempt.Phase != "start" || !attempt.Allocation.Staged() || !client.MatchesAllocation(attempt.Allocation) ||
+		action.Digest() != attempt.DispatchHash || attempt.Claim == "" ||
+		attempt.Claim != nativeidentity.DirStartClaim(attempt.PreStart, nativeidentity.Fingerprint(bootstrap), action.Digest()) {
+		return writeranchor.Head{}, result, ErrControl
+	}
+	next, err := DispatchGuardedDirWrite(ctx, keeper, head, attempt, preflight, func(ctx context.Context) error {
+		var err error
+		result, err = client.SubmitGuardedDirStart(ctx, prepared, attempt.PreStart, bootstrap, owner)
 		return err
 	})
 	return next, result, err

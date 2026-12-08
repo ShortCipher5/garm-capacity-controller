@@ -110,3 +110,17 @@ func DirBootstrapDispatch(pre DirPreStart, payloadSHA string) string {
 	}
 	return dirCommitment("garm-native-dir-bootstrap-dispatch/v1", [2]string{pre.Digest(), payloadSHA})
 }
+
+func DirBootstrapClaim(pre DirPreStart, dispatch string) string {
+	if !pre.Valid() || !pre.Allocation.Staged() || !dirDigest(dispatch) {
+		return ""
+	}
+	return Fingerprint([]byte("dir-bootstrap-phase/v1\x00" + pre.ParentClaim + "\x00" + dispatch))
+}
+
+func DirStartClaim(pre DirPreStart, bootstrapReceiptSHA, dispatch string) string {
+	if !pre.Valid() || !pre.Allocation.Staged() || !dirDigest(bootstrapReceiptSHA) || !dirDigest(dispatch) {
+		return ""
+	}
+	return Fingerprint([]byte("dir-start-phase/v1\x00" + pre.Digest() + "\x00" + bootstrapReceiptSHA + "\x00" + dispatch))
+}

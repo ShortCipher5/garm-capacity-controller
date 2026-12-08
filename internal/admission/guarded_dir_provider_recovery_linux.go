@@ -63,6 +63,10 @@ func (s *SQLiteStore) ReadGuardedDirProviderCreate(ctx context.Context, generati
 			return ErrGuardedDirLifecycle
 		}
 		out = GuardedDirProviderCreateHeld
+		var started nativeidentity.DirIncarnation
+		if readDirEvent(tx, key, "started", &started) == nil {
+			return nil
+		}
 		var pre nativeidentity.DirPreStart
 		parent, create := dirOriginalCreateClaims(stock)
 		if readDirEvent(tx, key, "pre_start", &pre) == nil && pre.Valid() && pre.Allocation == allocation &&

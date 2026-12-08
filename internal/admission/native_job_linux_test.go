@@ -482,6 +482,10 @@ func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, obs
 	if _, e = reopened.LookupNativeRootFence(ctx, permit); e != nil {
 		t.Fatal("fence lost on reopen", e)
 	}
+	o, e = github.ObserveExactJob(ctx, repo, 91)
+	if e != nil {
+		t.Fatal("fresh exact job after reopen", e)
+	}
 	if e = reopened.RecordNativeJob(ctx, permit, o); e != nil {
 		t.Fatal("restart retry", e)
 	}

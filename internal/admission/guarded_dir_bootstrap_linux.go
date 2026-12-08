@@ -6,7 +6,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 )
 
@@ -61,6 +64,52 @@ func guardedDirBootstrapOriginal(tx *sql.Tx, req Request, pin GuardedDirRoute) (
 	}
 	claim, dispatch := dirBootstrapClaim(pre, stock)
 	return pre, claim, dispatch, nil
+}
+
+func guardedDirStartClaim(tx *sql.Tx, req Request, pin GuardedDirRoute, pre nativeidentity.DirPreStart,
+	stock GuardedDirStockOrigin, now time.Time) (string, string, error) {
+	dispatch := nativeapi.GuardedDirStartDigest(pre.NativeName, stock.CreateBodySHA)
+	if !nonZeroDigest(dispatch) || checkDirBootstrapResults(tx, false) != nil {
+		return "", "", ErrGuardedDirLifecycle
+	}
+	var raw, digest string
+	if tx.QueryRow("SELECT payload,payload_sha FROM guarded_dir_bootstrap_results WHERE request_key=?", req.Key).Scan(&raw, &digest) != nil ||
+		evidenceDigest([]byte(raw)) != digest {
+		return "", "", ErrGuardedDirLifecycle
+	}
+	bootstrapClaim, bootstrapDispatch := dirBootstrapClaim(pre, stock)
+	owner, _ := pin.keys()
+	if _, err := nativeidentity.VerifyDirBootstrapReceipt([]byte(raw), owner, pre, bootstrapClaim, bootstrapDispatch, now); err != nil {
+		return "", "", err
+	}
+	claim := nativeidentity.DirStartClaim(pre, digest, dispatch)
+	return claim, dispatch, nil
+}
+
+func recordStagedDirStarted(tx *sql.Tx, pin GuardedDirRoute, req Request, report GuardedDirLifecycleReport, now time.Time) error {
+	original := report.Started
+	if original == nil || !original.Valid() || original.PreStart.Allocation != pin.Allocation ||
+		report.PreStart != nil || report.Delete != nil || report.Challenge != "" || len(report.OwnerProof) != 0 {
+		return ErrGuardedDirLifecycle
+	}
+	var pre nativeidentity.DirPreStart
+	if readDirEvent(tx, req.Key, "pre_start", &pre) != nil || pre != original.PreStart {
+		return ErrGuardedDirLifecycle
+	}
+	stock, err := readDirStockOrigin(tx, req.Key, pin.Allocation)
+	if err != nil {
+		return err
+	}
+	claim, _, err := guardedDirStartClaim(tx, req, pin, pre, stock, now)
+	var issued int
+	if err != nil || original.StartClaim != claim ||
+		tx.QueryRow("SELECT count(*) FROM audit WHERE kind=? AND request_key=?", dirStartClaimAudit, req.Key).Scan(&issued) != nil || issued != 1 {
+		return ErrGuardedDirLifecycle
+	}
+	if _, err := releaseRecord(tx, req.Key); !errors.Is(err, sql.ErrNoRows) {
+		return ErrGuardedDirLifecycle
+	}
+	return dirEvent(tx, req.Key, "started", original)
 }
 
 func (s *SQLiteStore) ActiveRecordGuardedDirBootstrap(ctx context.Context, env Tier1WriterEnvelope, pin GuardedDirRoute,
