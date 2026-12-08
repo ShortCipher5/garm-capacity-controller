@@ -13,12 +13,15 @@ import (
 )
 
 type stockRepositoryLifecycleView struct {
-	Status          string    `json:"status"`
-	RepositoryID    string    `json:"repository_id"`
-	PoolID          string    `json:"pool_id,omitempty"`
-	Provider        string    `json:"provider,omitempty"`
-	ObservedAt      time.Time `json:"observed_at,omitempty"`
-	PolicyLinkReady bool      `json:"policy_link_ready"`
+	Status           string    `json:"status"`
+	RepositoryID     string    `json:"repository_id"`
+	PoolID           string    `json:"pool_id,omitempty"`
+	Provider         string    `json:"provider,omitempty"`
+	HostID           string    `json:"host_id,omitempty"`
+	ObservedAt       time.Time `json:"observed_at,omitempty"`
+	PolicyLinkReady  bool      `json:"policy_link_ready"`
+	DormantLinkReady bool      `json:"dormant_link_ready"`
+	DormantRevision  int64     `json:"dormant_revision,omitempty"`
 }
 
 func (h *Handler) matchStockRepository(repoID string) *stockRepositoryHandoffControl {
@@ -34,6 +37,13 @@ func (h *Handler) stockRepositoryLifecycle(ctx context.Context, summary admissio
 		return nil
 	}
 	view := &stockRepositoryLifecycleView{Status: "unverified", RepositoryID: summary.RepositoryID}
+	dormant, dormantErr := h.store.StockRepositoryDormantLink(ctx, summary.RepositoryID)
+	if dormantErr != nil {
+		return view
+	}
+	if dormant.State == "linked" {
+		view.PoolID, view.Provider, view.HostID, view.DormantRevision = dormant.PoolID, dormant.Provider, dormant.HostID, dormant.Revision
+	}
 	if removed, err := c.handoff.RecordedRemoval(ctx); err == nil {
 		view.Status, view.ObservedAt = removed.Status, removed.ObservedAt
 		return view
@@ -46,27 +56,42 @@ func (h *Handler) stockRepositoryLifecycle(ctx context.Context, summary admissio
 	if c.stager != nil && !summary.InBrokerPolicy {
 		proof, err := c.stager.ReviewVerifiedPolicyLink(ctx)
 		if err == nil {
+			if dormant.Revision != 0 && (dormant.PoolID != proof.PoolID || dormant.Provider != proof.Provider || dormant.HostID != c.pin.HostID) {
+				return view
+			}
 			view.PoolID, view.Provider = proof.PoolID, proof.Provider
-			view.PolicyLinkReady = h.store.StockRepositoryPolicyLinkReady(ctx, c.pin, proof.RepositoryID, proof.PoolID, proof.Provider)
+			view.HostID = c.pin.HostID
+			enrollment, err := h.store.Tier2StockStageEnrollment(ctx, c.pin)
+			view.DormantLinkReady = err == nil && dormant.Revision == 0
+			view.PolicyLinkReady = err == nil && (dormant.Revision == 0 || dormant.EnrollmentID == enrollment.ID) &&
+				h.store.StockRepositoryPolicyLinkReady(ctx, c.pin, proof.RepositoryID, proof.PoolID, proof.Provider)
 		}
 	}
 	return view
 }
 
-func (h *Handler) linkStockRepositoryPolicy(ctx context.Context, req repositoryPolicyRequest) (int64, error) {
+func (h *Handler) linkStockRepositoryPolicy(ctx context.Context, req repositoryPolicyRequest) (any, error) {
 	c := h.matchStockRepository(req.RepositoryID)
 	if c == nil || c.stager == nil {
-		return 0, admission.ErrDenied
+		return nil, admission.ErrDenied
 	}
 	if !c.mu.TryLock() {
-		return 0, admission.ErrBrokerConflict
+		return nil, admission.ErrBrokerConflict
 	}
 	defer c.mu.Unlock()
+	enrollment, err := h.store.Tier2StockStageEnrollment(ctx, c.pin)
+	if err != nil || (req.StageOnly && (req.HostID != enrollment.HostID || req.DormantRevision != 0)) {
+		return nil, admission.ErrDenied
+	}
 	proof, err := c.stager.ReviewVerifiedPolicyLink(ctx)
 	if err != nil || proof.PoolID != req.PoolID || proof.RepositoryID != req.RepositoryID {
-		return 0, garmmanagement.ErrStockRepositoryHandoff
+		return nil, garmmanagement.ErrStockRepositoryHandoff
 	}
-	return h.store.LinkStockRepositoryPolicy(ctx, c.pin, req.Revision, proof.RepositoryID, proof.PoolID, proof.Provider, req.Reason, proof.ObservedAt)
+	if req.StageOnly {
+		return h.store.StageStockRepositoryLink(ctx, c.pin, enrollment, proof.RepositoryID, proof.PoolID, proof.Provider, req.Reason, proof.ObservedAt)
+	}
+	revision, err := h.store.LinkStockRepositoryPolicy(ctx, c.pin, enrollment, req.Revision, req.DormantRevision, proof.RepositoryID, proof.PoolID, proof.Provider, req.Reason, proof.ObservedAt)
+	return map[string]any{"linked": true, "repository_id": req.RepositoryID, "pool_id": req.PoolID, "policy_revision": revision}, err
 }
 
 func repositoryPolicyError(err error) (int, string) {

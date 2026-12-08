@@ -37,10 +37,13 @@ func (h *Handler) SetRepositoryRemovalBackend(backend RepositoryRemovalBackend) 
 // with explicit capability boundaries for controller unlink vs upstream GARM
 // registration removal.
 type repositoryPolicyRequest struct {
-	Revision     int64  `json:"revision"`
-	RepositoryID string `json:"repository_id"`
-	PoolID       string `json:"pool_id"`
-	Reason       string `json:"reason"`
+	Revision        int64  `json:"revision"`
+	DormantRevision int64  `json:"dormant_revision,omitempty"`
+	RepositoryID    string `json:"repository_id"`
+	PoolID          string `json:"pool_id"`
+	HostID          string `json:"host_id,omitempty"`
+	Reason          string `json:"reason"`
+	StageOnly       bool   `json:"stage_only,omitempty"`
 }
 
 type RepositoryLifecycleView struct {
@@ -180,13 +183,13 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
-		revision, err := h.linkStockRepositoryPolicy(ctx, req)
+		result, err := h.linkStockRepositoryPolicy(ctx, req)
 		if err != nil {
 			code, message := repositoryPolicyError(err)
 			fail(code, message)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"linked": true, "repository_id": req.RepositoryID, "pool_id": req.PoolID, "policy_revision": revision})
+		_ = json.NewEncoder(w).Encode(result)
 	case "/admin/api/v1/garm/repository-verify-removal":
 		var req struct {
 			RepositoryID string `json:"repository_id"`
@@ -210,7 +213,8 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 		}
 		defer c.mu.Unlock()
 		summary, err := h.store.ReadRepositoryLifecycle(ctx, req.RepositoryID)
-		if err != nil || summary.InBrokerPolicy {
+		dormant, dormantErr := h.store.StockRepositoryDormantLink(ctx, req.RepositoryID)
+		if err != nil || dormantErr != nil || summary.InBrokerPolicy || dormant.State == "linked" {
 			fail(http.StatusUnprocessableEntity, "unlink from controller policy before verifying native removal")
 			return
 		}
@@ -259,9 +263,10 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 
 	case "/admin/api/v1/garm/repository-unlink":
 		var req struct {
-			Revision     int64  `json:"revision"`
-			RepositoryID string `json:"repository_id"`
-			Reason       string `json:"reason"`
+			Revision        int64  `json:"revision"`
+			DormantRevision int64  `json:"dormant_revision,omitempty"`
+			RepositoryID    string `json:"repository_id"`
+			Reason          string `json:"reason"`
 		}
 		dec := json.NewDecoder(strings.NewReader(string(body)))
 		dec.DisallowUnknownFields()
@@ -275,6 +280,15 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 				return
 			}
 			defer c.mu.Unlock()
+		}
+		if req.DormantRevision != 0 {
+			if err := h.store.WithdrawStockRepositoryDormantLink(r.Context(), req.RepositoryID, req.DormantRevision, req.Reason); err != nil {
+				code, message := repositoryPolicyError(err)
+				fail(code, message)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"unlinked": true, "repository_id": req.RepositoryID, "dormant_revision": req.DormantRevision})
+			return
 		}
 		nextRev, err := h.store.UnlinkRepository(r.Context(), req.Revision, req.RepositoryID, req.Reason)
 		switch {

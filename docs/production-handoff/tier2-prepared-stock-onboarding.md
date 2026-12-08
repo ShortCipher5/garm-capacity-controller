@@ -46,10 +46,12 @@ automatic registration uses its own original request acknowledgment.
    qualified and authorized change.
 
 5. **Publish and manage the verified policy link.** In **GARM settings → Repository
-   lifecycle**, inspect the commissioned repository. The **Link verified pool
-   to capacity policy** action rechecks native disabled readback, the enrolled
-   host and matching ledger pool profile. It adds the repository and pool
-   with zero caps. Use the existing **Repository capacity policy** screen for
+   lifecycle**, inspect the commissioned repository. **Record inactive pool
+   link** saves the exact disabled pool and enrolled host before the runtime
+   mapping is commissioned. It leaves admission topology and policy untouched.
+   **Link verified pool to capacity policy** rechecks native disabled readback,
+   enrollment and the matching ledger pool profile, then publishes zero caps.
+   Use the existing **Repository capacity policy** screen for
    weights, caps, warm idle and server group assignment. An optional
    `guided_stock_pool_stage.settings_writer` with its own `token_file` and
    `tls` credentials lets the existing reviewed settings form edit the exact
@@ -57,7 +59,8 @@ automatic registration uses its own original request acknowledgment.
    routing and exclusive writer commissioning are required.
 6. **Drain, unlink and verify native removal.** Pause new controller claims
    and drain existing runners using the authorized native GARM workflow.
-   Outstanding and unused-grant charges block controller unlink. Remove
+   Outstanding and unused-grant charges block controller unlink. Withdraw an
+   unpublished inactive link in Repository lifecycle before native removal. Remove
    pools/scalesets and unregister in native GARM. Select the commissioned
    repository again and use **Verify native GARM removal** for authenticated
    exact readback. The journal retains the verification timestamp.

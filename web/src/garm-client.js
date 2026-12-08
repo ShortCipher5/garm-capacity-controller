@@ -185,12 +185,12 @@ export async function pauseRepositoryClaims(token, { revision, repository_id, re
   return response.json();
 }
 
-export async function unlinkRepository(token, { revision, repository_id, reason }, { signal, fetcher = globalThis.fetch } = {}) {
+export async function unlinkRepository(token, { revision, repository_id, reason, dormant_revision }, { signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
   const response = await fetcher.call(globalThis, "/admin/api/v1/garm/repository-unlink", {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify({ revision, repository_id, reason }),
+    body: JSON.stringify({ revision, repository_id, reason, dormant_revision }),
     credentials: "omit",
     cache: "no-store",
     redirect: "error",
@@ -200,7 +200,11 @@ export async function unlinkRepository(token, { revision, repository_id, reason 
   if (response.status === 409) throw new Error("Broker policy changed; refresh repository lifecycle before retrying.");
   if (response.status === 422) throw new Error("Repository unlink blocked: pause claims and clear active charges, live inventory, and server group links first.");
   if (!response.ok) throw new Error("Repository unlink failed.");
-  return response.json();
+  const view = await response.json();
+  if (dormant_revision && (view?.unlinked !== true || view.repository_id !== repository_id || view.dormant_revision !== dormant_revision)) {
+    throw new Error("The inactive link withdrawal could not be verified. Refresh status.");
+  }
+  return view;
 }
 
 export async function removeGarmRepository(token, { request_id, repository_id, reason }, { signal, fetcher = globalThis.fetch } = {}) {
@@ -236,6 +240,13 @@ export async function applyStockRepositoryLifecycle(token, action, request, { si
     "Native GARM removal could not be verified. Check the original registration in native GARM and refresh.":
     "The policy link could not be confirmed. Refresh lifecycle status and review the exact disabled pool assignment.");
   const view=await response.json();
+  if (action === "link-policy" && request.stage_only) {
+    if (view?.repository_id !== request.repository_id || view.pool_id !== request.pool_id || view.host_id !== request.host_id ||
+        view.state !== "linked" || !Number.isSafeInteger(view.revision) || view.revision < 1) {
+      throw new Error("The inactive link could not be verified. Refresh status.");
+    }
+    return view;
+  }
   if (view?.repository_id!==request.repository_id || (action==="verify-removal"?
     view.status!=="verified_native_removal" || !Number.isFinite(Date.parse(view.observed_at)):
     view.linked!==true || view.pool_id!==request.pool_id || view.policy_revision!==request.revision+1)) {

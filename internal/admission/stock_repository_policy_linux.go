@@ -50,7 +50,7 @@ func (s *SQLiteStore) StockRepositoryPolicyLinkReady(ctx context.Context, pin Ti
 // LinkStockRepositoryPolicy publishes an exact verified disabled association
 // with both caps at zero. The caller is the admin handler that re-proved the
 // manual registration and original disabled pool immediately before this call.
-func (s *SQLiteStore) LinkStockRepositoryPolicy(ctx context.Context, pin Tier2StockStageTargetPin, revision int64, repoID, poolID, provider, reason string, observedAt time.Time) (int64, error) {
+func (s *SQLiteStore) LinkStockRepositoryPolicy(ctx context.Context, pin Tier2StockStageTargetPin, expected Tier2LinkEnrollmentRef, revision, dormantRevision int64, repoID, poolID, provider, reason string, observedAt time.Time) (int64, error) {
 	if !pin.Valid() || !routeUUID(repoID) || !routeUUID(poolID) || revision < 0 || revision >= 9007199254740990 ||
 		!validAdminText(reason, 256) || !validAdminText(provider, 128) {
 		return 0, ErrDenied
@@ -67,8 +67,29 @@ func (s *SQLiteStore) LinkStockRepositoryPolicy(ctx context.Context, pin Tier2St
 		if policy.Revision != revision {
 			return ErrBrokerConflict
 		}
+		current, err := tier2StockStageEnrollmentTx(ctx, tx, pin)
+		if err != nil || current != expected {
+			return ErrDenied
+		}
 		if err := stockRepositoryPolicyAssignment(ctx, tx, pin, repoID, poolID, provider); err != nil {
 			return err
+		}
+		dormant, err := readStockRepositoryDormantLink(tx, repoID)
+		if err != nil {
+			return err
+		}
+		if dormant.Revision != 0 && (dormant.EnrollmentID != current.ID || dormant.HostID != current.HostID || dormant.PoolID != poolID || dormant.Provider != provider) {
+			return ErrBrokerConflict
+		}
+		if dormant.State == "linked" {
+			if dormant.Revision != dormantRevision {
+				return ErrBrokerConflict
+			}
+			if _, err := tx.Exec("UPDATE stock_repository_dormant_links SET state='published' WHERE repository_id=? AND revision=?", repoID, dormantRevision); err != nil {
+				return err
+			}
+		} else if dormantRevision != 0 {
+			return ErrBrokerConflict
 		}
 		for _, repo := range policy.Repositories {
 			if repo.ID == repoID {
@@ -131,6 +152,9 @@ func checkStockRepositoryPolicyEdit(ctx context.Context, tx *sql.Tx, old, next B
 				return ErrDenied
 			}
 		}
+	}
+	if err := checkStockDormantPolicyEdit(tx, next); err != nil {
+		return err
 	}
 	var installed bool
 	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_repository_policy_links')").Scan(&installed); err != nil || !installed {

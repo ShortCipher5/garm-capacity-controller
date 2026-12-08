@@ -57,9 +57,17 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
       } else if (confirmAction === "unlink") {
         await unlinkRepository(token, { revision: view.policy_revision, repository_id: view.repository_id, reason: trimmed }, options);
         setMessage("Repository unlinked from controller policy. Audit history preserved; GARM registration and GitHub repository were not touched.");
+      } else if (confirmAction === "withdraw-stage") {
+        await unlinkRepository(token, {revision:view.policy_revision,repository_id:view.repository_id,reason:trimmed,
+          dormant_revision:view.stock_handoff.dormant_revision},options);
+        setMessage("Inactive pool link withdrawn. Native GARM registration remains available for manual removal.");
+      } else if (confirmAction === "stage-link") {
+        await applyStockRepositoryLifecycle(token,"link-policy",{revision:view.policy_revision,repository_id:view.repository_id,
+          pool_id:view.stock_handoff.pool_id,host_id:view.stock_handoff.host_id,reason:trimmed,stage_only:true},options);
+        setMessage("The disabled pool and host are linked as inactive intent.");
       } else if (confirmAction === "link-policy") {
         await applyStockRepositoryLifecycle(token,confirmAction,{revision:view.policy_revision,repository_id:view.repository_id,
-          pool_id:view.stock_handoff.pool_id,reason:trimmed},options);
+          pool_id:view.stock_handoff.pool_id,reason:trimmed,dormant_revision:view.stock_handoff.dormant_revision},options);
         setMessage("The verified disabled pool is linked in controller policy with zero runner caps.");
       } else if (confirmAction === "verify-removal") {
         const verified=await applyStockRepositoryLifecycle(token,confirmAction,{repository_id:view.repository_id},options);
@@ -125,9 +133,16 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
               view.stock_handoff.status==="linked_verified_native_registration" ? "The manual link and native registration are verified." :
               "Current native registration is unverified. Review the handoff in Add Server."}
           </p>}
-          {view.stock_handoff?.pool_id && !view.in_broker_policy && <p>Verified disabled pool <code>{view.stock_handoff.pool_id}</code> using {view.stock_handoff.provider}.
-            {!view.stock_handoff.policy_link_ready && <> The pool requires an exact ledger assignment and runner-size mapping before publishing capacity policy.</>}
+          {view.stock_handoff?.pool_id && !view.in_broker_policy && <p>{view.stock_handoff.dormant_revision ? "Recorded inactive pool" : "Verified disabled pool"} <code>{view.stock_handoff.pool_id}</code> using {view.stock_handoff.provider}.
+            {view.stock_handoff.host_id && <> Assigned host <code>{view.stock_handoff.host_id}</code>.</>}
+            {!view.stock_handoff.policy_link_ready && <> Capacity policy requires a reviewed ledger assignment and immutable runner-size mapping.</>}
           </p>}
+          {canWrite && view.stock_handoff?.dormant_link_ready && !view.stock_handoff?.policy_link_ready && (
+            <button type="button" className="quiet" disabled={busy} onClick={()=>setConfirmAction("stage-link")}>Record inactive pool link</button>
+          )}
+          {canWrite && view.stock_handoff?.dormant_revision > 0 && (
+            <button type="button" className="quiet" disabled={busy} onClick={()=>setConfirmAction("withdraw-stage")}>Withdraw inactive pool link</button>
+          )}
           {canWrite && view.stock_handoff?.policy_link_ready && !view.in_broker_policy && (
             <button type="button" className="quiet" disabled={busy} onClick={()=>setConfirmAction("link-policy")}>Link verified pool to capacity policy</button>
           )}
@@ -163,7 +178,7 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
               </button>
             ) : <>
               <p>Stock GARM v0.2.2 manual administration required. After pausing and draining, unlink in the controller and remove the exact registration in native GARM. Native GARM requires removal of its pools and scalesets before unregistering.</p>
-              {canWrite && view.stock_handoff && !view.in_broker_policy && <button type="button" disabled={busy}
+              {canWrite && view.stock_handoff && !view.in_broker_policy && !view.stock_handoff.dormant_revision && <button type="button" disabled={busy}
                 onClick={()=>setConfirmAction("verify-removal")}>Verify native GARM removal</button>}
             </>}
           </div>
@@ -176,6 +191,8 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
                   : confirmAction === "unlink"
                     ? "Confirm controller-only unlink (GARM & GitHub untouched)"
                     : confirmAction === "verify-removal" ? "Check native GARM removal readback"
+                    : confirmAction === "stage-link" ? "Confirm inactive pool and host link"
+                    : confirmAction === "withdraw-stage" ? "Confirm withdrawal of the inactive pool link"
                     : confirmAction === "link-policy" ? "Confirm verified policy link with zero caps"
                     : "Confirm upstream GARM registration removal (GitHub repository untouched)"}
               </h4>
