@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -546,5 +547,66 @@ func TestIncusSetupOptionalInspectionRemainsReadOnlyWithoutQualifiedReview(t *te
 		send(`{"target_id":"server1","action":"apply","review_digest":"fake","confirm_install":true}`).Code != 409 ||
 		inspects != 1 || executes != 0 {
 		t.Fatal("request supplied bridge authority or invoked a write")
+	}
+}
+
+func TestPreparedSetupRecoveryOnlySettlesTheExactPendingAttempt(t *testing.T) {
+	h, store, _ := fixture(t)
+	ctx := t.Context()
+	if err := store.InitializeIncusSetup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	digest := strings.Repeat("1", 64)
+	if err := store.BeginIncusSetup(ctx, "server1", digest); err != nil {
+		t.Fatal(err)
+	}
+	b := bootstrapFixture(t).Plan
+	target := incussetup.Target{Address: b.Address, Port: b.Port, User: b.AdminUser, HostKey: b.HostKey, AdminFingerprint: b.AdminKeyFingerprint}
+	var verified bool
+	calls := 0
+	token := strings.Repeat("b", 64)
+	stop, err := h.SetIncusSetup(map[string]IncusSetupTarget{"server1": {
+		Target: target,
+		Execute: func(context.Context, *incussetup.Report) (incussetup.Report, error) {
+			t.Fatal("receipt recovery dispatched the setup recipe")
+			return incussetup.Report{}, nil
+		},
+		RecoverCompletedSetup: func(ctx context.Context, attempt string) error {
+			calls++
+			if attempt != digest {
+				t.Fatalf("recovery retargeted the pending attempt: %s", attempt)
+			}
+			if !verified {
+				return admission.ErrIncusSetupPending
+			}
+			return store.FinishIncusSetup(ctx, "server1", attempt, "verified")
+		},
+	}}, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	send := func(extra string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "https://127.0.0.1/admin/api/v1/incus-setup",
+			strings.NewReader(`{"target_id":"server1","action":"recover_completed_setup"`+extra+`}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "https://127.0.0.1")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	if out := send(`,"review_digest":"` + strings.Repeat("2", 64) + `"`); out.Code != http.StatusConflict || calls != 0 {
+		t.Fatalf("caller-selected receipt reached recovery: %d, %d", out.Code, calls)
+	}
+	if out := send(""); out.Code != http.StatusConflict || calls != 1 {
+		t.Fatalf("incomplete result cleared the hold: %d, %s", out.Code, out.Body)
+	}
+	verified = true
+	if out := send(""); out.Code != http.StatusOK || !strings.Contains(out.Body.String(), `"unresolved_installation_hold":false`) || calls != 2 {
+		t.Fatalf("exact completed receipt did not settle: %d, %s", out.Code, out.Body)
+	}
+	if out := send(""); out.Code != http.StatusConflict || calls != 2 {
+		t.Fatalf("settled setup repeated recovery: %d, %d", out.Code, calls)
 	}
 }
