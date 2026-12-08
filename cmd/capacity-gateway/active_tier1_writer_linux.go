@@ -30,6 +30,7 @@ var errInstalledTier1Custody = errors.New("installed Tier 1 scaling disabled: in
 // capacity-tier1-writer service. It is strictly default-off and requires
 // --allow-experimental-active-tier1-writer.
 type activeTier1WriterConfiguration struct {
+	GuardedDirIntents       map[string]string                `json:"guarded_dir_intents,omitempty"`
 	PressureAdvisory        *allocatorPressureAdvisoryConfig `json:"tier3_pressure,omitempty"`
 	Endpoint                string                           `json:"endpoint"`
 	ServerLeafFingerprint   string                           `json:"server_leaf_fingerprint"`
@@ -113,6 +114,11 @@ func validateActiveTier1WriterConfig(c configuration, provision bool) error {
 			return gatewayrpc.ErrConfiguration
 		}
 		seenPools[s.PoolID] = true
+	}
+	for pool, path := range w.GuardedDirIntents {
+		if !seenPools[pool] || !validDirIntentPath(path) {
+			return gatewayrpc.ErrConfiguration
+		}
 	}
 	return nil
 }
@@ -337,6 +343,11 @@ func serveActiveTier1Writer(ctx context.Context, config configuration, provision
 		return err
 	}
 
+	if len(wCfg.GuardedDirIntents) != 0 {
+		if err := allocatorSvc.AttachGrantIssuer(guardedDirAllocator(allocClient, wCfg.GuardedDirIntents)); err != nil {
+			return err
+		}
+	}
 	tlsConfig, err := gatewayrpc.ServerTLS(serverCreds.Certificates[0], serverCreds.RootCAs)
 	if err != nil {
 		return err

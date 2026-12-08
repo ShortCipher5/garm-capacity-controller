@@ -104,6 +104,9 @@ func verifiedWriterLifecycleRoutes(cfg writerServeConfig, enrolled admission.Tie
 	covered := map[string]bool{}
 	pools := map[string]bool{}
 	for _, scope := range enrolled.Scopes {
+		if scope.StorageBackend == nativeidentity.DirStorageBackend {
+			continue
+		}
 		githubURL, selected := repos[scope.RepositoryID]
 		pool, configured := cfg.Pools[scope.PoolID]
 		profile, found := profiles[scope.PoolID]
@@ -122,7 +125,7 @@ func verifiedWriterLifecycleRoutes(cfg writerServeConfig, enrolled admission.Tie
 		covered[scope.RepositoryID] = true
 		routes = append(routes, writerLifecycleRoute{scope, profile, host, pin})
 	}
-	if len(covered) != len(repos) || len(pools) != len(cfg.Pools) {
+	if len(routes) == 0 || len(covered) != len(repos) || len(pools) != len(cfg.Pools) {
 		return nil, errWriterJobLifecycle
 	}
 	return routes, nil

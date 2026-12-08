@@ -153,7 +153,7 @@ test("Add Server distinguishes a reported setup workflow from absent authority a
   await expect(progress.getByRole("definition")).toHaveText(["Verified.","Stopped for review.","Held; do not retry until resolved.","Not reported."]);
   await expect(panel.getByText("Never expose raw command output")).toHaveCount(0);
   await expect(panel.getByText(/Default profile root storage/)).toContainText("zfs");
-  await expect(panel.getByText(/Default profile root storage/)).toContainText("Guarded scaling requires separately qualified ZFS");
+  await expect(panel.getByText(/Default profile root storage/)).toContainText("Guarded ZFS scaling requires separate storage qualification");
   await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
   await expect(panel.getByRole("link",{name:/Continue to server discovery/})).toHaveCount(0);
   expect(calls).toEqual([{target_id:"testhost",action:"inspect"}]);
@@ -287,7 +287,8 @@ test("configured Incus handoff marks only a connector present in a fresh discove
   await expect(expectedRow).toBeVisible();
   await inspect(panel);
   await expect(panel.getByText(/Default profile root storage/)).toContainText("dir");
-  await expect(panel.getByText(/Default profile root storage/)).toContainText("Guarded scaling requires separately qualified ZFS");
+  await expect(panel.getByText(/Default profile root storage/)).toContainText("Guarded dir placement is held");
+  await expect(panel.getByText(/Default profile root storage/)).toContainText("dedicated private allocation and independent custody");
   const next=panel.getByRole("link",{name:/Continue to server discovery/});
   await next.press("Enter");
   await expect(page).toHaveURL(/#server-discovery$/);

@@ -225,11 +225,21 @@ func (c *RetirementClient) Spend(ctx context.Context, spend RetirementSpend) (He
 		return Head{}, ErrUncertain
 	}
 	var reply retirementReply
-	id := retirementHash("garm-retirement-allocation/v1", spend.Allocation)
-	expected := Head{Epoch: spend.ExpectedHead.Epoch + 1, CheckpointSHA256: retirementHash("garm-retirement-spend/v1",
-		in.Binding.Lineage, spend.ExpectedHead.CheckpointSHA256, id, spend.Incarnation, spend.Generation)}
+	expected := c.PredictSpend(spend)
 	if !retirementBody(res.Body, &reply) || !alive() || reply.Request != in || reply.Head != expected {
 		return Head{}, ErrUncertain
 	}
 	return reply.Head, nil
+}
+
+// PredictSpend derives the exact proposed commitment for read-only recovery.
+// A prediction carries no authority until VerifyRetainedCurrent confirms it.
+func (c *RetirementClient) PredictSpend(spend RetirementSpend) Head {
+	if c == nil || c.inner == nil || spend.Generation != c.enrolled.OwnerGeneration ||
+		!spend.ExpectedHead.valid() || spend.ExpectedHead.Epoch >= maxEpoch-1 || !digest(spend.Allocation) || !digest(spend.Incarnation) {
+		return Head{}
+	}
+	id := retirementHash("garm-retirement-allocation/v1", spend.Allocation)
+	return Head{Epoch: spend.ExpectedHead.Epoch + 1, CheckpointSHA256: retirementHash("garm-retirement-spend/v1",
+		c.enrolled.Binding.Lineage, spend.ExpectedHead.CheckpointSHA256, id, spend.Incarnation, spend.Generation)}
 }

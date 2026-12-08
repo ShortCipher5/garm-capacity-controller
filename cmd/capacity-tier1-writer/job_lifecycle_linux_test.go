@@ -10,6 +10,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 )
 
 func TestWriterCoreLifecycleEnrollmentWithMetricsOff(t *testing.T) {
@@ -23,6 +24,7 @@ func TestWriterCoreLifecycleEnrollmentWithMetricsOff(t *testing.T) {
 	cfg := writerServeConfig{Controller: "controller", JobLifecycle: &input, Pools: map[string]writerPoolConfig{"pool": {GitHubURL: "https://github.example/org/app",
 		Hosts: map[string]writerHostConfig{"host": {DomainBindingSequence: 2, OwnerClientLeaf: pin.OwnerClientLeaf, OwnerServerLeaf: pin.OwnerServerLeaf}}}}}
 	spec := admission.Tier1ActivationSpec{ControllerID: cfg.Controller, Owners: []admission.Tier1OwnerIdentityPin{pin}, Scopes: []admission.Tier1ScopePin{scope}}
+	spec.Scopes = append(spec.Scopes, admission.Tier1ScopePin{PoolID: "dir-pool", RepositoryID: "dir-repo", Host: "dir-host", StorageBackend: nativeidentity.DirStorageBackend})
 	repos := []demandrepair.CIRepository{{Repository: demandrepair.Repository{GarmID: "repo", Host: "github.example", Owner: "org", Name: "app"}, GitHubID: 23}}
 	resolved, err := configuredWriterJobLifecycle(cfg)
 	if err != nil || cfg.JobUsage != nil || cfg.jobUsageEnabled || resolved.Repositories[0].GitHubID != 23 {

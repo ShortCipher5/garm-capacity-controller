@@ -1162,7 +1162,9 @@ export function IncusHostSetup({onDiscoveryHint}) {
     <HostPreflight preflight={review.host_preflight} incusState={review.report.state} rootDriver={review.report.root_storage_driver}/>
     {review.report.state==="configured"&&<p>Default profile root storage {typeof review.report.root_storage_driver==="string" && /^[a-z][a-z0-9-]{0,31}$/.test(review.report.root_storage_driver)
       ? <><code>{review.report.root_storage_driver}</code>.</>
-      : "could not be verified."} Stock GARM supports <code>dir</code>. Guarded scaling requires separately qualified <code>ZFS</code> storage.</p>}
+      : "could not be verified."}
+      {review.report.root_storage_driver==="dir"&&" Guarded dir placement is held. Keep the existing pool under native management. Guarded dir requires a dedicated private allocation and independent custody."}
+      {review.report.root_storage_driver==="zfs"&&" Guarded ZFS scaling requires separate storage qualification."}</p>}
     {review.report.state==="pristine_missing_dnsmasq"&&(showPreview?
       <p>Reviewed Debian candidate: <code>dnsmasq-base {preview.version} ({preview.architecture})</code>.
         {preview.archiveVerified&&" The local archive matched the reviewed checksum."} The package state still needs verification. Nothing was installed or approved.</p>:

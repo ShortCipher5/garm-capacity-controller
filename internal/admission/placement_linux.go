@@ -122,7 +122,12 @@ func (s *SQLiteStore) admitPlacement(ctx context.Context, request PlacementReque
 	return result, nil
 }
 
-func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, stock *stockProviderOrigin) (ExecutionPlan, error, error) {
+type placementGuard struct {
+	dirAllocationKey string
+	check            func(Allocations, HostBinding, Request, *BrokerGrant) error
+}
+
+func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, stock *stockProviderOrigin, guards ...placementGuard) (ExecutionPlan, error, error) {
 	var result ExecutionPlan
 	var outcome error
 	config, ready, epoch, _, err := sqliteMetadata(tx)
@@ -138,6 +143,15 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 	if request.Key != executionKey(request.Execution, request.Pool) || !bindingName(request.Execution.Controller) || !bindingName(request.Execution.Name) || !bindingName(request.Pool) {
 		return deny("placement_denied_identity", ErrExecutionPlan)
 	}
+	if len(guards) == 0 && s.ActiveTier1WriterBound() && s.writerAuthorityID != "" {
+		act, _, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, false)
+		if err != nil {
+			return ExecutionPlan{}, nil, err
+		}
+		if act.Spec.GuardsDirPool(request.Pool) {
+			return deny("placement_denied_guarded_dir_scope", ErrGuardedDirLifecycle)
+		}
+	}
 	if _, err := cancellationRecord(tx, request.Key); err == nil {
 		return deny("placement_denied_cancelled", ErrCancelled)
 	} else if !errors.Is(err, sql.ErrNoRows) {
@@ -148,6 +162,12 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 		return ExecutionPlan{}, nil, err
 	}
 	if p, err := executionPlanRecord(tx, request.Key); err == nil {
+		if len(guards) == 0 {
+			linked, err := guardedDirRequestLinked(tx, request.Key, "")
+			if err != nil || linked {
+				return deny("placement_denied_guarded_dir_original", ErrGuardedDirLifecycle)
+			}
+		}
 		if p.Execution.Controller != request.Execution.Controller || p.Execution.Name != request.Execution.Name || p.Request.Pool != request.Pool {
 			return deny("placement_denied_identity_conflict", ErrConflict)
 		}
@@ -221,7 +241,11 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 	}
 	var stockGrant *BrokerGrant
 	if stock != nil {
-		selectedGrant, err := selectStockGrant(tx, request, stock.Authority, now, config, allocated, shared)
+		var dirAllocationKey string
+		if len(guards) != 0 {
+			dirAllocationKey = guards[0].dirAllocationKey
+		}
+		selectedGrant, err := selectStockGrant(tx, request, stock.Authority, now, config, allocated, shared, dirAllocationKey)
 		if err != nil {
 			return deny("placement_denied_broker_grant", err)
 		}
@@ -239,6 +263,12 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 			}
 			if !approved {
 				return deny("placement_denied_tier1_scope", ErrTier1NotActivated)
+			}
+		}
+		if len(guards) == 0 {
+			linked, err := guardedDirRequestLinked(tx, request.Key, selectedGrant.ID)
+			if err != nil || linked {
+				return deny("placement_denied_guarded_dir_grant", ErrGuardedDirLifecycle)
 			}
 		}
 		stockGrant = &selectedGrant
@@ -286,6 +316,11 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 	}
 	req := prototype
 	req.Host = selected
+	for _, guard := range guards {
+		if err := guard.check(allocated, bindings[selected], req, stockGrant); err != nil {
+			return deny("placement_denied_guard", err)
+		}
+	}
 	result = ExecutionPlan{Request: req, Execution: request.Execution, HostBindingSequence: bindings[selected].Sequence, CreatedAt: now.UTC()}
 	result.Execution.Profiles = append([]string(nil), request.Execution.Profiles...)
 	raw, err := json.Marshal(result)
