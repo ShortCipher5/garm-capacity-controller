@@ -27,7 +27,7 @@ type GuardedDirRoute struct {
 }
 
 func (r GuardedDirRoute) Valid() bool {
-	return r.Allocation.Valid() && nonZeroDigest(r.OwnerKey) && nonZeroDigest(r.StorageKey) &&
+	return r.Allocation.Valid() && r.Allocation.NativeProject == "default" && nonZeroDigest(r.OwnerKey) && nonZeroDigest(r.StorageKey) &&
 		r.OwnerKey != r.StorageKey && r.FreeFloor > 0
 }
 
@@ -95,24 +95,48 @@ func initGuardedDirCatalog(tx *sql.Tx) error {
 	return nil
 }
 
-// MatchesActivation ties the protected dir route to the sealed writer activation.
-func (pin GuardedDirRoute) MatchesActivation(act Tier1ActivationRecord) bool {
-	return guardedDirRouteMatches(act, pin, "", nil)
+// ActivatedOwner resolves the exact native owner pinned by the route and writer activation.
+func (pin GuardedDirRoute) ActivatedOwner(act Tier1ActivationRecord) (Tier1OwnerIdentityPin, bool) {
+	a := pin.Allocation
+	if !pin.Valid() || a.Controller != act.Spec.ControllerID || !slices.ContainsFunc(act.Spec.Scopes, func(sc Tier1ScopePin) bool {
+		return sc.StorageBackend == nativeidentity.DirStorageBackend && sc.PoolID == a.GARMPoolID && sc.Host == a.Host &&
+			sc.GroupID == a.GroupID && sc.RepositoryID == a.RepositoryID
+	}) {
+		return Tier1OwnerIdentityPin{}, false
+	}
+	for _, owner := range act.Spec.Owners {
+		if owner.Host == a.Host && owner.DomainID == a.DomainID && owner.PolicyDigest == a.PolicyDigest {
+			return owner, true
+		}
+	}
+	return Tier1OwnerIdentityPin{}, false
 }
 
 func guardedDirRouteMatches(act Tier1ActivationRecord, pin GuardedDirRoute, ownerLeaf string, stock *StockProviderAuthority) bool {
-	a := pin.Allocation
-	if !pin.Valid() || a.Controller != act.Spec.ControllerID {
+	owner, ok := pin.ActivatedOwner(act)
+	if !ok || (ownerLeaf != "" && ownerLeaf != owner.OwnerClientLeaf) {
 		return false
 	}
-	return slices.ContainsFunc(act.Spec.Owners, func(p Tier1OwnerIdentityPin) bool {
-		return p.Host == a.Host && p.DomainID == a.DomainID && p.PolicyDigest == a.PolicyDigest &&
-			(ownerLeaf == "" || ownerLeaf == p.OwnerClientLeaf)
-	}) && slices.ContainsFunc(act.Spec.Scopes, func(sc Tier1ScopePin) bool {
-		return sc.StorageBackend == nativeidentity.DirStorageBackend && sc.PoolID == a.GARMPoolID && sc.Host == a.Host &&
-			sc.GroupID == a.GroupID && sc.RepositoryID == a.RepositoryID &&
-			(stock == nil || sc.Authority == *stock)
+	return stock == nil || slices.ContainsFunc(act.Spec.Scopes, func(sc Tier1ScopePin) bool {
+		return sc.PoolID == pin.Allocation.GARMPoolID && sc.Authority == *stock
 	})
+}
+
+// MatchesOwnerEpoch checks the challenge-bound identity before enrollment or a
+// placement transaction. A protected route file alone cannot mint an epoch.
+func (pin GuardedDirRoute) MatchesOwnerEpoch(observation nativeidentity.OwnerEpochObservation) bool {
+	a, owner := pin.Allocation, observation.Record()
+	return pin.Valid() && observation.Valid() && owner.DomainID == a.DomainID && owner.PolicyDigest == a.PolicyDigest &&
+		owner.Incarnation == a.OwnerIncarnation && owner.ScopeSHA256 == a.OwnerScopeSHA256 && owner.NativeServerKey == a.NativeServerKey &&
+		owner.NativeOrigin == a.NativeOrigin && owner.NativeScope == a.NativeScope && owner.NativeServerVersion == nativeidentity.DirIncusVersion
+}
+
+func guardedDirOwnerCurrent(tx *sql.Tx, now time.Time, act Tier1ActivationRecord, pin GuardedDirRoute, observation nativeidentity.OwnerEpochObservation) error {
+	owner, ok := pin.ActivatedOwner(act)
+	if !ok || !pin.MatchesOwnerEpoch(observation) {
+		return ErrGuardedDirLifecycle
+	}
+	return activeGrantOwnerCurrent(tx, now, owner, observation, nil)
 }
 
 func guardedDirCharge(tx *sql.Tx, pin GuardedDirRoute, generation uint64) (Request, error) {
@@ -146,7 +170,8 @@ func guardedDirCharge(tx *sql.Tx, pin GuardedDirRoute, generation uint64) (Reque
 // through the existing placement function. The dir allocation is persisted
 // in the same transaction. It cannot be adopted onto a preexisting plan.
 func (s *SQLiteStore) ActiveAdmitGuardedDirStockPlacement(ctx context.Context, env Tier1WriterEnvelope, request PlacementRequest,
-	authority StockProviderAuthority, digest string, pin GuardedDirRoute, lease nativeidentity.DirCustodyLease, sample nativeidentity.DirHeadroomEvidence, pressure ...*Tier1PlacementPressure) (ExecutionPlan, bool, int64, error) {
+	authority StockProviderAuthority, digest string, pin GuardedDirRoute, owner nativeidentity.OwnerEpochObservation,
+	lease nativeidentity.DirCustodyLease, sample nativeidentity.DirHeadroomEvidence, pressure ...*Tier1PlacementPressure) (ExecutionPlan, bool, int64, error) {
 	a := pin.Allocation
 	origin := stockProviderOrigin{Authority: authority, CommandDigest: digest}
 	if env.Role != Tier1RoleGateway || !pin.Valid() || !validStockOrigin(origin, request) ||
@@ -159,6 +184,9 @@ func (s *SQLiteStore) ActiveAdmitGuardedDirStockPlacement(ctx context.Context, e
 	out, replay, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error) {
 		if auth.GrantsPaused || !guardedDirRouteMatches(act, pin, "", &authority) || initGuardedDirCatalog(tx) != nil {
 			return nil, ErrGuardedDirLifecycle
+		}
+		if err := guardedDirOwnerCurrent(tx, s.now(), act, pin, owner); err != nil {
+			return nil, err
 		}
 		if err := checkTier1PlacementPressureTx(tx, act, auth, authority, s.now, pressure); err != nil {
 			return nil, err
@@ -256,6 +284,11 @@ type DirDeleteRecord struct {
 	RetainedProcess json.RawMessage `json:"retained_process"`
 }
 
+type DirRetainedDelete struct {
+	DirDeleteRecord
+	Original nativeidentity.DirIncarnation `json:"original"`
+}
+
 // GuardedDirLifecycleReport is accepted only from the pinned native owner
 // role. Pre-start and START are permanent. DELETE recording requires the
 // separately signed owner process proof, checked inside the writer tx.
@@ -340,8 +373,8 @@ func guardedDirRequestLinked(tx *sql.Tx, request, grant string) (bool, error) {
 
 // ReadActiveGuardedDirDelete permits exact owner-side terminal receipt
 // recovery. It never recreates an operation or a hold from a hostname.
-func (s *SQLiteStore) ReadActiveGuardedDirDelete(ctx context.Context, pin GuardedDirRoute, generation uint64, ownerLeaf string) (DirDeleteRecord, error) {
-	var out DirDeleteRecord
+func (s *SQLiteStore) ReadActiveGuardedDirDelete(ctx context.Context, pin GuardedDirRoute, generation uint64, ownerLeaf string) (DirRetainedDelete, error) {
+	var out DirRetainedDelete
 	if s == nil || ctx == nil || !s.ActiveTier1WriterBound() || !pin.Valid() {
 		return out, ErrGuardedDirLifecycle
 	}
@@ -354,10 +387,14 @@ func (s *SQLiteStore) ReadActiveGuardedDirDelete(ctx context.Context, pin Guarde
 		if err != nil {
 			return ErrGuardedDirLifecycle
 		}
-		return readDirEvent(tx, req.Key, "delete", &out)
+		if readDirEvent(tx, req.Key, "started", &out.Original) != nil || !out.Original.Valid() ||
+			out.Original.PreStart.Allocation != pin.Allocation {
+			return ErrGuardedDirLifecycle
+		}
+		return readDirEvent(tx, req.Key, "delete", &out.DirDeleteRecord)
 	})
 	if err != nil {
-		return DirDeleteRecord{}, err
+		return DirRetainedDelete{}, err
 	}
 	return out, nil
 }

@@ -122,9 +122,28 @@ func TestDirAtomicReleaseKeepsOneSharedSlotUntilExactProof(t *testing.T) {
 	if _, err := s.Admit(t.Context(), br); err == nil {
 		t.Fatal("second pool bypassed charged original")
 	}
+	assertHeldOriginals := func(want GuardedDirHeldOriginals) {
+		t.Helper()
+		err := s.readTransaction(t.Context(), func(tx *sql.Tx) error {
+			spec := Tier1ActivationSpec{Scopes: []Tier1ScopePin{{PoolID: poolA, StorageBackend: nativeidentity.DirStorageBackend}}}
+			rows, err := readGuardedDirPoolStatus(tx, spec, Allocations{}, nil)
+			if err != nil {
+				return err
+			}
+			if len(rows) != 1 || rows[0].HeldOriginals != want {
+				t.Fatalf("operator status shows wrong held originals: %+v", rows)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertHeldOriginals(GuardedDirHeldOriginals{ReleaseProofPending: 1})
 	if err := release(storage, head); err != nil {
 		t.Fatal(err)
 	}
+	assertHeldOriginals(GuardedDirHeldOriginals{})
 	if _, err := s.Admit(t.Context(), br); err != nil {
 		t.Fatal("successor remained blocked after durable release", err)
 	}

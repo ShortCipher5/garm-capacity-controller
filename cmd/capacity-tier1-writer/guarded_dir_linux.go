@@ -12,11 +12,13 @@ import (
 )
 
 type writerGuardedDirConfig struct {
-	Route      admission.GuardedDirRoute `json:"route"`
-	Endpoint   string                    `json:"custodian_endpoint"`
-	ServerSPKI string                    `json:"custodian_spki_sha256"`
-	LeaseTLS   securefiles.TLSFiles      `json:"lease_tls"`
-	ReaderTLS  securefiles.TLSFiles      `json:"reader_tls"`
+	Route         admission.GuardedDirRoute `json:"route"`
+	Endpoint      string                    `json:"custodian_endpoint"`
+	ServerSPKI    string                    `json:"custodian_spki_sha256"`
+	LeaseTLS      securefiles.TLSFiles      `json:"lease_tls"`
+	ReaderTLS     securefiles.TLSFiles      `json:"reader_tls"`
+	OwnerEndpoint string                    `json:"owner_endpoint"`
+	OwnerTLS      securefiles.TLSFiles      `json:"owner_tls"`
 }
 
 func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, garm writerGarmConfig, controller string) error {
@@ -39,6 +41,10 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 		if leaseKey == "" || readerKey == "" || leaseKey == readerKey {
 			return errConfig
 		}
+		ownerTrust, err := securefiles.LoadTLS(config.OwnerTLS)
+		if err != nil {
+			return err
+		}
 		lease, err := dircustody.NewClient(config.Endpoint, config.ServerSPKI, leaseTrust)
 		if err != nil {
 			return err
@@ -48,6 +54,7 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 			return err
 		}
 		entries = append(entries, tier1writer.GuardedDirWriterEnrollment{Route: config.Route, Lease: lease, Reader: reader,
+			OwnerEndpoint: config.OwnerEndpoint, OwnerTLS: ownerTrust,
 			ObservePool: func(ctx context.Context, scope admission.StockProviderAuthority) (stockidentity.Observation, error) {
 				return stockidentity.Observe(ctx, stockidentity.Configuration{Endpoint: garm.Endpoint, TLS: trust,
 					Provider: scope.ProviderName, Pool: scope.PoolID, ManagedServerKeyPin: garm.ProxyServerKeyPin, ManagedControllerID: controller})

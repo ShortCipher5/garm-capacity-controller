@@ -171,6 +171,9 @@ func validateServeConfig(cfg writerServeConfig) error {
 	if len(cfg.Pools) == 0 && !cfg.guardedDirEnabled {
 		return errConfig
 	}
+	if len(cfg.Pools) == 0 && (cfg.JobLifecycle != nil || cfg.JobUsage != nil) {
+		return errWriterJobLifecycle
+	}
 	for poolID, pool := range cfg.Pools {
 		if poolID == "" || pool.ProviderName == "" || !isHex32(pool.ClientFingerprint) || pool.MetadataURL == "" || pool.GitHubURL == "" || len(pool.Hosts) == 0 {
 			return errConfig
@@ -352,9 +355,13 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 	if err := validateInstalledRetirementReaderConfig(cfg); err != nil {
 		return err
 	}
-	lifecycle, err := configuredWriterJobLifecycle(cfg)
-	if err != nil {
-		return err
+	var lifecycle writerJobLifecycleConfig
+	if len(cfg.Pools) > 0 {
+		var err error
+		lifecycle, err = configuredWriterJobLifecycle(cfg)
+		if err != nil {
+			return err
+		}
 	}
 	serverTLS, err := securefiles.LoadTLS(cfg.ServerTLS)
 	if err != nil {
@@ -369,6 +376,17 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 		return err
 	}
 	defer srv.Close()
+	if len(cfg.Pools) == 0 {
+		active, _, err := srv.Store().LookupTier1Activation(ctx)
+		if err != nil {
+			return err
+		}
+		for _, scope := range active.Spec.Scopes {
+			if !active.Spec.GuardsDirPool(scope.PoolID) {
+				return errWriterJobLifecycle
+			}
+		}
+	}
 
 	if cfg.guardedDirEnabled {
 		if err := installGuardedDirWriter(ctx, srv, cfg.GuardedDir, cfg.Garm, cfg.Controller); err != nil {
@@ -412,7 +430,7 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 			return err
 		}
 		defer stopView()
-	} else {
+	} else if len(cfg.Pools) > 0 {
 		stopLifecycle, err := startWriterJobLifecycle(ctx, srv, cfg, lifecycle)
 		if err != nil {
 			return err

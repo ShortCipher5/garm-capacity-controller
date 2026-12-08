@@ -5,6 +5,7 @@ package tier1writer
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
 
 const (
@@ -26,10 +28,13 @@ const (
 )
 
 type GuardedDirWriterEnrollment struct {
-	Route       admission.GuardedDirRoute
-	Lease       *dircustody.Client
-	Reader      *dircustody.Client
-	ObservePool func(context.Context, admission.StockProviderAuthority) (stockidentity.Observation, error)
+	Route         admission.GuardedDirRoute
+	Lease         *dircustody.Client
+	Reader        *dircustody.Client
+	OwnerEndpoint string
+	OwnerTLS      *tls.Config
+	ObservePool   func(context.Context, admission.StockProviderAuthority) (stockidentity.Observation, error)
+	owner         nativeidentity.Configuration
 }
 
 type GuardedDirGrantRequest struct {
@@ -78,11 +83,24 @@ func (s *Server) AttachGuardedDirWriter(ctx context.Context, entries []GuardedDi
 	}
 	scopes := make(map[string]GuardedDirWriterEnrollment, len(entries))
 	for _, entry := range entries {
-		key := entry.Route.Allocation.RequestKey
-		if !entry.Route.MatchesActivation(active) || entry.Lease == nil || entry.Reader == nil || entry.ObservePool == nil || scopes[key].Lease != nil {
+		a := entry.Route.Allocation
+		owner, ok := entry.Route.ActivatedOwner(active)
+		if !ok || entry.Lease == nil || entry.Reader == nil || entry.ObservePool == nil || scopes[a.RequestKey].Lease != nil {
 			return ErrUnavailable
 		}
-		scopes[key] = entry
+		entry.owner = nativeidentity.Configuration{
+			Endpoint: entry.OwnerEndpoint, TLS: entry.OwnerTLS, DomainID: owner.DomainID, PolicyDigest: owner.PolicyDigest,
+			OwnerClientLeaf: owner.OwnerClientLeaf, OwnerServerLeaf: owner.OwnerServerLeaf, StorageBackend: nativeidentity.DirStorageBackend,
+			ExpectedOwnerEpoch: a.OwnerIncarnation, ExpectedOwnerScope: a.OwnerScopeSHA256,
+		}
+		observed, err := nativeidentity.ObserveOwnerEpoch(ctx, entry.owner)
+		if err != nil || !entry.Route.MatchesOwnerEpoch(observed) {
+			return ErrUnavailable
+		}
+		if _, err := s.store.BindOrVerifyNativeOwnerEpoch(ctx, owner.DomainBindingSequence, observed); err != nil {
+			return err
+		}
+		scopes[a.RequestKey] = entry
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -143,13 +161,18 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			failed()
 			return true
 		}
+		owner, err := nativeidentity.ObserveOwnerEpoch(ctx, lane.owner)
+		if err != nil {
+			failed()
+			return true
+		}
 		lease, headroom, err := dirPlacementWitness(ctx, lane, in.LeaseRequest)
 		if err != nil {
 			failed()
 			return true
 		}
 		operation := env(in.MutationHeader, []any{in.Batch, lane.Route.Allocation.Digest()})
-		grant, replay, seq, err := s.store.ActiveIssueGuardedDirGrant(ctx, operation, in.Batch, lane.Route, lease, headroom, ownership)
+		grant, replay, seq, err := s.store.ActiveIssueGuardedDirGrant(ctx, operation, in.Batch, lane.Route, owner, lease, headroom, ownership)
 		if err != nil {
 			failed()
 			return true
@@ -166,6 +189,12 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			failed()
 			return true
 		}
+		owner, err := nativeidentity.ObserveOwnerEpoch(ctx, lane.owner)
+		if err != nil {
+			failed()
+			return true
+		}
+		pressure := s.readPlacementPressure(ctx, in.OperationID, in.Authority)
 		lease, headroom, err := dirPlacementWitness(ctx, lane, in.LeaseRequest)
 		if err != nil {
 			failed()
@@ -174,8 +203,8 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 		// The challenge rotates on retry. The operation digest covers the
 		// stock placement and exact immutable enrolled allocation.
 		operation := env(in.MutationHeader, []any{in.StockAdmitRequest, lane.Route.Allocation.Digest()})
-		plan, replay, seq, err := s.store.ActiveAdmitGuardedDirStockPlacement(ctx, operation, in.Placement, in.Authority, in.CommandDigest, lane.Route, lease, headroom,
-			s.readPlacementPressure(ctx, in.OperationID, in.Authority)...)
+		plan, replay, seq, err := s.store.ActiveAdmitGuardedDirStockPlacement(ctx, operation, in.Placement, in.Authority, in.CommandDigest, lane.Route,
+			owner, lease, headroom, pressure...)
 		if err != nil {
 			failed()
 			return true
@@ -214,7 +243,7 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			failed()
 			return true
 		}
-		writeJSON(w, http.StatusOK, result)
+		writeJSON(w, http.StatusOK, result.DirDeleteRecord)
 	case RouteGuardedDirRelease:
 		var in GuardedDirReleaseRequest
 		if _, err := decodeStrictJSON(w, r, &in); err != nil {
@@ -226,7 +255,25 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			failed()
 			return true
 		}
-		head, err := lane.Reader.Checkpoint(ctx, in.Original)
+		retained, err := s.store.ReadActiveGuardedDirDelete(ctx, lane.Route, in.Generation, peer)
+		if err != nil || retained.Original != in.Original.Original ||
+			retained.Claim != in.Original.DeleteClaim || retained.Operation != in.Original.DeleteID {
+			failed()
+			return true
+		}
+		key, err := hex.DecodeString(lane.Route.OwnerKey)
+		if err != nil {
+			failed()
+			return true
+		}
+		process, err := nativeidentity.VerifyDirProcessRetirement(in.OwnerProof, retained.Original, nativeidentity.DirRetirementTrust{
+			OwnerKey: key, Challenge: in.Original.Challenge, DeleteClaim: retained.Claim, DeleteID: retained.Operation,
+		}, time.Now())
+		if err != nil || process.TerminalRecord != retained.ProcessRecord {
+			failed()
+			return true
+		}
+		head, err := guardedDirStorageCheckpoint(ctx, lane.Reader, in.Original)
 		if err != nil {
 			failed()
 			return true
@@ -251,6 +298,19 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 		writeJSON(w, http.StatusOK, GuardedDirReleaseResponse{MutationReceipt: good(in.MutationHeader, replay, seq), Release: release})
 	}
 	return true
+}
+
+// A terminal record can survive a failed publication acknowledgement.
+// Recovery can publish only that record and cannot dispatch physical teardown.
+func guardedDirStorageCheckpoint(ctx context.Context, reader *dircustody.Client, original dircustody.RetainedReceiptRequest) (writeranchor.Head, error) {
+	head, err := reader.Checkpoint(ctx, original)
+	if err == nil {
+		return head, nil
+	}
+	if err := reader.Recover(ctx, original); err != nil {
+		return writeranchor.Head{}, err
+	}
+	return reader.Checkpoint(ctx, original)
 }
 
 func (c *Client) AdmitGuardedDir(ctx context.Context, request GuardedDirAdmitRequest) (StockAdmitResponse, error) {

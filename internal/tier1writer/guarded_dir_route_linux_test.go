@@ -3,13 +3,19 @@
 package tier1writer
 
 import (
+	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 	common "github.com/cloudbase/garm-provider-common/params"
 )
 
@@ -75,6 +81,72 @@ func TestGuardedDirScopeBlocksStockProviderWithoutRuntimeConfig(t *testing.T) {
 			if err != nil || status.HeldChargeCount != 0 || status.ActiveGrantCount != 0 || status.PendingOperationCount != 0 {
 				t.Fatalf("generic routes created state: %+v, %v", status, err)
 			}
+			if len(status.GuardedDirPools) != 1 {
+				t.Fatalf("missing operator dir status: %+v", status)
+			}
+			pool := status.GuardedDirPools[0]
+			if pool.PoolID != f.poolA || pool.RepositoryID != f.repoA || pool.StorageBackend != nativeidentity.DirStorageBackend ||
+				pool.WriteEligibility != "held" || pool.NextOperatorAction == "" || pool.GroupChargedRunners == nil || *pool.GroupChargedRunners != 0 {
+				t.Fatalf("incorrect operator dir status: %+v", pool)
+			}
 		})
+	}
+}
+
+func TestGuardedDirWriterEnrollmentPinsOriginalOwnerEpoch(t *testing.T) {
+	f := setupActiveTier1BackendFixture(t, nativeidentity.DirStorageBackend)
+	srv, _ := startTestWriterServer(t, t.Context(), f, f.writer1TLS)
+	custodyServer, custodyTLS, _ := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("writer enrollment must not call storage custody")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	custody, err := dircustody.NewClient(custodyServer.URL, writeranchor.CheckpointKey(custodyServer.Certificate()), custodyTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := f.lifecycleOwner.Connection
+	cfg.StorageBackend = nativeidentity.DirStorageBackend
+	owner, err := nativeidentity.ObserveOwnerEpoch(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := owner.Record()
+	allocation := nativeidentity.DirAllocation{
+		Version: nativeidentity.DirAllocationVersion, StorageBackend: nativeidentity.DirStorageBackend,
+		ID: strings.Repeat("a", 64), RequestKey: strings.Repeat("b", 64),
+		Host: "host-a", Controller: f.controllerID, RepositoryID: f.repoA, GroupID: f.groupID, GARMPoolID: f.poolA,
+		NativeProject: "default", NativePool: "storage", NativeServerKey: record.NativeServerKey,
+		NativeOrigin: record.NativeOrigin, NativeScope: record.NativeScope, DomainID: record.DomainID, PolicyDigest: record.PolicyDigest,
+		OwnerIncarnation: record.Incarnation, OwnerScopeSHA256: record.ScopeSHA256,
+		BootID: f.repoB, KernelRelease: "6.12.1-fixture", MountNamespaceInode: 10,
+		BackingDirectory: nativeidentity.DirMount{MountID: 20, Inode: 30, DeviceMajor: 253},
+		BackingFile:      nativeidentity.DirMount{MountID: 20, Inode: 31, DeviceMajor: 253},
+		SourceDirectory:  nativeidentity.DirMount{MountID: 21, Inode: 2, DeviceMajor: 7, DeviceMinor: 9},
+		LoopIndex:        9, DiskSequence: 15, FilesystemUUID: f.poolB, AllocatedBytes: 1 << 30,
+	}
+	entry := GuardedDirWriterEnrollment{
+		Route: admission.GuardedDirRoute{Allocation: allocation, OwnerKey: strings.Repeat("c", 64), StorageKey: strings.Repeat("d", 64), FreeFloor: 1 << 20},
+		Lease: custody, Reader: custody, OwnerEndpoint: cfg.Endpoint, OwnerTLS: cfg.TLS,
+		ObservePool: func(context.Context, admission.StockProviderAuthority) (stockidentity.Observation, error) {
+			t.Error("writer enrollment must not call stock GARM")
+			return stockidentity.Observation{}, ErrUnavailable
+		},
+	}
+	f.ownerClaimsReplacement.Store(true)
+	if err := srv.AttachGuardedDirWriter(t.Context(), []GuardedDirWriterEnrollment{entry}); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("replacement owner was accepted: %v", err)
+	}
+	f.ownerClaimsReplacement.Store(false)
+	if err := srv.AttachGuardedDirWriter(t.Context(), []GuardedDirWriterEnrollment{entry}); err != nil {
+		t.Fatalf("exact observed owner was rejected: %v", err)
+	}
+	active, _, err := srv.Store().LookupTier1Activation(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound, err := srv.Store().LookupNativeOwnerEpoch(t.Context(), active.Spec.Owners[0].DomainBindingSequence)
+	if err != nil || bound.OwnerIncarnation != allocation.OwnerIncarnation || bound.OwnerScopeSHA256 != allocation.OwnerScopeSHA256 ||
+		bound.NativeServerKey != allocation.NativeServerKey {
+		t.Fatalf("dir writer did not retain the exact owner: %+v, %v", bound, err)
 	}
 }

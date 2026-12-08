@@ -13,7 +13,8 @@ import (
 // allocator can propose one enrolled allocation after observing queue demand;
 // only fresh writer-observed custody and stock ownership can commit it.
 func (s *SQLiteStore) ActiveIssueGuardedDirGrant(ctx context.Context, env Tier1WriterEnvelope, batch BrokerGrantBatch,
-	pin GuardedDirRoute, lease nativeidentity.DirCustodyLease, sample nativeidentity.DirHeadroomEvidence, ownership stockidentity.Observation) (BrokerGrant, bool, int64, error) {
+	pin GuardedDirRoute, owner nativeidentity.OwnerEpochObservation, lease nativeidentity.DirCustodyLease,
+	sample nativeidentity.DirHeadroomEvidence, ownership stockidentity.Observation) (BrokerGrant, bool, int64, error) {
 	if env.Role != Tier1RoleAllocator || !pin.Valid() || len(batch.Grants) != 1 || !nonZeroDigest(batch.ID) || !validBatchGrantSpecs(batch) {
 		return BrokerGrant{}, false, 0, ErrGuardedDirLifecycle
 	}
@@ -39,6 +40,9 @@ func (s *SQLiteStore) ActiveIssueGuardedDirGrant(ctx context.Context, env Tier1W
 	out, replay, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error) {
 		if auth.GrantsPaused || !guardedDirRouteMatches(act, pin, "", &grant.Authority) || initGuardedDirCatalog(tx) != nil || fresh() != nil {
 			return nil, ErrGuardedDirLifecycle
+		}
+		if err := guardedDirOwnerCurrent(tx, s.now(), act, pin, owner); err != nil {
+			return nil, err
 		}
 		cfg, _, _, _, err := sqliteMetadata(tx)
 		if err != nil {
