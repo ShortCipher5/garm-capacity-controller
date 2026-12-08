@@ -265,11 +265,15 @@ func (c *GuardedDirClient) SubmitGuardedDirStagedRetirement(ctx context.Context,
 		if gateContext == nil || gateContext.Err() != nil || ctx.Err() != nil || dispatched.Swap(true) {
 			return ErrNative
 		}
-		if err := c.CheckGuardedDirRetirement(ctx, p, i, guest, phase); err != nil {
+		run, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stopCancellation := context.AfterFunc(gateContext, cancel)
+		defer stopCancellation()
+		if err := c.CheckGuardedDirRetirement(run, p, i, guest, phase); err != nil {
 			return err
 		}
 		var err error
-		result, err = c.submitGuardedDir(ctx, p, action, i.PreStart, i, stop, false, true)
+		result, err = c.submitGuardedDir(run, p, action, i.PreStart, i, stop, false, true)
 		return err
 	})
 	if err == nil && result.OperationID() == "" {

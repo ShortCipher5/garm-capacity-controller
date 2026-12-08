@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -23,10 +24,13 @@ import (
 // for exclusion and cannot bootstrap its own permits.
 type GuardedDirLeaseSource func(context.Context, nativeidentity.DirAllocation, *nativeidentity.DirPreStart) (dircustody.LeaseRequest, error)
 
-// GuardedDirGenerationFence verifies the current constructive owner outside
-// the writer's restorable state. Historical readback and exact retirement
-// intentionally do not use this constructive fence.
-type GuardedDirGenerationFence func(context.Context, nativeidentity.DirAllocation) error
+// GuardedDirGenerationFence is maintained outside the writer restore domain.
+// WithCurrent prevents promotion while the synchronous original dispatch
+// runs. Historical observation and original retirement can use older scopes.
+type GuardedDirGenerationFence interface {
+	VerifyCurrent(context.Context, nativeidentity.DirAllocation) error
+	WithCurrent(context.Context, nativeidentity.DirAllocation, func(context.Context) error) error
+}
 
 type GuardedDirNativeOwnerConfig struct {
 	Allocation          nativeidentity.DirAllocation
@@ -67,7 +71,7 @@ func NewGuardedDirNativeOwner(config GuardedDirNativeOwnerConfig) (*GuardedDirNa
 }
 
 func (o *GuardedDirNativeOwner) Prepare(ctx context.Context, a nativeidentity.DirAllocation) (dircustody.LeaseRequest, error) {
-	if a != o.config.Allocation || o.config.CurrentGeneration(ctx, a) != nil {
+	if a != o.config.Allocation || o.config.CurrentGeneration.VerifyCurrent(ctx, a) != nil {
 		return dircustody.LeaseRequest{}, ErrConflict
 	}
 	return o.config.Lease(ctx, a, nil)
@@ -80,7 +84,7 @@ func (o *GuardedDirNativeOwner) phase(ctx context.Context, generation uint64, pr
 	var lease nativeidentity.DirCustodyLease
 	var headroom nativeidentity.DirHeadroomEvidence
 	a := o.config.Allocation
-	if o.config.CurrentGeneration(ctx, a) != nil {
+	if o.config.CurrentGeneration.VerifyCurrent(ctx, a) != nil {
 		return claim, auth, lease, headroom, ErrConflict
 	}
 	in, err := o.config.Lease(ctx, a, pre)
@@ -154,6 +158,29 @@ func (o *GuardedDirNativeOwner) Create(ctx context.Context, generation uint64, a
 		o.config.Keeper.VerifyRetainedCurrent(ctx, o.config.Head) != nil {
 		return none, ErrConflict
 	}
+	var dispatched atomic.Bool
+	var original nativeidentity.DirIncarnation
+	err := o.config.CurrentGeneration.WithCurrent(ctx, a, func(gateContext context.Context) error {
+		if gateContext == nil || gateContext.Err() != nil || ctx.Err() != nil || dispatched.Swap(true) {
+			return ErrConflict
+		}
+		run, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(gateContext, cancel)
+		defer stop()
+		var err error
+		original, err = o.createOriginal(run, generation, a, plan, payload)
+		return err
+	})
+	if err != nil || !original.Valid() {
+		return none, ErrUnavailable
+	}
+	return original, nil
+}
+
+func (o *GuardedDirNativeOwner) createOriginal(ctx context.Context, generation uint64, a nativeidentity.DirAllocation,
+	plan admission.ExecutionPlan, payload string) (nativeidentity.DirIncarnation, error) {
+	var none nativeidentity.DirIncarnation
 	o.attempted = true
 	e, r := plan.Execution, plan.Request.Resources
 	p, err := o.config.Native.Prepare(nativeapi.Allocation{Controller: e.Controller, Host: a.Host, Pool: a.GARMPoolID,
