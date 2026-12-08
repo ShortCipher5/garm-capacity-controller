@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -131,15 +132,26 @@ func (h *StockRepositoryHandoff) observe(ctx context.Context, removed bool) (Sto
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	guard := func() bool { return ctx.Err() == nil && h.manager.journal.overviewReadPathMatches() }
-	first, err := h.github.ReviewBeforeSource(ctx, guard)
-	if err != nil || !h.plan.Scope.sameGitHub(first) ||
-		h.remote.VerifyStockRegistrationHandoff(ctx, h.plan.readback(), guard, removed) != nil {
-		return StockRepositoryHandoffView{}, ErrStockRepositoryHandoff
-	}
-	last, err := h.github.ReviewBeforeSource(ctx, guard)
-	if err != nil || !h.plan.Scope.sameGitHub(first) || !h.plan.Scope.sameGitHub(last) ||
-		last.ObservedAt.Before(first.ObservedAt) || !guard() {
-		return StockRepositoryHandoffView{}, ErrStockRepositoryHandoff
+	observedAt := time.Now()
+	if removed {
+		// The durable link already identifies the original registration.
+		// The forge can be unavailable after removal or its credential
+		// withdrawn. Verify the exact native outcome independently.
+		if h.remote.VerifyStockRegistrationHandoff(ctx, h.plan.readback(), guard, true) != nil {
+			return StockRepositoryHandoffView{}, ErrStockRepositoryHandoff
+		}
+	} else {
+		first, err := h.github.ReviewBeforeSource(ctx, guard)
+		if err != nil || !h.plan.Scope.sameGitHub(first) ||
+			h.remote.VerifyStockRegistrationHandoff(ctx, h.plan.readback(), guard, false) != nil {
+			return StockRepositoryHandoffView{}, ErrStockRepositoryHandoff
+		}
+		last, err := h.github.ReviewBeforeSource(ctx, guard)
+		if err != nil || !h.plan.Scope.sameGitHub(first) || !h.plan.Scope.sameGitHub(last) ||
+			last.ObservedAt.Before(first.ObservedAt) || !guard() {
+			return StockRepositoryHandoffView{}, ErrStockRepositoryHandoff
+		}
+		observedAt = first.ObservedAt
 	}
 	p, s := h.plan, h.plan.Scope
 	status := "verified_native_registration"
@@ -147,7 +159,7 @@ func (h *StockRepositoryHandoff) observe(ctx context.Context, removed bool) (Sto
 		status = "verified_native_removal"
 	}
 	return StockRepositoryHandoffView{p.id(), p.RepositoryID, s.Owner, s.Name, s.GitHubID, s.GitHubOwnerID,
-		s.CredentialName, s.CredentialID, p.CredentialUpdatedAt, s.ForgeEndpoint, status, first.ObservedAt.UTC()}, nil
+		s.CredentialName, s.CredentialID, p.CredentialUpdatedAt, s.ForgeEndpoint, status, observedAt.UTC()}, nil
 }
 
 func (h *StockRepositoryHandoff) Confirm(ctx context.Context) (StockRepositoryHandoffView, error) {
@@ -276,4 +288,37 @@ func (m *Manager) readManualRepositoryRecord(ctx context.Context, q registration
 		return registrationOriginRecord{}, ErrJournal
 	}
 	return want, nil
+}
+
+// RecordedRemoval returns the first verified native removal observation. It is
+// historical and makes no statement about registrations created afterward.
+func (h *StockRepositoryHandoff) RecordedRemoval(ctx context.Context) (StockRepositoryHandoffView, error) {
+	var view StockRepositoryHandoffView
+	p := h.plan
+	db, err := h.manager.journal.openOverviewRead()
+	if err != nil {
+		return view, err
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return view, err
+	}
+	defer tx.Rollback()
+	if _, err := h.manager.readManualRepositoryRecord(ctx, tx, p, true); err != nil {
+		return view, err
+	}
+	var raw []byte
+	err = tx.QueryRowContext(ctx, `SELECT observation_json FROM audit
+		WHERE request_id=? AND kind=? AND length(observation_json)<=4096 ORDER BY sequence LIMIT 1`, p.id(), manualRepositoryRemoved).Scan(&raw)
+	if err != nil || json.Unmarshal(raw, &view) != nil || !bytes.Equal(encoded(view), raw) ||
+		view.Status != "verified_native_removal" || view.LinkID != p.id() || view.RepositoryID != p.RepositoryID ||
+		view.Owner != p.Scope.Owner || view.Name != p.Scope.Name || view.GitHubID != p.Scope.GitHubID ||
+		view.GitHubOwnerID != p.Scope.GitHubOwnerID || view.ForgeEndpoint != p.Scope.ForgeEndpoint ||
+		view.CredentialID != p.Scope.CredentialID || view.CredentialName != p.Scope.CredentialName ||
+		!view.CredentialUpdatedAt.Equal(p.CredentialUpdatedAt) || view.ObservedAt.IsZero() ||
+		tx.Commit() != nil || !h.manager.journal.overviewReadPathMatches() {
+		return StockRepositoryHandoffView{}, ErrStockRepositoryHandoff
+	}
+	return view, nil
 }

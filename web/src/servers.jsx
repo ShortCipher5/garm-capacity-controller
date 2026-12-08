@@ -178,7 +178,7 @@ export function ServerCard({ host, readUsage, onManage, follow, onFollow, active
       <div className="host-heading">
         <div className="host-icon" aria-hidden="true">▤</div>
         <div>
-          <h3>{host.id}</h3>
+          <h3>{host.id}{host.metadata?.label ? ` · ${host.metadata.label}` : ""}</h3>
           <span className="muted">Configured mode: {host.mode}</span>
         </div>
         <span className={`pill ${host.new_claims_paused ? "amber" : "green"}`}>
@@ -193,6 +193,12 @@ export function ServerCard({ host, readUsage, onManage, follow, onFollow, active
       <p className="muted">Backend binding: {bound
         ? "Authenticated daemon observed"
         : (host.backend_binding_status === "legacy_scope_import_required" ? "Qualified scope import required" : "Unbound")}</p>
+      {host.metadata && (host.metadata.notes || host.metadata.eligible_groups?.length > 0) && (
+        <div className="host-metadata" aria-label="Server operator metadata">
+          {host.metadata.notes && <p className="muted">Operator notes: {host.metadata.notes}</p>}
+          {host.metadata.eligible_groups?.length > 0 && <p className="muted">Eligible groups: <code>{host.metadata.eligible_groups.join(", ")}</code></p>}
+        </div>
+      )}
       {onManage && <a href="#management" onClick={() => onManage(host.id)}>Manage {host.id} in Ledger policy management</a>}
       {host.mode === "draining" && <p className="drain-warning">Drain requested. Existing runners may still receive jobs. {drain ? `${drain.tracked} tracked allocation(s) still charged.` : "Allocation status unavailable."} <a href="#lifecycle">Inspect retirement blockers</a>.</p>}
       <Usage allocation={host} />
@@ -445,7 +451,7 @@ function EnrollmentAction({result,busy,managementEnabled,enrolling,existingHosts
     : <button className="quiet" type="button" disabled={busy || !managementEnabled} onClick={onOpen}>Enroll this host</button>;
 }
 
-export function Servers({ data, readOnboarding, readUsage, refresh, readOverheadRefresh, readNativeEnrollment }) {
+export function Servers({ data, readOnboarding, readUsage, readHostLifecycle, refresh, readOverheadRefresh, readNativeEnrollment }) {
   const [followingHost, setFollowingHost] = useState("");
   const activeFollow = useRef(undefined);
   useEffect(() => {
@@ -589,7 +595,7 @@ export function Servers({ data, readOnboarding, readUsage, refresh, readOverhead
         )}
         {message && <p role="status">{message}</p>}
       </div>
-      <Management data={data} refresh={refresh} hostRequest={policyTarget} />
+      <Management data={data} refresh={refresh} hostRequest={policyTarget} readHostLifecycle={readHostLifecycle} />
       {data.hosts.length === 0 ? (
         <p className="empty">No hosts configured in this ledger.</p>
       ) : (

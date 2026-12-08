@@ -98,6 +98,47 @@ type RepositoryOriginCapabilities struct {
 	AtomicRequestKeyedAck          bool   `json:"atomic_request_keyed_ack"`
 	ImmutableGitHubIdentityBinding bool   `json:"immutable_github_identity_binding"`
 	DormantDefault                 bool   `json:"dormant_default"`
+	RepositoryRemoval              bool   `json:"repository_removal,omitempty"`
+}
+
+// ProbeOriginCapabilities verifies the upstream server implements
+// garm-repository-origin/v1 and returns its advertised capability flags.
+func (c *RepositoryOriginClient) ProbeOriginCapabilities(ctx context.Context) (RepositoryOriginCapabilities, error) {
+	var empty RepositoryOriginCapabilities
+	if c == nil || ctx == nil || ctx.Err() != nil {
+		return empty, ErrOriginAmbiguous
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint+repositoryOriginCapabilitiesPath, nil)
+	if err != nil {
+		return empty, ErrOriginAmbiguous
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return empty, ErrOriginAmbiguous
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
+		return empty, ErrOriginCapabilityUnsupported
+	}
+	if resp.StatusCode != http.StatusOK {
+		return empty, ErrOriginAmbiguous
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, repositoryOriginMaxBody+1))
+	if err != nil || len(body) == 0 || len(body) > repositoryOriginMaxBody {
+		return empty, ErrOriginAmbiguous
+	}
+	var caps RepositoryOriginCapabilities
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&caps) != nil || dec.Decode(new(any)) != io.EOF {
+		return empty, ErrOriginCapabilityUnsupported
+	}
+	if caps.Protocol != RepositoryOriginProtocol || !caps.AtomicRequestKeyedAck ||
+		!caps.ImmutableGitHubIdentityBinding || !caps.DormantDefault {
+		return empty, ErrOriginCapabilityUnsupported
+	}
+	return caps, nil
 }
 
 // ProbeOriginCapability verifies that the upstream server explicitly implements
@@ -105,40 +146,8 @@ type RepositoryOriginCapabilities struct {
 // identity binding, and dormant default. Stock GARM v0.2.2 returns 404/405 and
 // fails closed with ErrOriginCapabilityUnsupported.
 func (c *RepositoryOriginClient) ProbeOriginCapability(ctx context.Context) error {
-	if c == nil || ctx == nil || ctx.Err() != nil {
-		return ErrOriginAmbiguous
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint+repositoryOriginCapabilitiesPath, nil)
-	if err != nil {
-		return ErrOriginAmbiguous
-	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return ErrOriginAmbiguous
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
-		return ErrOriginCapabilityUnsupported
-	}
-	if resp.StatusCode != http.StatusOK {
-		return ErrOriginAmbiguous
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, repositoryOriginMaxBody+1))
-	if err != nil || len(body) == 0 || len(body) > repositoryOriginMaxBody {
-		return ErrOriginAmbiguous
-	}
-	var caps RepositoryOriginCapabilities
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.DisallowUnknownFields()
-	if dec.Decode(&caps) != nil || dec.Decode(new(any)) != io.EOF {
-		return ErrOriginCapabilityUnsupported
-	}
-	if caps.Protocol != RepositoryOriginProtocol || !caps.AtomicRequestKeyedAck ||
-		!caps.ImmutableGitHubIdentityBinding || !caps.DormantDefault {
-		return ErrOriginCapabilityUnsupported
-	}
-	return nil
+	_, err := c.ProbeOriginCapabilities(ctx)
+	return err
 }
 
 type RepositoryOriginRequest struct {
@@ -333,4 +342,83 @@ func (c *RepositoryOriginClient) ReadExactRepository(ctx context.Context, uuid s
 		return empty, ErrOriginAmbiguous
 	}
 	return ack, nil
+}
+
+// RepositoryRemovalRequest requests explicit removal of a GARM repository
+// registration only (never deleting the GitHub repository). It requires a
+// compatible garm-repository-origin/v1 server advertising repository_removal.
+type RepositoryRemovalRequest struct {
+	RequestID    string `json:"request_id"`
+	RepositoryID string `json:"repository_id"`
+	Reason       string `json:"reason"`
+}
+
+func (r RepositoryRemovalRequest) Valid() bool {
+	return validOriginUUID(r.RequestID) && validOriginUUID(r.RepositoryID) &&
+		strings.TrimSpace(r.Reason) != "" && len(r.Reason) <= 256
+}
+
+type RepositoryRemovalReceipt struct {
+	Protocol                  string `json:"protocol"`
+	RequestID                 string `json:"request_id"`
+	RepositoryID              string `json:"repository_id"`
+	Removed                   bool   `json:"removed"`
+	GitHubRepositoryUntouched bool   `json:"github_repository_untouched"`
+}
+
+func (r RepositoryRemovalReceipt) Matches(req RepositoryRemovalRequest) bool {
+	return r.Protocol == RepositoryOriginProtocol &&
+		r.RequestID == req.RequestID &&
+		r.RepositoryID == req.RepositoryID &&
+		r.Removed && r.GitHubRepositoryUntouched
+}
+
+// RemoveRepositoryOrigin removes a GARM repository registration ONLY on a
+// compatible garm-repository-origin/v1 endpoint advertising repository_removal.
+// Stock GARM v0.2.2 fails closed with ErrOriginCapabilityUnsupported. Never
+// falls back to stock DELETE /api/v1/repositories and never deletes GitHub repos.
+func (c *RepositoryOriginClient) RemoveRepositoryOrigin(ctx context.Context, req RepositoryRemovalRequest) (RepositoryRemovalReceipt, error) {
+	var empty RepositoryRemovalReceipt
+	if c == nil || ctx == nil || ctx.Err() != nil || !req.Valid() {
+		return empty, ErrOriginAmbiguous
+	}
+	caps, err := c.ProbeOriginCapabilities(ctx)
+	if err != nil {
+		return empty, err
+	}
+	if !caps.RepositoryRemoval {
+		return empty, ErrOriginCapabilityUnsupported
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.endpoint+repositoryOriginExactPathPrefix+req.RepositoryID, nil)
+	if err != nil {
+		return empty, ErrOriginAmbiguous
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+c.token)
+	httpReq.Header.Set("X-Garm-Origin-Request-ID", req.RequestID)
+	httpReq.Header.Set("X-Garm-Origin-Reason", req.Reason)
+	resp, err := c.client.Do(httpReq)
+	if err != nil {
+		return empty, ErrOriginAmbiguous
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return empty, ErrOriginCapabilityUnsupported
+	case http.StatusConflict, http.StatusUnprocessableEntity:
+		return empty, ErrOriginConflict
+	case http.StatusOK:
+	default:
+		return empty, ErrOriginAmbiguous
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, repositoryOriginMaxBody+1))
+	if err != nil || len(raw) == 0 || len(raw) > repositoryOriginMaxBody {
+		return empty, ErrOriginAmbiguous
+	}
+	var receipt RepositoryRemovalReceipt
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&receipt) != nil || dec.Decode(new(any)) != io.EOF || !receipt.Matches(req) {
+		return empty, ErrOriginAmbiguous
+	}
+	return receipt, nil
 }

@@ -280,7 +280,10 @@ test("discovery-only Garm snapshot shows summaries and removes a pending edit re
   // Real collection discovery adds only display search/filter, not editing.
   await expect(section.locator("input")).toHaveCount(1);
   await expect(section.getByLabel("Search pools inventory", { exact: true })).toHaveAttribute("type", "search");
-  await expect(section.locator("select")).toHaveCount(2);
+  const lifecycle = section.getByRole("region", { name: "Repository lifecycle and safe removal" });
+  await expect(lifecycle.getByRole("combobox", { name: "Repository", exact: true })).toBeVisible();
+  await expect(lifecycle.getByRole("button", { name: "Inspect repository lifecycle" })).toBeEnabled();
+  await expect(section.locator("select")).toHaveCount(3);
   await expect(section.getByLabel("Filter pools provider", { exact: true })).toBeVisible();
   await expect(section.getByLabel("Existing entity", { exact: true })).toBeDisabled();
   await expect(section.getByRole("button", { name: "View existing pools" })).toBeDisabled();
@@ -291,13 +294,60 @@ test("discovery-only Garm snapshot shows summaries and removes a pending edit re
   // Real collection discovery adds only display search/filter, not editing.
   await expect(section.locator("input")).toHaveCount(1);
   await expect(section.getByLabel("Search pools inventory", { exact: true })).toHaveAttribute("type", "search");
-  await expect(section.locator("select")).toHaveCount(2);
+  await expect(lifecycle.getByRole("combobox", { name: "Repository", exact: true })).toBeVisible();
+  await expect(section.locator("select")).toHaveCount(3);
   await expect(section.getByLabel("Filter pools provider", { exact: true })).toBeVisible();
   await expect(section.getByLabel("Existing entity", { exact: true })).toBeDisabled();
   await expect(section.getByRole("button", { name: "View existing pools" })).toBeDisabled();
   expect(writes).toHaveLength(0);
 });
 
+
+test("verified stock policy can record and withdraw a disabled host link before runtime mapping", async ({ page }) => {
+  await connect(page);
+  await page.getByRole("button", { name: "Load Garm settings" }).click();
+  const lifecycle = page.getByRole("region", { name: "Repository lifecycle and safe removal" });
+  const repo = await lifecycle.getByRole("combobox", { name: "Repository", exact: true }).inputValue();
+  const pool = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const host = "host-a";
+  let intent = "unrecorded";
+  await page.route(`**/admin/api/v1/garm/repository-lifecycle/${repo}`, route => route.fulfill({json:{
+    repository_id:repo,policy_revision:3,management_enabled:true,in_broker_policy:false,
+    pools:[],groups:[],active_reservations:0,unknown_reservations:0,inventory_count:0,
+    stock_handoff:{status:"linked_verified_native_registration",pool_id:pool,provider:"capacity",host_id:host,
+      dormant_link_ready:intent==="unrecorded",dormant_revision:intent==="linked"?29:undefined,policy_link_ready:false},
+  }}));
+  const writes=[];
+  await page.route("**/admin/api/v1/garm/repository-link-policy", route => {
+    writes.push(route.request().postDataJSON());
+    intent="linked";
+    return route.fulfill({json:{repository_id:repo,pool_id:pool,host_id:host,revision:29,state:"linked"}});
+  });
+  await page.route("**/admin/api/v1/garm/repository-unlink", route => {
+    writes.push(route.request().postDataJSON());
+    intent="withdrawn";
+    return route.fulfill({json:{repository_id:repo,dormant_revision:29,unlinked:true}});
+  });
+  await lifecycle.getByRole("button", {name:"Inspect repository lifecycle"}).click();
+  await expect(lifecycle).toContainText("Assigned host host-a");
+  await expect(lifecycle.getByRole("button", {name:"Link verified pool to capacity policy"})).toHaveCount(0);
+  await lifecycle.getByRole("button", {name:"Record inactive pool link"}).click();
+  const confirm = lifecycle.getByRole("form", {name:"Confirm repository lifecycle action"});
+  await confirm.getByLabel("Audit reason").fill("reviewed disabled assignment");
+  await confirm.getByLabel("Management write token").fill("c".repeat(64));
+  await confirm.getByRole("button", {name:"Apply reviewed action"}).click();
+  await expect(lifecycle).toContainText("Recorded inactive pool");
+  await expect(lifecycle.getByRole("button", {name:"Verify native GARM removal"})).toHaveCount(0);
+  await lifecycle.getByRole("button", {name:"Withdraw inactive pool link"}).click();
+  await confirm.getByLabel("Audit reason").fill("withdraw staged assignment");
+  await confirm.getByLabel("Management write token").fill("c".repeat(64));
+  await confirm.getByRole("button", {name:"Apply reviewed action"}).click();
+  await expect(lifecycle.getByRole("button", {name:"Verify native GARM removal"})).toBeVisible();
+  expect(writes).toEqual([
+    {revision:3,repository_id:repo,pool_id:pool,host_id:host,reason:"reviewed disabled assignment",stage_only:true},
+    {revision:3,repository_id:repo,reason:"withdraw staged assignment",dormant_revision:29},
+  ]);
+});
 
 test("ambiguous committed Garm write remains blocked after refresh and reconnect", async ({ page }) => {
   await connect(page);

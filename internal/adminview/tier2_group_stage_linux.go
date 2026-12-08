@@ -48,7 +48,7 @@ type tier2DormantGroupControl struct {
 // readReceipt must use local durable history, never a current-revision guess
 // or any stock call. Neither callback may trust a browser-supplied subject.
 func (h *Handler) ConfigureReviewedTier2DormantGroup(scope GuidedDormantLinkageScope, resolve tier2DormantGroupReviewer, readReceipt tier2DormantGroupReceiptReader) error {
-	if h == nil || !h.management || !h.guidedOnboarding || h.garmWrites || h.tier2DormantGroup != nil ||
+	if h == nil || !h.management || !h.guidedOnboarding || (h.garmWrites && h.stockRepositoryHandoff == nil) || h.tier2DormantGroup != nil ||
 		!scope.Valid() || resolve == nil || readReceipt == nil {
 		return ErrConfiguration
 	}
@@ -204,7 +204,7 @@ func groupStageResponse(s *tier2DormantGroupControl, in admission.Tier2DormantGr
 
 func (h *Handler) serveReviewedTier2DormantGroup(w http.ResponseWriter, r *http.Request) {
 	s := h.tier2DormantGroup
-	if s == nil || !h.management || !h.guidedOnboarding || h.garmWrites {
+	if s == nil || !h.management || !h.guidedOnboarding || (h.garmWrites && h.stockRepositoryHandoff == nil) {
 		tier2LinkError(w, 404, "unavailable")
 		return
 	}

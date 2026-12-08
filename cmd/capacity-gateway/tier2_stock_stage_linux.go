@@ -29,6 +29,11 @@ type tier2StockDormantGroupConfig struct {
 	Actor        string `json:"management_actor"`
 }
 
+type tier2StockSettingsWriter struct {
+	TokenFile string               `json:"token_file"`
+	TLS       securefiles.TLSFiles `json:"tls"`
+}
+
 type tier2StockStageConfiguration struct {
 	TargetID         string                                    `json:"target_id"`
 	HostID           string                                    `json:"host_id"`
@@ -42,6 +47,7 @@ type tier2StockStageConfiguration struct {
 	ServerLeafSHA256 string                                    `json:"server_leaf_sha256"`
 	DormantGroup     *tier2StockDormantGroupConfig             `json:"dormant_group,omitempty"`
 	ManualHandoff    *garmmanagement.StockRepositoryHandoffPin `json:"manual_repository_handoff,omitempty"`
+	SettingsWriter   *tier2StockSettingsWriter                 `json:"settings_writer,omitempty"`
 }
 
 func tier2StockStagePin(a *adminConfiguration) (admission.Tier2StockStageTargetPin, bool) {
@@ -52,7 +58,7 @@ func tier2StockStagePin(a *adminConfiguration) (admission.Tier2StockStageTargetP
 	c := a.Tier2StockStage
 	r := a.GarmManagement
 	o := a.IncusOnboarding
-	if !a.EnableExperimentalManagement || a.ManagementTokenFile == "" || a.EnableExperimentalGarmManagement || !a.EnableIncusSetup ||
+	if !a.EnableExperimentalManagement || a.ManagementTokenFile == "" || !a.EnableIncusSetup ||
 		!a.EnableExperimentalOnboardingProbes || o == nil || !o.GuidedEnrollment || a.IncusSetup == nil ||
 		r == nil || r.DiscoveryOnly || r.ManagedSupervisor || r.ExperimentalConditionalSettings ||
 		r.Endpoint == "" || r.TokenFile == "" || r.Journal == "" || !canonicalTier2StageHex(r.JournalLineage) ||
@@ -62,6 +68,12 @@ func tier2StockStagePin(a *adminConfiguration) (admission.Tier2StockStageTargetP
 		!admission.ValidOnboardingProfileID(c.TargetID) || !tier2StockForgeLabel(c.ForgeEndpoint) ||
 		!canonicalTier2StageHex(c.ServerLeafSHA256) || c.WriterTokenFile == "" || c.WriterTokenFile == r.TokenFile ||
 		c.WriterTLS.Key == "" || c.WriterTLS.Key == r.TLS.Key {
+		return empty, false
+	}
+	if a.EnableExperimentalGarmManagement != (c.SettingsWriter != nil) ||
+		(c.SettingsWriter != nil && (c.ManualHandoff == nil || !r.ExclusiveSettingsWriter || !r.QualifiedAdmissionRouting ||
+			len(r.RepositoryIDs) != 1 || len(r.PoolIDs) != 1 || c.SettingsWriter.TokenFile == "" ||
+			c.SettingsWriter.TLS.Key == "" || c.SettingsWriter.TLS.Key == r.TLS.Key || c.SettingsWriter.TLS.Key == c.WriterTLS.Key)) {
 		return empty, false
 	}
 	if c.ManualHandoff == nil {

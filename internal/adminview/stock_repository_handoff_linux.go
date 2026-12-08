@@ -23,17 +23,19 @@ const stockRepositoryHandoffPath = "/admin/api/v1/incus-setup/repository-handoff
 type stockRepositoryHandoffControl struct {
 	target  string
 	handoff *garmmanagement.StockRepositoryHandoff
+	stager  *garmmanagement.ReviewedTier2StockStager
+	pin     admission.Tier2StockStageTargetPin
 	mu      sync.Mutex
 	token   string
 	expires time.Time
 }
 
-func (h *Handler) ConfigureStockRepositoryHandoff(target string, handoff *garmmanagement.StockRepositoryHandoff) error {
+func (h *Handler) ConfigureStockRepositoryHandoff(target string, pin admission.Tier2StockStageTargetPin, handoff *garmmanagement.StockRepositoryHandoff, stager *garmmanagement.ReviewedTier2StockStager) error {
 	if h == nil || !h.management || !h.guidedOnboarding || h.stockRepositoryHandoff != nil ||
-		!admission.ValidOnboardingProfileID(target) || handoff == nil {
+		!admission.ValidOnboardingProfileID(target) || !pin.Valid() || handoff == nil || stager == nil {
 		return ErrConfiguration
 	}
-	h.stockRepositoryHandoff = &stockRepositoryHandoffControl{target: target, handoff: handoff}
+	h.stockRepositoryHandoff = &stockRepositoryHandoffControl{target: target, handoff: handoff, stager: stager, pin: pin}
 	return nil
 }
 
