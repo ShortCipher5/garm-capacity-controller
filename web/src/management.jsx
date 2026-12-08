@@ -62,7 +62,9 @@ export function Management({ data, refresh, hostRequest, readHostLifecycle }) {
   const choices = action.startsWith("pool_") ? data.pools : data.hosts;
   const selected = action === "global_budget" ? data.global : choices.find((v) => v.id === target);
   const current = lifecycle?.host_id===target && lifecycle.policy_revision===data.policy_revision ? lifecycle : null;
-  const blockers = action === "host_mode" ? current?.activation_blockers || activationBlockers(selected, data) : [];
+  const reportedBlockers = current?.activation_blockers?.map(blocker => blocker === "No ledger pool includes this server."
+    ? "No ledger pool is configured to place runners here." : blocker);
+  const blockers = action === "host_mode" ? reportedBlockers || activationBlockers(selected, data) : [];
   const retireBlockers = action === "host_decommission" ? current?.decommission_blockers || [lifecycleMessage || "Verified server lifecycle is required."] : [];
   const activationUnavailable = review?.mode === "enabled" && blockers.length > 0;
   const budgetAction = action.endsWith("_budget");
