@@ -236,8 +236,8 @@ func TestDetachStoppedHostFromOrdinaryPoolPreservesRemainingMember(t *testing.T)
 	store, err := OpenSQLite(filepath.Join(t.TempDir(), "ledger.db"), Config{
 		Global: capacity,
 		Hosts: map[string]Host{
-			"srv-1": {Budget: capacity, Mode: "draining"},
-			"srv-2": {Budget: capacity, Mode: "disabled"},
+			"srv-1": {Budget: capacity, Mode: "draining", ObservedAt: now},
+			"srv-2": {Budget: capacity, Mode: "disabled", ObservedAt: now},
 		},
 		Pools:             map[string]Pool{"ordinary-pool": {Budget: capacity, Hosts: []string{"srv-1", "srv-2"}}},
 		MaxObservationAge: time.Minute,
