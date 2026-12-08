@@ -41,15 +41,34 @@ func newTier2ZFSReceiptSource(entry incusSetupEntry, id string, target incussetu
 	}
 	policy := incussetup.Tier2StorageProbePolicy{ReceiptSHA256: entry.ZFSProbeReceiptSHA256}
 	hostSHA, ok := target.Tier2StorageProbeHostSHA256(id)
-	// The existing bridge path owns its own authenticated SSH inspect. Do
-	// not perform two unpaired inspections or degrade the bridge workflow.
 	if !ok || entry.StoragePreflightDriver != "zfs" || !policy.Valid() ||
-		entry.BridgeEvidence != nil || entry.BridgeApplyConfigFile != "" ||
 		len(entry.ZFSProbeReceiptFile) > 4096 || !filepath.IsAbs(entry.ZFSProbeReceiptFile) ||
 		filepath.Clean(entry.ZFSProbeReceiptFile) != entry.ZFSProbeReceiptFile || entry.ZFSProbeReceiptFile == "/" {
 		return nil, adminview.ErrConfiguration
 	}
 	return &tier2ZFSReceiptSource{path: entry.ZFSProbeReceiptFile, targetID: id, hostSHA: hostSHA, policy: policy}, nil
+}
+
+func (s tier2ZFSReceiptSource) observe(ctx context.Context, fixed func(context.Context, incussetup.Tier2StorageProbePolicy, func(context.Context) bool) incussetup.Tier2StorageProbeEvidence) incussetup.Tier2StorageProbeEvidence {
+	var empty incussetup.Tier2StorageProbeEvidence
+	expiry, ok := s.current(time.Now())
+	if !ok || ctx.Err() != nil {
+		return empty
+	}
+	bounded, cancel := context.WithDeadline(ctx, expiry)
+	defer cancel()
+	guard := func(check context.Context) bool {
+		if check.Err() != nil {
+			return false
+		}
+		current, found := s.current(time.Now())
+		return found && current.Equal(expiry) && check.Err() == nil
+	}
+	evidence := fixed(bounded, s.policy, guard)
+	if !guard(bounded) {
+		return empty
+	}
+	return evidence
 }
 
 func (s tier2ZFSReceiptSource) current(now time.Time) (time.Time, bool) {

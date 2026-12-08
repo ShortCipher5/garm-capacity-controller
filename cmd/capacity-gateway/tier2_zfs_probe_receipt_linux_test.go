@@ -57,7 +57,7 @@ func tier2ZFSLocalReceiptFixture(t *testing.T) (incusSetupEntry, incussetup.Targ
 	return write(receipt), tgt, receipt, write
 }
 
-func TestTier2ZFSProbeReceiptRequiresExactPrivateTargetAndNoBridgeConflict(t *testing.T) {
+func TestTier2ZFSProbeReceiptRequiresExactPrivateTarget(t *testing.T) {
 	entry, target, receipt, write := tier2ZFSLocalReceiptFixture(t)
 	source, err := newTier2ZFSReceiptSource(entry, "server1", target)
 	if err != nil || source == nil {
@@ -70,8 +70,6 @@ func TestTier2ZFSProbeReceiptRequiresExactPrivateTargetAndNoBridgeConflict(t *te
 		func(e *incusSetupEntry) { e.StoragePreflightDriver = "dir" },
 		func(e *incusSetupEntry) { e.ZFSProbeReceiptSHA256 = strings.Repeat("0", 64) },
 		func(e *incusSetupEntry) { e.ZFSProbeReceiptFile = "relative" },
-		func(e *incusSetupEntry) { e.BridgeEvidence = &incusSetupBridgeEvidence{} },
-		func(e *incusSetupEntry) { e.BridgeApplyConfigFile = "/private/other" },
 	} {
 		bad := entry
 		mutate(&bad)
@@ -119,6 +117,34 @@ func TestTier2ZFSProbeReceiptRequiresExactPrivateTargetAndNoBridgeConflict(t *te
 	}
 	if _, ok := alias.current(time.Now()); ok {
 		t.Fatal("symlink receipt mirror accepted")
+	}
+}
+
+func TestTier2ZFSProbeCanFollowPrerequisiteReviewAndWithholdsWithdrawnEvidence(t *testing.T) {
+	entry, target, _, _ := tier2ZFSLocalReceiptFixture(t)
+	entry.BridgeEvidence = &incusSetupBridgeEvidence{}
+	source, err := newTier2ZFSReceiptSource(entry, "server1", target)
+	if err != nil || source == nil {
+		t.Fatalf("passive probe cannot compose with bridge review: %v", err)
+	}
+	evidence := incussetup.Tier2StorageProbeEvidence{Tools: "present", Module: "loaded", Imported: "unavailable", Importables: "not_observed"}
+	fixed := func(ctx context.Context, policy incussetup.Tier2StorageProbePolicy, allow func(context.Context) bool) incussetup.Tier2StorageProbeEvidence {
+		if !allow(ctx) || policy.ReceiptSHA256 != entry.ZFSProbeReceiptSHA256 {
+			t.Fatal("probe lost current receipt scope")
+		}
+		return evidence
+	}
+	if got := source.observe(t.Context(), fixed); got != evidence {
+		t.Fatalf("current passive evidence lost: %+v", got)
+	}
+	if got := source.observe(t.Context(), func(ctx context.Context, policy incussetup.Tier2StorageProbePolicy, allow func(context.Context) bool) incussetup.Tier2StorageProbeEvidence {
+		response := fixed(ctx, policy, allow)
+		if err := os.Remove(entry.ZFSProbeReceiptFile); err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}); got != (incussetup.Tier2StorageProbeEvidence{}) {
+		t.Fatalf("withdrawn passive evidence published: %+v", got)
 	}
 }
 

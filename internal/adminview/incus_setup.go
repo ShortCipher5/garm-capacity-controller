@@ -50,6 +50,9 @@ type IncusSetupTarget struct {
 	// InspectStorage owns the same initial authenticated report and the
 	// bounded optional passive follow-up; never run after another inspection.
 	InspectStorage func(context.Context) (incussetup.Report, incussetup.Tier2StorageProbeEvidence, error)
+	// ObserveStorage is the passive follow-up to an existing authenticated
+	// bridge inspection. It never grants storage or prerequisite authority.
+	ObserveStorage func(context.Context, incussetup.Report) incussetup.Tier2StorageProbeEvidence
 	// InspectStoragePlan is an optional commissioned authoritative read-only
 	// storage witness path ONLY for sites where a safe active-only no-load
 	// source is supported. Never falls back to stock dir or mutates storage.
@@ -107,6 +110,7 @@ func (h *Handler) SetIncusSetup(targets map[string]IncusSetupTarget, token strin
 	for id, t := range targets {
 		if !admission.ValidOnboardingProfileID(id) || !t.Target.Valid() || t.Execute == nil || !validIncusSetupStoragePreflight(t.StoragePreflightDriver) ||
 			(t.InspectStorage != nil && (t.StoragePreflightDriver != "zfs" || t.InspectStoragePlan != nil || t.Inspect != nil || t.Bridge != nil)) ||
+			(t.ObserveStorage != nil && (t.StoragePreflightDriver != "zfs" || t.Inspect == nil || t.InspectStorage != nil || t.InspectStoragePlan != nil || t.ObserveStoragePlan != nil)) ||
 			(t.InspectStoragePlan != nil && (t.StoragePreflightDriver != "zfs" || t.InspectStorage != nil || t.Inspect != nil || t.Bridge != nil)) ||
 			(t.ObserveStoragePlan != nil && (t.StoragePreflightDriver != "zfs" || t.Inspect == nil || t.InspectStorage != nil || t.InspectStoragePlan != nil)) ||
 			(t.Bridge != nil && (t.Inspect == nil || t.Bridge.TargetID() != id)) ||
@@ -326,6 +330,11 @@ func (h *Handler) serveIncusSetup(w http.ResponseWriter, r *http.Request) {
 			if err == nil {
 				storagePlan = &plan
 			}
+		}
+		if t.ObserveStorage != nil {
+			storageCtx, stopStorage := context.WithTimeout(ctx, time.Second)
+			passive = t.ObserveStorage(storageCtx, result)
+			stopStorage()
 		}
 		preflight := projectIncusSetupPreflightWithPlan(ctx, q.ID, t, result, passive, storagePlan)
 		// An inspection can diagnose a held host but cannot hand off a
