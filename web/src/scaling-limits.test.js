@@ -69,8 +69,20 @@ test("ScalingLimitsSummary displays desired controller policy vs effective upstr
             over_limit_new_placements_stopped: true,
             size_profile: "linux-small",
             size_profile_sequence: 4,
+            upstream_state: "observed",
             upstream_garm: { source: "upstream_garm", enabled: true, max_runners: 5, min_idle_runners: 1, priority: 100 },
             upstream_differs_from_controller: true,
+          }, {
+            pool_id: "conflicting-pool",
+            upstream_state: "ownership_conflict",
+            placement_hold: "upstream_pool_ownership_conflict",
+          }, {
+            pool_id: "unobserved-pool",
+            upstream_state: "not_observed",
+          }, {
+            pool_id: "held-pool",
+            upstream_state: "observed",
+            placement_hold: "future_hold",
           }],
         }],
         groups: [{
@@ -90,6 +102,10 @@ test("ScalingLimitsSummary displays desired controller policy vs effective upstr
     assert.match(html, /max=5, min_idle=1, priority=100, enabled/);
     assert.match(html, /Size profile: <code>linux-small<\/code> \(rev 4\)/);
     assert.match(html, /Partial attribution/);
+    assert.match(html, /pill amber">GARM pool ownership conflict/);
+    assert.match(html, /pill amber">Upstream settings unverified/);
+    assert.match(html, /pill amber">Placement held/);
+    assert.doesNotMatch(html, /Within controller cap/);
     assert.match(html, /charged runners have unresolved repository ownership/);
   } finally {
     await server.close();

@@ -560,21 +560,43 @@ export class ReadSession {
   }
   async repositoryLifecycle(repositoryID, { signal } = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
-    return fetchRepositoryLifecycle(this.#token, repositoryID, { signal, fetcher: this.fetcher });
+    const generation = this.#generation;
+    try {
+      const view = await fetchRepositoryLifecycle(this.#token, repositoryID, { signal, fetcher: this.fetcher });
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      if (view?.repository_id !== repositoryID || !Number.isSafeInteger(view.policy_revision) ||
+          !Array.isArray(view.unlink_blockers)) {
+        throw new Error("Unexpected repository lifecycle response.");
+      }
+      return view;
+    } catch (error) {
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      throw error;
+    }
   }
   async scalingSummary({ signal } = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
-    const response = await this.fetcher("/admin/api/v1/scaling-summary", {
-      method: "GET",
-      headers: { Authorization: `Bearer ${this.#token}`, Accept: "application/json" },
-      credentials: "omit",
-      cache: "no-store",
-      redirect: "error",
-      signal,
-    });
-    if (response.status === 401) { this.disconnect(); throw new SessionEnded("Read authorization ended. Reconnect to the admin service."); }
-    if (!response.ok) throw new Error("Scaling and limit summary is unavailable.");
-    return response.json();
+    const generation = this.#generation;
+    try {
+      const response = await this.fetcher("/admin/api/v1/scaling-summary", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${this.#token}`, Accept: "application/json" },
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "error",
+        signal,
+      });
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      if (response.status === 401) throw new SessionEnded("Read authorization ended. Reconnect to the admin service.");
+      if (!response.ok) throw new Error("Scaling and limit summary is unavailable.");
+      const view = await response.json();
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      return view;
+    } catch (error) {
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      if (error instanceof SessionEnded) this.disconnect();
+      throw error;
+    }
   }
   async disabledPoolStageSnapshot({signal} = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();

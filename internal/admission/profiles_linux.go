@@ -227,86 +227,95 @@ func (s *SQLiteStore) ProfileDelete(ctx context.Context, name string) error {
 func (s *SQLiteStore) Profiles(ctx context.Context) ([]Profile, error) {
 	var result []Profile
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-		retiredByName := map[string]struct {
-			at     time.Time
-			reason string
-		}{}
-		if installed, err := profileRetirementsInstalled(tx); err != nil {
-			return err
-		} else if installed {
-			rRows, err := tx.Query("SELECT name,retired_at,reason FROM profile_retirements")
-			if err != nil {
-				return err
-			}
-			for rRows.Next() {
-				var name, atStr, reason string
-				if err := rRows.Scan(&name, &atStr, &reason); err != nil {
-					rRows.Close()
-					return err
-				}
-				parsed, err := time.Parse(time.RFC3339Nano, atStr)
-				if err != nil || parsed.IsZero() {
-					rRows.Close()
-					return ErrProfile
-				}
-				retiredByName[name] = struct {
-					at     time.Time
-					reason string
-				}{at: parsed, reason: reason}
-			}
-			if err := rRows.Err(); err != nil {
-				rRows.Close()
-				return err
-			}
-			_ = rRows.Close()
-		}
-
-		refPools := map[string][]string{}
 		mappings, err := sqliteBrokerPoolProfiles(tx)
 		if err != nil {
 			return err
 		}
-		for poolID, mapping := range mappings {
-			refPools[mapping.SizeProfile] = append(refPools[mapping.SizeProfile], poolID)
-		}
-		for k := range refPools {
-			sort.Strings(refPools[k])
-		}
-
-		rows, err := tx.Query("SELECT name,cpu,ram,disk,created_at,updated_at FROM profiles ORDER BY name")
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var profile Profile
-			var created, updated string
-			if err := rows.Scan(&profile.Name, &profile.CPUMillis, &profile.RAMMiB, &profile.DiskMiB, &created, &updated); err != nil {
-				return err
-			}
-			if profile.CreatedAt, err = time.Parse(time.RFC3339Nano, created); err != nil {
-				return errors.New("invalid stored profile")
-			}
-			if profile.UpdatedAt, err = time.Parse(time.RFC3339Nano, updated); err != nil {
-				return errors.New("invalid stored profile")
-			}
-			if !profileName(profile.Name) || profile.CPUMillis <= 0 || profile.CPUMillis%1000 != 0 || profile.RAMMiB <= 0 || profile.DiskMiB < 0 {
-				return errors.New("invalid stored profile")
-			}
-			if r, ok := retiredByName[profile.Name]; ok {
-				atCopy := r.at
-				profile.Retired = true
-				profile.RetiredAt = &atCopy
-				profile.RetiredReason = r.reason
-			}
-			if pools := refPools[profile.Name]; len(pools) > 0 {
-				profile.ReferencingPools = pools
-			}
-			result = append(result, profile)
-		}
-		return rows.Err()
+		result, err = readProfilesTx(tx, mappings)
+		return err
 	})
 	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func readProfilesTx(tx *sql.Tx, mappings map[string]BrokerPoolProfile) ([]Profile, error) {
+	var result []Profile
+	retiredByName := map[string]struct {
+		at     time.Time
+		reason string
+	}{}
+	if installed, err := profileRetirementsInstalled(tx); err != nil {
+		return nil, err
+	} else if installed {
+		rRows, err := tx.Query("SELECT name,retired_at,reason FROM profile_retirements")
+		if err != nil {
+			return nil, err
+		}
+		for rRows.Next() {
+			var name, atStr, reason string
+			if err := rRows.Scan(&name, &atStr, &reason); err != nil {
+				rRows.Close()
+				return nil, err
+			}
+			parsed, err := time.Parse(time.RFC3339Nano, atStr)
+			if err != nil || parsed.IsZero() {
+				rRows.Close()
+				return nil, ErrProfile
+			}
+			retiredByName[name] = struct {
+				at     time.Time
+				reason string
+			}{at: parsed, reason: reason}
+		}
+		if err := rRows.Err(); err != nil {
+			rRows.Close()
+			return nil, err
+		}
+		_ = rRows.Close()
+	}
+
+	refPools := map[string][]string{}
+	for poolID, mapping := range mappings {
+		refPools[mapping.SizeProfile] = append(refPools[mapping.SizeProfile], poolID)
+	}
+	for k := range refPools {
+		sort.Strings(refPools[k])
+	}
+
+	rows, err := tx.Query("SELECT name,cpu,ram,disk,created_at,updated_at FROM profiles ORDER BY name")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var profile Profile
+		var created, updated string
+		if err := rows.Scan(&profile.Name, &profile.CPUMillis, &profile.RAMMiB, &profile.DiskMiB, &created, &updated); err != nil {
+			return nil, err
+		}
+		if profile.CreatedAt, err = time.Parse(time.RFC3339Nano, created); err != nil {
+			return nil, errors.New("invalid stored profile")
+		}
+		if profile.UpdatedAt, err = time.Parse(time.RFC3339Nano, updated); err != nil {
+			return nil, errors.New("invalid stored profile")
+		}
+		if !profileName(profile.Name) || profile.CPUMillis <= 0 || profile.CPUMillis%1000 != 0 || profile.RAMMiB <= 0 || profile.DiskMiB < 0 {
+			return nil, errors.New("invalid stored profile")
+		}
+		if r, ok := retiredByName[profile.Name]; ok {
+			atCopy := r.at
+			profile.Retired = true
+			profile.RetiredAt = &atCopy
+			profile.RetiredReason = r.reason
+		}
+		if pools := refPools[profile.Name]; len(pools) > 0 {
+			profile.ReferencingPools = pools
+		}
+		result = append(result, profile)
+	}
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	return result, nil

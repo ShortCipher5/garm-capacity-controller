@@ -98,6 +98,13 @@ func TestBrokerProfileUsesObservedOwnershipAndSavedSizeAndImmutablePolicy(t *tes
 	if err = f.store.ProfileUpsert(ctx, "small", 2000, 2048, 8192); err != nil {
 		t.Fatal(err)
 	}
+	accounting, profiles, err := f.store.ReadScalingAccounting(ctx)
+	if err != nil || accounting.Sequence <= state.Sequence || accounting.PoolProfiles[profilePool].Sequence != v.Sequence || accounting.PoolProfiles[profilePool].Resources != v.Resources {
+		t.Fatalf("scaling accounting lost immutable mapping after catalog edit: %+v, %v", accounting.PoolProfiles, err)
+	}
+	if len(profiles) != 1 || profiles[0].CPUMillis != 2000 || len(profiles[0].ReferencingPools) != 1 || profiles[0].ReferencingPools[0] != profilePool {
+		t.Fatalf("scaling accounting omitted current catalog or exact reference: %+v", profiles)
+	}
 	if _, err = f.store.RegisterBrokerPoolProfile(ctx, r, o, p); err == nil {
 		t.Fatal("stale CAS replaced mapping")
 	}

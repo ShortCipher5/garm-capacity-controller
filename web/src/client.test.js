@@ -234,3 +234,55 @@ test("charged capacity read is authenticated and disconnect discards a late resu
   resolve({ok:true,status:200,json:async()=>({})});
   await assert.rejects(pending, SessionEnded);
 });
+
+test("scaling summary discards old authorization and response bodies", async () => {
+  let finishRequest;
+  let finishBody;
+  const session = new ReadSession((url, options) => {
+    if (url !== "/admin/api/v1/scaling-summary") return response();
+    if (options.headers.Authorization === `Bearer ${token}`) {
+      return new Promise(resolve => { finishRequest = resolve; });
+    }
+    return {ok: true, status: 200, json: () => new Promise(resolve => { finishBody = resolve; })};
+  });
+  await session.connect(token);
+  const old = session.scalingSummary();
+  await session.connect("b".repeat(64));
+  finishRequest({status: 401});
+  await assert.rejects(old, SessionEnded);
+  assert.deepEqual(await session.refresh(), view);
+
+  const pending = session.scalingSummary();
+  await Promise.resolve();
+  session.disconnect();
+  finishBody({private: true});
+  await assert.rejects(pending, SessionEnded);
+});
+
+test("repository lifecycle requires the exact repository and current read session", async () => {
+  const repo = "11111111-2222-4333-8444-555555555555";
+  let finishBody;
+  const session = new ReadSession(url => {
+    if (url === endpoint) return response();
+    assert.equal(url, `/admin/api/v1/garm/repository-lifecycle/${repo}`);
+    return {ok: true, status: 200, json: () => new Promise(resolve => { finishBody = resolve; })};
+  });
+  await session.connect(token);
+  const details = {repository_id: repo, policy_revision: 0, unlink_blockers: []};
+
+  const wrong = session.repositoryLifecycle(repo);
+  await Promise.resolve();
+  finishBody({...details, repository_id: "22222222-2222-4333-8444-555555555555"});
+  await assert.rejects(wrong, /Unexpected repository lifecycle response/);
+
+  const correct = session.repositoryLifecycle(repo);
+  await Promise.resolve();
+  finishBody(details);
+  assert.deepEqual(await correct, details);
+
+  const old = session.repositoryLifecycle(repo);
+  await Promise.resolve();
+  await session.connect("b".repeat(64));
+  finishBody(details);
+  await assert.rejects(old, SessionEnded);
+});
