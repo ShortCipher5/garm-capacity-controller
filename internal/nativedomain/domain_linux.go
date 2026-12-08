@@ -91,6 +91,31 @@ func StartFresh(ctx context.Context, directory, executable, launcher string) (*D
 	return startFresh(ctx, directory, executable, launcher, "", "", nil)
 }
 
+// VerifyPinnedExecutables checks the read-only inputs for a disposable dir
+// acceptance run. Launch separately reopens and pins the actual descriptors.
+func VerifyPinnedExecutables(ctx context.Context, executable, launcher, binaryPin, launcherPin string) error {
+	if ctx == nil || ctx.Err() != nil || len(binaryPin) != sha256.Size*2 || len(launcherPin) != sha256.Size*2 || binaryPin == launcherPin {
+		return ErrDomain
+	}
+	bin, actual, err := openRootExecutable(executable)
+	if err != nil {
+		return err
+	}
+	defer bin.Close()
+	if ctx.Err() != nil || actual != binaryPin {
+		return ErrDomain
+	}
+	helper, actual, err := openRootExecutable(launcher)
+	if err != nil {
+		return err
+	}
+	defer helper.Close()
+	if ctx.Err() != nil || actual != launcherPin {
+		return ErrDomain
+	}
+	return nil
+}
+
 // StartFreshPinned checks the exact opened artifacts and supplied platform
 // boundary before consuming a new birth. The boundary must be enforced by
 // the platform independently of this launch.
