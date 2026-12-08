@@ -31,6 +31,23 @@ func (s *SQLiteStore) SetHostMode(ctx context.Context, hostID, mode string) erro
 		if !ok {
 			return ErrDenied
 		}
+		if mode == "enabled" {
+			installed, err := connectedEnrollmentSchema(tx)
+			if err != nil {
+				return err
+			}
+			if installed {
+				var lineage bool
+				if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM onboarding_connection_enrollments WHERE host_id=?)", hostID).Scan(&lineage); err != nil {
+					return err
+				}
+				if lineage {
+					if _, err := readActiveConnectedHostEnrollmentTx(ctx, tx, hostID); err != nil {
+						return ErrDenied
+					}
+				}
+			}
+		}
 		if host.Mode == mode {
 			return nil
 		} // Retry/no-op neither reopens nor re-closes a fence.

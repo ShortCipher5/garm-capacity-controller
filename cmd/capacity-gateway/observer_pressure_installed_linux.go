@@ -55,12 +55,13 @@ func siteRosterDigest(report tier1writer.SiteAssignmentReport) (string, error) {
 }
 
 type installedPressureControllerConfig struct {
-	ObserverConfig string                   `json:"observer_config"`
-	EpochDirectory string                   `json:"epoch_directory"`
-	EpochDevice    uint64                   `json:"epoch_device"`
-	EpochInode     uint64                   `json:"epoch_inode"`
-	Writer         tier1writer.ClientConfig `json:"writer"`
-	WriterTLS      securefiles.TLSFiles     `json:"writer_tls"`
+	ObserverConfig      string                   `json:"observer_config"`
+	HeldTimestampConfig string                   `json:"held_timestamp_config,omitempty"`
+	EpochDirectory      string                   `json:"epoch_directory"`
+	EpochDevice         uint64                   `json:"epoch_device"`
+	EpochInode          uint64                   `json:"epoch_inode"`
+	Writer              tier1writer.ClientConfig `json:"writer"`
+	WriterTLS           securefiles.TLSFiles     `json:"writer_tls"`
 }
 
 func (c installedPressureControllerConfig) valid() bool {
@@ -71,10 +72,12 @@ func (c installedPressureControllerConfig) valid() bool {
 }
 
 type installedPressureLaunch struct {
-	ObserverConfig string                           `json:"observer_config"`
-	Epoch          uint64                           `json:"epoch"`
-	Envelope       string                           `json:"envelope_sha256"`
-	Report         tier1writer.SiteAssignmentReport `json:"report"`
+	ObserverConfig      string                           `json:"observer_config"`
+	HeldTimestampConfig string                           `json:"held_timestamp_config,omitempty"`
+	WriterClientSPKI    string                           `json:"writer_client_spki,omitempty"`
+	Epoch               uint64                           `json:"epoch"`
+	Envelope            string                           `json:"envelope_sha256"`
+	Report              tier1writer.SiteAssignmentReport `json:"report"`
 }
 
 func runInstalledPressureController(ctx context.Context, path string) error {
@@ -120,7 +123,14 @@ func runInstalledPressureController(ctx context.Context, path string) error {
 		return err
 	}
 	envelope := hex.EncodeToString(trust.envelopeSHA256[:])
-	wire, err := json.Marshal(installedPressureLaunch{cfg.ObserverConfig, trust.epoch, envelope, report})
+	var writerClientSPKI string
+	if cfg.HeldTimestampConfig != "" {
+		if pin, ok := observerDashboardTLSLocalPin(writerTLS); ok {
+			writerClientSPKI = hex.EncodeToString(pin[:])
+		}
+	}
+	wire, err := json.Marshal(installedPressureLaunch{ObserverConfig: cfg.ObserverConfig, HeldTimestampConfig: cfg.HeldTimestampConfig,
+		WriterClientSPKI: writerClientSPKI, Epoch: trust.epoch, Envelope: envelope, Report: report})
 	if err != nil {
 		return err
 	}
@@ -243,7 +253,7 @@ func runInstalledPressureChild(ctx context.Context) error {
 		return err
 	}
 	defer stop()
-	launch, err := prepareInstalledPressure(authority, input.ObserverConfig, input.Report, trust)
+	launch, err := prepareInstalledPressure(authority, input.ObserverConfig, input.Report, trust, input.HeldTimestampConfig, input.WriterClientSPKI)
 	if err != nil {
 		return err
 	}
@@ -253,7 +263,7 @@ func runInstalledPressureChild(ctx context.Context) error {
 	return servePreparedSignedObserverPressure(authority, launch, nil)
 }
 
-func prepareInstalledPressure(ctx context.Context, configPath string, report tier1writer.SiteAssignmentReport, trust observerPressureDeploymentTrust) (*preparedSignedObserverPressureLaunch, error) {
+func prepareInstalledPressure(ctx context.Context, configPath string, report tier1writer.SiteAssignmentReport, trust observerPressureDeploymentTrust, heldTimestampConfig, writerClientSPKI string) (*preparedSignedObserverPressureLaunch, error) {
 	config, err := readSignedObserverConfig(configPath)
 	if err != nil {
 		return nil, err
@@ -280,8 +290,15 @@ func prepareInstalledPressure(ctx context.Context, configPath string, report tie
 		return nil, err
 	}
 	launch, err := prepareSignedObserverPressureStartupFromDormant(ctx, base)
-	if err != nil || bundle.installed.advisory == nil {
-		return launch, err
+	if err != nil {
+		return nil, err
+	}
+	if heldTimestampConfig != "" && observerDashboardTLSPeerPin(writerClientSPKI) {
+		// This optional consumer can decline independently of the observer.
+		launch.timestamp = prepareInstalledObserverHeldTimestamp(ctx, heldTimestampConfig, config, launch, report, trust, input, writerClientSPKI)
+	}
+	if bundle.installed.advisory == nil {
+		return launch, nil
 	}
 	addon, ok := base.pressure.addon.(*reviewedObserverPressureAddon)
 	cohorts, _, err := bundle.reservations.preflightManifestByPolicy(input.manifest, bundle.digest, bundle.hosts, time.Now(), true)

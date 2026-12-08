@@ -78,6 +78,15 @@ def compile_plan(
         PLATFORM, BWRAP_SHA256, MANIFEST_SHA256, ROOTFS_SHA256,
     ):
         raise ValueError("not the reviewed verifier candidate identifiers")
+    return _compile_plan(runtime_fds, policy_fd, keyring_fd, envelope_fd, cleartext_writer_fd,
+                         reference_time, not_before, not_after, policy_as_of, threshold)
+
+
+def _compile_plan(runtime_fds, policy_fd, keyring_fd, envelope_fd, cleartext_writer_fd,
+                  reference_time, not_before, not_after, policy_as_of, threshold):
+    # Private composition seam for the executable-FD supervisor. The caller
+    # must already hold an independently reviewed static helper and the same
+    # exact staged inner candidate. There is no ambient executable lookup.
     if type(runtime_fds) is not dict:
         raise ValueError("invalid verifier runtime FD inventory")
     inventory = runtime_fds.copy()
