@@ -14,6 +14,8 @@ import (
 // Stock reads are non-atomic; exact source, ownership and ledger revision are
 // checked, and the capture interval is explicit rather than called a live total.
 type ReadPlan struct {
+	pressureRevision advisoryPressureRevision
+
 	StockIdlePreview         *StockIdlePreview         `json:"stock_idle_preview,omitempty"`
 	StockIdleDecisionPreview *StockIdleDecisionPreview `json:"stock_idle_decision_preview,omitempty"`
 	Source                   string                    `json:"source"`
@@ -55,6 +57,7 @@ type planReader struct {
 	source              *garmapi.DemandClient
 	opt                 capacitybroker.Options
 	pressure            bool
+	pressureHold        *advisoryHoldSource
 	stockIdlePreview    bool
 	idleHistory         stockIdleHistory
 	idleDecisionHistory stockIdleDecisionHistory
@@ -130,9 +133,16 @@ func (p *planReader) read(ctx context.Context) (_ ReadPlan, resultErr error) {
 	baseline := plan
 	var pressure []PressureStatus
 	var blocked map[string]bool
+	var holdRevision advisoryPressureRevision
 	if err == nil && p.pressure {
 		pressure, blocked, err = p.readPressure(ctx, state, opt.Now)
 		if err == nil {
+			if p.pressureHold != nil {
+				holdRevision, err = p.pressureHold.veto(ctx, snapshot, blocked)
+				if err != nil {
+					return ReadPlan{}, unavailable("snapshot_changed_or_expired", capacitybroker.ErrSnapshot)
+				}
+			}
 			plan, err = advisoryStock(snapshot, state.Policy, observed, opt, blocked)
 		}
 	}
@@ -156,11 +166,12 @@ func (p *planReader) read(ctx context.Context) (_ ReadPlan, resultErr error) {
 		}
 	}
 	now, current := p.currentCapture(ctx, state, observed, identity, opt.MaxAge)
-	if !current {
+	if !current || (p.pressureHold != nil && !advisoryPressureCurrent(ctx, p.pressureHold, holdRevision)) {
 		return ReadPlan{}, unavailable("snapshot_changed_or_expired", capacitybroker.ErrSnapshot)
 	}
 	result := projectReadPlan(state, observed, plan, now, opt.MaxAge)
 	result.Pressure = pressure
+	result.pressureRevision = holdRevision
 	if p.pressure {
 		result.ExpiresAt = pressureVetoExpiry(result.ExpiresAt, pressure)
 		// Net additional proposals withheld compared with the same snapshot without

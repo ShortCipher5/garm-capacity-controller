@@ -10,6 +10,11 @@
 !internal/**/*.go
 !internal/observerview/dashboard.html
 !internal/observerview/dashboard.js
+!qualification/
+qualification/**
+!qualification/writercustodian/
+qualification/writercustodian/**
+!qualification/writercustodian/main_linux.go
 !web/
 !web/package.json
 !web/package-lock.json

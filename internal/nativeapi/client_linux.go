@@ -83,6 +83,10 @@ func New(ctx context.Context, domain *nativedomain.Domain, policy Policy) (*Clie
 	return c, nil
 }
 func (c *Client) Identity(ctx context.Context) (Identity, error) {
+	return c.readIdentity(ctx, false)
+}
+
+func (c *Client) readIdentity(ctx context.Context, protectedStartup bool) (Identity, error) {
 	if c == nil || (c.domain == nil && c.capsule == nil) || c.http == nil {
 		return Identity{}, ErrNative
 	}
@@ -100,6 +104,9 @@ func (c *Client) Identity(ctx context.Context) (Identity, error) {
 	identity, err := parseIdentityDriver(raw, c.domainID(), time.Now().UTC(), expectedDriver)
 	if err != nil {
 		return Identity{}, err
+	}
+	if protectedStartup && (c.capsule == nil || !protectedStartupListenersEmpty(raw)) {
+		return Identity{}, ErrNative
 	}
 	if c.identity.Valid() && (identity.domain != c.identity.domain || identity.key != c.identity.key || identity.origin != c.identity.origin || identity.scope != c.identity.scope || identity.server != c.identity.server || identity.version != c.identity.version) {
 		return Identity{}, ErrNative
@@ -167,6 +174,10 @@ func parseIdentityDriver(raw []byte, domain string, now time.Time, expectedDrive
 	if expectedDriver != "7.0.1" && expectedDriver != "7.0.0" {
 		return Identity{}, ErrNative
 	}
+	return parsePinnedIncusIdentity(raw, domain, now, NativeVersion, expectedDriver, "default")
+}
+
+func parsePinnedIncusIdentity(raw []byte, domain string, now time.Time, expectedVersion, expectedDriver, project string) (Identity, error) {
 	if !hash(domain) || now.IsZero() {
 		return Identity{}, ErrNative
 	}
@@ -224,7 +235,7 @@ func parseIdentityDriver(raw []byte, domain string, now time.Time, expectedDrive
 		return Identity{}, ErrNative
 	}
 	version, err := field[string](env, "server_version")
-	if err != nil || version != NativeVersion {
+	if err != nil || version != expectedVersion {
 		return Identity{}, ErrNative
 	}
 	// Container-only runtime: never accept an unpinned or additional driver.
@@ -255,6 +266,6 @@ func parseIdentityDriver(raw []byte, domain string, now time.Time, expectedDrive
 	}
 	key := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
 	origin := sha256.Sum256([]byte("garm-owned-domain/v1\x00" + domain))
-	scope := sha256.Sum256([]byte("garm-owned-domain/v1\x00" + domain + "\x00default"))
+	scope := sha256.Sum256([]byte("garm-owned-domain/v1\x00" + domain + "\x00" + project))
 	return Identity{domain: domain, key: fmt.Sprintf("%x", key), origin: fmt.Sprintf("%x", origin), scope: fmt.Sprintf("%x", scope), server: server, version: version, observed: now}, nil
 }

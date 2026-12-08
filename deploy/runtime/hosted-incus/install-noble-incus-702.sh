@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Install only the pinned daemon/client from the signed Zabbly Ubuntu 24.04 archive.
+# Requalify one exact disposable CI pair from the signed Zabbly Ubuntu 24.04 archive.
+# This fixture pin is not a production onboarding or support policy.
 set -euo pipefail
 umask 077
 export LC_ALL=C
@@ -16,7 +17,11 @@ done
 [[ "$(systemctl show --value --property=LoadState incus.socket)" == not-found ]] ||
   die 'preexisting Incus socket unit'
 sudo -n true
-version='1:7.0.2-ubuntu24.04-202611021332'
+# Match the amd64 pair in the reviewed vendor-signed Noble package index.
+readonly version='1:7.0.2-ubuntu24.04-202611302338'
+readonly base_sha256='bb98c60743da2442409d3289b6e2a34444fee8ab52a5536723ccc9fe56cb57a5'
+readonly client_sha256='07461fb9ff642eaf994d514fa9b1c49f83ef4e4b6cfdd989ab99f5e67080a0f9'
+readonly base_bytes=57907556 client_bytes=8483470
 publisher='4EFC590696CB15B87C73A3AD82CC8797C838DCFD'
 work="$(mktemp -d /tmp/gcc-noble-incus.XXXXXXXX)"
 cleanup() {
@@ -114,6 +119,31 @@ for pkg in incus-base incus-client; do
   ' "$work/plan" || die "APT did not plan exact $pkg package"
 done
 
+# Download every planned package using the same signed APT metadata and the
+# private archive cache. Before touching daemon state, verify both exact vendor
+# packages, then install only from this cache. A changed or unavailable pair
+# must fail rather than silently fetching a substitute during installation.
+timeout 360s sudo -n env DEBIAN_FRONTEND=noninteractive LC_ALL=C apt-get "${opts[@]}" \
+  --yes --download-only "${pkgargs[@]}"
+
+verify_cached_package() (
+  local pkg=$1 expected_sha256=$2 expected_bytes=$3 deb
+  shopt -s nullglob
+  local -a candidates=("$work"/archives/"${pkg}"_*.deb)
+  (( ${#candidates[@]} == 1 )) || die "expected exactly one cached $pkg package"
+  deb=${candidates[0]}
+  [[ -f "$deb" && ! -L "$deb" && "$(stat -c '%s' -- "$deb")" == "$expected_bytes" ]] ||
+    die "unexpected cached $pkg package file or size"
+  printf '%s  %s\n' "$expected_sha256" "$deb" | sha256sum --check --status ||
+    die "unexpected cached $pkg package hash"
+  [[ "$(dpkg-deb -f "$deb" Package)" == "$pkg" &&
+     "$(dpkg-deb -f "$deb" Architecture)" == amd64 &&
+     "$(dpkg-deb -f "$deb" Version)" == "$version" ]] ||
+    die "unexpected cached $pkg package identity"
+)
+verify_cached_package incus-base "$base_sha256" "$base_bytes"
+verify_cached_package incus-client "$client_sha256" "$client_bytes"
+
 # The disposable daemon requires a verifiable SAN on its loopback TLS endpoint.
 # Seed the cert before package maintainer scripts can start the daemon.
 openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 \
@@ -123,7 +153,7 @@ sudo -n install -d -m 0711 /var/lib/incus
 sudo -n install -m 0600 "$work/server.key" /var/lib/incus/server.key
 sudo -n install -m 0644 "$work/server.crt" /var/lib/incus/server.crt
 timeout 360s sudo -n env DEBIAN_FRONTEND=noninteractive LC_ALL=C apt-get "${opts[@]}" \
-  --yes "${pkgargs[@]}"
+  --yes --no-download "${pkgargs[@]}"
 for pkg in incus-base incus-client; do
   [[ "$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$pkg")" == "installed $version" ]] ||
     die "incorrect installed $pkg package"

@@ -9,7 +9,8 @@ import { validateAllocatorStatus } from "./allocator-status.js";
 import { validateCapacityStates } from "./capacity-states.js";
 import { validateBrokerView } from "./broker-policy-client.js";
 import { validateOnboardingDiscovery, OnboardingResponseError } from "./onboarding-client.js";
-import { validateGarm } from "./garm-client.js";
+import { validateGarm, validateDisabledPoolStageReview, validateRepositoryPreactivation, fetchRepositoryLifecycle } from "./garm-client.js";
+import { repositoryCatalogEndpoint, repositoryCatalogID, readRepositoryCatalogBody } from "./repository-catalog-client.js";
 import { validateProfilesList } from "./profiles-client.js";
 import { validateUsageHistory } from "./usage-client.js";
 import { ciHealthEndpoint, ciHealthFresh, readCIHealthBody, ciJobHandleHeader, ciRunHandleHeader, readCIJobDestinationBody, readCIRunDestinationBody, validCIJobHandle, validCIRunHandle, readCIHealthJSON } from "./ci-health-client.js";
@@ -19,6 +20,9 @@ import { ciSizingEndpoint, readCISizingBody, validateCISizingSnapshot } from "./
 export const endpoint = "/admin/api/v1/overview";
 export class SessionEnded extends Error {}
 export function validateOverview(value) {
+  if (value?.mode === "ci-health-only" && value.ci_health_available === true && Object.keys(value).length === 2) {
+    return value;
+  }
   const object = (v) => v && typeof v === "object" && !Array.isArray(v);
   const integer = (v) => Number.isSafeInteger(v) && v >= 0;
   const resources = (v) =>
@@ -31,6 +35,12 @@ export function validateOverview(value) {
     object(v) &&
     ["cpu_millis", "ram_mib", "disk_mib", "runners"].every((k) => integer(v[k]));
   const detected = (v) => v === undefined || resourcesFull(v);
+  const metadata = (v) =>
+    v === undefined ||
+    (object(v) &&
+      (v.label === undefined || string(v.label)) &&
+      (v.notes === undefined || string(v.notes)) &&
+      (v.eligible_groups === undefined || (Array.isArray(v.eligible_groups) && v.eligible_groups.every(string))));
   const cpuCap = (v) => v === undefined || integer(v);
   const bool = (v) => typeof v === "boolean";
   const string = (v) => typeof v === "string";
@@ -41,6 +51,7 @@ export function validateOverview(value) {
     value.mode !== "experimental-ledger" ||
     !bool(value.management_enabled) ||
     (Object.hasOwn(value, "ci_health_available") && !bool(value.ci_health_available)) ||
+    (Object.hasOwn(value, "repository_catalog_available") && !bool(value.repository_catalog_available)) ||
     (Object.hasOwn(value, "ci_health_sizing_available") && !bool(value.ci_health_sizing_available)) ||
     typeof value.policy_revision !== "string" ||
     !/^[0-9a-f]{64}$/.test(value.policy_revision) ||
@@ -64,6 +75,7 @@ export function validateOverview(value) {
         bool(h.observation_fresh) &&
         cpuCap(h.cpu_cap_millis) &&
         detected(h.detected) &&
+        metadata(h.metadata) &&
         bool(h.new_claims_paused) &&
         (h.new_claims_paused || (h.mode === "enabled" && h.last_observed_healthy && h.observation_fresh && value.admission_ready && value.experimental_provisioning_enabled)) &&
         time(h.observed_at),
@@ -121,6 +133,10 @@ export class ReadSession {
   #onboardingGeneration=0;
   #entityRequest;
   #entityGeneration = 0;
+  #repositoryPreactivationRequest;
+  #disabledPoolStageRequest;
+  #repositoryCatalogRequest;
+  #repositoryCatalogAvailable = false;
   #remoteRequest;
   #remoteGeneration = 0;
   #capacityRequest;
@@ -161,6 +177,11 @@ export class ReadSession {
     this.#onboardingRequest?.abort();
     this.#onboardingRequest=undefined;
     this.#generation++;
+    this.#repositoryPreactivationRequest?.abort();
+    this.#repositoryPreactivationRequest = undefined;
+    this.#disabledPoolStageRequest?.abort();
+    this.#disabledPoolStageRequest = undefined;
+    this.#resetRepositoryCatalog();
     this.#remoteGeneration++;
     this.#remoteRequest?.abort();
     this.#remoteRequest = undefined;
@@ -320,7 +341,7 @@ export class ReadSession {
     try {
       const response = await this.fetcher(ciHealthEndpoint, {
         method: "GET",
-        headers: {Authorization: `Bearer ${this.#token}`, Accept: "application/json", "X-GARM-CI-Usage": "leased-v1"},
+        headers: {Authorization: `Bearer ${this.#token}`, Accept: "application/json", "X-GARM-CI-Usage": "leased-v1", "X-GARM-CI-Retained-Usage": "leased-v1"},
         credentials: "omit", cache: "no-store", redirect: "error", signal: controller.signal,
       });
       active();
@@ -485,6 +506,178 @@ export class ReadSession {
       if(generation!==this.#retirementGeneration||controller.signal.aborted)throw new SessionEnded();
       return result;
     } finally {clearTimeout(timeout);signal?.removeEventListener('abort',abort);}
+  }
+  async repositoryPreactivationSnapshot({signal} = {}) {
+    if (!this.#token || signal?.aborted) throw new SessionEnded();
+    this.#repositoryPreactivationRequest?.abort();
+    const controller = new AbortController();
+    this.#repositoryPreactivationRequest = controller;
+    const generation = this.#generation;
+    const abort = () => controller.abort();
+    signal?.addEventListener("abort", abort, {once:true});
+    const timeout = setTimeout(abort, 10000);
+    const check = () => {
+      if (generation !== this.#generation || this.#repositoryPreactivationRequest !== controller) throw new SessionEnded();
+      if (controller.signal.aborted) throw new Error("Repository preactivation review expired.");
+    };
+    try {
+      const response = await this.fetcher("/admin/api/v1/garm/repository-preactivation-review", {
+        method:"GET", headers:{Authorization:`Bearer ${this.#token}`, Accept:"application/json"},
+        credentials:"omit", cache:"no-store", redirect:"error", signal:controller.signal,
+      });
+      check();
+      if (response.status === 401) { this.disconnect(); throw new SessionEnded("Read authorization ended. Reconnect to the admin service."); }
+      if (!response.ok) throw new Error();
+      const result = validateRepositoryPreactivation(await response.json());
+      check();
+      return result;
+    } catch (error) {
+      if (error instanceof SessionEnded) throw error;
+      if (generation !== this.#generation || this.#repositoryPreactivationRequest !== controller) throw new SessionEnded();
+      throw new Error("Repository preactivation review unavailable. No changes were made.");
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", abort);
+      if (this.#repositoryPreactivationRequest === controller) this.#repositoryPreactivationRequest = undefined;
+    }
+  }
+  async hostLifecycle(hostID, { signal } = {}) {
+    if (!this.#token || signal?.aborted) throw new SessionEnded();
+    const generation = this.#generation;
+    try {
+      const view = await fetchHostLifecycle(this.#token, hostID, { signal, fetcher: this.fetcher });
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      if (view?.host_id !== hostID || typeof view.policy_revision !== "string" ||
+          !Array.isArray(view.activation_blockers) || !Array.isArray(view.decommission_blockers)) {
+        throw new Error("Unexpected server lifecycle response.");
+      }
+      return view;
+    } catch (error) {
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      if (error instanceof SessionEnded) this.disconnect();
+      throw error;
+    }
+  }
+  async repositoryLifecycle(repositoryID, { signal } = {}) {
+    if (!this.#token || signal?.aborted) throw new SessionEnded();
+    const generation = this.#generation;
+    try {
+      const view = await fetchRepositoryLifecycle(this.#token, repositoryID, { signal, fetcher: this.fetcher });
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      if (view?.repository_id !== repositoryID || !Number.isSafeInteger(view.policy_revision) ||
+          !Array.isArray(view.unlink_blockers)) {
+        throw new Error("Unexpected repository lifecycle response.");
+      }
+      return view;
+    } catch (error) {
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      throw error;
+    }
+  }
+  async scalingSummary({ signal } = {}) {
+    if (!this.#token || signal?.aborted) throw new SessionEnded();
+    const generation = this.#generation;
+    try {
+      const response = await this.fetcher("/admin/api/v1/scaling-summary", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${this.#token}`, Accept: "application/json" },
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "error",
+        signal,
+      });
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      if (response.status === 401) throw new SessionEnded("Read authorization ended. Reconnect to the admin service.");
+      if (!response.ok) throw new Error("Scaling and limit summary is unavailable.");
+      const view = await response.json();
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      return view;
+    } catch (error) {
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      if (error instanceof SessionEnded) this.disconnect();
+      throw error;
+    }
+  }
+  async disabledPoolStageSnapshot({signal} = {}) {
+    if (!this.#token || signal?.aborted) throw new SessionEnded();
+    this.#disabledPoolStageRequest?.abort();
+    const controller = new AbortController();
+    this.#disabledPoolStageRequest = controller;
+    const generation = this.#generation;
+    const abort = () => controller.abort();
+    signal?.addEventListener("abort", abort, {once:true});
+    const timeout = setTimeout(abort, 10000);
+    const check = () => {
+      if (generation !== this.#generation || this.#disabledPoolStageRequest !== controller) throw new SessionEnded();
+      if (controller.signal.aborted) throw new Error("Disabled-pool stage review expired.");
+    };
+    try {
+      const response = await this.fetcher("/admin/api/v1/garm/disabled-pool-stage-review", {
+        method:"GET", headers:{Authorization:`Bearer ${this.#token}`, Accept:"application/json"},
+        credentials:"omit", cache:"no-store", redirect:"error", signal:controller.signal,
+      });
+      check();
+      if (response.status === 401) { this.disconnect(); throw new SessionEnded("Read authorization ended. Reconnect to the admin service."); }
+      if (!response.ok) throw new Error();
+      const result = validateDisabledPoolStageReview(await response.json());
+      check();
+      return result;
+    } catch (error) {
+      if (error instanceof SessionEnded) throw error;
+      if (generation !== this.#generation || this.#disabledPoolStageRequest !== controller) throw new SessionEnded();
+      throw new Error("Disabled-pool stage review unavailable. No changes were made.");
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", abort);
+      if (this.#disabledPoolStageRequest === controller) this.#disabledPoolStageRequest = undefined;
+    }
+  }
+  #resetRepositoryCatalog() {
+    this.#repositoryCatalogAvailable = false;
+    this.#repositoryCatalogRequest?.abort();
+    this.#repositoryCatalogRequest = undefined;
+  }
+
+  async repositoryCatalogSnapshot({id, signal} = {}) {
+    if (!this.#token || !this.#repositoryCatalogAvailable) throw new SessionEnded();
+    if ((id !== undefined && !repositoryCatalogID(id)) || signal?.aborted) throw new Error("Repository catalog unavailable.");
+    this.#repositoryCatalogRequest?.abort();
+    const controller = new AbortController();
+    const generation = this.#generation;
+    this.#repositoryCatalogRequest = controller;
+    const abort = () => controller.abort();
+    signal?.addEventListener("abort", abort, {once: true});
+    const timeout = setTimeout(abort, 14000);
+    const current = () => this.#repositoryCatalogAvailable && generation === this.#generation && this.#repositoryCatalogRequest === controller;
+    const check = () => {
+      if (!current()) throw new SessionEnded();
+      if (controller.signal.aborted) throw new Error();
+    };
+    try {
+      const suffix = id === undefined ? "" : "/" + id;
+      const response = await this.fetcher(repositoryCatalogEndpoint + suffix, {
+        method: "GET",
+        headers: {Authorization: `Bearer ${this.#token}`, Accept: "application/json"},
+        credentials: "omit", cache: "no-store", redirect: "error", signal: controller.signal,
+      });
+      check();
+      if (response.status === 401) {
+        this.disconnect();
+        throw new SessionEnded("Read authorization ended. Reconnect to the admin service.");
+      }
+      if (!response.ok) throw new Error();
+      const result = await readRepositoryCatalogBody(response, controller.signal, id);
+      check();
+      return result;
+    } catch (error) {
+      if (error instanceof SessionEnded) throw error;
+      if (!current()) throw new SessionEnded();
+      throw new Error("Repository catalog unavailable. No changes were made.");
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", abort);
+      if (this.#repositoryCatalogRequest === controller) this.#repositoryCatalogRequest = undefined;
+    }
   }
   async garmSnapshot() {
     if (!this.#token) throw new SessionEnded();
@@ -660,6 +853,7 @@ export class ReadSession {
   }
   async refresh() {
     if (!this.#token) throw new SessionEnded();
+    this.#resetRepositoryCatalog();
     this.#request?.abort();
     const generation = ++this.#generation;
     const controller = new AbortController();
@@ -690,6 +884,7 @@ export class ReadSession {
       const data = validateOverview(await response.json());
       if (generation !== this.#generation) throw new SessionEnded();
       if (controller.signal.aborted) throw new Error("Read observation expired.");
+      this.#repositoryCatalogAvailable = data.repository_catalog_available === true;
       return data;
     } catch (error) {
       if (generation !== this.#generation) throw new SessionEnded();
@@ -726,9 +921,14 @@ export async function applyPolicyChange(token, change, { signal, fetcher = globa
   if (response.status === 401) throw new Error("Management token rejected. The read token cannot authorize changes.");
   if (response.status === 400) throw new Error("Policy change rejected. No change was applied.");
   if (response.status === 422) {
+    if (change.action === "pool_detach_host") {
+      throw new Error("The pool host cannot be detached. Check remaining membership, retained charges and native route bindings.");
+    }
     throw new Error(change.action === "host_draft_remove"
       ? "Server draft removal refused. Inspect enrollment and retained state."
-      : "Host placement prerequisites are unavailable. Refresh backend and placement status.");
+      : change.action === "host_decommission"
+        ? "Server decommission blocked. Ensure the server is paused or draining with zero active runners, charges, inventory, or pool/group links."
+        : "Host placement prerequisites are unavailable. Refresh backend and placement status.");
   }
   if (response.status === 404) throw new Error("Management is disabled on this server.");
   if (!response.ok) throw new Error("Change outcome unavailable. Refresh policy and audit before attempting another change. No automatic retry was made.");
@@ -737,4 +937,22 @@ export async function applyPolicyChange(token, change, { signal, fetcher = globa
   } catch {
     throw new Error("Change confirmation unavailable. Refresh policy and audit before attempting another change. No automatic retry was made.");
   }
+}
+
+export async function fetchHostLifecycle(token, hostID, { signal, fetcher = globalThis.fetch } = {}) {
+  if (typeof hostID !== "string" || !hostID.trim() || hostID.includes("/")) {
+    throw new Error("Invalid server identifier.");
+  }
+  const response = await fetcher.call(globalThis, `/admin/api/v1/hosts/${encodeURIComponent(hostID)}/lifecycle`, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+    credentials: "omit",
+    cache: "no-store",
+    redirect: "error",
+    signal,
+  });
+  if (response.status === 401) throw new SessionEnded("Read token rejected.");
+  if (response.status === 404) throw new Error("Server not found.");
+  if (!response.ok) throw new Error("Server lifecycle details are unavailable.");
+  return response.json();
 }

@@ -80,12 +80,25 @@ func disabledExpected(t *testing.T, c *ManagementClient) string {
 }
 func TestDisabledPoolProtocolIsExplicitNativeZeroAndCannotActivateOrExpandScope(t *testing.T) {
 	c, f := disabledPoolServer(t, true)
-	receipt, err := c.PostDisabledRepoPool(context.Background(), managedRepoID, disabledExpected(t, c), disabledSpec())
+	expected := disabledExpected(t, c)
+	receipt, err := c.PostDisabledRepoPool(context.Background(), managedRepoID, expected, disabledSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if receipt.PoolID() != otherID || receipt.RepositoryID() != managedRepoID || receipt.SpecFingerprint() != DisabledPoolSpecFingerprint(disabledSpec()) || f.gets != 0 {
 		t.Fatal("UUID/readback boundary changed")
+	}
+	other, _ := disabledPoolServer(t, true)
+	changed := disabledSpec()
+	changed.MaxRunners++
+	if !c.MatchesValidatedDisabledPoolPost(receipt, otherID, managedRepoID, expected, disabledSpec()) ||
+		c.MatchesValidatedDisabledPoolPost(receipt, managedRepoID, managedRepoID, expected, disabledSpec()) ||
+		c.MatchesValidatedDisabledPoolPost(receipt, otherID, otherID, expected, disabledSpec()) ||
+		c.MatchesValidatedDisabledPoolPost(receipt, otherID, managedRepoID, strings.Repeat("f", 64), disabledSpec()) ||
+		c.MatchesValidatedDisabledPoolPost(receipt, otherID, managedRepoID, expected, changed) ||
+		c.MatchesValidatedDisabledPoolPost(DisabledPoolReceipt{}, otherID, managedRepoID, expected, disabledSpec()) ||
+		other.MatchesValidatedDisabledPoolPost(receipt, otherID, managedRepoID, expected, disabledSpec()) || f.gets != 0 {
+		t.Fatal("POST validation accepted a different client, scope, spec or precondition, or made network requests")
 	}
 	pool, err := c.VerifyDisabledRepoPool(context.Background(), receipt, disabledSpec())
 	if err != nil || pool.Enabled || pool.MinIdleRunners != 0 || f.posts != 1 || f.gets != 1 {
@@ -146,8 +159,10 @@ func TestDisabledPoolPostErrorsAndMalformedReadbacksNeverRetry(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c, f := disabledPoolServer(t, true)
 			f.afterPost = func(f *disabledPoolFixture) { edit(f.pool) }
-			receipt, err := c.PostDisabledRepoPool(context.Background(), managedRepoID, disabledExpected(t, c), disabledSpec())
-			if !errors.Is(err, ErrManagementOutcomeUnknown) || receipt.PoolID() != otherID || f.posts != 1 || f.gets != 0 {
+			expected := disabledExpected(t, c)
+			receipt, err := c.PostDisabledRepoPool(context.Background(), managedRepoID, expected, disabledSpec())
+			if !errors.Is(err, ErrManagementOutcomeUnknown) || receipt.PoolID() != otherID || f.posts != 1 || f.gets != 0 ||
+				c.MatchesValidatedDisabledPoolPost(receipt, otherID, managedRepoID, expected, disabledSpec()) {
 				t.Fatal("unsafe response lost UUID or authorized readback")
 			}
 			if _, err = c.VerifyDisabledRepoPool(context.Background(), receipt, disabledSpec()); !errors.Is(err, ErrManagementUnsafe) {

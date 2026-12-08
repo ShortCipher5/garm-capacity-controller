@@ -68,6 +68,9 @@ func (c *Client) call(ctx context.Context, path string, input, output any) error
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
+		if path == NativeStockDeletePath && response.StatusCode == http.StatusServiceUnavailable && response.Header.Get("Content-Type") == "application/json" {
+			return readNativeStockDeleteHold(response.Body)
+		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, MaximumResponseBytes))
 		return ErrUnavailable
 	}

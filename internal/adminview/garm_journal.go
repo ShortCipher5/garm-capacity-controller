@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmmanagement"
 )
@@ -14,12 +15,15 @@ type journalledGarm struct {
 	manager             *garmmanagement.Manager
 	writes              bool
 	pools, repositories map[string]bool
+	stageReview         *garmmanagement.DisabledPoolStageScope
+	preactivation       *garmmanagement.RepositoryPreactivationReviewer
+	originalAck         *garmmanagement.OriginalRegistrationRecovery
 }
 
 // NewJournalledGarm exposes only the durable journal wrapper, never the raw
 // remote client. Its explicit target allowlists also constrain recorded replays.
-func NewJournalledGarm(manager *garmmanagement.Manager, writes bool, poolIDs, repositoryIDs []string) (GarmManager, error) {
-	if manager == nil || len(poolIDs)+len(repositoryIDs) == 0 || len(poolIDs)+len(repositoryIDs) > 1000 {
+func NewJournalledGarm(manager *garmmanagement.Manager, writes bool, poolIDs, repositoryIDs []string, stageReviews ...garmmanagement.DisabledPoolStageScope) (*journalledGarm, error) {
+	if manager == nil || len(stageReviews) > 1 || len(poolIDs)+len(repositoryIDs) == 0 || len(poolIDs)+len(repositoryIDs) > 1000 {
 		return nil, ErrConfiguration
 	}
 	adapter := &journalledGarm{manager: manager, writes: writes, pools: map[string]bool{}, repositories: map[string]bool{}}
@@ -29,16 +33,81 @@ func NewJournalledGarm(manager *garmmanagement.Manager, writes bool, poolIDs, re
 	for _, id := range repositoryIDs {
 		adapter.repositories[id] = true
 	}
+	if len(stageReviews) == 1 {
+		scope := stageReviews[0]
+		if writes || !scope.Valid() || !adapter.repositories[scope.RepositoryID] {
+			return nil, ErrConfiguration
+		}
+		adapter.stageReview = &scope
+	}
 	return adapter, nil
 }
+
+// ConfigureRepositoryPreactivation runs once during startup. The optional
+// observation shares the existing fixed stage scope and confers no write role.
+func (j *journalledGarm) ConfigureRepositoryPreactivation(originID string, github *demandobserver.RepositoryIdentityReader) error {
+	if j == nil || j.writes || j.stageReview == nil || j.preactivation != nil {
+		return ErrConfiguration
+	}
+	reviewer, err := garmmanagement.NewRepositoryPreactivationReviewer(j.manager, originID, *j.stageReview, github)
+	if err != nil {
+		return ErrConfiguration
+	}
+	j.preactivation = reviewer
+	return nil
+}
+
+func (j *journalledGarm) repositoryPreactivationEnabled() bool {
+	return !j.writes && j.preactivation != nil
+}
+
+func (j *journalledGarm) reviewRepositoryPreactivation(ctx context.Context) (garmmanagement.RepositoryPreactivationReview, error) {
+	return j.preactivation.Review(ctx)
+}
+
+// ConfigureOriginalRegistrationRecovery installs one exact recovery source
+// before the writer-independent HTTP operator authorization is configured.
+func (j *journalledGarm) ConfigureOriginalRegistrationRecovery(requestID, garmID string, github *demandobserver.RepositoryIdentityReader) error {
+	if j.writes || j.originalAck != nil || !j.repositories[garmID] {
+		return ErrConfiguration
+	}
+	s, err := garmmanagement.NewOriginalRegistrationRecovery(j.manager, requestID, garmID, github)
+	if err != nil {
+		return ErrConfiguration
+	}
+	j.originalAck = s
+	return nil
+}
+
+func (j *journalledGarm) originalRegistrationRecoveryID() string {
+	if j.originalAck == nil || j.writes {
+		return ""
+	}
+	return j.originalAck.RequestID()
+}
+
+func (j *journalledGarm) confirmOriginalRegistrationRecovery(ctx context.Context, reviewed string) error {
+	if j.originalRegistrationRecoveryID() == "" {
+		return garmapi.ErrManagementDisabled
+	}
+	return j.originalAck.Confirm(ctx, reviewed)
+}
+
+func (j *journalledGarm) disabledPoolStageReviewEnabled() bool {
+	return j.stageReview != nil
+}
+
+func (j *journalledGarm) reviewDisabledPoolStage(ctx context.Context) (garmmanagement.DisabledPoolStageReview, error) {
+	if !j.disabledPoolStageReviewEnabled() {
+		return garmmanagement.DisabledPoolStageReview{}, garmapi.ErrManagementDisabled
+	}
+	return j.manager.ReviewDisabledPoolStage(ctx, *j.stageReview)
+}
+
 func (j *journalledGarm) Snapshot(ctx context.Context) (GarmOverview, error) {
 	// Durable status remains visible when remote discovery is unavailable. A read
 	// does not reconcile, clear, replay or otherwise change an unresolved intent.
-	status, err := j.manager.Status(ctx)
-	if err != nil {
-		return GarmOverview{}, err
-	}
-	view := GarmOverview{Settings: garmapi.ManagementSnapshot{Pools: []garmapi.ManagedPool{}, Repositories: []garmapi.ManagedRepository{}}, WriteBlocked: status.WriteBlocked}
+	view := GarmOverview{Settings: garmapi.ManagementSnapshot{Pools: []garmapi.ManagedPool{}, Repositories: []garmapi.ManagedRepository{}}, RepositoryPreactivationReviewAvailable: j.repositoryPreactivationEnabled()}
 	setPending := func(status garmmanagement.Status) error {
 		view.Pending = nil
 		view.WriteBlocked = status.WriteBlocked
@@ -49,15 +118,19 @@ func (j *journalledGarm) Snapshot(ctx context.Context) (GarmOverview, error) {
 				return err
 			}
 			target := pending.Target
-			if (pending.Kind == "pool" && !j.pools[target]) || (pending.Kind == "repository" && !j.repositories[target]) {
+			registrationRecovery := j.manager.OverviewRegistrationOriginRecovery(ctx, pending)
+			if registrationRecovery != "" || (pending.Kind == "pool" && !j.pools[target]) || (pending.Kind == "repository" && !j.repositories[target]) {
 				target = "outside current scope"
 			}
-			view.Pending = &GarmPending{State: pendingDisplayState(pending.State), RequestID: pending.RequestID, Kind: pending.Kind, Target: target, StartedAt: at, ResolutionAvailable: j.writes && j.pools[pending.Target] && j.manager.CanResolvePoolIntent(pending)}
+			view.Pending = &GarmPending{
+				State: pendingDisplayState(pending.State), RequestID: pending.RequestID, Kind: pending.Kind, Target: target, StartedAt: at,
+				ResolutionAvailable:          registrationRecovery == "" && j.writes && j.pools[pending.Target] && j.manager.CanResolvePoolIntent(pending),
+				OriginalReceiptRequired:      registrationRecovery == "" && j.pools[pending.Target] && (garmmanagement.RequiresOriginalPoolSettingsReceipt(pending) || garmmanagement.RequiresOriginalRepositoryActivationReceipt(pending)),
+				RegistrationOriginRecovery:   registrationRecovery,
+				OriginalAckReadbackAvailable: j.originalAck.AvailableFor(pending, registrationRecovery),
+			}
 		}
 		return nil
-	}
-	if err := setPending(status); err != nil {
-		return GarmOverview{}, err
 	}
 	poolIDs, repositoryIDs := []string{}, []string{}
 	for id := range j.pools {
@@ -96,6 +169,15 @@ func (j *journalledGarm) Snapshot(ctx context.Context) (GarmOverview, error) {
 	view.ScaleSetInventory = observeScaleSets(ctx, j.manager)
 	snapshot, err := j.manager.Snapshot(ctx)
 	if err != nil {
+		// Another request may have recorded a hold while remote discovery
+		// or settings failed. A current journal read is still required.
+		status, statusErr := j.manager.Status(ctx)
+		if statusErr != nil {
+			return GarmOverview{}, statusErr
+		}
+		if err := setPending(status); err != nil {
+			return GarmOverview{}, err
+		}
 		return view, nil
 	}
 	view.Settings = garmapi.ManagementSnapshot{Pools: []garmapi.ManagedPool{}, Repositories: []garmapi.ManagedRepository{}, WritesEnabled: snapshot.WritesEnabled}
@@ -172,12 +254,24 @@ func (j *journalledGarm) UpdateRepositoryBalancer(ctx context.Context, request, 
 // three seconds and half the remaining caller budget, without extending either.
 // No background request, cached success or mutation is introduced.
 func boundedPoolDiscoveryContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	budget := 3 * time.Second
-	if deadline, ok := ctx.Deadline(); ok {
-		remaining := time.Until(deadline) / 2
-		if remaining < budget {
-			budget = remaining
-		}
+	parentDeadline, hasParentDeadline := ctx.Deadline()
+	return context.WithDeadline(ctx, poolDiscoveryDeadline(time.Now(), parentDeadline, hasParentDeadline))
+}
+
+// Compute the absolute cutoff from one clock sample. Measuring a duration
+// and then passing it to WithTimeout would start the timer at a later instant.
+func poolDiscoveryDeadline(now, parentDeadline time.Time, hasParentDeadline bool) time.Time {
+	cutoff := now.Add(3 * time.Second)
+	if !hasParentDeadline {
+		return cutoff
 	}
-	return context.WithTimeout(ctx, budget)
+	remaining := parentDeadline.Sub(now)
+	if remaining <= 0 {
+		return parentDeadline
+	}
+	half := now.Add(remaining / 2)
+	if half.Before(cutoff) {
+		return half
+	}
+	return cutoff
 }

@@ -14,11 +14,12 @@ import (
 type DeletionOutcome string
 
 const (
-	// DeletionReleased is retained for wire compatibility with historical clients.
-	// No current physical retirement path produces it.
+	// DeletionReleased confirms the one committed release of the exact retired
+	// allocation. Only the trusted retirement source produces it, and only
+	// after every evidence boundary for the original incarnation is met.
 	DeletionReleased DeletionOutcome = "released"
-	// DeletionAlreadyReleased is returned only for exact never-dispatched
-	// cancellation tombstones. It maps to provider-common NotFound.
+	// DeletionAlreadyReleased is returned only for an exact never-dispatched
+	// cancellation. It maps to provider-common NotFound.
 	DeletionAlreadyReleased DeletionOutcome = "already_released"
 	// DeletionStillCharged is retained for historical wire compatibility.
 	// Blocked physical retirement returns ErrUnavailable without a receipt.
@@ -33,17 +34,23 @@ type DeletionReceipt struct {
 	ReleasedAt time.Time
 }
 
-// Delete recognizes exact never-dispatched cancellation only. Physical retirement
-// is blocked: project-scoped absence reads do not establish job completion,
-// exclusive incarnation ownership, or a durable old-writer/post-delete fence.
-// No startup flag or provider request may turn that observation into authority.
-// Existing release tombstones are historical records, not safe deletion proof.
+// Delete recognizes exact never-dispatched cancellation. With no configured
+// source, it keeps the original name-scoped, intent-only refusal. A configured
+// source without a qualified observer refuses without writing intent or
+// accounting. Only an observer bound to this store and declared runner class
+// may enter the original-incarnation accounting path; it never issues DELETE.
 func (f *Facade) Delete(ctx context.Context, controller, pool, name string) (DeletionReceipt, error) {
 	if controller == "" || controller != f.controller || name == "" || strings.ContainsRune(name, 0) {
 		return DeletionReceipt{}, ErrPolicy
 	}
 	if _, ok := f.pools[pool]; !ok {
 		return DeletionReceipt{}, ErrPolicy
+	}
+	observedRetirement := f.retirement.canObserve(f.store, pool)
+	if f.retirement != nil && !observedRetirement {
+		// In diagnostics-only mode do not even take the legacy snapshot:
+		// Snapshot may expire readiness or write its audit event.
+		return DeletionReceipt{}, ErrUnavailable
 	}
 	state, err := f.store.Snapshot(ctx)
 	if err != nil {
@@ -62,6 +69,9 @@ func (f *Facade) Delete(ctx context.Context, controller, pool, name string) (Del
 			// to delete; report the same idempotent absence as a release.
 			return DeletionReceipt{Outcome: DeletionAlreadyReleased, Request: req}, nil
 		}
+		if observedRetirement {
+			return DeletionReceipt{}, ErrUnavailable
+		}
 		return DeletionReceipt{}, ErrNotFound
 	}
 	if reservation.Request != req {
@@ -70,16 +80,28 @@ func (f *Facade) Delete(ctx context.Context, controller, pool, name string) (Del
 	linked := 0
 	for _, resource := range state.Inventory {
 		if resource.ReservationKey == req.Key {
-			if resource.ID != name || resource.Host != req.Host || resource.Pool != pool {
+			if (!observedRetirement && resource.ID != name) || resource.Host != req.Host || resource.Pool != pool {
 				return DeletionReceipt{}, ErrUnavailable
 			}
+			// The charged row may be keyed by the observed name or by the
+			// scoped original-incarnation identity a qualified reconciliation
+			// recorded. This pre-check only places the charge; the release-once
+			// transaction is the authoritative incarnation guard and refuses a
+			// row whose identity does not match the original subject.
 			linked++
 		}
 	}
 	if linked != 1 {
+		if observedRetirement {
+			// A missing link does not qualify an old tombstone as an ACK.
+			return DeletionReceipt{}, ErrUnavailable
+		}
 		// Never dispatched, failed before physical proof, or already released:
 		// this slice refuses to delete what the ledger cannot place.
 		return DeletionReceipt{}, ErrNotFound
+	}
+	if observedRetirement {
+		return f.retirement.retire(ctx, req)
 	}
 	// Persist only an incarnation-bound held intent. Missing original creation
 	// evidence fails closed; do not reconstruct it from the current name.

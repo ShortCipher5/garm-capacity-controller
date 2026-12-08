@@ -17,14 +17,17 @@ import (
 )
 
 type jobObserverConfiguration struct {
-	GitHubEndpoint  string                         `json:"github_endpoint"`
-	GitHubAuthority string                         `json:"github_authority"`
-	TokenFile       string                         `json:"token_file"`
-	CAFile          string                         `json:"ca_file"`
-	Repositories    []demandrepair.Repository      `json:"repositories"`
-	Owners          []nativeStockHostConfiguration `json:"owners"`
-	IntervalSeconds int                            `json:"interval_seconds"`
-	LookbackSeconds int                            `json:"lookback_seconds"`
+	GitHubEndpoint  string                    `json:"github_endpoint"`
+	GitHubAuthority string                    `json:"github_authority"`
+	TokenFile       string                    `json:"token_file"`
+	CAFile          string                    `json:"ca_file"`
+	Repositories    []demandrepair.Repository `json:"repositories"`
+	// Keyed by the existing, enrolled GARM repository ID, with the positive
+	// GitHub repository ID as its value. Omit only for legacy diagnostics.
+	ExactRepositoryIDs map[string]int64               `json:"exact_repository_ids,omitempty"`
+	Owners             []nativeStockHostConfiguration `json:"owners"`
+	IntervalSeconds    int                            `json:"interval_seconds"`
+	LookbackSeconds    int                            `json:"lookback_seconds"`
 }
 
 func validateJobObserver(c configuration) error {
@@ -35,6 +38,11 @@ func validateJobObserver(c configuration) error {
 		return nil
 	}
 	v := c.JobObserver
+	// The guarded native provider must never silently fall back to direct
+	// legacy job diagnostics if exact repository enrollment was omitted.
+	if len(c.NativeStock) != 0 && v.ExactRepositoryIDs == nil {
+		return jobobserver.ErrConfiguration
+	}
 	if !c.EnableJobObserver || c.Admin == nil || v.IntervalSeconds < 60 || v.IntervalSeconds > 3600 || v.LookbackSeconds < 60 || v.LookbackSeconds > 31*86400 || len(v.Repositories) == 0 || len(v.Repositories) > 100 || len(v.Owners) == 0 || len(v.Owners) > 100 {
 		return jobobserver.ErrConfiguration
 	}
@@ -95,9 +103,12 @@ func buildJobObserver(c configuration, store *admission.SQLiteStore) (*jobobserv
 		if e != nil {
 			return fail()
 		}
-		owners = append(owners, jobobserver.Owner{Policy: policy, Connection: nativeidentity.Configuration{Endpoint: h.OwnerEndpoint, TLS: trust, OwnerServerLeaf: h.OwnerServerLeaf, OwnerClientLeaf: h.OwnerClientLeaf, DomainID: policy.DomainID(), PolicyDigest: policy.Digest()}})
+		owners = append(owners, jobobserver.Owner{Policy: policy, Connection: nativeidentity.Configuration{
+			Endpoint: h.OwnerEndpoint, TLS: trust, OwnerServerLeaf: h.OwnerServerLeaf, OwnerClientLeaf: h.OwnerClientLeaf,
+			DomainID: policy.DomainID(), PolicyDigest: policy.Digest(), ExpectedOwnerEpoch: h.ExpectedOwnerEpoch, ExpectedOwnerScope: h.ExpectedOwnerScope,
+		}})
 	}
-	service, e := jobobserver.New(jobobserver.Configuration{Store: store, GitHub: github, Repositories: v.Repositories, Owners: owners, Lookback: time.Duration(v.LookbackSeconds) * time.Second, Interval: time.Duration(v.IntervalSeconds) * time.Second})
+	service, e := jobobserver.New(jobobserver.Configuration{Store: store, GitHub: github, Repositories: v.Repositories, ExactRepositoryIDs: v.ExactRepositoryIDs, Owners: owners, Lookback: time.Duration(v.LookbackSeconds) * time.Second, Interval: time.Duration(v.IntervalSeconds) * time.Second})
 	if e != nil {
 		return fail()
 	}

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontroller"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
@@ -33,6 +35,7 @@ const bridgeRepo = "22222222-2222-4222-8222-222222222222"
 const bridgeCreateOp = "11111111-1111-4111-8111-111111111111"
 const bridgeStartOp = "22222222-2222-4222-8222-222222222222"
 const bridgeResource = "33333333-3333-4333-8333-333333333333"
+const bridgeGeneration = "44444444-4444-4444-8444-444444444444"
 
 type nativeBridgeOwner struct {
 	beforeQuota func()
@@ -156,6 +159,26 @@ func (o *nativeBridgeOwner) serve(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{"start_step_claim_id": claim.ID})
 		return
 	}
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/native/identities/") {
+		id := strings.TrimPrefix(r.URL.Path, "/v1/native/identities/")
+		if o.start.ID == "" || id != o.start.ID {
+			w.WriteHeader(404)
+			return
+		}
+		generation := bridgeGeneration
+		resource := bridgeResource
+		if o.mode == "identity-drift" {
+			// A same-name replacement claims the START: the incarnation in the
+			// identity evidence is not the one the START receipt confirmed.
+			resource = bridgeStartOp
+		}
+		if o.mode == "identity-missing" {
+			w.WriteHeader(409)
+			return
+		}
+		json.NewEncoder(w).Encode(nativeidentity.IdentityRecord{PermitID: o.parent.Envelope.PermitID, EnvelopeDigest: o.parent.EnvelopeDigest, ParentClaimID: o.parent.ClaimID, DomainID: o.parent.Envelope.DomainID, PolicyDigest: o.parent.Envelope.PolicyDigest, NativeName: o.parent.Envelope.NativeName, CreateStepClaimID: o.create.ID, CreateOperationID: bridgeCreateOp, StartStepClaimID: o.start.ID, StartOperationID: bridgeStartOp, ResourceID: resource, Generation: generation, DatasetGUID: "1234"})
+		return
+	}
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/native/operations/") {
 		id := strings.TrimPrefix(r.URL.Path, "/v1/native/operations/")
 		terminal := strings.HasSuffix(id, "/terminal")
@@ -214,6 +237,7 @@ type nativeBridgeFixture struct {
 	owner    *nativeBridgeOwner
 	config   nativecontroller.Configuration
 	userData string
+	path     string
 }
 
 func nativeBridgeSetup(t *testing.T, mode string) nativeBridgeFixture {
@@ -236,7 +260,8 @@ func nativeBridgeSetup(t *testing.T, mode string) nativeBridgeFixture {
 	endpoint := nativeidentity.Configuration{Endpoint: server.URL, TLS: controllerTLS, DomainID: domain, PolicyDigest: policy.Digest(), OwnerServerLeaf: owner.descriptor.OwnerServerLeaf, OwnerClientLeaf: owner.descriptor.OwnerClientLeaf}
 	budget := admission.Resources{CPU: 4000, RAM: 8192, Disk: 16384, Runners: 4}
 	config := admission.Config{Global: budget, Hosts: map[string]admission.Host{"a": {Budget: budget, Mode: "enabled", Healthy: true, ObservedAt: time.Now()}}, Pools: map[string]admission.Pool{bridgePool: {Budget: budget, Hosts: []string{"a"}}}, MaxObservationAge: time.Hour}
-	s, e := admission.OpenSQLite(filepath.Join(t.TempDir(), "ledger.db"), config)
+	path := filepath.Join(t.TempDir(), "ledger.db")
+	s, e := admission.OpenSQLite(path, config)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -294,14 +319,17 @@ func nativeBridgeSetup(t *testing.T, mode string) nativeBridgeFixture {
 	if e != nil {
 		t.Fatal(e)
 	}
-	return nativeBridgeFixture{c, s, plan, host, auth, digest, owner, cconfig, string(payload)}
+	return nativeBridgeFixture{c, s, plan, host, auth, digest, owner, cconfig, string(payload), path}
 }
 
 func TestNativeStockBridgeUsesActualSourceAndCanonicalCoordinator(t *testing.T) {
-	for _, mode := range []string{"", "binding-drift", "create-drop", "source-pool", "source-agent"} {
+	for _, mode := range []string{"", "binding-drift", "create-drop", "source-pool", "source-agent", "identity-drift", "identity-missing"} {
 		t.Run(mode, func(t *testing.T) {
 			f := nativeBridgeSetup(t, mode)
+			var sourceReads atomic.Int32
+			var replaced atomic.Bool
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sourceReads.Add(1)
 				if r.Method != "GET" {
 					t.Error("unexpected source mutation")
 				}
@@ -319,7 +347,14 @@ func TestNativeStockBridgeUsesActualSourceAndCanonicalCoordinator(t *testing.T) 
 					if mode == "source-pool" {
 						pool = bridgeRepo
 					}
-					json.NewEncoder(w).Encode(map[string]any{"id": "99999999-9999-4999-8999-999999999999", "name": "runner-test", "pool_id": pool, "provider_name": "stock", "agent_id": 123, "status": "creating", "runner_status": "pending"})
+					id := "99999999-9999-4999-8999-999999999999"
+					status, runner := "creating", "pending"
+					if replaced.Load() {
+						// A same-name replacement occupies the current listing.
+						id = "88888888-8888-4888-8888-888888888888"
+						status, runner = "running", "idle"
+					}
+					json.NewEncoder(w).Encode(map[string]any{"id": id, "name": "runner-test", "pool_id": pool, "provider_name": "stock", "agent_id": 123, "status": status, "runner_status": runner})
 				case "/api/v1/metadata/credentials/runner":
 					if r.Header.Get("Authorization") != "Bearer instance-secret" {
 						t.Error("wrong metadata credential")
@@ -360,7 +395,14 @@ func TestNativeStockBridgeUsesActualSourceAndCanonicalCoordinator(t *testing.T) 
 				t.Fatal(e)
 			}
 			defer metadata.Close()
-			facade, e := NewNativeStock(context.Background(), f.s, "controller", map[string]NativeStockPool{bridgePool: {Metadata: metadata, Ownership: ownership, Hosts: map[string]nativecontroller.Configuration{"a": f.config}}})
+			pools := map[string]NativeStockPool{bridgePool: {Metadata: metadata, Ownership: ownership, Hosts: map[string]nativecontroller.Configuration{"a": f.config}}}
+			if _, e = NewNativeStock(context.Background(), f.s, "controller", pools); e == nil {
+				t.Fatal("bridge constructed without the explicit original handle journal")
+			}
+			if e = f.s.PrepareOfflineStockCreateHandleJournal(context.Background()); e != nil {
+				t.Fatal(e)
+			}
+			facade, e := NewNativeStock(context.Background(), f.s, "controller", pools)
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -388,8 +430,12 @@ func TestNativeStockBridgeUsesActualSourceAndCanonicalCoordinator(t *testing.T) 
 			b.OSType = common.Linux
 			result, e := facade.CreateStockProvider(context.Background(), b, f.auth)
 			if mode == "" {
-				if e != nil || result.Status != common.InstanceRunning || result.ProviderID != b.Name {
+				if e != nil || result.Status != common.InstanceRunning || result.Name != b.Name || result.ProviderID == b.Name {
 					t.Fatal(result, e)
+				}
+				original, err := stockhandle.Parse(result.ProviderID)
+				if err != nil {
+					t.Fatal("published provider identity is not the opaque original handle", err)
 				}
 				f.owner.mu.Lock()
 				permit := f.owner.parent.Envelope.PermitID
@@ -398,11 +444,87 @@ func TestNativeStockBridgeUsesActualSourceAndCanonicalCoordinator(t *testing.T) 
 				if err != nil || linked.Runner.RunnerID != 123 || linked.Instance.Name != b.Name || linked.StockSourceIdentity != observed.SourceIdentity() || linked.ProfileSequence <= 0 {
 					t.Fatal("authentic runner incarnation not persisted", err, linked)
 				}
-				if _, e = facade.CreateStockProvider(context.Background(), b, f.auth); e == nil {
-					t.Fatal("repeated create reported stale instance as live")
+				record, err := f.s.LookupStockCreateHandle(context.Background(), f.auth, original)
+				if err != nil || record.PermitID != permit || record.ResourceID != bridgeResource || record.NativeName != b.Name ||
+					record.StockInstanceID != "99999999-9999-4999-8999-999999999999" || record.StockSourceIdentity != observed.SourceIdentity() {
+					t.Fatal("committed binding is not the original GARM row and incarnation", record, err)
 				}
-			} else if e == nil {
-				t.Fatal("uncertain or wrong source succeeded")
+				receipt, err := f.s.LookupStockIdentityReceipt(context.Background(), f.auth, original)
+				if err != nil || receipt.Handle != original || receipt.Record.ResourceID != bridgeResource ||
+					receipt.Record.Generation != bridgeGeneration || receipt.Record.CreateOperationID != bridgeCreateOp ||
+					receipt.Record.StartOperationID != bridgeStartOp || receipt.Record.PermitID != permit {
+					t.Fatal("versioned identity receipt is not the committed incarnation evidence", receipt, err)
+				}
+				// A repeated identical command is a safe refusal, never a live
+				// Running claim from history and never another CREATE: stock
+				// GARM persists the response verbatim. The listing now shows a
+				// same-name replacement and must still be ignored, and no
+				// bootstrap metadata is re-read.
+				replaced.Store(true)
+				reads := sourceReads.Load()
+				if again, err := facade.CreateStockProvider(context.Background(), b, f.auth); err == nil || again.ProviderID != "" || again.Status != "" {
+					t.Fatal("historical original was presented as a live CREATE", again, err)
+				}
+				if sourceReads.Load() != reads {
+					t.Fatal("replay re-read the stock source")
+				}
+				// The exact committed handle stays retrievable through the
+				// authorized recovery read, and the durable attempt classifies
+				// as committed rather than absent.
+				commandDigest, err := StockCommandDigest("controller", f.auth.ProviderName, b)
+				if err != nil {
+					t.Fatal(err)
+				}
+				attempt, recovered, err := f.s.ClassifyOfflineProtectedStockCreate(context.Background(), key("controller", bridgePool, b.Name), f.auth, commandDigest)
+				if err != nil || attempt != admission.OfflineStockCreateCommitted || recovered != record {
+					t.Fatal("authorized recovery lost the committed original", attempt, recovered, err)
+				}
+				// A restart reopens the ledger and rebuilds the bridge: the same
+				// original handle is recovered and the binding still names the
+				// original incarnation, never a same-name replacement.
+				if e = f.s.Close(); e != nil {
+					t.Fatal(e)
+				}
+				f.s, e = admission.OpenSQLite(f.path, admission.Config{})
+				if e != nil {
+					t.Fatal(e)
+				}
+				t.Cleanup(func() { f.s.Close() })
+				f.owner.mu.Lock()
+				f.owner.store = f.s
+				f.owner.mu.Unlock()
+				f.config.Store = f.s
+				pools[bridgePool] = NativeStockPool{Metadata: metadata, Ownership: ownership, Hosts: map[string]nativecontroller.Configuration{"a": f.config}}
+				restarted, err := NewNativeStock(context.Background(), f.s, "controller", pools)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reads = sourceReads.Load()
+				if again, err := restarted.CreateStockProvider(context.Background(), b, f.auth); err == nil || again.ProviderID != "" || again.Status != "" {
+					t.Fatal("restart presented the historical original as a live CREATE", again, err)
+				}
+				if sourceReads.Load() != reads {
+					t.Fatal("restart replay re-read the stock source")
+				}
+				retained, err := f.s.LookupStockCreateHandle(context.Background(), f.auth, original)
+				if err != nil || retained != record {
+					t.Fatal("restart replaced the original binding", retained, err)
+				}
+			} else {
+				if e == nil {
+					t.Fatal("uncertain or wrong source succeeded")
+				}
+				// No usable handle escapes an uncommitted or unknown original,
+				// and a repeated command never dispatches CREATE again. An
+				// unresolved or conflicting attempt refuses before any source
+				// read; a never-admitted command stays a legitimate first try.
+				reads := sourceReads.Load()
+				if again, err := facade.CreateStockProvider(context.Background(), b, f.auth); err == nil || again.ProviderID != "" || again.Status != "" {
+					t.Fatal("uncommitted original produced a usable handle", again, err)
+				}
+				if !strings.HasPrefix(mode, "source-") && sourceReads.Load() != reads {
+					t.Fatal("unresolved replay re-read bootstrap metadata")
+				}
 			}
 			f.owner.mu.Lock()
 			if mode == "binding-drift" && (f.owner.bootstrapCalls != 0 || f.owner.startCalls != 0) {

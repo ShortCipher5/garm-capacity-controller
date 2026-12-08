@@ -152,13 +152,33 @@ function validRetainedHistory(history, observed, scopes) {
   return true;
 }
 
+function validRetainedUsage(usage, history, observed) {
+  const expires = timestamp(usage?.expires_at), historyExpires = timestamp(history?.expires_at);
+  if (!exactKeys(usage, ["expires_at", "jobs"], ["selection_limited"]) || !expires || !historyExpires ||
+      expires.exact <= observed.exact || expires.exact > historyExpires.exact ||
+      (Object.hasOwn(usage, "selection_limited") && usage.selection_limited !== true) ||
+      !Array.isArray(usage.jobs) || usage.jobs.length === 0 || usage.jobs.length > 32) return false;
+  const scopes = new Set(history.workflows.map(w => [w.source, w.repository_id, w.workflow_id].join(":")));
+  const seen = new Set();
+  for (const row of usage.jobs) {
+    if (!exactKeys(row, ["source", "repository_id", "workflow_id", "run_id", "attempt", "job_id", "resource_usage"]) ||
+        typeof row.source !== "string" || !["repository_id", "workflow_id", "run_id", "attempt", "job_id"].every(key => decimal(row[key])) ||
+        !scopes.has([row.source, row.repository_id, row.workflow_id].join(":"))) return false;
+    const key = ciJobKey(row, row.job_id);
+    const measured = validateCIJobResourceUsage(row.resource_usage);
+    if (seen.has(key) || !measured || (measured.as_of !== null && timestamp(measured.as_of).exact > observed.exact)) return false;
+    seen.add(key);
+  }
+  return true;
+}
+
 export function validateCIHealthSnapshot(value) {
   const fail = () => { throw new Error("CI Health response unavailable."); };
-  if (!exactKeys(value, ["state", "timing"], ["observed_at", "coverage", "history", "usage_expires_at"]) ||
+  if (!exactKeys(value, ["state", "timing"], ["observed_at", "coverage", "history", "usage_expires_at", "retained_usage"]) ||
       !exactKeys(value.timing, ["attempts"]) || !Array.isArray(value.timing.attempts) ||
       value.timing.attempts.length > 25) fail();
   if (value.state === "unavailable") {
-    if (Object.hasOwn(value, "observed_at") || Object.hasOwn(value, "coverage") || Object.hasOwn(value, "history") || Object.hasOwn(value, "usage_expires_at") || value.timing.attempts.length !== 0) fail();
+    if (!exactKeys(value, ["state", "timing"]) || value.timing.attempts.length !== 0) fail();
     return value;
   }
   const observed = timestamp(value.observed_at);
@@ -170,6 +190,8 @@ export function validateCIHealthSnapshot(value) {
   let jobCount = 0;
   let stepCount = 0;
   const handles = new Set();
+  const invalidUsage = new Set();
+  let validUsage = 0;
   for (const a of value.timing.attempts) {
     if (!exactKeys(a, ["source", "repository_id", "workflow_id", "run_id", "attempt", "observed_at", "status", "jobs"], ["wall", "elapsed", "conclusion", "status_observed_at", "run_link_handle"]) ||
         typeof a.source !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(a.source) || a.source.trim() !== a.source ||
@@ -190,7 +212,6 @@ export function validateCIHealthSnapshot(value) {
       if (!exactKeys(j, ["id", "status", "steps"], ["queue", "waiting", "creation_to_start", "execution", "elapsed", "conclusion", "job_link_handle", "status_observed_at", "resource_usage"]) ||
           !validStatusObservation(j, at) ||
           (Object.hasOwn(j, "job_link_handle") && (!validCIJobHandle(j.job_link_handle) || handles.has(j.job_link_handle))) ||
-          (Object.hasOwn(j, "resource_usage") && validateCIJobResourceUsage(j.resource_usage) === null) ||
           !decimal(j.id) || jobs.has(j.id) || !phases.includes(j.status) || !validConclusion(j) ||
           !validSpan(j, "queue", ["running", "completed"].includes(j.status), true) ||
           !validSpan(j, "waiting", j.status === "queued", true) ||
@@ -198,6 +219,12 @@ export function validateCIHealthSnapshot(value) {
           !validSpan(j, "execution", j.status === "completed") ||
           !validSpan(j, "elapsed", j.status === "running") || !Array.isArray(j.steps) ||
           j.steps.length > 1000 - stepCount) fail();
+      // Usage is supplemental to exact timing and navigation. Refuse a
+      // malformed attachment without discarding the verified identity row.
+      if (Object.hasOwn(j, "resource_usage")) {
+        if (validateCIJobResourceUsage(j.resource_usage) === null) invalidUsage.add(j);
+        else validUsage++;
+      }
       jobs.add(j.id);
       if (j.job_link_handle) handles.add(j.job_link_handle);
       stepCount += j.steps.length;
@@ -213,14 +240,23 @@ export function validateCIHealthSnapshot(value) {
   }
   if (Object.hasOwn(value, "history") &&
       (value.coverage !== "observed_subset" || !validRetainedHistory(value.history, observed, scopes))) fail();
-  // Older producers can supply resource_usage without a display deadline.
-  // Keep timing, history and navigation available when usage cannot be shown.
-  if (ciUsageExpiry(value) === null && (Object.hasOwn(value, "usage_expires_at") ||
-      value.timing.attempts.some(a => a.jobs.some(j => Object.hasOwn(j, "resource_usage"))))) {
-    const {usage_expires_at, ...plain} = value;
-    return {...plain, timing: {attempts: value.timing.attempts.map(a => ({...a, jobs: a.jobs.map(({resource_usage, ...job}) => job)}))}};
+  if (Object.hasOwn(value, "retained_usage") && !validRetainedUsage(value.retained_usage, value.history, observed)) {
+    const {retained_usage, ...timing} = value;
+    value = timing;
   }
-  return value;
+  // Older producers can supply usage without a display deadline. Drop all
+  // usage without a valid lease, or just the invalid rows with a valid one.
+  // Keep exact timing, history and navigation and never synthesize usage.
+  const dropAllUsage = validUsage === 0 || ciUsageExpiry(value) === null;
+  if (invalidUsage.size === 0 && (!dropAllUsage ||
+      (validUsage === 0 && !Object.hasOwn(value, "usage_expires_at")))) return value;
+  const {usage_expires_at, ...plain} = value;
+  const attemptsWithUsage = value.timing.attempts.map(attempt => ({...attempt, jobs: attempt.jobs.map(job => {
+    if (!Object.hasOwn(job, "resource_usage") || (!dropAllUsage && !invalidUsage.has(job))) return job;
+    const {resource_usage, ...timingJob} = job;
+    return timingJob;
+  })}));
+  return {...(dropAllUsage ? plain : value), timing: {attempts: attemptsWithUsage}};
 }
 
 export function ciAttemptKey(a) {
@@ -284,6 +320,11 @@ export function ciUsageLease(value, wall = Date.now(), monotonic = performance.n
 
 export function ciHistoryLease(value, wall = Date.now(), monotonic = performance.now()) {
   const expires = timestamp(value?.history?.expires_at);
+  return boundedCILease(value, expires?.milliseconds, wall, monotonic);
+}
+
+export function ciRetainedUsageLease(value, wall = Date.now(), monotonic = performance.now()) {
+  const expires = timestamp(value?.retained_usage?.expires_at);
   return boundedCILease(value, expires?.milliseconds, wall, monotonic);
 }
 

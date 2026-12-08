@@ -15,16 +15,33 @@ import (
 
 // Recheck reads actual host firewall and both veth ends in the held namespace.
 // No adopted JSON record or caller boolean can mint this capability.
-func (b Birth) Recheck(ctx context.Context) (result error) {
-	if b.failed == nil || b.failed.Load() {
+func (b Birth) Recheck(ctx context.Context) error {
+	return b.recheckWith(ctx, b.readback)
+}
+
+func (b Birth) recheckWith(ctx context.Context, readback func(context.Context) error) error {
+	if b.failed == nil || b.failed.Load() || ctx == nil || ctx.Err() != nil {
 		return ErrRefused
 	}
-	defer func() {
-		if result != nil {
-			b.failed.Store(true)
+	// Only the independent deadline or failed evidence, not a canceled
+	// recipient, can poison the retained boundary. This remains read-only.
+	check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if e := readback(check); e != nil || check.Err() != nil {
+		b.failed.Store(true)
+		if e != nil {
+			return e
 		}
-	}()
-	if ctx == nil || ctx.Err() != nil || b.peer == nil || !b.peer.Alive() || b.record.BirthID != b.peer.BirthID() || b.policy.digest != b.record.PolicyDigest {
+		return ErrUnknown
+	}
+	if b.failed.Load() || ctx.Err() != nil {
+		return ErrRefused
+	}
+	return nil
+}
+
+func (b Birth) readback(ctx context.Context) error {
+	if b.peer == nil || !b.peer.Alive() || b.record.BirthID != b.peer.BirthID() || b.policy.digest != b.record.PolicyDigest {
 		return ErrRefused
 	}
 	ns, e := b.peer.NetworkNamespace()
@@ -52,9 +69,7 @@ func (b Birth) Recheck(ctx context.Context) (result error) {
 	}
 	defer helper.Close()
 	raw, _ := json.Marshal(installRequest{1, b.record.BirthID, b.record.Namespace, b.policy.spec})
-	child, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(child, "/proc/self/fd/6", "inspect")
+	cmd := exec.CommandContext(ctx, "/proc/self/fd/6", "inspect")
 	cmd.ExtraFiles = []*os.File{ns, ip, nft, helper}
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
 	cmd.Dir = "/"

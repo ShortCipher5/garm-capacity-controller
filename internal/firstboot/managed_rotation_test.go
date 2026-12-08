@@ -228,3 +228,27 @@ func TestManagedRotationLostRegistryPhaseRetainsOldRemoteKeyUntilExplicitRetry(t
 		t.Fatal(op, stages, commits)
 	}
 }
+
+type managedSnapshotStore struct {
+	*managedMemory
+	check func()
+}
+
+func (m *managedSnapshotStore) ManagedRotations(ctx context.Context) (map[string]ManagedRotationOperation, error) {
+	m.check()
+	return m.managedMemory.ManagedRotations(ctx)
+}
+
+func TestManagedRotationTargetsSerializesLedgerAndWorkerState(t *testing.T) {
+	store := &managedSnapshotStore{managedMemory: &managedMemory{}}
+	s := &ManagedRotationService{store: store}
+	store.check = func() {
+		if s.mu.TryLock() {
+			s.mu.Unlock()
+			t.Error("worker could clear running during the snapshot")
+		}
+	}
+	if _, err := s.Targets(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}

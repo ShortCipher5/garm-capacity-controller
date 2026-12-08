@@ -53,6 +53,23 @@ func TestConnectionHTTPReviewGateAndLateObservation(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Review == nil || result.ConnectionRevision != 2 {
 		t.Fatal("dynamic reviewed observation missing", w.Body.String())
 	}
+	// An approved dynamic connector and authentic read-only review are still
+	// not an enrollment permit while guided enrollment is off.
+	enroll, err := json.Marshal(enrollHostRequest{
+		Name: "must-stay-unenrolled", Mode: "disabled", Review: result.Review,
+		Budget: admission.Resources{CPU: 1, RAM: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrollReq := httptest.NewRequest("POST", "https://127.0.0.1/admin/api/v1/hosts", strings.NewReader(string(enroll)))
+	enrollReq.Header.Set("Authorization", "Bearer "+write)
+	enrollReq.Header.Set("Content-Type", "application/json")
+	enrollResp := httptest.NewRecorder()
+	h.ServeHTTP(enrollResp, enrollReq)
+	if enrollResp.Code != 409 || !strings.Contains(enrollResp.Body.String(), "guided host enrollment is not configured") {
+		t.Fatalf("dynamic review fell back to ordinary enrollment: %d %s", enrollResp.Code, enrollResp.Body.String())
+	}
 	if w := send("POST", `{"action":"revoke","id":"dynamic","expected_revision":2}`, write, ""); w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}

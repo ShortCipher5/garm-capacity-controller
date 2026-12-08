@@ -173,6 +173,9 @@ func (s *SQLiteStore) TransitionConnection(ctx context.Context, id string, expec
 	return c, err
 }
 func (s *SQLiteStore) writeConnection(tx *sql.Tx, c Connection) error {
+	if err := s.revokeConnectedHostTx(tx, c.ID); err != nil {
+		return err
+	}
 	encoded, err := json.Marshal(c)
 	if err != nil {
 		return err

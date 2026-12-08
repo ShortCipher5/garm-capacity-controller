@@ -30,6 +30,7 @@ var Err = errors.New("Incus setup unavailable; inspect before retrying")
 var simpleUser = regexp.MustCompile("^[a-z_][a-z0-9_-]{0,31}$")
 var pkgVersion = regexp.MustCompile(`^[0-9][0-9a-zA-Z.+:~-]{0,79}$`)
 var simpleVersion = regexp.MustCompile("^[0-9]+[.][0-9]+([.][0-9]+)?([-+][a-zA-Z0-9.+~-]+)?$")
+var rootStorageDriver = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 
 type Target struct {
 	Address          string              `json:"address"`
@@ -39,14 +40,58 @@ type Target struct {
 	AdminFingerprint string              `json:"admin_key_fingerprint"`
 	Bootstrap        *ConnectorBootstrap `json:"-"`
 }
+
+// BridgeAPTHint is a sanitized, display-only observation of the target's APT
+// cache. Even a positive hint does not authenticate Debian metadata, establish
+// the complete transaction, or authorize an install.
+type BridgeAPTHint struct {
+	Status       string `json:"status"`
+	Version      string `json:"version,omitempty"`
+	Architecture string `json:"architecture,omitempty"`
+}
+
+var bridgeAPTHintArchitecture = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+
+func (h BridgeAPTHint) valid() bool {
+	switch h.Status {
+	case "unverified_local_candidate":
+		if h.Architecture == "all" || h.Architecture == "any" || h.Architecture == "native" || h.Architecture == "source" {
+			return false
+		}
+		return pkgVersion.MatchString(h.Version) && bridgeAPTHintArchitecture.MatchString(h.Architecture)
+	case "local_metadata_unavailable", "additional_changes_require_review":
+		return h.Version == "" && h.Architecture == ""
+	default:
+		return false
+	}
+}
+
+// ResourceMonitorHint describes only metadata in the fixed collector slot on
+// the authenticated inspection host. No code identity, activation, health,
+// enrollment authority, or proof of absence is represented.
+type ResourceMonitorHint struct {
+	State     string `json:"state"`
+	Collector string `json:"collector"`
+}
+
+func (h ResourceMonitorHint) Valid() bool {
+	return h.State == "present_unverified" && h.Collector == Tier2PressureCollector
+}
+
 type Report struct {
-	DaemonLeaf  []byte `json:"-"`
-	Certificate string `json:"server_certificate_sha256,omitempty"`
-	Outcome     string `json:"outcome"`
-	State       string `json:"state"`
-	Version     string `json:"server_version"`
-	Nonce       string `json:"nonce"`
-	Eligible    *bool  `json:"placement_eligible"`
+	CleanBaselineReceipt string               `json:"clean_baseline_receipt,omitempty"`
+	ResourceMonitorHint  *ResourceMonitorHint `json:"resource_monitor_hint,omitempty"`
+	IncusPreflightReason string               `json:"incus_preflight_reason,omitempty"`
+	NativeArchitecture   string               `json:"native_architecture,omitempty"`
+	RootStorageDriver    string               `json:"root_storage_driver,omitempty"`
+	BridgeAPTHint        *BridgeAPTHint       `json:"bridge_apt_hint,omitempty"`
+	DaemonLeaf           []byte               `json:"-"`
+	Certificate          string               `json:"server_certificate_sha256,omitempty"`
+	Outcome              string               `json:"outcome"`
+	State                string               `json:"state"`
+	Version              string               `json:"server_version"`
+	Nonce                string               `json:"nonce"`
+	Eligible             *bool                `json:"placement_eligible"`
 }
 
 func (t Target) Valid() bool {
@@ -59,11 +104,57 @@ func (t Target) Review(r Report) string {
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 func (r Report) Mutable() bool { return r.State == "missing" || r.State == "pristine" }
+
+// ValidIncusPreflightReason only classifies an observed state. The reason is
+// not a plan, does not widen Mutable, and has no role in apply authorization.
+func ValidIncusPreflightReason(state, reason string) bool {
+	switch state {
+	case "missing":
+		return reason == "clean_candidate"
+	case "pristine":
+		return reason == "ready_for_initialization"
+	case "configured":
+		return reason == "configured_preserve"
+	case "pristine_missing_dnsmasq":
+		return reason == "bridge_prerequisite_missing"
+	case "unsupported":
+		return reason == "unsupported_platform" || reason == "unsupported_daemon_version"
+	case "manual_review":
+		switch reason {
+		case "daemon_inactive", "retained_or_partial", "daemon_unavailable", "local_inventory_unknown",
+			"bridge_prerequisite_unverified", "no_supported_package_candidate":
+			return true
+		}
+	}
+	return false
+}
+
 func (r Report) valid(mode, nonce string) bool {
+	if r.CleanBaselineReceipt != "" && (mode != "inspect" || r.State != "pristine" || r.Outcome != "observed" || !bridgeCanonicalSHA256(r.CleanBaselineReceipt)) {
+		return false
+	}
+	if r.ResourceMonitorHint != nil && (mode != "inspect" || !r.ResourceMonitorHint.Valid()) {
+		return false
+	}
+	if r.IncusPreflightReason != "" && (mode != "inspect" || !ValidIncusPreflightReason(r.State, r.IncusPreflightReason)) {
+		return false
+	}
+	if r.BridgeAPTHint != nil && (mode != "inspect" || r.State != "pristine_missing_dnsmasq" || !r.BridgeAPTHint.valid()) {
+		return false
+	}
 	if r.Nonce != nonce || r.Eligible == nil || *r.Eligible || len(r.Version) > 80 || (r.State != "missing" && r.Version != "" && !simpleVersion.MatchString(r.Version)) {
 		return false
 	}
-	if r.State == "configured" {
+	if r.RootStorageDriver != "" && (mode != "inspect" || r.State != "configured" ||
+		!rootStorageDriver.MatchString(r.RootStorageDriver)) {
+		return false
+	}
+	// These optional fields are useful only as a pair on a read-only,
+	// pristine missing-helper report. Their absence preserves diagnosis,
+	// but cannot establish the identity required for a package review.
+	bridgeIdentity := mode == "inspect" && r.State == "pristine_missing_dnsmasq" &&
+		(r.Certificate != "" || r.NativeArchitecture != "")
+	if r.State == "configured" || bridgeIdentity {
 		raw, e := hex.DecodeString(r.Certificate)
 		if e != nil || len(raw) != 32 || hex.EncodeToString(raw) != r.Certificate {
 			return false
@@ -71,12 +162,19 @@ func (r Report) valid(mode, nonce string) bool {
 	} else if r.Certificate != "" {
 		return false
 	}
+	if bridgeIdentity {
+		if !bridgeInputNativeArchitecture(r.NativeArchitecture) || !bridgeCanonicalSHA256(r.Certificate) {
+			return false
+		}
+	} else if r.NativeArchitecture != "" {
+		return false
+	}
 	switch r.State {
 	case "missing":
 		if !pkgVersion.MatchString(r.Version) {
 			return false
 		}
-	case "configured", "pristine":
+	case "configured", "pristine", "pristine_missing_dnsmasq":
 		if r.Version == "" {
 			return false
 		}
@@ -88,6 +186,58 @@ func (r Report) valid(mode, nonce string) bool {
 		return r.Outcome == "observed"
 	}
 	return (r.Outcome == "verified" && r.State == "configured") || r.Outcome == "changed" || r.Outcome == "refused"
+}
+
+// The normal Go JSON struct decoder case-folds key names and silently takes
+// the last occurrence. Do not let its normalization mint an identity pair
+// or promote auxiliary observations from an ambiguous wire document.
+func exactBridgeInspectionIdentityKeys(raw []byte) bool {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	if first, err := d.Token(); err != nil || first != json.Delim('{') {
+		return false
+	}
+	seen := map[string]bool{}
+	for d.More() {
+		key, err := d.Token()
+		name, ok := key.(string)
+		if err != nil || !ok {
+			return false
+		}
+		var value json.RawMessage
+		if d.Decode(&value) != nil {
+			return false
+		}
+		const monitorKey = "resource_monitor_hint"
+		if strings.EqualFold(name, monitorKey) {
+			if name != monitorKey || seen[name] || !exactResourceMonitorHintJSON(value) {
+				return false
+			}
+			seen[name] = true
+		}
+		for _, canonical := range []string{"native_architecture", "server_certificate_sha256", "root_storage_driver", "incus_preflight_reason", "clean_baseline_receipt"} {
+			if strings.EqualFold(name, canonical) {
+				if name != canonical || seen[name] || len(value) < 3 || value[0] != '"' || value[len(value)-1] != '"' {
+					return false
+				}
+				seen[name] = true
+			}
+		}
+	}
+	last, err := d.Token()
+	return err == nil && last == json.Delim('}') && d.Decode(new(any)) == io.EOF
+}
+
+func exactResourceMonitorHintJSON(value []byte) bool {
+	if !uniqueBridgeInputJSONFields(value) {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(value, &fields) != nil || len(fields) != 2 {
+		return false
+	}
+	var hint ResourceMonitorHint
+	return json.Unmarshal(fields["state"], &hint.State) == nil &&
+		json.Unmarshal(fields["collector"], &hint.Collector) == nil && hint.Valid()
 }
 
 type capBuffer struct{ bytes.Buffer }
@@ -102,23 +252,60 @@ func (t Target) Run(ctx context.Context, key ssh.Signer, previous *Report) (Repo
 	return t.run(ctx, key, previous, (&net.Dialer{Timeout: 5 * time.Second}).DialContext)
 }
 func (t Target) run(ctx context.Context, key ssh.Signer, prev *Report, dial func(context.Context, string, string) (net.Conn, error)) (Report, error) {
+	return t.runWithClean(ctx, key, prev, nil, dial)
+}
+func (t Target) runWithClean(ctx context.Context, key ssh.Signer, prev *Report, baseline *CleanBaseline, dial func(context.Context, string, string) (net.Conn, error)) (Report, error) {
+	return t.runWithCleanGuard(ctx, key, prev, baseline, dial, nil)
+}
+func (t Target) runWithCleanGuard(ctx context.Context, key ssh.Signer, prev *Report, baseline *CleanBaseline, dial func(context.Context, string, string) (net.Conn, error), stillAuthorized func(context.Context) bool) (Report, error) {
+	return t.runWithSetupReceipt(ctx, key, prev, baseline, dial, stillAuthorized, "", false)
+}
+
+func (t Target) runWithSetupReceipt(ctx context.Context, key ssh.Signer, prev *Report, baseline *CleanBaseline, dial func(context.Context, string, string) (net.Conn, error), stillAuthorized func(context.Context) bool, attempt string, recover bool) (Report, error) {
 	var z Report
-	if !t.Valid() || key == nil || ssh.FingerprintSHA256(key.PublicKey()) != t.AdminFingerprint {
+	if ctx == nil || ctx.Err() != nil || !t.Valid() || key == nil || ssh.FingerprintSHA256(key.PublicKey()) != t.AdminFingerprint {
 		return z, Err
 	}
 	mode, state, version := "inspect", "", ""
 	if prev != nil {
-		if !prev.Mutable() || !prev.valid("inspect", prev.Nonce) {
+		if !prev.Mutable() || !prev.valid("inspect", prev.Nonce) || (baseline == nil && prev.CleanBaselineReceipt != "") {
 			return z, Err
 		}
 		mode, state, version = "apply", prev.State, prev.Version
+	}
+	if attempt != "" && (baseline == nil || t.Bootstrap == nil || !bridgeCanonicalSHA256(attempt) || (prev == nil) != recover) {
+		return z, Err
+	}
+
+	var clean cleanBaselineWire
+	if baseline != nil {
+		if !baseline.Valid(time.Now()) || (prev != nil && t.CleanReview(*baseline, *prev) == "") {
+			return z, Err
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, baseline.ExpiresAt)
+		defer cancel()
+		clean.Baseline = *baseline
+		if prev != nil {
+			clean.ReviewNonce = prev.Nonce
+			clean.ReviewReceipt = prev.CleanBaselineReceipt
+		}
 	}
 	n := make([]byte, 32)
 	if _, e := rand.Read(n); e != nil {
 		return z, Err
 	}
 	nonce := hex.EncodeToString(n)
+	if attempt != "" && !recover {
+		nonce = attempt
+	}
 	address := net.JoinHostPort(t.Address, strconv.Itoa(int(t.Port)))
+	guard := func() bool {
+		return ctx.Err() == nil && (stillAuthorized == nil || stillAuthorized(ctx)) && ctx.Err() == nil
+	}
+	if !guard() {
+		return z, Err
+	}
 	conn, e := dial(ctx, "tcp", address)
 	if e != nil {
 		return z, Err
@@ -143,7 +330,18 @@ func (t Target) run(ctx context.Context, key ssh.Signer, prev *Report, dial func
 	}
 	defer s.Close()
 	// No request field enters a shell command. Both script and command are compiled in.
-	wire := []any{mode, state, version, nonce}
+	wireMode := mode
+	if baseline != nil {
+		wireMode += "-clean"
+	}
+	if recover {
+		wireMode, mode, state = "recover-clean", "apply", attempt
+	}
+	wire := []any{wireMode, state, version, nonce}
+	if baseline != nil {
+		wire = append(wire, clean)
+	}
+
 	if t.Bootstrap != nil && mode == "apply" {
 		wire = append(wire, map[string]string{"project": t.Bootstrap.Project, "listen": t.Bootstrap.Listen, "fingerprint": t.Bootstrap.Fingerprint, "public_der": t.Bootstrap.PublicDER})
 	}
@@ -153,7 +351,7 @@ func (t Target) run(ctx context.Context, key ssh.Signer, prev *Report, dial func
 	s.Stdout = out
 	s.Stderr = io.Discard
 	command := "/usr/bin/sudo -n /usr/bin/python3 -I -c '" + strings.ReplaceAll(recipe, "'", "'\"'\"'") + "'"
-	if s.Run(command) != nil {
+	if !guard() || s.Run(command) != nil {
 		return z, Err
 	}
 	dec := json.NewDecoder(bytes.NewReader(out.Bytes()))
@@ -162,7 +360,7 @@ func (t Target) run(ctx context.Context, key ssh.Signer, prev *Report, dial func
 		Report
 		DER string `json:"enrolled_public_der,omitempty"`
 	}
-	if dec.Decode(&wireReply) != nil || dec.Decode(new(any)) != io.EOF {
+	if !exactBridgeInspectionIdentityKeys(out.Bytes()) || dec.Decode(&wireReply) != nil || dec.Decode(new(any)) != io.EOF {
 		return Report{}, Err
 	}
 	z = wireReply.Report
@@ -178,7 +376,9 @@ func (t Target) run(ctx context.Context, key ssh.Signer, prev *Report, dial func
 	} else if t.Bootstrap != nil && mode == "apply" && z.Outcome == "verified" {
 		return Report{}, Err
 	}
-	if !z.valid(mode, nonce) {
+	if !z.valid(mode, nonce) || (baseline == nil && z.CleanBaselineReceipt != "") ||
+		(baseline != nil && (!baseline.Valid(time.Now()) || mode == "inspect" && !validCleanInspection(z) && !validCleanDiagnostic(z) ||
+			mode == "apply" && (z.Outcome != "verified" || z.State != "configured"))) {
 		return Report{}, Err
 	}
 	return z, nil

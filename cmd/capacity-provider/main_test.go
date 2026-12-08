@@ -6,8 +6,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/garmprotocol"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +14,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/garmprotocol"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockhandle"
 )
 
 func environment(values map[string]string) func(string) string {
@@ -205,7 +209,31 @@ func (brokenDiscoveryOutput) Write([]byte) (int, error) { return 0, io.ErrClosed
 
 func TestDeleteInstanceMapsGatewayOutcomesToExitCodes(t *testing.T) {
 	var requests atomic.Int32
+	var guardedRequests atomic.Int32
+	handle, err := stockhandle.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reason := gateway.NativeStockBlockedRetirementOutcome
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == gatewayrpc.NativeStockDeletePath {
+			var body gatewayrpc.NativeStockDeletionRequest
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Handle != handle.String() || body.Controller != "controller-a" || body.PoolID != "pool-a" {
+				t.Error("guarded deletion lost the original authority")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			action := reason.OperatorAction()
+			if guardedRequests.Add(1) == 2 {
+				action = "untrusted text"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error": "stock provider outcome unavailable", "blocked_reason": string(reason), "operator_action": action,
+			})
+			return
+		}
 		if r.Method != "POST" || r.URL.Path != "/v1/delete" {
 			t.Error("wrong delete route")
 			http.Error(w, "route", http.StatusNotFound)
@@ -268,6 +296,23 @@ func TestDeleteInstanceMapsGatewayOutcomesToExitCodes(t *testing.T) {
 	delete(env, "GARM_INSTANCE_ID")
 	if exit := run(context.Background(), environment(env), strings.NewReader(""), &output); exit != 1 || requests.Load() != 4 {
 		t.Fatalf("missing instance id reached gateway exit=%d requests=%d", exit, requests.Load())
+	}
+	config.CreateOrigin, config.StockTLS = "stock-native-original-v1", &config.TLS
+	raw, err = json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("provider.json", raw)
+	env["GARM_INSTANCE_ID"] = handle.String()
+	var diagnostic bytes.Buffer
+	if exit := runWithDiagnostics(t.Context(), environment(env), strings.NewReader(""), &output, &diagnostic); exit != 1 ||
+		output.Len() != 0 || !strings.Contains(diagnostic.String(), string(reason)) || !strings.Contains(diagnostic.String(), reason.OperatorAction()) {
+		t.Fatalf("guarded hold did not reach stderr: exit=%d stdout=%q stderr=%q", exit, &output, &diagnostic)
+	}
+	diagnostic.Reset()
+	if exit := runWithDiagnostics(t.Context(), environment(env), strings.NewReader(""), &output, &diagnostic); exit != 1 ||
+		output.Len() != 0 || diagnostic.Len() != 0 || guardedRequests.Load() != 2 || requests.Load() != 4 {
+		t.Fatalf("malformed hold was reflected or retried: exit=%d stdout=%q stderr=%q", exit, &output, &diagnostic)
 	}
 }
 

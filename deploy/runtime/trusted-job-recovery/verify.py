@@ -143,11 +143,10 @@ def fetch(token, path):
         raise Invalid("GitHub observation unavailable") from None
 
 
-def observe(policy, receipt_raw, now, get):
-    released, deadline = validate_evidence(policy, receipt_raw, now)
+def match_attempt_job(policy, run, get_jobs):
+    """Bind a job in a bounded attempt response to both the repo ID and revision."""
     repo = policy["repo"]
-    stem = f"/repos/{repo}/actions/runs/{policy['run_id']}/attempts/{policy['attempt']}"
-    run = get(stem)
+    require(isinstance(run, dict), "invalid attempt snapshot")
     for key in ("repository", "head_repository"):
         remote_repo = run.get(key)
         require(isinstance(remote_repo, dict) and remote_repo.get("full_name") == repo and
@@ -158,7 +157,8 @@ def observe(policy, receipt_raw, now, get):
                 "GitHub attempt identity mismatch")
     require(run.get("head_sha") == policy["run_head_sha"], "fixture workflow revision mismatch")
 
-    response = get(stem + "/jobs?per_page=100")
+    response = get_jobs()
+    require(isinstance(response, dict), "invalid attempt job list")
     jobs, count = response.get("jobs"), response.get("total_count")
     require(type(count) is int and isinstance(jobs, list) and 0 < count <= 100 and len(jobs) == count,
             "incomplete or unbounded attempt job list")
@@ -175,6 +175,13 @@ def observe(policy, receipt_raw, now, get):
         require(positive_id(match.get(remote)) and match[remote] == policy[local],
                 "GitHub job ancestry mismatch")
     require(match.get("head_sha") == policy["run_head_sha"], "job revision mismatch")
+    return match
+
+
+def observe(policy, receipt_raw, now, get):
+    released, deadline = validate_evidence(policy, receipt_raw, now)
+    stem = f"/repos/{policy['repo']}/actions/runs/{policy['run_id']}/attempts/{policy['attempt']}"
+    match = match_attempt_job(policy, get(stem), lambda: get(stem + "/jobs?per_page=100"))
     require(match.get("status") in ("in_progress", "completed"),
             "original waiting job has no observed execution")
     require(positive_id(match.get("runner_id")) and match["runner_id"] == policy["expected_runner_id"],
