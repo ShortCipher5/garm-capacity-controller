@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/ed25519key"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/enrolledmonitoring"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/sshinventory"
@@ -145,7 +146,7 @@ func observerPressurePin(pin string) bool {
 }
 
 func observerPressureReviewerPin(key ed25519.PublicKey) string {
-	if len(key) != ed25519.PublicKeySize || bytes.Equal(key, make([]byte, ed25519.PublicKeySize)) {
+	if !ed25519key.ValidPublicKey(key) {
 		return ""
 	}
 	return observerPressureDERPin(key)

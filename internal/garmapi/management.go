@@ -65,6 +65,7 @@ type ManagementClient struct {
 	writes                    bool
 	disabledPoolCreation      bool
 	stockDisabledPoolCreation bool
+	stockStageSpecFingerprint string
 	mu                        managementMutex
 	discoveryGate             chan struct{}
 }

@@ -6,7 +6,7 @@ import {join} from "node:path";
 import React from "react";
 import {renderToStaticMarkup} from "react-dom/server";
 import {createServer} from "vite";
-import {ciHealthLease, ciHealthLeaseRemaining, ciHistoryLease, validateCIHealthSnapshot} from "./ci-health-client.js";
+import {ciHealthLease, ciHealthLeaseRemaining, ciHistoryLease, ciRetainedUsageLease, validateCIHealthSnapshot} from "./ci-health-client.js";
 
 const at = "2026-01-21T00:00:00.123456789Z";
 const scope = {source: "fixture", repository_id: "9007199254740993", workflow_id: "9007199254740995"};
@@ -27,6 +27,51 @@ function fixture() {
         current: {from: "2026-01-14T00:00:00.123456789Z", to: at, initial, retries: zeroBucket()},
       }]}};
 }
+
+function usageFixture() {
+  const view = fixture();
+  const job = {...scope, run_id: "9007199254740997", attempt: "1", job_id: "9007199254741001"};
+  const as_of = "2026-01-19T12:00:00Z";
+  view.retained_usage = {expires_at: "2026-01-21T00:00:20.123456789Z", jobs: [
+    {...job, resource_usage: {state: "partial", as_of, measured: {
+      samples: 3, window_ns: "6000000000",
+      cpu: {average_millicpu: "0", peak_interval_millicpu: "0", covered_ns: "2000000000", complete: false},
+      ram: {sample_peak_bytes: "67108864", gauge_samples: 3},
+      disk: {state: "verified", version: "disk-measured/v2", read: {bytes: "0", covered_ns: "2000000000", complete: false}},
+    }}},
+    {...job, attempt: "2", resource_usage: {state: "stale", as_of, reason: "stale_evidence"}},
+    {...job, job_id: "9007199254741002", resource_usage: {state: "unavailable", as_of, reason: "attribution_evidence_mismatch"}},
+    {...job, job_id: "9007199254741003", resource_usage: {state: "unavailable", as_of: null, reason: "collection_unavailable"}},
+  ]};
+  return view;
+}
+
+test("retained usage validates exact identities and expires independently of timing and history", () => {
+  const view = usageFixture();
+  assert.equal(validateCIHealthSnapshot(view), view);
+  const wall = Date.parse(at), mono = 50;
+  const lease = ciRetainedUsageLease(view, wall, mono);
+  assert.ok(lease);
+  assert.equal(ciHealthLeaseRemaining(view, lease, wall + 10, mono + 20_000), 0);
+  assert.ok(ciHealthLeaseRemaining(view, ciHistoryLease(view, wall, mono), wall + 10, mono + 20_000) > 0);
+  for (const change of [
+    r => { r.jobs[0].repository_id = "8"; },
+    r => { r.jobs[0].workflow_id = "8"; },
+    r => { r.jobs.push(r.jobs[0]); },
+    r => { r.jobs[0].job_id = 9007199254741001; },
+    r => { r.jobs[0].resource_usage.as_of = "2026-01-21T00:00:00.123456790Z"; },
+    r => { r.jobs[0].resource_usage.measured.cpu.covered_ns = "7000000000"; },
+    r => { r.jobs[1].resource_usage.measured = r.jobs[0].resource_usage.measured; },
+    r => { r.expires_at = "2026-01-21T00:01:00.123456790Z"; },
+  ]) {
+    const bad = usageFixture();
+    change(bad.retained_usage);
+    const sanitized = validateCIHealthSnapshot(bad);
+    assert.equal(sanitized.retained_usage, undefined);
+    assert.equal(sanitized.history, bad.history);
+    assert.equal(sanitized.timing, bad.timing);
+  }
+});
 
 test("retained history accepts only authorized scope, exact windows, bounded sample counts and no report claims", () => {
   const view = fixture();
@@ -136,6 +181,20 @@ test("retained view labels coverage, actual denominator, unsupported tests and m
       snapshot: value, now: Date.parse(at) + 1, ...props,
     }));
     const markup = render(snapshot, {showHistory: true});
+    const usage = usageFixture();
+    const usageMarkup = render(usage, {showHistory: true, showRetainedUsage: true});
+    assert.match(usageMarkup, /Retained job resource usage/);
+    assert.match(usageMarkup, /Run <code>9007199254740997<\/code> · attempt <code>2<\/code> · job <code>9007199254741001<\/code>/);
+    assert.match(usageMarkup, /average 0 mCPU, interval peak 0 mCPU over 33% of the job window \(partial coverage\)/);
+    assert.match(usageMarkup, /sampled peak 64 MiB/);
+    assert.match(usageMarkup, /<dt>Disk read<\/dt><dd>0 B over 33% of the job window \(partial coverage\)/);
+    assert.doesNotMatch(usageMarkup, /Disk written|Disk used/);
+    for (const status of ["Stale", "Unverified", "Unavailable"]) {
+      assert.match(usageMarkup, new RegExp(`<span class="pill">${status}</span>`));
+    }
+    const expiredUsage = render(usage, {showHistory: true, showRetainedUsage: true, now: Date.parse(usage.retained_usage.expires_at)});
+    assert.match(expiredUsage, /Retained workflow timing and results/);
+    assert.doesNotMatch(expiredUsage, /Retained job resource usage|0 mCPU|64 MiB/);
     assert.match(markup, /Retained workflow timing and results/);
     assert.match(markup, /Timing display cutoff: <\/strong><time dateTime="2026-01-21T00:02:00\.123Z">/);
     assert.match(markup, /Retained history display cutoff: <\/strong><time dateTime="2026-01-21T00:01:00\.123Z">/);

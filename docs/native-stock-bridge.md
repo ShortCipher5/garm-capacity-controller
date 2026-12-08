@@ -26,6 +26,12 @@ invent original-preparation evidence and does not modify the prepared gateway.
    atomic offline transaction, binding the original stock instance row and
    reservation/attempt to the immutable native incarnation and exact owning
    scope. Only then is the handle published as the provider ID.
+7. Capture the root-disk generation on both sides of the held PID/cgroup
+   observation during the first verified START and commit the versioned
+   identity receipt — exact CREATE/START operation IDs, physical instance UUID,
+   generation and dataset GUID — atomically with that handle. Authorized
+   recovery returns exactly that evidence after a lost reply or restart; it is
+   never rebuilt from a name, tag, listing or later lookup.
 
 Every uncertain mutation remains charged. A repeated Create is never forwarded
 again and is never answered with a live Running claim from history: stock GARM

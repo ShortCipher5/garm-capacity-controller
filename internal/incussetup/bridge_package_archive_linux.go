@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
@@ -30,6 +31,34 @@ type bridgePackageArchiveState struct {
 	stagedAt   time.Time
 	deadline   time.Time
 	originDone <-chan struct{}
+}
+
+// VerifyLocalArchive checks server-owned artifact bytes for this exact
+// inspection. It closes the sealed copy before returning a display result.
+// This API gives no package-state evidence or install authority.
+func (r BridgeDependencyReview) VerifyLocalArchive(ctx context.Context, path string) BridgeDependencyReview {
+	return r.verifyLocalArchiveAt(ctx, path, time.Now)
+}
+
+func (r BridgeDependencyReview) verifyLocalArchiveAt(ctx context.Context, path string, now func() time.Time) BridgeDependencyReview {
+	r.archiveVerified = false
+	if ctx == nil || ctx.Err() != nil || !r.current(now()) ||
+		len(path) > 4096 || !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return r
+	}
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return r
+	}
+	source := os.NewFile(uintptr(fd), "bridge-package-review")
+	defer source.Close()
+	var meta unix.Stat_t
+	if unix.Fstat(fd, &meta) != nil || meta.Uid != uint32(os.Geteuid()) || meta.Mode&0077 != 0 {
+		return r
+	}
+	held, err := stageBridgePackageArchiveAt(ctx, source, r, now)
+	r.archiveVerified = err == nil && held.close() == nil && ctx.Err() == nil && r.current(now())
+	return r
 }
 
 // stageBridgePackageArchive borrows source for the call. It neither closes it

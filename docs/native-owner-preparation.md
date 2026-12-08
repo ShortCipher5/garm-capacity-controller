@@ -1,6 +1,6 @@
 # Fresh native-owner preparation contract
 
-`capacity-native-prepare --source /absolute/root-owned/deployment-bundle` is an actual root-only staging helper. It does not install a systemd unit, enable/start a service, change host networking or storage, or qualify native activation. The native-owner activation guard is unchanged.
+`capacity-native-prepare --source /absolute/root-owned/deployment-bundle` is an actual root-only staging helper. It does not install a systemd unit, enable/start a service, change host networking or storage, or qualify native activation. Guarded startup uses the independently rendered [capsule service](capsule-owner-service.md).
 
 Input is a flat directory, never an archive, containing `manifest.json` and exactly the files named by `nativeprepare.ExecutableNames()` plus `capsule.json`, `owner-server.crt`, `owner-server.key`, `owner-client.crt`, `owner-client.key`, and `controller-ca.crt`. The manifest is `{ "version":"native-owner-preparation/v1", "id":"<64 lowercase hex>", "files": { "<fixed filename>":"<SHA256 lowercase hex>" } }`. Executables are the existing 17-command owner export plus this preparation helper. Each must be an actual ELF and at most64MiB; each private file at most1MiB; manifest at most16KiB; aggregate at most512MiB. No symlink, hardlink, unexpected entry, mutable non-root source, or alternate destination is accepted. Private source files must mode0600. Hashes must originate in the explicit trusted deployment recipe, not a caller-controlled browser proof.
 
@@ -8,7 +8,7 @@ The fixed existing root-owned parent is `/var/lib/garm-capacity-prepared`. A fre
 
 Before a completion receipt, the helper executes only the exact copied/pinned owner executable with its existing read-only `--check-capsule-config --capsule-config <fixed-final-path>` mode, with a30s bound and no inherited environment, stdout or stderr. The checker validates the actual private configuration and certificate roles. It does not prove host support or activate anything. A manifest hash is not an executable trust root; the authenticated provisioning workflow must pin the helper and complete file manifest before transfer/execution.
 
-The generated `garm-capacity-native-domain.service.staged` remains outside systemd's unit directories and has no Install section or writable-path grants. It names the actual guarded capsule command, but is deliberately not a qualified runtime unit. Do not install or enable it as a substitute for the missing qualified deployment contract.
+The generated `garm-capacity-native-domain.service.staged` remains outside systemd's unit directories and has no Install section or writable-path grants. It records the prepared executable and configuration paths for inspection. Use the read-only capsule renderer to prepare the separate unit for qualification.
 
 Output and the durable receipt contain only version, ID, manifest/unit digests, `state=prepared_not_activated`, and `activation_authorized=false`. `--inspect <id>` rechecks the exact completed receipt and all staged hashes without execution. A lost acknowledgment permits only this inspection; a partial directory remains unknown and cannot be replayed. No secrets are included in errors/receipts. Root-malicious mutation/rollback and executable provenance outside the pinned deployment are not established by this helper.
 

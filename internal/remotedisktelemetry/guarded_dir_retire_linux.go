@@ -1,0 +1,175 @@
+package remotedisktelemetry
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"runtime"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"golang.org/x/sys/unix"
+)
+
+func (p GuardedDirPaths) Digest() string {
+	data, err := json.Marshal(p)
+	if err != nil {
+		return ""
+	}
+	hash := sha256.Sum256(append([]byte("garm-guarded-dir-paths/v1\x00"), data...))
+	return hex.EncodeToString(hash[:])
+}
+
+// WithdrawGuardedDirAllocation requires enforceable exclusive installed
+// custody and a spent durable physical retirement attempt. Any error after
+// entry is ambiguous; the caller must never run the syscall chain again.
+func WithdrawGuardedDirAllocation(ctx context.Context, original nativeidentity.DirIncarnation, paths GuardedDirPaths,
+	process nativeidentity.DirProcessRetirement, exclusion nativeidentity.DirExclusion) error {
+	if ctx == nil || ctx.Err() != nil || !original.Valid() ||
+		filepath.Dir(paths.BackingFile) != paths.BackingDirectory || !exclusion.CoversRetirement(original, paths.Digest(), process, time.Now()) {
+		return ErrGuardedDirObservation
+	}
+	a := original.PreStart.Allocation
+	current := func() bool {
+		return ctx.Err() == nil && exclusion.CoversRetirement(original, paths.Digest(), process, time.Now())
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	outer, err := readGuardedDirPath(paths.BackingDirectory, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	defer outer.Close()
+	var parent unix.Stat_t
+	dir := int(outer.Fd())
+	if unix.Fstat(dir, &parent) != nil || parent.Uid != 0 || parent.Gid != 0 || parent.Mode&0o077 != 0 {
+		return ErrGuardedDirObservation
+	}
+	name := filepath.Base(paths.BackingFile)
+	file, err := openGuardedDir(dir, name, unix.O_RDWR, unix.RESOLVE_BENEATH|unix.RESOLVE_NO_XDEV)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	loop, err := readGuardedDirPath(fmt.Sprintf("/dev/loop%d", a.LoopIndex), unix.O_RDONLY)
+	if err != nil {
+		return err
+	}
+	defer loop.Close()
+	control, err := readGuardedDirPath("/dev/loop-control", unix.O_RDWR)
+	if err != nil {
+		return err
+	}
+	defer control.Close()
+	var device unix.Stat_t
+	if unix.Fstat(int(control.Fd()), &device) != nil || device.Mode&unix.S_IFMT != unix.S_IFCHR ||
+		device.Uid != 0 || device.Mode&0o077 != 0 || unix.Major(uint64(device.Rdev)) != 10 || unix.Minor(uint64(device.Rdev)) != 237 {
+		return ErrGuardedDirObservation
+	}
+	inner, err := readGuardedDirPath(paths.SourceDirectory, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	innerMatched := currentLocalDirectoryMount(ctx, inner, guardedDirMountReview(a, a.SourceDirectory, true))
+	if inner.Close() != nil || !innerMatched || !currentLocalDirectoryMount(ctx, outer, guardedDirMountReview(a, a.BackingDirectory, false)) ||
+		!currentGuardedDirNames(outer, paths, a) || !readGuardedBacking(int(file.Fd()), a) || !readGuardedLoop(int(loop.Fd()), a) || !current() {
+		return ErrGuardedDirObservation
+	}
+	// The commissioned fence protects the exact pathname between statx and
+	// unmount and the device index through removal. Never detach or force.
+	if unix.Unmount(paths.SourceDirectory, unix.UMOUNT_NOFOLLOW) != nil || !readGuardedLoop(int(loop.Fd()), a) || !current() {
+		return ErrGuardedDirObservation
+	}
+	if unix.IoctlSetInt(int(loop.Fd()), unix.LOOP_CLR_FD, 0) != nil || loop.Close() != nil || !current() {
+		return ErrGuardedDirObservation
+	}
+	// LOOP_CLR_FD is deferred. Only positive removal of the original now
+	// unbound, zero-opener object may advance under this exclusion contract.
+	if unix.IoctlSetInt(int(control.Fd()), unix.LOOP_CTL_REMOVE, int(a.LoopIndex)) != nil || !current() {
+		return ErrGuardedDirObservation
+	}
+	if !unlinkGuardedDirBacking(dir, name, int(file.Fd()), a, current) ||
+		file.Close() != nil || outer.Sync() != nil || !current() {
+		return ErrGuardedDirObservation
+	}
+	return nil
+}
+
+func unlinkGuardedDirBacking(dir int, name string, fd int, a nativeidentity.DirAllocation, current func() bool) bool {
+	// A write lease additionally checks for a conflicting ordinary open.
+	// It is not an exclusion mechanism for O_PATH, file handles or duplicates.
+	if !readGuardedBacking(fd, a) {
+		return false
+	}
+	if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETLEASE, unix.F_WRLCK); err != nil {
+		return false
+	}
+	leaseCurrent := func() bool {
+		kind, err := unix.FcntlInt(uintptr(fd), unix.F_GETLEASE, 0)
+		return err == nil && kind == unix.F_WRLCK
+	}
+	nameFD, err := openGuardedDir(dir, name, unix.O_PATH, unix.RESOLVE_BENEATH|unix.RESOLVE_NO_XDEV)
+	if err != nil {
+		return false
+	}
+	match := observedDirMount(int(nameFD.Fd()), a.BackingFile, unix.S_IFREG)
+	if nameFD.Close() != nil || !match || !leaseCurrent() || !current() || unix.Unlinkat(dir, name, 0) != nil {
+		return false
+	}
+	var st unix.Stat_t
+	return unix.Fstat(fd, &st) == nil && st.Nlink == 0 && leaseCurrent()
+}
+
+// VerifyGuardedDirRoot corroborates the original CREATE root under the scoped
+// storage mount. It cannot adopt names or independently attest Incus CREATE.
+func VerifyGuardedDirRoot(ctx context.Context, paths GuardedDirPaths, relative string, preStart nativeidentity.DirPreStart) bool {
+	if !preStart.Valid() || !filepath.IsLocal(relative) || relative == "." || filepath.Clean(relative) != relative {
+		return false
+	}
+	inner, err := readGuardedDirPath(paths.SourceDirectory, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return false
+	}
+	defer inner.Close()
+	root, err := openGuardedDir(int(inner.Fd()), relative, unix.O_PATH|unix.O_DIRECTORY, unix.RESOLVE_BENEATH|unix.RESOLVE_NO_XDEV)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	a := preStart.Allocation
+	return currentLocalDirectoryMount(ctx, inner, guardedDirMountReview(a, a.SourceDirectory, true)) &&
+		observedDirMount(int(root.Fd()), preStart.Root, unix.S_IFDIR)
+}
+
+// ObserveGuardedDirRoot records the first exact root after an authenticated
+// native CREATE result. The caller provides a compiled path beneath the enrolled
+// private pool. It never searches by name or tries a different mount.
+func ObserveGuardedDirRoot(ctx context.Context, paths GuardedDirPaths, relative string, a nativeidentity.DirAllocation) (nativeidentity.DirMount, error) {
+	var zero nativeidentity.DirMount
+	if !a.Valid() || !filepath.IsLocal(relative) || relative == "." || filepath.Clean(relative) != relative {
+		return zero, ErrGuardedDirObservation
+	}
+	inner, err := readGuardedDirPath(paths.SourceDirectory, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return zero, err
+	}
+	defer inner.Close()
+	root, err := openGuardedDir(int(inner.Fd()), relative, unix.O_PATH|unix.O_DIRECTORY, unix.RESOLVE_BENEATH|unix.RESOLVE_NO_XDEV)
+	if err != nil {
+		return zero, err
+	}
+	defer root.Close()
+	var st unix.Statx_t
+	const required = unix.STATX_INO | unix.STATX_MNT_ID_UNIQUE | unix.STATX_TYPE
+	if !currentLocalDirectoryMount(ctx, inner, guardedDirMountReview(a, a.SourceDirectory, true)) ||
+		unix.Statx(int(root.Fd()), "", unix.AT_EMPTY_PATH, required, &st) != nil || st.Mask&required != required ||
+		st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Mnt_id != a.SourceDirectory.MountID ||
+		st.Dev_major != a.SourceDirectory.DeviceMajor || st.Dev_minor != a.SourceDirectory.DeviceMinor ||
+		st.Ino == 0 || st.Ino == a.SourceDirectory.Inode {
+		return zero, ErrGuardedDirObservation
+	}
+	return nativeidentity.DirMount{MountID: st.Mnt_id, Inode: st.Ino, DeviceMajor: st.Dev_major, DeviceMinor: st.Dev_minor}, nil
+}

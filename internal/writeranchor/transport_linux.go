@@ -116,9 +116,16 @@ func literalHostPort(value string) bool {
 }
 
 func NewClient(conf ClientConfig, trust *tls.Config) (*Client, error) {
+	if conf.ExpectedEpoch == 0 || conf.ExpectedEpoch > maxEpoch {
+		return nil, ErrUnavailable
+	}
+	return newPinnedClient(conf, trust)
+}
+
+func newPinnedClient(conf ClientConfig, trust *tls.Config) (*Client, error) {
 	u, e := url.Parse(conf.Endpoint)
 	if e != nil || u.Scheme != "https" || !literalHostPort(u.Host) || conf.Endpoint != "https://"+u.Host ||
-		!conf.Binding.valid() || !digest(conf.CustodianSPKISHA256) || conf.ExpectedEpoch == 0 || conf.ExpectedEpoch > maxEpoch {
+		!conf.Binding.valid() || !digest(conf.CustodianSPKISHA256) {
 		return nil, ErrUnavailable
 	}
 	fixed, clientKey, e := freezeTLS(trust)

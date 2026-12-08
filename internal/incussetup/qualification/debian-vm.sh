@@ -5,8 +5,11 @@ set -euo pipefail
 [[ ${ImageOS:-} == ubuntu24 && ${RUNNER_ARCH:-} == X64 && -c /dev/kvm ]]
 [[ ${GITHUB_EVENT_NAME:-} == pull_request || ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]]
 qualify_listener=${QUALIFY_PACKAGED_LISTENER_RESTART:-false}
+qualify_direct=${QUALIFY_DIRECT_PACKAGED_LISTENER:-false}
 [[ $qualify_listener == true || $qualify_listener == false ]]
-if [[ $qualify_listener == true ]]; then
+[[ $qualify_direct == true || $qualify_direct == false ]]
+[[ $qualify_listener == false || $qualify_direct == false ]]
+if [[ $qualify_listener == true || $qualify_direct == true ]]; then
   [[ $GITHUB_EVENT_NAME == workflow_dispatch && ${GITHUB_REF:-} == refs/heads/main ]]
 fi
 [[ ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]+$ ]]
@@ -102,5 +105,19 @@ if not all(finding in allowed for finding in pair):
 print("listener_before=" + pair[0])
 print("listener_after=" + pair[1])
 PY
+  fi
+fi
+
+# A distinct optional experiment. Stop the stock units only in the new nested
+# Debian guest, leaving package files and the Actions runner service untouched.
+if [[ $qualify_direct == true ]]; then
+  ctl exec "$vm" -- /usr/bin/systemctl stop incus-startup.service
+  ctl exec "$vm" -- /usr/bin/systemctl stop incus.service incus.socket
+  ctl file push internal/incussetup/qualification/incus_direct_listener_candidate.py "$vm/root/incus_direct_listener_candidate.py"
+  direct_finding=$(ctl exec "$vm" -- /usr/bin/python3 -I /root/incus_direct_listener_candidate.py)
+  [[ $direct_finding == direct-peer-matched-old-stream-closed-candidate-only ]]
+  printf '%s\n' "$direct_finding"
+  if [[ -n ${GITHUB_OUTPUT:-} ]]; then
+    printf 'direct_listener_finding=%s\n' "$direct_finding" >> "$GITHUB_OUTPUT"
   fi
 fi

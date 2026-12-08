@@ -12,6 +12,11 @@ umask 077
 : "${RUNNER_TEMP:?need disposable GitHub runner temporary directory}"
 [[ $RUNNER_TEMP == /* && -d $RUNNER_TEMP && ! -L $RUNNER_TEMP ]]
 test_binary=$1
+capture_original=${GCC_CAPTURE_ORIGINAL_OPERATIONS:-false}
+[[ $capture_original == true || $capture_original == false ]]
+if [[ $capture_original == true ]]; then
+  [[ $GITHUB_EVENT_NAME == workflow_dispatch && ${GITHUB_REF:-} == refs/heads/main ]]
+fi
 cd "$(dirname "$0")"
 bash ./install-noble-incus-702.sh
 inc() { sudo timeout --kill-after=10s 65s incus "$@" </dev/null; }
@@ -52,6 +57,16 @@ cleanup() {
     inc delete "$guest" --project "$project" --force >/dev/null || cleanup_failed=1
     inc list --project "$project" --format=json |
       python3 -c 'import json,sys; sys.exit(any(x["name"]==sys.argv[1] for x in json.load(sys.stdin)))' "$guest" || cleanup_failed=1
+  fi
+  if [[ $project_owned == true && $capture_original == true ]]; then
+    local extra="${guest}-original" entries
+    if entries=$(inc list --project "$project" --format csv -c n); then
+      if grep -Fxq -- "$extra" <<< "$entries"; then
+        inc delete "$extra" --project "$project" --force >/dev/null || cleanup_failed=1
+      fi
+    else
+      cleanup_failed=1
+    fi
   fi
   if [[ $project_owned == true ]]; then inc project delete "$project" >/dev/null || cleanup_failed=1; fi
   if [[ $image_owned == true ]]; then inc image delete "$alias" >/dev/null || cleanup_failed=1; fi
@@ -213,3 +228,7 @@ PY
 echo 'PASS restricted native metrics identity: guest telemetry scoped, inventory and operations denied'
 timeout 90 "$test_binary" -test.run '^TestHostedIncusMetricsObserver702$' -test.v | tee "$work/metrics-reader.log"
 grep -Eq '^--- PASS: TestHostedIncusMetricsObserver702 \(' "$work/metrics-reader.log"
+
+if [[ $capture_original == true ]]; then
+  timeout 160 python3 -I ./capture_original_702.py "$f" "$pool"
+fi

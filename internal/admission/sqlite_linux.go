@@ -25,17 +25,42 @@ var ErrFence = errors.New("stale or inactive reconciliation fence")
 // SQLiteStore is a local, single-controller-machine allocation ledger.
 // It is an offline core, not a provider adapter or production enforcement mode.
 type SQLiteStore struct {
-	path        string
-	db          *sql.DB
-	poisoned    atomic.Bool
-	closed      atomic.Bool
-	now         func() time.Time
-	runtimeID   string
-	runtimeFile os.FileInfo
-	initialized bool
+	path              string
+	db                *sql.DB
+	poisoned          atomic.Bool
+	closed            atomic.Bool
+	now               func() time.Time
+	runtimeID         string
+	runtimeFile       os.FileInfo
+	initialized       bool
+	expectedVersion   int
+	activeTier1Writer bool
+	writerAuthorityID string
 }
 
 const sqliteCurrentVersion = 32
+
+func (s *SQLiteStore) expectedSchemaVersion() int {
+	if s != nil && s.expectedVersion > 0 {
+		return s.expectedVersion
+	}
+	return sqliteCurrentVersion
+}
+
+// ActiveTier1WriterBound reports whether this store handle was opened by the
+// dedicated Tier 1 active writer service against a v33 active runtime ledger.
+func (s *SQLiteStore) ActiveTier1WriterBound() bool {
+	return s != nil && s.activeTier1Writer && s.runtimeID != "" && s.expectedVersion == sqliteTier1ActiveVersion
+}
+
+// WriterAuthorityID returns the pinned writer authority digest bound to this
+// active Tier 1 writer handle, or "" for ordinary/offline handles.
+func (s *SQLiteStore) WriterAuthorityID() string {
+	if s == nil {
+		return ""
+	}
+	return s.writerAuthorityID
+}
 
 func sqliteSupportedVersion(version int) bool { return version >= 1 && version <= sqliteCurrentVersion }
 
@@ -650,7 +675,7 @@ func (s *SQLiteStore) transaction(ctx context.Context, fn func(*sql.Tx) error) e
 	}
 	if s.initialized {
 		var version int
-		if tx.QueryRow("PRAGMA user_version").Scan(&version) != nil || version != sqliteCurrentVersion {
+		if tx.QueryRow("PRAGMA user_version").Scan(&version) != nil || version != s.expectedSchemaVersion() {
 			return ErrBrokerGrant
 		}
 	}
@@ -1214,7 +1239,7 @@ func (s *SQLiteStore) Snapshot(ctx context.Context) (SQLiteSnapshot, error) {
 			if err := rows.Scan(&event.Sequence, &event.Kind, &event.RequestKey, &at); err != nil {
 				return err
 			}
-			if strings.HasPrefix(event.Kind, "host_mode_") || event.Kind == "host_draft_removed" {
+			if strings.HasPrefix(event.Kind, "host_mode_") || event.Kind == "host_draft_removed" || event.Kind == "host_decommissioned" {
 				event.Host = event.RequestKey
 				event.RequestKey = ""
 			}

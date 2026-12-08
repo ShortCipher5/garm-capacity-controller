@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -20,14 +21,45 @@ import (
 )
 
 type nativeEnrollmentOwner struct {
-	Endpoint        string               `json:"endpoint"`
-	TLS             securefiles.TLSFiles `json:"tls"`
-	OwnerClientLeaf string               `json:"owner_client_leaf"`
-	OwnerServerLeaf string               `json:"owner_server_leaf"`
-	Policy          nativeapi.PolicySpec `json:"policy"`
+	Endpoint           string               `json:"endpoint"`
+	TLS                securefiles.TLSFiles `json:"tls"`
+	OwnerClientLeaf    string               `json:"owner_client_leaf"`
+	OwnerServerLeaf    string               `json:"owner_server_leaf"`
+	Policy             nativeapi.PolicySpec `json:"policy"`
+	ExpectedOwnerEpoch string               `json:"expected_owner_epoch,omitempty"`
+	ExpectedOwnerScope string               `json:"expected_owner_scope,omitempty"`
+	ExpectedNativeKey  string               `json:"expected_native_server_key,omitempty"`
 }
 type nativeEnrollmentConfig struct {
 	Owners []nativeEnrollmentOwner `json:"owners"`
+}
+
+func enrollmentPolicy(spec nativeapi.PolicySpec) (nativeapi.Policy, error) {
+	if spec.Version == nativeapi.GuardedDirPolicyVersion {
+		return nativeapi.NewGuardedDirPolicy(spec)
+	}
+	return nativeapi.NewPolicy(spec)
+}
+
+func (owner nativeEnrollmentOwner) observe(ctx context.Context, trust *tls.Config, p nativeapi.Policy) (nativeidentity.Observation, error) {
+	cfg := nativeidentity.Configuration{Endpoint: owner.Endpoint, TLS: trust, OwnerServerLeaf: owner.OwnerServerLeaf,
+		OwnerClientLeaf: owner.OwnerClientLeaf, PolicyDigest: p.Digest(), DomainID: p.DomainID()}
+	if owner.Policy.Version == nativeapi.GuardedDirPolicyVersion {
+		cfg.StorageBackend, cfg.ExpectedOwnerEpoch, cfg.ExpectedOwnerScope = nativeidentity.DirStorageBackend, owner.ExpectedOwnerEpoch, owner.ExpectedOwnerScope
+	}
+	observation, err := nativeidentity.Observe(ctx, cfg)
+	if err != nil || cfg.StorageBackend == "" {
+		return observation, err
+	}
+	d := observation.Record()
+	epoch, err := nativeidentity.ObserveOwnerEpoch(ctx, cfg)
+	e := epoch.Record()
+	if err != nil || d.NativeServerKey != owner.ExpectedNativeKey || e.NativeServerKey != d.NativeServerKey ||
+		e.NativeOrigin != d.NativeOrigin || e.NativeScope != d.NativeScope || e.NativeServerName != d.NativeServerName ||
+		e.NativeServerVersion != d.NativeServerVersion {
+		return nativeidentity.Observation{}, nativeidentity.ErrObservation
+	}
+	return observation, nil
 }
 
 // enrollNative is an explicit local operator workflow. It never promotes
@@ -68,8 +100,9 @@ func enrollNative(ctx context.Context, args []string, out, diagnostic io.Writer)
 	seenDomains := map[string]bool{}
 	controller := ""
 	for i, owner := range c.Owners {
-		p, err := nativeapi.NewPolicy(owner.Policy)
-		if err != nil || !p.Protected() || seenHosts[p.Host()] || seenDomains[p.DomainID()] {
+		dir := owner.Policy.Version == nativeapi.GuardedDirPolicyVersion
+		p, err := enrollmentPolicy(owner.Policy)
+		if err != nil || !dir && !p.Protected() || seenHosts[p.Host()] || seenDomains[p.DomainID()] {
 			return failed(0)
 		}
 		if controller != "" && controller != p.Controller() {
@@ -79,6 +112,15 @@ func enrollNative(ctx context.Context, args []string, out, diagnostic io.Writer)
 		validPin := func(v string) bool {
 			b, e := hex.DecodeString(v)
 			return e == nil && len(b) == 32 && hex.EncodeToString(b) == v
+		}
+		if dir {
+			for _, pin := range []string{owner.ExpectedOwnerEpoch, owner.ExpectedOwnerScope, owner.ExpectedNativeKey} {
+				if !validPin(pin) || pin == strings.Repeat("0", 64) {
+					return failed(0)
+				}
+			}
+		} else if owner.ExpectedOwnerEpoch != "" || owner.ExpectedOwnerScope != "" || owner.ExpectedNativeKey != "" {
+			return failed(0)
 		}
 		u, err := url.Parse(owner.Endpoint)
 		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.RawPath != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || !validPin(owner.OwnerClientLeaf) || !validPin(owner.OwnerServerLeaf) || owner.OwnerClientLeaf == owner.OwnerServerLeaf {
@@ -134,7 +176,7 @@ func enrollNative(ctx context.Context, args []string, out, diagnostic io.Writer)
 	defer cancel()
 	for i, owner := range c.Owners {
 		p := policies[i]
-		observations[i], e = nativeidentity.Observe(readCtx, nativeidentity.Configuration{Endpoint: owner.Endpoint, TLS: trusts[i], OwnerServerLeaf: owner.OwnerServerLeaf, OwnerClientLeaf: owner.OwnerClientLeaf, PolicyDigest: p.Digest(), DomainID: p.DomainID()})
+		observations[i], e = owner.observe(readCtx, trusts[i], p)
 		if e != nil {
 			return failed(0)
 		}

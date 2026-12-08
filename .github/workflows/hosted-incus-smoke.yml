@@ -2,6 +2,11 @@ name: hosted-incus-stock-garm-smoke
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      probe_project_cap:
+        description: Check the container cap and replacement identity on a disposable test project
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -21,6 +26,8 @@ jobs:
           cache: false
       - name: Exercise real Incus beside the stock GARM packaging specimen
         shell: bash
+        env:
+          GCC_PROBE_DISPOSABLE_CAP: ${{ github.event_name == 'workflow_dispatch' && inputs.probe_project_cap }}
         run: bash deploy/runtime/hosted-incus/smoke.sh
       - name: State the test boundary
         if: always()
@@ -29,6 +36,7 @@ jobs:
           {
             echo '## Hosted Incus and stock GARM coexistence smoke'
             echo 'This checks the controller Incus client over authenticated loopback TLS, using disposable native project restriction, and runs the existing stock GARM/gateway specimen on the same worker.'
+            echo 'The optional project cap probe covers the disposable Incus project and new instance identity only.'
             echo 'Incus client inventory reads are proven separately from the gateway process. Live counter inputs may feed a synthetic exact-job join; this does not prove live GitHub job assignment or release authority.'
           } >> "$GITHUB_STEP_SUMMARY"
   stock-garm-authenticated-inventory:

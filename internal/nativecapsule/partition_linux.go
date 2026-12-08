@@ -167,29 +167,44 @@ func (p *birthPartition) close() {
 	unix.Close(p.root)
 }
 func (p *birthPartition) recheck(ctx context.Context) error {
-	if p == nil || ctx == nil || ctx.Err() != nil {
+	if p == nil {
+		return ErrCapsule
+	}
+	return p.recheckWith(ctx, p.readback)
+}
+
+func (p *birthPartition) recheckWith(ctx context.Context, readback func() error) error {
+	if ctx == nil || ctx.Err() != nil {
 		return ErrCapsule
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.failed {
+	if p.failed || ctx.Err() != nil {
 		return ErrCapsule
 	}
-	fail := func() error { p.failed = true; return ErrCapsule }
+	if readback() != nil {
+		p.failed = true
+		return ErrCapsule
+	}
+	// Synchronous readback succeeded; caller cancellation is not drift.
+	if ctx.Err() != nil {
+		return ErrCapsule
+	}
+	return nil
+}
+
+func (p *birthPartition) readback() error {
 	ino, e := partitionInode(p.root)
 	if e != nil || ino != p.inodes[""] {
-		return fail()
+		return ErrCapsule
 	}
 	for name, v := range map[string]nativeboundary.Limits{"bootstrap": p.spec.Bootstrap, "init.scope": p.spec.Daemon, "monitors": p.spec.Monitors, "guests": p.spec.Guests} {
 		fd := p.groups[name]
 		ino, e := partitionInode(fd)
 		var st unix.Stat_t
 		if e != nil || ino != p.inodes[name] || unix.Fstatat(p.root, name, &st, unix.AT_SYMLINK_NOFOLLOW) != nil || st.Ino != ino || partitionLimits(fd, v) != nil {
-			return fail()
+			return ErrCapsule
 		}
-	}
-	if ctx.Err() != nil {
-		return fail()
 	}
 	return nil
 }
