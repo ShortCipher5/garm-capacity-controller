@@ -42,11 +42,15 @@ const (
 )
 
 // SlotReuseSourceClass names one independently qualified evidence producer.
-// The production registry is deliberately empty: no pinned stock GARM,
-// provider or Incus interface currently proves original teardown identity or
-// independent closure, so every caller-constructed assertion classifies as
-// unsupported_source and the stock scope stays charged. Tests register
-// fixture classes to exercise the contract offline.
+// The only registered production class is SlotReuseSourceGuardedIncus, minted
+// solely by AttestGuardedIncusRetirement; because the attestation is an
+// unexported field, a caller-constructed assertion of that class still
+// classifies as unsupported_source and the stock scope stays charged. No
+// pinned stock GARM, provider or Incus interface yet proves original teardown
+// identity or independent closure, so the trusted source derives every runtime
+// fact group as unproven and the evidence holds at the precise outstanding
+// gate. Tests register additional fixture classes to exercise the contract
+// offline.
 type SlotReuseSourceClass string
 
 var qualifiedSlotReuseSources = map[SlotReuseSourceClass]bool{}
@@ -127,6 +131,10 @@ type SlotReuseEvidence struct {
 	Settlement SlotReuseSettlement `json:"settlement"`
 	Teardown   SlotReuseTeardown   `json:"teardown"`
 	Fence      SlotReuseFence      `json:"fence"`
+	// attested binds the production class to the trusted source that minted it.
+	// It is unexported and never serialized, so evidence assembled from JSON or
+	// a caller struct literal cannot satisfy the production attestation gate.
+	attested string
 }
 
 // SlotReuseVerdict is the classifier result: a sanitized category plus a
@@ -139,6 +147,20 @@ type SlotReuseVerdict struct {
 func slotReuseIdentityDigest(identity SlotReuseIdentity) string {
 	identity.ObservedAt = time.Time{}
 	raw, err := json.Marshal(identity)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// slotReuseEvidenceAttestation binds the trusted source's attestation to the
+// WHOLE evidence: every fact group and flag, not only the identity. The
+// unexported attested field is excluded from the marshalled form, so recomputing
+// over presented evidence detects any caller mutation of a fact group.
+func slotReuseEvidenceAttestation(e SlotReuseEvidence) string {
+	e.attested = ""
+	raw, err := json.Marshal(e)
 	if err != nil {
 		return ""
 	}
@@ -187,6 +209,13 @@ func ClassifySlotReuse(hold Request, evidence SlotReuseEvidence, now time.Time) 
 		if !qualifiedSlotReuseSources[source] {
 			return verdict(SlotReuseUnsupportedSource, "source_class_unqualified")
 		}
+	}
+	// The registered production class is accepted only with the trusted source's
+	// attestation over the whole evidence. The attestation is unexported, so a
+	// caller-constructed value (empty attested) or any mutated fact group (digest
+	// mismatch) is refused here.
+	if evidence.usesGuardedIncusSource() && evidence.attested != slotReuseEvidenceAttestation(evidence) {
+		return verdict(SlotReuseUnsupportedSource, "production_source_unattested")
 	}
 	identity := evidence.Identity
 	if !validSlotReuseIdentity(identity, hold) {

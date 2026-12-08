@@ -21,12 +21,14 @@ type ObservedWorkflowTrend struct {
 // positive attempt proof, the storage owner and the committed revisions.
 // Current does no I/O and is safe to call at owner HTTP read time.
 type WorkflowTrendsSnapshot struct {
-	cell      *ownedCycleHistoryCell
-	caller    context.Context
-	version   *historyTrendVersion
-	proofs    []WorkflowHistoryProof
-	expiresAt time.Time
-	workflows []ObservedWorkflowTrend
+	cell       *ownedCycleHistoryCell
+	caller     context.Context
+	version    *historyTrendVersion
+	proofs     []WorkflowHistoryProof
+	expiresAt  time.Time
+	workflows  []ObservedWorkflowTrend
+	usage      []retainedUsageLease
+	usageLimit bool
 }
 
 func (l WorkflowTrendsSnapshot) Current() bool {
@@ -71,6 +73,12 @@ func (l WorkflowTrendsSnapshot) Summary() (time.Time, time.Time, []ObservedWorkf
 // into this background cycle. No raw row crosses the source boundary. A new
 // observation, failed read or closed owner cannot re-authorize old aggregates.
 func (s *BackgroundCycleHistory) SummarizeObservedTrends(ctx context.Context, cycle Cycle) (WorkflowTrendsSnapshot, error) {
+	return s.SummarizeObservedTrendsWithUsage(ctx, cycle, nil)
+}
+
+// SummarizeObservedTrendsWithUsage supplements the same bounded retained
+// history selection with optional sidecar reads. No collector is started.
+func (s *BackgroundCycleHistory) SummarizeObservedTrendsWithUsage(ctx context.Context, cycle Cycle, store *cihealth.UsageAttachmentStore) (WorkflowTrendsSnapshot, error) {
 	fail := func() (WorkflowTrendsSnapshot, error) {
 		return WorkflowTrendsSnapshot{}, ErrCycleHistory
 	}
@@ -97,6 +105,7 @@ func (s *BackgroundCycleHistory) SummarizeObservedTrends(ctx context.Context, cy
 		}
 	}
 	lease := WorkflowTrendsSnapshot{cell: cell, caller: ctx, version: v}
+	var candidates []retainedUsageCandidate
 	for _, expected := range cell.startup {
 		fact, ok := best[expected.Scope]
 		if !ok || expected.Cursor.Revision <= 0 {
@@ -107,12 +116,17 @@ func (s *BackgroundCycleHistory) SummarizeObservedTrends(ctx context.Context, cy
 			return fail()
 		}
 		scope := cihealth.TrendScope{Source: expected.Scope.Source, RepositoryID: expected.Scope.RepositoryID, WorkflowID: expected.Scope.WorkflowID}
-		got, err := summarizeObservedWorkflow(ctx, cell, p, expected, scope, v.at)
+		got, page, err := summarizeObservedWorkflow(ctx, cell, p, expected, scope, v.at)
 		if err != nil {
 			return fail()
 		}
 		lease.workflows = append(lease.workflows, got)
 		lease.proofs = append(lease.proofs, p)
+		if store != nil {
+			selected, limited := selectRetainedUsageJobs(page.Attempts, expected.Cursor, got.Trends.Previous.From)
+			candidates = append(candidates, selected...)
+			lease.usageLimit = lease.usageLimit || limited
+		}
 		if lease.expiresAt.IsZero() || p.wallDeadline.Before(lease.expiresAt) {
 			lease.expiresAt = p.wallDeadline
 		}
@@ -123,12 +137,17 @@ func (s *BackgroundCycleHistory) SummarizeObservedTrends(ctx context.Context, cy
 	if ctx.Err() != nil || !lease.Current() {
 		return fail()
 	}
+	if store != nil {
+		lease.observeRetainedUsage(ctx, cell.history.history, store, candidates)
+	}
 	return lease, nil
 }
 
 func summarizeObservedWorkflow(ctx context.Context, cell *ownedCycleHistoryCell, p WorkflowHistoryProof,
-	expected HistoryExpectation, scope cihealth.TrendScope, at time.Time) (ObservedWorkflowTrend, error) {
-	fail := func() (ObservedWorkflowTrend, error) { return ObservedWorkflowTrend{}, ErrCycleHistory }
+	expected HistoryExpectation, scope cihealth.TrendScope, at time.Time) (ObservedWorkflowTrend, cihealth.HistoryRecentPrefix, error) {
+	fail := func() (ObservedWorkflowTrend, cihealth.HistoryRecentPrefix, error) {
+		return ObservedWorkflowTrend{}, cihealth.HistoryRecentPrefix{}, ErrCycleHistory
+	}
 	ctx, cancel := context.WithDeadline(ctx, p.deadline)
 	defer cancel()
 	current := func() bool {
@@ -148,5 +167,5 @@ func summarizeObservedWorkflow(ctx context.Context, cell *ownedCycleHistoryCell,
 	if cursor, err := cell.history.Cursor(ctx, expected.Scope); err != nil || cursor != expected.Cursor || !current() {
 		return fail()
 	}
-	return ObservedWorkflowTrend{Scope: scope, Trends: trends, Limited: page.Limited}, nil
+	return ObservedWorkflowTrend{Scope: scope, Trends: trends, Limited: page.Limited}, page, nil
 }

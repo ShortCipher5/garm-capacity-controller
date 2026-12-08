@@ -103,3 +103,47 @@ func TestArchiveCLIHelpAndOutputFailureAreHonest(t *testing.T) {
 type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("fixture write failure") }
+
+type checkpointFixtureRemote struct{ garmmanagement.Remote }
+
+func (checkpointFixtureRemote) ManagementIdentity() string { return strings.Repeat("a", 64) }
+
+func TestArchiveCLIWriterCheckpointIsLocalOnlyAndRequiresUnlockedBoundSource(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(privateDir(t), "settings.db")
+	lock := filepath.Join(privateDir(t), "settings.lock")
+	if err := os.WriteFile(lock, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	j, err := garmmanagement.InitializeJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	args := []string{"writer-checkpoint", "--source", path, "--lineage", j.Lineage(), "--lock", lock}
+	var out, diag bytes.Buffer
+	if code := run(ctx, args, &out, &diag); code != 1 || out.Len() != 0 {
+		t.Fatalf("checkpoint for unbound journal: %d %s", code, out.String())
+	}
+	if _, err := garmmanagement.New(checkpointFixtureRemote{}, j); err != nil {
+		t.Fatal(err)
+	}
+	diag.Reset()
+	if code := run(ctx, args, &out, &diag); code != 0 {
+		t.Fatalf("bound checkpoint failed: %d %s", code, diag.String())
+	}
+	var cp garmmanagement.WriterCheckpoint
+	if err := json.Unmarshal(out.Bytes(), &cp); err != nil || cp.WritesPermitted || cp.Unresolved != 0 || len(cp.CheckpointSHA256) != 64 || cp.LockInode == 0 || !strings.Contains(diag.String(), "Local inspection only") {
+		t.Fatalf("checkpoint implies authority: %+v %s %v", cp, diag.String(), err)
+	}
+	owner, err := garmmanagement.OpenWriterCustody(ctx, path, j.Lineage(), garmmanagement.WriterCustodyPin{LockPath: lock, LockDevice: cp.LockDevice, LockInode: cp.LockInode, JournalDevice: cp.JournalDevice, JournalInode: cp.JournalInode, CheckpointSHA256: cp.CheckpointSHA256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	out.Reset()
+	diag.Reset()
+	if code := run(ctx, args, &out, &diag); code != 1 || out.Len() != 0 || !strings.Contains(diag.String(), "already running") && !strings.Contains(diag.String(), "still running") || strings.Contains(diag.String(), path) {
+		t.Fatalf("competing checkpoint not clearly refused: %d %s", code, diag.String())
+	}
+}

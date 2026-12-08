@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -21,21 +22,33 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedwriter"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
 
+type writerAnchorConfiguration struct {
+	writeranchor.ClientConfig
+	TLS securefiles.TLSFiles `json:"tls"`
+}
+
 type configuration struct {
-	ReadOnly                       bool                      `json:"read_only"`
-	SourceInspectorLeaf            string                    `json:"source_inspector_leaf,omitempty"`
-	SourceInspectorCertificateFile string                    `json:"source_inspector_certificate_file,omitempty"`
-	ClientCertificateFile          string                    `json:"client_certificate_file"`
-	Boundary                       managedgarm.Specification `json:"boundary"`
-	TLS                            securefiles.TLSFiles      `json:"tls"`
-	ClientLeaf                     string                    `json:"client_leaf"`
-	Journal                        string                    `json:"journal"`
-	JournalLineage                 string                    `json:"journal_lineage"`
-	Providers                      []string                  `json:"providers"`
-	Pools                          []string                  `json:"pools"`
-	Repositories                   []string                  `json:"repositories"`
+	SiteCutover                    *siteCutoverConfig               `json:"tier3_site_cutover,omitempty"`
+	SiteAssignments                bool                             `json:"tier3_site_assignments,omitempty"`
+	SiteCollectorLeaf              string                           `json:"tier3_collector_leaf,omitempty"`
+	SiteCollectorCertificate       string                           `json:"tier3_collector_certificate_file,omitempty"`
+	ReadOnly                       bool                             `json:"read_only"`
+	SourceInspectorLeaf            string                           `json:"source_inspector_leaf,omitempty"`
+	SourceInspectorCertificateFile string                           `json:"source_inspector_certificate_file,omitempty"`
+	ClientCertificateFile          string                           `json:"client_certificate_file"`
+	Boundary                       managedgarm.Specification        `json:"boundary"`
+	TLS                            securefiles.TLSFiles             `json:"tls"`
+	ClientLeaf                     string                           `json:"client_leaf"`
+	Journal                        string                           `json:"journal"`
+	JournalLineage                 string                           `json:"journal_lineage"`
+	LocalCustody                   *garmmanagement.WriterCustodyPin `json:"local_custody,omitempty"`
+	WriterAnchor                   *writerAnchorConfiguration       `json:"writer_anchor,omitempty"`
+	Providers                      []string                         `json:"providers"`
+	Pools                          []string                         `json:"pools"`
+	Repositories                   []string                         `json:"repositories"`
 }
 
 func run(ctx context.Context, args []string) error {
@@ -54,6 +67,37 @@ func run(ctx context.Context, args []string) error {
 	d.DisallowUnknownFields()
 	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF {
 		return managedgarm.ErrBoundary
+	}
+	if c.SiteAssignments != (c.SiteCutover != nil) || c.SiteAssignments && (c.LocalCustody != nil || c.WriterAnchor != nil) {
+		return managedgarm.ErrBoundary
+	}
+	if c.SiteAssignments != (c.SiteCollectorLeaf != "" && c.SiteCollectorCertificate != "") ||
+		(c.SiteCollectorLeaf == "") != (c.SiteCollectorCertificate == "") {
+		return managedgarm.ErrBoundary
+	}
+	if c.WriterAnchor != nil && (!c.ReadOnly || c.LocalCustody == nil || c.WriterAnchor.Binding.Lineage != c.JournalLineage) {
+		return writeranchor.ErrUnavailable
+	}
+	if c.LocalCustody != nil {
+		// Custody is not GARM mutation authority. Keeping the root config
+		// outside the journal directory alone is not an independent backup
+		// policy; deployment must protect it in a separate restore domain.
+		if !c.ReadOnly || managedgarm.ValidateSupervisorFilePath(c.LocalCustody.LockPath) != nil ||
+			!configOutsideJournalStorage(args[0], c.Journal) {
+			return garmmanagement.ErrWriterCustodyUnavailable
+		}
+	}
+	options := managedwriter.Options{ReadOnly: c.ReadOnly}
+	releaseSite := func() {}
+	if c.SiteAssignments {
+		var err error
+		var releaseOwner func()
+		options, releaseSite, releaseOwner, err = prepareManagedSite(ctx, *c.SiteCutover, c.ReadOnly)
+		if err != nil {
+			return err
+		}
+		defer releaseSite()
+		defer releaseOwner()
 	}
 	for _, path := range []string{c.TLS.CA, c.TLS.Certificate, c.TLS.Key, c.ClientCertificateFile, c.Journal} {
 		if managedgarm.ValidateSupervisorFilePath(path) != nil {
@@ -86,23 +130,74 @@ func run(ctx context.Context, args []string) error {
 	if (c.SourceInspectorLeaf == "") != (c.SourceInspectorCertificateFile == "") {
 		return managedgarm.ErrBoundary
 	}
+	roles := []*x509.Certificate{clientCert, serverCert, stockCert}
 	if c.SourceInspectorLeaf != "" {
 		inspector, e := readRoleCertificate(c.SourceInspectorCertificateFile, c.SourceInspectorLeaf)
 		if e != nil || !separateRoleKeys(inspector, serverCert, stockCert) || bytes.Equal(inspector.RawSubjectPublicKeyInfo, clientCert.RawSubjectPublicKeyInfo) {
 			return managedgarm.ErrBoundary
 		}
+		roles = append(roles, inspector)
+	}
+	if c.SiteAssignments {
+		collector, err := readRoleCertificate(c.SiteCollectorCertificate, c.SiteCollectorLeaf)
+		if err != nil {
+			return managedgarm.ErrBoundary
+		}
+		for _, other := range roles {
+			if bytes.Equal(collector.RawSubjectPublicKeyInfo, other.RawSubjectPublicKeyInfo) {
+				return managedgarm.ErrBoundary
+			}
+		}
+		options.SiteCollectorLeaf = c.SiteCollectorLeaf
+		roles = append(roles, collector)
+	}
+	var anchor *writeranchor.Client
+	if c.WriterAnchor != nil {
+		a := c.WriterAnchor
+		for _, path := range []string{a.TLS.CA, a.TLS.Certificate, a.TLS.Key} {
+			if managedgarm.ValidateSupervisorFilePath(path) != nil {
+				return writeranchor.ErrUnavailable
+			}
+		}
+		anchorTLS, err := securefiles.LoadTLS(a.TLS)
+		if err != nil {
+			return writeranchor.ErrUnavailable
+		}
+		anchor, err = writeranchor.NewClient(a.ClientConfig, anchorTLS)
+		if err != nil || !anchor.SeparateRoleKeys(roles...) {
+			return writeranchor.ErrUnavailable
+		}
 	}
 	trust.ClientCAs = trust.RootCAs
 	trust.ClientAuth = tls.RequireAndVerifyClientCert
+	if c.LocalCustody != nil {
+		custody, e := garmmanagement.OpenWriterCustody(ctx, c.Journal, c.JournalLineage, *c.LocalCustody)
+		if e != nil {
+			return e
+		}
+		defer custody.Close()
+		var service *managedwriter.Service
+		if anchor != nil {
+			service, e = managedwriter.NewReadOnlyServiceWithAnchor(ctx, c.Boundary, custody, anchor, trust, c.ClientLeaf, c.SourceInspectorLeaf, c.Providers, c.Pools, c.Repositories)
+		} else {
+			service, e = managedwriter.NewReadOnlyServiceWithCustody(ctx, c.Boundary, custody, trust, c.ClientLeaf, c.SourceInspectorLeaf, c.Providers, c.Pools, c.Repositories)
+		}
+		if e != nil {
+			return e
+		}
+		defer service.Close()
+		return service.Wait(ctx)
+	}
 	journal, e := garmmanagement.OpenJournal(c.Journal, c.JournalLineage)
 	if e != nil {
 		return e
 	}
 	defer journal.Close()
-	service, e := managedwriter.NewServiceWithOptions(ctx, c.Boundary, journal, trust, c.ClientLeaf, c.SourceInspectorLeaf, c.Providers, c.Pools, c.Repositories, managedwriter.Options{ReadOnly: c.ReadOnly})
+	service, e := managedwriter.NewServiceWithOptions(ctx, c.Boundary, journal, trust, c.ClientLeaf, c.SourceInspectorLeaf, c.Providers, c.Pools, c.Repositories, options)
 	if e != nil {
 		return e
 	}
+	releaseSite()
 	defer service.Close()
 	return service.Wait(ctx)
 }
@@ -110,9 +205,33 @@ func run(ctx context.Context, args []string) error {
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if run(ctx, os.Args[1:]) != nil {
-		fmt.Fprintln(os.Stderr, "managed stock writer unavailable; no capacity increase authorized")
+	if err := run(ctx, os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, managedWriterRefusal(err))
 		os.Exit(1)
+	}
+}
+
+func configOutsideJournalStorage(config, journal string) bool {
+	rel, err := filepath.Rel(filepath.Dir(journal), config)
+	return err == nil && (rel == ".." || strings.HasPrefix(rel, "../"))
+}
+
+func managedWriterRefusal(err error) string {
+	switch {
+	case errors.Is(err, writeranchor.ErrHeld):
+		return "managed read-only startup refused: independent custodian retains a pending original advance; inspect it without retrying"
+	case errors.Is(err, writeranchor.ErrConflict):
+		return "managed read-only startup refused: independent epoch, journal identity or checkpoint differs; preserve original state"
+	case errors.Is(err, writeranchor.ErrUnavailable):
+		return "managed read-only startup refused: independent custodian unavailable or unverified; no local fallback to an older checkpoint"
+	case errors.Is(err, garmmanagement.ErrWriterCustodyBusy):
+		return "managed read-only startup refused: another local owner holds custody; keep the current journal and listener untouched"
+	case errors.Is(err, garmmanagement.ErrWriterCheckpointMismatch):
+		return "managed read-only startup refused: retained checkpoint or owner file differs; preserve original state and inspect before recovery"
+	case errors.Is(err, garmmanagement.ErrWriterCustodyUnavailable):
+		return "managed read-only startup refused: local custody unavailable; verify the protected lock and retained journal without repinning or enabling writes"
+	default:
+		return "managed stock writer unavailable; no capacity increase authorized"
 	}
 }
 

@@ -2,6 +2,10 @@
 
 # Consistent SQLite backup and fail-closed restore
 
+For the proposed next broker-policy receipt migration, see the
+[draft schema ownership and rollback plan](broker-policy-receipt-rollout.md).
+It does not change this offline tooling or authorize runtime recovery.
+
 This is a **local offline recovery primitive**, not a live production recovery
 workflow or a backup service. It does not connect to Garm or Incus, stop old
 writers, schedule backups, manage encryption keys, or resume a gateway. No live

@@ -19,14 +19,22 @@ import (
 )
 
 // TestMonitoringOptInCollectorLifecycleWiresSameBackends starts the service
-// twice against fixture Incus/Garm servers: with the monitoring opt-in the
+// against fixture Incus/Garm servers: with the monitoring opt-in the
 // collector performs its baseline sweep (a /1.0/resources read, which no
 // other component issues) and stops cleanly on shutdown; without the opt-in
-// no monitoring read ever happens.
+// or the durable daemon binding no monitoring read ever happens.
 func TestMonitoringOptInCollectorLifecycleWiresSameBackends(t *testing.T) {
-	for _, monitoring := range []bool{true, false} {
-		t.Run(map[bool]string{true: "opt-in-sweeps-and-stops", false: "default-no-monitoring-reads"}[monitoring], func(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		monitoring, acceptBinding bool
+	}{
+		{"opt-in-sweeps-and-stops", true, true},
+		{"default-no-monitoring-reads", false, true},
+		{"valid-tls-without-immediate-binding", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			keys := credentials(t)
+			var rootReads atomic.Int32
 			var resourceReads atomic.Int32
 			var inventoryReads atomic.Int32
 			incus := mutualServer(t, keys, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -35,7 +43,14 @@ func TestMonitoringOptInCollectorLifecycleWiresSameBackends(t *testing.T) {
 				}
 				switch r.URL.Path {
 				case "/1.0":
-					syncJSON(w, incusIdentityRoot(keys, "monitoring-incus"))
+					rootReads.Add(1)
+					identity := incusIdentityRoot(keys, "monitoring-incus")
+					if !tc.acceptBinding {
+						// Keep TLS and ordinary Incus API root usable, but do not
+						// supply a daemon certificate to authorize this binding.
+						delete(identity["environment"].(map[string]any), "certificate")
+					}
+					syncJSON(w, identity)
 				case "/1.0/resources":
 					resourceReads.Add(1)
 					syncJSON(w, map[string]any{"cpu": map[string]any{"total": 8}, "memory": map[string]any{"total": 32 << 30}, "disk": []any{map[string]any{"size": 1 << 40, "usage": 1 << 30}}})
@@ -77,8 +92,9 @@ func TestMonitoringOptInCollectorLifecycleWiresSameBackends(t *testing.T) {
 			config := configuration{Listen: listener.Addr().String(), Controller: "controller-test", Database: filepath.Join(directory, "ledger.db"), InitialPolicy: admission.Config{Global: budget, Hosts: map[string]admission.Host{"a": {Budget: budget, Mode: "enabled", ObservedAt: time.Now()}}, Pools: map[string]admission.Pool{"pool-a": {Budget: budget, Hosts: []string{"a"}}}, MaxObservationAge: 3 * time.Second}, Pools: map[string]gateway.PoolPolicy{"pool-a": {Host: "a", CPU: 1000, RAM: 1024, Flavor: "small", Image: "linux", Fingerprint: strings.Repeat("a", 64), Profiles: []string{"base"}, Type: "container", Arch: common.Amd64}}, Hosts: map[string]hostConfiguration{"a": {Endpoint: incus.URL, Project: "runners", TLS: keys.otherFiles}}, Garm: garmConfiguration{Endpoint: garm.URL, TokenFile: token, TLS: keys.otherFiles, Providers: []string{"capacity"}}, ServerTLS: keys.serverFiles, ProviderFingerprints: []string{hex.EncodeToString(hash[:])}}
 			initializeRuntimeFixture(t, &config)
 			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- serveOnListener(ctx, config, false, monitoring, listener) }()
+			go func() { done <- serveOnListener(ctx, config, false, tc.monitoring, listener) }()
 			waitFor := func(reads *atomic.Int32, want int32) {
 				t.Helper()
 				deadline := time.Now().Add(10 * time.Second)
@@ -90,8 +106,27 @@ func TestMonitoringOptInCollectorLifecycleWiresSameBackends(t *testing.T) {
 					time.Sleep(10 * time.Millisecond)
 				}
 			}
+			if !tc.acceptBinding {
+				// Await two further root reads after the failed startup check.
+				// If an unbound monitor runs instead, its second root read
+				// (for totals) would already have made an inventory request.
+				waitFor(&rootReads, 3)
+				cancel()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatalf("shutdown %v", err)
+					}
+				case <-time.After(35 * time.Second):
+					t.Fatal("service did not stop")
+				}
+				if inventoryReads.Load() != 0 || resourceReads.Load() != 0 {
+					t.Fatalf("unbound monitor made read(s): inventory=%d totals=%d", inventoryReads.Load(), resourceReads.Load())
+				}
+				return
+			}
 			waitFor(&inventoryReads, 1)
-			if monitoring {
+			if tc.monitoring {
 				waitFor(&resourceReads, 1)
 			}
 			// Wait until the startup reconciliation has durably completed, so
@@ -131,7 +166,7 @@ func TestMonitoringOptInCollectorLifecycleWiresSameBackends(t *testing.T) {
 			if later := resourceReads.Load(); later != observed {
 				t.Fatalf("collector kept sweeping after shutdown: %d -> %d", observed, later)
 			}
-			if !monitoring && observed != 0 {
+			if !tc.monitoring && observed != 0 {
 				t.Fatalf("monitoring reads happened without the opt-in: %d", observed)
 			}
 		})

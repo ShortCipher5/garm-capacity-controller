@@ -90,9 +90,57 @@ func (s *UsageAttachmentStore) ObserveDisplay(ctx context.Context, h *History, c
 	default:
 		return none, false
 	}
-	raw, err := json.Marshal(wire)
-	if err != nil || !historyActive(ctx) {
+	return s.leaseUsageDisplay(ctx, h, now, expires, wire)
+}
+
+// ObserveRetainedUsage reads one completed job from the exact committed
+// workflow revision. Only the latest retained job supplies membership and the
+// completed window. A verified running prefix cannot describe a completed job.
+func (s *UsageAttachmentStore) ObserveRetainedUsage(ctx context.Context, h *History, cursor HistoryCursor, job JobKey, cycleAt time.Time) (JobUsageDisplay, bool) {
+	var none JobUsageDisplay
+	if s == nil || h == nil || !validKey(job.Attempt) || job.JobID <= 0 || cursor.Revision <= 0 ||
+		!validTime(cycleAt) || !historyActive(ctx) || !s.mu.TryLock() {
 		return none, false
+	}
+	defer s.mu.Unlock()
+	if s.history != h || s.root == nil || !h.mu.TryLock() {
+		return none, false
+	}
+	defer h.mu.Unlock()
+	now := s.now().UTC()
+	_, cp := h.currentCheckpoint(historyScope(job.Attempt))
+	if cp.Cursor != cursor || !validTime(now) || cycleAt.After(now) {
+		return none, false
+	}
+	clock, membershipAt, member := s.currentJobClock(ctx, job, now)
+	if !member || clock.Phase != Completed || membershipAt.After(cycleAt) || clock.ObservedAt.After(cycleAt) {
+		return none, false
+	}
+	expires := membershipAt.Add(historyRetention)
+	wire := Wire{State: VerifiedUsageUnavailable, Reason: UsageOmissionCollectionUnavailable}
+	if pos, found := s.position(job); found {
+		a := s.state.Attachments[pos]
+		if !a.AttachedAt.After(cycleAt) && !a.EvidenceAsOf.After(cycleAt) {
+			freshUntil := a.EvidenceAsOf.Add(usageAttachmentRetention)
+			switch {
+			case !now.Before(freshUntil):
+				wire = Wire{State: VerifiedUsageStale, Reason: UsageOmissionStaleEvidence, AsOf: a.Evidence.AsOf}
+			case !clock.StartedAt.Equal(a.WindowStart) || !clock.CompletedAt.Equal(a.WindowEnd) || clock.ObservedAt.Before(a.WindowEnd):
+				wire = Wire{State: VerifiedUsageUnavailable, Reason: UsageOmissionEvidenceMismatch, AsOf: a.Evidence.AsOf}
+			default:
+				wire = a.Evidence
+				expires = minUsageDeadline(expires, freshUntil)
+			}
+		}
+	}
+	return s.leaseUsageDisplay(ctx, h, now, expires, wire)
+}
+
+// Both store locks are held while capturing the publication descriptors.
+func (s *UsageAttachmentStore) leaseUsageDisplay(ctx context.Context, h *History, now, expires time.Time, wire Wire) (JobUsageDisplay, bool) {
+	raw, err := json.Marshal(wire)
+	if err != nil || !expires.After(now) || !historyActive(ctx) {
+		return JobUsageDisplay{}, false
 	}
 	return JobUsageDisplay{s, s.currentFD, h.currentFD, now, expires, raw}, true
 }

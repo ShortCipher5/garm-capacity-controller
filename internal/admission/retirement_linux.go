@@ -69,16 +69,6 @@ func retirementIntent(tx *sql.Tx, key string) (RetirementIntent, error) {
 	if len(data) > 16384 || json.Unmarshal(data, &result) != nil || result.Request.Key != key || result.Request != result.Creation.Request || !validCreateEvidence(result.Creation) || result.RequestedAt.Before(result.Creation.StoredAt) || fingerprint != result.Creation.Observation.Identity.SubjectFingerprint {
 		return RetirementIntent{}, ErrConflict
 	}
-	// This copy must still agree with the original independent, digest-checked
-	// create row; do not use the intent's copy alone to select a backend.
-	creation, err := lookupCreateEvidence(tx, key)
-	if err != nil {
-		return RetirementIntent{}, err
-	}
-	canonical, err := json.Marshal(result)
-	if err != nil || !bytes.Equal(data, canonical) || creation != result.Creation {
-		return RetirementIntent{}, ErrConflict
-	}
 	return result, nil
 }
 
@@ -192,12 +182,7 @@ func (s *SQLiteStore) StoreRetirementObservation(ctx context.Context, key string
 	if !observation.Valid() {
 		return ErrDenied
 	}
-	return s.storeRetirementTerminalRecord(ctx, key, observation.Record())
-}
-
-// Not exported: records may enter from an opaque transport observation or from
-// RefreshSubmittedRetirement's fresh exact GET, never from API/operator JSON.
-func (s *SQLiteStore) storeRetirementTerminalRecord(ctx context.Context, key string, record incusapi.TerminalOperationRecord) error {
+	record := observation.Record()
 	if record.Kind != incusapi.RecoveryDelete {
 		return ErrDenied
 	}
@@ -231,53 +216,15 @@ func (s *SQLiteStore) storeRetirementTerminalRecord(ctx context.Context, key str
 			}
 			return nil
 		}
-		if state != "submitted" || len(saved) != 0 {
-			return ErrConflict
-		}
 		encoded, err := json.Marshal(record)
 		if err != nil || len(encoded) > 16384 {
 			return ErrConflict
 		}
-		update, err := tx.Exec("UPDATE retirement_attempts SET state='terminal_observed',observation=? WHERE request_key=? AND state='submitted' AND operation_id=? AND length(observation)=0", encoded, key, record.OperationID)
-		if err != nil {
+		if _, err := tx.Exec("UPDATE retirement_attempts SET state='terminal_observed',observation=? WHERE request_key=?", encoded, key); err != nil {
 			return err
 		}
-		n, err := update.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n != 1 {
-			return ErrConflict
-		}
-
 		return sqliteAudit(tx, "retirement_terminal_observed_still_charged", key, s.now())
 	})
-}
-
-// RefreshSubmittedRetirement recovers the authoritative *operation outcome*
-// after a process restart without looking up a guest by name. It never treats
-// the outcome as authoritative teardown of an incarnation. It makes no network
-// call when the handle was lost, already recorded, or not issued. Nothing here
-// issues a claim, replays DELETE, authorizes a writer, or releases a slot.
-func (s *SQLiteStore) RefreshSubmittedRetirement(ctx context.Context, key string, backend *incusapi.Client) (RetirementRecovery, error) {
-	v, err := s.RecoverRetirement(ctx, key)
-	if err != nil {
-		return RetirementRecovery{}, err
-	}
-	if v.State != "submitted" {
-		return v, nil
-	}
-	record, err := backend.ReadRecordedDeleteOperation(ctx, v.Intent.Creation.Observation.Identity, v.OperationID)
-	if err != nil {
-		return v, err
-	}
-	// Historical original observation, NOT a fresh read by name. Both intent
-	// and operation are revalidated inside the committing transaction.
-	record.Identity = v.Intent.Creation.Observation.Identity
-	if err = s.storeRetirementTerminalRecord(ctx, key, record); err != nil {
-		return v, err
-	}
-	return s.RecoverRetirement(ctx, key)
 }
 
 func (s *SQLiteStore) RecoverRetirement(ctx context.Context, key string) (RetirementRecovery, error) {
@@ -288,9 +235,7 @@ func (s *SQLiteStore) RecoverRetirement(ctx context.Context, key string) (Retire
 			return err
 		}
 		result.Intent = intent
-		var attempt string
-		var saved []byte
-		err = tx.QueryRow("SELECT attempt_id,state,operation_id,observation FROM retirement_attempts WHERE request_key=?", key).Scan(&attempt, &result.State, &result.OperationID, &saved)
+		err = tx.QueryRow("SELECT state,operation_id FROM retirement_attempts WHERE request_key=?", key).Scan(&result.State, &result.OperationID)
 		if errors.Is(err, sql.ErrNoRows) {
 			result.State = "authority_blocked"
 			result.RecoveryAction = "retain_charge_no_dispatch"
@@ -299,15 +244,8 @@ func (s *SQLiteStore) RecoverRetirement(ctx context.Context, key string) (Retire
 		if err != nil {
 			return err
 		}
-		if !validOperationID(attempt) || result.OperationID == intent.Creation.Observation.OperationID ||
-			(result.State != "terminal_observed" && len(saved) != 0) {
-			return ErrConflict
-		}
 		switch result.State {
 		case "unknown":
-			if result.OperationID != "" {
-				return ErrConflict
-			}
 			result.RecoveryAction = "retain_charge_resolve_lost_response_no_redispatch"
 		case "submitted":
 			if !validOperationID(result.OperationID) {
@@ -315,19 +253,7 @@ func (s *SQLiteStore) RecoverRetirement(ctx context.Context, key string) (Retire
 			}
 			result.RecoveryAction = "observe_original_operation_only"
 		case "terminal_observed":
-			var terminal incusapi.TerminalOperationRecord
-			if len(saved) == 0 || len(saved) > 16384 || json.Unmarshal(saved, &terminal) != nil {
-				return ErrConflict
-			}
-			canonical, err := json.Marshal(terminal)
-			if err != nil || !bytes.Equal(saved, canonical) || !validOperationID(result.OperationID) ||
-				terminal.OperationID != result.OperationID || terminal.Kind != incusapi.RecoveryDelete ||
-				terminal.Class != "task" || terminal.Description != "Deleting instance" ||
-				terminal.StatusCode != 200 || !terminal.RequiresExclusiveFence || terminal.ResourceReadbackMatched ||
-				terminal.Identity.Subject != intent.Creation.Observation.Identity.Subject ||
-				terminal.Identity.SubjectFingerprint != intent.Creation.Observation.Identity.SubjectFingerprint ||
-				terminal.CreatedAt.IsZero() || terminal.UpdatedAt.Before(terminal.CreatedAt) || terminal.Identity.ObservedAt.IsZero() ||
-				terminal.CapturedAt.Before(terminal.Identity.ObservedAt) {
+			if !validOperationID(result.OperationID) {
 				return ErrConflict
 			}
 			result.RecoveryAction = "retain_charge_await_qualified_finalizer"

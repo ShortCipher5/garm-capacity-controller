@@ -24,8 +24,14 @@ type RecoveryEntry struct {
 	DispatchState        string `json:"dispatch_state"`
 	LinkedInventoryCount int    `json:"linked_inventory_count"`
 	HistoricalRelease    bool   `json:"historical_release"`
-	LedgerCharged        bool   `json:"ledger_charged"`
-	RequiredAction       string `json:"required_action"`
+	// LedgerCharged describes the reservation alone; a historical release
+	// can coexist with inventory that still consumes capacity.
+	LedgerCharged bool `json:"ledger_charged"`
+	// HistoricalReleaseWithChargedInventory reports only rows still linked
+	// to this reservation. False does not rule out unlinked inventory or
+	// establish physical absence.
+	HistoricalReleaseWithChargedInventory bool   `json:"historical_release_with_charged_inventory"`
+	RequiredAction                        string `json:"required_action"`
 }
 
 // AssessRecoverySQLiteFile never opens a writer, migrates a ledger or creates a
@@ -67,6 +73,7 @@ func AssessRecoverySQLiteFile(ctx context.Context, source, after string, limit i
 				break
 			}
 			entry.LedgerCharged = !entry.HistoricalRelease
+			entry.HistoricalReleaseWithChargedInventory = entry.HistoricalRelease && entry.LinkedInventoryCount > 0
 			switch {
 			case entry.HistoricalRelease:
 				entry.RequiredAction = "review_historical_release_against_authoritative_inventory"

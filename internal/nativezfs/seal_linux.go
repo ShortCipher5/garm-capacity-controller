@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"time"
 )
 
 // CategoryBudgets assigns independent maxima, including retained deleted images.
@@ -43,8 +44,10 @@ type sealState struct {
 	failed bool
 }
 
-func (s *sealState) check(fn func() error) error {
-	if s == nil {
+// observe separates caller delivery from the custody result. The held lock
+// serializes readback, and only its own bounded failure can damage the seal.
+func (s *sealState) observe(ctx context.Context, readback func(context.Context) error) error {
+	if s == nil || ctx == nil || ctx.Err() != nil {
 		return ErrRefused
 	}
 	s.mu.Lock()
@@ -52,11 +55,23 @@ func (s *sealState) check(fn func() error) error {
 	if s.failed {
 		return ErrUnknown
 	}
-	e := fn()
-	if e != nil {
-		s.failed = true
+	if ctx.Err() != nil {
+		return ErrRefused
 	}
-	return e
+	check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err := readback(check)
+	if err != nil || check.Err() != nil {
+		s.failed = true
+		if err != nil {
+			return err
+		}
+		return ErrUnknown
+	}
+	if ctx.Err() != nil {
+		return ErrRefused
+	}
+	return nil
 }
 
 func (s SealedBudgets) RuntimeBytes() int64 {
@@ -246,7 +261,7 @@ func (s SealedBudgets) BirthID() string { return s.record.Birth.CapsuleID }
 // held namespace and successful one-way transition are retained privately;
 // zoned=on alone is never treated as evidence of namespace membership.
 func (s SealedBudgets) Recheck(ctx context.Context) error {
-	return s.state.check(func() error { return s.recheck(ctx) })
+	return s.state.observe(ctx, s.recheck)
 }
 func (s SealedBudgets) recheck(ctx context.Context) error {
 	b := s.birth

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Reduced experimental paired artifact, NOT an installed-stack replacement.
 # Context is ONLY fetched public source, public probe source and provider binary.
-FROM golang:1.26.10-bookworm AS build
+FROM golang:1.26.11-bookworm AS build
 WORKDIR /src
 COPY source/ ./
 COPY probe.go /lab/probe.go

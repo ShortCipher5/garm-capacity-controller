@@ -16,6 +16,7 @@ type GuestCgroupRemovalObservation struct {
 }
 
 func (o GuestCgroupRemovalObservation) Removed() bool         { return uuid(o.resource) && o.kernel.Removed() }
+func (o GuestCgroupRemovalObservation) CgroupInode() uint64   { return o.kernel.CgroupInode() }
 func (o GuestCgroupRemovalObservation) DomainID() string      { return o.domain }
 func (o GuestCgroupRemovalObservation) PolicyDigest() string  { return o.policy }
 func (o GuestCgroupRemovalObservation) Name() string          { return o.name }

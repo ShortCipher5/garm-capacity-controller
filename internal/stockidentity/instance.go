@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -38,40 +37,6 @@ func (o InstanceObservation) Facts() InstanceFacts {
 }
 func (o InstanceObservation) SourceIdentity() string { return o.source }
 func ObserveInstance(ctx context.Context, c Configuration, name string) (InstanceObservation, error) {
-	return observeInstance(ctx, c, name, nil)
-}
-
-const NoDispatchMarkerPrefix = "garm-capacity-no-dispatch-v1:"
-
-func ValidNoDispatchMarker(v string) bool {
-	if len(v) != 64 {
-		return false
-	}
-	b, e := hex.DecodeString(v)
-	return e == nil && hex.EncodeToString(b) == v
-}
-
-type RefusedInstance struct {
-	observation InstanceObservation
-	marker      string
-}
-
-func (r RefusedInstance) Facts() InstanceFacts   { return r.observation.Facts() }
-func (r RefusedInstance) SourceIdentity() string { return r.observation.SourceIdentity() }
-func (r RefusedInstance) Marker() string         { return r.marker }
-
-// Read only the opaque marker from the stock exec error. The authenticated row
-// must be in error, without a provider ID and with an unchanged pending runner.
-// Fault text is never returned or logged. A marker is correlation only.
-func ObserveRefusedInstance(ctx context.Context, c Configuration, name string) (RefusedInstance, error) {
-	var marker string
-	obs, e := observeInstance(ctx, c, name, &marker)
-	if e != nil || !ValidNoDispatchMarker(marker) {
-		return RefusedInstance{}, ErrObservation
-	}
-	return RefusedInstance{obs, marker}, nil
-}
-func observeInstance(ctx context.Context, c Configuration, name string, refusal *string) (InstanceObservation, error) {
 	fail := func() (InstanceObservation, error) { return InstanceObservation{}, ErrObservation }
 	if len(name) == 0 || len(name) > 63 {
 		return fail()
@@ -177,28 +142,7 @@ func observeInstance(ctx context.Context, c Configuration, name string, refusal 
 		return fail()
 	}
 	status, e := text(fields, "status", true)
-	if refusal != nil {
-		if e != nil || status != "error" {
-			return fail()
-		}
-		var b []byte
-		if json.Unmarshal(fields["provider_fault"], &b) != nil || len(b) > 8192 {
-			return fail()
-		}
-		// v0.2.2 exec formats the two streams verbatim; the plugin emits no
-		// trailing newline on stdout and its fixed static error on stderr.
-		raw := string(b)
-		prefix := "provider binary failed with stdout: " + NoDispatchMarkerPrefix
-		if strings.Count(raw, prefix) != 1 || strings.Count(raw, NoDispatchMarkerPrefix) != 1 {
-			return fail()
-		}
-		_, body, _ := strings.Cut(raw, prefix)
-		m, ok := strings.CutSuffix(body, "; stderr: capacity provider request unavailable\n: exit status 1")
-		if !ok || !ValidNoDispatchMarker(m) {
-			return fail()
-		}
-		*refusal = m
-	} else if e != nil || (status != "creating" && status != "pending_create") {
+	if e != nil || (status != "creating" && status != "pending_create") {
 		return fail()
 	}
 	runner, e := text(fields, "runner_status", true)

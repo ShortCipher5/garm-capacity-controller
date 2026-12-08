@@ -114,7 +114,7 @@ class Adapter(unittest.TestCase):
             image,alias=match.groups()
             if image not in aliases and image!='scratch':external.add(image)
             aliases.add(alias)
-        self.assertEqual(external,{'node:22.23.4-bookworm-slim','golang:1.26.10-bookworm','debian:bookworm-slim'})
+        self.assertEqual(external,{'node:22.23.4-bookworm-slim','golang:1.26.11-bookworm','debian:bookworm-slim'})
 
 
 if __name__=='__main__':unittest.main()

@@ -1,6 +1,35 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { writerRecoveryEvidence, writerRecoveryEvidenceGuidance, writerRecoveryReport, writerRecoveryState } from "./garm-recovery.js";
+import { canResolvePendingPoolWrite, pendingWriteRecoveryGuidance, writerRecoveryEvidence, writerRecoveryEvidenceGuidance, writerRecoveryReport, writerRecoveryState } from "./garm-recovery.js";
+
+test("strict conditional hold requires the original result and never offers experimental replay", () => {
+ const ordinary={write_blocked:true,pending:{kind:"pool",state:"unknown"}};
+ assert.match(pendingWriteRecoveryGuidance(ordinary),/Investigate the original writer/);
+ const oldConditional={...ordinary,pending:{...ordinary.pending,resolution_available:true}};
+ assert.equal(canResolvePendingPoolWrite(oldConditional),true);
+ assert.equal(canResolvePendingPoolWrite({...oldConditional,write_blocked:false}),false);
+ assert.match(pendingWriteRecoveryGuidance(oldConditional),/experimental/);
+ const strict={...oldConditional,pending:{...oldConditional.pending,original_receipt_required:true}};
+ assert.equal(canResolvePendingPoolWrite(strict),false);
+ assert.match(pendingWriteRecoveryGuidance(strict),/independently verified result for the original request/);
+ assert.match(pendingWriteRecoveryGuidance(strict),/resending the request cannot settle it/);
+ assert.equal(writerRecoveryReport({snapshot:strict,unavailable:true}).pending.original_receipt_required,true);
+ assert.equal(writerRecoveryReport({snapshot:ordinary}).pending.original_receipt_required,undefined);
+ assert.equal(writerRecoveryState({snapshot:strict}),"unknown-write");
+});
+
+test("stale journal evidence never recommends experimental receipt resolution", () => {
+ const previous={write_blocked:true,pending:{kind:"pool",state:"unknown",resolution_available:true}};
+ assert.match(pendingWriteRecoveryGuidance(previous),/Use the existing experimental receipt-resolution action/);
+ const stale=pendingWriteRecoveryGuidance(previous,{unavailable:true});
+ assert.match(stale,/Earlier journal details are not current evidence/);
+ assert.match(stale,/refresh Garm settings before choosing a recovery action/);
+ assert.doesNotMatch(stale,/Use the existing experimental receipt-resolution action/);
+ const strict={...previous,pending:{...previous.pending,original_receipt_required:true}};
+ const staleStrict=pendingWriteRecoveryGuidance(strict,{unavailable:true});
+ assert.match(staleStrict,/independently verified result for the original request/);
+ assert.match(staleStrict,/resending the request cannot settle it/);
+});
 
 test("writer recovery prioritizes unknown writes over refresh conflicts", () => {
  assert.equal(writerRecoveryState(), null);
@@ -92,4 +121,24 @@ test("historical pending reference retains only a bounded request ID and known s
     assert.equal(historicalPendingReference({...snapshot,pending:{request_id:invalid,state:"pending"}}),null);
   }
   assert.deepEqual(historicalPendingReference({...snapshot,pending:{request_id:"req-1",state:"anything"}}), {requestId:"req-1",state:"unclassified"});
+});
+
+
+test("registration recovery guidance distinguishes evidence and cannot offer a retry", () => {
+ const base={write_blocked:true,pending:{kind:"pool",state:"unknown",resolution_available:true}};
+ for(const [reason, guidance] of [
+  ["recent_history_ack_not_recorded",/does not show whether a row was created/],
+  ["recent_history_ack_readback_unconfirmed",/not complete history or proof of the remote outcome/],
+  ["recent_history_unverified",/did not establish the expected registration evidence/],
+ ]) {
+  const snapshot={...base,pending:{...base.pending,registration_origin_recovery:reason}};
+  assert.equal(canResolvePendingPoolWrite(snapshot),false);
+  const copy=pendingWriteRecoveryGuidance(snapshot);
+  assert.match(copy,guidance);
+  assert.match(copy,/recent journal view/);
+  assert.doesNotMatch(copy,/verified acknowledgement|successful registration/);
+  assert.equal(writerRecoveryState({snapshot}),"unknown-write");
+ }
+ assert.equal(canResolvePendingPoolWrite(base),true);
+ assert.doesNotMatch(pendingWriteRecoveryGuidance({...base,pending:{...base.pending,registration_origin_recovery:"__proto__"}}),/original registration/);
 });

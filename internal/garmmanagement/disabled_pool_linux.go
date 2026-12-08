@@ -12,6 +12,8 @@ import (
 
 const DisabledPoolProtocol = garmapi.NativeDisabledPoolProtocol
 
+const disabledPoolCreateValidatedPostEvent = "disabled_pool_original_post_validated_v1"
+
 // StagedPool is durable creation evidence only. A confirmed disabled readback is
 // not route enrollment, admission readiness or an enable permit.
 type StagedPool struct {
@@ -41,22 +43,43 @@ type disabledPoolIntent struct {
 	Spec      garmapi.DisabledPoolSpec `json:"spec"`
 }
 
-// capturePoolReceipt preserves a UUID before a subsequent GET or client timeout.
-// It is not completion: the global pending slot remains occupied and audited.
-func (j *Journal) capturePoolReceipt(ctx context.Context, id string, result StagedPool) error {
-	if !validUUID(result.PoolID) || !validUUID(result.RepositoryID) || result.RequestID != id || (result.Protocol != DisabledPoolProtocol && result.Protocol != garmapi.StockDisabledPoolProtocol) || result.JournalLineage != j.Lineage() || !validJournalLineage(result.ManagementIdentity) || result.DisabledReadback || result.PoolFingerprint != "" || !result.RouteRequired || result.RouteInstalled || result.ActivationAllowed {
+// capturePoolReceipt preserves the exact intent's UUID before a subsequent
+// GET or client timeout. The extra audit event is only from the original typed
+// response on the configured concrete client, never from current GET fields.
+// Neither observation settles the operation or releases the pending slot.
+func (j *Journal) capturePoolReceipt(ctx context.Context, intent Intent, hash, expected string, result StagedPool, client *garmapi.ManagementClient, receipt garmapi.DisabledPoolReceipt, spec garmapi.DisabledPoolSpec, postErr error) error {
+	id := intent.RequestID
+	if !validUUID(result.PoolID) || !validUUID(result.RepositoryID) || result.RepositoryID != intent.Target || result.RequestID != id ||
+		result.Protocol != garmapi.DisabledPoolProtocol(spec) || result.ProviderName != spec.ProviderName ||
+		!validJournalLineage(result.SpecFingerprint) || result.SpecFingerprint != garmapi.DisabledPoolSpecFingerprint(spec) ||
+		result.JournalLineage != j.Lineage() || !validJournalLineage(result.ManagementIdentity) ||
+		result.Generation != 0 || result.DisabledReadback || result.PoolFingerprint != "" || !result.RouteRequired || result.RouteInstalled || result.ActivationAllowed {
 		return ErrJournal
 	}
+	validatedPost := postErr == nil && originUUID(result.PoolID) && result.PoolID != id && result.PoolID != result.RepositoryID &&
+		client != nil && client.ManagementIdentity() == result.ManagementIdentity &&
+		client.MatchesValidatedDisabledPoolPost(receipt, result.PoolID, result.RepositoryID, expected, spec)
+	payload := encoded(result)
 	return j.transaction(ctx, func(tx *sql.Tx) error {
-		update, err := tx.Exec("UPDATE intents SET result_json=?,updated_at=? WHERE request_id=? AND state='pending'", encoded(result), timestamp(), id)
+		update, err := tx.Exec(`UPDATE intents SET result_json=?,updated_at=?
+ WHERE request_id=? AND request_hash=? AND target=? AND kind='repository' AND role='management'
+ AND expected=? AND reason=? AND before_json=? AND desired_json=? AND dispatch_json IS NULL
+ AND state='pending' AND result_json IS NULL
+ AND EXISTS(SELECT 1 FROM binding WHERE id=1 AND identity=?)
+ AND EXISTS(SELECT 1 FROM journal_identity WHERE id=1 AND lineage=?)`,
+			payload, timestamp(), id, hash, intent.Target, expected, intent.Reason, []byte(intent.Before), []byte(intent.Desired),
+			result.ManagementIdentity, result.JournalLineage)
 		if err != nil {
 			return ErrJournal
 		}
 		n, err := update.RowsAffected()
-		if err != nil || n != 1 {
+		if err != nil || n != 1 || audit(tx, id, disabledPoolCreateCaptureEvent, payload) != nil {
 			return ErrJournal
 		}
-		return audit(tx, id, "disabled_pool_uuid_received", encoded(result))
+		if validatedPost && audit(tx, id, disabledPoolCreateValidatedPostEvent, payload) != nil {
+			return ErrJournal
+		}
+		return nil
 	})
 }
 
@@ -66,6 +89,18 @@ func (j *Journal) capturePoolReceipt(ctx context.Context, id string, result Stag
 // Repository-kind intents target the repository subresource, explicitly recording
 // operation=create_disabled_pool; this shares the existing global stop barrier.
 func (m *Manager) CreateDisabledPool(ctx context.Context, requestID, repositoryID, expected string, spec garmapi.DisabledPoolSpec, reason string) (StagedPool, error) {
+	return m.createDisabledPool(ctx, requestID, repositoryID, expected, spec, reason, disabledPoolDispatchChecks{})
+}
+
+type disabledPoolDispatchChecks struct {
+	// reprove runs network-backed source checks after durable reservation, but
+	// before the writer performs its final exact repository read.
+	reprove func(context.Context) error
+	// local runs at the transport cutoff. It must not perform remote I/O.
+	local func(context.Context) error
+}
+
+func (m *Manager) createDisabledPool(ctx context.Context, requestID, repositoryID, expected string, spec garmapi.DisabledPoolSpec, reason string, checks disabledPoolDispatchChecks) (StagedPool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := m.enter(ctx); err != nil {
@@ -81,7 +116,7 @@ func (m *Manager) CreateDisabledPool(ctx context.Context, requestID, repositoryI
 		return StagedPool{}, err
 	}
 	protocol := garmapi.DisabledPoolProtocol(owned)
-	desired := disabledPoolIntent{"create_disabled_pool", protocol, owned}
+	desired := disabledPoolIntent{disabledPoolCreateOperation, protocol, owned}
 	hash, err := requestHash(requestID, repositoryID, expected, "repository", reason, desired)
 	if err != nil {
 		return StagedPool{}, err
@@ -117,11 +152,27 @@ func (m *Manager) CreateDisabledPool(ctx context.Context, requestID, repositoryI
 		return decodeRecorded(replayed)
 	}
 	result := StagedPool{Protocol: protocol, ProviderName: owned.ProviderName, ManagementIdentity: m.remote.ManagementIdentity(), JournalLineage: m.journal.Lineage(), RequestID: requestID, RepositoryID: repositoryID, SpecFingerprint: garmapi.DisabledPoolSpecFingerprint(owned), RouteRequired: true}
-	receipt, remoteErr := remote.PostDisabledRepoPool(ctx, repositoryID, expected, owned)
+	var receipt garmapi.DisabledPoolReceipt
+	var remoteErr error
+	if checks.reprove == nil && checks.local == nil {
+		receipt, remoteErr = remote.PostDisabledRepoPool(ctx, repositoryID, expected, owned)
+	} else {
+		client, concrete := m.remote.(*garmapi.ManagementClient)
+		remoteErr = garmapi.ErrManagementNotDispatched
+		if concrete && checks.reprove != nil && checks.local != nil && ctx.Err() == nil &&
+			checks.reprove(ctx) == nil && ctx.Err() == nil {
+			// Never fall back: only the local check can run between the
+			// writer's final exact repository fingerprint read and POST.
+			receipt, remoteErr = client.PostDisabledRepoPoolGuarded(ctx, repositoryID, expected, owned, checks.local)
+		}
+	}
 	if receipt.PoolID() != "" {
 		result.PoolID = receipt.PoolID()
 		persist, finish := context.WithTimeout(context.Background(), 5*time.Second)
-		captureErr := m.journal.capturePoolReceipt(persist, requestID, result)
+		// A wrapper may support the existing staging path, but cannot mint
+		// the separate provenance record for its underlying client.
+		client, _ := m.remote.(*garmapi.ManagementClient)
+		captureErr := m.journal.capturePoolReceipt(persist, intent, hash, expected, result, client, receipt, owned, remoteErr)
 		finish()
 		if captureErr != nil {
 			return StagedPool{}, ErrOutcomeUnknown

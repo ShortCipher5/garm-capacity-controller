@@ -82,6 +82,21 @@ func TestZeroBoundaryRefused(t *testing.T) {
 		t.Fatal("zero")
 	}
 }
+
+func TestGuestDevicePolicyDeniesStorageControl(t *testing.T) {
+	raw := deviceProgram(commonDevices())
+	for _, access := range []uint32{1, 2, 4, 6, 7} {
+		if interpret(raw, 2, access, 10, 249) || interpret(raw, 1, access, 8, 0) {
+			t.Fatalf("guest reached a storage control device with access %d", access)
+		}
+	}
+	if !interpret(raw, 2, 6, 1, 3) || !interpret(raw, 2, 6, 136, 255) {
+		t.Fatal("guest lost null or PTY access")
+	}
+	if (GuestBoundary{}).Recheck(t.Context()) == nil {
+		t.Fatal("guest admitted without a kernel link")
+	}
+}
 func TestLinkInfoExactIdentity(t *testing.T) {
 	raw := make([]byte, 32)
 	u32(raw, 0, 3)

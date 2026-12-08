@@ -11,6 +11,9 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/managedsource"
 	"strings"
 	"unicode/utf8"
 )
@@ -36,7 +39,10 @@ func (p DiscoveredPool) HasExplicitMinimumIdle() bool {
 }
 
 type PoolDiscovery struct {
-	Pools []DiscoveredPool `json:"pools"`
+	siteGuard     string
+	siteEpoch     uint64
+	siteCollector bool
+	Pools         []DiscoveredPool `json:"pools"`
 	// Missing means absent from this provider-scoped complete observation. It is
 	// not proof of deletion: a pool may have moved to another provider. No pool
 	// or runner is recreated, deleted, reconciled or released from this result.
@@ -48,6 +54,13 @@ type PoolDiscovery struct {
 // fresh, not a cached or atomic multi-object revision. Failures return no partial
 // discovery. No setting, route, allowlist or capacity-accounting state changes.
 func (m *ManagementClient) DiscoverPools(ctx context.Context) (PoolDiscovery, error) {
+	if m == nil {
+		return PoolDiscovery{}, ErrManagement
+	}
+	return m.discoverPools(ctx, m.base+"/pools")
+}
+
+func (m *ManagementClient) discoverPools(ctx context.Context, endpoint string) (PoolDiscovery, error) {
 	// Scope maps/base are constructor-owned and immutable. Collection reads do
 	// not need the mutation mutex (and do not promise atomic upstream state).
 	// Keep one client-side discovery attempt active without uninterruptible
@@ -64,7 +77,7 @@ func (m *ManagementClient) DiscoverPools(ctx context.Context) (PoolDiscovery, er
 	if ctx.Err() != nil {
 		return PoolDiscovery{}, ErrManagement
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.base+"/pools", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return PoolDiscovery{}, ErrManagement
 	}
@@ -91,6 +104,22 @@ func (m *ManagementClient) DiscoverPools(ctx context.Context) (PoolDiscovery, er
 		return PoolDiscovery{}, ErrManagement
 	}
 	out := PoolDiscovery{Pools: []DiscoveredPool{}, MissingConfiguredPoolIDs: []string{}}
+	if strings.HasSuffix(endpoint, managedsource.SiteAssignmentsPath) {
+		guard := res.Header.Values(managedsource.SiteGuardHeader)
+		epoch := res.Header.Values(managedsource.SiteEpochHeader)
+		if len(guard) != 1 || len(epoch) != 1 {
+			return PoolDiscovery{}, ErrManagement
+		}
+		raw, err := hex.DecodeString(guard[0])
+		v, parseErr := strconv.ParseUint(epoch[0], 10, 64)
+		if err != nil || len(raw) != 32 || guard[0] != hex.EncodeToString(raw) ||
+			parseErr != nil || v == 0 || strconv.FormatUint(v, 10) != epoch[0] {
+			return PoolDiscovery{}, ErrManagement
+		}
+		out.siteEpoch, out.siteGuard = v, guard[0]
+		collector := res.Header.Values(managedsource.SiteCollectorHeader)
+		out.siteCollector = len(collector) == 1 && collector[0] == "readonly-v1"
+	}
 	seen := map[string]bool{}
 	observed := map[string]bool{}
 	size := 0

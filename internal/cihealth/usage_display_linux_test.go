@@ -94,6 +94,90 @@ func TestUsageDisplayPreservesEvidenceAndRevokesOnRevision(t *testing.T) {
 	}
 }
 
+func TestRetainedUsageDisplaysExactWindowAndRevokesRepositoryAccess(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC()
+	scope := HistoryScope{Source: "fixture", RepositoryID: 1, WorkflowID: 2}
+	attempt := snapAttempt(scope, 3, 1, now)
+	key := JobKey{Attempt: attempt.Key, JobID: 5}
+	end := now.Add(-time.Second)
+	attempt.Jobs = []JobFacts{{Key: key, Clock: Clock{
+		Phase: Completed, StartedAt: end.Add(-6 * time.Second), CompletedAt: end, ObservedAt: now,
+	}}}
+	store, history, cursor := RetainedDisplayFixture(t, attempt)
+	at := time.Now().UTC()
+	view, ok := store.ObserveRetainedUsage(ctx, history, cursor, key, at)
+	var wire Wire
+	if !ok || json.Unmarshal(view.Wire(), &wire) != nil || wire.State != VerifiedUsagePartial || wire.Measured == nil ||
+		wire.Measured.CPU == nil || wire.Measured.RAM == nil || wire.Measured.RAM.SamplePeakBytes == "" ||
+		wire.Measured.Disk.Read == nil || wire.Measured.Disk.Read.Bytes != "0" || wire.Measured.Disk.Write != nil {
+		t.Fatalf("lost exact readings, coverage or measured zero: %s", view.Wire())
+	}
+	if wire.AsOf == nil || !wire.AsOf.Equal(end) {
+		t.Fatal("historical publication refreshed evidence time")
+	}
+	foreign := key
+	foreign.Attempt.RepositoryID++
+	if _, ok := store.ObserveRetainedUsage(ctx, history, cursor, foreign, at); ok {
+		t.Fatal("foreign repository observed")
+	}
+	if err := store.SetEnrolled(ctx, usageScopeOf(key), false); err != nil {
+		t.Fatal(err)
+	}
+	if view.Current() || view.Wire() != nil {
+		t.Fatal("withdrawn scope retained a readable view")
+	}
+}
+
+func TestRetainedUsageDistinguishesMissingMismatchedAndExpiredEvidence(t *testing.T) {
+	ctx := t.Context()
+	f := newAttachmentFixture(t)
+	close(f.store.stop)
+	<-f.store.done
+	f.store.stop = nil
+	key, h := f.claim.Job, f.in.History
+	read := func(state VerifiedUsageState, reason UsageOmissionReason) Wire {
+		t.Helper()
+		cursor, err := h.Cursor(ctx, historyScope(key.Attempt))
+		if err != nil {
+			t.Fatal(err)
+		}
+		view, ok := f.store.ObserveRetainedUsage(ctx, h, cursor, key, f.clock())
+		var got Wire
+		if !ok || json.Unmarshal(view.Wire(), &got) != nil || got.State != state || got.Reason != reason || got.Measured != nil {
+			t.Fatalf("state=%s did not stay separate from measurements: %s", state, view.Wire())
+		}
+		return got
+	}
+	if err := f.store.SetEnrolled(ctx, usageScopeOf(key), true); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(VerifiedUsageUnavailable, UsageOmissionCollectionUnavailable); got.AsOf != nil {
+		t.Fatal("missing evidence acquired an observation time")
+	}
+	a := f.attach(t)
+	if got := read(VerifiedUsageUnavailable, UsageOmissionEvidenceMismatch); got.AsOf == nil || !got.AsOf.Equal(a.EvidenceAsOf) {
+		t.Fatal("mismatched completed window lost its actual evidence time")
+	}
+	scope := historyScope(key.Attempt)
+	cursor, err := h.Cursor(ctx, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := h.Recent(ctx, scope, 1, f.clock())
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("expected the original timing row: %v", err)
+	}
+	f.offset.Store(int64(usageAttachmentRetention + time.Second))
+	rows[0].AsOf = f.clock()
+	if err := h.Apply(ctx, scope, cursor, HistoryCursor{Revision: cursor.Revision + 1}, rows, f.clock()); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(VerifiedUsageStale, UsageOmissionStaleEvidence); got.AsOf == nil || !got.AsOf.Equal(a.EvidenceAsOf) {
+		t.Fatal("expired evidence lost its actual evidence time")
+	}
+}
+
 // RetainedDisplayFixture uses a synthetic provider origin and process epoch
 // for an external-package test of the complete owner dashboard path. This
 // helper and its capability matrix are compiled only into test binaries.

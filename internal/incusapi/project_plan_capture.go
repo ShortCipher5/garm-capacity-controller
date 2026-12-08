@@ -14,6 +14,17 @@ const Incus702ProjectPlanCaptureMax = 3 << 20
 // collects, modifies, sanitizes or authenticates data, derives review pins, or
 // establishes route/build/freshness. Invalid inputs yield only an unknown report.
 func CheckIncus702ProjectPlanCapture(raw []byte) Incus702ProjectPlanReport {
+	return checkIncus702ProjectPlanCapture(raw, false)
+}
+
+// CheckIncus702FixedCapOneCapture compares the supplied declaration and state
+// for the one-pool canary only. It does not establish effective live overrides,
+// source/time, owner custody, runtime enforcement, or authority to launch.
+func CheckIncus702FixedCapOneCapture(raw []byte) Incus702ProjectPlanReport {
+	return checkIncus702ProjectPlanCapture(raw, true)
+}
+
+func checkIncus702ProjectPlanCapture(raw []byte, capOne bool) Incus702ProjectPlanReport {
 	unknown := Incus702ProjectPlanReport{}
 	if len(raw) == 0 || len(raw) > Incus702ProjectPlanCaptureMax || !utf8.Valid(raw) {
 		return unknown
@@ -99,6 +110,20 @@ func CheckIncus702ProjectPlanCapture(raw []byte) Incus702ProjectPlanReport {
 			return unknown
 		}
 		in.Pools = append(in.Pools, Incus702PlannedPool{ID: id, Profile: profile, Count: count, Size: size})
+	}
+	if capOne {
+		if !hasState || len(in.Profiles) != 1 || len(in.Pools) != 1 || in.Pools[0].Count != 1 {
+			return unknown
+		}
+		p := in.Profiles[0]
+		d, err := compareIncus702ProjectDeclaration(in.ProjectResponse, p.Response, incus702DeclarationReview{
+			project: in.Project, pool: in.StoragePool, profile: p.Name,
+			projectSHA256: in.ReviewedProjectSHA256, profileSHA256: p.ReviewedSHA256, withoutDiskCeiling: withoutDisk,
+		})
+		if err != nil || d.instances != 1 || d.containers != 1 ||
+			d.cpu != d.profileCPU || d.memoryBytes != d.profileMemoryBytes {
+			return unknown
+		}
 	}
 	out := CompareIncus702ProjectPlan(in)
 	if hasState && out.SuppliedProjectState == Incus702ProjectStateNotSupplied {

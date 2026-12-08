@@ -1,10 +1,10 @@
-# Fresh native capsule construction (dormant)
+# Fresh native capsule construction
 
-The construction implementation is not wired into the active owner command.
-That command's hard refusal remains mandatory. The following code is actual
-construction, not a successful host qualification or production release.
+The installed owner command explicitly opts into this construction through
+the [capsule service](capsule-owner-service.md). Host qualification remains
+separate.
 
-1. `nativecapsule.Start` pins the vendor nspawn binary and dedicated launcher,
+1. `nativecapsule.StartWithArtifacts` pins the vendor nspawn binary and dedicated launcher,
    probes systemd 257 through the descriptor-sanitizing helper, pins a supplied
    raw image and reserves a never-reused UID/GID range. It creates an exclusive
    bootstrap socket and child cgroup and uses clone3 cgroup placement from birth.
@@ -26,29 +26,14 @@ construction, not a successful host qualification or production release.
    namespace/map/cgroup identity. Requests recheck live host quota and parent
    limits. Client claims share a one-use latch across copied values.
 
-## Remaining construction and integration
+## Qualification and lifetime
 
-- Produce and qualify the pinned raw runtime image containing the stage, matching
-  ZFS binary/quota helper, Incus and its actual runtime dependencies. The current
-  constructor accepts a supplied image; it does not build one.
-- Implement the external network uplink and qualified device policy. Current
-  nspawn configuration is private-network, with no host uplink setup. Root-side
-  fresh Incus bridge/pool provisioning must consume the real Running handle.
-- Wire the separately managed owner service to the fresh capsule instead of the
-  old unconfined native-domain constructor. No automatic adoption after owner
-  death, raw journal rollback, or ambiguous native delivery is permitted.
-- Qualify exact nspawn/Incus/ZFS/kernel interaction, descendant placement and
-  guest containment. Socket, mount or quota readbacks alone do not prove these.
-- Safe acceptance fencing, physical deletion and release remain separate work.
-
-## Threat model and lifetime
-
-Trusted host root can replace binaries/images, remap accounts, modify cgroups,
-change ZFS delegation or roll back journals. This implementation does not defend
-against that actor. In particular nspawn reopens the trusted image pathname after
-its initial hash check; concurrent host-root replacement is excluded, not proven
-impossible by holding an inode. The range/dataset journals are durable first-use
-records, not independent anti-rollback hardware.
+The [Tier 1 isolation design](native-isolation-construction.md) records the
+trusted processes and kernel boundary. Qualify the exact installed runtime
+image, daemon, patched liblxc, nspawn and ZFS combination on the dedicated
+host. Confirm actual daemon and guest placement and physical retirement in the
+authorized two-repository rehearsal. The journals preserve one-shot birth
+and write records. The independent custodian supplies write continuity.
 
 Closing observation descriptors does not signal processes or delete storage.
 A process death, partial write, missing socket, failed readback or uncertainty
