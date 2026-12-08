@@ -95,10 +95,10 @@ func (o *GuardedDirNativeOwner) Retire(ctx context.Context, generation uint64, o
 		if err != nil || len(exclusion) == 0 {
 			return ErrConflict
 		}
-		o.retirement.storageAttempted = true
 	}
-	_, err = c.Writer.CompleteGuardedDirRetirement(ctx, c.Custody, generation, original,
+	_, attempted, err := c.Writer.completeGuardedDirRetirement(ctx, c.Custody, generation, original,
 		o.retirement.terminal, challenge, c.OwnerKey, exclusion)
+	o.retirement.storageAttempted = o.retirement.storageAttempted || attempted
 	return err
 }
 

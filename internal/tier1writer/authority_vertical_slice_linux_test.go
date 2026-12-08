@@ -112,39 +112,45 @@ func (p *writerTestPKI) mintTLS(t *testing.T, cn string, client bool) (*tls.Conf
 }
 
 type activeWriterFixture struct {
-	dbPath, idPath, lineageID string
-	controllerID              string
-	poolA, repoA              string
-	poolB, repoB              string
-	groupID                   string
-	authA, authB              admission.StockProviderAuthority
-	execImg                   admission.ExecutionImage
-	hostBindingSeq            int64
-	pki                       *writerTestPKI
-	writer1TLS                *tls.Config
-	writer1FP                 string
-	writer2TLS                *tls.Config
-	writer2FP                 string
-	gatewayTLS                *tls.Config
-	allocatorTLS              *tls.Config
-	operatorTLS               *tls.Config
-	strangerTLS               *tls.Config
-	attachStock               func(*testing.T, *Server)
-	lifecycleOwner            jobobserver.Owner
-	ownerClaimsReplacement    atomic.Bool
-	dirSuccessorEpoch         atomic.Pointer[nativeidentity.OwnerEpochRecord]
-	poolAClaimsSiblingRepo    atomic.Bool
-	dirStockSource            stockidentity.Configuration
-	dirImage                  protectedboot.ImageDescriptor
+	dbPath, idPath, lineageID  string
+	controllerID               string
+	poolA, repoA               string
+	poolB, repoB               string
+	groupID                    string
+	authA, authB               admission.StockProviderAuthority
+	execImg                    admission.ExecutionImage
+	hostBindingSeq             int64
+	pki                        *writerTestPKI
+	writer1TLS                 *tls.Config
+	writer1FP                  string
+	writer2TLS                 *tls.Config
+	writer2FP                  string
+	gatewayTLS                 *tls.Config
+	allocatorTLS               *tls.Config
+	operatorTLS                *tls.Config
+	strangerTLS                *tls.Config
+	attachStock                func(*testing.T, *Server)
+	lifecycleOwner             jobobserver.Owner
+	ownerClaimsReplacement     atomic.Bool
+	dirSuccessorEpoch          atomic.Pointer[nativeidentity.OwnerEpochRecord]
+	poolAClaimsSiblingRepo     atomic.Bool
+	dirStockSource             stockidentity.Configuration
+	dirImage                   protectedboot.ImageDescriptor
+	dirOwnerTLS                *tls.Config
+	dirStockTLSA, dirStockTLSB *tls.Config
+	dirOwnerDispatch           atomic.Pointer[http.Handler]
+	dirOwnerB                  jobobserver.Owner
+	dirHostBindingSeqB         int64
 }
 
 func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
 	return setupActiveTier1BackendFixture(t, "")
 }
 
-func setupActiveTier1BackendFixture(t *testing.T, backend string) *activeWriterFixture {
+func setupActiveTier1BackendFixture(t *testing.T, backend string, secondDir ...bool) *activeWriterFixture {
 	t.Helper()
 	ctx := context.Background()
+	twoDir := backend == nativeidentity.DirStorageBackend && len(secondDir) == 1 && secondDir[0]
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -177,6 +183,10 @@ func setupActiveTier1BackendFixture(t *testing.T, backend string) *activeWriterF
 			f.poolA: {Budget: budget, Hosts: []string{"host-a"}},
 			f.poolB: {Budget: budget, Hosts: []string{"host-a"}},
 		},
+	}
+	if twoDir {
+		cfg.Hosts["host-b"] = cfg.Hosts["host-a"]
+		cfg.Pools[f.poolB] = admission.Pool{Budget: budget, Hosts: []string{"host-b"}}
 	}
 	if err := admission.InitializeSQLite(f.dbPath, f.idPath, cfg); err != nil {
 		t.Fatal(err)
@@ -226,6 +236,10 @@ func setupActiveTier1BackendFixture(t *testing.T, backend string) *activeWriterF
 	var desc nativeidentity.Descriptor
 	fixtureIncarnation, fixtureScope := strings.Repeat("7", 64), strings.Repeat("8", 64)
 	ownerSrv, ownerCliTLS, ownerAuthTLS := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if route := f.dirOwnerDispatch.Load(); route != nil && strings.HasPrefix(r.URL.Path, "/v1/native/dir/") {
+			(*route).ServeHTTP(w, r)
+			return
+		}
 		if r.URL.Path == nativeidentity.OwnerEpochPath {
 			if successor := f.dirSuccessorEpoch.Load(); successor != nil &&
 				r.Header.Get(nativeidentity.OwnerEpochHeader) == successor.Incarnation {
@@ -261,6 +275,13 @@ func setupActiveTier1BackendFixture(t *testing.T, backend string) *activeWriterF
 		}
 		w.WriteHeader(404)
 	}))
+	f.dirOwnerTLS = ownerAuthTLS.Clone()
+	f.dirOwnerTLS.RootCAs = f.pki.roots.Clone()
+	ownerCA, err := x509.ParseCertificate(ownerAuthTLS.Certificates[0].Certificate[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.writer1TLS.RootCAs.AddCert(ownerCA)
 	desc = nativeidentity.Descriptor{
 		DomainID: domain, PolicyDigest: policy.Digest(),
 		OwnerServerLeaf:     nativeidentity.Fingerprint(ownerSrv.TLS.Certificates[0].Certificate[0]),
@@ -293,7 +314,53 @@ func setupActiveTier1BackendFixture(t *testing.T, backend string) *activeWriterF
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.BindHostIdentities(ctx, fence, []admission.HostBinding{hb}); err != nil {
+	bindings := []admission.HostBinding{hb}
+	var descB nativeidentity.Descriptor
+	var observedB nativeidentity.Observation
+	if twoDir {
+		b := policySpec
+		b.DomainID, b.Host, b.Pools = strings.Repeat("1", 64), "host-b", map[string]nativeapi.Pool{f.poolB: poolSpec}
+		policyB, err := nativeapi.NewGuardedDirPolicy(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		incarnation, scope := strings.Repeat("2", 64), strings.Repeat("3", 64)
+		hostB, readB, authB := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set(nativeidentity.OwnerEpochHeader, incarnation)
+			w.Header().Set(nativeidentity.OwnerEpochScopeHeader, scope)
+			switch r.URL.Path {
+			case nativeidentity.Path:
+				_ = json.NewEncoder(w).Encode(descB)
+			case nativeidentity.OwnerEpochPath:
+				_ = json.NewEncoder(w).Encode(nativeidentity.OwnerEpochRecord{Version: nativeidentity.OwnerEpochVersion,
+					DomainID: descB.DomainID, PolicyDigest: descB.PolicyDigest, OwnerClientLeaf: descB.OwnerClientLeaf, OwnerServerLeaf: descB.OwnerServerLeaf,
+					ScopeSHA256: scope, Incarnation: incarnation, Challenge: r.Header.Get(nativeidentity.OwnerEpochChallengeHeader),
+					NativeServerKey: descB.NativeServerKey, NativeOrigin: descB.NativeOrigin, NativeScope: descB.NativeScope,
+					NativeServerName: descB.NativeServerName, NativeServerVersion: descB.NativeServerVersion})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		descB = nativeidentity.Descriptor{DomainID: b.DomainID, PolicyDigest: policyB.Digest(),
+			OwnerClientLeaf: nativeidentity.Fingerprint(authB.Certificates[0].Certificate[0]),
+			OwnerServerLeaf: nativeidentity.Fingerprint(hostB.TLS.Certificates[0].Certificate[0]),
+			NativeServerKey: strings.Repeat("4", 64), NativeOrigin: nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + b.DomainID)),
+			NativeScope:      nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + b.DomainID + "\x00default")),
+			NativeServerName: "tier1-host-b", NativeServerVersion: nativeidentity.DirIncusVersion}
+		f.dirOwnerB = jobobserver.Owner{Policy: policyB, Connection: nativeidentity.Configuration{Endpoint: hostB.URL, TLS: readB,
+			DomainID: b.DomainID, PolicyDigest: policyB.Digest(), OwnerClientLeaf: descB.OwnerClientLeaf, OwnerServerLeaf: descB.OwnerServerLeaf,
+			ExpectedOwnerEpoch: incarnation, ExpectedOwnerScope: scope, StorageBackend: backend}}
+		observedB, err = nativeidentity.Observe(ctx, f.dirOwnerB.Connection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostBindingB, err := admission.ObservedNativeHostBinding("host-b", observedB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bindings = append(bindings, hostBindingB)
+	}
+	if err := store.BindHostIdentities(ctx, fence, bindings); err != nil {
 		t.Fatal(err)
 	}
 	hostBinding, err := store.LookupHostBinding(ctx, "host-a")
@@ -309,9 +376,29 @@ func setupActiveTier1BackendFixture(t *testing.T, backend string) *activeWriterF
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.CompleteReconciliation(ctx, fence, admission.InventorySnapshot{Hosts: []admission.HostObservation{{
-		Host: "host-a", ObservedAt: time.Now(), Healthy: true, GarmComplete: true, IncusComplete: true, OperationsComplete: true, Bounded: true,
-	}}}); err != nil {
+	owners := []admission.Tier1OwnerIdentityPin{{Host: "host-a", DomainBindingSequence: domainBinding.Sequence,
+		DomainID: domain, PolicyDigest: policy.Digest(), OwnerClientLeaf: desc.OwnerClientLeaf, OwnerServerLeaf: desc.OwnerServerLeaf}}
+	hostObservations := []admission.HostObservation{{Host: "host-a", ObservedAt: time.Now(), Healthy: true, GarmComplete: true, IncusComplete: true, OperationsComplete: true, Bounded: true}}
+	domainBindingB := domainBinding.Sequence
+	if twoDir {
+		host, err := store.LookupHostBinding(ctx, "host-b")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.dirHostBindingSeqB = host.Sequence
+		b, err := store.EnrollNativeDomain(ctx, admission.NativeDomainSpec{Controller: f.controllerID, Host: "host-b", HostBindingSequence: host.Sequence,
+			DomainID: descB.DomainID, PolicyDigest: descB.PolicyDigest, OwnerClientLeaf: descB.OwnerClientLeaf, OwnerServerLeaf: descB.OwnerServerLeaf}, observedB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		domainBindingB = b.Sequence
+		owners = append(owners, admission.Tier1OwnerIdentityPin{Host: "host-b", DomainBindingSequence: b.Sequence, DomainID: descB.DomainID,
+			PolicyDigest: descB.PolicyDigest, OwnerClientLeaf: descB.OwnerClientLeaf, OwnerServerLeaf: descB.OwnerServerLeaf})
+		obs := hostObservations[0]
+		obs.Host = "host-b"
+		hostObservations = append(hostObservations, obs)
+	}
+	if err := store.CompleteReconciliation(ctx, fence, admission.InventorySnapshot{Hosts: hostObservations}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -333,18 +420,25 @@ func setupActiveTier1BackendFixture(t *testing.T, backend string) *activeWriterF
 		switch r.URL.Path {
 		case "/api/v1/instances":
 			if backend == nativeidentity.DirStorageBackend {
-				_ = json.NewEncoder(w).Encode([]map[string]any{{
+				rows := []map[string]any{{
 					"id": "33333333-3333-4333-8333-333333333333", "name": "runner-original", "pool_id": f.poolA,
 					"provider_name": "stock", "agent_id": 123, "status": "creating", "runner_status": "pending",
-				}})
+				}}
+				if twoDir {
+					rows = append(rows, map[string]any{"id": "44444444-4444-4444-8444-444444444444", "name": "runner-successor", "pool_id": f.poolB,
+						"provider_name": "stock", "agent_id": 456, "status": "creating", "runner_status": "pending"})
+				}
+				_ = json.NewEncoder(w).Encode(rows)
 				return
 			}
 			w.WriteHeader(404)
 		case "/v1/managed/metadata/" + f.poolA + "/runner-original/runner":
 			_, _ = io.WriteString(w, `{"agentId":123,"agentName":"runner-original","gitHubUrl":"https://github.example/example/repo","ephemeral":true,"workFolder":"_work","disableUpdate":true}`)
-		case "/v1/managed/metadata/" + f.poolA + "/runner-original/credentials":
+		case "/v1/managed/metadata/" + f.poolB + "/runner-successor/runner":
+			_, _ = io.WriteString(w, `{"agentId":456,"agentName":"runner-successor","gitHubUrl":"https://github.example/example/repo-b","ephemeral":true,"workFolder":"_work","disableUpdate":true}`)
+		case "/v1/managed/metadata/" + f.poolA + "/runner-original/credentials", "/v1/managed/metadata/" + f.poolB + "/runner-successor/credentials":
 			_, _ = io.WriteString(w, `{"scheme":"OAuth","secret":"credential-fixture"}`)
-		case "/v1/managed/metadata/" + f.poolA + "/runner-original/credentials_rsaparams":
+		case "/v1/managed/metadata/" + f.poolA + "/runner-original/credentials_rsaparams", "/v1/managed/metadata/" + f.poolB + "/runner-successor/credentials_rsaparams":
 			_, _ = io.WriteString(w, `{"D":"private-rsa-fixture"}`)
 		case "/api/v1/pools/" + f.poolA:
 			if f.poolAClaimsSiblingRepo.Load() {
@@ -384,6 +478,10 @@ func setupActiveTier1BackendFixture(t *testing.T, backend string) *activeWriterF
 
 	f.authA = admission.StockProviderAuthority{Controller: f.controllerID, PoolID: f.poolA, ProviderName: "stock", ClientFingerprint: strings.Repeat("5", 64)}
 	f.authB = admission.StockProviderAuthority{Controller: f.controllerID, PoolID: f.poolB, ProviderName: "stock", ClientFingerprint: strings.Repeat("6", 64)}
+	if twoDir {
+		f.dirStockTLSA, f.authA.ClientFingerprint = f.pki.mintTLS(t, "stock-a", true)
+		f.dirStockTLSB, f.authB.ClientFingerprint = f.pki.mintTLS(t, "stock-b", true)
+	}
 	if err := store.ProfileUpsert(ctx, "small", 1000, 1024, 4096); err != nil {
 		t.Fatal(err)
 	}
@@ -410,13 +508,18 @@ func setupActiveTier1BackendFixture(t *testing.T, backend string) *activeWriterF
 	scopes := []admission.Tier1ScopePin{
 		{GroupID: f.groupID, RepositoryID: f.repoA, PoolID: f.poolA, Host: "host-a", Authority: f.authA, StorageBackend: backend},
 	}
-	if backend == "" {
+	if backend == "" || twoDir {
+		policyB, hostB := policy, "host-a"
+		if twoDir {
+			policyB, hostB = f.dirOwnerB.Policy, "host-b"
+			brokerPolicy.Groups[0].Hosts = append(brokerPolicy.Groups[0].Hosts, hostB)
+		}
 		if _, err := store.RegisterBrokerPoolProfile(ctx, admission.BrokerPoolProfileRequest{
 			SourceIdentity: obsB.SourceIdentity(), SizeProfile: "small", Authority: f.authB, Execution: f.execImg,
-		}, obsB, map[int64]nativeapi.Policy{domainBinding.Sequence: policy}); err != nil {
+		}, obsB, map[int64]nativeapi.Policy{domainBindingB: policyB}); err != nil {
 			t.Fatal(err)
 		}
-		scopes = append(scopes, admission.Tier1ScopePin{GroupID: f.groupID, RepositoryID: f.repoB, PoolID: f.poolB, Host: "host-a", Authority: f.authB})
+		scopes = append(scopes, admission.Tier1ScopePin{GroupID: f.groupID, RepositoryID: f.repoB, PoolID: f.poolB, Host: hostB, Authority: f.authB, StorageBackend: backend})
 	} else {
 		brokerPolicy.Repositories = brokerPolicy.Repositories[:1]
 		brokerPolicy.Groups[0].Repositories = []string{f.repoA}
@@ -439,13 +542,9 @@ func setupActiveTier1BackendFixture(t *testing.T, backend string) *activeWriterF
 		GatewayClientLeaf:   gatewayFP,
 		AllocatorClientLeaf: allocatorFP,
 		OperatorClientLeaf:  operatorFP,
-		Owners: []admission.Tier1OwnerIdentityPin{{
-			Host: "host-a", DomainBindingSequence: domainBinding.Sequence,
-			DomainID: domain, PolicyDigest: policy.Digest(),
-			OwnerClientLeaf: desc.OwnerClientLeaf, OwnerServerLeaf: desc.OwnerServerLeaf,
-		}},
-		Scopes:          scopes,
-		QualificationID: strings.Repeat("9", 64),
+		Owners:              owners,
+		Scopes:              scopes,
+		QualificationID:     strings.Repeat("9", 64),
 	}); err != nil {
 		t.Fatal(err)
 	}

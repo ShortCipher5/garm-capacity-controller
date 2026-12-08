@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -28,7 +29,7 @@ import (
 
 func registrationStartupFixture(t *testing.T) *adminConfiguration {
 	t.Helper()
-	root := protectedDeploymentFixture(t)
+	root := testsupport.ProtectedTempDir(t)
 	dir := func(n string) string {
 		p := filepath.Join(root, n)
 		if os.Mkdir(p, 0700) != nil {

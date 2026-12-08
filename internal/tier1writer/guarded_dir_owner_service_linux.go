@@ -27,7 +27,7 @@ type GuardedDirOwnerServerConfig struct {
 // birth. The caller must have a real, independently confined pool birth and
 // a lease source before starting this listener.
 func ServeFreshGuardedDirOwner(ctx context.Context, birth nativeapi.FreshGuardedDirPool, policy nativeapi.Policy,
-	owner GuardedDirNativeOwnerConfig, server GuardedDirOwnerServerConfig) error {
+	images *nativeapi.RunnerImages, owner GuardedDirNativeOwnerConfig, server GuardedDirOwnerServerConfig) error {
 	if ctx == nil || ctx.Err() != nil || server.Listener == nil || server.TLS == nil || len(server.TLS.Certificates) != 1 ||
 		len(server.TLS.Certificates[0].Certificate) == 0 || server.TLS.ClientCAs == nil ||
 		!isHexLen(server.WriterLeaf, 32) || !isHexLen(server.OwnerClientLeaf, 32) ||
@@ -53,6 +53,9 @@ func ServeFreshGuardedDirOwner(ctx context.Context, birth nativeapi.FreshGuarded
 		return ErrUnavailable
 	}
 	a := owner.Allocation
+	if err := birth.BootstrapRunnerImage(ctx, policy, images); err != nil {
+		return err
+	}
 	native, err := birth.Attach(ctx, a, policy)
 	if err != nil {
 		return err
@@ -63,14 +66,24 @@ func ServeFreshGuardedDirOwner(ctx context.Context, birth nativeapi.FreshGuarded
 	if err != nil {
 		return err
 	}
-	epoch := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	identityHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		peer := verifiedTLS13ChainLeaf(r.TLS)
 		challenge := r.Header.Get(nativeidentity.OwnerEpochChallengeHeader)
 		if peer == nil || !equalDigest(LeafFingerprint(peer), server.WriterLeaf) ||
-			r.Method != http.MethodGet || r.URL.Path != nativeidentity.OwnerEpochPath || r.URL.RawQuery != "" ||
+			r.Method != http.MethodGet || r.URL.RawQuery != "" || r.URL.RawPath != "" ||
+			(r.URL.Path != nativeidentity.OwnerEpochPath && r.URL.Path != nativeidentity.Path) ||
 			r.Header.Get(nativeidentity.OwnerEpochHeader) != a.OwnerIncarnation ||
 			r.Header.Get(nativeidentity.OwnerEpochScopeHeader) != a.OwnerScopeSHA256 || native.CheckScope(r.Context()) != nil {
 			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set(nativeidentity.OwnerEpochHeader, a.OwnerIncarnation)
+		w.Header().Set(nativeidentity.OwnerEpochScopeHeader, a.OwnerScopeSHA256)
+		if r.URL.Path == nativeidentity.Path {
+			writeJSON(w, http.StatusOK, nativeidentity.Descriptor{DomainID: a.DomainID, PolicyDigest: a.PolicyDigest,
+				OwnerClientLeaf: server.OwnerClientLeaf, OwnerServerLeaf: fingerprint, NativeServerKey: a.NativeServerKey,
+				NativeOrigin: a.NativeOrigin, NativeScope: a.NativeScope, NativeServerName: identity.ServerName(),
+				NativeServerVersion: nativeidentity.DirIncusVersion})
 			return
 		}
 		record := nativeidentity.OwnerEpochRecord{Version: nativeidentity.OwnerEpochVersion, DomainID: a.DomainID, PolicyDigest: a.PolicyDigest,
@@ -81,13 +94,11 @@ func ServeFreshGuardedDirOwner(ctx context.Context, birth nativeapi.FreshGuarded
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		w.Header().Set(nativeidentity.OwnerEpochHeader, a.OwnerIncarnation)
-		w.Header().Set(nativeidentity.OwnerEpochScopeHeader, a.OwnerScopeSHA256)
 		writeJSON(w, http.StatusOK, record)
 	})
 	trust := &tls.Config{Certificates: server.TLS.Certificates, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: server.TLS.ClientCAs.Clone(),
 		MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, SessionTicketsDisabled: true}
-	h := &http.Server{TLSConfig: trust, Handler: GuardedDirOwnerHandler(epoch, dispatch, server.WriterLeaf),
+	h := &http.Server{TLSConfig: trust, Handler: GuardedDirOwnerHandler(identityHandler, dispatch, server.WriterLeaf),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 2 * time.Minute, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 8192}
 	finished := make(chan struct{})
 	defer close(finished)

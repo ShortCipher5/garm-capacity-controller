@@ -174,3 +174,26 @@ func (s *SQLiteStore) VerifyRetainedGuardedDirGeneration(ctx context.Context, pi
 		return nil
 	})
 }
+
+// CheckGuardedDirCurrentGeneration is a read-only candidate filter. The
+// admission and phase transactions independently enforce the same fence.
+func (s *SQLiteStore) CheckGuardedDirCurrentGeneration(ctx context.Context, pin GuardedDirRoute) error {
+	if !s.ActiveTier1WriterBound() || ctx == nil || !pin.Valid() || !pin.Allocation.Staged() {
+		return ErrGuardedDirLifecycle
+	}
+	return s.readTransaction(ctx, func(tx *sql.Tx) error {
+		act, _, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
+		if err != nil || !guardedDirRouteMatches(act, pin, "", nil) {
+			return ErrGuardedDirLifecycle
+		}
+		ok, err := dirGenerationSchema(tx, false)
+		if err != nil || !ok {
+			return ErrGuardedDirLifecycle
+		}
+		latest, _, err := latestDirGeneration(tx, pin.Allocation)
+		if err != nil || latest != pin {
+			return ErrGuardedDirLifecycle
+		}
+		return nil
+	})
+}

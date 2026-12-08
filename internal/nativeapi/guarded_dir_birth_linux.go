@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"time"
@@ -26,10 +27,11 @@ type GuardedDirBirthSpec struct {
 }
 
 type FreshGuardedDirPool struct {
-	domain   *nativedomain.Domain
-	spec     GuardedDirBirthSpec
-	identity Identity
-	attached *atomic.Bool
+	domain     *nativedomain.Domain
+	spec       GuardedDirBirthSpec
+	identity   Identity
+	attached   *atomic.Bool
+	imageReady *atomic.Bool
 }
 
 func (f FreshGuardedDirPool) Identity() Identity { return f.identity }
@@ -48,7 +50,7 @@ func BirthGuardedDirPool(ctx context.Context, domain *nativedomain.Domain, spec 
 	if err != nil {
 		return none, err
 	}
-	return FreshGuardedDirPool{domain, spec, id, &atomic.Bool{}}, nil
+	return FreshGuardedDirPool{domain: domain, spec: spec, identity: id, attached: &atomic.Bool{}, imageReady: &atomic.Bool{}}, nil
 }
 
 func birthGuardedDirPool(ctx context.Context, transport http.RoundTripper, domain string, consume func(string) error, spec GuardedDirBirthSpec) (Identity, error) {
@@ -113,10 +115,47 @@ func birthGuardedDirPool(ctx context.Context, transport http.RoundTripper, domai
 	return again, nil
 }
 
+// BootstrapRunnerImage imports the one approved local image into the
+// authenticated, fresh private daemon. It cannot reuse an existing upload.
+func (f FreshGuardedDirPool) BootstrapRunnerImage(ctx context.Context, p Policy, images *RunnerImages) error {
+	if ctx == nil || f.domain == nil || f.imageReady == nil || p.spec.Version != GuardedDirPolicyVersion ||
+		p.DomainID() != f.identity.DomainID() || images == nil || len(images.files) != 1 ||
+		f.domain.Birth().BinarySHA256 != p.spec.NativeSHA256 || f.domain.Birth().LauncherSHA256 != p.spec.LauncherSHA256 ||
+		f.spec.Verify(ctx) != nil {
+		return ErrNative
+	}
+	client := &http.Client{Transport: guardedDirBirthTransport{f.domain, func(ctx context.Context) bool {
+		return f.spec.Verify(ctx) == nil
+	}}, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return ErrNative }}
+	for _, pool := range p.spec.Pools {
+		image := images.files[pool.Fingerprint]
+		if image.file == nil || pool.StoragePool != f.spec.Pool {
+			return ErrPolicy
+		}
+		st, err := image.file.Stat()
+		if err != nil || !os.SameFile(st, image.stat) || st.Size() != image.stat.Size() ||
+			st.Mode() != image.stat.Mode() || st.ModTime() != image.stat.ModTime() {
+			return ErrPolicy
+		}
+		raw, _, err := resourceExchange(ctx, client, http.MethodGet, "/1.0/images", "")
+		metadata, parseErr := object(raw)
+		if err != nil || parseErr != nil || !emptyResourceList(raw) ||
+			!bytes.HasPrefix(bytes.TrimSpace(metadata["metadata"]), []byte("[")) ||
+			f.domain.ConsumeDirImageBirth(nativeidentity.Fingerprint([]byte(p.Digest()+"\x00"+pool.Fingerprint))) != nil {
+			return ErrNative
+		}
+		if err := bootstrapRunnerImage(ctx, client, image.file, st.Size(), pool.Fingerprint, pool.Arch); err != nil {
+			return err
+		}
+	}
+	f.imageReady.Store(true)
+	return nil
+}
+
 // Attach uses only the live birth and the exact reviewed allocation staged
 // for it. There is no constructor that adopts another daemon after restart.
 func (f FreshGuardedDirPool) Attach(ctx context.Context, a nativeidentity.DirAllocation, p Policy) (*GuardedDirClient, error) {
-	if f.domain == nil || f.attached == nil || !a.Staged() || a.DomainID != f.identity.DomainID() || a.NativeServerKey != f.identity.ServerKey() ||
+	if f.domain == nil || f.attached == nil || f.imageReady == nil || !f.imageReady.Load() || !a.Staged() || a.DomainID != f.identity.DomainID() || a.NativeServerKey != f.identity.ServerKey() ||
 		a.NativeOrigin != f.identity.Origin() || a.NativeScope != f.identity.Scope() || a.NativePool != f.spec.Pool ||
 		p.DomainID() != a.DomainID || p.Host() != a.Host || p.Controller() != a.Controller || p.Digest() != a.PolicyDigest ||
 		p.spec.Version != GuardedDirPolicyVersion || p.spec.Pools[a.GARMPoolID].StoragePool != a.NativePool ||

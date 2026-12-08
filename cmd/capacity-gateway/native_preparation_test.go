@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeprepare"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeprovision"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
 	"golang.org/x/crypto/ssh"
 	"os"
 	"path/filepath"
@@ -16,24 +17,8 @@ import (
 	"testing"
 )
 
-// Real deployment loaders require protected ancestors. The system temp
-// directory or a checkout beneath it may be world-writable.
-func protectedDeploymentFixture(t *testing.T) string {
-	t.Helper()
-	home, err := os.UserHomeDir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir, err := os.MkdirTemp(home, ".capacity-gateway-test-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
-}
-
 func TestNativePreparationDeploymentLoadAndRestrictedKeyRefusal(t *testing.T) {
-	dir := protectedDeploymentFixture(t)
+	dir := testsupport.ProtectedTempDir(t)
 	bundleDir := filepath.Join(dir, "bundle")
 	journal := filepath.Join(dir, "journal")
 	os.Mkdir(bundleDir, 0700)

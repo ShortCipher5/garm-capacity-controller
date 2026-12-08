@@ -661,22 +661,29 @@ func (c *Client) ReadGuardedDirRetainedDelete(ctx context.Context, request Guard
 func (c *Client) CompleteGuardedDirRetirement(ctx context.Context, custody *dircustody.Client, generation uint64,
 	original nativeidentity.DirIncarnation, terminal nativeapi.DirProcessTerminal, challenge string,
 	signer ed25519.PrivateKey, exclusion json.RawMessage) (GuardedDirReleaseResponse, error) {
+	out, _, err := c.completeGuardedDirRetirement(ctx, custody, generation, original, terminal, challenge, signer, exclusion)
+	return out, err
+}
+
+func (c *Client) completeGuardedDirRetirement(ctx context.Context, custody *dircustody.Client, generation uint64,
+	original nativeidentity.DirIncarnation, terminal nativeapi.DirProcessTerminal, challenge string,
+	signer ed25519.PrivateKey, exclusion json.RawMessage) (GuardedDirReleaseResponse, bool, error) {
 	var none GuardedDirReleaseResponse
 	if custody == nil || !original.Valid() {
-		return none, ErrConflict
+		return none, false, ErrConflict
 	}
 	retained, err := terminal.Retain(signer)
 	if err != nil {
-		return none, err
+		return none, false, err
 	}
 	proof, err := terminal.Attest(challenge, signer)
 	if err != nil || retained.Statement.OriginalSHA256 != original.Digest() {
-		return none, ErrConflict
+		return none, false, ErrConflict
 	}
 	ownerRaw, err := json.Marshal(proof)
 	retainedRaw, retainedErr := json.Marshal(retained)
 	if err != nil || retainedErr != nil {
-		return none, ErrConflict
+		return none, false, ErrConflict
 	}
 	s := proof.Statement
 	requestKey := original.PreStart.Allocation.RequestKey
@@ -688,7 +695,7 @@ func (c *Client) CompleteGuardedDirRetirement(ctx context.Context, custody *dirc
 		actual, readErr := c.ReadGuardedDirRetainedDelete(ctx, GuardedDirRetainedDeleteRequest{Generation: generation, RequestKey: requestKey})
 		if readErr != nil || actual.Claim != s.DeleteClaim || actual.Operation != s.DeleteOperation ||
 			actual.ProcessRecord != s.TerminalRecord || !bytes.Equal(actual.RetainedProcess, retainedRaw) {
-			return none, err
+			return none, false, err
 		}
 	}
 	if len(exclusion) > 0 {
@@ -697,8 +704,9 @@ func (c *Client) CompleteGuardedDirRetirement(ctx context.Context, custody *dirc
 		_ = custody.Retire(ctx, dircustody.RetireRequest{Original: original, Challenge: challenge,
 			DeleteClaim: s.DeleteClaim, DeleteID: s.DeleteOperation, Process: ownerRaw, Exclusion: exclusion})
 	}
-	return c.ReleaseGuardedDir(ctx, GuardedDirReleaseRequest{MutationHeader: MutationHeader{
+	out, err := c.ReleaseGuardedDir(ctx, GuardedDirReleaseRequest{MutationHeader: MutationHeader{
 		OperationID: DeterministicOperationID("dir-owner-release", requestKey+"\x00"+challenge), Generation: generation},
 		Original:   dircustody.RetainedReceiptRequest{Original: original, Challenge: challenge, DeleteClaim: s.DeleteClaim, DeleteID: s.DeleteOperation},
 		OwnerProof: ownerRaw})
+	return out, len(exclusion) > 0, err
 }

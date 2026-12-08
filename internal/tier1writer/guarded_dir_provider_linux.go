@@ -92,7 +92,7 @@ func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req 
 		a, runtime := lane.Route.Allocation, lane.Provider
 		if runtime == nil || runtime.Owner == nil || runtime.Metadata == nil || !a.Staged() || a.Digest() != allocationSHA ||
 			a.Host != grant.Spec.Host || a.RepositoryID != profile.Repository || a.GARMPoolID != authority.PoolID ||
-			runtime.Metadata.ConfiguredSourceIdentity() != profile.SourceIdentity {
+			runtime.Metadata.ConfiguredSourceIdentity() != profile.SourceIdentity || s.store.CheckGuardedDirCurrentGeneration(ctx, lane.Route) != nil {
 			continue
 		}
 		image, ok := runtime.Policy.ProtectedImage(authority.PoolID)

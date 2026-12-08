@@ -11,12 +11,22 @@ import (
 // ConsumeDirPoolBirth records the one pool-create attempt in the original
 // fresh domain directory. The caller owns the confined local transport.
 func (d *Domain) ConsumeDirPoolBirth(commitment string) error {
+	return d.consumeDirBirth("dir-pool-birth", commitment)
+}
+
+// ConsumeDirImageBirth records the sole approved image upload before its
+// native side effect. A lost acknowledgement cannot reopen it.
+func (d *Domain) ConsumeDirImageBirth(commitment string) error {
+	return d.consumeDirBirth("dir-image-birth", commitment)
+}
+
+func (d *Domain) consumeDirBirth(marker, commitment string) error {
 	raw, err := hex.DecodeString(commitment)
 	if err != nil || len(raw) != 32 || hex.EncodeToString(raw) != commitment ||
 		d == nil || !d.alive() || !d.samePrivateDirectories() {
 		return ErrDomain
 	}
-	f, err := os.OpenFile(filepath.Join(d.directory, "dir-pool-birth"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	f, err := os.OpenFile(filepath.Join(d.directory, marker), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return ErrUnknown
 	}
