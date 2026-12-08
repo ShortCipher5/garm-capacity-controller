@@ -27,6 +27,8 @@ const (
 	NativeStockBlockedRetirementOutcome NativeStockBlockedReason = "blocked_retirement_outcome_unknown"
 	NativeStockBlockedPhysicalProof     NativeStockBlockedReason = "blocked_awaiting_zfs_physical_retirement_proof"
 	NativeStockBlockedReconciliation    NativeStockBlockedReason = "blocked_controller_reconciliation_required"
+	NativeStockBlockedDirIntake         NativeStockBlockedReason = "blocked_dir_original_intake_or_job_unsettled"
+	NativeStockBlockedDirRetirement     NativeStockBlockedReason = "blocked_dir_original_retirement_evidence"
 	NativeStockBlockedRetirementCustody NativeStockBlockedReason = "blocked_original_retirement_custody"
 )
 
@@ -48,6 +50,10 @@ func (reason NativeStockBlockedReason) OperatorAction() string {
 		return "Keep the charge and reconcile the original STOP or DELETE from authenticated owner and custody records."
 	case NativeStockBlockedPhysicalProof:
 		return "Keep the charge and read back the original accepted DELETE and fresh ZFS retirement proof from the owner."
+	case NativeStockBlockedDirIntake:
+		return "Keep the original charge. Verify the assigned job settled and establish independent, enforced closure of the original runner's intake."
+	case NativeStockBlockedDirRetirement:
+		return "Keep the original charge. Recover the exact original process and independent storage retirement receipts."
 	case NativeStockBlockedRetirementCustody:
 		return "Keep the charge. Check exact owner arming and independently retained retirement evidence before retrying readback. Do not redispatch DELETE."
 	case NativeStockBlockedReconciliation:

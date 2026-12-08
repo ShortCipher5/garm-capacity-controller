@@ -43,7 +43,7 @@ func validateInstalledRetirementReaderConfig(cfg writerServeConfig) error {
 			}
 		}
 	}
-	if len(hosts) == 0 || len(hosts) != len(cfg.RetirementReaders) {
+	if (!cfg.guardedDirEnabled && len(hosts) == 0) || len(hosts) != len(cfg.RetirementReaders) {
 		return errGuardedOwnerCustody
 	}
 	return nil

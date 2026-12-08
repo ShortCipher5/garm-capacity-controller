@@ -67,6 +67,21 @@ type Configuration struct {
 	// observation and evidence request to the exact live owner process epoch.
 	ExpectedOwnerEpoch string
 	ExpectedOwnerScope string
+	// StorageBackend explicitly selects the guarded dir identity protocol.
+	// The zero value retains the original Incus 6.0.4 identity contract.
+	StorageBackend string
+}
+
+func (c Configuration) nativeServerVersion() string {
+	switch c.StorageBackend {
+	case "":
+		return "6.0.4"
+	case DirStorageBackend:
+		if c.DomainID != "" && c.ExpectedOwnerEpoch != "" && c.ExpectedOwnerScope != "" {
+			return DirIncusVersion
+		}
+	}
+	return ""
 }
 
 func Fingerprint(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
@@ -77,7 +92,8 @@ func validHash(s string) bool {
 func validName(s string) bool { return s != "" && len(s) <= 256 && !strings.ContainsAny(s, "\x00\r\n") }
 
 func Observe(ctx context.Context, c Configuration) (Observation, error) {
-	if ctx == nil || ctx.Err() != nil || c.TLS == nil || c.TLS.InsecureSkipVerify || c.TLS.RootCAs == nil || c.TLS.GetClientCertificate != nil || len(c.TLS.Certificates) != 1 || len(c.TLS.Certificates[0].Certificate) == 0 || !validHash(c.OwnerServerLeaf) || !validHash(c.OwnerClientLeaf) || !validHash(c.PolicyDigest) || c.OwnerServerLeaf == c.OwnerClientLeaf || (c.DomainID != "" && !validHash(c.DomainID)) || !validPinnedEpochConfig(c) {
+	version := c.nativeServerVersion()
+	if ctx == nil || ctx.Err() != nil || version == "" || c.TLS == nil || c.TLS.InsecureSkipVerify || c.TLS.RootCAs == nil || c.TLS.GetClientCertificate != nil || len(c.TLS.Certificates) != 1 || len(c.TLS.Certificates[0].Certificate) == 0 || !validHash(c.OwnerServerLeaf) || !validHash(c.OwnerClientLeaf) || !validHash(c.PolicyDigest) || c.OwnerServerLeaf == c.OwnerClientLeaf || (c.DomainID != "" && !validHash(c.DomainID)) || !validPinnedEpochConfig(c) {
 		return Observation{}, ErrObservation
 	}
 	u, e := url.Parse(c.Endpoint)
@@ -148,7 +164,7 @@ func Observe(ctx context.Context, c Configuration) (Observation, error) {
 	if _, e = decoder.Token(); e != io.EOF {
 		return Observation{}, ErrObservation
 	}
-	if !validHash(d.DomainID) || !validHash(d.NativeServerKey) || !validName(d.NativeServerName) || d.NativeServerVersion != "6.0.4" || d.OwnerServerLeaf != c.OwnerServerLeaf || d.OwnerClientLeaf != c.OwnerClientLeaf || d.PolicyDigest != c.PolicyDigest || (c.DomainID != "" && d.DomainID != c.DomainID) || d.NativeOrigin != Fingerprint([]byte("garm-owned-domain/v1\x00"+d.DomainID)) || d.NativeScope != Fingerprint([]byte("garm-owned-domain/v1\x00"+d.DomainID+"\x00default")) {
+	if !validHash(d.DomainID) || !validHash(d.NativeServerKey) || !validName(d.NativeServerName) || d.NativeServerVersion != version || d.OwnerServerLeaf != c.OwnerServerLeaf || d.OwnerClientLeaf != c.OwnerClientLeaf || d.PolicyDigest != c.PolicyDigest || (c.DomainID != "" && d.DomainID != c.DomainID) || d.NativeOrigin != Fingerprint([]byte("garm-owned-domain/v1\x00"+d.DomainID)) || d.NativeScope != Fingerprint([]byte("garm-owned-domain/v1\x00"+d.DomainID+"\x00default")) {
 		return Observation{}, ErrObservation
 	}
 	return Observation{record: d, at: at, valid: true}, nil

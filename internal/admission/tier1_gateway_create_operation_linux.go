@@ -156,6 +156,9 @@ func (s *SQLiteStore) BeginActiveTier1GatewayCreate(ctx context.Context, opID st
 		if err := tier1GatewayCreateAuthorized(act, auth, env, id); err != nil {
 			return err
 		}
+		if act.Spec.GuardsDirPool(id.Authority.PoolID) {
+			return ErrGuardedDirLifecycle
+		}
 		var prior tier1GatewayCreateJournalRow
 		switch err := prior.scan(tx.QueryRowContext(ctx, tier1GatewayCreateSelect+" WHERE operation_id=?", opID)); {
 		case err == nil:

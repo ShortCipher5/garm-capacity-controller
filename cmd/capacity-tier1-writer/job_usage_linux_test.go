@@ -4,13 +4,22 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealthsource"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/jobobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
@@ -92,5 +101,136 @@ func TestWriterUsageWithdrawsOnUnknownAndRetiresOnlyOnPositiveFence(t *testing.T
 	}
 	if checkWriterUsagePublication(jobobserver.ErrBoundWriterWithdrawn, withdraw, cancel) || life.Err() != context.Canceled || withdrawn != 2 {
 		t.Fatal("positive lost authority must withdraw and permanently retire")
+	}
+}
+
+func TestWriterUsageDashboardKeepsExactTimingWithoutUsableCounters(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		runs     int
+		coverage string
+	}{
+		{"history unavailable", 1, "observed_subset"},
+		{"bounded partial", 26, "bounded_partial"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().UTC().Truncate(time.Second)
+			created := now.Add(-time.Minute)
+			repo := map[string]any{"id": 41, "full_name": "example/runner"}
+			run := func(id int) map[string]any {
+				return map[string]any{"id": id, "workflow_id": 42, "run_attempt": 1, "repository": repo, "created_at": created, "status": "queued"}
+			}
+			gh := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer fixture-read" || r.Method != http.MethodGet {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				const base = "/repos/example/runner"
+				switch {
+				case r.URL.Path == base:
+					_ = json.NewEncoder(w).Encode(repo)
+				case r.URL.Path == base+"/actions/runs":
+					runs := []map[string]any{}
+					if r.URL.Query().Get("status") == "queued" {
+						for i := range tc.runs {
+							runs = append(runs, run(100+i))
+						}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"total_count": len(runs), "workflow_runs": runs})
+				case strings.HasPrefix(r.URL.Path, base+"/actions/runs/"):
+					var id int
+					if n, _ := fmt.Sscanf(strings.TrimPrefix(r.URL.Path, base+"/actions/runs/"), "%d/attempts/1", &id); n != 1 || id < 100 || id >= 100+tc.runs {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					if strings.HasSuffix(r.URL.Path, "/jobs") {
+						_ = json.NewEncoder(w).Encode(map[string]any{"total_count": 1, "jobs": []map[string]any{{
+							"id": 1000 + id, "run_id": id, "run_attempt": 1, "status": "queued",
+						}}})
+					} else {
+						_ = json.NewEncoder(w).Encode(run(id))
+					}
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(gh.Close)
+			dir := t.TempDir()
+			ca, key := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "token")
+			for path, value := range map[string][]byte{
+				ca:  pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: gh.Certificate().Raw}),
+				key: []byte("fixture-read"),
+			} {
+				if err := os.WriteFile(path, value, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pin := demandobserver.CIHealthRepositoryPin{GarmID: "repo", GitHubID: 41}
+			source, err := demandobserver.NewCIHealthSource(demandobserver.Config{
+				Enabled: true, IntervalSeconds: 60, MaxBackoffSeconds: 60, InitialFrom: created, CheckpointPath: "unused",
+				GitHubEndpoint: gh.URL, GitHubAuthority: "github.example", GitHubCAFile: ca, GitHubTokenFile: key,
+				Repositories: []demandrepair.Repository{{GarmID: "repo", Host: "github.example", Owner: "example", Name: "runner"}},
+			}, demandobserver.CIHealthInput{Enabled: true, Repositories: []demandobserver.CIHealthRepositoryPin{pin}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer source.Close()
+			cycle, err := cihealthsource.ReadCycle(t.Context(), source, []string{"repo"}, now.Add(-time.Hour), now)
+			if err != nil || len(cycle.Facts()) == 0 {
+				t.Fatalf("fixture did not produce exact timing: %v", err)
+			}
+			budget := admission.Resources{CPU: 1000, RAM: 1024, Disk: 1024, Runners: 1}
+			store, err := admission.OpenSQLite(filepath.Join(dir, "ledger.db"), admission.Config{
+				MaxObservationAge: time.Minute, Global: budget,
+				Hosts: map[string]admission.Host{"host": {Mode: "disabled", Budget: budget, ObservedAt: now}},
+				Pools: map[string]admission.Pool{"pool": {Hosts: []string{"host"}, Budget: budget}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			snapshot, err := adminview.NewCIHealthSnapshot([]adminview.CIHealthRepository{{Source: source.SourceID(), RepositoryID: pin.GitHubID}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			u := &writerJobUsage{source: source, snapshot: snapshot}
+			active := func(context.Context) bool { return true }
+			if u.publishUsageCycle(t.Context(), cycle, active) || u.historyUnavailable.Load() != (tc.runs == 1) {
+				t.Fatal("cycle without a usable history commit could authorize counter collection")
+			}
+			token := strings.Repeat("a", 64)
+			handler, err := adminview.New(store, token, nil, false)
+			if err != nil || handler.SetCIHealthSnapshot(snapshot) != nil {
+				t.Fatalf("failed to attach the writer timing snapshot: %v", err)
+			}
+			dashboard := readOnlyUsageDashboard(handler, token, active)
+			req := httptest.NewRequest(http.MethodGet, "https://localhost/admin/api/v1/ci-health", nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("X-GARM-CI-Usage", "leased-v1")
+			req.Header.Set("X-GARM-CI-Retained-Usage", "leased-v1")
+			res := httptest.NewRecorder()
+			dashboard.ServeHTTP(res, req)
+			body := res.Body.String()
+			if res.Code != http.StatusOK || !strings.Contains(body, `"repository_id":"41"`) ||
+				!strings.Contains(body, `"coverage":"`+tc.coverage+`"`) || strings.Contains(body, `"resource_usage"`) {
+				t.Fatalf("verified timing did not survive unavailable counter custody: %d %s", res.Code, body)
+			}
+		})
+	}
+}
+
+func TestWriterUsageDashboardFencesPublicationAfterAuthorizedEntry(t *testing.T) {
+	alive := true
+	h := readOnlyUsageDashboard(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		alive = false
+		w.Header().Set("Location", "https://fixture.invalid/run")
+		_, _ = w.Write([]byte("retained metrics"))
+	}), "token", func(context.Context) bool { return alive })
+	req := httptest.NewRequest(http.MethodGet, "https://localhost/admin/api/v1/ci-health", nil)
+	req.Header.Set("Authorization", "Bearer token")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable || w.Body.Len() != 0 || w.Header().Get("Location") != "" {
+		t.Fatalf("withdrawn writer published protected response: %d", w.Code)
 	}
 }

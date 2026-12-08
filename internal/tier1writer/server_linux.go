@@ -40,6 +40,7 @@ type Server struct {
 	nativeStock       *gateway.NativeStock
 	siteAssignments   *garmapi.DemandClient
 	placementPressure PlacementPressureReader
+	guardedDir        map[string]GuardedDirWriterEnrollment
 	serverLeafFP      string
 	tlsConfig         *tls.Config
 	expectedLineageID string
@@ -264,6 +265,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.serveGuardedDir(w, r, role, peerFP) {
+		return
+	}
 	if s.serveOwnerClaim(w, r, role, auth) {
 		return
 	}
@@ -345,6 +349,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if _, err := decodeStrictJSON(w, r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON payload")
 			return
+		}
+		for _, spec := range req.Batch.Grants {
+			if act.Spec.GuardsDirPool(spec.Authority.PoolID) {
+				writeError(w, http.StatusConflict, "dir_held", "guarded dir pool requires commissioned custody")
+				return
+			}
 		}
 		digest, err := CanonicalRequestDigest("issue_grants", struct {
 			Batch               admission.BrokerGrantBatch `json:"batch"`
@@ -472,6 +482,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var req StockAdmitRequest
 		if _, err := decodeStrictJSON(w, r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON payload")
+			return
+		}
+		if act.Spec.GuardsDirPool(req.Authority.PoolID) {
+			writeError(w, http.StatusConflict, "dir_held", "guarded dir pool requires its commissioned placement path")
 			return
 		}
 		digest, err := CanonicalRequestDigest("admit_stock_placement", struct {

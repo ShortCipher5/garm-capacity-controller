@@ -59,7 +59,9 @@ func TestKernelKeepsAdminSocketBehindDirectoryPermissions(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("changing credentials of the local test subprocess requires root")
 	}
-	dir, err := os.MkdirTemp("", "garm-capsule-dac-")
+	// The dropped-credential child must reach the executable and test the
+	// admin directory itself, even when the caller's TMPDIR is private.
+	dir, err := os.MkdirTemp("/tmp", "garm-capsule-dac-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,6 +95,9 @@ func TestKernelKeepsAdminSocketBehindDirectoryPermissions(t *testing.T) {
 	_, copyErr := io.Copy(file, self)
 	if err := file.Close(); copyErr != nil || err != nil {
 		t.Fatalf("copy fixture executable: %v %v", copyErr, err)
+	}
+	if err := os.Chmod(helper, 0755); err != nil {
+		t.Fatal(err)
 	}
 	check := func(want string) {
 		t.Helper()
