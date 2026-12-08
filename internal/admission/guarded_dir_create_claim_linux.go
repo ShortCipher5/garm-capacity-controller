@@ -43,7 +43,7 @@ func (s *SQLiteStore) ReadActiveGuardedDirPreStart(ctx context.Context, pin Guar
 		if err != nil {
 			return err
 		}
-		stock, err := readDirStockOrigin(tx, req.Key, pin)
+		stock, err := readDirStockOrigin(tx, req.Key, pin.Allocation)
 		if err != nil || !nonZeroDigest(stock.CreateSHA) {
 			return ErrGuardedDirLifecycle
 		}
@@ -110,7 +110,7 @@ func (s *SQLiteStore) authorizeGuardedDirStoppedPhase(ctx context.Context, pin G
 		if err != nil {
 			return err
 		}
-		stock, err := readDirStockOrigin(tx, request.Key, pin)
+		stock, err := readDirStockOrigin(tx, request.Key, pin.Allocation)
 		if err != nil || !nonZeroDigest(stock.CreateSHA) || !nonZeroDigest(stock.BootstrapSHA) {
 			return ErrGuardedDirLifecycle
 		}
@@ -240,7 +240,7 @@ func recordStagedDirPreStart(tx *sql.Tx, pin GuardedDirRoute, req Request, repor
 		report.Challenge != "" || len(report.OwnerProof) != 0 {
 		return ErrGuardedDirLifecycle
 	}
-	stock, err := readDirStockOrigin(tx, req.Key, pin)
+	stock, err := readDirStockOrigin(tx, req.Key, pin.Allocation)
 	if err != nil {
 		return err
 	}

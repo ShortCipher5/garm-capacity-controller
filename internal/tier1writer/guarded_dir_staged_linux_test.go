@@ -21,7 +21,7 @@ import (
 
 func TestStagedDirGrantBindsAuthenticStockCreate(t *testing.T) {
 	f := setupActiveTier1BackendFixture(t, nativeidentity.DirStorageBackend)
-	srv, _ := startTestWriterServer(t, t.Context(), f, f.writer1TLS)
+	srv, writerServer := startTestWriterServer(t, t.Context(), f, f.writer1TLS)
 	store, ctx := srv.Store(), t.Context()
 	active, _, err := store.LookupTier1Activation(ctx)
 	if err != nil {
@@ -58,8 +58,17 @@ func TestStagedDirGrantBindsAuthenticStockCreate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer metadata.Close()
+	osName, arch := string(common.Linux), string(common.Amd64)
+	toolURL := "https://stock.invalid/runner-linux-x64.tar.gz"
 	boot := common.BootstrapInstance{Name: "runner-original", PoolID: f.poolA, RepoURL: policy.GitHubURL,
-		MetadataURL: policy.MetadataURL, JitConfigEnabled: true, InstanceToken: "fixture-token"}
+		MetadataURL: policy.MetadataURL, JitConfigEnabled: true, InstanceToken: "fixture-token",
+		CallbackURL: "https://stock.invalid/api/callback", OSType: common.Linux, OSArch: common.Amd64,
+		Flavor: profile.Execution.Flavor, Image: profile.Execution.Image,
+		Tools: []common.RunnerApplicationDownload{{OS: &osName, Architecture: &arch, DownloadURL: &toolURL}}}
+	subject, err := gatewayCreateIdentity(boot, f.authA)
+	if err != nil {
+		t.Fatal(err)
+	}
 	source, err := metadata.FetchProtected(ctx, f.controllerID, boot, f.dirImage, f.dirStockSource)
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +117,7 @@ func TestStagedDirGrantBindsAuthenticStockCreate(t *testing.T) {
 		Pool: f.poolA, Execution: execution, Resources: profile.Resources, Hosts: []string{allocation.Host}, Strategy: "first_fit"}
 	createEnv := admission.Tier1WriterEnvelope{OperationID: strings.Repeat("d", 64), Generation: 1,
 		Role: admission.Tier1RoleGateway, CallerFingerprint: active.Spec.GatewayClientLeaf, RequestDigest: strings.Repeat("e", 64)}
-	command := strings.Repeat("f", 64)
+	command := subject.StockCommandDigest
 	if _, _, _, err := store.ActiveAdmitGuardedDirStockPlacement(ctx, createEnv, request, f.authA, command, pin, owner, lease, headroom); !errors.Is(err, admission.ErrGuardedDirLifecycle) {
 		t.Fatalf("staged grant accepted unbound placement: %v", err)
 	}
@@ -182,13 +191,21 @@ func TestStagedDirGrantBindsAuthenticStockCreate(t *testing.T) {
 	if _, err := store.AuthorizeGuardedDirBootstrap(ctx, pin, 1, ownerLeaf, challenge, owner, lease, writer, pre); err == nil {
 		t.Fatal("CREATE lease authorized bootstrap on a stopped root")
 	}
-	leaseRecord.PreStartSHA256 = pre.Digest()
-	raw, _ = json.Marshal(nativeidentity.DirLeaseEnvelope{Statement: leaseRecord, Signature: sign(nativeidentity.DirLeaseVersion, leaseRecord)})
-	stoppedLease, err := nativeidentity.VerifyDirCustodyLease(raw, key, challenge, time.Now())
+	owner, err = nativeidentity.ObserveOwnerEpoch(ctx, ownerConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
-	bootstrap, err := store.AuthorizeGuardedDirBootstrap(ctx, pin, 1, ownerLeaf, challenge, owner, stoppedLease, writer, pre)
+	bootstrapAt := time.Now().UTC()
+	bootstrapChallenge := strings.Repeat("6", 64)
+	leaseRecord.PreStartSHA256 = pre.Digest()
+	leaseRecord.Challenge = bootstrapChallenge
+	leaseRecord.ObservedAt, leaseRecord.ExpiresAt = bootstrapAt, bootstrapAt.Add(5*time.Second)
+	raw, _ = json.Marshal(nativeidentity.DirLeaseEnvelope{Statement: leaseRecord, Signature: sign(nativeidentity.DirLeaseVersion, leaseRecord)})
+	stoppedLease, err := nativeidentity.VerifyDirCustodyLease(raw, key, bootstrapChallenge, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootstrap, err := store.AuthorizeGuardedDirBootstrap(ctx, pin, 1, ownerLeaf, bootstrapChallenge, owner, stoppedLease, writer, pre)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,5 +214,31 @@ func TestStagedDirGrantBindsAuthenticStockCreate(t *testing.T) {
 	if bootStatement.Phase != "bootstrap" || bootStatement.OriginalSHA256 != pre.Digest() ||
 		bootStatement.DispatchSHA256 != wantDispatch || bootStatement.ClaimSHA256 == statement.ClaimSHA256 || bootStatement.HeadroomSHA256 != "" {
 		t.Fatalf("bootstrap authorization was not confined to exact stopped original")
+	}
+	gatewayClient, err := NewClient(ClientConfig{Endpoint: writerServer.URL, ServerLeafFingerprint: f.writer1FP,
+		ExpectedLineageID: f.lineageID}, f.gatewayTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gatewayClient.Close()
+	gwOperation := admission.Tier1GatewayCreateOperationID(f.authA, boot.Name)
+	if _, err := gatewayClient.CreateStockProvider(ctx, gwOperation, 1, boot, f.authA); !errors.Is(err, errGatewayCreateRecoveryRequired) {
+		t.Fatalf("normal stock CREATE failed to recognize the original: %v", err)
+	}
+	if got, err := gatewayClient.RecoverStockProviderCreate(ctx, 1, boot, f.authA); !errors.Is(err, ErrConflict) || got.Handle != "" {
+		t.Fatalf("stopped original was published as a running handle: %v", err)
+	}
+	replacement := boot
+	replacement.CallbackURL += "-replacement"
+	if _, err := gatewayClient.CreateStockProvider(ctx, gwOperation, 1, replacement, f.authA); !errors.Is(err, ErrConflict) {
+		t.Fatalf("same-name changed stock CREATE reached recovery: %v", err)
+	}
+	recovered, err := store.ReadGuardedDirProviderCreate(ctx, 1, active.Spec.GatewayClientLeaf, subject)
+	if err != nil || recovered != admission.GuardedDirProviderCreateStopped {
+		t.Fatalf("normal provider lookup missed the stopped result: %v", err)
+	}
+	final, err := store.ReadBrokerGrantState(ctx)
+	if err != nil || len(final.Reservations) != 1 || final.Allocated.Global.Runners != 1 {
+		t.Fatal("stock provider retry changed the original charge", err)
 	}
 }

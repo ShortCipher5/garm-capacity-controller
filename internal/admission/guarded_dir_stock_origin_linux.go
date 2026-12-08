@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
 )
 
@@ -120,7 +121,7 @@ func insertDirStockOrigin(tx *sql.Tx, stock GuardedDirStockOrigin) error {
 	return err
 }
 
-func readDirStockOrigin(tx *sql.Tx, requestKey string, pin GuardedDirRoute) (GuardedDirStockOrigin, error) {
+func readDirStockOrigin(tx *sql.Tx, requestKey string, allocation nativeidentity.DirAllocation) (GuardedDirStockOrigin, error) {
 	var out GuardedDirStockOrigin
 	var raw, hash, source, instance string
 	err := tx.QueryRow("SELECT payload,payload_sha,stock_source,stock_instance FROM guarded_dir_stock_origins WHERE request_key=?", requestKey).
@@ -129,7 +130,7 @@ func readDirStockOrigin(tx *sql.Tx, requestKey string, pin GuardedDirRoute) (Gua
 		return out, err
 	}
 	if evidenceDigest([]byte(raw)) != hash || json.Unmarshal([]byte(raw), &out) != nil ||
-		out.RequestKey != requestKey || out.AllocationSHA != pin.Allocation.Digest() ||
+		out.RequestKey != requestKey || out.AllocationSHA != allocation.Digest() ||
 		out.StockSource != source || out.StockInstance != instance || out.Runner.RunnerID <= 0 {
 		return GuardedDirStockOrigin{}, ErrGuardedDirLifecycle
 	}

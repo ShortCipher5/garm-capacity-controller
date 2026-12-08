@@ -159,7 +159,7 @@ func guardedDirCharge(tx *sql.Tx, pin GuardedDirRoute, generation uint64) (Reque
 		return Request{}, ErrGuardedDirLifecycle
 	}
 	if a.Staged() {
-		if _, err := readDirStockOrigin(tx, key, pin); err != nil {
+		if _, err := readDirStockOrigin(tx, key, pin.Allocation); err != nil {
 			return Request{}, ErrGuardedDirLifecycle
 		}
 	}

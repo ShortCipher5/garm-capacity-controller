@@ -76,7 +76,7 @@ func dirJobTarget(tx *sql.Tx, pin GuardedDirRoute, generation uint64) (GuardedDi
 	if err != nil {
 		return out, err
 	}
-	stock, err := readDirStockOrigin(tx, req.Key, pin)
+	stock, err := readDirStockOrigin(tx, req.Key, pin.Allocation)
 	if err != nil {
 		return out, err
 	}

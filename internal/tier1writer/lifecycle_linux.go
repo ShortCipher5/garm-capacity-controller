@@ -275,7 +275,7 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 		return true
 	}
 	ns := s.activeNativeStock()
-	if r.URL.Path != RouteGatewayCreate && (ns == nil || !ns.ActiveGuarded()) {
+	if r.URL.Path != RouteGatewayCreate && r.URL.Path != RouteGatewayRecover && (ns == nil || !ns.ActiveGuarded()) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "active native stock coordinator not attached")
 		return true
 	}
@@ -300,6 +300,14 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 			return true
 		}
 		if act.Spec.GuardsDirPool(req.Authority.PoolID) {
+			subject, err := gatewayCreateIdentity(req.Bootstrap, req.Authority)
+			if err == nil && req.OperationID == admission.Tier1GatewayCreateOperationID(subject.Authority, subject.RunnerName) {
+				state, err := s.store.ReadGuardedDirProviderCreate(r.Context(), req.Generation, peerFP, subject)
+				if err == nil && state != admission.GuardedDirProviderCreateAbsent {
+					writeError(w, http.StatusConflict, gatewayCreateRecoveryRequired, "original dir CREATE is recorded; use exact original recovery")
+					return true
+				}
+			}
 			writeError(w, http.StatusConflict, "dir_held", "guarded dir CREATE requires the commissioned owner and lifecycle dispatch")
 			return true
 		}
@@ -371,6 +379,19 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 		subject, err := gatewayCreateIdentity(req.Bootstrap, req.Authority)
 		if err != nil || admission.Tier1GatewayCreateOperationID(subject.Authority, subject.RunnerName) == "" {
 			writeError(w, http.StatusBadRequest, "bad_request", "invalid guarded recovery request")
+			return true
+		}
+		if act.Spec.GuardsDirPool(req.Authority.PoolID) {
+			state, err := s.store.ReadGuardedDirProviderCreate(r.Context(), req.Generation, peerFP, subject)
+			if err == nil && state == admission.GuardedDirProviderCreateStopped {
+				writeError(w, http.StatusConflict, "dir_original_stopped", "exact dir CREATE is retained stopped; preserve the charge pending owner lifecycle verification")
+				return true
+			}
+			writeError(w, http.StatusConflict, "dir_held", "exact dir runner outcome remains unavailable; retain any existing charge")
+			return true
+		}
+		if ns == nil || !ns.ActiveGuarded() {
+			writeError(w, http.StatusServiceUnavailable, "unavailable", "active native stock coordinator not attached")
 			return true
 		}
 		rec, err := ns.RecoverStockProviderCreate(r.Context(), req.Bootstrap, req.Authority)
