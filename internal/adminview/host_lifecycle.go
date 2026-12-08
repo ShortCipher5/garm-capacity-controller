@@ -15,6 +15,7 @@ import (
 // and decommission-readiness summary for one configured host.
 func (h *Handler) serveHostLifecycle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	fail := func(code int, message string) {
 		w.WriteHeader(code)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": message})

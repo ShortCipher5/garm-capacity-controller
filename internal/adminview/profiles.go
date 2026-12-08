@@ -211,6 +211,10 @@ func (h *Handler) upsertProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.store.ProfileUpsert(r.Context(), request.Name, request.CPUMillis, request.RAMMiB, request.DiskMiB); err != nil {
+		if errors.Is(err, admission.ErrProfileRetired) {
+			fail(http.StatusConflict, "profile is retired; save the new size under a new name")
+			return
+		}
 		if errors.Is(err, admission.ErrDenied) {
 			fail(http.StatusBadRequest, "invalid runner-size profile")
 			return
@@ -237,6 +241,8 @@ func (h *Handler) deleteProfile(w http.ResponseWriter, r *http.Request, name str
 	}
 	if err := h.store.ProfileDelete(r.Context(), name); err != nil {
 		switch {
+		case errors.Is(err, admission.ErrProfileRetired):
+			fail(http.StatusConflict, "retired profiles are retained for audit")
 		case errors.Is(err, admission.ErrProfile):
 			fail(http.StatusNotFound, "runner-size profile unknown")
 		case errors.Is(err, admission.ErrDenied):

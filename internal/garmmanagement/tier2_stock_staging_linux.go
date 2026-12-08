@@ -275,3 +275,25 @@ func (s *ReviewedTier2StockStager) PreactivationForReceipt(ctx context.Context) 
 	reviewer.manual = s.manualPlan()
 	return reviewer, scope, nil
 }
+
+// VerifiedPolicyLink describes a freshly observed, exact disabled stage. It
+// carries no permission to activate the pool or write to GARM.
+type VerifiedPolicyLink struct {
+	RepositoryID, PoolID, Provider string
+	ObservedAt                     time.Time
+}
+
+func (s *ReviewedTier2StockStager) ReviewVerifiedPolicyLink(ctx context.Context) (VerifiedPolicyLink, error) {
+	if s == nil || s.manualPlan() == nil {
+		return VerifiedPolicyLink{}, ErrTier2StockStageUnavailable
+	}
+	reviewer, scope, err := s.PreactivationForReceipt(ctx)
+	if err != nil {
+		return VerifiedPolicyLink{}, err
+	}
+	proof, err := reviewer.manager.reviewOriginalRepositoryPreactivation(ctx, reviewer.originRequestID, nil, scope, reviewer.github, reviewer.manual)
+	if err != nil || proof.Pool.Enabled || proof.Pool.MinIdleRunners != 0 || proof.Pool.ProviderName != s.scope.Spec.ProviderName {
+		return VerifiedPolicyLink{}, ErrTier2StockStageUnavailable
+	}
+	return VerifiedPolicyLink{scope.RepositoryID, scope.PoolID, proof.Pool.ProviderName, proof.Pool.ObservedAt}, nil
+}

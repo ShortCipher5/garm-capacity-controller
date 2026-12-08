@@ -97,6 +97,7 @@ type HostMonitorSummary struct {
 // activation blockers, and safe controller-decommission blockers.
 type HostLifecycleSummary struct {
 	HostID               string                 `json:"host_id"`
+	PolicyRevision       string                 `json:"policy_revision"`
 	Mode                 string                 `json:"mode"`
 	Healthy              bool                   `json:"last_observed_healthy"`
 	ObservedAt           time.Time              `json:"observed_at"`
@@ -138,16 +139,17 @@ func (s *SQLiteStore) ReadHostLifecycle(ctx context.Context, hostID string, prov
 			return ErrDenied
 		}
 		out = HostLifecycleSummary{
-			HostID:       hostID,
-			Mode:         host.Mode,
-			Healthy:      host.Healthy,
-			ObservedAt:   host.ObservedAt,
-			Budget:       host.Budget,
-			CPUCapMillis: host.CPUCapMillis,
-			Detected:     host.Detected,
-			Metadata:     host.Metadata,
-			Pools:        []string{},
-			Groups:       []string{},
+			HostID:         hostID,
+			PolicyRevision: PolicyRevision(config),
+			Mode:           host.Mode,
+			Healthy:        host.Healthy,
+			ObservedAt:     host.ObservedAt,
+			Budget:         host.Budget,
+			CPUCapMillis:   host.CPUCapMillis,
+			Detected:       host.Detected,
+			Metadata:       host.Metadata,
+			Pools:          []string{},
+			Groups:         []string{},
 			IdentityNotice: "Connection, TLS/SSH trust, boot ID, and storage identity are verified during onboarding " +
 				"and never edited via operator metadata; changing them requires re-verification or re-enrollment.",
 			DecommissionNotice: "Controller decommission removes the server from controller management and revokes its " +
@@ -172,35 +174,38 @@ func (s *SQLiteStore) ReadHostLifecycle(ctx context.Context, hostID string, prov
 		}
 		sort.Strings(out.Groups)
 
-		rows, err := tx.QueryContext(ctx, "SELECT r.cpu,r.ram,r.disk,r.runners,r.state FROM reservations r LEFT JOIN releases x USING(request_key) WHERE r.host=? AND x.request_key IS NULL", hostID)
+		reservations, err := sqliteReservations(tx)
 		if err != nil {
 			return err
 		}
-		for rows.Next() {
-			var cpu, ram, disk, runners int64
-			var state string
-			if err := rows.Scan(&cpu, &ram, &disk, &runners, &state); err != nil {
-				rows.Close()
-				return err
+		inventory, err := sqliteInventory(tx)
+		if err != nil {
+			return err
+		}
+		released, err := sqliteReleasedKeys(tx)
+		if err != nil {
+			return err
+		}
+		allocation, err := sqliteAllocationsWithGrants(tx, config, reservations, inventory, released)
+		if err != nil {
+			return err
+		}
+		out.Allocated = allocation.Hosts[hostID]
+		for key, reservation := range reservations {
+			if reservation.Request.Host != hostID || released[key] {
+				continue
 			}
-			out.Allocated.CPU += cpu
-			out.Allocated.RAM += ram
-			out.Allocated.Disk += disk
-			out.Allocated.Runners += runners
-			if state == "unknown" || state == "failed" {
+			if reservation.State == "unknown" || reservation.State == "failed" {
 				out.UnknownReservations++
 			} else {
 				out.ActiveReservations++
 			}
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
+		for _, resource := range inventory {
+			if resource.Host == hostID {
+				out.InventoryCount++
+			}
 		}
-		if err := rows.Close(); err != nil {
-			return err
-		}
-
 		grants, err := sqliteBrokerGrants(tx)
 		if err != nil {
 			return err
@@ -208,13 +213,7 @@ func (s *SQLiteStore) ReadHostLifecycle(ctx context.Context, hostID string, prov
 		for _, grant := range grants {
 			if grant.State == "unused" && grant.Spec.Host == hostID {
 				out.UnusedGrants++
-				if !accumulate(&out.Allocated, grant.Spec.Resources) {
-					return ErrDenied
-				}
 			}
-		}
-		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM inventory WHERE host=?", hostID).Scan(&out.InventoryCount); err != nil {
-			return err
 		}
 		var hasNativeDomains int
 		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='native_domain_bindings'").Scan(&hasNativeDomains); err != nil {

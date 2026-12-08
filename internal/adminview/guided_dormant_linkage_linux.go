@@ -63,7 +63,7 @@ func (h *Handler) ConfigureGuidedDormantLinkageFromStage(scope GuidedDormantLink
 }
 
 func (h *Handler) configureGuidedDormantLinkage(scope GuidedDormantLinkageScope, endpoint, storagePool, originRequestID string, dynamic bool, stageReceipt guidedStageReceiptResolver) error {
-	if h == nil || h.store == nil || !h.guidedOnboarding || !h.management || h.garmWrites ||
+	if h == nil || h.store == nil || !h.guidedOnboarding || !h.management || (h.garmWrites && (!dynamic || h.stockRepositoryHandoff == nil)) ||
 		h.tier2Linkage != nil || (h.tier2DormantGroup != nil && h.tier2DormantGroup.dynamicStage != dynamic) || !scope.Valid() ||
 		!admission.ValidConnectionEndpoint(endpoint) || !admission.ValidConnectionProject(storagePool) || stageReceipt == nil {
 		return ErrConfiguration

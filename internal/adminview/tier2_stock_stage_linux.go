@@ -46,7 +46,7 @@ type tier2StockStageControl struct {
 // disabled-pool staging role. No configured repo, provider, spec or operation
 // identity may come from the browser; broad GARM writes must stay off.
 func (h *Handler) ConfigureReviewedTier2StockStaging(target string, stager *garmmanagement.ReviewedTier2StockStager, checkEnrollment func(context.Context) (admission.Tier2LinkEnrollmentRef, error)) error {
-	if h == nil || !h.management || !h.guidedOnboarding || h.garmWrites || h.tier2StockStage != nil ||
+	if h == nil || !h.management || !h.guidedOnboarding || (h.garmWrites && h.stockRepositoryHandoff == nil) || h.tier2StockStage != nil ||
 		!admission.ValidOnboardingProfileID(target) || stager == nil || checkEnrollment == nil {
 		return ErrConfiguration
 	}
@@ -85,7 +85,7 @@ func (s *tier2StockStageControl) writeReceipt(w http.ResponseWriter, p garmmanag
 
 func (h *Handler) serveReviewedTier2StockStage(w http.ResponseWriter, r *http.Request) {
 	s := h.tier2StockStage
-	if s == nil || !h.management || !h.guidedOnboarding || h.garmWrites {
+	if s == nil || !h.management || !h.guidedOnboarding || (h.garmWrites && h.stockRepositoryHandoff == nil) {
 		tier2LinkError(w, 404, "unavailable")
 		return
 	}

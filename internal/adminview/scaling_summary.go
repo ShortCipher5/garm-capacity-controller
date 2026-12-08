@@ -21,6 +21,9 @@ type ScalingLimitBudget struct {
 	Budget                       admission.Resources `json:"budget"`
 	Allocated                    admission.Resources `json:"allocated"`
 	OverLimitNewPlacementsPaused bool                `json:"over_limit_new_placements_stopped"`
+	PlacementHold                string              `json:"placement_hold,omitempty"`
+	ObservationStatus            string              `json:"observation_status,omitempty"`
+	ObservedAt                   *time.Time          `json:"observed_at,omitempty"`
 }
 
 // ScalingPoolSummary presents desired controller policy, live charged usage,
@@ -38,6 +41,9 @@ type ScalingPoolSummary struct {
 	SizeProfileResources         *admission.Resources `json:"size_profile_resources,omitempty"`
 	UpstreamGarm                 *ScalingPoolUpstream `json:"upstream_garm,omitempty"`
 	UpstreamDiffersFromPolicy    bool                 `json:"upstream_differs_from_controller"`
+	LedgerBudget                 *admission.Resources `json:"ledger_budget,omitempty"`
+	LedgerCharged                admission.Resources  `json:"ledger_charged"`
+	PlacementHold                string               `json:"placement_hold,omitempty"`
 }
 
 type ScalingPoolUpstream struct {
@@ -58,15 +64,19 @@ type ScalingRepositorySummary struct {
 	OverLimitNewPlacementsPaused bool                 `json:"over_limit_new_placements_stopped"`
 	UpstreamPoolBalancingType    string               `json:"upstream_pool_balancing_type,omitempty"`
 	Pools                        []ScalingPoolSummary `json:"pools"`
+	PlacementHold                string               `json:"placement_hold,omitempty"`
 }
 
 type ScalingGroupSummary struct {
-	ID                           string   `json:"id"`
-	Hosts                        []string `json:"hosts"`
-	Pools                        []string `json:"pools"`
-	ControllerMaxRunners         int64    `json:"controller_max_runners"`
-	LiveAllocatedRunners         int64    `json:"live_allocated_runners"`
-	OverLimitNewPlacementsPaused bool     `json:"over_limit_new_placements_stopped"`
+	ID                           string              `json:"id"`
+	Hosts                        []string            `json:"hosts"`
+	Pools                        []string            `json:"pools"`
+	ControllerMaxRunners         int64               `json:"controller_max_runners"`
+	LiveAllocatedRunners         int64               `json:"live_allocated_runners"`
+	OverLimitNewPlacementsPaused bool                `json:"over_limit_new_placements_stopped"`
+	Limit                        admission.Resources `json:"limit"`
+	Charged                      admission.Resources `json:"charged"`
+	PlacementHold                string              `json:"placement_hold,omitempty"`
 }
 
 // ScalingSummaryView is a read-only unified overview distinguishing Desired
@@ -76,6 +86,8 @@ type ScalingSummaryView struct {
 	PolicyRevision         string                     `json:"policy_revision"`
 	BrokerPolicyRevision   int64                      `json:"broker_policy_revision"`
 	UpstreamGarmAvailable  bool                       `json:"upstream_garm_available"`
+	UpstreamObservedAt     *time.Time                 `json:"upstream_observed_at,omitempty"`
+	LedgerSequence         int64                      `json:"ledger_sequence"`
 	Global                 ScalingLimitBudget         `json:"global"`
 	Hosts                  []ScalingLimitBudget       `json:"hosts"`
 	Repositories           []ScalingRepositorySummary `json:"repositories"`
@@ -113,16 +125,13 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusUnauthorized, "token rejected")
 		return
 	}
-	snap, err := h.store.ReadSnapshot(r.Context())
+	now := time.Now().UTC()
+	snap, err := h.store.ReadBrokerGrantState(r.Context())
 	if err != nil {
 		fail(http.StatusServiceUnavailable, "scaling summary unavailable")
 		return
 	}
-	bp, err := h.store.BrokerPolicy(r.Context())
-	if err != nil {
-		fail(http.StatusServiceUnavailable, "broker policy unavailable")
-		return
-	}
+	bp := snap.Policy
 	profiles, err := h.store.Profiles(r.Context())
 	if err != nil {
 		fail(http.StatusServiceUnavailable, "profiles unavailable")
@@ -131,17 +140,18 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 	if profiles == nil {
 		profiles = []admission.Profile{}
 	}
-	mappings, _ := h.store.CurrentBrokerPoolProfiles(r.Context())
+	mappings := snap.PoolProfiles
 
 	upstreamRepos := map[string]garmapi.ManagedRepository{}
 	upstreamPools := map[string]garmapi.ManagedPool{}
-	upstreamAvailable := false
+	var upstreamAt *time.Time
 	if h.garm != nil {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		readStarted := time.Now().UTC()
 		gSnap, gErr := h.garm.Snapshot(ctx)
 		cancel()
 		if gErr == nil && gSnap.SettingsAvailable {
-			upstreamAvailable = true
+			upstreamAt = &readStarted
 			for _, repo := range gSnap.Settings.Repositories {
 				upstreamRepos[repo.ID] = repo
 			}
@@ -152,16 +162,19 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 	}
 
 	view := ScalingSummaryView{
-		ObservedAt:            time.Now().UTC(),
+		ObservedAt:            now,
+		LedgerSequence:        snap.Sequence,
+		UpstreamObservedAt:    upstreamAt,
 		PolicyRevision:        admission.PolicyRevision(snap.Config),
 		BrokerPolicyRevision:  bp.Revision,
-		UpstreamGarmAvailable: upstreamAvailable,
+		UpstreamGarmAvailable: upstreamAt != nil,
 		Global: ScalingLimitBudget{
 			ID:                           "global",
 			Scope:                        "controller_policy",
 			Budget:                       snap.Config.Global,
 			Allocated:                    snap.Allocated.Global,
 			OverLimitNewPlacementsPaused: budgetOverLimit(snap.Config.Global, snap.Allocated.Global),
+			PlacementHold:                scalingBudgetHold(snap.Config.Global, snap.Allocated.Global, true),
 		},
 		Hosts:        []ScalingLimitBudget{},
 		Repositories: []ScalingRepositorySummary{},
@@ -175,6 +188,9 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 			"from effective upstream Stock GARM settings (max_runners, min_idle_runners, enabled, priority, pool_balancing_type).",
 	}
 
+	if view.Global.PlacementHold == "" && !snap.Ready {
+		view.Global.PlacementHold = "ledger_reconciliation_required"
+	}
 	hostIDs := make([]string, 0, len(snap.Config.Hosts))
 	for id := range snap.Config.Hosts {
 		hostIDs = append(hostIDs, id)
@@ -183,10 +199,34 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 	for _, id := range hostIDs {
 		host := snap.Config.Hosts[id]
 		alloc := snap.Allocated.Hosts[id]
+		status, hold := "unavailable", ""
+		var observed *time.Time
+		if at := host.ObservedAt; !at.IsZero() {
+			observed = &at
+			status = "stale"
+			if age := now.Sub(at); age >= 0 && age <= snap.Config.MaxObservationAge {
+				status = "fresh"
+			}
+		}
+		switch {
+		case host.Mode == "disabled":
+			hold = "host_paused"
+		case host.Mode == "draining":
+			hold = "host_draining"
+		case status != "fresh":
+			hold = "host_observation_unavailable"
+		case !host.Healthy:
+			hold = "host_observed_unhealthy"
+		default:
+			hold = scalingBudgetHold(host.Budget, alloc, true)
+		}
 		view.Hosts = append(view.Hosts, ScalingLimitBudget{
 			ID:                           id,
 			Scope:                        "controller_policy",
 			Mode:                         host.Mode,
+			ObservedAt:                   observed,
+			ObservationStatus:            status,
+			PlacementHold:                hold,
 			Budget:                       host.Budget,
 			Allocated:                    alloc,
 			OverLimitNewPlacementsPaused: budgetOverLimit(host.Budget, alloc),
@@ -206,7 +246,8 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 			repoSum.UpstreamPoolBalancingType = upRepo.Balancer
 		}
 		for _, pool := range repo.Pools {
-			allocRunners := snap.Allocated.Pools[pool.ID].Runners
+			charged := snap.Allocated.Pools[pool.ID]
+			allocRunners := charged.Runners
 			repoSum.LiveAllocatedRunners += allocRunners
 			pSum := ScalingPoolSummary{
 				PoolID:                       pool.ID,
@@ -214,7 +255,18 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 				ControllerMaxRunners:         pool.MaxRunners,
 				ControllerWarmIdle:           pool.WarmIdle,
 				LiveAllocatedRunners:         allocRunners,
+				LedgerCharged:                charged,
+				PlacementHold:                scalingRunnerCapHold(pool.MaxRunners, allocRunners),
 				OverLimitNewPlacementsPaused: allocRunners > pool.MaxRunners,
+			}
+			if configured, ok := snap.Config.Pools[pool.ID]; ok {
+				budget := configured.Budget
+				pSum.LedgerBudget = &budget
+				if pSum.PlacementHold == "" {
+					pSum.PlacementHold = scalingBudgetHold(budget, charged, true)
+				}
+			} else if pSum.PlacementHold == "" {
+				pSum.PlacementHold = "ledger_pool_unassigned"
 			}
 			if mapping, ok := mappings[pool.ID]; ok {
 				res := mapping.Resources
@@ -222,7 +274,7 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 				pSum.SizeProfileSequence = mapping.Sequence
 				pSum.SizeProfileResources = &res
 			}
-			if upPool, ok := upstreamPools[pool.ID]; ok {
+			if upPool, ok := upstreamPools[pool.ID]; ok && upPool.RepositoryID == repo.ID {
 				pSum.UpstreamGarm = &ScalingPoolUpstream{
 					Source:         "upstream_garm",
 					Enabled:        upPool.Enabled,
@@ -230,30 +282,68 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 					MinIdleRunners: upPool.MinIdleRunners,
 					Priority:       upPool.Priority,
 				}
-				if int64(upPool.MaxRunners) != pool.MaxRunners || int64(upPool.MinIdleRunners) != pool.WarmIdle {
+				if pSum.PlacementHold == "" && !upPool.Enabled {
+					pSum.PlacementHold = "upstream_pool_disabled"
+				}
+				if upPool.MaxRunners != uint64(pool.MaxRunners) || upPool.MinIdleRunners != uint64(pool.WarmIdle) {
 					pSum.UpstreamDiffersFromPolicy = true
 				}
 			}
 			repoSum.Pools = append(repoSum.Pools, pSum)
 		}
 		repoSum.OverLimitNewPlacementsPaused = repoSum.LiveAllocatedRunners > repo.MaxRunners
+		repoSum.PlacementHold = scalingRunnerCapHold(repo.MaxRunners, repoSum.LiveAllocatedRunners)
 		view.Repositories = append(view.Repositories, repoSum)
 	}
 
 	for _, g := range bp.Groups {
-		var live int64
-		for _, pid := range g.Pools {
-			live += snap.Allocated.Pools[pid].Runners
+		charged, ok := g.Charged(snap.Allocated)
+		if !ok {
+			fail(http.StatusServiceUnavailable, "server group accounting unavailable")
+			return
 		}
+		pools := append([]string{}, g.Pools...)
+		for _, repo := range bp.Repositories {
+			for _, id := range g.Repositories {
+				if repo.ID == id {
+					for _, pool := range repo.Pools {
+						pools = append(pools, pool.ID)
+					}
+				}
+			}
+		}
+		sort.Strings(pools)
 		view.Groups = append(view.Groups, ScalingGroupSummary{
-			ID:                           g.ID,
-			Hosts:                        append([]string(nil), g.Hosts...),
-			Pools:                        append([]string(nil), g.Pools...),
-			ControllerMaxRunners:         g.Limit.Runners,
-			LiveAllocatedRunners:         live,
-			OverLimitNewPlacementsPaused: g.Limit.Runners > 0 && live > g.Limit.Runners,
+			ID: g.ID, Hosts: append([]string{}, g.Hosts...), Pools: pools,
+			ControllerMaxRunners: g.Limit.Runners, LiveAllocatedRunners: charged.Runners,
+			OverLimitNewPlacementsPaused: budgetOverLimit(g.Limit, charged),
+			Limit:                        g.Limit, Charged: charged, PlacementHold: scalingBudgetHold(g.Limit, charged, false),
 		})
 	}
 
 	_ = json.NewEncoder(w).Encode(view)
+}
+
+func scalingRunnerCapHold(cap, used int64) string {
+	switch {
+	case cap == 0:
+		return "controller_runner_cap_zero"
+	case used > cap:
+		return "controller_runner_cap_exceeded"
+	case used == cap:
+		return "controller_runner_cap_reached"
+	default:
+		return ""
+	}
+}
+
+func scalingBudgetHold(budget, used admission.Resources, disk bool) string {
+	if budgetOverLimit(budget, used) {
+		return "ledger_budget_exceeded"
+	}
+	if used.CPU >= budget.CPU || used.RAM >= budget.RAM || used.Runners >= budget.Runners ||
+		(disk && budget.Disk > 0 && used.Disk >= budget.Disk) {
+		return "ledger_budget_reached"
+	}
+	return ""
 }

@@ -165,6 +165,8 @@ func (h *Handler) serveGarm(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/admin/api/v1/garm/repository-lifecycle/") ||
 		r.URL.Path == "/admin/api/v1/garm/repository-pause" ||
 		r.URL.Path == "/admin/api/v1/garm/repository-unlink" ||
+		r.URL.Path == "/admin/api/v1/garm/repository-link-policy" ||
+		r.URL.Path == "/admin/api/v1/garm/repository-verify-removal" ||
 		r.URL.Path == "/admin/api/v1/garm/repository-remove" {
 		h.serveRepositoryLifecycle(w, r)
 		return
@@ -363,6 +365,17 @@ func (h *Handler) serveGarm(w http.ResponseWriter, r *http.Request) {
 	default:
 		fail(http.StatusConflict, "another Garm change is in progress; refresh before retrying")
 		return
+	}
+	if c := h.stockRepositoryHandoff; c != nil {
+		if !c.mu.TryLock() {
+			fail(http.StatusConflict, "repository lifecycle operation in progress")
+			return
+		}
+		defer c.mu.Unlock()
+		if !h.stockRepositorySettingsAllowed(ctx, c, change) {
+			fail(http.StatusConflict, "current verified repository link and exact pool policy assignment are required")
+			return
+		}
 	}
 	if change.Pool != nil {
 		_, err = h.garm.UpdatePool(ctx, change.RequestID, change.Target, change.Fingerprint, *change.Pool, change.Reason)

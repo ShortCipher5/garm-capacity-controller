@@ -276,11 +276,8 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 			}
 			if config.Tier2StockStage != nil {
 				runtime := config.tier2StockStageRuntime
-				if runtime == nil || handler.ConfigureReviewedTier2StockStaging(runtime.target, runtime.stager, runtime.checkEnrollment) != nil {
-					cleanup()
-					return nil, noop, adminview.ErrConfiguration
-				}
-				if runtime.handoff != nil && handler.ConfigureStockRepositoryHandoff(runtime.target, runtime.handoff) != nil {
+				if runtime == nil || (runtime.handoff != nil && handler.ConfigureStockRepositoryHandoff(runtime.target, runtime.handoff, runtime.stager) != nil) ||
+					handler.ConfigureReviewedTier2StockStaging(runtime.target, runtime.stager, runtime.checkEnrollment) != nil {
 					cleanup()
 					return nil, noop, adminview.ErrConfiguration
 				}

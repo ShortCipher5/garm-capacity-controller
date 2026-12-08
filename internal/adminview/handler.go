@@ -81,6 +81,7 @@ type Overview struct {
 	UnplannedReservationCount    int64          `json:"legacy_unplanned_reservations"`
 	LegacySourcePreparationCount int64          `json:"legacy_source_preparations"`
 	GarmManagementAvailable      bool           `json:"garm_management_available"`
+	StockRepositoryHandoffID     string         `json:"stock_repository_handoff_id,omitempty"`
 	RepositoryCatalogAvailable   bool           `json:"repository_catalog_available,omitempty"`
 	CIHealthAvailable            bool           `json:"ci_health_available,omitempty"`
 	CIHealthSizingAvailable      bool           `json:"ci_health_sizing_available,omitempty"`
@@ -415,6 +416,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		view.ManagementEnabled = h.management
 		view.GarmManagementAvailable = h.garm != nil
+		if h.stockRepositoryHandoff != nil {
+			view.StockRepositoryHandoffID = h.stockRepositoryHandoff.handoff.RepositoryID()
+		}
 		view.RepositoryCatalogAvailable = h.repositoryCatalog != nil
 		view.OnboardingPreflightAvailable = h.onboarding != nil
 		view.CIHealthAvailable = h.ciHealth.Load() != nil

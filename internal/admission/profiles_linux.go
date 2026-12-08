@@ -90,6 +90,8 @@ type Profile struct {
 	ReferencingPools []string   `json:"referencing_pools,omitempty"`
 }
 
+var ErrProfileRetired = errors.New("runner-size profile is retired")
+
 const profileRetirementsSchemaSQL = `
 CREATE TABLE IF NOT EXISTS profile_retirements (
 	name TEXT PRIMARY KEY NOT NULL REFERENCES profiles(name) ON DELETE CASCADE,
@@ -147,6 +149,13 @@ func (s *SQLiteStore) ProfileUpsert(ctx context.Context, name string, cpuMillis,
 		return ErrDenied
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
+		retired, err := profileRetiredTx(tx, name)
+		if err != nil {
+			return err
+		}
+		if retired {
+			return ErrProfileRetired
+		}
 		now := s.now().UTC().Format(time.RFC3339Nano)
 		if _, err := tx.Exec(`INSERT INTO profiles(name,cpu,ram,disk,created_at,updated_at) VALUES(?,?,?,?,?,?)
 ON CONFLICT(name) DO UPDATE SET cpu=excluded.cpu,ram=excluded.ram,disk=excluded.disk,updated_at=excluded.updated_at`, name, cpuMillis, ramMiB, diskMiB, now, now); err != nil {
@@ -175,9 +184,13 @@ func (s *SQLiteStore) ProfileRetire(ctx context.Context, name, reason string) er
 			return err
 		}
 		now := s.now().UTC()
-		if _, err := tx.ExecContext(ctx, `INSERT INTO profile_retirements(name,retired_at,reason) VALUES(?,?,?)
-ON CONFLICT(name) DO UPDATE SET retired_at=excluded.retired_at,reason=excluded.reason`,
-			name, now.Format(time.RFC3339Nano), reason); err != nil {
+		result, err := tx.ExecContext(ctx, `INSERT INTO profile_retirements(name,retired_at,reason) VALUES(?,?,?)
+ON CONFLICT(name) DO NOTHING`, name, now.Format(time.RFC3339Nano), reason)
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		if err != nil || count == 0 {
 			return err
 		}
 		return sqliteAudit(tx, "profile_retired", name, now)
@@ -190,6 +203,13 @@ func (s *SQLiteStore) ProfileDelete(ctx context.Context, name string) error {
 		return ErrDenied
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
+		retired, err := profileRetiredTx(tx, name)
+		if err != nil {
+			return err
+		}
+		if retired {
+			return ErrProfileRetired
+		}
 		result, err := tx.Exec("DELETE FROM profiles WHERE name=?", name)
 		if err != nil {
 			return err
@@ -224,12 +244,15 @@ func (s *SQLiteStore) Profiles(ctx context.Context) ([]Profile, error) {
 					rRows.Close()
 					return err
 				}
-				if parsed, err := time.Parse(time.RFC3339Nano, atStr); err == nil {
-					retiredByName[name] = struct {
-						at     time.Time
-						reason string
-					}{at: parsed, reason: reason}
+				parsed, err := time.Parse(time.RFC3339Nano, atStr)
+				if err != nil || parsed.IsZero() {
+					rRows.Close()
+					return ErrProfile
 				}
+				retiredByName[name] = struct {
+					at     time.Time
+					reason string
+				}{at: parsed, reason: reason}
 			}
 			if err := rRows.Err(); err != nil {
 				rRows.Close()
@@ -239,13 +262,15 @@ func (s *SQLiteStore) Profiles(ctx context.Context) ([]Profile, error) {
 		}
 
 		refPools := map[string][]string{}
-		if mappings, err := sqliteBrokerPoolProfiles(tx); err == nil {
-			for poolID, mapping := range mappings {
-				refPools[mapping.SizeProfile] = append(refPools[mapping.SizeProfile], poolID)
-			}
-			for k := range refPools {
-				sort.Strings(refPools[k])
-			}
+		mappings, err := sqliteBrokerPoolProfiles(tx)
+		if err != nil {
+			return err
+		}
+		for poolID, mapping := range mappings {
+			refPools[mapping.SizeProfile] = append(refPools[mapping.SizeProfile], poolID)
+		}
+		for k := range refPools {
+			sort.Strings(refPools[k])
 		}
 
 		rows, err := tx.Query("SELECT name,cpu,ram,disk,created_at,updated_at FROM profiles ORDER BY name")

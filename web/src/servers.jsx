@@ -435,7 +435,7 @@ function EnrollmentAction({result,busy,managementEnabled,enrolling,onOpen,onSubm
     : <button className="quiet" type="button" disabled={busy || !managementEnabled} onClick={onOpen}>Enroll this host</button>;
 }
 
-export function Servers({ data, readOnboarding, readUsage, refresh, readOverheadRefresh, readNativeEnrollment }) {
+export function Servers({ data, readOnboarding, readUsage, readHostLifecycle, refresh, readOverheadRefresh, readNativeEnrollment }) {
   const [followingHost, setFollowingHost] = useState("");
   const activeFollow = useRef(undefined);
   useEffect(() => {
@@ -578,7 +578,7 @@ export function Servers({ data, readOnboarding, readUsage, refresh, readOverhead
         )}
         {message && <p role="status">{message}</p>}
       </div>
-      <Management data={data} refresh={refresh} hostRequest={policyTarget} />
+      <Management data={data} refresh={refresh} hostRequest={policyTarget} readHostLifecycle={readHostLifecycle} />
       {data.hosts.length === 0 ? (
         <p className="empty">No hosts configured in this ledger.</p>
       ) : (

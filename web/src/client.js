@@ -541,6 +541,23 @@ export class ReadSession {
       if (this.#repositoryPreactivationRequest === controller) this.#repositoryPreactivationRequest = undefined;
     }
   }
+  async hostLifecycle(hostID, { signal } = {}) {
+    if (!this.#token || signal?.aborted) throw new SessionEnded();
+    const generation = this.#generation;
+    try {
+      const view = await fetchHostLifecycle(this.#token, hostID, { signal, fetcher: this.fetcher });
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      if (view?.host_id !== hostID || typeof view.policy_revision !== "string" ||
+          !Array.isArray(view.activation_blockers) || !Array.isArray(view.decommission_blockers)) {
+        throw new Error("Unexpected server lifecycle response.");
+      }
+      return view;
+    } catch (error) {
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      if (error instanceof SessionEnded) this.disconnect();
+      throw error;
+    }
+  }
   async repositoryLifecycle(repositoryID, { signal } = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     return fetchRepositoryLifecycle(this.#token, repositoryID, { signal, fetcher: this.fetcher });

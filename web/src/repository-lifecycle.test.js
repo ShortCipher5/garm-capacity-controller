@@ -15,6 +15,7 @@ test("RepositoryLifecyclePanel separates pause/drain, controller-only unlink, an
       initialView: {
         repository_id: "11111111-2222-4333-8444-555555555555",
         policy_revision: 1,
+        management_enabled: true,
         in_broker_policy: true,
         max_runners: 4,
         claims_paused: false,
@@ -35,7 +36,7 @@ test("RepositoryLifecyclePanel separates pause/drain, controller-only unlink, an
         github_repository_delete_blocked: true,
       },
     }));
-    assert.match(blockedHTML, /Pause \/ drain controller claims/);
+    assert.match(blockedHTML, /Pause new repository placements/);
     assert.match(blockedHTML, /Controller unlink is blocked/);
     assert.match(blockedHTML, /Stock GARM v0\.2\.2 manual administration required/);
     assert.match(blockedHTML, /GitHub repositories are never deleted by this controller/);
@@ -46,6 +47,8 @@ test("RepositoryLifecyclePanel separates pause/drain, controller-only unlink, an
       initialView: {
         repository_id: "11111111-2222-4333-8444-555555555555",
         policy_revision: 3,
+        management_enabled: true,
+        unlink_recorded: true,
         in_broker_policy: false,
         max_runners: 0,
         claims_paused: true,

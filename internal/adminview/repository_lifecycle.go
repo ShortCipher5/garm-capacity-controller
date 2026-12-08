@@ -36,16 +36,26 @@ func (h *Handler) SetRepositoryRemovalBackend(backend RepositoryRemovalBackend) 
 // RepositoryLifecycleView combines authoritative controller policy/charge state
 // with explicit capability boundaries for controller unlink vs upstream GARM
 // registration removal.
+type repositoryPolicyRequest struct {
+	Revision     int64  `json:"revision"`
+	RepositoryID string `json:"repository_id"`
+	PoolID       string `json:"pool_id"`
+	Reason       string `json:"reason"`
+}
+
 type RepositoryLifecycleView struct {
 	admission.RepositoryLifecycleSummary
-	UpstreamGarmFound             bool   `json:"upstream_garm_found"`
-	UpstreamOwner                 string `json:"upstream_owner,omitempty"`
-	UpstreamName                  string `json:"upstream_name,omitempty"`
-	UpstreamPoolBalancingType     string `json:"upstream_pool_balancing_type,omitempty"`
-	UpstreamEnabledPoolCount      int    `json:"upstream_enabled_pool_count"`
-	GarmRemovalSupported          bool   `json:"garm_removal_supported"`
-	GarmRemovalGuidance           string `json:"garm_removal_guidance"`
-	GitHubRepositoryDeleteBlocked bool   `json:"github_repository_delete_blocked"`
+	UpstreamGarmFound             bool                          `json:"upstream_garm_found"`
+	UpstreamOwner                 string                        `json:"upstream_owner,omitempty"`
+	UpstreamName                  string                        `json:"upstream_name,omitempty"`
+	UpstreamPoolBalancingType     string                        `json:"upstream_pool_balancing_type,omitempty"`
+	UpstreamEnabledPoolCount      int                           `json:"upstream_enabled_pool_count"`
+	GarmRemovalSupported          bool                          `json:"garm_removal_supported"`
+	GarmRemovalGuidance           string                        `json:"garm_removal_guidance"`
+	GitHubRepositoryDeleteBlocked bool                          `json:"github_repository_delete_blocked"`
+	ManagementEnabled             bool                          `json:"management_enabled"`
+	StockHandoff                  *stockRepositoryLifecycleView `json:"stock_handoff,omitempty"`
+	UpstreamObservedAt            *time.Time                    `json:"upstream_observed_at,omitempty"`
 }
 
 func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Request) {
@@ -85,6 +95,7 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 			RepositoryLifecycleSummary:    summary,
 			GarmRemovalSupported:          h.repositoryRemoval != nil,
 			GitHubRepositoryDeleteBlocked: true,
+			ManagementEnabled:             h.management,
 			GarmRemovalGuidance: "Automatic GARM repository registration removal requires a compatible garm-repository-origin/v1 endpoint " +
 				"advertising repository_removal. On stock GARM v0.2.2, first pause and unlink the repository in the controller, then remove " +
 				"the registration manually in Stock GARM administration. The controller never deletes GitHub repositories.",
@@ -95,9 +106,11 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 		}
 		if h.garm != nil {
 			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			at := time.Now().UTC()
 			snap, snapErr := h.garm.Snapshot(ctx)
 			cancel()
 			if snapErr == nil && snap.SettingsAvailable {
+				view.UpstreamObservedAt = &at
 				for _, repo := range snap.Settings.Repositories {
 					if repo.ID == repoID {
 						view.UpstreamGarmFound = true
@@ -114,6 +127,9 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 				}
 			}
 		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		view.StockHandoff = h.stockRepositoryLifecycle(ctx, summary)
 		_ = json.NewEncoder(w).Encode(view)
 		return
 	}
@@ -133,7 +149,7 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 		fail(http.StatusUnauthorized, "management token rejected")
 		return
 	}
-	if !sameOrigin(r) {
+	if r.Header.Get("Origin") == "" || !sameOrigin(r) {
 		fail(http.StatusForbidden, "same origin required")
 		return
 	}
@@ -153,6 +169,56 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 	}
 
 	switch r.URL.Path {
+	case "/admin/api/v1/garm/repository-link-policy":
+		var req repositoryPolicyRequest
+		dec := json.NewDecoder(strings.NewReader(string(body)))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF {
+			fail(http.StatusBadRequest, "invalid repository policy link request")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		revision, err := h.linkStockRepositoryPolicy(ctx, req)
+		if err != nil {
+			code, message := repositoryPolicyError(err)
+			fail(code, message)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"linked": true, "repository_id": req.RepositoryID, "pool_id": req.PoolID, "policy_revision": revision})
+	case "/admin/api/v1/garm/repository-verify-removal":
+		var req struct {
+			RepositoryID string `json:"repository_id"`
+		}
+		dec := json.NewDecoder(strings.NewReader(string(body)))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF {
+			fail(http.StatusBadRequest, "invalid native removal verification request")
+			return
+		}
+		c := h.matchStockRepository(req.RepositoryID)
+		if c == nil {
+			fail(http.StatusNotFound, "no commissioned manual repository handoff")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		if !c.mu.TryLock() {
+			fail(http.StatusConflict, "repository handoff is busy")
+			return
+		}
+		defer c.mu.Unlock()
+		summary, err := h.store.ReadRepositoryLifecycle(ctx, req.RepositoryID)
+		if err != nil || summary.InBrokerPolicy {
+			fail(http.StatusUnprocessableEntity, "unlink from controller policy before verifying native removal")
+			return
+		}
+		result, err := c.handoff.VerifyRemoval(ctx)
+		if err != nil {
+			fail(http.StatusConflict, "native GARM removal could not be verified; reconcile in native GARM")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(result)
 	case "/admin/api/v1/garm/repository-pause":
 		var req struct {
 			Revision     int64  `json:"revision"`
@@ -164,6 +230,13 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 		if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF {
 			fail(http.StatusBadRequest, "invalid repository pause request")
 			return
+		}
+		if c := h.matchStockRepository(req.RepositoryID); c != nil {
+			if !c.mu.TryLock() {
+				fail(http.StatusConflict, "repository lifecycle operation in progress")
+				return
+			}
+			defer c.mu.Unlock()
 		}
 		nextRev, err := h.store.PauseRepositoryClaims(r.Context(), req.Revision, req.RepositoryID, req.Reason)
 		switch {
@@ -194,6 +267,13 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 		if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF {
 			fail(http.StatusBadRequest, "invalid repository unlink request")
 			return
+		}
+		if c := h.matchStockRepository(req.RepositoryID); c != nil {
+			if !c.mu.TryLock() {
+				fail(http.StatusConflict, "repository lifecycle operation in progress")
+				return
+			}
+			defer c.mu.Unlock()
 		}
 		nextRev, err := h.store.UnlinkRepository(r.Context(), req.Revision, req.RepositoryID, req.Reason)
 		switch {
@@ -235,8 +315,8 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 			fail(http.StatusServiceUnavailable, "repository lifecycle unavailable")
 			return
 		}
-		if summary.InBrokerPolicy {
-			fail(http.StatusUnprocessableEntity, "unlink the repository from controller policy before removing its GARM registration")
+		if summary.InBrokerPolicy || !summary.UnlinkRecorded {
+			fail(http.StatusUnprocessableEntity, "record a safe controller unlink before removing its GARM registration")
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)

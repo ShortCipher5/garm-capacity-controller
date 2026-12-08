@@ -45,7 +45,8 @@ export function Profiles({ readProfiles, readMix, hosts, managementEnabled }) {
       setBusy(false);
       setMessage("Management became unavailable while a profile operation was pending. Its outcome may be unknown; refresh profiles before considering another change. No automatic retry was made.");
     }
-    setEditing(null); setConfirming("");
+    setEditing(null); setConfirming(""); setRetiring("");
+    if (retireToken.current) retireToken.current.value = "";
     if (writeToken.current) writeToken.current.value = "";
     if (deleteToken.current) deleteToken.current.value = "";
   }, [canManage]);
@@ -209,7 +210,7 @@ export function Profiles({ readProfiles, readMix, hosts, managementEnabled }) {
                       <td><ProfileEstimates estimates={profile.estimates} /></td>
                       <td className="muted">{date(profile.updated_at)}</td>
                       {canManage && <td>
-                        <button className="quiet" type="button" disabled={busy} onClick={() => { if(!capability.current)return; setEditing(profile); setConfirming(""); setRetiring(""); setMessage(""); }}>Edit</button>{" "}
+                        <button className="quiet" type="button" disabled={busy} onClick={() => { if(!capability.current)return; setEditing(profile.retired ? {...profile,name:""} : profile); setConfirming(""); setRetiring(""); setMessage(""); }}>{profile.retired ? "Create new version" : "Edit"}</button>{" "}
                         {!profile.retired && (retiring === profile.name ? (
                           <form className="inline-confirm" onSubmit={retire}>
                             <label>Retire reason<input aria-label="Profile retire reason" value={retireReason} onChange={(e) => setRetireReason(e.target.value)} maxLength="256" required disabled={busy} placeholder="Stops new selections only" /></label>
@@ -220,7 +221,7 @@ export function Profiles({ readProfiles, readMix, hosts, managementEnabled }) {
                         ) : (
                           <><button className="quiet" type="button" disabled={busy} onClick={() => { if(!capability.current)return; setRetiring(profile.name); setConfirming(""); setEditing(null); setMessage(""); }}>Retire</button>{" "}</>
                         ))}
-                        {confirming === profile.name ? (
+                        {!profile.retired && (confirming === profile.name ? (
                           <form className="inline-confirm" onSubmit={remove}>
                             <label>Deletion management token<input aria-label="Deletion management token" ref={deleteToken} type="password" autoComplete="off" spellCheck={false} required disabled={busy} /></label>
                             <button className="primary" type="submit" disabled={busy}>{busy ? "Working…" : `Confirm delete ${profile.name}`}</button>
@@ -228,7 +229,7 @@ export function Profiles({ readProfiles, readMix, hosts, managementEnabled }) {
                           </form>
                         ) : (
                           <button className="quiet" type="button" disabled={busy} onClick={() => { if(!capability.current)return; setConfirming(profile.name); setRetiring(""); setEditing(null); setMessage(""); }}>Delete</button>
-                        )}
+                        ))}
                       </td>}
                     </tr>
                   ))}

@@ -221,3 +221,25 @@ export async function removeGarmRepository(token, { request_id, repository_id, r
   if (!response.ok) throw new Error("Upstream GARM registration removal outcome unknown; do not retry blindly.");
   return response.json();
 }
+
+export async function applyStockRepositoryLifecycle(token, action, request, { signal, fetcher = globalThis.fetch } = {}) {
+  if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
+  if (!repoUUIDRe.test(request.repository_id) || !["link-policy", "verify-removal"].includes(action)) {
+    throw new Error("Invalid repository lifecycle request.");
+  }
+  const response = await fetcher.call(globalThis, "/admin/api/v1/garm/repository-"+action, {
+    method:"POST", headers:{Authorization:`Bearer ${token}`,"Content-Type":"application/json",Accept:"application/json"},
+    body:JSON.stringify(request), credentials:"omit", cache:"no-store", redirect:"error", signal,
+  });
+  if (response.status===401 || response.status===403) throw new Error("Management authorization rejected.");
+  if (!response.ok || signal?.aborted) throw new Error(action==="verify-removal"?
+    "Native GARM removal could not be verified. Check the original registration in native GARM and refresh.":
+    "The policy link could not be confirmed. Refresh lifecycle status and review the exact disabled pool assignment.");
+  const view=await response.json();
+  if (view?.repository_id!==request.repository_id || (action==="verify-removal"?
+    view.status!=="verified_native_removal" || !Number.isFinite(Date.parse(view.observed_at)):
+    view.linked!==true || view.pool_id!==request.pool_id || view.policy_revision!==request.revision+1)) {
+    throw new Error("The repository lifecycle result could not be verified. Refresh status.");
+  }
+  return view;
+}
