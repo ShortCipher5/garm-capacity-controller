@@ -121,10 +121,15 @@ func checkStockRepositoryPolicyEdit(ctx context.Context, tx *sql.Tx, old, next B
 		return nil, false
 	}
 	if commissionedRepo != "" {
-		_, wasLinked := find(old, commissionedRepo)
-		_, willLink := find(next, commissionedRepo)
-		if willLink && !wasLinked {
+		before, wasLinked := find(old, commissionedRepo)
+		after, willLink := find(next, commissionedRepo)
+		if wasLinked != willLink || len(before) != len(after) {
 			return ErrDenied
+		}
+		for _, pool := range before {
+			if !slices.ContainsFunc(after, func(p BrokerPoolPolicy) bool { return p.ID == pool.ID }) {
+				return ErrDenied
+			}
 		}
 	}
 	var installed bool
@@ -157,4 +162,26 @@ func checkStockRepositoryPolicyEdit(ctx context.Context, tx *sql.Tx, old, next B
 		}
 	}
 	return rows.Err()
+}
+
+// StockRepositoryPolicyLinked proves the exact durable link and current policy
+// membership in one read. Audit history alone cannot authorize settings.
+func (s *SQLiteStore) StockRepositoryPolicyLinked(ctx context.Context, repoID, poolID, provider string) bool {
+	return s.readTransaction(ctx, func(tx *sql.Tx) error {
+		var linked bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM stock_repository_policy_links WHERE repository_id=? AND pool_id=? AND provider=?)",
+			repoID, poolID, provider).Scan(&linked); err != nil || !linked {
+			return ErrDenied
+		}
+		policy, err := sqliteBrokerPolicy(tx)
+		if err != nil {
+			return err
+		}
+		for _, repo := range policy.Repositories {
+			if repo.ID == repoID && len(repo.Pools) == 1 && repo.Pools[0].ID == poolID {
+				return nil
+			}
+		}
+		return ErrDenied
+	}) == nil
 }

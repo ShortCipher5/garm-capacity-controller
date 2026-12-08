@@ -92,8 +92,7 @@ func (h *Handler) stockRepositorySettingsAllowed(ctx context.Context, c *stockRe
 	if err != nil || receipt.RepositoryID != repoID || (change.Pool != nil && change.Target != receipt.PoolID) {
 		return false
 	}
-	policy, err := h.store.ReadRepositoryLifecycle(ctx, repoID)
-	if err != nil || !policy.InBrokerPolicy || len(policy.Pools) != 1 || policy.Pools[0] != receipt.PoolID {
+	if !h.store.StockRepositoryPolicyLinked(ctx, repoID, receipt.PoolID, receipt.ProviderName) {
 		return false
 	}
 	_, err = c.handoff.Status(ctx)
