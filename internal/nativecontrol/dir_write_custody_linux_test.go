@@ -17,7 +17,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
 
-func TestGuardedDirWriteSpendSurvivesLostAcknowledgments(t *testing.T) {
+func TestGuardedDirWriteSpendSurvivesLostAcknowledgmentsAndRevocation(t *testing.T) {
 	digest := func(v string) string { return strings.Repeat(v, 64) }
 	a := nativeidentity.DirAllocation{
 		Version: nativeidentity.DirAllocationVersion, StorageBackend: nativeidentity.DirStorageBackend, ID: digest("a"), RequestKey: digest("b"),
@@ -31,64 +31,81 @@ func TestGuardedDirWriteSpendSurvivesLostAcknowledgments(t *testing.T) {
 		SourceDirectory:  nativeidentity.DirMount{MountID: 20, Inode: 2, DeviceMajor: 7, DeviceMinor: 9},
 		FilesystemUUID:   "55555555-5555-4555-8555-555555555555", LoopIndex: 9, DiskSequence: 33, AllocatedBytes: 1 << 30,
 	}
-	for _, custodyAckLost := range []bool{false, true} {
-		name := "native_ack_lost"
-		if custodyAckLost {
-			name = "custody_ack_lost"
+	for _, phase := range []string{"create", "delete"} {
+		for _, outcome := range []string{"native_ack_lost", "custody_ack_lost", "revoked_after_spend"} {
+			t.Run(phase+"/"+outcome, func(t *testing.T) {
+				ctx := t.Context()
+				private := filepath.Join(t.TempDir(), "custody")
+				if err := os.Mkdir(private, 0700); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(private, "attempts.db")
+				binding := writeranchor.Binding{Authority: digest("3"), Scope: digest("4"), Lineage: digest("5")}
+				head := writeranchor.Head{Epoch: 1, CheckpointSHA256: digest("6")}
+				if err := writeranchor.Initialize(ctx, path, binding, head); err != nil {
+					t.Fatal(err)
+				}
+				store, err := writeranchor.Open(ctx, path, binding, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer store.Close()
+				calls := 0
+				attempt := DirWriteAttempt{Phase: phase, Allocation: a, Claim: digest("7"), DispatchHash: digest("8")}
+				if phase == "delete" {
+					attempt.JobFence, attempt.NamespaceExit = digest("9"), digest("a")
+					attempt.PreStart = nativeidentity.DirPreStart{Allocation: a, ParentClaim: digest("b"), CreateClaim: digest("c"),
+						CreateOperation: "66666666-6666-4666-8666-666666666666", ResourceID: "77777777-7777-4777-8777-777777777777",
+						Root: nativeidentity.DirMount{MountID: 20, Inode: 21, DeviceMajor: 7, DeviceMinor: 9}}
+					attempt.Incarnation = nativeidentity.DirIncarnation{PreStart: attempt.PreStart, StartClaim: digest("d"),
+						StartOperation: "88888888-8888-4888-8888-888888888888", RootGeneration: a.FilesystemUUID,
+						PIDNamespaceInode: 10, CgroupInode: 20}
+				}
+				dispatch := func(context.Context) error { calls++; return errors.New("native outcome uncertain") }
+				var retained writeranchor.Head
+				spend := func(ctx context.Context, req writeranchor.RetirementSpend) (writeranchor.Head, error) {
+					next, err := store.SpendRetirement(ctx, binding, req)
+					if err == nil {
+						retained = next
+					}
+					if outcome == "custody_ack_lost" && err == nil {
+						return writeranchor.Head{}, writeranchor.ErrUncertain
+					}
+					return next, err
+				}
+				preflight := func(ctx context.Context, a DirWriteAttempt) (nativeidentity.DirWriteAuthorization, nativeidentity.DirCustodyLease, nativeidentity.DirHeadroomEvidence, error) {
+					if retained.Epoch == 2 && outcome == "revoked_after_spend" {
+						return nativeidentity.DirWriteAuthorization{}, nativeidentity.DirCustodyLease{}, nativeidentity.DirHeadroomEvidence{}, ErrControl
+					}
+					return fixtureDirWritePreflight(ctx, a)
+				}
+				if _, err := dispatchDirWrite(ctx, spend, head, attempt, preflight, dispatch); err == nil || retained.Epoch != 2 {
+					t.Fatalf("ambiguous original outcome: %+v %v", retained, err)
+				}
+				if outcome == "native_ack_lost" && calls != 1 || outcome != "native_ack_lost" && calls != 0 {
+					t.Fatalf("dispatched %d times", calls)
+				}
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				store, err = writeranchor.Open(ctx, path, binding, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer store.Close()
+				attempt.Allocation.OwnerIncarnation = digest("c")
+				attempt.Allocation.ID = digest("d")
+				attempt.Claim = digest("f")
+				if phase == "delete" {
+					attempt.PreStart.Allocation = attempt.Allocation
+					attempt.Incarnation.PreStart = attempt.PreStart
+				}
+				before := calls
+				if _, err := dispatchDirWrite(ctx, spend, retained, attempt, fixtureDirWritePreflight, dispatch); err == nil || calls != before {
+					t.Fatal("recreated claim opened a second physical attempt")
+				}
+			})
 		}
-		t.Run(name, func(t *testing.T) {
-			ctx := t.Context()
-			private := filepath.Join(t.TempDir(), "custody")
-			if err := os.Mkdir(private, 0700); err != nil {
-				t.Fatal(err)
-			}
-			path := filepath.Join(private, "attempts.db")
-			binding := writeranchor.Binding{Authority: digest("3"), Scope: digest("4"), Lineage: digest("5")}
-			head := writeranchor.Head{Epoch: 1, CheckpointSHA256: digest("6")}
-			if err := writeranchor.Initialize(ctx, path, binding, head); err != nil {
-				t.Fatal(err)
-			}
-			store, err := writeranchor.Open(ctx, path, binding, true)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer store.Close()
-			calls := 0
-			attempt := DirWriteAttempt{Phase: "create", Allocation: a, Claim: digest("7"), DispatchHash: digest("8")}
-			dispatch := func(context.Context) error { calls++; return errors.New("native outcome uncertain") }
-			var retained writeranchor.Head
-			spend := func(ctx context.Context, req writeranchor.RetirementSpend) (writeranchor.Head, error) {
-				next, err := store.SpendRetirement(ctx, binding, req)
-				if err == nil {
-					retained = next
-				}
-				if custodyAckLost && err == nil {
-					return writeranchor.Head{}, writeranchor.ErrUncertain
-				}
-				return next, err
-			}
-			if _, err := dispatchDirWrite(ctx, spend, head, attempt, fixtureDirWritePreflight, dispatch); err == nil || retained.Epoch != 2 {
-				t.Fatalf("ambiguous original outcome: %+v %v", retained, err)
-			}
-			if custodyAckLost && calls != 0 || !custodyAckLost && calls != 1 {
-				t.Fatalf("dispatched %d times", calls)
-			}
-			if err := store.Close(); err != nil {
-				t.Fatal(err)
-			}
-			store, err = writeranchor.Open(ctx, path, binding, true)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer store.Close()
-			attempt.Allocation.OwnerIncarnation = digest("c")
-			attempt.Allocation.ID = digest("d")
-			attempt.Claim = digest("f")
-			before := calls
-			if _, err := dispatchDirWrite(ctx, spend, retained, attempt, fixtureDirWritePreflight, dispatch); err == nil || calls != before {
-				t.Fatal("recreated claim opened a second physical attempt")
-			}
-		})
 	}
 }
 
@@ -97,17 +114,25 @@ func fixtureDirWritePreflight(_ context.Context, attempt DirWriteAttempt) (nativ
 	keeper := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize))
 	challenge := strings.Repeat("9", 64)
 	now := time.Now().UTC()
-	h := nativeidentity.DirHeadroomStatement{Version: nativeidentity.DirHeadroomVersion, StorageBackend: nativeidentity.DirStorageBackend,
-		AllocationSHA256: attempt.Allocation.Digest(), BackingDirectory: attempt.Allocation.BackingDirectory, AvailableBytes: 1 << 40,
-		Challenge: challenge, ObservedAt: now, ExpiresAt: now.Add(5 * time.Second)}
-	ht, _ := json.Marshal(h)
-	hraw, _ := json.Marshal(nativeidentity.DirHeadroomEnvelope{Statement: h, Signature: hex.EncodeToString(ed25519.Sign(keeper, append([]byte(nativeidentity.DirHeadroomVersion+"\x00"), ht...)))})
-	headroom, err := nativeidentity.VerifyDirHeadroom(hraw, keeper.Public().(ed25519.PublicKey), challenge, now)
-	if err != nil {
-		return nativeidentity.DirWriteAuthorization{}, nativeidentity.DirCustodyLease{}, headroom, err
+	req, original, err := dirWriteSpend(attempt, writeranchor.Head{})
+	if err != nil || req.Allocation == "" {
+		return nativeidentity.DirWriteAuthorization{}, nativeidentity.DirCustodyLease{}, nativeidentity.DirHeadroomEvidence{}, err
+	}
+	var headroom nativeidentity.DirHeadroomEvidence
+	if attempt.Phase == "create" {
+		h := nativeidentity.DirHeadroomStatement{Version: nativeidentity.DirHeadroomVersion, StorageBackend: nativeidentity.DirStorageBackend,
+			AllocationSHA256: attempt.Allocation.Digest(), BackingDirectory: attempt.Allocation.BackingDirectory, AvailableBytes: 1 << 40,
+			Challenge: challenge, ObservedAt: now, ExpiresAt: now.Add(5 * time.Second)}
+		ht, _ := json.Marshal(h)
+		hraw, _ := json.Marshal(nativeidentity.DirHeadroomEnvelope{Statement: h, Signature: hex.EncodeToString(ed25519.Sign(keeper, append([]byte(nativeidentity.DirHeadroomVersion+"\x00"), ht...)))})
+		headroom, err = nativeidentity.VerifyDirHeadroom(hraw, keeper.Public().(ed25519.PublicKey), challenge, now)
+		if err != nil {
+			return nativeidentity.DirWriteAuthorization{}, nativeidentity.DirCustodyLease{}, headroom, err
+		}
 	}
 	s := nativeidentity.DirWriteStatement{Version: nativeidentity.DirWriteVersion, StorageBackend: nativeidentity.DirStorageBackend,
-		Phase: attempt.Phase, OriginalSHA256: attempt.Allocation.Digest(), ClaimSHA256: attempt.Claim, DispatchSHA256: attempt.DispatchHash, HeadroomSHA256: headroom.Digest(),
+		Phase: attempt.Phase, OriginalSHA256: original, ClaimSHA256: attempt.Claim, DispatchSHA256: attempt.DispatchHash,
+		HeadroomSHA256: headroom.Digest(), JobFenceSHA256: attempt.JobFence, NamespaceExit: attempt.NamespaceExit,
 		Challenge: challenge, ObservedAt: now, ExpiresAt: now.Add(15 * time.Second)}
 	l := nativeidentity.DirLeaseStatement{Version: nativeidentity.DirLeaseVersion, StorageBackend: nativeidentity.DirStorageBackend,
 		AllocationSHA256: attempt.Allocation.Digest(), Challenge: challenge, ObservedAt: now, ExpiresAt: now.Add(15 * time.Second)}
