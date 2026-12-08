@@ -275,7 +275,7 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 		return true
 	}
 	ns := s.activeNativeStock()
-	if ns == nil || !ns.ActiveGuarded() {
+	if r.URL.Path != RouteGatewayCreate && (ns == nil || !ns.ActiveGuarded()) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "active native stock coordinator not attached")
 		return true
 	}
@@ -299,8 +299,12 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 			writeError(w, http.StatusForbidden, "scope_forbidden", "pool authority not activated")
 			return true
 		}
-		if s.dirPool(req.Authority.PoolID) {
-			writeError(w, http.StatusConflict, "dir_held", "guarded dir pool requires its commissioned owner path")
+		if act.Spec.GuardsDirPool(req.Authority.PoolID) {
+			writeError(w, http.StatusConflict, "dir_held", "guarded dir CREATE requires an authenticated original job assignment and commissioned owner")
+			return true
+		}
+		if ns == nil || !ns.ActiveGuarded() {
+			writeError(w, http.StatusServiceUnavailable, "unavailable", "active native stock coordinator not attached")
 			return true
 		}
 		// Use the exact normalized guarded command, not an abbreviated set

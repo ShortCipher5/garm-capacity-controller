@@ -362,6 +362,9 @@ func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1Writ
 			if !ok || sc.Authority != g.Authority || sc.Host != g.Host {
 				return nil, ErrTier1NotActivated
 			}
+			if sc.StorageBackend == nativeidentity.DirStorageBackend {
+				return nil, ErrGuardedDirLifecycle
+			}
 			ow, ok := ownerByHost[g.Host]
 			if !ok {
 				return nil, ErrTier1NotActivated
@@ -500,6 +503,9 @@ func (s *SQLiteStore) ActiveAdmitStockProviderPlacement(ctx context.Context, env
 		}
 		if !matchedScope {
 			return nil, ErrTier1NotActivated
+		}
+		if act.Spec.GuardsDirPool(request.Pool) {
+			return nil, ErrGuardedDirLifecycle
 		}
 		if err := checkTier1PlacementPressureTx(tx, act, auth, authority, s.now, pressure); err != nil {
 			return nil, err

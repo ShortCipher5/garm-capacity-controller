@@ -58,7 +58,7 @@ func (r OwnerEpochRecord) Valid() bool {
 	return r.Version == OwnerEpochVersion &&
 		r.OwnerClientLeaf != r.OwnerServerLeaf &&
 		validName(r.NativeServerName) &&
-		r.NativeServerVersion == "6.0.4" &&
+		(r.NativeServerVersion == "6.0.4" || r.NativeServerVersion == DirIncusVersion) &&
 		r.NativeOrigin == Fingerprint([]byte("garm-owned-domain/v1\x00"+r.DomainID)) &&
 		r.NativeScope == Fingerprint([]byte("garm-owned-domain/v1\x00"+r.DomainID+"\x00default"))
 }
@@ -127,7 +127,8 @@ func verifyExpectedOwnerHeaders(resp *http.Response, c Configuration) bool {
 // identity. When Configuration pins ExpectedOwnerEpoch or ExpectedOwnerScope,
 // any mismatch fails closed.
 func ObserveOwnerEpoch(ctx context.Context, c Configuration) (OwnerEpochObservation, error) {
-	if ctx == nil || ctx.Err() != nil || c.TLS == nil || c.TLS.InsecureSkipVerify || c.TLS.RootCAs == nil ||
+	version := c.nativeServerVersion()
+	if ctx == nil || ctx.Err() != nil || version == "" || c.TLS == nil || c.TLS.InsecureSkipVerify || c.TLS.RootCAs == nil ||
 		c.TLS.GetClientCertificate != nil || len(c.TLS.Certificates) != 1 || len(c.TLS.Certificates[0].Certificate) == 0 ||
 		!validHash(c.OwnerServerLeaf) || !validHash(c.OwnerClientLeaf) || !validHash(c.PolicyDigest) || !validHash(c.DomainID) ||
 		c.OwnerServerLeaf == c.OwnerClientLeaf || !validPinnedEpochConfig(c) {
@@ -217,7 +218,7 @@ func ObserveOwnerEpoch(ctx context.Context, c Configuration) (OwnerEpochObservat
 	if err != nil || !bytes.Equal(bytes.TrimSpace(raw), canonical) {
 		return OwnerEpochObservation{}, ErrObservation
 	}
-	if got.Challenge != challenge || got.DomainID != c.DomainID || got.PolicyDigest != c.PolicyDigest ||
+	if got.Challenge != challenge || got.NativeServerVersion != version || got.DomainID != c.DomainID || got.PolicyDigest != c.PolicyDigest ||
 		got.OwnerServerLeaf != c.OwnerServerLeaf || got.OwnerClientLeaf != c.OwnerClientLeaf ||
 		(c.ExpectedOwnerEpoch != "" && got.Incarnation != c.ExpectedOwnerEpoch) ||
 		(c.ExpectedOwnerScope != "" && got.ScopeSHA256 != c.ExpectedOwnerScope) ||

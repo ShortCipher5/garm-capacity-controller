@@ -351,7 +351,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, spec := range req.Batch.Grants {
-			if s.dirPool(spec.Authority.PoolID) {
+			if act.Spec.GuardsDirPool(spec.Authority.PoolID) {
 				writeError(w, http.StatusConflict, "dir_held", "guarded dir pool requires commissioned custody")
 				return
 			}
@@ -484,7 +484,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON payload")
 			return
 		}
-		if s.dirPool(req.Authority.PoolID) {
+		if act.Spec.GuardsDirPool(req.Authority.PoolID) {
 			writeError(w, http.StatusConflict, "dir_held", "guarded dir pool requires its commissioned placement path")
 			return
 		}

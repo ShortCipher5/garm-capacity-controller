@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
@@ -18,7 +19,7 @@ type writerGuardedDirConfig struct {
 	ReaderTLS  securefiles.TLSFiles      `json:"reader_tls"`
 }
 
-func installGuardedDirWriter(server *tier1writer.Server, configs []writerGuardedDirConfig, garm writerGarmConfig, controller string) error {
+func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, garm writerGarmConfig, controller string) error {
 	trust, err := securefiles.LoadTLS(garm.TLS)
 	if err != nil {
 		return err
@@ -53,5 +54,5 @@ func installGuardedDirWriter(server *tier1writer.Server, configs []writerGuarded
 			},
 		})
 	}
-	return server.AttachGuardedDirWriter(entries)
+	return server.AttachGuardedDirWriter(ctx, entries)
 }

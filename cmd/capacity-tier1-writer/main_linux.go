@@ -251,7 +251,7 @@ func buildActiveNativeStock(ctx context.Context, srv *tier1writer.Server, cfg wr
 	pools := make(map[string]gateway.NativeStockPool, len(cfg.Pools))
 	for poolID, poolCfg := range cfg.Pools {
 		scope, ok := activatedScopes[poolID]
-		if !ok || scope.Authority.Controller != cfg.Controller || scope.Authority.PoolID != poolID ||
+		if !ok || act.Spec.GuardsDirPool(poolID) || scope.Authority.Controller != cfg.Controller || scope.Authority.PoolID != poolID ||
 			scope.Authority.ProviderName != poolCfg.ProviderName || scope.Authority.ClientFingerprint != poolCfg.ClientFingerprint {
 			cleanup()
 			return nil, noop, admission.ErrTier1WriterAuthority
@@ -371,7 +371,7 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 	defer srv.Close()
 
 	if cfg.guardedDirEnabled {
-		if err := installGuardedDirWriter(srv, cfg.GuardedDir, cfg.Garm, cfg.Controller); err != nil {
+		if err := installGuardedDirWriter(ctx, srv, cfg.GuardedDir, cfg.Garm, cfg.Controller); err != nil {
 			return err
 		}
 	}

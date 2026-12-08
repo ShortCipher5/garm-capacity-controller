@@ -12,6 +12,7 @@ import (
 // existing byte representation and cannot be used as directory evidence.
 const DirAllocationVersion = "garm-native-dir-allocation/v1"
 const DirStorageBackend = "dir"
+const DirIncusVersion = "7.0.2"
 
 var dirLabel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
 

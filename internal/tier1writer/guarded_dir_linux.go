@@ -68,14 +68,18 @@ type GuardedDirReleaseResponse struct {
 
 // AttachGuardedDirWriter is called only by explicit writer configuration. It
 // preregisters exact allocations without opening a second writable ledger.
-func (s *Server) AttachGuardedDirWriter(entries []GuardedDirWriterEnrollment) error {
+func (s *Server) AttachGuardedDirWriter(ctx context.Context, entries []GuardedDirWriterEnrollment) error {
 	if s == nil || len(entries) == 0 || len(entries) > 512 {
 		return ErrUnavailable
+	}
+	active, _, err := s.store.LookupTier1Activation(ctx)
+	if err != nil {
+		return err
 	}
 	scopes := make(map[string]GuardedDirWriterEnrollment, len(entries))
 	for _, entry := range entries {
 		key := entry.Route.Allocation.RequestKey
-		if !entry.Route.Valid() || entry.Lease == nil || entry.Reader == nil || entry.ObservePool == nil || scopes[key].Lease != nil {
+		if !entry.Route.MatchesActivation(active) || entry.Lease == nil || entry.Reader == nil || entry.ObservePool == nil || scopes[key].Lease != nil {
 			return ErrUnavailable
 		}
 		scopes[key] = entry
@@ -93,17 +97,6 @@ func (s *Server) dirEntry(key string) GuardedDirWriterEnrollment {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.guardedDir[key]
-}
-
-func (s *Server) dirPool(pool string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, entry := range s.guardedDir {
-		if entry.Route.Allocation.GARMPoolID == pool {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role admission.Tier1WriterRole, peer string) bool {

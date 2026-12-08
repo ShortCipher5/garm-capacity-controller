@@ -136,6 +136,10 @@ type activeWriterFixture struct {
 }
 
 func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
+	return setupActiveTier1BackendFixture(t, "")
+}
+
+func setupActiveTier1BackendFixture(t *testing.T, backend string) *activeWriterFixture {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -196,11 +200,22 @@ func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
 		Type: "container", Arch: "amd64", ExpectedProfiles: []string{"runner"},
 		StoragePool: "storage", Bridge: "bridge", ZFSDataset: "private", ProtectedImage: &img,
 	}
-	policy, err := nativeapi.NewPolicy(nativeapi.PolicySpec{
+	policySpec := nativeapi.PolicySpec{
 		Version: nativeapi.ProtectedPolicyVersion, Controller: f.controllerID, Host: "host-a", DomainID: domain,
 		NativeSHA256: strings.Repeat("b", 64), LauncherSHA256: strings.Repeat("c", 64), ServerVersion: "6.0.4",
 		Pools: map[string]nativeapi.Pool{f.poolA: poolSpec, f.poolB: poolSpec},
-	})
+	}
+	if backend == nativeidentity.DirStorageBackend {
+		policySpec.Version = nativeapi.GuardedDirPolicyVersion
+		policySpec.ServerVersion = nativeidentity.DirIncusVersion
+		policySpec.EgressDigest = strings.Repeat("8", 64)
+		poolSpec.ZFSDataset = ""
+		policySpec.Pools = map[string]nativeapi.Pool{f.poolA: poolSpec}
+	}
+	policy, err := nativeapi.NewPolicy(policySpec)
+	if backend == nativeidentity.DirStorageBackend {
+		policy, err = nativeapi.NewGuardedDirPolicy(policySpec)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,6 +240,10 @@ func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
 			return
 		}
 		if r.URL.Path == nativeidentity.Path {
+			if backend == nativeidentity.DirStorageBackend {
+				w.Header().Set(nativeidentity.OwnerEpochHeader, fixtureIncarnation)
+				w.Header().Set(nativeidentity.OwnerEpochScopeHeader, fixtureScope)
+			}
 			_ = json.NewEncoder(w).Encode(desc)
 			return
 		}
@@ -238,7 +257,7 @@ func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
 		NativeOrigin:        nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + domain)),
 		NativeScope:         nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + domain + "\x00default")),
 		NativeServerName:    "tier1-host-a",
-		NativeServerVersion: "6.0.4",
+		NativeServerVersion: policySpec.ServerVersion,
 	}
 	f.lifecycleOwner = jobobserver.Owner{Policy: policy, Connection: nativeidentity.Configuration{
 		Endpoint: ownerSrv.URL, TLS: ownerCliTLS, DomainID: domain, PolicyDigest: policy.Digest(),
@@ -249,10 +268,12 @@ func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	obsDesc, err := nativeidentity.Observe(ctx, nativeidentity.Configuration{
-		Endpoint: ownerSrv.URL, TLS: ownerCliTLS, DomainID: domain, PolicyDigest: policy.Digest(),
-		OwnerServerLeaf: desc.OwnerServerLeaf, OwnerClientLeaf: desc.OwnerClientLeaf,
-	})
+	ownerRead := f.lifecycleOwner.Connection
+	ownerRead.StorageBackend = backend
+	if backend == "" {
+		ownerRead.ExpectedOwnerEpoch, ownerRead.ExpectedOwnerScope = "", ""
+	}
+	obsDesc, err := nativeidentity.Observe(ctx, ownerRead)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,12 +364,7 @@ func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
 	}, obsA, map[int64]nativeapi.Policy{domainBinding.Sequence: policy}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.RegisterBrokerPoolProfile(ctx, admission.BrokerPoolProfileRequest{
-		SourceIdentity: obsB.SourceIdentity(), SizeProfile: "small", Authority: f.authB, Execution: f.execImg,
-	}, obsB, map[int64]nativeapi.Policy{domainBinding.Sequence: policy}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.ReplaceBrokerPolicy(ctx, admission.BrokerPolicy{
+	brokerPolicy := admission.BrokerPolicy{
 		Repositories: []admission.BrokerRepositoryPolicy{
 			{ID: f.repoA, Weight: 1, MaxRunners: 2, Pools: []admission.BrokerPoolPolicy{{ID: f.poolA, MaxRunners: 2}}},
 			{ID: f.repoB, Weight: 1, MaxRunners: 2, Pools: []admission.BrokerPoolPolicy{{ID: f.poolB, MaxRunners: 2}}},
@@ -358,7 +374,22 @@ func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
 			Hosts: []string{"host-a"}, Repositories: []string{f.repoA, f.repoB}, Pools: []string{},
 			Limit: admission.Resources{CPU: 2000, RAM: 2048, Runners: 1},
 		}},
-	}); err != nil {
+	}
+	scopes := []admission.Tier1ScopePin{
+		{GroupID: f.groupID, RepositoryID: f.repoA, PoolID: f.poolA, Host: "host-a", Authority: f.authA, StorageBackend: backend},
+	}
+	if backend == "" {
+		if _, err := store.RegisterBrokerPoolProfile(ctx, admission.BrokerPoolProfileRequest{
+			SourceIdentity: obsB.SourceIdentity(), SizeProfile: "small", Authority: f.authB, Execution: f.execImg,
+		}, obsB, map[int64]nativeapi.Policy{domainBinding.Sequence: policy}); err != nil {
+			t.Fatal(err)
+		}
+		scopes = append(scopes, admission.Tier1ScopePin{GroupID: f.groupID, RepositoryID: f.repoB, PoolID: f.poolB, Host: "host-a", Authority: f.authB})
+	} else {
+		brokerPolicy.Repositories = brokerPolicy.Repositories[:1]
+		brokerPolicy.Groups[0].Repositories = []string{f.repoA}
+	}
+	if err := store.ReplaceBrokerPolicy(ctx, brokerPolicy); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
@@ -381,16 +412,16 @@ func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
 			DomainID: domain, PolicyDigest: policy.Digest(),
 			OwnerClientLeaf: desc.OwnerClientLeaf, OwnerServerLeaf: desc.OwnerServerLeaf,
 		}},
-		Scopes: []admission.Tier1ScopePin{
-			{GroupID: f.groupID, RepositoryID: f.repoA, PoolID: f.poolA, Host: "host-a", Authority: f.authA},
-			{GroupID: f.groupID, RepositoryID: f.repoB, PoolID: f.poolB, Host: "host-a", Authority: f.authB},
-		},
+		Scopes:          scopes,
 		QualificationID: strings.Repeat("9", 64),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	f.attachStock = func(t *testing.T, srv *Server) {
 		t.Helper()
+		if backend == nativeidentity.DirStorageBackend {
+			return
+		}
 		pools := map[string]gateway.NativeStockPool{}
 		for _, pool := range []string{f.poolA, f.poolB} {
 			source := stockidentity.Configuration{Endpoint: stockSrv.URL, Provider: "stock", Pool: pool, TLS: stockTrust, ManagedServerKeyPin: sourcePin, ManagedControllerID: f.controllerID}

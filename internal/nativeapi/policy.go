@@ -7,11 +7,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
 	"reflect"
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
 )
 
 var ErrPolicy = errors.New("native policy refused")
@@ -22,7 +24,7 @@ const ProtectedPolicyVersion = "garm-native-policy/v3"
 const EgressPolicyVersion = "garm-native-policy/v4"
 const PartitionPolicyVersion = "garm-native-policy/v5"
 const NativeVersion = "6.0.4"
-const GuardedDirNativeVersion = "7.0.2"
+const GuardedDirNativeVersion = nativeidentity.DirIncusVersion
 const GuardedDirPolicyVersion = "garm-native-dir-policy/v1"
 
 type PolicySpec struct {

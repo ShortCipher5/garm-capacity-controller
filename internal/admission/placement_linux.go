@@ -140,6 +140,15 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 	if request.Key != executionKey(request.Execution, request.Pool) || !bindingName(request.Execution.Controller) || !bindingName(request.Execution.Name) || !bindingName(request.Pool) {
 		return deny("placement_denied_identity", ErrExecutionPlan)
 	}
+	if len(guards) == 0 && s.ActiveTier1WriterBound() && s.writerAuthorityID != "" {
+		act, _, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, false)
+		if err != nil {
+			return ExecutionPlan{}, nil, err
+		}
+		if act.Spec.GuardsDirPool(request.Pool) {
+			return deny("placement_denied_guarded_dir_scope", ErrGuardedDirLifecycle)
+		}
+	}
 	if _, err := cancellationRecord(tx, request.Key); err == nil {
 		return deny("placement_denied_cancelled", ErrCancelled)
 	} else if !errors.Is(err, sql.ErrNoRows) {

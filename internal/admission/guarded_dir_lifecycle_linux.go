@@ -95,6 +95,11 @@ func initGuardedDirCatalog(tx *sql.Tx) error {
 	return nil
 }
 
+// MatchesActivation ties the protected dir route to the sealed writer activation.
+func (pin GuardedDirRoute) MatchesActivation(act Tier1ActivationRecord) bool {
+	return guardedDirRouteMatches(act, pin, "", nil)
+}
+
 func guardedDirRouteMatches(act Tier1ActivationRecord, pin GuardedDirRoute, ownerLeaf string, stock *StockProviderAuthority) bool {
 	a := pin.Allocation
 	if !pin.Valid() || a.Controller != act.Spec.ControllerID {
@@ -104,7 +109,8 @@ func guardedDirRouteMatches(act Tier1ActivationRecord, pin GuardedDirRoute, owne
 		return p.Host == a.Host && p.DomainID == a.DomainID && p.PolicyDigest == a.PolicyDigest &&
 			(ownerLeaf == "" || ownerLeaf == p.OwnerClientLeaf)
 	}) && slices.ContainsFunc(act.Spec.Scopes, func(sc Tier1ScopePin) bool {
-		return sc.PoolID == a.GARMPoolID && sc.Host == a.Host && sc.GroupID == a.GroupID && sc.RepositoryID == a.RepositoryID &&
+		return sc.StorageBackend == nativeidentity.DirStorageBackend && sc.PoolID == a.GARMPoolID && sc.Host == a.Host &&
+			sc.GroupID == a.GroupID && sc.RepositoryID == a.RepositoryID &&
 			(stock == nil || sc.Authority == *stock)
 	})
 }
