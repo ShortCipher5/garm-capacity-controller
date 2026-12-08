@@ -547,7 +547,7 @@ export function BridgePackage({target, plan, refusalCode, busy, blocked, status,
         {current.effectSummary.closurePackages?.length>0&&<><dt>Ordered package closure</dt><dd><code>{current.effectSummary.closurePackages.join(", ")}</code></dd></>}
         <dt>Frozen payload scope</dt><dd>{current.effectSummary.files} file(s), {current.effectSummary.dirs} directorie(s), {current.effectSummary.symlinks} symlink(s), {current.effectSummary.conffiles} conffile(s), {current.effectSummary.dependencies} declared dependency clause(s).</dd>
         <dt>Confined execution checks</dt><dd>{current.effectSummary.confinedScripts?.length>0||current.effectSummary.confinedTriggers?.length>0
-          ? <>Reviewed effects for <code>{[...current.effectSummary.confinedScripts,...current.effectSummary.confinedTriggers].join(", ")}</code>. The worker rechecks the pinned tools, live dpkg prestate, diversions, and triggers under held locks.</>
+          ? <>Reviewed effects for <code>{[...current.effectSummary.confinedScripts,...current.effectSummary.confinedTriggers].join(", ")}</code>, with zero unpinned scripts. The worker rechecks the pinned tools, live dpkg prestate, diversions, and triggers under held locks.</>
           : "Zero maintainer scripts, zero service actions, and zero explicit triggers verified in archive; live dpkg prestate, locks, diversions, and file triggers are rechecked under held locks before any write."}</dd>
       </dl>}
       <label><input type="checkbox" checked={approved} disabled={busy} onChange={e=>onApprove(e.target.checked)}/> I approve this reviewed bridge package change on the pinned target.</label>
