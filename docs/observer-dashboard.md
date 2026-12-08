@@ -81,6 +81,6 @@ counter describes bytes available to a runner, allocation custody, hard quotas,
 admission, or scaling. The patch does not install a credential, alter any
 Incus authorization, or enable a deployment.
 
-For interpretation of missing readings and safe CI slowdown triage, see
-[host pressure operator triage](host-pressure-triage.md). The installed
-observer CLI does not enable the pressure panel or history.
+Use the [host pressure operator guide](host-pressure-triage.md) to read
+missing and stale observations, compare a CI slowdown with the correct
+sample window, and check the authority for any placement action.

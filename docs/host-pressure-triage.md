@@ -8,14 +8,15 @@ not establish that a CI job is stalled.
 
 ## What the pressure panel means
 
-The installed observer CLI does not enable the host-pressure collector or
-history. The lab adapters use separately authenticated host reviews and an
-exact fixed-command sampler. A missing panel is not a health check: the
-capability can be off, the source can be unconfigured, or the authenticated
-view can be unavailable. Do not use a different credential or exposed route
-to make the panel appear.
+The observer starts with host-pressure collection and history disabled.
+The optional installed route requires a separately commissioned signed
+collector and exact host and assignment bindings. Use the configured
+authenticated dashboard and review the current
+[installed qualification handoff](tier3-observer-installed-qualification.md).
 
-When exercising the current-only panel in an approved lab:
+The current panel reports the enrolled source and its observation time in
+UTC when evidence is within its approved window. An absent panel calls
+for checking feature configuration and read authority.
 
 | State | What it means | What to do |
 | --- | --- | --- |
