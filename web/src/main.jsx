@@ -14,6 +14,9 @@ import { ReadSession, SessionEnded } from "./client.js";
 import "./style.css";
 import { OnboardingPreflight } from "./onboarding.jsx";
 import { GarmManagement } from "./garm-management.jsx";
+import { ScalingLimitsSummary } from "./scaling-limits.jsx";
+import { RepositoryCatalog } from "./repository-catalog.jsx";
+import { repositoryCatalogNavigationAvailable } from "./repository-catalog-client.js";
 import { filterHosts } from "./host-filter.js";
 import { poolPlacementSummary } from "./pool-placement.js";
 import { AuditEvents } from "./audit-events.jsx";
@@ -73,7 +76,7 @@ function CapacityWarnings({ data }) {
     </div>
   );
 }
-export function Dashboard({ data, busy, refresh, disconnect, readGarm, readOnboarding, readEntityInventory, readProfiles, readMix, readUsage, readBrokerPolicy, readCapacityStates, readPoolMappings, readAllocatorStatus, readDemandObserverStatus, readAllocatorPlan, readOverheadRefresh, readNativeEnrollment, readRetirementStatus, ciHealthAvailable, readCIHealth, ciHealthSizingAvailable, readCISizing, stockApplyAvailable, readStockApply }) {
+export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readScalingSummary, readRepositoryCatalog, readOnboarding, readHostLifecycle, readEntityInventory, readProfiles, readMix, readUsage, readBrokerPolicy, readCapacityStates, readPoolMappings, readAllocatorStatus, readDemandObserverStatus, readAllocatorPlan, readOverheadRefresh, readNativeEnrollment, readRetirementStatus, ciHealthAvailable, readCIHealth, ciHealthSizingAvailable, readCISizing }) {
   const entityReaders = useMemo(() => typeof readEntityInventory === "function" ? createEntityInventoryReader(readEntityInventory) : {}, [readEntityInventory]);
   const [hostFilter, setHostFilter] = useState("all");
   const visibleHosts = filterHosts(data.hosts, hostFilter);
@@ -81,7 +84,7 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readOnboa
   // do not probe the optional route when the marker is absent.
   const showCIHealth = ciHealthNavigationAvailable(ciHealthAvailable, readCIHealth);
   const showCISizing = ciSizingNavigationAvailable(ciHealthSizingAvailable, readCISizing);
-  const showStockApply = stockApplyAvailable === true && typeof readStockApply === "function";
+  const showRepositoryCatalog = repositoryCatalogNavigationAvailable(data.repository_catalog_available, readRepositoryCatalog);
   return (
     <MixPrefillProvider>
       <aside className="sidebar">
@@ -100,6 +103,7 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readOnboa
             {label}
           </a>
         ))}
+        {showRepositoryCatalog && <a className="nav" href="#github-repository-catalog">Repository catalog</a>}
         {showCIHealth && <a className="nav" href="#ci-health">CI Health</a>}
         {showCISizing && <a className="nav" href="#ci-health-sizing">Runner sizing</a>}
         <div className="sidebar-bottom">
@@ -152,7 +156,9 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readOnboa
         {showCIHealth && <CIHealthPanel enabled={ciHealthAvailable} read={readCIHealth} />}
         {showCISizing && <CISizingPanel enabled={ciHealthSizingAvailable} read={readCISizing} />}
         <Lifecycle data={data} readRetirementStatus={readRetirementStatus} />
-        {data.garm_management_available && <GarmManagement read={readGarm} {...entityReaders} />}
+        {data.garm_management_available && <GarmManagement read={readGarm} readRepositoryPreactivation={readRepositoryPreactivation} readDisabledPoolStage={readDisabledPoolStage} readRepositoryLifecycle={readRepositoryLifecycle} stockRepositoryID={data.stock_repository_handoff_id} {...entityReaders} />}
+        {typeof readScalingSummary === "function" && <ScalingLimitsSummary read={readScalingSummary} />}
+        {showRepositoryCatalog && <RepositoryCatalog read={readRepositoryCatalog} />}
         {data.onboarding_preflight_available && <OnboardingPreflight read={readOnboarding} />}
         <div className="metrics">
           <Usage allocation={data.global} metric />
@@ -270,11 +276,11 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readOnboa
           </div>
           <PoolMappings readMappings={readPoolMappings} readProfiles={readProfiles} />
         </section>
-        <Servers data={data} readOnboarding={readOnboarding} readUsage={readUsage} refresh={refresh} readOverheadRefresh={readOverheadRefresh} readNativeEnrollment={readNativeEnrollment} />
+        <Servers data={data} readOnboarding={readOnboarding} readUsage={readUsage} readHostLifecycle={readHostLifecycle} refresh={refresh} readOverheadRefresh={readOverheadRefresh} readNativeEnrollment={readNativeEnrollment} />
         <Profiles managementEnabled={data.management_enabled === true} readProfiles={readProfiles} readMix={readMix} hosts={data.hosts} />
         <DemandObserverStatus read={readDemandObserverStatus} />
         <BrokerPolicy readPolicy={readBrokerPolicy} readPlan={readAllocatorPlan} />
-        <StockApplyControllerView {...(showStockApply ? { read: readStockApply } : {})} />
+        <StockApplyControllerView />
         <div className="bottom-grid">
           <CapacityStates read={readCapacityStates} />
           <AuditEvents events={data.events} />
@@ -308,7 +314,6 @@ export function App() {
   const readDemandObserverStatus=useCallback(async(options)=>{try{return await session.current.demandObserverStatusSnapshot(options);}catch(error){if(error instanceof SessionEnded&&error.message){disconnect();setError(error.message);}throw error;}},[disconnect]);
   const readAllocatorStatus=useCallback(async(options)=>{try{return await session.current.allocatorStatusSnapshot(options);}catch(error){if(error instanceof SessionEnded&&error.message){disconnect();setError(error.message);}throw error;}},[disconnect]);
   const readRetirementStatus=useCallback(async(options)=>{try{return await session.current.nativeRetirementStatusSnapshot(options);}catch(error){if(error instanceof SessionEnded&&error.message){disconnect();setError(error.message);}throw error;}},[disconnect]);
-  const readStockApply=useCallback(async(options)=>{try{return await session.current.stockApplySnapshot(options);}catch(error){if(error instanceof SessionEnded&&error.message){disconnect();setError(error.message);}throw error;}},[disconnect]);
   const readCIHealth = useCallback(async (options) => {
     try {
       return options?.jobLink
@@ -356,6 +361,17 @@ export function App() {
       if (request === generation.current) setBusy(false);
     }
   }
+  if (data?.mode === "ci-health-only") {
+    return (
+      <>
+        <aside className="sidebar"><Brand /><a className="nav" href="#ci-health">CI Health</a></aside>
+        <main>
+          <div className="topline"><span>Workflow resource history</span><button className="quiet" onClick={disconnect}>Disconnect</button></div>
+          <CIHealthPanel enabled={true} read={readCIHealth} />
+        </main>
+      </>
+    );
+  }
   if (data)
     return (
       <Dashboard
@@ -363,8 +379,6 @@ export function App() {
         readAllocatorStatus={readAllocatorStatus}
         readDemandObserverStatus={readDemandObserverStatus}
         readRetirementStatus={readRetirementStatus}
-        stockApplyAvailable={data.stock_apply_available === true}
-        readStockApply={readStockApply}
         ciHealthAvailable={data.ci_health_available === true}
         readCIHealth={readCIHealth}
         ciHealthSizingAvailable={data.ci_health_sizing_available === true}
@@ -403,6 +417,30 @@ export function App() {
           catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
         }}
         readUsage={readUsage}
+        readRepositoryCatalog={async (options) => {
+          try { return await session.current.repositoryCatalogSnapshot(options); }
+          catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
+        }}
+        readRepositoryPreactivation={async (options) => {
+          try { return await session.current.repositoryPreactivationSnapshot(options); }
+          catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
+        }}
+        readDisabledPoolStage={async (options) => {
+          try { return await session.current.disabledPoolStageSnapshot(options); }
+          catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
+        }}
+        readHostLifecycle={async (hostID, options) => {
+          try { return await session.current.hostLifecycle(hostID, options); }
+          catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
+        }}
+        readRepositoryLifecycle={async (repositoryID, options) => {
+          try { return await session.current.repositoryLifecycle(repositoryID, options); }
+          catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
+        }}
+        readScalingSummary={async (options) => {
+          try { return await session.current.scalingSummary(options); }
+          catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }
+        }}
         readGarm={async () => {
           try { return await session.current.garmSnapshot(); }
           catch (error) { if (error instanceof SessionEnded && error.message) { disconnect(); setError(error.message); } throw error; }

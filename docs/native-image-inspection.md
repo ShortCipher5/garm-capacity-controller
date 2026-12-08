@@ -23,3 +23,27 @@ qualification of those dependencies. Neither this inspection nor preparation
 opens the unconditional owner/runtime activation guards. Image transfer requires
 a separately reviewed bounded protocol; do not add it to the existing 512 MiB
 flat preparation stream or treat a prepared unit as deployable.
+
+## Check a staged source tree before building
+
+```sh
+capacity-native-image --check-source --source=/protected/staged-runtime \
+  --manifest=/protected/reviewed/manifest.json \
+  --expected-manifest-sha256="$reviewed_manifest_sha256"
+```
+
+Set `reviewed_manifest_sha256` to the lowercase SHA-256 from independent
+review and supply the exact canonical manifest bytes. A digest computed only
+from the candidate does not establish approval. Do not combine this mode with
+any build-only or completed-image flags, including `--expected-image-sha256`.
+Keep the source tree and manifest under trusted root-owned paths that are not
+writable by group or others, and keep the staged tree quiescent for the check.
+
+The check compares listed source paths, regular-file hashes and declared link
+targets, and checks the manifest's static ELF dependency and symbol-version
+constraints. It rejects mounted subtrees and unsafe file metadata. This is not
+an exact on-disk permission-bit comparison: the builder normalizes file modes.
+It creates no artifact, never mounts or runs the source, and does not establish
+vendor provenance, dynamic dependencies outside the ELF checks, boot or host
+qualification, or permission to activate. It is a point-in-time check, not
+immutable custody of the source tree.

@@ -208,3 +208,68 @@ for (const stop of ["caller abort", "disconnect"]) {
     await rejected;
   });
 }
+
+const catalogPath = "/admin/api/v1/github-repository-catalog";
+const repoA = { id: "9223372036854775807", owner_id: "12", owner: "approved", name: "fixture" };
+const catalogJSON = (data) => new Response(JSON.stringify(data), {headers: {"Content-Type": "application/json"}});
+test("repository catalog is explicit, read only, and preserves exact decimal IDs", async () => {
+  const calls = [];
+  let visible = false;
+  const session = new ReadSession(async (url, options) => {
+    calls.push([url, options]);
+    if (url === "/admin/api/v1/overview") return catalogJSON({...overview, repository_catalog_available: visible});
+    if (url === catalogPath) return catalogJSON({registration_available:false, repositories:[repoA]});
+    if (url === catalogPath + "/" + repoA.id) return catalogJSON({registration_available:false, repository:repoA, archived:false, disabled:true});
+    assert.fail("unexpected route");
+  });
+  await session.connect(token);
+  await assert.rejects(session.repositoryCatalogSnapshot(), SessionEnded);
+  assert.equal(calls.length, 1);
+  visible = true;
+  await session.refresh();
+  await assert.rejects(session.repositoryCatalogSnapshot({id: Number(repoA.id)}));
+  await assert.rejects(session.repositoryCatalogSnapshot({id:"9223372036854775808"}));
+  assert.equal(calls.length, 2);
+  assert.deepEqual(await session.repositoryCatalogSnapshot(), {registration_available:false,repositories:[repoA]});
+  assert.equal((await session.repositoryCatalogSnapshot({id:repoA.id})).repository.id, repoA.id);
+  for (const [_, opts] of calls.slice(2)) {
+    assert.equal(opts.method, "GET");
+    assert.equal(opts.headers.Authorization, `Bearer ${token}`);
+    assert.equal(opts.credentials, "omit");
+    assert.equal(opts.redirect, "error");
+    assert.equal(opts.cache, "no-store");
+  }
+});
+
+test("repository catalog rejects mutation claims, wrong identity, and oversize responses", async () => {
+  const cases = [
+    [undefined, catalogJSON({registration_available:true, repositories:[repoA]})],
+    [undefined, catalogJSON({registration_available:false, repositories:[{...repoA,token:"synthetic"}]})],
+    [repoA.id, catalogJSON({registration_available:false, repository:{...repoA,id:"1"}, archived:false, disabled:false})],
+    [undefined, new Response(" ".repeat(400 << 10), {headers: {"Content-Type": "application/json"}})],
+  ];
+  for (const [id, res] of cases) {
+    const session = new ReadSession(async (url) => url === "/admin/api/v1/overview"
+      ? catalogJSON({...overview, repository_catalog_available:true}) : res);
+    await session.connect(token);
+    await assert.rejects(session.repositoryCatalogSnapshot({id}), /Repository catalog unavailable/);
+  }
+});
+
+test("repository catalog discards late requests when the authenticated scope is refreshed away", async () => {
+  let visible = true, respond, inFlight;
+  const session = new ReadSession(async (url, opts) => {
+    if (url === "/admin/api/v1/overview") return catalogJSON({...overview, repository_catalog_available:visible});
+    inFlight = opts.signal;
+    return new Promise((resolve) => { respond = resolve; });
+  });
+  await session.connect(token);
+  const read = session.repositoryCatalogSnapshot();
+  const stale = assert.rejects(read, SessionEnded);
+  visible = false;
+  await session.refresh();
+  assert.equal(inFlight.aborted, true);
+  respond(catalogJSON({registration_available:false,repositories:[repoA]}));
+  await stale;
+  await assert.rejects(session.repositoryCatalogSnapshot(), SessionEnded);
+});

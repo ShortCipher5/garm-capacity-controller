@@ -2,7 +2,6 @@ package brokerinput
 
 import (
 	"context"
-	"crypto/sha256"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
@@ -15,6 +14,8 @@ import (
 // Stock reads are non-atomic; exact source, ownership and ledger revision are
 // checked, and the capture interval is explicit rather than called a live total.
 type ReadPlan struct {
+	pressureRevision advisoryPressureRevision
+
 	StockIdlePreview         *StockIdlePreview         `json:"stock_idle_preview,omitempty"`
 	StockIdleDecisionPreview *StockIdleDecisionPreview `json:"stock_idle_decision_preview,omitempty"`
 	Source                   string                    `json:"source"`
@@ -56,6 +57,7 @@ type planReader struct {
 	source              *garmapi.DemandClient
 	opt                 capacitybroker.Options
 	pressure            bool
+	pressureHold        *advisoryHoldSource
 	stockIdlePreview    bool
 	idleHistory         stockIdleHistory
 	idleDecisionHistory stockIdleDecisionHistory
@@ -63,10 +65,6 @@ type planReader struct {
 	scalingHistory      scalingPreviewHistory
 	maximumBatchHistory stockMaximumBatchHistory
 	allocatorProposal   bool
-	// stockApplyGate optionally vetoes new stock maximum proposals while the
-	// exact reviewed scope is paused or holds an unresolved operation. It is
-	// read-only and never enables a write.
-	stockApplyGate StockApplyGate
 }
 
 func (s *Service) ReadPlan(ctx context.Context) (ReadPlan, error) {
@@ -135,9 +133,16 @@ func (p *planReader) read(ctx context.Context) (_ ReadPlan, resultErr error) {
 	baseline := plan
 	var pressure []PressureStatus
 	var blocked map[string]bool
+	var holdRevision advisoryPressureRevision
 	if err == nil && p.pressure {
 		pressure, blocked, err = p.readPressure(ctx, state, opt.Now)
 		if err == nil {
+			if p.pressureHold != nil {
+				holdRevision, err = p.pressureHold.veto(ctx, snapshot, blocked)
+				if err != nil {
+					return ReadPlan{}, unavailable("snapshot_changed_or_expired", capacitybroker.ErrSnapshot)
+				}
+			}
 			plan, err = advisoryStock(snapshot, state.Policy, observed, opt, blocked)
 		}
 	}
@@ -161,11 +166,12 @@ func (p *planReader) read(ctx context.Context) (_ ReadPlan, resultErr error) {
 		}
 	}
 	now, current := p.currentCapture(ctx, state, observed, identity, opt.MaxAge)
-	if !current {
+	if !current || (p.pressureHold != nil && !advisoryPressureCurrent(ctx, p.pressureHold, holdRevision)) {
 		return ReadPlan{}, unavailable("snapshot_changed_or_expired", capacitybroker.ErrSnapshot)
 	}
 	result := projectReadPlan(state, observed, plan, now, opt.MaxAge)
 	result.Pressure = pressure
+	result.pressureRevision = holdRevision
 	if p.pressure {
 		result.ExpiresAt = pressureVetoExpiry(result.ExpiresAt, pressure)
 		// Net additional proposals withheld compared with the same snapshot without
@@ -185,10 +191,6 @@ func (p *planReader) read(ctx context.Context) (_ ReadPlan, resultErr error) {
 	if p.stockMaximumPreview {
 		result.StockMaximumPreview = p.scalingHistory.accept(scale, scaleErr, now, result.ExpiresAt)
 		result.StockMaximumBatchPreview = p.maximumBatchHistory.accept(scale, scaleErr, now, result.ExpiresAt)
-		if veto := p.stockApplyVeto(ctx, scale, scaleErr, opt.Now); veto != "" {
-			result.StockMaximumPreview = vetoStockMaximumPreview(result.StockMaximumPreview, veto)
-			result.StockMaximumBatchPreview = vetoStockMaximumPreview(result.StockMaximumBatchPreview, veto)
-		}
 	}
 	if p.stockIdlePreview {
 		result.StockIdlePreview = p.idleHistory.accept(idleSamples, idleErr, now, result.ExpiresAt)
@@ -211,18 +213,6 @@ func (p *planReader) finalizeEnrollmentFailure(ctx context.Context, err error, s
 		}
 	}
 	return unavailable("enrollment_or_evidence_unavailable", capacitybroker.ErrSnapshot)
-}
-
-// stockApplyVeto consults the durable admission verdict for the sampled
-// review scope. It runs only when the sample itself is valid, because only
-// then can the preview propose new work; the gate fails closed, so any
-// verdict error vetoes the proposals. A sample error keeps its existing
-// explanation and is never reclassified here.
-func (p *planReader) stockApplyVeto(ctx context.Context, sample scalingPreviewSample, sampleErr error, now time.Time) string {
-	if p.stockApplyGate == nil || sampleErr != nil || sample.scope == ([sha256.Size]byte{}) {
-		return ""
-	}
-	return stockApplyVetoReason(p.stockApplyGate.AdmitScopeWork(ctx, sample.scope, now))
 }
 
 // Recheck the captured ledger revision before reporting either a result or a

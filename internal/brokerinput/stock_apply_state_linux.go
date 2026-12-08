@@ -119,7 +119,6 @@ const (
 type stockApplyJournal struct {
 	db      *sql.DB
 	lineage string
-	path    string
 }
 
 // InitializeStockApplyJournal creates a NEW owner-private journal exactly
@@ -256,7 +255,7 @@ func openStockApplyFile(absolute, expected string, initialize bool) (*stockApply
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	j := &stockApplyJournal{db: db, lineage: expected, path: absolute}
+	j := &stockApplyJournal{db: db, lineage: expected}
 	err = j.transaction(context.Background(), func(tx *sql.Tx) error {
 		var mode string
 		var synchronous, foreignKeys int
@@ -299,55 +298,6 @@ func openStockApplyFile(absolute, expected string, initialize bool) (*stockApply
 }
 
 func (j *stockApplyJournal) Close() error { return j.db.Close() }
-
-// readTransaction opens a separate PHYSICALLY read-only SQLite connection and
-// runs one deferred read-only snapshot against it. In WAL mode such readers
-// never take the writer lock, so operator observation and the advisory veto
-// keep answering while the recovery tooling holds a BEGIN IMMEDIATE write
-// transaction on this same journal; the shared writer connection, its
-// immediate locking and every mutating method are unchanged. The snapshot
-// re-verifies lineage before reading and can never commit a change.
-func (j *stockApplyJournal) readTransaction(ctx context.Context, read func(*sql.Tx) error) error {
-	if j == nil || j.path == "" {
-		return ErrStockApplyJournal
-	}
-	info, err := os.Lstat(j.path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-		return ErrStockApplyJournal
-	}
-	location := url.URL{Scheme: "file", Path: j.path}
-	query := url.Values{"mode": {"ro"}, "_busy_timeout": {"2000"}, "_foreign_keys": {"on"}, "_query_only": {"true"}, "_txlock": {"deferred"}}
-	location.RawQuery = query.Encode()
-	db, err := sql.Open("sqlite3", location.String())
-	if err != nil {
-		return ErrStockApplyJournal
-	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return ErrStockApplyJournal
-	}
-	defer tx.Rollback()
-	var queryOnly, application, version int
-	var observed string
-	if tx.QueryRow("PRAGMA query_only").Scan(&queryOnly) != nil ||
-		tx.QueryRow("PRAGMA application_id").Scan(&application) != nil ||
-		tx.QueryRow("PRAGMA user_version").Scan(&version) != nil ||
-		tx.QueryRow("SELECT lineage FROM stock_apply_identity WHERE id=1").Scan(&observed) != nil {
-		return ErrStockApplyJournal
-	}
-	if queryOnly != 1 || application != stockApplyApplicationID || version != 1 || observed != j.lineage {
-		return ErrStockApplyJournal
-	}
-	if err := read(tx); err != nil {
-		return err
-	}
-	// A read-only rollback releases the snapshot; it cannot commit operation
-	// changes, so a deferred read never retroactively becomes a write.
-	return tx.Rollback()
-}
 
 func (j *stockApplyJournal) transaction(ctx context.Context, fn func(*sql.Tx) error) error {
 	tx, err := j.db.BeginTx(ctx, nil)
@@ -543,7 +493,7 @@ func loadStockApplyScope(tx *sql.Tx, scope string, includeProven bool) (stockApp
 
 func (j *stockApplyJournal) scopeSnapshot(ctx context.Context, key string, includeProven bool) (stockApplyScopeState, error) {
 	var state stockApplyScopeState
-	err := j.readTransaction(ctx, func(tx *sql.Tx) error {
+	err := j.transaction(ctx, func(tx *sql.Tx) error {
 		var err error
 		state, err = loadStockApplyScope(tx, key, includeProven)
 		return err

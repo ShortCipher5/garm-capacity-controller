@@ -89,3 +89,93 @@ No-secret component tests can run in ordinary GitHub Actions:
 ```sh
 python3 -B -m unittest discover -s deploy/runtime/trusted-job-recovery -p 'test_*.py' -v
 ```
+
+## Offline comparison: did both competing repositories actually finish?
+
+The original observer accepts a waiting job that has merely started. Use
+`check_turnover.py` as a separate, credential-free check when judging the
+*completed two-repository* P0.4 scenario. It reads two bounded local files and
+does not query GitHub, mutate a ledger, operate an instance, or approve rollout.
+
+Prepare one `two-repository-turnover-v1` JSON object with exactly these fields:
+
+- `schema`, `waiting_policy` (the existing, independently reviewed policy above),
+  and `retiring_binding`. The latter has `repo`, `repo_id`, `run_id`, `attempt`,
+  `job_id`, `run_head_sha`, `expected_runner_id`, `scope_digest`, and
+  `retired_reservation_digest`. Obtain the original job/runner-to-reservation
+  binding from the independently reviewed provider/GARM evidence, **not** by
+  copying the GitHub response. It must name the very reservation in the
+  separate waiting-job receipt. The two registrations and repositories differ.
+- `waiting_initial`, `retiring_final` and `waiting_final`. Each is a snapshot
+  with exactly `observed_at` (UTC), `run` (response from the exact attempt GET)
+  and `attempt_jobs` (complete, unpaginated attempt jobs GET as above). Collect
+  `waiting_initial` while the second job is still queued and unassigned; do not
+  reconstruct it from its final record. Capture both final records only after
+  their jobs complete. Independently preserve capture times and provenance.
+  Use integer IDs without precision loss. The full bundle is limited to 2 MiB.
+  Private observations need not be uploaded or published.
+
+For this trial, queue/blockage must occur while the retiring job is executing.
+Its successful completion precedes independently verified release. The
+original blocked job must then start strictly after release, within its declared
+window, on the identified replacement registration, and finish successfully.
+Ambiguous ordering is not a pass. Review and hash the final bundle independently
+of the machine making the captures; a post-run digest does not prove a trial
+was declared before the run. Supply the separately pinned v1 receipt unchanged:
+
+```sh
+python3 -B deploy/runtime/trusted-job-recovery/check_turnover.py \
+  --bundle "$REVIEWED_CAPTURE" --receipt "$REVIEWED_RETIREMENT_RECEIPT" \
+  --reviewed-bundle-sha256 "$INDEPENDENT_CAPTURE_DIGEST"
+```
+
+An exit of zero means the *supplied records are consistent*, not that their
+producers are genuine, that the cap was independently enforced, or that a
+charge was safe to release. Record ledger conservation, lost-ACK/restart
+fencing, Incus teardown and installed artifact provenance separately. Never
+use this check as a write-enable or production gate by itself.
+
+
+### Offline fixed-pool cap-one canary
+
+This is a different check from the shared-slot turnover check above. It checks
+one repository, one reviewed workflow with one job per run, two distinct runs,
+and an observed contention interval. It does not run the jobs or authorize
+their dispatch. Use it only after separate approval of the exact isolated stock
+GARM v0.2.2 provider and dedicated Incus v7.0.2 project/operator scope. One
+reviewed unique `garm-cap-one-...` job label with `self-hosted` is required.
+The reviewed inputs are not automatically approved by hashing them.
+
+First check the independently reviewed sanitized v2/v4 project-plan capture:
+
+    capacity-incus-project-plan --fixed-cap-one "$approved_capture_sha256" < "$project_capture"
+
+Only the exact cap-one declaration with one planned pool/profile, equal
+project/profile CPU and RAM envelopes and reported zero allocated count/CPU/RAM
+passes. The v4 profile does not assess disk. The project-state body has no
+identity, and the capture is not proof that this is the installed effective
+profile or runtime source. Separately check the actual route/profile/owner and
+physical storage headroom before any separately authorized work.
+
+The closed `isolated-fixed-cap-one-trace/v1` object contains the independently
+reviewed scope and capture digests, exact stock and Incus versions, exact
+workflow ID and test label, review opening/expiry UTC (at most ten minutes),
+active and queued job identities, active-before/queued/active-after exact
+attempt snapshots with GitHub run creation timestamps inside the reviewed
+window and not later than their respective observations, and an in-bracket
+same-scope project sample with exactly one reported allocation correlated to
+the active registration. See the synthetic
+fixture in `test_cap_one.py` for exact fields. The pair of active observations
+brackets both samples within 20 seconds. A stale or noncontemporaneous capture
+fails, as do wrong scope, missing counts, different labels or B already assigned.
+
+Run promptly within the reviewed window, passing digests saved independently:
+
+    python3 check_cap_one.py --bundle "$trace" \
+      --reviewed-bundle-sha256 "$approved_trace_sha256" \
+      --reviewed-capture-sha256 "$approved_capture_sha256"
+
+The command only checks local evidence consistency. It cannot prove simultaneous
+reads or an independent producer, infer capacity from a queued job, assert
+exclusive custody, dispense release credit or prove rollout. Do not retry a
+failed live observation or remove charges to make this result pass.

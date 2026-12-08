@@ -50,6 +50,13 @@ test("invalid tokens never sent", async () => {
   for (const invalid of ["", " a".repeat(64), "A".repeat(64), token + "?"])
     assert.throws(() => session.connect(invalid));
 });
+test("accepts the scoped CI Health overview without a ledger snapshot", async () => {
+  const scoped = {mode: "ci-health-only", ci_health_available: true};
+  const session = new ReadSession(async () => ({ok: true, status: 200, json: async () => scoped}));
+  assert.deepEqual(await session.connect(token), scoped);
+  assert.throws(() => validateOverview({...scoped, ci_health_available: false}));
+  assert.throws(() => validateOverview({...scoped, hosts: []}));
+});
 test("all failures erase read token and cannot silently retry", async () => {
   for (const fetcher of [
     async () => ({ ok: false, status: 401 }),
@@ -226,4 +233,56 @@ test("charged capacity read is authenticated and disconnect discards a late resu
   assert.equal(signal.aborted,true);
   resolve({ok:true,status:200,json:async()=>({})});
   await assert.rejects(pending, SessionEnded);
+});
+
+test("scaling summary discards old authorization and response bodies", async () => {
+  let finishRequest;
+  let finishBody;
+  const session = new ReadSession((url, options) => {
+    if (url !== "/admin/api/v1/scaling-summary") return response();
+    if (options.headers.Authorization === `Bearer ${token}`) {
+      return new Promise(resolve => { finishRequest = resolve; });
+    }
+    return {ok: true, status: 200, json: () => new Promise(resolve => { finishBody = resolve; })};
+  });
+  await session.connect(token);
+  const old = session.scalingSummary();
+  await session.connect("b".repeat(64));
+  finishRequest({status: 401});
+  await assert.rejects(old, SessionEnded);
+  assert.deepEqual(await session.refresh(), view);
+
+  const pending = session.scalingSummary();
+  await Promise.resolve();
+  session.disconnect();
+  finishBody({private: true});
+  await assert.rejects(pending, SessionEnded);
+});
+
+test("repository lifecycle requires the exact repository and current read session", async () => {
+  const repo = "11111111-2222-4333-8444-555555555555";
+  let finishBody;
+  const session = new ReadSession(url => {
+    if (url === endpoint) return response();
+    assert.equal(url, `/admin/api/v1/garm/repository-lifecycle/${repo}`);
+    return {ok: true, status: 200, json: () => new Promise(resolve => { finishBody = resolve; })};
+  });
+  await session.connect(token);
+  const details = {repository_id: repo, policy_revision: 0, unlink_blockers: []};
+
+  const wrong = session.repositoryLifecycle(repo);
+  await Promise.resolve();
+  finishBody({...details, repository_id: "22222222-2222-4333-8444-555555555555"});
+  await assert.rejects(wrong, /Unexpected repository lifecycle response/);
+
+  const correct = session.repositoryLifecycle(repo);
+  await Promise.resolve();
+  finishBody(details);
+  assert.deepEqual(await correct, details);
+
+  const old = session.repositoryLifecycle(repo);
+  await Promise.resolve();
+  await session.connect("b".repeat(64));
+  finishBody(details);
+  await assert.rejects(old, SessionEnded);
 });

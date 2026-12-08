@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecontroller"
 	"log"
@@ -23,10 +24,13 @@ import (
 )
 
 type adminConfiguration struct {
-	IncusSetup                  *incusSetupConfiguration   `json:"incus_host_setup,omitempty"`
-	EnableIncusSetup            bool                       `json:"-"`
-	NativeAssets                *nativeAssetsConfiguration `json:"native_assets,omitempty"`
-	EnableNativeAssets          bool                       `json:"-"`
+	IncusSetup                  *incusSetupConfiguration              `json:"incus_host_setup,omitempty"`
+	EnableIncusSetup            bool                                  `json:"-"`
+	NativeAssets                *nativeAssetsConfiguration            `json:"native_assets,omitempty"`
+	EnableNativeAssets          bool                                  `json:"-"`
+	RepositoryIdentityReview    *demandobserver.RepositoryIdentityPin `json:"github_repository_review,omitempty"`
+	RepositoryCatalog           *repositoryCatalogConfiguration       `json:"github_repository_catalog,omitempty"`
+	EnableRepositoryCatalog     bool                                  `json:"-"`
 	demandObserverRuntime       *demandobserver.Service
 	nativeRetirementRuntime     *nativecontroller.RetirementService
 	jobObserverRuntime          *jobobserver.Service
@@ -41,9 +45,8 @@ type adminConfiguration struct {
 	EnableNativePreparation     bool                             `json:"-"`
 	BrokerProfileRecipesFile    string                           `json:"broker_profile_recipes_file,omitempty"`
 
-	allocatorRuntime                   *brokerinput.Service
+	allocatorRuntime                   adminview.AllocatorStatusSource
 	allocatorAdvisory                  *brokerinput.AdvisoryLoop
-	stockApplyRuntime                  adminview.StockApplyViewSource
 	Rotation                           *rotationConfiguration     `json:"inventory_key_rotation,omitempty"`
 	EnableRotation                     bool                       `json:"-"`
 	Firstboot                          *firstbootConfiguration    `json:"isolated_inventory_firstboot,omitempty"`
@@ -56,8 +59,12 @@ type adminConfiguration struct {
 	IncusOnboarding                    *onboardingConfiguration   `json:"incus_onboarding,omitempty"`
 	EnableExperimentalOnboardingProbes bool                       `json:"-"`
 	onboardingRuntime                  *onboarding.Manager
-	GarmManagement                     *garmManagementConfiguration `json:"garm_management,omitempty"`
-	EnableExperimentalGarmManagement   bool                         `json:"-"`
+	GarmManagement                     *garmManagementConfiguration  `json:"garm_management,omitempty"`
+	Tier2StockStage                    *tier2StockStageConfiguration `json:"guided_stock_pool_stage,omitempty"`
+	tier2StockStageRuntime             *tier2StockStageRuntime
+	Tier2RepoOrigin                    *tier2RepoOriginConfiguration `json:"guided_repository_origin,omitempty"`
+	tier2RepoOriginRuntime             *tier2RepoOriginRuntime
+	EnableExperimentalGarmManagement   bool `json:"-"`
 	garmRuntime                        adminview.GarmManager
 	EnableExperimentalManagement       bool                 `json:"-"`
 	Listen                             string               `json:"listen"`
@@ -78,19 +85,21 @@ func newAdminServerWithCIHealth(config *adminConfiguration, store *admission.SQL
 // Optional data sources are owned by a startup instance, not a shared/reused
 // Admin configuration. Neither attachment creates a worker or opens a route.
 type adminStartupSources struct {
-	ciHealth   *adminview.CIHealthSnapshot
-	runnerDisk adminview.RunnerDiskHealthSource
+	ciHealth                    *adminview.CIHealthSnapshot
+	runnerDisk                  adminview.RunnerDiskHealthSource
+	repositoryIdentity          *demandobserver.RepositoryIdentityReader
+	repositoryCatalogGatewayTLS *tls.Config
 }
 
 func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLiteStore, provision bool, sources adminStartupSources) (*http.Server, func(), error) {
 	noop := func() {}
 	if config == nil {
-		if sources.ciHealth != nil || sources.runnerDisk != nil {
+		if sources.ciHealth != nil || sources.runnerDisk != nil || sources.repositoryIdentity != nil || sources.repositoryCatalogGatewayTLS != nil {
 			return nil, noop, adminview.ErrConfiguration
 		}
 		return nil, noop, nil
 	}
-	if !nativeRegistrationModeAllowed(config) {
+	if _, ok := tier2StockStagePin(config); !ok || !validTier2RepoOriginConfig(config) || !nativeRegistrationModeAllowed(config) || !validGuidedDormantLinkage(config) {
 		return nil, noop, adminview.ErrConfiguration
 	}
 	host, _, err := net.SplitHostPort(config.Listen)
@@ -120,12 +129,23 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 		cleanup()
 		return nil, noop, err
 	}
+	catalog, err := buildRepositoryCatalog(config, credentials, sources.repositoryCatalogGatewayTLS)
+	if err != nil {
+		cleanup()
+		return nil, noop, err
+	}
+	if catalog != nil {
+		if err := handler.SetRepositoryCatalog(catalog, config.RepositoryCatalog.OwnerID); err != nil {
+			catalog.CloseIdleConnections()
+			cleanup()
+			return nil, noop, err
+		}
+		old := cleanup
+		cleanup = func() { catalog.CloseIdleConnections(); old() }
+	}
 	handler.SetAllocatorStatusSource(config.allocatorRuntime)
 	if config.allocatorAdvisory != nil {
 		handler.SetAllocatorPlanSource(config.allocatorAdvisory)
-	}
-	if config.stockApplyRuntime != nil {
-		handler.SetStockApplyViewSource(config.stockApplyRuntime)
 	}
 	if sources.ciHealth != nil {
 		if err := handler.SetCIHealthSnapshot(sources.ciHealth); err != nil {
@@ -136,10 +156,16 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 	if sources.runnerDisk != nil {
 		handler.SetRunnerDiskHealthSource(sources.runnerDisk)
 	}
+	if sources.repositoryIdentity != nil {
+		if err := handler.SetRepositoryIdentityReader(sources.repositoryIdentity); err != nil {
+			cleanup()
+			return nil, noop, err
+		}
+	}
 	handler.SetDemandObserver(config.demandObserverRuntime)
 	handler.SetJobObserver(config.jobObserverRuntime)
 	handler.SetNativeRetirement(config.nativeRetirementRuntime)
-	needsCredential := config.EnableExperimentalManagement || config.EnableExperimentalOnboardingProbes
+	needsCredential := config.EnableExperimentalManagement || config.EnableExperimentalOnboardingProbes || originalRegistrationRecoveryConfigured(config)
 	if needsCredential != (config.ManagementTokenFile != "") {
 		cleanup()
 		return nil, noop, adminview.ErrConfiguration
@@ -209,6 +235,12 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 			cleanup()
 			return nil, noop, err
 		}
+		if originalRegistrationRecoveryConfigured(config) {
+			if err := handler.EnableOriginalRegistrationRecovery(managementToken); err != nil {
+				cleanup()
+				return nil, noop, err
+			}
+		}
 	} else if config.EnableExperimentalGarmManagement {
 		cleanup()
 		return nil, noop, adminview.ErrConfiguration
@@ -230,7 +262,58 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 			cleanup()
 			return nil, noop, err
 		}
-	} else if config.EnableExperimentalOnboardingProbes {
+		if config.IncusOnboarding.GuidedEnrollment {
+			if err := handler.EnableGuidedOnboarding(context.Background()); err != nil {
+				cleanup()
+				return nil, noop, err
+			}
+			if config.Tier2RepoOrigin != nil {
+				runtime := config.tier2RepoOriginRuntime
+				if runtime == nil || handler.ConfigureReviewedTier2RepositoryOrigin(runtime.target, runtime.registrar) != nil {
+					cleanup()
+					return nil, noop, adminview.ErrConfiguration
+				}
+			}
+			if config.Tier2StockStage != nil {
+				runtime := config.tier2StockStageRuntime
+				pin, _ := tier2StockStagePin(config)
+				if runtime == nil || (runtime.handoff != nil && handler.ConfigureStockRepositoryHandoff(runtime.target, pin, runtime.handoff, runtime.stager) != nil) ||
+					handler.ConfigureReviewedTier2StockStaging(runtime.target, runtime.stager, runtime.checkEnrollment) != nil {
+					cleanup()
+					return nil, noop, adminview.ErrConfiguration
+				}
+				if stage := config.Tier2StockStage; stage.DormantGroup != nil {
+					scope := tier2StockStageGroupScope(stage, pin)
+					if store.InitializeTier2DormantGroupStaging(context.Background()) != nil ||
+						handler.ConfigureGuidedDormantLinkageFromStage(scope, pin.Endpoint, pin.StoragePool, runtime.registrationID, runtime.stager) != nil ||
+						handler.ConfigureGuidedDormantGroupFromStage(scope, pin.Endpoint, pin.StoragePool, runtime.registrationID, runtime.stager) != nil {
+						cleanup()
+						return nil, noop, adminview.ErrConfiguration
+					}
+				}
+			}
+			if scope := config.IncusOnboarding.DormantLinkage; scope != nil {
+				target := config.IncusOnboarding.Targets[scope.CredentialRef]
+				if err := handler.ConfigureGuidedDormantLinkage(*scope, target.Endpoint, target.StoragePool, *config.GarmManagement.RepositoryPreactivationOriginRequestID); err != nil {
+					cleanup()
+					return nil, noop, err
+				}
+				stock := config.GarmManagement
+				stage := stock.DisabledPoolStageReview
+				exact := admission.Tier2DormantGroupScope{
+					Actor: scope.Actor, HostID: scope.HostID, ConnectionID: scope.ConnectionID, GroupID: scope.GroupID,
+					RegistrationID: *stock.RepositoryPreactivationOriginRequestID, StageID: stage.RequestID,
+					RepositoryID: stage.RepositoryID, PoolID: stage.PoolID, ProviderName: scope.Provider, ForgeEndpoint: stage.ForgeEndpoint,
+					ExpectedEndpoint: target.Endpoint, ExpectedProject: scope.Project,
+				}
+				if store.InitializeTier2DormantGroupStaging(context.Background()) != nil ||
+					handler.ConfigureGuidedDormantGroup(*scope, target.StoragePool, exact) != nil {
+					cleanup()
+					return nil, noop, adminview.ErrConfiguration
+				}
+			}
+		}
+	} else if config.EnableExperimentalOnboardingProbes || (config.IncusOnboarding != nil && config.IncusOnboarding.GuidedEnrollment) {
 		cleanup()
 		return nil, noop, adminview.ErrConfiguration
 	}
@@ -444,10 +527,22 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 			cleanup()
 			return nil, noop, err
 		}
+		for _, target := range targets {
+			if target.Bridge != nil {
+				if err := store.InitializePrerequisiteJournal(context.Background()); err != nil {
+					cleanup()
+					return nil, noop, err
+				}
+				break
+			}
+		}
 		stop, e := handler.SetIncusSetup(targets, tok)
 		if e != nil {
 			cleanup()
 			return nil, noop, e
+		}
+		if guard := buildCleanBaselineEnrollmentGuard(config, store); guard != nil {
+			handler.SetHostEnrollmentGuard(guard)
 		}
 		old := cleanup
 		cleanup = func() { stop(); old() }

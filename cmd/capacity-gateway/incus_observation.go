@@ -14,7 +14,7 @@ func validateIncusObservationMode(c configuration, provision bool) error {
 			observed++
 		}
 	}
-	if observed > 0 && (provision || observed != len(c.Hosts) || c.EnableStockProvider || len(c.StockProviderScopes) != 0 || len(c.NativeStock) != 0) {
+	if observed > 0 && (provision || observed != len(c.Hosts) || c.EnableStockProvider || c.EnableGuardedNativeStock || c.EnableActiveTier1Writer || len(c.StockProviderScopes) != 0 || len(c.NativeStock) != 0) {
 		return gatewayrpc.ErrConfiguration
 	}
 	return nil

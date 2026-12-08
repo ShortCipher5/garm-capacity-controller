@@ -12,7 +12,7 @@ import (
 
 const (
 	completedUsageTimeout     = 20 * time.Second
-	completedUsageSampleLimit = 120
+	completedUsageSampleLimit = cihealth.NativeOwnerCounterPointLimit
 )
 
 // A locator for an independently enrolled row and one exact GitHub page.
@@ -62,11 +62,42 @@ type completedJobCollector struct {
 	scope    garmapi.ManagedRunningRegistrationScope
 	garm     *garmapi.DemandClient
 	counters exclusiveJobCounterSource
-	busy     atomic.Bool
+	// matrix is the qualified capability matrix for the installed counter
+	// source. The zero value keeps the stock-only documented matrix, which
+	// proves no provider-origin join and keeps collection fail-closed.
+	matrix cihealth.AttributionCapabilityMatrix
+	busy   atomic.Bool
+}
+
+// collectionMatrix returns the owner's qualified matrix, defaulting to the
+// fail-closed stock-only documented matrix.
+func (c *completedJobCollector) collectionMatrix() cihealth.AttributionCapabilityMatrix {
+	if c == nil || len(c.matrix.Sources) == 0 {
+		return cihealth.DocumentedMatrix()
+	}
+	return c.matrix
+}
+
+// A timeout's asynchronous cancellation may lag its actual deadline. Check
+// against the controller clock, independently of the source's evidence clock.
+func completedCollectionLive(ctx context.Context) bool {
+	if ctx == nil || ctx.Err() != nil {
+		return false
+	}
+	due, bounded := ctx.Deadline()
+	return !bounded || time.Now().Before(due)
+}
+
+// Collect runs one bounded completed-job usage collection and attaches the
+// verified projection to the private sidecar. One collector processes at most
+// one job at a time within the 20-second deadline and native owner sample bound. Stock
+// collectors without a qualified custody matrix stay fail-closed.
+func (c *completedJobCollector) Collect(ctx context.Context, cursor cihealth.HistoryCursor, job cihealth.JobKey, rowID string, pageNumber int) cihealth.UsageOmissionReason {
+	return c.collect(ctx, cursor, job, rowID, pageNumber)
 }
 
 func (c *completedJobCollector) collect(ctx context.Context, cursor cihealth.HistoryCursor, job cihealth.JobKey, rowID string, pageNumber int) cihealth.UsageOmissionReason {
-	matrix := cihealth.DocumentedMatrix()
+	matrix := c.collectionMatrix()
 	if !matrix.Supports(cihealth.FactProviderOriginJoin) || !matrix.Supports(cihealth.FactProcessEpoch) {
 		return cihealth.UsageOmissionJoinUnsupported
 	}
@@ -80,7 +111,7 @@ func (c *completedJobCollector) collect(ctx context.Context, cursor cihealth.His
 	h, k := c.history, job.Attempt
 	target := jobUsageTarget{job: job, rowID: rowID, page: pageNumber, scope: c.scope}
 	if !h.allows(cihealth.HistoryScope{Source: k.Source, RepositoryID: k.RepositoryID, WorkflowID: k.WorkflowID}) ||
-		h.owner.observer == nil || ctx == nil || ctx.Err() != nil ||
+		h.owner.observer == nil || !completedCollectionLive(ctx) ||
 		target.page < 1 || target.page > demandrepair.CIMaxPages {
 		return cihealth.UsageOmissionCollectionUnavailable
 	}
@@ -95,16 +126,18 @@ func (c *completedJobCollector) collect(ctx context.Context, cursor cihealth.His
 	if !ok {
 		return cihealth.UsageOmissionCollectionUnavailable
 	}
-	active := func() bool { return deadline.Err() == nil && window.Current(readCtx) }
+	active := func() bool {
+		return completedCollectionLive(deadline) && window.Current(readCtx) && completedCollectionLive(deadline)
+	}
 	// Verify the numeric repository's configured GARM mapping before either
 	// remote read, even if another enrolled repo could return a similar row.
 	if !active() || !target.enrolledBy(h.owner.observer) {
 		return cihealth.UsageOmissionCollectionUnavailable
 	}
 	start, end := window.Endpoints()
-	attempt, assignment, ok := target.readAssignment(readCtx, h.owner.observer, start, end, active)
-	if !ok {
-		return cihealth.UsageOmissionUnbracketed
+	attempt, assignment, reason := target.readAssignment(readCtx, h.owner.observer, start, end, active)
+	if reason != cihealth.UsageOmissionNone {
+		return reason
 	}
 	report, err := c.garm.ObserveRunningRegistration(readCtx, target.scope, target.rowID)
 	reg, ok := target.registration(attempt, assignment, report)
@@ -112,23 +145,35 @@ func (c *completedJobCollector) collect(ctx context.Context, cursor cihealth.His
 		return cihealth.UsageOmissionEvidenceMismatch
 	}
 	current := reg.current
-	reg.current = func() bool { return deadline.Err() == nil && current() }
+	reg.current = func() bool {
+		return completedCollectionLive(deadline) && current() && completedCollectionLive(deadline)
+	}
 	return collectCounterWindow(readCtx, matrix, reg, c.counters, active, window.Attach, time.Now)
 }
 
-func (t jobUsageTarget) readAssignment(ctx context.Context, source AttemptSource, start, end time.Time, active func() bool) (demandrepair.CIAttempt, demandrepair.CIRunnerAssignmentReceipt, bool) {
+func (t jobUsageTarget) readAssignment(ctx context.Context, source AttemptSource, start, end time.Time, active func() bool) (demandrepair.CIAttempt, demandrepair.CIRunnerAssignmentReceipt, cihealth.UsageOmissionReason) {
+	var none demandrepair.CIAttempt
+	var noAssignment demandrepair.CIRunnerAssignmentReceipt
 	k := t.job.Attempt
 	attempt, err := source.ReadCIAttempt(ctx, t.scope.RepositoryID, k.RunID, k.Attempt)
-	if err != nil || !active() || attempt.RepositoryID() != k.RepositoryID || attempt.Run().WorkflowID != k.WorkflowID {
-		return demandrepair.CIAttempt{}, demandrepair.CIRunnerAssignmentReceipt{}, false
+	if err != nil || attempt.RepositoryID() != k.RepositoryID || attempt.Run().WorkflowID != k.WorkflowID {
+		return none, noAssignment, cihealth.UsageOmissionUnbracketed
+	}
+	// Current uses try-locks and is also false after revocation, lifetime
+	// expiry or cursor invalidation. None of these prove a bad job bracket.
+	if !active() {
+		return none, noAssignment, cihealth.UsageOmissionCollectionUnavailable
 	}
 	page, err := source.ListCIAttemptJobs(ctx, attempt, t.page)
 	assignment, ok := page.RunnerAssignment(attempt, t.job.JobID)
 	x, ended := assignment.CompletedExecution(attempt)
-	if err != nil || !ok || !ended || x.Job != t.job || !x.StartedAt.Equal(start) || !x.EndedAt.Equal(end) || !active() {
-		return demandrepair.CIAttempt{}, demandrepair.CIRunnerAssignmentReceipt{}, false
+	if err != nil || !ok || !ended || x.Job != t.job || !x.StartedAt.Equal(start) || !x.EndedAt.Equal(end) {
+		return none, noAssignment, cihealth.UsageOmissionUnbracketed
 	}
-	return attempt, assignment, true
+	if !active() {
+		return none, noAssignment, cihealth.UsageOmissionCollectionUnavailable
+	}
+	return attempt, assignment, cihealth.UsageOmissionNone
 }
 
 func (t jobUsageTarget) enrolledBy(source Source) bool {
@@ -213,7 +258,9 @@ type attachUsage func(context.Context, cihealth.JobAttributionClaim, cihealth.Ve
 
 func collectCounterWindow(ctx context.Context, matrix cihealth.AttributionCapabilityMatrix, reg jobRegistration, counters exclusiveJobCounterSource,
 	retained func() bool, attach attachUsage, now func() time.Time) cihealth.UsageOmissionReason {
-	active := func() bool { return ctx.Err() == nil && reg.current() && retained() }
+	active := func() bool {
+		return completedCollectionLive(ctx) && reg.current() && retained() && completedCollectionLive(ctx)
+	}
 	if !matrix.Supports(cihealth.FactProviderOriginJoin) || !matrix.Supports(cihealth.FactProcessEpoch) {
 		return cihealth.UsageOmissionJoinUnsupported
 	}
@@ -259,7 +306,7 @@ func collectCounterWindow(ctx context.Context, matrix cihealth.AttributionCapabi
 	set := window
 	set.Samples = make([]cihealth.JobResourceSample, 0, w.count)
 	for i := range w.count {
-		if !active() || !w.current() {
+		if !active() || !w.current() || !completedCollectionLive(ctx) {
 			return cihealth.UsageOmissionCollectionUnavailable
 		}
 		// Each read needs the original independent observations to still
@@ -268,7 +315,7 @@ func collectCounterWindow(ctx context.Context, matrix cihealth.AttributionCapabi
 			return reason
 		}
 		sample, runtime, err := w.read(ctx, i)
-		if err != nil {
+		if err != nil || !completedCollectionLive(ctx) {
 			return cihealth.UsageOmissionCollectionUnavailable
 		}
 		if runtime != claim.Incarnation || sample.Job != job || sample.RunnerIncarnation != set.Scope.RunnerIncarnation {
@@ -285,7 +332,9 @@ func collectCounterWindow(ctx context.Context, matrix cihealth.AttributionCapabi
 	if result.Measured == nil {
 		return result.Reason
 	}
-	current := func() bool { return ctx.Err() == nil && reg.current() && w.current() }
+	current := func() bool {
+		return completedCollectionLive(ctx) && reg.current() && w.current() && completedCollectionLive(ctx)
+	}
 	if !retained() || !current() || attach(ctx, claim, set, current) != nil {
 		return cihealth.UsageOmissionCollectionUnavailable
 	}

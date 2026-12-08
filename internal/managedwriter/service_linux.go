@@ -12,6 +12,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmmanagement"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
 
 // Service owns the actual root writer listener/session lifetime while preserving
@@ -23,6 +24,8 @@ type Service struct {
 	mu                             sync.Mutex
 	boundary                       managedgarm.Specification
 	journal                        *garmmanagement.Journal
+	custody                        *garmmanagement.WriterCustody
+	anchor                         *writeranchor.Client
 	trust                          *tls.Config
 	clientLeaf, inspectorLeaf      string
 	providers, pools, repositories []string
@@ -39,6 +42,32 @@ func NewService(ctx context.Context, boundary managedgarm.Specification, journal
 }
 
 func NewServiceWithOptions(ctx context.Context, boundary managedgarm.Specification, journal *garmmanagement.Journal, trust *tls.Config, clientLeaf, inspectorLeaf string, providers, pools, repositories []string, options Options) (*Service, error) {
+	return newService(ctx, boundary, journal, trust, clientLeaf, inspectorLeaf, providers, pools, repositories, options, nil, nil)
+}
+
+// NewReadOnlyServiceWithCustody holds the caller-owned local custody for
+// startup and every protected Resume. It cannot install a mutation route.
+// The caller must keep ownership until after the service is stopped/closed.
+func NewReadOnlyServiceWithCustody(ctx context.Context, boundary managedgarm.Specification, custody *garmmanagement.WriterCustody, trust *tls.Config, clientLeaf, inspectorLeaf string, providers, pools, repositories []string) (*Service, error) {
+	journal := custody.Journal()
+	if journal == nil {
+		return nil, garmmanagement.ErrWriterCustodyUnavailable
+	}
+	return newService(ctx, boundary, journal, trust, clientLeaf, inspectorLeaf, providers, pools, repositories, Options{ReadOnly: true}, custody, nil)
+}
+
+// NewReadOnlyServiceWithAnchor adds an external, independently pinned
+// high-water observation to local custody. The installation's roles and
+// restore domains must be reviewed separately. It installs no writable route.
+func NewReadOnlyServiceWithAnchor(ctx context.Context, boundary managedgarm.Specification, custody *garmmanagement.WriterCustody, anchor *writeranchor.Client, trust *tls.Config, clientLeaf, inspectorLeaf string, providers, pools, repositories []string) (*Service, error) {
+	journal := custody.Journal()
+	if journal == nil || anchor == nil {
+		return nil, writeranchor.ErrUnavailable
+	}
+	return newService(ctx, boundary, journal, trust, clientLeaf, inspectorLeaf, providers, pools, repositories, Options{ReadOnly: true}, custody, anchor)
+}
+
+func newService(ctx context.Context, boundary managedgarm.Specification, journal *garmmanagement.Journal, trust *tls.Config, clientLeaf, inspectorLeaf string, providers, pools, repositories []string, options Options, custody *garmmanagement.WriterCustody, anchor *writeranchor.Client) (*Service, error) {
 	if ctx == nil || ctx.Err() != nil || journal == nil || trust == nil || trust.ClientAuth != tls.RequireAndVerifyClientCert || trust.ClientCAs == nil || len(trust.Certificates) != 1 || trust.InsecureSkipVerify || trust.VerifyConnection != nil || trust.VerifyPeerCertificate != nil || trust.GetCertificate != nil || trust.GetConfigForClient != nil || trust.KeyLogWriter != nil {
 		return nil, managedgarm.ErrBoundary
 	}
@@ -50,11 +79,14 @@ func NewServiceWithOptions(ctx context.Context, boundary managedgarm.Specificati
 	if clientLeaf == serverPin || clientLeaf == boundary.GarmServerFingerprint || (inspectorLeaf != "" && (inspectorLeaf == clientLeaf || inspectorLeaf == serverPin || inspectorLeaf == boundary.GarmServerFingerprint)) {
 		return nil, managedgarm.ErrBoundary
 	}
+	if leaf := options.SiteCollectorLeaf; leaf != "" && (leaf == inspectorLeaf || leaf == serverPin || leaf == boundary.GarmServerFingerprint) {
+		return nil, managedgarm.ErrBoundary
+	}
 	trust = trust.Clone()
 	if trust.MinVersion < tls.VersionTLS13 {
 		trust.MinVersion = tls.VersionTLS13
 	}
-	s := &Service{options: options, boundary: boundary, journal: journal, trust: trust.Clone(), clientLeaf: clientLeaf, inspectorLeaf: inspectorLeaf, providers: append([]string(nil), providers...), pools: append([]string(nil), pools...), repositories: append([]string(nil), repositories...), stopped: true, terminal: make(chan error, 1)}
+	s := &Service{options: options, boundary: boundary, journal: journal, custody: custody, anchor: anchor, trust: trust.Clone(), clientLeaf: clientLeaf, inspectorLeaf: inspectorLeaf, providers: append([]string(nil), providers...), pools: append([]string(nil), pools...), repositories: append([]string(nil), repositories...), stopped: true, terminal: make(chan error, 1)}
 	if err := s.Resume(ctx); err != nil {
 		return nil, err
 	}
@@ -69,6 +101,9 @@ func (s *Service) Resume(ctx context.Context) error {
 	if s.closed || !s.stopped || s.server != nil || s.session != nil {
 		return managedgarm.ErrBoundary
 	}
+	if err := s.checkStartupCustody(ctx); err != nil {
+		return err
+	}
 	session, err := openWriterSession(ctx, s.boundary)
 	if err != nil {
 		return err
@@ -79,7 +114,7 @@ func (s *Service) Resume(ctx context.Context) error {
 			session.Close()
 		}
 	}()
-	handler, err := NewWithOptions(session, s.journal, s.clientLeaf, s.providers, s.pools, s.repositories, s.options)
+	handler, err := newHandler(ctx, session, s.journal, s.custody, s.clientLeaf, s.providers, s.pools, s.repositories, s.options)
 	if err != nil {
 		return err
 	}
@@ -88,13 +123,45 @@ func (s *Service) Resume(ctx context.Context) error {
 			return err
 		}
 	}
+	if err := s.checkStartupCustody(ctx); err != nil {
+		return err
+	}
 	listener, err := session.Listen(ctx)
 	if err != nil {
+		return err
+	}
+	if err := s.checkStartupCustody(ctx); err != nil {
+		_ = listener.Close()
 		return err
 	}
 	s.serve(listener, session, handler)
 	valid = true
 	return nil
+}
+
+// Check both sides of the network read so a local replacement during that
+// read cannot make protected startup eligible. This is a bracket, not a lease.
+func (s *Service) checkStartupCustody(ctx context.Context) error {
+	if s.custody == nil {
+		if s.anchor != nil {
+			return writeranchor.ErrUnavailable
+		}
+		return nil
+	}
+	if !s.options.ReadOnly {
+		return garmmanagement.ErrWriterCustodyUnavailable
+	}
+	if s.anchor == nil {
+		return s.custody.Check(ctx, s.journal)
+	}
+	cp, err := s.custody.CheckedCheckpoint(ctx, s.journal)
+	if err != nil {
+		return err
+	}
+	if err := s.anchor.Verify(ctx, s.journal.Lineage(), cp.CheckpointSHA256); err != nil {
+		return err
+	}
+	return s.custody.Check(ctx, s.journal)
 }
 
 // serve publishes the listener and starts serving after Resume authenticates

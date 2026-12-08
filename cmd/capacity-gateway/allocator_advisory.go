@@ -12,9 +12,10 @@ import (
 // This configuration is independent of allocator_loop: no lifecycle transition
 // or grant writer is reachable through this reader.
 type allocatorAdvisoryConfiguration struct {
-	RepositoryIDs       []string `json:"repository_ids"`
-	StockIdlePreview    bool     `json:"stock_idle_preview,omitempty"`
-	StockMaximumPreview bool     `json:"stock_maximum_preview,omitempty"`
+	Pressure            *allocatorPressureAdvisoryConfig `json:"tier3_pressure,omitempty"`
+	RepositoryIDs       []string                         `json:"repository_ids"`
+	StockIdlePreview    bool                             `json:"stock_idle_preview,omitempty"`
+	StockMaximumPreview bool                             `json:"stock_maximum_preview,omitempty"`
 	// AllocatorProposal attaches the observe-only cross-repository allocation
 	// proposal to each cached read. It stays read-only: it never enables the
 	// allocator_loop writer path or any GARM write.
@@ -22,7 +23,7 @@ type allocatorAdvisoryConfiguration struct {
 	IntervalSeconds   int  `json:"interval_seconds"`
 }
 
-func configuredAllocatorAdvisory(ctx context.Context, c configuration, store *admission.SQLiteStore, stockApply *stockApplyRuntime) (*brokerinput.AdvisoryLoop, func(), error) {
+func configuredAllocatorAdvisory(ctx context.Context, c configuration, store *admission.SQLiteStore) (*brokerinput.AdvisoryLoop, func(), error) {
 	noop := func() {}
 	if c.AllocatorAdvisory == nil {
 		return nil, noop, nil
@@ -32,32 +33,44 @@ func configuredAllocatorAdvisory(ctx context.Context, c configuration, store *ad
 		return nil, noop, err
 	}
 	var reader *brokerinput.AdvisoryReader
-	if c.AllocatorAdvisory.AllocatorProposal {
+	closePressure := noop
+	switch {
+	case c.AllocatorAdvisory.Pressure != nil:
+		var e error
+		read, cleanup, e := buildAllocatorPressureAdvisory(*c.AllocatorAdvisory.Pressure)
+		if e != nil {
+			source.Close()
+			return nil, noop, e
+		}
+		closePressure = cleanup
+		reader, err = brokerinput.NewAdvisoryReaderWithPressureSource(store, source, c.AllocatorAdvisory.AllocatorProposal, read)
+	case c.AllocatorAdvisory.AllocatorProposal:
 		reader, err = brokerinput.NewAdvisoryReaderWithAllocatorProposal(store, source, c.AllocatorAdvisory.StockMaximumPreview, c.AllocatorAdvisory.StockIdlePreview)
-	} else {
+	default:
 		reader, err = brokerinput.NewAdvisoryReaderWithStockPreviews(store, source, c.AllocatorAdvisory.StockMaximumPreview, c.AllocatorAdvisory.StockIdlePreview)
 	}
 	if err != nil {
+		closePressure()
 		source.Close()
 		return nil, noop, err
-	}
-	if stockApply != nil {
-		// Consume the durable pause/unresolved verdict as a veto on new stock
-		// maximum proposals. This stays read-only: it authorizes no write.
-		reader.WithStockApplyGate(stockApply)
 	}
 	loop, err := brokerinput.StartAdvisoryLoop(ctx, reader, time.Duration(c.AllocatorAdvisory.IntervalSeconds)*time.Second)
 	if err != nil {
+		closePressure()
 		source.Close()
 		return nil, noop, err
 	}
-	return loop, func() { loop.Close(); source.Close() }, nil
+	return loop, func() { loop.Close(); closePressure(); source.Close() }, nil
 }
 
 // Local-only constructor: does not Observe, poll, open ledger, or grant authority.
 func allocatorAdvisorySource(c configuration) (*garmapi.DemandClient, error) {
 	if c.AllocatorAdvisory == nil {
 		return nil, nil
+	}
+	if (c.AllocatorAdvisory.Pressure != nil) != c.EnableTier3PressureAdvisory ||
+		c.EnableTier3PressureAdvisory && (c.AllocatorAdvisory.StockIdlePreview || c.AllocatorAdvisory.StockMaximumPreview) {
+		return nil, brokerinput.ErrRuntimeAuthority
 	}
 	// At 60 seconds the previous one-minute sample always expires before
 	// the next poll. Leave the usual advisory interval unchanged when off.

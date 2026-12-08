@@ -22,6 +22,7 @@ const usage = `Usage:
   garm-journal-archive backup --source ACTIVE_JOURNAL --destination NEW_ARCHIVE --lineage EXPECTED_ID
   garm-journal-archive restore-inspection --source ARCHIVE --destination NEW_COPY --lineage EXPECTED_ID
   garm-journal-archive inspect --source ARCHIVE [--lineage EXPECTED_ID]
+  garm-journal-archive writer-checkpoint --source ACTIVE_JOURNAL --lineage EXPECTED_ID --lock PREPROVISIONED_LOCK
 
 Existing owner-private files and real private parent directories are required.
 Backup uses SQLite's online snapshot API, including committed WAL contents.
@@ -44,6 +45,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h") {
 		fmt.Fprint(stdout, usage)
 		return 0
+	}
+	if len(args) > 0 && args[0] == "writer-checkpoint" {
+		return runWriterCheckpoint(ctx, args[1:], stdout, stderr)
 	}
 	if len(args) == 0 || (args[0] != "backup" && args[0] != "restore-inspection" && args[0] != "inspect") {
 		fmt.Fprint(stderr, usage)
@@ -96,6 +100,36 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stderr, "Inspection-only artifact. Normal service startup refuses it. This does not prove current remote state or permit resuming writes.")
 	return 0
 }
+func runWriterCheckpoint(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("writer-checkpoint", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	source := flags.String("source", "", "existing local bound journal")
+	lineage := flags.String("lineage", "", "independently retained journal lineage")
+	lock := flags.String("lock", "", "preprovisioned local custody lock")
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		fmt.Fprint(stdout, usage)
+		return 0
+	} else if err != nil || flags.NArg() != 0 || *source == "" || *lock == "" || !validLineage(*lineage) {
+		fmt.Fprintln(stderr, "invalid checkpoint arguments; use garm-journal-archive --help")
+		return 2
+	}
+	checkpoint, err := garmmanagement.InspectWriterCustody(ctx, *source, *lineage, *lock)
+	if err != nil {
+		if errors.Is(err, garmmanagement.ErrWriterCustodyBusy) {
+			fmt.Fprintln(stderr, "checkpoint refused: the local owner is still running; do not replace or bypass its lock")
+		} else {
+			fmt.Fprintln(stderr, "checkpoint refused: preserve the journal and verify the locally retained identity and lock; no writes resumed")
+		}
+		return 1
+	}
+	if json.NewEncoder(stdout).Encode(checkpoint) != nil {
+		fmt.Fprintln(stderr, "checkpoint output unavailable; no writes resumed")
+		return 3
+	}
+	fmt.Fprintln(stderr, "Local inspection only. Retain this checkpoint outside the journal restore domain. Unresolved upstream work remains unresolved.")
+	return 0
+}
+
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)

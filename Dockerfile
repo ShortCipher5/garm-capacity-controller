@@ -10,7 +10,7 @@ COPY web/src ./src
 COPY internal/observerview/dashboard.html internal/observerview/dashboard.js /src/internal/observerview/
 RUN npm test && npm run build
 
-FROM golang:1.26.10-bookworm AS go-build
+FROM golang:1.26.11-bookworm AS go-build
 WORKDIR /src
 ENV GOTOOLCHAIN=local
 COPY go.mod go.sum ./
@@ -25,10 +25,6 @@ RUN CGO_ENABLED=1 go build -trimpath -buildvcs=false -o /out/capacity-provider .
 # Local recovery tooling is packaged separately, never started with the gateway.
 RUN CGO_ENABLED=1 go build -trimpath -buildvcs=false -o /out/capacity-ledger ./cmd/capacity-ledger
 RUN CGO_ENABLED=1 go build -trimpath -buildvcs=false -o /out/capacity-native-bundle ./cmd/capacity-native-bundle
-# The stock-apply recovery CLI refuses unqualified writes itself; it ships next
-# to the other binaries for local operator use only and is never executed by
-# the gateway entrypoint.
-RUN CGO_ENABLED=1 go build -trimpath -buildvcs=false -o /out/capacity-stock-recovery ./cmd/capacity-stock-recovery
 
 # Owner and helper artifacts are exported, never executed in the build or by an
 # image ENTRYPOINT. CGO stays enabled for the shared canonical SQLite dependency.
@@ -49,6 +45,16 @@ RUN mkdir -p /native-out && for name in \
 # runnable service image. The startup guard remains compiled into the owner.
 FROM scratch AS native-owner-artifacts
 COPY --from=native-owner-build /native-out/ /
+
+# Explicit non-runnable writer/custodian rehearsal artifact export; not deployed.
+FROM go-build AS writer-recovery-build
+COPY qualification/writercustodian/main_linux.go ./qualification/writercustodian/main_linux.go
+RUN CGO_ENABLED=1 go build -trimpath -buildvcs=false -o /writer-recovery-out/ \
+    ./cmd/capacity-managed-writer ./cmd/capacity-writer-custodian \
+    ./cmd/garm-journal-init ./cmd/garm-journal-archive ./qualification/writercustodian && \
+    chmod 0555 /writer-recovery-out/*
+FROM scratch AS writer-recovery-artifacts
+COPY --from=writer-recovery-build /writer-recovery-out/ /
 
 # Offline bundle builder export; never runs artifacts or contacts a host.
 FROM scratch AS native-bundle-tool
@@ -82,6 +88,14 @@ WORKDIR /
 FROM runtime-base AS ledger-tool
 COPY --from=go-build --chmod=0555 /out/capacity-ledger /usr/local/bin/capacity-ledger
 ENTRYPOINT ["/usr/local/bin/capacity-ledger"]
+CMD ["--help"]
+
+# Local journal recovery is an explicit tool image with no background service.
+FROM go-build AS stock-recovery-build
+RUN CGO_ENABLED=1 go build -trimpath -buildvcs=false -o /out/capacity-stock-recovery ./cmd/capacity-stock-recovery
+FROM runtime-base AS stock-recovery-tool
+COPY --from=stock-recovery-build --chmod=0555 /out/capacity-stock-recovery /usr/local/bin/capacity-stock-recovery
+ENTRYPOINT ["/usr/local/bin/capacity-stock-recovery"]
 CMD ["--help"]
 
 # Explicit first-install tool only. Inherits the gateway UID, but doesn't
@@ -129,7 +143,6 @@ CMD []
 
 FROM runtime-base AS gateway
 COPY --from=go-build --chmod=0555 /out/capacity-gateway /usr/local/bin/capacity-gateway
-COPY --from=go-build --chmod=0555 /out/capacity-stock-recovery /usr/local/bin/capacity-stock-recovery
 COPY --from=web-build /src/web/dist /usr/local/share/capacity-admin
 ENTRYPOINT ["/usr/local/bin/capacity-gateway"]
 CMD ["-config", "/run/capacity-private/gateway.local.json"]

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,7 +12,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
 )
 
-const usage = "usage: capacity-incus-project-plan < sanitized-capture.json"
+const usage = "usage: capacity-incus-project-plan [--fixed-cap-one reviewed-capture-sha256] < sanitized-capture.json"
 
 type output struct {
 	Schema                  string `json:"schema"`
@@ -22,6 +23,7 @@ type output struct {
 	EnforcementVerified     bool   `json:"enforcement_verified"`
 	SuppliedProjectState    string `json:"supplied_project_state,omitempty"`
 	DiskAssessment          string `json:"disk_assessment,omitempty"`
+	FixedCapOne             string `json:"fixed_cap_one,omitempty"`
 }
 
 func comparison(code incusapi.Incus702PlanComparison) string {
@@ -36,7 +38,8 @@ func comparison(code incusapi.Incus702PlanComparison) string {
 }
 
 func run(args []string, input io.Reader, stdout, stderr io.Writer) int {
-	if len(args) != 0 {
+	fixed := len(args) == 2 && args[0] == "--fixed-cap-one"
+	if len(args) != 0 && !fixed {
 		fmt.Fprintln(stderr, usage)
 		return 2
 	}
@@ -45,7 +48,11 @@ func run(args []string, input io.Reader, stdout, stderr io.Writer) int {
 		const max = incusapi.Incus702ProjectPlanCaptureMax
 		raw, err := io.ReadAll(io.LimitReader(input, max+1))
 		if err == nil && len(raw) <= max {
-			report = incusapi.CheckIncus702ProjectPlanCapture(raw)
+			if !fixed {
+				report = incusapi.CheckIncus702ProjectPlanCapture(raw)
+			} else if fmt.Sprintf("%x", sha256.Sum256(raw)) == args[1] {
+				report = incusapi.CheckIncus702FixedCapOneCapture(raw)
+			}
 		}
 		clear(raw)
 	}
@@ -81,9 +88,21 @@ func run(args []string, input io.Reader, stdout, stderr io.Writer) int {
 			out.SuppliedProjectState = "unknown"
 		}
 	}
+	if fixed {
+		out.FixedCapOne = "unverified"
+		if report.SuppliedProjectState == incusapi.Incus702ProjectStateReportedAllocationsZero &&
+			report.AgainstProject == incusapi.Incus702PlanModeledFit &&
+			report.AgainstNetHost == incusapi.Incus702PlanModeledFit &&
+			report.ProjectCeilingAgainstNetHost == incusapi.Incus702PlanModeledFit {
+			out.FixedCapOne = "declared_cap_one_and_reported_empty"
+		}
+	}
 	if json.NewEncoder(stdout).Encode(out) != nil {
 		fmt.Fprintln(stderr, "could not write offline comparison report")
 		return 2
+	}
+	if fixed && out.FixedCapOne == "unverified" {
+		return 1
 	}
 	parts := [...]string{out.PlanAgainstProject, out.PlanAgainstNetHost, out.ProjectCeilingVsNetHost}
 	for _, part := range parts {

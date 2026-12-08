@@ -37,18 +37,12 @@ interface registry is empty on purpose: every production claim fails closed.
 
 ## What the authenticated dashboard shows
 
-The repository policy area renders stock settings apply and its operation
-status read-only. When the gateway is configured with the owner-private
-stock-apply journal (`stock_apply` journal/lineage/identity/scope), the
-dashboard shows the authenticated `/admin/api/v1/stock-apply` snapshot —
-real paused/unresolved/proposed state with every command disabled — and the
-advisory loop consumes the same durable pause/unresolved verdict as a veto
-on new stock maximum proposals. Without that configuration the panel keeps
-its explicit unavailable rendering instead of deriving charge, pause, or
-readiness from another dashboard endpoint; it never opens a journal itself.
-A missing operation charge is explicitly unknown, not zero; if an offline
-view has a recorded charge, it labels that value as last recorded, not
-current capacity. The dashboard offers no write controls.
+The repository policy area explains that stock settings apply and its
+operation status are unavailable here. It does not poll a status route,
+open a journal, or derive charge, pause, or readiness from another
+dashboard endpoint. A missing operation charge is explicitly unknown, not
+zero; if an offline view has a recorded charge, it labels that value as
+last recorded, not current capacity. The dashboard offers no write controls.
 
 ### Reading a scoped recovery view
 
@@ -78,7 +72,11 @@ The journal owner can inspect, pause, and lift the local admission pause
 with `capacity-stock-recovery`. Supply the active journal, its independently
 configured lineage and bound controller identity, and the digest of the
 reviewed scope. The command opens an existing bound journal. It runs
-locally and has no network endpoint or GARM settings client.
+locally and has no network endpoint or GARM settings client. The Dockerfile
+offers the separate `stock-recovery-tool` target. Its default displays help.
+Run it as the journal owner, with the existing private journal and WAL in the
+same directory. The tool reports journal state. Placement pauses in the
+active Tier 1 writer use that writer's own reviewed controls.
 
 ```sh
 go build -o capacity-stock-recovery ./cmd/capacity-stock-recovery

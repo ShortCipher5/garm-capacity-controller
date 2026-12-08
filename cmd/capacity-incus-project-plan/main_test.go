@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -262,6 +264,60 @@ func TestProjectPlanV4ChecksStateWithoutClaimingDiskFit(t *testing.T) {
 				got.SuppliedProjectState != tt.assessment || got.DiskAssessment != "not_evaluated" || got.RouteVerified || got.EnforcementVerified ||
 				diagnostic.Len() != 0 || strings.Contains(out.String(), "fixture-runners") || strings.Contains(out.String(), "different-project") {
 				t.Fatalf("code=%d report=%q diagnostic=%q wanted %d/%s; decode=%v", code, out.String(), diagnostic.String(), tt.code, tt.assessment, err)
+			}
+		})
+	}
+}
+
+func TestFixedCapOneRequiresPinnedClosedCaptureAndExactEmptyEnvelope(t *testing.T) {
+	raw, err := os.ReadFile("testdata/sanitized-capture-without-disk.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := func(instances int) string {
+		project := fmt.Sprintf(`{"name":"fixture-runners","config":{"features.profiles":"true","limits.containers":"1","limits.cpu":"2","limits.instances":"%d","limits.memory":"2GiB","limits.virtual-machines":"0","restricted":"true"}}`, instances)
+		pin := fmt.Sprintf("%x", sha256.Sum256([]byte("incus-project-config/v7.0.2\x00"+project)))
+		capture := strings.NewReplacer(
+			"incus-project-plan-capture/v3", "incus-project-plan-capture/v4",
+			"76c70481b50095a85d351e65bc654a68455aa15c81bf8284d88e9007920a663e", pin,
+			`"limits.instances": "6"`, fmt.Sprintf(`"limits.instances": "%d"`, instances),
+			`"limits.containers": "5"`, `"limits.containers": "1"`,
+			`"limits.cpu": "12"`, `"limits.cpu": "2"`,
+			`"limits.memory": "24GiB"`, `"limits.memory": "2GiB"`,
+			`"count": 3`, `"count": 1`,
+		).Replace(string(raw))
+		state := strings.NewReplacer(
+			`"Limit":6`, fmt.Sprintf(`"Limit":%d`, instances),
+			`"Limit":5`, `"Limit":1`,
+			`"Limit":12,`, `"Limit":2,`,
+			`"Limit":25769803776`, `"Limit":2147483648`,
+			`"Limit":128849018880`, `"Limit":-1`,
+		).Replace(fictionalProjectState)
+		return strings.TrimSuffix(strings.TrimSpace(capture), "}") + `,"project_state":` + state + "}"
+	}
+	good := fixture(1)
+	for _, tc := range []struct {
+		name, raw       string
+		badDigest, want bool
+	}{
+		{"one", good, false, true},
+		{"wrong review", good, true, false},
+		{"two total even though one container", fixture(2), false, false},
+		{"wrong observed baseline", strings.Replace(good, `"processes":{"Limit":-1,"Usage":0}`, `"processes":{"Limit":-1,"Usage":1}`, 1), false, false},
+		{"missing state", string(raw), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pin := fmt.Sprintf("%x", sha256.Sum256([]byte(tc.raw)))
+			if tc.badDigest {
+				pin = strings.Repeat("f", 64)
+			}
+			var out, diagnostic bytes.Buffer
+			code := run([]string{"--fixed-cap-one", pin}, strings.NewReader(tc.raw), &out, &diagnostic)
+			var got output
+			if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.RouteVerified || got.EnforcementVerified ||
+				(code == 0) != tc.want ||
+				(got.FixedCapOne == "declared_cap_one_and_reported_empty") != tc.want {
+				t.Fatal("incorrect fixed cap-one result", code, err)
 			}
 		})
 	}

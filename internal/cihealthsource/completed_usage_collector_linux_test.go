@@ -268,6 +268,34 @@ func TestCollectorCancellationReachesInFlightRead(t *testing.T) {
 // The real clients perform only loopback GETs against disposable fixtures.
 // The positive GARM report proves registration; the fixture supplies no
 // provider allocation, process epoch, or authority to collect counters.
+// lateCollectionTimer models a request whose deadline elapsed before its
+// cancellation callback ran. No sleep or scheduler timing is required.
+type lateCollectionTimer struct {
+	context.Context
+	due time.Time
+}
+
+func (c *lateCollectionTimer) Deadline() (time.Time, bool) { return c.due, true }
+
+func TestCollectorRefusesElapsedDeadlineBeforeCancellationIsDelivered(t *testing.T) {
+	f := newCounterFixture()
+	ctx := &lateCollectionTimer{t.Context(), time.Now().Add(time.Hour)}
+	f.afterRead = func(i int) {
+		if i != 0 {
+			t.Fatalf("read after deadline: %d", i)
+		}
+		ctx.due = time.Now().Add(-time.Second)
+	}
+	if reason := f.collect(ctx); reason != cihealth.UsageOmissionCollectionUnavailable || f.opens != 1 || f.reads != 1 ||
+		f.commits != 0 || f.result.Measured != nil || ctx.Err() != nil {
+		t.Fatalf("late collection: reason=%q opens=%d reads=%d commits=%d ctx.Err=%v", reason, f.opens, f.reads, f.commits, ctx.Err())
+	}
+	expired := newCounterFixture()
+	if reason := expired.collect(ctx); reason != cihealth.UsageOmissionCollectionUnavailable || expired.opens != 0 || expired.commits != 0 {
+		t.Fatalf("expired request started collection: reason=%q opens=%d commits=%d", reason, expired.opens, expired.commits)
+	}
+}
+
 func collectorRegistrationFixture(t *testing.T) (garmapi.ManagedRunningRegistrationScope, string, garmapi.ManagedRunningRegistrationReport, *garmapi.DemandClient) {
 	t.Helper()
 	const controller = "11111111-1111-4111-8111-111111111111"
@@ -345,17 +373,41 @@ func TestCompletedCollectorRequiresSealedExactAssignment(t *testing.T) {
 	})
 	target := jobUsageTarget{job: cihealth.JobKey{Attempt: cihealth.AttemptKey{Source: source.SourceID(), RepositoryID: repoID, WorkflowID: workflowID, RunID: runID, Attempt: 2}, JobID: jobID},
 		scope: scope, rowID: rowID, page: 1}
-	read := func() (demandrepair.CIAttempt, demandrepair.CIRunnerAssignmentReceipt, bool) {
+	read := func() (demandrepair.CIAttempt, demandrepair.CIRunnerAssignmentReceipt, cihealth.UsageOmissionReason) {
 		return target.readAssignment(t.Context(), source, start, end, func() bool { return true })
 	}
 	if !target.enrolledBy(source) {
 		t.Fatal("exact enrollment refused")
 	}
-	a, r, ok := read()
-	if !ok {
-		t.Fatal("exact completed receipt missing")
+	a, r, reason := read()
+	if reason != cihealth.UsageOmissionNone {
+		t.Fatal("exact completed receipt missing", reason)
 	}
-	if _, ok = target.registration(a, r, garmapi.ManagedRunningRegistrationReport{}); ok {
+	for _, failAt := range []int{1, 2} {
+		checks := 0
+		unavailableAttempt, unavailableAssignment, reason := target.readAssignment(t.Context(), source, start, end, func() bool {
+			checks++
+			return checks != failAt
+		})
+		if checks != failAt || reason != cihealth.UsageOmissionCollectionUnavailable ||
+			unavailableAttempt.RepositoryID() != 0 {
+			t.Fatal("local liveness loss was misclassified or continued", failAt, checks, reason)
+		}
+		if _, accepted := unavailableAssignment.CompletedExecution(a); accepted {
+			t.Fatal("returned assignment after local liveness was lost")
+		}
+	}
+	for _, stillAvailable := range []bool{true, false} {
+		checks := 0
+		_, _, reason := target.readAssignment(t.Context(), source, start.Add(time.Nanosecond), end, func() bool {
+			checks++
+			return checks == 1 || stillAvailable
+		})
+		if reason != cihealth.UsageOmissionUnbracketed {
+			t.Fatal("mismatched bracket lost hard refusal", stillAvailable, reason)
+		}
+	}
+	if _, ok := target.registration(a, r, garmapi.ManagedRunningRegistrationReport{}); ok {
 		t.Fatal("unsealed GARM report accepted")
 	}
 	reg, ok := target.registration(a, r, report)
@@ -373,12 +425,12 @@ func TestCompletedCollectorRequiresSealedExactAssignment(t *testing.T) {
 	}
 	target.scope.RepositoryID = scope.RepositoryID
 	target.job.JobID++
-	if _, _, ok = read(); ok {
-		t.Fatal("sibling job received assignment")
+	if _, _, reason := read(); reason != cihealth.UsageOmissionUnbracketed {
+		t.Fatal("sibling job received assignment or wrong verdict", reason)
 	}
 	target.job.JobID--
 	explicit.Store(false)
-	if _, _, ok = read(); ok {
-		t.Fatal("legacy timing projection substituted for exact attempt proof")
+	if _, _, reason := read(); reason != cihealth.UsageOmissionUnbracketed {
+		t.Fatal("legacy timing projection substituted for exact attempt proof or wrong verdict", reason)
 	}
 }

@@ -4,6 +4,11 @@ set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
 [[ ${ImageOS:-} == ubuntu24 && ${RUNNER_ARCH:-} == X64 && -c /dev/kvm ]]
 [[ ${GITHUB_EVENT_NAME:-} == pull_request || ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]]
+qualify_listener=${QUALIFY_PACKAGED_LISTENER_RESTART:-false}
+[[ $qualify_listener == true || $qualify_listener == false ]]
+if [[ $qualify_listener == true ]]; then
+  [[ $GITHUB_EVENT_NAME == workflow_dispatch && ${GITHUB_REF:-} == refs/heads/main ]]
+fi
 [[ ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]+$ ]]
 [[ ! -e /var/lib/incus ]] && ! command -v incus >/dev/null || exit 1
 : "${RUNNER_TEMP:?disposable directory required}"
@@ -62,3 +67,40 @@ sudo timeout 500 incus exec "$vm" -- /usr/bin/python3 -I /root/verify.py | tee "
 grep -Fx 'PASS fresh Debian install, identity, preservation and interruption safety; no placement grant' "$work/result.log"
 grep -Fx 'PASS private scoped client trust, verified TLS listener and authenticated resources' "$work/result.log"
 grep -Fx 'PASS scoped disposable guest root storage, private bridge DHCP and measured CPU/RAM' "$work/result.log"
+
+# Optional observation after the real Debian packaging/guest qualification.
+# Restart only the service in this newly created nested Debian VM, not the
+# Ubuntu runner daemon, not incus.socket, and not any external host.
+if [[ $qualify_listener == true ]]; then
+  ctl file push internal/incussetup/qualification/incus_listener_candidate.py "$vm/root/incus_listener_candidate.py"
+  ctl exec "$vm" -- /usr/bin/python3 -I /root/incus_listener_candidate.py > "$work/listener-before.json"
+  ctl exec "$vm" -- /usr/bin/systemctl restart incus.service
+  ctl exec "$vm" -- /usr/bin/python3 -I /root/incus_listener_candidate.py > "$work/listener-after.json"
+  cat -- "$work/listener-before.json" "$work/listener-after.json" |
+    python3 -I internal/incussetup/qualification/incus_listener_candidate.py --compare |
+    tee "$work/listener-comparison.json"
+  if [[ -n ${GITHUB_OUTPUT:-} ]]; then
+    # Publish only fixed classifications, not the guest observation payload.
+    python3 -I - "$work/listener-comparison.json" >> "$GITHUB_OUTPUT" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "rb") as source:
+    raw = source.read(8193)
+if len(raw) > 8192:
+    raise RuntimeError("oversized disposable listener comparison")
+report = json.loads(raw)
+allowed = {"pid1-not-qualified", "other-peer-not-qualified", "mainpid-match-candidate-only"}
+if (report.get("scope") != "disposable-debian13-local-observation-only"
+        or report.get("same_boot") is not True
+        or report.get("direct_listener_qualified") is not False
+        or report.get("reboot_tested") is not False):
+    raise RuntimeError("unexpected disposable listener comparison")
+pair = report["before"]["finding"], report["after_restart"]["finding"]
+if not all(finding in allowed for finding in pair):
+    raise RuntimeError("unknown disposable listener finding")
+print("listener_before=" + pair[0])
+print("listener_after=" + pair[1])
+PY
+  fi
+fi

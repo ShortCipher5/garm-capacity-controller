@@ -3,6 +3,7 @@
 package adminview
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -56,8 +57,9 @@ type Host struct {
 	// Detected is the last discovered physical capacity for this host, when
 	// onboarding discovery recorded it. Absent means not discovered; it is
 	// display data and never an admission input.
-	Detected         *admission.Resources   `json:"detected,omitempty"`
-	RunnerDiskHealth []runnerDiskHealthView `json:"runner_disk_health,omitempty"`
+	Detected         *admission.Resources    `json:"detected,omitempty"`
+	Metadata         *admission.HostMetadata `json:"metadata,omitempty"`
+	RunnerDiskHealth []runnerDiskHealthView  `json:"runner_disk_health,omitempty"`
 	Allocation
 }
 type Pool struct {
@@ -79,9 +81,10 @@ type Overview struct {
 	UnplannedReservationCount    int64          `json:"legacy_unplanned_reservations"`
 	LegacySourcePreparationCount int64          `json:"legacy_source_preparations"`
 	GarmManagementAvailable      bool           `json:"garm_management_available"`
+	StockRepositoryHandoffID     string         `json:"stock_repository_handoff_id,omitempty"`
+	RepositoryCatalogAvailable   bool           `json:"repository_catalog_available,omitempty"`
 	CIHealthAvailable            bool           `json:"ci_health_available,omitempty"`
 	CIHealthSizingAvailable      bool           `json:"ci_health_sizing_available,omitempty"`
-	StockApplyAvailable          bool           `json:"stock_apply_available,omitempty"`
 	PolicyRevision               string         `json:"policy_revision"`
 	ManagementEnabled            bool           `json:"management_enabled"`
 	Mode                         string         `json:"mode"`
@@ -96,6 +99,8 @@ type Overview struct {
 	Events                       []Event        `json:"events"`
 }
 type Handler struct {
+	repositoryIdentityReader    repositoryIdentityReader
+	repositoryRemoval           RepositoryRemovalBackend
 	incusSetup                  *setupHandler
 	nativeAssets                map[string]NativeAssetsTarget
 	nativeAssetsHash            [32]byte
@@ -119,7 +124,6 @@ type Handler struct {
 	brokerProfiles              map[string]BrokerProfileRecipe
 	allocatorStatus             AllocatorStatusSource
 	allocatorPlan               allocatorPlanSource
-	stockApply                  StockApplyViewSource
 	rotation                    *firstboot.ManagedRotationService
 	rotationHash                [32]byte
 	firstboot                   *firstboot.Service
@@ -132,6 +136,14 @@ type Handler struct {
 	sshHash                     [32]byte
 	onboarding                  *onboarding.Manager
 	onboardingProbe             bool
+	guidedOnboarding            bool
+	hostEnrollGuard             func(context.Context, admission.DiscoveryReview) error
+	tier2Linkage                *Tier2DormantLinkage
+	tier2LinkageTarget          string
+	tier2StockStage             *tier2StockStageControl
+	tier2DormantGroup           *tier2DormantGroupControl
+	tier2RepoOrigin             *tier2RepoOriginControl
+	stockRepositoryHandoff      *stockRepositoryHandoffControl
 	onboardingHash              [32]byte
 	runnerDiskHealth            RunnerDiskHealthSource
 	ciHealth                    atomic.Pointer[CIHealthSnapshot]
@@ -141,7 +153,9 @@ type Handler struct {
 	writeHash                   [32]byte
 	management                  bool
 	garm                        GarmManager
+	repositoryCatalog           *repositoryCatalogView
 	garmWrites                  bool
+	garmOriginalAckRecovery     bool
 	remoteFlight                chan struct{}
 	assets                      *os.Root
 	provision                   bool
@@ -209,6 +223,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if r.URL.Path == repositoryCatalogPath || strings.HasPrefix(r.URL.Path, repositoryCatalogPath+"/") {
+		h.serveRepositoryCatalog(w, r)
+		return
+	}
+	if r.URL.Path == "/admin/api/v1/repository-identity-review" {
+		h.serveRepositoryIdentityReview(w, r)
+		return
+	}
 	if r.URL.Path == "/admin/api/v1/demand-observer-status" {
 		h.serveDemandObserver(w, r)
 		return
@@ -216,12 +238,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/admin/api/v1/allocator-plan" {
 		h.serveAllocatorPlan(w, r)
 		return
-	}
-	if r.URL.Path == "/admin/api/v1/stock-apply" {
-		if h.stockApply != nil {
-			h.serveStockApply(w, r)
-			return
-		}
 	}
 	if r.URL.Path == "/admin/api/v1/native-retirement-status" {
 		h.serveNativeRetirementStatus(w, r)
@@ -239,8 +255,32 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveCapacityStates(w, r)
 		return
 	}
+	if r.URL.Path == "/admin/api/v1/slot-reuse-holds" {
+		h.serveSlotReuseHolds(w, r)
+		return
+	}
 	if r.URL.Path == "/admin/api/v1/inventory-key-rotation" {
 		h.serveManagedRotation(w, r)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, stockRepositoryHandoffPath) {
+		h.serveStockRepositoryHandoff(w, r)
+		return
+	}
+	if r.URL.Path == tier2RepoOriginReviewPath || r.URL.Path == tier2RepoOriginConfirmPath || r.URL.Path == tier2RepoOriginStatusPath {
+		h.serveReviewedTier2RepositoryOrigin(w, r)
+		return
+	}
+	if r.URL.Path == tier2GroupReviewPath || r.URL.Path == tier2GroupConfirmPath || r.URL.Path == tier2GroupStatusPath {
+		h.serveReviewedTier2DormantGroup(w, r)
+		return
+	}
+	if r.URL.Path == tier2StockStageReviewPath || r.URL.Path == tier2StockStageConfirmPath || r.URL.Path == tier2StockStageStatusPath {
+		h.serveReviewedTier2StockStage(w, r)
+		return
+	}
+	if r.URL.Path == "/admin/api/v1/incus-setup/link/review" || r.URL.Path == "/admin/api/v1/incus-setup/link/confirm" || r.URL.Path == tier2LinkStatusPath {
+		h.serveGuidedDormantLinkage(w, r, r.URL.Path == "/admin/api/v1/incus-setup/link/confirm")
 		return
 	}
 	if r.URL.Path == "/admin/api/v1/incus-setup" {
@@ -323,12 +363,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveBrokerPolicy(w, r)
 		return
 	}
+	if r.URL.Path == "/admin/api/v1/scaling-summary" {
+		h.serveScalingSummary(w, r)
+		return
+	}
 	if r.URL.Path == "/admin/api/v1/policy" {
 		h.servePolicy(w, r)
 		return
 	}
 	if r.URL.Path == "/admin/api/v1/hosts" {
 		h.serveHosts(w, r)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/admin/api/v1/hosts/") && strings.HasSuffix(r.URL.Path, "/lifecycle") {
+		h.serveHostLifecycle(w, r)
 		return
 	}
 	if r.URL.Path == "/admin/api/v1/profiles" || strings.HasPrefix(r.URL.Path, "/admin/api/v1/profiles/") {
@@ -372,10 +420,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		view.ManagementEnabled = h.management
 		view.GarmManagementAvailable = h.garm != nil
+		if h.stockRepositoryHandoff != nil {
+			view.StockRepositoryHandoffID = h.stockRepositoryHandoff.handoff.RepositoryID()
+		}
+		view.RepositoryCatalogAvailable = h.repositoryCatalog != nil
 		view.OnboardingPreflightAvailable = h.onboarding != nil
 		view.CIHealthAvailable = h.ciHealth.Load() != nil
 		view.CIHealthSizingAvailable = h.ciSizing.Load() != nil
-		view.StockApplyAvailable = h.stockApply != nil
 		h.attachRunnerDiskHealth(&view)
 		data, err := json.Marshal(view)
 		if err != nil || len(data) > 2<<20 {
@@ -455,7 +506,7 @@ func overview(state admission.SQLiteSnapshot, provision bool, now time.Time) (Ov
 		age := now.Sub(host.ObservedAt)
 		fresh := age >= 0 && age <= state.Config.MaxObservationAge
 		bindingStatus := backendBindingStatus(state, id)
-		result.Hosts = append(result.Hosts, Host{BackendBindingStatus: bindingStatus, Drain: drain, ID: id, Mode: host.Mode, Healthy: host.Healthy, Fresh: fresh, ObservedAt: host.ObservedAt, AdmissionPaused: bindingStatus != "bound_observation" || !provision || !state.Ready || host.Mode != "enabled" || !host.Healthy || !fresh, CPUCapMillis: host.CPUCapMillis, Detected: host.Detected, Allocation: Allocation{host.Budget, state.Allocated.Hosts[id]}})
+		result.Hosts = append(result.Hosts, Host{BackendBindingStatus: bindingStatus, Drain: drain, ID: id, Mode: host.Mode, Healthy: host.Healthy, Fresh: fresh, ObservedAt: host.ObservedAt, AdmissionPaused: bindingStatus != "bound_observation" || !provision || !state.Ready || host.Mode != "enabled" || !host.Healthy || !fresh, CPUCapMillis: host.CPUCapMillis, Detected: host.Detected, Metadata: host.Metadata, Allocation: Allocation{host.Budget, state.Allocated.Hosts[id]}})
 	}
 	sort.Slice(result.Hosts, func(i, j int) bool { return result.Hosts[i].ID < result.Hosts[j].ID })
 	for id, pool := range state.Config.Pools {

@@ -19,13 +19,23 @@ import (
 // EnableManagement is startup-only. It requires an independent write credential;
 // the read token can never edit policy, even when management is enabled.
 func (h *Handler) EnableManagement(token string) error {
+	if err := h.configureManagementCredential(token); err != nil {
+		return err
+	}
+	h.management = true
+	return nil
+}
+
+func (h *Handler) configureManagementCredential(token string) error {
 	decoded, err := hex.DecodeString(token)
 	hash := sha256.Sum256([]byte("Bearer " + token))
 	if err != nil || subtle.ConstantTimeCompare(hash[:], h.nativePlanningHash[:]) == 1 || subtle.ConstantTimeCompare(hash[:], h.nativeAssetsHash[:]) == 1 || subtle.ConstantTimeCompare(hash[:], h.nativePreparationHash[:]) == 1 || subtle.ConstantTimeCompare(hash[:], h.rotationHash[:]) == 1 || subtle.ConstantTimeCompare(hash[:], h.firstbootHash[:]) == 1 || subtle.ConstantTimeCompare(hash[:], h.bootstrapHash[:]) == 1 || len(decoded) != 32 || token != strings.ToLower(token) || subtle.ConstantTimeCompare(h.tokenHash[:], hash[:]) == 1 || subtle.ConstantTimeCompare(h.sshHash[:], hash[:]) == 1 || subtle.ConstantTimeCompare(h.sshTargetsHash[:], hash[:]) == 1 {
 		return ErrConfiguration
 	}
+	if (h.management || h.garmOriginalAckRecovery) && subtle.ConstantTimeCompare(h.writeHash[:], hash[:]) != 1 {
+		return ErrConfiguration
+	}
 	h.writeHash = hash
-	h.management = true
 	return nil
 }
 
@@ -96,6 +106,10 @@ func (h *Handler) servePolicy(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusUnprocessableEntity, "host placement prerequisites are unavailable; refresh backend and placement status")
 	case errors.Is(err, admission.ErrHostDraftRemoval):
 		fail(http.StatusUnprocessableEntity, "server draft removal refused; inspect enrollment and retained state")
+	case errors.Is(err, admission.ErrPoolDetachBlocked):
+		fail(http.StatusUnprocessableEntity, "host detach requires a paused host, another pool member, and no retained charges or immutable route binding")
+	case errors.Is(err, admission.ErrHostDecommissionBlocked):
+		fail(http.StatusUnprocessableEntity, "server decommission blocked; ensure server is paused or draining with zero active runners, charges, inventory, or pool/group links")
 	case errors.Is(err, admission.ErrDenied):
 		fail(http.StatusBadRequest, "invalid policy change")
 	case err != nil:

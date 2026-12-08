@@ -21,9 +21,11 @@ func main() {
 	}
 	var c nativeimage.Configuration
 	var manifest string
+	var checkSource bool
 	var inspectDirectory, expectedManifest, expectedImage string
+	flag.BoolVar(&checkSource, "check-source", false, "Read-only candidate source inventory check; never build, mount or execute")
 	flag.StringVar(&inspectDirectory, "inspect-completed", "", "Read-only local completed image directory; never mount or execute")
-	flag.StringVar(&expectedManifest, "expected-manifest-sha256", "", "Independently approved manifest digest for inspection")
+	flag.StringVar(&expectedManifest, "expected-manifest-sha256", "", "Independently approved canonical manifest digest for source check or completed inspection")
 	flag.StringVar(&expectedImage, "expected-image-sha256", "", "Independently approved image digest for inspection")
 	flag.StringVar(&manifest, "manifest", "", "Exact runtime inventory JSON")
 	flag.StringVar(&c.Source, "source", "", "Root-owned supplied runtime filesystem")
@@ -35,6 +37,18 @@ func main() {
 	flag.Parse()
 	if flag.NArg() != 0 {
 		os.Exit(2)
+	}
+	if checkSource {
+		if inspectDirectory != "" || expectedImage != "" || c != (nativeimage.Configuration{Source: c.Source}) {
+			os.Exit(2)
+		}
+		result, e := nativeimage.CheckSource(context.Background(), c.Source, manifest, expectedManifest)
+		if e != nil {
+			fmt.Fprintln(os.Stderr, nativeimage.ErrImage)
+			os.Exit(1)
+		}
+		json.NewEncoder(os.Stdout).Encode(result)
+		return
 	}
 	if inspectDirectory != "" {
 		if manifest != "" || c != (nativeimage.Configuration{}) {

@@ -35,8 +35,15 @@ func (o *executionOwner) retirementStorageAccounting(ctx context.Context, x *own
 		return storageAccountingReport{}, ErrControl
 	}
 	x.retirement.accounting = nil
-	observed, e := o.api.ObserveStorageReclamation(ctx, x.prepared, x.reclamation)
-	if e != nil {
+	var observed nativeapi.StorageReclamationObservation
+	if err := o.withManagedSurface(ctx, func() error {
+		obs, e := o.api.ObserveStorageReclamation(ctx, x.prepared, x.reclamation)
+		if e != nil {
+			return e
+		}
+		observed = obs
+		return nil
+	}); err != nil {
 		return storageAccountingReport{}, ErrControl
 	}
 	report, e := storageReport(observed, x.retirement.intent.DomainID, x.retirement.intent.PolicyDigest, x.retirement.intent.ResourceID)

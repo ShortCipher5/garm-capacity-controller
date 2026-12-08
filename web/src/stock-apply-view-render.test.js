@@ -66,35 +66,3 @@ test('controller state renders fully disabled with charges, reasons and no permi
   await rm(cacheDir,{recursive:true,force:true});
  }
 });
-
-
-test('read-provided panel keeps every command disabled and renders the fallback before the snapshot arrives',async()=>{
- const cacheDir=await mkdtemp(join(tmpdir(),'garm-stock-apply-vite-'));
- let server;
- try{
-  server=await createServer({cacheDir,server:{middlewareMode:true,hmr:false},appType:'custom'});
-  const {StockApplyControllerView}=await server.ssrLoadModule('/src/stock-apply-view.jsx');
-  const neverResolves=new Promise(()=>{});
-  // Server rendering does not run effects: with a read source attached the
-  // panel must still render only its conservative fallback, never an enabled
-  // command or an input surface.
-  const html=renderToStaticMarkup(React.createElement(StockApplyControllerView,{read:()=>neverResolves}));
-  assert.match(html,/no qualified read-only source for operation status/);
-  assert.match(html,/Recorded runner charge: unavailable here/);
-  assert.doesNotMatch(html,/<button(?![^>]*\bdisabled\b)/);
-  assert.doesNotMatch(html,/<form|<input|<select|<textarea|<a /);
-  const paused={...view,state:'paused_maintenance',reason:'operator_pause_active',paused:true,
-   actions:actions.map(a=>a.action==='pause'?{...a,enabled:false,reason:'already_paused'}:a.action==='resume'?{...a,enabled:true,reason:'lifts_local_pause_only'}:a),
-   resume:resume(true,'',false,'pause_must_be_lifted_first')};
-  delete paused.operation;
-  // A validated snapshot passed for rendering shows the real paused state
-  // with every command still disabled.
-  const snapshot=renderToStaticMarkup(React.createElement(StockApplyControllerView,{view:paused}));
-  assert.match(snapshot,/pending or unknown operations are preserved, never silently cleared/);
-  assert.match(snapshot,/Local admission pause<\/dt><dd>Applied/);
-  assert.doesNotMatch(snapshot,/<button(?![^>]*\bdisabled\b)/);
- }finally{
-  if(server)await server.close();
-  await rm(cacheDir,{recursive:true,force:true});
- }
-});
