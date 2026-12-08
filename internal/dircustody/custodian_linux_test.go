@@ -117,6 +117,23 @@ func TestDirCustodianHoldsUnknownAndRecoversOnlyPositiveTerminal(t *testing.T) {
 				t.Fatal(err)
 			}
 			pins := &testAnchor{head: e.InitialHead, lost: tc.lost}
+			readOnly, err := open(e, dir, pins, owner.Public().(ed25519.PublicKey), enforcer.Public().(ed25519.PublicKey), keeper, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := testRequest(e, original, owner, enforcer)
+			var exclusion nativeidentity.DirExclusionEnvelope
+			if json.Unmarshal(req.Exclusion, &exclusion) != nil {
+				t.Fatal("malformed exclusion fixture")
+			}
+			exclusion.Statement.OriginalSHA256, exclusion.Statement.DeleteClaim, exclusion.Statement.DeleteOperation = "", "", ""
+			exclusion.Signature = signature(enforcer, exclusion.Statement.Version, exclusion.Statement)
+			if _, err := readOnly.lease(t.Context(), LeaseRequest{Challenge: req.Challenge, Exclusion: canonical(exclusion)}); err == nil {
+				t.Fatal("signed input alone opened custody")
+			}
+			if err := readOnly.retire(t.Context(), req); err == nil || pins.calls != 0 {
+				t.Fatal("signed input alone spent a retirement attempt")
+			}
 			physical := 0
 			withdraw := func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error {
 				physical++
@@ -134,7 +151,7 @@ func TestDirCustodianHoldsUnknownAndRecoversOnlyPositiveTerminal(t *testing.T) {
 				return c
 			}
 			c := reopen()
-			req := testRequest(e, original, owner, enforcer)
+			req = testRequest(e, original, owner, enforcer)
 			if err := c.retire(t.Context(), req); err == nil || physical != tc.wantPhysical {
 				t.Fatalf("unexpected physical outcome: %d, %v", physical, err)
 			}
@@ -148,6 +165,10 @@ func TestDirCustodianHoldsUnknownAndRecoversOnlyPositiveTerminal(t *testing.T) {
 				t.Fatalf("unexpected receipt: %+v %v", reply, err)
 			}
 			if tc.wantProof {
+				if recovered, err := readOnly.receipt(t.Context(), read); err != nil ||
+					recovered.Statement.TerminalRecord != reply.Statement.TerminalRecord {
+					t.Fatal("holding new writes obscured the retained terminal receipt", err)
+				}
 				repeat := testRequest(e, original, owner, enforcer)
 				var ownerReceipt nativeidentity.DirProcessRetirementEnvelope
 				if json.Unmarshal(repeat.Process, &ownerReceipt) != nil {

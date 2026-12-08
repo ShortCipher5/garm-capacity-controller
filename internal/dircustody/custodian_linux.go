@@ -110,7 +110,10 @@ func Open(enrollment Enrollment, directory string, anchor *writeranchor.Retireme
 	if anchor == nil || !anchor.MatchesOwnerEnrollment(enrollment.Allocation.OwnerIncarnation, enrollment.Allocation.OwnerScopeSHA256) {
 		return nil, ErrHeld
 	}
-	return open(enrollment, directory, anchor, owner, enforcer, signing, remotedisktelemetry.WithdrawGuardedDirAllocation)
+	// Retained receipts stay available to the commissioned reader. A pinned
+	// signer does not install a platform exclusion boundary or keep it in
+	// force through the withdrawal syscall.
+	return open(enrollment, directory, anchor, owner, enforcer, signing, nil)
 }
 
 func open(e Enrollment, directory string, anchor retainedAnchor, owner, enforcer ed25519.PublicKey, signing ed25519.PrivateKey,
@@ -119,7 +122,7 @@ func open(e Enrollment, directory string, anchor retainedAnchor, owner, enforcer
 		!filepath.IsAbs(directory) || filepath.Clean(directory) != directory || directory == "/" || anchor == nil ||
 		!e.validRootRelative() ||
 		len(signing) != ed25519.PrivateKeySize || !validHash(hex.EncodeToString(owner)) || !validHash(hex.EncodeToString(enforcer)) ||
-		owner.Equal(enforcer) || owner.Equal(signing.Public()) || enforcer.Equal(signing.Public()) || withdraw == nil {
+		owner.Equal(enforcer) || owner.Equal(signing.Public()) || enforcer.Equal(signing.Public()) {
 		return nil, ErrHeld
 	}
 	c := &Custodian{e, directory, anchor, append(ed25519.PublicKey(nil), owner...), append(ed25519.PublicKey(nil), enforcer...),
@@ -158,6 +161,9 @@ func signature(key ed25519.PrivateKey, domain string, v any) string {
 
 func (c *Custodian) lease(ctx context.Context, req LeaseRequest) (LeaseReply, error) {
 	var out LeaseReply
+	if c.withdraw == nil {
+		return out, ErrHeld
+	}
 	f, err := c.lock()
 	if err != nil {
 		return out, err
@@ -208,6 +214,9 @@ func (c *Custodian) spend(phase, record string, head writeranchor.Head) writeran
 }
 
 func (c *Custodian) retire(ctx context.Context, req RetireRequest) error {
+	if c.withdraw == nil {
+		return ErrHeld
+	}
 	f, err := c.lock()
 	if err != nil {
 		return err
