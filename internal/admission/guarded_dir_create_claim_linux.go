@@ -127,14 +127,15 @@ func (s *SQLiteStore) authorizeGuardedDirStoppedPhase(ctx context.Context, pin G
 			}
 		} else {
 			var retained nativeidentity.DirPreStart
+			var hasResult bool
 			if !pre.Valid() || pre.Allocation != a || pre.NativeName != stock.Runner.Name || pre.ParentClaim != parent ||
 				pre.CreateClaim != create || readDirEvent(tx, request.Key, "pre_start", &retained) != nil || retained != *pre ||
-				guardedDirBootstrapClosed(tx, request.Key) {
+				guardedDirBootstrapClosed(tx, request.Key) ||
+				tx.QueryRow("SELECT EXISTS(SELECT 1 FROM audit WHERE request_key=? AND kind=?)", request.Key, dirBootstrapRetainedAudit).Scan(&hasResult) != nil || hasResult {
 				return ErrGuardedDirLifecycle
 			}
 			kind, phase, original = dirBootstrapClaimAudit, "bootstrap", pre.Digest()
-			dispatch = nativeidentity.DirBootstrapDispatch(*pre, stock.BootstrapSHA)
-			claim = evidenceDigest([]byte("dir-bootstrap-phase/v1\x00" + parent + "\x00" + dispatch))
+			claim, dispatch = dirBootstrapClaim(*pre, stock)
 		}
 		var issued int
 		if err := tx.QueryRow("SELECT count(*) FROM audit WHERE kind=? AND request_key=?", kind, request.Key).Scan(&issued); err != nil || issued > 1 {
@@ -172,6 +173,12 @@ func (s *SQLiteStore) authorizeGuardedDirStoppedPhase(ctx context.Context, pin G
 		return GuardedDirPhaseClaim{}, err
 	}
 	return out, nil
+}
+
+func dirBootstrapClaim(pre nativeidentity.DirPreStart, stock GuardedDirStockOrigin) (claim, dispatch string) {
+	dispatch = nativeidentity.DirBootstrapDispatch(pre, stock.BootstrapSHA)
+	claim = evidenceDigest([]byte("dir-bootstrap-phase/v1\x00" + pre.ParentClaim + "\x00" + dispatch))
+	return claim, dispatch
 }
 
 func guardedDirBootstrapClosed(tx *sql.Tx, key string) bool {

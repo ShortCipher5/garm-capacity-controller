@@ -4,6 +4,7 @@ package nativeapi
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -337,12 +338,36 @@ func (c *GuardedDirClient) GuardedDirBootstrapDigest(p Prepared, pre nativeident
 	return nativeidentity.DirBootstrapDispatch(pre, nativeidentity.Fingerprint([]byte(p.stagedBootstrap)))
 }
 
+type GuardedDirBootstrapFiles struct {
+	files      BootstrapFiles
+	original   string
+	dispatch   string
+	readBackAt time.Time
+}
+
+func (r GuardedDirBootstrapFiles) Attest(claim string, signer ed25519.PrivateKey) (nativeidentity.DirBootstrapReceiptEnvelope, error) {
+	if !r.files.Valid() || !hash(r.original) || !hash(r.dispatch) || !hash(claim) ||
+		r.readBackAt.IsZero() || len(signer) != ed25519.PrivateKeySize {
+		return nativeidentity.DirBootstrapReceiptEnvelope{}, ErrNative
+	}
+	files := r.files.Digests()
+	statement := nativeidentity.DirBootstrapReceipt{Version: nativeidentity.DirBootstrapReceiptVersion,
+		PreStartSHA256: r.original, ClaimSHA256: claim, DispatchSHA256: r.dispatch,
+		ManifestSHA256: files[0].SHA256, JITSHA256: files[1].SHA256, CompletedAt: r.readBackAt}
+	raw, err := json.Marshal(statement)
+	if err != nil {
+		return nativeidentity.DirBootstrapReceiptEnvelope{}, ErrNative
+	}
+	signature := ed25519.Sign(signer, append([]byte(nativeidentity.DirBootstrapReceiptVersion+"\x00"), raw...))
+	return nativeidentity.DirBootstrapReceiptEnvelope{Statement: statement, Signature: hex.EncodeToString(signature)}, nil
+}
+
 // DeliverGuardedDirBootstrap writes only through the private stopped guest
 // file API. The caller first spends the writer-issued bootstrap batch claim.
 func (c *GuardedDirClient) DeliverGuardedDirBootstrap(ctx context.Context, p Prepared, pre nativeidentity.DirPreStart,
-	dispatch string) (BootstrapFiles, error) {
+	dispatch string) (GuardedDirBootstrapFiles, error) {
 	if !hash(dispatch) || c.GuardedDirBootstrapDigest(p, pre) != dispatch {
-		return BootstrapFiles{}, ErrNative
+		return GuardedDirBootstrapFiles{}, ErrNative
 	}
 	stopped := func() (string, error) {
 		if c.scope(ctx) != nil {
@@ -354,7 +379,11 @@ func (c *GuardedDirClient) DeliverGuardedDirBootstrap(ctx context.Context, p Pre
 		}
 		return parseStopped(raw, p)
 	}
-	return c.transport.deliverBootstrap(ctx, p, pre.ResourceID, p.stagedBootstrap, stopped)
+	files, err := c.transport.deliverBootstrap(ctx, p, pre.ResourceID, p.stagedBootstrap, stopped)
+	if err != nil || !files.Valid() {
+		return GuardedDirBootstrapFiles{}, ErrNative
+	}
+	return GuardedDirBootstrapFiles{files: files, original: pre.Digest(), dispatch: dispatch, readBackAt: time.Now().UTC()}, nil
 }
 
 // SubmitGuardedDir is called only after the external one-attempt owner guard

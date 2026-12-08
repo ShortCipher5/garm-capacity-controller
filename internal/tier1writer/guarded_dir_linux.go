@@ -20,14 +20,16 @@ import (
 )
 
 const (
-	RouteGuardedDirGrant          = "/v1/tier1/dir/grant"
-	RouteGuardedDirAdmit          = "/v1/tier1/dir/admit"
-	RouteGuardedDirCreateClaim    = "/v1/tier1/dir/create-claim"
-	RouteGuardedDirBootstrapClaim = "/v1/tier1/dir/bootstrap-claim"
-	RouteGuardedDirPreStart       = "/v1/tier1/dir/pre-start"
-	RouteGuardedDirRecord         = "/v1/tier1/dir/record"
-	RouteGuardedDirRetained       = "/v1/tier1/dir/retained-delete"
-	RouteGuardedDirRelease        = "/v1/tier1/dir/release"
+	RouteGuardedDirGrant             = "/v1/tier1/dir/grant"
+	RouteGuardedDirAdmit             = "/v1/tier1/dir/admit"
+	RouteGuardedDirCreateClaim       = "/v1/tier1/dir/create-claim"
+	RouteGuardedDirBootstrapClaim    = "/v1/tier1/dir/bootstrap-claim"
+	RouteGuardedDirBootstrapRecord   = "/v1/tier1/dir/bootstrap-record"
+	RouteGuardedDirBootstrapRetained = "/v1/tier1/dir/retained-bootstrap"
+	RouteGuardedDirPreStart          = "/v1/tier1/dir/pre-start"
+	RouteGuardedDirRecord            = "/v1/tier1/dir/record"
+	RouteGuardedDirRetained          = "/v1/tier1/dir/retained-delete"
+	RouteGuardedDirRelease           = "/v1/tier1/dir/release"
 )
 
 type GuardedDirWriterEnrollment struct {
@@ -77,8 +79,22 @@ type GuardedDirPreStartRequest struct {
 	CreateClaim string `json:"create_claim"`
 }
 
-func (r GuardedDirPreStartRequest) writerGeneration() uint64    { return r.Generation }
-func (r GuardedDirCreateClaimRequest) writerGeneration() uint64 { return r.Generation }
+type GuardedDirBootstrapRecordRequest struct {
+	MutationHeader
+	RequestKey string          `json:"request_key"`
+	Receipt    json.RawMessage `json:"receipt"`
+}
+
+type GuardedDirBootstrapRetainedRequest struct {
+	Generation     uint64 `json:"generation"`
+	RequestKey     string `json:"request_key"`
+	ParentClaim    string `json:"parent_claim"`
+	BootstrapClaim string `json:"bootstrap_claim"`
+}
+
+func (r GuardedDirPreStartRequest) writerGeneration() uint64          { return r.Generation }
+func (r GuardedDirCreateClaimRequest) writerGeneration() uint64       { return r.Generation }
+func (r GuardedDirBootstrapRetainedRequest) writerGeneration() uint64 { return r.Generation }
 
 type GuardedDirRetainedDeleteRequest struct {
 	Generation uint64 `json:"generation"`
@@ -155,6 +171,7 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 	expected := admission.Tier1RoleOwner
 	switch r.URL.Path {
 	case RouteGuardedDirRecord, RouteGuardedDirRelease, RouteGuardedDirRetained, RouteGuardedDirCreateClaim, RouteGuardedDirBootstrapClaim, RouteGuardedDirPreStart:
+	case RouteGuardedDirBootstrapRecord, RouteGuardedDirBootstrapRetained:
 	case RouteGuardedDirGrant:
 		expected = admission.Tier1RoleAllocator
 	case RouteGuardedDirAdmit:
@@ -296,6 +313,45 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			return true
 		}
 		result, err := s.store.ReadActiveGuardedDirPreStart(ctx, lane.Route, in.Generation, peer, in.ParentClaim, in.CreateClaim)
+		if err != nil {
+			failed()
+			return true
+		}
+		writeJSON(w, http.StatusOK, result)
+	case RouteGuardedDirBootstrapRecord:
+		var in GuardedDirBootstrapRecordRequest
+		if _, err := decodeStrictJSON(w, r, &in); err != nil || in.OperationID != dirBootstrapRecordOperation(in.Receipt) {
+			failed()
+			return true
+		}
+		lane := s.dirEntry(in.RequestKey)
+		if lane.Lease == nil || !lane.Route.Allocation.Staged() || peer != lane.owner.OwnerClientLeaf {
+			failed()
+			return true
+		}
+		owner, err := nativeidentity.ObserveOwnerEpoch(ctx, lane.owner)
+		if err != nil {
+			failed()
+			return true
+		}
+		replay, seq, err := s.store.ActiveRecordGuardedDirBootstrap(ctx, env(in.MutationHeader, in), lane.Route, owner, in.Receipt)
+		if err != nil {
+			failed()
+			return true
+		}
+		writeJSON(w, http.StatusOK, good(in.MutationHeader, replay, seq))
+	case RouteGuardedDirBootstrapRetained:
+		var in GuardedDirBootstrapRetainedRequest
+		if _, err := decodeStrictJSON(w, r, &in); err != nil {
+			failed()
+			return true
+		}
+		lane := s.dirEntry(in.RequestKey)
+		if lane.Lease == nil || peer != lane.owner.OwnerClientLeaf {
+			failed()
+			return true
+		}
+		result, err := s.store.ReadActiveGuardedDirBootstrap(ctx, lane.Route, in.Generation, peer, in.ParentClaim, in.BootstrapClaim)
 		if err != nil {
 			failed()
 			return true
@@ -458,6 +514,30 @@ func (c *Client) ClaimGuardedDirBootstrap(ctx context.Context, request GuardedDi
 func (c *Client) ReadGuardedDirPreStart(ctx context.Context, request GuardedDirPreStartRequest) (nativeidentity.DirPreStart, error) {
 	var out nativeidentity.DirPreStart
 	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirPreStart, request, &out)
+	return out, err
+}
+
+func dirBootstrapRecordOperation(receipt []byte) string {
+	return DeterministicOperationID("dir-owner-bootstrap", nativeidentity.Fingerprint(receipt))
+}
+
+func (c *Client) RecordGuardedDirBootstrap(ctx context.Context, generation uint64, key string, receipt nativeidentity.DirBootstrapReceiptEnvelope) (MutationReceipt, error) {
+	var out MutationReceipt
+	raw, err := json.Marshal(receipt)
+	if err != nil {
+		return out, ErrConflict
+	}
+	request := GuardedDirBootstrapRecordRequest{
+		MutationHeader: MutationHeader{OperationID: dirBootstrapRecordOperation(raw), Generation: generation},
+		RequestKey:     key, Receipt: raw,
+	}
+	err = c.doJSON(ctx, http.MethodPost, RouteGuardedDirBootstrapRecord, request, &out)
+	return out, err
+}
+
+func (c *Client) ReadGuardedDirBootstrap(ctx context.Context, request GuardedDirBootstrapRetainedRequest) (nativeidentity.DirBootstrapReceiptEnvelope, error) {
+	var out nativeidentity.DirBootstrapReceiptEnvelope
+	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirBootstrapRetained, request, &out)
 	return out, err
 }
 

@@ -36,8 +36,8 @@ func SubmitGuardedDirOwnerPhase(ctx context.Context, client *nativeapi.GuardedDi
 // SubmitGuardedDirOwnerBootstrap is the separately spent root-only file
 // batch. A partial or uncertain write leaves the original in the stopped phase.
 func SubmitGuardedDirOwnerBootstrap(ctx context.Context, client *nativeapi.GuardedDirClient, keeper *writeranchor.RetirementClient,
-	head writeranchor.Head, attempt DirWriteAttempt, prepared nativeapi.Prepared, preflight DirWritePreflight) (writeranchor.Head, nativeapi.BootstrapFiles, error) {
-	var files nativeapi.BootstrapFiles
+	head writeranchor.Head, attempt DirWriteAttempt, prepared nativeapi.Prepared, preflight DirWritePreflight) (writeranchor.Head, nativeapi.GuardedDirBootstrapFiles, error) {
+	var files nativeapi.GuardedDirBootstrapFiles
 	if attempt.Phase != "bootstrap" || !client.MatchesAllocation(attempt.Allocation) ||
 		client.GuardedDirBootstrapDigest(prepared, attempt.PreStart) != attempt.DispatchHash {
 		return writeranchor.Head{}, files, ErrControl

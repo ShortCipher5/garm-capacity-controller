@@ -39,8 +39,10 @@ func TestStagedDirGrantBindsAuthenticStockCreate(t *testing.T) {
 	allocation := fixtureDirAllocation(f, owner)
 	allocation.Version, allocation.RequestKey = nativeidentity.DirStagedAllocationVersion, allocation.ID
 	storage := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, ed25519.SeedSize))
+	ownerSigner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, ed25519.SeedSize))
 	key := storage.Public().(ed25519.PublicKey)
-	pin := admission.GuardedDirRoute{Allocation: allocation, OwnerKey: strings.Repeat("c", 64), StorageKey: hex.EncodeToString(key), FreeFloor: 1 << 20}
+	pin := admission.GuardedDirRoute{Allocation: allocation, OwnerKey: hex.EncodeToString(ownerSigner.Public().(ed25519.PublicKey)),
+		StorageKey: hex.EncodeToString(key), FreeFloor: 1 << 20}
 
 	state, err := store.ReadBrokerGrantState(ctx)
 	if err != nil {
@@ -214,6 +216,43 @@ func TestStagedDirGrantBindsAuthenticStockCreate(t *testing.T) {
 	if bootStatement.Phase != "bootstrap" || bootStatement.OriginalSHA256 != pre.Digest() ||
 		bootStatement.DispatchSHA256 != wantDispatch || bootStatement.ClaimSHA256 == statement.ClaimSHA256 || bootStatement.HeadroomSHA256 != "" {
 		t.Fatalf("bootstrap authorization was not confined to exact stopped original")
+	}
+	readback := nativeidentity.DirBootstrapReceipt{
+		Version: nativeidentity.DirBootstrapReceiptVersion, PreStartSHA256: pre.Digest(), ClaimSHA256: bootStatement.ClaimSHA256,
+		DispatchSHA256: bootStatement.DispatchSHA256, ManifestSHA256: strings.Repeat("3", 64), JITSHA256: strings.Repeat("4", 64),
+		CompletedAt: time.Now().UTC(),
+	}
+	signedReceipt := func(receipt nativeidentity.DirBootstrapReceipt) json.RawMessage {
+		body, err := json.Marshal(receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig := ed25519.Sign(ownerSigner, append([]byte(receipt.Version+"\x00"), body...))
+		raw, err := json.Marshal(nativeidentity.DirBootstrapReceiptEnvelope{Statement: receipt, Signature: hex.EncodeToString(sig)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	bootstrapEnv := admission.Tier1WriterEnvelope{OperationID: strings.Repeat("5", 64), Generation: 1, Role: admission.Tier1RoleOwner,
+		CallerFingerprint: ownerLeaf, RequestDigest: strings.Repeat("4", 64)}
+	foreign := readback
+	foreign.ClaimSHA256 = statement.ClaimSHA256
+	if _, _, err := store.ActiveRecordGuardedDirBootstrap(ctx, bootstrapEnv, pin, owner, signedReceipt(foreign)); err == nil {
+		t.Fatal("CREATE authority accepted as bootstrap read-back")
+	}
+	receipt := signedReceipt(readback)
+	replay, sequence, err = store.ActiveRecordGuardedDirBootstrap(ctx, bootstrapEnv, pin, owner, receipt)
+	if err != nil || replay {
+		t.Fatalf("writer refused original bootstrap read-back: %v", err)
+	}
+	replay, replaySequence, err = store.ActiveRecordGuardedDirBootstrap(ctx, bootstrapEnv, pin, owner, receipt)
+	if err != nil || !replay || sequence != replaySequence {
+		t.Fatalf("bootstrap ACK retry changed the original: %v", err)
+	}
+	gotReceipt, err := store.ReadActiveGuardedDirBootstrap(ctx, pin, 1, ownerLeaf, pre.ParentClaim, bootStatement.ClaimSHA256)
+	if err != nil || !bytes.Equal(gotReceipt, receipt) {
+		t.Fatalf("bootstrap receipt was unavailable on retained read-back: %v", err)
 	}
 	gatewayClient, err := NewClient(ClientConfig{Endpoint: writerServer.URL, ServerLeafFingerprint: f.writer1FP,
 		ExpectedLineageID: f.lineageID}, f.gatewayTLS)
