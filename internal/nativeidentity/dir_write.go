@@ -1,0 +1,85 @@
+package nativeidentity
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/json"
+	"time"
+)
+
+const DirWriteVersion = "garm-native-dir-owner-write/v1"
+const DirWriteSignatureDomain = "garm-native-dir-owner-write/v1\x00"
+
+// DirWriteStatement is the canonical writer's one-phase authorization. For
+// STOP and DELETE the terminal job/intake fence must already be durable. For
+// DELETE the owner must also have proved termination of the original PID
+// namespace before the writer issues the claim.
+type DirWriteStatement struct {
+	Version        string    `json:"version"`
+	StorageBackend string    `json:"storage_backend"`
+	Phase          string    `json:"phase"`
+	OriginalSHA256 string    `json:"original_sha256"`
+	ClaimSHA256    string    `json:"claim_sha256"`
+	DispatchSHA256 string    `json:"dispatch_sha256"`
+	JobFenceSHA256 string    `json:"job_fence_sha256"`
+	NamespaceExit  string    `json:"namespace_exit_sha256"`
+	Challenge      string    `json:"challenge"`
+	ObservedAt     time.Time `json:"observed_at"`
+	ExpiresAt      time.Time `json:"expires_at"`
+}
+
+type DirWriteEnvelope struct {
+	Statement DirWriteStatement `json:"statement"`
+	Signature string            `json:"signature"`
+}
+
+type DirWriteAuthorization struct {
+	statement DirWriteStatement
+	signer    [ed25519.PublicKeySize]byte
+}
+
+func (a DirWriteAuthorization) Permits(phase, original, claim, dispatch, jobFence, namespaceExit string, at time.Time) bool {
+	s := a.statement
+	return s.Version == DirWriteVersion && s.Phase == phase && s.OriginalSHA256 == original &&
+		s.ClaimSHA256 == claim && s.DispatchSHA256 == dispatch && s.JobFenceSHA256 == jobFence &&
+		s.NamespaceExit == namespaceExit && !at.Before(s.ObservedAt) && at.Before(s.ExpiresAt)
+}
+
+func (a DirWriteAuthorization) IndependentOf(lease DirCustodyLease) bool {
+	return a.statement.Version == DirWriteVersion && lease.statement.Version == DirLeaseVersion && a.signer != lease.signer
+}
+
+func VerifyDirWriteAuthorization(raw []byte, pinned ed25519.PublicKey, challenge string, now time.Time) (DirWriteAuthorization, error) {
+	var env DirWriteEnvelope
+	if len(raw) == 0 || len(raw) > 4096 || !dirDigest(challenge) || now.IsZero() || json.Unmarshal(raw, &env) != nil {
+		return DirWriteAuthorization{}, ErrDirCustody
+	}
+	canonical, err := json.Marshal(env)
+	s := env.Statement
+	if err != nil || !bytes.Equal(raw, canonical) || s.Version != DirWriteVersion || s.StorageBackend != DirStorageBackend ||
+		!dirDigest(s.OriginalSHA256) || !dirDigest(s.ClaimSHA256) || !dirDigest(s.DispatchSHA256) || s.Challenge != challenge ||
+		s.ObservedAt.IsZero() || s.ObservedAt.Location() != time.UTC || s.ExpiresAt.Location() != time.UTC ||
+		now.Before(s.ObservedAt) || !now.Before(s.ExpiresAt) || s.ExpiresAt.Sub(s.ObservedAt) > 30*time.Second {
+		return DirWriteAuthorization{}, ErrDirCustody
+	}
+	switch s.Phase {
+	case "create", "start":
+		if s.JobFenceSHA256 != "" || s.NamespaceExit != "" {
+			return DirWriteAuthorization{}, ErrDirCustody
+		}
+	case "stop":
+		if !dirDigest(s.JobFenceSHA256) || s.NamespaceExit != "" {
+			return DirWriteAuthorization{}, ErrDirCustody
+		}
+	case "delete":
+		if !dirDigest(s.JobFenceSHA256) || !dirDigest(s.NamespaceExit) {
+			return DirWriteAuthorization{}, ErrDirCustody
+		}
+	default:
+		return DirWriteAuthorization{}, ErrDirCustody
+	}
+	if !validDirSignature(DirWriteSignatureDomain, env.Signature, s, pinned) {
+		return DirWriteAuthorization{}, ErrDirCustody
+	}
+	return DirWriteAuthorization{statement: s, signer: [ed25519.PublicKeySize]byte(pinned)}, nil
+}

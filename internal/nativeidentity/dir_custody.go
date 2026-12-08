@@ -32,7 +32,10 @@ type DirLeaseEnvelope struct {
 	Signature string            `json:"signature"`
 }
 
-type DirCustodyLease struct{ statement DirLeaseStatement }
+type DirCustodyLease struct {
+	statement DirLeaseStatement
+	signer    [ed25519.PublicKeySize]byte
+}
 
 func (l DirCustodyLease) PermitsCreate(a DirAllocation, at time.Time) bool {
 	return a.Valid() && l.fresh(at) && l.statement.PreStartSHA256 == "" && l.statement.AllocationSHA256 == a.Digest()
@@ -66,11 +69,18 @@ func VerifyDirCustodyLease(data []byte, key ed25519.PublicKey, challenge string,
 		now.Before(s.ObservedAt) || !now.Before(s.ExpiresAt) || s.ExpiresAt.Sub(s.ObservedAt) > 30*time.Second {
 		return DirCustodyLease{}, ErrDirCustody
 	}
-	signature, err := hex.DecodeString(env.Signature)
-	payload, marshalErr := json.Marshal(s)
-	if err != nil || len(signature) != ed25519.SignatureSize || hex.EncodeToString(signature) != env.Signature || marshalErr != nil ||
-		!ed25519.Verify(key, append([]byte(DirLeaseSignatureDomain), payload...), signature) {
+	if !validDirSignature(DirLeaseSignatureDomain, env.Signature, s, key) {
 		return DirCustodyLease{}, ErrDirCustody
 	}
-	return DirCustodyLease{statement: s}, nil
+	return DirCustodyLease{statement: s, signer: [ed25519.PublicKeySize]byte(key)}, nil
+}
+
+func validDirSignature(domain, encoded string, statement any, key ed25519.PublicKey) bool {
+	if len(key) != ed25519.PublicKeySize || bytes.Equal(key, make([]byte, ed25519.PublicKeySize)) || len(encoded) != ed25519.SignatureSize*2 {
+		return false
+	}
+	signature, err := hex.DecodeString(encoded)
+	payload, marshalErr := json.Marshal(statement)
+	return err == nil && hex.EncodeToString(signature) == encoded && marshalErr == nil &&
+		ed25519.Verify(key, append([]byte(domain), payload...), signature)
 }
