@@ -191,6 +191,83 @@ func TestScalingSummaryWithholdsConflictingUpstreamPool(t *testing.T) {
 	}
 }
 
+func TestScalingSummaryShowsSharedCapHeldByOriginalRepo(t *testing.T) {
+	const (
+		repoA = "11111111-2222-4333-8444-555555555555"
+		repoB = "22222222-2222-4333-8444-555555555555"
+		poolA = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+		poolB = "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+		group = "cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	)
+	budget := admission.Resources{CPU: 4000, RAM: 8192, Runners: 4}
+	store, err := admission.OpenSQLite(filepath.Join(t.TempDir(), "ledger.db"), admission.Config{
+		Global: budget,
+		Hosts:  map[string]admission.Host{"host": {Budget: budget, Mode: "enabled", ObservedAt: time.Now().UTC()}},
+		Pools: map[string]admission.Pool{
+			poolA: {Budget: budget, Hosts: []string{"host"}},
+			poolB: {Budget: budget, Hosts: []string{"host"}},
+		},
+		MaxObservationAge: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	ctx := t.Context()
+	reconcile := func(resources []admission.InventoryResource) {
+		t.Helper()
+		fence, err := store.BeginReconciliation(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CompleteReconciliation(ctx, fence, admission.InventorySnapshot{
+			Hosts: []admission.HostObservation{{Host: "host", ObservedAt: time.Now().UTC(), Healthy: true,
+				GarmComplete: true, IncusComplete: true, OperationsComplete: true, Bounded: true}},
+			Resources: resources,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcile(nil)
+	if err := store.ReplaceBrokerPolicy(ctx, admission.BrokerPolicy{
+		Repositories: []admission.BrokerRepositoryPolicy{
+			{ID: repoA, Weight: 1, MaxRunners: 2, Pools: []admission.BrokerPoolPolicy{{ID: poolA, MaxRunners: 2}}},
+			{ID: repoB, Weight: 1, MaxRunners: 2, Pools: []admission.BrokerPoolPolicy{{ID: poolB, MaxRunners: 2}}},
+		},
+		Groups: []admission.ServerGroup{{ID: group, Name: "Shared Linux", Hosts: []string{"host"},
+			Repositories: []string{repoA, repoB}, Pools: []string{},
+			Limit: admission.Resources{CPU: 2000, RAM: 4096, Runners: 1}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reconcile([]admission.InventoryResource{
+		{Host: "host", ID: "original", Pool: poolA, Resources: admission.Resources{CPU: 1000, RAM: 1024, Runners: 1}, State: "unknown"},
+	})
+	token := strings.Repeat("1", 64)
+	h, err := New(store, token, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://127.0.0.1/admin/api/v1/scaling-summary", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	result := httptest.NewRecorder()
+	h.ServeHTTP(result, req)
+	var view ScalingSummaryView
+	if result.Code != http.StatusOK || json.Unmarshal(result.Body.Bytes(), &view) != nil ||
+		len(view.Repositories) != 2 || len(view.Groups) != 1 {
+		t.Fatalf("scaling summary status=%d body=%s", result.Code, result.Body)
+	}
+	if b := view.Repositories[1]; b.RepositoryID != repoB || b.LiveAllocatedRunners != 0 {
+		t.Fatalf("repo B inherited another repo's charge: %+v", b)
+	}
+	g := view.Groups[0]
+	if g.ID != group || g.Name != "Shared Linux" || len(g.Pools) != 2 || g.Pools[1] != poolB ||
+		g.Charged.Runners != 1 || g.Limit.Runners != 1 || g.PlacementHold != "ledger_budget_reached" ||
+		g.ChargeDetails == nil || g.ChargeDetails.UnknownRunners != 1 || g.ChargeDetails.UnusedGrantRunners != 0 {
+		t.Fatalf("shared group lost the original charge or misattributed its state: %+v", g)
+	}
+}
+
 func TestScalingRepositoryChargesIncludesHistoricalSiblingsAndWithholdsAmbiguousOwners(t *testing.T) {
 	state := admission.BrokerGrantState{
 		Policy: admission.BrokerPolicy{Repositories: []admission.BrokerRepositoryPolicy{

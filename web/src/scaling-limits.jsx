@@ -37,6 +37,42 @@ function PlacementStatus({ entry, withinLimit, upstreamVerified = true }) {
   return <span className="pill green">{withinLimit}</span>;
 }
 
+function SharedGroupCapacity({ group }) {
+  const { limit, charged, charge_details: details } = group;
+  if (!limit || !charged) return <div>Shared group charges unavailable</div>;
+  const dimensions = [
+    ["CPU", limit.cpu_millis, charged.cpu_millis],
+    ["RAM", limit.ram_mib, charged.ram_mib],
+    ["runner slots", limit.runners, charged.runners],
+  ];
+  const zero = dimensions.filter(([, cap]) => cap === 0).map(([name]) => name);
+  const full = dimensions.filter(([, cap, used]) => cap > 0 && used >= cap).map(([name]) => name);
+  return (
+    <div className="shared-group-capacity">
+      <div>Shared group {group.name || group.id} · {charged.runners}/{limit.runners} slots charged</div>
+      {details ? <div>{details.unknown_runners} unknown · {details.unused_grant_runners} unused grants (included in charges)</div>
+        : <div>Shared charge breakdown unavailable</div>}
+      {zero.length > 0 && <div className="drain-warning">Zero shared budget for {zero.join(", ")}. <a href="#broker-policy">Review shared group limits</a>.</div>}
+      {full.length > 0 && <div className="drain-warning">Shared limit reached for {full.join(", ")}. <a href="#lifecycle">Inspect retained charges and original outcomes</a>.</div>}
+    </div>
+  );
+}
+
+function PoolHoldAction({ hold, settingsObserved }) {
+  switch (hold) {
+    case "ledger_reconciliation_required":
+      return <div><a href="#lifecycle">Review reconciliation and original outcomes</a></div>;
+    case "pool_profile_unverified":
+    case "ledger_pool_unassigned":
+      return <div><a href="#pools">Verify the exact pool assignment and runner-size mapping</a></div>;
+    case "upstream_pool_ownership_conflict":
+    case "upstream_pool_disabled":
+      return <div>Verify the exact pool and its reviewed settings in native GARM.</div>;
+    default:
+      return settingsObserved ? null : <div>Refresh to check for verified GARM settings.</div>;
+  }
+}
+
 export function ScalingLimitsSummary({ read, initialView = null }) {
   const [view, setView] = useState(initialView);
   const [busy, setBusy] = useState(false);
@@ -46,6 +82,7 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
     if (busy || typeof read !== "function") return;
     setBusy(true);
     setMessage("");
+    setView(null);
     try {
       const next = await read();
       setView(next);
@@ -54,6 +91,13 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
       setMessage(err instanceof Error ? err.message : "Scaling and limit summary is unavailable.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  const groupsByPool = new Map();
+  for (const group of view?.groups || []) {
+    for (const pool of group.pools || []) {
+      groupsByPool.set(pool, groupsByPool.has(pool) ? null : group);
     }
   }
 
@@ -104,6 +148,7 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
           </div>
 
           <h3>Repository weights, pool caps, warm-idle targets &amp; upstream GARM settings</h3>
+          <p>Placement explanations below describe recorded constraints at this snapshot. The current allocator decision is unavailable here. <a href="#demand-observer-status">Check observed demand and freshness</a>.</p>
           {view.repositories?.length > 0 ? (
             <div className="table-wrap">
               <table>
@@ -128,7 +173,7 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
                         <td>{repo.upstream_pool_balancing_type ? `Balancer: ${repo.upstream_pool_balancing_type}` : (view.upstream_garm_available ? "Not observed in GARM" : "Upstream GARM not connected")}</td>
                         <td>{repo.live_allocated_runners}{repo.charge_attribution === "incomplete" && <div>Partial attribution</div>}</td>
                         <td>
-                          <PlacementStatus entry={repo} withinLimit="Within controller cap" />
+                          <PlacementStatus entry={repo} withinLimit="Within repository cap" />
                         </td>
                       </tr>
                       {(repo.pools || []).map((pool) => (
@@ -148,8 +193,12 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
                           </td>
                           <td>{pool.ledger_charged ? resources(pool.ledger_charged) : pool.live_allocated_runners}</td>
                           <td>
-                            <PlacementStatus entry={pool} withinLimit="Within controller cap"
+                            <PlacementStatus entry={pool} withinLimit="Within pool cap"
                               upstreamVerified={pool.upstream_state === "observed" && Boolean(pool.upstream_garm)} />
+                            <PoolHoldAction hold={pool.placement_hold}
+                              settingsObserved={pool.upstream_state === "observed" && Boolean(pool.upstream_garm)} />
+                            {groupsByPool.get(pool.pool_id) && <SharedGroupCapacity group={groupsByPool.get(pool.pool_id)} />}
+                            {groupsByPool.has(pool.pool_id) && groupsByPool.get(pool.pool_id) === null && <div>Shared group membership unverified</div>}
                           </td>
                         </tr>
                       ))}
@@ -168,7 +217,7 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
               <ul>
                 {view.groups.map((g) => (
                   <li key={g.id}>
-                    <strong>{g.id}</strong>: hosts <code>{g.hosts.join(", ")}</code>, pools <code>{g.pools.join(", ")}</code> · cap {g.controller_max_runners}, live {g.live_allocated_runners}
+                    <strong>{g.name || g.id}</strong> · hosts <code>{g.hosts.join(", ")}</code>, pools <code>{g.pools.join(", ")}</code> · {g.live_allocated_runners}/{g.controller_max_runners} slots charged
                     {g.limit && g.charged && <div>Budget {resources(g.limit)} · Charged {resources(g.charged)}</div>}
                     {g.over_limit_new_placements_stopped ? <> · <strong>Over limit — new placements stopped</strong></> :
                       g.placement_hold && <div>{placementHoldLabel(g.placement_hold)}</div>}

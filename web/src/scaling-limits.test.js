@@ -109,8 +109,47 @@ test("ScalingLimitsSummary displays desired controller policy vs effective upstr
     assert.match(html, /pill amber">GARM pool ownership conflict/);
     assert.match(html, /pill amber">Upstream settings unverified/);
     assert.equal((html.match(/pill amber">Placement held/g) || []).length, 2);
-    assert.doesNotMatch(html, /Within controller cap/);
+    assert.doesNotMatch(html, /Within (repository|pool) cap/);
     assert.match(html, /charged runners have unresolved repository ownership/);
+  } finally {
+    await server.close();
+  }
+});
+
+test("ScalingLimitsSummary explains a shared hold without claiming a current allocator decision", async () => {
+  const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: "custom" });
+  try {
+    const { ScalingLimitsSummary } = await server.ssrLoadModule("/src/scaling-limits.jsx");
+    const budget = { cpu_millis: 4000, ram_mib: 4096, runners: 1 };
+    const charged = { cpu_millis: 1000, ram_mib: 1024, runners: 1 };
+    const view = {
+      observed_at: "2026-12-07T12:00:00Z",
+      ledger_sequence: 42,
+      global: { id: "global", budget, allocated: charged },
+      repositories: ["repo-a", "repo-b"].map((id, index) => ({
+        repository_id: id,
+        controller_max_runners: 2,
+        live_allocated_runners: index === 0 ? 1 : 0,
+        pools: [{ pool_id: `pool-${id}`, controller_max_runners: 2, upstream_state: "unavailable" }],
+      })),
+      groups: [{
+        id: "linux", name: "Shared Linux", hosts: ["host"], pools: ["pool-repo-a", "pool-repo-b"],
+        controller_max_runners: 1, live_allocated_runners: 1, limit: budget, charged,
+        charge_details: { unknown_runners: 1, unused_grant_runners: 0 },
+      }],
+    };
+    const render = value => renderToStaticMarkup(React.createElement(ScalingLimitsSummary, { initialView: value }));
+    const html = render(view);
+    const waitingPool = html.slice(html.indexOf("pool-repo-b"));
+    assert.match(waitingPool, /Shared group Shared Linux · 1\/1 slots charged/);
+    assert.match(waitingPool, /1 unknown · 0 unused grants/);
+    assert.match(waitingPool, /Shared limit reached for runner slots/);
+    assert.match(waitingPool, /Inspect retained charges and original outcomes/);
+    assert.match(html, /current allocator decision is unavailable here/);
+
+    const partial = render({ ...view, groups: [{ ...view.groups[0], limit: { ...budget, cpu_millis: 0 }, charge_details: undefined }] });
+    assert.match(partial, /Zero shared budget for CPU/);
+    assert.match(partial, /Shared charge breakdown unavailable/);
   } finally {
     await server.close();
   }

@@ -1154,12 +1154,21 @@ export function IncusHostSetup({onDiscoveryHint}) {
     {target.bootstrap&&<p>Fresh host connector: create restricted project <code>{target.bootstrap.project}</code>; attach the verified minimal root pool and managed bridge to its default profile; trust only the client certificate <code>{target.bootstrap.client_certificate_sha256}</code> in this project; then bind the Incus HTTPS listener to <code>{target.bootstrap.listen}</code>. This client can manage resources in the project, not on the entire host. The private key never goes to the server. Existing setups are not modified.</p>}
     {cleanBaseline&&<p>Prepared clean-image target. This route checks for an existing pristine Incus installation and does not install packages.</p>}
     <p>Last installation: {installationStatus(target)}</p>
-    {held&&<p>{holdMessage}</p>}
+    {held&&<p>{holdMessage} {target.completed_setup_recovery_available===true
+      ? "Verify the original completed setup receipt below."
+      : "Ask the host operator to reconcile the original setup attempt."}</p>}
     {held&&target.completed_setup_recovery_available===true&&<button type="button" disabled={busy||target.running} onClick={()=>send("recover_completed_setup")}>Verify original completed setup receipt</button>}
     {!review&&<SetupWorkflow workflow={target.workflow}/>}
     <button type="button" disabled={busy||target.running} onClick={()=>send("inspect")}>Inspect host without installing</button></>}
     {review&&<><h5>Read-only host observation</h5><SetupWorkflow workflow={review.workflow}/><p>{(cleanBaseline?cleanBaselineSummary:states)[review.report.state]} {(!cleanBaseline||review.report.state!=="missing")&&review.report.server_version&&(review.report.state==="missing"?"Debian package candidate: ":"Daemon version: ")+review.report.server_version+"."}</p>
     <HostPreflight preflight={review.host_preflight} incusState={review.report.state} rootDriver={review.report.root_storage_driver}/>
+    {review.report.state!=="configured"&&!held&&<p>
+      <strong>Next step.</strong> {reviewAvailable
+        ? "Review the pinned setup changes below and apply only after approval."
+        : review.report.state==="pristine_missing_dnsmasq"&&target?.bridge_apply_configured===true
+          ? "Check the reviewed bridge prerequisite below before requesting another setup review."
+          : "Keep the host as it is and review the Incus and connector evidence with the host operator."}
+    </p>}
     {review.report.state==="configured"&&<p>Default profile root storage {typeof review.report.root_storage_driver==="string" && /^[a-z][a-z0-9-]{0,31}$/.test(review.report.root_storage_driver)
       ? <><code>{review.report.root_storage_driver}</code>.</>
       : "could not be verified."} Stock GARM supports <code>dir</code>. Guarded scaling requires separately qualified <code>ZFS</code> storage.</p>}
