@@ -24,6 +24,19 @@ def baseline():
 
 
 class CleanBaselineRecipeTests(unittest.TestCase):
+    def test_completed_receipt_requires_exact_attempt_and_scope(self):
+        attempt, certificate, scope = "a" * 64, "b" * 64, "c" * 64
+        pending = f"unknown {attempt}\n".encode("ascii")
+        terminal = f"verified {attempt} {certificate} {scope}\n".encode("ascii")
+        self.assertEqual(recipe.completed_clean_certificate(pending + terminal, attempt, scope), certificate)
+        for raw, expected, expected_scope in (
+            (pending, attempt, scope), (terminal, attempt, scope), (pending + terminal[:-1], attempt, scope),
+            (pending + terminal + pending, attempt, scope), (pending + terminal, "d" * 64, scope),
+            (pending + terminal, attempt, "d" * 64),
+        ):
+            with self.subTest(raw=raw, expected=expected, scope=expected_scope), self.assertRaises(recipe.Unknown):
+                recipe.completed_clean_certificate(raw, expected, expected_scope)
+
     def test_entrypoint_positive_and_rederived_binding(self):
         clean = baseline()
         nonce = "a"*64

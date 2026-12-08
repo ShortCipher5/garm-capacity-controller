@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 )
 
 var errRepositoryPreactivationUnavailable = errors.New("original registration and disabled pool observations unavailable or conflicting")
@@ -33,6 +34,7 @@ type RepositoryPreactivationReviewer struct {
 	originRequestID string
 	stage           DisabledPoolStageScope
 	github          *demandobserver.RepositoryIdentityReader
+	manual          *manualRepositoryPlan
 	inFlight        atomic.Bool
 }
 
@@ -80,7 +82,7 @@ func (m *Manager) reviewRepositoryPreactivation(ctx context.Context, origin regi
 }
 
 // No manager gate or write connection is held by this optional diagnostic.
-func (m *Manager) reviewOriginalRepositoryPreactivation(ctx context.Context, originID string, expected *registrationOriginScope, stage DisabledPoolStageScope, github *demandobserver.RepositoryIdentityReader) (repositoryPreactivationObservation, error) {
+func (m *Manager) reviewOriginalRepositoryPreactivation(ctx context.Context, originID string, expected *registrationOriginScope, stage DisabledPoolStageScope, github *demandobserver.RepositoryIdentityReader, manual ...*manualRepositoryPlan) (repositoryPreactivationObservation, error) {
 	started := time.Now()
 	refuse := func() (repositoryPreactivationObservation, error) {
 		return repositoryPreactivationObservation{}, errRepositoryPreactivationUnavailable
@@ -114,7 +116,7 @@ func (m *Manager) reviewOriginalRepositoryPreactivation(ctx context.Context, ori
 		return refuse()
 	}
 	defer db.Close()
-	oldOrigin, oldStage, err := m.readPreactivationPair(ctx, db, originID, stage)
+	oldOrigin, oldStage, err := m.readPreactivationPair(ctx, db, originID, stage, manual...)
 	origin := oldOrigin.Scope
 	sourceMatches := func() bool {
 		return github.MatchesGARMRepositoryLocator(stage.RepositoryID) &&
@@ -126,6 +128,12 @@ func (m *Manager) reviewOriginalRepositoryPreactivation(ctx context.Context, ori
 	first, err := github.ReviewBeforeSource(ctx, current)
 	if err != nil || !origin.sameGitHub(first) {
 		return refuse()
+	}
+	if len(manual) == 1 && manual[0] != nil {
+		remote, ok := m.remote.(*garmapi.ManagementClient)
+		if !ok || remote.VerifyStockRegistrationHandoff(ctx, manual[0].readback(), current, false) != nil {
+			return refuse()
+		}
 	}
 	observed, err := source.ObserveDisabledRepoPoolBeforeSource(ctx, stage.RepositoryID, stage.PoolID, oldStage.spec, current)
 	if err != nil || observed.ForgeEndpointName != origin.ForgeEndpoint {
@@ -141,7 +149,7 @@ func (m *Manager) reviewOriginalRepositoryPreactivation(ctx context.Context, ori
 	}
 	// Both prior records and the unresolved barrier are checked afresh in
 	// one consistent snapshot. This cannot fence a subsequent source change.
-	newOrigin, newStage, err := m.readPreactivationPair(ctx, db, originID, stage)
+	newOrigin, newStage, err := m.readPreactivationPair(ctx, db, originID, stage, manual...)
 	if err != nil || newOrigin != oldOrigin || newStage.signature != oldStage.signature ||
 		!origin.sameGitHub(first) || !origin.sameGitHub(last) || !sourceMatches() || !current() {
 		return refuse()
@@ -150,7 +158,7 @@ func (m *Manager) reviewOriginalRepositoryPreactivation(ctx context.Context, ori
 		GitHubID: origin.GitHubID, GitHubOwnerID: origin.GitHubOwnerID, GitHubSource: origin.GitHubSource}, nil
 }
 
-func (m *Manager) readPreactivationPair(ctx context.Context, db *sql.DB, id string, scope DisabledPoolStageScope) (registrationOriginRecord, confirmedStage, error) {
+func (m *Manager) readPreactivationPair(ctx context.Context, db *sql.DB, id string, scope DisabledPoolStageScope, manual ...*manualRepositoryPlan) (registrationOriginRecord, confirmedStage, error) {
 	var none registrationOriginRecord
 	var noStage confirmedStage
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -161,7 +169,7 @@ func (m *Manager) readPreactivationPair(ctx context.Context, db *sql.DB, id stri
 	if repositoryReviewAuditBound(ctx, tx) != nil {
 		return none, noStage, ErrJournal
 	}
-	original, err := m.readConfirmedPreactivationOrigin(ctx, tx, id, scope.RepositoryID, scope.ForgeEndpoint)
+	original, err := m.readStockStageRegistration(ctx, tx, id, scope.RepositoryID, scope.ForgeEndpoint, manual...)
 	if err != nil {
 		return none, noStage, ErrJournal
 	}
@@ -193,6 +201,17 @@ func (m *Manager) readPreactivationPair(ctx context.Context, db *sql.DB, id stri
 		return none, noStage, ErrJournal
 	}
 	return original, stage, nil
+}
+
+func (m *Manager) readStockStageRegistration(ctx context.Context, tx *sql.Tx, id, repoID, forge string, manual ...*manualRepositoryPlan) (registrationOriginRecord, error) {
+	if len(manual) == 1 && manual[0] != nil {
+		p := *manual[0]
+		if p.id() != id || p.RepositoryID != repoID || p.Scope.ForgeEndpoint != forge {
+			return registrationOriginRecord{}, ErrJournal
+		}
+		return m.readManualRepositoryLink(ctx, tx, p)
+	}
+	return m.readConfirmedPreactivationOrigin(ctx, tx, id, repoID, forge)
 }
 
 // repositoryReviewAuditBound refuses incomplete scans for either observation.

@@ -251,6 +251,7 @@ export function HostPreflight({preflight, incusState, rootDriver}) {
     <p>Read-only observations for this pinned host. Inspection does not install, repair or qualify anything, and it does not enable placement.</p>
     {preflight?.stock_dir_apply_withheld===true&&<p>ZFS was requested. Guided ZFS setup is not offered, and Stock dir will not be used as a fallback. Review storage separately.</p>}
     {stockZFSLimitation&&<p>{zfsLimitationMessage}</p>}
+    {preflight?.zfs?.limitation==="signed_zfs_witness_unavailable"&&<p>The commissioned signed ZFS witness did not provide current verified inventory. Physical pool and dataset identity are unknown.</p>}
     <dl>{rows.map(([key,label,states])=>{
       // Only fixed vetted labels are printed, never remote command output,
       // reason text, or action names supplied by the server response.
@@ -536,7 +537,7 @@ export function BridgePackage({target, plan, refusalCode, busy, blocked, status,
     ? bridgeRefusalMessages[refusalCode] : null;
   return <section aria-label="Bridge package prerequisite">
     <h5>Bridge package prerequisite</h5>
-    <p>This separately reviewed change installs only the exact Debian <code>dnsmasq-base</code> package. It does not initialize Incus, enroll a host or enable placement. Re-enter the Incus setup token for each request.</p>
+    <p>Review the exact Debian <code>dnsmasq-base</code> package and its required package closure. Incus initialization and enrollment require separate reviews. Re-enter the Incus setup token for each request.</p>
     <button type="button" disabled={busy||blocked||Boolean(status)} onClick={()=>onSend("bridge_review")}>Review bridge package</button>
     {refusalText&&<p role="status">{refusalText}</p>}
     {current&&<>
@@ -546,10 +547,10 @@ export function BridgePackage({target, plan, refusalCode, busy, blocked, status,
         {current.effectSummary.closurePackages?.length>0&&<><dt>Ordered package closure</dt><dd><code>{current.effectSummary.closurePackages.join(", ")}</code></dd></>}
         <dt>Frozen payload scope</dt><dd>{current.effectSummary.files} file(s), {current.effectSummary.dirs} directorie(s), {current.effectSummary.symlinks} symlink(s), {current.effectSummary.conffiles} conffile(s), {current.effectSummary.dependencies} declared dependency clause(s).</dd>
         <dt>Confined execution checks</dt><dd>{current.effectSummary.confinedScripts?.length>0||current.effectSummary.confinedTriggers?.length>0
-          ? <>Audited SHA-256-pinned confined effects active ({current.effectSummary.confinedScripts?.length||0} pinned script(s), {current.effectSummary.confinedTriggers?.length||0} pinned trigger tool(s)); zero unpinned scripts, zero service actions, and live dpkg prestate, locks, diversions, and triggers are rechecked under held locks before any write.</>
+          ? <>Reviewed effects for <code>{[...current.effectSummary.confinedScripts,...current.effectSummary.confinedTriggers].join(", ")}</code>. The worker rechecks the pinned tools, live dpkg prestate, diversions, and triggers under held locks.</>
           : "Zero maintainer scripts, zero service actions, and zero explicit triggers verified in archive; live dpkg prestate, locks, diversions, and file triggers are rechecked under held locks before any write."}</dd>
       </dl>}
-      <label><input type="checkbox" checked={approved} disabled={busy} onChange={e=>onApprove(e.target.checked)}/> I approve installing only this bridge package on the pinned target.</label>
+      <label><input type="checkbox" checked={approved} disabled={busy} onChange={e=>onApprove(e.target.checked)}/> I approve this reviewed bridge package change on the pinned target.</label>
       <button type="button" disabled={busy||!approved} onClick={()=>onSend("bridge_apply")}>Install reviewed bridge package</button>
     </>}
     <button type="button" disabled={busy} onClick={()=>onSend("bridge_receipt")}>Check bridge package receipt without installing</button>
@@ -688,6 +689,84 @@ export function ReviewedRepositoryOrigin({target, blocked, attempt, onAttempt, i
       </dl>
       <p role="status">Original repository acknowledgment verified. Next step: review and stage a disabled Stock pool for this acknowledged repository. Placement is not enabled.</p>
     </>:attempt&&<p role="status">{busy?"Checking original repository receipt…":"Repository registration held for read-only receipt recovery. No retry was sent."}</p>}
+    {message&&<p role="status">{message}</p>}
+  </section>;
+}
+
+const hasStockHandoff = target => typeof target?.target_id==="string" && target.repository_handoff_target===target.target_id;
+
+function readStockHandoff(value, target, status) {
+  const numericGitHubID=id=>typeof id==="string" && /^[1-9][0-9]{0,18}$/.test(id);
+  if (value?.target!==target.target_id || value.status!==status || !linkUUID(value.link_id) || !linkUUID(value.repository_id) ||
+      !numericGitHubID(value.github_id) || !numericGitHubID(value.github_owner_id) || !safeGitHubSegment(value.owner) ||
+      !safeGitHubSegment(value.name) || !positiveInt(value.credential_id) || !stockStageLabel(value.credential_name) ||
+      !stockStageLabel(value.forge_endpoint) || !Number.isFinite(linkUTC(value.credential_updated_at)) ||
+      !Number.isFinite(linkUTC(value.observed_at))) return null;
+  return value;
+}
+
+function StockRepositoryHandoff({target, blocked}) {
+  const token=useRef(null), active=useRef(null), epoch=useRef(0);
+  const [review,setReview]=useState(null), [linked,setLinked]=useState(null), [approved,setApproved]=useState(false);
+  const [busy,setBusy]=useState(false), [message,setMessage]=useState("");
+  useEffect(()=>{
+    const restored=e=>{if(e.persisted){epoch.current++;setReview(null);setLinked(null);setApproved(false);if(token.current)token.current.value="";}};
+    window.addEventListener("pageshow",restored);
+    return ()=>{active.current?.abort();active.current=null;window.removeEventListener("pageshow",restored);};
+  },[]);
+  const valid=review?.target===target && !blocked && bridgePreviewRemaining(review,readBridgePreviewClock(),review.receivedAt)>0 ? review : null;
+  async function send(action) {
+    if(active.current || (action!=="status" && blocked) || (action==="confirm" && (!valid || !approved)))return;
+    const credential=token.current.value.trim(); token.current.value="";
+    if(!validReviewDigest(credential)){setMessage("Enter the management token for the repository handoff.");return;}
+    const startedAt=readBridgePreviewClock(), currentEpoch=epoch.current;
+    if(action==="review"&&!startedAt){setMessage("The review clock is unavailable.");return;}
+    const controller=new AbortController(); active.current=controller;
+    const timer=setTimeout(()=>controller.abort(),12000);
+    setBusy(true);setReview(null);setLinked(null);setApproved(false);setMessage("");
+    try {
+      const body=action==="confirm"?{target:target.target_id,review_token:valid.data.review_token,confirm:true}:{target:target.target_id};
+      const response=await fetch("/admin/api/v1/incus-setup/repository-handoff/"+action,{
+        method:"POST",signal:controller.signal,redirect:"error",cache:"no-store",credentials:"omit",
+        headers:{Authorization:"Bearer "+credential,"Content-Type":"application/json",Accept:"application/json"},body:JSON.stringify(body)});
+      const data=await response.json();
+      if(active.current!==controller || currentEpoch!==epoch.current)return;
+      const view=response.status===200 && readStockHandoff(data,target,action==="review"?"verified_native_registration":"linked_verified_native_registration");
+      if(!view)throw Error();
+      if(action==="review"){
+        const expiresAt=linkUTC(view.expires_at), receivedAt=readBridgePreviewClock();
+        const next={target,data:view,expiresAt,receivedAt,startedAt,remainingMs:Math.min(expiresAt-startedAt.wall,120000)};
+        if(!validReviewDigest(view.review_token) || !Number.isFinite(expiresAt) || !(bridgePreviewRemaining(next,receivedAt,startedAt)>0))throw Error();
+        setReview(next);
+      }else{
+        if(action==="confirm" && ["link_id","repository_id","github_id","github_owner_id","owner","name","credential_id","credential_name","credential_updated_at","forge_endpoint"]
+          .some(key=>view[key]!==valid.data[key]))throw Error();
+        setLinked(view);
+      }
+    }catch{
+      if(active.current===controller && currentEpoch===epoch.current)setMessage(action==="confirm"?
+        "The controller link could not be confirmed. Check its status before requesting another review.":
+        "No link was verified. Check the exact native registration, GitHub identity, and credential scope in their respective consoles.");
+    }finally{clearTimeout(timer);if(active.current===controller){active.current=null;setBusy(false);}}
+  }
+  const shown=valid?.data || linked;
+  return <section aria-label="Stock GARM repository handoff">
+    <h5>Stock GARM repository handoff</h5>
+    <p>Register the repository in native GARM using the approved GitHub App credential. Record the exact registration with the controller administrator. If GARM returns an ambiguous result, resolve it in native GARM before commissioning the returned registration.</p>
+    <label>Repository handoff management token <input type="password" autoComplete="off" ref={token} disabled={busy}/></label>
+    <button type="button" disabled={blocked||busy} onClick={()=>send("review")}>Review native registration</button>
+    <button type="button" disabled={busy} onClick={()=>send("status")}>Check verified repository link</button>
+    {shown&&<dl>
+      <dt>GitHub repository</dt><dd><code>{shown.owner}/{shown.name}</code></dd>
+      <dt>GitHub numeric repository and owner IDs</dt><dd><code>{shown.github_id}</code> and <code>{shown.github_owner_id}</code></dd>
+      <dt>Native GARM registration</dt><dd><code>{shown.repository_id}</code></dd>
+      <dt>Native GitHub App credential scope</dt><dd><code>{shown.credential_name}</code> · <code>{shown.credential_id}</code> · <code>{shown.forge_endpoint}</code> · updated <code>{shown.credential_updated_at}</code></dd>
+    </dl>}
+    {valid&&<>
+      <label><input type="checkbox" checked={approved} disabled={busy} onChange={e=>setApproved(e.target.checked)}/> I confirm this exact registration and GitHub identity.</label>
+      <button type="button" disabled={busy||!approved} onClick={()=>send("confirm")}>Link or refresh verified repository</button>
+    </>}
+    {linked&&<p role="status">The controller link is recorded and the native registration was verified. Continue with disabled pool staging.</p>}
     {message&&<p role="status">{message}</p>}
   </section>;
 }
@@ -956,6 +1035,8 @@ export function IncusHostSetup({onDiscoveryHint}) {
   }
   async function send(action){
     if(active.current || (action!=="list"&&!target) || (action==="apply"&&(!reviewAvailable||!approved||(cleanBaseline&&!cleanReviewCurrent()))))return;
+    const recover=action==="recover_completed_setup";
+    if(recover && (!held || target.completed_setup_recovery_available!==true))return;
     const bridge=["bridge_review","bridge_apply","bridge_receipt"].includes(action);
     const bridgeChange=action==="bridge_apply";
     if (bridge && (target.bridge_apply_configured!==true ||
@@ -1025,6 +1106,14 @@ export function IncusHostSetup({onDiscoveryHint}) {
         return;
       }
       if(data.target_id!==body.target_id)throw Error("Unexpected target in response.");
+      if(recover){
+        const receipt=data.last_attempt;
+        if(response.status!==200 || data.unresolved_installation_hold!==false || receipt?.target_id!==id || receipt.status!=="verified" ||
+            !validReviewDigest(receipt.review_digest) || receipt.review_digest!==target.last_attempt?.review_digest)throw Error("Completed setup receipt not verified; reload target status.");
+        setTargets(previous=>previous.map(t=>t.target_id===id?{...t,last_attempt:receipt,unresolved_installation_hold:false,workflow:null,completed_setup_recovery_available:false}:t));
+        setMessage("Completed setup and its connector were verified. Inspect the host before continuing to enrollment.");
+        return;
+      }
       if(change){
         if(response.status!==202||data.review_digest!==body.review_digest||data.status!=="unknown")throw Error("Unexpected installation receipt.");
         latchHold(body.target_id);
@@ -1066,6 +1155,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
     {cleanBaseline&&<p>Prepared clean-image target. This route checks for an existing pristine Incus installation and does not install packages.</p>}
     <p>Last installation: {installationStatus(target)}</p>
     {held&&<p>{holdMessage}</p>}
+    {held&&target.completed_setup_recovery_available===true&&<button type="button" disabled={busy||target.running} onClick={()=>send("recover_completed_setup")}>Verify original completed setup receipt</button>}
     {!review&&<SetupWorkflow workflow={target.workflow}/>}
     <button type="button" disabled={busy||target.running} onClick={()=>send("inspect")}>Inspect host without installing</button></>}
     {review&&<><h5>Read-only host observation</h5><SetupWorkflow workflow={review.workflow}/><p>{(cleanBaseline?cleanBaselineSummary:states)[review.report.state]} {(!cleanBaseline||review.report.state!=="missing")&&review.report.server_version&&(review.report.state==="missing"?"Debian package candidate: ":"Daemon version: ")+review.report.server_version+"."}</p>
@@ -1087,6 +1177,7 @@ export function IncusHostSetup({onDiscoveryHint}) {
       status={bridgeStatus} approved={bridgeApproved} onApprove={setBridgeApproved} onSend={send}/>}
     {hasRepoOrigin(target)&&<ReviewedRepositoryOrigin key={"origin-"+target.target_id} target={target} blocked={busy||target.running===true||held||bridgeUnresolved}
       attempt={Object.hasOwn(originAttempts,target.target_id)?originAttempts[target.target_id]:null} onAttempt={(targetID,attempt)=>setOriginAttempts(previous=>({...previous,[targetID]:attempt}))}/>}
+    {hasStockHandoff(target)&&<StockRepositoryHandoff key={"handoff-"+target.target_id} target={target} blocked={busy||target.running===true||held||bridgeUnresolved}/>}
     {hasStockStage(target)&&<ReviewedDisabledStage key={target.target_id} target={target} blocked={busy||target.running===true||held||bridgeUnresolved}
       attempt={Object.hasOwn(stockAttempts,target.target_id)?stockAttempts[target.target_id]:null} onAttempt={(targetID,attempt)=>setStockAttempts(previous=>({...previous,[targetID]:attempt}))}/>}
     {hasGroupStage(target)&&<ReviewedDisabledStage group key={"group-"+target.target_id} target={target} blocked={busy||target.running===true||held||bridgeUnresolved}

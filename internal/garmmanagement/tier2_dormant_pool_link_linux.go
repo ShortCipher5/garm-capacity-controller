@@ -112,10 +112,8 @@ func (l *Tier2DormantPoolLinker) observe(ctx context.Context) (admission.Tier2Li
 		return empty, time.Time{}, admission.ErrTier2LinkManual
 	}
 	defer r.inFlight.Store(false)
-	v, err := r.manager.reviewOriginalRepositoryPreactivation(ctx, r.originRequestID, nil, r.stage, r.github)
-	// Original once-acknowledged repository and exact captured pool
-	// creation are required. An unacknowledged or legacy/pinned-existing
-	// pool is a manual case; a matching mutable setting does not adopt it.
+	v, err := r.manager.reviewOriginalRepositoryPreactivation(ctx, r.originRequestID, nil, r.stage, r.github, r.manual)
+	// Both registration paths still require the exact captured pool creation.
 	if err != nil || v.Pool.ProviderName != l.provider || v.Pool.Enabled || v.Pool.MinIdleRunners != 0 ||
 		v.Pool.Generation == 0 || v.GitHubID <= 0 || v.GitHubOwnerID <= 0 {
 		return empty, time.Time{}, admission.ErrTier2LinkManual

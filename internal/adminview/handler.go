@@ -140,6 +140,7 @@ type Handler struct {
 	tier2StockStage             *tier2StockStageControl
 	tier2DormantGroup           *tier2DormantGroupControl
 	tier2RepoOrigin             *tier2RepoOriginControl
+	stockRepositoryHandoff      *stockRepositoryHandoffControl
 	onboardingHash              [32]byte
 	runnerDiskHealth            RunnerDiskHealthSource
 	ciHealth                    atomic.Pointer[CIHealthSnapshot]
@@ -253,6 +254,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/admin/api/v1/inventory-key-rotation" {
 		h.serveManagedRotation(w, r)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, stockRepositoryHandoffPath) {
+		h.serveStockRepositoryHandoff(w, r)
 		return
 	}
 	if r.URL.Path == tier2RepoOriginReviewPath || r.URL.Path == tier2RepoOriginConfirmPath || r.URL.Path == tier2RepoOriginStatusPath {

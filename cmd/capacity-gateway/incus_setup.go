@@ -225,7 +225,12 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 				}
 				scope, cancel := context.WithDeadline(ctx, baseline.ExpiresAt)
 				defer cancel()
-				report, err := t.RunCleanGuarded(scope, k, baseline, prev, stillAuthorized)
+				var report incussetup.Report
+				if prev != nil {
+					report, err = t.RunCleanReviewedSetup(scope, k, baseline, prev, t.CleanReview(baseline, *prev), stillAuthorized)
+				} else {
+					report, err = t.RunCleanGuarded(scope, k, baseline, nil, stillAuthorized)
+				}
 				if err != nil {
 					return incussetup.Report{}, err
 				}
@@ -237,6 +242,21 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 			return t.Run(ctx, k, prev)
 		}}
 		if clean != nil {
+			configured.RecoverCompletedSetup = func(ctx context.Context, digest string) error {
+				baseline, err := clean.loadFor(time.Now(), id, t)
+				if err != nil {
+					return err
+				}
+				key, err := resolve(ctx, entry.Alias)
+				if err != nil {
+					return err
+				}
+				report, err := t.RunCleanReviewedSetup(ctx, key, baseline, nil, digest, stillAuthorized)
+				if err != nil {
+					return err
+				}
+				return enroll(ctx, digest, report)
+			}
 			configured.CleanBaselineReview = func(report incussetup.Report) string {
 				baseline, err := clean.loadFor(time.Now(), id, t)
 				if err != nil {
@@ -347,6 +367,12 @@ func loadIncusSetupWithStore(a *adminConfiguration, store *admission.SQLiteStore
 					review = review.VerifyLocalArchive(ctx, archive)
 				}
 				return report, review, err
+			}
+			if zfsWitness != nil {
+				configured.InspectStoragePlan = nil
+				configured.ObserveStoragePlan = func(ctx context.Context, report incussetup.Report) (incussetup.Tier2StoragePlan, error) {
+					return t.ObserveTier2StorageFromInspection(ctx, id, zfsIntent, report, zfsWitness)
+				}
 			}
 		}
 		out[id] = configured

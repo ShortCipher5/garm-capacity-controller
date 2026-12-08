@@ -134,6 +134,9 @@ func projectIncusSetupPreflightWithPlan(ctx context.Context, id string, target I
 		}
 		if target.StoragePreflightDriver == "zfs" && !zfs.InventoryVerified {
 			zfs.Limitation = stockOpenZFSTopologyLimitation
+			if target.InspectStoragePlan != nil || target.ObserveStoragePlan != nil {
+				zfs.Limitation = "signed_zfs_witness_unavailable"
+			}
 		}
 	}
 	if target.InspectStorage != nil && target.StoragePreflightDriver == "zfs" && ctx.Err() == nil {
@@ -181,6 +184,12 @@ func projectIncusSetupPreflightWithPlan(ctx context.Context, id string, target I
 		zfs.NextAction = "review_zfs_without_stock_dir"
 	}
 	incus.Category = classifyIncusCategory(incus.State)
+	if incus.State == "manual_review" {
+		switch incus.ReasonCode {
+		case "daemon_inactive", "retained_or_partial":
+			incus.Category = "partial"
+		}
+	}
 	zfs.Category = classifyStorageCategory(zfs.State)
 	monitor.Category = classifyMonitorCategory(monitor.State)
 	return incusSetupPreflight{Incus: incus, ZFS: zfs, Monitor: monitor, StockDirApplyWithheld: withholdStock}

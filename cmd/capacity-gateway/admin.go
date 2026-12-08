@@ -280,12 +280,16 @@ func newAdminServerWithSources(config *adminConfiguration, store *admission.SQLi
 					cleanup()
 					return nil, noop, adminview.ErrConfiguration
 				}
+				if runtime.handoff != nil && handler.ConfigureStockRepositoryHandoff(runtime.target, runtime.handoff) != nil {
+					cleanup()
+					return nil, noop, adminview.ErrConfiguration
+				}
 				if stage := config.Tier2StockStage; stage.DormantGroup != nil {
 					pin, _ := tier2StockStagePin(config)
 					scope := tier2StockStageGroupScope(stage, pin)
 					if store.InitializeTier2DormantGroupStaging(context.Background()) != nil ||
-						handler.ConfigureGuidedDormantLinkageFromStage(scope, pin.Endpoint, pin.StoragePool, stage.OriginRequestID, runtime.stager) != nil ||
-						handler.ConfigureGuidedDormantGroupFromStage(scope, pin.Endpoint, pin.StoragePool, stage.OriginRequestID, runtime.stager) != nil {
+						handler.ConfigureGuidedDormantLinkageFromStage(scope, pin.Endpoint, pin.StoragePool, runtime.registrationID, runtime.stager) != nil ||
+						handler.ConfigureGuidedDormantGroupFromStage(scope, pin.Endpoint, pin.StoragePool, runtime.registrationID, runtime.stager) != nil {
 						cleanup()
 						return nil, noop, adminview.ErrConfiguration
 					}

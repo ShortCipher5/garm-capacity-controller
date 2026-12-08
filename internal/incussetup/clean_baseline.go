@@ -103,3 +103,12 @@ func (t Target) RunCleanGuarded(ctx context.Context, key ssh.Signer, b CleanBase
 	}
 	return t.runWithCleanGuard(ctx, key, previous, &b, (&net.Dialer{Timeout: 5 * time.Second}).DialContext, stillAuthorized)
 }
+
+// RunCleanReviewedSetup records the exact controller attempt on the host. A
+// nil previous report selects read-only recovery of a completed host receipt.
+func (t Target) RunCleanReviewedSetup(ctx context.Context, key ssh.Signer, b CleanBaseline, previous *Report, attempt string, stillAuthorized func(context.Context) bool) (Report, error) {
+	if stillAuthorized == nil || !bridgeCanonicalSHA256(attempt) || (previous != nil && t.CleanReview(b, *previous) != attempt) {
+		return Report{}, Err
+	}
+	return t.runWithSetupReceipt(ctx, key, previous, &b, (&net.Dialer{Timeout: 5 * time.Second}).DialContext, stillAuthorized, attempt, previous == nil)
+}

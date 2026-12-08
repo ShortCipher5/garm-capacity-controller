@@ -30,17 +30,18 @@ type tier2StockDormantGroupConfig struct {
 }
 
 type tier2StockStageConfiguration struct {
-	TargetID         string                        `json:"target_id"`
-	HostID           string                        `json:"host_id"`
-	CredentialRef    string                        `json:"credential_ref"`
-	OriginRequestID  string                        `json:"origin_request_id"`
-	RepositoryID     string                        `json:"repository_id"`
-	ForgeEndpoint    string                        `json:"forge_endpoint"`
-	Spec             garmapi.DisabledPoolSpec      `json:"spec"`
-	WriterTokenFile  string                        `json:"writer_token_file"`
-	WriterTLS        securefiles.TLSFiles          `json:"writer_tls"`
-	ServerLeafSHA256 string                        `json:"server_leaf_sha256"`
-	DormantGroup     *tier2StockDormantGroupConfig `json:"dormant_group,omitempty"`
+	TargetID         string                                    `json:"target_id"`
+	HostID           string                                    `json:"host_id"`
+	CredentialRef    string                                    `json:"credential_ref"`
+	OriginRequestID  string                                    `json:"origin_request_id"`
+	RepositoryID     string                                    `json:"repository_id"`
+	ForgeEndpoint    string                                    `json:"forge_endpoint"`
+	Spec             garmapi.DisabledPoolSpec                  `json:"spec"`
+	WriterTokenFile  string                                    `json:"writer_token_file"`
+	WriterTLS        securefiles.TLSFiles                      `json:"writer_tls"`
+	ServerLeafSHA256 string                                    `json:"server_leaf_sha256"`
+	DormantGroup     *tier2StockDormantGroupConfig             `json:"dormant_group,omitempty"`
+	ManualHandoff    *garmmanagement.StockRepositoryHandoffPin `json:"manual_repository_handoff,omitempty"`
 }
 
 func tier2StockStagePin(a *adminConfiguration) (admission.Tier2StockStageTargetPin, bool) {
@@ -56,12 +57,19 @@ func tier2StockStagePin(a *adminConfiguration) (admission.Tier2StockStageTargetP
 		r == nil || r.DiscoveryOnly || r.ManagedSupervisor || r.ExperimentalConditionalSettings ||
 		r.Endpoint == "" || r.TokenFile == "" || r.Journal == "" || !canonicalTier2StageHex(r.JournalLineage) ||
 		a.RepositoryIdentityReview == nil || !a.RepositoryIdentityReview.Valid() || a.RepositoryIdentityReview.GarmID != c.RepositoryID ||
-		!garmmanagement.ValidOriginalRegistrationRecoveryScope(c.OriginRequestID, c.RepositoryID) ||
 		!slices.Contains(r.RepositoryIDs, c.RepositoryID) || !slices.Contains(r.Providers, c.Spec.ProviderName) ||
 		c.Spec.TemplateID == 0 || garmapi.DisabledPoolSpecFingerprint(c.Spec) == "" ||
 		!admission.ValidOnboardingProfileID(c.TargetID) || !tier2StockForgeLabel(c.ForgeEndpoint) ||
 		!canonicalTier2StageHex(c.ServerLeafSHA256) || c.WriterTokenFile == "" || c.WriterTokenFile == r.TokenFile ||
 		c.WriterTLS.Key == "" || c.WriterTLS.Key == r.TLS.Key {
+		return empty, false
+	}
+	if c.ManualHandoff == nil {
+		if !garmmanagement.ValidOriginalRegistrationRecoveryScope(c.OriginRequestID, c.RepositoryID) {
+			return empty, false
+		}
+	} else if !c.ManualHandoff.Valid() || c.OriginRequestID != "" || a.Tier2RepoOrigin != nil ||
+		r.RepositoryPreactivationOriginRequestID != nil || r.OriginalRegistrationRecoveryRequestID != nil || o.DormantLinkage != nil {
 		return empty, false
 	}
 	if r.RepositoryPreactivationOriginRequestID != nil && *r.RepositoryPreactivationOriginRequestID != c.OriginRequestID ||
@@ -226,6 +234,8 @@ func openTier2StockStageManagers(a *adminConfiguration, inventoryToken, ledger s
 
 type tier2StockStageRuntime struct {
 	target          string
+	registrationID  string
+	handoff         *garmmanagement.StockRepositoryHandoff
 	stager          *garmmanagement.ReviewedTier2StockStager
 	checkEnrollment func(context.Context) (admission.Tier2LinkEnrollmentRef, error)
 }
@@ -244,14 +254,24 @@ func buildTier2StockStageRuntime(a *adminConfiguration, store *admission.SQLiteS
 		return nil, noop, err
 	}
 	c := a.Tier2StockStage
+	registrationID := c.OriginRequestID
+	var handoff *garmmanagement.StockRepositoryHandoff
+	if c.ManualHandoff != nil {
+		handoff, err = garmmanagement.NewStockRepositoryHandoff(reader, github, *a.RepositoryIdentityReview, c.ForgeEndpoint, *c.ManualHandoff)
+		if err != nil {
+			close()
+			return nil, noop, adminview.ErrConfiguration
+		}
+		registrationID = handoff.LinkID()
+	}
 	stager, err := garmmanagement.NewReviewedTier2StockStager(reader, writer, github, garmmanagement.Tier2StockStageScope{
-		OriginRequestID: c.OriginRequestID, RepositoryID: c.RepositoryID, ForgeEndpoint: c.ForgeEndpoint, Spec: c.Spec,
+		OriginRequestID: registrationID, RepositoryID: c.RepositoryID, ForgeEndpoint: c.ForgeEndpoint, Spec: c.Spec, ManualHandoff: handoff,
 	})
 	if err != nil {
 		close()
 		return nil, noop, adminview.ErrConfiguration
 	}
-	return &tier2StockStageRuntime{c.TargetID, stager, func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, error) {
+	return &tier2StockStageRuntime{c.TargetID, registrationID, handoff, stager, func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, error) {
 		return store.Tier2StockStageEnrollment(ctx, pin)
 	}}, close, nil
 }
