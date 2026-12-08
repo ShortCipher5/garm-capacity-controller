@@ -138,6 +138,9 @@ type activeWriterFixture struct {
 	dirImage                   protectedboot.ImageDescriptor
 	dirOwnerTLS                *tls.Config
 	dirStockTLSA, dirStockTLSB *tls.Config
+	dirStockCreatesVisible     atomic.Bool
+	dirStockOriginalRetired    atomic.Bool
+	dirStockNextCreateVisible  atomic.Bool
 	dirOwnerDispatch           atomic.Pointer[http.Handler]
 	dirOwnerB                  jobobserver.Owner
 	dirHostBindingSeqB         int64
@@ -418,13 +421,34 @@ func setupActiveTier1BackendFixture(t *testing.T, backend string, secondDir ...b
 		w.Header().Set(managedsource.SourceHeader, strings.Repeat("1", 64))
 		w.Header().Set(managedsource.ControllerHeader, f.controllerID)
 		switch r.URL.Path {
+		case "/api/v1/pools":
+			if !twoDir {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{poolAJSON, poolBJSON})
+		case "/api/v1/jobs":
+			if !twoDir {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			queued := time.Now().UTC().Add(-time.Minute)
+			aStatus := "queued"
+			if f.dirStockOriginalRetired.Load() {
+				aStatus = "completed"
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"workflow_job_id": 91, "repo_id": f.repoA, "status": aStatus, "labels": []string{"self-hosted", "linux", "x64", "repo-a"}, "created_at": queued},
+				{"workflow_job_id": 92, "repo_id": f.repoB, "status": "queued", "labels": []string{"self-hosted", "linux", "x64", "repo-b"}, "created_at": queued.Add(time.Second)},
+			})
 		case "/api/v1/instances":
 			if backend == nativeidentity.DirStorageBackend {
-				rows := []map[string]any{{
-					"id": "33333333-3333-4333-8333-333333333333", "name": "runner-original", "pool_id": f.poolA,
-					"provider_name": "stock", "agent_id": 123, "status": "creating", "runner_status": "pending",
-				}}
-				if twoDir {
+				rows := []map[string]any{}
+				if !twoDir || f.dirStockCreatesVisible.Load() && !f.dirStockOriginalRetired.Load() {
+					rows = append(rows, map[string]any{"id": "33333333-3333-4333-8333-333333333333",
+						"name": "runner-original", "pool_id": f.poolA, "provider_name": "stock", "agent_id": 123, "status": "creating", "runner_status": "pending"})
+				}
+				if twoDir && f.dirStockNextCreateVisible.Load() {
 					rows = append(rows, map[string]any{"id": "44444444-4444-4444-8444-444444444444", "name": "runner-successor", "pool_id": f.poolB,
 						"provider_name": "stock", "agent_id": 456, "status": "creating", "runner_status": "pending"})
 				}

@@ -23,6 +23,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
@@ -231,7 +232,10 @@ func observeFixtureDirJob(t *testing.T, store *admission.SQLiteStore, pin admiss
 	}
 }
 
-func TestStockDirProviderTwoRepositoryTurnover(t *testing.T) {
+// RunStockDirProviderTwoRepositoryTurnover lets the external test enter the
+// normal allocator without adding a production writer-to-allocator dependency.
+func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*testing.T, *Client, *garmapi.DemandClient, func(context.Context, uint64, admission.BrokerGrantBatch) error)) {
+	t.Helper()
 	ctx := t.Context()
 	f := setupActiveTier1BackendFixture(t, nativeidentity.DirStorageBackend, true)
 	srv, writerServer := startTestWriterServer(t, ctx, f, f.writer1TLS)
@@ -298,7 +302,7 @@ func TestStockDirProviderTwoRepositoryTurnover(t *testing.T) {
 	a.Version, a.RequestKey = nativeidentity.DirStagedAllocationVersion, a.ID
 	b.Version, b.ID, b.RequestKey = nativeidentity.DirStagedAllocationVersion, strings.Repeat("b", 64), strings.Repeat("b", 64)
 	b.Host, b.RepositoryID, b.GARMPoolID = "host-b", f.repoB, f.poolB
-	var allowStorage, diskPressure atomic.Bool
+	var allowStorage, competingHolder, diskPressure atomic.Bool
 	storageKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, 32))
 	makeCustody := func(a nativeidentity.DirAllocation) *dircustody.Client {
 		server, trust, _ := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -331,7 +335,7 @@ func TestStockDirProviderTwoRepositoryTurnover(t *testing.T) {
 				return
 			}
 			var in dircustody.RetainedReceiptRequest
-			if !allowStorage.Load() || a.Host != "host-a" || json.NewDecoder(r.Body).Decode(&in) != nil || in.Original.PreStart.Allocation != a {
+			if !allowStorage.Load() || competingHolder.Load() || a.Host != "host-a" || json.NewDecoder(r.Body).Decode(&in) != nil || in.Original.PreStart.Allocation != a {
 				w.WriteHeader(409)
 				return
 			}
@@ -407,10 +411,31 @@ func TestStockDirProviderTwoRepositoryTurnover(t *testing.T) {
 			RequestKey: a.RequestKey, Batch: batch, LeaseRequest: dircustody.LeaseRequest{Challenge: strings.Repeat("c", 64)}})
 		return p, err
 	}
-	p, err := issue(a, f.authA, f.hostBindingSeq, "a")
+	source := f.dirStockSource
+	demand, err := garmapi.NewManagedDemand(source.Endpoint, source.ManagedServerKeyPin, f.controllerID, source.TLS,
+		[]string{"stock"}, []string{f.repoA, f.repoB})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer demand.Close()
+	stagedIssuer := func(allocation nativeidentity.DirAllocation, authority admission.StockProviderAuthority) func(context.Context, uint64, admission.BrokerGrantBatch) error {
+		return func(ctx context.Context, generation uint64, batch admission.BrokerGrantBatch) error {
+			if len(batch.Grants) != 1 || batch.Grants[0].Authority != authority || batch.Grants[0].Host != allocation.Host {
+				return ErrConflict
+			}
+			_, err := allocator.IssueGuardedDirGrant(ctx, GuardedDirGrantRequest{MutationHeader: MutationHeader{
+				OperationID: batch.ID, Generation: generation}, RequestKey: allocation.RequestKey, Batch: batch,
+				LeaseRequest: dircustody.LeaseRequest{Challenge: strings.Repeat("c", 64)}})
+			return err
+		}
+	}
+	runAllocator(t, allocator, demand, stagedIssuer(a, f.authA))
+	state, err := store.ReadBrokerGrantState(ctx)
+	if err != nil || len(state.Grants) != 1 || state.Allocated.Pools[f.poolA].Runners != 1 || owner.creates.Load() != 0 {
+		t.Fatalf("authenticated backlog did not stage one A grant before stock CREATE: %v", err)
+	}
+	f.dirStockCreatesVisible.Store(true)
+	p := state.PoolProfiles[f.poolA]
 	osName, arch, toolURL := string(common.Linux), string(common.Amd64), "https://stock.invalid/runner-linux-x64.tar.gz"
 	boot := common.BootstrapInstance{Name: "runner-original", PoolID: f.poolA, RepoURL: jit.GitHubURL, MetadataURL: jit.MetadataURL,
 		JitConfigEnabled: true, InstanceToken: "fixture-token", CallbackURL: "https://stock.invalid/api/callback", OSType: common.Linux, OSArch: common.Amd64,
@@ -426,6 +451,9 @@ func TestStockDirProviderTwoRepositoryTurnover(t *testing.T) {
 	inst, err := stockA.CreateNativeStockProvider(ctx, boot)
 	if err != nil || inst.Status != common.InstanceRunning || inst.Name != boot.Name || inst.ProviderID != recovered.Handle || owner.creates.Load() != 1 {
 		t.Fatalf("original read-back failed: %v", err)
+	}
+	if _, err := stockB.GetNativeStockProvider(ctx, gatewayrpc.NativeStockIdentity{PoolID: f.poolB, Handle: recovered.Handle}); err == nil {
+		t.Fatal("second provider scope resolved the original handle")
 	}
 	list, err := stockA.ListNativeStockProvider(ctx, f.poolA)
 	if err != nil || len(list) != 1 || list[0].ProviderID != recovered.Handle {
@@ -476,7 +504,12 @@ func TestStockDirProviderTwoRepositoryTurnover(t *testing.T) {
 	allocator, provider = client(f.allocatorTLS), client(f.gatewayTLS)
 	owner.writer.Store(client(f.dirOwnerTLS))
 	_, stockA, stockB = startStockProvider()
+	competingHolder.Store(true)
 	allowStorage.Store(true)
+	if resp, err := remove(); err == nil || resp.BlockedReason != gateway.NativeStockBlockedDirRetirement || owner.retireWrites.Load() != 1 {
+		t.Fatalf("competing storage holder released or redispatched the original: %+v %v", resp, err)
+	}
+	competingHolder.Store(false)
 	if _, err := stockA.DeleteNativeStockProvider(ctx, deleteRequest); err != nil {
 		t.Fatalf("stock DELETE lost a committed release: %v", err)
 	}
@@ -496,9 +529,9 @@ func TestStockDirProviderTwoRepositoryTurnover(t *testing.T) {
 		t.Fatal("released accounting slot bypassed physical headroom")
 	}
 	diskPressure.Store(false)
-	if _, err := issue(b, f.authB, f.dirHostBindingSeqB, "b-now-admitted"); err != nil {
-		t.Fatalf("second repository could not reuse released slot: %v", err)
-	}
+	f.dirStockOriginalRetired.Store(true)
+	runAllocator(t, allocator, demand, stagedIssuer(b, f.authB))
+	f.dirStockNextCreateVisible.Store(true)
 	bootB := boot
 	bootB.Name, bootB.PoolID, bootB.RepoURL = "runner-successor", f.poolB, jitB.GitHubURL
 	opB := admission.Tier1GatewayCreateOperationID(f.authB, bootB.Name)
@@ -508,7 +541,7 @@ func TestStockDirProviderTwoRepositoryTurnover(t *testing.T) {
 	if _, err := provider.CreateStockProvider(ctx, opB, 1, bootB, f.authB); !errors.Is(err, errGatewayCreateRecoveryRequired) || ownerB.creates.Load() != 1 {
 		t.Fatalf("second stock CREATE redispatched after missing ACK: %v", err)
 	}
-	state, err := store.ReadBrokerGrantState(ctx)
+	state, err = store.ReadBrokerGrantState(ctx)
 	if err != nil || state.Allocated.Global.Runners != 1 || state.Allocated.Pools[f.poolB].Runners != 1 {
 		t.Fatalf("shared slot was not charged once to B: %+v, %v", state.Allocated, err)
 	}
