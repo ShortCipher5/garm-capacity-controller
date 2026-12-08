@@ -300,15 +300,7 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 			return true
 		}
 		if act.Spec.GuardsDirPool(req.Authority.PoolID) {
-			subject, err := gatewayCreateIdentity(req.Bootstrap, req.Authority)
-			if err == nil && req.OperationID == admission.Tier1GatewayCreateOperationID(subject.Authority, subject.RunnerName) {
-				state, err := s.store.ReadGuardedDirProviderCreate(r.Context(), req.Generation, peerFP, subject)
-				if err == nil && state != admission.GuardedDirProviderCreateAbsent {
-					writeError(w, http.StatusConflict, gatewayCreateRecoveryRequired, "original dir CREATE is recorded; use exact original recovery")
-					return true
-				}
-			}
-			writeError(w, http.StatusConflict, "dir_held", "guarded dir CREATE requires the commissioned owner and lifecycle dispatch")
+			s.serveGuardedDirProviderCreate(w, r, peerFP, req)
 			return true
 		}
 		if ns == nil || !ns.ActiveGuarded() {

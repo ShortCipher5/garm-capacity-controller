@@ -1,0 +1,149 @@
+//go:build linux
+
+package tier1writer
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
+	common "github.com/cloudbase/garm-provider-common/params"
+)
+
+// GuardedDirProviderOwner is the configuration-owned native dispatch path.
+// Prepare must obtain a fresh permit from the independent exclusion enforcer
+// for this exact allocation. Provider JSON cannot supply that permit.
+type GuardedDirProviderOwner interface {
+	Prepare(context.Context, nativeidentity.DirAllocation) (dircustody.LeaseRequest, error)
+	Create(context.Context, uint64, nativeidentity.DirAllocation, admission.ExecutionPlan, string) (nativeidentity.DirIncarnation, error)
+}
+
+type GuardedDirProviderEnrollment struct {
+	Policy   nativeapi.Policy
+	Metadata *stockjit.Client
+	Stock    stockidentity.Configuration
+	Owner    GuardedDirProviderOwner
+}
+
+func (s *Server) serveGuardedDirProviderCreate(w http.ResponseWriter, r *http.Request, peer string, req GatewayCreateRequest) {
+	hold := func() {
+		writeError(w, http.StatusConflict, "dir_held", "guarded dir CREATE requires the commissioned owner and lifecycle dispatch")
+	}
+	subject, err := gatewayCreateIdentity(req.Bootstrap, req.Authority)
+	if err != nil || req.OperationID != admission.Tier1GatewayCreateOperationID(subject.Authority, subject.RunnerName) {
+		hold()
+		return
+	}
+	ctx := r.Context()
+	state, err := s.store.ReadGuardedDirProviderCreate(ctx, req.Generation, peer, subject)
+	if err != nil {
+		hold()
+		return
+	}
+	if state != admission.GuardedDirProviderCreateAbsent {
+		writeError(w, http.StatusConflict, gatewayCreateRecoveryRequired, "original dir CREATE is recorded; use exact original recovery")
+		return
+	}
+	b := req.Bootstrap
+	if b.OSType != common.Linux || !b.JitConfigEnabled || b.UserDataOptions.EnableBootDebug ||
+		len(b.UserDataOptions.ExtraPackages) != 0 || len(b.SSHKeys) != 0 {
+		hold()
+		return
+	}
+	inst, seq, err := s.createGuardedDirProvider(ctx, peer, req, subject)
+	if err != nil {
+		hold()
+		return
+	}
+	writeJSON(w, http.StatusOK, GatewayCreateResponse{
+		MutationReceipt: MutationReceipt{OperationID: req.OperationID, Generation: req.Generation, AuditSequence: seq},
+		Instance:        inst,
+	})
+}
+
+func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req GatewayCreateRequest,
+	subject admission.Tier1GatewayCreateIdentity) (common.ProviderInstance, int64, error) {
+	var none common.ProviderInstance
+	state, err := s.store.ReadBrokerGrantState(ctx)
+	if err != nil || !state.Ready {
+		return none, 0, ErrUnavailable
+	}
+	b, authority := req.Bootstrap, subject.Authority
+	profile, ok := state.PoolProfiles[authority.PoolID]
+	if !ok || profile.Authority != authority || profile.Execution.Flavor != b.Flavor ||
+		profile.Execution.Image != b.Image || profile.Execution.Arch != string(b.OSArch) {
+		return none, 0, ErrUnavailable
+	}
+	for _, grant := range state.Grants {
+		if grant.Spec.Authority != authority || !grant.EvidenceBound || !grant.RedeemableAt(time.Now()) {
+			continue
+		}
+		key, allocationSHA, err := s.store.ReadGuardedDirGrantLink(ctx, grant.ID)
+		if err != nil {
+			continue
+		}
+		lane := s.dirEntry(key)
+		a, runtime := lane.Route.Allocation, lane.Provider
+		if runtime == nil || runtime.Owner == nil || runtime.Metadata == nil || !a.Staged() || a.Digest() != allocationSHA ||
+			a.Host != grant.Spec.Host || a.RepositoryID != profile.Repository || a.GARMPoolID != authority.PoolID ||
+			runtime.Metadata.ConfiguredSourceIdentity() != profile.SourceIdentity {
+			continue
+		}
+		image, ok := runtime.Policy.ProtectedImage(authority.PoolID)
+		if !ok {
+			return none, 0, ErrUnavailable
+		}
+		source, err := runtime.Metadata.FetchProtected(ctx, authority.Controller, b, image, runtime.Stock)
+		if err != nil {
+			return none, 0, err
+		}
+		owner, err := nativeidentity.ObserveOwnerEpoch(ctx, lane.owner)
+		if err != nil {
+			return none, 0, err
+		}
+		pressure := s.readPlacementPressure(ctx, req.OperationID, authority)
+		request, err := runtime.Owner.Prepare(ctx, a)
+		if err != nil || request.PreStart != nil {
+			return none, 0, ErrUnavailable
+		}
+		lease, headroom, err := dirPlacementWitness(ctx, lane, request)
+		if err != nil {
+			return none, 0, err
+		}
+		execution := profile.Execution
+		execution.Name = b.Name
+		placement := admission.PlacementRequest{Key: nativeidentity.Fingerprint([]byte(authority.Controller + "\x00" + authority.PoolID + "\x00" + b.Name)),
+			Pool: authority.PoolID, Resources: profile.Resources, Execution: execution, Hosts: []string{a.Host}, Strategy: "first_fit"}
+		digest, err := CanonicalRequestDigest(RouteGatewayCreate, subject)
+		if err != nil {
+			return none, 0, err
+		}
+		env := admission.Tier1WriterEnvelope{OperationID: req.OperationID, Generation: req.Generation, Role: admission.Tier1RoleGateway,
+			CallerFingerprint: peer, RequestDigest: digest}
+		plan, replay, _, err := s.store.ActiveAdmitStagedDirStockCreate(ctx, env, placement, authority, subject.StockCommandDigest, lane.Route,
+			source, runtime.Policy, owner, lease, headroom, pressure...)
+		if err != nil || replay {
+			return none, 0, ErrUnavailable
+		}
+		started, err := runtime.Owner.Create(ctx, req.Generation, a, plan, source.Payload())
+		if err != nil {
+			return none, 0, err
+		}
+		owner, err = nativeidentity.ObserveOwnerEpoch(ctx, lane.owner)
+		if err != nil {
+			return none, 0, err
+		}
+		handle, seq, err := s.store.PublishGuardedDirProviderStart(ctx, env, lane.Route, subject, started, owner)
+		if err != nil {
+			return none, 0, err
+		}
+		return common.ProviderInstance{ProviderID: handle, Name: b.Name, OSType: b.OSType, OSArch: b.OSArch, Status: common.InstanceRunning}, seq, nil
+	}
+	return none, 0, ErrUnavailable
+}

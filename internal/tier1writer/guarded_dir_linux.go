@@ -34,6 +34,7 @@ const (
 )
 
 type GuardedDirWriterEnrollment struct {
+	Provider      *GuardedDirProviderEnrollment
 	Route         admission.GuardedDirRoute
 	Lease         *dircustody.Client
 	Reader        *dircustody.Client
@@ -139,6 +140,15 @@ func (s *Server) AttachGuardedDirWriter(ctx context.Context, entries []GuardedDi
 				return ErrUnavailable
 			}
 		}
+		if entry.Provider != nil {
+			provider := entry.Provider
+			if !a.Staged() || provider.Owner == nil || provider.Metadata == nil ||
+				provider.Policy.Digest() != a.PolicyDigest || provider.Policy.DomainID() != a.DomainID ||
+				!provider.Metadata.AuthorizesControllerPool(a.Controller, a.GARMPoolID) {
+				return ErrUnavailable
+			}
+		}
+
 		entry.owner = nativeidentity.Configuration{
 			Endpoint: entry.OwnerEndpoint, TLS: entry.OwnerTLS, DomainID: owner.DomainID, PolicyDigest: owner.PolicyDigest,
 			OwnerClientLeaf: owner.OwnerClientLeaf, OwnerServerLeaf: owner.OwnerServerLeaf, StorageBackend: nativeidentity.DirStorageBackend,

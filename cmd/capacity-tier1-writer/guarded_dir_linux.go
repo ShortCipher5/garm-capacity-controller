@@ -9,25 +9,39 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
 
+type writerGuardedDirProviderConfig struct {
+	Policy      nativeapi.PolicySpec `json:"policy"`
+	MetadataURL string               `json:"metadata_url"`
+	GitHubURL   string               `json:"github_url"`
+}
+
 type writerGuardedDirConfig struct {
-	Route         admission.GuardedDirRoute `json:"route"`
-	Endpoint      string                    `json:"custodian_endpoint"`
-	ServerSPKI    string                    `json:"custodian_spki_sha256"`
-	LeaseTLS      securefiles.TLSFiles      `json:"lease_tls"`
-	ReaderTLS     securefiles.TLSFiles      `json:"reader_tls"`
-	OwnerEndpoint string                    `json:"owner_endpoint"`
-	OwnerTLS      securefiles.TLSFiles      `json:"owner_tls"`
-	CreateSeed    string                    `json:"create_seed_file,omitempty"`
+	Provider      *writerGuardedDirProviderConfig `json:"provider,omitempty"`
+	Route         admission.GuardedDirRoute       `json:"route"`
+	Endpoint      string                          `json:"custodian_endpoint"`
+	ServerSPKI    string                          `json:"custodian_spki_sha256"`
+	LeaseTLS      securefiles.TLSFiles            `json:"lease_tls"`
+	ReaderTLS     securefiles.TLSFiles            `json:"reader_tls"`
+	OwnerEndpoint string                          `json:"owner_endpoint"`
+	OwnerTLS      securefiles.TLSFiles            `json:"owner_tls"`
+	CreateSeed    string                          `json:"create_seed_file,omitempty"`
 }
 
 func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, garm writerGarmConfig, controller string) error {
 	trust, err := securefiles.LoadTLS(garm.TLS)
+	if err != nil {
+		return err
+	}
+	var active admission.Tier1ActivationRecord
+	active, _, err = server.Store().LookupTier1Activation(ctx)
 	if err != nil {
 		return err
 	}
@@ -73,7 +87,39 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 			signer = ed25519.NewKeyFromSeed(seed)
 			clear(seed)
 		}
-		entries = append(entries, tier1writer.GuardedDirWriterEnrollment{Route: config.Route, Lease: lease, Reader: reader,
+		var provider *tier1writer.GuardedDirProviderEnrollment
+		if config.Provider != nil {
+			a := config.Route.Allocation
+			owner, ok := config.Route.ActivatedOwner(active)
+			if !ok {
+				return errConfig
+			}
+			var authority admission.StockProviderAuthority
+			for _, scope := range active.Spec.Scopes {
+				if scope.PoolID == a.GARMPoolID {
+					authority = scope.Authority
+					break
+				}
+			}
+			policy, err := nativeapi.NewGuardedDirPolicy(config.Provider.Policy)
+			if err != nil {
+				return err
+			}
+			source := stockidentity.Configuration{Endpoint: garm.Endpoint, TLS: trust,
+				Provider: authority.ProviderName, Pool: authority.PoolID, ManagedServerKeyPin: garm.ProxyServerKeyPin, ManagedControllerID: controller}
+			dispatch, err := tier1writer.NewGuardedDirOwnerClient(config.OwnerEndpoint, owner.OwnerServerLeaf, ownerTrust)
+			if err != nil {
+				return err
+			}
+			metadata, err := stockjit.NewManaged(ctx, stockjit.Policy{ControllerID: controller, PoolID: a.GARMPoolID,
+				MetadataURL: config.Provider.MetadataURL, GitHubURL: config.Provider.GitHubURL}, source)
+			if err != nil {
+				return err
+			}
+			provider = &tier1writer.GuardedDirProviderEnrollment{Policy: policy, Metadata: metadata, Stock: source, Owner: dispatch}
+		}
+
+		entries = append(entries, tier1writer.GuardedDirWriterEnrollment{Route: config.Route, Lease: lease, Reader: reader, Provider: provider,
 			OwnerEndpoint: config.OwnerEndpoint, OwnerTLS: ownerTrust, CreateSigner: signer,
 			ObservePool: func(ctx context.Context, scope admission.StockProviderAuthority) (stockidentity.Observation, error) {
 				return stockidentity.Observe(ctx, stockidentity.Configuration{Endpoint: garm.Endpoint, TLS: trust,
