@@ -27,8 +27,9 @@ func TestReviewedSamplerReceiptCadenceBoundaries(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			receipts[2].ObservedAt = start.Add(tc.last)
 			d := EvaluatePressureWindow(id, receipts, receipts[2].ObservedAt.Add(tc.age))
-			if d.Band() != tc.want || d.evidence != "" {
-				t.Fatalf("band=%v, evidence present=%v; want band=%v and no latch evidence", d.Band(), d.evidence != "", tc.want)
+			wantEvidence := tc.want == WindowSustainedLow
+			if d.Band() != tc.want || (d.evidence != "") != wantEvidence {
+				t.Fatalf("band=%v, evidence present=%v; want band=%v, evidence present=%v", d.Band(), d.evidence != "", tc.want, wantEvidence)
 			}
 		})
 	}
