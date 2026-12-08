@@ -140,6 +140,57 @@ func TestProfileRetireAndScalingSummaryDesiredVsUpstreamAndOverLimit(t *testing.
 	}
 }
 
+func TestScalingSummaryWithholdsConflictingUpstreamPool(t *testing.T) {
+	const repoID = "11111111-2222-4333-8444-555555555555"
+	const otherRepoID = "22222222-2222-4333-8444-555555555555"
+	const poolID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	budget := admission.Resources{CPU: 4000, RAM: 8192, Runners: 4}
+	store, err := admission.OpenSQLite(filepath.Join(t.TempDir(), "ledger.db"), admission.Config{
+		Global:            budget,
+		Hosts:             map[string]admission.Host{"host": {Budget: budget, Mode: "enabled", ObservedAt: time.Now().UTC()}},
+		Pools:             map[string]admission.Pool{poolID: {Budget: budget, Hosts: []string{"host"}}},
+		MaxObservationAge: 5 * time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.ReplaceBrokerPolicy(t.Context(), admission.BrokerPolicy{
+		Repositories: []admission.BrokerRepositoryPolicy{{ID: repoID, Weight: 1, MaxRunners: 4,
+			Pools: []admission.BrokerPoolPolicy{{ID: poolID, MaxRunners: 4}}}},
+		Groups: []admission.ServerGroup{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	token := strings.Repeat("1", 64)
+	h, err := New(store, token, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := &stubScalingGarmManager{snap: GarmOverview{SettingsAvailable: true,
+		Settings: garmapi.ManagementSnapshot{Pools: []garmapi.ManagedPool{{
+			ID: poolID, RepositoryID: otherRepoID, MaxRunners: 19, Enabled: true,
+		}}},
+	}}
+	if err := h.SetGarmManager(manager, false); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://127.0.0.1/admin/api/v1/scaling-summary", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	result := httptest.NewRecorder()
+	h.ServeHTTP(result, req)
+	var view ScalingSummaryView
+	if result.Code != http.StatusOK || json.Unmarshal(result.Body.Bytes(), &view) != nil ||
+		len(view.Repositories) != 1 || len(view.Repositories[0].Pools) != 1 {
+		t.Fatalf("scaling summary status=%d body=%s", result.Code, result.Body)
+	}
+	pool := view.Repositories[0].Pools[0]
+	if pool.UpstreamState != "ownership_conflict" || pool.UpstreamGarm != nil || pool.UpstreamDiffersFromPolicy ||
+		pool.PlacementHold != "upstream_pool_ownership_conflict" {
+		t.Fatalf("conflicting pool settings looked authoritative: %+v", pool)
+	}
+}
+
 func TestScalingRepositoryChargesIncludesHistoricalSiblingsAndWithholdsAmbiguousOwners(t *testing.T) {
 	state := admission.BrokerGrantState{
 		Policy: admission.BrokerPolicy{Repositories: []admission.BrokerRepositoryPolicy{

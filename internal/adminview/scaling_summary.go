@@ -129,17 +129,12 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
-	snap, err := h.store.ReadBrokerGrantState(r.Context())
+	snap, profiles, err := h.store.ReadScalingAccounting(r.Context())
 	if err != nil {
 		fail(http.StatusServiceUnavailable, "scaling summary unavailable")
 		return
 	}
 	bp := snap.Policy
-	profiles, err := h.store.Profiles(r.Context())
-	if err != nil {
-		fail(http.StatusServiceUnavailable, "profiles unavailable")
-		return
-	}
 	if profiles == nil {
 		profiles = []admission.Profile{}
 	}
@@ -306,6 +301,9 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 				}
 			} else if ok {
 				pSum.UpstreamState = "ownership_conflict"
+				if pSum.PlacementHold == "" || pSum.PlacementHold == "pool_profile_unverified" {
+					pSum.PlacementHold = "upstream_pool_ownership_conflict"
+				}
 			} else if upstreamAt != nil {
 				pSum.UpstreamState = "not_observed"
 			}

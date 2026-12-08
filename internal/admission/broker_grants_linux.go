@@ -287,6 +287,21 @@ func sqliteBrokerPolicy(tx *sql.Tx) (BrokerPolicy, error) {
 	return p, nil
 }
 func (s *SQLiteStore) ReadBrokerGrantState(ctx context.Context) (BrokerGrantState, error) {
+	return s.readBrokerGrantState(ctx, nil)
+}
+
+// ReadScalingAccounting captures the runner-size catalog and accounting at the
+// same ledger revision. The catalog includes current retirements and references.
+func (s *SQLiteStore) ReadScalingAccounting(ctx context.Context) (BrokerGrantState, []Profile, error) {
+	var profiles []Profile
+	state, err := s.readBrokerGrantState(ctx, &profiles)
+	if err != nil {
+		return BrokerGrantState{}, nil, err
+	}
+	return state, profiles, nil
+}
+
+func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Profile) (BrokerGrantState, error) {
 	var v BrokerGrantState
 	e := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		var e error
@@ -364,6 +379,11 @@ func (s *SQLiteStore) ReadBrokerGrantState(ctx context.Context) (BrokerGrantStat
 				return err
 			}
 			v.ExecutionPlans[g.RequestKey] = p
+		}
+		if profiles != nil {
+			if *profiles, e = readProfilesTx(tx, v.PoolProfiles); e != nil {
+				return e
+			}
 		}
 		return tx.QueryRow("SELECT COALESCE(max(sequence),0) FROM audit").Scan(&v.Sequence)
 	})

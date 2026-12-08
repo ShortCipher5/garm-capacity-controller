@@ -313,7 +313,7 @@ test("verified stock policy can record and withdraw a disabled host link before 
   let intent = "unrecorded";
   await page.route(`**/admin/api/v1/garm/repository-lifecycle/${repo}`, route => route.fulfill({json:{
     repository_id:repo,policy_revision:3,management_enabled:true,in_broker_policy:false,
-    pools:[],groups:[],active_reservations:0,unknown_reservations:0,inventory_count:0,
+    pools:[],groups:[],active_reservations:0,unknown_reservations:0,inventory_count:0,unlink_blockers:[],
     stock_handoff:{status:"linked_verified_native_registration",pool_id:pool,provider:"capacity",host_id:host,
       dormant_link_ready:intent==="unrecorded",dormant_revision:intent==="linked"?29:undefined,policy_link_ready:false},
   }}));

@@ -15,6 +15,7 @@ const placementHolds = {
   pool_profile_unverified: "Verified runner-size mapping required",
   repository_charge_attribution_incomplete: "Repository charge attribution is incomplete",
   upstream_pool_disabled: "Pool disabled in GARM",
+  upstream_pool_ownership_conflict: "GARM pool ownership conflict",
   controller_runner_cap_zero: "Controller runner cap is zero",
   controller_runner_cap_exceeded: "Controller runner cap exceeded",
   controller_runner_cap_reached: "Controller runner cap reached",
@@ -24,6 +25,17 @@ const upstreamPoolStatus = {
   ownership_conflict: "GARM pool ownership conflicts with the controller policy",
   not_observed: "Pool absent from the authenticated settings snapshot",
 };
+
+function placementHoldLabel(code) {
+  return Object.hasOwn(placementHolds, code) ? placementHolds[code] : "Placement held";
+}
+
+function PlacementStatus({ entry, withinLimit, upstreamVerified = true }) {
+  if (entry.over_limit_new_placements_stopped) return <span className="pill amber">Over limit — new placements stopped</span>;
+  if (entry.placement_hold) return <span className="pill amber">{placementHoldLabel(entry.placement_hold)}</span>;
+  if (!upstreamVerified) return <span className="pill amber">Upstream settings unverified</span>;
+  return <span className="pill green">{withinLimit}</span>;
+}
 
 export function ScalingLimitsSummary({ read, initialView = null }) {
   const [view, setView] = useState(initialView);
@@ -83,11 +95,7 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
                     <td>{resources(entry.budget)}</td>
                     <td>{resources(entry.allocated)}</td>
                     <td>
-                      {entry.over_limit_new_placements_stopped ? (
-                        <span className="pill amber">Over limit — new placements stopped</span>
-                      ) : (
-                        <span className={entry.placement_hold ? "pill amber" : "pill green"}>{placementHolds[entry.placement_hold] || "Within budget"}</span>
-                      )}
+                      <PlacementStatus entry={entry} withinLimit="Within budget" />
                     </td>
                   </tr>
                 ))}
@@ -120,9 +128,7 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
                         <td>{repo.upstream_pool_balancing_type ? `Balancer: ${repo.upstream_pool_balancing_type}` : (view.upstream_garm_available ? "Not observed in GARM" : "Upstream GARM not connected")}</td>
                         <td>{repo.live_allocated_runners}{repo.charge_attribution === "incomplete" && <div>Partial attribution</div>}</td>
                         <td>
-                          {repo.over_limit_new_placements_stopped
-                            ? <span className="pill amber">Over limit — new placements stopped</span>
-                            : <span className={repo.placement_hold ? "pill amber" : "pill green"}>{placementHolds[repo.placement_hold] || "Within cap"}</span>}
+                          <PlacementStatus entry={repo} withinLimit="Within controller cap" />
                         </td>
                       </tr>
                       {(repo.pools || []).map((pool) => (
@@ -142,9 +148,8 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
                           </td>
                           <td>{pool.ledger_charged ? resources(pool.ledger_charged) : pool.live_allocated_runners}</td>
                           <td>
-                            {pool.over_limit_new_placements_stopped
-                              ? <span className="pill amber">Over limit — new placements stopped</span>
-                              : <span className={pool.placement_hold ? "pill amber" : "pill green"}>{placementHolds[pool.placement_hold] || "Within cap"}</span>}
+                            <PlacementStatus entry={pool} withinLimit="Within controller cap"
+                              upstreamVerified={pool.upstream_state === "observed" && Boolean(pool.upstream_garm)} />
                           </td>
                         </tr>
                       ))}
@@ -166,7 +171,7 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
                     <strong>{g.id}</strong>: hosts <code>{g.hosts.join(", ")}</code>, pools <code>{g.pools.join(", ")}</code> · cap {g.controller_max_runners}, live {g.live_allocated_runners}
                     {g.limit && g.charged && <div>Budget {resources(g.limit)} · Charged {resources(g.charged)}</div>}
                     {g.over_limit_new_placements_stopped ? <> · <strong>Over limit — new placements stopped</strong></> :
-                      g.placement_hold && <div>{placementHolds[g.placement_hold]}</div>}
+                      g.placement_hold && <div>{placementHoldLabel(g.placement_hold)}</div>}
                   </li>
                 ))}
               </ul>
