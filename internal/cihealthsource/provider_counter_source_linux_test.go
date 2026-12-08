@@ -59,8 +59,15 @@ func newUsageGitHub(t *testing.T) *usageGitHub {
 	mux.HandleFunc("/repos/fixture/runners", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"id":%d,"full_name":"fixture/runners"}`, repoID)
 	})
+	mux.HandleFunc("/repos/fixture/runners/actions/runs", func(w http.ResponseWriter, r *http.Request) {
+		var rows []map[string]any
+		if r.URL.Query().Get("status") == "" {
+			rows = append(rows, g.runFacts(g.attempt.Load()))
+		}
+		runPage(w, rows, len(rows))
+	})
 	mux.HandleFunc("/repos/fixture/runners/actions/runs/9007199254740995", func(w http.ResponseWriter, r *http.Request) {
-		g.run(w, 2)
+		_ = json.NewEncoder(w).Encode(g.runFacts(g.attempt.Load()))
 	})
 	mux.HandleFunc("/repos/fixture/runners/actions/runs/9007199254740995/attempts/", func(w http.ResponseWriter, r *http.Request) {
 		rest := strings.TrimPrefix(r.URL.Path, "/repos/fixture/runners/actions/runs/9007199254740995/attempts/")
@@ -71,7 +78,7 @@ func newUsageGitHub(t *testing.T) *usageGitHub {
 			return
 		}
 		if len(parts) == 1 {
-			g.run(w, attempt)
+			_ = json.NewEncoder(w).Encode(g.runFacts(attempt))
 			return
 		}
 		if len(parts) == 2 && parts[1] == "jobs" {
@@ -114,14 +121,14 @@ func newUsageGitHub(t *testing.T) *usageGitHub {
 	return g
 }
 
-func (g *usageGitHub) run(w http.ResponseWriter, attempt int64) {
+func (g *usageGitHub) runFacts(attempt int64) map[string]any {
 	start := time.Unix(0, g.startNS.Load()).UTC()
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	return map[string]any{
 		"id": runID, "workflow_id": workflowID, "run_attempt": attempt,
 		"repository": map[string]any{"id": repoID, "full_name": "fixture/runners"},
 		"status":     "completed", "conclusion": "success",
 		"run_started_at": start.Add(-time.Minute), "created_at": start.Add(-2 * time.Minute), "updated_at": start,
-	})
+	}
 }
 
 func (g *usageGitHub) setWindow(window [2]time.Time) {

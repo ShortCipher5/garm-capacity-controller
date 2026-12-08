@@ -42,14 +42,25 @@ func canonicalCheckpoint(c EnrollmentCheckpoint) (EnrollmentCheckpoint, error) {
 
 // AdvisoryCheckpoint returns a cache comparison token, never placement authority.
 func (s *Store) AdvisoryCheckpoint(ctx context.Context, a EnrollmentAuthority) ([32]byte, error) {
-	var zero [32]byte
+	snapshot, err := s.AdvisorySnapshot(ctx, a)
+	return snapshot.Token, err
+}
+
+// AdvisorySnapshot brackets the local rows and returns the exact rows covered
+// by the composite cache token. The caller owns the returned host slice.
+func (s *Store) AdvisorySnapshot(ctx context.Context, a EnrollmentAuthority) (Snapshot, error) {
 	if s == nil || s.db == nil || a == nil || ctx == nil {
-		return zero, ErrInvalid
+		return Snapshot{}, ErrInvalid
 	}
-	return advisoryCheckpoint(ctx, a, s.Snapshot)
+	return advisorySnapshot(ctx, a, s.Snapshot)
 }
 
 func advisoryCheckpoint(ctx context.Context, a EnrollmentAuthority, snapshot func(context.Context, []RosterHost) (Snapshot, error)) ([32]byte, error) {
+	v, err := advisorySnapshot(ctx, a, snapshot)
+	return v.Token, err
+}
+
+func advisorySnapshot(ctx context.Context, a EnrollmentAuthority, snapshot func(context.Context, []RosterHost) (Snapshot, error)) (Snapshot, error) {
 	var zero [32]byte
 	read := func() (EnrollmentCheckpoint, error) {
 		if err := ctx.Err(); err != nil {
@@ -63,23 +74,23 @@ func advisoryCheckpoint(ctx context.Context, a EnrollmentAuthority, snapshot fun
 	}
 	before, err := read()
 	if err != nil {
-		return zero, err
+		return Snapshot{}, err
 	}
 	local, err := snapshot(ctx, before.Roster)
 	if err != nil {
-		return zero, err
+		return Snapshot{}, err
 	}
 	after, err := read()
 	if err != nil {
-		return zero, err
+		return Snapshot{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return zero, err
+		return Snapshot{}, err
 	}
 	if local.Token == zero || before.Authority != after.Authority || before.Generation != after.Generation || !slices.Equal(before.Roster, after.Roster) {
-		return zero, ErrInvalid
+		return Snapshot{}, ErrInvalid
 	}
 	bytes := append([]byte("pressurehold/advisory-enrollment/v1\x00"), before.Authority[:]...)
 	bytes = binary.BigEndian.AppendUint64(bytes, before.Generation)
-	return sha256.Sum256(append(bytes, local.Token[:]...)), nil
+	return Snapshot{Token: sha256.Sum256(append(bytes, local.Token[:]...)), Hosts: slices.Clone(local.Hosts)}, nil
 }

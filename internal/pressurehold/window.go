@@ -90,18 +90,22 @@ func EvaluatePressureWindow(current WindowIdentity, receipts []PressureReceipt, 
 	if duration := last.Sub(first); duration < minWindowDuration || duration > maxWindowDuration || now.Sub(last) > maxLatestSampleAge {
 		return WindowDecision{}
 	}
+	band := WindowSustainedHigh
 	if allLow {
-		return WindowDecision{band: WindowSustainedLow}
-	}
-	if !allHigh {
-		return WindowDecision{band: WindowSteady}
+		band = WindowSustainedLow
+	} else if !allHigh {
+		band = WindowSteady
 	}
 	raw, err := json.Marshal(exact)
 	if err != nil {
 		return WindowDecision{}
 	}
-	hash := sha256.Sum256(append([]byte("garm/advisory-sustained-pressure/v1\x00"), raw...))
-	return WindowDecision{WindowSustainedHigh, current, first, last, hex.EncodeToString(hash[:])}
+	prefix := "garm/advisory-sustained-pressure/v1\x00"
+	if band != WindowSustainedHigh {
+		prefix = "garm/advisory-pressure-observation/v1\x00"
+	}
+	hash := sha256.Sum256(append([]byte(prefix), raw...))
+	return WindowDecision{band, current, first, last, hex.EncodeToString(hash[:])}
 }
 
 // LatchPressureWindow is advisory-only and applies the existing append CAS.
@@ -114,4 +118,17 @@ func (s *Store) LatchPressureWindow(ctx context.Context, current WindowIdentity,
 		return ErrInvalid
 	}
 	return s.append(ctx, current.Host, expected, true, d.evidence, nil, now, d.first)
+}
+
+// RecoverPressureWindow consumes only a contiguous all-healthy window from
+// the current authenticated identity. The whole window must follow the hold.
+func (s *Store) RecoverPressureWindow(ctx context.Context, current WindowIdentity, expected int64, d WindowDecision, actor string, now time.Time) error {
+	remaining := maxLatestSampleAge - now.Sub(d.last)
+	if s == nil || ctx == nil || expected <= 0 || d.band != WindowSustainedLow || d.identity != current ||
+		d.last.After(now) || remaining <= 0 || !digest.MatchString(actor) {
+		return ErrInvalid
+	}
+	ctx, cancel := context.WithTimeout(ctx, remaining)
+	defer cancel()
+	return s.append(ctx, current.Host, expected, false, d.evidence, actor, now, d.first)
 }

@@ -222,6 +222,7 @@ func TestProcessWorker(t *testing.T) {
 func TestCrossProcessAdmission(t *testing.T) {
 	c := fixture(time.Now())
 	c.Global.Runners = 2
+	c.MaxObservationAge = 3 * time.Minute
 	s := newStore(t, c)
 	runProcessContenders(t, 12, "^TestProcessWorker$", func(i int) []string {
 		return []string{"CAPACITY_TEST_LEDGER=" + s.path, "CAPACITY_TEST_KEY=" + fmt.Sprint(i)}

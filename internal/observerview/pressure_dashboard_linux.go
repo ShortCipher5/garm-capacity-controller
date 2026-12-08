@@ -10,6 +10,9 @@ import (
 
 const maxPressureDashboardHosts = 8
 
+// This describes host configuration, not a probe result or placement decision.
+const pressureSourceNotConfigured PressureStage = "source_not_configured"
+
 var ErrPressureDashboardInventory = errors.New("invalid pressure dashboard inventory or host binding")
 
 // HostPressureRow is display-only. It exposes the approved host label, not
@@ -32,7 +35,7 @@ type PressureDashboard struct {
 
 // NewPressureDashboard freezes the approved host IDs and matches each
 // configured enrolled source to its exact host. A listed host without a source
-// is visible as unavailable; a nil source in the map is a configuration error.
+// is visible as not configured; a nil source in the map is a configuration error.
 // The inventory must come from reviewed server configuration, not a request.
 func NewPressureDashboard(approvedHosts []string, enrolled map[string]*EnrolledPressureProjection) (*PressureDashboard, error) {
 	if len(approvedHosts) > maxPressureDashboardHosts || len(enrolled) > len(approvedHosts) {
@@ -79,7 +82,12 @@ func (d *PressureDashboard) Snapshot(ctx context.Context) []HostPressureRow {
 	rows := make([]HostPressureRow, len(d.hosts))
 	unavailable := PressureDashboardView{Status: "unavailable"}
 	for i, entry := range d.hosts {
-		v := entry.poller.View(ctx)
+		v := unavailable
+		if entry.poller.pressurePollState == nil {
+			v.Stage = pressureSourceNotConfigured
+		} else {
+			v = entry.poller.View(ctx)
+		}
 		if v.Status != "current" {
 			v.Readings = nil
 			v.SampleExpiresAt = nil

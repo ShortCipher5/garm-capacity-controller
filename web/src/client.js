@@ -9,7 +9,7 @@ import { validateAllocatorStatus } from "./allocator-status.js";
 import { validateCapacityStates } from "./capacity-states.js";
 import { validateBrokerView } from "./broker-policy-client.js";
 import { validateOnboardingDiscovery, OnboardingResponseError } from "./onboarding-client.js";
-import { validateGarm, validateDisabledPoolStageReview, validateRepositoryPreactivation } from "./garm-client.js";
+import { validateGarm, validateDisabledPoolStageReview, validateRepositoryPreactivation, fetchRepositoryLifecycle } from "./garm-client.js";
 import { repositoryCatalogEndpoint, repositoryCatalogID, readRepositoryCatalogBody } from "./repository-catalog-client.js";
 import { validateProfilesList } from "./profiles-client.js";
 import { validateUsageHistory } from "./usage-client.js";
@@ -20,6 +20,9 @@ import { ciSizingEndpoint, readCISizingBody, validateCISizingSnapshot } from "./
 export const endpoint = "/admin/api/v1/overview";
 export class SessionEnded extends Error {}
 export function validateOverview(value) {
+  if (value?.mode === "ci-health-only" && value.ci_health_available === true && Object.keys(value).length === 2) {
+    return value;
+  }
   const object = (v) => v && typeof v === "object" && !Array.isArray(v);
   const integer = (v) => Number.isSafeInteger(v) && v >= 0;
   const resources = (v) =>
@@ -32,6 +35,12 @@ export function validateOverview(value) {
     object(v) &&
     ["cpu_millis", "ram_mib", "disk_mib", "runners"].every((k) => integer(v[k]));
   const detected = (v) => v === undefined || resourcesFull(v);
+  const metadata = (v) =>
+    v === undefined ||
+    (object(v) &&
+      (v.label === undefined || string(v.label)) &&
+      (v.notes === undefined || string(v.notes)) &&
+      (v.eligible_groups === undefined || (Array.isArray(v.eligible_groups) && v.eligible_groups.every(string))));
   const cpuCap = (v) => v === undefined || integer(v);
   const bool = (v) => typeof v === "boolean";
   const string = (v) => typeof v === "string";
@@ -66,6 +75,7 @@ export function validateOverview(value) {
         bool(h.observation_fresh) &&
         cpuCap(h.cpu_cap_millis) &&
         detected(h.detected) &&
+        metadata(h.metadata) &&
         bool(h.new_claims_paused) &&
         (h.new_claims_paused || (h.mode === "enabled" && h.last_observed_healthy && h.observation_fresh && value.admission_ready && value.experimental_provisioning_enabled)) &&
         time(h.observed_at),
@@ -331,7 +341,7 @@ export class ReadSession {
     try {
       const response = await this.fetcher(ciHealthEndpoint, {
         method: "GET",
-        headers: {Authorization: `Bearer ${this.#token}`, Accept: "application/json", "X-GARM-CI-Usage": "leased-v1"},
+        headers: {Authorization: `Bearer ${this.#token}`, Accept: "application/json", "X-GARM-CI-Usage": "leased-v1", "X-GARM-CI-Retained-Usage": "leased-v1"},
         credentials: "omit", cache: "no-store", redirect: "error", signal: controller.signal,
       });
       active();
@@ -529,6 +539,63 @@ export class ReadSession {
       clearTimeout(timeout);
       signal?.removeEventListener("abort", abort);
       if (this.#repositoryPreactivationRequest === controller) this.#repositoryPreactivationRequest = undefined;
+    }
+  }
+  async hostLifecycle(hostID, { signal } = {}) {
+    if (!this.#token || signal?.aborted) throw new SessionEnded();
+    const generation = this.#generation;
+    try {
+      const view = await fetchHostLifecycle(this.#token, hostID, { signal, fetcher: this.fetcher });
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      if (view?.host_id !== hostID || typeof view.policy_revision !== "string" ||
+          !Array.isArray(view.activation_blockers) || !Array.isArray(view.decommission_blockers)) {
+        throw new Error("Unexpected server lifecycle response.");
+      }
+      return view;
+    } catch (error) {
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      if (error instanceof SessionEnded) this.disconnect();
+      throw error;
+    }
+  }
+  async repositoryLifecycle(repositoryID, { signal } = {}) {
+    if (!this.#token || signal?.aborted) throw new SessionEnded();
+    const generation = this.#generation;
+    try {
+      const view = await fetchRepositoryLifecycle(this.#token, repositoryID, { signal, fetcher: this.fetcher });
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      if (view?.repository_id !== repositoryID || !Number.isSafeInteger(view.policy_revision) ||
+          !Array.isArray(view.unlink_blockers)) {
+        throw new Error("Unexpected repository lifecycle response.");
+      }
+      return view;
+    } catch (error) {
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      throw error;
+    }
+  }
+  async scalingSummary({ signal } = {}) {
+    if (!this.#token || signal?.aborted) throw new SessionEnded();
+    const generation = this.#generation;
+    try {
+      const response = await this.fetcher("/admin/api/v1/scaling-summary", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${this.#token}`, Accept: "application/json" },
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "error",
+        signal,
+      });
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      if (response.status === 401) throw new SessionEnded("Read authorization ended. Reconnect to the admin service.");
+      if (!response.ok) throw new Error("Scaling and limit summary is unavailable.");
+      const view = await response.json();
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      return view;
+    } catch (error) {
+      if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
+      if (error instanceof SessionEnded) this.disconnect();
+      throw error;
     }
   }
   async disabledPoolStageSnapshot({signal} = {}) {
@@ -854,9 +921,14 @@ export async function applyPolicyChange(token, change, { signal, fetcher = globa
   if (response.status === 401) throw new Error("Management token rejected. The read token cannot authorize changes.");
   if (response.status === 400) throw new Error("Policy change rejected. No change was applied.");
   if (response.status === 422) {
+    if (change.action === "pool_detach_host") {
+      throw new Error("The pool host cannot be detached. Check remaining membership, retained charges and native route bindings.");
+    }
     throw new Error(change.action === "host_draft_remove"
       ? "Server draft removal refused. Inspect enrollment and retained state."
-      : "Host placement prerequisites are unavailable. Refresh backend and placement status.");
+      : change.action === "host_decommission"
+        ? "Server decommission blocked. Ensure the server is paused or draining with zero active runners, charges, inventory, or pool/group links."
+        : "Host placement prerequisites are unavailable. Refresh backend and placement status.");
   }
   if (response.status === 404) throw new Error("Management is disabled on this server.");
   if (!response.ok) throw new Error("Change outcome unavailable. Refresh policy and audit before attempting another change. No automatic retry was made.");
@@ -865,4 +937,22 @@ export async function applyPolicyChange(token, change, { signal, fetcher = globa
   } catch {
     throw new Error("Change confirmation unavailable. Refresh policy and audit before attempting another change. No automatic retry was made.");
   }
+}
+
+export async function fetchHostLifecycle(token, hostID, { signal, fetcher = globalThis.fetch } = {}) {
+  if (typeof hostID !== "string" || !hostID.trim() || hostID.includes("/")) {
+    throw new Error("Invalid server identifier.");
+  }
+  const response = await fetcher.call(globalThis, `/admin/api/v1/hosts/${encodeURIComponent(hostID)}/lifecycle`, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+    credentials: "omit",
+    cache: "no-store",
+    redirect: "error",
+    signal,
+  });
+  if (response.status === 401) throw new SessionEnded("Read token rejected.");
+  if (response.status === 404) throw new Error("Server not found.");
+  if (!response.ok) throw new Error("Server lifecycle details are unavailable.");
+  return response.json();
 }

@@ -99,7 +99,11 @@ func (s *SQLiteStore) RecordConnectionDiscoveryReviewWithOrigin(ctx context.Cont
 		if _, err = tx.Exec("INSERT INTO onboarding_reviews(id,revision,profile,observed_at,snapshot,detected,current) VALUES(?,?,?,?,?,?,1)", id, review.Revision, profile, observedAt.UTC().Format(time.RFC3339Nano), snapshot, totals); err != nil {
 			return err
 		}
-		if OnboardingOriginReviewEnabled && origin != (incusapi.DiscoveryOriginProof{}) {
+		connectedSchema, err := connectedEnrollmentSchema(tx)
+		if err != nil {
+			return err
+		}
+		if (connectedSchema || OnboardingOriginReviewEnabled) && origin != (incusapi.DiscoveryOriginProof{}) {
 			if err := insertDiscoveryConnectionOrigin(ctx, tx, id, review.Revision, profile, connection, observedAt, s.now(), origin); err != nil {
 				return err
 			}
@@ -142,6 +146,19 @@ func (s *SQLiteStore) EnrollHostFromReview(ctx context.Context, hostID string, b
 		age := s.now().Sub(when)
 		if age < 0 || age > config.MaxObservationAge {
 			return ErrConflict
+		}
+		connectedSchema, err := connectedEnrollmentSchema(tx)
+		if err != nil {
+			return err
+		}
+		if connectedSchema || !OnboardingOriginReviewEnabled {
+			var dynamic bool
+			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM onboarding_connections WHERE id=?)", profile).Scan(&dynamic); err != nil {
+				return err
+			}
+			if dynamic {
+				return ErrDenied // Dynamic enrollment must present the fresh sealed receipt.
+			}
 		}
 		if OnboardingOriginReviewEnabled {
 			if err := checkDiscoveryConnectionOrigin(ctx, tx, review.ID, review.Revision, profile, when, s.now()); err != nil {

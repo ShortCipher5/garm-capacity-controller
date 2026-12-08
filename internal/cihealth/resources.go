@@ -11,6 +11,13 @@ const (
 	MaxJobResourceSamples = 4096
 	MaxJobResourceWindow  = 24 * time.Hour
 	MaxJobResourceGap     = 2 * time.Minute
+
+	// The native owner samples at 30s and retains a complete accepted job
+	// series plus opening/closing bracket slack. Keep this common between
+	// sampler, transport and collector; none may silently truncate a series.
+	NativeOwnerCounterCadence      = 30 * time.Second
+	NativeOwnerCounterPointLimit   = int(MaxJobResourceWindow/NativeOwnerCounterCadence) + 1
+	NativeOwnerCounterRingCapacity = NativeOwnerCounterPointLimit + 2*(int(MaxJobResourceGap/NativeOwnerCounterCadence)+1)
 )
 
 var ErrJobResourceFacts = errors.New("invalid or oversized CI job resource facts")

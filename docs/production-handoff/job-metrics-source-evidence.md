@@ -18,3 +18,37 @@ The measurement builder and display projection check CPU, RAM and disk capabilit
 The positive resource fixture supplies synthetic original-allocation and process-epoch facts. Removing either blocks collection and suppresses measurements before projection. The source-specific fixtures also cover foreign enrollment, revoked or expired receipts, incarnation and counter drift, absent counters and short or partially sampled jobs. [Identity negatives](../../internal/cihealth/attribution_claim_test.go) · [Scoped GARM reads](../../internal/garmapi/running_registration_test.go) · [Incus reads](../../internal/incusapi/runner_runtime_health_test.go) · [Usage fixtures](../../internal/cihealth/verified_usage_test.go)
 
 **Activation remains blocked.** An authorized isolated qualification would need positive evidence for the missing allocation and process links, exclusive assignment covering the measured interval, and the installed sources' actual metric scope and cost. This change adds no live producer, periodic collection or usage-to-sizing input. [Monitoring scope](https://github.com/ShortCipher5/garm-capacity-controller/issues/268)
+
+### Native-owner sample budget
+
+The native owner samples at 30 seconds, retains at most 2,891 observations
+(2,881 possible in-window points plus bracket slack), and exposes at most
+2,881 points or 512 KiB per authenticated response. The completed-job
+collector shares the point limit. A delayed lookup inside the existing
+two-minute closing grace does not count any post-end/straddling point against
+the job window. It does not add those points to the measurement.
+
+The original live physical hold **still expires after 24 hours from owner
+acquisition** and is not renewed by completion lookups. A near-24-hour job is
+measurable only if its pre-start and post-completion brackets fit inside that
+hold and all existing joins remain valid. An exact 24-hour job cannot guarantee
+both brackets and remains unbracketed; longer jobs are unsupported. Missing
+edges or counter/gauge gaps remain partial or unavailable. Native cadence and
+retention changes do not qualify additional metrics or other producers.
+
+### Tier 1 lifecycle without Tier 3 metrics
+
+The active `capacity-tier1-writer serve` write lane requires a reviewed
+`job_lifecycle` object with `github_config` (the approved private GitHub
+reader configuration file) and a complete `repositories` list of
+`{garm_id, github_id}` pins covering that writer's activated scopes. Retain
+the exact original owner TLS and registration pins already required by the
+writer. Stock-only and read-only gateway modes do not use this configuration.
+
+A previous `job_usage` section that already contains the same exact source
+may supply that core input; if both sections name a source, they must match.
+The writer starts exactly one lifecycle service. With Tier 3 flags off it does
+not open a usage history store, counter transport or dashboard. It records
+only generation-checked positive GitHub job evidence. Guarded drain and
+retirement still require their original owner, physical proof and release gates;
+recording a job or replaying its exact observation releases nothing by itself.

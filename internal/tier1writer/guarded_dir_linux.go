@@ -1,0 +1,712 @@
+//go:build linux
+
+package tier1writer
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
+)
+
+const (
+	RouteGuardedDirGrant             = "/v1/tier1/dir/grant"
+	RouteGuardedDirAdmit             = "/v1/tier1/dir/admit"
+	RouteGuardedDirCreateClaim       = "/v1/tier1/dir/create-claim"
+	RouteGuardedDirBootstrapClaim    = "/v1/tier1/dir/bootstrap-claim"
+	RouteGuardedDirStartClaim        = "/v1/tier1/dir/start-claim"
+	RouteGuardedDirBootstrapRecord   = "/v1/tier1/dir/bootstrap-record"
+	RouteGuardedDirBootstrapRetained = "/v1/tier1/dir/retained-bootstrap"
+	RouteGuardedDirPreStart          = "/v1/tier1/dir/pre-start"
+	RouteGuardedDirRecord            = "/v1/tier1/dir/record"
+	RouteGuardedDirRetained          = "/v1/tier1/dir/retained-delete"
+	RouteGuardedDirRelease           = "/v1/tier1/dir/release"
+)
+
+type GuardedDirWriterEnrollment struct {
+	Provider      *GuardedDirProviderEnrollment
+	RetainedOnly  bool
+	OriginalOwner GuardedDirProviderOwner
+	Intake        GuardedDirIntakeReader
+	Route         admission.GuardedDirRoute
+	Lease         *dircustody.Client
+	Reader        *dircustody.Client
+	OwnerEndpoint string
+	OwnerTLS      *tls.Config
+	CreateSigner  ed25519.PrivateKey
+	ObservePool   func(context.Context, admission.StockProviderAuthority) (stockidentity.Observation, error)
+	owner         nativeidentity.Configuration
+}
+
+type GuardedDirGrantRequest struct {
+	MutationHeader
+	Batch        admission.BrokerGrantBatch `json:"batch"`
+	RequestKey   string                     `json:"request_key"`
+	LeaseRequest dircustody.LeaseRequest    `json:"lease_request"`
+}
+
+type GuardedDirAdmitRequest struct {
+	StockAdmitRequest
+	LeaseRequest dircustody.LeaseRequest `json:"lease_request"`
+}
+
+type GuardedDirRecordRequest struct {
+	MutationHeader
+	RequestKey string                              `json:"request_key"`
+	Report     admission.GuardedDirLifecycleReport `json:"report"`
+}
+
+type GuardedDirCreateClaimRequest struct {
+	Generation   uint64                  `json:"generation"`
+	RequestKey   string                  `json:"request_key"`
+	LeaseRequest dircustody.LeaseRequest `json:"lease_request"`
+}
+
+type GuardedDirCreateClaimResponse struct {
+	Claim   admission.GuardedDirPhaseClaim `json:"claim"`
+	Storage dircustody.LeaseReply          `json:"storage"`
+}
+
+type GuardedDirPreStartRequest struct {
+	Generation  uint64 `json:"generation"`
+	RequestKey  string `json:"request_key"`
+	ParentClaim string `json:"parent_claim"`
+	CreateClaim string `json:"create_claim"`
+}
+
+type GuardedDirBootstrapRecordRequest struct {
+	MutationHeader
+	RequestKey string          `json:"request_key"`
+	Receipt    json.RawMessage `json:"receipt"`
+}
+
+type GuardedDirBootstrapRetainedRequest struct {
+	Generation     uint64 `json:"generation"`
+	RequestKey     string `json:"request_key"`
+	ParentClaim    string `json:"parent_claim"`
+	BootstrapClaim string `json:"bootstrap_claim"`
+}
+
+func (r GuardedDirPreStartRequest) writerGeneration() uint64          { return r.Generation }
+func (r GuardedDirCreateClaimRequest) writerGeneration() uint64       { return r.Generation }
+func (r GuardedDirBootstrapRetainedRequest) writerGeneration() uint64 { return r.Generation }
+
+type GuardedDirRetainedDeleteRequest struct {
+	Generation uint64 `json:"generation"`
+	RequestKey string `json:"request_key"`
+}
+
+type GuardedDirReleaseRequest struct {
+	MutationHeader
+	Original   dircustody.RetainedReceiptRequest `json:"original"`
+	OwnerProof json.RawMessage                   `json:"owner_proof"`
+}
+
+type GuardedDirReleaseResponse struct {
+	MutationReceipt
+	Release admission.Release `json:"release"`
+}
+
+// AttachGuardedDirWriter is called only by explicit writer configuration. It
+// preregisters exact allocations without opening a second writable ledger.
+func (s *Server) AttachGuardedDirWriter(ctx context.Context, entries []GuardedDirWriterEnrollment) error {
+	if s == nil || len(entries) == 0 || len(entries) > 512 {
+		return ErrUnavailable
+	}
+	active, _, err := s.store.LookupTier1Activation(ctx)
+	if err != nil {
+		return err
+	}
+	scopes := make(map[string]GuardedDirWriterEnrollment, len(entries))
+	for _, entry := range entries {
+		a := entry.Route.Allocation
+		owner, ok := entry.Route.ActivatedOwner(active)
+		if !ok || entry.Lease == nil || entry.Reader == nil || entry.ObservePool == nil || scopes[a.RequestKey].Lease != nil {
+			return ErrUnavailable
+		}
+		if len(entry.CreateSigner) != 0 {
+			if !a.Staged() || len(entry.CreateSigner) != ed25519.PrivateKeySize {
+				return ErrUnavailable
+			}
+			key := hex.EncodeToString(entry.CreateSigner.Public().(ed25519.PublicKey))
+			if key == entry.Route.OwnerKey || key == entry.Route.StorageKey {
+				return ErrUnavailable
+			}
+		}
+		if entry.RetainedOnly && (!a.Staged() || entry.Provider != nil) {
+			return ErrUnavailable
+		}
+		if entry.Provider != nil {
+			provider := entry.Provider
+			if !a.Staged() || provider.Owner == nil || provider.Metadata == nil ||
+				provider.Policy.Digest() != a.PolicyDigest || provider.Policy.DomainID() != a.DomainID ||
+				!provider.Metadata.AuthorizesControllerPool(a.Controller, a.GARMPoolID) {
+				return ErrUnavailable
+			}
+		}
+
+		entry.owner = nativeidentity.Configuration{
+			Endpoint: entry.OwnerEndpoint, TLS: entry.OwnerTLS, DomainID: a.DomainID, PolicyDigest: a.PolicyDigest,
+			OwnerClientLeaf: owner.OwnerClientLeaf, OwnerServerLeaf: owner.OwnerServerLeaf, StorageBackend: nativeidentity.DirStorageBackend,
+			ExpectedOwnerEpoch: a.OwnerIncarnation, ExpectedOwnerScope: a.OwnerScopeSHA256,
+		}
+		if entry.RetainedOnly {
+			if err := s.store.VerifyRetainedGuardedDirGeneration(ctx, entry.Route); err != nil {
+				return err
+			}
+			scopes[a.RequestKey] = entry
+			continue
+		}
+		observed, err := nativeidentity.ObserveOwnerEpoch(ctx, entry.owner)
+		if err != nil || !entry.Route.MatchesOwnerEpoch(observed) {
+			return ErrUnavailable
+		}
+		if entry.Route.PreviousAllocationSHA == "" {
+			if _, err := s.store.BindOrVerifyNativeOwnerEpoch(ctx, owner.DomainBindingSequence, observed); err != nil {
+				return err
+			}
+		}
+		if a.Staged() {
+			if entry.Route.PreviousAllocationSHA == "" {
+				// The first observation creates the base fence. Enrollment
+				// needs a separate live challenge after that durable bind.
+				observed, err = nativeidentity.ObserveOwnerEpoch(ctx, entry.owner)
+				if err != nil {
+					return ErrUnavailable
+				}
+			}
+			if err := s.store.EnrollGuardedDirGeneration(ctx, entry.Route, observed); err != nil {
+				return err
+			}
+		}
+		scopes[a.RequestKey] = entry
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.guardedDir != nil {
+		return ErrConflict
+	}
+	s.guardedDir = scopes
+	return nil
+}
+
+func (s *Server) dirEntry(key string) GuardedDirWriterEnrollment {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.guardedDir[key]
+}
+
+func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role admission.Tier1WriterRole, peer string) bool {
+	expected := admission.Tier1RoleOwner
+	switch r.URL.Path {
+	case RouteGuardedDirRecord, RouteGuardedDirRelease, RouteGuardedDirRetained, RouteGuardedDirCreateClaim, RouteGuardedDirBootstrapClaim, RouteGuardedDirPreStart:
+	case RouteGuardedDirBootstrapRecord, RouteGuardedDirBootstrapRetained, RouteGuardedDirStartClaim, RouteGuardedDirDrainTarget, RouteGuardedDirRetirementClaim:
+	case RouteGuardedDirGrant:
+		expected = admission.Tier1RoleAllocator
+	case RouteGuardedDirAdmit:
+		expected = admission.Tier1RoleGateway
+	default:
+		return false
+	}
+	if r.Method != http.MethodPost || role != expected {
+		writeError(w, http.StatusForbidden, "role_forbidden", "guarded dir role required")
+		return true
+	}
+	env := func(h MutationHeader, body any) admission.Tier1WriterEnvelope {
+		digest, _ := CanonicalRequestDigest(r.URL.Path, body)
+		return admission.Tier1WriterEnvelope{OperationID: h.OperationID, Generation: h.Generation, Role: role,
+			CallerFingerprint: peer, RequestDigest: digest}
+	}
+	good := func(h MutationHeader, replay bool, seq int64) MutationReceipt {
+		return MutationReceipt{OperationID: h.OperationID, Generation: h.Generation, Replayed: replay, AuditSequence: seq}
+	}
+	failed := func() {
+		writeError(w, http.StatusConflict, "dir_held", "guarded dir authority or exact original unavailable; retain any existing charge")
+	}
+	ctx := r.Context()
+	switch r.URL.Path {
+	case RouteGuardedDirDrainTarget, RouteGuardedDirRetirementClaim:
+		s.serveDirRetirementClaim(w, r, peer, failed)
+	case RouteGuardedDirGrant:
+		var in GuardedDirGrantRequest
+		if _, err := decodeStrictJSON(w, r, &in); err != nil || in.LeaseRequest.PreStart != nil || len(in.Batch.Grants) != 1 {
+			failed()
+			return true
+		}
+		lane := s.dirEntry(in.RequestKey)
+		if lane.Lease == nil {
+			failed()
+			return true
+		}
+		ownership, err := lane.ObservePool(ctx, in.Batch.Grants[0].Authority)
+		if err != nil {
+			failed()
+			return true
+		}
+		owner, err := nativeidentity.ObserveOwnerEpoch(ctx, lane.owner)
+		if err != nil {
+			failed()
+			return true
+		}
+		lease, headroom, err := dirPlacementWitness(ctx, lane, in.LeaseRequest)
+		if err != nil {
+			failed()
+			return true
+		}
+		operation := env(in.MutationHeader, []any{in.Batch, lane.Route.Allocation.Digest()})
+		grant, replay, seq, err := s.store.ActiveIssueGuardedDirGrant(ctx, operation, in.Batch, lane.Route, owner, lease, headroom, ownership)
+		if err != nil {
+			failed()
+			return true
+		}
+		writeJSON(w, http.StatusOK, IssueGrantsResponse{MutationReceipt: good(in.MutationHeader, replay, seq), Grants: []admission.BrokerGrant{grant}})
+	case RouteGuardedDirAdmit:
+		var in GuardedDirAdmitRequest
+		if _, err := decodeStrictJSON(w, r, &in); err != nil || in.LeaseRequest.PreStart != nil {
+			failed()
+			return true
+		}
+		lane := s.dirEntry(in.Placement.Key)
+		if lane.Lease == nil {
+			failed()
+			return true
+		}
+		owner, err := nativeidentity.ObserveOwnerEpoch(ctx, lane.owner)
+		if err != nil {
+			failed()
+			return true
+		}
+		pressure := s.readPlacementPressure(ctx, in.OperationID, in.Authority)
+		lease, headroom, err := dirPlacementWitness(ctx, lane, in.LeaseRequest)
+		if err != nil {
+			failed()
+			return true
+		}
+		// The challenge rotates on retry. The operation digest covers the
+		// stock placement and exact immutable enrolled allocation.
+		operation := env(in.MutationHeader, []any{in.StockAdmitRequest, lane.Route.Allocation.Digest()})
+		plan, replay, seq, err := s.store.ActiveAdmitGuardedDirStockPlacement(ctx, operation, in.Placement, in.Authority, in.CommandDigest, lane.Route,
+			owner, lease, headroom, pressure...)
+		if err != nil {
+			failed()
+			return true
+		}
+		writeJSON(w, http.StatusOK, StockAdmitResponse{MutationReceipt: good(in.MutationHeader, replay, seq), Plan: plan})
+	case RouteGuardedDirCreateClaim, RouteGuardedDirBootstrapClaim, RouteGuardedDirStartClaim:
+		var in GuardedDirCreateClaimRequest
+		afterCreate := r.URL.Path != RouteGuardedDirCreateClaim
+		if _, err := decodeStrictJSON(w, r, &in); err != nil || afterCreate != (in.LeaseRequest.PreStart != nil) {
+			failed()
+			return true
+		}
+		lane := s.dirEntry(in.RequestKey)
+		if lane.Lease == nil || len(lane.CreateSigner) == 0 || peer != lane.owner.OwnerClientLeaf {
+			failed()
+			return true
+		}
+		reply, err := lane.Lease.Lease(ctx, in.LeaseRequest)
+		if err != nil {
+			failed()
+			return true
+		}
+		lease, headroom, err := verifyDirPlacementWitness(lane.Route, reply, in.LeaseRequest.Challenge)
+		if err != nil {
+			failed()
+			return true
+		}
+		owner, err := nativeidentity.ObserveOwnerEpoch(ctx, lane.owner)
+		if err != nil {
+			failed()
+			return true
+		}
+		var claim admission.GuardedDirPhaseClaim
+		switch r.URL.Path {
+		case RouteGuardedDirBootstrapClaim:
+			claim, err = s.store.AuthorizeGuardedDirBootstrap(ctx, lane.Route, in.Generation, peer, in.LeaseRequest.Challenge,
+				owner, lease, lane.CreateSigner, *in.LeaseRequest.PreStart)
+		case RouteGuardedDirStartClaim:
+			claim, err = s.store.AuthorizeGuardedDirStart(ctx, lane.Route, in.Generation, peer, in.LeaseRequest.Challenge,
+				owner, lease, headroom, lane.CreateSigner, *in.LeaseRequest.PreStart)
+		default:
+			claim, err = s.store.AuthorizeGuardedDirCreate(ctx, lane.Route, in.Generation, peer, in.LeaseRequest.Challenge,
+				owner, lease, headroom, lane.CreateSigner)
+		}
+		if err != nil {
+			failed()
+			return true
+		}
+		writeJSON(w, http.StatusOK, GuardedDirCreateClaimResponse{Claim: claim, Storage: reply})
+	case RouteGuardedDirPreStart:
+		var in GuardedDirPreStartRequest
+		if _, err := decodeStrictJSON(w, r, &in); err != nil {
+			failed()
+			return true
+		}
+		lane := s.dirEntry(in.RequestKey)
+		if lane.Lease == nil || peer != lane.owner.OwnerClientLeaf {
+			failed()
+			return true
+		}
+		result, err := s.store.ReadActiveGuardedDirPreStart(ctx, lane.Route, in.Generation, peer, in.ParentClaim, in.CreateClaim)
+		if err != nil {
+			failed()
+			return true
+		}
+		writeJSON(w, http.StatusOK, result)
+	case RouteGuardedDirBootstrapRecord:
+		var in GuardedDirBootstrapRecordRequest
+		if _, err := decodeStrictJSON(w, r, &in); err != nil || in.OperationID != dirBootstrapRecordOperation(in.Receipt) {
+			failed()
+			return true
+		}
+		lane := s.dirEntry(in.RequestKey)
+		if lane.Lease == nil || !lane.Route.Allocation.Staged() || peer != lane.owner.OwnerClientLeaf {
+			failed()
+			return true
+		}
+		owner, err := nativeidentity.ObserveOwnerEpoch(ctx, lane.owner)
+		if err != nil {
+			failed()
+			return true
+		}
+		replay, seq, err := s.store.ActiveRecordGuardedDirBootstrap(ctx, env(in.MutationHeader, in), lane.Route, owner, in.Receipt)
+		if err != nil {
+			failed()
+			return true
+		}
+		writeJSON(w, http.StatusOK, good(in.MutationHeader, replay, seq))
+	case RouteGuardedDirBootstrapRetained:
+		var in GuardedDirBootstrapRetainedRequest
+		if _, err := decodeStrictJSON(w, r, &in); err != nil {
+			failed()
+			return true
+		}
+		lane := s.dirEntry(in.RequestKey)
+		if lane.Lease == nil || peer != lane.owner.OwnerClientLeaf {
+			failed()
+			return true
+		}
+		result, err := s.store.ReadActiveGuardedDirBootstrap(ctx, lane.Route, in.Generation, peer, in.ParentClaim, in.BootstrapClaim)
+		if err != nil {
+			failed()
+			return true
+		}
+		writeJSON(w, http.StatusOK, result)
+	case RouteGuardedDirRecord:
+		var in GuardedDirRecordRequest
+		if _, err := decodeStrictJSON(w, r, &in); err != nil {
+			failed()
+			return true
+		}
+		lane := s.dirEntry(in.RequestKey)
+		if lane.Lease == nil {
+			failed()
+			return true
+		}
+		var owner []nativeidentity.OwnerEpochObservation
+		if lane.Route.Allocation.Staged() {
+			var want string
+			if in.Report.PreStart != nil && in.Report.PreStart.Valid() {
+				want = dirPreStartOperation(*in.Report.PreStart)
+			} else if in.Report.Started != nil && in.Report.Started.Valid() {
+				want = dirStartedOperation(*in.Report.Started)
+			} else if in.Report.Delete != nil {
+				want = DeterministicOperationID("dir-owner-terminal", in.RequestKey+"\x00"+in.Report.Challenge)
+			}
+			if want == "" || in.OperationID != want || peer != lane.owner.OwnerClientLeaf {
+				failed()
+				return true
+			}
+			observed, err := nativeidentity.ObserveOwnerEpoch(ctx, lane.owner)
+			if err != nil {
+				failed()
+				return true
+			}
+			owner = append(owner, observed)
+		}
+		replay, seq, err := s.store.ActiveRecordGuardedDirLifecycle(ctx, env(in.MutationHeader, in), lane.Route, in.Report, owner...)
+		if err != nil {
+			failed()
+			return true
+		}
+		writeJSON(w, http.StatusOK, good(in.MutationHeader, replay, seq))
+	case RouteGuardedDirRetained:
+		var in GuardedDirRetainedDeleteRequest
+		if _, err := decodeStrictJSON(w, r, &in); err != nil {
+			failed()
+			return true
+		}
+		lane := s.dirEntry(in.RequestKey)
+		if lane.Reader == nil {
+			failed()
+			return true
+		}
+		result, err := s.store.ReadActiveGuardedDirDelete(ctx, lane.Route, in.Generation, peer)
+		if err != nil {
+			failed()
+			return true
+		}
+		writeJSON(w, http.StatusOK, result.DirDeleteRecord)
+	case RouteGuardedDirRelease:
+		var in GuardedDirReleaseRequest
+		if _, err := decodeStrictJSON(w, r, &in); err != nil {
+			failed()
+			return true
+		}
+		lane := s.dirEntry(in.Original.Original.PreStart.Allocation.RequestKey)
+		if lane.Lease == nil || in.Original.Original.PreStart.Allocation != lane.Route.Allocation {
+			failed()
+			return true
+		}
+		retained, err := s.store.ReadActiveGuardedDirDelete(ctx, lane.Route, in.Generation, peer)
+		if err != nil || retained.Original != in.Original.Original ||
+			retained.Claim != in.Original.DeleteClaim || retained.Operation != in.Original.DeleteID {
+			failed()
+			return true
+		}
+		key, err := hex.DecodeString(lane.Route.OwnerKey)
+		if err != nil {
+			failed()
+			return true
+		}
+		process, err := nativeidentity.VerifyDirProcessRetirement(in.OwnerProof, retained.Original, nativeidentity.DirRetirementTrust{
+			OwnerKey: key, Challenge: in.Original.Challenge, DeleteClaim: retained.Claim, DeleteID: retained.Operation,
+		}, time.Now())
+		if err != nil || process.TerminalRecord != retained.ProcessRecord {
+			failed()
+			return true
+		}
+		head, err := guardedDirStorageCheckpoint(ctx, lane.Reader, in.Original)
+		if err != nil {
+			failed()
+			return true
+		}
+		storage, err := lane.Reader.Receipt(ctx, in.Original)
+		if err != nil {
+			failed()
+			return true
+		}
+		current, err := lane.Reader.Checkpoint(ctx, in.Original)
+		raw, encodeErr := json.Marshal(storage)
+		if err != nil || encodeErr != nil || head != current {
+			failed()
+			return true
+		}
+		release, replay, seq, err := s.store.ActiveReleaseGuardedDir(ctx, env(in.MutationHeader, in), lane.Route,
+			admission.GuardedDirReleaseEvidence{Challenge: in.Original.Challenge, Owner: in.OwnerProof, Storage: raw, Current: current})
+		if err != nil {
+			failed()
+			return true
+		}
+		writeJSON(w, http.StatusOK, GuardedDirReleaseResponse{MutationReceipt: good(in.MutationHeader, replay, seq), Release: release})
+	}
+	return true
+}
+
+// A terminal record can survive a failed publication acknowledgement.
+// Recovery can publish only that record and cannot dispatch physical teardown.
+func guardedDirStorageCheckpoint(ctx context.Context, reader *dircustody.Client, original dircustody.RetainedReceiptRequest) (writeranchor.Head, error) {
+	head, err := reader.Checkpoint(ctx, original)
+	if err == nil {
+		return head, nil
+	}
+	if err := reader.Recover(ctx, original); err != nil {
+		return writeranchor.Head{}, err
+	}
+	return reader.Checkpoint(ctx, original)
+}
+
+func (c *Client) AdmitGuardedDir(ctx context.Context, request GuardedDirAdmitRequest) (StockAdmitResponse, error) {
+	var out StockAdmitResponse
+	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirAdmit, request, &out)
+	return out, err
+}
+
+func (c *Client) RecordGuardedDir(ctx context.Context, request GuardedDirRecordRequest) (MutationReceipt, error) {
+	var out MutationReceipt
+	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirRecord, request, &out)
+	return out, err
+}
+
+func dirPreStartOperation(pre nativeidentity.DirPreStart) string {
+	return DeterministicOperationID("dir-owner-pre-start", pre.Digest())
+}
+
+func (c *Client) RecordGuardedDirPreStart(ctx context.Context, generation uint64, pre nativeidentity.DirPreStart) (MutationReceipt, error) {
+	if !pre.Valid() || !pre.Allocation.Staged() {
+		return MutationReceipt{}, ErrConflict
+	}
+	return c.RecordGuardedDir(ctx, GuardedDirRecordRequest{
+		MutationHeader: MutationHeader{OperationID: dirPreStartOperation(pre), Generation: generation},
+		RequestKey:     pre.Allocation.RequestKey, Report: admission.GuardedDirLifecycleReport{PreStart: &pre},
+	})
+}
+
+func dirStartedOperation(started nativeidentity.DirIncarnation) string {
+	return DeterministicOperationID("dir-owner-started", started.Digest())
+}
+
+func (c *Client) RecordGuardedDirStarted(ctx context.Context, generation uint64, started nativeidentity.DirIncarnation) (MutationReceipt, error) {
+	if !started.Valid() || !started.PreStart.Allocation.Staged() {
+		return MutationReceipt{}, ErrConflict
+	}
+	return c.RecordGuardedDir(ctx, GuardedDirRecordRequest{
+		MutationHeader: MutationHeader{OperationID: dirStartedOperation(started), Generation: generation},
+		RequestKey:     started.PreStart.Allocation.RequestKey, Report: admission.GuardedDirLifecycleReport{Started: &started},
+	})
+}
+
+func (c *Client) ClaimGuardedDirCreate(ctx context.Context, request GuardedDirCreateClaimRequest) (GuardedDirCreateClaimResponse, error) {
+	var out GuardedDirCreateClaimResponse
+	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirCreateClaim, request, &out)
+	return out, err
+}
+
+func (c *Client) ClaimGuardedDirBootstrap(ctx context.Context, request GuardedDirCreateClaimRequest) (GuardedDirCreateClaimResponse, error) {
+	var out GuardedDirCreateClaimResponse
+	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirBootstrapClaim, request, &out)
+	return out, err
+}
+
+func (c *Client) ClaimGuardedDirStart(ctx context.Context, request GuardedDirCreateClaimRequest) (GuardedDirCreateClaimResponse, error) {
+	var out GuardedDirCreateClaimResponse
+	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirStartClaim, request, &out)
+	return out, err
+}
+
+func (c *Client) ReadGuardedDirPreStart(ctx context.Context, request GuardedDirPreStartRequest) (nativeidentity.DirPreStart, error) {
+	var out nativeidentity.DirPreStart
+	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirPreStart, request, &out)
+	return out, err
+}
+
+func dirBootstrapRecordOperation(receipt []byte) string {
+	return DeterministicOperationID("dir-owner-bootstrap", nativeidentity.Fingerprint(receipt))
+}
+
+func (c *Client) RecordGuardedDirBootstrap(ctx context.Context, generation uint64, key string, receipt nativeidentity.DirBootstrapReceiptEnvelope) (MutationReceipt, error) {
+	var out MutationReceipt
+	raw, err := json.Marshal(receipt)
+	if err != nil {
+		return out, ErrConflict
+	}
+	request := GuardedDirBootstrapRecordRequest{
+		MutationHeader: MutationHeader{OperationID: dirBootstrapRecordOperation(raw), Generation: generation},
+		RequestKey:     key, Receipt: raw,
+	}
+	err = c.doJSON(ctx, http.MethodPost, RouteGuardedDirBootstrapRecord, request, &out)
+	return out, err
+}
+
+func (c *Client) ReadGuardedDirBootstrap(ctx context.Context, request GuardedDirBootstrapRetainedRequest) (nativeidentity.DirBootstrapReceiptEnvelope, error) {
+	var out nativeidentity.DirBootstrapReceiptEnvelope
+	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirBootstrapRetained, request, &out)
+	return out, err
+}
+
+func (c *Client) ReleaseGuardedDir(ctx context.Context, request GuardedDirReleaseRequest) (GuardedDirReleaseResponse, error) {
+	var out GuardedDirReleaseResponse
+	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirRelease, request, &out)
+	return out, err
+}
+
+func dirPlacementWitness(ctx context.Context, lane GuardedDirWriterEnrollment, in dircustody.LeaseRequest) (nativeidentity.DirCustodyLease, nativeidentity.DirHeadroomEvidence, error) {
+	reply, err := lane.Lease.Lease(ctx, in)
+	if err != nil {
+		return nativeidentity.DirCustodyLease{}, nativeidentity.DirHeadroomEvidence{}, err
+	}
+	return verifyDirPlacementWitness(lane.Route, reply, in.Challenge)
+}
+
+func verifyDirPlacementWitness(pin admission.GuardedDirRoute, reply dircustody.LeaseReply, challenge string) (nativeidentity.DirCustodyLease, nativeidentity.DirHeadroomEvidence, error) {
+	key, _ := hex.DecodeString(pin.StorageKey)
+	now := time.Now()
+	leaseRaw, _ := json.Marshal(reply.Lease)
+	headroomRaw, _ := json.Marshal(reply.Headroom)
+	lease, le := nativeidentity.VerifyDirCustodyLease(leaseRaw, key, challenge, now)
+	headroom, he := nativeidentity.VerifyDirHeadroom(headroomRaw, key, challenge, now)
+	if le != nil || he != nil {
+		return nativeidentity.DirCustodyLease{}, nativeidentity.DirHeadroomEvidence{}, ErrConflict
+	}
+	return lease, headroom, nil
+}
+
+func (c *Client) IssueGuardedDirGrant(ctx context.Context, request GuardedDirGrantRequest) (IssueGrantsResponse, error) {
+	var out IssueGrantsResponse
+	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirGrant, request, &out)
+	return out, err
+}
+
+func (c *Client) ReadGuardedDirRetainedDelete(ctx context.Context, request GuardedDirRetainedDeleteRequest) (admission.DirDeleteRecord, error) {
+	var out admission.DirDeleteRecord
+	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirRetained, request, &out)
+	return out, err
+}
+
+// CompleteGuardedDirRetirement bridges an observed terminal owner result to
+// the independent storage custodian and exact canonical release. An
+// ambiguous storage response is resolved only through the writer's retained
+// checkpoint and proof path. The native owner must never retry DELETE here.
+func (c *Client) CompleteGuardedDirRetirement(ctx context.Context, custody *dircustody.Client, generation uint64,
+	original nativeidentity.DirIncarnation, terminal nativeapi.DirProcessTerminal, challenge string,
+	signer ed25519.PrivateKey, exclusion json.RawMessage) (GuardedDirReleaseResponse, error) {
+	out, _, err := c.completeGuardedDirRetirement(ctx, custody, generation, original, terminal, challenge, signer, exclusion)
+	return out, err
+}
+
+func (c *Client) completeGuardedDirRetirement(ctx context.Context, custody *dircustody.Client, generation uint64,
+	original nativeidentity.DirIncarnation, terminal nativeapi.DirProcessTerminal, challenge string,
+	signer ed25519.PrivateKey, exclusion json.RawMessage) (GuardedDirReleaseResponse, bool, error) {
+	var none GuardedDirReleaseResponse
+	if custody == nil || !original.Valid() {
+		return none, false, ErrConflict
+	}
+	retained, err := terminal.Retain(signer)
+	if err != nil {
+		return none, false, err
+	}
+	proof, err := terminal.Attest(challenge, signer)
+	if err != nil || retained.Statement.OriginalSHA256 != original.Digest() {
+		return none, false, ErrConflict
+	}
+	ownerRaw, err := json.Marshal(proof)
+	retainedRaw, retainedErr := json.Marshal(retained)
+	if err != nil || retainedErr != nil {
+		return none, false, ErrConflict
+	}
+	s := proof.Statement
+	requestKey := original.PreStart.Allocation.RequestKey
+	recorded := GuardedDirRecordRequest{MutationHeader: MutationHeader{
+		OperationID: DeterministicOperationID("dir-owner-terminal", requestKey+"\x00"+challenge), Generation: generation},
+		RequestKey: requestKey, Report: admission.GuardedDirLifecycleReport{Challenge: challenge, OwnerProof: ownerRaw,
+			Delete: &admission.DirDeleteRecord{Claim: s.DeleteClaim, Operation: s.DeleteOperation, ProcessRecord: s.TerminalRecord, RetainedProcess: retainedRaw}}}
+	if _, err := c.RecordGuardedDir(ctx, recorded); err != nil {
+		actual, readErr := c.ReadGuardedDirRetainedDelete(ctx, GuardedDirRetainedDeleteRequest{Generation: generation, RequestKey: requestKey})
+		if readErr != nil || actual.Claim != s.DeleteClaim || actual.Operation != s.DeleteOperation ||
+			actual.ProcessRecord != s.TerminalRecord || !bytes.Equal(actual.RetainedProcess, retainedRaw) {
+			return none, false, err
+		}
+	}
+	if len(exclusion) > 0 {
+		// A missing acknowledgement is not an invitation to retry physical
+		// retirement. The next call is the independent release lookup.
+		_ = custody.Retire(ctx, dircustody.RetireRequest{Original: original, Challenge: challenge,
+			DeleteClaim: s.DeleteClaim, DeleteID: s.DeleteOperation, Process: ownerRaw, Exclusion: exclusion})
+	}
+	out, err := c.ReleaseGuardedDir(ctx, GuardedDirReleaseRequest{MutationHeader: MutationHeader{
+		OperationID: DeterministicOperationID("dir-owner-release", requestKey+"\x00"+challenge), Generation: generation},
+		Original:   dircustody.RetainedReceiptRequest{Original: original, Challenge: challenge, DeleteClaim: s.DeleteClaim, DeleteID: s.DeleteOperation},
+		OwnerProof: ownerRaw})
+	return out, len(exclusion) > 0, err
+}

@@ -71,3 +71,18 @@ func TestGuestPlacementRequiresExactCompiledSibling(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifyRunningRefusesUnheldIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		guest GuestKernel
+		pid   int
+	}{
+		{GuestKernel{}, 25},
+		{GuestKernel{&guestKernel{closed: true, pid: 50, reportedPID: 25}}, 25},
+		{GuestKernel{&guestKernel{pid: 50, reportedPID: 25}}, 26},
+	} {
+		if err := tc.guest.VerifyRunning(context.Background(), tc.pid); err == nil {
+			t.Fatal("unheld identity accepted")
+		}
+	}
+}

@@ -26,6 +26,7 @@ const bridgeRepo = "22222222-2222-4222-8222-222222222222"
 const bridgeCreateOp = "11111111-1111-4111-8111-111111111111"
 const bridgeStartOp = "22222222-2222-4222-8222-222222222222"
 const bridgeResource = "33333333-3333-4333-8333-333333333333"
+const bridgeGeneration = "44444444-4444-4444-8444-444444444444"
 
 type nativeBridgeOwner struct {
 	payload          protectedboot.Payload
@@ -229,6 +230,15 @@ func (o *nativeBridgeOwner) serve(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{"start_step_claim_id": claim.ID})
 		return
 	}
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/native/identities/") {
+		id := strings.TrimPrefix(r.URL.Path, "/v1/native/identities/")
+		if o.start.ID == "" || id != o.start.ID {
+			w.WriteHeader(404)
+			return
+		}
+		json.NewEncoder(w).Encode(nativeidentity.IdentityRecord{PermitID: o.parent.Envelope.PermitID, EnvelopeDigest: o.parent.EnvelopeDigest, ParentClaimID: o.parent.ClaimID, DomainID: o.parent.Envelope.DomainID, PolicyDigest: o.parent.Envelope.PolicyDigest, NativeName: o.parent.Envelope.NativeName, CreateStepClaimID: o.create.ID, CreateOperationID: bridgeCreateOp, StartStepClaimID: o.start.ID, StartOperationID: bridgeStartOp, ResourceID: bridgeResource, Generation: bridgeGeneration, DatasetGUID: "1234"})
+		return
+	}
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/native/operations/") {
 		id := strings.TrimPrefix(r.URL.Path, "/v1/native/operations/")
 		terminal := strings.HasSuffix(id, "/terminal")
@@ -294,14 +304,18 @@ func nativeBridgeSetupConfigured(t *testing.T, mode, controller string) nativeBr
 	files := map[string]string{"bin/Runner.Listener": strings.Repeat("1", 64), "bin/Runner.Listener.dll": strings.Repeat("2", 64)}
 	raw, _ := json.Marshal(files)
 	image := protectedboot.ImageDescriptor{InitSHA256: strings.Repeat("3", 64), LauncherSHA256: strings.Repeat("4", 64), BundleDigest: protectedboot.Hash(raw), RunnerRelease: "2.321.0", UID: 1001, GID: 1001, Files: files}
-	policy, e := nativeapi.NewPolicy(nativeapi.PolicySpec{Version: nativeapi.ProtectedPolicyVersion, Controller: controller, Host: "a", DomainID: domain, NativeSHA256: strings.Repeat("b", 64), LauncherSHA256: strings.Repeat("c", 64), ServerVersion: "6.0.4", Pools: map[string]nativeapi.Pool{bridgePool: {Flavor: "small", Image: "prebuilt", Fingerprint: strings.Repeat("d", 64), Type: "container", Arch: "amd64", ExpectedProfiles: []string{"runner"}, StoragePool: "storage", Bridge: "bridge", ZFSDataset: "private", ProtectedImage: &image}}})
+	policy, e := nativeapi.NewPolicy(nativeapi.PolicySpec{Version: nativeapi.ProtectedPolicyVersion, Controller: controller, Host: "a", DomainID: domain, NativeSHA256: strings.Repeat("b", 64), LauncherSHA256: strings.Repeat("c", 64), ServerVersion: "6.0.4", Pools: map[string]nativeapi.Pool{bridgePool: {Flavor: "small", Image: "prebuilt", Fingerprint: strings.Repeat("d", 64), Type: "container", Arch: "amd64", ExpectedProfiles: []string{"runner"}, StoragePool: "storage", Bridge: "bridge", ZFSDataset: "private", ProtectedImage: &image}, sharedPoolB: {Flavor: "small", Image: "prebuilt", Fingerprint: strings.Repeat("d", 64), Type: "container", Arch: "amd64", ExpectedProfiles: []string{"runner"}, StoragePool: "storage", Bridge: "bridge", ZFSDataset: "private", ProtectedImage: &image}}})
 	if e != nil {
 		t.Fatal(e)
 	}
 	owner.descriptor = nativeidentity.Descriptor{DomainID: domain, PolicyDigest: policy.Digest(), OwnerServerLeaf: nativeidentity.Fingerprint(server.TLS.Certificates[0].Certificate[0]), OwnerClientLeaf: nativeidentity.Fingerprint(ownerTLS.Certificates[0].Certificate[0]), NativeServerKey: strings.Repeat("e", 64), NativeOrigin: nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + domain)), NativeScope: nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + domain + "\x00default")), NativeServerName: "test-owner", NativeServerVersion: "6.0.4"}
 	endpoint := nativeidentity.Configuration{Endpoint: server.URL, TLS: controllerTLS, DomainID: domain, PolicyDigest: policy.Digest(), OwnerServerLeaf: owner.descriptor.OwnerServerLeaf, OwnerClientLeaf: owner.descriptor.OwnerClientLeaf}
 	budget := admission.Resources{CPU: 4000, RAM: 8192, Disk: 16384, Runners: 4}
-	config := admission.Config{Global: budget, Hosts: map[string]admission.Host{"a": {Budget: budget, Mode: "enabled", Healthy: true, ObservedAt: time.Now()}}, Pools: map[string]admission.Pool{bridgePool: {Budget: budget, Hosts: []string{"a"}}}, MaxObservationAge: time.Hour}
+	pools := map[string]admission.Pool{bridgePool: {Budget: budget, Hosts: []string{"a"}}}
+	if mode == "shared-cap" {
+		pools[sharedPoolB] = admission.Pool{Budget: budget, Hosts: []string{"a"}}
+	}
+	config := admission.Config{Global: budget, Hosts: map[string]admission.Host{"a": {Budget: budget, Mode: "enabled", Healthy: true, ObservedAt: time.Now()}}, Pools: pools, MaxObservationAge: time.Hour}
 	path := filepath.Join(t.TempDir(), "ledger.db")
 	s, e := admission.OpenSQLite(path, config)
 	if e != nil {
@@ -310,8 +324,10 @@ func nativeBridgeSetupConfigured(t *testing.T, mode, controller string) nativeBr
 	t.Cleanup(func() { s.Close() })
 	// The offline composition explicitly prepares the private original-handle
 	// journal before any bridge is built; nothing installs it implicitly.
-	if e = s.PrepareOfflineStockCreateHandleJournal(ctx); e != nil {
-		t.Fatal(e)
+	if mode != "legacy-protected-entry" {
+		if e = s.PrepareOfflineStockCreateHandleJournal(ctx); e != nil {
+			t.Fatal(e)
+		}
 	}
 	owner.store = s
 	fence, e := s.BeginReconciliation(ctx)

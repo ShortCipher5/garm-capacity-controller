@@ -9,10 +9,53 @@ import (
 )
 
 type ciHistoryResponse struct {
-	body      []byte
-	withUsage []byte
-	expires   time.Time
-	source    cihealthsource.WorkflowTrendsSnapshot
+	body                []byte
+	withUsage           []byte
+	retainedUsage       []byte
+	retainedUsageExpiry time.Time
+	expires             time.Time
+	source              cihealthsource.WorkflowTrendsSnapshot
+}
+
+type ciRetainedUsageView struct {
+	ExpiresAt        time.Time            `json:"expires_at"`
+	SelectionLimited bool                 `json:"selection_limited,omitempty"`
+	Jobs             []ciRetainedUsageJob `json:"jobs"`
+}
+
+type ciRetainedUsageJob struct {
+	Source     string          `json:"source"`
+	Repository string          `json:"repository_id"`
+	Workflow   string          `json:"workflow_id"`
+	Run        string          `json:"run_id"`
+	Attempt    string          `json:"attempt"`
+	Job        string          `json:"job_id"`
+	Usage      json.RawMessage `json:"resource_usage"`
+}
+
+func projectRetainedUsage(jobs []cihealthsource.RetainedJobUsage, limited bool, allowed map[cihealth.TrendScope]bool, at, expires, historyExpires time.Time) []byte {
+	if len(jobs) == 0 || len(jobs) > cihealthsource.MaxRetainedUsageJobs || !expires.After(at) || expires.After(historyExpires) {
+		return nil
+	}
+	view := ciRetainedUsageView{ExpiresAt: expires, SelectionLimited: limited, Jobs: make([]ciRetainedUsageJob, 0, len(jobs))}
+	seen := make(map[cihealth.JobKey]bool, len(jobs))
+	for _, job := range jobs {
+		key := job.Job.Attempt
+		scope := cihealth.TrendScope{Source: key.Source, RepositoryID: key.RepositoryID, WorkflowID: key.WorkflowID}
+		if !allowed[scope] || seen[job.Job] || key.RunID <= 0 || key.Attempt <= 0 || job.Job.JobID <= 0 || len(job.Wire) == 0 {
+			return nil
+		}
+		seen[job.Job] = true
+		view.Jobs = append(view.Jobs, ciRetainedUsageJob{
+			Source: key.Source, Repository: ciInt(key.RepositoryID), Workflow: ciInt(key.WorkflowID),
+			Run: ciInt(key.RunID), Attempt: ciInt(key.Attempt), Job: ciInt(job.Job.JobID), Usage: job.Wire,
+		})
+	}
+	data, err := json.Marshal(view)
+	if err != nil {
+		return nil
+	}
+	return data
 }
 
 type ciHistoryView struct {
@@ -120,6 +163,8 @@ func (s *CIHealthSnapshot) PublishRetainedTrends(source cihealthsource.WorkflowT
 	if err != nil {
 		return errCIProjection
 	}
+	usageJobs, retainedExpiry, limited := source.RetainedUsage()
+	retainedUsage := projectRetainedUsage(usageJobs, limited, seen, at, retainedExpiry, expires)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now, stable := s.wallLocked()
@@ -144,7 +189,9 @@ func (s *CIHealthSnapshot) PublishRetainedTrends(source cihealthsource.WorkflowT
 	if !source.Current() {
 		return errCIProjection
 	}
-	s.history = ciHistoryResponse{body: combined, expires: expires, source: source}
+	s.history = ciHistoryResponse{
+		body: combined, expires: expires, source: source, retainedUsage: retainedUsage, retainedUsageExpiry: retainedExpiry,
+	}
 	if usage := s.usage.body; len(usage) > 0 && len(usage)+len(key)+len(extra) <= maxCIResponseBytes {
 		// Preserve history if usage is independently withdrawn later.
 		s.history.withUsage = append(append([]byte(nil), usage[:len(usage)-1]...), combined[len(s.body)-1:]...)

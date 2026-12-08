@@ -3,12 +3,28 @@ package admission
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"sync"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 )
+
+// NativeCounterRegistrationFacts is the immutable original ledger projection
+// for one protected JIT runner registration. It carries no workload descriptor,
+// process epoch, or exclusive-window proof; a trusted owner must bind it to an
+// independently held original workload capability before producing counters.
+type NativeCounterRegistrationFacts struct {
+	PermitID     string
+	ResourceID   string
+	DomainID     string
+	PolicyDigest string
+	InstanceName string
+	Enrolled     cihealth.EnrolledRowScope
+	Row          cihealth.StockRowEvidence
+	BoundAt      time.Time
+}
 
 // NativeCounterRegistration joins reported GitHub job identity to the original
 // stored JIT row, not to whoever currently uses its name. It does not obtain a
@@ -24,8 +40,11 @@ type counterRegistrationState struct {
 	ctx                                                  context.Context
 	source                                               *demandrepair.CIHealthSource
 	permit, resource, repository, stockSource, row, pool string
+	githubSource                                         string
+	domainID, policyDigest, controllerID, providerName   string
+	ownershipFingerprint, instanceName                   string
 	githubRepo, runner, checkRunID                       int64
-	boundAt                                              time.Time
+	boundAt, runnerObservedAt                            time.Time
 	job                                                  cihealth.JobKey
 	start, attachedAt                                    time.Time
 	completed                                            bool
@@ -77,12 +96,22 @@ func (s *SQLiteStore) openNativeCounterRegistration(ctx context.Context, permit,
 		return NativeCounterRegistration{}, ErrNativeJob
 	}
 	var b NativeRunnerBinding
+	var poolFingerprint string
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		var err error
 		b, err = nativeRunnerBinding(tx, permit)
 		if err != nil {
 			return err
 		}
+		var profileRaw string
+		if err = tx.QueryRow("SELECT payload FROM broker_pool_profiles WHERE record_sequence=?", b.ProfileSequence).Scan(&profileRaw); err != nil {
+			return ErrNativeJob
+		}
+		var profile BrokerPoolProfile
+		if json.Unmarshal([]byte(profileRaw), &profile) != nil || !bindingFingerprint(profile.PoolFingerprint) {
+			return ErrNativeJob
+		}
+		poolFingerprint = profile.PoolFingerprint
 		// A broken or terminal row must not be read as "never completed".
 		var terminal bool
 		err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM native_job_observations WHERE permit_id=? AND state='completed') OR EXISTS(SELECT 1 FROM audit WHERE request_key=? AND kind='native_job_completed')", permit, permit).Scan(&terminal)
@@ -103,14 +132,75 @@ func (s *SQLiteStore) openNativeCounterRegistration(ctx context.Context, permit,
 			repoID = repo.GitHubID
 		}
 	}
-	if repoID <= 0 || !counterRegistrationLive(ctx) {
+	sourceID := source.SourceID()
+	if repoID <= 0 || sourceID == "" || !counterRegistrationLive(ctx) {
 		return NativeCounterRegistration{}, ErrNativeJob
 	}
 	return NativeCounterRegistration{&counterRegistrationState{
 		ctx: ctx, store: s, source: source, permit: permit, resource: b.ResourceID,
 		repository: b.Instance.Repository, stockSource: b.StockSourceIdentity, row: b.Instance.ID, pool: b.Instance.Pool,
-		githubRepo: repoID, runner: b.Runner.RunnerID, checkRunID: checkRunID, boundAt: b.BoundAt,
+		githubSource: sourceID, domainID: b.DomainID, policyDigest: b.PolicyDigest,
+		controllerID: b.Runner.ControllerID, providerName: b.Instance.Provider,
+		ownershipFingerprint: poolFingerprint, instanceName: b.Instance.Name,
+		githubRepo: repoID, runner: b.Runner.RunnerID, checkRunID: checkRunID,
+		boundAt: b.BoundAt.UTC(), runnerObservedAt: b.Runner.ObservedAt.UTC(),
 	}}, nil
+}
+
+// Current rechecks local registration liveness without I/O or ledger access.
+func (r NativeCounterRegistration) Current() bool {
+	s := r.state
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.currentLocked()
+}
+
+// Facts returns the immutable ledger-verified original registration metadata
+// only while local registration custody remains current.
+func (r NativeCounterRegistration) Facts() (NativeCounterRegistrationFacts, bool) {
+	s := r.state
+	if s == nil {
+		return NativeCounterRegistrationFacts{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.currentLocked() {
+		return NativeCounterRegistrationFacts{}, false
+	}
+	enrolled := cihealth.EnrolledRowScope{
+		GitHubSource:         s.githubSource,
+		GitHubRepositoryID:   s.githubRepo,
+		SourceIdentity:       s.stockSource,
+		ControllerID:         s.controllerID,
+		RepositoryID:         s.repository,
+		PoolID:               s.pool,
+		ProviderName:         s.providerName,
+		OwnershipFingerprint: s.ownershipFingerprint,
+	}
+	row := cihealth.StockRowEvidence{
+		SourceIdentity:       s.stockSource,
+		ControllerID:         s.controllerID,
+		RepositoryID:         s.repository,
+		PoolID:               s.pool,
+		RowID:                s.row,
+		ProviderName:         s.providerName,
+		OwnershipFingerprint: s.ownershipFingerprint,
+		AgentID:              s.runner,
+		ObservedAt:           s.runnerObservedAt,
+	}
+	return NativeCounterRegistrationFacts{
+		PermitID:     s.permit,
+		ResourceID:   s.resource,
+		DomainID:     s.domainID,
+		PolicyDigest: s.policyDigest,
+		InstanceName: s.instanceName,
+		Enrolled:     enrolled,
+		Row:          row,
+		BoundAt:      s.boundAt,
+	}, true
 }
 
 // Revoke permanently invalidates all copies and observations, without I/O.
