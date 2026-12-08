@@ -123,11 +123,15 @@ func readGuardedLoop(fd int, a nativeidentity.DirAllocation) bool {
 	return errno == 0 && err == nil && guardedLoopMatches(a, info, sequence)
 }
 
+func guardedBackingMetadataMatches(st unix.Stat_t, allocated uint64) bool {
+	return st.Nlink == 1 && st.Uid == 0 && st.Mode&0o077 == 0 && st.Size == int64(allocated) &&
+		st.Blocks >= int64(allocated/512)
+}
+
 func readGuardedBacking(fd int, a nativeidentity.DirAllocation) bool {
 	var st unix.Stat_t
 	if !observedDirMount(fd, a.BackingFile, unix.S_IFREG) || unix.Fstat(fd, &st) != nil ||
-		st.Nlink != 1 || st.Uid != 0 || st.Mode&0o077 != 0 || st.Size != int64(a.AllocatedBytes) ||
-		st.Blocks < int64(a.AllocatedBytes/512) {
+		!guardedBackingMetadataMatches(st, a.AllocatedBytes) {
 		return false
 	}
 	// ext4 superblock magic and UUID, read through the verified backing inode.

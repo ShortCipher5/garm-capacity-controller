@@ -2,6 +2,8 @@ package remotedisktelemetry
 
 import (
 	"math"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hostinventory"
@@ -49,5 +51,51 @@ func TestGuardedDirAvailableUsesOnlyAllocatableBlocks(t *testing.T) {
 	fs.Bavail, fs.Bfree, fs.Blocks = math.MaxUint64, math.MaxUint64, math.MaxUint64
 	if _, ok := guardedDirAvailable(fs); ok {
 		t.Fatal("overflow accepted")
+	}
+}
+
+func TestGuardedDirPathRefusesSymlinkAndHardlink(t *testing.T) {
+	dir := t.TempDir()
+	realParent := filepath.Join(dir, "real")
+	if err := os.Mkdir(realParent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(realParent, "backing")
+	if err := os.WriteFile(target, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(realParent, alias); err != nil {
+		t.Fatal(err)
+	}
+	if file, err := readGuardedDirPath(filepath.Join(alias, "backing"), unix.O_RDONLY); err == nil {
+		file.Close()
+		t.Fatal("accepted a symlinked parent")
+	}
+	file, err := readGuardedDirPath(target, unix.O_RDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	fd := int(file.Fd())
+	backingMatches := func() bool {
+		t.Helper()
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			t.Fatal(err)
+		}
+		// Keep the actual link count while emulating the commissioned uid in
+		// a normal unprivileged test invocation.
+		st.Uid = 0
+		return guardedBackingMetadataMatches(st, 0)
+	}
+	if !backingMatches() {
+		t.Fatal("rejected the original private inode")
+	}
+	if err := os.Link(target, filepath.Join(realParent, "other-link")); err != nil {
+		t.Fatal(err)
+	}
+	if backingMatches() {
+		t.Fatal("accepted a multiply linked inode")
 	}
 }

@@ -21,6 +21,7 @@ type DirWriteStatement struct {
 	OriginalSHA256 string    `json:"original_sha256"`
 	ClaimSHA256    string    `json:"claim_sha256"`
 	DispatchSHA256 string    `json:"dispatch_sha256"`
+	HeadroomSHA256 string    `json:"headroom_sha256"`
 	JobFenceSHA256 string    `json:"job_fence_sha256"`
 	NamespaceExit  string    `json:"namespace_exit_sha256"`
 	Challenge      string    `json:"challenge"`
@@ -38,10 +39,10 @@ type DirWriteAuthorization struct {
 	signer    [ed25519.PublicKeySize]byte
 }
 
-func (a DirWriteAuthorization) Permits(phase, original, claim, dispatch, jobFence, namespaceExit string, at time.Time) bool {
+func (a DirWriteAuthorization) Permits(phase, original, claim, dispatch, headroom, jobFence, namespaceExit string, at time.Time) bool {
 	s := a.statement
 	return s.Version == DirWriteVersion && s.Phase == phase && s.OriginalSHA256 == original &&
-		s.ClaimSHA256 == claim && s.DispatchSHA256 == dispatch && s.JobFenceSHA256 == jobFence &&
+		s.ClaimSHA256 == claim && s.DispatchSHA256 == dispatch && s.HeadroomSHA256 == headroom && s.JobFenceSHA256 == jobFence &&
 		s.NamespaceExit == namespaceExit && !at.Before(s.ObservedAt) && at.Before(s.ExpiresAt)
 }
 
@@ -63,16 +64,20 @@ func VerifyDirWriteAuthorization(raw []byte, pinned ed25519.PublicKey, challenge
 		return DirWriteAuthorization{}, ErrDirCustody
 	}
 	switch s.Phase {
-	case "create", "start":
-		if s.JobFenceSHA256 != "" || s.NamespaceExit != "" {
+	case "create":
+		if !dirDigest(s.HeadroomSHA256) || s.JobFenceSHA256 != "" || s.NamespaceExit != "" {
+			return DirWriteAuthorization{}, ErrDirCustody
+		}
+	case "start":
+		if s.HeadroomSHA256 != "" || s.JobFenceSHA256 != "" || s.NamespaceExit != "" {
 			return DirWriteAuthorization{}, ErrDirCustody
 		}
 	case "stop":
-		if !dirDigest(s.JobFenceSHA256) || s.NamespaceExit != "" {
+		if s.HeadroomSHA256 != "" || !dirDigest(s.JobFenceSHA256) || s.NamespaceExit != "" {
 			return DirWriteAuthorization{}, ErrDirCustody
 		}
 	case "delete":
-		if !dirDigest(s.JobFenceSHA256) || !dirDigest(s.NamespaceExit) {
+		if s.HeadroomSHA256 != "" || !dirDigest(s.JobFenceSHA256) || !dirDigest(s.NamespaceExit) {
 			return DirWriteAuthorization{}, ErrDirCustody
 		}
 	default:

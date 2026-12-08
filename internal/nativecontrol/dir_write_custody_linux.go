@@ -23,10 +23,11 @@ type DirWriteAttempt struct {
 }
 
 // DirWritePreflight obtains the required current authority for this exact
-// operation. CREATE/START also require a fresh, independently signed storage
-// lease. The native owner must independently verify the drain and canonical
+// operation. CREATE requires a current, independently signed headroom sample
+// bound to the writer authorization. CREATE/START require an independent
+// storage lease. The native owner must also verify the drain and canonical
 // claim before dispatching STOP or DELETE.
-type DirWritePreflight func(context.Context, DirWriteAttempt) (nativeidentity.DirWriteAuthorization, nativeidentity.DirCustodyLease, error)
+type DirWritePreflight func(context.Context, DirWriteAttempt) (nativeidentity.DirWriteAuthorization, nativeidentity.DirCustodyLease, nativeidentity.DirHeadroomEvidence, error)
 
 func dirWriteSpend(attempt DirWriteAttempt, head writeranchor.Head) (writeranchor.RetirementSpend, string, error) {
 	a := attempt.Allocation
@@ -81,14 +82,15 @@ func dispatchDirWrite(ctx context.Context, spend func(context.Context, writeranc
 		return writeranchor.Head{}, err
 	}
 	check := func() bool {
-		authority, lease, err := preflight(ctx, attempt)
+		authority, lease, headroom, err := preflight(ctx, attempt)
 		now := time.Now()
-		if err != nil || ctx.Err() != nil || !authority.Permits(attempt.Phase, original, attempt.Claim, attempt.DispatchHash, attempt.JobFence, attempt.NamespaceExit, now) {
+		if err != nil || ctx.Err() != nil || !authority.Permits(attempt.Phase, original, attempt.Claim, attempt.DispatchHash, headroom.Digest(), attempt.JobFence, attempt.NamespaceExit, now) {
 			return false
 		}
 		switch attempt.Phase {
 		case "create":
-			return authority.IndependentOf(lease) && lease.PermitsCreate(attempt.Allocation, now)
+			available, _, current := headroom.Current(attempt.Allocation, now)
+			return current && available > 0 && headroom.SameCustodyChallenge(lease) && authority.IndependentOf(lease) && lease.PermitsCreate(attempt.Allocation, now)
 		case "start":
 			return authority.IndependentOf(lease) && lease.PermitsStart(attempt.PreStart, now)
 		default:

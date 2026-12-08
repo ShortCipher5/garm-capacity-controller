@@ -92,13 +92,22 @@ func TestGuardedDirWriteSpendSurvivesLostAcknowledgments(t *testing.T) {
 	}
 }
 
-func fixtureDirWritePreflight(_ context.Context, attempt DirWriteAttempt) (nativeidentity.DirWriteAuthorization, nativeidentity.DirCustodyLease, error) {
+func fixtureDirWritePreflight(_ context.Context, attempt DirWriteAttempt) (nativeidentity.DirWriteAuthorization, nativeidentity.DirCustodyLease, nativeidentity.DirHeadroomEvidence, error) {
 	writer := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
 	keeper := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize))
 	challenge := strings.Repeat("9", 64)
 	now := time.Now().UTC()
+	h := nativeidentity.DirHeadroomStatement{Version: nativeidentity.DirHeadroomVersion, StorageBackend: nativeidentity.DirStorageBackend,
+		AllocationSHA256: attempt.Allocation.Digest(), BackingDirectory: attempt.Allocation.BackingDirectory, AvailableBytes: 1 << 40,
+		Challenge: challenge, ObservedAt: now, ExpiresAt: now.Add(5 * time.Second)}
+	ht, _ := json.Marshal(h)
+	hraw, _ := json.Marshal(nativeidentity.DirHeadroomEnvelope{Statement: h, Signature: hex.EncodeToString(ed25519.Sign(keeper, append([]byte(nativeidentity.DirHeadroomVersion+"\x00"), ht...)))})
+	headroom, err := nativeidentity.VerifyDirHeadroom(hraw, keeper.Public().(ed25519.PublicKey), challenge, now)
+	if err != nil {
+		return nativeidentity.DirWriteAuthorization{}, nativeidentity.DirCustodyLease{}, headroom, err
+	}
 	s := nativeidentity.DirWriteStatement{Version: nativeidentity.DirWriteVersion, StorageBackend: nativeidentity.DirStorageBackend,
-		Phase: attempt.Phase, OriginalSHA256: attempt.Allocation.Digest(), ClaimSHA256: attempt.Claim, DispatchSHA256: attempt.DispatchHash,
+		Phase: attempt.Phase, OriginalSHA256: attempt.Allocation.Digest(), ClaimSHA256: attempt.Claim, DispatchSHA256: attempt.DispatchHash, HeadroomSHA256: headroom.Digest(),
 		Challenge: challenge, ObservedAt: now, ExpiresAt: now.Add(15 * time.Second)}
 	l := nativeidentity.DirLeaseStatement{Version: nativeidentity.DirLeaseVersion, StorageBackend: nativeidentity.DirStorageBackend,
 		AllocationSHA256: attempt.Allocation.Digest(), Challenge: challenge, ObservedAt: now, ExpiresAt: now.Add(15 * time.Second)}
@@ -108,8 +117,8 @@ func fixtureDirWritePreflight(_ context.Context, attempt DirWriteAttempt) (nativ
 	lraw, _ := json.Marshal(nativeidentity.DirLeaseEnvelope{Statement: l, Signature: hex.EncodeToString(ed25519.Sign(keeper, append([]byte(nativeidentity.DirLeaseSignatureDomain), lt...)))})
 	auth, err := nativeidentity.VerifyDirWriteAuthorization(sraw, writer.Public().(ed25519.PublicKey), challenge, now)
 	if err != nil {
-		return auth, nativeidentity.DirCustodyLease{}, err
+		return auth, nativeidentity.DirCustodyLease{}, headroom, err
 	}
 	lease, err := nativeidentity.VerifyDirCustodyLease(lraw, keeper.Public().(ed25519.PublicKey), challenge, now)
-	return auth, lease, err
+	return auth, lease, headroom, err
 }
