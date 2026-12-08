@@ -228,3 +228,48 @@ VALUES('host-retire',?,?, '11111111-2222-4333-8444-555555555555', 'garm-usage-sa
 		t.Fatalf("expected ErrHostDecommissionBlocked on sole host, got %v", err)
 	}
 }
+
+func TestDetachStoppedHostFromOrdinaryPoolPreservesRemainingMember(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC()
+	capacity := Resources{CPU: 2000, RAM: 4096, Runners: 2}
+	store, err := OpenSQLite(filepath.Join(t.TempDir(), "ledger.db"), Config{
+		Global: capacity,
+		Hosts: map[string]Host{
+			"srv-1": {Budget: capacity, Mode: "draining"},
+			"srv-2": {Budget: capacity, Mode: "disabled"},
+		},
+		Pools:             map[string]Pool{"ordinary-pool": {Budget: capacity, Hosts: []string{"srv-1", "srv-2"}}},
+		MaxObservationAge: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	initial, err := store.ReadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := PolicyChange{Revision: PolicyRevision(initial.Config), Action: "pool_detach_host", Target: "ordinary-pool", Host: "srv-1", Reason: "remove drained member"}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO reservations(request_key,pool,host,cpu,ram,disk,runners,state,created_at,accounting_version)
+		VALUES('held-pool-host','ordinary-pool','srv-1',1000,1024,0,1,'unknown',?,27)`, now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ApplyAdminPolicyChange(ctx, req, false); !errors.Is(err, ErrPoolDetachBlocked) {
+		t.Fatalf("charged host detached: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, "DELETE FROM reservations WHERE request_key='held-pool-host'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ApplyAdminPolicyChange(ctx, req, false); err != nil {
+		t.Fatal(err)
+	}
+	final, err := store.ReadSnapshot(ctx)
+	if err != nil || strings.Join(final.Config.Pools["ordinary-pool"].Hosts, ",") != "srv-2" || final.Ready {
+		t.Fatalf("remaining host or reconciliation barrier changed incorrectly: %+v %v", final.Config.Pools, err)
+	}
+	req.Host, req.Revision = "srv-2", PolicyRevision(final.Config)
+	if err := store.ApplyAdminPolicyChange(ctx, req, false); !errors.Is(err, ErrPoolDetachBlocked) {
+		t.Fatalf("detached last member: %v", err)
+	}
+}
