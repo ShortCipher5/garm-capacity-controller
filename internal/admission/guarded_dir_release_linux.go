@@ -3,6 +3,7 @@
 package admission
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -98,7 +99,8 @@ func releaseGuardedDirTx(tx *sql.Tx, req Request, pin GuardedDirRoute, evidence 
 	if r, err := releaseRecord(tx, req.Key); err == nil {
 		var recorded dirReleaseRecord
 		var audit int
-		if readDirEvent(tx, req.Key, "release", &recorded) != nil || recorded.Original != original || recorded.Delete != deleted ||
+		if readDirEvent(tx, req.Key, "release", &recorded) != nil || recorded.Original != original || recorded.Delete.Claim != deleted.Claim || recorded.Delete.Operation != deleted.Operation || recorded.Delete.ProcessRecord != deleted.ProcessRecord ||
+			!bytes.Equal(recorded.Delete.RetainedProcess, deleted.RetainedProcess) ||
 			recorded.ReleaseKey != proof.ReleaseKey() || r.Request != req || recorded.Request != req ||
 			tx.QueryRow("SELECT count(*) FROM audit WHERE kind=? AND request_key=?", dirReleaseAudit, req.Key).Scan(&audit) != nil || audit != 1 {
 			return Release{}, ErrGuardedDirLifecycle

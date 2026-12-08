@@ -4,6 +4,7 @@ package tier1writer
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -11,15 +12,17 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 )
 
 const (
-	RouteGuardedDirGrant   = "/v1/tier1/dir/grant"
-	RouteGuardedDirAdmit   = "/v1/tier1/dir/admit"
-	RouteGuardedDirRecord  = "/v1/tier1/dir/record"
-	RouteGuardedDirRelease = "/v1/tier1/dir/release"
+	RouteGuardedDirGrant    = "/v1/tier1/dir/grant"
+	RouteGuardedDirAdmit    = "/v1/tier1/dir/admit"
+	RouteGuardedDirRecord   = "/v1/tier1/dir/record"
+	RouteGuardedDirRetained = "/v1/tier1/dir/retained-delete"
+	RouteGuardedDirRelease  = "/v1/tier1/dir/release"
 )
 
 type GuardedDirWriterEnrollment struct {
@@ -45,6 +48,11 @@ type GuardedDirRecordRequest struct {
 	MutationHeader
 	RequestKey string                              `json:"request_key"`
 	Report     admission.GuardedDirLifecycleReport `json:"report"`
+}
+
+type GuardedDirRetainedDeleteRequest struct {
+	Generation uint64 `json:"generation"`
+	RequestKey string `json:"request_key"`
 }
 
 type GuardedDirReleaseRequest struct {
@@ -101,7 +109,7 @@ func (s *Server) dirPool(pool string) bool {
 func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role admission.Tier1WriterRole, peer string) bool {
 	expected := admission.Tier1RoleOwner
 	switch r.URL.Path {
-	case RouteGuardedDirRecord, RouteGuardedDirRelease:
+	case RouteGuardedDirRecord, RouteGuardedDirRelease, RouteGuardedDirRetained:
 	case RouteGuardedDirGrant:
 		expected = admission.Tier1RoleAllocator
 	case RouteGuardedDirAdmit:
@@ -197,6 +205,23 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			return true
 		}
 		writeJSON(w, http.StatusOK, good(in.MutationHeader, replay, seq))
+	case RouteGuardedDirRetained:
+		var in GuardedDirRetainedDeleteRequest
+		if _, err := decodeStrictJSON(w, r, &in); err != nil {
+			failed()
+			return true
+		}
+		lane := s.dirEntry(in.RequestKey)
+		if lane.Reader == nil {
+			failed()
+			return true
+		}
+		result, err := s.store.ReadActiveGuardedDirDelete(ctx, lane.Route, in.Generation, peer)
+		if err != nil {
+			failed()
+			return true
+		}
+		writeJSON(w, http.StatusOK, result)
 	case RouteGuardedDirRelease:
 		var in GuardedDirReleaseRequest
 		if _, err := decodeStrictJSON(w, r, &in); err != nil {
@@ -274,4 +299,55 @@ func (c *Client) IssueGuardedDirGrant(ctx context.Context, request GuardedDirGra
 	var out IssueGrantsResponse
 	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirGrant, request, &out)
 	return out, err
+}
+
+func (c *Client) ReadGuardedDirRetainedDelete(ctx context.Context, request GuardedDirRetainedDeleteRequest) (admission.DirDeleteRecord, error) {
+	var out admission.DirDeleteRecord
+	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirRetained, request, &out)
+	return out, err
+}
+
+// CompleteGuardedDirRetirement bridges an observed terminal owner result to
+// the independent storage custodian and exact canonical release. An
+// ambiguous storage response is resolved only through the writer's retained
+// checkpoint and proof path. The native owner must never retry DELETE here.
+func (c *Client) CompleteGuardedDirRetirement(ctx context.Context, custody *dircustody.Client, generation uint64,
+	original nativeidentity.DirIncarnation, terminal nativeapi.DirProcessTerminal, challenge string,
+	signer ed25519.PrivateKey, exclusion json.RawMessage) (GuardedDirReleaseResponse, error) {
+	var none GuardedDirReleaseResponse
+	if custody == nil || !original.Valid() {
+		return none, ErrConflict
+	}
+	retained, err := terminal.Retain(signer)
+	if err != nil {
+		return none, err
+	}
+	proof, err := terminal.Attest(challenge, signer)
+	if err != nil || retained.Statement.OriginalSHA256 != original.Digest() {
+		return none, ErrConflict
+	}
+	ownerRaw, err := json.Marshal(proof)
+	retainedRaw, retainedErr := json.Marshal(retained)
+	if err != nil || retainedErr != nil {
+		return none, ErrConflict
+	}
+	s := proof.Statement
+	requestKey := original.PreStart.Allocation.RequestKey
+	recorded := GuardedDirRecordRequest{MutationHeader: MutationHeader{
+		OperationID: DeterministicOperationID("dir-owner-terminal", requestKey+"\x00"+challenge), Generation: generation},
+		RequestKey: requestKey, Report: admission.GuardedDirLifecycleReport{Challenge: challenge, OwnerProof: ownerRaw,
+			Delete: &admission.DirDeleteRecord{Claim: s.DeleteClaim, Operation: s.DeleteOperation, ProcessRecord: s.TerminalRecord, RetainedProcess: retainedRaw}}}
+	if _, err := c.RecordGuardedDir(ctx, recorded); err != nil {
+		return none, err
+	}
+	if len(exclusion) > 0 {
+		// A missing acknowledgement is not an invitation to retry physical
+		// retirement. The next call is the independent release lookup.
+		_ = custody.Retire(ctx, dircustody.RetireRequest{Original: original, Challenge: challenge,
+			DeleteClaim: s.DeleteClaim, DeleteID: s.DeleteOperation, Process: ownerRaw, Exclusion: exclusion})
+	}
+	return c.ReleaseGuardedDir(ctx, GuardedDirReleaseRequest{MutationHeader: MutationHeader{
+		OperationID: DeterministicOperationID("dir-owner-release", requestKey+"\x00"+challenge), Generation: generation},
+		Original:   dircustody.RetainedReceiptRequest{Original: original, Challenge: challenge, DeleteClaim: s.DeleteClaim, DeleteID: s.DeleteOperation},
+		OwnerProof: ownerRaw})
 }

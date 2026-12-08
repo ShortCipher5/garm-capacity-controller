@@ -244,9 +244,10 @@ func readDirEvent(tx *sql.Tx, request, event string, target any) error {
 }
 
 type DirDeleteRecord struct {
-	Claim         string `json:"claim"`
-	Operation     string `json:"operation"`
-	ProcessRecord string `json:"process_record_sha256"`
+	Claim           string          `json:"claim"`
+	Operation       string          `json:"operation"`
+	ProcessRecord   string          `json:"process_record_sha256"`
+	RetainedProcess json.RawMessage `json:"retained_process"`
 }
 
 // GuardedDirLifecycleReport is accepted only from the pinned native owner
@@ -308,7 +309,9 @@ func recordGuardedDirLifecycle(tx *sql.Tx, pin GuardedDirRoute, in GuardedDirLif
 		verified, err := nativeidentity.VerifyDirProcessRetirement(in.OwnerProof, original, nativeidentity.DirRetirementTrust{
 			OwnerKey: owner, DeleteClaim: in.Delete.Claim, DeleteID: in.Delete.Operation, Challenge: in.Challenge,
 		}, now)
-		if err != nil || verified.TerminalRecord != in.Delete.ProcessRecord {
+		retained, retainedErr := nativeidentity.VerifyDirRetainedProcess(in.Delete.RetainedProcess, owner, original, in.Delete.Claim, in.Delete.Operation, now)
+		if err != nil || retainedErr != nil || verified.TerminalRecord != in.Delete.ProcessRecord ||
+			retained.TerminalRecord() != in.Delete.ProcessRecord || !retained.CompletedAt.Equal(verified.CompletedAt) {
 			return ErrGuardedDirLifecycle
 		}
 		return dirEvent(tx, a.RequestKey, "delete", in.Delete)
@@ -327,4 +330,28 @@ func guardedDirRequestLinked(tx *sql.Tx, request, grant string) (bool, error) {
 	var linked bool
 	err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM guarded_dir_grant_links WHERE request_key=? OR grant_id=?)", request, grant).Scan(&linked)
 	return linked, err
+}
+
+// ReadActiveGuardedDirDelete permits exact owner-side terminal receipt
+// recovery. It never recreates an operation or a hold from a hostname.
+func (s *SQLiteStore) ReadActiveGuardedDirDelete(ctx context.Context, pin GuardedDirRoute, generation uint64, ownerLeaf string) (DirDeleteRecord, error) {
+	var out DirDeleteRecord
+	if s == nil || ctx == nil || !s.ActiveTier1WriterBound() || !pin.Valid() {
+		return out, ErrGuardedDirLifecycle
+	}
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		act, auth, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
+		if err != nil || auth.Generation != generation || !guardedDirRouteMatches(act, pin, ownerLeaf, nil) {
+			return ErrGuardedDirLifecycle
+		}
+		req, err := guardedDirCharge(tx, pin, generation)
+		if err != nil {
+			return ErrGuardedDirLifecycle
+		}
+		return readDirEvent(tx, req.Key, "delete", &out)
+	})
+	if err != nil {
+		return DirDeleteRecord{}, err
+	}
+	return out, nil
 }

@@ -67,6 +67,11 @@ func TestDirAtomicReleaseKeepsOneSharedSlotUntilExactProof(t *testing.T) {
 	deleted := DirDeleteRecord{Claim: h('5'), Operation: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", ProcessRecord: h('7')}
 	head := writeranchor.Head{Epoch: 3, CheckpointSHA256: h('8')}
 	challenge := h('9')
+	retained := nativeidentity.DirRetainedProcess{Version: nativeidentity.DirRetainedProcessVersion,
+		OriginalSHA256: original.Digest(), DeleteClaim: deleted.Claim, DeleteID: deleted.Operation, CompletedAt: now.Add(-time.Minute)}
+	deleted.ProcessRecord = retained.TerminalRecord()
+	deleted.RetainedProcess = marshal(nativeidentity.DirRetainedProcessEnvelope{Statement: retained, Signature: sign(owner, retained.Version, retained)})
+
 	exec := nativeidentity.DirProcessRetirement{Version: nativeidentity.DirProcessRetirementVersion, StorageBackend: nativeidentity.DirStorageBackend,
 		OriginalSHA256: original.Digest(), DeleteClaim: deleted.Claim, DeleteOperation: deleted.Operation, DeleteOutcome: "succeeded",
 		ResourceID: original.PreStart.ResourceID, CgroupInode: original.CgroupInode, PIDNamespaceInode: original.PIDNamespaceInode,

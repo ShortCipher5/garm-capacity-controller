@@ -163,6 +163,44 @@ func (c *GuardedDirClient) ObserveGuardedDirProcessTerminal(ctx context.Context,
 	return DirProcessTerminal{i, claim, deleted.OperationID(), time.Now().UTC()}, nil
 }
 
+func (p DirProcessTerminal) retained() nativeidentity.DirRetainedProcess {
+	return nativeidentity.DirRetainedProcess{Version: nativeidentity.DirRetainedProcessVersion,
+		OriginalSHA256: p.original.Digest(), DeleteClaim: p.claim, DeleteID: p.operation, CompletedAt: p.at}
+}
+
+// Retain signs the exact already-observed terminal fact for immutable storage.
+func (p DirProcessTerminal) Retain(signer ed25519.PrivateKey) (nativeidentity.DirRetainedProcessEnvelope, error) {
+	if !p.original.Valid() || !hash(p.claim) || !uuid(p.operation) || len(signer) != ed25519.PrivateKeySize || p.at.IsZero() {
+		return nativeidentity.DirRetainedProcessEnvelope{}, ErrNative
+	}
+	s := p.retained()
+	signature, err := signDirOwnerRecord(signer, s.Version, s)
+	return nativeidentity.DirRetainedProcessEnvelope{Statement: s, Signature: signature}, err
+}
+
+// ReconnectGuardedDirTerminal can recover a recorded positive fact only under
+// the same exact authenticated original owner scope. It cannot restore fds or
+// prove an ambiguous original DELETE; missing retained evidence stays held.
+func (c *GuardedDirClient) ReconnectGuardedDirTerminal(ctx context.Context, original nativeidentity.DirIncarnation,
+	claim, operation string, raw []byte, key ed25519.PublicKey) (DirProcessTerminal, error) {
+	if !c.MatchesAllocation(original.PreStart.Allocation) || c.scope(ctx) != nil {
+		return DirProcessTerminal{}, ErrNative
+	}
+	s, err := nativeidentity.VerifyDirRetainedProcess(raw, key, original, claim, operation, time.Now())
+	if err != nil || c.scope(ctx) != nil {
+		return DirProcessTerminal{}, ErrNative
+	}
+	return DirProcessTerminal{original, claim, operation, s.CompletedAt}, nil
+}
+
+func signDirOwnerRecord(signer ed25519.PrivateKey, domain string, statement any) (string, error) {
+	raw, err := json.Marshal(statement)
+	if err != nil {
+		return "", ErrNative
+	}
+	return hex.EncodeToString(ed25519.Sign(signer, append([]byte(domain+"\x00"), raw...))), nil
+}
+
 // Attest renews the challenge-bound signature over the original positive
 // terminal fact. A caller cannot construct that fact from a persisted PID.
 func (p DirProcessTerminal) Attest(challenge string, signer ed25519.PrivateKey) (nativeidentity.DirProcessRetirementEnvelope, error) {
@@ -171,19 +209,11 @@ func (p DirProcessTerminal) Attest(challenge string, signer ed25519.PrivateKey) 
 		return nativeidentity.DirProcessRetirementEnvelope{}, ErrNative
 	}
 	i := p.original
-	terminal, err := json.Marshal([]any{i.Digest(), p.claim, p.operation, p.at})
-	if err != nil {
-		return nativeidentity.DirProcessRetirementEnvelope{}, ErrNative
-	}
 	statement := nativeidentity.DirProcessRetirement{Version: nativeidentity.DirProcessRetirementVersion,
 		StorageBackend: nativeidentity.DirStorageBackend, OriginalSHA256: i.Digest(), DeleteClaim: p.claim, DeleteOperation: p.operation,
 		DeleteOutcome: "succeeded", ResourceID: i.PreStart.ResourceID, CgroupInode: i.CgroupInode, PIDNamespaceInode: i.PIDNamespaceInode,
-		CgroupRemoved: true, NamespaceEnded: true, TerminalRecord: nativeidentity.Fingerprint(terminal), Challenge: challenge,
+		CgroupRemoved: true, NamespaceEnded: true, TerminalRecord: p.retained().TerminalRecord(), Challenge: challenge,
 		CompletedAt: p.at, ObservedAt: now, ExpiresAt: now.Add(5 * time.Second)}
-	raw, err := json.Marshal(statement)
-	if err != nil {
-		return nativeidentity.DirProcessRetirementEnvelope{}, ErrNative
-	}
-	return nativeidentity.DirProcessRetirementEnvelope{Statement: statement,
-		Signature: hex.EncodeToString(ed25519.Sign(signer, append([]byte(statement.Version+"\x00"), raw...)))}, nil
+	signature, err := signDirOwnerRecord(signer, statement.Version, statement)
+	return nativeidentity.DirProcessRetirementEnvelope{Statement: statement, Signature: signature}, err
 }
