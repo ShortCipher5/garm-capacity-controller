@@ -8,6 +8,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
@@ -84,23 +85,24 @@ func (cfg writerJobUsageConfig) valid() bool {
 }
 
 type writerJobUsage struct {
-	store      *admission.SQLiteStore
-	generation uint64
-	authority  string
-	source     *demandobserver.CIHealthSource
-	repos      []string
-	snapshot   *adminview.CIHealthSnapshot
-	timing     *cihealthsource.BackgroundCycleHistory
-	sidecar    *cihealth.UsageAttachmentStore
-	collector  *cihealthsource.BoundedUsageWorker
-	sourceGARM *garmapi.DemandClient
-	scopes     map[string]garmapi.ManagedRunningRegistrationScope
-	owners     map[string]*nativecontrol.CounterWindowClient
-	observer   *jobobserver.Service
-	life       context.Context
-	cancel     context.CancelFunc
-	done       chan struct{}
-	cycle      sync.Mutex
+	store              *admission.SQLiteStore
+	generation         uint64
+	authority          string
+	source             *demandobserver.CIHealthSource
+	repos              []string
+	snapshot           *adminview.CIHealthSnapshot
+	timing             *cihealthsource.BackgroundCycleHistory
+	sidecar            *cihealth.UsageAttachmentStore
+	collector          *cihealthsource.BoundedUsageWorker
+	sourceGARM         *garmapi.DemandClient
+	scopes             map[string]garmapi.ManagedRunningRegistrationScope
+	owners             map[string]*nativecontrol.CounterWindowClient
+	observer           *jobobserver.Service
+	life               context.Context
+	cancel             context.CancelFunc
+	done               chan struct{}
+	cycle              sync.Mutex
+	historyUnavailable atomic.Bool
 }
 
 func openWriterJobUsage(parent context.Context, writer *tier1writer.Server, cfg writerServeConfig, input writerJobLifecycleConfig) (*writerJobUsage, error) {
@@ -335,15 +337,33 @@ func (u *writerJobUsage) publish(ctx context.Context) bool {
 	defer cancel()
 	end := time.Now().UTC().Truncate(time.Second)
 	cycle, err := cihealthsource.ReadCycle(ctx, u.source, u.repos, end.Add(-24*time.Hour), end)
-	if err != nil || cycle.State() != cihealthsource.CycleObserved {
+	if err != nil || cycle.State() == cihealthsource.CycleUnavailable || !u.current(ctx) {
 		u.snapshot.Withdraw()
 		return false
 	}
-	if !u.current(ctx) {
-		u.snapshot.Withdraw()
+	return u.publishUsageCycle(ctx, cycle, u.current)
+}
+
+// publishUsageCycle returns whether the full cycle advanced the reviewed
+// history, so the completion collector only retries against a committed
+// sample. Read-only timing can remain available without that advancement.
+func (u *writerJobUsage) publishUsageCycle(ctx context.Context, cycle cihealthsource.Cycle, current func(context.Context) bool) bool {
+	plainTiming := func() bool {
+		if !current(ctx) || u.snapshot.PublishLiveTiming(cycle, u.source) != nil {
+			u.snapshot.Withdraw()
+		}
 		return false
 	}
-	if _, err := u.timing.PersistCycle(ctx, cycle); err != nil || !u.current(ctx) {
+	if cycle.State() == cihealthsource.CyclePartial || u.historyUnavailable.Load() {
+		return plainTiming()
+	}
+	if _, err := u.timing.PersistCycle(ctx, cycle); err != nil {
+		// A failed commit may leave a durable prefix. Require renewed review
+		// for optional storage while the mandatory lifecycle keeps polling.
+		u.historyUnavailable.Store(true)
+		return plainTiming()
+	}
+	if !current(ctx) {
 		u.snapshot.Withdraw()
 		return false
 	}
@@ -357,11 +377,17 @@ func (u *writerJobUsage) publish(ctx context.Context) bool {
 			}
 		}
 	}
-	trends, err := u.timing.SummarizeObservedTrendsWithUsage(ctx, cycle, u.sidecar)
-	if err != nil || !u.current(ctx) || u.snapshot.PublishLiveTimingWithUsage(cycle, u.source, usage) != nil ||
-		trends.Current() && u.snapshot.PublishRetainedTrends(trends) != nil {
+	if !current(ctx) || u.snapshot.PublishLiveTimingWithUsage(cycle, u.source, usage) != nil {
 		u.snapshot.Withdraw()
 		return false
+	}
+	trends, err := u.timing.SummarizeObservedTrendsWithUsage(ctx, cycle, u.sidecar)
+	if !current(ctx) {
+		u.snapshot.Withdraw()
+		return false
+	}
+	if err == nil && trends.Current() {
+		_ = u.snapshot.PublishRetainedTrends(trends)
 	}
 	return true
 }
@@ -369,12 +395,12 @@ func (u *writerJobUsage) publish(ctx context.Context) bool {
 func (u *writerJobUsage) submit(event jobobserver.ExactCompletionUsageEvent) bool {
 	scope, exists := u.scopes[event.Binding.Instance.Pool]
 	owner := u.owners[event.Binding.DomainID]
-	if !exists || scope.RepositoryID != event.Binding.Instance.Repository || owner == nil || event.Release == nil || event.Ctx == nil {
+	if u.historyUnavailable.Load() || !exists || scope.RepositoryID != event.Binding.Instance.Repository || owner == nil || event.Release == nil || event.Ctx == nil {
 		return false
 	}
 	return u.collector.TrySubmit(event.Ctx, func(ctx context.Context) cihealth.UsageOmissionReason {
 		defer event.Release()
-		if !u.current(ctx) {
+		if u.historyUnavailable.Load() || !u.current(ctx) {
 			return cihealth.UsageOmissionCollectionUnavailable
 		}
 		req := cihealthsource.RemoteOwnerUsageRequest{Owner: owner, Ledger: u.store,

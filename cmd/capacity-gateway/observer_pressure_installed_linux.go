@@ -35,7 +35,11 @@ func (r installedPressureRoster) matches(cohorts []observerPressureCohort) bool 
 		return false
 	}
 	e, owner := cohorts[0].monitoring.Enrollment, r.report.Site.Owner
-	return e.HostID == r.report.Site.Host && e.ConnectionRevision == owner.BindingRevision &&
+	// The connected-host registry revision and the native domain's ledger
+	// sequence have different authorities. The manifest and reviewers bind
+	// the former, and the canonical writer's signed roster binds the latter.
+	// Join the two observations on the independently verified daemon route.
+	return e.HostID == r.report.Site.Host && e.ConnectionRevision > 0 && owner.BindingRevision > 0 &&
 		e.DaemonSPKISHA256 == owner.NativeKey && e.OriginSHA256 == owner.NativeOrigin &&
 		e.ScopeSHA256 == owner.NativeRoute
 }

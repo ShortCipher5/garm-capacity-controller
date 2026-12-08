@@ -107,6 +107,14 @@ and distinct pinned history and usage directories. The usage dashboard has a
 separate loopback TLS listener and private read token. Its configured
 repositories must match enrolled Tier 1 repository, pool and provider routes.
 
+If a bounded GitHub read is partial, the writer dashboard shows the exact
+timing rows returned and marks the coverage partial. It leaves retained
+history and counter attachments unavailable for that cycle. If retained
+history persistence becomes uncertain, timing remains visible while the
+writer fences further history and usage work for that process. Reopen those
+paths only with a reviewed history and its current cursors. The core job
+observer keeps running under its independent writer authority.
+
 The writer shares the exact approved GitHub source with the timing collector.
 It derives managed GARM registration scopes and native counter clients from the
 active routes. In the enrolled `capacity-native-domain` capsule configuration,

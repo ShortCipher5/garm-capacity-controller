@@ -28,3 +28,10 @@ In a disposable authorized installation, exercise both a healthy read through th
 The supervisor owns the **only** writer. Verify that closing it, supervisor death and expiry each stop serving. Wait for and reap the old child and all descendants; verify the old listener is gone and no further dispatch can occur **before** mutating the roster. EOF notification alone is not synchronisation. Replace a host under the same display name: old evidence and generation must be refused; only independently observed new identities and fresh authorization for a higher generation qualify. Retire old samples/history rather than relabeling them. Verify restart never silently resurrects an obsolete epoch.
 
 Rollback means revoke/close, reap, verify no listener or new samples, and return to the unchanged default-off path. Never restore an old generation to make rollback pass. Capture timestamps, version/digests, roster generation, refusal reasons, listener observations and process-exit evidence; redact sensitive values. If packaging, independent receiver evidence or exclusive writer ownership is missing, record **blocked**, not passed. This contract authorizes no live change.
+
+
+The writer's native domain ledger sequence and the enrolled observer's
+connection revision are separate counters. Supply both original bindings.
+The current canonical assignment report and the signed monitor review must
+identify the same host, daemon key, origin and route. Restart and test
+withdrawal with either reviewed identity changed.

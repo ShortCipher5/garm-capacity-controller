@@ -107,6 +107,9 @@ func readOnlyUsageDashboard(handler http.Handler, token string, current func(con
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
+			w = adminview.GuardCurrentResponse(w, func() bool {
+				return r.Context().Err() == nil && current(r.Context())
+			})
 			if r.URL.Path == "/admin/api/v1/overview" {
 				if r.Method != http.MethodGet {
 					w.WriteHeader(http.StatusMethodNotAllowed)

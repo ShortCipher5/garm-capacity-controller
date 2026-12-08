@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/incusapi"
@@ -300,39 +301,10 @@ func guardedObserverResponse(next http.Handler, live func() bool) http.Handler {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		next.ServeHTTP(&observerAuthorityResponse{ResponseWriter: w, live: func() bool {
+		next.ServeHTTP(adminview.GuardCurrentResponse(w, func() bool {
 			return r.Context().Err() == nil && live()
-		}}, r)
+		}), r)
 	})
-}
-
-type observerAuthorityResponse struct {
-	http.ResponseWriter
-	live            func() bool
-	started, denied bool
-}
-
-func (r *observerAuthorityResponse) WriteHeader(code int) {
-	if r.started {
-		return
-	}
-	r.started = true
-	if !r.live() {
-		r.denied = true
-		r.Header().Del("Content-Length")
-		code = http.StatusServiceUnavailable
-	}
-	r.ResponseWriter.WriteHeader(code)
-}
-
-func (r *observerAuthorityResponse) Write(body []byte) (int, error) {
-	if !r.started {
-		r.WriteHeader(http.StatusOK)
-	}
-	if r.denied || !r.live() {
-		return 0, context.Canceled
-	}
-	return r.ResponseWriter.Write(body)
 }
 
 func buildObserverHeadroomSources(c observerDashboardConfig, prepared observerHeadroomStartupSnapshot) (map[string]observerview.HeadroomSource, error) {
