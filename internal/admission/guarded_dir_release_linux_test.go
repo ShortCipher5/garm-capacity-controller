@@ -1,0 +1,131 @@
+package admission
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
+)
+
+func TestDirAtomicReleaseKeepsOneSharedSlotUntilExactProof(t *testing.T) {
+	h := func(s byte) string { return string(bytes.Repeat([]byte{s}, 64)) }
+	const host = "host"
+	const poolA = "33333333-3333-4333-8333-333333333333"
+	const poolB = "44444444-4444-4444-8444-444444444444"
+	const group = "55555555-5555-4555-8555-555555555555"
+	size := Resources{CPU: 1000, RAM: 512, Disk: 1024, Runners: 1}
+	pool := Pool{Budget: size, Hosts: []string{host}}
+	s := sqliteFixtureStore(t, Config{Global: size, Hosts: map[string]Host{
+		host: {Budget: size, Mode: "enabled", Healthy: true, ObservedAt: time.Now()},
+	}, Pools: map[string]Pool{poolA: pool, poolB: pool}, MaxObservationAge: time.Minute}, true)
+	owner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
+	keeper := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize))
+	pub := func(key ed25519.PrivateKey) string { return hex.EncodeToString(key.Public().(ed25519.PublicKey)) }
+	marshal := func(v any) []byte {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	sign := func(key ed25519.PrivateKey, domain string, v any) string {
+		return hex.EncodeToString(ed25519.Sign(key, append([]byte(domain+"\x00"), marshal(v)...)))
+	}
+	a := nativeidentity.DirAllocation{
+		Version: nativeidentity.DirAllocationVersion, StorageBackend: nativeidentity.DirStorageBackend, ID: h('a'), RequestKey: h('b'),
+		RepositoryID: "11111111-1111-4111-8111-111111111111", GroupID: group, GARMPoolID: poolA,
+		Controller: "controller", Host: host, NativeProject: "default", NativePool: "isolated",
+		NativeServerKey: h('c'), NativeOrigin: h('d'), NativeScope: h('e'), DomainID: h('f'), PolicyDigest: h('6'),
+		OwnerIncarnation: h('1'), OwnerScopeSHA256: h('2'), BootID: "22222222-2222-4222-8222-222222222222",
+		KernelRelease: "6.12.1-fixture", MountNamespaceInode: 1,
+		BackingDirectory: nativeidentity.DirMount{MountID: 19, Inode: 80, DeviceMajor: 253},
+		BackingFile:      nativeidentity.DirMount{MountID: 19, Inode: 82, DeviceMajor: 253},
+		SourceDirectory:  nativeidentity.DirMount{MountID: 20, Inode: 2, DeviceMajor: 7, DeviceMinor: 9},
+		FilesystemUUID:   "66666666-6666-4666-8666-666666666666", LoopIndex: 9, DiskSequence: 33, AllocatedBytes: 1 << 30,
+	}
+	original := nativeidentity.DirIncarnation{
+		PreStart: nativeidentity.DirPreStart{Allocation: a, ParentClaim: h('1'), CreateClaim: h('2'),
+			CreateOperation: "77777777-7777-4777-8777-777777777777", ResourceID: "88888888-8888-4888-8888-888888888888",
+			Root: nativeidentity.DirMount{MountID: 20, Inode: 21, DeviceMajor: 7, DeviceMinor: 9}},
+		StartClaim: h('3'), StartOperation: "99999999-9999-4999-8999-999999999999", RootGeneration: a.FilesystemUUID,
+		PIDNamespaceInode: 10, CgroupInode: 20,
+	}
+	pins := GuardedDirRoute{Allocation: a, OwnerKey: pub(owner), StorageKey: pub(keeper), FreeFloor: 1 << 20}
+	ar := Request{Key: a.RequestKey, Host: host, Pool: poolA, Resources: size}
+	br := Request{Key: h('c'), Host: host, Pool: poolB, Resources: size}
+	if _, err := s.Admit(t.Context(), ar); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	deleted := DirDeleteRecord{Claim: h('5'), Operation: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", ProcessRecord: h('7')}
+	head := writeranchor.Head{Epoch: 3, CheckpointSHA256: h('8')}
+	challenge := h('9')
+	exec := nativeidentity.DirProcessRetirement{Version: nativeidentity.DirProcessRetirementVersion, StorageBackend: nativeidentity.DirStorageBackend,
+		OriginalSHA256: original.Digest(), DeleteClaim: deleted.Claim, DeleteOperation: deleted.Operation, DeleteOutcome: "succeeded",
+		ResourceID: original.PreStart.ResourceID, CgroupInode: original.CgroupInode, PIDNamespaceInode: original.PIDNamespaceInode,
+		CgroupRemoved: true, NamespaceEnded: true, TerminalRecord: deleted.ProcessRecord, Challenge: challenge,
+		CompletedAt: now.Add(-time.Minute), ObservedAt: now, ExpiresAt: now.Add(8 * time.Second)}
+	storage := nativeidentity.DirStorageRetirement{Version: nativeidentity.DirStorageRetirementVersion, StorageBackend: nativeidentity.DirStorageBackend,
+		OriginalSHA256: original.Digest(), AllocationSHA256: a.Digest(), DeleteClaim: deleted.Claim, DeleteOperation: deleted.Operation,
+		LoopIndex: a.LoopIndex, OriginalDiskSeq: a.DiskSequence, LoopResult: nativeidentity.DirLoopWithdrawn, BackingResult: nativeidentity.DirBackingRetired,
+		TerminalRecord: h('d'), CheckpointSHA256: head.CheckpointSHA256, CheckpointEpoch: head.Epoch, Challenge: challenge,
+		CompletedAt: now.Add(-time.Second), ObservedAt: now, ExpiresAt: now.Add(8 * time.Second)}
+	ownerRaw := marshal(nativeidentity.DirProcessRetirementEnvelope{Statement: exec, Signature: sign(owner, exec.Version, exec)})
+	if err := s.transaction(t.Context(), func(tx *sql.Tx) error {
+		if err := initGuardedDirCatalog(tx); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT INTO guarded_dir_charges VALUES(?,?,?,?,?,?)", a.RequestKey, a.ID, a.Digest(), evidenceDigest(marshal(pins)), 1, string(marshal(a))); err != nil {
+			return err
+		}
+		for _, in := range []GuardedDirLifecycleReport{{PreStart: &original.PreStart}, {Started: &original}, {Delete: &deleted, Challenge: challenge, OwnerProof: ownerRaw}} {
+			if err := recordGuardedDirLifecycle(tx, pins, in, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	release := func(sample nativeidentity.DirStorageRetirement, current writeranchor.Head) error {
+		st := marshal(nativeidentity.DirStorageRetirementEnvelope{Statement: sample, Signature: sign(keeper, sample.Version, sample)})
+		return s.transaction(t.Context(), func(tx *sql.Tx) error {
+			_, err := releaseGuardedDirTx(tx, ar, pins, GuardedDirReleaseEvidence{Challenge: challenge, Owner: ownerRaw, Storage: st, Current: current}, time.Now)
+			return err
+		})
+	}
+	for _, mutant := range []func(*nativeidentity.DirStorageRetirement, *writeranchor.Head){
+		func(s *nativeidentity.DirStorageRetirement, _ *writeranchor.Head) { s.OriginalDiskSeq++ },
+		func(s *nativeidentity.DirStorageRetirement, _ *writeranchor.Head) { s.LoopResult = "delete_ack" },
+		func(_ *nativeidentity.DirStorageRetirement, h *writeranchor.Head) { h.Epoch++ },
+	} {
+		u, v := storage, head
+		mutant(&u, &v)
+		if release(u, v) == nil {
+			t.Fatal("mismatched evidence released the original slot")
+		}
+	}
+	if _, err := s.Admit(t.Context(), br); err == nil {
+		t.Fatal("second pool bypassed charged original")
+	}
+	if err := release(storage, head); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Admit(t.Context(), br); err != nil {
+		t.Fatal("successor remained blocked after durable release", err)
+	}
+	if err := release(storage, head); err != nil {
+		t.Fatal("reconciliation did not return the original release", err)
+	}
+	state, err := s.ReadSnapshot(t.Context())
+	if err != nil || state.Allocated.Global.Runners != 1 || state.Allocated.Pools[poolB].Runners != 1 {
+		t.Fatal("repeat release consumed the successor", err)
+	}
+}

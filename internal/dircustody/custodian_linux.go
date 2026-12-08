@@ -290,3 +290,20 @@ func (c *Custodian) recover(ctx context.Context, req RetainedReceiptRequest) err
 	}
 	return c.publish(ctx, r)
 }
+
+func (c *Custodian) checkpoint(ctx context.Context, req RetainedReceiptRequest) (writeranchor.Head, error) {
+	f, err := c.lock()
+	if err != nil {
+		return writeranchor.Head{}, err
+	}
+	defer f.Close()
+	r, err := c.readTerminal(f, req)
+	if err != nil {
+		return writeranchor.Head{}, err
+	}
+	h := c.anchor.PredictSpend(c.spend("terminal", commitment("garm-dir-storage-terminal/v1", r), r.PhysicalHead))
+	if c.anchor.VerifyRetainedCurrent(ctx, h) != nil || ctx.Err() != nil {
+		return writeranchor.Head{}, ErrHeld
+	}
+	return h, nil
+}

@@ -1,0 +1,330 @@
+//go:build linux
+
+package admission
+
+import (
+	"context"
+	"crypto/ed25519"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+)
+
+var ErrGuardedDirLifecycle = errors.New("guarded dir original or authority unavailable; retain charge")
+
+// GuardedDirRoute is a protected writer-side pin. Never decode it from a
+// provider or owner RPC body. The stock scope must also match active enrollment.
+type GuardedDirRoute struct {
+	Allocation nativeidentity.DirAllocation `json:"allocation"`
+	OwnerKey   string                       `json:"owner_public_key_hex"`
+	StorageKey string                       `json:"storage_public_key_hex"`
+	FreeFloor  uint64                       `json:"free_floor_bytes"`
+}
+
+func (r GuardedDirRoute) Valid() bool {
+	return r.Allocation.Valid() && nonZeroDigest(r.OwnerKey) && nonZeroDigest(r.StorageKey) &&
+		r.OwnerKey != r.StorageKey && r.FreeFloor > 0
+}
+
+func (r GuardedDirRoute) keys() (owner, storage ed25519.PublicKey) {
+	o, _ := hex.DecodeString(r.OwnerKey)
+	s, _ := hex.DecodeString(r.StorageKey)
+	return ed25519.PublicKey(o), ed25519.PublicKey(s)
+}
+
+const dirChargesTable = `CREATE TABLE guarded_dir_charges (
+ request_key TEXT PRIMARY KEY NOT NULL REFERENCES reservations(request_key),
+ allocation_id TEXT UNIQUE NOT NULL CHECK(length(allocation_id)=64),
+ allocation_sha TEXT UNIQUE NOT NULL CHECK(length(allocation_sha)=64),
+ enrollment_sha TEXT NOT NULL CHECK(length(enrollment_sha)=64),
+ writer_generation INTEGER NOT NULL,
+ payload TEXT NOT NULL CHECK(length(payload)>0 AND length(payload)<=8192)
+) STRICT`
+
+const dirGrantTable = `CREATE TABLE guarded_dir_grant_links (
+ grant_id TEXT PRIMARY KEY NOT NULL REFERENCES broker_grants(grant_id),
+ allocation_sha TEXT UNIQUE NOT NULL CHECK(length(allocation_sha)=64),
+ request_key TEXT UNIQUE NOT NULL CHECK(length(request_key)=64)
+) STRICT`
+
+const dirIdentityTable = `CREATE TABLE guarded_dir_identity_events (
+ request_key TEXT NOT NULL REFERENCES guarded_dir_charges(request_key),
+ event TEXT NOT NULL CHECK(event IN ('pre_start','started','delete','release')),
+ payload TEXT NOT NULL CHECK(length(payload)>0 AND length(payload)<=16384),
+ payload_sha TEXT NOT NULL CHECK(length(payload_sha)=64),
+ PRIMARY KEY (request_key,event)
+) STRICT`
+
+func initGuardedDirCatalog(tx *sql.Tx) error {
+	items := []struct{ kind, name, table, ddl string }{
+		{"table", "guarded_dir_charges", "guarded_dir_charges", dirChargesTable},
+		{"table", "guarded_dir_identity_events", "guarded_dir_identity_events", dirIdentityTable},
+		{"table", "guarded_dir_grant_links", "guarded_dir_grant_links", dirGrantTable},
+		{"trigger", "dir_grant_no_update", "guarded_dir_grant_links", `CREATE TRIGGER dir_grant_no_update BEFORE UPDATE ON guarded_dir_grant_links BEGIN SELECT RAISE(ABORT,'dir grant immutable'); END`},
+		{"trigger", "dir_grant_no_delete", "guarded_dir_grant_links", `CREATE TRIGGER dir_grant_no_delete BEFORE DELETE ON guarded_dir_grant_links BEGIN SELECT RAISE(ABORT,'dir grant permanent'); END`},
+		{"trigger", "dir_charge_no_update", "guarded_dir_charges", `CREATE TRIGGER dir_charge_no_update BEFORE UPDATE ON guarded_dir_charges BEGIN SELECT RAISE(ABORT,'dir charge immutable'); END`},
+		{"trigger", "dir_charge_no_delete", "guarded_dir_charges", `CREATE TRIGGER dir_charge_no_delete BEFORE DELETE ON guarded_dir_charges BEGIN SELECT RAISE(ABORT,'dir charge permanent'); END`},
+		{"trigger", "dir_event_no_update", "guarded_dir_identity_events", `CREATE TRIGGER dir_event_no_update BEFORE UPDATE ON guarded_dir_identity_events BEGIN SELECT RAISE(ABORT,'dir event immutable'); END`},
+		{"trigger", "dir_event_no_delete", "guarded_dir_identity_events", `CREATE TRIGGER dir_event_no_delete BEFORE DELETE ON guarded_dir_identity_events BEGIN SELECT RAISE(ABORT,'dir event permanent'); END`},
+	}
+	var count int
+	err := tx.QueryRow("SELECT COUNT(*) FROM main.sqlite_schema WHERE tbl_name IN ('guarded_dir_charges','guarded_dir_identity_events','guarded_dir_grant_links') AND (type!='index' OR sql IS NOT NULL)").Scan(&count)
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		for _, it := range items {
+			if _, err := tx.Exec(it.ddl); err != nil {
+				return err
+			}
+		}
+	} else if count != len(items) {
+		return ErrGuardedDirLifecycle
+	}
+	for _, it := range items {
+		var exact string
+		if tx.QueryRow("SELECT sql FROM main.sqlite_schema WHERE type=? AND name=? AND tbl_name=?", it.kind, it.name, it.table).Scan(&exact) != nil || exact != it.ddl {
+			return ErrGuardedDirLifecycle
+		}
+	}
+	return nil
+}
+
+func guardedDirRouteMatches(act Tier1ActivationRecord, pin GuardedDirRoute, ownerLeaf string, stock *StockProviderAuthority) bool {
+	a := pin.Allocation
+	if !pin.Valid() || a.Controller != act.Spec.ControllerID {
+		return false
+	}
+	return slices.ContainsFunc(act.Spec.Owners, func(p Tier1OwnerIdentityPin) bool {
+		return p.Host == a.Host && p.DomainID == a.DomainID && p.PolicyDigest == a.PolicyDigest &&
+			(ownerLeaf == "" || ownerLeaf == p.OwnerClientLeaf)
+	}) && slices.ContainsFunc(act.Spec.Scopes, func(sc Tier1ScopePin) bool {
+		return sc.PoolID == a.GARMPoolID && sc.Host == a.Host && sc.GroupID == a.GroupID && sc.RepositoryID == a.RepositoryID &&
+			(stock == nil || sc.Authority == *stock)
+	})
+}
+
+func guardedDirCharge(tx *sql.Tx, pin GuardedDirRoute, generation uint64) (Request, error) {
+	a := pin.Allocation
+	var id, digest, enrollmentSHA, payload string
+	var gen uint64
+	if err := tx.QueryRow("SELECT allocation_id,allocation_sha,enrollment_sha,writer_generation,payload FROM guarded_dir_charges WHERE request_key=?", a.RequestKey).
+		Scan(&id, &digest, &enrollmentSHA, &gen, &payload); err != nil {
+		return Request{}, err
+	}
+	exact, err := json.Marshal(a)
+	pins, pinErr := json.Marshal(pin)
+	if err != nil || pinErr != nil || id != a.ID || digest != a.Digest() || enrollmentSHA != evidenceDigest(pins) ||
+		gen != generation || payload != string(exact) {
+		return Request{}, ErrGuardedDirLifecycle
+	}
+	plan, err := executionPlanRecord(tx, a.RequestKey)
+	if err != nil || plan.Request.Host != a.Host || plan.Request.Pool != a.GARMPoolID || plan.Request.Resources.Runners != 1 {
+		return Request{}, ErrGuardedDirLifecycle
+	}
+	var hasCharge bool
+	r := plan.Request
+	if tx.QueryRow("SELECT EXISTS(SELECT 1 FROM reservations WHERE request_key=? AND host=? AND pool=? AND cpu=? AND ram=? AND disk=? AND runners=?)",
+		r.Key, r.Host, r.Pool, r.Resources.CPU, r.Resources.RAM, r.Resources.Disk, r.Resources.Runners).Scan(&hasCharge) != nil || !hasCharge {
+		return Request{}, ErrGuardedDirLifecycle
+	}
+	return r, nil
+}
+
+// ActiveAdmitGuardedDirStockPlacement redeems the existing stock demand grant
+// through the existing placement function. The dir allocation is persisted
+// in the same transaction. It cannot be adopted onto a preexisting plan.
+func (s *SQLiteStore) ActiveAdmitGuardedDirStockPlacement(ctx context.Context, env Tier1WriterEnvelope, request PlacementRequest,
+	authority StockProviderAuthority, digest string, pin GuardedDirRoute, lease nativeidentity.DirCustodyLease, sample nativeidentity.DirHeadroomEvidence, pressure ...*Tier1PlacementPressure) (ExecutionPlan, bool, int64, error) {
+	a := pin.Allocation
+	origin := stockProviderOrigin{Authority: authority, CommandDigest: digest}
+	if env.Role != Tier1RoleGateway || !pin.Valid() || !validStockOrigin(origin, request) ||
+		request.Key != a.RequestKey || request.Resources.Runners != 1 || request.Resources.Disk <= 0 ||
+		request.Resources.Disk > int64((1<<50)/(1<<20)) || uint64(request.Resources.Disk)*(1<<20) < a.AllocatedBytes {
+		return ExecutionPlan{}, false, 0, ErrGuardedDirLifecycle
+	}
+	request.Hosts = []string{a.Host}
+	env.OpKind = "admit_guarded_dir_stock_placement"
+	out, replay, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error) {
+		if auth.GrantsPaused || !guardedDirRouteMatches(act, pin, "", &authority) || initGuardedDirCatalog(tx) != nil {
+			return nil, ErrGuardedDirLifecycle
+		}
+		if err := checkTier1PlacementPressureTx(tx, act, auth, authority, s.now, pressure); err != nil {
+			return nil, err
+		}
+		_, key := pin.keys()
+		guard := func(charges Allocations, b HostBinding, r Request, grant *BrokerGrant) error {
+			var linkage string
+			if grant == nil || tx.QueryRow("SELECT allocation_sha FROM guarded_dir_grant_links WHERE grant_id=? AND request_key=?", grant.ID, r.Key).Scan(&linkage) != nil ||
+				linkage != a.Digest() {
+				return ErrGuardedDirLifecycle
+			}
+			now := s.now()
+			available, _, ok := sample.Current(a, now)
+			if r.Host != a.Host || b.ServerVersion != "7.0.2" || b.ServerKeyFingerprint != a.NativeServerKey || b.OriginFingerprint != a.NativeOrigin ||
+				b.ScopeFingerprint != a.NativeScope || !ok || !sample.SameCustodyChallenge(lease) || !lease.SignedBy(key) || !lease.PermitsCreate(a, now) ||
+				!meetsDirHeadroom(available, pin.FreeFloor, a.AllocatedBytes, charges.Hosts[r.Host].Disk) {
+				return ErrGuardedDirLifecycle
+			}
+			return nil
+		}
+		plan, denied, err := s.admitPlacementTx(tx, request, &origin, guard)
+		if err != nil {
+			return nil, err
+		}
+		if denied != nil {
+			return nil, denied
+		}
+		if plan.Replay || plan.Request.Host != a.Host {
+			return nil, ErrGuardedDirLifecycle
+		}
+		data, err := json.Marshal(a)
+		pins, pinErr := json.Marshal(pin)
+		if err != nil || pinErr != nil {
+			return nil, ErrGuardedDirLifecycle
+		}
+		if _, err := tx.Exec("INSERT INTO guarded_dir_charges VALUES(?,?,?,?,?,?)", a.RequestKey, a.ID, a.Digest(), evidenceDigest(pins), auth.Generation, string(data)); err != nil {
+			return nil, err
+		}
+		if err := sqliteAudit(tx, "dir_allocation_bound_at_placement", a.RequestKey, s.now()); err != nil {
+			return nil, err
+		}
+		return json.Marshal(plan)
+	}, func() error {
+		now := s.now()
+		if _, _, ok := sample.Current(a, now); !ok || !lease.PermitsCreate(a, now) {
+			return ErrGuardedDirLifecycle
+		}
+		return checkTier1PlacementPressureFresh(now, pressure)
+	})
+	var plan ExecutionPlan
+	if err != nil {
+		return plan, false, 0, err
+	}
+	if json.Unmarshal(out, &plan) != nil || plan.Request.Key != a.RequestKey || plan.Request.Host != a.Host {
+		return ExecutionPlan{}, false, 0, ErrUncertain
+	}
+	return plan, replay, seq, nil
+}
+
+func dirEvent(tx *sql.Tx, request, event string, value any) error {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	raw, digest := string(data), evidenceDigest(data)
+	var previous, oldHash string
+	err = tx.QueryRow("SELECT payload,payload_sha FROM guarded_dir_identity_events WHERE request_key=? AND event=?", request, event).Scan(&previous, &oldHash)
+	if err == nil && previous == raw && oldHash == digest {
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return ErrGuardedDirLifecycle
+	}
+	_, err = tx.Exec("INSERT INTO guarded_dir_identity_events VALUES(?,?,?,?)", request, event, raw, digest)
+	return err
+}
+
+func readDirEvent(tx *sql.Tx, request, event string, target any) error {
+	var raw, hash string
+	if tx.QueryRow("SELECT payload,payload_sha FROM guarded_dir_identity_events WHERE request_key=? AND event=?", request, event).Scan(&raw, &hash) != nil ||
+		evidenceDigest([]byte(raw)) != hash || json.Unmarshal([]byte(raw), target) != nil {
+		return ErrGuardedDirLifecycle
+	}
+	data, err := json.Marshal(target)
+	if err != nil || string(data) != raw {
+		return ErrGuardedDirLifecycle
+	}
+	return nil
+}
+
+type DirDeleteRecord struct {
+	Claim         string `json:"claim"`
+	Operation     string `json:"operation"`
+	ProcessRecord string `json:"process_record_sha256"`
+}
+
+// GuardedDirLifecycleReport is accepted only from the pinned native owner
+// role. Pre-start and START are permanent. DELETE recording requires the
+// separately signed owner process proof, checked inside the writer tx.
+type GuardedDirLifecycleReport struct {
+	PreStart   *nativeidentity.DirPreStart    `json:"pre_start,omitempty"`
+	Started    *nativeidentity.DirIncarnation `json:"started,omitempty"`
+	Delete     *DirDeleteRecord               `json:"delete,omitempty"`
+	Challenge  string                         `json:"challenge,omitempty"`
+	OwnerProof json.RawMessage                `json:"owner_proof,omitempty"`
+}
+
+func (s *SQLiteStore) ActiveRecordGuardedDirLifecycle(ctx context.Context, env Tier1WriterEnvelope, pin GuardedDirRoute, in GuardedDirLifecycleReport) (bool, int64, error) {
+	if env.Role != Tier1RoleOwner || !pin.Valid() {
+		return false, 0, ErrGuardedDirLifecycle
+	}
+	env.OpKind = "record_guarded_dir_lifecycle"
+	a := pin.Allocation
+	_, replay, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error) {
+		if !guardedDirRouteMatches(act, pin, env.CallerFingerprint, nil) {
+			return nil, ErrGuardedDirLifecycle
+		}
+		if _, err := guardedDirCharge(tx, pin, auth.Generation); err != nil {
+			return nil, ErrGuardedDirLifecycle
+		}
+		if _, err := releaseRecord(tx, a.RequestKey); !errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrGuardedDirLifecycle
+		}
+		if err := recordGuardedDirLifecycle(tx, pin, in, s.now()); err != nil {
+			return nil, err
+		}
+		return []byte("{}"), sqliteAudit(tx, "dir_original_lifecycle_recorded", a.RequestKey, s.now())
+	})
+	return replay, seq, err
+}
+
+func recordGuardedDirLifecycle(tx *sql.Tx, pin GuardedDirRoute, in GuardedDirLifecycleReport, now time.Time) error {
+	a := pin.Allocation
+	var prior nativeidentity.DirPreStart
+	var original nativeidentity.DirIncarnation
+	switch {
+	case in.PreStart != nil && in.Started == nil && in.Delete == nil && in.Challenge == "" && len(in.OwnerProof) == 0:
+		if !in.PreStart.Valid() || in.PreStart.Allocation != a {
+			return ErrGuardedDirLifecycle
+		}
+		return dirEvent(tx, a.RequestKey, "pre_start", in.PreStart)
+	case in.PreStart == nil && in.Started != nil && in.Delete == nil && in.Challenge == "" && len(in.OwnerProof) == 0:
+		if !in.Started.Valid() || in.Started.PreStart.Allocation != a ||
+			readDirEvent(tx, a.RequestKey, "pre_start", &prior) != nil || in.Started.PreStart != prior {
+			return ErrGuardedDirLifecycle
+		}
+		return dirEvent(tx, a.RequestKey, "started", in.Started)
+	case in.PreStart == nil && in.Started == nil && in.Delete != nil:
+		if readDirEvent(tx, a.RequestKey, "started", &original) != nil || original.PreStart.Allocation != a {
+			return ErrGuardedDirLifecycle
+		}
+		owner, _ := pin.keys()
+		verified, err := nativeidentity.VerifyDirProcessRetirement(in.OwnerProof, original, nativeidentity.DirRetirementTrust{
+			OwnerKey: owner, DeleteClaim: in.Delete.Claim, DeleteID: in.Delete.Operation, Challenge: in.Challenge,
+		}, now)
+		if err != nil || verified.TerminalRecord != in.Delete.ProcessRecord {
+			return ErrGuardedDirLifecycle
+		}
+		return dirEvent(tx, a.RequestKey, "delete", in.Delete)
+	default:
+		return ErrGuardedDirLifecycle
+	}
+}
+
+// The immutable linkage excludes dir grants from legacy placement even if a
+// writer is restarted without its dir endpoint configuration.
+func guardedDirRequestLinked(tx *sql.Tx, request, grant string) (bool, error) {
+	var installed bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='guarded_dir_grant_links')").Scan(&installed); err != nil || !installed {
+		return false, err
+	}
+	var linked bool
+	err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM guarded_dir_grant_links WHERE request_key=? OR grant_id=?)", request, grant).Scan(&linked)
+	return linked, err
+}

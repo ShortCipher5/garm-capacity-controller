@@ -84,3 +84,9 @@ func validDirSignature(domain, encoded string, statement any, key ed25519.Public
 	return err == nil && hex.EncodeToString(signature) == encoded && marshalErr == nil &&
 		ed25519.Verify(key, append([]byte(domain), payload...), signature)
 }
+
+// SignedBy lets a writer check that verified evidence used its own enrollment
+// pin, even when another in-process client performed the signature check.
+func (l DirCustodyLease) SignedBy(key ed25519.PublicKey) bool {
+	return l.statement.Version == DirLeaseVersion && len(key) == ed25519.PublicKeySize && bytes.Equal(l.signer[:], key)
+}

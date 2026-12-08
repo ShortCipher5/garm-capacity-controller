@@ -122,7 +122,9 @@ func (s *SQLiteStore) admitPlacement(ctx context.Context, request PlacementReque
 	return result, nil
 }
 
-func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, stock *stockProviderOrigin) (ExecutionPlan, error, error) {
+type placementGuard func(Allocations, HostBinding, Request, *BrokerGrant) error
+
+func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, stock *stockProviderOrigin, guards ...placementGuard) (ExecutionPlan, error, error) {
 	var result ExecutionPlan
 	var outcome error
 	config, ready, epoch, _, err := sqliteMetadata(tx)
@@ -148,6 +150,12 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 		return ExecutionPlan{}, nil, err
 	}
 	if p, err := executionPlanRecord(tx, request.Key); err == nil {
+		if len(guards) == 0 {
+			linked, err := guardedDirRequestLinked(tx, request.Key, "")
+			if err != nil || linked {
+				return deny("placement_denied_guarded_dir_original", ErrGuardedDirLifecycle)
+			}
+		}
 		if p.Execution.Controller != request.Execution.Controller || p.Execution.Name != request.Execution.Name || p.Request.Pool != request.Pool {
 			return deny("placement_denied_identity_conflict", ErrConflict)
 		}
@@ -241,6 +249,12 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 				return deny("placement_denied_tier1_scope", ErrTier1NotActivated)
 			}
 		}
+		if len(guards) == 0 {
+			linked, err := guardedDirRequestLinked(tx, request.Key, selectedGrant.ID)
+			if err != nil || linked {
+				return deny("placement_denied_guarded_dir_grant", ErrGuardedDirLifecycle)
+			}
+		}
 		stockGrant = &selectedGrant
 		// Replace exactly one existing grant charge, never add a second or
 		// ignore other unused grants. Rollback retains it on any later error.
@@ -286,6 +300,11 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 	}
 	req := prototype
 	req.Host = selected
+	for _, guard := range guards {
+		if err := guard(allocated, bindings[selected], req, stockGrant); err != nil {
+			return deny("placement_denied_guard", err)
+		}
+	}
 	result = ExecutionPlan{Request: req, Execution: request.Execution, HostBindingSequence: bindings[selected].Sequence, CreatedAt: now.UTC()}
 	result.Execution.Profiles = append([]string(nil), request.Execution.Profiles...)
 	raw, err := json.Marshal(result)

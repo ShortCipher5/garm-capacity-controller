@@ -82,6 +82,8 @@ type writerServeConfig struct {
 	siteAssignments          bool
 	jobUsageEnabled          bool
 	pressureAdmissionEnabled bool
+	guardedDirEnabled        bool
+	GuardedDir               []writerGuardedDirConfig                   `json:"guarded_dir,omitempty"`
 	PressureAdmission        *writerPressureAdmissionConfig             `json:"tier3_pressure,omitempty"`
 	JobLifecycle             *writerJobLifecycleConfig                  `json:"job_lifecycle,omitempty"`
 	JobUsage                 *writerJobUsageConfig                      `json:"job_usage,omitempty"`
@@ -148,6 +150,15 @@ func validateListenAddr(addr string) error {
 }
 
 func validateServeConfig(cfg writerServeConfig) error {
+	if cfg.guardedDirEnabled != (len(cfg.GuardedDir) != 0) || len(cfg.GuardedDir) > 512 {
+		return errConfig
+	}
+	for _, dir := range cfg.GuardedDir {
+		if !dir.Route.Valid() || dir.Route.Allocation.Controller != cfg.Controller || cfg.Pools[dir.Route.Allocation.GARMPoolID].ProviderName != "" {
+			return errConfig
+		}
+	}
+
 	if validateListenAddr(cfg.Listen) != nil || cfg.pressureAdmissionEnabled != (cfg.PressureAdmission != nil) || cfg.jobUsageEnabled != (cfg.JobUsage != nil) || cfg.JobUsage != nil && !cfg.JobUsage.withLifecycle(cfg.JobLifecycle).valid() {
 		return errConfig
 	}
@@ -157,7 +168,7 @@ func validateServeConfig(cfg writerServeConfig) error {
 	if !cfg.Garm.ManagedProxy || !isHex32(cfg.Garm.ProxyServerKeyPin) || cfg.Garm.Endpoint == "" {
 		return errConfig
 	}
-	if len(cfg.Pools) == 0 {
+	if len(cfg.Pools) == 0 && !cfg.guardedDirEnabled {
 		return errConfig
 	}
 	for poolID, pool := range cfg.Pools {
@@ -206,11 +217,21 @@ func buildActiveNativeStock(ctx context.Context, srv *tier1writer.Server, cfg wr
 	for _, ow := range act.Spec.Owners {
 		activatedOwners[ow.Host] = ow
 	}
-	if len(activatedOwners) != len(cfg.RetirementReaders) {
+	zfsHosts := map[string]bool{}
+	for _, pool := range cfg.Pools {
+		for host := range pool.Hosts {
+			zfsHosts[host] = true
+		}
+	}
+	expectedReaders := len(activatedOwners)
+	if cfg.guardedDirEnabled {
+		expectedReaders = len(zfsHosts)
+	}
+	if expectedReaders != len(cfg.RetirementReaders) {
 		return nil, noop, errGuardedOwnerCustody
 	}
 	for host := range cfg.RetirementReaders {
-		if _, ok := activatedOwners[host]; !ok {
+		if _, ok := activatedOwners[host]; !ok || cfg.guardedDirEnabled && !zfsHosts[host] {
 			return nil, noop, errGuardedOwnerCustody
 		}
 	}
@@ -349,14 +370,20 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 	}
 	defer srv.Close()
 
-	ns, cleanupStock, err := buildActiveNativeStock(ctx, srv, cfg, serverTLS)
-	if err != nil {
-		return err
+	if cfg.guardedDirEnabled {
+		if err := installGuardedDirWriter(srv, cfg.GuardedDir, cfg.Garm, cfg.Controller); err != nil {
+			return err
+		}
 	}
-	defer cleanupStock()
-
-	if err := srv.AttachActiveNativeStock(ns); err != nil {
-		return err
+	if len(cfg.Pools) > 0 {
+		ns, cleanupStock, err := buildActiveNativeStock(ctx, srv, cfg, serverTLS)
+		if err != nil {
+			return err
+		}
+		defer cleanupStock()
+		if err := srv.AttachActiveNativeStock(ns); err != nil {
+			return err
+		}
 	}
 	if cfg.siteAssignments {
 		closeAssignments, err := installSiteAssignments(ctx, srv, cfg)
@@ -462,6 +489,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	case "serve":
 		cfgPath := fs.String("config", "", "private writer service configuration file")
 		allow := fs.Bool("allow-experimental-tier1-writer", false, "explicitly opt in to serving the canonical active v33 Tier 1 writer")
+		guardedDir := fs.Bool("allow-experimental-guarded-dir-writer", false, "enable exact enrolled dir writer routes")
 		pressureAdmission := fs.Bool("allow-tier3-pressure-admission", false, "require fresh installed pressure clearance for new stock placements")
 		jobUsage := fs.Bool("allow-tier3-job-usage", false, "enable writer-owned exact job usage and authenticated retained history")
 		siteAssignments := fs.Bool("allow-tier3-site-assignments", false, "serve read-only verified assignments for one enrolled managed site")
@@ -483,6 +511,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return errConfig
 		}
 		cfg.siteAssignments = *siteAssignments
+		cfg.guardedDirEnabled = *guardedDir
 		cfg.jobUsageEnabled = *jobUsage
 		cfg.pressureAdmissionEnabled = *pressureAdmission
 		if err := validateServeConfig(cfg); err != nil {

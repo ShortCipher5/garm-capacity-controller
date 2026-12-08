@@ -89,12 +89,15 @@ func NewServer(address string, conf *tls.Config, c *Custodian, owner, reader str
 			if key == owner && exactJSON(r.Body, &req) {
 				response, err = struct{}{}, c.retire(ctx, req)
 			}
-		case "/v1/receipt", "/v1/recover":
+		case "/v1/receipt", "/v1/recover", "/v1/checkpoint":
 			var req RetainedReceiptRequest
 			if key == reader && exactJSON(r.Body, &req) {
-				if r.URL.Path == "/v1/receipt" {
+				switch r.URL.Path {
+				case "/v1/receipt":
 					response, err = c.receipt(ctx, req)
-				} else {
+				case "/v1/checkpoint":
+					response, err = c.checkpoint(ctx, req)
+				case "/v1/recover":
 					response, err = struct{}{}, c.recover(ctx, req)
 				}
 			}
@@ -176,4 +179,14 @@ func (c *Client) Receipt(ctx context.Context, req RetainedReceiptRequest) (nativ
 
 func (c *Client) Recover(ctx context.Context, req RetainedReceiptRequest) error {
 	return c.post(ctx, "/v1/recover", req, &struct{}{})
+}
+
+// Checkpoint independently asks the custodian to verify its retained anchor.
+// Neither the caller nor a retirement envelope supplies the returned head.
+func (c *Client) Checkpoint(ctx context.Context, req RetainedReceiptRequest) (writeranchor.Head, error) {
+	var result writeranchor.Head
+	if err := c.post(ctx, "/v1/checkpoint", req, &result); err != nil || result.Epoch == 0 || !validHash(result.CheckpointSHA256) {
+		return writeranchor.Head{}, ErrHeld
+	}
+	return result, nil
 }

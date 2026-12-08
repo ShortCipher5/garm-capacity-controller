@@ -1,0 +1,57 @@
+package main
+
+import (
+	"context"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
+)
+
+type writerGuardedDirConfig struct {
+	Route      admission.GuardedDirRoute `json:"route"`
+	Endpoint   string                    `json:"custodian_endpoint"`
+	ServerSPKI string                    `json:"custodian_spki_sha256"`
+	LeaseTLS   securefiles.TLSFiles      `json:"lease_tls"`
+	ReaderTLS  securefiles.TLSFiles      `json:"reader_tls"`
+}
+
+func installGuardedDirWriter(server *tier1writer.Server, configs []writerGuardedDirConfig, garm writerGarmConfig, controller string) error {
+	trust, err := securefiles.LoadTLS(garm.TLS)
+	if err != nil {
+		return err
+	}
+	entries := make([]tier1writer.GuardedDirWriterEnrollment, 0, len(configs))
+	for _, config := range configs {
+		leaseTrust, err := securefiles.LoadTLS(config.LeaseTLS)
+		if err != nil {
+			return err
+		}
+		readerTrust, err := securefiles.LoadTLS(config.ReaderTLS)
+		if err != nil {
+			return err
+		}
+		leaseKey := writeranchor.CheckpointKey(leaseTrust.Certificates[0].Leaf)
+		readerKey := writeranchor.CheckpointKey(readerTrust.Certificates[0].Leaf)
+		if leaseKey == "" || readerKey == "" || leaseKey == readerKey {
+			return errConfig
+		}
+		lease, err := dircustody.NewClient(config.Endpoint, config.ServerSPKI, leaseTrust)
+		if err != nil {
+			return err
+		}
+		reader, err := dircustody.NewClient(config.Endpoint, config.ServerSPKI, readerTrust)
+		if err != nil {
+			return err
+		}
+		entries = append(entries, tier1writer.GuardedDirWriterEnrollment{Route: config.Route, Lease: lease, Reader: reader,
+			ObservePool: func(ctx context.Context, scope admission.StockProviderAuthority) (stockidentity.Observation, error) {
+				return stockidentity.Observe(ctx, stockidentity.Configuration{Endpoint: garm.Endpoint, TLS: trust,
+					Provider: scope.ProviderName, Pool: scope.PoolID, ManagedServerKeyPin: garm.ProxyServerKeyPin, ManagedControllerID: controller})
+			},
+		})
+	}
+	return server.AttachGuardedDirWriter(entries)
+}
