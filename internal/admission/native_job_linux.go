@@ -277,12 +277,31 @@ func nativeJobObservationStillFresh(observed, previous, now time.Time) bool {
 // RecordNativeJob observes terminal GitHub state, not job-safe drain. Missing or
 // contradictory observations never delete history or change capacity accounting.
 func (s *SQLiteStore) RecordNativeJob(ctx context.Context, permit string, observation demandrepair.JobLifecycleObservation) error {
+	return s.recordNativeJob(ctx, permit, observation, 0)
+}
+
+// RecordTier1NativeJob checks the installed observer's writer generation in
+// the same transaction as original binding and immutable job settlement.
+func (s *SQLiteStore) RecordTier1NativeJob(ctx context.Context, generation uint64, permit string, observation demandrepair.JobLifecycleObservation) error {
+	if s == nil || generation == 0 || !s.ActiveTier1WriterBound() || observation.Record().ExactJob == nil {
+		return ErrNativeJob
+	}
+	return s.recordNativeJob(ctx, permit, observation, generation)
+}
+
+func (s *SQLiteStore) recordNativeJob(ctx context.Context, permit string, observation demandrepair.JobLifecycleObservation, writerGeneration uint64) error {
 	if !observation.Valid() {
 		return ErrNativeJob
 	}
 	o := observation.Record()
 	o.Runner = stockjit.Record{} // source identity lives in immutable binding, not caller adornment
 	return s.transaction(ctx, func(tx *sql.Tx) error {
+		if writerGeneration != 0 {
+			_, current, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
+			if err != nil || current.Generation != writerGeneration {
+				return ErrTier1WriterAuthority
+			}
+		}
 		binding, e := nativeRunnerBinding(tx, permit)
 		if e != nil {
 			return e

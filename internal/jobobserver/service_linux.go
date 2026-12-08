@@ -30,6 +30,7 @@ type Configuration struct {
 	ExactRepositoryIDs map[string]int64
 	Owners             []Owner
 	Lookback, Interval time.Duration
+	WriterGeneration   uint64
 }
 type Service struct {
 	statusMu           sync.RWMutex
@@ -41,7 +42,9 @@ type Service struct {
 	repos              map[string]demandrepair.Repository
 	owners             map[string]Owner
 	lookback, interval time.Duration
+	writerGeneration   uint64
 	after              string
+	usage              *usageLifecycleTracker
 }
 type Status struct {
 	At         time.Time
@@ -64,7 +67,10 @@ func New(c Configuration) (*Service, error) {
 	if c.Store == nil || c.GitHub == nil || len(c.Repositories) == 0 || len(c.Owners) == 0 || c.Lookback < time.Minute || c.Lookback > 31*24*time.Hour || c.Interval < time.Second {
 		return nil, ErrConfiguration
 	}
-	s := &Service{store: c.Store, github: c.GitHub, repos: map[string]demandrepair.Repository{}, owners: map[string]Owner{}, lookback: c.Lookback, interval: c.Interval}
+	if c.Store.ActiveTier1WriterBound() != (c.WriterGeneration != 0) || c.WriterGeneration != 0 && len(c.ExactRepositoryIDs) == 0 {
+		return nil, ErrConfiguration
+	}
+	s := &Service{store: c.Store, github: c.GitHub, writerGeneration: c.WriterGeneration, repos: map[string]demandrepair.Repository{}, owners: map[string]Owner{}, lookback: c.Lookback, interval: c.Interval}
 	for _, r := range c.Repositories {
 		if r.GarmID == "" || r.Host == "" || r.Owner == "" || r.Name == "" {
 			return nil, ErrConfiguration
@@ -144,7 +150,11 @@ func (s *Service) Run(ctx context.Context) error {
 		}
 	}
 }
-func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
+func (s *Service) Cycle(ctx context.Context) (Result, error) {
+	return s.cycle(ctx, nil)
+}
+
+func (s *Service) cycle(ctx context.Context, checkWriter func(context.Context) error) (result Result, err error) {
 	if s == nil || ctx == nil || ctx.Err() != nil {
 		return Result{}, ErrConfiguration
 	}
@@ -157,6 +167,11 @@ func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
 	}()
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
+	if checkWriter != nil {
+		if err := checkWriter(ctx); err != nil {
+			return Result{}, err
+		}
+	}
 	bindings, e := s.store.NativeRunnerBindings(ctx, s.after, 64)
 	if e != nil {
 		return Result{}, e
@@ -176,6 +191,7 @@ func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
 			return out, ctx.Err()
 		}
 		out.Examined++
+		previous := s.after
 		s.after = b.PermitID
 		repo, ok := s.repos[b.Instance.Repository]
 		owner, owned := s.owners[b.DomainID]
@@ -185,6 +201,7 @@ func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
 		}
 		// A historical root receipt is not reread as live fencing authority.
 		if _, err := s.store.LookupNativeRootFence(ctx, b.PermitID); err == nil {
+			s.usage.forgetPermit(b.PermitID)
 			continue
 		}
 		history, err := s.store.NativeJobHistory(ctx, b.PermitID)
@@ -222,6 +239,38 @@ func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
 		}
 		if !completed {
 			for _, id := range candidates {
+				if s.exactGitHub != nil {
+					res, receiptCtx, receiptCancel, err := s.observeExactCompletionForUsage(ctx, repo, b, id)
+					if err != nil {
+						s.observeActiveForUsage(ctx, repo, b, id)
+						continue
+					}
+					observation := res.Lifecycle()
+					r := observation.Record()
+					if r.RunnerID != b.Runner.RunnerID || r.RunnerName != b.Runner.Name {
+						if receiptCancel != nil {
+							receiptCancel()
+						}
+						continue
+					}
+					if err = s.recordExactJob(ctx, b.PermitID, observation, checkWriter); err != nil {
+						if receiptCancel != nil {
+							receiptCancel()
+						}
+						if errors.Is(err, errBoundWriterUnknown) || errors.Is(err, ErrBoundWriterWithdrawn) {
+							// Retry the interrupted page rather than consuming this permit.
+							s.after = previous
+							return out, err
+						}
+						continue
+					}
+					if !historicalCompletion {
+						out.JobsRecorded++
+					}
+					s.emitExactCompletionForUsage(repo, b, owner, res, receiptCtx, receiptCancel)
+					completed = r.Status == "completed"
+					break
+				}
 				observation, err := s.observeJob(ctx, repo, b, id)
 				if err != nil {
 					continue
@@ -244,6 +293,10 @@ func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
 			out.Unresolved++
 			continue
 		}
+		if s.writerGeneration != 0 {
+			// Active Tier 1 retirement retains ownership of physical fencing.
+			continue
+		}
 		journal, err := nativeidentity.ObserveProtectedJournal(ctx, owner.Connection, b.PermitID)
 		if err != nil {
 			out.Unresolved++
@@ -259,4 +312,18 @@ func (s *Service) Cycle(ctx context.Context) (result Result, err error) {
 		s.after = ""
 	}
 	return out, nil
+}
+
+// The installed collector always settles positive lifecycle evidence within
+// its own writer generation. Legacy observation keeps its existing API.
+func (s *Service) recordExactJob(ctx context.Context, permit string, observation demandrepair.JobLifecycleObservation, checkWriter func(context.Context) error) error {
+	if checkWriter != nil {
+		if err := checkWriter(ctx); err != nil {
+			return err
+		}
+	}
+	if s.writerGeneration != 0 {
+		return s.store.RecordTier1NativeJob(ctx, s.writerGeneration, permit, observation)
+	}
+	return s.store.RecordNativeJob(ctx, permit, observation)
 }

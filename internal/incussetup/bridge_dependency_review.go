@@ -17,10 +17,11 @@ const (
 // BridgeDependencyReview is an opaque local preview lease. It is not an
 // approval, an application plan, or evidence of any package state or operation.
 type BridgeDependencyReview struct {
-	host   BridgeDependencyReviewHost
-	input  VerifiedBridgeDependencyInput
-	start  time.Time
-	expiry time.Time
+	host            BridgeDependencyReviewHost
+	input           VerifiedBridgeDependencyInput
+	start           time.Time
+	expiry          time.Time
+	archiveVerified bool
 }
 
 // BridgeDependencyReviewHost identifies the authenticated inspection, not the
@@ -39,6 +40,7 @@ type BridgeDependencyReviewPreview struct {
 	Status                         string                     `json:"status"`
 	Applied                        bool                       `json:"applied"`
 	PackageStateInspectionRequired bool                       `json:"package_state_inspection_required"`
+	ArchiveVerified                bool                       `json:"archive_verified,omitempty"`
 	ObservedAt                     time.Time                  `json:"observed_at"`
 	ExpiresAt                      time.Time                  `json:"expires_at"`
 	RemainingMilliseconds          int64                      `json:"remaining_ms"`
@@ -188,6 +190,7 @@ func (r BridgeDependencyReview) previewAt(now time.Time) (BridgeDependencyReview
 		RemainingMilliseconds: remaining,
 		Status:                "verified_candidate_pending_package_state", Applied: false,
 		PackageStateInspectionRequired: true, ObservedAt: r.start.UTC(), ExpiresAt: r.expiry.UTC(),
-		InputSHA256: r.input.DocumentSHA256(), Package: r.input.Package(), Host: r.host,
+		ArchiveVerified: r.archiveVerified,
+		InputSHA256:     r.input.DocumentSHA256(), Package: r.input.Package(), Host: r.host,
 	}, true
 }

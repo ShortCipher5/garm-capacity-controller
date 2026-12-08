@@ -155,11 +155,9 @@ type StockDeleteCurrentRead func(context.Context, StockProviderAuthority, stockh
 // holds. An affirmative match is still not DELETE authority, fencing against a
 // later change, job quiescence or permission to free capacity.
 //
-// The durable subject's Generation stays empty: the protected CREATE evidence
-// chain does not yet retain an independently authenticated physical
-// incarnation marker, so every DELETE identity check holds today. The empty
-// field is missing evidence, never a wildcard; the protected native owner
-// evidence producer owns that marker.
+// The durable generation is taken only from the atomically confirmed
+// v2 CREATE lineage. The independently authenticated current reader still
+// needs separate qualification and is not installed by this join.
 func (s *SQLiteStore) StockDeleteBindingRead(current StockDeleteCurrentRead) StockDeleteIdentityRead {
 	return func(ctx context.Context, authority StockProviderAuthority, handle stockhandle.Handle) (StockDeleteHandleObservation, error) {
 		if s == nil || current == nil {
@@ -167,16 +165,16 @@ func (s *SQLiteStore) StockDeleteBindingRead(current StockDeleteCurrentRead) Sto
 		}
 		var out StockDeleteHandleObservation
 		err := s.readTransaction(ctx, func(tx *sql.Tx) error {
-			if requireOfflineBroker(tx) != nil || !preparedOfflineStockDispatch(tx) {
+			if s.requireBrokerAuthority(tx) != nil || !s.preparedStockDispatchForStore(tx) {
 				return ErrStockDeleteIdentity
 			}
 			config, ready, epoch, _, err := sqliteMetadata(tx)
 			if err != nil || !ready || epoch == int64(1<<63-1) || !sqliteObservationsFresh(config, s.now()) {
 				return ErrStockDeleteIdentity
 			}
-			record, err := stockCreateHandleRecord(tx, authority, handle)
-			if err != nil {
-				return err
+			record, identity, err := confirmedOfflineStockCreateLineage(tx, authority, handle)
+			if err != nil || !routeUUID(identity.Record.Generation) {
+				return ErrStockDeleteIdentity
 			}
 			disposition, err := stockDeleteFenceDisposition(tx, record)
 			if err != nil {
@@ -191,7 +189,7 @@ func (s *SQLiteStore) StockDeleteBindingRead(current StockDeleteCurrentRead) Sto
 				DurableOriginal: StockDeleteReadSubject{
 					Authority: record.Authority, PermitID: record.PermitID, RequestKey: record.RequestKey,
 					Host: record.Host, HostBindingSequence: record.HostBindingSequence, DomainID: record.DomainID,
-					NativeName: record.NativeName, ResourceID: record.ResourceID,
+					NativeName: record.NativeName, ResourceID: record.ResourceID, Generation: identity.Record.Generation,
 					CreateOperationID: record.CreateOperationID, StartOperationID: record.StartOperationID,
 					StockInstanceID: record.StockInstanceID, StockSourceIdentity: record.StockSourceIdentity,
 				},

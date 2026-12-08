@@ -54,6 +54,9 @@ type nativeJobRetirementFollowUp struct {
 	afterReopen             func(*testing.T, *SQLiteStore)
 	confirmOriginal         func(*testing.T, *SQLiteStore, StockProviderAuthority, DispatchPermit, DispatchReceipt)
 	dispatchOriginalOnly    func(*testing.T, *SQLiteStore, ExecutionPlan, HostBinding, StockProviderAuthority, func(context.Context, DispatchPermit) (DispatchReceipt, error))
+	afterIdentity           func(*testing.T, nativeFixture, *SQLiteStore, NativeOperationClaim, NativeOperationClaim, NativeExecutionEnvelope, nativeidentity.IdentityObservation)
+	afterRetirement         func(*testing.T, nativeFixture, *SQLiteStore, StockProviderAuthority, string)
+	skipIdentity            bool
 }
 
 func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, observe func(*testing.T, *SQLiteStore, StockProviderAuthority, DispatchPermit), followUp ...nativeJobRetirementFollowUp) {
@@ -67,7 +70,10 @@ func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, obs
 	files := map[string]string{"bin/Runner.Listener": strings.Repeat("1", 64), "bin/Runner.Listener.dll": strings.Repeat("2", 64)}
 	raw, _ := json.Marshal(files)
 	image := protectedboot.ImageDescriptor{InitSHA256: strings.Repeat("3", 64), LauncherSHA256: strings.Repeat("3", 64), BundleDigest: protectedboot.Hash(raw), RunnerRelease: "2.321.0", UID: 1001, GID: 1001, Files: files}
-	f, profileRequest, _, policies := poolProfileFixture(t, image)
+	// This fixture exercises the lifecycle across multiple TLS rounds and
+	// SQLite backups. Keep its inventory current under the race runner. The
+	// individual job evidence deadlines and restored-lineage checks stay real.
+	f, profileRequest, _, policies := poolProfileFixtureWithInventoryAge(t, 5*time.Minute, image)
 	s := f.store
 	policy := policies[f.binding.Sequence]
 	var endpoint string
@@ -249,6 +255,15 @@ func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, obs
 		for _, outcome := range []string{"accepted", "succeeded"} {
 			if e = s.RecordNativeOperation(ctx, nativeStepReceipt(t, f, start, env, outcome, nativeStartOp, nativeResource)); e != nil {
 				t.Fatal(e)
+			}
+		}
+		if !assertions.skipIdentity {
+			identity := nativeStepIdentity(t, f, create, start, env, nativeCreateOp, nativeStartOp, nativeResource)
+			if e = s.RecordNativeIdentity(ctx, identity); e != nil {
+				t.Fatal(e)
+			}
+			if assertions.afterIdentity != nil {
+				assertions.afterIdentity(t, f, s, create, start, env, identity)
 			}
 		}
 		started = start.ClaimedAt
@@ -445,6 +460,9 @@ func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, obs
 	if sqliteSnapshot(t, s).Allocated.Global.Runners != 1 {
 		t.Fatal("job completion released capacity")
 	}
+	if assertions.afterRetirement != nil {
+		assertions.afterRetirement(t, f, s, authority, permit)
+	}
 	path := s.path
 	s.Close()
 	reopened, e := OpenSQLite(path, Config{})
@@ -463,6 +481,10 @@ func nativeJobAuthenticBindingTerminalReplayAndChargeRetention(t *testing.T, obs
 	}
 	if _, e = reopened.LookupNativeRootFence(ctx, permit); e != nil {
 		t.Fatal("fence lost on reopen", e)
+	}
+	o, e = github.ObserveExactJob(ctx, repo, 91)
+	if e != nil {
+		t.Fatal("fresh exact job after reopen", e)
 	}
 	if e = reopened.RecordNativeJob(ctx, permit, o); e != nil {
 		t.Fatal("restart retry", e)

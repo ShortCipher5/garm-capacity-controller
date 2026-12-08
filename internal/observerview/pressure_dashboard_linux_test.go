@@ -29,7 +29,7 @@ func TestPressureDashboardUsesFixedHostInventoryWithoutPolling(t *testing.T) {
 	ctx := context.Background()
 	rows := d.Snapshot(ctx)
 	if len(rows) != 2 || rows[0].Host != "alpha" || rows[0].Status != "unavailable" ||
-		rows[0].Readings != nil || rows[1].Host != "reviewed" || rows[1].Status != "current" ||
+		rows[0].Stage != pressureSourceNotConfigured || rows[0].Readings != nil || rows[1].Host != "reviewed" || rows[1].Status != "current" ||
 		rows[1].LastObservedAt == nil || rows[1].SampleExpiresAt == nil {
 		t.Fatalf("wrong host-bounded projection: %+v", rows)
 	}

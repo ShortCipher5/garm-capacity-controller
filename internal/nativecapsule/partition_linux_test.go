@@ -52,3 +52,22 @@ func TestPartitionCloseIsTerminalAcrossCopies(t *testing.T) {
 		t.Fatal("closed partition revived")
 	}
 }
+
+func TestPartitionCallerCancellationDoesNotPoisonReadback(t *testing.T) {
+	for _, drift := range []bool{false, true} {
+		p := &birthPartition{}
+		ctx, cancel := context.WithCancel(context.Background())
+		if p.recheckWith(ctx, func() error {
+			cancel()
+			if drift {
+				return ErrCapsule
+			}
+			return nil
+		}) == nil {
+			t.Fatal("canceled caller resolved the partition guard")
+		}
+		if err := p.recheckWith(context.Background(), func() error { return nil }); (err != nil) != drift {
+			t.Fatal("original partition did not retain only genuine drift", err, drift)
+		}
+	}
+}

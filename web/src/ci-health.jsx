@@ -1,11 +1,11 @@
 import React, {useEffect, useId, useRef, useState} from "react";
-import {ciAttemptKey, ciHealthExpiry, ciHealthLease, ciHealthLeaseRemaining, ciHistoryLease, ciUsageLease, ciUsageExpiry, ciJobKey, ciStepKey, qualifiedCIJobURL, qualifiedCIRunURL, validateCIHealthSnapshot} from "./ci-health-client.js";
+import {ciAttemptKey, ciHealthExpiry, ciHealthLease, ciHealthLeaseRemaining, ciHistoryLease, ciRetainedUsageLease, ciUsageLease, ciUsageExpiry, ciJobKey, ciStepKey, qualifiedCIJobURL, qualifiedCIRunURL, validateCIHealthSnapshot} from "./ci-health-client.js";
 import {ciHealthWorkflowCounts, ciWorkflowKey} from "./ci-health-counts.js";
 import {observedActiveJobs} from "./ci-health-active-jobs.js";
 import {longestObservedSteps} from "./ci-health-longest-steps.js";
 import {focusCIJob, focusCIStep} from "./ci-health-step-navigation.js";
 import {CIHealthHistory} from "./ci-health-history.jsx";
-import {ciByteText, ciUsageCoverage, ciUsageDiskView, ciUsageReasonText, ciUsageStateLabel} from "./ci-health-usage.js";
+import {ResourceUsage} from "./ci-health-resource-usage.jsx";
 
 const statuses = {queued: "Queued", running: "Running", completed: "Completed", skipped: "Skipped", unknown: "Unknown"};
 const results = {success: "Success", failure: "Failure", cancelled: "Cancelled", timed_out: "Timed out", other_terminal: "Other terminal result"};
@@ -72,52 +72,6 @@ function StepRows({attempt, job, stepId}) {
       </table>
     </div>
   );
-}
-function DiskCounter({label, counter, windowNs}) {
-  return <div><dt>{label}</dt><dd>
-    {ciByteText(counter.bytes)}
-    {counter.covered !== null
-      ? <> over {ciUsageCoverage(counter.covered, windowNs) ?? "unknown"} of the job window{counter.complete === false ? " (partial coverage)" : ""}</>
-      : <> (coverage not recorded for this counter)</>}
-  </dd></div>;
-}
-function DiskUsage({disk, windowNs}) {
-  const view = ciUsageDiskView(disk);
-  if (view.state !== "verified") {
-    return <div><dt>Disk</dt><dd>{ciUsageReasonText(view.reason)}</dd></div>;
-  }
-  return <>
-    {view.read && <DiskCounter label="Disk read" counter={view.read} windowNs={windowNs} />}
-    {view.write && <DiskCounter label="Disk written" counter={view.write} windowNs={windowNs} />}
-    {view.used && <div><dt>Disk used</dt><dd>
-      sampled peak {ciByteText(view.used.peak)}
-      {view.used.samples !== null && <> across {view.used.samples} gauge sample{view.used.samples === 1 ? "" : "s"}</>}
-      {view.used.peakAt && <>, peak reached {view.used.peakAt}</>}
-      {view.used.latestAt && <>, last gauge sample {view.used.latestAt}</>}
-      {" "}(point-in-time gauge, not interval coverage)
-    </dd></div>}
-  </>;
-}
-function ResourceUsage({usage}) {
-  const measured = usage.measured;
-  return <div>
-    <dt>Resource usage</dt>
-    <dd>
-      <span className="pill">{ciUsageStateLabel(usage.state)}</span>
-      {" "}
-      <span className="muted">
-        {usage.state === "verified" || usage.state === "partial"
-          ? "Independently attributed to this exact attempt and job."
-          : ciUsageReasonText(usage.reason)}
-      </span>
-      {measured && <dl className="ci-health-facts">
-        <div><dt>Samples</dt><dd>{measured.samples}</dd></div>
-        {measured.cpu && <div><dt>CPU</dt><dd>average {measured.cpu.average_millicpu} mCPU, interval peak {measured.cpu.peak_interval_millicpu} mCPU over {ciUsageCoverage(measured.cpu.covered_ns, measured.window_ns)} of the job window{measured.cpu.complete ? "" : " (partial coverage)"}</dd></div>}
-        {measured.ram && <div><dt>RAM</dt><dd>time-weighted mean {measured.ram.mean_bytes !== undefined ? <>{ciByteText(measured.ram.mean_bytes)} over {ciUsageCoverage(measured.ram.covered_ns, measured.window_ns)} of the job window</> : "unknown"}, sampled peak {measured.ram.sample_peak_bytes !== undefined ? ciByteText(measured.ram.sample_peak_bytes) : "unknown"}</dd></div>}
-        <DiskUsage disk={measured.disk} windowNs={measured.window_ns} />
-      </dl>}
-    </dd>
-  </div>;
 }
 function JobRow({attempt, job, jobId, stepId, openJob, showUsage}) {
   const skip = job.status === "skipped";
@@ -311,7 +265,7 @@ function RetainedWorkflowCoverage({groups, history}) {
   </>;
 }
 
-export function CIHealthTiming({snapshot, now = Date.now(), canNavigate, showHistory = false, showUsage = false, openJob, openRun}) {
+export function CIHealthTiming({snapshot, now = Date.now(), canNavigate, showHistory = false, showUsage = false, showRetainedUsage = false, openJob, openRun}) {
   const prefix = useId();
   const root = useRef(null);
   const groups = ciHealthWorkflowCounts(snapshot, now);
@@ -323,6 +277,8 @@ export function CIHealthTiming({snapshot, now = Date.now(), canNavigate, showHis
   const historyVisible = showHistory && historyDeadline !== null && historyDeadline > now;
   const usageDeadline = ciUsageExpiry(snapshot);
   const usageVisible = showUsage && usageDeadline !== null && now < usageDeadline;
+  const retainedUsage = historyVisible && showRetainedUsage && Date.parse(snapshot.retained_usage?.expires_at) > now
+    ? validateCIHealthSnapshot(snapshot).retained_usage : null;
   const active = attempts.filter(activeAttempt);
   const other = attempts.filter((a) => !activeAttempt(a));
   const jobId = (key) => prefix + "-ci-job-" + key;
@@ -350,6 +306,7 @@ export function CIHealthTiming({snapshot, now = Date.now(), canNavigate, showHis
         (usageVisible && attempts.some((a) => a.jobs.some((job) => job.resource_usage))
           ? <p className="muted">Per-job resource usage below is exact attempt/job attribution with explicit unavailable, stale and partial states. It is read-only advisory evidence, never a sizing or scaling input. Missing coverage is unknown, not zero.</p>
           : usageDeadline !== null ? <p role="status" className="muted">The resource usage display period has ended. Job timing remains available.</p>
+          : retainedUsage ? <p className="muted">Current timing has no resource attachments. Retained job readings appear within each workflow’s history.</p>
           : <p className="muted">Per-job CPU, memory, and disk usage are unavailable: no documented source proves the runner's original provider allocation. Timing alone cannot show resource use.</p>)}
       {attempts.length === 0 && <p>No attempts were included in this snapshot.</p>}
       {attempts.length > 0 && <>
@@ -357,7 +314,7 @@ export function CIHealthTiming({snapshot, now = Date.now(), canNavigate, showHis
         <WorkflowCounts groups={groups} />
         {historyVisible && <>
           <RetainedWorkflowCoverage groups={groups} history={snapshot.history} />
-          <CIHealthHistory history={snapshot.history} durationText={displayDuration} />
+          <CIHealthHistory history={snapshot.history} durationText={displayDuration} retainedUsage={retainedUsage} />
         </>}
         <LongestSteps attempts={attempts} stepId={stepId} viewStep={viewStep} />
         <h3>Active attempts at observation</h3>
@@ -409,6 +366,7 @@ export function CIHealthPanel({enabled, read}) {
   const lease = current?.lease;
   const historyLease = current?.historyLease;
   const usageLease = current?.usageLease;
+  const retainedUsageLease = current?.retainedUsageLease;
   const state = current?.state ?? "idle";
 
   useEffect(() => () => {
@@ -444,6 +402,7 @@ export function CIHealthPanel({enabled, read}) {
 
   useCIEnrichmentExpiry(snapshot, "historyLease", historyLease, setView);
   useCIEnrichmentExpiry(snapshot, "usageLease", usageLease, setView);
+  useCIEnrichmentExpiry(snapshot, "retainedUsageLease", retainedUsageLease, setView);
 
   function currentView() {
     return owner.current === read && refreshGeneration.current === current?.generation &&
@@ -524,7 +483,8 @@ export function CIHealthPanel({enabled, read}) {
       }
       const historyLease = ciHistoryLease(result, wall, monotonic);
       const usageLease = ciUsageLease(result, wall, monotonic);
-      setView({owner: read, state: "observed", snapshot: result, lease, historyLease, usageLease, generation});
+      const retainedUsageLease = ciRetainedUsageLease(result, wall, monotonic);
+      setView({owner: read, state: "observed", snapshot: result, lease, historyLease, usageLease, retainedUsageLease, generation});
     } catch {
       if (request.current === controller && !controller.signal.aborted) setView({owner: read, state: "unavailable"});
     } finally {
@@ -539,7 +499,7 @@ export function CIHealthPanel({enabled, read}) {
         <h2 id="ci-health-heading">CI Health</h2>
         <button type="button" disabled={state === "loading"} onClick={refresh}>{snapshot ? "Refresh timing snapshot" : "Load timing snapshot"}</button>
       </div>
-      <p className="muted">Read-only workflow, job and step timings and outcomes. This view does not show logs, individual test results, runner utilization or sizing recommendations.</p>
+      <p className="muted">Read-only workflow, job and step timings and outcomes. Exact job resource readings appear when verified evidence is available.</p>
       <p className="muted">Loading checks the latest available observation; it does not start a GitHub collection or automatically update the view. A fresh observation may not be available between collections.</p>
       <div role="status">
         {state === "loading" && "Reading CI Health…"}
@@ -549,6 +509,7 @@ export function CIHealthPanel({enabled, read}) {
       {snapshot && ciHealthLeaseRemaining(snapshot, lease) > 0 && jobStatus && <p role="status">{jobStatus}</p>}
       {snapshot && ciHealthLeaseRemaining(snapshot, lease) > 0 && <CIHealthTiming key={current.generation} snapshot={snapshot}
         showHistory={ciHealthLeaseRemaining(snapshot, historyLease) > 0} showUsage={ciHealthLeaseRemaining(snapshot, usageLease) > 0}
+        showRetainedUsage={ciHealthLeaseRemaining(snapshot, retainedUsageLease) > 0}
         openJob={openJob} openRun={openRun} canNavigate={currentView} />}
     </section>
   );

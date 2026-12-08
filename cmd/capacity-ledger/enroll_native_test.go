@@ -22,6 +22,10 @@ import (
 )
 
 func nativeEnrollmentFixture(t *testing.T) ([]string, *admission.SQLiteStore, *nativeEnrollmentConfig, *nativeidentity.Descriptor, *atomic.Int64) {
+	return nativeEnrollmentBackendFixture(t, "")
+}
+
+func nativeEnrollmentBackendFixture(t *testing.T, backend string) ([]string, *admission.SQLiteStore, *nativeEnrollmentConfig, *nativeidentity.Descriptor, *atomic.Int64) {
 	t.Helper()
 	dir := t.TempDir()
 	os.Chmod(dir, 0700)
@@ -36,7 +40,15 @@ func nativeEnrollmentFixture(t *testing.T) ([]string, *admission.SQLiteStore, *n
 	raw, _ := json.Marshal(files)
 	image := protectedboot.ImageDescriptor{InitSHA256: strings.Repeat("3", 64), LauncherSHA256: strings.Repeat("4", 64), BundleDigest: protectedboot.Hash(raw), RunnerRelease: "2.321.0", UID: 1001, GID: 1001, Files: files}
 	spec := nativeapi.PolicySpec{Version: nativeapi.ProtectedPolicyVersion, Controller: "controller", Host: "host", DomainID: strings.Repeat("a", 64), NativeSHA256: strings.Repeat("b", 64), LauncherSHA256: strings.Repeat("c", 64), ServerVersion: nativeapi.NativeVersion, Pools: map[string]nativeapi.Pool{"pool": {Flavor: "small", Image: "runner", Fingerprint: strings.Repeat("d", 64), Type: "container", Arch: "amd64", ExpectedProfiles: []string{"runner"}, StoragePool: "storage", Bridge: "bridge", ZFSDataset: "pool/root", ProtectedImage: &image}}}
-	policy, e := nativeapi.NewPolicy(spec)
+	epoch, scope := strings.Repeat("7", 64), strings.Repeat("8", 64)
+	if backend == nativeidentity.DirStorageBackend {
+		spec.Version, spec.ServerVersion = nativeapi.GuardedDirPolicyVersion, nativeapi.GuardedDirNativeVersion
+		spec.EgressDigest = strings.Repeat("e", 64)
+		pool := spec.Pools["pool"]
+		pool.ZFSDataset = ""
+		spec.Pools["pool"] = pool
+	}
+	policy, e := enrollmentPolicy(spec)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -44,18 +56,34 @@ func nativeEnrollmentFixture(t *testing.T) ([]string, *admission.SQLiteStore, *n
 	count := &atomic.Int64{}
 	server, controller, owner := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		count.Add(1)
+		if backend == nativeidentity.DirStorageBackend {
+			w.Header().Set(nativeidentity.OwnerEpochHeader, epoch)
+			w.Header().Set(nativeidentity.OwnerEpochScopeHeader, scope)
+			if r.URL.Path == nativeidentity.OwnerEpochPath {
+				_ = json.NewEncoder(w).Encode(nativeidentity.OwnerEpochRecord{
+					Version: nativeidentity.OwnerEpochVersion, DomainID: d.DomainID, PolicyDigest: d.PolicyDigest,
+					OwnerClientLeaf: d.OwnerClientLeaf, OwnerServerLeaf: d.OwnerServerLeaf, Incarnation: epoch, ScopeSHA256: scope,
+					Challenge: r.Header.Get(nativeidentity.OwnerEpochChallengeHeader), NativeServerKey: d.NativeServerKey,
+					NativeOrigin: d.NativeOrigin, NativeScope: d.NativeScope, NativeServerName: d.NativeServerName, NativeServerVersion: d.NativeServerVersion,
+				})
+				return
+			}
+		}
 		if r.URL.Path != nativeidentity.Path {
 			http.NotFound(w, r)
 			return
 		}
 		json.NewEncoder(w).Encode(d)
 	}))
-	d = nativeidentity.Descriptor{DomainID: spec.DomainID, PolicyDigest: policy.Digest(), OwnerClientLeaf: nativeidentity.Fingerprint(owner.Certificates[0].Certificate[0]), OwnerServerLeaf: nativeidentity.Fingerprint(server.TLS.Certificates[0].Certificate[0]), NativeServerKey: strings.Repeat("5", 64), NativeOrigin: nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + spec.DomainID)), NativeScope: nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + spec.DomainID + "\x00default")), NativeServerName: "fixture-native", NativeServerVersion: nativeapi.NativeVersion}
+	d = nativeidentity.Descriptor{DomainID: spec.DomainID, PolicyDigest: policy.Digest(), OwnerClientLeaf: nativeidentity.Fingerprint(owner.Certificates[0].Certificate[0]), OwnerServerLeaf: nativeidentity.Fingerprint(server.TLS.Certificates[0].Certificate[0]), NativeServerKey: strings.Repeat("5", 64), NativeOrigin: nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + spec.DomainID)), NativeScope: nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + spec.DomainID + "\x00default")), NativeServerName: "fixture-native", NativeServerVersion: spec.ServerVersion}
 	key, e := x509.MarshalPKCS8PrivateKey(controller.Certificates[0].PrivateKey)
 	if e != nil {
 		t.Fatal(e)
 	}
 	cfg := &nativeEnrollmentConfig{Owners: []nativeEnrollmentOwner{{Endpoint: server.URL, OwnerClientLeaf: d.OwnerClientLeaf, OwnerServerLeaf: d.OwnerServerLeaf, Policy: spec, TLS: securefiles.TLSFiles{CA: write("ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: controller.Certificates[0].Certificate[1]})), Certificate: write("client.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: controller.Certificates[0].Certificate[0]})), Key: write("client.key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))}}}}
+	if backend == nativeidentity.DirStorageBackend {
+		cfg.Owners[0].ExpectedOwnerEpoch, cfg.Owners[0].ExpectedOwnerScope, cfg.Owners[0].ExpectedNativeKey = epoch, scope, d.NativeServerKey
+	}
 	b, _ := json.Marshal(cfg)
 	config := write("owners.json", b)
 	database, identity := filepath.Join(dir, "ledger.db"), filepath.Join(dir, "identity")
@@ -70,6 +98,31 @@ func nativeEnrollmentFixture(t *testing.T) ([]string, *admission.SQLiteStore, *n
 	}
 	t.Cleanup(func() { store.Close() })
 	return []string{"enroll-native", "--source", database, "--identity-file", identity, "--config", config}, store, cfg, &d, count
+}
+
+func TestNativeEnrollmentCLIRequiresPinnedGuardedDirOwner(t *testing.T) {
+	args, store, cfg, descriptor, calls := nativeEnrollmentBackendFixture(t, nativeidentity.DirStorageBackend)
+	initial := append(append([]string{}, args...), "--bind-initial-hosts")
+	var out, diagnostic bytes.Buffer
+	if code := run(t.Context(), initial, &out, &diagnostic); code != 0 || calls.Load() != 2 {
+		t.Fatalf("exact pinned dir owner was rejected: %s", diagnostic.String())
+	}
+	binding, err := store.LookupHostBinding(t.Context(), "host")
+	if err != nil || binding.ServerVersion != nativeidentity.DirIncusVersion || binding.ServerKeyFingerprint != descriptor.NativeServerKey {
+		t.Fatalf("wrong guarded dir host binding: %+v, %v", binding, err)
+	}
+	cfg.Owners[0].ExpectedOwnerEpoch = strings.Repeat("a", 64)
+	raw, err := json.Marshal(cfg)
+	if err != nil || os.WriteFile(args[len(args)-1], raw, 0600) != nil {
+		t.Fatal("write replacement pin")
+	}
+	if code := run(t.Context(), args, &out, &diagnostic); code == 0 {
+		t.Fatal("replacement owner epoch was accepted")
+	}
+	snap, err := store.ReadSnapshot(t.Context())
+	if err != nil || snap.Ready || snap.Allocated.Global != (admission.Resources{}) || snap.HostBindings["host"] != binding {
+		t.Fatalf("read-only owner check enabled placement or changed the binding: %+v, %v", snap, err)
+	}
 }
 func TestNativeEnrollmentCLIActualPinnedFreshHostAndReplay(t *testing.T) {
 	args, s, _, descriptor, count := nativeEnrollmentFixture(t)

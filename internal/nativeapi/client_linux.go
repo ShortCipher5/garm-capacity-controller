@@ -174,6 +174,10 @@ func parseIdentityDriver(raw []byte, domain string, now time.Time, expectedDrive
 	if expectedDriver != "7.0.1" && expectedDriver != "7.0.0" {
 		return Identity{}, ErrNative
 	}
+	return parsePinnedIncusIdentity(raw, domain, now, NativeVersion, expectedDriver, "default")
+}
+
+func parsePinnedIncusIdentity(raw []byte, domain string, now time.Time, expectedVersion, expectedDriver, project string) (Identity, error) {
 	if !hash(domain) || now.IsZero() {
 		return Identity{}, ErrNative
 	}
@@ -231,7 +235,7 @@ func parseIdentityDriver(raw []byte, domain string, now time.Time, expectedDrive
 		return Identity{}, ErrNative
 	}
 	version, err := field[string](env, "server_version")
-	if err != nil || version != NativeVersion {
+	if err != nil || version != expectedVersion {
 		return Identity{}, ErrNative
 	}
 	// Container-only runtime: never accept an unpinned or additional driver.
@@ -262,6 +266,6 @@ func parseIdentityDriver(raw []byte, domain string, now time.Time, expectedDrive
 	}
 	key := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
 	origin := sha256.Sum256([]byte("garm-owned-domain/v1\x00" + domain))
-	scope := sha256.Sum256([]byte("garm-owned-domain/v1\x00" + domain + "\x00default"))
+	scope := sha256.Sum256([]byte("garm-owned-domain/v1\x00" + domain + "\x00" + project))
 	return Identity{domain: domain, key: fmt.Sprintf("%x", key), origin: fmt.Sprintf("%x", origin), scope: fmt.Sprintf("%x", scope), server: server, version: version, observed: now}, nil
 }

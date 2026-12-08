@@ -35,6 +35,7 @@ const bridgeRepo = "22222222-2222-4222-8222-222222222222"
 const bridgeCreateOp = "11111111-1111-4111-8111-111111111111"
 const bridgeStartOp = "22222222-2222-4222-8222-222222222222"
 const bridgeResource = "33333333-3333-4333-8333-333333333333"
+const bridgeGeneration = "44444444-4444-4444-8444-444444444444"
 
 type nativeBridgeOwner struct {
 	beforeQuota func()
@@ -156,6 +157,26 @@ func (o *nativeBridgeOwner) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(201)
 		json.NewEncoder(w).Encode(map[string]string{"start_step_claim_id": claim.ID})
+		return
+	}
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/native/identities/") {
+		id := strings.TrimPrefix(r.URL.Path, "/v1/native/identities/")
+		if o.start.ID == "" || id != o.start.ID {
+			w.WriteHeader(404)
+			return
+		}
+		generation := bridgeGeneration
+		resource := bridgeResource
+		if o.mode == "identity-drift" {
+			// A same-name replacement claims the START: the incarnation in the
+			// identity evidence is not the one the START receipt confirmed.
+			resource = bridgeStartOp
+		}
+		if o.mode == "identity-missing" {
+			w.WriteHeader(409)
+			return
+		}
+		json.NewEncoder(w).Encode(nativeidentity.IdentityRecord{PermitID: o.parent.Envelope.PermitID, EnvelopeDigest: o.parent.EnvelopeDigest, ParentClaimID: o.parent.ClaimID, DomainID: o.parent.Envelope.DomainID, PolicyDigest: o.parent.Envelope.PolicyDigest, NativeName: o.parent.Envelope.NativeName, CreateStepClaimID: o.create.ID, CreateOperationID: bridgeCreateOp, StartStepClaimID: o.start.ID, StartOperationID: bridgeStartOp, ResourceID: resource, Generation: generation, DatasetGUID: "1234"})
 		return
 	}
 	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/native/operations/") {
@@ -302,7 +323,7 @@ func nativeBridgeSetup(t *testing.T, mode string) nativeBridgeFixture {
 }
 
 func TestNativeStockBridgeUsesActualSourceAndCanonicalCoordinator(t *testing.T) {
-	for _, mode := range []string{"", "binding-drift", "create-drop", "source-pool", "source-agent"} {
+	for _, mode := range []string{"", "binding-drift", "create-drop", "source-pool", "source-agent", "identity-drift", "identity-missing"} {
 		t.Run(mode, func(t *testing.T) {
 			f := nativeBridgeSetup(t, mode)
 			var sourceReads atomic.Int32
@@ -427,6 +448,12 @@ func TestNativeStockBridgeUsesActualSourceAndCanonicalCoordinator(t *testing.T) 
 				if err != nil || record.PermitID != permit || record.ResourceID != bridgeResource || record.NativeName != b.Name ||
 					record.StockInstanceID != "99999999-9999-4999-8999-999999999999" || record.StockSourceIdentity != observed.SourceIdentity() {
 					t.Fatal("committed binding is not the original GARM row and incarnation", record, err)
+				}
+				receipt, err := f.s.LookupStockIdentityReceipt(context.Background(), f.auth, original)
+				if err != nil || receipt.Handle != original || receipt.Record.ResourceID != bridgeResource ||
+					receipt.Record.Generation != bridgeGeneration || receipt.Record.CreateOperationID != bridgeCreateOp ||
+					receipt.Record.StartOperationID != bridgeStartOp || receipt.Record.PermitID != permit {
+					t.Fatal("versioned identity receipt is not the committed incarnation evidence", receipt, err)
 				}
 				// A repeated identical command is a safe refusal, never a live
 				// Running claim from history and never another CREATE: stock

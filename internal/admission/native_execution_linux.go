@@ -24,6 +24,25 @@ type NativeOwnerAuthority struct {
 	expires time.Time
 }
 
+// requireCurrentTier1NativeClaim is an in-transaction check on the v33 writer
+// claim issuance path. It orders this claim against local authority fencing or
+// handover, without changing any legacy/offline entitlement checks. It does
+// not revoke previously issued claims, fence the physical Incus dispatch, or
+// detect a ledger restored from older bytes.
+func (s *SQLiteStore) requireCurrentTier1NativeClaim(tx *sql.Tx, owner NativeOwnerAuthority) error {
+	if !s.ActiveTier1WriterBound() {
+		return nil
+	}
+	act, _, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
+	if err != nil {
+		return err
+	}
+	if !s.now().Before(owner.expires) || !tier1RoleAuthorized(act, Tier1RoleOwner, owner.leaf) {
+		return ErrTier1WriterAuthority
+	}
+	return nil
+}
+
 func AuthenticateNativeOwner(state *tls.ConnectionState) (NativeOwnerAuthority, error) {
 	if state == nil || state.Version < tls.VersionTLS13 || !state.HandshakeComplete || len(state.PeerCertificates) == 0 || len(state.VerifiedChains) == 0 {
 		return NativeOwnerAuthority{}, ErrNativeExecution
@@ -340,6 +359,9 @@ func (s *SQLiteStore) ConsumeNativeExecution(ctx context.Context, authority Nati
 		return result, ErrNativeExecution
 	}
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := s.requireCurrentTier1NativeClaim(tx, authority); err != nil {
+			return err
+		}
 		envelope, digest, e := nativeEnvelopeRecord(tx, permitID)
 		if e != nil || digest != envelopeDigest {
 			return ErrNativeExecution
