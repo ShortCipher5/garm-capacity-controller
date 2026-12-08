@@ -106,6 +106,8 @@ func (h *Handler) servePolicy(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusUnprocessableEntity, "host placement prerequisites are unavailable; refresh backend and placement status")
 	case errors.Is(err, admission.ErrHostDraftRemoval):
 		fail(http.StatusUnprocessableEntity, "server draft removal refused; inspect enrollment and retained state")
+	case errors.Is(err, admission.ErrPoolDetachBlocked):
+		fail(http.StatusUnprocessableEntity, "host detach requires a paused host, another pool member, and no retained charges or immutable route binding")
 	case errors.Is(err, admission.ErrHostDecommissionBlocked):
 		fail(http.StatusUnprocessableEntity, "server decommission blocked; ensure server is paused or draining with zero active runners, charges, inventory, or pool/group links")
 	case errors.Is(err, admission.ErrDenied):

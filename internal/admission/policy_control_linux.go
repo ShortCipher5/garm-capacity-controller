@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -15,6 +16,7 @@ import (
 var ErrPolicyConflict = errors.New("policy changed; refresh before retrying")
 var ErrHostActivation = errors.New("host placement prerequisites are unavailable")
 var ErrHostDraftRemoval = errors.New("disabled server draft still has a binding or retained state")
+var ErrPoolDetachBlocked = errors.New("pool host detach requires stopped, uncharged capacity with no immutable route binding")
 var ErrHostDecommissionBlocked = errors.New("server decommission blocked by active runners, charges, links, or mode")
 
 // PolicyChange edits existing ledger policy, operator host metadata, and safe
@@ -24,6 +26,7 @@ type PolicyChange struct {
 	Revision     string        `json:"revision"`
 	Action       string        `json:"action"`
 	Target       string        `json:"target"`
+	Host         string        `json:"host,omitempty"`
 	Budget       *Resources    `json:"budget,omitempty"`
 	CPUCapMillis *int64        `json:"cpu_cap_millis,omitempty"`
 	Mode         string        `json:"mode,omitempty"`
@@ -85,6 +88,9 @@ func (s *SQLiteStore) ApplyAdminPolicyChange(ctx context.Context, change PolicyC
 }
 
 func (s *SQLiteStore) applyPolicyChange(ctx context.Context, change PolicyChange, managed, provisioning bool) error {
+	if change.Action != "pool_detach_host" && change.Host != "" {
+		return ErrDenied
+	}
 	if len(change.Revision) != 64 || !validAdminText(change.Reason, 256) || len(change.Target) > 256 || (change.Target != "" && !validAdminText(change.Target, 256)) {
 		return ErrDenied
 	}
@@ -179,6 +185,24 @@ func (s *SQLiteStore) applyPolicyChange(ctx context.Context, change PolicyChange
 			if err := sqliteAudit(tx, "host_draft_removed", change.Target, s.now()); err != nil {
 				return err
 			}
+		case "pool_detach_host":
+			if !managed || !validHostID(change.Host) || change.Mode != "" || change.Budget != nil || change.CPUCapMillis != nil || change.Metadata != nil {
+				return ErrDenied
+			}
+			pool, ok := config.Pools[change.Target]
+			host, enrolled := config.Hosts[change.Host]
+			if !ok || !enrolled || !slices.Contains(pool.Hosts, change.Host) {
+				return ErrDenied
+			}
+			if len(pool.Hosts) == 1 || (host.Mode != "disabled" && host.Mode != "draining") {
+				return ErrPoolDetachBlocked
+			}
+			if err := checkPoolHostDetach(ctx, tx, change.Target, change.Host); err != nil {
+				return err
+			}
+			old = pool.Hosts
+			pool.Hosts = slices.DeleteFunc(slices.Clone(pool.Hosts), func(host string) bool { return host == change.Host })
+			config.Pools[change.Target] = pool
 		case "pool_budget":
 			pool, ok := config.Pools[change.Target]
 			if !ok || change.Mode != "" || change.Budget == nil || change.CPUCapMillis != nil || change.Metadata != nil {
@@ -282,6 +306,38 @@ func checkHostDraftRemoval(tx *sql.Tx, id string) error {
 	}
 	if !discovery || retained {
 		return ErrHostDraftRemoval
+	}
+	return nil
+}
+
+func checkPoolHostDetach(ctx context.Context, tx *sql.Tx, pool, host string) error {
+	var held bool
+	if err := tx.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM reservations r LEFT JOIN releases x USING(request_key) WHERE r.pool=? AND r.host=? AND x.request_key IS NULL) OR
+		EXISTS(SELECT 1 FROM inventory WHERE host=? AND pool=?) OR
+		EXISTS(SELECT 1 FROM pool_routes WHERE pool_id=?)`, pool, host, host, pool, pool).Scan(&held); err != nil {
+		return err
+	}
+	if held {
+		return ErrPoolDetachBlocked
+	}
+	profiles, err := sqliteBrokerPoolProfiles(tx)
+	if err != nil {
+		return err
+	}
+	for _, domain := range profiles[pool].Domains {
+		if domain.Host == host {
+			return ErrPoolDetachBlocked
+		}
+	}
+	grants, err := sqliteBrokerGrants(tx)
+	if err != nil {
+		return err
+	}
+	for _, grant := range grants {
+		if grant.State == "unused" && grant.Spec.Host == host && grant.Spec.Authority.PoolID == pool {
+			return ErrPoolDetachBlocked
+		}
 	}
 	return nil
 }

@@ -899,6 +899,9 @@ export async function applyPolicyChange(token, change, { signal, fetcher = globa
   if (response.status === 401) throw new Error("Management token rejected. The read token cannot authorize changes.");
   if (response.status === 400) throw new Error("Policy change rejected. No change was applied.");
   if (response.status === 422) {
+    if (change.action === "pool_detach_host") {
+      throw new Error("The pool host cannot be detached. Check remaining membership, retained charges and native route bindings.");
+    }
     throw new Error(change.action === "host_draft_remove"
       ? "Server draft removal refused. Inspect enrollment and retained state."
       : change.action === "host_decommission"
