@@ -280,7 +280,10 @@ test("discovery-only Garm snapshot shows summaries and removes a pending edit re
   // Real collection discovery adds only display search/filter, not editing.
   await expect(section.locator("input")).toHaveCount(1);
   await expect(section.getByLabel("Search pools inventory", { exact: true })).toHaveAttribute("type", "search");
-  await expect(section.locator("select")).toHaveCount(2);
+  const lifecycle = section.getByRole("region", { name: "Repository lifecycle and safe removal" });
+  await expect(lifecycle.getByRole("combobox", { name: "Repository", exact: true })).toBeVisible();
+  await expect(lifecycle.getByRole("button", { name: "Inspect repository lifecycle" })).toBeEnabled();
+  await expect(section.locator("select")).toHaveCount(3);
   await expect(section.getByLabel("Filter pools provider", { exact: true })).toBeVisible();
   await expect(section.getByLabel("Existing entity", { exact: true })).toBeDisabled();
   await expect(section.getByRole("button", { name: "View existing pools" })).toBeDisabled();
@@ -291,7 +294,8 @@ test("discovery-only Garm snapshot shows summaries and removes a pending edit re
   // Real collection discovery adds only display search/filter, not editing.
   await expect(section.locator("input")).toHaveCount(1);
   await expect(section.getByLabel("Search pools inventory", { exact: true })).toHaveAttribute("type", "search");
-  await expect(section.locator("select")).toHaveCount(2);
+  await expect(lifecycle.getByRole("combobox", { name: "Repository", exact: true })).toBeVisible();
+  await expect(section.locator("select")).toHaveCount(3);
   await expect(section.getByLabel("Filter pools provider", { exact: true })).toBeVisible();
   await expect(section.getByLabel("Existing entity", { exact: true })).toBeDisabled();
   await expect(section.getByRole("button", { name: "View existing pools" })).toBeDisabled();
