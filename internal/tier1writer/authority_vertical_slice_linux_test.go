@@ -133,6 +133,8 @@ type activeWriterFixture struct {
 	lifecycleOwner            jobobserver.Owner
 	ownerClaimsReplacement    atomic.Bool
 	poolAClaimsSiblingRepo    atomic.Bool
+	dirStockSource            stockidentity.Configuration
+	dirImage                  protectedboot.ImageDescriptor
 }
 
 func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
@@ -319,6 +321,21 @@ func setupActiveTier1BackendFixture(t *testing.T, backend string) *activeWriterF
 		w.Header().Set(managedsource.SourceHeader, strings.Repeat("1", 64))
 		w.Header().Set(managedsource.ControllerHeader, f.controllerID)
 		switch r.URL.Path {
+		case "/api/v1/instances":
+			if backend == nativeidentity.DirStorageBackend {
+				_ = json.NewEncoder(w).Encode([]map[string]any{{
+					"id": "33333333-3333-4333-8333-333333333333", "name": "runner-original", "pool_id": f.poolA,
+					"provider_name": "stock", "agent_id": 123, "status": "creating", "runner_status": "pending",
+				}})
+				return
+			}
+			w.WriteHeader(404)
+		case "/v1/managed/metadata/" + f.poolA + "/runner-original/runner":
+			_, _ = io.WriteString(w, `{"agentId":123,"agentName":"runner-original","gitHubUrl":"https://github.example/example/repo","ephemeral":true,"workFolder":"_work","disableUpdate":true}`)
+		case "/v1/managed/metadata/" + f.poolA + "/runner-original/credentials":
+			_, _ = io.WriteString(w, `{"scheme":"OAuth","secret":"credential-fixture"}`)
+		case "/v1/managed/metadata/" + f.poolA + "/runner-original/credentials_rsaparams":
+			_, _ = io.WriteString(w, `{"D":"private-rsa-fixture"}`)
 		case "/api/v1/pools/" + f.poolA:
 			if f.poolAClaimsSiblingRepo.Load() {
 				drifted := maps.Clone(poolAJSON)
@@ -335,6 +352,11 @@ func setupActiveTier1BackendFixture(t *testing.T, backend string) *activeWriterF
 	}))
 	spki := sha256.Sum256(stockSrv.Certificate().RawSubjectPublicKeyInfo)
 	sourcePin := hex.EncodeToString(spki[:])
+	if backend == nativeidentity.DirStorageBackend {
+		f.dirStockSource = stockidentity.Configuration{Endpoint: stockSrv.URL, Provider: "stock", Pool: f.poolA,
+			TLS: stockTrust, ManagedServerKeyPin: sourcePin, ManagedControllerID: f.controllerID}
+		f.dirImage = img
+	}
 	obsA, err := stockidentity.Observe(ctx, stockidentity.Configuration{
 		Endpoint: stockSrv.URL, Provider: "stock", Pool: f.poolA, TLS: stockTrust,
 		ManagedServerKeyPin: sourcePin, ManagedControllerID: f.controllerID,

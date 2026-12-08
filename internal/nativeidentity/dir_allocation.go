@@ -11,10 +11,12 @@ import (
 // The directory backend has its own wire identity. ZFS records retain their
 // existing byte representation and cannot be used as directory evidence.
 const DirAllocationVersion = "garm-native-dir-allocation/v1"
+const DirStagedAllocationVersion = "garm-native-dir-staged-allocation/v2"
 const DirStorageBackend = "dir"
 const DirIncusVersion = "7.0.2"
 
 var dirLabel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
+var dirRunnerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$`)
 
 // DirMount identifies a directory on one mount in a pinned boot and mount
 // namespace. MountID is the boot-unique statx ID, never the mountinfo row ID.
@@ -67,7 +69,7 @@ func dirUUID(s string) bool {
 }
 
 func (a DirAllocation) Valid() bool {
-	return a.Version == DirAllocationVersion && a.StorageBackend == DirStorageBackend && dirDigest(a.ID) && dirDigest(a.RequestKey) &&
+	return (a.Version == DirAllocationVersion || a.Staged()) && a.StorageBackend == DirStorageBackend && dirDigest(a.ID) && dirDigest(a.RequestKey) &&
 		dirUUID(a.RepositoryID) && dirUUID(a.GroupID) && dirUUID(a.GARMPoolID) && dirLabel.MatchString(a.Host) && dirLabel.MatchString(a.Controller) &&
 		dirLabel.MatchString(a.NativeProject) && dirLabel.MatchString(a.NativePool) &&
 		dirDigest(a.NativeServerKey) && dirDigest(a.NativeOrigin) && dirDigest(a.NativeScope) &&
@@ -81,11 +83,17 @@ func (a DirAllocation) Valid() bool {
 		a.DiskSequence != 0 && dirUUID(a.FilesystemUUID) && a.AllocatedBytes >= 1<<20 && a.AllocatedBytes <= 1<<50 && a.AllocatedBytes%4096 == 0
 }
 
+// Staged identifies an allocation whose permanent custody key is assigned
+// before stock GARM names an instance. The writer binds its reservation later.
+func (a DirAllocation) Staged() bool {
+	return a.Version == DirStagedAllocationVersion && a.RequestKey == a.ID && dirDigest(a.ID)
+}
+
 func (a DirAllocation) Digest() string {
 	if !a.Valid() {
 		return ""
 	}
-	return dirCommitment(DirAllocationVersion, a)
+	return dirCommitment(a.Version, a)
 }
 
 // DirPreStart is the immutable CREATE result kept before a START may be
@@ -97,11 +105,13 @@ type DirPreStart struct {
 	CreateOperation string        `json:"create_operation"`
 	ResourceID      string        `json:"resource_id"`
 	Root            DirMount      `json:"root"`
+	NativeName      string        `json:"native_name,omitempty"`
 }
 
 func (p DirPreStart) Valid() bool {
 	a := p.Allocation
-	return a.Valid() && dirDigest(p.ParentClaim) && dirDigest(p.CreateClaim) && p.ParentClaim != p.CreateClaim &&
+	return a.Valid() && (a.Staged() && dirRunnerName.MatchString(p.NativeName) || !a.Staged() && p.NativeName == "") &&
+		dirDigest(p.ParentClaim) && dirDigest(p.CreateClaim) && p.ParentClaim != p.CreateClaim &&
 		dirUUID(p.CreateOperation) && dirUUID(p.ResourceID) && p.Root.Valid() && p.Root.Inode != a.SourceDirectory.Inode &&
 		p.Root.MountID == a.SourceDirectory.MountID && p.Root.DeviceMajor == a.SourceDirectory.DeviceMajor && p.Root.DeviceMinor == a.SourceDirectory.DeviceMinor
 }

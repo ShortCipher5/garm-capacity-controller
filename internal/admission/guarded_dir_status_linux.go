@@ -42,8 +42,8 @@ func readGuardedDirPoolStatus(tx *sql.Tx, spec Tier1ActivationSpec, charges Allo
 		row := GuardedDirPoolStatus{
 			PoolID: scope.PoolID, RepositoryID: scope.RepositoryID, Host: scope.Host, GroupID: scope.GroupID,
 			StorageBackend: scope.StorageBackend, WriteEligibility: "held",
-			PlacementHold:      "exact_job_assignment_and_commissioned_dir_owner_required",
-			NextOperatorAction: "Keep dir placement paused. Resolve the stock job assignment contract and commission independent owner and storage custody.",
+			PlacementHold:      "commissioned_dir_owner_and_lifecycle_dispatch_required",
+			NextOperatorAction: "Keep dir placement paused. Commission original owner, intake closure and independent storage custody for the dir route.",
 			PoolCharged:        charges.Pools[scope.PoolID],
 		}
 		if runners, found := groups[scope.GroupID]; found {

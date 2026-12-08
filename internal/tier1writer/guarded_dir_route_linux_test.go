@@ -110,20 +110,7 @@ func TestGuardedDirWriterEnrollmentPinsOriginalOwnerEpoch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	record := owner.Record()
-	allocation := nativeidentity.DirAllocation{
-		Version: nativeidentity.DirAllocationVersion, StorageBackend: nativeidentity.DirStorageBackend,
-		ID: strings.Repeat("a", 64), RequestKey: strings.Repeat("b", 64),
-		Host: "host-a", Controller: f.controllerID, RepositoryID: f.repoA, GroupID: f.groupID, GARMPoolID: f.poolA,
-		NativeProject: "default", NativePool: "storage", NativeServerKey: record.NativeServerKey,
-		NativeOrigin: record.NativeOrigin, NativeScope: record.NativeScope, DomainID: record.DomainID, PolicyDigest: record.PolicyDigest,
-		OwnerIncarnation: record.Incarnation, OwnerScopeSHA256: record.ScopeSHA256,
-		BootID: f.repoB, KernelRelease: "6.12.1-fixture", MountNamespaceInode: 10,
-		BackingDirectory: nativeidentity.DirMount{MountID: 20, Inode: 30, DeviceMajor: 253},
-		BackingFile:      nativeidentity.DirMount{MountID: 20, Inode: 31, DeviceMajor: 253},
-		SourceDirectory:  nativeidentity.DirMount{MountID: 21, Inode: 2, DeviceMajor: 7, DeviceMinor: 9},
-		LoopIndex:        9, DiskSequence: 15, FilesystemUUID: f.poolB, AllocatedBytes: 1 << 30,
-	}
+	allocation := fixtureDirAllocation(f, owner)
 	entry := GuardedDirWriterEnrollment{
 		Route: admission.GuardedDirRoute{Allocation: allocation, OwnerKey: strings.Repeat("c", 64), StorageKey: strings.Repeat("d", 64), FreeFloor: 1 << 20},
 		Lease: custody, Reader: custody, OwnerEndpoint: cfg.Endpoint, OwnerTLS: cfg.TLS,
@@ -148,5 +135,22 @@ func TestGuardedDirWriterEnrollmentPinsOriginalOwnerEpoch(t *testing.T) {
 	if err != nil || bound.OwnerIncarnation != allocation.OwnerIncarnation || bound.OwnerScopeSHA256 != allocation.OwnerScopeSHA256 ||
 		bound.NativeServerKey != allocation.NativeServerKey {
 		t.Fatalf("dir writer did not retain the exact owner: %+v, %v", bound, err)
+	}
+}
+
+func fixtureDirAllocation(f *activeWriterFixture, owner nativeidentity.OwnerEpochObservation) nativeidentity.DirAllocation {
+	record := owner.Record()
+	return nativeidentity.DirAllocation{
+		Version: nativeidentity.DirAllocationVersion, StorageBackend: nativeidentity.DirStorageBackend,
+		ID: strings.Repeat("a", 64), RequestKey: strings.Repeat("b", 64),
+		Host: "host-a", Controller: f.controllerID, RepositoryID: f.repoA, GroupID: f.groupID, GARMPoolID: f.poolA,
+		NativeProject: "default", NativePool: "storage", NativeServerKey: record.NativeServerKey,
+		NativeOrigin: record.NativeOrigin, NativeScope: record.NativeScope, DomainID: record.DomainID, PolicyDigest: record.PolicyDigest,
+		OwnerIncarnation: record.Incarnation, OwnerScopeSHA256: record.ScopeSHA256,
+		BootID: f.repoB, KernelRelease: "6.12.1-fixture", MountNamespaceInode: 10,
+		BackingDirectory: nativeidentity.DirMount{MountID: 20, Inode: 30, DeviceMajor: 253},
+		BackingFile:      nativeidentity.DirMount{MountID: 20, Inode: 31, DeviceMajor: 253},
+		SourceDirectory:  nativeidentity.DirMount{MountID: 21, Inode: 2, DeviceMajor: 7, DeviceMinor: 9},
+		LoopIndex:        9, DiskSequence: 15, FilesystemUUID: f.poolB, AllocatedBytes: 1 << 30,
 	}
 }

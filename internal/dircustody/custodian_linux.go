@@ -29,6 +29,23 @@ type Enrollment struct {
 	InitialHead  writeranchor.Head                   `json:"initial_head"`
 }
 
+func (e Enrollment) validRootRelative() bool {
+	if e.Allocation.Staged() {
+		return e.RootRelative == ""
+	}
+	return filepath.IsLocal(e.RootRelative) && e.RootRelative != "." && filepath.Clean(e.RootRelative) == e.RootRelative
+}
+
+func (e Enrollment) rootFor(pre nativeidentity.DirPreStart) string {
+	if !pre.Valid() || pre.Allocation != e.Allocation {
+		return ""
+	}
+	if e.Allocation.Staged() {
+		return filepath.Join("containers", pre.NativeName, "rootfs")
+	}
+	return e.RootRelative
+}
+
 type RetireRequest struct {
 	Original    nativeidentity.DirIncarnation `json:"original"`
 	Challenge   string                        `json:"challenge"`
@@ -100,7 +117,7 @@ func open(e Enrollment, directory string, anchor retainedAnchor, owner, enforcer
 	withdraw func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error) (*Custodian, error) {
 	if !e.Allocation.Valid() || !validHash(e.PolicySHA256) || !validHash(e.InitialHead.CheckpointSHA256) || e.InitialHead.Epoch == 0 ||
 		!filepath.IsAbs(directory) || filepath.Clean(directory) != directory || directory == "/" || anchor == nil ||
-		!filepath.IsLocal(e.RootRelative) || e.RootRelative == "." || filepath.Clean(e.RootRelative) != e.RootRelative ||
+		!e.validRootRelative() ||
 		len(signing) != ed25519.PrivateKeySize || !validHash(hex.EncodeToString(owner)) || !validHash(hex.EncodeToString(enforcer)) ||
 		owner.Equal(enforcer) || owner.Equal(signing.Public()) || enforcer.Equal(signing.Public()) || withdraw == nil {
 		return nil, ErrHeld
@@ -161,7 +178,8 @@ func (c *Custodian) lease(ctx context.Context, req LeaseRequest) (LeaseReply, er
 	}
 	preStart := ""
 	if req.PreStart != nil {
-		if req.PreStart.Allocation != e.Allocation || !remotedisktelemetry.VerifyGuardedDirRoot(ctx, e.Paths, e.RootRelative, *req.PreStart) {
+		root := e.rootFor(*req.PreStart)
+		if root == "" || !remotedisktelemetry.VerifyGuardedDirRoot(ctx, e.Paths, root, *req.PreStart) {
 			return out, ErrHeld
 		}
 		preStart = req.PreStart.Digest()

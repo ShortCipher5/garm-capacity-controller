@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
 )
 
 var ErrGuardedDirLifecycle = errors.New("guarded dir original or authority unavailable; retain charge")
@@ -141,19 +142,27 @@ func guardedDirOwnerCurrent(tx *sql.Tx, now time.Time, act Tier1ActivationRecord
 
 func guardedDirCharge(tx *sql.Tx, pin GuardedDirRoute, generation uint64) (Request, error) {
 	a := pin.Allocation
-	var id, digest, enrollmentSHA, payload string
+	var key, digest, enrollmentSHA, payload string
 	var gen uint64
-	if err := tx.QueryRow("SELECT allocation_id,allocation_sha,enrollment_sha,writer_generation,payload FROM guarded_dir_charges WHERE request_key=?", a.RequestKey).
-		Scan(&id, &digest, &enrollmentSHA, &gen, &payload); err != nil {
+	if err := tx.QueryRow("SELECT request_key,allocation_sha,enrollment_sha,writer_generation,payload FROM guarded_dir_charges WHERE allocation_id=?", a.ID).
+		Scan(&key, &digest, &enrollmentSHA, &gen, &payload); err != nil {
 		return Request{}, err
 	}
 	exact, err := json.Marshal(a)
 	pins, pinErr := json.Marshal(pin)
-	if err != nil || pinErr != nil || id != a.ID || digest != a.Digest() || enrollmentSHA != evidenceDigest(pins) ||
+	if err != nil || pinErr != nil || digest != a.Digest() || enrollmentSHA != evidenceDigest(pins) ||
 		gen != generation || payload != string(exact) {
 		return Request{}, ErrGuardedDirLifecycle
 	}
-	plan, err := executionPlanRecord(tx, a.RequestKey)
+	if !a.Staged() && key != a.RequestKey {
+		return Request{}, ErrGuardedDirLifecycle
+	}
+	if a.Staged() {
+		if _, err := readDirStockOrigin(tx, key, pin); err != nil {
+			return Request{}, ErrGuardedDirLifecycle
+		}
+	}
+	plan, err := executionPlanRecord(tx, key)
 	if err != nil || plan.Request.Host != a.Host || plan.Request.Pool != a.GARMPoolID || plan.Request.Resources.Runners != 1 {
 		return Request{}, ErrGuardedDirLifecycle
 	}
@@ -172,10 +181,43 @@ func guardedDirCharge(tx *sql.Tx, pin GuardedDirRoute, generation uint64) (Reque
 func (s *SQLiteStore) ActiveAdmitGuardedDirStockPlacement(ctx context.Context, env Tier1WriterEnvelope, request PlacementRequest,
 	authority StockProviderAuthority, digest string, pin GuardedDirRoute, owner nativeidentity.OwnerEpochObservation,
 	lease nativeidentity.DirCustodyLease, sample nativeidentity.DirHeadroomEvidence, pressure ...*Tier1PlacementPressure) (ExecutionPlan, bool, int64, error) {
-	a := pin.Allocation
+	if pin.Allocation.Staged() || pin.Allocation.RequestKey != request.Key {
+		return ExecutionPlan{}, false, 0, ErrGuardedDirLifecycle
+	}
+	return s.admitGuardedDirStockPlacement(ctx, env, request, stockProviderOrigin{Authority: authority, CommandDigest: digest},
+		pin, nil, owner, lease, sample, pressure)
+}
+
+// ActiveAdmitStagedDirStockCreate joins the original provider command and JIT
+// registration to an independently staged allocation while consuming its grant.
+func (s *SQLiteStore) ActiveAdmitStagedDirStockCreate(ctx context.Context, env Tier1WriterEnvelope, request PlacementRequest,
+	authority StockProviderAuthority, digest string, pin GuardedDirRoute, source stockjit.ProtectedBootstrap,
+	owner nativeidentity.OwnerEpochObservation, lease nativeidentity.DirCustodyLease, sample nativeidentity.DirHeadroomEvidence,
+	pressure ...*Tier1PlacementPressure) (ExecutionPlan, bool, int64, error) {
 	origin := stockProviderOrigin{Authority: authority, CommandDigest: digest}
+	stock, err := dirStockCreateOrigin(request, origin, pin, source)
+	if err != nil {
+		return ExecutionPlan{}, false, 0, err
+	}
+	// Commit the stable exact registration identity for this operation.
+	// Observation times and renewable bootstrap credentials are never inputs.
+	identity := stock
+	identity.Runner.ObservedAt = time.Time{}
+	raw, err := json.Marshal([]any{env.RequestDigest, identity})
+	if err != nil || !nonZeroDigest(env.RequestDigest) {
+		return ExecutionPlan{}, false, 0, ErrGuardedDirLifecycle
+	}
+	env.RequestDigest = evidenceDigest(raw)
+	return s.admitGuardedDirStockPlacement(ctx, env, request, origin, pin, &stock, owner, lease, sample, pressure)
+}
+
+func (s *SQLiteStore) admitGuardedDirStockPlacement(ctx context.Context, env Tier1WriterEnvelope, request PlacementRequest,
+	origin stockProviderOrigin, pin GuardedDirRoute, stock *GuardedDirStockOrigin, owner nativeidentity.OwnerEpochObservation,
+	lease nativeidentity.DirCustodyLease, sample nativeidentity.DirHeadroomEvidence, pressure []*Tier1PlacementPressure) (ExecutionPlan, bool, int64, error) {
+	a := pin.Allocation
+	authority := origin.Authority
 	if env.Role != Tier1RoleGateway || !pin.Valid() || !validStockOrigin(origin, request) ||
-		request.Key != a.RequestKey || request.Resources.Runners != 1 || request.Resources.Disk <= 0 ||
+		request.Resources.Runners != 1 || request.Resources.Disk <= 0 ||
 		request.Resources.Disk > int64((1<<50)/(1<<20)) || uint64(request.Resources.Disk)*(1<<20) < a.AllocatedBytes {
 		return ExecutionPlan{}, false, 0, ErrGuardedDirLifecycle
 	}
@@ -188,13 +230,21 @@ func (s *SQLiteStore) ActiveAdmitGuardedDirStockPlacement(ctx context.Context, e
 		if err := guardedDirOwnerCurrent(tx, s.now(), act, pin, owner); err != nil {
 			return nil, err
 		}
+		if stock != nil {
+			if err := validateDirStockOriginTx(tx, *stock, pin, s.now()); err != nil {
+				return nil, err
+			}
+			if err := initDirStockOrigins(tx); err != nil {
+				return nil, err
+			}
+		}
 		if err := checkTier1PlacementPressureTx(tx, act, auth, authority, s.now, pressure); err != nil {
 			return nil, err
 		}
 		_, key := pin.keys()
 		guard := func(charges Allocations, b HostBinding, r Request, grant *BrokerGrant) error {
 			var linkage string
-			if grant == nil || tx.QueryRow("SELECT allocation_sha FROM guarded_dir_grant_links WHERE grant_id=? AND request_key=?", grant.ID, r.Key).Scan(&linkage) != nil ||
+			if grant == nil || tx.QueryRow("SELECT allocation_sha FROM guarded_dir_grant_links WHERE grant_id=? AND request_key=?", grant.ID, a.RequestKey).Scan(&linkage) != nil ||
 				linkage != a.Digest() {
 				return ErrGuardedDirLifecycle
 			}
@@ -222,10 +272,15 @@ func (s *SQLiteStore) ActiveAdmitGuardedDirStockPlacement(ctx context.Context, e
 		if err != nil || pinErr != nil {
 			return nil, ErrGuardedDirLifecycle
 		}
-		if _, err := tx.Exec("INSERT INTO guarded_dir_charges VALUES(?,?,?,?,?,?)", a.RequestKey, a.ID, a.Digest(), evidenceDigest(pins), auth.Generation, string(data)); err != nil {
+		if _, err := tx.Exec("INSERT INTO guarded_dir_charges VALUES(?,?,?,?,?,?)", request.Key, a.ID, a.Digest(), evidenceDigest(pins), auth.Generation, string(data)); err != nil {
 			return nil, err
 		}
-		if err := sqliteAudit(tx, "dir_allocation_bound_at_placement", a.RequestKey, s.now()); err != nil {
+		if stock != nil {
+			if err := insertDirStockOrigin(tx, *stock); err != nil {
+				return nil, err
+			}
+		}
+		if err := sqliteAudit(tx, "dir_allocation_bound_at_placement", request.Key, s.now()); err != nil {
 			return nil, err
 		}
 		return json.Marshal(plan)
@@ -240,7 +295,7 @@ func (s *SQLiteStore) ActiveAdmitGuardedDirStockPlacement(ctx context.Context, e
 	if err != nil {
 		return plan, false, 0, err
 	}
-	if json.Unmarshal(out, &plan) != nil || plan.Request.Key != a.RequestKey || plan.Request.Host != a.Host {
+	if json.Unmarshal(out, &plan) != nil || plan.Request.Key != request.Key || plan.Request.Host != a.Host {
 		return ExecutionPlan{}, false, 0, ErrUncertain
 	}
 	return plan, replay, seq, nil
@@ -301,7 +356,9 @@ type GuardedDirLifecycleReport struct {
 }
 
 func (s *SQLiteStore) ActiveRecordGuardedDirLifecycle(ctx context.Context, env Tier1WriterEnvelope, pin GuardedDirRoute, in GuardedDirLifecycleReport) (bool, int64, error) {
-	if env.Role != Tier1RoleOwner || !pin.Valid() {
+	// The staged route needs writer-issued phase claims before owner reports
+	// can become lifecycle evidence.
+	if env.Role != Tier1RoleOwner || !pin.Valid() || pin.Allocation.Staged() {
 		return false, 0, ErrGuardedDirLifecycle
 	}
 	env.OpKind = "record_guarded_dir_lifecycle"

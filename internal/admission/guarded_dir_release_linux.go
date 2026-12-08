@@ -38,7 +38,7 @@ const dirReleaseAudit = "released_guarded_dir_original"
 
 func (s *SQLiteStore) ActiveReleaseGuardedDir(ctx context.Context, env Tier1WriterEnvelope, pin GuardedDirRoute,
 	evidence GuardedDirReleaseEvidence) (Release, bool, int64, error) {
-	if env.Role != Tier1RoleOwner || !pin.Valid() {
+	if env.Role != Tier1RoleOwner || !pin.Valid() || pin.Allocation.Staged() {
 		return Release{}, false, 0, ErrGuardedDirLifecycle
 	}
 	env.OpKind = "release_guarded_dir_original"

@@ -47,6 +47,9 @@ func (c *GuardedDirClient) ObserveGuardedDirPreStart(ctx context.Context, p Prep
 	after, err := read()
 	out := nativeidentity.DirPreStart{Allocation: a, ParentClaim: parent, CreateClaim: claim,
 		CreateOperation: create.OperationID(), ResourceID: resource, Root: root}
+	if a.Staged() {
+		out.NativeName = p.Name()
+	}
 	if err != nil || after != resource || !out.Valid() || c.scope(ctx) != nil {
 		return zero, ErrNative
 	}

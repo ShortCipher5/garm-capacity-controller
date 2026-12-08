@@ -300,7 +300,7 @@ func (s *Server) serveGatewayLifecycle(w http.ResponseWriter, r *http.Request, r
 			return true
 		}
 		if act.Spec.GuardsDirPool(req.Authority.PoolID) {
-			writeError(w, http.StatusConflict, "dir_held", "guarded dir CREATE requires an authenticated original job assignment and commissioned owner")
+			writeError(w, http.StatusConflict, "dir_held", "guarded dir CREATE requires the commissioned owner and lifecycle dispatch")
 			return true
 		}
 		if ns == nil || !ns.ActiveGuarded() {

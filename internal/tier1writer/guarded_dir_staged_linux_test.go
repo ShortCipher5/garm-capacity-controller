@@ -1,0 +1,131 @@
+//go:build linux
+
+package tier1writer
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
+	common "github.com/cloudbase/garm-provider-common/params"
+)
+
+func TestStagedDirGrantBindsAuthenticStockCreate(t *testing.T) {
+	f := setupActiveTier1BackendFixture(t, nativeidentity.DirStorageBackend)
+	srv, _ := startTestWriterServer(t, t.Context(), f, f.writer1TLS)
+	store, ctx := srv.Store(), t.Context()
+	active, _, err := store.LookupTier1Activation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerConfig := f.lifecycleOwner.Connection
+	ownerConfig.StorageBackend = nativeidentity.DirStorageBackend
+	owner, err := nativeidentity.ObserveOwnerEpoch(ctx, ownerConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.BindOrVerifyNativeOwnerEpoch(ctx, active.Spec.Owners[0].DomainBindingSequence, owner); err != nil {
+		t.Fatal(err)
+	}
+	allocation := fixtureDirAllocation(f, owner)
+	allocation.Version, allocation.RequestKey = nativeidentity.DirStagedAllocationVersion, allocation.ID
+	storage := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, ed25519.SeedSize))
+	key := storage.Public().(ed25519.PublicKey)
+	pin := admission.GuardedDirRoute{Allocation: allocation, OwnerKey: strings.Repeat("c", 64), StorageKey: hex.EncodeToString(key), FreeFloor: 1 << 20}
+
+	state, err := store.ReadBrokerGrantState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := state.PoolProfiles[f.poolA]
+	ownership, err := stockidentity.Observe(ctx, f.dirStockSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := stockjit.Policy{MetadataURL: "https://stock.invalid/api/v1/metadata",
+		ControllerID: f.controllerID, PoolID: f.poolA, GitHubURL: "https://github.example/example/repo"}
+	metadata, err := stockjit.NewManaged(ctx, policy, f.dirStockSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer metadata.Close()
+	boot := common.BootstrapInstance{Name: "runner-original", PoolID: f.poolA, RepoURL: policy.GitHubURL,
+		MetadataURL: policy.MetadataURL, JitConfigEnabled: true, InstanceToken: "fixture-token"}
+	source, err := metadata.FetchProtected(ctx, f.controllerID, boot, f.dirImage, f.dirStockSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err = nativeidentity.ObserveOwnerEpoch(ctx, ownerConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sign := func(domain string, value any) string {
+		body, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hex.EncodeToString(ed25519.Sign(storage, append([]byte(domain+"\x00"), body...)))
+	}
+	now := time.Now().UTC()
+	challenge := strings.Repeat("e", 64)
+	leaseRecord := nativeidentity.DirLeaseStatement{Version: nativeidentity.DirLeaseVersion, StorageBackend: nativeidentity.DirStorageBackend,
+		AllocationSHA256: allocation.Digest(), Challenge: challenge, ObservedAt: now, ExpiresAt: now.Add(5 * time.Second)}
+	raw, _ := json.Marshal(nativeidentity.DirLeaseEnvelope{Statement: leaseRecord, Signature: sign(nativeidentity.DirLeaseVersion, leaseRecord)})
+	lease, err := nativeidentity.VerifyDirCustodyLease(raw, key, challenge, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headroomRecord := nativeidentity.DirHeadroomStatement{Version: nativeidentity.DirHeadroomVersion, StorageBackend: nativeidentity.DirStorageBackend,
+		AllocationSHA256: allocation.Digest(), BackingDirectory: allocation.BackingDirectory, AvailableBytes: 16 << 30,
+		Challenge: challenge, ObservedAt: now, ExpiresAt: now.Add(5 * time.Second)}
+	raw, _ = json.Marshal(nativeidentity.DirHeadroomEnvelope{Statement: headroomRecord, Signature: sign(nativeidentity.DirHeadroomVersion, headroomRecord)})
+	headroom, err := nativeidentity.VerifyDirHeadroom(raw, key, challenge, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := admission.BrokerGrantBatch{ID: strings.Repeat("a", 64), PolicyRevision: state.Policy.Revision,
+		ExpectedSequence: state.Sequence, EvidenceNotBefore: &now, Grants: []admission.BrokerGrantSpec{{
+			Authority: f.authA, Host: allocation.Host, HostBindingSequence: f.hostBindingSeq,
+			Resources: profile.Resources, Execution: profile.Execution, ExpiresAt: now.Add(time.Minute),
+		}}}
+	grantEnv := admission.Tier1WriterEnvelope{OperationID: strings.Repeat("b", 64), Generation: 1,
+		Role: admission.Tier1RoleAllocator, CallerFingerprint: active.Spec.AllocatorClientLeaf, RequestDigest: strings.Repeat("c", 64)}
+	if _, _, _, err := store.ActiveIssueGuardedDirGrant(ctx, grantEnv, batch, pin, owner, lease, headroom, ownership); err != nil {
+		t.Fatal(err)
+	}
+	execution := profile.Execution
+	execution.Name = boot.Name
+	request := admission.PlacementRequest{Key: nativeidentity.Fingerprint([]byte(f.controllerID + "\x00" + f.poolA + "\x00" + boot.Name)),
+		Pool: f.poolA, Execution: execution, Resources: profile.Resources, Hosts: []string{allocation.Host}, Strategy: "first_fit"}
+	createEnv := admission.Tier1WriterEnvelope{OperationID: strings.Repeat("d", 64), Generation: 1,
+		Role: admission.Tier1RoleGateway, CallerFingerprint: active.Spec.GatewayClientLeaf, RequestDigest: strings.Repeat("e", 64)}
+	command := strings.Repeat("f", 64)
+	if _, _, _, err := store.ActiveAdmitGuardedDirStockPlacement(ctx, createEnv, request, f.authA, command, pin, owner, lease, headroom); !errors.Is(err, admission.ErrGuardedDirLifecycle) {
+		t.Fatalf("staged grant accepted unbound placement: %v", err)
+	}
+	if _, _, _, err := store.ActiveAdmitStagedDirStockCreate(ctx, createEnv, request, f.authA, command, pin, stockjit.ProtectedBootstrap{}, owner, lease, headroom); !errors.Is(err, admission.ErrGuardedDirLifecycle) {
+		t.Fatalf("staged grant accepted unverified stock identity: %v", err)
+	}
+	plan, replay, sequence, err := store.ActiveAdmitStagedDirStockCreate(ctx, createEnv, request, f.authA, command, pin, source, owner, lease, headroom)
+	if err != nil || replay || plan.Request.Key != request.Key {
+		t.Fatalf("staged admission failed: replay=%v error=%v", replay, err)
+	}
+	_, replay, replaySequence, err := store.ActiveAdmitStagedDirStockCreate(ctx, createEnv, request, f.authA, command, pin, source, owner, lease, headroom)
+	if err != nil || !replay || replaySequence != sequence {
+		t.Fatalf("staged admission replay changed the operation: %v", err)
+	}
+	out, err := store.ReadBrokerGrantState(ctx)
+	if err != nil || len(out.Reservations) != 1 || out.Allocated.Global.Runners != 1 || len(out.Grants) != 1 ||
+		out.Grants[0].State != "consumed" || out.Grants[0].RequestKey != request.Key {
+		t.Fatalf("canonical reservation and grant must commit together: grants=%+v charges=%+v err=%v", out.Grants, out.Allocated.Global, err)
+	}
+}

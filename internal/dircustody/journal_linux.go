@@ -40,7 +40,7 @@ func (c *Custodian) lock() (*os.File, error) { return lockDirectory(c.directory)
 
 func Provision(directory string, e Enrollment) error {
 	if !e.Allocation.Valid() || !validHash(e.PolicySHA256) || !validHash(e.InitialHead.CheckpointSHA256) ||
-		e.InitialHead.Epoch == 0 || !filepath.IsLocal(e.RootRelative) || filepath.Dir(e.Paths.BackingFile) != e.Paths.BackingDirectory {
+		e.InitialHead.Epoch == 0 || !e.validRootRelative() || filepath.Dir(e.Paths.BackingFile) != e.Paths.BackingDirectory {
 		return ErrHeld
 	}
 	dir, err := lockDirectory(directory)
