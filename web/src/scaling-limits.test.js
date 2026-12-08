@@ -83,6 +83,10 @@ test("ScalingLimitsSummary displays desired controller policy vs effective upstr
             pool_id: "held-pool",
             upstream_state: "observed",
             placement_hold: "future_hold",
+          }, {
+            pool_id: "prototype-hold-pool",
+            upstream_state: "observed",
+            placement_hold: "__proto__",
           }],
         }],
         groups: [{
@@ -104,7 +108,7 @@ test("ScalingLimitsSummary displays desired controller policy vs effective upstr
     assert.match(html, /Partial attribution/);
     assert.match(html, /pill amber">GARM pool ownership conflict/);
     assert.match(html, /pill amber">Upstream settings unverified/);
-    assert.match(html, /pill amber">Placement held/);
+    assert.equal((html.match(/pill amber">Placement held/g) || []).length, 2);
     assert.doesNotMatch(html, /Within controller cap/);
     assert.match(html, /charged runners have unresolved repository ownership/);
   } finally {

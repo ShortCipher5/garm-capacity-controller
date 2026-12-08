@@ -26,9 +26,13 @@ const upstreamPoolStatus = {
   not_observed: "Pool absent from the authenticated settings snapshot",
 };
 
+function placementHoldLabel(code) {
+  return Object.hasOwn(placementHolds, code) ? placementHolds[code] : "Placement held";
+}
+
 function PlacementStatus({ entry, withinLimit, upstreamVerified = true }) {
   if (entry.over_limit_new_placements_stopped) return <span className="pill amber">Over limit — new placements stopped</span>;
-  if (entry.placement_hold) return <span className="pill amber">{placementHolds[entry.placement_hold] ?? "Placement held"}</span>;
+  if (entry.placement_hold) return <span className="pill amber">{placementHoldLabel(entry.placement_hold)}</span>;
   if (!upstreamVerified) return <span className="pill amber">Upstream settings unverified</span>;
   return <span className="pill green">{withinLimit}</span>;
 }
@@ -167,7 +171,7 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
                     <strong>{g.id}</strong>: hosts <code>{g.hosts.join(", ")}</code>, pools <code>{g.pools.join(", ")}</code> · cap {g.controller_max_runners}, live {g.live_allocated_runners}
                     {g.limit && g.charged && <div>Budget {resources(g.limit)} · Charged {resources(g.charged)}</div>}
                     {g.over_limit_new_placements_stopped ? <> · <strong>Over limit — new placements stopped</strong></> :
-                      g.placement_hold && <div>{placementHolds[g.placement_hold] ?? "Placement held"}</div>}
+                      g.placement_hold && <div>{placementHoldLabel(g.placement_hold)}</div>}
                   </li>
                 ))}
               </ul>
