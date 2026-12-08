@@ -174,8 +174,8 @@ func (o *turnoverDirOwner) Retire(ctx context.Context, generation uint64, i nati
 
 func observeFixtureDirJob(t *testing.T, store *admission.SQLiteStore, pin admission.GuardedDirRoute) {
 	t.Helper()
-	begin := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
-	end := begin.Add(30 * time.Second)
+	begin := time.Now().UTC()
+	end := time.Now().UTC()
 	const attempt = "/repos/example/repo/actions/runs/50/attempts/2"
 	const jobPath = "/repos/example/repo/actions/jobs/60"
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

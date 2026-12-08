@@ -149,6 +149,22 @@ func (s *SQLiteStore) RecordGuardedDirCompletion(ctx context.Context, pin Guarde
 	})
 }
 
+// The retained START claim predates any execution by the original runner.
+// A freshly fetched GitHub receipt can describe an older job.
+func guardedDirJobStartClaimAt(tx *sql.Tx, key string) (time.Time, error) {
+	var count int
+	var raw string
+	if err := tx.QueryRow("SELECT count(*), COALESCE(min(recorded_at),'') FROM audit WHERE kind=? AND request_key=?",
+		dirStartClaimAudit, key).Scan(&count, &raw); err != nil || count != 1 {
+		return time.Time{}, ErrGuardedDirLifecycle
+	}
+	at, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil || at.IsZero() {
+		return time.Time{}, ErrGuardedDirLifecycle
+	}
+	return at, nil
+}
+
 func (s *SQLiteStore) recordGuardedDirJob(ctx context.Context, pin GuardedDirRoute, generation uint64,
 	target GuardedDirJobTarget, source *demandrepair.CIHealthSource, observe func() (guardedDirJobFact, bool)) error {
 	if !s.ActiveTier1WriterBound() || ctx == nil || !pin.Valid() || !pin.Allocation.Staged() || source == nil {
@@ -164,10 +180,16 @@ func (s *SQLiteStore) recordGuardedDirJob(ctx context.Context, pin GuardedDirRou
 		if err != nil || current != target {
 			return ErrGuardedDirLifecycle
 		}
+		startClaimAt, err := guardedDirJobStartClaimAt(tx, target.RequestKey)
+		if err != nil {
+			return err
+		}
 		f, valid := observe()
+		now := s.now()
 		key := f.Job.Attempt
-		if !valid || f.RunnerID != target.RunnerID || key.Source != source.SourceID() || key.WorkflowID <= 0 ||
-			key.RunID <= 0 || key.Attempt <= 0 || f.Job.JobID <= 0 || f.StartedAt.IsZero() || f.ObservedAt.Before(f.StartedAt) ||
+		if !valid || !nativeJobObservationFresh(f.ObservedAt, now) || f.RunnerID != target.RunnerID ||
+			key.Source != source.SourceID() || key.WorkflowID <= 0 || key.RunID <= 0 || key.Attempt <= 0 ||
+			f.Job.JobID <= 0 || f.StartedAt.Before(startClaimAt) || f.ObservedAt.Before(f.StartedAt) ||
 			!f.CompletedAt.IsZero() && (f.CompletedAt.Before(f.StartedAt) || f.ObservedAt.Before(f.CompletedAt) || f.Conclusion == "") ||
 			!slices.ContainsFunc(source.Repositories(), func(r demandrepair.CIRepository) bool {
 				return r.GarmID == target.Repository && r.GitHubID == key.RepositoryID &&
@@ -179,7 +201,7 @@ func (s *SQLiteStore) recordGuardedDirJob(ctx context.Context, pin GuardedDirRou
 			return err
 		}
 		f.OriginalSHA = target.OriginalSHA
-		return retainDirJob(tx, target.RequestKey, f, s.now())
+		return retainDirJob(tx, target.RequestKey, f, now)
 	})
 }
 

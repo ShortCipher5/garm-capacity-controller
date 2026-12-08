@@ -50,6 +50,10 @@ func readDirDrainTarget(tx *sql.Tx, pin GuardedDirRoute, gen uint64) (GuardedDir
 	if _, err := releaseRecord(tx, req.Key); !errors.Is(err, sql.ErrNoRows) {
 		return out, Request{}, ErrGuardedDirLifecycle
 	}
+	startClaimAt, err := guardedDirJobStartClaimAt(tx, req.Key)
+	if err != nil {
+		return out, Request{}, err
+	}
 	var done, assigned, conflict guardedDirJobFact
 	assignedOK, assignedErr := readDirJob(tx, req.Key, "assigned", &assigned)
 	doneOK, doneErr := readDirJob(tx, req.Key, "completed", &done)
@@ -57,7 +61,9 @@ func readDirDrainTarget(tx *sql.Tx, pin GuardedDirRoute, gen uint64) (GuardedDir
 	if assignedErr != nil || doneErr != nil || conflictErr != nil || !assignedOK || !doneOK || conflicted ||
 		assigned.OriginalSHA != job.OriginalSHA || done.OriginalSHA != job.OriginalSHA ||
 		assigned.Job != done.Job || assigned.RunnerID != job.RunnerID || done.RunnerID != job.RunnerID ||
-		!assigned.StartedAt.Equal(done.StartedAt) || done.CompletedAt.IsZero() || done.CompletedAt.Before(done.StartedAt) {
+		!assigned.StartedAt.Equal(done.StartedAt) || assigned.StartedAt.Before(startClaimAt) ||
+		assigned.ObservedAt.Before(assigned.StartedAt) || done.CompletedAt.IsZero() ||
+		done.CompletedAt.Before(done.StartedAt) || done.ObservedAt.Before(done.CompletedAt) {
 		return out, Request{}, ErrGuardedDirLifecycle
 	}
 	out.RunnerID, out.Job, out.CompletedAt = done.RunnerID, done.Job, done.CompletedAt

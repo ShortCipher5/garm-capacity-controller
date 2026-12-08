@@ -335,8 +335,9 @@ func recordStagedFixtureAssignment(t *testing.T, store *admission.SQLiteStore, p
 	const actions = repoPath + "/actions"
 	const jobID = 777
 	var complete atomic.Bool
+	var oldJob atomic.Bool
 	var endpoint string
-	start := time.Now().UTC().Truncate(time.Second).Add(-10 * time.Second)
+	start := time.Now().UTC()
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer fixture-token" {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -346,15 +347,19 @@ func recordStagedFixtureAssignment(t *testing.T, store *admission.SQLiteStore, p
 		if complete.Load() {
 			status = "completed"
 		}
+		startedAt := start
+		if oldJob.Load() {
+			startedAt = startedAt.Add(-time.Hour)
+		}
 		repo := map[string]any{"id": 23, "full_name": "example/repo"}
 		run := map[string]any{"id": 90, "workflow_id": 17, "run_attempt": 1, "repository": repo,
-			"run_started_at": start, "status": status}
+			"run_started_at": startedAt, "status": status}
 		job := map[string]any{"id": jobID, "run_id": 90, "run_attempt": 1, "runner_id": target.RunnerID,
-			"runner_name": target.RunnerName, "started_at": start, "status": status,
+			"runner_name": target.RunnerName, "started_at": startedAt, "status": status,
 			"conclusion": nil, "completed_at": nil,
 			"url": endpoint + actions + "/jobs/777", "run_url": endpoint + actions + "/runs/90"}
 		if status == "completed" {
-			run["conclusion"], job["conclusion"], job["completed_at"] = "success", "success", start.Add(6*time.Second)
+			run["conclusion"], job["conclusion"], job["completed_at"] = "success", "success", startedAt.Add(time.Nanosecond)
 		}
 		var value any
 		switch r.URL.Path {
@@ -391,6 +396,15 @@ func recordStagedFixtureAssignment(t *testing.T, store *admission.SQLiteStore, p
 		t.Fatal(err)
 	}
 	ctx := t.Context()
+	oldJob.Store(true)
+	stale, err := source.ResolveExactActiveRunnerAssignment(ctx, repo.GarmID, jobID, target.RunnerID, target.RunnerName)
+	if err != nil {
+		t.Fatalf("fixture did not authenticate the pre-START assignment: %v", err)
+	}
+	if err := store.RecordGuardedDirAssignment(ctx, pin, 1, target, source, stale); !errors.Is(err, admission.ErrGuardedDirLifecycle) {
+		t.Fatalf("pre-START assignment was not refused: %v", err)
+	}
+	oldJob.Store(false)
 	active, err := source.ResolveExactActiveRunnerAssignment(ctx, repo.GarmID, jobID, target.RunnerID, target.RunnerName)
 	if err != nil {
 		t.Fatalf("resolve authenticated actual assignment: %v", err)
