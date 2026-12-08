@@ -291,7 +291,10 @@ func TestSQLiteBackupRestoreRefusesUnsafeDestinationsAndPartialInputs(t *testing
 		t.Fatalf("published canceled restore: %v", err)
 	}
 	public := filepath.Join(dir, "public")
-	if err := os.Mkdir(public, 0755); err != nil {
+	if err := os.Mkdir(public, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(public, 0755); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.BackupSQLite(ctx, filepath.Join(public, "out.db")); err == nil {
