@@ -80,3 +80,7 @@ an invented zero. Root usage never substitutes for Incus pool usage. Neither
 counter describes bytes available to a runner, allocation custody, hard quotas,
 admission, or scaling. The patch does not install a credential, alter any
 Incus authorization, or enable a deployment.
+
+Use the [host pressure operator guide](host-pressure-triage.md) to read
+missing and stale observations, compare a CI slowdown with the correct
+sample window, and check the authority for any placement action.
