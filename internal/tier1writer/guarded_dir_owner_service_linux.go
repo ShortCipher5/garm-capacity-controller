@@ -53,7 +53,13 @@ func ServeFreshGuardedDirOwner(ctx context.Context, birth nativeapi.FreshGuarded
 		return ErrUnavailable
 	}
 	a := owner.Allocation
-	if err := birth.BootstrapRunnerImage(ctx, policy, images); err != nil {
+	if a.StorageLayout == nativeidentity.DirCapsuleLayout {
+		if err := owner.CurrentGeneration.WithCurrent(ctx, a, func(ctx context.Context) error {
+			return birth.BootstrapRunnerImage(ctx, policy, images)
+		}); err != nil {
+			return err
+		}
+	} else if err := birth.BootstrapRunnerImage(ctx, policy, images); err != nil {
 		return err
 	}
 	native, err := birth.Attach(ctx, a, policy)
@@ -73,7 +79,7 @@ func ServeFreshGuardedDirOwner(ctx context.Context, birth nativeapi.FreshGuarded
 			r.Method != http.MethodGet || r.URL.RawQuery != "" || r.URL.RawPath != "" ||
 			(r.URL.Path != nativeidentity.OwnerEpochPath && r.URL.Path != nativeidentity.Path) ||
 			r.Header.Get(nativeidentity.OwnerEpochHeader) != a.OwnerIncarnation ||
-			r.Header.Get(nativeidentity.OwnerEpochScopeHeader) != a.OwnerScopeSHA256 || native.CheckScope(r.Context()) != nil {
+			r.Header.Get(nativeidentity.OwnerEpochScopeHeader) != a.OwnerScopeSHA256 || !dispatch.originalScope(r.Context()) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}

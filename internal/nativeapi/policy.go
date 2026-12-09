@@ -146,6 +146,7 @@ type Prepared struct {
 	pool            Pool
 	allocation      Allocation
 	stagedBootstrap string
+	capsuleLink     bool
 }
 
 func (p Prepared) Body() []byte   { return []byte(p.body) }

@@ -76,7 +76,7 @@ def sample_valid_observed_outcome(manifest: run_acceptance.AcceptanceManifest, b
             {
                 "host": host.name, "repository_id": host.repository_id, "pool_id": host.pool_id,
                 "ready": True, "checks": {
-                    "dir_owner": {"ok": True, "data": {"egress": {"exclusive_path_ready": True}}}
+                    "dir_owner": {"ok": True, "data": {"egress": {"exclusive_path_ready": True, "transport": "paused_private_capsule", "namespace_handoff": "guardian_owned_listener"}}}
                 },
             }
             for host in (manifest.host_a, manifest.host_b)
@@ -328,7 +328,7 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
                     "status": "ready_for_disposable_dir_owner",
                     "runner_release": run_acceptance.PINNED_RUNNER_RELEASE,
                     "hold_reasons": [],
-                    "egress": {"exclusive_path_ready": True},
+                    "egress": {"exclusive_path_ready": True, "transport": "paused_private_capsule", "namespace_handoff": "guardian_owned_listener"},
                 }), ""
             if "preflight" in argv and "intake-broker" in argv[0]:
                 return 0, json.dumps({
@@ -361,7 +361,11 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
         self.assertFalse(ready["passed"])
         self.assertEqual(ready["hold_reasons"], [])
 
-        for egress in (None, {"exclusive_path_ready": False, "transport": "incus_managed_bridge"}):
+        for egress in (
+            None,
+            {"exclusive_path_ready": False, "transport": "incus_managed_bridge"},
+            {"exclusive_path_ready": True, "transport": "incus_managed_bridge"},
+        ):
             with self.subTest(egress=egress):
                 def unsupported_owner(argv: list[str]) -> tuple[int, str, str]:
                     rc, out, err = ready_runner(argv)

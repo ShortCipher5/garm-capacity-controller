@@ -12,13 +12,17 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircapsule"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirfence"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gatewayrpc"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativedomain"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
@@ -27,6 +31,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
+	"golang.org/x/sys/unix"
 )
 
 var (
@@ -45,7 +50,14 @@ type dirOwnerIntakeConfig struct {
 	Continuity             dirintake.ContinuityPin `json:"continuity"`
 }
 
+type dirOwnerCapsuleConfig struct {
+	Endpoint   string               `json:"endpoint"`
+	ServerSPKI string               `json:"server_spki_sha256"`
+	TLS        securefiles.TLSFiles `json:"tls"`
+}
+
 type dirOwnerConfiguration struct {
+	CapsuleAttachment    *dirOwnerCapsuleConfig              `json:"capsule_attachment,omitempty"`
 	EnableDirOwner       bool                                `json:"enable_dir_owner"`
 	DomainDir            string                              `json:"domain_dir"`
 	Daemon               string                              `json:"incusd"`
@@ -122,6 +134,12 @@ func validateDirOwnerConfig(c dirOwnerConfiguration) error {
 		c.ImageByteLimit <= 0 || c.NativeServerName == "" || c.LXCVersion == "" {
 		return errDirOwnerConfig
 	}
+	if c.CapsuleAttachment != nil && (a.StorageLayout != nativeidentity.DirCapsuleLayout ||
+		pool.Bridge != nativeidentity.DirCapsuleBridge || c.IntakeAuthority == nil ||
+		!c.IntakeAuthority.Continuity.Valid() || !c.IntakeAuthority.RequireLocalSettlement ||
+		!capsuleHash(c.CapsuleAttachment.ServerSPKI)) {
+		return errDirOwnerConfig
+	}
 	host, port, err := net.SplitHostPort(c.Listen)
 	n, pErr := strconv.Atoi(port)
 	ip := net.ParseIP(host)
@@ -167,13 +185,26 @@ func inspectDirOwnerPreflight(ctx context.Context, c dirOwnerConfiguration) dirO
 		PolicySHA256:     c.Allocation.PolicyDigest,
 		Egress:           nativedomain.InspectDirEgress(),
 	}
+	if c.CapsuleAttachment != nil {
+		report.Egress.Transport = "paused_private_capsule"
+		report.Egress.NamespaceHandoff = "guardian_owned_listener"
+		attachment, err := openDirOwnerAttachment(c)
+		if err == nil {
+			proof, err := attachment.Read(ctx, c.Allocation.Digest())
+			attachment.Close()
+			if err == nil && proof.EgressLive && proof.NativeSHA256 == c.Policy.NativeSHA256 && proof.StageSHA256 == c.Policy.LauncherSHA256 && proof.ExclusionPolicy == c.ExclusionPolicySHA {
+				report.Egress.ExclusivePathReady = true
+				report.Egress.HoldReason = ""
+			}
+		}
+	}
 	if !report.Egress.ExclusivePathReady {
 		report.HoldReasons = append(report.HoldReasons, report.Egress.HoldReason)
 	}
 	if !c.EnableDirOwner {
 		report.HoldReasons = append(report.HoldReasons, "dir_owner_disabled_in_config")
 	}
-	if err := nativedomain.VerifyPinnedExecutables(ctx, c.Daemon, c.Launcher, c.Policy.NativeSHA256, c.Policy.LauncherSHA256); err != nil {
+	if c.CapsuleAttachment == nil && nativedomain.VerifyPinnedExecutables(ctx, c.Daemon, c.Launcher, c.Policy.NativeSHA256, c.Policy.LauncherSHA256) != nil {
 		report.HoldReasons = append(report.HoldReasons, "pinned_executables_unverified")
 	}
 	pool := c.Policy.Pools[c.Allocation.GARMPoolID]
@@ -241,6 +272,26 @@ func dirOwnerUnit(c dirOwnerConfiguration, path string) (string, error) {
 	if !unitPath(path) || !unitPath(c.DomainDir) || !unitPath(c.Paths.BackingDirectory) || !unitPath(c.Paths.SourceDirectory) {
 		return "", errDirOwnerConfig
 	}
+	if c.CapsuleAttachment != nil {
+		return fmt.Sprintf(`[Unit]
+Description=GARM disposable guarded dir capsule owner
+StopWhenUnneeded=no
+
+[Service]
+Type=exec
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/libexec/garm-capacity/capacity-native-domain --allow-experimental-dir-owner --dir-owner-config=%s
+Restart=no
+NoNewPrivileges=yes
+AppArmorProfile=garm-dir-capsule-owner
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
+DevicePolicy=closed
+StandardOutput=journal
+StandardError=journal
+`, path), nil
+	}
 	return fmt.Sprintf(`[Unit]
 Description=GARM capacity guarded-dir private native owner (experimental, default-off)
 StopWhenUnneeded=no
@@ -289,14 +340,53 @@ func serveConfiguredDirOwner(ctx context.Context, path string) error {
 	return startConfiguredDirOwner(ctx, c)
 }
 
+func openDirOwnerAttachment(c dirOwnerConfiguration) (*dircapsule.AttachmentClient, error) {
+	if c.CapsuleAttachment == nil {
+		return nil, errDirOwnerEgress
+	}
+	trust, err := securefiles.LoadTLS(c.CapsuleAttachment.TLS)
+	if err != nil {
+		return nil, err
+	}
+	return dircapsule.NewAttachmentClient(c.CapsuleAttachment.Endpoint, c.CapsuleAttachment.ServerSPKI, trust)
+}
+
+func confinedCapsuleOwner(backing string) bool {
+	label, err := os.ReadFile("/proc/self/attr/apparmor/current")
+	if err != nil || strings.TrimSpace(string(label)) != "garm-dir-capsule-owner (enforce)" {
+		return false
+	}
+	noNewPrivs, err := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)
+	if err != nil || noNewPrivs != 1 {
+		return false
+	}
+	for _, cap := range []uintptr{unix.CAP_SYS_ADMIN, unix.CAP_SYS_PTRACE, unix.CAP_NET_ADMIN, unix.CAP_BPF} {
+		bounded, err := unix.PrctlRetInt(unix.PR_CAPBSET_READ, cap, 0, 0, 0)
+		if err != nil || bounded != 0 {
+			return false
+		}
+	}
+	for _, directory := range []string{"/etc/garm-dir-egress-authority", "/var/lib/garm-dir-egress-authority", backing} {
+		f, err := os.Open(directory)
+		if err == nil {
+			f.Close()
+			return false
+		}
+		if !errors.Is(err, os.ErrPermission) {
+			return false
+		}
+	}
+	return true
+}
+
 func startConfiguredDirOwner(ctx context.Context, c dirOwnerConfiguration) error {
 	if !c.EnableDirOwner {
 		return errDirOwnerDisabled
 	}
-	if !nativedomain.InspectDirEgress().ExclusivePathReady {
+	if c.CapsuleAttachment == nil {
 		return errDirOwnerEgress
 	}
-	if c.PlatformEnforcement == nil {
+	if c.PlatformEnforcement == nil || !confinedCapsuleOwner(c.Paths.BackingDirectory) || managedgarm.ValidateSupervisorFilePath(c.DomainDir) != nil {
 		return errDirOwnerBoundary
 	}
 	policy, err := nativeapi.NewGuardedDirPolicy(c.Policy)
@@ -412,46 +502,43 @@ func startConfiguredDirOwner(ctx context.Context, c dirOwnerConfiguration) error
 		intakeCoord = dirintake.NewCoordinator(dirintake.CoordinatorConfig{Authority: nil})
 	}
 
-	// Verify the live platform exclusion boundary & independent generation fence
-	// before starting the private Incus daemon.
-	enrollment := dircustody.Enrollment{
-		Allocation:   c.Allocation,
-		Paths:        c.Paths,
-		PolicySHA256: c.ExclusionPolicySHA,
-		InitialHead:  c.InitialKeeperHead,
+	attachmentClient, err := openDirOwnerAttachment(c)
+	if err != nil {
+		return errDirOwnerEgress
 	}
-	verifyBoundary := func(checkCtx context.Context) error {
-		if fenceClient.VerifyCurrent(checkCtx, c.Allocation) != nil {
-			return errDirOwnerBoundary
-		}
-		pr := dircustody.PreflightPlatform(checkCtx, *c.PlatformEnforcement, enrollment)
-		if !pr.Ready {
-			return errDirOwnerBoundary
-		}
-		if _, err := remotedisktelemetry.ProbeGuardedDirAllocation(checkCtx, c.Allocation, c.Paths); err != nil {
+	defer attachmentClient.Close()
+	readAttachment := func(ctx context.Context) (nativeapi.DirCapsuleAttachment, error) {
+		return attachmentClient.Read(ctx, c.Allocation.Digest())
+	}
+	proof, err := readAttachment(ctx)
+	if err != nil || !proof.EgressLive {
+		return errDirOwnerEgress
+	}
+	policySHA, err := dircustody.ComputePlatformPolicySHA256(*c.PlatformEnforcement, c.Allocation, c.Paths)
+	if err != nil || policySHA != c.ExclusionPolicySHA || proof.ExclusionPolicy != policySHA {
+		return errDirOwnerBoundary
+	}
+	verifyStorage := func(ctx context.Context) error {
+		if !remotedisktelemetry.VerifyGuardedDirSource(ctx, c.Allocation, c.Paths) {
 			return errDirOwnerBoundary
 		}
 		return nil
 	}
-	if err := verifyBoundary(ctx); err != nil {
-		return errDirOwnerBoundary
-	}
-
-	domain, err := nativedomain.StartFreshPinned(ctx, c.DomainDir, c.Daemon, c.Launcher, c.Policy.NativeSHA256, c.Policy.LauncherSHA256, verifyBoundary)
-	if err != nil {
-		return errDirOwnerBoundary
-	}
-	defer domain.Close()
-
-	birth, err := nativeapi.BirthGuardedDirPool(ctx, domain, nativeapi.GuardedDirBirthSpec{
-		Pool:       c.Allocation.NativePool,
-		Source:     c.Paths.SourceDirectory,
-		LXCVersion: c.LXCVersion,
-		Verify:     verifyBoundary,
+	verifyCurrent := func(ctx context.Context) error { return fenceClient.VerifyCurrent(ctx, c.Allocation) }
+	var birth nativeapi.FreshGuardedDirPool
+	err = fenceClient.WithCurrent(ctx, c.Allocation, func(ctx context.Context) error {
+		var err error
+		birth, err = nativeapi.BirthGuardedDirCapsulePool(ctx, nativeapi.DirCapsuleBirth{
+			Allocation: c.Allocation, StorageSource: c.Paths.SourceDirectory, LXCVersion: c.LXCVersion,
+			CgroupPath: c.PlatformEnforcement.DaemonDevicePin.CgroupPath, Journal: c.DomainDir,
+			Attachment: proof, Observe: readAttachment, VerifyStorage: verifyStorage, VerifyCurrent: verifyCurrent,
+		}, policy)
+		return err
 	})
 	if err != nil {
-		return errDirOwnerBoundary
+		return fmt.Errorf("create exact capsule pool: %w", err)
 	}
+	defer birth.Close()
 
 	ln, err := net.Listen("tcp", c.Listen)
 	if err != nil {
@@ -473,6 +560,7 @@ func startConfiguredDirOwner(ctx context.Context, c dirOwnerConfiguration) error
 		Custody:             custodyClient,
 		Intake:              intakeCoord,
 		RetirementExclusion: exclusionClient.RequestRetirement,
+		StockRegistration:   attachmentClient.Register,
 	}, tier1writer.GuardedDirOwnerServerConfig{
 		Listener:         ln,
 		TLS:              serverTLS,

@@ -81,11 +81,22 @@ type installedPathDirOwner struct {
 	capturedPayload  protectedboot.Payload
 	commissionRaw    json.RawMessage
 	loseCreateACK    bool
+	registration     *atomic.Pointer[nativeidentity.DirStockRegistration]
+}
+
+func (o *installedPathDirOwner) RegisterStock(_ context.Context, in nativeidentity.DirStockRegistration) error {
+	if in != (nativeidentity.DirStockRegistration{AllocationSHA256: o.pin.Allocation.Digest(), RunnerName: "runner-original", RunnerID: 123}) {
+		return ErrConflict
+	}
+	if !o.registration.CompareAndSwap(nil, &in) && *o.registration.Load() != in {
+		return ErrConflict
+	}
+	return nil
 }
 
 func (o *installedPathDirOwner) Create(ctx context.Context, generation uint64, a nativeidentity.DirAllocation, plan admission.ExecutionPlan, userData string) (nativeidentity.DirIncarnation, error) {
 	var zero nativeidentity.DirIncarnation
-	if o.creates.Add(1) != 1 {
+	if o.registration.Load() == nil || o.creates.Add(1) != 1 {
 		return zero, ErrConflict
 	}
 	payload, err := protectedboot.Decode([]byte(userData))
@@ -190,7 +201,7 @@ func makeTestNFTJSONWithHandles(t *testing.T, spec dirintake.MediatedEgressSpec,
 func setupInstalledPathEnv(t *testing.T, customComm func(dirintake.BrokerCommissioner) dirintake.BrokerCommissioner, omitComm bool, loseCreateACK bool) *installedPathFixtureEnv {
 	t.Helper()
 	ctx := t.Context()
-	f := setupActiveTier1BackendFixture(t, nativeidentity.DirStorageBackend)
+	f := setupActiveTier1FixtureWithBridge(t, nativeidentity.DirStorageBackend, nativeidentity.DirCapsuleBridge, false)
 	srv, writerServer := startTestWriterServer(t, ctx, f, f.writer1TLS)
 	store := srv.Store()
 
@@ -201,7 +212,7 @@ func setupInstalledPathEnv(t *testing.T, customComm func(dirintake.BrokerCommiss
 		t.Fatal(err)
 	}
 	a := fixtureDirAllocation(f, obsA)
-	a.Version, a.RequestKey = nativeidentity.DirStagedAllocationVersion, a.ID
+	a.Version, a.RequestKey, a.StorageLayout = nativeidentity.DirStagedAllocationVersion, a.ID, nativeidentity.DirCapsuleLayout
 
 	_, _, fenceReaderA, _, _ := startFixtureDirFence(t, f, a)
 
@@ -284,6 +295,7 @@ func setupInstalledPathEnv(t *testing.T, customComm func(dirintake.BrokerCommiss
 		})
 	}
 	var continuityMode atomic.Int32
+	var registration atomic.Pointer[nativeidentity.DirStockRegistration]
 	brokerSigner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{61}, ed25519.SeedSize))
 	contSigner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{77}, ed25519.SeedSize))
 	contPub := contSigner.Public().(ed25519.PublicKey)
@@ -299,7 +311,7 @@ func setupInstalledPathEnv(t *testing.T, customComm func(dirintake.BrokerCommiss
 	authority := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		peer := writeranchor.CheckpointKey(r.TLS.PeerCertificates[0])
 		var query dirintake.ContinuityRequest
-		if r.Method != http.MethodPost || r.URL.Path != dirintake.RouteReadContinuity ||
+		if registration.Load() == nil || r.Method != http.MethodPost || r.URL.Path != dirintake.RouteReadContinuity ||
 			(peer != brokerReaderPin && peer != writerReaderPin) ||
 			json.NewDecoder(r.Body).Decode(&query) != nil || query.LeaseID != pin.LeaseID ||
 			query.EnforcementSHA256 != pin.EnforcementSHA256 || query.Binding != dirintake.BindContinuity(a, 123, "runner-original") {
@@ -460,7 +472,13 @@ func setupInstalledPathEnv(t *testing.T, customComm func(dirintake.BrokerCommiss
 	}
 	t.Cleanup(commClient.Close)
 
-	ownerIntake := dirintake.NewCoordinator(dirintake.CoordinatorConfig{Authority: ownerAuthClient})
+	ownerIntake := dirintake.NewCoordinator(dirintake.CoordinatorConfig{Authority: ownerAuthClient,
+		LocalObserver: func(_ context.Context, pre nativeidentity.DirPreStart) (string, error) {
+			if pre.Allocation != a {
+				return "", dirintake.ErrIntakeConflict
+			}
+			return localSHA, nil
+		}})
 	writerIntake := dirintake.NewCoordinator(dirintake.CoordinatorConfig{Authority: readerAuthClient})
 
 	clientCfg := ClientConfig{Endpoint: writerServer.URL, ServerLeafFingerprint: f.writer1FP}
@@ -489,6 +507,7 @@ func setupInstalledPathEnv(t *testing.T, customComm func(dirintake.BrokerCommiss
 		expectedCASHA:    caSHA,
 		expectedProxyURL: "http://10.200.9.1:9448",
 		loseCreateACK:    loseCreateACK,
+		registration:     &registration,
 	}
 	owner.writer.Store(mkWriterClient(f.dirOwnerTLS))
 	ownerLeaf := nativeidentity.Fingerprint(cfgA.TLS.Certificates[0].Certificate[0])

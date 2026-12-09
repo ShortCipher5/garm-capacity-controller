@@ -1,5 +1,6 @@
 {
   "enable_dir_owner": false,
+  "capsule_attachment": null,
   "domain_dir": "/var/lib/garm-dir-owner/domain",
   "incusd": "/usr/libexec/incus/incusd",
   "launcher": "/usr/libexec/garm-capacity/capacity-native-launch",

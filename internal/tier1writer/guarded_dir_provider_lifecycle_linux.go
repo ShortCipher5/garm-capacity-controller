@@ -143,7 +143,11 @@ func (s *Server) serveGuardedDirProviderDelete(w http.ResponseWriter, r *http.Re
 	if original.Release == nil {
 		_, owner, _, err := s.originalDirOwner(ctx, original.Original)
 		if err != nil {
-			hold(gateway.NativeStockBlockedOwnerFence)
+			if original.DeleteRecorded {
+				hold(gateway.NativeStockBlockedDirRetirement)
+			} else {
+				hold(gateway.NativeStockBlockedOwnerFence)
+			}
 			return
 		}
 		retirer, ok := owner.(guardedDirOriginalRetirer)

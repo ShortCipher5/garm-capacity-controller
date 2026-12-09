@@ -21,11 +21,12 @@ import (
 var ErrImage = errors.New("native runtime image input or reproducibility check refused")
 
 const (
-	Version           = "native-runtime-image/v3"
-	DirCapsuleVersion = "dir-capsule-runtime/v1"
-	DirCapsuleStage   = "usr/lib/garm-capacity/dir-egress-stage"
-	DirCapsuleIP      = "usr/bin/ip"
-	DirCapsuleState   = "var/lib/garm-dir-capsule"
+	Version               = "native-runtime-image/v3"
+	DirCapsuleVersion     = "dir-capsule-runtime/v1"
+	DirCapsuleStage       = "usr/lib/garm-capacity/dir-egress-stage"
+	DirCapsuleIP          = "usr/bin/ip"
+	DirCapsuleState       = "var/lib/garm-dir-capsule"
+	DirCapsuleBackingMask = "var/lib/garm-dir-custody/backing"
 )
 
 type File struct {
@@ -53,7 +54,7 @@ var emptyDirs = []string{"dev", "proc", "sys", "run", "tmp", "var/lib/garm-capac
 
 func (m Manifest) runtimeDirs() []string {
 	if m.Version == DirCapsuleVersion {
-		return append(emptyDirs, DirCapsuleState)
+		return append(emptyDirs, DirCapsuleState, DirCapsuleBackingMask)
 	}
 	return emptyDirs
 }

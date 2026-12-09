@@ -40,8 +40,10 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircapsule"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
@@ -50,10 +52,17 @@ import (
 
 const usage = "capacity-dir-intake-broker provision|provision-ca|preflight|serve [--allow-experimental-dir-intake-broker] PRIVATE_CONFIG"
 
+type capsuleSettlementConfig struct {
+	Endpoint   string               `json:"endpoint"`
+	ServerSPKI string               `json:"server_spki_sha256"`
+	TLS        securefiles.TLSFiles `json:"tls"`
+}
+
 type capsuleRelayConfig struct {
-	Listen       string               `json:"listen"`
-	TLS          securefiles.TLSFiles `json:"tls"`
-	GuardianSPKI string               `json:"guardian_spki_sha256"`
+	Settlement   *capsuleSettlementConfig `json:"settlement,omitempty"`
+	Listen       string                   `json:"listen"`
+	TLS          securefiles.TLSFiles     `json:"tls"`
+	GuardianSPKI string                   `json:"guardian_spki_sha256"`
 }
 
 type configuration struct {
@@ -475,6 +484,28 @@ func serve(ctx context.Context, cfg configuration) error {
 			}
 			return nil
 		},
+	}
+
+	if cfg.Enrollment.Allocation.StorageLayout == nativeidentity.DirCapsuleLayout {
+		if cfg.CapsuleRelay == nil || cfg.CapsuleRelay.Settlement == nil || !cfg.Enrollment.RequireLocalSettlement {
+			return dirintake.ErrIntakeAuthorityUnavailable
+		}
+		settlement := cfg.CapsuleRelay.Settlement
+		for _, path := range []string{settlement.TLS.CA, settlement.TLS.Certificate, settlement.TLS.Key} {
+			if managedgarm.ValidateSupervisorFilePath(path) != nil {
+				return dirintake.ErrIntakeAuthorityUnavailable
+			}
+		}
+		trust, err := securefiles.LoadTLS(settlement.TLS)
+		if err != nil {
+			return err
+		}
+		client, err := dircapsule.NewAttachmentClient(settlement.Endpoint, settlement.ServerSPKI, trust)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+		brokerCfg.LocalObserver = client.ReadSettlement
 	}
 
 	for _, path := range []string{cfg.ContinuityAuthority.TLS.CA, cfg.ContinuityAuthority.TLS.Certificate, cfg.ContinuityAuthority.TLS.Key} {

@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
@@ -97,4 +99,22 @@ func (c *capsule) waitNative(ctx context.Context, config Config) error {
 		}
 	}
 	return fmt.Errorf("capsule exited before pinned Incus identity (inspect nspawn/idmapped mount and nested Incus diagnostics): %w", ErrAttachment)
+}
+
+// The capsule runs in a guardian-created scope beneath the independently
+// BPF-fenced slice. The original guest path is relative to the scope root.
+func capsuleCgroup(pid int, slice string) (string, error) {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
+	row := strings.TrimSuffix(string(raw), "\n")
+	path := "/sys/fs/cgroup" + strings.TrimPrefix(row, "0::")
+	if err != nil || !strings.HasPrefix(row, "0::/") || strings.Contains(row, "\n") ||
+		filepath.Clean(path) != path || !strings.HasPrefix(path, slice+"/") {
+		return "", ErrAttachment
+	}
+	path = strings.TrimSuffix(path, "/init.scope")
+	scope := strings.TrimPrefix(path, slice+"/")
+	if !strings.HasSuffix(scope, ".scope") || strings.Contains(scope, "/") {
+		return "", ErrAttachment
+	}
+	return path, nil
 }

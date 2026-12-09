@@ -85,6 +85,18 @@ func (o *GuardedDirNativeOwner) Retire(ctx context.Context, generation uint64, o
 	if err != nil {
 		return err
 	}
+	if c.Allocation.StorageLayout == nativeidentity.DirCapsuleLayout {
+		if _, err := c.Writer.retainGuardedDirTerminal(ctx, generation, original, o.retirement.terminal, challenge, c.OwnerKey); err != nil {
+			return err
+		}
+		if err := c.Native.WithdrawCapsuleExport(ctx, o.retirement.terminal); err != nil {
+			return err
+		}
+		challenge, err = dirOwnerChallenge()
+		if err != nil {
+			return err
+		}
+	}
 	var exclusion json.RawMessage
 	if !o.retirement.storageAttempted && c.RetirementExclusion != nil {
 		proof, err := o.retirement.terminal.Attest(challenge, c.OwnerKey)

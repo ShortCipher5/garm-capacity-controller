@@ -235,7 +235,12 @@ def run_json_command(runner: Runner, argv: list[str]) -> tuple[bool, dict[str, A
 
 def _owner_egress_ready(owner: Any) -> bool:
     egress = owner.get("egress") if isinstance(owner, dict) else None
-    return isinstance(egress, dict) and egress.get("exclusive_path_ready") is True
+    return (
+        isinstance(egress, dict)
+        and egress.get("exclusive_path_ready") is True
+        and egress.get("transport") == "paused_private_capsule"
+        and egress.get("namespace_handoff") == "guardian_owned_listener"
+    )
 
 
 def preflight_host(manifest: AcceptanceManifest, host: HostSpec, runner: Runner) -> dict[str, Any]:

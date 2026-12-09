@@ -37,10 +37,11 @@ const (
 var ErrAttachment = errors.New("exclusive dir capsule attachment unavailable; preserve original")
 
 type linkSpec struct {
-	Bridge       string `json:"bridge"`
-	BrokerPrefix string `json:"broker_prefix"`
-	Port         uint16 `json:"port"`
-	NativeSHA256 string `json:"native_sha256"`
+	Bridge          string `json:"bridge"`
+	BrokerPrefix    string `json:"broker_prefix"`
+	Port            uint16 `json:"port"`
+	NativeSHA256    string `json:"native_sha256"`
+	AppArmorProfile string `json:"apparmor_profile,omitempty"`
 }
 
 func privateIPv4(s string) bool {
@@ -153,9 +154,6 @@ func RunStage() error {
 	if netifs, err := net.Interfaces(); err != nil || len(netifs) != 1 || netifs[0].Name != "lo" {
 		return fmt.Errorf("check fresh capsule network namespace: %w", ErrAttachment)
 	}
-	if err := restrictCapsuleSockets(); err != nil {
-		return err
-	}
 	control, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: ControlPath, Net: "unix"})
 	if err != nil {
 		return fmt.Errorf("connect paused capsule control socket: %w", err)
@@ -180,6 +178,23 @@ func RunStage() error {
 	}
 	defer native.Close()
 	if err := verifyFile(native, spec.NativeSHA256); err != nil {
+		return err
+	}
+	if spec.AppArmorProfile != "" {
+		if !validAppArmorName(spec.AppArmorProfile) {
+			return ErrAttachment
+		}
+		attr, err := os.OpenFile("/proc/self/attr/apparmor/current", os.O_WRONLY, 0)
+		if err != nil {
+			return fmt.Errorf("open AppArmor transition on paused PID: %w", err)
+		}
+		_, err = io.WriteString(attr, "changeprofile "+spec.AppArmorProfile)
+		closeErr := attr.Close()
+		if err != nil || closeErr != nil {
+			return fmt.Errorf("enter commissioned AppArmor profile before daemon exec: %w", errors.Join(err, closeErr))
+		}
+	}
+	if err := restrictCapsuleSockets(); err != nil {
 		return err
 	}
 	for _, op := range [][]string{
@@ -220,4 +235,16 @@ func RunStage() error {
 	}
 	return syscall.Exec(fmt.Sprintf("/proc/self/fd/%d", native.Fd()), []string{"incusd", "--group=root"},
 		[]string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "INCUS_DIR=" + StoragePath + "/incus", "TMPDIR=" + StoragePath + "/tmp", "INCUS_EXEC_PATH=/proc/self/exe"})
+}
+
+func validAppArmorName(s string) bool {
+	if len(s) == 0 || len(s) > 128 || s == "." || s == ".." {
+		return false
+	}
+	for _, c := range s {
+		if c != '-' && c != '_' && c != '.' && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return true
 }

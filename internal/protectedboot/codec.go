@@ -153,7 +153,10 @@ func validJIT(s, name string) bool {
 	return true
 }
 
-type Binding struct{ DomainID, PolicyDigest, ResourceID, ImageFingerprint string }
+type Binding struct {
+	DomainID, PolicyDigest, ResourceID, ImageFingerprint string
+	CapsuleLink                                          bool
+}
 type Manifest struct {
 	Version          string                 `json:"version"`
 	DomainID         string                 `json:"domain_id"`
@@ -163,6 +166,7 @@ type Manifest struct {
 	RunnerName       string                 `json:"runner_name"`
 	Image            ImageDescriptor        `json:"image"`
 	Mediation        *ControlPlaneMediation `json:"mediation,omitempty"`
+	CapsuleLink      bool                   `json:"capsule_link,omitempty"`
 }
 type File struct {
 	Path   string
@@ -185,7 +189,12 @@ func Materialize(p Payload, b Binding) ([2]File, error) {
 		}
 		return [2]File{}, ErrPayload
 	}
-	manifest, e := json.Marshal(Manifest{Version, b.DomainID, b.PolicyDigest, b.ResourceID, b.ImageFingerprint, p.RunnerName, p.Image, p.Mediation})
+	if b.CapsuleLink {
+		if _, err := CapsulePeer(p.Mediation); err != nil {
+			return [2]File{}, err
+		}
+	}
+	manifest, e := json.Marshal(Manifest{Version, b.DomainID, b.PolicyDigest, b.ResourceID, b.ImageFingerprint, p.RunnerName, p.Image, p.Mediation, b.CapsuleLink})
 	if e != nil {
 		return [2]File{}, ErrPayload
 	}

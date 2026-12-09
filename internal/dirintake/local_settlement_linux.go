@@ -30,7 +30,7 @@ func ObserveLocalGuestSettlement(ctx context.Context, paths remotedisktelemetry.
 		!filepath.IsAbs(paths.SourceDirectory) || filepath.Clean(paths.SourceDirectory) != paths.SourceDirectory {
 		return "", ErrIntakePending
 	}
-	rootRel := filepath.Join("containers", pre.NativeName, "rootfs")
+	rootRel := pre.Allocation.RunnerRoot(pre.NativeName)
 	if !remotedisktelemetry.VerifyGuardedDirRoot(ctx, paths, rootRel, pre) {
 		return "", ErrIntakeConflict
 	}

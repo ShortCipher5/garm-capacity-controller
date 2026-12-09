@@ -18,9 +18,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirfence"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeids"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeimage"
@@ -41,6 +43,8 @@ type Config struct {
 	RelayAddress          string                              `json:"relay_address"`
 	FenceEndpoint         string                              `json:"generation_fence_endpoint"`
 	FenceSPKI             string                              `json:"generation_fence_spki_sha256"`
+	StoragePlatform       *dircustody.PlatformConfig          `json:"storage_platform,omitempty"`
+	ExclusionPolicySHA    string                              `json:"exclusion_policy_sha256,omitempty"`
 	RelaySPKI             string                              `json:"relay_spki_sha256"`
 }
 
@@ -104,6 +108,27 @@ func (a *authority) read(ctx context.Context, req dirintake.ContinuityRequest) (
 	}
 	sig := ed25519.Sign(a.key, append([]byte("garm-dir-egress-continuity-sign/v2\x00"), raw...))
 	return dirintake.ContinuityEnvelope{Statement: statement, SignatureHex: hex.EncodeToString(sig)}, nil
+}
+
+// register consumes only the existing lease's one stock registration.
+// A repeated acknowledgement never installs a new identity or lease.
+func (a *authority) register(ctx context.Context, allocation nativeidentity.DirAllocation, req nativeidentity.DirStockRegistration, record func() error) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !req.Valid() || req.AllocationSHA256 != allocation.Digest() || a.closed || a.start.IsZero() || !a.live(ctx) {
+		return ErrAttachment
+	}
+	if a.binding.RunnerID != 0 {
+		if a.binding.RunnerID == req.RunnerID && a.binding.RunnerName == req.RunnerName {
+			return nil
+		}
+		return ErrAttachment
+	}
+	if err := record(); err != nil {
+		return err
+	}
+	a.binding = dirintake.BindContinuity(allocation, req.RunnerID, req.RunnerName)
+	return nil
 }
 
 func bootID() string {
@@ -171,19 +196,29 @@ type Inputs struct {
 	WriterSPKI  string
 	FenceTLS    *tls.Config
 	RelayTLS    *tls.Config
+	Owner       *OwnerListener
 }
 
 // Serve starts the real disposable capsule and the separate read-only v2
 // authority. No resumed birth or cookie from disk can mint a live lease.
 func Serve(ctx context.Context, config Config, in Inputs) error {
 	a := config.Allocation
+	dynamic := in.Owner != nil && config.RunnerID == 0 && config.RunnerName == ""
 	if ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 || !a.Valid() || !a.Staged() || a.BootID != bootID() ||
 		len(in.Signer) != ed25519.PrivateKeySize || config.Host.BrokerAddress() == "" ||
-		config.RunnerID <= 0 || config.RunnerName == "" ||
+		(!dynamic && (config.RunnerID <= 0 || config.RunnerName == "")) ||
 		managedgarm.ValidateSupervisorFilePath(in.StateRoot) != nil || !rootDirectory(in.StateRoot) {
 		return ErrAttachment
 	}
 	pin := config.Pin(in.Signer.Public().(ed25519.PublicKey))
+	if in.Owner != nil && (a.StorageLayout != nativeidentity.DirCapsuleLayout ||
+		in.Owner.OwnerSPKI == in.BrokerSPKI || in.Owner.OwnerSPKI == in.WriterSPKI ||
+		in.Owner.SettlementSPKI == in.BrokerSPKI || in.Owner.SettlementSPKI == in.WriterSPKI ||
+		in.Owner.SettlementSPKI == dirintake.TLSServerPin(in.RelayTLS) ||
+		dirintake.TLSServerPin(in.Owner.TLS) == dirintake.TLSServerPin(in.ProofTLS) ||
+		in.Owner.OwnerSPKI == dirintake.TLSServerPin(in.RelayTLS)) {
+		return ErrAttachment
+	}
 	if !pin.Valid() ||
 		config.RelaySPKI == dirintake.TLSServerPin(in.ProofTLS) ||
 		dirintake.TLSServerPin(in.RelayTLS) == dirintake.TLSServerPin(in.ProofTLS) {
@@ -206,6 +241,33 @@ func Serve(ctx context.Context, config Config, in Inputs) error {
 	if err := checkGeneration(ctx); err != nil {
 		return fmt.Errorf("verify original independently fenced owner generation: %w", err)
 	}
+	if in.Owner != nil {
+		host := config.Host
+		slice := strings.TrimSuffix(host.DaemonSlice, ".slice")
+		if !validAppArmorName(host.NativeHostname) || strings.ContainsAny(host.NativeHostname, "_.") ||
+			slice == host.DaemonSlice || slice == "" || strings.ContainsAny(slice, "-_.") || !validAppArmorName(slice) ||
+			config.StoragePlatform == nil || config.StoragePlatform.RequireLiveDaemonInGrp ||
+			config.StoragePlatform.DaemonDevicePin.CgroupPath != "/sys/fs/cgroup/"+host.DaemonSlice ||
+			config.StoragePlatform.DaemonDevicePin.BirthID != a.DomainID ||
+			config.StoragePlatform.DaemonAppArmorProfile != host.AppArmorProfile || !validAppArmorName(host.AppArmorProfile) ||
+			config.Paths.BackingDirectory != "/"+nativeimage.DirCapsuleBackingMask {
+			return fmt.Errorf("enroll a dedicated device-filtered capsule slice, backing mask and AppArmor profile: %w", ErrAttachment)
+		}
+	}
+	verifyStoragePlatform := func(ctx context.Context, attached bool) error {
+		if in.Owner == nil {
+			return nil
+		}
+		enrollment := dircustody.Enrollment{Allocation: a, Paths: config.Paths, PolicySHA256: config.ExclusionPolicySHA}
+		pr := dircustody.PreflightPlatform(ctx, *config.StoragePlatform, enrollment)
+		if !pr.Ready || attached && pr.CheckedPIDs == 0 || !attached && pr.CheckedPIDs != 0 {
+			return fmt.Errorf("verify independent capsule storage confinement %v: %w", pr.HoldReasons, ErrAttachment)
+		}
+		return nil
+	}
+	if err := verifyStoragePlatform(ctx, false); err != nil {
+		return err
+	}
 	proof := &authority{pin: pin, binding: dirintake.BindContinuity(a, config.RunnerID, config.RunnerName), key: in.Signer, now: time.Now}
 	server, err := dirintake.NewContinuityReadServer(in.ProofListen, in.ProofTLS, in.BrokerSPKI, in.WriterSPKI, proof.read)
 	if err != nil {
@@ -217,8 +279,10 @@ func Serve(ctx context.Context, config Config, in Inputs) error {
 	if _, err := remotedisktelemetry.ProbeGuardedDirAllocation(ctx, a, config.Paths); err != nil {
 		return fmt.Errorf("verify original protected ext4 allocation: %w", err)
 	}
-	if err := checkStock(ctx, config, in.Stock); err != nil {
-		return err
+	if !dynamic {
+		if err := checkStock(ctx, config, in.Stock); err != nil {
+			return err
+		}
 	}
 	checkRelay, cancel := context.WithTimeout(ctx, 5*time.Second)
 	broker, err := relayDialer.DialContext(checkRelay, "tcp", config.RelayAddress)
@@ -259,6 +323,9 @@ func Serve(ctx context.Context, config Config, in Inputs) error {
 	if _, err := remotedisktelemetry.ProbeGuardedDirAllocation(ctx, a, config.Paths); err != nil {
 		return fmt.Errorf("reverify original protected ext4 allocation before release: %w", err)
 	}
+	if err := verifyStoragePlatform(ctx, true); err != nil {
+		return err
+	}
 	if err := capsule.checkExt4Export(a.SourceDirectory); err != nil {
 		return fmt.Errorf("verify original ext4 device and inode inside the paused capsule: %w", err)
 	}
@@ -283,7 +350,60 @@ func Serve(ctx context.Context, config Config, in Inputs) error {
 		return checkGeneration(readCtx) == nil && capsule.alive() && bootID() == a.BootID &&
 			capsule.sameNetworkNamespace() && relay.ctx.Err() == nil
 	}
-	exited := make(chan error, 1)
+	exited := make(chan error, 2)
+	if in.Owner != nil {
+		executable, err := os.Open(fmt.Sprintf("/proc/%d/exe", capsule.pid))
+		if err != nil {
+			return ErrAttachment
+		}
+		defer executable.Close()
+		uid, err := executableUID(executable)
+		if err != nil || verifyFile(executable, config.Host.NativeSHA256) != nil {
+			return ErrAttachment
+		}
+		group, err := capsuleCgroup(capsule.pid, config.StoragePlatform.DaemonDevicePin.CgroupPath)
+		if err != nil {
+			return err
+		}
+		attachment := nativeapi.DirCapsuleAttachment{CgroupPath: group, ExclusionPolicy: config.ExclusionPolicySHA, BrokerAddress: config.Host.BrokerAddress(), AllocationSHA256: a.Digest(), PID: capsule.pid,
+			UID: capsule.mappedUID, ExecutableUID: uid, NetworkInode: capsule.networkInode(),
+			NativeSHA256: config.Host.NativeSHA256, StageSHA256: config.Host.StageSHA256,
+			Runner: config.RunnerName, RunnerID: config.RunnerID}
+		owner, err := in.Owner.server(a.Digest(), func(ctx context.Context) (nativeapi.DirCapsuleAttachment, error) {
+			current := attachment
+			if ctx.Err() != nil || !capsule.alive() || !capsule.sameNetworkNamespace() ||
+				capsule.checkExt4Export(a.SourceDirectory) != nil || verifyStoragePlatform(ctx, true) != nil {
+				return nativeapi.DirCapsuleAttachment{}, ErrAttachment
+			}
+			proof.mu.Lock()
+			defer proof.mu.Unlock()
+			current.EgressLive = !proof.closed && proof.live(ctx)
+			current.Runner, current.RunnerID = proof.binding.RunnerName, proof.binding.RunnerID
+			return current, nil
+		}, func(ctx context.Context, requested nativeidentity.DirStockRegistration) error {
+			return proof.register(ctx, a, requested, func() error {
+				binding := config
+				binding.RunnerName, binding.RunnerID = requested.RunnerName, requested.RunnerID
+				if err := checkStock(ctx, binding, in.Stock); err != nil {
+					return err
+				}
+				return writeRecord(dir, "registration.json", requested)
+			})
+		}, func(ctx context.Context, pre nativeidentity.DirPreStart) (string, error) {
+			proof.mu.Lock()
+			matches := proof.binding.RunnerID > 0 && proof.binding.RunnerName == pre.NativeName
+			proof.mu.Unlock()
+			if !matches || !capsule.alive() || capsule.checkExt4Export(a.SourceDirectory) != nil || verifyStoragePlatform(ctx, true) != nil {
+				return "", ErrAttachment
+			}
+			return dirintake.ObserveLocalGuestSettlement(ctx, config.Paths, pre)
+		})
+		if err != nil {
+			return err
+		}
+		defer owner.Close()
+		go func() { exited <- owner.ListenAndServeTLS("", "") }()
+	}
 	go func() { exited <- server.ListenAndServeTLS("", "") }()
 	defer func() {
 		proof.mu.Lock()
@@ -291,14 +411,23 @@ func Serve(ctx context.Context, config Config, in Inputs) error {
 		proof.mu.Unlock()
 		server.Close()
 	}()
-	select {
-	case err := <-exited:
-		return err
-	case <-capsule.exited:
-		return ErrAttachment
-	case <-relay.done:
-		return ErrAttachment
-	case <-ctx.Done():
-		return nil
+	relayDone := relay.done
+	for {
+		select {
+		case err := <-exited:
+			return err
+		case <-capsule.exited:
+			return ErrAttachment
+		case <-relayDone:
+			proof.mu.Lock()
+			proof.closed = true
+			proof.mu.Unlock()
+			relayDone = nil
+			if in.Owner == nil {
+				return ErrAttachment
+			}
+		case <-ctx.Done():
+			return nil
+		}
 	}
 }

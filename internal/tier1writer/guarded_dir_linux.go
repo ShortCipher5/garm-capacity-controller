@@ -152,6 +152,11 @@ func (s *Server) AttachGuardedDirWriter(ctx context.Context, entries []GuardedDi
 		if entry.RetainedOnly && (!a.Staged() || entry.Provider != nil) {
 			return ErrUnavailable
 		}
+		if a.StorageLayout == nativeidentity.DirCapsuleLayout &&
+			(!entry.RequireContinuity || !entry.ContinuityPin.Valid() || entry.Intake == nil ||
+				!entry.RetainedOnly && (entry.Fence == nil || entry.Continuity == nil)) {
+			return ErrUnavailable
+		}
 		if entry.Provider != nil {
 			provider := entry.Provider
 			if !a.Staged() || provider.Owner == nil || provider.Metadata == nil ||
@@ -748,22 +753,32 @@ func (c *Client) CompleteGuardedDirRetirement(ctx context.Context, custody *dirc
 func (c *Client) completeGuardedDirRetirement(ctx context.Context, custody *dircustody.Client, generation uint64,
 	original nativeidentity.DirIncarnation, terminal nativeapi.DirProcessTerminal, challenge string,
 	signer ed25519.PrivateKey, exclusion json.RawMessage) (GuardedDirReleaseResponse, bool, error) {
-	var none GuardedDirReleaseResponse
-	if custody == nil || !original.Valid() {
-		return none, false, ErrConflict
+	proof, err := c.retainGuardedDirTerminal(ctx, generation, original, terminal, challenge, signer)
+	if err != nil {
+		return GuardedDirReleaseResponse{}, false, err
+	}
+	return c.releaseGuardedDirTerminal(ctx, custody, generation, original, proof, exclusion)
+}
+
+func (c *Client) retainGuardedDirTerminal(ctx context.Context, generation uint64,
+	original nativeidentity.DirIncarnation, terminal nativeapi.DirProcessTerminal, challenge string,
+	signer ed25519.PrivateKey) (nativeidentity.DirProcessRetirementEnvelope, error) {
+	var none nativeidentity.DirProcessRetirementEnvelope
+	if !original.Valid() {
+		return none, ErrConflict
 	}
 	retained, err := terminal.Retain(signer)
 	if err != nil {
-		return none, false, err
+		return none, err
 	}
 	proof, err := terminal.Attest(challenge, signer)
 	if err != nil || retained.Statement.OriginalSHA256 != original.Digest() {
-		return none, false, ErrConflict
+		return none, ErrConflict
 	}
 	ownerRaw, err := json.Marshal(proof)
 	retainedRaw, retainedErr := json.Marshal(retained)
 	if err != nil || retainedErr != nil {
-		return none, false, ErrConflict
+		return none, ErrConflict
 	}
 	s := proof.Statement
 	requestKey := original.PreStart.Allocation.RequestKey
@@ -771,13 +786,32 @@ func (c *Client) completeGuardedDirRetirement(ctx context.Context, custody *dirc
 		OperationID: DeterministicOperationID("dir-owner-terminal", requestKey+"\x00"+challenge), Generation: generation},
 		RequestKey: requestKey, Report: admission.GuardedDirLifecycleReport{Challenge: challenge, OwnerProof: ownerRaw,
 			Delete: &admission.DirDeleteRecord{Claim: s.DeleteClaim, Operation: s.DeleteOperation, ProcessRecord: s.TerminalRecord, RetainedProcess: retainedRaw}}}
-	if _, err := c.RecordGuardedDir(ctx, recorded); err != nil {
-		actual, readErr := c.ReadGuardedDirRetainedDelete(ctx, GuardedDirRetainedDeleteRequest{Generation: generation, RequestKey: requestKey})
-		if readErr != nil || actual.Claim != s.DeleteClaim || actual.Operation != s.DeleteOperation ||
-			actual.ProcessRecord != s.TerminalRecord || !bytes.Equal(actual.RetainedProcess, retainedRaw) {
-			return none, false, err
+	read := func() bool {
+		actual, err := c.ReadGuardedDirRetainedDelete(ctx, GuardedDirRetainedDeleteRequest{Generation: generation, RequestKey: requestKey})
+		return err == nil && actual.Claim == s.DeleteClaim && actual.Operation == s.DeleteOperation &&
+			actual.ProcessRecord == s.TerminalRecord && bytes.Equal(actual.RetainedProcess, retainedRaw)
+	}
+	if !read() {
+		if _, err := c.RecordGuardedDir(ctx, recorded); err != nil && !read() {
+			return none, err
 		}
 	}
+	return proof, nil
+}
+
+func (c *Client) releaseGuardedDirTerminal(ctx context.Context, custody *dircustody.Client, generation uint64,
+	original nativeidentity.DirIncarnation, proof nativeidentity.DirProcessRetirementEnvelope, exclusion json.RawMessage) (GuardedDirReleaseResponse, bool, error) {
+	var none GuardedDirReleaseResponse
+	if custody == nil || !original.Valid() {
+		return none, false, ErrConflict
+	}
+	ownerRaw, err := json.Marshal(proof)
+	if err != nil {
+		return none, false, ErrConflict
+	}
+	s := proof.Statement
+	challenge, requestKey := s.Challenge, original.PreStart.Allocation.RequestKey
+
 	if len(exclusion) > 0 {
 		// A missing acknowledgement is not an invitation to retry physical
 		// retirement. The next call is the independent release lookup.

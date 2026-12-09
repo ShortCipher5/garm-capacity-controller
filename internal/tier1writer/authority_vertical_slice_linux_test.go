@@ -142,6 +142,8 @@ type activeWriterFixture struct {
 	dirStockOriginalRetired    atomic.Bool
 	dirStockNextCreateVisible  atomic.Bool
 	dirOwnerDispatch           atomic.Pointer[http.Handler]
+	dirOwnerDispatchB          atomic.Pointer[http.Handler]
+	dirOwnerTLSB               *tls.Config
 	dirOwnerB                  jobobserver.Owner
 	dirHostBindingSeqB         int64
 }
@@ -152,8 +154,13 @@ func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
 
 func setupActiveTier1BackendFixture(t *testing.T, backend string, secondDir ...bool) *activeWriterFixture {
 	t.Helper()
+	return setupActiveTier1FixtureWithBridge(t, backend, "bridge", len(secondDir) == 1 && secondDir[0])
+}
+
+func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, twoDir bool) *activeWriterFixture {
+	t.Helper()
 	ctx := context.Background()
-	twoDir := backend == nativeidentity.DirStorageBackend && len(secondDir) == 1 && secondDir[0]
+	twoDir = backend == nativeidentity.DirStorageBackend && twoDir
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -214,7 +221,7 @@ func setupActiveTier1BackendFixture(t *testing.T, backend string, secondDir ...b
 	poolSpec := nativeapi.Pool{
 		Flavor: "small", Image: "prebuilt", Fingerprint: strings.Repeat("f", 64),
 		Type: "container", Arch: "amd64", ExpectedProfiles: []string{"runner"},
-		StoragePool: "storage", Bridge: "bridge", ZFSDataset: "private", ProtectedImage: &img,
+		StoragePool: "storage", Bridge: bridge, ZFSDataset: "private", ProtectedImage: &img,
 	}
 	policySpec := nativeapi.PolicySpec{
 		Version: nativeapi.ProtectedPolicyVersion, Controller: f.controllerID, Host: "host-a", DomainID: domain,
@@ -330,6 +337,10 @@ func setupActiveTier1BackendFixture(t *testing.T, backend string, secondDir ...b
 		}
 		incarnation, scope := strings.Repeat("2", 64), strings.Repeat("3", 64)
 		hostB, readB, authB := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if route := f.dirOwnerDispatchB.Load(); route != nil && strings.HasPrefix(r.URL.Path, "/v1/native/dir/") {
+				(*route).ServeHTTP(w, r)
+				return
+			}
 			w.Header().Set(nativeidentity.OwnerEpochHeader, incarnation)
 			w.Header().Set(nativeidentity.OwnerEpochScopeHeader, scope)
 			switch r.URL.Path {
@@ -351,6 +362,13 @@ func setupActiveTier1BackendFixture(t *testing.T, backend string, secondDir ...b
 			NativeServerKey: strings.Repeat("4", 64), NativeOrigin: nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + b.DomainID)),
 			NativeScope:      nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + b.DomainID + "\x00default")),
 			NativeServerName: "tier1-host-b", NativeServerVersion: nativeidentity.DirIncusVersion}
+		f.dirOwnerTLSB = authB.Clone()
+		f.dirOwnerTLSB.RootCAs = f.pki.roots.Clone()
+		ownerBCA, err := x509.ParseCertificate(authB.Certificates[0].Certificate[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.writer1TLS.RootCAs.AddCert(ownerBCA)
 		f.dirOwnerB = jobobserver.Owner{Policy: policyB, Connection: nativeidentity.Configuration{Endpoint: hostB.URL, TLS: readB,
 			DomainID: b.DomainID, PolicyDigest: policyB.Digest(), OwnerClientLeaf: descB.OwnerClientLeaf, OwnerServerLeaf: descB.OwnerServerLeaf,
 			ExpectedOwnerEpoch: incarnation, ExpectedOwnerScope: scope, StorageBackend: backend}}

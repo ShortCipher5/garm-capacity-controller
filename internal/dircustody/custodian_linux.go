@@ -41,7 +41,7 @@ func (e Enrollment) rootFor(pre nativeidentity.DirPreStart) string {
 		return ""
 	}
 	if e.Allocation.Staged() {
-		return filepath.Join("containers", pre.NativeName, "rootfs")
+		return e.Allocation.RunnerRoot(pre.NativeName)
 	}
 	return e.RootRelative
 }

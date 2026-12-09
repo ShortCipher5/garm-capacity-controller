@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -40,15 +41,17 @@ func dirFixtureSign(key ed25519.PrivateKey, domain string, v any) string {
 }
 
 type turnoverDirOwner struct {
-	writer       atomic.Pointer[Client]
-	private      ed25519.PrivateKey
-	original     atomic.Pointer[nativeidentity.DirIncarnation]
-	closed       atomic.Bool
-	creates      atomic.Int32
-	retireWrites atomic.Int32
-	retirementMu sync.Mutex
-	deleteClaim  string
-	completedAt  time.Time
+	writer            atomic.Pointer[Client]
+	private           ed25519.PrivateKey
+	original          atomic.Pointer[nativeidentity.DirIncarnation]
+	closed            atomic.Bool
+	creates           atomic.Int32
+	retireWrites      atomic.Int32
+	retirementMu      sync.Mutex
+	deleteClaim       string
+	completedAt       time.Time
+	acknowledgeCreate bool
+	logError          func(error)
 }
 
 func (o *turnoverDirOwner) Prepare(context.Context, nativeidentity.DirAllocation) (dircustody.LeaseRequest, error) {
@@ -57,7 +60,10 @@ func (o *turnoverDirOwner) Prepare(context.Context, nativeidentity.DirAllocation
 
 // Only the disposable fixture synthesizes the Incus and retained-process
 // results. The owner HTTP handler and every writer phase endpoint are real.
-func (o *turnoverDirOwner) Create(ctx context.Context, generation uint64, a nativeidentity.DirAllocation, plan admission.ExecutionPlan, _ string) (nativeidentity.DirIncarnation, error) {
+func (o *turnoverDirOwner) Create(ctx context.Context, generation uint64, a nativeidentity.DirAllocation, plan admission.ExecutionPlan, _ string) (_ nativeidentity.DirIncarnation, failure error) {
+	if o.logError != nil {
+		defer func() { o.logError(failure) }()
+	}
 	var zero nativeidentity.DirIncarnation
 	if o.creates.Add(1) != 1 {
 		return zero, ErrConflict
@@ -66,37 +72,40 @@ func (o *turnoverDirOwner) Create(ctx context.Context, generation uint64, a nati
 		LeaseRequest: dircustody.LeaseRequest{Challenge: strings.Repeat("c", 64)}}
 	create, err := o.writer.Load().ClaimGuardedDirCreate(ctx, r)
 	if err != nil {
-		return zero, err
+		return zero, fmt.Errorf("create claim: %w", err)
 	}
 	root := a.SourceDirectory
 	root.Inode++
 	pre := nativeidentity.DirPreStart{Allocation: a, ParentClaim: create.Claim.ParentClaim, CreateClaim: create.Claim.Authority.Statement.ClaimSHA256,
 		CreateOperation: "12345678-1234-4234-9234-123456789001", ResourceID: "12345678-1234-4234-9234-123456789002", Root: root, NativeName: plan.Execution.Name}
 	if _, err := o.writer.Load().RecordGuardedDirPreStart(ctx, generation, pre); err != nil {
-		return zero, err
+		return zero, fmt.Errorf("pre-start record: %w", err)
 	}
 	r.LeaseRequest.PreStart = &pre
 	boot, err := o.writer.Load().ClaimGuardedDirBootstrap(ctx, r)
 	if err != nil {
-		return zero, err
+		return zero, fmt.Errorf("bootstrap claim: %w", err)
 	}
 	re := nativeidentity.DirBootstrapReceipt{Version: nativeidentity.DirBootstrapReceiptVersion, PreStartSHA256: pre.Digest(),
 		ClaimSHA256: boot.Claim.Authority.Statement.ClaimSHA256, DispatchSHA256: boot.Claim.Authority.Statement.DispatchSHA256,
 		ManifestSHA256: strings.Repeat("1", 64), JITSHA256: strings.Repeat("2", 64), CompletedAt: time.Now().UTC()}
 	if _, err := o.writer.Load().RecordGuardedDirBootstrap(ctx, generation, a.RequestKey,
 		nativeidentity.DirBootstrapReceiptEnvelope{Statement: re, Signature: dirFixtureSign(o.private, re.Version, re)}); err != nil {
-		return zero, err
+		return zero, fmt.Errorf("bootstrap record: %w", err)
 	}
 	start, err := o.writer.Load().ClaimGuardedDirStart(ctx, r)
 	if err != nil {
-		return zero, err
+		return zero, fmt.Errorf("START claim: %w", err)
 	}
 	original := nativeidentity.DirIncarnation{PreStart: pre, StartClaim: start.Claim.Authority.Statement.ClaimSHA256,
 		StartOperation: "12345678-1234-4234-9234-123456789003", RootGeneration: "12345678-1234-4234-9234-123456789004",
 		PIDNamespaceInode: 111, CgroupInode: 222}
 	o.original.Store(&original)
 	if _, err := o.writer.Load().RecordGuardedDirStarted(ctx, generation, original); err != nil {
-		return zero, err
+		return zero, fmt.Errorf("START record: %w", err)
+	}
+	if o.acknowledgeCreate {
+		return original, nil
 	}
 	// Lose the result after durable START; only exact provider recovery may
 	// publish the original handle. A repeated CREATE must never reach here.
@@ -379,7 +388,19 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 		t.Fatal(err)
 	}
 	defer metadataB.Close()
-	ownerB := &lostDirProviderAcknowledgement{}
+	ownerB := &turnoverDirOwner{private: owner.private, acknowledgeCreate: true, logError: func(err error) {
+		if err != nil {
+			t.Logf("B native fixture returned: %v", err)
+		}
+	}}
+	ownerB.writer.Store(client(f.dirOwnerTLSB))
+	leafB := nativeidentity.Fingerprint(cfgB.TLS.Certificates[0].Certificate[0])
+	handlerB := GuardedDirOwnerHandler(nil, ownerB, leafB)
+	f.dirOwnerDispatchB.Store(&handlerB)
+	dispatchB, err := NewGuardedDirOwnerClient(cfgB.Endpoint, cfgB.OwnerServerLeaf, cfgB.TLS)
+	if err != nil {
+		t.Fatal(err)
+	}
 	custodyA, custodyB := makeCustody(a), makeCustody(b)
 	pinA, pinB := pins(a), pins(b)
 	observe := func(source stockidentity.Configuration) func(context.Context, admission.StockProviderAuthority) (stockidentity.Observation, error) {
@@ -391,8 +412,8 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	entries := []GuardedDirWriterEnrollment{
 		{Route: pinA, Lease: custodyA, Reader: custodyA, OwnerEndpoint: cfgA.Endpoint, OwnerTLS: cfgA.TLS, Intake: owner, CreateSigner: signer,
 			Provider: &GuardedDirProviderEnrollment{Policy: f.lifecycleOwner.Policy, Metadata: metadata, Stock: f.dirStockSource, Owner: dispatch}, ObservePool: observe(f.dirStockSource)},
-		{Route: pinB, Lease: custodyB, Reader: custodyB, OwnerEndpoint: cfgB.Endpoint, OwnerTLS: cfgB.TLS, ObservePool: observe(sourceB),
-			Provider: &GuardedDirProviderEnrollment{Policy: f.dirOwnerB.Policy, Metadata: metadataB, Stock: sourceB, Owner: ownerB}},
+		{Route: pinB, Lease: custodyB, Reader: custodyB, OwnerEndpoint: cfgB.Endpoint, OwnerTLS: cfgB.TLS, CreateSigner: signer, ObservePool: observe(sourceB),
+			Provider: &GuardedDirProviderEnrollment{Policy: f.dirOwnerB.Policy, Metadata: metadataB, Stock: sourceB, Owner: dispatchB}},
 	}
 	if err := srv.AttachGuardedDirWriter(ctx, entries); err != nil {
 		t.Fatal(err)
@@ -503,6 +524,7 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	}
 	allocator, provider = client(f.allocatorTLS), client(f.gatewayTLS)
 	owner.writer.Store(client(f.dirOwnerTLS))
+	ownerB.writer.Store(client(f.dirOwnerTLSB))
 	_, stockA, stockB = startStockProvider()
 	competingHolder.Store(true)
 	allowStorage.Store(true)
@@ -534,12 +556,13 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	f.dirStockNextCreateVisible.Store(true)
 	bootB := boot
 	bootB.Name, bootB.PoolID, bootB.RepoURL = "runner-successor", f.poolB, jitB.GitHubURL
-	opB := admission.Tier1GatewayCreateOperationID(f.authB, bootB.Name)
-	if _, err := stockB.CreateNativeStockProvider(ctx, bootB); err == nil || ownerB.creates.Load() != 1 {
-		t.Fatalf("second stock CREATE did not consume the reused slot before dispatch: %v", err)
+	bInstance, err := stockB.CreateNativeStockProvider(ctx, bootB)
+	if err != nil || bInstance.Status != common.InstanceRunning || bInstance.ProviderID == "" || ownerB.creates.Load() != 1 {
+		t.Fatalf("second original did not START after the committed slot release: %+v %v", bInstance, err)
 	}
-	if _, err := provider.CreateStockProvider(ctx, opB, 1, bootB, f.authB); !errors.Is(err, errGatewayCreateRecoveryRequired) || ownerB.creates.Load() != 1 {
-		t.Fatalf("second stock CREATE redispatched after missing ACK: %v", err)
+	repeated, err := stockB.CreateNativeStockProvider(ctx, bootB)
+	if err != nil || repeated.ProviderID != bInstance.ProviderID || ownerB.creates.Load() != 1 {
+		t.Fatalf("second stock CREATE did not recover the original result: %+v %v", repeated, err)
 	}
 	state, err = store.ReadBrokerGrantState(ctx)
 	if err != nil || state.Allocated.Global.Runners != 1 || state.Allocated.Pools[f.poolB].Runners != 1 {

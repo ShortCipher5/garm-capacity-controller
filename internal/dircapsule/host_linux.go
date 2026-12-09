@@ -17,21 +17,25 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeids"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeimage"
 	"golang.org/x/sys/unix"
 )
 
 type HostSpec struct {
-	Nspawn       string `json:"nspawn"`
-	NspawnSHA256 string `json:"nspawn_sha256"`
-	RuntimeRoot  string `json:"runtime_root"`
-	StageSHA256  string `json:"stage_sha256"`
-	NativeSHA256 string `json:"native_sha256"`
-	BrokerPrefix string `json:"broker_prefix"`
-	BrokerPort   uint16 `json:"broker_port"`
+	Nspawn          string `json:"nspawn"`
+	NspawnSHA256    string `json:"nspawn_sha256"`
+	RuntimeRoot     string `json:"runtime_root"`
+	StageSHA256     string `json:"stage_sha256"`
+	NativeSHA256    string `json:"native_sha256"`
+	BrokerPrefix    string `json:"broker_prefix"`
+	NativeHostname  string `json:"native_hostname,omitempty"`
+	DaemonSlice     string `json:"daemon_slice,omitempty"`
+	AppArmorProfile string `json:"apparmor_profile,omitempty"`
+	BrokerPort      uint16 `json:"broker_port"`
 }
 
 func (s HostSpec) link() linkSpec {
-	return linkSpec{Bridge: "garmintake0", BrokerPrefix: s.BrokerPrefix, Port: s.BrokerPort, NativeSHA256: s.NativeSHA256}
+	return linkSpec{Bridge: "garmintake0", BrokerPrefix: s.BrokerPrefix, Port: s.BrokerPort, NativeSHA256: s.NativeSHA256, AppArmorProfile: s.AppArmorProfile}
 }
 
 func (s HostSpec) BrokerAddress() string { return s.link().address() }
@@ -195,13 +199,20 @@ func holdChildNamespaces(pid int, uid, count uint64, stageSHA string) (*os.File,
 func nspawnArgs(s HostSpec, ids nativeids.Record, source, controlPath string) []string {
 	// No --network-veth, host network namespace, uplink, host API socket,
 	// imported settings, or caller-supplied extra command/mount arguments.
-	return []string{"systemd-nspawn", "--settings=no", "--register=no", "--keep-unit",
-		"--private-users=" + strconv.FormatUint(ids.UIDStart, 10) + ":" + strconv.FormatUint(ids.Count, 10),
+	args := []string{"systemd-nspawn", "--settings=no", "--register=no"}
+	if s.DaemonSlice == "" {
+		args = append(args, "--keep-unit")
+	} else {
+		args = append(args, "--slice="+s.DaemonSlice, "--hostname="+s.NativeHostname, "--tmpfs=/"+nativeimage.DirCapsuleBackingMask+":mode=000",
+			"--drop-capability=CAP_DAC_READ_SEARCH,CAP_SYS_RAWIO,CAP_SYS_MODULE")
+	}
+	return append(args,
+		"--private-users="+strconv.FormatUint(ids.UIDStart, 10)+":"+strconv.FormatUint(ids.Count, 10),
 		"--private-users-ownership=map", "--private-network", "--read-only", "--console=passive",
 		"--capability=CAP_NET_ADMIN", "--resolv-conf=off", "--timezone=off", "--link-journal=no",
-		"--machine=dir-" + ids.BirthID[:28], "--directory=" + s.RuntimeRoot,
-		"--bind=" + controlPath + ":" + ControlPath + ":norbind", "--bind=" + source + ":" + StoragePath + ":norbind,idmap",
-		StagePath}
+		"--machine=dir-"+ids.BirthID[:28], "--directory="+s.RuntimeRoot,
+		"--bind="+controlPath+":"+ControlPath+":norbind", "--bind="+source+":"+StoragePath+":norbind,idmap",
+		StagePath)
 }
 
 func launchPaused(ctx context.Context, spec HostSpec, directory, source string, reservation nativeids.Reservation) (*capsule, error) {

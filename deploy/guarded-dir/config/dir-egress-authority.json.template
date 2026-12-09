@@ -1,5 +1,6 @@
 {
   "enable_disposable_authority": false,
+  "native_owner": null,
   "enrollment": {
     "capsule": {
       "nspawn": "/usr/bin/systemd-nspawn",
@@ -20,12 +21,13 @@
     },
     "lxc_version": "<exact-installed-LXC-version>",
     "runner_id": 0,
-    "runner_name": "<exact-stock-pending-runner-name>",
+    "runner_name": "",
     "lease_id": "<one-use-64-hex-lease-id>",
     "generation_fence_endpoint": "https://<private-fence-address>:9446",
     "generation_fence_spki_sha256": "<fence-server-SPKI-sha256>",
     "relay_address": "<private-broker-address>:9451",
-    "relay_spki_sha256": "<broker-relay-server-SPKI-sha256>"
+    "relay_spki_sha256": "<broker-relay-server-SPKI-sha256>",
+    "storage_platform": null
   },
   "signer_seed_file": "/etc/garm-dir-egress-authority/continuity.seed",
   "proof_tls": {

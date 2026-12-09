@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"path"
 	"regexp"
 	"strings"
 )
@@ -14,6 +15,9 @@ const DirAllocationVersion = "garm-native-dir-allocation/v1"
 const DirStagedAllocationVersion = "garm-native-dir-staged-allocation/v2"
 const DirStorageBackend = "dir"
 const DirIncusVersion = "7.0.2"
+const DirCapsuleLayout = "paused-capsule-pool/v1"
+const DirCapsulePoolSource = "/var/lib/garm-dir-capsule/pool"
+const DirCapsuleBridge = "garmintake0"
 
 var dirLabel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
 var dirRunnerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$`)
@@ -61,6 +65,7 @@ type DirAllocation struct {
 	DiskSequence        uint64   `json:"disk_sequence"`
 	FilesystemUUID      string   `json:"filesystem_uuid"`
 	AllocatedBytes      uint64   `json:"allocated_bytes"`
+	StorageLayout       string   `json:"storage_layout,omitempty"`
 }
 
 func dirDigest(s string) bool { return validHash(s) && s != strings.Repeat("0", 64) }
@@ -69,7 +74,8 @@ func dirUUID(s string) bool {
 }
 
 func (a DirAllocation) Valid() bool {
-	return (a.Version == DirAllocationVersion || a.Staged()) && a.StorageBackend == DirStorageBackend && dirDigest(a.ID) && dirDigest(a.RequestKey) &&
+	return (a.Version == DirAllocationVersion || a.Staged()) &&
+		(a.StorageLayout == "" || (a.Staged() && a.StorageLayout == DirCapsuleLayout)) && a.StorageBackend == DirStorageBackend && dirDigest(a.ID) && dirDigest(a.RequestKey) &&
 		dirUUID(a.RepositoryID) && dirUUID(a.GroupID) && dirUUID(a.GARMPoolID) && dirLabel.MatchString(a.Host) && dirLabel.MatchString(a.Controller) &&
 		dirLabel.MatchString(a.NativeProject) && dirLabel.MatchString(a.NativePool) &&
 		dirDigest(a.NativeServerKey) && dirDigest(a.NativeOrigin) && dirDigest(a.NativeScope) &&
@@ -89,11 +95,33 @@ func (a DirAllocation) Staged() bool {
 	return a.Version == DirStagedAllocationVersion && a.RequestKey == a.ID && dirDigest(a.ID)
 }
 
+// RunnerRoot is relative to the host's original, retained ext4 mount.
+func (a DirAllocation) RunnerRoot(name string) string {
+	if !dirRunnerName.MatchString(name) {
+		return ""
+	}
+	if a.StorageLayout == DirCapsuleLayout {
+		return path.Join("pool", "containers", name, "rootfs")
+	}
+	return path.Join("containers", name, "rootfs")
+}
+
 func (a DirAllocation) Digest() string {
 	if !a.Valid() {
 		return ""
 	}
 	return dirCommitment(a.Version, a)
+}
+
+// DirStockRegistration binds the one-time GARM-created runner identity.
+type DirStockRegistration struct {
+	AllocationSHA256 string `json:"allocation_sha256"`
+	RunnerName       string `json:"runner_name"`
+	RunnerID         int64  `json:"runner_id"`
+}
+
+func (r DirStockRegistration) Valid() bool {
+	return dirDigest(r.AllocationSHA256) && dirRunnerName.MatchString(r.RunnerName) && r.RunnerID > 0
 }
 
 // DirPreStart is the immutable CREATE result kept before a START may be

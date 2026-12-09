@@ -140,6 +140,21 @@ func unlinkGuardedDirBacking(dir int, name string, fd int, a nativeidentity.DirA
 	return unix.Fstat(fd, &st) == nil && st.Nlink == 0 && leaseCurrent()
 }
 
+// VerifyGuardedDirSource checks only the exact mounted source. Native owners
+// do not open the backing inode or loop device. Those checks belong to the
+// separate storage custody and headroom observers.
+func VerifyGuardedDirSource(ctx context.Context, a nativeidentity.DirAllocation, paths GuardedDirPaths) bool {
+	if !a.Valid() {
+		return false
+	}
+	dir, err := readGuardedDirPath(paths.SourceDirectory, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return false
+	}
+	defer dir.Close()
+	return currentLocalDirectoryMount(ctx, dir, guardedDirMountReview(a, a.SourceDirectory, true))
+}
+
 // VerifyGuardedDirRoot corroborates the original CREATE root under the scoped
 // storage mount. It cannot adopt names or independently attest Incus CREATE.
 func VerifyGuardedDirRoot(ctx context.Context, paths GuardedDirPaths, relative string, preStart nativeidentity.DirPreStart) bool {

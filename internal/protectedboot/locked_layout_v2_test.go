@@ -231,7 +231,7 @@ func TestLockedRunnerDescriptorV2DoesNotChangeV1(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	binding := Binding{strings.Repeat("a", 64), strings.Repeat("b", 64), "11111111-1111-4111-8111-111111111111", strings.Repeat("e", 64)}
+	binding := Binding{strings.Repeat("a", 64), strings.Repeat("b", 64), "11111111-1111-4111-8111-111111111111", strings.Repeat("e", 64), false}
 	files, err := Materialize(old, binding)
 	if err != nil || files[0].SHA256 != "2d7d3d65b1158b967911510788905a444fd9575912868d4fefe200b3c7935981" || files[1].SHA256 != "b4db545d878d2034c20b69bdbf348b60f35cfe5e8253d07dd7b39f4310fbd379" {
 		t.Fatalf("canonical v1 materialized files changed: %s %s (%v)", files[0].SHA256, files[1].SHA256, err)

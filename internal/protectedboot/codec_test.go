@@ -22,7 +22,7 @@ func TestCanonicalPayloadAndDerivedIncarnation(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	binding := Binding{strings.Repeat("a", 64), strings.Repeat("b", 64), "11111111-1111-4111-8111-111111111111", strings.Repeat("e", 64)}
+	binding := Binding{strings.Repeat("a", 64), strings.Repeat("b", 64), "11111111-1111-4111-8111-111111111111", strings.Repeat("e", 64), false}
 	f, e := Materialize(got, binding)
 	if e != nil || f[0].Path != ManifestPath || f[1].Path != JITPath || f[0].SHA256 != Hash(f[0].Data) || f[1].SHA256 != Hash(f[1].Data) {
 		t.Fatal(e)

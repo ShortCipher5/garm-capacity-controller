@@ -52,7 +52,7 @@ func (c *Client) deliverBootstrap(ctx context.Context, p Prepared, resource, use
 	if e != nil {
 		return fail()
 	}
-	files, e := protectedboot.Materialize(payload, protectedboot.Binding{DomainID: c.policy.DomainID(), PolicyDigest: c.policy.Digest(), ResourceID: resource, ImageFingerprint: p.allocation.Fingerprint})
+	files, e := protectedboot.Materialize(payload, protectedboot.Binding{DomainID: c.policy.DomainID(), PolicyDigest: c.policy.Digest(), ResourceID: resource, ImageFingerprint: p.allocation.Fingerprint, CapsuleLink: p.capsuleLink})
 	if e != nil {
 		return fail()
 	}

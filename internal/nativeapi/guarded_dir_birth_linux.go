@@ -21,6 +21,7 @@ type GuardedDirBirthSpec struct {
 	Pool       string
 	Source     string
 	LXCVersion string
+	allocation nativeidentity.DirAllocation
 	// Verify must check both the commissioned execution boundary and the exact
 	// protected ext4 mount. A digest or signed enrollment alone is insufficient.
 	Verify func(context.Context) error
@@ -28,10 +29,19 @@ type GuardedDirBirthSpec struct {
 
 type FreshGuardedDirPool struct {
 	domain     *nativedomain.Domain
+	capsule    *guardedDirCapsule
 	spec       GuardedDirBirthSpec
 	identity   Identity
 	attached   *atomic.Bool
 	imageReady *atomic.Bool
+}
+
+func (f FreshGuardedDirPool) Close() {
+	if f.capsule != nil {
+		f.capsule.directory.Close()
+		f.capsule.executable.Close()
+		f.capsule.transport.CloseIdleConnections()
+	}
 }
 
 func (f FreshGuardedDirPool) Identity() Identity { return f.identity }
@@ -69,7 +79,12 @@ func birthGuardedDirPool(ctx context.Context, transport http.RoundTripper, domai
 		if err != nil || !protectedStartupListenersEmpty(raw) {
 			return Identity{}, ErrNative
 		}
-		return parsePinnedIncusIdentity(raw, domain, time.Now().UTC(), GuardedDirNativeVersion, spec.LXCVersion, "default")
+		id, err := parsePinnedIncusIdentity(raw, domain, time.Now().UTC(), GuardedDirNativeVersion, spec.LXCVersion, "default")
+		if err != nil || spec.allocation.Valid() && (id.ServerKey() != spec.allocation.NativeServerKey ||
+			id.Origin() != spec.allocation.NativeOrigin || id.Scope() != spec.allocation.NativeScope) {
+			return Identity{}, ErrNative
+		}
+		return id, nil
 	}
 	id, err := checkIdentity()
 	if err != nil {
@@ -118,13 +133,12 @@ func birthGuardedDirPool(ctx context.Context, transport http.RoundTripper, domai
 // BootstrapRunnerImage imports the one approved local image into the
 // authenticated, fresh private daemon. It cannot reuse an existing upload.
 func (f FreshGuardedDirPool) BootstrapRunnerImage(ctx context.Context, p Policy, images *RunnerImages) error {
-	if ctx == nil || f.domain == nil || f.imageReady == nil || p.spec.Version != GuardedDirPolicyVersion ||
+	if ctx == nil || f.imageReady == nil || p.spec.Version != GuardedDirPolicyVersion ||
 		p.DomainID() != f.identity.DomainID() || images == nil || len(images.files) != 1 ||
-		f.domain.Birth().BinarySHA256 != p.spec.NativeSHA256 || f.domain.Birth().LauncherSHA256 != p.spec.LauncherSHA256 ||
-		f.spec.Verify(ctx) != nil {
+		!f.matchesArtifacts(p) || f.spec.Verify(ctx) != nil {
 		return ErrNative
 	}
-	client := &http.Client{Transport: guardedDirBirthTransport{f.domain, func(ctx context.Context) bool {
+	client := &http.Client{Transport: guardedDirBirthTransport{f.transport(), func(ctx context.Context) bool {
 		return f.spec.Verify(ctx) == nil
 	}}, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return ErrNative }}
 	for _, pool := range p.spec.Pools {
@@ -141,7 +155,7 @@ func (f FreshGuardedDirPool) BootstrapRunnerImage(ctx context.Context, p Policy,
 		metadata, parseErr := object(raw)
 		if err != nil || parseErr != nil || !emptyResourceList(raw) ||
 			!bytes.HasPrefix(bytes.TrimSpace(metadata["metadata"]), []byte("[")) ||
-			f.domain.ConsumeDirImageBirth(nativeidentity.Fingerprint([]byte(p.Digest()+"\x00"+pool.Fingerprint))) != nil {
+			f.consumeImage(nativeidentity.Fingerprint([]byte(p.Digest()+"\x00"+pool.Fingerprint))) != nil {
 			return ErrNative
 		}
 		if err := bootstrapRunnerImage(ctx, client, image.file, st.Size(), pool.Fingerprint, pool.Arch); err != nil {
@@ -155,13 +169,15 @@ func (f FreshGuardedDirPool) BootstrapRunnerImage(ctx context.Context, p Policy,
 // Attach uses only the live birth and the exact reviewed allocation staged
 // for it. There is no constructor that adopts another daemon after restart.
 func (f FreshGuardedDirPool) Attach(ctx context.Context, a nativeidentity.DirAllocation, p Policy) (*GuardedDirClient, error) {
-	if f.domain == nil || f.attached == nil || f.imageReady == nil || !f.imageReady.Load() || !a.Staged() || a.DomainID != f.identity.DomainID() || a.NativeServerKey != f.identity.ServerKey() ||
+	if f.attached == nil || f.imageReady == nil || !f.imageReady.Load() || !a.Staged() || a.DomainID != f.identity.DomainID() || a.NativeServerKey != f.identity.ServerKey() ||
 		a.NativeOrigin != f.identity.Origin() || a.NativeScope != f.identity.Scope() || a.NativePool != f.spec.Pool ||
 		p.DomainID() != a.DomainID || p.Host() != a.Host || p.Controller() != a.Controller || p.Digest() != a.PolicyDigest ||
 		p.spec.Version != GuardedDirPolicyVersion || p.spec.Pools[a.GARMPoolID].StoragePool != a.NativePool ||
-		f.domain.Birth().BinarySHA256 != p.spec.NativeSHA256 || f.domain.Birth().LauncherSHA256 != p.spec.LauncherSHA256 ||
-		!f.attached.CompareAndSwap(false, true) {
+		!f.matchesArtifacts(p) || !f.attached.CompareAndSwap(false, true) {
 		return nil, ErrNative
+	}
+	if f.capsule != nil {
+		return f.capsule.attach(ctx, a, p, f.spec)
 	}
 	socket, pid, err := f.domain.PrivateDaemon()
 	if err != nil {
@@ -172,15 +188,15 @@ func (f FreshGuardedDirPool) Attach(ctx context.Context, a nativeidentity.DirAll
 		return nil, ErrNative
 	}
 	out := &GuardedDirClient{pidfd: fd, daemon: GuardedDirDaemon{Socket: socket, PID: pid, LXCVersion: f.spec.LXCVersion,
-		PoolSource: f.spec.Source, Allocation: a, OwnerBoundary: f.spec.Verify}}
-	open, executable, err := pinDirDaemonExecutable(ctx, pid, p.spec.NativeSHA256)
+		PoolSource: f.spec.Source, StorageSource: f.spec.Source, Allocation: a, OwnerBoundary: f.spec.Verify}}
+	open, executable, err := pinDirDaemonExecutable(ctx, pid, 0, p.spec.NativeSHA256)
 	out.executable = open
 	if err != nil {
 		out.Close()
 		return nil, ErrNative
 	}
 	transport := guardedDirBirthTransport{f.domain, func(ctx context.Context) bool {
-		return out.peerAlive() && matchesDirDaemonExecutable(pid, executable) && f.spec.Verify(ctx) == nil
+		return out.peerAlive() && matchesDirDaemonExecutable(pid, 0, executable) && f.spec.Verify(ctx) == nil
 	}}
 	out.transport = &Client{policy: p, http: &http.Client{Transport: transport, Timeout: 5 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return ErrNative }}}
@@ -191,8 +207,29 @@ func (f FreshGuardedDirPool) Attach(ctx context.Context, a nativeidentity.DirAll
 	return out, nil
 }
 
+func (f FreshGuardedDirPool) matchesArtifacts(p Policy) bool {
+	if f.capsule != nil {
+		return f.capsule.matchesArtifacts(p)
+	}
+	return f.domain != nil && f.domain.Birth().BinarySHA256 == p.spec.NativeSHA256 && f.domain.Birth().LauncherSHA256 == p.spec.LauncherSHA256
+}
+
+func (f FreshGuardedDirPool) transport() http.RoundTripper {
+	if f.capsule != nil {
+		return f.capsule.transport
+	}
+	return f.domain
+}
+
+func (f FreshGuardedDirPool) consumeImage(commitment string) error {
+	if f.capsule != nil {
+		return f.capsule.consume("image", commitment)
+	}
+	return f.domain.ConsumeDirImageBirth(commitment)
+}
+
 type guardedDirBirthTransport struct {
-	domain  *nativedomain.Domain
+	domain  http.RoundTripper
 	current func(context.Context) bool
 }
 

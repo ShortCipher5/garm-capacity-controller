@@ -32,6 +32,13 @@ const stateRoot = "/var/lib/garm-dir-egress-authority"
 var errDisabled = errors.New("dir egress authority disabled; use only the explicit disposable-capsule opt-in")
 var errConfig = errors.New("dir egress authority config or credentials unavailable")
 
+type ownerListenerConfig struct {
+	Listen         string               `json:"listen"`
+	TLS            securefiles.TLSFiles `json:"tls"`
+	SettlementSPKI string               `json:"settlement_reader_spki_sha256"`
+	OwnerSPKI      string               `json:"owner_spki_sha256"`
+}
+
 type config struct {
 	Enable        bool                 `json:"enable_disposable_authority"`
 	Capsule       dircapsule.Config    `json:"enrollment"`
@@ -45,6 +52,7 @@ type config struct {
 	StockTLS      securefiles.TLSFiles `json:"stock_tls"`
 	StockEndpoint string               `json:"stock_endpoint"`
 	StockSPKI     string               `json:"stock_spki_sha256"`
+	NativeOwner   *ownerListenerConfig `json:"native_owner,omitempty"`
 	StockProvider string               `json:"stock_provider"`
 }
 
@@ -68,6 +76,12 @@ func loadConfig(path string) (config, error) {
 		return config{}, errConfig
 	}
 	for _, files := range []securefiles.TLSFiles{cfg.ProofTLS, cfg.RelayTLS, cfg.StockTLS, cfg.FenceTLS} {
+		if !privatePath(files.CA) || !privatePath(files.Certificate) || !privatePath(files.Key) {
+			return config{}, errConfig
+		}
+	}
+	if cfg.NativeOwner != nil {
+		files := cfg.NativeOwner.TLS
 		if !privatePath(files.CA) || !privatePath(files.Certificate) || !privatePath(files.Key) {
 			return config{}, errConfig
 		}
@@ -149,7 +163,16 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return errConfig
 	}
+	var owner *dircapsule.OwnerListener
+	if cfg.NativeOwner != nil {
+		trust, err := securefiles.LoadTLS(cfg.NativeOwner.TLS)
+		if err != nil {
+			return errConfig
+		}
+		owner = &dircapsule.OwnerListener{Listen: cfg.NativeOwner.Listen, TLS: trust, OwnerSPKI: cfg.NativeOwner.OwnerSPKI, SettlementSPKI: cfg.NativeOwner.SettlementSPKI}
+	}
 	return dircapsule.Serve(ctx, cfg.Capsule, dircapsule.Inputs{
+		Owner:     owner,
 		StateRoot: stateRoot,
 		IDs:       filepath.Join(stateRoot, "subordinate-ids"),
 		Signer:    signer, ProofTLS: proof, ProofListen: cfg.ProofListen,

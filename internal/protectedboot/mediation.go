@@ -263,3 +263,21 @@ func CloneMediation(m *ControlPlaneMediation) *ControlPlaneMediation {
 	cp.ControlPlaneHosts = append([]string(nil), m.ControlPlaneHosts...)
 	return &cp
 }
+
+// CapsulePeer derives the only guest address from the authenticated proxy
+// endpoint. The guardian owns the first address of this two-host /30.
+func CapsulePeer(m *ControlPlaneMediation) (netip.Addr, error) {
+	if m == nil {
+		return netip.Addr{}, ErrPayload
+	}
+	u, err := url.Parse(m.ProxyURL)
+	if err != nil || u.Scheme != "http" {
+		return netip.Addr{}, ErrPayload
+	}
+	broker, err := netip.ParseAddr(u.Hostname())
+	if err != nil || !broker.Is4() || !broker.IsPrivate() ||
+		netip.PrefixFrom(broker, 30).Masked().Addr().Next() != broker {
+		return netip.Addr{}, ErrPayload
+	}
+	return broker.Next(), nil
+}

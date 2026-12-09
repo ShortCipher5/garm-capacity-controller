@@ -55,7 +55,7 @@ func parseBoot(manifest, jit []byte) (protectedboot.Manifest, protectedboot.Payl
 	if e != nil {
 		return m, p, ErrRefused
 	}
-	files, e := protectedboot.Materialize(p, protectedboot.Binding{DomainID: m.DomainID, PolicyDigest: m.PolicyDigest, ResourceID: m.ResourceID, ImageFingerprint: m.ImageFingerprint})
+	files, e := protectedboot.Materialize(p, protectedboot.Binding{DomainID: m.DomainID, PolicyDigest: m.PolicyDigest, ResourceID: m.ResourceID, ImageFingerprint: m.ImageFingerprint, CapsuleLink: m.CapsuleLink})
 	if e != nil || !bytes.Equal(files[0].Data, manifest) || !bytes.Equal(files[1].Data, jit) {
 		return m, p, ErrRefused
 	}
@@ -119,7 +119,12 @@ func Boot() error {
 	}
 	// No sudo/DHCP shell fallback. The trusted image/kernel network recipe must
 	// establish IPv4 and root-controlled DNS before this listener is allowed out.
-	if !networkPrepared() {
+	if manifest.CapsuleLink {
+		peer, err := protectedboot.CapsulePeer(manifest.Mediation)
+		if err != nil || prepareCapsuleLink(peer) != nil {
+			return ErrRefused
+		}
+	} else if !networkPrepared() {
 		return ErrRefused
 	}
 	marker, e := rootFile(filepath.Join(ProtectedJournalParent, ".protected-runner-layout"), false)

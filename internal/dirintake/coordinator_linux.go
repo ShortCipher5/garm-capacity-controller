@@ -76,7 +76,7 @@ func NewCoordinator(cfg CoordinatorConfig) *Coordinator {
 }
 
 func (c *Coordinator) localSettlement(ctx context.Context, target admission.GuardedDirDrainTarget) (string, error) {
-	if !c.cfg.RequireLocalSettlement {
+	if !c.cfg.RequireLocalSettlement && target.Original.PreStart.Allocation.StorageLayout != nativeidentity.DirCapsuleLayout {
 		return "", nil
 	}
 	if c.cfg.LocalObserver != nil {
@@ -133,6 +133,11 @@ func (c *Coordinator) CloseAndSettle(ctx context.Context, target admission.Guard
 	}
 	localSHA, err := c.localSettlement(ctx, target)
 	if err != nil {
+		// Once a capsule's root has retired, only previously anchored
+		// settlement can supply the original local corroboration.
+		if target.Original.PreStart.Allocation.StorageLayout == nativeidentity.DirCapsuleLayout {
+			return c.verifyClosed(ctx, target, nil)
+		}
 		return "", err
 	}
 	verified, err := c.cfg.Authority.CloseAndSettle(ctx, target, localSHA)
@@ -166,11 +171,7 @@ func (c *Coordinator) verifyClosed(ctx context.Context, target admission.Guarded
 			return "", err
 		}
 	}
-	localSHA, err := c.localSettlement(ctx, target)
-	if err != nil {
-		return "", err
-	}
-	verified, err := c.cfg.Authority.VerifyClosed(ctx, target, localSHA)
+	verified, err := c.readClosed(ctx, target)
 	if err != nil {
 		return "", err
 	}
@@ -181,6 +182,22 @@ func (c *Coordinator) verifyClosed(ctx context.Context, target admission.Guarded
 		return "", err
 	}
 	return verified.FenceID(), nil
+}
+
+func (c *Coordinator) readClosed(ctx context.Context, target admission.GuardedDirDrainTarget) (VerifiedFence, error) {
+	localSHA, err := c.localSettlement(ctx, target)
+	capsule := target.Original.PreStart.Allocation.StorageLayout == nativeidentity.DirCapsuleLayout
+	if err != nil && !capsule {
+		return VerifiedFence{}, err
+	}
+	verified, err := c.cfg.Authority.VerifyClosed(ctx, target, localSHA)
+	if err != nil {
+		return VerifiedFence{}, err
+	}
+	if capsule && !validHex32(verified.statement.LocalSettlementSHA256) {
+		return VerifiedFence{}, ErrIntakePending
+	}
+	return verified, nil
 }
 
 // VerifyClosedForOpening verifies continuity against the exact opening
@@ -204,17 +221,14 @@ func (c *Coordinator) WithClosed(ctx context.Context, target admission.GuardedDi
 			return err
 		}
 	}
-	localSHA, err := c.localSettlement(ctx, target)
-	if err != nil {
-		return err
-	}
-	verified, err := c.cfg.Authority.VerifyClosed(ctx, target, localSHA)
+	verified, err := c.readClosed(ctx, target)
 	if err != nil || verified.FenceID() != fence {
 		return ErrIntakeConflict
 	}
 	if err := c.checkTargetAndRecordFence(target, fence); err != nil {
 		return err
 	}
+	localSHA := verified.statement.LocalSettlementSHA256
 	gateCtx, cancel := context.WithDeadline(ctx, verified.ExpiresAt())
 	defer cancel()
 

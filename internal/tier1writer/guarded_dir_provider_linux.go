@@ -133,6 +133,14 @@ func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req 
 		if err != nil {
 			return none, 0, err
 		}
+		if a.StorageLayout == nativeidentity.DirCapsuleLayout {
+			registrar, ok := runtime.Owner.(guardedDirStockRegistrar)
+			registration := nativeidentity.DirStockRegistration{AllocationSHA256: a.Digest(), RunnerName: b.Name,
+				RunnerID: source.Observation().Record().RunnerID}
+			if !lane.RequireContinuity || !ok || !registration.Valid() || registrar.RegisterStock(ctx, registration) != nil {
+				return none, 0, ErrUnavailable
+			}
+		}
 		var (
 			commissioned    bool
 			commissionRcpt  dirintake.CommissionReceipt

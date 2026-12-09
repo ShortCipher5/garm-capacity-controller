@@ -47,6 +47,7 @@ type GuardedDirNativeOwnerConfig struct {
 	Custody             *dircustody.Client
 	Intake              GuardedDirIntakeEnforcer
 	RetirementExclusion GuardedDirRetirementExclusion
+	StockRegistration   func(context.Context, nativeidentity.DirStockRegistration) error
 }
 
 type GuardedDirNativeOwner struct {
@@ -67,7 +68,22 @@ func NewGuardedDirNativeOwner(config GuardedDirNativeOwnerConfig) (*GuardedDirNa
 		config.OwnerKey.Public().(ed25519.PublicKey).Equal(config.WriterKey) || config.OwnerKey.Public().(ed25519.PublicKey).Equal(config.StorageKey) {
 		return nil, ErrUnavailable
 	}
+	if config.Allocation.StorageLayout == nativeidentity.DirCapsuleLayout &&
+		(config.StockRegistration == nil || config.Intake == nil || config.Custody == nil || config.RetirementExclusion == nil) {
+		return nil, ErrUnavailable
+	}
 	return &GuardedDirNativeOwner{config: config}, nil
+}
+
+func (o *GuardedDirNativeOwner) RegisterStock(ctx context.Context, request nativeidentity.DirStockRegistration) error {
+	a := o.config.Allocation
+	if a.StorageLayout != nativeidentity.DirCapsuleLayout || !request.Valid() || request.AllocationSHA256 != a.Digest() ||
+		o.config.StockRegistration == nil {
+		return ErrConflict
+	}
+	return o.config.CurrentGeneration.WithCurrent(ctx, a, func(ctx context.Context) error {
+		return o.config.StockRegistration(ctx, request)
+	})
 }
 
 func (o *GuardedDirNativeOwner) Prepare(ctx context.Context, a nativeidentity.DirAllocation) (dircustody.LeaseRequest, error) {
@@ -126,6 +142,9 @@ func (o *GuardedDirNativeOwner) phase(ctx context.Context, generation uint64, pr
 
 func (o *GuardedDirNativeOwner) preparePhase(ctx context.Context, generation uint64, a nativeidentity.DirAllocation, plan admission.ExecutionPlan,
 	pre *nativeidentity.DirPreStart, phase string) (admission.GuardedDirPhaseClaim, nativecontrol.DirWriteAttempt, nativecontrol.DirWritePreflight, error) {
+	if o.config.Native.CheckDispatchAttachment(ctx, plan.Execution.Name) != nil {
+		return admission.GuardedDirPhaseClaim{}, nativecontrol.DirWriteAttempt{}, nil, ErrUnavailable
+	}
 	first, _, _, _, err := o.phase(ctx, generation, pre, phase)
 	if err != nil || first.RequestKey != plan.Request.Key || first.NativeName != plan.Execution.Name {
 		return first, nativecontrol.DirWriteAttempt{}, nil, ErrConflict
@@ -138,6 +157,9 @@ func (o *GuardedDirNativeOwner) preparePhase(ctx context.Context, generation uin
 		attempt.PreStart = *pre
 	}
 	verify := func(ctx context.Context, _ nativecontrol.DirWriteAttempt) (nativeidentity.DirWriteAuthorization, nativeidentity.DirCustodyLease, nativeidentity.DirHeadroomEvidence, error) {
+		if o.config.Native.CheckDispatchAttachment(ctx, plan.Execution.Name) != nil {
+			return nativeidentity.DirWriteAuthorization{}, nativeidentity.DirCustodyLease{}, nativeidentity.DirHeadroomEvidence{}, ErrUnavailable
+		}
 		fresh, auth, lease, headroom, err := o.phase(ctx, generation, pre, phase)
 		if err == nil && (fresh.RequestKey != first.RequestKey || fresh.NativeName != first.NativeName || fresh.ParentClaim != first.ParentClaim) {
 			err = ErrConflict
@@ -287,4 +309,20 @@ func (o *GuardedDirNativeOwner) Observe(ctx context.Context, original nativeiden
 		return ErrConflict
 	}
 	return o.config.Native.VerifyGuardedDirRunning(ctx, o.prepared, o.guest)
+}
+
+// originalScope keeps the authenticated identity reachable for publication and
+// storage readback after a terminal original's daemon has exited. No native
+// operation, registration or replacement is authorized by the retained case.
+func (o *GuardedDirNativeOwner) originalScope(ctx context.Context) bool {
+	if o.config.Native.CheckScope(ctx) == nil {
+		return true
+	}
+	// Writer callbacks made from Create or Retire cannot block on the owner.
+	if !o.mu.TryLock() {
+		return false
+	}
+	defer o.mu.Unlock()
+	return o.config.Allocation.StorageLayout == nativeidentity.DirCapsuleLayout &&
+		o.retirement.hasTerminal && o.config.Keeper.VerifyRetainedCurrent(ctx, o.config.Head) == nil
 }
