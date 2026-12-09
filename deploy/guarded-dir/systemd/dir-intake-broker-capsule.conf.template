@@ -6,3 +6,5 @@ PrivatePIDs=yes
 ProtectControlGroups=yes
 RestrictNamespaces=yes
 RestrictAddressFamilies=AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register

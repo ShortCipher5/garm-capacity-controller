@@ -397,7 +397,12 @@ func isolatedCapsuleRelayProcess() bool {
 			return false
 		}
 	}
-	return true
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err == nil {
+		unix.Close(fd)
+		return false
+	}
+	return errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES)
 }
 
 func serve(ctx context.Context, cfg configuration) error {

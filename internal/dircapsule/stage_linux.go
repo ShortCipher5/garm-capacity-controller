@@ -153,6 +153,9 @@ func RunStage() error {
 	if netifs, err := net.Interfaces(); err != nil || len(netifs) != 1 || netifs[0].Name != "lo" {
 		return fmt.Errorf("check fresh capsule network namespace: %w", ErrAttachment)
 	}
+	if err := restrictCapsuleSockets(); err != nil {
+		return err
+	}
 	control, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: ControlPath, Net: "unix"})
 	if err != nil {
 		return fmt.Errorf("connect paused capsule control socket: %w", err)
