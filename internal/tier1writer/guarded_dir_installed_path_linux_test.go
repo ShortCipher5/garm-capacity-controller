@@ -749,6 +749,14 @@ func TestGuardedDirInstalledStockCreateBrokerCommissionToRelease(t *testing.T) {
 	// Settled proof is retained and independently verifiable after loss of the
 	// authority transport. No live re-signing is needed for the original.
 	env.continuityMode.Store(testContinuityUnavailable)
+	recoveredFence, err := env.writerIntake.VerifyClosed(ctx, target)
+	if err != nil || recoveredFence != fence1 {
+		t.Fatalf("retained original settlement did not recover with the authority unavailable: %q %v", recoveredFence, err)
+	}
+	held, err := env.store.ReadBrokerGrantState(ctx)
+	if err != nil || held.Allocated.Global.Runners != 1 {
+		t.Fatalf("intake readback credited capacity before physical retirement: %+v %v", held.Allocated, err)
+	}
 	env.allowStorage.Store(true)
 	delOpA, err := gatewayDeleteOperationID(env.f.authA, recA.Handle)
 	if err != nil {
@@ -907,16 +915,28 @@ func TestGuardedDirInstalledHealthySnapshotsHoldInvalidContinuity(t *testing.T) 
 }
 
 func TestGuardedDirInstalledStartHeldOnIndependentAuthorityLoss(t *testing.T) {
-	env := setupInstalledPathEnv(t, nil, false, false)
-	env.continuityMode.Store(testContinuityWriterUnavailable)
-	if _, err := env.provider.CreateStockProvider(t.Context(), env.opA, 1, env.bootA, env.f.authA); err == nil {
-		t.Fatal("START succeeded after writer lost its independent read")
-	}
-	if env.broker.State() != dirintake.BrokerStateOpen || env.owner.creates.Load() != 1 || env.owner.original.Load() != nil {
-		t.Fatal("expected broker commission and exactly one stopped original with no START")
-	}
-	state, err := env.store.ReadBrokerGrantState(t.Context())
-	if err != nil || state.Allocated.Global.Runners != 1 {
-		t.Fatalf("START hold lost the charge: %+v %v", state.Allocated, err)
+	for _, tc := range []struct {
+		name       string
+		mode       int32
+		wantState  string
+		wantCreate int32
+	}{
+		{"unavailable before commission", testContinuityUnavailable, dirintake.BrokerStateUncommissioned, 0},
+		{"unavailable before START", testContinuityWriterUnavailable, dirintake.BrokerStateOpen, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := setupInstalledPathEnv(t, nil, false, false)
+			env.continuityMode.Store(tc.mode)
+			if _, err := env.provider.CreateStockProvider(t.Context(), env.opA, 1, env.bootA, env.f.authA); err == nil {
+				t.Fatal("START succeeded without independent egress evidence")
+			}
+			if env.broker.State() != tc.wantState || env.owner.creates.Load() != tc.wantCreate || env.owner.original.Load() != nil {
+				t.Fatalf("authority loss changed the guarded boundary: broker=%s creates=%d", env.broker.State(), env.owner.creates.Load())
+			}
+			state, err := env.store.ReadBrokerGrantState(t.Context())
+			if err != nil || state.Allocated.Global.Runners != 1 {
+				t.Fatalf("START hold lost the charge: %+v %v", state.Allocated, err)
+			}
+		})
 	}
 }

@@ -1,4 +1,7 @@
 # Static, default-off unit for the guarded-dir private native owner.
+# This bundled launcher refuses birth without an independently owned
+# pre-START egress attachment. Keep it stopped while preflight reports
+# independent_egress_attachment_unavailable.
 # Generate the host-exact unit via:
 #   capacity-native-domain --render-dir-unit --dir-owner-config=/etc/garm-dir-owner/owner.json
 [Unit]

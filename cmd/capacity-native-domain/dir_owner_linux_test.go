@@ -9,7 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativedomain"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/remotedisktelemetry"
@@ -172,5 +174,27 @@ func TestDirOwnerPreflightReportsExplicitHolds(t *testing.T) {
 	oldReport := inspectDirOwnerPreflight(t.Context(), oldCfg)
 	if !strings.Contains(strings.Join(oldReport.HoldReasons, ","), "unapproved_runner_release") {
 		t.Fatalf("deprecated runner release 2.321.0 was not held: %v", oldReport.HoldReasons)
+	}
+}
+
+func TestDirOwnerHoldsBundledEgressEvenWithConfiguredAuthority(t *testing.T) {
+	cfg := sampleDirOwnerConfig()
+	cfg.EnableDirOwner = true
+	cfg.IntakeAuthority = &dirOwnerIntakeConfig{
+		Continuity: dirintake.ContinuityPin{
+			PublicKeyHex: "5866666666666666666666666666666666666666666666666666666666666666",
+			LeaseID:      strings.Repeat("b", 64), EnforcementSHA256: strings.Repeat("c", 64),
+		},
+	}
+	if !cfg.IntakeAuthority.Continuity.Valid() {
+		t.Fatal("invalid continuity pin fixture")
+	}
+	report := inspectDirOwnerPreflight(t.Context(), cfg)
+	if report.Status != "observation_only" || report.IntakeAuthorityStatus != "configured_external_authority" ||
+		report.Egress.ExclusivePathReady || report.Egress.HoldReason != nativedomain.DirEgressAttachmentHold {
+		t.Fatalf("configuration was confused with an egress attachment: %+v", report)
+	}
+	if err := startConfiguredDirOwner(t.Context(), cfg); !errors.Is(err, errDirOwnerEgress) {
+		t.Fatalf("installed startup did not hold before setup: %v", err)
 	}
 }

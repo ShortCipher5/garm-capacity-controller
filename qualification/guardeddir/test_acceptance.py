@@ -72,6 +72,15 @@ def sample_valid_observed_outcome(manifest: run_acceptance.AcceptanceManifest, b
         "evidence_class": run_acceptance.EVIDENCE_READINESS,
         "recorded_at": ts(0),
         "topology": topo,
+        "hosts": [
+            {
+                "host": host.name, "repository_id": host.repository_id, "pool_id": host.pool_id,
+                "ready": True, "checks": {
+                    "dir_owner": {"ok": True, "data": {"egress": {"exclusive_path_ready": True}}}
+                },
+            }
+            for host in (manifest.host_a, manifest.host_b)
+        ],
         "result": "ready",
         "ready": True,
         "executed": False,
@@ -319,6 +328,7 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
                     "status": "ready_for_disposable_dir_owner",
                     "runner_release": run_acceptance.PINNED_RUNNER_RELEASE,
                     "hold_reasons": [],
+                    "egress": {"exclusive_path_ready": True},
                 }), ""
             if "preflight" in argv and "intake-broker" in argv[0]:
                 return 0, json.dumps({
@@ -350,6 +360,28 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
         self.assertFalse(ready["executed"])
         self.assertFalse(ready["passed"])
         self.assertEqual(ready["hold_reasons"], [])
+
+        for egress in (None, {"exclusive_path_ready": False, "transport": "incus_managed_bridge"}):
+            with self.subTest(egress=egress):
+                def unsupported_owner(argv: list[str]) -> tuple[int, str, str]:
+                    rc, out, err = ready_runner(argv)
+                    if "--check-dir-owner-config" in argv:
+                        owner = json.loads(out)
+                        if egress is None:
+                            owner.pop("egress")
+                        else:
+                            owner["egress"] = egress
+                        out = json.dumps(owner)
+                    return rc, out, err
+
+                held = run_acceptance.run_preflight(m, unsupported_owner)
+                self.assertEqual(held["result"], "held")
+                self.assertFalse(held["executed"])
+                self.assertFalse(held["passed"])
+                self.assertIn(
+                    f"{m.host_a.name}:owner:independent_egress_attachment_unavailable",
+                    held["hold_reasons"],
+                )
 
     def test_unfilled_outcome_template_is_rejected(self) -> None:
         m = run_acceptance.load_manifest(self.write_json("manifest.json", sample_manifest_dict()))
@@ -416,6 +448,18 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
                     "assigned_at", (base + datetime.timedelta(seconds=19)).isoformat()
                 ),
                 "job assignment must occur after START",
+            ),
+            (
+                "stale_legacy_readiness_without_egress_rejected",
+                lambda d: d["readiness_record"].pop("hosts"),
+                "both exact owner egress preflights",
+            ),
+            (
+                "held_path_cannot_be_reported_as_installed_turnover",
+                lambda d: d["readiness_record"]["hosts"][1]["checks"]["dir_owner"]["data"].__setitem__(
+                    "egress", {"exclusive_path_ready": False, "transport": "incus_managed_bridge"}
+                ),
+                "missing ready exclusive egress",
             ),
             (
                 "intake_broker_not_settled_rejected",

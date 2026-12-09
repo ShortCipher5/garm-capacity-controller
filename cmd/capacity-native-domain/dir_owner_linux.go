@@ -33,6 +33,7 @@ var (
 	errDirOwnerDisabled = capsuleFailure{1, "guarded dir owner disabled: explicit --allow-experimental-dir-owner opt-in required"}
 	errDirOwnerConfig   = capsuleFailure{78, "guarded dir owner refused: verify private configuration, pins, and role separation"}
 	errDirOwnerBoundary = capsuleFailure{79, "guarded dir owner refused: platform confinement, independent fence, or custodian unavailable"}
+	errDirOwnerEgress   = capsuleFailure{79, "guarded dir owner refused: " + nativedomain.DirEgressAttachmentHold}
 )
 
 type dirOwnerIntakeConfig struct {
@@ -90,6 +91,7 @@ type dirOwnerPreflightReport struct {
 	PolicySHA256          string                                  `json:"policy_sha256,omitempty"`
 	RunnerRelease         string                                  `json:"runner_release,omitempty"`
 	IntakeAuthorityStatus string                                  `json:"intake_authority_status"`
+	Egress                nativedomain.DirEgressPreflight         `json:"egress"`
 	Platform              *dircustody.PlatformPreflightReport     `json:"platform,omitempty"`
 	Headroom              *remotedisktelemetry.GuardedDirHeadroom `json:"headroom,omitempty"`
 	HoldReasons           []string                                `json:"hold_reasons,omitempty"`
@@ -163,6 +165,10 @@ func inspectDirOwnerPreflight(ctx context.Context, c dirOwnerConfiguration) dirO
 		EnableDirOwner:   c.EnableDirOwner,
 		AllocationSHA256: c.Allocation.Digest(),
 		PolicySHA256:     c.Allocation.PolicyDigest,
+		Egress:           nativedomain.InspectDirEgress(),
+	}
+	if !report.Egress.ExclusivePathReady {
+		report.HoldReasons = append(report.HoldReasons, report.Egress.HoldReason)
 	}
 	if !c.EnableDirOwner {
 		report.HoldReasons = append(report.HoldReasons, "dir_owner_disabled_in_config")
@@ -280,8 +286,15 @@ func serveConfiguredDirOwner(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
+	return startConfiguredDirOwner(ctx, c)
+}
+
+func startConfiguredDirOwner(ctx context.Context, c dirOwnerConfiguration) error {
 	if !c.EnableDirOwner {
 		return errDirOwnerDisabled
+	}
+	if !nativedomain.InspectDirEgress().ExclusivePathReady {
+		return errDirOwnerEgress
 	}
 	if c.PlatformEnforcement == nil {
 		return errDirOwnerBoundary

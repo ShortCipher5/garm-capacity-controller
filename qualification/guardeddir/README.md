@@ -2,7 +2,7 @@
 
 Entry point for CJ to qualify guarded shared autoscaling on **two distinct disposable logical hosts** (`host_a`, `host_b`) and **two private test repositories** (`repo_a`, `repo_b`) with **shared cap 1** and **warm idle 0**.
 
-The manifest requires intake broker configuration for both hosts. Readiness records continuity configuration and diagnostic snapshots without certifying continuity. The outcome verifier checks the reported v2 interval and exact ordering. CJ verifies the original signed receipts and commissions the actual network boundary separately. [Installed continuity gate](../../deploy/guarded-dir/INSTALL_HANDOFF.md#independent-egress-continuity-gate)
+The manifest requires intake broker configuration for both hosts. Readiness requires an explicitly ready exclusive egress path from each exact owner. The bundled Incus bridge reports `independent_egress_attachment_unavailable` even when the external signer is configured. nftables observations and namespace identities are diagnostic. The outcome verifier checks the reported v2 interval and exact ordering. CJ verifies the original signed receipts and commissions the actual network boundary separately. [Installed continuity gate](../../deploy/guarded-dir/INSTALL_HANDOFF.md#independent-egress-continuity-gate)
 
 ## Evidence Separation
 
@@ -29,7 +29,7 @@ python3 qualification/guardeddir/run_acceptance.py \
   --output /var/lib/garm-dir-acceptance/readiness.json
 ```
 
-Expect `evidence_class == "disposable_installed_readiness"`, `result == "ready"`, `hold_reasons == []`, `executed == false`, `passed == false`. A preflight-only run never reports `executed` or `passed`.
+On the bundled bridge expect `result == "held"` with `independent_egress_attachment_unavailable`. The observed-outcome verifier also requires both exact owner egress preflights in the embedded readiness record. Continue to the next steps only after attaching and qualifying the independently owned replacement. The readiness record always has `executed == false` and `passed == false`.
 
 ## Step 2 — Initialize Observed-Outcome Template (`--mode init-outcome-template`)
 

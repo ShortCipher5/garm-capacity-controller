@@ -28,6 +28,7 @@ type dirAcceptanceReport struct {
 	Status     string                                 `json:"status"`
 	Policy     string                                 `json:"policy_sha256"`
 	Headroom   remotedisktelemetry.GuardedDirHeadroom `json:"headroom"`
+	Egress     nativedomain.DirEgressPreflight        `json:"egress"`
 	WriteHolds []string                               `json:"write_holds"`
 }
 
@@ -66,6 +67,10 @@ func inspectDirAcceptance(ctx context.Context, config dirAcceptanceConfiguration
 	if err != nil {
 		return none, err
 	}
-	return dirAcceptanceReport{Status: "observation_only", Policy: policy.Digest(), Headroom: headroom,
-		WriteHolds: []string{"independent_storage_exclusion", "independent_generation_fence", "enforced_runner_intake_closure", "installed_owner_qualification"}}, nil
+	egress := nativedomain.InspectDirEgress()
+	holds := []string{"independent_storage_exclusion", "independent_generation_fence", "enforced_runner_intake_closure", "installed_owner_qualification"}
+	if !egress.ExclusivePathReady {
+		holds = append(holds, egress.HoldReason)
+	}
+	return dirAcceptanceReport{Status: "observation_only", Policy: policy.Digest(), Headroom: headroom, Egress: egress, WriteHolds: holds}, nil
 }

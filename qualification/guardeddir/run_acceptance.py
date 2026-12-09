@@ -233,6 +233,11 @@ def run_json_command(runner: Runner, argv: list[str]) -> tuple[bool, dict[str, A
     return True, parsed, ""
 
 
+def _owner_egress_ready(owner: Any) -> bool:
+    egress = owner.get("egress") if isinstance(owner, dict) else None
+    return isinstance(egress, dict) and egress.get("exclusive_path_ready") is True
+
+
 def preflight_host(manifest: AcceptanceManifest, host: HostSpec, runner: Runner) -> dict[str, Any]:
     holds: list[str] = []
     checks: dict[str, Any] = {}
@@ -256,6 +261,10 @@ def preflight_host(manifest: AcceptanceManifest, host: HostSpec, runner: Runner)
             holds.append(f"{host.name}:owner:{reason}")
         if data.get("runner_release") != PINNED_RUNNER_RELEASE:
             holds.append(f"{host.name}:owner:unapproved_runner_release")
+        if not _owner_egress_ready(data):
+            hold = f"{host.name}:owner:independent_egress_attachment_unavailable"
+            if hold not in holds:
+                holds.append(hold)
 
     # 3. Read-only dir custodian preflight
     ok, data, err = invoke([manifest.custodian_bin, "preflight", host.custodian_config])
@@ -722,6 +731,17 @@ def verify_observed_outcome(
             fail("readiness_record has non-empty hold_reasons")
         if readiness.get("topology") != expected_topo:
             fail("readiness_record.topology does not match manifest")
+        reports = readiness.get("hosts")
+        if not isinstance(reports, list) or len(reports) != 2:
+            fail("readiness_record.hosts must include both exact owner egress preflights")
+        else:
+            for host in (manifest.host_a, manifest.host_b):
+                matching = [r for r in reports if isinstance(r, dict) and r.get("host") == host.name
+                            and r.get("repository_id") == host.repository_id and r.get("pool_id") == host.pool_id]
+                checks = matching[0].get("checks") if len(matching) == 1 and matching[0].get("ready") is True else None
+                owner = checks.get("dir_owner") if isinstance(checks, dict) else None
+                if not isinstance(owner, dict) or owner.get("ok") is not True or not _owner_egress_ready(owner.get("data")):
+                    fail(f"readiness_record.hosts missing ready exclusive egress for {host.name}")
         readiness_ts = _parse_ts(readiness.get("recorded_at"))
         if readiness_ts is None:
             fail("readiness_record.recorded_at must be a valid RFC3339 timestamp")
