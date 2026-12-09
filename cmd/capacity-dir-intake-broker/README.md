@@ -4,63 +4,68 @@ Default-off host-side runner intake-closure authority implementing
 `internal/dirintake.AuthorityBackend` for guarded Incus `dir` scaling (#907).
 
 ```sh
+capacity-dir-intake-broker provision-ca PRIVATE_CONFIG
 capacity-dir-intake-broker provision PRIVATE_CONFIG
 capacity-dir-intake-broker preflight PRIVATE_CONFIG
 capacity-dir-intake-broker serve --allow-experimental-dir-intake-broker PRIVATE_CONFIG
 ```
 
-## How It Enforces Intake Closure & Settlement
+## How It Enforces Protected Runner Transport, Intake Closure & Settlement
 
-1. **Serialized intake gate (`OPEN -> SEALING -> SEALED -> SETTLED`)**:
-   - Mediates stock `actions/runner` intake requests (`POST /sessions`,
-     `GET /message`, `GET /_apis/distributedtask/pools/*/messages`,
-     `POST /acquirejob`) for ONE original `(Allocation, RunnerID, RunnerName)`.
-   - Persists `in_flight` BEFORE forwarding an intake call to GitHub and
-     persists any returned job assignment (`accepted`) BEFORE forwarding the
-     HTTP response to `Runner.Listener`.
-   - When `CloseAndSettle` is invoked, durably transitions to `sealing` first,
-     immediately rejecting all new intake calls locally (`403 Forbidden`)
-     without touching GitHub.
-   - Waits for at most one already-in-flight upstream intake call:
-     - If GitHub delivers a concurrent assignment, it is durably recorded,
-       allowed to acquire/complete, and `CloseAndSettle` stays `ErrIntakePending`
-       until that assignment settles.
-     - If the upstream call errors, times out, returns an unparseable control
-       payload, or the broker crashes mid-call, the broker permanently enters
-       `ambiguous_held` and blocks `STOP`/`DELETE` and release forever.
-2. **Settlement certification**:
-   - Requires durable `sealed` state + exact single ephemeral assignment
-     completion observed on the broker + independent authenticated GitHub
-     completion verification (`CIHealthSource.VerifyExactGuardedDirCompletion`)
-     + protected guest terminal corroboration (`protectedinit` `state.json`
-     with `GuestNetworkClosed == true`).
-   - Advances its independent `writeranchor.Store` outside the writer restore
-     domain and persists an immutable `settled` record before signing
-     `DirIntakeFenceEnvelope`. Lost replies recover via exact readback with the
-     same `FenceID` and `ClosedAt`.
+1. **Narrowly scoped runner control-plane TLS CONNECT mediation**:
+   - Handles stock `.NET Runner.Listener` `HTTPS_PROXY` (`HTTP CONNECT <host>:443`)
+     using a per-runner **Name-Constrained** CA (`PermittedDNSDomainsCritical: true`,
+     `PermittedDNSDomains: ["actions.githubusercontent.com"]`, `MaxPathLenZero: true`)
+     loaded into the guest via `protectedboot.ControlPlaneMediation` (`SSL_CERT_FILE`
+     + `SSL_CERT_DIR=/nonexistent`). System `/etc/ssl/certs` is never modified.
+   - Refuses non-control-plane hosts (`github.com`, general internet, IP literals),
+     non-443 `CONNECT` ports, SNI mismatches, and unrecognized control-plane
+     paths/methods by default (`403 Forbidden`) without contacting upstream.
+   - Never logs bearer tokens, JWTs, `.credentials`, or raw payloads.
+   - `preflight` and `serve` verify read-only via `nft -j list table inet <table>`
+     (`VerifyNoDirectPathNFTables`) that the host enforces the exact no-direct-path
+     policy (`deploy/guarded-dir/nftables/garm-dir-mediated-egress.nft.template`)
+     blocking all forwarded guest egress and allowing only `guest_ip -> host_transit_ip:broker_port`.
+2. **Serialized intake gate (`OPEN -> SEALING -> SEALED -> SETTLED`)**:
+   - Mediates stock `actions/runner` intake calls (`POST /sessions`, `GET /message`,
+     `GET /_apis/distributedtask/pools/*/messages`, `POST /acquirejob`) for ONE
+     original `(Allocation, RunnerID, RunnerName)` under pinned protocol profile
+     `github-actions-jit-v2-v1/2.321.0`.
+   - Persists `in_flight` BEFORE forwarding and persists `accepted` BEFORE
+     delivering the HTTP response to `Runner.Listener`.
+   - When `CloseAndSettle` runs, durably seals first (`sealing`), rejects new
+     intake locally with `403`, and waits for at most one in-flight call so any
+     racing assignment is durably accounted for and must settle before certification.
+   - Lost upstream replies, unknown non-empty payloads, or crashes with
+     `in_flight != nil` lock permanently to `ambiguous_held`.
+3. **Strict completion identity & durable settlement**:
+   - **No single-assignment fallback**: `completejob` / V1 jobrequest completion
+     must carry an explicit matching correlation key (`planId`, `jobId`, or
+     `runner_request_id`) and zero conflicting runner/job coordinates.
+   - Uses copy-then-persist-then-swap on every state write: a persistence error
+     never mutates in-memory committed state and never issues a receipt.
+   - Requires exact non-zero `(RepositoryID, RunID, RunAttempt, JobID)` match,
+     pinned `WorkflowID` in `allowed_workflow_ids`, independent authenticated
+     GitHub completion (`CIHealthSource.VerifyExactGuardedDirCompletion`), and
+     protected guest terminal corroboration (`protectedinit` `state.json` with
+     `GuestNetworkClosed == true`), then advances its independent `writeranchor.Store`
+     before signing `DirIntakeFenceEnvelope`. Lost ACKs recover by exact readback.
 
-## Uncontrollable Boundaries on Stock GitHub Actions & Stock GARM v0.2.2
+## Controlled Test Lane vs Arbitrary Shared-CI Release
 
-This mediating broker enforces the boundary **only** when:
-1. **Exclusive mediated egress** is commissioned on the host (`nativeegress` /
-   `nftables` blocks direct guest TCP 443 to GitHub, and the controller-built
-   guest image routes Actions control-plane HTTPS through `proxy_listen` using
-   the broker's TLS trust boundary). Direct unmediated guest TLS to GitHub
-   cannot be intercepted without a proxy/CA boundary.
-2. **Strict egress allowlisting prevents credential exfiltration**: in stock
-   `actions/runner`, `Runner.Worker` and workflow job steps run under the same
-   unprivileged UID as `Runner.Listener` and can read `.credentials_rsaparams`.
-   If untrusted jobs have unrestricted internet egress, an off-host holder of
-   exfiltrated `.credentials_rsaparams` bypasses any host-local broker.
-3. **Internal GitHub Actions broker protocol**: `broker.actions.githubusercontent.com`
-   and `acquirejob`/`completejob` are GitHub's internal unversioned runner
-   wire endpoints. Any unknown or altered payload fails closed to
-   `ambiguous_held` rather than passing silently.
-
-**Smallest supported upstream contract that eliminates TLS mediation and
-off-host credential risk**: an atomic GitHub Actions API endpoint
-`POST /repos/{owner}/{repo}/actions/runners/{runner_id}/close-intake` that
-atomically revokes future broker dispatches server-side and returns the
-complete settled/in-flight job set for `runner_id` with a monotonic fence
-receipt (or UID separation inside `actions/runner` keeping `.credentials_rsaparams`
-inaccessible to `Runner.Worker` paired with this host broker).
+- **`controlled_test_lane` (supported for disposable qualification)**: pins
+  explicit numeric test `allowed_workflow_ids` (only known test workflows).
+- **`shared_ci_arbitrary_workflows` (hard-held)**: explicitly refused by
+  `protectedboot`, `protectedinit`, `dirintake.Broker`, and `preflight`
+  (`arbitrary_workflows_require_listener_worker_credential_isolation`).
+- **Why stock `actions/runner` cannot isolate arbitrary workflows**:
+  `Runner.Listener`, `Runner.Worker`, and workflow steps all execute under the
+  same UID (`1001`) in the same mount/PID namespace and can read
+  `.credentials_rsaparams`. An egress allowlist is **not** credential isolation.
+- **Smallest viable upstream/runner change**:
+  1. Runner privilege separation: `Runner.Listener` under dedicated UID `1001`
+     owning `.credentials`/`.credentials_rsaparams` (`0600`), spawning
+     `Runner.Worker` + job steps under distinct UID `1002` with only scoped job
+     IPC/token (never listener RSA credentials); and/or
+  2. Atomic GitHub Actions intake-closure API returning a server-side monotonic
+     fence receipt and complete dispatched/settled job list for `runner_id`.

@@ -3,14 +3,19 @@
 package dirintake
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,19 +25,21 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/remotedisktelemetry"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
 
 type brokerTestEnv struct {
-	root       string
-	stateDir   string
-	anchorPath string
-	binding    writeranchor.Binding
-	enrollment BrokerEnrollment
-	target     admission.GuardedDirDrainTarget
-	signer     ed25519.PrivateKey
-	pub        ed25519.PublicKey
+	root        string
+	stateDir    string
+	anchorPath  string
+	binding     writeranchor.Binding
+	enrollment  BrokerEnrollment
+	target      admission.GuardedDirDrainTarget
+	signer      ed25519.PrivateKey
+	pub         ed25519.PublicKey
+	mediationCA *MediationCA
 }
 
 func newBrokerTestEnv(t *testing.T) *brokerTestEnv {
@@ -55,6 +62,14 @@ func newBrokerTestEnv(t *testing.T) *brokerTestEnv {
 		t.Fatal(err)
 	}
 	target := testDrainTarget()
+	certPEM, keyPEM, caSHA, err := GenerateMediationCA(target.Original.PreStart.NativeName, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := LoadMediationCA(certPEM, keyPEM, caSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
 	enrollment := BrokerEnrollment{
 		Allocation: target.Original.PreStart.Allocation,
 		Paths: remotedisktelemetry.GuardedDirPaths{
@@ -64,7 +79,11 @@ func newBrokerTestEnv(t *testing.T) *brokerTestEnv {
 		},
 		RunnerID:               target.RunnerID,
 		RunnerName:             target.Original.PreStart.NativeName,
+		ProtocolProfile:        PinnedRunnerProtocolProfile,
+		WorkflowLane:           protectedboot.WorkflowLaneControlledTest,
+		AllowedWorkflowIDs:     []int64{target.Job.Attempt.WorkflowID},
 		AllowedUpstreamHosts:   []string{"broker.actions.githubusercontent.com", "*.actions.githubusercontent.com"},
+		MediationCASHA256:      caSHA,
 		RequireLocalSettlement: true,
 		InitialHead:            writeranchor.Head{Epoch: 1, CheckpointSHA256: strings.Repeat("1", 64)},
 	}
@@ -75,14 +94,15 @@ func newBrokerTestEnv(t *testing.T) *brokerTestEnv {
 	}
 	signer := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{6}, ed25519.SeedSize))
 	return &brokerTestEnv{
-		root:       root,
-		stateDir:   stateDir,
-		anchorPath: filepath.Join(anchorDir, "intake-anchor.db"),
-		binding:    binding,
-		enrollment: enrollment,
-		target:     target,
-		signer:     signer,
-		pub:        signer.Public().(ed25519.PublicKey),
+		root:        root,
+		stateDir:    stateDir,
+		anchorPath:  filepath.Join(anchorDir, "intake-anchor.db"),
+		binding:     binding,
+		enrollment:  enrollment,
+		target:      target,
+		signer:      signer,
+		pub:         signer.Public().(ed25519.PublicKey),
+		mediationCA: ca,
 	}
 }
 
@@ -143,6 +163,7 @@ func TestBrokerConcurrentAssignmentIncludedAndSettled(t *testing.T) {
 		AnchorBinding:   env.binding,
 		PinnedHead:      env.enrollment.InitialHead,
 		Signer:          env.signer,
+		MediationCA:     env.mediationCA,
 		UpstreamBaseURL: upstream.URL,
 		VerifyJob: func(context.Context, admission.GuardedDirDrainTarget) error {
 			if !jobCompleted.Load() {
@@ -320,6 +341,7 @@ func TestBrokerConcurrentAssignmentIncludedAndSettled(t *testing.T) {
 		AnchorBinding:   env.binding,
 		PinnedHead:      env.enrollment.InitialHead,
 		Signer:          env.signer,
+		MediationCA:     env.mediationCA,
 		UpstreamBaseURL: upstream.URL,
 		VerifyJob:       func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
 	}); !errors.Is(err, ErrIntakeConflict) {
@@ -333,6 +355,7 @@ func TestBrokerConcurrentAssignmentIncludedAndSettled(t *testing.T) {
 		AnchorBinding:   env.binding,
 		PinnedHead:      settledHead,
 		Signer:          env.signer,
+		MediationCA:     env.mediationCA,
 		UpstreamBaseURL: upstream.URL,
 		VerifyJob:       func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
 	})
@@ -382,6 +405,7 @@ func TestBrokerLostUpstreamReplyAndCrashHoldPermanently(t *testing.T) {
 			AnchorBinding:   env.binding,
 			PinnedHead:      env.enrollment.InitialHead,
 			Signer:          env.signer,
+			MediationCA:     env.mediationCA,
 			UpstreamBaseURL: broken.URL,
 			VerifyJob:       func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
 			LocalObserver:   func(context.Context, nativeidentity.DirPreStart) (string, error) { return strings.Repeat("7", 64), nil },
@@ -439,6 +463,7 @@ func TestBrokerLostUpstreamReplyAndCrashHoldPermanently(t *testing.T) {
 			AnchorBinding: env.binding,
 			PinnedHead:    env.enrollment.InitialHead,
 			Signer:        env.signer,
+			MediationCA:   env.mediationCA,
 			VerifyJob:     func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
 		})
 		if err != nil {
@@ -481,6 +506,7 @@ func TestBrokerRejectsReplacementAndMismatchedJob(t *testing.T) {
 		AnchorBinding:   env.binding,
 		PinnedHead:      env.enrollment.InitialHead,
 		Signer:          env.signer,
+		MediationCA:     env.mediationCA,
 		UpstreamBaseURL: upstream.URL,
 		VerifyJob:       func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
 		LocalObserver:   func(context.Context, nativeidentity.DirPreStart) (string, error) { return strings.Repeat("7", 64), nil },
@@ -569,6 +595,7 @@ func TestBrokerEndToEndOverMTLSWithCoordinator(t *testing.T) {
 			AnchorBinding:   env.binding,
 			PinnedHead:      head,
 			Signer:          env.signer,
+			MediationCA:     env.mediationCA,
 			UpstreamBaseURL: upstream.URL,
 			VerifyJob: func(context.Context, admission.GuardedDirDrainTarget) error {
 				if !jobCompleted.Load() {
@@ -693,6 +720,7 @@ func TestBrokerEndToEndOverMTLSWithCoordinator(t *testing.T) {
 		AnchorBinding: env.binding,
 		PinnedHead:    env.enrollment.InitialHead,
 		Signer:        env.signer,
+		MediationCA:   env.mediationCA,
 		VerifyJob:     func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
 	}); err == nil {
 		t.Fatal("broker restart accepted stale Epoch-1 head")
@@ -724,5 +752,509 @@ func TestBrokerEndToEndOverMTLSWithCoordinator(t *testing.T) {
 	reClose, err := ownerClient2.CloseAndSettle(ctx, env.target, localSHA)
 	if err != nil || reClose.FenceID() != fenceID {
 		t.Fatalf("idempotent CloseAndSettle after restart failed: %+v %v", reClose, err)
+	}
+}
+
+func TestBrokerTLSConnectEndToEndListenerTransport(t *testing.T) {
+	ctx := t.Context()
+	env := newBrokerTestEnv(t)
+	if _, err := ProvisionBroker(ctx, env.stateDir, env.anchorPath, env.binding, env.enrollment); err != nil {
+		t.Fatal(err)
+	}
+
+	var upstreamAuthSeen atomic.Bool
+	const secretToken = "super-secret-jit-jwt-token-do-not-log"
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer "+secretToken {
+			upstreamAuthSeen.Store(true)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/sessions":
+			_, _ = w.Write([]byte(`{"sessionId":"sess-1"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/message":
+			_, _ = w.Write([]byte(`{"messageType":"RunnerJobRequest","runner_request_id":"req-tls-1","run_service_url":"https://pipelines.actions.githubusercontent.com/run"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/acquirejob"):
+			_, _ = w.Write([]byte(`{"plan":{"planId":"plan-tls-1"},"jobId":"job-guid-tls-1","variables":{"github.repository_id":30,"github.workflow_id":40,"github.run_id":50,"github.run_attempt":2,"github_job_id":60}}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/completejob"):
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	localSHA := strings.Repeat("7", 64)
+	broker, err := OpenBroker(ctx, BrokerConfig{
+		Enrollment:      env.enrollment,
+		StateDir:        env.stateDir,
+		AnchorPath:      env.anchorPath,
+		AnchorBinding:   env.binding,
+		PinnedHead:      env.enrollment.InitialHead,
+		Signer:          env.signer,
+		MediationCA:     env.mediationCA,
+		Upstream:        upstream.Client().Transport,
+		UpstreamBaseURL: upstream.URL,
+		VerifyJob:       func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+		LocalObserver:   func(context.Context, nativeidentity.DirPreStart) (string, error) { return localSHA, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close()
+
+	proxySrv := httptest.NewServer(broker.ProxyHandler())
+	defer proxySrv.Close()
+	proxyURL, err := url.Parse(proxySrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a standard HTTPS client trusting ONLY the per-runner Name-Constrained
+	// broker CA (exact same TLS-over-HTTP-CONNECT model as stock .NET Runner.Listener
+	// configured with HTTPS_PROXY + SSL_CERT_FILE + SSL_CERT_DIR=/nonexistent).
+	brokerCAPool := x509.NewCertPool()
+	if !brokerCAPool.AppendCertsFromPEM(env.mediationCA.CertPEM()) {
+		t.Fatal("failed to parse mediation CA PEM")
+	}
+	listenerClient := &http.Client{
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(proxyURL),
+			TLSClientConfig: &tls.Config{RootCAs: brokerCAPool, MinVersion: tls.VersionTLS12},
+		},
+		Timeout: 10 * time.Second,
+	}
+
+	// 1. Direct HTTPS to upstream (bypassing broker) MUST FAIL TLS verification because
+	// the listener trusts ONLY the per-runner broker CA!
+	directClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: brokerCAPool, MinVersion: tls.VersionTLS12},
+		},
+		Timeout: 5 * time.Second,
+	}
+	if _, err := directClient.Get(upstream.URL + "/message"); err == nil {
+		t.Fatal("direct TLS connection succeeded despite broker-only trust store")
+	}
+
+	// 2. Non-control-plane CONNECT targets MUST be denied (403) — NOT a general-purpose proxy!
+	for _, target := range []string{
+		"https://github.com/owner/repo",
+		"https://example.com/",
+		"https://1.2.3.4/",
+		"https://broker.actions.githubusercontent.com:8443/message",
+	} {
+		if resp, err := listenerClient.Get(target); err == nil {
+			resp.Body.Close()
+			t.Fatalf("non-control-plane CONNECT target %s was not refused (status=%d)", target, resp.StatusCode)
+		}
+	}
+
+	// 3. SNI mismatch inside a CONNECT tunnel MUST fail TLS handshake!
+	rawConn, err := net.DialTimeout("tcp", proxyURL.Host, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.WriteString(rawConn, "CONNECT broker.actions.githubusercontent.com:443 HTTP/1.1\r\nHost: broker.actions.githubusercontent.com:443\r\n\r\n")
+	br := bufio.NewReader(rawConn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "200") {
+		rawConn.Close()
+		t.Fatalf("expected 200 CONNECT for allowed host, got %q (%v)", statusLine, err)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil || line == "\r\n" {
+			break
+		}
+	}
+	sniMismatchConn := tls.Client(rawConn, &tls.Config{
+		ServerName: "pipelines.actions.githubusercontent.com", // mismatch vs CONNECT broker...
+		RootCAs:    brokerCAPool,
+		MinVersion: tls.VersionTLS12,
+	})
+	if err := sniMismatchConn.Handshake(); err == nil {
+		sniMismatchConn.Close()
+		t.Fatal("CONNECT tunnel accepted mismatched TLS SNI")
+	}
+	rawConn.Close()
+
+	// 4. Actual stock Runner.Listener control-plane calls over real TLS CONNECT reach
+	// the broker in decrypted form, are validated, and produce a verified fence receipt!
+	do := func(method, rawURL, body string) {
+		t.Helper()
+		req, err := http.NewRequest(method, rawURL, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+secretToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := listenerClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s over TLS CONNECT failed: %v", method, rawURL, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s %s returned status %d", method, rawURL, resp.StatusCode)
+		}
+	}
+
+	do(http.MethodPost, "https://broker.actions.githubusercontent.com/sessions", `{"agent":{"id":123,"name":"runner-original"}}`)
+	do(http.MethodGet, "https://broker.actions.githubusercontent.com/message", "")
+	do(http.MethodPost, "https://pipelines.actions.githubusercontent.com/run/acquirejob", `{"jobMessageId":"req-tls-1"}`)
+	do(http.MethodPost, "https://pipelines.actions.githubusercontent.com/run/completejob", `{"planId":"plan-tls-1","jobId":"job-guid-tls-1","runner_id":123}`)
+
+	if !upstreamAuthSeen.Load() {
+		t.Fatal("upstream never received mediated listener traffic")
+	}
+	envReceipt, err := broker.CloseAndSettle(ctx, AuthorityRequest{
+		Target:                env.target,
+		LocalSettlementSHA256: localSHA,
+		Challenge:             strings.Repeat("b", 64),
+	})
+	if err != nil {
+		t.Fatalf("CloseAndSettle after real TLS CONNECT flow failed: %v", err)
+	}
+	rawReceipt, err := json.Marshal(envReceipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyDirIntakeFence(rawReceipt, env.pub, env.target, localSHA, strings.Repeat("b", 64), time.Now().UTC()); err != nil {
+		t.Fatalf("signed fence from TLS CONNECT flow failed verification: %v", err)
+	}
+
+	// 5. Verify zero credentials ever leaked into durable broker state!
+	stateBytes, err := os.ReadFile(filepath.Join(env.stateDir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(stateBytes), secretToken) {
+		t.Fatal("bearer token leaked into broker state.json")
+	}
+}
+
+func TestBrokerDeniesUnrecognizedControlPlaneByDefault(t *testing.T) {
+	ctx := t.Context()
+	env := newBrokerTestEnv(t)
+	if _, err := ProvisionBroker(ctx, env.stateDir, env.anchorPath, env.binding, env.enrollment); err != nil {
+		t.Fatal(err)
+	}
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	broker, err := OpenBroker(ctx, BrokerConfig{
+		Enrollment:      env.enrollment,
+		StateDir:        env.stateDir,
+		AnchorPath:      env.anchorPath,
+		AnchorBinding:   env.binding,
+		PinnedHead:      env.enrollment.InitialHead,
+		Signer:          env.signer,
+		MediationCA:     env.mediationCA,
+		UpstreamBaseURL: upstream.URL,
+		VerifyJob:       func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close()
+
+	proxy := httptest.NewServer(broker.ProxyHandler())
+	defer proxy.Close()
+
+	unrecognized := []struct {
+		method string
+		path   string
+		host   string
+	}{
+		{http.MethodGet, "/arbitrary/path", "broker.actions.githubusercontent.com"},
+		{http.MethodPost, "/unknown/endpoint", "pipelines.actions.githubusercontent.com"},
+		{http.MethodPut, "/_apis/distributedtask/pools/1/messages", "pipelines.actions.githubusercontent.com"},
+		{http.MethodDelete, "/unrelated/resource", "broker.actions.githubusercontent.com"},
+		// Telemetry / renew MUST also be denied before any job is acquired!
+		{http.MethodPost, "/_apis/distributedtask/hubs/actions/plans/p1/timelines/t1/records", "pipelines.actions.githubusercontent.com"},
+		{http.MethodPost, "/run/renewjob", "pipelines.actions.githubusercontent.com"},
+		// Non-control-plane host MUST be denied!
+		{http.MethodGet, "/message", "github.com"},
+	}
+	for _, tc := range unrecognized {
+		req, _ := http.NewRequest(tc.method, proxy.URL+tc.path, strings.NewReader(`{}`))
+		req.Header.Set("X-Upstream-Host", tc.host)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s %s (%s) returned %d, want 403", tc.method, tc.path, tc.host, resp.StatusCode)
+		}
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("unrecognized requests reached upstream %d times", upstreamHits.Load())
+	}
+}
+
+func TestBrokerRemovesSingleAssignmentFallbackAndRequiresExactCompletion(t *testing.T) {
+	ctx := t.Context()
+
+	setupWithAcquiredJob := func(t *testing.T) (*brokerTestEnv, *Broker, *httptest.Server) {
+		t.Helper()
+		env := newBrokerTestEnv(t)
+		if _, err := ProvisionBroker(ctx, env.stateDir, env.anchorPath, env.binding, env.enrollment); err != nil {
+			t.Fatal(err)
+		}
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/message"):
+				_, _ = w.Write([]byte(`{"messageType":"RunnerJobRequest","runner_request_id":"req-exact-1"}`))
+			case strings.HasSuffix(r.URL.Path, "/acquirejob"):
+				_, _ = w.Write([]byte(`{"plan":{"planId":"plan-exact-1"},"jobId":"job-guid-exact-1","variables":{"github.repository_id":30,"github.workflow_id":40,"github.run_id":50,"github.run_attempt":2,"github_job_id":60}}`))
+			case strings.HasSuffix(r.URL.Path, "/completejob"):
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(upstream.Close)
+
+		broker, err := OpenBroker(ctx, BrokerConfig{
+			Enrollment:      env.enrollment,
+			StateDir:        env.stateDir,
+			AnchorPath:      env.anchorPath,
+			AnchorBinding:   env.binding,
+			PinnedHead:      env.enrollment.InitialHead,
+			Signer:          env.signer,
+			MediationCA:     env.mediationCA,
+			UpstreamBaseURL: upstream.URL,
+			VerifyJob:       func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+			LocalObserver:   func(context.Context, nativeidentity.DirPreStart) (string, error) { return strings.Repeat("7", 64), nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = broker.Close() })
+
+		proxy := httptest.NewServer(broker.ProxyHandler())
+		t.Cleanup(proxy.Close)
+
+		for _, s := range []struct{ m, p, h, b string }{
+			{http.MethodGet, "/message", "broker.actions.githubusercontent.com", ""},
+			{http.MethodPost, "/run/acquirejob", "pipelines.actions.githubusercontent.com", `{"jobMessageId":"req-exact-1"}`},
+		} {
+			req, _ := http.NewRequest(s.m, proxy.URL+s.p, strings.NewReader(s.b))
+			req.Header.Set("X-Upstream-Host", s.h)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s %s failed: %v %v", s.m, s.p, resp, err)
+			}
+			resp.Body.Close()
+		}
+		return env, broker, proxy
+	}
+
+	t.Run("missing_completion_identity_rejected_no_single_assignment_fallback", func(t *testing.T) {
+		env, broker, proxy := setupWithAcquiredJob(t)
+		req, _ := http.NewRequest(http.MethodPost, proxy.URL+"/run/completejob", strings.NewReader(`{}`))
+		req.Header.Set("X-Upstream-Host", "pipelines.actions.githubusercontent.com")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("empty completejob was not rejected (fallback still present?): %v %v", resp, err)
+		}
+		resp.Body.Close()
+		if broker.AcceptedAssignments()[0].BrokerCompleteObserved {
+			t.Fatal("empty completejob marked assignment complete")
+		}
+		if _, err := broker.CloseAndSettle(ctx, AuthorityRequest{Target: env.target, Challenge: strings.Repeat("a", 64)}); !errors.Is(err, ErrIntakePending) {
+			t.Fatalf("expected ErrIntakePending without exact completion, got %v", err)
+		}
+	})
+
+	t.Run("mismatched_plan_id_conflicts", func(t *testing.T) {
+		env, broker, proxy := setupWithAcquiredJob(t)
+		req, _ := http.NewRequest(http.MethodPost, proxy.URL+"/run/completejob", strings.NewReader(`{"planId":"plan-WRONG"}`))
+		req.Header.Set("X-Upstream-Host", "pipelines.actions.githubusercontent.com")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("mismatched planId was not rejected: %v %v", resp, err)
+		}
+		resp.Body.Close()
+		if broker.State() != BrokerStateConflictHeld {
+			t.Fatalf("expected conflict_held, got %q", broker.State())
+		}
+		if _, err := broker.CloseAndSettle(ctx, AuthorityRequest{Target: env.target, Challenge: strings.Repeat("a", 64)}); !errors.Is(err, ErrIntakeConflict) {
+			t.Fatalf("expected ErrIntakeConflict, got %v", err)
+		}
+	})
+
+	t.Run("wrong_runner_id_in_completejob_conflicts", func(t *testing.T) {
+		env, broker, proxy := setupWithAcquiredJob(t)
+		req, _ := http.NewRequest(http.MethodPost, proxy.URL+"/run/completejob", strings.NewReader(`{"planId":"plan-exact-1","runner_id":999}`))
+		req.Header.Set("X-Upstream-Host", "pipelines.actions.githubusercontent.com")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("wrong runner_id completejob was not rejected: %v %v", resp, err)
+		}
+		resp.Body.Close()
+		if broker.State() != BrokerStateConflictHeld {
+			t.Fatalf("expected conflict_held, got %q", broker.State())
+		}
+		if _, err := broker.CloseAndSettle(ctx, AuthorityRequest{Target: env.target, Challenge: strings.Repeat("a", 64)}); !errors.Is(err, ErrIntakeConflict) {
+			t.Fatalf("expected ErrIntakeConflict, got %v", err)
+		}
+	})
+}
+
+func TestBrokerPersistenceErrorFailsClosedWithoutMutatingMemory(t *testing.T) {
+	ctx := t.Context()
+	env := newBrokerTestEnv(t)
+	if _, err := ProvisionBroker(ctx, env.stateDir, env.anchorPath, env.binding, env.enrollment); err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/message"):
+			_, _ = w.Write([]byte(`{"messageType":"RunnerJobRequest","runner_request_id":"req-persist-1"}`))
+		case strings.HasSuffix(r.URL.Path, "/acquirejob"):
+			_, _ = w.Write([]byte(`{"plan":{"planId":"plan-persist-1"},"jobId":"job-guid-p1","variables":{"github.repository_id":30,"github.workflow_id":40,"github.run_id":50,"github.run_attempt":2,"github_job_id":60}}`))
+		case strings.HasSuffix(r.URL.Path, "/completejob"):
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	var failWrites atomic.Bool
+	broker, err := OpenBroker(ctx, BrokerConfig{
+		Enrollment:      env.enrollment,
+		StateDir:        env.stateDir,
+		AnchorPath:      env.anchorPath,
+		AnchorBinding:   env.binding,
+		PinnedHead:      env.enrollment.InitialHead,
+		Signer:          env.signer,
+		MediationCA:     env.mediationCA,
+		UpstreamBaseURL: upstream.URL,
+		VerifyJob:       func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+		LocalObserver:   func(context.Context, nativeidentity.DirPreStart) (string, error) { return strings.Repeat("7", 64), nil },
+		writeState: func(dir *os.File, st brokerJournalState) error {
+			if failWrites.Load() {
+				return ErrIntakeAuthorityUnavailable
+			}
+			return writeBrokerState(dir, st)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close()
+
+	proxy := httptest.NewServer(broker.ProxyHandler())
+	defer proxy.Close()
+
+	for _, s := range []struct{ m, p, h, b string }{
+		{http.MethodGet, "/message", "broker.actions.githubusercontent.com", ""},
+		{http.MethodPost, "/run/acquirejob", "pipelines.actions.githubusercontent.com", `{"jobMessageId":"req-persist-1"}`},
+	} {
+		req, _ := http.NewRequest(s.m, proxy.URL+s.p, strings.NewReader(s.b))
+		req.Header.Set("X-Upstream-Host", s.h)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s %s failed: %v %v", s.m, s.p, resp, err)
+		}
+		resp.Body.Close()
+	}
+
+	// 1. Fail disk commit on completejob -> returns 500 AND memory MUST remain uncommitted!
+	failWrites.Store(true)
+	req, _ := http.NewRequest(http.MethodPost, proxy.URL+"/run/completejob", strings.NewReader(`{"planId":"plan-persist-1"}`))
+	req.Header.Set("X-Upstream-Host", "pipelines.actions.githubusercontent.com")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on completion persistence error, got %v %v", resp, err)
+	}
+	resp.Body.Close()
+	if broker.AcceptedAssignments()[0].BrokerCompleteObserved || broker.AcceptedAssignments()[0].CompletionCommitted {
+		t.Fatal("failed completion write mutated in-memory committed state")
+	}
+
+	// 2. Allow completion commit, then fail disk commit on final SETTLED write ->
+	// CloseAndSettle MUST fail AND VerifyClosed MUST NOT issue a receipt from memory!
+	failWrites.Store(false)
+	req2, _ := http.NewRequest(http.MethodPost, proxy.URL+"/run/completejob", strings.NewReader(`{"planId":"plan-persist-1"}`))
+	req2.Header.Set("X-Upstream-Host", "pipelines.actions.githubusercontent.com")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil || resp2.StatusCode != http.StatusOK {
+		t.Fatalf("retry completejob failed: %v %v", resp2, err)
+	}
+	resp2.Body.Close()
+
+	// Seal first cleanly, then inject failure specifically on final SETTLED write.
+	var failSettledWrite atomic.Bool
+	broker.writeState = func(dir *os.File, st brokerJournalState) error {
+		if failSettledWrite.Load() && st.State == BrokerStateSettled {
+			return ErrIntakeAuthorityUnavailable
+		}
+		return writeBrokerState(dir, st)
+	}
+	failSettledWrite.Store(true)
+	if _, err := broker.CloseAndSettle(ctx, AuthorityRequest{
+		Target:                env.target,
+		LocalSettlementSHA256: strings.Repeat("7", 64),
+		Challenge:             strings.Repeat("a", 64),
+	}); !errors.Is(err, ErrIntakeAuthorityUnavailable) {
+		t.Fatalf("expected ErrIntakeAuthorityUnavailable on settled write error, got %v", err)
+	}
+	if broker.State() == BrokerStateSettled {
+		t.Fatal("failed settled write mutated in-memory broker state to settled")
+	}
+	if _, err := broker.VerifyClosed(ctx, AuthorityRequest{
+		Target:                env.target,
+		LocalSettlementSHA256: strings.Repeat("7", 64),
+		Challenge:             strings.Repeat("b", 64),
+	}); !errors.Is(err, ErrIntakePending) {
+		t.Fatalf("VerifyClosed issued receipt despite failed settled write: %v", err)
+	}
+}
+
+func TestBrokerLaneSeparationAndWorkflowPinning(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. Arbitrary shared-CI lane MUST be refused at provisioning with ErrCredentialIsolationRequired!
+	envShared := newBrokerTestEnv(t)
+	envShared.enrollment.WorkflowLane = protectedboot.WorkflowLaneSharedCI
+	if _, err := ProvisionBroker(ctx, envShared.stateDir, envShared.anchorPath, envShared.binding, envShared.enrollment); !errors.Is(err, protectedboot.ErrCredentialIsolationRequired) {
+		t.Fatalf("shared CI lane was not refused: %v", err)
+	}
+
+	// 2. Disallowed WorkflowID MUST be rejected by CloseAndSettle!
+	env := newBrokerTestEnv(t)
+	env.enrollment.AllowedWorkflowIDs = []int64{40}
+	if _, err := ProvisionBroker(ctx, env.stateDir, env.anchorPath, env.binding, env.enrollment); err != nil {
+		t.Fatal(err)
+	}
+	broker, err := OpenBroker(ctx, BrokerConfig{
+		Enrollment:    env.enrollment,
+		StateDir:      env.stateDir,
+		AnchorPath:    env.anchorPath,
+		AnchorBinding: env.binding,
+		PinnedHead:    env.enrollment.InitialHead,
+		Signer:        env.signer,
+		MediationCA:   env.mediationCA,
+		VerifyJob:     func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close()
+
+	wrongWF := env.target
+	wrongWF.Job.Attempt.WorkflowID = 99999
+	if _, err := broker.CloseAndSettle(ctx, AuthorityRequest{Target: wrongWF, Challenge: strings.Repeat("a", 64)}); !errors.Is(err, ErrIntakeConflict) {
+		t.Fatalf("disallowed workflow ID was not rejected: %v", err)
 	}
 }

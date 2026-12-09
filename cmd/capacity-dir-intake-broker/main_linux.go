@@ -4,14 +4,20 @@
 // intake authority for guarded Incus dir scaling (#907).
 //
 // It mediates stock GitHub Actions JIT runner control-plane intake requests
-// (CreateSession, GetMessage, AcquireJob, CompleteJob) through a durable,
-// crash-safe, single-shot intake gate backed by an independent writeranchor
-// store outside the writer restore domain.
+// (CreateSession, GetMessage, AcquireJob, CompleteJob) over per-runner
+// Name-Constrained TLS CONNECT tunnels through a durable, crash-safe,
+// single-shot intake gate backed by an independent writeranchor store outside
+// the writer restore domain.
 //
-// Boundary note: requires exclusive mediated guest egress (firewall blocking
-// direct guest TCP 443 to GitHub + guest proxy/CA config in the controller-
-// built runner image) and strict egress allowlisting so untrusted job code
-// running under the runner UID cannot exfiltrate .credentials_rsaparams.
+// Scope & lane separation:
+//   - Controlled test lane (`controlled_test_lane`) ONLY, restricted to
+//     explicitly pinned numeric workflow IDs.
+//   - Arbitrary shared-CI workflows (`shared_ci_arbitrary_workflows`) are
+//     refused because stock actions/runner shares UID 1001 between
+//     Runner.Listener and job steps (.credentials_rsaparams).
+//   - Requires verified host-side no-direct-path nftables enforcement and a
+//     narrowly scoped Name-Constrained mediation CA; preflight and serve hold
+//     closed whenever mediation cannot be proven.
 package main
 
 import (
@@ -35,17 +41,20 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
 
-const usage = "capacity-dir-intake-broker provision|preflight|serve [--allow-experimental-dir-intake-broker] PRIVATE_CONFIG"
+const usage = "capacity-dir-intake-broker provision|provision-ca|preflight|serve [--allow-experimental-dir-intake-broker] PRIVATE_CONFIG"
 
 type configuration struct {
 	EnableIntakeBroker     bool                                 `json:"enable_intake_broker"`
 	MediatedEgressEnforced bool                                 `json:"mediated_egress_enforced"`
 	AuthorityListen        string                               `json:"authority_listen"`
 	ProxyListen            string                               `json:"proxy_listen"`
+	MediationCACertFile    string                               `json:"mediation_ca_cert_file"`
+	MediationCAKeyFile     string                               `json:"mediation_ca_key_file"`
 	StateDir               string                               `json:"state_directory"`
 	AnchorPath             string                               `json:"anchor_journal"`
 	AnchorBinding          writeranchor.Binding                 `json:"anchor_binding"`
@@ -60,12 +69,16 @@ type configuration struct {
 }
 
 type preflightReport struct {
-	Status         string             `json:"status"`
-	EnableBroker   bool               `json:"enable_intake_broker"`
-	BrokerState    string             `json:"broker_state,omitempty"`
-	AnchorHead     *writeranchor.Head `json:"anchor_head,omitempty"`
-	HoldReasons    []string           `json:"hold_reasons,omitempty"`
-	BoundaryNotice string             `json:"boundary_notice"`
+	Status                 string             `json:"status"`
+	EnableBroker           bool               `json:"enable_intake_broker"`
+	ProtocolProfile        string             `json:"protocol_profile,omitempty"`
+	WorkflowLane           string             `json:"workflow_lane,omitempty"`
+	MediationCAVerified    bool               `json:"mediation_ca_verified"`
+	MediatedEgressVerified bool               `json:"mediated_egress_verified"`
+	BrokerState            string             `json:"broker_state,omitempty"`
+	AnchorHead             *writeranchor.Head `json:"anchor_head,omitempty"`
+	HoldReasons            []string           `json:"hold_reasons,omitempty"`
+	BoundaryNotice         string             `json:"boundary_notice"`
 }
 
 func load(path string, dst *configuration) error {
@@ -97,7 +110,7 @@ func parseArgs(args []string) (sub string, allow bool, configPath string, ok boo
 	}
 	sub = args[0]
 	switch sub {
-	case "provision", "preflight":
+	case "provision", "provision-ca", "preflight":
 		if len(args) != 2 {
 			return "", false, "", false
 		}
@@ -112,11 +125,44 @@ func parseArgs(args []string) (sub string, allow bool, configPath string, ok boo
 	}
 }
 
-func runPreflight(ctx context.Context, cfg configuration, out io.Writer) error {
+func loadMediationCAFromConfig(cfg configuration) (*dirintake.MediationCA, error) {
+	if cfg.MediationCACertFile == "" || cfg.MediationCAKeyFile == "" || cfg.Enrollment.MediationCASHA256 == "" {
+		return nil, dirintake.ErrIntakeConflict
+	}
+	if managedgarm.ValidateSupervisorFilePath(cfg.MediationCACertFile) != nil ||
+		managedgarm.ValidateSupervisorFilePath(cfg.MediationCAKeyFile) != nil {
+		return nil, dirintake.ErrIntakeConflict
+	}
+	certPEM, err := os.ReadFile(cfg.MediationCACertFile)
+	if err != nil || len(certPEM) == 0 || len(certPEM) > 16384 {
+		return nil, dirintake.ErrIntakeConflict
+	}
+	keyPEM, err := securefiles.Read(cfg.MediationCAKeyFile, 16384)
+	if err != nil {
+		return nil, dirintake.ErrIntakeConflict
+	}
+	defer clear(keyPEM)
+	return dirintake.LoadMediationCA(certPEM, keyPEM, cfg.Enrollment.MediationCASHA256)
+}
+
+func verifyNoDirectPathForConfig(ctx context.Context, cfg configuration, reader dirintake.NFTTableReader) error {
+	if cfg.Enrollment.NoDirectPathEgress == nil || !cfg.Enrollment.NoDirectPathEgress.Valid() {
+		return dirintake.ErrMediatedEgressUnproven
+	}
+	wantProxy := net.JoinHostPort(cfg.Enrollment.NoDirectPathEgress.HostTransitIP, strconv.Itoa(int(cfg.Enrollment.NoDirectPathEgress.BrokerPort)))
+	if cfg.ProxyListen != wantProxy {
+		return dirintake.ErrMediatedEgressUnproven
+	}
+	return dirintake.VerifyNoDirectPathNFTables(ctx, *cfg.Enrollment.NoDirectPathEgress, reader)
+}
+
+func runPreflight(ctx context.Context, cfg configuration, nftReader dirintake.NFTTableReader, out io.Writer) error {
 	report := preflightReport{
-		Status:         "observation_only",
-		EnableBroker:   cfg.EnableIntakeBroker,
-		BoundaryNotice: "Requires exclusive mediated guest egress (no direct TCP 443 to GitHub) and strict egress allowlisting to prevent .credentials_rsaparams exfiltration.",
+		Status:          "observation_only",
+		EnableBroker:    cfg.EnableIntakeBroker,
+		ProtocolProfile: cfg.Enrollment.ProtocolProfile,
+		WorkflowLane:    cfg.Enrollment.WorkflowLane,
+		BoundaryNotice:  "Controlled test lane only (pinned workflows). Arbitrary shared-CI workflows remain held until listener/worker credential isolation prevents job steps from reading .credentials_rsaparams.",
 	}
 	if !cfg.EnableIntakeBroker {
 		report.HoldReasons = append(report.HoldReasons, "intake_broker_disabled_in_config")
@@ -124,11 +170,25 @@ func runPreflight(ctx context.Context, cfg configuration, out io.Writer) error {
 	if !cfg.MediatedEgressEnforced {
 		report.HoldReasons = append(report.HoldReasons, "mediated_egress_not_commissioned")
 	}
-	if !cfg.Enrollment.Valid() {
-		report.HoldReasons = append(report.HoldReasons, "invalid_broker_enrollment")
+	if err := cfg.Enrollment.Validate(); err != nil {
+		if errors.Is(err, protectedboot.ErrCredentialIsolationRequired) {
+			report.HoldReasons = append(report.HoldReasons, "arbitrary_workflows_require_listener_worker_credential_isolation")
+		} else {
+			report.HoldReasons = append(report.HoldReasons, "invalid_broker_enrollment")
+		}
 	}
 	if !validPrivateListen(cfg.AuthorityListen) || !validPrivateListen(cfg.ProxyListen) || cfg.AuthorityListen == cfg.ProxyListen {
 		report.HoldReasons = append(report.HoldReasons, "invalid_listener_addresses")
+	}
+	if _, err := loadMediationCAFromConfig(cfg); err != nil {
+		report.HoldReasons = append(report.HoldReasons, "mediation_ca_unverified")
+	} else {
+		report.MediationCAVerified = true
+	}
+	if err := verifyNoDirectPathForConfig(ctx, cfg, nftReader); err != nil {
+		report.HoldReasons = append(report.HoldReasons, "no_direct_path_nftables_unverified")
+	} else {
+		report.MediatedEgressVerified = true
 	}
 	if cfg.OwnerSPKI == "" || cfg.ReaderSPKI == "" || cfg.OwnerSPKI == cfg.ReaderSPKI {
 		report.HoldReasons = append(report.HoldReasons, "distinct_role_spki_pins_required")
@@ -171,11 +231,64 @@ func decodeSeed(path string) (ed25519.PrivateKey, error) {
 	return key, nil
 }
 
+func provisionCA(cfg configuration, out io.Writer) error {
+	if cfg.MediationCACertFile == "" || cfg.MediationCAKeyFile == "" || cfg.Enrollment.RunnerName == "" {
+		return dirintake.ErrIntakeConflict
+	}
+	if managedgarm.ValidateSupervisorFilePath(cfg.MediationCACertFile) != nil ||
+		managedgarm.ValidateSupervisorFilePath(cfg.MediationCAKeyFile) != nil {
+		return dirintake.ErrIntakeConflict
+	}
+	certPEM, keyPEM, shaHex, err := dirintake.GenerateMediationCA(cfg.Enrollment.RunnerName, 12*time.Hour)
+	if err != nil {
+		return err
+	}
+	defer clear(keyPEM)
+	if err := writeExclusiveFile(cfg.MediationCAKeyFile, keyPEM, 0600); err != nil {
+		return err
+	}
+	if err := writeExclusiveFile(cfg.MediationCACertFile, certPEM, 0444); err != nil {
+		_ = os.Remove(cfg.MediationCAKeyFile)
+		return err
+	}
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(map[string]string{
+		"mediation_ca_cert_file": cfg.MediationCACertFile,
+		"mediation_ca_sha256":    shaHex,
+	})
+}
+
+func writeExclusiveFile(path string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	_, wErr := f.Write(data)
+	sErr := f.Sync()
+	cErr := f.Close()
+	if wErr != nil || sErr != nil || cErr != nil {
+		_ = os.Remove(path)
+		return dirintake.ErrIntakeAuthorityUnavailable
+	}
+	return os.Chmod(path, perm)
+}
+
 func serve(ctx context.Context, cfg configuration) error {
 	if !cfg.EnableIntakeBroker || !cfg.MediatedEgressEnforced ||
 		!validPrivateListen(cfg.AuthorityListen) || !validPrivateListen(cfg.ProxyListen) ||
 		cfg.AuthorityListen == cfg.ProxyListen {
 		return dirintake.ErrIntakeAuthorityUnavailable
+	}
+	if err := cfg.Enrollment.Validate(); err != nil {
+		return err
+	}
+	mediationCA, err := loadMediationCAFromConfig(cfg)
+	if err != nil {
+		return err
+	}
+	if err := verifyNoDirectPathForConfig(ctx, cfg, dirintake.DefaultNFTTableReader); err != nil {
+		return err
 	}
 	for _, p := range []string{cfg.AnchorPath, cfg.AuthorityTLS.CA, cfg.AuthorityTLS.Certificate, cfg.AuthorityTLS.Key, cfg.SigningSeedFile, cfg.GitHubConfig} {
 		if managedgarm.ValidateSupervisorFilePath(p) != nil {
@@ -212,6 +325,7 @@ func serve(ctx context.Context, cfg configuration) error {
 		AnchorBinding: cfg.AnchorBinding,
 		PinnedHead:    cfg.PinnedHead,
 		Signer:        signer,
+		MediationCA:   mediationCA,
 		VerifyJob: func(checkCtx context.Context, target admission.GuardedDirDrainTarget) error {
 			if err := ghSource.VerifyExactGuardedDirCompletion(checkCtx, target); err != nil {
 				return dirintake.ErrIntakePending
@@ -285,8 +399,10 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
 		return enc.Encode(head)
+	case "provision-ca":
+		return provisionCA(cfg, out)
 	case "preflight":
-		return runPreflight(ctx, cfg, out)
+		return runPreflight(ctx, cfg, dirintake.DefaultNFTTableReader, out)
 	default:
 		if !allow {
 			return dirintake.ErrIntakeAuthorityUnavailable
