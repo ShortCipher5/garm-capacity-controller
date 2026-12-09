@@ -138,7 +138,7 @@ func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req 
 			commissionRcpt  dirintake.CommissionReceipt
 			commissionBytes []byte
 		)
-		if runtime.RequireBrokerCommission || runtime.BrokerCommission != nil || len(runtime.BrokerPublicKey) > 0 || len(runtime.AllowedWorkflowIDs) > 0 {
+		if lane.RequireContinuity || runtime.RequireBrokerCommission || runtime.BrokerCommission != nil || len(runtime.BrokerPublicKey) > 0 || len(runtime.AllowedWorkflowIDs) > 0 {
 			runnerArch := runnerArchForMediation(runtime.RunnerArch, profile.Execution.Arch)
 			if runtime.BrokerCommission == nil || len(runtime.BrokerPublicKey) != ed25519.PublicKeySize ||
 				runnerArch == "" || len(runtime.AllowedWorkflowIDs) == 0 {
@@ -161,6 +161,12 @@ func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req 
 			rcpt, err := runtime.BrokerCommission.Commission(ctx, creq)
 			if err != nil || dirintake.VerifyCommissionReceipt(rcpt, runtime.BrokerPublicKey, creq) != nil {
 				return none, 0, ErrUnavailable
+			}
+			if lane.RequireContinuity {
+				binding := dirintake.BindContinuity(a, creq.RunnerID, b.Name)
+				if lane.ContinuityPin.VerifyOpening(rcpt.Statement.Continuity, binding, rcpt.Statement.CommissionedAt) != nil {
+					return none, 0, ErrUnavailable
+				}
 			}
 			source, err = source.WithMediation(rcpt.Statement.Mediation)
 			if err != nil {

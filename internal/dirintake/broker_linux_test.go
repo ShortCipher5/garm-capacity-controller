@@ -1434,12 +1434,7 @@ func TestBrokerContinuousEgressEnforcementAndRestartHold(t *testing.T) {
 		HostTransitIP:  "10.200.4.1",
 		BrokerPort:     9448,
 	}
-	nftHealthy, err := makeNFTJSONWithHandles(spec, 40)
-	if err != nil {
-		t.Fatal(err)
-	}
 	contSigner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{41}, ed25519.SeedSize))
-	contPub := contSigner.Public().(ed25519.PublicKey)
 
 	newUpstream := func(t *testing.T) *httptest.Server {
 		t.Helper()
@@ -1460,49 +1455,29 @@ func TestBrokerContinuousEgressEnforcementAndRestartHold(t *testing.T) {
 		return srv
 	}
 
-	t.Run("loss_and_restoration_permanently_holds_settlement", func(t *testing.T) {
+	t.Run("authority_loss_permanently_holds_settlement", func(t *testing.T) {
 		env := newBrokerTestEnv(t)
 		env.enrollment.NoDirectPathEgress = &spec
 		env.enrollment.RequireContinuity = true
 		if _, err := ProvisionBroker(ctx, env.stateDir, env.anchorPath, env.binding, env.enrollment); err != nil {
 			t.Fatal(err)
 		}
-		var dropped atomic.Bool
-		witness, err := NewEgressContinuityWitness(ContinuityWitnessConfig{
-			Allocation: env.target.Original.PreStart.Allocation,
-			RunnerID:   env.target.RunnerID,
-			RunnerName: env.target.Original.PreStart.NativeName,
-			Spec:       spec,
-			Signer:     contSigner,
-			MaxGap:     5 * time.Second,
-			Reader: func(context.Context, string) ([]byte, error) {
-				if dropped.Load() {
-					return nil, errors.New("nft table deleted")
-				}
-				return nftHealthy, nil
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := witness.Check(ctx); err != nil {
-			t.Fatal(err)
-		}
+		authority := newTestContinuityAuthority(contSigner)
 		upstream := newUpstream(t)
 		localSHA := strings.Repeat("7", 64)
 		broker, err := OpenBroker(ctx, BrokerConfig{
-			Enrollment:          env.enrollment,
-			StateDir:            env.stateDir,
-			AnchorPath:          env.anchorPath,
-			AnchorBinding:       env.binding,
-			PinnedHead:          env.enrollment.InitialHead,
-			Signer:              env.signer,
-			MediationCA:         env.mediationCA,
-			UpstreamBaseURL:     upstream.URL,
-			VerifyJob:           func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
-			LocalObserver:       func(context.Context, nativeidentity.DirPreStart) (string, error) { return localSHA, nil },
-			Continuity:          witness.Attest,
-			ContinuityPublicKey: contPub,
+			Enrollment:      env.enrollment,
+			StateDir:        env.stateDir,
+			AnchorPath:      env.anchorPath,
+			AnchorBinding:   env.binding,
+			PinnedHead:      env.enrollment.InitialHead,
+			Signer:          env.signer,
+			MediationCA:     env.mediationCA,
+			UpstreamBaseURL: upstream.URL,
+			VerifyJob:       func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+			LocalObserver:   func(context.Context, nativeidentity.DirPreStart) (string, error) { return localSHA, nil },
+			Continuity:      authority.read,
+			ContinuityPin:   authority.pin,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1525,20 +1500,15 @@ func TestBrokerContinuousEgressEnforcementAndRestartHold(t *testing.T) {
 			resp.Body.Close()
 		}
 
-		// Simulate transient firewall loss followed by restoration!
-		dropped.Store(true)
-		if err := witness.Check(ctx); !errors.Is(err, ErrContinuityBroken) {
-			t.Fatalf("expected ErrContinuityBroken during drop, got %v", err)
-		}
-		dropped.Store(false) // Restored healthy nftables!
-
-		// Settlement MUST STILL FAIL PERMANENTLY because of the past gap!
+		// The independent boundary became unavailable with this original in
+		// service. The broker cannot sign its way around the missing proof.
+		authority.readErr = ErrContinuityBroken
 		if _, err := broker.CloseAndSettle(ctx, AuthorityRequest{
 			Target:                env.target,
 			LocalSettlementSHA256: localSHA,
 			Challenge:             strings.Repeat("a", 64),
 		}); !errors.Is(err, ErrContinuityBroken) || !errors.Is(err, ErrIntakeConflict) {
-			t.Fatalf("expected ErrIntakeConflict+ErrContinuityBroken after firewall loss+restoration, got %v", err)
+			t.Fatalf("expected ErrIntakeConflict+ErrContinuityBroken after independent authority loss, got %v", err)
 		}
 		if broker.State() != BrokerStateAmbiguousHeld {
 			t.Fatalf("expected ambiguous_held after continuity break, got %q", broker.State())
@@ -1552,36 +1522,22 @@ func TestBrokerContinuousEgressEnforcementAndRestartHold(t *testing.T) {
 		if _, err := ProvisionBroker(ctx, env.stateDir, env.anchorPath, env.binding, env.enrollment); err != nil {
 			t.Fatal(err)
 		}
-		witness, err := NewEgressContinuityWitness(ContinuityWitnessConfig{
-			Allocation: env.target.Original.PreStart.Allocation,
-			RunnerID:   env.target.RunnerID,
-			RunnerName: env.target.Original.PreStart.NativeName,
-			Spec:       spec,
-			Signer:     contSigner,
-			MaxGap:     5 * time.Second,
-			Reader:     func(context.Context, string) ([]byte, error) { return nftHealthy, nil },
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := witness.Check(ctx); err != nil {
-			t.Fatal(err)
-		}
+		authority := newTestContinuityAuthority(contSigner)
 		upstream := newUpstream(t)
 		localSHA := strings.Repeat("7", 64)
 		cfg := BrokerConfig{
-			Enrollment:          env.enrollment,
-			StateDir:            env.stateDir,
-			AnchorPath:          env.anchorPath,
-			AnchorBinding:       env.binding,
-			PinnedHead:          env.enrollment.InitialHead,
-			Signer:              env.signer,
-			MediationCA:         env.mediationCA,
-			UpstreamBaseURL:     upstream.URL,
-			VerifyJob:           func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
-			LocalObserver:       func(context.Context, nativeidentity.DirPreStart) (string, error) { return localSHA, nil },
-			Continuity:          witness.Attest,
-			ContinuityPublicKey: contPub,
+			Enrollment:      env.enrollment,
+			StateDir:        env.stateDir,
+			AnchorPath:      env.anchorPath,
+			AnchorBinding:   env.binding,
+			PinnedHead:      env.enrollment.InitialHead,
+			Signer:          env.signer,
+			MediationCA:     env.mediationCA,
+			UpstreamBaseURL: upstream.URL,
+			VerifyJob:       func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+			LocalObserver:   func(context.Context, nativeidentity.DirPreStart) (string, error) { return localSHA, nil },
+			Continuity:      authority.read,
+			ContinuityPin:   authority.pin,
 		}
 		b1, err := OpenBroker(ctx, cfg)
 		if err != nil {
@@ -1618,14 +1574,9 @@ func TestBrokerCrashRecoverableTwoPhaseSettlement(t *testing.T) {
 		HostTransitIP:  "10.200.5.1",
 		BrokerPort:     9448,
 	}
-	nftHealthy, err := makeNFTJSONWithHandles(spec, 60)
-	if err != nil {
-		t.Fatal(err)
-	}
 	contSigner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{42}, ed25519.SeedSize))
-	contPub := contSigner.Public().(ed25519.PublicKey)
 
-	setupCompleted := func(t *testing.T, afterPending, afterAnchor func() error) (*brokerTestEnv, *Broker, *EgressContinuityWitness, string) {
+	setupCompleted := func(t *testing.T, afterPending, afterAnchor func() error) (*brokerTestEnv, *Broker, *testContinuityAuthority, string) {
 		t.Helper()
 		env := newBrokerTestEnv(t)
 		env.enrollment.NoDirectPathEgress = &spec
@@ -1633,21 +1584,7 @@ func TestBrokerCrashRecoverableTwoPhaseSettlement(t *testing.T) {
 		if _, err := ProvisionBroker(ctx, env.stateDir, env.anchorPath, env.binding, env.enrollment); err != nil {
 			t.Fatal(err)
 		}
-		witness, err := NewEgressContinuityWitness(ContinuityWitnessConfig{
-			Allocation: env.target.Original.PreStart.Allocation,
-			RunnerID:   env.target.RunnerID,
-			RunnerName: env.target.Original.PreStart.NativeName,
-			Spec:       spec,
-			Signer:     contSigner,
-			MaxGap:     10 * time.Second,
-			Reader:     func(context.Context, string) ([]byte, error) { return nftHealthy, nil },
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := witness.Check(ctx); err != nil {
-			t.Fatal(err)
-		}
+		authority := newTestContinuityAuthority(contSigner)
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch {
@@ -1674,8 +1611,8 @@ func TestBrokerCrashRecoverableTwoPhaseSettlement(t *testing.T) {
 			UpstreamBaseURL:     upstream.URL,
 			VerifyJob:           func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
 			LocalObserver:       func(context.Context, nativeidentity.DirPreStart) (string, error) { return localSHA, nil },
-			Continuity:          witness.Attest,
-			ContinuityPublicKey: contPub,
+			Continuity:          authority.read,
+			ContinuityPin:       authority.pin,
 			afterPendingPersist: afterPending,
 			afterAnchorCommit:   afterAnchor,
 		})
@@ -1697,11 +1634,11 @@ func TestBrokerCrashRecoverableTwoPhaseSettlement(t *testing.T) {
 			}
 			resp.Body.Close()
 		}
-		return env, broker, witness, localSHA
+		return env, broker, authority, localSHA
 	}
 
 	t.Run("crash_between_anchor_commit_and_settled_write_reconciles_deterministically", func(t *testing.T) {
-		env, b1, witness, localSHA := setupCompleted(t, nil, func() error {
+		env, b1, authority, localSHA := setupCompleted(t, nil, func() error {
 			return errors.New("simulated crash right after anchor.Commit before writing SETTLED")
 		})
 		if _, err := b1.CloseAndSettle(ctx, AuthorityRequest{
@@ -1724,32 +1661,33 @@ func TestBrokerCrashRecoverableTwoPhaseSettlement(t *testing.T) {
 
 		// Stale Epoch-1 PinnedHead (rollback attempt) MUST be rejected!
 		if _, err := OpenBroker(ctx, BrokerConfig{
-			Enrollment:          env.enrollment,
-			StateDir:            env.stateDir,
-			AnchorPath:          env.anchorPath,
-			AnchorBinding:       env.binding,
-			PinnedHead:          env.enrollment.InitialHead, // stale Epoch 1!
-			Signer:              env.signer,
-			MediationCA:         env.mediationCA,
-			VerifyJob:           func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
-			Continuity:          witness.Attest,
-			ContinuityPublicKey: contPub,
+			Enrollment:    env.enrollment,
+			StateDir:      env.stateDir,
+			AnchorPath:    env.anchorPath,
+			AnchorBinding: env.binding,
+			PinnedHead:    env.enrollment.InitialHead, // stale Epoch 1!
+			Signer:        env.signer,
+			MediationCA:   env.mediationCA,
+			VerifyJob:     func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+			Continuity:    authority.read,
+			ContinuityPin: authority.pin,
 		}); !errors.Is(err, ErrIntakeConflict) {
 			t.Fatalf("stale Epoch-1 head was not rejected after anchor advanced: %v", err)
 		}
 
-		// Reopening with current Epoch-2 head deterministically promotes SETTLING -> SETTLED!
+		// Recovery uses retained proof even if the independent endpoint is now unavailable.
+		authority.readErr = ErrContinuityBroken
 		b2, err := OpenBroker(ctx, BrokerConfig{
-			Enrollment:          env.enrollment,
-			StateDir:            env.stateDir,
-			AnchorPath:          env.anchorPath,
-			AnchorBinding:       env.binding,
-			PinnedHead:          curHead,
-			Signer:              env.signer,
-			MediationCA:         env.mediationCA,
-			VerifyJob:           func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
-			Continuity:          witness.Attest,
-			ContinuityPublicKey: contPub,
+			Enrollment:    env.enrollment,
+			StateDir:      env.stateDir,
+			AnchorPath:    env.anchorPath,
+			AnchorBinding: env.binding,
+			PinnedHead:    curHead,
+			Signer:        env.signer,
+			MediationCA:   env.mediationCA,
+			VerifyJob:     func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+			Continuity:    authority.read,
+			ContinuityPin: authority.pin,
 		})
 		if err != nil {
 			t.Fatalf("OpenBroker failed to reconcile crash between commits: %v", err)
@@ -1770,16 +1708,16 @@ func TestBrokerCrashRecoverableTwoPhaseSettlement(t *testing.T) {
 
 		// Ordinary restart after settlement also recovers exact FenceID cleanly!
 		b3, err := OpenBroker(ctx, BrokerConfig{
-			Enrollment:          env.enrollment,
-			StateDir:            env.stateDir,
-			AnchorPath:          env.anchorPath,
-			AnchorBinding:       env.binding,
-			PinnedHead:          curHead,
-			Signer:              env.signer,
-			MediationCA:         env.mediationCA,
-			VerifyJob:           func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
-			Continuity:          witness.Attest,
-			ContinuityPublicKey: contPub,
+			Enrollment:    env.enrollment,
+			StateDir:      env.stateDir,
+			AnchorPath:    env.anchorPath,
+			AnchorBinding: env.binding,
+			PinnedHead:    curHead,
+			Signer:        env.signer,
+			MediationCA:   env.mediationCA,
+			VerifyJob:     func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+			Continuity:    authority.read,
+			ContinuityPin: authority.pin,
 		})
 		if err != nil {
 			t.Fatalf("ordinary restart after settlement failed: %v", err)
@@ -1792,7 +1730,7 @@ func TestBrokerCrashRecoverableTwoPhaseSettlement(t *testing.T) {
 	})
 
 	t.Run("crash_between_pending_persist_and_anchor_commit_completes_deterministically", func(t *testing.T) {
-		env, b1, witness, localSHA := setupCompleted(t, func() error {
+		env, b1, authority, localSHA := setupCompleted(t, func() error {
 			return errors.New("simulated crash right after SETTLING persist before anchor.Prepare")
 		}, nil)
 		if _, err := b1.CloseAndSettle(ctx, AuthorityRequest{
@@ -1812,16 +1750,16 @@ func TestBrokerCrashRecoverableTwoPhaseSettlement(t *testing.T) {
 
 		// Reopen at Epoch 1 and retry CloseAndSettle -> deterministically advances anchor to Epoch 2 and settles!
 		b2, err := OpenBroker(ctx, BrokerConfig{
-			Enrollment:          env.enrollment,
-			StateDir:            env.stateDir,
-			AnchorPath:          env.anchorPath,
-			AnchorBinding:       env.binding,
-			PinnedHead:          env.enrollment.InitialHead,
-			Signer:              env.signer,
-			MediationCA:         env.mediationCA,
-			VerifyJob:           func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
-			Continuity:          witness.Attest,
-			ContinuityPublicKey: contPub,
+			Enrollment:    env.enrollment,
+			StateDir:      env.stateDir,
+			AnchorPath:    env.anchorPath,
+			AnchorBinding: env.binding,
+			PinnedHead:    env.enrollment.InitialHead,
+			Signer:        env.signer,
+			MediationCA:   env.mediationCA,
+			VerifyJob:     func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+			Continuity:    authority.read,
+			ContinuityPin: authority.pin,
 		})
 		if err != nil {
 			t.Fatalf("OpenBroker after pre-anchor crash failed: %v", err)
@@ -1836,7 +1774,7 @@ func TestBrokerCrashRecoverableTwoPhaseSettlement(t *testing.T) {
 			t.Fatalf("deterministic retry after pre-anchor crash failed: %v", err)
 		}
 		raw, _ := json.Marshal(rec)
-		if _, err := VerifyDirIntakeFence(raw, env.pub, env.target, localSHA, strings.Repeat("6", 64), time.Now().UTC()); err != nil {
+		if _, err := VerifyDirIntakeFence(raw, env.pub, env.target, localSHA, strings.Repeat("6", 64), time.Now().UTC(), authority.pin); err != nil {
 			t.Fatalf("recovered fence failed verification: %v", err)
 		}
 	})
@@ -1851,12 +1789,7 @@ func TestBrokerDynamicCommissioningLostACKAndConflict(t *testing.T) {
 		HostTransitIP:  "10.200.6.1",
 		BrokerPort:     9448,
 	}
-	nftHealthy, err := makeNFTJSONWithHandles(spec, 80)
-	if err != nil {
-		t.Fatal(err)
-	}
 	contSigner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{43}, ed25519.SeedSize))
-	contPub := contSigner.Public().(ed25519.PublicKey)
 
 	env := newBrokerTestEnv(t)
 	env.enrollment.RunnerID = 0
@@ -1868,31 +1801,19 @@ func TestBrokerDynamicCommissioningLostACKAndConflict(t *testing.T) {
 	if _, err := ProvisionBroker(ctx, env.stateDir, env.anchorPath, env.binding, env.enrollment); err != nil {
 		t.Fatal(err)
 	}
-	witness, err := NewEgressContinuityWitness(ContinuityWitnessConfig{
-		Allocation: env.target.Original.PreStart.Allocation,
-		Spec:       spec,
-		Signer:     contSigner,
-		MaxGap:     10 * time.Second,
-		Reader:     func(context.Context, string) ([]byte, error) { return nftHealthy, nil },
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := witness.Check(ctx); err != nil {
-		t.Fatal(err)
-	}
+	authority := newTestContinuityAuthority(contSigner)
 	broker, err := OpenBroker(ctx, BrokerConfig{
-		Enrollment:          env.enrollment,
-		StateDir:            env.stateDir,
-		AnchorPath:          env.anchorPath,
-		AnchorBinding:       env.binding,
-		PinnedHead:          env.enrollment.InitialHead,
-		Signer:              env.signer,
-		MediationCA:         env.mediationCA,
-		VerifyJob:           func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
-		Continuity:          witness.Attest,
-		ContinuityBind:      witness.BindRunner,
-		ContinuityPublicKey: contPub,
+		Enrollment:    env.enrollment,
+		StateDir:      env.stateDir,
+		AnchorPath:    env.anchorPath,
+		AnchorBinding: env.binding,
+		PinnedHead:    env.enrollment.InitialHead,
+		Signer:        env.signer,
+		MediationCA:   env.mediationCA,
+		VerifyJob:     func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+		Continuity:    authority.read,
+
+		ContinuityPin: authority.pin,
 	})
 	if err != nil {
 		t.Fatal(err)

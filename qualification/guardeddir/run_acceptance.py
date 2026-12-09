@@ -48,6 +48,8 @@ EVIDENCE_OBSERVED = "disposable_installed_observed"
 EVIDENCE_VERIFICATION = "disposable_installed_outcome_verification"
 
 REQUIRED_INTAKE_FENCE_VERSION = "garm-native-dir-intake-fence/v1"
+REQUIRED_CONTINUITY_VERSION = "garm-dir-egress-continuity/v2"
+REQUIRED_CONTINUITY_MECHANISM = "exclusive-private-egress/v1"
 REQUIRED_WORKFLOW_LANE = "controlled_test_lane"
 PINNED_RUNNER_RELEASE = "2.338.2"
 REQUIRED_PROTOCOL_PROFILE_PREFIX = "github-actions-jit-v2-v1/"
@@ -83,7 +85,7 @@ OPTIONAL_FAILURE_SCENARIOS = (
 ALL_FAILURE_SCENARIOS = REQUIRED_FAILURE_SCENARIOS + OPTIONAL_FAILURE_SCENARIOS
 
 DEFAULT_MAX_READINESS_AGE_SECONDS = 86400
-MAX_INTAKE_FENCE_LIFETIME_SECONDS = 30
+MAX_INTAKE_FENCE_LIFETIME_SECONDS = 10
 MAX_FUTURE_SKEW_SECONDS = 5
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -273,7 +275,7 @@ def preflight_host(manifest: AcceptanceManifest, host: HostSpec, runner: Runner)
         for reason in data.get("hold_reasons") or []:
             holds.append(f"{host.name}:fence:{reason}")
 
-    # 5. Optional read-only dir intake broker preflight
+    # 5. Read-only dir intake broker configuration readiness
     if host.intake_broker_config:
         ok, data, err = invoke([manifest.intake_broker_bin, "preflight", host.intake_broker_config])
         checks["dir_intake_broker"] = {"ok": ok, "data": data, "error": err}
@@ -282,8 +284,6 @@ def preflight_host(manifest: AcceptanceManifest, host: HostSpec, runner: Runner)
         else:
             for reason in data.get("hold_reasons") or []:
                 holds.append(f"{host.name}:intake_broker:{reason}")
-            if data.get("mediated_egress_verified") is not True:
-                holds.append(f"{host.name}:intake_broker:mediated_egress_unproven")
             if data.get("mediation_ca_verified") is not True:
                 holds.append(f"{host.name}:intake_broker:mediation_ca_unproven")
             if data.get("workflow_lane") != REQUIRED_WORKFLOW_LANE:
@@ -296,10 +296,12 @@ def preflight_host(manifest: AcceptanceManifest, host: HostSpec, runner: Runner)
                 holds.append(f"{host.name}:intake_broker:runtime_eligibility_unverified")
             if data.get("inventory_complete") is not True:
                 holds.append(f"{host.name}:intake_broker:github_runners_inventory_incomplete")
-            if data.get("continuity_required") is not True:
-                holds.append(f"{host.name}:intake_broker:continuous_egress_enforcement_not_enabled")
+            if data.get("continuity_required") is not True or data.get("continuity_authority_configured") is not True:
+                holds.append(f"{host.name}:intake_broker:independent_egress_continuity_authority_unconfigured")
             if data.get("live_assignment_certified") is True:
                 holds.append(f"{host.name}:intake_broker:preflight_cannot_certify_live_assignment")
+    else:
+        holds.append(f"{host.name}:intake_broker_config_missing")
 
     return {
         "host": host.name,
@@ -459,6 +461,12 @@ def build_outcome_template(manifest: AcceptanceManifest) -> dict[str, Any]:
                 "mediation_ca_verified": True,
                 "continuity_verified": True,
                 "continuity_digest": "<64-hex>",
+                "continuity_version": REQUIRED_CONTINUITY_VERSION,
+                "continuity_mechanism": REQUIRED_CONTINUITY_MECHANISM,
+                "continuity_lease_id": "<64-hex>",
+                "continuity_enforcement_sha256": "<64-hex>",
+                "continuity_started_at": "<RFC3339 UTC>",
+                "continuity_through": "<RFC3339 UTC>",
                 "closed_at": "<RFC3339 UTC>",
                 "observed_at": "<RFC3339 UTC>",
                 "expires_at": "<RFC3339 UTC>",
@@ -872,6 +880,13 @@ def verify_observed_outcome(
                 fail("turnover.a_intake_fence.mediation_ca_verified must be true")
             if a_fence.get("continuity_verified") is not True:
                 fail("turnover.a_intake_fence.continuity_verified must be true")
+            if a_fence.get("continuity_version") != REQUIRED_CONTINUITY_VERSION:
+                fail("turnover.a_intake_fence.continuity_version must record the independent v2 proof")
+            if a_fence.get("continuity_mechanism") != REQUIRED_CONTINUITY_MECHANISM:
+                fail("turnover.a_intake_fence.continuity_mechanism must record exclusive private egress")
+            for field in ("continuity_lease_id", "continuity_enforcement_sha256"):
+                if not _is_hex64(a_fence.get(field)):
+                    fail(f"turnover.a_intake_fence.{field} must be a 64-char lowercase hex digest")
             if not _is_hex64(a_fence.get("continuity_digest")):
                 fail("turnover.a_intake_fence.continuity_digest must be a 64-char lowercase hex digest")
             if a_orig and a_fence.get("original_sha256") != a_orig:
@@ -890,6 +905,14 @@ def verify_observed_outcome(
             if not _is_strict_int(a_fence.get("anchor_epoch")) or a_fence["anchor_epoch"] < 2:
                 fail("turnover.a_intake_fence.anchor_epoch must be >= 2 (settled anchor advancement)")
             a_fence_closed_at = _parse_ts(a_fence.get("closed_at"))
+            c_started = _parse_ts(a_fence.get("continuity_started_at"))
+            c_through = _parse_ts(a_fence.get("continuity_through"))
+            if c_started is None or c_through is None or c_through < c_started:
+                fail("turnover.a_intake_fence continuity interval must be ordered RFC3339 timestamps")
+            if a_started_at is not None and c_started is not None and c_started >= a_started_at:
+                fail("turnover.a_intake_fence continuity interval must start before A's START")
+            if a_fence_closed_at is not None and c_through is not None and c_through < a_fence_closed_at:
+                fail("turnover.a_intake_fence continuity interval must cover intake closure")
             f_obs = _parse_ts(a_fence.get("observed_at"))
             f_exp = _parse_ts(a_fence.get("expires_at"))
             if a_fence_closed_at is None or f_obs is None or f_exp is None:

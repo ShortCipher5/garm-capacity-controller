@@ -57,6 +57,7 @@ type DirIntakeFenceStatement struct {
 	CompletedAt           time.Time       `json:"completed_at"`
 	LocalSettlementSHA256 string          `json:"local_settlement_sha256,omitempty"`
 	FenceID               string          `json:"fence_id"`
+	ContinuityDigest      string          `json:"continuity_digest,omitempty"`
 	Challenge             string          `json:"challenge"`
 	ClosedAt              time.Time       `json:"closed_at"`
 	ObservedAt            time.Time       `json:"observed_at"`
@@ -64,13 +65,15 @@ type DirIntakeFenceStatement struct {
 }
 
 type DirIntakeFenceEnvelope struct {
-	Statement DirIntakeFenceStatement `json:"statement"`
-	Signature string                  `json:"signature"`
+	Statement  DirIntakeFenceStatement `json:"statement"`
+	Signature  string                  `json:"signature"`
+	Continuity *ContinuityEvidence     `json:"continuity,omitempty"`
 }
 
 // VerifiedFence is the opaque verified output of VerifyDirIntakeFence.
 type VerifiedFence struct {
 	statement DirIntakeFenceStatement
+	opening   *ContinuityEnvelope
 }
 
 func (f VerifiedFence) FenceID() string       { return f.statement.FenceID }
@@ -149,7 +152,7 @@ func SignDirIntakeFence(stmt DirIntakeFenceStatement, signer ed25519.PrivateKey)
 // original & numeric runner & job/attempt bindings, optional local settlement
 // corroboration, fresh challenge, and bounded time validity.
 func VerifyDirIntakeFence(raw []byte, pubKey ed25519.PublicKey, target admission.GuardedDirDrainTarget,
-	wantLocalSettlementSHA, challenge string, now time.Time) (VerifiedFence, error) {
+	wantLocalSettlementSHA, challenge string, now time.Time, pins ...ContinuityPin) (VerifiedFence, error) {
 	if len(raw) == 0 || len(raw) > maxFenceBodyBytes || len(pubKey) != ed25519.PublicKeySize ||
 		!validDrainTarget(target) || !validHex32(challenge) || now.IsZero() {
 		return VerifiedFence{}, ErrIntakeConflict
@@ -197,5 +200,20 @@ func VerifyDirIntakeFence(raw []byte, pubKey ed25519.PublicKey, target admission
 	if !ed25519.Verify(pubKey, append([]byte(DirIntakeFenceVersion+"\x00"), stmtRaw...), sig) {
 		return VerifiedFence{}, ErrIntakeConflict
 	}
-	return VerifiedFence{statement: s}, nil
+	if len(pins) > 1 || len(pins) == 0 && (s.ContinuityDigest != "" || env.Continuity != nil) {
+		return VerifiedFence{}, ErrContinuityBroken
+	}
+	if len(pins) == 1 {
+		pin := pins[0]
+		binding := BindContinuity(target.Original.PreStart.Allocation, target.RunnerID, target.Original.PreStart.NativeName)
+		digest, err := pin.verifySettled(env.Continuity, binding, s.ClosedAt)
+		if err != nil || digest != s.ContinuityDigest || pin.PublicKeyHex == hex.EncodeToString(pubKey) {
+			return VerifiedFence{}, ErrContinuityBroken
+		}
+	}
+	fence := VerifiedFence{statement: s}
+	if env.Continuity != nil {
+		fence.opening = &env.Continuity.Opening
+	}
+	return fence, nil
 }

@@ -69,6 +69,7 @@ type CommissionStatement struct {
 	WriterGeneration uint64                              `json:"writer_generation"`
 	Mediation        protectedboot.ControlPlaneMediation `json:"mediation"`
 	CommissionedAt   time.Time                           `json:"commissioned_at"`
+	Continuity       *ContinuityEnvelope                 `json:"continuity,omitempty"`
 }
 
 type CommissionReceipt struct {

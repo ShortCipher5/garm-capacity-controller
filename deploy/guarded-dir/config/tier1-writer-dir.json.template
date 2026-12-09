@@ -4,18 +4,18 @@
   "database": "/var/lib/garm-tier1-writer/active-v33.db",
   "identity_file": "/etc/garm-tier1-writer/writer-identity.json",
   "server_tls": {
-    "ca_file": "/etc/garm-tier1-writer/ca.pem",
-    "cert_file": "/etc/garm-tier1-writer/server.pem",
-    "key_file": "/etc/garm-tier1-writer/server.key"
+    "ca": "/etc/garm-tier1-writer/ca.pem",
+    "certificate": "/etc/garm-tier1-writer/server.pem",
+    "key": "/etc/garm-tier1-writer/server.key"
   },
   "garm": {
     "managed_proxy": true,
     "proxy_server_key_pin": "<64-HEX-GARM-PROXY-SPKI>",
     "endpoint": "https://127.0.0.1:9430",
     "tls": {
-      "ca_file": "/etc/garm-tier1-writer/garm-ca.pem",
-      "cert_file": "/etc/garm-tier1-writer/garm-client.pem",
-      "key_file": "/etc/garm-tier1-writer/garm-client.key"
+      "ca": "/etc/garm-tier1-writer/garm-ca.pem",
+      "certificate": "/etc/garm-tier1-writer/garm-client.pem",
+      "key": "/etc/garm-tier1-writer/garm-client.key"
     }
   },
   "pools": {},
@@ -36,29 +36,29 @@
       "custodian_endpoint": "https://127.0.0.1:9444",
       "custodian_spki_sha256": "<64-HEX-CUSTODIAN-A-SPKI>",
       "lease_tls": {
-        "ca_file": "/etc/garm-tier1-writer/custody-ca.pem",
-        "cert_file": "/etc/garm-tier1-writer/custody-lease-a.pem",
-        "key_file": "/etc/garm-tier1-writer/custody-lease-a.key"
+        "ca": "/etc/garm-tier1-writer/custody-ca.pem",
+        "certificate": "/etc/garm-tier1-writer/custody-lease-a.pem",
+        "key": "/etc/garm-tier1-writer/custody-lease-a.key"
       },
       "reader_tls": {
-        "ca_file": "/etc/garm-tier1-writer/custody-ca.pem",
-        "cert_file": "/etc/garm-tier1-writer/custody-reader-a.pem",
-        "key_file": "/etc/garm-tier1-writer/custody-reader-a.key"
+        "ca": "/etc/garm-tier1-writer/custody-ca.pem",
+        "certificate": "/etc/garm-tier1-writer/custody-reader-a.pem",
+        "key": "/etc/garm-tier1-writer/custody-reader-a.key"
       },
       "owner_endpoint": "https://127.0.0.1:9443",
       "owner_tls": {
-        "ca_file": "/etc/garm-tier1-writer/owner-ca.pem",
-        "cert_file": "/etc/garm-tier1-writer/owner-client-a.pem",
-        "key_file": "/etc/garm-tier1-writer/owner-client-a.key"
+        "ca": "/etc/garm-tier1-writer/owner-ca.pem",
+        "certificate": "/etc/garm-tier1-writer/owner-client-a.pem",
+        "key": "/etc/garm-tier1-writer/owner-client-a.key"
       },
       "create_seed_file": "/etc/garm-tier1-writer/create-a.seed",
       "generation_fence": {
         "endpoint": "https://127.0.0.1:9445",
         "server_spki_sha256": "<64-HEX-FENCE-A-SPKI>",
         "tls": {
-          "ca_file": "/etc/garm-tier1-writer/fence-ca.pem",
-          "cert_file": "/etc/garm-tier1-writer/fence-reader-a.pem",
-          "key_file": "/etc/garm-tier1-writer/fence-reader-a.key"
+          "ca": "/etc/garm-tier1-writer/fence-ca.pem",
+          "certificate": "/etc/garm-tier1-writer/fence-reader-a.pem",
+          "key": "/etc/garm-tier1-writer/fence-reader-a.key"
         }
       },
       "provider": {
@@ -86,14 +86,28 @@
         "server_spki_sha256": "<64-HEX-INTAKE-BROKER-A-SPKI>",
         "public_key_hex": "<64-HEX-INTAKE-BROKER-A-ED25519-PUB>",
         "tls": {
-          "ca_file": "/etc/garm-tier1-writer/intake-ca.pem",
-          "cert_file": "/etc/garm-tier1-writer/intake-reader-a.pem",
-          "key_file": "/etc/garm-tier1-writer/intake-reader-a.key"
+          "ca": "/etc/garm-tier1-writer/intake-ca.pem",
+          "certificate": "/etc/garm-tier1-writer/intake-reader-a.pem",
+          "key": "/etc/garm-tier1-writer/intake-reader-a.key"
+        },
+        "continuity_authority": {
+          "endpoint": "https://<INDEPENDENT-PRIVATE-ADDRESS>:9449",
+          "server_spki_sha256": "<64-HEX-EGRESS-AUTHORITY-SERVER-SPKI>",
+          "tls": {
+            "ca": "/etc/garm-tier1-writer/egress-authority-ca.pem",
+            "certificate": "/etc/garm-tier1-writer/egress-reader-a.pem",
+            "key": "/etc/garm-tier1-writer/egress-reader-a.key"
+          },
+          "pin": {
+            "public_key_hex": "<64-HEX-EGRESS-AUTHORITY-ED25519-PUB>",
+            "lease_id": "<64-HEX-EXACT-ALLOCATION-EGRESS-LEASE>",
+            "enforcement_sha256": "<64-HEX-INDEPENDENT-ENFORCEMENT-MANIFEST>"
+          }
         },
         "commission_tls": {
-          "ca_file": "/etc/garm-tier1-writer/intake-ca.pem",
-          "cert_file": "/etc/garm-tier1-writer/intake-commissioner-a.pem",
-          "key_file": "/etc/garm-tier1-writer/intake-commissioner-a.key"
+          "ca": "/etc/garm-tier1-writer/intake-ca.pem",
+          "certificate": "/etc/garm-tier1-writer/intake-commissioner-a.pem",
+          "key": "/etc/garm-tier1-writer/intake-commissioner-a.key"
         }
       }
     }

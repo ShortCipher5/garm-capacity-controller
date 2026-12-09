@@ -14,6 +14,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
@@ -35,19 +36,22 @@ const (
 )
 
 type GuardedDirWriterEnrollment struct {
-	Provider      *GuardedDirProviderEnrollment
-	RetainedOnly  bool
-	OriginalOwner GuardedDirProviderOwner
-	Intake        GuardedDirIntakeReader
-	Fence         GuardedDirGenerationFence
-	Route         admission.GuardedDirRoute
-	Lease         *dircustody.Client
-	Reader        *dircustody.Client
-	OwnerEndpoint string
-	OwnerTLS      *tls.Config
-	CreateSigner  ed25519.PrivateKey
-	ObservePool   func(context.Context, admission.StockProviderAuthority) (stockidentity.Observation, error)
-	owner         nativeidentity.Configuration
+	Provider          *GuardedDirProviderEnrollment
+	RetainedOnly      bool
+	OriginalOwner     GuardedDirProviderOwner
+	Intake            GuardedDirIntakeReader
+	RequireContinuity bool
+	ContinuityPin     dirintake.ContinuityPin
+	Continuity        *dirintake.ContinuityClient
+	Fence             GuardedDirGenerationFence
+	Route             admission.GuardedDirRoute
+	Lease             *dircustody.Client
+	Reader            *dircustody.Client
+	OwnerEndpoint     string
+	OwnerTLS          *tls.Config
+	CreateSigner      ed25519.PrivateKey
+	ObservePool       func(context.Context, admission.StockProviderAuthority) (stockidentity.Observation, error)
+	owner             nativeidentity.Configuration
 }
 
 type GuardedDirGrantRequest struct {
@@ -394,6 +398,13 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			claim, err = s.store.AuthorizeGuardedDirBootstrap(ctx, lane.Route, in.Generation, peer, in.LeaseRequest.Challenge,
 				owner, lease, lane.CreateSigner, *in.LeaseRequest.PreStart)
 		case RouteGuardedDirStartClaim:
+			if lane.RequireContinuity {
+				binding, opening, proofErr := s.guardedDirOpening(ctx, lane, in.Generation, in.LeaseRequest.PreStart.NativeName)
+				if proofErr != nil || lane.Continuity == nil || lane.Continuity.VerifyStart(ctx, binding, opening) != nil {
+					failed()
+					return true
+				}
+			}
 			claim, err = s.store.AuthorizeGuardedDirStart(ctx, lane.Route, in.Generation, peer, in.LeaseRequest.Challenge,
 				owner, lease, headroom, lane.CreateSigner, *in.LeaseRequest.PreStart)
 		default:
@@ -532,6 +543,17 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			retained.Claim != in.Original.DeleteClaim || retained.Operation != in.Original.DeleteID {
 			failed()
 			return true
+		}
+		if lane.RequireContinuity {
+			target, err := s.store.ReadActiveGuardedDirDrainTarget(ctx, lane.Route, in.Generation, peer)
+			if err != nil || target.Original != retained.Original {
+				failed()
+				return true
+			}
+			if _, err := s.verifyGuardedDirIntake(ctx, lane, in.Generation, target); err != nil {
+				failed()
+				return true
+			}
 		}
 		key, err := hex.DecodeString(lane.Route.OwnerKey)
 		if err != nil {

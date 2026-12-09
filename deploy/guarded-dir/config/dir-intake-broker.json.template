@@ -62,16 +62,28 @@
     }
   },
   "authority_tls": {
-    "ca_file": "/etc/garm-dir-intake-broker/ca.pem",
-    "cert_file": "/etc/garm-dir-intake-broker/server.pem",
-    "key_file": "/etc/garm-dir-intake-broker/server.key"
+    "ca": "/etc/garm-dir-intake-broker/ca.pem",
+    "certificate": "/etc/garm-dir-intake-broker/server.pem",
+    "key": "/etc/garm-dir-intake-broker/server.key"
   },
   "owner_spki_sha256": "<64-HEX-OWNER-CLIENT-SPKI>",
   "reader_spki_sha256": "<64-HEX-WRITER-READER-SPKI>",
   "commissioner_spki_sha256": "<64-HEX-WRITER-COMMISSIONER-SPKI>",
   "intake_signing_seed_file": "/etc/garm-dir-intake-broker/intake-signing.seed",
-  "continuity_signing_seed_file": "/etc/garm-dir-intake-broker/continuity-signing.seed",
-  "continuity_max_gap_seconds": 3,
+  "continuity_authority": {
+    "endpoint": "https://<INDEPENDENT-PRIVATE-ADDRESS>:9449",
+    "server_spki_sha256": "<64-HEX-EGRESS-AUTHORITY-SERVER-SPKI>",
+    "tls": {
+      "ca": "/etc/garm-dir-intake-broker/egress-authority-ca.pem",
+      "certificate": "/etc/garm-dir-intake-broker/egress-reader.pem",
+      "key": "/etc/garm-dir-intake-broker/egress-reader.key"
+    },
+    "pin": {
+      "public_key_hex": "<64-HEX-EGRESS-AUTHORITY-ED25519-PUB>",
+      "lease_id": "<64-HEX-EXACT-ALLOCATION-EGRESS-LEASE>",
+      "enforcement_sha256": "<64-HEX-INDEPENDENT-ENFORCEMENT-MANIFEST>"
+    }
+  },
   "github_config": "/etc/garm-dir-intake-broker/github-reader.json",
   "github_repository": {
     "garm_id": "<GARM-REPO-UUID>",

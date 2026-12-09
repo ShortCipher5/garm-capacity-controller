@@ -6,144 +6,129 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"errors"
+	"encoding/hex"
+	"encoding/json"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 )
 
-func TestEgressContinuityWitnessDetectsLossRecreationAndNeverErasesGap(t *testing.T) {
+type testContinuityAuthority struct {
+	pin     ContinuityPin
+	signer  ed25519.PrivateKey
+	started time.Time
+	readErr error
+}
+
+func newTestContinuityAuthority(signer ed25519.PrivateKey) *testContinuityAuthority {
+	return &testContinuityAuthority{
+		pin: ContinuityPin{
+			PublicKeyHex:      hex.EncodeToString(signer.Public().(ed25519.PublicKey)),
+			LeaseID:           strings.Repeat("a", 64),
+			EnforcementSHA256: hex.EncodeToString(bytes.Repeat([]byte{2}, 32)),
+		},
+		signer: signer, started: time.Now().UTC().Add(-time.Minute),
+	}
+}
+
+func signTestContinuity(s ContinuityStatement, signer ed25519.PrivateKey) ContinuityEnvelope {
+	msg, _ := canonicalContinuityBytes(s)
+	return ContinuityEnvelope{Statement: s, SignatureHex: hex.EncodeToString(ed25519.Sign(signer, msg))}
+}
+
+func (a *testContinuityAuthority) read(_ context.Context, req ContinuityRequest) (ContinuityEnvelope, error) {
+	if a.readErr != nil {
+		return ContinuityEnvelope{}, a.readErr
+	}
+	now := time.Now().UTC()
+	return signTestContinuity(ContinuityStatement{
+		Version: ContinuityProofVersion, Mechanism: ContinuityMechanism, Request: req,
+		StartedAt: a.started, ContinuousThrough: now, ObservedAt: now, ExpiresAt: now.Add(5 * time.Second),
+	}, a.signer), nil
+}
+
+func TestContinuityRequiresIndependentExactInterval(t *testing.T) {
 	target := testDrainTarget()
-	spec := MediatedEgressSpec{
-		TableName:      "garm_dir_egress_cont",
-		GuestInterface: "veth_dir_a",
-		GuestIP:        "10.200.1.2",
-		HostTransitIP:  "10.200.1.1",
-		BrokerPort:     9448,
-	}
-	nftV1, err := makeNFTJSONWithHandles(spec, 10)
+	auth := newTestContinuityAuthority(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{8}, ed25519.SeedSize)))
+	binding := BindContinuity(target.Original.PreStart.Allocation, target.RunnerID, target.Original.PreStart.NativeName)
+	opening, err := auth.pin.read(t.Context(), auth.read, binding, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Exact same rules, but flushed and recreated (fresh kernel handles starting at 100)!
-	nftRecreated, err := makeNFTJSONWithHandles(spec, 100)
+	closedAt := time.Now().UTC()
+	closing, err := auth.pin.read(t.Context(), auth.read, binding, closedAt)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.pin.verifySettled(&ContinuityEvidence{Opening: opening, Closing: closing}, binding, closedAt); err != nil {
 		t.Fatal(err)
 	}
 
-	signer := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, ed25519.SeedSize))
+	for name, change := range map[string]func(*ContinuityStatement){
+		"partial interval": func(s *ContinuityStatement) {
+			s.ContinuousThrough = closedAt.Add(-time.Nanosecond)
+		},
+		"wrong owner generation": func(s *ContinuityStatement) {
+			s.Request.Binding.OwnerIncarnation = auth.pin.LeaseID
+		},
+		"wrong policy": func(s *ContinuityStatement) {
+			s.Request.EnforcementSHA256 = auth.pin.LeaseID
+		},
+		"wrong boot": func(s *ContinuityStatement) {
+			s.Request.Binding.BootID = "replacement"
+		},
+		"fresh lease after restart": func(s *ContinuityStatement) {
+			s.StartedAt = opening.Statement.ObservedAt
+		},
+		"sampled proof": func(s *ContinuityStatement) { s.Version = "garm-dir-egress-continuity/v1" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := closing.Statement
+			change(&s)
+			e := ContinuityEvidence{Opening: opening, Closing: signTestContinuity(s, auth.signer)}
+			if _, err := auth.pin.verifySettled(&e, binding, closedAt); err == nil {
+				t.Fatal("accepted invalid interval")
+			}
+		})
+	}
+
+	wrongKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, ed25519.SeedSize))
+	if _, err := auth.pin.verifySettled(&ContinuityEvidence{Opening: opening,
+		Closing: signTestContinuity(closing.Statement, wrongKey)}, binding, closedAt); err == nil {
+		t.Fatal("accepted proof signed by a different role")
+	}
+	if err := auth.pin.verify(closing, closing.Statement.Request, closing.Statement.ExpiresAt); err == nil {
+		t.Fatal("accepted stale live reply")
+	}
+	req := closing.Statement.Request
+	req.Challenge = opening.Statement.Request.Challenge
+	if err := auth.pin.verify(closing, req, closing.Statement.ObservedAt); err == nil {
+		t.Fatal("accepted replay on different challenge")
+	}
+}
+
+func TestContinuityBrokerSignatureAloneCannotCertifySettlement(t *testing.T) {
+	target := testDrainTarget()
+	signer := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{10}, ed25519.SeedSize))
 	pub := signer.Public().(ed25519.PublicKey)
-
-	t.Run("loss_then_restoration_permanently_holds", func(t *testing.T) {
-		var mode atomic.Int32 // 0=healthy v1, 1=dropped/missing, 2=restored v1
-		curTime := time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)
-		w, err := NewEgressContinuityWitness(ContinuityWitnessConfig{
-			Allocation: target.Original.PreStart.Allocation,
-			RunnerID:   target.RunnerID,
-			RunnerName: target.Original.PreStart.NativeName,
-			Spec:       spec,
-			Signer:     signer,
-			MaxGap:     2 * time.Second,
-			Now:        func() time.Time { return curTime },
-			Reader: func(context.Context, string) ([]byte, error) {
-				if mode.Load() == 1 {
-					return nil, errors.New("table missing")
-				}
-				return nftV1, nil
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		// Initial healthy check -> succeeds & attests!
-		if err := w.Check(t.Context()); err != nil {
-			t.Fatalf("initial healthy check failed: %v", err)
-		}
-		curTime = curTime.Add(500 * time.Millisecond)
-		env, err := w.Attest(t.Context(), strings.Repeat("a", 64), curTime)
-		if err != nil {
-			t.Fatalf("healthy Attest failed: %v", err)
-		}
-		if _, err := VerifyContinuityEnvelope(env, pub, w.Binding(), strings.Repeat("a", 64), curTime.Add(-500*time.Millisecond), curTime, curTime); err != nil {
-			t.Fatalf("VerifyContinuityEnvelope rejected valid proof: %v", err)
-		}
-
-		// Inject firewall loss!
-		mode.Store(1)
-		curTime = curTime.Add(500 * time.Millisecond)
-		if err := w.Check(t.Context()); !errors.Is(err, ErrContinuityBroken) {
-			t.Fatalf("firewall loss did not fail closed: %v", err)
-		}
-
-		// Restore healthy nftables afterward -> later healthy snapshot MUST NOT erase the past gap!
-		mode.Store(0)
-		curTime = curTime.Add(500 * time.Millisecond)
-		if err := w.Check(t.Context()); !errors.Is(err, ErrContinuityBroken) {
-			t.Fatalf("later healthy snapshot cleared past firewall gap!")
-		}
-		if _, err := w.Attest(t.Context(), strings.Repeat("b", 64), curTime); !errors.Is(err, ErrContinuityBroken) {
-			t.Fatalf("Attest succeeded after past gap was restored: %v", err)
-		}
-	})
-
-	t.Run("flush_and_reload_handle_change_permanently_holds", func(t *testing.T) {
-		var recreated atomic.Bool
-		curTime := time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)
-		w, err := NewEgressContinuityWitness(ContinuityWitnessConfig{
-			Allocation: target.Original.PreStart.Allocation,
-			RunnerID:   target.RunnerID,
-			RunnerName: target.Original.PreStart.NativeName,
-			Spec:       spec,
-			Signer:     signer,
-			MaxGap:     2 * time.Second,
-			Now:        func() time.Time { return curTime },
-			Reader: func(context.Context, string) ([]byte, error) {
-				if recreated.Load() {
-					return nftRecreated, nil
-				}
-				return nftV1, nil
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := w.Check(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		recreated.Store(true)
-		curTime = curTime.Add(500 * time.Millisecond)
-		if err := w.Check(t.Context()); !errors.Is(err, ErrContinuityBroken) {
-			t.Fatalf("table flush+reload (changed kernel handles) was not detected: %v", err)
-		}
-		gap, reason := w.GapDetected()
-		if !gap || reason != "nftables_table_or_rule_handles_recreated" {
-			t.Fatalf("unexpected gap reason: gap=%v reason=%q", gap, reason)
-		}
-	})
-
-	t.Run("verification_gap_exceeding_max_gap_permanently_holds", func(t *testing.T) {
-		curTime := time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)
-		w, err := NewEgressContinuityWitness(ContinuityWitnessConfig{
-			Allocation: target.Original.PreStart.Allocation,
-			RunnerID:   target.RunnerID,
-			RunnerName: target.Original.PreStart.NativeName,
-			Spec:       spec,
-			Signer:     signer,
-			MaxGap:     2 * time.Second,
-			Now:        func() time.Time { return curTime },
-			Reader:     func(context.Context, string) ([]byte, error) { return nftV1, nil },
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := w.Check(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		// Advance clock past MaxGap (e.g., monitor stall/pause for 3s) -> MUST latch gap!
-		curTime = curTime.Add(3 * time.Second)
-		if err := w.Check(t.Context()); !errors.Is(err, ErrContinuityBroken) {
-			t.Fatalf("stale verification gap did not latch broken continuity: %v", err)
-		}
-	})
+	pin := newTestContinuityAuthority(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{11}, ed25519.SeedSize))).pin
+	now := time.Now().UTC()
+	challenge := strings.Repeat("a", 64)
+	env, err := SignDirIntakeFence(DirIntakeFenceStatement{
+		Version: DirIntakeFenceVersion, OriginalSHA256: target.Original.Digest(),
+		AllocationSHA256: target.Original.PreStart.Allocation.Digest(),
+		RunnerID:         target.RunnerID, RunnerName: target.Original.PreStart.NativeName,
+		Job: target.Job, CompletedAt: target.CompletedAt, FenceID: strings.Repeat("b", 64),
+		Challenge: challenge, ClosedAt: now, ObservedAt: now, ExpiresAt: now.Add(time.Second),
+	}, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(env)
+	if _, err := VerifyDirIntakeFence(raw, pub, target, "", challenge, now); err != nil {
+		t.Fatalf("fixture broker signature invalid: %v", err)
+	}
+	if _, err := VerifyDirIntakeFence(raw, pub, target, "", challenge, now, pin); err == nil {
+		t.Fatal("controlled lane accepted a broker-only fence")
+	}
 }

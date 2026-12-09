@@ -148,6 +148,10 @@ func (c *Coordinator) CloseAndSettle(ctx context.Context, target admission.Guard
 // VerifyClosed independently verifies that intake for the exact original
 // runner remains positively closed and settled under a fresh challenge.
 func (c *Coordinator) VerifyClosed(ctx context.Context, target admission.GuardedDirDrainTarget) (string, error) {
+	return c.verifyClosed(ctx, target, nil)
+}
+
+func (c *Coordinator) verifyClosed(ctx context.Context, target admission.GuardedDirDrainTarget, opening *ContinuityEnvelope) (string, error) {
 	if c == nil || ctx == nil || ctx.Err() != nil {
 		return "", ErrIntakeAuthorityUnavailable
 	}
@@ -170,10 +174,19 @@ func (c *Coordinator) VerifyClosed(ctx context.Context, target admission.Guarded
 	if err != nil {
 		return "", err
 	}
+	if opening != nil && (verified.opening == nil || *opening != *verified.opening) {
+		return "", ErrContinuityBroken
+	}
 	if err := c.checkTargetAndRecordFence(target, verified.FenceID()); err != nil {
 		return "", err
 	}
 	return verified.FenceID(), nil
+}
+
+// VerifyClosedForOpening verifies continuity against the exact opening
+// already journaled before this original was permitted to START.
+func (c *Coordinator) VerifyClosedForOpening(ctx context.Context, target admission.GuardedDirDrainTarget, opening ContinuityEnvelope) (string, error) {
+	return c.verifyClosed(ctx, target, &opening)
 }
 
 // WithClosed holds the verified intake-closure fence continuously across the

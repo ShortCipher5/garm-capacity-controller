@@ -15,7 +15,7 @@
 //   - Arbitrary shared-CI workflows (`shared_ci_arbitrary_workflows`) are
 //     refused because stock actions/runner shares UID 1001 between
 //     Runner.Listener and job steps (.credentials_rsaparams).
-//   - Requires verified host-side no-direct-path nftables enforcement and a
+//   - Requires independently enforced continuous no-direct-path egress and a
 //     narrowly scoped Name-Constrained mediation CA; preflight and serve hold
 //     closed whenever mediation cannot be proven.
 package main
@@ -50,26 +50,25 @@ import (
 const usage = "capacity-dir-intake-broker provision|provision-ca|preflight|serve [--allow-experimental-dir-intake-broker] PRIVATE_CONFIG"
 
 type configuration struct {
-	EnableIntakeBroker        bool                                 `json:"enable_intake_broker"`
-	MediatedEgressEnforced    bool                                 `json:"mediated_egress_enforced"`
-	AuthorityListen           string                               `json:"authority_listen"`
-	ProxyListen               string                               `json:"proxy_listen"`
-	MediationCACertFile       string                               `json:"mediation_ca_cert_file"`
-	MediationCAKeyFile        string                               `json:"mediation_ca_key_file"`
-	StateDir                  string                               `json:"state_directory"`
-	AnchorPath                string                               `json:"anchor_journal"`
-	AnchorBinding             writeranchor.Binding                 `json:"anchor_binding"`
-	PinnedHead                writeranchor.Head                    `json:"pinned_head"`
-	Enrollment                dirintake.BrokerEnrollment           `json:"enrollment"`
-	AuthorityTLS              securefiles.TLSFiles                 `json:"authority_tls"`
-	OwnerSPKI                 string                               `json:"owner_spki_sha256"`
-	ReaderSPKI                string                               `json:"reader_spki_sha256"`
-	CommissionerSPKI          string                               `json:"commissioner_spki_sha256,omitempty"`
-	SigningSeedFile           string                               `json:"intake_signing_seed_file"`
-	ContinuitySigningSeedFile string                               `json:"continuity_signing_seed_file,omitempty"`
-	ContinuityMaxGapSeconds   int                                  `json:"continuity_max_gap_seconds,omitempty"`
-	GitHubConfig              string                               `json:"github_config"`
-	GitHubRepository          demandobserver.CIHealthRepositoryPin `json:"github_repository"`
+	EnableIntakeBroker     bool                                 `json:"enable_intake_broker"`
+	MediatedEgressEnforced bool                                 `json:"mediated_egress_enforced"`
+	AuthorityListen        string                               `json:"authority_listen"`
+	ProxyListen            string                               `json:"proxy_listen"`
+	MediationCACertFile    string                               `json:"mediation_ca_cert_file"`
+	MediationCAKeyFile     string                               `json:"mediation_ca_key_file"`
+	StateDir               string                               `json:"state_directory"`
+	AnchorPath             string                               `json:"anchor_journal"`
+	AnchorBinding          writeranchor.Binding                 `json:"anchor_binding"`
+	PinnedHead             writeranchor.Head                    `json:"pinned_head"`
+	Enrollment             dirintake.BrokerEnrollment           `json:"enrollment"`
+	AuthorityTLS           securefiles.TLSFiles                 `json:"authority_tls"`
+	OwnerSPKI              string                               `json:"owner_spki_sha256"`
+	ReaderSPKI             string                               `json:"reader_spki_sha256"`
+	CommissionerSPKI       string                               `json:"commissioner_spki_sha256,omitempty"`
+	SigningSeedFile        string                               `json:"intake_signing_seed_file"`
+	ContinuityAuthority    *dirintake.ContinuityEndpoint        `json:"continuity_authority,omitempty"`
+	GitHubConfig           string                               `json:"github_config"`
+	GitHubRepository       demandobserver.CIHealthRepositoryPin `json:"github_repository"`
 }
 
 type preflightReport struct {
@@ -81,7 +80,8 @@ type preflightReport struct {
 	ProtocolProfile         string             `json:"protocol_profile,omitempty"`
 	WorkflowLane            string             `json:"workflow_lane,omitempty"`
 	MediationCAVerified     bool               `json:"mediation_ca_verified"`
-	MediatedEgressVerified  bool               `json:"mediated_egress_verified"`
+	EgressSnapshotHealthy   bool               `json:"egress_snapshot_healthy"`
+	ContinuityConfigured    bool               `json:"continuity_authority_configured"`
 	ContinuityRequired      bool               `json:"continuity_required"`
 	DynamicCommission       bool               `json:"dynamic_commission"`
 	RegistrationEligible    bool               `json:"registration_eligible"`
@@ -225,7 +225,7 @@ func preflightWithMediationLoader(ctx context.Context, cfg configuration, nftRea
 		ContinuityRequired:      cfg.Enrollment.RequireContinuity,
 		DynamicCommission:       cfg.Enrollment.AllowDynamicCommission,
 		LiveAssignmentCertified: false,
-		BoundaryNotice:          "Controlled test lane only (pinned actions/runner " + protectedboot.PinnedRunnerRelease + " + pinned workflows). API preflight does NOT certify live assignment; unknown runner versions and arbitrary shared-CI workflows remain held.",
+		BoundaryNotice:          "Controlled test lane only (pinned actions/runner " + protectedboot.PinnedRunnerRelease + " + pinned workflows). Preflight checks configuration and sampled diagnostics; it cannot certify an egress interval or live assignment; unknown runner versions and arbitrary shared-CI workflows remain held.",
 	}
 	if !cfg.EnableIntakeBroker {
 		report.HoldReasons = append(report.HoldReasons, "intake_broker_disabled_in_config")
@@ -251,13 +251,11 @@ func preflightWithMediationLoader(ctx context.Context, cfg configuration, nftRea
 	} else {
 		report.MediationCAVerified = true
 	}
-	if err := verifyNoDirectPathForConfig(ctx, cfg, nftReader); err != nil {
-		report.HoldReasons = append(report.HoldReasons, "no_direct_path_nftables_unverified")
+	report.EgressSnapshotHealthy = verifyNoDirectPathForConfig(ctx, cfg, nftReader) == nil
+	if !cfg.Enrollment.RequireContinuity || cfg.ContinuityAuthority == nil || !cfg.ContinuityAuthority.Pin.Valid() {
+		report.HoldReasons = append(report.HoldReasons, "independent_egress_continuity_authority_unconfigured")
 	} else {
-		report.MediatedEgressVerified = true
-	}
-	if cfg.Enrollment.RequireContinuity && cfg.ContinuitySigningSeedFile == "" {
-		report.HoldReasons = append(report.HoldReasons, "continuity_signing_seed_unconfigured")
+		report.ContinuityConfigured = true
 	}
 	if cfg.OwnerSPKI == "" || cfg.ReaderSPKI == "" || cfg.OwnerSPKI == cfg.ReaderSPKI {
 		report.HoldReasons = append(report.HoldReasons, "distinct_role_spki_pins_required")
@@ -387,8 +385,11 @@ func serve(ctx context.Context, cfg configuration) error {
 	if err != nil {
 		return err
 	}
-	if err := verifyNoDirectPathForConfig(ctx, cfg, dirintake.DefaultNFTTableReader); err != nil {
-		return err
+	if !cfg.Enrollment.RequireContinuity || cfg.ContinuityAuthority == nil ||
+		cfg.Enrollment.NoDirectPathEgress == nil ||
+		(cfg.Enrollment.ProxyURL != "" && cfg.Enrollment.ProxyURL != "http://"+cfg.ProxyListen) ||
+		cfg.ProxyListen != net.JoinHostPort(cfg.Enrollment.NoDirectPathEgress.HostTransitIP, strconv.Itoa(int(cfg.Enrollment.NoDirectPathEgress.BrokerPort))) {
+		return dirintake.ErrContinuityBroken
 	}
 	for _, p := range []string{cfg.AnchorPath, cfg.AuthorityTLS.CA, cfg.AuthorityTLS.Certificate, cfg.AuthorityTLS.Key, cfg.SigningSeedFile, cfg.GitHubConfig} {
 		if managedgarm.ValidateSupervisorFilePath(p) != nil {
@@ -434,43 +435,18 @@ func serve(ctx context.Context, cfg configuration) error {
 		},
 	}
 
-	var witnessCancel context.CancelFunc
-	if cfg.Enrollment.RequireContinuity {
-		if cfg.ContinuitySigningSeedFile == "" || managedgarm.ValidateSupervisorFilePath(cfg.ContinuitySigningSeedFile) != nil {
+	for _, path := range []string{cfg.ContinuityAuthority.TLS.CA, cfg.ContinuityAuthority.TLS.Certificate, cfg.ContinuityAuthority.TLS.Key} {
+		if managedgarm.ValidateSupervisorFilePath(path) != nil {
 			return dirintake.ErrContinuityBroken
 		}
-		contSigner, err := decodeSeed(cfg.ContinuitySigningSeedFile)
-		if err != nil {
-			return dirintake.ErrContinuityBroken
-		}
-		defer clear(contSigner)
-		maxGap := time.Duration(cfg.ContinuityMaxGapSeconds) * time.Second
-		if maxGap <= 0 {
-			maxGap = 3 * time.Second
-		}
-		witness, err := dirintake.NewEgressContinuityWitness(dirintake.ContinuityWitnessConfig{
-			Allocation: cfg.Enrollment.Allocation,
-			RunnerID:   cfg.Enrollment.RunnerID,
-			RunnerName: cfg.Enrollment.RunnerName,
-			Spec:       *cfg.Enrollment.NoDirectPathEgress,
-			Reader:     dirintake.DefaultNFTTableReader,
-			Signer:     contSigner,
-			MaxGap:     maxGap,
-		})
-		if err != nil {
-			return dirintake.ErrContinuityBroken
-		}
-		if err := witness.Check(ctx); err != nil {
-			return dirintake.ErrContinuityBroken
-		}
-		var wCtx context.Context
-		wCtx, witnessCancel = context.WithCancel(ctx)
-		defer witnessCancel()
-		go witness.Run(wCtx, maxGap/3)
-		brokerCfg.Continuity = witness.Attest
-		brokerCfg.ContinuityBind = witness.BindRunner
-		brokerCfg.ContinuityPublicKey = witness.PublicKey()
 	}
+	authority, err := cfg.ContinuityAuthority.Open(dirintake.TLSServerPin(authTLS))
+	if err != nil {
+		return err
+	}
+	defer authority.Close()
+	brokerCfg.Continuity = authority.Read
+	brokerCfg.ContinuityPin = cfg.ContinuityAuthority.Pin
 
 	broker, err := dirintake.OpenBroker(ctx, brokerCfg)
 	if err != nil {

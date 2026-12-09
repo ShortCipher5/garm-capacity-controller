@@ -31,9 +31,9 @@
   },
   "listen": "127.0.0.1:9443",
   "server_tls": {
-    "ca_file": "/etc/garm-dir-owner/ca.pem",
-    "cert_file": "/etc/garm-dir-owner/server.pem",
-    "key_file": "/etc/garm-dir-owner/server.key"
+    "ca": "/etc/garm-dir-owner/ca.pem",
+    "certificate": "/etc/garm-dir-owner/server.pem",
+    "key": "/etc/garm-dir-owner/server.key"
   },
   "writer_leaf": "<64-HEX-WRITER-CLIENT-LEAF>",
   "owner_client_leaf": "<64-HEX-OWNER-CLIENT-LEAF>",
@@ -42,9 +42,9 @@
     "server_leaf_fingerprint": "<64-HEX-WRITER-SERVER-LEAF>"
   },
   "writer_tls": {
-    "ca_file": "/etc/garm-dir-owner/writer-ca.pem",
-    "cert_file": "/etc/garm-dir-owner/owner-to-writer.pem",
-    "key_file": "/etc/garm-dir-owner/owner-to-writer.key"
+    "ca": "/etc/garm-dir-owner/writer-ca.pem",
+    "certificate": "/etc/garm-dir-owner/owner-to-writer.pem",
+    "key": "/etc/garm-dir-owner/owner-to-writer.key"
   },
   "writer_public_key_hex": "<64-HEX-WRITER-ED25519-PUB>",
   "storage_public_key_hex": "<64-HEX-STORAGE-ED25519-PUB>",
@@ -60,9 +60,9 @@
     "expected_epoch": 1
   },
   "keeper_tls": {
-    "ca_file": "/etc/garm-dir-owner/keeper-ca.pem",
-    "cert_file": "/etc/garm-dir-owner/keeper-client.pem",
-    "key_file": "/etc/garm-dir-owner/keeper-client.key"
+    "ca": "/etc/garm-dir-owner/keeper-ca.pem",
+    "certificate": "/etc/garm-dir-owner/keeper-client.pem",
+    "key": "/etc/garm-dir-owner/keeper-client.key"
   },
   "keeper_owner_spki_sha256": "<64-HEX-KEEPER-OWNER-SPKI>",
   "initial_keeper_head": {
@@ -72,23 +72,23 @@
   "custodian_endpoint": "https://127.0.0.1:9444",
   "custodian_spki_sha256": "<64-HEX-CUSTODIAN-SERVER-SPKI>",
   "custodian_tls": {
-    "ca_file": "/etc/garm-dir-owner/custodian-ca.pem",
-    "cert_file": "/etc/garm-dir-owner/custodian-owner.pem",
-    "key_file": "/etc/garm-dir-owner/custodian-owner.key"
+    "ca": "/etc/garm-dir-owner/custodian-ca.pem",
+    "certificate": "/etc/garm-dir-owner/custodian-owner.pem",
+    "key": "/etc/garm-dir-owner/custodian-owner.key"
   },
   "fence_endpoint": "https://127.0.0.1:9445",
   "fence_spki_sha256": "<64-HEX-FENCE-SERVER-SPKI>",
   "fence_tls": {
-    "ca_file": "/etc/garm-dir-owner/fence-ca.pem",
-    "cert_file": "/etc/garm-dir-owner/fence-owner.pem",
-    "key_file": "/etc/garm-dir-owner/fence-owner.key"
+    "ca": "/etc/garm-dir-owner/fence-ca.pem",
+    "certificate": "/etc/garm-dir-owner/fence-owner.pem",
+    "key": "/etc/garm-dir-owner/fence-owner.key"
   },
   "exclusion_endpoint": "https://127.0.0.1:9446",
   "exclusion_spki_sha256": "<64-HEX-EXCLUSION-SERVER-SPKI>",
   "exclusion_tls": {
-    "ca_file": "/etc/garm-dir-owner/exclusion-ca.pem",
-    "cert_file": "/etc/garm-dir-owner/exclusion-owner.pem",
-    "key_file": "/etc/garm-dir-owner/exclusion-owner.key"
+    "ca": "/etc/garm-dir-owner/exclusion-ca.pem",
+    "certificate": "/etc/garm-dir-owner/exclusion-owner.pem",
+    "key": "/etc/garm-dir-owner/exclusion-owner.key"
   },
   "platform_enforcement": {
     "boundary": "debian13-linux612-apparmor-bpf-cgroup-mntns/v1",

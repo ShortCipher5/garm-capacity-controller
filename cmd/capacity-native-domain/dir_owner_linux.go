@@ -36,11 +36,12 @@ var (
 )
 
 type dirOwnerIntakeConfig struct {
-	Endpoint               string               `json:"endpoint"`
-	ServerSPKI             string               `json:"server_spki_sha256"`
-	PublicKeyHex           string               `json:"public_key_hex"`
-	TLS                    securefiles.TLSFiles `json:"tls"`
-	RequireLocalSettlement bool                 `json:"require_local_settlement,omitempty"`
+	Endpoint               string                  `json:"endpoint"`
+	ServerSPKI             string                  `json:"server_spki_sha256"`
+	PublicKeyHex           string                  `json:"public_key_hex"`
+	TLS                    securefiles.TLSFiles    `json:"tls"`
+	RequireLocalSettlement bool                    `json:"require_local_settlement,omitempty"`
+	Continuity             dirintake.ContinuityPin `json:"continuity"`
 }
 
 type dirOwnerConfiguration struct {
@@ -205,6 +206,9 @@ func inspectDirOwnerPreflight(ctx context.Context, c dirOwnerConfiguration) dirO
 	if c.IntakeAuthority == nil {
 		report.IntakeAuthorityStatus = "held_upstream_stock_github_garm_contract_missing"
 		report.HoldReasons = append(report.HoldReasons, "enforced_runner_intake_closure")
+	} else if !c.IntakeAuthority.Continuity.Valid() {
+		report.IntakeAuthorityStatus = "held_independent_egress_continuity_unconfigured"
+		report.HoldReasons = append(report.HoldReasons, "independent_egress_continuity_authority_unconfigured")
 	} else {
 		report.IntakeAuthorityStatus = "configured_external_authority"
 	}
@@ -381,7 +385,7 @@ func serveConfiguredDirOwner(ctx context.Context, path string) error {
 		if err != nil {
 			return errDirOwnerConfig
 		}
-		intakeClient, err := dirintake.NewAuthorityClient(c.IntakeAuthority.Endpoint, c.IntakeAuthority.ServerSPKI, intakeTLS, ed25519.PublicKey(intakePub))
+		intakeClient, err := dirintake.NewAuthorityClient(c.IntakeAuthority.Endpoint, c.IntakeAuthority.ServerSPKI, intakeTLS, ed25519.PublicKey(intakePub), c.IntakeAuthority.Continuity)
 		if err != nil {
 			return errDirOwnerConfig
 		}

@@ -35,11 +35,12 @@ type writerGuardedDirFenceConfig struct {
 }
 
 type writerGuardedDirIntakeConfig struct {
-	Endpoint      string                `json:"endpoint"`
-	ServerSPKI    string                `json:"server_spki_sha256"`
-	PublicKeyHex  string                `json:"public_key_hex"`
-	TLS           securefiles.TLSFiles  `json:"tls"`
-	CommissionTLS *securefiles.TLSFiles `json:"commission_tls,omitempty"`
+	Endpoint      string                        `json:"endpoint"`
+	ServerSPKI    string                        `json:"server_spki_sha256"`
+	PublicKeyHex  string                        `json:"public_key_hex"`
+	TLS           securefiles.TLSFiles          `json:"tls"`
+	CommissionTLS *securefiles.TLSFiles         `json:"commission_tls,omitempty"`
+	Continuity    *dirintake.ContinuityEndpoint `json:"continuity_authority,omitempty"`
 }
 
 type writerGuardedDirConfig struct {
@@ -109,7 +110,19 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 		var intake tier1writer.GuardedDirIntakeReader
 		var brokerComm dirintake.BrokerCommissioner
 		var brokerPub ed25519.PublicKey
+		var continuity *dirintake.ContinuityClient
+		var continuityPin dirintake.ContinuityPin
 		if config.Intake != nil {
+			if config.Intake.Continuity == nil {
+				return dirintake.ErrContinuityBroken
+			}
+			continuityPin = config.Intake.Continuity.Pin
+			if !config.RetainedOnly {
+				continuity, err = config.Intake.Continuity.Open(config.Intake.ServerSPKI)
+				if err != nil {
+					return err
+				}
+			}
 			intakeTrust, err := securefiles.LoadTLS(config.Intake.TLS)
 			if err != nil {
 				return err
@@ -119,7 +132,7 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 				return errConfig
 			}
 			brokerPub = ed25519.PublicKey(pubRaw)
-			intakeClient, err := dirintake.NewAuthorityClient(config.Intake.Endpoint, config.Intake.ServerSPKI, intakeTrust, brokerPub)
+			intakeClient, err := dirintake.NewAuthorityClient(config.Intake.Endpoint, config.Intake.ServerSPKI, intakeTrust, brokerPub, continuityPin)
 			if err != nil {
 				return err
 			}
@@ -130,7 +143,7 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 				if err != nil {
 					return err
 				}
-				commClient, err := dirintake.NewAuthorityClient(config.Intake.Endpoint, config.Intake.ServerSPKI, commTrust, brokerPub)
+				commClient, err := dirintake.NewAuthorityClient(config.Intake.Endpoint, config.Intake.ServerSPKI, commTrust, brokerPub, continuityPin)
 				if err != nil {
 					return err
 				}
@@ -192,9 +205,7 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 			if err != nil {
 				return err
 			}
-			if config.Provider.RequireBrokerCommission && brokerComm == nil {
-				return errConfig
-			}
+
 			provider = &tier1writer.GuardedDirProviderEnrollment{
 				Policy:                  policy,
 				Metadata:                metadata,
@@ -202,7 +213,7 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 				Owner:                   dispatch,
 				BrokerCommission:        brokerComm,
 				BrokerPublicKey:         brokerPub,
-				RequireBrokerCommission: config.Provider.RequireBrokerCommission || brokerComm != nil,
+				RequireBrokerCommission: true,
 				RunnerArch:              config.Provider.RunnerArch,
 				AllowedWorkflowIDs:      config.Provider.AllowedWorkflowIDs,
 			}
@@ -210,6 +221,7 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 
 		entries = append(entries, tier1writer.GuardedDirWriterEnrollment{
 			Route: config.Route, Lease: lease, Reader: reader, Fence: fence, Intake: intake,
+			RequireContinuity: true, ContinuityPin: continuityPin, Continuity: continuity,
 			Provider: provider, RetainedOnly: config.RetainedOnly, OriginalOwner: originalOwner,
 			OwnerEndpoint: config.OwnerEndpoint, OwnerTLS: ownerTrust, CreateSigner: signer,
 			ObservePool: func(ctx context.Context, scope admission.StockProviderAuthority) (stockidentity.Observation, error) {

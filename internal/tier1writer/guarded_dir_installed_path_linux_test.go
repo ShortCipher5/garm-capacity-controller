@@ -38,6 +38,15 @@ import (
 	common "github.com/cloudbase/garm-provider-common/params"
 )
 
+const (
+	testContinuityIncomplete = iota + 1
+	testContinuityUnavailable
+	testContinuityWrongOwner
+	testContinuityRestarted
+	testContinuityWriterUnavailable
+	testContinuityBrokerSigner
+)
+
 type installedPathFixtureEnv struct {
 	f                *activeWriterFixture
 	srv              *Server
@@ -54,8 +63,8 @@ type installedPathFixtureEnv struct {
 	brokerPub        ed25519.PublicKey
 	mediationCA      *dirintake.MediationCA
 	proxySrv         *httptest.Server
-	witness          *dirintake.EgressContinuityWitness
-	nftDropped       *atomic.Bool
+	continuityMode   *atomic.Int32
+	egressSnapshot   func(context.Context) error
 	ownerIntake      *dirintake.Coordinator
 	writerIntake     *dirintake.Coordinator
 	commissionClient *dirintake.AuthorityClient
@@ -269,27 +278,82 @@ func setupInstalledPathEnv(t *testing.T, customComm func(dirintake.BrokerCommiss
 		BrokerPort:     9448,
 	}
 	nftHealthy := makeTestNFTJSONWithHandles(t, egressSpec, 70)
-	var nftDropped atomic.Bool
+	egressSnapshot := func(ctx context.Context) error {
+		return dirintake.VerifyNoDirectPathNFTables(ctx, egressSpec, func(context.Context, string) ([]byte, error) {
+			return nftHealthy, nil
+		})
+	}
+	var continuityMode atomic.Int32
+	brokerSigner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{61}, ed25519.SeedSize))
 	contSigner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{77}, ed25519.SeedSize))
 	contPub := contSigner.Public().(ed25519.PublicKey)
-	witness, err := dirintake.NewEgressContinuityWitness(dirintake.ContinuityWitnessConfig{
-		Allocation: a,
-		Spec:       egressSpec,
-		Signer:     contSigner,
-		MaxGap:     10 * time.Second,
-		Reader: func(context.Context, string) ([]byte, error) {
-			if nftDropped.Load() {
-				return nil, errors.New("nftables table removed")
+	pin := dirintake.ContinuityPin{PublicKeyHex: hex.EncodeToString(contPub), LeaseID: strings.Repeat("e", 64), EnforcementSHA256: strings.Repeat("f", 64)}
+	contStart := time.Now().UTC().Add(-time.Minute)
+	contServerTLS, _ := f.pki.mintTLS(t, "egress-authority", false)
+	contBrokerTLS, _ := f.pki.mintTLS(t, "egress-broker-reader", true)
+	contWriterTLS, _ := f.pki.mintTLS(t, "egress-writer-reader", true)
+	contBrokerTLS.RootCAs, contWriterTLS.RootCAs = f.pki.roots, f.pki.roots
+	brokerReaderPin, writerReaderPin := spkiOf(t, contBrokerTLS), spkiOf(t, contWriterTLS)
+	// Only this fixture endpoint possesses the continuity private key.
+	// The broker and writer each have a different read-only TLS role.
+	authority := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peer := writeranchor.CheckpointKey(r.TLS.PeerCertificates[0])
+		var query dirintake.ContinuityRequest
+		if r.Method != http.MethodPost || r.URL.Path != dirintake.RouteReadContinuity ||
+			(peer != brokerReaderPin && peer != writerReaderPin) ||
+			json.NewDecoder(r.Body).Decode(&query) != nil || query.LeaseID != pin.LeaseID ||
+			query.EnforcementSHA256 != pin.EnforcementSHA256 || query.Binding != dirintake.BindContinuity(a, 123, "runner-original") {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		now := time.Now().UTC()
+		stmt := dirintake.ContinuityStatement{
+			Version: dirintake.ContinuityProofVersion, Mechanism: dirintake.ContinuityMechanism,
+			Request: query, StartedAt: contStart, ContinuousThrough: now, ObservedAt: now, ExpiresAt: now.Add(5 * time.Second),
+		}
+		switch continuityMode.Load() {
+		case testContinuityIncomplete:
+			stmt.ContinuousThrough = query.MustCoverThrough.Add(-time.Nanosecond)
+		case testContinuityUnavailable:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		case testContinuityWrongOwner:
+			stmt.Request.Binding.OwnerIncarnation = strings.Repeat("8", 64)
+		case testContinuityRestarted:
+			stmt.StartedAt = now
+		case testContinuityWriterUnavailable:
+			if peer == writerReaderPin {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
 			}
-			return nftHealthy, nil
-		},
-	})
+		}
+		signer := contSigner
+		if continuityMode.Load() == testContinuityBrokerSigner {
+			signer = brokerSigner
+		}
+		body, _ := json.Marshal(stmt)
+		sig := ed25519.Sign(signer, append([]byte("garm-dir-egress-continuity-sign/v2\x00"), body...))
+		w.Header().Set("Content-Type", "application/json")
+		raw, _ := json.Marshal(dirintake.ContinuityEnvelope{Statement: stmt, SignatureHex: hex.EncodeToString(sig)})
+		_, _ = w.Write(raw)
+	}))
+	contServerTLS.ClientAuth = tls.RequireAndVerifyClientCert
+	contServerTLS.ClientCAs = f.pki.roots
+	contServerTLS.MinVersion = tls.VersionTLS13
+	authority.TLS = contServerTLS
+	authority.StartTLS()
+	t.Cleanup(authority.Close)
+	contServerPin := spkiOf(t, contServerTLS)
+	brokerContinuity, err := dirintake.NewContinuityClient(authority.URL, contServerPin, contBrokerTLS, pin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := witness.Check(ctx); err != nil {
+	t.Cleanup(brokerContinuity.Close)
+	writerContinuity, err := dirintake.NewContinuityClient(authority.URL, contServerPin, contWriterTLS, pin)
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(writerContinuity.Close)
 
 	// Start proxy listener first so BrokerEnrollment.ProxyURL binds the exact loopback proxy address.
 	var brokerPtr atomic.Pointer[dirintake.Broker]
@@ -303,7 +367,6 @@ func setupInstalledPathEnv(t *testing.T, customComm func(dirintake.BrokerCommiss
 	}))
 	t.Cleanup(proxySrv.Close)
 
-	brokerSigner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{61}, ed25519.SeedSize))
 	brokerPub := brokerSigner.Public().(ed25519.PublicKey)
 	initialHead := writeranchor.Head{Epoch: 1, CheckpointSHA256: strings.Repeat("a", 64)}
 	enrollment := dirintake.BrokerEnrollment{
@@ -328,20 +391,19 @@ func setupInstalledPathEnv(t *testing.T, customComm func(dirintake.BrokerCommiss
 	}
 	localSHA := strings.Repeat("7", 64)
 	broker, err := dirintake.OpenBroker(ctx, dirintake.BrokerConfig{
-		Enrollment:          enrollment,
-		StateDir:            stateDir,
-		AnchorPath:          anchorPath,
-		AnchorBinding:       anchorBinding,
-		PinnedHead:          initialHead,
-		Signer:              brokerSigner,
-		MediationCA:         mediationCA,
-		Upstream:            upstream.Client().Transport,
-		UpstreamBaseURL:     upstream.URL,
-		VerifyJob:           func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
-		LocalObserver:       func(context.Context, nativeidentity.DirPreStart) (string, error) { return localSHA, nil },
-		Continuity:          witness.Attest,
-		ContinuityBind:      witness.BindRunner,
-		ContinuityPublicKey: contPub,
+		Enrollment:      enrollment,
+		StateDir:        stateDir,
+		AnchorPath:      anchorPath,
+		AnchorBinding:   anchorBinding,
+		PinnedHead:      initialHead,
+		Signer:          brokerSigner,
+		MediationCA:     mediationCA,
+		Upstream:        upstream.Client().Transport,
+		UpstreamBaseURL: upstream.URL,
+		VerifyJob:       func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+		LocalObserver:   func(context.Context, nativeidentity.DirPreStart) (string, error) { return localSHA, nil },
+		Continuity:      brokerContinuity.Read,
+		ContinuityPin:   pin,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -382,17 +444,17 @@ func setupInstalledPathEnv(t *testing.T, customComm func(dirintake.BrokerCommiss
 	brokerOwnerTLS.RootCAs = f.pki.roots
 	brokerReaderTLS.RootCAs = f.pki.roots
 	brokerCommTLS.RootCAs = f.pki.roots
-	ownerAuthClient, err := dirintake.NewAuthorityClient(authEP, authSrvSPKI, brokerOwnerTLS, brokerPub)
+	ownerAuthClient, err := dirintake.NewAuthorityClient(authEP, authSrvSPKI, brokerOwnerTLS, brokerPub, pin)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(ownerAuthClient.Close)
-	readerAuthClient, err := dirintake.NewAuthorityClient(authEP, authSrvSPKI, brokerReaderTLS, brokerPub)
+	readerAuthClient, err := dirintake.NewAuthorityClient(authEP, authSrvSPKI, brokerReaderTLS, brokerPub, pin)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(readerAuthClient.Close)
-	commClient, err := dirintake.NewAuthorityClient(authEP, authSrvSPKI, brokerCommTLS, brokerPub)
+	commClient, err := dirintake.NewAuthorityClient(authEP, authSrvSPKI, brokerCommTLS, brokerPub, pin)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -524,6 +586,7 @@ func setupInstalledPathEnv(t *testing.T, customComm func(dirintake.BrokerCommiss
 	signer := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{8}, 32))
 	err = srv.AttachGuardedDirWriter(ctx, []GuardedDirWriterEnrollment{{
 		Route: pinA, Lease: custodyClient, Reader: custodyClient, Fence: fenceReaderA, Intake: writerIntake,
+		RequireContinuity: true, ContinuityPin: pin, Continuity: writerContinuity,
 		OwnerEndpoint: cfgA.Endpoint, OwnerTLS: cfgA.TLS, CreateSigner: signer,
 		ObservePool: func(ctx context.Context, _ admission.StockProviderAuthority) (stockidentity.Observation, error) {
 			return stockidentity.Observe(ctx, f.dirStockSource)
@@ -578,7 +641,7 @@ func setupInstalledPathEnv(t *testing.T, customComm func(dirintake.BrokerCommiss
 		f: f, srv: srv, store: store, writerServer: writerServer, allocator: allocator, provider: provider,
 		owner: owner, pinA: pinA, a: a, bootA: bootA, opA: admission.Tier1GatewayCreateOperationID(f.authA, bootA.Name),
 		broker: broker, brokerPub: brokerPub, mediationCA: mediationCA, proxySrv: proxySrv,
-		witness: witness, nftDropped: &nftDropped, ownerIntake: ownerIntake, writerIntake: writerIntake,
+		continuityMode: &continuityMode, egressSnapshot: egressSnapshot, ownerIntake: ownerIntake, writerIntake: writerIntake,
 		commissionClient: commClient, allowStorage: &allowStorage,
 	}
 }
@@ -683,6 +746,9 @@ func TestGuardedDirInstalledStockCreateBrokerCommissionToRelease(t *testing.T) {
 	}
 
 	// 4. Guarded release commits EXACTLY ONCE and replay is idempotent!
+	// Settled proof is retained and independently verifiable after loss of the
+	// authority transport. No live re-signing is needed for the original.
+	env.continuityMode.Store(testContinuityUnavailable)
 	env.allowStorage.Store(true)
 	delOpA, err := gatewayDeleteOperationID(env.f.authA, recA.Handle)
 	if err != nil {
@@ -780,50 +846,77 @@ func TestGuardedDirInstalledStockCreateMissingCommissionAndLostACK(t *testing.T)
 	})
 }
 
-func TestGuardedDirInstalledContinuityLossAndRestorationHoldsRelease(t *testing.T) {
-	ctx := t.Context()
+func TestGuardedDirInstalledHealthySnapshotsHoldInvalidContinuity(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode int32
+	}{
+		{"incomplete interval", testContinuityIncomplete},
+		{"wrong owner generation", testContinuityWrongOwner},
+		{"authority restarted its interval", testContinuityRestarted},
+		{"broker signer cannot attest continuity", testContinuityBrokerSigner},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			env := setupInstalledPathEnv(t, nil, false, false)
+
+			// 1. Normal stock CREATE succeeds cleanly.
+			resp, err := env.provider.CreateStockProvider(ctx, env.opA, 1, env.bootA, env.f.authA)
+			if err != nil || resp.Instance.ProviderID == "" {
+				t.Fatalf("stock CREATE failed: %+v %v", resp, err)
+			}
+			env.owner.mu.Lock()
+			deliveredMed := env.owner.capturedPayload.Mediation
+			env.owner.mu.Unlock()
+
+			// 2. Job runs and completes over mediated proxy.
+			driveV23382JobOverDeliveredMediation(t, deliveredMed, env.proxySrv.Listener.Addr().String())
+			observeFixtureDirJob(t, env.store, env.pinA)
+
+			// The sampled rules still look healthy while the independent reply
+			// proves less than the required interval.
+			if err := env.egressSnapshot(ctx); err != nil {
+				t.Fatal(err)
+			}
+			env.continuityMode.Store(tc.mode)
+
+			// 4. Settlement, STOP/DELETE, and slot release MUST ALL STAY PERMANENTLY HELD!
+			dirOwnerClientLeaf := nativeidentity.Fingerprint(env.f.dirOwnerTLS.Certificates[0].Certificate[0])
+			target, err := env.store.ReadActiveGuardedDirDrainTarget(ctx, env.pinA, 1, dirOwnerClientLeaf)
+			if err != nil {
+				t.Fatalf("ReadActiveGuardedDirDrainTarget failed: %v", err)
+			}
+			if _, err := env.ownerIntake.CloseAndSettle(ctx, target); err == nil {
+				t.Fatal("CloseAndSettle accepted invalid independent evidence")
+			}
+			env.allowStorage.Store(true)
+			delOpA, err := gatewayDeleteOperationID(env.f.authA, resp.Instance.ProviderID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			delResp, err := env.provider.DeleteStockProviderWithReason(ctx, delOpA, 1, resp.Instance.ProviderID, env.f.authA)
+			if err == nil || delResp.BlockedReason != gateway.NativeStockBlockedDirIntake || env.owner.retireWrites.Load() != 0 {
+				t.Fatalf("DELETE/release was not held without valid interval evidence: resp=%+v err=%v writes=%d", delResp, err, env.owner.retireWrites.Load())
+			}
+			st, err := env.store.ReadBrokerGrantState(ctx)
+			if err != nil || st.Allocated.Global.Runners != 1 {
+				t.Fatalf("slot charge was not retained on continuity hold: %+v %v", st.Allocated, err)
+			}
+		})
+	}
+}
+
+func TestGuardedDirInstalledStartHeldOnIndependentAuthorityLoss(t *testing.T) {
 	env := setupInstalledPathEnv(t, nil, false, false)
-
-	// 1. Normal stock CREATE succeeds cleanly.
-	resp, err := env.provider.CreateStockProvider(ctx, env.opA, 1, env.bootA, env.f.authA)
-	if err != nil || resp.Instance.ProviderID == "" {
-		t.Fatalf("stock CREATE failed: %+v %v", resp, err)
+	env.continuityMode.Store(testContinuityWriterUnavailable)
+	if _, err := env.provider.CreateStockProvider(t.Context(), env.opA, 1, env.bootA, env.f.authA); err == nil {
+		t.Fatal("START succeeded after writer lost its independent read")
 	}
-	env.owner.mu.Lock()
-	deliveredMed := env.owner.capturedPayload.Mediation
-	env.owner.mu.Unlock()
-
-	// 2. Job runs and completes over mediated proxy.
-	driveV23382JobOverDeliveredMediation(t, deliveredMed, env.proxySrv.Listener.Addr().String())
-	observeFixtureDirJob(t, env.store, env.pinA)
-
-	// 3. Inject firewall enforcement loss AND THEN RESTORE healthy nftables!
-	env.nftDropped.Store(true)
-	if err := env.witness.Check(ctx); !errors.Is(err, dirintake.ErrContinuityBroken) {
-		t.Fatalf("expected ErrContinuityBroken on firewall loss, got %v", err)
+	if env.broker.State() != dirintake.BrokerStateOpen || env.owner.creates.Load() != 1 || env.owner.original.Load() != nil {
+		t.Fatal("expected broker commission and exactly one stopped original with no START")
 	}
-	env.nftDropped.Store(false) // Restored healthy nftables!
-
-	// 4. Settlement, STOP/DELETE, and slot release MUST ALL STAY PERMANENTLY HELD!
-	dirOwnerClientLeaf := nativeidentity.Fingerprint(env.f.dirOwnerTLS.Certificates[0].Certificate[0])
-	target, err := env.store.ReadActiveGuardedDirDrainTarget(ctx, env.pinA, 1, dirOwnerClientLeaf)
-	if err != nil {
-		t.Fatalf("ReadActiveGuardedDirDrainTarget failed: %v", err)
-	}
-	if _, err := env.ownerIntake.CloseAndSettle(ctx, target); err == nil {
-		t.Fatal("CloseAndSettle succeeded after firewall continuity loss + restoration!")
-	}
-	env.allowStorage.Store(true)
-	delOpA, err := gatewayDeleteOperationID(env.f.authA, resp.Instance.ProviderID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	delResp, err := env.provider.DeleteStockProviderWithReason(ctx, delOpA, 1, resp.Instance.ProviderID, env.f.authA)
-	if err == nil || delResp.BlockedReason != gateway.NativeStockBlockedDirIntake || env.owner.retireWrites.Load() != 0 {
-		t.Fatalf("DELETE/release was not held after continuity loss+restoration: resp=%+v err=%v writes=%d", delResp, err, env.owner.retireWrites.Load())
-	}
-	st, err := env.store.ReadBrokerGrantState(ctx)
-	if err != nil || st.Allocated.Global.Runners != 1 {
-		t.Fatalf("slot charge was not retained on continuity hold: %+v %v", st.Allocated, err)
+	state, err := env.store.ReadBrokerGrantState(t.Context())
+	if err != nil || state.Allocated.Global.Runners != 1 {
+		t.Fatalf("START hold lost the charge: %+v %v", state.Allocated, err)
 	}
 }

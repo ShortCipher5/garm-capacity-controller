@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -46,7 +47,7 @@ func TestIntakeBrokerPreflightReportsExplicitHolds(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
 		t.Fatalf("invalid preflight json: %v", err)
 	}
-	if report.Status != "observation_only" || report.MediationCAVerified || report.MediatedEgressVerified ||
+	if report.Status != "observation_only" || report.MediationCAVerified || report.EgressSnapshotHealthy ||
 		report.RegistrationEligible || report.RuntimeEligible {
 		t.Fatalf("expected observation_only with unverified mediation & eligibility, got %+v", report)
 	}
@@ -56,7 +57,7 @@ func TestIntakeBrokerPreflightReportsExplicitHolds(t *testing.T) {
 		"mediated_egress_not_commissioned",
 		"invalid_broker_enrollment",
 		"mediation_ca_unverified",
-		"no_direct_path_nftables_unverified",
+		"independent_egress_continuity_authority_unconfigured",
 		"distinct_role_spki_pins_required",
 		"github_completion_verifier_unconfigured",
 		"broker_store_unverified",
@@ -151,7 +152,7 @@ func TestIntakeBrokerPreflightHoldsSharedCILaneOldVersionAndChecksEligibility(t 
 		},
 	}
 
-	// Eligible GitHub check -> MediationCAVerified, MediatedEgressVerified, RegistrationEligible, RuntimeEligible, InventoryComplete all true, LiveAssignmentCertified always false!
+	// Eligible GitHub check -> MediationCAVerified, EgressSnapshotHealthy, RegistrationEligible, RuntimeEligible, InventoryComplete all true, LiveAssignmentCertified always false!
 	okElig := func(context.Context, configuration) (demandrepair.RunnerEligibilityReport, error) {
 		return demandrepair.RunnerEligibilityReport{
 			RepositoryID:            30,
@@ -165,10 +166,18 @@ func TestIntakeBrokerPreflightHoldsSharedCILaneOldVersionAndChecksEligibility(t 
 	}
 	readNFT := func(context.Context, string) ([]byte, error) { return goodNFT, nil }
 
-	// Production must reject CI-owned ancestors. Only the test harness supplies
-	// its private fixture files directly to the same secure read and CA validation.
-	if _, err := loadMediationCAFromConfig(cfg); err == nil {
-		t.Fatal("production loader accepted the uncommissioned fixture path")
+	// Make the ancestor explicitly untrusted, including when the tests run
+	// as root under a traversable scratch directory.
+	privateDir := filepath.Dir(keyPath)
+	if err := os.Chmod(privateDir, 0770); err != nil {
+		t.Fatal(err)
+	}
+	_, pathErr := loadMediationCAFromConfig(cfg)
+	if err := os.Chmod(privateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if pathErr == nil {
+		t.Fatal("production loader accepted a group-writable ancestor")
 	}
 	loadFixtureCA := func(c configuration) (*dirintake.MediationCA, error) {
 		if c.MediationCACertFile != certPath || c.MediationCAKeyFile != keyPath {
@@ -184,11 +193,11 @@ func TestIntakeBrokerPreflightHoldsSharedCILaneOldVersionAndChecksEligibility(t 
 	if err := json.Unmarshal(out.Bytes(), &rep2); err != nil {
 		t.Fatal(err)
 	}
-	if !rep2.MediationCAVerified || !rep2.MediatedEgressVerified || !rep2.RegistrationEligible || !rep2.RuntimeEligible || !rep2.InventoryComplete || rep2.LiveAssignmentCertified || rep2.GitHubServedRelease != protectedboot.PinnedRunnerRelease {
+	if !rep2.MediationCAVerified || !rep2.EgressSnapshotHealthy || !rep2.RegistrationEligible || !rep2.RuntimeEligible || !rep2.InventoryComplete || rep2.LiveAssignmentCertified || rep2.GitHubServedRelease != protectedboot.PinnedRunnerRelease {
 		t.Fatalf("expected mediation + eligibility verified with LiveAssignmentCertified=false, got %+v", rep2)
 	}
 
-	// Requiring continuity without continuity_signing_seed_file MUST hold explicitly!
+	// Requiring continuity without the independent authority holds even with a healthy sampled policy.
 	contMissing := cfg
 	contMissing.Enrollment.RequireContinuity = true
 	out.Reset()
@@ -199,8 +208,8 @@ func TestIntakeBrokerPreflightHoldsSharedCILaneOldVersionAndChecksEligibility(t 
 	if err := json.Unmarshal(out.Bytes(), &repCont); err != nil {
 		t.Fatal(err)
 	}
-	if !repCont.ContinuityRequired || !strings.Contains(strings.Join(repCont.HoldReasons, ","), "continuity_signing_seed_unconfigured") {
-		t.Fatalf("missing continuity signing seed did not hold: %+v", repCont)
+	if !repCont.ContinuityRequired || !repCont.EgressSnapshotHealthy || repCont.ContinuityConfigured || !strings.Contains(strings.Join(repCont.HoldReasons, ","), "independent_egress_continuity_authority_unconfigured") {
+		t.Fatalf("missing independent continuity authority did not hold: %+v", repCont)
 	}
 
 	wrongPin := cfg
@@ -249,7 +258,29 @@ func TestIntakeBrokerPreflightHoldsSharedCILaneOldVersionAndChecksEligibility(t 
 	if err := json.Unmarshal(out.Bytes(), &rep4); err != nil {
 		t.Fatal(err)
 	}
-	if rep4.MediatedEgressVerified {
+	if rep4.EgressSnapshotHealthy {
 		t.Fatal("mismatched ProxyListen vs NoDirectPathEgress was accepted")
+	}
+}
+
+func TestIntakeBrokerTemplateUsesOnlyContinuityReadCredentials(t *testing.T) {
+	raw, err := os.ReadFile("../../deploy/guarded-dir/config/dir-intake-broker.json.template")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var cfg configuration
+	if err := dec.Decode(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.EnableIntakeBroker || !cfg.Enrollment.RequireContinuity || cfg.ContinuityAuthority == nil ||
+		cfg.ContinuityAuthority.TLS.Key == "" || cfg.ContinuityAuthority.TLS.Key == cfg.AuthorityTLS.Key {
+		t.Fatal("broker template must be default-off and use separate read credentials")
+	}
+	legacy := json.NewDecoder(strings.NewReader(`{"continuity_signing_seed_file":"legacy.seed"}`))
+	legacy.DisallowUnknownFields()
+	if err := legacy.Decode(&configuration{}); err == nil {
+		t.Fatal("broker accepted a continuity signing seed")
 	}
 }

@@ -39,12 +39,12 @@ capacity-dir-intake-broker serve --allow-experimental-dir-intake-broker PRIVATE_
      `launch.json` via `nativeapi.DeliverBootstrap` BEFORE `START`. Replaying the
      exact request recovers lost commissioning ACKs idempotently without
      reprovisioning; conflicting runners fail with `ErrIntakeConflict`.
-   - With `require_continuity: true`, an independent `EgressContinuityWitness`
-     (using a separate Ed25519 key in `continuity_signing_seed_file`) continuously
-     monitors kernel `nftables` table and rule handles plus host boot ID. Any
-     firewall interruption, flush+reload (handle change), verification gap, or
-     active broker restart permanently latches `continuity_broken` + `ambiguous_held`
-     so a later healthy snapshot never clears a past gap.
+   - The installed broker requires independent continuity evidence. It uses a
+     pinned TLS 1.3 mTLS read-only client and has no egress signing key. The
+     nftables snapshot is diagnostic. The independently commissioned authority
+     must prove the exact allocation's enforced lifetime through intake
+     closure. Incomplete coverage or an active broker restart holds settlement.
+     [Installed continuity gate](../../deploy/guarded-dir/INSTALL_HANDOFF.md#independent-egress-continuity-gate)
 3. **Serialized intake gate (`UNCOMMISSIONED -> OPEN -> SEALING -> SEALED -> SETTLING -> SETTLED`)**:
    - Mediates stock `actions/runner` `2.338.2` intake calls (`POST /session`,
      `GET /message`, `POST /acknowledge`, `POST /acquirejob`, plus V1
@@ -78,7 +78,7 @@ capacity-dir-intake-broker serve --allow-experimental-dir-intake-broker PRIVATE_
      pinned `WorkflowID` in `allowed_workflow_ids`, independent authenticated
      GitHub completion (`CIHealthSource.VerifyExactGuardedDirCompletion`),
      protected guest terminal corroboration (`protectedinit` `state.json` with
-     `GuestNetworkClosed == true`), and unbroken `ContinuityEnvelope` proof.
+     `GuestNetworkClosed == true`), and retained independently verified v2 opening and closing evidence.
    - **Crash-recoverable commit**: persists an Ed25519-signed `PendingSettlement`
      (`state: "settling"`) BEFORE calling `writeranchor.Prepare`+`Commit`, then
      persists `state: "settled"`. A crash between `anchor.Commit` and `SETTLED`

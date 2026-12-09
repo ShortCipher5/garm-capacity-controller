@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net"
@@ -64,6 +65,12 @@ func exactTLS(conf *tls.Config) (*tls.Config, string) {
 		MaxVersion:             tls.VersionTLS13,
 		SessionTicketsDisabled: true,
 	}, writeranchor.CheckpointKey(cert)
+}
+
+// TLSServerPin returns the local configured certificate's SPKI pin.
+func TLSServerPin(conf *tls.Config) string {
+	_, pin := exactTLS(conf)
+	return pin
 }
 
 func verifiedPeerKey(state *tls.ConnectionState) string {
@@ -226,17 +233,21 @@ func NewAuthorityServerWithRoles(address string, conf *tls.Config, backend Autho
 // AuthorityClient is a pinned mTLS 1.3 client for an independently
 // commissioned intake-closure authority.
 type AuthorityClient struct {
-	endpoint string
-	pubKey   ed25519.PublicKey
-	http     *http.Client
+	endpoint   string
+	pubKey     ed25519.PublicKey
+	http       *http.Client
+	continuity []ContinuityPin
 }
 
-func NewAuthorityClient(endpoint, serverSPKI string, trust *tls.Config, pubKey ed25519.PublicKey) (*AuthorityClient, error) {
+func NewAuthorityClient(endpoint, serverSPKI string, trust *tls.Config, pubKey ed25519.PublicKey, continuity ...ContinuityPin) (*AuthorityClient, error) {
 	u, err := url.Parse(endpoint)
 	pinned, own := exactTLS(trust)
 	if err != nil || u.Scheme != "https" || u.String() != "https://"+u.Host || !validAuthorityAddr(u.Host) ||
 		pinned == nil || !validHex32(serverSPKI) || serverSPKI == own || len(pubKey) != ed25519.PublicKeySize {
 		return nil, ErrIntakeAuthorityUnavailable
+	}
+	if len(continuity) > 1 || len(continuity) == 1 && (!continuity[0].Valid() || continuity[0].PublicKeyHex == hex.EncodeToString(pubKey)) {
+		return nil, ErrContinuityBroken
 	}
 	pinned.VerifyConnection = func(state tls.ConnectionState) error {
 		if verifiedPeerKey(&state) != serverSPKI {
@@ -250,8 +261,9 @@ func NewAuthorityClient(endpoint, serverSPKI string, trust *tls.Config, pubKey e
 		TLSHandshakeTimeout: 2 * time.Second,
 	}
 	return &AuthorityClient{
-		endpoint: u.String(),
-		pubKey:   append(ed25519.PublicKey(nil), pubKey...),
+		endpoint:   u.String(),
+		pubKey:     append(ed25519.PublicKey(nil), pubKey...),
+		continuity: append([]ContinuityPin(nil), continuity...),
 		http: &http.Client{
 			Transport: transport,
 			Timeout:   10 * time.Second,
@@ -302,7 +314,7 @@ func (c *AuthorityClient) call(ctx context.Context, route string, target admissi
 	if err != nil || len(raw) > maxFenceBodyBytes || ctx.Err() != nil {
 		return VerifiedFence{}, ErrIntakeAuthorityUnavailable
 	}
-	return VerifyDirIntakeFence(raw, c.pubKey, target, localSettlementSHA, challenge, time.Now().UTC())
+	return VerifyDirIntakeFence(raw, c.pubKey, target, localSettlementSHA, challenge, time.Now().UTC(), c.continuity...)
 }
 
 func (c *AuthorityClient) CloseAndSettle(ctx context.Context, target admission.GuardedDirDrainTarget, localSettlementSHA string) (VerifiedFence, error) {

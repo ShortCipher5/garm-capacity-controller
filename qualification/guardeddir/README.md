@@ -2,6 +2,8 @@
 
 Entry point for CJ to qualify guarded shared autoscaling on **two distinct disposable logical hosts** (`host_a`, `host_b`) and **two private test repositories** (`repo_a`, `repo_b`) with **shared cap 1** and **warm idle 0**.
 
+The manifest requires intake broker configuration for both hosts. Readiness records continuity configuration and diagnostic snapshots without certifying continuity. The outcome verifier checks the reported v2 interval and exact ordering. CJ verifies the original signed receipts and commissions the actual network boundary separately. [Installed continuity gate](../../deploy/guarded-dir/INSTALL_HANDOFF.md#independent-egress-continuity-gate)
+
 ## Evidence Separation
 
 | Evidence Class | Source | What It Proves |
