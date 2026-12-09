@@ -29,7 +29,8 @@
       "source_directory": "/var/lib/garm-dir-custody/mounts/alloc"
     },
     "runner_id": 0,
-    "runner_name": "<EXACT-ORIGINAL-RUNNER-NAME>",
+    "runner_name": "",
+    "allow_dynamic_commission": true,
     "runner_release": "2.338.2",
     "runner_arch": "x64",
     "runner_archive_sha256": "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40",
@@ -53,6 +54,7 @@
       "host_transit_ip": "10.200.1.1",
       "broker_port": 9448
     },
+    "require_continuity": true,
     "require_local_settlement": true,
     "initial_head": {
       "epoch": 1,
@@ -66,7 +68,10 @@
   },
   "owner_spki_sha256": "<64-HEX-OWNER-CLIENT-SPKI>",
   "reader_spki_sha256": "<64-HEX-WRITER-READER-SPKI>",
+  "commissioner_spki_sha256": "<64-HEX-WRITER-COMMISSIONER-SPKI>",
   "intake_signing_seed_file": "/etc/garm-dir-intake-broker/intake-signing.seed",
+  "continuity_signing_seed_file": "/etc/garm-dir-intake-broker/continuity-signing.seed",
+  "continuity_max_gap_seconds": 3,
   "github_config": "/etc/garm-dir-intake-broker/github-reader.json",
   "github_repository": {
     "garm_id": "<GARM-REPO-UUID>",

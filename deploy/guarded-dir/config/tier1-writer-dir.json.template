@@ -61,7 +61,41 @@
           "key_file": "/etc/garm-tier1-writer/fence-reader-a.key"
         }
       },
-      "intake_authority": null
+      "provider": {
+        "policy": {
+          "version": "garm-native-dir-policy/v1",
+          "controller": "<CONTROLLER-ID>",
+          "host": "disposable-host-a",
+          "domain_id": "<64-HEX-DOMAIN-ID>",
+          "native_sha256": "<64-HEX-NATIVE-BIN-SHA256>",
+          "launcher_sha256": "<64-HEX-LAUNCHER-BIN-SHA256>",
+          "server_version": "7.0.2",
+          "egress_digest": "<64-HEX-EGRESS-POLICY-DIGEST>",
+          "pools": {}
+        },
+        "metadata_url": "https://127.0.0.1:9430/api/v1/metadata",
+        "github_url": "https://github.com/<OWNER>/<TEST-REPO-A>",
+        "runner_arch": "x64",
+        "allowed_workflow_ids": [
+          0
+        ],
+        "require_broker_commission": true
+      },
+      "intake_authority": {
+        "endpoint": "https://127.0.0.1:9447",
+        "server_spki_sha256": "<64-HEX-INTAKE-BROKER-A-SPKI>",
+        "public_key_hex": "<64-HEX-INTAKE-BROKER-A-ED25519-PUB>",
+        "tls": {
+          "ca_file": "/etc/garm-tier1-writer/intake-ca.pem",
+          "cert_file": "/etc/garm-tier1-writer/intake-reader-a.pem",
+          "key_file": "/etc/garm-tier1-writer/intake-reader-a.key"
+        },
+        "commission_tls": {
+          "ca_file": "/etc/garm-tier1-writer/intake-ca.pem",
+          "cert_file": "/etc/garm-tier1-writer/intake-commissioner-a.pem",
+          "key_file": "/etc/garm-tier1-writer/intake-commissioner-a.key"
+        }
+      }
     }
   ]
 }

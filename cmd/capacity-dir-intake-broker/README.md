@@ -26,7 +26,26 @@ capacity-dir-intake-broker serve --allow-experimental-dir-intake-broker PRIVATE_
      (`VerifyNoDirectPathNFTables`) that the host enforces the exact no-direct-path
      policy (`deploy/guarded-dir/nftables/garm-dir-mediated-egress.nft.template`)
      blocking all forwarded guest egress and allowing only `guest_ip -> host_transit_ip:broker_port`.
-2. **Serialized intake gate (`OPEN -> SEALING -> SEALED -> SETTLED`)**:
+2. **Automatic pre-START commissioning & continuous egress enforcement**:
+   - With `allow_dynamic_commission: true`, the broker provisions in `uncommissioned`
+     state (blocking all proxy traffic with `403`) until normal stock `CREATE`
+     calls `POST /v1/intake/commission` (pinned `commissioner_spki_sha256` mTLS
+     role) with exact `(Allocation, RunnerID, RunnerName, OwnerIncarnation,
+     OwnerScopeSHA256, WriterGeneration, AllowedWorkflowIDs)`.
+   - The broker returns an Ed25519-signed `CommissionReceipt` carrying the bound
+     `ControlPlaneMediation` and public Name-Constrained CA PEM; the writer
+     persists the handoff in SQLite (`guarded_dir_broker_commissions`) and
+     delivers `/etc/garm-capacity/broker-control-plane-ca.pem` (`0444`) +
+     `launch.json` via `nativeapi.DeliverBootstrap` BEFORE `START`. Replaying the
+     exact request recovers lost commissioning ACKs idempotently without
+     reprovisioning; conflicting runners fail with `ErrIntakeConflict`.
+   - With `require_continuity: true`, an independent `EgressContinuityWitness`
+     (using a separate Ed25519 key in `continuity_signing_seed_file`) continuously
+     monitors kernel `nftables` table and rule handles plus host boot ID. Any
+     firewall interruption, flush+reload (handle change), verification gap, or
+     active broker restart permanently latches `continuity_broken` + `ambiguous_held`
+     so a later healthy snapshot never clears a past gap.
+3. **Serialized intake gate (`UNCOMMISSIONED -> OPEN -> SEALING -> SEALED -> SETTLING -> SETTLED`)**:
    - Mediates stock `actions/runner` `2.338.2` intake calls (`POST /session`,
      `GET /message`, `POST /acknowledge`, `POST /acquirejob`, plus V1
      `/messages` / `/sessions` fallback) for ONE original
@@ -38,8 +57,10 @@ capacity-dir-intake-broker serve --allow-experimental-dir-intake-broker PRIVATE_
      unknown or older versions remain held (`unapproved_runner_release`).
    - `preflight` performs read-only GitHub registration eligibility
      (`GET /repos/{owner}/{repo}/actions/runners/downloads` matching exact
-     release + archive SHA-256) and runtime eligibility
-     (`GET /actions/workflows/{id}` active + `GET /actions/runners` conflict check).
+     release + archive SHA-256 + deprecation cutoff dates) and runtime eligibility
+     (`GET /actions/workflows/{id}` active + full paginated `GET /actions/runners`
+     checking exact numeric ID and pre-assignment same-name conflicts, holding on
+     incomplete inventory). Preflight always reports `live_assignment_certified: false`.
    - Persists `in_flight` BEFORE forwarding and persists `accepted` BEFORE
      delivering the HTTP response to `Runner.Listener`.
    - When `CloseAndSettle` runs, durably seals first (`sealing`), rejects new
@@ -47,7 +68,7 @@ capacity-dir-intake-broker serve --allow-experimental-dir-intake-broker PRIVATE_
      racing assignment is durably accounted for and must settle before certification.
    - Lost upstream replies, unknown non-empty payloads, or crashes with
      `in_flight != nil` lock permanently to `ambiguous_held`.
-3. **Strict completion identity & durable settlement**:
+4. **Strict completion identity & crash-recoverable two-phase settlement**:
    - **No single-assignment fallback**: `completejob` / V1 jobrequest completion
      must carry an explicit matching correlation key (`planId`, `jobId`, or
      `runner_request_id`) and zero conflicting runner/job coordinates.
@@ -55,10 +76,16 @@ capacity-dir-intake-broker serve --allow-experimental-dir-intake-broker PRIVATE_
      never mutates in-memory committed state and never issues a receipt.
    - Requires exact non-zero `(RepositoryID, RunID, RunAttempt, JobID)` match,
      pinned `WorkflowID` in `allowed_workflow_ids`, independent authenticated
-     GitHub completion (`CIHealthSource.VerifyExactGuardedDirCompletion`), and
+     GitHub completion (`CIHealthSource.VerifyExactGuardedDirCompletion`),
      protected guest terminal corroboration (`protectedinit` `state.json` with
-     `GuestNetworkClosed == true`), then advances its independent `writeranchor.Store`
-     before signing `DirIntakeFenceEnvelope`. Lost ACKs recover by exact readback.
+     `GuestNetworkClosed == true`), and unbroken `ContinuityEnvelope` proof.
+   - **Crash-recoverable commit**: persists an Ed25519-signed `PendingSettlement`
+     (`state: "settling"`) BEFORE calling `writeranchor.Prepare`+`Commit`, then
+     persists `state: "settled"`. A crash between `anchor.Commit` and `SETTLED`
+     is deterministically promoted to `SETTLED` on `OpenBroker` against the
+     anchored head (never resetting the anchor, rejecting stale Epoch-1 rollbacks);
+     a crash between `SETTLING` and `anchor.Commit` completes deterministically on
+     retry. Lost ACKs recover by exact readback.
 
 ## Controlled Test Lane vs Arbitrary Shared-CI Release
 

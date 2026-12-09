@@ -294,6 +294,12 @@ def preflight_host(manifest: AcceptanceManifest, host: HostSpec, runner: Runner)
                 holds.append(f"{host.name}:intake_broker:registration_eligibility_unverified")
             if data.get("runtime_eligible") is not True:
                 holds.append(f"{host.name}:intake_broker:runtime_eligibility_unverified")
+            if data.get("inventory_complete") is not True:
+                holds.append(f"{host.name}:intake_broker:github_runners_inventory_incomplete")
+            if data.get("continuity_required") is not True:
+                holds.append(f"{host.name}:intake_broker:continuous_egress_enforcement_not_enabled")
+            if data.get("live_assignment_certified") is True:
+                holds.append(f"{host.name}:intake_broker:preflight_cannot_certify_live_assignment")
 
     return {
         "host": host.name,
@@ -404,6 +410,7 @@ def build_outcome_template(manifest: AcceptanceManifest) -> dict[str, Any]:
                 "runner_name": "<original stock GARM runner name>",
                 "create_claim": "<64-hex>",
                 "start_claim": "<64-hex>",
+                "broker_commissioned_before_start": True,
                 "started_at": "<RFC3339 UTC>",
                 "create_count": 1,
                 "start_count": 1,
@@ -450,6 +457,8 @@ def build_outcome_template(manifest: AcceptanceManifest) -> dict[str, Any]:
                 "completion_committed": True,
                 "mediated_egress_verified": True,
                 "mediation_ca_verified": True,
+                "continuity_verified": True,
+                "continuity_digest": "<64-hex>",
                 "closed_at": "<RFC3339 UTC>",
                 "observed_at": "<RFC3339 UTC>",
                 "expires_at": "<RFC3339 UTC>",
@@ -501,6 +510,7 @@ def build_outcome_template(manifest: AcceptanceManifest) -> dict[str, Any]:
                 "runner_name": "<original stock GARM runner name for B>",
                 "create_claim": "<64-hex>",
                 "start_claim": "<64-hex>",
+                "broker_commissioned_before_start": True,
                 "started_at": "<RFC3339 UTC>",
                 "create_count": 1,
                 "start_count": 1,
@@ -783,6 +793,8 @@ def verify_observed_outcome(
                 fail("turnover.a_active.runner_name must be non-empty")
             if not _eq_int(a_act, "create_count", 1) or not _eq_int(a_act, "start_count", 1):
                 fail("turnover.a_active must record create_count==1 and start_count==1")
+            if a_act.get("broker_commissioned_before_start") is not True:
+                fail("turnover.a_active.broker_commissioned_before_start must be true")
             if not _eq_int(a_act, "pool_a_runners", 1) or not _eq_int(a_act, "pool_b_runners", 0) or not _eq_int(a_act, "group_runners", 1):
                 fail("turnover.a_active must show pool_a_runners==1, pool_b_runners==0, group_runners==1")
             a_started_at = _parse_ts(a_act.get("started_at"))
@@ -858,6 +870,10 @@ def verify_observed_outcome(
                 fail("turnover.a_intake_fence.mediated_egress_verified must be true")
             if a_fence.get("mediation_ca_verified") is not True:
                 fail("turnover.a_intake_fence.mediation_ca_verified must be true")
+            if a_fence.get("continuity_verified") is not True:
+                fail("turnover.a_intake_fence.continuity_verified must be true")
+            if not _is_hex64(a_fence.get("continuity_digest")):
+                fail("turnover.a_intake_fence.continuity_digest must be a 64-char lowercase hex digest")
             if a_orig and a_fence.get("original_sha256") != a_orig:
                 fail("turnover.a_intake_fence.original_sha256 does not match a_active.original_sha256")
             if a_alloc and a_fence.get("allocation_sha256") != a_alloc:

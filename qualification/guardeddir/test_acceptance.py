@@ -117,6 +117,7 @@ def sample_valid_observed_outcome(manifest: run_acceptance.AcceptanceManifest, b
                 "runner_name": "garm-a-runner-01",
                 "create_claim": _hex64("3"),
                 "start_claim": _hex64("4"),
+                "broker_commissioned_before_start": True,
                 "started_at": ts(20),
                 "create_count": 1,
                 "start_count": 1,
@@ -163,6 +164,8 @@ def sample_valid_observed_outcome(manifest: run_acceptance.AcceptanceManifest, b
                 "completion_committed": True,
                 "mediated_egress_verified": True,
                 "mediation_ca_verified": True,
+                "continuity_verified": True,
+                "continuity_digest": _hex64("e"),
                 "closed_at": ts(65),
                 "observed_at": ts(66),
                 "expires_at": ts(76),
@@ -320,8 +323,11 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
                     "workflow_lane": run_acceptance.REQUIRED_WORKFLOW_LANE,
                     "mediated_egress_verified": True,
                     "mediation_ca_verified": True,
+                    "continuity_required": True,
                     "registration_eligible": True,
                     "runtime_eligible": True,
+                    "inventory_complete": True,
+                    "live_assignment_certified": False,
                 }), ""
             if "preflight" in argv:
                 return 0, json.dumps({"status": "ready", "hold_reasons": []}), ""
@@ -514,6 +520,21 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
                 "mismatched_protocol_profile_rejected",
                 lambda d: d["environment"].__setitem__("protocol_profile", "github-actions-jit-v2-v1/2.321.0"),
                 "environment.protocol_profile must equal",
+            ),
+            (
+                "missing_broker_commissioning_before_start_rejected",
+                lambda d: d["turnover"]["a_active"].__setitem__("broker_commissioned_before_start", False),
+                "broker_commissioned_before_start must be true",
+            ),
+            (
+                "unverified_continuity_rejected",
+                lambda d: d["turnover"]["a_intake_fence"].__setitem__("continuity_verified", False),
+                "continuity_verified must be true",
+            ),
+            (
+                "missing_continuity_digest_rejected",
+                lambda d: d["turnover"]["a_intake_fence"].__setitem__("continuity_digest", "bad"),
+                "continuity_digest must be a 64-char",
             ),
         ]
 
