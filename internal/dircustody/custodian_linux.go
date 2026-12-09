@@ -96,6 +96,7 @@ type Custodian struct {
 	owner      ed25519.PublicKey
 	exclusion  ed25519.PublicKey
 	signing    ed25519.PrivateKey
+	platform   platformFence
 	withdraw   func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error
 }
 
@@ -116,6 +117,28 @@ func Open(enrollment Enrollment, directory string, anchor *writeranchor.Retireme
 	return open(enrollment, directory, anchor, owner, enforcer, signing, nil)
 }
 
+// OpenWithPlatform wires an active, kernel-verified host platform exclusion
+// boundary into the custodian's lease and retirement paths. Every lease and
+// every destructive retirement syscall re-verifies the live platform boundary.
+// Read-only receipt/checkpoint recovery remains unaffected if the platform
+// boundary later closes after terminal publication.
+func OpenWithPlatform(enrollment Enrollment, directory string, anchor *writeranchor.RetirementClient, owner, enforcer ed25519.PublicKey, signing ed25519.PrivateKey, platform *HostPlatform) (*Custodian, error) {
+	if anchor == nil || platform == nil || platform.enrollment != enrollment ||
+		!anchor.MatchesOwnerEnrollment(enrollment.Allocation.OwnerIncarnation, enrollment.Allocation.OwnerScopeSHA256) {
+		return nil, ErrHeld
+	}
+	withdraw := func(ctx context.Context, original nativeidentity.DirIncarnation, paths remotedisktelemetry.GuardedDirPaths,
+		process nativeidentity.DirProcessRetirement, exclusion nativeidentity.DirExclusion) error {
+		return remotedisktelemetry.WithdrawGuardedDirAllocationWithFence(ctx, original, paths, process, exclusion, platform.Verify)
+	}
+	c, err := open(enrollment, directory, anchor, owner, enforcer, signing, withdraw)
+	if err != nil {
+		return nil, err
+	}
+	c.platform = platform
+	return c, nil
+}
+
 func open(e Enrollment, directory string, anchor retainedAnchor, owner, enforcer ed25519.PublicKey, signing ed25519.PrivateKey,
 	withdraw func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error) (*Custodian, error) {
 	if !e.Allocation.Valid() || !validHash(e.PolicySHA256) || !validHash(e.InitialHead.CheckpointSHA256) || e.InitialHead.Epoch == 0 ||
@@ -125,8 +148,15 @@ func open(e Enrollment, directory string, anchor retainedAnchor, owner, enforcer
 		owner.Equal(enforcer) || owner.Equal(signing.Public()) || enforcer.Equal(signing.Public()) {
 		return nil, ErrHeld
 	}
-	c := &Custodian{e, directory, anchor, append(ed25519.PublicKey(nil), owner...), append(ed25519.PublicKey(nil), enforcer...),
-		append(ed25519.PrivateKey(nil), signing...), withdraw}
+	c := &Custodian{
+		enrollment: e,
+		directory:  directory,
+		anchor:     anchor,
+		owner:      append(ed25519.PublicKey(nil), owner...),
+		exclusion:  append(ed25519.PublicKey(nil), enforcer...),
+		signing:    append(ed25519.PrivateKey(nil), signing...),
+		withdraw:   withdraw,
+	}
 	f, err := c.lock()
 	if err != nil {
 		return nil, err
@@ -164,6 +194,9 @@ func (c *Custodian) lease(ctx context.Context, req LeaseRequest) (LeaseReply, er
 	if c.withdraw == nil {
 		return out, ErrHeld
 	}
+	if c.platform != nil && c.platform.Verify(ctx) != nil {
+		return out, ErrHeld
+	}
 	f, err := c.lock()
 	if err != nil {
 		return out, err
@@ -191,7 +224,8 @@ func (c *Custodian) lease(ctx context.Context, req LeaseRequest) (LeaseReply, er
 		preStart = req.PreStart.Digest()
 	}
 	now := time.Now().UTC()
-	if ctx.Err() != nil || !exclusion.CoversLease(e.Allocation, e.Paths.Digest(), req.Challenge, now.Add(2*time.Second)) {
+	if ctx.Err() != nil || !exclusion.CoversLease(e.Allocation, e.Paths.Digest(), req.Challenge, now.Add(2*time.Second)) ||
+		(c.platform != nil && c.platform.Verify(ctx) != nil) {
 		return out, ErrHeld
 	}
 	ends := now.Add(2 * time.Second)
@@ -217,6 +251,9 @@ func (c *Custodian) retire(ctx context.Context, req RetireRequest) error {
 	if c.withdraw == nil {
 		return ErrHeld
 	}
+	if c.platform != nil && c.platform.Verify(ctx) != nil {
+		return ErrHeld
+	}
 	f, err := c.lock()
 	if err != nil {
 		return err
@@ -239,7 +276,7 @@ func (c *Custodian) retire(ctx context.Context, req RetireRequest) error {
 	record := terminalRecord{Original: req.Original, DeleteClaim: req.DeleteClaim, DeleteID: req.DeleteID,
 		ProcessRecord: process.TerminalRecord, PathDigest: e.Paths.Digest()}
 	raw := canonical(record)
-	if c.anchor.VerifyRetainedCurrent(ctx, e.InitialHead) != nil || writeRecord(f, "intent.json", raw) != nil {
+	if c.anchor.VerifyRetainedCurrent(ctx, e.InitialHead) != nil || (c.platform != nil && c.platform.Verify(ctx) != nil) || writeRecord(f, "intent.json", raw) != nil {
 		return ErrHeld
 	}
 	spend := c.spend("withdraw", commitment("garm-dir-storage-intent/v1", record), e.InitialHead)
@@ -247,6 +284,7 @@ func (c *Custodian) retire(ctx context.Context, req RetireRequest) error {
 	now := time.Now()
 	if err != nil || head != c.anchor.PredictSpend(spend) || ctx.Err() != nil ||
 		!exclusion.CoversRetirement(req.Original, e.Paths.Digest(), process, now) || !now.Before(process.ExpiresAt) ||
+		(c.platform != nil && c.platform.Verify(ctx) != nil) ||
 		c.withdraw(ctx, req.Original, e.Paths, process, exclusion) != nil || ctx.Err() != nil {
 		return ErrHeld
 	}

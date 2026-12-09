@@ -28,13 +28,30 @@ func (p GuardedDirPaths) Digest() string {
 // entry is ambiguous; the caller must never run the syscall chain again.
 func WithdrawGuardedDirAllocation(ctx context.Context, original nativeidentity.DirIncarnation, paths GuardedDirPaths,
 	process nativeidentity.DirProcessRetirement, exclusion nativeidentity.DirExclusion) error {
+	return WithdrawGuardedDirAllocationWithFence(ctx, original, paths, process, exclusion, nil)
+}
+
+// WithdrawGuardedDirAllocationWithFence executes the physical withdrawal
+// syscall chain while invoking verifyFence (when non-nil) immediately before
+// every destructive kernel operation (Unmount, LOOP_CLR_FD, LOOP_CTL_REMOVE,
+// Unlinkat) and after final sync. A failed fence verification halts further
+// syscalls and leaves the caller in an ambiguous/held state.
+func WithdrawGuardedDirAllocationWithFence(ctx context.Context, original nativeidentity.DirIncarnation, paths GuardedDirPaths,
+	process nativeidentity.DirProcessRetirement, exclusion nativeidentity.DirExclusion,
+	verifyFence func(context.Context) error) error {
 	if ctx == nil || ctx.Err() != nil || !original.Valid() ||
 		filepath.Dir(paths.BackingFile) != paths.BackingDirectory || !exclusion.CoversRetirement(original, paths.Digest(), process, time.Now()) {
 		return ErrGuardedDirObservation
 	}
 	a := original.PreStart.Allocation
 	current := func() bool {
-		return ctx.Err() == nil && exclusion.CoversRetirement(original, paths.Digest(), process, time.Now())
+		if ctx.Err() != nil || !exclusion.CoversRetirement(original, paths.Digest(), process, time.Now()) {
+			return false
+		}
+		if verifyFence != nil && verifyFence(ctx) != nil {
+			return false
+		}
+		return true
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()

@@ -19,26 +19,37 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/remotedisktelemetry"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
 
-const usage = "capacity-dir-custodian provision|serve PRIVATE_CONFIG"
+const usage = "capacity-dir-custodian provision|preflight|serve [--allow-experimental-dir-platform-custody] PRIVATE_CONFIG"
 
 type configuration struct {
-	EnableCustody bool                      `json:"enable_custody"`
-	Enrollment    dircustody.Enrollment     `json:"enrollment"`
-	Journal       string                    `json:"journal_directory"`
-	Listen        string                    `json:"listen"`
-	TLS           securefiles.TLSFiles      `json:"server_tls"`
-	AnchorTLS     securefiles.TLSFiles      `json:"anchor_tls"`
-	Anchor        writeranchor.ClientConfig `json:"anchor"`
-	AnchorOwner   string                    `json:"anchor_client_spki_sha256"`
-	OwnerClient   string                    `json:"owner_client_spki_sha256"`
-	ReaderClient  string                    `json:"reader_client_spki_sha256"`
-	OwnerPublic   string                    `json:"owner_receipt_public_key_hex"`
-	Enforcer      string                    `json:"enforcer_public_key_hex"`
-	SigningSeed   string                    `json:"storage_receipt_seed_file"`
+	EnableCustody       bool                       `json:"enable_custody"`
+	Enrollment          dircustody.Enrollment      `json:"enrollment"`
+	PlatformEnforcement *dircustody.PlatformConfig `json:"platform_enforcement,omitempty"`
+	Journal             string                     `json:"journal_directory"`
+	Listen              string                     `json:"listen"`
+	TLS                 securefiles.TLSFiles       `json:"server_tls"`
+	AnchorTLS           securefiles.TLSFiles       `json:"anchor_tls"`
+	Anchor              writeranchor.ClientConfig  `json:"anchor"`
+	AnchorOwner         string                     `json:"anchor_client_spki_sha256"`
+	OwnerClient         string                     `json:"owner_client_spki_sha256"`
+	ReaderClient        string                     `json:"reader_client_spki_sha256"`
+	OwnerPublic         string                     `json:"owner_receipt_public_key_hex"`
+	Enforcer            string                     `json:"enforcer_public_key_hex"`
+	SigningSeed         string                     `json:"storage_receipt_seed_file"`
+}
+
+type preflightReport struct {
+	Status        string                                  `json:"status"`
+	EnableCustody bool                                    `json:"enable_custody"`
+	AllocationSHA string                                  `json:"allocation_sha256,omitempty"`
+	Platform      *dircustody.PlatformPreflightReport     `json:"platform,omitempty"`
+	Headroom      *remotedisktelemetry.GuardedDirHeadroom `json:"headroom,omitempty"`
+	HoldReasons   []string                                `json:"hold_reasons,omitempty"`
 }
 
 func decodeKey(raw []byte) ([]byte, error) {
@@ -67,7 +78,42 @@ func load(path string, dst *configuration) error {
 	return nil
 }
 
-func serve(ctx context.Context, c configuration) error {
+func runPreflight(ctx context.Context, c configuration, out io.Writer) error {
+	report := preflightReport{
+		Status:        "observation_only",
+		EnableCustody: c.EnableCustody,
+		AllocationSHA: c.Enrollment.Allocation.Digest(),
+	}
+	if !c.EnableCustody {
+		report.HoldReasons = append(report.HoldReasons, "custody_disabled_in_config")
+	}
+	if c.Anchor.ExpectedEpoch != c.Enrollment.InitialHead.Epoch ||
+		c.AnchorOwner == c.OwnerClient || c.AnchorOwner == c.ReaderClient {
+		report.HoldReasons = append(report.HoldReasons, "anchor_or_role_pin_mismatch")
+	}
+	if sample, err := remotedisktelemetry.ProbeGuardedDirAllocation(ctx, c.Enrollment.Allocation, c.Enrollment.Paths); err != nil {
+		report.HoldReasons = append(report.HoldReasons, "allocation_probe_unverified")
+	} else {
+		report.Headroom = &sample
+	}
+	if c.PlatformEnforcement == nil {
+		report.HoldReasons = append(report.HoldReasons, "platform_enforcement_unconfigured")
+	} else {
+		pr := dircustody.PreflightPlatform(ctx, *c.PlatformEnforcement, c.Enrollment)
+		report.Platform = &pr
+		if !pr.Ready {
+			report.HoldReasons = append(report.HoldReasons, pr.HoldReasons...)
+		}
+	}
+	if len(report.HoldReasons) == 0 {
+		report.Status = "ready_for_platform_custody"
+	}
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(report)
+}
+
+func serve(ctx context.Context, c configuration, allowPlatformCustody bool) error {
 	if !c.EnableCustody || c.Anchor.ExpectedEpoch != c.Enrollment.InitialHead.Epoch ||
 		c.AnchorOwner == c.OwnerClient || c.AnchorOwner == c.ReaderClient {
 		return dircustody.ErrHeld
@@ -105,9 +151,26 @@ func serve(ctx context.Context, c configuration) error {
 	defer clear(seed)
 	key := ed25519.NewKeyFromSeed(seed)
 	defer clear(key)
-	custodian, err := dircustody.Open(c.Enrollment, c.Journal, anchor, owner, enforcer, key)
-	if err != nil {
-		return err
+
+	var custodian *dircustody.Custodian
+	if allowPlatformCustody {
+		if c.PlatformEnforcement == nil {
+			return dircustody.ErrPlatformBoundary
+		}
+		platform, err := dircustody.NewHostPlatform(ctx, *c.PlatformEnforcement, c.Enrollment)
+		if err != nil {
+			return err
+		}
+		defer platform.Close()
+		custodian, err = dircustody.OpenWithPlatform(c.Enrollment, c.Journal, anchor, owner, enforcer, key, platform)
+		if err != nil {
+			return err
+		}
+	} else {
+		custodian, err = dircustody.Open(c.Enrollment, c.Journal, anchor, owner, enforcer, key)
+		if err != nil {
+			return err
+		}
 	}
 	server, err := dircustody.NewServer(c.Listen, trust, custodian, c.OwnerClient, c.ReaderClient)
 	if err != nil {
@@ -133,18 +196,50 @@ func serve(ctx context.Context, c configuration) error {
 	}
 }
 
-func run(ctx context.Context, args []string) error {
-	if len(args) != 2 || (args[0] != "provision" && args[0] != "serve") || os.Geteuid() != 0 || ctx.Err() != nil {
+func parseArgs(args []string) (sub string, allowPlatform bool, configPath string, ok bool) {
+	if len(args) < 2 {
+		return "", false, "", false
+	}
+	sub = args[0]
+	switch sub {
+	case "provision", "preflight":
+		if len(args) != 2 {
+			return "", false, "", false
+		}
+		return sub, false, args[1], true
+	case "serve":
+		if len(args) == 2 {
+			return sub, false, args[1], true
+		}
+		if len(args) == 3 && args[1] == "--allow-experimental-dir-platform-custody" {
+			return sub, true, args[2], true
+		}
+		return "", false, "", false
+	default:
+		return "", false, "", false
+	}
+}
+
+func run(ctx context.Context, args []string, out io.Writer) error {
+	sub, allowPlatform, configPath, ok := parseArgs(args)
+	if !ok || ctx.Err() != nil {
+		return dircustody.ErrHeld
+	}
+	if sub != "preflight" && os.Geteuid() != 0 {
 		return dircustody.ErrHeld
 	}
 	var cfg configuration
-	if err := load(args[1], &cfg); err != nil {
+	if err := load(configPath, &cfg); err != nil {
 		return err
 	}
-	if args[0] == "provision" {
+	switch sub {
+	case "provision":
 		return dircustody.Provision(cfg.Journal, cfg.Enrollment)
+	case "preflight":
+		return runPreflight(ctx, cfg, out)
+	default:
+		return serve(ctx, cfg, allowPlatform)
 	}
-	return serve(ctx, cfg)
 }
 
 func main() {
@@ -154,7 +249,7 @@ func main() {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if err := run(ctx, os.Args[1:]); err != nil {
+	if err := run(ctx, os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
