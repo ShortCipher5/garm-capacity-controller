@@ -46,7 +46,7 @@ func parseBoot(manifest, jit []byte) (protectedboot.Manifest, protectedboot.Payl
 	if d.Decode(&m) != nil || d.Decode(new(any)) != io.EOF {
 		return m, protectedboot.Payload{}, ErrRefused
 	}
-	p := protectedboot.Payload{Version: m.Version, RunnerName: m.RunnerName, Image: m.Image, JIT: string(jit)}
+	p := protectedboot.Payload{Version: m.Version, RunnerName: m.RunnerName, Image: m.Image, JIT: string(jit), Mediation: m.Mediation}
 	raw, e := json.Marshal(p)
 	if e != nil {
 		return m, p, ErrRefused
@@ -112,6 +112,11 @@ func Boot() error {
 	if e != nil || !selfMatches(payload.Image) {
 		return ErrRefused
 	}
+	if manifest.Mediation != nil {
+		if verifyMediationCA(manifest.Mediation.CAPath, manifest.Mediation.CASHA256, time.Now().UTC()) != nil {
+			return ErrRefused
+		}
+	}
 	// No sudo/DHCP shell fallback. The trusted image/kernel network recipe must
 	// establish IPv4 and root-controlled DNS before this listener is allowed out.
 	if !networkPrepared() {
@@ -152,7 +157,11 @@ func Boot() error {
 		return ErrRefused
 	}
 	defer null.Close()
-	child, e := os.StartProcess("/proc/self/exe", []string{"protected-init", "--runner-child"}, &os.ProcAttr{Dir: layout.root, Env: []string{"PATH=/usr/bin:/bin", "HOME=" + layout.root, "LANG=C.UTF-8", "DOTNET_MULTILEVEL_LOOKUP=0"}, Files: []*os.File{null, null, null, layout.listener}, Sys: &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: payload.Image.UID, Gid: payload.Image.GID, Groups: []uint32{}}, Setsid: true}})
+	runnerEnv, e := buildRunnerEnv(layout.root, manifest.Mediation)
+	if e != nil {
+		return ErrRefused
+	}
+	child, e := os.StartProcess("/proc/self/exe", []string{"protected-init", "--runner-child"}, &os.ProcAttr{Dir: layout.root, Env: runnerEnv, Files: []*os.File{null, null, null, layout.listener}, Sys: &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: payload.Image.UID, Gid: payload.Image.GID, Groups: []uint32{}}, Setsid: true}})
 	if e != nil {
 		return ErrRefused
 	}

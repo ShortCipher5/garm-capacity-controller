@@ -13,7 +13,7 @@ func fixture(t *testing.T) Payload {
 	b, _ := json.Marshal(files)
 	cfg := map[string]string{".runner": base64.StdEncoding.EncodeToString([]byte(`{"agentName":"runner-1","workFolder":"_work","ephemeral":true,"disableUpdate":true}`)), ".credentials": base64.StdEncoding.EncodeToString([]byte(`{"scheme":"OAuth"}`)), ".credentials_rsaparams": base64.StdEncoding.EncodeToString([]byte(`{"d":"fixture"}`))}
 	j, _ := json.Marshal(cfg)
-	return Payload{Version, "runner-1", ImageDescriptor{strings.Repeat("c", 64), strings.Repeat("d", 64), Hash(b), "2.321.0", 1001, 1001, files}, base64.StdEncoding.EncodeToString(j)}
+	return Payload{Version: Version, RunnerName: "runner-1", Image: ImageDescriptor{strings.Repeat("c", 64), strings.Repeat("d", 64), Hash(b), "2.321.0", 1001, 1001, files}, JIT: base64.StdEncoding.EncodeToString(j)}
 }
 func TestCanonicalPayloadAndDerivedIncarnation(t *testing.T) {
 	p := fixture(t)

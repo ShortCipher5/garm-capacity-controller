@@ -41,10 +41,11 @@ func (v ImageDescriptor) Valid() bool {
 }
 
 type Payload struct {
-	Version    string          `json:"version"`
-	RunnerName string          `json:"runner_name"`
-	Image      ImageDescriptor `json:"image"`
-	JIT        string          `json:"jit"`
+	Version    string                 `json:"version"`
+	RunnerName string                 `json:"runner_name"`
+	Image      ImageDescriptor        `json:"image"`
+	JIT        string                 `json:"jit"`
+	Mediation  *ControlPlaneMediation `json:"mediation,omitempty"`
 }
 
 // Decode insists on exact canonical JSON, rejecting duplicate/case-alias keys,
@@ -63,6 +64,9 @@ func Decode(raw []byte) (Payload, error) {
 	canonical, e := json.Marshal(p)
 	if e != nil || !bytes.Equal(raw, canonical) || p.Version != Version || ValidateDescriptor(p.Image) != nil || p.RunnerName == "" || len(p.RunnerName) > 63 || len(p.Image.Files) == 0 || len(p.Image.Files) > 20000 {
 		return Payload{}, ErrPayload
+	}
+	if err := ValidateMediation(p.Mediation, p.Image.RunnerRelease); err != nil {
+		return Payload{}, err
 	}
 	for _, c := range p.RunnerName {
 		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
@@ -151,13 +155,14 @@ func validJIT(s, name string) bool {
 
 type Binding struct{ DomainID, PolicyDigest, ResourceID, ImageFingerprint string }
 type Manifest struct {
-	Version          string          `json:"version"`
-	DomainID         string          `json:"domain_id"`
-	PolicyDigest     string          `json:"policy_digest"`
-	ResourceID       string          `json:"resource_id"`
-	ImageFingerprint string          `json:"image_fingerprint"`
-	RunnerName       string          `json:"runner_name"`
-	Image            ImageDescriptor `json:"image"`
+	Version          string                 `json:"version"`
+	DomainID         string                 `json:"domain_id"`
+	PolicyDigest     string                 `json:"policy_digest"`
+	ResourceID       string                 `json:"resource_id"`
+	ImageFingerprint string                 `json:"image_fingerprint"`
+	RunnerName       string                 `json:"runner_name"`
+	Image            ImageDescriptor        `json:"image"`
+	Mediation        *ControlPlaneMediation `json:"mediation,omitempty"`
 }
 type File struct {
 	Path   string
@@ -175,9 +180,12 @@ func Materialize(p Payload, b Binding) ([2]File, error) {
 	}
 	p, e = Decode(raw)
 	if e != nil || !ValidHash(b.DomainID) || !ValidHash(b.PolicyDigest) || !ValidHash(b.ImageFingerprint) || !uuid(b.ResourceID) {
+		if errors.Is(e, ErrCredentialIsolationRequired) {
+			return [2]File{}, e
+		}
 		return [2]File{}, ErrPayload
 	}
-	manifest, e := json.Marshal(Manifest{Version, b.DomainID, b.PolicyDigest, b.ResourceID, b.ImageFingerprint, p.RunnerName, p.Image})
+	manifest, e := json.Marshal(Manifest{Version, b.DomainID, b.PolicyDigest, b.ResourceID, b.ImageFingerprint, p.RunnerName, p.Image, p.Mediation})
 	if e != nil {
 		return [2]File{}, ErrPayload
 	}
