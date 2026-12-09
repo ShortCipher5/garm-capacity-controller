@@ -1,0 +1,20 @@
+# Static, default-off unit for capacity-dir-custodian.
+# Default ExecStart serves retained evidence ONLY (no platform write opt-in).
+# Add --allow-experimental-dir-platform-custody ONLY after preflight passes on
+# a disposable host with commissioned AppArmor + BPF cgroup confinement.
+[Unit]
+Description=GARM capacity private dir storage custodian (default-off, retained readback)
+StopWhenUnneeded=no
+
+[Service]
+Type=exec
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/libexec/garm-capacity/capacity-dir-custodian serve /etc/garm-dir-custody/custodian.json
+Restart=no
+ProtectSystem=strict
+ReadWritePaths=/var/lib/garm-dir-custody/journal /var/lib/garm-dir-custody/locks /var/lib/garm-dir-custody/backing /var/lib/garm-dir-custody/mounts
+NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=journal

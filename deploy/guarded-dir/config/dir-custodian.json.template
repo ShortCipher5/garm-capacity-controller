@@ -1,0 +1,91 @@
+{
+  "enable_custody": false,
+  "enrollment": {
+    "allocation": {
+      "version": "garm-native-dir-staged-allocation/v2",
+      "storage_backend": "dir",
+      "allocation_id": "<64-HEX-ALLOCATION-ID>",
+      "request_key": "<64-HEX-ALLOCATION-ID>",
+      "controller": "<CONTROLLER-ID>",
+      "repository_id": "<GARM-REPO-UUID>",
+      "group_id": "<SHARED-GROUP-UUID>",
+      "host": "<LOGICAL-HOST-NAME>",
+      "garm_pool_id": "<GARM-POOL-UUID>",
+      "native_project": "default",
+      "native_pool": "guarded-dir-pool",
+      "native_server_key": "<64-HEX-INCUS-SERVER-KEY>",
+      "native_origin": "<64-HEX-NATIVE-ORIGIN>",
+      "native_scope": "<64-HEX-NATIVE-SCOPE>",
+      "domain_id": "<64-HEX-DOMAIN-ID>",
+      "policy_digest": "<64-HEX-POLICY-DIGEST>",
+      "owner_incarnation": "<64-HEX-OWNER-INCARNATION>",
+      "owner_scope_sha256": "<64-HEX-OWNER-SCOPE>",
+      "boot_id": "<HOST-BOOT-UUID>",
+      "kernel_release": "6.12.<PATCH>-amd64",
+      "mount_namespace_inode": 0,
+      "backing_directory": { "mount_id": 0, "inode": 0, "device_major": 0, "device_minor": 0 },
+      "backing_file": { "mount_id": 0, "inode": 0, "device_major": 0, "device_minor": 0 },
+      "source_directory": { "mount_id": 0, "inode": 0, "device_major": 7, "device_minor": 0 },
+      "filesystem_uuid": "<INNER-EXT4-UUID>",
+      "loop_index": 0,
+      "disk_sequence": 0,
+      "allocated_bytes": 10737418240
+    },
+    "paths": {
+      "backing_directory": "/var/lib/garm-dir-custody/backing",
+      "backing_file": "/var/lib/garm-dir-custody/backing/alloc.img",
+      "source_directory": "/var/lib/garm-dir-custody/mounts/alloc"
+    },
+    "root_relative": "",
+    "exclusion_policy_sha256": "<COMPUTED-BY-ComputePlatformPolicySHA256>",
+    "initial_head": {
+      "epoch": 1,
+      "checkpoint_sha256": "<64-HEX-ANCHOR-GENESIS>"
+    }
+  },
+  "platform_enforcement": {
+    "boundary": "debian13-linux612-apparmor-bpf-cgroup-mntns/v1",
+    "daemon_device_pin": {
+      "birth_id": "<64-HEX-BIRTH-ID>",
+      "cgroup_path": "/sys/fs/cgroup/system.slice/garm-dir-owner.service",
+      "cgroup_inode": 0,
+      "pin_path": "/sys/fs/bpf/garm-dir/dir-daemon-devices-<64-HEX-BIRTH-ID>",
+      "program_id": 0,
+      "link_id": 0,
+      "program_sha256": "<DirDaemonProgramSHA256>"
+    },
+    "daemon_apparmor_profile": "garm-dir-private-daemon-host-a",
+    "apparmor_profile_path": "/etc/apparmor.d/garm-dir-private-daemon-host-a",
+    "apparmor_profile_sha256": "<64-HEX-PROFILE-SHA256>",
+    "loop_reservation_dir": "/var/lib/garm-dir-custody/locks",
+    "require_live_daemon_in_cgroup": false
+  },
+  "journal_directory": "/var/lib/garm-dir-custody/journal",
+  "listen": "127.0.0.1:9444",
+  "server_tls": {
+    "ca_file": "/etc/garm-dir-custody/ca.pem",
+    "cert_file": "/etc/garm-dir-custody/server.pem",
+    "key_file": "/etc/garm-dir-custody/server.key"
+  },
+  "anchor_tls": {
+    "ca_file": "/etc/garm-dir-custody/anchor-ca.pem",
+    "cert_file": "/etc/garm-dir-custody/anchor-client.pem",
+    "key_file": "/etc/garm-dir-custody/anchor-client.key"
+  },
+  "anchor": {
+    "endpoint": "https://127.0.0.1:9454",
+    "server_spki_sha256": "<64-HEX-ANCHOR-SERVER-SPKI>",
+    "binding": {
+      "authority": "<64-HEX-AUTHORITY>",
+      "scope": "<64-HEX-SCOPE>",
+      "lineage": "<64-HEX-LINEAGE>"
+    },
+    "expected_epoch": 1
+  },
+  "anchor_client_spki_sha256": "<64-HEX-ANCHOR-CLIENT-SPKI>",
+  "owner_client_spki_sha256": "<64-HEX-OWNER-CLIENT-SPKI>",
+  "reader_client_spki_sha256": "<64-HEX-READER-CLIENT-SPKI>",
+  "owner_receipt_public_key_hex": "<64-HEX-OWNER-ED25519-PUB>",
+  "enforcer_public_key_hex": "<64-HEX-ENFORCER-ED25519-PUB>",
+  "storage_receipt_seed_file": "/etc/garm-dir-custody/storage-receipt.seed"
+}

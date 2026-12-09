@@ -49,8 +49,33 @@ func run(args []string, output io.Writer) error {
 	boundaryPath := flags.String("boundary-config", "", "root0600 finite domain-boundary configuration (experimental, no activation)")
 	checkDirAcceptancePath := flags.String("check-dir-acceptance", "", "verify staged dir allocation and pinned runtime inputs without starting or changing them")
 	checkDir := flags.String("check-dir-allocation", "", "inspect an already enrolled private dir allocation without starting or changing it")
+	dirOwnerPath := flags.String("dir-owner-config", "", "root0600 private guarded-dir owner configuration")
+	checkDirOwner := flags.Bool("check-dir-owner-config", false, "read-only preflight for guarded-dir owner configuration; never start")
+	renderDirUnit := flags.Bool("render-dir-unit", false, "print hardened guarded-dir owner systemd unit; never install or start")
+	allowDirOwner := flags.Bool("allow-experimental-dir-owner", false, "explicitly start the guarded-dir private owner with independent fence and custody")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if *dirOwnerPath != "" {
+		if flags.NArg() != 0 || *directory != "" || *binary != "" || *helper != "" || *controlPath != "" || *boundaryPath != "" || *capsulePath != "" || *checkDirAcceptancePath != "" || *checkDir != "" ||
+			(*checkDirOwner && (*allowDirOwner || *renderDirUnit)) || (*allowDirOwner && *renderDirUnit) {
+			return errOwner
+		}
+		if *checkDirOwner {
+			return checkDirOwnerConfig(context.Background(), *dirOwnerPath, output)
+		}
+		if *renderDirUnit {
+			return renderDirOwnerUnit(*dirOwnerPath, output)
+		}
+		if !*allowDirOwner {
+			return errDirOwnerDisabled
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		return serveConfiguredDirOwner(ctx, *dirOwnerPath)
+	}
+	if *checkDirOwner || *renderDirUnit || *allowDirOwner {
+		return errOwner
 	}
 	if *checkDirAcceptancePath != "" {
 		if flags.NArg() != 0 || flags.NFlag() != 1 {

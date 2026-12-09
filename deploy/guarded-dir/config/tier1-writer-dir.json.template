@@ -1,0 +1,67 @@
+{
+  "listen": "127.0.0.1:9440",
+  "controller": "<CONTROLLER-ID>",
+  "database": "/var/lib/garm-tier1-writer/active-v33.db",
+  "identity_file": "/etc/garm-tier1-writer/writer-identity.json",
+  "server_tls": {
+    "ca_file": "/etc/garm-tier1-writer/ca.pem",
+    "cert_file": "/etc/garm-tier1-writer/server.pem",
+    "key_file": "/etc/garm-tier1-writer/server.key"
+  },
+  "garm": {
+    "managed_proxy": true,
+    "proxy_server_key_pin": "<64-HEX-GARM-PROXY-SPKI>",
+    "endpoint": "https://127.0.0.1:9430",
+    "tls": {
+      "ca_file": "/etc/garm-tier1-writer/garm-ca.pem",
+      "cert_file": "/etc/garm-tier1-writer/garm-client.pem",
+      "key_file": "/etc/garm-tier1-writer/garm-client.key"
+    }
+  },
+  "pools": {},
+  "guarded_dir": [
+    {
+      "retained_only": false,
+      "route": {
+        "allocation": {
+          "version": "garm-native-dir-staged-allocation/v2",
+          "storage_backend": "dir",
+          "allocation_id": "<64-HEX-HOST-A-ALLOCATION-ID>",
+          "request_key": "<64-HEX-HOST-A-ALLOCATION-ID>"
+        },
+        "owner_key": "<64-HEX-HOST-A-OWNER-ED25519-PUB>",
+        "storage_key": "<64-HEX-HOST-A-STORAGE-ED25519-PUB>",
+        "free_floor_bytes": 1073741824
+      },
+      "custodian_endpoint": "https://127.0.0.1:9444",
+      "custodian_spki_sha256": "<64-HEX-CUSTODIAN-A-SPKI>",
+      "lease_tls": {
+        "ca_file": "/etc/garm-tier1-writer/custody-ca.pem",
+        "cert_file": "/etc/garm-tier1-writer/custody-lease-a.pem",
+        "key_file": "/etc/garm-tier1-writer/custody-lease-a.key"
+      },
+      "reader_tls": {
+        "ca_file": "/etc/garm-tier1-writer/custody-ca.pem",
+        "cert_file": "/etc/garm-tier1-writer/custody-reader-a.pem",
+        "key_file": "/etc/garm-tier1-writer/custody-reader-a.key"
+      },
+      "owner_endpoint": "https://127.0.0.1:9443",
+      "owner_tls": {
+        "ca_file": "/etc/garm-tier1-writer/owner-ca.pem",
+        "cert_file": "/etc/garm-tier1-writer/owner-client-a.pem",
+        "key_file": "/etc/garm-tier1-writer/owner-client-a.key"
+      },
+      "create_seed_file": "/etc/garm-tier1-writer/create-a.seed",
+      "generation_fence": {
+        "endpoint": "https://127.0.0.1:9445",
+        "server_spki_sha256": "<64-HEX-FENCE-A-SPKI>",
+        "tls": {
+          "ca_file": "/etc/garm-tier1-writer/fence-ca.pem",
+          "cert_file": "/etc/garm-tier1-writer/fence-reader-a.pem",
+          "key_file": "/etc/garm-tier1-writer/fence-reader-a.key"
+        }
+      },
+      "intake_authority": null
+    }
+  ]
+}
