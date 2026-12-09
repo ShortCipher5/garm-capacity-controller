@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -108,15 +107,7 @@ func TestIntakeBrokerPreflightHoldsSharedCILaneOldVersionAndChecksEligibility(t 
 	}
 
 	// 3. Real Name-Constrained CA + exact compiled nftables JSON + GitHub eligibility checks!
-	root, err := os.MkdirTemp(".", ".intake-broker-preflight-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(root) })
-	root, err = filepath.Abs(root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	root := t.TempDir()
 	certPEM, keyPEM, caSHA, err := dirintake.GenerateMediationCA("runner-test-a", time.Hour)
 	if err != nil {
 		t.Fatal(err)
@@ -170,10 +161,21 @@ func TestIntakeBrokerPreflightHoldsSharedCILaneOldVersionAndChecksEligibility(t 
 			ActiveWorkflowIDs:    []int64{40},
 		}, nil
 	}
+	readNFT := func(context.Context, string) ([]byte, error) { return goodNFT, nil }
+
+	// Production must reject CI-owned ancestors. Only the test harness supplies
+	// its private fixture files directly to the same secure read and CA validation.
+	if _, err := loadMediationCAFromConfig(cfg); err == nil {
+		t.Fatal("production loader accepted the uncommissioned fixture path")
+	}
+	loadFixtureCA := func(c configuration) (*dirintake.MediationCA, error) {
+		if c.MediationCACertFile != certPath || c.MediationCAKeyFile != keyPath {
+			return nil, errors.New("unexpected mediation fixture path")
+		}
+		return readPinnedMediationCA(c)
+	}
 	out.Reset()
-	if err := runPreflight(t.Context(), cfg, func(context.Context, string) ([]byte, error) {
-		return goodNFT, nil
-	}, okElig, &out); err != nil {
+	if err := preflightWithMediationLoader(t.Context(), cfg, readNFT, okElig, loadFixtureCA, &out); err != nil {
 		t.Fatal(err)
 	}
 	var rep2 preflightReport
@@ -182,6 +184,20 @@ func TestIntakeBrokerPreflightHoldsSharedCILaneOldVersionAndChecksEligibility(t 
 	}
 	if !rep2.MediationCAVerified || !rep2.MediatedEgressVerified || !rep2.RegistrationEligible || !rep2.RuntimeEligible || rep2.GitHubServedRelease != protectedboot.PinnedRunnerRelease {
 		t.Fatalf("expected mediation + eligibility verified, got %+v", rep2)
+	}
+
+	wrongPin := cfg
+	wrongPin.Enrollment.MediationCASHA256 = strings.Repeat("0", 64)
+	out.Reset()
+	if err := preflightWithMediationLoader(t.Context(), wrongPin, readNFT, okElig, loadFixtureCA, &out); err != nil {
+		t.Fatal(err)
+	}
+	var unverified preflightReport
+	if err := json.Unmarshal(out.Bytes(), &unverified); err != nil {
+		t.Fatal(err)
+	}
+	if unverified.MediationCAVerified || !strings.Contains(strings.Join(unverified.HoldReasons, ","), "mediation_ca_unverified") {
+		t.Fatalf("mismatched mediation digest did not hold: %+v", unverified)
 	}
 
 	// Unaccepted runner release on GitHub -> holds explicitly!
@@ -195,9 +211,7 @@ func TestIntakeBrokerPreflightHoldsSharedCILaneOldVersionAndChecksEligibility(t 
 		}, demandrepair.ErrObservation
 	}
 	out.Reset()
-	if err := runPreflight(t.Context(), cfg, func(context.Context, string) ([]byte, error) {
-		return goodNFT, nil
-	}, badElig, &out); err != nil {
+	if err := preflightWithMediationLoader(t.Context(), cfg, readNFT, badElig, loadFixtureCA, &out); err != nil {
 		t.Fatal(err)
 	}
 	var rep3 preflightReport
@@ -211,9 +225,7 @@ func TestIntakeBrokerPreflightHoldsSharedCILaneOldVersionAndChecksEligibility(t 
 	// Mismatched ProxyListen vs NoDirectPathEgress MUST fail closed!
 	cfg.ProxyListen = "10.200.1.1:9444"
 	out.Reset()
-	if err := runPreflight(t.Context(), cfg, func(context.Context, string) ([]byte, error) {
-		return goodNFT, nil
-	}, okElig, &out); err != nil {
+	if err := preflightWithMediationLoader(t.Context(), cfg, readNFT, okElig, loadFixtureCA, &out); err != nil {
 		t.Fatal(err)
 	}
 	var rep4 preflightReport

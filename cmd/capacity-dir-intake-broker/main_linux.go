@@ -140,6 +140,11 @@ func loadMediationCAFromConfig(cfg configuration) (*dirintake.MediationCA, error
 		managedgarm.ValidateSupervisorFilePath(cfg.MediationCAKeyFile) != nil {
 		return nil, dirintake.ErrIntakeConflict
 	}
+	return readPinnedMediationCA(cfg)
+}
+
+// The caller must establish trusted supervisor paths before reading either file.
+func readPinnedMediationCA(cfg configuration) (*dirintake.MediationCA, error) {
 	certPEM, err := os.ReadFile(cfg.MediationCACertFile)
 	if err != nil || len(certPEM) == 0 || len(certPEM) > 16384 {
 		return nil, dirintake.ErrIntakeConflict
@@ -195,6 +200,10 @@ func defaultEligibilityCheck(ctx context.Context, cfg configuration) (demandrepa
 }
 
 func runPreflight(ctx context.Context, cfg configuration, nftReader dirintake.NFTTableReader, checkEligibility eligibilityChecker, out io.Writer) error {
+	return preflightWithMediationLoader(ctx, cfg, nftReader, checkEligibility, loadMediationCAFromConfig, out)
+}
+
+func preflightWithMediationLoader(ctx context.Context, cfg configuration, nftReader dirintake.NFTTableReader, checkEligibility eligibilityChecker, loadCA func(configuration) (*dirintake.MediationCA, error), out io.Writer) error {
 	report := preflightReport{
 		Status:              "observation_only",
 		EnableBroker:        cfg.EnableIntakeBroker,
@@ -224,7 +233,7 @@ func runPreflight(ctx context.Context, cfg configuration, nftReader dirintake.NF
 	if !validPrivateListen(cfg.AuthorityListen) || !validPrivateListen(cfg.ProxyListen) || cfg.AuthorityListen == cfg.ProxyListen {
 		report.HoldReasons = append(report.HoldReasons, "invalid_listener_addresses")
 	}
-	if _, err := loadMediationCAFromConfig(cfg); err != nil {
+	if _, err := loadCA(cfg); err != nil {
 		report.HoldReasons = append(report.HoldReasons, "mediation_ca_unverified")
 	} else {
 		report.MediationCAVerified = true
