@@ -48,12 +48,15 @@ EVIDENCE_OBSERVED = "disposable_installed_observed"
 EVIDENCE_VERIFICATION = "disposable_installed_outcome_verification"
 
 REQUIRED_INTAKE_FENCE_VERSION = "garm-native-dir-intake-fence/v1"
+REQUIRED_WORKFLOW_LANE = "controlled_test_lane"
+REQUIRED_PROTOCOL_PROFILE_PREFIX = "github-actions-jit-v2-v1/"
 REQUIRED_BINARIES = (
     "capacity-native-domain",
     "capacity-dir-custodian",
     "capacity-dir-fence",
     "capacity-dir-intake-broker",
     "capacity-tier1-writer",
+    "capacity-protected-boot",
 )
 
 REQUIRED_FAILURE_SCENARIOS = (
@@ -271,6 +274,12 @@ def preflight_host(manifest: AcceptanceManifest, host: HostSpec, runner: Runner)
         else:
             for reason in data.get("hold_reasons") or []:
                 holds.append(f"{host.name}:intake_broker:{reason}")
+            if data.get("mediated_egress_verified") is not True:
+                holds.append(f"{host.name}:intake_broker:mediated_egress_unproven")
+            if data.get("mediation_ca_verified") is not True:
+                holds.append(f"{host.name}:intake_broker:mediation_ca_unproven")
+            if data.get("workflow_lane") != REQUIRED_WORKFLOW_LANE:
+                holds.append(f"{host.name}:intake_broker:workflow_lane_not_controlled_test")
 
     return {
         "host": host.name,
@@ -349,6 +358,9 @@ def build_outcome_template(manifest: AcceptanceManifest) -> dict[str, Any]:
         "topology": topo,
         "environment": {
             "git_sha": "<40-char lowercase hex git commit SHA>",
+            "protocol_profile": "github-actions-jit-v2-v1/2.321.0",
+            "workflow_lane": REQUIRED_WORKFLOW_LANE,
+            "allowed_workflow_ids": [0],
             "binary_digests": {name: "<64-char lowercase hex sha256>" for name in REQUIRED_BINARIES},
             "host_a_platform": dict(host_platform_tpl),
             "host_b_platform": dict(host_platform_tpl),
@@ -418,6 +430,9 @@ def build_outcome_template(manifest: AcceptanceManifest) -> dict[str, Any]:
                 "fence_id": "<64-hex>",
                 "local_settlement_sha256": "<64-hex>",
                 "accepted_assignment_count": 1,
+                "completion_committed": True,
+                "mediated_egress_verified": True,
+                "mediation_ca_verified": True,
                 "closed_at": "<RFC3339 UTC>",
                 "observed_at": "<RFC3339 UTC>",
                 "expires_at": "<RFC3339 UTC>",
@@ -601,11 +616,28 @@ def verify_observed_outcome(
 
     # 2. Environment & supported platform versions
     env = evidence.get("environment")
+    allowed_wf_ids: list[int] = []
     if not isinstance(env, dict):
         fail("missing environment object")
     else:
         if not _is_hex40(env.get("git_sha")):
             fail("environment.git_sha must be a 40-char lowercase hex SHA")
+        prof = env.get("protocol_profile")
+        if not isinstance(prof, str) or not prof.startswith(REQUIRED_PROTOCOL_PROFILE_PREFIX) or len(prof) <= len(REQUIRED_PROTOCOL_PROFILE_PREFIX):
+            fail(f"environment.protocol_profile must start with {REQUIRED_PROTOCOL_PROFILE_PREFIX!r}")
+        if env.get("workflow_lane") != REQUIRED_WORKFLOW_LANE:
+            fail(f"environment.workflow_lane must be {REQUIRED_WORKFLOW_LANE!r} (arbitrary shared-CI workflows require listener/worker credential isolation)")
+        wf_raw = env.get("allowed_workflow_ids")
+        if not isinstance(wf_raw, list) or len(wf_raw) == 0:
+            fail("environment.allowed_workflow_ids must be a non-empty sorted list of positive workflow IDs")
+        else:
+            prev_wf = 0
+            for wf in wf_raw:
+                if not _is_strict_int(wf) or wf <= 0 or wf <= prev_wf:
+                    fail("environment.allowed_workflow_ids must contain strictly increasing positive integers")
+                    break
+                prev_wf = wf
+                allowed_wf_ids.append(wf)
         digests = env.get("binary_digests")
         if not isinstance(digests, dict):
             fail("environment.binary_digests must be an object")
@@ -772,6 +804,8 @@ def verify_observed_outcome(
                     fail(f"turnover.a_job.{numf} must be a positive integer")
             if a_runner_id and a_job.get("runner_id") != a_runner_id:
                 fail("turnover.a_job.runner_id does not match a_active.runner_id")
+            if allowed_wf_ids and _is_strict_int(a_job.get("workflow_id")) and a_job["workflow_id"] not in allowed_wf_ids:
+                fail("turnover.a_job.workflow_id is not in environment.allowed_workflow_ids (controlled_test_lane violation)")
             if a_job.get("status") != "completed":
                 fail("turnover.a_job.status must be 'completed'")
             assigned_at = _parse_ts(a_job.get("assigned_at"))
@@ -795,6 +829,12 @@ def verify_observed_outcome(
                 fail("turnover.a_intake_fence.broker_state must be 'settled'")
             if not _eq_int(a_fence, "accepted_assignment_count", 1):
                 fail("turnover.a_intake_fence.accepted_assignment_count must be 1")
+            if a_fence.get("completion_committed") is not True:
+                fail("turnover.a_intake_fence.completion_committed must be true")
+            if a_fence.get("mediated_egress_verified") is not True:
+                fail("turnover.a_intake_fence.mediated_egress_verified must be true")
+            if a_fence.get("mediation_ca_verified") is not True:
+                fail("turnover.a_intake_fence.mediation_ca_verified must be true")
             if a_orig and a_fence.get("original_sha256") != a_orig:
                 fail("turnover.a_intake_fence.original_sha256 does not match a_active.original_sha256")
             if a_alloc and a_fence.get("allocation_sha256") != a_alloc:

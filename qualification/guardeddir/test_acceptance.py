@@ -85,6 +85,9 @@ def sample_valid_observed_outcome(manifest: run_acceptance.AcceptanceManifest, b
         "topology": topo,
         "environment": {
             "git_sha": "a" * 40,
+            "protocol_profile": "github-actions-jit-v2-v1/2.321.0",
+            "workflow_lane": run_acceptance.REQUIRED_WORKFLOW_LANE,
+            "allowed_workflow_ids": [88001, 88002],
             "binary_digests": {b: _hex64(str(i + 1)) for i, b in enumerate(run_acceptance.REQUIRED_BINARIES)},
             "host_a_platform": dict(plat),
             "host_b_platform": dict(plat),
@@ -154,6 +157,9 @@ def sample_valid_observed_outcome(manifest: run_acceptance.AcceptanceManifest, b
                 "fence_id": _hex64("5"),
                 "local_settlement_sha256": _hex64("6"),
                 "accepted_assignment_count": 1,
+                "completion_committed": True,
+                "mediated_egress_verified": True,
+                "mediation_ca_verified": True,
                 "closed_at": ts(65),
                 "observed_at": ts(66),
                 "expires_at": ts(76),
@@ -298,6 +304,14 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
                 return 0, json.dumps({"status": "observation_only"}), ""
             if "--check-dir-owner-config" in argv:
                 return 0, json.dumps({"status": "ready_for_disposable_dir_owner", "hold_reasons": []}), ""
+            if "preflight" in argv and "intake-broker" in argv[0]:
+                return 0, json.dumps({
+                    "status": "ready",
+                    "hold_reasons": [],
+                    "workflow_lane": run_acceptance.REQUIRED_WORKFLOW_LANE,
+                    "mediated_egress_verified": True,
+                    "mediation_ca_verified": True,
+                }), ""
             if "preflight" in argv:
                 return 0, json.dumps({"status": "ready", "hold_reasons": []}), ""
             if "status" in argv:
@@ -449,6 +463,31 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
                 "bool_spoofing_unauthorized_writes_rejected",
                 lambda d: d["failure_cases"]["lost_ack"].__setitem__("unauthorized_physical_writes", False),
                 "unauthorized_physical_writes must be 0",
+            ),
+            (
+                "shared_ci_workflow_lane_rejected",
+                lambda d: d["environment"].__setitem__("workflow_lane", "shared_ci_arbitrary_workflows"),
+                "environment.workflow_lane must be",
+            ),
+            (
+                "disallowed_workflow_id_rejected",
+                lambda d: d["environment"].__setitem__("allowed_workflow_ids", [11111]),
+                "not in environment.allowed_workflow_ids",
+            ),
+            (
+                "unverified_mediated_egress_rejected",
+                lambda d: d["turnover"]["a_intake_fence"].__setitem__("mediated_egress_verified", False),
+                "mediated_egress_verified must be true",
+            ),
+            (
+                "unverified_mediation_ca_rejected",
+                lambda d: d["turnover"]["a_intake_fence"].__setitem__("mediation_ca_verified", False),
+                "mediation_ca_verified must be true",
+            ),
+            (
+                "uncommitted_completion_rejected",
+                lambda d: d["turnover"]["a_intake_fence"].__setitem__("completion_committed", False),
+                "completion_committed must be true",
             ),
         ]
 

@@ -2,7 +2,9 @@
   "enable_intake_broker": false,
   "mediated_egress_enforced": false,
   "authority_listen": "127.0.0.1:9447",
-  "proxy_listen": "127.0.0.1:9448",
+  "proxy_listen": "10.200.1.1:9448",
+  "mediation_ca_cert_file": "/etc/garm-dir-intake-broker/broker-control-plane-ca.pem",
+  "mediation_ca_key_file": "/etc/garm-dir-intake-broker/broker-control-plane-ca.key",
   "state_directory": "/var/lib/garm-dir-intake-broker/state",
   "anchor_journal": "/var/lib/garm-dir-intake-broker/anchor/intake.db",
   "anchor_binding": {
@@ -28,10 +30,26 @@
     },
     "runner_id": 0,
     "runner_name": "<EXACT-ORIGINAL-RUNNER-NAME>",
+    "protocol_profile": "github-actions-jit-v2-v1/2.321.0",
+    "workflow_lane": "controlled_test_lane",
+    "allowed_workflow_ids": [
+      0
+    ],
     "allowed_upstream_hosts": [
       "broker.actions.githubusercontent.com",
+      "pipelines.actions.githubusercontent.com",
+      "vstoken.actions.githubusercontent.com",
+      "results-receiver.actions.githubusercontent.com",
       "*.actions.githubusercontent.com"
     ],
+    "mediation_ca_sha256": "<64-HEX-PER-RUNNER-NAME-CONSTRAINED-CA-SHA256>",
+    "no_direct_path_egress": {
+      "table_name": "garm_dir_egress_a",
+      "guest_interface": "veth_dir_a",
+      "guest_ip": "10.200.1.2",
+      "host_transit_ip": "10.200.1.1",
+      "broker_port": 9448
+    },
     "require_local_settlement": true,
     "initial_head": {
       "epoch": 1,

@@ -1,0 +1,41 @@
+# Enforceable host-side no-direct-path nftables policy template for one
+# guarded Incus dir runner guest (controlled_test_lane).
+#
+# Matches dirintake.CompileNoDirectPathNFTables() and is verified read-only by
+# `capacity-dir-intake-broker preflight` and `serve` via
+# `nft -j list table inet <TABLE_NAME>`.
+#
+# Invariant:
+#   - host_input: permits ONLY TCP from GUEST_IP on GUEST_IFACE to
+#     HOST_TRANSIT_IP:BROKER_PORT; drops all other host input from GUEST_IFACE.
+#   - host_output: permits ONLY established/related return traffic from
+#     HOST_TRANSIT_IP:BROKER_PORT to GUEST_IP; drops all other host output.
+#   - transit (forward): drops ALL forwarded traffic from or to GUEST_IFACE
+#     (zero direct TCP/UDP 443 or any other direct path to GitHub or internet).
+#
+# Replace placeholders before loading with `nft -f`:
+#   garm_dir_egress_a  -> table_name
+#   veth_dir_a         -> guest_interface
+#   10.200.1.2         -> guest_ip
+#   10.200.1.1         -> host_transit_ip
+#   9448               -> broker_port
+
+table inet garm_dir_egress_a {
+	chain host_input {
+		type filter hook input priority -320; policy accept;
+		iifname "veth_dir_a" meta nfproto ipv4 ip saddr 10.200.1.2 ip daddr 10.200.1.1 tcp dport 9448 accept
+		iifname "veth_dir_a" drop
+	}
+
+	chain host_output {
+		type filter hook output priority -160; policy accept;
+		oifname "veth_dir_a" meta nfproto ipv4 ip saddr 10.200.1.1 ip daddr 10.200.1.2 tcp sport 9448 ct state { established, related } accept
+		oifname "veth_dir_a" drop
+	}
+
+	chain transit {
+		type filter hook forward priority -320; policy accept;
+		iifname "veth_dir_a" drop
+		oifname "veth_dir_a" drop
+	}
+}
