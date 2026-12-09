@@ -23,7 +23,18 @@ import (
 const (
 	RouteCloseAndSettle = "/v1/intake/close-and-settle"
 	RouteVerifyClosed   = "/v1/intake/verify-closed"
+	RouteCommission     = "/v1/intake/commission"
+	RouteReadCommission = "/v1/intake/read-commission"
 )
+
+// AuthorityRoles defines pinned mTLS 1.3 client SPKI identities for the intake
+// authority service. CommissionerSPKI (optional; defaults to OwnerSPKI when
+// empty) authorizes pre-START stock CREATE broker commissioning.
+type AuthorityRoles struct {
+	OwnerSPKI        string
+	ReaderSPKI       string
+	CommissionerSPKI string
+}
 
 type AuthorityRequest struct {
 	Target                admission.GuardedDirDrainTarget `json:"target"`
@@ -75,17 +86,33 @@ func validAuthorityAddr(address string) bool {
 // over mTLS 1.3 with distinct pinned owner (close-and-settle + verify) and
 // writer/reader (verify-only) client SPKI identities.
 func NewAuthorityServer(address string, conf *tls.Config, backend AuthorityBackend, ownerSPKI, readerSPKI string) (*http.Server, error) {
+	return NewAuthorityServerWithRoles(address, conf, backend, AuthorityRoles{
+		OwnerSPKI:        ownerSPKI,
+		ReaderSPKI:       readerSPKI,
+		CommissionerSPKI: ownerSPKI,
+	})
+}
+
+// NewAuthorityServerWithRoles exposes the intake authority with an optional
+// dedicated writer/commissioner SPKI identity for stock CREATE commissioning.
+func NewAuthorityServerWithRoles(address string, conf *tls.Config, backend AuthorityBackend, roles AuthorityRoles) (*http.Server, error) {
 	pinned, own := exactTLS(conf)
+	ownerSPKI := roles.OwnerSPKI
+	readerSPKI := roles.ReaderSPKI
+	commSPKI := roles.CommissionerSPKI
+	if commSPKI == "" {
+		commSPKI = ownerSPKI
+	}
 	if !validAuthorityAddr(address) || pinned == nil || backend == nil ||
-		!validHex32(ownerSPKI) || !validHex32(readerSPKI) ||
-		own == ownerSPKI || own == readerSPKI || ownerSPKI == readerSPKI {
+		!validHex32(ownerSPKI) || !validHex32(readerSPKI) || !validHex32(commSPKI) ||
+		own == ownerSPKI || own == readerSPKI || own == commSPKI || ownerSPKI == readerSPKI {
 		return nil, ErrIntakeAuthorityUnavailable
 	}
 	pinned.ClientCAs = pinned.RootCAs
 	pinned.ClientAuth = tls.RequireAndVerifyClientCert
 	pinned.VerifyConnection = func(state tls.ConnectionState) error {
 		key := verifiedPeerKey(&state)
-		if key == ownerSPKI || key == readerSPKI {
+		if key == ownerSPKI || key == readerSPKI || key == commSPKI {
 			return nil
 		}
 		return ErrIntakeAuthorityUnavailable
@@ -112,6 +139,50 @@ func NewAuthorityServer(address string, conf *tls.Config, backend AuthorityBacke
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		peer := verifiedPeerKey(r.TLS)
+
+		// Handle stock CREATE broker commissioning & readback routes.
+		if r.URL.Path == RouteCommission || r.URL.Path == RouteReadCommission {
+			comm, ok := backend.(BrokerCommissioner)
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			var creq CommissionRequest
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.DisallowUnknownFields()
+			if dec.Decode(&creq) != nil || dec.Decode(new(any)) != io.EOF || !creq.Valid() {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			var rcpt CommissionReceipt
+			if r.URL.Path == RouteCommission {
+				if peer != commSPKI {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				rcpt, err = comm.Commission(r.Context(), creq)
+			} else {
+				if peer != commSPKI && peer != ownerSPKI && peer != readerSPKI {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				rcpt, err = comm.ReadCommission(r.Context(), creq)
+			}
+			if err != nil || r.Context().Err() != nil {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			out, err := json.Marshal(rcpt)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(out)
+			return
+		}
+
 		var req AuthorityRequest
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.DisallowUnknownFields()
@@ -119,7 +190,6 @@ func NewAuthorityServer(address string, conf *tls.Config, backend AuthorityBacke
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		peer := verifiedPeerKey(r.TLS)
 		var resp DirIntakeFenceEnvelope
 		switch r.URL.Path {
 		case RouteCloseAndSettle:
@@ -242,3 +312,51 @@ func (c *AuthorityClient) CloseAndSettle(ctx context.Context, target admission.G
 func (c *AuthorityClient) VerifyClosed(ctx context.Context, target admission.GuardedDirDrainTarget, localSettlementSHA string) (VerifiedFence, error) {
 	return c.call(ctx, RouteVerifyClosed, target, localSettlementSHA)
 }
+
+func (c *AuthorityClient) callCommission(ctx context.Context, route string, creq CommissionRequest) (CommissionReceipt, error) {
+	if c == nil || c.http == nil || ctx == nil || ctx.Err() != nil || !creq.Valid() {
+		return CommissionReceipt{}, ErrIntakeAuthorityUnavailable
+	}
+	reqBody, err := json.Marshal(creq)
+	if err != nil || len(reqBody) > maxFenceBodyBytes {
+		return CommissionReceipt{}, ErrIntakeAuthorityUnavailable
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint+route, bytes.NewReader(reqBody))
+	if err != nil {
+		return CommissionReceipt{}, ErrIntakeAuthorityUnavailable
+	}
+	req.GetBody = nil
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return CommissionReceipt{}, ErrIntakeAuthorityUnavailable
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "application/json" {
+		return CommissionReceipt{}, ErrIntakeConflict
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxFenceBodyBytes+1))
+	if err != nil || len(raw) > maxFenceBodyBytes || ctx.Err() != nil {
+		return CommissionReceipt{}, ErrIntakeAuthorityUnavailable
+	}
+	var rcpt CommissionReceipt
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&rcpt) != nil || dec.Decode(new(any)) != io.EOF {
+		return CommissionReceipt{}, ErrIntakeConflict
+	}
+	if err := VerifyCommissionReceipt(rcpt, c.pubKey, creq); err != nil {
+		return CommissionReceipt{}, err
+	}
+	return rcpt, nil
+}
+
+func (c *AuthorityClient) Commission(ctx context.Context, creq CommissionRequest) (CommissionReceipt, error) {
+	return c.callCommission(ctx, RouteCommission, creq)
+}
+
+func (c *AuthorityClient) ReadCommission(ctx context.Context, creq CommissionRequest) (CommissionReceipt, error) {
+	return c.callCommission(ctx, RouteReadCommission, creq)
+}
+
+var _ BrokerCommissioner = (*AuthorityClient)(nil)

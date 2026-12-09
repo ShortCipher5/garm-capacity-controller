@@ -151,14 +151,16 @@ func TestIntakeBrokerPreflightHoldsSharedCILaneOldVersionAndChecksEligibility(t 
 		},
 	}
 
-	// Eligible GitHub check -> MediationCAVerified, MediatedEgressVerified, RegistrationEligible, RuntimeEligible all true!
+	// Eligible GitHub check -> MediationCAVerified, MediatedEgressVerified, RegistrationEligible, RuntimeEligible, InventoryComplete all true, LiveAssignmentCertified always false!
 	okElig := func(context.Context, configuration) (demandrepair.RunnerEligibilityReport, error) {
 		return demandrepair.RunnerEligibilityReport{
-			RepositoryID:         30,
-			GitHubServedRelease:  protectedboot.PinnedRunnerRelease,
-			RegistrationEligible: true,
-			RuntimeEligible:      true,
-			ActiveWorkflowIDs:    []int64{40},
+			RepositoryID:            30,
+			GitHubServedRelease:     protectedboot.PinnedRunnerRelease,
+			RegistrationEligible:    true,
+			RuntimeEligible:         true,
+			InventoryComplete:       true,
+			LiveAssignmentCertified: false,
+			ActiveWorkflowIDs:       []int64{40},
 		}, nil
 	}
 	readNFT := func(context.Context, string) ([]byte, error) { return goodNFT, nil }
@@ -182,8 +184,23 @@ func TestIntakeBrokerPreflightHoldsSharedCILaneOldVersionAndChecksEligibility(t 
 	if err := json.Unmarshal(out.Bytes(), &rep2); err != nil {
 		t.Fatal(err)
 	}
-	if !rep2.MediationCAVerified || !rep2.MediatedEgressVerified || !rep2.RegistrationEligible || !rep2.RuntimeEligible || rep2.GitHubServedRelease != protectedboot.PinnedRunnerRelease {
-		t.Fatalf("expected mediation + eligibility verified, got %+v", rep2)
+	if !rep2.MediationCAVerified || !rep2.MediatedEgressVerified || !rep2.RegistrationEligible || !rep2.RuntimeEligible || !rep2.InventoryComplete || rep2.LiveAssignmentCertified || rep2.GitHubServedRelease != protectedboot.PinnedRunnerRelease {
+		t.Fatalf("expected mediation + eligibility verified with LiveAssignmentCertified=false, got %+v", rep2)
+	}
+
+	// Requiring continuity without continuity_signing_seed_file MUST hold explicitly!
+	contMissing := cfg
+	contMissing.Enrollment.RequireContinuity = true
+	out.Reset()
+	if err := preflightWithMediationLoader(t.Context(), contMissing, readNFT, okElig, loadFixtureCA, &out); err != nil {
+		t.Fatal(err)
+	}
+	var repCont preflightReport
+	if err := json.Unmarshal(out.Bytes(), &repCont); err != nil {
+		t.Fatal(err)
+	}
+	if !repCont.ContinuityRequired || !strings.Contains(strings.Join(repCont.HoldReasons, ","), "continuity_signing_seed_unconfigured") {
+		t.Fatalf("missing continuity signing seed did not hold: %+v", repCont)
 	}
 
 	wrongPin := cfg

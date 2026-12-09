@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -35,31 +36,36 @@ import (
 )
 
 const (
-	BrokerStateOpen          = "open"
-	BrokerStateSealing       = "sealing"
-	BrokerStateSealed        = "sealed"
-	BrokerStateSettled       = "settled"
-	BrokerStateAmbiguousHeld = "ambiguous_held"
-	BrokerStateConflictHeld  = "conflict_held"
+	BrokerStateUncommissioned = "uncommissioned"
+	BrokerStateOpen           = "open"
+	BrokerStateSealing        = "sealing"
+	BrokerStateSealed         = "sealed"
+	BrokerStateSettling       = "settling"
+	BrokerStateSettled        = "settled"
+	BrokerStateAmbiguousHeld  = "ambiguous_held"
+	BrokerStateConflictHeld   = "conflict_held"
 
 	// PinnedRunnerProtocolProfile is the reviewed stock actions/runner protocol
 	// profile supported by this host-side mediating intake broker (v2.338.2).
 	PinnedRunnerProtocolProfile = protectedboot.PinnedRunnerProtocolProfile
 
-	maxBrokerStateBytes   = 65536
+	maxBrokerStateBytes   = 131072
 	maxUpstreamRespBytes  = 4 << 20
 	maxBrokerRequestBytes = 4 << 20
 )
 
 // BrokerEnrollment immutably binds one host-side mediating intake broker to a
-// single original guarded-dir allocation, numeric GitHub runner ID, pinned
-// runner release + archive digest + protocol profile, controlled workflow lane,
-// and independent monotonic writeranchor head.
+// single original guarded-dir allocation, numeric GitHub runner ID (static or
+// bound once via stock CREATE commissioning before START), pinned runner
+// release + archive digest + protocol profile, controlled workflow lane,
+// continuous egress enforcement policy, and independent monotonic writeranchor head.
 type BrokerEnrollment struct {
 	Allocation             nativeidentity.DirAllocation        `json:"allocation"`
 	Paths                  remotedisktelemetry.GuardedDirPaths `json:"paths"`
 	RunnerID               int64                               `json:"runner_id"`
 	RunnerName             string                              `json:"runner_name"`
+	AllowDynamicCommission bool                                `json:"allow_dynamic_commission,omitempty"`
+	ProxyURL               string                              `json:"proxy_url,omitempty"`
 	RunnerRelease          string                              `json:"runner_release"`
 	RunnerArch             string                              `json:"runner_arch"`
 	RunnerArchiveSHA256    string                              `json:"runner_archive_sha256"`
@@ -69,6 +75,7 @@ type BrokerEnrollment struct {
 	AllowedUpstreamHosts   []string                            `json:"allowed_upstream_hosts"`
 	MediationCASHA256      string                              `json:"mediation_ca_sha256,omitempty"`
 	NoDirectPathEgress     *MediatedEgressSpec                 `json:"no_direct_path_egress,omitempty"`
+	RequireContinuity      bool                                `json:"require_continuity,omitempty"`
 	RequireLocalSettlement bool                                `json:"require_local_settlement"`
 	InitialHead            writeranchor.Head                   `json:"initial_head"`
 }
@@ -101,10 +108,27 @@ func (e BrokerEnrollment) Validate() error {
 		return protectedboot.ErrUnapprovedRunnerRelease
 	}
 	if !e.Allocation.Valid() || !e.Allocation.Staged() || e.Paths.Digest() == "" ||
-		e.RunnerID <= 0 || e.RunnerName == "" || len(e.RunnerName) > 128 ||
 		len(e.AllowedUpstreamHosts) == 0 ||
 		e.InitialHead.Epoch == 0 || !validHex32(e.InitialHead.CheckpointSHA256) {
 		return ErrIntakeConflict
+	}
+	if e.AllowDynamicCommission {
+		if (e.RunnerID == 0) != (e.RunnerName == "") || e.RunnerID < 0 || len(e.RunnerName) > 128 {
+			return ErrIntakeConflict
+		}
+		if e.MediationCASHA256 == "" || (e.ProxyURL == "" && e.NoDirectPathEgress == nil) {
+			return ErrIntakeConflict
+		}
+	} else {
+		if e.RunnerID <= 0 || e.RunnerName == "" || len(e.RunnerName) > 128 {
+			return ErrIntakeConflict
+		}
+	}
+	if e.ProxyURL != "" {
+		u, err := url.Parse(e.ProxyURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return ErrIntakeConflict
+		}
 	}
 	for _, host := range e.AllowedUpstreamHosts {
 		if !protectedboot.AllowedControlPlaneHost(host) {
@@ -117,7 +141,20 @@ func (e BrokerEnrollment) Validate() error {
 	if e.NoDirectPathEgress != nil && !e.NoDirectPathEgress.Valid() {
 		return ErrIntakeConflict
 	}
+	if e.RequireContinuity && e.NoDirectPathEgress == nil {
+		return ErrIntakeConflict
+	}
 	return nil
+}
+
+func (e BrokerEnrollment) resolvedProxyURL() string {
+	if e.ProxyURL != "" {
+		return e.ProxyURL
+	}
+	if e.NoDirectPathEgress != nil {
+		return "http://" + net.JoinHostPort(e.NoDirectPathEgress.HostTransitIP, strconv.Itoa(int(e.NoDirectPathEgress.BrokerPort)))
+	}
+	return ""
 }
 
 func (e BrokerEnrollment) Valid() bool {
@@ -183,11 +220,12 @@ type AcceptedAssignment struct {
 
 // SettledRecord is the immutable terminal intake-closure record persisted once
 // intake is sealed, every accepted assignment is accounted for and verified
-// completed, local guest settlement corroborates exit, and the independent
-// writeranchor advances.
+// completed, local guest settlement corroborates exit, continuous egress
+// enforcement is proven, and the independent writeranchor advances.
 type SettledRecord struct {
 	Target                admission.GuardedDirDrainTarget `json:"target"`
 	LocalSettlementSHA256 string                          `json:"local_settlement_sha256,omitempty"`
+	ContinuityDigest      string                          `json:"continuity_digest,omitempty"`
 	AcceptedDigest        string                          `json:"accepted_digest"`
 	CloseEpoch            string                          `json:"close_epoch"`
 	FenceID               string                          `json:"fence_id"`
@@ -196,15 +234,28 @@ type SettledRecord struct {
 }
 
 type brokerJournalState struct {
-	Enrollment BrokerEnrollment     `json:"enrollment"`
-	State      string               `json:"state"`
-	InFlight   *InFlightIntake      `json:"in_flight,omitempty"`
-	Accepted   []AcceptedAssignment `json:"accepted,omitempty"`
-	Settled    *SettledRecord       `json:"settled,omitempty"`
+	Enrollment           BrokerEnrollment     `json:"enrollment"`
+	State                string               `json:"state"`
+	BoundRunnerID        int64                `json:"bound_runner_id,omitempty"`
+	BoundRunnerName      string               `json:"bound_runner_name,omitempty"`
+	Commissioned         *CommissionReceipt   `json:"commissioned,omitempty"`
+	OpenedCount          uint64               `json:"opened_count,omitempty"`
+	ContinuityLeaseID    string               `json:"continuity_lease_id,omitempty"`
+	ContinuityStartedAt  time.Time            `json:"continuity_started_at,omitempty"`
+	ContinuityBroken     bool                 `json:"continuity_broken,omitempty"`
+	InFlight             *InFlightIntake      `json:"in_flight,omitempty"`
+	Accepted             []AcceptedAssignment `json:"accepted,omitempty"`
+	PendingSettlement    *SettledRecord       `json:"pending_settlement,omitempty"`
+	PendingSettlementSig string               `json:"pending_settlement_sig,omitempty"`
+	Settled              *SettledRecord       `json:"settled,omitempty"`
 }
 
 func cloneBrokerState(st brokerJournalState) brokerJournalState {
 	cp := st
+	if st.Commissioned != nil {
+		c := *st.Commissioned
+		cp.Commissioned = &c
+	}
 	if st.InFlight != nil {
 		inf := *st.InFlight
 		cp.InFlight = &inf
@@ -213,11 +264,80 @@ func cloneBrokerState(st brokerJournalState) brokerJournalState {
 		cp.Accepted = make([]AcceptedAssignment, len(st.Accepted))
 		copy(cp.Accepted, st.Accepted)
 	}
+	if st.PendingSettlement != nil {
+		ps := *st.PendingSettlement
+		cp.PendingSettlement = &ps
+	}
 	if st.Settled != nil {
 		set := *st.Settled
 		cp.Settled = &set
 	}
 	return cp
+}
+
+func boundRunnerFromState(st brokerJournalState) (int64, string) {
+	if st.BoundRunnerID > 0 && st.BoundRunnerName != "" {
+		return st.BoundRunnerID, st.BoundRunnerName
+	}
+	return st.Enrollment.RunnerID, st.Enrollment.RunnerName
+}
+
+func pendingSettlementCanonicalBytes(rec SettledRecord) ([]byte, error) {
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte("garm-dir-intake-pending-settlement/v1\x00"), raw...), nil
+}
+
+func signPendingSettlement(rec SettledRecord, signer ed25519.PrivateKey) (string, error) {
+	if len(signer) != ed25519.PrivateKeySize {
+		return "", ErrIntakeConflict
+	}
+	msg, err := pendingSettlementCanonicalBytes(rec)
+	if err != nil {
+		return "", ErrIntakeConflict
+	}
+	return hex.EncodeToString(ed25519.Sign(signer, msg)), nil
+}
+
+func verifyPendingSettlement(rec SettledRecord, sigHex string, pub ed25519.PublicKey, initialHead writeranchor.Head, requireContinuity bool) error {
+	if len(pub) != ed25519.PublicKeySize || !validDrainTarget(rec.Target) ||
+		!validHex32(rec.AcceptedDigest) || !validHex32(rec.CloseEpoch) ||
+		!validHex32(rec.FenceID) || rec.ClosedAt.IsZero() {
+		return ErrIntakeConflict
+	}
+	if requireContinuity && !validHex32(rec.ContinuityDigest) {
+		return ErrIntakeConflict
+	}
+	// Recompute deterministic CloseEpoch, FenceID, and SettledHead to prevent any tampering.
+	closeEpochSum := sha256.Sum256(append([]byte("garm-dir-intake-close-epoch/v1\x00"),
+		[]byte(initialHead.CheckpointSHA256+"\x00"+rec.Target.Original.Digest()+"\x00"+rec.AcceptedDigest)...))
+	if hex.EncodeToString(closeEpochSum[:]) != rec.CloseEpoch {
+		return ErrIntakeConflict
+	}
+	wantFence, err := DeterministicFenceID(rec.Target, rec.CloseEpoch)
+	if err != nil || wantFence != rec.FenceID {
+		return ErrIntakeConflict
+	}
+	nextCheckpointSum := sha256.Sum256(append([]byte("garm-dir-intake-settled-head/v1\x00"),
+		[]byte(initialHead.CheckpointSHA256+"\x00"+rec.FenceID+"\x00"+rec.AcceptedDigest)...))
+	wantHead := writeranchor.Head{
+		Epoch:            initialHead.Epoch + 1,
+		CheckpointSHA256: hex.EncodeToString(nextCheckpointSum[:]),
+	}
+	if rec.SettledHead != wantHead {
+		return ErrIntakeConflict
+	}
+	sig, err := hex.DecodeString(sigHex)
+	if err != nil || len(sig) != ed25519.SignatureSize || hex.EncodeToString(sig) != sigHex {
+		return ErrIntakeConflict
+	}
+	msg, err := pendingSettlementCanonicalBytes(rec)
+	if err != nil || !ed25519.Verify(pub, msg, sig) {
+		return ErrIntakeConflict
+	}
+	return nil
 }
 
 // JobCompletionVerifier independently confirms via authenticated GitHub
@@ -228,26 +348,31 @@ type JobCompletionVerifier func(ctx context.Context, target admission.GuardedDir
 
 // BrokerConfig configures a live host-side mediating intake broker.
 type BrokerConfig struct {
-	Enrollment      BrokerEnrollment
-	StateDir        string
-	AnchorPath      string
-	AnchorBinding   writeranchor.Binding
-	PinnedHead      writeranchor.Head
-	Signer          ed25519.PrivateKey
-	MediationCA     *MediationCA
-	Upstream        http.RoundTripper
-	UpstreamBaseURL string // optional override for testing or fixed local upstream gateway
-	VerifyJob       JobCompletionVerifier
-	LocalObserver   LocalSettlementObserver
-	SignatureWindow time.Duration
+	Enrollment          BrokerEnrollment
+	StateDir            string
+	AnchorPath          string
+	AnchorBinding       writeranchor.Binding
+	PinnedHead          writeranchor.Head
+	Signer              ed25519.PrivateKey
+	MediationCA         *MediationCA
+	Upstream            http.RoundTripper
+	UpstreamBaseURL     string // optional override for testing or fixed local upstream gateway
+	VerifyJob           JobCompletionVerifier
+	LocalObserver       LocalSettlementObserver
+	Continuity          ContinuityProvider
+	ContinuityBind      func(runnerID int64, runnerName string) error
+	ContinuityPublicKey ed25519.PublicKey
+	SignatureWindow     time.Duration
 
-	// test-only persistence override; nil defaults to writeBrokerState.
-	writeState func(*os.File, brokerJournalState) error
+	// test-only persistence & crash-injection hooks; nil in production.
+	writeState          func(*os.File, brokerJournalState) error
+	afterPendingPersist func() error
+	afterAnchorCommit   func() error
 }
 
-// Broker implements AuthorityBackend by mediating stock GitHub Actions JIT
-// runner control-plane traffic (CreateSession, GetMessage, AcquireJob,
-// CompleteJob) through a single serialized, durable, fail-closed boundary.
+// Broker implements AuthorityBackend and BrokerCommissioner by mediating stock
+// GitHub Actions JIT runner control-plane traffic (CreateSession, GetMessage,
+// AcquireJob, CompleteJob) through a single serialized, durable, fail-closed boundary.
 //
 // Security boundary:
 //   - Restricts HTTP CONNECT and HTTP mediation strictly to pinned GitHub
@@ -256,6 +381,9 @@ type BrokerConfig struct {
 //   - Requires a narrowly scoped, Name-Constrained per-runner MediationCA for
 //     HTTP CONNECT TLS termination (never a blind TCP proxy, never modifies
 //     system/production TLS stores).
+//   - Requires continuous host-side no-direct-path enforcement across the full
+//     runner lifetime when RequireContinuity is enabled; any loss, recreation,
+//     gap, or active broker restart permanently holds settlement.
 //   - Seals intake durably BEFORE certifying settlement: any new intake request
 //     after sealing is rejected locally (403) without contacting GitHub.
 //   - Waits for at most one already-in-flight upstream intake call: if a
@@ -265,8 +393,9 @@ type BrokerConfig struct {
 //     BrokerStateAmbiguousHeld.
 //   - Requires exact completion identity (no single-assignment fallback),
 //     successful durable disk commit, independent authenticated GitHub
-//     confirmation, and protected guest terminal state corroboration before
-//     issuing a receipt.
+//     confirmation, protected guest terminal state corroboration, and crash-safe
+//     two-phase settlement against the independent writeranchor before issuing
+//     a receipt.
 type Broker struct {
 	cfg         BrokerConfig
 	dir         *os.File
@@ -305,9 +434,15 @@ func ProvisionBroker(ctx context.Context, stateDir, anchorPath string, binding w
 	if err := writeranchor.Initialize(ctx, anchorPath, binding, enrollment.InitialHead); err != nil {
 		return zero, ErrIntakeConflict
 	}
+	initState := BrokerStateOpen
+	if enrollment.AllowDynamicCommission && enrollment.RunnerID == 0 {
+		initState = BrokerStateUncommissioned
+	}
 	initial := brokerJournalState{
-		Enrollment: enrollment,
-		State:      BrokerStateOpen,
+		Enrollment:      enrollment,
+		State:           initState,
+		BoundRunnerID:   enrollment.RunnerID,
+		BoundRunnerName: enrollment.RunnerName,
 	}
 	if err := writeBrokerState(dir, initial); err != nil {
 		return zero, err
@@ -339,21 +474,36 @@ func PreflightBroker(ctx context.Context, stateDir, anchorPath string, binding w
 	if err != nil {
 		return "", writeranchor.Head{}, err
 	}
-	if st.InFlight != nil {
+	if st.InFlight != nil || st.ContinuityBroken {
 		return BrokerStateAmbiguousHeld, pub, ErrIntakeConflict
 	}
-	if st.State == BrokerStateSettled && (st.Settled == nil || st.Settled.SettledHead != pub) {
-		return st.State, pub, ErrIntakeConflict
-	}
-	if st.State != BrokerStateSettled && st.Enrollment.InitialHead != pub {
-		return st.State, pub, ErrIntakeConflict
+	switch st.State {
+	case BrokerStateSettled:
+		if st.Settled == nil || st.Settled.SettledHead != pub {
+			return st.State, pub, ErrIntakeConflict
+		}
+	case BrokerStateSettling:
+		if st.PendingSettlement == nil || (pub != st.Enrollment.InitialHead && pub != st.PendingSettlement.SettledHead) {
+			return st.State, pub, ErrIntakeConflict
+		}
+	default:
+		if st.Enrollment.InitialHead != pub {
+			return st.State, pub, ErrIntakeConflict
+		}
 	}
 	return st.State, pub, nil
 }
 
-// OpenBroker opens an already-provisioned mediating intake broker. If a prior
-// run crashed while an upstream intake request was in flight (InFlight != nil),
-// OpenBroker immediately and permanently locks the state to BrokerStateAmbiguousHeld.
+// OpenBroker opens an already-provisioned mediating intake broker.
+//   - If a prior run crashed while an upstream intake request was in flight
+//     (InFlight != nil), OpenBroker permanently locks BrokerStateAmbiguousHeld.
+//   - If RequireContinuity is enabled and the broker restarts while active
+//     (open/sealing/sealed after initial open), OpenBroker permanently latches
+//     ContinuityBroken and BrokerStateAmbiguousHeld.
+//   - If a prior run crashed during two-phase settlement (BrokerStateSettling),
+//     OpenBroker verifies the authenticated PendingSettlement against the
+//     independent writeranchor head and deterministically promotes to SETTLED
+//     when the anchor already advanced, without resetting the anchor.
 func OpenBroker(ctx context.Context, cfg BrokerConfig) (*Broker, error) {
 	if ctx == nil || ctx.Err() != nil ||
 		len(cfg.Signer) != ed25519.PrivateKeySize || cfg.VerifyJob == nil ||
@@ -366,6 +516,12 @@ func OpenBroker(ctx context.Context, cfg BrokerConfig) (*Broker, error) {
 	if cfg.Enrollment.MediationCASHA256 != "" {
 		if cfg.MediationCA == nil || cfg.MediationCA.SHA256() != cfg.Enrollment.MediationCASHA256 {
 			return nil, ErrIntakeConflict
+		}
+	}
+	brokerPub := cfg.Signer.Public().(ed25519.PublicKey)
+	if cfg.Enrollment.RequireContinuity {
+		if cfg.Continuity == nil || len(cfg.ContinuityPublicKey) != ed25519.PublicKeySize || bytes.Equal(cfg.ContinuityPublicKey, brokerPub) {
+			return nil, ErrContinuityBroken
 		}
 	}
 	if cfg.SignatureWindow <= 0 || cfg.SignatureWindow > maxFenceLifetime {
@@ -391,24 +547,56 @@ func OpenBroker(ctx context.Context, cfg BrokerConfig) (*Broker, error) {
 		_ = anchor.Close()
 		return nil, ErrIntakeConflict
 	}
-	if st.State == BrokerStateSettled {
+	ws := cfg.writeState
+	if ws == nil {
+		ws = writeBrokerState
+	}
+
+	switch st.State {
+	case BrokerStateSettled:
 		if st.Settled == nil || st.Settled.SettledHead != pub {
 			_ = dir.Close()
 			_ = anchor.Close()
 			return nil, ErrIntakeConflict
 		}
-	} else if st.Enrollment.InitialHead != pub {
-		_ = dir.Close()
-		_ = anchor.Close()
-		return nil, ErrIntakeConflict
+	case BrokerStateSettling:
+		if st.PendingSettlement == nil ||
+			verifyPendingSettlement(*st.PendingSettlement, st.PendingSettlementSig, brokerPub, st.Enrollment.InitialHead, st.Enrollment.RequireContinuity) != nil {
+			_ = dir.Close()
+			_ = anchor.Close()
+			return nil, ErrIntakeConflict
+		}
+		if pub == st.PendingSettlement.SettledHead {
+			// Crash occurred AFTER anchor.Commit (Epoch N+1) and BEFORE
+			// state.json recorded SETTLED: deterministically reconcile!
+			promoted := cloneBrokerState(st)
+			promoted.State = BrokerStateSettled
+			promoted.Settled = promoted.PendingSettlement
+			promoted.PendingSettlement = nil
+			promoted.PendingSettlementSig = ""
+			promoted.InFlight = nil
+			if err := ws(dir, promoted); err != nil {
+				_ = dir.Close()
+				_ = anchor.Close()
+				return nil, ErrIntakeConflict
+			}
+			st = promoted
+		} else if pub != st.Enrollment.InitialHead {
+			_ = dir.Close()
+			_ = anchor.Close()
+			return nil, ErrIntakeConflict
+		}
+	default:
+		if st.Enrollment.InitialHead != pub {
+			_ = dir.Close()
+			_ = anchor.Close()
+			return nil, ErrIntakeConflict
+		}
 	}
-	ws := cfg.writeState
-	if ws == nil {
-		ws = writeBrokerState
-	}
+
 	// Crash-recovery invariant: an unresolved in-flight upstream intake call
 	// across process restart can never be assumed empty. Permanently hold.
-	if st.InFlight != nil {
+	if st.InFlight != nil && st.State != BrokerStateSettled && st.State != BrokerStateSettling {
 		next := cloneBrokerState(st)
 		next.State = BrokerStateAmbiguousHeld
 		next.InFlight = nil
@@ -419,6 +607,78 @@ func OpenBroker(ctx context.Context, cfg BrokerConfig) (*Broker, error) {
 		}
 		st = next
 	}
+
+	// Continuous enforcement invariant: when RequireContinuity is enabled, a
+	// broker restart while active (open/sealing/sealed after initial open) or a
+	// previously latched ContinuityBroken permanently holds certification.
+	if st.Enrollment.RequireContinuity {
+		if st.ContinuityBroken && st.State != BrokerStateSettled && st.State != BrokerStateSettling {
+			if st.State != BrokerStateAmbiguousHeld {
+				next := cloneBrokerState(st)
+				next.State = BrokerStateAmbiguousHeld
+				if err := ws(dir, next); err != nil {
+					_ = dir.Close()
+					_ = anchor.Close()
+					return nil, ErrIntakeConflict
+				}
+				st = next
+			}
+		} else if st.State == BrokerStateOpen || st.State == BrokerStateSealing || st.State == BrokerStateSealed {
+			if st.OpenedCount > 0 {
+				next := cloneBrokerState(st)
+				next.ContinuityBroken = true
+				next.State = BrokerStateAmbiguousHeld
+				if err := ws(dir, next); err != nil {
+					_ = dir.Close()
+					_ = anchor.Close()
+					return nil, ErrIntakeConflict
+				}
+				st = next
+			} else {
+				// First open of a statically bound runner: verify initial
+				// live continuity envelope and anchor lease identity.
+				rid, rname := boundRunnerFromState(st)
+				binding := ContinuityBinding{
+					AllocationSHA256: st.Enrollment.Allocation.Digest(),
+					RunnerID:         rid,
+					RunnerName:       rname,
+					OwnerIncarnation: st.Enrollment.Allocation.OwnerIncarnation,
+					PolicyDigest:     st.Enrollment.Allocation.PolicyDigest,
+					TableName:        st.Enrollment.NoDirectPathEgress.TableName,
+					BootID:           st.Enrollment.Allocation.BootID,
+				}
+				ch, chErr := randomChallenge()
+				now := time.Now().UTC()
+				if chErr != nil {
+					_ = dir.Close()
+					_ = anchor.Close()
+					return nil, ErrContinuityBroken
+				}
+				env, cErr := cfg.Continuity(ctx, ch, time.Time{})
+				if cErr != nil {
+					_ = dir.Close()
+					_ = anchor.Close()
+					return nil, ErrContinuityBroken
+				}
+				if _, vErr := VerifyContinuityEnvelope(env, cfg.ContinuityPublicKey, binding, ch, time.Time{}, time.Time{}, now); vErr != nil {
+					_ = dir.Close()
+					_ = anchor.Close()
+					return nil, ErrContinuityBroken
+				}
+				next := cloneBrokerState(st)
+				next.OpenedCount = 1
+				next.ContinuityLeaseID = env.Statement.LeaseID
+				next.ContinuityStartedAt = env.Statement.StartedAt
+				if err := ws(dir, next); err != nil {
+					_ = dir.Close()
+					_ = anchor.Close()
+					return nil, ErrIntakeConflict
+				}
+				st = next
+			}
+		}
+	}
+
 	up := cfg.Upstream
 	if up == nil {
 		up = &http.Transport{
@@ -596,8 +856,9 @@ func (b *Broker) handleConnectTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 	b.mu.Lock()
 	st := b.state.State
+	broken := b.state.ContinuityBroken
 	b.mu.Unlock()
-	if st == BrokerStateSettled || st == BrokerStateAmbiguousHeld || st == BrokerStateConflictHeld {
+	if broken || st == BrokerStateUncommissioned || st == BrokerStateSettling || st == BrokerStateSettled || st == BrokerStateAmbiguousHeld || st == BrokerStateConflictHeld {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -756,6 +1017,9 @@ func (b *Broker) handleIntakeRequest(w http.ResponseWriter, r *http.Request, tar
 	}
 	// If session creation body names an agentId or version, enforce exact
 	// numeric RunnerID AND exact pinned RunnerRelease!
+	b.mu.Lock()
+	boundID, _ := boundRunnerFromState(b.state)
+	b.mu.Unlock()
 	if kind == "session" && len(reqBody) > 0 {
 		var sess struct {
 			Agent struct {
@@ -764,7 +1028,7 @@ func (b *Broker) handleIntakeRequest(w http.ResponseWriter, r *http.Request, tar
 			} `json:"agent"`
 		}
 		if json.Unmarshal(reqBody, &sess) == nil {
-			if sess.Agent.ID != 0 && sess.Agent.ID != b.cfg.Enrollment.RunnerID {
+			if sess.Agent.ID != 0 && (boundID <= 0 || sess.Agent.ID != boundID) {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
@@ -776,6 +1040,11 @@ func (b *Broker) handleIntakeRequest(w http.ResponseWriter, r *http.Request, tar
 	}
 
 	b.mu.Lock()
+	if b.state.ContinuityBroken {
+		b.mu.Unlock()
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	// Check whether this is the matching acquire_v2 for an already-notified
 	// concurrent V2 job offer (e.g., an in-flight GET /message completed while
 	// sealing). Any other intake call when state != open is rejected locally.
@@ -1176,12 +1445,13 @@ func (b *Broker) handleCompletionRequest(w http.ResponseWriter, r *http.Request,
 
 	b.mu.Lock()
 	st := b.state.State
-	if st == BrokerStateSettled || st == BrokerStateAmbiguousHeld || st == BrokerStateConflictHeld {
+	boundID, _ := boundRunnerFromState(b.state)
+	if b.state.ContinuityBroken || st == BrokerStateUncommissioned || st == BrokerStateSettling || st == BrokerStateSettled || st == BrokerStateAmbiguousHeld || st == BrokerStateConflictHeld {
 		b.mu.Unlock()
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	if comp.RunnerID != 0 && comp.RunnerID != b.cfg.Enrollment.RunnerID {
+	if comp.RunnerID != 0 && (boundID <= 0 || comp.RunnerID != boundID) {
 		conf := cloneBrokerState(b.state)
 		conf.State = BrokerStateConflictHeld
 		if b.persistLocked(conf) != nil {
@@ -1268,13 +1538,14 @@ func (b *Broker) handleAuxiliaryControlPlaneRequest(w http.ResponseWriter, r *ht
 	}
 	b.mu.Lock()
 	st := b.state.State
+	broken := b.state.ContinuityBroken
 	hasAccepted := len(b.state.Accepted) == 1
 	var only AcceptedAssignment
 	if hasAccepted {
 		only = b.state.Accepted[0]
 	}
 	b.mu.Unlock()
-	if st == BrokerStateSettled || st == BrokerStateAmbiguousHeld || st == BrokerStateConflictHeld {
+	if broken || st == BrokerStateUncommissioned || st == BrokerStateSettling || st == BrokerStateSettled || st == BrokerStateAmbiguousHeld || st == BrokerStateConflictHeld {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -1524,18 +1795,202 @@ func copyHeaders(dst, src http.Header) {
 }
 
 func (b *Broker) targetMatchesEnrollment(target admission.GuardedDirDrainTarget) bool {
+	b.mu.Lock()
+	rid, rname := boundRunnerFromState(b.state)
+	b.mu.Unlock()
 	return validDrainTarget(target) &&
+		rid > 0 && rname != "" &&
 		target.Original.PreStart.Allocation == b.cfg.Enrollment.Allocation &&
-		target.RunnerID == b.cfg.Enrollment.RunnerID &&
-		target.Original.PreStart.NativeName == b.cfg.Enrollment.RunnerName &&
+		target.RunnerID == rid &&
+		target.Original.PreStart.NativeName == rname &&
 		b.cfg.Enrollment.allowsWorkflow(target.Job.Attempt.WorkflowID)
+}
+
+// Commission implements BrokerCommissioner. It binds an allocation-scoped
+// broker BEFORE START to the exact authenticated numeric GitHub runner ID,
+// runner name, owner generation, writer generation, and controlled workflow
+// scope, returning an Ed25519-signed CommissionReceipt carrying the bound
+// guest ControlPlaneMediation manifest and per-runner Name-Constrained CA PEM.
+// Replaying the exact same CommissionRequest recovers a lost ACK idempotently;
+// any conflicting runner or generation fails closed with ErrIntakeConflict.
+func (b *Broker) Commission(ctx context.Context, req CommissionRequest) (CommissionReceipt, error) {
+	if ctx == nil || ctx.Err() != nil {
+		return CommissionReceipt{}, ErrIntakeAuthorityUnavailable
+	}
+	if !req.Valid() ||
+		req.Allocation != b.cfg.Enrollment.Allocation ||
+		req.RunnerRelease != b.cfg.Enrollment.RunnerRelease ||
+		req.RunnerArch != b.cfg.Enrollment.RunnerArch ||
+		req.WorkflowLane != b.cfg.Enrollment.WorkflowLane ||
+		!slices.Equal(req.AllowedWorkflowIDs, b.cfg.Enrollment.AllowedWorkflowIDs) {
+		return CommissionReceipt{}, ErrIntakeConflict
+	}
+	if b.mediationCA == nil {
+		return CommissionReceipt{}, ErrIntakeConflict
+	}
+	proxyURL := b.cfg.Enrollment.resolvedProxyURL()
+	if proxyURL == "" {
+		return CommissionReceipt{}, ErrIntakeConflict
+	}
+	brokerPub := b.cfg.Signer.Public().(ed25519.PublicKey)
+
+	b.mu.Lock()
+	if b.state.Commissioned != nil {
+		existing := *b.state.Commissioned
+		b.mu.Unlock()
+		if VerifyCommissionReceipt(existing, brokerPub, req) == nil {
+			return existing, nil
+		}
+		return CommissionReceipt{}, ErrIntakeConflict
+	}
+	if b.state.ContinuityBroken ||
+		b.state.State == BrokerStateAmbiguousHeld ||
+		b.state.State == BrokerStateConflictHeld ||
+		b.state.State == BrokerStateSettling ||
+		b.state.State == BrokerStateSettled ||
+		b.state.State == BrokerStateSealing ||
+		b.state.State == BrokerStateSealed {
+		b.mu.Unlock()
+		return CommissionReceipt{}, ErrIntakeConflict
+	}
+	if b.state.State != BrokerStateUncommissioned {
+		// Allow commissioning a statically bound open broker ONLY for the exact
+		// same pre-bound runner before any assignment is accepted.
+		rid, rname := boundRunnerFromState(b.state)
+		if b.state.State != BrokerStateOpen || len(b.state.Accepted) > 0 || rid != req.RunnerID || rname != req.RunnerName {
+			b.mu.Unlock()
+			return CommissionReceipt{}, ErrIntakeConflict
+		}
+	}
+	b.mu.Unlock()
+
+	var leaseID string
+	var startedAt time.Time
+	if b.cfg.Enrollment.RequireContinuity {
+		if b.cfg.ContinuityBind != nil {
+			if err := b.cfg.ContinuityBind(req.RunnerID, req.RunnerName); err != nil {
+				return CommissionReceipt{}, fmt.Errorf("%w: %w", ErrIntakeConflict, ErrContinuityBroken)
+			}
+		}
+		binding := ContinuityBinding{
+			AllocationSHA256: b.cfg.Enrollment.Allocation.Digest(),
+			RunnerID:         req.RunnerID,
+			RunnerName:       req.RunnerName,
+			OwnerIncarnation: b.cfg.Enrollment.Allocation.OwnerIncarnation,
+			PolicyDigest:     b.cfg.Enrollment.Allocation.PolicyDigest,
+			TableName:        b.cfg.Enrollment.NoDirectPathEgress.TableName,
+			BootID:           b.cfg.Enrollment.Allocation.BootID,
+		}
+		ch, err := randomChallenge()
+		if err != nil {
+			return CommissionReceipt{}, ErrIntakeAuthorityUnavailable
+		}
+		now := b.now()
+		env, err := b.cfg.Continuity(ctx, ch, time.Time{})
+		if err != nil {
+			return CommissionReceipt{}, fmt.Errorf("%w: %w", ErrIntakeConflict, ErrContinuityBroken)
+		}
+		if _, err := VerifyContinuityEnvelope(env, b.cfg.ContinuityPublicKey, binding, ch, time.Time{}, time.Time{}, now); err != nil {
+			return CommissionReceipt{}, fmt.Errorf("%w: %w", ErrIntakeConflict, ErrContinuityBroken)
+		}
+		leaseID = env.Statement.LeaseID
+		startedAt = env.Statement.StartedAt
+	}
+
+	hosts := slices.Clone(b.cfg.Enrollment.AllowedUpstreamHosts)
+	slices.Sort(hosts)
+	mediation := protectedboot.ControlPlaneMediation{
+		ProxyURL:            proxyURL,
+		CAPath:              protectedboot.ControlPlaneCAPath,
+		CASHA256:            b.mediationCA.SHA256(),
+		CAPEM:               string(b.mediationCA.CertPEM()),
+		ProtocolProfile:     b.cfg.Enrollment.ProtocolProfile,
+		RunnerArch:          b.cfg.Enrollment.RunnerArch,
+		RunnerArchiveSHA256: b.cfg.Enrollment.RunnerArchiveSHA256,
+		WorkflowLane:        b.cfg.Enrollment.WorkflowLane,
+		AllowedWorkflowIDs:  slices.Clone(b.cfg.Enrollment.AllowedWorkflowIDs),
+		ControlPlaneHosts:   hosts,
+		NoProxy:             "localhost,127.0.0.1",
+	}
+	if err := protectedboot.ValidateMediation(&mediation, b.cfg.Enrollment.RunnerRelease); err != nil {
+		return CommissionReceipt{}, err
+	}
+	stmt := CommissionStatement{
+		Version:          CommissionReceiptVersion,
+		BrokerID:         deterministicBrokerID(brokerPub, b.cfg.Enrollment.Allocation.Digest(), b.cfg.AnchorBinding.Authority, b.cfg.AnchorBinding.Scope),
+		AllocationSHA256: b.cfg.Enrollment.Allocation.Digest(),
+		RequestKey:       req.RequestKey,
+		RunnerID:         req.RunnerID,
+		RunnerName:       req.RunnerName,
+		OwnerIncarnation: req.OwnerIncarnation,
+		OwnerScopeSHA256: req.OwnerScopeSHA256,
+		WriterGeneration: req.WriterGeneration,
+		Mediation:        mediation,
+		CommissionedAt:   b.now(),
+	}
+	rcpt, err := SignCommissionStatement(stmt, b.cfg.Signer)
+	if err != nil {
+		return CommissionReceipt{}, err
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state.Commissioned != nil {
+		if VerifyCommissionReceipt(*b.state.Commissioned, brokerPub, req) == nil {
+			return *b.state.Commissioned, nil
+		}
+		return CommissionReceipt{}, ErrIntakeConflict
+	}
+	if b.state.ContinuityBroken || (b.state.State != BrokerStateUncommissioned && b.state.State != BrokerStateOpen) {
+		return CommissionReceipt{}, ErrIntakeConflict
+	}
+	next := cloneBrokerState(b.state)
+	next.State = BrokerStateOpen
+	next.BoundRunnerID = req.RunnerID
+	next.BoundRunnerName = req.RunnerName
+	next.Commissioned = &rcpt
+	if next.OpenedCount == 0 {
+		next.OpenedCount = 1
+	}
+	if leaseID != "" {
+		next.ContinuityLeaseID = leaseID
+		next.ContinuityStartedAt = startedAt
+	}
+	if err := b.persistLocked(next); err != nil {
+		return CommissionReceipt{}, ErrIntakeAuthorityUnavailable
+	}
+	return rcpt, nil
+}
+
+// ReadCommission implements BrokerCommissioner as a strictly read-only exact
+// readback of an already-persisted commissioning receipt.
+func (b *Broker) ReadCommission(ctx context.Context, req CommissionRequest) (CommissionReceipt, error) {
+	if ctx == nil || ctx.Err() != nil {
+		return CommissionReceipt{}, ErrIntakeAuthorityUnavailable
+	}
+	if !req.Valid() {
+		return CommissionReceipt{}, ErrIntakeConflict
+	}
+	brokerPub := b.cfg.Signer.Public().(ed25519.PublicKey)
+	b.mu.Lock()
+	c := b.state.Commissioned
+	b.mu.Unlock()
+	if c == nil {
+		return CommissionReceipt{}, ErrIntakePending
+	}
+	if VerifyCommissionReceipt(*c, brokerPub, req) != nil {
+		return CommissionReceipt{}, ErrIntakeConflict
+	}
+	return *c, nil
 }
 
 // CloseAndSettle implements AuthorityBackend. It seals intake FIRST, drains any
 // single already-in-flight intake call, ensures every accepted assignment is
 // accounted for with exact runner+job completion identity and durable commit,
 // independently confirms GitHub completion + local protectedinit corroboration,
-// advances the independent writeranchor, and signs DirIntakeFenceEnvelope.
+// verifies unbroken continuous egress enforcement across the runner lifetime,
+// persists an authenticated PendingSettlement BEFORE advancing the independent
+// writeranchor (crash-recoverable two-phase commit), and signs DirIntakeFenceEnvelope.
 // Lost acknowledgements recover by exact readback.
 func (b *Broker) CloseAndSettle(ctx context.Context, req AuthorityRequest) (DirIntakeFenceEnvelope, error) {
 	if ctx == nil || ctx.Err() != nil || !validHex32(req.Challenge) {
@@ -1552,7 +2007,15 @@ func (b *Broker) CloseAndSettle(ctx context.Context, req AuthorityRequest) (DirI
 		b.mu.Unlock()
 		return b.attestSettled(ctx, settled, req)
 	}
-	if b.state.State == BrokerStateAmbiguousHeld || b.state.State == BrokerStateConflictHeld {
+	// 1b. Crash-recovery completion if a prior run persisted PendingSettlement
+	// BEFORE crashing prior to anchor.Commit / SETTLED.
+	if b.state.State == BrokerStateSettling {
+		env, err := b.finishPendingSettlementLocked(ctx, req)
+		b.mu.Unlock()
+		return env, err
+	}
+	if b.state.ContinuityBroken || b.state.State == BrokerStateUncommissioned ||
+		b.state.State == BrokerStateAmbiguousHeld || b.state.State == BrokerStateConflictHeld {
 		b.mu.Unlock()
 		return DirIntakeFenceEnvelope{}, ErrIntakeConflict
 	}
@@ -1579,7 +2042,7 @@ func (b *Broker) CloseAndSettle(ctx context.Context, req AuthorityRequest) (DirI
 
 	// 4. Transition durably from SEALING -> SEALED once zero in-flight intake calls remain.
 	b.mu.Lock()
-	if b.state.State == BrokerStateAmbiguousHeld || b.state.State == BrokerStateConflictHeld {
+	if b.state.ContinuityBroken || b.state.State == BrokerStateAmbiguousHeld || b.state.State == BrokerStateConflictHeld {
 		b.mu.Unlock()
 		return DirIntakeFenceEnvelope{}, ErrIntakeConflict
 	}
@@ -1597,6 +2060,9 @@ func (b *Broker) CloseAndSettle(ctx context.Context, req AuthorityRequest) (DirI
 	}
 	accepted := make([]AcceptedAssignment, len(b.state.Accepted))
 	copy(accepted, b.state.Accepted)
+	rid, rname := boundRunnerFromState(b.state)
+	leaseID := b.state.ContinuityLeaseID
+	startedAt := b.state.ContinuityStartedAt
 	b.mu.Unlock()
 
 	// 5. Account for EVERY accepted assignment (ephemeral JIT runner must have
@@ -1646,14 +2112,55 @@ func (b *Broker) CloseAndSettle(ctx context.Context, req AuthorityRequest) (DirI
 		localSHA = obsSHA
 	}
 
-	// 8. Commit immutable SETTLED record + advance independent writeranchor.Store.
+	// 7b. Verify unbroken continuous no-direct-path network enforcement across
+	// the entire runner lifetime through settlement. Any interruption, handle
+	// recreation, gap, stale proof, or witness change permanently latches hold.
+	closedAt := b.now()
+	if closedAt.Before(req.Target.CompletedAt) {
+		closedAt = req.Target.CompletedAt
+	}
+	var contDigest string
+	if b.cfg.Enrollment.RequireContinuity {
+		binding := ContinuityBinding{
+			AllocationSHA256: b.cfg.Enrollment.Allocation.Digest(),
+			RunnerID:         rid,
+			RunnerName:       rname,
+			OwnerIncarnation: b.cfg.Enrollment.Allocation.OwnerIncarnation,
+			PolicyDigest:     b.cfg.Enrollment.Allocation.PolicyDigest,
+			TableName:        b.cfg.Enrollment.NoDirectPathEgress.TableName,
+			BootID:           b.cfg.Enrollment.Allocation.BootID,
+		}
+		ch, err := randomChallenge()
+		if err != nil {
+			return DirIntakeFenceEnvelope{}, ErrIntakeAuthorityUnavailable
+		}
+		env, err := b.cfg.Continuity(ctx, ch, closedAt)
+		if err != nil {
+			b.markContinuityBroken()
+			return DirIntakeFenceEnvelope{}, fmt.Errorf("%w: %w", ErrIntakeConflict, ErrContinuityBroken)
+		}
+		digest, err := VerifyContinuityEnvelope(env, b.cfg.ContinuityPublicKey, binding, ch, startedAt, closedAt, b.now())
+		if err != nil || (leaseID != "" && env.Statement.LeaseID != leaseID) {
+			b.markContinuityBroken()
+			return DirIntakeFenceEnvelope{}, fmt.Errorf("%w: %w", ErrIntakeConflict, ErrContinuityBroken)
+		}
+		contDigest = digest
+	}
+
+	// 8. Crash-recoverable two-phase settlement commit:
+	//    Phase 1: Persist signed PendingSettlement (SETTLING) BEFORE touching anchor.
+	//    Phase 2: Advance independent writeranchor.Store (Prepare + Commit).
+	//    Phase 3: Persist immutable SETTLED state.
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.state.State == BrokerStateSettled {
 		return b.attestSettled(ctx, b.state.Settled, req)
 	}
-	if b.state.State != BrokerStateSealed || b.state.InFlight != nil || len(b.state.Accepted) != 1 ||
-		!b.state.Accepted[0].CompletionCommitted {
+	if b.state.State == BrokerStateSettling {
+		return b.finishPendingSettlementLocked(ctx, req)
+	}
+	if b.state.ContinuityBroken || b.state.State != BrokerStateSealed || b.state.InFlight != nil ||
+		len(b.state.Accepted) != 1 || !b.state.Accepted[0].CompletionCommitted {
 		return DirIntakeFenceEnvelope{}, ErrIntakeConflict
 	}
 	accRaw, err := json.Marshal(b.state.Accepted)
@@ -1670,45 +2177,113 @@ func (b *Broker) CloseAndSettle(ctx context.Context, req AuthorityRequest) (DirI
 	if err != nil {
 		return DirIntakeFenceEnvelope{}, err
 	}
-	closedAt := b.now()
-	if closedAt.Before(req.Target.CompletedAt) {
-		closedAt = req.Target.CompletedAt
-	}
-
 	nextCheckpointSum := sha256.Sum256(append([]byte("garm-dir-intake-settled-head/v1\x00"),
 		[]byte(b.cfg.Enrollment.InitialHead.CheckpointSHA256+"\x00"+fenceID+"\x00"+accDigest)...))
 	nextHead := writeranchor.Head{
 		Epoch:            b.cfg.Enrollment.InitialHead.Epoch + 1,
 		CheckpointSHA256: hex.EncodeToString(nextCheckpointSum[:]),
 	}
-	adv := writeranchor.Advance{
-		RequestID: fenceID,
-		Previous:  b.cfg.Enrollment.InitialHead,
-		Next:      nextHead,
-	}
-	if err := b.anchor.Prepare(ctx, adv); err != nil {
-		return DirIntakeFenceEnvelope{}, ErrIntakeConflict
-	}
-	if err := b.anchor.Commit(ctx, adv); err != nil {
-		return DirIntakeFenceEnvelope{}, ErrIntakeConflict
-	}
-	settled := &SettledRecord{
+	pending := &SettledRecord{
 		Target:                req.Target,
 		LocalSettlementSHA256: localSHA,
+		ContinuityDigest:      contDigest,
 		AcceptedDigest:        accDigest,
 		CloseEpoch:            closeEpoch,
 		FenceID:               fenceID,
 		ClosedAt:              closedAt,
 		SettledHead:           nextHead,
 	}
-	next := cloneBrokerState(b.state)
-	next.State = BrokerStateSettled
-	next.Settled = settled
-	if err := b.persistLocked(next); err != nil {
-		// Disk commit failed: in-memory state stays non-settled so no receipt is issued!
+	pendingSig, err := signPendingSettlement(*pending, b.cfg.Signer)
+	if err != nil {
+		return DirIntakeFenceEnvelope{}, err
+	}
+
+	// Phase 1: Persist authenticated SETTLING intent BEFORE mutating writeranchor.
+	settling := cloneBrokerState(b.state)
+	settling.State = BrokerStateSettling
+	settling.PendingSettlement = pending
+	settling.PendingSettlementSig = pendingSig
+	if err := b.persistLocked(settling); err != nil {
 		return DirIntakeFenceEnvelope{}, ErrIntakeAuthorityUnavailable
 	}
-	return b.signSettled(settled, req.Challenge)
+	if b.cfg.afterPendingPersist != nil {
+		if err := b.cfg.afterPendingPersist(); err != nil {
+			return DirIntakeFenceEnvelope{}, ErrIntakeAuthorityUnavailable
+		}
+	}
+	// Phase 2 & 3: Deterministically advance writeranchor + commit SETTLED.
+	return b.finishPendingSettlementLocked(ctx, req)
+}
+
+// finishPendingSettlementLocked deterministically completes a durable
+// BrokerStateSettling record against the independent writeranchor without ever
+// resetting the anchor or repeating intake/verification steps.
+func (b *Broker) finishPendingSettlementLocked(ctx context.Context, req AuthorityRequest) (DirIntakeFenceEnvelope, error) {
+	pending := b.state.PendingSettlement
+	if pending == nil {
+		return DirIntakeFenceEnvelope{}, ErrIntakeConflict
+	}
+	brokerPub := b.cfg.Signer.Public().(ed25519.PublicKey)
+	if verifyPendingSettlement(*pending, b.state.PendingSettlementSig, brokerPub, b.cfg.Enrollment.InitialHead, b.cfg.Enrollment.RequireContinuity) != nil {
+		return DirIntakeFenceEnvelope{}, ErrIntakeConflict
+	}
+	if pending.Target != req.Target {
+		return DirIntakeFenceEnvelope{}, ErrIntakeConflict
+	}
+	if req.LocalSettlementSHA256 != "" && pending.LocalSettlementSHA256 != req.LocalSettlementSHA256 {
+		return DirIntakeFenceEnvelope{}, ErrIntakeConflict
+	}
+	pub, err := b.anchor.Published(ctx)
+	if err != nil {
+		return DirIntakeFenceEnvelope{}, ErrIntakeAuthorityUnavailable
+	}
+	switch pub {
+	case b.cfg.Enrollment.InitialHead:
+		adv := writeranchor.Advance{
+			RequestID: pending.FenceID,
+			Previous:  b.cfg.Enrollment.InitialHead,
+			Next:      pending.SettledHead,
+		}
+		if err := b.anchor.Prepare(ctx, adv); err != nil {
+			return DirIntakeFenceEnvelope{}, ErrIntakeConflict
+		}
+		if err := b.anchor.Commit(ctx, adv); err != nil {
+			return DirIntakeFenceEnvelope{}, ErrIntakeConflict
+		}
+		if b.cfg.afterAnchorCommit != nil {
+			if err := b.cfg.afterAnchorCommit(); err != nil {
+				return DirIntakeFenceEnvelope{}, ErrIntakeAuthorityUnavailable
+			}
+		}
+	case pending.SettledHead:
+		// Anchor already committed on a prior attempt before crash.
+	default:
+		return DirIntakeFenceEnvelope{}, ErrIntakeConflict
+	}
+	next := cloneBrokerState(b.state)
+	next.State = BrokerStateSettled
+	next.Settled = pending
+	next.PendingSettlement = nil
+	next.PendingSettlementSig = ""
+	if err := b.persistLocked(next); err != nil {
+		// Disk commit failed: in-memory state stays SETTLING (not SETTLED) so no
+		// receipt is issued until durable state.json records SETTLED; next restart
+		// or retry reconciles deterministically against the anchored head.
+		return DirIntakeFenceEnvelope{}, ErrIntakeAuthorityUnavailable
+	}
+	return b.signSettled(pending, req.Challenge)
+}
+
+func (b *Broker) markContinuityBroken() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	next := cloneBrokerState(b.state)
+	next.ContinuityBroken = true
+	next.State = BrokerStateAmbiguousHeld
+	if b.persistLocked(next) != nil {
+		b.state.ContinuityBroken = true
+		b.state.State = BrokerStateAmbiguousHeld
+	}
 }
 
 // VerifyClosed implements AuthorityBackend as a strictly read-only exact
@@ -1868,4 +2443,7 @@ func writeBrokerState(dir *os.File, st brokerJournalState) error {
 	return nil
 }
 
-var _ AuthorityBackend = (*Broker)(nil)
+var (
+	_ AuthorityBackend   = (*Broker)(nil)
+	_ BrokerCommissioner = (*Broker)(nil)
+)

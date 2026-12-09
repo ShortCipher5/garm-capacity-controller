@@ -192,52 +192,88 @@ func DefaultNFTTableReader(ctx context.Context, tableName string) ([]byte, error
 	return out.Bytes(), nil
 }
 
-// VerifyNoDirectPathNFTables performs a strictly read-only check that the exact
-// compiled no-direct-path nftables table is loaded in the kernel with zero
-// extra permissive rules or missing drop guards.
-func VerifyNoDirectPathNFTables(ctx context.Context, spec MediatedEgressSpec, reader NFTTableReader) error {
+// ObservedNFTHandles captures the kernel table handle and ordered rule handles
+// observed in an exact verified no-direct-path nftables table. Because Linux
+// nftables assigns fresh monotonic handles whenever a table or rule is flushed
+// and recreated, unchanged handles across continuous checks prove the ruleset
+// was never dropped and reloaded between checks.
+type ObservedNFTHandles struct {
+	TableHandle int64   `json:"table_handle"`
+	RuleHandles []int64 `json:"rule_handles"`
+}
+
+// InspectNoDirectPathNFTables verifies that the exact compiled no-direct-path
+// nftables table is loaded in the kernel AND extracts its kernel table and
+// rule handles for continuous lifetime enforcement tracking.
+func InspectNoDirectPathNFTables(ctx context.Context, spec MediatedEgressSpec, reader NFTTableReader) (ObservedNFTHandles, error) {
+	var zero ObservedNFTHandles
 	if ctx == nil || ctx.Err() != nil || !spec.Valid() {
-		return ErrMediatedEgressUnproven
+		return zero, ErrMediatedEgressUnproven
 	}
 	want, err := CompileNoDirectPathNFTables(spec)
 	if err != nil {
-		return err
+		return zero, err
 	}
 	if reader == nil {
 		reader = DefaultNFTTableReader
 	}
 	raw, err := reader(ctx, spec.TableName)
 	if err != nil {
-		return ErrMediatedEgressUnproven
+		return zero, ErrMediatedEgressUnproven
 	}
-	if !sameNFTTable(raw, want) {
-		return ErrMediatedEgressUnproven
+	handles, ok := matchNFTTableAndHandles(raw, want)
+	if !ok {
+		return zero, ErrMediatedEgressUnproven
 	}
-	return nil
+	return handles, nil
+}
+
+// VerifyNoDirectPathNFTables performs a strictly read-only check that the exact
+// compiled no-direct-path nftables table is loaded in the kernel with zero
+// extra permissive rules or missing drop guards.
+func VerifyNoDirectPathNFTables(ctx context.Context, spec MediatedEgressSpec, reader NFTTableReader) error {
+	_, err := InspectNoDirectPathNFTables(ctx, spec, reader)
+	return err
 }
 
 func sameNFTTable(raw []byte, want []nftObj) bool {
+	_, ok := matchNFTTableAndHandles(raw, want)
+	return ok
+}
+
+func matchNFTTableAndHandles(raw []byte, want []nftObj) (ObservedNFTHandles, bool) {
+	var handles ObservedNFTHandles
 	var parsed struct {
 		Items []nftObj `json:"nftables"`
 	}
 	if json.Unmarshal(raw, &parsed) != nil {
-		return false
+		return ObservedNFTHandles{}, false
 	}
 	filtered := make([]nftObj, 0, len(parsed.Items))
 	for _, item := range parsed.Items {
 		if len(item) != 1 {
-			return false
+			return ObservedNFTHandles{}, false
 		}
 		if _, ok := item["metainfo"]; ok {
 			continue
 		}
 		for k, v := range item {
 			if k != "table" && k != "chain" && k != "rule" {
-				return false
+				return ObservedNFTHandles{}, false
 			}
 			m, ok := v.(map[string]any)
 			if !ok {
-				return false
+				return ObservedNFTHandles{}, false
+			}
+			if hRaw, hasHandle := m["handle"]; hasHandle {
+				if hf, ok := hRaw.(float64); ok && hf > 0 && float64(int64(hf)) == hf {
+					switch k {
+					case "table":
+						handles.TableHandle = int64(hf)
+					case "rule":
+						handles.RuleHandles = append(handles.RuleHandles, int64(hf))
+					}
+				}
 			}
 			delete(m, "handle")
 		}
@@ -245,11 +281,14 @@ func sameNFTTable(raw []byte, want []nftObj) bool {
 	}
 	normRaw, err := json.Marshal(want)
 	if err != nil {
-		return false
+		return ObservedNFTHandles{}, false
 	}
 	var normalized []nftObj
 	if json.Unmarshal(normRaw, &normalized) != nil {
-		return false
+		return ObservedNFTHandles{}, false
 	}
-	return reflect.DeepEqual(filtered, normalized)
+	if !reflect.DeepEqual(filtered, normalized) {
+		return ObservedNFTHandles{}, false
+	}
+	return handles, true
 }

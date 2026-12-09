@@ -50,42 +50,51 @@ import (
 const usage = "capacity-dir-intake-broker provision|provision-ca|preflight|serve [--allow-experimental-dir-intake-broker] PRIVATE_CONFIG"
 
 type configuration struct {
-	EnableIntakeBroker     bool                                 `json:"enable_intake_broker"`
-	MediatedEgressEnforced bool                                 `json:"mediated_egress_enforced"`
-	AuthorityListen        string                               `json:"authority_listen"`
-	ProxyListen            string                               `json:"proxy_listen"`
-	MediationCACertFile    string                               `json:"mediation_ca_cert_file"`
-	MediationCAKeyFile     string                               `json:"mediation_ca_key_file"`
-	StateDir               string                               `json:"state_directory"`
-	AnchorPath             string                               `json:"anchor_journal"`
-	AnchorBinding          writeranchor.Binding                 `json:"anchor_binding"`
-	PinnedHead             writeranchor.Head                    `json:"pinned_head"`
-	Enrollment             dirintake.BrokerEnrollment           `json:"enrollment"`
-	AuthorityTLS           securefiles.TLSFiles                 `json:"authority_tls"`
-	OwnerSPKI              string                               `json:"owner_spki_sha256"`
-	ReaderSPKI             string                               `json:"reader_spki_sha256"`
-	SigningSeedFile        string                               `json:"intake_signing_seed_file"`
-	GitHubConfig           string                               `json:"github_config"`
-	GitHubRepository       demandobserver.CIHealthRepositoryPin `json:"github_repository"`
+	EnableIntakeBroker        bool                                 `json:"enable_intake_broker"`
+	MediatedEgressEnforced    bool                                 `json:"mediated_egress_enforced"`
+	AuthorityListen           string                               `json:"authority_listen"`
+	ProxyListen               string                               `json:"proxy_listen"`
+	MediationCACertFile       string                               `json:"mediation_ca_cert_file"`
+	MediationCAKeyFile        string                               `json:"mediation_ca_key_file"`
+	StateDir                  string                               `json:"state_directory"`
+	AnchorPath                string                               `json:"anchor_journal"`
+	AnchorBinding             writeranchor.Binding                 `json:"anchor_binding"`
+	PinnedHead                writeranchor.Head                    `json:"pinned_head"`
+	Enrollment                dirintake.BrokerEnrollment           `json:"enrollment"`
+	AuthorityTLS              securefiles.TLSFiles                 `json:"authority_tls"`
+	OwnerSPKI                 string                               `json:"owner_spki_sha256"`
+	ReaderSPKI                string                               `json:"reader_spki_sha256"`
+	CommissionerSPKI          string                               `json:"commissioner_spki_sha256,omitempty"`
+	SigningSeedFile           string                               `json:"intake_signing_seed_file"`
+	ContinuitySigningSeedFile string                               `json:"continuity_signing_seed_file,omitempty"`
+	ContinuityMaxGapSeconds   int                                  `json:"continuity_max_gap_seconds,omitempty"`
+	GitHubConfig              string                               `json:"github_config"`
+	GitHubRepository          demandobserver.CIHealthRepositoryPin `json:"github_repository"`
 }
 
 type preflightReport struct {
-	Status                 string             `json:"status"`
-	EnableBroker           bool               `json:"enable_intake_broker"`
-	RunnerRelease          string             `json:"runner_release,omitempty"`
-	RunnerArch             string             `json:"runner_arch,omitempty"`
-	RunnerArchiveSHA256    string             `json:"runner_archive_sha256,omitempty"`
-	ProtocolProfile        string             `json:"protocol_profile,omitempty"`
-	WorkflowLane           string             `json:"workflow_lane,omitempty"`
-	MediationCAVerified    bool               `json:"mediation_ca_verified"`
-	MediatedEgressVerified bool               `json:"mediated_egress_verified"`
-	RegistrationEligible   bool               `json:"registration_eligible"`
-	RuntimeEligible        bool               `json:"runtime_eligible"`
-	GitHubServedRelease    string             `json:"github_served_release,omitempty"`
-	BrokerState            string             `json:"broker_state,omitempty"`
-	AnchorHead             *writeranchor.Head `json:"anchor_head,omitempty"`
-	HoldReasons            []string           `json:"hold_reasons,omitempty"`
-	BoundaryNotice         string             `json:"boundary_notice"`
+	Status                  string             `json:"status"`
+	EnableBroker            bool               `json:"enable_intake_broker"`
+	RunnerRelease           string             `json:"runner_release,omitempty"`
+	RunnerArch              string             `json:"runner_arch,omitempty"`
+	RunnerArchiveSHA256     string             `json:"runner_archive_sha256,omitempty"`
+	ProtocolProfile         string             `json:"protocol_profile,omitempty"`
+	WorkflowLane            string             `json:"workflow_lane,omitempty"`
+	MediationCAVerified     bool               `json:"mediation_ca_verified"`
+	MediatedEgressVerified  bool               `json:"mediated_egress_verified"`
+	ContinuityRequired      bool               `json:"continuity_required"`
+	DynamicCommission       bool               `json:"dynamic_commission"`
+	RegistrationEligible    bool               `json:"registration_eligible"`
+	RuntimeEligible         bool               `json:"runtime_eligible"`
+	InventoryComplete       bool               `json:"inventory_complete"`
+	LiveAssignmentCertified bool               `json:"live_assignment_certified"`
+	RegistrationNotAfter    string             `json:"registration_not_after,omitempty"`
+	RuntimeNotAfter         string             `json:"runtime_not_after,omitempty"`
+	GitHubServedRelease     string             `json:"github_served_release,omitempty"`
+	BrokerState             string             `json:"broker_state,omitempty"`
+	AnchorHead              *writeranchor.Head `json:"anchor_head,omitempty"`
+	HoldReasons             []string           `json:"hold_reasons,omitempty"`
+	BoundaryNotice          string             `json:"boundary_notice"`
 }
 
 func load(path string, dst *configuration) error {
@@ -196,6 +205,7 @@ func defaultEligibilityCheck(ctx context.Context, cfg configuration) (demandrepa
 		AllowedWorkflowIDs:    cfg.Enrollment.AllowedWorkflowIDs,
 		RunnerID:              cfg.Enrollment.RunnerID,
 		RunnerName:            cfg.Enrollment.RunnerName,
+		RequireExactRunnerID:  cfg.Enrollment.RunnerID > 0,
 	})
 }
 
@@ -205,14 +215,17 @@ func runPreflight(ctx context.Context, cfg configuration, nftReader dirintake.NF
 
 func preflightWithMediationLoader(ctx context.Context, cfg configuration, nftReader dirintake.NFTTableReader, checkEligibility eligibilityChecker, loadCA func(configuration) (*dirintake.MediationCA, error), out io.Writer) error {
 	report := preflightReport{
-		Status:              "observation_only",
-		EnableBroker:        cfg.EnableIntakeBroker,
-		RunnerRelease:       cfg.Enrollment.RunnerRelease,
-		RunnerArch:          cfg.Enrollment.RunnerArch,
-		RunnerArchiveSHA256: cfg.Enrollment.RunnerArchiveSHA256,
-		ProtocolProfile:     cfg.Enrollment.ProtocolProfile,
-		WorkflowLane:        cfg.Enrollment.WorkflowLane,
-		BoundaryNotice:      "Controlled test lane only (pinned actions/runner " + protectedboot.PinnedRunnerRelease + " + pinned workflows). Unknown runner versions and arbitrary shared-CI workflows remain held.",
+		Status:                  "observation_only",
+		EnableBroker:            cfg.EnableIntakeBroker,
+		RunnerRelease:           cfg.Enrollment.RunnerRelease,
+		RunnerArch:              cfg.Enrollment.RunnerArch,
+		RunnerArchiveSHA256:     cfg.Enrollment.RunnerArchiveSHA256,
+		ProtocolProfile:         cfg.Enrollment.ProtocolProfile,
+		WorkflowLane:            cfg.Enrollment.WorkflowLane,
+		ContinuityRequired:      cfg.Enrollment.RequireContinuity,
+		DynamicCommission:       cfg.Enrollment.AllowDynamicCommission,
+		LiveAssignmentCertified: false,
+		BoundaryNotice:          "Controlled test lane only (pinned actions/runner " + protectedboot.PinnedRunnerRelease + " + pinned workflows). API preflight does NOT certify live assignment; unknown runner versions and arbitrary shared-CI workflows remain held.",
 	}
 	if !cfg.EnableIntakeBroker {
 		report.HoldReasons = append(report.HoldReasons, "intake_broker_disabled_in_config")
@@ -243,6 +256,9 @@ func preflightWithMediationLoader(ctx context.Context, cfg configuration, nftRea
 	} else {
 		report.MediatedEgressVerified = true
 	}
+	if cfg.Enrollment.RequireContinuity && cfg.ContinuitySigningSeedFile == "" {
+		report.HoldReasons = append(report.HoldReasons, "continuity_signing_seed_unconfigured")
+	}
 	if cfg.OwnerSPKI == "" || cfg.ReaderSPKI == "" || cfg.OwnerSPKI == cfg.ReaderSPKI {
 		report.HoldReasons = append(report.HoldReasons, "distinct_role_spki_pins_required")
 	}
@@ -255,6 +271,13 @@ func preflightWithMediationLoader(ctx context.Context, cfg configuration, nftRea
 		elig, eligErr := checkEligibility(ctx, cfg)
 		report.RegistrationEligible = elig.RegistrationEligible
 		report.RuntimeEligible = elig.RuntimeEligible
+		report.InventoryComplete = elig.InventoryComplete
+		if !elig.RegistrationNotAfter.IsZero() {
+			report.RegistrationNotAfter = elig.RegistrationNotAfter.UTC().Format(time.RFC3339)
+		}
+		if !elig.RuntimeNotAfter.IsZero() {
+			report.RuntimeNotAfter = elig.RuntimeNotAfter.UTC().Format(time.RFC3339)
+		}
 		report.GitHubServedRelease = elig.GitHubServedRelease
 		if eligErr != nil || !elig.RegistrationEligible || !elig.RuntimeEligible {
 			if len(elig.HoldReasons) > 0 {
@@ -305,14 +328,18 @@ func decodeSeed(path string) (ed25519.PrivateKey, error) {
 }
 
 func provisionCA(cfg configuration, out io.Writer) error {
-	if cfg.MediationCACertFile == "" || cfg.MediationCAKeyFile == "" || cfg.Enrollment.RunnerName == "" {
+	label := cfg.Enrollment.RunnerName
+	if label == "" && cfg.Enrollment.AllowDynamicCommission && cfg.Enrollment.Allocation.Valid() {
+		label = "alloc-" + cfg.Enrollment.Allocation.Digest()[:16]
+	}
+	if cfg.MediationCACertFile == "" || cfg.MediationCAKeyFile == "" || label == "" {
 		return dirintake.ErrIntakeConflict
 	}
 	if managedgarm.ValidateSupervisorFilePath(cfg.MediationCACertFile) != nil ||
 		managedgarm.ValidateSupervisorFilePath(cfg.MediationCAKeyFile) != nil {
 		return dirintake.ErrIntakeConflict
 	}
-	certPEM, keyPEM, shaHex, err := dirintake.GenerateMediationCA(cfg.Enrollment.RunnerName, 12*time.Hour)
+	certPEM, keyPEM, shaHex, err := dirintake.GenerateMediationCA(label, 12*time.Hour)
 	if err != nil {
 		return err
 	}
@@ -391,7 +418,7 @@ func serve(ctx context.Context, cfg configuration) error {
 	}
 	defer ghSource.Close()
 
-	broker, err := dirintake.OpenBroker(ctx, dirintake.BrokerConfig{
+	brokerCfg := dirintake.BrokerConfig{
 		Enrollment:    cfg.Enrollment,
 		StateDir:      cfg.StateDir,
 		AnchorPath:    cfg.AnchorPath,
@@ -405,13 +432,57 @@ func serve(ctx context.Context, cfg configuration) error {
 			}
 			return nil
 		},
-	})
+	}
+
+	var witnessCancel context.CancelFunc
+	if cfg.Enrollment.RequireContinuity {
+		if cfg.ContinuitySigningSeedFile == "" || managedgarm.ValidateSupervisorFilePath(cfg.ContinuitySigningSeedFile) != nil {
+			return dirintake.ErrContinuityBroken
+		}
+		contSigner, err := decodeSeed(cfg.ContinuitySigningSeedFile)
+		if err != nil {
+			return dirintake.ErrContinuityBroken
+		}
+		defer clear(contSigner)
+		maxGap := time.Duration(cfg.ContinuityMaxGapSeconds) * time.Second
+		if maxGap <= 0 {
+			maxGap = 3 * time.Second
+		}
+		witness, err := dirintake.NewEgressContinuityWitness(dirintake.ContinuityWitnessConfig{
+			Allocation: cfg.Enrollment.Allocation,
+			RunnerID:   cfg.Enrollment.RunnerID,
+			RunnerName: cfg.Enrollment.RunnerName,
+			Spec:       *cfg.Enrollment.NoDirectPathEgress,
+			Reader:     dirintake.DefaultNFTTableReader,
+			Signer:     contSigner,
+			MaxGap:     maxGap,
+		})
+		if err != nil {
+			return dirintake.ErrContinuityBroken
+		}
+		if err := witness.Check(ctx); err != nil {
+			return dirintake.ErrContinuityBroken
+		}
+		var wCtx context.Context
+		wCtx, witnessCancel = context.WithCancel(ctx)
+		defer witnessCancel()
+		go witness.Run(wCtx, maxGap/3)
+		brokerCfg.Continuity = witness.Attest
+		brokerCfg.ContinuityBind = witness.BindRunner
+		brokerCfg.ContinuityPublicKey = witness.PublicKey()
+	}
+
+	broker, err := dirintake.OpenBroker(ctx, brokerCfg)
 	if err != nil {
 		return err
 	}
 	defer broker.Close()
 
-	authSrv, err := dirintake.NewAuthorityServer(cfg.AuthorityListen, authTLS, broker, cfg.OwnerSPKI, cfg.ReaderSPKI)
+	authSrv, err := dirintake.NewAuthorityServerWithRoles(cfg.AuthorityListen, authTLS, broker, dirintake.AuthorityRoles{
+		OwnerSPKI:        cfg.OwnerSPKI,
+		ReaderSPKI:       cfg.ReaderSPKI,
+		CommissionerSPKI: cfg.CommissionerSPKI,
+	})
 	if err != nil {
 		return err
 	}

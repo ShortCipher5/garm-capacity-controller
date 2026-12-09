@@ -1424,3 +1424,533 @@ func TestBrokerExactV23382WireProtocolAndVersionEnforcement(t *testing.T) {
 		t.Fatalf("VerifyDirIntakeFence failed for v2.338.2 flow: %v", err)
 	}
 }
+
+func TestBrokerContinuousEgressEnforcementAndRestartHold(t *testing.T) {
+	ctx := t.Context()
+	spec := MediatedEgressSpec{
+		TableName:      "garm_dir_egress_cont_broker",
+		GuestInterface: "veth_dir_cont",
+		GuestIP:        "10.200.4.2",
+		HostTransitIP:  "10.200.4.1",
+		BrokerPort:     9448,
+	}
+	nftHealthy, err := makeNFTJSONWithHandles(spec, 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contSigner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{41}, ed25519.SeedSize))
+	contPub := contSigner.Public().(ed25519.PublicKey)
+
+	newUpstream := func(t *testing.T) *httptest.Server {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/message"):
+				_, _ = w.Write([]byte(`{"messageType":"RunnerJobRequest","runner_request_id":"req-cont-1"}`))
+			case strings.HasSuffix(r.URL.Path, "/acquirejob"):
+				_, _ = w.Write([]byte(`{"plan":{"planId":"plan-cont-1"},"jobId":"job-cont-1","variables":{"github.repository_id":30,"github.workflow_id":40,"github.run_id":50,"github.run_attempt":2,"github_job_id":60}}`))
+			case strings.HasSuffix(r.URL.Path, "/completejob"):
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+
+	t.Run("loss_and_restoration_permanently_holds_settlement", func(t *testing.T) {
+		env := newBrokerTestEnv(t)
+		env.enrollment.NoDirectPathEgress = &spec
+		env.enrollment.RequireContinuity = true
+		if _, err := ProvisionBroker(ctx, env.stateDir, env.anchorPath, env.binding, env.enrollment); err != nil {
+			t.Fatal(err)
+		}
+		var dropped atomic.Bool
+		witness, err := NewEgressContinuityWitness(ContinuityWitnessConfig{
+			Allocation: env.target.Original.PreStart.Allocation,
+			RunnerID:   env.target.RunnerID,
+			RunnerName: env.target.Original.PreStart.NativeName,
+			Spec:       spec,
+			Signer:     contSigner,
+			MaxGap:     5 * time.Second,
+			Reader: func(context.Context, string) ([]byte, error) {
+				if dropped.Load() {
+					return nil, errors.New("nft table deleted")
+				}
+				return nftHealthy, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := witness.Check(ctx); err != nil {
+			t.Fatal(err)
+		}
+		upstream := newUpstream(t)
+		localSHA := strings.Repeat("7", 64)
+		broker, err := OpenBroker(ctx, BrokerConfig{
+			Enrollment:          env.enrollment,
+			StateDir:            env.stateDir,
+			AnchorPath:          env.anchorPath,
+			AnchorBinding:       env.binding,
+			PinnedHead:          env.enrollment.InitialHead,
+			Signer:              env.signer,
+			MediationCA:         env.mediationCA,
+			UpstreamBaseURL:     upstream.URL,
+			VerifyJob:           func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+			LocalObserver:       func(context.Context, nativeidentity.DirPreStart) (string, error) { return localSHA, nil },
+			Continuity:          witness.Attest,
+			ContinuityPublicKey: contPub,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer broker.Close()
+
+		proxy := httptest.NewServer(broker.ProxyHandler())
+		defer proxy.Close()
+		for _, s := range []struct{ m, p, h, b string }{
+			{http.MethodGet, "/message", "broker.actions.githubusercontent.com", ""},
+			{http.MethodPost, "/run/acquirejob", "pipelines.actions.githubusercontent.com", `{"jobMessageId":"req-cont-1"}`},
+			{http.MethodPost, "/run/completejob", "pipelines.actions.githubusercontent.com", `{"planId":"plan-cont-1","jobId":"job-cont-1"}`},
+		} {
+			req, _ := http.NewRequest(s.m, proxy.URL+s.p, strings.NewReader(s.b))
+			req.Header.Set("X-Upstream-Host", s.h)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s %s failed: %v %v", s.m, s.p, resp, err)
+			}
+			resp.Body.Close()
+		}
+
+		// Simulate transient firewall loss followed by restoration!
+		dropped.Store(true)
+		if err := witness.Check(ctx); !errors.Is(err, ErrContinuityBroken) {
+			t.Fatalf("expected ErrContinuityBroken during drop, got %v", err)
+		}
+		dropped.Store(false) // Restored healthy nftables!
+
+		// Settlement MUST STILL FAIL PERMANENTLY because of the past gap!
+		if _, err := broker.CloseAndSettle(ctx, AuthorityRequest{
+			Target:                env.target,
+			LocalSettlementSHA256: localSHA,
+			Challenge:             strings.Repeat("a", 64),
+		}); !errors.Is(err, ErrContinuityBroken) || !errors.Is(err, ErrIntakeConflict) {
+			t.Fatalf("expected ErrIntakeConflict+ErrContinuityBroken after firewall loss+restoration, got %v", err)
+		}
+		if broker.State() != BrokerStateAmbiguousHeld {
+			t.Fatalf("expected ambiguous_held after continuity break, got %q", broker.State())
+		}
+	})
+
+	t.Run("broker_restart_while_active_permanently_holds", func(t *testing.T) {
+		env := newBrokerTestEnv(t)
+		env.enrollment.NoDirectPathEgress = &spec
+		env.enrollment.RequireContinuity = true
+		if _, err := ProvisionBroker(ctx, env.stateDir, env.anchorPath, env.binding, env.enrollment); err != nil {
+			t.Fatal(err)
+		}
+		witness, err := NewEgressContinuityWitness(ContinuityWitnessConfig{
+			Allocation: env.target.Original.PreStart.Allocation,
+			RunnerID:   env.target.RunnerID,
+			RunnerName: env.target.Original.PreStart.NativeName,
+			Spec:       spec,
+			Signer:     contSigner,
+			MaxGap:     5 * time.Second,
+			Reader:     func(context.Context, string) ([]byte, error) { return nftHealthy, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := witness.Check(ctx); err != nil {
+			t.Fatal(err)
+		}
+		upstream := newUpstream(t)
+		localSHA := strings.Repeat("7", 64)
+		cfg := BrokerConfig{
+			Enrollment:          env.enrollment,
+			StateDir:            env.stateDir,
+			AnchorPath:          env.anchorPath,
+			AnchorBinding:       env.binding,
+			PinnedHead:          env.enrollment.InitialHead,
+			Signer:              env.signer,
+			MediationCA:         env.mediationCA,
+			UpstreamBaseURL:     upstream.URL,
+			VerifyJob:           func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+			LocalObserver:       func(context.Context, nativeidentity.DirPreStart) (string, error) { return localSHA, nil },
+			Continuity:          witness.Attest,
+			ContinuityPublicKey: contPub,
+		}
+		b1, err := OpenBroker(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Close and restart broker while active (open, before settlement)!
+		if err := b1.Close(); err != nil {
+			t.Fatal(err)
+		}
+		b2, err := OpenBroker(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b2.Close()
+		if b2.State() != BrokerStateAmbiguousHeld {
+			t.Fatalf("expected active broker restart with RequireContinuity to lock ambiguous_held, got %q", b2.State())
+		}
+		if _, err := b2.CloseAndSettle(ctx, AuthorityRequest{
+			Target:                env.target,
+			LocalSettlementSHA256: localSHA,
+			Challenge:             strings.Repeat("b", 64),
+		}); !errors.Is(err, ErrIntakeConflict) {
+			t.Fatalf("expected ErrIntakeConflict after active restart, got %v", err)
+		}
+	})
+}
+
+func TestBrokerCrashRecoverableTwoPhaseSettlement(t *testing.T) {
+	ctx := t.Context()
+	spec := MediatedEgressSpec{
+		TableName:      "garm_dir_egress_crash",
+		GuestInterface: "veth_dir_crash",
+		GuestIP:        "10.200.5.2",
+		HostTransitIP:  "10.200.5.1",
+		BrokerPort:     9448,
+	}
+	nftHealthy, err := makeNFTJSONWithHandles(spec, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contSigner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{42}, ed25519.SeedSize))
+	contPub := contSigner.Public().(ed25519.PublicKey)
+
+	setupCompleted := func(t *testing.T, afterPending, afterAnchor func() error) (*brokerTestEnv, *Broker, *EgressContinuityWitness, string) {
+		t.Helper()
+		env := newBrokerTestEnv(t)
+		env.enrollment.NoDirectPathEgress = &spec
+		env.enrollment.RequireContinuity = true
+		if _, err := ProvisionBroker(ctx, env.stateDir, env.anchorPath, env.binding, env.enrollment); err != nil {
+			t.Fatal(err)
+		}
+		witness, err := NewEgressContinuityWitness(ContinuityWitnessConfig{
+			Allocation: env.target.Original.PreStart.Allocation,
+			RunnerID:   env.target.RunnerID,
+			RunnerName: env.target.Original.PreStart.NativeName,
+			Spec:       spec,
+			Signer:     contSigner,
+			MaxGap:     10 * time.Second,
+			Reader:     func(context.Context, string) ([]byte, error) { return nftHealthy, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := witness.Check(ctx); err != nil {
+			t.Fatal(err)
+		}
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/message"):
+				_, _ = w.Write([]byte(`{"messageType":"RunnerJobRequest","runner_request_id":"req-crash-1"}`))
+			case strings.HasSuffix(r.URL.Path, "/acquirejob"):
+				_, _ = w.Write([]byte(`{"plan":{"planId":"plan-crash-1"},"jobId":"job-crash-1","variables":{"github.repository_id":30,"github.workflow_id":40,"github.run_id":50,"github.run_attempt":2,"github_job_id":60}}`))
+			case strings.HasSuffix(r.URL.Path, "/completejob"):
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(upstream.Close)
+		localSHA := strings.Repeat("7", 64)
+		broker, err := OpenBroker(ctx, BrokerConfig{
+			Enrollment:          env.enrollment,
+			StateDir:            env.stateDir,
+			AnchorPath:          env.anchorPath,
+			AnchorBinding:       env.binding,
+			PinnedHead:          env.enrollment.InitialHead,
+			Signer:              env.signer,
+			MediationCA:         env.mediationCA,
+			UpstreamBaseURL:     upstream.URL,
+			VerifyJob:           func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+			LocalObserver:       func(context.Context, nativeidentity.DirPreStart) (string, error) { return localSHA, nil },
+			Continuity:          witness.Attest,
+			ContinuityPublicKey: contPub,
+			afterPendingPersist: afterPending,
+			afterAnchorCommit:   afterAnchor,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxy := httptest.NewServer(broker.ProxyHandler())
+		defer proxy.Close()
+		for _, s := range []struct{ m, p, h, b string }{
+			{http.MethodGet, "/message", "broker.actions.githubusercontent.com", ""},
+			{http.MethodPost, "/run/acquirejob", "pipelines.actions.githubusercontent.com", `{"jobMessageId":"req-crash-1"}`},
+			{http.MethodPost, "/run/completejob", "pipelines.actions.githubusercontent.com", `{"planId":"plan-crash-1","jobId":"job-crash-1"}`},
+		} {
+			req, _ := http.NewRequest(s.m, proxy.URL+s.p, strings.NewReader(s.b))
+			req.Header.Set("X-Upstream-Host", s.h)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s %s failed: %v %v", s.m, s.p, resp, err)
+			}
+			resp.Body.Close()
+		}
+		return env, broker, witness, localSHA
+	}
+
+	t.Run("crash_between_anchor_commit_and_settled_write_reconciles_deterministically", func(t *testing.T) {
+		env, b1, witness, localSHA := setupCompleted(t, nil, func() error {
+			return errors.New("simulated crash right after anchor.Commit before writing SETTLED")
+		})
+		if _, err := b1.CloseAndSettle(ctx, AuthorityRequest{
+			Target:                env.target,
+			LocalSettlementSHA256: localSHA,
+			Challenge:             strings.Repeat("1", 64),
+		}); !errors.Is(err, ErrIntakeAuthorityUnavailable) {
+			t.Fatalf("expected simulated crash error, got %v", err)
+		}
+		if b1.State() != BrokerStateSettling {
+			t.Fatalf("expected state settling before crash recovery, got %q", b1.State())
+		}
+		_ = b1.Close()
+
+		// Inspect independent anchor: it MUST already be at Epoch 2 (never reset!).
+		stName, curHead, err := PreflightBroker(ctx, env.stateDir, env.anchorPath, env.binding, writeranchor.Head{})
+		if err != nil || stName != BrokerStateSettling || curHead.Epoch != env.enrollment.InitialHead.Epoch+1 {
+			t.Fatalf("unexpected preflight state after crash between commits: state=%q head=%+v err=%v", stName, curHead, err)
+		}
+
+		// Stale Epoch-1 PinnedHead (rollback attempt) MUST be rejected!
+		if _, err := OpenBroker(ctx, BrokerConfig{
+			Enrollment:          env.enrollment,
+			StateDir:            env.stateDir,
+			AnchorPath:          env.anchorPath,
+			AnchorBinding:       env.binding,
+			PinnedHead:          env.enrollment.InitialHead, // stale Epoch 1!
+			Signer:              env.signer,
+			MediationCA:         env.mediationCA,
+			VerifyJob:           func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+			Continuity:          witness.Attest,
+			ContinuityPublicKey: contPub,
+		}); !errors.Is(err, ErrIntakeConflict) {
+			t.Fatalf("stale Epoch-1 head was not rejected after anchor advanced: %v", err)
+		}
+
+		// Reopening with current Epoch-2 head deterministically promotes SETTLING -> SETTLED!
+		b2, err := OpenBroker(ctx, BrokerConfig{
+			Enrollment:          env.enrollment,
+			StateDir:            env.stateDir,
+			AnchorPath:          env.anchorPath,
+			AnchorBinding:       env.binding,
+			PinnedHead:          curHead,
+			Signer:              env.signer,
+			MediationCA:         env.mediationCA,
+			VerifyJob:           func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+			Continuity:          witness.Attest,
+			ContinuityPublicKey: contPub,
+		})
+		if err != nil {
+			t.Fatalf("OpenBroker failed to reconcile crash between commits: %v", err)
+		}
+		if b2.State() != BrokerStateSettled {
+			t.Fatalf("expected promoted state settled, got %q", b2.State())
+		}
+		// Exact readback via VerifyClosed and lost-ACK retry via CloseAndSettle return identical FenceID!
+		env1, err := b2.VerifyClosed(ctx, AuthorityRequest{Target: env.target, LocalSettlementSHA256: localSHA, Challenge: strings.Repeat("2", 64)})
+		if err != nil {
+			t.Fatalf("VerifyClosed after crash recovery failed: %v", err)
+		}
+		env2, err := b2.CloseAndSettle(ctx, AuthorityRequest{Target: env.target, LocalSettlementSHA256: localSHA, Challenge: strings.Repeat("3", 64)})
+		if err != nil || env1.Statement.FenceID != env2.Statement.FenceID {
+			t.Fatalf("CloseAndSettle lost-ACK readback mismatch: err=%v f1=%q f2=%q", err, env1.Statement.FenceID, env2.Statement.FenceID)
+		}
+		_ = b2.Close()
+
+		// Ordinary restart after settlement also recovers exact FenceID cleanly!
+		b3, err := OpenBroker(ctx, BrokerConfig{
+			Enrollment:          env.enrollment,
+			StateDir:            env.stateDir,
+			AnchorPath:          env.anchorPath,
+			AnchorBinding:       env.binding,
+			PinnedHead:          curHead,
+			Signer:              env.signer,
+			MediationCA:         env.mediationCA,
+			VerifyJob:           func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+			Continuity:          witness.Attest,
+			ContinuityPublicKey: contPub,
+		})
+		if err != nil {
+			t.Fatalf("ordinary restart after settlement failed: %v", err)
+		}
+		defer b3.Close()
+		env3, err := b3.VerifyClosed(ctx, AuthorityRequest{Target: env.target, LocalSettlementSHA256: localSHA, Challenge: strings.Repeat("4", 64)})
+		if err != nil || env3.Statement.FenceID != env1.Statement.FenceID {
+			t.Fatalf("ordinary restart fence mismatch: err=%v got=%q want=%q", err, env3.Statement.FenceID, env1.Statement.FenceID)
+		}
+	})
+
+	t.Run("crash_between_pending_persist_and_anchor_commit_completes_deterministically", func(t *testing.T) {
+		env, b1, witness, localSHA := setupCompleted(t, func() error {
+			return errors.New("simulated crash right after SETTLING persist before anchor.Prepare")
+		}, nil)
+		if _, err := b1.CloseAndSettle(ctx, AuthorityRequest{
+			Target:                env.target,
+			LocalSettlementSHA256: localSHA,
+			Challenge:             strings.Repeat("5", 64),
+		}); !errors.Is(err, ErrIntakeAuthorityUnavailable) {
+			t.Fatalf("expected simulated pre-anchor crash error, got %v", err)
+		}
+		_ = b1.Close()
+
+		// Anchor MUST still be at Epoch 1; state.json MUST be SETTLING!
+		stName, curHead, err := PreflightBroker(ctx, env.stateDir, env.anchorPath, env.binding, env.enrollment.InitialHead)
+		if err != nil || stName != BrokerStateSettling || curHead != env.enrollment.InitialHead {
+			t.Fatalf("unexpected state after pre-anchor crash: state=%q head=%+v err=%v", stName, curHead, err)
+		}
+
+		// Reopen at Epoch 1 and retry CloseAndSettle -> deterministically advances anchor to Epoch 2 and settles!
+		b2, err := OpenBroker(ctx, BrokerConfig{
+			Enrollment:          env.enrollment,
+			StateDir:            env.stateDir,
+			AnchorPath:          env.anchorPath,
+			AnchorBinding:       env.binding,
+			PinnedHead:          env.enrollment.InitialHead,
+			Signer:              env.signer,
+			MediationCA:         env.mediationCA,
+			VerifyJob:           func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+			Continuity:          witness.Attest,
+			ContinuityPublicKey: contPub,
+		})
+		if err != nil {
+			t.Fatalf("OpenBroker after pre-anchor crash failed: %v", err)
+		}
+		defer b2.Close()
+		rec, err := b2.CloseAndSettle(ctx, AuthorityRequest{
+			Target:                env.target,
+			LocalSettlementSHA256: localSHA,
+			Challenge:             strings.Repeat("6", 64),
+		})
+		if err != nil {
+			t.Fatalf("deterministic retry after pre-anchor crash failed: %v", err)
+		}
+		raw, _ := json.Marshal(rec)
+		if _, err := VerifyDirIntakeFence(raw, env.pub, env.target, localSHA, strings.Repeat("6", 64), time.Now().UTC()); err != nil {
+			t.Fatalf("recovered fence failed verification: %v", err)
+		}
+	})
+}
+
+func TestBrokerDynamicCommissioningLostACKAndConflict(t *testing.T) {
+	ctx := t.Context()
+	spec := MediatedEgressSpec{
+		TableName:      "garm_dir_egress_comm",
+		GuestInterface: "veth_dir_comm",
+		GuestIP:        "10.200.6.2",
+		HostTransitIP:  "10.200.6.1",
+		BrokerPort:     9448,
+	}
+	nftHealthy, err := makeNFTJSONWithHandles(spec, 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contSigner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{43}, ed25519.SeedSize))
+	contPub := contSigner.Public().(ed25519.PublicKey)
+
+	env := newBrokerTestEnv(t)
+	env.enrollment.RunnerID = 0
+	env.enrollment.RunnerName = ""
+	env.enrollment.AllowDynamicCommission = true
+	env.enrollment.NoDirectPathEgress = &spec
+	env.enrollment.RequireContinuity = true
+
+	if _, err := ProvisionBroker(ctx, env.stateDir, env.anchorPath, env.binding, env.enrollment); err != nil {
+		t.Fatal(err)
+	}
+	witness, err := NewEgressContinuityWitness(ContinuityWitnessConfig{
+		Allocation: env.target.Original.PreStart.Allocation,
+		Spec:       spec,
+		Signer:     contSigner,
+		MaxGap:     10 * time.Second,
+		Reader:     func(context.Context, string) ([]byte, error) { return nftHealthy, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := witness.Check(ctx); err != nil {
+		t.Fatal(err)
+	}
+	broker, err := OpenBroker(ctx, BrokerConfig{
+		Enrollment:          env.enrollment,
+		StateDir:            env.stateDir,
+		AnchorPath:          env.anchorPath,
+		AnchorBinding:       env.binding,
+		PinnedHead:          env.enrollment.InitialHead,
+		Signer:              env.signer,
+		MediationCA:         env.mediationCA,
+		VerifyJob:           func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+		Continuity:          witness.Attest,
+		ContinuityBind:      witness.BindRunner,
+		ContinuityPublicKey: contPub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close()
+
+	if broker.State() != BrokerStateUncommissioned {
+		t.Fatalf("expected initial dynamic broker state uncommissioned, got %q", broker.State())
+	}
+	// Proxy MUST refuse traffic before commissioning!
+	proxy := httptest.NewServer(broker.ProxyHandler())
+	defer proxy.Close()
+	req, _ := http.NewRequest(http.MethodGet, proxy.URL+"/message", nil)
+	req.Header.Set("X-Upstream-Host", "broker.actions.githubusercontent.com")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("uncommissioned broker allowed proxy traffic: resp=%v err=%v", resp, err)
+	}
+	resp.Body.Close()
+
+	creq := CommissionRequest{
+		Allocation:         env.target.Original.PreStart.Allocation,
+		RunnerID:           env.target.RunnerID,
+		RunnerName:         env.target.Original.PreStart.NativeName,
+		OwnerIncarnation:   env.target.Original.PreStart.Allocation.OwnerIncarnation,
+		OwnerScopeSHA256:   env.target.Original.PreStart.Allocation.OwnerScopeSHA256,
+		WriterGeneration:   7,
+		RequestKey:         env.target.Original.PreStart.Allocation.RequestKey,
+		RunnerRelease:      protectedboot.PinnedRunnerRelease,
+		RunnerArch:         env.enrollment.RunnerArch,
+		WorkflowLane:       protectedboot.WorkflowLaneControlledTest,
+		AllowedWorkflowIDs: []int64{40},
+	}
+	rcpt1, err := broker.Commission(ctx, creq)
+	if err != nil {
+		t.Fatalf("Commission failed: %v", err)
+	}
+	if err := VerifyCommissionReceipt(rcpt1, env.pub, creq); err != nil {
+		t.Fatalf("VerifyCommissionReceipt failed: %v", err)
+	}
+	if broker.State() != BrokerStateOpen {
+		t.Fatalf("expected state open after Commission, got %q", broker.State())
+	}
+
+	// Lost-ACK replay with exact same CommissionRequest succeeds idempotently!
+	rcpt2, err := broker.Commission(ctx, creq)
+	if err != nil || rcpt2.SignatureHex != rcpt1.SignatureHex {
+		t.Fatalf("idempotent Commission replay failed: err=%v sig1=%q sig2=%q", err, rcpt1.SignatureHex, rcpt2.SignatureHex)
+	}
+	rcptRead, err := broker.ReadCommission(ctx, creq)
+	if err != nil || rcptRead.SignatureHex != rcpt1.SignatureHex {
+		t.Fatalf("ReadCommission failed: err=%v", err)
+	}
+
+	// Conflicting replacement runner ID MUST be rejected!
+	conflictReq := creq
+	conflictReq.RunnerID = 999
+	if _, err := broker.Commission(ctx, conflictReq); !errors.Is(err, ErrIntakeConflict) {
+		t.Fatalf("conflicting runner ID Commission was not rejected: %v", err)
+	}
+}
