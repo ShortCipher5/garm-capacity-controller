@@ -292,8 +292,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if auth.Status == "active" && report.Generation == auth.Generation {
 			s.mu.Lock()
 			stock := s.nativeStock
+			hasDir := len(s.guardedDir) > 0
 			s.mu.Unlock()
-			if stock != nil && stock.VerifyInstalledRetirementCustody(r.Context()) == nil {
+			custodyOK := false
+			if stock != nil {
+				custodyOK = stock.VerifyInstalledRetirementCustody(r.Context()) == nil
+			} else if hasDir {
+				custodyOK = s.verifyInstalledGuardedDirCustody(r.Context(), act)
+			}
+			if custodyOK {
 				_, _, _, current, checked := s.authenticate(r.Context(), r)
 				s.mu.Lock()
 				sameStock := s.nativeStock == stock

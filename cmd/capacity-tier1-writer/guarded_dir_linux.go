@@ -9,6 +9,8 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirfence"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
@@ -23,8 +25,23 @@ type writerGuardedDirProviderConfig struct {
 	GitHubURL   string               `json:"github_url"`
 }
 
+type writerGuardedDirFenceConfig struct {
+	Endpoint   string               `json:"endpoint"`
+	ServerSPKI string               `json:"server_spki_sha256"`
+	TLS        securefiles.TLSFiles `json:"tls"`
+}
+
+type writerGuardedDirIntakeConfig struct {
+	Endpoint     string               `json:"endpoint"`
+	ServerSPKI   string               `json:"server_spki_sha256"`
+	PublicKeyHex string               `json:"public_key_hex"`
+	TLS          securefiles.TLSFiles `json:"tls"`
+}
+
 type writerGuardedDirConfig struct {
 	Provider      *writerGuardedDirProviderConfig `json:"provider,omitempty"`
+	Fence         *writerGuardedDirFenceConfig    `json:"generation_fence,omitempty"`
+	Intake        *writerGuardedDirIntakeConfig   `json:"intake_authority,omitempty"`
 	RetainedOnly  bool                            `json:"retained_only,omitempty"`
 	Route         admission.GuardedDirRoute       `json:"route"`
 	Endpoint      string                          `json:"custodian_endpoint"`
@@ -72,6 +89,34 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 		reader, err := dircustody.NewClient(config.Endpoint, config.ServerSPKI, readerTrust)
 		if err != nil {
 			return err
+		}
+		var fence tier1writer.GuardedDirGenerationFence
+		if config.Fence != nil {
+			fenceTrust, err := securefiles.LoadTLS(config.Fence.TLS)
+			if err != nil {
+				return err
+			}
+			fenceClient, err := dirfence.NewClient(config.Fence.Endpoint, config.Fence.ServerSPKI, fenceTrust)
+			if err != nil {
+				return err
+			}
+			fence = fenceClient
+		}
+		var intake tier1writer.GuardedDirIntakeReader
+		if config.Intake != nil {
+			intakeTrust, err := securefiles.LoadTLS(config.Intake.TLS)
+			if err != nil {
+				return err
+			}
+			pubRaw, err := hex.DecodeString(config.Intake.PublicKeyHex)
+			if err != nil || len(pubRaw) != ed25519.PublicKeySize {
+				return errConfig
+			}
+			intakeClient, err := dirintake.NewAuthorityClient(config.Intake.Endpoint, config.Intake.ServerSPKI, intakeTrust, ed25519.PublicKey(pubRaw))
+			if err != nil {
+				return err
+			}
+			intake = dirintake.NewCoordinator(dirintake.CoordinatorConfig{Authority: intakeClient})
 		}
 		var signer ed25519.PrivateKey
 		if config.CreateSeed != "" {
@@ -131,7 +176,9 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 			provider = &tier1writer.GuardedDirProviderEnrollment{Policy: policy, Metadata: metadata, Stock: source, Owner: dispatch}
 		}
 
-		entries = append(entries, tier1writer.GuardedDirWriterEnrollment{Route: config.Route, Lease: lease, Reader: reader, Provider: provider, RetainedOnly: config.RetainedOnly, OriginalOwner: originalOwner,
+		entries = append(entries, tier1writer.GuardedDirWriterEnrollment{
+			Route: config.Route, Lease: lease, Reader: reader, Fence: fence, Intake: intake,
+			Provider: provider, RetainedOnly: config.RetainedOnly, OriginalOwner: originalOwner,
 			OwnerEndpoint: config.OwnerEndpoint, OwnerTLS: ownerTrust, CreateSigner: signer,
 			ObservePool: func(ctx context.Context, scope admission.StockProviderAuthority) (stockidentity.Observation, error) {
 				return stockidentity.Observe(ctx, stockidentity.Configuration{Endpoint: garm.Endpoint, TLS: trust,

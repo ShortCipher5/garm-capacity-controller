@@ -39,6 +39,7 @@ type GuardedDirWriterEnrollment struct {
 	RetainedOnly  bool
 	OriginalOwner GuardedDirProviderOwner
 	Intake        GuardedDirIntakeReader
+	Fence         GuardedDirGenerationFence
 	Route         admission.GuardedDirRoute
 	Lease         *dircustody.Client
 	Reader        *dircustody.Client
@@ -172,6 +173,11 @@ func (s *Server) AttachGuardedDirWriter(ctx context.Context, entries []GuardedDi
 		if err != nil || !entry.Route.MatchesOwnerEpoch(observed) {
 			return ErrUnavailable
 		}
+		if entry.Fence != nil {
+			if err := entry.Fence.VerifyCurrent(ctx, a); err != nil {
+				return ErrConflict
+			}
+		}
 		if entry.Route.PreviousAllocationSHA == "" {
 			if _, err := s.store.BindOrVerifyNativeOwnerEpoch(ctx, owner.DomainBindingSequence, observed); err != nil {
 				return err
@@ -205,6 +211,57 @@ func (s *Server) dirEntry(key string) GuardedDirWriterEnrollment {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.guardedDir[key]
+}
+
+// verifyInstalledGuardedDirCustody checks that a pure guarded-dir activation
+// has every activated dir scope backed by an attached active lane with a live
+// owner epoch and a separately verified independent generation fence outside
+// the writer restore domain. It never falls back to stock or ZFS custody.
+func (s *Server) verifyInstalledGuardedDirCustody(ctx context.Context, act admission.Tier1ActivationRecord) bool {
+	if len(act.Spec.Scopes) == 0 {
+		return false
+	}
+	s.mu.Lock()
+	lanes := make([]GuardedDirWriterEnrollment, 0, len(s.guardedDir))
+	for _, lane := range s.guardedDir {
+		if !lane.RetainedOnly {
+			lanes = append(lanes, lane)
+		}
+	}
+	s.mu.Unlock()
+	if len(lanes) == 0 {
+		return false
+	}
+	covered := make(map[string]bool, len(act.Spec.Scopes))
+	for _, scope := range act.Spec.Scopes {
+		if scope.StorageBackend != nativeidentity.DirStorageBackend {
+			return false
+		}
+		covered[scope.PoolID] = false
+	}
+	for _, lane := range lanes {
+		a := lane.Route.Allocation
+		if _, ok := covered[a.GARMPoolID]; !ok {
+			continue
+		}
+		if lane.Lease == nil || lane.Reader == nil || lane.Fence == nil {
+			return false
+		}
+		if lane.Fence.VerifyCurrent(ctx, a) != nil {
+			return false
+		}
+		observed, err := nativeidentity.ObserveOwnerEpoch(ctx, lane.owner)
+		if err != nil || !lane.Route.MatchesOwnerEpoch(observed) {
+			return false
+		}
+		covered[a.GARMPoolID] = true
+	}
+	for _, ok := range covered {
+		if !ok {
+			return false
+		}
+	}
+	return ctx.Err() == nil
 }
 
 func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role admission.Tier1WriterRole, peer string) bool {
@@ -245,7 +302,7 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			return true
 		}
 		lane := s.dirEntry(in.RequestKey)
-		if lane.Lease == nil {
+		if lane.Lease == nil || (lane.Fence != nil && lane.Fence.VerifyCurrent(ctx, lane.Route.Allocation) != nil) {
 			failed()
 			return true
 		}
@@ -278,7 +335,7 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			return true
 		}
 		lane := s.dirEntry(in.Placement.Key)
-		if lane.Lease == nil {
+		if lane.Lease == nil || (lane.Fence != nil && lane.Fence.VerifyCurrent(ctx, lane.Route.Allocation) != nil) {
 			failed()
 			return true
 		}
@@ -311,7 +368,8 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			return true
 		}
 		lane := s.dirEntry(in.RequestKey)
-		if lane.Lease == nil || len(lane.CreateSigner) == 0 || peer != lane.owner.OwnerClientLeaf {
+		if lane.Lease == nil || len(lane.CreateSigner) == 0 || peer != lane.owner.OwnerClientLeaf ||
+			(lane.Fence != nil && lane.Fence.VerifyCurrent(ctx, lane.Route.Allocation) != nil) {
 			failed()
 			return true
 		}
