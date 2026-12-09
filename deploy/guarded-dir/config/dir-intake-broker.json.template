@@ -2,6 +2,7 @@
   "enable_intake_broker": false,
   "mediated_egress_enforced": false,
   "authority_listen": "127.0.0.1:9447",
+  "capsule_relay": null,
   "proxy_listen": "10.200.1.1:9448",
   "mediation_ca_cert_file": "/etc/garm-dir-intake-broker/broker-control-plane-ca.pem",
   "mediation_ca_key_file": "/etc/garm-dir-intake-broker/broker-control-plane-ca.key",

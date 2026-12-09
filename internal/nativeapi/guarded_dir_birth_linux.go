@@ -202,3 +202,23 @@ func (t guardedDirBirthTransport) RoundTrip(r *http.Request) (*http.Response, er
 	}
 	return t.domain.RoundTrip(r)
 }
+
+// CheckDirCapsuleIdentity joins a guardian-authenticated Unix transport to
+// the enrolled Incus identity. It is a read only; it does not claim a pool
+// birth, grant guest execution, or adopt a native lifecycle client.
+func CheckDirCapsuleIdentity(ctx context.Context, transport http.RoundTripper, a nativeidentity.DirAllocation, lxcVersion string) error {
+	if ctx == nil || transport == nil || !a.Valid() || !a.Staged() ||
+		a.NativeProject != "default" || !validNativeDriverVersion(lxcVersion) {
+		return ErrNative
+	}
+	client := &http.Client{Transport: transport, Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return ErrNative }}
+	raw, resp, err := resourceExchange(ctx, client, http.MethodGet, "/1.0", "")
+	if err != nil || resp.StatusCode != http.StatusOK || !protectedStartupListenersEmpty(raw) {
+		return ErrNative
+	}
+	id, err := parsePinnedIncusIdentity(raw, a.DomainID, time.Now().UTC(), GuardedDirNativeVersion, lxcVersion, a.NativeProject)
+	if err != nil || id.ServerKey() != a.NativeServerKey || id.Origin() != a.NativeOrigin || id.Scope() != a.NativeScope {
+		return ErrNative
+	}
+	return nil
+}

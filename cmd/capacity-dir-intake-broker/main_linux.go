@@ -45,14 +45,22 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
+	"golang.org/x/sys/unix"
 )
 
 const usage = "capacity-dir-intake-broker provision|provision-ca|preflight|serve [--allow-experimental-dir-intake-broker] PRIVATE_CONFIG"
+
+type capsuleRelayConfig struct {
+	Listen       string               `json:"listen"`
+	TLS          securefiles.TLSFiles `json:"tls"`
+	GuardianSPKI string               `json:"guardian_spki_sha256"`
+}
 
 type configuration struct {
 	EnableIntakeBroker     bool                                 `json:"enable_intake_broker"`
 	MediatedEgressEnforced bool                                 `json:"mediated_egress_enforced"`
 	AuthorityListen        string                               `json:"authority_listen"`
+	CapsuleRelay           *capsuleRelayConfig                  `json:"capsule_relay,omitempty"`
 	ProxyListen            string                               `json:"proxy_listen"`
 	MediationCACertFile    string                               `json:"mediation_ca_cert_file"`
 	MediationCAKeyFile     string                               `json:"mediation_ca_key_file"`
@@ -372,6 +380,26 @@ func writeExclusiveFile(path string, data []byte, perm os.FileMode) error {
 	return os.Chmod(path, perm)
 }
 
+func isolatedCapsuleRelayProcess() bool {
+	if os.Getpid() != 1 {
+		return false
+	}
+	noNewPrivileges, err := unix.PrctlRetInt(unix.PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)
+	if err != nil || noNewPrivileges != 1 {
+		return false
+	}
+	// The same-UID broker must not gain host mount, network or process
+	// authority. The disposable unit's private PID namespace and empty
+	// bounding set are prerequisites for hiding the authority from it.
+	for _, cap := range []uintptr{unix.CAP_SYS_ADMIN, unix.CAP_SYS_PTRACE, unix.CAP_NET_ADMIN, unix.CAP_DAC_OVERRIDE, unix.CAP_DAC_READ_SEARCH} {
+		bounded, err := unix.PrctlRetInt(unix.PR_CAPBSET_READ, cap, 0, 0, 0)
+		if err != nil || bounded != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func serve(ctx context.Context, cfg configuration) error {
 	if !cfg.EnableIntakeBroker || !cfg.MediatedEgressEnforced ||
 		!validPrivateListen(cfg.AuthorityListen) || !validPrivateListen(cfg.ProxyListen) ||
@@ -384,6 +412,15 @@ func serve(ctx context.Context, cfg configuration) error {
 	mediationCA, err := loadMediationCAFromConfig(cfg)
 	if err != nil {
 		return err
+	}
+	// The paused authority authenticates this listener before release. The
+	// disposable broker must open uncommissioned so neither side waits on
+	// the other's startup proof.
+	if cfg.CapsuleRelay != nil && (!cfg.Enrollment.AllowDynamicCommission || cfg.Enrollment.RunnerID != 0) {
+		return dirintake.ErrIntakeConflict
+	}
+	if cfg.CapsuleRelay != nil && !isolatedCapsuleRelayProcess() {
+		return fmt.Errorf("capsule relay requires the disposable broker PID and capability isolation: %w", dirintake.ErrIntakeAuthorityUnavailable)
 	}
 	if !cfg.Enrollment.RequireContinuity || cfg.ContinuityAuthority == nil ||
 		cfg.Enrollment.NoDirectPathEgress == nil ||
@@ -471,11 +508,48 @@ func serve(ctx context.Context, cfg configuration) error {
 		IdleTimeout:       15 * time.Second,
 		MaxHeaderBytes:    16384,
 	}
+	var capsuleRelay net.Listener
+	if cfg.CapsuleRelay != nil {
+		if !validPrivateListen(cfg.CapsuleRelay.Listen) || cfg.CapsuleRelay.Listen == cfg.AuthorityListen || cfg.CapsuleRelay.Listen == cfg.ProxyListen {
+			return dirintake.ErrIntakeAuthorityUnavailable
+		}
+		for _, path := range []string{cfg.CapsuleRelay.TLS.CA, cfg.CapsuleRelay.TLS.Certificate, cfg.CapsuleRelay.TLS.Key} {
+			if managedgarm.ValidateSupervisorFilePath(path) != nil {
+				return dirintake.ErrIntakeAuthorityUnavailable
+			}
+		}
+		relayTLS, err := securefiles.LoadTLS(cfg.CapsuleRelay.TLS)
+		if err != nil {
+			return err
+		}
+		if dirintake.TLSServerPin(relayTLS) == dirintake.TLSServerPin(authTLS) ||
+			cfg.CapsuleRelay.GuardianSPKI == dirintake.TLSServerPin(authTLS) ||
+			cfg.CapsuleRelay.GuardianSPKI == cfg.OwnerSPKI || cfg.CapsuleRelay.GuardianSPKI == cfg.ReaderSPKI ||
+			cfg.CapsuleRelay.GuardianSPKI == cfg.CommissionerSPKI {
+			return dirintake.ErrIntakeAuthorityUnavailable
+		}
+		listener, err := net.Listen("tcp", cfg.CapsuleRelay.Listen)
+		if err != nil {
+			return err
+		}
+		defer listener.Close()
+		capsuleRelay, err = dirintake.NewBrokerRelayListener(listener, relayTLS, cfg.CapsuleRelay.GuardianSPKI)
+		if err != nil {
+			return err
+		}
+		defer capsuleRelay.Close()
+	}
 	proxySrv.SetKeepAlivesEnabled(false)
 
 	done := make(chan error, 2)
 	go func() { done <- authSrv.ListenAndServeTLS("", "") }()
-	go func() { done <- proxySrv.ListenAndServe() }()
+	go func() {
+		if capsuleRelay != nil {
+			done <- proxySrv.Serve(capsuleRelay)
+			return
+		}
+		done <- proxySrv.ListenAndServe()
+	}()
 
 	select {
 	case err := <-done:

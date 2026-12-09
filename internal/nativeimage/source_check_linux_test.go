@@ -74,3 +74,29 @@ func TestCheckSourceInventoryOnly(t *testing.T) {
 		t.Fatalf("expected cancelled inspection refusal, got %+v, %v", got, err)
 	}
 }
+
+func TestDirCapsuleManifestKeepsPinnedIncusSevenSeparateFromZFSRuntime(t *testing.T) {
+	m := fixture()
+	m.Version, m.IncusVersion, m.ZFSVersion = DirCapsuleVersion, "7.0.2", ""
+	for _, file := range required {
+		delete(m.Files, file)
+	}
+	for _, file := range dirRequired {
+		m.Files[file] = File{SHA256: strings.Repeat("a", 64), Mode: 0555}
+	}
+	m.Files["usr/lib/os-release"] = File{SHA256: strings.Repeat("b", 64), Mode: 0444}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodeApprovedManifest(raw, m.Digest(), Manifest.validateDirCapsule); err != nil {
+		t.Fatalf("disposable ext4 manifest rejected: %v", err)
+	}
+	if _, err := decodeApprovedManifest(raw, m.Digest(), Manifest.Validate); err == nil {
+		t.Fatal("legacy launcher accepted a dir capsule manifest")
+	}
+	m.Files[DirCapsuleState+"/adopted-pool"] = File{SHA256: strings.Repeat("c", 64), Mode: 0444}
+	if m.validateDirCapsule() == nil {
+		t.Fatal("approved runtime would overlay unexpected contents at the allocation mount")
+	}
+}

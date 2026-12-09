@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativedns"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativelxc"
 	"io"
 	"path"
@@ -19,7 +20,13 @@ import (
 
 var ErrImage = errors.New("native runtime image input or reproducibility check refused")
 
-const Version = "native-runtime-image/v3"
+const (
+	Version           = "native-runtime-image/v3"
+	DirCapsuleVersion = "dir-capsule-runtime/v1"
+	DirCapsuleStage   = "usr/lib/garm-capacity/dir-egress-stage"
+	DirCapsuleIP      = "usr/bin/ip"
+	DirCapsuleState   = "var/lib/garm-dir-capsule"
+)
 
 type File struct {
 	SHA256 string `json:"sha256"`
@@ -41,7 +48,22 @@ type Manifest struct {
 }
 
 var required = []string{"usr/lib/garm-capacity/native-stage", "usr/lib/garm-capacity/quota-read", "usr/libexec/incus/incusd", "usr/sbin/zfs"}
+var dirRequired = []string{DirCapsuleStage, DirCapsuleIP, "usr/libexec/incus/incusd"}
 var emptyDirs = []string{"dev", "proc", "sys", "run", "tmp", "var/lib/garm-capacity-native"}
+
+func (m Manifest) runtimeDirs() []string {
+	if m.Version == DirCapsuleVersion {
+		return append(emptyDirs, DirCapsuleState)
+	}
+	return emptyDirs
+}
+
+func (m Manifest) requiredExecutables() []string {
+	if m.Version == DirCapsuleVersion {
+		return dirRequired
+	}
+	return required
+}
 
 func hash(s string) bool {
 	b, e := hex.DecodeString(s)
@@ -51,6 +73,24 @@ func relative(s string) bool {
 	return s != "" && s != "." && !strings.HasPrefix(s, "/") && path.Clean(s) == s && s != ".." && !strings.HasPrefix(s, "../") && !strings.ContainsAny(s, "\x00\n\r\\")
 }
 func (m Manifest) Validate() error {
+	if m.Version != Version || m.IncusVersion != "6.0.4" || m.ZFSVersion != "2.2.6" {
+		return ErrImage
+	}
+	return m.validateInventory()
+}
+
+func (m Manifest) validateDirCapsule() error {
+	if m.Version != DirCapsuleVersion || m.IncusVersion != nativeidentity.DirIncusVersion || m.ZFSVersion != "" {
+		return ErrImage
+	}
+	osRelease, err := m.resolve("usr/lib/os-release")
+	if err != nil || m.Files[osRelease].Mode != 0444 {
+		return ErrImage
+	}
+	return m.validateInventory()
+}
+
+func (m Manifest) validateInventory() error {
 	resolver, e := nativedns.Content(m.DNSResolvers)
 	if e != nil {
 		return ErrImage
@@ -61,7 +101,7 @@ func (m Manifest) Validate() error {
 		return ErrImage
 	}
 
-	if m.Version != Version || m.Epoch < 1 || m.Epoch > 2147483647 || m.SizeMiB < 64 || m.SizeMiB > 16384 || (m.Architecture != "amd64" && m.Architecture != "arm64") || m.IncusVersion != "6.0.4" || m.ZFSVersion != "2.2.6" || len(m.Files) < len(required) || len(m.Files) > 20000 || len(m.Links) > 20000 {
+	if m.Epoch < 1 || m.Epoch > 2147483647 || m.SizeMiB < 64 || m.SizeMiB > 16384 || (m.Architecture != "amd64" && m.Architecture != "arm64") || len(m.Files) > 20000 || len(m.Links) > 20000 {
 		return ErrImage
 	}
 	if !m.validLXC() {
@@ -77,18 +117,18 @@ func (m Manifest) Validate() error {
 		if _, ok := m.Links[p]; ok {
 			return ErrImage
 		}
-		if reserved(p) {
+		if m.reserved(p) {
 			return ErrImage
 		}
 	}
-	for _, p := range required {
+	for _, p := range m.requiredExecutables() {
 		f, ok := m.Files[p]
 		if !ok || f.Mode != 0555 {
 			return ErrImage
 		}
 	}
 	for p, target := range m.Links {
-		if !relative(p) || reserved(p) || target == "" || strings.ContainsAny(target, "\x00\n\r\\") {
+		if !relative(p) || m.reserved(p) || target == "" || strings.ContainsAny(target, "\x00\n\r\\") {
 			return ErrImage
 		}
 		if _, e := m.resolve(p); e != nil {
@@ -107,8 +147,8 @@ func (m Manifest) Validate() error {
 	}
 	return nil
 }
-func reserved(p string) bool {
-	for _, d := range emptyDirs {
+func (m Manifest) reserved(p string) bool {
+	for _, d := range m.runtimeDirs() {
 		if p == d || strings.HasPrefix(p, d+"/") {
 			return true
 		}

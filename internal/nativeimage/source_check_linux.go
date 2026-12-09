@@ -35,13 +35,30 @@ func CheckSource(ctx context.Context, source, manifestPath, expected string) (So
 // inventory against the approved manifest. It accepts one read-only ext4
 // root mount and rejects every overlay below it.
 func CheckMountedRuntime(ctx context.Context, source, manifestPath, expected string) error {
-	var fs unix.Statfs_t
-	const flags = unix.ST_RDONLY | unix.ST_NOSUID | unix.ST_NODEV
-	if unix.Statfs(source, &fs) != nil || fs.Type != unix.EXT4_SUPER_MAGIC || fs.Flags&flags != flags {
+	if !protectedExt4(source) {
 		return ErrImage
 	}
 	_, err := checkSourcePath(ctx, source, manifestPath, expected, true)
 	return err
+}
+
+// CheckMountedDirCapsuleRuntime checks the approved Incus 7 dir image and
+// its actual mounted inventory without accepting legacy runtime manifests.
+func CheckMountedDirCapsuleRuntime(ctx context.Context, source, manifestPath, expected string) (Manifest, error) {
+	if !absolute(source) || safeDir(source) != nil || !protectedExt4(source) {
+		return Manifest{}, ErrImage
+	}
+	m, err := readApprovedManifest(ctx, manifestPath, expected, Manifest.validateDirCapsule)
+	if err != nil || inspectTree(source, m, true) != nil || ctx.Err() != nil {
+		return Manifest{}, ErrImage
+	}
+	return m, nil
+}
+
+func protectedExt4(source string) bool {
+	var fs unix.Statfs_t
+	const flags = unix.ST_RDONLY | unix.ST_NOSUID | unix.ST_NODEV
+	return unix.Statfs(source, &fs) == nil && fs.Type == unix.EXT4_SUPER_MAGIC && fs.Flags&flags == flags
 }
 
 func checkSourcePath(ctx context.Context, source, manifestPath, expected string, mountedImage bool) (SourceCheck, error) {
@@ -58,6 +75,10 @@ func checkSourcePath(ctx context.Context, source, manifestPath, expected string,
 // ReadApprovedManifest verifies the private input before any runtime mount or
 // daemon is created. The caller must still verify the actual artifact bytes.
 func ReadApprovedManifest(ctx context.Context, manifestPath, expected string) (Manifest, error) {
+	return readApprovedManifest(ctx, manifestPath, expected, Manifest.Validate)
+}
+
+func readApprovedManifest(ctx context.Context, manifestPath, expected string, validate func(Manifest) error) (Manifest, error) {
 	if ctx == nil || ctx.Err() != nil || !hash(expected) || !absolute(manifestPath) ||
 		safeDir(filepath.Dir(manifestPath)) != nil {
 		return Manifest{}, ErrImage
@@ -76,23 +97,23 @@ func ReadApprovedManifest(ctx context.Context, manifestPath, expected string) (M
 	if err != nil {
 		return Manifest{}, ErrImage
 	}
-	return decodeApprovedManifest(raw, expected)
+	return decodeApprovedManifest(raw, expected, validate)
 }
 
 func checkSource(ctx context.Context, raw []byte, expected string, inspectSource func(Manifest) error) (SourceCheck, error) {
 	if ctx == nil || ctx.Err() != nil {
 		return SourceCheck{}, ErrImage
 	}
-	m, err := decodeApprovedManifest(raw, expected)
+	m, err := decodeApprovedManifest(raw, expected, Manifest.Validate)
 	if err != nil || inspectSource(m) != nil || ctx.Err() != nil {
 		return SourceCheck{}, ErrImage
 	}
 	return SourceCheck{ManifestSHA256: expected, SourceInventoryMatched: true}, nil
 }
 
-func decodeApprovedManifest(raw []byte, expected string) (Manifest, error) {
+func decodeApprovedManifest(raw []byte, expected string, validate func(Manifest) error) (Manifest, error) {
 	var m Manifest
-	if !hash(expected) || len(raw) > sourceManifestLimit || decodeInspection(raw, &m) != nil || m.Validate() != nil || m.Digest() != expected {
+	if !hash(expected) || len(raw) > sourceManifestLimit || decodeInspection(raw, &m) != nil || validate(m) != nil || m.Digest() != expected {
 		return Manifest{}, ErrImage
 	}
 	canonical, err := json.Marshal(m)

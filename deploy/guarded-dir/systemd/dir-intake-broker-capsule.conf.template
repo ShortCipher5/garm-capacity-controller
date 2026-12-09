@@ -1,0 +1,8 @@
+# Disposable capsule relay only. Install as a drop-in for the static broker
+# service on Debian 13. The base service hides the authority mounts, drops all
+# capabilities and sets NoNewPrivileges=yes.
+[Service]
+PrivatePIDs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6

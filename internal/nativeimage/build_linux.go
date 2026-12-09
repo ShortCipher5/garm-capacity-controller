@@ -35,7 +35,23 @@ type buildSpec struct {
 // installs a package, contacts a host or enables a service. Two independent image
 // builds must be byte-identical or the attempt fails and remains for diagnosis.
 func Build(ctx context.Context, c Configuration, m Manifest) (Result, error) {
-	if os.Geteuid() != 0 || ctx == nil || ctx.Err() != nil || m.Validate() != nil || !absolute(c.Source) || !absolute(c.Destination) || safeDir(c.Source) != nil || safeDir(filepath.Dir(c.Destination)) != nil {
+	if m.Validate() != nil {
+		return Result{}, ErrImage
+	}
+	return build(ctx, c, m)
+}
+
+// BuildDirCapsule builds a new ext4 runtime for the disposable guarded dir
+// capsule. Its manifest is accepted only by the separate dir capsule path.
+func BuildDirCapsule(ctx context.Context, c Configuration, m Manifest) (Result, error) {
+	if m.validateDirCapsule() != nil {
+		return Result{}, ErrImage
+	}
+	return build(ctx, c, m)
+}
+
+func build(ctx context.Context, c Configuration, m Manifest) (Result, error) {
+	if os.Geteuid() != 0 || ctx == nil || ctx.Err() != nil || !absolute(c.Source) || !absolute(c.Destination) || safeDir(c.Source) != nil || safeDir(filepath.Dir(c.Destination)) != nil {
 		return Result{}, ErrImage
 	}
 	if inspect(c.Source, m) != nil {
@@ -230,7 +246,7 @@ func inspectTree(root string, m Manifest, mountedImage bool) error {
 					return nil
 				}
 			}
-			for _, v := range emptyDirs {
+			for _, v := range m.runtimeDirs() {
 				if v == rel || strings.HasPrefix(v, rel+"/") {
 					return nil
 				}
@@ -282,7 +298,7 @@ func inspectTree(root string, m Manifest, mountedImage bool) error {
 				return e
 			}
 		} else {
-			for _, r := range required {
+			for _, r := range m.requiredExecutables() {
 				if r == rel {
 					return ErrImage
 				}
@@ -343,7 +359,7 @@ func materialize(source, root string, m Manifest) error {
 			return ErrImage
 		}
 	}
-	for _, p := range emptyDirs {
+	for _, p := range m.runtimeDirs() {
 		if os.MkdirAll(filepath.Join(root, p), 0755) != nil {
 			return ErrImage
 		}
