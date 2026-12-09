@@ -180,7 +180,7 @@ func Materialize(p Payload, b Binding) ([2]File, error) {
 	}
 	p, e = Decode(raw)
 	if e != nil || !ValidHash(b.DomainID) || !ValidHash(b.PolicyDigest) || !ValidHash(b.ImageFingerprint) || !uuid(b.ResourceID) {
-		if errors.Is(e, ErrCredentialIsolationRequired) {
+		if errors.Is(e, ErrCredentialIsolationRequired) || errors.Is(e, ErrUnapprovedRunnerRelease) {
 			return [2]File{}, e
 		}
 		return [2]File{}, ErrPayload

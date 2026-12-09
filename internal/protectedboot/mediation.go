@@ -10,10 +10,27 @@ import (
 )
 
 const (
+	// PinnedRunnerRelease is the exact stock actions/runner release reviewed
+	// and currently accepted by GitHub Actions for the controlled test lane
+	// (actions/runner v2.338.2, published 2026-10-26).
+	PinnedRunnerRelease = "2.338.2"
+
 	// PinnedRunnerProtocolProfilePrefix binds the stock actions/runner protocol
-	// family (V2 broker /message + /acquirejob + /completejob and V1 fallback)
-	// to an explicitly reviewed stock actions/runner release.
+	// family (V2 broker /session + /message + /acknowledge + /acquirejob +
+	// /completejob and V1 fallback) to an explicitly reviewed stock release.
 	PinnedRunnerProtocolProfilePrefix = "github-actions-jit-v2-v1/"
+
+	// PinnedRunnerProtocolProfile is the exact reviewed protocol profile paired
+	// with PinnedRunnerRelease. Unknown or older releases stay held.
+	PinnedRunnerProtocolProfile = PinnedRunnerProtocolProfilePrefix + PinnedRunnerRelease
+
+	// PinnedRunnerArchiveSHA256LinuxX64 is the official SHA-256 digest of
+	// actions-runner-linux-x64-2.338.2.tar.gz from actions/runner v2.338.2.
+	PinnedRunnerArchiveSHA256LinuxX64 = "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
+
+	// PinnedRunnerArchiveSHA256LinuxARM64 is the official SHA-256 digest of
+	// actions-runner-linux-arm64-2.338.2.tar.gz from actions/runner v2.338.2.
+	PinnedRunnerArchiveSHA256LinuxARM64 = "670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945"
 
 	// ControlPlaneCAPath is the fixed root-owned path inside the guest where
 	// the narrowly scoped, Name-Constrained per-runner broker CA PEM is mounted.
@@ -35,19 +52,62 @@ var (
 	// workflows are requested on stock actions/runner without a reviewed
 	// listener/worker credential isolation boundary.
 	ErrCredentialIsolationRequired = errors.New("arbitrary workflows require reviewed listener/worker credential isolation not enforced by stock actions/runner")
+
+	// ErrUnapprovedRunnerRelease is returned whenever a runner release,
+	// architecture, archive checksum, or protocol profile does not match the
+	// exact reviewed and GitHub-accepted actions/runner pin.
+	ErrUnapprovedRunnerRelease = errors.New("unapproved actions/runner release or archive pin; unknown versions remain held")
 )
+
+// ApprovedRunnerArchive describes an exact reviewed stock actions/runner
+// release tarball accepted for the controlled test lane.
+type ApprovedRunnerArchive struct {
+	Release  string
+	Arch     string
+	Filename string
+	SHA256   string
+}
+
+// ApprovedRunnerArchiveFor returns the exact pinned actions/runner archive
+// metadata if and only if (release, arch) matches the reviewed current pin.
+// Unknown or deprecated versions (including older 2.321.0) are refused.
+func ApprovedRunnerArchiveFor(release, arch string) (ApprovedRunnerArchive, error) {
+	if release != PinnedRunnerRelease {
+		return ApprovedRunnerArchive{}, ErrUnapprovedRunnerRelease
+	}
+	switch arch {
+	case "x64":
+		return ApprovedRunnerArchive{
+			Release:  PinnedRunnerRelease,
+			Arch:     "x64",
+			Filename: "actions-runner-linux-x64-" + PinnedRunnerRelease + ".tar.gz",
+			SHA256:   PinnedRunnerArchiveSHA256LinuxX64,
+		}, nil
+	case "arm64":
+		return ApprovedRunnerArchive{
+			Release:  PinnedRunnerRelease,
+			Arch:     "arm64",
+			Filename: "actions-runner-linux-arm64-" + PinnedRunnerRelease + ".tar.gz",
+			SHA256:   PinnedRunnerArchiveSHA256LinuxARM64,
+		}, nil
+	default:
+		return ApprovedRunnerArchive{}, ErrUnapprovedRunnerRelease
+	}
+}
 
 // ControlPlaneMediation binds the pinned stock Runner.Listener to the enrolled
 // host-side per-runner intake broker over narrowly scoped TLS trust.
 type ControlPlaneMediation struct {
-	ProtocolProfile    string   `json:"protocol_profile"`
-	WorkflowLane       string   `json:"workflow_lane"`
-	AllowedWorkflowIDs []int64  `json:"allowed_workflow_ids,omitempty"`
-	ProxyURL           string   `json:"proxy_url"`
-	CAPath             string   `json:"ca_path"`
-	CASHA256           string   `json:"ca_sha256"`
-	ControlPlaneHosts  []string `json:"control_plane_hosts"`
-	NoProxy            string   `json:"no_proxy"`
+	ProtocolProfile     string   `json:"protocol_profile"`
+	RunnerArch          string   `json:"runner_arch"`
+	RunnerArchiveSHA256 string   `json:"runner_archive_sha256"`
+	WorkflowLane        string   `json:"workflow_lane"`
+	AllowedWorkflowIDs  []int64  `json:"allowed_workflow_ids,omitempty"`
+	ProxyURL            string   `json:"proxy_url"`
+	CAPath              string   `json:"ca_path"`
+	CASHA256            string   `json:"ca_sha256"`
+	ControlPlaneHosts   []string `json:"control_plane_hosts"`
+	NoProxy             string   `json:"no_proxy"`
 }
 
 // AllowedControlPlaneHost reports whether host is strictly within the pinned
@@ -88,9 +148,10 @@ func AllowedControlPlaneHost(host string) bool {
 	return true
 }
 
-// ValidateMediation enforces strict pinning of the runner protocol profile,
-// controlled-test-lane workflow separation, private host proxy endpoint,
-// narrowly scoped CA path/digest, and runner control-plane host allowlist.
+// ValidateMediation enforces strict pinning of the reviewed runner release,
+// archive digest, protocol profile, controlled-test-lane workflow separation,
+// private host proxy endpoint, narrowly scoped CA path/digest, and runner
+// control-plane host allowlist.
 func ValidateMediation(m *ControlPlaneMediation, runnerRelease string) error {
 	if m == nil {
 		return nil
@@ -111,9 +172,12 @@ func ValidateMediation(m *ControlPlaneMediation, runnerRelease string) error {
 		}
 		prevID = id
 	}
-	wantProfile := PinnedRunnerProtocolProfilePrefix + runnerRelease
-	if runnerRelease == "" || m.ProtocolProfile != wantProfile {
-		return ErrPayload
+	archive, err := ApprovedRunnerArchiveFor(runnerRelease, m.RunnerArch)
+	if err != nil {
+		return err
+	}
+	if m.ProtocolProfile != PinnedRunnerProtocolProfile || m.RunnerArchiveSHA256 != archive.SHA256 {
+		return ErrUnapprovedRunnerRelease
 	}
 	u, err := url.Parse(m.ProxyURL)
 	if err != nil || u.Scheme != "http" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {

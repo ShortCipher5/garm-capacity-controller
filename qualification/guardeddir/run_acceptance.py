@@ -49,7 +49,13 @@ EVIDENCE_VERIFICATION = "disposable_installed_outcome_verification"
 
 REQUIRED_INTAKE_FENCE_VERSION = "garm-native-dir-intake-fence/v1"
 REQUIRED_WORKFLOW_LANE = "controlled_test_lane"
+PINNED_RUNNER_RELEASE = "2.338.2"
 REQUIRED_PROTOCOL_PROFILE_PREFIX = "github-actions-jit-v2-v1/"
+PINNED_PROTOCOL_PROFILE = REQUIRED_PROTOCOL_PROFILE_PREFIX + PINNED_RUNNER_RELEASE
+APPROVED_RUNNER_ARCHIVES = {
+    "x64": "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40",
+    "arm64": "670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945",
+}
 REQUIRED_BINARIES = (
     "capacity-native-domain",
     "capacity-dir-custodian",
@@ -238,7 +244,7 @@ def preflight_host(manifest: AcceptanceManifest, host: HostSpec, runner: Runner)
     if not ok:
         holds.append(f"{host.name}:dir_acceptance_failed")
 
-    # 2. Read-only dir owner preflight (includes platform boundary + intake authority status)
+    # 2. Read-only dir owner preflight (includes platform boundary + intake authority status + runner release pin)
     ok, data, err = invoke([manifest.native_domain_bin, "--check-dir-owner-config", "--dir-owner-config", host.owner_config])
     checks["dir_owner"] = {"ok": ok, "data": data, "error": err}
     if not ok:
@@ -246,6 +252,8 @@ def preflight_host(manifest: AcceptanceManifest, host: HostSpec, runner: Runner)
     else:
         for reason in data.get("hold_reasons") or []:
             holds.append(f"{host.name}:owner:{reason}")
+        if data.get("runner_release") != PINNED_RUNNER_RELEASE:
+            holds.append(f"{host.name}:owner:unapproved_runner_release")
 
     # 3. Read-only dir custodian preflight
     ok, data, err = invoke([manifest.custodian_bin, "preflight", host.custodian_config])
@@ -280,6 +288,12 @@ def preflight_host(manifest: AcceptanceManifest, host: HostSpec, runner: Runner)
                 holds.append(f"{host.name}:intake_broker:mediation_ca_unproven")
             if data.get("workflow_lane") != REQUIRED_WORKFLOW_LANE:
                 holds.append(f"{host.name}:intake_broker:workflow_lane_not_controlled_test")
+            if data.get("runner_release") != PINNED_RUNNER_RELEASE or data.get("protocol_profile") != PINNED_PROTOCOL_PROFILE:
+                holds.append(f"{host.name}:intake_broker:unapproved_runner_release")
+            if data.get("registration_eligible") is not True:
+                holds.append(f"{host.name}:intake_broker:registration_eligibility_unverified")
+            if data.get("runtime_eligible") is not True:
+                holds.append(f"{host.name}:intake_broker:runtime_eligibility_unverified")
 
     return {
         "host": host.name,
@@ -358,7 +372,10 @@ def build_outcome_template(manifest: AcceptanceManifest) -> dict[str, Any]:
         "topology": topo,
         "environment": {
             "git_sha": "<40-char lowercase hex git commit SHA>",
-            "protocol_profile": "github-actions-jit-v2-v1/2.321.0",
+            "runner_release": PINNED_RUNNER_RELEASE,
+            "runner_arch": "x64",
+            "runner_archive_sha256": APPROVED_RUNNER_ARCHIVES["x64"],
+            "protocol_profile": PINNED_PROTOCOL_PROFILE,
             "workflow_lane": REQUIRED_WORKFLOW_LANE,
             "allowed_workflow_ids": [0],
             "binary_digests": {name: "<64-char lowercase hex sha256>" for name in REQUIRED_BINARIES},
@@ -622,9 +639,15 @@ def verify_observed_outcome(
     else:
         if not _is_hex40(env.get("git_sha")):
             fail("environment.git_sha must be a 40-char lowercase hex SHA")
-        prof = env.get("protocol_profile")
-        if not isinstance(prof, str) or not prof.startswith(REQUIRED_PROTOCOL_PROFILE_PREFIX) or len(prof) <= len(REQUIRED_PROTOCOL_PROFILE_PREFIX):
-            fail(f"environment.protocol_profile must start with {REQUIRED_PROTOCOL_PROFILE_PREFIX!r}")
+        if env.get("runner_release") != PINNED_RUNNER_RELEASE:
+            fail(f"environment.runner_release must equal pinned GitHub-accepted release {PINNED_RUNNER_RELEASE!r}")
+        arch = env.get("runner_arch")
+        if not isinstance(arch, str) or arch not in APPROVED_RUNNER_ARCHIVES:
+            fail(f"environment.runner_arch must be one of {sorted(APPROVED_RUNNER_ARCHIVES.keys())}")
+        elif env.get("runner_archive_sha256") != APPROVED_RUNNER_ARCHIVES[arch]:
+            fail("environment.runner_archive_sha256 does not match pinned official actions/runner archive SHA-256")
+        if env.get("protocol_profile") != PINNED_PROTOCOL_PROFILE:
+            fail(f"environment.protocol_profile must equal {PINNED_PROTOCOL_PROFILE!r}")
         if env.get("workflow_lane") != REQUIRED_WORKFLOW_LANE:
             fail(f"environment.workflow_lane must be {REQUIRED_WORKFLOW_LANE!r} (arbitrary shared-CI workflows require listener/worker credential isolation)")
         wf_raw = env.get("allowed_workflow_ids")

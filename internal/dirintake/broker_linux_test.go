@@ -79,6 +79,9 @@ func newBrokerTestEnv(t *testing.T) *brokerTestEnv {
 		},
 		RunnerID:               target.RunnerID,
 		RunnerName:             target.Original.PreStart.NativeName,
+		RunnerRelease:          protectedboot.PinnedRunnerRelease,
+		RunnerArch:             "x64",
+		RunnerArchiveSHA256:    protectedboot.PinnedRunnerArchiveSHA256LinuxX64,
 		ProtocolProfile:        PinnedRunnerProtocolProfile,
 		WorkflowLane:           protectedboot.WorkflowLaneControlledTest,
 		AllowedWorkflowIDs:     []int64{target.Job.Attempt.WorkflowID},
@@ -1256,5 +1259,168 @@ func TestBrokerLaneSeparationAndWorkflowPinning(t *testing.T) {
 	wrongWF.Job.Attempt.WorkflowID = 99999
 	if _, err := broker.CloseAndSettle(ctx, AuthorityRequest{Target: wrongWF, Challenge: strings.Repeat("a", 64)}); !errors.Is(err, ErrIntakeConflict) {
 		t.Fatalf("disallowed workflow ID was not rejected: %v", err)
+	}
+
+	// 3. Deprecated / unknown runner releases MUST be refused with ErrUnapprovedRunnerRelease!
+	for _, badVer := range []string{"2.321.0", "2.399.0", ""} {
+		envBad := newBrokerTestEnv(t)
+		envBad.enrollment.RunnerRelease = badVer
+		envBad.enrollment.ProtocolProfile = protectedboot.PinnedRunnerProtocolProfilePrefix + badVer
+		if _, err := ProvisionBroker(ctx, envBad.stateDir, envBad.anchorPath, envBad.binding, envBad.enrollment); !errors.Is(err, protectedboot.ErrUnapprovedRunnerRelease) {
+			t.Fatalf("unapproved runner release %q was not refused: %v", badVer, err)
+		}
+	}
+	envBadSHA := newBrokerTestEnv(t)
+	envBadSHA.enrollment.RunnerArchiveSHA256 = strings.Repeat("9", 64)
+	if _, err := ProvisionBroker(ctx, envBadSHA.stateDir, envBadSHA.anchorPath, envBadSHA.binding, envBadSHA.enrollment); !errors.Is(err, protectedboot.ErrUnapprovedRunnerRelease) {
+		t.Fatalf("wrong archive SHA256 was not refused: %v", err)
+	}
+}
+
+func TestBrokerExactV23382WireProtocolAndVersionEnforcement(t *testing.T) {
+	ctx := t.Context()
+	env := newBrokerTestEnv(t)
+	if _, err := ProvisionBroker(ctx, env.stateDir, env.anchorPath, env.binding, env.enrollment); err != nil {
+		t.Fatal(err)
+	}
+
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/session":
+			_, _ = w.Write([]byte(`{"sessionId":"11111111-1111-4111-8111-111111111111"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/message":
+			// Exact v2.338.2 TaskAgentMessage wrapping JSON-stringified RunnerJobRequestRef
+			_, _ = w.Write([]byte(`{"messageId":7,"messageType":"RunnerJobRequest","body":"{\"id\":\"msg-id-338\",\"runner_request_id\":\"req-338\",\"should_acknowledge\":true,\"run_service_url\":\"https://pipelines.actions.githubusercontent.com/run\"}"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/acknowledge":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/acquirejob"):
+			// Exact v2.338.2 AgentJobRequestMessage with .NET VariableValue {"value":"...","isSecret":false}
+			_, _ = w.Write([]byte(`{
+				"messageType": "PipelineAgentJobRequest",
+				"plan": {"planId": "22222222-2222-4222-8222-222222222222"},
+				"jobId": "33333333-3333-4333-8333-333333333333",
+				"variables": {
+					"system.github.repository_id": {"value": "30", "isSecret": false},
+					"system.github.workflow_id": {"value": "40", "isSecret": false},
+					"system.github.run_id": {"value": "50", "isSecret": false},
+					"system.github.run_attempt": {"value": "2", "isSecret": false},
+					"system.github.check_run_id": {"value": "60", "isSecret": false}
+				}
+			}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/renewjob"):
+			_, _ = w.Write([]byte(`{"planId":"22222222-2222-4222-8222-222222222222","jobId":"33333333-3333-4333-8333-333333333333"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/completejob"):
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/session":
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	localSHA := strings.Repeat("7", 64)
+	broker, err := OpenBroker(ctx, BrokerConfig{
+		Enrollment:      env.enrollment,
+		StateDir:        env.stateDir,
+		AnchorPath:      env.anchorPath,
+		AnchorBinding:   env.binding,
+		PinnedHead:      env.enrollment.InitialHead,
+		Signer:          env.signer,
+		MediationCA:     env.mediationCA,
+		Upstream:        upstream.Client().Transport,
+		UpstreamBaseURL: upstream.URL,
+		VerifyJob:       func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+		LocalObserver:   func(context.Context, nativeidentity.DirPreStart) (string, error) { return localSHA, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close()
+
+	proxySrv := httptest.NewServer(broker.ProxyHandler())
+	defer proxySrv.Close()
+	proxyURL, _ := url.Parse(proxySrv.URL)
+
+	brokerCAPool := x509.NewCertPool()
+	brokerCAPool.AppendCertsFromPEM(env.mediationCA.CertPEM())
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(proxyURL),
+			TLSClientConfig: &tls.Config{RootCAs: brokerCAPool, MinVersion: tls.VersionTLS12},
+		},
+		Timeout: 10 * time.Second,
+	}
+
+	call := func(method, rawURL, body string, wantCode int) {
+		t.Helper()
+		req, err := http.NewRequest(method, rawURL, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s failed: %v", method, rawURL, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != wantCode {
+			t.Fatalf("%s %s returned %d, want %d", method, rawURL, resp.StatusCode, wantCode)
+		}
+	}
+
+	// Old runner version on POST /session -> 403!
+	call(http.MethodPost, "https://broker.actions.githubusercontent.com/session",
+		`{"agent":{"id":123,"name":"runner-original","version":"2.321.0"},"brokerSession":true}`, http.StatusForbidden)
+	// Exact pinned 2.338.2 on POST /session -> 200!
+	call(http.MethodPost, "https://broker.actions.githubusercontent.com/session",
+		`{"agent":{"id":123,"name":"runner-original","version":"2.338.2"},"brokerSession":true}`, http.StatusOK)
+
+	// Old runnerVersion query param on GET /message -> 403!
+	call(http.MethodGet, "https://broker.actions.githubusercontent.com/message?sessionId=11111111-1111-4111-8111-111111111111&status=Online&runnerVersion=2.321.0&os=Linux&architecture=X64&disableUpdate=true",
+		"", http.StatusForbidden)
+	// Exact pinned 2.338.2 on GET /message -> 200!
+	call(http.MethodGet, "https://broker.actions.githubusercontent.com/message?sessionId=11111111-1111-4111-8111-111111111111&status=Online&runnerVersion=2.338.2&os=Linux&architecture=X64&disableUpdate=true",
+		"", http.StatusOK)
+
+	// POST /acknowledge with wrong version or wrong runnerRequestId -> 403!
+	call(http.MethodPost, "https://broker.actions.githubusercontent.com/acknowledge?sessionId=11111111-1111-4111-8111-111111111111&runnerVersion=2.321.0",
+		`{"runnerRequestId":"req-338"}`, http.StatusForbidden)
+	call(http.MethodPost, "https://broker.actions.githubusercontent.com/acknowledge?sessionId=11111111-1111-4111-8111-111111111111&runnerVersion=2.338.2",
+		`{"runnerRequestId":"req-WRONG"}`, http.StatusForbidden)
+	// Exact matching POST /acknowledge -> 200!
+	call(http.MethodPost, "https://broker.actions.githubusercontent.com/acknowledge?sessionId=11111111-1111-4111-8111-111111111111&runnerVersion=2.338.2",
+		`{"runnerRequestId":"req-338"}`, http.StatusOK)
+
+	// POST /acquirejob using RunnerJobRequestRef.id ("msg-id-338") -> 200!
+	call(http.MethodPost, "https://pipelines.actions.githubusercontent.com/run/acquirejob",
+		`{"jobMessageId":"msg-id-338","runnerOS":"Linux"}`, http.StatusOK)
+
+	// POST /renewjob: mismatched planId -> 403, matching planId/jobId -> 200!
+	call(http.MethodPost, "https://pipelines.actions.githubusercontent.com/run/renewjob",
+		`{"planId":"99999999-9999-4999-8999-999999999999","jobId":"33333333-3333-4333-8333-333333333333"}`, http.StatusForbidden)
+	call(http.MethodPost, "https://pipelines.actions.githubusercontent.com/run/renewjob",
+		`{"planId":"22222222-2222-4222-8222-222222222222","jobId":"33333333-3333-4333-8333-333333333333"}`, http.StatusOK)
+
+	// POST /completejob (exact CompleteJobRequest) + DELETE /session -> 200!
+	call(http.MethodPost, "https://pipelines.actions.githubusercontent.com/run/completejob",
+		`{"planId":"22222222-2222-4222-8222-222222222222","jobId":"33333333-3333-4333-8333-333333333333","conclusion":0}`, http.StatusOK)
+	call(http.MethodDelete, "https://broker.actions.githubusercontent.com/session?sessionId=11111111-1111-4111-8111-111111111111",
+		"", http.StatusOK)
+
+	envReceipt, err := broker.CloseAndSettle(ctx, AuthorityRequest{
+		Target:                env.target,
+		LocalSettlementSHA256: localSHA,
+		Challenge:             strings.Repeat("e", 64),
+	})
+	if err != nil {
+		t.Fatalf("CloseAndSettle after v2.338.2 wire flow failed: %v", err)
+	}
+	raw, _ := json.Marshal(envReceipt)
+	if _, err := VerifyDirIntakeFence(raw, env.pub, env.target, localSHA, strings.Repeat("e", 64), time.Now().UTC()); err != nil {
+		t.Fatalf("VerifyDirIntakeFence failed for v2.338.2 flow: %v", err)
 	}
 }

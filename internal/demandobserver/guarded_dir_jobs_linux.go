@@ -120,3 +120,23 @@ func (s *CIHealthSource) VerifyExactGuardedDirCompletion(caller context.Context,
 	}
 	return nil
 }
+
+// VerifyGuardedDirRunnerEligibility performs a strictly read-only preflight
+// check against GitHub verifying both registration eligibility (GitHub serves
+// the exact pinned Linux runner release and archive SHA-256) and runtime
+// eligibility (all pinned controlled-test workflows are active and no
+// conflicting runner registration exists).
+func (s *CIHealthSource) VerifyGuardedDirRunnerEligibility(caller context.Context, garmRepoID string, query demandrepair.RunnerEligibilityQuery) (demandrepair.RunnerEligibilityReport, error) {
+	if s == nil || s.source == nil || garmRepoID == "" {
+		return demandrepair.RunnerEligibilityReport{HoldReasons: []string{"github_eligibility_source_unavailable"}}, ErrObserver
+	}
+	ctx, cancel, err := s.BindLocalLifetime(caller)
+	if err != nil {
+		if cancel != nil {
+			cancel()
+		}
+		return demandrepair.RunnerEligibilityReport{HoldReasons: []string{"github_eligibility_source_unavailable"}}, ErrObserver
+	}
+	defer cancel()
+	return s.source.ObserveRunnerEligibility(ctx, garmRepoID, query)
+}

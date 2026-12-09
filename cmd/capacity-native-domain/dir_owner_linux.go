@@ -22,6 +22,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativedomain"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/remotedisktelemetry"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
@@ -86,6 +87,7 @@ type dirOwnerPreflightReport struct {
 	EnableDirOwner        bool                                    `json:"enable_dir_owner"`
 	AllocationSHA256      string                                  `json:"allocation_sha256,omitempty"`
 	PolicySHA256          string                                  `json:"policy_sha256,omitempty"`
+	RunnerRelease         string                                  `json:"runner_release,omitempty"`
 	IntakeAuthorityStatus string                                  `json:"intake_authority_status"`
 	Platform              *dircustody.PlatformPreflightReport     `json:"platform,omitempty"`
 	Headroom              *remotedisktelemetry.GuardedDirHeadroom `json:"headroom,omitempty"`
@@ -168,6 +170,12 @@ func inspectDirOwnerPreflight(ctx context.Context, c dirOwnerConfiguration) dirO
 		report.HoldReasons = append(report.HoldReasons, "pinned_executables_unverified")
 	}
 	pool := c.Policy.Pools[c.Allocation.GARMPoolID]
+	if pool.ProtectedImage != nil {
+		report.RunnerRelease = pool.ProtectedImage.RunnerRelease
+	}
+	if pool.ProtectedImage == nil || pool.ProtectedImage.RunnerRelease != protectedboot.PinnedRunnerRelease {
+		report.HoldReasons = append(report.HoldReasons, "unapproved_runner_release")
+	}
 	if imgs, err := nativeapi.OpenRunnerImages(ctx, c.Policy, map[string]string{pool.Fingerprint: c.RunnerImage}, c.ImageByteLimit); err != nil {
 		report.HoldReasons = append(report.HoldReasons, "runner_image_unverified")
 	} else {
@@ -279,6 +287,9 @@ func serveConfiguredDirOwner(ctx context.Context, path string) error {
 		return errDirOwnerConfig
 	}
 	pool := c.Policy.Pools[c.Allocation.GARMPoolID]
+	if pool.ProtectedImage == nil || pool.ProtectedImage.RunnerRelease != protectedboot.PinnedRunnerRelease {
+		return errDirOwnerConfig
+	}
 	images, err := nativeapi.OpenRunnerImages(ctx, c.Policy, map[string]string{pool.Fingerprint: c.RunnerImage}, c.ImageByteLimit)
 	if err != nil {
 		return errDirOwnerConfig

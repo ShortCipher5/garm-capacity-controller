@@ -85,7 +85,10 @@ def sample_valid_observed_outcome(manifest: run_acceptance.AcceptanceManifest, b
         "topology": topo,
         "environment": {
             "git_sha": "a" * 40,
-            "protocol_profile": "github-actions-jit-v2-v1/2.321.0",
+            "runner_release": run_acceptance.PINNED_RUNNER_RELEASE,
+            "runner_arch": "x64",
+            "runner_archive_sha256": run_acceptance.APPROVED_RUNNER_ARCHIVES["x64"],
+            "protocol_profile": run_acceptance.PINNED_PROTOCOL_PROFILE,
             "workflow_lane": run_acceptance.REQUIRED_WORKFLOW_LANE,
             "allowed_workflow_ids": [88001, 88002],
             "binary_digests": {b: _hex64(str(i + 1)) for i, b in enumerate(run_acceptance.REQUIRED_BINARIES)},
@@ -303,14 +306,22 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
             if "--check-dir-acceptance" in argv:
                 return 0, json.dumps({"status": "observation_only"}), ""
             if "--check-dir-owner-config" in argv:
-                return 0, json.dumps({"status": "ready_for_disposable_dir_owner", "hold_reasons": []}), ""
+                return 0, json.dumps({
+                    "status": "ready_for_disposable_dir_owner",
+                    "runner_release": run_acceptance.PINNED_RUNNER_RELEASE,
+                    "hold_reasons": [],
+                }), ""
             if "preflight" in argv and "intake-broker" in argv[0]:
                 return 0, json.dumps({
                     "status": "ready",
                     "hold_reasons": [],
+                    "runner_release": run_acceptance.PINNED_RUNNER_RELEASE,
+                    "protocol_profile": run_acceptance.PINNED_PROTOCOL_PROFILE,
                     "workflow_lane": run_acceptance.REQUIRED_WORKFLOW_LANE,
                     "mediated_egress_verified": True,
                     "mediation_ca_verified": True,
+                    "registration_eligible": True,
+                    "runtime_eligible": True,
                 }), ""
             if "preflight" in argv:
                 return 0, json.dumps({"status": "ready", "hold_reasons": []}), ""
@@ -488,6 +499,21 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
                 "uncommitted_completion_rejected",
                 lambda d: d["turnover"]["a_intake_fence"].__setitem__("completion_committed", False),
                 "completion_committed must be true",
+            ),
+            (
+                "deprecated_runner_release_2_321_0_rejected",
+                lambda d: d["environment"].__setitem__("runner_release", "2.321.0"),
+                "environment.runner_release must equal pinned GitHub-accepted release",
+            ),
+            (
+                "unknown_runner_archive_checksum_rejected",
+                lambda d: d["environment"].__setitem__("runner_archive_sha256", _hex64("9")),
+                "does not match pinned official actions/runner archive SHA-256",
+            ),
+            (
+                "mismatched_protocol_profile_rejected",
+                lambda d: d["environment"].__setitem__("protocol_profile", "github-actions-jit-v2-v1/2.321.0"),
+                "environment.protocol_profile must equal",
             ),
         ]
 

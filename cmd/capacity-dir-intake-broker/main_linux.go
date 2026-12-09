@@ -39,6 +39,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
@@ -71,10 +72,16 @@ type configuration struct {
 type preflightReport struct {
 	Status                 string             `json:"status"`
 	EnableBroker           bool               `json:"enable_intake_broker"`
+	RunnerRelease          string             `json:"runner_release,omitempty"`
+	RunnerArch             string             `json:"runner_arch,omitempty"`
+	RunnerArchiveSHA256    string             `json:"runner_archive_sha256,omitempty"`
 	ProtocolProfile        string             `json:"protocol_profile,omitempty"`
 	WorkflowLane           string             `json:"workflow_lane,omitempty"`
 	MediationCAVerified    bool               `json:"mediation_ca_verified"`
 	MediatedEgressVerified bool               `json:"mediated_egress_verified"`
+	RegistrationEligible   bool               `json:"registration_eligible"`
+	RuntimeEligible        bool               `json:"runtime_eligible"`
+	GitHubServedRelease    string             `json:"github_served_release,omitempty"`
 	BrokerState            string             `json:"broker_state,omitempty"`
 	AnchorHead             *writeranchor.Head `json:"anchor_head,omitempty"`
 	HoldReasons            []string           `json:"hold_reasons,omitempty"`
@@ -156,13 +163,47 @@ func verifyNoDirectPathForConfig(ctx context.Context, cfg configuration, reader 
 	return dirintake.VerifyNoDirectPathNFTables(ctx, *cfg.Enrollment.NoDirectPathEgress, reader)
 }
 
-func runPreflight(ctx context.Context, cfg configuration, nftReader dirintake.NFTTableReader, out io.Writer) error {
+type eligibilityChecker func(ctx context.Context, cfg configuration) (demandrepair.RunnerEligibilityReport, error)
+
+func defaultEligibilityCheck(ctx context.Context, cfg configuration) (demandrepair.RunnerEligibilityReport, error) {
+	if cfg.GitHubConfig == "" || cfg.GitHubRepository.GarmID == "" || cfg.GitHubRepository.GitHubID <= 0 {
+		return demandrepair.RunnerEligibilityReport{HoldReasons: []string{"github_completion_verifier_unconfigured"}}, dirintake.ErrIntakeAuthorityUnavailable
+	}
+	if managedgarm.ValidateSupervisorFilePath(cfg.GitHubConfig) != nil {
+		return demandrepair.RunnerEligibilityReport{HoldReasons: []string{"github_config_path_untrusted"}}, dirintake.ErrIntakeAuthorityUnavailable
+	}
+	demand, err := demandobserver.Load(cfg.GitHubConfig)
+	if err != nil {
+		return demandrepair.RunnerEligibilityReport{HoldReasons: []string{"github_config_load_failed"}}, err
+	}
+	ghSource, err := demandobserver.NewCIHealthSource(demand, demandobserver.CIHealthInput{
+		Enabled:      true,
+		Repositories: []demandobserver.CIHealthRepositoryPin{cfg.GitHubRepository},
+	})
+	if err != nil {
+		return demandrepair.RunnerEligibilityReport{HoldReasons: []string{"github_eligibility_source_unavailable"}}, err
+	}
+	defer ghSource.Close()
+	return ghSource.VerifyGuardedDirRunnerEligibility(ctx, cfg.GitHubRepository.GarmID, demandrepair.RunnerEligibilityQuery{
+		RunnerRelease:         cfg.Enrollment.RunnerRelease,
+		RunnerArch:            cfg.Enrollment.RunnerArch,
+		ExpectedArchiveSHA256: cfg.Enrollment.RunnerArchiveSHA256,
+		AllowedWorkflowIDs:    cfg.Enrollment.AllowedWorkflowIDs,
+		RunnerID:              cfg.Enrollment.RunnerID,
+		RunnerName:            cfg.Enrollment.RunnerName,
+	})
+}
+
+func runPreflight(ctx context.Context, cfg configuration, nftReader dirintake.NFTTableReader, checkEligibility eligibilityChecker, out io.Writer) error {
 	report := preflightReport{
-		Status:          "observation_only",
-		EnableBroker:    cfg.EnableIntakeBroker,
-		ProtocolProfile: cfg.Enrollment.ProtocolProfile,
-		WorkflowLane:    cfg.Enrollment.WorkflowLane,
-		BoundaryNotice:  "Controlled test lane only (pinned workflows). Arbitrary shared-CI workflows remain held until listener/worker credential isolation prevents job steps from reading .credentials_rsaparams.",
+		Status:              "observation_only",
+		EnableBroker:        cfg.EnableIntakeBroker,
+		RunnerRelease:       cfg.Enrollment.RunnerRelease,
+		RunnerArch:          cfg.Enrollment.RunnerArch,
+		RunnerArchiveSHA256: cfg.Enrollment.RunnerArchiveSHA256,
+		ProtocolProfile:     cfg.Enrollment.ProtocolProfile,
+		WorkflowLane:        cfg.Enrollment.WorkflowLane,
+		BoundaryNotice:      "Controlled test lane only (pinned actions/runner " + protectedboot.PinnedRunnerRelease + " + pinned workflows). Unknown runner versions and arbitrary shared-CI workflows remain held.",
 	}
 	if !cfg.EnableIntakeBroker {
 		report.HoldReasons = append(report.HoldReasons, "intake_broker_disabled_in_config")
@@ -171,9 +212,12 @@ func runPreflight(ctx context.Context, cfg configuration, nftReader dirintake.NF
 		report.HoldReasons = append(report.HoldReasons, "mediated_egress_not_commissioned")
 	}
 	if err := cfg.Enrollment.Validate(); err != nil {
-		if errors.Is(err, protectedboot.ErrCredentialIsolationRequired) {
+		switch {
+		case errors.Is(err, protectedboot.ErrCredentialIsolationRequired):
 			report.HoldReasons = append(report.HoldReasons, "arbitrary_workflows_require_listener_worker_credential_isolation")
-		} else {
+		case errors.Is(err, protectedboot.ErrUnapprovedRunnerRelease):
+			report.HoldReasons = append(report.HoldReasons, "unapproved_runner_release")
+		default:
 			report.HoldReasons = append(report.HoldReasons, "invalid_broker_enrollment")
 		}
 	}
@@ -195,6 +239,26 @@ func runPreflight(ctx context.Context, cfg configuration, nftReader dirintake.NF
 	}
 	if cfg.GitHubConfig == "" || cfg.GitHubRepository.GarmID == "" || cfg.GitHubRepository.GitHubID <= 0 {
 		report.HoldReasons = append(report.HoldReasons, "github_completion_verifier_unconfigured")
+	} else {
+		if checkEligibility == nil {
+			checkEligibility = defaultEligibilityCheck
+		}
+		elig, eligErr := checkEligibility(ctx, cfg)
+		report.RegistrationEligible = elig.RegistrationEligible
+		report.RuntimeEligible = elig.RuntimeEligible
+		report.GitHubServedRelease = elig.GitHubServedRelease
+		if eligErr != nil || !elig.RegistrationEligible || !elig.RuntimeEligible {
+			if len(elig.HoldReasons) > 0 {
+				report.HoldReasons = append(report.HoldReasons, elig.HoldReasons...)
+			} else {
+				if !elig.RegistrationEligible {
+					report.HoldReasons = append(report.HoldReasons, "registration_eligibility_unverified")
+				}
+				if !elig.RuntimeEligible {
+					report.HoldReasons = append(report.HoldReasons, "runtime_eligibility_unverified")
+				}
+			}
+		}
 	}
 	state, head, err := dirintake.PreflightBroker(ctx, cfg.StateDir, cfg.AnchorPath, cfg.AnchorBinding, cfg.PinnedHead)
 	if err != nil {
@@ -402,7 +466,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	case "provision-ca":
 		return provisionCA(cfg, out)
 	case "preflight":
-		return runPreflight(ctx, cfg, dirintake.DefaultNFTTableReader, out)
+		return runPreflight(ctx, cfg, dirintake.DefaultNFTTableReader, defaultEligibilityCheck, out)
 	default:
 		if !allow {
 			return dirintake.ErrIntakeAuthorityUnavailable

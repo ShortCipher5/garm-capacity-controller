@@ -26,12 +26,14 @@ func testJIT(t *testing.T, name string) string {
 
 func validTestMediation() *ControlPlaneMediation {
 	return &ControlPlaneMediation{
-		ProtocolProfile:    PinnedRunnerProtocolProfilePrefix + "2.321.0",
-		WorkflowLane:       WorkflowLaneControlledTest,
-		AllowedWorkflowIDs: []int64{40, 41},
-		ProxyURL:           "http://10.200.1.1:9443",
-		CAPath:             ControlPlaneCAPath,
-		CASHA256:           strings.Repeat("a", 64),
+		ProtocolProfile:     PinnedRunnerProtocolProfile,
+		RunnerArch:          "x64",
+		RunnerArchiveSHA256: PinnedRunnerArchiveSHA256LinuxX64,
+		WorkflowLane:        WorkflowLaneControlledTest,
+		AllowedWorkflowIDs:  []int64{40, 41},
+		ProxyURL:            "http://10.200.1.1:9443",
+		CAPath:              ControlPlaneCAPath,
+		CASHA256:            strings.Repeat("a", 64),
 		ControlPlaneHosts: []string{
 			"broker.actions.githubusercontent.com",
 			"pipelines.actions.githubusercontent.com",
@@ -51,7 +53,7 @@ func TestControlPlaneMediationCodecAndLaneSeparation(t *testing.T) {
 		InitSHA256:     strings.Repeat("3", 64),
 		LauncherSHA256: strings.Repeat("3", 64),
 		BundleDigest:   Hash(rawFiles),
-		RunnerRelease:  "2.321.0",
+		RunnerRelease:  PinnedRunnerRelease,
 		UID:            1001,
 		GID:            1001,
 		Files:          files,
@@ -85,7 +87,18 @@ func TestControlPlaneMediationCodecAndLaneSeparation(t *testing.T) {
 		t.Fatalf("shared CI arbitrary workflows were not refused: %v", err)
 	}
 
-	// Reject non-control-plane hosts, general wildcards, loopback/public proxy, mismatched release, empty workflow pins, bad NO_PROXY.
+	// Deprecated/unknown runner release (e.g. old 2.321.0 or unknown 2.399.0) MUST stay held!
+	for _, oldVer := range []string{"2.321.0", "2.399.0"} {
+		old := p
+		old.Image.RunnerRelease = oldVer
+		old.Mediation = validTestMediation()
+		old.Mediation.ProtocolProfile = PinnedRunnerProtocolProfilePrefix + oldVer
+		if _, err := Materialize(old, binding); !errors.Is(err, ErrUnapprovedRunnerRelease) {
+			t.Fatalf("unapproved runner release %s was not refused with ErrUnapprovedRunnerRelease: %v", oldVer, err)
+		}
+	}
+
+	// Reject non-control-plane hosts, general wildcards, loopback/public proxy, mismatched release/archive, empty workflow pins, bad NO_PROXY.
 	badCases := []struct {
 		name string
 		mut  func(*ControlPlaneMediation)
@@ -100,6 +113,8 @@ func TestControlPlaneMediationCodecAndLaneSeparation(t *testing.T) {
 		{"public_proxy", func(m *ControlPlaneMediation) { m.ProxyURL = "http://8.8.8.8:9443" }},
 		{"https_proxy_scheme_invalid", func(m *ControlPlaneMediation) { m.ProxyURL = "https://10.200.1.1:9443" }},
 		{"wrong_runner_release_profile", func(m *ControlPlaneMediation) { m.ProtocolProfile = PinnedRunnerProtocolProfilePrefix + "2.399.0" }},
+		{"wrong_archive_sha256", func(m *ControlPlaneMediation) { m.RunnerArchiveSHA256 = strings.Repeat("9", 64) }},
+		{"unknown_arch", func(m *ControlPlaneMediation) { m.RunnerArch = "riscv64" }},
 		{"empty_workflow_pins", func(m *ControlPlaneMediation) { m.AllowedWorkflowIDs = nil }},
 		{"unsorted_workflow_pins", func(m *ControlPlaneMediation) { m.AllowedWorkflowIDs = []int64{41, 40} }},
 		{"noproxy_bypass", func(m *ControlPlaneMediation) { m.NoProxy = "localhost,127.0.0.1,.actions.githubusercontent.com" }},

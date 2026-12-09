@@ -43,7 +43,7 @@ func sampleDirOwnerConfig() dirOwnerConfiguration {
 					InitSHA256:     h("5"),
 					LauncherSHA256: h("5"),
 					BundleDigest:   protectedboot.Hash(filesRaw),
-					RunnerRelease:  "2.321.0",
+					RunnerRelease:  protectedboot.PinnedRunnerRelease,
 					UID:            1001,
 					GID:            1001,
 					Files:          files,
@@ -160,5 +160,17 @@ func TestDirOwnerPreflightReportsExplicitHolds(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Fatalf("preflight report missing hold %q: %s", want, text)
 		}
+	}
+	if strings.Contains(text, "unapproved_runner_release") {
+		t.Fatalf("approved runner release %s unexpectedly held: %s", protectedboot.PinnedRunnerRelease, text)
+	}
+	// Deprecated/unknown runner release MUST hold explicitly!
+	oldCfg := sampleDirOwnerConfig()
+	pool := oldCfg.Policy.Pools[oldCfg.Allocation.GARMPoolID]
+	pool.ProtectedImage.RunnerRelease = "2.321.0"
+	oldCfg.Policy.Pools[oldCfg.Allocation.GARMPoolID] = pool
+	oldReport := inspectDirOwnerPreflight(t.Context(), oldCfg)
+	if !strings.Contains(strings.Join(oldReport.HoldReasons, ","), "unapproved_runner_release") {
+		t.Fatalf("deprecated runner release 2.321.0 was not held: %v", oldReport.HoldReasons)
 	}
 }

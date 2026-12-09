@@ -43,8 +43,8 @@ const (
 	BrokerStateConflictHeld  = "conflict_held"
 
 	// PinnedRunnerProtocolProfile is the reviewed stock actions/runner protocol
-	// profile supported by this host-side mediating intake broker.
-	PinnedRunnerProtocolProfile = protectedboot.PinnedRunnerProtocolProfilePrefix + "2.321.0"
+	// profile supported by this host-side mediating intake broker (v2.338.2).
+	PinnedRunnerProtocolProfile = protectedboot.PinnedRunnerProtocolProfile
 
 	maxBrokerStateBytes   = 65536
 	maxUpstreamRespBytes  = 4 << 20
@@ -53,13 +53,16 @@ const (
 
 // BrokerEnrollment immutably binds one host-side mediating intake broker to a
 // single original guarded-dir allocation, numeric GitHub runner ID, pinned
-// runner protocol profile, controlled workflow lane, and independent monotonic
-// writeranchor head.
+// runner release + archive digest + protocol profile, controlled workflow lane,
+// and independent monotonic writeranchor head.
 type BrokerEnrollment struct {
 	Allocation             nativeidentity.DirAllocation        `json:"allocation"`
 	Paths                  remotedisktelemetry.GuardedDirPaths `json:"paths"`
 	RunnerID               int64                               `json:"runner_id"`
 	RunnerName             string                              `json:"runner_name"`
+	RunnerRelease          string                              `json:"runner_release"`
+	RunnerArch             string                              `json:"runner_arch"`
+	RunnerArchiveSHA256    string                              `json:"runner_archive_sha256"`
 	ProtocolProfile        string                              `json:"protocol_profile"`
 	WorkflowLane           string                              `json:"workflow_lane"`
 	AllowedWorkflowIDs     []int64                             `json:"allowed_workflow_ids"`
@@ -71,7 +74,8 @@ type BrokerEnrollment struct {
 }
 
 // Validate checks BrokerEnrollment invariants and distinguishes arbitrary
-// shared-CI workflow holds (ErrCredentialIsolationRequired) from invalid config.
+// shared-CI workflow holds (ErrCredentialIsolationRequired) and unapproved
+// runner releases (ErrUnapprovedRunnerRelease) from invalid config.
 func (e BrokerEnrollment) Validate() error {
 	if e.WorkflowLane == protectedboot.WorkflowLaneSharedCI {
 		return protectedboot.ErrCredentialIsolationRequired
@@ -89,14 +93,12 @@ func (e BrokerEnrollment) Validate() error {
 		}
 		prevWF = wf
 	}
-	if !strings.HasPrefix(e.ProtocolProfile, protectedboot.PinnedRunnerProtocolProfilePrefix) ||
-		len(e.ProtocolProfile) <= len(protectedboot.PinnedRunnerProtocolProfilePrefix) ||
-		len(e.ProtocolProfile) > 80 {
-		return ErrIntakeConflict
+	archive, err := protectedboot.ApprovedRunnerArchiveFor(e.RunnerRelease, e.RunnerArch)
+	if err != nil {
+		return err
 	}
-	release := strings.TrimPrefix(e.ProtocolProfile, protectedboot.PinnedRunnerProtocolProfilePrefix)
-	if strings.IndexFunc(release, func(r rune) bool { return !(r >= '0' && r <= '9' || r == '.' || r == '-') }) >= 0 {
-		return ErrIntakeConflict
+	if e.ProtocolProfile != protectedboot.PinnedRunnerProtocolProfile || e.RunnerArchiveSHA256 != archive.SHA256 {
+		return protectedboot.ErrUnapprovedRunnerRelease
 	}
 	if !e.Allocation.Valid() || !e.Allocation.Staged() || e.Paths.Digest() == "" ||
 		e.RunnerID <= 0 || e.RunnerName == "" || len(e.RunnerName) > 128 ||
@@ -162,6 +164,7 @@ type InFlightIntake struct {
 // runner control-plane wire BEFORE the HTTP response is delivered to the runner.
 // No credentials, tokens, or raw payload bodies are persisted.
 type AcceptedAssignment struct {
+	MessageID              string    `json:"message_id,omitempty"`
 	RunnerRequestID        string    `json:"runner_request_id,omitempty"`
 	PlanID                 string    `json:"plan_id,omitempty"`
 	JobGUID                string    `json:"job_guid,omitempty"`
@@ -494,7 +497,9 @@ func classifyRequest(method, path string, reqBody []byte) string {
 	p := strings.ToLower(strings.TrimSuffix(path, "/"))
 	switch {
 	// --- Intake calls (serialized & sealed) ---
-	case method == http.MethodPost && (p == "/sessions" || (strings.Contains(p, "/_apis/distributedtask/pools/") && strings.HasSuffix(p, "/sessions"))):
+	// V2 BrokerHttpClient.CreateSessionAsync uses POST /session (singular);
+	// V1 TaskAgentHttpClient uses POST /_apis/distributedtask/pools/{pool}/sessions.
+	case method == http.MethodPost && (p == "/session" || strings.HasSuffix(p, "/session") || p == "/sessions" || (strings.Contains(p, "/_apis/distributedtask/pools/") && strings.HasSuffix(p, "/sessions"))):
 		return "session"
 	case method == http.MethodGet && (p == "/message" || strings.HasSuffix(p, "/message")):
 		return "poll_v2"
@@ -513,11 +518,14 @@ func classifyRequest(method, path string, reqBody []byte) string {
 		return "job_renew"
 
 	// --- Allowlisted auxiliary runner lifecycle calls ---
+	// V2 BrokerHttpClient.AcknowledgeRunnerRequestAsync uses POST /acknowledge.
+	case method == http.MethodPost && (p == "/acknowledge" || strings.HasSuffix(p, "/acknowledge")):
+		return "acknowledge_v2"
 	case method == http.MethodPost && (p == "/_apis/oauth2/token" || p == "/token" || strings.HasSuffix(p, "/actions/runner-registration")):
 		return "auth_token"
 	case method == http.MethodGet && (strings.HasSuffix(p, "/_apis/connectiondata") || strings.HasSuffix(p, "/_apis/location")):
 		return "connection_data"
-	case method == http.MethodDelete && (strings.HasPrefix(p, "/sessions/") || (strings.Contains(p, "/_apis/distributedtask/pools/") && strings.Contains(p, "/sessions/"))):
+	case method == http.MethodDelete && (p == "/session" || strings.HasSuffix(p, "/session") || strings.HasPrefix(p, "/sessions/") || (strings.Contains(p, "/_apis/distributedtask/pools/") && strings.Contains(p, "/sessions/"))):
 		return "session_delete"
 	case method == http.MethodDelete && (p == "/message" || strings.HasSuffix(p, "/message") || (strings.Contains(p, "/_apis/distributedtask/pools/") && strings.Contains(p, "/messages/"))):
 		return "message_delete"
@@ -739,16 +747,31 @@ func (b *Broker) handleIntakeRequest(w http.ResponseWriter, r *http.Request, tar
 			acquireMsgID = extractJSONString(raw, "jobMessageId", "runner_request_id", "runnerRequestId")
 		}
 	}
-	// If session creation body names an agentId, enforce exact numeric RunnerID!
+	// Enforce exact pinned runnerVersion query parameter on V2 broker poll.
+	if kind == "poll_v2" {
+		if qv := strings.TrimSpace(targetURL.Query().Get("runnerVersion")); qv != "" && qv != b.cfg.Enrollment.RunnerRelease {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+	}
+	// If session creation body names an agentId or version, enforce exact
+	// numeric RunnerID AND exact pinned RunnerRelease!
 	if kind == "session" && len(reqBody) > 0 {
 		var sess struct {
 			Agent struct {
-				ID int64 `json:"id"`
+				ID      int64  `json:"id"`
+				Version string `json:"version"`
 			} `json:"agent"`
 		}
-		if json.Unmarshal(reqBody, &sess) == nil && sess.Agent.ID != 0 && sess.Agent.ID != b.cfg.Enrollment.RunnerID {
-			w.WriteHeader(http.StatusForbidden)
-			return
+		if json.Unmarshal(reqBody, &sess) == nil {
+			if sess.Agent.ID != 0 && sess.Agent.ID != b.cfg.Enrollment.RunnerID {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			if v := strings.TrimSpace(sess.Agent.Version); v != "" && v != b.cfg.Enrollment.RunnerRelease {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 		}
 	}
 
@@ -759,7 +782,7 @@ func (b *Broker) handleIntakeRequest(w http.ResponseWriter, r *http.Request, tar
 	matchingPendingAcquire := kind == "acquire_v2" &&
 		(b.state.State == BrokerStateOpen || b.state.State == BrokerStateSealing || b.state.State == BrokerStateSealed) &&
 		len(b.state.Accepted) == 1 && !b.state.Accepted[0].Acquired &&
-		acquireMsgID != "" && b.state.Accepted[0].RunnerRequestID == acquireMsgID
+		acquireMsgID != "" && (b.state.Accepted[0].RunnerRequestID == acquireMsgID || b.state.Accepted[0].MessageID == acquireMsgID)
 
 	if b.state.State != BrokerStateOpen && !matchingPendingAcquire {
 		// Intake is sealing, sealed, settled, or held: reject locally BEFORE touching GitHub!
@@ -924,23 +947,34 @@ func (b *Broker) applyUpstreamIntakeResponse(next *brokerJournalState, kind, acq
 			return nil
 		}
 		reqID := extractJSONString(raw, "runner_request_id", "runnerRequestId", "jobMessageId")
-		if reqID == "" {
-			if innerStr := extractJSONString(raw, "body"); innerStr != "" {
-				var inner map[string]json.RawMessage
-				if json.Unmarshal([]byte(innerStr), &inner) == nil {
+		msgID := extractJSONString(raw, "id", "jobMessageId")
+		if innerStr := extractJSONString(raw, "body"); innerStr != "" {
+			var inner map[string]json.RawMessage
+			if json.Unmarshal([]byte(innerStr), &inner) == nil {
+				if reqID == "" {
 					reqID = extractJSONString(inner, "runner_request_id", "runnerRequestId", "jobMessageId")
+				}
+				if msgID == "" {
+					msgID = extractJSONString(inner, "id", "jobMessageId")
 				}
 			}
 		}
-		if reqID == "" {
+		if reqID == "" && msgID == "" {
 			return ErrIntakeConflict
 		}
+		if reqID == "" {
+			reqID = msgID
+		}
+		if msgID == "" {
+			msgID = reqID
+		}
 		for i := range next.Accepted {
-			if next.Accepted[i].RunnerRequestID == reqID {
+			if next.Accepted[i].RunnerRequestID == reqID || next.Accepted[i].MessageID == msgID {
 				return nil
 			}
 		}
 		next.Accepted = append(next.Accepted, AcceptedAssignment{
+			MessageID:       msgID,
 			RunnerRequestID: reqID,
 			Acquired:        false,
 			ObservedAt:      now,
@@ -967,6 +1001,9 @@ func (b *Broker) applyUpstreamIntakeResponse(next *brokerJournalState, kind, acq
 
 	case "acquire_v2":
 		a := extractAssignmentFields(raw, hdr)
+		if acquireMsgID != "" && a.MessageID == "" {
+			a.MessageID = acquireMsgID
+		}
 		if acquireMsgID != "" && a.RunnerRequestID == "" {
 			a.RunnerRequestID = acquireMsgID
 		}
@@ -977,8 +1014,12 @@ func (b *Broker) applyUpstreamIntakeResponse(next *brokerJournalState, kind, acq
 		a.Acquired = true
 		a.ObservedAt = now
 		for i := range next.Accepted {
-			if next.Accepted[i].RunnerRequestID != "" && next.Accepted[i].RunnerRequestID == a.RunnerRequestID {
+			if (next.Accepted[i].RunnerRequestID != "" && (next.Accepted[i].RunnerRequestID == a.RunnerRequestID || next.Accepted[i].RunnerRequestID == acquireMsgID)) ||
+				(next.Accepted[i].MessageID != "" && (next.Accepted[i].MessageID == a.MessageID || next.Accepted[i].MessageID == acquireMsgID)) {
 				existing := &next.Accepted[i]
+				if a.MessageID != "" && existing.MessageID == "" {
+					existing.MessageID = a.MessageID
+				}
 				if a.PlanID != "" {
 					existing.PlanID = a.PlanID
 				}
@@ -1219,17 +1260,48 @@ func (b *Broker) handleCompletionRequest(w http.ResponseWriter, r *http.Request,
 }
 
 func (b *Broker) handleAuxiliaryControlPlaneRequest(w http.ResponseWriter, r *http.Request, targetURL *url.URL, kind string, reqBody []byte) {
+	if kind == "acknowledge_v2" {
+		if qv := strings.TrimSpace(targetURL.Query().Get("runnerVersion")); qv != "" && qv != b.cfg.Enrollment.RunnerRelease {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+	}
 	b.mu.Lock()
 	st := b.state.State
-	hasAcquired := len(b.state.Accepted) == 1 && b.state.Accepted[0].Acquired
+	hasAccepted := len(b.state.Accepted) == 1
+	var only AcceptedAssignment
+	if hasAccepted {
+		only = b.state.Accepted[0]
+	}
 	b.mu.Unlock()
 	if st == BrokerStateSettled || st == BrokerStateAmbiguousHeld || st == BrokerStateConflictHeld {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	if (kind == "job_renew" || kind == "job_telemetry") && !hasAcquired {
+	if kind == "acknowledge_v2" {
+		// POST /acknowledge (v2.338.2 BrokerHttpClient.AcknowledgeRunnerRequestAsync)
+		// MUST reference the exact already-accepted RunnerRequestID or MessageID!
+		var raw map[string]json.RawMessage
+		if !hasAccepted || json.Unmarshal(reqBody, &raw) != nil {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		ackID := extractJSONString(raw, "runnerRequestId", "runner_request_id")
+		if ackID == "" || (ackID != only.RunnerRequestID && ackID != only.MessageID) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+	}
+	if (kind == "job_renew" || kind == "job_telemetry") && (!hasAccepted || !only.Acquired) {
 		w.WriteHeader(http.StatusForbidden)
 		return
+	}
+	if kind == "job_renew" && strings.HasSuffix(strings.ToLower(strings.TrimSuffix(targetURL.Path, "/")), "/renewjob") {
+		comp := extractCompletionIdentity(targetURL.Path, reqBody)
+		if _, _, ok := matchCompletionIdentity(only, comp); !ok {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 	}
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), bytes.NewReader(reqBody))
 	if err != nil {
@@ -1275,16 +1347,40 @@ func extractJSONInt64(m map[string]json.RawMessage, keys ...string) int64 {
 	for _, k := range keys {
 		for mk, mv := range m {
 			if strings.EqualFold(mk, k) {
-				var n int64
-				if json.Unmarshal(mv, &n) == nil && n > 0 {
+				if n := parseJSONInt64Value(mv); n > 0 {
 					return n
 				}
-				var s string
-				if json.Unmarshal(mv, &s) == nil {
-					if parsed, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil && parsed > 0 {
-						return parsed
-					}
-				}
+			}
+		}
+	}
+	return 0
+}
+
+// parseJSONInt64Value parses a positive int64 from a JSON number, JSON string,
+// or stock actions/runner .NET VariableValue object {"value":"123","isSecret":false}.
+func parseJSONInt64Value(mv json.RawMessage) int64 {
+	var n int64
+	if json.Unmarshal(mv, &n) == nil && n > 0 {
+		return n
+	}
+	var s string
+	if json.Unmarshal(mv, &s) == nil {
+		if parsed, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	var varVal struct {
+		Value json.RawMessage `json:"value"`
+	}
+	if json.Unmarshal(mv, &varVal) == nil && len(varVal.Value) > 0 {
+		var vn int64
+		if json.Unmarshal(varVal.Value, &vn) == nil && vn > 0 {
+			return vn
+		}
+		var vs string
+		if json.Unmarshal(varVal.Value, &vs) == nil {
+			if parsed, err := strconv.ParseInt(strings.TrimSpace(vs), 10, 64); err == nil && parsed > 0 {
+				return parsed
 			}
 		}
 	}
@@ -1293,6 +1389,7 @@ func extractJSONInt64(m map[string]json.RawMessage, keys ...string) int64 {
 
 func extractAssignmentFields(raw map[string]json.RawMessage, hdr http.Header) AcceptedAssignment {
 	var a AcceptedAssignment
+	a.MessageID = extractJSONString(raw, "id", "jobMessageId")
 	a.RunnerRequestID = extractJSONString(raw, "runner_request_id", "runnerRequestId", "jobMessageId", "requestId", "messageId")
 	a.PlanID = strings.TrimSpace(hdr.Get("x-plan-id"))
 	if a.PlanID == "" {
@@ -1326,23 +1423,87 @@ func extractAssignmentFields(raw map[string]json.RawMessage, hdr http.Header) Ac
 			if a.JobGUID == "" {
 				a.JobGUID = extractJSONString(inner, "jobId", "job_id")
 			}
+			if a.MessageID == "" {
+				a.MessageID = extractJSONString(inner, "id", "jobMessageId")
+			}
 			if a.RunnerRequestID == "" {
 				a.RunnerRequestID = extractJSONString(inner, "runner_request_id", "runnerRequestId", "jobMessageId", "requestId")
 			}
 			if a.RepositoryID == 0 {
-				a.RepositoryID = extractJSONInt64(inner, "repository_id", "github.repository_id")
+				a.RepositoryID = extractJSONInt64(inner, "repository_id", "github.repository_id", "system.github.repository_id")
 			}
 			if a.WorkflowID == 0 {
-				a.WorkflowID = extractJSONInt64(inner, "workflow_id", "github.workflow_id")
+				a.WorkflowID = extractJSONInt64(inner, "workflow_id", "github.workflow_id", "system.github.workflow_id")
 			}
 			if a.RunID == 0 {
-				a.RunID = extractJSONInt64(inner, "run_id", "github.run_id")
+				a.RunID = extractJSONInt64(inner, "run_id", "github.run_id", "system.github.run_id")
 			}
 			if a.RunAttempt == 0 {
-				a.RunAttempt = extractJSONInt64(inner, "run_attempt", "github.run_attempt")
+				a.RunAttempt = extractJSONInt64(inner, "run_attempt", "github.run_attempt", "system.github.run_attempt")
 			}
 			if a.JobID == 0 {
-				a.JobID = extractJSONInt64(inner, "check_run_id", "github_job_id")
+				a.JobID = extractJSONInt64(inner, "check_run_id", "github_job_id", "github.check_run_id", "system.github.check_run_id")
+			}
+		}
+	}
+	// Also inspect stock actions/runner AgentJobRequestMessage.contextData.github.d
+	// (DictionaryContextData serialized as [{"k":"run_id","v":{"t":0,"s":"50"}}, ...]).
+	for mk, mv := range raw {
+		if !strings.EqualFold(mk, "contextData") {
+			continue
+		}
+		var ctxMap map[string]json.RawMessage
+		if json.Unmarshal(mv, &ctxMap) != nil {
+			continue
+		}
+		for ck, cv := range ctxMap {
+			if !strings.EqualFold(ck, "github") {
+				continue
+			}
+			var dict struct {
+				D []struct {
+					K string `json:"k"`
+					V struct {
+						S string `json:"s"`
+						N int64  `json:"n"`
+					} `json:"v"`
+				} `json:"d"`
+			}
+			if json.Unmarshal(cv, &dict) != nil {
+				continue
+			}
+			for _, item := range dict.D {
+				val := item.V.N
+				if val <= 0 && item.V.S != "" {
+					if parsed, err := strconv.ParseInt(strings.TrimSpace(item.V.S), 10, 64); err == nil && parsed > 0 {
+						val = parsed
+					}
+				}
+				if val <= 0 {
+					continue
+				}
+				switch strings.ToLower(item.K) {
+				case "repository_id":
+					if a.RepositoryID == 0 {
+						a.RepositoryID = val
+					}
+				case "workflow_id":
+					if a.WorkflowID == 0 {
+						a.WorkflowID = val
+					}
+				case "run_id":
+					if a.RunID == 0 {
+						a.RunID = val
+					}
+				case "run_attempt":
+					if a.RunAttempt == 0 {
+						a.RunAttempt = val
+					}
+				case "check_run_id", "job_id":
+					if a.JobID == 0 {
+						a.JobID = val
+					}
+				}
 			}
 		}
 	}

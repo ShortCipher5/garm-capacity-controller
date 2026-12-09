@@ -27,10 +27,19 @@ capacity-dir-intake-broker serve --allow-experimental-dir-intake-broker PRIVATE_
      policy (`deploy/guarded-dir/nftables/garm-dir-mediated-egress.nft.template`)
      blocking all forwarded guest egress and allowing only `guest_ip -> host_transit_ip:broker_port`.
 2. **Serialized intake gate (`OPEN -> SEALING -> SEALED -> SETTLED`)**:
-   - Mediates stock `actions/runner` intake calls (`POST /sessions`, `GET /message`,
-     `GET /_apis/distributedtask/pools/*/messages`, `POST /acquirejob`) for ONE
-     original `(Allocation, RunnerID, RunnerName)` under pinned protocol profile
-     `github-actions-jit-v2-v1/2.321.0`.
+   - Mediates stock `actions/runner` `2.338.2` intake calls (`POST /session`,
+     `GET /message`, `POST /acknowledge`, `POST /acquirejob`, plus V1
+     `/messages` / `/sessions` fallback) for ONE original
+     `(Allocation, RunnerID, RunnerName)` under pinned protocol profile
+     `github-actions-jit-v2-v1/2.338.2` (official `linux-x64` archive SHA-256
+     `baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40`, `arm64`
+     `670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945`). Enforces
+     pinned `2.338.2` on `POST /session`, `GET /message`, and `POST /acknowledge`;
+     unknown or older versions remain held (`unapproved_runner_release`).
+   - `preflight` performs read-only GitHub registration eligibility
+     (`GET /repos/{owner}/{repo}/actions/runners/downloads` matching exact
+     release + archive SHA-256) and runtime eligibility
+     (`GET /actions/workflows/{id}` active + `GET /actions/runners` conflict check).
    - Persists `in_flight` BEFORE forwarding and persists `accepted` BEFORE
      delivering the HTTP response to `Runner.Listener`.
    - When `CloseAndSettle` runs, durably seals first (`sealing`), rejects new

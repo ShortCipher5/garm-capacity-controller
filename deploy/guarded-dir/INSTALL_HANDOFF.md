@@ -22,7 +22,8 @@ Verify on **both** disposable logical hosts (`host_a`, `host_b`):
 | Outer & inner FS | local `ext4` | `findmnt --target "$BACKING_DIR" -o TARGET,SOURCE,FSTYPE,PROPAGATION` and `--target "$PRIVATE_MOUNT"` |
 | Incus client & daemon | stock `7.0.2` | `incus version` |
 | GARM | stock `v0.2.2` | `garm-cli --version` / server version |
-| Stock `actions/runner` profile | `github-actions-jit-v2-v1/2.321.0` | Exact SHA-256 inventory in `protectedboot.ImageDescriptor` |
+| Stock `actions/runner` release | `2.338.2` (`v2.338.2`, 2026-10-26) | `actions-runner-linux-x64-2.338.2.tar.gz` SHA-256 `baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40` (`arm64`: `670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945`) |
+| Stock `actions/runner` protocol profile | `github-actions-jit-v2-v1/2.338.2` | Exact SHA-256 inventory in `protectedboot.ImageDescriptor` + `capacity-dir-intake-broker preflight` registration/runtime eligibility |
 
 Build from the exact candidate git commit SHA (with `CGO_ENABLED=1` on Debian 13/amd64) and record `sha256sum` of every installed binary:
 
@@ -45,11 +46,13 @@ sha256sum /usr/local/sbin/capacity-{native-domain,dir-custodian,dir-fence,dir-in
 ### 2.1 Guest Image Requirements (Pinned Stock `actions/runner`)
 Inside the disposable container image (never modifying system `/etc/ssl/certs`):
 1. `/usr/lib/garm-capacity/protected-init` (`0755`, root:root) — compiled `capacity-protected-boot`, SHA-256 pinned in `ImageDescriptor.InitSHA256 == LauncherSHA256`.
-2. `/opt/actions-runner/{bin,externals}` — stock `actions/runner` `2.321.0`, root-owned, non-writable, no symlinks/setuid, exact SHA-256 map in `ImageDescriptor.Files` & `BundleDigest`.
+2. `/opt/actions-runner/{bin,externals}` — stock `actions/runner` `2.338.2` (verified archive SHA-256 `baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40` for `linux-x64` or `670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945` for `linux-arm64`), root-owned, non-writable, no symlinks/setuid, exact SHA-256 map in `ImageDescriptor.Files` & `BundleDigest`.
 3. `/var/lib/garm-capacity/.protected-runner-layout` and `/run/garm-capacity/.protected-runner-layout` — root-owned `0600` layout markers.
 4. `/etc/garm-capacity/broker-control-plane-ca.pem` (`0444`, root:root) — the per-runner **Name-Constrained** CA cert minted by `capacity-dir-intake-broker provision-ca`, with exact SHA-256 pinned in `protectedboot.ControlPlaneMediation.CASHA256` and `BrokerEnrollment.MediationCASHA256`.
 5. Guest bootstrap manifest `/etc/garm-capacity/launch.json` (`0600`, root:root) includes `"mediation"` with:
-   - `"protocol_profile": "github-actions-jit-v2-v1/2.321.0"`
+   - `"protocol_profile": "github-actions-jit-v2-v1/2.338.2"`
+   - `"runner_arch": "x64"` (or `"arm64"`)
+   - `"runner_archive_sha256": "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"` (matching `runner_arch`)
    - `"workflow_lane": "controlled_test_lane"`
    - `"allowed_workflow_ids": [<numeric_workflow_id>]` (sorted positive integers)
    - `"proxy_url": "http://<host_transit_ip>:<broker_port>"`
@@ -105,8 +108,8 @@ python3 qualification/guardeddir/run_acceptance.py \
 **Expected readiness record (`disposable_installed_readiness`):**
 - `"result": "ready"`, `"ready": true`, `"hold_reasons": []`
 - `"executed": false`, `"passed": false` (preflight NEVER claims executed or passed)
-- Both hosts report `mediated_egress_verified: true`, `mediation_ca_verified: true`, `workflow_lane: "controlled_test_lane"`, platform custody `ready`, fence `ready`, writer `activated: true, fenced: false, retirement_custody_ready: true`.
-- If any hold appears (`no_direct_path_nftables_unverified`, `mediation_ca_unverified`, `arbitrary_workflows_require_listener_worker_credential_isolation`, `enforced_runner_intake_closure`, etc.), STOP and resolve before enabling any disposable opt-in flag.
+- Both hosts report `runner_release: "2.338.2"`, `protocol_profile: "github-actions-jit-v2-v1/2.338.2"`, `registration_eligible: true`, `runtime_eligible: true`, `mediated_egress_verified: true`, `mediation_ca_verified: true`, `workflow_lane: "controlled_test_lane"`, platform custody `ready`, fence `ready`, writer `activated: true, fenced: false, retirement_custody_ready: true`.
+- If any hold appears (`unapproved_runner_release`, `runner_release_not_accepted_by_github`, `runner_archive_checksum_mismatch`, `controlled_test_workflow_not_active:...`, `no_direct_path_nftables_unverified`, `mediation_ca_unverified`, `arbitrary_workflows_require_listener_worker_credential_isolation`, `enforced_runner_intake_closure`, etc.), STOP and resolve before enabling any disposable opt-in flag.
 
 ---
 

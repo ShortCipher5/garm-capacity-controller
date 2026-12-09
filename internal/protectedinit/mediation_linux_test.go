@@ -83,14 +83,16 @@ func TestVerifyScopedControlPlaneCAPEM(t *testing.T) {
 func TestBuildRunnerEnvAndManifestRoundtripWithMediation(t *testing.T) {
 	caPEM := mintTestControlPlaneCA(t, []string{"actions.githubusercontent.com"}, true, true)
 	m := &protectedboot.ControlPlaneMediation{
-		ProtocolProfile:    protectedboot.PinnedRunnerProtocolProfilePrefix + "2.321.0",
-		WorkflowLane:       protectedboot.WorkflowLaneControlledTest,
-		AllowedWorkflowIDs: []int64{40},
-		ProxyURL:           "http://10.200.1.1:9443",
-		CAPath:             protectedboot.ControlPlaneCAPath,
-		CASHA256:           protectedboot.Hash(caPEM),
-		ControlPlaneHosts:  []string{"broker.actions.githubusercontent.com", "pipelines.actions.githubusercontent.com"},
-		NoProxy:            "localhost,127.0.0.1",
+		ProtocolProfile:     protectedboot.PinnedRunnerProtocolProfile,
+		RunnerArch:          "x64",
+		RunnerArchiveSHA256: protectedboot.PinnedRunnerArchiveSHA256LinuxX64,
+		WorkflowLane:        protectedboot.WorkflowLaneControlledTest,
+		AllowedWorkflowIDs:  []int64{40},
+		ProxyURL:            "http://10.200.1.1:9443",
+		CAPath:              protectedboot.ControlPlaneCAPath,
+		CASHA256:            protectedboot.Hash(caPEM),
+		ControlPlaneHosts:   []string{"broker.actions.githubusercontent.com", "pipelines.actions.githubusercontent.com"},
+		NoProxy:             "localhost,127.0.0.1",
 	}
 	env, err := buildRunnerEnv("/run/garm-capacity/runner", m)
 	if err != nil {
@@ -118,7 +120,7 @@ func TestBuildRunnerEnvAndManifestRoundtripWithMediation(t *testing.T) {
 	// Verify parseBoot preserves exact Mediation binding.
 	files := map[string]string{"bin/Runner.Listener": strings.Repeat("a", 64), "bin/Runner.Listener.dll": strings.Repeat("b", 64)}
 	raw, _ := json.Marshal(files)
-	img := protectedboot.ImageDescriptor{InitSHA256: strings.Repeat("c", 64), LauncherSHA256: strings.Repeat("c", 64), BundleDigest: protectedboot.Hash(raw), RunnerRelease: "2.321.0", UID: 1001, GID: 1001, Files: files}
+	img := protectedboot.ImageDescriptor{InitSHA256: strings.Repeat("c", 64), LauncherSHA256: strings.Repeat("c", 64), BundleDigest: protectedboot.Hash(raw), RunnerRelease: protectedboot.PinnedRunnerRelease, UID: 1001, GID: 1001, Files: files}
 	jit := jitFixture(`{"agentName":"runner-1","workFolder":"_work","ephemeral":true,"disableUpdate":true}`)
 	p := protectedboot.Payload{Version: protectedboot.Version, RunnerName: "runner-1", Image: img, JIT: string(jit), Mediation: m}
 	binding := protectedboot.Binding{DomainID: strings.Repeat("d", 64), PolicyDigest: strings.Repeat("e", 64), ResourceID: "11111111-1111-4111-8111-111111111111", ImageFingerprint: strings.Repeat("f", 64)}

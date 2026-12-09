@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
 )
@@ -38,15 +40,16 @@ func TestIntakeBrokerPreflightReportsExplicitHolds(t *testing.T) {
 	failNFT := func(context.Context, string) ([]byte, error) {
 		return nil, errors.New("nft missing")
 	}
-	if err := runPreflight(t.Context(), configuration{}, failNFT, &out); err != nil {
+	if err := runPreflight(t.Context(), configuration{}, failNFT, nil, &out); err != nil {
 		t.Fatalf("runPreflight failed: %v", err)
 	}
 	var report preflightReport
 	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
 		t.Fatalf("invalid preflight json: %v", err)
 	}
-	if report.Status != "observation_only" || report.MediationCAVerified || report.MediatedEgressVerified {
-		t.Fatalf("expected observation_only with unverified mediation, got %+v", report)
+	if report.Status != "observation_only" || report.MediationCAVerified || report.MediatedEgressVerified ||
+		report.RegistrationEligible || report.RuntimeEligible {
+		t.Fatalf("expected observation_only with unverified mediation & eligibility, got %+v", report)
 	}
 	joined := strings.Join(report.HoldReasons, ",")
 	for _, want := range []string{
@@ -65,14 +68,16 @@ func TestIntakeBrokerPreflightReportsExplicitHolds(t *testing.T) {
 	}
 }
 
-func TestIntakeBrokerPreflightHoldsSharedCILaneAndVerifiesMediation(t *testing.T) {
+func TestIntakeBrokerPreflightHoldsSharedCILaneOldVersionAndChecksEligibility(t *testing.T) {
+	failNFT := func(context.Context, string) ([]byte, error) {
+		return nil, errors.New("nft missing")
+	}
+
 	// 1. Arbitrary shared-CI lane MUST report explicit credential-isolation hold!
 	sharedCfg := configuration{}
 	sharedCfg.Enrollment.WorkflowLane = protectedboot.WorkflowLaneSharedCI
 	var out bytes.Buffer
-	if err := runPreflight(t.Context(), sharedCfg, func(context.Context, string) ([]byte, error) {
-		return nil, errors.New("nft missing")
-	}, &out); err != nil {
+	if err := runPreflight(t.Context(), sharedCfg, failNFT, nil, &out); err != nil {
 		t.Fatal(err)
 	}
 	var rep preflightReport
@@ -83,7 +88,26 @@ func TestIntakeBrokerPreflightHoldsSharedCILaneAndVerifiesMediation(t *testing.T
 		t.Fatalf("missing shared-CI credential-isolation hold in %v", rep.HoldReasons)
 	}
 
-	// 2. Real Name-Constrained CA + exact compiled nftables JSON verifies both mediation gates!
+	// 2. Deprecated/unknown runner release (e.g. 2.321.0) MUST hold with unapproved_runner_release!
+	oldCfg := configuration{}
+	oldCfg.Enrollment.WorkflowLane = protectedboot.WorkflowLaneControlledTest
+	oldCfg.Enrollment.AllowedWorkflowIDs = []int64{40}
+	oldCfg.Enrollment.RunnerRelease = "2.321.0"
+	oldCfg.Enrollment.RunnerArch = "x64"
+	oldCfg.Enrollment.ProtocolProfile = protectedboot.PinnedRunnerProtocolProfilePrefix + "2.321.0"
+	out.Reset()
+	if err := runPreflight(t.Context(), oldCfg, failNFT, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	var repOld preflightReport
+	if err := json.Unmarshal(out.Bytes(), &repOld); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(repOld.HoldReasons, ","), "unapproved_runner_release") {
+		t.Fatalf("missing unapproved_runner_release hold in %v", repOld.HoldReasons)
+	}
+
+	// 3. Real Name-Constrained CA + exact compiled nftables JSON + GitHub eligibility checks!
 	root, err := os.MkdirTemp(".", ".intake-broker-preflight-")
 	if err != nil {
 		t.Fatal(err)
@@ -122,23 +146,66 @@ func TestIntakeBrokerPreflightHoldsSharedCILaneAndVerifiesMediation(t *testing.T
 		ProxyListen:         "10.200.1.1:9443",
 		MediationCACertFile: certPath,
 		MediationCAKeyFile:  keyPath,
+		GitHubConfig:        "/etc/garm-dir/github-reader.json",
+		GitHubRepository:    demandobserver.CIHealthRepositoryPin{GarmID: "repo-a", GitHubID: 30},
 		Enrollment: dirintake.BrokerEnrollment{
-			MediationCASHA256:  caSHA,
-			NoDirectPathEgress: egress,
+			RunnerRelease:       protectedboot.PinnedRunnerRelease,
+			RunnerArch:          "x64",
+			RunnerArchiveSHA256: protectedboot.PinnedRunnerArchiveSHA256LinuxX64,
+			ProtocolProfile:     protectedboot.PinnedRunnerProtocolProfile,
+			WorkflowLane:        protectedboot.WorkflowLaneControlledTest,
+			AllowedWorkflowIDs:  []int64{40},
+			MediationCASHA256:   caSHA,
+			NoDirectPathEgress:  egress,
 		},
+	}
+
+	// Eligible GitHub check -> MediationCAVerified, MediatedEgressVerified, RegistrationEligible, RuntimeEligible all true!
+	okElig := func(context.Context, configuration) (demandrepair.RunnerEligibilityReport, error) {
+		return demandrepair.RunnerEligibilityReport{
+			RepositoryID:         30,
+			GitHubServedRelease:  protectedboot.PinnedRunnerRelease,
+			RegistrationEligible: true,
+			RuntimeEligible:      true,
+			ActiveWorkflowIDs:    []int64{40},
+		}, nil
 	}
 	out.Reset()
 	if err := runPreflight(t.Context(), cfg, func(context.Context, string) ([]byte, error) {
 		return goodNFT, nil
-	}, &out); err != nil {
+	}, okElig, &out); err != nil {
 		t.Fatal(err)
 	}
 	var rep2 preflightReport
 	if err := json.Unmarshal(out.Bytes(), &rep2); err != nil {
 		t.Fatal(err)
 	}
-	if !rep2.MediationCAVerified || !rep2.MediatedEgressVerified {
-		t.Fatalf("expected mediation CA and egress verified, got %+v", rep2)
+	if !rep2.MediationCAVerified || !rep2.MediatedEgressVerified || !rep2.RegistrationEligible || !rep2.RuntimeEligible || rep2.GitHubServedRelease != protectedboot.PinnedRunnerRelease {
+		t.Fatalf("expected mediation + eligibility verified, got %+v", rep2)
+	}
+
+	// Unaccepted runner release on GitHub -> holds explicitly!
+	badElig := func(context.Context, configuration) (demandrepair.RunnerEligibilityReport, error) {
+		return demandrepair.RunnerEligibilityReport{
+			RepositoryID:         30,
+			GitHubServedRelease:  "2.399.0",
+			RegistrationEligible: false,
+			RuntimeEligible:      false,
+			HoldReasons:          []string{"runner_release_not_accepted_by_github"},
+		}, demandrepair.ErrObservation
+	}
+	out.Reset()
+	if err := runPreflight(t.Context(), cfg, func(context.Context, string) ([]byte, error) {
+		return goodNFT, nil
+	}, badElig, &out); err != nil {
+		t.Fatal(err)
+	}
+	var rep3 preflightReport
+	if err := json.Unmarshal(out.Bytes(), &rep3); err != nil {
+		t.Fatal(err)
+	}
+	if rep3.RegistrationEligible || rep3.RuntimeEligible || !strings.Contains(strings.Join(rep3.HoldReasons, ","), "runner_release_not_accepted_by_github") {
+		t.Fatalf("expected runner_release_not_accepted_by_github hold, got %+v", rep3)
 	}
 
 	// Mismatched ProxyListen vs NoDirectPathEgress MUST fail closed!
@@ -146,14 +213,14 @@ func TestIntakeBrokerPreflightHoldsSharedCILaneAndVerifiesMediation(t *testing.T
 	out.Reset()
 	if err := runPreflight(t.Context(), cfg, func(context.Context, string) ([]byte, error) {
 		return goodNFT, nil
-	}, &out); err != nil {
+	}, okElig, &out); err != nil {
 		t.Fatal(err)
 	}
-	var rep3 preflightReport
-	if err := json.Unmarshal(out.Bytes(), &rep3); err != nil {
+	var rep4 preflightReport
+	if err := json.Unmarshal(out.Bytes(), &rep4); err != nil {
 		t.Fatal(err)
 	}
-	if rep3.MediatedEgressVerified {
+	if rep4.MediatedEgressVerified {
 		t.Fatal("mismatched ProxyListen vs NoDirectPathEgress was accepted")
 	}
 }

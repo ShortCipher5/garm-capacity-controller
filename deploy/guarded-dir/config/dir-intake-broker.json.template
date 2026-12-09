@@ -30,7 +30,10 @@
     },
     "runner_id": 0,
     "runner_name": "<EXACT-ORIGINAL-RUNNER-NAME>",
-    "protocol_profile": "github-actions-jit-v2-v1/2.321.0",
+    "runner_release": "2.338.2",
+    "runner_arch": "x64",
+    "runner_archive_sha256": "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40",
+    "protocol_profile": "github-actions-jit-v2-v1/2.338.2",
     "workflow_lane": "controlled_test_lane",
     "allowed_workflow_ids": [
       0
