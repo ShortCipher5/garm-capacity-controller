@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedinit"
 )
 
 // BootstrapFiles is actual byte/metadata readback, not fsync/boot/job proof.
@@ -54,7 +56,26 @@ func (c *Client) deliverBootstrap(ctx context.Context, p Prepared, resource, use
 	if e != nil {
 		return fail()
 	}
-	for _, f := range files {
+	// When broker-commissioned control-plane mediation is bound, deliver and
+	// verify the narrowly scoped, Name-Constrained per-runner broker CA PEM
+	// inside the stopped container BEFORE delivering launch.json and jit.
+	deliverList := make([]protectedboot.File, 0, 3)
+	if payload.Mediation != nil {
+		caBytes := []byte(payload.Mediation.CAPEM)
+		if payload.Mediation.CAPath != protectedboot.ControlPlaneCAPath || len(caBytes) == 0 ||
+			protectedboot.Hash(caBytes) != payload.Mediation.CASHA256 ||
+			protectedinit.VerifyScopedControlPlaneCAPEM(caBytes, time.Now().UTC()) != nil {
+			return fail()
+		}
+		deliverList = append(deliverList, protectedboot.File{
+			Path:   protectedboot.ControlPlaneCAPath,
+			SHA256: payload.Mediation.CASHA256,
+			Bytes:  int64(len(caBytes)),
+			Data:   caBytes,
+		})
+	}
+	deliverList = append(deliverList, files[0], files[1])
+	for _, f := range deliverList {
 		id, e := stopped()
 		if e != nil || id != resource {
 			return fail()
@@ -108,7 +129,11 @@ func (c *Client) deliverBootstrap(ctx context.Context, p Prepared, resource, use
 		}
 		raw, e = io.ReadAll(io.LimitReader(r.Body, f.Bytes+1))
 		r.Body.Close()
-		if e != nil || r.StatusCode != 200 || !rootFileHeaders(r.Header) || int64(len(raw)) != f.Bytes || protectedboot.Hash(raw) != f.SHA256 {
+		validHeaders := rootFileHeaders(r.Header)
+		if f.Path == protectedboot.ControlPlaneCAPath {
+			validHeaders = rootCAFileHeaders(r.Header)
+		}
+		if e != nil || r.StatusCode != 200 || !validHeaders || int64(len(raw)) != f.Bytes || protectedboot.Hash(raw) != f.SHA256 {
 			return fail()
 		}
 		id, e = stopped()
@@ -125,12 +150,15 @@ func (c *Client) fileRequest(ctx context.Context, instance, method, path string,
 	if c == nil || c.http == nil || !name(instance) {
 		return nil, ErrNative
 	}
+	mode := "0600"
 	switch path {
 	case "/etc", "/etc/garm-capacity":
 		if method != http.MethodHead {
 			return nil, ErrNative
 		}
 	case protectedboot.ManifestPath, protectedboot.JITPath:
+	case protectedboot.ControlPlaneCAPath:
+		mode = "0444"
 	default:
 		return nil, ErrNative
 	}
@@ -147,7 +175,7 @@ func (c *Client) fileRequest(ctx context.Context, instance, method, path string,
 			return nil, ErrNative
 		}
 		r.Header.Set("Content-Type", "application/octet-stream")
-		for k, v := range map[string]string{"X-Incus-uid": "0", "X-Incus-gid": "0", "X-Incus-mode": "0600", "X-Incus-type": "file", "X-Incus-write": "overwrite"} {
+		for k, v := range map[string]string{"X-Incus-uid": "0", "X-Incus-gid": "0", "X-Incus-mode": mode, "X-Incus-type": "file", "X-Incus-write": "overwrite"} {
 			r.Header.Set(k, v)
 		}
 	}
@@ -163,6 +191,9 @@ func headerExact(h http.Header, key, want string) bool {
 }
 func rootFileHeaders(h http.Header) bool {
 	return headerExact(h, "X-Incus-uid", "0") && headerExact(h, "X-Incus-gid", "0") && headerExact(h, "X-Incus-mode", "0600") && headerExact(h, "X-Incus-type", "file")
+}
+func rootCAFileHeaders(h http.Header) bool {
+	return headerExact(h, "X-Incus-uid", "0") && headerExact(h, "X-Incus-gid", "0") && headerExact(h, "X-Incus-mode", "0444") && headerExact(h, "X-Incus-type", "file")
 }
 func rootDirectory(h http.Header) bool {
 	if !headerExact(h, "X-Incus-uid", "0") || !headerExact(h, "X-Incus-gid", "0") || !headerExact(h, "X-Incus-type", "directory") {

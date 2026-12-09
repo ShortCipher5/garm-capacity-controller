@@ -222,6 +222,7 @@ func setupActiveTier1BackendFixture(t *testing.T, backend string, secondDir ...b
 		Pools: map[string]nativeapi.Pool{f.poolA: poolSpec, f.poolB: poolSpec},
 	}
 	if backend == nativeidentity.DirStorageBackend {
+		img.RunnerRelease = protectedboot.PinnedRunnerRelease
 		policySpec.Version = nativeapi.GuardedDirPolicyVersion
 		policySpec.ServerVersion = nativeidentity.DirIncusVersion
 		policySpec.EgressDigest = strings.Repeat("8", 64)

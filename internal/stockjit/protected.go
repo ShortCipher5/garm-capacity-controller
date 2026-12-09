@@ -40,6 +40,39 @@ func (b ProtectedBootstrap) String() string               { return "protected st
 func (b ProtectedBootstrap) GoString() string             { return b.String() }
 func (b ProtectedBootstrap) MarshalJSON() ([]byte, error) { return nil, ErrPolicy }
 
+// WithMediation binds a verified broker-commissioned ControlPlaneMediation
+// manifest (including per-runner Name-Constrained CA PEM and SHA-256 pin) into
+// the in-memory protected bootstrap payload before START. It preserves the
+// exact verified JIT credentials, observation, and stock instance proof, and
+// fails closed on invalid mediation or missing CA PEM.
+func (b ProtectedBootstrap) WithMediation(m protectedboot.ControlPlaneMediation) (ProtectedBootstrap, error) {
+	if !b.Valid() {
+		return ProtectedBootstrap{}, ErrPolicy
+	}
+	payload, err := protectedboot.Decode([]byte(b.payload))
+	if err != nil {
+		return ProtectedBootstrap{}, ErrObservation
+	}
+	mc := m
+	if err := protectedboot.ValidateMediation(&mc, payload.Image.RunnerRelease); err != nil {
+		return ProtectedBootstrap{}, ErrPolicy
+	}
+	if mc.CAPEM == "" {
+		return ProtectedBootstrap{}, ErrPolicy
+	}
+	payload.Mediation = &mc
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return ProtectedBootstrap{}, ErrObservation
+	}
+	if _, err := protectedboot.Decode(raw); err != nil {
+		return ProtectedBootstrap{}, ErrObservation
+	}
+	out := b
+	out.payload = string(raw)
+	return out, nil
+}
+
 // FetchProtected reads the three existing stock metadata credential files with
 // the exact instance token at the configured metadata origin. It never modifies
 // their values to make them fit protected-runner policy. The image descriptor

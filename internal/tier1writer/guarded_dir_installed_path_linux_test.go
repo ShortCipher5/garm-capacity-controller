@@ -1,0 +1,829 @@
+//go:build linux
+
+package tier1writer
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedinit"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/remotedisktelemetry"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
+	common "github.com/cloudbase/garm-provider-common/params"
+)
+
+type installedPathFixtureEnv struct {
+	f                *activeWriterFixture
+	srv              *Server
+	store            *admission.SQLiteStore
+	writerServer     *httptest.Server
+	allocator        *Client
+	provider         *Client
+	owner            *installedPathDirOwner
+	pinA             admission.GuardedDirRoute
+	a                nativeidentity.DirAllocation
+	bootA            common.BootstrapInstance
+	opA              string
+	broker           *dirintake.Broker
+	brokerPub        ed25519.PublicKey
+	mediationCA      *dirintake.MediationCA
+	proxySrv         *httptest.Server
+	witness          *dirintake.EgressContinuityWitness
+	nftDropped       *atomic.Bool
+	ownerIntake      *dirintake.Coordinator
+	writerIntake     *dirintake.Coordinator
+	commissionClient *dirintake.AuthorityClient
+	allowStorage     *atomic.Bool
+}
+
+type installedPathDirOwner struct {
+	turnoverDirOwner
+	store            *admission.SQLiteStore
+	pin              admission.GuardedDirRoute
+	expectedCASHA    string
+	expectedProxyURL string
+	mu               sync.Mutex
+	capturedPayload  protectedboot.Payload
+	commissionRaw    json.RawMessage
+	loseCreateACK    bool
+}
+
+func (o *installedPathDirOwner) Create(ctx context.Context, generation uint64, a nativeidentity.DirAllocation, plan admission.ExecutionPlan, userData string) (nativeidentity.DirIncarnation, error) {
+	var zero nativeidentity.DirIncarnation
+	if o.creates.Add(1) != 1 {
+		return zero, ErrConflict
+	}
+	payload, err := protectedboot.Decode([]byte(userData))
+	if err != nil || payload.Mediation == nil {
+		return zero, ErrConflict
+	}
+	if payload.Mediation.CASHA256 != o.expectedCASHA || payload.Mediation.ProxyURL != o.expectedProxyURL ||
+		payload.Mediation.CAPath != protectedboot.ControlPlaneCAPath || payload.Mediation.CAPEM == "" ||
+		payload.Mediation.ProtocolProfile != protectedboot.PinnedRunnerProtocolProfile {
+		return zero, ErrConflict
+	}
+	if err := protectedinit.VerifyScopedControlPlaneCAPEM([]byte(payload.Mediation.CAPEM), time.Now().UTC()); err != nil {
+		return zero, ErrConflict
+	}
+	// Verify durable broker commissioning handoff was ALREADY persisted in SQLite BEFORE START!
+	commRaw, err := o.store.ReadGuardedDirBrokerCommission(ctx, o.pin, generation)
+	if err != nil || len(commRaw) == 0 {
+		return zero, ErrConflict
+	}
+	o.mu.Lock()
+	o.capturedPayload = payload
+	o.commissionRaw = commRaw
+	o.mu.Unlock()
+
+	r := GuardedDirCreateClaimRequest{Generation: generation, RequestKey: a.RequestKey,
+		LeaseRequest: dircustody.LeaseRequest{Challenge: strings.Repeat("c", 64)}}
+	create, err := o.writer.Load().ClaimGuardedDirCreate(ctx, r)
+	if err != nil {
+		return zero, err
+	}
+	root := a.SourceDirectory
+	root.Inode++
+	pre := nativeidentity.DirPreStart{Allocation: a, ParentClaim: create.Claim.ParentClaim, CreateClaim: create.Claim.Authority.Statement.ClaimSHA256,
+		CreateOperation: "12345678-1234-4234-9234-123456789001", ResourceID: "12345678-1234-4234-9234-123456789002", Root: root, NativeName: plan.Execution.Name}
+	if _, err := o.writer.Load().RecordGuardedDirPreStart(ctx, generation, pre); err != nil {
+		return zero, err
+	}
+	r.LeaseRequest.PreStart = &pre
+	boot, err := o.writer.Load().ClaimGuardedDirBootstrap(ctx, r)
+	if err != nil {
+		return zero, err
+	}
+	matFiles, err := protectedboot.Materialize(payload, protectedboot.Binding{
+		DomainID:         a.DomainID,
+		PolicyDigest:     a.PolicyDigest,
+		ResourceID:       pre.ResourceID,
+		ImageFingerprint: plan.Execution.Fingerprint,
+	})
+	if err != nil {
+		return zero, err
+	}
+	re := nativeidentity.DirBootstrapReceipt{Version: nativeidentity.DirBootstrapReceiptVersion, PreStartSHA256: pre.Digest(),
+		ClaimSHA256: boot.Claim.Authority.Statement.ClaimSHA256, DispatchSHA256: boot.Claim.Authority.Statement.DispatchSHA256,
+		ManifestSHA256: matFiles[0].SHA256, JITSHA256: matFiles[1].SHA256, CompletedAt: time.Now().UTC()}
+	if _, err := o.writer.Load().RecordGuardedDirBootstrap(ctx, generation, a.RequestKey,
+		nativeidentity.DirBootstrapReceiptEnvelope{Statement: re, Signature: dirFixtureSign(o.private, re.Version, re)}); err != nil {
+		return zero, err
+	}
+	start, err := o.writer.Load().ClaimGuardedDirStart(ctx, r)
+	if err != nil {
+		return zero, err
+	}
+	original := nativeidentity.DirIncarnation{PreStart: pre, StartClaim: start.Claim.Authority.Statement.ClaimSHA256,
+		StartOperation: "12345678-1234-4234-9234-123456789003", RootGeneration: "12345678-1234-4234-9234-123456789004",
+		PIDNamespaceInode: 111, CgroupInode: 222}
+	o.original.Store(&original)
+	if _, err := o.writer.Load().RecordGuardedDirStarted(ctx, generation, original); err != nil {
+		return zero, err
+	}
+	if o.loseCreateACK {
+		return zero, ErrUnavailable
+	}
+	return original, nil
+}
+
+func makeTestNFTJSONWithHandles(t *testing.T, spec dirintake.MediatedEgressSpec, base int64) []byte {
+	t.Helper()
+	objs, err := dirintake.CompileNoDirectPathNFTables(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make([]map[string]any, 0, len(objs)+1)
+	out = append(out, map[string]any{"metainfo": map[string]any{"version": "1.1.1", "json_schema_version": 1}})
+	for i, o := range objs {
+		raw, _ := json.Marshal(o)
+		var cp map[string]any
+		_ = json.Unmarshal(raw, &cp)
+		for _, v := range cp {
+			if m, ok := v.(map[string]any); ok {
+				m["handle"] = base + int64(i)
+			}
+		}
+		out = append(out, cp)
+	}
+	raw, err := json.Marshal(map[string]any{"nftables": out})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func setupInstalledPathEnv(t *testing.T, customComm func(dirintake.BrokerCommissioner) dirintake.BrokerCommissioner, omitComm bool, loseCreateACK bool) *installedPathFixtureEnv {
+	t.Helper()
+	ctx := t.Context()
+	f := setupActiveTier1BackendFixture(t, nativeidentity.DirStorageBackend)
+	srv, writerServer := startTestWriterServer(t, ctx, f, f.writer1TLS)
+	store := srv.Store()
+
+	cfgA := f.lifecycleOwner.Connection
+	cfgA.StorageBackend = nativeidentity.DirStorageBackend
+	obsA, err := nativeidentity.ObserveOwnerEpoch(ctx, cfgA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := fixtureDirAllocation(f, obsA)
+	a.Version, a.RequestKey = nativeidentity.DirStagedAllocationVersion, a.ID
+
+	_, _, fenceReaderA, _, _ := startFixtureDirFence(t, f, a)
+
+	// Start real upstream GitHub Actions v2.338.2 control-plane mock server.
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/session":
+			_, _ = w.Write([]byte(`{"sessionId":"11111111-1111-4111-8111-111111111111"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/message":
+			_, _ = w.Write([]byte(`{"messageId":7,"messageType":"RunnerJobRequest","body":"{\"id\":\"msg-inst-1\",\"runner_request_id\":\"req-inst-1\",\"should_acknowledge\":true,\"run_service_url\":\"https://pipelines.actions.githubusercontent.com/run\"}"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/acknowledge":
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/acquirejob"):
+			_, _ = w.Write([]byte(`{
+				"messageType": "PipelineAgentJobRequest",
+				"plan": {"planId": "22222222-2222-4222-8222-222222222222"},
+				"jobId": "33333333-3333-4333-8333-333333333333",
+				"variables": {
+					"system.github.repository_id": {"value": "30", "isSecret": false},
+					"system.github.workflow_id": {"value": "40", "isSecret": false},
+					"system.github.run_id": {"value": "50", "isSecret": false},
+					"system.github.run_attempt": {"value": "2", "isSecret": false},
+					"system.github.check_run_id": {"value": "60", "isSecret": false}
+				}
+			}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/completejob"):
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/session":
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	// Provision REAL dirintake.Broker with AllowDynamicCommission=true & RequireContinuity=true!
+	brokerRoot, err := os.MkdirTemp(".", ".dir-inst-broker-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(brokerRoot) })
+	brokerRoot, err = filepath.Abs(brokerRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(brokerRoot, "state")
+	anchorDir := filepath.Join(brokerRoot, "anchor")
+	if err := os.Mkdir(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(anchorDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	anchorPath := filepath.Join(anchorDir, "broker-anchor.db")
+	anchorBinding := writeranchor.Binding{
+		Authority: strings.Repeat("5", 64),
+		Scope:     a.Digest(),
+		Lineage:   strings.Repeat("6", 64),
+	}
+	certPEM, keyPEM, caSHA, err := dirintake.GenerateMediationCA("alloc-"+a.Digest()[:12], 12*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mediationCA, err := dirintake.LoadMediationCA(certPEM, keyPEM, caSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	egressSpec := dirintake.MediatedEgressSpec{
+		TableName:      "garm_dir_egress_inst",
+		GuestInterface: "veth_dir_inst",
+		GuestIP:        "10.200.9.2",
+		HostTransitIP:  "10.200.9.1",
+		BrokerPort:     9448,
+	}
+	nftHealthy := makeTestNFTJSONWithHandles(t, egressSpec, 70)
+	var nftDropped atomic.Bool
+	contSigner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{77}, ed25519.SeedSize))
+	contPub := contSigner.Public().(ed25519.PublicKey)
+	witness, err := dirintake.NewEgressContinuityWitness(dirintake.ContinuityWitnessConfig{
+		Allocation: a,
+		Spec:       egressSpec,
+		Signer:     contSigner,
+		MaxGap:     10 * time.Second,
+		Reader: func(context.Context, string) ([]byte, error) {
+			if nftDropped.Load() {
+				return nil, errors.New("nftables table removed")
+			}
+			return nftHealthy, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := witness.Check(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start proxy listener first so BrokerEnrollment.ProxyURL binds the exact loopback proxy address.
+	var brokerPtr atomic.Pointer[dirintake.Broker]
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b := brokerPtr.Load()
+		if b == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		b.ProxyHandler().ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxySrv.Close)
+
+	brokerSigner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{61}, ed25519.SeedSize))
+	brokerPub := brokerSigner.Public().(ed25519.PublicKey)
+	initialHead := writeranchor.Head{Epoch: 1, CheckpointSHA256: strings.Repeat("a", 64)}
+	enrollment := dirintake.BrokerEnrollment{
+		Allocation:             a,
+		Paths:                  remotedisktelemetry.GuardedDirPaths{BackingDirectory: "/var/lib/garm-dir/backing", BackingFile: "/var/lib/garm-dir/backing/slot-a.img", SourceDirectory: "/var/lib/incus/storage-pools/dir/slot-a"},
+		AllowDynamicCommission: true,
+		RunnerRelease:          protectedboot.PinnedRunnerRelease,
+		RunnerArch:             "x64",
+		RunnerArchiveSHA256:    protectedboot.PinnedRunnerArchiveSHA256LinuxX64,
+		ProtocolProfile:        protectedboot.PinnedRunnerProtocolProfile,
+		WorkflowLane:           protectedboot.WorkflowLaneControlledTest,
+		AllowedWorkflowIDs:     []int64{40},
+		AllowedUpstreamHosts:   []string{"broker.actions.githubusercontent.com", "pipelines.actions.githubusercontent.com"},
+		MediationCASHA256:      caSHA,
+		NoDirectPathEgress:     &egressSpec,
+		RequireContinuity:      true,
+		RequireLocalSettlement: true,
+		InitialHead:            initialHead,
+	}
+	if _, err := dirintake.ProvisionBroker(ctx, stateDir, anchorPath, anchorBinding, enrollment); err != nil {
+		t.Fatal(err)
+	}
+	localSHA := strings.Repeat("7", 64)
+	broker, err := dirintake.OpenBroker(ctx, dirintake.BrokerConfig{
+		Enrollment:          enrollment,
+		StateDir:            stateDir,
+		AnchorPath:          anchorPath,
+		AnchorBinding:       anchorBinding,
+		PinnedHead:          initialHead,
+		Signer:              brokerSigner,
+		MediationCA:         mediationCA,
+		Upstream:            upstream.Client().Transport,
+		UpstreamBaseURL:     upstream.URL,
+		VerifyJob:           func(context.Context, admission.GuardedDirDrainTarget) error { return nil },
+		LocalObserver:       func(context.Context, nativeidentity.DirPreStart) (string, error) { return localSHA, nil },
+		Continuity:          witness.Attest,
+		ContinuityBind:      witness.BindRunner,
+		ContinuityPublicKey: contPub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = broker.Close() })
+	brokerPtr.Store(broker)
+
+	// Serve the real Broker over pinned TLS 1.3 mTLS with distinct Owner/Reader/Commissioner SPKIs!
+	brokerSrvTLS, _ := f.pki.mintTLS(t, "broker-srv", false)
+	brokerOwnerTLS, _ := f.pki.mintTLS(t, "broker-owner", true)
+	brokerReaderTLS, _ := f.pki.mintTLS(t, "broker-reader", true)
+	brokerCommTLS, _ := f.pki.mintTLS(t, "broker-comm", true)
+	brokerSrvTLS.RootCAs = f.pki.roots
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authSrv, err := dirintake.NewAuthorityServerWithRoles(ln.Addr().String(), brokerSrvTLS, broker, dirintake.AuthorityRoles{
+		OwnerSPKI:        spkiOf(t, brokerOwnerTLS),
+		ReaderSPKI:       spkiOf(t, brokerReaderTLS),
+		CommissionerSPKI: spkiOf(t, brokerCommTLS),
+	})
+	if err != nil {
+		ln.Close()
+		t.Fatal(err)
+	}
+	authDone := make(chan struct{})
+	go func() {
+		defer close(authDone)
+		_ = authSrv.ServeTLS(ln, "", "")
+	}()
+	t.Cleanup(func() {
+		_ = authSrv.Close()
+		<-authDone
+	})
+	authEP := "https://" + ln.Addr().String()
+	authSrvSPKI := spkiOf(t, brokerSrvTLS)
+	brokerOwnerTLS.RootCAs = f.pki.roots
+	brokerReaderTLS.RootCAs = f.pki.roots
+	brokerCommTLS.RootCAs = f.pki.roots
+	ownerAuthClient, err := dirintake.NewAuthorityClient(authEP, authSrvSPKI, brokerOwnerTLS, brokerPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ownerAuthClient.Close)
+	readerAuthClient, err := dirintake.NewAuthorityClient(authEP, authSrvSPKI, brokerReaderTLS, brokerPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(readerAuthClient.Close)
+	commClient, err := dirintake.NewAuthorityClient(authEP, authSrvSPKI, brokerCommTLS, brokerPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(commClient.Close)
+
+	ownerIntake := dirintake.NewCoordinator(dirintake.CoordinatorConfig{Authority: ownerAuthClient})
+	writerIntake := dirintake.NewCoordinator(dirintake.CoordinatorConfig{Authority: readerAuthClient})
+
+	clientCfg := ClientConfig{Endpoint: writerServer.URL, ServerLeafFingerprint: f.writer1FP}
+	mkWriterClient := func(trust *tls.Config) *Client {
+		c, err := NewClient(clientCfg, trust)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		return c
+	}
+	allocator, provider := mkWriterClient(f.allocatorTLS), mkWriterClient(f.gatewayTLS)
+
+	ownerPrivate := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))
+	storageKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, 32))
+	pinA := admission.GuardedDirRoute{
+		Allocation: a,
+		OwnerKey:   hex.EncodeToString(ownerPrivate.Public().(ed25519.PublicKey)),
+		StorageKey: hex.EncodeToString(storageKey.Public().(ed25519.PublicKey)),
+		FreeFloor:  1 << 20,
+	}
+	owner := &installedPathDirOwner{
+		turnoverDirOwner: turnoverDirOwner{private: ownerPrivate},
+		store:            store,
+		pin:              pinA,
+		expectedCASHA:    caSHA,
+		expectedProxyURL: "http://10.200.9.1:9448",
+		loseCreateACK:    loseCreateACK,
+	}
+	owner.writer.Store(mkWriterClient(f.dirOwnerTLS))
+	ownerLeaf := nativeidentity.Fingerprint(cfgA.TLS.Certificates[0].Certificate[0])
+	dispatchHandler := GuardedDirOwnerHandler(nil, owner, ownerLeaf)
+	f.dirOwnerDispatch.Store(&dispatchHandler)
+	dispatch, err := NewGuardedDirOwnerClient(cfgA.Endpoint, cfgA.OwnerServerLeaf, cfgA.TLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var allowStorage atomic.Bool
+	head := writeranchor.Head{Epoch: 2, CheckpointSHA256: strings.Repeat("a", 64)}
+	custodySrv, custodyTrust, _ := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		send := func(v any) {
+			w.Header().Set("Content-Type", "application/json")
+			raw, _ := json.Marshal(v)
+			_, _ = w.Write(raw)
+		}
+		switch r.URL.Path {
+		case "/v1/lease":
+			var q dircustody.LeaseRequest
+			if json.NewDecoder(r.Body).Decode(&q) != nil {
+				w.WriteHeader(403)
+				return
+			}
+			now := time.Now().UTC()
+			lease := nativeidentity.DirLeaseStatement{
+				Version: nativeidentity.DirLeaseVersion, StorageBackend: "dir", AllocationSHA256: a.Digest(),
+				Challenge: q.Challenge, ObservedAt: now, ExpiresAt: now.Add(8 * time.Second),
+			}
+			if q.PreStart != nil {
+				lease.PreStartSHA256 = q.PreStart.Digest()
+			}
+			sample := nativeidentity.DirHeadroomStatement{
+				Version: nativeidentity.DirHeadroomVersion, StorageBackend: "dir", AllocationSHA256: a.Digest(),
+				BackingDirectory: a.BackingDirectory, AvailableBytes: 16 << 30,
+				Challenge: q.Challenge, ObservedAt: now, ExpiresAt: now.Add(8 * time.Second),
+			}
+			send(dircustody.LeaseReply{
+				Lease:    nativeidentity.DirLeaseEnvelope{Statement: lease, Signature: dirFixtureSign(storageKey, lease.Version, lease)},
+				Headroom: nativeidentity.DirHeadroomEnvelope{Statement: sample, Signature: dirFixtureSign(storageKey, sample.Version, sample)},
+			})
+		case "/v1/checkpoint":
+			if !allowStorage.Load() {
+				w.WriteHeader(409)
+				return
+			}
+			send(head)
+		case "/v1/receipt":
+			if !allowStorage.Load() {
+				w.WriteHeader(409)
+				return
+			}
+			var in dircustody.RetainedReceiptRequest
+			if json.NewDecoder(r.Body).Decode(&in) != nil {
+				w.WriteHeader(403)
+				return
+			}
+			now := time.Now().UTC()
+			st := nativeidentity.DirStorageRetirement{
+				Version: nativeidentity.DirStorageRetirementVersion, StorageBackend: nativeidentity.DirStorageBackend,
+				OriginalSHA256: in.Original.Digest(), AllocationSHA256: a.Digest(),
+				DeleteClaim: in.DeleteClaim, DeleteOperation: in.DeleteID,
+				LoopIndex: a.LoopIndex, OriginalDiskSeq: a.DiskSequence,
+				LoopResult: nativeidentity.DirLoopWithdrawn, BackingResult: nativeidentity.DirBackingRetired,
+				TerminalRecord: strings.Repeat("f", 64), CheckpointSHA256: head.CheckpointSHA256,
+				CheckpointEpoch: head.Epoch, Challenge: in.Challenge,
+				CompletedAt: now, ObservedAt: now, ExpiresAt: now.Add(10 * time.Second),
+			}
+			send(nativeidentity.DirStorageRetirementEnvelope{Statement: st, Signature: dirFixtureSign(storageKey, st.Version, st)})
+		default:
+			w.WriteHeader(409)
+		}
+	}))
+	custodyClient, err := dircustody.NewClient(custodySrv.URL, writeranchor.CheckpointKey(custodySrv.Certificate()), custodyTrust)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	jitA := stockjit.Policy{MetadataURL: "https://stock.invalid/api/v1/metadata", ControllerID: f.controllerID, PoolID: f.poolA, GitHubURL: "https://github.example/example/repo"}
+	metadataA, err := stockjit.NewManaged(ctx, jitA, f.dirStockSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(metadataA.Close)
+
+	var commissioner dirintake.BrokerCommissioner = commClient
+	if customComm != nil {
+		commissioner = customComm(commClient)
+	}
+	if omitComm {
+		commissioner = nil
+	}
+
+	signer := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{8}, 32))
+	err = srv.AttachGuardedDirWriter(ctx, []GuardedDirWriterEnrollment{{
+		Route: pinA, Lease: custodyClient, Reader: custodyClient, Fence: fenceReaderA, Intake: writerIntake,
+		OwnerEndpoint: cfgA.Endpoint, OwnerTLS: cfgA.TLS, CreateSigner: signer,
+		ObservePool: func(ctx context.Context, _ admission.StockProviderAuthority) (stockidentity.Observation, error) {
+			return stockidentity.Observe(ctx, f.dirStockSource)
+		},
+		Provider: &GuardedDirProviderEnrollment{
+			Policy:                  f.lifecycleOwner.Policy,
+			Metadata:                metadataA,
+			Stock:                   f.dirStockSource,
+			Owner:                   dispatch,
+			BrokerCommission:        commissioner,
+			BrokerPublicKey:         brokerPub,
+			RequireBrokerCommission: true,
+			RunnerArch:              "x64",
+			AllowedWorkflowIDs:      []int64{40},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Issue grant for A's sole slot.
+	state, err := store.ReadBrokerGrantState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profA := state.PoolProfiles[f.poolA]
+	now := time.Now().UTC()
+	batch := admission.BrokerGrantBatch{
+		ID: DeterministicOperationID("inst-grant", "a"), PolicyRevision: state.Policy.Revision,
+		ExpectedSequence: state.Sequence, EvidenceNotBefore: &now,
+		Grants: []admission.BrokerGrantSpec{{
+			Authority: f.authA, Host: a.Host, HostBindingSequence: f.hostBindingSeq,
+			Resources: profA.Resources, Execution: profA.Execution, ExpiresAt: now.Add(time.Minute),
+		}},
+	}
+	if _, err := allocator.IssueGuardedDirGrant(ctx, GuardedDirGrantRequest{
+		MutationHeader: MutationHeader{OperationID: batch.ID, Generation: 1},
+		RequestKey:     a.RequestKey, Batch: batch,
+		LeaseRequest: dircustody.LeaseRequest{Challenge: strings.Repeat("c", 64)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.dirStockCreatesVisible.Store(true)
+	osName, arch, toolURL := string(common.Linux), string(common.Amd64), "https://stock.invalid/runner-linux-x64.tar.gz"
+	bootA := common.BootstrapInstance{
+		Name: "runner-original", PoolID: f.poolA, RepoURL: jitA.GitHubURL, MetadataURL: jitA.MetadataURL,
+		JitConfigEnabled: true, InstanceToken: "fixture-token", CallbackURL: "https://stock.invalid/api/callback",
+		OSType: common.Linux, OSArch: common.Amd64, Flavor: profA.Execution.Flavor, Image: profA.Execution.Image,
+		Tools: []common.RunnerApplicationDownload{{OS: &osName, Architecture: &arch, DownloadURL: &toolURL}},
+	}
+	return &installedPathFixtureEnv{
+		f: f, srv: srv, store: store, writerServer: writerServer, allocator: allocator, provider: provider,
+		owner: owner, pinA: pinA, a: a, bootA: bootA, opA: admission.Tier1GatewayCreateOperationID(f.authA, bootA.Name),
+		broker: broker, brokerPub: brokerPub, mediationCA: mediationCA, proxySrv: proxySrv,
+		witness: witness, nftDropped: &nftDropped, ownerIntake: ownerIntake, writerIntake: writerIntake,
+		commissionClient: commClient, allowStorage: &allowStorage,
+	}
+}
+
+func driveV23382JobOverDeliveredMediation(t *testing.T, med *protectedboot.ControlPlaneMediation, proxyAddr string) {
+	t.Helper()
+	proxyURL, err := url.Parse(med.ProxyURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(med.CAPEM)) {
+		t.Fatal("failed to load delivered mediation CA PEM")
+	}
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(proxyURL),
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr != proxyURL.Host {
+					return nil, errors.New("unexpected direct dial outside delivered ProxyURL: " + addr)
+				}
+				return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, proxyAddr)
+			},
+			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+		},
+		Timeout: 10 * time.Second,
+	}
+	call := func(method, rawURL, body string) {
+		t.Helper()
+		req, err := http.NewRequest(method, rawURL, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s over delivered mediation CA failed: %v", method, rawURL, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s %s returned %d, want 200", method, rawURL, resp.StatusCode)
+		}
+	}
+	call(http.MethodPost, "https://broker.actions.githubusercontent.com/session", `{"agent":{"id":123,"name":"runner-original","version":"2.338.2"},"brokerSession":true}`)
+	call(http.MethodGet, "https://broker.actions.githubusercontent.com/message?sessionId=11111111-1111-4111-8111-111111111111&runnerVersion=2.338.2", "")
+	call(http.MethodPost, "https://broker.actions.githubusercontent.com/acknowledge?sessionId=11111111-1111-4111-8111-111111111111&runnerVersion=2.338.2", `{"runnerRequestId":"req-inst-1"}`)
+	call(http.MethodPost, "https://pipelines.actions.githubusercontent.com/run/acquirejob", `{"jobMessageId":"msg-inst-1","runnerOS":"Linux"}`)
+	call(http.MethodPost, "https://pipelines.actions.githubusercontent.com/run/completejob", `{"planId":"22222222-2222-4222-8222-222222222222","jobId":"33333333-3333-4333-8333-333333333333","conclusion":0}`)
+	call(http.MethodDelete, "https://broker.actions.githubusercontent.com/session?sessionId=11111111-1111-4111-8111-111111111111", "")
+}
+
+func TestGuardedDirInstalledStockCreateBrokerCommissionToRelease(t *testing.T) {
+	ctx := t.Context()
+	env := setupInstalledPathEnv(t, nil, false, true)
+
+	// 1. Normal stock CREATE commissions the real broker BEFORE START, persists
+	// the commissioning handoff in SQLite, passes bound Mediation + CA PEM into
+	// protected bootstrap, and on lost CREATE ACK reconciles the exact original!
+	if _, err := env.provider.CreateStockProvider(ctx, env.opA, 1, env.bootA, env.f.authA); err == nil {
+		t.Fatal("lost CREATE ACK returned success")
+	}
+	recA, err := env.provider.RecoverStockProviderCreate(ctx, 1, env.bootA, env.f.authA)
+	if err != nil || recA.Handle == "" || env.owner.creates.Load() != 1 {
+		t.Fatalf("exact recovery failed: %+v %v creates=%d", recA, err, env.owner.creates.Load())
+	}
+	if env.broker.State() != dirintake.BrokerStateOpen {
+		t.Fatalf("expected real broker commissioned to open, got %q", env.broker.State())
+	}
+
+	// Verify immutable persisted commissioning receipt in SQLite matches the exact runner & CA!
+	env.owner.mu.Lock()
+	deliveredMed := env.owner.capturedPayload.Mediation
+	commRaw := env.owner.commissionRaw
+	env.owner.mu.Unlock()
+	var persistedRcpt dirintake.CommissionReceipt
+	if err := json.Unmarshal(commRaw, &persistedRcpt); err != nil {
+		t.Fatalf("invalid persisted commissioning receipt: %v", err)
+	}
+	if persistedRcpt.Statement.RunnerID != 123 || persistedRcpt.Statement.RunnerName != "runner-original" ||
+		persistedRcpt.Statement.Mediation.CASHA256 != env.mediationCA.SHA256() {
+		t.Fatalf("unexpected persisted commissioning statement: %+v", persistedRcpt.Statement)
+	}
+
+	// 2. Drive real v2.338.2 runner traffic over TLS CONNECT using ONLY the delivered CA PEM & ProxyURL!
+	driveV23382JobOverDeliveredMediation(t, deliveredMed, env.proxySrv.Listener.Addr().String())
+	observeFixtureDirJob(t, env.store, env.pinA)
+
+	// 3. Settle real broker with continuous egress witness over pinned mTLS!
+	dirOwnerClientLeaf := nativeidentity.Fingerprint(env.f.dirOwnerTLS.Certificates[0].Certificate[0])
+	target, err := env.store.ReadActiveGuardedDirDrainTarget(ctx, env.pinA, 1, dirOwnerClientLeaf)
+	if err != nil {
+		t.Fatalf("ReadActiveGuardedDirDrainTarget failed: %v", err)
+	}
+	fence1, err := env.ownerIntake.CloseAndSettle(ctx, target)
+	if err != nil {
+		t.Fatalf("real broker CloseAndSettle failed: %v", err)
+	}
+	// Lost-ACK exact readback returns identical FenceID!
+	fence2, err := env.ownerIntake.CloseAndSettle(ctx, target)
+	if err != nil || fence2 != fence1 {
+		t.Fatalf("lost-ACK CloseAndSettle mismatch: err=%v f1=%q f2=%q", err, fence1, fence2)
+	}
+
+	// 4. Guarded release commits EXACTLY ONCE and replay is idempotent!
+	env.allowStorage.Store(true)
+	delOpA, err := gatewayDeleteOperationID(env.f.authA, recA.Handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel1, err := env.provider.DeleteStockProviderWithReason(ctx, delOpA, 1, recA.Handle, env.f.authA)
+	if err != nil || rel1.Receipt.Outcome != gateway.DeletionReleased || env.owner.retireWrites.Load() != 1 {
+		t.Fatalf("expected atomic single release, got %+v %v writes=%d", rel1, err, env.owner.retireWrites.Load())
+	}
+	rel2, err := env.provider.DeleteStockProviderWithReason(ctx, delOpA, 1, recA.Handle, env.f.authA)
+	if err != nil || rel2.Receipt != rel1.Receipt || env.owner.retireWrites.Load() != 1 {
+		t.Fatalf("replayed DELETE mutated state: %+v %v writes=%d", rel2, err, env.owner.retireWrites.Load())
+	}
+	finalState, err := env.store.ReadBrokerGrantState(ctx)
+	if err != nil || finalState.Allocated.Global.Runners != 0 {
+		t.Fatalf("slot not released cleanly: %+v %v", finalState.Allocated, err)
+	}
+}
+
+type dropFirstCommissionACK struct {
+	inner   dirintake.BrokerCommissioner
+	dropped atomic.Bool
+}
+
+func (d *dropFirstCommissionACK) Commission(ctx context.Context, req dirintake.CommissionRequest) (dirintake.CommissionReceipt, error) {
+	rcpt, err := d.inner.Commission(ctx, req)
+	if err != nil {
+		return rcpt, err
+	}
+	if d.dropped.CompareAndSwap(false, true) {
+		return dirintake.CommissionReceipt{}, ErrUnavailable
+	}
+	return rcpt, nil
+}
+
+func (d *dropFirstCommissionACK) ReadCommission(ctx context.Context, req dirintake.CommissionRequest) (dirintake.CommissionReceipt, error) {
+	return d.inner.ReadCommission(ctx, req)
+}
+
+func TestGuardedDirInstalledStockCreateMissingCommissionAndLostACK(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("missing_commission_holds_start_no_unmanaged_fallback", func(t *testing.T) {
+		env := setupInstalledPathEnv(t, nil, true, false)
+		if _, err := env.provider.CreateStockProvider(ctx, env.opA, 1, env.bootA, env.f.authA); err == nil {
+			t.Fatal("stock CREATE succeeded despite missing broker commissioning")
+		}
+		if env.owner.creates.Load() != 0 {
+			t.Fatalf("owner Create was dispatched %d times despite missing commissioning", env.owner.creates.Load())
+		}
+		st, err := env.store.ReadBrokerGrantState(ctx)
+		if err != nil || len(st.Reservations) != 0 {
+			t.Fatalf("unexpected admitted reservation on held commissioning: reservations=%d err=%v", len(st.Reservations), err)
+		}
+	})
+
+	t.Run("lost_commission_ack_reconciles_same_original_without_reprovisioning", func(t *testing.T) {
+		var wrapper *dropFirstCommissionACK
+		env := setupInstalledPathEnv(t, func(inner dirintake.BrokerCommissioner) dirintake.BrokerCommissioner {
+			wrapper = &dropFirstCommissionACK{inner: inner}
+			return wrapper
+		}, false, false)
+
+		// First CREATE commits commissioning on the broker, then drops the ACK before admission/START!
+		if _, err := env.provider.CreateStockProvider(ctx, env.opA, 1, env.bootA, env.f.authA); err == nil {
+			t.Fatal("first CREATE succeeded despite dropped commissioning ACK")
+		}
+		if env.owner.creates.Load() != 0 || env.broker.State() != dirintake.BrokerStateOpen {
+			t.Fatalf("unexpected state after dropped commission ACK: creates=%d broker=%q", env.owner.creates.Load(), env.broker.State())
+		}
+
+		// Retrying stock CREATE for the EXACT same original reconciles idempotently without reprovisioning!
+		resp, err := env.provider.CreateStockProvider(ctx, env.opA, 1, env.bootA, env.f.authA)
+		if err != nil || resp.Instance.ProviderID == "" || env.owner.creates.Load() != 1 {
+			t.Fatalf("retry after lost commission ACK failed: resp=%+v err=%v creates=%d", resp, err, env.owner.creates.Load())
+		}
+
+		// Conflicting runner ID against the same broker MUST be rejected!
+		conflictReq := dirintake.CommissionRequest{
+			Allocation:         env.a,
+			RunnerID:           999,
+			RunnerName:         "runner-original",
+			OwnerIncarnation:   env.a.OwnerIncarnation,
+			OwnerScopeSHA256:   env.a.OwnerScopeSHA256,
+			WriterGeneration:   1,
+			RequestKey:         env.a.RequestKey,
+			RunnerRelease:      protectedboot.PinnedRunnerRelease,
+			RunnerArch:         "x64",
+			WorkflowLane:       protectedboot.WorkflowLaneControlledTest,
+			AllowedWorkflowIDs: []int64{40},
+		}
+		if _, err := env.commissionClient.Commission(ctx, conflictReq); err == nil {
+			t.Fatal("conflicting replacement runner ID was accepted by commissioned broker")
+		}
+	})
+}
+
+func TestGuardedDirInstalledContinuityLossAndRestorationHoldsRelease(t *testing.T) {
+	ctx := t.Context()
+	env := setupInstalledPathEnv(t, nil, false, false)
+
+	// 1. Normal stock CREATE succeeds cleanly.
+	resp, err := env.provider.CreateStockProvider(ctx, env.opA, 1, env.bootA, env.f.authA)
+	if err != nil || resp.Instance.ProviderID == "" {
+		t.Fatalf("stock CREATE failed: %+v %v", resp, err)
+	}
+	env.owner.mu.Lock()
+	deliveredMed := env.owner.capturedPayload.Mediation
+	env.owner.mu.Unlock()
+
+	// 2. Job runs and completes over mediated proxy.
+	driveV23382JobOverDeliveredMediation(t, deliveredMed, env.proxySrv.Listener.Addr().String())
+	observeFixtureDirJob(t, env.store, env.pinA)
+
+	// 3. Inject firewall enforcement loss AND THEN RESTORE healthy nftables!
+	env.nftDropped.Store(true)
+	if err := env.witness.Check(ctx); !errors.Is(err, dirintake.ErrContinuityBroken) {
+		t.Fatalf("expected ErrContinuityBroken on firewall loss, got %v", err)
+	}
+	env.nftDropped.Store(false) // Restored healthy nftables!
+
+	// 4. Settlement, STOP/DELETE, and slot release MUST ALL STAY PERMANENTLY HELD!
+	dirOwnerClientLeaf := nativeidentity.Fingerprint(env.f.dirOwnerTLS.Certificates[0].Certificate[0])
+	target, err := env.store.ReadActiveGuardedDirDrainTarget(ctx, env.pinA, 1, dirOwnerClientLeaf)
+	if err != nil {
+		t.Fatalf("ReadActiveGuardedDirDrainTarget failed: %v", err)
+	}
+	if _, err := env.ownerIntake.CloseAndSettle(ctx, target); err == nil {
+		t.Fatal("CloseAndSettle succeeded after firewall continuity loss + restoration!")
+	}
+	env.allowStorage.Store(true)
+	delOpA, err := gatewayDeleteOperationID(env.f.authA, resp.Instance.ProviderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delResp, err := env.provider.DeleteStockProviderWithReason(ctx, delOpA, 1, resp.Instance.ProviderID, env.f.authA)
+	if err == nil || delResp.BlockedReason != gateway.NativeStockBlockedDirIntake || env.owner.retireWrites.Load() != 0 {
+		t.Fatalf("DELETE/release was not held after continuity loss+restoration: resp=%+v err=%v writes=%d", delResp, err, env.owner.retireWrites.Load())
+	}
+	st, err := env.store.ReadBrokerGrantState(ctx)
+	if err != nil || st.Allocated.Global.Runners != 1 {
+		t.Fatalf("slot charge was not retained on continuity hold: %+v %v", st.Allocated, err)
+	}
+}

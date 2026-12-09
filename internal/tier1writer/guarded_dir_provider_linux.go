@@ -4,13 +4,18 @@ package tier1writer
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/json"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
 	common "github.com/cloudbase/garm-provider-common/params"
@@ -25,10 +30,29 @@ type GuardedDirProviderOwner interface {
 }
 
 type GuardedDirProviderEnrollment struct {
-	Policy   nativeapi.Policy
-	Metadata *stockjit.Client
-	Stock    stockidentity.Configuration
-	Owner    GuardedDirProviderOwner
+	Policy                  nativeapi.Policy
+	Metadata                *stockjit.Client
+	Stock                   stockidentity.Configuration
+	Owner                   GuardedDirProviderOwner
+	BrokerCommission        dirintake.BrokerCommissioner
+	BrokerPublicKey         ed25519.PublicKey
+	RequireBrokerCommission bool
+	RunnerArch              string
+	AllowedWorkflowIDs      []int64
+}
+
+func runnerArchForMediation(explicit, execArch string) string {
+	if explicit != "" {
+		return explicit
+	}
+	switch execArch {
+	case "amd64", "x64", "linux-x64":
+		return "x64"
+	case "arm64", "linux-arm64":
+		return "arm64"
+	default:
+		return ""
+	}
 }
 
 func (s *Server) serveGuardedDirProviderCreate(w http.ResponseWriter, r *http.Request, peer string, req GatewayCreateRequest) {
@@ -109,6 +133,46 @@ func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req 
 		if err != nil {
 			return none, 0, err
 		}
+		var (
+			commissioned    bool
+			commissionRcpt  dirintake.CommissionReceipt
+			commissionBytes []byte
+		)
+		if runtime.RequireBrokerCommission || runtime.BrokerCommission != nil || len(runtime.BrokerPublicKey) > 0 || len(runtime.AllowedWorkflowIDs) > 0 {
+			runnerArch := runnerArchForMediation(runtime.RunnerArch, profile.Execution.Arch)
+			if runtime.BrokerCommission == nil || len(runtime.BrokerPublicKey) != ed25519.PublicKeySize ||
+				runnerArch == "" || len(runtime.AllowedWorkflowIDs) == 0 {
+				return none, 0, ErrUnavailable
+			}
+			ownerRec := owner.Record()
+			creq := dirintake.CommissionRequest{
+				Allocation:         a,
+				RunnerID:           source.Observation().Record().RunnerID,
+				RunnerName:         b.Name,
+				OwnerIncarnation:   ownerRec.Incarnation,
+				OwnerScopeSHA256:   ownerRec.ScopeSHA256,
+				WriterGeneration:   req.Generation,
+				RequestKey:         a.RequestKey,
+				RunnerRelease:      image.RunnerRelease,
+				RunnerArch:         runnerArch,
+				WorkflowLane:       protectedboot.WorkflowLaneControlledTest,
+				AllowedWorkflowIDs: slices.Clone(runtime.AllowedWorkflowIDs),
+			}
+			rcpt, err := runtime.BrokerCommission.Commission(ctx, creq)
+			if err != nil || dirintake.VerifyCommissionReceipt(rcpt, runtime.BrokerPublicKey, creq) != nil {
+				return none, 0, ErrUnavailable
+			}
+			source, err = source.WithMediation(rcpt.Statement.Mediation)
+			if err != nil {
+				return none, 0, ErrUnavailable
+			}
+			commissionBytes, err = json.Marshal(rcpt)
+			if err != nil {
+				return none, 0, ErrUnavailable
+			}
+			commissionRcpt = rcpt
+			commissioned = true
+		}
 		pressure := s.readPlacementPressure(ctx, req.OperationID, authority)
 		request, err := runtime.Owner.Prepare(ctx, a)
 		if err != nil || request.PreStart != nil {
@@ -132,6 +196,21 @@ func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req 
 			source, runtime.Policy, owner, lease, headroom, pressure...)
 		if err != nil || replay {
 			return none, 0, ErrUnavailable
+		}
+		if commissioned {
+			commEnv := admission.Tier1WriterEnvelope{
+				OperationID:       admission.Tier1GuardedDirCommissionOperationID(authority, b.Name),
+				Generation:        req.Generation,
+				Role:              admission.Tier1RoleGateway,
+				CallerFingerprint: peer,
+			}
+			if _, _, err := s.store.RecordGuardedDirBrokerCommission(
+				ctx, commEnv, lane.Route, authority,
+				commissionRcpt.Statement.RunnerID, commissionRcpt.Statement.BrokerID,
+				commissionRcpt.Statement.Mediation.CASHA256, commissionBytes,
+			); err != nil {
+				return none, 0, ErrUnavailable
+			}
 		}
 		started, err := runtime.Owner.Create(ctx, req.Generation, a, plan, source.Payload())
 		if err != nil {

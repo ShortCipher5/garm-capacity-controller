@@ -20,9 +20,12 @@ import (
 )
 
 type writerGuardedDirProviderConfig struct {
-	Policy      nativeapi.PolicySpec `json:"policy"`
-	MetadataURL string               `json:"metadata_url"`
-	GitHubURL   string               `json:"github_url"`
+	Policy                  nativeapi.PolicySpec `json:"policy"`
+	MetadataURL             string               `json:"metadata_url"`
+	GitHubURL               string               `json:"github_url"`
+	RunnerArch              string               `json:"runner_arch,omitempty"`
+	AllowedWorkflowIDs      []int64              `json:"allowed_workflow_ids,omitempty"`
+	RequireBrokerCommission bool                 `json:"require_broker_commission,omitempty"`
 }
 
 type writerGuardedDirFenceConfig struct {
@@ -32,10 +35,11 @@ type writerGuardedDirFenceConfig struct {
 }
 
 type writerGuardedDirIntakeConfig struct {
-	Endpoint     string               `json:"endpoint"`
-	ServerSPKI   string               `json:"server_spki_sha256"`
-	PublicKeyHex string               `json:"public_key_hex"`
-	TLS          securefiles.TLSFiles `json:"tls"`
+	Endpoint      string                `json:"endpoint"`
+	ServerSPKI    string                `json:"server_spki_sha256"`
+	PublicKeyHex  string                `json:"public_key_hex"`
+	TLS           securefiles.TLSFiles  `json:"tls"`
+	CommissionTLS *securefiles.TLSFiles `json:"commission_tls,omitempty"`
 }
 
 type writerGuardedDirConfig struct {
@@ -103,6 +107,8 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 			fence = fenceClient
 		}
 		var intake tier1writer.GuardedDirIntakeReader
+		var brokerComm dirintake.BrokerCommissioner
+		var brokerPub ed25519.PublicKey
 		if config.Intake != nil {
 			intakeTrust, err := securefiles.LoadTLS(config.Intake.TLS)
 			if err != nil {
@@ -112,11 +118,24 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 			if err != nil || len(pubRaw) != ed25519.PublicKeySize {
 				return errConfig
 			}
-			intakeClient, err := dirintake.NewAuthorityClient(config.Intake.Endpoint, config.Intake.ServerSPKI, intakeTrust, ed25519.PublicKey(pubRaw))
+			brokerPub = ed25519.PublicKey(pubRaw)
+			intakeClient, err := dirintake.NewAuthorityClient(config.Intake.Endpoint, config.Intake.ServerSPKI, intakeTrust, brokerPub)
 			if err != nil {
 				return err
 			}
 			intake = dirintake.NewCoordinator(dirintake.CoordinatorConfig{Authority: intakeClient})
+			brokerComm = intakeClient
+			if config.Intake.CommissionTLS != nil {
+				commTrust, err := securefiles.LoadTLS(*config.Intake.CommissionTLS)
+				if err != nil {
+					return err
+				}
+				commClient, err := dirintake.NewAuthorityClient(config.Intake.Endpoint, config.Intake.ServerSPKI, commTrust, brokerPub)
+				if err != nil {
+					return err
+				}
+				brokerComm = commClient
+			}
 		}
 		var signer ed25519.PrivateKey
 		if config.CreateSeed != "" {
@@ -173,7 +192,20 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 			if err != nil {
 				return err
 			}
-			provider = &tier1writer.GuardedDirProviderEnrollment{Policy: policy, Metadata: metadata, Stock: source, Owner: dispatch}
+			if config.Provider.RequireBrokerCommission && brokerComm == nil {
+				return errConfig
+			}
+			provider = &tier1writer.GuardedDirProviderEnrollment{
+				Policy:                  policy,
+				Metadata:                metadata,
+				Stock:                   source,
+				Owner:                   dispatch,
+				BrokerCommission:        brokerComm,
+				BrokerPublicKey:         brokerPub,
+				RequireBrokerCommission: config.Provider.RequireBrokerCommission || brokerComm != nil,
+				RunnerArch:              config.Provider.RunnerArch,
+				AllowedWorkflowIDs:      config.Provider.AllowedWorkflowIDs,
+			}
 		}
 
 		entries = append(entries, tier1writer.GuardedDirWriterEnrollment{
