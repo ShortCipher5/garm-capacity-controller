@@ -64,6 +64,21 @@ jobs:
           python3 -B -m unittest -v test_sqv_isolated_plan test_sqv_staging_fds test_sqv_owned_reader_drain
       - run: go vet ./...
       - run: go test -race -count=1 ./...
+      - name: Verify guarded stock CREATE recovery and turnover fixtures
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          required=(
+            TestGuardedDirInstalledStockCreatePreAdmissionRecovery
+            TestGuardedDirInstalledStockCreateBrokerCommissionToRelease
+            TestStockDirProviderTwoRepositoryTurnover
+          )
+          pattern=$(IFS='|'; printf '%s' "${required[*]}")
+          go test -v -race -count=1 -timeout=90s -run "^(${pattern})$" ./internal/tier1writer | tee "$RUNNER_TEMP/guarded-dir-tests.log"
+          for test in "${required[@]}"; do
+            grep -F -- "--- PASS: $test (" "$RUNNER_TEMP/guarded-dir-tests.log"
+          done
       - name: Verify review-only Worker phase and point fixtures (no installed Worker)
         timeout-minutes: 2
         shell: bash

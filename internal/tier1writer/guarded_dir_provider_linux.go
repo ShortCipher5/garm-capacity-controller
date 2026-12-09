@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"time"
@@ -81,7 +82,14 @@ func (s *Server) serveGuardedDirProviderCreate(w http.ResponseWriter, r *http.Re
 		return
 	}
 	inst, seq, err := s.createGuardedDirProvider(ctx, peer, req, subject)
-	if err != nil {
+	switch {
+	case errors.Is(err, errGuardedDirPreAdmissionRetry):
+		writeError(w, http.StatusConflict, guardedDirPreAdmissionRetry, "original dir registration pending; retry the same CREATE")
+		return
+	case errors.Is(err, errGatewayCreateRecoveryRequired):
+		writeError(w, http.StatusConflict, gatewayCreateRecoveryRequired, "original dir CREATE is recorded; use exact original recovery")
+		return
+	case err != nil:
 		hold()
 		return
 	}
@@ -92,8 +100,14 @@ func (s *Server) serveGuardedDirProviderCreate(w http.ResponseWriter, r *http.Re
 }
 
 func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req GatewayCreateRequest,
-	subject admission.Tier1GatewayCreateIdentity) (common.ProviderInstance, int64, error) {
+	subject admission.Tier1GatewayCreateIdentity) (_ common.ProviderInstance, _ int64, failure error) {
 	var none common.ProviderInstance
+	var registrationPending bool
+	defer func() {
+		if registrationPending && failure != nil {
+			failure = errGuardedDirPreAdmissionRetry
+		}
+	}()
 	state, err := s.store.ReadBrokerGrantState(ctx)
 	if err != nil || !state.Ready {
 		return none, 0, ErrUnavailable
@@ -105,7 +119,8 @@ func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req 
 		return none, 0, ErrUnavailable
 	}
 	for _, grant := range state.Grants {
-		if grant.Spec.Authority != authority || !grant.EvidenceBound || !grant.RedeemableAt(time.Now()) {
+		if grant.Spec.Authority != authority || !grant.EvidenceBound ||
+			(!grant.RedeemableAt(time.Now()) && (!grant.PendingDirCreate || grant.Superseded())) {
 			continue
 		}
 		key, allocationSHA, err := s.store.ReadGuardedDirGrantLink(ctx, grant.ID)
@@ -133,24 +148,45 @@ func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req 
 		if err != nil {
 			return none, 0, err
 		}
-		if a.StorageLayout == nativeidentity.DirCapsuleLayout {
-			registrar, ok := runtime.Owner.(guardedDirStockRegistrar)
-			registration := nativeidentity.DirStockRegistration{AllocationSHA256: a.Digest(), RunnerName: b.Name,
-				RunnerID: source.Observation().Record().RunnerID}
-			if !lane.RequireContinuity || !ok || !registration.Valid() || registrar.RegisterStock(ctx, registration) != nil {
-				return none, 0, ErrUnavailable
-			}
+
+		execution := profile.Execution
+		execution.Name = b.Name
+		placement := admission.PlacementRequest{Key: nativeidentity.Fingerprint([]byte(authority.Controller + "\x00" + authority.PoolID + "\x00" + b.Name)),
+			Pool: authority.PoolID, Resources: profile.Resources, Execution: execution, Hosts: []string{a.Host}, Strategy: "first_fit"}
+		digest, err := CanonicalRequestDigest(RouteGatewayCreate, subject)
+		if err != nil {
+			return none, 0, err
 		}
+		env := admission.Tier1WriterEnvelope{OperationID: req.OperationID, Generation: req.Generation, Role: admission.Tier1RoleGateway,
+			CallerFingerprint: peer, RequestDigest: digest}
 		var (
 			commissioned    bool
 			commissionRcpt  dirintake.CommissionReceipt
 			commissionBytes []byte
 		)
+		if a.StorageLayout == nativeidentity.DirCapsuleLayout && !lane.RequireContinuity {
+			return none, 0, ErrUnavailable
+		}
 		if lane.RequireContinuity || runtime.RequireBrokerCommission || runtime.BrokerCommission != nil || len(runtime.BrokerPublicKey) > 0 || len(runtime.AllowedWorkflowIDs) > 0 {
 			runnerArch := runnerArchForMediation(runtime.RunnerArch, profile.Execution.Arch)
 			if runtime.BrokerCommission == nil || len(runtime.BrokerPublicKey) != ed25519.PublicKeySize ||
 				runnerArch == "" || len(runtime.AllowedWorkflowIDs) == 0 {
 				return none, 0, ErrUnavailable
+			}
+			if a.StorageLayout == nativeidentity.DirCapsuleLayout {
+				registrar, ok := runtime.Owner.(guardedDirStockRegistrar)
+				registration := nativeidentity.DirStockRegistration{AllocationSHA256: a.Digest(), RunnerName: b.Name,
+					RunnerID: source.Observation().Record().RunnerID}
+				if !ok || !registration.Valid() {
+					return none, 0, ErrUnavailable
+				}
+				if err := s.store.BeginGuardedDirStockRegistration(ctx, env, placement, grant.ID, subject, lane.Route, source, owner); err != nil {
+					return none, 0, err
+				}
+				registrationPending = true
+				if registrar.RegisterStock(ctx, registration) != nil {
+					return none, 0, ErrUnavailable
+				}
 			}
 			ownerRec := owner.Record()
 			creq := dirintake.CommissionRequest{
@@ -196,20 +232,15 @@ func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req 
 		if err != nil {
 			return none, 0, err
 		}
-		execution := profile.Execution
-		execution.Name = b.Name
-		placement := admission.PlacementRequest{Key: nativeidentity.Fingerprint([]byte(authority.Controller + "\x00" + authority.PoolID + "\x00" + b.Name)),
-			Pool: authority.PoolID, Resources: profile.Resources, Execution: execution, Hosts: []string{a.Host}, Strategy: "first_fit"}
-		digest, err := CanonicalRequestDigest(RouteGatewayCreate, subject)
+
+		plan, replay, _, err := s.store.ActiveAdmitStagedDirStockCreate(ctx, env, placement, authority, subject.StockCommandDigest, lane.Route,
+			source, runtime.Policy, owner, lease, headroom, pressure...)
 		if err != nil {
 			return none, 0, err
 		}
-		env := admission.Tier1WriterEnvelope{OperationID: req.OperationID, Generation: req.Generation, Role: admission.Tier1RoleGateway,
-			CallerFingerprint: peer, RequestDigest: digest}
-		plan, replay, _, err := s.store.ActiveAdmitStagedDirStockCreate(ctx, env, placement, authority, subject.StockCommandDigest, lane.Route,
-			source, runtime.Policy, owner, lease, headroom, pressure...)
-		if err != nil || replay {
-			return none, 0, ErrUnavailable
+		registrationPending = false
+		if replay {
+			return none, 0, errGatewayCreateRecoveryRequired
 		}
 		if commissioned {
 			commEnv := admission.Tier1WriterEnvelope{

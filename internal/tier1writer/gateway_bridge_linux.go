@@ -5,6 +5,7 @@ package tier1writer
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
@@ -62,7 +63,7 @@ func (b *GatewayStockBridge) CreateStockProvider(ctx context.Context, boot commo
 	if opID == "" {
 		return common.ProviderInstance{}, gateway.ErrPolicy
 	}
-	resp, err := b.client.CreateStockProvider(ctx, opID, gen, boot, authority)
+	resp, err := b.createStockWithRetry(ctx, opID, gen, boot, authority)
 	if errors.Is(err, errGatewayCreateRecoveryRequired) {
 		// The pinned writer recognized an exact prior operation. Recover its
 		// original handle and verify live Running state before reporting success
@@ -81,6 +82,34 @@ func (b *GatewayStockBridge) CreateStockProvider(ctx context.Context, boot commo
 		return common.ProviderInstance{}, gateway.ErrUnavailable
 	}
 	return resp.Instance, nil
+}
+
+// Keep the same stock invocation alive while its writer recovers. Returning
+// early lets GARM enter cleanup and can remove the original registration.
+func (b *GatewayStockBridge) createStockWithRetry(ctx context.Context, opID string, gen uint64,
+	boot common.BootstrapInstance, authority admission.StockProviderAuthority) (GatewayCreateResponse, error) {
+	resp, err := b.client.CreateStockProvider(ctx, opID, gen, boot, authority)
+	retryable := func(err error) bool {
+		return errors.Is(err, errGuardedDirPreAdmissionRetry) || errors.Is(err, errGatewayCreateTransport)
+	}
+	if !retryable(err) {
+		return resp, err
+	}
+	// Each request still crosses the writer's exact admission and native
+	// dispatch barriers. An admitted original switches to readback.
+	retryCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for retryable(err) {
+		select {
+		case <-retryCtx.Done():
+			return GatewayCreateResponse{}, retryCtx.Err()
+		case <-ticker.C:
+			resp, err = b.client.CreateStockProvider(retryCtx, opID, gen, boot, authority)
+		}
+	}
+	return resp, err
 }
 
 func (r GatewayRecoverResponse) matchesOriginal(authority admission.StockProviderAuthority, name string) bool {

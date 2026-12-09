@@ -126,6 +126,9 @@ func (c *Client) doJSON(ctx context.Context, method, route string, in, out any) 
 	c.addLineagePin(req)
 	resp, err := c.http.Do(req)
 	if err != nil {
+		if route == RouteGatewayCreate {
+			return errGatewayCreateTransport
+		}
 		return ErrUnavailable
 	}
 	defer resp.Body.Close()
@@ -134,6 +137,9 @@ func (c *Client) doJSON(ctx context.Context, method, route string, in, out any) 
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
+		if route == RouteGatewayCreate {
+			return errGatewayCreateTransport
+		}
 		return ErrUnavailable
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -142,6 +148,9 @@ func (c *Client) doJSON(ctx context.Context, method, route string, in, out any) 
 		if route == RouteGatewayCreate && errEnv.Code == gatewayCreateRecoveryRequired &&
 			(resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusServiceUnavailable) {
 			return errGatewayCreateRecoveryRequired
+		}
+		if route == RouteGatewayCreate && resp.StatusCode == http.StatusConflict && errEnv.Code == guardedDirPreAdmissionRetry {
+			return errGuardedDirPreAdmissionRetry
 		}
 		switch resp.StatusCode {
 		case http.StatusUnauthorized:

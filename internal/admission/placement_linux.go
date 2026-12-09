@@ -123,8 +123,9 @@ func (s *SQLiteStore) admitPlacement(ctx context.Context, request PlacementReque
 }
 
 type placementGuard struct {
-	dirAllocationKey string
-	check            func(Allocations, HostBinding, Request, *BrokerGrant) error
+	dirAllocationKey  string
+	pendingDirGrantID string
+	check             func(Allocations, HostBinding, Request, *BrokerGrant) error
 }
 
 func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, stock *stockProviderOrigin, guards ...placementGuard) (ExecutionPlan, error, error) {
@@ -240,12 +241,14 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 		return ExecutionPlan{}, nil, err
 	}
 	var stockGrant *BrokerGrant
+	var pendingDirGrantID string
 	if stock != nil {
 		var dirAllocationKey string
 		if len(guards) != 0 {
 			dirAllocationKey = guards[0].dirAllocationKey
+			pendingDirGrantID = guards[0].pendingDirGrantID
 		}
-		selectedGrant, err := selectStockGrant(tx, request, stock.Authority, now, config, allocated, shared, dirAllocationKey)
+		selectedGrant, err := selectStockGrant(tx, request, stock.Authority, now, config, allocated, shared, dirAllocationKey, pendingDirGrantID)
 		if err != nil {
 			return deny("placement_denied_broker_grant", err)
 		}
@@ -358,7 +361,7 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 	}
 	if stockGrant != nil {
 		last := s.now()
-		if last.Before(now) || !stockGrant.RedeemableAt(last) || !sqliteObservationsFresh(config, last) {
+		if last.Before(now) || !stockGrant.redeemableAt(last, stockGrant.ID == pendingDirGrantID) || !sqliteObservationsFresh(config, last) {
 			return ExecutionPlan{}, nil, ErrReconciliation
 		}
 	}

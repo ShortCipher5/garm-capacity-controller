@@ -14,6 +14,7 @@ func TestCycleExpiryBoundedAndNeverSelectsConsumed(t *testing.T) {
 	for _, state := range []string{"consumed", "revoked", "expired", "unknown"} {
 		grants = append(grants, admission.BrokerGrant{ID: state, State: state, Spec: admission.BrokerGrantSpec{ExpiresAt: now.Add(-time.Hour)}})
 	}
+	grants = append(grants, admission.BrokerGrant{ID: "pending-dir", State: "unused", PendingDirCreate: true, Spec: admission.BrokerGrantSpec{ExpiresAt: now.Add(-time.Hour)}})
 	grants = append(grants, admission.BrokerGrant{ID: "future", State: "unused", Spec: admission.BrokerGrantSpec{ExpiresAt: now.Add(time.Hour)}})
 	grants = append(grants, admission.BrokerGrant{ID: "missing-time", State: "unused"})
 	for i := 0; i < 1000; i++ {

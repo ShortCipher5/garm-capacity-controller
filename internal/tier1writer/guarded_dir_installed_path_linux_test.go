@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -69,22 +70,34 @@ type installedPathFixtureEnv struct {
 	writerIntake     *dirintake.Coordinator
 	commissionClient *dirintake.AuthorityClient
 	allowStorage     *atomic.Bool
+	enrollment       []GuardedDirWriterEnrollment
 }
 
 type installedPathDirOwner struct {
 	turnoverDirOwner
-	store            *admission.SQLiteStore
-	pin              admission.GuardedDirRoute
-	expectedCASHA    string
-	expectedProxyURL string
-	mu               sync.Mutex
-	capturedPayload  protectedboot.Payload
-	commissionRaw    json.RawMessage
-	loseCreateACK    bool
-	registration     *atomic.Pointer[nativeidentity.DirStockRegistration]
+	store             *admission.SQLiteStore
+	pin               admission.GuardedDirRoute
+	expectedCASHA     string
+	expectedProxyURL  string
+	mu                sync.Mutex
+	capturedPayload   protectedboot.Payload
+	commissionRaw     json.RawMessage
+	loseCreateACK     bool
+	holdPrepare       atomic.Bool
+	failNextPrepare   atomic.Bool
+	registrationCalls atomic.Int32
+	registration      *atomic.Pointer[nativeidentity.DirStockRegistration]
+}
+
+func (o *installedPathDirOwner) Prepare(ctx context.Context, a nativeidentity.DirAllocation) (dircustody.LeaseRequest, error) {
+	if o.holdPrepare.Load() || o.failNextPrepare.Swap(false) {
+		return dircustody.LeaseRequest{}, ErrUnavailable
+	}
+	return o.turnoverDirOwner.Prepare(ctx, a)
 }
 
 func (o *installedPathDirOwner) RegisterStock(_ context.Context, in nativeidentity.DirStockRegistration) error {
+	o.registrationCalls.Add(1)
 	if in != (nativeidentity.DirStockRegistration{AllocationSHA256: o.pin.Allocation.Digest(), RunnerName: "runner-original", RunnerID: 123}) {
 		return ErrConflict
 	}
@@ -199,6 +212,11 @@ func makeTestNFTJSONWithHandles(t *testing.T, spec dirintake.MediatedEgressSpec,
 }
 
 func setupInstalledPathEnv(t *testing.T, customComm func(dirintake.BrokerCommissioner) dirintake.BrokerCommissioner, omitComm bool, loseCreateACK bool) *installedPathFixtureEnv {
+	t.Helper()
+	return setupInstalledPathEnvWithGrantTTL(t, customComm, omitComm, loseCreateACK, time.Minute)
+}
+
+func setupInstalledPathEnvWithGrantTTL(t *testing.T, customComm func(dirintake.BrokerCommissioner) dirintake.BrokerCommissioner, omitComm, loseCreateACK bool, grantTTL time.Duration) *installedPathFixtureEnv {
 	t.Helper()
 	ctx := t.Context()
 	f := setupActiveTier1FixtureWithBridge(t, nativeidentity.DirStorageBackend, nativeidentity.DirCapsuleBridge, false)
@@ -603,7 +621,7 @@ func setupInstalledPathEnv(t *testing.T, customComm func(dirintake.BrokerCommiss
 	}
 
 	signer := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{8}, 32))
-	err = srv.AttachGuardedDirWriter(ctx, []GuardedDirWriterEnrollment{{
+	writerEnrollment := []GuardedDirWriterEnrollment{{
 		Route: pinA, Lease: custodyClient, Reader: custodyClient, Fence: fenceReaderA, Intake: writerIntake,
 		RequireContinuity: true, ContinuityPin: pin, Continuity: writerContinuity,
 		OwnerEndpoint: cfgA.Endpoint, OwnerTLS: cfgA.TLS, CreateSigner: signer,
@@ -621,8 +639,8 @@ func setupInstalledPathEnv(t *testing.T, customComm func(dirintake.BrokerCommiss
 			RunnerArch:              "x64",
 			AllowedWorkflowIDs:      []int64{40},
 		},
-	}})
-	if err != nil {
+	}}
+	if err := srv.AttachGuardedDirWriter(ctx, writerEnrollment); err != nil {
 		t.Fatal(err)
 	}
 
@@ -638,7 +656,7 @@ func setupInstalledPathEnv(t *testing.T, customComm func(dirintake.BrokerCommiss
 		ExpectedSequence: state.Sequence, EvidenceNotBefore: &now,
 		Grants: []admission.BrokerGrantSpec{{
 			Authority: f.authA, Host: a.Host, HostBindingSequence: f.hostBindingSeq,
-			Resources: profA.Resources, Execution: profA.Execution, ExpiresAt: now.Add(time.Minute),
+			Resources: profA.Resources, Execution: profA.Execution, ExpiresAt: now.Add(grantTTL),
 		}},
 	}
 	if _, err := allocator.IssueGuardedDirGrant(ctx, GuardedDirGrantRequest{
@@ -661,7 +679,7 @@ func setupInstalledPathEnv(t *testing.T, customComm func(dirintake.BrokerCommiss
 		owner: owner, pinA: pinA, a: a, bootA: bootA, opA: admission.Tier1GatewayCreateOperationID(f.authA, bootA.Name),
 		broker: broker, brokerPub: brokerPub, mediationCA: mediationCA, proxySrv: proxySrv,
 		continuityMode: &continuityMode, egressSnapshot: egressSnapshot, ownerIntake: ownerIntake, writerIntake: writerIntake,
-		commissionClient: commClient, allowStorage: &allowStorage,
+		commissionClient: commClient, allowStorage: &allowStorage, enrollment: writerEnrollment,
 	}
 }
 
@@ -744,6 +762,12 @@ func TestGuardedDirInstalledStockCreateBrokerCommissionToRelease(t *testing.T) {
 		t.Fatalf("unexpected persisted commissioning statement: %+v", persistedRcpt.Statement)
 	}
 
+	verifyInstalledStockOriginalRelease(t, env, recA.Handle, deliveredMed)
+}
+
+func verifyInstalledStockOriginalRelease(t *testing.T, env *installedPathFixtureEnv, handle string, deliveredMed *protectedboot.ControlPlaneMediation) {
+	t.Helper()
+	ctx := t.Context()
 	// 2. Drive real v2.338.2 runner traffic over TLS CONNECT using ONLY the delivered CA PEM & ProxyURL!
 	driveV23382JobOverDeliveredMediation(t, deliveredMed, env.proxySrv.Listener.Addr().String())
 	observeFixtureDirJob(t, env.store, env.pinA)
@@ -777,15 +801,15 @@ func TestGuardedDirInstalledStockCreateBrokerCommissionToRelease(t *testing.T) {
 		t.Fatalf("intake readback credited capacity before physical retirement: %+v %v", held.Allocated, err)
 	}
 	env.allowStorage.Store(true)
-	delOpA, err := gatewayDeleteOperationID(env.f.authA, recA.Handle)
+	delOpA, err := gatewayDeleteOperationID(env.f.authA, handle)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rel1, err := env.provider.DeleteStockProviderWithReason(ctx, delOpA, 1, recA.Handle, env.f.authA)
+	rel1, err := env.provider.DeleteStockProviderWithReason(ctx, delOpA, 1, handle, env.f.authA)
 	if err != nil || rel1.Receipt.Outcome != gateway.DeletionReleased || env.owner.retireWrites.Load() != 1 {
 		t.Fatalf("expected atomic single release, got %+v %v writes=%d", rel1, err, env.owner.retireWrites.Load())
 	}
-	rel2, err := env.provider.DeleteStockProviderWithReason(ctx, delOpA, 1, recA.Handle, env.f.authA)
+	rel2, err := env.provider.DeleteStockProviderWithReason(ctx, delOpA, 1, handle, env.f.authA)
 	if err != nil || rel2.Receipt != rel1.Receipt || env.owner.retireWrites.Load() != 1 {
 		t.Fatalf("replayed DELETE mutated state: %+v %v writes=%d", rel2, err, env.owner.retireWrites.Load())
 	}
@@ -871,6 +895,114 @@ func TestGuardedDirInstalledStockCreateMissingCommissionAndLostACK(t *testing.T)
 			t.Fatal("conflicting replacement runner ID was accepted by commissioned broker")
 		}
 	})
+}
+
+type interruptedStockCreateTransport struct {
+	http.RoundTripper
+	interrupted atomic.Bool
+}
+
+func (tr *interruptedStockCreateTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == RouteGatewayCreate && tr.interrupted.CompareAndSwap(false, true) {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return tr.RoundTripper.RoundTrip(r)
+}
+
+func TestGuardedDirInstalledStockCreatePreAdmissionRecovery(t *testing.T) {
+	ctx := t.Context()
+	env := setupInstalledPathEnvWithGrantTTL(t, nil, false, false, 8*time.Second)
+	env.owner.holdPrepare.Store(true)
+	if _, err := env.provider.CreateStockProvider(ctx, env.opA, 1, env.bootA, env.f.authA); err == nil {
+		t.Fatal("CREATE succeeded with owner preparation held")
+	}
+	original := env.owner.registration.Load()
+	state, err := env.store.ReadBrokerGrantState(ctx)
+	if err != nil || original == nil || original.RunnerID != 123 || env.broker.State() != dirintake.BrokerStateOpen ||
+		len(state.Reservations) != 0 || len(state.Grants) != 1 || state.Allocated.Global.Runners != 1 || env.owner.creates.Load() != 0 {
+		t.Fatalf("failure did not land between registration and admission: original=%+v broker=%s state=%+v err=%v",
+			original, env.broker.State(), state, err)
+	}
+	grant := state.Grants[0]
+
+	env.writerServer.Close()
+	if err := env.srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, ts := startTestWriterServer(t, ctx, env.f, env.f.writer1TLS)
+	if err := reopened.AttachGuardedDirWriter(ctx, env.enrollment); err != nil {
+		t.Fatal(err)
+	}
+	newClient := func(tlsConfig *tls.Config) *Client {
+		c, err := NewClient(ClientConfig{Endpoint: ts.URL, ServerLeafFingerprint: env.f.writer1FP}, tlsConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		return c
+	}
+	env.owner.store = reopened.Store()
+	env.owner.writer.Store(newClient(env.f.dirOwnerTLS))
+	env.store = reopened.Store()
+	allocator, provider := newClient(env.f.allocatorTLS), newClient(env.f.gatewayTLS)
+	env.provider = provider
+
+	if _, err := allocator.RetireGrant(ctx, DeterministicOperationID("retire-pending", grant.ID), 1, grant.ID, false, false); err == nil {
+		t.Error("writer revoked the original charge after restart despite completed one-use registration")
+	}
+	// Exercise the clock-based maintenance path as well as explicit revoke.
+	timer := time.NewTimer(time.Until(grant.Spec.ExpiresAt))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case <-timer.C:
+	}
+	if _, err := allocator.RetireGrant(ctx, DeterministicOperationID("expire-pending", grant.ID), 1, grant.ID, true, false); err == nil {
+		t.Error("writer expired the pending allocation despite the original registration")
+	}
+	planning, err := allocator.ReadPlanningState(ctx)
+	if err != nil || len(planning.State.Grants) != 1 || !planning.State.Grants[0].PendingDirCreate ||
+		planning.State.Allocated.Global.Runners != 1 || len(planning.State.Reservations) != 0 {
+		t.Fatalf("pending original did not retain the single planning charge: state=%+v err=%v", planning.State, err)
+	}
+	// Keep the same authenticated GARM instance but change the canonical command.
+	changed := env.bootA
+	changed.Labels = []string{"altered-command"}
+	if _, err := provider.CreateStockProvider(ctx, env.opA, 1, changed, env.f.authA); err == nil || env.owner.registrationCalls.Load() != 1 {
+		t.Fatalf("altered command reached the one-use registration: calls=%d err=%v", env.owner.registrationCalls.Load(), err)
+	}
+
+	env.owner.holdPrepare.Store(false)
+	env.owner.failNextPrepare.Store(true)
+	// The production bridge must keep one stock invocation alive through a
+	// broken writer connection and a subsequent authenticated pending reply.
+	tr := &interruptedStockCreateTransport{RoundTripper: provider.http.Transport}
+	provider.http.Transport = tr
+	bridge, err := NewGatewayStockBridge(provider, env.f.authA.Controller, []admission.StockProviderAuthority{env.f.authA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, err := bridge.CreateStockProvider(ctx, env.bootA, env.f.authA)
+	if err != nil || started.Status != common.InstanceRunning || started.ProviderID == "" || !tr.interrupted.Load() || env.owner.failNextPrepare.Load() {
+		t.Fatalf("same stock CREATE could not make progress after writer restart: status=%s err=%v", started.Status, err)
+	}
+	state, err = reopened.Store().ReadBrokerGrantState(ctx)
+	if err != nil || len(state.Reservations) != 1 || len(state.Grants) != 1 || state.Grants[0].ID != grant.ID ||
+		state.Grants[0].State != "consumed" || env.owner.registration.Load() != original || env.owner.creates.Load() != 1 {
+		t.Fatalf("retry did not convert the original charge exactly once: state=%+v native creates=%d err=%v", state, env.owner.creates.Load(), err)
+	}
+	if _, err := provider.CreateStockProvider(ctx, env.opA, 1, env.bootA, env.f.authA); !errors.Is(err, errGatewayCreateRecoveryRequired) || env.owner.creates.Load() != 1 {
+		t.Fatalf("admitted CREATE retry was not held for exact read-back: native creates=%d err=%v", env.owner.creates.Load(), err)
+	}
+	recovered, err := provider.RecoverStockProviderCreate(ctx, 1, env.bootA, env.f.authA)
+	if err != nil || recovered.Handle != started.ProviderID || env.owner.creates.Load() != 1 {
+		t.Fatalf("admitted retry did not resolve to the original: recovered=%+v err=%v", recovered, err)
+	}
+	env.owner.mu.Lock()
+	deliveredMed := env.owner.capturedPayload.Mediation
+	env.owner.mu.Unlock()
+	verifyInstalledStockOriginalRelease(t, env, recovered.Handle, deliveredMed)
 }
 
 func TestGuardedDirInstalledHealthySnapshotsHoldInvalidContinuity(t *testing.T) {

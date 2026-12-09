@@ -218,7 +218,7 @@ func (s *SQLiteStore) ActiveAdmitGuardedDirStockPlacement(ctx context.Context, e
 		return ExecutionPlan{}, false, 0, ErrGuardedDirLifecycle
 	}
 	return s.admitGuardedDirStockPlacement(ctx, env, request, stockProviderOrigin{Authority: authority, CommandDigest: digest},
-		pin, nil, owner, lease, sample, pressure)
+		pin, nil, "", owner, lease, sample, pressure)
 }
 
 // ActiveAdmitStagedDirStockCreate joins the original provider command and JIT
@@ -234,21 +234,23 @@ func (s *SQLiteStore) ActiveAdmitStagedDirStockCreate(ctx context.Context, env T
 	}
 	// Commit the stable exact registration identity for this operation.
 	// Observation times and renewable bootstrap credentials are never inputs.
-	identity := stock
-	identity.Runner.ObservedAt = time.Time{}
-	identity.CreateSHA = ""
-	identity.CreateBodySHA = ""
-	identity.BootstrapSHA = ""
-	raw, err := json.Marshal([]any{env.RequestDigest, identity})
+	var pendingIdentity string
+	if pin.Allocation.StorageLayout == nativeidentity.DirCapsuleLayout {
+		pendingIdentity, err = dirPendingCreateIdentity(env, pin, stock)
+		if err != nil {
+			return ExecutionPlan{}, false, 0, err
+		}
+	}
+	raw, err := json.Marshal([]any{env.RequestDigest, stock.registrationIdentity()})
 	if err != nil || !nonZeroDigest(env.RequestDigest) {
 		return ExecutionPlan{}, false, 0, ErrGuardedDirLifecycle
 	}
 	env.RequestDigest = evidenceDigest(raw)
-	return s.admitGuardedDirStockPlacement(ctx, env, request, origin, pin, &stock, owner, lease, sample, pressure)
+	return s.admitGuardedDirStockPlacement(ctx, env, request, origin, pin, &stock, pendingIdentity, owner, lease, sample, pressure)
 }
 
 func (s *SQLiteStore) admitGuardedDirStockPlacement(ctx context.Context, env Tier1WriterEnvelope, request PlacementRequest,
-	origin stockProviderOrigin, pin GuardedDirRoute, stock *GuardedDirStockOrigin, owner nativeidentity.OwnerEpochObservation,
+	origin stockProviderOrigin, pin GuardedDirRoute, stock *GuardedDirStockOrigin, pendingIdentity string, owner nativeidentity.OwnerEpochObservation,
 	lease nativeidentity.DirCustodyLease, sample nativeidentity.DirHeadroomEvidence, pressure []*Tier1PlacementPressure) (ExecutionPlan, bool, int64, error) {
 	a := pin.Allocation
 	authority := origin.Authority
@@ -265,6 +267,17 @@ func (s *SQLiteStore) admitGuardedDirStockPlacement(ctx context.Context, env Tie
 		}
 		if err := guardedDirOwnerCurrent(tx, s.now(), act, pin, owner); err != nil {
 			return nil, err
+		}
+		var pendingDirGrantID string
+		if a.StorageLayout == nativeidentity.DirCapsuleLayout {
+			installed, err := dirPendingCreateSchema(tx, false)
+			if err != nil || !installed || stock == nil || pendingIdentity == "" {
+				return nil, ErrGuardedDirLifecycle
+			}
+			pendingDirGrantID, err = pendingDirGrant(tx, *stock, pendingIdentity)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if stock != nil {
 			if err := validateDirStockOriginTx(tx, *stock, pin, s.now()); err != nil {
@@ -292,7 +305,7 @@ func (s *SQLiteStore) admitGuardedDirStockPlacement(ctx context.Context, env Tie
 			}
 			return nil
 		}
-		plan, denied, err := s.admitPlacementTx(tx, request, &origin, placementGuard{dirAllocationKey: a.RequestKey, check: guard})
+		plan, denied, err := s.admitPlacementTx(tx, request, &origin, placementGuard{dirAllocationKey: a.RequestKey, pendingDirGrantID: pendingDirGrantID, check: guard})
 		if err != nil {
 			return nil, err
 		}

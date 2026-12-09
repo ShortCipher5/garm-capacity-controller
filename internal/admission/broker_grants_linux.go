@@ -27,14 +27,15 @@ type BrokerGrantSpec struct {
 	ExpiresAt           time.Time              `json:"expires_at"`
 }
 type BrokerGrant struct {
-	ID             string          `json:"id"`
-	Spec           BrokerGrantSpec `json:"spec"`
-	State          string          `json:"state"`
-	RequestKey     string          `json:"request_key,omitempty"`
-	issuedSequence int64
-	IssuedAt       time.Time `json:"-"`
-	EvidenceBound  bool      `json:"-"`
-	superseded     bool
+	ID               string          `json:"id"`
+	Spec             BrokerGrantSpec `json:"spec"`
+	State            string          `json:"state"`
+	RequestKey       string          `json:"request_key,omitempty"`
+	PendingDirCreate bool            `json:"pending_dir_create,omitempty"`
+	issuedSequence   int64
+	IssuedAt         time.Time `json:"-"`
+	EvidenceBound    bool      `json:"-"`
+	superseded       bool
 }
 
 // Superseded reports that a coherent ledger read found a newer reconciliation,
@@ -44,8 +45,12 @@ func (g BrokerGrant) Superseded() bool { return g.superseded }
 // RedeemableAt checks only the grant's state and clock window. A caller
 // still needs the current scope, binding and full capacity checks.
 func (g BrokerGrant) RedeemableAt(now time.Time) bool {
+	return g.redeemableAt(now, false)
+}
+
+func (g BrokerGrant) redeemableAt(now time.Time, exactDirRegistration bool) bool {
 	return g.State == "unused" && !g.Superseded() && !g.IssuedAt.IsZero() &&
-		!now.Before(g.IssuedAt) && g.Spec.ExpiresAt.After(now)
+		!now.Before(g.IssuedAt) && (exactDirRegistration || g.Spec.ExpiresAt.After(now))
 }
 
 // EvidenceNotBefore is the time at which the broker validated its evidence.
@@ -348,6 +353,9 @@ func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Prof
 			return e
 		}
 		if v.Grants, e = sqliteBrokerGrants(tx); e != nil {
+			return e
+		}
+		if e = markPendingDirGrants(tx, v.Grants); e != nil {
 			return e
 		}
 		var enrolled map[string]BrokerPoolProfile
@@ -1050,6 +1058,13 @@ func (s *SQLiteStore) retireUnusedBrokerGrantTx(tx *sql.Tx, id, target string, r
 	if g.State != "unused" || (target == "expired" && s.now().Before(g.Spec.ExpiresAt)) {
 		return ErrBrokerGrant
 	}
+	pending, err := guardedDirGrantPending(tx, id)
+	if err != nil {
+		return err
+	}
+	if pending {
+		return ErrBrokerGrant
+	}
 	if requireSuperseded {
 		if err := checkSupersededGrant(tx, g); err != nil {
 			return err
@@ -1114,7 +1129,7 @@ func markSupersededGrants(tx *sql.Tx, grants []BrokerGrant, profiles map[string]
 	return nil
 }
 
-func selectStockGrant(tx *sql.Tx, r PlacementRequest, a StockProviderAuthority, now time.Time, config Config, allocated Allocations, shared *sharedAdmission, dirAllocationKey string) (BrokerGrant, error) {
+func selectStockGrant(tx *sql.Tx, r PlacementRequest, a StockProviderAuthority, now time.Time, config Config, allocated Allocations, shared *sharedAdmission, dirAllocationKey, pendingDirGrantID string) (BrokerGrant, error) {
 	all, e := sqliteBrokerGrants(tx)
 	if e != nil {
 		return BrokerGrant{}, e
@@ -1133,7 +1148,8 @@ func selectStockGrant(tx *sql.Tx, r PlacementRequest, a StockProviderAuthority, 
 		return BrokerGrant{}, e
 	}
 	for _, g := range all {
-		if (shared != nil && !g.EvidenceBound) || !g.RedeemableAt(now) || !grantProfileMatches(g.Spec, r, a) {
+		if (pendingDirGrantID != "" && g.ID != pendingDirGrantID) ||
+			(shared != nil && !g.EvidenceBound) || !g.redeemableAt(now, g.ID == pendingDirGrantID) || !grantProfileMatches(g.Spec, r, a) {
 			continue
 		}
 		if dirAllocationKey != "" {
