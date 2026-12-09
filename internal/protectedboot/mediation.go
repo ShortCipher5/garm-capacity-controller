@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -60,13 +61,26 @@ var (
 )
 
 // ApprovedRunnerArchive describes an exact reviewed stock actions/runner
-// release tarball accepted for the controlled test lane.
+// release tarball accepted for the controlled test lane, including its
+// upstream publication timestamp and reviewed registration/runtime cutoff
+// timestamps (after which re-review is mandatory).
 type ApprovedRunnerArchive struct {
-	Release  string
-	Arch     string
-	Filename string
-	SHA256   string
+	Release              string
+	Arch                 string
+	Filename             string
+	SHA256               string
+	PublishedAt          time.Time
+	RegistrationNotAfter time.Time
+	RuntimeNotAfter      time.Time
 }
+
+var (
+	pinnedRunner23382PublishedAt = time.Date(2026, 10, 26, 14, 45, 12, 0, time.UTC)
+	// Explicit review cutoff for v2.338.2 (latest release as of 2026-12-09 with no
+	// upstream deprecation notice published yet). Preflight also checks live
+	// GitHub /actions/runners/downloads and any earlier operator-supplied cutoff.
+	pinnedRunner23382ReviewNotAfter = time.Date(2027, 4, 26, 0, 0, 0, 0, time.UTC)
+)
 
 // ApprovedRunnerArchiveFor returns the exact pinned actions/runner archive
 // metadata if and only if (release, arch) matches the reviewed current pin.
@@ -78,17 +92,23 @@ func ApprovedRunnerArchiveFor(release, arch string) (ApprovedRunnerArchive, erro
 	switch arch {
 	case "x64":
 		return ApprovedRunnerArchive{
-			Release:  PinnedRunnerRelease,
-			Arch:     "x64",
-			Filename: "actions-runner-linux-x64-" + PinnedRunnerRelease + ".tar.gz",
-			SHA256:   PinnedRunnerArchiveSHA256LinuxX64,
+			Release:              PinnedRunnerRelease,
+			Arch:                 "x64",
+			Filename:             "actions-runner-linux-x64-" + PinnedRunnerRelease + ".tar.gz",
+			SHA256:               PinnedRunnerArchiveSHA256LinuxX64,
+			PublishedAt:          pinnedRunner23382PublishedAt,
+			RegistrationNotAfter: pinnedRunner23382ReviewNotAfter,
+			RuntimeNotAfter:      pinnedRunner23382ReviewNotAfter,
 		}, nil
 	case "arm64":
 		return ApprovedRunnerArchive{
-			Release:  PinnedRunnerRelease,
-			Arch:     "arm64",
-			Filename: "actions-runner-linux-arm64-" + PinnedRunnerRelease + ".tar.gz",
-			SHA256:   PinnedRunnerArchiveSHA256LinuxARM64,
+			Release:              PinnedRunnerRelease,
+			Arch:                 "arm64",
+			Filename:             "actions-runner-linux-arm64-" + PinnedRunnerRelease + ".tar.gz",
+			SHA256:               PinnedRunnerArchiveSHA256LinuxARM64,
+			PublishedAt:          pinnedRunner23382PublishedAt,
+			RegistrationNotAfter: pinnedRunner23382ReviewNotAfter,
+			RuntimeNotAfter:      pinnedRunner23382ReviewNotAfter,
 		}, nil
 	default:
 		return ApprovedRunnerArchive{}, ErrUnapprovedRunnerRelease
@@ -97,6 +117,9 @@ func ApprovedRunnerArchiveFor(release, arch string) (ApprovedRunnerArchive, erro
 
 // ControlPlaneMediation binds the pinned stock Runner.Listener to the enrolled
 // host-side per-runner intake broker over narrowly scoped TLS trust.
+// CAPEM (when present) carries only the public per-runner Name-Constrained CA
+// certificate (never a private key) so DeliverBootstrap can install and verify
+// /etc/garm-capacity/broker-control-plane-ca.pem inside the stopped guest.
 type ControlPlaneMediation struct {
 	ProtocolProfile     string   `json:"protocol_profile"`
 	RunnerArch          string   `json:"runner_arch"`
@@ -106,6 +129,7 @@ type ControlPlaneMediation struct {
 	ProxyURL            string   `json:"proxy_url"`
 	CAPath              string   `json:"ca_path"`
 	CASHA256            string   `json:"ca_sha256"`
+	CAPEM               string   `json:"ca_pem,omitempty"`
 	ControlPlaneHosts   []string `json:"control_plane_hosts"`
 	NoProxy             string   `json:"no_proxy"`
 }
@@ -200,6 +224,11 @@ func ValidateMediation(m *ControlPlaneMediation, runnerRelease string) error {
 	}
 	if m.CAPath != ControlPlaneCAPath || !ValidHash(m.CASHA256) {
 		return ErrPayload
+	}
+	if m.CAPEM != "" {
+		if len(m.CAPEM) > 16384 || strings.Contains(m.CAPEM, "PRIVATE KEY") || Hash([]byte(m.CAPEM)) != m.CASHA256 {
+			return ErrPayload
+		}
 	}
 	if len(m.ControlPlaneHosts) == 0 || len(m.ControlPlaneHosts) > 16 {
 		return ErrPayload
