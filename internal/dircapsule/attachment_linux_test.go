@@ -135,3 +135,19 @@ func TestOwnerRolesAndOriginalRegistration(t *testing.T) {
 		t.Fatalf("settlement reader lost the exact corroboration: %q %v", got, err)
 	}
 }
+
+func TestCapsuleExportMustBePrivateAndUnique(t *testing.T) {
+	mount := "15 12 7:4 / " + StoragePath + " rw"
+	fs := " - ext4 /dev/loop4 rw\n"
+	if !privateCapsuleExport(mount + fs) {
+		t.Fatal("refused the private original export")
+	}
+	for _, unknown := range []string{
+		"", mount + " shared:7" + fs, mount + " master:7" + fs,
+		mount + fs + mount + fs, mount + " - tmpfs tmpfs rw\n",
+	} {
+		if privateCapsuleExport(unknown) {
+			t.Fatalf("accepted unprotected export %q", unknown)
+		}
+	}
+}

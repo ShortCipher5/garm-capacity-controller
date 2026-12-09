@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -49,7 +50,32 @@ func (c *capsule) checkExt4Export(expected nativeidentity.DirMount) error {
 		st.Ino != expected.Inode || unix.Major(st.Dev) != expected.DeviceMajor || unix.Minor(st.Dev) != expected.DeviceMinor || !c.alive() {
 		return ErrAttachment
 	}
+	mountInfo, err := os.ReadFile(fmt.Sprintf("/proc/%d/mountinfo", c.pid))
+	if err != nil || !privateCapsuleExport(string(mountInfo)) || !c.alive() {
+		return ErrAttachment
+	}
 	return nil
+}
+
+func privateCapsuleExport(mountInfo string) bool {
+	found := false
+	for line := range strings.SplitSeq(mountInfo, "\n") {
+		row := strings.Fields(line)
+		if len(row) < 5 || row[4] != StoragePath {
+			continue
+		}
+		separator := slices.Index(row, "-")
+		if found || separator < 6 || separator+1 >= len(row) || row[separator+1] != "ext4" {
+			return false
+		}
+		for _, option := range row[6:separator] {
+			if strings.HasPrefix(option, "shared:") || strings.HasPrefix(option, "master:") || strings.HasPrefix(option, "propagate_from:") {
+				return false
+			}
+		}
+		found = true
+	}
+	return found
 }
 
 func (c *capsule) dialNative(ctx context.Context, _, _ string) (net.Conn, error) {
