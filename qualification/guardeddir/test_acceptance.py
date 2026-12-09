@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """Unit tests for the guarded-dir disposable installed acceptance entry point.
 
-Evidence class: mock_unit_test (never touches live hosts, GARM, Incus, or GitHub).
+Evidence class: mock_unit_test (validates the readiness driver and observed
+outcome verifier only; NEVER counts as disposable installed acceptance and
+never touches live hosts, GARM, Incus, or GitHub).
 """
 
 from __future__ import annotations
 
+import copy
+import datetime
+import io
 import json
 import pathlib
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 
 import run_acceptance
 
@@ -28,6 +34,7 @@ def sample_manifest_dict() -> dict:
             "owner_config": "/etc/garm-dir/owner-a.json",
             "custodian_config": "/etc/garm-dir/custodian-a.json",
             "fence_config": "/etc/garm-dir/fence-a.json",
+            "intake_broker_config": "/etc/garm-dir/intake-broker-a.json",
         },
         "host_b": {
             "name": "disposable-host-b",
@@ -37,68 +44,256 @@ def sample_manifest_dict() -> dict:
             "owner_config": "/etc/garm-dir/owner-b.json",
             "custodian_config": "/etc/garm-dir/custodian-b.json",
             "fence_config": "/etc/garm-dir/fence-b.json",
+            "intake_broker_config": "/etc/garm-dir/intake-broker-b.json",
+        },
+    }
+
+
+def _hex64(ch: str) -> str:
+    return ch * 64
+
+
+def sample_valid_observed_outcome(manifest: run_acceptance.AcceptanceManifest, base_time: datetime.datetime) -> dict:
+    """Build a synthetic valid observed-outcome fixture solely for unit-testing the verifier."""
+    ts = lambda secs: (base_time + datetime.timedelta(seconds=secs)).isoformat()
+    topo = run_acceptance.manifest_topology(manifest)
+    plat = {
+        "os_id": "debian",
+        "os_version_id": "13",
+        "kernel_release": "6.12.118-deb13-amd64",
+        "incus_client_version": "7.0.2",
+        "incus_server_version": "7.0.2",
+        "garm_version": "v0.2.2",
+        "cgroup_fstype": "cgroup2fs",
+        "outer_fstype": "ext4",
+        "inner_fstype": "ext4",
+    }
+    readiness = {
+        "evidence_class": run_acceptance.EVIDENCE_READINESS,
+        "recorded_at": ts(0),
+        "topology": topo,
+        "result": "ready",
+        "ready": True,
+        "executed": False,
+        "passed": False,
+        "hold_reasons": [],
+    }
+    return {
+        "evidence_class": run_acceptance.EVIDENCE_OBSERVED,
+        "template_status": "observed_complete",
+        "recorded_at": ts(300),
+        "topology": topo,
+        "environment": {
+            "git_sha": "a" * 40,
+            "binary_digests": {b: _hex64(str(i + 1)) for i, b in enumerate(run_acceptance.REQUIRED_BINARIES)},
+            "host_a_platform": dict(plat),
+            "host_b_platform": dict(plat),
+        },
+        "readiness_record": readiness,
+        "baseline": {
+            "observed_at": ts(10),
+            "activated": True,
+            "fenced": False,
+            "retirement_custody_ready": True,
+            "group_runners": 0,
+            "pool_a_runners": 0,
+            "pool_b_runners": 0,
+        },
+        "turnover": {
+            "a_active": {
+                "host": manifest.host_a.name,
+                "repository_id": manifest.host_a.repository_id,
+                "pool_id": manifest.host_a.pool_id,
+                "allocation_sha256": _hex64("a"),
+                "original_sha256": _hex64("1"),
+                "request_key": _hex64("2"),
+                "runner_id": 1001,
+                "runner_name": "garm-a-runner-01",
+                "create_claim": _hex64("3"),
+                "start_claim": _hex64("4"),
+                "started_at": ts(20),
+                "create_count": 1,
+                "start_count": 1,
+                "pool_a_runners": 1,
+                "pool_b_runners": 0,
+                "group_runners": 1,
+            },
+            "b_waiting": {
+                "host": manifest.host_b.name,
+                "repository_id": manifest.host_b.repository_id,
+                "pool_id": manifest.host_b.pool_id,
+                "queued_at": ts(25),
+                "observed_waiting_at": ts(30),
+                "pool_b_runners": 0,
+                "group_runners": 1,
+                "host_b_create_count": 0,
+                "reason": "shared_group_cap_reached",
+            },
+            "a_job": {
+                "repository_numeric_id": 77001,
+                "workflow_id": 88001,
+                "run_id": 99001,
+                "run_attempt": 1,
+                "job_id": 55001,
+                "runner_id": 1001,
+                "status": "completed",
+                "assigned_at": ts(24),
+                "completed_at": ts(60),
+            },
+            "a_intake_fence": {
+                "version": run_acceptance.REQUIRED_INTAKE_FENCE_VERSION,
+                "broker_state": "settled",
+                "original_sha256": _hex64("1"),
+                "allocation_sha256": _hex64("a"),
+                "runner_id": 1001,
+                "repository_numeric_id": 77001,
+                "workflow_id": 88001,
+                "run_id": 99001,
+                "run_attempt": 1,
+                "job_id": 55001,
+                "fence_id": _hex64("5"),
+                "local_settlement_sha256": _hex64("6"),
+                "accepted_assignment_count": 1,
+                "closed_at": ts(65),
+                "observed_at": ts(66),
+                "expires_at": ts(76),
+                "anchor_epoch": 2,
+                "anchor_checkpoint_sha256": _hex64("7"),
+            },
+            "a_process_retirement": {
+                "original_sha256": _hex64("1"),
+                "allocation_sha256": _hex64("a"),
+                "stop_claim": _hex64("8"),
+                "delete_claim": _hex64("9"),
+                "delete_operation": "66666666-6666-4666-8666-666666666666",
+                "delete_outcome": "succeeded",
+                "pid_namespace_ended": True,
+                "cgroup_removed": True,
+                "stop_count": 1,
+                "delete_count": 1,
+                "completed_at": ts(75),
+            },
+            "a_storage_retirement": {
+                "original_sha256": _hex64("1"),
+                "allocation_sha256": _hex64("a"),
+                "delete_claim": _hex64("9"),
+                "delete_operation": "66666666-6666-4666-8666-666666666666",
+                "loop_result": "loop_ctl_remove_succeeded",
+                "backing_result": "backing_unlinked_and_closed",
+                "physical_withdraw_count": 1,
+                "receipt_checkpoint_sha256": _hex64("c"),
+                "independent_custodian_checkpoint_sha256": _hex64("c"),
+                "completed_at": ts(80),
+            },
+            "a_release": {
+                "original_sha256": _hex64("1"),
+                "request_key": _hex64("2"),
+                "release_id": _hex64("d"),
+                "release_count": 1,
+                "released_at": ts(85),
+                "post_release_pool_a_runners": 0,
+                "post_release_group_runners": 0,
+            },
+            "b_started": {
+                "host": manifest.host_b.name,
+                "repository_id": manifest.host_b.repository_id,
+                "pool_id": manifest.host_b.pool_id,
+                "allocation_sha256": _hex64("b"),
+                "original_sha256": _hex64("e"),
+                "request_key": _hex64("f"),
+                "runner_id": 2002,
+                "runner_name": "garm-b-runner-01",
+                "create_claim": _hex64("0"),
+                "start_claim": "0123456789abcdef" * 4,
+                "started_at": ts(95),
+                "create_count": 1,
+                "start_count": 1,
+                "pool_a_runners": 0,
+                "pool_b_runners": 1,
+                "group_runners": 1,
+            },
+        },
+        "failure_cases": {
+            "lost_ack": {
+                "injected_phase": "intake_fence_ack",
+                "observed_at": ts(150),
+                "original_sha256": _hex64("1"),
+                "allocation_sha256": _hex64("a"),
+                "reconciled_via_readback": True,
+                "same_operation_id_preserved": True,
+                "unauthorized_physical_writes": 0,
+                "false_releases": 0,
+                "charge_preserved_while_ambiguous": True,
+                "final_release_count": 1,
+            },
+            "restart_restore": {
+                "observed_at": ts(200),
+                "original_sha256": _hex64("1"),
+                "allocation_sha256": _hex64("a"),
+                "restored_stale_writer_epoch": 1,
+                "current_fence_epoch": 2,
+                "rollback_rejected": True,
+                "second_physical_attempt_blocked": True,
+                "unauthorized_physical_writes": 0,
+                "false_releases": 0,
+                "charge_preserved_while_ambiguous": True,
+                "final_release_count": 1,
+            },
         },
     }
 
 
 class TestGuardedDirAcceptanceRunner(unittest.TestCase):
-    def write_manifest(self, data: dict) -> str:
+    def write_json(self, name: str, data: dict) -> str:
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
-        p = pathlib.Path(td.name) / "manifest.json"
+        p = pathlib.Path(td.name) / name
         p.write_text(json.dumps(data), encoding="utf-8")
         return str(p)
 
-    def test_manifest_enforces_two_distinct_hosts_repos_and_cap_one(self) -> None:
-        m = run_acceptance.load_manifest(self.write_manifest(sample_manifest_dict()))
+    def test_manifest_enforces_two_distinct_hosts_repos_pools_and_cap_one(self) -> None:
+        m = run_acceptance.load_manifest(self.write_json("manifest.json", sample_manifest_dict()))
         self.assertEqual(m.shared_runner_cap, 1)
         self.assertEqual(m.warm_idle, 0)
 
-        bad_cap = sample_manifest_dict()
-        bad_cap["shared_runner_cap"] = 2
-        with self.assertRaises(ValueError):
-            run_acceptance.load_manifest(self.write_manifest(bad_cap))
+        for mut in (
+            lambda d: d.__setitem__("shared_runner_cap", 2),
+            lambda d: d.__setitem__("warm_idle", 1),
+            lambda d: d["host_b"].__setitem__("name", d["host_a"]["name"]),
+            lambda d: d["host_b"].__setitem__("repository_id", d["host_a"]["repository_id"]),
+            lambda d: d["host_b"].__setitem__("pool_id", d["host_a"]["pool_id"]),
+        ):
+            bad = sample_manifest_dict()
+            mut(bad)
+            with self.assertRaises(ValueError):
+                run_acceptance.load_manifest(self.write_json("bad.json", bad))
 
-        same_host = sample_manifest_dict()
-        same_host["host_b"]["name"] = same_host["host_a"]["name"]
-        with self.assertRaises(ValueError):
-            run_acceptance.load_manifest(self.write_manifest(same_host))
+    def test_preflight_reports_ready_or_held_never_executed_or_passed(self) -> None:
+        m = run_acceptance.load_manifest(self.write_json("manifest.json", sample_manifest_dict()))
 
-        same_repo = sample_manifest_dict()
-        same_repo["host_b"]["repository_id"] = same_repo["host_a"]["repository_id"]
-        with self.assertRaises(ValueError):
-            run_acceptance.load_manifest(self.write_manifest(same_repo))
-
-    def test_preflight_surfaces_intake_and_platform_holds(self) -> None:
-        m = run_acceptance.load_manifest(self.write_manifest(sample_manifest_dict()))
-
-        def fake_runner(argv: list[str]) -> tuple[int, str, str]:
+        def held_runner(argv: list[str]) -> tuple[int, str, str]:
             if "--check-dir-acceptance" in argv:
                 return 0, json.dumps({"status": "observation_only"}), ""
             if "--check-dir-owner-config" in argv:
                 return 0, json.dumps({"status": "observation_only", "hold_reasons": ["enforced_runner_intake_closure"]}), ""
-            if "preflight" in argv and "custodian" in argv[0]:
-                return 0, json.dumps({"status": "ready_for_platform_custody", "hold_reasons": []}), ""
-            if "preflight" in argv and "fence" in argv[0]:
+            if "preflight" in argv and "intake-broker" in argv[0]:
+                return 0, json.dumps({"status": "observation_only", "hold_reasons": ["enable_broker_false"]}), ""
+            if "preflight" in argv:
                 return 0, json.dumps({"status": "ready", "hold_reasons": []}), ""
             if "status" in argv:
                 return 0, json.dumps({"activated": True, "fenced": False, "retirement_custody_ready": True}), ""
             return 1, "", "unexpected"
 
-        report = run_acceptance.run_preflight(m, fake_runner)
-        self.assertFalse(report["ready_for_disposable_turnover"])
-        self.assertIn("disposable-host-a:owner:enforced_runner_intake_closure", report["hold_reasons"])
-        self.assertIn("disposable-host-b:owner:enforced_runner_intake_closure", report["hold_reasons"])
+        held = run_acceptance.run_preflight(m, held_runner)
+        self.assertEqual(held["evidence_class"], run_acceptance.EVIDENCE_READINESS)
+        self.assertEqual(held["result"], "held")
+        self.assertFalse(held["ready"])
+        self.assertFalse(held["executed"])
+        self.assertFalse(held["passed"])
+        self.assertIn("disposable-host-a:owner:enforced_runner_intake_closure", held["hold_reasons"])
+        self.assertIn("disposable-host-b:intake_broker:enable_broker_false", held["hold_reasons"])
 
-        # Turnover MUST remain blocked even with --allow-disposable-installed-write while holds exist.
-        rc, turn = run_acceptance.verify_turnover_gate(m, True, "happy_two_repo_cap_one", fake_runner)
-        self.assertEqual(rc, 3)
-        self.assertFalse(turn["executed"])
-
-    def test_turnover_requires_opt_in_and_clear_preflight(self) -> None:
-        m = run_acceptance.load_manifest(self.write_manifest(sample_manifest_dict()))
-
-        def green_runner(argv: list[str]) -> tuple[int, str, str]:
+        def ready_runner(argv: list[str]) -> tuple[int, str, str]:
             if "--check-dir-acceptance" in argv:
                 return 0, json.dumps({"status": "observation_only"}), ""
             if "--check-dir-owner-config" in argv:
@@ -109,16 +304,203 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
                 return 0, json.dumps({"activated": True, "fenced": False, "retirement_custody_ready": True}), ""
             return 1, "", "unexpected"
 
-        # Without opt-in -> blocked with exit 2.
-        rc, turn = run_acceptance.verify_turnover_gate(m, False, "lost_ack", green_runner)
-        self.assertEqual(rc, 2)
-        self.assertIn("explicit_write_opt_in_required", turn["hold_reasons"])
+        ready = run_acceptance.run_preflight(m, ready_runner)
+        self.assertEqual(ready["evidence_class"], run_acceptance.EVIDENCE_READINESS)
+        self.assertEqual(ready["result"], "ready")
+        self.assertTrue(ready["ready"])
+        # CRITICAL: preflight-only result NEVER reports executed=True or passed=True!
+        self.assertFalse(ready["executed"])
+        self.assertFalse(ready["passed"])
+        self.assertEqual(ready["hold_reasons"], [])
 
-        # With opt-in and clear preflight -> succeeds cleanly.
-        rc, turn = run_acceptance.verify_turnover_gate(m, True, "happy_two_repo_cap_one", green_runner)
+    def test_unfilled_outcome_template_is_rejected(self) -> None:
+        m = run_acceptance.load_manifest(self.write_json("manifest.json", sample_manifest_dict()))
+        tpl = run_acceptance.build_outcome_template(m)
+        rc, report = run_acceptance.verify_observed_outcome(m, tpl)
+        self.assertEqual(rc, 1)
+        self.assertFalse(report["executed"])
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["result"], "failed")
+        self.assertTrue(any("template_status" in f for f in report["failures"]))
+
+    def test_valid_observed_outcome_passes_verifier(self) -> None:
+        m = run_acceptance.load_manifest(self.write_json("manifest.json", sample_manifest_dict()))
+        base = datetime.datetime(2026, 12, 9, 0, 0, 0, tzinfo=datetime.timezone.utc)
+        obs = sample_valid_observed_outcome(m, base)
+        rc, report = run_acceptance.verify_observed_outcome(
+            m, obs, now=base + datetime.timedelta(seconds=305)
+        )
+        self.assertEqual(rc, 0, msg=f"unexpected failures: {report['failures']}")
+        self.assertTrue(report["executed"])
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["result"], "passed")
+        self.assertEqual(report["failures"], [])
+
+    def test_verifier_rejects_mock_stale_partial_out_of_order_and_mismatched_evidence(self) -> None:
+        m = run_acceptance.load_manifest(self.write_json("manifest.json", sample_manifest_dict()))
+        base = datetime.datetime(2026, 12, 9, 0, 0, 0, tzinfo=datetime.timezone.utc)
+        now = base + datetime.timedelta(seconds=305)
+        good = sample_valid_observed_outcome(m, base)
+
+        cases: list[tuple[str, callable, str]] = [
+            (
+                "mock_evidence_class_rejected",
+                lambda d: d.__setitem__("evidence_class", "mock_unit_test"),
+                "unsupported evidence_class",
+            ),
+            (
+                "readiness_not_ready_rejected",
+                lambda d: d["readiness_record"].__setitem__("result", "held"),
+                "readiness_record must have result=='ready'",
+            ),
+            (
+                "stale_readiness_rejected",
+                lambda d: d["readiness_record"].__setitem__(
+                    "recorded_at", (base - datetime.timedelta(days=3)).isoformat()
+                ),
+                "readiness_record is stale",
+            ),
+            (
+                "unsupported_incus_version_rejected",
+                lambda d: d["environment"]["host_a_platform"].__setitem__("incus_server_version", "6.0.0"),
+                "stock Incus 7.0.2",
+            ),
+            (
+                "b_started_before_a_released_rejected",
+                lambda d: d["turnover"]["b_started"].__setitem__(
+                    "started_at", (base + datetime.timedelta(seconds=84)).isoformat()
+                ),
+                "B started before A released",
+            ),
+            (
+                "job_assigned_before_start_rejected",
+                lambda d: d["turnover"]["a_job"].__setitem__(
+                    "assigned_at", (base + datetime.timedelta(seconds=19)).isoformat()
+                ),
+                "job assignment must occur after START",
+            ),
+            (
+                "intake_broker_not_settled_rejected",
+                lambda d: d["turnover"]["a_intake_fence"].__setitem__("broker_state", "sealed"),
+                "broker_state must be 'settled'",
+            ),
+            (
+                "mismatched_runner_id_in_intake_fence_rejected",
+                lambda d: d["turnover"]["a_intake_fence"].__setitem__("runner_id", 9999),
+                "runner_id does not match",
+            ),
+            (
+                "process_retired_before_intake_closed_rejected",
+                lambda d: d["turnover"]["a_process_retirement"].__setitem__(
+                    "completed_at", (base + datetime.timedelta(seconds=64)).isoformat()
+                ),
+                "precedes intake fence closure",
+            ),
+            (
+                "mismatched_storage_checkpoint_rejected",
+                lambda d: d["turnover"]["a_storage_retirement"].__setitem__(
+                    "independent_custodian_checkpoint_sha256", _hex64("f")
+                ),
+                "does not match independent custodian checkpoint",
+            ),
+            (
+                "double_release_rejected",
+                lambda d: d["turnover"]["a_release"].__setitem__("release_count", 2),
+                "release_count must be exactly 1",
+            ),
+            (
+                "b_reusing_a_allocation_rejected",
+                lambda d: d["turnover"]["b_started"].__setitem__("allocation_sha256", _hex64("a")),
+                "reused A's allocation_sha256",
+            ),
+            (
+                "missing_lost_ack_rejected",
+                lambda d: d["failure_cases"].pop("lost_ack"),
+                "missing mandatory failure_cases.lost_ack",
+            ),
+            (
+                "missing_restart_restore_rejected",
+                lambda d: d["failure_cases"].pop("restart_restore"),
+                "missing mandatory failure_cases.restart_restore",
+            ),
+            (
+                "restart_restore_rollback_not_rejected_fails",
+                lambda d: d["failure_cases"]["restart_restore"].__setitem__("rollback_rejected", False),
+                "rollback_rejected must be true",
+            ),
+            (
+                "lost_ack_unauthorized_write_fails",
+                lambda d: d["failure_cases"]["lost_ack"].__setitem__("unauthorized_physical_writes", 1),
+                "unauthorized_physical_writes must be 0",
+            ),
+            (
+                "stale_intake_fence_window_rejected",
+                lambda d: d["turnover"]["a_intake_fence"].__setitem__(
+                    "expires_at", (base + datetime.timedelta(seconds=200)).isoformat()
+                ),
+                "validity window must be in",
+            ),
+            (
+                "bool_spoofing_release_count_rejected",
+                lambda d: d["turnover"]["a_release"].__setitem__("release_count", True),
+                "release_count must be exactly 1",
+            ),
+            (
+                "bool_spoofing_unauthorized_writes_rejected",
+                lambda d: d["failure_cases"]["lost_ack"].__setitem__("unauthorized_physical_writes", False),
+                "unauthorized_physical_writes must be 0",
+            ),
+        ]
+
+        for name, mutate, expected_substr in cases:
+            with self.subTest(case=name):
+                bad = copy.deepcopy(good)
+                mutate(bad)
+                rc, report = run_acceptance.verify_observed_outcome(m, bad, now=now)
+                self.assertEqual(rc, 1)
+                self.assertFalse(report["passed"])
+                self.assertTrue(
+                    any(expected_substr in f for f in report["failures"]),
+                    msg=f"expected substring {expected_substr!r} in failures={report['failures']}",
+                )
+
+    def test_cli_modes_preflight_template_and_verify(self) -> None:
+        manifest_path = self.write_json("manifest.json", sample_manifest_dict())
+        m = run_acceptance.load_manifest(manifest_path)
+
+        # CLI init-outcome-template writes valid JSON that fails verify-outcome.
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        tpl_path = str(pathlib.Path(td.name) / "template.json")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = run_acceptance.main(
+                ["--manifest", manifest_path, "--mode", "init-outcome-template", "--output", tpl_path]
+            )
         self.assertEqual(rc, 0)
-        self.assertTrue(turn["executed"])
-        self.assertEqual(turn["evidence_class"], run_acceptance.EVIDENCE_TURNOVER)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = run_acceptance.main(
+                ["--manifest", manifest_path, "--mode", "verify-outcome", "--evidence", tpl_path]
+            )
+        self.assertEqual(rc, 1)
+        out = json.loads(buf.getvalue())
+        self.assertFalse(out["executed"])
+        self.assertFalse(out["passed"])
+
+        # CLI verify-outcome passes on a valid observed record (with fresh timestamps).
+        base = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=10)
+        obs_path = self.write_json("observed.json", sample_valid_observed_outcome(m, base))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = run_acceptance.main(
+                ["--manifest", manifest_path, "--mode", "verify-outcome", "--evidence", obs_path]
+            )
+        self.assertEqual(rc, 0, msg=buf.getvalue())
+        out = json.loads(buf.getvalue())
+        self.assertTrue(out["executed"])
+        self.assertTrue(out["passed"])
 
 
 if __name__ == "__main__":

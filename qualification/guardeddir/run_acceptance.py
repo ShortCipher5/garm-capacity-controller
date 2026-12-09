@@ -2,12 +2,32 @@
 """Disposable installed acceptance entry point for guarded Incus dir scaling (#907).
 
 Runs against two distinct disposable logical hosts (host A, host B) and two
-private test repositories (repo A, repo B) sharing a single group capped at 1.
-Repository registration and removal remain manual through stock GARM v0.2.2.
+private test repositories (repo A, repo B) sharing a single group capped at 1
+with warm idle 0. Repository registration and removal remain manual through
+stock GARM v0.2.2.
 
-Default mode is strictly read-only (`--mode preflight`). Write-capable turnover
-requires `--mode turnover --allow-disposable-installed-write` AND zero
-preflight hold reasons on both hosts.
+Modes:
+  - `--mode preflight` (default, read-only):
+      Checks host acceptance records, dir owner preflight, dir custodian
+      preflight, independent generation fence preflight, optional dir intake
+      broker preflight, and writer status. Emits a READINESS record
+      (`evidence_class: "disposable_installed_readiness"`) with `result` set to
+      `"ready"` or `"held"`. A preflight-only record ALWAYS sets
+      `executed: false` and `passed: false`.
+  - `--mode init-outcome-template`:
+      Writes an unfilled observed-outcome template bound to the manifest
+      topology. The template is guaranteed to fail `verify-outcome` until an
+      operator fills it with verified runtime evidence from a real disposable
+      installed run.
+  - `--mode verify-outcome --evidence <path>`:
+      Strictly verifies an observed installed outcome record
+      (`evidence_class: "disposable_installed_observed"`). Rejects mock,
+      local-test, readiness-only, unfilled, unsupported, stale, partial,
+      out-of-order, or mismatched evidence. Requires two distinct logical hosts,
+      two test repos, one shared slot (A starts and owns the charge -> B waits
+      -> A's actual intake and work settle -> A's original process and storage
+      retire -> exactly one release commits -> B starts afterward), plus
+      observed `lost_ack` and `restart_restore` failure-injection proof.
 """
 
 from __future__ import annotations
@@ -16,20 +36,32 @@ import argparse
 import dataclasses
 import datetime
 import json
-import os
 import pathlib
+import re
 import subprocess
 import sys
 from typing import Any, Callable
 
 
-EVIDENCE_PREFLIGHT = "disposable_installed_preflight"
-EVIDENCE_TURNOVER = "disposable_installed_turnover"
+EVIDENCE_READINESS = "disposable_installed_readiness"
+EVIDENCE_OBSERVED = "disposable_installed_observed"
+EVIDENCE_VERIFICATION = "disposable_installed_outcome_verification"
 
-FAILURE_SCENARIOS = (
-    "happy_two_repo_cap_one",
+REQUIRED_INTAKE_FENCE_VERSION = "garm-native-dir-intake-fence/v1"
+REQUIRED_BINARIES = (
+    "capacity-native-domain",
+    "capacity-dir-custodian",
+    "capacity-dir-fence",
+    "capacity-dir-intake-broker",
+    "capacity-tier1-writer",
+)
+
+REQUIRED_FAILURE_SCENARIOS = (
     "lost_ack",
     "restart_restore",
+)
+
+OPTIONAL_FAILURE_SCENARIOS = (
     "stale_witness",
     "delayed_assignment",
     "revoked_authority",
@@ -38,6 +70,16 @@ FAILURE_SCENARIOS = (
     "headroom_pressure",
     "replay_foreign",
 )
+
+ALL_FAILURE_SCENARIOS = REQUIRED_FAILURE_SCENARIOS + OPTIONAL_FAILURE_SCENARIOS
+
+DEFAULT_MAX_READINESS_AGE_SECONDS = 86400
+MAX_INTAKE_FENCE_LIFETIME_SECONDS = 30
+MAX_FUTURE_SKEW_SECONDS = 5
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -49,6 +91,7 @@ class HostSpec:
     owner_config: str
     custodian_config: str
     fence_config: str
+    intake_broker_config: str = ""
     ssh_prefix: tuple[str, ...] = ()
 
 
@@ -63,6 +106,7 @@ class AcceptanceManifest:
     native_domain_bin: str = "capacity-native-domain"
     custodian_bin: str = "capacity-dir-custodian"
     fence_bin: str = "capacity-dir-fence"
+    intake_broker_bin: str = "capacity-dir-intake-broker"
     writer_bin: str = "capacity-tier1-writer"
 
 
@@ -72,24 +116,43 @@ def load_manifest(path: str) -> AcceptanceManifest:
         raise ValueError("manifest must be a JSON object")
     if raw.get("shared_runner_cap") != 1 or raw.get("warm_idle") != 0:
         raise ValueError("acceptance requires shared_runner_cap == 1 and warm_idle == 0")
+    group_id = raw.get("group_id")
+    if not isinstance(group_id, str) or not group_id.strip():
+        raise ValueError("group_id must be a non-empty string")
 
     def parse_host(key: str) -> HostSpec:
         h = raw.get(key)
         if not isinstance(h, dict):
             raise ValueError(f"missing {key}")
-        for field in ("name", "repository_id", "pool_id", "acceptance_record", "owner_config", "custodian_config", "fence_config"):
+        for field in (
+            "name",
+            "repository_id",
+            "pool_id",
+            "acceptance_record",
+            "owner_config",
+            "custodian_config",
+            "fence_config",
+        ):
             if not isinstance(h.get(field), str) or not h[field].strip():
                 raise ValueError(f"{key}.{field} must be a non-empty string")
-        prefix = tuple(h.get("ssh_prefix", []))
+        intake_cfg = h.get("intake_broker_config", "")
+        if intake_cfg is None:
+            intake_cfg = ""
+        if not isinstance(intake_cfg, str):
+            raise ValueError(f"{key}.intake_broker_config must be a string")
+        prefix_raw = h.get("ssh_prefix", [])
+        if not isinstance(prefix_raw, list) or any(not isinstance(x, str) for x in prefix_raw):
+            raise ValueError(f"{key}.ssh_prefix must be a list of strings")
         return HostSpec(
-            name=h["name"],
-            repository_id=h["repository_id"],
-            pool_id=h["pool_id"],
-            acceptance_record=h["acceptance_record"],
-            owner_config=h["owner_config"],
-            custodian_config=h["custodian_config"],
-            fence_config=h["fence_config"],
-            ssh_prefix=prefix,
+            name=h["name"].strip(),
+            repository_id=h["repository_id"].strip(),
+            pool_id=h["pool_id"].strip(),
+            acceptance_record=h["acceptance_record"].strip(),
+            owner_config=h["owner_config"].strip(),
+            custodian_config=h["custodian_config"].strip(),
+            fence_config=h["fence_config"].strip(),
+            intake_broker_config=intake_cfg.strip(),
+            ssh_prefix=tuple(prefix_raw),
         )
 
     host_a = parse_host("host_a")
@@ -106,17 +169,36 @@ def load_manifest(path: str) -> AcceptanceManifest:
         raise ValueError("writer_operator_config must be set")
 
     return AcceptanceManifest(
-        group_id=str(raw.get("group_id", "")),
+        group_id=group_id.strip(),
         shared_runner_cap=1,
         warm_idle=0,
-        writer_operator_config=writer_cfg,
+        writer_operator_config=writer_cfg.strip(),
         host_a=host_a,
         host_b=host_b,
         native_domain_bin=str(raw.get("native_domain_bin", "capacity-native-domain")),
         custodian_bin=str(raw.get("custodian_bin", "capacity-dir-custodian")),
         fence_bin=str(raw.get("fence_bin", "capacity-dir-fence")),
+        intake_broker_bin=str(raw.get("intake_broker_bin", "capacity-dir-intake-broker")),
         writer_bin=str(raw.get("writer_bin", "capacity-tier1-writer")),
     )
+
+
+def manifest_topology(manifest: AcceptanceManifest) -> dict[str, Any]:
+    return {
+        "group_id": manifest.group_id,
+        "shared_runner_cap": manifest.shared_runner_cap,
+        "warm_idle": manifest.warm_idle,
+        "host_a": {
+            "name": manifest.host_a.name,
+            "repository_id": manifest.host_a.repository_id,
+            "pool_id": manifest.host_a.pool_id,
+        },
+        "host_b": {
+            "name": manifest.host_b.name,
+            "repository_id": manifest.host_b.repository_id,
+            "pool_id": manifest.host_b.pool_id,
+        },
+    }
 
 
 Runner = Callable[[list[str]], tuple[int, str, str]]
@@ -180,6 +262,16 @@ def preflight_host(manifest: AcceptanceManifest, host: HostSpec, runner: Runner)
         for reason in data.get("hold_reasons") or []:
             holds.append(f"{host.name}:fence:{reason}")
 
+    # 5. Optional read-only dir intake broker preflight
+    if host.intake_broker_config:
+        ok, data, err = invoke([manifest.intake_broker_bin, "preflight", host.intake_broker_config])
+        checks["dir_intake_broker"] = {"ok": ok, "data": data, "error": err}
+        if not ok:
+            holds.append(f"{host.name}:dir_intake_broker_preflight_failed")
+        else:
+            for reason in data.get("hold_reasons") or []:
+                holds.append(f"{host.name}:intake_broker:{reason}")
+
     return {
         "host": host.name,
         "repository_id": host.repository_id,
@@ -191,6 +283,10 @@ def preflight_host(manifest: AcceptanceManifest, host: HostSpec, runner: Runner)
 
 
 def run_preflight(manifest: AcceptanceManifest, runner: Runner) -> dict[str, Any]:
+    """Run strictly read-only readiness checks across both hosts and the writer.
+
+    A preflight-only result NEVER reports `executed: true` or `passed: true`.
+    """
     hosts = [
         preflight_host(manifest, manifest.host_a, runner),
         preflight_host(manifest, manifest.host_b, runner),
@@ -212,84 +308,782 @@ def run_preflight(manifest: AcceptanceManifest, runner: Runner) -> dict[str, Any
         if not writer_status.get("retirement_custody_ready"):
             holds.append("writer:retirement_custody_not_ready")
 
+    is_ready = len(holds) == 0
     return {
-        "evidence_class": EVIDENCE_PREFLIGHT,
+        "evidence_class": EVIDENCE_READINESS,
         "recorded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "topology": {
-            "group_id": manifest.group_id,
-            "shared_runner_cap": manifest.shared_runner_cap,
-            "warm_idle": manifest.warm_idle,
-            "hosts": [manifest.host_a.name, manifest.host_b.name],
-            "repositories": [manifest.host_a.repository_id, manifest.host_b.repository_id],
-        },
+        "topology": manifest_topology(manifest),
         "writer_status": {"ok": ok, "data": writer_status, "error": err},
         "hosts": hosts,
-        "ready_for_disposable_turnover": len(holds) == 0,
+        "result": "ready" if is_ready else "held",
+        "ready": is_ready,
+        "executed": False,
+        "passed": False,
         "hold_reasons": holds,
     }
 
 
-def verify_turnover_gate(
-    manifest: AcceptanceManifest,
-    allow_write: bool,
-    scenario: str,
-    runner: Runner,
-) -> tuple[int, dict[str, Any]]:
-    if scenario not in FAILURE_SCENARIOS:
-        raise ValueError(f"unsupported scenario: {scenario}")
-    preflight = run_preflight(manifest, runner)
-    report: dict[str, Any] = {
-        "evidence_class": EVIDENCE_TURNOVER,
-        "scenario": scenario,
-        "recorded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "preflight": preflight,
-        "executed": False,
-        "hold_reasons": list(preflight["hold_reasons"]),
-    }
-    if not allow_write:
-        report["hold_reasons"].append("explicit_write_opt_in_required")
-        return 2, report
-    if not preflight["ready_for_disposable_turnover"]:
-        return 3, report
+def build_outcome_template(manifest: AcceptanceManifest) -> dict[str, Any]:
+    """Build an unfilled observed-outcome template bound to the manifest.
 
-    # All independent preflights and custody/fence/intake gates are verified.
-    # Capture initial writer status before manual stock GARM job dispatch.
-    ok, before_status, err = run_json_command(
-        runner, [manifest.writer_bin, "status", "--config", manifest.writer_operator_config]
-    )
-    if not ok:
-        report["hold_reasons"].append(f"writer_status_failed:{err}")
-        return 3, report
-    report["before_writer_status"] = before_status
-    report["executed"] = True
-    report["next_manual_steps"] = [
-        "Confirm both test repositories are manually registered in stock GARM v0.2.2 with cap 1 and warm idle 0.",
-        f"Trigger deterministic test workflow on repo A ({manifest.host_a.repository_id}) and repo B ({manifest.host_b.repository_id}).",
-        "Verify A acquires the sole slot, B waits, A settles and retires original process+storage, exactly one release commits, and B starts.",
-        f"Apply scenario check '{scenario}' and re-capture `capacity-tier1-writer status` to verify zero unauthorized physical writes and zero double release.",
-    ]
-    return 0, report
+    This template intentionally fails `verify_observed_outcome` until an operator
+    sets `template_status` to `"observed_complete"` and fills every field from
+    verified runtime evidence on disposable hosts.
+    """
+    topo = manifest_topology(manifest)
+    host_platform_tpl = {
+        "os_id": "debian",
+        "os_version_id": "13",
+        "kernel_release": "<uname -r e.g. 6.12.x>",
+        "incus_client_version": "7.0.2",
+        "incus_server_version": "7.0.2",
+        "garm_version": "v0.2.2",
+        "cgroup_fstype": "cgroup2fs",
+        "outer_fstype": "ext4",
+        "inner_fstype": "ext4",
+    }
+    return {
+        "evidence_class": EVIDENCE_OBSERVED,
+        "template_status": "UNFILLED_TEMPLATE",
+        "recorded_at": "<RFC3339 UTC timestamp when observed record was finalized>",
+        "topology": topo,
+        "environment": {
+            "git_sha": "<40-char lowercase hex git commit SHA>",
+            "binary_digests": {name: "<64-char lowercase hex sha256>" for name in REQUIRED_BINARIES},
+            "host_a_platform": dict(host_platform_tpl),
+            "host_b_platform": dict(host_platform_tpl),
+        },
+        "readiness_record": "<paste exact JSON output of `run_acceptance.py --mode preflight` with result=='ready'>",
+        "baseline": {
+            "observed_at": "<RFC3339 UTC>",
+            "activated": True,
+            "fenced": False,
+            "retirement_custody_ready": True,
+            "group_runners": 0,
+            "pool_a_runners": 0,
+            "pool_b_runners": 0,
+        },
+        "turnover": {
+            "a_active": {
+                "host": manifest.host_a.name,
+                "repository_id": manifest.host_a.repository_id,
+                "pool_id": manifest.host_a.pool_id,
+                "allocation_sha256": "<64-hex>",
+                "original_sha256": "<64-hex>",
+                "request_key": "<64-hex>",
+                "runner_id": 0,
+                "runner_name": "<original stock GARM runner name>",
+                "create_claim": "<64-hex>",
+                "start_claim": "<64-hex>",
+                "started_at": "<RFC3339 UTC>",
+                "create_count": 1,
+                "start_count": 1,
+                "pool_a_runners": 1,
+                "pool_b_runners": 0,
+                "group_runners": 1,
+            },
+            "b_waiting": {
+                "host": manifest.host_b.name,
+                "repository_id": manifest.host_b.repository_id,
+                "pool_id": manifest.host_b.pool_id,
+                "queued_at": "<RFC3339 UTC>",
+                "observed_waiting_at": "<RFC3339 UTC>",
+                "pool_b_runners": 0,
+                "group_runners": 1,
+                "host_b_create_count": 0,
+                "reason": "shared_group_cap_reached",
+            },
+            "a_job": {
+                "repository_numeric_id": 0,
+                "workflow_id": 0,
+                "run_id": 0,
+                "run_attempt": 1,
+                "job_id": 0,
+                "runner_id": 0,
+                "status": "completed",
+                "assigned_at": "<RFC3339 UTC>",
+                "completed_at": "<RFC3339 UTC>",
+            },
+            "a_intake_fence": {
+                "version": REQUIRED_INTAKE_FENCE_VERSION,
+                "broker_state": "settled",
+                "original_sha256": "<64-hex>",
+                "allocation_sha256": "<64-hex>",
+                "runner_id": 0,
+                "repository_numeric_id": 0,
+                "workflow_id": 0,
+                "run_id": 0,
+                "run_attempt": 1,
+                "job_id": 0,
+                "fence_id": "<64-hex>",
+                "local_settlement_sha256": "<64-hex>",
+                "accepted_assignment_count": 1,
+                "closed_at": "<RFC3339 UTC>",
+                "observed_at": "<RFC3339 UTC>",
+                "expires_at": "<RFC3339 UTC>",
+                "anchor_epoch": 2,
+                "anchor_checkpoint_sha256": "<64-hex>",
+            },
+            "a_process_retirement": {
+                "original_sha256": "<64-hex>",
+                "allocation_sha256": "<64-hex>",
+                "stop_claim": "<64-hex>",
+                "delete_claim": "<64-hex>",
+                "delete_operation": "<UUID>",
+                "delete_outcome": "succeeded",
+                "pid_namespace_ended": True,
+                "cgroup_removed": True,
+                "stop_count": 1,
+                "delete_count": 1,
+                "completed_at": "<RFC3339 UTC>",
+            },
+            "a_storage_retirement": {
+                "original_sha256": "<64-hex>",
+                "allocation_sha256": "<64-hex>",
+                "delete_claim": "<64-hex>",
+                "delete_operation": "<UUID>",
+                "loop_result": "loop_ctl_remove_succeeded",
+                "backing_result": "backing_unlinked_and_closed",
+                "physical_withdraw_count": 1,
+                "receipt_checkpoint_sha256": "<64-hex>",
+                "independent_custodian_checkpoint_sha256": "<64-hex>",
+                "completed_at": "<RFC3339 UTC>",
+            },
+            "a_release": {
+                "original_sha256": "<64-hex>",
+                "request_key": "<64-hex>",
+                "release_id": "<64-hex>",
+                "release_count": 1,
+                "released_at": "<RFC3339 UTC>",
+                "post_release_pool_a_runners": 0,
+                "post_release_group_runners": 0,
+            },
+            "b_started": {
+                "host": manifest.host_b.name,
+                "repository_id": manifest.host_b.repository_id,
+                "pool_id": manifest.host_b.pool_id,
+                "allocation_sha256": "<64-hex>",
+                "original_sha256": "<64-hex>",
+                "request_key": "<64-hex>",
+                "runner_id": 0,
+                "runner_name": "<original stock GARM runner name for B>",
+                "create_claim": "<64-hex>",
+                "start_claim": "<64-hex>",
+                "started_at": "<RFC3339 UTC>",
+                "create_count": 1,
+                "start_count": 1,
+                "pool_a_runners": 0,
+                "pool_b_runners": 1,
+                "group_runners": 1,
+            },
+        },
+        "failure_cases": {
+            "lost_ack": {
+                "injected_phase": "spend_ack",
+                "observed_at": "<RFC3339 UTC>",
+                "original_sha256": "<64-hex>",
+                "allocation_sha256": "<64-hex>",
+                "reconciled_via_readback": True,
+                "same_operation_id_preserved": True,
+                "unauthorized_physical_writes": 0,
+                "false_releases": 0,
+                "charge_preserved_while_ambiguous": True,
+                "final_release_count": 1,
+            },
+            "restart_restore": {
+                "observed_at": "<RFC3339 UTC>",
+                "original_sha256": "<64-hex>",
+                "allocation_sha256": "<64-hex>",
+                "restored_stale_writer_epoch": 1,
+                "current_fence_epoch": 2,
+                "rollback_rejected": True,
+                "second_physical_attempt_blocked": True,
+                "unauthorized_physical_writes": 0,
+                "false_releases": 0,
+                "charge_preserved_while_ambiguous": True,
+                "final_release_count": 1,
+            },
+        },
+    }
+
+
+def _is_bool(val: Any) -> bool:
+    return isinstance(val, bool)
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _eq_int(obj: dict[str, Any], key: str, expected: int) -> bool:
+    val = obj.get(key)
+    return _is_strict_int(val) and val == expected
+
+
+def _is_hex64(val: Any) -> bool:
+    return isinstance(val, str) and bool(_HEX64_RE.match(val))
+
+
+def _is_hex40(val: Any) -> bool:
+    return isinstance(val, str) and bool(_HEX40_RE.match(val))
+
+
+def _is_uuid(val: Any) -> bool:
+    return isinstance(val, str) and bool(_UUID_RE.match(val))
+
+
+def _parse_ts(val: Any) -> datetime.datetime | None:
+    if not isinstance(val, str) or not val.strip():
+        return None
+    s = val.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def verify_observed_outcome(
+    manifest: AcceptanceManifest,
+    evidence: Any,
+    *,
+    max_readiness_age_seconds: int = DEFAULT_MAX_READINESS_AGE_SECONDS,
+    now: datetime.datetime | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Strictly verify an observed disposable installed acceptance record."""
+    verified_at = (now or datetime.datetime.now(datetime.timezone.utc)).astimezone(datetime.timezone.utc)
+    failures: list[str] = []
+
+    def fail(msg: str) -> None:
+        failures.append(msg)
+
+    if not isinstance(evidence, dict):
+        fail("evidence must be a JSON object")
+        report = {
+            "evidence_class": EVIDENCE_VERIFICATION,
+            "observed_evidence_class": None,
+            "result": "failed",
+            "executed": False,
+            "passed": False,
+            "failures": failures,
+            "verified_at": verified_at.isoformat(),
+        }
+        return 1, report
+
+    obs_class = evidence.get("evidence_class")
+    template_status = evidence.get("template_status")
+    executed = obs_class == EVIDENCE_OBSERVED and template_status == "observed_complete"
+
+    if obs_class != EVIDENCE_OBSERVED:
+        fail(f"unsupported evidence_class {obs_class!r}; only {EVIDENCE_OBSERVED!r} counts as installed acceptance")
+    if template_status != "observed_complete":
+        fail(f"template_status must be 'observed_complete', got {template_status!r}")
+
+    recorded_at = _parse_ts(evidence.get("recorded_at"))
+    if recorded_at is None:
+        fail("recorded_at must be a valid timezone-aware RFC3339 timestamp")
+    elif (recorded_at - verified_at).total_seconds() > MAX_FUTURE_SKEW_SECONDS:
+        fail("recorded_at is in the future")
+
+    def check_not_future(label: str, ts: datetime.datetime | None) -> None:
+        if ts is not None and recorded_at is not None:
+            if (ts - recorded_at).total_seconds() > MAX_FUTURE_SKEW_SECONDS:
+                fail(f"{label} is after recorded_at")
+
+    # 1. Topology match
+    expected_topo = manifest_topology(manifest)
+    if evidence.get("topology") != expected_topo:
+        fail("topology does not match manifest (two distinct hosts, two distinct repos/pools, shared cap 1, warm idle 0)")
+
+    # 2. Environment & supported platform versions
+    env = evidence.get("environment")
+    if not isinstance(env, dict):
+        fail("missing environment object")
+    else:
+        if not _is_hex40(env.get("git_sha")):
+            fail("environment.git_sha must be a 40-char lowercase hex SHA")
+        digests = env.get("binary_digests")
+        if not isinstance(digests, dict):
+            fail("environment.binary_digests must be an object")
+        else:
+            for bname in REQUIRED_BINARIES:
+                if not _is_hex64(digests.get(bname)):
+                    fail(f"environment.binary_digests.{bname} must be a 64-char lowercase hex sha256")
+        for pkey in ("host_a_platform", "host_b_platform"):
+            plat = env.get(pkey)
+            if not isinstance(plat, dict):
+                fail(f"missing environment.{pkey}")
+                continue
+            if plat.get("os_id") != "debian" or plat.get("os_version_id") != "13":
+                fail(f"environment.{pkey} must be Debian 13")
+            krel = plat.get("kernel_release")
+            if not isinstance(krel, str) or not krel.startswith("6.12."):
+                fail(f"environment.{pkey}.kernel_release must be Linux 6.12.*")
+            if plat.get("incus_client_version") != "7.0.2" or plat.get("incus_server_version") != "7.0.2":
+                fail(f"environment.{pkey} must run stock Incus 7.0.2 client and server")
+            if plat.get("garm_version") != "v0.2.2":
+                fail(f"environment.{pkey}.garm_version must be stock GARM v0.2.2")
+            if plat.get("cgroup_fstype") != "cgroup2fs":
+                fail(f"environment.{pkey}.cgroup_fstype must be cgroup2fs")
+            if plat.get("outer_fstype") != "ext4" or plat.get("inner_fstype") != "ext4":
+                fail(f"environment.{pkey} must use ext4 outer and inner filesystems")
+
+    # 3. Embedded readiness record (must be ready, zero holds, matching topology, non-stale)
+    readiness = evidence.get("readiness_record")
+    readiness_ts: datetime.datetime | None = None
+    if not isinstance(readiness, dict):
+        fail("missing readiness_record object")
+    else:
+        if readiness.get("evidence_class") != EVIDENCE_READINESS:
+            fail(f"readiness_record.evidence_class must be {EVIDENCE_READINESS!r}")
+        if readiness.get("result") != "ready" or readiness.get("ready") is not True:
+            fail("readiness_record must have result=='ready' and ready==true")
+        if readiness.get("executed") is not False or readiness.get("passed") is not False:
+            fail("readiness_record must keep executed==false and passed==false")
+        holds = readiness.get("hold_reasons")
+        if not isinstance(holds, list) or len(holds) != 0:
+            fail("readiness_record has non-empty hold_reasons")
+        if readiness.get("topology") != expected_topo:
+            fail("readiness_record.topology does not match manifest")
+        readiness_ts = _parse_ts(readiness.get("recorded_at"))
+        if readiness_ts is None:
+            fail("readiness_record.recorded_at must be a valid RFC3339 timestamp")
+        check_not_future("readiness_record.recorded_at", readiness_ts)
+
+    # 4. Baseline status before turnover
+    baseline = evidence.get("baseline")
+    baseline_ts: datetime.datetime | None = None
+    if not isinstance(baseline, dict):
+        fail("missing baseline object")
+    else:
+        baseline_ts = _parse_ts(baseline.get("observed_at"))
+        if baseline_ts is None:
+            fail("baseline.observed_at must be a valid RFC3339 timestamp")
+        check_not_future("baseline.observed_at", baseline_ts)
+        if readiness_ts is not None and baseline_ts is not None:
+            age = (baseline_ts - readiness_ts).total_seconds()
+            if age < 0:
+                fail("baseline.observed_at precedes readiness_record.recorded_at")
+            elif age > max_readiness_age_seconds:
+                fail(f"readiness_record is stale ({int(age)}s > {max_readiness_age_seconds}s before baseline)")
+        if baseline.get("activated") is not True:
+            fail("baseline.activated must be true")
+        if baseline.get("fenced") is not False:
+            fail("baseline.fenced must be false")
+        if baseline.get("retirement_custody_ready") is not True:
+            fail("baseline.retirement_custody_ready must be true")
+        for cnt in ("group_runners", "pool_a_runners", "pool_b_runners"):
+            if not _is_strict_int(baseline.get(cnt)) or baseline.get(cnt) != 0:
+                fail(f"baseline.{cnt} must be 0")
+
+    # 5. Turnover causality, identity binding, intake settlement, original retirement, single release, B start
+    turnover = evidence.get("turnover")
+    if not isinstance(turnover, dict):
+        fail("missing turnover object")
+    else:
+        a_act = turnover.get("a_active")
+        b_wait = turnover.get("b_waiting")
+        a_job = turnover.get("a_job")
+        a_fence = turnover.get("a_intake_fence")
+        a_proc = turnover.get("a_process_retirement")
+        a_stor = turnover.get("a_storage_retirement")
+        a_rel = turnover.get("a_release")
+        b_start = turnover.get("b_started")
+
+        a_started_at: datetime.datetime | None = None
+        a_orig = ""
+        a_alloc = ""
+        a_req_key = ""
+        a_runner_id = 0
+        a_create_claim = ""
+        a_start_claim = ""
+
+        # 5a. A active and owns the only slot
+        if not isinstance(a_act, dict):
+            fail("missing turnover.a_active")
+        else:
+            if a_act.get("host") != manifest.host_a.name:
+                fail("turnover.a_active.host does not match manifest.host_a.name")
+            if a_act.get("repository_id") != manifest.host_a.repository_id:
+                fail("turnover.a_active.repository_id does not match manifest.host_a.repository_id")
+            if a_act.get("pool_id") != manifest.host_a.pool_id:
+                fail("turnover.a_active.pool_id does not match manifest.host_a.pool_id")
+            for f in ("allocation_sha256", "original_sha256", "request_key", "create_claim", "start_claim"):
+                if not _is_hex64(a_act.get(f)):
+                    fail(f"turnover.a_active.{f} must be a 64-char lowercase hex digest")
+            a_orig = str(a_act.get("original_sha256", ""))
+            a_alloc = str(a_act.get("allocation_sha256", ""))
+            a_req_key = str(a_act.get("request_key", ""))
+            a_create_claim = str(a_act.get("create_claim", ""))
+            a_start_claim = str(a_act.get("start_claim", ""))
+            if not _is_strict_int(a_act.get("runner_id")) or a_act["runner_id"] <= 0:
+                fail("turnover.a_active.runner_id must be a positive integer")
+            else:
+                a_runner_id = a_act["runner_id"]
+            if not isinstance(a_act.get("runner_name"), str) or not a_act["runner_name"].strip():
+                fail("turnover.a_active.runner_name must be non-empty")
+            if not _eq_int(a_act, "create_count", 1) or not _eq_int(a_act, "start_count", 1):
+                fail("turnover.a_active must record create_count==1 and start_count==1")
+            if not _eq_int(a_act, "pool_a_runners", 1) or not _eq_int(a_act, "pool_b_runners", 0) or not _eq_int(a_act, "group_runners", 1):
+                fail("turnover.a_active must show pool_a_runners==1, pool_b_runners==0, group_runners==1")
+            a_started_at = _parse_ts(a_act.get("started_at"))
+            if a_started_at is None:
+                fail("turnover.a_active.started_at must be a valid RFC3339 timestamp")
+            check_not_future("turnover.a_active.started_at", a_started_at)
+            if baseline_ts is not None and a_started_at is not None and a_started_at < baseline_ts:
+                fail("turnover.a_active.started_at precedes baseline.observed_at")
+
+        # 5b. B waiting while A owns the slot
+        b_wait_ts: datetime.datetime | None = None
+        if not isinstance(b_wait, dict):
+            fail("missing turnover.b_waiting")
+        else:
+            if b_wait.get("host") != manifest.host_b.name:
+                fail("turnover.b_waiting.host does not match manifest.host_b.name")
+            if b_wait.get("repository_id") != manifest.host_b.repository_id:
+                fail("turnover.b_waiting.repository_id does not match manifest.host_b.repository_id")
+            if b_wait.get("pool_id") != manifest.host_b.pool_id:
+                fail("turnover.b_waiting.pool_id does not match manifest.host_b.pool_id")
+            if not _eq_int(b_wait, "pool_b_runners", 0) or not _eq_int(b_wait, "group_runners", 1) or not _eq_int(b_wait, "host_b_create_count", 0):
+                fail("turnover.b_waiting must show pool_b_runners==0, group_runners==1, host_b_create_count==0")
+            if not isinstance(b_wait.get("reason"), str) or not b_wait["reason"].strip():
+                fail("turnover.b_waiting.reason must be non-empty")
+            b_queued_at = _parse_ts(b_wait.get("queued_at"))
+            b_wait_ts = _parse_ts(b_wait.get("observed_waiting_at"))
+            if b_queued_at is None or b_wait_ts is None:
+                fail("turnover.b_waiting timestamps must be valid RFC3339")
+            check_not_future("turnover.b_waiting.observed_waiting_at", b_wait_ts)
+            if b_queued_at is not None and b_wait_ts is not None and b_wait_ts < b_queued_at:
+                fail("turnover.b_waiting.observed_waiting_at precedes queued_at")
+            if a_started_at is not None and b_wait_ts is not None and b_wait_ts < a_started_at:
+                fail("turnover.b_waiting.observed_waiting_at precedes a_active.started_at")
+
+        # 5c. A actual GitHub job assignment & completion (post-START)
+        a_job_completed_at: datetime.datetime | None = None
+        if not isinstance(a_job, dict):
+            fail("missing turnover.a_job")
+        else:
+            for numf in ("repository_numeric_id", "workflow_id", "run_id", "run_attempt", "job_id", "runner_id"):
+                if not _is_strict_int(a_job.get(numf)) or a_job[numf] <= 0:
+                    fail(f"turnover.a_job.{numf} must be a positive integer")
+            if a_runner_id and a_job.get("runner_id") != a_runner_id:
+                fail("turnover.a_job.runner_id does not match a_active.runner_id")
+            if a_job.get("status") != "completed":
+                fail("turnover.a_job.status must be 'completed'")
+            assigned_at = _parse_ts(a_job.get("assigned_at"))
+            a_job_completed_at = _parse_ts(a_job.get("completed_at"))
+            if assigned_at is None or a_job_completed_at is None:
+                fail("turnover.a_job timestamps must be valid RFC3339")
+            check_not_future("turnover.a_job.completed_at", a_job_completed_at)
+            if a_started_at is not None and assigned_at is not None and assigned_at < a_started_at:
+                fail("turnover.a_job.assigned_at precedes a_active.started_at (job assignment must occur after START)")
+            if assigned_at is not None and a_job_completed_at is not None and a_job_completed_at < assigned_at:
+                fail("turnover.a_job.completed_at precedes assigned_at")
+
+        # 5d. A enforced intake closure & settlement fence
+        a_fence_closed_at: datetime.datetime | None = None
+        if not isinstance(a_fence, dict):
+            fail("missing turnover.a_intake_fence")
+        else:
+            if a_fence.get("version") != REQUIRED_INTAKE_FENCE_VERSION:
+                fail(f"turnover.a_intake_fence.version must be {REQUIRED_INTAKE_FENCE_VERSION!r}")
+            if a_fence.get("broker_state") != "settled":
+                fail("turnover.a_intake_fence.broker_state must be 'settled'")
+            if not _eq_int(a_fence, "accepted_assignment_count", 1):
+                fail("turnover.a_intake_fence.accepted_assignment_count must be 1")
+            if a_orig and a_fence.get("original_sha256") != a_orig:
+                fail("turnover.a_intake_fence.original_sha256 does not match a_active.original_sha256")
+            if a_alloc and a_fence.get("allocation_sha256") != a_alloc:
+                fail("turnover.a_intake_fence.allocation_sha256 does not match a_active.allocation_sha256")
+            if a_runner_id and a_fence.get("runner_id") != a_runner_id:
+                fail("turnover.a_intake_fence.runner_id does not match a_active.runner_id")
+            if isinstance(a_job, dict):
+                for jf in ("repository_numeric_id", "workflow_id", "run_id", "run_attempt", "job_id"):
+                    if a_fence.get(jf) != a_job.get(jf):
+                        fail(f"turnover.a_intake_fence.{jf} does not match turnover.a_job.{jf}")
+            for hf in ("fence_id", "local_settlement_sha256", "anchor_checkpoint_sha256"):
+                if not _is_hex64(a_fence.get(hf)):
+                    fail(f"turnover.a_intake_fence.{hf} must be a 64-char lowercase hex digest")
+            if not _is_strict_int(a_fence.get("anchor_epoch")) or a_fence["anchor_epoch"] < 2:
+                fail("turnover.a_intake_fence.anchor_epoch must be >= 2 (settled anchor advancement)")
+            a_fence_closed_at = _parse_ts(a_fence.get("closed_at"))
+            f_obs = _parse_ts(a_fence.get("observed_at"))
+            f_exp = _parse_ts(a_fence.get("expires_at"))
+            if a_fence_closed_at is None or f_obs is None or f_exp is None:
+                fail("turnover.a_intake_fence timestamps must be valid RFC3339")
+            check_not_future("turnover.a_intake_fence.observed_at", f_obs)
+            if a_job_completed_at is not None and a_fence_closed_at is not None and a_fence_closed_at < a_job_completed_at:
+                fail("turnover.a_intake_fence.closed_at precedes a_job.completed_at")
+            if a_fence_closed_at is not None and f_obs is not None and f_obs < a_fence_closed_at:
+                fail("turnover.a_intake_fence.observed_at precedes closed_at")
+            if f_obs is not None and f_exp is not None:
+                life = (f_exp - f_obs).total_seconds()
+                if life <= 0 or life > MAX_INTAKE_FENCE_LIFETIME_SECONDS:
+                    fail(f"turnover.a_intake_fence validity window must be in (0, {MAX_INTAKE_FENCE_LIFETIME_SECONDS}]s")
+
+        # 5e. A original process retirement
+        a_proc_completed_at: datetime.datetime | None = None
+        a_del_claim = ""
+        a_del_op = ""
+        if not isinstance(a_proc, dict):
+            fail("missing turnover.a_process_retirement")
+        else:
+            if a_orig and a_proc.get("original_sha256") != a_orig:
+                fail("turnover.a_process_retirement.original_sha256 does not match a_active.original_sha256")
+            if a_alloc and a_proc.get("allocation_sha256") != a_alloc:
+                fail("turnover.a_process_retirement.allocation_sha256 does not match a_active.allocation_sha256")
+            if not _is_hex64(a_proc.get("stop_claim")) or not _is_hex64(a_proc.get("delete_claim")):
+                fail("turnover.a_process_retirement stop_claim and delete_claim must be 64-char hex digests")
+            if not _is_uuid(a_proc.get("delete_operation")):
+                fail("turnover.a_process_retirement.delete_operation must be a UUID")
+            a_del_claim = str(a_proc.get("delete_claim", ""))
+            a_del_op = str(a_proc.get("delete_operation", ""))
+            if a_proc.get("delete_outcome") != "succeeded":
+                fail("turnover.a_process_retirement.delete_outcome must be 'succeeded'")
+            if a_proc.get("pid_namespace_ended") is not True or a_proc.get("cgroup_removed") is not True:
+                fail("turnover.a_process_retirement must prove pid_namespace_ended==true and cgroup_removed==true")
+            if not _eq_int(a_proc, "stop_count", 1) or not _eq_int(a_proc, "delete_count", 1):
+                fail("turnover.a_process_retirement must record stop_count==1 and delete_count==1")
+            a_proc_completed_at = _parse_ts(a_proc.get("completed_at"))
+            if a_proc_completed_at is None:
+                fail("turnover.a_process_retirement.completed_at must be a valid RFC3339 timestamp")
+            check_not_future("turnover.a_process_retirement.completed_at", a_proc_completed_at)
+            if a_fence_closed_at is not None and a_proc_completed_at is not None and a_proc_completed_at < a_fence_closed_at:
+                fail("turnover.a_process_retirement.completed_at precedes intake fence closure")
+
+        # 5f. A original storage retirement
+        a_stor_completed_at: datetime.datetime | None = None
+        if not isinstance(a_stor, dict):
+            fail("missing turnover.a_storage_retirement")
+        else:
+            if a_orig and a_stor.get("original_sha256") != a_orig:
+                fail("turnover.a_storage_retirement.original_sha256 does not match a_active.original_sha256")
+            if a_alloc and a_stor.get("allocation_sha256") != a_alloc:
+                fail("turnover.a_storage_retirement.allocation_sha256 does not match a_active.allocation_sha256")
+            if a_del_claim and a_stor.get("delete_claim") != a_del_claim:
+                fail("turnover.a_storage_retirement.delete_claim does not match process retirement delete_claim")
+            if a_del_op and a_stor.get("delete_operation") != a_del_op:
+                fail("turnover.a_storage_retirement.delete_operation does not match process retirement delete_operation")
+            if a_stor.get("loop_result") != "loop_ctl_remove_succeeded":
+                fail("turnover.a_storage_retirement.loop_result must be 'loop_ctl_remove_succeeded'")
+            if a_stor.get("backing_result") != "backing_unlinked_and_closed":
+                fail("turnover.a_storage_retirement.backing_result must be 'backing_unlinked_and_closed'")
+            if not _eq_int(a_stor, "physical_withdraw_count", 1):
+                fail("turnover.a_storage_retirement.physical_withdraw_count must be 1")
+            rcpt_cp = a_stor.get("receipt_checkpoint_sha256")
+            ind_cp = a_stor.get("independent_custodian_checkpoint_sha256")
+            if not _is_hex64(rcpt_cp) or not _is_hex64(ind_cp):
+                fail("turnover.a_storage_retirement checkpoint digests must be 64-char hex")
+            elif rcpt_cp != ind_cp:
+                fail("turnover.a_storage_retirement receipt checkpoint does not match independent custodian checkpoint")
+            a_stor_completed_at = _parse_ts(a_stor.get("completed_at"))
+            if a_stor_completed_at is None:
+                fail("turnover.a_storage_retirement.completed_at must be a valid RFC3339 timestamp")
+            check_not_future("turnover.a_storage_retirement.completed_at", a_stor_completed_at)
+            if a_fence_closed_at is not None and a_stor_completed_at is not None and a_stor_completed_at < a_fence_closed_at:
+                fail("turnover.a_storage_retirement.completed_at precedes intake fence closure")
+
+        # 5g. Exactly one atomic release after both process & storage retirement
+        a_released_at: datetime.datetime | None = None
+        if not isinstance(a_rel, dict):
+            fail("missing turnover.a_release")
+        else:
+            if a_orig and a_rel.get("original_sha256") != a_orig:
+                fail("turnover.a_release.original_sha256 does not match a_active.original_sha256")
+            if a_req_key and a_rel.get("request_key") != a_req_key:
+                fail("turnover.a_release.request_key does not match a_active.request_key")
+            if not _is_hex64(a_rel.get("release_id")):
+                fail("turnover.a_release.release_id must be a 64-char hex digest")
+            if not _eq_int(a_rel, "release_count", 1):
+                fail("turnover.a_release.release_count must be exactly 1")
+            if not _eq_int(a_rel, "post_release_pool_a_runners", 0) or not _eq_int(a_rel, "post_release_group_runners", 0):
+                fail("turnover.a_release must leave post_release_pool_a_runners==0 and post_release_group_runners==0")
+            a_released_at = _parse_ts(a_rel.get("released_at"))
+            if a_released_at is None:
+                fail("turnover.a_release.released_at must be a valid RFC3339 timestamp")
+            check_not_future("turnover.a_release.released_at", a_released_at)
+            if a_proc_completed_at is not None and a_released_at is not None and a_released_at < a_proc_completed_at:
+                fail("turnover.a_release.released_at precedes process retirement completion")
+            if a_stor_completed_at is not None and a_released_at is not None and a_released_at < a_stor_completed_at:
+                fail("turnover.a_release.released_at precedes storage retirement completion")
+            if b_wait_ts is not None and a_released_at is not None and b_wait_ts > a_released_at:
+                fail("turnover.b_waiting.observed_waiting_at is after a_release.released_at")
+
+        # 5h. B starts strictly AFTER A's atomic release with distinct incarnation
+        if not isinstance(b_start, dict):
+            fail("missing turnover.b_started")
+        else:
+            if b_start.get("host") != manifest.host_b.name:
+                fail("turnover.b_started.host does not match manifest.host_b.name")
+            if b_start.get("repository_id") != manifest.host_b.repository_id:
+                fail("turnover.b_started.repository_id does not match manifest.host_b.repository_id")
+            if b_start.get("pool_id") != manifest.host_b.pool_id:
+                fail("turnover.b_started.pool_id does not match manifest.host_b.pool_id")
+            for f in ("allocation_sha256", "original_sha256", "request_key", "create_claim", "start_claim"):
+                if not _is_hex64(b_start.get(f)):
+                    fail(f"turnover.b_started.{f} must be a 64-char lowercase hex digest")
+            if a_alloc and b_start.get("allocation_sha256") == a_alloc:
+                fail("turnover.b_started reused A's allocation_sha256")
+            if a_orig and b_start.get("original_sha256") == a_orig:
+                fail("turnover.b_started reused A's original_sha256")
+            if a_req_key and b_start.get("request_key") == a_req_key:
+                fail("turnover.b_started reused A's request_key")
+            if a_create_claim and b_start.get("create_claim") == a_create_claim:
+                fail("turnover.b_started reused A's create_claim")
+            if a_start_claim and b_start.get("start_claim") == a_start_claim:
+                fail("turnover.b_started reused A's start_claim")
+            if not _is_strict_int(b_start.get("runner_id")) or b_start["runner_id"] <= 0:
+                fail("turnover.b_started.runner_id must be a positive integer")
+            elif a_runner_id and b_start["runner_id"] == a_runner_id:
+                fail("turnover.b_started reused A's numeric runner_id")
+            if not isinstance(b_start.get("runner_name"), str) or not b_start["runner_name"].strip():
+                fail("turnover.b_started.runner_name must be non-empty")
+            if not _eq_int(b_start, "create_count", 1) or not _eq_int(b_start, "start_count", 1):
+                fail("turnover.b_started must record create_count==1 and start_count==1")
+            if not _eq_int(b_start, "pool_a_runners", 0) or not _eq_int(b_start, "pool_b_runners", 1) or not _eq_int(b_start, "group_runners", 1):
+                fail("turnover.b_started must show pool_a_runners==0, pool_b_runners==1, group_runners==1")
+            b_started_at = _parse_ts(b_start.get("started_at"))
+            if b_started_at is None:
+                fail("turnover.b_started.started_at must be a valid RFC3339 timestamp")
+            check_not_future("turnover.b_started.started_at", b_started_at)
+            if a_released_at is not None and b_started_at is not None and b_started_at < a_released_at:
+                fail("turnover.b_started.started_at precedes a_release.released_at (B started before A released)")
+
+    # 6. Required failure-injection evidence (lost_ack + restart_restore) and any optional cases
+    fc = evidence.get("failure_cases")
+    if not isinstance(fc, dict):
+        fail("missing failure_cases object")
+    else:
+        for unknown in sorted(set(fc.keys()) - set(ALL_FAILURE_SCENARIOS)):
+            fail(f"unsupported failure_cases scenario: {unknown!r}")
+
+        # 6a. lost_ack (mandatory)
+        la = fc.get("lost_ack")
+        if not isinstance(la, dict):
+            fail("missing mandatory failure_cases.lost_ack")
+        else:
+            if not isinstance(la.get("injected_phase"), str) or not la["injected_phase"].strip():
+                fail("failure_cases.lost_ack.injected_phase must be non-empty")
+            ts = _parse_ts(la.get("observed_at"))
+            if ts is None:
+                fail("failure_cases.lost_ack.observed_at must be a valid RFC3339 timestamp")
+            check_not_future("failure_cases.lost_ack.observed_at", ts)
+            if not _is_hex64(la.get("original_sha256")) or not _is_hex64(la.get("allocation_sha256")):
+                fail("failure_cases.lost_ack digests must be 64-char hex")
+            if la.get("reconciled_via_readback") is not True:
+                fail("failure_cases.lost_ack.reconciled_via_readback must be true")
+            if la.get("same_operation_id_preserved") is not True:
+                fail("failure_cases.lost_ack.same_operation_id_preserved must be true")
+            if not _eq_int(la, "unauthorized_physical_writes", 0):
+                fail("failure_cases.lost_ack.unauthorized_physical_writes must be 0")
+            if not _eq_int(la, "false_releases", 0):
+                fail("failure_cases.lost_ack.false_releases must be 0")
+            if la.get("charge_preserved_while_ambiguous") is not True:
+                fail("failure_cases.lost_ack.charge_preserved_while_ambiguous must be true")
+            if not _is_strict_int(la.get("final_release_count")) or la["final_release_count"] not in (0, 1):
+                fail("failure_cases.lost_ack.final_release_count must be 0 or 1")
+
+        # 6b. restart_restore (mandatory)
+        rr = fc.get("restart_restore")
+        if not isinstance(rr, dict):
+            fail("missing mandatory failure_cases.restart_restore")
+        else:
+            ts = _parse_ts(rr.get("observed_at"))
+            if ts is None:
+                fail("failure_cases.restart_restore.observed_at must be a valid RFC3339 timestamp")
+            check_not_future("failure_cases.restart_restore.observed_at", ts)
+            if not _is_hex64(rr.get("original_sha256")) or not _is_hex64(rr.get("allocation_sha256")):
+                fail("failure_cases.restart_restore digests must be 64-char hex")
+            stale_ep = rr.get("restored_stale_writer_epoch")
+            curr_ep = rr.get("current_fence_epoch")
+            if not _is_strict_int(stale_ep) or stale_ep < 1 or not _is_strict_int(curr_ep) or curr_ep <= stale_ep:
+                fail("failure_cases.restart_restore must prove current_fence_epoch > restored_stale_writer_epoch >= 1")
+            if rr.get("rollback_rejected") is not True:
+                fail("failure_cases.restart_restore.rollback_rejected must be true")
+            if rr.get("second_physical_attempt_blocked") is not True:
+                fail("failure_cases.restart_restore.second_physical_attempt_blocked must be true")
+            if not _eq_int(rr, "unauthorized_physical_writes", 0):
+                fail("failure_cases.restart_restore.unauthorized_physical_writes must be 0")
+            if not _eq_int(rr, "false_releases", 0):
+                fail("failure_cases.restart_restore.false_releases must be 0")
+            if rr.get("charge_preserved_while_ambiguous") is not True:
+                fail("failure_cases.restart_restore.charge_preserved_while_ambiguous must be true")
+            if not _is_strict_int(rr.get("final_release_count")) or rr["final_release_count"] not in (0, 1):
+                fail("failure_cases.restart_restore.final_release_count must be 0 or 1")
+
+        # 6c. Any optional failure cases included must also prove strict invariants
+        for opt_name in OPTIONAL_FAILURE_SCENARIOS:
+            if opt_name not in fc:
+                continue
+            item = fc[opt_name]
+            if not isinstance(item, dict):
+                fail(f"failure_cases.{opt_name} must be an object")
+                continue
+            ts = _parse_ts(item.get("observed_at"))
+            if ts is None:
+                fail(f"failure_cases.{opt_name}.observed_at must be a valid RFC3339 timestamp")
+            check_not_future(f"failure_cases.{opt_name}.observed_at", ts)
+            if not _eq_int(item, "unauthorized_physical_writes", 0):
+                fail(f"failure_cases.{opt_name}.unauthorized_physical_writes must be 0")
+            if not _eq_int(item, "false_releases", 0):
+                fail(f"failure_cases.{opt_name}.false_releases must be 0")
+            if item.get("charge_preserved") is not True:
+                fail(f"failure_cases.{opt_name}.charge_preserved must be true")
+            if item.get("passed") is not True:
+                fail(f"failure_cases.{opt_name}.passed must be true")
+
+    passed = len(failures) == 0
+    report = {
+        "evidence_class": EVIDENCE_VERIFICATION,
+        "observed_evidence_class": obs_class,
+        "result": "passed" if passed else "failed",
+        "executed": executed,
+        "passed": passed,
+        "failures": failures,
+        "verified_at": verified_at.isoformat(),
+    }
+    return (0 if passed else 1), report
 
 
 def main(argv: list[str] | None = None, runner: Runner = default_runner) -> int:
     parser = argparse.ArgumentParser(description="Guarded Incus dir disposable installed acceptance entry point")
     parser.add_argument("--manifest", required=True, help="Path to two-host, two-repo cap-1 acceptance manifest JSON")
-    parser.add_argument("--mode", choices=("preflight", "turnover"), default="preflight")
-    parser.add_argument("--scenario", choices=FAILURE_SCENARIOS, default="happy_two_repo_cap_one")
     parser.add_argument(
-        "--allow-disposable-installed-write",
-        action="store_true",
-        help="Explicit opt-in required for turnover mode on disposable test hosts only",
+        "--mode",
+        choices=("preflight", "init-outcome-template", "verify-outcome"),
+        default="preflight",
+        help="Read-only preflight readiness, generate observed-outcome template, or strictly verify observed runtime evidence",
     )
-    parser.add_argument("--output", help="Optional path to write canonical JSON evidence report")
+    parser.add_argument("--evidence", help="Path to observed-outcome JSON (required for --mode verify-outcome)")
+    parser.add_argument(
+        "--max-readiness-age-seconds",
+        type=int,
+        default=DEFAULT_MAX_READINESS_AGE_SECONDS,
+        help="Maximum allowed age in seconds between readiness_record and baseline.observed_at",
+    )
+    parser.add_argument("--output", help="Optional path to write canonical JSON output")
     args = parser.parse_args(argv)
 
     manifest = load_manifest(args.manifest)
     if args.mode == "preflight":
         report = run_preflight(manifest, runner)
-        rc = 0 if report["ready_for_disposable_turnover"] else 1
+        rc = 0 if report["result"] == "ready" else 1
+    elif args.mode == "init-outcome-template":
+        report = build_outcome_template(manifest)
+        rc = 0
     else:
-        rc, report = verify_turnover_gate(manifest, args.allow_disposable_installed_write, args.scenario, runner)
+        if not args.evidence:
+            parser.error("--evidence is required for --mode verify-outcome")
+        raw = json.loads(pathlib.Path(args.evidence).read_text(encoding="utf-8"))
+        rc, report = verify_observed_outcome(
+            manifest,
+            raw,
+            max_readiness_age_seconds=args.max_readiness_age_seconds,
+        )
 
     encoded = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.output:

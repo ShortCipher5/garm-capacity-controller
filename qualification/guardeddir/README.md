@@ -6,37 +6,51 @@ Entry point for CJ to qualify guarded shared autoscaling on **two distinct dispo
 
 | Evidence Class | Source | What It Proves |
 | --- | --- | --- |
-| `mock_unit_test` | `qualification/guardeddir/test_acceptance.py` | Acceptance driver validation & fail-closed gating only |
-| `local_go_race_test` | `go test -race` (`internal/dircustody`, `internal/dirfence`, `internal/dirintake`, `internal/tier1writer`, `cmd/capacity-*`) | In-process/loopback mTLS protocol, rollback resistance, intake conflict, platform parsers, and atomic release invariants |
-| `disposable_installed_preflight` | `run_acceptance.py --mode preflight` on Debian 13 / Linux 6.12 / Incus 7.0.2 / GARM v0.2.2 | Read-only live host verification of ext4/loop mounts, AppArmor + BPF cgroup confinement, independent fence, custodian, and writer status |
-| `disposable_installed_turnover` | `run_acceptance.py --mode turnover --allow-disposable-installed-write` on commissioned disposable hosts | Real two-repo cap-1 turnover and failure-injection matrix on real hardware/VMs |
+| `mock_unit_test` | `qualification/guardeddir/test_acceptance.py` | Readiness runner & outcome verifier validation only (**never counts as installed acceptance**) |
+| `local_go_race_test` | `go test -race` (`internal/dircustody`, `internal/dirfence`, `internal/dirintake`, `internal/demandobserver`, `internal/tier1writer`, `cmd/capacity-*`) | In-process/loopback mTLS protocol, intake-broker concurrent-assignment sealing, rollback resistance, platform parsers, and atomic release invariants |
+| `disposable_installed_readiness` | `run_acceptance.py --mode preflight` on Debian 13 / Linux 6.12 / Incus 7.0.2 / GARM v0.2.2 | Read-only live host readiness (`result: "ready" | "held"`, **always `executed: false`, `passed: false`**) across ext4/loop mounts, AppArmor + BPF cgroup confinement, independent fence, custodian, intake broker, and writer status |
+| `disposable_installed_observed` -> `disposable_installed_outcome_verification` | `run_acceptance.py --mode verify-outcome --evidence <observed.json>` | Strict verification of real observed two-repo cap-1 turnover and `lost_ack` + `restart_restore` failure-injection runtime evidence |
 
 ## Prerequisites (CJ Owned)
 
 1. Provision two disposable Debian 13 / Linux 6.12 hosts with stock Incus 7.0.2 and local ext4 filesystems, plus stock GARM v0.2.2.
 2. Manually register both private test repositories and their dedicated test pools through stock GARM v0.2.2 (keep repo registration and removal manual).
 3. Commission the host platform boundary (`deploy/guarded-dir/`): AppArmor profile in `enforce` mode, pinned `BPF_PROG_TYPE_CGROUP_DEVICE` filter via `nativedevice.InstallDirDaemonFilter`, independent `capacity-dir-fence` (separate device/restore domain), independent `capacity-retirement-custodian`, and `capacity-dir-custodian`.
-4. **Upstream intake-closure gate**: Because stock GitHub Actions REST APIs and stock GARM v0.2.2 cannot supply an atomic runner-intake-closure + accepted-work settlement fence, `enforced_runner_intake_closure` remains held unless an independently commissioned intake-closure authority (`internal/dirintake`) is configured.
+4. **Runner intake-closure authority (`capacity-dir-intake-broker`)**: Commission the host-side mediating intake broker (`cmd/capacity-dir-intake-broker/README.md`) together with exclusive mediated guest egress (no direct guest TCP 443 to GitHub, reviewed guest image/egress proxy routing, and egress allowlisting for the same-UID `.credentials_rsaparams` boundary). Without it, `enforced_runner_intake_closure` stays held and destructive `STOP`/`DELETE` remain blocked.
 
-## Running Preflight (Default, Read-Only)
-
-```sh
-python3 qualification/guardeddir/run_acceptance.py --manifest /etc/garm-dir/acceptance-manifest.json
-```
-
-## Running Disposable Turnover (Explicit Opt-In)
+## Step 1 — Read-Only Readiness (`--mode preflight`)
 
 ```sh
 python3 qualification/guardeddir/run_acceptance.py \
   --manifest /etc/garm-dir/acceptance-manifest.json \
-  --mode turnover \
-  --scenario happy_two_repo_cap_one \
-  --allow-disposable-installed-write \
-  --output /var/lib/garm-dir-acceptance/report.json
+  --mode preflight \
+  --output /var/lib/garm-dir-acceptance/readiness.json
 ```
 
-Supported `--scenario` values:
-`happy_two_repo_cap_one`, `lost_ack`, `restart_restore`, `stale_witness`, `delayed_assignment`, `revoked_authority`, `competing_storage`, `same_name_replacement`, `headroom_pressure`, `replay_foreign`.
+Expect `evidence_class == "disposable_installed_readiness"`, `result == "ready"`, `hold_reasons == []`, `executed == false`, `passed == false`. A preflight-only run never reports `executed` or `passed`.
+
+## Step 2 — Initialize Observed-Outcome Template (`--mode init-outcome-template`)
+
+```sh
+python3 qualification/guardeddir/run_acceptance.py \
+  --manifest /etc/garm-dir/acceptance-manifest.json \
+  --mode init-outcome-template \
+  --output /var/lib/garm-dir-acceptance/observed-template.json
+```
+
+Fill every field in the generated JSON from real verified runtime outputs (embed `readiness.json`, record environment digests/versions, baseline status, A active -> B waiting -> A job completion -> A settled intake fence -> A original process & storage retirement -> single atomic release -> B started afterward, plus `lost_ack` and `restart_restore` observed failure injections), and set `"template_status": "observed_complete"`.
+
+## Step 3 — Strictly Verify Observed Installed Outcome (`--mode verify-outcome`)
+
+```sh
+python3 qualification/guardeddir/run_acceptance.py \
+  --manifest /etc/garm-dir/acceptance-manifest.json \
+  --mode verify-outcome \
+  --evidence /var/lib/garm-dir-acceptance/observed.json \
+  --output /var/lib/garm-dir-acceptance/verification.json
+```
+
+`verify-outcome` rejects mock/local-test evidence classes, unfilled templates, stale readiness or fence proofs, unsupported host/Incus/GARM versions, missing `lost_ack` or `restart_restore` evidence, out-of-order timestamps (e.g. B starting before A releases, job assigned before START, retirement before intake closure), mismatched IDs/checkpoints, double releases, or any unauthorized physical write.
 
 ## Operator Rollback
 
