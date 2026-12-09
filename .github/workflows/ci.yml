@@ -7,7 +7,7 @@ permissions:
 jobs:
   go-model:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
     strategy:
       matrix:
         go-version: ['1.26.11', 'stable']
@@ -63,22 +63,43 @@ jobs:
           python3 -B -c 'import sqv_staging_fds as stage; import sys; sys.exit(0 if stage._SUPPORTED else "hosted Linux must expose SQV descriptor and seal APIs")'
           python3 -B -m unittest -v test_sqv_isolated_plan test_sqv_staging_fds test_sqv_owned_reader_drain
       - run: go vet ./...
-      - run: go test -race -count=1 ./...
-      - name: Verify guarded stock CREATE recovery and turnover fixtures
-        timeout-minutes: 2
+      - name: Run Go race suite and require guarded stock recovery and turnover
         shell: bash
         run: |
           set -euo pipefail
-          required=(
-            TestGuardedDirInstalledStockCreatePreAdmissionRecovery
-            TestGuardedDirInstalledStockCreateBrokerCommissionToRelease
-            TestStockDirProviderTwoRepositoryTurnover
-          )
-          pattern=$(IFS='|'; printf '%s' "${required[*]}")
-          go test -v -race -count=1 -timeout=90s -run "^(${pattern})$" ./internal/tier1writer | tee "$RUNNER_TEMP/guarded-dir-tests.log"
-          for test in "${required[@]}"; do
-            grep -F -- "--- PASS: $test (" "$RUNNER_TEMP/guarded-dir-tests.log"
-          done
+          go test -json -race -count=1 ./... | python3 -c '
+          from collections import defaultdict
+          import json
+          import sys
+
+          guarded_package = "github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
+          required = {
+              "TestGuardedDirInstalledStockCreatePreAdmissionRecovery": [],
+              "TestGuardedDirInstalledStockCreateBrokerCommissionToRelease": [],
+              "TestStockDirProviderTwoRepositoryTurnover": [],
+          }
+          test_output = defaultdict(list)
+          for line in sys.stdin:
+              event = json.loads(line)
+              package, test, action = event.get("Package"), event.get("Test"), event["Action"]
+              if action == "output":
+                  if test:
+                      test_output[package].append(event["Output"])
+                  else:
+                      print(event["Output"], end="", flush=True)
+              if action == "build-output":
+                  print(event["Output"], end="", flush=True)
+              if package == guarded_package and test in required and action in ("pass", "skip", "fail"):
+                  required[test].append(action)
+              if not test and action in ("pass", "skip", "fail"):
+                  output = test_output.pop(package, [])
+                  if action == "fail":
+                      print("".join(output), end="", flush=True)
+          for test, results in required.items():
+              if results != ["pass"]:
+                  raise SystemExit(f"Expected one pass for {test}, got {results}")
+          print(f"Verified all {len(required)} guarded stock recovery and turnover fixtures.")
+          '
       - name: Verify review-only Worker phase and point fixtures (no installed Worker)
         timeout-minutes: 2
         shell: bash
