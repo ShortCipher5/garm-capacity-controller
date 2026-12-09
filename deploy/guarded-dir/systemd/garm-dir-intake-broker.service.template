@@ -1,0 +1,26 @@
+# Static, default-off unit for capacity-dir-intake-broker.
+# Runs with zero access to Incus sockets, loop devices, backing images, or the
+# writer SQLite ledger. Requires exclusive mediated guest egress to be enforced
+# by host nftables/nativeegress before setting mediated_egress_enforced=true.
+[Unit]
+Description=GARM capacity guarded-dir mediating runner intake broker (experimental, default-off)
+StopWhenUnneeded=no
+
+[Service]
+Type=exec
+User=root
+Group=root
+UMask=0077
+ExecStart=/usr/libexec/garm-capacity/capacity-dir-intake-broker serve --allow-experimental-dir-intake-broker /etc/garm-dir-intake-broker/broker.json
+Restart=no
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+DevicePolicy=strict
+InaccessiblePaths=/var/lib/garm-dir-custody/backing
+ReadOnlyPaths=/var/lib/garm-dir-custody/mounts
+ReadWritePaths=/var/lib/garm-dir-intake-broker
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+StandardOutput=journal
+StandardError=journal

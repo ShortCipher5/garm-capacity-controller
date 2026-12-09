@@ -1,0 +1,54 @@
+{
+  "enable_intake_broker": false,
+  "mediated_egress_enforced": false,
+  "authority_listen": "127.0.0.1:9447",
+  "proxy_listen": "127.0.0.1:9448",
+  "state_directory": "/var/lib/garm-dir-intake-broker/state",
+  "anchor_journal": "/var/lib/garm-dir-intake-broker/anchor/intake.db",
+  "anchor_binding": {
+    "authority": "<64-HEX-INTAKE-AUTHORITY>",
+    "scope": "<64-HEX-INTAKE-SCOPE>",
+    "lineage": "<64-HEX-INTAKE-LINEAGE>"
+  },
+  "pinned_head": {
+    "epoch": 1,
+    "checkpoint_sha256": "<64-HEX-INTAKE-GENESIS>"
+  },
+  "enrollment": {
+    "allocation": {
+      "version": "garm-native-dir-staged-allocation/v2",
+      "storage_backend": "dir",
+      "allocation_id": "<64-HEX-ALLOCATION-ID>",
+      "request_key": "<64-HEX-ALLOCATION-ID>"
+    },
+    "paths": {
+      "backing_directory": "/var/lib/garm-dir-custody/backing",
+      "backing_file": "/var/lib/garm-dir-custody/backing/alloc.img",
+      "source_directory": "/var/lib/garm-dir-custody/mounts/alloc"
+    },
+    "runner_id": 0,
+    "runner_name": "<EXACT-ORIGINAL-RUNNER-NAME>",
+    "allowed_upstream_hosts": [
+      "broker.actions.githubusercontent.com",
+      "*.actions.githubusercontent.com"
+    ],
+    "require_local_settlement": true,
+    "initial_head": {
+      "epoch": 1,
+      "checkpoint_sha256": "<64-HEX-INTAKE-GENESIS>"
+    }
+  },
+  "authority_tls": {
+    "ca_file": "/etc/garm-dir-intake-broker/ca.pem",
+    "cert_file": "/etc/garm-dir-intake-broker/server.pem",
+    "key_file": "/etc/garm-dir-intake-broker/server.key"
+  },
+  "owner_spki_sha256": "<64-HEX-OWNER-CLIENT-SPKI>",
+  "reader_spki_sha256": "<64-HEX-WRITER-READER-SPKI>",
+  "intake_signing_seed_file": "/etc/garm-dir-intake-broker/intake-signing.seed",
+  "github_config": "/etc/garm-dir-intake-broker/github-reader.json",
+  "github_repository": {
+    "garm_id": "<GARM-REPO-UUID>",
+    "github_id": 0
+  }
+}
