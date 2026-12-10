@@ -6,6 +6,8 @@
 #   capacity-native-domain --render-dir-unit --dir-owner-config=/etc/garm-dir-owner/owner.json
 [Unit]
 Description=GARM capacity guarded-dir private native owner (experimental, default-off)
+After=local-fs.target garm-dir-fence.service garm-dir-custodian.service garm-dir-exclusion-authority.service garm-dir-egress-authority.service garm-dir-intake-broker.service
+Before=garm-tier1-writer-dir.service
 StopWhenUnneeded=no
 
 [Service]

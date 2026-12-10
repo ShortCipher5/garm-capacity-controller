@@ -3,6 +3,7 @@
 # sockets, loop devices, or host root.
 [Unit]
 Description=GARM capacity Tier 1 canonical writer (guarded-dir experimental, default-off)
+After=local-fs.target garm-dir-fence.service garm-dir-custodian.service garm-dir-exclusion-authority.service garm-dir-owner.service
 StopWhenUnneeded=no
 
 [Service]

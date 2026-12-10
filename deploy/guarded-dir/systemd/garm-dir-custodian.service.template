@@ -4,6 +4,8 @@
 # a disposable host with commissioned AppArmor + BPF cgroup confinement.
 [Unit]
 Description=GARM capacity private dir storage custodian (default-off, retained readback)
+After=local-fs.target garm-dir-fence.service
+Before=garm-dir-owner.service garm-tier1-writer-dir.service
 StopWhenUnneeded=no
 
 [Service]
