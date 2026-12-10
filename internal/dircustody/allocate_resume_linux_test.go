@@ -111,6 +111,7 @@ type fakeAllocWorld struct {
 	nextSourceMnt uint64
 	sourceMnt     nativeidentity.DirMount
 	hasSourceMnt  bool
+	bootID        string
 }
 
 var fakeLoopCounter uint32 = 8
@@ -120,6 +121,7 @@ func newFakeWorld(spec AllocateSpec) *fakeAllocWorld {
 	return &fakeAllocWorld{
 		spec: spec, fail: map[string]error{}, calls: map[string]int{},
 		loopIndex: fakeLoopCounter, nextSourceMnt: 5000,
+		bootID: "44444444-4444-4444-8444-444444444444",
 	}
 }
 
@@ -230,6 +232,12 @@ func (w *fakeAllocWorld) effects() allocEffects {
 			}
 			return false, 0, nil
 		},
+		writeBindingRecord: func(resDir *os.File, rec loopBindingRecord) error {
+			if err := w.inject("bindrecord"); err != nil {
+				return err
+			}
+			return replaceRecord(resDir, "bound.json", canonical(rec))
+		},
 		unbindLoop: func(_, _ int, _ uint32) { w.loopBound = false },
 		lookupDM: func(name, uuid string, loopIndex uint32, sectors uint64) (nativeidentity.DirDeviceMapper, bool, error) {
 			if err := w.inject("lookupdm"); err != nil {
@@ -300,7 +308,7 @@ func (w *fakeAllocWorld) effects() allocEffects {
 			return w.sourceMnt, nil
 		},
 		hostIdentity: func() (string, string, uint64, error) {
-			return "6.12.99-test", "44444444-4444-4444-8444-444444444444", 4026531840, nil
+			return "6.12.99-test", w.bootID, 4026531840, nil
 		},
 		probe: func(_ context.Context, alloc nativeidentity.DirAllocation, _ remotedisktelemetry.GuardedDirPaths) error {
 			if err := w.inject("probe"); err != nil {
@@ -615,6 +623,122 @@ func TestAllocateStorageDMRecovery(t *testing.T) {
 			t.Fatal("dm not recreated on resume")
 		}
 		_ = originalDM
+	})
+}
+
+func TestAllocateStorageCrashAndStaleGenerationBoundaries(t *testing.T) {
+	t.Run("crash_between_loop_bind_and_durable_record", func(t *testing.T) {
+		root := allocTempRoot(t)
+		mkfsPath, mkfsSHA := mkfsFixture(t, root)
+		spec := makeAllocSpec(t, root, "bind-record", mkfsPath, mkfsSHA)
+		world := newFakeWorld(spec)
+		world.fail["bindrecord"] = ErrHeld
+		if _, err := allocateStorage(t.Context(), spec, world.effects()); !errors.Is(err, ErrHeld) {
+			t.Fatalf("injected record-write failure: %v", err)
+		}
+		if reason := readAllocHold(t, spec); reason != "binding_record_write_failed" {
+			t.Fatalf("hold reason = %q", reason)
+		}
+		if world.loopBound {
+			t.Fatal("unrecorded loop binding leaked instead of being unwound")
+		}
+		delete(world.fail, "bindrecord")
+		if _, err := allocateStorage(t.Context(), spec, world.effects()); err != nil {
+			t.Fatalf("resume after bind-record boundary: %v", err)
+		}
+		if world.count("bind") != 2 {
+			t.Fatalf("bind calls = %d, want 2 (failed attempt re-bound once)", world.count("bind"))
+		}
+	})
+
+	t.Run("stale_boot_generation_holds", func(t *testing.T) {
+		root := allocTempRoot(t)
+		mkfsPath, mkfsSHA := mkfsFixture(t, root)
+		spec := makeAllocSpec(t, root, "stale-boot", mkfsPath, mkfsSHA)
+		world := newFakeWorld(spec)
+		world.fail["bind"] = ErrHeld
+		if _, err := allocateStorage(t.Context(), spec, world.effects()); !errors.Is(err, ErrHeld) {
+			t.Fatal(err)
+		}
+		delete(world.fail, "bind")
+		world.bootID = "55555555-5555-4555-8555-555555555555"
+		if _, err := allocateStorage(t.Context(), spec, world.effects()); !errors.Is(err, ErrHeld) {
+			t.Fatalf("stale-boot resume: %v", err)
+		}
+		if reason := readAllocHold(t, spec); reason != "allocation_boot_mismatch_requires_reconciliation" {
+			t.Fatalf("hold reason = %q", reason)
+		}
+	})
+
+	t.Run("stale_binding_rebinds_with_fresh_disk_sequence", func(t *testing.T) {
+		root := allocTempRoot(t)
+		mkfsPath, mkfsSHA := mkfsFixture(t, root)
+		spec := makeAllocSpec(t, root, "stale-seq", mkfsPath, mkfsSHA)
+		world := newFakeWorld(spec)
+		world.fail["mount"] = ErrHeld
+		if _, err := allocateStorage(t.Context(), spec, world.effects()); !errors.Is(err, ErrHeld) {
+			t.Fatal(err)
+		}
+		firstSeq := world.loopDiskSeq
+		delete(world.fail, "mount")
+		// The recorded binding no longer exists (reboot class); the stale
+		// recorded sequence must not be adopted.
+		world.loopBound = false
+		res, err := allocateStorage(t.Context(), spec, world.effects())
+		if err != nil {
+			t.Fatalf("resume with unbound recorded loop: %v", err)
+		}
+		if res.Allocation.DiskSequence != world.loopDiskSeq || res.Allocation.DiskSequence == firstSeq {
+			t.Fatalf("stale disk sequence adopted: got %d want fresh %d (was %d)", res.Allocation.DiskSequence, world.loopDiskSeq, firstSeq)
+		}
+	})
+
+	t.Run("reservation_reuse_by_foreign_allocation_refused", func(t *testing.T) {
+		root := allocTempRoot(t)
+		mkfsPath, mkfsSHA := mkfsFixture(t, root)
+		spec := makeAllocSpec(t, root, "resv-reuse", mkfsPath, mkfsSHA)
+		world := newFakeWorld(spec)
+		foreign := strings.Repeat("f", 64)
+		lock, err := acquireAllocLoopReservation(spec.LoopReservationDir, foreign, world.loopIndex, 1, "44444444-4444-4444-8444-444444444444")
+		if err != nil {
+			t.Fatal(err)
+		}
+		lock.Close()
+		if _, err := allocateStorage(t.Context(), spec, world.effects()); !errors.Is(err, ErrHeld) {
+			t.Fatalf("foreign reservation reuse: %v", err)
+		}
+		if reason := readAllocHold(t, spec); reason == "" {
+			t.Fatal("no hold recorded for refused reservation reuse")
+		}
+		if world.mounted {
+			t.Fatal("refused reservation still mutated mount state")
+		}
+		// The foreign reservation record is untouched.
+		relock, err := acquireAllocLoopReservation(spec.LoopReservationDir, foreign, world.loopIndex, 1, "44444444-4444-4444-8444-444444444444")
+		if err != nil {
+			t.Fatalf("foreign reservation record was mutated: %v", err)
+		}
+		relock.Close()
+	})
+
+	t.Run("cleanup_never_unlinks_swapped_same_name_object", func(t *testing.T) {
+		root := allocTempRoot(t)
+		mkfsPath, mkfsSHA := mkfsFixture(t, root)
+		spec := makeAllocSpec(t, root, "same-name", mkfsPath, mkfsSHA)
+		world := newFakeWorld(spec)
+		world.fail["adopt"] = errExists
+		// A foreign object occupies the deterministic path and cannot be
+		// adopted; cleanup must not remove it (identity unproven).
+		foreign := filepath.Join(spec.BackingDirectory, spec.BackingFileName)
+		if err := os.WriteFile(foreign, bytes.Repeat([]byte{0xbb}, 4096), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := allocateStorage(t.Context(), spec, world.effects()); !errors.Is(err, ErrHeld) {
+			t.Fatalf("same-name replacement: %v", err)
+		}
+		if _, err := os.Stat(foreign); err != nil {
+			t.Fatalf("unproven object was removed by cleanup: %v", err)
+		}
 	})
 }
 

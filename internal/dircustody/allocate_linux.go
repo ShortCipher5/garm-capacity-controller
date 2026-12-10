@@ -68,11 +68,15 @@ type AllocationResult struct {
 }
 
 // allocationIntent is the durable intent written BEFORE any physical write.
-// It binds the exact spec and the filesystem UUID chosen for this operation so
-// a restart resumes the same operation instead of creating a second object.
+// It binds the exact spec, the filesystem UUID chosen for this operation, and
+// the boot generation that started it, so a restart resumes the same
+// operation instead of creating a second object — and a stale-boot resume
+// holds for reconciliation instead of adopting state from a previous
+// incarnation of the machine.
 type allocationIntent struct {
 	Spec           AllocateSpec `json:"spec"`
 	FilesystemUUID string       `json:"filesystem_uuid"`
+	BootID         string       `json:"boot_id"`
 	StartedAt      time.Time    `json:"started_at"`
 }
 
@@ -209,6 +213,8 @@ type allocEffects struct {
 	// sourceMount reports whether the source path is currently a mount and,
 	// when it is, whether its underlying device matches the expected one.
 	sourceMount func(source string, major, minor uint32) (mounted bool, ours bool, err error)
+	// writeBindingRecord persists the loop binding evidence.
+	writeBindingRecord func(resDir *os.File, rec loopBindingRecord) error
 	// statxSource reads the mounted source root identity.
 	statxSource func(source string) (nativeidentity.DirMount, error)
 	// hostIdentity reads the pinned host observations (kernel release, boot
@@ -288,6 +294,9 @@ func productionAllocEffects() allocEffects {
 				return true, false, nil
 			}
 			return true, self.DeviceMajor == major && self.DeviceMinor == minor && self.Inode == 2, nil
+		},
+		writeBindingRecord: func(resDir *os.File, rec loopBindingRecord) error {
+			return replaceRecord(resDir, "bound.json", canonical(rec))
 		},
 		statxSource: statxDirMountPath,
 		hostIdentity: func() (string, string, uint64, error) {
@@ -472,6 +481,24 @@ func compactAllocUUID(uuid string) string {
 	return uuid[:8] + uuid[9:13] + uuid[14:18] + uuid[19:23] + uuid[24:]
 }
 
+// cleanupProvesOwnedObject reports whether the object at the deterministic
+// path is still the exact object this attempt created or positively adopted:
+// both the open descriptor and the live path must resolve to the recorded
+// (device, inode) identity. Only then may cleanup unlink it.
+func cleanupProvesOwnedObject(dirFD int, name string, fd int, want nativeidentity.DirMount) bool {
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Ino != want.Inode ||
+		unix.Major(uint64(st.Dev)) != want.DeviceMajor || unix.Minor(uint64(st.Dev)) != want.DeviceMinor {
+		return false
+	}
+	var at unix.Stat_t
+	if unix.Fstatat(dirFD, name, &at, unix.AT_SYMLINK_NOFOLLOW) != nil || at.Ino != want.Inode ||
+		unix.Major(uint64(at.Dev)) != want.DeviceMajor || unix.Minor(uint64(at.Dev)) != want.DeviceMinor {
+		return false
+	}
+	return true
+}
+
 func bindBackingLoop(ctx context.Context, backingFD int) (uint32, uint64, int, int, error) {
 	ctlFD, err := unix.Openat2(unix.AT_FDCWD, "/dev/loop-control", &unix.OpenHow{
 		Flags:   unix.O_RDWR | unix.O_NOFOLLOW | unix.O_CLOEXEC,
@@ -571,10 +598,14 @@ func allocateStorage(ctx context.Context, spec AllocateSpec, fx allocEffects) (A
 		return zero, ErrHeld
 	}
 
-	fsUUID, err := loadOrCreateIntent(resDir, spec)
+	fsUUID, err := loadOrCreateIntent(resDir, spec, boot)
 	if err != nil {
-		recordAllocHold(resDir, spec, "allocation_intent_mismatch")
-		return zero, err
+		if errors.Is(err, errBootMismatch) {
+			recordAllocHold(resDir, spec, "allocation_boot_mismatch_requires_reconciliation")
+		} else {
+			recordAllocHold(resDir, spec, "allocation_intent_mismatch")
+		}
+		return zero, ErrHeld
 	}
 
 	outerFD, err := unix.Openat2(unix.AT_FDCWD, spec.BackingDirectory, &unix.OpenHow{
@@ -598,6 +629,7 @@ func allocateStorage(ctx context.Context, spec AllocateSpec, fx allocEffects) (A
 
 	committed := false
 	backingRecorded := false
+	createdMount := nativeidentity.DirMount{}
 	var (
 		backingFD  = -1
 		loopCtlFD  = -1
@@ -623,12 +655,18 @@ func allocateStorage(ctx context.Context, spec AllocateSpec, fx allocEffects) (A
 			return
 		}
 		// Only the backing file can exist without a durable record (a failure
-		// inside phase 1); unrecorded state is unwound here and the resuming
-		// call starts the same operation from intent.
+		// inside phase 1); it is unwound here, but ONLY after proving the
+		// object at the deterministic path is still the exact object this
+		// attempt created or positively adopted. A swapped, replaced or
+		// unverifiable pathname is left untouched for reconciliation; cleanup
+		// never removes by path alone.
 		if loopFD >= 0 {
 			fx.unbindLoop(loopCtlFD, loopFD, loopIndex)
+			loopFD = -1
 		}
-		_ = unix.Unlinkat(outerFD, spec.BackingFileName, 0)
+		if createdMount.MountID != 0 && cleanupProvesOwnedObject(outerFD, spec.BackingFileName, backingFD, createdMount) {
+			_ = unix.Unlinkat(outerFD, spec.BackingFileName, 0)
+		}
 	}()
 
 	// Phase 1: backing file.
@@ -664,10 +702,11 @@ func allocateStorage(ctx context.Context, spec AllocateSpec, fx allocEffects) (A
 		backingRec = backingRecord{BackingFile: mount}
 		if writeRecord(resDir, "backing.json", canonical(backingRec)) != nil {
 			_ = unix.Close(fd)
+			backingFD = -1
 			recordAllocHold(resDir, spec, "backing_record_write_failed")
 			return zero, ErrHeld
 		}
-		backingFD, backingRecorded = fd, true
+		backingFD, backingRecorded, createdMount = fd, true, mount
 	default:
 		return zero, ErrHeld
 	}
@@ -698,7 +737,15 @@ func allocateStorage(ctx context.Context, spec AllocateSpec, fx allocEffects) (A
 			return zero, ErrHeld
 		}
 		loopIndex, diskSeq, loopCtlFD, loopFD = idx, seq, ctlFD, lfd
-		if err := replaceRecord(resDir, "bound.json", canonical(loopBindingRecord{LoopIndex: loopIndex, DiskSequence: diskSeq})); err != nil {
+		if err := fx.writeBindingRecord(resDir, loopBindingRecord{LoopIndex: loopIndex, DiskSequence: diskSeq}); err != nil {
+			// The binding was created by THIS attempt against the verified
+			// backing identity, so its ownership is proven and it is unwound
+			// here instead of leaking an unrecorded loop for the resuming
+			// call, which would otherwise bind a second index and strand this
+			// one. The crash boundary between bind and record write leaves the
+			// same state: no binding record, no live binding.
+			fx.unbindLoop(loopCtlFD, loopFD, loopIndex)
+			loopFD = -1
 			recordAllocHold(resDir, spec, "binding_record_write_failed")
 			return zero, ErrHeld
 		}
@@ -752,6 +799,15 @@ func allocateStorage(ctx context.Context, spec AllocateSpec, fx allocEffects) (A
 		}
 		mountMajor, mountMinor = dm.DeviceMajor, dm.DeviceMinor
 	}
+
+	// Reserve the loop index before any mount mutation: a reservation held by
+	// a different allocation must refuse before further physical state exists.
+	loopLock, err := acquireAllocLoopReservation(spec.LoopReservationDir, spec.AllocationID, loopIndex, diskSeq, boot)
+	if err != nil {
+		recordAllocHold(resDir, spec, classifyAllocError(err))
+		return zero, ErrHeld
+	}
+	defer loopLock.Close()
 
 	// Phase 4: private mount.
 	mountDevice := fmt.Sprintf("/dev/loop%d", loopIndex)
@@ -822,15 +878,9 @@ func allocateStorage(ctx context.Context, spec AllocateSpec, fx allocEffects) (A
 		recordAllocHold(resDir, spec, "allocation_identity_invalid")
 		return zero, ErrHeld
 	}
-	loopLock, err := acquireAllocLoopReservation(spec.LoopReservationDir, spec.AllocationID, alloc.LoopIndex, diskSeq, boot)
-	if err != nil {
-		recordAllocHold(resDir, spec, classifyAllocError(err))
-		return zero, err
-	}
-	defer loopLock.Close()
 	if err := fx.probe(ctx, alloc, paths); err != nil {
 		recordAllocHold(resDir, spec, classifyAllocError(err))
-		return zero, err
+		return zero, ErrHeld
 	}
 	res := AllocationResult{
 		Allocation:   alloc,
@@ -961,12 +1011,17 @@ func acquireAllocLoopReservation(dir, allocationID string, loopIndex uint32, dis
 	return f, nil
 }
 
-func loadOrCreateIntent(resDir *os.File, spec AllocateSpec) (string, error) {
+var errBootMismatch = errors.New("allocation intent binds a different boot generation")
+
+func loadOrCreateIntent(resDir *os.File, spec AllocateSpec, bootID string) (string, error) {
 	raw, err := readRecord(resDir, "intent.json")
 	if err == nil {
 		var in allocationIntent
 		if json.Unmarshal(raw, &in) != nil || !bytes.Equal(raw, canonical(in)) || !bytes.Equal(canonical(in.Spec), canonical(spec)) {
 			return "", ErrHeld
+		}
+		if in.BootID != bootID {
+			return "", errBootMismatch
 		}
 		return in.FilesystemUUID, nil
 	}
@@ -977,7 +1032,7 @@ func loadOrCreateIntent(resDir *os.File, spec AllocateSpec) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := writeRecord(resDir, "intent.json", canonical(allocationIntent{Spec: spec, FilesystemUUID: fsUUID, StartedAt: time.Now().UTC()})); err != nil {
+	if err := writeRecord(resDir, "intent.json", canonical(allocationIntent{Spec: spec, FilesystemUUID: fsUUID, BootID: bootID, StartedAt: time.Now().UTC()})); err != nil {
 		return "", ErrHeld
 	}
 	return fsUUID, nil
