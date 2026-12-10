@@ -18,12 +18,7 @@
     "checkpoint_sha256": "<64-HEX-INTAKE-GENESIS>"
   },
   "enrollment": {
-    "allocation": {
-      "version": "garm-native-dir-staged-allocation/v2",
-      "storage_backend": "dir",
-      "allocation_id": "<64-HEX-ALLOCATION-ID>",
-      "request_key": "<64-HEX-ALLOCATION-ID>"
-    },
+    "allocation": <STAGED-ALLOCATION-JSON>,
     "paths": {
       "backing_directory": "/var/lib/garm-dir-custody/backing",
       "backing_file": "/var/lib/garm-dir-custody/backing/alloc.img",
@@ -37,12 +32,12 @@
     "runner_archive_sha256": "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40",
     "protocol_profile": "github-actions-jit-v2-v1/2.338.2",
     "workflow_lane": "controlled_test_lane",
-    "repository_numeric_id": 0,
+    "repository_numeric_id": <REPOSITORY-NUMERIC-ID>,
     "allowed_repository_ids": [
-      0
+      <REPOSITORY-NUMERIC-ID>
     ],
     "allowed_workflow_ids": [
-      0
+      <ALLOWED-WORKFLOW-ID>
     ],
     "allowed_upstream_hosts": [
       "broker.actions.githubusercontent.com",
@@ -92,6 +87,6 @@
   "github_config": "/etc/garm-dir-intake-broker/github-reader.json",
   "github_repository": {
     "garm_id": "<GARM-REPO-UUID>",
-    "github_id": 0
+    "github_id": <REPOSITORY-NUMERIC-ID>
   }
 }

@@ -121,6 +121,9 @@ Inside the disposable container image (never modifying system `/etc/ssl/certs`):
 
 ### 2.2 Host Policies & Config Templates
 Install templates from `deploy/guarded-dir/` on **each** disposable host (distinct values per host, distinct private keys/SPKIs per role, zero credential sharing):
+
+Template keys are exact: every decoder is strict (unknown or `null` pointer-struct fields are rejected), so the shipped `*.json.template` files are rendered, never edited by guesswork. The writer route pins decode as `owner_public_key_hex` / `storage_public_key_hex` (GuardedDirRoute); anchor/keeper clients decode `custodian_spki_sha256` (writeranchor.ClientConfig); every TLS block decodes `ca` / `certificate` / `key` (securefiles.TLSFiles). `deploy/guarded-dir/renderdisposable` renders a complete two-host disposable example from these templates with synthetic credentials and host-measured identities, and CI (`deploy/guarded-dir/test_disposable_example.py`) exercises the real read-only entry points (owner preflight, custodian/fence/intake/exclusion preflight, onboard check, dir acceptance/allocation checks, writer config validation, egress `pin`) against that rendered tree — valid JSON alone is not a pass.
+
 - AppArmor profile: `deploy/guarded-dir/apparmor/garm-dir-private-daemon.profile.template` (enforce mode)
 - BPF cgroup device filter: installed on the private daemon cgroup via `nativedevice.InstallDirDaemonFilter`
 - Supplemental no-direct-path nftables rules and point-in-time diagnostic: `deploy/guarded-dir/nftables/garm-dir-mediated-egress.nft.template` loaded via `nft -f` (permits ONLY `guest_ip -> host_transit_ip:broker_port` TCP in `host_input` + established/related return in `host_output`; drops ALL forwarded traffic in `transit`)

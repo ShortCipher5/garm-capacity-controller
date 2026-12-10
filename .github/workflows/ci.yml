@@ -64,6 +64,10 @@ jobs:
           python3 -B -m unittest -v test_sqv_isolated_plan test_sqv_staging_fds test_sqv_owned_reader_drain
       - name: Verify guarded-dir acceptance verifier rejects mocks, skips, and missing capabilities
         run: python3 -B -m unittest discover -s qualification/guardeddir -p 'test_*.py' -v
+      - name: Exercise real guarded-dir entry points on the rendered two-host disposable example
+        if: matrix.go-version == 'stable'
+        timeout-minutes: 10
+        run: python3 -B -m unittest discover -s deploy/guarded-dir -p 'test_*.py' -v
       - run: go vet ./...
       - name: Run Go race suite and require guarded stock recovery, custody, rollout, and turnover
         shell: bash
