@@ -27,6 +27,7 @@ import (
 	"io"
 	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -192,14 +193,56 @@ type hostFixture struct {
 func (h *hostFixture) allocationShort() string { return h.allocation.ID[:12] }
 
 type renderer struct {
-	out        string
-	templates  string
-	hostA      string
-	hostB      string
-	controller string
-	groupUUID  string
-	hosts      map[string]*hostFixture
-	order      []string
+	out              string
+	templates        string
+	hostA            string
+	hostB            string
+	controller       string
+	groupUUID        string
+	expectedRevision string
+	binDir           string
+	hosts            map[string]*hostFixture
+	order            []string
+}
+
+// requiredInstalledBinaries mirrors qualification/guardeddir REQUIRED_BINARIES.
+var requiredInstalledBinaries = []string{
+	"capacity-native-domain",
+	"capacity-dir-custodian",
+	"capacity-dir-fence",
+	"capacity-dir-intake-broker",
+	"capacity-tier1-writer",
+	"capacity-protected-boot",
+}
+
+func (r *renderer) revision() string {
+	if r.expectedRevision != "" {
+		return r.expectedRevision
+	}
+	if out, err := execGit("rev-parse", "HEAD"); err == nil {
+		if rev := strings.TrimSpace(string(out)); validRevision(rev) {
+			return rev
+		}
+	}
+	fatal(errors.New("cannot determine expected_revision; pass --expected-revision"))
+	return ""
+}
+
+func validRevision(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func execGit(args ...string) ([]byte, error) {
+	cmd := exec.Command("git", args...)
+	return cmd.Output()
 }
 
 // mapPath rewrites production paths into the disposable fixture root. The
@@ -915,11 +958,20 @@ func (r *renderer) renderManifest(onboardingPaths map[string]string) {
 			"ssh_prefix":           []string{},
 		}
 	}
+	digests := map[string]string{}
+	for _, name := range requiredInstalledBinaries {
+		digests[name] = deterministicHex32("binary-digest", name)
+		if r.binDir != "" {
+			digests[name] = sha256File(filepath.Join(r.binDir, name))
+		}
+	}
 	manifest := map[string]any{
 		"group_id":               r.groupUUID,
 		"shared_runner_cap":      1,
 		"warm_idle":              0,
 		"writer_operator_config": filepath.Join(r.out, "tier1-writer-operator.json"),
+		"expected_revision":      r.revision(),
+		"binary_digests":         digests,
 		"host_a":                 hostEntry(r.hostA),
 		"host_b":                 hostEntry(r.hostB),
 	}
@@ -1002,7 +1054,12 @@ func main() {
 	hostA := flag.String("host-a", "disposable-host-a", "logical name of the first disposable host")
 	hostB := flag.String("host-b", "disposable-host-b", "logical name of the second disposable host")
 	controller := flag.String("controller", "garm-disposable-controller", "controller identity label")
+	expectedRevision := flag.String("expected-revision", "", "reviewed 40-hex git revision for installed acceptance (default: git HEAD)")
+	binDir := flag.String("bin-dir", "", "directory with the installed binaries to hash into binary_digests (default: deterministic fixture digests)")
 	flag.Parse()
+	if *expectedRevision != "" && !validRevision(*expectedRevision) {
+		fatal(errors.New("--expected-revision must be a 40-char lowercase hex git SHA"))
+	}
 	if *out == "" || *templates == "" {
 		fatal(errors.New("--out and --templates are required"))
 	}
@@ -1010,12 +1067,14 @@ func main() {
 		fatal(errors.New("--host-a and --host-b must differ"))
 	}
 	r := &renderer{
-		out:        *out,
-		templates:  *templates,
-		hostA:      *hostA,
-		hostB:      *hostB,
-		controller: *controller,
-		groupUUID:  uuidFrom("shared-group"),
+		out:              *out,
+		templates:        *templates,
+		hostA:            *hostA,
+		hostB:            *hostB,
+		controller:       *controller,
+		groupUUID:        uuidFrom("shared-group"),
+		expectedRevision: *expectedRevision,
+		binDir:           *binDir,
 	}
 	r.render()
 	fmt.Println("rendered disposable two-host guarded-dir example at", r.out)
