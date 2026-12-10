@@ -124,7 +124,7 @@ func WithdrawGuardedDirAllocationWithFence(ctx context.Context, original nativei
 		dmErr := VerifyGuardedDirDM(a.DeviceMapper, a.LoopIndex)
 		switch {
 		case dmErr == nil:
-		case guardedDMRemoved(a.DeviceMapper):
+		case GuardedDirDMRemoved(a.DeviceMapper):
 			// Positively removed earlier; the loop and backing phases below
 			// must still corroborate the exact original identity.
 		default:
@@ -156,7 +156,7 @@ func WithdrawGuardedDirAllocationWithFence(ctx context.Context, original nativei
 			if err := RemoveGuardedDirDM(a.DeviceMapper, current); err != nil {
 				return err
 			}
-		} else if !guardedDMRemoved(a.DeviceMapper) {
+		} else if !GuardedDirDMRemoved(a.DeviceMapper) {
 			return ErrGuardedDirIdentityMismatch
 		}
 	}
@@ -217,7 +217,7 @@ func withdrawnGuardedDirFinalProof(ctx context.Context, dir int, name string, a 
 	if VerifyGuardedDirSource(ctx, a, paths) {
 		return ErrGuardedDirUnreclaimed
 	}
-	if a.DeviceMapper.Present() && !guardedDMRemoved(a.DeviceMapper) {
+	if a.DeviceMapper.Present() && !GuardedDirDMRemoved(a.DeviceMapper) {
 		return ErrGuardedDirUnreclaimed
 	}
 	loop, err := readGuardedDirPath(fmt.Sprintf("/dev/loop%d", a.LoopIndex), unix.O_RDONLY)
@@ -269,10 +269,10 @@ func guardedLoopUnbound(fd int) bool {
 	return info.Device == 0 && info.Inode == 0
 }
 
-// guardedDMRemoved reports positive evidence that the enrolled dm-linear
+// GuardedDirDMRemoved reports positive evidence that the enrolled dm-linear
 // device was removed earlier: a status call for the exact name+UUID returns
 // ENXIO.
-func guardedDMRemoved(dm nativeidentity.DirDeviceMapper) bool {
+func GuardedDirDMRemoved(dm nativeidentity.DirDeviceMapper) bool {
 	if !dm.Valid() {
 		return false
 	}

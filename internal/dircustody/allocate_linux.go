@@ -3,10 +3,13 @@
 package dircustody
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -63,6 +66,35 @@ type AllocationResult struct {
 	ReservedAt   time.Time                           `json:"reserved_at"`
 	DeviceMapper bool                                `json:"use_device_mapper"`
 }
+
+// allocationIntent is the durable intent written BEFORE any physical write.
+// It binds the exact spec and the filesystem UUID chosen for this operation so
+// a restart resumes the same operation instead of creating a second object.
+type allocationIntent struct {
+	Spec           AllocateSpec `json:"spec"`
+	FilesystemUUID string       `json:"filesystem_uuid"`
+	StartedAt      time.Time    `json:"started_at"`
+}
+
+// backingRecord retains the exact backing file identity as soon as it exists.
+type backingRecord struct {
+	BackingFile nativeidentity.DirMount `json:"backing_file"`
+}
+
+// loopBindingRecord retains the exact loop binding. It is the one replaceable
+// phase record: re-binding after a restart reports a fresh disk sequence, which
+// only ever enters the not-yet-published allocation.
+type loopBindingRecord struct {
+	LoopIndex    uint32 `json:"loop_index"`
+	DiskSequence uint64 `json:"disk_sequence"`
+}
+
+// dmRecord retains the exact kernel-assigned dm identity as soon as it exists.
+type dmRecord struct {
+	DeviceMapper nativeidentity.DirDeviceMapper `json:"device_mapper"`
+}
+
+var errExists = errors.New("guarded dir backing file already exists")
 
 func randomUUIDv4() (string, error) {
 	var b [16]byte
@@ -142,19 +174,361 @@ func ValidateAllocateSpec(spec AllocateSpec) error {
 	return nil
 }
 
+// allocEffects isolates the physical syscall chain from the resumable phase
+// state machine. Production builds real kernel objects; tests substitute fakes
+// to prove crash-boundary and identity-verification behavior without loop
+// devices. Every identity check is positive evidence, never pathname or index
+// alone.
+type allocEffects struct {
+	// createFile creates the backing file exclusively, formats it with the
+	// pinned mkfs and recorded UUID, and returns its exact mount identity.
+	createFile func(ctx context.Context, outerFD int, name string, bytes uint64, fsUUID string, spec AllocateSpec) (int, nativeidentity.DirMount, error)
+	// adoptFile positively adopts a pre-existing file at the deterministic
+	// path: it must be unformatted (all zeros, so our interrupted mkfs can be
+	// re-run) or formatted with exactly the recorded UUID and size.
+	adoptFile func(ctx context.Context, outerFD int, name string, bytes uint64, fsUUID string, spec AllocateSpec) (int, nativeidentity.DirMount, error)
+	// verifyFile re-verifies a recorded backing identity against the live file.
+	verifyFile func(fd int, rec backingRecord, bytes uint64, fsUUID string) error
+	// bindLoop binds the backing fd to a free loop device and returns its
+	// index, disk sequence, and open descriptors.
+	bindLoop func(ctx context.Context, backingFD int) (uint32, uint64, int, int, error)
+	// loopBoundTo positively verifies the recorded loop still binds the exact
+	// recorded backing identity; it returns ok=false when re-binding is safe.
+	loopBoundTo func(loopIndex uint32, rec backingRecord) (ok bool, diskseq uint64, err error)
+	// unbindLoop releases a loop bound by this process after an unrecorded failure.
+	unbindLoop func(ctlFD, loopFD int, loopIndex uint32)
+	// lookupDM resolves the deterministic dm device by name+UUID, returning
+	// present=false only on positive ENXIO absence.
+	lookupDM func(name, uuid string, loopIndex uint32, sectors uint64) (nativeidentity.DirDeviceMapper, bool, error)
+	// verifyDM verifies a fully recorded dm identity.
+	verifyDM func(dm nativeidentity.DirDeviceMapper, loopIndex uint32) (present bool, err error)
+	// createDM creates the deterministic dm-linear target.
+	createDM func(name, uuid string, loopIndex uint32, sectors uint64) (nativeidentity.DirDeviceMapper, error)
+	// mountSource mounts the device at the source directory.
+	mountSource func(device, source string) error
+	// sourceMount reports whether the source path is currently a mount and,
+	// when it is, whether its underlying device matches the expected one.
+	sourceMount func(source string, major, minor uint32) (mounted bool, ours bool, err error)
+	// statxSource reads the mounted source root identity.
+	statxSource func(source string) (nativeidentity.DirMount, error)
+	// hostIdentity reads the pinned host observations (kernel release, boot
+	// ID, mount-namespace inode) recorded into the allocation.
+	hostIdentity func() (kernelRelease, bootID string, mntNSInode uint64, err error)
+	// probe runs the full enrolled-allocation verification before publish.
+	probe func(ctx context.Context, alloc nativeidentity.DirAllocation, paths remotedisktelemetry.GuardedDirPaths) error
+}
+
+// productionAllocEffects builds the real syscall-backed effects.
+func productionAllocEffects() allocEffects {
+	return allocEffects{
+		createFile: createBackingFile,
+		adoptFile:  adoptBackingFile,
+		verifyFile: verifyBackingIdentity,
+		bindLoop:   bindBackingLoop,
+		loopBoundTo: func(loopIndex uint32, rec backingRecord) (bool, uint64, error) {
+			path := fmt.Sprintf("/dev/loop%d", loopIndex)
+			fd, err := unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{
+				Flags:   unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+				Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+			})
+			if err != nil {
+				return false, 0, nil
+			}
+			defer unix.Close(fd)
+			info, err := unix.IoctlLoopGetStatus64(fd)
+			if err != nil {
+				return false, 0, nil
+			}
+			var seq uint64
+			_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.BLKGETDISKSEQ, uintptr(unsafe.Pointer(&seq)))
+			if errno != 0 {
+				return false, 0, ErrHeld
+			}
+			bound := info.Inode == rec.BackingFile.Inode &&
+				unix.Major(info.Device) == rec.BackingFile.DeviceMajor && unix.Minor(info.Device) == rec.BackingFile.DeviceMinor &&
+				info.Offset == 0 && info.Sizelimit == 0 && info.Number == loopIndex
+			return bound, seq, nil
+		},
+		unbindLoop: func(ctlFD, loopFD int, loopIndex uint32) {
+			_ = unix.IoctlSetInt(loopFD, unix.LOOP_CLR_FD, 0)
+			_ = unix.Close(loopFD)
+			_ = unix.IoctlSetInt(ctlFD, unix.LOOP_CTL_REMOVE, int(loopIndex))
+		},
+		lookupDM: remotedisktelemetry.LookupGuardedDirDM,
+		verifyDM: func(dm nativeidentity.DirDeviceMapper, loopIndex uint32) (bool, error) {
+			if err := remotedisktelemetry.VerifyGuardedDirDM(dm, loopIndex); err == nil {
+				return true, nil
+			}
+			if remotedisktelemetry.GuardedDirDMRemoved(dm) {
+				return false, nil
+			}
+			return false, ErrHeld
+		},
+		createDM: remotedisktelemetry.CreateGuardedDirDM,
+		mountSource: func(device, source string) error {
+			if err := unix.Mount(device, source, "ext4", unix.MS_NOSUID|unix.MS_NODEV, ""); err != nil {
+				return ErrHeld
+			}
+			return unix.Mount("", source, "", unix.MS_PRIVATE, "")
+		},
+		sourceMount: func(source string, major, minor uint32) (bool, bool, error) {
+			self, err := statxDirMountPath(source)
+			if err != nil {
+				return false, false, err
+			}
+			parent, err := statxDirMountPath(filepath.Dir(source))
+			if err != nil {
+				return false, false, err
+			}
+			if self.MountID == parent.MountID {
+				return false, false, nil
+			}
+			var fs unix.Statfs_t
+			if unix.Statfs(source, &fs) != nil || fs.Type != unix.EXT4_SUPER_MAGIC {
+				return true, false, nil
+			}
+			return true, self.DeviceMajor == major && self.DeviceMinor == minor && self.Inode == 2, nil
+		},
+		statxSource: statxDirMountPath,
+		hostIdentity: func() (string, string, uint64, error) {
+			var uts unix.Utsname
+			if unix.Uname(&uts) != nil {
+				return "", "", 0, ErrHeld
+			}
+			kernelRelease := unix.ByteSliceToString(uts.Release[:])
+			if !strings.HasPrefix(kernelRelease, "6.12.") {
+				return "", "", 0, ErrHeld
+			}
+			boot := readHostBootID()
+			if boot == "" {
+				return "", "", 0, ErrHeld
+			}
+			var mntNS unix.Stat_t
+			if unix.Stat("/proc/self/ns/mnt", &mntNS) != nil || mntNS.Ino == 0 {
+				return "", "", 0, ErrHeld
+			}
+			return kernelRelease, boot, mntNS.Ino, nil
+		},
+		probe: func(ctx context.Context, alloc nativeidentity.DirAllocation, paths remotedisktelemetry.GuardedDirPaths) error {
+			_, err := remotedisktelemetry.ProbeGuardedDirAllocation(ctx, alloc, paths)
+			return err
+		},
+	}
+}
+
+func statxDirMountPath(path string) (nativeidentity.DirMount, error) {
+	fd, err := unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		return nativeidentity.DirMount{}, ErrHeld
+	}
+	defer unix.Close(fd)
+	return statxDirMount(fd, unix.S_IFDIR)
+}
+
+func createBackingFile(ctx context.Context, outerFD int, name string, bytes uint64, fsUUID string, spec AllocateSpec) (int, nativeidentity.DirMount, error) {
+	fd, err := unix.Openat2(outerFD, name, &unix.OpenHow{
+		Flags:   unix.O_RDWR | unix.O_CREAT | unix.O_EXCL | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Mode:    0600,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		if errors.Is(err, unix.EEXIST) {
+			return -1, nativeidentity.DirMount{}, errExists
+		}
+		return -1, nativeidentity.DirMount{}, ErrHeld
+	}
+	if formatBackingFile(ctx, fd, outerFD, name, bytes, fsUUID, spec) != nil {
+		_ = unix.Close(fd)
+		return -1, nativeidentity.DirMount{}, ErrHeld
+	}
+	mount, err := statxDirMount(fd, unix.S_IFREG)
+	if err != nil {
+		_ = unix.Close(fd)
+		return -1, nativeidentity.DirMount{}, err
+	}
+	return fd, mount, nil
+}
+
+// adoptBackingFile positively adopts a file left by an interrupted first
+// attempt: exclusively reachable under the commissioned root-owned 0700
+// backing directory, sized exactly, and either still unformatted so our own
+// mkfs can be re-run, or already formatted with the UUID recorded in intent.
+func adoptBackingFile(ctx context.Context, outerFD int, name string, bytes uint64, fsUUID string, spec AllocateSpec) (int, nativeidentity.DirMount, error) {
+	fd, err := unix.Openat2(outerFD, name, &unix.OpenHow{
+		Flags:   unix.O_RDWR | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		return -1, nativeidentity.DirMount{}, ErrHeld
+	}
+	state, err := backingFileState(fd, bytes, fsUUID)
+	if err != nil {
+		_ = unix.Close(fd)
+		return -1, nativeidentity.DirMount{}, errExists
+	}
+	if state == backingBlank && formatBackingFile(ctx, fd, outerFD, name, bytes, fsUUID, spec) != nil {
+		_ = unix.Close(fd)
+		return -1, nativeidentity.DirMount{}, ErrHeld
+	}
+	if state == backingInvalid {
+		_ = unix.Close(fd)
+		return -1, nativeidentity.DirMount{}, errExists
+	}
+	mount, err := statxDirMount(fd, unix.S_IFREG)
+	if err != nil {
+		_ = unix.Close(fd)
+		return -1, nativeidentity.DirMount{}, err
+	}
+	return fd, mount, nil
+}
+
+type backingState int
+
+const (
+	backingInvalid backingState = iota
+	backingBlank
+	backingFormatted
+)
+
+// backingFileState inspects the superblock without mutating: blank means the
+// file is entirely unformatted (our interrupted first attempt before mkfs),
+// formatted means ext4 with exactly the recorded UUID.
+func backingFileState(fd int, bytes uint64, fsUUID string) (backingState, error) {
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Nlink != 1 || st.Uid != 0 || st.Mode&0o077 != 0 || uint64(st.Size) != bytes {
+		return backingInvalid, ErrHeld
+	}
+	var header [120]byte
+	n, err := unix.Pread(fd, header[:], 1024)
+	if err != nil || n != len(header) {
+		return backingInvalid, ErrHeld
+	}
+	if binary.LittleEndian.Uint16(header[56:58]) != 0xef53 {
+		blank := true
+		for _, b := range header {
+			if b != 0 {
+				blank = false
+				break
+			}
+		}
+		if blank {
+			return backingBlank, nil
+		}
+		return backingInvalid, ErrHeld
+	}
+	if hex.EncodeToString(header[104:120]) != compactAllocUUID(fsUUID) {
+		return backingInvalid, nil
+	}
+	return backingFormatted, nil
+}
+
+func formatBackingFile(ctx context.Context, fd, outerFD int, name string, bytes uint64, fsUUID string, spec AllocateSpec) error {
+	if err := unix.Fallocate(fd, 0, 0, int64(bytes)); err != nil {
+		return ErrHeld
+	}
+	f := os.NewFile(uintptr(fd), "guarded-backing")
+	if f.Sync() != nil {
+		return ErrHeld
+	}
+	// The outer directory was opened without O_PATH, so the kernel resolves
+	// the exclusively-created name through the verified descriptor.
+	backingPath := fmt.Sprintf("/proc/self/fd/%d/%s", outerFD, name)
+	mkfsCmd := exec.CommandContext(ctx, spec.MKFSPath, "-t", "ext4", "-F", "-q", "-U", fsUUID, backingPath)
+	mkfsCmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
+	if err := mkfsCmd.Run(); err != nil {
+		return ErrHeld
+	}
+	if f.Sync() != nil {
+		return ErrHeld
+	}
+	return nil
+}
+
+// verifyBackingIdentity re-verifies a recorded backing identity against the
+// live file: exact mount identity, single-link root-owned metadata, size, and
+// the recorded ext4 UUID read through the verified inode.
+func verifyBackingIdentity(fd int, rec backingRecord, bytes uint64, fsUUID string) error {
+	mount, err := statxDirMount(fd, unix.S_IFREG)
+	if err != nil || mount != rec.BackingFile {
+		return ErrHeld
+	}
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Nlink != 1 || st.Uid != 0 || st.Mode&0o077 != 0 || uint64(st.Size) != bytes {
+		return ErrHeld
+	}
+	var header [120]byte
+	n, err := unix.Pread(fd, header[:], 1024)
+	if err != nil || n != len(header) || binary.LittleEndian.Uint16(header[56:58]) != 0xef53 ||
+		hex.EncodeToString(header[104:120]) != compactAllocUUID(fsUUID) {
+		return ErrHeld
+	}
+	return nil
+}
+
+func compactAllocUUID(uuid string) string {
+	return uuid[:8] + uuid[9:13] + uuid[14:18] + uuid[19:23] + uuid[24:]
+}
+
+func bindBackingLoop(ctx context.Context, backingFD int) (uint32, uint64, int, int, error) {
+	ctlFD, err := unix.Openat2(unix.AT_FDCWD, "/dev/loop-control", &unix.OpenHow{
+		Flags:   unix.O_RDWR | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		return 0, 0, -1, -1, ErrHeld
+	}
+	freeNum, err := unix.IoctlRetInt(ctlFD, unix.LOOP_CTL_GET_FREE)
+	if err != nil || freeNum < 0 {
+		_ = unix.Close(ctlFD)
+		return 0, 0, -1, -1, ErrHeld
+	}
+	loopIndex := uint32(freeNum)
+	lfd, err := unix.Openat2(unix.AT_FDCWD, fmt.Sprintf("/dev/loop%d", loopIndex), &unix.OpenHow{
+		Flags:   unix.O_RDWR | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		_ = unix.Close(ctlFD)
+		return 0, 0, -1, -1, ErrHeld
+	}
+	if err := unix.IoctlSetInt(lfd, unix.LOOP_SET_FD, backingFD); err != nil {
+		_ = unix.Close(lfd)
+		_ = unix.Close(ctlFD)
+		return 0, 0, -1, -1, ErrHeld
+	}
+	var diskSeq uint64
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(lfd), unix.BLKGETDISKSEQ, uintptr(unsafe.Pointer(&diskSeq))); errno != 0 || diskSeq == 0 {
+		_ = unix.IoctlSetInt(lfd, unix.LOOP_CLR_FD, 0)
+		_ = unix.Close(lfd)
+		_ = unix.Close(ctlFD)
+		return 0, 0, -1, -1, ErrHeld
+	}
+	return loopIndex, diskSeq, ctlFD, lfd, nil
+}
+
 // AllocateStorage reserves a dedicated ext4 backing image, binds it exclusively
 // to a reserved loop device (and optional dm-linear target), mounts it privately
 // at SourceDirectory, probes the exact kernel identities, and persists a
 // durable reservation record outside the controller rollback domain.
-// The backing is a named single-link root-owned file created with O_EXCL under
-// the commissioned platform boundary (nativeidentity.DirBackingCustodyClass):
-// the deterministic path lets the independent custodian re-verify the recorded
-// (device, inode, mount) identity and positively retire or recover the exact
-// allocation after any process restart, which an anonymous O_TMPFILE inode
-// could never re-establish once the allocating process exits. Any failure
-// unwinds partial kernel state created in this call and never falls
-// back to an unverified dir pool.
+//
+// The operation is crash-recoverable: durable intent is recorded before any
+// physical write, and each exact object identity is retained as soon as it
+// exists. A restart resumes the same operation from the first unproven phase,
+// re-verifying every recorded identity positively (never by pathname or index
+// alone), recovers the original allocation when the result was lost after
+// commit, or reports an explicit hold. The backing is a named single-link
+// root-owned file created with O_EXCL under the commissioned platform
+// boundary: the deterministic path lets the independent custodian re-verify
+// the recorded (device, inode, mount) identity after any process restart,
+// which an anonymous O_TMPFILE inode could never re-establish.
 func AllocateStorage(ctx context.Context, spec AllocateSpec) (AllocationResult, error) {
+	return allocateStorage(ctx, spec, productionAllocEffects())
+}
+
+func allocateStorage(ctx context.Context, spec AllocateSpec, fx allocEffects) (AllocationResult, error) {
 	var zero AllocationResult
 	if ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 || ValidateAllocateSpec(spec) != nil {
 		return zero, ErrHeld
@@ -165,20 +539,8 @@ func AllocateStorage(ctx context.Context, spec AllocateSpec) (AllocationResult, 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	var uts unix.Utsname
-	if unix.Uname(&uts) != nil {
-		return zero, ErrHeld
-	}
-	kernelRelease := unix.ByteSliceToString(uts.Release[:])
-	if !strings.HasPrefix(kernelRelease, "6.12.") {
-		return zero, ErrHeld
-	}
-	boot := readHostBootID()
-	if boot == "" {
-		return zero, ErrHeld
-	}
-	var mntNS unix.Stat_t
-	if unix.Stat("/proc/self/ns/mnt", &mntNS) != nil || mntNS.Ino == 0 {
+	kernelRelease, boot, mntNSInode, err := fx.hostIdentity()
+	if err != nil || kernelRelease == "" || boot == "" || mntNSInode == 0 {
 		return zero, ErrHeld
 	}
 	resDir, err := lockDirectory(spec.ReservationDir)
@@ -186,8 +548,33 @@ func AllocateStorage(ctx context.Context, spec AllocateSpec) (AllocationResult, 
 		return zero, err
 	}
 	defer resDir.Close()
-	if _, err := readRecord(resDir, "reservation.json"); !errors.Is(err, errRecordAbsent) {
+
+	// Committed result: recover the original allocation by re-verifying the
+	// full recorded identity, or hold explicitly.
+	if raw, err := readRecord(resDir, "reservation.json"); err == nil {
+		var res AllocationResult
+		if json.Unmarshal(raw, &res) != nil || !bytes.Equal(raw, canonical(res)) ||
+			res.Allocation.ID != spec.AllocationID || !res.Allocation.Valid() ||
+			res.Allocation.Controller != spec.Controller || res.Allocation.Host != spec.Host ||
+			res.Allocation.RepositoryID != spec.RepositoryID || res.Allocation.GroupID != spec.GroupID ||
+			res.Allocation.GARMPoolID != spec.GARMPoolID || res.Allocation.PolicyDigest != spec.PolicyDigest ||
+			res.Allocation.DomainID != spec.DomainID || res.Allocation.OwnerIncarnation != spec.OwnerIncarnation ||
+			res.Allocation.OwnerScopeSHA256 != spec.OwnerScopeSHA256 || res.Allocation.AllocatedBytes != spec.AllocatedBytes ||
+			res.Allocation.StorageLayout != spec.StorageLayout ||
+			res.Paths.BackingDirectory != spec.BackingDirectory || res.Paths.BackingFile != filepath.Join(spec.BackingDirectory, spec.BackingFileName) ||
+			res.Paths.SourceDirectory != spec.SourceDirectory || fx.probe(ctx, res.Allocation, res.Paths) != nil {
+			recordAllocHold(resDir, spec, "reservation_identity_mismatch")
+			return zero, ErrHeld
+		}
+		return res, nil
+	} else if !errors.Is(err, errRecordAbsent) {
 		return zero, ErrHeld
+	}
+
+	fsUUID, err := loadOrCreateIntent(resDir, spec)
+	if err != nil {
+		recordAllocHold(resDir, spec, "allocation_intent_mismatch")
+		return zero, err
 	}
 
 	outerFD, err := unix.Openat2(unix.AT_FDCWD, spec.BackingDirectory, &unix.OpenHow{
@@ -197,8 +584,7 @@ func AllocateStorage(ctx context.Context, spec AllocateSpec) (AllocationResult, 
 	if err != nil {
 		return zero, ErrHeld
 	}
-	outer := os.NewFile(uintptr(outerFD), "backing-dir")
-	defer outer.Close()
+	defer unix.Close(outerFD)
 	var outerSt unix.Stat_t
 	var outerFS unix.Statfs_t
 	if unix.Fstat(outerFD, &outerSt) != nil || outerSt.Uid != 0 || outerSt.Gid != 0 || outerSt.Mode != unix.S_IFDIR|0700 ||
@@ -210,147 +596,191 @@ func AllocateStorage(ctx context.Context, spec AllocateSpec) (AllocationResult, 
 		return zero, err
 	}
 
-	fsUUID, err := randomUUIDv4()
-	if err != nil {
-		return zero, err
-	}
-	backingPath := filepath.Join(spec.BackingDirectory, spec.BackingFileName)
-	fileFD, err := unix.Openat2(outerFD, spec.BackingFileName, &unix.OpenHow{
-		Flags:   unix.O_RDWR | unix.O_CREAT | unix.O_EXCL | unix.O_NOFOLLOW | unix.O_CLOEXEC,
-		Mode:    0600,
-		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
-	})
-	if err != nil {
-		return zero, ErrHeld
-	}
-	backingFile := os.NewFile(uintptr(fileFD), backingPath)
 	committed := false
+	backingRecorded := false
 	var (
-		mounted     bool
-		dmCreated   nativeidentity.DirDeviceMapper
-		loopBound   bool
-		loopIndex   uint32
-		loopCtlFile *os.File
-		loopFile    *os.File
-		loopLock    *os.File
+		backingFD  = -1
+		loopCtlFD  = -1
+		loopFD     = -1
+		loopIndex  uint32
+		diskSeq    uint64
+		backingRec backingRecord
 	)
 	defer func() {
-		if committed {
+		if loopCtlFD >= 0 {
+			_ = unix.Close(loopCtlFD)
+		}
+		if backingFD >= 0 {
+			_ = unix.Close(backingFD)
+		}
+		if committed || backingRecorded {
+			// Every later phase (loop, dm, mount) is resumable from its own
+			// durable record, so recorded state stays charged for the next
+			// call instead of being unwound.
+			if loopFD >= 0 {
+				_ = unix.Close(loopFD)
+			}
 			return
 		}
-		if mounted {
-			_ = unix.Unmount(spec.SourceDirectory, unix.UMOUNT_NOFOLLOW)
+		// Only the backing file can exist without a durable record (a failure
+		// inside phase 1); unrecorded state is unwound here and the resuming
+		// call starts the same operation from intent.
+		if loopFD >= 0 {
+			fx.unbindLoop(loopCtlFD, loopFD, loopIndex)
 		}
-		if dmCreated.Present() {
-			_ = remotedisktelemetry.RemoveGuardedDirDM(dmCreated, nil)
-		}
-		if loopBound && loopFile != nil {
-			_ = unix.IoctlSetInt(int(loopFile.Fd()), unix.LOOP_CLR_FD, 0)
-			_ = loopFile.Close()
-			loopFile = nil
-			if loopCtlFile != nil {
-				_ = unix.IoctlSetInt(int(loopCtlFile.Fd()), unix.LOOP_CTL_REMOVE, int(loopIndex))
-			}
-		}
-		if loopFile != nil {
-			_ = loopFile.Close()
-		}
-		if loopCtlFile != nil {
-			_ = loopCtlFile.Close()
-		}
-		if loopLock != nil {
-			_ = loopLock.Close()
-		}
-		_ = backingFile.Close()
 		_ = unix.Unlinkat(outerFD, spec.BackingFileName, 0)
 	}()
 
-	if err := unix.Fallocate(fileFD, 0, 0, int64(spec.AllocatedBytes)); err != nil {
-		return zero, ErrHeld
-	}
-	if err := backingFile.Sync(); err != nil {
-		return zero, ErrHeld
-	}
-	mkfsCmd := exec.CommandContext(ctx, spec.MKFSPath, "-t", "ext4", "-F", "-q", "-U", fsUUID, backingPath)
-	mkfsCmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "LC_ALL=C"}
-	if err := mkfsCmd.Run(); err != nil {
-		return zero, ErrHeld
-	}
-	if err := backingFile.Sync(); err != nil {
-		return zero, ErrHeld
-	}
-	backingFileMount, err := statxDirMount(fileFD, unix.S_IFREG)
-	if err != nil {
-		return zero, err
-	}
-
-	ctlFD, err := unix.Openat2(unix.AT_FDCWD, "/dev/loop-control", &unix.OpenHow{
-		Flags:   unix.O_RDWR | unix.O_NOFOLLOW | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
-	})
-	if err != nil {
-		return zero, ErrHeld
-	}
-	loopCtlFile = os.NewFile(uintptr(ctlFD), "/dev/loop-control")
-	freeNum, err := unix.IoctlRetInt(ctlFD, unix.LOOP_CTL_GET_FREE)
-	if err != nil || freeNum < 0 {
-		return zero, ErrHeld
-	}
-	loopIndex = uint32(freeNum)
-	lfd, err := unix.Openat2(unix.AT_FDCWD, fmt.Sprintf("/dev/loop%d", loopIndex), &unix.OpenHow{
-		Flags:   unix.O_RDWR | unix.O_NOFOLLOW | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
-	})
-	if err != nil {
-		return zero, ErrHeld
-	}
-	loopFile = os.NewFile(uintptr(lfd), fmt.Sprintf("/dev/loop%d", loopIndex))
-	if err := unix.IoctlSetInt(lfd, unix.LOOP_SET_FD, fileFD); err != nil {
-		return zero, ErrHeld
-	}
-	loopBound = true
-	var loopDiskSeq uint64
-	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(lfd), unix.BLKGETDISKSEQ, uintptr(unsafe.Pointer(&loopDiskSeq))); errno != 0 || loopDiskSeq == 0 {
+	// Phase 1: backing file.
+	raw, err := readRecord(resDir, "backing.json")
+	switch {
+	case err == nil:
+		var rec backingRecord
+		if json.Unmarshal(raw, &rec) != nil || !bytes.Equal(raw, canonical(rec)) {
+			recordAllocHold(resDir, spec, "backing_record_corrupt")
+			return zero, ErrHeld
+		}
+		fd, err := unix.Openat2(outerFD, spec.BackingFileName, &unix.OpenHow{
+			Flags:   unix.O_RDWR | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+			Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+		})
+		if err != nil || fx.verifyFile(fd, rec, spec.AllocatedBytes, fsUUID) != nil {
+			if fd >= 0 {
+				_ = unix.Close(fd)
+			}
+			recordAllocHold(resDir, spec, "backing_identity_mismatch_requires_reconciliation")
+			return zero, ErrHeld
+		}
+		backingRec, backingFD, backingRecorded = rec, fd, true
+	case errors.Is(err, errRecordAbsent):
+		fd, mount, createErr := fx.createFile(ctx, outerFD, spec.BackingFileName, spec.AllocatedBytes, fsUUID, spec)
+		if createErr != nil && errors.Is(createErr, errExists) {
+			fd, mount, createErr = fx.adoptFile(ctx, outerFD, spec.BackingFileName, spec.AllocatedBytes, fsUUID, spec)
+		}
+		if createErr != nil {
+			recordAllocHold(resDir, spec, classifyAllocError(createErr))
+			return zero, ErrHeld
+		}
+		backingRec = backingRecord{BackingFile: mount}
+		if writeRecord(resDir, "backing.json", canonical(backingRec)) != nil {
+			_ = unix.Close(fd)
+			recordAllocHold(resDir, spec, "backing_record_write_failed")
+			return zero, ErrHeld
+		}
+		backingFD, backingRecorded = fd, true
+	default:
 		return zero, ErrHeld
 	}
 
+	// Phase 2: loop binding.
+	raw, err = readRecord(resDir, "bound.json")
+	boundRec := loopBindingRecord{}
+	boundKnown := false
+	if err == nil {
+		if json.Unmarshal(raw, &boundRec) != nil {
+			recordAllocHold(resDir, spec, "binding_record_corrupt")
+			return zero, ErrHeld
+		}
+		if ok, seq, verifyErr := fx.loopBoundTo(boundRec.LoopIndex, backingRec); verifyErr != nil {
+			recordAllocHold(resDir, spec, classifyAllocError(verifyErr))
+			return zero, verifyErr
+		} else if ok {
+			loopIndex, diskSeq = boundRec.LoopIndex, seq
+			boundKnown = true
+		}
+	} else if !errors.Is(err, errRecordAbsent) {
+		return zero, ErrHeld
+	}
+	if !boundKnown {
+		idx, seq, ctlFD, lfd, bindErr := fx.bindLoop(ctx, backingFD)
+		if bindErr != nil {
+			recordAllocHold(resDir, spec, classifyAllocError(bindErr))
+			return zero, ErrHeld
+		}
+		loopIndex, diskSeq, loopCtlFD, loopFD = idx, seq, ctlFD, lfd
+		if err := replaceRecord(resDir, "bound.json", canonical(loopBindingRecord{LoopIndex: loopIndex, DiskSequence: diskSeq})); err != nil {
+			recordAllocHold(resDir, spec, "binding_record_write_failed")
+			return zero, ErrHeld
+		}
+	}
+
+	// Phase 3: optional dm-linear target with the deterministic name+UUID.
+	var dm nativeidentity.DirDeviceMapper
+	mountMajor, mountMinor := uint32(7), loopIndex
+	if spec.UseDeviceMapper {
+		dmName, dmUUID := deterministicDMIdentity(spec)
+		raw, err := readRecord(resDir, "dm.json")
+		switch {
+		case err == nil:
+			var rec dmRecord
+			if json.Unmarshal(raw, &rec) != nil || !bytes.Equal(raw, canonical(rec)) {
+				recordAllocHold(resDir, spec, "dm_record_corrupt")
+				return zero, ErrHeld
+			}
+			present, verifyErr := fx.verifyDM(rec.DeviceMapper, loopIndex)
+			if verifyErr != nil {
+				recordAllocHold(resDir, spec, classifyAllocError(verifyErr))
+				return zero, ErrHeld
+			}
+			if present {
+				dm = rec.DeviceMapper
+			} else if dm, err = fx.createDM(dmName, dmUUID, loopIndex, spec.AllocatedBytes/512); err != nil {
+				recordAllocHold(resDir, spec, classifyAllocError(err))
+				return zero, ErrHeld
+			} else if err := replaceRecord(resDir, "dm.json", canonical(dmRecord{DeviceMapper: dm})); err != nil {
+				recordAllocHold(resDir, spec, "dm_record_write_failed")
+				return zero, ErrHeld
+			}
+		case errors.Is(err, errRecordAbsent):
+			// Crash between creation and the record: adopt by exact name+UUID
+			// or recreate deterministically; never trust caller device numbers.
+			if looked, present, lookErr := fx.lookupDM(dmName, dmUUID, loopIndex, spec.AllocatedBytes/512); lookErr != nil {
+				recordAllocHold(resDir, spec, classifyAllocError(lookErr))
+				return zero, lookErr
+			} else if present {
+				dm = looked
+			} else if dm, err = fx.createDM(dmName, dmUUID, loopIndex, spec.AllocatedBytes/512); err != nil {
+				recordAllocHold(resDir, spec, classifyAllocError(err))
+				return zero, err
+			}
+			if writeRecord(resDir, "dm.json", canonical(dmRecord{DeviceMapper: dm})) != nil {
+				recordAllocHold(resDir, spec, "dm_record_write_failed")
+				return zero, ErrHeld
+			}
+		default:
+			return zero, ErrHeld
+		}
+		mountMajor, mountMinor = dm.DeviceMajor, dm.DeviceMinor
+	}
+
+	// Phase 4: private mount.
 	mountDevice := fmt.Sprintf("/dev/loop%d", loopIndex)
 	if spec.UseDeviceMapper {
-		prefix := spec.DMNamePrefix
-		if prefix == "" {
-			prefix = "garm-dir"
-		}
-		dmName := fmt.Sprintf("%s-%s", prefix, spec.AllocationID[:16])
-		dmUUID := fmt.Sprintf("GARM-DIR-%s", spec.AllocationID[:32])
-		dm, err := remotedisktelemetry.CreateGuardedDirDM(dmName, dmUUID, loopIndex, spec.AllocatedBytes/512)
-		if err != nil {
-			return zero, err
-		}
-		dmCreated = dm
 		mountDevice = fmt.Sprintf("/dev/dm-%d", dm.DeviceMinor)
 	}
-
-	if err := unix.Mount(mountDevice, spec.SourceDirectory, "ext4", unix.MS_NOSUID|unix.MS_NODEV, ""); err != nil {
-		return zero, ErrHeld
-	}
-	mounted = true
-	if err := unix.Mount("", spec.SourceDirectory, "", unix.MS_PRIVATE, ""); err != nil {
-		return zero, ErrHeld
-	}
-
-	srcFD, err := unix.Openat2(unix.AT_FDCWD, spec.SourceDirectory, &unix.OpenHow{
-		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
-	})
+	isMount, ours, err := fx.sourceMount(spec.SourceDirectory, mountMajor, mountMinor)
 	if err != nil {
+		recordAllocHold(resDir, spec, classifyAllocError(err))
 		return zero, ErrHeld
 	}
-	sourceMount, err := statxDirMount(srcFD, unix.S_IFDIR)
-	_ = unix.Close(srcFD)
-	if err != nil {
-		return zero, err
+	switch {
+	case isMount && ours:
+		// Already mounted on our exact device from an interrupted attempt.
+	case isMount:
+		recordAllocHold(resDir, spec, "source_mount_foreign_requires_reconciliation")
+		return zero, ErrHeld
+	default:
+		if err := fx.mountSource(mountDevice, spec.SourceDirectory); err != nil {
+			recordAllocHold(resDir, spec, classifyAllocError(err))
+			return zero, err
+		}
 	}
 
+	sourceMount, err := fx.statxSource(spec.SourceDirectory)
+	if err != nil {
+		recordAllocHold(resDir, spec, classifyAllocError(err))
+		return zero, ErrHeld
+	}
 	alloc := nativeidentity.DirAllocation{
 		Version:             nativeidentity.DirStagedAllocationVersion,
 		StorageBackend:      nativeidentity.DirStorageBackend,
@@ -372,30 +802,34 @@ func AllocateStorage(ctx context.Context, spec AllocateSpec) (AllocationResult, 
 		OwnerScopeSHA256:    spec.OwnerScopeSHA256,
 		BootID:              boot,
 		KernelRelease:       kernelRelease,
-		MountNamespaceInode: mntNS.Ino,
+		MountNamespaceInode: mntNSInode,
 		BackingDirectory:    backingDirMount,
-		BackingFile:         backingFileMount,
+		BackingFile:         backingRec.BackingFile,
 		SourceDirectory:     sourceMount,
 		LoopIndex:           loopIndex,
-		DiskSequence:        loopDiskSeq,
-		DeviceMapper:        dmCreated,
+		DiskSequence:        diskSeq,
+		DeviceMapper:        dm,
 		FilesystemUUID:      fsUUID,
 		AllocatedBytes:      spec.AllocatedBytes,
 		StorageLayout:       spec.StorageLayout,
 	}
 	paths := remotedisktelemetry.GuardedDirPaths{
 		BackingDirectory: spec.BackingDirectory,
-		BackingFile:      backingPath,
+		BackingFile:      filepath.Join(spec.BackingDirectory, spec.BackingFileName),
 		SourceDirectory:  spec.SourceDirectory,
 	}
 	if !alloc.Valid() {
+		recordAllocHold(resDir, spec, "allocation_identity_invalid")
 		return zero, ErrHeld
 	}
-	loopLock, err = acquireLoopReservation(spec.LoopReservationDir, alloc)
+	loopLock, err := acquireAllocLoopReservation(spec.LoopReservationDir, spec.AllocationID, alloc.LoopIndex, diskSeq, boot)
 	if err != nil {
+		recordAllocHold(resDir, spec, classifyAllocError(err))
 		return zero, err
 	}
-	if _, err := remotedisktelemetry.ProbeGuardedDirAllocation(ctx, alloc, paths); err != nil {
+	defer loopLock.Close()
+	if err := fx.probe(ctx, alloc, paths); err != nil {
+		recordAllocHold(resDir, spec, classifyAllocError(err))
 		return zero, err
 	}
 	res := AllocationResult{
@@ -405,12 +839,146 @@ func AllocateStorage(ctx context.Context, spec AllocateSpec) (AllocationResult, 
 		DeviceMapper: spec.UseDeviceMapper,
 	}
 	if err := writeRecord(resDir, "reservation.json", canonical(res)); err != nil {
-		return zero, err
+		recordAllocHold(resDir, spec, "reservation_record_write_failed")
+		return zero, ErrHeld
 	}
 	committed = true
-	_ = loopLock.Close()
-	_ = loopFile.Close()
-	_ = loopCtlFile.Close()
-	_ = backingFile.Close()
 	return res, nil
+}
+
+func deterministicDMIdentity(spec AllocateSpec) (string, string) {
+	prefix := spec.DMNamePrefix
+	if prefix == "" {
+		prefix = "garm-dir"
+	}
+	return fmt.Sprintf("%s-%s", prefix, spec.AllocationID[:16]), fmt.Sprintf("GARM-DIR-%s", spec.AllocationID[:32])
+}
+
+func classifyAllocError(err error) string {
+	switch {
+	case err == nil:
+		return "allocate_failed"
+	case errors.Is(err, errExists):
+		return "backing_exists_requires_reconciliation"
+	case remotedisktelemetry.IsBusyError(err):
+		return "storage_busy"
+	case errors.Is(err, remotedisktelemetry.ErrGuardedDirFenceLost):
+		return "policy_continuity_lost"
+	case errors.Is(err, remotedisktelemetry.ErrGuardedDirIdentityMismatch):
+		return "storage_identity_mismatch"
+	case errors.Is(err, remotedisktelemetry.ErrGuardedDirUnreclaimed):
+		return "storage_unreclaimed"
+	case errors.Is(err, remotedisktelemetry.ErrGuardedDirObservation):
+		return "storage_observation_incomplete"
+	default:
+		return "allocate_failed"
+	}
+}
+
+func recordAllocHold(resDir *os.File, spec AllocateSpec, reason string) {
+	_ = replaceRecord(resDir, "hold.json", canonical(HoldRecord{
+		Reason:     reason,
+		Operation:  "allocate:" + spec.AllocationID,
+		RecordedAt: time.Now().UTC(),
+	}))
+}
+
+// acquireAllocLoopReservation reserves a loop index for one in-flight
+// allocation. Unlike the commissioned platform lock (which binds the final
+// allocation digest), the pre-publish allocation identity legitimately evolves
+// across crash-resume attempts (a re-bind reports a fresh disk sequence, a
+// recreated dm reports a fresh identity), so the record is keyed by the stable
+// AllocationID and replaced with the current disk sequence. A record for a
+// DIFFERENT allocation refuses the reservation.
+func acquireAllocLoopReservation(dir, allocationID string, loopIndex uint32, diskSeq uint64, bootID string) (*os.File, error) {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == "/" || !validHash(allocationID) {
+		return nil, ErrPlatformBoundary
+	}
+	dfd, err := unix.Openat2(unix.AT_FDCWD, dir, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		return nil, ErrPlatformBoundary
+	}
+	defer unix.Close(dfd)
+	var dst unix.Stat_t
+	if unix.Fstat(dfd, &dst) != nil || dst.Mode != unix.S_IFDIR|0700 || dst.Uid != uint32(os.Geteuid()) {
+		return nil, ErrPlatformBoundary
+	}
+	name := fmt.Sprintf("loop-%d.lock", loopIndex)
+	fd, err := unix.Openat2(dfd, name, &unix.OpenHow{
+		Flags:   unix.O_RDWR | unix.O_CREAT | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Mode:    0600,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV,
+	})
+	if err != nil {
+		return nil, ErrPlatformBoundary
+	}
+	f := os.NewFile(uintptr(fd), name)
+	if unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB) != nil {
+		_ = f.Close()
+		return nil, ErrPlatformBoundary
+	}
+	rec := struct {
+		AllocationID string `json:"allocation_id"`
+		BootID       string `json:"boot_id"`
+		LoopIndex    uint32 `json:"loop_index"`
+		DiskSequence uint64 `json:"disk_sequence"`
+	}{AllocationID: allocationID, BootID: bootID, LoopIndex: loopIndex, DiskSequence: diskSeq}
+	want, err := json.Marshal(rec)
+	if err != nil {
+		_ = f.Close()
+		return nil, ErrPlatformBoundary
+	}
+	existing, err := io.ReadAll(io.LimitReader(f, 4097))
+	if err != nil || len(existing) > 4096 {
+		_ = f.Close()
+		return nil, ErrPlatformBoundary
+	}
+	if len(existing) > 0 {
+		var prior struct {
+			AllocationID string `json:"allocation_id"`
+			BootID       string `json:"boot_id"`
+			LoopIndex    uint32 `json:"loop_index"`
+			DiskSequence uint64 `json:"disk_sequence"`
+		}
+		if json.Unmarshal(bytes.TrimSpace(existing), &prior) != nil || prior.AllocationID != allocationID ||
+			prior.BootID != bootID || prior.LoopIndex != loopIndex {
+			_ = f.Close()
+			return nil, ErrPlatformBoundary
+		}
+		if err := f.Truncate(0); err != nil {
+			_ = f.Close()
+			return nil, ErrPlatformBoundary
+		}
+	}
+	if _, err := f.WriteAt(want, 0); err != nil || f.Sync() != nil {
+		_ = f.Close()
+		return nil, ErrPlatformBoundary
+	}
+	_ = unix.Fsync(dfd)
+	return f, nil
+}
+
+func loadOrCreateIntent(resDir *os.File, spec AllocateSpec) (string, error) {
+	raw, err := readRecord(resDir, "intent.json")
+	if err == nil {
+		var in allocationIntent
+		if json.Unmarshal(raw, &in) != nil || !bytes.Equal(raw, canonical(in)) || !bytes.Equal(canonical(in.Spec), canonical(spec)) {
+			return "", ErrHeld
+		}
+		return in.FilesystemUUID, nil
+	}
+	if !errors.Is(err, errRecordAbsent) {
+		return "", ErrHeld
+	}
+	fsUUID, err := randomUUIDv4()
+	if err != nil {
+		return "", err
+	}
+	if err := writeRecord(resDir, "intent.json", canonical(allocationIntent{Spec: spec, FilesystemUUID: fsUUID, StartedAt: time.Now().UTC()})); err != nil {
+		return "", ErrHeld
+	}
+	return fsUUID, nil
 }

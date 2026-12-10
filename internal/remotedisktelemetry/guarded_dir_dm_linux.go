@@ -264,6 +264,57 @@ func CreateGuardedDirDM(name, uuid string, loopIndex uint32, sectors uint64) (na
 	return dm, nil
 }
 
+// LookupGuardedDirDM resolves an enrolled dm-linear device by its exact
+// name+UUID without trusting caller-supplied major/minor or disk sequence:
+// the kernel header reports the authoritative device numbers, and the linear
+// table must point exclusively at 7:<loopIndex>. It returns present=false
+// only on positive ENXIO absence, so a crash-interrupted allocation can adopt
+// or recreate the exact device after a restart.
+func LookupGuardedDirDM(name, uuid string, loopIndex uint32, sectors uint64) (nativeidentity.DirDeviceMapper, bool, error) {
+	var zero nativeidentity.DirDeviceMapper
+	if name == "" || uuid == "" || sectors == 0 {
+		return zero, false, ErrGuardedDirIdentityMismatch
+	}
+	ctl, err := openDMControl()
+	if err != nil {
+		return zero, false, err
+	}
+	defer ctl.Close()
+	buf := make([]byte, dmBufferSize)
+	encodeDMHeader(buf, name, uuid, 0, 0)
+	hdr, callErr := dmCall(int(ctl.Fd()), dmDevStatus, buf)
+	if callErr.failed() {
+		if callErr.errno == unix.ENXIO {
+			return zero, false, nil
+		}
+		return zero, false, ErrGuardedDirObservation
+	}
+	if cString(hdr.Name[:]) != name || cString(hdr.UUID[:]) != uuid ||
+		hdr.Flags&dmActivePresentFlag == 0 || hdr.Flags&dmSuspendFlag != 0 || hdr.Flags&dmDeferredRemove != 0 ||
+		!validateLinearTable(buf, hdr, sectors, loopIndex) {
+		return zero, false, ErrGuardedDirIdentityMismatch
+	}
+	major := unix.Major(hdr.Dev)
+	minor := unix.Minor(hdr.Dev)
+	dmDev, err := readGuardedDirPath(fmt.Sprintf("/dev/dm-%d", minor), unix.O_RDONLY)
+	if err != nil {
+		return zero, false, ErrGuardedDirIdentityMismatch
+	}
+	defer dmDev.Close()
+	var st unix.Stat_t
+	var seq uint64
+	_, _, seqErr := unix.Syscall(unix.SYS_IOCTL, uintptr(dmDev.Fd()), unix.BLKGETDISKSEQ, uintptr(unsafe.Pointer(&seq)))
+	if unix.Fstat(int(dmDev.Fd()), &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFBLK ||
+		unix.Major(uint64(st.Rdev)) != major || unix.Minor(uint64(st.Rdev)) != minor || seqErr != 0 || seq == 0 {
+		return zero, false, ErrGuardedDirIdentityMismatch
+	}
+	dm := nativeidentity.DirDeviceMapper{Name: name, UUID: uuid, DeviceMajor: major, DeviceMinor: minor, DiskSequence: seq, LinearSectors: sectors}
+	if !dm.Valid() || VerifyGuardedDirDM(dm, loopIndex) != nil {
+		return zero, false, ErrGuardedDirIdentityMismatch
+	}
+	return dm, true, nil
+}
+
 // VerifyGuardedDirDM verifies that the enrolled dm-linear device exists, has
 // the exact UUID, device major/minor, disk sequence, and active linear table
 // pointing exclusively at 7:<loopIndex> offset 0.
