@@ -92,6 +92,8 @@ If a host cannot coexist safely without disturbing required services (for exampl
 
 The acceptance manifest must name, for **both** hosts: `acceptance_record`, `owner_config`, `custodian_config`, `fence_config`, `onboarding_config`, and `exclusion_config` (plus the intake broker config). Missing any of them on either host fails the manifest load; a failed, skipped, ineligible, wrong-host, or observation-only onboarding/exclusion result holds that host. Readiness alone never counts as installed turnover.
 
+The manifest also binds installed acceptance to the exact reviewed candidate: `expected_revision` (the reviewed 40-hex source revision) and `binary_digests` (the reviewed SHA-256 of every installed guarded-dir binary). Outcome verification requires the observed `environment.git_sha` to equal `expected_revision` and every observed installed binary digest to equal the reviewed manifest digest, and binds each host's observations to the original allocation and the actual writer placement/release receipts and the custodian terminal receipt (`controller_receipts`). A stale or mismatched build, an incomplete receipt binding, or a fixture presented as an installed result never qualifies. The verification report records that the installed topology passed; it is separate from any proof that CI ran.
+
 Run strictly read-only readiness across both disposable hosts and the writer:
 ```sh
 python3 qualification/guardeddir/run_acceptance.py \

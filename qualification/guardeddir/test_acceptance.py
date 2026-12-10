@@ -26,6 +26,8 @@ def sample_manifest_dict() -> dict:
         "shared_runner_cap": 1,
         "warm_idle": 0,
         "writer_operator_config": "/etc/garm-dir/writer-operator.json",
+        "expected_revision": "a" * 40,
+        "binary_digests": {b: _hex64(str(i + 1)) for i, b in enumerate(run_acceptance.REQUIRED_BINARIES)},
         "host_a": {
             "name": "disposable-host-a",
             "repository_id": "11111111-1111-4111-8111-111111111111",
@@ -122,7 +124,7 @@ def sample_valid_observed_outcome(manifest: run_acceptance.AcceptanceManifest, b
             "protocol_profile": run_acceptance.PINNED_PROTOCOL_PROFILE,
             "workflow_lane": run_acceptance.REQUIRED_WORKFLOW_LANE,
             "allowed_workflow_ids": [88001, 88002],
-            "binary_digests": {b: _hex64(str(i + 1)) for i, b in enumerate(run_acceptance.REQUIRED_BINARIES)},
+            "binary_digests": dict(manifest.binary_digests),
             "host_a_platform": dict(plat),
             "host_b_platform": dict(plat),
         },
@@ -263,6 +265,28 @@ def sample_valid_observed_outcome(manifest: run_acceptance.AcceptanceManifest, b
                 "pool_a_runners": 0,
                 "pool_b_runners": 1,
                 "group_runners": 1,
+            },
+        },
+        "controller_receipts": {
+            "host_a": {
+                "allocation_sha256": _hex64("a"),
+                "original_sha256": _hex64("1"),
+                "request_key": _hex64("2"),
+                "placement_receipt_sha256": _hex64("b"),
+                "release_receipt_sha256": _hex64("f"),
+                "release_id": _hex64("d"),
+                "released_original_sha256": _hex64("1"),
+                "released_request_key": _hex64("2"),
+                "storage_terminal_record_sha256": _hex64("c"),
+                "custodian_checkpoint_sha256": _hex64("c"),
+                "storage_delete_claim": _hex64("9"),
+                "storage_delete_operation": "66666666-6666-4666-8666-666666666666",
+            },
+            "host_b": {
+                "allocation_sha256": _hex64("b"),
+                "original_sha256": _hex64("e"),
+                "request_key": _hex64("f"),
+                "placement_receipt_sha256": _hex64("a"),
             },
         },
         "failure_cases": {
@@ -856,6 +880,110 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
         out = json.loads(buf.getvalue())
         self.assertTrue(out["executed"])
         self.assertTrue(out["passed"])
+
+
+    def test_verifier_binds_installed_acceptance_to_exact_candidate(self) -> None:
+        m = run_acceptance.load_manifest(self.write_json("manifest.json", sample_manifest_dict()))
+        base = datetime.datetime(2026, 12, 9, 0, 0, 0, tzinfo=datetime.timezone.utc)
+        now = base + datetime.timedelta(seconds=305)
+        good = sample_valid_observed_outcome(m, base)
+
+        rc, report = run_acceptance.verify_observed_outcome(m, good, now=now)
+        self.assertEqual(rc, 0, msg=f"unexpected failures: {report['failures']}")
+
+        cases: list[tuple[str, callable, str]] = [
+            (
+                "stale_revision_rejected",
+                lambda d: d["environment"].__setitem__("git_sha", "b" * 40),
+                "expected_revision",
+            ),
+            (
+                "mismatched_binary_digest_rejected",
+                lambda d: d["environment"]["binary_digests"].__setitem__(run_acceptance.REQUIRED_BINARIES[0], _hex64("f")),
+                "does not match the reviewed manifest digest",
+            ),
+            (
+                "missing_binary_digest_rejected",
+                lambda d: d["environment"]["binary_digests"].__delitem__(run_acceptance.REQUIRED_BINARIES[-1]),
+                "must be a 64-char lowercase hex sha256",
+            ),
+            (
+                "extra_binary_digest_rejected",
+                lambda d: d["environment"]["binary_digests"].__setitem__("capacity-unknown-bin", _hex64("e")),
+                "unexpected binary",
+            ),
+            (
+                "missing_controller_receipts_rejected",
+                lambda d: d.__delitem__("controller_receipts"),
+                "missing controller_receipts",
+            ),
+            (
+                "release_receipt_binding_mismatch_rejected",
+                lambda d: d["controller_receipts"]["host_a"].__setitem__("release_id", _hex64("e")),
+                "release_id does not match",
+            ),
+            (
+                "release_receipt_wrong_request_key_rejected",
+                lambda d: d["controller_receipts"]["host_a"].__setitem__("released_request_key", _hex64("c")),
+                "released_request_key does not match",
+            ),
+            (
+                "custodian_checkpoint_binding_mismatch_rejected",
+                lambda d: d["controller_receipts"]["host_a"].__setitem__("custodian_checkpoint_sha256", _hex64("d")),
+                "independent custodian checkpoint",
+            ),
+            (
+                "placement_allocation_mismatch_rejected",
+                lambda d: d["controller_receipts"]["host_b"].__setitem__("allocation_sha256", _hex64("a")),
+                "does not match turnover b_started allocation",
+            ),
+            (
+                "unknown_receipt_entry_rejected",
+                lambda d: d["controller_receipts"].__setitem__("host_c", {"allocation_sha256": _hex64("a")}),
+                "unsupported controller_receipts entry",
+            ),
+        ]
+        for name, mutate, expected in cases:
+            with self.subTest(case=name):
+                bad = copy.deepcopy(good)
+                mutate(bad)
+                rc, report = run_acceptance.verify_observed_outcome(m, bad, now=now)
+                self.assertEqual(rc, 1)
+                self.assertFalse(report["passed"])
+                self.assertTrue(
+                    any(expected in failure for failure in report["failures"]),
+                    msg=f"expected {expected!r} in {report['failures']}",
+                )
+
+        # A fixture presented as an installed result stays rejected even when
+        # every other field is complete, and CI-style evidence classes can
+        # never satisfy the installed verifier.
+        fixture = copy.deepcopy(good)
+        fixture["evidence_class"] = "local_go_race_test"
+        rc, report = run_acceptance.verify_observed_outcome(m, fixture, now=now)
+        self.assertEqual(rc, 1)
+        self.assertFalse(report["executed"])
+        self.assertFalse(report["passed"])
+
+    def test_manifest_requires_reviewed_revision_and_binary_digests(self) -> None:
+        for mutate, needle in (
+            (lambda d: d.__delitem__("expected_revision"), "expected_revision"),
+            (lambda d: d.__setitem__("expected_revision", "zz" * 20), "expected_revision"),
+            (lambda d: d.__delitem__("binary_digests"), "binary_digests"),
+            (
+                lambda d: d["binary_digests"].__delitem__(run_acceptance.REQUIRED_BINARIES[0]),
+                "binary_digests",
+            ),
+            (
+                lambda d: d["binary_digests"].__setitem__(run_acceptance.REQUIRED_BINARIES[0], "not-hex"),
+                "binary_digests",
+            ),
+        ):
+            with self.subTest(needle=needle):
+                bad = sample_manifest_dict()
+                mutate(bad)
+                with self.assertRaises(ValueError):
+                    run_acceptance.load_manifest(self.write_json("bad.json", bad))
 
     def test_readiness_alone_never_counts_as_installed_turnover(self) -> None:
         m = run_acceptance.load_manifest(self.write_json("manifest.json", sample_manifest_dict()))

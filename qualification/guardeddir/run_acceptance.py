@@ -122,6 +122,20 @@ class HostSpec:
 
 
 @dataclasses.dataclass(frozen=True)
+class HostReceipts:
+    allocation_sha256: str
+    original_sha256: str
+    request_key: str
+    release_receipt_sha256: str = ""
+    released_original_sha256: str = ""
+    released_request_key: str = ""
+    storage_terminal_record_sha256: str = ""
+    custodian_checkpoint_sha256: str = ""
+    storage_delete_claim: str = ""
+    storage_delete_operation: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
 class AcceptanceManifest:
     group_id: str
     shared_runner_cap: int
@@ -129,6 +143,8 @@ class AcceptanceManifest:
     writer_operator_config: str
     host_a: HostSpec
     host_b: HostSpec
+    expected_revision: str
+    binary_digests: dict[str, str]
     native_domain_bin: str = "capacity-native-domain"
     custodian_bin: str = "capacity-dir-custodian"
     fence_bin: str = "capacity-dir-fence"
@@ -200,6 +216,17 @@ def load_manifest(path: str) -> AcceptanceManifest:
     if not isinstance(writer_cfg, str) or not writer_cfg.strip():
         raise ValueError("writer_operator_config must be set")
 
+    expected_revision = raw.get("expected_revision")
+    if not _is_hex40(expected_revision):
+        raise ValueError("expected_revision must be the reviewed 40-char lowercase hex git commit SHA")
+
+    binary_digests = raw.get("binary_digests")
+    if not isinstance(binary_digests, dict) or set(binary_digests.keys()) != set(REQUIRED_BINARIES):
+        raise ValueError("binary_digests must map exactly the required installed binaries")
+    for bname, digest in binary_digests.items():
+        if not _is_hex64(digest):
+            raise ValueError(f"binary_digests.{bname} must be a 64-char lowercase hex sha256")
+
     return AcceptanceManifest(
         group_id=group_id.strip(),
         shared_runner_cap=1,
@@ -207,6 +234,8 @@ def load_manifest(path: str) -> AcceptanceManifest:
         writer_operator_config=writer_cfg.strip(),
         host_a=host_a,
         host_b=host_b,
+        expected_revision=expected_revision,
+        binary_digests={name: digest for name, digest in binary_digests.items()},
         native_domain_bin=str(raw.get("native_domain_bin", "capacity-native-domain")),
         custodian_bin=str(raw.get("custodian_bin", "capacity-dir-custodian")),
         fence_bin=str(raw.get("fence_bin", "capacity-dir-fence")),
@@ -455,14 +484,14 @@ def build_outcome_template(manifest: AcceptanceManifest) -> dict[str, Any]:
         "recorded_at": "<RFC3339 UTC timestamp when observed record was finalized>",
         "topology": topo,
         "environment": {
-            "git_sha": "<40-char lowercase hex git commit SHA>",
+            "git_sha": f"<40-char lowercase hex git commit SHA; MUST equal manifest expected_revision {manifest.expected_revision}>",
             "runner_release": PINNED_RUNNER_RELEASE,
             "runner_arch": "x64",
             "runner_archive_sha256": APPROVED_RUNNER_ARCHIVES["x64"],
             "protocol_profile": PINNED_PROTOCOL_PROFILE,
             "workflow_lane": REQUIRED_WORKFLOW_LANE,
             "allowed_workflow_ids": [0],
-            "binary_digests": {name: "<64-char lowercase hex sha256>" for name in REQUIRED_BINARIES},
+            "binary_digests": {name: "<64-char lowercase hex sha256; MUST equal the reviewed manifest digest>" for name in REQUIRED_BINARIES},
             "host_a_platform": dict(host_platform_tpl),
             "host_b_platform": dict(host_platform_tpl),
         },
@@ -606,9 +635,30 @@ def build_outcome_template(manifest: AcceptanceManifest) -> dict[str, Any]:
                 "group_runners": 1,
             },
         },
+        "controller_receipts": {
+            "host_a": {
+                "allocation_sha256": "<64-hex; must equal turnover.a_active.allocation_sha256>",
+                "original_sha256": "<64-hex; must equal turnover.a_active.original_sha256>",
+                "request_key": "<64-hex; must equal turnover.a_active.request_key>",
+                "placement_receipt_sha256": "<64-hex writer placement receipt (dir_allocation_bound_at_placement)>",
+                "release_receipt_sha256": "<64-hex writer atomic release receipt>",
+                "release_id": "<64-hex; must equal turnover.a_release.release_id>",
+                "released_original_sha256": "<64-hex; must equal turnover.a_release.original_sha256>",
+                "released_request_key": "<64-hex; must equal turnover.a_release.request_key>",
+                "storage_terminal_record_sha256": "<64-hex custodian terminal receipt record digest>",
+                "custodian_checkpoint_sha256": "<64-hex; must equal independent custodian checkpoint>",
+                "storage_delete_claim": "<64-hex; must equal storage retirement delete_claim>",
+                "storage_delete_operation": "<UUID; must equal storage retirement delete_operation>",
+            },
+            "host_b": {
+                "allocation_sha256": "<64-hex; must equal turnover.b_started.allocation_sha256>",
+                "original_sha256": "<64-hex; must equal turnover.b_started.original_sha256>",
+                "request_key": "<64-hex; must equal turnover.b_started.request_key>",
+                "placement_receipt_sha256": "<64-hex writer placement receipt (dir_allocation_bound_at_placement)>",
+            },
+        },
         "failure_cases": {
-            "lost_ack": {
-                "injected_phase": "spend_ack",
+            "lost_ack": {                "injected_phase": "spend_ack",
                 "observed_at": "<RFC3339 UTC>",
                 "original_sha256": "<64-hex>",
                 "allocation_sha256": "<64-hex>",
@@ -752,7 +802,10 @@ def verify_observed_outcome(
     if evidence.get("topology") != expected_topo:
         fail("topology does not match manifest (two distinct hosts, two distinct repos/pools, shared cap 1, warm idle 0)")
 
-    # 2. Environment & supported platform versions
+    # 2. Environment & supported platform versions, bound to the exact reviewed
+    # candidate: the installed revision must equal the manifest's expected
+    # revision and every installed binary digest must equal the reviewed
+    # digest. Stale or mismatched builds can never qualify.
     env = evidence.get("environment")
     allowed_wf_ids: list[int] = []
     allowed_repo_ids: list[int] = []
@@ -761,6 +814,8 @@ def verify_observed_outcome(
     else:
         if not _is_hex40(env.get("git_sha")):
             fail("environment.git_sha must be a 40-char lowercase hex SHA")
+        elif env.get("git_sha") != manifest.expected_revision:
+            fail("environment.git_sha does not match the manifest expected_revision (stale or unreviewed build)")
         if env.get("runner_release") != PINNED_RUNNER_RELEASE:
             fail(f"environment.runner_release must equal pinned GitHub-accepted release {PINNED_RUNNER_RELEASE!r}")
         arch = env.get("runner_arch")
@@ -802,6 +857,10 @@ def verify_observed_outcome(
             for bname in REQUIRED_BINARIES:
                 if not _is_hex64(digests.get(bname)):
                     fail(f"environment.binary_digests.{bname} must be a 64-char lowercase hex sha256")
+                elif digests[bname] != manifest.binary_digests[bname]:
+                    fail(f"environment.binary_digests.{bname} does not match the reviewed manifest digest (mismatched installed build)")
+            for bname in sorted(set(digests.keys()) - set(REQUIRED_BINARIES)):
+                fail(f"environment.binary_digests contains unexpected binary {bname!r}")
         for pkey in ("host_a_platform", "host_b_platform"):
             plat = env.get(pkey)
             if not isinstance(plat, dict):
@@ -927,6 +986,8 @@ def verify_observed_outcome(
 
     # 5. Turnover causality, identity binding, intake settlement, original retirement, single release, B start
     turnover = evidence.get("turnover")
+    a_rel_data: dict = {}
+    a_stor_data: dict = {}
     if not isinstance(turnover, dict):
         fail("missing turnover object")
     else:
@@ -938,6 +999,8 @@ def verify_observed_outcome(
         a_stor = turnover.get("a_storage_retirement")
         a_rel = turnover.get("a_release")
         b_start = turnover.get("b_started")
+        a_act_data = a_act if isinstance(a_act, dict) else {}
+        b_start_data = b_start if isinstance(b_start, dict) else {}
 
         a_started_at: datetime.datetime | None = None
         a_orig = ""
@@ -946,6 +1009,8 @@ def verify_observed_outcome(
         a_runner_id = 0
         a_create_claim = ""
         a_start_claim = ""
+        a_rel_data = a_rel if isinstance(a_rel, dict) else {}
+        a_stor_data = a_stor if isinstance(a_stor, dict) else {}
 
         # 5a. A active and owns the only slot
         if not isinstance(a_act, dict):
@@ -1252,6 +1317,71 @@ def verify_observed_outcome(
             check_not_future("turnover.b_started.started_at", b_started_at)
             if a_released_at is not None and b_started_at is not None and b_started_at < a_released_at:
                 fail("turnover.b_started.started_at precedes a_release.released_at (B started before A released)")
+
+    # 5i. Controller/custodian receipts: each host's observations must be
+    # bound to the original allocation AND to the actual writer placement
+    # receipt, the writer atomic-release receipt, and the custodian terminal
+    # receipt. Receipt digests presented without the matching turnover
+    # identities (or vice versa) never qualify.
+    receipts = evidence.get("controller_receipts")
+    if not isinstance(receipts, dict):
+        fail("missing controller_receipts object")
+    else:
+        for unknown in sorted(set(receipts.keys()) - {"host_a", "host_b"}):
+            fail(f"unsupported controller_receipts entry: {unknown!r}")
+
+        def _check_host_receipts(entry_key: str, host_label: str, active: dict) -> dict:
+            entry = receipts.get(entry_key)
+            if not isinstance(entry, dict):
+                fail(f"missing controller_receipts.{entry_key}")
+                return {}
+            for field in ("allocation_sha256", "original_sha256", "request_key", "placement_receipt_sha256"):
+                if not _is_hex64(entry.get(field)):
+                    fail(f"controller_receipts.{entry_key}.{field} must be a 64-char lowercase hex digest")
+            if active:
+                if entry.get("allocation_sha256") != active.get("allocation_sha256"):
+                    fail(f"controller_receipts.{entry_key}.allocation_sha256 does not match turnover {host_label} allocation")
+                if entry.get("original_sha256") != active.get("original_sha256"):
+                    fail(f"controller_receipts.{entry_key}.original_sha256 does not match turnover {host_label} original")
+                if entry.get("request_key") != active.get("request_key"):
+                    fail(f"controller_receipts.{entry_key}.request_key does not match turnover {host_label} request_key")
+            else:
+                fail(f"controller_receipts.{entry_key} has no matching turnover record")
+            return entry
+
+        entry_a = _check_host_receipts("host_a", "a_active", a_act_data)
+        entry_b = _check_host_receipts("host_b", "b_started", b_start_data)
+        if entry_a and entry_a.get("allocation_sha256") == (entry_b.get("allocation_sha256") if entry_b else None):
+            fail("controller_receipts reused one allocation across both hosts")
+
+        if entry_a:
+            if not _is_hex64(entry_a.get("release_receipt_sha256")):
+                fail("controller_receipts.host_a.release_receipt_sha256 must be a 64-char hex writer release receipt")
+            if a_rel_data:
+                if entry_a.get("release_id") != a_rel_data.get("release_id"):
+                    fail("controller_receipts.host_a.release_id does not match turnover.a_release.release_id")
+                if entry_a.get("released_original_sha256") != a_rel_data.get("original_sha256"):
+                    fail("controller_receipts.host_a.released_original_sha256 does not match turnover.a_release.original_sha256")
+                if entry_a.get("released_request_key") != a_rel_data.get("request_key"):
+                    fail("controller_receipts.host_a.released_request_key does not match turnover.a_release.request_key")
+            else:
+                fail("controller_receipts.host_a release binding without turnover.a_release")
+            for field in ("storage_terminal_record_sha256", "custodian_checkpoint_sha256", "storage_delete_claim"):
+                if not _is_hex64(entry_a.get(field)):
+                    fail(f"controller_receipts.host_a.{field} must be a 64-char lowercase hex digest")
+            if not _is_uuid(entry_a.get("storage_delete_operation")):
+                fail("controller_receipts.host_a.storage_delete_operation must be a UUID")
+            if a_stor_data:
+                if entry_a.get("storage_terminal_record_sha256") != a_stor_data.get("receipt_checkpoint_sha256"):
+                    fail("controller_receipts.host_a.storage_terminal_record_sha256 does not match the custodian terminal receipt checkpoint")
+                if entry_a.get("custodian_checkpoint_sha256") != a_stor_data.get("independent_custodian_checkpoint_sha256"):
+                    fail("controller_receipts.host_a.custodian_checkpoint_sha256 does not match the independent custodian checkpoint")
+                if entry_a.get("storage_delete_claim") != a_stor_data.get("delete_claim"):
+                    fail("controller_receipts.host_a.storage_delete_claim does not match storage retirement delete_claim")
+                if entry_a.get("storage_delete_operation") != a_stor_data.get("delete_operation"):
+                    fail("controller_receipts.host_a.storage_delete_operation does not match storage retirement delete_operation")
+            else:
+                fail("controller_receipts.host_a storage binding without turnover.a_storage_retirement")
 
     # 6. Required failure-injection evidence (lost_ack + restart_restore) and any optional cases
     fc = evidence.get("failure_cases")
