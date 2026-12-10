@@ -31,9 +31,22 @@ type GuardedDirRoute struct {
 	ExclusionPolicySHA256 string                       `json:"exclusion_policy_sha256,omitempty"`
 }
 
+// PolicyPinned reports whether the route carries both deployed writer-side
+// exclusion-policy pins: a positive policy_generation and a valid nonzero
+// 64-char lowercase hex exclusion_policy_sha256.
+func (r GuardedDirRoute) PolicyPinned() bool {
+	return r.PolicyGeneration > 0 && nonZeroDigest(r.ExclusionPolicySHA256)
+}
+
+// ValidDeployed reports whether the route is valid for a deployed guarded-dir
+// lane that can admit or release a live charge, including retained-only
+// release routes. Legacy unpinned fixture routes use Valid separately.
+func (r GuardedDirRoute) ValidDeployed() bool {
+	return r.Valid() && r.PolicyPinned()
+}
+
 func (r GuardedDirRoute) Valid() bool {
-	policyOK := (r.PolicyGeneration == 0 && r.ExclusionPolicySHA256 == "") ||
-		(r.PolicyGeneration > 0 && nonZeroDigest(r.ExclusionPolicySHA256))
+	policyOK := (r.PolicyGeneration == 0 && r.ExclusionPolicySHA256 == "") || r.PolicyPinned()
 	return r.Allocation.Valid() && r.Allocation.NativeProject == "default" && nonZeroDigest(r.OwnerKey) && nonZeroDigest(r.StorageKey) &&
 		r.OwnerKey != r.StorageKey && r.FreeFloor > 0 && policyOK &&
 		(r.PreviousAllocationSHA == "" || r.Allocation.Staged() && nonZeroDigest(r.PreviousAllocationSHA) && r.PreviousAllocationSHA != r.Allocation.Digest())

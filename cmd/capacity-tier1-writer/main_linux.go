@@ -45,11 +45,12 @@ import (
 )
 
 var (
-	errOptInRequired       = errors.New("tier1 writer serving is default-off; pass --allow-experimental-tier1-writer explicitly")
-	errConfig              = errors.New("invalid tier1 writer configuration")
-	errGuardedOwnerCustody = errors.New("installed Tier 1 scaling disabled: independently pinned owner write-attempt custody is unavailable")
-	errGuardedOwnerEpoch   = errors.New("installed Tier 1 scaling disabled: the exact enrolled owner incarnation and scope are required")
-	errGuardedZFS          = errors.New("installed Tier 1 scaling disabled: the exact owner policy must enroll a ZFS dataset for each guarded pool")
+	errOptInRequired        = errors.New("tier1 writer serving is default-off; pass --allow-experimental-tier1-writer explicitly")
+	errConfig               = errors.New("invalid tier1 writer configuration")
+	errGuardedDirPolicyPins = fmt.Errorf("%w: deployed guarded-dir route requires positive policy_generation and valid nonzero exclusion_policy_sha256", errConfig)
+	errGuardedOwnerCustody  = errors.New("installed Tier 1 scaling disabled: independently pinned owner write-attempt custody is unavailable")
+	errGuardedOwnerEpoch    = errors.New("installed Tier 1 scaling disabled: the exact enrolled owner incarnation and scope are required")
+	errGuardedZFS           = errors.New("installed Tier 1 scaling disabled: the exact owner policy must enroll a ZFS dataset for each guarded pool")
 )
 
 type writerGarmConfig struct {
@@ -164,7 +165,10 @@ func validateServeConfig(cfg writerServeConfig) error {
 		return errWriterJobLifecycle
 	}
 	for _, dir := range cfg.GuardedDir {
-		if !dir.Route.Valid() || dir.Route.Allocation.Controller != cfg.Controller || cfg.Pools[dir.Route.Allocation.GARMPoolID].ProviderName != "" {
+		if !dir.Route.PolicyPinned() {
+			return errGuardedDirPolicyPins
+		}
+		if !dir.Route.ValidDeployed() || dir.Route.Allocation.Controller != cfg.Controller || cfg.Pools[dir.Route.Allocation.GARMPoolID].ProviderName != "" {
 			return errConfig
 		}
 		if cfg.GuardedDirRollout != nil && !dir.RetainedOnly && cfg.GuardedDirRollout.Mode == tier1writer.GuardedDirModeCommissionedLive {

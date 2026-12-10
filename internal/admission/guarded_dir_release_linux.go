@@ -95,7 +95,7 @@ func (s *SQLiteStore) ActiveReleaseGuardedDir(ctx context.Context, env Tier1Writ
 
 func releaseGuardedDirTx(tx *sql.Tx, req Request, pin GuardedDirRoute, evidence GuardedDirReleaseEvidence, clock func() time.Time) (Release, error) {
 	a := pin.Allocation
-	if !a.Staged() && req.Key != a.RequestKey || req.Host != a.Host || req.Pool != a.GARMPoolID || req.Resources.Runners != 1 {
+	if !pin.Valid() || !a.Staged() && req.Key != a.RequestKey || req.Host != a.Host || req.Pool != a.GARMPoolID || req.Resources.Runners != 1 {
 		return Release{}, ErrGuardedDirLifecycle
 	}
 	cfg, ready, _, _, err := sqliteMetadata(tx)

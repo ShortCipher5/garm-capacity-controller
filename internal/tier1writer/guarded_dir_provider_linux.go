@@ -131,6 +131,7 @@ func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req 
 		lane := s.dirEntry(key)
 		a, runtime := lane.Route.Allocation, lane.Provider
 		if runtime == nil || runtime.Owner == nil || runtime.Metadata == nil || !a.Staged() || a.Digest() != allocationSHA ||
+			!lane.policyPinsReady() ||
 			a.Host != grant.Spec.Host || a.RepositoryID != profile.Repository || a.GARMPoolID != authority.PoolID ||
 			runtime.Metadata.ConfiguredSourceIdentity() != profile.SourceIdentity ||
 			lane.authorizeRolloutAdmission() != nil ||

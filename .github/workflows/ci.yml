@@ -91,6 +91,9 @@ jobs:
               (mod + "internal/dircustody", "TestOnboardingExcludesCoexistenceConflictInterruptedSetupAndMissingPrereqs"): [],
               (mod + "internal/remotedisktelemetry", "TestGuardedDirDMIoctlLayoutAndLinearTableValidation"): [],
               (mod + "internal/remotedisktelemetry", "TestVerifyNoSurvivingBackingReferencesFailClosedOnStatxAndMappings"): [],
+              (mod + "cmd/capacity-tier1-writer", "TestValidateServeConfigGuardedDirPolicyPins"): [],
+              (mod + "internal/admission", "TestDirAtomicReleaseRequiresExactPolicyPinsAndPreservesCharge"): [],
+              (mod + "internal/tier1writer", "TestGuardedDirPolicyPinsRequiredForAttachRetainedReleaseAndReceiptVerification"): [],
               (mod + "internal/nativeidentity", "TestDirRetirementBindsDMIdentityAndPolicyGeneration"): [],
           }
           test_output = defaultdict(list)

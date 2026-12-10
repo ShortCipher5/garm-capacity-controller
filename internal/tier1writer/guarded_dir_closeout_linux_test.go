@@ -31,21 +31,25 @@ import (
 )
 
 type closeoutFixtureHarness struct {
-	f              *activeWriterFixture
-	srv            *Server
-	store          *admission.SQLiteStore
-	allocator      *Client
-	provider       *Client
-	operator       *Client
-	ownerClient    *Client
-	a, b           nativeidentity.DirAllocation
-	pinA, pinB     admission.GuardedDirRoute
-	owner          *turnoverDirOwner
-	intakeBackend  *acceptanceIntakeBackend
-	ownerIntake    *dirintake.Coordinator
-	allowStorage   *atomic.Bool
-	stalePolicyGen *atomic.Bool
-	jitA           stockjit.Policy
+	f                 *activeWriterFixture
+	srv               *Server
+	store             *admission.SQLiteStore
+	allocator         *Client
+	provider          *Client
+	operator          *Client
+	ownerClient       *Client
+	a, b              nativeidentity.DirAllocation
+	pinA, pinB        admission.GuardedDirRoute
+	owner             *turnoverDirOwner
+	dispatchA         GuardedDirProviderOwner
+	entries           []GuardedDirWriterEnrollment
+	intakeBackend     *acceptanceIntakeBackend
+	ownerIntake       *dirintake.Coordinator
+	allowStorage      *atomic.Bool
+	missingPolicyPins *atomic.Bool
+	stalePolicyGen    *atomic.Bool
+	wrongPolicySHA    *atomic.Bool
+	jitA              stockjit.Policy
 }
 
 func setupCloseoutFixture(t *testing.T, rollout *GuardedDirRolloutPolicy, repoIDA, repoIDB int64, wfA, wfB []int64) *closeoutFixtureHarness {
@@ -103,7 +107,9 @@ func setupCloseoutFixture(t *testing.T, rollout *GuardedDirRolloutPolicy, repoID
 	}
 
 	var allowStorage atomic.Bool
+	var missingPolicyPins atomic.Bool
 	var stalePolicyGen atomic.Bool
+	var wrongPolicySHA atomic.Bool
 	const currentPolicyGen uint64 = 3
 	exclPolicyA := strings.Repeat("1", 64)
 	exclPolicyB := strings.Repeat("2", 64)
@@ -151,13 +157,20 @@ func setupCloseoutFixture(t *testing.T, rollout *GuardedDirRolloutPolicy, repoID
 				send(head)
 			case "/v1/receipt":
 				gen := currentPolicyGen
-				if stalePolicyGen.Load() {
+				policySHA := exclPolicy
+				switch {
+				case missingPolicyPins.Load():
+					gen = 0
+					policySHA = ""
+				case stalePolicyGen.Load():
 					gen = currentPolicyGen - 1
+				case wrongPolicySHA.Load():
+					policySHA = strings.Repeat("9", 64)
 				}
 				st := nativeidentity.DirStorageRetirement{
 					Version: nativeidentity.DirStorageRetirementVersion, StorageBackend: nativeidentity.DirStorageBackend,
 					OriginalSHA256: in.Original.Digest(), AllocationSHA256: alloc.Digest(),
-					PolicyGeneration: gen, ExclusionPolicySHA: exclPolicy,
+					PolicyGeneration: gen, ExclusionPolicySHA: policySHA,
 					DeleteClaim: in.DeleteClaim, DeleteOperation: in.DeleteID,
 					LoopIndex: alloc.LoopIndex, OriginalDiskSeq: alloc.DiskSequence,
 					LoopResult: nativeidentity.DirLoopWithdrawn, BackingResult: nativeidentity.DirBackingRetired,
@@ -236,9 +249,9 @@ func setupCloseoutFixture(t *testing.T, rollout *GuardedDirRolloutPolicy, repoID
 	}
 	return &closeoutFixtureHarness{
 		f: f, srv: srv, store: store, allocator: allocator, provider: provider, operator: operator,
-		ownerClient: ownerClient, a: a, b: b, pinA: pinA, pinB: pinB, owner: owner,
-		intakeBackend: intakeBackend, ownerIntake: ownerIntake, allowStorage: &allowStorage,
-		stalePolicyGen: &stalePolicyGen, jitA: jitA,
+		ownerClient: ownerClient, a: a, b: b, pinA: pinA, pinB: pinB, owner: owner, dispatchA: dispatch,
+		entries: entries, intakeBackend: intakeBackend, ownerIntake: ownerIntake, allowStorage: &allowStorage,
+		missingPolicyPins: &missingPolicyPins, stalePolicyGen: &stalePolicyGen, wrongPolicySHA: &wrongPolicySHA, jitA: jitA,
 	}
 }
 
@@ -579,5 +592,178 @@ func TestGuardedDirBrokerRejectsDeniedNumericRepositoryAndWorkflow(t *testing.T)
 	deniedReq.RepositoryNumericID = 999
 	if deniedReq.Valid() {
 		t.Fatal("CommissionRequest with denied numeric repository ID accepted")
+	}
+}
+
+func TestGuardedDirPolicyPinsRequiredForAttachRetainedReleaseAndReceiptVerification(t *testing.T) {
+	ctx := t.Context()
+	rollout := &GuardedDirRolloutPolicy{
+		Mode:                 GuardedDirModeCommissionedLive,
+		AllowedRepositoryIDs: []int64{101, 202},
+		AllowedWorkflowIDs:   []int64{40},
+		AdmittedHosts: map[string]GuardedDirHostAdmission{
+			"host-a": {Host: "host-a", HostMode: dircustody.HostModeCoexistenceScoped, OnboardingConfigSHA256: strings.Repeat("a", 64), Eligible: true, Commissioned: true},
+			"host-b": {Host: "host-b", HostMode: dircustody.HostModeCoexistenceScoped, OnboardingConfigSHA256: strings.Repeat("b", 64), Eligible: true, Commissioned: true},
+		},
+	}
+	h := setupCloseoutFixture(t, rollout, 101, 202, []int64{40}, []int64{40})
+
+	// 1. Run Repo A on the correctly pinned route, complete work, and settle intake.
+	if err := h.issueGrant(t, h.a, h.f.authA, h.f.hostBindingSeq, "pinned-a"); err != nil {
+		t.Fatalf("pinned repo A grant failed: %v", err)
+	}
+	handleA := h.startRepoA(t)
+	observeFixtureDirJob(t, h.store, h.pinA)
+	dirOwnerClientLeaf := nativeidentity.Fingerprint(h.f.dirOwnerTLS.Certificates[0].Certificate[0])
+	target, err := h.store.ReadActiveGuardedDirDrainTarget(ctx, h.pinA, 1, dirOwnerClientLeaf)
+	if err != nil {
+		t.Fatalf("ReadActiveGuardedDirDrainTarget failed: %v", err)
+	}
+	h.intakeBackend.settled.Store(true)
+	if _, err := h.ownerIntake.CloseAndSettle(ctx, target); err != nil {
+		t.Fatalf("CloseAndSettle failed: %v", err)
+	}
+
+	// 2. Restart writer to test AttachGuardedDirWriter policy-pin enforcement across
+	//    active and retained-only release routes before re-attaching pinned routes.
+	if err := h.srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	srv2, writerServer2 := startTestWriterServer(t, ctx, h.f, h.f.writer1TLS)
+
+	obsRollout := *rollout
+	obsRollout.Mode = GuardedDirModeObservationOnly
+	unpinnedActive := h.entries[0]
+	unpinnedActive.Route.PolicyGeneration = 0
+	unpinnedActive.Route.ExclusionPolicySHA256 = ""
+
+	unpinnedRetained := h.entries[0]
+	unpinnedRetained.RetainedOnly = true
+	unpinnedRetained.Provider = nil
+	unpinnedRetained.OriginalOwner = h.dispatchA
+	unpinnedRetained.Route.PolicyGeneration = 0
+	unpinnedRetained.Route.ExclusionPolicySHA256 = ""
+
+	for _, tc := range []struct {
+		name  string
+		entry GuardedDirWriterEnrollment
+	}{
+		{"commissioned_live_active_unpinned", unpinnedActive},
+		{"observation_only_active_unpinned", func() GuardedDirWriterEnrollment {
+			e := unpinnedActive
+			e.Rollout = &obsRollout
+			return e
+		}()},
+		{"require_policy_pins_active_unpinned", func() GuardedDirWriterEnrollment {
+			e := unpinnedActive
+			e.Rollout = nil
+			e.RequirePolicyPins = true
+			return e
+		}()},
+		{"commissioned_live_retained_only_unpinned", unpinnedRetained},
+		{"observation_only_retained_only_unpinned", func() GuardedDirWriterEnrollment {
+			e := unpinnedRetained
+			e.Rollout = &obsRollout
+			return e
+		}()},
+		{"require_policy_pins_retained_only_unpinned", func() GuardedDirWriterEnrollment {
+			e := unpinnedRetained
+			e.Rollout = nil
+			e.RequirePolicyPins = true
+			return e
+		}()},
+		{"retained_only_all_zero_exclusion_policy_sha256", func() GuardedDirWriterEnrollment {
+			e := unpinnedRetained
+			e.RequirePolicyPins = true
+			e.Route.PolicyGeneration = 3
+			e.Route.ExclusionPolicySHA256 = strings.Repeat("0", 64)
+			return e
+		}()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := srv2.AttachGuardedDirWriter(ctx, []GuardedDirWriterEnrollment{tc.entry}); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("%s: expected ErrUnavailable, got %v", tc.name, err)
+			}
+		})
+	}
+
+	// 3. Re-attach Repo A as a correctly pinned RetainedOnly release route and
+	//    Repo B as a correctly pinned active route (both with RequirePolicyPins: true).
+	pinnedRetainedA := h.entries[0]
+	pinnedRetainedA.RetainedOnly = true
+	pinnedRetainedA.RequirePolicyPins = true
+	pinnedRetainedA.Provider = nil
+	pinnedRetainedA.OriginalOwner = h.dispatchA
+	pinnedActiveB := h.entries[1]
+	pinnedActiveB.RequirePolicyPins = true
+	if err := srv2.AttachGuardedDirWriter(ctx, []GuardedDirWriterEnrollment{pinnedRetainedA, pinnedActiveB}); err != nil {
+		t.Fatalf("correctly pinned retained-only + active routes failed to attach: %v", err)
+	}
+
+	mkClient := func(trust *tls.Config) *Client {
+		c, err := NewClient(ClientConfig{Endpoint: writerServer2.URL, ServerLeafFingerprint: h.f.writer1FP}, trust)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		return c
+	}
+	h.srv = srv2
+	h.store = srv2.Store()
+	h.allocator = mkClient(h.f.allocatorTLS)
+	h.provider = mkClient(h.f.gatewayTLS)
+	h.ownerClient = mkClient(h.f.dirOwnerTLS)
+	h.owner.writer.Store(h.ownerClient)
+
+	delOpA, err := gatewayDeleteOperationID(h.f.authA, handleA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.allowStorage.Store(true)
+
+	// 4. Release-verifier regressions over the retained-only release route:
+	//    any missing or mismatched policy pin in the signed storage receipt MUST
+	//    be rejected, preserving Repo A's original charge and keeping Repo B queued.
+	for _, tc := range []struct {
+		name string
+		flag *atomic.Bool
+	}{
+		{"missing_policy_pins_in_storage_receipt", h.missingPolicyPins},
+		{"stale_policy_generation_in_storage_receipt", h.stalePolicyGen},
+		{"mismatched_exclusion_policy_sha256_in_storage_receipt", h.wrongPolicySHA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.flag.Store(true)
+			defer tc.flag.Store(false)
+			if resp, err := h.provider.DeleteStockProviderWithReason(ctx, delOpA, 1, handleA, h.f.authA); err == nil || resp.Receipt.Outcome == gateway.DeletionReleased {
+				t.Fatalf("%s: charge released despite invalid storage receipt policy binding: %+v %v", tc.name, resp, err)
+			}
+			if err := h.issueGrant(t, h.b, h.f.authB, h.f.dirHostBindingSeqB, "blocked-"+tc.name); err == nil {
+				t.Fatalf("%s: repo B acquired slot despite preserved original charge", tc.name)
+			}
+			st, err := h.store.ReadBrokerGrantState(ctx)
+			if err != nil || st.Allocated.Global.Runners != 1 || st.Allocated.Pools[h.f.poolA].Runners != 1 || st.Allocated.Pools[h.f.poolB].Runners != 0 {
+				t.Fatalf("%s: original charge altered on rejection: %+v %v", tc.name, st.Allocated, err)
+			}
+		})
+	}
+
+	// 5. Correctly pinned positive case: signed storage receipt matching BOTH
+	//    configured policy pins releases Repo A via the retained-only route once,
+	//    replays idempotently, and unblocks Repo B.
+	rel1, err := h.provider.DeleteStockProviderWithReason(ctx, delOpA, 1, handleA, h.f.authA)
+	if err != nil || rel1.Receipt.Outcome != gateway.DeletionReleased {
+		t.Fatalf("correctly pinned retained-only release failed: %+v %v", rel1, err)
+	}
+	rel2, err := h.provider.DeleteStockProviderWithReason(ctx, delOpA, 1, handleA, h.f.authA)
+	if err != nil || rel2.Receipt != rel1.Receipt {
+		t.Fatalf("replayed retained-only DELETE did not return exact idempotent receipt: %+v %v", rel2, err)
+	}
+	if err := h.issueGrant(t, h.b, h.f.authB, h.f.dirHostBindingSeqB, "repo-b-after-retained-release"); err != nil {
+		t.Fatalf("repo B grant failed after correctly pinned retained-only release: %v", err)
+	}
+	finalState, err := h.store.ReadBrokerGrantState(ctx)
+	if err != nil || finalState.Allocated.Global.Runners != 1 || finalState.Allocated.Pools[h.f.poolA].Runners != 0 || finalState.Allocated.Pools[h.f.poolB].Runners != 1 {
+		t.Fatalf("unexpected final allocation state: %+v %v", finalState.Allocated, err)
 	}
 }

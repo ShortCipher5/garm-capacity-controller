@@ -72,6 +72,12 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 	}
 	entries := make([]tier1writer.GuardedDirWriterEnrollment, 0, len(configs))
 	for _, config := range configs {
+		if !config.Route.PolicyPinned() {
+			return errGuardedDirPolicyPins
+		}
+		if !config.Route.ValidDeployed() {
+			return errConfig
+		}
 		leaseTrust, err := securefiles.LoadTLS(config.LeaseTLS)
 		if err != nil {
 			return err
@@ -229,7 +235,7 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 		entries = append(entries, tier1writer.GuardedDirWriterEnrollment{
 			Route: config.Route, Rollout: rollout, RepositoryNumericID: repoNumID,
 			Lease: lease, Reader: reader, Fence: fence, Intake: intake,
-			RequireContinuity: true, ContinuityPin: continuityPin, Continuity: continuity,
+			RequireContinuity: true, RequirePolicyPins: true, ContinuityPin: continuityPin, Continuity: continuity,
 			Provider: provider, RetainedOnly: config.RetainedOnly, OriginalOwner: originalOwner,
 			OwnerEndpoint: config.OwnerEndpoint, OwnerTLS: ownerTrust, CreateSigner: signer,
 			ObservePool: func(ctx context.Context, scope admission.StockProviderAuthority) (stockidentity.Observation, error) {
