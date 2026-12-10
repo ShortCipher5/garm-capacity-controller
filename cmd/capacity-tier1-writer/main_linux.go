@@ -84,6 +84,7 @@ type writerServeConfig struct {
 	pressureAdmissionEnabled bool
 	guardedDirEnabled        bool
 	GuardedDir               []writerGuardedDirConfig                   `json:"guarded_dir,omitempty"`
+	GuardedDirRollout        *tier1writer.GuardedDirRolloutPolicy       `json:"guarded_dir_rollout,omitempty"`
 	GuardedDirJobs           *writerJobLifecycleConfig                  `json:"guarded_dir_jobs,omitempty"`
 	PressureAdmission        *writerPressureAdmissionConfig             `json:"tier3_pressure,omitempty"`
 	JobLifecycle             *writerJobLifecycleConfig                  `json:"job_lifecycle,omitempty"`
@@ -151,6 +152,11 @@ func validateListenAddr(addr string) error {
 }
 
 func validateServeConfig(cfg writerServeConfig) error {
+	if cfg.GuardedDirRollout != nil {
+		if cfg.GuardedDirRollout.Validate() != nil || len(cfg.GuardedDir) == 0 {
+			return errConfig
+		}
+	}
 	if cfg.guardedDirEnabled != (len(cfg.GuardedDir) != 0) || len(cfg.GuardedDir) > 512 {
 		return errConfig
 	}
@@ -160,6 +166,19 @@ func validateServeConfig(cfg writerServeConfig) error {
 	for _, dir := range cfg.GuardedDir {
 		if !dir.Route.Valid() || dir.Route.Allocation.Controller != cfg.Controller || cfg.Pools[dir.Route.Allocation.GARMPoolID].ProviderName != "" {
 			return errConfig
+		}
+		if cfg.GuardedDirRollout != nil && !dir.RetainedOnly && cfg.GuardedDirRollout.Mode == tier1writer.GuardedDirModeCommissionedLive {
+			repoID := dir.RepositoryNumericID
+			var wfIDs []int64
+			if dir.Provider != nil {
+				if repoID == 0 {
+					repoID = dir.Provider.RepositoryNumericID
+				}
+				wfIDs = dir.Provider.AllowedWorkflowIDs
+			}
+			if cfg.GuardedDirRollout.AuthorizeAdmission(dir.Route.Allocation.Host, repoID, wfIDs) != nil {
+				return errConfig
+			}
 		}
 	}
 
@@ -393,7 +412,7 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 	}
 
 	if cfg.guardedDirEnabled {
-		if err := installGuardedDirWriter(ctx, srv, cfg.GuardedDir, cfg.Garm, cfg.Controller); err != nil {
+		if err := installGuardedDirWriter(ctx, srv, cfg.GuardedDir, cfg.GuardedDirRollout, cfg.Garm, cfg.Controller); err != nil {
 			return err
 		}
 	}
@@ -525,22 +544,32 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		if !*allow {
-			return errOptInRequired
-		}
 		if fs.NArg() != 0 || *cfgPath == "" {
+			if !*allow {
+				return errOptInRequired
+			}
 			return errConfig
 		}
 		raw, err := securefiles.Read(*cfgPath, 2<<20)
 		if err != nil {
+			if !*allow {
+				return errOptInRequired
+			}
 			return err
 		}
 		var cfg writerServeConfig
 		if err := gatewayrpc.Decode(bytes.NewReader(raw), &cfg); err != nil {
+			if !*allow {
+				return errOptInRequired
+			}
 			return errConfig
 		}
+		commissionedLive := cfg.GuardedDirRollout != nil && cfg.GuardedDirRollout.CommissionedLiveReady() && len(cfg.GuardedDir) > 0
+		if !*allow && !commissionedLive {
+			return errOptInRequired
+		}
 		cfg.siteAssignments = *siteAssignments
-		cfg.guardedDirEnabled = *guardedDir
+		cfg.guardedDirEnabled = *guardedDir || commissionedLive
 		cfg.jobUsageEnabled = *jobUsage
 		cfg.pressureAdmissionEnabled = *pressureAdmission
 		if err := validateServeConfig(cfg); err != nil {

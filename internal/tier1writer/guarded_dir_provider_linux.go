@@ -39,6 +39,7 @@ type GuardedDirProviderEnrollment struct {
 	BrokerPublicKey         ed25519.PublicKey
 	RequireBrokerCommission bool
 	RunnerArch              string
+	RepositoryNumericID     int64
 	AllowedWorkflowIDs      []int64
 }
 
@@ -132,6 +133,7 @@ func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req 
 		if runtime == nil || runtime.Owner == nil || runtime.Metadata == nil || !a.Staged() || a.Digest() != allocationSHA ||
 			a.Host != grant.Spec.Host || a.RepositoryID != profile.Repository || a.GARMPoolID != authority.PoolID ||
 			runtime.Metadata.ConfiguredSourceIdentity() != profile.SourceIdentity ||
+			lane.authorizeRolloutAdmission() != nil ||
 			s.store.CheckGuardedDirCurrentGeneration(ctx, lane.Route) != nil ||
 			(lane.Fence != nil && lane.Fence.VerifyCurrent(ctx, a) != nil) {
 			continue
@@ -189,18 +191,28 @@ func (s *Server) createGuardedDirProvider(ctx context.Context, peer string, req 
 				}
 			}
 			ownerRec := owner.Record()
+			repoNumericID := lane.RepositoryNumericID
+			if repoNumericID == 0 {
+				repoNumericID = runtime.RepositoryNumericID
+			}
+			var allowedRepos []int64
+			if lane.Rollout != nil {
+				allowedRepos = slices.Clone(lane.Rollout.AllowedRepositoryIDs)
+			}
 			creq := dirintake.CommissionRequest{
-				Allocation:         a,
-				RunnerID:           source.Observation().Record().RunnerID,
-				RunnerName:         b.Name,
-				OwnerIncarnation:   ownerRec.Incarnation,
-				OwnerScopeSHA256:   ownerRec.ScopeSHA256,
-				WriterGeneration:   req.Generation,
-				RequestKey:         a.RequestKey,
-				RunnerRelease:      image.RunnerRelease,
-				RunnerArch:         runnerArch,
-				WorkflowLane:       protectedboot.WorkflowLaneControlledTest,
-				AllowedWorkflowIDs: slices.Clone(runtime.AllowedWorkflowIDs),
+				Allocation:           a,
+				RunnerID:             source.Observation().Record().RunnerID,
+				RunnerName:           b.Name,
+				OwnerIncarnation:     ownerRec.Incarnation,
+				OwnerScopeSHA256:     ownerRec.ScopeSHA256,
+				WriterGeneration:     req.Generation,
+				RequestKey:           a.RequestKey,
+				RunnerRelease:        image.RunnerRelease,
+				RunnerArch:           runnerArch,
+				WorkflowLane:         protectedboot.WorkflowLaneControlledTest,
+				RepositoryNumericID:  repoNumericID,
+				AllowedRepositoryIDs: allowedRepos,
+				AllowedWorkflowIDs:   slices.Clone(runtime.AllowedWorkflowIDs),
 			}
 			rcpt, err := runtime.BrokerCommission.Commission(ctx, creq)
 			if err != nil || dirintake.VerifyCommissionReceipt(rcpt, runtime.BrokerPublicKey, creq) != nil {

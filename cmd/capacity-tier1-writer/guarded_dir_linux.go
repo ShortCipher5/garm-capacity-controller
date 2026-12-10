@@ -24,6 +24,7 @@ type writerGuardedDirProviderConfig struct {
 	MetadataURL             string               `json:"metadata_url"`
 	GitHubURL               string               `json:"github_url"`
 	RunnerArch              string               `json:"runner_arch,omitempty"`
+	RepositoryNumericID     int64                `json:"repository_numeric_id,omitempty"`
 	AllowedWorkflowIDs      []int64              `json:"allowed_workflow_ids,omitempty"`
 	RequireBrokerCommission bool                 `json:"require_broker_commission,omitempty"`
 }
@@ -44,21 +45,22 @@ type writerGuardedDirIntakeConfig struct {
 }
 
 type writerGuardedDirConfig struct {
-	Provider      *writerGuardedDirProviderConfig `json:"provider,omitempty"`
-	Fence         *writerGuardedDirFenceConfig    `json:"generation_fence,omitempty"`
-	Intake        *writerGuardedDirIntakeConfig   `json:"intake_authority,omitempty"`
-	RetainedOnly  bool                            `json:"retained_only,omitempty"`
-	Route         admission.GuardedDirRoute       `json:"route"`
-	Endpoint      string                          `json:"custodian_endpoint"`
-	ServerSPKI    string                          `json:"custodian_spki_sha256"`
-	LeaseTLS      securefiles.TLSFiles            `json:"lease_tls"`
-	ReaderTLS     securefiles.TLSFiles            `json:"reader_tls"`
-	OwnerEndpoint string                          `json:"owner_endpoint"`
-	OwnerTLS      securefiles.TLSFiles            `json:"owner_tls"`
-	CreateSeed    string                          `json:"create_seed_file,omitempty"`
+	Provider            *writerGuardedDirProviderConfig `json:"provider,omitempty"`
+	Fence               *writerGuardedDirFenceConfig    `json:"generation_fence,omitempty"`
+	Intake              *writerGuardedDirIntakeConfig   `json:"intake_authority,omitempty"`
+	RepositoryNumericID int64                           `json:"repository_numeric_id,omitempty"`
+	RetainedOnly        bool                            `json:"retained_only,omitempty"`
+	Route               admission.GuardedDirRoute       `json:"route"`
+	Endpoint            string                          `json:"custodian_endpoint"`
+	ServerSPKI          string                          `json:"custodian_spki_sha256"`
+	LeaseTLS            securefiles.TLSFiles            `json:"lease_tls"`
+	ReaderTLS           securefiles.TLSFiles            `json:"reader_tls"`
+	OwnerEndpoint       string                          `json:"owner_endpoint"`
+	OwnerTLS            securefiles.TLSFiles            `json:"owner_tls"`
+	CreateSeed          string                          `json:"create_seed_file,omitempty"`
 }
 
-func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, garm writerGarmConfig, controller string) error {
+func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, rollout *tier1writer.GuardedDirRolloutPolicy, garm writerGarmConfig, controller string) error {
 	trust, err := securefiles.LoadTLS(garm.TLS)
 	if err != nil {
 		return err
@@ -215,12 +217,18 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 				BrokerPublicKey:         brokerPub,
 				RequireBrokerCommission: true,
 				RunnerArch:              config.Provider.RunnerArch,
+				RepositoryNumericID:     config.Provider.RepositoryNumericID,
 				AllowedWorkflowIDs:      config.Provider.AllowedWorkflowIDs,
 			}
 		}
 
+		repoNumID := config.RepositoryNumericID
+		if repoNumID == 0 && config.Provider != nil {
+			repoNumID = config.Provider.RepositoryNumericID
+		}
 		entries = append(entries, tier1writer.GuardedDirWriterEnrollment{
-			Route: config.Route, Lease: lease, Reader: reader, Fence: fence, Intake: intake,
+			Route: config.Route, Rollout: rollout, RepositoryNumericID: repoNumID,
+			Lease: lease, Reader: reader, Fence: fence, Intake: intake,
 			RequireContinuity: true, ContinuityPin: continuityPin, Continuity: continuity,
 			Provider: provider, RetainedOnly: config.RetainedOnly, OriginalOwner: originalOwner,
 			OwnerEndpoint: config.OwnerEndpoint, OwnerTLS: ownerTrust, CreateSigner: signer,

@@ -24,17 +24,33 @@ const (
 // START. Provider JSON never supplies trust; every identity comes from the
 // writer's verified stock observation and live owner epoch.
 type CommissionRequest struct {
-	Allocation         nativeidentity.DirAllocation `json:"allocation"`
-	RunnerID           int64                        `json:"runner_id"`
-	RunnerName         string                       `json:"runner_name"`
-	OwnerIncarnation   string                       `json:"owner_incarnation"`
-	OwnerScopeSHA256   string                       `json:"owner_scope_sha256"`
-	WriterGeneration   uint64                       `json:"writer_generation"`
-	RequestKey         string                       `json:"request_key"`
-	RunnerRelease      string                       `json:"runner_release"`
-	RunnerArch         string                       `json:"runner_arch"`
-	WorkflowLane       string                       `json:"workflow_lane"`
-	AllowedWorkflowIDs []int64                      `json:"allowed_workflow_ids"`
+	Allocation           nativeidentity.DirAllocation `json:"allocation"`
+	RunnerID             int64                        `json:"runner_id"`
+	RunnerName           string                       `json:"runner_name"`
+	OwnerIncarnation     string                       `json:"owner_incarnation"`
+	OwnerScopeSHA256     string                       `json:"owner_scope_sha256"`
+	WriterGeneration     uint64                       `json:"writer_generation"`
+	RequestKey           string                       `json:"request_key"`
+	RunnerRelease        string                       `json:"runner_release"`
+	RunnerArch           string                       `json:"runner_arch"`
+	WorkflowLane         string                       `json:"workflow_lane"`
+	RepositoryNumericID  int64                        `json:"repository_numeric_id,omitempty"`
+	AllowedRepositoryIDs []int64                      `json:"allowed_repository_ids,omitempty"`
+	AllowedWorkflowIDs   []int64                      `json:"allowed_workflow_ids"`
+}
+
+func validSortedPositiveIDs(ids []int64, limit int) bool {
+	if len(ids) == 0 || len(ids) > limit {
+		return false
+	}
+	var prev int64
+	for _, id := range ids {
+		if id <= 0 || id <= prev {
+			return false
+		}
+		prev = id
+	}
+	return true
 }
 
 func (r CommissionRequest) Valid() bool {
@@ -45,8 +61,28 @@ func (r CommissionRequest) Valid() bool {
 		r.Allocation.OwnerScopeSHA256 != r.OwnerScopeSHA256 ||
 		r.WriterGeneration == 0 || r.RequestKey != r.Allocation.RequestKey ||
 		r.WorkflowLane != protectedboot.WorkflowLaneControlledTest ||
-		len(r.AllowedWorkflowIDs) == 0 {
+		!validSortedPositiveIDs(r.AllowedWorkflowIDs, 64) {
 		return false
+	}
+	if r.RepositoryNumericID < 0 {
+		return false
+	}
+	if len(r.AllowedRepositoryIDs) > 0 {
+		if !validSortedPositiveIDs(r.AllowedRepositoryIDs, 64) {
+			return false
+		}
+		if r.RepositoryNumericID > 0 {
+			found := false
+			for _, id := range r.AllowedRepositoryIDs {
+				if id == r.RepositoryNumericID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
 	}
 	if _, err := protectedboot.ApprovedRunnerArchiveFor(r.RunnerRelease, r.RunnerArch); err != nil {
 		return false

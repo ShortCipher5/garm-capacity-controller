@@ -36,22 +36,42 @@ const (
 )
 
 type GuardedDirWriterEnrollment struct {
-	Provider          *GuardedDirProviderEnrollment
-	RetainedOnly      bool
-	OriginalOwner     GuardedDirProviderOwner
-	Intake            GuardedDirIntakeReader
-	RequireContinuity bool
-	ContinuityPin     dirintake.ContinuityPin
-	Continuity        *dirintake.ContinuityClient
-	Fence             GuardedDirGenerationFence
-	Route             admission.GuardedDirRoute
-	Lease             *dircustody.Client
-	Reader            *dircustody.Client
-	OwnerEndpoint     string
-	OwnerTLS          *tls.Config
-	CreateSigner      ed25519.PrivateKey
-	ObservePool       func(context.Context, admission.StockProviderAuthority) (stockidentity.Observation, error)
-	owner             nativeidentity.Configuration
+	Provider            *GuardedDirProviderEnrollment
+	Rollout             *GuardedDirRolloutPolicy
+	RepositoryNumericID int64
+	AllowedWorkflowIDs  []int64
+	RetainedOnly        bool
+	OriginalOwner       GuardedDirProviderOwner
+	Intake              GuardedDirIntakeReader
+	RequireContinuity   bool
+	ContinuityPin       dirintake.ContinuityPin
+	Continuity          *dirintake.ContinuityClient
+	Fence               GuardedDirGenerationFence
+	Route               admission.GuardedDirRoute
+	Lease               *dircustody.Client
+	Reader              *dircustody.Client
+	OwnerEndpoint       string
+	OwnerTLS            *tls.Config
+	CreateSigner        ed25519.PrivateKey
+	ObservePool         func(context.Context, admission.StockProviderAuthority) (stockidentity.Observation, error)
+	owner               nativeidentity.Configuration
+}
+
+func (e GuardedDirWriterEnrollment) authorizeRolloutAdmission() error {
+	if e.Rollout == nil {
+		return nil
+	}
+	repoID := e.RepositoryNumericID
+	workflowIDs := e.AllowedWorkflowIDs
+	if e.Provider != nil {
+		if repoID == 0 {
+			repoID = e.Provider.RepositoryNumericID
+		}
+		if len(workflowIDs) == 0 {
+			workflowIDs = e.Provider.AllowedWorkflowIDs
+		}
+	}
+	return e.Rollout.AuthorizeAdmission(e.Route.Allocation.Host, repoID, workflowIDs)
 }
 
 type GuardedDirGrantRequest struct {
@@ -151,6 +171,11 @@ func (s *Server) AttachGuardedDirWriter(ctx context.Context, entries []GuardedDi
 		}
 		if entry.RetainedOnly && (!a.Staged() || entry.Provider != nil) {
 			return ErrUnavailable
+		}
+		if entry.Rollout != nil {
+			if entry.Rollout.Validate() != nil {
+				return ErrUnavailable
+			}
 		}
 		if a.StorageLayout == nativeidentity.DirCapsuleLayout &&
 			(!entry.RequireContinuity || !entry.ContinuityPin.Valid() || entry.Intake == nil ||
@@ -311,7 +336,7 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			return true
 		}
 		lane := s.dirEntry(in.RequestKey)
-		if lane.Lease == nil || (lane.Fence != nil && lane.Fence.VerifyCurrent(ctx, lane.Route.Allocation) != nil) {
+		if lane.Lease == nil || lane.authorizeRolloutAdmission() != nil || (lane.Fence != nil && lane.Fence.VerifyCurrent(ctx, lane.Route.Allocation) != nil) {
 			failed()
 			return true
 		}
@@ -344,7 +369,7 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 			return true
 		}
 		lane := s.dirEntry(in.Placement.Key)
-		if lane.Lease == nil || (lane.Fence != nil && lane.Fence.VerifyCurrent(ctx, lane.Route.Allocation) != nil) {
+		if lane.Lease == nil || lane.authorizeRolloutAdmission() != nil || (lane.Fence != nil && lane.Fence.VerifyCurrent(ctx, lane.Route.Allocation) != nil) {
 			failed()
 			return true
 		}
@@ -378,6 +403,7 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 		}
 		lane := s.dirEntry(in.RequestKey)
 		if lane.Lease == nil || len(lane.CreateSigner) == 0 || peer != lane.owner.OwnerClientLeaf ||
+			(!afterCreate && lane.authorizeRolloutAdmission() != nil) ||
 			(lane.Fence != nil && lane.Fence.VerifyCurrent(ctx, lane.Route.Allocation) != nil) {
 			failed()
 			return true

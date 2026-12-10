@@ -37,6 +37,10 @@
     "runner_archive_sha256": "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40",
     "protocol_profile": "github-actions-jit-v2-v1/2.338.2",
     "workflow_lane": "controlled_test_lane",
+    "repository_numeric_id": 0,
+    "allowed_repository_ids": [
+      0
+    ],
     "allowed_workflow_ids": [
       0
     ],

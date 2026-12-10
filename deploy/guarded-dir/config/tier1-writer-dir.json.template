@@ -19,9 +19,29 @@
     }
   },
   "pools": {},
+  "guarded_dir_rollout": {
+    "mode": "observation_only",
+    "allowed_repository_ids": [
+      0
+    ],
+    "allowed_workflow_ids": [
+      0
+    ],
+    "allow_arbitrary_shared_workflows": false,
+    "admitted_hosts": {
+      "disposable-host-a": {
+        "host": "disposable-host-a",
+        "host_mode": "coexistence_scoped",
+        "onboarding_config_sha256": "<64-HEX-HOST-A-ONBOARDING-CONFIG-DIGEST>",
+        "eligible": false,
+        "commissioned": false
+      }
+    }
+  },
   "guarded_dir": [
     {
       "retained_only": false,
+      "repository_numeric_id": 0,
       "route": {
         "allocation": {
           "version": "garm-native-dir-staged-allocation/v2",
@@ -76,6 +96,7 @@
         "metadata_url": "https://127.0.0.1:9430/api/v1/metadata",
         "github_url": "https://github.com/<OWNER>/<TEST-REPO-A>",
         "runner_arch": "x64",
+        "repository_numeric_id": 0,
         "allowed_workflow_ids": [
           0
         ],

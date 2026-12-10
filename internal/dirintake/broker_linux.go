@@ -71,6 +71,8 @@ type BrokerEnrollment struct {
 	RunnerArchiveSHA256    string                              `json:"runner_archive_sha256"`
 	ProtocolProfile        string                              `json:"protocol_profile"`
 	WorkflowLane           string                              `json:"workflow_lane"`
+	RepositoryNumericID    int64                               `json:"repository_numeric_id,omitempty"`
+	AllowedRepositoryIDs   []int64                             `json:"allowed_repository_ids,omitempty"`
 	AllowedWorkflowIDs     []int64                             `json:"allowed_workflow_ids"`
 	AllowedUpstreamHosts   []string                            `json:"allowed_upstream_hosts"`
 	MediationCASHA256      string                              `json:"mediation_ca_sha256,omitempty"`
@@ -99,6 +101,17 @@ func (e BrokerEnrollment) Validate() error {
 			return ErrIntakeConflict
 		}
 		prevWF = wf
+	}
+	if e.RepositoryNumericID < 0 {
+		return ErrIntakeConflict
+	}
+	if len(e.AllowedRepositoryIDs) > 0 {
+		if !validSortedPositiveIDs(e.AllowedRepositoryIDs, 64) {
+			return ErrIntakeConflict
+		}
+		if e.RepositoryNumericID > 0 && !slices.Contains(e.AllowedRepositoryIDs, e.RepositoryNumericID) {
+			return ErrIntakeConflict
+		}
 	}
 	archive, err := protectedboot.ApprovedRunnerArchiveFor(e.RunnerRelease, e.RunnerArch)
 	if err != nil {
@@ -186,6 +199,22 @@ func (e BrokerEnrollment) allowsWorkflow(workflowID int64) bool {
 		return false
 	}
 	return slices.Contains(e.AllowedWorkflowIDs, workflowID)
+}
+
+func (e BrokerEnrollment) allowsRepository(repositoryID int64) bool {
+	if e.RepositoryNumericID == 0 && len(e.AllowedRepositoryIDs) == 0 {
+		return true
+	}
+	if repositoryID <= 0 {
+		return false
+	}
+	if e.RepositoryNumericID > 0 && repositoryID != e.RepositoryNumericID {
+		return false
+	}
+	if len(e.AllowedRepositoryIDs) > 0 && !slices.Contains(e.AllowedRepositoryIDs, repositoryID) {
+		return false
+	}
+	return true
 }
 
 // InFlightIntake records an upstream intake call (session/poll/acquire) before
@@ -1812,6 +1841,7 @@ func (b *Broker) targetMatchesEnrollment(target admission.GuardedDirDrainTarget)
 		target.Original.PreStart.Allocation == b.cfg.Enrollment.Allocation &&
 		target.RunnerID == rid &&
 		target.Original.PreStart.NativeName == rname &&
+		b.cfg.Enrollment.allowsRepository(target.Job.Attempt.RepositoryID) &&
 		b.cfg.Enrollment.allowsWorkflow(target.Job.Attempt.WorkflowID)
 }
 
@@ -1831,7 +1861,9 @@ func (b *Broker) Commission(ctx context.Context, req CommissionRequest) (Commiss
 		req.RunnerRelease != b.cfg.Enrollment.RunnerRelease ||
 		req.RunnerArch != b.cfg.Enrollment.RunnerArch ||
 		req.WorkflowLane != b.cfg.Enrollment.WorkflowLane ||
-		!slices.Equal(req.AllowedWorkflowIDs, b.cfg.Enrollment.AllowedWorkflowIDs) {
+		!slices.Equal(req.AllowedWorkflowIDs, b.cfg.Enrollment.AllowedWorkflowIDs) ||
+		!b.cfg.Enrollment.allowsRepository(req.RepositoryNumericID) ||
+		(len(b.cfg.Enrollment.AllowedRepositoryIDs) > 0 && !slices.Equal(req.AllowedRepositoryIDs, b.cfg.Enrollment.AllowedRepositoryIDs)) {
 		return CommissionReceipt{}, ErrIntakeConflict
 	}
 	if b.mediationCA == nil {
