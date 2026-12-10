@@ -126,12 +126,14 @@ class DisposableExampleTest(unittest.TestCase):
         return proc.stdout
 
     def write_fixture(self, path: pathlib.Path, content: str) -> None:
-        """Write a fixture file through the elevated identity."""
+        """Write a fixture file through the elevated identity and prove the
+        bytes landed (a silent partial write must never satisfy a gate)."""
         proc = subprocess.run(
             self.sudo + ["tee", str(path)],
             input=content, capture_output=True, text=True, timeout=120,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.read_fixture(path), content)
 
     def invoke(self, *argv: str) -> subprocess.CompletedProcess:
         return run(self.sudo + [str(self.bins / argv[0]), *argv[1:]])
@@ -261,7 +263,7 @@ class DisposableExampleTest(unittest.TestCase):
                 "--allow-experimental-tier1-writer", "--allow-experimental-guarded-dir-writer",
                 "--config", str(path),
             )
-            self.assertIn("policy_generation", proc.stderr)
+            self.assertIn("policy_generation", proc.stderr, msg=f"rc={proc.returncode} stderr={proc.stderr!r} stdout={proc.stdout!r}")
         finally:
             self.sudo_run(["rm", "-f", str(path)])
 
@@ -310,7 +312,11 @@ class DisposableExampleTest(unittest.TestCase):
         path = self.rendered / "manifest-bins.json"
         self.write_fixture(path, json.dumps(manifest))
         try:
-            proc = run([sys.executable, str(ACCEPTANCE), "--manifest", str(path), "--mode", "preflight"])
+            # The acceptance preflight is an operator entry point that shells
+            # out to the service binaries; like every binary gate it runs
+            # under the elevated identity, while this test process stays
+            # unprivileged.
+            proc = run(self.sudo + [sys.executable, str(ACCEPTANCE), "--manifest", str(path), "--mode", "preflight"])
             self.assertEqual(proc.returncode, 1, proc.stdout)
             report = json.loads(proc.stdout)
             self.assertEqual(report["result"], "held")
