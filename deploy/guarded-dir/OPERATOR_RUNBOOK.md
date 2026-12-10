@@ -64,7 +64,7 @@ If a host cannot coexist safely without disturbing required services (for exampl
 
 ## 3. Storage Allocation, Independent Custodian, and Exclusion Authority
 
-1. Reserve and mount one exclusive ext4/loop/dm-linear allocation before guest start:
+1. Reserve and mount one exclusive ext4/loop/dm-linear allocation before guest start. The shipped backend is a **named, single-link, root-owned backing file** created with `O_EXCL` under the commissioned platform boundary (`nativeidentity.DirBackingCustodyClass`), not an anonymous `O_TMPFILE` inode: the deterministic path lets the independent custodian re-verify the recorded (device, inode, mount) identity and positively retire or recover the exact allocation after any process restart, which an anonymous inode cannot re-establish once the allocating process exits.
    ```sh
    capacity-dir-custodian allocate /etc/garm-dir-custody/allocate-spec.json
    ```
@@ -81,11 +81,14 @@ If a host cannot coexist safely without disturbing required services (for exampl
    capacity-dir-custodian status /etc/garm-dir-custody/custodian.json
    capacity-dir-exclusion-authority status /etc/garm-dir-exclusion-authority/exclusion.json
    ```
-   If storage is busy (`storage_busy`), continuity is broken (`policy_continuity_lost`), a reboot occurred (`boot_id_mismatch_requires_reconciliation`), or a crash happened mid-retirement (`restart_during_retirement_ambiguous`), the custodian holds the charge and reports the exact reason. Reboot alone never settles GitHub work or releases a charge.
+   If storage is busy (`storage_busy`), a surviving handle reference pins the original backing (`storage_busy` from the reference scan), continuity is broken (`policy_continuity_lost`), a reboot occurred (`boot_id_mismatch_requires_reconciliation`), or a crash happened mid-retirement (`restart_during_retirement_ambiguous`), the custodian holds the charge and reports the exact reason. Reboot alone never settles GitHub work or releases a charge.
+4. Retirement proof the ledger accepts is exactly the signed receipt triplet: `original_loop_removed_unbound_zero_openers` (positive `LOOP_CTL_REMOVE` of the unbound, zero-opener loop), `original_single_link_removed_and_closed` (link count 1 -> 0 plus the custodian's final close under a conflict-free write lease), and `no_surviving_handle_reference_observed` (a scan of every host descriptor table found no other process holding any descriptor to the original backing inode). Unlink, close, or a missing pathname alone are not retirement evidence, and the slot stays charged while any part is unproven.
 
 ---
 
 ## 4. Repeatable Disposable Acceptance Command
+
+The acceptance manifest must name, for **both** hosts: `acceptance_record`, `owner_config`, `custodian_config`, `fence_config`, `onboarding_config`, and `exclusion_config` (plus the intake broker config). Missing any of them on either host fails the manifest load; a failed, skipped, ineligible, wrong-host, or observation-only onboarding/exclusion result holds that host. Readiness alone never counts as installed turnover.
 
 Run strictly read-only readiness across both disposable hosts and the writer:
 ```sh

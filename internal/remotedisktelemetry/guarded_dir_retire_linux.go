@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"time"
@@ -167,8 +168,12 @@ func WithdrawGuardedDirAllocationWithFence(ctx context.Context, original nativei
 }
 
 func unlinkGuardedDirBacking(dir int, name string, fd int, a nativeidentity.DirAllocation, current func() bool) error {
-	// A write lease additionally checks for a conflicting ordinary open.
-	// It is not an exclusion mechanism for O_PATH, file handles or duplicates.
+	// The positive custody proof for the named single-link backing requires
+	// all of: exactly one link (checked by readGuardedBacking), no competing
+	// ordinary open (write lease), no surviving descriptor of any kind in any
+	// other host process (reference scan), then unlink, link count zero, and
+	// the retiring process's own final close. The platform fence stays live
+	// through the final sync.
 	if !readGuardedBacking(fd, a) {
 		return ErrGuardedDirIdentityMismatch
 	}
@@ -192,6 +197,12 @@ func unlinkGuardedDirBacking(dir int, name string, fd int, a nativeidentity.DirA
 	}
 	if !leaseCurrent() {
 		return ErrGuardedDirBusy
+	}
+	if !current() {
+		return ErrGuardedDirFenceLost
+	}
+	if err := verifyNoSurvivingBackingReferences(defaultProcRoot, os.Getpid(), a.BackingFile); err != nil {
+		return err
 	}
 	if !current() {
 		return ErrGuardedDirFenceLost

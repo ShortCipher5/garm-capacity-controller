@@ -9,11 +9,15 @@ stock GARM v0.2.2.
 Modes:
   - `--mode preflight` (default, read-only):
       Checks host acceptance records, dir owner preflight, dir custodian
-      preflight, independent generation fence preflight, optional dir intake
-      broker preflight, and writer status. Emits a READINESS record
-      (`evidence_class: "disposable_installed_readiness"`) with `result` set to
-      `"ready"` or `"held"`. A preflight-only record ALWAYS sets
-      `executed: false` and `passed: false`.
+      preflight, independent generation fence preflight, REQUIRED host
+      onboarding checks, REQUIRED independent storage exclusion authority
+      preflights, optional dir intake broker preflight, and writer status.
+      Emits a READINESS record (`evidence_class: "disposable_installed_readiness"`)
+      with `result` set to `"ready"` or `"held"`. A preflight-only record
+      ALWAYS sets `executed: false` and `passed: false`; readiness alone never
+      counts as installed turnover. An observation-only exclusion authority
+      never reports `ready_for_exclusion_authority` and can never qualify a
+      host for the controlled live lane.
   - `--mode init-outcome-template`:
       Writes an unfilled observed-outcome template bound to the manifest
       topology. The template is guaranteed to fail `verify-outcome` until an
@@ -54,6 +58,15 @@ REQUIRED_WORKFLOW_LANE = "controlled_test_lane"
 PINNED_RUNNER_RELEASE = "2.338.2"
 REQUIRED_PROTOCOL_PROFILE_PREFIX = "github-actions-jit-v2-v1/"
 PINNED_PROTOCOL_PROFILE = REQUIRED_PROTOCOL_PROFILE_PREFIX + PINNED_RUNNER_RELEASE
+# These must equal the signed nativeidentity.DirStorageRetirement receipt
+# result constants produced by the installed custodian; readiness or outcome
+# evidence recording any other string (including a plain DELETE ack, a bare
+# unlink, or the retired pre-proof wording) can never qualify installed live
+# scaling.
+STORAGE_RETIREMENT_LOOP_RESULT = "original_loop_removed_unbound_zero_openers"
+STORAGE_RETIREMENT_BACKING_RESULT = "original_single_link_removed_and_closed"
+STORAGE_RETIREMENT_REFERENCES_RESULT = "no_surviving_handle_reference_observed"
+REQUIRED_EXCLUSION_STATUS = "ready_for_exclusion_authority"
 APPROVED_RUNNER_ARCHIVES = {
     "x64": "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40",
     "arm64": "670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945",
@@ -147,6 +160,8 @@ def load_manifest(path: str) -> AcceptanceManifest:
             "owner_config",
             "custodian_config",
             "fence_config",
+            "onboarding_config",
+            "exclusion_config",
         ):
             if not isinstance(h.get(field), str) or not h[field].strip():
                 raise ValueError(f"{key}.{field} must be a non-empty string")
@@ -155,12 +170,6 @@ def load_manifest(path: str) -> AcceptanceManifest:
             intake_cfg = ""
         if not isinstance(intake_cfg, str):
             raise ValueError(f"{key}.intake_broker_config must be a string")
-        onboard_cfg = h.get("onboarding_config", "") or ""
-        if not isinstance(onboard_cfg, str):
-            raise ValueError(f"{key}.onboarding_config must be a string")
-        exclusion_cfg = h.get("exclusion_config", "") or ""
-        if not isinstance(exclusion_cfg, str):
-            raise ValueError(f"{key}.exclusion_config must be a string")
         prefix_raw = h.get("ssh_prefix", [])
         if not isinstance(prefix_raw, list) or any(not isinstance(x, str) for x in prefix_raw):
             raise ValueError(f"{key}.ssh_prefix must be a list of strings")
@@ -173,8 +182,8 @@ def load_manifest(path: str) -> AcceptanceManifest:
             custodian_config=h["custodian_config"].strip(),
             fence_config=h["fence_config"].strip(),
             intake_broker_config=intake_cfg.strip(),
-            onboarding_config=onboard_cfg.strip(),
-            exclusion_config=exclusion_cfg.strip(),
+            onboarding_config=h["onboarding_config"].strip(),
+            exclusion_config=h["exclusion_config"].strip(),
             ssh_prefix=tuple(prefix_raw),
         )
 
@@ -331,8 +340,12 @@ def preflight_host(manifest: AcceptanceManifest, host: HostSpec, runner: Runner)
     else:
         holds.append(f"{host.name}:intake_broker_config_missing")
 
-    # 6. Optional host onboarding & coexistence eligibility check
-    if host.onboarding_config:
+    # 6. REQUIRED host onboarding & coexistence eligibility check. A missing
+    # config fails at manifest load; a failed, skipped, or ineligible result
+    # holds the host here and in outcome verification.
+    if not host.onboarding_config:
+        holds.append(f"{host.name}:host_onboarding_config_missing")
+    else:
         ok, data, err = invoke([manifest.onboard_bin, "check", host.onboarding_config])
         checks["host_onboarding"] = {"ok": ok, "data": data, "error": err}
         if not ok:
@@ -340,11 +353,18 @@ def preflight_host(manifest: AcceptanceManifest, host: HostSpec, runner: Runner)
         else:
             if data.get("eligible_for_shared_scaling") is not True:
                 holds.append(f"{host.name}:onboarding:host_ineligible_for_shared_scaling")
+            if isinstance(data.get("host"), str) and data["host"] and data["host"] != host.name:
+                holds.append(f"{host.name}:onboarding:wrong_host_evidence")
             for item in data.get("missing_items") or []:
                 holds.append(f"{host.name}:onboarding:{item}")
 
-    # 7. Optional independent storage exclusion authority preflight
-    if host.exclusion_config:
+    # 7. REQUIRED independent storage exclusion authority preflight. An
+    # observation-only or uncommissioned authority never reports
+    # ready_for_exclusion_authority, so it can never qualify a host for the
+    # controlled live lane.
+    if not host.exclusion_config:
+        holds.append(f"{host.name}:dir_exclusion_authority_config_missing")
+    else:
         ok, data, err = invoke([manifest.exclusion_bin, "preflight", host.exclusion_config])
         checks["dir_exclusion_authority"] = {"ok": ok, "data": data, "error": err}
         if not ok:
@@ -352,7 +372,7 @@ def preflight_host(manifest: AcceptanceManifest, host: HostSpec, runner: Runner)
         else:
             for reason in data.get("hold_reasons") or []:
                 holds.append(f"{host.name}:exclusion_authority:{reason}")
-            if data.get("status") != "ready_for_exclusion_authority":
+            if data.get("status") != REQUIRED_EXCLUSION_STATUS:
                 holds.append(f"{host.name}:exclusion_authority:not_ready")
 
     return {
@@ -543,8 +563,9 @@ def build_outcome_template(manifest: AcceptanceManifest) -> dict[str, Any]:
                 "allocation_sha256": "<64-hex>",
                 "delete_claim": "<64-hex>",
                 "delete_operation": "<UUID>",
-                "loop_result": "loop_ctl_remove_succeeded",
-                "backing_result": "backing_unlinked_and_closed",
+                "loop_result": STORAGE_RETIREMENT_LOOP_RESULT,
+                "backing_result": STORAGE_RETIREMENT_BACKING_RESULT,
+                "surviving_references_result": STORAGE_RETIREMENT_REFERENCES_RESULT,
                 "physical_withdraw_count": 1,
                 "receipt_checkpoint_sha256": "<64-hex>",
                 "independent_custodian_checkpoint_sha256": "<64-hex>",
@@ -797,6 +818,7 @@ def verify_observed_outcome(
     # 3. Embedded readiness record (must be ready, zero holds, matching topology, non-stale)
     readiness = evidence.get("readiness_record")
     readiness_ts: datetime.datetime | None = None
+    readiness_exclusion_alloc: dict[str, str] = {}
     if not isinstance(readiness, dict):
         fail("missing readiness_record object")
     else:
@@ -819,9 +841,41 @@ def verify_observed_outcome(
                 matching = [r for r in reports if isinstance(r, dict) and r.get("host") == host.name
                             and r.get("repository_id") == host.repository_id and r.get("pool_id") == host.pool_id]
                 checks = matching[0].get("checks") if len(matching) == 1 and matching[0].get("ready") is True else None
-                owner = checks.get("dir_owner") if isinstance(checks, dict) else None
+                if not isinstance(checks, dict):
+                    fail(f"readiness_record.hosts missing ready checks for {host.name}")
+                    continue
+                owner = checks.get("dir_owner")
                 if not isinstance(owner, dict) or owner.get("ok") is not True or not _owner_egress_ready(owner.get("data")):
                     fail(f"readiness_record.hosts missing ready exclusive egress for {host.name}")
+                # REQUIRED onboarding evidence: missing, skipped, failed,
+                # ineligible, or wrong-host onboarding never qualifies a host.
+                onboarding = checks.get("host_onboarding")
+                if not isinstance(onboarding, dict) or onboarding.get("ok") is not True:
+                    fail(f"readiness_record.hosts missing passing host_onboarding for {host.name}")
+                else:
+                    odata = onboarding.get("data")
+                    if not isinstance(odata, dict) or odata.get("eligible_for_shared_scaling") is not True:
+                        fail(f"readiness_record.hosts onboarding not eligible for shared scaling for {host.name}")
+                    elif isinstance(odata.get("host"), str) and odata["host"] and odata["host"] != host.name:
+                        fail(f"readiness_record.hosts onboarding evidence bound to the wrong host for {host.name}")
+                # REQUIRED independent exclusion authority evidence: an
+                # observation-only authority or wrong/stale allocation binding
+                # never qualifies a host for the controlled live lane.
+                exclusion = checks.get("dir_exclusion_authority")
+                if not isinstance(exclusion, dict) or exclusion.get("ok") is not True:
+                    fail(f"readiness_record.hosts missing passing dir_exclusion_authority for {host.name}")
+                else:
+                    edata = exclusion.get("data")
+                    if not isinstance(edata, dict) or edata.get("status") != REQUIRED_EXCLUSION_STATUS:
+                        fail(f"readiness_record.hosts exclusion authority not commissioned ready for {host.name}")
+                    elif edata.get("hold_reasons"):
+                        fail(f"readiness_record.hosts exclusion authority reports hold reasons for {host.name}")
+                    else:
+                        alloc = edata.get("allocation_sha256")
+                        if not _is_hex64(alloc):
+                            fail(f"readiness_record.hosts exclusion authority allocation binding invalid for {host.name}")
+                        else:
+                            readiness_exclusion_alloc[host.name] = alloc
         readiness_ts = _parse_ts(readiness.get("recorded_at"))
         if readiness_ts is None:
             fail("readiness_record.recorded_at must be a valid RFC3339 timestamp")
@@ -890,6 +944,10 @@ def verify_observed_outcome(
                     fail(f"turnover.a_active.{f} must be a 64-char lowercase hex digest")
             a_orig = str(a_act.get("original_sha256", ""))
             a_alloc = str(a_act.get("allocation_sha256", ""))
+            if _is_hex64(a_alloc):
+                bound = readiness_exclusion_alloc.get(manifest.host_a.name)
+                if bound and bound != a_alloc:
+                    fail("turnover.a_active.allocation_sha256 does not match the commissioned exclusion authority binding")
             a_req_key = str(a_act.get("request_key", ""))
             a_create_claim = str(a_act.get("create_claim", ""))
             a_start_claim = str(a_act.get("start_claim", ""))
@@ -1072,10 +1130,12 @@ def verify_observed_outcome(
                 fail("turnover.a_storage_retirement.delete_claim does not match process retirement delete_claim")
             if a_del_op and a_stor.get("delete_operation") != a_del_op:
                 fail("turnover.a_storage_retirement.delete_operation does not match process retirement delete_operation")
-            if a_stor.get("loop_result") != "loop_ctl_remove_succeeded":
-                fail("turnover.a_storage_retirement.loop_result must be 'loop_ctl_remove_succeeded'")
-            if a_stor.get("backing_result") != "backing_unlinked_and_closed":
-                fail("turnover.a_storage_retirement.backing_result must be 'backing_unlinked_and_closed'")
+            if a_stor.get("loop_result") != STORAGE_RETIREMENT_LOOP_RESULT:
+                fail("turnover.a_storage_retirement.loop_result must record the positive original loop removal")
+            if a_stor.get("backing_result") != STORAGE_RETIREMENT_BACKING_RESULT:
+                fail("turnover.a_storage_retirement.backing_result must record the single-link removal and final close")
+            if a_stor.get("surviving_references_result") != STORAGE_RETIREMENT_REFERENCES_RESULT:
+                fail("turnover.a_storage_retirement.surviving_references_result must positively establish no surviving handle")
             if not _eq_int(a_stor, "physical_withdraw_count", 1):
                 fail("turnover.a_storage_retirement.physical_withdraw_count must be 1")
             rcpt_cp = a_stor.get("receipt_checkpoint_sha256")
@@ -1130,6 +1190,10 @@ def verify_observed_outcome(
             for f in ("allocation_sha256", "original_sha256", "request_key", "create_claim", "start_claim"):
                 if not _is_hex64(b_start.get(f)):
                     fail(f"turnover.b_started.{f} must be a 64-char lowercase hex digest")
+            if _is_hex64(b_start.get("allocation_sha256")):
+                bound = readiness_exclusion_alloc.get(manifest.host_b.name)
+                if bound and bound != b_start["allocation_sha256"]:
+                    fail("turnover.b_started.allocation_sha256 does not match the commissioned exclusion authority binding")
             if a_alloc and b_start.get("allocation_sha256") == a_alloc:
                 fail("turnover.b_started reused A's allocation_sha256")
             if a_orig and b_start.get("original_sha256") == a_orig:

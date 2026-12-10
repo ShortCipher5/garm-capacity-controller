@@ -82,7 +82,8 @@ func TestDirAtomicReleaseKeepsOneSharedSlotUntilExactProof(t *testing.T) {
 	storage := nativeidentity.DirStorageRetirement{Version: nativeidentity.DirStorageRetirementVersion, StorageBackend: nativeidentity.DirStorageBackend,
 		OriginalSHA256: original.Digest(), AllocationSHA256: a.Digest(), DeleteClaim: deleted.Claim, DeleteOperation: deleted.Operation,
 		LoopIndex: a.LoopIndex, OriginalDiskSeq: a.DiskSequence, LoopResult: nativeidentity.DirLoopWithdrawn, BackingResult: nativeidentity.DirBackingRetired,
-		TerminalRecord: h('d'), CheckpointSHA256: head.CheckpointSHA256, CheckpointEpoch: head.Epoch, Challenge: challenge,
+		SurvivingReferences: nativeidentity.DirSurvivingReferencesNone,
+		TerminalRecord:      h('d'), CheckpointSHA256: head.CheckpointSHA256, CheckpointEpoch: head.Epoch, Challenge: challenge,
 		CompletedAt: now.Add(-time.Second), ObservedAt: now, ExpiresAt: now.Add(8 * time.Second)}
 	ownerRaw := marshal(nativeidentity.DirProcessRetirementEnvelope{Statement: exec, Signature: sign(owner, exec.Version, exec)})
 	if err := s.transaction(t.Context(), func(tx *sql.Tx) error {
@@ -111,6 +112,9 @@ func TestDirAtomicReleaseKeepsOneSharedSlotUntilExactProof(t *testing.T) {
 	for _, mutant := range []func(*nativeidentity.DirStorageRetirement, *writeranchor.Head){
 		func(s *nativeidentity.DirStorageRetirement, _ *writeranchor.Head) { s.OriginalDiskSeq++ },
 		func(s *nativeidentity.DirStorageRetirement, _ *writeranchor.Head) { s.LoopResult = "delete_ack" },
+		func(s *nativeidentity.DirStorageRetirement, _ *writeranchor.Head) {
+			s.SurvivingReferences = "surviving_handle_reference"
+		},
 		func(_ *nativeidentity.DirStorageRetirement, h *writeranchor.Head) { h.Epoch++ },
 	} {
 		u, v := storage, head

@@ -146,7 +146,13 @@ func ValidateAllocateSpec(spec AllocateSpec) error {
 // to a reserved loop device (and optional dm-linear target), mounts it privately
 // at SourceDirectory, probes the exact kernel identities, and persists a
 // durable reservation record outside the controller rollback domain.
-// Any failure unwinds partial kernel state created in this call and never falls
+// The backing is a named single-link root-owned file created with O_EXCL under
+// the commissioned platform boundary (nativeidentity.DirBackingCustodyClass):
+// the deterministic path lets the independent custodian re-verify the recorded
+// (device, inode, mount) identity and positively retire or recover the exact
+// allocation after any process restart, which an anonymous O_TMPFILE inode
+// could never re-establish once the allocating process exits. Any failure
+// unwinds partial kernel state created in this call and never falls
 // back to an unverified dir pool.
 func AllocateStorage(ctx context.Context, spec AllocateSpec) (AllocationResult, error) {
 	var zero AllocationResult

@@ -356,7 +356,8 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 				s := nativeidentity.DirStorageRetirement{Version: nativeidentity.DirStorageRetirementVersion, StorageBackend: nativeidentity.DirStorageBackend,
 					OriginalSHA256: in.Original.Digest(), AllocationSHA256: a.Digest(), DeleteClaim: in.DeleteClaim, DeleteOperation: in.DeleteID,
 					LoopIndex: a.LoopIndex, OriginalDiskSeq: a.DiskSequence, LoopResult: nativeidentity.DirLoopWithdrawn, BackingResult: nativeidentity.DirBackingRetired,
-					TerminalRecord: strings.Repeat("f", 64), CheckpointSHA256: head.CheckpointSHA256, CheckpointEpoch: head.Epoch, Challenge: in.Challenge,
+					SurvivingReferences: nativeidentity.DirSurvivingReferencesNone,
+					TerminalRecord:      strings.Repeat("f", 64), CheckpointSHA256: head.CheckpointSHA256, CheckpointEpoch: head.Epoch, Challenge: in.Challenge,
 					CompletedAt: now, ObservedAt: now, ExpiresAt: now.Add(10 * time.Second)}
 				send(nativeidentity.DirStorageRetirementEnvelope{Statement: s, Signature: dirFixtureSign(storageKey, s.Version, s)})
 			default:

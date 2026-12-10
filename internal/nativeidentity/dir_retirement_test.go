@@ -34,7 +34,8 @@ func TestDirRetirementRequiresBothCurrentOriginalProofs(t *testing.T) {
 	storage := DirStorageRetirement{Version: DirStorageRetirementVersion, StorageBackend: DirStorageBackend,
 		OriginalSHA256: original.Digest(), AllocationSHA256: a.Digest(), DeleteClaim: trust.DeleteClaim, DeleteOperation: trust.DeleteID,
 		LoopIndex: a.LoopIndex, OriginalDiskSeq: a.DiskSequence, LoopResult: DirLoopWithdrawn, BackingResult: DirBackingRetired,
-		TerminalRecord: h("8"), CheckpointSHA256: trust.CheckpointSHA256, CheckpointEpoch: trust.CheckpointEpoch,
+		SurvivingReferences: DirSurvivingReferencesNone,
+		TerminalRecord:      h("8"), CheckpointSHA256: trust.CheckpointSHA256, CheckpointEpoch: trust.CheckpointEpoch,
 		Challenge: trust.Challenge, CompletedAt: now.Add(-time.Minute), ObservedAt: now, ExpiresAt: now.Add(time.Second)}
 	marshal := func(value any) []byte {
 		t.Helper()
@@ -62,6 +63,12 @@ func TestDirRetirementRequiresBothCurrentOriginalProofs(t *testing.T) {
 		}},
 		{"backing file remains open", func(_ *DirProcessRetirement, s *DirStorageRetirement, _ *DirRetirementTrust) {
 			s.BackingResult = "unlinked"
+		}},
+		{"surviving handle reference", func(_ *DirProcessRetirement, s *DirStorageRetirement, _ *DirRetirementTrust) {
+			s.SurvivingReferences = "one_surviving_handle_reference_observed"
+		}},
+		{"missing surviving-reference evidence", func(_ *DirProcessRetirement, s *DirStorageRetirement, _ *DirRetirementTrust) {
+			s.SurvivingReferences = ""
 		}},
 		{"detached mount still holds the block device", func(_ *DirProcessRetirement, s *DirStorageRetirement, _ *DirRetirementTrust) {
 			s.LoopResult = "loop_clear_acknowledged"

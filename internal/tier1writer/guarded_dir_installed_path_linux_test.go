@@ -591,7 +591,8 @@ func setupInstalledPathEnvWithGrantTTL(t *testing.T, customComm func(dirintake.B
 				DeleteClaim: in.DeleteClaim, DeleteOperation: in.DeleteID,
 				LoopIndex: a.LoopIndex, OriginalDiskSeq: a.DiskSequence,
 				LoopResult: nativeidentity.DirLoopWithdrawn, BackingResult: nativeidentity.DirBackingRetired,
-				TerminalRecord: strings.Repeat("f", 64), CheckpointSHA256: head.CheckpointSHA256,
+				SurvivingReferences: nativeidentity.DirSurvivingReferencesNone,
+				TerminalRecord:      strings.Repeat("f", 64), CheckpointSHA256: head.CheckpointSHA256,
 				CheckpointEpoch: head.Epoch, Challenge: in.Challenge,
 				CompletedAt: now, ObservedAt: now, ExpiresAt: now.Add(10 * time.Second),
 			}

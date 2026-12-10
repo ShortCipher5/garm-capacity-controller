@@ -2,7 +2,7 @@
 
 Entry point for CJ to qualify guarded shared autoscaling on **two distinct disposable logical hosts** (`host_a`, `host_b`) and **two private test repositories** (`repo_a`, `repo_b`) with **shared cap 1** and **warm idle 0**.
 
-The manifest requires intake broker configuration for both hosts. Readiness requires an explicitly ready exclusive egress path from each exact owner. The bundled Incus bridge reports `independent_egress_attachment_unavailable` even when the external signer is configured. nftables observations and namespace identities are diagnostic. The outcome verifier checks the reported v2 interval and exact ordering. CJ verifies the original signed receipts and commissions the actual network boundary separately. [Installed continuity gate](../../deploy/guarded-dir/INSTALL_HANDOFF.md#independent-egress-continuity-gate)
+The manifest requires intake broker, host onboarding, and independent storage exclusion authority configuration for both hosts; omitting any of them on either host fails the manifest load. Readiness requires an explicitly ready exclusive egress path from each exact owner, an eligible onboarding result bound to that exact host, and an exclusion authority reporting `ready_for_exclusion_authority`. An observation-only exclusion authority never qualifies a host for the controlled live lane, and a readiness record alone never counts as installed turnover. The bundled Incus bridge reports `independent_egress_attachment_unavailable` even when the external signer is configured. nftables observations and namespace identities are diagnostic. The outcome verifier checks the reported v2 interval and exact ordering, the exact signed retirement receipt results (positive original loop removal, single-link removal and final close, and no surviving handle reference), and that each commissioned exclusion authority binding matches the turnover allocation for that host. CJ verifies the original signed receipts and commissions the actual network boundary separately. [Installed continuity gate](../../deploy/guarded-dir/INSTALL_HANDOFF.md#independent-egress-continuity-gate)
 
 ## Evidence Separation
 
@@ -52,7 +52,7 @@ python3 qualification/guardeddir/run_acceptance.py \
   --output /var/lib/garm-dir-acceptance/verification.json
 ```
 
-`verify-outcome` rejects mock/local-test evidence classes, unfilled templates, stale readiness or fence proofs, unsupported host/Incus/GARM versions, missing `lost_ack` or `restart_restore` evidence, out-of-order timestamps (e.g. B starting before A releases, job assigned before START, retirement before intake closure), mismatched IDs/checkpoints, double releases, or any unauthorized physical write.
+`verify-outcome` rejects mock/local-test evidence classes, unfilled templates, stale readiness or fence proofs, unsupported host/Incus/GARM versions, missing `lost_ack` or `restart_restore` evidence, out-of-order timestamps (e.g. B starting before A releases, job assigned before START, retirement before intake closure), mismatched IDs/checkpoints, double releases, or any unauthorized physical write. It also rejects missing, skipped, failed, ineligible, stale, or wrong-host host-onboarding evidence and missing, failed, or observation-only independent storage-exclusion evidence for either host, including an exclusion authority binding that does not match that host's turnover allocation.
 
 ## Operator Rollback
 

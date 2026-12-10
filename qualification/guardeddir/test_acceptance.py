@@ -35,6 +35,8 @@ def sample_manifest_dict() -> dict:
             "custodian_config": "/etc/garm-dir/custodian-a.json",
             "fence_config": "/etc/garm-dir/fence-a.json",
             "intake_broker_config": "/etc/garm-dir/intake-broker-a.json",
+            "onboarding_config": "/etc/garm-dir/onboard-a.json",
+            "exclusion_config": "/etc/garm-dir/exclusion-a.json",
         },
         "host_b": {
             "name": "disposable-host-b",
@@ -45,8 +47,14 @@ def sample_manifest_dict() -> dict:
             "custodian_config": "/etc/garm-dir/custodian-b.json",
             "fence_config": "/etc/garm-dir/fence-b.json",
             "intake_broker_config": "/etc/garm-dir/intake-broker-b.json",
+            "onboarding_config": "/etc/garm-dir/onboard-b.json",
+            "exclusion_config": "/etc/garm-dir/exclusion-b.json",
         },
     }
+
+
+def _host_letter_from_config(argv: list[str]) -> str:
+    return "a" if "-a.json" in argv[-1] else "b"
 
 
 def _hex64(ch: str) -> str:
@@ -76,7 +84,19 @@ def sample_valid_observed_outcome(manifest: run_acceptance.AcceptanceManifest, b
             {
                 "host": host.name, "repository_id": host.repository_id, "pool_id": host.pool_id,
                 "ready": True, "checks": {
-                    "dir_owner": {"ok": True, "data": {"egress": {"exclusive_path_ready": True, "transport": "paused_private_capsule", "namespace_handoff": "guardian_owned_listener"}}}
+                    "dir_owner": {"ok": True, "data": {"egress": {"exclusive_path_ready": True, "transport": "paused_private_capsule", "namespace_handoff": "guardian_owned_listener"}}},
+                    "host_onboarding": {
+                        "ok": True,
+                        "data": {"host": host.name, "eligible_for_shared_scaling": True, "missing_items": []},
+                    },
+                    "dir_exclusion_authority": {
+                        "ok": True,
+                        "data": {
+                            "status": run_acceptance.REQUIRED_EXCLUSION_STATUS,
+                            "hold_reasons": [],
+                            "allocation_sha256": _hex64("a") if host.name.endswith("-a") else _hex64("b"),
+                        },
+                    },
                 },
             }
             for host in (manifest.host_a, manifest.host_b)
@@ -205,8 +225,9 @@ def sample_valid_observed_outcome(manifest: run_acceptance.AcceptanceManifest, b
                 "allocation_sha256": _hex64("a"),
                 "delete_claim": _hex64("9"),
                 "delete_operation": "66666666-6666-4666-8666-666666666666",
-                "loop_result": "loop_ctl_remove_succeeded",
-                "backing_result": "backing_unlinked_and_closed",
+                "loop_result": run_acceptance.STORAGE_RETIREMENT_LOOP_RESULT,
+                "backing_result": run_acceptance.STORAGE_RETIREMENT_BACKING_RESULT,
+                "surviving_references_result": run_acceptance.STORAGE_RETIREMENT_REFERENCES_RESULT,
                 "physical_withdraw_count": 1,
                 "receipt_checkpoint_sha256": _hex64("c"),
                 "independent_custodian_checkpoint_sha256": _hex64("c"),
@@ -295,6 +316,15 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_acceptance.load_manifest(self.write_json("bad.json", bad))
 
+    def test_manifest_requires_onboarding_and_exclusion_configs_on_each_host(self) -> None:
+        for host_key in ("host_a", "host_b"):
+            for field in ("onboarding_config", "exclusion_config"):
+                with self.subTest(host=host_key, field=field):
+                    bad = sample_manifest_dict()
+                    del bad[host_key][field]
+                    with self.assertRaises(ValueError):
+                        run_acceptance.load_manifest(self.write_json("bad.json", bad))
+
     def test_preflight_reports_ready_or_held_never_executed_or_passed(self) -> None:
         m = run_acceptance.load_manifest(self.write_json("manifest.json", sample_manifest_dict()))
 
@@ -305,6 +335,15 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
                 return 0, json.dumps({"status": "observation_only", "hold_reasons": ["enforced_runner_intake_closure"]}), ""
             if "preflight" in argv and "intake-broker" in argv[0]:
                 return 0, json.dumps({"status": "observation_only", "hold_reasons": ["enable_broker_false"]}), ""
+            if argv[0] == "capacity-dir-onboard":
+                return 0, json.dumps({
+                    "host": "disposable-host-a" if "-a.json" in argv[-1] else "disposable-host-b",
+                    "eligible_for_shared_scaling": True,
+                    "missing_items": [],
+                }), ""
+            if argv[0] == "capacity-dir-exclusion-authority":
+                # Legacy observation-only path: never ready for the live lane.
+                return 0, json.dumps({"status": "observation_only", "hold_reasons": ["exclusion_authority_disabled_in_config"]}), ""
             if "preflight" in argv:
                 return 0, json.dumps({"status": "ready", "hold_reasons": []}), ""
             if "status" in argv:
@@ -319,6 +358,8 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
         self.assertFalse(held["passed"])
         self.assertIn("disposable-host-a:owner:enforced_runner_intake_closure", held["hold_reasons"])
         self.assertIn("disposable-host-b:intake_broker:enable_broker_false", held["hold_reasons"])
+        self.assertIn("disposable-host-a:exclusion_authority:exclusion_authority_disabled_in_config", held["hold_reasons"])
+        self.assertIn("disposable-host-b:exclusion_authority:not_ready", held["hold_reasons"])
 
         def ready_runner(argv: list[str]) -> tuple[int, str, str]:
             if "--check-dir-acceptance" in argv:
@@ -345,6 +386,18 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
                     "runtime_eligible": True,
                     "inventory_complete": True,
                     "live_assignment_certified": False,
+                }), ""
+            if argv[0] == "capacity-dir-onboard":
+                return 0, json.dumps({
+                    "host": "disposable-host-a" if "-a.json" in argv[-1] else "disposable-host-b",
+                    "eligible_for_shared_scaling": True,
+                    "missing_items": [],
+                }), ""
+            if argv[0] == "capacity-dir-exclusion-authority":
+                return 0, json.dumps({
+                    "status": run_acceptance.REQUIRED_EXCLUSION_STATUS,
+                    "hold_reasons": [],
+                    "allocation_sha256": _hex64("a") if "-a.json" in argv[-1] else _hex64("b"),
                 }), ""
             if "preflight" in argv:
                 return 0, json.dumps({"status": "ready", "hold_reasons": []}), ""
@@ -386,6 +439,69 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
                     f"{m.host_a.name}:owner:independent_egress_attachment_unavailable",
                     held["hold_reasons"],
                 )
+
+        # REQUIRED onboarding evidence: an ineligible or wrong-host host can
+        # never report ready, and readiness alone still never counts as
+        # installed turnover.
+        for case, mutate, expected in (
+            (
+                "onboarding_ineligible_host_a",
+                lambda data: data.__setitem__("eligible_for_shared_scaling", False),
+                f"{m.host_a.name}:onboarding:host_ineligible_for_shared_scaling",
+            ),
+            (
+                "onboarding_missing_item_host_b",
+                lambda data: data.__setitem__("missing_items", ["dm_control_missing"]),
+                f"{m.host_b.name}:onboarding:dm_control_missing",
+            ),
+            (
+                "onboarding_wrong_host_evidence",
+                lambda data: data.__setitem__("host", "some-other-host"),
+                f"{m.host_a.name}:onboarding:wrong_host_evidence",
+            ),
+        ):
+            with self.subTest(case=case):
+                def bad_onboarding(argv: list[str], mutate=mutate) -> tuple[int, str, str]:
+                    rc, out, err = ready_runner(argv)
+                    if argv[0] == "capacity-dir-onboard":
+                        data = json.loads(out)
+                        mutate(data)
+                        out = json.dumps(data)
+                    return rc, out, err
+
+                held = run_acceptance.run_preflight(m, bad_onboarding)
+                self.assertEqual(held["result"], "held")
+                self.assertFalse(held["executed"])
+                self.assertFalse(held["passed"])
+                self.assertIn(expected, held["hold_reasons"])
+
+        # REQUIRED exclusion authority: failed or observation-only authority
+        # evidence holds both hosts out of the controlled live lane.
+        for case, response, expected in (
+            (
+                "exclusion_preflight_failed_host_a",
+                None,
+                f"{m.host_a.name}:dir_exclusion_authority_preflight_failed",
+            ),
+            (
+                "exclusion_observation_only_host_b",
+                {"status": "observation_only", "hold_reasons": ["exclusion_authority_disabled_in_config"]},
+                f"{m.host_b.name}:exclusion_authority:not_ready",
+            ),
+        ):
+            with self.subTest(case=case):
+                def bad_exclusion(argv: list[str], response=response) -> tuple[int, str, str]:
+                    if argv[0] == "capacity-dir-exclusion-authority":
+                        if response is None:
+                            return 1, "", "preflight crashed"
+                        return 0, json.dumps(response), ""
+                    return ready_runner(argv)
+
+                held = run_acceptance.run_preflight(m, bad_exclusion)
+                self.assertEqual(held["result"], "held")
+                self.assertFalse(held["executed"])
+                self.assertFalse(held["passed"])
+                self.assertIn(expected, held["hold_reasons"])
 
     def test_unfilled_outcome_template_is_rejected(self) -> None:
         m = run_acceptance.load_manifest(self.write_json("manifest.json", sample_manifest_dict()))
@@ -601,6 +717,73 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
                 lambda d: d["turnover"]["a_intake_fence"].__setitem__("continuity_digest", "bad"),
                 "continuity_digest must be a 64-char",
             ),
+            (
+                "missing_host_onboarding_readiness_rejected",
+                lambda d: d["readiness_record"]["hosts"][0]["checks"].pop("host_onboarding"),
+                "missing passing host_onboarding",
+            ),
+            (
+                "ineligible_host_onboarding_readiness_rejected",
+                lambda d: d["readiness_record"]["hosts"][1]["checks"]["host_onboarding"]["data"].__setitem__(
+                    "eligible_for_shared_scaling", False
+                ),
+                "onboarding not eligible for shared scaling",
+            ),
+            (
+                "wrong_host_onboarding_readiness_rejected",
+                lambda d: d["readiness_record"]["hosts"][0]["checks"]["host_onboarding"]["data"].__setitem__(
+                    "host", "some-other-host"
+                ),
+                "onboarding evidence bound to the wrong host",
+            ),
+            (
+                "missing_exclusion_authority_readiness_rejected",
+                lambda d: d["readiness_record"]["hosts"][0]["checks"].pop("dir_exclusion_authority"),
+                "missing passing dir_exclusion_authority",
+            ),
+            (
+                "observation_only_exclusion_authority_rejected",
+                lambda d: d["readiness_record"]["hosts"][1]["checks"]["dir_exclusion_authority"]["data"].__setitem__(
+                    "status", "observation_only"
+                ),
+                "exclusion authority not commissioned ready",
+            ),
+            (
+                "exclusion_authority_wrong_allocation_rejected",
+                lambda d: d["readiness_record"]["hosts"][0]["checks"]["dir_exclusion_authority"]["data"].__setitem__(
+                    "allocation_sha256", _hex64("f")
+                ),
+                "does not match the commissioned exclusion authority binding",
+            ),
+            (
+                "b_started_exclusion_binding_mismatch_rejected",
+                lambda d: d["readiness_record"]["hosts"][1]["checks"]["dir_exclusion_authority"]["data"].__setitem__(
+                    "allocation_sha256", _hex64("a")
+                ),
+                "does not match the commissioned exclusion authority binding",
+            ),
+            (
+                "legacy_loop_result_rejected",
+                lambda d: d["turnover"]["a_storage_retirement"].__setitem__("loop_result", "loop_ctl_remove_succeeded"),
+                "loop_result must record the positive original loop removal",
+            ),
+            (
+                "legacy_backing_result_rejected",
+                lambda d: d["turnover"]["a_storage_retirement"].__setitem__("backing_result", "backing_unlinked_and_closed"),
+                "backing_result must record the single-link removal and final close",
+            ),
+            (
+                "missing_surviving_references_result_rejected",
+                lambda d: d["turnover"]["a_storage_retirement"].pop("surviving_references_result"),
+                "surviving_references_result must positively establish no surviving handle",
+            ),
+            (
+                "surviving_handle_result_rejected",
+                lambda d: d["turnover"]["a_storage_retirement"].__setitem__(
+                    "surviving_references_result", "one_surviving_handle_reference_observed"
+                ),
+                "surviving_references_result must positively establish no surviving handle",
+            ),
         ]
 
         for name, mutate, expected_substr in cases:
@@ -653,6 +836,19 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
         self.assertTrue(out["executed"])
         self.assertTrue(out["passed"])
 
+    def test_readiness_alone_never_counts_as_installed_turnover(self) -> None:
+        m = run_acceptance.load_manifest(self.write_json("manifest.json", sample_manifest_dict()))
+        base = datetime.datetime(2026, 12, 9, 0, 0, 0, tzinfo=datetime.timezone.utc)
+        observed = sample_valid_observed_outcome(m, base)
+        readiness_only = observed["readiness_record"]
+        rc, report = run_acceptance.verify_observed_outcome(
+            m, readiness_only, now=base + datetime.timedelta(seconds=305)
+        )
+        self.assertEqual(rc, 1)
+        self.assertFalse(report["executed"])
+        self.assertFalse(report["passed"])
+        self.assertTrue(any("only 'disposable_installed_observed' counts" in f for f in report["failures"]))
+
     def test_rejects_skipped_mock_missing_capability_and_denied_repo(self) -> None:
         manifest_path = self.write_json("manifest.json", sample_manifest_dict())
         m = run_acceptance.load_manifest(manifest_path)
@@ -663,6 +859,7 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
             ("skipped_check", lambda d: d["readiness_record"]["hosts"][0]["checks"].__setitem__("host_onboarding", {"ok": True, "skipped": True}), "skipped check"),
             ("mock_marker", lambda d: d["turnover"]["a_storage_retirement"].__setitem__("mock", True), "mock or local fixture"),
             ("ineligible_host", lambda d: d["readiness_record"]["hosts"][0]["checks"].__setitem__("host_onboarding", {"ok": True, "data": {"eligible_for_shared_scaling": False}}), "ineligible host"),
+            ("failed_exclusion_check", lambda d: d["readiness_record"]["hosts"][1]["checks"].__setitem__("dir_exclusion_authority", {"ok": False, "error": "preflight failed"}), "missing passing dir_exclusion_authority"),
             ("missing_capability", lambda d: d["environment"].__setitem__("missing_capabilities", ["dm_control_missing"]), "missing host capability"),
             ("denied_repo_id", lambda d: d["environment"].__setitem__("allowed_repository_ids", [999999]), "allowed_repository_ids"),
         ]

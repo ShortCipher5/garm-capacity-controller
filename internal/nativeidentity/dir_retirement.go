@@ -11,6 +11,21 @@ const DirProcessRetirementVersion = "garm-native-dir-execution-retirement/v1"
 const DirStorageRetirementVersion = "garm-native-dir-storage-retirement/v1"
 const DirLoopWithdrawn = "original_loop_removed_unbound_zero_openers"
 const DirBackingRetired = "original_single_link_removed_and_closed"
+const DirSurvivingReferencesNone = "no_surviving_handle_reference_observed"
+
+// The shipped retirement evidence set is the named single-link backing design
+// under the commissioned platform boundary, not an anonymous O_TMPFILE inode.
+// A durable allocation identity must be re-verifiable by the independent
+// custodian after any process restart, which requires a deterministic path;
+// an anonymous inode cannot be re-opened once the allocating process exits, so
+// its identity and retirement could never be re-proven. Named backing plus the
+// continuously verified boundary positively establishes durable identity
+// (dev/inode/mount re-verification), exclusive custody (AppArmor traversal and
+// O_PATH denial, BPF cgroup device denial, bounded CapBnd without
+// CAP_DAC_READ_SEARCH, masked mount namespace), and safe restart recovery
+// (records outside the rollback domain, boot-mismatch and ambiguous-intent
+// holds, read-only receipt recovery).
+const DirBackingCustodyClass = "named-single-link-root-owned-under-commissioned-boundary/v1"
 
 // Each signer re-observes the retained terminal record for this challenge. The
 // completion time can be historical (for example after lost acknowledgment),
@@ -35,23 +50,27 @@ type DirProcessRetirement struct {
 }
 
 type DirStorageRetirement struct {
-	Version          string    `json:"version"`
-	StorageBackend   string    `json:"storage_backend"`
-	OriginalSHA256   string    `json:"original_sha256"`
-	AllocationSHA256 string    `json:"allocation_sha256"`
-	DeleteClaim      string    `json:"delete_claim"`
-	DeleteOperation  string    `json:"delete_operation"`
-	LoopIndex        uint32    `json:"loop_index"`
-	OriginalDiskSeq  uint64    `json:"original_disk_sequence"`
-	LoopResult       string    `json:"loop_result"`
-	BackingResult    string    `json:"backing_result"`
-	TerminalRecord   string    `json:"terminal_record_sha256"`
-	CheckpointSHA256 string    `json:"checkpoint_sha256"`
-	CheckpointEpoch  uint64    `json:"checkpoint_epoch"`
-	Challenge        string    `json:"challenge"`
-	CompletedAt      time.Time `json:"completed_at"`
-	ObservedAt       time.Time `json:"observed_at"`
-	ExpiresAt        time.Time `json:"expires_at"`
+	Version          string `json:"version"`
+	StorageBackend   string `json:"storage_backend"`
+	OriginalSHA256   string `json:"original_sha256"`
+	AllocationSHA256 string `json:"allocation_sha256"`
+	DeleteClaim      string `json:"delete_claim"`
+	DeleteOperation  string `json:"delete_operation"`
+	LoopIndex        uint32 `json:"loop_index"`
+	OriginalDiskSeq  uint64 `json:"original_disk_sequence"`
+	LoopResult       string `json:"loop_result"`
+	BackingResult    string `json:"backing_result"`
+	// SurvivingReferences must record DirSurvivingReferencesNone: the retirement
+	// syscalls positively established that no process other than the retiring
+	// custodian held any descriptor referencing the original backing inode.
+	SurvivingReferences string    `json:"surviving_references"`
+	TerminalRecord      string    `json:"terminal_record_sha256"`
+	CheckpointSHA256    string    `json:"checkpoint_sha256"`
+	CheckpointEpoch     uint64    `json:"checkpoint_epoch"`
+	Challenge           string    `json:"challenge"`
+	CompletedAt         time.Time `json:"completed_at"`
+	ObservedAt          time.Time `json:"observed_at"`
+	ExpiresAt           time.Time `json:"expires_at"`
 }
 
 type DirProcessRetirementEnvelope struct {
@@ -144,6 +163,7 @@ func VerifyDirRetirement(ownerRaw, storageRaw []byte, original DirIncarnation, t
 		s.AllocationSHA256 != a.Digest() || s.CheckpointSHA256 != trust.CheckpointSHA256 || s.CheckpointEpoch != trust.CheckpointEpoch ||
 		s.Challenge != trust.Challenge || s.DeleteClaim != trust.DeleteClaim || s.DeleteOperation != trust.DeleteID ||
 		s.LoopIndex != a.LoopIndex || s.OriginalDiskSeq != a.DiskSequence || s.LoopResult != DirLoopWithdrawn || s.BackingResult != DirBackingRetired ||
+		s.SurvivingReferences != DirSurvivingReferencesNone ||
 		!dirDigest(s.TerminalRecord) || !validDirRetirementTime(s.CompletedAt, s.ObservedAt, s.ExpiresAt, now) || s.CompletedAt.Before(o.CompletedAt) {
 		return none, ErrDirCustody
 	}

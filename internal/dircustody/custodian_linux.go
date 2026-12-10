@@ -453,7 +453,8 @@ func (c *Custodian) receipt(ctx context.Context, req RetainedReceiptRequest) (na
 	statement := nativeidentity.DirStorageRetirement{Version: nativeidentity.DirStorageRetirementVersion, StorageBackend: nativeidentity.DirStorageBackend,
 		OriginalSHA256: r.Original.Digest(), AllocationSHA256: a.Digest(), DeleteClaim: r.DeleteClaim, DeleteOperation: r.DeleteID,
 		LoopIndex: a.LoopIndex, OriginalDiskSeq: a.DiskSequence, LoopResult: nativeidentity.DirLoopWithdrawn, BackingResult: nativeidentity.DirBackingRetired,
-		TerminalRecord: key, CheckpointSHA256: head.CheckpointSHA256, CheckpointEpoch: head.Epoch, Challenge: req.Challenge,
+		SurvivingReferences: nativeidentity.DirSurvivingReferencesNone,
+		TerminalRecord:      key, CheckpointSHA256: head.CheckpointSHA256, CheckpointEpoch: head.Epoch, Challenge: req.Challenge,
 		CompletedAt: r.CompletedAt, ObservedAt: now, ExpiresAt: now.Add(5 * time.Second)}
 	return nativeidentity.DirStorageRetirementEnvelope{Statement: statement, Signature: signature(c.signing, nativeidentity.DirStorageRetirementVersion, statement)}, nil
 }
