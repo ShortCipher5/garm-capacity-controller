@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -268,7 +269,13 @@ func TestIntakeBrokerTemplateUsesOnlyContinuityReadCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	// The shipped template carries fill-in placeholders (bare numeric/object
+	// markers and quoted hex tokens). Operators and renderdisposable fill them
+	// before deployment; this decoder check substitutes every placeholder with
+	// null so the strict decoder validates the template's real key set.
+	filled := regexp.MustCompile(`"<[A-Za-z0-9-]+>"`).ReplaceAll(raw, []byte("null"))
+	filled = regexp.MustCompile(`<[A-Za-z0-9-]+>`).ReplaceAll(filled, []byte("null"))
+	dec := json.NewDecoder(bytes.NewReader(filled))
 	dec.DisallowUnknownFields()
 	var cfg configuration
 	if err := dec.Decode(&cfg); err != nil {

@@ -99,10 +99,10 @@
     "daemon_device_pin": {
       "birth_id": "<64-HEX-BIRTH-ID>",
       "cgroup_path": "/sys/fs/cgroup/system.slice/garm-dir-owner.service",
-      "cgroup_inode": <CGROUP-INODE>,
+      "cgroup_inode": "<CGROUP-INODE>",
       "pin_path": "/sys/fs/bpf/garm-dir/dir-daemon-devices-<64-HEX-BIRTH-ID>",
-      "program_id": <PROGRAM-ID>,
-      "link_id": <LINK-ID>,
+      "program_id": "<PROGRAM-ID>",
+      "link_id": "<LINK-ID>",
       "program_sha256": "<DirDaemonProgramSHA256>"
     },
     "daemon_apparmor_profile": "garm-dir-private-daemon-<LOGICAL-HOST-NAME>",

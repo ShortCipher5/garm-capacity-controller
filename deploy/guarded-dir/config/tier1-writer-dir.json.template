@@ -41,7 +41,7 @@
   "guarded_dir": [
     {
       "retained_only": false,
-      "repository_numeric_id": <REPOSITORY-NUMERIC-ID>,
+      "repository_numeric_id": "<REPOSITORY-NUMERIC-ID>",
       "route": {
         "allocation": <STAGED-ALLOCATION-JSON>,
         "owner_public_key_hex": "<64-HEX-HOST-A-OWNER-ED25519-PUB>",
@@ -93,7 +93,7 @@
         "metadata_url": "https://127.0.0.1:9430/api/v1/metadata",
         "github_url": "https://github.com/<OWNER>/<TEST-REPO-A>",
         "runner_arch": "x64",
-        "repository_numeric_id": <REPOSITORY-NUMERIC-ID>,
+        "repository_numeric_id": "<REPOSITORY-NUMERIC-ID>",
         "allowed_workflow_ids": [
           <ALLOWED-WORKFLOW-ID>
         ],
