@@ -100,12 +100,21 @@ func writeRecord(directory *os.File, name string, raw []byte) error {
 	return nil
 }
 
-// replaceRecord atomically updates diagnostic status metadata (such as hold.json).
-// Immutable lifecycle records (enrollment.json, intent.json, terminal.json) must
-// always use writeRecord with RENAME_NOREPLACE.
+// journalWriteGate is nil in production. Tests use it to inject durable-journal
+// write failures without changing production ownership or modes.
+var journalWriteGate func(name string) error
+
+// replaceRecord atomically updates diagnostic status metadata (such as hold.json
+// and the classified withdraw hold). Immutable lifecycle records (enrollment.json,
+// intent.json, terminal.json) must always use writeRecord with RENAME_NOREPLACE.
 func replaceRecord(directory *os.File, name string, raw []byte) error {
 	if len(raw) == 0 || len(raw) > 16384 {
 		return ErrHeld
+	}
+	if journalWriteGate != nil {
+		if err := journalWriteGate(name); err != nil {
+			return err
+		}
 	}
 	dfd, temp := int(directory.Fd()), ".status-"+rand.Text()
 	fd, err := unix.Openat(dfd, temp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)

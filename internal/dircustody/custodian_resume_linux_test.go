@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -238,6 +239,141 @@ func TestDirCustodianRetirementRejectsReplacementReplay(t *testing.T) {
 	if _, err := openC().receipt(t.Context(), RetainedReceiptRequest{original, strings.Repeat("7", 64), req.DeleteClaim, req.DeleteID}); err != nil {
 		t.Fatalf("original receipt must survive replay attempts: %v", err)
 	}
+}
+
+func TestDirCustodianWithdrawHoldDurability(t *testing.T) {
+	owner := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{61}, ed25519.SeedSize))
+	enforcer := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{62}, ed25519.SeedSize))
+	keeper := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{63}, ed25519.SeedSize))
+	openWith := func(e Enrollment, dir string, pins *testAnchor, withdraw func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error) *Custodian {
+		t.Helper()
+		c, err := open(e, dir, pins, owner.Public().(ed25519.PublicKey), enforcer.Public().(ed25519.PublicKey), keeper, withdraw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	provision := func(t *testing.T, tag string) (Enrollment, nativeidentity.DirIncarnation, string, *testAnchor) {
+		t.Helper()
+		e, original := testEnrollment()
+		dir := makeExt4TempDir(t)
+		if err := Provision(dir, e); err != nil {
+			t.Fatal(err)
+		}
+		return e, original, dir, &testAnchor{head: e.InitialHead}
+	}
+
+	t.Run("hard_hold_replaces_busy_and_stays_durable", func(t *testing.T) {
+		e, original, dir, pins := provision(t, "busy-hard")
+		withdrawCalls := 0
+		withdraw := func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error {
+			withdrawCalls++
+			if withdrawCalls == 1 {
+				return remotedisktelemetry.ErrGuardedDirBusy
+			}
+			return remotedisktelemetry.ErrGuardedDirFenceLost
+		}
+		req := testRequest(e, original, owner, enforcer)
+		if err := openWith(e, dir, pins, withdraw).retire(t.Context(), req); !errors.Is(err, ErrHeld) {
+			t.Fatal(err)
+		}
+		if err := openWith(e, dir, pins, withdraw).retire(t.Context(), req); !errors.Is(err, ErrHeld) {
+			t.Fatal(err)
+		}
+		if withdrawCalls != 2 {
+			t.Fatalf("withdraw calls = %d, want 2 (busy resume ran once)", withdrawCalls)
+		}
+		// The later hard hold is durable: further attempts refuse without
+		// re-entering the destructive chain.
+		if err := openWith(e, dir, pins, withdraw).retire(t.Context(), req); !errors.Is(err, ErrHeld) {
+			t.Fatal(err)
+		}
+		if withdrawCalls != 2 {
+			t.Fatalf("hard hold did not stay durable: withdraw calls = %d", withdrawCalls)
+		}
+		st, err := openWith(e, dir, pins, withdraw).Status(t.Context())
+		if err != nil || st.State != "held" || st.HoldReason != "withdraw_failure_requires_reconciliation" {
+			t.Fatalf("status = %+v err=%v", st, err)
+		}
+	})
+
+	t.Run("unrecorded_outcome_holds_without_rerun", func(t *testing.T) {
+		e, original, dir, pins := provision(t, "unrecorded")
+		req := testRequest(e, original, owner, enforcer)
+		_, intentRaw, _, spend := retirementIntent(e, req)
+		seedRecord(t, dir, "intent.json", intentRaw)
+		pins.head = pins.PredictSpend(spend)
+		// The chain entered but its outcome was never recorded (crash around
+		// the attempt, or the classified hold write itself failed).
+		seedRecord(t, dir, "withdraw-attempt.json", canonical(WithdrawAttemptRecord{Intent: commitment("garm-dir-storage-intent/v1", terminalRecord{Original: req.Original, DeleteClaim: req.DeleteClaim, DeleteID: req.DeleteID, ProcessRecord: processTerminalRecord(req), PathDigest: e.Paths.Digest()}), StartedAt: time.Now().UTC()}))
+		withdrawCalls := 0
+		c := openWith(e, dir, pins, func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error {
+			withdrawCalls++
+			return nil
+		})
+		if err := c.retire(t.Context(), req); !errors.Is(err, ErrHeld) {
+			t.Fatal(err)
+		}
+		if withdrawCalls != 0 {
+			t.Fatalf("destructive chain re-ran on uncertain identity: %d calls", withdrawCalls)
+		}
+		st, err := c.Status(t.Context())
+		if err != nil || st.State != "held" || st.HoldReason != "withdraw_outcome_unrecorded_requires_reconciliation" {
+			t.Fatalf("status = %+v err=%v", st, err)
+		}
+	})
+
+	t.Run("failed_hold_write_is_surfaced_and_holds", func(t *testing.T) {
+		e, original, dir, pins := provision(t, "hold-write")
+		req := testRequest(e, original, owner, enforcer)
+		withdrawCalls := 0
+		withdraw := func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error {
+			withdrawCalls++
+			return remotedisktelemetry.ErrGuardedDirBusy
+		}
+		// The classified hold write itself fails: the failure must be surfaced,
+		// not ignored, and the charge must hold with no recorded outcome.
+		journalWriteGate = func(name string) error {
+			if name == "withdraw-hold.json" {
+				return ErrHeld
+			}
+			return nil
+		}
+		t.Cleanup(func() { journalWriteGate = nil })
+		c := openWith(e, dir, pins, withdraw)
+		if err := c.retire(t.Context(), req); !errors.Is(err, ErrHeld) {
+			t.Fatalf("retire err = %v", err)
+		}
+		if withdrawCalls != 1 {
+			t.Fatalf("withdraw calls = %d, want 1", withdrawCalls)
+		}
+		if _, err := os.ReadFile(filepath.Join(dir, "withdraw-hold.json")); err == nil {
+			t.Fatal("hold class was recorded despite journal failure")
+		}
+		st, err := c.Status(t.Context())
+		if err != nil || st.State != "held" {
+			t.Fatalf("status = %+v err=%v", st, err)
+		}
+		// The immediate failure reason is surfaced durably, not ignored.
+		holdRaw, herr := os.ReadFile(filepath.Join(dir, "hold.json"))
+		if herr != nil {
+			t.Fatal(herr)
+		}
+		var hold HoldRecord
+		if json.Unmarshal(holdRaw, &hold) != nil || hold.Reason != "withdraw_hold_record_failed" {
+			t.Fatalf("hold.json = %s", string(holdRaw))
+		}
+		// A later attempt sees an entered chain with no recorded outcome and
+		// holds without re-running the destructive work.
+		journalWriteGate = nil
+		withdrawCalls = 0
+		if err := openWith(e, dir, pins, withdraw).retire(t.Context(), req); !errors.Is(err, ErrHeld) {
+			t.Fatal(err)
+		}
+		if withdrawCalls != 0 {
+			t.Fatalf("destructive chain re-ran after unrecorded outcome: %d calls", withdrawCalls)
+		}
+	})
 }
 
 func TestDirCustodianProvisionRejectsResumedJournals(t *testing.T) {

@@ -100,11 +100,23 @@ type WithdrawnRecord struct {
 // WithdrawHoldRecord durably classifies a failed withdrawal attempt for one
 // exact retirement intent. Only storage_busy may resume: every other class
 // means partial mutation or uncertain identity, so the charge is preserved
-// for explicit reconciliation and the syscall chain is never re-run.
+// for explicit reconciliation and the syscall chain is never re-run. A later
+// hard class replaces an earlier busy class, so a hard hold stays durable.
 type WithdrawHoldRecord struct {
 	Intent     string    `json:"intent_sha256"`
 	Class      string    `json:"class"`
 	RecordedAt time.Time `json:"recorded_at"`
+}
+
+// WithdrawAttemptRecord durably marks that the destructive chain entered for
+// one exact retirement intent. It is written before any syscall and is never
+// overwritten: together with the withdrawn marker and the classified hold it
+// bounds every crash window. An attempt whose outcome was never recorded
+// holds for reconciliation instead of re-running destructive work on
+// uncertain identity.
+type WithdrawAttemptRecord struct {
+	Intent    string    `json:"intent_sha256"`
+	StartedAt time.Time `json:"started_at"`
 }
 
 type retainedAnchor interface {
@@ -451,10 +463,12 @@ func (c *Custodian) retire(ctx context.Context, req RetireRequest) error {
 	}
 
 	// Phase 3: physical withdrawal. withdrawn.json is written only after the
-	// chain returns success; withdraw-hold.json classifies a failed attempt.
-	// Only storage_busy may re-enter the chain (the operator cleared the
-	// surviving reference, and the chain itself re-verifies exact identity at
-	// every step). Every other class preserves the charge untouched.
+	// chain returns success; withdraw-attempt.json marks chain entry before
+	// any syscall; withdraw-hold.json classifies a failed attempt and may be
+	// replaced by a later, harder class (busy -> hard stays durable). Resume
+	// is permitted only on positive, original-bound phase evidence: an
+	// unrecorded outcome holds for reconciliation and never re-runs the
+	// destructive syscalls on uncertain identity.
 	var withdrawn WithdrawnRecord
 	withdrawnRaw, withdrawnErr := readRecord(f, "withdrawn.json")
 	resumeWithdraw := false
@@ -470,6 +484,23 @@ func (c *Custodian) retire(ctx context.Context, req RetireRequest) error {
 		resumeWithdraw = true
 	}
 	if resumeWithdraw {
+		attemptRaw, attemptErr := readRecord(f, "withdraw-attempt.json")
+		switch {
+		case attemptErr == nil:
+			var attempt WithdrawAttemptRecord
+			if json.Unmarshal(attemptRaw, &attempt) != nil || attempt.Intent != recordDigest {
+				c.recordHold(f, "retirement_identity_mismatch", opName)
+				return ErrHeld
+			}
+		case errors.Is(attemptErr, errRecordAbsent):
+			// No chain ever entered: safe to start it.
+			if writeRecord(f, "withdraw-attempt.json", canonical(WithdrawAttemptRecord{Intent: recordDigest, StartedAt: time.Now().UTC()})) != nil {
+				c.recordHold(f, "withdraw_attempt_record_failed", opName)
+				return ErrHeld
+			}
+		default:
+			return ErrHeld
+		}
 		holdRaw, holdErr := readRecord(f, "withdraw-hold.json")
 		if holdErr == nil {
 			var wh WithdrawHoldRecord
@@ -483,10 +514,27 @@ func (c *Custodian) retire(ctx context.Context, req RetireRequest) error {
 			}
 		} else if !errors.Is(holdErr, errRecordAbsent) {
 			return ErrHeld
+		} else if attemptErr == nil {
+			// The chain entered but its outcome was never recorded: either the
+			// classified hold write failed or the process died around the
+			// attempt. The failure class is unknown, so re-running the
+			// destructive chain is forbidden; the charge holds for explicit
+			// reconciliation.
+			c.recordHold(f, "withdraw_outcome_unrecorded_requires_reconciliation", opName)
+			return ErrHeld
 		}
 		if wErr := c.withdraw(ctx, req.Original, e.Paths, process, exclusion); wErr != nil || ctx.Err() != nil {
 			class := classifyWithdrawError(wErr)
-			_ = writeRecord(f, "withdraw-hold.json", canonical(WithdrawHoldRecord{Intent: recordDigest, Class: class, RecordedAt: time.Now().UTC()}))
+			if class == "storage_busy" {
+				class = "storage_busy"
+			}
+			wh := WithdrawHoldRecord{Intent: recordDigest, Class: class, RecordedAt: time.Now().UTC()}
+			if err := replaceRecord(f, "withdraw-hold.json", canonical(wh)); err != nil {
+				// The outcome class is unknown to later attempts, so the
+				// failure is surfaced, not ignored, and the charge holds.
+				c.recordHold(f, "withdraw_hold_record_failed", opName)
+				return ErrHeld
+			}
 			c.recordHold(f, class, opName)
 			return ErrHeld
 		}
@@ -695,7 +743,8 @@ func (c *Custodian) Status(ctx context.Context) (StatusReport, error) {
 				}
 				// A classified withdraw failure decides resumability: only
 				// storage_busy may re-enter the syscall chain; every other
-				// class holds the charge for explicit reconciliation.
+				// class holds the charge for explicit reconciliation. An
+				// entered chain with no recorded outcome holds as well.
 				matched := false
 				if rawHold, err := readRecord(f, "withdraw-hold.json"); err == nil {
 					var wh WithdrawHoldRecord
@@ -707,6 +756,12 @@ func (c *Custodian) Status(ctx context.Context) (StatusReport, error) {
 						} else {
 							out.HoldReason = wh.Class
 						}
+					}
+				} else if errors.Is(err, errRecordAbsent) {
+					if _, attemptErr := readRecord(f, "withdraw-attempt.json"); attemptErr == nil {
+						matched = true
+						out.State = "held"
+						out.HoldReason = "withdraw_outcome_unrecorded_requires_reconciliation"
 					}
 				}
 				if !matched && out.State != "held" {
