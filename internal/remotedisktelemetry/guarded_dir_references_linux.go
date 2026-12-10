@@ -3,33 +3,56 @@ package remotedisktelemetry
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"golang.org/x/sys/unix"
 )
 
 // A successful unlink, close, and missing pathname do not on their own prove
-// that no surviving handle pins the original storage: an O_PATH descriptor or a
-// file handle can keep the unlinked inode referenced without ever conflicting
-// with the write lease. verifyNoSurvivingBackingReferences positively
-// establishes the absence of such references by scanning every host process
-// descriptor table for a reference to the exact enrolled backing
-// (device, inode) before the final unlink. The commissioned platform boundary
-// (AppArmor traversal/O_PATH denial, BPF cgroup device denial, bounded CapBnd
-// without CAP_DAC_READ_SEARCH, masked mount namespace) continuously prevents
-// confined actors from obtaining one, and the write lease detects competing
-// ordinary opens; this scan is the positive detection half of that proof. Any
-// error keeps the slot charged.
+// that no surviving handle or mapping pins the original storage: an O_PATH
+// descriptor, an inherited handle, or a surviving mmap after close(fd) can
+// keep the unlinked inode referenced.
+//
+// Continuous exclusion throughout the allocation's lifetime for confined
+// non-platform actors is enforced by the commissioned platform boundary
+// (enforcing AppArmor profiles denying backing paths and loop/DM devices,
+// pinned BPF cgroup device filter, bounded CapBnd without CAP_DAC_READ_SEARCH,
+// masked backing mount in a private mount namespace, and root-only ownership).
+// Unconfined host root outside confined units and the kernel remain trusted
+// platform components.
+//
+// verifyNoSurvivingBackingReferences is the point-in-time corroborating scan
+// run immediately before the final unlink (not a claim of continuous exclusion
+// by itself). It inspects every other host process's descriptor table
+// (/proc/<pid>/fd) and file-backed virtual memory mappings (/proc/<pid>/maps)
+// for the exact enrolled backing (device, inode). Any unreadable table,
+// malformed/truncated maps file, or failed/incomplete statx metadata check
+// fails closed with ErrGuardedDirObservation and keeps the slot charged.
 const (
-	defaultProcRoot  = "/proc"
-	maxScanPIDs      = 8192
-	maxScanFDsPerPID = 8192
+	defaultProcRoot          = "/proc"
+	maxScanPIDs              = 8192
+	maxScanFDsPerPID         = 8192
+	maxScanMapsBytes         = 4 << 20
+	maxScanMapLines          = 65536
+	requiredBackingStatxMask = unix.STATX_TYPE | unix.STATX_INO
 )
 
+func defaultBackingStatxFD(fd int, st *unix.Statx_t) error {
+	return unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW|unix.AT_STATX_DONT_SYNC,
+		requiredBackingStatxMask, st)
+}
+
 func verifyNoSurvivingBackingReferences(procRoot string, selfPID int, want nativeidentity.DirMount) error {
-	if procRoot == "" || selfPID <= 0 || want.Inode == 0 || (want.DeviceMajor == 0 && want.DeviceMinor == 0) {
+	return verifyNoSurvivingBackingReferencesWith(procRoot, selfPID, want, defaultBackingStatxFD)
+}
+
+func verifyNoSurvivingBackingReferencesWith(procRoot string, selfPID int, want nativeidentity.DirMount,
+	statxFn func(fd int, st *unix.Statx_t) error) error {
+	if procRoot == "" || selfPID <= 0 || statxFn == nil || want.Inode == 0 || (want.DeviceMajor == 0 && want.DeviceMinor == 0) {
 		return ErrGuardedDirObservation
 	}
 	entries, err := os.Open(procRoot)
@@ -47,7 +70,10 @@ func verifyNoSurvivingBackingReferences(procRoot string, selfPID int, want nativ
 		if err != nil || pid <= 0 || pid == selfPID {
 			continue
 		}
-		if err := scanPIDBackingReferences(procRoot, pid, want); err != nil {
+		if err := scanPIDBackingReferences(procRoot, pid, want, statxFn); err != nil {
+			return err
+		}
+		if err := scanPIDBackingMappings(procRoot, pid, want); err != nil {
 			return err
 		}
 		scanned++
@@ -58,10 +84,11 @@ func verifyNoSurvivingBackingReferences(procRoot string, selfPID int, want nativ
 	return nil
 }
 
-func scanPIDBackingReferences(procRoot string, pid int, want nativeidentity.DirMount) error {
+func scanPIDBackingReferences(procRoot string, pid int, want nativeidentity.DirMount,
+	statxFn func(fd int, st *unix.Statx_t) error) error {
 	fdDir, err := os.Open(fmt.Sprintf("%s/%d/fd", procRoot, pid))
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
 			return nil
 		}
 		// Unreadable descriptor tables (for example ptrace-denied processes)
@@ -70,7 +97,13 @@ func scanPIDBackingReferences(procRoot string, pid int, want nativeidentity.DirM
 	}
 	defer fdDir.Close()
 	names, err := fdDir.Readdirnames(maxScanFDsPerPID + 1)
-	if err != nil || len(names) > maxScanFDsPerPID {
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
+			return nil
+		}
+		return ErrGuardedDirObservation
+	}
+	if len(names) > maxScanFDsPerPID {
 		return ErrGuardedDirObservation
 	}
 	for _, name := range names {
@@ -88,11 +121,67 @@ func scanPIDBackingReferences(procRoot string, pid int, want nativeidentity.DirM
 			return ErrGuardedDirObservation
 		}
 		var st unix.Statx_t
-		match := unix.Statx(tfd, "", unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW|unix.AT_STATX_DONT_SYNC,
-			unix.STATX_TYPE|unix.STATX_INO|unix.STATX_MNT_ID_UNIQUE, &st) == nil &&
-			st.Ino == want.Inode && uint32(st.Dev_major) == want.DeviceMajor && uint32(st.Dev_minor) == want.DeviceMinor
+		statErr := statxFn(tfd, &st)
 		_ = unix.Close(tfd)
-		if match {
+		// Once Openat2 returns a live descriptor, a failed or incomplete Statx
+		// means we failed to prove non-match; hold the slot rather than treating
+		// an unproven descriptor as safe.
+		if statErr != nil || st.Mask&requiredBackingStatxMask != requiredBackingStatxMask {
+			return ErrGuardedDirObservation
+		}
+		if st.Ino == want.Inode && uint32(st.Dev_major) == want.DeviceMajor && uint32(st.Dev_minor) == want.DeviceMinor {
+			return ErrGuardedDirBusy
+		}
+	}
+	return nil
+}
+
+func scanPIDBackingMappings(procRoot string, pid int, want nativeidentity.DirMount) error {
+	mapsFile, err := os.Open(fmt.Sprintf("%s/%d/maps", procRoot, pid))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
+			return nil
+		}
+		// Unreadable /proc/<pid>/maps makes absence of surviving mappings
+		// unprovable; keep the slot charged.
+		return ErrGuardedDirObservation
+	}
+	defer mapsFile.Close()
+	raw, err := io.ReadAll(io.LimitReader(mapsFile, maxScanMapsBytes+1))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
+			return nil
+		}
+		return ErrGuardedDirObservation
+	}
+	if len(raw) > maxScanMapsBytes {
+		return ErrGuardedDirObservation
+	}
+	lines := 0
+	for _, line := range strings.Split(string(raw), "\n") {
+		if line == "" {
+			continue
+		}
+		lines++
+		if lines > maxScanMapLines {
+			return ErrGuardedDirObservation
+		}
+		// Format: addr perms offset dev_major:dev_minor inode [pathname]
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			return ErrGuardedDirObservation
+		}
+		majorHex, minorHex, ok := strings.Cut(fields[3], ":")
+		if !ok || majorHex == "" || minorHex == "" {
+			return ErrGuardedDirObservation
+		}
+		major, err1 := strconv.ParseUint(majorHex, 16, 32)
+		minor, err2 := strconv.ParseUint(minorHex, 16, 32)
+		ino, err3 := strconv.ParseUint(fields[4], 10, 64)
+		if err1 != nil || err2 != nil || err3 != nil {
+			return ErrGuardedDirObservation
+		}
+		if ino != 0 && ino == want.Inode && uint32(major) == want.DeviceMajor && uint32(minor) == want.DeviceMinor {
 			return ErrGuardedDirBusy
 		}
 	}

@@ -16,6 +16,7 @@ const DirExclusionVersion = "garm-native-dir-installed-exclusion/v1"
 type DirExclusionStatement struct {
 	Version          string    `json:"version"`
 	AllocationSHA256 string    `json:"allocation_sha256"`
+	PolicyGeneration uint64    `json:"policy_generation,omitempty"`
 	PolicySHA256     string    `json:"policy_sha256"`
 	OriginalSHA256   string    `json:"original_sha256"`
 	DeleteClaim      string    `json:"delete_claim"`
@@ -34,6 +35,10 @@ type DirExclusionEnvelope struct {
 type DirExclusion struct{ statement DirExclusionStatement }
 
 func VerifyDirExclusion(raw []byte, key ed25519.PublicKey, policy, challenge string, now time.Time) (DirExclusion, error) {
+	return VerifyDirExclusionWithGeneration(raw, key, policy, 0, challenge, now)
+}
+
+func VerifyDirExclusionWithGeneration(raw []byte, key ed25519.PublicKey, policy string, policyGeneration uint64, challenge string, now time.Time) (DirExclusion, error) {
 	var env DirExclusionEnvelope
 	if len(raw) == 0 || len(raw) > 4096 || !dirDigest(policy) || !dirDigest(challenge) ||
 		now.IsZero() || json.Unmarshal(raw, &env) != nil {
@@ -42,6 +47,7 @@ func VerifyDirExclusion(raw []byte, key ed25519.PublicKey, policy, challenge str
 	canonical, err := json.Marshal(env)
 	s := env.Statement
 	if err != nil || !bytes.Equal(raw, canonical) || s.Version != DirExclusionVersion || s.PolicySHA256 != policy ||
+		(policyGeneration > 0 && s.PolicyGeneration != policyGeneration) ||
 		s.Challenge != challenge || !dirDigest(s.AllocationSHA256) || !dirDigest(s.PathsSHA256) ||
 		!validDirRetirementTime(s.ObservedAt, s.ObservedAt, s.ExpiresAt, now) ||
 		(s.OriginalSHA256 == "" && (s.DeleteClaim != "" || s.DeleteOperation != "")) ||
@@ -51,6 +57,8 @@ func VerifyDirExclusion(raw []byte, key ed25519.PublicKey, policy, challenge str
 	}
 	return DirExclusion{statement: s}, nil
 }
+
+func (e DirExclusion) PolicyGeneration() uint64 { return e.statement.PolicyGeneration }
 
 func (e DirExclusion) CoversLease(a DirAllocation, pathsSHA, challenge string, now time.Time) bool {
 	return e.statement.OriginalSHA256 == "" && e.coversAllocation(a, pathsSHA, challenge, now)

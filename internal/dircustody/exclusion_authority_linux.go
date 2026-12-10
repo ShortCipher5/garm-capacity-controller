@@ -280,6 +280,7 @@ func (a *ExclusionAuthority) IssueLease(ctx context.Context, req ExclusionLeaseR
 	stmt := nativeidentity.DirExclusionStatement{
 		Version:          nativeidentity.DirExclusionVersion,
 		AllocationSHA256: al.Digest(),
+		PolicyGeneration: a.enrollment.PolicyGeneration,
 		PolicySHA256:     a.enrollment.PolicySHA256,
 		PathsSHA256:      a.enrollment.Paths.Digest(),
 		Challenge:        req.Challenge,
@@ -359,6 +360,7 @@ func (a *ExclusionAuthority) IssueRetirement(ctx context.Context, req ExclusionR
 			existing.ProcessRecord != p.TerminalRecord ||
 			existing.AllocationSHA256 != al.Digest() ||
 			existing.BootID != al.BootID ||
+			existing.PolicyGeneration != a.enrollment.PolicyGeneration ||
 			existing.PolicySHA256 != a.enrollment.PolicySHA256 {
 			return zero, ErrHeld
 		}
@@ -371,6 +373,7 @@ func (a *ExclusionAuthority) IssueRetirement(ctx context.Context, req ExclusionR
 	stmt := nativeidentity.DirExclusionStatement{
 		Version:          nativeidentity.DirExclusionVersion,
 		AllocationSHA256: al.Digest(),
+		PolicyGeneration: a.enrollment.PolicyGeneration,
 		PolicySHA256:     a.enrollment.PolicySHA256,
 		OriginalSHA256:   req.Original.Digest(),
 		DeleteClaim:      p.DeleteClaim,

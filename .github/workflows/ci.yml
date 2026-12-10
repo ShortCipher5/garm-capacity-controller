@@ -90,6 +90,8 @@ jobs:
               (mod + "internal/dircustody", "TestRepeatableSetupAndOnboardingEligibility"): [],
               (mod + "internal/dircustody", "TestOnboardingExcludesCoexistenceConflictInterruptedSetupAndMissingPrereqs"): [],
               (mod + "internal/remotedisktelemetry", "TestGuardedDirDMIoctlLayoutAndLinearTableValidation"): [],
+              (mod + "internal/remotedisktelemetry", "TestVerifyNoSurvivingBackingReferencesFailClosedOnStatxAndMappings"): [],
+              (mod + "internal/nativeidentity", "TestDirRetirementBindsDMIdentityAndPolicyGeneration"): [],
           }
           test_output = defaultdict(list)
           for line in sys.stdin:

@@ -168,12 +168,14 @@ func WithdrawGuardedDirAllocationWithFence(ctx context.Context, original nativei
 }
 
 func unlinkGuardedDirBacking(dir int, name string, fd int, a nativeidentity.DirAllocation, current func() bool) error {
-	// The positive custody proof for the named single-link backing requires
-	// all of: exactly one link (checked by readGuardedBacking), no competing
-	// ordinary open (write lease), no surviving descriptor of any kind in any
-	// other host process (reference scan), then unlink, link count zero, and
-	// the retiring process's own final close. The platform fence stays live
-	// through the final sync.
+	// Continuous lifetime exclusion for confined actors comes from the
+	// commissioned platform boundary. Immediately before unlink, corroborate
+	// retirement with: single link (checked by readGuardedBacking), no competing
+	// ordinary open/mapping (write lease), no surviving descriptor or file
+	// mapping in any other host process (/proc/<pid>/{fd,maps} scan, failing
+	// closed on unreadable or incomplete metadata), then unlink, link count
+	// zero, and the retiring custodian's own final close while the platform
+	// fence stays live through final sync.
 	if !readGuardedBacking(fd, a) {
 		return ErrGuardedDirIdentityMismatch
 	}

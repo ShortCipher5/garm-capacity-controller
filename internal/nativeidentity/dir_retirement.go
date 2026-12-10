@@ -50,19 +50,22 @@ type DirProcessRetirement struct {
 }
 
 type DirStorageRetirement struct {
-	Version          string `json:"version"`
-	StorageBackend   string `json:"storage_backend"`
-	OriginalSHA256   string `json:"original_sha256"`
-	AllocationSHA256 string `json:"allocation_sha256"`
-	DeleteClaim      string `json:"delete_claim"`
-	DeleteOperation  string `json:"delete_operation"`
-	LoopIndex        uint32 `json:"loop_index"`
-	OriginalDiskSeq  uint64 `json:"original_disk_sequence"`
-	LoopResult       string `json:"loop_result"`
-	BackingResult    string `json:"backing_result"`
+	Version            string `json:"version"`
+	StorageBackend     string `json:"storage_backend"`
+	OriginalSHA256     string `json:"original_sha256"`
+	AllocationSHA256   string `json:"allocation_sha256"`
+	PolicyGeneration   uint64 `json:"policy_generation,omitempty"`
+	ExclusionPolicySHA string `json:"exclusion_policy_sha256,omitempty"`
+	DeleteClaim        string `json:"delete_claim"`
+	DeleteOperation    string `json:"delete_operation"`
+	LoopIndex          uint32 `json:"loop_index"`
+	OriginalDiskSeq    uint64 `json:"original_disk_sequence"`
+	LoopResult         string `json:"loop_result"`
+	BackingResult      string `json:"backing_result"`
 	// SurvivingReferences must record DirSurvivingReferencesNone: the retirement
-	// syscalls positively established that no process other than the retiring
-	// custodian held any descriptor referencing the original backing inode.
+	// syscalls positively corroborated via /proc/<pid>/{fd,maps} immediately
+	// before unlink that no other host process held a descriptor or mapping to
+	// the original backing inode (failing closed on unreadable/incomplete metadata).
 	SurvivingReferences string    `json:"surviving_references"`
 	TerminalRecord      string    `json:"terminal_record_sha256"`
 	CheckpointSHA256    string    `json:"checkpoint_sha256"`
@@ -91,6 +94,8 @@ type DirRetirementTrust struct {
 	Challenge, DeleteClaim, DeleteID string
 	CheckpointSHA256                 string
 	CheckpointEpoch                  uint64
+	PolicyGeneration                 uint64
+	ExclusionPolicySHA               string
 }
 
 type DirRetirementEvidence struct {
@@ -161,6 +166,9 @@ func VerifyDirRetirement(ownerRaw, storageRaw []byte, original DirIncarnation, t
 		!validDirSignature(DirStorageRetirementVersion+"\x00", storage.Signature, s, trust.CustodianKey) ||
 		s.Version != DirStorageRetirementVersion || s.StorageBackend != DirStorageBackend || s.OriginalSHA256 != id ||
 		s.AllocationSHA256 != a.Digest() || s.CheckpointSHA256 != trust.CheckpointSHA256 || s.CheckpointEpoch != trust.CheckpointEpoch ||
+		((s.PolicyGeneration > 0 || s.ExclusionPolicySHA != "") && (s.PolicyGeneration == 0 || !dirDigest(s.ExclusionPolicySHA))) ||
+		((trust.PolicyGeneration > 0 || trust.ExclusionPolicySHA != "") &&
+			(trust.PolicyGeneration == 0 || !dirDigest(trust.ExclusionPolicySHA) || s.PolicyGeneration != trust.PolicyGeneration || s.ExclusionPolicySHA != trust.ExclusionPolicySHA)) ||
 		s.Challenge != trust.Challenge || s.DeleteClaim != trust.DeleteClaim || s.DeleteOperation != trust.DeleteID ||
 		s.LoopIndex != a.LoopIndex || s.OriginalDiskSeq != a.DiskSequence || s.LoopResult != DirLoopWithdrawn || s.BackingResult != DirBackingRetired ||
 		s.SurvivingReferences != DirSurvivingReferencesNone ||

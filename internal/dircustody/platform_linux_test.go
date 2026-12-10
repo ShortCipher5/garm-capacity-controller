@@ -170,8 +170,12 @@ func TestPlatformPolicyDigestAndProcessConfinementChecks(t *testing.T) {
 	}
 
 	// Verify profile file check, AppArmor active check, and confined daemon process checks.
-	if err := verifyAppArmorProfileFile(f.profile, f.profileSHA, f.cfg.DaemonAppArmorProfile, f.enrollment.Paths); err != nil {
+	if err := verifyAppArmorProfileFile(f.profile, f.profileSHA, f.cfg.DaemonAppArmorProfile, f.enrollment.Paths, false); err != nil {
 		t.Fatalf("valid AppArmor profile rejected: %v", err)
+	}
+	// When DM-linear custody is enrolled, profile without /dev/mapper and /dev/dm-* denials must fail.
+	if err := verifyAppArmorProfileFile(f.profile, f.profileSHA, f.cfg.DaemonAppArmorProfile, f.enrollment.Paths, true); err == nil {
+		t.Fatal("AppArmor profile missing DM deny rules accepted for DM-enrolled allocation")
 	}
 	if err := verifyAppArmorActive(f.sysRoot, f.cfg.DaemonAppArmorProfile); err != nil {
 		t.Fatalf("valid AppArmor active state rejected: %v", err)

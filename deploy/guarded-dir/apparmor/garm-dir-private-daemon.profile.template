@@ -10,11 +10,13 @@ profile <PROFILE_NAME> flags=(attach_disconnected) {
   include <abstractions/base>
 
   # Explicitly deny backing directory traversal (including O_PATH), backing
-  # image access, all loop block devices, and /dev/loop-control.
+  # image access, all loop/DM block devices, and /dev/loop-control.
   deny <BACKING_DIR>/ rwklmx,
   deny <BACKING_DIR>/** rwklmx,
   deny /dev/loop* rwklmx,
   deny /dev/loop-control rwklmx,
+  deny /dev/mapper/** rwklmx,
+  deny /dev/dm-* rwklmx,
 
   # Block open_by_handle_at(), raw block I/O, and kernel module loading.
   deny capability dac_read_search,

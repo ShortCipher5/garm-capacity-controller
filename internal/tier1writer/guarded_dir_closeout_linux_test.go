@@ -31,20 +31,21 @@ import (
 )
 
 type closeoutFixtureHarness struct {
-	f             *activeWriterFixture
-	srv           *Server
-	store         *admission.SQLiteStore
-	allocator     *Client
-	provider      *Client
-	operator      *Client
-	ownerClient   *Client
-	a, b          nativeidentity.DirAllocation
-	pinA, pinB    admission.GuardedDirRoute
-	owner         *turnoverDirOwner
-	intakeBackend *acceptanceIntakeBackend
-	ownerIntake   *dirintake.Coordinator
-	allowStorage  *atomic.Bool
-	jitA          stockjit.Policy
+	f              *activeWriterFixture
+	srv            *Server
+	store          *admission.SQLiteStore
+	allocator      *Client
+	provider       *Client
+	operator       *Client
+	ownerClient    *Client
+	a, b           nativeidentity.DirAllocation
+	pinA, pinB     admission.GuardedDirRoute
+	owner          *turnoverDirOwner
+	intakeBackend  *acceptanceIntakeBackend
+	ownerIntake    *dirintake.Coordinator
+	allowStorage   *atomic.Bool
+	stalePolicyGen *atomic.Bool
+	jitA           stockjit.Policy
 }
 
 func setupCloseoutFixture(t *testing.T, rollout *GuardedDirRolloutPolicy, repoIDA, repoIDB int64, wfA, wfB []int64) *closeoutFixtureHarness {
@@ -102,8 +103,12 @@ func setupCloseoutFixture(t *testing.T, rollout *GuardedDirRolloutPolicy, repoID
 	}
 
 	var allowStorage atomic.Bool
+	var stalePolicyGen atomic.Bool
+	const currentPolicyGen uint64 = 3
+	exclPolicyA := strings.Repeat("1", 64)
+	exclPolicyB := strings.Repeat("2", 64)
 	storageKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, 32))
-	makeCustody := func(alloc nativeidentity.DirAllocation) *dircustody.Client {
+	makeCustody := func(alloc nativeidentity.DirAllocation, exclPolicy string) *dircustody.Client {
 		s, trust, _ := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			now := time.Now().UTC()
 			send := func(v any) {
@@ -145,9 +150,14 @@ func setupCloseoutFixture(t *testing.T, rollout *GuardedDirRolloutPolicy, repoID
 			case "/v1/checkpoint":
 				send(head)
 			case "/v1/receipt":
+				gen := currentPolicyGen
+				if stalePolicyGen.Load() {
+					gen = currentPolicyGen - 1
+				}
 				st := nativeidentity.DirStorageRetirement{
 					Version: nativeidentity.DirStorageRetirementVersion, StorageBackend: nativeidentity.DirStorageBackend,
 					OriginalSHA256: in.Original.Digest(), AllocationSHA256: alloc.Digest(),
+					PolicyGeneration: gen, ExclusionPolicySHA: exclPolicy,
 					DeleteClaim: in.DeleteClaim, DeleteOperation: in.DeleteID,
 					LoopIndex: alloc.LoopIndex, OriginalDiskSeq: alloc.DiskSequence,
 					LoopResult: nativeidentity.DirLoopWithdrawn, BackingResult: nativeidentity.DirBackingRetired,
@@ -184,8 +194,16 @@ func setupCloseoutFixture(t *testing.T, rollout *GuardedDirRolloutPolicy, repoID
 	}
 	t.Cleanup(metadataB.Close)
 
-	pinA := admission.GuardedDirRoute{Allocation: a, OwnerKey: hex.EncodeToString(owner.private.Public().(ed25519.PublicKey)), StorageKey: hex.EncodeToString(storageKey.Public().(ed25519.PublicKey)), FreeFloor: 1 << 20}
-	pinB := admission.GuardedDirRoute{Allocation: b, OwnerKey: hex.EncodeToString(owner.private.Public().(ed25519.PublicKey)), StorageKey: hex.EncodeToString(storageKey.Public().(ed25519.PublicKey)), FreeFloor: 1 << 20}
+	pinA := admission.GuardedDirRoute{
+		Allocation: a, OwnerKey: hex.EncodeToString(owner.private.Public().(ed25519.PublicKey)),
+		StorageKey: hex.EncodeToString(storageKey.Public().(ed25519.PublicKey)), FreeFloor: 1 << 20,
+		PolicyGeneration: currentPolicyGen, ExclusionPolicySHA256: exclPolicyA,
+	}
+	pinB := admission.GuardedDirRoute{
+		Allocation: b, OwnerKey: hex.EncodeToString(owner.private.Public().(ed25519.PublicKey)),
+		StorageKey: hex.EncodeToString(storageKey.Public().(ed25519.PublicKey)), FreeFloor: 1 << 20,
+		PolicyGeneration: currentPolicyGen, ExclusionPolicySHA256: exclPolicyB,
+	}
 	observe := func(src stockidentity.Configuration) func(context.Context, admission.StockProviderAuthority) (stockidentity.Observation, error) {
 		return func(ctx context.Context, _ admission.StockProviderAuthority) (stockidentity.Observation, error) {
 			return stockidentity.Observe(ctx, src)
@@ -196,7 +214,7 @@ func setupCloseoutFixture(t *testing.T, rollout *GuardedDirRolloutPolicy, repoID
 	entries := []GuardedDirWriterEnrollment{
 		{
 			Route: pinA, Rollout: rollout, RepositoryNumericID: repoIDA, AllowedWorkflowIDs: wfA,
-			Lease: makeCustody(a), Reader: makeCustody(a), Fence: fenceReaderA, Intake: writerIntake,
+			Lease: makeCustody(a, exclPolicyA), Reader: makeCustody(a, exclPolicyA), Fence: fenceReaderA, Intake: writerIntake,
 			OwnerEndpoint: cfgA.Endpoint, OwnerTLS: cfgA.TLS, CreateSigner: signer, ObservePool: observe(f.dirStockSource),
 			Provider: &GuardedDirProviderEnrollment{
 				Policy: f.lifecycleOwner.Policy, Metadata: metadataA, Stock: f.dirStockSource, Owner: dispatch,
@@ -205,7 +223,7 @@ func setupCloseoutFixture(t *testing.T, rollout *GuardedDirRolloutPolicy, repoID
 		},
 		{
 			Route: pinB, Rollout: rollout, RepositoryNumericID: repoIDB, AllowedWorkflowIDs: wfB,
-			Lease: makeCustody(b), Reader: makeCustody(b), Fence: fenceReaderB, Intake: writerIntake,
+			Lease: makeCustody(b, exclPolicyB), Reader: makeCustody(b, exclPolicyB), Fence: fenceReaderB, Intake: writerIntake,
 			OwnerEndpoint: cfgB.Endpoint, OwnerTLS: cfgB.TLS, CreateSigner: signer, ObservePool: observe(sourceB),
 			Provider: &GuardedDirProviderEnrollment{
 				Policy: f.dirOwnerB.Policy, Metadata: metadataB, Stock: sourceB, Owner: ownerB,
@@ -219,7 +237,8 @@ func setupCloseoutFixture(t *testing.T, rollout *GuardedDirRolloutPolicy, repoID
 	return &closeoutFixtureHarness{
 		f: f, srv: srv, store: store, allocator: allocator, provider: provider, operator: operator,
 		ownerClient: ownerClient, a: a, b: b, pinA: pinA, pinB: pinB, owner: owner,
-		intakeBackend: intakeBackend, ownerIntake: ownerIntake, allowStorage: &allowStorage, jitA: jitA,
+		intakeBackend: intakeBackend, ownerIntake: ownerIntake, allowStorage: &allowStorage,
+		stalePolicyGen: &stalePolicyGen, jitA: jitA,
 	}
 }
 
@@ -455,9 +474,21 @@ func TestGuardedDirTwoRepoNegativeQueuedUntilValidRetirementProof(t *testing.T) 
 		t.Fatalf("unexpected allocation state while held: %+v %v", heldState.Allocated, err)
 	}
 
-	// 3. POSITIVE RESOLUTION: valid independent storage retirement proof arrives ->
-	//    A releases exactly once, replay is idempotent, and Repo B takes the sole slot!
+	// NEGATIVE CASE 2: Storage retirement receipt signed for a STALE policy_generation
+	// MUST be rejected by the writer, preserving A's charge and keeping Repo B queued!
 	h.allowStorage.Store(true)
+	h.stalePolicyGen.Store(true)
+	if resp, err := h.provider.DeleteStockProviderWithReason(ctx, delOpA, 1, handleA, h.f.authA); err == nil || resp.Receipt.Outcome == gateway.DeletionReleased {
+		t.Fatalf("charge released on stale policy_generation storage retirement receipt: %+v %v", resp, err)
+	}
+	if err := h.issueGrant(t, h.b, h.f.authB, h.f.dirHostBindingSeqB, "repo-b-queued-stale-policy-gen"); err == nil {
+		t.Fatal("repo B acquired slot despite stale policy_generation retirement receipt")
+	}
+
+	// 3. POSITIVE RESOLUTION: valid independent storage retirement proof with exact
+	//    current policy_generation arrives -> A releases exactly once, replay is
+	//    idempotent, and Repo B takes the sole slot!
+	h.stalePolicyGen.Store(false)
 	rel1, err := h.provider.DeleteStockProviderWithReason(ctx, delOpA, 1, handleA, h.f.authA)
 	if err != nil || rel1.Receipt.Outcome != gateway.DeletionReleased {
 		t.Fatalf("expected atomic release once valid proof arrived, got %+v %v", rel1, err)

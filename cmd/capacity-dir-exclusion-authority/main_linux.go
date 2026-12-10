@@ -109,10 +109,11 @@ func runPreflight(ctx context.Context, c configuration, out io.Writer) error {
 		report.HoldReasons = append(report.HoldReasons, "platform_enforcement_unconfigured")
 	} else {
 		ce := dircustody.Enrollment{
-			Allocation:   c.Enrollment.Allocation,
-			Paths:        c.Enrollment.Paths,
-			PolicySHA256: c.Enrollment.PolicySHA256,
-			InitialHead:  c.InitialAnchorHead,
+			Allocation:       c.Enrollment.Allocation,
+			Paths:            c.Enrollment.Paths,
+			PolicyGeneration: c.Enrollment.PolicyGeneration,
+			PolicySHA256:     c.Enrollment.PolicySHA256,
+			InitialHead:      c.InitialAnchorHead,
 		}
 		pr := dircustody.PreflightPlatform(ctx, *c.PlatformEnforcement, ce)
 		report.Platform = &pr
@@ -182,10 +183,11 @@ func serve(ctx context.Context, c configuration, allowExclusion bool) error {
 	defer clear(signing)
 
 	ce := dircustody.Enrollment{
-		Allocation:   c.Enrollment.Allocation,
-		Paths:        c.Enrollment.Paths,
-		PolicySHA256: c.Enrollment.PolicySHA256,
-		InitialHead:  c.InitialAnchorHead,
+		Allocation:       c.Enrollment.Allocation,
+		Paths:            c.Enrollment.Paths,
+		PolicyGeneration: c.Enrollment.PolicyGeneration,
+		PolicySHA256:     c.Enrollment.PolicySHA256,
+		InitialHead:      c.InitialAnchorHead,
 	}
 	platform, err := dircustody.NewHostPlatform(ctx, *c.PlatformEnforcement, ce)
 	if err != nil {

@@ -27,11 +27,15 @@ type GuardedDirRoute struct {
 	OwnerKey              string                       `json:"owner_public_key_hex"`
 	StorageKey            string                       `json:"storage_public_key_hex"`
 	FreeFloor             uint64                       `json:"free_floor_bytes"`
+	PolicyGeneration      uint64                       `json:"policy_generation,omitempty"`
+	ExclusionPolicySHA256 string                       `json:"exclusion_policy_sha256,omitempty"`
 }
 
 func (r GuardedDirRoute) Valid() bool {
+	policyOK := (r.PolicyGeneration == 0 && r.ExclusionPolicySHA256 == "") ||
+		(r.PolicyGeneration > 0 && nonZeroDigest(r.ExclusionPolicySHA256))
 	return r.Allocation.Valid() && r.Allocation.NativeProject == "default" && nonZeroDigest(r.OwnerKey) && nonZeroDigest(r.StorageKey) &&
-		r.OwnerKey != r.StorageKey && r.FreeFloor > 0 &&
+		r.OwnerKey != r.StorageKey && r.FreeFloor > 0 && policyOK &&
 		(r.PreviousAllocationSHA == "" || r.Allocation.Staged() && nonZeroDigest(r.PreviousAllocationSHA) && r.PreviousAllocationSHA != r.Allocation.Digest())
 }
 

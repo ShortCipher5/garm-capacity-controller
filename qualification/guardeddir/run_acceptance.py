@@ -374,6 +374,10 @@ def preflight_host(manifest: AcceptanceManifest, host: HostSpec, runner: Runner)
                 holds.append(f"{host.name}:exclusion_authority:{reason}")
             if data.get("status") != REQUIRED_EXCLUSION_STATUS:
                 holds.append(f"{host.name}:exclusion_authority:not_ready")
+            if not _is_strict_int(data.get("policy_generation")) or data["policy_generation"] <= 0:
+                holds.append(f"{host.name}:exclusion_authority:policy_generation_missing")
+            if not _is_hex64(data.get("policy_sha256")):
+                holds.append(f"{host.name}:exclusion_authority:policy_sha256_missing")
 
     return {
         "host": host.name,
@@ -561,6 +565,8 @@ def build_outcome_template(manifest: AcceptanceManifest) -> dict[str, Any]:
             "a_storage_retirement": {
                 "original_sha256": "<64-hex>",
                 "allocation_sha256": "<64-hex>",
+                "policy_generation": 1,
+                "exclusion_policy_sha256": "<64-hex>",
                 "delete_claim": "<64-hex>",
                 "delete_operation": "<UUID>",
                 "loop_result": STORAGE_RETIREMENT_LOOP_RESULT,
@@ -819,6 +825,8 @@ def verify_observed_outcome(
     readiness = evidence.get("readiness_record")
     readiness_ts: datetime.datetime | None = None
     readiness_exclusion_alloc: dict[str, str] = {}
+    readiness_exclusion_policy_gen: dict[str, int] = {}
+    readiness_exclusion_policy_sha: dict[str, str] = {}
     if not isinstance(readiness, dict):
         fail("missing readiness_record object")
     else:
@@ -876,6 +884,16 @@ def verify_observed_outcome(
                             fail(f"readiness_record.hosts exclusion authority allocation binding invalid for {host.name}")
                         else:
                             readiness_exclusion_alloc[host.name] = alloc
+                        pgen = edata.get("policy_generation")
+                        if not _is_strict_int(pgen) or pgen <= 0:
+                            fail(f"readiness_record.hosts exclusion authority policy_generation invalid for {host.name}")
+                        else:
+                            readiness_exclusion_policy_gen[host.name] = pgen
+                        psha = edata.get("policy_sha256")
+                        if not _is_hex64(psha):
+                            fail(f"readiness_record.hosts exclusion authority policy_sha256 invalid for {host.name}")
+                        else:
+                            readiness_exclusion_policy_sha[host.name] = psha
         readiness_ts = _parse_ts(readiness.get("recorded_at"))
         if readiness_ts is None:
             fail("readiness_record.recorded_at must be a valid RFC3339 timestamp")
@@ -1126,6 +1144,20 @@ def verify_observed_outcome(
                 fail("turnover.a_storage_retirement.original_sha256 does not match a_active.original_sha256")
             if a_alloc and a_stor.get("allocation_sha256") != a_alloc:
                 fail("turnover.a_storage_retirement.allocation_sha256 does not match a_active.allocation_sha256")
+            stor_pgen = a_stor.get("policy_generation")
+            if not _is_strict_int(stor_pgen) or stor_pgen <= 0:
+                fail("turnover.a_storage_retirement.policy_generation must be a positive integer")
+            else:
+                bound_pgen = readiness_exclusion_policy_gen.get(manifest.host_a.name)
+                if bound_pgen and bound_pgen != stor_pgen:
+                    fail("turnover.a_storage_retirement.policy_generation does not match commissioned exclusion authority policy_generation")
+            stor_psha = a_stor.get("exclusion_policy_sha256")
+            if not _is_hex64(stor_psha):
+                fail("turnover.a_storage_retirement.exclusion_policy_sha256 must be a 64-char lowercase hex digest")
+            else:
+                bound_psha = readiness_exclusion_policy_sha.get(manifest.host_a.name)
+                if bound_psha and bound_psha != stor_psha:
+                    fail("turnover.a_storage_retirement.exclusion_policy_sha256 does not match commissioned exclusion authority policy_sha256")
             if a_del_claim and a_stor.get("delete_claim") != a_del_claim:
                 fail("turnover.a_storage_retirement.delete_claim does not match process retirement delete_claim")
             if a_del_op and a_stor.get("delete_operation") != a_del_op:

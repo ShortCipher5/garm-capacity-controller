@@ -1,7 +1,9 @@
 package remotedisktelemetry
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -26,6 +28,173 @@ func statxDirMountForTest(t *testing.T, path string) nativeidentity.DirMount {
 		DeviceMajor: uint32(st.Dev_major),
 		DeviceMinor: uint32(st.Dev_minor),
 	}
+}
+
+func TestVerifyNoSurvivingBackingReferencesFailClosedOnStatxAndMappings(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "backing.img")
+	if err := os.WriteFile(target, make([]byte, 8192), 0600); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(root, "unrelated.img")
+	if err := os.WriteFile(other, make([]byte, 8192), 0600); err != nil {
+		t.Fatal(err)
+	}
+	want := statxDirMountForTest(t, target)
+	otherMount := statxDirMountForTest(t, other)
+
+	buildProc := func(t *testing.T, linkTarget string, mapsBody string) string {
+		t.Helper()
+		proc := t.TempDir()
+		fdDir := filepath.Join(proc, "4242", "fd")
+		if err := os.MkdirAll(fdDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(linkTarget, filepath.Join(fdDir, "3")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(proc, "4242", "maps"), []byte(mapsBody), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return proc
+	}
+
+	cleanMaps := fmt.Sprintf(
+		"7f0000000000-7f0000001000 rw-p 00000000 00:00 0 [heap]\n"+
+			"7f0000001000-7f0000002000 r--p 00000000 %02x:%02x %d %s\n",
+		otherMount.DeviceMajor, otherMount.DeviceMinor, otherMount.Inode, other,
+	)
+
+	t.Run("clean fd and clean maps pass", func(t *testing.T) {
+		proc := buildProc(t, other, cleanMaps)
+		if err := verifyNoSurvivingBackingReferencesWith(proc, 1, want, defaultBackingStatxFD); err != nil {
+			t.Fatalf("expected clean scan to pass, got %v", err)
+		}
+	})
+
+	t.Run("successful open followed by failed Statx holds slot", func(t *testing.T) {
+		proc := buildProc(t, other, cleanMaps)
+		failStatx := func(int, *unix.Statx_t) error {
+			return unix.EIO
+		}
+		if err := verifyNoSurvivingBackingReferencesWith(proc, 1, want, failStatx); !errors.Is(err, ErrGuardedDirObservation) {
+			t.Fatalf("failed Statx after successful Openat2 must hold with ErrGuardedDirObservation, got %v", err)
+		}
+	})
+
+	t.Run("successful open followed by incomplete Statx holds slot", func(t *testing.T) {
+		proc := buildProc(t, other, cleanMaps)
+		for _, tc := range []struct {
+			name string
+			mask uint32
+		}{
+			{"missing_ino", unix.STATX_TYPE},
+			{"missing_type", unix.STATX_INO},
+			{"empty_mask", 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				partialStatx := func(fd int, st *unix.Statx_t) error {
+					if err := defaultBackingStatxFD(fd, st); err != nil {
+						return err
+					}
+					st.Mask = tc.mask
+					return nil
+				}
+				if err := verifyNoSurvivingBackingReferencesWith(proc, 1, want, partialStatx); !errors.Is(err, ErrGuardedDirObservation) {
+					t.Fatalf("incomplete Statx (%s) must hold with ErrGuardedDirObservation, got %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("matching backing descriptor holds slot as busy", func(t *testing.T) {
+		proc := buildProc(t, target, cleanMaps)
+		if err := verifyNoSurvivingBackingReferencesWith(proc, 1, want, defaultBackingStatxFD); !errors.Is(err, ErrGuardedDirBusy) {
+			t.Fatalf("matching backing descriptor must return ErrGuardedDirBusy, got %v", err)
+		}
+	})
+
+	t.Run("surviving mapping without open fd holds slot as busy", func(t *testing.T) {
+		mappedBody := cleanMaps + fmt.Sprintf(
+			"7f0000010000-7f0000012000 r--p 00000000 %02x:%02x %d %s (deleted)\n",
+			want.DeviceMajor, want.DeviceMinor, want.Inode, target,
+		)
+		proc := buildProc(t, other, mappedBody)
+		if err := verifyNoSurvivingBackingReferencesWith(proc, 1, want, defaultBackingStatxFD); !errors.Is(err, ErrGuardedDirBusy) {
+			t.Fatalf("surviving mapping in /proc/<pid>/maps must return ErrGuardedDirBusy, got %v", err)
+		}
+	})
+
+	t.Run("malformed or unreadable or oversized maps holds slot", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"truncated_line", "7f0000000000-7f0000001000 r--p 00000000\n"},
+			{"bad_dev_separator", "7f0000000000-7f0000001000 r--p 00000000 fd01 123\n"},
+			{"bad_dev_hex", "7f0000000000-7f0000001000 r--p 00000000 zz:01 123\n"},
+			{"bad_inode", "7f0000000000-7f0000001000 r--p 00000000 08:01 notanumber\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				proc := buildProc(t, other, tc.body)
+				if err := verifyNoSurvivingBackingReferencesWith(proc, 1, want, defaultBackingStatxFD); !errors.Is(err, ErrGuardedDirObservation) {
+					t.Fatalf("malformed maps (%s) must return ErrGuardedDirObservation, got %v", tc.name, err)
+				}
+			})
+		}
+
+		t.Run("unreadable_maps_file", func(t *testing.T) {
+			proc := buildProc(t, other, cleanMaps)
+			mapsPath := filepath.Join(proc, "4242", "maps")
+			if err := os.Remove(mapsPath); err != nil {
+				t.Fatal(err)
+			}
+			// Reading a directory returns EISDIR regardless of UID (even root).
+			if err := os.Mkdir(mapsPath, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := verifyNoSurvivingBackingReferencesWith(proc, 1, want, defaultBackingStatxFD); !errors.Is(err, ErrGuardedDirObservation) {
+				t.Fatalf("unreadable maps must return ErrGuardedDirObservation, got %v", err)
+			}
+		})
+
+		t.Run("oversized_maps_file", func(t *testing.T) {
+			line := []byte("7f0000000000-7f0000001000 rw-p 00000000 00:00 0 [anon]\n")
+			repeat := (maxScanMapsBytes / len(line)) + 2
+			proc := buildProc(t, other, string(bytes.Repeat(line, repeat)))
+			if err := verifyNoSurvivingBackingReferencesWith(proc, 1, want, defaultBackingStatxFD); !errors.Is(err, ErrGuardedDirObservation) {
+				t.Fatalf("oversized maps must return ErrGuardedDirObservation, got %v", err)
+			}
+		})
+	})
+
+	t.Run("real kernel mmap after close(fd) is detected via /proc/self/maps", func(t *testing.T) {
+		fd, err := unix.Open(target, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mapped, err := unix.Mmap(fd, 0, 4096, unix.PROT_READ, unix.MAP_SHARED)
+		if err != nil {
+			_ = unix.Close(fd)
+			t.Fatal(err)
+		}
+		// Close the file descriptor while leaving the mapping live.
+		if err := unix.Close(fd); err != nil {
+			_ = unix.Munmap(mapped)
+			t.Fatal(err)
+		}
+		err = scanPIDBackingMappings("/proc", os.Getpid(), want)
+		unmapErr := unix.Munmap(mapped)
+		if !errors.Is(err, ErrGuardedDirBusy) {
+			t.Fatalf("live mmap after close(fd) must be detected as ErrGuardedDirBusy, got %v", err)
+		}
+		if unmapErr != nil {
+			t.Fatal(unmapErr)
+		}
+		if err := scanPIDBackingMappings("/proc", os.Getpid(), want); err != nil {
+			t.Fatalf("after munmap, /proc/self/maps should be clean, got %v", err)
+		}
+	})
 }
 
 func TestVerifyNoSurvivingBackingReferences(t *testing.T) {
@@ -88,6 +257,23 @@ func TestVerifyNoSurvivingBackingReferences(t *testing.T) {
 		defer held.Close()
 		if err := verifyNoSurvivingBackingReferences("/proc", foreignSelf, want); !errors.Is(err, ErrGuardedDirBusy) {
 			t.Fatalf("surviving open must hold the slot, got %v", err)
+		}
+	})
+
+	t.Run("surviving mmap after close(fd) holds the slot", func(t *testing.T) {
+		heldFD, err := unix.Open(target, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mapped, err := unix.Mmap(heldFD, 0, 4096, unix.PROT_READ, unix.MAP_SHARED)
+		if err != nil {
+			_ = unix.Close(heldFD)
+			t.Fatal(err)
+		}
+		_ = unix.Close(heldFD)
+		defer unix.Munmap(mapped)
+		if err := verifyNoSurvivingBackingReferences("/proc", foreignSelf, want); !errors.Is(err, ErrGuardedDirBusy) {
+			t.Fatalf("surviving mmap after close(fd) must hold the slot, got %v", err)
 		}
 	})
 

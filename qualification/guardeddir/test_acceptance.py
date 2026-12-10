@@ -95,6 +95,8 @@ def sample_valid_observed_outcome(manifest: run_acceptance.AcceptanceManifest, b
                             "status": run_acceptance.REQUIRED_EXCLUSION_STATUS,
                             "hold_reasons": [],
                             "allocation_sha256": _hex64("a") if host.name.endswith("-a") else _hex64("b"),
+                            "policy_generation": 3,
+                            "policy_sha256": _hex64("1") if host.name.endswith("-a") else _hex64("2"),
                         },
                     },
                 },
@@ -223,6 +225,8 @@ def sample_valid_observed_outcome(manifest: run_acceptance.AcceptanceManifest, b
             "a_storage_retirement": {
                 "original_sha256": _hex64("1"),
                 "allocation_sha256": _hex64("a"),
+                "policy_generation": 3,
+                "exclusion_policy_sha256": _hex64("1"),
                 "delete_claim": _hex64("9"),
                 "delete_operation": "66666666-6666-4666-8666-666666666666",
                 "loop_result": run_acceptance.STORAGE_RETIREMENT_LOOP_RESULT,
@@ -398,6 +402,8 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
                     "status": run_acceptance.REQUIRED_EXCLUSION_STATUS,
                     "hold_reasons": [],
                     "allocation_sha256": _hex64("a") if "-a.json" in argv[-1] else _hex64("b"),
+                    "policy_generation": 3,
+                    "policy_sha256": _hex64("1") if "-a.json" in argv[-1] else _hex64("2"),
                 }), ""
             if "preflight" in argv:
                 return 0, json.dumps({"status": "ready", "hold_reasons": []}), ""
@@ -783,6 +789,21 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
                     "surviving_references_result", "one_surviving_handle_reference_observed"
                 ),
                 "surviving_references_result must positively establish no surviving handle",
+            ),
+            (
+                "stale_policy_generation_in_storage_retirement_rejected",
+                lambda d: d["turnover"]["a_storage_retirement"].__setitem__("policy_generation", 2),
+                "policy_generation does not match commissioned exclusion authority policy_generation",
+            ),
+            (
+                "missing_policy_generation_in_storage_retirement_rejected",
+                lambda d: d["turnover"]["a_storage_retirement"].pop("policy_generation"),
+                "policy_generation must be a positive integer",
+            ),
+            (
+                "mismatched_exclusion_policy_sha_in_storage_retirement_rejected",
+                lambda d: d["turnover"]["a_storage_retirement"].__setitem__("exclusion_policy_sha256", _hex64("9")),
+                "exclusion_policy_sha256 does not match commissioned exclusion authority policy_sha256",
             ),
         ]
 

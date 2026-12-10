@@ -188,7 +188,7 @@ func newHostPlatform(ctx context.Context, cfg PlatformConfig, e Enrollment, prob
 		cfg.LoopReservationDir == "/" {
 		return nil, ErrPlatformBoundary
 	}
-	if err := verifyAppArmorProfileFile(cfg.AppArmorProfilePath, cfg.AppArmorProfileSHA256, cfg.DaemonAppArmorProfile, e.Paths); err != nil {
+	if err := verifyAppArmorProfileFile(cfg.AppArmorProfilePath, cfg.AppArmorProfileSHA256, cfg.DaemonAppArmorProfile, e.Paths, e.Allocation.DeviceMapper.Present()); err != nil {
 		return nil, err
 	}
 	lockFile, err := acquireLoopReservation(cfg.LoopReservationDir, e.Allocation)
@@ -278,7 +278,7 @@ func inspectPlatformBoundary(ctx context.Context, cfg PlatformConfig, e Enrollme
 	if policySHA != e.PolicySHA256 {
 		report.HoldReasons = append(report.HoldReasons, "exclusion_policy_digest_mismatch")
 	}
-	if verifyAppArmorProfileFile(cfg.AppArmorProfilePath, cfg.AppArmorProfileSHA256, cfg.DaemonAppArmorProfile, e.Paths) != nil {
+	if verifyAppArmorProfileFile(cfg.AppArmorProfilePath, cfg.AppArmorProfileSHA256, cfg.DaemonAppArmorProfile, e.Paths, e.Allocation.DeviceMapper.Present()) != nil {
 		report.HoldReasons = append(report.HoldReasons, "apparmor_profile_file_unverified")
 	}
 	if verifyAppArmorActive(probe.sysRoot, cfg.DaemonAppArmorProfile) != nil {
@@ -309,7 +309,7 @@ func inspectPlatformBoundary(ctx context.Context, cfg PlatformConfig, e Enrollme
 	return report
 }
 
-func verifyAppArmorProfileFile(path, wantSHA, profileName string, paths remotedisktelemetry.GuardedDirPaths) error {
+func verifyAppArmorProfileFile(path, wantSHA, profileName string, paths remotedisktelemetry.GuardedDirPaths, dmPresent bool) error {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return ErrPlatformBoundary
 	}
@@ -339,7 +339,8 @@ func verifyAppArmorProfileFile(path, wantSHA, profileName string, paths remotedi
 	text := string(raw)
 	// Require explicit profile declaration and mandatory deny rules covering
 	// the backing directory (including traversal/O_PATH), loop devices,
-	// loop-control, and host mount mutations.
+	// loop-control, and host mount mutations (plus DM devices when DM-linear
+	// custody is enrolled).
 	requiredSnippets := []string{
 		"profile " + profileName,
 		"deny " + paths.BackingDirectory + "/",
@@ -348,6 +349,9 @@ func verifyAppArmorProfileFile(path, wantSHA, profileName string, paths remotedi
 		"deny /dev/loop-control",
 		"deny capability dac_read_search,",
 		"deny capability sys_rawio,",
+	}
+	if dmPresent {
+		requiredSnippets = append(requiredSnippets, "deny /dev/mapper/**", "deny /dev/dm-*")
 	}
 	for _, needle := range requiredSnippets {
 		if !strings.Contains(text, needle) {

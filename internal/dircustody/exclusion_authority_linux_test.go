@@ -231,14 +231,17 @@ func TestExclusionAuthorityLifecycleLostACKContinuityAndStaleGeneration(t *testi
 	defer readerClient.Close()
 
 	ctx := t.Context()
-	// 1. Issue lease over mTLS and verify signature against enforcer public key.
+	// 1. Issue lease over mTLS and verify signature + PolicyGeneration against enforcer public key.
 	leaseReq, err := ownerClient.RequestLease(ctx, e.Allocation, nil)
 	if err != nil {
 		t.Fatalf("RequestLease failed: %v", err)
 	}
-	excl, err := nativeidentity.VerifyDirExclusion(leaseReq.Exclusion, enforcerKey.Public().(ed25519.PublicKey), e.PolicySHA256, leaseReq.Challenge, time.Now().UTC())
+	excl, err := nativeidentity.VerifyDirExclusionWithGeneration(leaseReq.Exclusion, enforcerKey.Public().(ed25519.PublicKey), e.PolicySHA256, exclEnroll.PolicyGeneration, leaseReq.Challenge, time.Now().UTC())
 	if err != nil || !excl.CoversLease(e.Allocation, e.Paths.Digest(), leaseReq.Challenge, time.Now().UTC()) {
-		t.Fatalf("VerifyDirExclusion failed: %v", err)
+		t.Fatalf("VerifyDirExclusionWithGeneration failed: %v", err)
+	}
+	if _, err := nativeidentity.VerifyDirExclusionWithGeneration(leaseReq.Exclusion, enforcerKey.Public().(ed25519.PublicKey), e.PolicySHA256, exclEnroll.PolicyGeneration+1, leaseReq.Challenge, time.Now().UTC()); err == nil {
+		t.Fatal("lease exclusion verified against wrong policy generation")
 	}
 
 	// Reader cannot request lease; owner cannot read status.
@@ -259,9 +262,12 @@ func TestExclusionAuthorityLifecycleLostACKContinuityAndStaleGeneration(t *testi
 	if err != nil {
 		t.Fatalf("first RequestRetirement failed: %v", err)
 	}
-	exclRet1, err := nativeidentity.VerifyDirExclusion(rawRetire1, enforcerKey.Public().(ed25519.PublicKey), e.PolicySHA256, ch1, time.Now().UTC())
+	exclRet1, err := nativeidentity.VerifyDirExclusionWithGeneration(rawRetire1, enforcerKey.Public().(ed25519.PublicKey), e.PolicySHA256, exclEnroll.PolicyGeneration, ch1, time.Now().UTC())
 	if err != nil || !exclRet1.CoversRetirement(original, e.Paths.Digest(), proc1, time.Now().UTC()) {
-		t.Fatalf("retirement exclusion did not verify: %v", err)
+		t.Fatalf("retirement exclusion did not verify with policy generation: %v", err)
+	}
+	if _, err := nativeidentity.VerifyDirExclusionWithGeneration(rawRetire1, enforcerKey.Public().(ed25519.PublicKey), e.PolicySHA256, exclEnroll.PolicyGeneration+1, ch1, time.Now().UTC()); err == nil {
+		t.Fatal("retirement exclusion accepted under stale/mismatched policy generation")
 	}
 
 	// After retirement authorization, new leases must be refused.
@@ -501,6 +507,125 @@ func TestCustodianBusyStorageRebootAndRestartDuringRetirementDiagnostics(t *test
 			t.Fatalf("expected held boot_id_mismatch_requires_reconciliation, got %+v err=%v", st, err)
 		}
 	})
+
+	t.Run("unproven_observation_holds_and_emits_no_receipt", func(t *testing.T) {
+		e, original := testEnrollment()
+		e.PolicyGeneration = 3
+		dir := makeExt4TempDir(t)
+		if err := Provision(dir, e); err != nil {
+			t.Fatal(err)
+		}
+		pins := &testAnchor{head: e.InitialHead}
+		c, err := open(e, dir, pins, owner.Public().(ed25519.PublicKey), enforcer.Public().(ed25519.PublicKey), keeper,
+			func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error {
+				// Simulates failed/incomplete Statx or unreadable /proc/<pid>/maps.
+				return remotedisktelemetry.ErrGuardedDirObservation
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := testRequestWithPolicyGen(e, original, owner, enforcer, e.PolicyGeneration)
+		if err := c.retire(t.Context(), req); !errors.Is(err, ErrHeld) {
+			t.Fatalf("expected ErrHeld on unproven observation, got %v", err)
+		}
+		st, err := c.Status(t.Context())
+		if err != nil || st.State != "retiring_ambiguous" || st.HoldReason != "storage_observation_incomplete" {
+			t.Fatalf("expected retiring_ambiguous/storage_observation_incomplete, got %+v err=%v", st, err)
+		}
+		read := RetainedReceiptRequest{original, strings.Repeat("9", 64), req.DeleteClaim, req.DeleteID}
+		if _, err := c.receipt(t.Context(), read); !errors.Is(err, ErrHeld) {
+			t.Fatalf("unproven observation must emit no retirement receipt, got %v", err)
+		}
+	})
+
+	t.Run("stale_policy_generation_refused_and_current_generation_bound_in_receipt", func(t *testing.T) {
+		e, original := testEnrollment()
+		e.PolicyGeneration = 4
+		dir := makeExt4TempDir(t)
+		if err := Provision(dir, e); err != nil {
+			t.Fatal(err)
+		}
+		pins := &testAnchor{head: e.InitialHead}
+		withdrawCalls := 0
+		c, err := open(e, dir, pins, owner.Public().(ed25519.PublicKey), enforcer.Public().(ed25519.PublicKey), keeper,
+			func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error {
+				withdrawCalls++
+				return nil
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Stale or missing policy generation in exclusion permit must be refused BEFORE anchor spend.
+		for _, badGen := range []uint64{0, 3, 5} {
+			badReq := testRequestWithPolicyGen(e, original, owner, enforcer, badGen)
+			if err := c.retire(t.Context(), badReq); !errors.Is(err, ErrHeld) || pins.calls != 0 || withdrawCalls != 0 {
+				t.Fatalf("policy_generation=%d permit was not rejected before spend: err=%v pins=%d withdraw=%d", badGen, err, pins.calls, withdrawCalls)
+			}
+		}
+		// Current policy generation succeeds and binds policy_generation + exclusion_policy_sha256 into the signed receipt.
+		goodReq := testRequestWithPolicyGen(e, original, owner, enforcer, e.PolicyGeneration)
+		if err := c.retire(t.Context(), goodReq); err != nil || withdrawCalls != 1 {
+			t.Fatalf("retire with matching policy generation failed: err=%v withdraw=%d", err, withdrawCalls)
+		}
+		read := RetainedReceiptRequest{original, strings.Repeat("9", 64), goodReq.DeleteClaim, goodReq.DeleteID}
+		rcpt, err := c.receipt(t.Context(), read)
+		if err != nil {
+			t.Fatalf("receipt failed: %v", err)
+		}
+		if rcpt.Statement.PolicyGeneration != e.PolicyGeneration || rcpt.Statement.ExclusionPolicySHA != e.PolicySHA256 {
+			t.Fatalf("receipt did not bind current policy generation/digest: %+v", rcpt.Statement)
+		}
+		// Verify against VerifyDirRetirement: current generation passes, stale/different fails.
+		proc := makeProcessStatement(original, read.Challenge, read.DeleteClaim, read.DeleteID)
+		proc.CompletedAt = rcpt.Statement.CompletedAt.Add(-time.Second)
+		ownerRaw := canonical(nativeidentity.DirProcessRetirementEnvelope{
+			Statement: proc,
+			Signature: signature(owner, proc.Version, proc),
+		})
+		trust := nativeidentity.DirRetirementTrust{
+			OwnerKey:           owner.Public().(ed25519.PublicKey),
+			CustodianKey:       keeper.Public().(ed25519.PublicKey),
+			Challenge:          read.Challenge,
+			DeleteClaim:        read.DeleteClaim,
+			DeleteID:           read.DeleteID,
+			CheckpointSHA256:   pins.head.CheckpointSHA256,
+			CheckpointEpoch:    pins.head.Epoch,
+			PolicyGeneration:   e.PolicyGeneration,
+			ExclusionPolicySHA: e.PolicySHA256,
+		}
+		if _, err := nativeidentity.VerifyDirRetirement(ownerRaw, canonical(rcpt), original, trust, time.Now().UTC()); err != nil {
+			t.Fatalf("receipt with current policy generation failed verification: %v", err)
+		}
+		staleTrust := trust
+		staleTrust.PolicyGeneration = e.PolicyGeneration + 1
+		if _, err := nativeidentity.VerifyDirRetirement(ownerRaw, canonical(rcpt), original, staleTrust, time.Now().UTC()); err == nil {
+			t.Fatal("receipt accepted against superseded policy generation")
+		}
+	})
+}
+
+func testRequestWithPolicyGen(e Enrollment, i nativeidentity.DirIncarnation, owner, enforcer ed25519.PrivateKey, policyGen uint64) RetireRequest {
+	h := func(c string) string { return strings.Repeat(c, 64) }
+	now := time.Now().UTC()
+	p := nativeidentity.DirProcessRetirement{
+		Version: nativeidentity.DirProcessRetirementVersion, StorageBackend: nativeidentity.DirStorageBackend,
+		OriginalSHA256: i.Digest(), DeleteClaim: h("5"), DeleteOperation: "99999999-9999-4999-8999-999999999999", DeleteOutcome: "succeeded",
+		ResourceID: i.PreStart.ResourceID, CgroupInode: i.CgroupInode, PIDNamespaceInode: i.PIDNamespaceInode,
+		CgroupRemoved: true, NamespaceEnded: true, TerminalRecord: h("7"), Challenge: h("8"),
+		CompletedAt: now, ObservedAt: now, ExpiresAt: now.Add(10 * time.Second),
+	}
+	x := nativeidentity.DirExclusionStatement{
+		Version: nativeidentity.DirExclusionVersion, AllocationSHA256: e.Allocation.Digest(),
+		PolicyGeneration: policyGen, PolicySHA256: e.PolicySHA256,
+		OriginalSHA256: i.Digest(), DeleteClaim: p.DeleteClaim, DeleteOperation: p.DeleteOperation,
+		PathsSHA256: e.Paths.Digest(), Challenge: p.Challenge,
+		ObservedAt: now, ExpiresAt: now.Add(10 * time.Second),
+	}
+	return RetireRequest{
+		Original: i, Challenge: p.Challenge, DeleteClaim: p.DeleteClaim, DeleteID: p.DeleteOperation,
+		Process:   canonical(nativeidentity.DirProcessRetirementEnvelope{Statement: p, Signature: signature(owner, p.Version, p)}),
+		Exclusion: canonical(nativeidentity.DirExclusionEnvelope{Statement: x, Signature: signature(enforcer, x.Version, x)}),
+	}
 }
 
 func TestCustodianStatusOverMTLS(t *testing.T) {

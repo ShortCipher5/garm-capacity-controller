@@ -51,7 +51,9 @@
         },
         "owner_key": "<64-HEX-HOST-A-OWNER-ED25519-PUB>",
         "storage_key": "<64-HEX-HOST-A-STORAGE-ED25519-PUB>",
-        "free_floor_bytes": 1073741824
+        "free_floor_bytes": 1073741824,
+        "policy_generation": 1,
+        "exclusion_policy_sha256": "<COMPUTED-BY-ComputePlatformPolicySHA256>"
       },
       "custodian_endpoint": "https://127.0.0.1:9444",
       "custodian_spki_sha256": "<64-HEX-CUSTODIAN-A-SPKI>",

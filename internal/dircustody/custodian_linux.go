@@ -24,11 +24,12 @@ import (
 var ErrHeld = errors.New("dir custody unresolved; preserve the original charge and journal")
 
 type Enrollment struct {
-	Allocation   nativeidentity.DirAllocation        `json:"allocation"`
-	Paths        remotedisktelemetry.GuardedDirPaths `json:"paths"`
-	RootRelative string                              `json:"root_relative"`
-	PolicySHA256 string                              `json:"exclusion_policy_sha256"`
-	InitialHead  writeranchor.Head                   `json:"initial_head"`
+	Allocation       nativeidentity.DirAllocation        `json:"allocation"`
+	Paths            remotedisktelemetry.GuardedDirPaths `json:"paths"`
+	RootRelative     string                              `json:"root_relative"`
+	PolicyGeneration uint64                              `json:"policy_generation,omitempty"`
+	PolicySHA256     string                              `json:"exclusion_policy_sha256"`
+	InitialHead      writeranchor.Head                   `json:"initial_head"`
 }
 
 func (e Enrollment) validRootRelative() bool {
@@ -98,6 +99,7 @@ type HoldRecord struct {
 	Operation        string    `json:"operation"`
 	AllocationSHA256 string    `json:"allocation_sha256"`
 	BootID           string    `json:"boot_id"`
+	PolicyGeneration uint64    `json:"policy_generation,omitempty"`
 	PolicySHA256     string    `json:"policy_sha256"`
 	OwnerIncarnation string    `json:"owner_incarnation"`
 	RecordedAt       time.Time `json:"recorded_at"`
@@ -111,6 +113,7 @@ type StatusReport struct {
 	LastOperation      string             `json:"last_operation,omitempty"`
 	Host               string             `json:"host"`
 	BootID             string             `json:"boot_id"`
+	PolicyGeneration   uint64             `json:"policy_generation,omitempty"`
 	PolicySHA256       string             `json:"policy_sha256"`
 	AllocationSHA256   string             `json:"allocation_sha256"`
 	OwnerIncarnation   string             `json:"owner_incarnation"`
@@ -141,6 +144,8 @@ func classifyWithdrawError(err error) string {
 		return "storage_identity_mismatch"
 	case errors.Is(err, remotedisktelemetry.ErrGuardedDirUnreclaimed):
 		return "storage_unreclaimed"
+	case errors.Is(err, remotedisktelemetry.ErrGuardedDirObservation):
+		return "storage_observation_incomplete"
 	default:
 		return "withdraw_failed"
 	}
@@ -181,7 +186,7 @@ func Open(enrollment Enrollment, directory string, anchor *writeranchor.Retireme
 // Read-only receipt/checkpoint recovery remains unaffected if the platform
 // boundary later closes after terminal publication.
 func OpenWithPlatform(enrollment Enrollment, directory string, anchor *writeranchor.RetirementClient, owner, enforcer ed25519.PublicKey, signing ed25519.PrivateKey, platform *HostPlatform) (*Custodian, error) {
-	if anchor == nil || platform == nil || platform.enrollment != enrollment ||
+	if anchor == nil || platform == nil || platform.enrollment != enrollment || enrollment.PolicyGeneration == 0 ||
 		!anchor.MatchesOwnerEnrollment(enrollment.Allocation.OwnerIncarnation, enrollment.Allocation.OwnerScopeSHA256) {
 		return nil, ErrHeld
 	}
@@ -265,6 +270,7 @@ func (c *Custodian) recordHold(f *os.File, reason, operation string) {
 		Operation:        operation,
 		AllocationSHA256: a.Digest(),
 		BootID:           a.BootID,
+		PolicyGeneration: c.enrollment.PolicyGeneration,
 		PolicySHA256:     c.enrollment.PolicySHA256,
 		OwnerIncarnation: a.OwnerIncarnation,
 		RecordedAt:       time.Now().UTC(),
@@ -293,7 +299,7 @@ func (c *Custodian) lease(ctx context.Context, req LeaseRequest) (LeaseReply, er
 		return out, ErrHeld
 	}
 	e, at := c.enrollment, time.Now().UTC()
-	exclusion, err := nativeidentity.VerifyDirExclusion(req.Exclusion, c.exclusion, e.PolicySHA256, req.Challenge, at)
+	exclusion, err := nativeidentity.VerifyDirExclusionWithGeneration(req.Exclusion, c.exclusion, e.PolicySHA256, e.PolicyGeneration, req.Challenge, at)
 	if err != nil || !exclusion.CoversLease(e.Allocation, e.Paths.Digest(), req.Challenge, at) {
 		c.recordHold(f, "missing_or_mismatched_proof", "lease")
 		return out, ErrHeld
@@ -371,7 +377,7 @@ func (c *Custodian) retire(ctx context.Context, req RetireRequest) error {
 		c.recordHold(f, "missing_or_mismatched_proof", opName)
 		return ErrHeld
 	}
-	exclusion, err := nativeidentity.VerifyDirExclusion(req.Exclusion, c.exclusion, e.PolicySHA256, req.Challenge, at)
+	exclusion, err := nativeidentity.VerifyDirExclusionWithGeneration(req.Exclusion, c.exclusion, e.PolicySHA256, e.PolicyGeneration, req.Challenge, at)
 	if err != nil || !exclusion.CoversRetirement(req.Original, e.Paths.Digest(), process, at) {
 		c.recordHold(f, "missing_or_mismatched_proof", opName)
 		return ErrHeld
@@ -456,6 +462,10 @@ func (c *Custodian) receipt(ctx context.Context, req RetainedReceiptRequest) (na
 		SurvivingReferences: nativeidentity.DirSurvivingReferencesNone,
 		TerminalRecord:      key, CheckpointSHA256: head.CheckpointSHA256, CheckpointEpoch: head.Epoch, Challenge: req.Challenge,
 		CompletedAt: r.CompletedAt, ObservedAt: now, ExpiresAt: now.Add(5 * time.Second)}
+	if c.enrollment.PolicyGeneration > 0 {
+		statement.PolicyGeneration = c.enrollment.PolicyGeneration
+		statement.ExclusionPolicySHA = c.enrollment.PolicySHA256
+	}
 	return nativeidentity.DirStorageRetirementEnvelope{Statement: statement, Signature: signature(c.signing, nativeidentity.DirStorageRetirementVersion, statement)}, nil
 }
 
@@ -506,6 +516,7 @@ func (c *Custodian) Status(ctx context.Context) (StatusReport, error) {
 		State:            "active",
 		Host:             a.Host,
 		BootID:           a.BootID,
+		PolicyGeneration: c.enrollment.PolicyGeneration,
 		PolicySHA256:     c.enrollment.PolicySHA256,
 		AllocationSHA256: a.Digest(),
 		OwnerIncarnation: a.OwnerIncarnation,

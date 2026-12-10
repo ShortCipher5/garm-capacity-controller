@@ -37,6 +37,7 @@
       "source_directory": "/var/lib/garm-dir-custody/mounts/alloc"
     },
     "root_relative": "",
+    "policy_generation": 1,
     "exclusion_policy_sha256": "<COMPUTED-BY-ComputePlatformPolicySHA256>",
     "initial_head": {
       "epoch": 1,

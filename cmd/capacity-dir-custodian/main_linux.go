@@ -44,12 +44,13 @@ type configuration struct {
 }
 
 type preflightReport struct {
-	Status        string                                  `json:"status"`
-	EnableCustody bool                                    `json:"enable_custody"`
-	AllocationSHA string                                  `json:"allocation_sha256,omitempty"`
-	Platform      *dircustody.PlatformPreflightReport     `json:"platform,omitempty"`
-	Headroom      *remotedisktelemetry.GuardedDirHeadroom `json:"headroom,omitempty"`
-	HoldReasons   []string                                `json:"hold_reasons,omitempty"`
+	Status           string                                  `json:"status"`
+	EnableCustody    bool                                    `json:"enable_custody"`
+	AllocationSHA    string                                  `json:"allocation_sha256,omitempty"`
+	PolicyGeneration uint64                                  `json:"policy_generation,omitempty"`
+	Platform         *dircustody.PlatformPreflightReport     `json:"platform,omitempty"`
+	Headroom         *remotedisktelemetry.GuardedDirHeadroom `json:"headroom,omitempty"`
+	HoldReasons      []string                                `json:"hold_reasons,omitempty"`
 }
 
 func decodeKey(raw []byte) ([]byte, error) {
@@ -80,12 +81,16 @@ func load(path string, dst *configuration) error {
 
 func runPreflight(ctx context.Context, c configuration, out io.Writer) error {
 	report := preflightReport{
-		Status:        "observation_only",
-		EnableCustody: c.EnableCustody,
-		AllocationSHA: c.Enrollment.Allocation.Digest(),
+		Status:           "observation_only",
+		EnableCustody:    c.EnableCustody,
+		AllocationSHA:    c.Enrollment.Allocation.Digest(),
+		PolicyGeneration: c.Enrollment.PolicyGeneration,
 	}
 	if !c.EnableCustody {
 		report.HoldReasons = append(report.HoldReasons, "custody_disabled_in_config")
+	}
+	if c.Enrollment.PolicyGeneration == 0 {
+		report.HoldReasons = append(report.HoldReasons, "policy_generation_missing")
 	}
 	if c.Anchor.ExpectedEpoch != c.Enrollment.InitialHead.Epoch ||
 		c.AnchorOwner == c.OwnerClient || c.AnchorOwner == c.ReaderClient {

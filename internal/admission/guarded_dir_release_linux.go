@@ -113,7 +113,8 @@ func releaseGuardedDirTx(tx *sql.Tx, req Request, pin GuardedDirRoute, evidence 
 	}
 	owner, storage := pin.keys()
 	trust := nativeidentity.DirRetirementTrust{OwnerKey: owner, CustodianKey: storage, Challenge: evidence.Challenge,
-		DeleteClaim: deleted.Claim, DeleteID: deleted.Operation, CheckpointSHA256: evidence.Current.CheckpointSHA256, CheckpointEpoch: evidence.Current.Epoch}
+		DeleteClaim: deleted.Claim, DeleteID: deleted.Operation, CheckpointSHA256: evidence.Current.CheckpointSHA256, CheckpointEpoch: evidence.Current.Epoch,
+		PolicyGeneration: pin.PolicyGeneration, ExclusionPolicySHA: pin.ExclusionPolicySHA256}
 	now := clock().UTC()
 	proof, err := nativeidentity.VerifyDirRetirement(evidence.Owner, evidence.Storage, original, trust, now)
 	if err != nil {
