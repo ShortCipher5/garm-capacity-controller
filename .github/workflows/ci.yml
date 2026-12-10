@@ -99,6 +99,9 @@ jobs:
               (mod + "internal/admission", "TestDirAtomicReleaseRequiresExactPolicyPinsAndPreservesCharge"): [],
               (mod + "internal/tier1writer", "TestGuardedDirPolicyPinsRequiredForAttachRetainedReleaseAndReceiptVerification"): [],
               (mod + "internal/nativeidentity", "TestDirRetirementBindsDMIdentityAndPolicyGeneration"): [],
+              (mod + "qualification/custodywitness", "TestCheckStableCheckpoint"): [],
+              (mod + "internal/dircustody", "TestDirCustodianWithdrawHoldDurability"): [],
+              (mod + "internal/dircustody", "TestAllocateStorageAbruptExitAfterBind"): [],
           }
           test_output = defaultdict(list)
           for line in sys.stdin:

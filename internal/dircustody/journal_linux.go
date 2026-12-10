@@ -82,6 +82,11 @@ func writeRecord(directory *os.File, name string, raw []byte) error {
 	if len(raw) == 0 || len(raw) > 16384 {
 		return ErrHeld
 	}
+	if journalWriteGate != nil {
+		if err := journalWriteGate(name); err != nil {
+			return err
+		}
+	}
 	dfd, temp := int(directory.Fd()), ".writing-"+rand.Text()
 	fd, err := unix.Openat(dfd, temp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 	if err != nil {

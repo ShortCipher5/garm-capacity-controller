@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -323,55 +322,107 @@ func TestDirCustodianWithdrawHoldDurability(t *testing.T) {
 		}
 	})
 
-	t.Run("failed_hold_write_is_surfaced_and_holds", func(t *testing.T) {
-		e, original, dir, pins := provision(t, "hold-write")
+	t.Run("stale_busy_never_authorizes_after_failed_outcome_write", func(t *testing.T) {
+		e, original, dir, pins := provision(t, "stale-busy")
 		req := testRequest(e, original, owner, enforcer)
 		withdrawCalls := 0
 		withdraw := func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error {
 			withdrawCalls++
-			return remotedisktelemetry.ErrGuardedDirBusy
+			if withdrawCalls == 1 {
+				return remotedisktelemetry.ErrGuardedDirBusy
+			}
+			return remotedisktelemetry.ErrGuardedDirFenceLost
 		}
-		// The classified hold write itself fails: the failure must be surfaced,
-		// not ignored, and the charge must hold with no recorded outcome.
+		// First attempt records busy normally.
+		if err := openWith(e, dir, pins, withdraw).retire(t.Context(), req); !errors.Is(err, ErrHeld) {
+			t.Fatal(err)
+		}
+		if withdrawCalls != 1 {
+			t.Fatalf("withdraw calls = %d, want 1", withdrawCalls)
+		}
+		// Second attempt reaches a hard hold, but persisting that outcome
+		// fails. The stale busy record from the first attempt must not
+		// authorize a third withdrawal.
+		holdWrites := 0
 		journalWriteGate = func(name string) error {
-			if name == "withdraw-hold.json" {
+			if name != "withdraw-hold.json" {
+				return nil
+			}
+			holdWrites++
+			if holdWrites == 4 { // attempt 2's classified outcome write
 				return ErrHeld
 			}
 			return nil
 		}
 		t.Cleanup(func() { journalWriteGate = nil })
-		c := openWith(e, dir, pins, withdraw)
-		if err := c.retire(t.Context(), req); !errors.Is(err, ErrHeld) {
-			t.Fatalf("retire err = %v", err)
+		if err := openWith(e, dir, pins, withdraw).retire(t.Context(), req); !errors.Is(err, ErrHeld) {
+			t.Fatalf("second attempt: %v", err)
 		}
-		if withdrawCalls != 1 {
-			t.Fatalf("withdraw calls = %d, want 1", withdrawCalls)
+		if withdrawCalls != 2 {
+			t.Fatalf("withdraw calls = %d, want 2", withdrawCalls)
 		}
-		if _, err := os.ReadFile(filepath.Join(dir, "withdraw-hold.json")); err == nil {
-			t.Fatal("hold class was recorded despite journal failure")
+		// Reopen the custodian: no third withdrawal runs, no receipt is
+		// emitted, and the original slot stays charged.
+		read := RetainedReceiptRequest{original, strings.Repeat("9", 64), req.DeleteClaim, req.DeleteID}
+		reopened := openWith(e, dir, pins, func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error {
+			t.Fatal("third withdrawal must never run")
+			return nil
+		})
+		if _, err := reopened.receipt(t.Context(), read); !errors.Is(err, ErrHeld) {
+			t.Fatalf("receipt emitted on unproven outcome: %v", err)
 		}
-		st, err := c.Status(t.Context())
+		if err := reopened.retire(t.Context(), req); !errors.Is(err, ErrHeld) {
+			t.Fatalf("third attempt: %v", err)
+		}
+		if withdrawCalls != 2 {
+			t.Fatalf("withdraw calls = %d, want 2 after failed outcome write", withdrawCalls)
+		}
+		st, err := reopened.Status(t.Context())
 		if err != nil || st.State != "held" {
 			t.Fatalf("status = %+v err=%v", st, err)
 		}
-		// The immediate failure reason is surfaced durably, not ignored.
-		holdRaw, herr := os.ReadFile(filepath.Join(dir, "hold.json"))
-		if herr != nil {
-			t.Fatal(herr)
-		}
-		var hold HoldRecord
-		if json.Unmarshal(holdRaw, &hold) != nil || hold.Reason != "withdraw_hold_record_failed" {
-			t.Fatalf("hold.json = %s", string(holdRaw))
-		}
-		// A later attempt sees an entered chain with no recorded outcome and
-		// holds without re-running the destructive work.
-		journalWriteGate = nil
-		withdrawCalls = 0
-		if err := openWith(e, dir, pins, withdraw).retire(t.Context(), req); !errors.Is(err, ErrHeld) {
+	})
+
+	t.Run("interruption_during_second_attempt_holds_regardless_of_busy", func(t *testing.T) {
+		e, original, dir, pins := provision(t, "interrupt-second")
+		req := testRequest(e, original, owner, enforcer)
+		withdrawCalls := 0
+		if err := openWith(e, dir, pins, func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error {
+			withdrawCalls++
+			return remotedisktelemetry.ErrGuardedDirBusy
+		}).retire(t.Context(), req); !errors.Is(err, ErrHeld) {
 			t.Fatal(err)
 		}
-		if withdrawCalls != 0 {
-			t.Fatalf("destructive chain re-ran after unrecorded outcome: %d calls", withdrawCalls)
+		// The second attempt is interrupted mid-withdrawal: the in-progress
+		// mark is durable, the outcome is not. A later attempt must hold even
+		// though attempt 1 recorded busy.
+		journalWriteGate = func(name string) error {
+			if name == "withdrawn.json" { // attempt 2's success outcome, lost
+				return ErrHeld
+			}
+			return nil
+		}
+		t.Cleanup(func() { journalWriteGate = nil })
+		second := openWith(e, dir, pins, func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error {
+			withdrawCalls++
+			return nil // second withdrawal itself succeeded; outcome write lost
+		})
+		if err := second.retire(t.Context(), req); !errors.Is(err, ErrHeld) {
+			t.Fatalf("interrupted second attempt: %v", err)
+		}
+		if withdrawCalls != 2 {
+			t.Fatalf("withdraw calls = %d, want 2", withdrawCalls)
+		}
+		journalWriteGate = nil
+		third := openWith(e, dir, pins, func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error {
+			t.Fatal("third withdrawal must never run")
+			return nil
+		})
+		if err := third.retire(t.Context(), req); !errors.Is(err, ErrHeld) {
+			t.Fatalf("third attempt: %v", err)
+		}
+		if _, err := third.receipt(t.Context(), RetainedReceiptRequest{original, strings.Repeat("9", 64), req.DeleteClaim, req.DeleteID}); !errors.Is(err, ErrHeld) {
+			t.Fatalf("receipt emitted on unproven outcome: %v", err)
 		}
 	})
 }

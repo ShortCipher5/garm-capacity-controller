@@ -112,6 +112,7 @@ type fakeAllocWorld struct {
 	sourceMnt     nativeidentity.DirMount
 	hasSourceMnt  bool
 	bootID        string
+	cleanupAbsent bool
 }
 
 var fakeLoopCounter uint32 = 8
@@ -232,13 +233,28 @@ func (w *fakeAllocWorld) effects() allocEffects {
 			}
 			return false, 0, nil
 		},
+		findBoundLoop: func(rec backingRecord) (uint32, uint64, bool, error) {
+			w.calls["findbound"]++
+			if err := w.inject("findbound"); err != nil {
+				return 0, 0, false, err
+			}
+			if w.loopBound {
+				return w.loopIndex, w.loopDiskSeq, true, nil
+			}
+			return 0, 0, false, nil
+		},
 		writeBindingRecord: func(resDir *os.File, rec loopBindingRecord) error {
 			if err := w.inject("bindrecord"); err != nil {
 				return err
 			}
 			return replaceRecord(resDir, "bound.json", canonical(rec))
 		},
-		unbindLoop: func(_, _ int, _ uint32) { w.loopBound = false },
+		unbindLoop: func(_, _ int, _ uint32) {
+			if w.cleanupAbsent {
+				return // models an abrupt process exit: no cleanup runs
+			}
+			w.loopBound = false
+		},
 		lookupDM: func(name, uuid string, loopIndex uint32, sectors uint64) (nativeidentity.DirDeviceMapper, bool, error) {
 			if err := w.inject("lookupdm"); err != nil {
 				return nativeidentity.DirDeviceMapper{}, false, err
@@ -738,6 +754,59 @@ func TestAllocateStorageCrashAndStaleGenerationBoundaries(t *testing.T) {
 		}
 		if _, err := os.Stat(foreign); err != nil {
 			t.Fatalf("unproven object was removed by cleanup: %v", err)
+		}
+	})
+}
+
+func TestAllocateStorageAbruptExitAfterBind(t *testing.T) {
+	t.Run("restart_adopts_surviving_binding_without_second_bind", func(t *testing.T) {
+		root := allocTempRoot(t)
+		mkfsPath, mkfsSHA := mkfsFixture(t, root)
+		spec := makeAllocSpec(t, root, "abrupt-bind", mkfsPath, mkfsSHA)
+		world := newFakeWorld(spec)
+		world.fail["bindrecord"] = ErrHeld
+		world.cleanupAbsent = true // process died: no defer cleanup ran
+		if _, err := allocateStorage(t.Context(), spec, world.effects()); !errors.Is(err, ErrHeld) {
+			t.Fatalf("interrupted attempt: %v", err)
+		}
+		if !world.loopBound {
+			t.Fatal("fixture must model the surviving bind (cleanup absent)")
+		}
+		// A fresh allocator reconciles: proves the exact original binding and
+		// adopts it; never binds a second device.
+		delete(world.fail, "bindrecord")
+		res, err := allocateStorage(t.Context(), spec, world.effects())
+		if err != nil {
+			t.Fatalf("restart reconciliation: %v", err)
+		}
+		if world.count("bind") != 1 {
+			t.Fatalf("bind calls = %d, want exactly 1 (no second device)", world.count("bind"))
+		}
+		if res.Allocation.DiskSequence != world.loopDiskSeq || res.Allocation.LoopIndex != world.loopIndex {
+			t.Fatal("adopted binding does not match the exact original identity")
+		}
+	})
+
+	t.Run("incomplete_binding_scan_holds_without_binding", func(t *testing.T) {
+		root := allocTempRoot(t)
+		mkfsPath, mkfsSHA := mkfsFixture(t, root)
+		spec := makeAllocSpec(t, root, "scan-incomplete", mkfsPath, mkfsSHA)
+		world := newFakeWorld(spec)
+		world.fail["bindrecord"] = ErrHeld
+		world.cleanupAbsent = true
+		if _, err := allocateStorage(t.Context(), spec, world.effects()); !errors.Is(err, ErrHeld) {
+			t.Fatal(err)
+		}
+		// The scan cannot prove absence or presence: hold, never bind.
+		world.fail["findbound"] = ErrHeld
+		if _, err := allocateStorage(t.Context(), spec, world.effects()); !errors.Is(err, ErrHeld) {
+			t.Fatalf("incomplete scan: %v", err)
+		}
+		if reason := readAllocHold(t, spec); reason != "binding_scan_incomplete_requires_reconciliation" {
+			t.Fatalf("hold reason = %q", reason)
+		}
+		if world.count("bind") != 1 {
+			t.Fatalf("a second bind ran despite the unknown first outcome: %d", world.count("bind"))
 		}
 	})
 }

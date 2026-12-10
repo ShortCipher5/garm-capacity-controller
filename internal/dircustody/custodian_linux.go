@@ -104,6 +104,7 @@ type WithdrawnRecord struct {
 // hard class replaces an earlier busy class, so a hard hold stays durable.
 type WithdrawHoldRecord struct {
 	Intent     string    `json:"intent_sha256"`
+	Seq        uint64    `json:"seq"`
 	Class      string    `json:"class"`
 	RecordedAt time.Time `json:"recorded_at"`
 }
@@ -116,6 +117,7 @@ type WithdrawHoldRecord struct {
 // uncertain identity.
 type WithdrawAttemptRecord struct {
 	Intent    string    `json:"intent_sha256"`
+	Seq       uint64    `json:"seq"`
 	StartedAt time.Time `json:"started_at"`
 }
 
@@ -485,53 +487,62 @@ func (c *Custodian) retire(ctx context.Context, req RetireRequest) error {
 	}
 	if resumeWithdraw {
 		attemptRaw, attemptErr := readRecord(f, "withdraw-attempt.json")
+		holdRaw, holdErr := readRecord(f, "withdraw-hold.json")
+		var attempt WithdrawAttemptRecord
+		var hold WithdrawHoldRecord
+		attemptOK := attemptErr == nil && json.Unmarshal(attemptRaw, &attempt) == nil && attempt.Intent == recordDigest
+		holdOK := holdErr == nil && json.Unmarshal(holdRaw, &hold) == nil && hold.Intent == recordDigest
+		if attemptErr != nil && !errors.Is(attemptErr, errRecordAbsent) {
+			return ErrHeld
+		}
+		if holdErr != nil && !errors.Is(holdErr, errRecordAbsent) {
+			return ErrHeld
+		}
+		// The authority to retry belongs to the LATEST completed attempt: a
+		// prior storage_busy outcome authorizes exactly one further attempt,
+		// which is marked in-progress before any syscall. An attempt that
+		// entered withdrawal without a durable outcome holds regardless of any
+		// earlier busy record, so a failed outcome write can never resurrect
+		// stale busy authority.
+		seq := uint64(1)
 		switch {
-		case attemptErr == nil:
-			var attempt WithdrawAttemptRecord
-			if json.Unmarshal(attemptRaw, &attempt) != nil || attempt.Intent != recordDigest {
-				c.recordHold(f, "retirement_identity_mismatch", opName)
-				return ErrHeld
-			}
-		case errors.Is(attemptErr, errRecordAbsent):
-			// No chain ever entered: safe to start it.
-			if writeRecord(f, "withdraw-attempt.json", canonical(WithdrawAttemptRecord{Intent: recordDigest, StartedAt: time.Now().UTC()})) != nil {
+		case attemptOK && holdOK && hold.Seq == attempt.Seq && hold.Class == "storage_busy":
+			seq = attempt.Seq + 1
+			if err := replaceRecord(f, "withdraw-attempt.json", canonical(WithdrawAttemptRecord{Intent: recordDigest, Seq: seq, StartedAt: time.Now().UTC()})); err != nil {
 				c.recordHold(f, "withdraw_attempt_record_failed", opName)
 				return ErrHeld
 			}
+		case !attemptOK && !holdOK:
+			if err := writeRecord(f, "withdraw-attempt.json", canonical(WithdrawAttemptRecord{Intent: recordDigest, Seq: 1, StartedAt: time.Now().UTC()})); err != nil {
+				c.recordHold(f, "withdraw_attempt_record_failed", opName)
+				return ErrHeld
+			}
+		case attemptOK && !holdOK:
+			// The chain entered but its outcome was never recorded; an
+			// earlier busy record (if any) is stale for this attempt.
+			c.recordHold(f, "withdraw_outcome_unrecorded_requires_reconciliation", opName)
+			return ErrHeld
+		case attemptOK && holdOK && hold.Seq == attempt.Seq && hold.Class == "attempt_in_progress":
+			c.recordHold(f, "withdraw_outcome_unrecorded_requires_reconciliation", opName)
+			return ErrHeld
+		case attemptOK && holdOK && hold.Seq == attempt.Seq:
+			// A completed hard (non-busy) outcome for the latest attempt.
+			c.recordHold(f, "withdraw_failure_requires_reconciliation", opName)
+			return ErrHeld
 		default:
+			c.recordHold(f, "retirement_identity_mismatch", opName)
 			return ErrHeld
 		}
-		holdRaw, holdErr := readRecord(f, "withdraw-hold.json")
-		if holdErr == nil {
-			var wh WithdrawHoldRecord
-			if json.Unmarshal(holdRaw, &wh) != nil || wh.Intent != recordDigest {
-				c.recordHold(f, "retirement_identity_mismatch", opName)
-				return ErrHeld
-			}
-			if wh.Class != "storage_busy" {
-				c.recordHold(f, "withdraw_failure_requires_reconciliation", opName)
-				return ErrHeld
-			}
-		} else if !errors.Is(holdErr, errRecordAbsent) {
-			return ErrHeld
-		} else if attemptErr == nil {
-			// The chain entered but its outcome was never recorded: either the
-			// classified hold write failed or the process died around the
-			// attempt. The failure class is unknown, so re-running the
-			// destructive chain is forbidden; the charge holds for explicit
-			// reconciliation.
-			c.recordHold(f, "withdraw_outcome_unrecorded_requires_reconciliation", opName)
+		if err := replaceRecord(f, "withdraw-hold.json", canonical(WithdrawHoldRecord{Intent: recordDigest, Seq: seq, Class: "attempt_in_progress", RecordedAt: time.Now().UTC()})); err != nil {
+			c.recordHold(f, "withdraw_hold_record_failed", opName)
 			return ErrHeld
 		}
 		if wErr := c.withdraw(ctx, req.Original, e.Paths, process, exclusion); wErr != nil || ctx.Err() != nil {
 			class := classifyWithdrawError(wErr)
-			if class == "storage_busy" {
-				class = "storage_busy"
-			}
-			wh := WithdrawHoldRecord{Intent: recordDigest, Class: class, RecordedAt: time.Now().UTC()}
-			if err := replaceRecord(f, "withdraw-hold.json", canonical(wh)); err != nil {
-				// The outcome class is unknown to later attempts, so the
-				// failure is surfaced, not ignored, and the charge holds.
+			if err := replaceRecord(f, "withdraw-hold.json", canonical(WithdrawHoldRecord{Intent: recordDigest, Seq: seq, Class: class, RecordedAt: time.Now().UTC()})); err != nil {
+				// The outcome class is unknown and the stale in-progress
+				// record no longer carries busy authority: surface the
+				// failure, never ignore it, and hold the charge.
 				c.recordHold(f, "withdraw_hold_record_failed", opName)
 				return ErrHeld
 			}
@@ -750,11 +761,15 @@ func (c *Custodian) Status(ctx context.Context) (StatusReport, error) {
 					var wh WithdrawHoldRecord
 					if json.Unmarshal(rawHold, &wh) == nil && wh.Intent == recordDigest {
 						matched = true
-						if wh.Class != "storage_busy" {
+						switch wh.Class {
+						case "storage_busy":
+							out.HoldReason = wh.Class
+						case "attempt_in_progress":
+							out.State = "held"
+							out.HoldReason = "withdraw_outcome_unrecorded_requires_reconciliation"
+						default:
 							out.State = "held"
 							out.HoldReason = "withdraw_failure_requires_reconciliation"
-						} else {
-							out.HoldReason = wh.Class
 						}
 					}
 				} else if errors.Is(err, errRecordAbsent) {

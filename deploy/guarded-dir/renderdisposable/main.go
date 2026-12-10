@@ -252,7 +252,7 @@ func (r *renderer) mapPath(p, configName string) string {
 	if configName == "dir-egress-authority" {
 		return p
 	}
-	if strings.HasPrefix(p, "/etc/") || strings.HasPrefix(p, "/var/lib/") {
+	if strings.HasPrefix(p, "/etc/") || strings.HasPrefix(p, "/var/lib/") || strings.HasPrefix(p, "/usr/libexec/") {
 		return filepath.Join(r.out, p)
 	}
 	return p

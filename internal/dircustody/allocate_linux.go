@@ -196,6 +196,10 @@ type allocEffects struct {
 	// bindLoop binds the backing fd to a free loop device and returns its
 	// index, disk sequence, and open descriptors.
 	bindLoop func(ctx context.Context, backingFD int) (uint32, uint64, int, int, error)
+	// findBoundLoop positively proves whether a loop device already binds the
+	// exact recorded backing identity (crash after bind, before the durable
+	// record). found=false is returned only after a complete scan.
+	findBoundLoop func(rec backingRecord) (index uint32, diskseq uint64, found bool, err error)
 	// loopBoundTo positively verifies the recorded loop still binds the exact
 	// recorded backing identity; it returns ok=false when re-binding is safe.
 	loopBoundTo func(loopIndex uint32, rec backingRecord) (ok bool, diskseq uint64, err error)
@@ -499,6 +503,35 @@ func cleanupProvesOwnedObject(dirFD int, name string, fd int, want nativeidentit
 	return true
 }
 
+func findBoundBackingLoop(rec backingRecord) (uint32, uint64, bool, error) {
+	for index := uint32(0); index < 256; index++ {
+		path := fmt.Sprintf("/dev/loop%d", index)
+		fd, err := unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{
+			Flags:   unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+			Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+		})
+		if err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
+			return 0, 0, false, ErrHeld
+		}
+		info, serr := unix.IoctlLoopGetStatus64(fd)
+		var seq uint64
+		_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.BLKGETDISKSEQ, uintptr(unsafe.Pointer(&seq)))
+		_ = unix.Close(fd)
+		if serr != nil || errno != 0 {
+			continue
+		}
+		if info.Inode == rec.BackingFile.Inode &&
+			unix.Major(info.Device) == rec.BackingFile.DeviceMajor && unix.Minor(info.Device) == rec.BackingFile.DeviceMinor &&
+			info.Offset == 0 && info.Sizelimit == 0 {
+			return index, seq, true, nil
+		}
+	}
+	return 0, 0, false, nil
+}
+
 func bindBackingLoop(ctx context.Context, backingFD int) (uint32, uint64, int, int, error) {
 	ctlFD, err := unix.Openat2(unix.AT_FDCWD, "/dev/loop-control", &unix.OpenHow{
 		Flags:   unix.O_RDWR | unix.O_NOFOLLOW | unix.O_CLOEXEC,
@@ -729,6 +762,23 @@ func allocateStorage(ctx context.Context, spec AllocateSpec, fx allocEffects) (A
 		}
 	} else if !errors.Is(err, errRecordAbsent) {
 		return zero, ErrHeld
+	}
+	if !boundKnown {
+		// A previous process may have bound the loop and died before the
+		// binding record was durable. Prove and adopt the exact original
+		// binding, or prove no binding survives; only then bind fresh. Never
+		// bind a second device while the first outcome is unknown.
+		if idx, seq, found, findErr := fx.findBoundLoop(backingRec); findErr != nil {
+			recordAllocHold(resDir, spec, "binding_scan_incomplete_requires_reconciliation")
+			return zero, ErrHeld
+		} else if found {
+			loopIndex, diskSeq = idx, seq
+			if err := fx.writeBindingRecord(resDir, loopBindingRecord{LoopIndex: loopIndex, DiskSequence: diskSeq}); err != nil {
+				recordAllocHold(resDir, spec, "binding_record_write_failed")
+				return zero, ErrHeld
+			}
+			boundKnown = true
+		}
 	}
 	if !boundKnown {
 		idx, seq, ctlFD, lfd, bindErr := fx.bindLoop(ctx, backingFD)

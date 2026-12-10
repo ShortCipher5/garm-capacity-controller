@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"os"
 	"reflect"
@@ -15,7 +16,7 @@ import (
 )
 
 func TestCheckStableCheckpoint(t *testing.T) {
-	for _, mode := range []string{"ok", "replay", "same-generation-change", "advanced-owner", "missing", "pending", "witness-advanced", "cancel", "source-error", "same-key", "same-lineage"} {
+	for _, mode := range []string{"ok", "replay", "same-generation-change", "advanced-owner", "missing", "pending", "witness-advanced", "cancel", "source-error", "same-key", "same-lineage", "head-lost-final-read", "pending-blocks-final-check"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			if err := os.Chmod(dir, 0700); err != nil {
@@ -66,6 +67,21 @@ func TestCheckStableCheckpoint(t *testing.T) {
 							cancel()
 						case "source-error":
 							return historyattestation.Signed{}, errors.New("source offline")
+
+						case "head-lost-final-read":
+							// #912: the retained checkpoint disappears during the
+							// final read round. The checker must refuse after two
+							// ordered read rounds and never repair the enrollment.
+							if err := os.Remove(dir + "/" + headFile); err != nil {
+								t.Fatal(err)
+							}
+						case "pending-blocks-final-check":
+							// #912: publication was interrupted during the final
+							// read (pending never promoted). The checker must
+							// refuse and leave both files untouched.
+							if err := os.WriteFile(dir+"/"+nextFile, []byte("interrupted publication"), 0o600); err != nil {
+								t.Fatal(err)
+							}
 						}
 					}
 					s, err := historyattestation.Sign(role, p, historyattestation.Head{Generation: head.Generation, Digest: head.Digest}, priv)
@@ -95,6 +111,35 @@ func TestCheckStableCheckpoint(t *testing.T) {
 				if len(order) != 0 {
 					t.Fatal("read contacted before custody validation")
 				}
+			case "head-lost-final-read", "pending-blocks-final-check":
+				// #912: refusal only after two ordered read rounds, and the
+				// reader never repairs or mutates the retained bytes.
+				if !reflect.DeepEqual(order, []string{"controller", "owner", "controller", "owner"}) {
+					t.Fatalf("unexpected read order: %v", order)
+				}
+				if err == nil {
+					t.Fatal("expected refusal after the interrupted final read")
+				}
+			}
+			if mode == "head-lost-final-read" {
+				if _, statErr := os.Stat(dir + "/" + headFile); !os.IsNotExist(statErr) {
+					t.Fatal("reader repaired a lost enrollment")
+				}
+				return
+			}
+			if mode == "pending-blocks-final-check" {
+				raw, readErr := os.ReadFile(dir + "/" + headFile)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				var retained record
+				if json.Unmarshal(raw, &retained) != nil || retained.Head != want {
+					t.Fatal("reader mutated the retained head")
+				}
+				if _, statErr := os.Stat(dir + "/" + nextFile); statErr != nil {
+					t.Fatal("reader repaired the interrupted publication")
+				}
+				return
 			}
 			if mode == "missing" {
 				if _, err := os.Stat(dir + "/" + headFile); !os.IsNotExist(err) {
