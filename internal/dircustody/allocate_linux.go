@@ -722,7 +722,7 @@ func allocateStorage(ctx context.Context, spec AllocateSpec, fx allocEffects) (A
 		}
 		if ok, seq, verifyErr := fx.loopBoundTo(boundRec.LoopIndex, backingRec); verifyErr != nil {
 			recordAllocHold(resDir, spec, classifyAllocError(verifyErr))
-			return zero, verifyErr
+			return zero, ErrHeld
 		} else if ok {
 			loopIndex, diskSeq = boundRec.LoopIndex, seq
 			boundKnown = true
@@ -788,7 +788,7 @@ func allocateStorage(ctx context.Context, spec AllocateSpec, fx allocEffects) (A
 				dm = looked
 			} else if dm, err = fx.createDM(dmName, dmUUID, loopIndex, spec.AllocatedBytes/512); err != nil {
 				recordAllocHold(resDir, spec, classifyAllocError(err))
-				return zero, err
+				return zero, ErrHeld
 			}
 			if writeRecord(resDir, "dm.json", canonical(dmRecord{DeviceMapper: dm})) != nil {
 				recordAllocHold(resDir, spec, "dm_record_write_failed")
@@ -828,7 +828,7 @@ func allocateStorage(ctx context.Context, spec AllocateSpec, fx allocEffects) (A
 	default:
 		if err := fx.mountSource(mountDevice, spec.SourceDirectory); err != nil {
 			recordAllocHold(resDir, spec, classifyAllocError(err))
-			return zero, err
+			return zero, ErrHeld
 		}
 	}
 
