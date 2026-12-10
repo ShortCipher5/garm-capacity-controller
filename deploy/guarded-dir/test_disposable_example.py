@@ -133,6 +133,9 @@ class DisposableExampleTest(unittest.TestCase):
             input=content, capture_output=True, text=True, timeout=120,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        # tee creates with the caller umask; private configs must be 0600.
+        chmod = run(self.sudo + ["chmod", "600", str(path)])
+        self.assertEqual(chmod.returncode, 0, chmod.stderr)
         self.assertEqual(self.read_fixture(path), content)
 
     def invoke(self, *argv: str) -> subprocess.CompletedProcess:
