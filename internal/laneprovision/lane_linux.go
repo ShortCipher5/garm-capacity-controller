@@ -1,0 +1,419 @@
+//go:build linux
+
+// Package laneprovision implements the unattended-replenishment lane state
+// machine for #916: from admitted demand and proven headroom, through
+// allocation, generation enrollment and authority commissioning, to a lane
+// the existing writer admission can place. The provisioner is a reconciler,
+// not an authority: every physical or signed action goes through an Effect
+// implemented by an existing authorized path, and every phase is durable and
+// idempotent across retries, lost acknowledgements and restarts. An
+// ambiguous phase holds with a classified reason; no replacement lane may
+// occupy a charge an unresolved lane still holds.
+package laneprovision
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+var (
+	// ErrHeld marks a lane that holds with a classified reason instead of
+	// progressing. Callers read HoldReason.
+	ErrHeld       = errors.New("lane provision held; see hold reason")
+	ErrIneligible = errors.New("host or workflow ineligible for a new lane")
+)
+
+// LaneKey identifies one allocation lane candidate. Lanes are per
+// (controller, group, host): one shared cap slot is occupied by at most one
+// live lane per group across all enrolled hosts.
+type LaneKey struct {
+	Controller string `json:"controller"`
+	GroupID    string `json:"group_id"`
+	Host       string `json:"host"`
+	// Epoch separates successive turnovers on the same host: sealing epoch N
+	// freezes that journal, and epoch N+1 is the next lane. Nothing pre-stages
+	// a future epoch; each epoch is created only by admitted demand.
+	Epoch uint64 `json:"epoch"`
+}
+
+func (k LaneKey) valid() bool {
+	return k.Controller != "" && k.GroupID != "" && k.Host != "" && k.Epoch >= 1 &&
+		!strings.ContainsRune(k.Controller, 0) && !strings.ContainsRune(k.GroupID, 0) && !strings.ContainsRune(k.Host, 0)
+}
+
+func (k LaneKey) id() string {
+	raw, _ := json.Marshal(k)
+	sum := sha256.Sum256(append([]byte("garm-dir-lane/v1\x00"), raw...))
+	return hex.EncodeToString(sum[:])
+}
+
+// dirID identifies the per-host journal directory (epoch-independent).
+func (k LaneKey) dirID() string {
+	base := k
+	base.Epoch = 0
+	return base.id()
+}
+
+// LaneState is the durable state of one lane. Transitions are append-only in
+// the journal; state is always derivable from the records on disk.
+type LaneState struct {
+	Version int     `json:"version"`
+	Key     LaneKey `json:"key"`
+	// Sealed records the epoch whose turnover completed; the journal then
+	// serves the next epoch (the sealed state is archived as
+	// sealed-<epoch>.json inside the lane directory).
+	Sealed bool `json:"sealed,omitempty"`
+	// Phase is one of: reserving, allocating, enrolling, attaching,
+	// commissioning, ready, held, sealed.
+	Phase      string `json:"phase"`
+	HoldReason string `json:"hold_reason,omitempty"`
+	// HoldPhase is the phase a held lane resumes from; empty when running.
+	HoldPhase string                     `json:"hold_phase,omitempty"`
+	Records   map[string]json.RawMessage `json:"records,omitempty"`
+	Attempts  map[string]int             `json:"attempts,omitempty"`
+	CreatedAt time.Time                  `json:"created_at"`
+	UpdatedAt time.Time                  `json:"updated_at"`
+}
+
+func (s LaneState) terminalReady() bool { return s.Phase == "ready" }
+
+// Classified hold errors returned by effects. The provisioner persists the
+// class; resume policy is per class (see contract in
+// docs/unattended-replenishment-916.md).
+type HoldError struct {
+	Class string
+	Err   error
+}
+
+func (e HoldError) Error() string { return fmt.Sprintf("%s: %v", e.Class, e.Err) }
+func (e HoldError) Unwrap() error { return e.Err }
+
+func Classify(err error) string {
+	var h HoldError
+	if errors.As(err, &h) {
+		return h.Class
+	}
+	switch {
+	case errors.Is(err, ErrIneligible):
+		return "ineligible"
+	default:
+		return "effect_failed"
+	}
+}
+
+// Effects are the authorized actions the provisioner may request. Each
+// implementation must itself be idempotent and crash-resumable (the existing
+// AllocateStorage phase intent, EnrollGuardedDirGeneration chain, writer
+// route attach and protected broker commissioning already are).
+type Effects interface {
+	// Reserve accounts one in-flight lane against the shared group cap and
+	// returns a durable reservation record. Reserve and Release are counted
+	// exactly once per lane id.
+	Reserve(ctx context.Context, key LaneKey, laneID string) (json.RawMessage, error)
+	Release(ctx context.Context, key LaneKey, laneID string) error
+	// Allocate runs dircustody.AllocateStorage with durable phase intent and
+	// returns the exact allocation result bytes.
+	Allocate(ctx context.Context, key LaneKey) (json.RawMessage, error)
+	// EnrollGeneration chains the fresh generation for this allocation.
+	EnrollGeneration(ctx context.Context, key LaneKey, allocation json.RawMessage) (json.RawMessage, error)
+	// AttachRoute attaches the guarded-dir writer route with policy pins.
+	AttachRoute(ctx context.Context, key LaneKey, allocation, generation json.RawMessage) (json.RawMessage, error)
+	// CommissionBroker commissions the isolated broker for the exact
+	// allocation through the protected commissioning path.
+	CommissionBroker(ctx context.Context, key LaneKey, allocation json.RawMessage) (json.RawMessage, error)
+	// Eligible gates host/workflow eligibility (rollout-admitted, onboarded,
+	// allowlisted). Ineligible lanes never mutate anything.
+	Eligible(ctx context.Context, key LaneKey) error
+	// Paused reports operator pause/drain. Paused lanes hold without effects.
+	Paused(ctx context.Context) (bool, string, error)
+}
+
+// Provisioner drives lanes from a root directory. One root serves one
+// controller; each lane gets a locked journal directory beneath it.
+type Provisioner struct {
+	root   string
+	fx     Effects
+	maxTry int
+	now    func() time.Time
+}
+
+func NewProvisioner(root string, fx Effects, maxAttempts int) (*Provisioner, error) {
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root || root == "/" || fx == nil {
+		return nil, ErrHeld
+	}
+	if maxAttempts < 1 {
+		maxAttempts = 3
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return nil, ErrHeld
+	}
+	return &Provisioner{root: root, fx: fx, maxTry: maxAttempts, now: func() time.Time { return time.Now().UTC() }}, nil
+}
+
+func (p *Provisioner) laneDir(key LaneKey) string { return filepath.Join(p.root, key.dirID()) }
+
+// NextEpoch returns the epoch for the next lane on a host: one past the
+// sealed journal, or 1 when no journal exists. A lane that is not sealed
+// (ready/held) yields no new epoch, so a held charge is never displaced by
+// a replacement.
+func (p *Provisioner) NextEpoch(key LaneKey) (uint64, error) {
+	lk, err := lockLane(p.laneDir(key))
+	if err != nil {
+		return 0, err
+	}
+	defer lk.Close()
+	st, err := readLane(lk)
+	if err != nil {
+		return 0, err
+	}
+	if st.Key.Epoch == 0 {
+		return 1, nil
+	}
+	if st.Sealed {
+		return st.Key.Epoch + 1, nil
+	}
+	return 0, ErrHeld
+}
+
+// Drive reconciles one lane to ready, or holds with a classified reason. It
+// is safe to call repeatedly: every phase checks its durable record first.
+func (p *Provisioner) Drive(ctx context.Context, key LaneKey) (LaneState, error) {
+	var out LaneState
+	if ctx == nil || ctx.Err() != nil || !key.valid() {
+		return out, ErrHeld
+	}
+	dir := p.laneDir(key)
+	lk, err := lockLane(dir)
+	if err != nil {
+		return out, err
+	}
+	defer lk.Close()
+	st, err := readLane(lk)
+	if err != nil {
+		return out, err
+	}
+	if st.Sealed && st.Key.Epoch != key.Epoch {
+		// Archive the sealed epoch and start the requested fresh one.
+		_ = archiveLane(lk, st)
+		st = LaneState{}
+	}
+	if st.Key.Epoch == key.Epoch && st.terminalReady() {
+		return st, nil
+	}
+	if st.Phase == "held" && st.HoldPhase != "" {
+		// Resume the interrupted phase; the previous hold reason stays in the
+		// archived attempts but no longer gates the lane.
+		st.Phase = st.HoldPhase
+		st.HoldReason = ""
+		st.HoldPhase = ""
+	}
+	if st.Attempts == nil {
+		st.Attempts = map[string]int{}
+	}
+	if st.Records == nil {
+		st.Records = map[string]json.RawMessage{}
+	}
+	if paused, reason, err := p.fx.Paused(ctx); err != nil {
+		return p.hold(lk, st, Classify(err))
+	} else if paused {
+		return p.hold(lk, st, reasonOr(reason, "paused"))
+	}
+	// Eligibility gates every drive: a host or workflow that becomes
+	// ineligible between attempts holds before any further mutation.
+	if err := p.fx.Eligible(ctx, key); err != nil {
+		return p.hold(lk, st, Classify(err))
+	}
+	if st.Phase == "" {
+		st = LaneState{Version: 1, Key: key, Phase: "reserving", Records: map[string]json.RawMessage{}, Attempts: map[string]int{}, CreatedAt: p.now()}
+	}
+	for _, phase := range []struct {
+		name string
+		run  func() (json.RawMessage, error)
+		next string
+	}{
+		{"reserving", func() (json.RawMessage, error) { return p.fx.Reserve(ctx, key, key.id()) }, "allocating"},
+		{"allocating", func() (json.RawMessage, error) { return p.fx.Allocate(ctx, key) }, "enrolling"},
+		{"enrolling", func() (json.RawMessage, error) { return p.fx.EnrollGeneration(ctx, key, st.Records["allocating"]) }, "attaching"},
+		{"attaching", func() (json.RawMessage, error) {
+			return p.fx.AttachRoute(ctx, key, st.Records["allocating"], st.Records["enrolling"])
+		}, "commissioning"},
+		{"commissioning", func() (json.RawMessage, error) { return p.fx.CommissionBroker(ctx, key, st.Records["allocating"]) }, "ready"},
+	} {
+		if st.Phase != phase.name {
+			continue // already past it
+		}
+		if raw, ok := st.Records[phase.name]; ok && len(raw) > 0 {
+			st.Phase = phase.next
+			continue
+		}
+		st.Attempts[phase.name]++
+		if st.Attempts[phase.name] > p.maxTry {
+			return p.hold(lk, st, "retry_budget_exhausted")
+		}
+		rec, err := phase.run()
+		if err != nil {
+			return p.hold(lk, st, Classify(err))
+		}
+		st.Records[phase.name] = rec
+		st.Phase = phase.next
+		st.UpdatedAt = p.now()
+		if err := writeLane(lk, st); err != nil {
+			return p.hold(lk, st, "lane_record_write_failed")
+		}
+	}
+	if st.Phase == "ready" {
+		return st, writeLane(lk, st)
+	}
+	return st, nil
+}
+
+// Seal marks a lane whose slot was released by the normal writer release
+// path; the journal stays for audit, the reservation is freed exactly once.
+func (p *Provisioner) Seal(ctx context.Context, key LaneKey) error {
+	if ctx == nil || ctx.Err() != nil || !key.valid() {
+		return ErrHeld
+	}
+	dir := p.laneDir(key)
+	lk, err := lockLane(dir)
+	if err != nil {
+		return err
+	}
+	defer lk.Close()
+	st, err := readLane(lk)
+	if err != nil {
+		return err
+	}
+	if st.Sealed {
+		return nil
+	}
+	if _, reserved := st.Records["reserving"]; reserved {
+		if err := p.fx.Release(ctx, key, key.id()); err != nil {
+			return err
+		}
+	}
+	st.Sealed = true
+	st.Phase = "sealed"
+	st.UpdatedAt = p.now()
+	return writeLane(lk, st)
+}
+
+// HoldReason returns the durable hold reason for a lane ("" when not held).
+func (p *Provisioner) HoldReason(key LaneKey) (string, error) {
+	lk, err := lockLane(p.laneDir(key))
+	if err != nil {
+		return "", err
+	}
+	defer lk.Close()
+	st, err := readLane(lk)
+	if err != nil {
+		return "", err
+	}
+	return st.HoldReason, nil
+}
+
+func (p *Provisioner) hold(lk *os.File, st LaneState, reason string) (LaneState, error) {
+	st.HoldPhase = st.Phase
+	st.Phase = "held"
+	st.HoldReason = reason
+	st.UpdatedAt = p.now()
+	_ = writeLane(lk, st) // best effort: the returned state always carries it
+	return st, ErrHeld
+}
+
+func reasonOr(reason, fallback string) string {
+	if reason == "" {
+		return fallback
+	}
+	return reason
+}
+
+const laneFile = "lane.json"
+
+func archiveLane(dir *os.File, st LaneState) error {
+	arch := fmt.Sprintf("sealed-%d.json", st.Key.Epoch)
+	return unix.Renameat(int(dir.Fd()), laneFile, int(dir.Fd()), arch)
+}
+
+func lockLane(dir string) (*os.File, error) {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == "/" {
+		return nil, ErrHeld
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, ErrHeld
+	}
+	fd, err := unix.Openat2(unix.AT_FDCWD, dir, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		return nil, ErrHeld
+	}
+	f := os.NewFile(uintptr(fd), "lane-journal")
+	if unix.Flock(fd, unix.LOCK_EX) != nil {
+		_ = f.Close()
+		return nil, ErrHeld
+	}
+	return f, nil
+}
+
+func readLane(dir *os.File) (LaneState, error) {
+	var st LaneState
+	fd, err := unix.Openat(int(dir.Fd()), laneFile, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return st, nil
+	}
+	if err != nil {
+		return st, ErrHeld
+	}
+	defer unix.Close(fd)
+	var sb unix.Stat_t
+	if unix.Fstat(fd, &sb) != nil || sb.Mode != unix.S_IFREG|0o600 || sb.Size <= 0 || sb.Size > 1<<20 {
+		return st, ErrHeld
+	}
+	raw := make([]byte, sb.Size)
+	if n, err := unix.Pread(fd, raw, 0); err != nil || n != len(raw) || json.Unmarshal(raw, &st) != nil {
+		return LaneState{}, ErrHeld
+	}
+	return st, nil
+}
+
+func writeLane(dir *os.File, st LaneState) error {
+	raw, err := json.Marshal(st)
+	if err != nil || len(raw) == 0 || len(raw) > 1<<20 {
+		return ErrHeld
+	}
+	tmp := ".lane-writing"
+	fd, err := unix.Openat(int(dir.Fd()), tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return ErrHeld
+	}
+	if unix.Ftruncate(fd, 0) != nil {
+		_ = unix.Close(fd)
+		return ErrHeld
+	}
+	if n, err := unix.Pwrite(fd, raw, 0); err != nil || n != len(raw) {
+		_ = unix.Close(fd)
+		return ErrHeld
+	}
+	if err := unix.Fsync(fd); err != nil {
+		_ = unix.Close(fd)
+		return ErrHeld
+	}
+	if err := unix.Close(fd); err != nil {
+		return ErrHeld
+	}
+	if unix.Renameat(int(dir.Fd()), tmp, int(dir.Fd()), laneFile) != nil {
+		return ErrHeld
+	}
+	return nil
+}
