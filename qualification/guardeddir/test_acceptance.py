@@ -295,6 +295,12 @@ def sample_valid_observed_outcome(manifest: run_acceptance.AcceptanceManifest, b
                 "observed_at": ts(150),
                 "original_sha256": _hex64("1"),
                 "allocation_sha256": _hex64("a"),
+                "original_binding": {
+                    "allocation_sha256": _hex64("f"),
+                    "original_sha256": _hex64("7"),
+                    "request_key": _hex64("8"),
+                    "storage_terminal_record_sha256": _hex64("9"),
+                },
                 "reconciled_via_readback": True,
                 "same_operation_id_preserved": True,
                 "unauthorized_physical_writes": 0,
@@ -306,6 +312,12 @@ def sample_valid_observed_outcome(manifest: run_acceptance.AcceptanceManifest, b
                 "observed_at": ts(200),
                 "original_sha256": _hex64("1"),
                 "allocation_sha256": _hex64("a"),
+                "original_binding": {
+                    "allocation_sha256": _hex64("3"),
+                    "original_sha256": _hex64("4"),
+                    "request_key": _hex64("5"),
+                    "storage_terminal_record_sha256": _hex64("6"),
+                },
                 "restored_stale_writer_epoch": 1,
                 "current_fence_epoch": 2,
                 "rollback_rejected": True,
@@ -890,6 +902,13 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
 
         rc, report = run_acceptance.verify_observed_outcome(m, good, now=now)
         self.assertEqual(rc, 0, msg=f"unexpected failures: {report['failures']}")
+        # Structural/manifest consistency is reported separately from the
+        # independent authentication work that remains operator-owned.
+        self.assertEqual(report["manifest_consistency"], "verified")
+        self.assertEqual(report["evidence_assessment"]["manifest_and_revision_binding"], "verified")
+        self.assertEqual(report["evidence_assessment"]["binary_measurement_authentication"], "independent_verification_required")
+        self.assertEqual(report["evidence_assessment"]["signed_receipt_authentication"], "independent_verification_required")
+        self.assertEqual(report["evidence_assessment"]["github_job_evidence_authentication"], "independent_verification_required")
 
         cases: list[tuple[str, callable, str]] = [
             (
@@ -936,6 +955,21 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
                 "placement_allocation_mismatch_rejected",
                 lambda d: d["controller_receipts"]["host_b"].__setitem__("allocation_sha256", _hex64("a")),
                 "does not match turnover b_started allocation",
+            ),
+            (
+                "missing_scenario_binding_rejected",
+                lambda d: d["failure_cases"]["lost_ack"].__delitem__("original_binding"),
+                "original_binding",
+            ),
+            (
+                "stale_scenario_original_rejected",
+                lambda d: d["failure_cases"]["lost_ack"]["original_binding"].__setitem__("original_sha256", _hex64("1")),
+                "reused turnover.a_active",
+            ),
+            (
+                "shared_scenario_origin_rejected",
+                lambda d: d["failure_cases"]["restart_restore"].__setitem__("original_binding", copy.deepcopy(d["failure_cases"]["lost_ack"]["original_binding"])),
+                "reused another scenario's fresh original",
             ),
             (
                 "unknown_receipt_entry_rejected",

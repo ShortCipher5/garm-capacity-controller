@@ -673,6 +673,12 @@ def build_outcome_template(manifest: AcceptanceManifest) -> dict[str, Any]:
                 "observed_at": "<RFC3339 UTC>",
                 "original_sha256": "<64-hex>",
                 "allocation_sha256": "<64-hex>",
+                "original_binding": {
+                    "allocation_sha256": "<64-hex; fresh original, distinct from lost_ack>",
+                    "original_sha256": "<64-hex; fresh original>",
+                    "request_key": "<64-hex>",
+                    "storage_terminal_record_sha256": "<64-hex custodian terminal record digest for this original>",
+                },
                 "restored_stale_writer_epoch": 1,
                 "current_fence_epoch": 2,
                 "rollback_rejected": True,
@@ -748,6 +754,38 @@ def _find_false_success_markers(obj: Any, path: str = "evidence") -> list[str]:
     return found
 
 
+def _check_scenario_binding(
+    scenario: str,
+    item: dict[str, Any],
+    a_active: dict[str, Any],
+    b_started: dict[str, Any],
+    seen_origins: set[str],
+    fail: Callable[[str], None],
+) -> None:
+    """Bind a failure-injection scenario to its exact fresh original and the
+    receipts of that original's operation. The mandatory injections run on
+    fresh disposable originals, so their identities must differ from the
+    turnover originals and from every other scenario."""
+    binding = item.get("original_binding")
+    if not isinstance(binding, dict):
+        fail(f"failure_cases.{scenario}.original_binding must be an object")
+        return
+    for field in ("allocation_sha256", "original_sha256", "request_key", "storage_terminal_record_sha256"):
+        if not _is_hex64(binding.get(field)):
+            fail(f"failure_cases.{scenario}.original_binding.{field} must be a 64-char lowercase hex digest")
+    for field in ("allocation_sha256", "original_sha256"):
+        value = binding.get(field)
+        if value == a_active.get(field if field != "original_sha256" else "original_sha256"):
+            fail(f"failure_cases.{scenario} reused turnover.a_active {field}; injections must use a fresh original")
+        if value == b_started.get("allocation_sha256") and field == "allocation_sha256":
+            fail(f"failure_cases.{scenario} reused turnover.b_started allocation; injections must use a fresh original")
+    origin = str(binding.get("original_sha256", ""))
+    if origin in seen_origins:
+        fail(f"failure_cases.{scenario} reused another scenario's fresh original")
+    if origin:
+        seen_origins.add(origin)
+
+
 def verify_observed_outcome(
     manifest: AcceptanceManifest,
     evidence: Any,
@@ -755,7 +793,14 @@ def verify_observed_outcome(
     max_readiness_age_seconds: int = DEFAULT_MAX_READINESS_AGE_SECONDS,
     now: datetime.datetime | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Strictly verify an observed disposable installed acceptance record."""
+    """Strictly verify an observed disposable installed acceptance record.
+
+    A passing result here proves manifest/JSON consistency only: shapes,
+    digests, bindings, ordering and the reviewed-revision/digest equality.
+    Independent authentication of binary measurements, signed receipts and
+    GitHub job evidence remains a separate, operator-owned step and is
+    reported as such in evidence_assessment.
+    """
     verified_at = (now or datetime.datetime.now(datetime.timezone.utc)).astimezone(datetime.timezone.utc)
     failures: list[str] = []
 
@@ -1384,6 +1429,7 @@ def verify_observed_outcome(
                 fail("controller_receipts.host_a storage binding without turnover.a_storage_retirement")
 
     # 6. Required failure-injection evidence (lost_ack + restart_restore) and any optional cases
+    seen_scenario_origins: set[str] = set()
     fc = evidence.get("failure_cases")
     if not isinstance(fc, dict):
         fail("missing failure_cases object")
@@ -1396,6 +1442,7 @@ def verify_observed_outcome(
         if not isinstance(la, dict):
             fail("missing mandatory failure_cases.lost_ack")
         else:
+            _check_scenario_binding("lost_ack", la, a_act_data, b_start_data, seen_scenario_origins, fail)
             if not isinstance(la.get("injected_phase"), str) or not la["injected_phase"].strip():
                 fail("failure_cases.lost_ack.injected_phase must be non-empty")
             ts = _parse_ts(la.get("observed_at"))
@@ -1422,6 +1469,7 @@ def verify_observed_outcome(
         if not isinstance(rr, dict):
             fail("missing mandatory failure_cases.restart_restore")
         else:
+            _check_scenario_binding("restart_restore", rr, a_act_data, b_start_data, seen_scenario_origins, fail)
             ts = _parse_ts(rr.get("observed_at"))
             if ts is None:
                 fail("failure_cases.restart_restore.observed_at must be a valid RFC3339 timestamp")
@@ -1474,6 +1522,13 @@ def verify_observed_outcome(
         "executed": executed,
         "passed": passed,
         "failures": failures,
+        "manifest_consistency": "verified" if passed else "failed",
+        "evidence_assessment": {
+            "manifest_and_revision_binding": "verified" if passed else "failed",
+            "binary_measurement_authentication": "independent_verification_required",
+            "signed_receipt_authentication": "independent_verification_required",
+            "github_job_evidence_authentication": "independent_verification_required",
+        },
         "verified_at": verified_at.isoformat(),
     }
     return (0 if passed else 1), report
