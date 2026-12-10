@@ -322,7 +322,13 @@ func (p *Provisioner) HoldReason(key LaneKey) (string, error) {
 }
 
 func (p *Provisioner) hold(lk *os.File, st LaneState, reason string) (LaneState, error) {
-	st.HoldPhase = st.Phase
+	holdPhase := st.Phase
+	if holdPhase == "" {
+		// A hold taken before the lane initialized (pause/drain or
+		// ineligibility gate) resumes at the first phase.
+		holdPhase = "reserving"
+	}
+	st.HoldPhase = holdPhase
 	st.Phase = "held"
 	st.HoldReason = reason
 	st.UpdatedAt = p.now()

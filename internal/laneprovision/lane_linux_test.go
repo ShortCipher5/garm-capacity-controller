@@ -29,13 +29,14 @@ func (f *fakeLedger) occupy(lane string) bool {
 }
 
 type fakeEffects struct {
-	ledger      *fakeLedger
-	fail        map[string]error
-	calls       map[string]int
-	eligible    bool
-	paused      bool
-	pauseReason string
-	allocated   []string // allocation ids, to prove no replacement occupies held charges
+	ledger       *fakeLedger
+	fail         map[string]error
+	calls        map[string]int
+	eligible     bool
+	hostEligible map[string]bool
+	paused       bool
+	pauseReason  string
+	allocated    []string // allocation ids, to prove no replacement occupies held charges
 }
 
 func newFakeEffects() *fakeEffects {
@@ -117,6 +118,9 @@ func (f *fakeEffects) CommissionBroker(_ context.Context, key LaneKey, _ json.Ra
 
 func (f *fakeEffects) Eligible(_ context.Context, key LaneKey) error {
 	if !f.eligible {
+		return ErrIneligible
+	}
+	if f.hostEligible != nil && !f.hostEligible[key.Host] {
 		return ErrIneligible
 	}
 	return nil
@@ -375,6 +379,128 @@ func TestLaneRestartResumeAtDurableBoundaries(t *testing.T) {
 			}
 		}
 	}
+}
+
+// twoHostWorld models the production topology: two enrolled hosts, two
+// approved repos, one shared cap-1 group. The provisioner is the only
+// staging mechanism: no replacement lane exists before demand admits it.
+type queuedJob struct {
+	id   string
+	repo string
+}
+
+func TestLaneProvisionCrossHostAcceptance(t *testing.T) {
+	t.Run("three_jobs_two_repos_a_ineligible_then_b_starts", func(t *testing.T) {
+		root := laneRoot(t)
+		fx := newFakeEffects()
+		fx.hostEligible = map[string]bool{"host-a": true, "host-b": true}
+		p, err := NewProvisioner(root, fx, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		jobs := []queuedJob{{"job-1", "repo-a"}, {"job-2", "repo-b"}, {"job-3", "repo-a"}}
+		ranOn := map[string]string{}
+		for i, job := range jobs {
+			host := "host-a"
+			if i > 0 {
+				// After A's verified release, A becomes ineligible for new
+				// allocations: the next queued job must start on B under the
+				// same cap-one ledger, with no replacement pre-staged.
+				fx.hostEligible["host-a"] = false
+				host = "host-b"
+			}
+			key := nextKey(t, p, host)
+			st, err := p.Drive(ctx, key)
+			if err != nil || st.Phase != "ready" {
+				t.Fatalf("job %s: phase=%s err=%v", job.id, st.Phase, err)
+			}
+			// Duplicate delivery of the same admission must not re-run any
+			// effect or stage a second allocation.
+			before := fx.calls["allocating"]
+			if _, err := p.Drive(ctx, key); err != nil {
+				t.Fatal(err)
+			}
+			if fx.calls["allocating"] != before {
+				t.Fatal("duplicate delivery re-staged the lane")
+			}
+			ranOn[job.id] = host
+			if err := p.Seal(ctx, key); err != nil {
+				t.Fatalf("job %s release: %v", job.id, err)
+			}
+			if fx.ledger.inflight != 0 {
+				t.Fatalf("job %s: shared cap not freed after verified release", job.id)
+			}
+		}
+		if ranOn["job-1"] != "host-a" || ranOn["job-2"] != "host-b" || ranOn["job-3"] != "host-b" {
+			t.Fatalf("unexpected placement: %v", ranOn)
+		}
+		if len(fx.allocated) != 3 {
+			t.Fatalf("allocations = %d, want one exact lane per job, none pre-staged", len(fx.allocated))
+		}
+		seen := map[string]bool{}
+		for _, id := range fx.allocated {
+			if seen[id] {
+				t.Fatal("allocation identity reused across lanes")
+			}
+			seen[id] = true
+		}
+	})
+
+	t.Run("ambiguous_retirement_keeps_b_pending_even_when_eligible", func(t *testing.T) {
+		root := laneRoot(t)
+		fx := newFakeEffects()
+		fx.hostEligible = map[string]bool{"host-a": true, "host-b": true}
+		p, err := NewProvisioner(root, fx, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		keyA := nextKey(t, p, "host-a")
+		if _, err := p.Drive(ctx, keyA); err != nil {
+			t.Fatal(err)
+		}
+		// A's original turns ambiguous on the writer side: no verified
+		// release exists, so A's shared-slot charge stays held (the lane is
+		// never sealed and the reservation is never released).
+		st, err := p.Drive(ctx, nextKey(t, p, "host-b"))
+		if !errors.Is(err, ErrHeld) || st.HoldReason != "shared_cap_occupied" {
+			t.Fatalf("B must stay pending: phase=%s reason=%q err=%v", st.Phase, st.HoldReason, err)
+		}
+		if fx.calls["allocating"] != 1 {
+			t.Fatalf("B staged %d allocations while A's charge is held", fx.calls["allocating"]-1)
+		}
+	})
+
+	t.Run("pause_drain_stops_new_lanes_without_dropping_charges", func(t *testing.T) {
+		root := laneRoot(t)
+		fx := newFakeEffects()
+		fx.hostEligible = map[string]bool{"host-a": true, "host-b": true}
+		p, err := NewProvisioner(root, fx, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		keyA := nextKey(t, p, "host-a")
+		if _, err := p.Drive(ctx, keyA); err != nil {
+			t.Fatal(err)
+		}
+		// Operator drain: new lanes hold; the occupied charge stays intact.
+		fx.paused = true
+		fx.pauseReason = "drain"
+		keyB := nextKey(t, p, "host-b")
+		st, err := p.Drive(ctx, keyB)
+		if !errors.Is(err, ErrHeld) || st.HoldReason != "drain" {
+			t.Fatalf("drain: phase=%s reason=%q err=%v", st.Phase, st.HoldReason, err)
+		}
+		if fx.ledger.inflight != 1 {
+			t.Fatal("drain dropped the occupied charge")
+		}
+		fx.paused = false
+		if _, err := p.Drive(ctx, keyB); !errors.Is(err, ErrHeld) || fx.calls["allocating"] != 1 {
+			t.Fatalf("B must wait for A's release: err=%v allocations=%d", err, fx.calls["allocating"])
+		}
+	})
 }
 
 func TestLaneKeyValidation(t *testing.T) {
