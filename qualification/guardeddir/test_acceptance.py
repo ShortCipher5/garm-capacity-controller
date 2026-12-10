@@ -653,6 +653,31 @@ class TestGuardedDirAcceptanceRunner(unittest.TestCase):
         self.assertTrue(out["executed"])
         self.assertTrue(out["passed"])
 
+    def test_rejects_skipped_mock_missing_capability_and_denied_repo(self) -> None:
+        manifest_path = self.write_json("manifest.json", sample_manifest_dict())
+        m = run_acceptance.load_manifest(manifest_path)
+        base = datetime.datetime(2026, 12, 9, 12, 0, 0, tzinfo=datetime.timezone.utc)
+        now = base + datetime.timedelta(minutes=5)
+
+        cases = [
+            ("skipped_check", lambda d: d["readiness_record"]["hosts"][0]["checks"].__setitem__("host_onboarding", {"ok": True, "skipped": True}), "skipped check"),
+            ("mock_marker", lambda d: d["turnover"]["a_storage_retirement"].__setitem__("mock", True), "mock or local fixture"),
+            ("ineligible_host", lambda d: d["readiness_record"]["hosts"][0]["checks"].__setitem__("host_onboarding", {"ok": True, "data": {"eligible_for_shared_scaling": False}}), "ineligible host"),
+            ("missing_capability", lambda d: d["environment"].__setitem__("missing_capabilities", ["dm_control_missing"]), "missing host capability"),
+            ("denied_repo_id", lambda d: d["environment"].__setitem__("allowed_repository_ids", [999999]), "allowed_repository_ids"),
+        ]
+        for name, mutator, expected_substr in cases:
+            with self.subTest(case=name):
+                bad = sample_valid_observed_outcome(m, base)
+                mutator(bad)
+                rc, report = run_acceptance.verify_observed_outcome(m, bad, now=now)
+                self.assertEqual(rc, 1)
+                self.assertFalse(report["passed"])
+                self.assertTrue(
+                    any(expected_substr in f for f in report["failures"]),
+                    msg=f"expected {expected_substr!r} in {report['failures']}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

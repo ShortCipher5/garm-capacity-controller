@@ -103,6 +103,8 @@ class HostSpec:
     custodian_config: str
     fence_config: str
     intake_broker_config: str = ""
+    onboarding_config: str = ""
+    exclusion_config: str = ""
     ssh_prefix: tuple[str, ...] = ()
 
 
@@ -119,6 +121,8 @@ class AcceptanceManifest:
     fence_bin: str = "capacity-dir-fence"
     intake_broker_bin: str = "capacity-dir-intake-broker"
     writer_bin: str = "capacity-tier1-writer"
+    onboard_bin: str = "capacity-dir-onboard"
+    exclusion_bin: str = "capacity-dir-exclusion-authority"
 
 
 def load_manifest(path: str) -> AcceptanceManifest:
@@ -151,6 +155,12 @@ def load_manifest(path: str) -> AcceptanceManifest:
             intake_cfg = ""
         if not isinstance(intake_cfg, str):
             raise ValueError(f"{key}.intake_broker_config must be a string")
+        onboard_cfg = h.get("onboarding_config", "") or ""
+        if not isinstance(onboard_cfg, str):
+            raise ValueError(f"{key}.onboarding_config must be a string")
+        exclusion_cfg = h.get("exclusion_config", "") or ""
+        if not isinstance(exclusion_cfg, str):
+            raise ValueError(f"{key}.exclusion_config must be a string")
         prefix_raw = h.get("ssh_prefix", [])
         if not isinstance(prefix_raw, list) or any(not isinstance(x, str) for x in prefix_raw):
             raise ValueError(f"{key}.ssh_prefix must be a list of strings")
@@ -163,6 +173,8 @@ def load_manifest(path: str) -> AcceptanceManifest:
             custodian_config=h["custodian_config"].strip(),
             fence_config=h["fence_config"].strip(),
             intake_broker_config=intake_cfg.strip(),
+            onboarding_config=onboard_cfg.strip(),
+            exclusion_config=exclusion_cfg.strip(),
             ssh_prefix=tuple(prefix_raw),
         )
 
@@ -191,6 +203,8 @@ def load_manifest(path: str) -> AcceptanceManifest:
         fence_bin=str(raw.get("fence_bin", "capacity-dir-fence")),
         intake_broker_bin=str(raw.get("intake_broker_bin", "capacity-dir-intake-broker")),
         writer_bin=str(raw.get("writer_bin", "capacity-tier1-writer")),
+        onboard_bin=str(raw.get("onboard_bin", "capacity-dir-onboard")),
+        exclusion_bin=str(raw.get("exclusion_bin", "capacity-dir-exclusion-authority")),
     )
 
 
@@ -316,6 +330,30 @@ def preflight_host(manifest: AcceptanceManifest, host: HostSpec, runner: Runner)
                 holds.append(f"{host.name}:intake_broker:preflight_cannot_certify_live_assignment")
     else:
         holds.append(f"{host.name}:intake_broker_config_missing")
+
+    # 6. Optional host onboarding & coexistence eligibility check
+    if host.onboarding_config:
+        ok, data, err = invoke([manifest.onboard_bin, "check", host.onboarding_config])
+        checks["host_onboarding"] = {"ok": ok, "data": data, "error": err}
+        if not ok:
+            holds.append(f"{host.name}:host_onboarding_check_failed")
+        else:
+            if data.get("eligible_for_shared_scaling") is not True:
+                holds.append(f"{host.name}:onboarding:host_ineligible_for_shared_scaling")
+            for item in data.get("missing_items") or []:
+                holds.append(f"{host.name}:onboarding:{item}")
+
+    # 7. Optional independent storage exclusion authority preflight
+    if host.exclusion_config:
+        ok, data, err = invoke([manifest.exclusion_bin, "preflight", host.exclusion_config])
+        checks["dir_exclusion_authority"] = {"ok": ok, "data": data, "error": err}
+        if not ok:
+            holds.append(f"{host.name}:dir_exclusion_authority_preflight_failed")
+        else:
+            for reason in data.get("hold_reasons") or []:
+                holds.append(f"{host.name}:exclusion_authority:{reason}")
+            if data.get("status") != "ready_for_exclusion_authority":
+                holds.append(f"{host.name}:exclusion_authority:not_ready")
 
     return {
         "host": host.name,
@@ -611,6 +649,28 @@ def _parse_ts(val: Any) -> datetime.datetime | None:
     return dt.astimezone(datetime.timezone.utc)
 
 
+def _find_false_success_markers(obj: Any, path: str = "evidence") -> list[str]:
+    """Detect skipped checks, mocks, or missing host capabilities anywhere in evidence."""
+    found: list[str] = []
+    if isinstance(obj, dict):
+        if obj.get("skipped") is True or obj.get("status") == "skipped":
+            found.append(f"{path}: skipped check never counts as installed acceptance")
+        if obj.get("mock") is True or obj.get("evidence_class") in ("mock_unit_test", "local_go_race_test"):
+            found.append(f"{path}: mock or local fixture evidence never counts as installed acceptance")
+        if obj.get("eligible_for_shared_scaling") is False:
+            found.append(f"{path}: ineligible host cannot pass installed acceptance")
+        for cap_key in ("missing_capabilities", "missing_items"):
+            val = obj.get(cap_key)
+            if isinstance(val, list) and len(val) > 0:
+                found.append(f"{path}.{cap_key}: missing host capability cannot pass installed acceptance")
+        for k, v in obj.items():
+            found.extend(_find_false_success_markers(v, f"{path}.{k}"))
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            found.extend(_find_false_success_markers(item, f"{path}[{idx}]"))
+    return found
+
+
 def verify_observed_outcome(
     manifest: AcceptanceManifest,
     evidence: Any,
@@ -646,6 +706,8 @@ def verify_observed_outcome(
         fail(f"unsupported evidence_class {obs_class!r}; only {EVIDENCE_OBSERVED!r} counts as installed acceptance")
     if template_status != "observed_complete":
         fail(f"template_status must be 'observed_complete', got {template_status!r}")
+    for marker in _find_false_success_markers(evidence):
+        fail(marker)
 
     recorded_at = _parse_ts(evidence.get("recorded_at"))
     if recorded_at is None:
@@ -666,6 +728,7 @@ def verify_observed_outcome(
     # 2. Environment & supported platform versions
     env = evidence.get("environment")
     allowed_wf_ids: list[int] = []
+    allowed_repo_ids: list[int] = []
     if not isinstance(env, dict):
         fail("missing environment object")
     else:
@@ -693,6 +756,18 @@ def verify_observed_outcome(
                     break
                 prev_wf = wf
                 allowed_wf_ids.append(wf)
+        repo_raw = env.get("allowed_repository_ids")
+        if repo_raw is not None:
+            if not isinstance(repo_raw, list) or len(repo_raw) == 0:
+                fail("environment.allowed_repository_ids must be a non-empty sorted list of positive repository IDs")
+            else:
+                prev_repo = 0
+                for rid in repo_raw:
+                    if not _is_strict_int(rid) or rid <= 0 or rid <= prev_repo:
+                        fail("environment.allowed_repository_ids must contain strictly increasing positive integers")
+                        break
+                    prev_repo = rid
+                    allowed_repo_ids.append(rid)
         digests = env.get("binary_digests")
         if not isinstance(digests, dict):
             fail("environment.binary_digests must be an object")
@@ -874,6 +949,8 @@ def verify_observed_outcome(
                 fail("turnover.a_job.runner_id does not match a_active.runner_id")
             if allowed_wf_ids and _is_strict_int(a_job.get("workflow_id")) and a_job["workflow_id"] not in allowed_wf_ids:
                 fail("turnover.a_job.workflow_id is not in environment.allowed_workflow_ids (controlled_test_lane violation)")
+            if allowed_repo_ids and _is_strict_int(a_job.get("repository_numeric_id")) and a_job["repository_numeric_id"] not in allowed_repo_ids:
+                fail("turnover.a_job.repository_numeric_id is not in environment.allowed_repository_ids")
             if a_job.get("status") != "completed":
                 fail("turnover.a_job.status must be 'completed'")
             assigned_at = _parse_ts(a_job.get("assigned_at"))

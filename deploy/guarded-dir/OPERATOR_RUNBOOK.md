@@ -1,0 +1,127 @@
+# Guarded Incus `dir` Controlled Live Autoscaling — Operator Runbook
+
+This runbook covers host onboarding, commissioning, disposable installed acceptance, rollout controls, and safe pause/rollback for controlled live shared scaling on Debian 13 / Linux 6.12 / stock Incus 7.0.2 / stock GARM v0.2.2.
+
+See [INSTALL_HANDOFF.md](INSTALL_HANDOFF.md) for the complete exact-head trust-input and capsule assembly checklist.
+
+---
+
+## 1. Fixture Evidence vs. Installed Evidence
+
+Passing mocks, skipped checks, or local Go race tests **never** qualify a host or count as installed acceptance.
+
+| Evidence Class | Command / Source | Proves | Counts as Installed Acceptance? |
+| --- | --- | --- | --- |
+| `local_go_race_test` | `go test -race ./...` (enforced non-skipped in `.github/workflows/ci.yml`) | Storage custodian lifecycle, DM-linear table validation, exclusion authority continuity & reboot holds, onboarding coexistence logic, rollout allowlists, pause/drain, positive & negative two-repo cap-1 fixtures | **NO** |
+| `mock_unit_test` | `python3 -B -m unittest discover -s qualification/guardeddir -p 'test_*.py' -v` | Acceptance runner & verifier reject mocks, skips, missing host capabilities, and out-of-order turnover | **NO** |
+| `disposable_installed_readiness` | `qualification/guardeddir/run_acceptance.py --mode preflight` on disposable Debian 13 hosts | Read-only host readiness across onboarding, coexistence, AppArmor/BPF, custodian, exclusion authority, fence, intake broker, and writer (`executed: false, passed: false`) | **NO** (readiness gate only) |
+| `disposable_installed_observed` -> `disposable_installed_outcome_verification` | Real two-host, two-repo, cap-1 GitHub turnover + `run_acceptance.py --mode verify-outcome` | Real GitHub job assignment, mediated intake closure, settlement, physical storage retirement, exactly-once charge release, second-repo start strictly after release, plus `lost_ack` and `restart_restore` | **YES** (CJ-owned installed gate) |
+
+---
+
+## 2. Host Setup, Coexistence, and Dedicated-Host Option
+
+Default mode is **`coexistence_scoped`**, which confines only the dedicated guarded-dir slice (`garmdirpilot.slice`) and private daemon/owner AppArmor profiles without imposing a host-wide loop/DM restriction. Existing Incus pools and boot/static loop mounts are snapshotted before and after setup and never modified.
+
+If a host cannot coexist safely without disturbing required services (for example, a conflicting host-wide loop/DM policy or overlapping storage paths), `capacity-dir-onboard` excludes the host (`coexistence_status: "excluded_conflict"`, `dedicated_host_recommended: true`). Do **not** force coexistence or fall back to an unverified `dir` pool; instead provision a supported **`dedicated_host`** runner node (`"host_mode": "dedicated_host"` in `dir-onboard.json`).
+
+1. Build all binaries from the exact reviewed commit SHA (`CGO_ENABLED=1`):
+   ```sh
+   CGO_ENABLED=1 go build -trimpath -o /usr/local/sbin/ \
+     ./cmd/capacity-dir-onboard \
+     ./cmd/capacity-dir-custodian \
+     ./cmd/capacity-dir-exclusion-authority \
+     ./cmd/capacity-dir-fence \
+     ./cmd/capacity-dir-egress-authority \
+     ./cmd/capacity-dir-egress-stage \
+     ./cmd/capacity-dir-intake-broker \
+     ./cmd/capacity-native-domain \
+     ./cmd/capacity-native-image \
+     ./cmd/capacity-tier1-writer \
+     ./cmd/capacity-protected-boot \
+     ./cmd/capacity-ledger
+   ```
+2. Install scoped AppArmor profiles (`deploy/guarded-dir/apparmor/garm-dir-private-daemon.profile.template` and `garm-dir-capsule-owner.profile.template`) in `enforce` mode and static systemd units (`deploy/guarded-dir/systemd/*.service.template`) preserving mount and service ordering (`local-fs.target` -> `garm-dir-fence` -> `garm-dir-custodian` / `garm-dir-exclusion-authority` -> `garm-dir-owner` -> `garm-tier1-writer-dir`).
+3. Run repeatable dry-run first, then apply as root:
+   ```sh
+   # Dry-run (read-only):
+   deploy/guarded-dir/setup-dir-host.sh \
+     --onboard-config /etc/garm-dir/dir-onboard.json \
+     --output-dir /var/lib/garm-dir-acceptance
+
+   # Apply repeatable setup & verify eligibility:
+   deploy/guarded-dir/setup-dir-host.sh \
+     --onboard-config /etc/garm-dir/dir-onboard.json \
+     --custodian-config /etc/garm-dir-custody/custodian.json \
+     --exclusion-config /etc/garm-dir-exclusion-authority/exclusion.json \
+     --fence-config /etc/garm-dir-fence/fence.json \
+     --output-dir /var/lib/garm-dir-acceptance \
+     --apply
+   ```
+   A failed or interrupted setup leaves `setup-state.json` in `in_progress`/`failed` and keeps the host strictly ineligible (`eligible_for_shared_scaling: false`) with zero fallback to an unverified `dir` pool.
+
+---
+
+## 3. Storage Allocation, Independent Custodian, and Exclusion Authority
+
+1. Reserve and mount one exclusive ext4/loop/dm-linear allocation before guest start:
+   ```sh
+   capacity-dir-custodian allocate /etc/garm-dir-custody/allocate-spec.json
+   ```
+2. Provision each independent authority once (distinct Ed25519 seeds & mTLS SPKIs per role, separate `st_dev` outside controller SQLite rollback domain):
+   ```sh
+   capacity-dir-fence provision /etc/garm-dir-fence/fence.json
+   capacity-dir-custodian provision /etc/garm-dir-custody/custodian.json
+   capacity-dir-exclusion-authority provision /etc/garm-dir-exclusion-authority/exclusion.json
+   capacity-dir-intake-broker provision-ca /etc/garm-dir-intake-broker/broker.json
+   capacity-dir-intake-broker provision /etc/garm-dir-intake-broker/broker.json
+   ```
+3. Inspect durable custody & hold diagnostics at any time (read-only):
+   ```sh
+   capacity-dir-custodian status /etc/garm-dir-custody/custodian.json
+   capacity-dir-exclusion-authority status /etc/garm-dir-exclusion-authority/exclusion.json
+   ```
+   If storage is busy (`storage_busy`), continuity is broken (`policy_continuity_lost`), a reboot occurred (`boot_id_mismatch_requires_reconciliation`), or a crash happened mid-retirement (`restart_during_retirement_ambiguous`), the custodian holds the charge and reports the exact reason. Reboot alone never settles GitHub work or releases a charge.
+
+---
+
+## 4. Repeatable Disposable Acceptance Command
+
+Run strictly read-only readiness across both disposable hosts and the writer:
+```sh
+python3 qualification/guardeddir/run_acceptance.py \
+  --manifest /etc/garm-dir/acceptance-manifest.json \
+  --mode preflight \
+  --output /var/lib/garm-dir-acceptance/readiness.json
+```
+
+Initialize and verify the observed two-host, two-repo, cap-1 turnover outcome (after executing real GitHub jobs plus `lost_ack` and `restart_restore` injections):
+```sh
+python3 qualification/guardeddir/run_acceptance.py \
+  --manifest /etc/garm-dir/acceptance-manifest.json \
+  --mode init-outcome-template \
+  --output /var/lib/garm-dir-acceptance/observed.json
+
+# After filling observed runtime evidence and setting template_status="observed_complete":
+python3 qualification/guardeddir/run_acceptance.py \
+  --manifest /etc/garm-dir/acceptance-manifest.json \
+  --mode verify-outcome \
+  --evidence /var/lib/garm-dir-acceptance/observed.json \
+  --output /var/lib/garm-dir-acceptance/verification.json
+```
+
+---
+
+## 5. Rollout Controls & Safe Pause / Rollback
+
+- **Explicit allowlists**: `guarded_dir_rollout` in `tier1-writer-dir.json` (and `dir-intake-broker.json`) enforces sorted numeric `allowed_repository_ids` and `allowed_workflow_ids`. Unqualified hosts, non-allowlisted repositories or workflows, and `allow_arbitrary_shared_workflows: true` are hard-rejected.
+- **Observation vs. Commissioned Live**:
+  - `mode: "observation_only"` is for setup and troubleshooting only (denies new admissions while preserving status, drain, and reconciliation).
+  - Once hosts pass onboarding and acceptance (`eligible: true, commissioned: true`), setting `mode: "commissioned_live"` makes live autoscaling the normal behavior for admitted hosts and approved workloads.
+- **Pause / Rollback (zero charge erasure)**:
+  ```sh
+  deploy/guarded-dir/rollback-dir-scaling.sh \
+    --operator-config /etc/garm-dir/writer-operator.json \
+    --output-dir /var/backups/garm-dir-rollback
+  ```
+  This pauses new admissions immediately (`capacity-tier1-writer pause`) while preserving all existing charges, allowing in-flight originals to safely drain, settle, retire storage, and release exactly once, and never copying a live SQLite WAL `.db` file directly.

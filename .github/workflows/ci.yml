@@ -62,8 +62,10 @@ jobs:
         run: |
           python3 -B -c 'import sqv_staging_fds as stage; import sys; sys.exit(0 if stage._SUPPORTED else "hosted Linux must expose SQV descriptor and seal APIs")'
           python3 -B -m unittest -v test_sqv_isolated_plan test_sqv_staging_fds test_sqv_owned_reader_drain
+      - name: Verify guarded-dir acceptance verifier rejects mocks, skips, and missing capabilities
+        run: python3 -B -m unittest discover -s qualification/guardeddir -p 'test_*.py' -v
       - run: go vet ./...
-      - name: Run Go race suite and require guarded stock recovery and turnover
+      - name: Run Go race suite and require guarded stock recovery, custody, rollout, and turnover
         shell: bash
         run: |
           set -euo pipefail
@@ -72,11 +74,22 @@ jobs:
           import json
           import sys
 
-          guarded_package = "github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
+          mod = "github.com/ShortCipher5/garm-capacity-controller/"
           required = {
-              "TestGuardedDirInstalledStockCreatePreAdmissionRecovery": [],
-              "TestGuardedDirInstalledStockCreateBrokerCommissionToRelease": [],
-              "TestStockDirProviderTwoRepositoryTurnover": [],
+              (mod + "internal/tier1writer", "TestGuardedDirInstalledStockCreatePreAdmissionRecovery"): [],
+              (mod + "internal/tier1writer", "TestGuardedDirInstalledStockCreateBrokerCommissionToRelease"): [],
+              (mod + "internal/tier1writer", "TestStockDirProviderTwoRepositoryTurnover"): [],
+              (mod + "internal/tier1writer", "TestGuardedDirAcceptanceMatrixExercisesRealFenceIntakeAndRollback"): [],
+              (mod + "internal/tier1writer", "TestGuardedDirRolloutControlsAllowlistPauseAndDrain"): [],
+              (mod + "internal/tier1writer", "TestGuardedDirTwoRepoNegativeQueuedUntilValidRetirementProof"): [],
+              (mod + "internal/tier1writer", "TestGuardedDirBrokerRejectsDeniedNumericRepositoryAndWorkflow"): [],
+              (mod + "internal/dircustody", "TestDirCustodianHoldsUnknownAndRecoversOnlyPositiveTerminal"): [],
+              (mod + "internal/dircustody", "TestExclusionAuthorityLifecycleLostACKContinuityAndStaleGeneration"): [],
+              (mod + "internal/dircustody", "TestExclusionAuthorityHoldsOnRebootAndStaleGeneration"): [],
+              (mod + "internal/dircustody", "TestCustodianBusyStorageRebootAndRestartDuringRetirementDiagnostics"): [],
+              (mod + "internal/dircustody", "TestRepeatableSetupAndOnboardingEligibility"): [],
+              (mod + "internal/dircustody", "TestOnboardingExcludesCoexistenceConflictInterruptedSetupAndMissingPrereqs"): [],
+              (mod + "internal/remotedisktelemetry", "TestGuardedDirDMIoctlLayoutAndLinearTableValidation"): [],
           }
           test_output = defaultdict(list)
           for line in sys.stdin:
@@ -89,16 +102,17 @@ jobs:
                       print(event["Output"], end="", flush=True)
               if action == "build-output":
                   print(event["Output"], end="", flush=True)
-              if package == guarded_package and test in required and action in ("pass", "skip", "fail"):
-                  required[test].append(action)
+              key = (package, test)
+              if key in required and action in ("pass", "skip", "fail"):
+                  required[key].append(action)
               if not test and action in ("pass", "skip", "fail"):
                   output = test_output.pop(package, [])
                   if action == "fail":
                       print("".join(output), end="", flush=True)
-          for test, results in required.items():
+          for (pkg, test), results in required.items():
               if results != ["pass"]:
-                  raise SystemExit(f"Expected one pass for {test}, got {results}")
-          print(f"Verified all {len(required)} guarded stock recovery and turnover fixtures.")
+                  raise SystemExit(f"Expected one non-skipped pass for {pkg}:{test}, got {results}")
+          print(f"Verified all {len(required)} guarded-dir custody, rollout, recovery, and turnover fixtures (none skipped).")
           '
       - name: Verify review-only Worker phase and point fixtures (no installed Worker)
         timeout-minutes: 2

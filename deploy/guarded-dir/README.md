@@ -2,7 +2,7 @@
 
 Target platform: **stock GARM v0.2.2**, **stock Incus 7.0.2**, **Debian 13 / Linux 6.12**, **ext4-backed `dir`** on existing disks. No GARM/Incus fork, no disk migration, no modification to production pools. Repository registration and removal stay manual through stock GARM.
 
-All templates in this directory are **strictly default-off** (`enable_custody: false`, `enable_fence: false`, `enable_dir_owner: false`, `enable_intake_broker: false`, static systemd units with no `[Install]` section and `Restart=no`). Do not deploy or enable live flags until disposable installed acceptance passes. See [INSTALL_HANDOFF.md](INSTALL_HANDOFF.md) for the exact-head install, preflight, controlled-test-lane qualification, and rollback runbook.
+All templates in this directory are **strictly default-off** (`enable_custody: false`, `enable_exclusion: false`, `enable_fence: false`, `enable_dir_owner: false`, `enable_intake_broker: false`, `guarded_dir_rollout.mode: "observation_only"`, static systemd units with no `[Install]` section and `Restart=no`). Do not deploy or enable live flags until disposable installed acceptance passes. See [OPERATOR_RUNBOOK.md](OPERATOR_RUNBOOK.md) for the concise operator runbook and [INSTALL_HANDOFF.md](INSTALL_HANDOFF.md) for the exact-head install, preflight, controlled-test-lane qualification, and rollback handoff.
 
 ## Declared Privilege Boundary (`debian13-linux612-apparmor-bpf-cgroup-mntns/v1`)
 
