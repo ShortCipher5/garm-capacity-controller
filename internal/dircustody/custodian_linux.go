@@ -5,6 +5,7 @@
 package dircustody
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -84,6 +85,26 @@ type terminalRecord struct {
 	PathDigest    string                        `json:"paths_sha256"`
 	PhysicalHead  writeranchor.Head             `json:"physical_head"`
 	CompletedAt   time.Time                     `json:"completed_at"`
+}
+
+// WithdrawnRecord is the durable post-withdrawal phase marker. It is written
+// only after the physical withdrawal chain returns success, so a later
+// restart can skip the destructive step with conclusive evidence and rebuild
+// the identical terminal record bytes.
+type WithdrawnRecord struct {
+	Intent       string            `json:"intent_sha256"`
+	PhysicalHead writeranchor.Head `json:"physical_head"`
+	CompletedAt  time.Time         `json:"completed_at"`
+}
+
+// WithdrawHoldRecord durably classifies a failed withdrawal attempt for one
+// exact retirement intent. Only storage_busy may resume: every other class
+// means partial mutation or uncertain identity, so the charge is preserved
+// for explicit reconciliation and the syscall chain is never re-run.
+type WithdrawHoldRecord struct {
+	Intent     string    `json:"intent_sha256"`
+	Class      string    `json:"class"`
+	RecordedAt time.Time `json:"recorded_at"`
 }
 
 type retainedAnchor interface {
@@ -385,38 +406,114 @@ func (c *Custodian) retire(ctx context.Context, req RetireRequest) error {
 	record := terminalRecord{Original: req.Original, DeleteClaim: req.DeleteClaim, DeleteID: req.DeleteID,
 		ProcessRecord: process.TerminalRecord, PathDigest: e.Paths.Digest()}
 	raw := canonical(record)
-	if c.anchor.VerifyRetainedCurrent(ctx, e.InitialHead) != nil {
-		c.recordHold(f, "stale_anchor_checkpoint", opName)
+	recordDigest := commitment("garm-dir-storage-intent/v1", record)
+	spend := c.spend("withdraw", recordDigest, e.InitialHead)
+	expectedHead := c.anchor.PredictSpend(spend)
+
+	// Phase 1: durable one-use intent. The immutable record binds the exact
+	// original, delete claim/id and path identity. An identical intent means
+	// this same operation is resuming; a different one is never overwritten.
+	intentRaw, intentErr := readRecord(f, "intent.json")
+	switch {
+	case errors.Is(intentErr, errRecordAbsent):
+		if writeRecord(f, "intent.json", raw) != nil {
+			c.recordHold(f, "retirement_already_attempted", opName)
+			return ErrHeld
+		}
+	case intentErr != nil:
+		return ErrHeld
+	case !bytes.Equal(intentRaw, raw):
+		c.recordHold(f, "retirement_identity_mismatch", opName)
 		return ErrHeld
 	}
-	if !c.bootMatches() || (c.platform != nil && c.platform.Verify(ctx) != nil) {
-		c.recordHold(f, "policy_continuity_lost", opName)
+
+	// Phase 2: one-use anchor checkpoint. Exactly one spend ever commits for
+	// this intent: resume by comparing the anchor's current head against the
+	// deterministic predictions (the spend commitment binds this operation),
+	// and hold with a clear reconciliation path on continuity loss.
+	switch {
+	case c.anchor.VerifyRetainedCurrent(ctx, expectedHead) == nil:
+	case c.anchor.VerifyRetainedCurrent(ctx, e.InitialHead) == nil:
+		head, err := c.anchor.Spend(ctx, spend)
+		if err != nil || head != expectedHead || ctx.Err() != nil {
+			c.recordHold(f, "anchor_spend_failed", opName)
+			return ErrHeld
+		}
+	default:
+		c.recordHold(f, "anchor_checkpoint_continuity_lost", opName)
 		return ErrHeld
 	}
-	if writeRecord(f, "intent.json", raw) != nil {
-		c.recordHold(f, "retirement_already_attempted", opName)
-		return ErrHeld
-	}
-	spend := c.spend("withdraw", commitment("garm-dir-storage-intent/v1", record), e.InitialHead)
-	head, err := c.anchor.Spend(ctx, spend)
 	now := time.Now()
-	if err != nil || head != c.anchor.PredictSpend(spend) || ctx.Err() != nil {
-		c.recordHold(f, "anchor_spend_failed", opName)
-		return ErrHeld
-	}
 	if !exclusion.CoversRetirement(req.Original, e.Paths.Digest(), process, now) || !now.Before(process.ExpiresAt) ||
 		!c.bootMatches() || (c.platform != nil && c.platform.Verify(ctx) != nil) {
 		c.recordHold(f, "policy_continuity_lost", opName)
 		return ErrHeld
 	}
-	if wErr := c.withdraw(ctx, req.Original, e.Paths, process, exclusion); wErr != nil || ctx.Err() != nil {
-		c.recordHold(f, classifyWithdrawError(wErr), opName)
+
+	// Phase 3: physical withdrawal. withdrawn.json is written only after the
+	// chain returns success; withdraw-hold.json classifies a failed attempt.
+	// Only storage_busy may re-enter the chain (the operator cleared the
+	// surviving reference, and the chain itself re-verifies exact identity at
+	// every step). Every other class preserves the charge untouched.
+	var withdrawn WithdrawnRecord
+	withdrawnRaw, withdrawnErr := readRecord(f, "withdrawn.json")
+	resumeWithdraw := false
+	switch {
+	case withdrawnErr == nil:
+		if json.Unmarshal(withdrawnRaw, &withdrawn) != nil || withdrawn.Intent != recordDigest {
+			c.recordHold(f, "retirement_identity_mismatch", opName)
+			return ErrHeld
+		}
+	case !errors.Is(withdrawnErr, errRecordAbsent):
 		return ErrHeld
+	default:
+		resumeWithdraw = true
 	}
-	record.PhysicalHead, record.CompletedAt = head, time.Now().UTC()
-	if writeRecord(f, "terminal.json", canonical(record)) != nil {
-		c.recordHold(f, "terminal_record_write_failed", opName)
+	if resumeWithdraw {
+		holdRaw, holdErr := readRecord(f, "withdraw-hold.json")
+		if holdErr == nil {
+			var wh WithdrawHoldRecord
+			if json.Unmarshal(holdRaw, &wh) != nil || wh.Intent != recordDigest {
+				c.recordHold(f, "retirement_identity_mismatch", opName)
+				return ErrHeld
+			}
+			if wh.Class != "storage_busy" {
+				c.recordHold(f, "withdraw_failure_requires_reconciliation", opName)
+				return ErrHeld
+			}
+		} else if !errors.Is(holdErr, errRecordAbsent) {
+			return ErrHeld
+		}
+		if wErr := c.withdraw(ctx, req.Original, e.Paths, process, exclusion); wErr != nil || ctx.Err() != nil {
+			class := classifyWithdrawError(wErr)
+			_ = writeRecord(f, "withdraw-hold.json", canonical(WithdrawHoldRecord{Intent: recordDigest, Class: class, RecordedAt: time.Now().UTC()}))
+			c.recordHold(f, class, opName)
+			return ErrHeld
+		}
+		head := c.anchor.PredictSpend(spend)
+		withdrawn = WithdrawnRecord{Intent: recordDigest, PhysicalHead: head, CompletedAt: time.Now().UTC()}
+		if writeRecord(f, "withdrawn.json", canonical(withdrawn)) != nil {
+			c.recordHold(f, "withdrawn_record_write_failed", opName)
+			return ErrHeld
+		}
+	}
+
+	// Phase 4: terminal record + publication, both resumable across restarts.
+	record.PhysicalHead, record.CompletedAt = withdrawn.PhysicalHead, withdrawn.CompletedAt
+	terminalRaw := canonical(record)
+	existing, termErr := readRecord(f, "terminal.json")
+	switch {
+	case termErr == nil && bytes.Equal(existing, terminalRaw):
+	case termErr == nil:
+		c.recordHold(f, "terminal_record_conflict", opName)
 		return ErrHeld
+	case !errors.Is(termErr, errRecordAbsent):
+		return ErrHeld
+	default:
+		if writeRecord(f, "terminal.json", terminalRaw) != nil {
+			c.recordHold(f, "terminal_record_write_failed", opName)
+			return ErrHeld
+		}
 	}
 	if err := c.publish(ctx, record); err != nil {
 		c.recordHold(f, "terminal_publish_pending_recovery", opName)
@@ -568,9 +665,61 @@ func (c *Custodian) Status(ctx context.Context) (StatusReport, error) {
 		}
 	}
 	if _, intentErr := readRecord(f, "intent.json"); !errors.Is(intentErr, errRecordAbsent) {
-		out.State = "retiring_ambiguous"
+		// The operation is resumable: report exactly which phase it stopped at
+		// and why, so an operator (or the next request) can resume or
+		// reconcile without guessing. Ambiguity still holds the charge.
+		if rawIntent, err := readRecord(f, "intent.json"); err == nil {
+			var intent terminalRecord
+			if json.Unmarshal(rawIntent, &intent) == nil && intent.Original.Valid() &&
+				intent.Original.PreStart.Allocation == a && intent.PathDigest == c.enrollment.Paths.Digest() {
+				recordDigest := commitment("garm-dir-storage-intent/v1", terminalRecord{Original: intent.Original,
+					DeleteClaim: intent.DeleteClaim, DeleteID: intent.DeleteID, ProcessRecord: intent.ProcessRecord, PathDigest: intent.PathDigest})
+				_, withdrawnPresent := readRecord(f, "withdrawn.json")
+				if withdrawnPresent == nil {
+					out.State = "retiring_terminal_pending"
+				} else {
+					spend := c.spend("withdraw", recordDigest, c.enrollment.InitialHead)
+					expected := c.anchor.PredictSpend(spend)
+					switch {
+					case c.anchor.VerifyRetainedCurrent(ctx, expected) == nil:
+						out.State = "retiring_withdraw_pending"
+					case c.anchor.VerifyRetainedCurrent(ctx, c.enrollment.InitialHead) == nil:
+						out.State = "retiring_checkpoint_pending"
+					default:
+						out.State = "held"
+						if out.HoldReason == "" {
+							out.HoldReason = "anchor_checkpoint_continuity_lost"
+						}
+						return out, nil
+					}
+				}
+				// A classified withdraw failure decides resumability: only
+				// storage_busy may re-enter the syscall chain; every other
+				// class holds the charge for explicit reconciliation.
+				matched := false
+				if rawHold, err := readRecord(f, "withdraw-hold.json"); err == nil {
+					var wh WithdrawHoldRecord
+					if json.Unmarshal(rawHold, &wh) == nil && wh.Intent == recordDigest {
+						matched = true
+						if wh.Class != "storage_busy" {
+							out.State = "held"
+							out.HoldReason = "withdraw_failure_requires_reconciliation"
+						} else {
+							out.HoldReason = wh.Class
+						}
+					}
+				}
+				if !matched && out.State != "held" {
+					// Stale diagnostic holds from other operations must not
+					// obscure a resumable retirement phase.
+					out.HoldReason = ""
+				}
+				return out, nil
+			}
+		}
+		out.State = "held"
 		if out.HoldReason == "" {
-			out.HoldReason = "restart_during_retirement_ambiguous"
+			out.HoldReason = "restart_during_retirement_requires_reconciliation"
 		}
 		return out, nil
 	}

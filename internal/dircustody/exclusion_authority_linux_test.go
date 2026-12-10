@@ -395,17 +395,23 @@ func TestCustodianBusyStorageRebootAndRestartDuringRetirementDiagnostics(t *test
 	enforcer := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{32}, ed25519.SeedSize))
 	keeper := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{33}, ed25519.SeedSize))
 
-	t.Run("busy_storage_holds_and_reports_reason", func(t *testing.T) {
+	t.Run("busy_storage_holds_then_resumes_after_clear_one_release", func(t *testing.T) {
 		e, original := testEnrollment()
 		dir := makeExt4TempDir(t)
 		if err := Provision(dir, e); err != nil {
 			t.Fatal(err)
 		}
 		pins := &testAnchor{head: e.InitialHead}
-		c, err := open(e, dir, pins, owner.Public().(ed25519.PublicKey), enforcer.Public().(ed25519.PublicKey), keeper,
-			func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error {
+		busy := true
+		withdrawCalls := 0
+		withdraw := func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error {
+			withdrawCalls++
+			if busy {
 				return remotedisktelemetry.ErrGuardedDirBusy
-			})
+			}
+			return nil
+		}
+		c, err := open(e, dir, pins, owner.Public().(ed25519.PublicKey), enforcer.Public().(ed25519.PublicKey), keeper, withdraw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -413,26 +419,47 @@ func TestCustodianBusyStorageRebootAndRestartDuringRetirementDiagnostics(t *test
 		if err := c.retire(t.Context(), req); !errors.Is(err, ErrHeld) {
 			t.Fatalf("expected ErrHeld on busy storage, got %v", err)
 		}
+		if pins.calls != 1 {
+			t.Fatalf("checkpoint spend count = %d, want exactly 1", pins.calls)
+		}
 		// Reopen custodian (simulating restart after busy retirement) and verify
-		// durable hold reason, refusal of receipt, and refusal of re-running retire.
-		reopened, err := open(e, dir, pins, owner.Public().(ed25519.PublicKey), enforcer.Public().(ed25519.PublicKey), keeper,
-			func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error {
-				t.Fatal("physical withdraw must never be retried after ambiguous intent")
-				return nil
-			})
+		// the durable hold reason, refusal of receipt, and a precise
+		// resumable state: the one-use checkpoint is already committed.
+		reopened, err := open(e, dir, pins, owner.Public().(ed25519.PublicKey), enforcer.Public().(ed25519.PublicKey), keeper, withdraw)
 		if err != nil {
 			t.Fatal(err)
 		}
 		st, err := reopened.Status(t.Context())
-		if err != nil || st.State != "retiring_ambiguous" || st.HoldReason != "storage_busy" {
+		if err != nil || st.State != "retiring_withdraw_pending" || st.HoldReason != "storage_busy" {
 			t.Fatalf("unexpected status after busy storage: %+v err=%v", st, err)
 		}
 		read := RetainedReceiptRequest{original, strings.Repeat("9", 64), req.DeleteClaim, req.DeleteID}
 		if _, err := reopened.receipt(t.Context(), read); !errors.Is(err, ErrHeld) {
 			t.Fatalf("receipt must be refused on busy storage, got %v", err)
 		}
-		if err := reopened.retire(t.Context(), req); !errors.Is(err, ErrHeld) {
-			t.Fatalf("second retire must be refused, got %v", err)
+		// While the reference survives, re-driving holds again without a second
+		// checkpoint spend and without completing.
+		if err := reopened.retire(t.Context(), req); !errors.Is(err, ErrHeld) || pins.calls != 1 || withdrawCalls != 2 {
+			t.Fatalf("busy re-drive must hold with one spend, got err=%v spends=%d withdraws=%d", err, pins.calls, withdrawCalls)
+		}
+		// Operator clears the surviving reference; the same operation resumes
+		// and releases exactly once (withdraw checkpoint + terminal publish).
+		busy = false
+		if err := reopened.retire(t.Context(), req); err != nil {
+			t.Fatalf("retire did not resume after clear: %v", err)
+		}
+		if pins.calls != 2 {
+			t.Fatalf("one-use spends = %d, want 2 (withdraw + terminal publish, no re-spend)", pins.calls)
+		}
+		if withdrawCalls != 3 {
+			t.Fatalf("withdraw calls = %d, want 3 (busy, busy, clear)", withdrawCalls)
+		}
+		reply, err := reopened.receipt(t.Context(), read)
+		if err != nil {
+			t.Fatalf("receipt after resumed retirement: %v", err)
+		}
+		if reply.Statement.DeleteOperation != req.DeleteID {
+			t.Fatalf("receipt bound to the wrong operation: %q", reply.Statement.DeleteOperation)
 		}
 	})
 
@@ -529,8 +556,8 @@ func TestCustodianBusyStorageRebootAndRestartDuringRetirementDiagnostics(t *test
 			t.Fatalf("expected ErrHeld on unproven observation, got %v", err)
 		}
 		st, err := c.Status(t.Context())
-		if err != nil || st.State != "retiring_ambiguous" || st.HoldReason != "storage_observation_incomplete" {
-			t.Fatalf("expected retiring_ambiguous/storage_observation_incomplete, got %+v err=%v", st, err)
+		if err != nil || st.State != "held" || st.HoldReason != "withdraw_failure_requires_reconciliation" {
+			t.Fatalf("expected held/withdraw_failure_requires_reconciliation, got %+v err=%v", st, err)
 		}
 		read := RetainedReceiptRequest{original, strings.Repeat("9", 64), req.DeleteClaim, req.DeleteID}
 		if _, err := c.receipt(t.Context(), read); !errors.Is(err, ErrHeld) {

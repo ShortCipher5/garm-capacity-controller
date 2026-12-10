@@ -48,7 +48,7 @@ func Provision(directory string, e Enrollment) error {
 		return err
 	}
 	defer dir.Close()
-	for _, name := range []string{"enrollment.json", "intent.json", "terminal.json"} {
+	for _, name := range []string{"enrollment.json", "intent.json", "withdrawn.json", "withdraw-hold.json", "terminal.json"} {
 		if _, err := readRecord(dir, name); !errors.Is(err, errRecordAbsent) {
 			return ErrHeld
 		}

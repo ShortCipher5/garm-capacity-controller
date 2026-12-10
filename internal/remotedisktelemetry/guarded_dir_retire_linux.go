@@ -26,8 +26,11 @@ func (p GuardedDirPaths) Digest() string {
 }
 
 // WithdrawGuardedDirAllocation requires enforceable exclusive installed
-// custody and a spent durable physical retirement attempt. Any error after
-// entry is ambiguous; the caller must never run the syscall chain again.
+// custody and a spent durable physical retirement attempt. The chain is
+// re-entry safe: every phase re-establishes positive identity evidence before
+// acting and treats a positively verified completed phase as a no-op, so a
+// storage_busy resume (or a crash between phases) never re-runs a destructive
+// step on uncertain identity.
 func WithdrawGuardedDirAllocation(ctx context.Context, original nativeidentity.DirIncarnation, paths GuardedDirPaths,
 	process nativeidentity.DirProcessRetirement, exclusion nativeidentity.DirExclusion) error {
 	return WithdrawGuardedDirAllocationWithFence(ctx, original, paths, process, exclusion, nil)
@@ -38,6 +41,12 @@ func WithdrawGuardedDirAllocation(ctx context.Context, original nativeidentity.D
 // every destructive kernel operation (Unmount, LOOP_CLR_FD, LOOP_CTL_REMOVE,
 // Unlinkat) and after final sync. A failed fence verification halts further
 // syscalls and leaves the caller in an ambiguous/held state.
+//
+// The chain resumes by evidence, never by pathname or index alone: a phase is
+// skipped only when its completion is proven against the exact enrolled
+// identity (unbound/removed loop, ENXIO device-mapper status, ENOENT backing
+// with the source no longer the enrolled mount). Any other deviation is
+// ErrGuardedDirIdentityMismatch and the caller must hold the charge.
 func WithdrawGuardedDirAllocationWithFence(ctx context.Context, original nativeidentity.DirIncarnation, paths GuardedDirPaths,
 	process nativeidentity.DirProcessRetirement, exclusion nativeidentity.DirExclusion,
 	verifyFence func(context.Context) error) error {
@@ -70,11 +79,21 @@ func WithdrawGuardedDirAllocationWithFence(ctx context.Context, original nativei
 	name := filepath.Base(paths.BackingFile)
 	file, err := openGuardedDir(dir, name, unix.O_RDWR, unix.RESOLVE_BENEATH|unix.RESOLVE_NO_XDEV)
 	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			// Positive end-state evidence: the exact backing inode is gone, so
+			// a previous entry completed the unlink. Only the final
+			// unreachability proof remains.
+			return withdrawnGuardedDirFinalProof(ctx, dir, name, a, paths, current)
+		}
 		return err
 	}
 	defer file.Close()
 	loop, err := readGuardedDirPath(fmt.Sprintf("/dev/loop%d", a.LoopIndex), unix.O_RDONLY)
 	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			// The loop node was already removed; resume at the backing phase.
+			return withdrawGuardedDirBacking(ctx, dir, name, a, paths, current)
+		}
 		return err
 	}
 	defer loop.Close()
@@ -93,61 +112,142 @@ func WithdrawGuardedDirAllocationWithFence(ctx context.Context, original nativei
 		return err
 	}
 	innerMatched := currentLocalDirectoryMount(ctx, inner, guardedDirMountReview(a, a.SourceDirectory, true))
-	if inner.Close() != nil || !innerMatched || !currentLocalDirectoryMount(ctx, outer, guardedDirMountReview(a, a.BackingDirectory, false)) ||
-		!currentGuardedDirNames(outer, paths, a) || !readGuardedBacking(int(file.Fd()), a) || !readGuardedLoop(int(loop.Fd()), a) {
+	if inner.Close() != nil {
+		return ErrGuardedDirObservation
+	}
+	if !currentLocalDirectoryMount(ctx, outer, guardedDirMountReview(a, a.BackingDirectory, false)) ||
+		!currentGuardedDirNames(outer, paths, a) || !readGuardedBacking(int(file.Fd()), a) {
 		return ErrGuardedDirIdentityMismatch
 	}
+	loopBound := readGuardedLoop(int(loop.Fd()), a)
 	if a.DeviceMapper.Present() {
-		if err := VerifyGuardedDirDM(a.DeviceMapper, a.LoopIndex); err != nil {
-			return err
+		dmErr := VerifyGuardedDirDM(a.DeviceMapper, a.LoopIndex)
+		switch {
+		case dmErr == nil:
+		case guardedDMRemoved(a.DeviceMapper):
+			// Positively removed earlier; the loop and backing phases below
+			// must still corroborate the exact original identity.
+		default:
+			return dmErr
 		}
 	}
 	if !current() {
 		return ErrGuardedDirFenceLost
 	}
-	// The commissioned fence protects the exact pathname between statx and
-	// unmount and the device index through removal. Never detach or force.
-	if err := unix.Unmount(paths.SourceDirectory, unix.UMOUNT_NOFOLLOW); err != nil {
-		if errors.Is(err, unix.EBUSY) {
-			return ErrGuardedDirBusy
+	if innerMatched {
+		// The commissioned fence protects the exact pathname between statx and
+		// unmount and the device index through removal. Never detach or force.
+		if err := unix.Unmount(paths.SourceDirectory, unix.UMOUNT_NOFOLLOW); err != nil {
+			if errors.Is(err, unix.EBUSY) {
+				return ErrGuardedDirBusy
+			}
+			return ErrGuardedDirObservation
 		}
-		return ErrGuardedDirObservation
+		if !current() {
+			return ErrGuardedDirFenceLost
+		}
 	}
-	if !current() {
-		return ErrGuardedDirFenceLost
-	}
+	// else: the source was already unmounted in a previous entry. The loop and
+	// backing phases below re-verify the exact original identity before any
+	// further mutation, so a partial earlier chain resumes only on conclusive
+	// evidence and never from the pathname alone.
 	if a.DeviceMapper.Present() {
-		if err := RemoveGuardedDirDM(a.DeviceMapper, current); err != nil {
-			return err
+		if err := VerifyGuardedDirDM(a.DeviceMapper, a.LoopIndex); err == nil {
+			if err := RemoveGuardedDirDM(a.DeviceMapper, current); err != nil {
+				return err
+			}
+		} else if !guardedDMRemoved(a.DeviceMapper) {
+			return ErrGuardedDirIdentityMismatch
 		}
 	}
-	if !readGuardedLoop(int(loop.Fd()), a) {
-		return ErrGuardedDirIdentityMismatch
-	}
-	if err := unix.IoctlSetInt(int(loop.Fd()), unix.LOOP_CLR_FD, 0); err != nil {
-		if errors.Is(err, unix.EBUSY) {
-			return ErrGuardedDirBusy
+	if loopBound {
+		if err := unix.IoctlSetInt(int(loop.Fd()), unix.LOOP_CLR_FD, 0); err != nil {
+			if errors.Is(err, unix.EBUSY) {
+				return ErrGuardedDirBusy
+			}
+			return ErrGuardedDirObservation
 		}
-		return ErrGuardedDirObservation
-	}
-	if loop.Close() != nil || !current() {
-		return ErrGuardedDirFenceLost
-	}
-	// LOOP_CLR_FD is deferred. Only positive removal of the original now
-	// unbound, zero-opener object may advance under this exclusion contract.
-	if err := unix.IoctlSetInt(int(control.Fd()), unix.LOOP_CTL_REMOVE, int(a.LoopIndex)); err != nil {
-		if errors.Is(err, unix.EBUSY) {
-			return ErrGuardedDirBusy
+		if loop.Close() != nil || !current() {
+			return ErrGuardedDirFenceLost
 		}
+		// LOOP_CLR_FD is deferred. Only positive removal of the original now
+		// unbound, zero-opener object may advance under this exclusion contract.
+		if err := unix.IoctlSetInt(int(control.Fd()), unix.LOOP_CTL_REMOVE, int(a.LoopIndex)); err != nil {
+			if errors.Is(err, unix.EBUSY) {
+				return ErrGuardedDirBusy
+			}
+			return ErrGuardedDirObservation
+		}
+		if !current() {
+			return ErrGuardedDirFenceLost
+		}
+	} else {
+		if !guardedLoopUnbound(int(loop.Fd())) {
+			// The loop index now names a different binding. Removal of the exact
+			// original loop must be proven, never assumed from the index alone.
+			return ErrGuardedDirIdentityMismatch
+		}
+		if loop.Close() != nil || !current() {
+			return ErrGuardedDirFenceLost
+		}
+		if err := unix.IoctlSetInt(int(control.Fd()), unix.LOOP_CTL_REMOVE, int(a.LoopIndex)); err != nil && !errors.Is(err, unix.ENXIO) {
+			if errors.Is(err, unix.EBUSY) {
+				return ErrGuardedDirBusy
+			}
+			return ErrGuardedDirObservation
+		}
+		if !current() {
+			return ErrGuardedDirFenceLost
+		}
+	}
+	return withdrawGuardedDirBacking(ctx, dir, name, a, paths, current)
+}
+
+// withdrawnGuardedDirFinalProof closes a resumed chain whose backing file is
+// already gone: the backing pathname must be unreachable, the source must no
+// longer be the enrolled mount, and the loop/dm devices must be positively
+// absent before success is attested.
+func withdrawnGuardedDirFinalProof(ctx context.Context, dir int, name string, a nativeidentity.DirAllocation, paths GuardedDirPaths, current func() bool) error {
+	if _, err := unix.Openat2(dir, name, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	}); !errors.Is(err, unix.ENOENT) {
+		return ErrGuardedDirUnreclaimed
+	}
+	if VerifyGuardedDirSource(ctx, a, paths) {
+		return ErrGuardedDirUnreclaimed
+	}
+	if a.DeviceMapper.Present() && !guardedDMRemoved(a.DeviceMapper) {
+		return ErrGuardedDirUnreclaimed
+	}
+	loop, err := readGuardedDirPath(fmt.Sprintf("/dev/loop%d", a.LoopIndex), unix.O_RDONLY)
+	if err == nil {
+		defer loop.Close()
+		if !guardedLoopUnbound(int(loop.Fd())) {
+			return ErrGuardedDirUnreclaimed
+		}
+	} else if !errors.Is(err, unix.ENOENT) {
 		return ErrGuardedDirObservation
 	}
 	if !current() {
 		return ErrGuardedDirFenceLost
 	}
+	return nil
+}
+
+func withdrawGuardedDirBacking(ctx context.Context, dir int, name string, a nativeidentity.DirAllocation, paths GuardedDirPaths, current func() bool) error {
+	file, err := openGuardedDir(dir, name, unix.O_RDWR, unix.RESOLVE_BENEATH|unix.RESOLVE_NO_XDEV)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return withdrawnGuardedDirFinalProof(ctx, dir, name, a, paths, current)
+		}
+		return err
+	}
+	defer file.Close()
 	if err := unlinkGuardedDirBacking(dir, name, int(file.Fd()), a, current); err != nil {
 		return err
 	}
-	if file.Close() != nil || outer.Sync() != nil {
+	if file.Close() != nil || unix.Fsync(dir) != nil {
 		return ErrGuardedDirObservation
 	}
 	if !current() {
@@ -155,16 +255,36 @@ func WithdrawGuardedDirAllocationWithFence(ctx context.Context, original nativei
 	}
 	// Positive post-retirement unreachability proof: the backing filename must
 	// now return ENOENT and the source directory must no longer be the enrolled mount.
-	if _, openErr := unix.Openat2(dir, name, &unix.OpenHow{
-		Flags:   unix.O_PATH | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK,
-		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
-	}); !errors.Is(openErr, unix.ENOENT) {
-		return ErrGuardedDirUnreclaimed
+	return withdrawnGuardedDirFinalProof(ctx, dir, name, a, paths, current)
+}
+
+// guardedLoopUnbound reports positive evidence that the loop device was
+// cleared in an earlier chain entry: the kernel reports ENXIO for an unbound
+// loop status, or a status with no backing device/inode at all.
+func guardedLoopUnbound(fd int) bool {
+	info, err := unix.IoctlLoopGetStatus64(fd)
+	if err != nil {
+		return errors.Is(err, unix.ENXIO)
 	}
-	if VerifyGuardedDirSource(ctx, a, paths) {
-		return ErrGuardedDirUnreclaimed
+	return info.Device == 0 && info.Inode == 0
+}
+
+// guardedDMRemoved reports positive evidence that the enrolled dm-linear
+// device was removed earlier: a status call for the exact name+UUID returns
+// ENXIO.
+func guardedDMRemoved(dm nativeidentity.DirDeviceMapper) bool {
+	if !dm.Valid() {
+		return false
 	}
-	return nil
+	ctl, err := openDMControl()
+	if err != nil {
+		return false
+	}
+	defer ctl.Close()
+	buf := make([]byte, dmBufferSize)
+	encodeDMHeader(buf, dm.Name, dm.UUID, 0, 0)
+	_, callErr := dmCall(int(ctl.Fd()), dmDevStatus, buf)
+	return callErr.errno == unix.ENXIO
 }
 
 func unlinkGuardedDirBacking(dir int, name string, fd int, a nativeidentity.DirAllocation, current func() bool) error {
