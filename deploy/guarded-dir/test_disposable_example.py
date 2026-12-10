@@ -8,11 +8,19 @@ renderdisposable. A config that merely parses as JSON but does not decode
 through the binary's strict decoder (exact keys, pinned shapes, validated
 enrollments) fails here.
 
-The fixture tree is synthetic and disposable. The egress authority pins
-/etc/garm-dir-egress-authority, so its check stages clearly-named fixture
-material onto the local host's real /etc and removes it afterwards; the test
-skips that step (and the binary checks entirely) when it cannot obtain root
-via sudo on a throwaway host.
+The fixture tree is synthetic and disposable and keeps production ownership
+and modes: everything under the render root is root-owned 0700/0600. The
+service binaries therefore run as root (the identity their strict path and
+private-config checks demand), while this test process stays unprivileged —
+the normal GitHub runner entry point. Reading or mutating a rendered fixture
+file goes through the elevated helper, and dedicated negative controls prove
+the unprivileged identity cannot read the private configs and that a binary
+invoked under the wrong identity refuses instead of serving a report.
+
+The egress authority pins /etc/garm-dir-egress-authority, so its check
+stages clearly-named fixture material onto the local host's real /etc and
+removes it afterwards; the test skips that step (and the binary checks
+entirely) when it cannot obtain root via sudo on a throwaway host.
 """
 
 from __future__ import annotations
@@ -97,6 +105,33 @@ class DisposableExampleTest(unittest.TestCase):
         shutil.rmtree(getattr(cls, "bins", pathlib.Path("/nonexistent")), ignore_errors=True)
         if getattr(cls, "rendered", None):
             run(cls.sudo + ["rm", "-rf", str(cls.rendered)])
+
+    def unpriv(self) -> list[str]:
+        """Command prefix that drops to a non-root identity. On CI the test
+        process already runs unprivileged; locally (root) use the nobody user
+        via whichever privilege drop is available."""
+        if os.geteuid() != 0:
+            return []
+        if have("sudo"):
+            return ["sudo", "-n", "-u", "nobody", "--"]
+        if have("setpriv"):
+            return ["setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups"]
+        self.skipTest("no privilege-drop tool (sudo/setpriv) available for identity controls")
+        return []
+
+    def read_fixture(self, path: pathlib.Path) -> str:
+        """Read a root-owned fixture file through the elevated identity."""
+        proc = run(self.sudo + ["cat", str(path)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout
+
+    def write_fixture(self, path: pathlib.Path, content: str) -> None:
+        """Write a fixture file through the elevated identity."""
+        proc = subprocess.run(
+            self.sudo + ["tee", str(path)],
+            input=content, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def invoke(self, *argv: str) -> subprocess.CompletedProcess:
         return run(self.sudo + [str(self.bins / argv[0]), *argv[1:]])
@@ -184,17 +219,20 @@ class DisposableExampleTest(unittest.TestCase):
         # hold and is covered by the positive runtime-hold assertion below.
         record = self.host("disposable-host-a") / "dir-acceptance.json"
         tampered = record.with_suffix(".tampered.json")
-        raw = record.read_text(encoding="utf-8")
+        raw = self.read_fixture(record)
+        # The private record is unreadable to the unprivileged identity.
+        denied = run(self.unpriv() + ["cat", str(record)])
+        self.assertNotEqual(denied.returncode, 0)
         # The record is canonically compact; injecting whitespace keeps it
         # semantically identical but breaks the exact-bytes canonical check.
         self.assertIn('"allocation":{', raw)
-        tampered.write_text(raw.replace('"allocation":{', '"allocation": {', 1), encoding="utf-8")
+        self.write_fixture(tampered, raw.replace('"allocation":{', '"allocation": {', 1))
         try:
             proc = self.invoke("capacity-native-domain", "--check-dir-allocation", str(tampered))
             self.assertEqual(proc.returncode, 1)
             self.assertIn(OBSERVATION_SHAPE_ERROR, proc.stderr)
         finally:
-            tampered.unlink(missing_ok=True)
+            self.sudo_run(["rm", "-f", str(tampered)])
 
     def test_writer_serve_config_validates_and_fails_past_config_boundary(self):
         proc = self.invoke(
@@ -207,13 +245,16 @@ class DisposableExampleTest(unittest.TestCase):
         self.assertNotIn("unknown field", proc.stderr)
 
     def test_writer_serve_rejects_unpinned_route(self):
-        original = json.loads((self.rendered / "tier1-writer-dir.json").read_text(encoding="utf-8"))
+        config = pathlib.Path(self.rendered / "tier1-writer-dir.json")
+        denied = run(self.unpriv() + ["cat", str(config)])
+        self.assertNotEqual(denied.returncode, 0)
+        original = json.loads(self.read_fixture(config))
         broken = dict(original)
         broken["guarded_dir"] = [dict(original["guarded_dir"][0])]
         broken["guarded_dir"][0]["route"] = dict(original["guarded_dir"][0]["route"])
         broken["guarded_dir"][0]["route"]["policy_generation"] = 0
         path = self.rendered / "tier1-writer-broken.json"
-        path.write_text(json.dumps(broken), encoding="utf-8")
+        self.write_fixture(path, json.dumps(broken))
         try:
             proc = self.invoke(
                 "capacity-tier1-writer", "serve",
@@ -222,7 +263,7 @@ class DisposableExampleTest(unittest.TestCase):
             )
             self.assertIn("policy_generation", proc.stderr)
         finally:
-            path.unlink(missing_ok=True)
+            self.sudo_run(["rm", "-f", str(path)])
 
     def test_egress_authority_pin(self):
         etc = pathlib.Path("/etc/garm-dir-egress-authority")
@@ -252,7 +293,10 @@ class DisposableExampleTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_run_acceptance_preflight_held_with_only_live_host_holds(self):
-        manifest = json.loads((self.rendered / "manifest.json").read_text(encoding="utf-8"))
+        manifest_path = pathlib.Path(self.rendered / "manifest.json")
+        denied = run(self.unpriv() + ["cat", str(manifest_path)])
+        self.assertNotEqual(denied.returncode, 0)
+        manifest = json.loads(self.read_fixture(manifest_path))
         for key, name in (
             ("native_domain_bin", "capacity-native-domain"),
             ("custodian_bin", "capacity-dir-custodian"),
@@ -264,7 +308,7 @@ class DisposableExampleTest(unittest.TestCase):
         ):
             manifest[key] = str(self.bins / name)
         path = self.rendered / "manifest-bins.json"
-        path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.write_fixture(path, json.dumps(manifest))
         try:
             proc = run([sys.executable, str(ACCEPTANCE), "--manifest", str(path), "--mode", "preflight"])
             self.assertEqual(proc.returncode, 1, proc.stdout)
@@ -286,7 +330,7 @@ class DisposableExampleTest(unittest.TestCase):
             ):
                 self.assertIn(expected, holds)
         finally:
-            path.unlink(missing_ok=True)
+            self.sudo_run(["rm", "-f", str(path)])
 
 
 if __name__ == "__main__":
