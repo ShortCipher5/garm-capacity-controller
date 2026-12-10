@@ -20,7 +20,28 @@ const DirCapsulePoolSource = "/var/lib/garm-dir-capsule/pool"
 const DirCapsuleBridge = "garmintake0"
 
 var dirLabel = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
+var dirDMUUID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{15,127}$`)
 var dirRunnerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$`)
+
+// DirDeviceMapper identifies an optional exclusive dm-linear target layered
+// over the enrolled loop device for an anonymous/encapsulated ext4 allocation.
+type DirDeviceMapper struct {
+	Name          string `json:"name"`
+	UUID          string `json:"uuid"`
+	DeviceMajor   uint32 `json:"device_major"`
+	DeviceMinor   uint32 `json:"device_minor"`
+	DiskSequence  uint64 `json:"disk_sequence"`
+	LinearSectors uint64 `json:"linear_sectors"`
+}
+
+func (m DirDeviceMapper) Present() bool {
+	return m != (DirDeviceMapper{})
+}
+
+func (m DirDeviceMapper) Valid() bool {
+	return dirLabel.MatchString(m.Name) && dirDMUUID.MatchString(m.UUID) &&
+		m.DeviceMajor != 0 && m.DeviceMajor != 7 && m.DiskSequence != 0 && m.LinearSectors > 0
+}
 
 // DirMount identifies a directory on one mount in a pinned boot and mount
 // namespace. MountID is the boot-unique statx ID, never the mountinfo row ID.
@@ -37,35 +58,36 @@ func (m DirMount) Valid() bool { return m.MountID != 0 && m.Inode != 0 && m.Devi
 // route and original guarded request. This is data, not enrollment, a grant or
 // an observation of a currently attached Incus pool.
 type DirAllocation struct {
-	Version             string   `json:"version"`
-	StorageBackend      string   `json:"storage_backend"`
-	ID                  string   `json:"allocation_id"`
-	RequestKey          string   `json:"request_key"`
-	Controller          string   `json:"controller"`
-	RepositoryID        string   `json:"repository_id"`
-	GroupID             string   `json:"group_id"`
-	Host                string   `json:"host"`
-	GARMPoolID          string   `json:"garm_pool_id"`
-	NativeProject       string   `json:"native_project"`
-	NativePool          string   `json:"native_pool"`
-	NativeServerKey     string   `json:"native_server_key"`
-	NativeOrigin        string   `json:"native_origin"`
-	NativeScope         string   `json:"native_scope"`
-	DomainID            string   `json:"domain_id"`
-	PolicyDigest        string   `json:"policy_digest"`
-	OwnerIncarnation    string   `json:"owner_incarnation"`
-	OwnerScopeSHA256    string   `json:"owner_scope_sha256"`
-	BootID              string   `json:"boot_id"`
-	KernelRelease       string   `json:"kernel_release"`
-	MountNamespaceInode uint64   `json:"mount_namespace_inode"`
-	BackingDirectory    DirMount `json:"backing_directory"`
-	BackingFile         DirMount `json:"backing_file"`
-	SourceDirectory     DirMount `json:"source_directory"`
-	LoopIndex           uint32   `json:"loop_index"`
-	DiskSequence        uint64   `json:"disk_sequence"`
-	FilesystemUUID      string   `json:"filesystem_uuid"`
-	AllocatedBytes      uint64   `json:"allocated_bytes"`
-	StorageLayout       string   `json:"storage_layout,omitempty"`
+	Version             string          `json:"version"`
+	StorageBackend      string          `json:"storage_backend"`
+	ID                  string          `json:"allocation_id"`
+	RequestKey          string          `json:"request_key"`
+	Controller          string          `json:"controller"`
+	RepositoryID        string          `json:"repository_id"`
+	GroupID             string          `json:"group_id"`
+	Host                string          `json:"host"`
+	GARMPoolID          string          `json:"garm_pool_id"`
+	NativeProject       string          `json:"native_project"`
+	NativePool          string          `json:"native_pool"`
+	NativeServerKey     string          `json:"native_server_key"`
+	NativeOrigin        string          `json:"native_origin"`
+	NativeScope         string          `json:"native_scope"`
+	DomainID            string          `json:"domain_id"`
+	PolicyDigest        string          `json:"policy_digest"`
+	OwnerIncarnation    string          `json:"owner_incarnation"`
+	OwnerScopeSHA256    string          `json:"owner_scope_sha256"`
+	BootID              string          `json:"boot_id"`
+	KernelRelease       string          `json:"kernel_release"`
+	MountNamespaceInode uint64          `json:"mount_namespace_inode"`
+	BackingDirectory    DirMount        `json:"backing_directory"`
+	BackingFile         DirMount        `json:"backing_file"`
+	SourceDirectory     DirMount        `json:"source_directory"`
+	LoopIndex           uint32          `json:"loop_index"`
+	DiskSequence        uint64          `json:"disk_sequence"`
+	DeviceMapper        DirDeviceMapper `json:"device_mapper,omitzero"`
+	FilesystemUUID      string          `json:"filesystem_uuid"`
+	AllocatedBytes      uint64          `json:"allocated_bytes"`
+	StorageLayout       string          `json:"storage_layout,omitempty"`
 }
 
 func dirDigest(s string) bool { return validHash(s) && s != strings.Repeat("0", 64) }
@@ -74,6 +96,13 @@ func dirUUID(s string) bool {
 }
 
 func (a DirAllocation) Valid() bool {
+	sourceMatches := a.SourceDirectory.DeviceMajor == 7 && a.SourceDirectory.DeviceMinor == a.LoopIndex
+	if a.DeviceMapper.Present() {
+		dm := a.DeviceMapper
+		sourceMatches = dm.Valid() && dm.LinearSectors == a.AllocatedBytes/512 &&
+			a.SourceDirectory.DeviceMajor == dm.DeviceMajor && a.SourceDirectory.DeviceMinor == dm.DeviceMinor &&
+			(a.BackingFile.DeviceMajor != dm.DeviceMajor || a.BackingFile.DeviceMinor != dm.DeviceMinor)
+	}
 	return (a.Version == DirAllocationVersion || a.Staged()) &&
 		(a.StorageLayout == "" || (a.Staged() && a.StorageLayout == DirCapsuleLayout)) && a.StorageBackend == DirStorageBackend && dirDigest(a.ID) && dirDigest(a.RequestKey) &&
 		dirUUID(a.RepositoryID) && dirUUID(a.GroupID) && dirUUID(a.GARMPoolID) && dirLabel.MatchString(a.Host) && dirLabel.MatchString(a.Controller) &&
@@ -85,7 +114,7 @@ func (a DirAllocation) Valid() bool {
 		a.BackingDirectory.MountID == a.BackingFile.MountID && a.BackingDirectory.DeviceMajor == a.BackingFile.DeviceMajor &&
 		a.BackingDirectory.DeviceMinor == a.BackingFile.DeviceMinor && a.BackingDirectory.Inode != a.BackingFile.Inode &&
 		a.BackingFile.DeviceMajor != 7 && a.SourceDirectory.MountID != a.BackingFile.MountID &&
-		a.SourceDirectory.DeviceMajor == 7 && a.SourceDirectory.DeviceMinor == a.LoopIndex &&
+		sourceMatches &&
 		a.DiskSequence != 0 && dirUUID(a.FilesystemUUID) && a.AllocatedBytes >= 1<<20 && a.AllocatedBytes <= 1<<50 && a.AllocatedBytes%4096 == 0
 }
 

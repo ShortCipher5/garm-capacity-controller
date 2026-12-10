@@ -89,6 +89,11 @@ func NewServer(address string, conf *tls.Config, c *Custodian, owner, reader str
 			if key == owner && exactJSON(r.Body, &req) {
 				response, err = struct{}{}, c.retire(ctx, req)
 			}
+		case "/v1/status":
+			var req struct{}
+			if key == reader && exactJSON(r.Body, &req) {
+				response, err = c.Status(ctx)
+			}
 		case "/v1/receipt", "/v1/recover", "/v1/checkpoint":
 			var req RetainedReceiptRequest
 			if key == reader && exactJSON(r.Body, &req) {
@@ -187,6 +192,15 @@ func (c *Client) Checkpoint(ctx context.Context, req RetainedReceiptRequest) (wr
 	var result writeranchor.Head
 	if err := c.post(ctx, "/v1/checkpoint", req, &result); err != nil || result.Epoch == 0 || !validHash(result.CheckpointSHA256) {
 		return writeranchor.Head{}, ErrHeld
+	}
+	return result, nil
+}
+
+// Status reads the custodian's durable lifecycle state and any hold diagnostics.
+func (c *Client) Status(ctx context.Context) (StatusReport, error) {
+	var result StatusReport
+	if err := c.post(ctx, "/v1/status", struct{}{}, &result); err != nil {
+		return StatusReport{}, ErrHeld
 	}
 	return result, nil
 }

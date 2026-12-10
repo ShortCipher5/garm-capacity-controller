@@ -114,7 +114,7 @@ func guardedLoopMatches(a nativeidentity.DirAllocation, info *unix.LoopInfo64, d
 func readGuardedLoop(fd int, a nativeidentity.DirAllocation) bool {
 	var st unix.Stat_t
 	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFBLK || st.Uid != 0 || st.Mode&0o077 != 0 ||
-		unix.Major(uint64(st.Rdev)) != a.SourceDirectory.DeviceMajor || unix.Minor(uint64(st.Rdev)) != a.SourceDirectory.DeviceMinor {
+		unix.Major(uint64(st.Rdev)) != 7 || unix.Minor(uint64(st.Rdev)) != a.LoopIndex {
 		return false
 	}
 	var sequence uint64
@@ -186,6 +186,9 @@ func ProbeGuardedDirAllocation(ctx context.Context, a nativeidentity.DirAllocati
 	}
 	defer loop.Close()
 	extra := func() bool {
+		if a.DeviceMapper.Present() && VerifyGuardedDirDM(a.DeviceMapper, a.LoopIndex) != nil {
+			return false
+		}
 		return currentLocalDirectoryMount(ctx, outer, guardedDirMountReview(a, a.BackingDirectory, false)) &&
 			currentLocalDirectoryMount(ctx, inner, guardedDirMountReview(a, a.SourceDirectory, true)) &&
 			readGuardedBacking(int(backing.Fd()), a) && readGuardedLoop(int(loop.Fd()), a)

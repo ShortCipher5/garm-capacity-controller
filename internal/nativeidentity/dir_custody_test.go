@@ -81,3 +81,58 @@ func TestDirCustodyLeaseMatchesOnlyNewAllocationAndOriginalPreStart(t *testing.T
 		t.Fatal("foreign backend accepted even with a valid signature")
 	}
 }
+
+func TestDirAllocationDeviceMapperCapsuleValidation(t *testing.T) {
+	base := fixtureDirAllocation()
+	rawBase, err := json.Marshal(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawBase), "device_mapper") {
+		t.Fatalf("expected zero device_mapper to be omitted from JSON: %s", rawBase)
+	}
+	dmAlloc := base
+	dmAlloc.DeviceMapper = DirDeviceMapper{
+		Name:          "garm-dir-alloc-0001",
+		UUID:          "GARM-DIR-44444444-4444-4444-8444-444444444444",
+		DeviceMajor:   254,
+		DeviceMinor:   3,
+		DiskSequence:  77,
+		LinearSectors: dmAlloc.AllocatedBytes / 512,
+	}
+	dmAlloc.SourceDirectory = DirMount{MountID: 20, Inode: 2, DeviceMajor: 254, DeviceMinor: 3}
+	if !dmAlloc.Valid() {
+		t.Fatal("valid dm-linear capsule allocation rejected")
+	}
+	rawDM, err := json.Marshal(dmAlloc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded DirAllocation
+	if err := json.Unmarshal(rawDM, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded != dmAlloc || decoded.Digest() != dmAlloc.Digest() {
+		t.Fatal("dm-linear allocation failed value equality or digest stability across JSON round-trip")
+	}
+	for name, mutate := range map[string]func(*DirAllocation){
+		"wrong_sectors":       func(a *DirAllocation) { a.DeviceMapper.LinearSectors-- },
+		"loop_major_in_dm":    func(a *DirAllocation) { a.DeviceMapper.DeviceMajor = 7; a.SourceDirectory.DeviceMajor = 7 },
+		"source_dev_mismatch": func(a *DirAllocation) { a.SourceDirectory.DeviceMinor++ },
+		"zero_dm_diskseq":     func(a *DirAllocation) { a.DeviceMapper.DiskSequence = 0 },
+		"same_dev_as_backing": func(a *DirAllocation) {
+			a.DeviceMapper.DeviceMajor = a.BackingFile.DeviceMajor
+			a.DeviceMapper.DeviceMinor = a.BackingFile.DeviceMinor
+			a.SourceDirectory.DeviceMajor = a.BackingFile.DeviceMajor
+			a.SourceDirectory.DeviceMinor = a.BackingFile.DeviceMinor
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := dmAlloc
+			mutate(&bad)
+			if bad.Valid() {
+				t.Fatalf("invalid dm-linear allocation %s was accepted", name)
+			}
+		})
+	}
+}

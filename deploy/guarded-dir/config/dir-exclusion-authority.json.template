@@ -1,0 +1,91 @@
+{
+  "enable_exclusion": false,
+  "enrollment": {
+    "allocation": {
+      "version": "garm-native-dir-staged-allocation/v2",
+      "storage_backend": "dir",
+      "allocation_id": "<64-HEX-ALLOCATION-ID>",
+      "request_key": "<64-HEX-ALLOCATION-ID>",
+      "controller": "<CONTROLLER-ID>",
+      "repository_id": "<GARM-REPO-UUID>",
+      "group_id": "<SHARED-GROUP-UUID>",
+      "host": "<LOGICAL-HOST-NAME>",
+      "garm_pool_id": "<GARM-POOL-UUID>",
+      "native_project": "default",
+      "native_pool": "guarded-dir-pool",
+      "native_server_key": "<64-HEX-INCUS-SERVER-KEY>",
+      "native_origin": "<64-HEX-NATIVE-ORIGIN>",
+      "native_scope": "<64-HEX-NATIVE-SCOPE>",
+      "domain_id": "<64-HEX-DOMAIN-ID>",
+      "policy_digest": "<64-HEX-POLICY-DIGEST>",
+      "owner_incarnation": "<64-HEX-OWNER-INCARNATION>",
+      "owner_scope_sha256": "<64-HEX-OWNER-SCOPE>",
+      "boot_id": "<HOST-BOOT-UUID>",
+      "kernel_release": "6.12.<PATCH>-amd64",
+      "mount_namespace_inode": 0,
+      "backing_directory": { "mount_id": 0, "inode": 0, "device_major": 0, "device_minor": 0 },
+      "backing_file": { "mount_id": 0, "inode": 0, "device_major": 0, "device_minor": 0 },
+      "source_directory": { "mount_id": 0, "inode": 0, "device_major": 254, "device_minor": 0 },
+      "loop_index": 0,
+      "disk_sequence": 0,
+      "device_mapper": {
+        "name": "garm-dir-<ALLOC-SHORT>",
+        "uuid": "GARM-DIR-<ALLOC-PREFIX>",
+        "device_major": 254,
+        "device_minor": 0,
+        "disk_sequence": 0,
+        "linear_sectors": 20971520
+      },
+      "filesystem_uuid": "<INNER-EXT4-UUID>",
+      "allocated_bytes": 10737418240,
+      "storage_layout": "paused-capsule-pool/v1"
+    },
+    "paths": {
+      "backing_directory": "/var/lib/garm-dir-custody/backing",
+      "backing_file": "/var/lib/garm-dir-custody/backing/alloc.img",
+      "source_directory": "/var/lib/garm-dir-custody/mounts/alloc"
+    },
+    "policy_generation": 1,
+    "exclusion_policy_sha256": "<COMPUTED-BY-ComputePlatformPolicySHA256>"
+  },
+  "platform_enforcement": {
+    "boundary": "debian13-linux612-apparmor-bpf-cgroup-mntns/v1",
+    "daemon_device_pin": {
+      "birth_id": "<64-HEX-DOMAIN-ID>",
+      "cgroup_path": "/sys/fs/cgroup/garmdirpilot.slice",
+      "cgroup_inode": 0,
+      "pin_path": "/sys/fs/bpf/garm-dir/dir-daemon-devices-<64-HEX-DOMAIN-ID>",
+      "program_id": 0,
+      "link_id": 0,
+      "program_sha256": "<DirDaemonProgramSHA256>"
+    },
+    "daemon_apparmor_profile": "garm-dir-private-daemon-host-a",
+    "apparmor_profile_path": "/etc/apparmor.d/garm-dir-private-daemon-host-a",
+    "apparmor_profile_sha256": "<64-HEX-PROFILE-SHA256>",
+    "loop_reservation_dir": "/var/lib/garm-dir-custody/locks",
+    "require_live_daemon_in_cgroup": false
+  },
+  "journal_directory": "/var/lib/garm-dir-exclusion-authority/journal",
+  "listen": "127.0.0.1:9446",
+  "server_tls": {
+    "ca": "/etc/garm-dir-exclusion-authority/ca.pem",
+    "certificate": "/etc/garm-dir-exclusion-authority/server.pem",
+    "key": "/etc/garm-dir-exclusion-authority/server.key"
+  },
+  "fence_endpoint": "https://127.0.0.1:9445",
+  "fence_spki_sha256": "<64-HEX-FENCE-SERVER-SPKI>",
+  "fence_tls": {
+    "ca": "/etc/garm-dir-exclusion-authority/fence-ca.pem",
+    "certificate": "/etc/garm-dir-exclusion-authority/fence-reader.pem",
+    "key": "/etc/garm-dir-exclusion-authority/fence-reader.key"
+  },
+  "owner_client_spki_sha256": "<64-HEX-OWNER-EXCLUSION-CLIENT-SPKI>",
+  "reader_client_spki_sha256": "<64-HEX-READER-EXCLUSION-CLIENT-SPKI>",
+  "owner_receipt_public_key_hex": "<64-HEX-OWNER-ED25519-PUB>",
+  "custodian_public_key_hex": "<64-HEX-CUSTODIAN-ED25519-PUB>",
+  "enforcer_signing_seed_file": "/etc/garm-dir-exclusion-authority/enforcer.seed",
+  "initial_anchor_head": {
+    "epoch": 1,
+    "checkpoint_sha256": "<64-HEX-ANCHOR-GENESIS>"
+  }
+}

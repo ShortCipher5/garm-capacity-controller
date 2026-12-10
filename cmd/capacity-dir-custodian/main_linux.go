@@ -24,7 +24,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
 
-const usage = "capacity-dir-custodian provision|preflight|serve [--allow-experimental-dir-platform-custody] PRIVATE_CONFIG"
+const usage = "capacity-dir-custodian allocate|provision|preflight|status|serve [--allow-experimental-dir-platform-custody] CONFIG"
 
 type configuration struct {
 	EnableCustody       bool                       `json:"enable_custody"`
@@ -196,13 +196,76 @@ func serve(ctx context.Context, c configuration, allowPlatformCustody bool) erro
 	}
 }
 
+func loadJSON(path string, dst any) error {
+	if managedgarm.ValidateSupervisorFilePath(path) != nil {
+		return dircustody.ErrHeld
+	}
+	raw, err := securefiles.Read(path, 32768)
+	if err != nil {
+		return dircustody.ErrHeld
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var extra any
+	if dec.Decode(dst) != nil || dec.Decode(&extra) != io.EOF {
+		return dircustody.ErrHeld
+	}
+	return nil
+}
+
+func runStatus(ctx context.Context, c configuration, out io.Writer) error {
+	if c.Anchor.ExpectedEpoch != c.Enrollment.InitialHead.Epoch {
+		return dircustody.ErrHeld
+	}
+	for _, p := range []string{c.AnchorTLS.CA, c.AnchorTLS.Certificate, c.AnchorTLS.Key, c.SigningSeed} {
+		if managedgarm.ValidateSupervisorFilePath(p) != nil {
+			return dircustody.ErrHeld
+		}
+	}
+	anchorTrust, err := securefiles.LoadTLS(c.AnchorTLS)
+	if err != nil {
+		return dircustody.ErrHeld
+	}
+	anchor, err := writeranchor.NewRetirementClient(c.Anchor, anchorTrust, writeranchor.RetirementEnrollment{
+		Binding: c.Anchor.Binding, OwnerSPKISHA256: c.AnchorOwner, OwnerGeneration: c.Enrollment.Allocation.OwnerIncarnation,
+	})
+	if err != nil {
+		return dircustody.ErrHeld
+	}
+	owner, ownerErr := decodeKey([]byte(c.OwnerPublic))
+	enforcer, enforcerErr := decodeKey([]byte(c.Enforcer))
+	raw, readErr := securefiles.Read(c.SigningSeed, 65)
+	if ownerErr != nil || enforcerErr != nil || readErr != nil {
+		return dircustody.ErrHeld
+	}
+	defer clear(raw)
+	seed, err := decodeKey(raw)
+	if err != nil {
+		return dircustody.ErrHeld
+	}
+	defer clear(seed)
+	key := ed25519.NewKeyFromSeed(seed)
+	defer clear(key)
+	custodian, err := dircustody.Open(c.Enrollment, c.Journal, anchor, owner, enforcer, key)
+	if err != nil {
+		return err
+	}
+	st, err := custodian.Status(ctx)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(st)
+}
+
 func parseArgs(args []string) (sub string, allowPlatform bool, configPath string, ok bool) {
 	if len(args) < 2 {
 		return "", false, "", false
 	}
 	sub = args[0]
 	switch sub {
-	case "provision", "preflight":
+	case "allocate", "provision", "preflight", "status":
 		if len(args) != 2 {
 			return "", false, "", false
 		}
@@ -228,6 +291,19 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if sub != "preflight" && os.Geteuid() != 0 {
 		return dircustody.ErrHeld
 	}
+	if sub == "allocate" {
+		var spec dircustody.AllocateSpec
+		if err := loadJSON(configPath, &spec); err != nil {
+			return err
+		}
+		res, err := dircustody.AllocateStorage(ctx, spec)
+		if err != nil {
+			return err
+		}
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
 	var cfg configuration
 	if err := load(configPath, &cfg); err != nil {
 		return err
@@ -237,6 +313,8 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return dircustody.Provision(cfg.Journal, cfg.Enrollment)
 	case "preflight":
 		return runPreflight(ctx, cfg, out)
+	case "status":
+		return runStatus(ctx, cfg, out)
 	default:
 		return serve(ctx, cfg, allowPlatform)
 	}

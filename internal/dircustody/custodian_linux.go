@@ -11,7 +11,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
@@ -89,6 +91,61 @@ type retainedAnchor interface {
 	VerifyRetainedCurrent(context.Context, writeranchor.Head) error
 }
 
+// HoldRecord durably explains why custody was held without ever altering
+// immutable enrollment, intent, or terminal records.
+type HoldRecord struct {
+	Reason           string    `json:"reason"`
+	Operation        string    `json:"operation"`
+	AllocationSHA256 string    `json:"allocation_sha256"`
+	BootID           string    `json:"boot_id"`
+	PolicySHA256     string    `json:"policy_sha256"`
+	OwnerIncarnation string    `json:"owner_incarnation"`
+	RecordedAt       time.Time `json:"recorded_at"`
+}
+
+// StatusReport gives operators and preflight checks an inspectable view of
+// one allocation's storage custody state and exact hold reason when held.
+type StatusReport struct {
+	State              string             `json:"state"`
+	HoldReason         string             `json:"hold_reason,omitempty"`
+	LastOperation      string             `json:"last_operation,omitempty"`
+	Host               string             `json:"host"`
+	BootID             string             `json:"boot_id"`
+	PolicySHA256       string             `json:"policy_sha256"`
+	AllocationSHA256   string             `json:"allocation_sha256"`
+	OwnerIncarnation   string             `json:"owner_incarnation"`
+	LoopIndex          uint32             `json:"loop_index"`
+	DiskSequence       uint64             `json:"disk_sequence"`
+	DMName             string             `json:"dm_name,omitempty"`
+	DMUUID             string             `json:"dm_uuid,omitempty"`
+	DMDiskSequence     uint64             `json:"dm_disk_sequence,omitempty"`
+	CompletedAt        *time.Time         `json:"completed_at,omitempty"`
+	TerminalCheckpoint *writeranchor.Head `json:"terminal_checkpoint,omitempty"`
+}
+
+func readHostBootID() string {
+	raw, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func classifyWithdrawError(err error) string {
+	switch {
+	case remotedisktelemetry.IsBusyError(err):
+		return "storage_busy"
+	case errors.Is(err, remotedisktelemetry.ErrGuardedDirFenceLost):
+		return "policy_continuity_lost"
+	case errors.Is(err, remotedisktelemetry.ErrGuardedDirIdentityMismatch):
+		return "storage_identity_mismatch"
+	case errors.Is(err, remotedisktelemetry.ErrGuardedDirUnreclaimed):
+		return "storage_unreclaimed"
+	default:
+		return "withdraw_failed"
+	}
+}
+
 type Custodian struct {
 	enrollment Enrollment
 	directory  string
@@ -97,6 +154,7 @@ type Custodian struct {
 	exclusion  ed25519.PublicKey
 	signing    ed25519.PrivateKey
 	platform   platformFence
+	bootID     func() string
 	withdraw   func(context.Context, nativeidentity.DirIncarnation, remotedisktelemetry.GuardedDirPaths, nativeidentity.DirProcessRetirement, nativeidentity.DirExclusion) error
 }
 
@@ -136,6 +194,7 @@ func OpenWithPlatform(enrollment Enrollment, directory string, anchor *writeranc
 		return nil, err
 	}
 	c.platform = platform
+	c.bootID = readHostBootID
 	return c, nil
 }
 
@@ -189,12 +248,32 @@ func signature(key ed25519.PrivateKey, domain string, v any) string {
 	return hex.EncodeToString(ed25519.Sign(key, append([]byte(domain+"\x00"), canonical(v)...)))
 }
 
+func (c *Custodian) bootMatches() bool {
+	if c.bootID == nil {
+		return true
+	}
+	return c.bootID() == c.enrollment.Allocation.BootID
+}
+
+func (c *Custodian) recordHold(f *os.File, reason, operation string) {
+	if f == nil {
+		return
+	}
+	a := c.enrollment.Allocation
+	_ = replaceRecord(f, "hold.json", canonical(HoldRecord{
+		Reason:           reason,
+		Operation:        operation,
+		AllocationSHA256: a.Digest(),
+		BootID:           a.BootID,
+		PolicySHA256:     c.enrollment.PolicySHA256,
+		OwnerIncarnation: a.OwnerIncarnation,
+		RecordedAt:       time.Now().UTC(),
+	}))
+}
+
 func (c *Custodian) lease(ctx context.Context, req LeaseRequest) (LeaseReply, error) {
 	var out LeaseReply
 	if c.withdraw == nil {
-		return out, ErrHeld
-	}
-	if c.platform != nil && c.platform.Verify(ctx) != nil {
 		return out, ErrHeld
 	}
 	f, err := c.lock()
@@ -202,30 +281,45 @@ func (c *Custodian) lease(ctx context.Context, req LeaseRequest) (LeaseReply, er
 		return out, err
 	}
 	defer f.Close()
+	if !c.bootMatches() {
+		c.recordHold(f, "boot_id_mismatch_requires_reconciliation", "lease")
+		return out, ErrHeld
+	}
+	if c.platform != nil && c.platform.Verify(ctx) != nil {
+		c.recordHold(f, "policy_continuity_lost", "lease")
+		return out, ErrHeld
+	}
 	if _, err := readRecord(f, "intent.json"); !errors.Is(err, errRecordAbsent) {
 		return out, ErrHeld
 	}
 	e, at := c.enrollment, time.Now().UTC()
 	exclusion, err := nativeidentity.VerifyDirExclusion(req.Exclusion, c.exclusion, e.PolicySHA256, req.Challenge, at)
-	if err != nil || !exclusion.CoversLease(e.Allocation, e.Paths.Digest(), req.Challenge, at) ||
-		c.anchor.VerifyRetainedCurrent(ctx, e.InitialHead) != nil {
+	if err != nil || !exclusion.CoversLease(e.Allocation, e.Paths.Digest(), req.Challenge, at) {
+		c.recordHold(f, "missing_or_mismatched_proof", "lease")
+		return out, ErrHeld
+	}
+	if c.anchor.VerifyRetainedCurrent(ctx, e.InitialHead) != nil {
+		c.recordHold(f, "stale_anchor_checkpoint", "lease")
 		return out, ErrHeld
 	}
 	sample, err := remotedisktelemetry.ProbeGuardedDirAllocation(ctx, e.Allocation, e.Paths)
 	if err != nil {
+		c.recordHold(f, classifyWithdrawError(err), "lease")
 		return out, ErrHeld
 	}
 	preStart := ""
 	if req.PreStart != nil {
 		root := e.rootFor(*req.PreStart)
 		if root == "" || !remotedisktelemetry.VerifyGuardedDirRoot(ctx, e.Paths, root, *req.PreStart) {
+			c.recordHold(f, "storage_identity_mismatch", "lease")
 			return out, ErrHeld
 		}
 		preStart = req.PreStart.Digest()
 	}
 	now := time.Now().UTC()
 	if ctx.Err() != nil || !exclusion.CoversLease(e.Allocation, e.Paths.Digest(), req.Challenge, now.Add(2*time.Second)) ||
-		(c.platform != nil && c.platform.Verify(ctx) != nil) {
+		!c.bootMatches() || (c.platform != nil && c.platform.Verify(ctx) != nil) {
+		c.recordHold(f, "policy_continuity_lost", "lease")
 		return out, ErrHeld
 	}
 	ends := now.Add(2 * time.Second)
@@ -251,48 +345,78 @@ func (c *Custodian) retire(ctx context.Context, req RetireRequest) error {
 	if c.withdraw == nil {
 		return ErrHeld
 	}
-	if c.platform != nil && c.platform.Verify(ctx) != nil {
-		return ErrHeld
-	}
 	f, err := c.lock()
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	opName := "retire:" + req.DeleteID
+	if !c.bootMatches() {
+		c.recordHold(f, "boot_id_mismatch_requires_reconciliation", opName)
+		return ErrHeld
+	}
+	if c.platform != nil && c.platform.Verify(ctx) != nil {
+		c.recordHold(f, "policy_continuity_lost", opName)
+		return ErrHeld
+	}
 	e, at := c.enrollment, time.Now().UTC()
 	if req.Original.PreStart.Allocation != e.Allocation {
+		c.recordHold(f, "storage_identity_mismatch", opName)
 		return ErrHeld
 	}
 	process, err := nativeidentity.VerifyDirProcessRetirement(req.Process, req.Original, nativeidentity.DirRetirementTrust{
 		OwnerKey: c.owner, Challenge: req.Challenge, DeleteClaim: req.DeleteClaim, DeleteID: req.DeleteID,
 	}, at)
 	if err != nil {
+		c.recordHold(f, "missing_or_mismatched_proof", opName)
 		return ErrHeld
 	}
 	exclusion, err := nativeidentity.VerifyDirExclusion(req.Exclusion, c.exclusion, e.PolicySHA256, req.Challenge, at)
 	if err != nil || !exclusion.CoversRetirement(req.Original, e.Paths.Digest(), process, at) {
+		c.recordHold(f, "missing_or_mismatched_proof", opName)
 		return ErrHeld
 	}
 	record := terminalRecord{Original: req.Original, DeleteClaim: req.DeleteClaim, DeleteID: req.DeleteID,
 		ProcessRecord: process.TerminalRecord, PathDigest: e.Paths.Digest()}
 	raw := canonical(record)
-	if c.anchor.VerifyRetainedCurrent(ctx, e.InitialHead) != nil || (c.platform != nil && c.platform.Verify(ctx) != nil) || writeRecord(f, "intent.json", raw) != nil {
+	if c.anchor.VerifyRetainedCurrent(ctx, e.InitialHead) != nil {
+		c.recordHold(f, "stale_anchor_checkpoint", opName)
+		return ErrHeld
+	}
+	if !c.bootMatches() || (c.platform != nil && c.platform.Verify(ctx) != nil) {
+		c.recordHold(f, "policy_continuity_lost", opName)
+		return ErrHeld
+	}
+	if writeRecord(f, "intent.json", raw) != nil {
+		c.recordHold(f, "retirement_already_attempted", opName)
 		return ErrHeld
 	}
 	spend := c.spend("withdraw", commitment("garm-dir-storage-intent/v1", record), e.InitialHead)
 	head, err := c.anchor.Spend(ctx, spend)
 	now := time.Now()
-	if err != nil || head != c.anchor.PredictSpend(spend) || ctx.Err() != nil ||
-		!exclusion.CoversRetirement(req.Original, e.Paths.Digest(), process, now) || !now.Before(process.ExpiresAt) ||
-		(c.platform != nil && c.platform.Verify(ctx) != nil) ||
-		c.withdraw(ctx, req.Original, e.Paths, process, exclusion) != nil || ctx.Err() != nil {
+	if err != nil || head != c.anchor.PredictSpend(spend) || ctx.Err() != nil {
+		c.recordHold(f, "anchor_spend_failed", opName)
+		return ErrHeld
+	}
+	if !exclusion.CoversRetirement(req.Original, e.Paths.Digest(), process, now) || !now.Before(process.ExpiresAt) ||
+		!c.bootMatches() || (c.platform != nil && c.platform.Verify(ctx) != nil) {
+		c.recordHold(f, "policy_continuity_lost", opName)
+		return ErrHeld
+	}
+	if wErr := c.withdraw(ctx, req.Original, e.Paths, process, exclusion); wErr != nil || ctx.Err() != nil {
+		c.recordHold(f, classifyWithdrawError(wErr), opName)
 		return ErrHeld
 	}
 	record.PhysicalHead, record.CompletedAt = head, time.Now().UTC()
 	if writeRecord(f, "terminal.json", canonical(record)) != nil {
+		c.recordHold(f, "terminal_record_write_failed", opName)
 		return ErrHeld
 	}
-	return c.publish(ctx, record)
+	if err := c.publish(ctx, record); err != nil {
+		c.recordHold(f, "terminal_publish_pending_recovery", opName)
+		return err
+	}
+	return nil
 }
 
 func (c *Custodian) publish(ctx context.Context, r terminalRecord) error {
@@ -371,4 +495,84 @@ func (c *Custodian) checkpoint(ctx context.Context, req RetainedReceiptRequest) 
 		return writeranchor.Head{}, ErrHeld
 	}
 	return h, nil
+}
+
+// Status reports the exact durable lifecycle state and hold reason (if any)
+// for the enrolled allocation without mutating state or performing teardown.
+func (c *Custodian) Status(ctx context.Context) (StatusReport, error) {
+	a := c.enrollment.Allocation
+	out := StatusReport{
+		State:            "active",
+		Host:             a.Host,
+		BootID:           a.BootID,
+		PolicySHA256:     c.enrollment.PolicySHA256,
+		AllocationSHA256: a.Digest(),
+		OwnerIncarnation: a.OwnerIncarnation,
+		LoopIndex:        a.LoopIndex,
+		DiskSequence:     a.DiskSequence,
+	}
+	if a.DeviceMapper.Present() {
+		out.DMName = a.DeviceMapper.Name
+		out.DMUUID = a.DeviceMapper.UUID
+		out.DMDiskSequence = a.DeviceMapper.DiskSequence
+	}
+	f, err := c.lock()
+	if err != nil {
+		return out, err
+	}
+	defer f.Close()
+	if rawHold, holdErr := readRecord(f, "hold.json"); holdErr == nil {
+		var h HoldRecord
+		if json.Unmarshal(rawHold, &h) == nil {
+			out.HoldReason = h.Reason
+			out.LastOperation = h.Operation
+		}
+	}
+	if rawTerm, termErr := readRecord(f, "terminal.json"); termErr == nil {
+		var r terminalRecord
+		if json.Unmarshal(rawTerm, &r) == nil {
+			completed := r.CompletedAt
+			out.CompletedAt = &completed
+			out.LastOperation = "retire:" + r.DeleteID
+			h := c.anchor.PredictSpend(c.spend("terminal", commitment("garm-dir-storage-terminal/v1", r), r.PhysicalHead))
+			if c.anchor.VerifyRetainedCurrent(ctx, h) == nil {
+				out.State = "retired_published"
+				out.HoldReason = ""
+				out.TerminalCheckpoint = &h
+				return out, nil
+			}
+			if c.anchor.VerifyRetainedCurrent(ctx, r.PhysicalHead) == nil {
+				out.State = "retired_publish_pending"
+				if out.HoldReason == "" {
+					out.HoldReason = "terminal_publish_pending_recovery"
+				}
+				return out, nil
+			}
+			out.State = "held"
+			if out.HoldReason == "" {
+				out.HoldReason = "terminal_checkpoint_unverified"
+			}
+			return out, nil
+		}
+	}
+	if _, intentErr := readRecord(f, "intent.json"); !errors.Is(intentErr, errRecordAbsent) {
+		out.State = "retiring_ambiguous"
+		if out.HoldReason == "" {
+			out.HoldReason = "restart_during_retirement_ambiguous"
+		}
+		return out, nil
+	}
+	if !c.bootMatches() {
+		out.State = "held"
+		out.HoldReason = "boot_id_mismatch_requires_reconciliation"
+		return out, nil
+	}
+	if out.HoldReason != "" {
+		out.State = "held"
+		return out, nil
+	}
+	if c.withdraw == nil {
+		out.State = "read_only_recovery"
+	}
+	return out, nil
 }

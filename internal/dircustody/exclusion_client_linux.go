@@ -153,3 +153,17 @@ func (c *ExclusionClient) RequestRetirement(ctx context.Context, original native
 		Challenge: challenge,
 	})
 }
+
+// Status reads the exclusion authority's durable continuity state and hold
+// diagnostics (requires a reader-role mTLS client certificate).
+func (c *ExclusionClient) Status(ctx context.Context) (ExclusionStatus, error) {
+	raw, err := c.postRaw(ctx, RouteExclusionStatus, struct{}{})
+	if err != nil {
+		return ExclusionStatus{}, err
+	}
+	var out ExclusionStatus
+	if json.Unmarshal(raw, &out) != nil {
+		return ExclusionStatus{}, ErrHeld
+	}
+	return out, nil
+}

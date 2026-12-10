@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"runtime"
@@ -92,37 +93,90 @@ func WithdrawGuardedDirAllocationWithFence(ctx context.Context, original nativei
 	}
 	innerMatched := currentLocalDirectoryMount(ctx, inner, guardedDirMountReview(a, a.SourceDirectory, true))
 	if inner.Close() != nil || !innerMatched || !currentLocalDirectoryMount(ctx, outer, guardedDirMountReview(a, a.BackingDirectory, false)) ||
-		!currentGuardedDirNames(outer, paths, a) || !readGuardedBacking(int(file.Fd()), a) || !readGuardedLoop(int(loop.Fd()), a) || !current() {
-		return ErrGuardedDirObservation
+		!currentGuardedDirNames(outer, paths, a) || !readGuardedBacking(int(file.Fd()), a) || !readGuardedLoop(int(loop.Fd()), a) {
+		return ErrGuardedDirIdentityMismatch
+	}
+	if a.DeviceMapper.Present() {
+		if err := VerifyGuardedDirDM(a.DeviceMapper, a.LoopIndex); err != nil {
+			return err
+		}
+	}
+	if !current() {
+		return ErrGuardedDirFenceLost
 	}
 	// The commissioned fence protects the exact pathname between statx and
 	// unmount and the device index through removal. Never detach or force.
-	if unix.Unmount(paths.SourceDirectory, unix.UMOUNT_NOFOLLOW) != nil || !readGuardedLoop(int(loop.Fd()), a) || !current() {
+	if err := unix.Unmount(paths.SourceDirectory, unix.UMOUNT_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.EBUSY) {
+			return ErrGuardedDirBusy
+		}
 		return ErrGuardedDirObservation
 	}
-	if unix.IoctlSetInt(int(loop.Fd()), unix.LOOP_CLR_FD, 0) != nil || loop.Close() != nil || !current() {
+	if !current() {
+		return ErrGuardedDirFenceLost
+	}
+	if a.DeviceMapper.Present() {
+		if err := RemoveGuardedDirDM(a.DeviceMapper, current); err != nil {
+			return err
+		}
+	}
+	if !readGuardedLoop(int(loop.Fd()), a) {
+		return ErrGuardedDirIdentityMismatch
+	}
+	if err := unix.IoctlSetInt(int(loop.Fd()), unix.LOOP_CLR_FD, 0); err != nil {
+		if errors.Is(err, unix.EBUSY) {
+			return ErrGuardedDirBusy
+		}
 		return ErrGuardedDirObservation
+	}
+	if loop.Close() != nil || !current() {
+		return ErrGuardedDirFenceLost
 	}
 	// LOOP_CLR_FD is deferred. Only positive removal of the original now
 	// unbound, zero-opener object may advance under this exclusion contract.
-	if unix.IoctlSetInt(int(control.Fd()), unix.LOOP_CTL_REMOVE, int(a.LoopIndex)) != nil || !current() {
+	if err := unix.IoctlSetInt(int(control.Fd()), unix.LOOP_CTL_REMOVE, int(a.LoopIndex)); err != nil {
+		if errors.Is(err, unix.EBUSY) {
+			return ErrGuardedDirBusy
+		}
 		return ErrGuardedDirObservation
 	}
-	if !unlinkGuardedDirBacking(dir, name, int(file.Fd()), a, current) ||
-		file.Close() != nil || outer.Sync() != nil || !current() {
+	if !current() {
+		return ErrGuardedDirFenceLost
+	}
+	if err := unlinkGuardedDirBacking(dir, name, int(file.Fd()), a, current); err != nil {
+		return err
+	}
+	if file.Close() != nil || outer.Sync() != nil {
 		return ErrGuardedDirObservation
+	}
+	if !current() {
+		return ErrGuardedDirFenceLost
+	}
+	// Positive post-retirement unreachability proof: the backing filename must
+	// now return ENOENT and the source directory must no longer be the enrolled mount.
+	if _, openErr := unix.Openat2(dir, name, &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	}); !errors.Is(openErr, unix.ENOENT) {
+		return ErrGuardedDirUnreclaimed
+	}
+	if VerifyGuardedDirSource(ctx, a, paths) {
+		return ErrGuardedDirUnreclaimed
 	}
 	return nil
 }
 
-func unlinkGuardedDirBacking(dir int, name string, fd int, a nativeidentity.DirAllocation, current func() bool) bool {
+func unlinkGuardedDirBacking(dir int, name string, fd int, a nativeidentity.DirAllocation, current func() bool) error {
 	// A write lease additionally checks for a conflicting ordinary open.
 	// It is not an exclusion mechanism for O_PATH, file handles or duplicates.
 	if !readGuardedBacking(fd, a) {
-		return false
+		return ErrGuardedDirIdentityMismatch
 	}
 	if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETLEASE, unix.F_WRLCK); err != nil {
-		return false
+		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EBUSY) {
+			return ErrGuardedDirBusy
+		}
+		return ErrGuardedDirObservation
 	}
 	leaseCurrent := func() bool {
 		kind, err := unix.FcntlInt(uintptr(fd), unix.F_GETLEASE, 0)
@@ -130,14 +184,32 @@ func unlinkGuardedDirBacking(dir int, name string, fd int, a nativeidentity.DirA
 	}
 	nameFD, err := openGuardedDir(dir, name, unix.O_PATH, unix.RESOLVE_BENEATH|unix.RESOLVE_NO_XDEV)
 	if err != nil {
-		return false
+		return ErrGuardedDirIdentityMismatch
 	}
 	match := observedDirMount(int(nameFD.Fd()), a.BackingFile, unix.S_IFREG)
-	if nameFD.Close() != nil || !match || !leaseCurrent() || !current() || unix.Unlinkat(dir, name, 0) != nil {
-		return false
+	if nameFD.Close() != nil || !match {
+		return ErrGuardedDirIdentityMismatch
+	}
+	if !leaseCurrent() {
+		return ErrGuardedDirBusy
+	}
+	if !current() {
+		return ErrGuardedDirFenceLost
+	}
+	if err := unix.Unlinkat(dir, name, 0); err != nil {
+		if errors.Is(err, unix.EBUSY) {
+			return ErrGuardedDirBusy
+		}
+		return ErrGuardedDirObservation
 	}
 	var st unix.Stat_t
-	return unix.Fstat(fd, &st) == nil && st.Nlink == 0 && leaseCurrent()
+	if unix.Fstat(fd, &st) != nil || st.Nlink != 0 {
+		return ErrGuardedDirUnreclaimed
+	}
+	if !leaseCurrent() {
+		return ErrGuardedDirBusy
+	}
+	return nil
 }
 
 // VerifyGuardedDirSource checks only the exact mounted source. Native owners

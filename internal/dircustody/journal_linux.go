@@ -100,6 +100,31 @@ func writeRecord(directory *os.File, name string, raw []byte) error {
 	return nil
 }
 
+// replaceRecord atomically updates diagnostic status metadata (such as hold.json).
+// Immutable lifecycle records (enrollment.json, intent.json, terminal.json) must
+// always use writeRecord with RENAME_NOREPLACE.
+func replaceRecord(directory *os.File, name string, raw []byte) error {
+	if len(raw) == 0 || len(raw) > 16384 {
+		return ErrHeld
+	}
+	dfd, temp := int(directory.Fd()), ".status-"+rand.Text()
+	fd, err := unix.Openat(dfd, temp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+	if err != nil {
+		return ErrHeld
+	}
+	defer unix.Unlinkat(dfd, temp, 0)
+	f := os.NewFile(uintptr(fd), temp)
+	n, err := f.Write(raw)
+	if err != nil || n != len(raw) || f.Sync() != nil {
+		f.Close()
+		return ErrHeld
+	}
+	if f.Close() != nil || unix.Renameat(dfd, temp, dfd, name) != nil || directory.Sync() != nil {
+		return ErrHeld
+	}
+	return nil
+}
+
 func (c *Custodian) readTerminal(f *os.File, req RetainedReceiptRequest) (terminalRecord, error) {
 	var r terminalRecord
 	raw, err := readRecord(f, "terminal.json")
