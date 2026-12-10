@@ -52,6 +52,24 @@ type turnoverDirOwner struct {
 	completedAt       time.Time
 	acknowledgeCreate bool
 	logError          func(error)
+	wantRunnerID      int64
+	wantJobID         int64
+	wantAttempt       int
+}
+
+func (o *turnoverDirOwner) wantDrain() (int64, int64, int64) {
+	runnerID, jobID, attempt := o.wantRunnerID, o.wantJobID, o.wantAttempt
+	if runnerID == 0 {
+		runnerID = 123
+	}
+	if jobID == 0 {
+		jobID = 60
+	}
+	var attempt64 int64 = 2
+	if attempt != 0 {
+		attempt64 = int64(attempt)
+	}
+	return runnerID, jobID, attempt64
 }
 
 func (o *turnoverDirOwner) Prepare(context.Context, nativeidentity.DirAllocation) (dircustody.LeaseRequest, error) {
@@ -120,7 +138,8 @@ func (o *turnoverDirOwner) Observe(_ context.Context, i nativeidentity.DirIncarn
 }
 
 func (o *turnoverDirOwner) VerifyClosed(_ context.Context, target admission.GuardedDirDrainTarget) (string, error) {
-	if original := o.original.Load(); !o.closed.Load() || original == nil || target.Original != *original || target.RunnerID != 123 || target.Job.JobID != 60 || target.Job.Attempt.Attempt != 2 {
+	runnerID, jobID, attempt := o.wantDrain()
+	if original := o.original.Load(); !o.closed.Load() || original == nil || target.Original != *original || target.RunnerID != runnerID || target.Job.JobID != jobID || target.Job.Attempt.Attempt != attempt {
 		return "", ErrConflict
 	}
 	return strings.Repeat("a", 64), nil
@@ -181,28 +200,86 @@ func (o *turnoverDirOwner) Retire(ctx context.Context, generation uint64, i nati
 	return ErrUnavailable // lose the owner's first successful release ACK
 }
 
-func observeFixtureDirJob(t *testing.T, store *admission.SQLiteStore, pin admission.GuardedDirRoute) {
+type fixtureJobParams struct {
+	RepositoryGarmID string
+	GitHubID         int64
+	WorkflowID       int64
+	RunID            int64
+	Attempt          int64
+	JobID            int64
+	RunnerID         int64
+	RunnerName       string
+	Owner            string
+	Name             string
+}
+
+// muxTurnoverDirOwner serves several one-shot turnover owners from one native
+// owner endpoint, dispatching on the exact staged allocation identity. It is
+// the test mirror of an operator running successive one-shot lanes per
+// pre-enrolled allocation on the same host: repeated scaling is manual
+// per-allocation enrollment, never an unattended shared lane.
+type muxTurnoverDirOwner struct {
+	byAllocation map[string]*turnoverDirOwner
+}
+
+func (m *muxTurnoverDirOwner) lookup(a nativeidentity.DirAllocation) *turnoverDirOwner {
+	return m.byAllocation[a.ID]
+}
+
+func (m *muxTurnoverDirOwner) Prepare(ctx context.Context, a nativeidentity.DirAllocation) (dircustody.LeaseRequest, error) {
+	if o := m.lookup(a); o != nil {
+		return o.Prepare(ctx, a)
+	}
+	return dircustody.LeaseRequest{}, ErrConflict
+}
+
+func (m *muxTurnoverDirOwner) Create(ctx context.Context, generation uint64, a nativeidentity.DirAllocation, plan admission.ExecutionPlan, boot string) (nativeidentity.DirIncarnation, error) {
+	if o := m.lookup(a); o != nil {
+		return o.Create(ctx, generation, a, plan, boot)
+	}
+	return nativeidentity.DirIncarnation{}, ErrConflict
+}
+
+func (m *muxTurnoverDirOwner) Observe(ctx context.Context, i nativeidentity.DirIncarnation) error {
+	if o := m.lookup(i.PreStart.Allocation); o != nil {
+		return o.Observe(ctx, i)
+	}
+	return ErrConflict
+}
+
+func (m *muxTurnoverDirOwner) Retire(ctx context.Context, generation uint64, i nativeidentity.DirIncarnation) error {
+	if o := m.lookup(i.PreStart.Allocation); o != nil {
+		return o.Retire(ctx, generation, i)
+	}
+	return ErrConflict
+}
+
+func defaultFixtureJob(f *activeWriterFixture) fixtureJobParams {
+	return fixtureJobParams{RepositoryGarmID: f.repoA, GitHubID: 30, WorkflowID: 40, RunID: 50, Attempt: 2, JobID: 60, RunnerID: 123, RunnerName: "runner-original", Owner: "example", Name: "repo"}
+}
+
+func observeFixtureDirJob(t *testing.T, store *admission.SQLiteStore, pin admission.GuardedDirRoute, p fixtureJobParams, generation uint64) {
 	t.Helper()
 	begin := time.Now().UTC()
 	end := time.Now().UTC()
-	const attempt = "/repos/example/repo/actions/runs/50/attempts/2"
-	const jobPath = "/repos/example/repo/actions/jobs/60"
+	attempt := fmt.Sprintf("/repos/%s/%s/actions/runs/%d/attempts/%d", p.Owner, p.Name, p.RunID, p.Attempt)
+	jobPath := fmt.Sprintf("/repos/%s/%s/actions/jobs/%d", p.Owner, p.Name, p.JobID)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer fixture-token" {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		job := map[string]any{"id": 60, "run_id": 50, "run_attempt": 2, "runner_id": 123, "runner_name": "runner-original",
+		job := map[string]any{"id": p.JobID, "run_id": p.RunID, "run_attempt": p.Attempt, "runner_id": p.RunnerID, "runner_name": p.RunnerName,
 			"status": "completed", "conclusion": "success", "started_at": begin, "completed_at": end}
 		switch r.URL.Path {
 		case attempt:
-			writeJSON(w, 200, map[string]any{"id": 50, "workflow_id": 40, "run_attempt": 2, "repository": map[string]any{"id": 30, "full_name": "example/repo"},
+			writeJSON(w, 200, map[string]any{"id": p.RunID, "workflow_id": p.WorkflowID, "run_attempt": p.Attempt, "repository": map[string]any{"id": p.GitHubID, "full_name": p.Owner + "/" + p.Name},
 				"status": "in_progress", "run_started_at": begin})
 		case attempt + "/jobs":
 			writeJSON(w, 200, map[string]any{"total_count": 1, "jobs": []any{job}})
 		case jobPath:
 			origin := "https://" + r.Host
-			job["url"], job["run_url"] = origin+jobPath, origin+"/repos/example/repo/actions/runs/50"
+			job["url"], job["run_url"] = origin+jobPath, fmt.Sprintf("%s/repos/%s/%s/actions/runs/%d", origin, p.Owner, p.Name, p.RunID)
 			writeJSON(w, 200, job)
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -212,7 +289,7 @@ func observeFixtureDirJob(t *testing.T, store *admission.SQLiteStore, pin admiss
 	defer src.Close()
 	roots := x509.NewCertPool()
 	roots.AddCert(src.Certificate())
-	repo := demandrepair.Repository{GarmID: pin.Allocation.RepositoryID, Host: "github.example", Owner: "example", Name: "repo"}
+	repo := demandrepair.Repository{GarmID: p.RepositoryGarmID, Host: "github.example", Owner: p.Owner, Name: p.Name}
 	git, err := demandrepair.NewCIHealthGitHub(src.URL, repo.Host, "test", func(context.Context, string) (string, error) {
 		return "fixture-token", nil
 	}, &tls.Config{RootCAs: roots}, []demandrepair.Repository{repo})
@@ -220,22 +297,22 @@ func observeFixtureDirJob(t *testing.T, store *admission.SQLiteStore, pin admiss
 		t.Fatal(err)
 	}
 	defer git.Close()
-	s, err := demandrepair.NewCIHealthSource(git, []demandrepair.CIRepository{{Repository: repo, GitHubID: 30}})
+	s, err := demandrepair.NewCIHealthSource(git, []demandrepair.CIRepository{{Repository: repo, GitHubID: p.GitHubID}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, err := store.ReadGuardedDirJobTarget(t.Context(), pin, 1)
+	target, err := store.ReadGuardedDirJobTarget(t.Context(), pin, generation)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("job target (gen %d): %v", generation, err)
 	}
 	exact, err := s.ReadExactJobCompletion(t.Context(), repo.GarmID, demandrepair.ExactJobCompletionQuery{
-		Job:      cihealth.JobKey{Attempt: cihealth.AttemptKey{Source: s.SourceID(), RepositoryID: 30, WorkflowID: 40, RunID: 50, Attempt: 2}, JobID: 60},
-		RunnerID: 123, RunnerName: "runner-original"})
+		Job:      cihealth.JobKey{Attempt: cihealth.AttemptKey{Source: s.SourceID(), RepositoryID: p.GitHubID, WorkflowID: p.WorkflowID, RunID: p.RunID, Attempt: p.Attempt}, JobID: p.JobID},
+		RunnerID: p.RunnerID, RunnerName: p.RunnerName})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("exact completion: %v", err)
 	}
 	for range 2 {
-		if err := store.RecordGuardedDirCompletion(t.Context(), pin, 1, target, s, exact); err != nil {
+		if err := store.RecordGuardedDirCompletion(t.Context(), pin, generation, target, s, exact); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -246,7 +323,7 @@ func observeFixtureDirJob(t *testing.T, store *admission.SQLiteStore, pin admiss
 func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*testing.T, *Client, *garmapi.DemandClient, func(context.Context, uint64, admission.BrokerGrantBatch) error)) {
 	t.Helper()
 	ctx := t.Context()
-	f := setupActiveTier1BackendFixture(t, nativeidentity.DirStorageBackend, true)
+	f := setupActiveTier1ThreeDirFixture(t)
 	srv, writerServer := startTestWriterServer(t, ctx, f, f.writer1TLS)
 	store := srv.Store()
 	client := func(trust *tls.Config) *Client {
@@ -257,16 +334,14 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 		t.Cleanup(c.Close)
 		return c
 	}
-	owner := &turnoverDirOwner{private: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))}
-	owner.writer.Store(client(f.dirOwnerTLS))
 	allocator, provider := client(f.allocatorTLS), client(f.gatewayTLS)
-	startStockProvider := func() (*httptest.Server, *gatewayrpc.Client, *gatewayrpc.Client) {
-		auth := []admission.StockProviderAuthority{f.authA, f.authB}
+	startStockProvider := func() (*httptest.Server, *gatewayrpc.Client, *gatewayrpc.Client, *gatewayrpc.Client) {
+		auth := []admission.StockProviderAuthority{f.authA, f.authB, f.authC}
 		bridge, err := NewGatewayStockBridge(provider, f.controllerID, auth)
 		if err != nil {
 			t.Fatal(err)
 		}
-		scopes := []gatewayrpc.StockScope{gatewayrpc.StockScope(auth[0]), gatewayrpc.StockScope(auth[1])}
+		scopes := []gatewayrpc.StockScope{gatewayrpc.StockScope(auth[0]), gatewayrpc.StockScope(auth[1]), gatewayrpc.StockScope(auth[2])}
 		handler, err := gatewayrpc.NewStandaloneActiveNativeStockHandler(bridge, scopes, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -286,14 +361,12 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 			t.Cleanup(c.Close)
 			return c
 		}
-		return server, stock(f.dirStockTLSA), stock(f.dirStockTLSB)
+		return server, stock(f.dirStockTLSA), stock(f.dirStockTLSB), stock(f.dirStockTLSC)
 	}
-	stockServer, stockA, stockB := startStockProvider()
+	stockServer, stockA, stockB, stockC := startStockProvider()
 	cfgA := f.lifecycleOwner.Connection
 	cfgA.StorageBackend = nativeidentity.DirStorageBackend
 	ownerLeaf := nativeidentity.Fingerprint(cfgA.TLS.Certificates[0].Certificate[0])
-	dispatchHandler := GuardedDirOwnerHandler(nil, owner, ownerLeaf)
-	f.dirOwnerDispatch.Store(&dispatchHandler)
 	dispatch, err := NewGuardedDirOwnerClient(cfgA.Endpoint, cfgA.OwnerServerLeaf, cfgA.TLS)
 	if err != nil {
 		t.Fatal(err)
@@ -307,10 +380,22 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfgC := f.dirOwnerC.Connection
+	cEpoch, err := nativeidentity.ObserveOwnerEpoch(ctx, cfgC)
+	if err != nil {
+		t.Fatal(err)
+	}
 	a, b := fixtureDirAllocation(f, aEpoch), fixtureDirAllocation(f, bEpoch)
 	a.Version, a.RequestKey = nativeidentity.DirStagedAllocationVersion, a.ID
 	b.Version, b.ID, b.RequestKey = nativeidentity.DirStagedAllocationVersion, strings.Repeat("b", 64), strings.Repeat("b", 64)
 	b.Host, b.RepositoryID, b.GARMPoolID = "host-b", f.repoB, f.poolB
+	c := fixtureDirAllocation(f, cEpoch)
+	c.Version, c.ID, c.RequestKey = nativeidentity.DirStagedAllocationVersion, strings.Repeat("c", 64), strings.Repeat("c", 64)
+	c.Host, c.RepositoryID, c.GARMPoolID = "host-c", f.repoC, f.poolC
+	owner := &turnoverDirOwner{private: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))}
+	owner.writer.Store(client(f.dirOwnerTLS))
+	dispatchHandler := GuardedDirOwnerHandler(nil, owner, ownerLeaf)
+	f.dirOwnerDispatch.Store(&dispatchHandler)
 	var allowStorage, competingHolder, diskPressure atomic.Bool
 	storageKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, 32))
 	makeCustody := func(a nativeidentity.DirAllocation) *dircustody.Client {
@@ -344,7 +429,7 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 				return
 			}
 			var in dircustody.RetainedReceiptRequest
-			if !allowStorage.Load() || competingHolder.Load() || a.Host != "host-a" || json.NewDecoder(r.Body).Decode(&in) != nil || in.Original.PreStart.Allocation != a {
+			if !allowStorage.Load() || competingHolder.Load() || json.NewDecoder(r.Body).Decode(&in) != nil || in.Original.PreStart.Allocation != a {
 				w.WriteHeader(409)
 				return
 			}
@@ -389,6 +474,15 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 		t.Fatal(err)
 	}
 	defer metadataB.Close()
+	sourceC := f.dirStockSource
+	sourceC.Pool = f.poolC
+	jitC := jit
+	jitC.PoolID, jitC.GitHubURL = f.poolC, "https://github.example/example/repo-c"
+	metadataC, err := stockjit.NewManaged(ctx, jitC, sourceC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer metadataC.Close()
 	ownerB := &turnoverDirOwner{private: owner.private, acknowledgeCreate: true, logError: func(err error) {
 		if err != nil {
 			t.Logf("B native fixture returned: %v", err)
@@ -402,19 +496,35 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	if err != nil {
 		t.Fatal(err)
 	}
-	custodyA, custodyB := makeCustody(a), makeCustody(b)
-	pinA, pinB := pins(a), pins(b)
+	ownerC := &turnoverDirOwner{private: owner.private, logError: func(err error) {
+		if err != nil {
+			t.Logf("C native fixture returned: %v", err)
+		}
+	}}
+	ownerC.writer.Store(client(f.dirOwnerTLSC))
+	leafC := nativeidentity.Fingerprint(cfgC.TLS.Certificates[0].Certificate[0])
+	handlerC := GuardedDirOwnerHandler(nil, ownerC, leafC)
+	f.dirOwnerDispatchC.Store(&handlerC)
+	dispatchC, err := NewGuardedDirOwnerClient(cfgC.Endpoint, cfgC.OwnerServerLeaf, cfgC.TLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	custodyA, custodyB, custodyC := makeCustody(a), makeCustody(b), makeCustody(c)
+	pinA, pinB, pinC := pins(a), pins(b), pins(c)
 	observe := func(source stockidentity.Configuration) func(context.Context, admission.StockProviderAuthority) (stockidentity.Observation, error) {
 		return func(ctx context.Context, _ admission.StockProviderAuthority) (stockidentity.Observation, error) {
 			return stockidentity.Observe(ctx, source)
 		}
 	}
 	signer := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{8}, 32))
+	_ = signer
 	entries := []GuardedDirWriterEnrollment{
 		{Route: pinA, Lease: custodyA, Reader: custodyA, OwnerEndpoint: cfgA.Endpoint, OwnerTLS: cfgA.TLS, Intake: owner, CreateSigner: signer,
 			Provider: &GuardedDirProviderEnrollment{Policy: f.lifecycleOwner.Policy, Metadata: metadata, Stock: f.dirStockSource, Owner: dispatch}, ObservePool: observe(f.dirStockSource)},
-		{Route: pinB, Lease: custodyB, Reader: custodyB, OwnerEndpoint: cfgB.Endpoint, OwnerTLS: cfgB.TLS, CreateSigner: signer, ObservePool: observe(sourceB),
+		{Route: pinB, Lease: custodyB, Reader: custodyB, OwnerEndpoint: cfgB.Endpoint, OwnerTLS: cfgB.TLS, CreateSigner: signer, ObservePool: observe(sourceB), Intake: ownerB,
 			Provider: &GuardedDirProviderEnrollment{Policy: f.dirOwnerB.Policy, Metadata: metadataB, Stock: sourceB, Owner: dispatchB}},
+		{Route: pinC, Lease: custodyC, Reader: custodyC, OwnerEndpoint: cfgC.Endpoint, OwnerTLS: cfgC.TLS, CreateSigner: signer, ObservePool: observe(sourceC), Intake: ownerC,
+			Provider: &GuardedDirProviderEnrollment{Policy: f.dirOwnerC.Policy, Metadata: metadataC, Stock: sourceC, Owner: dispatchC}},
 	}
 	if err := srv.AttachGuardedDirWriter(ctx, entries); err != nil {
 		t.Fatal(err)
@@ -435,7 +545,7 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	}
 	source := f.dirStockSource
 	demand, err := garmapi.NewManagedDemand(source.Endpoint, source.ManagedServerKeyPin, f.controllerID, source.TLS,
-		[]string{"stock"}, []string{f.repoA, f.repoB})
+		[]string{"stock"}, []string{f.repoA, f.repoB, f.repoC})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -494,7 +604,7 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	if resp, err := remove(); err == nil || resp.BlockedReason != gateway.NativeStockBlockedDirIntake || owner.retireWrites.Load() != 0 {
 		t.Fatalf("unassigned original was allowed to drain: %+v %v", resp, err)
 	}
-	observeFixtureDirJob(t, store, pinA)
+	observeFixtureDirJob(t, store, pinA, defaultFixtureJob(f), 1)
 	var held *gatewayrpc.NativeStockDeleteHold
 	deleteRequest := gatewayrpc.NativeStockDeletionRequest{Controller: f.controllerID, PoolID: f.poolA, Handle: recovered.Handle}
 	if _, err := stockA.DeleteNativeStockProvider(ctx, deleteRequest); !errors.As(err, &held) || held.Reason != gateway.NativeStockBlockedDirIntake {
@@ -526,7 +636,8 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	allocator, provider = client(f.allocatorTLS), client(f.gatewayTLS)
 	owner.writer.Store(client(f.dirOwnerTLS))
 	ownerB.writer.Store(client(f.dirOwnerTLSB))
-	_, stockA, stockB = startStockProvider()
+	ownerC.writer.Store(client(f.dirOwnerTLSC))
+	_, stockA, stockB, stockC = startStockProvider()
 	competingHolder.Store(true)
 	allowStorage.Store(true)
 	if resp, err := remove(); err == nil || resp.BlockedReason != gateway.NativeStockBlockedDirRetirement || owner.retireWrites.Load() != 1 {
@@ -568,5 +679,114 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	state, err = store.ReadBrokerGrantState(ctx)
 	if err != nil || state.Allocated.Global.Runners != 1 || state.Allocated.Pools[f.poolB].Runners != 1 {
 		t.Fatalf("shared slot was not charged once to B: %+v, %v", state.Allocated, err)
+	}
+
+	// Turn 2: B's original completes, retires, and releases the shared cap.
+	// Each turn drains through the exact same custody and intake boundaries as
+	// the first; repeated scaling is a sequence of one-shot lanes, never an
+	// unattended shared lane.
+	bJob := fixtureJobParams{RepositoryGarmID: f.repoB, GitHubID: 31, WorkflowID: 41, RunID: 51, Attempt: 2, JobID: 61, RunnerID: 456, RunnerName: "runner-successor", Owner: "example", Name: "repo-b"}
+	ownerB.wantRunnerID, ownerB.wantJobID, ownerB.wantAttempt = 456, 61, 2
+	observeFixtureDirJob(t, store, pinB, bJob, 1)
+	bDeleteOp, err := gatewayDeleteOperationID(f.authB, bInstance.ProviderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bRemove := func() (GatewayDeleteResponse, error) {
+		return provider.DeleteStockProviderWithReason(ctx, bDeleteOp, 1, bInstance.ProviderID, f.authB)
+	}
+	if resp, err := bRemove(); err == nil || resp.BlockedReason != gateway.NativeStockBlockedDirIntake || ownerB.retireWrites.Load() != 0 {
+		t.Fatalf("unassigned B original was allowed to drain: %+v %v", resp, err)
+	}
+	ownerB.closed.Store(true)
+	firstB, err := bRemove()
+	if err != nil || firstB.Receipt.Outcome != gateway.DeletionReleased || ownerB.retireWrites.Load() != 1 {
+		t.Fatalf("B release did not commit exactly once: %+v %v", firstB, err)
+	}
+	secondB, err := bRemove()
+	if err != nil || secondB.Receipt != firstB.Receipt {
+		t.Fatalf("repeat B DELETE changed the original result: %+v %v", secondB, err)
+	}
+	bStockDelete := gatewayrpc.NativeStockDeletionRequest{Controller: f.controllerID, PoolID: f.poolB, Handle: bInstance.ProviderID}
+	if _, err := stockB.DeleteNativeStockProvider(ctx, bStockDelete); err != nil {
+		t.Fatalf("stock DELETE lost B's committed release: %v", err)
+	}
+	state, err = store.ReadBrokerGrantState(ctx)
+	if err != nil || state.Allocated.Global.Runners != 0 || state.Allocated.Pools[f.poolB].Runners != 0 {
+		t.Fatalf("B release did not free the shared cap: %+v, %v", state.Allocated, err)
+	}
+
+	// Turn 3: a third successive allocation on host C against the same shared
+	// cap, with an interrupted stock CREATE whose registration stock then
+	// tries to remove: the removal holds on the charged dir intake, the exact
+	// original survives, and recovery returns it before any replacement can
+	// occupy the slot.
+	if _, err := issue(c, f.authC, f.dirHostBindingSeqC, "c-grant"); err != nil {
+		t.Fatalf("third allocation grant was not issued on the freed cap: %v", err)
+	}
+	f.dirStockThirdCreateVisible.Store(true)
+	bootC := boot
+	bootC.Name, bootC.PoolID, bootC.RepoURL = "runner-third", f.poolC, jitC.GitHubURL
+	opC := admission.Tier1GatewayCreateOperationID(f.authC, bootC.Name)
+	if _, err := provider.CreateStockProvider(ctx, opC, 1, bootC, f.authC); err == nil {
+		t.Fatal("missing C CREATE ACK was reported successful")
+	}
+	if ownerC.creates.Load() != 1 {
+		t.Fatalf("C interrupted CREATE ran %d times, want 1", ownerC.creates.Load())
+	}
+	recoveredC, err := provider.RecoverStockProviderCreate(ctx, 1, bootC, f.authC)
+	if err != nil || recoveredC.Handle == "" || ownerC.creates.Load() != 1 {
+		t.Fatalf("C recovery after interrupted CREATE failed: %v", err)
+	}
+	// Stock then tries to remove the recovered registration while the original
+	// is charged: the removal holds on the dir intake boundary, the exact
+	// original survives, and the read-back still returns it.
+	listC, err := stockC.ListNativeStockProvider(ctx, f.poolC)
+	if err != nil || len(listC) != 1 || listC[0].Name != bootC.Name || listC[0].ProviderID != recoveredC.Handle {
+		t.Fatalf("recovered C CREATE was not listed by stock: %v %+v", err, listC)
+	}
+	cStockDelete := gatewayrpc.NativeStockDeletionRequest{Controller: f.controllerID, PoolID: f.poolC, Handle: recoveredC.Handle}
+	var cHeld *gatewayrpc.NativeStockDeleteHold
+	if _, err := stockC.DeleteNativeStockProvider(ctx, cStockDelete); !errors.As(err, &cHeld) || cHeld.Reason != gateway.NativeStockBlockedDirIntake {
+		t.Fatalf("stock removal of the charged original did not hold: %v", err)
+	}
+	instC, err := stockC.CreateNativeStockProvider(ctx, bootC)
+	if err != nil || instC.Status != common.InstanceRunning || instC.ProviderID != recoveredC.Handle {
+		t.Fatalf("C original read-back failed: %+v %v", instC, err)
+	}
+	cJob := fixtureJobParams{RepositoryGarmID: f.repoC, GitHubID: 33, WorkflowID: 43, RunID: 53, Attempt: 2, JobID: 63, RunnerID: 789, RunnerName: "runner-third", Owner: "example", Name: "repo-c"}
+	ownerC.wantRunnerID, ownerC.wantJobID, ownerC.wantAttempt = 789, 63, 2
+	observeFixtureDirJob(t, store, pinC, cJob, 1)
+	cDeleteOp, err := gatewayDeleteOperationID(f.authC, instC.ProviderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cRemove := func() (GatewayDeleteResponse, error) {
+		return provider.DeleteStockProviderWithReason(ctx, cDeleteOp, 1, instC.ProviderID, f.authC)
+	}
+	if resp, err := cRemove(); err == nil || resp.BlockedReason != gateway.NativeStockBlockedDirIntake || ownerC.retireWrites.Load() != 0 {
+		t.Fatalf("unassigned C original was allowed to drain: %+v %v", resp, err)
+	}
+	ownerC.closed.Store(true)
+	firstC, err := cRemove()
+	if err != nil || firstC.Receipt.Outcome != gateway.DeletionReleased || ownerC.retireWrites.Load() != 1 {
+		t.Fatalf("C release did not commit exactly once: %+v %v", firstC, err)
+	}
+	secondC, err := cRemove()
+	if err != nil || secondC.Receipt != firstC.Receipt {
+		t.Fatalf("repeat C DELETE changed the original result: %+v %v", secondC, err)
+	}
+	if _, err := stockC.DeleteNativeStockProvider(ctx, cStockDelete); err != nil {
+		t.Fatalf("stock DELETE lost C's committed release: %v", err)
+	}
+	state, err = store.ReadBrokerGrantState(ctx)
+	if err != nil || state.Allocated.Global.Runners != 0 || state.Allocated.Pools[f.poolA].Runners != 0 || state.Allocated.Pools[f.poolB].Runners != 0 || state.Allocated.Pools[f.poolC].Runners != 0 {
+		t.Fatalf("three turnovers did not return the shared cap to zero: %+v, %v", state.Allocated, err)
+	}
+	if a.RequestKey == b.RequestKey || b.RequestKey == c.RequestKey || a.RequestKey == c.RequestKey {
+		t.Fatal("successive allocations reused a request key")
+	}
+	if owner.creates.Load() != 1 || ownerB.creates.Load() != 1 || ownerC.creates.Load() != 1 {
+		t.Fatalf("a lane ran a destructive create more than once: %d %d %d", owner.creates.Load(), ownerB.creates.Load(), ownerC.creates.Load())
 	}
 }

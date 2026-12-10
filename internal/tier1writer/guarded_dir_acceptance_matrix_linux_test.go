@@ -551,7 +551,7 @@ func TestGuardedDirAcceptanceMatrixExercisesRealFenceIntakeAndRollback(t *testin
 	if resp, err := provider.DeleteStockProviderWithReason(ctx, delOpA, 1, recA.Handle, f.authA); err == nil || resp.BlockedReason != gateway.NativeStockBlockedDirIntake || owner.retireWrites.Load() != 0 {
 		t.Fatalf("drain not held before job observation: %+v %v", resp, err)
 	}
-	observeFixtureDirJob(t, store, pinA)
+	observeFixtureDirJob(t, store, pinA, defaultFixtureJob(f), 1)
 	// Completion recorded, but intake authority still reports unsettled -> MUST stay held!
 	if resp, err := provider.DeleteStockProviderWithReason(ctx, delOpA, 1, recA.Handle, f.authA); err == nil || resp.BlockedReason != gateway.NativeStockBlockedDirIntake || owner.retireWrites.Load() != 0 {
 		t.Fatalf("completion without intake closure allowed retirement: %+v %v", resp, err)

@@ -116,8 +116,9 @@ type activeWriterFixture struct {
 	controllerID               string
 	poolA, repoA               string
 	poolB, repoB               string
+	poolC, repoC               string
 	groupID                    string
-	authA, authB               admission.StockProviderAuthority
+	authA, authB, authC        admission.StockProviderAuthority
 	execImg                    admission.ExecutionImage
 	hostBindingSeq             int64
 	pki                        *writerTestPKI
@@ -138,14 +139,20 @@ type activeWriterFixture struct {
 	dirImage                   protectedboot.ImageDescriptor
 	dirOwnerTLS                *tls.Config
 	dirStockTLSA, dirStockTLSB *tls.Config
+	dirStockTLSC               *tls.Config
 	dirStockCreatesVisible     atomic.Bool
 	dirStockOriginalRetired    atomic.Bool
 	dirStockNextCreateVisible  atomic.Bool
+	dirStockThirdCreateVisible atomic.Bool
 	dirOwnerDispatch           atomic.Pointer[http.Handler]
 	dirOwnerDispatchB          atomic.Pointer[http.Handler]
+	dirOwnerDispatchC          atomic.Pointer[http.Handler]
 	dirOwnerTLSB               *tls.Config
 	dirOwnerB                  jobobserver.Owner
+	dirOwnerTLSC               *tls.Config
+	dirOwnerC                  jobobserver.Owner
 	dirHostBindingSeqB         int64
+	dirHostBindingSeqC         int64
 }
 
 func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
@@ -157,10 +164,16 @@ func setupActiveTier1BackendFixture(t *testing.T, backend string, secondDir ...b
 	return setupActiveTier1FixtureWithBridge(t, backend, "bridge", len(secondDir) == 1 && secondDir[0])
 }
 
-func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, twoDir bool) *activeWriterFixture {
+func setupActiveTier1ThreeDirFixture(t *testing.T) *activeWriterFixture {
+	t.Helper()
+	return setupActiveTier1FixtureWithBridge(t, nativeidentity.DirStorageBackend, "bridge", true, true)
+}
+
+func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, twoDir bool, thirdDir ...bool) *activeWriterFixture {
 	t.Helper()
 	ctx := context.Background()
 	twoDir = backend == nativeidentity.DirStorageBackend && twoDir
+	threeDir := backend == nativeidentity.DirStorageBackend && twoDir && len(thirdDir) == 1 && thirdDir[0]
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -173,6 +186,8 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 		repoA:        "22222222-2222-4222-8222-222222222222",
 		poolB:        "66666666-6666-4666-8666-666666666666",
 		repoB:        "77777777-7777-4777-8777-777777777777",
+		poolC:        "aaaaaaa0-aaaa-4aaa-8aaa-aaaaaaaaaaac",
+		repoC:        "bbbbbbb0-bbbb-4bbb-8bbb-bbbbbbbbbbbc",
 		groupID:      "88888888-8888-4888-8888-888888888888",
 		pki:          newWriterTestPKI(t),
 	}
@@ -197,6 +212,10 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 	if twoDir {
 		cfg.Hosts["host-b"] = cfg.Hosts["host-a"]
 		cfg.Pools[f.poolB] = admission.Pool{Budget: budget, Hosts: []string{"host-b"}}
+	}
+	if threeDir {
+		cfg.Hosts["host-c"] = cfg.Hosts["host-a"]
+		cfg.Pools[f.poolC] = admission.Pool{Budget: budget, Hosts: []string{"host-c"}}
 	}
 	if err := admission.InitializeSQLite(f.dbPath, f.idPath, cfg); err != nil {
 		t.Fatal(err)
@@ -327,6 +346,8 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 	}
 	bindings := []admission.HostBinding{hb}
 	var descB nativeidentity.Descriptor
+	var descC nativeidentity.Descriptor
+	var observedC nativeidentity.Observation
 	var observedB nativeidentity.Observation
 	if twoDir {
 		b := policySpec
@@ -382,6 +403,61 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 		}
 		bindings = append(bindings, hostBindingB)
 	}
+	if threeDir {
+		c := policySpec
+		c.DomainID, c.Host, c.Pools = strings.Repeat("3", 64), "host-c", map[string]nativeapi.Pool{f.poolC: poolSpec}
+		policyC, err := nativeapi.NewGuardedDirPolicy(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		incarnationC, scopeC := strings.Repeat("4", 64), strings.Repeat("5", 64)
+		hostC, readC, authC := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if route := f.dirOwnerDispatchC.Load(); route != nil && strings.HasPrefix(r.URL.Path, "/v1/native/dir/") {
+				(*route).ServeHTTP(w, r)
+				return
+			}
+			w.Header().Set(nativeidentity.OwnerEpochHeader, incarnationC)
+			w.Header().Set(nativeidentity.OwnerEpochScopeHeader, scopeC)
+			switch r.URL.Path {
+			case nativeidentity.Path:
+				_ = json.NewEncoder(w).Encode(descC)
+			case nativeidentity.OwnerEpochPath:
+				_ = json.NewEncoder(w).Encode(nativeidentity.OwnerEpochRecord{Version: nativeidentity.OwnerEpochVersion,
+					DomainID: descC.DomainID, PolicyDigest: descC.PolicyDigest, OwnerClientLeaf: descC.OwnerClientLeaf, OwnerServerLeaf: descC.OwnerServerLeaf,
+					ScopeSHA256: scopeC, Incarnation: incarnationC, Challenge: r.Header.Get(nativeidentity.OwnerEpochChallengeHeader),
+					NativeServerKey: descC.NativeServerKey, NativeOrigin: descC.NativeOrigin, NativeScope: descC.NativeScope,
+					NativeServerName: descC.NativeServerName, NativeServerVersion: descC.NativeServerVersion})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		descC = nativeidentity.Descriptor{DomainID: c.DomainID, PolicyDigest: policyC.Digest(),
+			OwnerClientLeaf: nativeidentity.Fingerprint(authC.Certificates[0].Certificate[0]),
+			OwnerServerLeaf: nativeidentity.Fingerprint(hostC.TLS.Certificates[0].Certificate[0]),
+			NativeServerKey: strings.Repeat("6", 64), NativeOrigin: nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + c.DomainID)),
+			NativeScope:      nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + c.DomainID + "\x00default")),
+			NativeServerName: "tier1-host-c", NativeServerVersion: nativeidentity.DirIncusVersion}
+		f.dirOwnerTLSC = authC.Clone()
+		f.dirOwnerTLSC.RootCAs = f.pki.roots.Clone()
+		ownerCCA, err := x509.ParseCertificate(authC.Certificates[0].Certificate[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.writer1TLS.RootCAs.AddCert(ownerCCA)
+		f.dirOwnerC = jobobserver.Owner{Policy: policyC, Connection: nativeidentity.Configuration{Endpoint: hostC.URL, TLS: readC,
+			DomainID: c.DomainID, PolicyDigest: policyC.Digest(), OwnerClientLeaf: descC.OwnerClientLeaf, OwnerServerLeaf: descC.OwnerServerLeaf,
+			ExpectedOwnerEpoch: incarnationC, ExpectedOwnerScope: scopeC, StorageBackend: backend}}
+		observedC, err = nativeidentity.Observe(ctx, f.dirOwnerC.Connection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostBindingC, err := admission.ObservedNativeHostBinding("host-c", observedC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bindings = append(bindings, hostBindingC)
+	}
+
 	if err := store.BindHostIdentities(ctx, fence, bindings); err != nil {
 		t.Fatal(err)
 	}
@@ -402,6 +478,7 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 		DomainID: domain, PolicyDigest: policy.Digest(), OwnerClientLeaf: desc.OwnerClientLeaf, OwnerServerLeaf: desc.OwnerServerLeaf}}
 	hostObservations := []admission.HostObservation{{Host: "host-a", ObservedAt: time.Now(), Healthy: true, GarmComplete: true, IncusComplete: true, OperationsComplete: true, Bounded: true}}
 	domainBindingB := domainBinding.Sequence
+	domainBindingC := domainBinding.Sequence
 	if twoDir {
 		host, err := store.LookupHostBinding(ctx, "host-b")
 		if err != nil {
@@ -420,6 +497,24 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 		obs.Host = "host-b"
 		hostObservations = append(hostObservations, obs)
 	}
+	if threeDir {
+		hostCRec, err := store.LookupHostBinding(ctx, "host-c")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.dirHostBindingSeqC = hostCRec.Sequence
+		cb, err := store.EnrollNativeDomain(ctx, admission.NativeDomainSpec{Controller: f.controllerID, Host: "host-c", HostBindingSequence: hostCRec.Sequence,
+			DomainID: descC.DomainID, PolicyDigest: descC.PolicyDigest, OwnerClientLeaf: descC.OwnerClientLeaf, OwnerServerLeaf: descC.OwnerServerLeaf}, observedC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		domainBindingC = cb.Sequence
+		owners = append(owners, admission.Tier1OwnerIdentityPin{Host: "host-c", DomainBindingSequence: cb.Sequence, DomainID: descC.DomainID,
+			PolicyDigest: descC.PolicyDigest, OwnerClientLeaf: descC.OwnerClientLeaf, OwnerServerLeaf: descC.OwnerServerLeaf})
+		obsC := hostObservations[0]
+		obsC.Host = "host-c"
+		hostObservations = append(hostObservations, obsC)
+	}
 	if err := store.CompleteReconciliation(ctx, fence, admission.InventorySnapshot{Hosts: hostObservations}); err != nil {
 		t.Fatal(err)
 	}
@@ -436,6 +531,12 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 		"tags":   []map[string]string{{"name": "self-hosted"}, {"name": "linux"}, {"name": "x64"}, {"name": "repo-b"}},
 		"flavor": "small", "image": "prebuilt", "os_type": "linux", "os_arch": "amd64",
 	}
+	poolCJSON := map[string]any{
+		"id": f.poolC, "repo_id": f.repoC, "provider_name": "stock", "generation": 1, "enabled": true,
+		"max_runners": 2, "min_idle_runners": 0,
+		"tags":   []map[string]string{{"name": "self-hosted"}, {"name": "linux"}, {"name": "x64"}, {"name": "repo-c"}},
+		"flavor": "small", "image": "prebuilt", "os_type": "linux", "os_arch": "amd64",
+	}
 	stockSrv, stockTrust, _ := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(managedsource.SourceHeader, strings.Repeat("1", 64))
 		w.Header().Set(managedsource.ControllerHeader, f.controllerID)
@@ -445,7 +546,11 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
-			_ = json.NewEncoder(w).Encode([]map[string]any{poolAJSON, poolBJSON})
+			poolsJSON := []map[string]any{poolAJSON, poolBJSON}
+			if threeDir {
+				poolsJSON = append(poolsJSON, poolCJSON)
+			}
+			_ = json.NewEncoder(w).Encode(poolsJSON)
 		case "/api/v1/jobs":
 			if !twoDir {
 				w.WriteHeader(http.StatusNotFound)
@@ -471,6 +576,10 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 					rows = append(rows, map[string]any{"id": "44444444-4444-4444-8444-444444444444", "name": "runner-successor", "pool_id": f.poolB,
 						"provider_name": "stock", "agent_id": 456, "status": "creating", "runner_status": "pending"})
 				}
+				if threeDir && f.dirStockThirdCreateVisible.Load() {
+					rows = append(rows, map[string]any{"id": "55555555-5555-4555-8555-555555555555", "name": "runner-third", "pool_id": f.poolC,
+						"provider_name": "stock", "agent_id": 789, "status": "creating", "runner_status": "pending"})
+				}
 				_ = json.NewEncoder(w).Encode(rows)
 				return
 			}
@@ -479,9 +588,11 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 			_, _ = io.WriteString(w, `{"agentId":123,"agentName":"runner-original","gitHubUrl":"https://github.example/example/repo","ephemeral":true,"workFolder":"_work","disableUpdate":true}`)
 		case "/v1/managed/metadata/" + f.poolB + "/runner-successor/runner":
 			_, _ = io.WriteString(w, `{"agentId":456,"agentName":"runner-successor","gitHubUrl":"https://github.example/example/repo-b","ephemeral":true,"workFolder":"_work","disableUpdate":true}`)
-		case "/v1/managed/metadata/" + f.poolA + "/runner-original/credentials", "/v1/managed/metadata/" + f.poolB + "/runner-successor/credentials":
+		case "/v1/managed/metadata/" + f.poolC + "/runner-third/runner":
+			_, _ = io.WriteString(w, `{"agentId":789,"agentName":"runner-third","gitHubUrl":"https://github.example/example/repo-c","ephemeral":true,"workFolder":"_work","disableUpdate":true}`)
+		case "/v1/managed/metadata/" + f.poolA + "/runner-original/credentials", "/v1/managed/metadata/" + f.poolB + "/runner-successor/credentials", "/v1/managed/metadata/" + f.poolC + "/runner-third/credentials":
 			_, _ = io.WriteString(w, `{"scheme":"OAuth","secret":"credential-fixture"}`)
-		case "/v1/managed/metadata/" + f.poolA + "/runner-original/credentials_rsaparams", "/v1/managed/metadata/" + f.poolB + "/runner-successor/credentials_rsaparams":
+		case "/v1/managed/metadata/" + f.poolA + "/runner-original/credentials_rsaparams", "/v1/managed/metadata/" + f.poolB + "/runner-successor/credentials_rsaparams", "/v1/managed/metadata/" + f.poolC + "/runner-third/credentials_rsaparams":
 			_, _ = io.WriteString(w, `{"D":"private-rsa-fixture"}`)
 		case "/api/v1/pools/" + f.poolA:
 			if f.poolAClaimsSiblingRepo.Load() {
@@ -493,6 +604,12 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 			_ = json.NewEncoder(w).Encode(poolAJSON)
 		case "/api/v1/pools/" + f.poolB:
 			_ = json.NewEncoder(w).Encode(poolBJSON)
+		case "/api/v1/pools/" + f.poolC:
+			if !threeDir {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(poolCJSON)
 		default:
 			w.WriteHeader(404)
 		}
@@ -518,12 +635,33 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 	if err != nil {
 		t.Fatal(err)
 	}
+	obsC := obsB
+	if threeDir {
+		obsC, err = stockidentity.Observe(ctx, stockidentity.Configuration{
+			Endpoint: stockSrv.URL, Provider: "stock", Pool: f.poolC, TLS: stockTrust,
+			ManagedServerKeyPin: sourcePin, ManagedControllerID: f.controllerID,
+		})
+		if err != nil {
+			tr := &http.Transport{TLSClientConfig: stockTrust}
+			cl := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+			if resp, gerr := cl.Get(stockSrv.URL + "/api/v1/pools/" + f.poolC); gerr == nil {
+				b, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				t.Fatalf("obsC failed (%v); GET pools/%s -> %d %s", err, f.poolC, resp.StatusCode, string(b))
+			}
+			t.Fatal(err)
+		}
+	}
 
 	f.authA = admission.StockProviderAuthority{Controller: f.controllerID, PoolID: f.poolA, ProviderName: "stock", ClientFingerprint: strings.Repeat("5", 64)}
 	f.authB = admission.StockProviderAuthority{Controller: f.controllerID, PoolID: f.poolB, ProviderName: "stock", ClientFingerprint: strings.Repeat("6", 64)}
 	if twoDir {
 		f.dirStockTLSA, f.authA.ClientFingerprint = f.pki.mintTLS(t, "stock-a", true)
 		f.dirStockTLSB, f.authB.ClientFingerprint = f.pki.mintTLS(t, "stock-b", true)
+	}
+	if threeDir {
+		f.authC = admission.StockProviderAuthority{Controller: f.controllerID, PoolID: f.poolC, ProviderName: "stock", ClientFingerprint: strings.Repeat("7", 64)}
+		f.dirStockTLSC, f.authC.ClientFingerprint = f.pki.mintTLS(t, "stock-c", true)
 	}
 	if err := store.ProfileUpsert(ctx, "small", 1000, 1024, 4096); err != nil {
 		t.Fatal(err)
@@ -563,6 +701,18 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 			t.Fatal(err)
 		}
 		scopes = append(scopes, admission.Tier1ScopePin{GroupID: f.groupID, RepositoryID: f.repoB, PoolID: f.poolB, Host: hostB, Authority: f.authB, StorageBackend: backend})
+		if threeDir {
+			if _, err := store.RegisterBrokerPoolProfile(ctx, admission.BrokerPoolProfileRequest{
+				SourceIdentity: obsC.SourceIdentity(), SizeProfile: "small", Authority: f.authC, Execution: f.execImg,
+			}, obsC, map[int64]nativeapi.Policy{domainBindingC: f.dirOwnerC.Policy}); err != nil {
+				t.Fatal(err)
+			}
+			brokerPolicy.Repositories = append(brokerPolicy.Repositories, admission.BrokerRepositoryPolicy{
+				ID: f.repoC, Weight: 1, MaxRunners: 2, Pools: []admission.BrokerPoolPolicy{{ID: f.poolC, MaxRunners: 2}}})
+			brokerPolicy.Groups[0].Hosts = append(brokerPolicy.Groups[0].Hosts, "host-c")
+			brokerPolicy.Groups[0].Repositories = append(brokerPolicy.Groups[0].Repositories, f.repoC)
+			scopes = append(scopes, admission.Tier1ScopePin{GroupID: f.groupID, RepositoryID: f.repoC, PoolID: f.poolC, Host: "host-c", Authority: f.authC, StorageBackend: backend})
+		}
 	} else {
 		brokerPolicy.Repositories = brokerPolicy.Repositories[:1]
 		brokerPolicy.Groups[0].Repositories = []string{f.repoA}

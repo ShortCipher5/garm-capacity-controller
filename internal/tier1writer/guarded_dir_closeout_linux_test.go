@@ -397,7 +397,7 @@ func TestGuardedDirRolloutControlsAllowlistPauseAndDrain(t *testing.T) {
 		t.Fatal("new grant succeeded while paused")
 	}
 
-	observeFixtureDirJob(t, h.store, h.pinA)
+	observeFixtureDirJob(t, h.store, h.pinA, defaultFixtureJob(h.f), 1)
 	dirOwnerClientLeaf := nativeidentity.Fingerprint(h.f.dirOwnerTLS.Certificates[0].Certificate[0])
 	target, err := h.store.ReadActiveGuardedDirDrainTarget(ctx, h.pinA, 1, dirOwnerClientLeaf)
 	if err != nil {
@@ -443,7 +443,7 @@ func TestGuardedDirTwoRepoNegativeQueuedUntilValidRetirementProof(t *testing.T) 
 
 	// 2. Repo A completes work & closes intake, BUT storage retirement is NOT yet
 	//    proven (busy/unretired storage)!
-	observeFixtureDirJob(t, h.store, h.pinA)
+	observeFixtureDirJob(t, h.store, h.pinA, defaultFixtureJob(h.f), 1)
 	dirOwnerClientLeaf := nativeidentity.Fingerprint(h.f.dirOwnerTLS.Certificates[0].Certificate[0])
 	target, err := h.store.ReadActiveGuardedDirDrainTarget(ctx, h.pinA, 1, dirOwnerClientLeaf)
 	if err != nil {
@@ -613,7 +613,7 @@ func TestGuardedDirPolicyPinsRequiredForAttachRetainedReleaseAndReceiptVerificat
 		t.Fatalf("pinned repo A grant failed: %v", err)
 	}
 	handleA := h.startRepoA(t)
-	observeFixtureDirJob(t, h.store, h.pinA)
+	observeFixtureDirJob(t, h.store, h.pinA, defaultFixtureJob(h.f), 1)
 	dirOwnerClientLeaf := nativeidentity.Fingerprint(h.f.dirOwnerTLS.Certificates[0].Certificate[0])
 	target, err := h.store.ReadActiveGuardedDirDrainTarget(ctx, h.pinA, 1, dirOwnerClientLeaf)
 	if err != nil {

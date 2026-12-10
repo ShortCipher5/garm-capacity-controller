@@ -771,7 +771,7 @@ func verifyInstalledStockOriginalRelease(t *testing.T, env *installedPathFixture
 	ctx := t.Context()
 	// 2. Drive real v2.338.2 runner traffic over TLS CONNECT using ONLY the delivered CA PEM & ProxyURL!
 	driveV23382JobOverDeliveredMediation(t, deliveredMed, env.proxySrv.Listener.Addr().String())
-	observeFixtureDirJob(t, env.store, env.pinA)
+	observeFixtureDirJob(t, env.store, env.pinA, defaultFixtureJob(env.f), 1)
 
 	// 3. Settle real broker with continuous egress witness over pinned mTLS!
 	dirOwnerClientLeaf := nativeidentity.Fingerprint(env.f.dirOwnerTLS.Certificates[0].Certificate[0])
@@ -1031,7 +1031,7 @@ func TestGuardedDirInstalledHealthySnapshotsHoldInvalidContinuity(t *testing.T) 
 
 			// 2. Job runs and completes over mediated proxy.
 			driveV23382JobOverDeliveredMediation(t, deliveredMed, env.proxySrv.Listener.Addr().String())
-			observeFixtureDirJob(t, env.store, env.pinA)
+			observeFixtureDirJob(t, env.store, env.pinA, defaultFixtureJob(env.f), 1)
 
 			// The sampled rules still look healthy while the independent reply
 			// proves less than the required interval.
