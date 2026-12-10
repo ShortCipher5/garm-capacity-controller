@@ -613,6 +613,27 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	if resp, err := remove(); err == nil || resp.BlockedReason != gateway.NativeStockBlockedDirIntake || owner.retireWrites.Load() != 0 {
 		t.Fatalf("job completion implied intake closure: %+v %v", resp, err)
 	}
+	// #913: the upstream stock row then disappears (removed upstream, outside
+	// the writer). A DELETE refusal while the row still exists does not cover
+	// this case: the already-disappeared row must not free the original
+	// charge. The normal provider still returns the exact intake hold, the
+	// ledger retains the original and its single charge, no retirement runs,
+	// and repository B remains blocked.
+	f.dirStockRowRemoved.Store(true)
+	if resp, err := remove(); err == nil || resp.BlockedReason != gateway.NativeStockBlockedDirIntake || owner.retireWrites.Load() != 0 {
+		t.Fatalf("disappeared stock row weakened the intake hold: %+v %v", resp, err)
+	}
+	if _, err := provider.GetStockProvider(ctx, recovered.Handle, f.authA); err != nil {
+		t.Fatalf("disappeared stock row freed or lost the charged original: %v", err)
+	}
+	midState, err := store.ReadBrokerGrantState(ctx)
+	if err != nil || midState.Allocated.Global.Runners != 1 || midState.Allocated.Pools[f.poolA].Runners != 1 {
+		t.Fatalf("ledger lost the original charge after stock row removal: %+v %v", midState.Allocated, err)
+	}
+	if _, err := issue(b, f.authB, f.dirHostBindingSeqB, "b-row-removed"); err == nil {
+		t.Fatal("disappeared stock row freed the shared slot for repo B")
+	}
+	f.dirStockRowRemoved.Store(false)
 	owner.closed.Store(true)
 	if resp, err := remove(); err == nil || resp.BlockedReason != gateway.NativeStockBlockedDirRetirement || owner.retireWrites.Load() != 1 {
 		t.Fatalf("missing storage proof did not hold the slot: %+v %v", resp, err)

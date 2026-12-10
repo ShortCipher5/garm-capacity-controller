@@ -144,6 +144,7 @@ type activeWriterFixture struct {
 	dirStockOriginalRetired    atomic.Bool
 	dirStockNextCreateVisible  atomic.Bool
 	dirStockThirdCreateVisible atomic.Bool
+	dirStockRowRemoved         atomic.Bool
 	dirOwnerDispatch           atomic.Pointer[http.Handler]
 	dirOwnerDispatchB          atomic.Pointer[http.Handler]
 	dirOwnerDispatchC          atomic.Pointer[http.Handler]
@@ -568,7 +569,7 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 		case "/api/v1/instances":
 			if backend == nativeidentity.DirStorageBackend {
 				rows := []map[string]any{}
-				if !twoDir || f.dirStockCreatesVisible.Load() && !f.dirStockOriginalRetired.Load() {
+				if !f.dirStockRowRemoved.Load() && (!twoDir || f.dirStockCreatesVisible.Load() && !f.dirStockOriginalRetired.Load()) {
 					rows = append(rows, map[string]any{"id": "33333333-3333-4333-8333-333333333333",
 						"name": "runner-original", "pool_id": f.poolA, "provider_name": "stock", "agent_id": 123, "status": "creating", "runner_status": "pending"})
 				}
