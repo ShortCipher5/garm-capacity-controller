@@ -811,6 +811,7 @@ func (r *renderer) render() {
 		h.files["acceptance"] = r.renderAcceptance(h)
 	}
 
+	r.renderLaneProvisioner()
 	r.renderWriter()
 	r.renderWriterOperator()
 	r.renderManifest(onboardingPaths)
@@ -869,6 +870,121 @@ func (r *renderer) renderAcceptance(h *hostFixture) string {
 	path := filepath.Join(r.out, "hosts", h.name, "dir-acceptance.json")
 	writePrivateFile(path, append(recRaw, '\n'))
 	return path
+}
+
+// renderLaneProvisioner writes the default-off unattended-replenishment
+// daemon config for the disposable example, including the demand_garm
+// demand source with the GitHub workflow-definition lookup wired. Values
+// are synthetic fixtures; installed deployments replace endpoints, token
+// files and TLS material through the same rendering boundary.
+func (r *renderer) renderLaneProvisioner() {
+	hosts := []any{}
+	for _, name := range r.order {
+		h := r.hosts[name]
+		hosts = append(hosts, map[string]any{
+			"host":                    h.name,
+			"lease_endpoint":          "https://127.0.0.1:1001",
+			"lease_server_key_sha256": strings.Repeat("5", 64),
+			"owner_endpoint":          "https://127.0.0.1:2001",
+			"owner_public_key_hex":    h.values["<64-HEX-HOST-A-OWNER-ED25519-PUB>"],
+			"storage_public_key_hex":  h.values["<64-HEX-HOST-A-STORAGE-ED25519-PUB>"],
+			"policy_generation":       1,
+			"exclusion_policy_sha256": strings.Repeat("c", 64),
+			"free_floor_bytes":        1 << 20,
+			"onboarded_marker":        "/etc/garm-dir-lane/onboarded-" + h.name,
+			"allocation": map[string]any{
+				"allocation_id":        strings.Repeat("0", 64),
+				"controller":           "disposable-controller",
+				"repository_id":        h.repoUUID,
+				"group_id":             r.groupUUID,
+				"host":                 h.name,
+				"garm_pool_id":         h.poolUUID,
+				"native_project":       "default",
+				"native_pool":          "guarded-dir-pool",
+				"native_server_key":    strings.Repeat("d", 64),
+				"native_origin":        strings.Repeat("e", 64),
+				"native_scope":         strings.Repeat("f", 64),
+				"domain_id":            strings.Repeat("1", 64),
+				"policy_digest":        strings.Repeat("2", 64),
+				"owner_incarnation":    strings.Repeat("3", 64),
+				"owner_scope_sha256":   strings.Repeat("4", 64),
+				"backing_directory":    "/var/lib/garm-dir-lane/backing",
+				"backing_file_name":    "alloc.img",
+				"source_directory":     "/var/lib/garm-dir-lane/mounts/source",
+				"allocated_bytes":      1 << 20,
+				"mkfs_path":            "/usr/sbin/mkfs.ext4",
+				"mkfs_sha256":          strings.Repeat("6", 64),
+				"loop_reservation_dir": "/var/lib/garm-dir-lane/locks",
+				"reservation_dir":      "/var/lib/garm-dir-lane/reservation",
+			},
+		})
+	}
+	repos := []any{}
+	for _, name := range r.order {
+		h := r.hosts[name]
+		repos = append(repos, map[string]any{
+			"garm_id": h.repoUUID,
+			"owner":   "disposable",
+			"name":    "repo-" + h.suffix,
+		})
+	}
+	doc := map[string]any{
+		"enable_lane_provisioner": false,
+		"commissioned_marker":     "/etc/garm-dir-lane/commissioned",
+		"lane_root":               "/var/lib/garm-dir-lane/journal",
+		"max_attempts":            3,
+		"demand_garm": map[string]any{
+			"group_id": r.groupUUID,
+			"github": map[string]any{
+				"endpoint":   "https://api.github.example",
+				"authority":  "github.example",
+				"reference":  "disposable",
+				"token_file": "/etc/garm-dir-lane/github-token",
+				"tls": map[string]any{
+					"ca": "/etc/garm-dir-lane/github-ca.pem", "certificate": "/etc/garm-dir-lane/github-cert.pem", "key": "/etc/garm-dir-lane/github-key.pem",
+				},
+				"repositories": repos,
+			},
+		},
+		"writer": map[string]any{
+			"endpoint":                "https://127.0.0.1:8443",
+			"server_leaf_fingerprint": strings.Repeat("9", 64),
+			"tls": map[string]any{
+				"ca": "/etc/garm-dir-lane/writer-ca.pem", "certificate": "/etc/garm-dir-lane/writer-cert.pem", "key": "/etc/garm-dir-lane/writer-key.pem",
+			},
+		},
+		"lane": map[string]any{
+			"controller":           "disposable-controller",
+			"allowed_repositories": map[string]any{r.groupUUID: repoNumerics(r)},
+			"allowed_workflows":    map[string]any{r.groupUUID: []any{400001}},
+			"repository_ids":       repoIDMap(r),
+			"hosts":                hosts,
+			"pause_file":           "/etc/garm-dir-lane/pause",
+			"drain_file":           "/etc/garm-dir-lane/drain",
+		},
+	}
+	raw, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		fatal(err)
+	}
+	writePrivateFile(filepath.Join(r.out, "lane-provisioner.json"), append(raw, '\n'))
+}
+
+func repoNumerics(r *renderer) []any {
+	out := []any{}
+	for _, name := range r.order {
+		out = append(out, r.hosts[name].repoNumericID)
+	}
+	return out
+}
+
+func repoIDMap(r *renderer) map[string]any {
+	out := map[string]any{}
+	for _, name := range r.order {
+		h := r.hosts[name]
+		out[fmt.Sprintf("%d", h.repoNumericID)] = h.repoUUID
+	}
+	return out
 }
 
 func (r *renderer) renderWriter() {

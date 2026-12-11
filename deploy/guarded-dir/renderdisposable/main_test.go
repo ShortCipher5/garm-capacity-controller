@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -354,3 +355,66 @@ func TestWriterRoutePinsMatchGuardedDirRouteDecoder(t *testing.T) {
 var _ = securefiles.TLSFiles{}
 var _ = writeranchor.Head{}
 var _ = errors.Is
+
+func TestRenderedLaneProvisionerConfigCarriesGarmDemandAndGitHubLookup(t *testing.T) {
+	base, _ := renderForTest(t)
+	raw, err := os.ReadFile(filepath.Join(base, "lane-provisioner.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Enable bool `json:"enable_lane_provisioner"`
+		Demand *struct {
+			GroupID string `json:"group_id"`
+			GitHub  *struct {
+				Endpoint     string `json:"endpoint"`
+				TokenFile    string `json:"token_file"`
+				Repositories []struct {
+					GarmID string `json:"garm_id"`
+					Owner  string `json:"owner"`
+					Name   string `json:"name"`
+				} `json:"repositories"`
+			} `json:"github"`
+		} `json:"demand_garm"`
+		Lane struct {
+			Controller          string             `json:"controller"`
+			AllowedRepositories map[string][]int64 `json:"allowed_repositories"`
+			RepositoryIDs       map[string]string  `json:"repository_ids"`
+			Hosts               []struct {
+				Host            string `json:"host"`
+				OnboardedMarker string `json:"onboarded_marker"`
+				Allocation      struct {
+					GroupID string `json:"group_id"`
+					Host    string `json:"host"`
+				} `json:"allocation"`
+			} `json:"hosts"`
+		} `json:"lane"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("lane provisioner config does not decode: %v", err)
+	}
+	if doc.Enable {
+		t.Fatal("rendered config must stay default-off")
+	}
+	if doc.Demand == nil || doc.Demand.GroupID == "" || doc.Demand.GitHub == nil ||
+		doc.Demand.GitHub.TokenFile == "" || len(doc.Demand.GitHub.Repositories) != 2 {
+		t.Fatalf("demand_garm.github lookup not wired: %+v", doc.Demand)
+	}
+	for group, repos := range doc.Lane.AllowedRepositories {
+		if group != doc.Demand.GroupID || len(repos) != 2 {
+			t.Fatalf("allowed_repositories mismatch for group %s: %v", group, repos)
+		}
+		for _, numeric := range repos {
+			if doc.Lane.RepositoryIDs[itoa(numeric)] == "" {
+				t.Fatalf("repository %d missing from repository_ids", numeric)
+			}
+		}
+	}
+	for _, h := range doc.Lane.Hosts {
+		if h.Allocation.GroupID != doc.Demand.GroupID || h.Allocation.Host != h.Host || h.OnboardedMarker == "" {
+			t.Fatalf("host wiring mismatch: %+v", h)
+		}
+	}
+}
+
+func itoa(v int64) string { return fmt.Sprintf("%d", v) }
