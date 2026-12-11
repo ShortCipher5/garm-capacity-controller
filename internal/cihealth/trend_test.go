@@ -60,7 +60,7 @@ func TestTrendSuccessfulWallAndResultCountsSeparateRetries(t *testing.T) {
 		Initial: TrendBucket{
 			Observed: 30, UnknownPhase: 1, Queued: 1, Running: 1, Skipped: 1,
 			Results:            TrendResultCounts{Success: 21, Failure: 1, Canceled: 1, TimedOut: 1, OtherTerminal: 1, Unknown: 1},
-			SuccessWallMissing: 1, SuccessWall: &TrendDurations{Samples: 20, Mean: 10, P95: 19},
+			SuccessWallMissing: 1, SuccessWall: &TrendDurations{Samples: 20, Mean: 10, P50: 10, P95: 19},
 		},
 		Retried: TrendBucket{Observed: 1, Results: TrendResultCounts{Success: 1}, SuccessWall: &TrendDurations{Samples: 1}},
 	}
@@ -100,7 +100,7 @@ func TestTrendMeanNeverOverflowsAndAttemptLimitIsExact(t *testing.T) {
 		in.Attempts = append(in.Attempts, trendAttemptFixture(int64(i), 1, d))
 	}
 	got, err := SummarizeTrend(in)
-	if err != nil || got.Initial.SuccessWall == nil || *got.Initial.SuccessWall != (TrendDurations{Samples: MaxTrendAttempts, Mean: math.MaxInt64 - 1, P95: math.MaxInt64}) {
+	if err != nil || got.Initial.SuccessWall == nil || *got.Initial.SuccessWall != (TrendDurations{Samples: MaxTrendAttempts, Mean: math.MaxInt64 - 1, P50: math.MaxInt64, P95: math.MaxInt64}) {
 		t.Fatalf("large exact mean or p95 incorrect: %+v, %v", got, err)
 	}
 	in.Attempts = append(in.Attempts, trendAttemptFixture(MaxTrendAttempts+1, 1, 1))

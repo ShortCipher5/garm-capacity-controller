@@ -48,6 +48,7 @@ type CIHealthSnapshot struct {
 	generation *ciHealthGeneration
 	body       []byte
 	history    ciHistoryResponse
+	recorded   ciUsageResponse
 	usage      ciUsageResponse
 	jobLinks   map[string]ciJobLinkTarget
 	runLinks   map[string]ciRunLinkTarget
@@ -167,6 +168,7 @@ func (s *CIHealthSnapshot) commitTiming(at time.Time, lease *ciHealthGeneration,
 	}
 	s.latest, s.body, s.generation = at, wire, &ciHealthGeneration{}
 	s.history = ciHistoryResponse{}
+	s.recorded = ciUsageResponse{}
 	s.usage = ciUsageResponse{}
 	s.workflows, s.jobLinks, s.runLinks = workflows, jobLinks, runLinks
 	return nil
@@ -216,8 +218,9 @@ func (s *CIHealthSnapshot) Stop() {
 func (s *CIHealthSnapshot) fenceLocked() {
 	s.body, s.generation = nil, &ciHealthGeneration{}
 	s.history = ciHistoryResponse{}
+	s.recorded = ciUsageResponse{}
 	s.usage = ciUsageResponse{}
-	s.workflows, s.jobLinks = nil, nil
+	s.workflows, s.jobLinks, s.runLinks = nil, nil, nil
 	if s.checked.After(s.latest) {
 		s.latest = s.checked
 	}
@@ -233,7 +236,13 @@ func (s *CIHealthSnapshot) timingResponse(leasedUsage, leasedRetainedUsage bool)
 		s.body = nil
 		s.history = ciHistoryResponse{}
 		s.usage = ciUsageResponse{}
-		s.workflows, s.jobLinks = nil, nil
+		s.workflows, s.jobLinks, s.runLinks = nil, nil, nil
+	}
+	if s.recorded.body != nil {
+		if len(s.body) > 0 && now.Before(s.recorded.expires) && s.recorded.current() {
+			return s.recorded.body
+		}
+		s.recorded = ciUsageResponse{}
 	}
 	if leasedUsage && s.usage.current != nil && (!now.Before(s.usage.expires) || !s.usage.current()) {
 		s.usage = ciUsageResponse{}

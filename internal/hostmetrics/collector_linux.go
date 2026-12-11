@@ -31,6 +31,8 @@ const (
 	// sweeps excluded and native disk reports included. Its disk totals
 	// cannot establish backing-store pressure.
 	GuestStateSourceV2 = "guest-state-v2"
+	// Retention is the age of the guest history kept by the collector.
+	Retention = 7 * 24 * time.Hour
 
 	defaultSweepTimeout = 20 * time.Second
 	minSweepElapsed     = time.Millisecond
@@ -47,6 +49,10 @@ type Source interface {
 // *admission.SQLiteStore.
 type Recorder interface {
 	RecordUsageSample(ctx context.Context, host string, at time.Time, cpuUsedMillis, ramUsedMiB, diskUsedMiB int64, source string) error
+}
+
+type historyPruner interface {
+	PruneUsageSamples(context.Context, time.Time) (bool, error)
 }
 
 type Options struct {
@@ -159,6 +165,8 @@ func (c *Collector) Run(ctx context.Context) {
 }
 
 func (c *Collector) runTicks(ctx context.Context, ticks <-chan time.Time) {
+	pruner, _ := c.recorder.(historyPruner)
+	var nextPrune time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -170,6 +178,21 @@ func (c *Collector) runTicks(ctx context.Context, ticks <-chan time.Time) {
 			// A tick only wakes the poll. The scheduled time can be old by
 			// the time the previous sweep finishes.
 			c.collectWithClock(ctx, c.now)
+			if pruner == nil || ctx.Err() != nil {
+				continue
+			}
+			now := c.now()
+			if !now.Before(nextPrune) {
+				pruneCtx, cancel := context.WithTimeout(ctx, c.timeout)
+				more, err := pruner.PruneUsageSamples(pruneCtx, now.Add(-Retention))
+				cancel()
+				if err != nil && ctx.Err() == nil {
+					c.log("usage history maintenance unavailable")
+				}
+				if !more {
+					nextPrune = now.Add(time.Hour)
+				}
+			}
 		}
 	}
 }

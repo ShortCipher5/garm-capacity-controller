@@ -132,3 +132,91 @@ python3 qualification/guardeddir/run_acceptance.py \
     --output-dir /var/backups/garm-dir-rollback
   ```
   This pauses new admissions immediately (`capacity-tier1-writer pause`) while preserving all existing charges, allowing in-flight originals to safely drain, settle, retire storage, and release exactly once, and never copying a live SQLite WAL `.db` file directly.
+
+## Fleet console and disposable upgrade
+
+Use an immutable checkout of the reviewed candidate. Record the full commit with
+`git rev-parse HEAD`, the writer generation, activation lineage, kernel, Incus
+and GARM versions and SHA-256 of each built binary. Keep both hosts and both
+repositories disposable. Use dedicated repo pools and numeric workflow
+allowlists. Bring independently commissioned custody, owner, fence, broker
+and monitor identities through their original enrollment paths.
+
+1. Build the React assets using Node 22.12+ in `web/` with `npm ci`
+   and `npm run build`. Install the contents of `dist/` as read-only files.
+   Build `capacity-tier1-writer`, `capacity-dir-lane-provisioner` and the
+   other guarded binaries from the same revision. Use the API and safe setup
+   sequence above to inspect a prepared host, verify the connector, enroll
+   disabled, then review its capacity before commissioning.
+2. Use the existing Add Server and stock registration handoffs. Verify each
+   original receipt and numeric repository before assigning the two pools.
+   Create the shared group and size profiles before activating its scopes.
+   The active settings editor accepts changes within the commissioned routes.
+   A revised profile leaves an existing immutable pool recipe at its captured
+   revision until an independently reviewed mapping is enrolled.
+3. For the fleet view, add `fleet_dashboard` to the writer service config
+   and pass `--allow-fleet-dashboard` in addition to its already approved
+   serve options. Run one canonical writer. The dashboard reads that writer's
+   ledger. The following paths are illustrative.
+
+   ```json
+   {
+     "fleet_dashboard": {
+       "listener": {
+         "listen": "127.0.0.1:9044",
+         "token_file": "/etc/garm-tier1-writer/fleet-read",
+         "assets": "/usr/share/garm-capacity/web",
+         "tls": {
+           "ca": "/etc/garm-tier1-writer/fleet-ca.pem",
+           "certificate": "/etc/garm-tier1-writer/fleet.pem",
+           "key": "/etc/garm-tier1-writer/fleet.key"
+         }
+       },
+       "write_token_file": "/etc/garm-tier1-writer/fleet-write"
+     }
+   }
+   ```
+
+   Use secure owner-only credential files. Each bearer token contains 32 random
+   bytes encoded as 64 lowercase hexadecimal characters. Use distinct fleet
+   read, fleet write and job-dashboard tokens. Omit `write_token_file` for a
+   read-only console. Access the loopback listener through the operator's
+   private channel and verify its TLS identity. For edits, the operator's
+   browser must present the already enrolled operator client certificate
+   during TLS negotiation. The UI requests the separate write token for
+   each change. A stale writer generation holds publication and writes.
+4. Review the ledger overview, host observations, group limits, runner-size
+   mappings and workflow coverage. A fresh snapshot alone does not qualify
+   host effects. Verify the readiness manifest and both host identities using
+   the installed procedure above. For unattended acceptance start with no
+   ready allocation on either host. Queue A, B, A across the two repos at
+   cap one. For each job retain its numeric job/run/attempt, original stock
+   runner, profile revision, physical host, generation, reservation, start,
+   intake closure, storage retirement, unique release and the next admission.
+   Check the ordering and absence of a second physical create. Repeat with
+   simultaneous differently sized jobs and a multi-slot ceiling. Exercise a
+   stopped host, pause/drain, writer and provisioner restart, lost ACK and a
+   withheld retirement receipt. The existing pilot outcome verifier covers
+   the original two-host evidence; retain the extra third-job and mixed-size
+   evidence for independent review.
+5. For an upgrade, pause new admissions and stop the lane pollers. Let active
+   jobs settle and inspect held reservations, original receipts and writer
+   operation IDs. Record existing binary digests, configs, scope hashes and
+   lineage. Verify clean shutdown and preserve all separately journaled host
+   custody and authority history. Take a consistent SQLite snapshot using
+   the supported backup procedure for the exact schema. Keep copies outside
+   the live writer and host restore domains. Test read-only recovery on a new
+   disposable path. Never overwrite the live database with an archive.
+6. Stage binaries and UI assets together, check configuration and start
+   observation first. Confirm the same activation, original charges, scoped
+   repo/pool bindings, identity and receipts before resuming. On failed
+   checks return to pause, preserve the new evidence, and follow the
+   rollback script and writer fencing procedure. Reverting binary files
+   requires schema and journal compatibility. If compatibility or
+   post-backup history is uncertain, keep the original writer fenced and
+   the capacity charged. A disposable restore is not approval to activate
+   a historical ledger.
+
+[Writer migration and fencing](../../docs/tier1-production-writer.md) ·
+[SQLite backup and restore](../../docs/backup-restore.md) ·
+[Unattended lane configuration](../../docs/unattended-replenishment-916.md)

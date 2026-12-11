@@ -8,7 +8,7 @@ export const test = base.extend({
   launchOptions: [
     async ({}, use) => {
       const spki = (
-        await readFile(new URL("../.admin-test-spki", import.meta.url), "utf8")
+        await readFile(process.env.GARM_E2E_SPKI_FILE || new URL("../.admin-test-spki", import.meta.url), "utf8")
       ).trim();
       if (!/^[A-Za-z0-9+/]{43}=$/.test(spki)) {
         throw new Error(

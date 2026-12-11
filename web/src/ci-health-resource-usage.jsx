@@ -40,6 +40,11 @@ export function ResourceUsage({usage, retained = false}) {
       </span>
       {retained && usage.as_of && <div>Evidence observed <time dateTime={usage.as_of}>{usage.as_of}</time></div>}
       {measured && <dl className="ci-health-facts">
+        {measured.placement && <>
+          <div><dt>Execution server</dt><dd>{measured.placement.server}</dd></div>
+          <div><dt>Runner profile</dt><dd>{measured.placement.profile} · revision {measured.placement.revision}</dd></div>
+          <div><dt>Runner registration</dt><dd>{measured.placement.runner_id}</dd></div>
+        </>}
         <div><dt>Samples</dt><dd>{measured.samples}</dd></div>
         {measured.cpu && <div><dt>CPU</dt><dd>average {measured.cpu.average_millicpu} mCPU, interval peak {measured.cpu.peak_interval_millicpu} mCPU over {ciUsageCoverage(measured.cpu.covered_ns, measured.window_ns)} of the job window{measured.cpu.complete ? "" : " (partial coverage)"}</dd></div>}
         {measured.ram && <div><dt>RAM</dt><dd>time-weighted mean {measured.ram.mean_bytes !== undefined ? <>{ciByteText(measured.ram.mean_bytes)} over {ciUsageCoverage(measured.ram.covered_ns, measured.window_ns)} of the job window</> : "unknown"}, sampled peak {measured.ram.sample_peak_bytes !== undefined ? ciByteText(measured.ram.sample_peak_bytes) : "unknown"}</dd></div>}

@@ -389,3 +389,40 @@ func TestDiscoveryTotalsAuditPreventsDraftRemoval(t *testing.T) {
 		t.Fatalf("lost retained detection history: %v", err)
 	}
 }
+
+func TestOriginalPolicyReceiptSurvivesRestartAndCannotBeReused(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "ledger.db")
+	store, err := OpenSQLite(path, fixture(time.Now()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := sqliteSnapshot(t, store)
+	change := PolicyChange{RequestID: "00000000-0000-4000-8000-000000000007", Revision: PolicyRevision(before.Config), Action: "host_mode", Target: "a", Mode: "draining", Reason: "maintenance"}
+	if err := store.ApplyAdminPolicyChange(ctx, change, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenSQLite(path, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	receipt, err := store.ReadPolicyChangeReceipt(ctx, change.RequestID)
+	if err != nil || receipt.Change != change || receipt.ResultRevision != PolicyRevision(sqliteSnapshot(t, store).Config) {
+		t.Fatalf("original receipt lost: %+v %v", receipt, err)
+	}
+	// Even with a new reviewed revision, reusing the first ID cannot apply a
+	// different change. Its effects and all audit writes roll back together.
+	conflict := change
+	conflict.Revision = receipt.ResultRevision
+	conflict.Mode = "disabled"
+	if err := store.ApplyAdminPolicyChange(ctx, conflict, false); !errors.Is(err, ErrPolicyConflict) {
+		t.Fatalf("request id reused: %v", err)
+	}
+	if got := sqliteSnapshot(t, store).Config.Hosts["a"].Mode; got != "draining" {
+		t.Fatalf("conflicting change applied: %s", got)
+	}
+}

@@ -3,10 +3,13 @@
 package tier1writer
 
 import (
+	"context"
 	"net/http"
+	"slices"
+	"sort"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
-	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 )
 
 // RouteGuardedDirLaneAttach is the runtime replenishment interface (#916): a
@@ -51,21 +54,93 @@ func (r GuardedDirLaneAttachRequest) writerGeneration() uint64 { return r.Genera
 // wire-safe identity delta. Host onboarding remains an operator action; this
 // method only records what onboarding already authorized.
 func (s *Server) RegisterDirLaneTemplate(host string, tpl GuardedDirWriterEnrollment) error {
-	if s == nil || host == "" || tpl.ObservePool == nil || tpl.OwnerTLS == nil || tpl.LaneTLS == nil || tpl.RetainedOnly {
+	if s == nil || host == "" || tpl.ObservePool == nil || tpl.OwnerTLS == nil || tpl.RetainedOnly ||
+		tpl.Lease == nil || tpl.Reader == nil || tpl.Provider == nil || tpl.Provider.Policy.Host() != host ||
+		tpl.OwnerEndpoint == "" || tpl.LaneLeaseEndpoint == "" || !validHexDigest(tpl.LaneLeaseServerKeySHA256) || !tpl.Route.PolicyPinned() ||
+		tpl.Rollout == nil || tpl.Rollout.Validate() != nil || tpl.RepositoryNumericID <= 0 || !validSortedPositiveInt64(tpl.AllowedWorkflowIDs, 64) {
 		return ErrUnavailable
+	}
+	if tpl.LaneReaderEndpoint == "" {
+		tpl.LaneReaderEndpoint = tpl.LaneLeaseEndpoint
+	}
+	ctx := context.Background()
+	routes, err := s.store.LiveDirLaneRoutes(ctx, host)
+	if err != nil {
+		return err
+	}
+	act, auth, err := s.store.LookupTier1Activation(ctx)
+	if err != nil {
+		return err
+	}
+	live := make(map[string]GuardedDirWriterEnrollment, len(routes))
+	for _, route := range routes {
+		owner, ok := route.ActivatedOwner(act)
+		if !ok {
+			return ErrUnavailable
+		}
+		entry, err := s.enrollLane(ctx, act, tpl, route, laneEnrollmentAuthority{auth.Generation, owner.OwnerClientLeaf})
+		if err != nil {
+			return err
+		}
+		live[route.Allocation.RequestKey] = entry
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.dirLaneTemplates == nil {
 		s.dirLaneTemplates = make(map[string]GuardedDirWriterEnrollment)
 	}
+	if _, ok := s.dirLaneTemplates[host]; ok {
+		return ErrConflict
+	}
+	if s.guardedDir == nil {
+		s.guardedDir = make(map[string]GuardedDirWriterEnrollment)
+	}
+	for key, entry := range live {
+		s.guardedDir[key] = entry
+	}
 	s.dirLaneTemplates[host] = tpl
 	return nil
 }
 
-// serveDirLaneAttach handles RouteGuardedDirLaneAttach. The caller peer must
-// be a config-pinned provisioner identity; anything else is refused before
-// any validation or enrollment runs.
+type laneEnrollmentAuthority struct {
+	generation uint64
+	peer       string
+}
+
+func (s *Server) enrollLane(ctx context.Context, act admission.Tier1ActivationRecord, tpl GuardedDirWriterEnrollment, route admission.GuardedDirRoute, authority laneEnrollmentAuthority) (GuardedDirWriterEnrollment, error) {
+	if tpl.Route.OwnerKey != route.OwnerKey || tpl.Route.StorageKey != route.StorageKey || tpl.Route.FreeFloor != route.FreeFloor ||
+		tpl.Route.PolicyGeneration != route.PolicyGeneration || tpl.Route.ExclusionPolicySHA256 != route.ExclusionPolicySHA256 {
+		return tpl, ErrConflict
+	}
+	res, err := s.store.LookupDirLaneReservation(ctx, route.Allocation.RequestKey)
+	if err != nil || res.RepositoryNumericID != tpl.RepositoryNumericID || !slices.Contains(tpl.AllowedWorkflowIDs, res.WorkflowDefinitionID) {
+		return tpl, ErrConflict
+	}
+	tpl.Route = route
+	provider := *tpl.Provider
+	policy, err := provider.Policy.GuardedDirGeneration(route.Allocation.DomainID)
+	if err != nil {
+		return tpl, err
+	}
+	provider.Policy = policy
+	tpl.Provider = &provider
+	entry, _, err := s.validateDirWriterEntry(ctx, act, tpl, authority)
+	return entry, err
+}
+
+func (s *Server) GuardedDirRoutes() []admission.GuardedDirRoute {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	routes := make([]admission.GuardedDirRoute, 0, len(s.guardedDir))
+	for _, lane := range s.guardedDir {
+		if !lane.RetainedOnly {
+			routes = append(routes, lane.Route)
+		}
+	}
+	sort.Slice(routes, func(i, j int) bool { return routes[i].Allocation.RequestKey < routes[j].Allocation.RequestKey })
+	return routes
+}
+
 func (s *Server) serveDirLaneAttach(w http.ResponseWriter, r *http.Request, peer string) {
 	failed := func() {
 		writeError(w, http.StatusConflict, "dir_held", "lane attach refused; retain any existing charge")
@@ -75,65 +150,92 @@ func (s *Server) serveDirLaneAttach(w http.ResponseWriter, r *http.Request, peer
 		return
 	}
 	var in GuardedDirLaneAttachRequest
-	if _, err := decodeStrictJSON(w, r, &in); err != nil || in.RequestKey == "" || in.RequestKey != in.Route.Allocation.RequestKey ||
-		!in.Route.ValidDeployed() || !in.Route.Allocation.Staged() {
+	if _, err := decodeStrictJSON(w, r, &in); err != nil || !validHexDigest(in.OperationID) || in.Generation == 0 || in.RequestKey != in.Route.Allocation.RequestKey ||
+		!in.Route.ValidDeployed() || !in.Route.Allocation.Staged() || in.SupersedesAllocationSHA256 != in.Route.PreviousAllocationSHA {
 		failed()
 		return
 	}
 	s.mu.Lock()
 	tpl, ok := s.dirLaneTemplates[in.Route.Allocation.Host]
 	s.mu.Unlock()
-	if !ok {
+	reader := in.ReaderEndpoint
+	if reader == "" {
+		reader = in.LeaseEndpoint
+	}
+	if !ok || in.OwnerEndpoint != tpl.OwnerEndpoint || in.LeaseEndpoint != tpl.LaneLeaseEndpoint || reader != tpl.LaneReaderEndpoint ||
+		in.LeaseServerKeySHA256 != tpl.LaneLeaseServerKeySHA256 {
 		failed()
 		return
 	}
-	lease, err := dircustody.NewClient(in.LeaseEndpoint, in.LeaseServerKeySHA256, tpl.LaneTLS)
+	act, auth, err := s.store.LookupTier1Activation(r.Context())
+	owner, ok := in.Route.ActivatedOwner(act)
+	if err != nil || !ok || owner.OwnerClientLeaf != peer || auth.Generation != in.Generation {
+		failed()
+		return
+	}
+	entry, err := s.enrollLane(r.Context(), act, tpl, in.Route, laneEnrollmentAuthority{in.Generation, peer})
 	if err != nil {
 		failed()
 		return
 	}
-	readerEndpoint := in.ReaderEndpoint
-	if readerEndpoint == "" {
-		readerEndpoint = in.LeaseEndpoint
-	}
-	reader, err := dircustody.NewClient(readerEndpoint, in.LeaseServerKeySHA256, tpl.LaneTLS)
-	if err != nil {
-		failed()
-		return
-	}
-	entry := tpl
-	entry.Route = in.Route
-	entry.Lease = lease
-	entry.Reader = reader
-	if in.OwnerEndpoint != "" {
-		entry.OwnerEndpoint = in.OwnerEndpoint
-	}
-	active, _, err := s.store.LookupTier1Activation(r.Context())
-	if err != nil {
-		failed()
-		return
-	}
-	entry, _, err = s.validateDirWriterEntry(r.Context(), active, entry)
-	if err != nil {
-		failed()
-		return
-	}
-	// Exact-original supersede rule: a live lane may only be replaced by the
-	// allocation that conclusively succeeds it; a mismatched or unnamed
-	// supersede is a conflict that preserves the charge on the original.
 	s.mu.Lock()
-	if s.guardedDir == nil {
-		s.guardedDir = make(map[string]GuardedDirWriterEnrollment)
-	}
 	existing := s.guardedDir[in.RequestKey]
-	if existing.Lease != nil {
-		if in.SupersedesAllocationSHA256 == "" || existing.Route.Allocation.Digest() != in.SupersedesAllocationSHA256 {
-			s.mu.Unlock()
-			failed()
-			return
-		}
+	if existing.Lease != nil && existing.Route != entry.Route {
+		s.mu.Unlock()
+		failed()
+		return
 	}
 	s.guardedDir[in.RequestKey] = entry
 	s.mu.Unlock()
-	writeJSON(w, http.StatusOK, MutationReceipt{OperationID: in.OperationID, Generation: in.Generation})
+	writeJSON(w, http.StatusOK, MutationReceipt{OperationID: in.OperationID, Generation: in.Generation, Replayed: existing.Lease != nil})
+}
+
+// A template-only site may start before there is a job. Once a placement
+// exists, every held runner must have an exact lane with live owner and fence.
+func (s *Server) laneReplenishmentReady(ctx context.Context, act admission.Tier1ActivationRecord, status admission.Tier1ActiveStatusReport) bool {
+	s.mu.Lock()
+	templates := make(map[string]GuardedDirWriterEnrollment, len(s.dirLaneTemplates))
+	for h, tpl := range s.dirLaneTemplates {
+		templates[h] = tpl
+	}
+	s.mu.Unlock()
+	if len(templates) == 0 {
+		return false
+	}
+	groups := map[string]bool{}
+	for _, scope := range act.Spec.Scopes {
+		tpl, ok := templates[scope.Host]
+		if !ok || scope.StorageBackend != nativeidentity.DirStorageBackend || tpl.Provider.Stock.Pool != scope.PoolID || tpl.Fence == nil {
+			return false
+		}
+		groups[scope.GroupID] = true
+	}
+	for group := range groups {
+		rows, err := s.store.ReadDirLaneReservations(ctx, group)
+		if err != nil {
+			return false
+		}
+		var held int64
+		for _, r := range rows {
+			if r.State == "released" {
+				continue
+			}
+			held++
+			lane := s.dirEntry(r.RequestKey)
+			if r.State == "reserved" && lane.Lease == nil {
+				continue
+			}
+			if lane.Lease == nil || lane.Fence == nil || lane.Fence.VerifyCurrent(ctx, lane.Route.Allocation) != nil {
+				return false
+			}
+			owner, err := nativeidentity.ObserveOwnerEpoch(ctx, lane.owner)
+			if err != nil || !lane.Route.MatchesOwnerEpoch(owner) {
+				return false
+			}
+		}
+		if status.GroupCharged[group] != held {
+			return false
+		}
+	}
+	return ctx.Err() == nil
 }

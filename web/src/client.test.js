@@ -268,12 +268,12 @@ test("repository lifecycle requires the exact repository and current read sessio
     return {ok: true, status: 200, json: () => new Promise(resolve => { finishBody = resolve; })};
   });
   await session.connect(token);
-  const details = {repository_id: repo, policy_revision: 0, unlink_blockers: []};
+  const details = {repository_id: repo, policy_revision: 0, pools: [], groups: [], unlink_blockers: []};
 
   const wrong = session.repositoryLifecycle(repo);
   await Promise.resolve();
   finishBody({...details, repository_id: "22222222-2222-4333-8444-555555555555"});
-  await assert.rejects(wrong, /Unexpected repository lifecycle response/);
+  await assert.rejects(wrong, /Repository lifecycle identity or policy details could not be verified/);
 
   const correct = session.repositoryLifecycle(repo);
   await Promise.resolve();

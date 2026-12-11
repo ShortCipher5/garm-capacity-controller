@@ -50,6 +50,7 @@ BINARIES = (
     "capacity-dir-fence",
     "capacity-dir-intake-broker",
     "capacity-dir-onboard",
+    "capacity-dir-lane-provisioner",
     "capacity-dir-exclusion-authority",
     "capacity-dir-egress-authority",
     "capacity-tier1-writer",
@@ -159,6 +160,15 @@ class DisposableExampleTest(unittest.TestCase):
                 self.assertNotIn("exclusion_policy_digest_mismatch", holds)
                 self.assertTrue(report["allocation_sha256"])
                 self.assertTrue(report["policy_sha256"])
+
+    def test_unattended_host_wiring(self):
+        for name in ("disposable-host-a", "disposable-host-b"):
+            cfg = str(self.host(name) / "lane-provisioner.json")
+            checked = self.invoke("capacity-dir-lane-provisioner", "check", cfg)
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            default = self.invoke("capacity-dir-lane-provisioner", "run", cfg)
+            self.assertNotEqual(default.returncode, 0)
+            self.assertIn("default-off", default.stderr)
 
     def test_custodian_preflight(self):
         proc = self.invoke("capacity-dir-custodian", "preflight", str(self.host("disposable-host-a") / "dir-custodian.json"))

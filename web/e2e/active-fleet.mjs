@@ -1,0 +1,82 @@
+import { chromium, expect } from "@playwright/test";
+import { readFile } from "node:fs/promises";
+import { getCACertificates, setDefaultCACertificates } from "node:tls";
+
+const fixture = JSON.parse(await readFile(process.argv[2], "utf8"));
+if (!/^https:\/\/127\.0\.0\.1:\d{1,5}$/.test(fixture.origin)) throw new Error("A disposable loopback HTTPS fixture is required.");
+// Playwright's client-certificate transport verifies the fixture CA. A plain
+// context without a certificate trusts only the generated server SPKI.
+setDefaultCACertificates([...getCACertificates("default"), await readFile(fixture.ca, "utf8")]);
+const browser = await chromium.launch({
+  args: [`--ignore-certificate-errors-spki-list=${fixture.spki}`],
+  ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {}),
+});
+
+async function dashboard(context) {
+  const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
+  await page.goto(fixture.origin);
+  await page.getByLabel("Admin read token").fill(fixture.read);
+  await page.getByRole("button", { name: "Connect read-only" }).click();
+  await expect(page.getByRole("heading", { name: "Allocation overview" })).toBeVisible();
+  return page;
+}
+
+const submit = async (page, button, status) => {
+  const write = page.waitForResponse(response => new URL(response.url()).pathname === "/admin/api/v1/fleet-policy" && response.request().method() === "POST");
+  await button.click();
+  expect((await write).status()).toBe(status);
+};
+
+async function newProfile(page, name) {
+  const profiles = page.locator("#profile-management");
+  await profiles.getByRole("button", { name: "New profile", exact: true }).click();
+  const form = profiles.locator(".profile-form");
+  await form.getByLabel("Starting size").selectOption("medium");
+  await form.getByLabel("Profile name").fill(name);
+  return form;
+}
+
+try {
+  const readerContext = await browser.newContext();
+  const reader = await dashboard(readerContext);
+  const denied = await newProfile(reader, "denied-size");
+  await denied.getByLabel("Profile management write token").fill(fixture.write);
+  await submit(reader, denied.getByRole("button", { name: "Save profile", exact: true }), 403);
+  await expect(reader.locator("#profile-management").getByRole("status")).toContainText("enrolled operator client certificate");
+  await readerContext.close();
+
+  const operatorContext = await browser.newContext({ clientCertificates: [{ origin: fixture.origin, certPath: fixture.cert, keyPath: fixture.key }] });
+  const operator = await dashboard(operatorContext);
+  const profile = await newProfile(operator, "browser-medium");
+  await profile.getByLabel("Profile management write token").fill(fixture.read);
+  await submit(operator, profile.getByRole("button", { name: "Save profile", exact: true }), 401);
+  await profile.getByLabel("Profile management write token").fill(fixture.write);
+  await submit(operator, profile.getByRole("button", { name: "Save profile", exact: true }), 200);
+  const row = operator.locator("#profile-management").getByRole("row").filter({ hasText: "browser-medium" });
+  await expect(row).toContainText("4,096 MiB");
+  await row.getByRole("button", { name: "Edit", exact: true }).click();
+  await profile.getByLabel("Memory (MiB)").fill("3072");
+  await profile.getByLabel("Disk (MiB)").fill("8192");
+  await profile.getByLabel("Profile management write token").fill(fixture.write);
+  await submit(operator, profile.getByRole("button", { name: "Save profile", exact: true }), 200);
+  await expect(row).toContainText("3,072 MiB");
+
+  const policy = operator.locator("#broker-policy");
+  const commissioned = policy.getByRole("group", { name: "Group 1", exact: true });
+  await commissioned.getByLabel("CPU ceiling (millicores)").fill("1500");
+  await commissioned.getByLabel("Disk ceiling (MiB)").fill("8192");
+  await policy.getByRole("button", { name: "Add server group", exact: true }).click();
+  const staged = policy.getByRole("group", { name: "Group 2", exact: true });
+  await staged.getByLabel("Group name", { exact: true }).fill("Browser standby group");
+  await staged.getByLabel("Server host-a", { exact: true }).check();
+  await policy.getByLabel("Separate management token").fill(fixture.write);
+  await submit(operator, policy.getByRole("button", { name: "Save capacity policy", exact: true }), 200);
+  await expect(policy.getByLabel("Separate management token")).toHaveValue("");
+  await policy.getByRole("button", { name: "Reload policy (discard edits)", exact: true }).click();
+  await expect(commissioned.getByLabel("Disk ceiling (MiB)")).toHaveValue("8192");
+  await expect(staged.getByLabel("Group name", { exact: true })).toHaveValue("Browser standby group");
+  await operatorContext.close();
+} finally {
+  await browser.close();
+}

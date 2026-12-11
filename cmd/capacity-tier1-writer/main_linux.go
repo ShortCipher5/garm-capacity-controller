@@ -80,10 +80,14 @@ type writerPoolConfig struct {
 }
 
 type writerServeConfig struct {
+	FleetDashboard        *writerFleetDashboardConfig `json:"fleet_dashboard,omitempty"`
+	fleetDashboardEnabled bool
+
 	siteAssignments          bool
 	jobUsageEnabled          bool
 	pressureAdmissionEnabled bool
 	guardedDirEnabled        bool
+	DirLaneProvisioners      []string                                   `json:"dir_lane_provisioners,omitempty"`
 	GuardedDir               []writerGuardedDirConfig                   `json:"guarded_dir,omitempty"`
 	GuardedDirRollout        *tier1writer.GuardedDirRolloutPolicy       `json:"guarded_dir_rollout,omitempty"`
 	GuardedDirJobs           *writerJobLifecycleConfig                  `json:"guarded_dir_jobs,omitempty"`
@@ -153,6 +157,9 @@ func validateListenAddr(addr string) error {
 }
 
 func validateServeConfig(cfg writerServeConfig) error {
+	if len(cfg.DirLaneProvisioners) > 0 && (!cfg.guardedDirEnabled || cfg.GuardedDirRollout == nil) {
+		return errConfig
+	}
 	if cfg.GuardedDirRollout != nil {
 		if cfg.GuardedDirRollout.Validate() != nil || len(cfg.GuardedDir) == 0 {
 			return errConfig
@@ -168,7 +175,12 @@ func validateServeConfig(cfg writerServeConfig) error {
 		if !dir.Route.PolicyPinned() {
 			return errGuardedDirPolicyPins
 		}
-		if !dir.Route.ValidDeployed() || dir.Route.Allocation.Controller != cfg.Controller || cfg.Pools[dir.Route.Allocation.GARMPoolID].ProviderName != "" {
+		if dir.LaneTemplateOnly && (len(cfg.DirLaneProvisioners) == 0 || dir.RetainedOnly || dir.Provider == nil || dir.Fence == nil || dir.Intake == nil ||
+			dir.Route.Allocation.RequestKey != "" || dir.Route.Allocation.ID != "" || dir.Route.FreeFloor == 0 ||
+			!isHex32(dir.Route.OwnerKey) || !isHex32(dir.Route.StorageKey) || dir.Route.OwnerKey == dir.Route.StorageKey) {
+			return errConfig
+		}
+		if !dir.LaneTemplateOnly && !dir.Route.ValidDeployed() || dir.Route.Allocation.Controller != cfg.Controller || cfg.Pools[dir.Route.Allocation.GARMPoolID].ProviderName != "" {
 			return errConfig
 		}
 		if cfg.GuardedDirRollout != nil && !dir.RetainedOnly && cfg.GuardedDirRollout.Mode == tier1writer.GuardedDirModeCommissionedLive {
@@ -186,6 +198,9 @@ func validateServeConfig(cfg writerServeConfig) error {
 		}
 	}
 
+	if cfg.fleetDashboardEnabled != (cfg.FleetDashboard != nil) || cfg.FleetDashboard != nil && !cfg.FleetDashboard.Listener.valid() {
+		return errConfig
+	}
 	if validateListenAddr(cfg.Listen) != nil || cfg.pressureAdmissionEnabled != (cfg.PressureAdmission != nil) || cfg.jobUsageEnabled != (cfg.JobUsage != nil) || cfg.JobUsage != nil && !cfg.JobUsage.withLifecycle(cfg.JobLifecycle).valid() {
 		return errConfig
 	}
@@ -395,9 +410,10 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 		return err
 	}
 	srv, err := tier1writer.NewServer(ctx, tier1writer.ServerConfig{
-		Database:     cfg.Database,
-		IdentityFile: cfg.IdentityFile,
-		ServerTLS:    serverTLS,
+		DirLaneProvisioners: cfg.DirLaneProvisioners,
+		Database:            cfg.Database,
+		IdentityFile:        cfg.IdentityFile,
+		ServerTLS:           serverTLS,
 	})
 	if err != nil {
 		return err
@@ -416,12 +432,12 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 	}
 
 	if cfg.guardedDirEnabled {
-		if err := installGuardedDirWriter(ctx, srv, cfg.GuardedDir, cfg.GuardedDirRollout, cfg.Garm, cfg.Controller); err != nil {
+		if err := installGuardedDirWriter(ctx, srv, cfg.GuardedDir, cfg.GuardedDirRollout, cfg.Garm, cfg.Controller, len(cfg.DirLaneProvisioners) > 0); err != nil {
 			return err
 		}
 	}
 	if cfg.GuardedDirJobs != nil {
-		stopJobs, err := startWriterGuardedDirJobs(ctx, srv.Store(), cfg.GuardedDir, *cfg.GuardedDirJobs)
+		stopJobs, err := startWriterGuardedDirJobs(ctx, srv, cfg.GuardedDir, *cfg.GuardedDirJobs)
 		if err != nil {
 			return err
 		}
@@ -453,12 +469,14 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 		defer closePressure()
 	}
 
+	var usageForFleet *writerJobUsage
 	if cfg.jobUsageEnabled {
 		jobUsage, err := openWriterJobUsage(ctx, srv, cfg, lifecycle)
 		if err != nil {
 			return err
 		}
 		defer jobUsage.Close()
+		usageForFleet = jobUsage
 		stopView, err := startWriterJobUsageDashboard(jobUsage, cfg.JobUsage.Dashboard)
 		if err != nil {
 			return err
@@ -470,6 +488,14 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 			return err
 		}
 		defer stopLifecycle()
+	}
+
+	if cfg.FleetDashboard != nil {
+		stopFleet, err := startWriterFleetDashboard(ctx, srv, cfg, usageForFleet)
+		if err != nil {
+			return err
+		}
+		defer stopFleet()
 	}
 
 	httpServer := &http.Server{
@@ -541,8 +567,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	case "serve":
 		cfgPath := fs.String("config", "", "private writer service configuration file")
 		allow := fs.Bool("allow-experimental-tier1-writer", false, "explicitly opt in to serving the canonical active v33 Tier 1 writer")
+		checkOnly := fs.Bool("check-config", false, "validate writer configuration without opening the ledger or starting the listener")
 		guardedDir := fs.Bool("allow-experimental-guarded-dir-writer", false, "enable exact enrolled dir writer routes")
 		pressureAdmission := fs.Bool("allow-tier3-pressure-admission", false, "require fresh installed pressure clearance for new stock placements")
+		fleetDashboard := fs.Bool("allow-fleet-dashboard", false, "serve the read-only fleet console on its configured loopback TLS listener")
 		jobUsage := fs.Bool("allow-tier3-job-usage", false, "enable writer-owned exact job usage and authenticated retained history")
 		siteAssignments := fs.Bool("allow-tier3-site-assignments", false, "serve read-only verified assignments for one enrolled managed site")
 		if err := fs.Parse(args[1:]); err != nil {
@@ -574,10 +602,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		}
 		cfg.siteAssignments = *siteAssignments
 		cfg.guardedDirEnabled = *guardedDir || commissionedLive
+		cfg.fleetDashboardEnabled = *fleetDashboard
 		cfg.jobUsageEnabled = *jobUsage
 		cfg.pressureAdmissionEnabled = *pressureAdmission
 		if err := validateServeConfig(cfg); err != nil {
 			return err
+		}
+		if *checkOnly {
+			return nil
 		}
 		listener, err := net.Listen("tcp", cfg.Listen)
 		if err != nil {

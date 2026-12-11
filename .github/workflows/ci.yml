@@ -87,6 +87,13 @@ jobs:
           required = {
               (mod + "internal/tier1writer", "TestGuardedDirInstalledStockCreatePreAdmissionRecovery"): [],
               (mod + "internal/tier1writer", "TestGuardedDirInstalledStockCreateBrokerCommissionToRelease"): [],
+              (mod + "internal/tier1writer", "TestUnattendedTwoHostThreeJobTurnover"): [],
+              (mod + "internal/tier1writer", "TestUnattendedMixedSizeSlotsTransferExactCharges"): [],
+              (mod + "internal/tier1writer", "TestConcurrentUnattendedHostsShareOneReservation"): [],
+              (mod + "internal/tier1writer", "TestUnattendedLostAttachAcknowledgementRestartsOnOriginal"): [],
+              (mod + "internal/tier1writer", "TestActiveWriterConcurrentMixedSizeGroup"): [],
+              (mod + "internal/tier1writer", "TestActivePolicyAndSizeCatalogReplayCASAndAuthority"): [],
+              (mod + "cmd/capacity-tier1-writer", "TestFleetConsoleActivePolicyOverTLS"): [],
               (mod + "internal/tier1writer", "TestStockDirProviderTwoRepositoryTurnover"): [],
               (mod + "internal/tier1writer", "TestGuardedDirAcceptanceMatrixExercisesRealFenceIntakeAndRollback"): [],
               (mod + "internal/tier1writer", "TestGuardedDirRolloutControlsAllowlistPauseAndDrain"): [],

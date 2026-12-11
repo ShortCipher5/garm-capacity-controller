@@ -1,3 +1,4 @@
+import {RegisteredPools} from "./registered-pools.jsx";
 import {ServerGroups} from './server-groups.jsx';
 import {AllocatorPlan} from "./allocator-plan.jsx";
 import {warmIdleDraftTotal} from './broker-policy-review.js';
@@ -5,7 +6,7 @@ import {BrokerPolicyReview} from './broker-policy-review.jsx';
 import {BrokerStatus} from "./broker-status.jsx";
 import React, { useEffect, useRef, useState } from 'react';
 import { saveBrokerPolicy, validateBrokerSaveInput } from './broker-policy-client.js';
-export function BrokerPolicy({ readPolicy, readPlan }) {
+export function BrokerPolicy({ fleetGeneration, readPolicy, readPlan, readGarm }) {
   const [comparisonStale,setComparisonStale]=useState(false), [savedPolicy,setSavedPolicy]=useState(null);
   const [view,setView]=useState(null), [message,setMessage]=useState(''), [busy,setBusy]=useState(false), [blocked,setBlocked]=useState(true);
   const active=useRef(null), alive=useRef(true), token=useRef(null);
@@ -29,22 +30,24 @@ export function BrokerPolicy({ readPolicy, readPlan }) {
     catch (error) { setMessage(error.message); if (token.current) token.current.value = ''; return; }
     const controller=new AbortController();active.current=controller;setBusy(true);setBlocked(true);setComparisonStale(true);
     const timer=setTimeout(()=>controller.abort(),15000);
-    try{await saveBrokerPolicy(credential,view.policy,{signal:controller.signal});if(alive.current)setMessage('Capacity policy saved. If the managed cap reconciler is enabled, lower positive pool caps may asynchronously reduce GARM maxima. No runner drain or capacity release is implied. Reload before further edits.');}
+    try{await saveBrokerPolicy(credential,view.policy,{signal:controller.signal, fleetGeneration});if(alive.current)setMessage('Capacity policy saved. If the managed cap reconciler is enabled, lower positive pool caps may asynchronously reduce GARM maxima. No runner drain or capacity release is implied. Reload before further edits.');}
     catch(e){if(alive.current){setMessage(e.message);setComparisonStale(true);}}
     finally{clearTimeout(timer);active.current=null;if(token.current)token.current.value='';if(alive.current)setBusy(false);}
   }
   return <section id="broker-policy"><h2>Repository capacity policy</h2><div className="card">
     <p>Saved allocation inputs, not an activation switch. The grant planner consumes saved policy only when its separate runtime prerequisites permit. Saving alone does not enroll pools, reserve capacity, drain runners or change existing charges.</p>
     <p>If the deployment enables managed saved-cap reconciliation, saving a lower positive pool cap may asynchronously lower that GARM pool maximum. It never raises the maximum; zero caps and values below current idle minimums are skipped. <a href="#garm-management">Read actual reconciler status and journal</a> before relying on remote changes. This policy page alone cannot establish whether the service is configured or running.</p>
-    <p>Equal fairness uses weight 1. Caps are ceilings, not guarantees; zero means no new capacity. Warm idle is a soft spare-runner target per pool. Pool ownership is not yet verified here.</p>
+    <p>Higher priority repositories receive available capacity first. Jobs waiting 30 minutes take precedence in queue order when they fit. Equal priority uses weighted fair sharing. Equal fairness uses weight 1. Caps are ceilings, not guarantees; zero means no new capacity. Warm idle is a soft spare-runner target per pool. Pool ownership is not yet verified here.</p>
     <button type="button" disabled={busy||!readPolicy} onClick={load}>Reload policy (discard edits)</button>
     {message&&<p role="status">{message}</p>}
     {view&&<BrokerStatus status={view.status} stale={comparisonStale} />}
     <AllocatorPlan readPlan={readPlan} policyRevision={savedPolicy?.revision} ledgerSequence={view?.status?.sequence} policyStale={comparisonStale} />
     {view&&<form onSubmit={save}>{!view.writes_enabled&&<p>Read-only mode: explore unsaved changes locally. No save is available. Allocation previews still use saved policy, not this draft.</p>}<p>Last loaded revision {savedPolicy?.revision}{comparisonStale ? ' (not verified as current; reload required)' : ''}</p><fieldset disabled={busy||blocked}>
-      {view.policy.repositories.map((r,i)=>{const idleTotal=warmIdleDraftTotal(r.pools);return <div className="card" key={i}>
+      <RegisteredPools read={readGarm} policy={view.policy} disabled={busy||blocked} onAdd={repositories=>edit(()=>repositories)}/>
+      {view.policy.repositories.map((r,i)=>{const idleTotal=warmIdleDraftTotal(r.pools);const persisted=savedPolicy?.repositories.some(repo=>repo.id===r.id) && view.policy.repositories.findIndex(repo=>repo.id===r.id)===i;return <div className="card" key={i}>
         <h3>Repository row {i + 1}</h3>
-        <label>GARM repository UUID<input required value={r.id} onChange={e=>repo(i,'id',e.target.value)}/></label>
+        <label>GARM repository UUID<input required readOnly={persisted} value={r.id} onChange={e=>repo(i,'id',e.target.value)}/></label>
+        <label>Scheduling priority<input type="number" min="0" max="1000000" required value={r.priority ?? 0} onChange={e=>repo(i,'priority',e.target.value===''?'':Number(e.target.value))}/></label>
         <label>Fairness weight<input type="number" min="1" max="4294967295" required value={r.weight} onChange={e=>repo(i,'weight',e.target.value===''?'':Number(e.target.value))}/></label>
         <label>Repository runner cap<input type="number" min="0" max="1000000" required value={r.max_runners} onChange={e=>repo(i,'max_runners',e.target.value===''?'':Number(e.target.value))}/></label>
         {r.pools.map((p,j)=><div key={j}>
@@ -56,7 +59,9 @@ export function BrokerPolicy({ readPolicy, readPlan }) {
         </div>)}
         <p>Draft soft pool idle targets combined: {idleTotal ?? 'not available until pool values are valid'}. This is not a guaranteed repository idle floor.</p>
         <button type="button" onClick={()=>repo(i,'pools',[...r.pools,{id:'',max_runners:0,warm_idle:0}])}>Add pool</button>
-        <button type="button" onClick={()=>edit(rows=>rows.filter((_,j)=>j!==i))}>Remove repository from draft policy</button>
+        {persisted
+          ? <a href="#garm-management">Review repository pause, drain and unlink</a>
+          : <button type="button" onClick={()=>edit(rows=>rows.filter((_,j)=>j!==i))}>Remove repository from draft policy</button>}
       </div>;})}
       <button type="button" onClick={()=>edit(rows=>[...rows,{id:'',weight:1,max_runners:0,pools:[]}])}>Add repository</button>
       <ServerGroups view={view} savedPolicy={savedPolicy} stale={comparisonStale} change={groups=>{setMessage('');setView(v=>({...v,policy:{...v.policy,groups}}));}}/>

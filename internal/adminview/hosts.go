@@ -133,6 +133,9 @@ func (h *Handler) serveHosts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply := map[string]any{"enrolled": true, "name": request.Name, "review_recorded": request.Review != nil}
+	if request.Review != nil {
+		reply["review"] = request.Review
+	}
 	if connected != nil {
 		reply["connected_enrollment"] = map[string]any{
 			"id": connected.ID, "connector_role": connected.ConnectorRole,

@@ -30,7 +30,9 @@ Refresh obtains another snapshot without changing the ledger. The displayed time
 - Conservative accounted resource-state counts and ledger audit events, newest first.
 - Explicit empty states when the real ledger has no hosts, pools, resources or audit records.
 
-Allocations are not measured CPU/RAM utilization. Unallocated capacity is not a guarantee of availability. Unknown and failed resources remain charged. Paused admission does not stop existing idle runners receiving jobs, and a draining mode is not drain completion. Historical usage telemetry and safe retirement/release are not supplied by this UI. Separately configured experimental Garm settings controls are documented below.
+Server cards show charged runner slots by recorded state, available filesystem readings and Incus project guest observations. The guest chart supports UTC dates and hours and displays up to 500 recorded points from the selected window, grouped by source. CPU rates are in millicores, memory and disk usage are in MiB, and recent observations become historical after three minutes. With `--allow-experimental-monitoring`, the gateway collects from its existing verified Incus endpoints every minute and prunes guest history older than seven days in bounded batches. Whole-server headroom and optional pressure are available separately through the authorized observer. [Observer dashboard](observer-dashboard.md)
+
+Budgets and allocations describe policy and ledger charges. Unknown and failed resources remain charged. Existing idle runners may receive jobs after admission pauses. Check the drain assessment for remaining work before removing a server. Separately configured experimental Garm settings controls are documented below.
 
 ## Verification
 

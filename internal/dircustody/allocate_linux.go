@@ -680,6 +680,77 @@ func AllocateStorage(ctx context.Context, spec AllocateSpec) (AllocationResult, 
 	return allocateStorage(ctx, spec, productionAllocEffects())
 }
 
+// ErrSuccessorOwnerUnavailable indicates that a retired generation's
+// protected owner identity was offered for different work.
+var ErrSuccessorOwnerUnavailable = errors.New("fresh guarded-dir owner generation required")
+
+// AllocateLaneStorage isolates the phase intent of each demand-driven
+// allocation beneath the host's protected reservation root. A partial
+// earlier allocation is never renamed, erased or adopted by a new epoch.
+func AllocateLaneStorage(ctx context.Context, spec AllocateSpec) (AllocationResult, error) {
+	if ctx == nil || ctx.Err() != nil || ValidateAllocateSpec(spec) != nil || os.Geteuid() != 0 {
+		return AllocationResult{}, ErrHeld
+	}
+	parent, err := lockDirectory(spec.ReservationDir)
+	if err != nil {
+		return AllocationResult{}, err
+	}
+	defer parent.Close()
+	// Old provisioners wrote the first reservation directly below the root.
+	// Replay that exact identity in place. A different identity with an
+	// unfinished legacy intent requires independent reconciliation.
+	if raw, err := readRecord(parent, "intent.json"); err == nil {
+		var old allocationIntent
+		if json.Unmarshal(raw, &old) != nil {
+			return AllocationResult{}, ErrHeld
+		}
+		if old.Spec.AllocationID == spec.AllocationID {
+			// AllocateStorage takes the same directory lock.
+			if err := unix.Flock(int(parent.Fd()), unix.LOCK_UN); err != nil {
+				return AllocationResult{}, ErrHeld
+			}
+			return AllocateStorage(ctx, spec)
+		}
+		if old.Spec.OwnerIncarnation == spec.OwnerIncarnation {
+			return AllocationResult{}, ErrSuccessorOwnerUnavailable
+		}
+		if _, err := readRecord(parent, "reservation.json"); err != nil {
+			return AllocationResult{}, ErrHeld
+		}
+	} else if !errors.Is(err, errRecordAbsent) {
+		return AllocationResult{}, err
+	}
+	// The original owner generation can stage only one allocation. A
+	// different operation must first present an independently born owner.
+	name := spec.OwnerIncarnation
+	if err := unix.Mkdirat(int(parent.Fd()), name, 0700); err != nil && !errors.Is(err, unix.EEXIST) {
+		return AllocationResult{}, err
+	}
+	if err := parent.Sync(); err != nil {
+		return AllocationResult{}, err
+	}
+	spec.ReservationDir = filepath.Join(spec.ReservationDir, name)
+	spec.BackingFileName = spec.AllocationID + ".img"
+	generation, err := lockDirectory(spec.ReservationDir)
+	if err != nil {
+		return AllocationResult{}, err
+	}
+	raw, readErr := readRecord(generation, "intent.json")
+	generation.Close()
+	if readErr == nil {
+		var old allocationIntent
+		if json.Unmarshal(raw, &old) != nil {
+			return AllocationResult{}, ErrHeld
+		}
+		if old.Spec.AllocationID != spec.AllocationID {
+			return AllocationResult{}, ErrSuccessorOwnerUnavailable
+		}
+	} else if !errors.Is(readErr, errRecordAbsent) {
+		return AllocationResult{}, readErr
+	}
+	return AllocateStorage(ctx, spec)
+}
+
 func allocateStorage(ctx context.Context, spec AllocateSpec, fx allocEffects) (AllocationResult, error) {
 	var zero AllocationResult
 	if ctx == nil || ctx.Err() != nil || os.Geteuid() != 0 || ValidateAllocateSpec(spec) != nil {

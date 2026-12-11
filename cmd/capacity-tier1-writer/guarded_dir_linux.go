@@ -49,6 +49,7 @@ type writerGuardedDirConfig struct {
 	Fence               *writerGuardedDirFenceConfig    `json:"generation_fence,omitempty"`
 	Intake              *writerGuardedDirIntakeConfig   `json:"intake_authority,omitempty"`
 	RepositoryNumericID int64                           `json:"repository_numeric_id,omitempty"`
+	LaneTemplateOnly    bool                            `json:"lane_template_only,omitempty"`
 	RetainedOnly        bool                            `json:"retained_only,omitempty"`
 	Route               admission.GuardedDirRoute       `json:"route"`
 	Endpoint            string                          `json:"custodian_endpoint"`
@@ -60,7 +61,7 @@ type writerGuardedDirConfig struct {
 	CreateSeed          string                          `json:"create_seed_file,omitempty"`
 }
 
-func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, rollout *tier1writer.GuardedDirRolloutPolicy, garm writerGarmConfig, controller string) error {
+func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, rollout *tier1writer.GuardedDirRolloutPolicy, garm writerGarmConfig, controller string, registerLanes bool) error {
 	trust, err := securefiles.LoadTLS(garm.TLS)
 	if err != nil {
 		return err
@@ -70,12 +71,13 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 	if err != nil {
 		return err
 	}
+	var templates []tier1writer.GuardedDirWriterEnrollment
 	entries := make([]tier1writer.GuardedDirWriterEnrollment, 0, len(configs))
 	for _, config := range configs {
 		if !config.Route.PolicyPinned() {
 			return errGuardedDirPolicyPins
 		}
-		if !config.Route.ValidDeployed() {
+		if !config.LaneTemplateOnly && !config.Route.ValidDeployed() {
 			return errConfig
 		}
 		leaseTrust, err := securefiles.LoadTLS(config.LeaseTLS)
@@ -188,6 +190,22 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 		if config.Provider != nil {
 			a := config.Route.Allocation
 			owner, ok := config.Route.ActivatedOwner(active)
+			if config.LaneTemplateOnly {
+				ok = false
+				for _, scope := range active.Spec.Scopes {
+					if scope.Host != a.Host || scope.GroupID != a.GroupID || scope.RepositoryID != a.RepositoryID || scope.PoolID != a.GARMPoolID ||
+						!active.Spec.GuardsDirPool(a.GARMPoolID) || active.Spec.ControllerID != a.Controller {
+						continue
+					}
+					for _, candidate := range active.Spec.Owners {
+						if candidate.Host == scope.Host {
+							owner = candidate
+							ok = true
+							break
+						}
+					}
+				}
+			}
 			if !ok {
 				return errConfig
 			}
@@ -232,7 +250,8 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 		if repoNumID == 0 && config.Provider != nil {
 			repoNumID = config.Provider.RepositoryNumericID
 		}
-		entries = append(entries, tier1writer.GuardedDirWriterEnrollment{
+		entry := tier1writer.GuardedDirWriterEnrollment{
+			LaneTLS: leaseTrust, LaneLeaseEndpoint: config.Endpoint, LaneReaderEndpoint: config.Endpoint, LaneLeaseServerKeySHA256: config.ServerSPKI,
 			Route: config.Route, Rollout: rollout, RepositoryNumericID: repoNumID,
 			Lease: lease, Reader: reader, Fence: fence, Intake: intake,
 			RequireContinuity: true, RequirePolicyPins: true, ContinuityPin: continuityPin, Continuity: continuity,
@@ -242,12 +261,34 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 				return stockidentity.Observe(ctx, stockidentity.Configuration{Endpoint: garm.Endpoint, TLS: trust,
 					Provider: scope.ProviderName, Pool: scope.PoolID, ManagedServerKeyPin: garm.ProxyServerKeyPin, ManagedControllerID: controller})
 			},
-		})
+		}
+		if config.Provider != nil {
+			entry.AllowedWorkflowIDs = config.Provider.AllowedWorkflowIDs
+		}
+		if config.LaneTemplateOnly {
+			if !registerLanes {
+				return errConfig
+			}
+			templates = append(templates, entry)
+		} else {
+			entries = append(entries, entry)
+		}
 	}
-	return server.AttachGuardedDirWriter(ctx, entries)
+	if len(entries) != 0 {
+		if err := server.AttachGuardedDirWriter(ctx, entries); err != nil {
+			return err
+		}
+	}
+	for _, tpl := range templates {
+		if err := server.RegisterDirLaneTemplate(tpl.Route.Allocation.Host, tpl); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func startWriterGuardedDirJobs(parent context.Context, store *admission.SQLiteStore, configs []writerGuardedDirConfig, config writerJobLifecycleConfig) (func(), error) {
+func startWriterGuardedDirJobs(parent context.Context, server *tier1writer.Server, configs []writerGuardedDirConfig, config writerJobLifecycleConfig) (func(), error) {
+	store := server.Store()
 	active, authority, err := store.LookupTier1Activation(parent)
 	if err != nil || authority.Status != "active" {
 		return nil, errWriterJobLifecycle
@@ -256,6 +297,10 @@ func startWriterGuardedDirJobs(parent context.Context, store *admission.SQLiteSt
 	covered := map[string]bool{}
 	for _, entry := range configs {
 		a := entry.Route.Allocation
+		if entry.LaneTemplateOnly {
+			covered[a.RepositoryID] = true
+			continue
+		}
 		if !a.Staged() {
 			continue
 		}
@@ -265,7 +310,7 @@ func startWriterGuardedDirJobs(parent context.Context, store *admission.SQLiteSt
 		covered[a.RepositoryID] = true
 		routes = append(routes, entry.Route)
 	}
-	if len(routes) == 0 || len(covered) != len(config.Repositories) {
+	if len(covered) == 0 || len(covered) != len(config.Repositories) {
 		return nil, errWriterJobLifecycle
 	}
 	for _, repo := range config.Repositories {
@@ -282,19 +327,26 @@ func startWriterGuardedDirJobs(parent context.Context, store *admission.SQLiteSt
 	go func() {
 		defer close(done)
 		defer source.Close()
-		cursors := make([]int64, len(routes))
+		cursors := map[string]int64{}
 		timer := time.NewTimer(0)
 		defer timer.Stop()
-		for i := 0; ; i = (i + 1) % len(routes) {
+		for i := 0; ; i++ {
 			select {
 			case <-life.Done():
 				return
 			case <-timer.C:
 			}
+			routes = server.GuardedDirRoutes()
+			if len(routes) == 0 {
+				timer.Reset(writerJobLifecycleInterval)
+				continue
+			}
+			route := routes[i%len(routes)]
+			key := route.Allocation.RequestKey
 			cycle, stop := context.WithTimeout(life, 45*time.Second)
-			cursor, _ := source.ObserveGuardedDirJobs(cycle, store, authority.Generation, routes[i], cursors[i], writerJobLifecycleLookback)
+			cursor, _ := source.ObserveGuardedDirJobs(cycle, store, authority.Generation, route, cursors[key], writerJobLifecycleLookback)
 			stop()
-			cursors[i] = cursor
+			cursors[key] = cursor
 			timer.Reset(writerJobLifecycleInterval)
 		}
 	}()

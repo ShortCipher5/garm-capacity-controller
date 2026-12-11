@@ -84,7 +84,7 @@ func stockPlan(capacity capacitybroker.Snapshot, policy admission.BrokerPolicy, 
 		if _, ok := cr[r.ID]; !ok {
 			return fail()
 		}
-		cr[r.ID] = capacitybroker.Repository{Weight: r.Weight, MaxRunners: r.MaxRunners}
+		cr[r.ID] = capacitybroker.Repository{Weight: r.Weight, Priority: r.Priority, MaxRunners: r.MaxRunners}
 		for _, desired := range r.Pools {
 			p, ok := cp[desired.ID]
 			if !ok || p.Repository != r.ID {
@@ -102,6 +102,7 @@ func stockPlan(capacity capacitybroker.Snapshot, policy admission.BrokerPolicy, 
 				return fail()
 			}
 			if observed.Enabled {
+				p.StockPriority = observed.Priority
 				p.MaxRunners = desired.MaxRunners
 				p.WarmIdle = desired.WarmIdle
 				enrolled[desired.ID] = r.ID

@@ -136,7 +136,12 @@ func (s remoteOwnerCounterSource) openExclusive(ctx context.Context, x cihealth.
 		return sample, runtime, nil
 	}
 
+	var placement *cihealth.ExecutionPlacement
+	if regFacts.Placement.Valid() && regFacts.Placement.RunnerID == row.AgentID {
+		placement = &regFacts.Placement
+	}
 	return exclusiveCounterWindow{
+		placement: placement,
 		origin:    origin,
 		initial:   initial,
 		closing:   closing,

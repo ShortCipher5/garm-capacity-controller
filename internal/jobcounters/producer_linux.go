@@ -98,6 +98,7 @@ type Producer struct {
 	createdAt          time.Time
 	allocAt            time.Time
 	originalResourceID string
+	placement          cihealth.ExecutionPlacement
 
 	cgroup    *os.File
 	initPID   int
@@ -484,10 +485,18 @@ func (p *Producer) CloseFromOriginalRegistration(ctx context.Context, store *adm
 		f, ok := completion.Facts()
 		return ok && f == facts && p.freshCustodyActive(ctx, time.Now())
 	}
-	return p.closeLocked(cihealth.StockJobExecutionObservation{
+	reg, valid := registration.Facts()
+	if !valid {
+		return ErrUnverified
+	}
+	err = p.closeLocked(cihealth.StockJobExecutionObservation{
 		Job: facts.Job, RunnerAgentID: facts.RunnerID, State: cihealth.StockJobObservedEnded,
 		StartedAt: facts.StartedAt, EndedAt: facts.CompletedAt, ObservedAt: facts.ObservedAt,
 	}, nil, current)
+	if err == nil && reg.Placement.Valid() && reg.Placement.RunnerID == p.agent {
+		p.placement = reg.Placement
+	}
+	return err
 }
 
 func (p *Producer) matchesOriginalCompletion(f admission.CompletedRunnerFacts) bool {
@@ -546,6 +555,7 @@ func (p *Producer) closeLocked(execution cihealth.StockJobExecutionObservation, 
 // same job, incarnation and epoch, and Current revalidates provenance, lease
 // and epoch locally around and before publication.
 type ExactWindow struct {
+	Placement cihealth.ExecutionPlacement
 	Runtime   cihealth.StockRunnerIncarnation
 	CreatedAt time.Time
 	AllocAt   time.Time
@@ -581,7 +591,7 @@ func (p *Producer) ExactWindow() (ExactWindow, bool) {
 	}
 	exec := *p.execution
 	window := ExactWindow{
-		Runtime: p.runtime, CreatedAt: p.createdAt, AllocAt: p.allocAt,
+		Placement: p.placement, Runtime: p.runtime, CreatedAt: p.createdAt, AllocAt: p.allocAt,
 		Initial: p.initial, Closing: *p.closing, Execution: exec,
 		Row: p.row, MaxGap: cihealth.MaxJobResourceGap, Count: len(points),
 	}

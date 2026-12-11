@@ -1,0 +1,438 @@
+//go:build linux
+
+package tier1writer
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirfence"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/gateway"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/protectedboot"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/remotedisktelemetry"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockjit"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/testsupport"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
+	common "github.com/cloudbase/garm-provider-common/params"
+)
+
+// UnattendedFixture belongs to the test binary. Only the external demand and
+// physical host effects are fixtures. The writer opens its activated SQLite
+// database, authenticates each client and performs all accounting.
+type UnattendedFixture struct {
+	fixturePKI         sync.Mutex
+	f                  *activeWriterFixture
+	t                  *testing.T
+	Server             *Server
+	http               *httptest.Server
+	Allocator, Gateway *Client
+	Demand             *garmapi.DemandClient
+	Hosts              []*UnattendedHost
+	Controller, Group  string
+}
+
+type UnattendedHost struct {
+	broker            atomic.Pointer[dirintake.Broker]
+	signer            ed25519.PrivateKey
+	Template          GuardedDirWriterEnrollment
+	Client            *Client
+	Spec              dircustody.AllocateSpec
+	Numeric, Workflow int64
+	trust             *tls.Config
+	config            nativeidentity.Configuration
+	active            atomic.Pointer[nativeidentity.DirAllocation]
+	current           atomic.Pointer[turnoverDirOwner]
+	enableProof       atomic.Bool
+	fence             atomic.Pointer[dirfence.Client]
+	promoter          *dirfence.Client
+	allocations       atomic.Int32
+	fx                *UnattendedFixture
+}
+
+func (h *UnattendedHost) VerifyCurrent(ctx context.Context, a nativeidentity.DirAllocation) error {
+	r := h.fence.Load()
+	if r == nil {
+		return ErrUnavailable
+	}
+	return r.VerifyCurrent(ctx, a)
+}
+func (h *UnattendedHost) WithCurrent(ctx context.Context, a nativeidentity.DirAllocation, run func(context.Context) error) error {
+	r := h.fence.Load()
+	if r == nil {
+		return ErrUnavailable
+	}
+	return r.WithCurrent(ctx, a, run)
+}
+func (h *UnattendedHost) VerifyClosed(ctx context.Context, target admission.GuardedDirDrainTarget) (string, error) {
+	o := h.current.Load()
+	if o == nil {
+		return "", ErrUnavailable
+	}
+	return o.VerifyClosed(ctx, target)
+}
+
+func NewUnattendedFixture(t *testing.T, size ...admission.Profile) *UnattendedFixture {
+	t.Helper()
+	var poolBSize *admission.Profile
+	if len(size) > 0 {
+		poolBSize = &size[0]
+	}
+	f := setupTier1PoolSizes(t, nativeidentity.DirStorageBackend, "bridge", true, false, poolBSize)
+	x := &UnattendedFixture{t: t, f: f, Controller: f.controllerID, Group: f.groupID}
+	rollout := &GuardedDirRolloutPolicy{Mode: GuardedDirModeCommissionedLive, AllowedRepositoryIDs: []int64{30, 31}, AllowedWorkflowIDs: []int64{40, 41}, AdmittedHosts: map[string]GuardedDirHostAdmission{}}
+	for idx, host := range []string{"host-a", "host-b"} {
+		rollout.AdmittedHosts[host] = GuardedDirHostAdmission{Host: host, HostMode: dircustody.HostModeDedicated, OnboardingConfigSHA256: strings.Repeat("1", 64), Eligible: true, Commissioned: true}
+		cfg, policy, trust, pool, repo, git := f.lifecycleOwner.Connection, f.lifecycleOwner.Policy, f.dirOwnerTLS, f.poolA, f.repoA, "repo"
+		if idx == 1 {
+			cfg, policy, trust, pool, repo, git = f.dirOwnerB.Connection, f.dirOwnerB.Policy, f.dirOwnerTLSB, f.poolB, f.repoB, "repo-b"
+		}
+		cfg.StorageBackend = nativeidentity.DirStorageBackend
+		obs, err := nativeidentity.ObserveOwnerEpoch(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := obs.Record()
+		h := &UnattendedHost{config: cfg, trust: trust, fx: x, Numeric: int64(30 + idx), Workflow: int64(40 + idx)}
+		h.Spec = dircustody.AllocateSpec{Host: host, Controller: f.controllerID, GroupID: f.groupID, RepositoryID: repo, GARMPoolID: pool,
+			AllocationID: strings.Repeat("1", 64), NativeServerKey: e.NativeServerKey, NativeOrigin: e.NativeOrigin, NativeScope: e.NativeScope, DomainID: e.DomainID,
+			PolicyDigest: e.PolicyDigest, OwnerIncarnation: e.Incarnation, OwnerScopeSHA256: e.ScopeSHA256, NativeProject: "default", NativePool: "storage",
+			BackingDirectory: "/fixture/backing", BackingFileName: "lane.img", SourceDirectory: "/fixture/source", AllocatedBytes: 1 << 30,
+			MKFSPath: "/fixture/mkfs", MKFSSHA256: strings.Repeat("1", 64), LoopReservationDir: "/fixture/loop", ReservationDir: "/fixture/state"}
+		material := func(b byte) ed25519.PrivateKey { return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{b}, 32)) }
+		ownerKey, storageKey := material(7), material(9)
+		pin := admission.GuardedDirRoute{OwnerKey: hex.EncodeToString(ownerKey.Public().(ed25519.PublicKey)), StorageKey: hex.EncodeToString(storageKey.Public().(ed25519.PublicKey)), FreeFloor: 1 << 20, PolicyGeneration: 3, ExclusionPolicySHA256: strings.Repeat("3", 64)}
+		cs, ct, _ := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			send := func(value any) {
+				raw, _ := json.Marshal(value)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(raw)
+			}
+			a := h.active.Load()
+			if a == nil {
+				w.WriteHeader(409)
+				return
+			}
+			now := time.Now().UTC()
+			if r.URL.Path == "/v1/lease" {
+				var req dircustody.LeaseRequest
+				if json.NewDecoder(r.Body).Decode(&req) != nil {
+					w.WriteHeader(400)
+					return
+				}
+				l := nativeidentity.DirLeaseStatement{Version: nativeidentity.DirLeaseVersion, StorageBackend: a.StorageBackend, AllocationSHA256: a.Digest(), Challenge: req.Challenge, ObservedAt: now, ExpiresAt: now.Add(8 * time.Second)}
+				if req.PreStart != nil {
+					l.PreStartSHA256 = req.PreStart.Digest()
+				}
+				m := nativeidentity.DirHeadroomStatement{Version: nativeidentity.DirHeadroomVersion, StorageBackend: a.StorageBackend, AllocationSHA256: a.Digest(), Challenge: req.Challenge, ObservedAt: now, ExpiresAt: l.ExpiresAt, BackingDirectory: a.BackingDirectory, AvailableBytes: 64 << 30}
+				send(dircustody.LeaseReply{Lease: nativeidentity.DirLeaseEnvelope{Statement: l, Signature: dirFixtureSign(storageKey, l.Version, l)}, Headroom: nativeidentity.DirHeadroomEnvelope{Statement: m, Signature: dirFixtureSign(storageKey, m.Version, m)}})
+				return
+			}
+			var req dircustody.RetainedReceiptRequest
+			if !h.enableProof.Load() || json.NewDecoder(r.Body).Decode(&req) != nil || req.Original.PreStart.Allocation != *a {
+				w.WriteHeader(409)
+				return
+			}
+			head := writeranchor.Head{Epoch: 2, CheckpointSHA256: strings.Repeat("e", 64)}
+			if r.URL.Path == "/v1/checkpoint" {
+				send(head)
+				return
+			}
+			if r.URL.Path != "/v1/receipt" {
+				w.WriteHeader(404)
+				return
+			}
+			v := nativeidentity.DirStorageRetirement{Version: nativeidentity.DirStorageRetirementVersion, StorageBackend: a.StorageBackend, OriginalSHA256: req.Original.Digest(), AllocationSHA256: a.Digest(),
+				PolicyGeneration: pin.PolicyGeneration, ExclusionPolicySHA: pin.ExclusionPolicySHA256, DeleteClaim: req.DeleteClaim, DeleteOperation: req.DeleteID, LoopIndex: a.LoopIndex, OriginalDiskSeq: a.DiskSequence,
+				LoopResult: nativeidentity.DirLoopWithdrawn, BackingResult: nativeidentity.DirBackingRetired, SurvivingReferences: nativeidentity.DirSurvivingReferencesNone, TerminalRecord: strings.Repeat("f", 64),
+				CheckpointSHA256: head.CheckpointSHA256, CheckpointEpoch: head.Epoch, Challenge: req.Challenge, CompletedAt: now, ObservedAt: now, ExpiresAt: now.Add(8 * time.Second)}
+			send(nativeidentity.DirStorageRetirementEnvelope{Statement: v, Signature: dirFixtureSign(storageKey, v.Version, v)})
+		}))
+		spki := writeranchor.CheckpointKey(cs.Certificate())
+		custody, err := dircustody.NewClient(cs.URL, spki, ct)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stock := f.dirStockSource
+		stock.Pool = pool
+		metadata, err := stockjit.NewManaged(t.Context(), stockjit.Policy{ControllerID: f.controllerID, PoolID: pool, MetadataURL: "https://stock.invalid/api/v1/metadata", GitHubURL: "https://github.example/example/" + git}, stock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(metadata.Close)
+		dispatch, err := NewGuardedDirOwnerClient(cfg.Endpoint, cfg.OwnerServerLeaf, cfg.TLS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.signer = material(byte(61 + idx))
+		h.Template = GuardedDirWriterEnrollment{Route: pin, Lease: custody, Reader: custody, OwnerEndpoint: cfg.Endpoint, OwnerTLS: cfg.TLS, CreateSigner: material(8),
+			LaneLeaseEndpoint: cs.URL, LaneLeaseServerKeySHA256: spki, Rollout: rollout, RepositoryNumericID: h.Numeric, AllowedWorkflowIDs: []int64{h.Workflow},
+			RequirePolicyPins: true, Fence: h, Intake: h, ObservePool: func(ctx context.Context, _ admission.StockProviderAuthority) (stockidentity.Observation, error) {
+				return stockidentity.Observe(ctx, stock)
+			},
+			Provider: &GuardedDirProviderEnrollment{Policy: policy, Metadata: metadata, Stock: stock, Owner: dispatch, RepositoryNumericID: h.Numeric, AllowedWorkflowIDs: []int64{h.Workflow}, RequireBrokerCommission: true, BrokerPublicKey: h.signer.Public().(ed25519.PublicKey), BrokerCommission: h}}
+		x.Hosts = append(x.Hosts, h)
+	}
+	source := f.dirStockSource
+	var err error
+	x.Demand, err = garmapi.NewManagedDemand(source.Endpoint, source.ManagedServerKeyPin, f.controllerID, source.TLS, []string{"stock"}, []string{f.repoA, f.repoB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(x.Demand.Close)
+	x.Restart()
+	return x
+}
+
+func (x *UnattendedFixture) Restart() {
+	t, f := x.t, x.f
+	if x.http != nil {
+		x.http.Close()
+		_ = x.Server.Close()
+	}
+	x.Server, x.http = startTestWriterServer(t, t.Context(), f, f.writer1TLS, f.lifecycleOwner.Connection.OwnerClientLeaf, f.dirOwnerB.Connection.OwnerClientLeaf)
+	client := func(cfg *tls.Config) *Client {
+		c, err := NewClient(ClientConfig{Endpoint: x.http.URL, ServerLeafFingerprint: f.writer1FP}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		return c
+	}
+	x.Allocator, x.Gateway = client(f.allocatorTLS), client(f.gatewayTLS)
+	for _, h := range x.Hosts {
+		h.Client = client(h.trust)
+		if o := h.current.Load(); o != nil {
+			o.writer.Store(h.Client)
+		}
+		if err := x.Server.RegisterDirLaneTemplate(h.Spec.Host, h.Template); err != nil {
+			t.Fatal("restore lane template", err)
+		}
+	}
+}
+func (h *UnattendedHost) AllocationCount() int32 { return h.allocations.Load() }
+func (h *UnattendedHost) Allocate(ctx context.Context, spec dircustody.AllocateSpec) (dircustody.AllocationResult, error) {
+	f, t := h.fx.f, h.fx.t
+	if spec.Host != h.Spec.Host || spec.RepositoryID != h.Spec.RepositoryID || spec.GARMPoolID != h.Spec.GARMPoolID {
+		return dircustody.AllocationResult{}, ErrConflict
+	}
+	row, err := h.Client.ReadDirLaneStatus(ctx, GuardedDirLaneStatusRequest{Generation: 1, RequestKey: spec.AllocationID})
+	if err != nil || row.State != "reserved" || row.Host != spec.Host || row.RepositoryNumericID != h.Numeric {
+		return dircustody.AllocationResult{}, fmt.Errorf("allocation without durable own reservation: %w", err)
+	}
+	cfg := h.config
+	prev := h.active.Load()
+	if prev != nil {
+		// The authorized host fixture supplies a genuinely new private daemon identity.
+		policy, err := h.Template.Provider.Policy.GuardedDirGeneration(strings.Repeat("c", 64))
+		if err != nil {
+			return dircustody.AllocationResult{}, err
+		}
+		cfg.DomainID, cfg.PolicyDigest = policy.DomainID(), policy.Digest()
+		cfg.ExpectedOwnerEpoch, cfg.ExpectedOwnerScope = strings.Repeat("4", 64), strings.Repeat("5", 64)
+		f.dirSuccessorEpoch.Store(&nativeidentity.OwnerEpochRecord{Version: nativeidentity.OwnerEpochVersion, DomainID: cfg.DomainID, PolicyDigest: cfg.PolicyDigest,
+			OwnerClientLeaf: cfg.OwnerClientLeaf, OwnerServerLeaf: cfg.OwnerServerLeaf, Incarnation: cfg.ExpectedOwnerEpoch, ScopeSHA256: cfg.ExpectedOwnerScope,
+			NativeServerKey: strings.Repeat("6", 64), NativeOrigin: nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + cfg.DomainID)),
+			NativeScope: nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + cfg.DomainID + "\x00default")), NativeServerName: "successor", NativeServerVersion: nativeidentity.DirIncusVersion})
+	}
+	obs, err := nativeidentity.ObserveOwnerEpoch(ctx, cfg)
+	if err != nil {
+		return dircustody.AllocationResult{}, err
+	}
+	a := fixtureDirAllocation(f, obs)
+	a.Version, a.ID, a.RequestKey = nativeidentity.DirStagedAllocationVersion, spec.AllocationID, spec.AllocationID
+	a.Host, a.RepositoryID, a.GARMPoolID = spec.Host, spec.RepositoryID, spec.GARMPoolID
+	if prev == nil {
+		h.fx.fixturePKI.Lock()
+		_, _, fence, promoter, _ := startFixtureDirFence(t, f, a)
+		h.fx.fixturePKI.Unlock()
+		h.fence.Store(fence)
+		h.promoter = promoter
+	} else {
+		a.BackingFile.Inode++
+		a.SourceDirectory.MountID++
+		a.FilesystemUUID = f.poolA
+		a.DiskSequence++
+		if _, err := h.promoter.Promote(ctx, prev.Digest(), a); err != nil {
+			return dircustody.AllocationResult{}, err
+		}
+	}
+	o := &turnoverDirOwner{private: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))}
+	o.writer.Store(h.Client)
+	h.current.Store(o)
+	leaf := nativeidentity.Fingerprint(cfg.TLS.Certificates[0].Certificate[0])
+	dispatch := GuardedDirOwnerHandler(nil, o, leaf)
+	if spec.Host == "host-a" {
+		f.dirOwnerDispatch.Store(&dispatch)
+	} else {
+		f.dirOwnerDispatchB.Store(&dispatch)
+	}
+	h.startBroker(a)
+	h.active.Store(&a)
+	h.allocations.Add(1)
+	h.enableProof.Store(false)
+	return dircustody.AllocationResult{Allocation: a}, nil
+}
+func (h *UnattendedHost) Commission(ctx context.Context, req dirintake.CommissionRequest) (dirintake.CommissionReceipt, error) {
+	b := h.broker.Load()
+	if b == nil {
+		return dirintake.CommissionReceipt{}, ErrUnavailable
+	}
+	return b.Commission(ctx, req)
+}
+func (h *UnattendedHost) ReadCommission(ctx context.Context, req dirintake.CommissionRequest) (dirintake.CommissionReceipt, error) {
+	b := h.broker.Load()
+	if b == nil {
+		return dirintake.CommissionReceipt{}, ErrUnavailable
+	}
+	return b.ReadCommission(ctx, req)
+}
+func (h *UnattendedHost) startBroker(a nativeidentity.DirAllocation) {
+	t := h.fx.t
+	cert, key, sha, err := dirintake.GenerateMediationCA("test-"+a.ID[:12], time.Hour*12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := dirintake.LoadMediationCA(cert, key, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := os.MkdirTemp(".", ".lane-broker-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(state) })
+	root, err := filepath.Abs(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir, anchorDir := filepath.Join(root, "state"), filepath.Join(root, "anchor")
+	for _, path := range []string{stateDir, anchorDir} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	anchor := filepath.Join(anchorDir, "broker.db")
+	binding := writeranchor.Binding{Authority: strings.Repeat("7", 64), Scope: a.Digest(), Lineage: strings.Repeat("6", 64)}
+	head := writeranchor.Head{Epoch: 1, CheckpointSHA256: strings.Repeat("a", 64)}
+	egress := dirintake.MediatedEgressSpec{TableName: "fixture_egress", GuestInterface: "fixture_veth", GuestIP: "10.200.9.2", HostTransitIP: "10.200.9.1", BrokerPort: 9448}
+	enrollment := dirintake.BrokerEnrollment{Allocation: a, Paths: remotedisktelemetry.GuardedDirPaths{BackingDirectory: "/fixture/backing", BackingFile: "/fixture/backing/lane.img", SourceDirectory: "/fixture/source"},
+		AllowDynamicCommission: true, RunnerRelease: protectedboot.PinnedRunnerRelease, RunnerArch: "x64", RunnerArchiveSHA256: protectedboot.PinnedRunnerArchiveSHA256LinuxX64,
+		ProtocolProfile: protectedboot.PinnedRunnerProtocolProfile, WorkflowLane: protectedboot.WorkflowLaneControlledTest, AllowedWorkflowIDs: []int64{h.Workflow}, RepositoryNumericID: h.Numeric, AllowedRepositoryIDs: []int64{30, 31},
+		AllowedUpstreamHosts: []string{"broker.actions.githubusercontent.com", "pipelines.actions.githubusercontent.com"}, MediationCASHA256: sha, NoDirectPathEgress: &egress, InitialHead: head}
+	if _, err := dirintake.ProvisionBroker(t.Context(), stateDir, anchor, binding, enrollment); err != nil {
+		t.Fatal("broker provision", err)
+	}
+	br, err := dirintake.OpenBroker(t.Context(), dirintake.BrokerConfig{Enrollment: enrollment, StateDir: stateDir, AnchorPath: anchor, AnchorBinding: binding,
+		PinnedHead: head, Signer: h.signer, MediationCA: ca, VerifyJob: func(context.Context, admission.GuardedDirDrainTarget) error { return ErrUnavailable }})
+	if err != nil {
+		t.Fatal("broker open", err)
+	}
+	t.Cleanup(func() { _ = br.Close() })
+	h.broker.Store(br)
+}
+
+func (x *UnattendedFixture) Queue(repo int, jobID int64) {
+	var jobs [2]int64
+	jobs[repo] = jobID
+	x.QueueBoth(jobs[0], jobs[1])
+}
+func (x *UnattendedFixture) QueueBoth(jobA, jobB int64) {
+	items := []map[string]any{}
+	now := time.Now().UTC().Add(-time.Minute)
+	for repo, id := range []int64{jobA, jobB} {
+		if id > 0 {
+			items = append(items, map[string]any{"workflow_job_id": id, "repo_id": x.Hosts[repo].Spec.RepositoryID, "status": "queued", "labels": []string{"self-hosted", "linux", "x64", []string{"repo-a", "repo-b"}[repo]}, "created_at": now.Add(time.Duration(repo) * time.Second)})
+		}
+	}
+	x.f.laneJobs.Store(&items)
+}
+func (x *UnattendedFixture) StartJob(repo int, jobID int64, name string, runnerID int64) (string, func(bool) GatewayDeleteResponse) {
+	t, f, ctx := x.t, x.f, x.t.Context()
+	h := x.Hosts[repo]
+	a := *h.active.Load()
+	auth := f.authA
+	git := "repo"
+	if repo == 1 {
+		auth = f.authB
+		git = "repo-b"
+	}
+	if name == "runner-original" {
+		f.dirStockCreatesVisible.Store(true)
+	} else if name == "runner-successor" {
+		f.dirStockNextCreateVisible.Store(true)
+	} else {
+		f.laneThirdRow.Store(true)
+	}
+	state, err := x.Server.Store().ReadBrokerGrantState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := state.PoolProfiles[auth.PoolID]
+	if state.Allocated.Pools[auth.PoolID].Runners != 1 {
+		t.Fatalf("expected one grant: %+v", state.Allocated)
+	}
+	osName, arch, url := "linux", "amd64", "https://stock.invalid/runner-linux-x64.tar.gz"
+	boot := common.BootstrapInstance{Name: name, PoolID: auth.PoolID, RepoURL: "https://github.example/example/" + git, MetadataURL: "https://stock.invalid/api/v1/metadata", JitConfigEnabled: true, InstanceToken: "fixture-token", CallbackURL: "https://stock.invalid/api/callback", OSType: common.Linux, OSArch: common.Amd64, Flavor: p.Execution.Flavor, Image: p.Execution.Image, Tools: []common.RunnerApplicationDownload{{OS: &osName, Architecture: &arch, DownloadURL: &url}}}
+	_, err = x.Gateway.CreateStockProvider(ctx, admission.Tier1GatewayCreateOperationID(auth, name), 1, boot, auth)
+	if err == nil {
+		t.Fatal("lost physical CREATE acknowledgement reported success")
+	}
+	result, err := x.Gateway.RecoverStockProviderCreate(ctx, 1, boot, auth)
+	if err != nil || result.Handle == "" || h.current.Load().creates.Load() != 1 {
+		t.Fatalf("recover original %s: %v", name, err)
+	}
+	op, err := gatewayDeleteOperationID(auth, result.Handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := h.current.Load()
+	o.wantRunnerID, o.wantJobID = runnerID, jobID
+	params := fixtureJobParams{RepositoryGarmID: a.RepositoryID, GitHubID: h.Numeric, WorkflowID: h.Workflow, JobID: jobID, RunID: jobID + 100, Attempt: 2, RunnerID: runnerID, RunnerName: name, Owner: "example", Name: git}
+	pin := x.Server.dirEntry(a.RequestKey).Route
+	commission, err := x.Server.Store().ReadGuardedDirBrokerCommission(ctx, pin, 1)
+	if err != nil || len(commission) == 0 {
+		t.Fatalf("missing durable protected broker receipt for %s: %v", name, err)
+	}
+	observeFixtureDirJob(t, x.Server.Store(), pin, params, 1)
+	return result.Handle, func(proof bool) GatewayDeleteResponse {
+		o.closed.Store(true)
+		h.enableProof.Store(proof)
+		response, err := x.Gateway.DeleteStockProviderWithReason(ctx, op, 1, result.Handle, auth)
+		if !proof && (err == nil || response.BlockedReason != gateway.NativeStockBlockedDirRetirement) {
+			t.Fatalf("missing storage proof did not hold %s: %+v %v", name, response, err)
+		}
+		if proof && (err != nil || response.Receipt.Outcome != gateway.DeletionReleased) {
+			t.Fatalf("release %s: %+v %v", name, response, err)
+		}
+		if o.retireWrites.Load() != 1 {
+			t.Fatalf("%s had %d physical retirement writes", name, o.retireWrites.Load())
+		}
+		if proof && name == "runner-successor" {
+			f.dirStockNextCreateVisible.Store(false)
+		}
+		if proof && name == "runner-original" {
+			f.dirStockOriginalRetired.Store(true)
+		}
+		return response
+	}
+}

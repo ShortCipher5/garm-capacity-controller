@@ -53,11 +53,11 @@ test("fetchProfileDiscovery requires the management credential on the profile di
 test("enrollHost posts the reviewed enrollment and maps durable outcomes", async () => {
   const calls = [];
   const request = { name: "host-b", budget: { cpu_millis: 2000, ram_mib: 4096, disk_mib: 51200, runners: 2 }, review: { id: "11111111-1111-4111-8111-111111111111", revision: "a".repeat(64), profile_id: "candidate-b" }, mode: "disabled" };
-  await enrollHost(write, request, { fetcher: async (url, options) => { calls.push([url, options]); return { ok: true, status: 201, json: async () => ({ enrolled: true }) }; } });
+  await enrollHost(write, request, { fetcher: async (url, options) => { calls.push([url, options]); return { ok: true, status: 201, json: async () => ({ enrolled: true, name:request.name, review_recorded:true, review:request.review }) }; } });
   assert.equal(calls[0][0], "/admin/api/v1/hosts");
   assert.equal(calls[0][1].method, "POST");
   assert.equal(calls[0][1].body, JSON.stringify(request));
-  const omitted = await enrollHost(write, { name: "host-c", budget: request.budget, mode: "draining" }, { fetcher: async (url, options) => { assert.equal(options.body, JSON.stringify({ name: "host-c", budget: request.budget, mode: "draining" })); return { ok: true, status: 201, json: async () => ({}) }; } });
+  const omitted = await enrollHost(write, { name: "host-c", budget: request.budget, mode: "draining" }, { fetcher: async (url, options) => { assert.equal(options.body, JSON.stringify({ name: "host-c", budget: request.budget, mode: "draining" })); return { ok: true, status: 201, json: async () => ({enrolled:true, name:"host-c", review_recorded:false}) }; } });
   assert.equal(omitted, undefined);
   await assert.rejects(enrollHost(write, request, { fetcher: async () => ({ status: 409, ok: false, json: async () => ({ error: "host already enrolled" }) }) }), /host already enrolled/);
   await assert.rejects(enrollHost(write, request, { fetcher: async () => ({ status: 400, ok: false, json: async () => ({ error: "invalid host enrollment" }) }) }), /invalid host enrollment/);
@@ -110,7 +110,7 @@ test("discovery rejects the wrong profile; enrollment emits only the allowed req
     fetcher:async(url,options)=>{
       assert.equal(url,"/admin/api/v1/hosts");
       assert.deepEqual(JSON.parse(options.body),{name:"fixture",budget,review:goodReview,mode:"disabled"});
-      return {ok:true,status:201};
+      return {ok:true,status:201,json:async()=>({enrolled:true,name:"fixture",review_recorded:true,review:goodReview})};
     }
   });
 });

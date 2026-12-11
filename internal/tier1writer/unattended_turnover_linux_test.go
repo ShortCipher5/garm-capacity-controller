@@ -1,0 +1,444 @@
+//go:build linux
+
+package tier1writer_test
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/brokerinput"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/laneprovision"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
+)
+
+type unattendedDaemon struct {
+	cfg    laneprovision.ProductionConfig
+	source *laneprovision.GarmDemandSource
+	p      *laneprovision.Provisioner
+}
+
+func openUnattendedDaemon(t *testing.T, x *tier1writer.UnattendedFixture, h *tier1writer.UnattendedHost, root string, transport ...laneprovision.WriterLaneAPI) unattendedDaemon {
+	t.Helper()
+	spec, tpl := h.Spec, h.Template
+	marker := filepath.Join(root, "enrolled")
+	cfg := laneprovision.ProductionConfig{Controller: x.Controller, AllowedRepositories: map[string][]int64{x.Group: {h.Numeric}}, AllowedWorkflows: map[string][]int64{x.Group: {h.Workflow}}, RepositoryIDs: map[int64]string{h.Numeric: spec.RepositoryID},
+		PauseFile: filepath.Join(root, "pause"), DrainFile: filepath.Join(root, "drain"),
+		Hosts: []laneprovision.HostConfig{{Host: spec.Host, LeaseEndpoint: tpl.LaneLeaseEndpoint, LeaseServerKeySHA256: tpl.LaneLeaseServerKeySHA256, OwnerEndpoint: tpl.OwnerEndpoint,
+			OwnerKey: tpl.Route.OwnerKey, StorageKey: tpl.Route.StorageKey, PolicyGeneration: tpl.Route.PolicyGeneration, ExclusionPolicySHA256: tpl.Route.ExclusionPolicySHA256,
+			FreeFloorBytes: tpl.Route.FreeFloor, OnboardedMarker: marker, Allocation: spec}}}
+	numericByRepo := map[string]int64{}
+	repos := map[int64]string{}
+	flows := map[string]int64{}
+	for _, host := range x.Hosts {
+		numericByRepo[host.Spec.RepositoryID] = host.Numeric
+		repos[host.Numeric] = host.Spec.RepositoryID
+		flows[host.Spec.RepositoryID] = host.Workflow
+	}
+	cfg.AllowedRepositories[x.Group] = []int64{x.Hosts[0].Numeric, x.Hosts[1].Numeric}
+	cfg.AllowedWorkflows[x.Group] = []int64{x.Hosts[0].Workflow, x.Hosts[1].Workflow}
+	cfg.RepositoryIDs = repos
+	source := &laneprovision.GarmDemandSource{Demand: x.Demand, Planning: h.Client, Status: h.Client, GroupID: x.Group, NumericByGarmRepo: numericByRepo,
+		Definitions: func(_ context.Context, repo string, job int64) (int64, error) {
+			if flow := flows[repo]; flow > 0 && job > 0 {
+				return flow, nil
+			}
+			return 0, fmt.Errorf("unknown fixture job")
+		}}
+	var p *laneprovision.Provisioner
+	var writer laneprovision.WriterLaneAPI = h.Client
+	if len(transport) == 1 {
+		writer = transport[0]
+	}
+	fx, err := laneprovision.NewProductionEffects(cfg, writer, source, h.Allocate, func(key laneprovision.LaneKey) (string, error) { return p.SealedAllocationDigest(key) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err = laneprovision.NewProvisioner(filepath.Join(root, "journal"), fx, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.ReadyLanes = p.ReadyLaneBindings
+	return unattendedDaemon{cfg, source, p}
+}
+
+func (d unattendedDaemon) drive(t *testing.T) laneprovision.DriveReport {
+	t.Helper()
+	report, err := d.p.DriveDemand(t.Context(), d.cfg, d.source)
+	if err != nil {
+		t.Fatalf("demand poll: %v", err)
+	}
+	return report
+}
+
+func issueQueuedLaneGrant(t *testing.T, x *tier1writer.UnattendedFixture) {
+	t.Helper()
+	service, err := brokerinput.NewActiveService(x.Allocator, x.Demand, capacitybroker.Options{MaxAge: time.Minute, MaxAssignments: 100}, time.Minute, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type reply struct {
+		n   int
+		err error
+	}
+	done := make(chan reply, 1)
+	err = service.AttachGrantIssuer(func(ctx context.Context, gen uint64, batch admission.BrokerGrantBatch) (brokerinput.GrantCycleResult, error) {
+		// The dynamic dispatcher issues the first guarded pool in the plan;
+		// subsequent cycles replan against the first committed grant.
+		if len(batch.Grants) > 1 {
+			batch.Grants = batch.Grants[:1]
+			batch.ID = tier1writer.DeterministicOperationID("dir-grant-batch", batch.ID)
+		}
+		result, err := x.Allocator.IssueGuardedDirGrant(ctx, tier1writer.GuardedDirGrantRequest{MutationHeader: tier1writer.MutationHeader{Generation: gen, OperationID: batch.ID}, Batch: batch})
+		done <- reply{len(result.Grants), err}
+		return brokerinput.GrantCycleResult{BatchID: batch.ID, Grants: result.Grants}, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); _ = service.Run(ctx) }()
+	defer func() { cancel(); <-stopped }()
+	select {
+	case got := <-done:
+		if got.err != nil || got.n != 1 {
+			t.Fatalf("planned grant count=%d err=%v", got.n, got.err)
+		}
+	case <-ctx.Done():
+		t.Fatalf("no grant from managed queue: %+v", service.Snapshot())
+	}
+}
+
+func TestUnattendedTwoHostThreeJobTurnover(t *testing.T) {
+	x := tier1writer.NewUnattendedFixture(t)
+	roots := []string{t.TempDir(), t.TempDir()}
+	daemons := make([]unattendedDaemon, 2)
+	reopen := func() {
+		for i, h := range x.Hosts {
+			daemons[i] = openUnattendedDaemon(t, x, h, roots[i])
+		}
+	}
+	reopen()
+	// The journals and writer initially contain no allocation. Only this marker
+	// is written by onboarding; daemon polls create every later allocation.
+	for _, d := range daemons {
+		if err := os.WriteFile(d.cfg.Hosts[0].OnboardedMarker, []byte("commissioned"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(x.Server.GuardedDirRoutes()) != 0 {
+		t.Fatal("pre-staged allocations before demand")
+	}
+	boot, err := x.Allocator.InstalledStatus(t.Context())
+	if err != nil || !boot.LaneReplenishmentReady || boot.RetirementCustodyReady {
+		t.Fatalf("template-only startup did not report a safe empty site: %+v %v", boot, err)
+	}
+	names := []string{"runner-original", "runner-successor", "runner-third"}
+	hosts := []int{0, 1, 0}
+	runnerIDs := []int64{123, 456, 789}
+	for i, host := range hosts {
+		job := int64(91 + i)
+		x.Queue(host, job)
+		d := daemons[host]
+		if i == 0 {
+			for _, file := range []string{d.cfg.PauseFile, d.cfg.DrainFile} {
+				if err := os.WriteFile(file, []byte("held"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if r := d.drive(t); r.Ready != nil || x.Hosts[host].AllocationCount() != 0 {
+					t.Fatalf("pause/drain allocated a replacement: %+v", r)
+				}
+				if err := os.Remove(file); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		// Both local daemons observe both repositories. Poll the other host first.
+		order := []int{1 - host, host}
+		var selected []laneprovision.LaneKey
+		for _, idx := range order {
+			if r := daemons[idx].drive(t); r.Ready != nil {
+				selected = append(selected, *r.Ready)
+			}
+		}
+		if len(selected) != 1 || selected[0].Host != x.Hosts[host].Spec.Host {
+			t.Fatalf("job %d selected lanes %+v", job, selected)
+		}
+
+		rows, err := x.Server.Store().ReadDirLaneReservations(t.Context(), x.Group)
+		if err != nil || len(rows) != i+1 || rows[i].State != "reserved" || rows[i].WorkflowJobID != job {
+			t.Fatalf("reserve before grant: %+v %v", rows, err)
+		}
+		if i == 0 {
+			// Reopen the single canonical ledger and both independent journals before issuance.
+			x.Restart()
+			reopen()
+			d = daemons[host]
+			reconnected, err := x.Allocator.InstalledStatus(t.Context())
+			if err != nil || !reconnected.LaneReplenishmentReady || reconnected.GroupCharged[x.Group] != 1 {
+				t.Fatalf("restart did not verify reserved resource and fence: %+v %v", reconnected, err)
+			}
+			if len(x.Server.GuardedDirRoutes()) != 1 || x.Hosts[host].AllocationCount() != 1 {
+				t.Fatal("restart lost the only attached allocation")
+			}
+		}
+
+		issueQueuedLaneGrant(t, x)
+		_, retire := x.StartJob(host, job, names[i], runnerIDs[i])
+		retire(false)
+		rows, err = x.Server.Store().ReadDirLaneReservations(t.Context(), x.Group)
+		if err != nil || rows[i].State != "consumed" {
+			t.Fatalf("lost retirement charge: %+v %v", rows, err)
+		}
+		if i < 2 {
+			next := hosts[i+1]
+			before := x.Hosts[next].AllocationCount()
+			if host == 0 {
+				x.QueueBoth(job, job+1)
+			} else {
+				x.QueueBoth(job+1, job)
+			}
+			if r := daemons[next].drive(t); r.Ready != nil || x.Hosts[next].AllocationCount() != before {
+				t.Fatalf("successor allocated before physical proof: %+v", r)
+			}
+		}
+		first := retire(true)
+		second := retire(true)
+		if first.Receipt != second.Receipt {
+			t.Fatal("duplicate release changed original tombstone")
+		}
+		rows, err = x.Server.Store().ReadDirLaneReservations(t.Context(), x.Group)
+		if err != nil || rows[i].State != "released" {
+			t.Fatalf("release did not reach provisioner: %+v %v", rows, err)
+		}
+		x.Queue(host, 0)
+		d.drive(t)
+		key := laneprovision.LaneKey{Controller: x.Controller, GroupID: x.Group, Host: x.Hosts[host].Spec.Host, Epoch: rows[i].Epoch}
+		st, err := d.p.LaneStatus(key)
+		if err != nil || !st.Sealed {
+			t.Fatalf("writer release not sealed in independent journal: %+v %v", st, err)
+		}
+		if i == 0 {
+			if err := os.Remove(d.cfg.Hosts[0].OnboardedMarker); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if i == 1 {
+			if err := os.WriteFile(daemons[0].cfg.Hosts[0].OnboardedMarker, []byte("commissioned"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	state, err := x.Server.Store().ReadBrokerGrantState(t.Context())
+	if err != nil || state.Allocated.Global.Runners != 0 || x.Hosts[0].AllocationCount() != 2 || x.Hosts[1].AllocationCount() != 1 {
+		t.Fatalf("unexpected final balance %+v %v", state.Allocated, err)
+	}
+}
+
+// Both physical hosts are eligible for distinct queued jobs. The production
+// daemons have independent locks and journals. Only the writer may choose the
+// winner of the last slot.
+func TestConcurrentUnattendedHostsShareOneReservation(t *testing.T) {
+	x := tier1writer.NewUnattendedFixture(t)
+	x.QueueBoth(91, 92)
+	start := make(chan struct{})
+	results := make(chan laneprovision.DriveReport, 2)
+	errs := make(chan error, 2)
+	for _, h := range x.Hosts {
+		d := openUnattendedDaemon(t, x, h, t.TempDir())
+		if err := os.WriteFile(d.cfg.Hosts[0].OnboardedMarker, []byte("commissioned"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		go func() { <-start; r, err := d.p.DriveDemand(t.Context(), d.cfg, d.source); results <- r; errs <- err }()
+	}
+	close(start)
+	var winners int
+	for range 2 {
+		r := <-results
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+		if r.Ready != nil {
+			winners++
+		}
+	}
+	rows, err := x.Server.Store().ReadDirLaneReservations(t.Context(), x.Group)
+	if err != nil || len(rows) != 1 || winners != 1 || x.Hosts[0].AllocationCount()+x.Hosts[1].AllocationCount() != 1 {
+		t.Fatalf("dual-host reservation winners=%d rows=%+v err=%v", winners, rows, err)
+	}
+	state, err := x.Server.Store().ReadBrokerGrantState(t.Context())
+	if err != nil || state.Allocated.Global.Runners != 1 || len(state.Grants) != 0 {
+		t.Fatalf("pre-grant accounting %+v %v", state.Allocated, err)
+	}
+}
+
+type loseCommittedAttach struct {
+	*tier1writer.Client
+	dropped bool
+}
+
+func (w *loseCommittedAttach) AttachGuardedDirLane(ctx context.Context, req tier1writer.GuardedDirLaneAttachRequest) (tier1writer.MutationReceipt, error) {
+	result, err := w.Client.AttachGuardedDirLane(ctx, req)
+	if err == nil && !w.dropped {
+		w.dropped = true
+		return tier1writer.MutationReceipt{}, fmt.Errorf("fixture connection closed after committed attach")
+	}
+	return result, err
+}
+
+func TestUnattendedLostAttachAcknowledgementRestartsOnOriginal(t *testing.T) {
+	x := tier1writer.NewUnattendedFixture(t)
+	h := x.Hosts[0]
+	root := t.TempDir()
+	transport := &loseCommittedAttach{Client: h.Client}
+	d := openUnattendedDaemon(t, x, h, root, transport)
+	if err := os.WriteFile(d.cfg.Hosts[0].OnboardedMarker, []byte("commissioned"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	x.Queue(0, 91)
+	if r := d.drive(t); r.Ready != nil || !transport.dropped || h.AllocationCount() != 1 {
+		t.Fatalf("uncertain attach lost the original hold: %+v", r)
+	}
+	first := x.Server.GuardedDirRoutes()
+	if len(first) != 1 {
+		t.Fatalf("commit before lost acknowledgement: %d", len(first))
+	}
+	x.Restart()
+	d = openUnattendedDaemon(t, x, h, root)
+	r := d.drive(t)
+	routes := x.Server.GuardedDirRoutes()
+	if r.Ready == nil || r.Ready.Epoch != 1 || h.AllocationCount() != 1 || len(routes) != 1 || first[0] != routes[0] {
+		t.Fatalf("restart after attach: %+v", r)
+	}
+}
+
+func TestUnattendedMixedSizeSlotsTransferExactCharges(t *testing.T) {
+	x := tier1writer.NewUnattendedFixture(t, admission.Profile{Name: "heavy", CPUMillis: 3000, RAMMiB: 4096, DiskMiB: 8192})
+	d := make([]unattendedDaemon, 2)
+	for i, h := range x.Hosts {
+		d[i] = openUnattendedDaemon(t, x, h, t.TempDir())
+		if err := os.WriteFile(d[i].cfg.Hosts[0].OnboardedMarker, []byte("commissioned"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	x.QueueBoth(91, 92)
+	start := make(chan struct{})
+	ready := make(chan laneprovision.DriveReport, 2)
+	errs := make(chan error, 2)
+	for _, daemon := range d {
+		go func() {
+			<-start
+			report, err := daemon.p.DriveDemand(t.Context(), daemon.cfg, daemon.source)
+			ready <- report
+			errs <- err
+		}()
+	}
+	close(start)
+	for range 2 {
+		r := <-ready
+		if err := <-errs; err != nil || r.Ready == nil {
+			t.Fatalf("mixed-size reservation %+v %v", r, err)
+		}
+	}
+	want := admission.Resources{CPU: 4000, RAM: 5120, Disk: 12288, Runners: 2}
+	check := func(n int) {
+		t.Helper()
+		state, err := x.Server.Store().ReadBrokerGrantState(t.Context())
+		if err != nil || len(state.Grants) != n || state.Allocated.Global != want {
+			t.Fatalf("after %d grants: %+v %+v %v", n, state.Allocated, state.Grants, err)
+		}
+	}
+	check(0)
+	// Redeem B first although A's lane also belongs to the group. A retains
+	// its independent reservation with the exact originally selected job.
+	x.Queue(1, 92)
+	issueQueuedLaneGrant(t, x)
+	check(1)
+	assertState := func(wantA, wantB string) {
+		t.Helper()
+		rows, err := x.Server.Store().ReadDirLaneReservations(t.Context(), x.Group)
+		if err != nil || len(rows) != 2 {
+			t.Fatalf("mixed-size rows %+v %v", rows, err)
+		}
+		for _, r := range rows {
+			if r.WorkflowJobID == 91 && r.State == wantA && r.Pool == x.Hosts[0].Spec.GARMPoolID {
+				continue
+			}
+			if r.WorkflowJobID == 92 && r.State == wantB && r.Pool == x.Hosts[1].Spec.GARMPoolID {
+				continue
+			}
+			t.Fatalf("wrong transfer: %+v", r)
+		}
+	}
+	assertState("reserved", "consumed")
+	x.Queue(0, 91)
+	issueQueuedLaneGrant(t, x)
+	check(2)
+	assertState("consumed", "consumed")
+	_, retireB := x.StartJob(1, 92, "runner-successor", 456)
+	_, retireA := x.StartJob(0, 91, "runner-original", 123)
+	retireB(false)
+	retireA(true)
+	assertState("released", "consumed")
+	state, err := x.Server.Store().ReadBrokerGrantState(t.Context())
+	if err != nil || state.Allocated.Global != (admission.Resources{CPU: 3000, RAM: 4096, Disk: 8192, Runners: 1}) {
+		t.Fatalf("heavy charge lost while retirement held: %+v %v", state.Allocated, err)
+	}
+	retireB(true)
+	assertState("released", "released")
+	state, err = x.Server.Store().ReadBrokerGrantState(t.Context())
+	if err != nil || state.Allocated.Global != (admission.Resources{}) {
+		t.Fatalf("final mixed-size balance: %+v %v", state.Allocated, err)
+	}
+}
+
+func TestUnattendedDrainingHostWaitsForReconciliation(t *testing.T) {
+	x := tier1writer.NewUnattendedFixture(t)
+	d := openUnattendedDaemon(t, x, x.Hosts[0], t.TempDir())
+	if err := os.WriteFile(d.cfg.Hosts[0].OnboardedMarker, []byte("commissioned"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	x.Queue(0, 91)
+	store := x.Server.Store()
+	reconcile := func(available bool) {
+		t.Helper()
+		barrier, err := store.BeginReconciliation(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var inventory admission.InventorySnapshot
+		for i, h := range x.Hosts {
+			inventory.Hosts = append(inventory.Hosts, admission.HostObservation{Host: h.Spec.Host, ObservedAt: time.Now().UTC(), Healthy: i != 0 || available, GarmComplete: true, IncusComplete: true, OperationsComplete: true, Bounded: true})
+		}
+		if err := store.CompleteReconciliation(t.Context(), barrier, inventory); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkHeld := func() {
+		t.Helper()
+		if r := d.drive(t); r.Ready != nil || x.Hosts[0].AllocationCount() != 0 {
+			t.Fatalf("unavailable host mutated: %+v", r)
+		}
+	}
+	if err := store.SetHostMode(t.Context(), "host-a", "draining"); err != nil {
+		t.Fatal(err)
+	}
+	reconcile(true)
+	checkHeld()
+	if err := store.SetHostMode(t.Context(), "host-a", "enabled"); err != nil {
+		t.Fatal(err)
+	}
+	checkHeld()
+	reconcile(false)
+	checkHeld()
+	reconcile(true)
+	if r := d.drive(t); r.Ready == nil || r.Ready.Host != "host-a" || x.Hosts[0].AllocationCount() != 1 {
+		t.Fatalf("fresh healthy host did not resume: %+v", r)
+	}
+}

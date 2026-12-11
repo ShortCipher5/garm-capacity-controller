@@ -190,7 +190,7 @@ func (s *SQLiteStore) InspectGuardedTier1Status(ctx context.Context) (GuardedTie
 		}
 		report.GlobalRunners = allocated.Global.Runners
 		for _, g := range policy.Groups {
-			used, ok := g.Charged(allocated)
+			used, ok := groups.charged(g.ID, allocated)
 			if !ok {
 				return ErrDenied
 			}

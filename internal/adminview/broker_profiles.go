@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -194,6 +195,10 @@ func (h *Handler) serveBrokerProfiles(w http.ResponseWriter, r *http.Request) {
 			request.SourceIdentity = observation.SourceIdentity()
 		}
 		profile, err := h.store.RegisterBrokerPoolProfile(ctx, request, observation, recipe.Policies)
+		if errors.Is(err, admission.ErrGroupMembership) {
+			fail(422, "size changes require a fresh inventory and no retained runner charges for this pool")
+			return
+		}
 		if err != nil {
 			h.audit("broker profile registration not confirmed")
 			fail(409, "registration not confirmed; reload and review size, ownership and native policy")

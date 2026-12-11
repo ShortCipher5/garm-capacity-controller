@@ -263,6 +263,11 @@ func (s *SQLiteStore) RegisterBrokerPoolProfile(ctx context.Context, r BrokerPoo
 		if old.Sequence != r.ExpectedProfileSequence {
 			return ErrBrokerProfile
 		}
+		if old.Sequence != 0 && old.SizeProfile != v.SizeProfile {
+			if err := checkProfileReassignment(tx, config, old, v, now); err != nil {
+				return err
+			}
+		}
 		if err = sqliteAudit(tx, "broker_profile_recorded", pool.Pool, now); err != nil {
 			return err
 		}

@@ -1,0 +1,130 @@
+import React, { useEffect, useState } from "react";
+
+const resources = [
+  ["cpu_millis", "CPU"], ["ram_mib", "RAM"], ["disk_mib", "disk"], ["runners", "runner slots"],
+];
+const preferenceKey = "garm.console.notifications.v1";
+const defaults = { percent: 90, health: true, held: true };
+
+function preferences() {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(preferenceKey));
+    if ([70, 80, 90, 100].includes(saved?.percent) &&
+        typeof saved.health === "boolean" && typeof saved.held === "boolean") {
+      return { percent: saved.percent, health: saved.health, held: saved.held };
+    }
+  } catch { /* A private browser can still use session-only settings. */ }
+  return defaults;
+}
+
+function budgetMessage(limit, used, threshold) {
+  if (!limit || !used) return "";
+  return resources.filter(([key]) => limit[key] > 0 && used[key] >= limit[key] * threshold / 100)
+    .map(([, label]) => label).join(", ");
+}
+
+export function FleetAttention({ data, scaling, settings, setSettings, groupReaderAvailable }) {
+  const alerts = [];
+  for (const host of data.hosts) {
+    const dims = budgetMessage(host.budget, host.allocated, settings.percent);
+    if (dims) alerts.push([host.id, `At least ${settings.percent}% of declared capacity in use (${dims}).`, "servers"]);
+    if (settings.health && host.backend_binding_status === "unbound") alerts.push([host.id, "Connection unverified. Inspect enrollment before enabling placement.", "servers"]);
+    else if (settings.health && !host.observation_fresh) alerts.push([host.id, "Observation stale or unavailable. Check the server connection.", "servers"]);
+    else if (settings.health && !host.last_observed_healthy) alerts.push([host.id, "Last observation reported unhealthy. Inspect server health.", "servers"]);
+    if (settings.held && host.runner_states?.held > 0) alerts.push([host.id, `${host.runner_states.held} held. Inspect the original allocation before returning capacity.`, "lifecycle"]);
+  }
+  for (const group of scaling?.groups ?? []) {
+    const dims = budgetMessage(group.limit, group.charged, settings.percent);
+    if (dims) alerts.push([group.name || group.id, `At least ${settings.percent}% of the group budget in use (${dims}).`, "scaling-limits"]);
+  }
+  return <section className="card fleet-attention" aria-labelledby="fleet-attention">
+    <h2 id="fleet-attention">Needs attention <small>{alerts.length}</small></h2>
+    <div role="status">{alerts.length ? <ul>{alerts.map(([scope, reason, target]) =>
+      <li key={scope + reason}><a href={`#${target}`}><strong>{scope}</strong> · {reason}</a></li>)}</ul> :
+      <p>No warnings from the available observations at this threshold.</p>}</div>
+    {scaling?.observed_at ? <p className="muted">Group usage observed {new Date(scaling.observed_at).toLocaleString()}.</p> :
+      <p className="muted">{groupReaderAvailable ? <>Read the <a href="#scaling-limits">scaling summary</a> to include group usage.</> : "Group usage unavailable."}</p>}
+    <details id="notification-settings"><summary>Notification settings</summary>
+      <label>Warn when a declared budget reaches
+        <select value={settings.percent} onChange={e => setSettings({ ...settings, percent: Number(e.target.value) })}>
+          {[70, 80, 90, 100].map(n => <option key={n} value={n}>{n}%</option>)}
+        </select>
+      </label>
+      <label><input type="checkbox" checked={settings.health} onChange={e => setSettings({ ...settings, health: e.target.checked })} /> Warn about stale or unhealthy servers</label>
+      <label><input type="checkbox" checked={settings.held} onChange={e => setSettings({ ...settings, held: e.target.checked })} /> Warn about held runners</label>
+    </details>
+  </section>;
+}
+
+export function useWarningPreferences() {
+  const [settings, set] = useState(preferences);
+  function save(next) {
+    set(next);
+    try { window.localStorage.setItem(preferenceKey, JSON.stringify(next)); } catch { /* Session remains usable. */ }
+  }
+  return [settings, save];
+}
+
+export function FleetNavigation({ catalog, history, sizing, managesRepos }) {
+  const [hash, setHash] = useState("overview");
+  useEffect(() => {
+    const update = () => setHash(window.location.hash.slice(1) || "overview");
+    update();
+    window.addEventListener("hashchange", update);
+    return () => window.removeEventListener("hashchange", update);
+  }, []);
+  const links = [
+    ["overview", "Overview"], ["servers", "Servers"], [managesRepos ? "garm-management" : "pools", "Repositories"],
+    ["broker-policy", "Scaling groups"], ["profiles", "Profiles"],
+    ...(history ? [["ci-health", "CI Health"]] : []), ...(sizing ? [["ci-health-sizing", "Runner sizing"]] : []),
+    ...(catalog ? [["github-repository-catalog", "Repository catalog"]] : []),
+    ["hosts", "Hosts"], ["events", "Audit events"], ["notification-settings", "Settings"],
+  ];
+  return <nav aria-label="Fleet navigation">{links.map(([id, label]) =>
+    <a className={hash === id ? "nav active" : "nav"} href={`#${id}`} key={id}
+      aria-current={hash === id ? "location" : undefined}
+      onClick={id === "notification-settings" ? () => { const el = document.getElementById(id); if (el) el.open = true; } : undefined}>{label}</a>
+  )}</nav>;
+}
+
+export function SetupGuide({ data }) {
+  if (data.hosts.length && data.pools.length) return null;
+  return <section className="card setup-guide"><h2>Set up your fleet</h2><ol>
+    <li><a href="#servers">Inspect and enroll a server</a> · {data.hosts.length} configured</li>
+    <li><a href={data.garm_management_available ? "#garm-management" : "#pools"}>Review repository pools</a> · {data.pools.length} configured</li>
+    <li><a href="#profiles">Choose runner sizes</a> and <a href="#broker-policy">set shared group limits</a>.</li>
+  </ol></section>;
+}
+
+const laneStatus = {
+  reserved: "Capacity reserved. The writer is waiting for the allocation and grant to be matched.",
+  consumed: "Allocation charged. Capacity stays in use through verified retirement.",
+  released: "The original retirement returned capacity to the shared budget.",
+};
+
+export function FleetSummary({ data }) {
+  const summary = data.fleet_summary;
+  const sections = [
+    ["Servers", data.hosts.length, "#servers"],
+    ["Repository pools", data.pools.length, "#pools"],
+    ["Repositories in policy", summary?.policy_repositories, "#broker-policy"],
+    ["Scaling groups", summary?.scaling_groups, "#broker-policy"],
+  ];
+  const counts = ["active", "idle", "provisioning", "retiring", "held", "reserved", "other"];
+  const covered = data.hosts.length > 0 && data.hosts.every(h => counts.every(k =>
+    Number.isSafeInteger(h.runner_states?.[k]) && h.runner_states[k] >= 0) &&
+    counts.reduce((sum,k) => sum + h.runner_states[k], 0) === h.allocated.runners);
+  return <section className="card fleet-summary" aria-label="Fleet inventory">
+    <dl>{sections.map(([label,value,href]) => <div key={label}><dt><a href={href} aria-label={`Inspect ${label.toLowerCase()}`}>{label}</a></dt>
+      <dd>{Number.isSafeInteger(value) && value >= 0 ? value : "Unavailable"}</dd></div>)}</dl>
+    {covered && <p>Runner slots · {counts.map(k => [k, data.hosts.reduce((sum,h) => sum+h.runner_states[k],0)])
+      .filter(([k,n]) => k !== "other" || n > 0).map(([k,n]) => `${n} ${k}`).join(" · ")}</p>}
+    {Array.isArray(summary?.recent_lanes) && <details><summary>Recent allocation receipts</summary>
+      {summary.recent_lanes.length === 0 ? <p>No unattended allocations recorded.</p> : <ul>
+        {summary.recent_lanes.map(lane => <li key={lane.request_key}><strong>Job {lane.job_id} · {lane.host}</strong>
+          <p>{Object.hasOwn(laneStatus,lane.state) ? laneStatus[lane.state] : "Outcome unavailable."}</p>
+          <p>Pool {lane.pool} · Workflow {lane.workflow_id}</p>
+          <p>Original request <code>{lane.request_key}</code></p></li>)}</ul>}
+    </details>}
+  </section>;
+}

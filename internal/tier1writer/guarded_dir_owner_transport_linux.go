@@ -134,7 +134,7 @@ func (c *guardedDirOwnerClient) Retire(ctx context.Context, generation uint64, o
 func GuardedDirOwnerHandler(base http.Handler, owner GuardedDirProviderOwner, writerLeaf string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case dirOwnerStockPath, dirOwnerPreparePath, dirOwnerCreatePath, dirOwnerObservePath, dirOwnerRetirePath:
+		case dirOwnerStockPath, dirOwnerPreparePath, dirOwnerCreatePath, dirOwnerObservePath, dirOwnerRetirePath, dirOwnerCountersPath:
 		default:
 			if base != nil {
 				base.ServeHTTP(w, r)
@@ -187,6 +187,14 @@ func GuardedDirOwnerHandler(base http.Handler, owner GuardedDirProviderOwner, wr
 				return
 			}
 			err, value = observer.Observe(r.Context(), original), struct{}{}
+		case dirOwnerCountersPath:
+			var original nativeidentity.DirIncarnation
+			reader, ok := owner.(dirCounterReader)
+			if !ok || !decode(&original) || !original.Valid() {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			value, err = reader.AllocationCounters(r.Context(), original)
 		case dirOwnerRetirePath:
 			var in dirOwnerRetireRequest
 			retirer, ok := owner.(guardedDirOriginalRetirer)

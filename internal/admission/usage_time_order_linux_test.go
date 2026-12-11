@@ -51,6 +51,36 @@ func TestUsageHistoryOrdersWithinSecondBeforeApplyingLimit(t *testing.T) {
 	}
 }
 
+func TestUsageHistoryRetentionPreservesPreciseCutoffAndDurableAccounting(t *testing.T) {
+	s := sqliteFixtureStore(t, fixture(time.Now()), true)
+	ctx := t.Context()
+	cutoff := time.Date(2026, 12, 1, 0, 0, 0, 123456000, time.UTC)
+	for _, host := range []string{"a", "b"} {
+		for _, at := range []time.Time{cutoff.Add(-time.Nanosecond), cutoff, cutoff.Add(time.Nanosecond)} {
+			if err := s.RecordUsageSample(ctx, host, at, 0, 0, 0, "fixture"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	before, err := s.ReadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if more, err := s.PruneUsageSamples(ctx, cutoff); err != nil || more {
+		t.Fatalf("prune must clear the expired rows in one batch: more=%v err=%v", more, err)
+	}
+	for _, host := range []string{"a", "b"} {
+		rows, err := s.UsageHistory(ctx, host, time.Time{}, 10)
+		if err != nil || len(rows) != 2 || !rows[0].SampledAt.Equal(cutoff) || !rows[1].SampledAt.Equal(cutoff.Add(time.Nanosecond)) {
+			t.Fatalf("incorrect retention for %s: %+v %v", host, rows, err)
+		}
+	}
+	after, err := s.ReadSnapshot(ctx)
+	if err != nil || after.Epoch != before.Epoch || after.Ready != before.Ready || after.Allocated.Global != before.Allocated.Global || len(after.Audit) != len(before.Audit) {
+		t.Fatalf("history maintenance changed ledger state: %+v %v", after, err)
+	}
+}
+
 func TestUsageHistoryIndexMigrationPreservesLegacyRowsAndDedupe(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "ledger.db")

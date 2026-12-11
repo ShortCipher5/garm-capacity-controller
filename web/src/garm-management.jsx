@@ -24,7 +24,7 @@ function PoolDisableChoice({ enabled }) {
     <p>Leave unchecked to keep the pool enabled.</p></>;
 }
 
-export function GarmManagement({ read, readEntities, readEntityPools, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, stockRepositoryID }) {
+export function GarmManagement({ read, readEntities, readEntityPools, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readBrokerPolicy, stockRepositoryID, fleetGeneration }) {
   const [snapshot,setSnapshot] = useState(null), [message,setMessage] = useState(""), [busy,setBusy] = useState(false), [review,setReview] = useState(null), [kind,setKind] = useState("pool"), [target,setTarget] = useState("");
   const [formEpoch,setFormEpoch] = useState(0), [draftDirty,setDraftDirty] = useState(false);
   const [conflictLatest,setConflictLatest] = useState(null);
@@ -153,13 +153,62 @@ export function GarmManagement({ read, readEntities, readEntityPools, readReposi
       }
     } finally { clearTimeout(timeout);active.current=null;if(mounted.current)setBusy(false); }
   }
+  const [policyIDs,setPolicyIDs] = useState([]);
+  const [policyStatus,setPolicyStatus] = useState("");
+  const policyLoad = useRef(null);
+  useEffect(() => () => policyLoad.current?.abort(), []);
+  async function inspectLinks() {
+    if (policyLoad.current || !readBrokerPolicy) return;
+    const controller = new AbortController();
+    policyLoad.current = controller;
+    const deadline = setTimeout(() => controller.abort(),10000);
+    setPolicyStatus("Loading linked repositories…");
+    try {
+      const current = await readBrokerPolicy({signal:controller.signal});
+      if (!mounted.current) return;
+      if (controller.signal.aborted) throw new Error("Read timed out.");
+      const ids = current.policy.repositories.map(repo=>repo.id);
+      setPolicyIDs(ids);
+      setPolicyStatus(ids.length ? `${ids.length} repositories linked in controller policy.` : "No repositories linked in controller policy.");
+    } catch {
+      if (mounted.current) {
+        setPolicyIDs([]);
+        setPolicyStatus("Linked repositories could not be read. Refresh the list to try again.");
+      }
+    } finally {
+      clearTimeout(deadline);
+      policyLoad.current = null;
+    }
+  }
   const repositories=snapshot?.settings?.repositories || [];
   const lifecycleRepositories=stockRepositoryID && !repositories.some(repo=>repo.id===stockRepositoryID)?
     [...repositories,{id:stockRepositoryID}]:repositories;
+  const allRepositories = [...lifecycleRepositories, ...policyIDs.filter(id=>!lifecycleRepositories.some(repo=>repo.id===id)).map(id=>({id}))];
   const choices=snapshot?(kind==="pool"?snapshot.settings.pools:snapshot.settings.repositories):[], selected=choices.find((v)=>v.id===target);
   const stale=review && (review.kind==="pool"?snapshot?.settings.pools:snapshot?.settings.repositories)?.find((v)=>v.id===review.change.target)?.fingerprint!==review.change.fingerprint;
   const reductionOnly=maximumReductionOnly(snapshot);
   const blocked=(review&&!reviewedReductionAllowed(snapshot,review))||needsRefresh||syncError||busy||!canEditGarm(snapshot)||snapshot?.write_blocked||uncertain.current||stale;
+  const linkedRepositories = typeof readRepositoryLifecycle === "function" && <section aria-label="Manage repositories">
+      <h3>Linked repositories</h3>
+      <p>Inspect runner limits, pause or resume placements, and review the charges that must settle before unlinking.</p>
+      {readBrokerPolicy && <button type="button" className="quiet" disabled={!!policyLoad.current} onClick={inspectLinks}>Load linked repositories</button>}
+      {policyStatus && <p role="status">{policyStatus}</p>}
+      {allRepositories.length > 0 && <RepositoryLifecyclePanel fleetGeneration={fleetGeneration} repositories={allRepositories} readLifecycle={readRepositoryLifecycle} />}
+      {!fleetGeneration && <details><summary>Add a stock GARM repository</summary>
+        <ol>
+          <li>Register the repository in stock GARM with the approved GitHub App credential. Keep the exact registration ID returned by GARM.</li>
+          <li>In <a href="#ssh-target-registration">Add Server</a>, inspect the commissioned target and open Stock GARM repository handoff. Review the authenticated GitHub identity, native registration and credential scope. Confirm the matching registration.</li>
+          <li>Review the disabled pool and its assigned server. Return here to inspect the repository and link its verified pool to capacity policy.</li>
+        </ol>
+        <p>If an acknowledgment was interrupted, check the original link status on the same target. An unavailable handoff requires the administrator to commission that registration and credential scope.</p>
+      </details>}
+      <a href="#broker-policy">Edit runner limits and group assignments</a>
+    </section>;
+  if (fleetGeneration) return <section className="card management" id="garm-management">
+    <h2>Repositories</h2>
+    <p>Manage placements for the repository registrations commissioned on this writer. Native registration and removal use the verified GARM handoff.</p>
+    {linkedRepositories}
+  </section>;
   return <section className="card management" id="garm-management">
     <h2>Garm settings</h2>
     {reductionOnly?<p><strong>Managed single-writer: maximum reductions only.</strong> This view can reduce a configured pool maximum through the authenticated supervisor. It cannot increase capacity, change idle minimums, enable or pause pools, edit tags or priority, or change repository balancing. A lower maximum is not a drain or proof that resources have been released.</p>:<p><strong>Existing installation: observe, do not adopt.</strong> Keep your existing stock Garm pools. Changes made in Garm are read back here; discovery does not transfer ownership, enroll a host, or enable automatic two-way writes. The separately provisioned managed single-writer installation is a different mode.</p>}
@@ -230,9 +279,7 @@ export function GarmManagement({ read, readEntities, readEntityPools, readReposi
     {reductionOnly&&snapshot?.managed_history_available===true&&snapshot.history.length===0&&<p>The last successful scoped supervisor read returned no recent receipts. This bounded view is not proof that no earlier operation occurred.</p>}
     {snapshot?.history_truncated && <p>Only bounded recent history is displayed. Older receipts remain in the authoritative journal; absence from this page does not mean an operation never happened.</p>}
     {snapshot?.history?.length > 0 && (!reductionOnly||snapshot.managed_history_available===true) && <div className="garm-audit"><h3>Historical Garm writer receipts</h3><p>Up to 25 scoped durable operation receipts from the last successful authenticated read. A confirmed receipt describes that original request, not current settings, runner retirement, free capacity or permission to increase capacity. Confirmation of another request never clears an unknown or pending write.</p><p>Shared management role, not individual operator attribution. On failed refresh these receipts are stale; preserve the authoritative journal and original request ID. Do not reset, replay, or infer an unknown outcome from matching current settings.</p>{snapshot.history.map((event)=><details key={event.request_id}><summary>{event.state}: {event.kind} / {event.target}</summary><p>{event.reason}</p><p>Request {event.request_id} · {event.created_at}</p><p>Before: {JSON.stringify(event.before)}</p><p>Desired: {JSON.stringify(event.desired)}</p>{event.result && <p>Recorded result: {JSON.stringify(event.result)}</p>}</details>)}</div>}
-    {lifecycleRepositories.length > 0 && typeof readRepositoryLifecycle === "function" && (
-      <RepositoryLifecyclePanel repositories={lifecycleRepositories} readLifecycle={readRepositoryLifecycle} />
-    )}
+    {linkedRepositories}
     {message&&<p role="status">{message}</p>}
   </section>;
 }

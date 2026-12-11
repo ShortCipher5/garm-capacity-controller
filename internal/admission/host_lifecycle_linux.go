@@ -96,6 +96,7 @@ type HostMonitorSummary struct {
 // active runner/charge state, pool/group links, verified identity summaries,
 // activation blockers, and safe controller-decommission blockers.
 type HostLifecycleSummary struct {
+	CommissionedBudget   *Resources             `json:"commissioned_budget,omitempty"`
 	HostID               string                 `json:"host_id"`
 	PolicyRevision       string                 `json:"policy_revision"`
 	Mode                 string                 `json:"mode"`
@@ -113,6 +114,7 @@ type HostLifecycleSummary struct {
 	Pools                []string               `json:"pools"`
 	Groups               []string               `json:"groups"`
 	NativeDomainBindings int                    `json:"native_domain_bindings"`
+	EnrollmentReview     *DiscoveryReview       `json:"enrollment_review,omitempty"`
 	ConnectedEnrollment  *HostEnrollmentSummary `json:"connected_enrollment,omitempty"`
 	MonitorAdoption      *HostMonitorSummary    `json:"monitor_adoption,omitempty"`
 	ActivationBlockers   []string               `json:"activation_blockers"`
@@ -154,6 +156,16 @@ func (s *SQLiteStore) ReadHostLifecycle(ctx context.Context, hostID string, prov
 				"and never edited via operator metadata; changing them requires re-verification or re-enrollment.",
 			DecommissionNotice: "Controller decommission removes the server from controller management and revokes its " +
 				"controller enrollment and monitor adoption while preserving audit history. It never wipes, powers off, or destroys infrastructure.",
+		}
+		// Both legacy and connected enrollment consume a single reviewed discovery
+		// in the host transaction. Preserve that original identity on readback.
+		var review DiscoveryReview
+		err = tx.QueryRowContext(ctx, `SELECT id,revision,profile FROM onboarding_reviews
+			WHERE consumed_by=? ORDER BY rowid DESC LIMIT 1`, hostID).Scan(&review.ID, &review.Revision, &review.Profile)
+		if err == nil {
+			out.EnrollmentReview = &review
+		} else if err != sql.ErrNoRows {
+			return err
 		}
 
 		for poolID, pool := range config.Pools {
@@ -265,6 +277,21 @@ func (s *SQLiteStore) ReadHostLifecycle(ctx context.Context, hostID string, prov
 		}
 
 		out.ActivationBlockers = s.computeHostActivationBlockersTx(tx, config, hostID, ready, provisioning)
+		if s.ActiveTier1WriterBound() {
+			act, _, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
+			if err != nil {
+				return err
+			}
+			if slices.ContainsFunc(act.Spec.Scopes, func(sc Tier1ScopePin) bool { return sc.Host == hostID }) {
+				ceiling, err := fleetHostBudget(tx, hostID, host.Budget)
+				if err != nil {
+					return err
+				}
+				out.CommissionedBudget = &ceiling
+			} else {
+				out.ActivationBlockers = append(out.ActivationBlockers, "This server is outside the active writer’s commissioned scope.")
+			}
+		}
 		out.DecommissionBlockers = computeHostDecommissionBlockers(config, hostID, out)
 		out.DecommissionReady = len(out.DecommissionBlockers) == 0
 		return nil

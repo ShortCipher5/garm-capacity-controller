@@ -217,3 +217,16 @@ func (s *CIHealthSource) PrepareObservedWorkflowRunLink(ctx context.Context, att
 		return link, nil
 	})
 }
+
+// EnrolledRunLink supplies a canonical destination from this reader's existing
+// repository enrollment. The history publisher separately verifies the exact
+// retained attempt and its current workflow permission before releasing it.
+func (s *CIHealthSource) EnrolledRunLink(ctx context.Context, repository, run int64) (demandrepair.WorkflowRunLink, error) {
+	return ciHealthRead(s, ctx, func(ctx context.Context, source *demandrepair.CIHealthSource) (demandrepair.WorkflowRunLink, error) {
+		link, err := source.WorkflowRunLink(source.SourceID(), repository, run)
+		if err != nil {
+			return demandrepair.WorkflowRunLink{}, err
+		}
+		return link.WithLocalLifetime(s.life), nil
+	})
+}

@@ -11,8 +11,7 @@ import (
 	"errors"
 	"io"
 	"os"
-	"sort"
-	"strings"
+	"slices"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -59,10 +58,11 @@ type PriorLookup func(key LaneKey) (string, error)
 // The exact repository, workflow definition and queued job are bound
 // together: a job id is not a workflow definition id.
 type DemandItem struct {
-	GroupID              string `json:"group_id"`
-	RepositoryNumericID  int64  `json:"repository_numeric_id"`
-	WorkflowDefinitionID int64  `json:"workflow_definition_id"`
-	WorkflowJobID        int64  `json:"workflow_job_id"`
+	CandidatePoolIDs     []string `json:"candidate_pool_ids,omitempty"`
+	GroupID              string   `json:"group_id"`
+	RepositoryNumericID  int64    `json:"repository_numeric_id"`
+	WorkflowDefinitionID int64    `json:"workflow_definition_id"`
+	WorkflowJobID        int64    `json:"workflow_job_id"`
 }
 
 // DemandSource reports admitted queued demand and lanes the writer already
@@ -75,19 +75,22 @@ type DemandSource interface {
 // HostConfig is the operator-rendered onboarding template for one enrolled
 // host. It carries no secrets: public pins and endpoints only.
 type HostConfig struct {
-	Host                  string `json:"host"`
-	LeaseEndpoint         string `json:"lease_endpoint"`
-	LeaseServerKeySHA256  string `json:"lease_server_key_sha256"`
-	ReaderEndpoint        string `json:"reader_endpoint,omitempty"`
-	OwnerEndpoint         string `json:"owner_endpoint"`
-	OwnerKey              string `json:"owner_public_key_hex"`
-	StorageKey            string `json:"storage_public_key_hex"`
-	PolicyGeneration      uint64 `json:"policy_generation"`
-	ExclusionPolicySHA256 string `json:"exclusion_policy_sha256"`
-	FreeFloorBytes        uint64 `json:"free_floor_bytes"`
+	Host                  string  `json:"host"`
+	AllowedWorkflowIDs    []int64 `json:"allowed_workflow_ids,omitempty"`
+	LeaseEndpoint         string  `json:"lease_endpoint"`
+	LeaseServerKeySHA256  string  `json:"lease_server_key_sha256"`
+	ReaderEndpoint        string  `json:"reader_endpoint,omitempty"`
+	OwnerEndpoint         string  `json:"owner_endpoint"`
+	OwnerKey              string  `json:"owner_public_key_hex"`
+	StorageKey            string  `json:"storage_public_key_hex"`
+	PolicyGeneration      uint64  `json:"policy_generation"`
+	ExclusionPolicySHA256 string  `json:"exclusion_policy_sha256"`
+	FreeFloorBytes        uint64  `json:"free_floor_bytes"`
 	// OnboardedMarker must exist (regular file, mode 0600) for the host to
 	// be eligible; one-time host onboarding writes it.
-	OnboardedMarker string `json:"onboarded_marker"`
+	OnboardedMarker  string `json:"onboarded_marker,omitempty"`
+	OnboardingConfig string `json:"onboarding_config,omitempty"`
+	OnboardingSHA256 string `json:"onboarding_sha256,omitempty"`
 	// Allocation is the rendered storage template; AllocationID, Controller,
 	// GroupID, Host and RepositoryID are substituted per lane.
 	Allocation dircustody.AllocateSpec `json:"allocation"`
@@ -124,11 +127,18 @@ func validHex64(s string) bool {
 
 // Validate enforces the wiring invariants before any effect runs.
 func (c ProductionConfig) Validate() error {
-	if c.Controller == "" || len(c.Hosts) == 0 {
+	if c.Controller == "" || len(c.Hosts) == 0 || len(c.AllowedRepositories) == 0 || len(c.AllowedRepositories) != len(c.AllowedWorkflows) {
 		return ErrHeld
 	}
+	repoUUIDs := map[string]bool{}
+	for numeric, uuid := range c.RepositoryIDs {
+		if numeric <= 0 || uuid == "" || repoUUIDs[uuid] {
+			return ErrHeld
+		}
+		repoUUIDs[uuid] = true
+	}
 	for group, repos := range c.AllowedRepositories {
-		if group == "" || len(repos) == 0 {
+		if group == "" || len(repos) == 0 || len(c.AllowedWorkflows[group]) == 0 {
 			return ErrHeld
 		}
 		for _, r := range repos {
@@ -151,13 +161,20 @@ func (c ProductionConfig) Validate() error {
 	for _, h := range c.Hosts {
 		if h.Host == "" || h.LeaseEndpoint == "" || h.OwnerEndpoint == "" ||
 			!validHex64(h.LeaseServerKeySHA256) || !validHex64(h.OwnerKey) || !validHex64(h.StorageKey) ||
-			h.PolicyGeneration == 0 || !validHex64(h.ExclusionPolicySHA256) || h.OnboardedMarker == "" {
+			h.PolicyGeneration == 0 || !validHex64(h.ExclusionPolicySHA256) || (h.OnboardedMarker == "" && h.OnboardingConfig == "" || (h.OnboardingConfig != "") != validHex64(h.OnboardingSHA256)) {
 			return ErrHeld
 		}
 		if _, dup := hosts[h.Host]; dup {
 			return ErrHeld
 		}
 		hosts[h.Host] = struct{}{}
+		seen := map[int64]bool{}
+		for _, wf := range h.AllowedWorkflowIDs {
+			if wf <= 0 || seen[wf] || !slices.Contains(c.AllowedWorkflows[h.Allocation.GroupID], wf) {
+				return ErrHeld
+			}
+			seen[wf] = true
+		}
 		if dircustody.ValidateAllocateSpec(h.Allocation) != nil {
 			return ErrHeld
 		}
@@ -191,14 +208,14 @@ func (e *ProductionEffects) hostConfig(host string) (HostConfig, bool) {
 }
 
 func (e *ProductionEffects) Paused(ctx context.Context) (bool, string, error) {
-	if e.cfg.DrainFile != "" {
-		if _, err := os.Stat(e.cfg.DrainFile); err == nil {
-			return true, "drain", nil
+	for _, gate := range []struct{ path, reason string }{{e.cfg.DrainFile, "drain"}, {e.cfg.PauseFile, "paused"}} {
+		if gate.path == "" {
+			continue
 		}
-	}
-	if e.cfg.PauseFile != "" {
-		if _, err := os.Stat(e.cfg.PauseFile); err == nil {
-			return true, "paused", nil
+		if _, err := os.Lstat(gate.path); err == nil {
+			return true, gate.reason, nil
+		} else if !os.IsNotExist(err) {
+			return true, "", HoldError{Class: "authority_unavailable", Err: err}
 		}
 	}
 	return false, "", nil
@@ -212,34 +229,32 @@ func (e *ProductionEffects) Eligible(ctx context.Context, key LaneKey) error {
 	if !ok {
 		return ErrIneligible
 	}
-	st, err := os.Stat(host.OnboardedMarker)
-	if err != nil || st.IsDir() {
+	if key.Controller != e.cfg.Controller || len(e.cfg.AllowedRepositories[key.GroupID]) == 0 || len(e.cfg.AllowedWorkflows[key.GroupID]) == 0 {
 		return ErrIneligible
 	}
-	queued, err := e.demand.Queued(ctx)
-	if err != nil {
-		return HoldError{Class: "authority_unavailable", Err: err}
-	}
-	approvedRepos := e.cfg.AllowedRepositories[key.GroupID]
-	approvedFlows := e.cfg.AllowedWorkflows[key.GroupID]
-	if len(approvedRepos) == 0 || len(approvedFlows) == 0 {
-		return ErrIneligible
-	}
-	for _, item := range queued {
-		if item.GroupID != key.GroupID {
-			continue
+	if host.OnboardingConfig != "" {
+		var config dircustody.OnboardingConfig
+		raw, err := securefiles.Read(host.OnboardingConfig, 1<<16)
+		if err != nil {
+			return HoldError{Class: "host_unavailable", Err: err}
 		}
-		if !containsInt64(approvedRepos, item.RepositoryNumericID) {
-			continue
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		var extra any
+		if dec.Decode(&config) != nil || dec.Decode(&extra) != io.EOF || config.Host != key.Host || config.Digest() != host.OnboardingSHA256 {
+			return ErrIneligible
 		}
-		// The numeric workflow-definition allowlist is enforced by the
-		// writer's rollout policy at admission (pinned by
-		// TestGuardedDirBrokerRejectsDeniedNumericRepositoryAndWorkflow);
-		// queued demand binds the observed workflow job identity, which the
-		// reservation records verbatim.
-		return nil
+		if !dircustody.CheckHostOnboarding(ctx, config).EligibleForSharedScaling {
+			return HoldError{Class: "host_unavailable", Err: ErrIneligible}
+		}
 	}
-	return ErrIneligible
+	if host.OnboardedMarker != "" {
+		st, err := os.Lstat(host.OnboardedMarker)
+		if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 {
+			return ErrIneligible
+		}
+	}
+	return nil
 }
 
 // Reserve claims the shared group slot in the writer's ledger BEFORE any
@@ -251,26 +266,14 @@ func (e *ProductionEffects) Eligible(ctx context.Context, key LaneKey) error {
 // reservation instead of claiming twice. The reservation transfers to the
 // placement charge in the grant transaction, so the slot is occupied exactly
 // once across reserve, transfer and release.
-func (e *ProductionEffects) Reserve(ctx context.Context, key LaneKey, laneID string) (json.RawMessage, error) {
-	item, err := e.oldestDemand(ctx, key.GroupID)
-	if err != nil {
-		return nil, err
+func (e *ProductionEffects) Reserve(ctx context.Context, key LaneKey, laneID string, item DemandItem) (json.RawMessage, error) {
+	host, ok := e.hostConfig(key.Host)
+	if !ok || !e.admits(key, host, item) {
+		return nil, ErrIneligible
 	}
 	planning, err := e.writer.ReadPlanningState(ctx)
 	if err != nil {
 		return nil, HoldError{Class: "authority_unavailable", Err: err}
-	}
-	// A live placement charge for the group's host pools occupies the slot:
-	// hold instead of claiming. The RPC below remains the actual claim; this
-	// gate only prevents staging a replacement against a running charge.
-	pools := map[string]struct{}{}
-	for _, h := range e.cfg.Hosts {
-		pools[h.Allocation.GARMPoolID] = struct{}{}
-	}
-	for _, charge := range planning.Charges {
-		if _, ours := pools[charge.Pool]; ours {
-			return nil, HoldError{Class: "capacity_in_flight", Err: errors.New("shared group cap charged by a live placement")}
-		}
 	}
 	res, err := e.writer.ReserveDirLane(ctx, tier1writer.GuardedDirLaneReserveRequest{
 		MutationHeader: tier1writer.MutationHeader{
@@ -279,14 +282,20 @@ func (e *ProductionEffects) Reserve(ctx context.Context, key LaneKey, laneID str
 		Reservation: admission.DirLaneReservation{
 			LaneID: laneID, Controller: key.Controller, GroupID: key.GroupID, Host: key.Host, Epoch: key.Epoch,
 			RepositoryNumericID: item.RepositoryNumericID, WorkflowDefinitionID: item.WorkflowDefinitionID,
-			WorkflowJobID: item.WorkflowJobID,
+			WorkflowJobID: item.WorkflowJobID, Pool: host.Allocation.GARMPoolID, RequestKey: laneAllocationID(key),
 		},
 	})
 	if err != nil {
-		if strings.Contains(err.Error(), "capacity_held") {
+		if errors.Is(err, admission.ErrDirLaneCapacityHeld) {
 			return nil, HoldError{Class: "capacity_in_flight", Err: err}
 		}
 		return nil, HoldError{Class: "lane_reserve_refused", Err: err}
+	}
+	row := res.Reservation
+	if row.LaneID != laneID || row.Host != key.Host || row.Epoch != key.Epoch || row.Controller != key.Controller || row.GroupID != key.GroupID ||
+		row.Pool != host.Allocation.GARMPoolID || row.RequestKey != laneAllocationID(key) || row.RepositoryNumericID != item.RepositoryNumericID ||
+		row.WorkflowDefinitionID != item.WorkflowDefinitionID || row.WorkflowJobID != item.WorkflowJobID || row.State != "reserved" || row.Generation != planning.Generation {
+		return nil, HoldError{Class: "lane_reserve_uncertain", Err: ErrHeld}
 	}
 	rec, _ := json.Marshal(map[string]any{
 		"lane_id": laneID, "group_id": key.GroupID, "epoch": key.Epoch, "generation": res.Reservation.Generation,
@@ -329,26 +338,32 @@ func (e *ProductionEffects) Release(ctx context.Context, key LaneKey, laneID str
 	return nil
 }
 
-// oldestDemand returns the oldest queued approved demand item for a group.
-func (e *ProductionEffects) oldestDemand(ctx context.Context, group string) (DemandItem, error) {
+// SelectDemand preserves stock queue order and pool eligibility. An
+// observed job can only replenish a pool GARM selected for its repository
+// and labels. The writer rechecks its own authenticated bindings.
+func (e *ProductionEffects) SelectDemand(ctx context.Context, key LaneKey) (DemandItem, error) {
+	host, ok := e.hostConfig(key.Host)
+	if !ok {
+		return DemandItem{}, ErrIneligible
+	}
 	queued, err := e.demand.Queued(ctx)
 	if err != nil {
 		return DemandItem{}, HoldError{Class: "authority_unavailable", Err: err}
 	}
 	for _, item := range queued {
-		if item.GroupID != group {
-			continue
+		if e.admits(key, host, item) {
+			return item, nil
 		}
-		if !containsInt64(e.cfg.AllowedRepositories[group], item.RepositoryNumericID) {
-			continue
-		}
-		// The numeric workflow-definition allowlist is enforced by the
-		// writer's rollout policy at admission; queued demand binds the
-		// observed workflow job identity, recorded verbatim on the
-		// reservation.
-		return item, nil
 	}
-	return DemandItem{}, HoldError{Class: "no_admitted_demand", Err: errors.New("no queued approved demand for group")}
+	return DemandItem{}, HoldError{Class: "no_admitted_demand", Err: ErrIneligible}
+}
+
+func (e *ProductionEffects) admits(key LaneKey, host HostConfig, item DemandItem) bool {
+	return item.GroupID == key.GroupID && item.WorkflowJobID > 0 &&
+		containsInt64(e.cfg.AllowedRepositories[key.GroupID], item.RepositoryNumericID) &&
+		containsInt64(e.cfg.AllowedWorkflows[key.GroupID], item.WorkflowDefinitionID) &&
+		(len(host.AllowedWorkflowIDs) == 0 || slices.Contains(host.AllowedWorkflowIDs, item.WorkflowDefinitionID)) &&
+		(item.CandidatePoolIDs == nil || e.cfg.RepositoryIDs[item.RepositoryNumericID] == host.Allocation.RepositoryID && slices.Contains(item.CandidatePoolIDs, host.Allocation.GARMPoolID))
 }
 
 // Allocate runs the host-local storage allocation for the lane's exact
@@ -384,10 +399,17 @@ func (e *ProductionEffects) Allocate(ctx context.Context, key LaneKey, reservati
 	spec.GroupID = key.GroupID
 	spec.Host = key.Host
 	spec.RepositoryID = repoUUID
-	_ = reserved
 	res, err := e.allocate(ctx, spec)
+	if errors.Is(err, dircustody.ErrSuccessorOwnerUnavailable) {
+		return nil, HoldError{Class: "successor_owner_unavailable", Err: err}
+	}
 	if err != nil {
 		return nil, HoldError{Class: "allocation_phase_hold", Err: err}
+	}
+	if res.Allocation.ID != spec.AllocationID || res.Allocation.RequestKey != spec.AllocationID || res.Allocation.Host != spec.Host ||
+		res.Allocation.Controller != spec.Controller || res.Allocation.GroupID != spec.GroupID || res.Allocation.GARMPoolID != spec.GARMPoolID ||
+		res.Allocation.RepositoryID != spec.RepositoryID {
+		return nil, HoldError{Class: "allocation_identity_conflict", Err: ErrHeld}
 	}
 	raw, err := json.Marshal(res)
 	if err != nil {
@@ -440,6 +462,7 @@ func (e *ProductionEffects) EnrollGeneration(ctx context.Context, key LaneKey, a
 			return nil, HoldError{Class: "authority_unavailable", Err: err}
 		}
 		delta.SupersedesAllocationSHA256 = digest
+		delta.Route.PreviousAllocationSHA = digest
 	}
 	raw, err := json.Marshal(delta)
 	if err != nil {
@@ -457,9 +480,17 @@ func (e *ProductionEffects) AttachRoute(ctx context.Context, key LaneKey, alloca
 	if err := json.Unmarshal(generation, &delta); err != nil {
 		return nil, HoldError{Class: "generation_enrollment_rejected", Err: errors.New("lane delta record missing")}
 	}
+	planning, err := e.writer.ReadPlanningState(ctx)
+	if err != nil {
+		return nil, HoldError{Class: "authority_unavailable", Err: err}
+	}
+	delta.MutationHeader = tier1writer.MutationHeader{OperationID: tier1writer.DeterministicOperationID("dir-lane-attach", key.id()), Generation: planning.Generation}
 	receipt, err := e.writer.AttachGuardedDirLane(ctx, delta)
 	if err != nil {
 		return nil, HoldError{Class: "lane_attach_refused", Err: err}
+	}
+	if receipt.OperationID != delta.OperationID || receipt.Generation != delta.Generation {
+		return nil, HoldError{Class: "lane_attach_uncertain", Err: ErrHeld}
 	}
 	raw, err := json.Marshal(receipt)
 	if err != nil {
@@ -529,7 +560,23 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 			groups = append(groups, item.GroupID)
 		}
 	}
-	sort.Strings(groups)
+	// A committed or uncertain operation can outlive the queue observation.
+	// Finish its own reconciliation even when GARM has already locked the job.
+	for group := range cfg.AllowedRepositories {
+		if _, ok := seen[group]; ok {
+			continue
+		}
+		for _, host := range cfg.Hosts {
+			st, err := p.LaneStatus(LaneKey{Controller: cfg.Controller, GroupID: group, Host: host.Host})
+			if err != nil {
+				return report, err
+			}
+			if !st.Sealed && !st.terminalReady() && (st.Demand != nil || len(st.Records["reserving"]) != 0) {
+				groups = append(groups, group)
+				break
+			}
+		}
+	}
 	for _, group := range groups {
 		for _, host := range cfg.Hosts {
 			key := LaneKey{Controller: cfg.Controller, GroupID: group, Host: host.Host}
@@ -558,9 +605,8 @@ func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, dem
 				key.Epoch = cur.Key.Epoch
 			}
 			if occupied {
-				break
+				continue
 			}
-			p.trackLane(key)
 			st, err := p.Drive(ctx, key)
 			if err != nil {
 				reason := st.HoldReason

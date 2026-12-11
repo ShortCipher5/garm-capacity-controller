@@ -40,7 +40,7 @@ func (h *Handler) serveHostLifecycle(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusNotFound, "server not found")
 		return
 	}
-	summary, err := h.store.ReadHostLifecycle(r.Context(), hostID, h.provision)
+	summary, err := h.store.ReadHostLifecycle(r.Context(), hostID, h.provision || h.fleetPolicyGeneration > 0)
 	switch {
 	case errors.Is(err, admission.ErrDenied):
 		fail(http.StatusNotFound, "server not found")

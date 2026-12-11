@@ -79,11 +79,11 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 			return fail()
 		}
 		budget := resources(p.Budget)
-		s.Pools[id] = capacitybroker.Pool{Budget: &budget, Repository: profile.Repository, Size: resources(profile.Size), Hosts: append([]string(nil), p.Hosts...)}
+		s.Pools[id] = capacitybroker.Pool{SizeProfile: state.PoolProfiles[id].SizeProfile, Budget: &budget, Repository: profile.Repository, Size: resources(profile.Size), Hosts: append([]string(nil), p.Hosts...)}
 		s.Repositories[profile.Repository] = capacitybroker.Repository{}
 	}
 	for _, r := range state.Policy.Repositories {
-		s.Repositories[r.ID] = capacitybroker.Repository{Weight: r.Weight, MaxRunners: r.MaxRunners}
+		s.Repositories[r.ID] = capacitybroker.Repository{Weight: r.Weight, Priority: r.Priority, MaxRunners: r.MaxRunners}
 		for _, p := range r.Pools {
 			pool, ok := s.Pools[p.ID]
 			if !ok || pool.Repository != r.ID {
@@ -95,17 +95,29 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 	}
 	groupCanRedeem := map[string]bool{}
 	if len(state.Policy.Groups) > 0 {
-		s.Groups = &capacitybroker.GroupHeadroom{ByPool: map[string]string{}, ByHost: map[string]string{}, Remaining: map[string]capacitybroker.Resources{}}
+		s.Groups = &capacitybroker.GroupHeadroom{ByPool: map[string]string{}, ByHost: map[string]string{}, SharedHosts: map[string][]string{}, Remaining: map[string]capacitybroker.Resources{}, ProfileRemaining: map[string]map[string]int64{}}
+		used, ok := state.Policy.GroupCharges(state.Allocated)
+		if !ok {
+			return fail()
+		}
 		for _, g := range state.Policy.Groups {
-			held, ok := g.Charged(state.Allocated)
-			if !ok {
-				return fail()
+			held := used[g.ID]
+			// Existing policies use zero for no additional group disk ceiling.
+			disk := globalBudget[2]
+			if g.Limit.Disk > 0 {
+				disk = max(0, g.Limit.Disk-held.Disk)
 			}
-			// Disk is deliberately bounded by the global/host/pool ceilings, not by groups.
-			s.Groups.Remaining[g.ID] = capacitybroker.Resources{max(0, g.Limit.CPU-held.CPU), max(0, g.Limit.RAM-held.RAM), globalBudget[2], max(0, g.Limit.Runners-held.Runners)}
-			groupCanRedeem[g.ID] = held.CPU <= g.Limit.CPU && held.RAM <= g.Limit.RAM && held.Runners <= g.Limit.Runners
+			s.Groups.Remaining[g.ID] = capacitybroker.Resources{max(0, g.Limit.CPU-held.CPU), max(0, g.Limit.RAM-held.RAM), disk, max(0, g.Limit.Runners-held.Runners)}
+			groupCanRedeem[g.ID] = (g.Limit.Disk == 0 || held.Disk <= g.Limit.Disk) && held.CPU <= g.Limit.CPU && held.RAM <= g.Limit.RAM && held.Runners <= g.Limit.Runners
 			for _, h := range g.Hosts {
-				s.Groups.ByHost[h] = g.ID
+				if ids, shared := s.Groups.SharedHosts[h]; shared {
+					s.Groups.SharedHosts[h] = append(ids, g.ID)
+				} else if previous := s.Groups.ByHost[h]; previous != "" {
+					delete(s.Groups.ByHost, h)
+					s.Groups.SharedHosts[h] = []string{previous, g.ID}
+				} else {
+					s.Groups.ByHost[h] = g.ID
+				}
 			}
 			for _, id := range g.Pools {
 				s.Groups.ByPool[id] = g.ID
@@ -120,6 +132,38 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 				}
 			}
 		}
+	}
+	// Every member pool contributes its retained runners to the captured profile.
+	// Profile changes with outstanding charges are fenced by admission.
+	profileOverCap := map[string]map[string]bool{}
+	for _, g := range state.Policy.Groups {
+		if len(g.ProfileLimits) == 0 {
+			continue
+		}
+		remaining := make(map[string]int64, len(g.ProfileLimits))
+		for profile, limit := range g.ProfileLimits {
+			remaining[profile] = limit
+		}
+		for pool, group := range s.Groups.ByPool {
+			if group != g.ID {
+				continue
+			}
+			name := s.Pools[pool].SizeProfile
+			if name == "" {
+				return fail()
+			}
+			if _, limited := remaining[name]; limited {
+				remaining[name] -= state.Allocated.Pools[pool].Runners
+			}
+		}
+		profileOverCap[g.ID] = map[string]bool{}
+		for name, count := range remaining {
+			if count < 0 {
+				profileOverCap[g.ID][name] = true
+				remaining[name] = 0
+			}
+		}
+		s.Groups.ProfileRemaining[g.ID] = remaining
 	}
 	for _, c := range charges {
 		s.Charges = append(s.Charges, capacitybroker.Charge{ID: c.ID, Host: c.Host, Pool: c.Pool, Resources: resources(c.Resources)})
@@ -139,8 +183,8 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 				}
 			}
 			if groups := s.Groups; groups != nil {
-				group := groups.ByHost[g.Spec.Host]
-				if group != groups.ByPool[g.Spec.Authority.PoolID] || (group != "" && !groupCanRedeem[group]) {
+				group := groups.ByPool[g.Spec.Authority.PoolID]
+				if !groups.Allows(group, g.Spec.Host) || (group != "" && (!groupCanRedeem[group] || profileOverCap[group][s.Pools[g.Spec.Authority.PoolID].SizeProfile])) {
 					continue
 				}
 			}

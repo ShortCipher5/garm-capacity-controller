@@ -102,6 +102,7 @@ type writerJobUsage struct {
 	cancel             context.CancelFunc
 	done               chan struct{}
 	cycle              sync.Mutex
+	queue              cihealthsource.QueueSightings
 	historyUnavailable atomic.Bool
 }
 
@@ -337,6 +338,7 @@ func (u *writerJobUsage) publish(ctx context.Context) bool {
 	defer cancel()
 	end := time.Now().UTC().Truncate(time.Second)
 	cycle, err := cihealthsource.ReadCycle(ctx, u.source, u.repos, end.Add(-24*time.Hour), end)
+	cycle = u.queue.Observe(cycle)
 	if err != nil || cycle.State() == cihealthsource.CycleUnavailable || !u.current(ctx) {
 		u.snapshot.Withdraw()
 		return false
@@ -371,7 +373,10 @@ func (u *writerJobUsage) publishUsageCycle(ctx context.Context, cycle cihealthso
 	for _, fact := range cycle.Facts() {
 		for _, job := range fact.Jobs {
 			if len(usage) < cap(usage) {
-				if proof, ok := u.timing.ObserveJobUsage(ctx, cycle, u.sidecar, job.Key); ok {
+				// The acquisition deadline ends after this call. Serve the
+				// checked observation under the writer lifetime and its own
+				// shorter source and sidecar leases.
+				if proof, ok := u.timing.ObserveJobUsage(u.life, cycle, u.sidecar, job.Key); ok {
 					usage = append(usage, proof)
 				}
 			}
@@ -381,7 +386,7 @@ func (u *writerJobUsage) publishUsageCycle(ctx context.Context, cycle cihealthso
 		u.snapshot.Withdraw()
 		return false
 	}
-	trends, err := u.timing.SummarizeObservedTrendsWithUsage(ctx, cycle, u.sidecar)
+	trends, err := u.timing.SummarizeObservedTrendsWithUsage(u.life, cycle, u.sidecar)
 	if !current(ctx) {
 		u.snapshot.Withdraw()
 		return false

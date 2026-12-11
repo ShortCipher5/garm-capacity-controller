@@ -43,6 +43,7 @@ function SharedGroupCapacity({ group }) {
   const dimensions = [
     ["CPU", limit.cpu_millis, charged.cpu_millis],
     ["RAM", limit.ram_mib, charged.ram_mib],
+    ...(limit.disk_mib > 0 ? [["disk", limit.disk_mib, charged.disk_mib]] : []),
     ["runner slots", limit.runners, charged.runners],
   ];
   const zero = dimensions.filter(([, cap]) => cap === 0).map(([name]) => name);
@@ -73,7 +74,7 @@ function PoolHoldAction({ hold, settingsObserved }) {
   }
 }
 
-export function ScalingLimitsSummary({ read, initialView = null }) {
+export function ScalingLimitsSummary({ read, initialView = null, onObservation }) {
   const [view, setView] = useState(initialView);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
@@ -83,9 +84,11 @@ export function ScalingLimitsSummary({ read, initialView = null }) {
     setBusy(true);
     setMessage("");
     setView(null);
+    onObservation?.(null);
     try {
       const next = await read();
       setView(next);
+      onObservation?.(next);
     } catch (err) {
       setView(null);
       setMessage(err instanceof Error ? err.message : "Scaling and limit summary is unavailable.");

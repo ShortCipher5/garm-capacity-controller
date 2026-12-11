@@ -265,7 +265,7 @@ test("ci-health timing renders per-job usage states without inventing zeros", as
   const cacheDir = await mkdtemp(join(tmpdir(), "garm-ci-health-usage-render-"));
   let server;
   try {
-    server = await createServer({cacheDir, server: {middlewareMode: true, hmr: false}, appType: "custom"});
+    server = await createServer({cacheDir, optimizeDeps: {noDiscovery: true, include: []}, server: {middlewareMode: true, hmr: false, ws: false}, appType: "custom"});
     const {CIHealthTiming} = await server.ssrLoadModule("/src/ci-health.jsx");
     const render = (snapshot) => renderToStaticMarkup(React.createElement(CIHealthTiming, {snapshot, showUsage: true, now: Date.parse("2026-01-02T03:04:36Z")}));
 

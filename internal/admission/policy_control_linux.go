@@ -23,6 +23,7 @@ var ErrHostDecommissionBlocked = errors.New("server decommission blocked by acti
 // controller decommission/draft removal. It never contacts Garm or destroys
 // host infrastructure.
 type PolicyChange struct {
+	RequestID    string        `json:"request_id,omitempty"`
 	Revision     string        `json:"revision"`
 	Action       string        `json:"action"`
 	Target       string        `json:"target"`
@@ -88,158 +89,180 @@ func (s *SQLiteStore) ApplyAdminPolicyChange(ctx context.Context, change PolicyC
 }
 
 func (s *SQLiteStore) applyPolicyChange(ctx context.Context, change PolicyChange, managed, provisioning bool) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		return s.applyPolicyChangeTx(ctx, tx, change, managed, provisioning, false)
+	})
+}
+
+func (s *SQLiteStore) applyPolicyChangeTx(ctx context.Context, tx *sql.Tx, change PolicyChange, managed, provisioning, activeWriter bool) error {
+	if change.RequestID != "" && (!managed || !ValidOnboardingRequestID(change.RequestID)) {
+		return ErrDenied
+	}
 	if change.Action != "pool_detach_host" && change.Host != "" {
 		return ErrDenied
 	}
 	if len(change.Revision) != 64 || !validAdminText(change.Reason, 256) || len(change.Target) > 256 || (change.Target != "" && !validAdminText(change.Target, 256)) {
 		return ErrDenied
 	}
-	return s.transaction(ctx, func(tx *sql.Tx) error {
-		config, ready, _, _, err := sqliteMetadata(tx)
-		if err != nil {
-			return err
+
+	config, ready, _, _, err := sqliteMetadata(tx)
+	if err != nil {
+		return err
+	}
+	before := PolicyRevision(config)
+	if change.Revision != before {
+		return ErrPolicyConflict
+	}
+	var old any
+	switch change.Action {
+	case "global_budget":
+		if change.Target != "" || change.Budget == nil || change.Mode != "" || change.CPUCapMillis != nil || change.Metadata != nil {
+			return ErrDenied
 		}
-		before := PolicyRevision(config)
-		if change.Revision != before {
-			return ErrPolicyConflict
+		old = config.Global
+		config.Global = *change.Budget
+	case "host_budget", "host_mode":
+		host, ok := config.Hosts[change.Target]
+		if !ok || change.Metadata != nil {
+			return ErrDenied
 		}
-		var old any
-		switch change.Action {
-		case "global_budget":
-			if change.Target != "" || change.Budget == nil || change.Mode != "" || change.CPUCapMillis != nil || change.Metadata != nil {
+		if change.Action == "host_budget" {
+			if change.Budget == nil || change.Mode != "" {
 				return ErrDenied
 			}
-			old = config.Global
-			config.Global = *change.Budget
-		case "host_budget", "host_mode":
-			host, ok := config.Hosts[change.Target]
-			if !ok || change.Metadata != nil {
-				return ErrDenied
-			}
-			if change.Action == "host_budget" {
-				if change.Budget == nil || change.Mode != "" {
+			if change.CPUCapMillis != nil {
+				// The cap is display-only today, but it must never exceed the
+				// host CPU budget it annotates. Zero clears the cap.
+				if *change.CPUCapMillis < 0 || (*change.CPUCapMillis > 0 && *change.CPUCapMillis > change.Budget.CPU) {
 					return ErrDenied
 				}
-				if change.CPUCapMillis != nil {
-					// The cap is display-only today, but it must never exceed the
-					// host CPU budget it annotates. Zero clears the cap.
-					if *change.CPUCapMillis < 0 || (*change.CPUCapMillis > 0 && *change.CPUCapMillis > change.Budget.CPU) {
-						return ErrDenied
-					}
-					host.CPUCapMillis = *change.CPUCapMillis
+				host.CPUCapMillis = *change.CPUCapMillis
+			}
+			old = host.Budget
+			host.Budget = *change.Budget
+		} else {
+			if change.Budget != nil || change.CPUCapMillis != nil || (change.Mode != "enabled" && change.Mode != "disabled" && change.Mode != "draining") {
+				return ErrDenied
+			}
+			if managed && change.Mode == "enabled" && host.Mode != "enabled" {
+				if err := s.checkHostActivation(tx, config, change.Target, ready && provisioning); err != nil {
+					return err
 				}
-				old = host.Budget
-				host.Budget = *change.Budget
-			} else {
-				if change.Budget != nil || change.CPUCapMillis != nil || (change.Mode != "enabled" && change.Mode != "disabled" && change.Mode != "draining") {
-					return ErrDenied
-				}
-				if managed && change.Mode == "enabled" && host.Mode != "enabled" {
-					if err := s.checkHostActivation(tx, config, change.Target, ready && provisioning); err != nil {
-						return err
-					}
-				}
-				old = host.Mode
-				host.Mode = change.Mode
 			}
-			config.Hosts[change.Target] = host
-		case "host_metadata":
-			host, ok := config.Hosts[change.Target]
-			if !ok || change.Budget != nil || change.CPUCapMillis != nil || change.Mode != "" || change.Metadata == nil {
-				return ErrDenied
-			}
-			normalized, ok := normalizeHostMetadata(change.Metadata)
-			if !ok {
-				return ErrDenied
-			}
-			old = host.Metadata
-			host.Metadata = normalized
-			config.Hosts[change.Target] = host
-		case "host_decommission":
-			if change.Budget != nil || change.CPUCapMillis != nil || change.Mode != "" || change.Metadata != nil {
-				return ErrDenied
-			}
-			host, exists := config.Hosts[change.Target]
-			if !exists {
-				return ErrDenied
-			}
-			if err := s.decommissionHostTx(ctx, tx, config, change.Target, change.Reason); err != nil {
-				return err
-			}
-			old = host
-			delete(config.Hosts, change.Target)
-		case "host_draft_remove":
-			if change.Budget != nil || change.CPUCapMillis != nil || change.Mode != "" || change.Metadata != nil {
-				return ErrDenied
-			}
-			host, exists := config.Hosts[change.Target]
-			if !managed || provisioning || !exists || host.Mode != "disabled" || host.Healthy ||
-				len(config.Hosts) <= 1 || hostHasPool(config, change.Target) {
-				return ErrHostDraftRemoval
-			}
-			if err := checkHostDraftRemoval(tx, change.Target); err != nil {
-				return err
-			}
-			old = host
-			delete(config.Hosts, change.Target)
-			if err := sqliteAudit(tx, "host_draft_removed", change.Target, s.now()); err != nil {
-				return err
-			}
-		case "pool_detach_host":
-			if !managed || !validHostID(change.Host) || change.Mode != "" || change.Budget != nil || change.CPUCapMillis != nil || change.Metadata != nil {
-				return ErrDenied
-			}
-			pool, ok := config.Pools[change.Target]
-			host, enrolled := config.Hosts[change.Host]
-			if !ok || !enrolled || !slices.Contains(pool.Hosts, change.Host) {
-				return ErrDenied
-			}
-			if len(pool.Hosts) == 1 || (host.Mode != "disabled" && host.Mode != "draining") {
-				return ErrPoolDetachBlocked
-			}
-			if err := checkPoolHostDetach(ctx, tx, change.Target, change.Host); err != nil {
-				return err
-			}
-			old = pool.Hosts
-			pool.Hosts = slices.DeleteFunc(slices.Clone(pool.Hosts), func(host string) bool { return host == change.Host })
-			config.Pools[change.Target] = pool
-		case "pool_budget":
-			pool, ok := config.Pools[change.Target]
-			if !ok || change.Mode != "" || change.Budget == nil || change.CPUCapMillis != nil || change.Metadata != nil {
-				return ErrDenied
-			}
-			old = pool.Budget
-			pool.Budget = *change.Budget
-			config.Pools[change.Target] = pool
-		default:
+			old = host.Mode
+			host.Mode = change.Mode
+		}
+		config.Hosts[change.Target] = host
+	case "host_metadata":
+		host, ok := config.Hosts[change.Target]
+		if !ok || change.Budget != nil || change.CPUCapMillis != nil || change.Mode != "" || change.Metadata == nil {
 			return ErrDenied
 		}
-		if change.Budget != nil && (change.Budget.CPU > 9007199254740991 || change.Budget.RAM > 9007199254740991 || change.Budget.Disk > 9007199254740991 || change.Budget.Runners > 9007199254740991) {
+		normalized, ok := normalizeHostMetadata(change.Metadata)
+		if !ok {
 			return ErrDenied
 		}
-		if validateConfig(config) != nil {
+		old = host.Metadata
+		host.Metadata = normalized
+		config.Hosts[change.Target] = host
+	case "host_decommission":
+		if change.Budget != nil || change.CPUCapMillis != nil || change.Mode != "" || change.Metadata != nil {
 			return ErrDenied
 		}
-		if PolicyRevision(config) == before {
-			return nil
+		host, exists := config.Hosts[change.Target]
+		if !exists {
+			return ErrDenied
 		}
-		encoded, err := json.Marshal(config)
-		if err != nil {
+		if err := s.decommissionHostTx(ctx, tx, config, change.Target, change.Reason); err != nil {
 			return err
 		}
-		if _, err = tx.Exec("UPDATE metadata SET config=?,ready=0,nonce='',began_at='' WHERE id=1", encoded); err != nil {
+		old = host
+		delete(config.Hosts, change.Target)
+	case "host_draft_remove":
+		if change.Budget != nil || change.CPUCapMillis != nil || change.Mode != "" || change.Metadata != nil {
+			return ErrDenied
+		}
+		host, exists := config.Hosts[change.Target]
+		if !managed || provisioning || !exists || host.Mode != "disabled" || host.Healthy ||
+			len(config.Hosts) <= 1 || hostHasPool(config, change.Target) {
+			return ErrHostDraftRemoval
+		}
+		if err := checkHostDraftRemoval(tx, change.Target); err != nil {
 			return err
 		}
-		audit, err := json.Marshal(struct {
-			Actor  string       `json:"actor"`
-			Before any          `json:"before"`
-			Change PolicyChange `json:"change"`
-		}{"management-token", old, change})
-		if err != nil {
+		old = host
+		delete(config.Hosts, change.Target)
+		if err := sqliteAudit(tx, "host_draft_removed", change.Target, s.now()); err != nil {
 			return err
 		}
-		return sqliteAudit(tx, "admin_policy_change", string(audit), s.now())
-	})
+	case "pool_detach_host":
+		if !managed || !validHostID(change.Host) || change.Mode != "" || change.Budget != nil || change.CPUCapMillis != nil || change.Metadata != nil {
+			return ErrDenied
+		}
+		pool, ok := config.Pools[change.Target]
+		host, enrolled := config.Hosts[change.Host]
+		if !ok || !enrolled || !slices.Contains(pool.Hosts, change.Host) {
+			return ErrDenied
+		}
+		if len(pool.Hosts) == 1 || (host.Mode != "disabled" && host.Mode != "draining") {
+			return ErrPoolDetachBlocked
+		}
+		if err := checkPoolHostDetach(ctx, tx, change.Target, change.Host); err != nil {
+			return err
+		}
+		old = pool.Hosts
+		pool.Hosts = slices.DeleteFunc(slices.Clone(pool.Hosts), func(host string) bool { return host == change.Host })
+		config.Pools[change.Target] = pool
+	case "pool_budget":
+		pool, ok := config.Pools[change.Target]
+		if !ok || change.Mode != "" || change.Budget == nil || change.CPUCapMillis != nil || change.Metadata != nil {
+			return ErrDenied
+		}
+		old = pool.Budget
+		pool.Budget = *change.Budget
+		config.Pools[change.Target] = pool
+	default:
+		return ErrDenied
+	}
+	if change.Budget != nil && (change.Budget.CPU > 9007199254740991 || change.Budget.RAM > 9007199254740991 || change.Budget.Disk > 9007199254740991 || change.Budget.Runners > 9007199254740991) {
+		return ErrDenied
+	}
+	if validateConfig(config) != nil {
+		return ErrDenied
+	}
+	after := PolicyRevision(config)
+	if err := recordPolicyChangeReceipt(tx, change, after, s.now()); err != nil {
+		return err
+	}
+	if after == before {
+		return nil
+	}
+	encoded, err := json.Marshal(config)
+	if err != nil {
+		return err
+	}
+	update := "UPDATE metadata SET config=?,ready=0,nonce='',began_at='' WHERE id=1"
+	if activeWriter {
+		// Fleet changes only affect the configured limits and modes of already
+		// commissioned hosts. Prior authoritative observations remain attributable
+		// to the same resources; never promote stale/unready state to ready.
+		update = "UPDATE metadata SET config=?,nonce='',began_at='' WHERE id=1"
+		if change.Action == "host_metadata" {
+			update = "UPDATE metadata SET config=? WHERE id=1"
+		}
+	}
+	if _, err = tx.Exec(update, encoded); err != nil {
+		return err
+	}
+	audit, err := json.Marshal(struct {
+		Actor  string       `json:"actor"`
+		Before any          `json:"before"`
+		Change PolicyChange `json:"change"`
+	}{"management-token", old, change})
+	if err != nil {
+		return err
+	}
+	return sqliteAudit(tx, "admin_policy_change", string(audit), s.now())
 }
 
 func (s *SQLiteStore) checkHostActivation(tx *sql.Tx, config Config, id string, ready bool) error {

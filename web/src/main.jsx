@@ -1,3 +1,4 @@
+import { FleetAttention, FleetNavigation, FleetSummary, SetupGuide, useWarningPreferences } from "./operator-overview.jsx";
 import {Overhead} from "./overhead.jsx";
 import {DemandObserverStatus} from "./demand-observer-status.jsx";
 import {MixPrefillProvider} from "./mix-prefill-context.jsx";
@@ -52,32 +53,17 @@ function Notice() {
     <div className="notice">
       <strong>Experimental · Not production qualified</strong>
       <span>
-        Ledger allocations, not measured CPU or memory utilization. Pausing new
-        claims does not stop existing idle runners accepting jobs. No complete
-        drain or retirement lifecycle is available here.
+        Capacity totals show reserved resources. Check server observations for measured usage.
+        Existing idle runners can receive jobs after you pause placement.
       </span>
     </div>
   );
 }
 
-const fullDimensions = ["cpu_millis", "ram_mib", "runners"];
-function CapacityWarnings({ data }) {
-  const full = data.hosts.filter((host) => fullDimensions.some((key) => host.budget[key] > 0 && host.allocated[key] >= host.budget[key]));
-  const stale = data.hosts.filter((host) => !host.observation_fresh);
-  const unhealthy = data.hosts.filter((host) => !host.last_observed_healthy);
-  if (!full.length && !stale.length && !unhealthy.length)
-    return <p className="muted" role="status">Capacity warnings: none in this snapshot. Unknown or failed resources remain charged until authoritative reconciliation proves absence.</p>;
-  return (
-    <div className="notice" role="status">
-      <strong>Capacity warnings in this snapshot</strong>
-      {full.length > 0 && <span>At full declared capacity: {full.map((host) => `${host.id} (${fullDimensions.filter((key) => host.budget[key] > 0 && host.allocated[key] >= host.budget[key]).join("/")})`).join(", ")}. Full capacity is not proof of physical exhaustion.</span>}
-      {stale.length > 0 && <span>Stale or unavailable observation: {stale.map((host) => host.id).join(", ")}. Health is the last recorded observation.</span>}
-      {unhealthy.length > 0 && <span>Last observed unhealthy: {unhealthy.map((host) => host.id).join(", ")}. Unknown or failed resources remain charged.</span>}
-    </div>
-  );
-}
 export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepositoryPreactivation, readDisabledPoolStage, readRepositoryLifecycle, readScalingSummary, readRepositoryCatalog, readOnboarding, readHostLifecycle, readEntityInventory, readProfiles, readMix, readUsage, readBrokerPolicy, readCapacityStates, readPoolMappings, readAllocatorStatus, readDemandObserverStatus, readAllocatorPlan, readOverheadRefresh, readNativeEnrollment, readRetirementStatus, ciHealthAvailable, readCIHealth, ciHealthSizingAvailable, readCISizing }) {
   const entityReaders = useMemo(() => typeof readEntityInventory === "function" ? createEntityInventoryReader(readEntityInventory) : {}, [readEntityInventory]);
+  const [settings, setSettings] = useWarningPreferences();
+  const [groupObservation, setGroupObservation] = useState(null);
   const [hostFilter, setHostFilter] = useState("all");
   const visibleHosts = filterHosts(data.hosts, hostFilter);
   // The authenticated overview must explicitly advertise an attached source;
@@ -89,23 +75,7 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepos
     <MixPrefillProvider>
       <aside className="sidebar">
         <Brand />
-        <div className="nav-label">LEDGER MANAGEMENT</div>
-        {[
-          ["overview", "Overview"],
-          ["hosts", "Hosts"],
-          ["servers", "Servers"],
-          ["pools", "Pools"],
-          ["profiles", "Profiles"],
-          ["broker-policy", "Repository policy"],
-          ["events", "Audit events"],
-        ].map(([id, label]) => (
-          <a className="nav" key={id} href={`#${id}`}>
-            {label}
-          </a>
-        ))}
-        {showRepositoryCatalog && <a className="nav" href="#github-repository-catalog">Repository catalog</a>}
-        {showCIHealth && <a className="nav" href="#ci-health">CI Health</a>}
-        {showCISizing && <a className="nav" href="#ci-health-sizing">Runner sizing</a>}
+        <FleetNavigation catalog={showRepositoryCatalog} history={showCIHealth} sizing={showCISizing} managesRepos={data.garm_management_available || data.stock_repository_handoff_id || data.fleet_policy_generation} />
         <div className="sidebar-bottom">
           <span className="pill amber">Experimental ledger</span>
           <p>
@@ -136,7 +106,12 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepos
           </button>
         </header>
         <Notice />
-        <CapacityWarnings data={data} />
+        <div className="metrics">
+          <Usage allocation={data.global} metric />
+        </div>
+        <FleetSummary data={data} />
+        <SetupGuide data={data} />
+        <FleetAttention groupReaderAvailable={typeof readScalingSummary === "function"} data={data} settings={settings} setSettings={setSettings} scaling={groupObservation?.overview === data ? groupObservation.summary : null} />
         {data.legacy_source_preparations > 0 && <div className="notice" role="status"><strong>Original source preparation history unavailable</strong><span>{data.legacy_source_preparations} historical reservations remain charged but cannot be retroactively qualified for creation. Reconciliation, current runner metadata and this console cannot reset or import their original JIT history.</span></div>}
         {data.legacy_unplanned_reservations > 0 && <div className="notice" role="status"><strong>Historical execution plans unavailable</strong><span>{data.legacy_unplanned_reservations} reservations remain charged but lack immutable execution plans. They cannot be created or automatically imported. This console cannot reset or clear their history.</span></div>}
         {data.hosts.some((host) => host.backend_binding_status === "legacy_scope_import_required") && <div className="notice" role="status"><strong>Legacy backend scope import required</strong><span>Previously charged hosts cannot auto-bind, including after later cancellation removes charges. A separate qualified scope-import workflow is required and is not implemented. Mode and budget edits do not clear this exclusion.</span></div>}
@@ -156,13 +131,10 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepos
         {showCIHealth && <CIHealthPanel enabled={ciHealthAvailable} read={readCIHealth} />}
         {showCISizing && <CISizingPanel enabled={ciHealthSizingAvailable} read={readCISizing} />}
         <Lifecycle data={data} readRetirementStatus={readRetirementStatus} />
-        {data.garm_management_available && <GarmManagement read={readGarm} readRepositoryPreactivation={readRepositoryPreactivation} readDisabledPoolStage={readDisabledPoolStage} readRepositoryLifecycle={readRepositoryLifecycle} stockRepositoryID={data.stock_repository_handoff_id} {...entityReaders} />}
-        {typeof readScalingSummary === "function" && <ScalingLimitsSummary read={readScalingSummary} />}
+        {(data.garm_management_available || data.stock_repository_handoff_id || data.fleet_policy_generation) && <GarmManagement fleetGeneration={data.fleet_policy_generation} readBrokerPolicy={readBrokerPolicy} read={readGarm} readRepositoryPreactivation={readRepositoryPreactivation} readDisabledPoolStage={readDisabledPoolStage} readRepositoryLifecycle={readRepositoryLifecycle} stockRepositoryID={data.stock_repository_handoff_id} {...entityReaders} />}
+        {typeof readScalingSummary === "function" && <ScalingLimitsSummary read={readScalingSummary} onObservation={summary => setGroupObservation({ overview: data, summary })} />}
         {showRepositoryCatalog && <RepositoryCatalog read={readRepositoryCatalog} />}
         {data.onboarding_preflight_available && <OnboardingPreflight read={readOnboarding} />}
-        <div className="metrics">
-          <Usage allocation={data.global} metric />
-        </div>
         <Overhead value={data.non_pool_overhead} />
         <section id="hosts">
           <div className="section-heading">
@@ -277,16 +249,16 @@ export function Dashboard({ data, busy, refresh, disconnect, readGarm, readRepos
           <PoolMappings readMappings={readPoolMappings} readProfiles={readProfiles} />
         </section>
         <Servers data={data} readOnboarding={readOnboarding} readUsage={readUsage} readHostLifecycle={readHostLifecycle} refresh={refresh} readOverheadRefresh={readOverheadRefresh} readNativeEnrollment={readNativeEnrollment} />
-        <Profiles managementEnabled={data.management_enabled === true} readProfiles={readProfiles} readMix={readMix} hosts={data.hosts} />
+        <Profiles fleetGeneration={data.fleet_policy_generation} managementEnabled={data.management_enabled === true} readProfiles={readProfiles} readMix={readMix} hosts={data.hosts} />
         <DemandObserverStatus read={readDemandObserverStatus} />
-        <BrokerPolicy readPolicy={readBrokerPolicy} readPlan={readAllocatorPlan} />
+        <BrokerPolicy readGarm={data.garm_management_available ? readGarm : undefined} fleetGeneration={data.fleet_policy_generation} readPolicy={readBrokerPolicy} readPlan={readAllocatorPlan} />
         <StockApplyControllerView />
         <div className="bottom-grid">
           <CapacityStates read={readCapacityStates} />
           <AuditEvents events={data.events} />
         </div>
         <footer>
-          Usage history is measured monitoring data, not allocated capacity. No Garm registration, dynamic placement, provisioning, drain, retirement or resource release is available here.
+          Inspect the original receipt in lifecycle and audit history when a change has an uncertain outcome.
         </footer>
       </main>
     </MixPrefillProvider>

@@ -4,6 +4,16 @@ A lightweight Go control plane **above [Garm](https://github.com/cloudbase/garm)
 
 > **Experimental, not production-qualified.** The [stock GARM release path](docs/stock-scaling-release-boundary.md) observes demand and capacity across pools and offers an optional read-only scaling preview. GitHub queues jobs; stock GARM creates, assigns and retires runners. The preview neither changes pool settings nor enforces a fleet quota. The separate experimental gateway/provider path is tested against authenticated fixtures and defaults to provisioning off. Neither path is qualified for production activation.
 
+## Operator console and unattended runner candidate
+
+Use **Servers** to inspect and enroll hosts, **Repositories** for native GARM links and lifecycle, **Scaling groups** for shared budgets and **Profiles** for runner sizes. CI Health displays authorized workflow history and links when its source is configured. The overview distinguishes stale connections, declared capacity and held runners. Notification thresholds are local browser preferences.
+
+The guarded candidate targets stock GARM v0.2.2, Debian 13 / Linux 6.12 and Incus 7.0.2 with ext4-backed dir storage. Its writer reserves resources in the active ledger before requesting host effects. Host-local provisioners retain each operation identity across restart. Jobs require enrolled stock pools and explicitly approved numeric workflows. Automatic physical successor creation on a stock installation still requires the independent host-generation operation documented below. Existing installations should keep their approved settings.
+
+- [Unattended configuration and current physical boundary](docs/unattended-replenishment-916.md)
+- [Fleet console and disposable installation, upgrade and rollback](deploy/guarded-dir/OPERATOR_RUNBOOK.md#fleet-console-and-disposable-upgrade)
+- [Product acceptance checklist](https://github.com/ShortCipher5/garm-capacity-controller/issues/919)
+
 ## Why this is needed
 
 Repository pools can each have a sensible `max_runners` while their combined demand exceeds the CPU, RAM or runner budget of a shared host. Updating maxima periodically is not atomic enforcement: two pools can provision between updates, and existing idle runners can accept jobs without provisioning anything new.

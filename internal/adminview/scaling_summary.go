@@ -326,12 +326,13 @@ func (h *Handler) serveScalingSummary(w http.ResponseWriter, r *http.Request) {
 	}
 
 	groupCharges := snap.GroupChargeDetails()
+	chargedGroups, ok := bp.GroupCharges(snap.Allocated)
+	if !ok {
+		fail(http.StatusServiceUnavailable, "server group accounting unavailable")
+		return
+	}
 	for _, g := range bp.Groups {
-		charged, ok := g.Charged(snap.Allocated)
-		if !ok {
-			fail(http.StatusServiceUnavailable, "server group accounting unavailable")
-			return
-		}
+		charged := chargedGroups[g.ID]
 		pools := append([]string{}, g.Pools...)
 		for _, repo := range bp.Repositories {
 			for _, id := range g.Repositories {

@@ -56,10 +56,11 @@ type GuardedDirWriterEnrollment struct {
 	// LaneTLS is the writer-side mTLS identity used to reach a host's
 	// custodian lease/reader APIs at runtime. Onboarding templates set it;
 	// the lane-attach RPC pairs it with the provisioner's pinned endpoints.
-	LaneTLS      *tls.Config
-	CreateSigner ed25519.PrivateKey
-	ObservePool  func(context.Context, admission.StockProviderAuthority) (stockidentity.Observation, error)
-	owner        nativeidentity.Configuration
+	LaneTLS                                                         *tls.Config
+	LaneLeaseEndpoint, LaneReaderEndpoint, LaneLeaseServerKeySHA256 string
+	CreateSigner                                                    ed25519.PrivateKey
+	ObservePool                                                     func(context.Context, admission.StockProviderAuthority) (stockidentity.Observation, error)
+	owner                                                           nativeidentity.Configuration
 }
 
 func (e GuardedDirWriterEnrollment) policyPinsReady() bool {
@@ -192,7 +193,7 @@ func (s *Server) AttachGuardedDirWriter(ctx context.Context, entries []GuardedDi
 // generation fence verification and durable generation enrollment. No
 // validation differs between the two paths. It returns the entry with its
 // resolved owner configuration.
-func (s *Server) validateDirWriterEntry(ctx context.Context, active admission.Tier1ActivationRecord, entry GuardedDirWriterEnrollment) (GuardedDirWriterEnrollment, nativeidentity.OwnerEpochObservation, error) {
+func (s *Server) validateDirWriterEntry(ctx context.Context, active admission.Tier1ActivationRecord, entry GuardedDirWriterEnrollment, reserve ...laneEnrollmentAuthority) (GuardedDirWriterEnrollment, nativeidentity.OwnerEpochObservation, error) {
 	var observed nativeidentity.OwnerEpochObservation
 	a := entry.Route.Allocation
 	owner, ok := entry.Route.ActivatedOwner(active)
@@ -267,7 +268,12 @@ func (s *Server) validateDirWriterEntry(ctx context.Context, active admission.Ti
 				return entry, observed, ErrUnavailable
 			}
 		}
-		if err := s.store.EnrollGuardedDirGeneration(ctx, entry.Route, observed); err != nil {
+		if len(reserve) == 1 {
+			err = s.store.EnrollReservedDirGeneration(ctx, entry.Route, observed, reserve[0].generation, reserve[0].peer)
+		} else {
+			err = s.store.EnrollGuardedDirGeneration(ctx, entry.Route, observed)
+		}
+		if err != nil {
 			return entry, observed, err
 		}
 	}
@@ -336,7 +342,7 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 	switch r.URL.Path {
 	case RouteGuardedDirRecord, RouteGuardedDirRelease, RouteGuardedDirRetained, RouteGuardedDirCreateClaim, RouteGuardedDirBootstrapClaim, RouteGuardedDirPreStart:
 	case RouteGuardedDirBootstrapRecord, RouteGuardedDirBootstrapRetained, RouteGuardedDirStartClaim, RouteGuardedDirDrainTarget, RouteGuardedDirRetirementClaim:
-	case RouteGuardedDirLaneAttach, RouteGuardedDirLaneReserve, RouteGuardedDirLaneRelease:
+	case RouteGuardedDirLaneAttach, RouteGuardedDirLaneReserve, RouteGuardedDirLaneRelease, RouteGuardedDirLaneStatus:
 		// Runtime replenishment is an owner-domain lifecycle operation with
 		// its own provisioner-pin check inside the handler.
 	case RouteGuardedDirGrant:
@@ -351,6 +357,9 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 		return true
 	}
 	switch r.URL.Path {
+	case RouteGuardedDirLaneStatus:
+		s.serveDirLaneStatus(w, r, peer)
+		return true
 	case RouteGuardedDirLaneAttach:
 		s.serveDirLaneAttach(w, r, peer)
 		return true
@@ -381,6 +390,25 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 		if _, err := decodeStrictJSON(w, r, &in); err != nil || in.LeaseRequest.PreStart != nil || len(in.Batch.Grants) != 1 {
 			failed()
 			return true
+		}
+		if in.RequestKey == "" {
+			spec := in.Batch.Grants[0]
+			key, err := s.store.DirLaneForGrant(ctx, in.Batch.ID, spec.Host, spec.Authority.PoolID)
+			if err != nil {
+				failed()
+				return true
+			}
+			selected := s.dirEntry(key)
+			if selected.Provider == nil || selected.Provider.Owner == nil {
+				failed()
+				return true
+			}
+			lease, err := selected.Provider.Owner.Prepare(ctx, selected.Route.Allocation)
+			if err != nil || lease.PreStart != nil {
+				failed()
+				return true
+			}
+			in.RequestKey, in.LeaseRequest = selected.Route.Allocation.RequestKey, lease
 		}
 		lane := s.dirEntry(in.RequestKey)
 		if lane.Lease == nil || !lane.policyPinsReady() || lane.authorizeRolloutAdmission() != nil || (lane.Fence != nil && lane.Fence.VerifyCurrent(ctx, lane.Route.Allocation) != nil) {

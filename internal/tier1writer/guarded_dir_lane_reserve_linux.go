@@ -4,7 +4,9 @@ package tier1writer
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"slices"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 )
@@ -14,6 +16,7 @@ import (
 // attach; Release frees it from the verified writer release path. Both are
 // refused to any caller that is not a config-pinned provisioner identity.
 const (
+	RouteGuardedDirLaneStatus  = "/v1/tier1/dir/lane-status"
 	RouteGuardedDirLaneReserve = "/v1/tier1/dir/lane-reserve"
 	RouteGuardedDirLaneRelease = "/v1/tier1/dir/lane-release"
 )
@@ -45,17 +48,26 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 		return
 	}
 	var in GuardedDirLaneReserveRequest
-	raw, err := decodeStrictJSON(w, r, &in)
-	if err != nil || !in.Reservation.Valid() {
+	_, err := decodeStrictJSON(w, r, &in)
+	if err != nil || !in.Reservation.Valid() || in.Reservation.State != "" || in.Reservation.Generation != 0 || in.Reservation.Sequence != 0 {
 		failed("dir_held")
 		return
 	}
-	digest, _ := CanonicalRequestDigest(r.URL.Path, raw)
+	s.mu.Lock()
+	template, ok := s.dirLaneTemplates[in.Reservation.Host]
+	s.mu.Unlock()
+	if !ok || template.Rollout == nil || template.RepositoryNumericID != in.Reservation.RepositoryNumericID ||
+		!slices.Contains(template.AllowedWorkflowIDs, in.Reservation.WorkflowDefinitionID) ||
+		template.Rollout.AuthorizeAdmission(in.Reservation.Host, in.Reservation.RepositoryNumericID, []int64{in.Reservation.WorkflowDefinitionID}) != nil {
+		failed("dir_held")
+		return
+	}
+	digest, _ := CanonicalRequestDigest(r.URL.Path, in)
 	env := admission.Tier1WriterEnvelope{OperationID: in.OperationID, Generation: in.Generation,
 		Role: admission.Tier1RoleOwner, CallerFingerprint: peer, RequestDigest: digest}
-	res, _, seq, err := s.store.ReserveDirLane(r.Context(), env, in.Reservation)
+	res, replay, seq, err := s.store.ReserveDirLane(r.Context(), env, in.Reservation)
 	if err != nil {
-		if err == admission.ErrDirLaneCapacityHeld {
+		if errors.Is(err, admission.ErrDirLaneCapacityHeld) {
 			failed("capacity_held")
 			return
 		}
@@ -63,7 +75,7 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 		return
 	}
 	writeJSON(w, http.StatusOK, GuardedDirLaneReserveResponse{
-		MutationReceipt: MutationReceipt{OperationID: in.OperationID, Generation: in.Generation, AuditSequence: seq},
+		MutationReceipt: MutationReceipt{OperationID: in.OperationID, Generation: in.Generation, AuditSequence: seq, Replayed: replay},
 		Reservation:     res,
 	})
 }
@@ -77,19 +89,20 @@ func (s *Server) serveDirLaneRelease(w http.ResponseWriter, r *http.Request, pee
 		return
 	}
 	var in GuardedDirLaneReleaseRequest
-	raw, err := decodeStrictJSON(w, r, &in)
-	if err != nil || !isHexLen(in.LaneID, 64) {
+	_, err := decodeStrictJSON(w, r, &in)
+	if err != nil || !isHexLen(in.LaneID, 32) {
 		failed()
 		return
 	}
-	digest, _ := CanonicalRequestDigest(r.URL.Path, raw)
+	digest, _ := CanonicalRequestDigest(r.URL.Path, in)
 	env := admission.Tier1WriterEnvelope{OperationID: in.OperationID, Generation: in.Generation,
 		Role: admission.Tier1RoleOwner, CallerFingerprint: peer, RequestDigest: digest}
-	if _, _, err := s.store.ReleaseDirLane(r.Context(), env, in.LaneID); err != nil {
+	replay, seq, err := s.store.ReleaseDirLane(r.Context(), env, in.LaneID)
+	if err != nil {
 		failed()
 		return
 	}
-	writeJSON(w, http.StatusOK, MutationReceipt{OperationID: in.OperationID, Generation: in.Generation})
+	writeJSON(w, http.StatusOK, MutationReceipt{OperationID: in.OperationID, Generation: in.Generation, Replayed: replay, AuditSequence: seq})
 }
 
 // ReserveDirLane claims the shared group slot for one lane before any
@@ -108,4 +121,35 @@ func (c *Client) ReleaseDirLane(ctx context.Context, request GuardedDirLaneRelea
 	var out MutationReceipt
 	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirLaneRelease, request, &out)
 	return out, err
+}
+
+type GuardedDirLaneStatusRequest struct {
+	Generation uint64 `json:"generation"`
+	RequestKey string `json:"request_key"`
+}
+
+func (r GuardedDirLaneStatusRequest) writerGeneration() uint64 { return r.Generation }
+func (c *Client) ReadDirLaneStatus(ctx context.Context, request GuardedDirLaneStatusRequest) (admission.DirLaneReservation, error) {
+	var out admission.DirLaneReservation
+	err := c.doJSON(ctx, http.MethodPost, RouteGuardedDirLaneStatus, request, &out)
+	return out, err
+}
+func (s *Server) serveDirLaneStatus(w http.ResponseWriter, r *http.Request, peer string) {
+	var in GuardedDirLaneStatusRequest
+	_, pinned := s.dirLaneProvisioners[peer]
+	if _, err := decodeStrictJSON(w, r, &in); err != nil || !pinned || !isHexLen(in.RequestKey, 32) {
+		writeError(w, http.StatusForbidden, "role_forbidden", "enrolled lane owner required")
+		return
+	}
+	act, auth, err := s.store.LookupTier1Activation(r.Context())
+	if err == nil && auth.Generation == in.Generation {
+		row, err := s.store.LookupDirLaneReservation(r.Context(), in.RequestKey)
+		for _, owner := range act.Spec.Owners {
+			if err == nil && owner.Host == row.Host && owner.OwnerClientLeaf == peer {
+				writeJSON(w, http.StatusOK, row)
+				return
+			}
+		}
+	}
+	writeError(w, http.StatusConflict, "dir_held", "exact lane unavailable")
 }

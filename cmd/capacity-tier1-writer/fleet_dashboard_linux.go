@@ -1,0 +1,133 @@
+//go:build linux
+
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/x509"
+	"net/http"
+	"path/filepath"
+	"strings"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
+)
+
+type writerFleetDashboardConfig struct {
+	Listener   writerJobUsageDashboardConfig `json:"listener"`
+	WriteToken string                        `json:"write_token_file,omitempty"`
+}
+
+// The fleet credential is separately commissioned. A narrowly scoped job-usage
+// credential may never acquire fleet inventory or ledger access by enabling this view.
+func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg writerServeConfig, usage *writerJobUsage) (func(), error) {
+	store := srv.Store()
+	activation, authority, err := store.LookupTier1Activation(ctx)
+	if err != nil || authority.Status != "active" || authority.AuthorityID != srv.AuthorityID() {
+		return nil, errConfig
+	}
+	current := func(ctx context.Context) bool {
+		a, s, err := store.LookupTier1Activation(ctx)
+		return err == nil && s.Status == "active" && s.AuthorityID == authority.AuthorityID &&
+			s.Generation == authority.Generation && a.Spec.LineageID == activation.Spec.LineageID
+	}
+	var snapshot *adminview.CIHealthSnapshot
+	var operatorRoots *x509.CertPool
+	var writeSecret string
+	var stopHistory = func() {}
+	var jobToken []byte
+	if usage != nil {
+		jobToken, err = securefiles.Read(cfg.JobUsage.Dashboard.Token, 256)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(jobToken)
+		snapshot = usage.snapshot
+	}
+	if cfg.FleetDashboard.WriteToken != "" {
+		if !filepath.IsAbs(cfg.FleetDashboard.WriteToken) {
+			return nil, errConfig
+		}
+		raw, err := securefiles.Read(cfg.FleetDashboard.WriteToken, 256)
+		if err != nil {
+			return nil, err
+		}
+		writeSecret = strings.TrimSpace(string(raw))
+		clear(raw)
+		if !isHex32(writeSecret) || writeSecret == strings.TrimSpace(string(jobToken)) {
+			return nil, errConfig
+		}
+		operatorRoots = srv.TLSConfig().ClientCAs
+		if operatorRoots == nil {
+			return nil, errConfig
+		}
+	}
+	// Compare roles against the actual credentials loaded for each listener.
+	wrap := func(handler *adminview.Handler, token string) (http.Handler, error) {
+		if len(jobToken) > 0 && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(string(jobToken))), []byte(token)) == 1 {
+			return nil, errConfig
+		}
+		read := readOnlyFleetDashboard(handler, token, current)
+		if writeSecret == "" {
+			return read, nil
+		}
+		if token == writeSecret {
+			return nil, errConfig
+		}
+		handler.SetFleetPolicyGeneration(authority.Generation)
+		writer := &fleetPolicyHandler{store: store, generation: authority.Generation, operatorLeaf: activation.Spec.OperatorClientLeaf, tokenHash: sha256.Sum256([]byte("Bearer " + writeSecret))}
+		mux := http.NewServeMux()
+		mux.Handle("/admin/api/v1/fleet-policy", writer)
+		mux.Handle("/admin/api/v1/fleet-policy/receipts/", writer)
+		mux.Handle("/", read)
+		return mux, nil
+	}
+	commissioned := cfg.GuardedDirRollout != nil && cfg.GuardedDirRollout.CommissionedLiveReady()
+	if usage == nil && cfg.GuardedDirJobs != nil {
+		snapshot, stopHistory, err = startDirFleetHistory(ctx, srv, cfg)
+		if err != nil {
+			return nil, err
+		}
+	}
+	stop, err := startWriterDashboard(cfg.FleetDashboard.Listener, store, snapshot, commissioned, operatorRoots, wrap)
+	if err != nil {
+		stopHistory()
+		return nil, err
+	}
+	return func() { stop(); stopHistory() }, nil
+}
+
+func readOnlyFleetDashboard(handler http.Handler, token string, current func(context.Context) bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.TLS == nil || r.URL.RawPath != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if r.URL.Path != "/" && !strings.HasPrefix(r.URL.Path, "/assets/") {
+			if !strings.HasPrefix(r.URL.Path, "/admin/api/v1/") {
+				http.NotFound(w, r)
+				return
+			}
+			values := r.Header.Values("Authorization")
+			if len(values) != 1 || subtle.ConstantTimeCompare([]byte(values[0]), []byte("Bearer "+token)) != 1 {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			authorized := func() bool { return r.Context().Err() == nil && current(r.Context()) }
+			if !authorized() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w = adminview.GuardCurrentResponse(w, authorized)
+		}
+		handler.ServeHTTP(w, r)
+	})
+}

@@ -116,6 +116,17 @@ func TestUsageHistoryFiltersBySinceAndLimit(t *testing.T) {
 	if response.Code != 200 || len(history) != 1 || history[0].CPUUsedMillis != 3 {
 		t.Fatalf("since+limit wrong %d %+v", response.Code, history)
 	}
+	since := base.Add(time.Minute).Format(time.RFC3339Nano)
+	until := base.Add(3 * time.Minute).Format(time.RFC3339Nano)
+	response = request(t, h, "GET", "/admin/api/v1/usage/host-a?since="+since+"&until="+until+"&limit=2&order=recent", token)
+	history = decodeUsage(t, response)
+	if response.Code != 200 || len(history) != 2 || history[0].CPUUsedMillis != 2 || history[1].CPUUsedMillis != 3 {
+		t.Fatalf("bounded history returned wrong page: %d %+v", response.Code, history)
+	}
+	response = request(t, h, "GET", "/admin/api/v1/usage/host-a?since="+until+"&until="+since, token)
+	if response.Code != 400 {
+		t.Fatalf("inverted range allowed: %d %q", response.Code, response.Body.String())
+	}
 }
 
 func TestUsageHistoryRecentSelectsNewestBoundedPage(t *testing.T) {

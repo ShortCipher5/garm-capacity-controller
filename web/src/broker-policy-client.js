@@ -1,3 +1,4 @@
+import { saveFleetChange } from "./fleet-policy-client.js";
 import {validateBrokerStatus} from "./broker-status.js";
 const uuid = v => typeof v === 'string' && v !== '00000000-0000-0000-0000-000000000000' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v);
 const count = v => Number.isSafeInteger(v) && v >= 0 && v <= 1000000;
@@ -8,6 +9,7 @@ export function validateBrokerPolicy(p) {
     const at = `Invalid repository policy (row ${i + 1})`;
     if (!r || !uuid(r.id)) throw new Error(`${at}: enter a nonzero lowercase GARM repository UUID.`);
     if (repos.has(r.id)) throw new Error(`${at}: repository UUID is already used in this draft.`);
+    if (r.priority !== undefined && !count(r.priority)) throw new Error(`${at}: priority must be a whole number from 0 to 1000000.`);
     if (!Number.isInteger(r.weight) || r.weight < 1 || r.weight > 4294967295) throw new Error(`${at}: fairness weight must be a whole number from 1 to 4294967295.`);
     if (!count(r.max_runners)) throw new Error(`${at}: runner cap must be a whole number from 0 to 1000000.`);
     if (!Array.isArray(r.pools)) throw new Error(`${at}: pool list is missing or invalid.`);
@@ -24,15 +26,17 @@ export function validateBrokerPolicy(p) {
   }
   if (p.groups !== undefined) {
     if (!Array.isArray(p.groups) || p.groups.length > 128) throw new Error('Invalid server group list.');
-    const groups=new Set(), hostSet=new Set(), repoSet=new Set(), poolSet=new Set();
-    const add=(s,id)=>{if(s.has(id)) throw new Error('A server, repository or pool cannot belong to two groups.'); s.add(id);};
+    const groups=new Set(), repoSet=new Set(), poolSet=new Set();
+    const add=(s,id)=>{if(s.has(id)) throw new Error('Each repository or pool can belong to one group.'); s.add(id);};
     const byRepo=new Map(p.repositories.map(r=>[r.id,r.pools]));
     for(const g of p.groups){
       if(!g || !uuid(g.id) || groups.has(g.id) || typeof g.name!=='string' || !g.name.trim() || g.name.trim()!==g.name || new TextEncoder().encode(g.name).length>80 || /[\x00-\x1f\x7f]/.test(g.name)) throw new Error('Each group needs a valid unique ID and name.');
       groups.add(g.id);
-      if(!g.limit || !['cpu_millis','ram_mib','runners'].every(k=>Number.isSafeInteger(g.limit[k]) && g.limit[k]>=0) || !count(g.limit.runners) || (g.limit.disk_mib??0)!==0) throw new Error('Group ceilings must be whole, nonnegative values.');
+      if (g.profile_limits != null && (!g.profile_limits || typeof g.profile_limits !== "object" || Array.isArray(g.profile_limits) || Object.keys(g.profile_limits).length > 128 || Object.entries(g.profile_limits).some(([name, limit]) => !/^[a-z0-9-]{1,64}$/.test(name) || !count(limit)))) throw new Error('Profile caps must be whole runner counts from 0 to 1000000.');
+      if(!g.limit || !['cpu_millis','ram_mib','runners'].every(k=>Number.isSafeInteger(g.limit[k]) && g.limit[k]>=0) || !count(g.limit.runners) || (!Number.isSafeInteger(g.limit.disk_mib??0) || (g.limit.disk_mib??0)<0)) throw new Error('Group ceilings must be whole, nonnegative values.');
       if(!Array.isArray(g.hosts)||!g.hosts.length||g.hosts.length>256||!Array.isArray(g.repositories)||!Array.isArray(g.pools)||g.repositories.length+g.pools.length>1000) throw new Error('Select at least one server and valid group membership.');
-      for(const id of g.hosts){if(typeof id!=='string'||!id)throw new Error('Invalid group server.');add(hostSet,id);}
+      const hostSet = new Set();
+      for(const id of g.hosts){if(typeof id!=='string'||!id)throw new Error('Invalid group server.');if(hostSet.has(id))throw new Error("A server is listed twice in a group.");hostSet.add(id);}
       for(const id of g.repositories){if(!repos.has(id))throw new Error('Group references a repository absent from this draft.');add(repoSet,id);for(const pool of byRepo.get(id))add(poolSet,pool.id);}
       for(const id of g.pools){if(!pools.has(id))throw new Error('Group references a pool absent from this draft.');add(poolSet,id);}
     }
@@ -47,8 +51,9 @@ export function validateBrokerSaveInput(token, policy) {
   validateBrokerPolicy(policy);
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error('Enter the separate 64-character management token.');
 }
-export async function saveBrokerPolicy(token, policy, { signal, fetcher = globalThis.fetch } = {}) {
+export async function saveBrokerPolicy(token, policy, { signal, fleetGeneration, fetcher = globalThis.fetch } = {}) {
   validateBrokerSaveInput(token, policy);
+  if (fleetGeneration) return saveFleetChange(token, fleetGeneration, { policy }, { signal, fetcher });
   let response;
   try { response = await fetcher('/admin/api/v1/broker-policy', { method:'PUT', headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(policy),credentials:'omit',cache:'no-store',redirect:'error',signal }); }
   catch { throw new Error('Save outcome unknown. Reload policy before another edit. No automatic retry was made.'); }

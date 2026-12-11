@@ -2,7 +2,7 @@ package admission
 
 import "testing"
 
-func TestGroupPartitionOwnsHostsAndPoolsExactlyOnce(t *testing.T) {
+func TestGroupMembershipSharesHostsAndOwnsPoolsExactlyOnce(t *testing.T) {
 	g1 := "11111111-1111-4111-8111-111111111111"
 	g2 := "22222222-2222-4222-8222-222222222222"
 	r1 := "33333333-3333-4333-8333-333333333333"
@@ -24,8 +24,8 @@ func TestGroupPartitionOwnsHostsAndPoolsExactlyOnce(t *testing.T) {
 		}
 	}
 	policy.Groups[1].Hosts = append(policy.Groups[1].Hosts, "a")
-	if ValidateBrokerPolicy(policy) == nil {
-		t.Fatal("accepted overlapping host")
+	if ValidateBrokerPolicy(policy) != nil {
+		t.Fatal("rejected shared host with distinct pools")
 	}
 	policy.Groups[1].Hosts = []string{"c"}
 	policy.Groups[1].Pools = append(policy.Groups[1].Pools, p1)

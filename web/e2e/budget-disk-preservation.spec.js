@@ -14,7 +14,7 @@ test('editing CPU retains an existing disk ceiling in every budget scope',async(
  await page.route('**/admin/api/v1/overview',route=>route.fulfill({status:200,json:body}));
  await page.getByRole('button',{name:'Refresh snapshot',exact:true}).click();
  await expect(page.getByRole('button',{name:'Refresh snapshot',exact:true})).toBeEnabled();
- const writes=[];await page.route('**/admin/api/v1/policy',async route=>{writes.push(route.request().postDataJSON());await route.fulfill({status:200,json:{applied:true}});});
+ const writes=[];await page.route('**/admin/api/v1/policy',async route=>{const change=route.request().postDataJSON();writes.push(change);await route.fulfill({status:200,json:{applied:true,request_id:change.request_id,revision:change.revision,action:change.action,target:change.target}});});
 
  for(const [scope,disk] of [['global_budget',90000],['host_budget',60000],['pool_budget',30000]]){
   await page.getByLabel('Policy control').selectOption(scope);

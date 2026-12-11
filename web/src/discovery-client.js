@@ -176,4 +176,14 @@ export async function enrollHost(token, request, { signal, fetcher = globalThis.
   if (response.status === 409) throw new ProfileResponseError(await serverError(response, "Host already enrolled. Enrollment never rewrites an existing host."));
   if (response.status === 400) throw new ProfileResponseError(await serverError(response, "Invalid host enrollment. No host was enrolled."));
   if (!response.ok) throw new ProfileResponseError(await serverError(response, "Enrollment outcome unknown. Refresh the snapshot before attempting another enrollment."));
+  const receipt = await response.json().catch(() => null);
+  if (response.status !== 201 || receipt?.enrolled !== true || receipt.name !== name ||
+      receipt.review_recorded !== !!review || (review && !matchesEnrollmentReview(receipt.review, review))) {
+    throw new ProfileResponseError("The enrollment receipt did not match the reviewed server. Check the original enrollment receipt.");
+  }
+}
+
+export function matchesEnrollmentReview(actual, expected) {
+  return !!actual && !!expected && actual.id === expected.id && actual.profile_id === expected.profile_id &&
+    actual.revision === expected.revision;
 }

@@ -224,7 +224,7 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		_ = json.NewEncoder(w).Encode(result)
-	case "/admin/api/v1/garm/repository-pause":
+	case "/admin/api/v1/garm/repository-pause", "/admin/api/v1/garm/repository-resume":
 		var req struct {
 			Revision     int64  `json:"revision"`
 			RepositoryID string `json:"repository_id"`
@@ -233,7 +233,7 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 		dec := json.NewDecoder(strings.NewReader(string(body)))
 		dec.DisallowUnknownFields()
 		if dec.Decode(&req) != nil || dec.Decode(new(any)) != io.EOF {
-			fail(http.StatusBadRequest, "invalid repository pause request")
+			fail(http.StatusBadRequest, "invalid repository placement change")
 			return
 		}
 		if c := h.matchStockRepository(req.RepositoryID); c != nil {
@@ -243,19 +243,26 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 			}
 			defer c.mu.Unlock()
 		}
-		nextRev, err := h.store.PauseRepositoryClaims(r.Context(), req.Revision, req.RepositoryID, req.Reason)
+		pause := r.URL.Path == "/admin/api/v1/garm/repository-pause"
+		change := h.store.PauseRepositoryClaims
+		if !pause {
+			change = h.store.ResumeRepositoryClaims
+		}
+		nextRev, err := change(r.Context(), req.Revision, req.RepositoryID, req.Reason)
 		switch {
 		case errors.Is(err, admission.ErrBrokerConflict):
 			fail(http.StatusConflict, "broker policy revision changed; refresh before retrying")
+		case errors.Is(err, admission.ErrRepositoryResumeUnavailable):
+			fail(http.StatusUnprocessableEntity, "no saved limits for this pause; review repository and pool limits in scaling policy")
 		case errors.Is(err, admission.ErrRepositoryNotLinked):
 			fail(http.StatusNotFound, "repository is not linked in controller policy")
 		case errors.Is(err, admission.ErrDenied):
-			fail(http.StatusBadRequest, "invalid repository pause request")
+			fail(http.StatusBadRequest, "invalid repository placement change")
 		case err != nil:
-			fail(http.StatusServiceUnavailable, "repository pause outcome unavailable; refresh policy and audit")
+			fail(http.StatusServiceUnavailable, "repository placement change outcome unavailable; refresh policy and audit")
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"paused":          true,
+				"paused":          pause,
 				"repository_id":   req.RepositoryID,
 				"policy_revision": nextRev,
 			})
@@ -342,7 +349,7 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 			fail(http.StatusNotImplemented, "upstream GARM server does not support atomic repository registration removal; remove the registration manually in Stock GARM (GitHub repository is never deleted)")
 		case errors.Is(err, garmapi.ErrOriginConflict):
 			fail(http.StatusConflict, "GARM repository removal conflicted with existing upstream pools or runners")
-		case err != nil:
+		case err != nil || !receipt.Matches(req):
 			fail(http.StatusServiceUnavailable, "GARM repository removal outcome unknown; do not retry blindly")
 		default:
 			_ = json.NewEncoder(w).Encode(receipt)

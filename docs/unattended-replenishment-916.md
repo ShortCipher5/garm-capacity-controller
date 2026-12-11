@@ -1,18 +1,92 @@
 # Unattended replenishment: allocation-lane state machine and failure/recovery contract (#916)
 
-Status: design contract for the separate #916 workstream, now partially
-implemented on the #917 draft lane: the lane state machine
-(`internal/laneprovision`), the writer runtime lane-attach RPC
-(`RouteGuardedDirLaneAttach`, config-pinned provisioner callers only,
-exact-original supersede rule, full reuse of the config-time enrollment
-validation), the production effects (`ProductionEffects` against writer
-planning state + lane-attach + host-local `dircustody.AllocateStorage`),
-the `DriveDemand` production entry point, and the default-off
-`capacity-dir-lane-provisioner` daemon. #915's pre-enrolled one-shot lanes
-remain the only qualified live path; nothing here is installed-approved.
-Production success means: one-time host and stock repo/pool onboarding,
-then repeated demand-driven turnover with no operator preparing each
-replacement runner.
+The #917 controller path supports one shared slot, one independently journaled
+provisioner per enrolled host and demand from approved stock repository pools.
+Installed automatic generation birth is incomplete. The #915 pilot prepares
+allocations in advance and has a separate disposable acceptance procedure.
+
+## Running the repository candidate
+
+Build the guarded binaries with CGO enabled or export the `native-owner-artifacts`
+Docker target. Run the existing `deploy/guarded-dir/renderdisposable` renderer.
+Use the following files from its output for the unattended configuration.
+
+- `tier1-writer-lanes.json` contains a host template for each pool and zero
+  ready allocations. The two per-host owner client certificate leaves must
+  already be enrolled in the writer activation. Provider, pool, repository,
+  group and host must match those original scope bindings.
+- `hosts/<host>/lane-provisioner.json` serves one local host. Run
+  `capacity-dir-lane-provisioner check CONFIG` to validate configuration
+  wiring. It makes no host or network changes. The example is disabled,
+  uses disposable identity material and has no real external credentials.
+  Configure the separately reviewed GARM and GitHub read endpoints,
+  credential file paths, provider names and mTLS trust for qualification.
+- The gateway's `active_tier1_writer.guarded_dir_lane_pools` contains the
+  onboarded stock pool IDs. A fresh unattended group uses this list for all
+  its gateway scopes. Each issuer call obtains the exact reserved request
+  and constructive custody permit through the writer. A pool cannot also
+  have a static `guarded_dir_intents` entry.
+- The static unit `systemd/garm-dir-lane-provisioner.service.template`
+  runs `check` before `run`. Install it only on the local storage host under
+  the reviewed platform boundary. It needs the backing and mount directories,
+  loop reservation root and a private ext4 reservation root. Leave the service
+  stopped until separate installed approval. Process restart resumes the
+  durable journal. Stop it before restoring the writer or its external
+  authorities.
+
+The daemon reads stock candidate pools, resolves workflow definitions through
+GitHub and checks both numeric allowlists. It checks the enrolled host's
+onboarding digest and local readiness before reservation. An operator
+pause/drain marker holds new effects. Writer pause and lifecycle gates still
+govern grants and occupied runners. The writer records the lane's exact pool,
+request key and queued job before storage mutation. Provisioners seal only
+after the writer's exact reservation row reports verified release.
+
+## Physical successor boundary
+
+The installed allocation path currently stops at missing independent
+generation preparation. `dircustody.AllocateLaneStorage` retains one durable
+storage intent per owner incarnation. Offering a retired incarnation for a
+new operation produces `successor_owner_unavailable` and preserves both
+journals and any capacity charge. New allocation-specific identities cannot
+be derived from a lane ID.
+
+A physical generation must satisfy all of the following existing contracts.
+
+1. `internal/dircustody/allocate_linux.go` consumes the exact native server
+   key, owner epoch/scope, domain and policy digest **before** allocating storage.
+2. `internal/dirfence/fence_linux.go` accepts promotion from its independent
+   promoter only after the complete staged allocation exists. It requires the
+   exact prior allocation and fresh owner, domain and storage identities.
+3. `internal/dircustody/platform_linux.go` binds the exclusion digest to the
+   allocation digest, paths, actual loop disk sequence and device-filter
+   cgroup. Intake and egress continuity are also allocation-specific. These
+   proofs require the respective protected services and signing identities.
+4. `cmd/capacity-native-domain/dir_owner_linux.go` checks the original staged
+   allocation and reads an independently issued capsule attachment before
+   invoking `BirthGuardedDirCapsulePool` inside the fence. This entry point
+   cannot prepare the input identities, exclusion pin or attachment on
+   demand. The ext4 stage accepts an already provisioned native server
+   certificate/key and an otherwise pristine daemon state.
+
+The existing RPCs provide independent verification of an enrolled allocation.
+There is no implemented host workflow that prepares those inputs together,
+advances the independent authorities and starts a fresh protected owner after
+the preceding verified release. The repository-side writer test substitutes
+those authorized physical effects. Installed unattended turnover requires
+that producer and separate disposable qualification.
+
+## Recovery
+
+Read the classified host hold in `journalctl -u garm-dir-lane-provisioner`,
+the current epoch in `lane.json` and the writer's reservation state. Normal
+capacity contention is retried without consuming the failure budget. Lost
+acknowledgements replay the same operation and work identity after restart.
+For an unavailable host or pause, restore eligibility and let the next poll
+resume. For an exhausted phase or a missing successor owner, retain all
+journals, check the protected authority for that exact operation and keep
+the lane held. Never reset a journal or release a slot based on elapsed time,
+a missing registration or an empty queue.
 
 ## Scope boundaries (from #916)
 
@@ -44,8 +118,8 @@ involvement.
 
 ## Lane state machine
 
-States are durable; transitions are idempotent under a per-(scope) BEGIN
-IMMEDIATE journal lock. A lane is keyed by `{controller, group, host-candidate}`.
+The provisioner uses a per-host directory lock, synced phase intent and atomic
+rename. The writer uses BEGIN IMMEDIATE for authoritative accounting. A lane is keyed by `{controller, group, host-candidate}`.
 
 ```
                  demand admitted, host eligible, headroom proven

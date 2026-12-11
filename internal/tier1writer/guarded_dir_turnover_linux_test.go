@@ -258,7 +258,7 @@ func defaultFixtureJob(f *activeWriterFixture) fixtureJobParams {
 	return fixtureJobParams{RepositoryGarmID: f.repoA, GitHubID: 30, WorkflowID: 40, RunID: 50, Attempt: 2, JobID: 60, RunnerID: 123, RunnerName: "runner-original", Owner: "example", Name: "repo"}
 }
 
-func observeFixtureDirJob(t *testing.T, store *admission.SQLiteStore, pin admission.GuardedDirRoute, p fixtureJobParams, generation uint64) {
+func observeFixtureDirJob(t *testing.T, store *admission.SQLiteStore, pin admission.GuardedDirRoute, p fixtureJobParams, generation uint64) func(*admission.SQLiteStore) {
 	t.Helper()
 	begin := time.Now().UTC()
 	end := time.Now().UTC()
@@ -314,6 +314,15 @@ func observeFixtureDirJob(t *testing.T, store *admission.SQLiteStore, pin admiss
 	for range 2 {
 		if err := store.RecordGuardedDirCompletion(t.Context(), pin, generation, target, s, exact); err != nil {
 			t.Fatal(err)
+		}
+	}
+	scope := cihealth.TrendScope{Source: s.SourceID(), RepositoryID: p.GitHubID, WorkflowID: p.WorkflowID}
+	return func(reopened *admission.SQLiteStore) {
+		t.Helper()
+		rows, _, err := reopened.GuardedDirJobHistory(t.Context(), scope, demandrepair.CIRepository{Repository: repo, GitHubID: p.GitHubID}, time.Now())
+		if err != nil || len(rows) != 1 || rows[0].Job.JobID != p.JobID || rows[0].Job.Attempt.Attempt != p.Attempt || rows[0].Job.Attempt.RunID != p.RunID ||
+			rows[0].Host != pin.Allocation.Host || rows[0].RunnerID != p.RunnerID || rows[0].CompletedAt.IsZero() {
+			t.Fatalf("retired original job attribution lost: %+v, %v", rows, err)
 		}
 	}
 }
@@ -604,7 +613,7 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	if resp, err := remove(); err == nil || resp.BlockedReason != gateway.NativeStockBlockedDirIntake || owner.retireWrites.Load() != 0 {
 		t.Fatalf("unassigned original was allowed to drain: %+v %v", resp, err)
 	}
-	observeFixtureDirJob(t, store, pinA, defaultFixtureJob(f), 1)
+	historyA := observeFixtureDirJob(t, store, pinA, defaultFixtureJob(f), 1)
 	var held *gatewayrpc.NativeStockDeleteHold
 	deleteRequest := gatewayrpc.NativeStockDeletionRequest{Controller: f.controllerID, PoolID: f.poolA, Handle: recovered.Handle}
 	if _, err := stockA.DeleteNativeStockProvider(ctx, deleteRequest); !errors.As(err, &held) || held.Reason != gateway.NativeStockBlockedDirIntake {
@@ -708,7 +717,7 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	// unattended shared lane.
 	bJob := fixtureJobParams{RepositoryGarmID: f.repoB, GitHubID: 31, WorkflowID: 41, RunID: 51, Attempt: 2, JobID: 61, RunnerID: 456, RunnerName: "runner-successor", Owner: "example", Name: "repo-b"}
 	ownerB.wantRunnerID, ownerB.wantJobID, ownerB.wantAttempt = 456, 61, 2
-	observeFixtureDirJob(t, store, pinB, bJob, 1)
+	historyB := observeFixtureDirJob(t, store, pinB, bJob, 1)
 	bDeleteOp, err := gatewayDeleteOperationID(f.authB, bInstance.ProviderID)
 	if err != nil {
 		t.Fatal(err)
@@ -777,7 +786,7 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	}
 	cJob := fixtureJobParams{RepositoryGarmID: f.repoC, GitHubID: 33, WorkflowID: 43, RunID: 53, Attempt: 2, JobID: 63, RunnerID: 789, RunnerName: "runner-third", Owner: "example", Name: "repo-c"}
 	ownerC.wantRunnerID, ownerC.wantJobID, ownerC.wantAttempt = 789, 63, 2
-	observeFixtureDirJob(t, store, pinC, cJob, 1)
+	historyC := observeFixtureDirJob(t, store, pinC, cJob, 1)
 	cDeleteOp, err := gatewayDeleteOperationID(f.authC, instC.ProviderID)
 	if err != nil {
 		t.Fatal(err)
@@ -804,6 +813,9 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	if err != nil || state.Allocated.Global.Runners != 0 || state.Allocated.Pools[f.poolA].Runners != 0 || state.Allocated.Pools[f.poolB].Runners != 0 || state.Allocated.Pools[f.poolC].Runners != 0 {
 		t.Fatalf("three turnovers did not return the shared cap to zero: %+v, %v", state.Allocated, err)
 	}
+	historyA(store)
+	historyB(store)
+	historyC(store)
 	if a.RequestKey == b.RequestKey || b.RequestKey == c.RequestKey || a.RequestKey == c.RequestKey {
 		t.Fatal("successive allocations reused a request key")
 	}

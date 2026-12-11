@@ -99,8 +99,9 @@ function validRetainedMetric(metric, max) {
       (!count(completed, maxCompleted) || completed < metric.success + metric.failure)) return false;
   if (!Object.hasOwn(metric, "duration")) return true;
   const d = metric.duration;
-  return exactKeys(d, ["samples", "mean_ns", "p95_ns"]) && count(d.samples, completed ?? maxCompleted) &&
-    d.samples > 0 && decimal(d.mean_ns, true) && decimal(d.p95_ns, true);
+  return exactKeys(d, ["samples", "mean_ns", "p95_ns"], ["p50_ns"]) && count(d.samples, completed ?? maxCompleted) &&
+    d.samples > 0 && decimal(d.mean_ns, true) && decimal(d.p95_ns, true) &&
+    (!Object.hasOwn(d, "p50_ns") || decimal(d.p50_ns, true) && BigInt(d.p50_ns) <= BigInt(d.p95_ns));
 }
 
 function validRetainedHistory(history, observed, scopes) {
@@ -111,12 +112,25 @@ function validRetainedHistory(history, observed, scopes) {
   if (!expiry || expiry.exact <= observed.exact || expiry.milliseconds > observed.milliseconds + lifetime) return false;
   const seen = new Set();
   for (const w of history.workflows) {
-    if (!exactKeys(w, ["source", "repository_id", "workflow_id", "previous", "current"], ["selection_limited"]) ||
+    if (!exactKeys(w, ["source", "repository_id", "workflow_id", "previous", "current"], ["selection_limited", "completed_attempts", "detail_limited"]) ||
         typeof w.source !== "string" || !decimal(w.repository_id) || !decimal(w.workflow_id) ||
         (Object.hasOwn(w, "selection_limited") && !["attempts", "records"].includes(w.selection_limited))) return false;
     const key = [w.source, w.repository_id, w.workflow_id].join(":");
     if (seen.has(key) || !scopes.has(key)) return false;
     seen.add(key);
+    if (Object.hasOwn(w, "detail_limited") && w.detail_limited !== true) return false;
+    if (Object.hasOwn(w, "completed_attempts")) {
+      const rows = w.completed_attempts;
+      if (!Array.isArray(rows) || rows.length === 0 || rows.length > 12 ||
+          !rows.every(a => a.source === w.source && a.repository_id === w.repository_id &&
+            a.workflow_id === w.workflow_id && a.status === "completed" &&
+            Array.isArray(a.jobs) && a.jobs.every(j => !Object.hasOwn(j, "resource_usage") &&
+              Array.isArray(j.steps) && j.steps.length === 0)) ||
+          rows.reduce((sum, a) => sum + a.jobs.length, 0) > 64) return false;
+      const start = timestamp(w.previous?.from);
+      if (!start || !rows.every(a => timestamp(a.observed_at)?.exact >= start.exact)) return false;
+      validateCIHealthSnapshot({state: "observed", observed_at: w.current?.to, timing: {attempts: rows}});
+    }
     let retainedAttempts = 0;
     let retainedRecords = 0;
     let recoveryWindows = 0;
@@ -172,9 +186,50 @@ function validRetainedUsage(usage, history, observed) {
   return true;
 }
 
+// Authenticated writer history keeps original reservations separate from
+// resource measurements. A completion and its execution must agree exactly.
+function validRecordedJobs(view, observed, scopes, handles) {
+  if (!exactKeys(view, ["expires_at", "jobs"], ["selection_limited"]) ||
+      !Array.isArray(view.jobs) || view.jobs.length < 1 || view.jobs.length > 128 ||
+      (Object.hasOwn(view, "selection_limited") && view.selection_limited !== true)) return false;
+  const expiry = timestamp(view.expires_at);
+  if (!expiry || expiry.exact <= observed.exact || expiry.milliseconds > observed.milliseconds + lifetime ||
+      expiry.milliseconds === observed.milliseconds + lifetime && expiry.exact.slice(-6) > observed.exact.slice(-6)) return false;
+  const seen = new Set();
+  const ns = at => BigInt(at.milliseconds) * 1_000_000n + BigInt(at.exact.slice(-6));
+  for (const j of view.jobs) {
+    const ids = ["repository_id", "workflow_id", "run_id", "attempt", "job_id", "runner_id"];
+    if (!exactKeys(j, ["source", ...ids, "observed_at", "started_at", "server", "allocated_millicpu", "allocated_ram_mib", "allocated_disk_mib"],
+        ["completed_at", "execution", "profile", "revision", "run_link_handle", "job_link_handle"]) ||
+        !ids.every(k => decimal(j[k])) || !scopes.has([j.source, j.repository_id, j.workflow_id].join(":")) ||
+        typeof j.server !== "string" || !j.server.length || j.server.length > 256 || /[\u0000-\u001f\u007f]/.test(j.server) ||
+        !["allocated_millicpu", "allocated_ram_mib", "allocated_disk_mib"].every(k => decimal(j[k], true)) ||
+        Object.hasOwn(j, "profile") !== Object.hasOwn(j, "revision") ||
+        Object.hasOwn(j, "profile") && (!/^[a-z0-9-]{1,64}$/.test(j.profile) || typeof j.profile !== "string" || j.profile.trim() !== j.profile || !decimal(j.revision))) return false;
+    const at = timestamp(j.observed_at), start = timestamp(j.started_at);
+    if (!at || !start || start.exact > at.exact || at.exact > observed.exact ||
+        ns(observed) - ns(at) > 30n * 86400n * 1_000_000_000n) return false;
+    if (Object.hasOwn(j, "completed_at") !== Object.hasOwn(j, "execution")) return false;
+    if (Object.hasOwn(j, "completed_at")) {
+      const end = timestamp(j.completed_at);
+      if (!end || end.exact > at.exact || end.exact < start.exact || !validSpan(j, "execution", true) ||
+          BigInt(j.execution.nanoseconds) !== ns(end) - ns(start)) return false;
+    }
+    for (const k of ["run_link_handle", "job_link_handle"]) {
+      if (!Object.hasOwn(j, k)) continue;
+      if (!validCIJobHandle(j[k]) || handles.has(j[k])) return false;
+      handles.add(j[k]);
+    }
+    const key = ciJobKey(j, j.job_id);
+    if (seen.has(key)) return false;
+    seen.add(key);
+  }
+  return true;
+}
+
 export function validateCIHealthSnapshot(value) {
   const fail = () => { throw new Error("CI Health response unavailable."); };
-  if (!exactKeys(value, ["state", "timing"], ["observed_at", "coverage", "history", "usage_expires_at", "retained_usage"]) ||
+  if (!exactKeys(value, ["state", "timing"], ["observed_at", "coverage", "history", "usage_expires_at", "retained_usage", "recorded_jobs"]) ||
       !exactKeys(value.timing, ["attempts"]) || !Array.isArray(value.timing.attempts) ||
       value.timing.attempts.length > 25) fail();
   if (value.state === "unavailable") {
@@ -238,6 +293,7 @@ export function validateCIHealthSnapshot(value) {
       }
     }
   }
+  if (Object.hasOwn(value, "recorded_jobs") && (value.coverage !== "observed_subset" || !validRecordedJobs(value.recorded_jobs, observed, scopes, handles))) fail();
   if (Object.hasOwn(value, "history") &&
       (value.coverage !== "observed_subset" || !validRetainedHistory(value.history, observed, scopes))) fail();
   if (Object.hasOwn(value, "retained_usage") && !validRetainedUsage(value.retained_usage, value.history, observed)) {
@@ -272,11 +328,13 @@ export function ciStepKey(attempt, jobID, stepNumber) {
 }
 
 export function ciHealthExpiry(value) {
-  return value?.state === "observed" ? (timestamp(value.observed_at)?.milliseconds ?? -Infinity) + lifetime : -Infinity;
+  if (value?.state !== "observed") return -Infinity;
+  const limit = (timestamp(value.observed_at)?.milliseconds ?? -Infinity) + lifetime;
+  return value.recorded_jobs ? Math.min(limit, timestamp(value.recorded_jobs.expires_at)?.milliseconds ?? -Infinity) : limit;
 }
 export function ciHealthFresh(value, now) {
   const at = value?.state === "observed" ? timestamp(value.observed_at) : null;
-  return at !== null && observedAtNotFuture(at, now) && now < at.milliseconds + lifetime;
+  return at !== null && observedAtNotFuture(at, now) && now < ciHealthExpiry(value);
 }
 function observedAtNotFuture(at, now) {
   return Number.isFinite(now) && at.milliseconds <= now;

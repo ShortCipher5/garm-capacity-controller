@@ -1,3 +1,4 @@
+import { saveFleetChange } from "./fleet-policy-client.js";
 // Runner-size profile client: list, upsert and delete. Listing accepts the
 // read credential and embeds per-enabled-host fit estimates; writes require
 // the separate management credential like every other policy surface. Error
@@ -86,6 +87,7 @@ export async function fetchProfiles(token, options = {}) {
   }
 }
 export async function upsertProfile(token, profile, options = {}) {
+  if (options.fleetGeneration) return saveFleetChange(token, options.fleetGeneration, { profile: { ...{ action: "upsert", ...profile }, expected_updated_at: options.expectedUpdatedAt } }, options);
   const response = await request(token, "POST", "/admin/api/v1/profiles", profile, options);
   if (response.status === 401) throw new ProfileResponseError("Management token rejected. The read token cannot authorize profile writes.");
   if (response.status === 403) throw new ProfileResponseError(await serverError(response, "Same origin required. This console only writes to its own admin API."));
@@ -94,6 +96,7 @@ export async function upsertProfile(token, profile, options = {}) {
   if (!response.ok) throw new ProfileResponseError(await serverError(response, "Profile outcome unknown. Refresh before attempting another change. No automatic retry was made."));
 }
 export async function deleteProfile(token, name, options = {}) {
+  if (options.fleetGeneration) return saveFleetChange(token, options.fleetGeneration, { profile: { ...{ action: "delete", name }, expected_updated_at: options.expectedUpdatedAt } }, options);
   const response = await request(token, "DELETE", `/admin/api/v1/profiles/${encodeURIComponent(name)}`, null, options);
   if (response.status === 401) throw new ProfileResponseError("Management token rejected. The read token cannot authorize profile writes.");
   if (response.status === 403) throw new ProfileResponseError(await serverError(response, "Same origin required. This console only writes to its own admin API."));
@@ -102,6 +105,7 @@ export async function deleteProfile(token, name, options = {}) {
   if (!response.ok) throw new ProfileResponseError(await serverError(response, "Profile outcome unknown. Refresh before attempting another change. No automatic retry was made."));
 }
 export async function retireProfile(token, name, reason, options = {}) {
+  if (options.fleetGeneration) return saveFleetChange(token, options.fleetGeneration, { profile: { ...{ action: "retire", name, reason }, expected_updated_at: options.expectedUpdatedAt } }, options);
   const cleanReason = String(reason ?? "").trim();
   if (!cleanReason) throw new ProfileResponseError("An audit reason is required to retire a profile.");
   const response = await request(token, "POST", `/admin/api/v1/profiles/${encodeURIComponent(name)}/retire`, { reason: cleanReason }, options);

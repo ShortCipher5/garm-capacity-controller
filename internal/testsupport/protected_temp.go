@@ -10,11 +10,15 @@ import (
 // group-writable source tree cannot satisfy that validation.
 func ProtectedTempDir(t testing.TB) string {
 	t.Helper()
-	home, err := os.UserHomeDir()
-	if err != nil {
-		t.Fatal(err)
+	root := os.Getenv("GARM_TEST_PROTECTED_DIR")
+	if root == "" {
+		var err error
+		root, err = os.UserHomeDir()
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
-	dir, err := os.MkdirTemp(home, ".capacity-test-")
+	dir, err := os.MkdirTemp(root, ".capacity-test-")
 	if err != nil {
 		t.Fatal(err)
 	}

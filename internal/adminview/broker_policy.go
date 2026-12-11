@@ -37,16 +37,21 @@ func (h *Handler) serveBrokerPolicy(w http.ResponseWriter, r *http.Request) {
 			hosts = append(hosts, id)
 		}
 		sort.Strings(hosts)
-		charged := map[string]admission.Resources{}
-		for _, g := range state.Policy.Groups {
-			v, ok := g.Charged(state.Allocated)
-			if !ok {
-				fail(503, "group accounting unavailable")
-				return
-			}
-			charged[g.ID] = v
+		charged, ok := state.Policy.GroupCharges(state.Allocated)
+		if !ok {
+			fail(503, "group accounting unavailable")
+			return
 		}
-		raw, err := json.Marshal(map[string]any{"eligible_hosts": hosts, "group_charges": charged, "policy": state.Policy, "status": projectBrokerStatus(state, time.Now()), "advisory_only": true, "writes_enabled": h.management})
+		profileSet := map[string]bool{}
+		for _, p := range state.PoolProfiles {
+			profileSet[p.SizeProfile] = true
+		}
+		profiles := make([]string, 0, len(profileSet))
+		for name := range profileSet {
+			profiles = append(profiles, name)
+		}
+		sort.Strings(profiles)
+		raw, err := json.Marshal(map[string]any{"eligible_profiles": profiles, "eligible_hosts": hosts, "group_charges": charged, "policy": state.Policy, "status": projectBrokerStatus(state, time.Now()), "advisory_only": true, "writes_enabled": h.management || h.fleetPolicyGeneration > 0})
 		if err != nil || len(raw) > 2<<20 {
 			fail(503, "policy comparison unavailable")
 			return
@@ -82,6 +87,10 @@ func (h *Handler) serveBrokerPolicy(w http.ResponseWriter, r *http.Request) {
 			commissionedRepo = h.stockRepositoryHandoff.handoff.RepositoryID()
 		}
 		err = h.store.ReplaceBrokerPolicyForHandoff(r.Context(), p, commissionedRepo)
+		if errors.Is(err, admission.ErrRepositoryUnlinkBlocked) {
+			fail(422, "use repository lifecycle to unlink a saved repository; a detached pool needs zero limits and settled reservations, inventory and grants")
+			return
+		}
 		if errors.Is(err, admission.ErrGroupMembership) {
 			fail(422, "membership changes require a current, charge-free ledger for each affected member")
 			return

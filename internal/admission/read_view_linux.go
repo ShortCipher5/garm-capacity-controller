@@ -89,6 +89,7 @@ func (s *SQLiteStore) ReadSnapshot(ctx context.Context) (SQLiteSnapshot, error) 
 		if err != nil {
 			return err
 		}
+		result.FleetSummary = fleetSummary(tx, s.ActiveTier1WriterBound())
 		result.Reservations, err = sqliteReservations(tx)
 		if err != nil {
 			return err
@@ -123,6 +124,11 @@ func (s *SQLiteStore) ReadSnapshot(ctx context.Context) (SQLiteSnapshot, error) 
 		result.Allocated, err = sqliteAllocationsWithGrants(tx, result.Config, result.Reservations, result.Inventory, released)
 		if err != nil {
 			return err
+		}
+		if !s.ActiveTier1WriterBound() {
+			result.HostRunnerStates = hostRunnerStates(result, released, nil)
+		} else if guardedStates, observationErr := readGuardedDirRunnerStates(tx); observationErr == nil {
+			result.HostRunnerStates = hostRunnerStates(result, released, guardedStates)
 		}
 		rows, err := tx.Query("SELECT sequence,kind,request_key,recorded_at FROM audit ORDER BY sequence DESC LIMIT 100")
 		if err != nil {

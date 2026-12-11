@@ -17,6 +17,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealthsource"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
@@ -109,9 +110,11 @@ func TestWriterUsageDashboardKeepsExactTimingWithoutUsableCounters(t *testing.T)
 		name     string
 		runs     int
 		coverage string
+		history  bool
 	}{
-		{"history unavailable", 1, "observed_subset"},
-		{"bounded partial", 26, "bounded_partial"},
+		{"history unavailable", 1, "observed_subset", false},
+		{"bounded partial", 26, "bounded_partial", false},
+		{"committed history survives poll cleanup", 1, "observed_subset", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Now().UTC().Truncate(time.Second)
@@ -193,9 +196,34 @@ func TestWriterUsageDashboardKeepsExactTimingWithoutUsableCounters(t *testing.T)
 			if err != nil {
 				t.Fatal(err)
 			}
-			u := &writerJobUsage{source: source, snapshot: snapshot}
+			u := &writerJobUsage{source: source, snapshot: snapshot, life: t.Context()}
+			if tc.history {
+				path := filepath.Join(dir, "history")
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+				root, err := os.OpenRoot(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer root.Close()
+				owner, reviewed, err := cihealthsource.OpenOwnedCycleHistory(t.Context(), source, cihealthsource.OwnedCycleHistoryInput{
+					Enabled: true, Root: root, Initialize: true, Workflows: []cihealth.HistoryScope{{Source: source.SourceID(), RepositoryID: pin.GitHubID, WorkflowID: 42}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer owner.Close()
+				u.timing, err = owner.BindBackgroundWithTrends(source, reviewed)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			active := func(context.Context) bool { return true }
-			if u.publishUsageCycle(t.Context(), cycle, active) || u.historyUnavailable.Load() != (tc.runs == 1) {
+			poll, finishPoll := context.WithCancel(t.Context())
+			accepted := u.publishUsageCycle(poll, cycle, active)
+			finishPoll()
+			if accepted != tc.history || u.historyUnavailable.Load() != (tc.runs == 1 && !tc.history) {
 				t.Fatal("cycle without a usable history commit could authorize counter collection")
 			}
 			token := strings.Repeat("a", 64)
@@ -211,6 +239,9 @@ func TestWriterUsageDashboardKeepsExactTimingWithoutUsableCounters(t *testing.T)
 			res := httptest.NewRecorder()
 			dashboard.ServeHTTP(res, req)
 			body := res.Body.String()
+			if strings.Contains(body, `"history":`) != tc.history {
+				t.Fatal("history lost with completed acquisition deadline")
+			}
 			if res.Code != http.StatusOK || !strings.Contains(body, `"repository_id":"41"`) ||
 				!strings.Contains(body, `"coverage":"`+tc.coverage+`"`) || strings.Contains(body, `"resource_usage"`) {
 				t.Fatalf("verified timing did not survive unavailable counter custody: %d %s", res.Code, body)

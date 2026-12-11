@@ -34,6 +34,8 @@ const (
 	SharedCapacityOverage        = "budget_drifted_overage"
 	SharedCapacityPoolCap        = "pool_runner_cap_reached"
 	SharedCapacityRepoCap        = "repository_runner_cap_reached"
+	SharedCapacityGroupBudget    = "group_budget_exhausted"
+	SharedCapacityProfileCap     = "group_profile_runner_cap_reached"
 	SharedCapacityPoolBudget     = "pool_budget_exhausted"
 	SharedCapacityGlobalBudget   = "global_budget_exhausted"
 	SharedCapacityNoEligibleHost = "no_eligible_host_headroom"
@@ -220,9 +222,15 @@ func sharedCapacityBlocker(s capacitybroker.Snapshot, post allocatorHeldView, id
 	case !allocatorFits(post.global, p.Size, s.Global):
 		return SharedCapacityGlobalBudget
 	}
-	for _, id := range p.Hosts {
-		h := s.Hosts[id]
-		if h.AcceptNew && allocatorFits(post.hosts[id], p.Size, h.Budget) {
+	if reason := post.groupBlocker(s, id); reason != "" {
+		return reason
+	}
+	for _, host := range p.Hosts {
+		if s.Groups != nil && !s.Groups.Allows(s.Groups.ByPool[id], host) {
+			continue
+		}
+		h := s.Hosts[host]
+		if h.AcceptNew && allocatorFits(post.hosts[host], p.Size, h.Budget) {
 			return ""
 		}
 	}

@@ -5,8 +5,10 @@ package admission
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,7 +27,44 @@ func openDirLaneReservationStore(t *testing.T) (*SQLiteStore, Tier1WriterEnvelop
 	}
 	const pool = "11111111-1111-4111-8111-111111111111"
 	ledger, identity := filepath.Join(dir, "lane.db"), filepath.Join(dir, "lane.id")
-	if err := InitializeActiveTier1SQLite(ctx, ledger, identity, tier1ActiveTestConfig(pool, pool)); err != nil {
+	const group = "88888888-8888-4888-8888-888888888888"
+	f, req, obs, policies := poolProfileFixtureOnStore(t, time.Hour, func(c Config) *SQLiteStore {
+		if err := InitializeSQLite(ledger, identity, c); err != nil {
+			t.Fatal(err)
+		}
+		s, err := OpenRuntimeSQLite(ledger, identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	})
+	profile, err := f.store.RegisterBrokerPoolProfile(ctx, req, obs, policies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := f.store.ReadSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := state.Config
+	cfg.Global.Disk = 16384
+	host := cfg.Hosts["a"]
+	host.Budget.Disk = 16384
+	cfg.Hosts["a"] = host
+	rawConfig, _ := json.Marshal(cfg)
+	if _, err = f.store.db.Exec("UPDATE metadata SET config=? WHERE id=1", rawConfig); err != nil {
+		t.Fatal(err)
+	}
+	reconcileSQLite(t, f.store, nil)
+	if err = f.store.ReplaceBrokerPolicy(ctx, BrokerPolicy{Repositories: []BrokerRepositoryPolicy{{ID: profile.Repository, Weight: 1, MaxRunners: 4, Pools: []BrokerPoolPolicy{{ID: pool, MaxRunners: 4}}}},
+		Groups: []ServerGroup{{ID: group, Name: "shared", Hosts: []string{"a"}, Repositories: []string{profile.Repository}, Pools: []string{}, Limit: Resources{CPU: 4000, RAM: 8192, Runners: 1}}}}); err != nil {
+		t.Fatal(err)
+	}
+	reconcileSQLite(t, f.store, nil)
+	if err = f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = MigrateActiveTier1SQLite(ctx, ledger, identity); err != nil {
 		t.Fatal(err)
 	}
 	initial, err := OpenActiveTier1UnactivatedSQLite(ctx, ledger, identity)
@@ -34,17 +73,17 @@ func openDirLaneReservationStore(t *testing.T) (*SQLiteStore, Tier1WriterEnvelop
 	}
 	defer initial.Close()
 	spec := Tier1ActivationSpec{
-		Version: Tier1ActiveActivationVersion, LineageID: tier1ReadLineageFile(t, identity), ControllerID: "lane-fixture",
+		Version: Tier1ActiveActivationVersion, LineageID: tier1ReadLineageFile(t, identity), ControllerID: "controller",
 		WriterAuthorityID: strings.Repeat("1", 64), GatewayClientLeaf: strings.Repeat("2", 64),
 		AllocatorClientLeaf: strings.Repeat("3", 64), OperatorClientLeaf: strings.Repeat("4", 64),
 		QualificationID: strings.Repeat("5", 64),
 		Owners: []Tier1OwnerIdentityPin{{
-			Host: "host-a", DomainBindingSequence: 1, DomainID: strings.Repeat("6", 64), PolicyDigest: strings.Repeat("7", 64),
+			Host: "a", DomainBindingSequence: 1, DomainID: strings.Repeat("6", 64), PolicyDigest: strings.Repeat("7", 64),
 			OwnerClientLeaf: strings.Repeat("8", 64), OwnerServerLeaf: strings.Repeat("9", 64),
 		}},
 		Scopes: []Tier1ScopePin{{
-			GroupID: "88888888-8888-4888-8888-888888888888", RepositoryID: "fixture-repository", PoolID: pool, Host: "host-a",
-			Authority: StockProviderAuthority{Controller: "lane-fixture", PoolID: pool, ProviderName: "fixture-provider", ClientFingerprint: strings.Repeat("a", 64)},
+			GroupID: "88888888-8888-4888-8888-888888888888", RepositoryID: profile.Repository, PoolID: pool, Host: "a", StorageBackend: nativeidentity.DirStorageBackend,
+			Authority: profile.Authority,
 		}},
 	}
 	raw, hash, err := canonicalTier1ActivationPayload(spec)
@@ -87,8 +126,8 @@ func openDirLaneReservationStore(t *testing.T) (*SQLiteStore, Tier1WriterEnvelop
 
 func laneReservationFixture(laneID string, epoch uint64, repo, workflow int64) DirLaneReservation {
 	return DirLaneReservation{
-		LaneID: laneID, Controller: "lane-fixture", GroupID: "88888888-8888-4888-8888-888888888888",
-		Host: "host-a", Epoch: epoch, RepositoryNumericID: repo,
+		LaneID: laneID, Controller: "controller", GroupID: "88888888-8888-4888-8888-888888888888",
+		Host: "a", Epoch: epoch, RepositoryNumericID: repo, Pool: profilePool, RequestKey: laneID,
 		WorkflowDefinitionID: workflow, WorkflowJobID: int64(7000 + epoch),
 	}
 }
@@ -139,7 +178,9 @@ func TestDirLaneReservationAtomicClaimAndRecovery(t *testing.T) {
 	// hands the slot to the placement charge. From here the charge occupies
 	// the slot until its verified release, so the consumed row can never be
 	// released through the reservation path.
-	if err := s.transaction(ctx, func(tx *sql.Tx) error { return consumeDirLaneReservation(tx, a.GroupID, a.Host) }); err != nil {
+	if err := s.transaction(ctx, func(tx *sql.Tx) error {
+		return consumeDirLaneReservation(tx, nativeidentity.DirAllocation{GroupID: a.GroupID, Host: a.Host, Controller: a.Controller, GARMPoolID: a.Pool, RequestKey: a.RequestKey}, Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1})
+	}); err != nil {
 		t.Fatal(err)
 	}
 	releaseEnv := env
@@ -147,79 +188,25 @@ func TestDirLaneReservationAtomicClaimAndRecovery(t *testing.T) {
 	if _, _, err := s.ReleaseDirLane(ctx, releaseEnv, a.LaneID); !errors.Is(err, ErrGuardedDirLifecycle) {
 		t.Fatalf("release of consumed err = %v, want lifecycle refusal", err)
 	}
-	// Releasing a lane that never reserved is an idempotent success (lost ACK
-	// on release), and frees nothing.
-	if _, _, err := s.ReleaseDirLane(ctx, releaseEnv, b.LaneID); err != nil {
-		t.Fatalf("release of unknown lane err = %v", err)
-	}
-	rows, _ = s.ReadDirLaneReservations(ctx, a.GroupID)
-	if len(rows) != 1 || rows[0].State != "consumed" {
-		t.Fatalf("reservations after unknown release = %+v", rows)
-	}
-
-	// The reservation slot itself transfers without double-counting: the
-	// consumed row no longer counts as an active reservation, so the next
-	// lane's claim is admitted while the group slot stays occupied exactly
-	// once overall (charge in flight). The new owner's release frees exactly
-	// its own claim afterwards.
-	c := laneReservationFixture(h('c'), 1, 101, 9001)
-	envC := env
-	envC.OperationID = h('5')
-	envC.RequestDigest = h('6')
-	gotC, _, _, err := s.ReserveDirLane(ctx, envC, c)
-	if err != nil || gotC.State != "reserved" {
-		t.Fatalf("reserve C after transfer = %+v err=%v, want reserved", gotC, err)
-	}
-	rows, _ = s.ReadDirLaneReservations(ctx, a.GroupID)
-	if len(rows) != 2 || rows[0].State != "consumed" || rows[1].State != "reserved" {
-		t.Fatalf("reservations after transfer = %+v, want consumed then reserved", rows)
-	}
-	releaseEnvC := env
-	releaseEnvC.OperationID = strings.Repeat("9", 64)
-	releaseEnvC.RequestDigest = strings.Repeat("7", 64)
-	if _, _, err := s.ReleaseDirLane(ctx, releaseEnvC, c.LaneID); err != nil {
-		t.Fatalf("owner release of C err = %v", err)
-	}
-	rows, _ = s.ReadDirLaneReservations(ctx, a.GroupID)
-	if len(rows) != 2 || rows[1].State != "released" {
-		t.Fatalf("reservations after owner release = %+v", rows)
+	// An unknown ID has no proof of an exact release.
+	if _, _, err := s.ReleaseDirLane(ctx, releaseEnv, b.LaneID); !errors.Is(err, ErrGuardedDirLifecycle) {
+		t.Fatalf("unknown release: %v", err)
 	}
 }
 
-// TestDirLaneReservationReleaseFreesExactlyOnce proves the release half of
-// the lifecycle on a dedicated group: owner release frees, retry is
-// idempotent, and a different lane cannot release someone else's claim.
-func TestDirLaneReservationReleaseFreesExactlyOnce(t *testing.T) {
-	ctx := context.Background()
+func TestDirLaneReservationReleaseRequiresOriginalProof(t *testing.T) {
 	s, env := openDirLaneReservationStore(t)
-	h := func(c byte) string { return strings.Repeat(string(c), 64) }
-
-	a := laneReservationFixture(h('a'), 1, 101, 9001)
-	a.GroupID = "99999999-9999-4999-8999-999999999999"
-	if _, _, _, err := s.ReserveDirLane(ctx, env, a); err != nil {
+	a := laneReservationFixture(strings.Repeat("a", 64), 1, 101, 9001)
+	if _, _, _, err := s.ReserveDirLane(t.Context(), env, a); err != nil {
 		t.Fatal(err)
 	}
-	releaseEnv := env
-	releaseEnv.OperationID = strings.Repeat("f", 64)
-	if _, _, err := s.ReleaseDirLane(ctx, releaseEnv, a.LaneID); err != nil {
-		t.Fatalf("owner release err = %v", err)
+	env.OperationID = strings.Repeat("e", 64)
+	if _, _, err := s.ReleaseDirLane(t.Context(), env, a.LaneID); !errors.Is(err, ErrGuardedDirLifecycle) {
+		t.Fatalf("unproven release: %v", err)
 	}
-	// Retry after the lost acknowledgement replays the committed release.
-	if replay, _, err := s.ReleaseDirLane(ctx, releaseEnv, a.LaneID); err != nil || !replay {
-		t.Fatalf("release retry replay = %v err=%v, want replayed success", replay, err)
-	}
-	// A NEW release operation after completion refuses (nothing reserved).
-	releaseEnv.OperationID = strings.Repeat("e", 64)
-	releaseEnv.RequestDigest = strings.Repeat("d", 64)
-	if _, _, err := s.ReleaseDirLane(ctx, releaseEnv, a.LaneID); !errors.Is(err, ErrGuardedDirLifecycle) {
-		t.Fatalf("new release after completion err = %v, want lifecycle refusal", err)
-	}
-	// The freed slot admits a different lane.
-	b := a
-	b.LaneID = h('b')
-	b.Epoch = 2
-	if _, _, _, err := s.ReserveDirLane(ctx, env, b); err != nil {
-		t.Fatalf("reserve after verified release err = %v", err)
+	rows, err := s.ReadDirLaneReservations(t.Context(), a.GroupID)
+	if err != nil || len(rows) != 1 || rows[0].State != "reserved" {
+		t.Fatalf("held reservation: %+v %v", rows, err)
 	}
 }
 
@@ -234,9 +221,9 @@ func TestDirLaneReservationConcurrentClaim(t *testing.T) {
 	for i := 0; i < lanes; i++ {
 		go func(i int) {
 			lane := DirLaneReservation{
-				LaneID: fmt.Sprintf("a1b2%060x", i+1), Controller: "lane-fixture",
-				GroupID: "88888888-8888-4888-8888-888888888888", Host: "host-a",
-				Epoch: 1, RepositoryNumericID: int64(101 + i), WorkflowDefinitionID: 9001, WorkflowJobID: int64(7000 + i),
+				LaneID: fmt.Sprintf("a1b2%060x", i+1), Controller: "controller",
+				GroupID: "88888888-8888-4888-8888-888888888888", Host: "a",
+				Pool: profilePool, RequestKey: fmt.Sprintf("a1b2%060x", i+1), Epoch: 1, RepositoryNumericID: int64(101 + i), WorkflowDefinitionID: 9001, WorkflowJobID: int64(7000 + i),
 			}
 			// Each contender presents its own deterministic operation id, as a
 			// real provisioner does; contention resolves on the unique index.
@@ -268,5 +255,43 @@ func TestDirLaneReservationConcurrentClaim(t *testing.T) {
 	rows, err := s.ReadDirLaneReservations(ctx, "88888888-8888-4888-8888-888888888888")
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("active reservations = %d err=%v, want 1", len(rows), err)
+	}
+}
+
+func TestDirLaneUpgradePreservesJobsAndReplacesCapOneIndex(t *testing.T) {
+	s, env := openDirLaneReservationStore(t)
+	old := laneReservationFixture(strings.Repeat("a", 64), 1, 101, 9001)
+	err := s.transaction(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec(dirLaneReservationTable); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(legacyDirLaneGroupIndex); err != nil {
+			return err
+		}
+		_, err := tx.Exec("INSERT INTO guarded_dir_lane_reservations VALUES(?,?,?,?,?,?,?,?,?,?,'released',1,0)", old.LaneID, old.Controller, old.GroupID, old.Host, old.Epoch, old.RepositoryNumericID, old.WorkflowDefinitionID, old.WorkflowJobID, "", "")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := old
+	next.LaneID, next.RequestKey, next.Epoch = strings.Repeat("d", 64), strings.Repeat("e", 64), 2
+	if _, _, _, err := s.ReserveDirLane(t.Context(), env, next); !errors.Is(err, ErrDirLaneCapacityHeld) {
+		t.Fatalf("re-staged released job: %v", err)
+	}
+	next.WorkflowJobID++
+	if _, _, _, err := s.ReserveDirLane(t.Context(), env, next); err != nil {
+		t.Fatal(err)
+	}
+	var previous, hostIndex int
+	if err := s.db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE name='dir_lane_one_active_per_group'").Scan(&previous); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE name='dir_lane_one_live_per_host'").Scan(&hostIndex); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.ReadDirLaneReservations(t.Context(), old.GroupID)
+	if err != nil || previous != 0 || hostIndex != 1 || len(rows) != 2 || rows[0].State != "released" || rows[1].State != "reserved" {
+		t.Fatalf("upgrade changed history %+v %v", rows, err)
 	}
 }

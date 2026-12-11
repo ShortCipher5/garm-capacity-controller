@@ -14,9 +14,126 @@ import (
 )
 
 var (
-	ErrRepositoryNotLinked     = errors.New("repository is not linked in controller broker policy")
-	ErrRepositoryUnlinkBlocked = errors.New("repository controller unlink blocked by active charges, inventory, groups, or non-zero caps")
+	ErrRepositoryResumeUnavailable = errors.New("no saved limits for the current repository pause")
+	ErrRepositoryNotLinked         = errors.New("repository is not linked in controller broker policy")
+	ErrRepositoryUnlinkBlocked     = errors.New("repository controller unlink blocked by active charges, inventory, groups, or non-zero caps")
 )
+
+const repositoryPauseSchemaSQL = `
+CREATE TABLE IF NOT EXISTS repository_pause_limits (
+	repository_id TEXT PRIMARY KEY NOT NULL,
+	document BLOB NOT NULL
+) STRICT;`
+
+func hasRepositoryPauseLimits(tx *sql.Tx) (bool, error) {
+	var exists bool
+	err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='repository_pause_limits')").Scan(&exists)
+	return exists, err
+}
+
+func savedRepositoryLimits(tx *sql.Tx, repoID string) (*BrokerRepositoryPolicy, error) {
+	exists, err := hasRepositoryPauseLimits(tx)
+	if err != nil || !exists {
+		return nil, err
+	}
+	var body []byte
+	err = tx.QueryRow("SELECT document FROM repository_pause_limits WHERE repository_id=?", repoID).Scan(&body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var saved BrokerRepositoryPolicy
+	if err := json.Unmarshal(body, &saved); err != nil || saved.ID != repoID || saved.MaxRunners < 1 ||
+		ValidateBrokerPolicy(BrokerPolicy{Repositories: []BrokerRepositoryPolicy{saved}}) != nil {
+		return nil, ErrDenied
+	}
+	return &saved, nil
+}
+
+func sameRepositoryPolicy(a, b BrokerRepositoryPolicy) bool {
+	return a.ID == b.ID && a.Weight == b.Weight && a.Priority == b.Priority && a.MaxRunners == b.MaxRunners && slices.Equal(a.Pools, b.Pools)
+}
+
+// The general settings editor may remove a paused, uncharged pool assignment.
+// Persisted repositories use the dedicated unlink action so its preconditions
+// and audit record cannot be bypassed by replacing the policy document.
+func checkManagedPoolDetachment(ctx context.Context, tx *sql.Tx, old, next BrokerPolicy) error {
+	owners := map[string]string{}
+	repos := map[string]bool{}
+	for _, repo := range next.Repositories {
+		repos[repo.ID] = true
+		for _, pool := range repo.Pools {
+			owners[pool.ID] = repo.ID
+		}
+	}
+	removed := map[string]bool{}
+	for _, repo := range old.Repositories {
+		if !repos[repo.ID] {
+			return ErrRepositoryUnlinkBlocked
+		}
+		for _, pool := range repo.Pools {
+			if owners[pool.ID] == repo.ID {
+				continue
+			}
+			if pool.MaxRunners != 0 || pool.WarmIdle != 0 || owners[pool.ID] != "" {
+				return ErrRepositoryUnlinkBlocked
+			}
+			var held bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+				SELECT 1 FROM reservations r LEFT JOIN releases x USING(request_key)
+				WHERE r.pool=? AND x.request_key IS NULL UNION ALL SELECT 1 FROM inventory WHERE pool=?)`, pool.ID, pool.ID).Scan(&held); err != nil {
+				return err
+			}
+			if held {
+				return ErrRepositoryUnlinkBlocked
+			}
+			removed[pool.ID] = true
+		}
+	}
+	if len(removed) > 0 {
+		grants, err := repositoryUnusedGrants(tx, removed)
+		if err != nil {
+			return err
+		}
+		if grants > 0 {
+			return ErrRepositoryUnlinkBlocked
+		}
+	}
+	return nil
+}
+
+// Discard saved limits after an explicit edit/removal of that repository. An
+// unrelated edit can advance the policy revision without losing another pause.
+func invalidateEditedRepositoryPauses(tx *sql.Tx, before, after BrokerPolicy) error {
+	exists, err := hasRepositoryPauseLimits(tx)
+	if err != nil || !exists {
+		return err
+	}
+	current := make(map[string]BrokerRepositoryPolicy, len(after.Repositories))
+	for _, repo := range after.Repositories {
+		current[repo.ID] = repo
+	}
+	for _, repo := range before.Repositories {
+		if !sameRepositoryPolicy(repo, current[repo.ID]) {
+			if _, err := tx.Exec("DELETE FROM repository_pause_limits WHERE repository_id=?", repo.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func pausedRepositoryPolicy(repo BrokerRepositoryPolicy) BrokerRepositoryPolicy {
+	repo.MaxRunners = 0
+	repo.Pools = slices.Clone(repo.Pools)
+	for i := range repo.Pools {
+		repo.Pools[i].MaxRunners = 0
+		repo.Pools[i].WarmIdle = 0
+	}
+	return repo
+}
 
 const repositoryUnlinkSchemaSQL = `
 CREATE TABLE IF NOT EXISTS repository_unlinks (
@@ -32,22 +149,23 @@ CREATE TABLE IF NOT EXISTS repository_unlinks (
 // state, linked pools, active/unknown runner charges, group references, and
 // safe controller-unlink readiness.
 type RepositoryLifecycleSummary struct {
-	RepositoryID        string   `json:"repository_id"`
-	PolicyRevision      int64    `json:"policy_revision"`
-	InBrokerPolicy      bool     `json:"in_broker_policy"`
-	Weight              uint32   `json:"weight,omitempty"`
-	MaxRunners          int64    `json:"max_runners"`
-	ClaimsPaused        bool     `json:"claims_paused"`
-	Pools               []string `json:"pools"`
-	Groups              []string `json:"groups"`
-	ActiveReservations  int      `json:"active_reservations"`
-	UnknownReservations int      `json:"unknown_reservations"`
-	InventoryCount      int      `json:"inventory_count"`
-	UnusedGrants        int      `json:"unused_grants"`
-	UnlinkRecorded      bool     `json:"unlink_recorded"`
-	UnlinkBlockers      []string `json:"unlink_blockers"`
-	UnlinkReady         bool     `json:"unlink_ready"`
-	UnlinkNotice        string   `json:"unlink_notice"`
+	RepositoryID        string                  `json:"repository_id"`
+	PolicyRevision      int64                   `json:"policy_revision"`
+	InBrokerPolicy      bool                    `json:"in_broker_policy"`
+	Weight              uint32                  `json:"weight,omitempty"`
+	MaxRunners          int64                   `json:"max_runners"`
+	ResumeLimits        *BrokerRepositoryPolicy `json:"resume_limits,omitempty"`
+	ClaimsPaused        bool                    `json:"claims_paused"`
+	Pools               []string                `json:"pools"`
+	Groups              []string                `json:"groups"`
+	ActiveReservations  int                     `json:"active_reservations"`
+	UnknownReservations int                     `json:"unknown_reservations"`
+	InventoryCount      int                     `json:"inventory_count"`
+	UnusedGrants        int                     `json:"unused_grants"`
+	UnlinkRecorded      bool                    `json:"unlink_recorded"`
+	UnlinkBlockers      []string                `json:"unlink_blockers"`
+	UnlinkReady         bool                    `json:"unlink_ready"`
+	UnlinkNotice        string                  `json:"unlink_notice"`
 }
 
 // ReadRepositoryLifecycle returns a read-only summary of a repository's
@@ -105,6 +223,15 @@ func (s *SQLiteStore) ReadRepositoryLifecycle(ctx context.Context, repoID string
 		}
 		sort.Strings(out.Pools)
 		out.ClaimsPaused = allZero
+		if allZero {
+			saved, err := savedRepositoryLimits(tx, repoID)
+			if err != nil {
+				return err
+			}
+			if saved != nil && sameRepositoryPolicy(*matched, pausedRepositoryPolicy(*saved)) {
+				out.ResumeLimits = saved
+			}
+		}
 
 		for _, g := range bp.Groups {
 			if slices.Contains(g.Repositories, repoID) {
@@ -206,51 +333,86 @@ func joinSorted(items []string) string {
 // BEGIN IMMEDIATE transaction with optimistic revision check. Existing runners
 // remain charged until authoritative reconciliation proves absence.
 func (s *SQLiteStore) PauseRepositoryClaims(ctx context.Context, revision int64, repoID, reason string) (int64, error) {
+	return s.changeRepositoryClaims(ctx, revision, repoID, reason, false)
+}
+
+// ResumeRepositoryClaims restores exactly the limits saved by the pause
+// operation and never enables a native pool or releases an existing charge.
+func (s *SQLiteStore) ResumeRepositoryClaims(ctx context.Context, revision int64, repoID, reason string) (int64, error) {
+	return s.changeRepositoryClaims(ctx, revision, repoID, reason, true)
+}
+
+func (s *SQLiteStore) changeRepositoryClaims(ctx context.Context, revision int64, repoID, reason string, resume bool) (int64, error) {
 	if !routeUUID(repoID) || !validAdminText(reason, 256) || revision < 0 || revision >= 9007199254740990 {
 		return 0, ErrDenied
 	}
-	var nextRev int64
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		old, err := sqliteBrokerPolicy(tx)
-		if err != nil {
-			return err
-		}
-		if old.Revision != revision {
-			return ErrBrokerConflict
-		}
-		found := false
-		for i := range old.Repositories {
-			if old.Repositories[i].ID == repoID {
-				found = true
-				old.Repositories[i].MaxRunners = 0
-				for j := range old.Repositories[i].Pools {
-					old.Repositories[i].Pools[j].MaxRunners = 0
-					old.Repositories[i].Pools[j].WarmIdle = 0
-				}
-				break
-			}
-		}
-		if !found {
-			return ErrRepositoryNotLinked
-		}
-		if err := ValidateBrokerPolicy(old); err != nil {
-			return err
-		}
-		body, err := json.Marshal(old.Repositories)
-		if err != nil {
-			return err
-		}
-		res, err := tx.ExecContext(ctx, "UPDATE broker_policy SET revision=revision+1,document=? WHERE id=1 AND revision=?", body, revision)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n != 1 {
-			return ErrBrokerConflict
-		}
-		nextRev = revision + 1
-		return sqliteAudit(tx, "repository_claims_paused", fmt.Sprintf("repository=%s reason=%s", repoID, reason), s.now())
+		return s.changeRepositoryClaimsTx(ctx, tx, revision, repoID, reason, resume)
 	})
-	return nextRev, err
+	if err != nil {
+		return 0, err
+	}
+	return revision + 1, nil
+}
+
+func (s *SQLiteStore) changeRepositoryClaimsTx(ctx context.Context, tx *sql.Tx, revision int64, repoID, reason string, resume bool) error {
+	old, err := sqliteBrokerPolicy(tx)
+	if err != nil {
+		return err
+	}
+	if old.Revision != revision {
+		return ErrBrokerConflict
+	}
+	i := slices.IndexFunc(old.Repositories, func(repo BrokerRepositoryPolicy) bool { return repo.ID == repoID })
+	if i < 0 {
+		return ErrRepositoryNotLinked
+	}
+	current := old.Repositories[i]
+	action := "repository_claims_paused"
+	if resume {
+		saved, err := savedRepositoryLimits(tx, repoID)
+		if err != nil {
+			return err
+		}
+		if saved == nil || !sameRepositoryPolicy(current, pausedRepositoryPolicy(*saved)) {
+			return ErrRepositoryResumeUnavailable
+		}
+		old.Repositories[i] = *saved
+		action = "repository_claims_resumed"
+		if _, err := tx.Exec("DELETE FROM repository_pause_limits WHERE repository_id=?", repoID); err != nil {
+			return err
+		}
+	} else {
+		if current.MaxRunners == 0 {
+			return ErrBrokerConflict
+		}
+		if _, err := tx.Exec(repositoryPauseSchemaSQL); err != nil {
+			return err
+		}
+		body, err := json.Marshal(current)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec("INSERT OR REPLACE INTO repository_pause_limits(repository_id,document) VALUES(?,?)", repoID, body); err != nil {
+			return err
+		}
+		old.Repositories[i] = pausedRepositoryPolicy(current)
+	}
+	if err := ValidateBrokerPolicy(old); err != nil {
+		return err
+	}
+	body, err := json.Marshal(old.Repositories)
+	if err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, "UPDATE broker_policy SET revision=revision+1,document=? WHERE id=1 AND revision=?", body, revision)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrBrokerConflict
+	}
+	return sqliteAudit(tx, action, fmt.Sprintf("repository=%s reason=%s", repoID, reason), s.now())
 }
 
 // UnlinkRepository explicitly removes a paused, zero-charge, ungrouped
@@ -327,6 +489,13 @@ func (s *SQLiteStore) UnlinkRepository(ctx context.Context, revision int64, repo
 		updatedRepos := make([]BrokerRepositoryPolicy, 0, len(old.Repositories)-1)
 		updatedRepos = append(updatedRepos, old.Repositories[:idx]...)
 		updatedRepos = append(updatedRepos, old.Repositories[idx+1:]...)
+		if exists, err := hasRepositoryPauseLimits(tx); err != nil {
+			return err
+		} else if exists {
+			if _, err := tx.Exec("DELETE FROM repository_pause_limits WHERE repository_id=?", repoID); err != nil {
+				return err
+			}
+		}
 		old.Repositories = updatedRepos
 		if err := ValidateBrokerPolicy(old); err != nil {
 			return err

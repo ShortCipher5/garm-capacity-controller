@@ -26,7 +26,7 @@ function HistoryWindow({label, value, durationText}) {
       <thead><tr><th scope="col">Attempts</th><th scope="col">Timing level</th><th scope="col">Observed</th>
         <th scope="col">Success</th><th scope="col">Failure</th><th scope="col">Other/skipped</th>
         <th scope="col">Active</th><th scope="col">Unknown</th><th scope="col">Observed failure share</th>
-        <th scope="col">Completed rows timed</th><th scope="col">Mean</th><th scope="col">P95</th></tr></thead>
+        <th scope="col">Completed rows timed</th><th scope="col">Mean</th><th scope="col">P50</th><th scope="col">P95</th></tr></thead>
       {[["Initial", value.initial], ["Retries", value.retries]].map(([group, bucket]) => <tbody key={group}>
         {levels.map(([field, name], i) => {
           const m = bucket[field], d = m.duration;
@@ -36,6 +36,7 @@ function HistoryWindow({label, value, durationText}) {
             <td>{m.other}</td><td>{m.active}</td><td>{m.unknown}</td>
             <td><FailureFraction metric={m} /></td><td><DurationCoverage metric={m} /></td>
             <td>{d ? durationText(d.mean_ns) : <span className="muted">Unavailable</span>}</td>
+            <td>{d?.p50_ns !== undefined ? durationText(d.p50_ns) : <span className="muted">Unavailable</span>}</td>
             <td>{d ? durationText(d.p95_ns) : <span className="muted">Unavailable</span>}</td>
           </tr>;
         })}
@@ -71,7 +72,7 @@ export function CIHealthHistory({history, durationText, retainedUsage}) {
       A completed row whose latest observation omitted its endpoints stays counted but untimed;
       a pooled duration may then come from an earlier retained observation of the same exact attempt,
       attributed to that observation rather than refreshed as new.
-      Mean and P95 use only rows with both endpoints. Jobs and steps are pooled, not grouped by equivalent definitions.
+      Mean, P50 and P95 use only rows with both endpoints. Jobs and steps are pooled, not grouped by equivalent definitions.
       A run can appear in both attempt types. Verified test reports are unavailable.</p>
     {history.workflows.some((w) => Object.hasOwn(w.current, "recovered_initial_failures")) &&
       <p className="muted">A successful retry must belong to the same run and be observed in either retained window.
@@ -80,6 +81,7 @@ export function CIHealthHistory({history, durationText, retainedUsage}) {
     {history.workflows.map((w) => <details key={ciWorkflowKey(w)} className="ci-health-attempt">
       <summary>Workflow <code>{w.workflow_id}</code>, repository <code>{w.repository_id}</code>, source <code>{w.source}</code>
         {w.selection_limited && <> · Limited selection</>}</summary>
+      {w.detail_limited && !w.completed_attempts?.length && <p className="muted">Completed-attempt details exceeded the snapshot size limit.</p>}
       {w.selection_limited && <p className="muted">Additional older retained attempts were not included because of the {w.selection_limited === "records"
         ? "12,000-record limit" : "64-attempt limit"}. No attempt was split.</p>}
       <HistoryWindow label="Most recent 7 days" value={w.current} durationText={durationText} />

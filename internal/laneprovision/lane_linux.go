@@ -12,6 +12,7 @@
 package laneprovision
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -81,6 +82,7 @@ type LaneState struct {
 	// HoldPhase is the phase a held lane resumes from; empty when running.
 	HoldPhase string                     `json:"hold_phase,omitempty"`
 	Records   map[string]json.RawMessage `json:"records,omitempty"`
+	Demand    *DemandItem                `json:"demand,omitempty"`
 	Attempts  map[string]int             `json:"attempts,omitempty"`
 	CreatedAt time.Time                  `json:"created_at"`
 	UpdatedAt time.Time                  `json:"updated_at"`
@@ -120,7 +122,8 @@ type Effects interface {
 	// Reserve accounts one in-flight lane against the shared group cap and
 	// returns a durable reservation record. Reserve and Release are counted
 	// exactly once per lane id.
-	Reserve(ctx context.Context, key LaneKey, laneID string) (json.RawMessage, error)
+	SelectDemand(ctx context.Context, key LaneKey) (DemandItem, error)
+	Reserve(ctx context.Context, key LaneKey, laneID string, item DemandItem) (json.RawMessage, error)
 	Release(ctx context.Context, key LaneKey, laneID string) error
 	// Allocate runs dircustody.AllocateStorage with durable phase intent and
 	// returns the exact allocation result bytes. It receives the durable
@@ -205,12 +208,24 @@ func (p *Provisioner) Drive(ctx context.Context, key LaneKey) (LaneState, error)
 	if err != nil {
 		return out, err
 	}
-	if st.Sealed && st.Key.Epoch != key.Epoch {
-		// Archive the sealed epoch and start the requested fresh one.
-		_ = archiveLane(lk, st)
+	if st.Sealed {
+		if st.Key.Epoch == ^uint64(0) || key.Epoch != st.Key.Epoch+1 {
+			return st, ErrHeld
+		}
+		if err := archiveLane(lk, st); err != nil {
+			return st, err
+		}
 		st = LaneState{}
+	} else if st.Key.Epoch != 0 && st.Key != key || st.Key.Epoch == 0 && key.Epoch != 1 {
+		return st, ErrHeld
 	}
-	if st.Key.Epoch == key.Epoch && st.terminalReady() {
+	if st.Key.Epoch == 0 {
+		if len(st.Records) != 0 {
+			return st, ErrHeld
+		}
+		st = LaneState{Version: 1, Key: key, Phase: "reserving", CreatedAt: p.now()}
+	}
+	if st.terminalReady() {
 		return st, nil
 	}
 	if st.Phase == "held" && st.HoldPhase != "" {
@@ -236,15 +251,19 @@ func (p *Provisioner) Drive(ctx context.Context, key LaneKey) (LaneState, error)
 	if err := p.fx.Eligible(ctx, key); err != nil {
 		return p.hold(lk, st, Classify(err))
 	}
-	if st.Phase == "" {
-		st = LaneState{Version: 1, Key: key, Phase: "reserving", Records: map[string]json.RawMessage{}, Attempts: map[string]int{}, CreatedAt: p.now()}
+	if st.Phase == "reserving" && st.Demand == nil {
+		item, err := p.fx.SelectDemand(ctx, key)
+		if err != nil {
+			return p.hold(lk, st, Classify(err))
+		}
+		st.Demand = &item
 	}
 	for _, phase := range []struct {
 		name string
 		run  func() (json.RawMessage, error)
 		next string
 	}{
-		{"reserving", func() (json.RawMessage, error) { return p.fx.Reserve(ctx, key, key.id()) }, "allocating"},
+		{"reserving", func() (json.RawMessage, error) { return p.fx.Reserve(ctx, key, key.id(), *st.Demand) }, "allocating"},
 		{"allocating", func() (json.RawMessage, error) { return p.fx.Allocate(ctx, key, st.Records["reserving"]) }, "enrolling"},
 		{"enrolling", func() (json.RawMessage, error) { return p.fx.EnrollGeneration(ctx, key, st.Records["allocating"]) }, "attaching"},
 		{"attaching", func() (json.RawMessage, error) {
@@ -259,12 +278,27 @@ func (p *Provisioner) Drive(ctx context.Context, key LaneKey) (LaneState, error)
 			st.Phase = phase.next
 			continue
 		}
-		st.Attempts[phase.name]++
-		if st.Attempts[phase.name] > p.maxTry {
+		if paused, reason, err := p.fx.Paused(ctx); err != nil {
+			return p.hold(lk, st, Classify(err))
+		} else if paused {
+			return p.hold(lk, st, reasonOr(reason, "paused"))
+		}
+		if st.Attempts[phase.name] >= p.maxTry {
 			return p.hold(lk, st, "retry_budget_exhausted")
+		}
+		// Persist the exact work and attempt before the effect can commit.
+		st.Attempts[phase.name]++
+		if err := writeLane(lk, st); err != nil {
+			return st, err
 		}
 		rec, err := phase.run()
 		if err != nil {
+			if phase.name == "reserving" && Classify(err) == "capacity_in_flight" {
+				// An authoritative refusal made no claim. Re-evaluate the queue
+				// when headroom returns, without exhausting the retry budget.
+				st.Demand = nil
+				st.Attempts[phase.name]--
+			}
 			return p.hold(lk, st, Classify(err))
 		}
 		st.Records[phase.name] = rec
@@ -296,13 +330,17 @@ func (p *Provisioner) Seal(ctx context.Context, key LaneKey) error {
 	if err != nil {
 		return err
 	}
+	if st.Key != key {
+		return ErrHeld
+	}
 	if st.Sealed {
 		return nil
 	}
-	if _, reserved := st.Records["reserving"]; reserved {
-		if err := p.fx.Release(ctx, key, key.id()); err != nil {
-			return err
-		}
+	if !st.terminalReady() || len(st.Records["reserving"]) == 0 {
+		return ErrHeld
+	}
+	if err := p.fx.Release(ctx, key, key.id()); err != nil {
+		return err
 	}
 	st.Sealed = true
 	st.Phase = "sealed"
@@ -423,7 +461,7 @@ func readLaneRecord(dir *os.File, name string) ([]byte, error) {
 	}
 	defer unix.Close(fd)
 	var sb unix.Stat_t
-	if unix.Fstat(fd, &sb) != nil || sb.Mode != unix.S_IFREG|0o600 || sb.Size <= 0 || sb.Size > 1<<20 {
+	if unix.Fstat(fd, &sb) != nil || sb.Mode != unix.S_IFREG|0o600 || sb.Uid != uint32(os.Geteuid()) || sb.Size <= 0 || sb.Size > 1<<20 {
 		return nil, ErrHeld
 	}
 	raw := make([]byte, sb.Size)
@@ -467,7 +505,17 @@ const laneFile = "lane.json"
 
 func archiveLane(dir *os.File, st LaneState) error {
 	arch := fmt.Sprintf("sealed-%d.json", st.Key.Epoch)
-	return unix.Renameat(int(dir.Fd()), laneFile, int(dir.Fd()), arch)
+	fd := int(dir.Fd())
+	if err := unix.Linkat(fd, laneFile, fd, arch, 0); err != nil {
+		if !errors.Is(err, unix.EEXIST) {
+			return err
+		}
+		prior, err := readLaneRecord(dir, arch)
+		if err != nil || !bytes.Equal(prior, mustMarshalLane(st)) {
+			return ErrHeld
+		}
+	}
+	return unix.Fsync(fd)
 }
 
 func lockLane(dir string) (*os.File, error) {
@@ -485,6 +533,11 @@ func lockLane(dir string) (*os.File, error) {
 		return nil, ErrHeld
 	}
 	f := os.NewFile(uintptr(fd), "lane-journal")
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Mode != unix.S_IFDIR|0700 || st.Uid != uint32(os.Geteuid()) {
+		f.Close()
+		return nil, ErrHeld
+	}
 	if unix.Flock(fd, unix.LOCK_EX) != nil {
 		_ = f.Close()
 		return nil, ErrHeld
@@ -503,7 +556,7 @@ func readLane(dir *os.File) (LaneState, error) {
 	}
 	defer unix.Close(fd)
 	var sb unix.Stat_t
-	if unix.Fstat(fd, &sb) != nil || sb.Mode != unix.S_IFREG|0o600 || sb.Size <= 0 || sb.Size > 1<<20 {
+	if unix.Fstat(fd, &sb) != nil || sb.Mode != unix.S_IFREG|0o600 || sb.Uid != uint32(os.Geteuid()) || sb.Size <= 0 || sb.Size > 1<<20 {
 		return st, ErrHeld
 	}
 	raw := make([]byte, sb.Size)
@@ -518,7 +571,12 @@ func writeLane(dir *os.File, st LaneState) error {
 	if err != nil || len(raw) == 0 || len(raw) > 1<<20 {
 		return ErrHeld
 	}
+	// The exclusive directory lock excludes another writer. Only this
+	// uncommitted temporary name can survive a crash before rename.
 	tmp := ".lane-writing"
+	if err := unix.Unlinkat(int(dir.Fd()), tmp, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		return ErrHeld
+	}
 	fd, err := unix.Openat(int(dir.Fd()), tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return ErrHeld
@@ -541,5 +599,5 @@ func writeLane(dir *os.File, st LaneState) error {
 	if unix.Renameat(int(dir.Fd()), tmp, int(dir.Fd()), laneFile) != nil {
 		return ErrHeld
 	}
-	return nil
+	return dir.Sync()
 }

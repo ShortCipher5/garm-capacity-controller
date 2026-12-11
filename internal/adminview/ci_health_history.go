@@ -2,6 +2,7 @@ package adminview
 
 import (
 	"encoding/json"
+	"maps"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
@@ -69,6 +70,8 @@ type ciHistoryWorkflow struct {
 	Source           string                         `json:"source"`
 	Repository       string                         `json:"repository_id"`
 	Workflow         string                         `json:"workflow_id"`
+	Completed        []ciAttemptView                `json:"completed_attempts,omitempty"`
+	DetailLimited    bool                           `json:"detail_limited,omitempty"`
 	Previous         ciHistoryWindow                `json:"previous"`
 	Current          ciHistoryWindow                `json:"current"`
 	SelectionLimited cihealth.HistorySelectionLimit `json:"selection_limited,omitempty"`
@@ -103,6 +106,7 @@ type ciHistoryMetric struct {
 type ciHistoryDuration struct {
 	Samples int    `json:"samples"`
 	Mean    string `json:"mean_ns"`
+	P50     string `json:"p50_ns"`
 	P95     string `json:"p95_ns"`
 }
 
@@ -118,7 +122,7 @@ func ciHistoryBucketView(b cihealth.RetainedTrendBucket) ciHistoryBucket {
 func ciHistoryMetricView(m cihealth.RetainedTrendMetric) ciHistoryMetric {
 	out := ciHistoryMetric{Observed: m.Observed, Success: m.Success, Failure: m.Failure, Other: m.Other, Active: m.Active, Unknown: m.Unknown, Completed: m.Completed}
 	if d := m.Duration; d != nil {
-		out.Duration = &ciHistoryDuration{Samples: d.Samples, Mean: ciInt(int64(d.Mean)), P95: ciInt(int64(d.P95))}
+		out.Duration = &ciHistoryDuration{Samples: d.Samples, Mean: ciInt(int64(d.Mean)), P50: ciInt(int64(d.P50)), P95: ciInt(int64(d.P95))}
 	}
 	return out
 }
@@ -136,6 +140,8 @@ func (s *CIHealthSnapshot) PublishRetainedTrends(source cihealthsource.WorkflowT
 	}
 	view := ciHistoryView{ExpiresAt: expires, Coverage: "retained_subset", TestResults: "unavailable"}
 	seen := make(map[cihealth.TrendScope]bool, len(rows))
+	jobs := make(map[string]ciJobLinkTarget)
+	runs := make(map[string]ciRunLinkTarget)
 	for _, row := range rows {
 		key := row.Scope
 		allowed := false
@@ -154,9 +160,27 @@ func (s *CIHealthSnapshot) PublishRetainedTrends(source cihealthsource.WorkflowT
 			return errCIProjection
 		}
 		seen[key] = true
+		detail, err := projectCIHealthTiming([]ciViewScope{{key.Source, key.RepositoryID}}, row.Completed)
+		if err != nil {
+			return err
+		}
+		jobHandles, err := attachCIJobHandles(&detail, row.Completed, func(k cihealth.JobKey) (func() (string, bool), bool) {
+			return source.CompletedDestination(k.Attempt, k.JobID)
+		})
+		if err != nil {
+			return err
+		}
+		runHandles, err := attachCIRunHandles(&detail, row.Completed, func(k cihealth.AttemptKey) (func() (string, bool), bool) {
+			return source.CompletedDestination(k, 0)
+		})
+		if err != nil {
+			return err
+		}
+		maps.Copy(jobs, jobHandles)
+		maps.Copy(runs, runHandles)
 		view.Workflows = append(view.Workflows, ciHistoryWorkflow{
 			Source: key.Source, Repository: ciInt(key.RepositoryID), Workflow: ciInt(key.WorkflowID),
-			Previous: ciHistoryWindowView(row.Trends.Previous), Current: ciHistoryWindowView(row.Trends.Current), SelectionLimited: row.Limited,
+			Completed: detail.Attempts, DetailLimited: row.DetailLimited, Previous: ciHistoryWindowView(row.Trends.Previous), Current: ciHistoryWindowView(row.Trends.Current), SelectionLimited: row.Limited,
 		})
 	}
 	extra, err := json.Marshal(view)
@@ -171,8 +195,28 @@ func (s *CIHealthSnapshot) PublishRetainedTrends(source cihealthsource.WorkflowT
 	const key = `,"history":`
 	if !stable || !s.latest.Equal(at) || now.Before(at) || !now.Before(expires) ||
 		len(s.body) == 0 || s.body[len(s.body)-1] != '}' || s.history.body != nil ||
-		len(s.body)+len(key)+len(extra) > maxCIResponseBytes || !source.Current() {
+		!source.Current() {
 		return errCIProjection
+	}
+	// A large current observation can leave insufficient room for optional
+	// detail. Keep aggregate trends and subsequent collection available.
+	if len(s.body)+len(key)+len(extra) > maxCIResponseBytes {
+		for i := range view.Workflows {
+			w := &view.Workflows[i]
+			if len(w.Completed) > 0 {
+				w.Completed = nil
+				w.DetailLimited = true
+			}
+		}
+		extra, err = json.Marshal(view)
+		if err != nil {
+			return err
+		}
+		if len(s.body)+len(key)+len(extra) > maxCIResponseBytes {
+			return nil
+		}
+		clear(jobs)
+		clear(runs)
 	}
 	for scope := range seen {
 		if !s.workflows[scope] {
@@ -189,6 +233,14 @@ func (s *CIHealthSnapshot) PublishRetainedTrends(source cihealthsource.WorkflowT
 	if !source.Current() {
 		return errCIProjection
 	}
+	if s.jobLinks == nil {
+		s.jobLinks = make(map[string]ciJobLinkTarget)
+	}
+	if s.runLinks == nil {
+		s.runLinks = make(map[string]ciRunLinkTarget)
+	}
+	maps.Copy(s.jobLinks, jobs)
+	maps.Copy(s.runLinks, runs)
 	s.history = ciHistoryResponse{
 		body: combined, expires: expires, source: source, retainedUsage: retainedUsage, retainedUsageExpiry: retainedExpiry,
 	}

@@ -50,6 +50,7 @@ export function validateOverview(value) {
     !object(value) ||
     value.mode !== "experimental-ledger" ||
     !bool(value.management_enabled) ||
+    (Object.hasOwn(value, "fleet_policy_generation") && (!integer(value.fleet_policy_generation) || value.fleet_policy_generation < 1)) ||
     (Object.hasOwn(value, "ci_health_available") && !bool(value.ci_health_available)) ||
     (Object.hasOwn(value, "repository_catalog_available") && !bool(value.repository_catalog_available)) ||
     (Object.hasOwn(value, "ci_health_sizing_available") && !bool(value.ci_health_sizing_available)) ||
@@ -812,7 +813,7 @@ export class ReadSession {
       throw new Error("Charged capacity could not be read. Refresh to retry.");
     } finally { clearTimeout(timeout); }
   }
-  async usageHistory(host, { since, limit, order, signal } = {}) {
+  async usageHistory(host, { since, until, limit, order, signal } = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     // Concurrent calls are independent: every host card owns its request.
     // A shared single-flight abort here would strand every card but the last
@@ -829,6 +830,7 @@ export class ReadSession {
     }, 15000);
     const query = new URLSearchParams();
     if (since !== undefined) query.set("since", since instanceof Date ? since.toISOString() : String(since));
+    if (until !== undefined) query.set("until", until instanceof Date ? until.toISOString() : String(until));
     if (limit !== undefined) query.set("limit", String(limit));
     if (order !== undefined) query.set("order", order);
     const suffix = query.size ? `?${query}` : "";
@@ -933,7 +935,9 @@ export async function applyPolicyChange(token, change, { signal, fetcher = globa
   if (response.status === 404) throw new Error("Management is disabled on this server.");
   if (!response.ok) throw new Error("Change outcome unavailable. Refresh policy and audit before attempting another change. No automatic retry was made.");
   try {
-    if ((await response.json()).applied !== true) throw new Error();
+    const ack = await response.json();
+    if (ack.applied !== true || (change.request_id && (ack.request_id !== change.request_id || ack.action !== change.action ||
+      ack.target !== change.target || ack.revision !== change.revision))) throw new Error();
   } catch {
     throw new Error("Change confirmation unavailable. Refresh policy and audit before attempting another change. No automatic retry was made.");
   }

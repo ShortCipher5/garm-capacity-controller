@@ -29,7 +29,7 @@ type ServerConfig struct {
 	Database     string
 	IdentityFile string
 	ServerTLS    *tls.Config
-	// DirLaneProvisioners pins the SPKI SHA-256 fingerprints of lane
+	// DirLaneProvisioners pins the certificate leaf SHA-256 fingerprints of lane
 	// provisioner identities allowed to use the runtime lane-attach
 	// replenishment route. Nil or empty keeps the route refused (default
 	// off until installed qualification authorizes it).
@@ -122,7 +122,14 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 	}
 	provisioners := make(map[string]struct{}, len(cfg.DirLaneProvisioners))
 	for _, fp := range cfg.DirLaneProvisioners {
-		if !validProvisionerPin(fp) {
+		enrolled := false
+		for _, owner := range act.Spec.Owners {
+			if owner.OwnerClientLeaf == fp {
+				enrolled = true
+				break
+			}
+		}
+		if !validProvisionerPin(fp) || !enrolled {
 			_ = store.Close()
 			return nil, ErrUnavailable
 		}
@@ -137,7 +144,7 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 	}, nil
 }
 
-// validProvisionerPin reports whether fp is a lowercase 64-char hex SPKI
+// validProvisionerPin reports whether fp is a lowercase 64-char hex certificate
 // SHA-256 fingerprint suitable for pinning a lane provisioner identity.
 func validProvisionerPin(fp string) bool {
 	if len(fp) != 64 {
@@ -320,6 +327,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		out := StatusReport{Tier1ActiveStatusReport: report}
 		if auth.Status == "active" && report.Generation == auth.Generation {
+			out.LaneReplenishmentReady = s.laneReplenishmentReady(r.Context(), act, report)
 			s.mu.Lock()
 			stock := s.nativeStock
 			hasDir := len(s.guardedDir) > 0
@@ -346,7 +354,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
 			return
 		}
-		if role != admission.Tier1RoleAllocator {
+		_, pinnedLaneOwner := s.dirLaneProvisioners[peerFP]
+		if role != admission.Tier1RoleAllocator && !(role == admission.Tier1RoleOwner && pinnedLaneOwner) {
 			writeError(w, http.StatusForbidden, "role_forbidden", "allocator role required")
 			return
 		}

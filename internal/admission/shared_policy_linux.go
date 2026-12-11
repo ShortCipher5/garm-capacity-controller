@@ -3,28 +3,28 @@ package admission
 import (
 	"database/sql"
 	"reflect"
-	"slices"
 )
 
 // A saved policy restricts new ledger commitments. Its repository IDs are never
 // ownership evidence: resolve each candidate and every retained pool charge via
 // the observed, immutable profile history in the same write transaction.
 type sharedAdmission struct {
-	groups     *groupIndex
-	profiles   map[string]BrokerPoolProfile
-	repoLimits map[string]int64
-	poolLimits map[string]int64
-	runners    map[string]int64
+	groups         *groupIndex
+	profiles       map[string]BrokerPoolProfile
+	repoLimits     map[string]int64
+	poolLimits     map[string]int64
+	runners        map[string]int64
+	profileRunners map[string]map[string]int64
 }
 
 func (s *sharedAdmission) matchesTier1Scope(scope Tier1ScopePin) bool {
 	if s == nil || s.groups == nil || scope.GroupID == "" ||
-		s.groups.byHost[scope.Host] != scope.GroupID || s.groups.byPool[scope.PoolID] != scope.GroupID {
+		!s.groups.hasHost(scope.GroupID, scope.Host) || s.groups.byPool[scope.PoolID] != scope.GroupID {
 		return false
 	}
 	profile, ok := s.profiles[scope.PoolID]
 	return ok && profile.Authority == scope.Authority && profile.Repository == scope.RepositoryID &&
-		slices.Contains(s.groups.groups[scope.GroupID].Repositories, scope.RepositoryID)
+		s.groups.groups[scope.GroupID].includesPool(scope.RepositoryID, scope.PoolID)
 }
 
 func readSharedAdmission(tx *sql.Tx, policy BrokerPolicy, allocated Allocations) (*sharedAdmission, error) {
@@ -39,6 +39,7 @@ func readSharedAdmission(tx *sql.Tx, policy BrokerPolicy, allocated Allocations)
 		return nil, err
 	}
 	s := &sharedAdmission{profiles: profiles, repoLimits: map[string]int64{}, poolLimits: map[string]int64{}, runners: map[string]int64{}}
+	s.profileRunners = make(map[string]map[string]int64)
 	s.groups, err = indexGroups(policy)
 	if err != nil {
 		return nil, err
@@ -69,15 +70,27 @@ func readSharedAdmission(tx *sql.Tx, policy BrokerPolicy, allocated Allocations)
 		if charge.Runners == 0 {
 			continue
 		}
-		p, ok := profiles[id]
+		_, ok := profiles[id]
 		if !ok || ambiguous[id] {
 			return nil, ErrBrokerGrant
 		}
 		// These nonnegative pool subtotals are disjoint parts of the already
 		// overflow-checked global runner count, including unlisted siblings.
-		s.runners[p.Repository] += charge.Runners
+		s.recordRunners(id, charge.Runners)
 	}
 	return s, nil
+}
+
+func (s *sharedAdmission) recordRunners(pool string, runners int64) {
+	p := s.profiles[pool]
+	s.runners[p.Repository] += runners
+	group := s.groups.byPool[pool]
+	if _, limited := s.groups.groups[group].ProfileLimits[p.SizeProfile]; limited {
+		if s.profileRunners[group] == nil {
+			s.profileRunners[group] = map[string]int64{}
+		}
+		s.profileRunners[group][p.SizeProfile] += runners
+	}
 }
 
 func (s *sharedAdmission) permitsCharge(pool string, size Resources, additional, poolRunners int64) bool {
@@ -85,6 +98,11 @@ func (s *sharedAdmission) permitsCharge(pool string, size Resources, additional,
 		return true
 	}
 	p := s.profiles[pool]
+	group := s.groups.byPool[pool]
+	if limit, limited := s.groups.groups[group].ProfileLimits[p.SizeProfile]; limited &&
+		!fitsBounded(s.profileRunners[group][p.SizeProfile], additional, limit) {
+		return false
+	}
 	limit, enrolled := s.poolLimits[pool]
 	return enrolled && p.Resources == size &&
 		fitsBounded(poolRunners, additional, limit) &&

@@ -164,6 +164,7 @@ func (h *Handler) serveGarm(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(r.URL.Path, "/admin/api/v1/garm/repository-lifecycle/") ||
 		r.URL.Path == "/admin/api/v1/garm/repository-pause" ||
+		r.URL.Path == "/admin/api/v1/garm/repository-resume" ||
 		r.URL.Path == "/admin/api/v1/garm/repository-unlink" ||
 		r.URL.Path == "/admin/api/v1/garm/repository-link-policy" ||
 		r.URL.Path == "/admin/api/v1/garm/repository-verify-removal" ||

@@ -269,8 +269,22 @@ func (c *GitHubClient) lookupJob(ctx context.Context, repo Repository, id int64)
 // Missing, mismatched, unauthorized or unavailable metadata is an error so
 // callers hold without staging.
 func (c *GitHubClient) WorkflowDefinitionID(ctx context.Context, garmRepoID string, jobID int64) (int64, error) {
+	return c.workflowDefinitionID(ctx, garmRepoID, jobID, 0)
+}
+
+// QueuedWorkflowDefinitionID verifies the repository's immutable GitHub ID
+// and the queued job before it can reserve capacity. A transitioned job no
+// longer contributes to demand, even if GARM has not processed its webhook.
+func (c *GitHubClient) QueuedWorkflowDefinitionID(ctx context.Context, garmRepoID string, jobID, repositoryNumericID int64) (int64, error) {
+	if repositoryNumericID <= 0 {
+		return 0, ErrObservation
+	}
+	return c.workflowDefinitionID(ctx, garmRepoID, jobID, repositoryNumericID)
+}
+
+func (c *GitHubClient) workflowDefinitionID(ctx context.Context, garmRepoID string, jobID, expectedRepository int64) (int64, error) {
 	repo, ok := c.scope[garmRepoID]
-	if !ok {
+	if !ok || jobID <= 0 {
 		return 0, ErrObservation
 	}
 	var job struct {
@@ -283,15 +297,21 @@ func (c *GitHubClient) WorkflowDefinitionID(ctx context.Context, garmRepoID stri
 	if c.get(ctx, jobPath, url.Values{}, &job) != nil || job.ID != jobID || job.RunID <= 0 || job.Labels == nil {
 		return 0, ErrObservation
 	}
+	if expectedRepository > 0 && job.Status != "queued" {
+		return 0, nil
+	}
 	var run struct {
 		ID         int64 `json:"id"`
 		WorkflowID int64 `json:"workflow_id"`
+		Repository struct {
+			ID int64 `json:"id"`
+		} `json:"repository"`
 	}
 	path := "/repos/" + repo.Owner + "/" + repo.Name + "/actions/runs/" + strconv.FormatInt(job.RunID, 10)
 	if c.get(ctx, path, url.Values{}, &run) != nil {
 		return 0, ErrObservation
 	}
-	if run.ID != job.RunID || run.WorkflowID <= 0 {
+	if run.ID != job.RunID || run.WorkflowID <= 0 || expectedRepository > 0 && run.Repository.ID != expectedRepository {
 		return 0, ErrObservation
 	}
 	return run.WorkflowID, nil

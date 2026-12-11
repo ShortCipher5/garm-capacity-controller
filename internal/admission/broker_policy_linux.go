@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 )
 
 // Repository policy guides advisory planning. Once saved, its runner ceilings
@@ -12,6 +13,7 @@ import (
 // edit cannot enroll a pool, issue a grant or release an outstanding charge.
 type BrokerRepositoryPolicy struct {
 	ID         string             `json:"id"`
+	Priority   uint32             `json:"priority,omitempty"`
 	Weight     uint32             `json:"weight"`
 	MaxRunners int64              `json:"max_runners"`
 	Pools      []BrokerPoolPolicy `json:"pools"`
@@ -48,7 +50,7 @@ func ValidateBrokerPolicy(p BrokerPolicy) error {
 	}
 	repos, pools := map[string]bool{}, map[string]bool{}
 	for _, r := range p.Repositories {
-		if !routeUUID(r.ID) || repos[r.ID] || r.Weight < 1 || r.MaxRunners < 0 || r.MaxRunners > 1000000 || r.Pools == nil {
+		if !routeUUID(r.ID) || repos[r.ID] || r.Priority > 1000000 || r.Weight < 1 || r.MaxRunners < 0 || r.MaxRunners > 1000000 || r.Pools == nil {
 			return ErrDenied
 		}
 		repos[r.ID] = true
@@ -79,15 +81,28 @@ func (s *SQLiteStore) BrokerPolicy(ctx context.Context) (BrokerPolicy, error) {
 // response must be reconciled by reading; replay with the old revision cannot
 // overwrite an intervening edit, including an edit that restores old values.
 func (s *SQLiteStore) ReplaceBrokerPolicy(ctx context.Context, p BrokerPolicy) error {
-	return s.ReplaceBrokerPolicyForHandoff(ctx, p, "")
+	return s.replaceBrokerPolicy(ctx, p, "", false)
 }
 
 // ReplaceBrokerPolicyForHandoff keeps the commissioned native registration on
 // the verified link path, alongside the persisted identity checks.
 func (s *SQLiteStore) ReplaceBrokerPolicyForHandoff(ctx context.Context, p BrokerPolicy, commissionedRepo string) error {
+	return s.replaceBrokerPolicy(ctx, p, commissionedRepo, true)
+}
+
+func (s *SQLiteStore) replaceBrokerPolicy(ctx context.Context, p BrokerPolicy, commissionedRepo string, management bool) error {
 	if err := ValidateBrokerPolicy(p); err != nil {
 		return err
 	}
+	if p.Revision >= 9007199254740990 {
+		return ErrDenied
+	}
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		return s.replaceBrokerPolicyTx(ctx, tx, p, commissionedRepo, management, nil)
+	})
+}
+
+func (s *SQLiteStore) replaceBrokerPolicyTx(ctx context.Context, tx *sql.Tx, p BrokerPolicy, commissionedRepo string, management bool, activation *Tier1ActivationSpec) error {
 	if p.Revision >= 9007199254740990 {
 		return ErrDenied
 	}
@@ -95,45 +110,70 @@ func (s *SQLiteStore) ReplaceBrokerPolicyForHandoff(ctx context.Context, p Broke
 	if err != nil {
 		return err
 	}
-	return s.transaction(ctx, func(tx *sql.Tx) error {
-		old, err := sqliteBrokerPolicy(tx)
-		if err != nil {
+	old, err := sqliteBrokerPolicy(tx)
+	if err != nil {
+		return err
+	}
+	if old.Revision != p.Revision {
+		return ErrBrokerConflict
+	}
+	// Legacy clients omit groups; they cannot silently clear group constraints.
+	if p.Groups == nil {
+		p.Groups = old.Groups
+	} else {
+		// Older editors may know about groups but omit the newer size quotas.
+		// Removing all quotas requires an explicit empty object.
+		previousLimits := map[string]map[string]int64{}
+		for _, g := range old.Groups {
+			previousLimits[g.ID] = g.ProfileLimits
+		}
+		groups := slices.Clone(p.Groups)
+		for i := range groups {
+			if groups[i].ProfileLimits == nil {
+				groups[i].ProfileLimits = previousLimits[groups[i].ID]
+			}
+		}
+		p.Groups = groups
+	}
+	if err = ValidateBrokerPolicy(p); err != nil {
+		return err
+	}
+	if activation != nil {
+		if err := checkActivatedPolicy(tx, p, *activation); err != nil {
 			return err
 		}
-		if old.Revision != p.Revision {
-			return ErrBrokerConflict
-		}
-		// Legacy clients omit groups; they cannot silently clear group constraints.
-		if p.Groups == nil {
-			p.Groups = old.Groups
-		}
-		if err = ValidateBrokerPolicy(p); err != nil {
+	}
+	if err := checkStockRepositoryPolicyEdit(ctx, tx, old, p, commissionedRepo); err != nil {
+		return err
+	}
+	if err = checkGroupEdit(tx, old, p, s.now()); err != nil {
+		return err
+	}
+	if management {
+		if err := checkManagedPoolDetachment(ctx, tx, old, p); err != nil {
 			return err
 		}
-		if err := checkStockRepositoryPolicyEdit(ctx, tx, old, p, commissionedRepo); err != nil {
-			return err
-		}
-		if err = checkGroupEdit(tx, old, p, s.now()); err != nil {
-			return err
-		}
-		groups, err := json.Marshal(p.Groups)
-		if err != nil {
-			return err
-		}
-		if _, err = tx.Exec("UPDATE broker_group_policy SET document=? WHERE id=1", groups); err != nil {
-			return err
-		}
-		result, err := tx.Exec("UPDATE broker_policy SET revision=revision+1,document=? WHERE id=1 AND revision=?", body, p.Revision)
-		if err != nil {
-			return err
-		}
-		count, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if count != 1 {
-			return ErrBrokerConflict
-		}
-		return sqliteAudit(tx, "advisory_broker_policy_replaced", "", s.now())
-	})
+	}
+	if err := invalidateEditedRepositoryPauses(tx, old, p); err != nil {
+		return err
+	}
+	groups, err := json.Marshal(p.Groups)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec("UPDATE broker_group_policy SET document=? WHERE id=1", groups); err != nil {
+		return err
+	}
+	result, err := tx.Exec("UPDATE broker_policy SET revision=revision+1,document=? WHERE id=1 AND revision=?", body, p.Revision)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return ErrBrokerConflict
+	}
+	return sqliteAudit(tx, "advisory_broker_policy_replaced", "", s.now())
 }

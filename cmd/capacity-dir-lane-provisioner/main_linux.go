@@ -1,7 +1,7 @@
 //go:build linux
 
 // capacity-dir-lane-provisioner is the host-side unattended-replenishment
-// reconciler (#916). It polls the operator's demand file for admitted,
+// reconciler (#916). It observes stock GARM for admitted,
 // approved queued demand, reserves and stages one exact original per shared
 // group slot, enrolls the fresh generation and attaches the lane through the
 // writer's runtime lane-attach RPC, then hands the lane to the existing
@@ -19,6 +19,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -32,7 +33,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 )
 
-const usage = "capacity-dir-lane-provisioner run CONFIG"
+const usage = "capacity-dir-lane-provisioner check|run CONFIG"
 
 var errConfig = errors.New("invalid lane provisioner configuration")
 
@@ -55,11 +56,13 @@ type configuration struct {
 }
 
 type garmDemandConfig struct {
-	Endpoint      string               `json:"endpoint"`
-	Token         string               `json:"token_file"`
-	TLS           securefiles.TLSFiles `json:"tls"`
-	Providers     []string             `json:"providers"`
-	RepositoryIDs []string             `json:"repository_ids"`
+	Endpoint          string               `json:"endpoint"`
+	Token             string               `json:"token_file,omitempty"`
+	ManagedProxy      bool                 `json:"managed_proxy,omitempty"`
+	ProxyServerKeyPin string               `json:"proxy_server_key_pin,omitempty"`
+	TLS               securefiles.TLSFiles `json:"tls"`
+	Providers         []string             `json:"providers"`
+	RepositoryIDs     []string             `json:"repository_ids"`
 	// GroupID is the approved shared-cap group this daemon serves; it must
 	// be present in lane.allowed_repositories.
 	GroupID string `json:"group_id"`
@@ -90,9 +93,6 @@ type writerConfig struct {
 }
 
 func load(path string, dst *configuration) error {
-	if managedgarm.ValidateSupervisorFilePath(path) != nil {
-		return errConfig
-	}
 	raw, err := securefiles.Read(path, 1<<20)
 	if err != nil {
 		return errConfig
@@ -112,21 +112,60 @@ func load(path string, dst *configuration) error {
 	return nil
 }
 
-func (c configuration) validate() error {
-	if !c.EnableLaneProvisioner || c.CommissionedMarker == "" || c.LaneRoot == "" ||
-		(c.DemandFile == "" && c.DemandGarm == nil) ||
-		c.Writer.Endpoint == "" || len(c.Writer.ServerLeafFingerprint) != 64 {
+func (c configuration) validateWiring() error {
+	if c.PollInterval < 1 || c.PollInterval > 86400 || c.CommissionedMarker == "" || c.LaneRoot == "" || len(c.Lane.Hosts) != 1 ||
+		(c.DemandFile == "") == (c.DemandGarm == nil) ||
+		c.Writer.Endpoint == "" || len(c.Writer.ServerLeafFingerprint) != 64 || c.Lane.Validate() != nil {
 		return errConfig
 	}
-	if _, err := os.Stat(c.CommissionedMarker); err != nil {
-		return fmt.Errorf("commissioned marker unavailable: %w", err)
+	if gd := c.DemandGarm; gd != nil {
+		gh := gd.GitHub
+		if gh == nil || gd.ManagedProxy != (gd.Token == "") || gd.ManagedProxy != (gd.ProxyServerKeyPin != "") || gd.Endpoint == "" || len(gd.Providers) == 0 || len(gd.RepositoryIDs) == 0 ||
+			len(c.Lane.AllowedRepositories[gd.GroupID]) == 0 || gh.Authority == "" || gh.Endpoint == "" || gh.Reference == "" || gh.TokenFile == "" ||
+			len(gh.Repositories) != len(gd.RepositoryIDs) {
+			return errConfig
+		}
+		ids := map[string]bool{}
+		for _, r := range gh.Repositories {
+			if r.GarmID == "" || r.Owner == "" || r.Name == "" || ids[r.GarmID] {
+				return errConfig
+			}
+			ids[r.GarmID] = true
+		}
+		for _, id := range gd.RepositoryIDs {
+			if !ids[id] {
+				return errConfig
+			}
+			delete(ids, id)
+		}
+		for _, id := range c.Lane.AllowedRepositories[gd.GroupID] {
+			if !slices.Contains(gd.RepositoryIDs, c.Lane.RepositoryIDs[id]) {
+				return errConfig
+			}
+		}
 	}
-	return c.Lane.Validate()
+	return nil
 }
 
-func run(ctx context.Context, cfg configuration) error {
-	if err := cfg.validate(); err != nil {
+func (c configuration) validate() error {
+	if !c.EnableLaneProvisioner || c.validateWiring() != nil {
+		return errConfig
+	}
+	st, err := os.Lstat(c.CommissionedMarker)
+	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 {
+		return errConfig
+	}
+	return nil
+}
+
+func run(ctx context.Context, cfg configuration, checkOnly bool) error {
+	if err := cfg.validateWiring(); err != nil {
 		return err
+	}
+	if !checkOnly {
+		if err := cfg.validate(); err != nil {
+			return err
+		}
 	}
 	writerTLS, err := securefiles.LoadTLS(cfg.Writer.TLS)
 	if err != nil {
@@ -141,13 +180,7 @@ func run(ctx context.Context, cfg configuration) error {
 	}
 	defer writer.Close()
 	var demand laneprovision.DemandSource = laneprovision.DemandFileSource{Path: cfg.DemandFile}
-	var retained laneprovision.RetainedReleaseReader = writer
-	definitions := func(ctx context.Context, garmRepoID string, jobID int64) (int64, error) {
-		return 0, errors.New("workflow definition resolution is not configured")
-	}
-	allocate := func(ctx context.Context, spec dircustody.AllocateSpec) (dircustody.AllocationResult, error) {
-		return dircustody.AllocateStorage(ctx, spec)
-	}
+
 	var provisioner *laneprovision.Provisioner
 	prior := func(key laneprovision.LaneKey) (string, error) {
 		if provisioner == nil {
@@ -156,18 +189,24 @@ func run(ctx context.Context, cfg configuration) error {
 		return provisioner.SealedAllocationDigest(key)
 	}
 	if gd := cfg.DemandGarm; gd != nil {
-		tokenRaw, err := securefiles.Read(gd.Token, 4096)
-		if err != nil {
-			return err
-		}
 		garmTLS, err := securefiles.LoadTLS(gd.TLS)
 		if err != nil {
 			return err
 		}
-		garmDemand, err := garmapi.NewDemand(gd.Endpoint, strings.TrimSpace(string(tokenRaw)), garmTLS, gd.Providers, gd.RepositoryIDs)
+		var garmDemand *garmapi.DemandClient
+		if gd.ManagedProxy {
+			garmDemand, err = garmapi.NewManagedDemand(gd.Endpoint, gd.ProxyServerKeyPin, cfg.Lane.Controller, garmTLS, gd.Providers, gd.RepositoryIDs)
+		} else {
+			tokenRaw, errRead := securefiles.Read(gd.Token, 4096)
+			if errRead != nil {
+				return errRead
+			}
+			garmDemand, err = garmapi.NewDemand(gd.Endpoint, strings.TrimSpace(string(tokenRaw)), garmTLS, gd.Providers, gd.RepositoryIDs)
+		}
 		if err != nil {
 			return err
 		}
+		defer garmDemand.Close()
 		numericByGarm := map[string]int64{}
 		for numeric, garmID := range cfg.Lane.RepositoryIDs {
 			numericByGarm[garmID] = numeric
@@ -195,11 +234,19 @@ func run(ctx context.Context, cfg configuration) error {
 			return err
 		}
 		defer ghClient.Close()
-		definitions = ghClient.WorkflowDefinitionID
+		if checkOnly {
+			token, err := securefiles.Read(gh.TokenFile, 4096)
+			if err != nil || strings.TrimSpace(string(token)) == "" {
+				return errConfig
+			}
+			clear(token)
+		}
 		demand = laneprovision.GarmDemandSource{
-			Demand: garmDemand, Planning: writer, Retained: retained,
+			Demand: garmDemand, Planning: writer, Status: writer,
 			GroupID: gd.GroupID, NumericByGarmRepo: numericByGarm,
-			Definitions: definitions,
+			Definitions: func(ctx context.Context, garmID string, job int64) (int64, error) {
+				return ghClient.QueuedWorkflowDefinitionID(ctx, garmID, job, numericByGarm[garmID])
+			},
 			ReadyLanes: func(ctx context.Context) ([]laneprovision.ReadyLaneBinding, error) {
 				if provisioner == nil {
 					return nil, nil
@@ -208,9 +255,12 @@ func run(ctx context.Context, cfg configuration) error {
 			},
 		}
 	}
-	effects, err := laneprovision.NewProductionEffects(cfg.Lane, writer, demand, allocate, prior)
+	effects, err := laneprovision.NewProductionEffects(cfg.Lane, writer, demand, dircustody.AllocateLaneStorage, prior)
 	if err != nil {
 		return err
+	}
+	if checkOnly {
+		return nil
 	}
 	provisioner, err = laneprovision.NewProvisioner(cfg.LaneRoot, effects, cfg.MaxAttempts)
 	if err != nil {
@@ -220,11 +270,11 @@ func run(ctx context.Context, cfg configuration) error {
 	defer ticker.Stop()
 	for {
 		report, err := provisioner.DriveDemand(ctx, cfg.Lane, demand)
-		if err != nil && !errors.Is(err, laneprovision.ErrHeld) {
-			fmt.Fprintf(os.Stderr, "lane drive: %v\n", err)
+		if err != nil && ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "lane drive held: class=%s error=%v\n", laneprovision.Classify(err), err)
 		}
 		if report.Ready != nil {
-			_ = retained
+			fmt.Printf("lane ready: host=%s epoch=%d\n", report.Ready.Host, report.Ready.Epoch)
 		}
 		for host, reason := range report.Holds {
 			fmt.Printf("lane hold: host=%s reason=%s\n", host, reason)
@@ -238,8 +288,13 @@ func run(ctx context.Context, cfg configuration) error {
 }
 
 func main() {
-	if len(os.Args) != 3 || os.Args[1] != "run" {
+	if len(os.Args) != 3 || os.Args[1] != "run" && os.Args[1] != "check" {
 		fmt.Fprintln(os.Stderr, usage)
+		os.Exit(2)
+	}
+	checkOnly := os.Args[1] == "check"
+	if !checkOnly && managedgarm.ValidateSupervisorFilePath(os.Args[2]) != nil {
+		fmt.Fprintln(os.Stderr, errConfig)
 		os.Exit(2)
 	}
 	var cfg configuration
@@ -247,13 +302,21 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
+	if os.Args[1] == "check" {
+		if err := run(context.Background(), cfg, true); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		fmt.Println("Lane configuration valid")
+		return
+	}
 	if !cfg.EnableLaneProvisioner {
 		fmt.Fprintln(os.Stderr, "lane provisioner is default-off: set enable_lane_provisioner after installed qualification")
 		os.Exit(1)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, cfg); err != nil {
+	if err := run(ctx, cfg, false); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

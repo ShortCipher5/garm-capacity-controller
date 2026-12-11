@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,6 +36,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/laneprovision"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativedevice"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
@@ -142,6 +144,9 @@ func issueLeaf(ca *certMaterial, commonName string, isServer bool) *certMaterial
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{usage},
 	}
+	if isServer {
+		tmpl.IPAddresses = []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("127.0.0.2")}
+	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.caCert, &key.PublicKey, ca.caKey)
 	if err != nil {
 		fatal(err)
@@ -193,16 +198,17 @@ type hostFixture struct {
 func (h *hostFixture) allocationShort() string { return h.allocation.ID[:12] }
 
 type renderer struct {
-	out              string
-	templates        string
-	hostA            string
-	hostB            string
-	controller       string
-	groupUUID        string
-	expectedRevision string
-	binDir           string
-	hosts            map[string]*hostFixture
-	order            []string
+	writerCA, writerServer *certMaterial
+	out                    string
+	templates              string
+	hostA                  string
+	hostB                  string
+	controller             string
+	groupUUID              string
+	expectedRevision       string
+	binDir                 string
+	hosts                  map[string]*hostFixture
+	order                  []string
 }
 
 // requiredInstalledBinaries mirrors qualification/guardeddir REQUIRED_BINARIES.
@@ -638,16 +644,37 @@ func (r *renderer) certTree(h *hostFixture) {
 	ownerSrv.writeCert(fix("/etc/garm-dir-owner/server.pem"))
 	ownerSrv.writeKey(fix("/etc/garm-dir-owner/server.key"))
 
-	writerCA := issueCA("garm-disposable-writer-ca-" + name)
-	writerSrv := issueLeaf(writerCA, "writer-"+name, true)
+	if r.writerCA == nil {
+		r.writerCA = issueCA("garm-disposable-writer-ca")
+		r.writerServer = issueLeaf(r.writerCA, "writer", true)
+	}
+	writerCA, writerSrv := r.writerCA, r.writerServer
 	writerClient := issueLeaf(writerCA, "writer-client-"+name, false)
 	writerCA.writeCA(fix("/etc/garm-dir-owner/writer-ca.pem"))
 	writerClient.writeCert(fix("/etc/garm-dir-owner/owner-to-writer.pem"))
 	writerClient.writeKey(fix("/etc/garm-dir-owner/owner-to-writer.key"))
-	v["<64-HEX-WRITER-CLIENT-LEAF>"] = spkiPin(writerClient)
-	v["<64-HEX-OWNER-CLIENT-LEAF>"] = spkiPin(ownerClient)
-	v["<64-HEX-WRITER-SERVER-LEAF>"] = spkiPin(writerSrv)
+	writerToOwner := issueLeaf(ownerCA, "writer-to-owner-"+name, false)
+	v["<64-HEX-WRITER-CLIENT-LEAF>"] = sha256Hex(writerToOwner.cert.Raw)
+	v["<64-HEX-OWNER-CLIENT-LEAF>"] = sha256Hex(writerClient.cert.Raw)
+	writeWriterTLS := func(base string, ca, client *certMaterial) {
+		prefix := "/etc/garm-tier1-writer/" + base
+		ca.writeCA(fix(prefix + "-ca-" + sfx + ".pem"))
+		client.writeCert(fix(prefix + "-" + sfx + ".pem"))
+		client.writeKey(fix(prefix + "-" + sfx + ".key"))
+	}
+	writeWriterTLS("owner-client", ownerCA, writerToOwner)
+	custodyCA.writeCA(fix("/etc/garm-tier1-writer/custody-ca-" + sfx + ".pem"))
+	_, createKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		fatal(err)
+	}
+	writePrivateFile(fix("/etc/garm-tier1-writer/create-"+sfx+".seed"), []byte(hex.EncodeToString(createKey.Seed())+"\n"))
+	v["<64-HEX-WRITER-SERVER-LEAF>"] = sha256Hex(writerSrv.cert.Raw)
+	writerCA.writeCA(fix("/etc/garm-tier1-writer/ca.pem"))
 	writerCA.writeCA(fix("/etc/garm-tier1-writer/writer-ca.pem"))
+	// A separately pinned owner leaf must already exist in the activation.
+	writerClient.writeCert(fix("/etc/garm-dir-lane/" + name + "-owner.pem"))
+	writerClient.writeKey(fix("/etc/garm-dir-lane/" + name + "-owner.key"))
 	writerSrv.writeCert(fix("/etc/garm-tier1-writer/server.pem"))
 	writerSrv.writeKey(fix("/etc/garm-tier1-writer/server.key"))
 	writerClient.writeCert(fix("/etc/garm-tier1-writer/owner-to-writer-client.pem"))
@@ -675,7 +702,9 @@ func (r *renderer) certTree(h *hostFixture) {
 	fenceSrv.writeKey(fix("/etc/garm-dir-fence/server.key"))
 	v["<64-HEX-FENCE-A-SPKI>"] = spkiPin(fenceSrv)
 	v["<64-HEX-FENCE-SERVER-SPKI>"] = spkiPin(fenceSrv)
-	v["<64-HEX-READER-SPKI>"] = spkiPin(readerClient)
+	fenceReader := issueLeaf(fenceCA, "writer-fence-reader-"+name, false)
+	writeWriterTLS("fence-reader", fenceCA, fenceReader)
+	v["<64-HEX-READER-SPKI>"] = spkiPin(fenceReader)
 	v["<64-HEX-PROMOTER-SPKI>"] = spkiPin(promoterClient)
 	fenceCA.writeCA(fix("/etc/garm-dir-owner/fence-ca.pem"))
 	ownerClient.writeCert(fix("/etc/garm-dir-owner/fence-owner.pem"))
@@ -691,17 +720,21 @@ func (r *renderer) certTree(h *hostFixture) {
 	intakeSrv.writeCert(fix("/etc/garm-dir-intake-broker/server.pem"))
 	intakeSrv.writeKey(fix("/etc/garm-dir-intake-broker/server.key"))
 	v["<64-HEX-INTAKE-BROKER-A-SPKI>"] = spkiPin(intakeSrv)
-	v["<64-HEX-WRITER-READER-SPKI>"] = spkiPin(readerClient)
+	intakeReader := issueLeaf(intakeCA, "writer-intake-reader-"+name, false)
+	v["<64-HEX-WRITER-READER-SPKI>"] = spkiPin(intakeReader)
+	intakeCA.writeCA(fix("/etc/garm-tier1-writer/intake-ca-" + sfx + ".pem"))
 	v["<64-HEX-WRITER-COMMISSIONER-SPKI>"] = spkiPin(commissionerClient)
 	intakeCA.writeCA(fix("/etc/garm-tier1-writer/intake-ca.pem"))
-	readerClient.writeCert(fix("/etc/garm-tier1-writer/intake-reader-" + sfx + ".pem"))
-	readerClient.writeKey(fix("/etc/garm-tier1-writer/intake-reader-" + sfx + ".key"))
+	intakeReader.writeCert(fix("/etc/garm-tier1-writer/intake-reader-" + sfx + ".pem"))
+	intakeReader.writeKey(fix("/etc/garm-tier1-writer/intake-reader-" + sfx + ".key"))
 	commissionerClient.writeCert(fix("/etc/garm-tier1-writer/intake-commissioner-" + sfx + ".pem"))
 	commissionerClient.writeKey(fix("/etc/garm-tier1-writer/intake-commissioner-" + sfx + ".key"))
 	intakeCA.writeCA(fix("/etc/garm-dir-owner/intake-ca.pem"))
 
 	continuityCA := issueCA("garm-disposable-continuity-ca-" + name)
 	continuitySrv := issueLeaf(continuityCA, "continuity-"+name, true)
+	continuityReader := issueLeaf(continuityCA, "writer-continuity-reader-"+name, false)
+	writeWriterTLS("egress-reader", continuityCA, continuityReader)
 	continuityCA.writeCA(fix("/etc/garm-dir-intake-broker/egress-authority-ca.pem"))
 	readerClient.writeCert(fix("/etc/garm-dir-intake-broker/egress-reader.pem"))
 	readerClient.writeKey(fix("/etc/garm-dir-intake-broker/egress-reader.key"))
@@ -812,6 +845,7 @@ func (r *renderer) render() {
 	}
 
 	r.renderLaneProvisioner()
+	r.renderLaneGateway()
 	r.renderWriter()
 	r.renderWriterOperator()
 	r.renderManifest(onboardingPaths)
@@ -878,96 +912,72 @@ func (r *renderer) renderAcceptance(h *hostFixture) string {
 // are synthetic fixtures; installed deployments replace endpoints, token
 // files and TLS material through the same rendering boundary.
 func (r *renderer) renderLaneProvisioner() {
-	hosts := []any{}
+	// Material for a disposable loopback observer. These credentials never
+	// authenticate to an external GitHub or GARM deployment.
+	ghCA := issueCA("disposable-workflow-observer")
+	ghReader := issueLeaf(ghCA, "disposable-workflow-reader", false)
+	ghCA.writeCA(r.mapPath("/etc/garm-dir-lane/github-ca.pem", "lane"))
+	ghReader.writeCert(r.mapPath("/etc/garm-dir-lane/github-client.pem", "lane"))
+	ghReader.writeKey(r.mapPath("/etc/garm-dir-lane/github-client.key", "lane"))
+	repos := []map[string]string{}
+	ids := []string{}
+	flows := []int64{}
 	for _, name := range r.order {
 		h := r.hosts[name]
-		hosts = append(hosts, map[string]any{
-			"host":                    h.name,
-			"lease_endpoint":          "https://127.0.0.1:1001",
-			"lease_server_key_sha256": strings.Repeat("5", 64),
-			"owner_endpoint":          "https://127.0.0.1:2001",
-			"owner_public_key_hex":    h.values["<64-HEX-HOST-A-OWNER-ED25519-PUB>"],
-			"storage_public_key_hex":  h.values["<64-HEX-HOST-A-STORAGE-ED25519-PUB>"],
-			"policy_generation":       1,
-			"exclusion_policy_sha256": strings.Repeat("c", 64),
-			"free_floor_bytes":        1 << 20,
-			"onboarded_marker":        "/etc/garm-dir-lane/onboarded-" + h.name,
-			"allocation": map[string]any{
-				"allocation_id":        strings.Repeat("0", 64),
-				"controller":           "disposable-controller",
-				"repository_id":        h.repoUUID,
-				"group_id":             r.groupUUID,
-				"host":                 h.name,
-				"garm_pool_id":         h.poolUUID,
-				"native_project":       "default",
-				"native_pool":          "guarded-dir-pool",
-				"native_server_key":    strings.Repeat("d", 64),
-				"native_origin":        strings.Repeat("e", 64),
-				"native_scope":         strings.Repeat("f", 64),
-				"domain_id":            strings.Repeat("1", 64),
-				"policy_digest":        strings.Repeat("2", 64),
-				"owner_incarnation":    strings.Repeat("3", 64),
-				"owner_scope_sha256":   strings.Repeat("4", 64),
-				"backing_directory":    "/var/lib/garm-dir-lane/backing",
-				"backing_file_name":    "alloc.img",
-				"source_directory":     "/var/lib/garm-dir-lane/mounts/source",
-				"allocated_bytes":      1 << 20,
-				"mkfs_path":            "/usr/sbin/mkfs.ext4",
-				"mkfs_sha256":          strings.Repeat("6", 64),
-				"loop_reservation_dir": "/var/lib/garm-dir-lane/locks",
-				"reservation_dir":      "/var/lib/garm-dir-lane/reservation",
-			},
-		})
+		repos = append(repos, map[string]string{"garm_id": h.repoUUID, "owner": h.values["<OWNER>"], "name": h.values["<TEST-REPO-A>"]})
+		ids = append(ids, h.repoUUID)
+		flows = append(flows, h.workflowID)
 	}
-	repos := []any{}
 	for _, name := range r.order {
 		h := r.hosts[name]
-		repos = append(repos, map[string]any{
-			"garm_id": h.repoUUID,
-			"owner":   "disposable",
-			"name":    "repo-" + h.suffix,
-		})
+		a := h.allocation
+		dir := filepath.Join(r.out, "hosts", name)
+		// AllocateStorage performs local syscalls. Each installation can
+		// drive only its own host and has its own durable lane journal.
+		host := laneprovision.HostConfig{
+			Host: name, AllowedWorkflowIDs: []int64{h.workflowID}, LeaseEndpoint: "https://127.0.0.1:9444", OwnerEndpoint: "https://127.0.0.1:9443",
+			LeaseServerKeySHA256: h.values["<64-HEX-CUSTODIAN-A-SPKI>"],
+			OwnerKey:             h.values["<64-HEX-HOST-A-OWNER-ED25519-PUB>"], StorageKey: h.values["<64-HEX-HOST-A-STORAGE-ED25519-PUB>"],
+			ExclusionPolicySHA256: h.platformPolicy, PolicyGeneration: 1, FreeFloorBytes: 1 << 30,
+			OnboardingConfig: filepath.Join(dir, "dir-onboard.json"), OnboardingSHA256: h.values["<64-HEX-HOST-A-ONBOARDING-CONFIG-DIGEST>"],
+			Allocation: dircustody.AllocateSpec{AllocationID: a.ID, Controller: a.Controller, GroupID: a.GroupID, RepositoryID: a.RepositoryID,
+				Host: name, GARMPoolID: a.GARMPoolID, NativeProject: a.NativeProject, NativePool: a.NativePool,
+				NativeServerKey: a.NativeServerKey, NativeScope: a.NativeScope, NativeOrigin: a.NativeOrigin, DomainID: a.DomainID,
+				PolicyDigest: a.PolicyDigest, OwnerIncarnation: a.OwnerIncarnation, OwnerScopeSHA256: a.OwnerScopeSHA256,
+				AllocatedBytes: a.AllocatedBytes, StorageLayout: a.StorageLayout,
+				BackingDirectory: filepath.Join(dir, "backing"), BackingFileName: "allocation.img", SourceDirectory: filepath.Join(dir, "mount"),
+				ReservationDir: filepath.Join(dir, "reservations"), LoopReservationDir: filepath.Join(dir, "loop-locks"),
+				MKFSPath: "/usr/sbin/mkfs.ext4", MKFSSHA256: deterministicHex32("installed-binary", "mkfs.ext4")},
+		}
+		if h.index == 1 {
+			host.LeaseEndpoint = "https://127.0.0.2:9444"
+			host.OwnerEndpoint = "https://127.0.0.2:9443"
+		}
+		writePrivateFile(filepath.Join(dir, "github-token"), []byte("disposable-loopback-workflow-fixture\n"))
+		local := func(p string) string { return r.mapPath(p, "lane") }
+		tls := func(ca, cert, key string) map[string]string {
+			return map[string]string{"ca": local(ca), "certificate": local(cert), "key": local(key)}
+		}
+		lane := map[string]any{"controller": r.controller, "allowed_repositories": map[string]any{r.groupUUID: repoNumerics(r)},
+			"allowed_workflows": map[string]any{r.groupUUID: flows}, "repository_ids": repoIDMap(r), "hosts": []laneprovision.HostConfig{host},
+			"pause_file": filepath.Join(dir, "pause"), "drain_file": filepath.Join(dir, "drain")}
+		doc := map[string]any{"enable_lane_provisioner": false, "commissioned_marker": filepath.Join(dir, "commissioned"),
+			"lane_root": filepath.Join(dir, "lane-journal"), "max_attempts": 3, "poll_interval_seconds": 30, "lane": lane,
+			"writer": map[string]any{"endpoint": "https://127.0.0.1:9440", "server_leaf_fingerprint": h.values["<64-HEX-WRITER-SERVER-LEAF>"],
+				"tls": tls("/etc/garm-tier1-writer/writer-ca.pem", "/etc/garm-dir-lane/"+name+"-owner.pem", "/etc/garm-dir-lane/"+name+"-owner.key")},
+			"demand_garm": map[string]any{"endpoint": "https://127.0.0.1:9430", "managed_proxy": true, "proxy_server_key_pin": r.hosts[r.hostA].values["<64-HEX-GARM-PROXY-SPKI>"], "group_id": r.groupUUID,
+				"providers": []string{"disposable-guarded-dir"}, "repository_ids": ids, "tls": tls("/etc/garm-tier1-writer/garm-ca.pem", "/etc/garm-tier1-writer/garm-client.pem", "/etc/garm-tier1-writer/garm-client.key"),
+				"github": map[string]any{"endpoint": "https://127.0.0.1:9460", "authority": "github.example", "reference": "disposable", "token_file": filepath.Join(dir, "github-token"),
+					"tls": tls("/etc/garm-dir-lane/github-ca.pem", "/etc/garm-dir-lane/github-client.pem", "/etc/garm-dir-lane/github-client.key"), "repositories": repos}}}
+		raw, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			fatal(err)
+		}
+		writePrivateFile(filepath.Join(dir, "lane-provisioner.json"), append(raw, '\n'))
+		if h.index == 0 {
+			writePrivateFile(filepath.Join(r.out, "lane-provisioner.json"), append(raw, '\n'))
+		}
 	}
-	doc := map[string]any{
-		"enable_lane_provisioner": false,
-		"commissioned_marker":     "/etc/garm-dir-lane/commissioned",
-		"lane_root":               "/var/lib/garm-dir-lane/journal",
-		"max_attempts":            3,
-		"demand_garm": map[string]any{
-			"group_id": r.groupUUID,
-			"github": map[string]any{
-				"endpoint":   "https://api.github.example",
-				"authority":  "github.example",
-				"reference":  "disposable",
-				"token_file": "/etc/garm-dir-lane/github-token",
-				"tls": map[string]any{
-					"ca": "/etc/garm-dir-lane/github-ca.pem", "certificate": "/etc/garm-dir-lane/github-cert.pem", "key": "/etc/garm-dir-lane/github-key.pem",
-				},
-				"repositories": repos,
-			},
-		},
-		"writer": map[string]any{
-			"endpoint":                "https://127.0.0.1:8443",
-			"server_leaf_fingerprint": strings.Repeat("9", 64),
-			"tls": map[string]any{
-				"ca": "/etc/garm-dir-lane/writer-ca.pem", "certificate": "/etc/garm-dir-lane/writer-cert.pem", "key": "/etc/garm-dir-lane/writer-key.pem",
-			},
-		},
-		"lane": map[string]any{
-			"controller":           "disposable-controller",
-			"allowed_repositories": map[string]any{r.groupUUID: repoNumerics(r)},
-			"allowed_workflows":    map[string]any{r.groupUUID: []any{400001}},
-			"repository_ids":       repoIDMap(r),
-			"hosts":                hosts,
-			"pause_file":           "/etc/garm-dir-lane/pause",
-			"drain_file":           "/etc/garm-dir-lane/drain",
-		},
-	}
-	raw, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		fatal(err)
-	}
-	writePrivateFile(filepath.Join(r.out, "lane-provisioner.json"), append(raw, '\n'))
 }
 
 func repoNumerics(r *renderer) []any {
@@ -1021,7 +1031,18 @@ func (r *renderer) renderWriter() {
 		if !ok || len(entries) != 1 {
 			fatal(fmt.Errorf("writer template for %s must render exactly one guarded_dir entry", name))
 		}
-		guardedDir = append(guardedDir, entries[0])
+		entry := entries[0].(map[string]any)
+		provider := entry["provider"].(map[string]any)
+		var pools map[string]any
+		if err := json.Unmarshal([]byte(h.policyPoolsJSON), &pools); err != nil {
+			fatal(err)
+		}
+		provider["policy"].(map[string]any)["pools"] = pools
+		if h.index == 1 {
+			entry["custodian_endpoint"] = "https://127.0.0.2:9444"
+			entry["owner_endpoint"] = "https://127.0.0.2:9443"
+		}
+		guardedDir = append(guardedDir, entry)
 		if rollout, ok := doc["guarded_dir_rollout"].(map[string]any); ok {
 			if adm, ok := rollout["admitted_hosts"].(map[string]any); ok {
 				for k, v := range adm {
@@ -1036,12 +1057,94 @@ func (r *renderer) renderWriter() {
 	merged["guarded_dir"] = guardedDir
 	if rollout, ok := merged["guarded_dir_rollout"].(map[string]any); ok {
 		rollout["admitted_hosts"] = admitted
+		rollout["allowed_repository_ids"] = repoNumerics(r)
+		var workflows []int64
+		for _, name := range r.order {
+			workflows = append(workflows, r.hosts[name].workflowID)
+		}
+		rollout["allowed_workflow_ids"] = workflows
 	}
 	remapped, err := json.MarshalIndent(r.remapValues(merged, "tier1-writer"), "", "  ")
 	if err != nil {
 		fatal(err)
 	}
 	writePrivateFile(filepath.Join(r.out, "tier1-writer-dir.json"), append(remapped, '\n'))
+	var pins []string
+	for i, name := range r.order {
+		h := r.hosts[name]
+		pins = append(pins, h.values["<64-HEX-OWNER-CLIENT-LEAF>"])
+		entry := guardedDir[i].(map[string]any)
+		// The merged writer reads host-specific CA roots and keeps its
+		// constructive lease and read identities separate.
+		suffix := h.suffix
+		prefix := filepath.Join(r.out, "etc/garm-tier1-writer")
+		tlsFiles := func(base, ca string) map[string]string {
+			return map[string]string{
+				"ca": filepath.Join(prefix, ca+"-"+suffix+".pem"), "certificate": filepath.Join(prefix, base+"-"+suffix+".pem"), "key": filepath.Join(prefix, base+"-"+suffix+".key")}
+		}
+		entry["owner_tls"] = tlsFiles("owner-client", "owner-client-ca")
+		entry["lease_tls"] = tlsFiles("custody-lease", "custody-ca")
+		entry["reader_tls"] = tlsFiles("custody-reader", "custody-ca")
+		entry["create_seed_file"] = filepath.Join(prefix, "create-"+suffix+".seed")
+		entry["generation_fence"].(map[string]any)["tls"] = tlsFiles("fence-reader", "fence-reader-ca")
+		intake := entry["intake_authority"].(map[string]any)
+		intake["tls"] = tlsFiles("intake-reader", "intake-ca")
+		intake["commission_tls"] = tlsFiles("intake-commissioner", "intake-ca")
+		intake["continuity_authority"].(map[string]any)["tls"] = tlsFiles("egress-reader", "egress-reader-ca")
+		entry["lane_template_only"] = true
+		entry["route"].(map[string]any)["allocation"] = map[string]string{"controller": r.controller, "host": name, "group_id": r.groupUUID, "repository_id": h.repoUUID, "garm_pool_id": h.poolUUID}
+	}
+	merged["dir_lane_provisioners"] = pins
+	template, err := json.MarshalIndent(merged, "", "  ")
+	if err != nil {
+		fatal(err)
+	}
+	writePrivateFile(filepath.Join(r.out, "tier1-writer-lanes.json"), append(template, '\n'))
+}
+
+// renderLaneGateway renders the stateless gateway for the two authenticated
+// pool/host scopes. The readiness gate still requires writer activation.
+func (r *renderer) renderLaneGateway() {
+	roles := func(role string, server bool) map[string]string {
+		leaf := issueLeaf(r.writerCA, "fixture-"+role, server)
+		base := filepath.Join(r.out, "etc", "garm-lane-gateway", role)
+		leaf.writeCert(base + ".pem")
+		leaf.writeKey(base + ".key")
+		return map[string]string{"ca": r.mapPath("/etc/garm-tier1-writer/writer-ca.pem", "gateway"), "certificate": base + ".pem", "key": base + ".key"}
+	}
+	var pools, repos []string
+	var scopes []map[string]string
+	policies := map[string]any{}
+	for _, name := range r.order {
+		h := r.hosts[name]
+		pools = append(pools, h.poolUUID)
+		repos = append(repos, h.repoUUID)
+		client := issueLeaf(r.writerCA, "stock-"+name, false)
+		base := filepath.Join(r.out, "etc", "garm-lane-gateway", "stock-"+name)
+		client.writeCert(base + ".pem")
+		client.writeKey(base + ".key")
+		scopes = append(scopes, map[string]string{"controller": r.controller, "pool_id": h.poolUUID, "provider_name": "disposable-guarded-dir", "client_fingerprint": sha256Hex(client.cert.Raw)})
+		var nativePools map[string]nativeapi.Pool
+		if err := json.Unmarshal([]byte(h.policyPoolsJSON), &nativePools); err != nil {
+			fatal(err)
+		}
+		policies[h.poolUUID] = map[string]any{"host": name, "cpu_millis": 1000, "ram_mib": 1024, "flavor": "small", "image": "guarded-dir", "image_fingerprint": nativePools[h.poolUUID].Fingerprint, "profiles": []string{"runner"}, "type": "container", "arch": "amd64"}
+	}
+	host := r.hosts[r.hostA]
+	doc := map[string]any{
+		"listen": "127.0.0.1:9441", "controller": r.controller, "server_tls": roles("gateway", true), "pools": policies, "stock_provider_scopes": scopes,
+		"allocator_loop": map[string]any{"repository_ids": repos, "interval_seconds": 60, "grant_ttl_seconds": 60},
+		"garm": map[string]any{"managed_proxy": true, "proxy_server_key_pin": host.values["<64-HEX-GARM-PROXY-SPKI>"], "endpoint": "https://127.0.0.1:9430",
+			"providers": []string{"disposable-guarded-dir"}, "tls": map[string]string{"ca": r.mapPath("/etc/garm-tier1-writer/garm-ca.pem", "gateway"), "certificate": r.mapPath("/etc/garm-tier1-writer/garm-client.pem", "gateway"), "key": r.mapPath("/etc/garm-tier1-writer/garm-client.key", "gateway")}},
+		"active_tier1_writer": map[string]any{"endpoint": "https://127.0.0.1:9440", "server_leaf_fingerprint": host.values["<64-HEX-WRITER-SERVER-LEAF>"],
+			"expected_lineage_id": deterministicHex32("disposable-lineage"), "expected_qualification_id": deterministicHex32("disposable-qualification"), "expected_generation": 1,
+			"gateway_tls": roles("writer-gateway", false), "allocator_tls": roles("writer-allocator", false), "guarded_dir_lane_pools": pools},
+	}
+	raw, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		fatal(err)
+	}
+	writePrivateFile(filepath.Join(r.out, "gateway-lanes.json"), append(raw, '\n'))
 }
 
 func (r *renderer) renderWriterOperator() {
@@ -1174,7 +1277,7 @@ func main() {
 	templates := flag.String("templates", "", "directory containing the shipped *.json.template files (required)")
 	hostA := flag.String("host-a", "disposable-host-a", "logical name of the first disposable host")
 	hostB := flag.String("host-b", "disposable-host-b", "logical name of the second disposable host")
-	controller := flag.String("controller", "garm-disposable-controller", "controller identity label")
+	controller := flag.String("controller", uuidFrom("disposable-controller"), "controller identity label")
 	expectedRevision := flag.String("expected-revision", "", "reviewed 40-hex git revision for installed acceptance (default: git HEAD)")
 	binDir := flag.String("bin-dir", "", "directory with the installed binaries to hash into binary_digests (default: deterministic fixture digests)")
 	flag.Parse()

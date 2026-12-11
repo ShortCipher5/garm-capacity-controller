@@ -16,6 +16,7 @@ import (
 // process epoch, or exclusive-window proof; a trusted owner must bind it to an
 // independently held original workload capability before producing counters.
 type NativeCounterRegistrationFacts struct {
+	Placement    cihealth.ExecutionPlacement
 	PermitID     string
 	ResourceID   string
 	DomainID     string
@@ -36,6 +37,7 @@ type NativeCounterRegistration struct {
 	state *counterRegistrationState
 }
 type counterRegistrationState struct {
+	placement                                            cihealth.ExecutionPlacement
 	mu                                                   sync.Mutex
 	ctx                                                  context.Context
 	source                                               *demandrepair.CIHealthSource
@@ -97,6 +99,7 @@ func (s *SQLiteStore) openNativeCounterRegistration(ctx context.Context, permit,
 	}
 	var b NativeRunnerBinding
 	var poolFingerprint string
+	var placement cihealth.ExecutionPlacement
 	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
 		var err error
 		b, err = nativeRunnerBinding(tx, permit)
@@ -112,6 +115,11 @@ func (s *SQLiteStore) openNativeCounterRegistration(ctx context.Context, permit,
 			return ErrNativeJob
 		}
 		poolFingerprint = profile.PoolFingerprint
+		original, _, err := nativeEnvelopeRecord(tx, permit)
+		if err != nil {
+			return err
+		}
+		placement = cihealth.ExecutionPlacement{Server: original.Host, Profile: profile.SizeProfile, Revision: profile.Sequence, RunnerID: b.Runner.RunnerID}
 		// A broken or terminal row must not be read as "never completed".
 		var terminal bool
 		err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM native_job_observations WHERE permit_id=? AND state='completed') OR EXISTS(SELECT 1 FROM audit WHERE request_key=? AND kind='native_job_completed')", permit, permit).Scan(&terminal)
@@ -137,7 +145,7 @@ func (s *SQLiteStore) openNativeCounterRegistration(ctx context.Context, permit,
 		return NativeCounterRegistration{}, ErrNativeJob
 	}
 	return NativeCounterRegistration{&counterRegistrationState{
-		ctx: ctx, store: s, source: source, permit: permit, resource: b.ResourceID,
+		placement: placement, ctx: ctx, store: s, source: source, permit: permit, resource: b.ResourceID,
 		repository: b.Instance.Repository, stockSource: b.StockSourceIdentity, row: b.Instance.ID, pool: b.Instance.Pool,
 		githubSource: sourceID, domainID: b.DomainID, policyDigest: b.PolicyDigest,
 		controllerID: b.Runner.ControllerID, providerName: b.Instance.Provider,
@@ -192,7 +200,7 @@ func (r NativeCounterRegistration) Facts() (NativeCounterRegistrationFacts, bool
 		ObservedAt:           s.runnerObservedAt,
 	}
 	return NativeCounterRegistrationFacts{
-		PermitID:     s.permit,
+		Placement: s.placement, PermitID: s.permit,
 		ResourceID:   s.resource,
 		DomainID:     s.domainID,
 		PolicyDigest: s.policyDigest,

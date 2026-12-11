@@ -18,7 +18,7 @@ function fixture() {
   }
   const ids = new Map();
   const get = id => { if (!ids.has(id)) ids.set(id, node(id)); return ids.get(id); };
-  const ctx = vm.createContext({document:{getElementById:get,createElement:node,addEventListener(){}},AbortController,setInterval(){},
+  const ctx = vm.createContext({document:{getElementById:get,createElement:node,createElementNS:(_,kind)=>node(kind),addEventListener(){}},AbortController,setInterval(){},
     fetch: (url, options) => new Promise(resolve => http.push({url,options,resolve})),
   });
   vm.runInContext(source + "\nthis.controls=renderPressureHistoryControl; this.parse=historyRows;", ctx);
@@ -50,6 +50,8 @@ test("capability absence performs no history IO; explicit load sends authenticat
   assert.equal(results.children[0].textContent,"No comparable consecutive readings.");
   const row=results.children[1].children[2].children[0];
   assert.deepEqual(row.children.map(cell => cell.textContent),["2026-12-05T00:00:00Z","0","Unavailable","0.5","Reporting gap; Restart"]);
+  assert.equal(results.children[2].children[1].children.filter(child => child.kind === "circle").length, 1);
+  assert.equal(results.children[3].textContent, "Memory full pressure (%): unavailable for this window.");
 });
 test("selection and token changes abort/ignore unresolved history", async () => {
   const {ctx,get,http}=fixture();

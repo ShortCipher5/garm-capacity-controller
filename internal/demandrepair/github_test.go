@@ -287,3 +287,29 @@ func TestWorkflowDefinitionIDHoldsOnBadMetadata(t *testing.T) {
 		t.Fatal("expected hold for unmapped repository")
 	}
 }
+
+func TestLaneDemandRequiresQueuedJobAndNumericRepository(t *testing.T) {
+	for _, test := range []struct {
+		status  string
+		numeric int64
+		want    int64
+		failed  bool
+	}{
+		{"queued", 101, 777, false}, {"in_progress", 101, 0, false}, {"completed", 101, 0, false}, {"queued", 102, 0, true},
+	} {
+		c := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/repos/owner/repo/actions/jobs/71":
+				fmt.Fprintf(w, `{"id":71,"run_id":8,"status":%q,"labels":["self-hosted"]}`, test.status)
+			case "/repos/owner/repo/actions/runs/8":
+				fmt.Fprintf(w, `{"id":8,"workflow_id":777,"repository":{"id":%d}}`, test.numeric)
+			default:
+				http.NotFound(w, r)
+			}
+		})
+		id, err := c.QueuedWorkflowDefinitionID(t.Context(), repo.GarmID, 71, 101)
+		if (err != nil) != test.failed || id != test.want {
+			t.Fatalf("%s repository %d: got %d, %v", test.status, test.numeric, id, err)
+		}
+	}
+}

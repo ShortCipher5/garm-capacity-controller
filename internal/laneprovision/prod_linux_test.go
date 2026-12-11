@@ -40,6 +40,8 @@ type fakeLaneWriter struct {
 }
 
 func (f *fakeLaneWriter) ReadPlanningState(ctx context.Context) (tier1writer.PlanningStateResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.planningErr != nil {
 		return tier1writer.PlanningStateResponse{}, f.planningErr
 	}
@@ -68,9 +70,12 @@ func (f *fakeLaneWriter) ReserveDirLane(ctx context.Context, req tier1writer.Gua
 		}
 		return tier1writer.GuardedDirLaneReserveResponse{}, errors.New("dir_held")
 	}
+	if len(f.charges) > 0 {
+		return tier1writer.GuardedDirLaneReserveResponse{}, admission.ErrDirLaneCapacityHeld
+	}
 	for _, row := range f.reserved {
 		if row.GroupID == in.GroupID && row.State == "reserved" {
-			return tier1writer.GuardedDirLaneReserveResponse{}, errors.New("capacity_held")
+			return tier1writer.GuardedDirLaneReserveResponse{}, admission.ErrDirLaneCapacityHeld
 		}
 	}
 	in.State = "reserved"
@@ -432,7 +437,7 @@ func TestProductionEffectsHoldClasses(t *testing.T) {
 
 	// Writer planning outage.
 	fx := newFx(&fakeLaneWriter{planningErr: errors.New("writer down"), reserved: map[string]admission.DirLaneReservation{}}, &fakeAllocator{})
-	if _, err := fx.Reserve(context.Background(), key, key.id()); Classify(err) != "authority_unavailable" {
+	if _, err := fx.Reserve(context.Background(), key, key.id(), demand.queued[0]); Classify(err) != "authority_unavailable" {
 		t.Fatalf("planning outage class = %q", Classify(err))
 	}
 
@@ -451,7 +456,7 @@ func TestProductionEffectsHoldClasses(t *testing.T) {
 	// Attach refusal.
 	writer := &fakeLaneWriter{charges: map[string]string{}, superseded: map[string]string{}, reserved: map[string]admission.DirLaneReservation{}, blockAttach: true}
 	fx = newFx(writer, &fakeAllocator{})
-	if _, err := fx.Reserve(context.Background(), key, key.id()); err != nil {
+	if _, err := fx.Reserve(context.Background(), key, key.id(), demand.queued[0]); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := json.Marshal(tier1writer.GuardedDirLaneAttachRequest{RequestKey: "k"})
@@ -661,14 +666,14 @@ func (f *fakeObserver) Observe(ctx context.Context) (garmapi.DemandObservation, 
 }
 
 type fakeRetained struct {
-	released map[string]bool
+	released map[string]admission.DirLaneReservation
 }
 
-func (f *fakeRetained) ReadGuardedDirRetainedDelete(ctx context.Context, req tier1writer.GuardedDirRetainedDeleteRequest) (admission.DirDeleteRecord, error) {
-	if f.released[req.RequestKey] {
-		return admission.DirDeleteRecord{}, nil
+func (f *fakeRetained) ReadDirLaneStatus(ctx context.Context, req tier1writer.GuardedDirLaneStatusRequest) (admission.DirLaneReservation, error) {
+	if row, ok := f.released[req.RequestKey]; ok {
+		return row, nil
 	}
-	return admission.DirDeleteRecord{}, errors.New("not released")
+	return admission.DirLaneReservation{}, errors.New("not released")
 }
 
 // TestLaneProvisionGarmDemandClosedLoop wires the production demand and
@@ -683,15 +688,15 @@ func TestLaneProvisionGarmDemandClosedLoop(t *testing.T) {
 	cfgB := prodTestConfig(root, "host-b")
 	group := "88888888-8888-4888-8888-888888888888"
 	garmRepo := cfgA.RepositoryIDs[101]
-	observer := &fakeObserver{jobs: []garmapi.QueuedJob{{WorkflowJobID: 7001, RepositoryID: garmRepo}}}
-	retained := &fakeRetained{released: map[string]bool{}}
+	observer := &fakeObserver{jobs: []garmapi.QueuedJob{{WorkflowJobID: 7001, RepositoryID: garmRepo, CandidatePoolIDs: []string{cfgA.Hosts[0].Allocation.GARMPoolID}}}}
+	retained := &fakeRetained{released: map[string]admission.DirLaneReservation{}}
 	writer := &fakeLaneWriter{charges: map[string]string{}, superseded: map[string]string{}, reserved: map[string]admission.DirLaneReservation{}}
 	alloc := &fakeAllocator{}
 
 	newProv := func(cfg ProductionConfig, name string) (*Provisioner, GarmDemandSource) {
 		var p *Provisioner
 		src := GarmDemandSource{
-			Demand: observer, Planning: writer, Retained: retained, GroupID: group,
+			Demand: observer, Planning: writer, Status: retained, GroupID: group,
 			NumericByGarmRepo: map[string]int64{garmRepo: 101},
 			Definitions: func(ctx context.Context, repo string, jobID int64) (int64, error) {
 				return 9001, nil
@@ -722,7 +727,7 @@ func TestLaneProvisionGarmDemandClosedLoop(t *testing.T) {
 		t.Fatalf("job 1: ready=%v holds=%v err=%v", report.Ready, report.Holds, err)
 	}
 	// Job 2 queues (same observed job remains for the next slot).
-	observer.jobs = append(observer.jobs, garmapi.QueuedJob{WorkflowJobID: 7002, RepositoryID: garmRepo})
+	observer.jobs = append(observer.jobs, garmapi.QueuedJob{WorkflowJobID: 7002, RepositoryID: garmRepo, CandidatePoolIDs: []string{cfgB.Hosts[0].Allocation.GARMPoolID}})
 
 	// Missing release evidence: B stays queued, A keeps its charge.
 	if _, err := pb.DriveDemand(context.Background(), cfgB, srcB); err != nil {
@@ -733,7 +738,7 @@ func TestLaneProvisionGarmDemandClosedLoop(t *testing.T) {
 	}
 
 	// Ambiguous evidence (retained read fails) also keeps B queued.
-	retained.released["bogus"] = true
+	retained.released["bogus"] = admission.DirLaneReservation{State: "released"}
 	if _, err := pb.DriveDemand(context.Background(), cfgB, srcB); err != nil {
 		t.Fatal(err)
 	}
@@ -747,7 +752,9 @@ func TestLaneProvisionGarmDemandClosedLoop(t *testing.T) {
 	if err != nil || len(bindings) != 1 {
 		t.Fatalf("ready bindings = %v err=%v", bindings, err)
 	}
-	retained.released[bindings[0].RequestKey] = true
+	row := writer.reserved[bindings[0].Key.id()]
+	row.State = "released"
+	retained.released[bindings[0].RequestKey] = row
 	if _, err := pa.DriveDemand(context.Background(), cfgA, srcA); err != nil {
 		t.Fatal(err)
 	}
@@ -806,5 +813,103 @@ func TestLaneProvisionReservedIdentitySurvivesQueueChange(t *testing.T) {
 	}
 	if alloc.specs[0].AllocationID != alloc.specs[1].AllocationID {
 		t.Fatal("resumed allocation changed the operation identity")
+	}
+}
+
+type lostReserveReply struct {
+	*fakeLaneWriter
+	lost bool
+}
+
+func (w *lostReserveReply) ReserveDirLane(ctx context.Context, req tier1writer.GuardedDirLaneReserveRequest) (tier1writer.GuardedDirLaneReserveResponse, error) {
+	out, err := w.fakeLaneWriter.ReserveDirLane(ctx, req)
+	if err == nil && !w.lost {
+		w.lost = true
+		return tier1writer.GuardedDirLaneReserveResponse{}, errors.New("committed reply unavailable")
+	}
+	return out, err
+}
+
+func TestRecoverCommittedReservationAfterQueueEmpties(t *testing.T) {
+	root := t.TempDir()
+	cfg := prodTestConfig(root, "host-a")
+	group := cfg.Hosts[0].Allocation.GroupID
+	item := DemandItem{GroupID: group, RepositoryNumericID: 101, WorkflowDefinitionID: 9001, WorkflowJobID: 7001}
+	demand := &fakeDemand{queued: []DemandItem{item}}
+	writer := &lostReserveReply{fakeLaneWriter: &fakeLaneWriter{charges: map[string]string{}, reserved: map[string]admission.DirLaneReservation{}}}
+	allocator := &fakeAllocator{}
+	fx, err := NewProductionEffects(cfg, writer, demand, allocator.run, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopen := func() *Provisioner {
+		p, err := NewProvisioner(filepath.Join(root, "journal"), fx, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	ctx := context.Background()
+	report, err := reopen().DriveDemand(ctx, cfg, demand)
+	if err != nil || report.Ready != nil || !writer.lost || len(writer.reserved) != 1 || allocator.calls != 0 {
+		t.Fatalf("uncertain reserve: %+v %v", report, err)
+	}
+	demand.queued = nil
+	report, err = reopen().DriveDemand(ctx, cfg, demand)
+	if err != nil || report.Ready == nil || allocator.calls != 1 || len(writer.reserved) != 1 {
+		t.Fatalf("restart: %+v %v", report, err)
+	}
+	row := writer.reserved[report.Ready.id()]
+	if row.WorkflowJobID != item.WorkflowJobID || row.RequestKey != laneAllocationID(*report.Ready) || row.Pool != cfg.Hosts[0].Allocation.GARMPoolID {
+		t.Fatalf("wrong reservation on replay: %+v", row)
+	}
+}
+
+func TestHostSkipsUnapprovedAndUnmatchedDemand(t *testing.T) {
+	root := t.TempDir()
+	cfg := prodTestConfig(root, "host-a")
+	host := cfg.Hosts[0]
+	base := DemandItem{GroupID: host.Allocation.GroupID, RepositoryNumericID: 101, WorkflowDefinitionID: 9001, WorkflowJobID: 7001, CandidatePoolIDs: []string{host.Allocation.GARMPoolID}}
+	denied := base
+	denied.WorkflowDefinitionID++
+	wrongPool := base
+	wrongPool.CandidatePoolIDs = []string{"different-pool"}
+	eligible := base
+	eligible.WorkflowJobID++
+	demand := &fakeDemand{queued: []DemandItem{denied, wrongPool, eligible}}
+	fx, err := NewProductionEffects(cfg, &fakeLaneWriter{}, demand, (&fakeAllocator{}).run, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := fx.SelectDemand(context.Background(), LaneKey{Controller: cfg.Controller, GroupID: base.GroupID, Host: host.Host, Epoch: 1})
+	if err != nil || got.WorkflowJobID != eligible.WorkflowJobID {
+		t.Fatalf("selected %+v: %v", got, err)
+	}
+}
+
+func TestContentionDoesNotExhaustReserveBudget(t *testing.T) {
+	root := t.TempDir()
+	cfg := prodTestConfig(root, "host-a")
+	group := cfg.Hosts[0].Allocation.GroupID
+	demand := &fakeDemand{queued: []DemandItem{{GroupID: group, RepositoryNumericID: 101, WorkflowDefinitionID: 9001, WorkflowJobID: 7001}}}
+	writer := &fakeLaneWriter{charges: map[string]string{}, reserved: map[string]admission.DirLaneReservation{}, reserveErr: admission.ErrDirLaneCapacityHeld}
+	fx, err := NewProductionEffects(cfg, writer, demand, (&fakeAllocator{}).run, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewProvisioner(filepath.Join(root, "journal"), fx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		report, err := p.DriveDemand(t.Context(), cfg, demand)
+		if err != nil || report.Holds["host-a"] != "capacity_in_flight" {
+			t.Fatalf("contention %d: %+v %v", i, report, err)
+		}
+	}
+	writer.reserveErr = nil
+	report, err := p.DriveDemand(t.Context(), cfg, demand)
+	if err != nil || report.Ready == nil {
+		t.Fatalf("headroom recovered: %+v %v", report, err)
 	}
 }

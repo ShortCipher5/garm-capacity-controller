@@ -762,7 +762,12 @@ td {
 .host-filter { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; }
 .host-filter select { max-width: 100%; }
 
-.usage-panel, .runner-disk-health-panel { border-top: 1px solid #2a2f3d; margin-top: 13px; padding-top: 13px; }
+.usage-panel, .runner-disk-health-panel, .server-runner-states { border-top: 1px solid #2a2f3d; margin-top: 13px; padding-top: 13px; }
+.usage-history-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+.usage-history-controls input[type="date"] { padding: 5px 8px; max-width: 100%; }
+.server-runner-counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(90px, 1fr)); gap: 10px; margin: 8px 0; }
+.server-runner-counts dt { color: #aab3c6; font-size: 12px; }
+.server-runner-counts dd { margin: 3px 0 0; font-variant-numeric: tabular-nums; }
 .usage-panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 9px; }
 .usage-panel-heading h3 { font-size: 12px; color: #aab3c6; }
 .usage-panel-heading select { background: #11151d; color: #e4eaf5; border: 1px solid #3c4454; border-radius: 6px; padding: 5px 8px; font-size: 11px; max-width: 60%; }
@@ -792,6 +797,11 @@ td {
 #lifecycle .table-wrap { max-width: 100%; }
 
 /* Read-only CI timing; no change to shared table navigation or form controls. */
+.ci-health-filter { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr)); gap: .75rem; margin: 1rem 0; min-width: 0; }
+.ci-health-filter label { display: grid; gap: .25rem; min-width: 0; }
+.ci-health-filter select, .ci-health-filter input { max-width: 100%; min-width: 0; }
+.ci-health-filter button { justify-self: start; align-self: end; }
+.ci-health-filter p { grid-column: 1 / -1; margin: 0; }
 .ci-health-attempt { border-top: 1px solid #cbd5e1; padding: .65rem 0; }
 .ci-health-attempt > summary, .ci-health-jobs summary { cursor: pointer; }
 .ci-health-facts { display: flex; flex-wrap: wrap; gap: .55rem 1.35rem; }
@@ -803,3 +813,21 @@ td {
 .ci-health-row-head { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
 .ci-health-workflow-key span { display: block; overflow-wrap: anywhere; }
 .ci-health-timing tr[data-ci-step-row]:focus { outline: 2px solid currentColor; outline-offset: -2px; }
+
+.sidebar { overflow-y: auto; }
+.sidebar nav { margin-top: 24px; }
+.fleet-attention, .setup-guide { margin: 16px 0; }
+.fleet-attention a, .setup-guide a { text-decoration: underline; text-underline-offset: .18em; }
+.fleet-attention details { margin-top: 12px; }
+.fleet-attention details label { display: flex; gap: 8px; align-items: center; margin: 6px 0; }
+.fleet-attention summary { cursor: pointer; }
+@media (max-width: 760px) {
+  .sidebar nav { display: flex; overflow-x: auto; gap: 4px; margin-top: 8px; }
+  .sidebar nav .nav { display: block; white-space: nowrap; padding: 8px; }
+}
+.fleet-summary { margin: 16px 0; }
+.fleet-summary dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px,1fr)); gap: 16px; margin: 0 0 10px; }
+.fleet-summary dt { color: #aeb6c8; }
+.fleet-summary dd { font-size: 20px; font-weight: 600; margin: 0; }
+.fleet-summary details { margin-top: 12px; }
+.fleet-summary code { overflow-wrap: anywhere; }

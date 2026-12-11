@@ -204,6 +204,71 @@ function pressureHistoryChange(data) {
   return deltas.length ? "Change since previous receipt: " + deltas.join("; ") + "." : none;
 }
 
+function observationChart(title, points, fixedMaximum) {
+  const available = points.filter(point => Number.isFinite(point.at) && Number.isFinite(point.value) && point.value >= 0);
+  if (!available.length) return textNode("p", `${title}: unavailable for this window.`);
+  const first = Math.min(...available.map(point => point.at));
+  const last = Math.max(...available.map(point => point.at));
+  const figure = document.createElement("figure");
+  figure.append(textNode("figcaption", `${title} · ${available.length} ${available.length === 1 ? "sample" : "samples"}`));
+  const svgNode = (tag, attrs) => {
+    const element = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [key, value] of Object.entries(attrs)) element.setAttribute(key, value);
+    return element;
+  };
+  const svg = svgNode("svg", { viewBox: "0 0 600 124", width: "100%", height: "124", role: "img", "aria-label": title });
+  const x = at => first === last ? 320 : 65 + 518 * (at - first) / (last - first);
+  const y = (v, max) => 98 - 85 * v / max;
+  const maximum = fixedMaximum ?? Math.max(1, ...available.map(point => point.value));
+  const label = (text, x, y) => {
+    const node = svgNode("text", { x, y, "font-size": "11", fill: "currentColor" });
+    node.textContent = text;
+    svg.append(node);
+  };
+  for (const step of [0, 0.5, 1]) {
+    const mark = y(maximum * step, maximum);
+    svg.append(svgNode("line", { x1: 65, x2: 583, y1: mark, y2: mark, stroke: "currentColor", opacity: "0.25" }));
+    label((maximum * step).toLocaleString(undefined, { maximumFractionDigits: 1 }), 5, mark + 3);
+  }
+  for (const point of available) {
+    const dot = svgNode("circle", { cx: x(point.at), cy: y(point.value, maximum), r: "2.8", fill: "currentColor" });
+    const annotation = svgNode("title", {});
+    annotation.textContent = `${new Date(point.at).toISOString()} · ${point.value.toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+    dot.append(annotation);
+    svg.append(dot);
+  }
+  const formattedTime = at => new Date(at).toISOString().slice(11, 19) + " UTC";
+  label(formattedTime(first), 65, 117);
+  if (first !== last) label(formattedTime(last), 510, 117);
+  figure.append(svg);
+  return figure;
+}
+
+function headroomHistory(source, snapshotAt) {
+  if (!Array.isArray(source) || !source.length || source.length > 120 || !Number.isFinite(snapshotAt)) return null;
+  const bounded = source.filter(sample => {
+    const at = Date.parse(sample?.observed_at);
+    return Number.isFinite(at) && at <= snapshotAt && at >= snapshotAt - 3600000;
+  });
+  if (!bounded.length) return null;
+  const details = document.createElement("details");
+  details.append(textNode("summary", "Whole-server history · last hour"));
+  const nonnegativeNumber = n => Number.isSafeInteger(n) && n >= 0;
+  const ratio = (available, total) => nonnegativeNumber(available) && nonnegativeNumber(total) && total > 0 && available <= total
+    ? 100 * (total - available) / total : null;
+  const charts = [
+    ["CPU non-idle incl. wait and steal (%)", s => nonnegativeNumber(s.cpu_idle_basis_points) && s.cpu_idle_basis_points <= 10000 ? (10000 - s.cpu_idle_basis_points) / 100 : null, 100],
+    ["Memory outside MemAvailable (%)", s => ratio(s.available_ram_mib, s.ram_mib), 100],
+    ["Available memory (GiB)", s => nonnegativeNumber(s.available_ram_mib) ? s.available_ram_mib / 1024 : null],
+    ["Available root filesystem space (GiB)", s => nonnegativeNumber(s.root_available_mib) ? s.root_available_mib / 1024 : null],
+  ];
+  for (const [title, metric, max] of charts) {
+    const points = bounded.map(sample => ({ at: Date.parse(sample.observed_at), value: metric(sample) }));
+    details.append(observationChart(title, points, max));
+  }
+  return details;
+}
+
 function renderPressureHistoryControl(observed, token, generation) {
   if (observed.host_pressure_history?.version !== 1) return;
   const labels = new Set();
@@ -286,6 +351,12 @@ function renderPressureHistoryControl(observed, token, generation) {
       }
       table.append(textNode("caption", "Recorded host pressure: " + host), thead, tbody);
       results.replaceChildren(textNode("p", pressureHistoryChange(data)), table);
+      for (const [key, title, divisor] of historyFields) {
+        const points = data.points.map(point => ({
+          at: Date.parse(point.observedAt), value: point[key].available ? point[key].value / divisor : null,
+        }));
+        results.append(observationChart(title, points));
+      }
       results.hidden = false;
       status.textContent = "Recorded readings loaded.";
     } catch {
@@ -417,6 +488,8 @@ byID("refresh").addEventListener("click", async () => {
         measurementTimers.push(setTimeout(expire, remaining));
       }
       byID("headroom").append(paragraph);
+      const history = headroomHistory(row.history, Date.parse(observed.observed_at));
+      if (history) byID("headroom").append(history);
     }
     if (!observed.whole_hosts?.length) byID("headroom").append(textNode("p", "No whole-server source configured."));
     const reported = observed.incus_reported_pools ?? [];

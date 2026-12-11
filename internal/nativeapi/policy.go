@@ -111,6 +111,16 @@ func newPolicy(spec PolicySpec, dir bool) (Policy, error) {
 	sum := sha256.Sum256(raw)
 	return Policy{spec: copy, digest: hex.EncodeToString(sum[:])}, nil
 }
+
+// GuardedDirGeneration retains the approved runner policy when a host rotates
+// its private Incus domain. The writer verifies the resulting digest against
+// the independently observed new owner epoch.
+func (p Policy) GuardedDirGeneration(domain string) (Policy, error) {
+	spec := p.spec
+	spec.DomainID = domain
+	return NewGuardedDirPolicy(spec)
+}
+
 func (p Policy) Digest() string     { return p.digest }
 func (p Policy) DomainID() string   { return p.spec.DomainID }
 func (p Policy) Controller() string { return p.spec.Controller }

@@ -11,7 +11,7 @@ test("native timing shows only verified evidence and explicitly guarded navigati
   const cacheDir = await mkdtemp(join(tmpdir(), "garm-ci-health-render-"));
   let server;
   try {
-    server = await createServer({cacheDir, server: {middlewareMode: true, hmr: false}, appType: "custom"});
+    server = await createServer({cacheDir, optimizeDeps: {noDiscovery: true, include: []}, server: {middlewareMode: true, hmr: false, ws: false}, appType: "custom"});
     const {CIHealthPanel, CIHealthTiming} = await server.ssrLoadModule("/src/ci-health.jsx");
     const {Dashboard} = await server.ssrLoadModule("/src/main.jsx");
     const read = () => { assert.fail("render must not probe the optional route"); };

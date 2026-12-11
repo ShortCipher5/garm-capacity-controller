@@ -25,3 +25,13 @@ test('allocation cards show disk and avoid false overbudget or availability for 
  const server=await createServer({server:{middlewareMode:true,hmr:false},appType:'custom'});
  try{const {Usage}=await server.ssrLoadModule('/src/usage-bars.jsx');for(const metric of [false,true]){const html=renderToStaticMarkup(React.createElement(Usage,{allocation:{allocated:budget,budget:{...budget,disk_mib:0}},metric}));assert.match(html,/Disk allocation/);assert.match(html,/No disk ceiling configured/);assert.doesNotMatch(html,/over budget|Over declared/);}}finally{await server.close();}
 });
+
+test("reserved headroom produces explicit ceilings and cannot accidentally remove the disk limit", async () => {
+ const {budgetFromHeadroom} = await import("./budget-review.js");
+ const form = new Map([["cpu_millis","1000"],["ram_mib","2048"],["disk_mib","8192"],["runners","3"]]);
+ const detected = {cpu_millis:8000,ram_mib:16384,disk_mib:65536};
+ assert.deepEqual(budgetFromHeadroom(form,detected), {cpu_millis:7000,ram_mib:14336,disk_mib:57344,runners:3});
+ assert.throws(()=>budgetFromHeadroom(form,{...detected,ram_mib:undefined}),/complete server discovery/);
+ form.set("disk_mib","65536");
+ assert.throws(()=>budgetFromHeadroom(form,detected),/positive disk ceiling/);
+});

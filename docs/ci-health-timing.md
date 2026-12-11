@@ -86,8 +86,11 @@ the source observation, not at dashboard render time.
 The active job summary groups jobs in the validated snapshot by their own
 recorded status. It shows up to twelve queued and twelve running jobs in
 identity order, not by wait or runtime. Additional observed jobs remain in
-the attempt details. The current GitHub reader cannot establish a queue
-arrival or prior queue sighting, so queued wait is unknown.
+the attempt details. A first queued sighting has unknown wait. Consecutive positive reads of
+the same source, repository, workflow, attempt and job can establish a lower
+bound from the earliest such queued sighting to a later observation or
+reported start. The worker discards witnesses after an omitted job, a changed
+reader, contradictory execution endpoints or restart.
 
 For running or completed jobs, **Job creation to start** is shown separately
 when GitHub reports valid creation and start timestamps for the same exact
@@ -231,7 +234,7 @@ the initial failure's last-observed window; the success can be observed in
 either selected window. An unobserved retry or out-of-window observation
 does not establish the eventual run outcome. The reader does not backfill
 missed attempts for this count. Failure share uses recorded successes and
-failures only. Mean and p95 use actual completed durations with both
+failures only. Mean, nearest-rank p50 and p95 use actual completed durations with both
 endpoints; job and step observations are pooled, not compared by guessed
 definition. Workflow wall duration remains unavailable without an exact
 attempt end. The retained subset is not complete upstream history. No verified
@@ -312,3 +315,39 @@ to `main`, it uploads only this synthetic report for one day. Its job summary
 records the raw XML digest separately from the uploaded archive digest and
 artifact ID. This verifies the hosted synthetic export and upload path, not
 downloaded bytes, production report ingestion or exact producer identity.
+
+## Finding a job in the operator console
+
+Load the timing snapshot in **CI Health**. Select a repository and workflow
+to narrow the active jobs, attempts and weekly results. Date filters use
+UTC observation dates. Server and runner-size filters use the recorded
+execution placement. A runner label by itself supplies no placement.
+
+The reviewed history publisher includes the latest observation of each of up
+to 12 completed attempts and up to 64 of their jobs per workflow from its two
+seven-day windows. The console displays the cap when reached. Job detail,
+the two weekly aggregates and the resource sidecar have separate coverage.
+Where GitHub.com links are supported, an owner-authenticated handle rechecks
+the current workflow permission before opening a retained job or numbered
+attempt. Failure of that permission withdraws the destination.
+
+On the fleet listener, a guarded-directory writer with an enrolled
+`guarded_dir_jobs` reader can display up to 64 recently recorded assignments
+per positively observed workflow and 128 across the visible selection, from
+the last 30 days. The read-only worker polls batches of up to four enrolled repositories every four minutes. Larger enrollments rotate across polls with the same per-cycle request budget. These rows use the original stock runner registration,
+retained START, execution plan and exact GitHub job sighting. A recorded
+assignment can outlive the runner. It retains its last observed phase.
+The size name and revision appear only when the original consumed grant and
+immutable broker profile agree. CPU, RAM and disk reservations come from
+the executed plan. The directory collector supplies no per-job measurement.
+
+The qualified native counter path can separately display measured CPU and
+RAM, the enrolled server, numeric runner registration and immutable broker
+size revision. Older sidecar records lack this placement. Back up the
+quiesced history and sidecar before upgrading. A binary that predates the
+placement field can refuse newly written sidecar records. Roll back with
+matching reviewed data or disable optional usage collection.
+
+Sizing requires an independently reviewed comparable cohort, including
+outcome, resource coverage and risk evidence. The guarded-directory job
+records and basic timing history alone cannot supply one.

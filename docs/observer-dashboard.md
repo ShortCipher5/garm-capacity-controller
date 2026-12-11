@@ -65,6 +65,11 @@ checks the option; the existing manual load still works.
   command takes no input and requires no elevated privileges. CPU idle is sampled over a real interval and excludes I/O wait
   and steal. RAM uses MemAvailable, and disk counts cover the OS filesystem at
   `/` only.
+  For these static targets, expand **Whole-server history** to chart measured
+  CPU non-idle time, available memory and root filesystem capacity. The
+  observer holds up to 120 samples per target for one hour in memory. The chart
+  preserves samples during an outage and presents them as history. Enrollment
+  based pressure history uses its own reviewed retention and authorization.
 - `incus_reported_pools` maps display IDs to a fixed pool, literal-IP HTTPS
   endpoint, pinned server key and an operator-supplied read-only client TLS
   credential. Use a distinct certificate authorized only to read server

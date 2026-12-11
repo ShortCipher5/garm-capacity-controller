@@ -17,10 +17,12 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/laneprovision"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/remotedisktelemetry"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )
 
@@ -44,7 +46,7 @@ func renderForTest(t *testing.T) (string, *renderer) {
 		templates:  templates,
 		hostA:      "disposable-host-a",
 		hostB:      "disposable-host-b",
-		controller: "garm-disposable-controller",
+		controller: uuidFrom("disposable-controller"),
 		groupUUID:  uuidFrom("shared-group"),
 	}
 	r.render()
@@ -362,6 +364,41 @@ func TestRenderedLaneProvisionerConfigCarriesGarmDemandAndGitHubLookup(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
+	var writer struct {
+		Pins  []string `json:"dir_lane_provisioners"`
+		Hosts []struct {
+			TemplateOnly bool `json:"lane_template_only"`
+			Route        struct {
+				Allocation nativeidentity.DirAllocation `json:"allocation"`
+			} `json:"route"`
+		} `json:"guarded_dir"`
+	}
+	writerRaw, err := os.ReadFile(filepath.Join(base, "tier1-writer-lanes.json"))
+	if err != nil || json.Unmarshal(writerRaw, &writer) != nil || len(writer.Pins) != 2 || len(writer.Hosts) != 2 {
+		t.Fatal("invalid unattended writer configuration")
+	}
+	for i, h := range writer.Hosts {
+		if !h.TemplateOnly || h.Route.Allocation.ID != "" || h.Route.Allocation.RequestKey != "" {
+			t.Fatal("replacement already staged")
+		}
+		raw, err := os.ReadFile(filepath.Join(base, "hosts", h.Route.Allocation.Host, "lane-provisioner.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg struct {
+			Lane   laneprovision.ProductionConfig `json:"lane"`
+			Writer struct {
+				TLS securefiles.TLSFiles `json:"tls"`
+			} `json:"writer"`
+		}
+		if err := json.Unmarshal(raw, &cfg); err != nil || cfg.Lane.Validate() != nil || len(cfg.Lane.Hosts) != 1 {
+			t.Fatalf("invalid host-local provisioning config: %s", h.Route.Allocation.Host)
+		}
+		trust, err := securefiles.LoadTLS(cfg.Writer.TLS)
+		if err != nil || tier1writer.LeafFingerprint(trust.Certificates[0].Leaf) != writer.Pins[i] {
+			t.Fatalf("writer does not pin host %s", h.Route.Allocation.Host)
+		}
+	}
 	var doc struct {
 		Enable bool `json:"enable_lane_provisioner"`
 		Demand *struct {
@@ -381,9 +418,9 @@ func TestRenderedLaneProvisionerConfigCarriesGarmDemandAndGitHubLookup(t *testin
 			AllowedRepositories map[string][]int64 `json:"allowed_repositories"`
 			RepositoryIDs       map[string]string  `json:"repository_ids"`
 			Hosts               []struct {
-				Host            string `json:"host"`
-				OnboardedMarker string `json:"onboarded_marker"`
-				Allocation      struct {
+				Host             string `json:"host"`
+				OnboardingConfig string `json:"onboarding_config"`
+				Allocation       struct {
 					GroupID string `json:"group_id"`
 					Host    string `json:"host"`
 				} `json:"allocation"`
@@ -411,7 +448,7 @@ func TestRenderedLaneProvisionerConfigCarriesGarmDemandAndGitHubLookup(t *testin
 		}
 	}
 	for _, h := range doc.Lane.Hosts {
-		if h.Allocation.GroupID != doc.Demand.GroupID || h.Allocation.Host != h.Host || h.OnboardedMarker == "" {
+		if h.Allocation.GroupID != doc.Demand.GroupID || h.Allocation.Host != h.Host || h.OnboardingConfig == "" {
 			t.Fatalf("host wiring mismatch: %+v", h)
 		}
 	}

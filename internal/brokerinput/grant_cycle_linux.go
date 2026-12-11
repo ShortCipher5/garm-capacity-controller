@@ -267,7 +267,7 @@ const cycleRetirementLimit = 64
 func cycleRetirementCandidates(grants []admission.BrokerGrant, now time.Time) []admission.BrokerGrant {
 	candidates := make([]admission.BrokerGrant, 0, cycleRetirementLimit)
 	for _, g := range grants {
-		if g.State == "unused" && !g.PendingDirCreate && !g.Spec.ExpiresAt.IsZero() && (g.Superseded() || !g.Spec.ExpiresAt.After(now)) {
+		if g.State == "unused" && !g.StagedDirStorage && !g.PendingDirCreate && !g.Spec.ExpiresAt.IsZero() && (g.Superseded() || !g.Spec.ExpiresAt.After(now)) {
 			candidates = append(candidates, g)
 			if len(candidates) == cycleRetirementLimit {
 				break

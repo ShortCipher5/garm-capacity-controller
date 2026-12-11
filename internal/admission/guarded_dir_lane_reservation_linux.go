@@ -9,6 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 )
 
 // ErrDirLaneCapacityHeld reports that another lane already holds the shared
@@ -38,31 +41,13 @@ type DirLaneReservation struct {
 }
 
 func (r DirLaneReservation) Valid() bool {
-	return nonZeroDigest(r.LaneID) && r.Controller != "" && validLaneGroupID(r.GroupID) && r.Host != "" &&
-		r.Epoch >= 1 && r.RepositoryNumericID > 0 && r.WorkflowDefinitionID > 0 && r.WorkflowJobID > 0
-}
-
-// validLaneGroupID accepts the canonical 36-char lowercase UUID form used
-// for group identifiers across the ledger.
-func validLaneGroupID(s string) bool {
-	if len(s) != 36 {
-		return false
-	}
-	for i, c := range s {
-		if i == 8 || i == 13 || i == 18 || i == 23 {
-			if c != '-' {
-				return false
-			}
-		} else if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return false
-		}
-	}
-	return true
+	return nonZeroDigest(r.LaneID) && r.Controller != "" && routeUUID(r.GroupID) && r.Host != "" &&
+		routeUUID(r.Pool) && nonZeroDigest(r.RequestKey) && r.Epoch >= 1 && r.RepositoryNumericID > 0 && r.WorkflowDefinitionID > 0 && r.WorkflowJobID > 0
 }
 
 func (r DirLaneReservation) sameWork(other DirLaneReservation) bool {
 	return r.Controller == other.Controller && r.GroupID == other.GroupID && r.Host == other.Host &&
-		r.Epoch == other.Epoch && r.RepositoryNumericID == other.RepositoryNumericID &&
+		r.Pool == other.Pool && r.RequestKey == other.RequestKey && r.Epoch == other.Epoch && r.RepositoryNumericID == other.RepositoryNumericID &&
 		r.WorkflowDefinitionID == other.WorkflowDefinitionID && r.WorkflowJobID == other.WorkflowJobID
 }
 
@@ -79,10 +64,16 @@ const dirLaneReservationTable = `CREATE TABLE guarded_dir_lane_reservations (
  recorded_seq INTEGER NOT NULL
 ) STRICT`
 
-// One ACTIVE reservation per group: the partial unique index makes the
-// winner-take-all claim atomic inside the same BEGIN IMMEDIATE transaction
-// that records it, against the same ledger that placement charges.
-const dirLaneReservationIndex = `CREATE UNIQUE INDEX dir_lane_one_active_per_group ON guarded_dir_lane_reservations(group_id) WHERE state='reserved'`
+// Previous releases serialized an entire group of hosts. Retain the exact DDL so its replacement can be verified during upgrade.
+const legacyDirLaneGroupIndex = `CREATE UNIQUE INDEX dir_lane_one_active_per_group ON guarded_dir_lane_reservations(group_id) WHERE state='reserved'`
+
+const dirLaneHostIndex = `CREATE UNIQUE INDEX dir_lane_one_live_per_host ON guarded_dir_lane_reservations(host) WHERE state IN ('reserved','consumed')`
+
+const dirLaneResourceTable = `CREATE TABLE guarded_dir_lane_resources (
+ lane_id TEXT PRIMARY KEY NOT NULL REFERENCES guarded_dir_lane_reservations(lane_id),
+ cpu INTEGER NOT NULL CHECK(cpu>0), ram INTEGER NOT NULL CHECK(ram>0),
+ disk INTEGER NOT NULL CHECK(disk>0), runners INTEGER NOT NULL CHECK(runners=1)
+) STRICT`
 
 func initDirLaneReservations(tx *sql.Tx) error {
 	var count int
@@ -99,11 +90,32 @@ func initDirLaneReservations(tx *sql.Tx) error {
 			return ErrGuardedDirLifecycle
 		}
 	}
-	// Partial unique indexes are recorded with NULL sql in sqlite_schema, so
-	// the index is created idempotently instead of exact-verified. It is what
-	// makes the winner-take-all claim atomic in one transaction.
-	_, err := tx.Exec("CREATE UNIQUE INDEX IF NOT EXISTS dir_lane_one_active_per_group ON guarded_dir_lane_reservations(group_id) WHERE state='reserved'")
-	return err
+	var ddl string
+	err := tx.QueryRow("SELECT sql FROM sqlite_schema WHERE name='dir_lane_one_active_per_group'").Scan(&ddl)
+	switch {
+	case err == nil:
+		if ddl != legacyDirLaneGroupIndex {
+			return ErrGuardedDirLifecycle
+		}
+		if _, err := tx.Exec("DROP INDEX dir_lane_one_active_per_group"); err != nil {
+			return err
+		}
+	case !errors.Is(err, sql.ErrNoRows):
+		return err
+	}
+	if _, err = tx.Exec(strings.Replace(dirLaneHostIndex, "CREATE UNIQUE INDEX", "CREATE UNIQUE INDEX IF NOT EXISTS", 1)); err != nil {
+		return err
+	}
+	if tx.QueryRow("SELECT sql FROM sqlite_schema WHERE name='dir_lane_one_live_per_host'").Scan(&ddl) != nil || ddl != dirLaneHostIndex {
+		return ErrGuardedDirLifecycle
+	}
+	if _, err := tx.Exec(strings.Replace(dirLaneResourceTable, "CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1)); err != nil {
+		return err
+	}
+	if tx.QueryRow("SELECT sql FROM sqlite_schema WHERE name='guarded_dir_lane_resources'").Scan(&ddl) != nil || ddl != dirLaneResourceTable {
+		return ErrGuardedDirLifecycle
+	}
+	return nil
 }
 
 func scanDirLaneReservation(row interface{ Scan(...any) error }) (DirLaneReservation, error) {
@@ -118,8 +130,8 @@ const dirLaneReservationCols = "lane_id, controller, group_id, host, epoch, repo
 // ReserveDirLane atomically claims the shared group slot for one lane. A
 // retry by the same lane with the same epoch and admitted work recovers the
 // original reservation (lost acknowledgement); the same lane id bound to
-// different work is a stale-ownership conflict; a second lane for the group
-// is refused by the unique index in the same transaction.
+// different work is a stale-ownership conflict. An independent host may stage
+// another eligible job only when its full profile fits all shared budgets.
 func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelope, in DirLaneReservation) (DirLaneReservation, bool, int64, error) {
 	var out DirLaneReservation
 	if env.Role != Tier1RoleOwner || !in.Valid() {
@@ -127,6 +139,9 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 	}
 	env.OpKind = "reserve_guarded_dir_lane"
 	raw, replay, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error) {
+		if !laneOwnerAuthorized(act, in.Host, env.CallerFingerprint) || in.Controller != act.Spec.ControllerID {
+			return nil, ErrGuardedDirLifecycle
+		}
 		if err := initDirLaneReservations(tx); err != nil {
 			return nil, fmt.Errorf("lane reserve init: %w", err)
 		}
@@ -140,15 +155,26 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 		case !errors.Is(err, sql.ErrNoRows):
 			return nil, fmt.Errorf("lane reserve scan: %w", err)
 		}
-		if _, err := tx.Exec("INSERT INTO guarded_dir_lane_reservations ("+dirLaneReservationCols+") VALUES(?,?,?,?,?,?,?,?,?,?,'reserved',?,0)",
+		var size Resources
+		if err := checkDirLaneCapacity(tx, act, auth, env.CallerFingerprint, in, s.now(), &size); err != nil {
+			return nil, err
+		}
+		seq, err := nativeAuditSequence(tx, "guarded_dir_lane_reserved", in.LaneID, s.now())
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec("INSERT INTO guarded_dir_lane_reservations ("+dirLaneReservationCols+") VALUES(?,?,?,?,?,?,?,?,?,?,'reserved',?,?)",
 			in.LaneID, in.Controller, in.GroupID, in.Host, in.Epoch, in.RepositoryNumericID,
-			in.WorkflowDefinitionID, in.WorkflowJobID, in.Pool, in.RequestKey, auth.Generation); err != nil {
+			in.WorkflowDefinitionID, in.WorkflowJobID, in.Pool, in.RequestKey, auth.Generation, seq); err != nil {
 			if strings.Contains(err.Error(), "UNIQUE constraint failed") {
 				return nil, ErrDirLaneCapacityHeld
 			}
 			return nil, err
 		}
-		in.State, in.Generation = "reserved", auth.Generation
+		if _, err := tx.Exec("INSERT INTO guarded_dir_lane_resources VALUES(?,?,?,?,?)", in.LaneID, size.CPU, size.RAM, size.Disk, size.Runners); err != nil {
+			return nil, err
+		}
+		in.State, in.Generation, in.Sequence = "reserved", auth.Generation, seq
 		return json.Marshal(in)
 	})
 	if err != nil {
@@ -160,11 +186,8 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 	return out, replay, seq, nil
 }
 
-// ReleaseDirLane frees the shared group slot. Only the owning lane id can
-// release its reservation; a reservation already transferred to a placement
-// charge (or released) never frees capacity through this path, so ambiguous
-// retirement cannot free the slot. Releasing a nonexistent lane is an
-// idempotent success (lost acknowledgement on release).
+// ReleaseDirLane acknowledges the exact retirement for journal sealing. Only the
+// physical release transaction can change a consumed lane to released.
 func (s *SQLiteStore) ReleaseDirLane(ctx context.Context, env Tier1WriterEnvelope, laneID string) (bool, int64, error) {
 	if env.Role != Tier1RoleOwner || !nonZeroDigest(laneID) {
 		return false, 0, ErrGuardedDirLifecycle
@@ -175,17 +198,8 @@ func (s *SQLiteStore) ReleaseDirLane(ctx context.Context, env Tier1WriterEnvelop
 			return nil, err
 		}
 		row, err := scanDirLaneReservation(tx.QueryRow("SELECT "+dirLaneReservationCols+" FROM guarded_dir_lane_reservations WHERE lane_id=?", laneID))
-		if errors.Is(err, sql.ErrNoRows) {
-			return json.Marshal(struct{}{})
-		}
-		if err != nil {
-			return nil, err
-		}
-		if row.State != "reserved" {
+		if err != nil || row.State != "released" || !laneOwnerAuthorized(act, row.Host, env.CallerFingerprint) {
 			return nil, ErrGuardedDirLifecycle
-		}
-		if _, err := tx.Exec("UPDATE guarded_dir_lane_reservations SET state='released' WHERE lane_id=?", laneID); err != nil {
-			return nil, err
 		}
 		return json.Marshal(struct{}{})
 	})
@@ -196,42 +210,234 @@ func (s *SQLiteStore) ReleaseDirLane(ctx context.Context, env Tier1WriterEnvelop
 // reservation to the placement charge in the SAME transaction that issues
 // the grant, so the group slot is occupied exactly once across reserve,
 // transfer and release. It no-ops when the table does not exist yet.
-func consumeDirLaneReservation(tx *sql.Tx, groupID, host string) error {
-	var count int
-	if err := tx.QueryRow("SELECT count(*) FROM main.sqlite_schema WHERE name='guarded_dir_lane_reservations'").Scan(&count); err != nil || count == 0 {
+func laneOwnerAuthorized(act Tier1ActivationRecord, host, peer string) bool {
+	for _, owner := range act.Spec.Owners {
+		if owner.Host == host && owner.OwnerClientLeaf == peer {
+			return true
+		}
+	}
+	return false
+}
+
+func checkDirLaneCapacity(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState, peer string, r DirLaneReservation, now time.Time, size *Resources) error {
+	if auth.GrantsPaused || auth.Status != "active" || r.Controller != act.Spec.ControllerID || !laneOwnerAuthorized(act, r.Host, peer) {
+		return ErrGuardedDirLifecycle
+	}
+	var scope Tier1ScopePin
+	for _, candidate := range act.Spec.Scopes {
+		if candidate.Host == r.Host && candidate.GroupID == r.GroupID && candidate.PoolID == r.Pool && candidate.StorageBackend == nativeidentity.DirStorageBackend {
+			scope = candidate
+			break
+		}
+	}
+	config, ready, _, _, err := sqliteMetadata(tx)
+	if scope.Host == "" || err != nil || !ready || !sqliteObservationsFresh(config, now) {
+		return ErrGuardedDirLifecycle
+	}
+	reserved, err := sqliteReservations(tx)
+	if err != nil {
+		return err
+	}
+	inventory, err := sqliteInventory(tx)
+	if err != nil {
+		return err
+	}
+	released, err := sqliteReleasedKeys(tx)
+	if err != nil {
+		return err
+	}
+	allocated, err := sqliteAllocationsWithGrants(tx, config, reserved, inventory, released)
+	if err != nil {
+		return err
+	}
+	policy, err := sqliteBrokerPolicy(tx)
+	if err != nil {
+		return err
+	}
+	shared, err := readSharedAdmission(tx, policy, allocated)
+	if err != nil || !shared.matchesTier1Scope(scope) {
+		return ErrGuardedDirLifecycle
+	}
+	bindings, err := sqliteHostBindings(tx, config)
+	if err != nil {
+		return err
+	}
+	p := shared.profiles[r.Pool]
+	g := BrokerGrantSpec{Authority: scope.Authority, Host: r.Host, HostBindingSequence: bindings[r.Host].Sequence, Resources: p.Resources, Execution: p.Execution, ExpiresAt: now.Add(time.Minute)}
+	if !shared.permitsHost(r.Pool, r.Host, g.HostBindingSequence, config) || !brokerGrantPlacementFits(g, config, bindings, allocated, now) ||
+		!shared.permitsGroup(r.Pool, r.Host, allocated, p.Resources) || !shared.permitsCharge(r.Pool, p.Resources, 1, allocated.Pools[r.Pool].Runners) {
+		return ErrDirLaneCapacityHeld
+	}
+	var duplicate bool
+	err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM guarded_dir_lane_reservations WHERE request_key=? OR (repository_numeric_id=? AND workflow_job_id=?))", r.RequestKey, r.RepositoryNumericID, r.WorkflowJobID).Scan(&duplicate)
+	if err != nil {
+		return err
+	}
+	if duplicate {
+		return ErrDirLaneCapacityHeld
+	}
+	*size = p.Resources
+	return nil
+}
+
+func dirLaneTableExists(tx *sql.Tx) (bool, error) {
+	var exists bool
+	err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='guarded_dir_lane_reservations' AND type='table')").Scan(&exists)
+	return exists, err
+}
+
+func consumeDirLaneReservation(tx *sql.Tx, a nativeidentity.DirAllocation, grantSize Resources) error {
+	exists, err := dirLaneTableExists(tx)
+	if err != nil || !exists {
+		return err
+	}
+	row, err := scanDirLaneReservation(tx.QueryRow("SELECT "+dirLaneReservationCols+" FROM guarded_dir_lane_reservations WHERE request_key=?", a.RequestKey))
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
-	_, err := tx.Exec("UPDATE guarded_dir_lane_reservations SET state='consumed' WHERE group_id=? AND host=? AND state='reserved'", groupID, host)
+	if err != nil {
+		return err
+	}
+	if row.State != "reserved" || row.GroupID != a.GroupID || row.Host != a.Host || row.Controller != a.Controller || row.Pool != a.GARMPoolID || row.RequestKey != a.RequestKey {
+		return ErrDirLaneCapacityHeld
+	}
+	var reservedSize Resources
+	if err := tx.QueryRow("SELECT cpu,ram,disk,runners FROM guarded_dir_lane_resources WHERE lane_id=?", row.LaneID).Scan(&reservedSize.CPU, &reservedSize.RAM, &reservedSize.Disk, &reservedSize.Runners); err != nil {
+		return err
+	}
+	if reservedSize != grantSize {
+		return ErrGuardedDirLifecycle
+	}
+	_, err = tx.Exec("UPDATE guarded_dir_lane_reservations SET state='consumed' WHERE lane_id=? AND state='reserved'", row.LaneID)
 	return err
 }
 
-// ReadDirLaneReservations returns the active lane reservations for one group
-// (reserved and consumed rows). Provisioners read it to classify holds; the
-// atomic claim always happens in ReserveDirLane.
+// LookupDirLaneReservation reads the writer-owned status of one exact staged allocation.
+// Only ActiveReleaseGuardedDir transitions consumed work to released.
+func (s *SQLiteStore) LookupDirLaneReservation(ctx context.Context, requestKey string) (DirLaneReservation, error) {
+	var row DirLaneReservation
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		exists, err := dirLaneTableExists(tx)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return sql.ErrNoRows
+		}
+		row, err = scanDirLaneReservation(tx.QueryRow("SELECT "+dirLaneReservationCols+" FROM guarded_dir_lane_reservations WHERE request_key=?", requestKey))
+		return err
+	})
+	return row, err
+}
+
+// ReadDirLaneReservations reads the complete ordered history for a group.
 func (s *SQLiteStore) ReadDirLaneReservations(ctx context.Context, groupID string) ([]DirLaneReservation, error) {
 	var out []DirLaneReservation
-	if s == nil || ctx == nil || ctx.Err() != nil || groupID == "" {
+	if s == nil || ctx == nil || !routeUUID(groupID) {
 		return nil, ErrGuardedDirLifecycle
 	}
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		exists, err := dirLaneTableExists(tx)
+		if err != nil || !exists {
+			return err
+		}
+		rows, err := tx.Query("SELECT "+dirLaneReservationCols+" FROM guarded_dir_lane_reservations WHERE group_id=? ORDER BY rowid", groupID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			r, err := scanDirLaneReservation(rows)
+			if err != nil {
+				return err
+			}
+			out = append(out, r)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// DirLaneForGrant resolves the exact committed batch on retry. A fresh proposal
+// may only select the matching live reservation on the allocator-selected host.
+func (s *SQLiteStore) DirLaneForGrant(ctx context.Context, batchID, host, pool string) (string, error) {
+	var key string
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		exists, err := dirLaneTableExists(tx)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return ErrGuardedDirLifecycle
+		}
+		var links bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='guarded_dir_grant_links' AND type='table')").Scan(&links); err != nil {
+			return err
+		}
+		if links {
+			err = tx.QueryRow(`SELECT r.request_key FROM guarded_dir_lane_reservations r JOIN guarded_dir_grant_links l ON l.request_key=r.request_key
+ JOIN broker_grants g ON g.grant_id=l.grant_id WHERE g.batch_id=? AND r.host=? AND r.pool=?`, batchID, host, pool).Scan(&key)
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		return tx.QueryRow("SELECT request_key FROM guarded_dir_lane_reservations WHERE state='reserved' AND host=? AND pool=?", host, pool).Scan(&key)
+	})
+	return key, err
+}
+
+// Reserved storage consumes its full immutable runner profile before any host effect.
+// Grant redemption changes the lane to consumed before accounting the grant in
+// the same transaction. A predecessor missing its charge data fails closed.
+func addReservedDirLaneCharges(tx *sql.Tx, a *Allocations) error {
+	exists, err := dirLaneTableExists(tx)
+	if err != nil || !exists {
+		return err
+	}
+	var pending bool
+	if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM guarded_dir_lane_reservations WHERE state='reserved')").Scan(&pending); err != nil || !pending {
+		return err
+	}
+	rows, err := tx.Query("SELECT r.host,r.pool,s.cpu,s.ram,s.disk,s.runners FROM guarded_dir_lane_reservations r LEFT JOIN guarded_dir_lane_resources s ON s.lane_id=r.lane_id WHERE r.state='reserved'")
 	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var host, pool string
+		var size Resources
+		if err := rows.Scan(&host, &pool, &size.CPU, &size.RAM, &size.Disk, &size.Runners); err != nil {
+			return err
+		}
+		if size.CPU <= 0 || size.RAM <= 0 || size.Disk <= 0 || size.Runners != 1 || !a.addPoolCharge(host, pool, size) {
+			return ErrGuardedDirLifecycle
+		}
+	}
+	return rows.Err()
+}
+
+func stagedDirGrants(tx *sql.Tx) (map[string]bool, error) {
+	exists, err := dirLaneTableExists(tx)
+	if err != nil || !exists {
 		return nil, err
 	}
-	defer tx.Rollback()
-	if err := initDirLaneReservations(tx); err != nil {
+	var links bool
+	if err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='guarded_dir_grant_links' AND type='table')").Scan(&links); err != nil || !links {
 		return nil, err
 	}
-	rows, err := tx.Query("SELECT "+dirLaneReservationCols+" FROM guarded_dir_lane_reservations WHERE group_id=? ORDER BY rowid", groupID)
+	rows, err := tx.Query(`SELECT g.grant_id FROM guarded_dir_lane_reservations r JOIN guarded_dir_grant_links l ON l.request_key=r.request_key
+ JOIN broker_grants g ON g.grant_id=l.grant_id WHERE r.state='consumed' AND g.state='unused'`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	staged := map[string]bool{}
 	for rows.Next() {
-		r, err := scanDirLaneReservation(rows)
-		if err != nil {
+		var id string
+		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
-		out = append(out, r)
+		staged[id] = true
 	}
-	return out, rows.Err()
+	return staged, rows.Err()
 }

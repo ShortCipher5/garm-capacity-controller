@@ -19,7 +19,7 @@ type BrokerPlanningCharge struct {
 // authoritative for grant CAS; charges are detached advisory planning input.
 // In particular, Ready proves only ledger freshness, not exclusive native access.
 func (s *SQLiteStore) ReadBrokerPlanningState(ctx context.Context) (BrokerGrantState, []BrokerPlanningCharge, error) {
-	state, err := s.ReadBrokerGrantState(ctx)
+	state, err := s.readBrokerGrantState(ctx, nil, true)
 	if err != nil {
 		return BrokerGrantState{}, nil, err
 	}
@@ -29,13 +29,11 @@ func (s *SQLiteStore) ReadBrokerPlanningState(ctx context.Context) (BrokerGrantS
 	}
 	// Compare the detached projection with the aggregate actually validated
 	// in the same SQLite transaction, including grant-origin/history checks.
-	total := Allocations{Hosts: map[string]Resources{}, Pools: map[string]Resources{}}
+	total := Allocations{HostPools: map[string]map[string]Resources{}, Hosts: map[string]Resources{}, Pools: map[string]Resources{}}
 	for _, c := range charges {
-		h, p := total.Hosts[c.Host], total.Pools[c.Pool]
-		if !accumulate(&total.Global, c.Resources) || !accumulate(&h, c.Resources) || !accumulate(&p, c.Resources) {
+		if !total.addPoolCharge(c.Host, c.Pool, c.Resources) {
 			return BrokerGrantState{}, nil, errors.New("planning charge overflow")
 		}
-		total.Hosts[c.Host], total.Pools[c.Pool] = h, p
 	}
 	if err := addDomainOverheads(&total, state.Config, state.DomainOverheads); err != nil {
 		return BrokerGrantState{}, nil, err
@@ -96,13 +94,11 @@ func brokerPlanningCharges(s BrokerGrantState) ([]BrokerPlanningCharge, error) {
 		// an unused grant; consumed grants are counted through reservations.
 		g := grant.Spec
 		charges = append(charges, BrokerPlanningCharge{"grant:" + grant.ID, g.Host, g.Authority.PoolID, g.Resources})
-		h, p := expected.Hosts[g.Host], expected.Pools[g.Authority.PoolID]
-		if !accumulate(&expected.Global, g.Resources) || !accumulate(&h, g.Resources) || !accumulate(&p, g.Resources) {
+		if !expected.addPoolCharge(g.Host, g.Authority.PoolID, g.Resources) {
 			return nil, errors.New("planning grant overflow")
 		}
-		expected.Hosts[g.Host], expected.Pools[g.Authority.PoolID] = h, p
 	}
-	actual := Allocations{Hosts: map[string]Resources{}, Pools: map[string]Resources{}}
+	actual := Allocations{HostPools: map[string]map[string]Resources{}, Hosts: map[string]Resources{}, Pools: map[string]Resources{}}
 	seen := map[string]bool{}
 	for _, charge := range charges {
 		if seen[charge.ID] {
@@ -115,11 +111,9 @@ func brokerPlanningCharges(s BrokerGrantState) ([]BrokerPlanningCharge, error) {
 		if _, ok := s.Config.Pools[charge.Pool]; !ok {
 			return nil, errors.New("planning charge pool unavailable")
 		}
-		h, p := actual.Hosts[charge.Host], actual.Pools[charge.Pool]
-		if !accumulate(&actual.Global, charge.Resources) || !accumulate(&h, charge.Resources) || !accumulate(&p, charge.Resources) {
+		if !actual.addPoolCharge(charge.Host, charge.Pool, charge.Resources) {
 			return nil, errors.New("planning charge overflow")
 		}
-		actual.Hosts[charge.Host], actual.Pools[charge.Pool] = h, p
 	}
 	if err := addDomainOverheads(&expected, s.Config, s.DomainOverheads); err != nil {
 		return nil, err

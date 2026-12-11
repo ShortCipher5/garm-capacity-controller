@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"math/big"
+	"slices"
 	"sort"
 	"time"
 )
@@ -22,17 +23,20 @@ type Host struct {
 }
 type Repository struct {
 	// Weight zero defaults to equal weight (one). MaxRunners zero stops new work.
+	Priority   uint32 `json:",omitempty"`
 	Weight     uint32
 	MaxRunners int64
 }
 type Pool struct {
 	// Budget is an optional additional pool resource ceiling. Ledger adapters
 	// always set it; nil preserves purely advisory callers without pool limits.
-	Budget     *Resources
-	Repository string
-	Size       Resources
-	Hosts      []string
-	MaxRunners int64
+	StockPriority uint64 `json:",omitempty"`
+	SizeProfile   string `json:",omitempty"`
+	Budget        *Resources
+	Repository    string
+	Size          Resources
+	Hosts         []string
+	MaxRunners    int64
 	// Waiting is unmet queued demand AFTER matching existing idle/creating runners.
 	// The adapter must deduplicate jobs across matching pools before planning.
 	Waiting int64
@@ -66,10 +70,22 @@ type Charge struct {
 // including retained non-pool overhead. Snapshot.Charges is not subtracted from
 // it again. Only additions selected by this plan consume remaining headroom.
 type GroupHeadroom struct {
-	ByHost    map[string]string
-	ByPool    map[string]string
-	Remaining map[string]Resources
+	// ByHost retains the single-group wire format. SharedHosts contains
+	// only hosts with multiple eligible group IDs.
+	SharedHosts      map[string][]string `json:",omitempty"`
+	ByHost           map[string]string
+	ByPool           map[string]string
+	Remaining        map[string]Resources
+	ProfileRemaining map[string]map[string]int64 `json:",omitempty"`
 }
+
+func (g *GroupHeadroom) Allows(group, host string) bool {
+	if ids := g.SharedHosts[host]; len(ids) > 0 {
+		return slices.Contains(ids, group)
+	}
+	return g.ByHost[host] == group
+}
+
 type Snapshot struct {
 	Groups *GroupHeadroom `json:",omitempty"`
 
@@ -145,6 +161,40 @@ func fits(used, request, budget Resources) bool {
 	}
 	return true
 }
+
+// A fitting job waiting this long takes precedence over new high-priority
+// demand. Aging orders jobs by queue time and never evicts active runners.
+const priorityAgingWindow = 30 * time.Minute
+
+type placementRank struct {
+	repo          string
+	priority      uint32
+	stockPriority uint64
+	share         *big.Rat
+	oldest        time.Time
+	aged          bool
+}
+
+func (a placementRank) precedes(b placementRank) bool {
+	switch {
+	case a.aged != b.aged:
+		return a.aged
+	case a.aged && !a.oldest.Equal(b.oldest):
+		return a.oldest.Before(b.oldest)
+	case a.priority != b.priority:
+		return a.priority > b.priority
+	}
+	if cmp := a.share.Cmp(b.share); cmp != 0 {
+		return cmp < 0
+	}
+	if !a.oldest.Equal(b.oldest) {
+		return a.oldest.Before(b.oldest)
+	}
+	// Native pool priority breaks ties between eligible pools of the same
+	// repository; it cannot give one repository another repository's share.
+	return a.repo == b.repo && a.stockPriority > b.stockPriority
+}
+
 func weight(r Repository) int64 {
 	if r.Weight == 0 {
 		return 1
@@ -181,14 +231,53 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 	if !s.Complete || s.Revision == "" || opt.Now.IsZero() || s.ObservedAt.IsZero() || s.ObservedAt.After(opt.Now) || opt.MaxAge <= 0 || opt.Now.Sub(s.ObservedAt) > opt.MaxAge || opt.MaxAssignments < 1 || opt.MaxAssignments > 10000 || !valid(s.Global) || len(s.Pools) > 1000 || len(s.Hosts) > 1000 || len(s.Charges) > 100000 {
 		return Plan{}, ErrSnapshot
 	}
+	hasPriorities := false
+	for _, r := range s.Repositories {
+		if r.Priority > 0 {
+			hasPriorities = true
+			break
+		}
+	}
 	plannedByGroup := map[string]Resources{}
+	type groupProfile struct{ group, profile string }
+	plannedByProfile := map[groupProfile]int64{}
+	profileFits := func(pool string) bool {
+		if s.Groups == nil {
+			return true
+		}
+		k := groupProfile{s.Groups.ByPool[pool], s.Pools[pool].SizeProfile}
+		remaining, limited := s.Groups.ProfileRemaining[k.group][k.profile]
+		return !limited || plannedByProfile[k] < remaining
+	}
 	if groups := s.Groups; groups != nil {
-		if len(groups.Remaining) > 128 || len(groups.ByPool) > len(s.Pools) || len(groups.ByHost) > len(s.Hosts) {
+		if len(groups.Remaining) > 128 || len(groups.ByPool) > len(s.Pools) || len(groups.ByHost)+len(groups.SharedHosts) > len(s.Hosts) {
 			return Plan{}, ErrSnapshot
+		}
+		for g, limits := range groups.ProfileRemaining {
+			if _, ok := groups.Remaining[g]; !ok || len(limits) > 128 {
+				return Plan{}, ErrSnapshot
+			}
+			for profile, remaining := range limits {
+				if profile == "" || remaining < 0 {
+					return Plan{}, ErrSnapshot
+				}
+			}
 		}
 		for id, budget := range groups.Remaining {
 			if id == "" || !valid(budget) {
 				return Plan{}, ErrSnapshot
+			}
+		}
+		for h, ids := range groups.SharedHosts {
+			if _, known := s.Hosts[h]; !known || groups.ByHost[h] != "" || len(ids) < 2 || len(ids) > len(groups.Remaining) {
+				return Plan{}, ErrSnapshot
+			}
+			seen := map[string]bool{}
+			for _, id := range ids {
+				if _, ok := groups.Remaining[id]; !ok || seen[id] {
+					return Plan{}, ErrSnapshot
+				}
+				seen[id] = true
 			}
 		}
 		for host, id := range groups.ByHost {
@@ -213,8 +302,8 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 		if groups == nil {
 			return true
 		}
-		id := groups.ByHost[host]
-		return id == groups.ByPool[pool] && (id == "" || fits(plannedByGroup[id], size, groups.Remaining[id]))
+		id := groups.ByPool[pool]
+		return groups.Allows(id, host) && (id == "" || fits(plannedByGroup[id], size, groups.Remaining[id]))
 	}
 	global := Resources{}
 	hosts := map[string]Resources{}
@@ -305,13 +394,12 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 		}
 		for len(out.Assignments) < opt.MaxAssignments {
 			selected, host := "", ""
-			var best *big.Rat
-			var bestOldest time.Time
+			var best placementRank
 			soleHostDemand := map[string]int{}
 			for _, id := range keys {
 				p := s.Pools[id]
 				r := s.Repositories[p.Repository]
-				if (p.Budget != nil && !fits(poolResources[id], p.Size, *p.Budget)) || pools[id] >= p.MaxRunners || repos[p.Repository][3] >= r.MaxRunners || !fits(global, p.Size, s.Global) {
+				if !profileFits(id) || (p.Budget != nil && !fits(poolResources[id], p.Size, *p.Budget)) || pools[id] >= p.MaxRunners || repos[p.Repository][3] >= r.MaxRunners || !fits(global, p.Size, s.Global) {
 					continue
 				}
 				// Only the sole fit (if any) matters here. For multiple fits,
@@ -350,13 +438,15 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				if fitCount == 1 {
 					soleHostDemand[placement]++
 				}
-				score := share(repos[p.Repository], s.Global, weight(r))
-				earlier := selected != "" && phase == 0 && oldest.Before(bestOldest)
-				if selected == "" || score.Cmp(best) < 0 || (score.Cmp(best) == 0 && earlier) {
+				rank := placementRank{repo: p.Repository, priority: r.Priority, stockPriority: p.StockPriority, share: share(repos[p.Repository], s.Global, weight(r))}
+				if phase == 0 {
+					rank.oldest = oldest
+					rank.aged = hasPriorities && !oldest.IsZero() && !oldest.After(opt.Now.Add(-priorityAgingWindow))
+				}
+				if selected == "" || rank.precedes(best) {
 					selected = id
 					host = placement
-					best = score
-					bestOldest = oldest
+					best = rank
 				}
 			}
 			if selected == "" {
@@ -368,11 +458,11 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 						id := j.Candidates[0]
 						p := s.Pools[id]
 						r := s.Repositories[p.Repository]
-						if len(p.Hosts) == 1 && (p.Budget == nil || fits(poolResources[id], p.Size, *p.Budget)) &&
+						if profileFits(id) && len(p.Hosts) == 1 && (p.Budget == nil || fits(poolResources[id], p.Size, *p.Budget)) &&
 							pools[id] < p.MaxRunners && repos[p.Repository][3] < r.MaxRunners && fits(global, p.Size, s.Global) {
 							h := p.Hosts[0]
 							group := s.Groups.ByPool[id]
-							if group != "" && s.Groups.ByHost[h] == group && s.Hosts[h].AcceptNew &&
+							if group != "" && s.Groups.Allows(group, h) && s.Hosts[h].AcceptNew &&
 								fits(hosts[h], p.Size, s.Hosts[h].Budget) {
 								headroom := s.Groups.Remaining[group]
 								withoutRunnerCap := headroom
@@ -403,8 +493,9 @@ func build(s Snapshot, opt Options, jobs *jobQueue) (Plan, error) {
 				}
 			}
 			if s.Groups != nil {
-				if id := s.Groups.ByHost[host]; id != "" {
+				if id := s.Groups.ByPool[selected]; id != "" {
 					plannedByGroup[id], _ = add(plannedByGroup[id], p.Size)
+					plannedByProfile[groupProfile{id, p.SizeProfile}] += p.Size[3]
 				}
 			}
 			global, _ = add(global, p.Size)

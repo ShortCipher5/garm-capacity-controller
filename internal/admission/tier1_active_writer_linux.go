@@ -636,6 +636,17 @@ func (s *SQLiteStore) PrepareActiveTier1Handover(ctx context.Context, env Tier1W
 		if err != nil {
 			return nil, err
 		}
+		if exists, err := dirLaneTableExists(tx); err != nil {
+			return nil, err
+		} else if exists {
+			var live bool
+			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM guarded_dir_lane_reservations WHERE state!='released')").Scan(&live); err != nil {
+				return nil, err
+			}
+			if live {
+				return nil, ErrTier1UnresolvedHandover
+			}
+		}
 		if pendingOps > 0 || unresolvedCreates > 0 || unresolvedDispatches > 0 || unresolvedRetirements > 0 {
 			return nil, ErrTier1UnresolvedHandover
 		}
@@ -690,6 +701,17 @@ func (s *SQLiteStore) CommitActiveTier1Handover(ctx context.Context, env Tier1Wr
 		pendingOps, unresolvedCreates, unresolvedDispatches, unresolvedRetirements, err := countUnresolvedMutationsTx(tx)
 		if err != nil {
 			return nil, err
+		}
+		if exists, err := dirLaneTableExists(tx); err != nil {
+			return nil, err
+		} else if exists {
+			var live bool
+			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM guarded_dir_lane_reservations WHERE state!='released')").Scan(&live); err != nil {
+				return nil, err
+			}
+			if live {
+				return nil, ErrTier1UnresolvedHandover
+			}
 		}
 		if pendingOps > 0 || unresolvedCreates > 0 || unresolvedDispatches > 0 || unresolvedRetirements > 0 {
 			return nil, ErrTier1UnresolvedHandover
@@ -816,10 +838,12 @@ func (s *SQLiteStore) InspectActiveTier1Status(ctx context.Context) (Tier1Active
 			return err
 		}
 		out.GroupCharged = make(map[string]int64, len(policy.Groups))
-		for _, g := range policy.Groups {
-			if used, ok := g.Charged(allocated); ok {
-				out.GroupCharged[g.ID] = used.Runners
-			}
+		charges, ok := policy.GroupCharges(allocated)
+		if !ok {
+			return ErrBrokerGrant
+		}
+		for id, used := range charges {
+			out.GroupCharged[id] = used.Runners
 		}
 		out.GuardedDirPools, err = readGuardedDirPoolStatus(tx, act.Spec, allocated, out.GroupCharged)
 		if err != nil {

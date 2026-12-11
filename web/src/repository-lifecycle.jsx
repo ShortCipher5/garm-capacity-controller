@@ -1,11 +1,13 @@
+import {PolicyReceipt,pendingPolicyRequest,rememberPolicyRequest,newFleetOperationID} from "./policy-receipt.jsx";
+import {saveFleetChange} from "./fleet-policy-client.js";
 import React, { useRef, useState } from "react";
-import { pauseRepositoryClaims, unlinkRepository, removeGarmRepository, applyStockRepositoryLifecycle } from "./garm-client.js";
+import { pauseRepositoryClaims, resumeRepositoryClaims, unlinkRepository, removeGarmRepository, applyStockRepositoryLifecycle } from "./garm-client.js";
 
 // RepositoryLifecyclePanel clearly separates three distinct repository operations:
 // 1. Pause/drain controller claims (sets repo & pool caps/warm-idle to 0).
 // 2. Unlink from controller policy only (preserves audit, leaves GARM & GitHub untouched).
 // 3. Remove upstream GARM registration (compatible backend only; fails closed 501 on stock GARM v0.2.2; never deletes GitHub repo).
-export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, initialView = null }) {
+export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, initialView = null, fleetGeneration }) {
   const [selectedID, setSelectedID] = useState(initialView?.repository_id || repositories[0]?.id || "");
   const [view, setView] = useState(initialView);
   const [busy, setBusy] = useState(false);
@@ -13,10 +15,12 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
   const [confirmAction, setConfirmAction] = useState(null); // "pause" | "unlink" | "remove"
   const [reason, setReason] = useState("");
   const tokenRef = useRef(null);
+  const [pendingReceipt,setPendingReceipt] = useState(()=>pendingPolicyRequest("fleet-repository"));
 
   const repoID = repositories.some(repo=>repo.id===selectedID) ? selectedID : repositories[0]?.id || "";
   const current = view?.repository_id===repoID ? view : null;
   const canWrite = current?.management_enabled===true;
+  const canChangeClaims = canWrite || !!fleetGeneration;
 
   async function inspect(id = repoID) {
     if (!id || typeof readLifecycle !== "function") return;
@@ -37,7 +41,7 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
 
   async function execute(event) {
     event.preventDefault();
-    if (!current || !canWrite || !confirmAction || busy) return;
+    if (!current || !(canWrite || (fleetGeneration && ["pause","resume"].includes(confirmAction))) || !confirmAction || busy) return;
     const token = tokenRef.current?.value || "";
     if (tokenRef.current) tokenRef.current.value = "";
     const trimmed = reason.trim();
@@ -51,9 +55,21 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
     const deadline = setTimeout(()=>controller.abort(),15000);
     const options = {signal:controller.signal};
     try {
-      if (confirmAction === "pause") {
+      if (fleetGeneration && ["pause","resume"].includes(confirmAction)) {
+        const operationId = newFleetOperationID();
+        rememberPolicyRequest(operationId,"fleet-repository");
+        setPendingReceipt(operationId);
+        const repository_change = {action:confirmAction, repository_id:view.repository_id, revision:view.policy_revision, reason:trimmed};
+        await saveFleetChange(token,fleetGeneration,{repository_change},{operationId,...options});
+        rememberPolicyRequest("","fleet-repository");
+        setPendingReceipt("");
+        setMessage(confirmAction==="pause" ? "New repository placements paused. Existing runners and charges are retained." : "Saved runner limits restored.");
+      } else if (confirmAction === "pause") {
         await pauseRepositoryClaims(token, { revision: view.policy_revision, repository_id: view.repository_id, reason: trimmed }, options);
         setMessage("New controller claims are paused. Existing runners remain charged and may still accept jobs until drained in GARM.");
+      } else if (confirmAction === "resume") {
+        await resumeRepositoryClaims(token, { revision: view.policy_revision, repository_id: view.repository_id, reason: trimmed }, options);
+        setMessage("Saved runner and idle limits restored. New work can be placed when admission and host capacity allow.");
       } else if (confirmAction === "unlink") {
         await unlinkRepository(token, { revision: view.policy_revision, repository_id: view.repository_id, reason: trimmed }, options);
         setMessage("Repository unlinked from controller policy. Audit history preserved; GARM registration and GitHub repository were not touched.");
@@ -95,7 +111,7 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
 
   return (
     <section className="repository-lifecycle" aria-label="Repository lifecycle and safe removal">
-      <h3>Repository lifecycle: pause, controller unlink, and GARM removal</h3>
+      <h3>{fleetGeneration ? "Repository placements" : "Repository lifecycle: pause, controller unlink, and GARM removal"}</h3>
       <p className="muted">
         Controller unlink and upstream GARM registration removal are separate explicit actions. The controller never deletes GitHub repositories.
       </p>
@@ -146,7 +162,7 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
           {canWrite && view.stock_handoff?.policy_link_ready && !view.in_broker_policy && (
             <button type="button" className="quiet" disabled={busy} onClick={()=>setConfirmAction("link-policy")}>Link verified pool to capacity policy</button>
           )}
-          {canWrite && view.in_broker_policy && !view.claims_paused && (
+          {canChangeClaims && view.in_broker_policy && !view.claims_paused && (
             <button type="button" className="quiet" disabled={busy} onClick={() => setConfirmAction("pause")}>
               Pause new repository placements
             </button>
@@ -154,8 +170,10 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
 
           {view.in_broker_policy && (
             <div>
+              {canChangeClaims && view.claims_paused && view.resume_limits && <button type="button" className="quiet" disabled={busy} onClick={() => setConfirmAction("resume")}>Resume repository placements</button>}
+              {canChangeClaims && view.claims_paused && !view.resume_limits && <p>To start placements, review the repository and pool limits in <a href="#broker-policy">scaling policy</a>.</p>}
               {view.claims_paused && <p>Drain existing runners through the authorized native GARM workflow. Watch active jobs and reconcile charged resources before unlinking.</p>}
-              <p>{view.unlink_notice}</p>
+              {fleetGeneration ? <p>Retiring this commissioned scope requires a separately verified native handoff.</p> : <p>{view.unlink_notice}</p>}
               {view.unlink_blockers?.length > 0 ? (
                 <div>
                   <p>Controller unlink is blocked:</p>
@@ -169,7 +187,7 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
             </div>
           )}
 
-          <div aria-label="Upstream GARM registration removal">
+          {!fleetGeneration && <div aria-label="Upstream GARM registration removal">
             <h4>Upstream GARM registration removal (separate from controller unlink)</h4>
             <p>{view.garm_removal_guidance}</p>
             {view.garm_removal_supported ? (
@@ -181,13 +199,14 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
               {canWrite && view.stock_handoff && !view.in_broker_policy && !view.stock_handoff.dormant_revision && <button type="button" disabled={busy}
                 onClick={()=>setConfirmAction("verify-removal")}>Verify native GARM removal</button>}
             </>}
-          </div>
+          </div>}
 
-          {canWrite && confirmAction && (
+          {canChangeClaims && confirmAction && (
             <form onSubmit={execute} aria-label="Confirm repository lifecycle action">
               <h4>
                 {confirmAction === "pause"
                   ? "Confirm pause / drain controller claims"
+                  : confirmAction === "resume" ? "Restore saved runner limits"
                   : confirmAction === "unlink"
                     ? "Confirm controller-only unlink (GARM & GitHub untouched)"
                     : confirmAction === "verify-removal" ? "Check native GARM removal readback"
@@ -196,6 +215,10 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
                     : confirmAction === "link-policy" ? "Confirm verified policy link with zero caps"
                     : "Confirm upstream GARM registration removal (GitHub repository untouched)"}
               </h4>
+              {confirmAction === "resume" && view.resume_limits && <div>
+                <p>Repository maximum after resume: {view.resume_limits.max_runners} runners.</p>
+                <ul>{view.resume_limits.pools.map(pool => <li key={pool.id}><code>{pool.id}</code> · {pool.max_runners} maximum · {pool.warm_idle} minimum idle</li>)}</ul>
+              </div>}
               {confirmAction!=="verify-removal" && <label>
                 Audit reason
                 <input value={reason} onChange={(e) => setReason(e.target.value)} maxLength="256" required placeholder="No credentials or sensitive data" />
@@ -215,6 +238,9 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
         </div>
       )}
       {message && <p role="status">{message}</p>}
+      {fleetGeneration && <PolicyReceipt pending={pendingReceipt} generation={fleetGeneration} kind="mutate_repository_claims" onConfirmed={id=>{
+        if (pendingReceipt===id) rememberPolicyRequest("","fleet-repository");
+      }}/>}
     </section>
   );
 }

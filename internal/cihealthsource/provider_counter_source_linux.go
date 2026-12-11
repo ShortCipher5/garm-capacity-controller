@@ -52,8 +52,13 @@ func (s providerJobCounterSource) openExclusive(ctx context.Context, x cihealth.
 		Row: row, Incarnation: w.Runtime,
 		InstanceCreatedAt: w.CreatedAt, AllocationObservedAt: w.AllocAt,
 	}
+	var placement *cihealth.ExecutionPlacement
+	if w.Placement.Valid() && w.Placement.RunnerID == row.AgentID {
+		placement = &w.Placement
+	}
 	return exclusiveCounterWindow{
-		origin: origin, initial: w.Initial, closing: w.Closing, execution: w.Execution,
+		placement: placement,
+		origin:    origin, initial: w.Initial, closing: w.Closing, execution: w.Execution,
 		count: w.Count, maxGap: w.MaxGap, read: w.Read, current: w.Current,
 	}, cihealth.UsageOmissionNone
 }

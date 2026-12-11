@@ -58,7 +58,7 @@ func dirGenerationScope(a nativeidentity.DirAllocation) string {
 	return evidenceDigest(raw)
 }
 
-func readDirGeneration(row *sql.Row) (GuardedDirRoute, int64, error) {
+func readDirGeneration(row interface{ Scan(...any) error }) (GuardedDirRoute, int64, error) {
 	var pin GuardedDirRoute
 	var serial int64
 	var raw, digest, allocation string
@@ -100,13 +100,35 @@ func dirGenerationOwnerMatches(tx *sql.Tx, now time.Time, act Tier1ActivationRec
 // Previous entries and accounting stay immutable. A prior digest is a
 // compare-and-swap fence and cannot be inferred from a matching runner name.
 func (s *SQLiteStore) EnrollGuardedDirGeneration(ctx context.Context, pin GuardedDirRoute, observation nativeidentity.OwnerEpochObservation) error {
+	return s.enrollGuardedDirGeneration(ctx, pin, observation, 0, "")
+}
+
+// EnrollReservedDirGeneration validates the lane reservation and caller in the same
+// writer transaction that commits its immutable allocation generation.
+func (s *SQLiteStore) EnrollReservedDirGeneration(ctx context.Context, pin GuardedDirRoute, observation nativeidentity.OwnerEpochObservation, generation uint64, peer string) error {
+	if generation == 0 || !nonZeroDigest(peer) {
+		return ErrGuardedDirLifecycle
+	}
+	return s.enrollGuardedDirGeneration(ctx, pin, observation, generation, peer)
+}
+
+func (s *SQLiteStore) enrollGuardedDirGeneration(ctx context.Context, pin GuardedDirRoute, observation nativeidentity.OwnerEpochObservation, generation uint64, peer string) error {
 	if !s.ActiveTier1WriterBound() || ctx == nil || !pin.Valid() || !pin.Allocation.Staged() {
 		return ErrGuardedDirLifecycle
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		act, _, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
+		act, auth, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
 		if err != nil || !dirGenerationOwnerMatches(tx, s.now(), act, pin, observation) {
 			return ErrGuardedDirLifecycle
+		}
+		if generation != 0 {
+			a := pin.Allocation
+			row, err := scanDirLaneReservation(tx.QueryRow("SELECT "+dirLaneReservationCols+" FROM guarded_dir_lane_reservations WHERE request_key=?", a.RequestKey))
+			if err != nil || row.Controller != a.Controller || row.Host != a.Host || row.Pool != a.GARMPoolID || row.GroupID != a.GroupID ||
+				auth.Generation != generation || row.Generation != generation || !laneOwnerAuthorized(act, a.Host, peer) ||
+				(row.State != "reserved" && row.State != "consumed") {
+				return ErrGuardedDirLifecycle
+			}
 		}
 		if _, err := dirGenerationSchema(tx, true); err != nil {
 			return err
@@ -196,4 +218,34 @@ func (s *SQLiteStore) CheckGuardedDirCurrentGeneration(ctx context.Context, pin 
 		}
 		return nil
 	})
+}
+
+// LiveDirLaneRoutes reads the previously enrolled routes needed to recover unfinished
+// placements after a writer restart. A reservation before attachment has no route yet.
+func (s *SQLiteStore) LiveDirLaneRoutes(ctx context.Context, host string) ([]GuardedDirRoute, error) {
+	var routes []GuardedDirRoute
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		exists, err := dirLaneTableExists(tx)
+		if err != nil || !exists {
+			return err
+		}
+		exists, err = dirGenerationSchema(tx, false)
+		if err != nil || !exists {
+			return err
+		}
+		rows, err := tx.Query("SELECT g.serial,g.allocation_sha,g.payload,g.payload_sha FROM guarded_dir_generations g JOIN guarded_dir_lane_reservations r ON json_extract(g.payload,'$.allocation.request_key')=r.request_key WHERE r.host=? AND r.state IN ('reserved','consumed')", host)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			pin, _, err := readDirGeneration(rows)
+			if err != nil {
+				return err
+			}
+			routes = append(routes, pin)
+		}
+		return rows.Err()
+	})
+	return routes, err
 }

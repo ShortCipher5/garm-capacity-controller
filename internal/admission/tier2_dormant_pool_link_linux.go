@@ -159,8 +159,10 @@ func tier2LinkGroup(tx *sql.Tx, in Tier2DormantPoolLinkRequest) (bool, error) {
 	if err != nil || index.groups[in.GroupID].ID == "" {
 		return false, ErrTier2LinkManual
 	}
-	hostGroup, poolGroup := index.byHost[in.Enrollment.HostID], index.byPool[in.Stock.PoolID]
-	if (hostGroup != "" && hostGroup != in.GroupID) || (poolGroup != "" && poolGroup != in.GroupID) {
+	hostKnown := len(index.byHost[in.Enrollment.HostID]) > 0
+	hostMember := index.hasHost(in.GroupID, in.Enrollment.HostID)
+	poolGroup := index.byPool[in.Stock.PoolID]
+	if (hostKnown && !hostMember) || (poolGroup != "" && poolGroup != in.GroupID) {
 		return false, ErrTier2LinkConflict
 	}
 	for _, g := range p.Groups {
@@ -182,7 +184,7 @@ func tier2LinkGroup(tx *sql.Tx, in Tier2DormantPoolLinkRequest) (bool, error) {
 			}
 		}
 	}
-	return !knownRepo || !knownPool || hostGroup == "" || poolGroup == "", nil
+	return !knownRepo || !knownPool || !hostMember || poolGroup == "", nil
 }
 
 // CommitTier2DormantPoolLink is the private composition seam called only by

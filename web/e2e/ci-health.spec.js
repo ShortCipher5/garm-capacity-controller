@@ -400,3 +400,24 @@ test("measured and legacy disk display independently; malformed usage preserves 
   await expect(panel.getByText(/^(Disk|Disk read|Disk written|Disk used)$/)).toHaveCount(0);
   await expect(panel).not.toContainText(/(?:50 B|2 KiB|sampled peak 1 MiB)/);
 });
+
+test("filters retained exact attempts across two repositories through the real authenticated history API", async ({page}) => {
+  await page.goto("/");
+  await login(page);
+  const panel = page.getByRole("region", {name:"CI Health", exact:true});
+  await panel.getByRole("button", {name:"Load timing snapshot"}).click();
+  const history = panel.getByRole("region", {name:"Retained completed attempts"});
+  const filters = panel.getByRole("group", {name:"Filter workflow history"});
+  await expect(history.locator("details[data-ci-attempt]")).toHaveCount(2);
+  const repo = filters.getByRole("combobox", {name:"Repository", exact:true});
+  await repo.selectOption({index:1});
+  await expect(history.locator("details[data-ci-attempt]")).toHaveCount(1);
+  await history.locator("summary").first().click();
+  await expect(history).toContainText("9007199254741013");
+  await expect(history).toContainText("5 s");
+  await expect(history).not.toContainText("9007199254741014");
+  await filters.getByLabel("Observed through (UTC)").fill("2000-01-01");
+  await expect(history).toContainText("No retained completed attempts match");
+  await filters.getByRole("button", {name:"Clear filters"}).click();
+  await expect(history.locator("details[data-ci-attempt]")).toHaveCount(2);
+});

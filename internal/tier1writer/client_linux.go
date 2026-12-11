@@ -163,6 +163,8 @@ func (c *Client) doJSON(ctx context.Context, method, route string, in, out any) 
 			return ErrDenied
 		case http.StatusConflict:
 			switch errEnv.Code {
+			case "capacity_held":
+				return admission.ErrDirLaneCapacityHeld
 			case "grants_paused":
 				return ErrGrantsPaused
 			case "unresolved_handover":
@@ -189,6 +191,7 @@ func (c *Client) doJSON(ctx context.Context, method, route string, in, out any) 
 type StatusReport struct {
 	admission.Tier1ActiveStatusReport
 	RetirementCustodyReady bool `json:"retirement_custody_ready,omitempty"`
+	LaneReplenishmentReady bool `json:"lane_replenishment_ready,omitempty"`
 }
 
 func (c *Client) Status(ctx context.Context) (admission.Tier1ActiveStatusReport, error) {

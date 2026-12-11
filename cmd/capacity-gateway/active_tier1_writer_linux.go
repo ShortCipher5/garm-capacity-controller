@@ -30,6 +30,7 @@ var errInstalledTier1Custody = errors.New("installed Tier 1 scaling disabled: in
 // capacity-tier1-writer service. It is strictly default-off and requires
 // --allow-experimental-active-tier1-writer.
 type activeTier1WriterConfiguration struct {
+	GuardedDirLanePools     []string                         `json:"guarded_dir_lane_pools,omitempty"`
 	GuardedDirIntents       map[string]string                `json:"guarded_dir_intents,omitempty"`
 	PressureAdvisory        *allocatorPressureAdvisoryConfig `json:"tier3_pressure,omitempty"`
 	Endpoint                string                           `json:"endpoint"`
@@ -114,6 +115,13 @@ func validateActiveTier1WriterConfig(c configuration, provision bool) error {
 			return gatewayrpc.ErrConfiguration
 		}
 		seenPools[s.PoolID] = true
+	}
+	dynamic := map[string]bool{}
+	for _, pool := range w.GuardedDirLanePools {
+		if !seenPools[pool] || dynamic[pool] || w.GuardedDirIntents[pool] != "" {
+			return gatewayrpc.ErrConfiguration
+		}
+		dynamic[pool] = true
 	}
 	for pool, path := range w.GuardedDirIntents {
 		if !seenPools[pool] || !validDirIntentPath(path) {
@@ -290,7 +298,11 @@ func serveActiveTier1Writer(ctx context.Context, config configuration, provision
 		if status.ControllerID != config.Controller || status.QualificationID != wCfg.ExpectedQualificationID {
 			return tier1writer.ErrConflict
 		}
-		if !status.RetirementCustodyReady {
+		ready := status.RetirementCustodyReady
+		if len(wCfg.GuardedDirLanePools) > 0 && len(wCfg.GuardedDirLanePools) == len(config.StockProviderScopes) {
+			ready = status.LaneReplenishmentReady
+		}
+		if !ready {
 			return errInstalledTier1Custody
 		}
 	}
@@ -343,8 +355,8 @@ func serveActiveTier1Writer(ctx context.Context, config configuration, provision
 		return err
 	}
 
-	if len(wCfg.GuardedDirIntents) != 0 {
-		if err := allocatorSvc.AttachGrantIssuer(guardedDirAllocator(allocClient, wCfg.GuardedDirIntents)); err != nil {
+	if len(wCfg.GuardedDirIntents) != 0 || len(wCfg.GuardedDirLanePools) != 0 {
+		if err := allocatorSvc.AttachGrantIssuer(guardedDirAllocator(allocClient, wCfg.GuardedDirIntents, wCfg.GuardedDirLanePools)); err != nil {
 			return err
 		}
 	}

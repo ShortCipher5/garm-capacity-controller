@@ -477,9 +477,13 @@ func ExplainAllocatorPlan(in AllocatorInput, plan capacitybroker.JobPlan, expiry
 
 type allocatorHeldView struct {
 	global capacitybroker.Resources
-	hosts  map[string]capacitybroker.Resources
-	pools  map[string]capacitybroker.Resources
-	repos  map[string]capacitybroker.Resources
+	// Group headroom already excludes retained charge. Only planned additions
+	// are tracked here for the shared-group and profile comparisons.
+	groupAdditions   map[string]capacitybroker.Resources
+	profileAdditions map[string]map[string]int64
+	hosts            map[string]capacitybroker.Resources
+	pools            map[string]capacitybroker.Resources
+	repos            map[string]capacitybroker.Resources
 }
 
 // allocatorHeld aggregates the canonical charge list into per-host, per-pool
@@ -559,10 +563,12 @@ func allocatorWarmCount(plan capacitybroker.JobPlan, pool string) int64 {
 // capacity, so a proposed reduction can never fund a scale-up.
 func allocatorPlanned(s capacitybroker.Snapshot, plan capacitybroker.JobPlan, held allocatorHeldView) (allocatorHeldView, error) {
 	out := allocatorHeldView{
-		global: held.global,
-		hosts:  map[string]capacitybroker.Resources{},
-		pools:  map[string]capacitybroker.Resources{},
-		repos:  map[string]capacitybroker.Resources{},
+		global:           held.global,
+		groupAdditions:   map[string]capacitybroker.Resources{},
+		profileAdditions: map[string]map[string]int64{},
+		hosts:            map[string]capacitybroker.Resources{},
+		pools:            map[string]capacitybroker.Resources{},
+		repos:            map[string]capacitybroker.Resources{},
 	}
 	for host, used := range held.hosts {
 		out.hosts[host] = used
@@ -591,6 +597,19 @@ func allocatorPlanned(s capacitybroker.Snapshot, plan capacitybroker.JobPlan, he
 			pool.Budget != nil && !allocatorFits(out.pools[a.Pool], a.Resources, *pool.Budget) {
 			return allocatorHeldView{}, capacitybroker.ErrSnapshot
 		}
+		if groups := s.Groups; groups != nil {
+			id := groups.ByPool[a.Pool]
+			if !groups.Allows(id, a.Host) || out.groupBlocker(s, a.Pool) != "" {
+				return allocatorHeldView{}, capacitybroker.ErrSnapshot
+			}
+			if id != "" {
+				out.groupAdditions[id], _ = allocatorAdd(out.groupAdditions[id], a.Resources)
+				if out.profileAdditions[id] == nil {
+					out.profileAdditions[id] = map[string]int64{}
+				}
+				out.profileAdditions[id][pool.SizeProfile] += a.Resources[3]
+			}
+		}
 		var okAdd bool
 		if out.global, okAdd = allocatorAdd(out.global, a.Resources); !okAdd {
 			return allocatorHeldView{}, capacitybroker.ErrSnapshot
@@ -606,6 +625,24 @@ func allocatorPlanned(s capacitybroker.Snapshot, plan capacitybroker.JobPlan, he
 		}
 	}
 	return out, nil
+}
+
+func (v allocatorHeldView) groupBlocker(s capacitybroker.Snapshot, pool string) string {
+	if s.Groups == nil {
+		return ""
+	}
+	g := s.Groups.ByPool[pool]
+	if g == "" {
+		return ""
+	}
+	p := s.Pools[pool]
+	if count, capped := s.Groups.ProfileRemaining[g][p.SizeProfile]; capped && v.profileAdditions[g][p.SizeProfile] >= count {
+		return SharedCapacityProfileCap
+	}
+	if !allocatorFits(v.groupAdditions[g], p.Size, s.Groups.Remaining[g]) {
+		return SharedCapacityGroupBudget
+	}
+	return ""
 }
 
 // allocatorDecisionReason picks one deterministic explanation for a pool. The
@@ -641,9 +678,15 @@ func allocatorDecisionReason(s capacitybroker.Snapshot, planned allocatorHeldVie
 	if !allocatorFits(planned.global, pool.Size, s.Global) {
 		return allocatorDecisionBlockedGlobal
 	}
+	if reason := planned.groupBlocker(s, d.Pool); reason != "" {
+		return reason
+	}
 	eligiblyFit, pressureFit := 0, 0
 	for _, host := range pool.Hosts {
 		h, ok := s.Hosts[host]
+		if s.Groups != nil && !s.Groups.Allows(s.Groups.ByPool[d.Pool], host) {
+			continue
+		}
 		if !ok || !h.AcceptNew {
 			continue // Paused, unhealthy or stale hosts never fund an increase.
 		}

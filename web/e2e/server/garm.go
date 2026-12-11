@@ -17,6 +17,8 @@ import (
 
 const browserPool = "00000000-0000-4000-8000-000000000001"
 const browserRepository = "00000000-0000-4000-8000-000000000002"
+const browserToolsPool = "00000000-0000-4000-8000-000000000003"
+const browserToolsRepository = "00000000-0000-4000-8000-000000000004"
 
 // Disposable authenticated TLS Garm API fixture, not a product mock mode. Every
 // browser action traverses the real admin handler, journal and scoped HTTP client.
@@ -29,6 +31,11 @@ func browserGarm(dir string) (adminview.GarmManager, func(), error) {
 	var mu sync.Mutex
 	pool := map[string]any{"id": browserPool, "provider_name": "capacity", "repo_id": browserRepository, "max_runners": 4, "min_idle_runners": 1, "enabled": true, "generation": 1, "priority": 0, "tags": []any{map[string]string{"name": "linux"}}, "image": "fixture-image"}
 	repo := map[string]any{"id": browserRepository, "owner": "example", "name": "app", "pool_balancing_type": "roundrobin"}
+	toolsPool := map[string]any{"id": browserToolsPool, "provider_name": "capacity", "repo_id": browserToolsRepository, "max_runners": 2, "min_idle_runners": 0, "enabled": false, "generation": 1, "priority": 0, "tags": []any{map[string]string{"name": "heavy"}}, "image": "fixture-tools-image"}
+	toolsRepo := map[string]any{"id": browserToolsRepository, "owner": "example", "name": "tools", "pool_balancing_type": "roundrobin"}
+	poolIDs := []string{browserPool, browserToolsPool}
+	repoIDs := []string{browserRepository, browserToolsRepository}
+
 	remote := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -41,13 +48,17 @@ func browserGarm(dir string) (adminview.GarmManager, func(), error) {
 				w.WriteHeader(http.StatusMethodNotAllowed)
 				return
 			}
-			_ = json.NewEncoder(w).Encode([]map[string]any{pool})
+			_ = json.NewEncoder(w).Encode([]map[string]any{pool, toolsPool})
 			return
 		}
 		var target map[string]any
 		switch r.URL.Path {
 		case "/api/v1/pools/" + browserPool:
 			target = pool
+		case "/api/v1/pools/" + browserToolsPool:
+			target = toolsPool
+		case "/api/v1/repositories/" + browserToolsRepository:
+			target = toolsRepo
 		case "/api/v1/repositories/" + browserRepository:
 			target = repo
 		default:
@@ -89,7 +100,7 @@ func browserGarm(dir string) (adminview.GarmManager, func(), error) {
 	}))
 	roots := x509.NewCertPool()
 	roots.AddCert(remote.Certificate())
-	client, err := garmapi.NewManagement(garmapi.ManagementConfig{Endpoint: remote.URL, Token: "browser-disposable-garm-write-token", Trust: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}, Providers: []string{"capacity"}, PoolIDs: []string{browserPool}, RepositoryIDs: []string{browserRepository}, AllowWrites: true})
+	client, err := garmapi.NewManagement(garmapi.ManagementConfig{Endpoint: remote.URL, Token: "browser-disposable-garm-write-token", Trust: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}, Providers: []string{"capacity"}, PoolIDs: poolIDs, RepositoryIDs: repoIDs, AllowWrites: true})
 	if err != nil {
 		remote.Close()
 		return nil, func() {}, err
@@ -107,7 +118,7 @@ func browserGarm(dir string) (adminview.GarmManager, func(), error) {
 		remote.Close()
 		return nil, func() {}, err
 	}
-	adapter, err := adminview.NewJournalledGarm(manager, true, []string{browserPool}, []string{browserRepository})
+	adapter, err := adminview.NewJournalledGarm(manager, true, poolIDs, repoIDs)
 	if err != nil {
 		journal.Close()
 		client.Close()

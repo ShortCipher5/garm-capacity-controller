@@ -198,9 +198,9 @@ func TestRetainedTrendsSparseLaterObservationRecoversPriorMeasurement(t *testing
 	}
 	bucket := got.Current.Initial
 	durations := []TrendDurations{
-		{Samples: 2, Mean: 3 * time.Minute, P95: 4 * time.Minute},   // Walls: 4m recovered, 2m current.
-		{Samples: 2, Mean: 105 * time.Second, P95: 2 * time.Minute}, // Executions: 2m recovered, 90s current.
-		{Samples: 2, Mean: time.Minute, P95: time.Minute},           // Steps: 1m recovered, 1m current.
+		{Samples: 2, Mean: 3 * time.Minute, P50: 2 * time.Minute, P95: 4 * time.Minute},    // Walls: 4m recovered, 2m current.
+		{Samples: 2, Mean: 105 * time.Second, P50: 90 * time.Second, P95: 2 * time.Minute}, // Executions: 2m recovered, 90s current.
+		{Samples: 2, Mean: time.Minute, P50: time.Minute, P95: time.Minute},                // Steps: 1m recovered, 1m current.
 	}
 	if bucket.Attempts.Duration == nil || *bucket.Attempts.Duration != durations[0] {
 		t.Fatalf("attempt durations lost the recovered measurement: %+v", bucket.Attempts.Duration)

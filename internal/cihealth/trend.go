@@ -62,10 +62,10 @@ type TrendResultCounts struct {
 }
 
 // TrendDurations summarizes the caller's exact, bounded duration samples.
-// Mean is truncated to a nanosecond; P95 is the nearest-rank percentile.
+// Mean is truncated to a nanosecond; P50 and P95 use nearest rank.
 type TrendDurations struct {
-	Samples   int
-	Mean, P95 time.Duration
+	Samples        int
+	Mean, P50, P95 time.Duration
 }
 
 type TrendBucket struct {
@@ -186,5 +186,5 @@ func summarizeTrendDurations(owned []time.Duration) *TrendDurations {
 	mean, _ := bits.Div64(hi, lo, uint64(n))
 	slices.Sort(owned)
 	rank := (95*n + 99) / 100
-	return &TrendDurations{Samples: n, Mean: time.Duration(mean), P95: owned[rank-1]}
+	return &TrendDurations{Samples: n, Mean: time.Duration(mean), P50: owned[(n-1)/2], P95: owned[rank-1]}
 }

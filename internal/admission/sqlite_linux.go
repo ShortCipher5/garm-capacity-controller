@@ -773,15 +773,34 @@ func sqliteInventory(tx *sql.Tx) ([]InventoryResource, error) {
 }
 
 type Allocations struct {
-	ArtifactOverhead Resources            `json:"artifact_overhead"`
-	DomainOverhead   Resources            `json:"domain_overhead"`
-	Global           Resources            `json:"global"`
-	Hosts            map[string]Resources `json:"hosts"`
-	Pools            map[string]Resources `json:"pools"`
+	HostPools        map[string]map[string]Resources `json:"host_pools"`
+	ArtifactOverhead Resources                       `json:"artifact_overhead"`
+	DomainOverhead   Resources                       `json:"domain_overhead"`
+	Global           Resources                       `json:"global"`
+	Hosts            map[string]Resources            `json:"hosts"`
+	Pools            map[string]Resources            `json:"pools"`
+}
+
+// addPoolCharge updates all dimensions of the same commitment. HostPools
+// attributes a shared server's charge without adding capacity to any budget.
+func (a *Allocations) addPoolCharge(host, pool string, size Resources) bool {
+	h, p := a.Hosts[host], a.Pools[pool]
+	if a.HostPools == nil {
+		a.HostPools = map[string]map[string]Resources{}
+	}
+	if a.HostPools[host] == nil {
+		a.HostPools[host] = map[string]Resources{}
+	}
+	hp := a.HostPools[host][pool]
+	if !accumulate(&a.Global, size) || !accumulate(&h, size) || !accumulate(&p, size) || !accumulate(&hp, size) {
+		return false
+	}
+	a.Hosts[host], a.Pools[pool], a.HostPools[host][pool] = h, p, hp
+	return true
 }
 
 func sqliteAllocations(config Config, reservations map[string]Reservation, inventory []InventoryResource, released map[string]bool) (Allocations, error) {
-	total := Allocations{Hosts: map[string]Resources{}, Pools: map[string]Resources{}}
+	total := Allocations{HostPools: map[string]map[string]Resources{}, Hosts: map[string]Resources{}, Pools: map[string]Resources{}}
 	add := func(host, pool string, resources Resources) error {
 		if _, ok := config.Hosts[host]; !ok {
 			return errors.New("unknown allocation host")
@@ -789,11 +808,9 @@ func sqliteAllocations(config Config, reservations map[string]Reservation, inven
 		if _, ok := config.Pools[pool]; !ok {
 			return errors.New("unknown allocation pool")
 		}
-		h, p := total.Hosts[host], total.Pools[pool]
-		if !accumulate(&total.Global, resources) || !accumulate(&h, resources) || !accumulate(&p, resources) {
+		if !total.addPoolCharge(host, pool, resources) {
 			return errors.New("allocation accounting overflow")
 		}
-		total.Hosts[host], total.Pools[pool] = h, p
 		return nil
 	}
 	for _, r := range reservations {
@@ -1156,10 +1173,12 @@ type AuditEvent struct {
 }
 
 type SQLiteSnapshot struct {
+	FleetSummary                 *FleetSummary
 	ExecutionPlanCount           int64
 	UnplannedReservationCount    int64
 	LegacySourcePreparationCount int64
 	HostBindings                 map[string]HostBinding
+	HostRunnerStates             map[string]HostRunnerStates
 	LegacyUnboundHosts           []string
 	Ready                        bool
 	Epoch                        int64

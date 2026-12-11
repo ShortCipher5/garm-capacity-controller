@@ -28,7 +28,7 @@ func TestCIHealthHistoryProjectionShowsExactCompletedCoverage(t *testing.T) {
 	}
 	for key, want := range map[string]string{
 		"attempts": `{"observed":2,"success":1,"failure":1,"other":0,"active":0,"unknown":0,"completed":2}`,
-		"jobs":     `{"observed":3,"success":1,"failure":1,"other":1,"active":0,"unknown":0,"completed":2,"duration":{"samples":1,"mean_ns":"0","p95_ns":"0"}}`,
+		"jobs":     `{"observed":3,"success":1,"failure":1,"other":1,"active":0,"unknown":0,"completed":2,"duration":{"samples":1,"mean_ns":"0","p50_ns":"0","p95_ns":"0"}}`,
 		"steps":    `{"observed":0,"success":0,"failure":0,"other":0,"active":0,"unknown":0,"completed":0}`,
 	} {
 		if got := string(wire.Initial[key]); got != want {

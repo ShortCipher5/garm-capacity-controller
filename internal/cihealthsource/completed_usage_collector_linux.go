@@ -36,6 +36,7 @@ type exclusiveJobCounterSource interface {
 }
 
 type exclusiveCounterWindow struct {
+	placement        *cihealth.ExecutionPlacement
 	origin           cihealth.VerifiedProviderOrigin
 	initial, closing cihealth.StockJobResourceBinding
 	// Independently confirmed exclusive job and interval on this runtime.
@@ -297,7 +298,7 @@ func collectCounterWindow(ctx context.Context, matrix cihealth.AttributionCapabi
 	window := cihealth.VerifiedUsageSampleSet{
 		Scope: cihealth.JobResourceScope{Job: job, RunnerIncarnation: w.initial.RunnerIncarnation, StartedAt: x.StartedAt,
 			EndAt: x.EndedAt, AsOf: asOf, MaxGap: w.maxGap},
-		Initial: &w.initial, Closing: &w.closing, Execution: &w.execution,
+		Placement: w.placement, Initial: &w.initial, Closing: &w.closing, Execution: &w.execution,
 	}
 	// Check origin, epoch, job brackets and expiry before fetching points.
 	if reason := cihealth.CheckJobUsageWindow(matrix, claim, window, now()); reason != cihealth.UsageOmissionNone {

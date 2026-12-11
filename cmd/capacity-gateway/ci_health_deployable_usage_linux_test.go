@@ -1008,6 +1008,10 @@ func TestDeployableInstalledProviderUsageEndToEndStartupToCIHealthViews(t *testi
 		t.Fatal("retained completion is attached to the wrong exact job")
 	}
 	measured := original.Usage.Measured
+	if measured == nil || measured.Placement == nil || measured.Placement.Server != "a" || measured.Placement.Profile != "small" ||
+		measured.Placement.Revision <= 0 || measured.Placement.RunnerID <= 0 {
+		t.Fatalf("missing original runner placement in retained evidence: %+v", measured)
+	}
 	if measured == nil || measured.CPU == nil || measured.CPU.AverageMilliCPU != "0" ||
 		measured.RAM == nil || measured.RAM.SamplePeakBytes != "67108864" || measured.Disk.State != cihealth.VerifiedUsageUnavailable {
 		t.Fatal("retained history did not preserve exact CPU, memory and unsupported disk evidence")

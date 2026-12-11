@@ -4,7 +4,7 @@ function changes(before,after,fields){
  return fields.filter(([key])=>before?.[key]!==after?.[key])
   .map(([key,label])=>({label,before:before?.[key],after:after?.[key]}));
 }
-const repoFields=[['weight','Fairness weight'],['max_runners','Repository runner cap']];
+const repoFields=[['priority','Scheduling priority'],['weight','Fairness weight'],['max_runners','Repository runner cap']];
 const poolFields=[['max_runners','Pool runner cap'],['warm_idle','Warm idle target']];
 
 function byID(before,after){
@@ -25,7 +25,7 @@ export function brokerPolicyDraftReview(saved,draft,stale){
   }
  }
  for(const [id,before,after] of byID(saved.groups||[],draft.groups||[])){
-  const summary=g=>g?JSON.stringify({name:g.name,hosts:[...g.hosts].sort(),repositories:[...g.repositories].sort(),pools:[...g.pools].sort(),cpu:g.limit.cpu_millis,ram:g.limit.ram_mib,slots:g.limit.runners}):undefined;
+  const summary=g=>g?JSON.stringify({name:g.name,hosts:[...g.hosts].sort(),repositories:[...g.repositories].sort(),pools:[...g.pools].sort(),cpu:g.limit.cpu_millis,ram:g.limit.ram_mib,disk:g.limit.disk_mib??0,profiles:Object.entries(g.profile_limits||{}).sort(),slots:g.limit.runners}):undefined;
   const a=summary(before),b=summary(after);
   if(a!==b)rows.push({repository:'Server group '+id,fields:[{label:'Group policy',before:a,after:b}]});
  }

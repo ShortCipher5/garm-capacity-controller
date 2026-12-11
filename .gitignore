@@ -21,3 +21,8 @@ coverage.out
 # Disposable packaging CI summaries and Python cache, never fixture inputs.
 /qualification-results/
 __pycache__/
+
+# Temporary private state created by local browser and guarded turnover tests.
+.vite/
+/internal/tier1writer/.dir-accept-fence-*/
+/internal/tier1writer/.lane-broker-*/

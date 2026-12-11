@@ -82,3 +82,35 @@ func TestSampleWorkerStopsOnCancellation(t *testing.T) {
 		t.Fatal("worker leaked")
 	}
 }
+
+func TestWholeServerHistoryIsBoundedCopiedAndRemainsHistoricalDuringAnOutage(t *testing.T) {
+	start := time.Now().UTC().Add(-time.Minute)
+	count := 0
+	cache, err := NewHeadroomCache(map[string]HeadroomSource{"alpha": osRead(func(context.Context) (sshinventory.Headroom, error) {
+		if count > headroomHistoryLimit {
+			return sshinventory.Headroom{}, errors.New("fixture outage")
+		}
+		available := int64(count)
+		at := start.Add(time.Duration(count) * time.Millisecond)
+		count++
+		return sshinventory.Headroom{ObservedAt: at, AvailableRAMMiB: &available}, nil
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i <= headroomHistoryLimit+1; i++ {
+		cache.poll(t.Context())
+	}
+	row := cache.snapshot(time.Now())[0]
+	if row.Sample != nil || row.Status != "unavailable" || len(row.History) != headroomHistoryLimit ||
+		*row.History[0].AvailableRAMMiB != 1 || *row.History[headroomHistoryLimit-1].AvailableRAMMiB != headroomHistoryLimit {
+		t.Fatalf("incorrect historical coverage: status=%q len=%d", row.Status, len(row.History))
+	}
+	*row.History[0].AvailableRAMMiB = 1000
+	if value := *cache.snapshot(time.Now())[0].History[0].AvailableRAMMiB; value != 1 {
+		t.Fatalf("returned history modified the cache: %d", value)
+	}
+	if value := cache.snapshot(time.Now().Add(time.Hour))[0].History; len(value) != 0 {
+		t.Fatalf("expired history returned: %d", len(value))
+	}
+}

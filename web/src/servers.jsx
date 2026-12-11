@@ -6,51 +6,79 @@ import { SSHTargetRegistration } from "./ssh-targets.jsx";
 import { SSHInventory } from "./ssh-inventory.jsx";
 import { ConnectionManager } from "./connections.jsx";
 import React, { useEffect, useRef, useState } from "react";
-import { connectedBudgetFits, connectedEnrollmentStatus, fetchProfileDiscovery, enrollHost } from "./discovery-client.js";
+import { connectedBudgetFits, connectedEnrollmentStatus, fetchProfileDiscovery, enrollHost, matchesEnrollmentReview } from "./discovery-client.js";
 import { hostBudgetGuidance, assessBudget, runnerMix, runnerProfileMaximum, DIMENSIONS, RUNNER_PRESETS, plannedRunnerLimit, reviewedRunnerBudget, runnerPlanningReviewWindow } from "./host-budget.js";
 import { Usage } from "./usage-bars.jsx";
 import { Management } from "./management.jsx";
 import { drainView } from "./lifecycle.js";
 import { RunnerDiskHealth } from "./runner-disk-health.jsx";
+import { ServerRunnerStates } from "./server-runner-states.jsx";
 import { UsageChart, USAGE_DIMENSIONS, formatSampleAge } from "./usage-chart.jsx";
 
 const fmt = (n) => n.toLocaleString();
 const date = (value) => new Date(value).toLocaleString();
 const total = (value, unit) => (value === undefined ? `unknown ${unit}` : `${fmt(value)} ${unit}`);
+const displayHistoryLimit = 500;
+const dayMillis = 24 * 60 * 60 * 1000;
+const recentGuestSampleMillis = 3 * 60 * 1000;
+const utcHours = Array.from({ length: 24 }, (_, hour) => String(hour).padStart(2, "0"));
+
 export function UsagePanel({ host, readUsage, follow, onFollow, activeFollow }) {
   const [samples, setSamples] = useState(undefined);
   const [error, setError] = useState("");
   const [dimension, setDimension] = useState(USAGE_DIMENSIONS[0][0]);
   const [source, setSource] = useState("");
   const [followState, setFollowState] = useState("");
+  const [historyDay, setHistoryDay] = useState("");
+  const [historyHour, setHistoryHour] = useState("");
+  const [, setClock] = useState(0);
   const panel = useRef(null);
   const initial = useRef(null);
   const followFailure = useRef(false);
-  const latest = useRef(undefined);
+  const latest = useRef({ day: "", hour: "", samples: undefined });
   useEffect(() => {
     let cancelled = false;
     const controller = new AbortController();
     initial.current = controller;
-    if (!latest.current?.length) setSamples(undefined);
+    if (latest.current.day !== historyDay || latest.current.hour !== historyHour) {
+      latest.current = { day: historyDay, hour: historyHour, samples: undefined };
+    }
+    if (!latest.current.samples?.length) setSamples(undefined);
     setError("");
-    readUsage(host, { limit: 500, order: "recent", signal: controller.signal })
+    const bounds = {};
+    if (historyDay) {
+      // The picker is UTC. The SQLite query bounds both edges, and the
+      // subsecond end includes final-second samples at full wire precision.
+      bounds.since = `${historyDay}T${historyHour || "00"}:00:00Z`;
+      bounds.until = `${historyDay}T${historyHour || "23"}:59:59.999999999Z`;
+    }
+    readUsage(host, { ...bounds, limit: displayHistoryLimit, order: "recent", signal: controller.signal })
       .then((history) => {
         if (cancelled) return;
-        const next = followHistory(latest.current, history);
-        if (next.state === "unavailable" && latest.current?.length) {
+        const next = followHistory(latest.current.samples, history);
+        if (next.state === "unavailable" && latest.current.samples?.length) {
           setError("No valid newer usage history is available. Showing the last recorded observations.");
           return;
         }
-        latest.current = next.samples ?? [];
-        setSamples(latest.current);
+        latest.current.samples = next.samples ?? [];
+        setSamples(latest.current.samples);
       })
       .catch((failure) => { if (!cancelled && !controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Usage history is unavailable."); })
       .finally(() => { if (initial.current === controller) initial.current = null; });
     return () => { cancelled = true; controller.abort(); };
-  }, [host, readUsage]);
+  }, [host, readUsage, historyDay, historyHour]);
+
+  const newestAt = Date.parse(samples?.at(-1)?.sampled_at);
+  const currentSample = !historyDay && !error && !["failed", "unavailable"].includes(followState) &&
+    newestAt <= Date.now() && Date.now() < newestAt + recentGuestSampleMillis;
+  useEffect(() => {
+    if (!currentSample) return;
+    const timer = setTimeout(() => setClock(generation => generation + 1), Math.max(0, newestAt + recentGuestSampleMillis - Date.now()));
+    return () => clearTimeout(timer);
+  }, [newestAt, currentSample]);
 
   useEffect(() => {
-    if (!follow) {
+    if (!follow || historyDay) {
       followFailure.current = false;
       setFollowState("");
       return;
@@ -76,11 +104,11 @@ export function UsagePanel({ host, readUsage, follow, onFollow, activeFollow }) 
       // for this card until its initial/manual request has unwound.
       read: signal => initial.current
         ? Promise.resolve(undefined)
-        : readUsage(host, { limit: 500, order: "recent", signal }),
+        : readUsage(host, { limit: displayHistoryLimit, order: "recent", signal }),
       onResult: history => {
         if (history === undefined) return;
-        const next = followHistory(latest.current, history);
-        latest.current = next.samples;
+        const next = followHistory(latest.current.samples, history);
+        latest.current.samples = next.samples;
         setSamples(next.samples ?? []);
         setError("");
         setFollowState(next.state);
@@ -98,7 +126,17 @@ export function UsagePanel({ host, readUsage, follow, onFollow, activeFollow }) 
       observer.disconnect();
       watcher.close();
     };
-  }, [host, readUsage, follow, activeFollow]);
+  }, [host, readUsage, follow, activeFollow, historyDay]);
+  const now = new Date();
+  const today = now.toISOString().slice(0, 10);
+  const oldestDay = new Date(now.getTime() - 7 * dayMillis).toISOString().slice(0, 10);
+  const pickDay = (selection) => {
+    if (selection === historyDay || (selection && (selection < oldestDay || selection > today))) return;
+    setSamples(undefined);
+    setError("");
+    setHistoryDay(selection);
+    setHistoryHour("");
+  };
   return (
     <div className="usage-panel" ref={panel}>
       <div className="usage-panel-heading">
@@ -109,8 +147,20 @@ export function UsagePanel({ host, readUsage, follow, onFollow, activeFollow }) 
           </select>
         )}
       </div>
-      {onFollow && <label><input type="checkbox" checked={follow === true} onChange={onFollow} /> Follow observations</label>}
-      {follow && <p className="muted" role="status">{{
+      <div className="usage-history-controls">
+        <label>History date (UTC) <input type="date" value={historyDay} min={oldestDay} max={today} onChange={event => pickDay(event.target.value)} /></label>
+        {historyDay && <label>History hour (UTC) <select value={historyHour} onChange={event => {
+          setSamples(undefined);
+          setError("");
+          setHistoryHour(event.target.value);
+        }}>
+          <option value="">All day</option>
+          {utcHours.map(hour => <option key={hour} value={hour}>{hour}:00</option>)}
+        </select></label>}
+        {historyDay && <button type="button" className="quiet" onClick={() => pickDay("")}>Show latest</button>}
+        {onFollow && <label><input type="checkbox" checked={follow === true && !historyDay} disabled={Boolean(historyDay)} onChange={onFollow} /> Follow observations</label>}
+      </div>
+      {follow && !historyDay && <p className="muted" role="status">{{
         failed: "Follow stopped after a read failure. Any chart is recorded history, not current data. Turn off and back on to retry.",
         unavailable: "Latest observation unavailable. Any chart is recorded history, not current data.",
         unchanged: "No newer observation was recorded. Showing recorded history, not current data.",
@@ -118,13 +168,14 @@ export function UsagePanel({ host, readUsage, follow, onFollow, activeFollow }) 
       }[followState] ?? "Refreshes recorded observations about once a minute while this card is visible."}</p>}
       {samples === undefined && !error && <p className="muted">Loading resource observations…</p>}
       {!samples?.length && <p className="muted">{usageScope(samples)}</p>}
-      <p className="muted">Sampling cadence and interval coverage are not supplied. Individual points show recorded observations, not verified continuous telemetry; no line or zero value is inferred between samples.</p>
+      <p className="muted">Sampling cadence and interval coverage are not supplied. Each point is a recorded observation. The chart keeps gaps between samples.</p>
+      {samples?.length > 0 && <p className="muted">{historyDay ? `History for ${historyDay}${historyHour ? ` at ${historyHour}:00` : ""} UTC.` : currentSample ? "Recent observation." : "Recorded history. Current observations are unavailable."} {samples.length === displayHistoryLimit ? `Showing the latest ${displayHistoryLimit} samples in this view.` : `${samples.length} recorded ${samples.length === 1 ? "sample" : "samples"}.`}</p>}
       {error && <p className="error" role="status">{error}</p>}
       {samples && samples.length === 0 && (
-        <p className="empty">Usage history unavailable: no measured samples exist for this host. A monitoring gap is never drawn as zeros.</p>
+        <p className="empty">{historyDay ? "No observations were recorded in this time range." : "Usage history unavailable: no measured samples exist for this host."}</p>
       )}
       {samples && samples.length > 0 && (
-        <UsageHistoryDetail samples={samples} dimension={dimension} source={source} onSourceChange={setSource} absoluteTime={follow} />
+        <UsageHistoryDetail samples={samples} dimension={dimension} source={source} onSourceChange={setSource} absoluteTime={follow || Boolean(historyDay)} now={now} />
       )}
     </div>
   );
@@ -158,6 +209,7 @@ export function UsageHistoryDetail({ samples, dimension, source, onSourceChange,
       {selectedSource === "guest-state-v2" && (
         <p className="muted">Project disk observations can include shared devices and do not establish backing-store pressure.</p>
       )}
+      <p><strong>{fmt(latest[selected[0]])} {selected[2]}</strong> at the last plotted sample · {visible.length} {visible.length === 1 ? "point" : "points"} from this source</p>
       <div className="chart">
         <div className="chart-key">
           <span className="dot" aria-hidden="true" />
@@ -188,7 +240,7 @@ export function ServerCard({ host, readUsage, onManage, follow, onFollow, active
       <p>Backend connection observation: {observed
         ? (host.last_observed_healthy ? "Healthy" : "Unhealthy")
         : (bound ? "Unavailable or stale" : "Unverified")}
-      {observed && <> · <time dateTime={host.observed_at}>{date(host.observed_at)}</time></>}
+      {bound && Date.parse(host.observed_at) > 0 && <> · Last observed <time dateTime={host.observed_at}>{date(host.observed_at)}</time></>}
       </p>
       <p className="muted">Backend binding: {bound
         ? "Authenticated daemon observed"
@@ -202,6 +254,7 @@ export function ServerCard({ host, readUsage, onManage, follow, onFollow, active
       {onManage && <a href="#management" onClick={() => onManage(host.id)}>Manage {host.id} in Ledger policy management</a>}
       {host.mode === "draining" && <p className="drain-warning">Drain requested. Existing runners may still receive jobs. {drain ? `${drain.tracked} tracked allocation(s) still charged.` : "Allocation status unavailable."} <a href="#lifecycle">Inspect retirement blockers</a>.</p>}
       <Usage allocation={host} />
+      <ServerRunnerStates host={host} />
       <p className="detected-line">
         <span className="muted">Backend-reported totals from last discovery:</span>{" "}
         {host.detected ? (
@@ -219,6 +272,7 @@ export function ServerCard({ host, readUsage, onManage, follow, onFollow, active
       {!host.observation_fresh && <p className="drain-warning">Stale or unavailable observation. Health here is the last recorded observation, not live state.</p>}
       <UsagePanel key={host.id} host={host.id} readUsage={readUsage} follow={follow} onFollow={onFollow} activeFollow={activeFollow} />
       <RunnerDiskHealth readings={host.runner_disk_health} />
+      <p className="muted">Whole-server CPU, load, available memory, and disk I/O and pressure require host operating-system telemetry. This server view currently uses Incus project observations and any verified runner filesystem readings.</p>
     </article>
   );
 }
@@ -464,6 +518,7 @@ export function Servers({ data, readOnboarding, readUsage, readHostLifecycle, re
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [enrolling, setEnrolling] = useState("");
+  const [unconfirmedEnrollment, setUnconfirmedEnrollment] = useState(null);
   const [policyTarget, setPolicyTarget] = useState(null);
   const mounted = useRef(true), generation = useRef(0), active = useRef(null), token = useRef(null);
   useEffect(() => {
@@ -513,6 +568,7 @@ export function Servers({ data, readOnboarding, readUsage, readHostLifecycle, re
     if (active.current || !data.management_enabled) return;
     const form = new FormData(event.currentTarget);
     const credential = String(form.get("token") || "");
+    event.currentTarget.elements.token.value = "";
     const name = String(form.get("name")).trim();
     const budget = Object.fromEntries(["cpu", "ram", "disk", "runners"].map((key) => [key === "cpu" ? "cpu_millis" : key === "ram" ? "ram_mib" : key === "disk" ? "disk_mib" : "runners", Number(form.get(key))]));
     const connected = connectedEnrollmentStatus(result);
@@ -526,9 +582,11 @@ export function Servers({ data, readOnboarding, readUsage, readHostLifecycle, re
     setBusy(true); setMessage("");
     try {
       if (!result.review) throw new Error("Discovery review unavailable. Refresh discovery before enrolling.");
+      setUnconfirmedEnrollment({name, review:result.review});
       await enrollHost(credential, { name, budget, review: result.review, mode: connected ? "disabled" : String(form.get("mode")) }, { signal: controller.signal });
       if (mounted.current && current === generation.current) {
         setEnrolling("");
+        setUnconfirmedEnrollment(null);
         const action = form.get("reenroll") === "yes" ? "re-enrolled" : "enrolled";
         setMessage(`Host ${name} ${action} using the reviewed discovery snapshot. It remains paused. Review placement prerequisites in Ledger policy management.`);
         await refresh();
@@ -538,6 +596,31 @@ export function Servers({ data, readOnboarding, readUsage, readHostLifecycle, re
     } finally {
       clearTimeout(timeout); active.current = null;
       if (mounted.current && current === generation.current) setBusy(false);
+    }
+  }
+  async function checkEnrollment() {
+    if (!unconfirmedEnrollment || active.current) return;
+    const {name, review} = unconfirmedEnrollment;
+    const controller = new AbortController();
+    active.current = controller;
+    setBusy(true);
+    const timeout = setTimeout(() => controller.abort(), 10000);
+    try {
+      const status = await readHostLifecycle(name, {signal:controller.signal});
+      if (!mounted.current) return;
+      if (status?.host_id !== name || !matchesEnrollmentReview(status.enrollment_review, review)) {
+        throw new Error("A matching original enrollment receipt is unavailable.");
+      }
+      setMessage(`Verified the original enrollment of ${name} using discovery review ${review.id}. Current server mode is ${status.mode}.`);
+      setUnconfirmedEnrollment(null);
+      setEnrolling("");
+      await refresh();
+    } catch {
+      if (mounted.current) setMessage("A matching original enrollment receipt could not be verified. Check the server and its enrollment history before another enrollment.");
+    } finally {
+      clearTimeout(timeout);
+      active.current = null;
+      if (mounted.current) setBusy(false);
     }
   }
   return (
@@ -594,6 +677,10 @@ export function Servers({ data, readOnboarding, readUsage, readHostLifecycle, re
           </div>
         )}
         {message && <p role="status">{message}</p>}
+        {unconfirmedEnrollment && !busy && readHostLifecycle && <div>
+          <p>Original discovery review for {unconfirmedEnrollment.name}: <code>{unconfirmedEnrollment.review.id}</code>.</p>
+          <button className="quiet" type="button" onClick={checkEnrollment}>Check original enrollment receipt</button>
+        </div>}
       </div>
       <Management data={data} refresh={refresh} hostRequest={policyTarget} readHostLifecycle={readHostLifecycle} />
       {data.hosts.length === 0 ? (
@@ -602,7 +689,7 @@ export function Servers({ data, readOnboarding, readUsage, readHostLifecycle, re
         <div className="hosts">
           {data.hosts.map((host) => <ServerCard key={host.id} host={host} readUsage={readUsage}
             follow={followingHost === host.id} activeFollow={activeFollow}
-            onFollow={event => setFollowingHost(event.target.checked ? host.id : "")} onManage={data.management_enabled
+            onFollow={event => setFollowingHost(event.target.checked ? host.id : "")} onManage={data.management_enabled || data.fleet_policy_generation
             ? id => setPolicyTarget({ host: id })
             : undefined} />)}
         </div>

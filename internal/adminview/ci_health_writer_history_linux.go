@@ -1,0 +1,161 @@
+package adminview
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealthsource"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
+)
+
+type ciRecordedJob struct {
+	Source      string      `json:"source"`
+	Repository  string      `json:"repository_id"`
+	Workflow    string      `json:"workflow_id"`
+	Run         string      `json:"run_id"`
+	Attempt     string      `json:"attempt"`
+	Job         string      `json:"job_id"`
+	ObservedAt  string      `json:"observed_at"`
+	StartedAt   string      `json:"started_at"`
+	CompletedAt string      `json:"completed_at,omitempty"`
+	Execution   *ciSpanView `json:"execution,omitempty"`
+	Runner      string      `json:"runner_id"`
+	Server      string      `json:"server"`
+	Profile     string      `json:"profile,omitempty"`
+	Revision    string      `json:"revision,omitempty"`
+	CPU         string      `json:"allocated_millicpu"`
+	RAM         string      `json:"allocated_ram_mib"`
+	Disk        string      `json:"allocated_disk_mib"`
+	RunHandle   string      `json:"run_link_handle,omitempty"`
+	JobHandle   string      `json:"job_link_handle,omitempty"`
+}
+type ciRecordedHistory struct {
+	Expires time.Time       `json:"expires_at"`
+	Jobs    []ciRecordedJob `json:"jobs"`
+	Limited bool            `json:"selection_limited,omitempty"`
+}
+
+func (s *CIHealthSnapshot) PublishDirFleetTiming(ctx context.Context, cycle cihealthsource.Cycle, source *demandobserver.CIHealthSource, ledger *admission.SQLiteStore) error {
+	if err := s.PublishLiveTiming(cycle, source); err != nil {
+		return err
+	}
+	if cycle.State() != cihealthsource.CycleObserved || ledger == nil {
+		return nil
+	}
+	// The current read remains available if history cannot be read or verified.
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	repos := map[int64]demandrepair.CIRepository{}
+	for _, r := range source.Repositories() {
+		repos[r.GitHubID] = r
+	}
+	var checks []func() bool
+	scopes := map[cihealth.TrendScope]bool{}
+	at := cycle.ObservedAt()
+	view := ciRecordedHistory{Expires: at.Add(ciDisplayLifetime)}
+	jobs := map[string]ciJobLinkTarget{}
+	runs := map[string]ciRunLinkTarget{}
+	for _, a := range cycle.Facts() {
+		scope := cihealth.TrendScope{Source: a.Key.Source, RepositoryID: a.Key.RepositoryID, WorkflowID: a.Key.WorkflowID}
+		if scopes[scope] {
+			continue
+		}
+		scopes[scope] = true
+		expiry, current, ok := cycle.WorkflowLease(source, a.Key)
+		repo, enrolled := repos[scope.RepositoryID]
+		if !ok || !enrolled {
+			continue
+		}
+		rows, limited, err := ledger.GuardedDirJobHistory(ctx, scope, repo, at)
+		if err != nil {
+			return nil
+		}
+		if limited {
+			view.Limited = true
+		}
+		if len(rows) == 0 {
+			continue
+		}
+		checks = append(checks, current)
+		if expiry.Before(view.Expires) {
+			view.Expires = expiry
+		}
+		for _, row := range rows {
+			if len(view.Jobs) >= 128 {
+				view.Limited = true
+				break
+			}
+			key := row.Job.Attempt
+			job := ciRecordedJob{Source: key.Source, Repository: ciInt(key.RepositoryID), Workflow: ciInt(key.WorkflowID), Run: ciInt(key.RunID), Attempt: ciInt(key.Attempt),
+				Job: ciInt(row.Job.JobID), ObservedAt: ciObservationTime(row.ObservedAt), StartedAt: ciObservationTime(row.StartedAt), CompletedAt: ciObservationTime(row.CompletedAt),
+				Runner: ciInt(row.RunnerID), Server: row.Host, Profile: row.Profile, CPU: ciInt(row.Resources.CPU), RAM: ciInt(row.Resources.RAM), Disk: ciInt(row.Resources.Disk)}
+			if row.Revision > 0 {
+				job.Revision = ciInt(row.Revision)
+			}
+			if !row.CompletedAt.IsZero() {
+				job.Execution = ciSpan(cihealth.Span{Basis: cihealth.ObservedEndpoints, Duration: row.CompletedAt.Sub(row.StartedAt)})
+			}
+			link, err := source.EnrolledRunLink(ctx, key.RepositoryID, key.RunID)
+			if err == nil && link.Available() {
+				runToken, err := newCIHandle()
+				if err != nil {
+					return nil
+				}
+				jobToken, err := newCIHandle()
+				if err != nil {
+					return nil
+				}
+				runURL := func() (string, bool) {
+					if !current() {
+						return "", false
+					}
+					u := link.URL()
+					return u, u != "" && current()
+				}
+				runs[runToken] = ciRunLinkTarget{key, runURL}
+				jobID := job.Job
+				jobs[jobToken] = ciJobLinkTarget{row.Job, func() (string, bool) {
+					u, ok := runURL()
+					if !ok {
+						return "", false
+					}
+					return u + "/job/" + jobID, true
+				}}
+				job.RunHandle, job.JobHandle = runToken, jobToken
+			}
+			view.Jobs = append(view.Jobs, job)
+		}
+	}
+	if len(view.Jobs) == 0 || ctx.Err() != nil {
+		return nil
+	}
+	bytes, err := json.Marshal(view)
+	if err != nil {
+		return err
+	}
+	valid := func() bool { return !slices.ContainsFunc(checks, func(check func() bool) bool { return !check() }) }
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now, stable := s.wallLocked()
+	const field = `,"recorded_jobs":`
+	if !stable || !s.latest.Equal(at) || len(s.body) == 0 || len(s.body)+len(bytes)+len(field) > maxCIResponseBytes || !now.Before(view.Expires) || !valid() {
+		return nil
+	}
+	body := append([]byte{}, s.body[:len(s.body)-1]...)
+	body = append(body, field...)
+	body = append(body, bytes...)
+	body = append(body, '}')
+	s.recorded = ciUsageResponse{body: body, expires: view.Expires, current: valid}
+	for k, v := range jobs {
+		s.jobLinks[k] = v
+	}
+	for k, v := range runs {
+		s.runLinks[k] = v
+	}
+	return nil
+}

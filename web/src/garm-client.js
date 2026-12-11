@@ -165,12 +165,25 @@ export async function fetchRepositoryLifecycle(token, repositoryID, { signal, fe
   });
   if (response.status === 401) throw new Error("Read token rejected.");
   if (!response.ok) throw new Error("Repository lifecycle details are unavailable.");
-  return response.json();
+  const view = await response.json();
+  if (view?.repository_id !== repositoryID || !Number.isSafeInteger(view.policy_revision) ||
+      !Array.isArray(view.pools) || !Array.isArray(view.groups) || !Array.isArray(view.unlink_blockers)) {
+    throw new Error("Repository lifecycle identity or policy details could not be verified.");
+  }
+  return view;
 }
 
-export async function pauseRepositoryClaims(token, { revision, repository_id, reason }, { signal, fetcher = globalThis.fetch } = {}) {
+export function pauseRepositoryClaims(token, request, options) {
+  return changeRepositoryClaims("pause", token, request, options);
+}
+
+export function resumeRepositoryClaims(token, request, options) {
+  return changeRepositoryClaims("resume", token, request, options);
+}
+
+async function changeRepositoryClaims(action, token, { revision, repository_id, reason }, { signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
-  const response = await fetcher.call(globalThis, "/admin/api/v1/garm/repository-pause", {
+  const response = await fetcher.call(globalThis, "/admin/api/v1/garm/repository-"+action, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify({ revision, repository_id, reason }),
@@ -181,8 +194,13 @@ export async function pauseRepositoryClaims(token, { revision, repository_id, re
   });
   if (response.status === 401) throw new Error("Management token rejected.");
   if (response.status === 409) throw new Error("Broker policy changed; refresh repository lifecycle before retrying.");
-  if (!response.ok) throw new Error("Repository claim pause failed.");
-  return response.json();
+  if (response.status === 422) throw new Error("The saved limits are unavailable. Review this repository in scaling policy.");
+  if (!response.ok) throw new Error("Repository placement change could not be confirmed. Inspect this repository and its audit history before making another change.");
+  const receipt = await response.json();
+  if (receipt?.repository_id !== repository_id || receipt.policy_revision !== revision + 1 || receipt.paused !== (action === "pause")) {
+    throw new Error("Repository placement receipt did not match. Inspect this repository before making another change.");
+  }
+  return receipt;
 }
 
 export async function unlinkRepository(token, { revision, repository_id, reason, dormant_revision }, { signal, fetcher = globalThis.fetch } = {}) {
@@ -204,6 +222,10 @@ export async function unlinkRepository(token, { revision, repository_id, reason,
   if (dormant_revision && (view?.unlinked !== true || view.repository_id !== repository_id || view.dormant_revision !== dormant_revision)) {
     throw new Error("The inactive link withdrawal could not be verified. Refresh status.");
   }
+  if (!dormant_revision && (view?.unlinked !== true || view.repository_id !== repository_id ||
+      view.policy_revision !== revision + 1 || view.garm_registration_untouched !== true || view.github_repository_untouched !== true)) {
+    throw new Error("The repository unlink receipt did not match. Refresh this repository and its audit history.");
+  }
   return view;
 }
 
@@ -223,7 +245,12 @@ export async function removeGarmRepository(token, { request_id, repository_id, r
   if (response.status === 422) throw new Error("Unlink this repository from controller policy before removing its GARM registration.");
   if (response.status === 409) throw new Error("Upstream GARM registration removal conflicted with existing pools or runners.");
   if (!response.ok) throw new Error("Upstream GARM registration removal outcome unknown; do not retry blindly.");
-  return response.json();
+  const receipt = await response.json();
+  if (receipt?.protocol !== "garm-repository-origin/v1" || receipt.request_id !== request_id ||
+      receipt.repository_id !== repository_id || receipt.removed !== true || receipt.github_repository_untouched !== true) {
+    throw new Error("The registration removal receipt did not match this request. Verify the original request in GARM.");
+  }
+  return receipt;
 }
 
 export async function applyStockRepositoryLifecycle(token, action, request, { signal, fetcher = globalThis.fetch } = {}) {

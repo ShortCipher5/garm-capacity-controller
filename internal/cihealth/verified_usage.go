@@ -61,6 +61,7 @@ type VerifiedJobUsageRecord struct {
 // before job start, the closing binding at the cutoff or independently
 // verified stop, separate execution evidence, and the in-window samples.
 type VerifiedUsageSampleSet struct {
+	Placement *ExecutionPlacement `json:"placement,omitempty"`
 	Scope     JobResourceScope
 	Initial   *StockJobResourceBinding
 	Closing   *StockJobResourceBinding
@@ -421,12 +422,34 @@ type Wire struct {
 	Measured *MeasuredWire       `json:"measured,omitempty"`
 }
 
+// ExecutionPlacement identifies the enrolled server and immutable broker profile
+// revision used by the original runner. It is display evidence only.
+type ExecutionPlacement struct {
+	Server   string `json:"server"`
+	Profile  string `json:"profile"`
+	Revision int64  `json:"revision,string"`
+	RunnerID int64  `json:"runner_id,string"`
+}
+
+func (p ExecutionPlacement) Valid() bool {
+	if !stockJobLocator(p.Server) || len(p.Profile) == 0 || len(p.Profile) > 64 || p.Revision <= 0 || p.RunnerID <= 0 {
+		return false
+	}
+	for _, c := range p.Profile {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 type MeasuredWire struct {
-	Samples int         `json:"samples"`
-	Window  string      `json:"window_ns"`
-	CPU     *MetricWire `json:"cpu,omitempty"`
-	RAM     *MetricWire `json:"ram,omitempty"`
-	Disk    DiskWire    `json:"disk"`
+	Placement *ExecutionPlacement `json:"placement,omitempty"`
+	Samples   int                 `json:"samples"`
+	Window    string              `json:"window_ns"`
+	CPU       *MetricWire         `json:"cpu,omitempty"`
+	RAM       *MetricWire         `json:"ram,omitempty"`
+	Disk      DiskWire            `json:"disk"`
 }
 
 type MetricWire struct {

@@ -39,7 +39,7 @@ test("advisory runner sizing renders only qualified advice and never an apply ac
   const cacheDir = await mkdtemp(join(tmpdir(), "garm-ci-sizing-render-"));
   let server;
   try {
-    server = await createServer({cacheDir, server: {middlewareMode: true, hmr: false}, appType: "custom"});
+    server = await createServer({cacheDir, optimizeDeps: {noDiscovery: true, include: []}, server: {middlewareMode: true, hmr: false, ws: false}, appType: "custom"});
     const {CISizingPanel, CISizingAdvisory} = await server.ssrLoadModule("/src/ci-health-sizing.jsx");
     const {Dashboard} = await server.ssrLoadModule("/src/main.jsx");
     const read = () => { assert.fail("render must not probe the optional route"); };

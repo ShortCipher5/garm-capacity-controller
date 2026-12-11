@@ -280,6 +280,8 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 		allocated.Global = subtractGrant(allocated.Global, stockGrant.Spec.Resources)
 		allocated.Hosts[stockGrant.Spec.Host] = subtractGrant(allocated.Hosts[stockGrant.Spec.Host], stockGrant.Spec.Resources)
 		allocated.Pools[request.Pool] = subtractGrant(allocated.Pools[request.Pool], stockGrant.Spec.Resources)
+		byPool := allocated.HostPools[stockGrant.Spec.Host]
+		byPool[request.Pool] = subtractGrant(byPool[request.Pool], stockGrant.Spec.Resources)
 		request.Hosts = []string{stockGrant.Spec.Host}
 	}
 	if stock == nil && (!shared.permitsCharge(request.Pool, request.Resources, request.Resources.Runners, allocated.Pools[request.Pool].Runners) ||

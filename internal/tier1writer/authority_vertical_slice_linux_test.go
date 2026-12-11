@@ -145,6 +145,8 @@ type activeWriterFixture struct {
 	dirStockNextCreateVisible  atomic.Bool
 	dirStockThirdCreateVisible atomic.Bool
 	dirStockRowRemoved         atomic.Bool
+	laneJobs                   atomic.Pointer[[]map[string]any]
+	laneThirdRow               atomic.Bool
 	dirOwnerDispatch           atomic.Pointer[http.Handler]
 	dirOwnerDispatchB          atomic.Pointer[http.Handler]
 	dirOwnerDispatchC          atomic.Pointer[http.Handler]
@@ -172,9 +174,14 @@ func setupActiveTier1ThreeDirFixture(t *testing.T) *activeWriterFixture {
 
 func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, twoDir bool, thirdDir ...bool) *activeWriterFixture {
 	t.Helper()
+	return setupTier1PoolSizes(t, backend, bridge, twoDir, len(thirdDir) == 1 && thirdDir[0], nil)
+}
+
+func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir bool, poolBSize *admission.Profile) *activeWriterFixture {
+	t.Helper()
 	ctx := context.Background()
 	twoDir = backend == nativeidentity.DirStorageBackend && twoDir
-	threeDir := backend == nativeidentity.DirStorageBackend && twoDir && len(thirdDir) == 1 && thirdDir[0]
+	threeDir := twoDir && thirdDir
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -553,6 +560,10 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 			}
 			_ = json.NewEncoder(w).Encode(poolsJSON)
 		case "/api/v1/jobs":
+			if jobs := f.laneJobs.Load(); jobs != nil {
+				_ = json.NewEncoder(w).Encode(*jobs)
+				return
+			}
 			if !twoDir {
 				w.WriteHeader(http.StatusNotFound)
 				return
@@ -577,6 +588,9 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 					rows = append(rows, map[string]any{"id": "44444444-4444-4444-8444-444444444444", "name": "runner-successor", "pool_id": f.poolB,
 						"provider_name": "stock", "agent_id": 456, "status": "creating", "runner_status": "pending"})
 				}
+				if f.laneThirdRow.Load() {
+					rows = append(rows, map[string]any{"id": "55555555-5555-4555-8555-555555555555", "name": "runner-third", "pool_id": f.poolA, "provider_name": "stock", "agent_id": 789, "status": "creating", "runner_status": "pending"})
+				}
 				if threeDir && f.dirStockThirdCreateVisible.Load() {
 					rows = append(rows, map[string]any{"id": "55555555-5555-4555-8555-555555555555", "name": "runner-third", "pool_id": f.poolC,
 						"provider_name": "stock", "agent_id": 789, "status": "creating", "runner_status": "pending"})
@@ -589,11 +603,13 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 			_, _ = io.WriteString(w, `{"agentId":123,"agentName":"runner-original","gitHubUrl":"https://github.example/example/repo","ephemeral":true,"workFolder":"_work","disableUpdate":true}`)
 		case "/v1/managed/metadata/" + f.poolB + "/runner-successor/runner":
 			_, _ = io.WriteString(w, `{"agentId":456,"agentName":"runner-successor","gitHubUrl":"https://github.example/example/repo-b","ephemeral":true,"workFolder":"_work","disableUpdate":true}`)
+		case "/v1/managed/metadata/" + f.poolA + "/runner-third/runner":
+			_, _ = io.WriteString(w, `{"agentId":789,"agentName":"runner-third","gitHubUrl":"https://github.example/example/repo","ephemeral":true,"workFolder":"_work","disableUpdate":true}`)
 		case "/v1/managed/metadata/" + f.poolC + "/runner-third/runner":
 			_, _ = io.WriteString(w, `{"agentId":789,"agentName":"runner-third","gitHubUrl":"https://github.example/example/repo-c","ephemeral":true,"workFolder":"_work","disableUpdate":true}`)
-		case "/v1/managed/metadata/" + f.poolA + "/runner-original/credentials", "/v1/managed/metadata/" + f.poolB + "/runner-successor/credentials", "/v1/managed/metadata/" + f.poolC + "/runner-third/credentials":
+		case "/v1/managed/metadata/" + f.poolA + "/runner-original/credentials", "/v1/managed/metadata/" + f.poolB + "/runner-successor/credentials", "/v1/managed/metadata/" + f.poolC + "/runner-third/credentials", "/v1/managed/metadata/" + f.poolA + "/runner-third/credentials":
 			_, _ = io.WriteString(w, `{"scheme":"OAuth","secret":"credential-fixture"}`)
-		case "/v1/managed/metadata/" + f.poolA + "/runner-original/credentials_rsaparams", "/v1/managed/metadata/" + f.poolB + "/runner-successor/credentials_rsaparams", "/v1/managed/metadata/" + f.poolC + "/runner-third/credentials_rsaparams":
+		case "/v1/managed/metadata/" + f.poolA + "/runner-original/credentials_rsaparams", "/v1/managed/metadata/" + f.poolB + "/runner-successor/credentials_rsaparams", "/v1/managed/metadata/" + f.poolC + "/runner-third/credentials_rsaparams", "/v1/managed/metadata/" + f.poolA + "/runner-third/credentials_rsaparams":
 			_, _ = io.WriteString(w, `{"D":"private-rsa-fixture"}`)
 		case "/api/v1/pools/" + f.poolA:
 			if f.poolAClaimsSiblingRepo.Load() {
@@ -691,13 +707,26 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 		{GroupID: f.groupID, RepositoryID: f.repoA, PoolID: f.poolA, Host: "host-a", Authority: f.authA, StorageBackend: backend},
 	}
 	if backend == "" || twoDir {
+		sizeName := "small"
+		if poolBSize != nil {
+			sizeName = poolBSize.Name
+			if err := store.ProfileUpsert(ctx, sizeName, poolBSize.CPUMillis, poolBSize.RAMMiB, poolBSize.DiskMiB); err != nil {
+				t.Fatal(err)
+			}
+			group := &brokerPolicy.Groups[0]
+			group.Name = "mixed-size builds"
+			group.Repositories = []string{f.repoA}
+			group.Pools = []string{f.poolB}
+			group.Limit = budget
+			group.ProfileLimits = map[string]int64{"small": 2, sizeName: 1}
+		}
 		policyB, hostB := policy, "host-a"
 		if twoDir {
 			policyB, hostB = f.dirOwnerB.Policy, "host-b"
 			brokerPolicy.Groups[0].Hosts = append(brokerPolicy.Groups[0].Hosts, hostB)
 		}
 		if _, err := store.RegisterBrokerPoolProfile(ctx, admission.BrokerPoolProfileRequest{
-			SourceIdentity: obsB.SourceIdentity(), SizeProfile: "small", Authority: f.authB, Execution: f.execImg,
+			SourceIdentity: obsB.SourceIdentity(), SizeProfile: sizeName, Authority: f.authB, Execution: f.execImg,
 		}, obsB, map[int64]nativeapi.Policy{domainBindingB: policyB}); err != nil {
 			t.Fatal(err)
 		}
@@ -773,9 +802,9 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 	return f
 }
 
-func startTestWriterServer(t *testing.T, ctx context.Context, f *activeWriterFixture, srvTLS *tls.Config) (*Server, *httptest.Server) {
+func startTestWriterServer(t *testing.T, ctx context.Context, f *activeWriterFixture, srvTLS *tls.Config, pins ...string) (*Server, *httptest.Server) {
 	t.Helper()
-	srv, err := NewServer(ctx, ServerConfig{Database: f.dbPath, IdentityFile: f.idPath, ServerTLS: srvTLS})
+	srv, err := NewServer(ctx, ServerConfig{Database: f.dbPath, IdentityFile: f.idPath, ServerTLS: srvTLS, DirLaneProvisioners: pins})
 	if err != nil {
 		t.Fatalf("NewServer failed: %v", err)
 	}

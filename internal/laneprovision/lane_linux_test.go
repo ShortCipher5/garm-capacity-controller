@@ -60,7 +60,10 @@ func (f *fakeEffects) inject(phase string) error {
 	return nil
 }
 
-func (f *fakeEffects) Reserve(_ context.Context, key LaneKey, laneID string) (json.RawMessage, error) {
+func (f *fakeEffects) SelectDemand(context.Context, LaneKey) (DemandItem, error) {
+	return DemandItem{}, nil
+}
+func (f *fakeEffects) Reserve(_ context.Context, key LaneKey, laneID string, _ DemandItem) (json.RawMessage, error) {
 	if err := f.attempt("reserving"); err != nil {
 		return nil, err
 	}
@@ -287,7 +290,7 @@ func TestLanePauseDrainAndIneligibility(t *testing.T) {
 	}
 	fx.paused = false
 	fx.eligible = false
-	if _, err := p.Drive(ctx, nextKey(t, p, "host-a")); !errors.Is(err, ErrHeld) {
+	if _, err := p.Drive(ctx, st.Key); !errors.Is(err, ErrHeld) {
 		t.Fatal(err)
 	}
 	reason, err := p.HoldReason(hostKey("host-a"))
@@ -509,5 +512,34 @@ func TestLaneKeyValidation(t *testing.T) {
 	}
 	if strings.ContainsRune(hostKey("h").id(), '\x00') {
 		t.Fatal("id contains NUL")
+	}
+}
+
+func TestStaleSealCannotReleaseSuccessor(t *testing.T) {
+	p, err := NewProvisioner(laneRoot(t), newFakeEffects(), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	first := nextKey(t, p, "host-a")
+	if _, err = p.Drive(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	if err = p.Seal(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	next := nextKey(t, p, "host-a")
+	if _, err = p.Drive(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	if err = p.Seal(ctx, first); !errors.Is(err, ErrHeld) {
+		t.Fatalf("stale seal %v", err)
+	}
+	if _, err = p.Drive(ctx, first); !errors.Is(err, ErrHeld) {
+		t.Fatalf("stale drive %v", err)
+	}
+	st, err := p.LaneStatus(next)
+	if err != nil || st.Key != next || !st.terminalReady() {
+		t.Fatalf("successor: %+v %v", st, err)
 	}
 }
