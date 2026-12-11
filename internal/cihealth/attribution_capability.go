@@ -173,8 +173,9 @@ func DocumentedMatrix() AttributionCapabilityMatrix {
 // custody source proves the original provider-allocation join, the workload
 // process epoch and exclusive exact-job assignment for the sampled window,
 // and the workload cgroup's cumulative CPU time and current-memory counters.
-// It proves no disk quantity: per-job disk stays out of scope, so every disk
-// fact remains unproven even here.
+// It proves no disk quantity on its own, so every disk fact remains unproven
+// here; owners that also bind the exact block device and occupied-volume
+// reader are qualified separately through ProviderDiskCustodyMatrix.
 func ProviderCustodyMatrix() AttributionCapabilityMatrix {
 	m := DocumentedMatrix()
 	m.Sources = append(m.Sources, AttributionCapability{
