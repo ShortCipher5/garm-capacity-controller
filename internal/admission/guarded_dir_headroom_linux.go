@@ -118,11 +118,10 @@ func (s *SQLiteStore) assessGuardedDir(ctx context.Context, a nativeidentity.Dir
 			out.HeadroomStatus = "original_request_already_recorded"
 			return nil
 		}
-		bindings, err := sqliteHostBindings(tx, c)
+		binding, err := birthRouteHostBindingTx(tx, a.GARMPoolID, a.Host)
 		if err != nil {
 			return err
 		}
-		binding := bindings[a.Host]
 		if binding.ServerVersion != "7.0.2" || binding.ServerKeyFingerprint != a.NativeServerKey ||
 			binding.OriginFingerprint != a.NativeOrigin || binding.ScopeFingerprint != a.NativeScope {
 			out.HeadroomStatus = "native_scope_unbound_or_mismatched"

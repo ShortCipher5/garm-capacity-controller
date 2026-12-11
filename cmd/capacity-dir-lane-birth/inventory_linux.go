@@ -1,0 +1,146 @@
+//go:build linux
+
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirinventory"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirphysicalinventory"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
+)
+
+type inventoryRoute struct {
+	BirthConfig string                      `json:"birth_config"`
+	Source      dircustody.GenerationSource `json:"generation_source"`
+	LXCVersion  string                      `json:"lxc_version"`
+}
+type inventoryConfig struct {
+	Enabled    bool                                 `json:"enable_inventory"`
+	Listen     string                               `json:"listen"`
+	Host       string                               `json:"host"`
+	Machine    string                               `json:"host_identity_sha256"`
+	TLS        securefiles.TLSFiles                 `json:"server_tls"`
+	ReaderLeaf string                               `json:"reader_leaf"`
+	Services   []dirphysicalinventory.ProcessPolicy `json:"system_services"`
+	Routes     []inventoryRoute                     `json:"routes"`
+}
+
+func runInventory(ctx context.Context, mode, path string) error {
+	live := mode == "inventory"
+	var cfg inventoryConfig
+	if err := load(path, &cfg); err != nil {
+		return err
+	}
+	if live && (os.Geteuid() != 0 || !cfg.Enabled || managedgarm.ValidateSupervisorFilePath(path) != nil) {
+		return dirinventory.ErrIncomplete
+	}
+	ip, port, err := net.SplitHostPort(cfg.Listen)
+	if err != nil || net.ParseIP(ip) == nil || net.ParseIP(ip).IsUnspecified() || port == "" || len(cfg.Routes) == 0 || len(cfg.Routes) > 128 {
+		return dirinventory.ErrIncomplete
+	}
+	host := dirphysicalinventory.Host{Name: cfg.Host, Machine: cfg.Machine, Services: cfg.Services}
+	if err := dirphysicalinventory.CheckServices(cfg.Services); err != nil {
+		return err
+	}
+	trust, err := securefiles.LoadTLS(cfg.TLS)
+	if err != nil {
+		return err
+	}
+	for _, p := range []string{cfg.TLS.Certificate, cfg.TLS.CA, cfg.TLS.Key} {
+		if live && managedgarm.ValidateSupervisorFilePath(p) != nil {
+			return dirinventory.ErrIncomplete
+		}
+	}
+	for _, route := range cfg.Routes {
+		var c config
+		if live && managedgarm.ValidateSupervisorFilePath(route.BirthConfig) != nil {
+			return dirinventory.ErrIncomplete
+		}
+		if err := load(route.BirthConfig, &c); err != nil {
+			return err
+		}
+		s := route.Source
+		if c.Commissioning == nil || c.Storage.Host != cfg.Host || c.Commissioning.HostIdentity != cfg.Machine || route.LXCVersion == "" || s.HandoffDirectory != c.HandoffDirectory || s.Controller != c.Storage.Controller || s.Host != cfg.Host || s.GroupID != c.Storage.GroupID || s.RepositoryID != c.Storage.RepositoryID || s.Pool != c.Storage.GARMPoolID || s.FenceEndpoint != c.Fence.Endpoint || s.FenceServerSPKI != c.Fence.Pin || s.WriterPublicKey != c.Writer.PublicKey || s.FenceTLS.Key == c.Fence.TLS.Key || s.FenceTLS.Key == cfg.TLS.Key {
+			return dirinventory.ErrIncomplete
+		}
+		for _, p := range []string{c.OnboardingFile, c.Commissioning.TLS.Certificate, s.FenceTLS.Key, s.FenceTLS.Certificate, s.FenceTLS.CA} {
+			if live && managedgarm.ValidateSupervisorFilePath(p) != nil {
+				return dirinventory.ErrIncomplete
+			}
+		}
+		var onboard dircustody.OnboardingConfig
+		if err := load(c.OnboardingFile, &onboard); err != nil {
+			return err
+		}
+		scope := firstScope(c)
+		if !scope.Valid() || scope.Host != onboard.Host || scope.OnboardingSHA256 != onboard.Digest() {
+			return dirinventory.ErrIncomplete
+		}
+		public, err := securefiles.Read(c.Commissioning.TLS.Certificate, 1<<18)
+		if err != nil {
+			return err
+		}
+		b, extra := pem.Decode(public)
+		if b == nil || b.Type != "CERTIFICATE" || len(strings.TrimSpace(string(extra))) != 0 {
+			return dirinventory.ErrIncomplete
+		}
+		cert, err := x509.ParseCertificate(b.Bytes)
+		if err != nil {
+			return err
+		}
+		pin := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+		key, err := hex.DecodeString(s.WriterPublicKey)
+		if err != nil || len(key) != ed25519.PublicKeySize {
+			return dirinventory.ErrIncomplete
+		}
+		f, err := securefiles.LoadTLS(s.FenceTLS)
+		if err != nil {
+			return err
+		}
+		if string(f.Certificates[0].Certificate[0]) == string(trust.Certificates[0].Certificate[0]) || c.Commissioning.ObserverLeaf == cfg.ReaderLeaf || scope.BirthClientLeaf == cfg.ReaderLeaf {
+			return dirinventory.ErrIncomplete
+		}
+		slice := strings.TrimPrefix(c.Platform.DaemonDevicePin.CgroupPath, "/sys/fs/cgroup")
+		if slice == c.Platform.DaemonDevicePin.CgroupPath || filepath.Dir(slice) != "/" || !strings.HasSuffix(slice, ".slice") {
+			return dirinventory.ErrIncomplete
+		}
+		h := dirphysicalinventory.Route{Commission: dircustody.InitialHostCommission{Scope: scope, ServerSPKI: hex.EncodeToString(pin[:]), ObserverLeaf: c.Commissioning.ObserverLeaf}, Onboard: onboard, Root: c.StateDirectory, Storage: c.Storage.ReservationDir, Backing: c.Storage.BackingDirectory, Mount: c.Storage.SourceDirectory, Slice: slice, NativeSHA: c.Policy.NativeSHA256, LXCVersion: route.LXCVersion, Source: s, WriterKey: key}
+		host.Routes = append(host.Routes, h)
+	}
+	handler, err := dirinventory.Handler(cfg.ReaderLeaf, host.Inventory)
+	if err != nil {
+		return err
+	}
+	if !live {
+		return nil
+	}
+	trust.ClientCAs = trust.RootCAs
+	trust.ClientAuth = tls.RequireAndVerifyClientCert
+	trust.MinVersion = tls.VersionTLS13
+	trust.MaxVersion = tls.VersionTLS13
+	trust.SessionTicketsDisabled = true
+	server := http.Server{Addr: cfg.Listen, TLSConfig: trust, Handler: handler, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 8 * time.Second, WriteTimeout: 30 * time.Second, MaxHeaderBytes: 8192}
+	stop := context.AfterFunc(ctx, func() { server.Close() })
+	defer stop()
+	err = server.ListenAndServeTLS("", "")
+	if errors.Is(err, http.ErrServerClosed) && ctx.Err() != nil {
+		return nil
+	}
+	return err
+}

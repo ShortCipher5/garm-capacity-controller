@@ -177,7 +177,7 @@ func (s *SQLiteStore) claimDispatchMode(ctx context.Context, req Request, bindin
 			return deny("dispatch_denied_source_row_state", ErrOriginalPreparation)
 		}
 		if binding != nil {
-			stored, err := scanHostBinding(tx.QueryRow("SELECT host,server_key,origin,scope,server_name,server_version,bound_sequence,bound_at FROM host_bindings WHERE host=?", req.Host).Scan)
+			stored, err := birthRouteHostBindingTx(tx, req.Pool, req.Host)
 			if err != nil || !stored.Matches(*binding) || stored.Sequence != binding.Sequence {
 				return deny("dispatch_denied_host_binding", ErrHostBinding)
 			}

@@ -5,6 +5,9 @@ package tier1writer_test
 import (
 	"os"
 	"testing"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/laneprovision"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
@@ -24,6 +27,27 @@ func TestFirstBirthPendingChargeBlocksOtherHostBeforeAnyPhysicalPromotion(t *tes
 			t.Fatal(err)
 		}
 	}
+	// A pinned birth client still needs an eligible real job from the
+	// independent managed stock source before it can reserve storage.
+	h := x.Hosts[0]
+	initial, err := h.Client.ReadPlanningState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := laneprovision.LaneKey{Controller: x.Controller, GroupID: x.Group, Host: h.Spec.Host, Epoch: 1}
+	refuse := func(job int64, id string) {
+		t.Helper()
+		req := tier1writer.GuardedDirLaneReserveRequest{PlanningSequence: initial.State.Sequence, PlanUntil: time.Now().Add(time.Minute), BackingBytes: h.Spec.AllocatedBytes,
+			MutationHeader: tier1writer.MutationHeader{Generation: initial.Generation, OperationID: tier1writer.DeterministicOperationID("pending-source-test", id)},
+			Reservation:    admission.DirLaneReservation{LaneID: key.ReservationID(), Controller: x.Controller, GroupID: x.Group, Host: h.Spec.Host, Epoch: 1, RepositoryNumericID: h.Numeric, WorkflowDefinitionID: h.Workflow, WorkflowJobID: job, Pool: h.Spec.GARMPoolID, RequestKey: key.AllocationID()}}
+		if _, err := h.Client.ReserveDirLane(ctx, req); err == nil {
+			t.Fatalf("accepted unserved stock work %s", id)
+		}
+	}
+	x.Queue(0, 91)
+	refuse(9000, "absent")
+	x.QueueLocked(0, 91, h.Spec.RepositoryID)
+	refuse(91, "locked")
 	x.QueueBoth(91, 92)
 	if r := a.drive(t); r.Ready != nil || !hold.dropped {
 		t.Fatalf("first claim did not commit before lost acknowledgement %+v", r)

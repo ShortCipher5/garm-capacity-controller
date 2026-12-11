@@ -75,7 +75,7 @@ func observeOfflineCapReads(ctx context.Context, store *admission.SQLiteStore, g
 		profile.SourceIdentity != scope.GARMSource || profile.Resources.Runners != 1 || resources(profile.Resources) != proposal.Size {
 		return fail()
 	}
-	binding, ok := state.HostBindings[proposal.Host]
+	binding, ok := state.PoolBinding(proposal.Pool, proposal.Host)
 	if !ok || binding.Sequence <= 0 {
 		return fail()
 	}

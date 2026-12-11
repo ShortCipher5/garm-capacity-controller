@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirfence"
@@ -33,6 +34,17 @@ func (r *renderer) renderLaneGenerationServices() {
 	writer := readGenerationDoc(writerPath)
 	entries := writer["guarded_dir"].([]any)
 	var birthLeaves []string
+	gateway := readGenerationDoc(filepath.Join(r.out, "gateway-lanes.json"))
+	stockRead := gateway["garm"].(map[string]any)
+	authorities := map[string]admission.StockProviderAuthority{}
+	for _, v := range gateway["stock_provider_scopes"].([]any) {
+		var authority admission.StockProviderAuthority
+		raw, err := json.Marshal(v)
+		if err != nil || json.Unmarshal(raw, &authority) != nil {
+			fatal(fmt.Errorf("decode gateway stock scope"))
+		}
+		authorities[authority.PoolID] = authority
+	}
 	for i, name := range r.order {
 		h := r.hosts[name]
 		a := h.allocation
@@ -78,13 +90,18 @@ func (r *renderer) renderLaneGenerationServices() {
 				leaf = makeLeaf("fence-ca", role, false)
 				readers = append(readers, spkiPin(leaf))
 			}
-			sources[role] = dircustody.GenerationSource{WriterPublicKey: writerKey, HandoffDirectory: handoff, Controller: a.Controller, GroupID: a.GroupID, RepositoryID: a.RepositoryID, Pool: a.GARMPoolID, Host: name, FenceEndpoint: url(9445), FenceServerSPKI: spkiPin(peers["fence-server"]), FenceTLS: files(role, "fence", peers["fence-ca"], leaf)}
+			sources[role] = dircustody.GenerationSource{WriterPublicKey: writerKey, HandoffDirectory: handoff, Controller: a.Controller, GroupID: a.GroupID, RepositoryID: a.RepositoryID, Pool: a.GARMPoolID, Host: a.Host, FenceEndpoint: url(9445), FenceServerSPKI: spkiPin(peers["fence-server"]), FenceTLS: files(role, "fence", peers["fence-ca"], leaf)}
 		}
-		original := laneprovision.LaneKey{Controller: a.Controller, GroupID: a.GroupID, Host: name, Epoch: 1}
+		original := laneprovision.LaneKey{Controller: a.Controller, GroupID: a.GroupID, Host: a.Host, Epoch: 1}
+		if r.fourRoutes {
+			original.Pool = a.GARMPoolID
+		}
 		fence := readGenerationDoc(h.files["fence"])
+		r.scopeStatePaths(h, fence, "journal", "head_store", "state_directory")
 		delete(fence, "initial_allocation")
 		delete(fence, "pinned_head")
-		fence["generation_import"] = map[string]any{"handoff_directory": handoff, "service_uid": 65510 + i, "scope": dirfence.ScopeEnrollment{Controller: a.Controller, Host: name, Repository: a.RepositoryID, Group: a.GroupID, Pool: a.GARMPoolID, RequestKey: original.AllocationID(), Domain: a.DomainID, NativeServerKey: a.NativeServerKey, OwnerIncarnation: a.OwnerIncarnation, OwnerScope: a.OwnerScopeSHA256, PolicyDigest: a.PolicyDigest}}
+		fence["generation_import"] = map[string]any{"handoff_directory": handoff, "service_uid": 65510 + i, "scope": dirfence.ScopeEnrollment{Controller: a.Controller, Host: a.Host, Repository: a.RepositoryID, Group: a.GroupID, Pool: a.GARMPoolID, RequestKey: original.AllocationID(), Domain: a.DomainID, NativeServerKey: a.NativeServerKey, OwnerIncarnation: a.OwnerIncarnation, OwnerScope: a.OwnerScopeSHA256, PolicyDigest: a.PolicyDigest}}
+		fence["writer_enrollment_holds"] = true
 		fence["listen"] = addr(9445)
 		fence["server_tls"] = files("fence", "server", peers["fence-ca"], peers["fence-server"])
 		fence["additional_reader_spki_sha256"] = readers
@@ -141,6 +158,7 @@ func (r *renderer) renderLaneGenerationServices() {
 		writerEntry["generation_continuity"] = continuity
 		writeGenerationDoc(filepath.Join(roleDir("egress"), "egress-lanes.json"), guardian)
 		intake := readGenerationDoc(h.files["intake"])
+		r.scopeStatePaths(h, intake, "state_directory", "anchor_journal")
 		intake["generation_source"] = sources["intake"]
 		intake["generation_continuity"] = continuity
 		intake["authority_listen"] = addr(9447)
@@ -160,6 +178,7 @@ func (r *renderer) renderLaneGenerationServices() {
 		delete(intake, "mediation_ca_key_file")
 		writeGenerationDoc(filepath.Join(roleDir("intake"), "intake-lanes.json"), intake)
 		owner := readGenerationDoc(h.files["owner"])
+		r.scopeStatePaths(h, owner, "domain_dir")
 		owner["generation_source"] = sources["owner"]
 		owner["generation_continuity"] = continuity
 		owner["listen"] = addr(9443)
@@ -180,6 +199,7 @@ func (r *renderer) renderLaneGenerationServices() {
 		delete(owner, "paths")
 		delete(owner, "platform_enforcement")
 		custody := readGenerationDoc(h.files["custodian"])
+		r.scopeStatePaths(h, custody, "journal_directory")
 		custody["generation_source"] = sources["storage"]
 		custody["listen"] = addr(9444)
 		custody["server_tls"] = files("storage", "server", peers["custody-ca"], peers["custody-server"])
@@ -192,6 +212,7 @@ func (r *renderer) renderLaneGenerationServices() {
 		delete(ce, "paths")
 		delete(custody, "platform_enforcement")
 		ex := readGenerationDoc(h.files["exclusion"])
+		r.scopeStatePaths(h, ex, "journal_directory")
 		ex["generation_source"] = sources["exclusion"]
 		ex["listen"] = addr(9446)
 		ex["server_tls"] = files("exclusion", "server", peers["exclusion-ca"], peers["exclusion-server"])
@@ -223,12 +244,16 @@ func (r *renderer) renderLaneGenerationServices() {
 		commissionCA := issueCA("birth-commission-" + name)
 		commissionServer := issueLeaf(commissionCA, "commission-"+name, true)
 		observer := issueLeaf(commissionCA, "commission-observer-"+name, false)
-		machine := deterministicHex32("disposable-machine-id", name)
+		machine := deterministicHex32("disposable-machine-id", a.Host)
 		scope := dircommission.Scope{Controller: a.Controller, Host: a.Host, GroupID: a.GroupID, RepositoryID: a.RepositoryID, RepositoryNumericID: h.repoNumericID, PoolID: a.GARMPoolID, DomainID: a.DomainID, PolicyDigest: a.PolicyDigest, OwnerIncarnation: a.OwnerIncarnation, OwnerScopeSHA256: a.OwnerScopeSHA256, NativeServerKey: a.NativeServerKey, OwnerClientLeaf: sha256Hex(peers["writer-client"].cert.Raw), OwnerServerLeaf: sha256Hex(peers["owner-server"].cert.Raw), BirthClientLeaf: birthLeaf, RequestKey: original.AllocationID(), HostIdentitySHA256: machine, OnboardingSHA256: birth["onboarding_sha256"].(string)}
 		birth["initial_commissioning"] = map[string]any{"listen": addr(9455), "server_tls": files("platform", "commission-server", commissionCA, commissionServer), "observer_leaf": sha256Hex(observer.cert.Raw), "host_identity_sha256": machine, "future_owner_client_leaf": scope.OwnerClientLeaf, "future_owner_server_leaf": scope.OwnerServerLeaf, "birth_client_leaf": birthLeaf}
 		reader := dircommission.ReaderConfig{Endpoint: url(9455), ServerSPKI: spkiPin(commissionServer), TLS: files("commission-observer", "read-only", commissionCA, observer), Scope: scope}
 		writerEntry["initial_commissioning"] = reader
 		writeGenerationDoc(filepath.Join(dir, "prospective-enrollment.json"), reader)
+		approved := h.policy.Pools[a.GARMPoolID]
+		request := admission.BrokerPoolProfileRequest{SizeProfile: "small", Authority: authorities[a.GARMPoolID], Execution: admission.ExecutionImage{Controller: a.Controller, Flavor: approved.Flavor, Image: approved.Image, Fingerprint: approved.Fingerprint, Profiles: approved.ExpectedProfiles, Type: approved.Type, Arch: approved.Arch}}
+		prepare := map[string]any{"host": reader, "policy": h.policy, "request": request, "stock": map[string]any{"endpoint": stockRead["endpoint"], "server_spki_sha256": stockRead["proxy_server_key_pin"], "tls": stockRead["tls"]}}
+		writeGenerationDoc(filepath.Join(dir, "prepare-dir-birth.json"), prepare)
 
 		platform := birth["storage_platform"].(map[string]any)
 		platform["daemon_device_pin"] = map[string]any{"cgroup_path": "/sys/fs/cgroup/" + slice}
@@ -265,6 +290,11 @@ func (r *renderer) renderLaneGenerationServices() {
 				"binding":           endpoint["binding"], "pinned_head": k.initial, "owner_generation": a.OwnerIncarnation,
 				"owner_spki_sha256": spkiPin(client), "reader_spki_sha256": spkiPin(reader),
 				"head_authority": deterministicHex32(a.Host, name, "head-authority"), "head_lineage": deterministicHex32(a.Host, name, "head-lineage"), "tls": files(name, "server", ca, server)}
+			if r.fourRoutes {
+				r.scopeStatePaths(h, keeper, "journal", "head_store", "receipt_directory")
+				keeper["head_authority"] = deterministicHex32(h.poolUUID, name, "head-authority")
+				keeper["head_lineage"] = deterministicHex32(h.poolUUID, name, "head-lineage")
+			}
 			writeGenerationDoc(filepath.Join(roleDir(name), "keeper-lanes.json"), keeper)
 		}
 		writeGenerationDoc(filepath.Join(roleDir("owner"), "owner-lanes.json"), owner)

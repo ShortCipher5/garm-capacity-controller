@@ -298,6 +298,10 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 	if err != nil {
 		return ExecutionPlan{}, nil, err
 	}
+	bindings, err = poolNativeBindings(tx, request.Pool, bindings)
+	if err != nil {
+		return ExecutionPlan{}, nil, err
+	}
 	selected := ""
 	for i, id := range ids {
 		if i > 0 && ids[i-1] == id {
@@ -401,21 +405,13 @@ func sqliteCheckExecutionPlans(ctx context.Context, s *SQLiteStore) error {
 		if err != nil {
 			return err
 		}
-		config, _, _, _, err := sqliteMetadata(tx)
-		if err != nil {
-			return err
-		}
-		bindings, err := sqliteHostBindings(tx, config)
-		if err != nil {
-			return err
-		}
 		for _, key := range keys {
 			p, err := executionPlanRecord(tx, key)
 			if err != nil {
 				return err
 			}
-			binding, ok := bindings[p.Request.Host]
-			if !ok || binding.Sequence != p.HostBindingSequence {
+			binding, err := birthRouteHostBindingTx(tx, p.Request.Pool, p.Request.Host)
+			if err != nil || binding.Sequence != p.HostBindingSequence {
 				return ErrExecutionPlan
 			}
 			if r, exists := reservations[key]; exists {

@@ -86,16 +86,15 @@ func (s *Server) RegisterDirLaneTemplate(host string, tpl GuardedDirWriterEnroll
 		return ErrUnavailable
 	}
 	if b, pending := act.Spec.PendingBirthScope(key.pool); pending {
-		if !tpl.matchesBirthTemplate(b) || tpl.ObserveInitialCommission == nil || slices.ContainsFunc(routes, func(r admission.GuardedDirRoute) bool { return r.Allocation.GARMPoolID == key.pool }) {
+		if !tpl.matchesBirthTemplate(b) || tpl.ObserveInitialCommission == nil || tpl.QueuedWorkflowDefinitionID == nil || slices.ContainsFunc(routes, func(r admission.GuardedDirRoute) bool { return r.Allocation.GARMPoolID == key.pool }) {
 			return ErrUnavailable
 		}
 	} else {
+		owner, exists := act.Spec.OwnerForPool(host, key.pool)
 		if !slices.ContainsFunc(act.Spec.Scopes, func(scope admission.Tier1ScopePin) bool {
 			return scope.Host == host && scope.PoolID == key.pool && scope.RepositoryID == a.RepositoryID && scope.GroupID == a.GroupID &&
 				scope.StorageBackend == nativeidentity.DirStorageBackend && scope.Authority.ProviderName == tpl.Provider.Stock.Provider
-		}) || !slices.ContainsFunc(act.Spec.Owners, func(o admission.Tier1OwnerIdentityPin) bool {
-			return o.Host == host && o.DomainID == tpl.Provider.Policy.DomainID() && o.PolicyDigest == tpl.Provider.Policy.Digest()
-		}) {
+		}) || !exists || owner.DomainID != tpl.Provider.Policy.DomainID() || owner.PolicyDigest != tpl.Provider.Policy.Digest() {
 			return ErrUnavailable
 		}
 	}
@@ -261,7 +260,9 @@ func (s *Server) enrollLane(ctx context.Context, act admission.Tier1ActivationRe
 		if err != nil {
 			return tpl, err
 		}
-		if err = s.store.PromoteDirBirthScope(ctx, authority.generation, authority.peer, route, descriptor, epoch, stock, provider.Policy); err != nil {
+		if err = tpl.Fence.WithCurrent(ctx, a, func(gateCtx context.Context) error {
+			return s.store.PromoteDirBirthScope(gateCtx, authority.generation, authority.peer, route, descriptor, epoch, stock, provider.Policy)
+		}); err != nil {
 			return tpl, err
 		}
 		var current admission.Tier1WriterAuthorityState

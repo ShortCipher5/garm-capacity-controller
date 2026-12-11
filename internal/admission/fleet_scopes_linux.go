@@ -29,6 +29,7 @@ type FleetScopeChange struct {
 }
 type FleetScopeRow struct {
 	FleetScopeIdentity
+	BirthReceipt       string `json:"birth_receipt_sha256,omitempty"`
 	SizeProfile        string `json:"size_profile"`
 	HostMode           string `json:"host_mode"`
 	RepositoryLimit    int64  `json:"repository_limit"`
@@ -71,10 +72,6 @@ func fleetScopesTx(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthor
 	if err != nil {
 		return out, err
 	}
-	bindings, err := sqliteHostBindings(tx, config)
-	if err != nil {
-		return out, err
-	}
 	profiles, err := sqliteBrokerPoolProfiles(tx)
 	if err != nil {
 		return out, err
@@ -82,15 +79,6 @@ func fleetScopesTx(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthor
 	groups, err := indexGroups(policy)
 	if err != nil {
 		return out, err
-	}
-	owners := map[string]Tier1OwnerIdentityPin{}
-	for _, o := range act.Spec.Owners {
-		b := bindings[o.Host]
-		d, err := nativeDomainRecord(tx, o.DomainBindingSequence)
-		if err != nil || b.Sequence == 0 || d.Spec.HostBindingSequence != b.Sequence || d.Spec.Host != o.Host || d.Spec.Controller != act.Spec.ControllerID || d.Spec.DomainID != o.DomainID || d.Spec.PolicyDigest != o.PolicyDigest || d.Spec.OwnerClientLeaf != o.OwnerClientLeaf || d.Spec.OwnerServerLeaf != o.OwnerServerLeaf {
-			return out, ErrDenied
-		}
-		owners[o.Host] = o
 	}
 	out = FleetScopes{Generation: auth.Generation, Revision: policy.Revision, Scopes: []FleetScopeRow{}}
 	repos := map[string]BrokerRepositoryPolicy{}
@@ -107,35 +95,69 @@ func fleetScopesTx(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthor
 		}
 		paused[r.ID] = saved != nil
 	}
+	// Physical owner rows and prospective birth receipts are rendered differently.
+	// They share only the policy ceiling calculation for a fixed host/pool.
+	type capacityScope struct {
+		id                                      FleetScopeIdentity
+		size, source, fingerprint, birthReceipt string
+		resources                               Resources
+		domain, host, profile                   int64
+	}
+	var capacity []capacityScope
 	for _, sc := range act.Spec.Scopes {
-		group := groups.groups[sc.GroupID]
-		repo := repos[sc.RepositoryID]
-		pool := pools[sc.PoolID]
 		profile := profiles[sc.PoolID]
-		host := config.Hosts[sc.Host]
-		binding := bindings[sc.Host]
-		owner := owners[sc.Host]
-		if group.ID == "" || repo.ID == "" || pool.ID == "" || !group.includesPool(sc.RepositoryID, sc.PoolID) || !slices.Contains(group.Hosts, sc.Host) || profile.Authority != sc.Authority || profile.Repository != sc.RepositoryID || !slices.Contains(config.Pools[sc.PoolID].Hosts, sc.Host) || !slices.ContainsFunc(profile.Domains, func(d BrokerProfileDomain) bool {
-			return d.Host == sc.Host && d.Sequence == owner.DomainBindingSequence && d.HostBindingSequence == binding.Sequence && d.DomainID == owner.DomainID && d.PolicyDigest == owner.PolicyDigest
+		host, err := birthRouteHostBindingTx(tx, sc.PoolID, sc.Host)
+		if err != nil {
+			return out, err
+		}
+		owner, ok := act.Spec.OwnerForPool(sc.Host, sc.PoolID)
+		if !ok {
+			return out, ErrDenied
+		}
+		dom, err := nativeDomainRecord(tx, owner.DomainBindingSequence)
+		if err != nil || dom.Spec.Controller != act.Spec.ControllerID || dom.Spec.Host != sc.Host || dom.Spec.HostBindingSequence != host.Sequence || dom.Spec.DomainID != owner.DomainID || dom.Spec.PolicyDigest != owner.PolicyDigest || dom.Spec.OwnerClientLeaf != owner.OwnerClientLeaf || dom.Spec.OwnerServerLeaf != owner.OwnerServerLeaf {
+			return out, ErrDenied
+		}
+		if profile.Authority != sc.Authority || profile.Repository != sc.RepositoryID || !slices.ContainsFunc(profile.Domains, func(d BrokerProfileDomain) bool {
+			return d.Host == sc.Host && d.Sequence == owner.DomainBindingSequence && d.HostBindingSequence == host.Sequence && d.DomainID == owner.DomainID && d.PolicyDigest == owner.PolicyDigest
 		}) {
 			return out, ErrDenied
 		}
-		ceiling := scopeSlots(profile.Resources, config.Global, config.Pools[sc.PoolID].Budget, host.Budget, group.Limit)
-		if q, ok := group.ProfileLimits[profile.SizeProfile]; ok {
+		capacity = append(capacity, capacityScope{id: FleetScopeIdentity{sc.Host, sc.GroupID, sc.RepositoryID, sc.PoolID}, size: profile.SizeProfile, resources: profile.Resources, source: profile.SourceIdentity, fingerprint: profile.PoolFingerprint, domain: owner.DomainBindingSequence, host: host.Sequence, profile: profile.Sequence})
+	}
+	for _, b := range act.Spec.BirthScopes {
+		sc := b.Scope
+		if _, pending := act.Spec.PendingBirthScope(sc.PoolID); !pending {
+			continue
+		}
+		capacity = append(capacity, capacityScope{id: FleetScopeIdentity{sc.Host, sc.GroupID, sc.RepositoryID, sc.PoolID}, size: b.SizeProfile, resources: b.Resources, source: b.SourceIdentity, fingerprint: b.PoolFingerprint, birthReceipt: b.ReceiptSHA256})
+	}
+	for _, c := range capacity {
+		sc := c.id
+		group, repo, pool, host := groups.groups[sc.GroupID], repos[sc.RepositoryID], pools[sc.PoolID], config.Hosts[sc.Host]
+		if group.ID == "" || repo.ID == "" || pool.ID == "" || !group.includesPool(sc.RepositoryID, sc.PoolID) || !slices.Contains(group.Hosts, sc.Host) || !slices.Contains(config.Pools[sc.PoolID].Hosts, sc.Host) {
+			return out, ErrDenied
+		}
+		ceiling := scopeSlots(c.resources, config.Global, config.Pools[sc.PoolID].Budget, host.Budget, group.Limit)
+		if q, ok := group.ProfileLimits[c.size]; ok {
 			ceiling = min(ceiling, q)
 		}
 		if sub := groups.subdivision[sc.PoolID]; sub != "" {
 			g := groups.groups[sub]
-			ceiling = min(ceiling, scopeSlots(profile.Resources, g.Limit))
-			if q, ok := g.ProfileLimits[profile.SizeProfile]; ok {
+			ceiling = min(ceiling, scopeSlots(c.resources, g.Limit))
+			if q, ok := g.ProfileLimits[c.size]; ok {
 				ceiling = min(ceiling, q)
 			}
 		}
 		if repo.MaxRunners > 0 {
 			ceiling = min(ceiling, repo.MaxRunners)
 		}
-		row := FleetScopeRow{FleetScopeIdentity: FleetScopeIdentity{sc.Host, sc.GroupID, sc.RepositoryID, sc.PoolID}, HostMode: host.Mode, SizeProfile: profile.SizeProfile, MaxRunners: ceiling, RepositoryLimit: repo.MaxRunners, PoolLimit: pool.MaxRunners,
-			ActivationSequence: strconv.FormatInt(act.RecordSequence, 10), HostSequence: strconv.FormatInt(binding.Sequence, 10), OwnerSequence: strconv.FormatInt(owner.DomainBindingSequence, 10), ProfileSequence: strconv.FormatInt(profile.Sequence, 10)}
+		row := FleetScopeRow{FleetScopeIdentity: sc, HostMode: host.Mode, SizeProfile: c.size, MaxRunners: ceiling, RepositoryLimit: repo.MaxRunners, PoolLimit: pool.MaxRunners, BirthReceipt: c.birthReceipt, ActivationSequence: strconv.FormatInt(act.RecordSequence, 10)}
+		if c.birthReceipt == "" {
+			row.HostSequence = strconv.FormatInt(c.host, 10)
+			row.OwnerSequence = strconv.FormatInt(c.domain, 10)
+			row.ProfileSequence = strconv.FormatInt(c.profile, 10)
+		}
 		switch {
 		case auth.GrantsPaused:
 			row.Status = "grants_paused"
@@ -147,6 +169,10 @@ func fleetScopesTx(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthor
 			row.Status = "inventory_unavailable"
 		case ceiling < 1:
 			row.Status = "capacity_unavailable"
+		case c.birthReceipt != "" && pool.MaxRunners > 0 && repo.MaxRunners > 0:
+			row.Status = "first_birth_enabled"
+		case c.birthReceipt != "":
+			row.Status = "ready_to_enable_first_birth"
 		case pool.MaxRunners > 0:
 			row.Status = "placements_enabled"
 		default:
@@ -157,7 +183,7 @@ func fleetScopesTx(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthor
 			Activation, Source, Fingerprint string
 			Generation                      uint64
 			Revision                        int64
-		}{row, act.PayloadHash, profile.SourceIdentity, profile.PoolFingerprint, auth.Generation, policy.Revision})
+		}{row, act.PayloadHash, c.source, c.fingerprint, auth.Generation, policy.Revision})
 		row.Review = evidenceDigest(raw)
 		out.Scopes = append(out.Scopes, row)
 	}
@@ -208,7 +234,7 @@ func (s *SQLiteStore) EnableCommissionedPool(ctx context.Context, env Tier1Write
 		if row.Review != change.Review {
 			return nil, ErrBrokerConflict
 		}
-		if row.Status != "ready_to_enable" || change.MaxRunners > row.MaxRunners {
+		if (row.Status != "ready_to_enable" && row.Status != "ready_to_enable_first_birth") || change.MaxRunners > row.MaxRunners {
 			return nil, ErrDenied
 		}
 		for n := range p.Repositories {

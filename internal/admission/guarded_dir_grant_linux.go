@@ -48,11 +48,10 @@ func (s *SQLiteStore) ActiveIssueGuardedDirGrant(ctx context.Context, env Tier1W
 		if err != nil {
 			return nil, err
 		}
-		bindings, err := sqliteHostBindings(tx, cfg)
+		b, err := birthRouteHostBindingTx(tx, a.GARMPoolID, a.Host)
 		if err != nil {
 			return nil, err
 		}
-		b := bindings[a.Host]
 		if b.Sequence != grant.HostBindingSequence || !guardedDirHostMatches(pin, b) {
 			return nil, ErrGuardedDirLifecycle
 		}

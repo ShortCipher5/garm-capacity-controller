@@ -39,6 +39,7 @@ const (
 
 type GuardedDirWriterEnrollment struct {
 	ObserveInitialCommission func(context.Context) (dircommission.Observation, error)
+	QueuedWorkflowDefinitionID func(context.Context, string, int64, int64) (int64, error)
 	GenerationContinuity     *dircapsule.GenerationContinuity
 	GenerationIntake         *dirintake.AuthorityClient
 	Provider                 *GuardedDirProviderEnrollment

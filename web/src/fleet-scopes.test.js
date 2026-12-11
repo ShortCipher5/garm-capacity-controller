@@ -14,3 +14,12 @@ test("scope review preserves exact enrollment sequences and safe positive limits
   assert.throws(()=>validateFleetScopes({...valid,scopes:[row,row]}));
   assert.throws(()=>validateFleetScopes({...valid,revision:Number.MAX_SAFE_INTEGER+1}));
 });
+
+test("first-generation rows carry an original commissioning receipt before physical enrollment",()=>{
+ const row={host:"new",group_id:"group",repository_id:"repo",pool_id:"pool",size_profile:"small",host_mode:"enabled",repository_limit:0,pool_limit:0,max_runners:1,
+  status:"ready_to_enable_first_birth",activation_sequence:"53",host_binding_sequence:"",owner_binding_sequence:"",profile_sequence:"",birth_receipt_sha256:"a".repeat(64),review_sha256:"b".repeat(64)};
+ const view={generation:1,revision:2,scopes:[row]};
+ assert.equal(validateFleetScopes(view),view);
+ assert.throws(()=>validateFleetScopes({...view,scopes:[{...row,birth_receipt_sha256:undefined}]}));
+ assert.throws(()=>validateFleetScopes({...view,scopes:[{...row,profile_sequence:"9"}]}));
+});

@@ -29,8 +29,9 @@ import (
 const usage = "capacity-dir-fence provision|preflight|serve [--allow-experimental-dir-fence] PRIVATE_CONFIG"
 
 type configuration struct {
-	AdditionalReaders []string `json:"additional_reader_spki_sha256,omitempty"`
-	GenerationImport  *struct {
+	WriterEnrollmentHolds bool     `json:"writer_enrollment_holds,omitempty"`
+	AdditionalReaders     []string `json:"additional_reader_spki_sha256,omitempty"`
+	GenerationImport      *struct {
 		ServiceUID       uint32                   `json:"service_uid"`
 		HandoffDirectory string                   `json:"handoff_directory"`
 		Scope            dirfence.ScopeEnrollment `json:"scope"`
@@ -67,7 +68,7 @@ func load(path string, dst *configuration) error {
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if dec.Decode(dst) != nil || dec.Decode(new(any)) != io.EOF {
+	if dec.Decode(dst) != nil || dec.Decode(new(any)) != io.EOF || dst.WriterEnrollmentHolds && dst.GenerationImport == nil {
 		return dirfence.ErrUnavailable
 	}
 	return nil
@@ -159,11 +160,15 @@ func serve(ctx context.Context, cfg configuration) error {
 		return err
 	}
 	defer svc.Close()
-	srv, err := dirfence.NewServer(cfg.Listen, trust, svc, dirfence.ServerRoles{
+	roles := dirfence.ServerRoles{
 		AdditionalReaders: cfg.AdditionalReaders, OwnerSPKI: cfg.OwnerSPKI,
 		ReaderSPKI:   cfg.ReaderSPKI,
 		PromoterSPKI: cfg.PromoterSPKI,
-	})
+	}
+	if cfg.WriterEnrollmentHolds && cfg.GenerationImport != nil {
+		roles.WriterEnrollmentRequestKey = cfg.GenerationImport.Scope.RequestKey
+	}
+	srv, err := dirfence.NewServer(cfg.Listen, trust, svc, roles)
 	if err != nil {
 		return err
 	}

@@ -160,7 +160,7 @@ func originalPreparationPlan(tx *sql.Tx, r garmprotocol.PreparationRequest, a Pr
 	if err != nil || !validRequest(reserved) || !validState(state) || reserved != plan.Request {
 		return ExecutionPlan{}, "", ErrOriginalPreparation
 	}
-	binding, err := scanHostBinding(tx.QueryRow("SELECT host,server_key,origin,scope,server_name,server_version,bound_sequence,bound_at FROM host_bindings WHERE host=?", plan.Request.Host).Scan)
+	binding, err := birthRouteHostBindingTx(tx, plan.Request.Pool, plan.Request.Host)
 	if err != nil || binding.Sequence != plan.HostBindingSequence {
 		return ExecutionPlan{}, "", ErrOriginalPreparation
 	}

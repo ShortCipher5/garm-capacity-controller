@@ -188,7 +188,7 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 	for _, g := range state.Grants {
 		if g.RedeemableAt(opt.Now) && (state.Policy.Revision == 0 || g.EvidenceBound) {
 			profile, exists := profiles[g.Spec.Authority.PoolID]
-			binding, bound := state.HostBindings[g.Spec.Host]
+			binding, bound := state.PoolBinding(g.Spec.Authority.PoolID, g.Spec.Host)
 			host, hostKnown := s.Hosts[g.Spec.Host]
 			eligible := false
 			for _, id := range state.Config.Pools[g.Spec.Authority.PoolID].Hosts {

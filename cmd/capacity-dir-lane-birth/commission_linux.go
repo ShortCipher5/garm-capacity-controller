@@ -67,12 +67,7 @@ func makeCommissioner(c config, onboard dircustody.OnboardingConfig, native tls.
 	}
 	key := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
 	serverPin := hex.EncodeToString(key[:])
-	a := c.Storage
-	id := laneprovision.LaneKey{Controller: a.Controller, Host: a.Host, GroupID: a.GroupID, Epoch: 1}
-	if c.PoolScoped {
-		id.Pool = a.GARMPoolID
-	}
-	scope := dircommission.Scope{BirthClientLeaf: k.BirthClientLeaf, Controller: a.Controller, Host: a.Host, GroupID: a.GroupID, RepositoryID: a.RepositoryID, RepositoryNumericID: c.RepositoryNumericID, PoolID: a.GARMPoolID, DomainID: a.DomainID, PolicyDigest: a.PolicyDigest, OwnerIncarnation: a.OwnerIncarnation, OwnerScopeSHA256: a.OwnerScopeSHA256, NativeServerKey: a.NativeServerKey, OwnerClientLeaf: k.OwnerClientLeaf, OwnerServerLeaf: k.OwnerServerLeaf, RequestKey: id.AllocationID(), HostIdentitySHA256: k.HostIdentity, OnboardingSHA256: c.OnboardingDigest}
+	scope := firstScope(c)
 	inspect := func(ctx context.Context) (string, error) {
 		boot, err := nativecapsule.CommissioningBootID(scope.HostIdentitySHA256)
 		if err != nil {
@@ -103,4 +98,14 @@ func (c *commissioner) serve(ctx context.Context) error {
 		return nil
 	}
 	return err
+}
+
+func firstScope(c config) dircommission.Scope {
+	k := c.Commissioning
+	a := c.Storage
+	id := laneprovision.LaneKey{Controller: a.Controller, Host: a.Host, GroupID: a.GroupID, Epoch: 1}
+	if c.PoolScoped {
+		id.Pool = a.GARMPoolID
+	}
+	return dircommission.Scope{BirthClientLeaf: k.BirthClientLeaf, Controller: a.Controller, Host: a.Host, GroupID: a.GroupID, RepositoryID: a.RepositoryID, RepositoryNumericID: c.RepositoryNumericID, PoolID: a.GARMPoolID, DomainID: a.DomainID, PolicyDigest: a.PolicyDigest, OwnerIncarnation: a.OwnerIncarnation, OwnerScopeSHA256: a.OwnerScopeSHA256, NativeServerKey: a.NativeServerKey, OwnerClientLeaf: k.OwnerClientLeaf, OwnerServerLeaf: k.OwnerServerLeaf, RequestKey: id.AllocationID(), HostIdentitySHA256: k.HostIdentity, OnboardingSHA256: c.OnboardingDigest}
 }

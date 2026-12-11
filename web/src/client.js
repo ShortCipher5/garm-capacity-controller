@@ -62,6 +62,7 @@ export function validateOverview(value) {
     !/^[0-9a-f]{64}$/.test(value.policy_revision) ||
     !bool(value.experimental_provisioning_enabled) ||
     !bool(value.admission_ready) ||
+    (Object.hasOwn(value, "guarded_inventory_hold") && !["guarded_inventory_source_missing", "guarded_inventory_stock_incomplete", "guarded_inventory_physical_incomplete", "guarded_inventory_identity_mismatch"].includes(value.guarded_inventory_hold)) ||
     !integer(value.epoch) ||
     !integer(value.immutable_execution_plans) ||
     !integer(value.legacy_unplanned_reservations) ||

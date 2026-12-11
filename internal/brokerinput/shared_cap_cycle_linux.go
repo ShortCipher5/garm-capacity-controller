@@ -88,7 +88,7 @@ func grantCycleWithSharedCapEvidence(ctx context.Context, store *admission.SQLit
 			continue
 		}
 		host := poolCfg.Hosts[0]
-		hostBinding, hOK := state.HostBindings[host]
+		hostBinding, hOK := state.PoolBinding(poolID, host)
 		if !hOK {
 			continue
 		}

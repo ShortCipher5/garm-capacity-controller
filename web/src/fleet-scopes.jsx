@@ -46,7 +46,7 @@ export function FleetScopes({read, generation}) {
       const receipt=await saveFleetChange(credential,generation,{scope_change},{operationId,signal:op.signal});
       if (active.current!==op) return;
       rememberPolicyRequest("",receiptScope);setPending("");
-      setMessage("Pool capacity enabled. Writer audit event "+receipt.audit_sequence+". Reload the scopes to see current limits.");
+      setMessage((review.birth_receipt_sha256 ? "First-generation reservation enabled. Writer audit event " : "Pool capacity enabled. Writer audit event ")+receipt.audit_sequence+". Reload the scopes to see current limits.");
     } catch(err) {
       if (active.current!==op) return;
       if (!err.operationId) {rememberPolicyRequest("",receiptScope);setPending("");}
@@ -64,18 +64,18 @@ export function FleetScopes({read, generation}) {
       <thead><tr><th>Server / group</th><th>Repository / pool</th><th>Profile</th><th>Pool limit</th><th>Status</th></tr></thead>
       <tbody>{view.scopes.map(s=><tr key={JSON.stringify([s.host,s.group_id,s.repository_id,s.pool_id])}>
         <td>{s.host}<br/>{s.group_id}</td><td>{s.repository_id}<br/>{s.pool_id}</td><td>{s.size_profile || "Unavailable"}</td><td>{s.pool_limit}</td>
-        <td>{scopeStatus[s.status]} {generation && !pending && s.status==="ready_to_enable" && <button type="button" className="quiet" onClick={()=>{setReview(s);setLimit("1");setMessage("");}}>Review pool capacity</button>}</td>
+        <td>{scopeStatus[s.status]} {generation && !pending && ["ready_to_enable","ready_to_enable_first_birth"].includes(s.status) && <button type="button" className="quiet" onClick={()=>{setReview(s);setLimit("1");setMessage("");}}>{s.birth_receipt_sha256?"Review first-generation capacity":"Review pool capacity"}</button>}</td>
       </tr>)}</tbody>
     </table></div> : <p>No commissioned pools.</p>)}
     {review && <form aria-label="Enable commissioned pool" onSubmit={apply}>
-      <p>Enable placements for pool <code>{review.pool_id}</code> in repository <code>{review.repository_id}</code> on {review.host}, group <code>{review.group_id}</code>, using profile {review.size_profile}.</p>
+      <p>{review.birth_receipt_sha256?"Reserve a first generation for pool":"Enable placements for pool"} <code>{review.pool_id}</code> in repository <code>{review.repository_id}</code> on {review.host}, group <code>{review.group_id}</code>, using profile {review.size_profile}.</p>
       <p>Current pool limit {review.pool_limit}. Policy ceiling for this change {review.max_runners}.
         {" "}Repository runner limit after this change: {review.repository_limit || Number(limit) || 0} (currently {review.repository_limit}).</p>
-      <details><summary>Enrollment receipts</summary><p>Writer activation {review.activation_sequence} · Host binding {review.host_binding_sequence} · Owner binding {review.owner_binding_sequence} · Profile {review.profile_sequence}.</p></details>
+      <details><summary>Enrollment receipts</summary><p>Writer activation {review.activation_sequence}</p>{review.birth_receipt_sha256 ? <p>Prospective host receipt <code>{review.birth_receipt_sha256}</code>. Physical owner and profile registration follow measured first-generation creation.</p> : <p>Host binding {review.host_binding_sequence} · Owner binding {review.owner_binding_sequence} · Profile {review.profile_sequence}.</p>}</details>
       <label>New pool runner limit<input type="number" min="1" max={review.max_runners} required value={limit} onChange={e=>setLimit(e.target.value)}/></label>
       <label>Audit reason<input name="reason" required maxLength={240}/></label>
       <label>Management write token<input required type="password" ref={token} autoComplete="off" spellCheck={false}/></label>
-      <button type="submit" disabled={busy}>Enable pool placements</button>
+      <button type="submit" disabled={busy}>{review.birth_receipt_sha256?"Enable first-generation reservation":"Enable pool placements"}</button>
       <button type="button" className="quiet" disabled={busy} onClick={()=>setReview(null)}>Cancel</button>
     </form>}
     {message && <p role="status">{message}</p>}

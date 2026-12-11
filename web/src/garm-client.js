@@ -274,6 +274,12 @@ export async function applyStockRepositoryLifecycle(token, action, request, { si
     }
     return view;
   }
+  if (action==="link-policy" && request.new_route_review_sha256) {
+    if (view?.repository_id!==request.repository_id || view.pool_id!==request.pool_id || view.host_id!==request.host_id ||
+        view.review_sha256!==request.new_route_review_sha256 || !Number.isSafeInteger(view.sequence) || view.sequence<=0)
+      throw new Error("The stock preparation receipt could not be verified. Reload the repository lifecycle.");
+    return view;
+  }
   if (view?.repository_id!==request.repository_id || (action==="verify-removal"?
     view.status!=="verified_native_removal" || !Number.isFinite(Date.parse(view.observed_at)):
     view.linked!==true || view.pool_id!==request.pool_id || view.policy_revision!==request.revision+1)) {

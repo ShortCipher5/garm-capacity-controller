@@ -66,8 +66,14 @@ func stockRouteCatalog(tx *sql.Tx, create bool) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if !exists && !create {
-		return false, nil
+	if !exists {
+		var partial bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name IN ('stock_prepared_activations','stock_prepared_blocks_grant','stock_prepared_blocks_reservation','stock_prepared_blocks_positive_policy'))").Scan(&partial); err != nil || partial {
+			return false, ErrDenied
+		}
+		if !create {
+			return false, nil
+		}
 	}
 	if _, err = preparedStockCatalog.check(tx, create); err != nil {
 		return false, err
@@ -300,4 +306,74 @@ func releasePreparedStockRoutes(tx *sql.Tx, spec Tier1ActivationSpec, seq int64)
 		return ErrTier1NotActivated
 	}
 	return nil
+}
+
+// A newly prepared fleet has no physical first generation to inventory yet.
+// Its first membership edit may include only specifically held routes and
+// disabled, currently enrolled hosts on a ledger that has never admitted work.
+func firstPreparedStockGroups(tx *sql.Tx, old, next BrokerPolicy) bool {
+	if len(old.Groups) != 0 || len(next.Groups) == 0 {
+		return false
+	}
+	exists, err := stockRouteCatalog(tx, false)
+	if err != nil || !exists {
+		return false
+	}
+	var used bool
+	if tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM reservations UNION ALL SELECT 1 FROM inventory UNION ALL SELECT 1 FROM host_bindings UNION ALL SELECT 1 FROM broker_grants UNION ALL SELECT 1 FROM broker_grant_batches UNION ALL SELECT 1 FROM native_domain_bindings UNION ALL SELECT 1 FROM broker_pool_profiles UNION ALL SELECT 1 FROM stock_prepared_activations LIMIT 1)`).Scan(&used) != nil || used {
+		return false
+	}
+	pinned := map[string]string{}
+	for _, r := range next.Repositories {
+		for _, p := range r.Pools {
+			if r.MaxRunners != 0 || p.MaxRunners != 0 || p.WarmIdle != 0 {
+				return false
+			}
+			var raw, digest string
+			var seq int64
+			if tx.QueryRow("SELECT payload,digest,sequence FROM stock_prepared_routes WHERE repository_id=? AND pool_id=?", r.ID, p.ID).Scan(&raw, &digest, &seq) != nil {
+				return false
+			}
+			var rec preparedStockRoute
+			if json.Unmarshal([]byte(raw), &rec) != nil || !nativeAuditMatches(tx, seq, "stock_route_prepared", digest) {
+				return false
+			}
+			serialized, hash, err := grantHash(rec)
+			if err != nil || serialized != raw || hash != digest || rec.Source.Stock.RepositoryID != r.ID || rec.Source.Stock.PoolID != p.ID {
+				return false
+			}
+			e, err := tier2StockStageEnrollmentTx(context.Background(), tx, rec.Target)
+			if err != nil || e != rec.Enrollment {
+				return false
+			}
+			pinned[p.ID] = e.HostID
+		}
+	}
+	for _, g := range next.Groups {
+		memberships := slices.Clone(g.Pools)
+		for _, r := range next.Repositories {
+			if slices.Contains(g.Repositories, r.ID) {
+				for _, pool := range r.Pools {
+					memberships = append(memberships, pool.ID)
+				}
+			}
+		}
+		if len(g.Hosts) == 0 || len(memberships) == 0 {
+			return false
+		}
+		members := map[string]bool{}
+		for _, pool := range memberships {
+			host, ok := pinned[pool]
+			if !ok || !slices.Contains(g.Hosts, host) {
+				return false
+			}
+			members[host] = true
+		}
+		for _, host := range g.Hosts {
+			if !members[host] {
+				return false
+			}
+		}
+	}
+	return true
 }

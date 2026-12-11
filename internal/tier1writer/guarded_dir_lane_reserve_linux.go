@@ -93,6 +93,9 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 					return
 				}
 				fence.PendingOwnership, err = template.ObservePool(r.Context(), b.Authority)
+				if err == nil {
+					fence.PendingJob, err = template.ObservePendingBirthJob(r.Context(), b, a)
+				}
 				if err != nil {
 					failed("dir_held")
 					return

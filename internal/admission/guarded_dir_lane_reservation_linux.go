@@ -170,7 +170,12 @@ func DiskChargeCoversBacking(diskMiB int64, backingBytes uint64) bool {
 	return diskMiB > 0 && backingBytes > 0 && uint64(diskMiB) >= 1+(backingBytes-1)/(1<<20)
 }
 
+type DirLaneJobCheck func(Tier1BirthScope, DirLaneReservation, time.Time) (time.Time, bool)
+
 type DirLanePlanFence struct {
+	// PendingJob inspects a complete, writer-fetched managed stock snapshot.
+	// It performs no external I/O while the transaction holds the writer lock.
+	PendingJob       DirLaneJobCheck
 	PendingOwnership stockidentity.Observation
 	PendingHost      dircommission.Observation
 	BackingBytes     uint64
@@ -208,7 +213,17 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 				plans[0].BackingBytes == 0 || !pendingBirthEvidence(b, in, plans[0], s.now()) {
 				return nil, ErrGuardedDirLifecycle
 			}
+			if plans[0].PendingJob == nil {
+				return nil, ErrGuardedDirLifecycle
+			}
+			queueExpiry, ok := plans[0].PendingJob(b, in, s.now())
+			if !ok || !queueExpiry.After(s.now()) {
+				return nil, ErrGuardedDirLifecycle
+			}
 			birthExpiry = plans[0].PendingHost.ObservedAt().Add(15 * time.Second)
+			if queueExpiry.Before(birthExpiry) {
+				birthExpiry = queueExpiry
+			}
 			if expiry := plans[0].PendingOwnership.ObservedAt().Add(15 * time.Second); expiry.Before(birthExpiry) {
 				birthExpiry = expiry
 			}
@@ -307,19 +322,6 @@ func (s *SQLiteStore) ReleaseDirLane(ctx context.Context, env Tier1WriterEnvelop
 	return replay, seq, err
 }
 
-// consumeDirLaneReservation transfers the slot from the in-flight lane
-// reservation to the placement charge in the SAME transaction that issues
-// the grant, so the group slot is occupied exactly once across reserve,
-// transfer and release. It no-ops when the table does not exist yet.
-func laneOwnerAuthorized(act Tier1ActivationRecord, host, peer string) bool {
-	for _, owner := range act.Spec.Owners {
-		if owner.Host == host && owner.OwnerClientLeaf == peer {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *SQLiteStore) checkDirLaneCapacity(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState, peer string, r DirLaneReservation, now time.Time, size *Resources) error {
 	if auth.GrantsPaused || auth.Status != "active" || r.Controller != act.Spec.ControllerID || !act.Spec.AuthorizesLanePeer(r.Host, r.Pool, peer) {
 		return ErrGuardedDirLifecycle
@@ -372,6 +374,10 @@ func (s *SQLiteStore) checkDirLaneCapacity(tx *sql.Tx, act Tier1ActivationRecord
 			return ErrGuardedDirLifecycle
 		}
 		bindings, err := sqliteHostBindings(tx, config)
+		if err != nil {
+			return err
+		}
+		bindings, err = poolNativeBindings(tx, r.Pool, bindings)
 		if err != nil {
 			return err
 		}

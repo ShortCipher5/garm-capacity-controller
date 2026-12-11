@@ -11,18 +11,57 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 )
 
+// Read through the same protected stock route used for grant revalidation.
+func observeLaneQueue(ctx context.Context, lane GuardedDirWriterEnrollment, authority admission.StockProviderAuthority) (garmapi.DemandObservation, error) {
+	if lane.Provider == nil {
+		return garmapi.DemandObservation{}, ErrUnavailable
+	}
+	a, source := lane.Route.Allocation, lane.Provider.Stock
+	client, err := garmapi.NewManagedDemand(source.Endpoint, source.ManagedServerKeyPin, a.Controller, source.TLS, []string{authority.ProviderName}, []string{a.RepositoryID})
+	if err != nil {
+		return garmapi.DemandObservation{}, err
+	}
+	defer client.Close()
+	return client.Observe(ctx)
+}
+
+// ObservePendingBirthJob binds one managed queued job to the immutable GitHub
+// repository and the numeric workflow definition on its parent run.
+func (lane GuardedDirWriterEnrollment) ObservePendingBirthJob(ctx context.Context, b admission.Tier1BirthScope, requested admission.DirLaneReservation) (admission.DirLaneJobCheck, error) {
+	if lane.QueuedWorkflowDefinitionID == nil || requested.Pool != b.Scope.PoolID || requested.RepositoryNumericID != b.Scope.RepositoryNumericID || requested.WorkflowDefinitionID <= 0 {
+		return nil, ErrConflict
+	}
+	queue, err := observeLaneQueue(ctx, lane, b.Authority)
+	if err != nil {
+		return nil, err
+	}
+	eligible := slices.ContainsFunc(queue.Jobs, func(job garmapi.QueuedJob) bool {
+		return job.RepositoryID == b.Scope.RepositoryID && job.WorkflowJobID == requested.WorkflowJobID && !job.Locked && slices.Contains(job.CandidatePoolIDs, requested.Pool)
+	})
+	if eligible {
+		definition, err := lane.QueuedWorkflowDefinitionID(ctx, b.Scope.RepositoryID, requested.WorkflowJobID, b.Scope.RepositoryNumericID)
+		if err != nil || definition != requested.WorkflowDefinitionID {
+			return nil, ErrConflict
+		}
+	}
+	return func(scope admission.Tier1BirthScope, row admission.DirLaneReservation, now time.Time) (time.Time, bool) {
+		expiry := queue.StartedAt.Add(15 * time.Second)
+		if !eligible || row.Pool != requested.Pool || row.RepositoryNumericID != requested.RepositoryNumericID || row.WorkflowJobID != requested.WorkflowJobID || row.WorkflowDefinitionID != requested.WorkflowDefinitionID ||
+			scope.ReceiptSHA256 != b.ReceiptSHA256 || queue.SourceIdentity() != scope.SourceIdentity || queue.StartedAt.IsZero() ||
+			queue.FinishedAt.Before(queue.StartedAt) || queue.FinishedAt.After(now) || !expiry.After(now) {
+			return time.Time{}, false
+		}
+		return expiry, true
+	}, nil
+}
+
 func (s *Server) stagedGrantRevalidation(ctx context.Context, lane GuardedDirWriterEnrollment, authority admission.StockProviderAuthority, operation string) (admission.GuardedDirGrantRevalidation, error) {
 	var proof admission.GuardedDirGrantRevalidation
-	a, source := lane.Route.Allocation, lane.Provider.Stock
+	a := lane.Route.Allocation
 	if lane.ObservePool == nil || lane.Fence == nil || lane.Fence.VerifyCurrent(ctx, a) != nil {
 		return proof, ErrUnavailable
 	}
-	client, err := garmapi.NewManagedDemand(source.Endpoint, source.ManagedServerKeyPin, a.Controller, source.TLS, []string{authority.ProviderName}, []string{a.RepositoryID})
-	if err != nil {
-		return proof, err
-	}
-	defer client.Close()
-	queue, err := client.Observe(ctx)
+	queue, err := observeLaneQueue(ctx, lane, authority)
 	if err != nil {
 		return proof, err
 	}

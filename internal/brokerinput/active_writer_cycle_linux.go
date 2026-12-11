@@ -191,7 +191,7 @@ func activeGrantCycleWithSharedCapEvidence(
 			continue
 		}
 		host := poolCfg.Hosts[0]
-		hostBinding, hOK := planState.State.HostBindings[host]
+		hostBinding, hOK := planState.State.PoolBinding(poolID, host)
 		if !hOK {
 			continue
 		}

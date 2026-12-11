@@ -2,6 +2,7 @@ package demandobserver
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 
@@ -125,6 +126,19 @@ func (s *CIHealthSource) Repositories() []demandrepair.CIRepository {
 		return nil
 	}
 	return s.source.Repositories()
+}
+
+// QueuedWorkflowDefinitionID reads the queued job and its parent run on the
+// same authenticated GitHub origin and immutable repository as job history.
+func (s *CIHealthSource) QueuedWorkflowDefinitionID(ctx context.Context, repository string, job, numericRepository int64) (int64, error) {
+	return ciHealthRead(s, ctx, func(ctx context.Context, source *demandrepair.CIHealthSource) (int64, error) {
+		if !slices.ContainsFunc(source.Repositories(), func(r demandrepair.CIRepository) bool {
+			return r.GarmID == repository && r.GitHubID == numericRepository
+		}) {
+			return 0, ErrObserver
+		}
+		return s.client.QueuedWorkflowDefinitionID(ctx, repository, job, numericRepository)
+	})
 }
 
 // BindLocalLifetime derives a cancellable context for an operation already

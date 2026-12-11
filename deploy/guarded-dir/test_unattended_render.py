@@ -11,6 +11,12 @@ REPO = Path(__file__).resolve().parents[2]
 
 class UnattendedConfiguration(unittest.TestCase):
     def test_zero_allocation_writer_and_host_pools(self):
+        self.check_layout(2)
+
+    def test_two_repositories_on_each_physical_host(self):
+        self.check_layout(4)
+
+    def check_layout(self, count):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bins = root / "bin"
@@ -23,10 +29,11 @@ class UnattendedConfiguration(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
             invoke("go", "build", "-o", str(bins) + "/", "./cmd/capacity-dir-lane-provisioner",
-                   "./cmd/capacity-dir-lane-birth", "./cmd/capacity-retirement-custodian", "./cmd/capacity-tier1-writer", "./cmd/capacity-gateway",
+                   "./cmd/capacity-dir-lane-birth", "./cmd/capacity-ledger", "./cmd/capacity-retirement-custodian", "./cmd/capacity-tier1-writer", "./cmd/capacity-gateway",
                    "./deploy/guarded-dir/renderdisposable")
             invoke(bins / "renderdisposable", "--out", rendered, "--templates",
-                   REPO / "deploy" / "guarded-dir" / "config", "--expected-revision", "a" * 40)
+                   REPO / "deploy" / "guarded-dir" / "config", "--expected-revision", "a" * 40,
+                   *(["--four-routes"] if count == 4 else []))
             writer = rendered / "tier1-writer-lanes.json"
             gateway = rendered / "gateway-lanes.json"
             invoke(bins / "capacity-tier1-writer", "serve", "--allow-experimental-tier1-writer",
@@ -38,15 +45,24 @@ class UnattendedConfiguration(unittest.TestCase):
             scopes = {p["pool_id"]: p for p in g["stock_provider_scopes"]}
             allowed = g["active_tier1_writer"]["guarded_dir_lane_pools"]
             self.assertEqual(set(allowed), set(scopes))
-            self.assertEqual(len(allowed), 2)
-            self.assertEqual(len(w["dir_lane_provisioners"]), 2)
-            self.assertEqual(len(w["guarded_dir"]), 2)
+            self.assertEqual(len(allowed), count)
+            self.assertEqual(len(set(w["dir_lane_provisioners"])), count)
+            self.assertEqual(len(w["guarded_dir"]), count)
+            route_paths = {}
+            if count == 4:
+                routes = json.loads((rendered / "four-pool-routes.json").read_text())
+                route_paths = {r["pool_id"]: Path(r["lane_config"]) for r in routes}
+                self.assertEqual(set(route_paths), set(allowed))
+                self.assertEqual(len({(r["physical_host"], r["repository_id"]) for r in routes}), 4)
+                self.assertEqual(len({r["physical_host"] for r in routes}), 2)
+                self.assertEqual(len({r["repository_id"] for r in routes}), 2)
+            fingerprints, devices, states = {}, {}, {}
             for template in w["guarded_dir"]:
                 a = template["route"]["allocation"]
                 self.assertTrue(template["lane_template_only"])
                 self.assertNotIn("request_key", a)
                 self.assertNotIn("id", a)
-                path = rendered / "hosts" / a["host"] / "lane-provisioner.json"
+                path = route_paths.get(a["garm_pool_id"], rendered / "hosts" / a["host"] / "lane-provisioner.json")
                 invoke(bins / "capacity-dir-lane-provisioner", "check", path)
                 c = json.loads(path.read_text())
                 self.assertFalse(c["enable_lane_provisioner"])
@@ -113,10 +129,35 @@ class UnattendedConfiguration(unittest.TestCase):
                 egress = role("egress", "egress-lanes.json")
                 egress_root = roles / "egress" / "rootfs"
                 prospective = template["initial_commissioning"]
+                recipe_path = path.parent / "prepare-dir-birth.json"
+                invoke(bins / "capacity-ledger", "prepare-dir-birth-scope", "--check-config", "--config", recipe_path)
+                recipe = json.loads(recipe_path.read_text())
+                self.assertEqual(recipe["host"], prospective)
+                self.assertEqual(recipe["request"]["Authority"], scopes[a["garm_pool_id"]])
+                actual = recipe["request"]["Execution"]
+                gw_pool = g["pools"][a["garm_pool_id"]]
+                for field in ["image", "flavor", "profiles", "arch", "type"]:
+                    self.assertEqual(actual[field], gw_pool[field])
+                self.assertEqual(actual["fingerprint"], gw_pool["image_fingerprint"])
+                self.assertEqual(recipe["policy"]["domain_id"], prospective["scope"]["domain_id"])
                 host_comm = b["initial_commissioning"]
                 self.assertEqual(prospective["endpoint"], "https://" + host_comm["listen"])
                 self.assertEqual(prospective["server_spki_sha256"], spki(host_comm["server_tls"]))
                 scope = prospective["scope"]
+                if count == 4:
+                    self.assertTrue(host["pool_scoped"] and b["pool_scoped"])
+                    for k in ("domain_id", "policy_digest", "native_server_key", "owner_incarnation",
+                              "owner_scope_sha256", "owner_client_leaf", "owner_server_leaf",
+                              "birth_client_leaf", "first_request_key"):
+                        fingerprints.setdefault(k, set()).add(scope[k])
+                    host_identity = (scope["host_identity_sha256"], scope["onboarding_sha256"],
+                                     b["device_registry"], host["allocation"]["loop_reservation_dir"])
+                    prior = devices.setdefault(a["host"], host_identity)
+                    self.assertEqual(prior, host_identity)
+                    for k, value in (("fence_journal", fence["journal"]), ("fence_head", fence["head_store"]),
+                                     ("intake", intake["anchor_journal"]), ("owner", owner["domain_dir"]),
+                                     ("lane", c["lane_root"]), ("birth", b["state_directory"])):
+                        states.setdefault(k, set()).add(value)
                 self.assertNotEqual(scope["owner_client_leaf"], scope["birth_client_leaf"])
                 self.assertIn(scope["birth_client_leaf"], w["dir_lane_provisioners"])
                 def leaf_hash(tls_config):
@@ -179,6 +220,8 @@ class UnattendedConfiguration(unittest.TestCase):
                 self.assertEqual(c["lane"]["repository_ids"][str(template["repository_numeric_id"])],
                                  a["repository_id"])
                 self.assertEqual(a["host"], g["pools"][a["garm_pool_id"]]["host"])
+            for values in [*fingerprints.values(), *states.values()]:
+                self.assertEqual(len(values), count)
             self.assertFalse(Path(w["database"]).exists())
 
 

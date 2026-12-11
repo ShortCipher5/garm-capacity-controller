@@ -1061,6 +1061,10 @@ func validInventory(r InventoryResource) bool {
 // Identity/binding changes and duplicate links fail closed, requiring a future
 // explicit identity-resolution workflow rather than freeing capacity implicitly.
 func (s *SQLiteStore) CompleteReconciliation(ctx context.Context, fence Fence, snapshot InventorySnapshot) error {
+	return s.completeReconciliation(ctx, fence, func(*sql.Tx, Config, time.Time) (InventorySnapshot, error) { return snapshot, nil })
+}
+
+func (s *SQLiteStore) completeReconciliation(ctx context.Context, fence Fence, collect func(*sql.Tx, Config, time.Time) (InventorySnapshot, error)) error {
 	var conflict bool
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
 		config, ready, epoch, nonce, err := sqliteMetadata(tx)
@@ -1079,6 +1083,10 @@ func (s *SQLiteStore) CompleteReconciliation(ctx context.Context, fence Fence, s
 			return ErrReconciliation
 		}
 		now := s.now()
+		snapshot, err := collect(tx, config, now)
+		if err != nil {
+			return err
+		}
 		seenHosts := map[string]bool{}
 		for _, observation := range snapshot.Hosts {
 			host, exists := config.Hosts[observation.Host]
@@ -1188,6 +1196,7 @@ type AuditEvent struct {
 
 type SQLiteSnapshot struct {
 	FleetSummary                 *FleetSummary
+	GuardedInventoryHold         string
 	ExecutionPlanCount           int64
 	UnplannedReservationCount    int64
 	LegacySourcePreparationCount int64
@@ -1226,6 +1235,12 @@ func (s *SQLiteStore) Snapshot(ctx context.Context) (SQLiteSnapshot, error) {
 				return err
 			}
 			result.Ready = false
+		}
+		if !result.Ready {
+			result.GuardedInventoryHold, err = guardedInventoryHold(tx)
+			if err != nil {
+				return err
+			}
 		}
 		result.Reservations, err = sqliteReservations(tx)
 		if err != nil {

@@ -64,8 +64,20 @@ type BrokerGrantBatch struct {
 	Grants            []BrokerGrantSpec `json:"grants"`
 	EvidenceNotBefore *time.Time        `json:"evidence_not_before,omitempty"`
 }
+
+// PoolBinding resolves the exact native identity behind a physical placement.
+func (v BrokerGrantState) PoolBinding(pool, host string) (HostBinding, bool) {
+	if b, ok := v.PoolHostBindings[pool]; ok {
+		return b, b.Host == host
+	}
+	b, ok := v.HostBindings[host]
+	return b, ok
+}
+
 type BrokerGrantState struct {
-	PendingBirthPools  map[string]PendingBirthPool `json:",omitempty"`
+	PoolHostBindings   map[string]HostBinding         `json:",omitempty"`
+	PoolNativeDomains  map[string]NativeDomainBinding `json:",omitempty"`
+	PendingBirthPools  map[string]PendingBirthPool    `json:",omitempty"`
 	ArtifactOverheads  []NativeArtifactOverhead
 	DomainOverheads    []NativeDomainOverhead
 	NativeDomains      map[int64]NativeDomainBinding
@@ -340,9 +352,6 @@ func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Prof
 		if v.HostBindings, e = sqliteHostBindings(tx, v.Config); e != nil {
 			return e
 		}
-		if v.PendingBirthPools, e = s.pendingBirthPools(tx); e != nil {
-			return e
-		}
 		v.PoolOwnerConflicts = map[string]bool{}
 		if v.PoolProfiles, e = readBrokerPoolProfiles(tx, v.PoolOwnerConflicts); e != nil {
 			return e
@@ -364,6 +373,9 @@ func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Prof
 				}
 				v.NativeDomains[ref.Sequence] = domain
 			}
+		}
+		if v.PendingBirthPools, e = s.birthPoolsForState(tx, &v); e != nil {
+			return e
 		}
 		if laneWork != nil {
 			if *laneWork, e = readLanePlanningWork(tx); e != nil {
@@ -710,12 +722,21 @@ func (s *SQLiteStore) issueBrokerGrantsObservedTx(tx *sql.Tx, b BrokerGrantBatch
 	if e != nil {
 		return nil, e
 	}
+	perPoolBindings := map[string]map[string]HostBinding{}
 	expires := b.Grants[0].ExpiresAt
 	for _, g := range b.Grants {
 		if g.ExpiresAt.Before(expires) {
 			expires = g.ExpiresAt
 		}
 		id := g.Authority.PoolID
+		scoped, loaded := perPoolBindings[id]
+		if !loaded {
+			scoped, e = poolNativeBindings(tx, id, bindings)
+			if e != nil {
+				return nil, e
+			}
+			perPoolBindings[id] = scoped
+		}
 		if s.ActiveTier1WriterBound() {
 			evidence := activePools[id]
 			at := evidence.ownership.ObservedAt()
@@ -733,7 +754,7 @@ func (s *SQLiteStore) issueBrokerGrantsObservedTx(tx *sql.Tx, b BrokerGrantBatch
 		}
 		if !shared.permitsGroup(id, g.Host, allocated, g.Resources) {
 			if observation != nil && len(b.Grants) == 1 && shared.permitsHost(id, g.Host, g.HostBindingSequence, config) &&
-				brokerGrantPlacementFits(g, config, bindings, allocated, now) {
+				brokerGrantPlacementFits(g, config, scoped, allocated, now) {
 				groupID, used, limit, countOnly := namedGroupRunnerLimitOnly(shared, g, allocated)
 				if !countOnly {
 					return nil, ErrBrokerGrant
@@ -763,7 +784,7 @@ func (s *SQLiteStore) issueBrokerGrantsObservedTx(tx *sql.Tx, b BrokerGrantBatch
 		if !shared.permitsHost(id, g.Host, g.HostBindingSequence, config) {
 			return nil, ErrBrokerGrant
 		}
-		if !brokerGrantPlacementFits(g, config, bindings, allocated, now) {
+		if !brokerGrantPlacementFits(g, config, scoped, allocated, now) {
 			return nil, ErrDenied
 		}
 		if !allocated.addPoolCharge(g.Host, g.Authority.PoolID, g.Resources) {
@@ -911,6 +932,10 @@ func (s *SQLiteStore) ObserveOfflineRunnerCap(ctx context.Context, candidate Off
 		}
 		g := owned.Spec
 		id := g.Authority.PoolID
+		bindings, err = poolNativeBindings(tx, id, bindings)
+		if err != nil {
+			return err
+		}
 		if !shared.permitsCharge(id, g.Resources, g.Resources.Runners, allocation.Pools[id].Runners) ||
 			!shared.permitsExecution(id, g.Execution, &g.Authority) ||
 			!shared.permitsHost(id, g.Host, g.HostBindingSequence, config) ||
@@ -1225,8 +1250,8 @@ func selectStockGrant(tx *sql.Tx, r PlacementRequest, a StockProviderAuthority, 
 		if !hostOK || !poolOK || host.Mode != "enabled" || !host.Healthy || !contains(pool.Hosts, g.Spec.Host) || !fits(allocated.Global, Resources{}, config.Global) || !fits(allocated.Pools[r.Pool], Resources{}, pool.Budget) || !fits(allocated.Hosts[g.Spec.Host], Resources{}, host.Budget) {
 			continue
 		}
-		var sequence int64
-		err := tx.QueryRow("SELECT bound_sequence FROM host_bindings WHERE host=?", g.Spec.Host).Scan(&sequence)
+		binding, err := birthRouteHostBindingTx(tx, r.Pool, g.Spec.Host)
+		sequence := binding.Sequence
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}

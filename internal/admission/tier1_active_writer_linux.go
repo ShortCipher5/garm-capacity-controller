@@ -477,10 +477,9 @@ func activeGrantOwnerCurrent(tx *sql.Tx, now time.Time, owner Tier1OwnerIdentity
 	if len(expectedOwnerEpochs) > 0 && expectedOwnerEpochs[owner.Host] != bound.OwnerIncarnation {
 		return ErrNativeOwnerFence
 	}
-	host, err := scanHostBinding(tx.QueryRow(`SELECT host,server_key,origin,scope,server_name,server_version,bound_sequence,bound_at
- FROM host_bindings WHERE host=?`, owner.Host).Scan)
+	host, err := exactNativeHostTx(tx, owner.Host, bound.HostBindingSequence)
 	if err != nil || host.Sequence != bound.HostBindingSequence ||
-		!nativeAuditMatches(tx, host.Sequence, "host_identity_bound", host.Host) ||
+		!nativeHostAuditMatches(tx, host) ||
 		!host.Matches(HostBinding{Host: owner.Host, ServerKeyFingerprint: live.NativeServerKey,
 			OriginFingerprint: live.NativeOrigin, ScopeFingerprint: live.NativeScope,
 			ServerName: live.NativeServerName, ServerVersion: live.NativeServerVersion}) {

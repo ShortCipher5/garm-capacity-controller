@@ -56,7 +56,7 @@ func testAllocation(idHex, domainHex, keyHex, epochHex, scopeHex, fsUUID string,
 	}
 }
 
-func setupFenceMTLS(t *testing.T, svc *Service) (endpoint, serverSPKI string, ownerTLS, readerTLS, promoterTLS *tls.Config, cleanup func()) {
+func setupFenceMTLS(t *testing.T, svc *Service, initialKey ...string) (endpoint, serverSPKI string, ownerTLS, readerTLS, promoterTLS *tls.Config, cleanup func()) {
 	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -120,11 +120,15 @@ func setupFenceMTLS(t *testing.T, svc *Service) (endpoint, serverSPKI string, ow
 		t.Fatal(err)
 	}
 	srvTLS := &tls.Config{Certificates: []tls.Certificate{srvCert}, RootCAs: roots, MinVersion: tls.VersionTLS13}
-	httpSrv, err := NewServer(ln.Addr().String(), srvTLS, svc, ServerRoles{
+	roles := ServerRoles{
 		OwnerSPKI:    writeranchor.CheckpointKey(ownerLeaf),
 		ReaderSPKI:   writeranchor.CheckpointKey(readerLeaf),
 		PromoterSPKI: writeranchor.CheckpointKey(promoterLeaf),
-	})
+	}
+	if len(initialKey) != 0 {
+		roles.WriterEnrollmentRequestKey = initialKey[0]
+	}
+	httpSrv, err := NewServer(ln.Addr().String(), srvTLS, svc, roles)
 	if err != nil {
 		ln.Close()
 		t.Fatal(err)
@@ -238,6 +242,31 @@ func TestDirFenceSerializationPromotionAndRollbackResistance(t *testing.T) {
 	if err := readerClient.WithCurrent(ctx, gen1, func(context.Context) error { return nil }); err == nil {
 		t.Fatal("reader role was allowed to acquire dispatch")
 	}
+	enrollEndpoint, enrollSPKI, _, enrollTLS, _, stopEnrollment := setupFenceMTLS(t, svc, gen1.RequestKey)
+	defer stopEnrollment()
+	enroller, err := NewClient(enrollEndpoint, enrollSPKI, enrollTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enroller.Close()
+	var lease DispatchLease
+	if err := ownerClient.post(ctx, RouteAcquireDispatch, VerifyRequest{Allocation: gen1}, &lease); err != nil {
+		t.Fatal(err)
+	}
+	if err := enroller.post(ctx, RouteReleaseDispatch, ReleaseRequest{HoldID: lease.HoldID}, &struct{}{}); err == nil {
+		t.Fatal("enrollment peer released the owner's generation hold")
+	}
+	if err := ownerClient.post(ctx, RouteReleaseDispatch, ReleaseRequest{HoldID: lease.HoldID}, &struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := enroller.WithCurrent(ctx, gen1, func(context.Context) error {
+		if _, err := promoterClient.Promote(ctx, gen1.Digest(), gen2); err == nil {
+			t.Fatal("physical generation advanced during first writer enrollment")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	// Reader & owner both confirm gen1 is current.
 	if err := readerClient.VerifyCurrent(ctx, gen1); err != nil {
@@ -284,6 +313,9 @@ func TestDirFenceSerializationPromotionAndRollbackResistance(t *testing.T) {
 	// Current gen2 passes.
 	if err := ownerClient.VerifyCurrent(ctx, gen2); err != nil {
 		t.Fatalf("gen2 failed VerifyCurrent: %v", err)
+	}
+	if err := enroller.WithCurrent(ctx, gen2, func(context.Context) error { return nil }); err == nil {
+		t.Fatal("first enrollment peer acquired a hold on a successor")
 	}
 
 	stopSrv()

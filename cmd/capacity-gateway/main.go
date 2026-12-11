@@ -42,6 +42,7 @@ type garmConfiguration struct {
 	ScaleSets         map[uint64]string    `json:"scalesets"`
 }
 type configuration struct {
+	CommissioningOnly               bool                                     `json:"commissioning_only,omitempty"`
 	EnableTier3PressureAdvisory     bool                                     `json:"-"`
 	CIHealth                        *ciHealthConfiguration                   `json:"ci_health,omitempty"`
 	EnableCIHealth                  bool                                     `json:"-"`
@@ -92,6 +93,9 @@ func (redactedConnectionLog) Write(message []byte) (int, error) {
 }
 
 func serve(ctx context.Context, config configuration, provision, monitoring bool) error {
+	if err := validateCommissioningMode(config, provision, monitoring); err != nil {
+		return err
+	}
 	if err := validateCIHealthConfiguration(config); err != nil {
 		return err
 	}
@@ -129,6 +133,9 @@ func serveOnListener(ctx context.Context, config configuration, provision, monit
 }
 
 func serveOnListeners(ctx context.Context, config configuration, provision, monitoring bool, listener, adminListener net.Listener) error {
+	if err := validateCommissioningMode(config, provision, monitoring); err != nil {
+		return err
+	}
 	if err := validateIncusObservationMode(config, provision); err != nil {
 		return err
 	}
@@ -319,36 +326,40 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 	if len(config.PreparationPools) > 0 {
 		options = append(options, gateway.PreparationSettings{Endpoint: config.Garm.Endpoint, Providers: config.Garm.Providers, Policies: config.PreparationPools, Source: garm})
 	}
-	f, err := gateway.New(ctx, store, config.Controller, config.Pools, backends, options...)
-	if err != nil {
-		return err
-	}
-	retirementSource, err := buildRetirementSource(config, store)
-	if err != nil {
-		return err
-	}
-	f.SetRetirementSource(retirementSource)
-	handler, err := gatewayrpc.NewHandler(f, config.ProviderFingerprints, provision, config.SourceFingerprints)
-	if err != nil {
-		return err
-	}
-	handler.Audit = func(event string) { log.Print(event) }
-	nativeStock, closeNative, err := buildNativeStock(ctx, store, config, string(bytes.TrimSpace(token)), nil)
-	if err != nil {
-		return err
-	}
-	defer closeNative()
-	rpcHandler, err := stockProviderHandler(config, handler, nativeStock)
-	if err != nil {
-		return err
-	}
 	serverCredentials, err := securefiles.LoadTLS(config.ServerTLS)
 	if err != nil {
 		return err
 	}
-	rpcHandler, err = providerProfileHandler(config, rpcHandler, store, serverCredentials.Certificates[0])
-	if err != nil {
-		return err
+	var f *gateway.Facade
+	var rpcHandler http.Handler = http.NotFoundHandler()
+	if !config.CommissioningOnly {
+		f, err = gateway.New(ctx, store, config.Controller, config.Pools, backends, options...)
+		if err != nil {
+			return err
+		}
+		retirementSource, err := buildRetirementSource(config, store)
+		if err != nil {
+			return err
+		}
+		f.SetRetirementSource(retirementSource)
+		handler, err := gatewayrpc.NewHandler(f, config.ProviderFingerprints, provision, config.SourceFingerprints)
+		if err != nil {
+			return err
+		}
+		handler.Audit = func(event string) { log.Print(event) }
+		nativeStock, closeNative, err := buildNativeStock(ctx, store, config, string(bytes.TrimSpace(token)), nil)
+		if err != nil {
+			return err
+		}
+		defer closeNative()
+		rpcHandler, err = stockProviderHandler(config, handler, nativeStock)
+		if err != nil {
+			return err
+		}
+		rpcHandler, err = providerProfileHandler(config, rpcHandler, store, serverCredentials.Certificates[0])
+		if err != nil {
+			return err
+		}
 	}
 	tlsConfig, err := gatewayrpc.ServerTLS(serverCredentials.Certificates[0], serverCredentials.RootCAs)
 	if err != nil {
@@ -465,6 +476,9 @@ func serveOnListeners(ctx context.Context, config configuration, provision, moni
 	diskReady := make(chan struct{})
 	var diskReadyOnce sync.Once
 	reconcile := func() {
+		if f == nil {
+			return
+		} // A commissioning-only listener has no provisionable backends.
 		check, cancel := context.WithTimeout(runctx, time.Minute)
 		defer cancel()
 		if f.Reconcile(check, garm) != nil {

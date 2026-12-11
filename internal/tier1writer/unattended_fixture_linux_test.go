@@ -54,6 +54,10 @@ type UnattendedFixture struct {
 }
 
 type UnattendedHost struct {
+	first             *prospectiveHostFixture
+	dispatch          *atomic.Pointer[http.Handler]
+	ownerKey          ed25519.PrivateKey
+	stockTLS          *tls.Config
 	PoolScoped        bool
 	broker            atomic.Pointer[dirintake.Broker]
 	signer            ed25519.PrivateKey
@@ -120,21 +124,13 @@ func newUnattendedFixture(t *testing.T, layout fixtureLayout, size ...admission.
 	x := &UnattendedFixture{t: t, f: f, Controller: f.controllerID, Group: f.groupID}
 	rollout := &GuardedDirRolloutPolicy{Mode: GuardedDirModeCommissionedLive, AllowedRepositoryIDs: []int64{30, 31}, AllowedWorkflowIDs: []int64{40, 41}, AdmittedHosts: map[string]GuardedDirHostAdmission{}}
 	var repos []demandrepair.CIRepository
-	for idx, host := range []string{"host-a", "host-b"} {
-		if shared {
-			host = "host-a"
-		}
+	for idx, r := range f.unattendedRoutes(shared) {
+		host := r.host
 		rollout.AdmittedHosts[host] = GuardedDirHostAdmission{Host: host, HostMode: dircustody.HostModeDedicated, OnboardingConfigSHA256: strings.Repeat("1", 64), Eligible: true, Commissioned: true}
-		cfg, policy, trust, pool, repo, git := f.lifecycleOwner.Connection, f.lifecycleOwner.Policy, f.dirOwnerTLS, f.poolA, f.repoA, "repo"
-		if idx == 1 {
-			pool, repo, git = f.poolB, f.repoB, "repo-b"
-			if !shared {
-				cfg, policy, trust = f.dirOwnerB.Connection, f.dirOwnerB.Policy, f.dirOwnerTLSB
-			}
-		}
+		cfg, policy, trust, pool, repo, git := r.owner.Connection, r.owner.Policy, r.trust, r.pool, r.repo, r.git
 		cfg.StorageBackend = nativeidentity.DirStorageBackend
 		var e nativeidentity.OwnerEpochRecord
-		if first := f.birthHosts[host]; first != nil {
+		if first := r.first; first != nil {
 			e = nativeidentity.OwnerEpochRecord{NativeServerKey: first.nativeSPKI, NativeOrigin: first.original.NativeOrigin, NativeScope: first.original.NativeScope, DomainID: cfg.DomainID, PolicyDigest: cfg.PolicyDigest, Incarnation: cfg.ExpectedOwnerEpoch, ScopeSHA256: cfg.ExpectedOwnerScope}
 		} else {
 			obs, err := nativeidentity.ObserveOwnerEpoch(t.Context(), cfg)
@@ -143,7 +139,7 @@ func newUnattendedFixture(t *testing.T, layout fixtureLayout, size ...admission.
 			}
 			e = obs.Record()
 		}
-		h := &UnattendedHost{PoolScoped: shared, config: cfg, trust: trust, fx: x, Numeric: int64(30 + idx), Workflow: int64(40 + idx)}
+		h := &UnattendedHost{PoolScoped: shared || layout.poolKey != nil, first: r.first, dispatch: r.dispatch, stockTLS: r.stockTLS, config: cfg, trust: trust, fx: x, Numeric: r.numeric, Workflow: r.workflow}
 		h.Spec = dircustody.AllocateSpec{Host: host, Controller: f.controllerID, GroupID: f.groupID, RepositoryID: repo, GARMPoolID: pool,
 			AllocationID: strings.Repeat("1", 64), NativeServerKey: e.NativeServerKey, NativeOrigin: e.NativeOrigin, NativeScope: e.NativeScope, DomainID: e.DomainID,
 			PolicyDigest: e.PolicyDigest, OwnerIncarnation: e.Incarnation, OwnerScopeSHA256: e.ScopeSHA256, NativeProject: "default", NativePool: "storage",
@@ -151,6 +147,10 @@ func newUnattendedFixture(t *testing.T, layout fixtureLayout, size ...admission.
 			MKFSPath: "/fixture/mkfs", MKFSSHA256: strings.Repeat("1", 64), LoopReservationDir: "/fixture/loop", ReservationDir: "/fixture/state"}
 		material := func(b byte) ed25519.PrivateKey { return ed25519.NewKeyFromSeed(bytes.Repeat([]byte{b}, 32)) }
 		ownerKey, storageKey := material(7), material(9)
+		if layout.poolKey != nil {
+			ownerKey, storageKey = material(byte(31+idx)), material(byte(41+idx))
+		}
+		h.ownerKey = ownerKey
 		pin := admission.GuardedDirRoute{OwnerKey: hex.EncodeToString(ownerKey.Public().(ed25519.PublicKey)), StorageKey: hex.EncodeToString(storageKey.Public().(ed25519.PublicKey)), FreeFloor: 1 << 20, PolicyGeneration: 3, ExclusionPolicySHA256: strings.Repeat("3", 64)}
 		pin.Allocation = nativeidentity.DirAllocation{Controller: f.controllerID, GroupID: f.groupID, Host: host, GARMPoolID: pool, RepositoryID: repo}
 		h.SetCustodyPolicy(pin.ExclusionPolicySHA256, pin.ExclusionPolicySHA256)
@@ -233,11 +233,13 @@ func newUnattendedFixture(t *testing.T, layout fixtureLayout, size ...admission.
 				return stockidentity.Observe(ctx, stock)
 			},
 			Provider: &GuardedDirProviderEnrollment{Policy: policy, Metadata: metadata, Stock: stock, Owner: dispatch, RepositoryNumericID: h.Numeric, AllowedWorkflowIDs: []int64{h.Workflow}, RequireBrokerCommission: true, BrokerPublicKey: h.signer.Public().(ed25519.PublicKey), BrokerCommission: h}}
-		if first := f.birthHosts[host]; first != nil {
+		if first := r.first; first != nil {
 			h.Template.ObserveInitialCommission = first.observe
 		}
 		x.Hosts = append(x.Hosts, h)
-		repos = append(repos, demandrepair.CIRepository{Repository: demandrepair.Repository{GarmID: repo, Host: "github.example", Owner: "example", Name: git}, GitHubID: h.Numeric})
+		if idx < 2 {
+			repos = append(repos, demandrepair.CIRepository{Repository: demandrepair.Repository{GarmID: repo, Host: "github.example", Owner: "example", Name: git}, GitHubID: h.Numeric})
+		}
 	}
 	source := f.dirStockSource
 	var err error
@@ -257,9 +259,10 @@ func (x *UnattendedFixture) Restart() {
 		x.http.Close()
 		_ = x.Server.Close()
 	}
-	provisioners := []string{f.lifecycleOwner.Connection.OwnerClientLeaf, f.dirOwnerB.Connection.OwnerClientLeaf}
+	provisioners := make([]string, len(x.Hosts))
 	for i, h := range x.Hosts {
-		if p := f.birthHosts[h.Spec.Host]; p != nil {
+		provisioners[i] = h.config.OwnerClientLeaf
+		if p := h.first; p != nil {
 			provisioners[i] = p.birthLeaf
 		}
 	}
@@ -276,7 +279,7 @@ func (x *UnattendedFixture) Restart() {
 	for _, h := range x.Hosts {
 		h.ownerClient = client(h.trust)
 		h.Client = h.ownerClient
-		if first := f.birthHosts[h.Spec.Host]; first != nil {
+		if first := h.first; first != nil {
 			h.Client = client(first.birthTLS)
 		}
 		if o := h.current.Load(); o != nil {
@@ -299,7 +302,7 @@ func (h *UnattendedHost) Allocate(ctx context.Context, spec dircustody.AllocateS
 	}
 	// The native endpoint does not exist until this host performs the first
 	// allocation against its exact, committed reservation.
-	if first := f.birthHosts[spec.Host]; first != nil {
+	if first := h.first; first != nil {
 		first.running.Store(true)
 	}
 	cfg := h.config
@@ -339,16 +342,12 @@ func (h *UnattendedHost) Allocate(ctx context.Context, spec dircustody.AllocateS
 			return dircustody.AllocationResult{}, err
 		}
 	}
-	o := &turnoverDirOwner{private: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))}
+	o := &turnoverDirOwner{private: h.ownerKey}
 	o.writer.Store(h.ownerClient)
 	h.current.Store(o)
 	leaf := nativeidentity.Fingerprint(cfg.TLS.Certificates[0].Certificate[0])
 	dispatch := GuardedDirOwnerHandler(nil, o, leaf)
-	if spec.Host == "host-a" {
-		f.dirOwnerDispatch.Store(&dispatch)
-	} else {
-		f.dirOwnerDispatchB.Store(&dispatch)
-	}
+	h.dispatch.Store(&dispatch)
 	h.startBroker(a)
 	h.active.Store(&a)
 	h.allocations.Add(1)
@@ -452,26 +451,40 @@ func (x *UnattendedFixture) QueueBoth(jobA, jobB int64) {
 	}
 	x.f.laneJobs.Store(&items)
 }
+func (x *UnattendedFixture) fixtureGitName(h *UnattendedHost) string {
+	if h.Spec.RepositoryID == x.f.repoA {
+		return "repo"
+	}
+	if h.Spec.RepositoryID == x.f.repoB {
+		return "repo-b"
+	}
+	x.t.Fatalf("unrecognized stock repository %s", h.Spec.RepositoryID)
+	return ""
+}
+
 func (x *UnattendedFixture) originalStockCommand(repo int, name string) (common.BootstrapInstance, admission.StockProviderAuthority, string) {
 	t, f, ctx := x.t, x.f, x.t.Context()
-	auth := f.authA
-	git := "repo"
-	if repo == 1 {
-		auth = f.authB
-		git = "repo-b"
-	}
-	if name == "runner-original" {
-		f.dirStockCreatesVisible.Store(true)
-	} else if name == "runner-successor" {
-		f.dirStockNextCreateVisible.Store(true)
-	} else {
-		f.laneThirdRow.Store(true)
-	}
+	h := x.Hosts[repo]
+	git := x.fixtureGitName(h)
 	state, err := x.Server.Store().ReadBrokerGrantState(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := state.PoolProfiles[auth.PoolID]
+	p, ok := state.PoolProfiles[h.Spec.GARMPoolID]
+	if !ok || p.Repository != h.Spec.RepositoryID {
+		t.Fatalf("missing promoted stock profile for selected pool %s", h.Spec.GARMPoolID)
+	}
+	auth := p.Authority
+	if repo < 2 {
+		switch name {
+		case "runner-original":
+			f.dirStockCreatesVisible.Store(true)
+		case "runner-successor":
+			f.dirStockNextCreateVisible.Store(true)
+		default:
+			f.laneThirdRow.Store(true)
+		}
+	}
 	if state.Allocated.Pools[auth.PoolID].Runners != 1 {
 		t.Fatalf("expected one grant: %+v", state.Allocated)
 	}
@@ -486,6 +499,18 @@ func (x *UnattendedFixture) TryStockCreate(repo int, name string) error {
 	return err
 }
 
+// ProbeOriginalStockCreate exposes the first disposable GARM registration
+// during this call. GARM withdraws that attempted registration on refusal,
+// letting the original queued job participate in a later grant cycle.
+func (x *UnattendedFixture) ProbeOriginalStockCreate(repo int) error {
+	previous := x.f.dirStockCreatesVisible.Load()
+	err := x.TryStockCreate(repo, "runner-original")
+	if err != nil {
+		x.f.dirStockCreatesVisible.Store(previous)
+	}
+	return err
+}
+
 func (x *UnattendedFixture) PhysicalStarts(repo int) int32 {
 	return x.Hosts[repo].current.Load().creates.Load()
 }
@@ -494,14 +519,31 @@ func (x *UnattendedFixture) StartJob(repo int, jobID int64, name string, runnerI
 	t, f, ctx := x.t, x.f, x.t.Context()
 	h := x.Hosts[repo]
 	a := *h.active.Load()
+	if repo >= 2 {
+		f.supplementalStock.publish(stockFixtureRegistration{pool: h.Spec.GARMPoolID, name: name, repoURL: "https://github.example/example/" + x.fixtureGitName(h), agent: runnerID})
+	}
 	boot, auth, git := x.originalStockCommand(repo, name)
-	_, err := x.Gateway.CreateStockProvider(ctx, admission.Tier1GatewayCreateOperationID(auth, name), 1, boot, auth)
-	if err == nil {
+	_, createErr := x.Gateway.CreateStockProvider(ctx, admission.Tier1GatewayCreateOperationID(auth, name), 1, boot, auth)
+	if createErr == nil {
 		t.Fatal("lost physical CREATE acknowledgement reported success")
 	}
 	result, err := x.Gateway.RecoverStockProviderCreate(ctx, 1, boot, auth)
 	if err != nil || result.Handle == "" || h.current.Load().creates.Load() != 1 {
-		t.Fatalf("recover original %s: %v", name, err)
+		t.Fatalf("recover original %s: first CREATE %v, physical starts %d, recovery %v", name, createErr, h.current.Load().creates.Load(), err)
+	}
+	if repo >= 2 {
+		stock := x.stockClientForRoute(h)
+		if _, err := stock.ListNativeStockProvider(ctx, x.Hosts[0].Spec.GARMPoolID); err == nil {
+			t.Fatal("stock credential read another pool on the same machine")
+		}
+		instance, err := stock.CreateNativeStockProvider(ctx, boot)
+		if err != nil || instance.ProviderID != result.Handle || instance.Name != name || instance.Status != common.InstanceRunning || h.current.Load().creates.Load() != 1 {
+			t.Fatalf("stock provider failed to recover its own original: %v", err)
+		}
+		visible, err := stock.ListNativeStockProvider(ctx, h.Spec.GARMPoolID)
+		if err != nil || len(visible) != 1 || visible[0].ProviderID != result.Handle {
+			t.Fatalf("stock readback after original CREATE: %v", err)
+		}
 	}
 	op, err := gatewayDeleteOperationID(auth, result.Handle)
 	if err != nil {
@@ -533,10 +575,13 @@ func (x *UnattendedFixture) StartJob(repo int, jobID int64, name string, runnerI
 		if proof {
 			readHistory(x.Server.Store())
 		}
-		if proof && name == "runner-successor" {
+		if proof && repo >= 2 {
+			f.supplementalStock.retire(a.GARMPoolID, name)
+		}
+		if proof && repo < 2 && name == "runner-successor" {
 			f.dirStockNextCreateVisible.Store(false)
 		}
-		if proof && name == "runner-original" {
+		if proof && repo < 2 && name == "runner-original" {
 			f.dirStockOriginalRetired.Store(true)
 		}
 

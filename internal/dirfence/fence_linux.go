@@ -258,6 +258,7 @@ type OpenConfig struct {
 }
 
 type dispatchHold struct {
+	peer          string
 	allocationSHA string
 	epoch         uint64
 	expiresAt     time.Time
@@ -479,6 +480,10 @@ type DispatchLease struct {
 // AcquireDispatch registers an active constructive dispatch hold for the
 // current generation. While any hold is active, Promote is refused.
 func (s *Service) AcquireDispatch(ctx context.Context, a nativeidentity.DirAllocation) (DispatchLease, error) {
+	return s.acquireDispatch(ctx, "", a)
+}
+
+func (s *Service) acquireDispatch(ctx context.Context, peer string, a nativeidentity.DirAllocation) (DispatchLease, error) {
 	if !a.Valid() || !a.Staged() {
 		return DispatchLease{}, ErrSuperseded
 	}
@@ -498,6 +503,7 @@ func (s *Service) AcquireDispatch(ctx context.Context, a nativeidentity.DirAlloc
 	}
 	exp := now.Add(s.holdTTL)
 	s.holds[id] = dispatchHold{
+		peer:          peer,
 		allocationSHA: s.current.AllocationSHA256,
 		epoch:         s.current.Epoch,
 		expiresAt:     exp,
@@ -513,6 +519,10 @@ func (s *Service) AcquireDispatch(ctx context.Context, a nativeidentity.DirAlloc
 // RenewDispatch extends an active hold only if the hold exists, has not
 // expired, and the allocation is still the current monotonic generation.
 func (s *Service) RenewDispatch(ctx context.Context, holdID string, a nativeidentity.DirAllocation) (DispatchLease, error) {
+	return s.renewDispatch(ctx, "", holdID, a)
+}
+
+func (s *Service) renewDispatch(ctx context.Context, peer, holdID string, a nativeidentity.DirAllocation) (DispatchLease, error) {
 	if !validHex32(holdID) || !a.Valid() || !a.Staged() {
 		return DispatchLease{}, ErrSuperseded
 	}
@@ -524,7 +534,7 @@ func (s *Service) RenewDispatch(ctx context.Context, holdID string, a nativeiden
 	now := s.now()
 	s.pruneExpiredLocked(now)
 	h, ok := s.holds[holdID]
-	if !ok || h.epoch != s.current.Epoch || h.allocationSHA != a.Digest() || s.current.Allocation != a {
+	if !ok || h.peer != peer || h.epoch != s.current.Epoch || h.allocationSHA != a.Digest() || s.current.Allocation != a {
 		return DispatchLease{}, ErrSuperseded
 	}
 	exp := now.Add(s.holdTTL)
@@ -540,9 +550,17 @@ func (s *Service) RenewDispatch(ctx context.Context, holdID string, a nativeiden
 
 // ReleaseDispatch drops an active dispatch hold cleanly.
 func (s *Service) ReleaseDispatch(holdID string) {
+	_ = s.releaseDispatch("", holdID)
+}
+
+func (s *Service) releaseDispatch(peer, holdID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if h, ok := s.holds[holdID]; ok && h.peer != peer {
+		return ErrConflict
+	}
 	delete(s.holds, holdID)
+	return nil
 }
 
 // Promote atomically advances the independent generation fence from

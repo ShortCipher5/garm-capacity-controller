@@ -233,6 +233,99 @@ test window, job URLs and approvals for these disposable resources.
    during TLS negotiation. The UI requests the separate write token for
    each change. A stale writer generation holds publication and writes.
 
+### Start an unattended deployment with no staged allocations
+
+Use this sequence for a new v32 runtime ledger. The manual pilot in §3–4 uses
+pre-enrolled physical allocations. For unattended operation, the host, stock
+and writer roles establish their identities before any backing file exists.
+
+1. **Prepare each host.** Install the reviewed system binaries, the host's
+   machine-identity digest, original native certificate and protected key,
+   pinned read-only commissioning credentials, restricted birth client and
+   independent fence, owner, custody, exclusion, intake, guardian and keeper
+   credentials. Provision the protected paths, separate authority media and
+   kernel enforcement described in the installation handoff. Replace the
+   renderer's disposable machine and endpoint values with the site enrollments.
+   Run the following on each approved host, using the installed configurations.
+
+   ```sh
+   capacity-dir-onboard setup-birth --apply "$HOST_ONBOARD_CONFIG"
+   capacity-dir-lane-birth check "$HOST_BIRTH_CONFIG"
+   ```
+
+   Retain the `commissioned_for_birth` record for the current boot. Enable
+   the reviewed read-only initial commissioning unit and the independent
+   generation service units. The root birth service accepts local requests
+   through its UID-checked socket. The initial commissioner answers the
+   separate read-only observer's mTLS challenge; a host's native, stock
+   and runner identity are checked separately when its first allocation is born.
+
+   In the generation fence configuration, `writer_enrollment_holds` lets
+   the primary writer reader hold the exact `generation_import.scope.request_key`
+   while the writer records the first physical enrollment. Use the writer's
+   dedicated certificate for `reader_spki_sha256`. The fence serializes this
+   hold with native generation changes and binds each hold to its caller.
+
+2. **Prepare the stock pool and policy on v32.** In Add Server, complete
+   the guided host readback and inactive enrollment. Prepare each approved
+   numeric repository and workflow. Stage the disabled repository-owned
+   stock GARM pool using a reviewed, positive pool template. In Repository
+   lifecycle choose **Record inactive pool link**, then **Prepare new pool
+   for writer activation**. Confirm the exact returned pool UUID, registration,
+   template and budget. Save the returned `stock_handoff.prepared_route`
+   object, including its positive sequence, for each newly prepared route.
+   Use the shared-group and size-profile editors to register the actual
+   host, repository, pool and positive runner size under the shared limit.
+   For a one-slot gate, both routes belong to the same one-runner group.
+
+3. **Record each first-birth scope.** The renderer supplies
+   `hosts/<host>/prepare-dir-birth.json`. It combines the host's read-only
+   observer configuration, the independently authenticated managed stock
+   reader, the existing size profile, protected native policy, and matching
+   stock-provider authority. Verify its provider, real pool UUID, host,
+   image fingerprint, Incus profiles and resource size against the approved
+   site and current stock pool. Use the v32 broker-profile registration
+   recipe with purpose `prepare_first_birth`, or use the offline CLI while
+   the v32 runtime owner has stopped and released its ledger. These paths
+   perform live reads of both independent services and return `Tier1BirthScope`.
+   A UI response wraps the original receipt in `birth_scope`.
+
+   ```sh
+   capacity-ledger prepare-dir-birth-scope --check-config --config "$BIRTH_RECIPE"
+   capacity-ledger prepare-dir-birth-scope --source "$LEDGER" \
+     --identity-file "$IDENTITY" --config "$BIRTH_RECIPE" > "$HOST_BIRTH_RECEIPT"
+   ```
+
+   Repeat for each route and retain the original receipt. If an acknowledgement
+   is lost, repeat the same preparation. Setup output, certificate paths,
+   guessed fingerprints and a stock pool name cannot supply an enrollment receipt.
+
+4. **Migrate and activate the same ledger.** Stop its v32 owner and take
+   a consistent backup with its matching independent identity. Preserve
+   the site-reviewed activation version, writer authority, controller,
+   lineage, qualification and distinct gateway, allocator and operator TLS
+   leaf pins. For an all-prospective group, use empty `owners` and `scopes`
+   arrays. Put the original first-birth receipts in `birth_scopes` and each
+   applicable original `{pool_id,sequence}` in `prepared_stock_routes`.
+   Keep the immutable site evidence and protected activation file together.
+
+   ```sh
+   capacity-ledger migrate-tier1-active --source "$LEDGER" --identity-file "$IDENTITY"
+   capacity-ledger activate-tier1-active --source "$LEDGER" \
+     --identity-file "$IDENTITY" --activation "$ACTIVATION"
+   ```
+
+5. **Observe the first demand.** Start the one canonical writer, its approved
+   gateway and the enrolled host provisioners. Complete the reviewed active
+   policy controls. Have the site-authorized GARM administrator enable the exact returned stock pool through the native GARM API with `min_idle=0`. Verify its enabled state, UUID and repository with the enrolled stock reader before queuing a disposable approved job. Check
+   the charged pool, profile, job and host. The original host must verify the
+   reserved key, create the protected native generation, and present real
+   owner, fence, custody, intake and stock evidence before receiving a grant.
+   Confirm the competing pool remains held at cap one until the first
+   original's positive retirement evidence and ledger release appear. Check
+   the second host's first birth after that release. Continue with the
+   installed three-job acceptance below.
+
 ### Commission and capture baseline
 
 Through Add Server, inspect both hosts, complete the prerequisite/connector

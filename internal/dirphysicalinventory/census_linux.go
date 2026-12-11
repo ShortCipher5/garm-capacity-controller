@@ -1,0 +1,328 @@
+//go:build linux
+
+// Package dirphysicalinventory observes a dedicated host's complete audited
+// process set, physical generation journals, block backing and native state.
+package dirphysicalinventory
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dirinventory"
+)
+
+var held = dirinventory.ErrIncomplete
+
+type ProcessPolicy struct {
+	Cgroup     string `json:"cgroup"`
+	Executable string `json:"executable"`
+	SHA256     string `json:"sha256"`
+}
+
+// The installed list is an exact review of non-runner services, never a glob.
+// The PID, cgroup, executable identity and native/KVM scope are observed on
+// both sides of every sample. No arbitrary host process counts as idle.
+type process struct {
+	pid                      int
+	uid                      uint32
+	cgroup, exe, ns, startID string
+}
+
+func bounded(path string, max int64) ([]byte, error) {
+	f, e := os.Open(path)
+	if e != nil {
+		return nil, e
+	}
+	defer f.Close()
+	b, e := io.ReadAll(io.LimitReader(f, max+1))
+	if e != nil || int64(len(b)) > max {
+		return nil, held
+	}
+	return b, nil
+}
+func items(path string, max int) ([]os.DirEntry, error) {
+	f, e := os.Open(path)
+	if e != nil {
+		return nil, e
+	}
+	defer f.Close()
+	entries, e := f.ReadDir(max + 1)
+	if e != nil && !errors.Is(e, io.EOF) || len(entries) > max {
+		return nil, held
+	}
+	return entries, nil
+}
+func inGroup(group, parent string) bool {
+	return group == parent || strings.HasPrefix(group, parent+"/")
+}
+func fieldLine(b []byte, key string) string {
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, key+":") {
+			return strings.TrimSpace(strings.TrimPrefix(line, key+":"))
+		}
+	}
+	return ""
+}
+func hostProcesses(ctx context.Context, slices []string, rules []ProcessPolicy) (map[int]process, error) {
+	allowed, e := serviceSet(rules)
+	if e != nil {
+		return nil, e
+	}
+	entries, e := items("/proc", 32768)
+	if e != nil {
+		return nil, e
+	}
+	pidns, e := os.Readlink("/proc/1/ns/pid")
+	if e != nil {
+		return nil, e
+	}
+	out := map[int]process{}
+	cached := map[[2]uint64]string{}
+	for _, d := range entries {
+		id, e := strconv.Atoi(d.Name())
+		if e != nil || id <= 0 {
+			continue
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		base := filepath.Join("/proc", d.Name())
+		status, e := bounded(base+"/status", 1<<16)
+		if e != nil {
+			return nil, e
+		}
+		if fieldLine(status, "Kthread") == "1" {
+			continue
+		}
+		if fieldLine(status, "Kthread") != "0" {
+			return nil, held
+		}
+		cg, e := bounded(base+"/cgroup", 4096)
+		if e != nil {
+			return nil, e
+		}
+		s := strings.TrimSuffix(string(cg), "\n")
+		if !strings.HasPrefix(s, "0::/") || strings.Count(s, "\n") != 0 {
+			return nil, held
+		}
+		group := strings.TrimPrefix(s, "0::")
+		if filepath.Clean(group) != group {
+			return nil, held
+		}
+		ns, e := os.Readlink(base + "/ns/pid")
+		if e != nil {
+			return nil, e
+		}
+		path, e := os.Readlink(base + "/exe")
+		if e != nil {
+			return nil, e
+		}
+		stat, e := bounded(base+"/stat", 8192)
+		if e != nil {
+			return nil, e
+		}
+		idx := bytes.LastIndexByte(stat, ')')
+		if idx < 1 {
+			return nil, held
+		}
+		fields := strings.Fields(string(stat[idx+1:]))
+		if len(fields) < 20 {
+			return nil, held
+		}
+		uids := strings.Fields(fieldLine(status, "Uid"))
+		if len(uids) != 4 {
+			return nil, held
+		}
+		uid, e := strconv.ParseUint(uids[1], 10, 32)
+		if e != nil {
+			return nil, held
+		}
+		out[id] = process{id, uint32(uid), group, path, ns, fields[19]}
+		managed := false
+		for _, slice := range slices {
+			if inGroup(group, slice) {
+				managed = true
+				break
+			}
+		}
+		if managed {
+			continue
+		}
+		// The host's initial PID namespace and any site-enrolled isolated
+		// service use the same positive executable+unit binding. General
+		// container/VM managers cannot be allowlisted as outside services.
+		exe := strings.ToLower(filepath.Base(path))
+		if strings.Contains(exe, "incusd") || strings.Contains(exe, "qemu") || strings.HasPrefix(exe, "lxc-") || strings.Contains(exe, "libvirt") || strings.Contains(exe, "firecracker") || strings.Contains(exe, "cloud-hypervisor") {
+			return nil, held
+		}
+		want, ok := allowed[[2]string{group, path}]
+		if !ok {
+			return nil, held
+		}
+		fd, e := os.Open(base + "/exe")
+		if e != nil {
+			return nil, e
+		}
+		fi, e := fd.Stat()
+		if e != nil {
+			fd.Close()
+			return nil, e
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok || st.Uid != 0 || !fi.Mode().IsRegular() || fi.Mode().Perm()&0022 != 0 || fi.Size() <= 0 || fi.Size() > 256<<20 {
+			fd.Close()
+			return nil, held
+		}
+		key := [2]uint64{uint64(st.Dev), st.Ino}
+		got, ok := cached[key]
+		if !ok {
+			h := sha256.New()
+			n, e := io.CopyN(h, fd, fi.Size())
+			if e != nil || n != fi.Size() {
+				fd.Close()
+				return nil, held
+			}
+			got = hex.EncodeToString(h.Sum(nil))
+			cached[key] = got
+		}
+		fd.Close()
+		if got != want {
+			return nil, held
+		}
+		if e := noVirtualMachineFD(base + "/fd"); e != nil {
+			return nil, e
+		}
+	}
+	self, e := os.Readlink("/proc/self/ns/pid")
+	if e != nil || self != pidns {
+		return nil, held
+	}
+	return out, nil
+}
+
+func noVirtualMachineFD(path string) error {
+	f, e := os.Open(path)
+	if e != nil {
+		return e
+	}
+	defer f.Close()
+	list, e := f.ReadDir(65537)
+	if e != nil && !errors.Is(e, io.EOF) || len(list) > 65536 {
+		return held
+	}
+	for _, v := range list {
+		target, e := os.Readlink(filepath.Join(path, v.Name()))
+		if e != nil {
+			return e
+		}
+		if strings.HasPrefix(target, "/dev/kvm") || strings.Contains(target, "kvm-vm") || strings.Contains(target, "kvm-vcpu") {
+			return held
+		}
+	}
+	return nil
+}
+
+func verifyStorageCensus(active map[string]bool, backing map[string]bool, mounts map[string]bool) error {
+	// For every commissioned directory, identify every backing file. Device
+	// associations and mount IDs are re-probed separately against the original.
+	for root := range backing {
+		list, e := items(root, 4096)
+		if e != nil {
+			return e
+		}
+		for _, item := range list {
+			path := filepath.Join(root, item.Name())
+			if !item.Type().IsRegular() || !active[path] {
+				return held
+			}
+		}
+	}
+	loops, e := items("/sys/block", 16384)
+	if e != nil {
+		return e
+	}
+	seenLoops := map[string]bool{}
+	for _, l := range loops {
+		if !strings.HasPrefix(l.Name(), "loop") {
+			continue
+		}
+		b, e := bounded("/sys/block/"+l.Name()+"/loop/backing_file", 4096)
+		if errors.Is(e, os.ErrNotExist) {
+			continue
+		}
+		if e != nil {
+			return e
+		}
+		path := strings.TrimSpace(string(b))
+		if !active[path] || seenLoops[path] {
+			return held
+		}
+		seenLoops[path] = true
+	}
+	if len(seenLoops) != len(active) {
+		return held
+	}
+	body, e := bounded("/proc/self/mountinfo", 8<<20)
+	if e != nil {
+		return e
+	}
+	s := bufio.NewScanner(bytes.NewReader(body))
+	s.Buffer(make([]byte, 65536), 1<<20)
+	count := map[string]int{}
+	for s.Scan() {
+		f := strings.Fields(s.Text())
+		if len(f) < 10 {
+			return held
+		}
+		for root := range mounts {
+			if inGroup(f[4], root) {
+				if !mounts[root] || f[4] != root {
+					return held
+				}
+				count[root]++
+			}
+		}
+	}
+	if s.Err() != nil {
+		return held
+	}
+	for root, mounted := range mounts {
+		if mounted && count[root] != 1 {
+			return held
+		}
+	}
+	return nil
+}
+
+func CheckServices(rules []ProcessPolicy) error { _, err := serviceSet(rules); return err }
+func serviceSet(rules []ProcessPolicy) (map[[2]string]string, error) {
+	if len(rules) == 0 || len(rules) > 1024 {
+		return nil, held
+	}
+	allowed := map[[2]string]string{}
+	for _, r := range rules {
+		if !filepath.IsAbs(r.Executable) || filepath.Clean(r.Executable) != r.Executable || !filepath.IsAbs(r.Cgroup) || filepath.Clean(r.Cgroup) != r.Cgroup || r.Cgroup == "/" || !validDigest(r.SHA256) {
+			return nil, held
+		}
+		k := [2]string{r.Cgroup, r.Executable}
+		if _, dup := allowed[k]; dup {
+			return nil, held
+		}
+		allowed[k] = r.SHA256
+	}
+	return allowed, nil
+}
+func validDigest(s string) bool {
+	b, e := hex.DecodeString(s)
+	return e == nil && len(b) == 32 && hex.EncodeToString(b) == s && s != strings.Repeat("0", 64)
+}

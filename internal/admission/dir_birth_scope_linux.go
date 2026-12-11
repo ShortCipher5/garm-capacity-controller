@@ -62,61 +62,122 @@ func (b Tier1BirthScope) valid(lineage string) bool {
 		b.Execution.Name == "" && b.Execution.Controller == sc.Controller
 }
 
+// Pool daemons may share a measured host and boot. Every native principal
+// and birth request is separately commissioned.
+func (b Tier1BirthScope) sameBirthSite(other Tier1BirthScope) bool {
+	a, c := b.Scope, other.Scope
+	return b.BootID == other.BootID && a.Controller == c.Controller && a.Host == c.Host && a.HostIdentitySHA256 == c.HostIdentitySHA256 && a.OnboardingSHA256 == c.OnboardingSHA256
+}
+
 func validateBirthRoles(spec Tier1ActivationSpec, roles map[string]string, pools, stock map[string]bool) error {
 	if len(spec.BirthScopes) == 0 {
 		return nil
 	}
+	legacy := map[string]bool{}
+	domains := map[string]bool{}
 	for _, o := range spec.Owners {
 		roles[o.OwnerClientLeaf] = "native"
 		roles[o.OwnerServerLeaf] = "native"
+		legacy[o.Host] = true
+		domains[o.DomainID] = true
 	}
-	hosts := map[string]bool{}
-	for _, o := range spec.Owners {
-		hosts[o.Host] = true
-	}
+	hosts := map[string]Tier1BirthScope{}
 	keys := map[string]bool{}
+	nativeKeys := map[string]bool{}
+	epochs, scopes := map[string]bool{}, map[string]bool{}
+	sites := map[string]bool{}
 	for _, b := range spec.BirthScopes {
 		sc := b.Scope
-		if !b.valid(spec.LineageID) || sc.Controller != spec.ControllerID || pools[sc.PoolID] || hosts[sc.Host] || keys[sc.RequestKey] {
+		if !b.valid(spec.LineageID) || sc.Controller != spec.ControllerID || pools[sc.PoolID] || legacy[sc.Host] || keys[sc.RequestKey] {
 			return ErrTier1NotActivated
 		}
-		for _, leaf := range []string{sc.OwnerClientLeaf, sc.OwnerServerLeaf, b.BirthClientLeaf, b.Authority.ClientFingerprint} {
+		leaves := []string{b.BirthClientLeaf, b.Authority.ClientFingerprint, sc.OwnerClientLeaf, sc.OwnerServerLeaf}
+		if first, seen := hosts[sc.Host]; seen {
+			if !first.sameBirthSite(b) {
+				return ErrTier1NotActivated
+			}
+		} else {
+			if sites[sc.HostIdentitySHA256] {
+				return ErrTier1NotActivated
+			}
+			sites[sc.HostIdentitySHA256] = true
+			hosts[sc.Host] = b
+		}
+		if domains[sc.DomainID] || nativeKeys[sc.NativeServerKey] || epochs[sc.OwnerIncarnation] || scopes[sc.OwnerScopeSHA256] {
+			return ErrTier1NotActivated
+		}
+		domains[sc.DomainID] = true
+		nativeKeys[sc.NativeServerKey] = true
+		epochs[sc.OwnerIncarnation] = true
+		scopes[sc.OwnerScopeSHA256] = true
+		for _, leaf := range leaves {
 			if roles[leaf] != "" || stock[leaf] {
 				return ErrTier1NotActivated
 			}
 			roles[leaf] = "commissioned"
 		}
 		keys[sc.RequestKey] = true
-		hosts[sc.Host] = true
 		pools[sc.PoolID] = true
+	}
+	if len(legacy)+len(hosts) > 64 {
+		return ErrTier1NotActivated
 	}
 	return nil
 }
 
 // The optional catalog must be complete. Historical v32/v33 ledgers without
 // prospective enrollment never require these objects, or acquire them on read.
+func birthReceiptCatalog(table string) observationCatalog {
+	return observationCatalog{table, []string{
+		"CREATE TABLE " + table + " (pool TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL CHECK(length(payload)<=16384), receipt TEXT NOT NULL UNIQUE CHECK(length(receipt)=64), sequence INTEGER NOT NULL UNIQUE REFERENCES audit(sequence)) STRICT",
+		"CREATE TRIGGER " + table + "_immutable BEFORE UPDATE ON " + table + " BEGIN SELECT RAISE(ABORT,'birth receipt immutable'); END",
+		"CREATE TRIGGER " + table + "_permanent BEFORE DELETE ON " + table + " BEGIN SELECT RAISE(ABORT,'birth receipt permanent'); END",
+	}}
+}
+
+const unpromotedBirthPools = " IN (SELECT pool FROM tier1_dir_birth_enrollments EXCEPT SELECT pool FROM tier1_dir_birth_promotions)"
+
+var birthHoldTriggers = map[string]string{
+	"birth_requires_real_owner_for_grant":     "CREATE TRIGGER birth_requires_real_owner_for_grant BEFORE INSERT ON broker_grants WHEN json_extract(NEW.payload,'$.authority.pool_id')" + unpromotedBirthPools + " BEGIN SELECT RAISE(ABORT,'prospective pool lacks physical owner'); END",
+	"birth_requires_real_owner_for_placement": "CREATE TRIGGER birth_requires_real_owner_for_placement BEFORE INSERT ON reservations WHEN NEW.pool" + unpromotedBirthPools + " BEGIN SELECT RAISE(ABORT,'prospective pool lacks physical owner'); END",
+}
+
 func checkBirthCatalog(tx *sql.Tx, create bool) error {
-	for _, table := range []string{"tier1_dir_birth_enrollments", "tier1_dir_birth_promotions"} {
-		ddl := "CREATE TABLE " + table + " (pool TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL CHECK(length(payload)<=16384), receipt TEXT NOT NULL UNIQUE CHECK(length(receipt)=64), sequence INTEGER NOT NULL UNIQUE REFERENCES audit(sequence)) STRICT"
-		items := map[string]string{table: ddl, table + "_immutable": "CREATE TRIGGER " + table + "_immutable BEFORE UPDATE ON " + table + " BEGIN SELECT RAISE(ABORT,'birth receipt immutable'); END", table + "_permanent": "CREATE TRIGGER " + table + "_permanent BEFORE DELETE ON " + table + " BEGIN SELECT RAISE(ABORT,'birth receipt permanent'); END"}
-		var count int
-		if err := tx.QueryRow("SELECT count(*) FROM sqlite_schema WHERE tbl_name=? AND sql IS NOT NULL", table).Scan(&count); err != nil {
-			return err
-		}
-		if count == 0 && create {
-			for _, key := range []string{table, table + "_immutable", table + "_permanent"} {
-				if _, err := tx.Exec(items[key]); err != nil {
-					return err
-				}
+	first := birthReceiptCatalog("tier1_dir_birth_enrollments")
+	second := birthReceiptCatalog("tier1_dir_birth_promotions")
+	hasFirst, err := first.check(tx, false)
+	if err != nil {
+		return err
+	}
+	hasSecond, err := second.check(tx, false)
+	if err != nil {
+		return err
+	}
+	if hasFirst != hasSecond || !hasFirst && !create {
+		return ErrTier1NotActivated
+	}
+	if !hasFirst {
+		for _, c := range []observationCatalog{first, second} {
+			if _, err = c.check(tx, true); err != nil {
+				return err
 			}
-		} else if count != len(items) {
+		}
+		for _, ddl := range birthHoldTriggers {
+			if _, err = tx.Exec(ddl); err != nil {
+				return err
+			}
+		}
+	}
+	for _, catalog := range []observationCatalog{scopedBirthDomains, scopedBirthEpochs} {
+		ok, err := catalog.check(tx, create && !hasFirst)
+		if err != nil || !ok {
 			return ErrTier1NotActivated
 		}
-		for key, want := range items {
-			var got string
-			if tx.QueryRow("SELECT sql FROM sqlite_schema WHERE name=? AND tbl_name=?", key, table).Scan(&got) != nil || got != want {
-				return ErrTier1NotActivated
-			}
+	}
+	for name, want := range birthHoldTriggers {
+		var actual string
+		if tx.QueryRow("SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name=?", name).Scan(&actual) != nil || actual != want {
+			return ErrTier1NotActivated
 		}
 	}
 	return nil
@@ -187,8 +248,17 @@ func (s *SQLiteStore) PrepareDirBirthScope(ctx context.Context, host dircommissi
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		// Reject inconsistent siblings before publishing an unusable permanent
+		// receipt. The same check runs again on the complete activation document.
+		prepared, err := readPreparedBirthRows(tx, s.runtimeID)
+		if err != nil {
+			return err
+		}
+		if len(prepared) >= 128 || validateBirthRoles(Tier1ActivationSpec{ControllerID: b.Scope.Controller, LineageID: s.runtimeID, BirthScopes: append(prepared, b)}, map[string]string{}, map[string]bool{}, map[string]bool{}) != nil {
+			return ErrTier1NotActivated
+		}
 		var occupied bool
-		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM broker_pool_profiles WHERE pool=? UNION ALL SELECT 1 FROM native_domain_bindings WHERE host=? OR domain_id=? UNION ALL SELECT 1 FROM host_bindings WHERE host=?)", b.Scope.PoolID, b.Scope.Host, b.Scope.DomainID, b.Scope.Host).Scan(&occupied); err != nil || occupied {
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM broker_pool_profiles WHERE pool=? UNION ALL SELECT 1 FROM native_domain_bindings WHERE host=? OR domain_id=? UNION ALL SELECT 1 FROM host_bindings WHERE host=? UNION ALL SELECT 1 FROM reservations WHERE host=? UNION ALL SELECT 1 FROM inventory WHERE host=? UNION ALL SELECT 1 FROM host_binding_history_exclusions WHERE host=?)", b.Scope.PoolID, b.Scope.Host, b.Scope.DomainID, b.Scope.Host, b.Scope.Host, b.Scope.Host, b.Scope.Host).Scan(&occupied); err != nil || occupied {
 			return ErrTier1NotActivated
 		}
 		seq, err := nativeAuditSequence(tx, "dir_birth_prepared", b.ReceiptSHA256, now)
@@ -272,7 +342,7 @@ func applyBirthPromotions(tx *sql.Tx, spec *Tier1ActivationSpec) error {
 		if err != nil || canonical != raw || hash != fingerprint || !nativeAuditMatches(tx, p.ProfileSequence, "broker_profile_recorded", sc.PoolID) {
 			return ErrTier1NotActivated
 		}
-		spec.Owners = append(spec.Owners, Tier1OwnerIdentityPin{Host: sc.Host, DomainBindingSequence: p.DomainSequence, DomainID: sc.DomainID, PolicyDigest: sc.PolicyDigest, OwnerClientLeaf: sc.OwnerClientLeaf, OwnerServerLeaf: sc.OwnerServerLeaf})
+		spec.Owners = append(spec.Owners, Tier1OwnerIdentityPin{PoolID: sc.PoolID, Host: sc.Host, DomainBindingSequence: p.DomainSequence, DomainID: sc.DomainID, PolicyDigest: sc.PolicyDigest, OwnerClientLeaf: sc.OwnerClientLeaf, OwnerServerLeaf: sc.OwnerServerLeaf})
 		spec.Scopes = append(spec.Scopes, Tier1ScopePin{GroupID: sc.GroupID, RepositoryID: sc.RepositoryID, PoolID: sc.PoolID, Host: sc.Host, Authority: b.Authority, StorageBackend: nativeidentity.DirStorageBackend})
 	}
 	return nil
@@ -371,11 +441,33 @@ func (s *SQLiteStore) PromoteDirBirthScope(ctx context.Context, generation uint6
 		if retired, err := profileRetiredTx(tx, b.SizeProfile); err != nil || retired {
 			return ErrBrokerProfile
 		}
-		host, err := s.bindFirstBirthHost(tx, sc.Host, owner, now)
-		if err != nil {
-			return err
+		sibling := false
+		for _, other := range act.Spec.BirthScopes {
+			if other.Scope.PoolID == sc.PoolID || other.Scope.Host != sc.Host {
+				continue
+			}
+			_, promoted, err := loadBirthPromotion(tx, other)
+			if err != nil {
+				return err
+			}
+			if promoted {
+				if !other.sameBirthSite(b) {
+					return ErrTier1NotActivated
+				}
+				sibling = true
+				break
+			}
 		}
-		dom, err := s.enrollNativeDomainTx(tx, NativeDomainSpec{Controller: sc.Controller, Host: sc.Host, HostBindingSequence: host.Sequence, DomainID: sc.DomainID, PolicyDigest: sc.PolicyDigest, OwnerClientLeaf: sc.OwnerClientLeaf, OwnerServerLeaf: sc.OwnerServerLeaf}, owner)
+		var host HostBinding
+		var dom NativeDomainBinding
+		if sibling {
+			host, dom, err = recordScopedBirthDomain(tx, b, owner, now)
+		} else {
+			host, err = s.bindFirstBirthHost(tx, sc.Host, owner, now)
+			if err == nil {
+				dom, err = s.enrollNativeDomainTx(tx, NativeDomainSpec{Controller: sc.Controller, Host: sc.Host, HostBindingSequence: host.Sequence, DomainID: sc.DomainID, PolicyDigest: sc.PolicyDigest, OwnerClientLeaf: sc.OwnerClientLeaf, OwnerServerLeaf: sc.OwnerServerLeaf}, owner)
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -421,23 +513,30 @@ func (s *SQLiteStore) PreparedDirBirthScopes(ctx context.Context) ([]Tier1BirthS
 		if err := checkBirthCatalog(tx, false); err != nil {
 			return err
 		}
-		rows, err := tx.Query("SELECT payload FROM tier1_dir_birth_enrollments ORDER BY pool")
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var raw string
-			var b Tier1BirthScope
-			if err := rows.Scan(&raw); err != nil {
-				return err
-			}
-			if json.Unmarshal([]byte(raw), &b) != nil || !b.valid(s.runtimeID) || verifyPreparedBirth(tx, s.runtimeID, b) != nil {
-				return ErrTier1NotActivated
-			}
-			out = append(out, b)
-		}
-		return rows.Err()
+		var readErr error
+		out, readErr = readPreparedBirthRows(tx, s.runtimeID)
+		return readErr
 	})
 	return out, err
+}
+
+func readPreparedBirthRows(tx *sql.Tx, lineage string) ([]Tier1BirthScope, error) {
+	out := []Tier1BirthScope{}
+	rows, err := tx.Query("SELECT payload FROM tier1_dir_birth_enrollments ORDER BY pool")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw string
+		var b Tier1BirthScope
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		if len(out) >= 128 || json.Unmarshal([]byte(raw), &b) != nil || verifyPreparedBirth(tx, lineage, b) != nil {
+			return nil, ErrTier1NotActivated
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
 }

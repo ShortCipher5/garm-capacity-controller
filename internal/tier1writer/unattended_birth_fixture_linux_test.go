@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
@@ -19,8 +20,10 @@ import (
 )
 
 type fixtureLayout struct {
-	shared   bool
-	firstKey func(controller, group, host string) string
+	inventoryAge time.Duration
+	poolKey      func(controller, group, host, pool string) string
+	shared       bool
+	firstKey     func(controller, group, host string) string
 }
 
 type prospectiveHostFixture struct {
@@ -69,14 +72,21 @@ func (h *prospectiveHostFixture) commission(t *testing.T, scope dircommission.Sc
 
 func (f *activeWriterFixture) commissionFirstScopes(t *testing.T, store *admission.SQLiteStore, spec *admission.Tier1ActivationSpec, layout fixtureLayout) {
 	t.Helper()
+	routes := f.unattendedRoutes(layout.shared)
 	for idx, route := range spec.Scopes {
-		h := f.birthHosts[route.Host]
-		owner := f.lifecycleOwner
-		if idx == 1 {
-			owner = f.dirOwnerB
+		r := routes[idx]
+		if r.host != route.Host || r.pool != route.PoolID {
+			t.Fatal("wrong fixture scope", r.pool, route.PoolID)
+		}
+		h, owner := r.first, r.owner
+		var key string
+		if layout.poolKey != nil {
+			key = layout.poolKey(f.controllerID, f.groupID, r.host, r.pool)
+		} else {
+			key = layout.firstKey(f.controllerID, f.groupID, r.host)
 		}
 		cfg := owner.Connection
-		scope := dircommission.Scope{BirthClientLeaf: h.birthLeaf, Controller: f.controllerID, Host: route.Host, GroupID: route.GroupID, RepositoryID: route.RepositoryID, RepositoryNumericID: int64(30 + idx), PoolID: route.PoolID, DomainID: cfg.DomainID, PolicyDigest: cfg.PolicyDigest, OwnerIncarnation: cfg.ExpectedOwnerEpoch, OwnerScopeSHA256: cfg.ExpectedOwnerScope, NativeServerKey: h.nativeSPKI, OwnerClientLeaf: cfg.OwnerClientLeaf, OwnerServerLeaf: cfg.OwnerServerLeaf, RequestKey: layout.firstKey(f.controllerID, f.groupID, route.Host), HostIdentitySHA256: nativeidentity.Fingerprint([]byte(route.Host)), OnboardingSHA256: strings.Repeat("1", 64)}
+		scope := dircommission.Scope{BirthClientLeaf: h.birthLeaf, Controller: f.controllerID, Host: route.Host, GroupID: route.GroupID, RepositoryID: route.RepositoryID, RepositoryNumericID: r.numeric, PoolID: route.PoolID, DomainID: cfg.DomainID, PolicyDigest: cfg.PolicyDigest, OwnerIncarnation: cfg.ExpectedOwnerEpoch, OwnerScopeSHA256: cfg.ExpectedOwnerScope, NativeServerKey: h.nativeSPKI, OwnerClientLeaf: cfg.OwnerClientLeaf, OwnerServerLeaf: cfg.OwnerServerLeaf, RequestKey: key, HostIdentitySHA256: nativeidentity.Fingerprint([]byte(route.Host)), OnboardingSHA256: strings.Repeat("1", 64)}
 		observed := h.commission(t, scope, f.repoB)
 		source := f.dirStockSource
 		source.Pool = route.PoolID

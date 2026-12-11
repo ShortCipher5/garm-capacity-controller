@@ -168,6 +168,10 @@ func (s *SQLiteStore) readSnapshot(ctx context.Context, fleetEpochs bool) (SQLit
 		if result.Ready && !sqliteObservationsFresh(result.Config, s.now()) {
 			result.Ready = false
 		}
+		if !result.Ready {
+			result.GuardedInventoryHold, err = guardedInventoryHold(tx)
+			return err
+		}
 		return nil
 	})
 	return result, err

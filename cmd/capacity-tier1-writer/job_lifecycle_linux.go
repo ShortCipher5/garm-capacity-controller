@@ -96,10 +96,6 @@ func verifiedWriterLifecycleRoutes(cfg writerServeConfig, enrolled admission.Tie
 		}
 		repos[r.GarmID] = "https://" + r.Host + "/" + r.Owner + "/" + r.Name
 	}
-	pins := map[string]admission.Tier1OwnerIdentityPin{}
-	for _, pin := range enrolled.Owners {
-		pins[pin.Host] = pin
-	}
 	routes := make([]writerLifecycleRoute, 0, len(enrolled.Scopes))
 	covered := map[string]bool{}
 	pools := map[string]bool{}
@@ -111,7 +107,7 @@ func verifiedWriterLifecycleRoutes(cfg writerServeConfig, enrolled admission.Tie
 		pool, configured := cfg.Pools[scope.PoolID]
 		profile, found := profiles[scope.PoolID]
 		host, matched := pool.Hosts[scope.Host]
-		pin, pinned := pins[scope.Host]
+		pin, pinned := enrolled.OwnerForPool(scope.Host, scope.PoolID)
 		if !selected || !configured || !found || !matched || !pinned || pools[scope.PoolID] || pool.GitHubURL != githubURL ||
 			profile.Repository != scope.RepositoryID || profile.Authority != scope.Authority ||
 			!isHex32(profile.SourceIdentity) || !isHex32(profile.PoolFingerprint) ||

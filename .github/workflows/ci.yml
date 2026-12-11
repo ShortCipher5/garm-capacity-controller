@@ -7,7 +7,7 @@ permissions:
 jobs:
   go-model:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 24
     strategy:
       matrix:
         go-version: ['1.26.11', 'stable']
@@ -66,7 +66,7 @@ jobs:
         run: python3 -B -m unittest discover -s qualification/guardeddir -p 'test_*.py' -v
       - name: Exercise real guarded-dir entry points on the rendered two-host disposable example
         if: matrix.go-version == 'stable'
-        timeout-minutes: 10
+        timeout-minutes: 16
         run: python3 -B -m unittest discover -s deploy/guarded-dir -p 'test_*.py' -v
       - name: Verify the production entry gate helpers and workflow wiring (CI-safe)
         if: matrix.go-version == 'stable'
@@ -89,6 +89,13 @@ jobs:
               (mod + "internal/tier1writer", "TestGuardedDirInstalledStockCreateBrokerCommissionToRelease"): [],
               (mod + "internal/tier1writer", "TestUnattendedTwoHostThreeJobTurnover"): [],
               (mod + "internal/tier1writer", "TestFirstCommissionedTwoHostThreeJobTurnover"): [],
+              (mod + "internal/tier1writer", "TestFirstCommissionedFourPoolOverflow"): [],
+              (mod + "internal/tier1writer", "TestFirstCommissionedSiblingPoolDispatchesAndRetiresOnOriginalHost"): [],
+              (mod + "internal/tier1writer", "TestGuardedDirInventoryExpiryAndColdRecovery"): [],
+              (mod + "internal/tier1writer", "TestFirstBirthIncompleteAttachmentRetainsOriginalAcrossRestarts"): [],
+              (mod + "internal/tier1writer", "TestFirstBirthPendingChargeBlocksOtherHostBeforeAnyPhysicalPromotion"): [],
+              (mod + "internal/tier1writer", "TestUnbornScopePolicyAndImmutableActivationReceipt"): [],
+              (mod + "internal/adminview", "TestTwoNewHostsAndReturnedStockPoolsReachOriginalWriterActivation"): [],
               (mod + "internal/tier1writer", "TestUnattendedLostRankedReservationReplaysAfterQueueChanges"): [],
               (mod + "internal/brokerinput", "TestProductionLaneCandidatesReserveAccordingToPriorityAndWeight"): [],
               (mod + "internal/brokerinput", "TestActiveStockIdleFloorIsCappedAndWorkflowBoundPoolNeverPrewarms"): [],

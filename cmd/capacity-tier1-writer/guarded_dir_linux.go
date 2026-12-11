@@ -203,13 +203,8 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 						!active.Spec.GuardsDirPool(a.GARMPoolID) || active.Spec.ControllerID != a.Controller {
 						continue
 					}
-					for _, candidate := range active.Spec.Owners {
-						if candidate.Host == scope.Host {
-							owner = candidate
-							ok = true
-							break
-						}
-					}
+					owner, ok = active.Spec.OwnerForPool(scope.Host, scope.PoolID)
+					break
 				}
 			}
 			var authority admission.StockProviderAuthority

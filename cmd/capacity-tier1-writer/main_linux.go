@@ -89,6 +89,7 @@ type writerServeConfig struct {
 	guardedDirEnabled        bool
 	DirLaneProvisioners      []string                                   `json:"dir_lane_provisioners,omitempty"`
 	GuardedDir               []writerGuardedDirConfig                   `json:"guarded_dir,omitempty"`
+	GuardedDirInventory      writerGuardedDirInventoryConfig            `json:"guarded_dir_inventory,omitempty"`
 	GuardedDirRollout        *tier1writer.GuardedDirRolloutPolicy       `json:"guarded_dir_rollout,omitempty"`
 	GuardedDirJobs           *writerJobLifecycleConfig                  `json:"guarded_dir_jobs,omitempty"`
 	PressureAdmission        *writerPressureAdmissionConfig             `json:"tier3_pressure,omitempty"`
@@ -158,6 +159,9 @@ func validateListenAddr(addr string) error {
 
 func validateServeConfig(cfg writerServeConfig) error {
 	if len(cfg.DirLaneProvisioners) > 0 && (!cfg.guardedDirEnabled || cfg.GuardedDirRollout == nil) {
+		return errConfig
+	}
+	if len(cfg.GuardedDirInventory) > 0 && !cfg.guardedDirEnabled {
 		return errConfig
 	}
 	if cfg.GuardedDirRollout != nil {
@@ -260,7 +264,9 @@ func buildActiveNativeStock(ctx context.Context, srv *tier1writer.Server, cfg wr
 	}
 	activatedOwners := map[string]admission.Tier1OwnerIdentityPin{}
 	for _, ow := range act.Spec.Owners {
-		activatedOwners[ow.Host] = ow
+		if ow.PoolID == "" {
+			activatedOwners[ow.Host] = ow
+		}
 	}
 	zfsHosts := map[string]bool{}
 	for _, pool := range cfg.Pools {
@@ -435,6 +441,11 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 		if err := installGuardedDirWriter(ctx, srv, cfg.GuardedDir, cfg.GuardedDirRollout, cfg.Garm, cfg.Controller, len(cfg.DirLaneProvisioners) > 0); err != nil {
 			return err
 		}
+		stopInventory, err := startWriterGuardedDirInventory(ctx, srv.Store(), cfg)
+		if err != nil {
+			return err
+		}
+		defer stopInventory()
 	}
 	if cfg.GuardedDirJobs != nil {
 		stopJobs, err := startWriterGuardedDirJobs(ctx, srv, cfg.GuardedDir, *cfg.GuardedDirJobs)

@@ -13,6 +13,10 @@ type PendingBirthPool struct {
 }
 
 func (store *SQLiteStore) pendingBirthPools(tx *sql.Tx) (map[string]PendingBirthPool, error) {
+	return store.birthPoolsForState(tx, nil)
+}
+
+func (store *SQLiteStore) birthPoolsForState(tx *sql.Tx, state *BrokerGrantState) (map[string]PendingBirthPool, error) {
 	if !store.ActiveTier1WriterBound() {
 		return nil, nil
 	}
@@ -30,6 +34,26 @@ func (store *SQLiteStore) pendingBirthPools(tx *sql.Tx) (map[string]PendingBirth
 	for _, b := range act.Spec.BirthScopes {
 		sc := b.Scope
 		if _, ok := act.Spec.PendingBirthScope(sc.PoolID); !ok {
+			if state != nil {
+				binding, err := birthRouteHostBindingTx(tx, sc.PoolID, sc.Host)
+				if err != nil {
+					return nil, err
+				}
+				profile := state.PoolProfiles[sc.PoolID]
+				if len(profile.Domains) != 1 {
+					return nil, ErrBrokerGrant
+				}
+				d, found := state.NativeDomains[profile.Domains[0].Sequence]
+				if !found || d.Spec.Host != sc.Host || d.Spec.HostBindingSequence != binding.Sequence || d.Spec.DomainID != sc.DomainID {
+					return nil, ErrBrokerGrant
+				}
+				if state.PoolHostBindings == nil {
+					state.PoolHostBindings = make(map[string]HostBinding)
+					state.PoolNativeDomains = make(map[string]NativeDomainBinding)
+				}
+				state.PoolHostBindings[sc.PoolID] = binding
+				state.PoolNativeDomains[sc.PoolID] = d
+			}
 			continue
 		}
 		if pending == nil {

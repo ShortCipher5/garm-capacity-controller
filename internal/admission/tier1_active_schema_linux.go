@@ -201,6 +201,7 @@ const sqliteTier1ActiveOnlySchema = sqliteTier1ActiveReleasesTableSQL + ";\n" +
 // Tier1OwnerIdentityPin binds one enrolled native domain on one host inside
 // the active Tier 1 activation record.
 type Tier1OwnerIdentityPin struct {
+	PoolID                string `json:"pool_id,omitempty"`
 	Host                  string `json:"host"`
 	DomainBindingSequence int64  `json:"domain_binding_sequence"`
 	DomainID              string `json:"domain_id"`
@@ -305,7 +306,7 @@ func ValidateTier1ActivationSpec(spec Tier1ActivationSpec) error {
 	}
 	ownersByHost := make(map[string]Tier1OwnerIdentityPin, len(spec.Owners))
 	for _, owner := range spec.Owners {
-		if !bindingName(owner.Host) || owner.DomainBindingSequence <= 0 ||
+		if owner.PoolID != "" || !bindingName(owner.Host) || owner.DomainBindingSequence <= 0 ||
 			!nonZeroDigest(owner.DomainID) || !nonZeroDigest(owner.PolicyDigest) ||
 			!nonZeroDigest(owner.OwnerClientLeaf) || !nonZeroDigest(owner.OwnerServerLeaf) ||
 			owner.OwnerClientLeaf == owner.OwnerServerLeaf {
@@ -456,8 +457,14 @@ var tier1PreservedTables = []string{
 }
 
 func snapshotPreservedTables(tx *sql.Tx) (map[string]tier1PreservedTableDigest, error) {
-	out := make(map[string]tier1PreservedTableDigest, len(tier1PreservedTables))
-	for _, table := range tier1PreservedTables {
+	tables := slices.Clone(tier1PreservedTables)
+	if exists, err := stockRouteCatalog(tx, false); err != nil {
+		return nil, err
+	} else if exists {
+		tables = append(tables, "stock_prepared_routes", "stock_prepared_activations", "stock_repository_dormant_links", "stock_repository_policy_links")
+	}
+	out := make(map[string]tier1PreservedTableDigest, len(tables))
+	for _, table := range tables {
 		rows, err := tx.Query("SELECT * FROM " + table + " ORDER BY rowid")
 		if err != nil {
 			return nil, fmt.Errorf("%w: preserved table %s unavailable", ErrTier1ActiveMigration, table)
@@ -911,7 +918,7 @@ func ActivateTier1ActiveLedger(ctx context.Context, path, identityPath string, s
 			grp, ok := groupsByID[sc.GroupID]
 			if !ok || grp.ParentID != "" || !slices.Contains(grp.Hosts, sc.Host) || !grp.includesPool(sc.RepositoryID, sc.PoolID) ||
 				!repoPools[sc.RepositoryID][sc.PoolID] || !slices.Contains(config.Pools[sc.PoolID].Hosts, sc.Host) ||
-				profiles[sc.PoolID].Sequence != 0 || verifyPreparedBirth(tx, spec.LineageID, birth) != nil {
+				hostBindings[sc.Host].Sequence != 0 || profiles[sc.PoolID].Sequence != 0 || verifyPreparedBirth(tx, spec.LineageID, birth) != nil {
 				return ErrTier1NotActivated
 			}
 		}

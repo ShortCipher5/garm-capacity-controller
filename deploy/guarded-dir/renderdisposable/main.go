@@ -145,7 +145,7 @@ func issueLeaf(ca *certMaterial, commonName string, isServer bool) *certMaterial
 		ExtKeyUsage:  []x509.ExtKeyUsage{usage},
 	}
 	if isServer {
-		tmpl.IPAddresses = []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("127.0.0.2")}
+		tmpl.IPAddresses = []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("127.0.0.2"), net.ParseIP("127.0.0.3"), net.ParseIP("127.0.0.4")}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.caCert, &key.PublicKey, ca.caKey)
 	if err != nil {
@@ -201,6 +201,7 @@ type hostFixture struct {
 func (h *hostFixture) allocationShort() string { return h.allocation.ID[:12] }
 
 type renderer struct {
+	fourRoutes                          bool
 	writerCA, writerServer              *certMaterial
 	stockCA, stockServer, stockObserver *certMaterial
 	out                                 string
@@ -345,9 +346,10 @@ func (r *renderer) renderConfig(templateName, configName string, values map[stri
 
 func (r *renderer) buildHost(name, suffix string, index int) *hostFixture {
 	h := &hostFixture{name: name, suffix: suffix, index: index, values: map[string]string{}, files: map[string]string{}}
-	h.repoNumericID = int64(100000 + index*10000 + 7)
-	h.workflowID = int64(400000 + index*10000 + 13)
-	h.repoUUID = uuidFrom("repo", name)
+	physical, repo := r.physicalAndRepo(index)
+	h.repoNumericID = int64(100000 + (index%2)*10000 + 7)
+	h.workflowID = int64(400000 + (index%2)*10000 + 13)
+	h.repoUUID = uuidFrom("repo", repo)
 	h.poolUUID = uuidFrom("pool", name)
 
 	incusdPath := r.mapPath("/usr/libexec/incus/incusd", "dir-owner")
@@ -400,7 +402,7 @@ func (r *renderer) buildHost(name, suffix string, index int) *hostFixture {
 	policySpec := nativeapi.PolicySpec{
 		Version:        nativeapi.GuardedDirPolicyVersion,
 		Controller:     r.controller,
-		Host:           name,
+		Host:           physical,
 		DomainID:       deterministicHex32(name, "domain"),
 		NativeSHA256:   incusdSHA,
 		LauncherSHA256: launcherSHA,
@@ -435,7 +437,7 @@ func (r *renderer) buildHost(name, suffix string, index int) *hostFixture {
 		Controller:          r.controller,
 		RepositoryID:        h.repoUUID,
 		GroupID:             r.groupUUID,
-		Host:                name,
+		Host:                physical,
 		GARMPoolID:          h.poolUUID,
 		NativeProject:       "default",
 		NativePool:          "guarded-dir-pool",
@@ -446,7 +448,7 @@ func (r *renderer) buildHost(name, suffix string, index int) *hostFixture {
 		PolicyDigest:        policyDigest,
 		OwnerIncarnation:    deterministicHex32(name, "owner-incarnation"),
 		OwnerScopeSHA256:    deterministicHex32(name, "owner-scope"),
-		BootID:              uuidFrom("boot", name),
+		BootID:              uuidFrom("boot", physical),
 		KernelRelease:       "6.12.99-disposable",
 		MountNamespaceInode: uint64(4026531840 + index),
 		BackingDirectory:    nativeidentity.DirMount{MountID: uint64(19 + index*10), Inode: uint64(80 + index*10), DeviceMajor: 253},
@@ -528,7 +530,7 @@ func (r *renderer) buildHost(name, suffix string, index int) *hostFixture {
 
 	v := h.values
 	set := func(k, val string) { v[k] = val }
-	set("<LOGICAL-HOST-NAME>", name)
+	set("<LOGICAL-HOST-NAME>", physical)
 	set("<CONTROLLER-ID>", r.controller)
 	set(stagedAllocationMarker, h.allocationJSON)
 	set(ownerPoolsMarker, h.policyPoolsJSON)
@@ -567,7 +569,7 @@ func (r *renderer) buildHost(name, suffix string, index int) *hostFixture {
 	set("<64-HEX-INCUSD-SHA256>", policySpec.NativeSHA256)
 	set("<64-HEX-LAUNCHER-SHA256>", policySpec.LauncherSHA256)
 	set("<OWNER>", "garm-disposable")
-	set("<TEST-REPO-A>", "disposable-repo-"+name)
+	set("<TEST-REPO-A>", "disposable-repo-"+repo)
 	set("<INDEPENDENT-PRIVATE-ADDRESS>", "10.201.0.1")
 
 	set("<64-HEX-OWNER-ED25519-PUB>", pubKeys["owner-receipt"])
@@ -845,16 +847,18 @@ func (r *renderer) render() {
 	}
 	r.hosts = map[string]*hostFixture{}
 
-	hostA := r.buildHost(r.hostA, "a", 0)
-	r.certTree(hostA)
-	hostB := r.buildHost(r.hostB, "b", 1)
-	r.certTree(hostB)
+	var routes []*hostFixture
+	for i, name := range r.layoutNames() {
+		h := r.buildHost(name, string(rune('a'+i)), i)
+		r.certTree(h)
+		routes = append(routes, h)
+	}
 
 	// Onboarding configs first: the writer admitted_hosts pin the exact
 	// onboarding config digest, computed from the rendered bytes through the
 	// real dircustody.OnboardingConfig decoder.
 	onboardingPaths := map[string]string{}
-	for _, h := range []*hostFixture{hostA, hostB} {
+	for _, h := range routes {
 		onbPath := r.renderConfig("dir-onboard.json.template", "dir-onboard", h.values,
 			filepath.Join("hosts", h.name, "dir-onboard.json"))
 		var onb dircustody.OnboardingConfig
@@ -863,7 +867,7 @@ func (r *renderer) render() {
 		h.values["<64-HEX-HOST-A-ONBOARDING-CONFIG-DIGEST>"] = onb.Digest()
 	}
 
-	for _, h := range []*hostFixture{hostA, hostB} {
+	for _, h := range routes {
 		dir := filepath.Join("hosts", h.name)
 		h.files["owner"] = r.renderConfig("dir-owner.json.template", "dir-owner", h.values, filepath.Join(dir, "dir-owner.json"))
 		h.files["custodian"] = r.renderConfig("dir-custodian.json.template", "dir-custodian", h.values, filepath.Join(dir, "dir-custodian.json"))
@@ -881,6 +885,7 @@ func (r *renderer) render() {
 	r.renderManifest(onboardingPaths)
 	r.renderEgressManifestDigests()
 	r.renderLaneGenerationServices()
+	r.renderRouteInventory()
 	r.renderIndex()
 }
 
@@ -953,7 +958,7 @@ func (r *renderer) renderLaneProvisioner() {
 	repos := []map[string]string{}
 	ids := []string{}
 	flows := []int64{}
-	for _, name := range r.order {
+	for _, name := range r.order[:2] {
 		h := r.hosts[name]
 		repos = append(repos, map[string]string{"garm_id": h.repoUUID, "owner": h.values["<OWNER>"], "name": h.values["<TEST-REPO-A>"]})
 		ids = append(ids, h.repoUUID)
@@ -966,13 +971,13 @@ func (r *renderer) renderLaneProvisioner() {
 		// AllocateStorage performs local syscalls. Each installation can
 		// drive only its own host and has its own durable lane journal.
 		host := laneprovision.HostConfig{
-			Host: name, AllowedWorkflowIDs: []int64{h.workflowID}, LeaseEndpoint: "https://127.0.0.1:9444", OwnerEndpoint: "https://127.0.0.1:9443",
+			PoolScoped: r.fourRoutes, Host: a.Host, AllowedWorkflowIDs: []int64{h.workflowID}, LeaseEndpoint: "https://127.0.0.1:9444", OwnerEndpoint: "https://127.0.0.1:9443",
 			LeaseServerKeySHA256: h.values["<64-HEX-CUSTODIAN-A-SPKI>"],
 			OwnerKey:             h.values["<64-HEX-HOST-A-OWNER-ED25519-PUB>"], StorageKey: h.values["<64-HEX-HOST-A-STORAGE-ED25519-PUB>"],
 			ExclusionPolicySHA256: h.platformPolicy, PolicyGeneration: 1, FreeFloorBytes: 1 << 30,
 			OnboardingConfig: filepath.Join(dir, "dir-onboard.json"), OnboardingSHA256: h.values["<64-HEX-HOST-A-ONBOARDING-CONFIG-DIGEST>"],
 			Allocation: dircustody.AllocateSpec{AllocationID: a.ID, Controller: a.Controller, GroupID: a.GroupID, RepositoryID: a.RepositoryID,
-				Host: name, GARMPoolID: a.GARMPoolID, NativeProject: a.NativeProject, NativePool: a.NativePool,
+				Host: a.Host, GARMPoolID: a.GARMPoolID, NativeProject: a.NativeProject, NativePool: a.NativePool,
 				NativeServerKey: a.NativeServerKey, NativeScope: a.NativeScope, NativeOrigin: a.NativeOrigin, DomainID: a.DomainID,
 				PolicyDigest: a.PolicyDigest, OwnerIncarnation: a.OwnerIncarnation, OwnerScopeSHA256: a.OwnerScopeSHA256,
 				AllocatedBytes: a.AllocatedBytes, StorageLayout: a.StorageLayout,
@@ -980,9 +985,10 @@ func (r *renderer) renderLaneProvisioner() {
 				ReservationDir: filepath.Join(dir, "reservations"), LoopReservationDir: filepath.Join(dir, "loop-locks"),
 				MKFSPath: "/usr/sbin/mkfs.ext4", MKFSSHA256: deterministicHex32("installed-binary", "mkfs.ext4")},
 		}
-		if h.index == 1 {
-			host.LeaseEndpoint = "https://127.0.0.2:9444"
-			host.OwnerEndpoint = "https://127.0.0.2:9443"
+		host.LeaseEndpoint, host.OwnerEndpoint = h.localURL(9444), h.localURL(9443)
+		if r.fourRoutes {
+			host.Allocation.BackingFileName = h.poolUUID + ".img"
+			host.Allocation.LoopReservationDir = filepath.Join(r.out, "hosts", a.Host, "loop-locks")
 		}
 		writePrivateFile(filepath.Join(dir, "github-token"), []byte("disposable-loopback-workflow-fixture\n"))
 		local := func(p string) string { return r.mapPath(p, "lane") }
@@ -995,11 +1001,8 @@ func (r *renderer) renderLaneProvisioner() {
 		socket := filepath.Join(dir, "birth.sock")
 		platformDir := filepath.Join(dir, "platform")
 		priv := func(file string) string { return filepath.Join(platformDir, file) }
-		endpoint := "https://127.0.0.1:9445"
-		if h.index == 1 {
-			endpoint = "https://127.0.0.2:9445"
-		}
-		birth := map[string]any{"enable_host_generation": false, "handoff_directory": filepath.Join(dir, "generation-handoff"), "storage_platform": h.platform, "device_registry": filepath.Join(dir, "device-registry"), "device_pin_root": "/sys/fs/bpf/garm-dir", "peer_uid": 65410 + h.index, "repository_numeric_id": h.repoNumericID,
+		endpoint := h.localURL(9445)
+		birth := map[string]any{"pool_scoped": r.fourRoutes, "enable_host_generation": false, "handoff_directory": filepath.Join(dir, "generation-handoff"), "storage_platform": h.platform, "device_registry": filepath.Join(r.out, "hosts", a.Host, "device-registry"), "device_pin_root": "/sys/fs/bpf/garm-dir", "peer_uid": 65410 + h.index, "repository_numeric_id": h.repoNumericID,
 			"state_directory": filepath.Join(dir, "birth-state"), "storage": host.Allocation, "native_policy": h.policy,
 			"base_certificate_file": priv("base-native.pem"), "base_key_file": priv("base-native.key"), "onboarding_config": host.OnboardingConfig, "onboarding_sha256": host.OnboardingSHA256,
 			"writer": map[string]any{"public_key": h.values["<64-HEX-WRITER-ED25519-PUB>"], "endpoint": "https://127.0.0.1:9440", "server_leaf_fingerprint": h.values["<64-HEX-WRITER-SERVER-LEAF>"],
@@ -1031,7 +1034,7 @@ func (r *renderer) renderLaneProvisioner() {
 
 func repoNumerics(r *renderer) []any {
 	out := []any{}
-	for _, name := range r.order {
+	for _, name := range r.order[:2] {
 		out = append(out, r.hosts[name].repoNumericID)
 	}
 	return out
@@ -1057,13 +1060,13 @@ func (r *renderer) renderWriter() {
 			fatal(err)
 		}
 		text := r.substitute(string(raw), h.values)
-		if i == 1 {
+		if i > 0 || r.hostA != "disposable-host-a" {
 			// The shipped template is written for the first host; rewrite its
 			// host-scoped names to the second host and point writer-side cert
 			// files at the second host's material.
-			text = strings.ReplaceAll(text, r.hostA, name)
+			text = strings.ReplaceAll(text, "disposable-host-a", h.allocation.Host)
 			for _, base := range []string{"custody-lease", "custody-reader", "intake-reader", "intake-commissioner"} {
-				text = strings.ReplaceAll(text, base+"-a.", base+"-b.")
+				text = strings.ReplaceAll(text, base+"-a.", base+"-"+h.suffix+".")
 			}
 		}
 		if leftover := leftoverPlaceholder.FindString(text); leftover != "" {
@@ -1087,10 +1090,7 @@ func (r *renderer) renderWriter() {
 			fatal(err)
 		}
 		provider["policy"].(map[string]any)["pools"] = pools
-		if h.index == 1 {
-			entry["custodian_endpoint"] = "https://127.0.0.2:9444"
-			entry["owner_endpoint"] = "https://127.0.0.2:9443"
-		}
+		entry["custodian_endpoint"], entry["owner_endpoint"] = h.localURL(9444), h.localURL(9443)
 		guardedDir = append(guardedDir, entry)
 		if rollout, ok := doc["guarded_dir_rollout"].(map[string]any); ok {
 			if adm, ok := rollout["admitted_hosts"].(map[string]any); ok {
@@ -1108,7 +1108,7 @@ func (r *renderer) renderWriter() {
 		rollout["admitted_hosts"] = admitted
 		rollout["allowed_repository_ids"] = repoNumerics(r)
 		var workflows []int64
-		for _, name := range r.order {
+		for _, name := range r.order[:2] {
 			workflows = append(workflows, r.hosts[name].workflowID)
 		}
 		rollout["allowed_workflow_ids"] = workflows
@@ -1141,7 +1141,7 @@ func (r *renderer) renderWriter() {
 		intake["commission_tls"] = tlsFiles("intake-commissioner", "intake-ca")
 		intake["continuity_authority"].(map[string]any)["tls"] = tlsFiles("egress-reader", "egress-reader-ca")
 		entry["lane_template_only"] = true
-		entry["route"].(map[string]any)["allocation"] = map[string]string{"controller": r.controller, "host": name, "group_id": r.groupUUID, "repository_id": h.repoUUID, "garm_pool_id": h.poolUUID}
+		entry["route"].(map[string]any)["allocation"] = map[string]string{"controller": r.controller, "host": h.allocation.Host, "group_id": r.groupUUID, "repository_id": h.repoUUID, "garm_pool_id": h.poolUUID}
 	}
 	merged["dir_lane_provisioners"] = pins
 	template, err := json.MarshalIndent(merged, "", "  ")
@@ -1167,7 +1167,9 @@ func (r *renderer) renderLaneGateway() {
 	for _, name := range r.order {
 		h := r.hosts[name]
 		pools = append(pools, h.poolUUID)
-		repos = append(repos, h.repoUUID)
+		if h.index < 2 {
+			repos = append(repos, h.repoUUID)
+		}
 		client := issueLeaf(r.writerCA, "stock-"+name, false)
 		base := filepath.Join(r.out, "etc", "garm-lane-gateway", "stock-"+name)
 		client.writeCert(base + ".pem")
@@ -1177,7 +1179,8 @@ func (r *renderer) renderLaneGateway() {
 		if err := json.Unmarshal([]byte(h.policyPoolsJSON), &nativePools); err != nil {
 			fatal(err)
 		}
-		policies[h.poolUUID] = map[string]any{"host": name, "cpu_millis": 1000, "ram_mib": 1024, "flavor": "small", "image": "guarded-dir", "image_fingerprint": nativePools[h.poolUUID].Fingerprint, "profiles": []string{"runner"}, "type": "container", "arch": "amd64"}
+		policy := nativePools[h.poolUUID]
+		policies[h.poolUUID] = map[string]any{"host": h.allocation.Host, "cpu_millis": 1000, "ram_mib": 1024, "flavor": policy.Flavor, "image": policy.Image, "image_fingerprint": policy.Fingerprint, "profiles": policy.ExpectedProfiles, "type": policy.Type, "arch": policy.Arch}
 	}
 	host := r.hosts[r.hostA]
 	doc := map[string]any{
@@ -1197,13 +1200,17 @@ func (r *renderer) renderLaneGateway() {
 }
 
 func (r *renderer) renderWriterOperator() {
+	leaf := issueLeaf(r.writerCA, "writer-operator", false)
+	base := filepath.Join(r.out, "etc", "garm-tier1-writer", "operator")
+	leaf.writeCert(base + ".pem")
+	leaf.writeKey(base + ".key")
 	operator := map[string]any{
 		"endpoint":                "https://127.0.0.1:9440",
 		"server_leaf_fingerprint": r.hosts[r.hostA].values["<64-HEX-WRITER-SERVER-LEAF>"],
 		"tls": map[string]any{
 			"ca":          r.mapPath("/etc/garm-tier1-writer/writer-ca.pem", "writer-operator"),
-			"certificate": r.mapPath("/etc/garm-tier1-writer/owner-to-writer-client.pem", "writer-operator"),
-			"key":         r.mapPath("/etc/garm-tier1-writer/owner-to-writer-client.key", "writer-operator"),
+			"certificate": base + ".pem",
+			"key":         base + ".key",
 		},
 	}
 	raw, err := json.MarshalIndent(operator, "", "  ")
@@ -1325,6 +1332,7 @@ func (r *renderer) renderIndex() {
 func main() {
 	out := flag.String("out", "", "output directory for the rendered disposable example (required)")
 	templates := flag.String("templates", "", "directory containing the shipped *.json.template files (required)")
+	fourRoutes := flag.Bool("four-routes", false, "commission a separate pool and native original for each of two repositories on each physical host")
 	hostA := flag.String("host-a", "disposable-host-a", "logical name of the first disposable host")
 	hostB := flag.String("host-b", "disposable-host-b", "logical name of the second disposable host")
 	controller := flag.String("controller", uuidFrom("disposable-controller"), "controller identity label")
@@ -1340,7 +1348,7 @@ func main() {
 	if *hostA == *hostB {
 		fatal(errors.New("--host-a and --host-b must differ"))
 	}
-	r := &renderer{
+	r := &renderer{fourRoutes: *fourRoutes,
 		out:              *out,
 		templates:        *templates,
 		hostA:            *hostA,

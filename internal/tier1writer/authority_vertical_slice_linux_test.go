@@ -112,6 +112,8 @@ func (p *writerTestPKI) mintTLS(t *testing.T, cn string, client bool) (*tls.Conf
 }
 
 type activeWriterFixture struct {
+	extraRoutes                []fixturePoolRoute
+	supplementalStock          stockFixtureRegistrations
 	birthHosts                 map[string]*prospectiveHostFixture
 	dbPath, idPath, lineageID  string
 	controllerID               string
@@ -184,7 +186,7 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 		layout = layouts[0]
 	}
 	shared := layout.shared
-	prospective := layout.firstKey != nil
+	prospective := layout.firstKey != nil || layout.poolKey != nil
 	t.Helper()
 	ctx := context.Background()
 	twoDir = backend == nativeidentity.DirStorageBackend && twoDir
@@ -218,8 +220,12 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 	f.strangerTLS, _ = f.pki.mintTLS(t, "stranger", true)
 
 	budget := admission.Resources{CPU: 4000, RAM: 8192, Disk: 16384, Runners: 4}
+	maximumObservationAge := layout.inventoryAge
+	if maximumObservationAge == 0 {
+		maximumObservationAge = time.Hour
+	}
 	cfg := admission.Config{
-		MaxObservationAge: time.Hour,
+		MaxObservationAge: maximumObservationAge,
 		Global:            budget,
 		Hosts:             map[string]admission.Host{"host-a": {Budget: budget, Mode: "enabled", Healthy: true, ObservedAt: time.Now()}},
 		Pools: map[string]admission.Pool{
@@ -236,6 +242,10 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 	if threeDir {
 		cfg.Hosts["host-c"] = cfg.Hosts["host-a"]
 		cfg.Pools[f.poolC] = admission.Pool{Budget: budget, Hosts: []string{"host-c"}}
+	}
+	if layout.poolKey != nil {
+		cfg.Pools[f.poolC] = admission.Pool{Budget: budget, Hosts: []string{"host-b"}}
+		cfg.Pools[fourRoutePoolD] = admission.Pool{Budget: budget, Hosts: []string{"host-a"}}
 	}
 	if err := admission.InitializeSQLite(f.dbPath, f.idPath, cfg); err != nil {
 		t.Fatal(err)
@@ -504,6 +514,10 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 		bindings = append(bindings, hostBindingC)
 	}
 
+	if layout.poolKey != nil {
+		f.addFixtureRoute(t, policySpec, poolSpec, fixturePoolRoute{host: "host-b", pool: f.poolC, repo: f.repoA, git: "repo", numeric: 30, workflow: 40})
+		f.addFixtureRoute(t, policySpec, poolSpec, fixturePoolRoute{host: "host-a", pool: fourRoutePoolD, repo: f.repoB, git: "repo-b", numeric: 31, workflow: 41})
+	}
 	var domainBinding admission.NativeDomainBinding
 	var owners []admission.Tier1OwnerIdentityPin
 	var domainBindingB, domainBindingC int64
@@ -592,9 +606,25 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 		"tags":   []map[string]string{{"name": "self-hosted"}, {"name": "linux"}, {"name": "x64"}, {"name": "repo-c"}},
 		"flavor": "small", "image": "prebuilt", "os_type": "linux", "os_arch": "amd64",
 	}
+	matrixStock := map[string]map[string]any{}
+	for i, r := range f.extraRoutes {
+		row := maps.Clone(poolAJSON)
+		if i == 1 {
+			row = maps.Clone(poolBJSON)
+		}
+		row["id"] = r.pool
+		matrixStock[r.pool] = row
+	}
 	stockSrv, stockTrust, _ := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(managedsource.SourceHeader, strings.Repeat("1", 64))
 		w.Header().Set(managedsource.ControllerHeader, f.controllerID)
+		if f.supplementalStock.serveMetadata(w, r) {
+			return
+		}
+		if row := matrixStock[strings.TrimPrefix(r.URL.Path, "/api/v1/pools/")]; row != nil {
+			_ = json.NewEncoder(w).Encode(row)
+			return
+		}
 		switch r.URL.Path {
 		case "/api/v1/pools":
 			if !twoDir {
@@ -602,6 +632,9 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 				return
 			}
 			poolsJSON := []map[string]any{poolAJSON, poolBJSON}
+			for _, route := range f.extraRoutes {
+				poolsJSON = append(poolsJSON, matrixStock[route.pool])
+			}
 			if threeDir {
 				poolsJSON = append(poolsJSON, poolCJSON)
 			}
@@ -626,7 +659,7 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 			})
 		case "/api/v1/instances":
 			if backend == nativeidentity.DirStorageBackend {
-				rows := []map[string]any{}
+				rows := f.supplementalStock.instances()
 				if !f.dirStockRowRemoved.Load() && (!twoDir || f.dirStockCreatesVisible.Load() && !f.dirStockOriginalRetired.Load()) {
 					rows = append(rows, map[string]any{"id": "33333333-3333-4333-8333-333333333333",
 						"name": "runner-original", "pool_id": f.poolA, "provider_name": "stock", "agent_id": 123, "status": "creating", "runner_status": "pending"})
@@ -799,6 +832,10 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 	} else {
 		brokerPolicy.Repositories = brokerPolicy.Repositories[:1]
 		brokerPolicy.Groups[0].Repositories = []string{f.repoA}
+	}
+	for i, route := range f.extraRoutes {
+		brokerPolicy.Repositories[i].Pools = append(brokerPolicy.Repositories[i].Pools, admission.BrokerPoolPolicy{ID: route.pool, MaxRunners: 2})
+		scopes = append(scopes, admission.Tier1ScopePin{GroupID: f.groupID, RepositoryID: route.repo, PoolID: route.pool, Host: route.host, Authority: route.stock, StorageBackend: backend})
 	}
 	if err := store.ReplaceBrokerPolicy(ctx, brokerPolicy); err != nil {
 		t.Fatal(err)

@@ -160,11 +160,15 @@ func startFixtureDirFence(t *testing.T, f *activeWriterFixture, initial nativeid
 		t.Fatal(err)
 	}
 	srvTLS.RootCAs = f.pki.roots
-	httpSrv, err := dirfence.NewServer(ln.Addr().String(), srvTLS, svc, dirfence.ServerRoles{
+	roles := dirfence.ServerRoles{
 		OwnerSPKI:    spkiOf(t, ownerTLS),
 		ReaderSPKI:   spkiOf(t, readerTLS),
 		PromoterSPKI: spkiOf(t, promoterTLS),
-	})
+	}
+	if f.birthHosts[initial.Host] != nil {
+		roles.WriterEnrollmentRequestKey = initial.RequestKey
+	}
+	httpSrv, err := dirfence.NewServer(ln.Addr().String(), srvTLS, svc, roles)
 	if err != nil {
 		ln.Close()
 		t.Fatal(err)

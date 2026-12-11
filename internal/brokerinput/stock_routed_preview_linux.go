@@ -34,11 +34,10 @@ func planRoutedStockPreview(state admission.BrokerGrantState, snapshot capacityb
 	byProvider := make(map[string]VerifiedStockProviderRoute, len(routes))
 	var expiry time.Time
 	for _, route := range routes {
-		binding, bound := state.HostBindings[route.Host]
 		_, known := snapshot.Hosts[route.Host]
 		deadline := route.ObservedAt.Add(opt.MaxAge)
-		if route.Source != source || route.Provider == "" || route.Host == "" || !bound ||
-			!known || route.HostBindingSequence <= 0 || route.HostBindingSequence != binding.Sequence ||
+		if route.Source != source || route.Provider == "" || route.Host == "" ||
+			!known || route.HostBindingSequence <= 0 ||
 			route.ObservedAt.IsZero() || route.ObservedAt.After(opt.Now) || !deadline.After(opt.Now) {
 			return fail()
 		}
@@ -63,7 +62,8 @@ func planRoutedStockPreview(state admission.BrokerGrantState, snapshot capacityb
 		remote, seen := observed[id]
 		profile, enrolled := state.PoolProfiles[id]
 		route, routed := byProvider[remote.ProviderName]
-		if !seen || !enrolled || !routed || profile.SourceIdentity != source ||
+		binding, bound := state.PoolBinding(id, route.Host)
+		if !bound || binding.Sequence != route.HostBindingSequence || !seen || !enrolled || !routed || profile.SourceIdentity != source ||
 			profile.Pool != id || profile.Repository != p.Repository || profile.Repository != remote.RepositoryID ||
 			profile.Authority.PoolID != id || profile.Authority.ProviderName != remote.ProviderName ||
 			profile.PoolFingerprint == "" || profile.PoolFingerprint != remote.OwnershipFingerprint {

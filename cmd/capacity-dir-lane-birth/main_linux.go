@@ -80,8 +80,9 @@ func load(path string, target any) error {
 }
 
 func run(ctx context.Context, mode, path string) error {
-	if mode != "check" && mode != "serve" && mode != "commission" {
-		return errors.New("usage: capacity-dir-lane-birth check|serve|commission CONFIG")
+	if mode=="inventory"||mode=="inventory-check"{return runInventory(ctx,mode,path)}
+ if mode != "check" && mode != "serve" && mode != "commission" {
+		return errors.New("usage: capacity-dir-lane-birth check|serve|commission|inventory-check|inventory CONFIG")
 	}
 	live := mode != "check"
 	if live && (os.Geteuid() != 0 || managedgarm.ValidateSupervisorFilePath(path) != nil) {
@@ -211,12 +212,16 @@ func run(ctx context.Context, mode, path string) error {
 		return nil
 	}
 	platform := lanebirth.Platform{WriterPublicKey: terminalKey, PoolScoped: c.PoolScoped, Writer: w, Fence: f, RepositoryNumericID: c.RepositoryNumericID, Spec: dircustody.HostGenerationSpec{HandoffDirectory: c.HandoffDirectory, Platform: c.Platform, DeviceRegistry: c.DeviceRegistry, DevicePinRoot: c.DevicePinRoot, StateDirectory: c.StateDirectory, Storage: c.Storage, Policy: c.Policy, BaseCertificate: cert, BaseKey: key}, Prepare: dircustody.PrepareHostGeneration}
-	return lanebirth.Serve(ctx, l, c.PeerUID, ready, platform.Birth)
+	observe,cancel:=context.WithCancel(ctx)
+ done:=make(chan struct{})
+ go func(){defer close(done);platform.ObserveReleases(observe)}()
+ defer func(){cancel();<-done}()
+ return lanebirth.Serve(ctx, l, c.PeerUID, ready, platform.Birth)
 }
 
 func main() {
 	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: capacity-dir-lane-birth check|serve|commission CONFIG")
+		fmt.Fprintln(os.Stderr, "usage: capacity-dir-lane-birth check|serve|commission|inventory-check|inventory CONFIG")
 		os.Exit(2)
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)

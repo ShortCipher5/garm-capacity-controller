@@ -201,7 +201,7 @@ export function GarmManagement({ read, readEntities, readEntityPools, readReposi
         <ol>
           <li>Register the repository in stock GARM with the approved GitHub App credential. Keep the exact registration ID returned by GARM.</li>
           <li>In <a href="#ssh-target-registration">Add Server</a>, inspect the commissioned target and open Stock GARM repository handoff. Review the authenticated GitHub identity, native registration and credential scope. Confirm the matching registration.</li>
-          <li>Review the disabled pool and its assigned server. Return here to inspect the repository and link its verified pool to capacity policy.</li>
+          <li>Stage the disabled pool on its assigned server. Inspect the repository here and record the inactive pool link. For a new pool, choose Prepare new pool for writer activation and retain the original receipt.</li>
         </ol>
         <p>If an acknowledgment was interrupted, check the original link status on the same target. An unavailable handoff requires the administrator to commission that registration and credential scope.</p>
       </details>}

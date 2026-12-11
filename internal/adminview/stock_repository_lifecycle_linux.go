@@ -101,7 +101,11 @@ func (h *Handler) linkStockRepositoryPolicy(ctx context.Context, req repositoryP
 		if req.StageOnly || req.HostID != enrollment.HostID || req.DormantRevision <= 0 {
 			return nil, admission.ErrDenied
 		}
-		return h.store.PrepareNewStockRoute(ctx, c.pin, enrollment, proof.Route, proof.ObservedAt, req.Revision, req.DormantRevision, req.NewRouteReviewSHA256, req.Reason)
+		receipt, err := h.store.PrepareNewStockRoute(ctx, c.pin, enrollment, proof.Route, proof.ObservedAt, req.Revision, req.DormantRevision, req.NewRouteReviewSHA256, req.Reason)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"sequence": receipt.Sequence, "pool_id": receipt.PoolID, "host_id": enrollment.HostID, "repository_id": proof.RepositoryID, "review_sha256": req.NewRouteReviewSHA256}, nil
 	}
 	if req.StageOnly {
 		return h.store.StageStockRepositoryLink(ctx, c.pin, enrollment, proof.RepositoryID, proof.PoolID, proof.Provider, req.Reason, proof.ObservedAt)

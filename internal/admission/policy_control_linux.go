@@ -277,7 +277,14 @@ func (s *SQLiteStore) checkHostActivation(tx *sql.Tx, config Config, id string, 
 		return err
 	}
 	if _, ok := bindings[id]; !ok {
-		return ErrHostActivation
+		allowed, err := s.pendingGuardedInventoryCanEnable(tx, id)
+		if err != nil {
+			return err
+		}
+		if !allowed || host.Budget.Disk <= 0 || !hostHasPool(config, id) {
+			return ErrHostActivation
+		}
+		return nil
 	}
 	// Older discovery writes replaced Healthy and ObservedAt without a new
 	// bounded inventory. Only a later completed reconciliation supersedes

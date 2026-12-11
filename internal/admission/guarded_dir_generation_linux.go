@@ -145,6 +145,16 @@ func (s *SQLiteStore) enrollGuardedDirGeneration(ctx context.Context, pin Guarde
 			return nil
 		}
 		if errors.Is(err, sql.ErrNoRows) {
+			for _, b := range act.Spec.BirthScopes {
+				if b.Scope.PoolID != pin.Allocation.GARMPoolID {
+					continue
+				}
+				record, promoted, err := loadBirthPromotion(tx, b)
+				raw, marshalErr := json.Marshal(pin)
+				if err != nil || !promoted || marshalErr != nil || record.Allocation != pin.Allocation.Digest() || record.Route != evidenceDigest(raw) || b.Scope.RequestKey != pin.Allocation.ID {
+					return ErrGuardedDirLifecycle
+				}
+			}
 			if pin.PreviousAllocationSHA != "" {
 				return ErrGuardedDirLifecycle
 			}

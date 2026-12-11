@@ -184,14 +184,26 @@ func nativeAuditMatches(tx *sql.Tx, seq int64, kind, key string) bool {
 func nativeDomainRecord(tx *sql.Tx, seq int64) (NativeDomainBinding, error) {
 	var b NativeDomainBinding
 	var raw, hash, domain, host string
-	if e := tx.QueryRow("SELECT domain_id,host,payload,payload_hash FROM native_domain_bindings WHERE record_sequence=?", seq).Scan(&domain, &host, &raw, &hash); e != nil {
-		return b, e
+	kind := "native_domain_enrolled"
+	err := tx.QueryRow("SELECT domain_id,host,payload,payload_hash FROM native_domain_bindings WHERE record_sequence=?", seq).Scan(&domain, &host, &raw, &hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		present, e := hasScopedBirthDomains(tx)
+		if e != nil {
+			return b, e
+		}
+		if present {
+			kind = "dir_birth_native_domain_bound"
+			err = tx.QueryRow("SELECT domain_id,host,domain_payload,domain_sha FROM dir_birth_native_domains WHERE domain_seq=?", seq).Scan(&domain, &host, &raw, &hash)
+		}
+	}
+	if err != nil {
+		return b, err
 	}
 	if len(raw) > 16384 || json.Unmarshal([]byte(raw), &b) != nil || !validNativeDomain(b.Spec) || b.Sequence != seq || b.Spec.DomainID != domain || b.Spec.Host != host || b.EnrolledAt.IsZero() {
 		return NativeDomainBinding{}, ErrNativeExecution
 	}
 	canonical, digest, e := nativeJSON(b)
-	if e != nil || canonical != raw || digest != hash || !nativeAuditMatches(tx, seq, "native_domain_enrolled", domain) {
+	if e != nil || canonical != raw || digest != hash || !nativeAuditMatches(tx, seq, kind, domain) {
 		return NativeDomainBinding{}, ErrNativeExecution
 	}
 	return b, nil

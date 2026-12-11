@@ -143,7 +143,7 @@ func enrolledPlanningSnapshotWithReadiness(state admission.BrokerGrantState, cha
 		}
 		for _, host := range pool.Hosts {
 			d, ok := domains[id][host]
-			binding, exists := state.HostBindings[host]
+			binding, exists := state.PoolBinding(id, host)
 			if !ok || !exists || d.HostBindingSequence != binding.Sequence {
 				return fail()
 			}

@@ -127,12 +127,8 @@ func (pin GuardedDirRoute) ActivatedOwner(act Tier1ActivationRecord) (Tier1Owner
 	}) {
 		return Tier1OwnerIdentityPin{}, false
 	}
-	for _, owner := range act.Spec.Owners {
-		if owner.Host == a.Host && (owner.DomainID == a.DomainID && owner.PolicyDigest == a.PolicyDigest || pin.PreviousAllocationSHA != "") {
-			return owner, true
-		}
-	}
-	return Tier1OwnerIdentityPin{}, false
+	owner, ok := act.Spec.OwnerForPool(a.Host, a.GARMPoolID)
+	return owner, ok && (owner.DomainID == a.DomainID && owner.PolicyDigest == a.PolicyDigest || pin.PreviousAllocationSHA != "")
 }
 
 func guardedDirRouteMatches(act Tier1ActivationRecord, pin GuardedDirRoute, ownerLeaf string, stock *StockProviderAuthority) bool {
@@ -164,6 +160,9 @@ func guardedDirCheckOwner(tx *sql.Tx, now time.Time, act Tier1ActivationRecord, 
 	if !ok || !pin.MatchesOwnerEpoch(observation) {
 		return ErrGuardedDirLifecycle
 	}
+	if !pin.Allocation.Staged() && slices.ContainsFunc(act.Spec.BirthScopes, func(b Tier1BirthScope) bool { return b.Scope.PoolID == pin.Allocation.GARMPoolID }) {
+		return ErrGuardedDirLifecycle
+	}
 	if pin.Allocation.Staged() {
 		installed, err := dirGenerationSchema(tx, false)
 		if err != nil {
@@ -185,7 +184,9 @@ func guardedDirCheckOwner(tx *sql.Tx, now time.Time, act Tier1ActivationRecord, 
 				return err
 			}
 		}
-		if pin.PreviousAllocationSHA != "" {
+		if pin.PreviousAllocationSHA != "" || slices.ContainsFunc(act.Spec.BirthScopes, func(b Tier1BirthScope) bool { return b.Scope.PoolID == pin.Allocation.GARMPoolID }) {
+			// A prospective route cannot fall back to the original static-epoch
+			// qualification during recovery between promotion and enrollment.
 			return ErrGuardedDirLifecycle
 		}
 	}

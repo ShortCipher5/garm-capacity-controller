@@ -13,14 +13,8 @@ func (a Tier1ActivationSpec) AuthorizesLanePeer(host, pool, peer string) bool {
 			}
 		}
 	}
-	scoped := false
-	for _, s := range a.Scopes {
-		if s.Host == host && s.PoolID == pool {
-			scoped = true
-			break
-		}
-	}
-	return scoped && laneOwnerAuthorized(Tier1ActivationRecord{Spec: a}, host, peer)
+	owner, ok := a.OwnerForPool(host, pool)
+	return ok && owner.OwnerClientLeaf == peer
 }
 
 var birthLaneOperations = observationCatalog{table: "tier1_birth_lane_operations", ddl: []string{

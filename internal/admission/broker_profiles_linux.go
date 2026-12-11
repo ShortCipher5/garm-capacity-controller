@@ -243,6 +243,10 @@ func (s *SQLiteStore) registerBrokerPoolProfile(ctx context.Context, env *Tier1W
 		if err != nil {
 			return err
 		}
+		bindings, err = poolNativeBindings(tx, pool.Pool, bindings)
+		if err != nil {
+			return err
+		}
 		v := BrokerPoolProfile{Previous: r.ExpectedProfileSequence, Pool: pool.Pool, Repository: pool.Repository, SourceIdentity: r.SourceIdentity,
 			PoolFingerprint: pool.Fingerprint(), SizeProfile: r.SizeProfile, ObservedAt: observed.ObservedAt(), Authority: r.Authority, Execution: r.Execution, Resources: Resources{Runners: 1}}
 		if err = tx.QueryRow("SELECT cpu,ram,disk FROM profiles WHERE name=?", r.SizeProfile).Scan(&v.Resources.CPU, &v.Resources.RAM, &v.Resources.Disk); err != nil {

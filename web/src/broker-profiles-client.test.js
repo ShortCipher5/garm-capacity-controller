@@ -38,3 +38,15 @@ test('active mapping offers only saved sizes matching the entire commissioned re
  assert.deepEqual(eligibleMappingSizes(saved,undefined,0),saved);
  assert.throws(()=>validatePoolMappings({...view,recipes:[{...recipe,allowed_sizes:{small:{...resources,runners:2}}}]}));
 });
+
+test("first-birth preparation validates the returned original and deployment-owned size", async () => {
+ const recipe={id:"prepare",purpose:"prepare_first_birth",pool:"pool-a",repository:"repo-a",group:"group-a",host:"host-a",allowed_sizes:{small:resources},revision:"f".repeat(64)};
+ const receipt={scope:{pool_id:recipe.pool,repository_id:recipe.repository,host:recipe.host,group_id:recipe.group},size_profile:"small",resources,receipt_sha256:"d".repeat(64)};
+ const data={configuration_only:true,writes_enabled:true,profiles:[],recipes:[recipe],birth_scopes:[receipt]};
+ assert.equal(validatePoolMappings(data).birth_scopes[0],receipt);
+ assert.deepEqual(eligibleMappingSizes([{name:"extra",...resources},{name:"small",...resources}],recipe,0).map(s=>s.name),["small"]);
+ const selection={...input,recipe:recipe.id,purpose:recipe.purpose,repository:recipe.repository,host:recipe.host,group:recipe.group,expected_sequence:0};
+ const response=b=>({fetcher:async()=>({ok:true,json:async()=>({saved:true,configuration_only:true,birth_scope:b})})});
+ assert.equal(await registerPoolMapping(token,selection,response(receipt)),receipt);
+ await assert.rejects(registerPoolMapping(token,selection,response({...receipt,scope:{...receipt.scope,host:"another"}})),/receipt unavailable/);
+});

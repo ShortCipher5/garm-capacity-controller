@@ -96,6 +96,7 @@ type Overview struct {
 	Mode                         string                  `json:"mode"`
 	Provisioning                 bool                    `json:"experimental_provisioning_enabled"`
 	Ready                        bool                    `json:"admission_ready"`
+	GuardedInventoryHold         string                  `json:"guarded_inventory_hold,omitempty"`
 	Epoch                        int64                   `json:"epoch"`
 	At                           time.Time               `json:"observed_at"`
 	Global                       Allocation              `json:"global"`
@@ -543,6 +544,7 @@ func overview(state admission.SQLiteSnapshot, provision bool, now time.Time) (Ov
 		return Overview{}, err
 	}
 	result := Overview{NonPoolOverhead: overhead, ExecutionPlanCount: state.ExecutionPlanCount, UnplannedReservationCount: state.UnplannedReservationCount, LegacySourcePreparationCount: state.LegacySourcePreparationCount, PolicyRevision: admission.PolicyRevision(state.Config), Mode: "experimental-ledger", Provisioning: provision, Ready: state.Ready, Epoch: state.Epoch, At: now, Global: Allocation{state.Config.Global, state.Allocated.Global}, Hosts: []Host{}, Pools: []Pool{}, States: map[string]int{}, Events: []Event{}}
+	result.GuardedInventoryHold = state.GuardedInventoryHold
 	for id, host := range state.Config.Hosts {
 		drain, err := retirement.Assess(state, id, now)
 		if err != nil {

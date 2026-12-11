@@ -88,18 +88,20 @@ func validAddr(address string) bool {
 
 // ServerRoles pins three distinct client SPKI SHA-256 roles:
 //   - OwnerSPKI: VerifyCurrent, AcquireDispatch, RenewDispatch, ReleaseDispatch
-//   - ReaderSPKI: VerifyCurrent, Current (writer / preflight readback)
+//   - ReaderSPKI: VerifyCurrent, Current, and an optional hold on the exact commissioned first request
 //   - PromoterSPKI: Promote, Current (operator / commissioning promotion)
 type ServerRoles struct {
-	AdditionalReaders []string
-	OwnerSPKI         string
-	ReaderSPKI        string
-	PromoterSPKI      string
+	WriterEnrollmentRequestKey string
+	AdditionalReaders          []string
+	OwnerSPKI                  string
+	ReaderSPKI                 string
+	PromoterSPKI               string
 }
 
 func NewServer(address string, conf *tls.Config, svc *Service, roles ServerRoles) (*http.Server, error) {
 	pinned, own := exactTLS(conf)
 	if !validAddr(address) || pinned == nil || svc == nil ||
+		(roles.WriterEnrollmentRequestKey != "" && !validHex32(roles.WriterEnrollmentRequestKey)) ||
 		!validHex32(roles.OwnerSPKI) || !validHex32(roles.ReaderSPKI) || !validHex32(roles.PromoterSPKI) ||
 		own == roles.OwnerSPKI || own == roles.ReaderSPKI || own == roles.PromoterSPKI ||
 		roles.OwnerSPKI == roles.ReaderSPKI || roles.OwnerSPKI == roles.PromoterSPKI || roles.ReaderSPKI == roles.PromoterSPKI {
@@ -152,6 +154,7 @@ func NewServer(address string, conf *tls.Config, svc *Service, roles ServerRoles
 			return dec.Decode(dst) == nil && dec.Decode(new(any)) == io.EOF
 		}
 		peer := verifiedPeerKey(r.TLS)
+		enrollmentPeer := peer == roles.ReaderSPKI && roles.WriterEnrollmentRequestKey != ""
 		var out any
 		switch r.URL.Path {
 		case RouteCurrent:
@@ -181,7 +184,7 @@ func NewServer(address string, conf *tls.Config, svc *Service, roles ServerRoles
 				out = VerifyResponse{AllocationSHA256: req.Allocation.Digest(), Head: head}
 			}
 		case RouteAcquireDispatch:
-			if peer != roles.OwnerSPKI {
+			if peer != roles.OwnerSPKI && !enrollmentPeer {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
@@ -190,9 +193,13 @@ func NewServer(address string, conf *tls.Config, svc *Service, roles ServerRoles
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			out, err = svc.AcquireDispatch(r.Context(), req.Allocation)
+			if enrollmentPeer && req.Allocation.RequestKey != roles.WriterEnrollmentRequestKey {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			out, err = svc.acquireDispatch(r.Context(), peer, req.Allocation)
 		case RouteRenewDispatch:
-			if peer != roles.OwnerSPKI {
+			if peer != roles.OwnerSPKI && !enrollmentPeer {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
@@ -201,9 +208,9 @@ func NewServer(address string, conf *tls.Config, svc *Service, roles ServerRoles
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			out, err = svc.RenewDispatch(r.Context(), req.HoldID, req.Allocation)
+			out, err = svc.renewDispatch(r.Context(), peer, req.HoldID, req.Allocation)
 		case RouteReleaseDispatch:
-			if peer != roles.OwnerSPKI {
+			if peer != roles.OwnerSPKI && !enrollmentPeer {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
@@ -212,8 +219,7 @@ func NewServer(address string, conf *tls.Config, svc *Service, roles ServerRoles
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			svc.ReleaseDispatch(req.HoldID)
-			out, err = struct{}{}, nil
+			out, err = struct{}{}, svc.releaseDispatch(peer, req.HoldID)
 		case RoutePromote:
 			if peer != roles.PromoterSPKI {
 				w.WriteHeader(http.StatusForbidden)

@@ -328,6 +328,9 @@ func checkGroupEdit(tx *sql.Tx, old, new BrokerPolicy, now time.Time) error {
 		return nil
 	}
 	if !ready || !sqliteObservationsFresh(c, now) {
+		if firstPreparedStockGroups(tx, old, new) {
+			return nil
+		}
 		return ErrGroupMembership
 	}
 	alloc, e := groupEditAllocations(tx, c)

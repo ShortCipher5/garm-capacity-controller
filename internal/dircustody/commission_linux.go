@@ -109,3 +109,22 @@ func retainHostCommission(dir *os.File, claim InitialHostCommission) error {
 	}
 	return writeRecord(dir, name, want)
 }
+
+// VerifyInventoryCommission rereads the enrolled boot and the operator's
+// original setup record. Unlike first commissioning it cannot create a seal.
+func VerifyInventoryCommission(ctx context.Context, cfg OnboardingConfig, claim InitialHostCommission) error {
+	if !claim.Scope.Valid() || claim.Scope.Host != cfg.Host || claim.Scope.OnboardingSHA256 != cfg.Digest() || managedgarm.ValidateSupervisorFilePath(cfg.SetupStateFile) != nil {
+		return ErrHeld
+	}
+	probe := defaultOnboardingProbe()
+	probe.ReadFile = func(path string) ([]byte, error) {
+		if path == cfg.SetupStateFile {
+			return securefiles.Read(path, 65536)
+		}
+		return os.ReadFile(path)
+	}
+	if claim.BootID != probe.CheckHostBootID() {
+		return ErrHeld
+	}
+	return birthHostReady(ctx, cfg, probe)
+}

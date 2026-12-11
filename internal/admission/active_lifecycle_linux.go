@@ -58,7 +58,7 @@ func (s *SQLiteStore) MutateActiveHost(ctx context.Context, env Tier1WriterEnvel
 	env.OpKind = "mutate_host_policy"
 	env.RequestDigest = evidenceDigest(raw)
 	_, replayed, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, _ Tier1WriterAuthorityState) ([]byte, error) {
-		if !slices.ContainsFunc(act.Spec.Scopes, func(sc Tier1ScopePin) bool { return sc.Host == frozen.Target }) {
+		if !slices.ContainsFunc(act.Spec.Scopes, func(sc Tier1ScopePin) bool { return sc.Host == frozen.Target }) && !slices.ContainsFunc(act.Spec.BirthScopes, func(b Tier1BirthScope) bool { return b.Scope.Host == frozen.Target }) {
 			return nil, ErrDenied
 		}
 		if frozen.Action == "host_budget" {
