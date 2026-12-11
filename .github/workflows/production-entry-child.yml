@@ -9,66 +9,98 @@ on:
 permissions:
   contents: read
 jobs:
-  # Trusted, exact-SHA, human-approved dispatch ONLY — never triggered by PR
-  # code, so no untrusted code reaches the privileged disposable runner.
-  #
-  # Approval model: this job targets the `production-entry-gate` GitHub
-  # Environment, which must be configured with required reviewers. The
-  # reviewer approves the pending run after checking the candidate SHA shown
-  # in the dispatch summary; only then does the job start, record that
-  # approved SHA as evidence, and run the candidate's code. API resolvability
-  # is never treated as approval. If the environment or the isolated runner
-  # cannot be enforced in this repository, do not dispatch: the gate stays
-  # disabled until both exist.
-  disposable-vm:
+  # Trusted validation and candidate execution on the isolated disposable
+  # guest. This job targets the `production-entry-gate` GitHub Environment:
+  # a required reviewer approves the pending run after checking the candidate
+  # SHA in the dispatch summary, and only then does the job start. Every step
+  # runs REVIEWED DEFAULT-BRANCH code (checked out from the workflow ref)
+  # except the single candidate execution step, which receives no token and
+  # runs only the compiled test binary. API resolvability is never treated
+  # as approval. If the environment or the isolated runner cannot be enforced
+  # in this repository, do not dispatch: the gate stays disabled.
+  disposable-gate:
     environment: production-entry-gate
     runs-on: [self-hosted, disposable, debian13, linux-6.12]
     timeout-minutes: 12
     env:
       EXPECTED_SHA: ${{ inputs.sha }}
-      GH_TOKEN: ${{ github.token }}
-      GATE: deploy/guarded-dir/production_entry_gate.py
-      EVIDENCE: ${{ runner.temp }}/production-entry-gate
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Check out the reviewed default-branch gate code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
       - name: Record the independently approved candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p "$EVIDENCE/approvals"
-          printf '%s' "$EXPECTED_SHA" > "$EVIDENCE/approvals/run-${GITHUB_RUN_ID}"
-          echo "recorded approval evidence for run ${GITHUB_RUN_ID}"
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.sha }}
-      - name: Validate the candidate and prove the checkout
-        run: |
-          set -euo pipefail
-          python3 "$GATE" validate --sha "$EXPECTED_SHA" --repository "$GITHUB_REPOSITORY" --evidence-dir "$EVIDENCE"
-          python3 "$GATE" verify-checkout --sha "$EXPECTED_SHA"
-      - name: Verify the guest environment
-        run: python3 "$GATE" verify-env
+          mkdir -p "$RUNNER_TEMP/evidence/approvals"
+          printf '%s' "$EXPECTED_SHA" > "$RUNNER_TEMP/evidence/approvals/run-${GITHUB_RUN_ID}"
+          python3 deploy/guarded-dir/production_entry_gate.py validate \
+            --sha "$EXPECTED_SHA" --repository "$GITHUB_REPOSITORY" \
+            --evidence-dir "$RUNNER_TEMP/evidence"
+      - name: Verify the guest environment with trusted code
+        run: python3 deploy/guarded-dir/production_entry_gate.py verify-env
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
         with:
           go-version: '1.26.11'
           cache: false
-      - name: Run the exact production allocation entry child
-        run: |
-          set -euo pipefail
-          ./deploy/guarded-dir/verify_production_entry_child.sh 2>&1 | tee "$EVIDENCE/child.log"
-      - name: Verify the child evidence
-        if: always()
-        run: python3 "$GATE" verify-child --log "$EVIDENCE/child.log"
-      - name: Publish the gate status bound to the tested commit
-        if: always()
+      - name: Check out the approved candidate in an isolated directory
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.sha }}
+          path: candidate
+      - name: Prove the candidate checkout matches the approved SHA
+        working-directory: candidate
+        run: python3 "$GITHUB_WORKSPACE/deploy/guarded-dir/production_entry_gate.py" verify-checkout --sha "$EXPECTED_SHA"
+      - name: Run the exact production allocation entry child (no token)
+        working-directory: candidate
         env:
-          STATUS_STATE: ${{ job.status }}
+          GH_TOKEN: ""
+          GITHUB_TOKEN: ""
         run: |
           set -euo pipefail
-          state="$(python3 "$GATE" status-state --log "$EVIDENCE/child.log")"
-          if [ "$STATUS_STATE" != "success" ]; then state=failure; fi
+          ../deploy/guarded-dir/verify_production_entry_child.sh 2>&1 | tee "$RUNNER_TEMP/evidence/child.log"
+      - name: Upload the gate evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449eee92b4880f1c6695b
+        with:
+          name: production-entry-gate-evidence
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
+
+  # Trusted reporting on an ordinary hosted runner. Only this job receives
+  # status-writing permission; it runs reviewed default-branch code, verifies
+  # the child evidence itself, and binds the published status to the approved
+  # SHA. The candidate never receives this token and never controls reporting.
+  report:
+    needs: disposable-gate
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
+    env:
+      EXPECTED_SHA: ${{ inputs.sha }}
+    steps:
+      - name: Check out the reviewed default-branch gate code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Download the gate evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: production-entry-gate-evidence
+          path: ${{ runner.temp }}/evidence
+      - name: Verify the child evidence and publish the bound status
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 deploy/guarded-dir/production_entry_gate.py verify-child --log "$RUNNER_TEMP/evidence/child.log"
+          state="$(python3 deploy/guarded-dir/production_entry_gate.py status-state --log "$RUNNER_TEMP/evidence/child.log")"
           gh api "repos/${GITHUB_REPOSITORY}/statuses/${EXPECTED_SHA}" \
             -f state="$state" \
             -f context="production-entry-child/vm" \
