@@ -3,13 +3,18 @@ on:
   workflow_dispatch:
     inputs:
       sha:
+<<<<<<< Updated upstream
         description: 'Exact immutable candidate commit SHA (64 lowercase hex) to verify'
+=======
+        description: 'Exact immutable candidate commit SHA (40 lowercase hex) to verify'
+>>>>>>> Stashed changes
         required: true
         type: string
 permissions:
   contents: read
   statuses: write
 jobs:
+<<<<<<< Updated upstream
   # Trusted, exact-SHA dispatch ONLY — never triggered by PR code, so no
   # untrusted code reaches the privileged disposable runner. CJ's operator
   # steps: register the isolated Debian 13 full VM (pinned 6.12.x kernel,
@@ -19,11 +24,31 @@ jobs:
   # outside this repository fails the job and posts a failure commit status
   # bound to the exact SHA.
   disposable-vm:
+=======
+  # Trusted, exact-SHA, human-approved dispatch ONLY — never triggered by PR
+  # code, so no untrusted code reaches the privileged disposable runner.
+  #
+  # Approval model: this job targets the `production-entry-gate` GitHub
+  # Environment, which CJ configures with required reviewers. The reviewer
+  # approves the pending run AFTER checking the candidate SHA shown in the
+  # dispatch summary; only then does the job start, record that approved SHA
+  # as evidence, and run the candidate's code. API resolvability is never
+  # treated as approval.
+  #
+  # CJ operator steps: (1) configure the production-entry-gate environment
+  # with required reviewers; (2) register the isolated Debian 13 full VM
+  # (pinned 6.12.x kernel, ext4) with labels
+  # [self-hosted, disposable, debian13, linux-6.12]; (3) merge this workflow
+  # to the default branch; (4) dispatch with the candidate SHA.
+  disposable-vm:
+    environment: production-entry-gate
+>>>>>>> Stashed changes
     runs-on: [self-hosted, disposable, debian13, linux-6.12]
     timeout-minutes: 12
     env:
       EXPECTED_SHA: ${{ inputs.sha }}
       GH_TOKEN: ${{ github.token }}
+<<<<<<< Updated upstream
     steps:
       - name: Validate the candidate SHA as data
         shell: bash
@@ -39,10 +64,25 @@ jobs:
             exit 1
           fi
           echo "validated candidate sha: $EXPECTED_SHA"
+=======
+      GATE: deploy/guarded-dir/production_entry_gate.py
+      EVIDENCE: ${{ runner.temp }}/production-entry-gate
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Record the independently approved candidate
+        run: |
+          set -euo pipefail
+          mkdir -p "$EVIDENCE/approvals"
+          printf '%s' "$EXPECTED_SHA" > "$EVIDENCE/approvals/run-${GITHUB_RUN_ID}"
+          echo "recorded approval evidence for run ${GITHUB_RUN_ID}"
+>>>>>>> Stashed changes
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
           ref: ${{ inputs.sha }}
+<<<<<<< Updated upstream
       - name: Prove the checkout matches the candidate
         shell: bash
         run: |
@@ -62,11 +102,21 @@ jobs:
           uname -sr | grep -q ' 6\.12\.' || { echo "REFUSED: kernel is not 6.12.x" >&2; exit 1; }
           [ "$(stat -f -c %T "$PWD")" = "ext2/ext3" ] || { echo "REFUSED: working tree is not ext4" >&2; exit 1; }
           [ "$(id -u)" = "0" ] || { echo "REFUSED: not root" >&2; exit 1; }
+=======
+      - name: Validate the candidate and prove the checkout
+        run: |
+          set -euo pipefail
+          python3 "$GATE" validate --sha "$EXPECTED_SHA" --repository "$GITHUB_REPOSITORY" --evidence-dir "$EVIDENCE"
+          python3 "$GATE" verify-checkout --sha "$EXPECTED_SHA"
+      - name: Verify the guest environment
+        run: python3 "$GATE" verify-env
+>>>>>>> Stashed changes
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
         with:
           go-version: '1.26.11'
           cache: false
       - name: Run the exact production allocation entry child
+<<<<<<< Updated upstream
         run: ./deploy/guarded-dir/verify_production_entry_child.sh
       - name: Publish the gate status bound to the candidate SHA
         if: always()
@@ -74,9 +124,29 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ job.status }}" = "success" ]; then state=success; else state=failure; fi
+=======
+        run: |
+          set -euo pipefail
+          ./deploy/guarded-dir/verify_production_entry_child.sh 2>&1 | tee "$EVIDENCE/child.log"
+      - name: Verify the child evidence
+        if: always()
+        run: python3 "$GATE" verify-child --log "$EVIDENCE/child.log"
+      - name: Publish the gate status bound to the tested commit
+        if: always()
+        env:
+          STATUS_STATE: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          state="$(python3 "$GATE" status-state --log "$EVIDENCE/child.log")"
+          if [ "$STATUS_STATE" != "success" ]; then state=failure; fi
+>>>>>>> Stashed changes
           gh api "repos/${GITHUB_REPOSITORY}/statuses/${EXPECTED_SHA}" \
             -f state="$state" \
             -f context="production-entry-child/vm" \
             -f description="exact production allocation entry child on Debian 13 / 6.12.x / ext4" \
             -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+<<<<<<< Updated upstream
           echo "published ${state} status for ${EXPECTED_SHA}"
+=======
+          echo "published ${state} status for tested commit ${EXPECTED_SHA}"
+>>>>>>> Stashed changes
