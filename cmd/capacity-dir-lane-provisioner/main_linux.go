@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/laneprovision"
@@ -62,6 +63,24 @@ type garmDemandConfig struct {
 	// GroupID is the approved shared-cap group this daemon serves; it must
 	// be present in lane.allowed_repositories.
 	GroupID string `json:"group_id"`
+	// GitHub resolves workflow definition IDs for observed queued jobs
+	// (GitHub Actions is the workflow-definition authority).
+	GitHub *githubLookupConfig `json:"github,omitempty"`
+}
+
+type githubLookupConfig struct {
+	Endpoint     string               `json:"endpoint"`
+	Authority    string               `json:"authority"`
+	Reference    string               `json:"reference"`
+	TokenFile    string               `json:"token_file"`
+	TLS          securefiles.TLSFiles `json:"tls"`
+	Repositories []githubRepoConfig   `json:"repositories"`
+}
+
+type githubRepoConfig struct {
+	GarmID string `json:"garm_id"`
+	Owner  string `json:"owner"`
+	Name   string `json:"name"`
 }
 
 type writerConfig struct {
@@ -123,6 +142,9 @@ func run(ctx context.Context, cfg configuration) error {
 	defer writer.Close()
 	var demand laneprovision.DemandSource = laneprovision.DemandFileSource{Path: cfg.DemandFile}
 	var retained laneprovision.RetainedReleaseReader = writer
+	definitions := func(ctx context.Context, garmRepoID string, jobID int64) (int64, error) {
+		return 0, errors.New("workflow definition resolution is not configured")
+	}
 	allocate := func(ctx context.Context, spec dircustody.AllocateSpec) (dircustody.AllocationResult, error) {
 		return dircustody.AllocateStorage(ctx, spec)
 	}
@@ -150,12 +172,34 @@ func run(ctx context.Context, cfg configuration) error {
 		for numeric, garmID := range cfg.Lane.RepositoryIDs {
 			numericByGarm[garmID] = numeric
 		}
+		gh := gd.GitHub
+		ghTLS, err := securefiles.LoadTLS(gh.TLS)
+		if err != nil {
+			return err
+		}
+		repos := make([]demandrepair.Repository, 0, len(gh.Repositories))
+		for _, r := range gh.Repositories {
+			if r.GarmID == "" || r.Owner == "" || r.Name == "" {
+				return fmt.Errorf("demand_garm.github.repositories entries need garm_id, owner and name")
+			}
+			repos = append(repos, demandrepair.Repository{GarmID: r.GarmID, Host: gh.Authority, Owner: r.Owner, Name: r.Name})
+		}
+		ghClient, err := demandrepair.NewGitHub(gh.Endpoint, gh.Authority, gh.Reference, func(ctx context.Context, ref string) (string, error) {
+			raw, err := securefiles.Read(gh.TokenFile, 4096)
+			if err != nil {
+				return "", err
+			}
+			return strings.TrimSpace(string(raw)), nil
+		}, ghTLS, repos)
+		if err != nil {
+			return err
+		}
+		defer ghClient.Close()
+		definitions = ghClient.WorkflowDefinitionID
 		demand = laneprovision.GarmDemandSource{
 			Demand: garmDemand, Planning: writer, Retained: retained,
 			GroupID: gd.GroupID, NumericByGarmRepo: numericByGarm,
-			Definitions: func(ctx context.Context, garmRepoID string, jobID int64) (int64, error) {
-				return 0, errors.New("workflow definition resolution requires the demand observer integration; not configured")
-			},
+			Definitions: definitions,
 			ReadyLanes: func(ctx context.Context) ([]laneprovision.ReadyLaneBinding, error) {
 				if provisioner == nil {
 					return nil, nil

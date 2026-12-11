@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -231,5 +232,58 @@ func TestLookupCancellationRetainsCursorAndHistory(t *testing.T) {
 	cancel()
 	if got := lookupMissingHistory(ctx, c, []Repository{repo}, items, past, nil, "old"); got != "old" || !items[0].MissingFromReader {
 		t.Fatal("cancel changed observation")
+	}
+}
+
+func TestWorkflowDefinitionIDResolvesThroughParentRun(t *testing.T) {
+	c := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/owner/repo/actions/jobs/7001":
+			fmt.Fprint(w, `{"id":7001,"run_id":88,"status":"queued","labels":["self-hosted"]}`)
+		case "/repos/owner/repo/actions/runs/88":
+			fmt.Fprint(w, `{"id":88,"workflow_id":424242}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	id, err := c.WorkflowDefinitionID(context.Background(), repo.GarmID, 7001)
+	if err != nil || id != 424242 {
+		t.Fatalf("definition id = %d err=%v, want 424242", id, err)
+	}
+}
+
+func TestWorkflowDefinitionIDHoldsOnBadMetadata(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+		body string
+	}{
+		{"job in wrong repo shape", "/repos/owner/other/actions/jobs/7001", `{"id":7001,"run_id":88,"status":"queued","labels":[]}`},
+		{"missing run id", "/repos/owner/repo/actions/jobs/7001", `{"id":7001,"run_id":0,"status":"queued","labels":[]}`},
+		{"run mismatch workflow", "/repos/owner/repo/actions/runs/88", `{"id":88,"workflow_id":0}`},
+		{"run not found", "/repos/owner/repo/actions/runs/88", ``},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == tc.path {
+					fmt.Fprint(w, tc.body)
+					return
+				}
+				if strings.Contains(r.URL.Path, "/actions/jobs/7001") {
+					fmt.Fprint(w, `{"id":7001,"run_id":88,"status":"queued","labels":[]}`)
+					return
+				}
+				http.NotFound(w, r)
+			})
+			if _, err := c.WorkflowDefinitionID(context.Background(), repo.GarmID, 7001); err == nil {
+				t.Fatal("expected hold on bad metadata")
+			}
+		})
+	}
+	// Unmapped repository (not in the approved scope) holds without any call.
+	c := fixture(t, func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected call") })
+	if _, err := c.WorkflowDefinitionID(context.Background(), "unmapped-repo", 7001); err == nil {
+		t.Fatal("expected hold for unmapped repository")
 	}
 }

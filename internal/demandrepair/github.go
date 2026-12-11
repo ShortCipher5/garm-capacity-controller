@@ -261,6 +261,42 @@ func (c *GitHubClient) lookupJob(ctx context.Context, repo Repository, id int64)
 	return canonical(job), nil
 }
 
+// WorkflowDefinitionID resolves the authoritative numeric workflow
+// definition ID for one queued job: the job is read in its mapped approved
+// repository (the client rejects any repo outside its configured scope),
+// the job's parent run is followed in that same repository, and the run's
+// workflow_id is returned. A job id is never treated as a definition id.
+// Missing, mismatched, unauthorized or unavailable metadata is an error so
+// callers hold without staging.
+func (c *GitHubClient) WorkflowDefinitionID(ctx context.Context, garmRepoID string, jobID int64) (int64, error) {
+	repo, ok := c.scope[garmRepoID]
+	if !ok {
+		return 0, ErrObservation
+	}
+	var job struct {
+		ID     int64    `json:"id"`
+		RunID  int64    `json:"run_id"`
+		Status string   `json:"status"`
+		Labels []string `json:"labels"`
+	}
+	jobPath := "/repos/" + repo.Owner + "/" + repo.Name + "/actions/jobs/" + strconv.FormatInt(jobID, 10)
+	if c.get(ctx, jobPath, url.Values{}, &job) != nil || job.ID != jobID || job.RunID <= 0 || job.Labels == nil {
+		return 0, ErrObservation
+	}
+	var run struct {
+		ID         int64 `json:"id"`
+		WorkflowID int64 `json:"workflow_id"`
+	}
+	path := "/repos/" + repo.Owner + "/" + repo.Name + "/actions/runs/" + strconv.FormatInt(job.RunID, 10)
+	if c.get(ctx, path, url.Values{}, &run) != nil {
+		return 0, ErrObservation
+	}
+	if run.ID != job.RunID || run.WorkflowID <= 0 {
+		return 0, ErrObservation
+	}
+	return run.WorkflowID, nil
+}
+
 // ObserveGitHub joins a bounded live-capable read transport to the conservative
 // reconciliation adapter. It does not persist checkpoints or establish coverage
 // outside the run-created interval. No runtime caller enables it in this PR.
