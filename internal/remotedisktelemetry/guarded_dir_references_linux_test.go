@@ -50,8 +50,10 @@ func TestVerifyNoSurvivingBackingReferencesFailClosedOnStatxAndMappings(t *testi
 		if err := os.MkdirAll(fdDir, 0755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(linkTarget, filepath.Join(fdDir, "3")); err != nil {
-			t.Fatal(err)
+		if linkTarget != "" {
+			if err := os.Symlink(linkTarget, filepath.Join(fdDir, "3")); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := os.WriteFile(filepath.Join(proc, "4242", "maps"), []byte(mapsBody), 0644); err != nil {
 			t.Fatal(err)
@@ -69,6 +71,13 @@ func TestVerifyNoSurvivingBackingReferencesFailClosedOnStatxAndMappings(t *testi
 		proc := buildProc(t, other, cleanMaps)
 		if err := verifyNoSurvivingBackingReferencesWith(proc, 1, want, defaultBackingStatxFD); err != nil {
 			t.Fatalf("expected clean scan to pass, got %v", err)
+		}
+	})
+
+	t.Run("empty opened kernel thread tables pass", func(t *testing.T) {
+		proc := buildProc(t, "", "")
+		if err := verifyNoSurvivingBackingReferencesWith(proc, 1, want, defaultBackingStatxFD); err != nil {
+			t.Fatalf("expected complete empty tables to pass, got %v", err)
 		}
 	})
 

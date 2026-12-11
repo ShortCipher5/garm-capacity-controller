@@ -46,6 +46,9 @@ func (p Platform) reservation(ctx context.Context, generation uint64, key, state
 	if p.PoolScoped {
 		lane.Pool = cfg.GARMPoolID
 	}
+	if state == "reserved" && !admission.DiskChargeCoversBacking(row.FrozenDiskMiB, cfg.AllocatedBytes) {
+		return admission.DirLaneReservation{}, ErrHeld
+	}
 	if err != nil || !row.Valid() || row.LaneID != lane.ReservationID() || row.State != state || row.RequestKey != key || lane.AllocationID() != key ||
 		row.Host != cfg.Host || row.GroupID != cfg.GroupID || row.Controller != cfg.Controller || row.RepositoryNumericID != p.RepositoryNumericID || row.Pool != cfg.GARMPoolID {
 		return admission.DirLaneReservation{}, ErrHeld

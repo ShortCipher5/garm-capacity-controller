@@ -54,6 +54,37 @@ govern grants and occupied runners. The writer records the lane's exact pool,
 request key and queued job before storage mutation. Provisioners seal only
 after the writer's exact reservation row reports verified release.
 
+## Commissioning a host before its first reservation
+
+Install the original protected hardware identity, native certificate and key,
+host-specific stock scope, and separate commissioner, birth-client and native
+owner TLS roles. Verify the machine ID digest independently at the site.
+The disposable machine digest and observer credentials are fixture values.
+
+Run `capacity-dir-onboard setup-birth --apply HOST_CONFIG` once on the
+reviewed host. This checks the host kernel, AppArmor, cgroups, storage
+headroom, signer separation, protected service order and preserved mounts.
+Create the protected ext4 state roots from the installed configuration.
+The private birth journal is mode 0700 owned by root. The public handoff
+directory must exist in a root-owned, non-writable-by-others path readable
+by the isolated role accounts. Fence genesis uses owner-private 0700
+directories for both databases and the immutable records, with the head
+database on a distinct device. Configure each role's private state root
+before starting its service. The setup command records
+`commissioned_for_birth`. Custody, fence and native-owner proofs
+specific to a physical allocation become available after that allocation exists.
+
+The read-only `garm-dir-initial-commission.service` uses the
+`capacity-dir-lane-birth commission` entry point. Its authenticated TLS
+response binds a fresh observer challenge, the current machine boot, the
+first request key and the commissioned pool and repository to the native
+private key. The host records that exact scope on protected ext4. The writer
+and gateway receive only the observer credentials in
+`hosts/<host>/prospective-enrollment.json`. The dedicated birth client
+requests a reservation from the same writer ledger that accounts for
+runnable lanes. Physical ownership, custody, live fence and stock scope
+must all verify before the first allocation can accept a runner.
+
 ## Physical successor boundary
 
 1. The host birth service reads the exact reservation from the writer. It

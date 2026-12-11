@@ -5,11 +5,47 @@ import (
 	"reflect"
 )
 
+// PendingBirthPool is accounting evidence from a commissioned first-birth
+// recipe. It deliberately carries no native domain, grant authority or execution.
+type PendingBirthPool struct {
+	Host, Repository, Controller, SourceIdentity, PoolFingerprint, SizeProfile string
+	Resources                                                                  Resources
+}
+
+func (store *SQLiteStore) pendingBirthPools(tx *sql.Tx) (map[string]PendingBirthPool, error) {
+	if !store.ActiveTier1WriterBound() {
+		return nil, nil
+	}
+	if store.writerAuthorityID == "" {
+		var exists bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM tier1_active_activations WHERE id=1)").Scan(&exists); err != nil || !exists {
+			return nil, err
+		}
+	}
+	act, _, err := store.loadActiveTier1ActivationAndAuthorityTx(tx, false)
+	if err != nil {
+		return nil, err
+	}
+	var pending map[string]PendingBirthPool
+	for _, b := range act.Spec.BirthScopes {
+		sc := b.Scope
+		if _, ok := act.Spec.PendingBirthScope(sc.PoolID); !ok {
+			continue
+		}
+		if pending == nil {
+			pending = make(map[string]PendingBirthPool)
+		}
+		pending[sc.PoolID] = PendingBirthPool{Host: sc.Host, Repository: sc.RepositoryID, Controller: sc.Controller, SourceIdentity: b.SourceIdentity, PoolFingerprint: b.PoolFingerprint, SizeProfile: b.SizeProfile, Resources: b.Resources}
+	}
+	return pending, nil
+}
+
 // A saved policy restricts new ledger commitments. Its repository IDs are never
 // ownership evidence: resolve each candidate and every retained pool charge via
 // the observed, immutable profile history in the same write transaction.
 type sharedAdmission struct {
 	groups         *groupIndex
+	pending        map[string]PendingBirthPool
 	profiles       map[string]BrokerPoolProfile
 	repoLimits     map[string]int64
 	poolLimits     map[string]int64
@@ -27,7 +63,7 @@ func (s *sharedAdmission) matchesTier1Scope(scope Tier1ScopePin) bool {
 		s.groups.groups[scope.GroupID].includesPool(scope.RepositoryID, scope.PoolID)
 }
 
-func readSharedAdmission(tx *sql.Tx, policy BrokerPolicy, allocated Allocations) (*sharedAdmission, error) {
+func (store *SQLiteStore) readSharedAdmission(tx *sql.Tx, policy BrokerPolicy, allocated Allocations) (*sharedAdmission, error) {
 	// Revision zero predates the first operator policy. Replacing policy with
 	// an empty document advances the revision and therefore denies all growth.
 	if policy.Revision == 0 && len(policy.Repositories) == 0 {
@@ -39,6 +75,10 @@ func readSharedAdmission(tx *sql.Tx, policy BrokerPolicy, allocated Allocations)
 		return nil, err
 	}
 	s := &sharedAdmission{profiles: profiles, repoLimits: map[string]int64{}, poolLimits: map[string]int64{}, runners: map[string]int64{}}
+	s.pending, err = store.pendingBirthPools(tx)
+	if err != nil {
+		return nil, err
+	}
 	s.profileRunners = make(map[string]map[string]int64)
 	s.groups, err = indexGroups(policy)
 	if err != nil {
@@ -47,7 +87,7 @@ func readSharedAdmission(tx *sql.Tx, policy BrokerPolicy, allocated Allocations)
 	for _, repo := range policy.Repositories {
 		s.repoLimits[repo.ID] = repo.MaxRunners
 		for _, pool := range repo.Pools {
-			if profiles[pool.ID].Repository != repo.ID || ambiguous[pool.ID] {
+			if s.accounting(pool.ID).Repository != repo.ID || ambiguous[pool.ID] {
 				return nil, ErrBrokerGrant
 			}
 			s.poolLimits[pool.ID] = pool.MaxRunners
@@ -55,23 +95,34 @@ func readSharedAdmission(tx *sql.Tx, policy BrokerPolicy, allocated Allocations)
 	}
 	// A repository UUID observed at different stock authorities is ambiguous.
 	// Its saved ceiling cannot safely combine those namespaces.
-	owners := map[string]BrokerPoolProfile{}
-	for _, p := range profiles {
+	type sourceNamespace struct{ source, controller string }
+	owners := map[string]sourceNamespace{}
+	for id := range profiles {
+		p := s.accounting(id)
 		if _, applies := s.repoLimits[p.Repository]; !applies {
 			continue
 		}
-		prev, ok := owners[p.Repository]
-		if ok && (prev.SourceIdentity != p.SourceIdentity || prev.Authority.Controller != p.Authority.Controller) {
+		key := sourceNamespace{p.SourceIdentity, p.Controller}
+		if prev, ok := owners[p.Repository]; ok && prev != key {
 			return nil, ErrBrokerGrant
 		}
-		owners[p.Repository] = p
+		owners[p.Repository] = key
+	}
+	for id, p := range s.pending {
+		if _, overlap := profiles[id]; overlap {
+			return nil, ErrBrokerGrant
+		}
+		key := sourceNamespace{p.SourceIdentity, p.Controller}
+		if prev, ok := owners[p.Repository]; ok && prev != key {
+			return nil, ErrBrokerGrant
+		}
+		owners[p.Repository] = key
 	}
 	for id, charge := range allocated.Pools {
 		if charge.Runners == 0 {
 			continue
 		}
-		_, ok := profiles[id]
-		if !ok || ambiguous[id] {
+		if s.accounting(id).Repository == "" || ambiguous[id] {
 			return nil, ErrBrokerGrant
 		}
 		// These nonnegative pool subtotals are disjoint parts of the already
@@ -81,8 +132,15 @@ func readSharedAdmission(tx *sql.Tx, policy BrokerPolicy, allocated Allocations)
 	return s, nil
 }
 
+func (s *sharedAdmission) accounting(pool string) PendingBirthPool {
+	if p, ok := s.profiles[pool]; ok {
+		return PendingBirthPool{Repository: p.Repository, SizeProfile: p.SizeProfile, Resources: p.Resources, SourceIdentity: p.SourceIdentity, Controller: p.Authority.Controller}
+	}
+	return s.pending[pool]
+}
+
 func (s *sharedAdmission) recordRunners(pool string, runners int64) {
-	p := s.profiles[pool]
+	p := s.accounting(pool)
 	s.runners[p.Repository] += runners
 	for _, group := range [2]string{s.groups.byPool[pool], s.groups.subdivision[pool]} {
 		if _, limited := s.groups.groups[group].ProfileLimits[p.SizeProfile]; limited {
@@ -98,7 +156,7 @@ func (s *sharedAdmission) permitsCharge(pool string, size Resources, additional,
 	if s == nil {
 		return true
 	}
-	p := s.profiles[pool]
+	p := s.accounting(pool)
 	for _, group := range [2]string{s.groups.byPool[pool], s.groups.subdivision[pool]} {
 		if limit, limited := s.groups.groups[group].ProfileLimits[p.SizeProfile]; limited &&
 			!fitsBounded(s.profileRunners[group][p.SizeProfile], additional, limit) {
@@ -115,7 +173,10 @@ func (s *sharedAdmission) permitsExecution(pool string, execution ExecutionImage
 	if s == nil {
 		return true
 	}
-	p := s.profiles[pool]
+	p, ok := s.profiles[pool]
+	if !ok {
+		return false
+	}
 	execution.Name = ""
 	return reflect.DeepEqual(p.Execution, execution) && (authority == nil || p.Authority == *authority)
 }

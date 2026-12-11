@@ -950,7 +950,7 @@ func (s *SQLiteStore) Admit(ctx context.Context, req Request) (Decision, error) 
 		if err != nil {
 			return err
 		}
-		shared, err := readSharedAdmission(tx, policy, allocated)
+		shared, err := s.readSharedAdmission(tx, policy, allocated)
 		if err != nil {
 			return err
 		}

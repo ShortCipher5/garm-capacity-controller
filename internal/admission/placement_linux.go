@@ -237,7 +237,7 @@ func (s *SQLiteStore) admitPlacementTx(tx *sql.Tx, request PlacementRequest, sto
 	if err != nil {
 		return ExecutionPlan{}, nil, err
 	}
-	shared, err := readSharedAdmission(tx, policy, allocated)
+	shared, err := s.readSharedAdmission(tx, policy, allocated)
 	if err != nil {
 		return ExecutionPlan{}, nil, err
 	}

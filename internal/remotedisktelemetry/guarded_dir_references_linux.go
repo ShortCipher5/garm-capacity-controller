@@ -96,8 +96,10 @@ func scanPIDBackingReferences(procRoot string, pid int, want nativeidentity.DirM
 		return ErrGuardedDirObservation
 	}
 	defer fdDir.Close()
+	// A successfully opened descriptor table may be empty, as for a kernel
+	// thread. Readdirnames with a positive limit reports that as io.EOF.
 	names, err := fdDir.Readdirnames(maxScanFDsPerPID + 1)
-	if err != nil {
+	if err != nil && !errors.Is(err, io.EOF) {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
 			return nil
 		}

@@ -81,6 +81,11 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
         await applyStockRepositoryLifecycle(token,"link-policy",{revision:view.policy_revision,repository_id:view.repository_id,
           pool_id:view.stock_handoff.pool_id,host_id:view.stock_handoff.host_id,reason:trimmed,stage_only:true},options);
         setMessage("The disabled pool and host are linked as inactive intent.");
+      } else if (confirmAction === "prepare-route") {
+        await applyStockRepositoryLifecycle(token,"link-policy",{revision:view.policy_revision,repository_id:view.repository_id,
+          pool_id:view.stock_handoff.pool_id,host_id:view.stock_handoff.host_id,reason:trimmed,dormant_revision:view.stock_handoff.dormant_revision,
+          new_route_review_sha256:view.stock_handoff.new_route.review_sha256},options);
+        setMessage("Pool registered with zero runner limits. Separate writer activation requires its preparation receipt.");
       } else if (confirmAction === "link-policy") {
         await applyStockRepositoryLifecycle(token,confirmAction,{revision:view.policy_revision,repository_id:view.repository_id,
           pool_id:view.stock_handoff.pool_id,reason:trimmed,dormant_revision:view.stock_handoff.dormant_revision},options);
@@ -159,6 +164,8 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
           {canWrite && view.stock_handoff?.dormant_revision > 0 && (
             <button type="button" className="quiet" disabled={busy} onClick={()=>setConfirmAction("withdraw-stage")}>Withdraw inactive pool link</button>
           )}
+          {canWrite && view.stock_handoff?.new_route && !view.in_broker_policy && <button type="button" disabled={busy} onClick={()=>setConfirmAction("prepare-route")}>Prepare new pool for writer activation</button>}
+          {view.stock_handoff?.prepared_route && <p>Writer activation receipt {view.stock_handoff.prepared_route.sequence} for pool <code>{view.stock_handoff.prepared_route.pool_id}</code>.</p>}
           {canWrite && view.stock_handoff?.policy_link_ready && !view.in_broker_policy && (
             <button type="button" className="quiet" disabled={busy} onClick={()=>setConfirmAction("link-policy")}>Link verified pool to capacity policy</button>
           )}
@@ -210,11 +217,17 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
                   : confirmAction === "unlink"
                     ? "Confirm controller-only unlink (GARM & GitHub untouched)"
                     : confirmAction === "verify-removal" ? "Check native GARM removal readback"
+                    : confirmAction === "prepare-route" ? "Register this disabled pool with zero runner limits"
                     : confirmAction === "stage-link" ? "Confirm inactive pool and host link"
                     : confirmAction === "withdraw-stage" ? "Confirm withdrawal of the inactive pool link"
                     : confirmAction === "link-policy" ? "Confirm verified policy link with zero caps"
                     : "Confirm upstream GARM registration removal (GitHub repository untouched)"}
               </h4>
+              {confirmAction==="prepare-route" && <div>
+                <p>Host <code>{view.stock_handoff.host_id}</code> · pool <code>{view.stock_handoff.pool_id}</code> · stock template {view.stock_handoff.new_route.template_id}.</p>
+                <p>Original stage <code>{view.stock_handoff.new_route.stage_id}</code> · registration <code>{view.stock_handoff.new_route.registration_id}</code>.</p>
+                <p>Pool ceiling after separate activation: {view.stock_handoff.new_route.budget.cpu_millis} CPU millis, {view.stock_handoff.new_route.budget.ram_mib} MiB RAM, {view.stock_handoff.new_route.budget.disk_mib || "unbudgeted"} MiB disk, {view.stock_handoff.new_route.budget.runners} runners. Initial repository and pool runner limits are zero.</p>
+              </div>}
               {confirmAction === "resume" && view.resume_limits && <div>
                 <p>Repository maximum after resume: {view.resume_limits.max_runners} runners.</p>
                 <ul>{view.resume_limits.pools.map(pool => <li key={pool.id}><code>{pool.id}</code> · {pool.max_runners} maximum · {pool.warm_idle} minimum idle</li>)}</ul>

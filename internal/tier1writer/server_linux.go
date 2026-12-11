@@ -123,6 +123,12 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 	provisioners := make(map[string]struct{}, len(cfg.DirLaneProvisioners))
 	for _, fp := range cfg.DirLaneProvisioners {
 		enrolled := false
+		for _, b := range act.Spec.BirthScopes {
+			if equalDigest(fp, b.BirthClientLeaf) {
+				enrolled = true
+				break
+			}
+		}
 		for _, owner := range act.Spec.Owners {
 			if owner.OwnerClientLeaf == fp {
 				enrolled = true
@@ -216,6 +222,11 @@ func (s *Server) authenticate(ctx context.Context, r *http.Request) (admission.T
 	case equalDigest(peerFP, act.Spec.OperatorClientLeaf):
 		return admission.Tier1RoleOperator, peerFP, act, auth, http.StatusOK
 	default:
+		for _, b := range act.Spec.BirthScopes {
+			if equalDigest(peerFP, b.BirthClientLeaf) {
+				return admission.Tier1RoleBirth, peerFP, act, auth, http.StatusOK
+			}
+		}
 		for _, owner := range act.Spec.Owners {
 			if equalDigest(peerFP, owner.OwnerClientLeaf) {
 				return admission.Tier1RoleOwner, peerFP, act, auth, http.StatusOK
@@ -304,6 +315,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if role == admission.Tier1RoleBirth {
+		switch r.URL.Path {
+		case RoutePlanningState, RouteGuardedDirLaneStatus, RouteGuardedDirLaneReserve, RouteGuardedDirLaneAttach, RouteGuardedDirLaneRelease, RouteGuardedDirLaneTerminal:
+		default:
+			writeError(w, http.StatusForbidden, "role_forbidden", "lane provisioner route required")
+			return
+		}
+	}
 	if s.serveGuardedDir(w, r, role, peerFP) {
 		return
 	}
@@ -357,7 +376,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, pinnedLaneOwner := s.dirLaneProvisioners[peerFP]
-		if role != admission.Tier1RoleAllocator && !(role == admission.Tier1RoleOwner && pinnedLaneOwner) {
+		if role != admission.Tier1RoleAllocator && !((role == admission.Tier1RoleOwner || role == admission.Tier1RoleBirth) && pinnedLaneOwner) {
 			writeError(w, http.StatusForbidden, "role_forbidden", "allocator role required")
 			return
 		}
@@ -366,7 +385,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var work []admission.LanePlanningWork
 		var err error
 		var routes map[string]LanePlanningRoute
-		if role == admission.Tier1RoleOwner {
+		if role == admission.Tier1RoleOwner || role == admission.Tier1RoleBirth {
 			state, charges, work, err = s.store.ReadNewLanePlanningState(r.Context())
 			routes = map[string]LanePlanningRoute{}
 			s.mu.Lock()
@@ -384,6 +403,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		workflowBound := make(map[string]bool, len(act.Spec.Scopes))
 		for _, scope := range act.Spec.Scopes {
 			workflowBound[scope.PoolID] = act.Spec.GuardsDirPool(scope.PoolID)
+		}
+		for _, b := range act.Spec.BirthScopes {
+			workflowBound[b.Scope.PoolID] = true
 		}
 		writeJSON(w, http.StatusOK, PlanningStateResponse{Generation: auth.Generation, State: state, Charges: charges, LaneWork: work, LaneRoutes: routes, WorkflowBoundPools: workflowBound})
 

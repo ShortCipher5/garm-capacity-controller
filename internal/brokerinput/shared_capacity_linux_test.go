@@ -230,7 +230,7 @@ type scRunner struct {
 }
 
 // All stock rows and TLS identities originate from this test's GET-only server.
-func scStock(t *testing.T, pools []scPool, demand []string, runners []scRunner) (*httptest.Server, *tls.Config, *garmapi.DemandClient) {
+func scStock(t *testing.T, pools []scPool, demand []string, runners []scRunner, jobLabels ...string) (*httptest.Server, *tls.Config, *garmapi.DemandClient) {
 	t.Helper()
 	rows, jobs, instances := []map[string]any{}, []map[string]any{}, []map[string]any{}
 	repos := []string{}
@@ -241,7 +241,11 @@ func scStock(t *testing.T, pools []scPool, demand []string, runners []scRunner) 
 		rows = append(rows, map[string]any{"id": p.id, "repo_id": p.repo, "provider_name": "capacity", "generation": 1, "max_runners": 4, "enabled": !p.disabled, "tags": []map[string]string{{"name": p.id}, {"name": "linux"}}, "flavor": "small", "image": "image", "os_arch": "amd64", "os_type": "linux"})
 		for i, id := range demand {
 			if p.id == id {
-				jobs = append(jobs, map[string]any{"workflow_job_id": i + 1, "repo_id": p.repo, "status": "queued", "labels": []string{id}, "created_at": time.Now().UTC().Add(-time.Minute)})
+				labels := jobLabels
+				if len(labels) == 0 {
+					labels = []string{id}
+				}
+				jobs = append(jobs, map[string]any{"workflow_job_id": i + 1, "repo_id": p.repo, "status": "queued", "labels": labels, "created_at": time.Now().UTC().Add(-time.Minute)})
 			}
 		}
 	}

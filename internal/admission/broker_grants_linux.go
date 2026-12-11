@@ -65,6 +65,7 @@ type BrokerGrantBatch struct {
 	EvidenceNotBefore *time.Time        `json:"evidence_not_before,omitempty"`
 }
 type BrokerGrantState struct {
+	PendingBirthPools  map[string]PendingBirthPool `json:",omitempty"`
 	ArtifactOverheads  []NativeArtifactOverhead
 	DomainOverheads    []NativeDomainOverhead
 	NativeDomains      map[int64]NativeDomainBinding
@@ -337,6 +338,9 @@ func (s *SQLiteStore) readBrokerGrantState(ctx context.Context, profiles *[]Prof
 		}
 		v.Ready = v.Ready && sqliteObservationsFresh(v.Config, s.now())
 		if v.HostBindings, e = sqliteHostBindings(tx, v.Config); e != nil {
+			return e
+		}
+		if v.PendingBirthPools, e = s.pendingBirthPools(tx); e != nil {
 			return e
 		}
 		v.PoolOwnerConflicts = map[string]bool{}
@@ -702,7 +706,7 @@ func (s *SQLiteStore) issueBrokerGrantsObservedTx(tx *sql.Tx, b BrokerGrantBatch
 	if e != nil {
 		return nil, e
 	}
-	shared, e := readSharedAdmission(tx, policy, allocated)
+	shared, e := s.readSharedAdmission(tx, policy, allocated)
 	if e != nil {
 		return nil, e
 	}
@@ -901,7 +905,7 @@ func (s *SQLiteStore) ObserveOfflineRunnerCap(ctx context.Context, candidate Off
 		if err != nil {
 			return err
 		}
-		shared, err := readSharedAdmission(tx, policy, allocation)
+		shared, err := s.readSharedAdmission(tx, policy, allocation)
 		if err != nil {
 			return err
 		}

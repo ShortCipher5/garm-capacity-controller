@@ -52,8 +52,12 @@ func readGuardedDirPath(path string, flags uint64) (*os.File, error) {
 }
 
 func openGuardedDir(parent int, path string, flags, resolve uint64) (*os.File, error) {
+	flags |= unix.O_CLOEXEC | unix.O_NOFOLLOW
+	if flags&unix.O_PATH == 0 {
+		flags |= unix.O_NONBLOCK
+	}
 	fd, err := unix.Openat2(parent, path, &unix.OpenHow{
-		Flags:   flags | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK,
+		Flags:   flags,
 		Resolve: resolve | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_SYMLINKS,
 	})
 	if err != nil {

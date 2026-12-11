@@ -89,6 +89,9 @@ test("active writer browser manages placements and recovers the original policy 
     await os.getByRole("combobox",{name:"Server metric"}).selectOption("ioPressure");
     await expect(os.getByText("4.25 %",{exact:true})).toBeVisible();
     await expect(history.getByRole("region",{name:"Recorded runner history"}).getByText("0 slots",{exact:true})).toBeVisible();
+    const ledgerHistory=history.getByRole("region",{name:"Recorded runner history"});
+    await ledgerHistory.getByRole("combobox").selectOption("reservedRAM");
+    await expect(ledgerHistory.getByText("0 MiB",{exact:true})).toBeVisible();
     const manager=page.locator("#management");
     await manager.getByLabel("Policy control").selectOption("host_metadata");
     await manager.getByLabel("Operator label").fill("Scheduled fleet");

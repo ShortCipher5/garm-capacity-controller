@@ -396,3 +396,50 @@ func TestPlannedLaneWaitDoesNotReserveAndOriginalAwardReplays(t *testing.T) {
 		t.Fatalf("original award lost: %+v %t %v", again, replay, err)
 	}
 }
+
+// Both pools share one commissioned group and sizing class. Exercise separate
+// constraints against an already retained competitor before any native binding.
+func TestPendingBirthCapacityIncludesCompetingPoolAndSizeClass(t *testing.T) {
+	const (
+		group = "88888888-8888-4888-8888-888888888888"
+		repo  = "22222222-2222-4222-8222-222222222222"
+		other = "33333333-3333-4333-8333-333333333333"
+	)
+	size := Resources{CPU: 1000, RAM: 1024, Disk: 4096, Runners: 1}
+	budget := Resources{CPU: 4000, RAM: 4096, Disk: 16384, Runners: 4}
+	for _, test := range []struct{ key, want string }{{"available", ""}, {"global", "placement_budget"}, {"physical host", "placement_budget"}, {"group", "group_budget"}, {"repository", "repository_or_pool_limit"}, {"size", "repository_or_pool_limit"}} {
+		t.Run(test.key, func(t *testing.T) {
+			policy := BrokerPolicy{Repositories: []BrokerRepositoryPolicy{{ID: repo, Weight: 1, MaxRunners: 4, Pools: []BrokerPoolPolicy{{ID: profilePool, MaxRunners: 4}, {ID: other, MaxRunners: 4}}}},
+				Groups: []ServerGroup{{ID: group, Name: "First runners", Hosts: []string{"a"}, Repositories: []string{repo}, Pools: []string{}, Limit: budget, ProfileLimits: map[string]int64{"small": 4}}}}
+			glob, host := budget, budget
+			switch test.key {
+			case "global":
+				glob.CPU = size.CPU
+			case "physical host":
+				host.Disk = size.Disk
+			case "group":
+				policy.Groups[0].Limit.RAM = size.RAM
+			case "repository":
+				policy.Repositories[0].MaxRunners = 1
+				for i := range policy.Repositories[0].Pools {
+					policy.Repositories[0].Pools[i].MaxRunners = 1
+				}
+			case "size":
+				policy.Groups[0].ProfileLimits["small"] = 1
+			}
+			idx, err := indexGroups(policy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			shared := &sharedAdmission{groups: idx, repoLimits: map[string]int64{repo: policy.Repositories[0].MaxRunners}, poolLimits: map[string]int64{profilePool: policy.Repositories[0].Pools[0].MaxRunners}, runners: map[string]int64{}, profileRunners: map[string]map[string]int64{}, pending: map[string]PendingBirthPool{profilePool: {Host: "a", Repository: repo, SizeProfile: "small", Resources: size}, other: {Host: "a", Repository: repo, SizeProfile: "small", Resources: size}}}
+			shared.recordRunners(other, 1)
+			held := Allocations{Global: size, Hosts: map[string]Resources{"a": size}, Pools: map[string]Resources{other: size}}
+			cfg := Config{Global: glob, Hosts: map[string]Host{"a": {Budget: host, Mode: "enabled", Healthy: true}}, Pools: map[string]Pool{profilePool: {Hosts: []string{"a"}, Budget: budget}}}
+			request := DirLaneReservation{Host: "a", Pool: profilePool}
+			err = pendingBirthCapacity(request, size, cfg, held, shared)
+			if test.want == "" && err != nil || test.want != "" && (err == nil || err.Error() != test.want) {
+				t.Fatalf("capacity refusal %v, want %q", err, test.want)
+			}
+		})
+	}
+}

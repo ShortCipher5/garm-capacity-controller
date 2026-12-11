@@ -102,7 +102,7 @@ func TestHostBirthRequiresExactReleaseAndRecoversCommittedFence(t *testing.T) {
 	w.status.ControllerID = first.Controller
 	w.status.Generation = 7
 	row := func(key laneprovision.LaneKey, state string) admission.DirLaneReservation {
-		return admission.DirLaneReservation{LaneID: key.ReservationID(), RequestKey: key.AllocationID(), Host: key.Host, GroupID: key.GroupID, Controller: key.Controller, Epoch: key.Epoch, Pool: pool, State: state, RepositoryNumericID: 101, WorkflowDefinitionID: 200, WorkflowJobID: int64(key.Epoch) + 300}
+		return admission.DirLaneReservation{FrozenDiskMiB: int64(a.AllocatedBytes >> 20), LaneID: key.ReservationID(), RequestKey: key.AllocationID(), Host: key.Host, GroupID: key.GroupID, Controller: key.Controller, Epoch: key.Epoch, Pool: pool, State: state, RepositoryNumericID: 101, WorkflowDefinitionID: 200, WorkflowJobID: int64(key.Epoch) + 300}
 	}
 	w.rows[next.AllocationID()] = row(next, "reserved")
 	w.rows[first.AllocationID()] = row(first, "consumed")
@@ -124,7 +124,7 @@ func TestHostBirthRequiresExactReleaseAndRecoversCommittedFence(t *testing.T) {
 		return nil
 	}
 	effects := 0
-	p := Platform{WriterPublicKey: pub, Writer: &w, Fence: fence, RepositoryNumericID: 101, Spec: dircustody.HostGenerationSpec{Storage: dircustody.AllocateSpec{Host: a.Host, GroupID: a.GroupID, Controller: a.Controller, RepositoryID: a.RepositoryID, GARMPoolID: pool}},
+	p := Platform{WriterPublicKey: pub, Writer: &w, Fence: fence, RepositoryNumericID: 101, Spec: dircustody.HostGenerationSpec{Storage: dircustody.AllocateSpec{AllocatedBytes: a.AllocatedBytes, Host: a.Host, GroupID: a.GroupID, Controller: a.Controller, RepositoryID: a.RepositoryID, GARMPoolID: pool}},
 		Prepare: func(_ context.Context, s dircustody.HostGenerationSpec) (dircustody.AllocationResult, error) {
 			if published != original {
 				t.Fatal("prepared successor before publishing original terminal")
@@ -135,6 +135,13 @@ func TestHostBirthRequiresExactReleaseAndRecoversCommittedFence(t *testing.T) {
 			}
 			return dircustody.AllocationResult{Allocation: b}, nil
 		}}
+	undersized := w.rows[next.AllocationID()]
+	undersized.FrozenDiskMiB--
+	w.rows[next.AllocationID()] = undersized
+	if _, err := p.reservation(ctx, 7, next.AllocationID(), "reserved"); !errors.Is(err, ErrHeld) {
+		t.Fatalf("backing larger than its retained charge: %v", err)
+	}
+	w.rows[next.AllocationID()] = row(next, "reserved")
 	if _, err := p.birth(ctx, b.ID, publish); err == nil || effects != 0 {
 		t.Fatal("unreleased predecessor allowed")
 	}

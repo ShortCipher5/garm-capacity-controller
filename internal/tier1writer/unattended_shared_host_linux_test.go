@@ -109,3 +109,93 @@ func TestUnattendedSharedHostSelectsExactRepositoryAndPool(t *testing.T) {
 		t.Fatal(rows, err)
 	}
 }
+
+func TestCommissionedInactivePoolJoinsWithoutInterruptingRunningJob(t *testing.T) {
+	ctx := t.Context()
+	x := tier1writer.NewUnattendedFixture(t)
+	s := x.Server.Store()
+	act, auth, err := s.LookupTier1Activation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := func(id string) admission.Tier1WriterEnvelope {
+		return admission.Tier1WriterEnvelope{Role: admission.Tier1RoleOperator, CallerFingerprint: act.Spec.OperatorClientLeaf, Generation: auth.Generation, OperationID: strings.Repeat(id, 64)}
+	}
+	p, err := s.BrokerPolicy(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := x.Hosts[1].Spec
+	for i := range p.Repositories {
+		r := &p.Repositories[i]
+		if r.ID == target.RepositoryID {
+			r.MaxRunners = 0
+			for j := range r.Pools {
+				r.Pools[j].MaxRunners = 0
+				r.Pools[j].WarmIdle = 0
+			}
+		}
+	}
+	if _, _, err := s.ReplaceActiveBrokerPolicy(ctx, env("1"), p); err != nil {
+		t.Fatal(err)
+	}
+	ds := []unattendedDaemon{}
+	for _, h := range x.Hosts {
+		d := openUnattendedDaemon(t, x, h, t.TempDir())
+		if err := os.WriteFile(d.cfg.Hosts[0].OnboardedMarker, []byte("commissioned"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		ds = append(ds, d)
+	}
+	x.Queue(0, 91)
+	if r := ds[0].drive(t); r.Ready == nil {
+		t.Fatal(r)
+	}
+	issueQueuedLaneGrant(t, x)
+	_, finishA := x.StartJob(0, 91, "runner-original", 123)
+	before, err := s.ReadBrokerGrantState(ctx)
+	if err != nil || before.Allocated.Global.Runners != 1 {
+		t.Fatal(before.Allocated, err)
+	}
+	read, err := s.ReadFleetScopes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var change admission.FleetScopeChange
+	for _, row := range read.Scopes {
+		if row.PoolID == target.GARMPoolID {
+			if row.Status != "ready_to_enable" {
+				t.Fatal(row)
+			}
+			change = admission.FleetScopeChange{Host: row.Host, RepositoryID: row.RepositoryID, PoolID: row.PoolID, GroupID: row.GroupID, Revision: read.Revision, Review: row.Review, MaxRunners: 1, Reason: "add verified second repository to available pool capacity"}
+		}
+	}
+	seq, _, err := s.EnableCommissionedPool(ctx, env("2"), change)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := s.ReadFleetPolicyReceipt(ctx, auth.Generation, act.Spec.OperatorClientLeaf, env("2").OperationID)
+	if err != nil || receipt.AuditSequence != seq {
+		t.Fatal(receipt, err)
+	}
+	after, err := s.ReadBrokerGrantState(ctx)
+	if err != nil || before.Allocated.Global != after.Allocated.Global || x.PhysicalStarts(0) != 1 {
+		t.Fatal(after.Allocated, err)
+	}
+	x.Queue(1, 92)
+	if r := ds[1].drive(t); r.Ready != nil {
+		t.Fatal("new pool preempted the running job", r)
+	}
+	finishA(true)
+	x.Queue(1, 92)
+	ds[0].drive(t)
+	if r := ds[1].drive(t); r.Ready == nil {
+		t.Fatal("could not use newly admitted commissioned pool", r)
+	}
+	issueQueuedLaneGrant(t, x)
+	_, finishB := x.StartJob(1, 92, "runner-successor", 456)
+	finishB(true)
+	if x.PhysicalStarts(0) != 1 || x.PhysicalStarts(1) != 1 {
+		t.Fatal("wrong underlying starts")
+	}
+}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircapsule"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirfence"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
@@ -46,6 +47,7 @@ type writerGuardedDirIntakeConfig struct {
 }
 
 type writerGuardedDirConfig struct {
+	InitialCommissioning *dircommission.ReaderConfig      `json:"initial_commissioning,omitempty"`
 	GenerationContinuity *dircapsule.GenerationContinuity `json:"generation_continuity,omitempty"`
 	Provider             *writerGuardedDirProviderConfig  `json:"provider,omitempty"`
 	Fence                *writerGuardedDirFenceConfig     `json:"generation_fence,omitempty"`
@@ -210,10 +212,19 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 					}
 				}
 			}
+			var authority admission.StockProviderAuthority
+			if b, pending := active.Spec.PendingBirthScope(a.GARMPoolID); pending {
+				c := config.InitialCommissioning
+				if !config.LaneTemplateOnly || c == nil || c.Scope != b.Scope || c.ServerSPKI != b.CommissionerSPKI {
+					return errConfig
+				}
+				owner = admission.Tier1OwnerIdentityPin{Host: b.Scope.Host, DomainID: b.Scope.DomainID, PolicyDigest: b.Scope.PolicyDigest, OwnerClientLeaf: b.Scope.OwnerClientLeaf, OwnerServerLeaf: b.Scope.OwnerServerLeaf}
+				ok = true
+				authority = b.Authority
+			}
 			if !ok {
 				return errConfig
 			}
-			var authority admission.StockProviderAuthority
 			for _, scope := range active.Spec.Scopes {
 				if scope.PoolID == a.GARMPoolID {
 					authority = scope.Authority
@@ -265,6 +276,12 @@ func installGuardedDirWriter(ctx context.Context, server *tier1writer.Server, co
 				return stockidentity.Observe(ctx, stockidentity.Configuration{Endpoint: garm.Endpoint, TLS: trust,
 					Provider: scope.ProviderName, Pool: scope.PoolID, ManagedServerKeyPin: garm.ProxyServerKeyPin, ManagedControllerID: controller})
 			},
+		}
+		if config.InitialCommissioning != nil {
+			if !config.LaneTemplateOnly {
+				return errConfig
+			}
+			entry.ObserveInitialCommission = config.InitialCommissioning.Observe
 		}
 		if config.Provider != nil {
 			entry.AllowedWorkflowIDs = config.Provider.AllowedWorkflowIDs

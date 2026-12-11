@@ -25,6 +25,13 @@ func VerifyHostPin(expected string) error {
 	return err
 }
 
+// CommissioningBootID observes the commissioned protected host and its current
+// kernel boot independently of any native daemon or runner.
+func CommissioningBootID(expected string) (string, error) {
+	id, err := observeHost(expected)
+	return id.BootID, err
+}
+
 func observeHost(expected string) (hostIdentity, error) {
 	if os.Geteuid() != 0 || !hash(expected) || secure("/etc/machine-id", false) != nil {
 		return hostIdentity{}, ErrCapsule

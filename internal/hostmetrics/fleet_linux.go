@@ -133,7 +133,8 @@ func collectFleetObservations(ctx context.Context, sources map[string]fleetOSRea
 	points := make(map[string]admission.FleetObservation, len(state.Config.Hosts))
 	for host, states := range state.HostRunnerStates {
 		epoch := state.RunnerHostEpochs[host]
-		points[host] = admission.FleetObservation{RunnerObservedAt: &ledgerAt, RunnerHostEpoch: &epoch, RunnerStates: &states}
+		charged := state.Allocated.Hosts[host]
+		points[host] = admission.FleetObservation{RunnerObservedAt: &ledgerAt, RunnerHostEpoch: &epoch, RunnerStates: &states, Charged: &charged}
 	}
 	var mu sync.Mutex
 	var pending sync.WaitGroup

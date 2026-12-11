@@ -20,7 +20,24 @@ type BrokerPlanningCharge struct {
 // authoritative for grant CAS; charges are detached advisory planning input.
 // In particular, Ready proves only ledger freshness, not exclusive native access.
 func (s *SQLiteStore) ReadBrokerPlanningState(ctx context.Context) (BrokerGrantState, []BrokerPlanningCharge, error) {
-	return s.readBrokerPlanningState(ctx, nil)
+	var work []LanePlanningWork
+	state, charges, err := s.readBrokerPlanningState(ctx, &work)
+	if err != nil {
+		return BrokerGrantState{}, nil, err
+	}
+	// A pending claim cannot transfer to a grant until its exact physical
+	// owner and route have been promoted. Retain that charge in competitors'
+	// grant plans as well as in the authoritative issue transaction.
+	for _, w := range work {
+		if _, pending := state.PendingBirthPools[w.Pool]; !pending || w.charge.ID == "" {
+			continue
+		}
+		if !state.Allocated.addPoolCharge(w.Host, w.Pool, w.charge.Resources) {
+			return BrokerGrantState{}, nil, ErrDenied
+		}
+		charges = append(charges, w.charge)
+	}
+	return state, charges, nil
 }
 
 func (s *SQLiteStore) readBrokerPlanningState(ctx context.Context, lanes *[]LanePlanningWork) (BrokerGrantState, []BrokerPlanningCharge, error) {

@@ -446,6 +446,16 @@ func ObservedNativeHostBinding(host string, observation nativeidentity.Observati
 // installation receipt or operator boolean can be promoted to observation.
 func (s *SQLiteStore) EnrollNativeDomain(ctx context.Context, spec NativeDomainSpec, observation nativeidentity.Observation) (NativeDomainBinding, error) {
 	var out NativeDomainBinding
+	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		var err error
+		out, err = s.enrollNativeDomainTx(tx, spec, observation)
+		return err
+	})
+	return out, err
+}
+
+func (s *SQLiteStore) enrollNativeDomainTx(tx *sql.Tx, spec NativeDomainSpec, observation nativeidentity.Observation) (NativeDomainBinding, error) {
+	var out NativeDomainBinding
 	if !validNativeDomain(spec) || !observation.Valid() {
 		return out, ErrNativeExecution
 	}
@@ -457,7 +467,7 @@ func (s *SQLiteStore) EnrollNativeDomain(ctx context.Context, spec NativeDomainS
 	if e != nil {
 		return out, e
 	}
-	e = s.transaction(ctx, func(tx *sql.Tx) error {
+	e = func() error {
 		config, _, _, _, e := sqliteMetadata(tx)
 		if e != nil {
 			return e
@@ -511,7 +521,7 @@ func (s *SQLiteStore) EnrollNativeDomain(ctx context.Context, spec NativeDomainS
 		}
 		_, e = tx.Exec("INSERT INTO native_domain_bindings(domain_id,host,payload,payload_hash,record_sequence) VALUES(?,?,?,?,?)", spec.DomainID, spec.Host, raw, hash, seq)
 		return e
-	})
+	}()
 	if e != nil {
 		return NativeDomainBinding{}, e
 	}

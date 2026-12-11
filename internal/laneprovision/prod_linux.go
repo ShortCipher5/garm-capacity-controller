@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"slices"
@@ -60,6 +59,8 @@ type PriorLookup func(key LaneKey) (string, error)
 // The exact repository, workflow definition and queued job are bound
 // together: a job id is not a workflow definition id.
 type DemandItem struct {
+	// Persisted before the reservation RPC to preserve exact retries across upgrades.
+	BackingBytes         uint64    `json:"backing_bytes,omitempty"`
 	WaitOnly             bool      `json:"wait_only,omitempty"`
 	PlannedHost          string    `json:"planned_host,omitempty"`
 	PlanningSequence     int64     `json:"planning_sequence,omitempty"`
@@ -303,10 +304,11 @@ func (e *ProductionEffects) Reserve(ctx context.Context, key LaneKey, laneID str
 	if item.WaitOnly {
 		// Distinguish waiting jobs on the same lane epoch in the bounded
 		// observation history. This key can never authorize an allocation.
-		requestKey = tier1writer.DeterministicOperationID("lane-capacity-observation", fmt.Sprintf("%s/%d/%d", requestKey, item.RepositoryNumericID, item.WorkflowJobID))
+		requestKey = admission.DirLaneWaitKey(requestKey, item.RepositoryNumericID, item.WorkflowJobID)
 		operation = requestKey
 	}
 	res, err := e.writer.ReserveDirLane(ctx, tier1writer.GuardedDirLaneReserveRequest{
+		BackingBytes:     item.BackingBytes,
 		WaitOnly:         item.WaitOnly,
 		PlanningSequence: item.PlanningSequence, PlanUntil: item.PlanUntil,
 		MutationHeader: tier1writer.MutationHeader{
@@ -391,6 +393,7 @@ func (e *ProductionEffects) SelectDemand(ctx context.Context, key LaneKey) (Dema
 	}
 	for _, item := range queued {
 		if e.admits(key, host, item) {
+			item.BackingBytes = host.Allocation.AllocatedBytes
 			return item, nil
 		}
 	}

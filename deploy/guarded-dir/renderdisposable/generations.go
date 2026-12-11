@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirfence"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/laneprovision"
@@ -31,6 +32,7 @@ func (r *renderer) renderLaneGenerationServices() {
 	writerPath := filepath.Join(r.out, "tier1-writer-lanes.json")
 	writer := readGenerationDoc(writerPath)
 	entries := writer["guarded_dir"].([]any)
+	var birthLeaves []string
 	for i, name := range r.order {
 		h := r.hosts[name]
 		a := h.allocation
@@ -206,6 +208,28 @@ func (r *renderer) renderLaneGenerationServices() {
 		birthPath := filepath.Join(dir, "platform", "birth.json")
 		birth := readGenerationDoc(birthPath)
 		birth["writer"].(map[string]any)["public_key"] = writerKey
+		birthClient := issueLeaf(r.writerCA, "first-birth-"+name, false)
+		birthLeaf := sha256Hex(birthClient.cert.Raw)
+		birthLeaves = append(birthLeaves, birthLeaf)
+		birth["writer"].(map[string]any)["tls"] = files("platform", "birth-writer", r.writerCA, birthClient)
+		lanePath := filepath.Join(dir, "lane-provisioner.json")
+		lane := readGenerationDoc(lanePath)
+		lane["writer"].(map[string]any)["tls"] = files("provisioner", "birth-writer", r.writerCA, birthClient)
+		writeGenerationDoc(lanePath, lane)
+		if i == 0 {
+			writeGenerationDoc(filepath.Join(r.out, "lane-provisioner.json"), lane)
+		}
+
+		commissionCA := issueCA("birth-commission-" + name)
+		commissionServer := issueLeaf(commissionCA, "commission-"+name, true)
+		observer := issueLeaf(commissionCA, "commission-observer-"+name, false)
+		machine := deterministicHex32("disposable-machine-id", name)
+		scope := dircommission.Scope{Controller: a.Controller, Host: a.Host, GroupID: a.GroupID, RepositoryID: a.RepositoryID, RepositoryNumericID: h.repoNumericID, PoolID: a.GARMPoolID, DomainID: a.DomainID, PolicyDigest: a.PolicyDigest, OwnerIncarnation: a.OwnerIncarnation, OwnerScopeSHA256: a.OwnerScopeSHA256, NativeServerKey: a.NativeServerKey, OwnerClientLeaf: sha256Hex(peers["writer-client"].cert.Raw), OwnerServerLeaf: sha256Hex(peers["owner-server"].cert.Raw), BirthClientLeaf: birthLeaf, RequestKey: original.AllocationID(), HostIdentitySHA256: machine, OnboardingSHA256: birth["onboarding_sha256"].(string)}
+		birth["initial_commissioning"] = map[string]any{"listen": addr(9455), "server_tls": files("platform", "commission-server", commissionCA, commissionServer), "observer_leaf": sha256Hex(observer.cert.Raw), "host_identity_sha256": machine, "future_owner_client_leaf": scope.OwnerClientLeaf, "future_owner_server_leaf": scope.OwnerServerLeaf, "birth_client_leaf": birthLeaf}
+		reader := dircommission.ReaderConfig{Endpoint: url(9455), ServerSPKI: spkiPin(commissionServer), TLS: files("commission-observer", "read-only", commissionCA, observer), Scope: scope}
+		writerEntry["initial_commissioning"] = reader
+		writeGenerationDoc(filepath.Join(dir, "prospective-enrollment.json"), reader)
+
 		platform := birth["storage_platform"].(map[string]any)
 		platform["daemon_device_pin"] = map[string]any{"cgroup_path": "/sys/fs/cgroup/" + slice}
 		writeGenerationDoc(birthPath, birth)
@@ -246,5 +270,6 @@ func (r *renderer) renderLaneGenerationServices() {
 		writeGenerationDoc(filepath.Join(roleDir("owner"), "owner-lanes.json"), owner)
 		writeGenerationDoc(filepath.Join(roleDir("storage"), "custody-lanes.json"), custody)
 	}
+	writer["dir_lane_provisioners"] = birthLeaves
 	writeGenerationDoc(writerPath, writer)
 }

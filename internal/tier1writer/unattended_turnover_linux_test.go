@@ -35,22 +35,18 @@ func openUnattendedDaemon(t *testing.T, x *tier1writer.UnattendedFixture, h *tie
 			FreeFloorBytes: tpl.Route.FreeFloor, OnboardedMarker: marker, Allocation: spec}}}
 	numericByRepo := map[string]int64{}
 	repos := map[int64]string{}
-	flows := map[string]int64{}
 	for _, host := range x.Hosts {
 		numericByRepo[host.Spec.RepositoryID] = host.Numeric
 		repos[host.Numeric] = host.Spec.RepositoryID
-		flows[host.Spec.RepositoryID] = host.Workflow
 	}
 	cfg.AllowedRepositories[x.Group] = []int64{x.Hosts[0].Numeric, x.Hosts[1].Numeric}
 	cfg.AllowedWorkflows[x.Group] = []int64{x.Hosts[0].Workflow, x.Hosts[1].Workflow}
 	cfg.RepositoryIDs = repos
 	source := &laneprovision.GarmDemandSource{Demand: x.Demand, Select: brokerinput.SelectStockLane, Planning: h.Client, Status: h.Client, GroupID: x.Group, NumericByGarmRepo: numericByRepo,
-		Definitions: func(_ context.Context, repo string, job int64) (int64, error) {
-			if flow := flows[repo]; flow > 0 && job > 0 {
-				return flow, nil
-			}
-			return 0, fmt.Errorf("unknown fixture job")
+		Definitions: func(ctx context.Context, repo string, job int64) (int64, error) {
+			return x.QueuedWorkflowDefinitionID(ctx, repo, job, numericByRepo[repo])
 		}}
+
 	var p *laneprovision.Provisioner
 	var writer laneprovision.WriterLaneAPI = h.Client
 	if len(transport) == 1 {
@@ -119,8 +115,81 @@ func issueQueuedLaneGrant(t *testing.T, x *tier1writer.UnattendedFixture, ttl ..
 	}
 }
 
-func TestUnattendedTwoHostThreeJobTurnover(t *testing.T) {
+func TestUnattendedQueueRequiresApprovedGitHubParentRun(t *testing.T) {
 	x := tier1writer.NewUnattendedFixture(t)
+	host := x.Hosts[0]
+	d := openUnattendedDaemon(t, x, host, t.TempDir())
+	if err := os.WriteFile(d.cfg.Hosts[0].OnboardedMarker, []byte("commissioned"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	const job = 91
+	x.Queue(0, job)
+	for _, tc := range []struct {
+		name                 string
+		repository, workflow int64
+		mismatchedRepo       bool
+	}{
+		{"parent belongs to other repository", x.Hosts[1].Numeric, host.Workflow, true},
+		{"workflow commissioned on other pool", host.Numeric, x.Hosts[1].Workflow, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x.SetQueuedRunMetadata(0, job, tc.repository, tc.workflow)
+			def, err := d.source.Definitions(ctx, host.Spec.RepositoryID, job)
+			if tc.mismatchedRepo {
+				if err == nil || def != 0 {
+					t.Fatalf("accepted foreign repository %d %v", def, err)
+				}
+			} else if err != nil || def != tc.workflow {
+				t.Fatalf("expected independently returned definition %d, got %d %v", tc.workflow, def, err)
+			}
+			report, err := d.p.DriveDemand(ctx, d.cfg, d.source)
+			if (err != nil) != tc.mismatchedRepo || report.Ready != nil || host.AllocationCount() != 0 {
+				t.Fatalf("unexpected dispatch %+v, %v", report, err)
+			}
+			rows, err := x.Server.Store().ReadDirLaneReservations(ctx, x.Group)
+			if err != nil || len(rows) != 0 {
+				t.Fatalf("unauthorized run reserved capacity: %+v %v", rows, err)
+			}
+		})
+	}
+	x.SetQueuedRunMetadata(0, job, host.Numeric, host.Workflow)
+	if d.drive(t).Ready == nil || host.AllocationCount() != 1 {
+		t.Fatal("matching repository and workflow did not recover")
+	}
+}
+
+func TestUnattendedTwoHostThreeJobTurnover(t *testing.T) {
+	exerciseTwoHostThreeJobTurnover(t, tier1writer.NewUnattendedFixture(t))
+}
+
+func TestFirstCommissionedTwoHostThreeJobTurnover(t *testing.T) {
+	x := tier1writer.NewBirthUnattendedFixture(t, func(controller, group, host string) string {
+		return (laneprovision.LaneKey{Controller: controller, GroupID: group, Host: host, Epoch: 1}).AllocationID()
+	})
+	original, _, err := x.Server.Store().LookupTier1Activation(t.Context())
+	if err != nil || len(original.Spec.BirthScopes) != 2 || len(original.Spec.Owners) != 0 || len(original.Spec.Scopes) != 0 {
+		t.Fatalf("expected two commissioned hosts awaiting first allocation, owners=%d, scopes=%d, pending=%d, err=%v", len(original.Spec.Owners), len(original.Spec.Scopes), len(original.Spec.BirthScopes), err)
+	}
+	state, err := x.Server.Store().ReadBrokerGrantState(t.Context())
+	if err != nil || len(state.PoolProfiles) != 0 || len(state.Grants) != 0 {
+		t.Fatalf("unexpected native capacity before first birth: profiles=%d grants=%d err=%v", len(state.PoolProfiles), len(state.Grants), err)
+	}
+	for _, h := range x.Hosts {
+		routes, err := x.Server.Store().LiveDirLaneRoutes(t.Context(), h.Spec.Host)
+		if err != nil || len(routes) != 0 || h.AllocationCount() != 0 {
+			t.Fatalf("pre-existing host allocation on %s: routes=%d allocations=%d err=%v", h.Spec.Host, len(routes), h.AllocationCount(), err)
+		}
+	}
+	exerciseTwoHostThreeJobTurnover(t, x)
+	promoted, _, err := x.Server.Store().LookupTier1Activation(t.Context())
+	if err != nil || promoted.PayloadHash != original.PayloadHash || len(promoted.Spec.Owners) != 2 || len(promoted.Spec.Scopes) != 2 {
+		t.Fatalf("expected two promoted hosts with original activation, owners=%d scopes=%d err=%v", len(promoted.Spec.Owners), len(promoted.Spec.Scopes), err)
+	}
+}
+
+func exerciseTwoHostThreeJobTurnover(t *testing.T, x *tier1writer.UnattendedFixture) {
+	t.Helper()
 	roots := []string{t.TempDir(), t.TempDir()}
 	daemons := make([]unattendedDaemon, 2)
 	reopen := func() {
@@ -317,6 +386,34 @@ func TestConcurrentUnattendedHostsShareOneReservation(t *testing.T) {
 	}
 }
 
+func TestUnattendedUnderchargedBackingRefusedBeforeAllocation(t *testing.T) {
+	x := tier1writer.NewUnattendedFixture(t)
+	h := x.Hosts[0]
+	store := x.Server.Store()
+	profiles, err := store.CurrentBrokerPoolProfiles(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One extra aligned physical block needs an additional MiB in the frozen charge.
+	h.Spec.AllocatedBytes = (uint64(profiles[h.Spec.GARMPoolID].Resources.Disk) << 20) + 4096
+	d := openUnattendedDaemon(t, x, h, t.TempDir())
+	if err := os.WriteFile(d.cfg.Hosts[0].OnboardedMarker, []byte("commissioned"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	x.Queue(0, 91)
+	if r := d.drive(t); r.Ready != nil || h.AllocationCount() != 0 {
+		t.Fatalf("oversized backing prepared %+v", r)
+	}
+	claims, err := store.ReadDirLaneReservations(t.Context(), x.Group)
+	if err != nil || len(claims) != 0 {
+		t.Fatalf("undercharged reservation %+v %v", claims, err)
+	}
+	snap, err := store.ReadSnapshot(t.Context())
+	if err != nil || snap.FleetSummary == nil || snap.FleetSummary.Waits == nil || len(*snap.FleetSummary.Waits) != 1 || (*snap.FleetSummary.Waits)[0].Reason != "profile_disk_below_backing" {
+		t.Fatalf("missing exact sizing refusal %+v %v", snap.FleetSummary, err)
+	}
+}
+
 type loseCommittedReserve struct {
 	*tier1writer.Client
 	dropped bool
@@ -347,6 +444,10 @@ func TestUnattendedLostRankedReservationReplaysAfterQueueChanges(t *testing.T) {
 	rows, err := x.Server.Store().ReadDirLaneReservations(t.Context(), x.Group)
 	if err != nil || len(rows) != 1 || rows[0].WorkflowJobID != 91 {
 		t.Fatalf("missing original charge %+v %v", rows, err)
+	}
+	status, err := h.Client.ReadDirLaneStatus(t.Context(), tier1writer.GuardedDirLaneStatusRequest{Generation: rows[0].Generation, RequestKey: rows[0].RequestKey})
+	if err != nil || !admission.DiskChargeCoversBacking(status.FrozenDiskMiB, h.Spec.AllocatedBytes) {
+		t.Fatalf("host could not verify its frozen disk charge %+v %v", status, err)
 	}
 	x.Restart()
 	x.Queue(1, 92)

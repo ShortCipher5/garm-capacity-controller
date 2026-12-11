@@ -19,7 +19,12 @@ const osMetrics = [
   ["read", "Root block reads", "MiB/s", m => divided(m.root_read_bytes_per_second, 1024 ** 2)],
   ["write", "Root block writes", "MiB/s", m => divided(m.root_write_bytes_per_second, 1024 ** 2)],
 ];
-const runnerMetrics = runnerKeys.map(key => [key, key[0].toUpperCase() + key.slice(1), "slots", r => r[key]]);
+const runnerMetrics = [
+  ...runnerKeys.map(key => [key, key[0].toUpperCase() + key.slice(1), "slots", r => r[key]]),
+  ["reservedCPU", "Reserved CPU", "millicores", (_, row) => row.charged?.cpu_millis],
+  ["reservedRAM", "Reserved RAM", "MiB", (_, row) => row.charged?.ram_mib],
+  ["reservedDisk", "Reserved storage", "MiB", (_, row) => row.charged?.disk_mib],
+];
 
 function MetricHistory({ samples, metrics, dimension, setDimension, os, historical }) {
   const selected = metrics.find(row => row[0] === dimension);
@@ -27,7 +32,7 @@ function MetricHistory({ samples, metrics, dimension, setDimension, os, historic
   const source = os ? "Signed Linux OS observation" : "Controller ledger";
   const entries = samples.filter(row => os ? row.os : row.runner_states);
   const points = entries.flatMap(row => {
-    const amount = measure(os ? row.os : row.runner_states);
+    const amount = measure(os ? row.os : row.runner_states, row);
     return amount === undefined ? [] : [{ sampled_at: os ? osTime(row) : row.runner_observed_at, source, value: amount }];
   });
   const last = points.at(-1);
@@ -76,7 +81,7 @@ export function FleetObservationPanel({ host, readHistory }) {
   const now = new Date();
   return <details className="fleet-observation-panel" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>Whole-server and runner history</summary>
-    <p className="muted">Whole-server readings use the signed Linux observation. CPU non-idle includes I/O wait and steal. Throughput covers the matched root block device. Linux pressure reports the percentage of time at least one task stalled on the selected resource. Runner states come from recorded controller activity.</p>
+    <p className="muted">Whole-server readings use the signed Linux observation. CPU non-idle includes I/O wait and steal. Throughput covers the matched root block device. Linux pressure reports the percentage of time at least one task stalled on the selected resource. Runner states and reserved CPU, RAM and storage come from the same ledger observation.</p>
     <div className="usage-history-controls">
       <label>Observation date (UTC) <input type="date" value={day} min={new Date(now.getTime() - 7 * 86_400_000).toISOString().slice(0, 10)} max={now.toISOString().slice(0, 10)}
         onChange={event => { setDay(event.target.value); setHour(""); }} /></label>

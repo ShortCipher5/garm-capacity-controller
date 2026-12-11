@@ -11,7 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 )
 
 // ErrDirLaneCapacityHeld reports that another lane already holds the shared
@@ -27,6 +29,9 @@ var ErrDirLaneCapacityHeld = errors.New("guarded dir lane capacity held by anoth
 // enrollment or attach runs, and it transfers to the placement charge
 // without double-counting when the lane's grant is issued.
 type DirLaneReservation struct {
+	// FrozenDiskMiB comes from the recorded resource charge on an authenticated
+	// status read. The host platform verifies it before preparing storage.
+	FrozenDiskMiB        int64  `json:"frozen_disk_mib,omitempty"`
 	LaneID               string `json:"lane_id"`
 	Controller           string `json:"controller"`
 	GroupID              string `json:"group_id"`
@@ -159,9 +164,18 @@ func scanDirLaneReservation(row interface{ Scan(...any) error }) (DirLaneReserva
 
 const dirLaneReservationCols = "lane_id, controller, group_id, host, epoch, repository_numeric_id, workflow_definition_id, workflow_job_id, pool, request_key, state, generation, recorded_seq"
 
+// DiskChargeCoversBacking compares the reserved MiB with the physical bytes
+// allocated for an entire guarded backing file. Round up without overflow.
+func DiskChargeCoversBacking(diskMiB int64, backingBytes uint64) bool {
+	return diskMiB > 0 && backingBytes > 0 && uint64(diskMiB) >= 1+(backingBytes-1)/(1<<20)
+}
+
 type DirLanePlanFence struct {
-	Until    time.Time
-	WaitOnly bool
+	PendingOwnership stockidentity.Observation
+	PendingHost      dircommission.Observation
+	BackingBytes     uint64
+	Until            time.Time
+	WaitOnly         bool
 }
 
 // ReserveDirLane atomically claims the shared group slot for one lane. A
@@ -171,19 +185,33 @@ type DirLanePlanFence struct {
 // another eligible job only when its full profile fits all shared budgets.
 func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelope, in DirLaneReservation, plans ...DirLanePlanFence) (DirLaneReservation, bool, int64, error) {
 	var out DirLaneReservation
-	if env.Role != Tier1RoleOwner || !in.Valid() {
+	if (env.Role != Tier1RoleOwner && env.Role != Tier1RoleBirth) || !in.Valid() || in.FrozenDiskMiB != 0 {
 		return out, false, 0, fmt.Errorf("lane reserve invalid input (role=%s valid=%v): %w", env.Role, in.Valid(), ErrGuardedDirLifecycle)
 	}
 	env.OpKind = "reserve_guarded_dir_lane"
+	var birthExpiry time.Time
 	checkPlan := func() error {
+		if !birthExpiry.IsZero() && !s.now().Before(birthExpiry) {
+			return ErrGuardedDirLifecycle
+		}
 		if len(plans) > 0 && !plans[0].Until.IsZero() && !s.now().Before(plans[0].Until) {
 			return ErrBrokerConflict
 		}
 		return nil
 	}
 	raw, replay, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error) {
-		if !laneOwnerAuthorized(act, in.Host, env.CallerFingerprint) || in.Controller != act.Spec.ControllerID {
+		if !act.Spec.AuthorizesLanePeer(in.Host, in.Pool, env.CallerFingerprint) || in.Controller != act.Spec.ControllerID {
 			return nil, ErrGuardedDirLifecycle
+		}
+		if b, pending := act.Spec.PendingBirthScope(in.Pool); pending {
+			if env.Role != Tier1RoleBirth || !env.RequireSequence || len(plans) != 1 || plans[0].Until.IsZero() ||
+				plans[0].BackingBytes == 0 || !pendingBirthEvidence(b, in, plans[0], s.now()) {
+				return nil, ErrGuardedDirLifecycle
+			}
+			birthExpiry = plans[0].PendingHost.ObservedAt().Add(15 * time.Second)
+			if expiry := plans[0].PendingOwnership.ObservedAt().Add(15 * time.Second); expiry.Before(birthExpiry) {
+				birthExpiry = expiry
+			}
 		}
 		if err := checkPlan(); err != nil {
 			return nil, err
@@ -191,13 +219,22 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 		if err := initDirLaneReservations(tx); err != nil {
 			return nil, fmt.Errorf("lane reserve init: %w", err)
 		}
+		checkBacking := func(size Resources) error {
+			if len(plans) > 0 && plans[0].BackingBytes > 0 && !DiskChargeCoversBacking(size.Disk, plans[0].BackingBytes) {
+				return laneWaitReason("profile_disk_below_backing")
+			}
+			return nil
+		}
 		if len(plans) > 0 && plans[0].WaitOnly {
 			var size Resources
-			if err := checkDirLaneCapacity(tx, act, auth, env.CallerFingerprint, in, s.now(), &size); err != nil {
+			if err := s.checkDirLaneCapacity(tx, act, auth, env.CallerFingerprint, in, s.now(), &size); err != nil {
+				return nil, err
+			}
+			if err := checkBacking(size); err != nil {
 				return nil, err
 			}
 			var occupied bool
-			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM guarded_dir_lane_reservations WHERE host=? AND pool=? AND state IN ('reserved','consumed'))", in.Host, in.Pool).Scan(&occupied); err != nil {
+			if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM guarded_dir_lane_reservations WHERE host=? AND state IN ('reserved','consumed'))", in.Host).Scan(&occupied); err != nil {
 				return nil, err
 			}
 			if occupied {
@@ -216,7 +253,10 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 			return nil, fmt.Errorf("lane reserve scan: %w", err)
 		}
 		var size Resources
-		if err := checkDirLaneCapacity(tx, act, auth, env.CallerFingerprint, in, s.now(), &size); err != nil {
+		if err := s.checkDirLaneCapacity(tx, act, auth, env.CallerFingerprint, in, s.now(), &size); err != nil {
+			return nil, err
+		}
+		if err := checkBacking(size); err != nil {
 			return nil, err
 		}
 		seq, err := nativeAuditSequence(tx, "guarded_dir_lane_reserved", in.LaneID, s.now())
@@ -250,7 +290,7 @@ func (s *SQLiteStore) ReserveDirLane(ctx context.Context, env Tier1WriterEnvelop
 // ReleaseDirLane acknowledges the exact retirement for journal sealing. Only the
 // physical release transaction can change a consumed lane to released.
 func (s *SQLiteStore) ReleaseDirLane(ctx context.Context, env Tier1WriterEnvelope, laneID string) (bool, int64, error) {
-	if env.Role != Tier1RoleOwner || !nonZeroDigest(laneID) {
+	if (env.Role != Tier1RoleOwner && env.Role != Tier1RoleBirth) || !nonZeroDigest(laneID) {
 		return false, 0, ErrGuardedDirLifecycle
 	}
 	env.OpKind = "release_guarded_dir_lane"
@@ -259,7 +299,7 @@ func (s *SQLiteStore) ReleaseDirLane(ctx context.Context, env Tier1WriterEnvelop
 			return nil, err
 		}
 		row, err := scanDirLaneReservation(tx.QueryRow("SELECT "+dirLaneReservationCols+" FROM guarded_dir_lane_reservations WHERE lane_id=?", laneID))
-		if err != nil || row.State != "released" || !laneOwnerAuthorized(act, row.Host, env.CallerFingerprint) {
+		if err != nil || row.State != "released" || !act.Spec.AuthorizesLanePeer(row.Host, row.Pool, env.CallerFingerprint) {
 			return nil, ErrGuardedDirLifecycle
 		}
 		return json.Marshal(struct{}{})
@@ -280,8 +320,8 @@ func laneOwnerAuthorized(act Tier1ActivationRecord, host, peer string) bool {
 	return false
 }
 
-func checkDirLaneCapacity(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState, peer string, r DirLaneReservation, now time.Time, size *Resources) error {
-	if auth.GrantsPaused || auth.Status != "active" || r.Controller != act.Spec.ControllerID || !laneOwnerAuthorized(act, r.Host, peer) {
+func (s *SQLiteStore) checkDirLaneCapacity(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState, peer string, r DirLaneReservation, now time.Time, size *Resources) error {
+	if auth.GrantsPaused || auth.Status != "active" || r.Controller != act.Spec.ControllerID || !act.Spec.AuthorizesLanePeer(r.Host, r.Pool, peer) {
 		return ErrGuardedDirLifecycle
 	}
 	var scope Tier1ScopePin
@@ -292,7 +332,8 @@ func checkDirLaneCapacity(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1Write
 		}
 	}
 	config, ready, _, _, err := sqliteMetadata(tx)
-	if scope.Host == "" || err != nil || !ready || !sqliteObservationsFresh(config, now) {
+	birth, pending := act.Spec.PendingBirthScope(r.Pool)
+	if (!pending && scope.Host == "") || err != nil || !ready || !sqliteObservationsFresh(config, now) {
 		return ErrGuardedDirLifecycle
 	}
 	reserved, err := sqliteReservations(tx)
@@ -315,25 +356,37 @@ func checkDirLaneCapacity(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1Write
 	if err != nil {
 		return err
 	}
-	shared, err := readSharedAdmission(tx, policy, allocated)
-	if err != nil || !shared.matchesTier1Scope(scope) {
+	shared, err := s.readSharedAdmission(tx, policy, allocated)
+	if err != nil || shared == nil {
 		return ErrGuardedDirLifecycle
 	}
-	bindings, err := sqliteHostBindings(tx, config)
-	if err != nil {
-		return err
-	}
-	p := shared.profiles[r.Pool]
-	g := BrokerGrantSpec{Authority: scope.Authority, Host: r.Host, HostBindingSequence: bindings[r.Host].Sequence, Resources: p.Resources, Execution: p.Execution, ExpiresAt: now.Add(time.Minute)}
-	switch {
-	case !shared.permitsHost(r.Pool, r.Host, g.HostBindingSequence, config):
-		return laneWaitReason("host_eligibility")
-	case !brokerGrantPlacementFits(g, config, bindings, allocated, now):
-		return laneWaitReason("placement_budget")
-	case !shared.permitsGroup(r.Pool, r.Host, allocated, p.Resources):
-		return laneWaitReason("group_budget")
-	case !shared.permitsCharge(r.Pool, p.Resources, 1, allocated.Pools[r.Pool].Runners):
-		return laneWaitReason("repository_or_pool_limit")
+	if pending {
+		if birth.Scope.Host != r.Host || birth.Scope.GroupID != r.GroupID || shared.groups.byPool[r.Pool] != r.GroupID {
+			return ErrGuardedDirLifecycle
+		}
+		if err := pendingBirthCapacity(r, birth.Resources, config, allocated, shared); err != nil {
+			return err
+		}
+	} else {
+		if !shared.matchesTier1Scope(scope) {
+			return ErrGuardedDirLifecycle
+		}
+		bindings, err := sqliteHostBindings(tx, config)
+		if err != nil {
+			return err
+		}
+		p := shared.profiles[r.Pool]
+		g := BrokerGrantSpec{Authority: scope.Authority, Host: r.Host, HostBindingSequence: bindings[r.Host].Sequence, Resources: p.Resources, Execution: p.Execution, ExpiresAt: now.Add(time.Minute)}
+		switch {
+		case !shared.permitsHost(r.Pool, r.Host, g.HostBindingSequence, config):
+			return laneWaitReason("host_eligibility")
+		case !brokerGrantPlacementFits(g, config, bindings, allocated, now):
+			return laneWaitReason("placement_budget")
+		case !shared.permitsGroup(r.Pool, r.Host, allocated, p.Resources):
+			return laneWaitReason("group_budget")
+		case !shared.permitsCharge(r.Pool, p.Resources, 1, allocated.Pools[r.Pool].Runners):
+			return laneWaitReason("repository_or_pool_limit")
+		}
 	}
 	var duplicate bool
 	err = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM guarded_dir_lane_reservations WHERE request_key=? OR (repository_numeric_id=? AND workflow_job_id=?))", r.RequestKey, r.RepositoryNumericID, r.WorkflowJobID).Scan(&duplicate)
@@ -343,7 +396,42 @@ func checkDirLaneCapacity(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1Write
 	if duplicate {
 		return ErrDirLaneCapacityHeld
 	}
-	*size = p.Resources
+	*size = shared.accounting(r.Pool).Resources
+	return nil
+}
+
+// DirLaneWaitKey keeps refusal observations disjoint from allocation
+// identities and bound to one exact job on the commissioned lane.
+func DirLaneWaitKey(allocation string, repo, job int64) string {
+	return evidenceDigest([]byte(fmt.Sprintf("tier1-op-id/v1\x00lane-capacity-observation\x00%s/%d/%d", allocation, repo, job)))
+}
+
+func pendingBirthEvidence(b Tier1BirthScope, r DirLaneReservation, proof DirLanePlanFence, now time.Time) bool {
+	host, ownership := proof.PendingHost, proof.PendingOwnership
+	sc := b.Scope
+	key := sc.RequestKey
+	if proof.WaitOnly {
+		key = DirLaneWaitKey(sc.RequestKey, r.RepositoryNumericID, r.WorkflowJobID)
+	}
+	return r.Epoch == 1 && r.Controller == sc.Controller && r.Host == sc.Host && r.GroupID == sc.GroupID && r.Pool == sc.PoolID &&
+		r.RequestKey == key && r.RepositoryNumericID == sc.RepositoryNumericID &&
+		host.Valid() && host.Scope() == sc && host.ServerSPKI() == b.CommissionerSPKI && host.BootID() == b.BootID &&
+		freshBirth(now, host.ObservedAt()) && freshBirth(now, ownership.ObservedAt()) && b.matchesStock(ownership)
+}
+
+func pendingBirthCapacity(r DirLaneReservation, size Resources, cfg Config, a Allocations, shared *sharedAdmission) error {
+	h, hostExists := cfg.Hosts[r.Host]
+	p, poolExists := cfg.Pools[r.Pool]
+	switch {
+	case !hostExists || !poolExists || !contains(p.Hosts, r.Host) || h.Mode != "enabled" || !h.Healthy:
+		return laneWaitReason("host_eligibility")
+	case cfg.Global.Disk <= 0 || h.Budget.Disk <= 0 || p.Budget.Disk <= 0 || !fits(a.Global, size, cfg.Global) || !fits(a.Hosts[r.Host], size, h.Budget) || !fits(a.Pools[r.Pool], size, p.Budget):
+		return laneWaitReason("placement_budget")
+	case !shared.permitsGroup(r.Pool, r.Host, a, size):
+		return laneWaitReason("group_budget")
+	case !shared.permitsCharge(r.Pool, size, 1, a.Pools[r.Pool].Runners):
+		return laneWaitReason("repository_or_pool_limit")
+	}
 	return nil
 }
 
@@ -392,6 +480,12 @@ func (s *SQLiteStore) LookupDirLaneReservation(ctx context.Context, requestKey s
 			return sql.ErrNoRows
 		}
 		row, err = scanDirLaneReservation(tx.QueryRow("SELECT "+dirLaneReservationCols+" FROM guarded_dir_lane_reservations WHERE request_key=?", requestKey))
+		if err == nil && row.State == "reserved" {
+			if err := verifyDirLaneUpgrade(tx); err != nil {
+				return err
+			}
+			return tx.QueryRow("SELECT disk FROM guarded_dir_lane_resources WHERE lane_id=?", row.LaneID).Scan(&row.FrozenDiskMiB)
+		}
 		return err
 	})
 	return row, err

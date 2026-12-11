@@ -20,7 +20,7 @@ func (s *SQLiteStore) ReleasedDirLane(ctx context.Context, gen uint64, peer, all
 			return ErrGuardedDirLifecycle
 		}
 		pin, _, e := readDirGeneration(tx.QueryRowContext(ctx, "SELECT serial,allocation_sha,payload,payload_sha FROM guarded_dir_generations WHERE allocation_sha=?", allocation))
-		if e != nil || !guardedDirRouteMatches(act, pin, peer, nil) {
+		if e != nil || !guardedDirRouteMatches(act, pin, "", nil) || !act.Spec.AuthorizesLanePeer(pin.Allocation.Host, pin.Allocation.GARMPoolID, peer) {
 			return ErrGuardedDirLifecycle
 		}
 		a := pin.Allocation

@@ -23,6 +23,7 @@ const (
 )
 
 type GuardedDirLaneReserveRequest struct {
+	BackingBytes     uint64    `json:"backing_bytes,omitempty"`
 	WaitOnly         bool      `json:"wait_only,omitempty"`
 	PlanningSequence int64     `json:"planning_sequence,omitempty"`
 	PlanUntil        time.Time `json:"plan_until,omitzero"`
@@ -43,7 +44,7 @@ type GuardedDirLaneReleaseRequest struct {
 func (r GuardedDirLaneReserveRequest) writerGeneration() uint64 { return r.Generation }
 func (r GuardedDirLaneReleaseRequest) writerGeneration() uint64 { return r.Generation }
 
-func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, peer string) {
+func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, peer string, role admission.Tier1WriterRole) {
 	failed := func(code string) {
 		writeError(w, http.StatusConflict, code, "lane reserve refused; retain any existing charge")
 	}
@@ -68,10 +69,38 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 	}
 	digest, _ := CanonicalRequestDigest(r.URL.Path, in)
 	env := admission.Tier1WriterEnvelope{OperationID: in.OperationID, Generation: in.Generation,
-		Role: admission.Tier1RoleOwner, CallerFingerprint: peer, RequestDigest: digest}
+		Role: role, CallerFingerprint: peer, RequestDigest: digest}
 	env.RequireSequence = in.PlanningSequence > 0
 	env.ExpectedSequence = in.PlanningSequence
-	res, replay, seq, err := s.store.ReserveDirLane(r.Context(), env, in.Reservation, admission.DirLanePlanFence{Until: in.PlanUntil, WaitOnly: in.WaitOnly})
+	fence := admission.DirLanePlanFence{Until: in.PlanUntil, WaitOnly: in.WaitOnly, BackingBytes: in.BackingBytes}
+	if role == admission.Tier1RoleBirth {
+		act, _, err := s.store.LookupTier1Activation(r.Context())
+		a := in.Reservation
+		if err != nil || !act.Spec.AuthorizesLanePeer(a.Host, a.Pool, peer) || in.PlanningSequence == 0 {
+			failed("dir_held")
+			return
+		}
+		if b, pending := act.Spec.PendingBirthScope(a.Pool); pending {
+			_, committed, err := s.store.LookupActiveTier1Operation(r.Context(), env.OperationID, env.Generation, role, peer, "reserve_guarded_dir_lane", digest)
+			if err != nil {
+				failed("dir_held")
+				return
+			}
+			if !committed {
+				fence.PendingHost, err = template.observeBirth(r.Context(), b)
+				if err != nil {
+					failed("dir_held")
+					return
+				}
+				fence.PendingOwnership, err = template.ObservePool(r.Context(), b.Authority)
+				if err != nil {
+					failed("dir_held")
+					return
+				}
+			}
+		}
+	}
+	res, replay, seq, err := s.store.ReserveDirLane(r.Context(), env, in.Reservation, fence)
 	if err != nil {
 		if errors.Is(err, admission.ErrDirLaneUpgradeRequired) {
 			failed("legacy_lane_reconciliation_required")
@@ -94,7 +123,7 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 	})
 }
 
-func (s *Server) serveDirLaneRelease(w http.ResponseWriter, r *http.Request, peer string) {
+func (s *Server) serveDirLaneRelease(w http.ResponseWriter, r *http.Request, peer string, role admission.Tier1WriterRole) {
 	failed := func() {
 		writeError(w, http.StatusConflict, "dir_held", "lane release refused; retain any existing charge")
 	}
@@ -110,7 +139,7 @@ func (s *Server) serveDirLaneRelease(w http.ResponseWriter, r *http.Request, pee
 	}
 	digest, _ := CanonicalRequestDigest(r.URL.Path, in)
 	env := admission.Tier1WriterEnvelope{OperationID: in.OperationID, Generation: in.Generation,
-		Role: admission.Tier1RoleOwner, CallerFingerprint: peer, RequestDigest: digest}
+		Role: role, CallerFingerprint: peer, RequestDigest: digest}
 	replay, seq, err := s.store.ReleaseDirLane(r.Context(), env, in.LaneID)
 	if err != nil {
 		failed()
@@ -158,11 +187,9 @@ func (s *Server) serveDirLaneStatus(w http.ResponseWriter, r *http.Request, peer
 	act, auth, err := s.store.LookupTier1Activation(r.Context())
 	if err == nil && auth.Generation == in.Generation {
 		row, err := s.store.LookupDirLaneReservation(r.Context(), in.RequestKey)
-		for _, owner := range act.Spec.Owners {
-			if err == nil && owner.Host == row.Host && owner.OwnerClientLeaf == peer {
-				writeJSON(w, http.StatusOK, row)
-				return
-			}
+		if err == nil && act.Spec.AuthorizesLanePeer(row.Host, row.Pool, peer) {
+			writeJSON(w, http.StatusOK, row)
+			return
 		}
 	}
 	writeError(w, http.StatusConflict, "dir_held", "exact lane unavailable")

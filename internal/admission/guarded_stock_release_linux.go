@@ -220,7 +220,7 @@ func (s *SQLiteStore) ReleaseGuardedOriginalStockRunner(ctx context.Context, aut
 			return ErrStockRelease
 		}
 		if s.ActiveTier1WriterBound() {
-			shared, err := readSharedAdmission(tx, policy, Allocations{})
+			shared, err := s.readSharedAdmission(tx, policy, Allocations{})
 			if err != nil {
 				return ErrStockRelease
 			}

@@ -112,6 +112,27 @@ class UnattendedConfiguration(unittest.TestCase):
                 exclusion = role("exclusion", "exclusion-lanes.json")
                 egress = role("egress", "egress-lanes.json")
                 egress_root = roles / "egress" / "rootfs"
+                prospective = template["initial_commissioning"]
+                host_comm = b["initial_commissioning"]
+                self.assertEqual(prospective["endpoint"], "https://" + host_comm["listen"])
+                self.assertEqual(prospective["server_spki_sha256"], spki(host_comm["server_tls"]))
+                scope = prospective["scope"]
+                self.assertNotEqual(scope["owner_client_leaf"], scope["birth_client_leaf"])
+                self.assertIn(scope["birth_client_leaf"], w["dir_lane_provisioners"])
+                def leaf_hash(tls_config):
+                    der = subprocess.check_output(["openssl", "x509", "-in", tls_config["certificate"], "-outform", "DER"])
+                    return hashlib.sha256(der).hexdigest()
+                self.assertEqual(leaf_hash(c["writer"]["tls"]), scope["birth_client_leaf"])
+                self.assertEqual(leaf_hash(b["writer"]["tls"]), scope["birth_client_leaf"])
+                self.assertEqual(host_comm["observer_leaf"], leaf_hash(prospective["tls"]))
+                self.assertEqual(scope["host"], a["host"])
+                self.assertEqual(scope["pool_id"], a["garm_pool_id"])
+                self.assertEqual(scope["repository_numeric_id"], template["repository_numeric_id"])
+                self.assertEqual(scope["host_identity_sha256"], host_comm["host_identity_sha256"])
+                self.assertEqual(scope["native_server_key"], b["storage"]["native_server_key"])
+                self.assertEqual(scope["first_request_key"], fence["generation_import"]["scope"]["request_key"])
+                self.assertNotIn(host_comm["server_tls"]["key"], json.dumps(c))
+                self.assertNotIn(b["base_key_file"], json.dumps(prospective))
                 self.assertEqual(b["fence"]["server_spki_sha256"], spki(fence["server_tls"]))
                 self.assertEqual(spki(b["fence"]["tls"]), fence["promoter_spki_sha256"])
                 for role_doc, role_root in [(owner, None), (storage, None), (intake, None),

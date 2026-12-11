@@ -4,8 +4,10 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -196,5 +198,28 @@ func TestDirOwnerHoldsBundledEgressEvenWithConfiguredAuthority(t *testing.T) {
 	}
 	if err := startConfiguredDirOwner(t.Context(), cfg); !errors.Is(err, errDirOwnerEgress) {
 		t.Fatalf("installed startup did not hold before setup: %v", err)
+	}
+}
+
+func TestGenerationOwnerStartsWithUnconsumedNativeJournal(t *testing.T) {
+	parent := t.TempDir()
+	path := nativeCapsuleJournal(parent)
+	if path == parent {
+		t.Fatal("owner journal already exists at generation selection")
+	}
+	a := sampleDirOwnerConfig().Allocation
+	_, signer, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := signer.Public().(ed25519.PublicKey)
+	if _, err := nativeapi.ReadRetainedCapsuleExit(path, a, key); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fresh fenced generation refused before birth: %v", err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nativeapi.ReadRetainedCapsuleExit(path, a, key); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("owner reopened consumed journal without a positive exit: %v", err)
 	}
 }

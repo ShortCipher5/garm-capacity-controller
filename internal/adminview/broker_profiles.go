@@ -3,6 +3,7 @@ package adminview
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,13 +17,21 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 )
 
 // BrokerProfileRecipe is deployment-owned configuration, never browser input.
 // It specifies a permitted registration shape, not allocation/native authority.
+type BrokerBirthRecipe struct {
+	Host   dircommission.ReaderConfig
+	Policy nativeapi.Policy
+	Trust  *tls.Config
+}
+
 type BrokerProfileRecipe struct {
+	FirstBirth    *BrokerBirthRecipe
 	ID            string
 	TrustIdentity string // SHA256 of deployment-owned CA file, configuration CAS only.
 	Transport     stockidentity.Configuration
@@ -42,8 +51,20 @@ func (h *Handler) SetBrokerProfileRecipes(recipes []BrokerProfileRecipe) error {
 	next := map[string]BrokerProfileRecipe{}
 	pools := map[string]bool{}
 	for _, r := range recipes {
-		if !recipeID.MatchString(r.ID) || len(r.TrustIdentity) != 64 || next[r.ID].ID != "" || pools[r.Request.Authority.PoolID] || r.Transport.Pool != r.Request.Authority.PoolID || r.Transport.Provider != r.Request.Authority.ProviderName || r.Request.Execution.Name != "" || len(r.Policies) == 0 || len(r.Policies) > 1000 || stockidentity.ValidateConfiguration(r.Transport) != nil {
+		if !recipeID.MatchString(r.ID) || len(r.TrustIdentity) != 64 || next[r.ID].ID != "" || pools[r.Request.Authority.PoolID] || r.Transport.Pool != r.Request.Authority.PoolID || r.Transport.Provider != r.Request.Authority.ProviderName || r.Request.Execution.Name != "" || (len(r.Policies) == 0) != (r.FirstBirth != nil) || len(r.Policies) > 1000 || stockidentity.ValidateConfiguration(r.Transport) != nil {
 			return ErrConfiguration
+		}
+		if r.FirstBirth != nil {
+			b := *r.FirstBirth
+			sc := b.Host.Scope
+			if !h.management || h.fleetPolicyGeneration != 0 || !sc.Valid() || b.Trust == nil || !b.Policy.GuardedDir() ||
+				b.Policy.DomainID() != sc.DomainID || b.Policy.Digest() != sc.PolicyDigest || b.Policy.Host() != sc.Host || b.Policy.Controller() != sc.Controller ||
+				sc.PoolID != r.Transport.Pool || sc.Controller != r.Transport.ManagedControllerID || r.Transport.ManagedServerKeyPin == "" ||
+				b.Host.ServerSPKI == r.Transport.ManagedServerKeyPin || len(r.AllowedSizes) == 0 {
+				return ErrConfiguration
+			}
+			b.Trust = b.Trust.Clone()
+			r.FirstBirth = &b
 		}
 		if h.fleetPolicyGeneration > 0 && (r.Transport.ManagedServerKeyPin == "" || r.Transport.ManagedControllerID != r.Request.Authority.Controller || len(r.AllowedSizes) == 0) {
 			return ErrConfiguration
@@ -91,6 +112,10 @@ func brokerRecipeRevision(r BrokerProfileRecipe) string {
 		Policies                                 map[int64]string
 		AllowedSizes                             map[string]admission.Resources `json:"allowed_sizes,omitempty"`
 	}{r.ID, r.Transport.Endpoint, r.TrustIdentity, r.Transport.ManagedServerKeyPin, r.Transport.ManagedControllerID, r.Request, digests, r.AllowedSizes})
+	if b := r.FirstBirth; b != nil {
+		extra, _ := json.Marshal([]any{b.Host.Endpoint, b.Host.ServerSPKI, b.Host.Scope, b.Policy.Digest()})
+		raw = append(append(raw, 0), extra...)
+	}
 	hash := sha256.Sum256(raw)
 	return hex.EncodeToString(hash[:])
 }
@@ -133,7 +158,16 @@ func (h *Handler) serveBrokerProfiles(w http.ResponseWriter, r *http.Request) {
 			current = append(current, summarizeBrokerProfile(p))
 		}
 		sort.Slice(current, func(i, j int) bool { return current[i].Pool < current[j].Pool })
+		birthScopes, err := h.store.PreparedDirBirthScopes(r.Context())
+		if err != nil {
+			fail(503, "first-birth receipts unavailable")
+			return
+		}
 		type choice struct {
+			Purpose      string                         `json:"purpose,omitempty"`
+			Host         string                         `json:"host,omitempty"`
+			Repository   string                         `json:"repository,omitempty"`
+			Group        string                         `json:"group,omitempty"`
 			Revision     string                         `json:"revision"`
 			ID           string                         `json:"id"`
 			Pool         string                         `json:"pool"`
@@ -142,13 +176,19 @@ func (h *Handler) serveBrokerProfiles(w http.ResponseWriter, r *http.Request) {
 		choices := []choice{}
 		for id, p := range h.brokerProfiles {
 			c := choice{Revision: brokerRecipeRevision(p), ID: id, Pool: p.Request.Authority.PoolID}
-			if h.fleetPolicyGeneration > 0 {
+			if b := p.FirstBirth; b != nil {
+				c.Purpose = "prepare_first_birth"
+				c.Host = b.Host.Scope.Host
+				c.Repository = b.Host.Scope.RepositoryID
+				c.Group = b.Host.Scope.GroupID
+			}
+			if p.FirstBirth != nil || h.fleetPolicyGeneration > 0 {
 				c.AllowedSizes = p.AllowedSizes
 			}
 			choices = append(choices, c)
 		}
 		sort.Slice(choices, func(i, j int) bool { return choices[i].ID < choices[j].ID })
-		_ = json.NewEncoder(w).Encode(map[string]any{"profiles": current, "recipes": choices, "writes_enabled": (h.management || h.fleetPolicyGeneration > 0) && len(choices) > 0, "configuration_only": true})
+		_ = json.NewEncoder(w).Encode(map[string]any{"profiles": current, "birth_scopes": birthScopes, "recipes": choices, "writes_enabled": (h.management || h.fleetPolicyGeneration > 0) && len(choices) > 0, "configuration_only": true})
 	case http.MethodPost:
 		if !h.profileWriteAuthenticated(w, r) {
 			return
@@ -207,6 +247,26 @@ func (h *Handler) serveBrokerProfiles(w http.ResponseWriter, r *http.Request) {
 		request.ExpectedProfileSequence = input.Previous
 		if request.SourceIdentity == "" {
 			request.SourceIdentity = observation.SourceIdentity()
+		}
+		if b := recipe.FirstBirth; b != nil {
+			if input.Previous != 0 || recipe.AllowedSizes[input.Size] != input.Resources {
+				fail(409, "reviewed resource profile changed")
+				return
+			}
+			host, err := dircommission.Observe(ctx, b.Host.Endpoint, b.Host.ServerSPKI, b.Trust, b.Host.Scope)
+			if err != nil {
+				fail(503, "host commissioning witness unavailable")
+				return
+			}
+			receipt, err := h.store.PrepareDirBirthScope(ctx, host, observation, request, b.Policy, b.Host.Scope.BirthClientLeaf)
+			if err != nil {
+				h.audit("first-birth scope not confirmed")
+				fail(409, "first-birth scope changed or unavailable")
+				return
+			}
+			h.audit("first-birth scope prepared")
+			_ = json.NewEncoder(w).Encode(map[string]any{"birth_scope": receipt, "saved": true, "configuration_only": true})
+			return
 		}
 		profile, err := h.store.RegisterBrokerPoolProfile(ctx, request, observation, recipe.Policies)
 		if errors.Is(err, admission.ErrGroupMembership) {

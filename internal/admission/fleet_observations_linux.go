@@ -32,6 +32,7 @@ type FleetObservation struct {
 	OS                *hostinventory.OSMetrics `json:"os,omitempty"`
 	OSBindingSequence int64                    `json:"os_binding_sequence,omitempty"`
 	RunnerHostEpoch   *int64                   `json:"runner_host_epoch,omitempty"`
+	Charged           *Resources               `json:"charged,omitempty"`
 	RunnerStates      *HostRunnerStates        `json:"runner_states,omitempty"`
 	RunnerObservedAt  *time.Time               `json:"runner_observed_at,omitempty"`
 }
@@ -54,6 +55,16 @@ func (p FleetObservation) valid() bool {
 		}
 		for _, count := range []int64{r.Active, r.Idle, r.Provisioning, r.Retiring, r.Held, r.Reserved, r.Other} {
 			if count < 0 || count >= 1<<53 {
+				return false
+			}
+		}
+	}
+	if p.Charged != nil {
+		if p.RunnerStates == nil || p.RunnerHostEpoch == nil {
+			return false
+		}
+		for _, amount := range []int64{p.Charged.CPU, p.Charged.RAM, p.Charged.Disk, p.Charged.Runners} {
+			if amount < 0 || amount >= 1<<53 {
 				return false
 			}
 		}
@@ -112,7 +123,7 @@ func (p *FleetObservation) keepCurrent(binding, epoch int64, legacyRead bool) bo
 		matches = epoch == 0 || legacyRead && p.OS != nil && p.OSBindingSequence == epoch
 	}
 	if p.RunnerStates != nil && !matches {
-		p.RunnerStates, p.RunnerObservedAt, p.RunnerHostEpoch = nil, nil, nil
+		p.RunnerStates, p.RunnerObservedAt, p.RunnerHostEpoch, p.Charged = nil, nil, nil, nil
 	}
 	return p.OS != nil || p.RunnerStates != nil
 }

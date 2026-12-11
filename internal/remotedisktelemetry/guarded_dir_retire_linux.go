@@ -16,6 +16,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const guardedDirObservationTimeout = 2 * time.Second
+
 func (p GuardedDirPaths) Digest() string {
 	data, err := json.Marshal(p)
 	if err != nil {
@@ -162,13 +164,13 @@ func WithdrawGuardedDirAllocationWithFence(ctx context.Context, original nativei
 		return err
 	}
 	if file.Close() != nil || unix.Fsync(dir) != nil {
-		return ErrGuardedDirObservation
+		return fmt.Errorf("close and sync retired backing: %w", ErrGuardedDirObservation)
 	}
 	if !current() {
 		return ErrGuardedDirFenceLost
 	}
 	fd, err := unix.Openat2(dir, name, &unix.OpenHow{
-		Flags:   unix.O_PATH | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK,
+		Flags:   unix.O_PATH | unix.O_CLOEXEC | unix.O_NOFOLLOW,
 		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
 	})
 	if err == nil {
@@ -254,7 +256,7 @@ func unlinkGuardedDirBacking(dir int, name string, fd int, a nativeidentity.DirA
 		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EBUSY) {
 			return ErrGuardedDirBusy
 		}
-		return ErrGuardedDirObservation
+		return fmt.Errorf("acquire backing write lease: %w: %v", ErrGuardedDirObservation, err)
 	}
 	leaseCurrent := func() bool {
 		kind, err := unix.FcntlInt(uintptr(fd), unix.F_GETLEASE, 0)
@@ -275,7 +277,7 @@ func unlinkGuardedDirBacking(dir int, name string, fd int, a nativeidentity.DirA
 		return ErrGuardedDirFenceLost
 	}
 	if err := verifyNoSurvivingBackingReferences(defaultProcRoot, os.Getpid(), a.BackingFile); err != nil {
-		return err
+		return fmt.Errorf("verify original backing references: %w", err)
 	}
 	if !current() {
 		return ErrGuardedDirFenceLost
@@ -303,7 +305,7 @@ func VerifyGuardedDirSource(ctx context.Context, a nativeidentity.DirAllocation,
 	if ctx == nil || ctx.Err() != nil || !a.Valid() {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, guardedDirObservationTimeout)
 	defer cancel()
 	dir, err := readGuardedDirPath(paths.SourceDirectory, unix.O_RDONLY|unix.O_DIRECTORY)
 	if err != nil {
@@ -316,9 +318,11 @@ func VerifyGuardedDirSource(ctx context.Context, a nativeidentity.DirAllocation,
 // VerifyGuardedDirRoot corroborates the original CREATE root under the scoped
 // storage mount. It cannot adopt names or independently attest Incus CREATE.
 func VerifyGuardedDirRoot(ctx context.Context, paths GuardedDirPaths, relative string, preStart nativeidentity.DirPreStart) bool {
-	if !preStart.Valid() || !filepath.IsLocal(relative) || relative == "." || filepath.Clean(relative) != relative {
+	if ctx == nil || ctx.Err() != nil || !preStart.Valid() || !filepath.IsLocal(relative) || relative == "." || filepath.Clean(relative) != relative {
 		return false
 	}
+	ctx, cancel := context.WithTimeout(ctx, guardedDirObservationTimeout)
+	defer cancel()
 	inner, err := readGuardedDirPath(paths.SourceDirectory, unix.O_RDONLY|unix.O_DIRECTORY)
 	if err != nil {
 		return false
@@ -339,9 +343,11 @@ func VerifyGuardedDirRoot(ctx context.Context, paths GuardedDirPaths, relative s
 // private pool. It never searches by name or tries a different mount.
 func ObserveGuardedDirRoot(ctx context.Context, paths GuardedDirPaths, relative string, a nativeidentity.DirAllocation) (nativeidentity.DirMount, error) {
 	var zero nativeidentity.DirMount
-	if !a.Valid() || !filepath.IsLocal(relative) || relative == "." || filepath.Clean(relative) != relative {
+	if ctx == nil || ctx.Err() != nil || !a.Valid() || !filepath.IsLocal(relative) || relative == "." || filepath.Clean(relative) != relative {
 		return zero, ErrGuardedDirObservation
 	}
+	ctx, cancel := context.WithTimeout(ctx, guardedDirObservationTimeout)
+	defer cancel()
 	inner, err := readGuardedDirPath(paths.SourceDirectory, unix.O_RDONLY|unix.O_DIRECTORY)
 	if err != nil {
 		return zero, err

@@ -125,7 +125,7 @@ func (s *SQLiteStore) enrollGuardedDirGeneration(ctx context.Context, pin Guarde
 			a := pin.Allocation
 			row, err := scanDirLaneReservation(tx.QueryRow("SELECT "+dirLaneReservationCols+" FROM guarded_dir_lane_reservations WHERE request_key=?", a.RequestKey))
 			if err != nil || row.Controller != a.Controller || row.Host != a.Host || row.Pool != a.GARMPoolID || row.GroupID != a.GroupID ||
-				auth.Generation != generation || row.Generation != generation || !laneOwnerAuthorized(act, a.Host, peer) ||
+				auth.Generation != generation || row.Generation != generation || !act.Spec.AuthorizesLanePeer(a.Host, a.GARMPoolID, peer) ||
 				(row.State != "reserved" && row.State != "consumed") {
 				return ErrGuardedDirLifecycle
 			}

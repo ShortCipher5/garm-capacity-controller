@@ -23,6 +23,25 @@ func checkActivatedPolicy(tx *sql.Tx, policy BrokerPolicy, activation Tier1Activ
 	owners := map[string]string{}
 	repos := map[string]bool{}
 	hosts := map[string]map[string]bool{}
+	// Preserve the immutable prospective routes in the operating policy while
+	// their captured resources have no live owner/profile mapping.
+	for _, b := range activation.BirthScopes {
+		sc := b.Scope
+		if _, pending := activation.PendingBirthScope(sc.PoolID); !pending {
+			continue
+		}
+		if groups.byPool[sc.PoolID] != sc.GroupID || !groups.hasHost(sc.GroupID, sc.Host) {
+			return ErrDenied
+		}
+		if id := groups.subdivision[sc.PoolID]; id != "" && !slices.Contains(groups.groups[id].Hosts, sc.Host) {
+			return ErrDenied
+		}
+		owners[sc.PoolID], repos[sc.RepositoryID] = sc.RepositoryID, true
+		if hosts[sc.GroupID] == nil {
+			hosts[sc.GroupID] = map[string]bool{}
+		}
+		hosts[sc.GroupID][sc.Host] = true
+	}
 	for _, sc := range activation.Scopes {
 		p := profiles[sc.PoolID]
 		if p.Authority != sc.Authority || p.Repository != sc.RepositoryID || groups.byPool[sc.PoolID] != sc.GroupID || !groups.hasHost(sc.GroupID, sc.Host) {

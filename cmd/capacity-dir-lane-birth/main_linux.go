@@ -29,6 +29,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/lanebirth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 )
@@ -45,6 +46,7 @@ type fenceConfig struct {
 	TLS      securefiles.TLSFiles `json:"tls"`
 }
 type config struct {
+	Commissioning       *commissioningConfig      `json:"initial_commissioning,omitempty"`
 	HandoffDirectory    string                    `json:"handoff_directory"`
 	PoolScoped          bool                      `json:"pool_scoped,omitempty"`
 	Platform            dircustody.PlatformConfig `json:"storage_platform"`
@@ -78,10 +80,10 @@ func load(path string, target any) error {
 }
 
 func run(ctx context.Context, mode, path string) error {
-	if mode != "check" && mode != "serve" {
-		return errors.New("usage: capacity-dir-lane-birth check|serve CONFIG")
+	if mode != "check" && mode != "serve" && mode != "commission" {
+		return errors.New("usage: capacity-dir-lane-birth check|serve|commission CONFIG")
 	}
-	live := mode == "serve"
+	live := mode != "check"
 	if live && (os.Geteuid() != 0 || managedgarm.ValidateSupervisorFilePath(path) != nil) {
 		return lanebirth.ErrHeld
 	}
@@ -133,6 +135,19 @@ func run(ctx context.Context, mode, path string) error {
 	if hex.EncodeToString(pin[:]) != c.Storage.NativeServerKey {
 		return errors.New("host native certificate pin differs")
 	}
+	var commission *commissioner
+	if c.Commissioning != nil {
+		commission, err = makeCommissioner(c, onboard, pair, live)
+		if err != nil {
+			return err
+		}
+	}
+	if mode == "commission" {
+		if commission == nil {
+			return lanebirth.ErrHeld
+		}
+		return commission.serve(ctx)
+	}
 	wt, err := securefiles.LoadTLS(c.Writer.TLS)
 	if err != nil {
 		return err
@@ -144,6 +159,9 @@ func run(ctx context.Context, mode, path string) error {
 	writerLeaf, err := x509.ParseCertificate(wt.Certificates[0].Certificate[0])
 	if err != nil {
 		return err
+	}
+	if c.Commissioning != nil && nativeidentity.Fingerprint(writerLeaf.Raw) != c.Commissioning.BirthClientLeaf {
+		return lanebirth.ErrHeld
 	}
 	fenceLeaf, err := x509.ParseCertificate(ft.Certificates[0].Certificate[0])
 	if err != nil {
@@ -182,6 +200,10 @@ func run(ctx context.Context, mode, path string) error {
 		return lanebirth.ErrHeld
 	}
 	ready := func(ctx context.Context) error {
+		if commission != nil {
+			_, err := commission.inspect(ctx)
+			return err
+		}
 		r := dircustody.CheckHostOnboarding(ctx, onboard)
 		if !r.EligibleForSharedScaling {
 			return fmt.Errorf("host onboarding held: %v", r.MissingItems)
@@ -194,7 +216,7 @@ func run(ctx context.Context, mode, path string) error {
 
 func main() {
 	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: capacity-dir-lane-birth check|serve CONFIG")
+		fmt.Fprintln(os.Stderr, "usage: capacity-dir-lane-birth check|serve|commission CONFIG")
 		os.Exit(2)
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)

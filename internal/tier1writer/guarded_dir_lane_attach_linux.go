@@ -4,6 +4,7 @@ package tier1writer
 
 import (
 	"context"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
 	"net/http"
 	"slices"
@@ -81,17 +82,22 @@ func (s *Server) RegisterDirLaneTemplate(host string, tpl GuardedDirWriterEnroll
 	a := tpl.Route.Allocation
 	key := laneTemplateKey{host, tpl.Provider.Stock.Pool}
 	if a.Host != host || a.GARMPoolID != key.pool || a.Controller != act.Spec.ControllerID || tpl.Provider.Policy.Controller() != a.Controller ||
-		tpl.Provider.RepositoryNumericID != tpl.RepositoryNumericID || !slices.Equal(tpl.Provider.AllowedWorkflowIDs, tpl.AllowedWorkflowIDs) ||
-		!slices.ContainsFunc(act.Spec.Scopes, func(scope admission.Tier1ScopePin) bool {
-			return scope.Host == host && scope.PoolID == key.pool && scope.RepositoryID == a.RepositoryID && scope.GroupID == a.GroupID &&
-				scope.StorageBackend == nativeidentity.DirStorageBackend && scope.Authority.ProviderName == tpl.Provider.Stock.Provider
-		}) {
+		tpl.Provider.RepositoryNumericID != tpl.RepositoryNumericID || !slices.Equal(tpl.Provider.AllowedWorkflowIDs, tpl.AllowedWorkflowIDs) {
 		return ErrUnavailable
 	}
-	if !slices.ContainsFunc(act.Spec.Owners, func(o admission.Tier1OwnerIdentityPin) bool {
-		return o.Host == host && o.DomainID == tpl.Provider.Policy.DomainID() && o.PolicyDigest == tpl.Provider.Policy.Digest()
-	}) {
-		return ErrUnavailable
+	if b, pending := act.Spec.PendingBirthScope(key.pool); pending {
+		if !tpl.matchesBirthTemplate(b) || tpl.ObserveInitialCommission == nil || slices.ContainsFunc(routes, func(r admission.GuardedDirRoute) bool { return r.Allocation.GARMPoolID == key.pool }) {
+			return ErrUnavailable
+		}
+	} else {
+		if !slices.ContainsFunc(act.Spec.Scopes, func(scope admission.Tier1ScopePin) bool {
+			return scope.Host == host && scope.PoolID == key.pool && scope.RepositoryID == a.RepositoryID && scope.GroupID == a.GroupID &&
+				scope.StorageBackend == nativeidentity.DirStorageBackend && scope.Authority.ProviderName == tpl.Provider.Stock.Provider
+		}) || !slices.ContainsFunc(act.Spec.Owners, func(o admission.Tier1OwnerIdentityPin) bool {
+			return o.Host == host && o.DomainID == tpl.Provider.Policy.DomainID() && o.PolicyDigest == tpl.Provider.Policy.Digest()
+		}) {
+			return ErrUnavailable
+		}
 	}
 	if _, ok := tpl.Provider.Policy.ProtectedImage(key.pool); !ok {
 		return ErrUnavailable
@@ -127,6 +133,26 @@ func (s *Server) RegisterDirLaneTemplate(host string, tpl GuardedDirWriterEnroll
 	}
 	s.dirLaneTemplates[key] = tpl
 	return nil
+}
+
+func (tpl GuardedDirWriterEnrollment) matchesBirthTemplate(b admission.Tier1BirthScope) bool {
+	a, scope := tpl.Route.Allocation, b.Scope
+	return scope.Controller == a.Controller && scope.Host == a.Host && scope.GroupID == a.GroupID && scope.PoolID == a.GARMPoolID && scope.RepositoryID == a.RepositoryID &&
+		scope.RepositoryNumericID == tpl.RepositoryNumericID && tpl.Provider.Policy.DomainID() == scope.DomainID && tpl.Provider.Policy.Digest() == scope.PolicyDigest &&
+		tpl.Provider.Stock.Pool == scope.PoolID && tpl.Provider.Stock.Provider == b.Authority.ProviderName && tpl.Fence != nil &&
+		tpl.Rollout.AdmittedHosts[scope.Host].OnboardingConfigSHA256 == scope.OnboardingSHA256
+}
+
+func (tpl GuardedDirWriterEnrollment) observeBirth(ctx context.Context, b admission.Tier1BirthScope) (dircommission.Observation, error) {
+	if tpl.ObserveInitialCommission == nil || !tpl.matchesBirthTemplate(b) {
+		return dircommission.Observation{}, ErrUnavailable
+	}
+	o, err := tpl.ObserveInitialCommission(ctx)
+	now := time.Now()
+	if err != nil || !o.Valid() || o.Scope() != b.Scope || o.ServerSPKI() != b.CommissionerSPKI || o.BootID() != b.BootID || o.ObservedAt().After(now) || now.Sub(o.ObservedAt()) > 30*time.Second {
+		return dircommission.Observation{}, ErrUnavailable
+	}
+	return o, nil
 }
 
 type laneEnrollmentAuthority struct {
@@ -209,6 +235,41 @@ func (s *Server) enrollLane(ctx context.Context, act admission.Tier1ActivationRe
 	}
 	provider.Policy = policy
 	tpl.Provider = &provider
+	if b, pending := act.Spec.PendingBirthScope(a.GARMPoolID); pending {
+		scope := b.Scope
+		if authority.restored || authority.peer != b.BirthClientLeaf || route.PreviousAllocationSHA != "" || a.RequestKey != scope.RequestKey || a.DomainID != scope.DomainID || a.PolicyDigest != scope.PolicyDigest ||
+			a.OwnerIncarnation != scope.OwnerIncarnation || a.OwnerScopeSHA256 != scope.OwnerScopeSHA256 || a.NativeServerKey != scope.NativeServerKey || a.BootID != b.BootID ||
+			provider.Owner == nil || provider.Metadata == nil || !provider.Metadata.AuthorizesControllerPool(a.Controller, a.GARMPoolID) || res.Epoch != 1 || res.State != "reserved" || res.Generation != authority.generation || !tpl.policyPinsReady() ||
+			(a.StorageLayout == nativeidentity.DirCapsuleLayout && (!tpl.RequireContinuity || !tpl.ContinuityPin.Valid() || tpl.Continuity == nil || tpl.Intake == nil)) {
+			return tpl, ErrConflict
+		}
+		if _, err := tpl.observeBirth(ctx, b); err != nil {
+			return tpl, err
+		}
+		ownerCfg := nativeidentity.Configuration{Endpoint: tpl.OwnerEndpoint, TLS: tpl.OwnerTLS, DomainID: scope.DomainID, PolicyDigest: scope.PolicyDigest,
+			OwnerClientLeaf: scope.OwnerClientLeaf, OwnerServerLeaf: scope.OwnerServerLeaf, StorageBackend: nativeidentity.DirStorageBackend,
+			ExpectedOwnerEpoch: scope.OwnerIncarnation, ExpectedOwnerScope: scope.OwnerScopeSHA256}
+		descriptor, err := nativeidentity.ObserveEnrollment(ctx, ownerCfg, scope.NativeServerKey)
+		if err != nil {
+			return tpl, err
+		}
+		epoch, err := nativeidentity.ObserveOwnerEpoch(ctx, ownerCfg)
+		if err != nil || !route.MatchesOwnerEpoch(epoch) {
+			return tpl, ErrConflict
+		}
+		stock, err := tpl.ObservePool(ctx, b.Authority)
+		if err != nil {
+			return tpl, err
+		}
+		if err = s.store.PromoteDirBirthScope(ctx, authority.generation, authority.peer, route, descriptor, epoch, stock, provider.Policy); err != nil {
+			return tpl, err
+		}
+		var current admission.Tier1WriterAuthorityState
+		act, current, err = s.store.LookupTier1Activation(ctx)
+		if err != nil || current.Generation != authority.generation {
+			return tpl, ErrConflict
+		}
+	}
 	entry, _, err := s.validateDirWriterEntry(ctx, act, tpl, authority)
 	return entry, err
 }
@@ -278,8 +339,8 @@ func (s *Server) serveDirLaneAttach(w http.ResponseWriter, r *http.Request, peer
 		return
 	}
 	act, auth, err := s.store.LookupTier1Activation(r.Context())
-	owner, ok := in.Route.ActivatedOwner(act)
-	if err != nil || !ok || owner.OwnerClientLeaf != peer || auth.Generation != in.Generation {
+	a := in.Route.Allocation
+	if err != nil || !act.Spec.AuthorizesLanePeer(a.Host, a.GARMPoolID, peer) || auth.Generation != in.Generation {
 		failed()
 		return
 	}
@@ -313,6 +374,15 @@ func (s *Server) laneReplenishmentReady(ctx context.Context, act admission.Tier1
 		return false
 	}
 	groups := map[string]bool{}
+	for _, b := range act.Spec.BirthScopes {
+		if _, pending := act.Spec.PendingBirthScope(b.Scope.PoolID); pending {
+			tpl, ok := templates[laneTemplateKey{b.Scope.Host, b.Scope.PoolID}]
+			if !ok || !tpl.matchesBirthTemplate(b) || tpl.ObserveInitialCommission == nil {
+				return false
+			}
+			groups[b.Scope.GroupID] = true
+		}
+	}
 	for _, scope := range act.Spec.Scopes {
 		tpl, ok := templates[laneTemplateKey{scope.Host, scope.PoolID}]
 		if !ok || scope.StorageBackend != nativeidentity.DirStorageBackend || tpl.Route.Allocation.RepositoryID != scope.RepositoryID || tpl.Route.Allocation.GroupID != scope.GroupID || tpl.Fence == nil {

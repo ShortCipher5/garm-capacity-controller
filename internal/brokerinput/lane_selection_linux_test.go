@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/capacitybroker"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/laneprovision"
@@ -140,5 +141,121 @@ func TestActiveStockIdleFloorIsCappedAndWorkflowBoundPoolNeverPrewarms(t *testin
 	result := activeIdleTargets(view, obs).Policy.Repositories[0].Pools
 	if result[0].WarmIdle != 2 || result[1].WarmIdle != 0 || state.Policy.Repositories[0].Pools[1].WarmIdle != 4 {
 		t.Fatalf("effective warm policy %+v", result)
+	}
+}
+
+func TestNewLaneSelectionRespectsPhysicalHostAcrossPoolTemplates(t *testing.T) {
+	const group = "88888888-8888-4888-8888-888888888888"
+	limit := admission.Resources{CPU: 4000, RAM: 4000, Disk: 4000, Runners: 4}
+	for _, tc := range []struct {
+		name, repoB string
+		jobs        []string
+		busy        bool
+		want        int
+	}{
+		{"busy alternate", scRepoB, []string{scPoolA}, true, 1},
+		{"empty hosts", scRepoA, []string{scPoolA, scPoolA, scPoolA}, false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			pools := []scPool{{scPoolA, scRepoA, false}, {scPoolB, tc.repoB, false}, {scPoolC, scRepoA, false}}
+			stock, trust, source := scStock(t, pools, tc.jobs, nil, "linux")
+			store, _ := sizedSharedCapacityStore(t, stock, trust, pools, nil, map[string]admission.Resources{"host-a": limit, "host-b": limit}, nil)
+			if tc.busy {
+				req := sharedPlacement(scPoolB, "retained-original")
+				req.Hosts = []string{"host-a"}
+				if _, err := store.AdmitPlacement(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+				if err := store.RecordState(ctx, req.Key, "running"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			state, charges, _, err := store.ReadNewLanePlanningState(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			obs, err := source.Observe(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			view := tier1writer.PlanningStateResponse{Generation: 1, State: state, Charges: charges, LaneRoutes: map[string]tier1writer.LanePlanningRoute{
+				scPoolA: {Host: "host-a", Group: group, Workflows: []int64{21}},
+				scPoolB: {Host: "host-a", Group: group, Workflows: []int64{21}},
+				scPoolC: {Host: "host-b", Group: group, Workflows: []int64{21}},
+			}}
+			if tc.busy {
+				view.LaneWork = []admission.LanePlanningWork{{Host: "host-a", Pool: scPoolB, WorkflowJobID: 44}}
+			}
+			definitions := map[string]int64{scRepoA + ":1": 21, scRepoA + ":2": 21, scRepoA + ":3": 21}
+			plan, _, err := SelectStockLane(view, obs, definitions, time.Now().UTC())
+			if err != nil || len(plan.Assignments) != tc.want {
+				t.Fatalf("assignments %+v, want %d, err %v", plan.Assignments, tc.want, err)
+			}
+			seen := map[string]bool{"host-a": tc.busy}
+			for _, a := range plan.Assignments {
+				if seen[a.Host] {
+					t.Fatalf("selected occupied physical host %+v", plan.Assignments)
+				}
+				seen[a.Host] = true
+			}
+		})
+	}
+}
+
+func TestPendingBirthPoolsRankRealJobsWithoutGrantDomains(t *testing.T) {
+	ctx := t.Context()
+	const group = "88888888-8888-4888-8888-888888888888"
+	pools := []scPool{{scPoolA, scRepoA, false}, {scPoolB, scRepoB, false}}
+	stock, trust, source := scStock(t, pools, []string{scPoolA, scPoolB}, nil)
+	limit := admission.Resources{CPU: 4000, RAM: 4096, Disk: 16384, Runners: 2}
+	store, _ := sizedSharedCapacityStore(t, stock, trust, pools, nil, map[string]admission.Resources{"host-a": limit, "host-b": limit}, nil)
+	config, err := store.BrokerPolicy(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.Groups = []admission.ServerGroup{{ID: group, Name: "First runners", Hosts: []string{"host-a", "host-b"}, Repositories: []string{scRepoA, scRepoB}, Pools: []string{}, Limit: admission.Resources{CPU: 4000, RAM: 4096, Disk: 16384, Runners: 1}}}
+	if err := store.ReplaceBrokerPolicy(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	view := tier1writer.PlanningStateResponse{Generation: 1, LaneRoutes: map[string]tier1writer.LanePlanningRoute{}}
+	view.State, view.Charges, _, err = store.ReadNewLanePlanningState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	physical := view.State.PoolProfiles
+	bindings := view.State.HostBindings
+	view.State.PoolProfiles = map[string]admission.BrokerPoolProfile{}
+	view.State.HostBindings = map[string]admission.HostBinding{}
+	view.State.NativeDomains = nil
+	view.State.PendingBirthPools = map[string]admission.PendingBirthPool{}
+	for i, pool := range []string{scPoolA, scPoolB} {
+		p := physical[pool]
+		host := []string{"host-a", "host-b"}[i]
+		view.State.PendingBirthPools[pool] = admission.PendingBirthPool{Host: host, Repository: p.Repository, Controller: p.Authority.Controller, SourceIdentity: p.SourceIdentity, PoolFingerprint: p.PoolFingerprint, SizeProfile: p.SizeProfile, Resources: p.Resources}
+		view.LaneRoutes[pool] = tier1writer.LanePlanningRoute{Host: host, Group: group, Workflows: []int64{21}}
+	}
+	obs, err := source.Observe(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opt := capacitybroker.Options{Now: time.Now().UTC(), MaxAge: time.Minute, MaxAssignments: 8}
+	defs := map[string]int64{scRepoA + ":1": 21, scRepoB + ":2": 21}
+	plan, _, err := SelectStockLane(view, obs, defs, opt.Now)
+	if err != nil || len(plan.Assignments) != 1 || plan.Assignments[0].Pool != scPoolA {
+		t.Fatalf("first eligible lane: %+v %v", plan, err)
+	}
+	_, batch, err := enrolledCycle(view.State, view.Charges, obs, obs.SourceIdentity(), opt, time.Minute)
+	if err != nil || len(batch.Grants) != 0 {
+		t.Fatalf("unborn route produced a stock grant %+v %v", batch, err)
+	}
+	// Once A is promoted, its captured domain alone may issue. B's recipe
+	// continues to carry no host binding, domain sequence or execution grant.
+	view.State.HostBindings = bindings
+	view.State.PoolProfiles[scPoolA] = physical[scPoolA]
+	delete(view.State.PendingBirthPools, scPoolA)
+	_, batch, err = enrolledCycle(view.State, view.Charges, obs, obs.SourceIdentity(), opt, time.Minute)
+	if err != nil || len(batch.Grants) != 1 || batch.Grants[0].Authority.PoolID != scPoolA {
+		t.Fatalf("promoted grant %+v %v", batch, err)
 	}
 }

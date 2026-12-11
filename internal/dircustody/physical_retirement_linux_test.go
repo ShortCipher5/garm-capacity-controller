@@ -88,14 +88,23 @@ func TestGuardedDirPhysicalWithdrawalAfterBusyOriginalExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	original.PreStart.Root = a.SourceDirectory
-	original.PreStart.Root.Inode++
+	const runnerRoot = "runner-root"
+	if err := os.Mkdir(filepath.Join(e.Paths.SourceDirectory, runnerRoot), 0700); err != nil {
+		t.Fatal(err)
+	}
+	original.PreStart.Root, err = remotedisktelemetry.ObserveGuardedDirRoot(t.Context(), e.Paths, runnerRoot, a)
+	if err != nil {
+		t.Fatal(err)
+	}
 	e.Allocation, original.PreStart.Allocation = a, a
 	if !original.Valid() {
 		t.Fatal("physical withdrawal fixture does not match its original identity")
 	}
 	if !remotedisktelemetry.VerifyGuardedDirSource(t.Context(), a, e.Paths) {
 		t.Fatal("cannot verify the original source mount from a service lifetime context")
+	}
+	if !remotedisktelemetry.VerifyGuardedDirRoot(t.Context(), e.Paths, runnerRoot, original.PreStart) {
+		t.Fatal("cannot verify the original runner root from a service lifetime context")
 	}
 	mount, err := os.Open(e.Paths.SourceDirectory)
 	if err != nil {

@@ -221,3 +221,53 @@ func TestOnboardingExcludesCoexistenceConflictInterruptedSetupAndMissingPrereqs(
 		}
 	})
 }
+
+func TestProspectiveCommissioningRequiresHostAndSeparateSetupStatus(t *testing.T) {
+	cfg, probe, _ := makeSyntheticOnboardingFixture(t)
+	probe.PreflightReadySummary = func(string) (bool, string) { return false, "awaiting first physical allocation" }
+	result, err := runHostSetup(t.Context(), cfg, true, probe, true)
+	if err != nil || result.Report.EligibleForSharedScaling || !result.Report.BirthOnlyReady || result.State.Status != "commissioned_for_birth" {
+		t.Fatalf("standby setup: %+v %v", result, err)
+	}
+	if err := birthHostReady(t.Context(), cfg, probe); err != nil {
+		t.Fatalf("verified standby host refused: %v", err)
+	}
+	probe.CheckHostBootID = func() string { return "55555555-5555-4555-8555-555555555555" }
+	if birthHostReady(t.Context(), cfg, probe) == nil {
+		t.Fatal("stale commissioning reboot accepted")
+	}
+	probe.CheckHostBootID = func() string { return result.State.BootID }
+	probe.CheckBPFFS = func(string) bool { return false }
+	if birthHostReady(t.Context(), cfg, probe) == nil {
+		t.Fatal("missing host enforcement accepted")
+	}
+}
+
+func TestOriginalHostCommissionCannotChangePoolBootOrNativeKey(t *testing.T) {
+	path := t.TempDir()
+	dir, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	claim := InitialHostCommission{BootID: "first-boot"}
+	claim.Scope.PoolID = "first-pool"
+	claim.Scope.NativeServerKey = "original-key"
+	if err := retainHostCommission(dir, claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := retainHostCommission(dir, claim); err != nil {
+		t.Fatal("identical retry refused", err)
+	}
+	for _, mutate := range []func(*InitialHostCommission){
+		func(c *InitialHostCommission) { c.BootID = "new-boot" },
+		func(c *InitialHostCommission) { c.Scope.PoolID = "second-pool" },
+		func(c *InitialHostCommission) { c.Scope.NativeServerKey = "different-key" },
+	} {
+		other := claim
+		mutate(&other)
+		if retainHostCommission(dir, other) == nil {
+			t.Fatal("first scope was replaced", other)
+		}
+	}
+}

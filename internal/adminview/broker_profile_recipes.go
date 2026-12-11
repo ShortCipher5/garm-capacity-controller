@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
@@ -34,7 +35,11 @@ func LoadBrokerProfileRecipes(path string) ([]BrokerProfileRecipe, error) {
 		TokenFile             string                             `json:"token_file"`
 		Request               admission.BrokerPoolProfileRequest `json:"request"`
 		AllowedSizes          map[string]admission.Resources     `json:"allowed_sizes,omitempty"`
-		Domains               []struct {
+		FirstBirth            *struct {
+			Host   dircommission.ReaderConfig `json:"host"`
+			Policy nativeapi.PolicySpec       `json:"policy"`
+		} `json:"first_birth,omitempty"`
+		Domains []struct {
 			Sequence int64                `json:"sequence"`
 			Policy   nativeapi.PolicySpec `json:"policy"`
 		} `json:"domains"`
@@ -89,7 +94,7 @@ func LoadBrokerProfileRecipes(path string) ([]BrokerProfileRecipe, error) {
 			}
 		}
 		policies := map[int64]nativeapi.Policy{}
-		if len(c.Domains) == 0 || len(c.Domains) > 1000 {
+		if (len(c.Domains) == 0) != (c.FirstBirth != nil) || len(c.Domains) > 1000 {
 			return nil, ErrConfiguration
 		}
 		for _, domain := range c.Domains {
@@ -106,8 +111,34 @@ func LoadBrokerProfileRecipes(path string) ([]BrokerProfileRecipe, error) {
 			}
 			policies[domain.Sequence] = p
 		}
+		var first *BrokerBirthRecipe
+		if b := c.FirstBirth; b != nil {
+			p, err := nativeapi.NewGuardedDirPolicy(b.Policy)
+			if err != nil {
+				return nil, ErrConfiguration
+			}
+			trust, err := securefiles.LoadTLS(b.Host.TLS)
+			if err != nil {
+				return nil, ErrConfiguration
+			}
+			ca, err := securefiles.Read(b.Host.TLS.CA, 1<<20)
+			if err != nil {
+				return nil, ErrConfiguration
+			}
+			roots := x509.NewCertPool()
+			if !roots.AppendCertsFromPEM(ca) {
+				return nil, ErrConfiguration
+			}
+			trust.RootCAs = roots
+			cert, err := json.Marshal(trust.Certificates[0].Certificate)
+			if err != nil {
+				return nil, ErrConfiguration
+			}
+			trustMaterial = append(append(append(trustMaterial, 0), ca...), cert...)
+			first = &BrokerBirthRecipe{Host: b.Host, Policy: p, Trust: trust}
+		}
 		trustHash := sha256.Sum256(trustMaterial)
-		out = append(out, BrokerProfileRecipe{ID: c.ID, TrustIdentity: hex.EncodeToString(trustHash[:]), Request: c.Request, Policies: policies, AllowedSizes: c.AllowedSizes, Transport: stockidentity.Configuration{Endpoint: c.Endpoint, Token: token, Provider: c.Request.Authority.ProviderName, Pool: c.Request.Authority.PoolID, TLS: trust, ManagedServerKeyPin: c.ManagedServerKeyPin, ManagedControllerID: c.ManagedControllerID}})
+		out = append(out, BrokerProfileRecipe{ID: c.ID, FirstBirth: first, TrustIdentity: hex.EncodeToString(trustHash[:]), Request: c.Request, Policies: policies, AllowedSizes: c.AllowedSizes, Transport: stockidentity.Configuration{Endpoint: c.Endpoint, Token: token, Provider: c.Request.Authority.ProviderName, Pool: c.Request.Authority.PoolID, TLS: trust, ManagedServerKeyPin: c.ManagedServerKeyPin, ManagedControllerID: c.ManagedControllerID}})
 	}
 	if err := ValidateBrokerProfileRecipes(out); err != nil {
 		return nil, err

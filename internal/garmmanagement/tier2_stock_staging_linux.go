@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmapi"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/stockidentity"
 )
 
 var ErrTier2StockStageUnavailable = errors.New("reviewed stock staging unavailable; no repository was adopted")
@@ -283,6 +285,7 @@ func (s *ReviewedTier2StockStager) PreactivationForReceipt(ctx context.Context) 
 // VerifiedPolicyLink describes a freshly observed, exact disabled stage. It
 // carries no permission to activate the pool or write to GARM.
 type VerifiedPolicyLink struct {
+	Route                          admission.StockRouteSource
 	RepositoryID, PoolID, Provider string
 	ObservedAt                     time.Time
 }
@@ -299,5 +302,13 @@ func (s *ReviewedTier2StockStager) ReviewVerifiedPolicyLink(ctx context.Context)
 	if err != nil || proof.Pool.Enabled || proof.Pool.MinIdleRunners != 0 || proof.Pool.ProviderName != s.scope.Spec.ProviderName {
 		return VerifiedPolicyLink{}, ErrTier2StockStageUnavailable
 	}
-	return VerifiedPolicyLink{scope.RepositoryID, scope.PoolID, proof.Pool.ProviderName, proof.Pool.ObservedAt}, nil
+	p := proof.Pool
+	if p.Protocol != garmapi.StockDisabledPoolProtocol || p.TemplateID == 0 || p.TemplateID != s.scope.Spec.TemplateID || p.ShellEnabled || !p.ExtraSpecsEmpty {
+		return VerifiedPolicyLink{}, ErrTier2StockStageUnavailable
+	}
+	route := admission.StockRouteSource{Stock: proof.stockPins(), Controller: reviewer.manual.Scope.Controller,
+		Protocol: p.Protocol, TemplateID: p.TemplateID, MaxRunners: int64(p.MaxRunners),
+		PoolIdentity: (stockidentity.Facts{Pool: p.PoolID, Repository: p.RepositoryID, Provider: p.ProviderName,
+			Flavor: p.Flavor, Image: p.Image, OSType: p.OSType, OSArch: p.OSArch}).Fingerprint()}
+	return VerifiedPolicyLink{Route: route, RepositoryID: scope.RepositoryID, PoolID: scope.PoolID, Provider: p.ProviderName, ObservedAt: p.ObservedAt}, nil
 }

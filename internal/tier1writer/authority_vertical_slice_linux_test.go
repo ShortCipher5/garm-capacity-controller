@@ -112,6 +112,7 @@ func (p *writerTestPKI) mintTLS(t *testing.T, cn string, client bool) (*tls.Conf
 }
 
 type activeWriterFixture struct {
+	birthHosts                 map[string]*prospectiveHostFixture
 	dbPath, idPath, lineageID  string
 	controllerID               string
 	poolA, repoA               string
@@ -177,8 +178,13 @@ func setupActiveTier1FixtureWithBridge(t *testing.T, backend, bridge string, two
 	return setupTier1PoolSizes(t, backend, bridge, twoDir, len(thirdDir) == 1 && thirdDir[0], nil)
 }
 
-func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir bool, poolBSize *admission.Profile, sharedHost ...bool) *activeWriterFixture {
-	shared := len(sharedHost) == 1 && sharedHost[0]
+func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir bool, poolBSize *admission.Profile, layouts ...fixtureLayout) *activeWriterFixture {
+	var layout fixtureLayout
+	if len(layouts) > 0 {
+		layout = layouts[0]
+	}
+	shared := layout.shared
+	prospective := layout.firstKey != nil
 	t.Helper()
 	ctx := context.Background()
 	twoDir = backend == nativeidentity.DirStorageBackend && twoDir
@@ -199,6 +205,9 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 		repoC:        "bbbbbbb0-bbbb-4bbb-8bbb-bbbbbbbbbbbc",
 		groupID:      "88888888-8888-4888-8888-888888888888",
 		pki:          newWriterTestPKI(t),
+	}
+	if prospective {
+		f.birthHosts = map[string]*prospectiveHostFixture{"host-a": newProspectiveHostFixture(t, f.pki), "host-b": newProspectiveHostFixture(t, f.pki)}
 	}
 	var gatewayFP, allocatorFP, operatorFP string
 	f.writer1TLS, f.writer1FP = f.pki.mintTLS(t, "writer-gen1", false)
@@ -281,6 +290,10 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 	var desc nativeidentity.Descriptor
 	fixtureIncarnation, fixtureScope := strings.Repeat("7", 64), strings.Repeat("8", 64)
 	ownerSrv, ownerCliTLS, ownerAuthTLS := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h := f.birthHosts["host-a"]; h != nil && !h.running.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		if route := f.dirOwnerDispatch.Load(); route != nil && strings.HasPrefix(r.URL.Path, "/v1/native/dir/") {
 			(*route).ServeHTTP(w, r)
 			return
@@ -337,6 +350,10 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 		NativeServerName:    "tier1-host-a",
 		NativeServerVersion: policySpec.ServerVersion,
 	}
+	if h := f.birthHosts["host-a"]; h != nil {
+		desc.NativeServerKey = h.nativeSPKI
+		h.original = desc
+	}
 	f.lifecycleOwner = jobobserver.Owner{Policy: policy, Connection: nativeidentity.Configuration{
 		Endpoint: ownerSrv.URL, TLS: ownerCliTLS, DomainID: domain, PolicyDigest: policy.Digest(),
 		OwnerServerLeaf: desc.OwnerServerLeaf, OwnerClientLeaf: desc.OwnerClientLeaf,
@@ -351,15 +368,19 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 	if backend == "" {
 		ownerRead.ExpectedOwnerEpoch, ownerRead.ExpectedOwnerScope = "", ""
 	}
-	obsDesc, err := nativeidentity.Observe(ctx, ownerRead)
-	if err != nil {
-		t.Fatal(err)
+	var obsDesc nativeidentity.Observation
+	var bindings []admission.HostBinding
+	if !prospective {
+		obsDesc, err = nativeidentity.Observe(ctx, ownerRead)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hb, err := admission.ObservedNativeHostBinding("host-a", obsDesc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bindings = []admission.HostBinding{hb}
 	}
-	hb, err := admission.ObservedNativeHostBinding("host-a", obsDesc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bindings := []admission.HostBinding{hb}
 	var descB nativeidentity.Descriptor
 	var descC nativeidentity.Descriptor
 	var observedC nativeidentity.Observation
@@ -373,6 +394,10 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 		}
 		incarnation, scope := strings.Repeat("2", 64), strings.Repeat("3", 64)
 		hostB, readB, authB := testsupport.NativeTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if h := f.birthHosts["host-b"]; h != nil && !h.running.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			if route := f.dirOwnerDispatchB.Load(); route != nil && strings.HasPrefix(r.URL.Path, "/v1/native/dir/") {
 				(*route).ServeHTTP(w, r)
 				return
@@ -398,6 +423,10 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 			NativeServerKey: strings.Repeat("4", 64), NativeOrigin: nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + b.DomainID)),
 			NativeScope:      nativeidentity.Fingerprint([]byte("garm-owned-domain/v1\x00" + b.DomainID + "\x00default")),
 			NativeServerName: "tier1-host-b", NativeServerVersion: nativeidentity.DirIncusVersion}
+		if h := f.birthHosts["host-b"]; h != nil {
+			descB.NativeServerKey = h.nativeSPKI
+			h.original = descB
+		}
 		f.dirOwnerTLSB = authB.Clone()
 		f.dirOwnerTLSB.RootCAs = f.pki.roots.Clone()
 		ownerBCA, err := x509.ParseCertificate(authB.Certificates[0].Certificate[1])
@@ -408,15 +437,17 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 		f.dirOwnerB = jobobserver.Owner{Policy: policyB, Connection: nativeidentity.Configuration{Endpoint: hostB.URL, TLS: readB,
 			DomainID: b.DomainID, PolicyDigest: policyB.Digest(), OwnerClientLeaf: descB.OwnerClientLeaf, OwnerServerLeaf: descB.OwnerServerLeaf,
 			ExpectedOwnerEpoch: incarnation, ExpectedOwnerScope: scope, StorageBackend: backend}}
-		observedB, err = nativeidentity.Observe(ctx, f.dirOwnerB.Connection)
-		if err != nil {
-			t.Fatal(err)
+		if !prospective {
+			observedB, err = nativeidentity.Observe(ctx, f.dirOwnerB.Connection)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hostBindingB, err := admission.ObservedNativeHostBinding("host-b", observedB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bindings = append(bindings, hostBindingB)
 		}
-		hostBindingB, err := admission.ObservedNativeHostBinding("host-b", observedB)
-		if err != nil {
-			t.Fatal(err)
-		}
-		bindings = append(bindings, hostBindingB)
 	}
 	if threeDir {
 		c := policySpec
@@ -473,62 +504,71 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 		bindings = append(bindings, hostBindingC)
 	}
 
-	if err := store.BindHostIdentities(ctx, fence, bindings); err != nil {
-		t.Fatal(err)
-	}
-	hostBinding, err := store.LookupHostBinding(ctx, "host-a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.hostBindingSeq = hostBinding.Sequence
-	domainBinding, err := store.EnrollNativeDomain(ctx, admission.NativeDomainSpec{
-		Controller: f.controllerID, Host: "host-a", HostBindingSequence: hostBinding.Sequence,
-		DomainID: domain, PolicyDigest: policy.Digest(),
-		OwnerClientLeaf: desc.OwnerClientLeaf, OwnerServerLeaf: desc.OwnerServerLeaf,
-	}, obsDesc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	owners := []admission.Tier1OwnerIdentityPin{{Host: "host-a", DomainBindingSequence: domainBinding.Sequence,
-		DomainID: domain, PolicyDigest: policy.Digest(), OwnerClientLeaf: desc.OwnerClientLeaf, OwnerServerLeaf: desc.OwnerServerLeaf}}
+	var domainBinding admission.NativeDomainBinding
+	var owners []admission.Tier1OwnerIdentityPin
+	var domainBindingB, domainBindingC int64
 	hostObservations := []admission.HostObservation{{Host: "host-a", ObservedAt: time.Now(), Healthy: true, GarmComplete: true, IncusComplete: true, OperationsComplete: true, Bounded: true}}
-	domainBindingB := domainBinding.Sequence
-	domainBindingC := domainBinding.Sequence
-	if twoDir {
-		host, err := store.LookupHostBinding(ctx, "host-b")
+	if prospective {
+		second := hostObservations[0]
+		second.Host = "host-b"
+		hostObservations = append(hostObservations, second)
+	} else {
+		if err := store.BindHostIdentities(ctx, fence, bindings); err != nil {
+			t.Fatal(err)
+		}
+		hostBinding, err := store.LookupHostBinding(ctx, "host-a")
 		if err != nil {
 			t.Fatal(err)
 		}
-		f.dirHostBindingSeqB = host.Sequence
-		b, err := store.EnrollNativeDomain(ctx, admission.NativeDomainSpec{Controller: f.controllerID, Host: "host-b", HostBindingSequence: host.Sequence,
-			DomainID: descB.DomainID, PolicyDigest: descB.PolicyDigest, OwnerClientLeaf: descB.OwnerClientLeaf, OwnerServerLeaf: descB.OwnerServerLeaf}, observedB)
+		f.hostBindingSeq = hostBinding.Sequence
+		domainBinding, err = store.EnrollNativeDomain(ctx, admission.NativeDomainSpec{
+			Controller: f.controllerID, Host: "host-a", HostBindingSequence: hostBinding.Sequence,
+			DomainID: domain, PolicyDigest: policy.Digest(),
+			OwnerClientLeaf: desc.OwnerClientLeaf, OwnerServerLeaf: desc.OwnerServerLeaf,
+		}, obsDesc)
 		if err != nil {
 			t.Fatal(err)
 		}
-		domainBindingB = b.Sequence
-		owners = append(owners, admission.Tier1OwnerIdentityPin{Host: "host-b", DomainBindingSequence: b.Sequence, DomainID: descB.DomainID,
-			PolicyDigest: descB.PolicyDigest, OwnerClientLeaf: descB.OwnerClientLeaf, OwnerServerLeaf: descB.OwnerServerLeaf})
-		obs := hostObservations[0]
-		obs.Host = "host-b"
-		hostObservations = append(hostObservations, obs)
-	}
-	if threeDir {
-		hostCRec, err := store.LookupHostBinding(ctx, "host-c")
-		if err != nil {
-			t.Fatal(err)
+		owners = []admission.Tier1OwnerIdentityPin{{Host: "host-a", DomainBindingSequence: domainBinding.Sequence,
+			DomainID: domain, PolicyDigest: policy.Digest(), OwnerClientLeaf: desc.OwnerClientLeaf, OwnerServerLeaf: desc.OwnerServerLeaf}}
+		domainBindingB = domainBinding.Sequence
+		domainBindingC = domainBinding.Sequence
+		if twoDir {
+			host, err := store.LookupHostBinding(ctx, "host-b")
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.dirHostBindingSeqB = host.Sequence
+			b, err := store.EnrollNativeDomain(ctx, admission.NativeDomainSpec{Controller: f.controllerID, Host: "host-b", HostBindingSequence: host.Sequence,
+				DomainID: descB.DomainID, PolicyDigest: descB.PolicyDigest, OwnerClientLeaf: descB.OwnerClientLeaf, OwnerServerLeaf: descB.OwnerServerLeaf}, observedB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			domainBindingB = b.Sequence
+			owners = append(owners, admission.Tier1OwnerIdentityPin{Host: "host-b", DomainBindingSequence: b.Sequence, DomainID: descB.DomainID,
+				PolicyDigest: descB.PolicyDigest, OwnerClientLeaf: descB.OwnerClientLeaf, OwnerServerLeaf: descB.OwnerServerLeaf})
+			obs := hostObservations[0]
+			obs.Host = "host-b"
+			hostObservations = append(hostObservations, obs)
 		}
-		f.dirHostBindingSeqC = hostCRec.Sequence
-		cb, err := store.EnrollNativeDomain(ctx, admission.NativeDomainSpec{Controller: f.controllerID, Host: "host-c", HostBindingSequence: hostCRec.Sequence,
-			DomainID: descC.DomainID, PolicyDigest: descC.PolicyDigest, OwnerClientLeaf: descC.OwnerClientLeaf, OwnerServerLeaf: descC.OwnerServerLeaf}, observedC)
-		if err != nil {
-			t.Fatal(err)
+		if threeDir {
+			hostCRec, err := store.LookupHostBinding(ctx, "host-c")
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.dirHostBindingSeqC = hostCRec.Sequence
+			cb, err := store.EnrollNativeDomain(ctx, admission.NativeDomainSpec{Controller: f.controllerID, Host: "host-c", HostBindingSequence: hostCRec.Sequence,
+				DomainID: descC.DomainID, PolicyDigest: descC.PolicyDigest, OwnerClientLeaf: descC.OwnerClientLeaf, OwnerServerLeaf: descC.OwnerServerLeaf}, observedC)
+			if err != nil {
+				t.Fatal(err)
+			}
+			domainBindingC = cb.Sequence
+			owners = append(owners, admission.Tier1OwnerIdentityPin{Host: "host-c", DomainBindingSequence: cb.Sequence, DomainID: descC.DomainID,
+				PolicyDigest: descC.PolicyDigest, OwnerClientLeaf: descC.OwnerClientLeaf, OwnerServerLeaf: descC.OwnerServerLeaf})
+			obsC := hostObservations[0]
+			obsC.Host = "host-c"
+			hostObservations = append(hostObservations, obsC)
 		}
-		domainBindingC = cb.Sequence
-		owners = append(owners, admission.Tier1OwnerIdentityPin{Host: "host-c", DomainBindingSequence: cb.Sequence, DomainID: descC.DomainID,
-			PolicyDigest: descC.PolicyDigest, OwnerClientLeaf: descC.OwnerClientLeaf, OwnerServerLeaf: descC.OwnerServerLeaf})
-		obsC := hostObservations[0]
-		obsC.Host = "host-c"
-		hostObservations = append(hostObservations, obsC)
 	}
 	if err := store.CompleteReconciliation(ctx, fence, admission.InventorySnapshot{Hosts: hostObservations}); err != nil {
 		t.Fatal(err)
@@ -694,10 +734,12 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 		Controller: f.controllerID, Flavor: "small", Image: "prebuilt",
 		Fingerprint: strings.Repeat("f", 64), Profiles: []string{"runner"}, Type: "container", Arch: "amd64",
 	}
-	if _, err := store.RegisterBrokerPoolProfile(ctx, admission.BrokerPoolProfileRequest{
-		SourceIdentity: obsA.SourceIdentity(), SizeProfile: "small", Authority: f.authA, Execution: f.execImg,
-	}, obsA, map[int64]nativeapi.Policy{domainBinding.Sequence: policy}); err != nil {
-		t.Fatal(err)
+	if !prospective {
+		if _, err := store.RegisterBrokerPoolProfile(ctx, admission.BrokerPoolProfileRequest{
+			SourceIdentity: obsA.SourceIdentity(), SizeProfile: "small", Authority: f.authA, Execution: f.execImg,
+		}, obsA, map[int64]nativeapi.Policy{domainBinding.Sequence: policy}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	brokerPolicy := admission.BrokerPolicy{
 		Repositories: []admission.BrokerRepositoryPolicy{
@@ -734,10 +776,12 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 			policyB, hostB = f.dirOwnerB.Policy, "host-b"
 			brokerPolicy.Groups[0].Hosts = append(brokerPolicy.Groups[0].Hosts, hostB)
 		}
-		if _, err := store.RegisterBrokerPoolProfile(ctx, admission.BrokerPoolProfileRequest{
-			SourceIdentity: obsB.SourceIdentity(), SizeProfile: sizeName, Authority: f.authB, Execution: f.execImg,
-		}, obsB, map[int64]nativeapi.Policy{domainBindingB: policyB}); err != nil {
-			t.Fatal(err)
+		if !prospective {
+			if _, err := store.RegisterBrokerPoolProfile(ctx, admission.BrokerPoolProfileRequest{
+				SourceIdentity: obsB.SourceIdentity(), SizeProfile: sizeName, Authority: f.authB, Execution: f.execImg,
+			}, obsB, map[int64]nativeapi.Policy{domainBindingB: policyB}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		scopes = append(scopes, admission.Tier1ScopePin{GroupID: f.groupID, RepositoryID: f.repoB, PoolID: f.poolB, Host: hostB, Authority: f.authB, StorageBackend: backend})
 		if threeDir {
@@ -759,14 +803,7 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 	if err := store.ReplaceBrokerPolicy(ctx, brokerPolicy); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := admission.MigrateActiveTier1SQLite(ctx, f.dbPath, f.idPath); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := admission.ActivateTier1ActiveLedger(ctx, f.dbPath, f.idPath, admission.Tier1ActivationSpec{
+	spec := admission.Tier1ActivationSpec{
 		Version:             admission.Tier1ActiveActivationVersion,
 		LineageID:           f.lineageID,
 		WriterAuthorityID:   f.writer1FP,
@@ -777,7 +814,19 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 		Owners:              owners,
 		Scopes:              scopes,
 		QualificationID:     strings.Repeat("9", 64),
-	}); err != nil {
+	}
+	if prospective {
+		f.commissionFirstScopes(t, store, &spec, layout)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := admission.MigrateActiveTier1SQLite(ctx, f.dbPath, f.idPath); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := admission.ActivateTier1ActiveLedger(ctx, f.dbPath, f.idPath, spec); err != nil {
 		t.Fatal(err)
 	}
 	f.attachStock = func(t *testing.T, srv *Server) {

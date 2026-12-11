@@ -106,7 +106,7 @@ func (s *SQLiteStore) observeSharedGroupCapDenialReadOnly(ctx context.Context, c
 		if err != nil {
 			return err
 		}
-		shared, err := readSharedAdmission(tx, policy, allocated)
+		shared, err := s.readSharedAdmission(tx, policy, allocated)
 		if err != nil || shared == nil {
 			return err
 		}

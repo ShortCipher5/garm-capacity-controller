@@ -21,7 +21,7 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 )
 
-const usage = "capacity-dir-onboard check|setup [--apply] CONFIG"
+const usage = "capacity-dir-onboard check|setup|setup-birth [--apply] CONFIG"
 
 func load(path string, dst *dircustody.OnboardingConfig) error {
 	if managedgarm.ValidateSupervisorFilePath(path) != nil {
@@ -51,7 +51,7 @@ func parseArgs(args []string) (sub string, apply bool, configPath string, ok boo
 			return "", false, "", false
 		}
 		return sub, false, args[1], true
-	case "setup":
+	case "setup", "setup-birth":
 		if len(args) == 2 {
 			return sub, false, args[1], true
 		}
@@ -86,7 +86,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		}
 		return nil
 	}
-	res, err := dircustody.RunRepeatableSetup(ctx, cfg, apply)
+	setup := dircustody.RunRepeatableSetup
+	if sub == "setup-birth" {
+		setup = dircustody.RunBirthOnlySetup
+	}
+	res, err := setup(ctx, cfg, apply)
 	_ = enc.Encode(res)
 	return err
 }

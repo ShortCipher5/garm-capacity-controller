@@ -22,6 +22,7 @@ const (
 	Tier1RoleGateway   Tier1WriterRole = "gateway"
 	Tier1RoleAllocator Tier1WriterRole = "allocator"
 	Tier1RoleOwner     Tier1WriterRole = "owner"
+	Tier1RoleBirth     Tier1WriterRole = "birth"
 	Tier1RoleOperator  Tier1WriterRole = "operator"
 )
 
@@ -87,6 +88,13 @@ func tier1RoleAuthorized(act Tier1ActivationRecord, role Tier1WriterRole, caller
 		return callerFP == act.Spec.AllocatorClientLeaf
 	case Tier1RoleOperator:
 		return callerFP == act.Spec.OperatorClientLeaf
+	case Tier1RoleBirth:
+		for _, b := range act.Spec.BirthScopes {
+			if b.BirthClientLeaf == callerFP {
+				return true
+			}
+		}
+		return false
 	case Tier1RoleOwner:
 		for _, owner := range act.Spec.Owners {
 			if owner.OwnerClientLeaf == callerFP {
@@ -106,6 +114,11 @@ func validateWriterEnvelope(env Tier1WriterEnvelope) error {
 		return ErrTier1WriterAuthority
 	}
 	switch env.Role {
+	case Tier1RoleBirth:
+		if env.OpKind != "reserve_guarded_dir_lane" && env.OpKind != "release_guarded_dir_lane" {
+			return ErrTier1WriterAuthority
+		}
+		return nil
 	case Tier1RoleGateway, Tier1RoleAllocator, Tier1RoleOwner, Tier1RoleOperator:
 		return nil
 	default:
@@ -140,13 +153,23 @@ func (s *SQLiteStore) ExecuteActiveTier1Mutation(
 			return ErrTier1WriterAuthority
 		}
 
+		// Birth credentials have a separate immutable operation namespace. The
+		// original v33 role constraints and native operation receipts stay intact.
+		ledger := "tier1_writer_operations"
+		if env.Role == Tier1RoleBirth {
+			if _, err := birthLaneOperations.check(tx, true); err != nil {
+				return err
+			}
+			ledger = birthLaneOperations.table
+		}
+
 		// Inspect durable operation ledger FIRST for exact replay or conflict.
 		var prevGen uint64
 		var prevRole, prevCaller, prevKind, prevDigest, prevState, prevResp, prevRespHash string
 		var prevAudit sql.NullInt64
 		scanErr := tx.QueryRow(
 			`SELECT generation,role,caller_fingerprint,op_kind,request_digest,state,response_json,response_hash,audit_sequence
- FROM tier1_writer_operations WHERE operation_id=?`,
+ FROM `+ledger+` WHERE operation_id=?`,
 			env.OperationID,
 		).Scan(&prevGen, &prevRole, &prevCaller, &prevKind, &prevDigest, &prevState, &prevResp, &prevRespHash, &prevAudit)
 		if scanErr == nil {
@@ -212,7 +235,7 @@ func (s *SQLiteStore) ExecuteActiveTier1Mutation(
 		}
 		nowStr := s.now().UTC().Format(time.RFC3339Nano)
 		if _, err := tx.Exec(
-			`INSERT INTO tier1_writer_operations(
+			`INSERT INTO `+ledger+`(
  operation_id,generation,role,caller_fingerprint,op_kind,request_digest,
  expected_sequence,state,response_json,response_hash,audit_sequence,created_at,completed_at
 ) VALUES(?,?,?,?,?,?,?,'committed',?,?,?,?,?)`,
@@ -274,11 +297,19 @@ func (s *SQLiteStore) LookupActiveTier1Operation(
 		if !tier1RoleAuthorized(act, role, callerFingerprint) {
 			return ErrTier1WriterAuthority
 		}
+		ledger := "tier1_writer_operations"
+		if role == Tier1RoleBirth {
+			ok, err := birthLaneOperations.check(tx, false)
+			if !ok || err != nil {
+				return err
+			}
+			ledger = birthLaneOperations.table
+		}
 		var prevGen uint64
 		var prevRole, prevCaller, prevKind, prevDigest, prevState, prevResp, prevRespHash string
 		scanErr := tx.QueryRow(
 			`SELECT generation,role,caller_fingerprint,op_kind,request_digest,state,response_json,response_hash
- FROM tier1_writer_operations WHERE operation_id=?`,
+ FROM `+ledger+` WHERE operation_id=?`,
 			operationID,
 		).Scan(&prevGen, &prevRole, &prevCaller, &prevKind, &prevDigest, &prevState, &prevResp, &prevRespHash)
 		if errors.Is(scanErr, sql.ErrNoRows) {

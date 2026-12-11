@@ -13,6 +13,8 @@ export function validateFleetHistory(points) {
       point.os.observed_unix_ms > Date.parse(point.sampled_at) + 2000 || point.os.observed_unix_ms < Date.parse(point.sampled_at) - 60_000 ||
       osKeys.some(key => point.os[key] !== undefined && !metricInteger(point.os[key])) || point.os.cpu_nonidle_bp > 10000 || point.os.io_some_avg10_bp > 10000 || point.os.memory_some_avg10_bp > 10000 ||
       point.os.available_ram_kib > point.os.ram_kib || point.os.available_root_kib > point.os.root_kib)) ||
+    (point.charged !== undefined && (!point.runner_states || !object(point.charged) ||
+      ["cpu_millis", "ram_mib", "disk_mib", "runners"].some(key => !metricInteger(point.charged[key])))) ||
     (point.runner_states !== undefined && (!object(point.runner_states) || runnerKeys.some(key => !metricInteger(point.runner_states[key])) ||
       !instant(point.runner_observed_at) || Date.parse(point.runner_observed_at) > Date.parse(point.sampled_at))))) {
     throw new Error("Server history returned an unsupported observation.");

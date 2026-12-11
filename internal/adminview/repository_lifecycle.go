@@ -37,13 +37,14 @@ func (h *Handler) SetRepositoryRemovalBackend(backend RepositoryRemovalBackend) 
 // with explicit capability boundaries for controller unlink vs upstream GARM
 // registration removal.
 type repositoryPolicyRequest struct {
-	Revision        int64  `json:"revision"`
-	DormantRevision int64  `json:"dormant_revision,omitempty"`
-	RepositoryID    string `json:"repository_id"`
-	PoolID          string `json:"pool_id"`
-	HostID          string `json:"host_id,omitempty"`
-	Reason          string `json:"reason"`
-	StageOnly       bool   `json:"stage_only,omitempty"`
+	NewRouteReviewSHA256 string `json:"new_route_review_sha256,omitempty"`
+	Revision             int64  `json:"revision"`
+	DormantRevision      int64  `json:"dormant_revision,omitempty"`
+	RepositoryID         string `json:"repository_id"`
+	PoolID               string `json:"pool_id"`
+	HostID               string `json:"host_id,omitempty"`
+	Reason               string `json:"reason"`
+	StageOnly            bool   `json:"stage_only,omitempty"`
 }
 
 type RepositoryLifecycleView struct {

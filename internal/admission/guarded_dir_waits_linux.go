@@ -43,7 +43,7 @@ func (s *SQLiteStore) observeDirLaneWait(ctx context.Context, env Tier1WriterEnv
 	// An observation failure must not change the original authoritative refusal.
 	_ = s.observationTransaction(ctx, func(tx *sql.Tx) error {
 		act, auth, err := s.loadActiveTier1ActivationAndAuthorityTx(tx, true)
-		if err != nil || auth.Generation != env.Generation || !laneOwnerAuthorized(act, in.Host, env.CallerFingerprint) {
+		if err != nil || auth.Generation != env.Generation || !act.Spec.AuthorizesLanePeer(in.Host, in.Pool, env.CallerFingerprint) {
 			return ErrGuardedDirLifecycle
 		}
 		if _, err := laneWaitCatalog.check(tx, true); err != nil {

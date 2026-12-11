@@ -298,7 +298,18 @@ func (h *turnoverHistorySource) observe(t *testing.T, store *admission.SQLiteSto
 	}
 	end := time.Now().UTC()
 	h.mu.Lock()
-	h.jobs = append(h.jobs, turnoverHistoryJob{params: p, begin: begin, end: end})
+	row := turnoverHistoryJob{params: p, begin: begin, end: end}
+	if i := h.jobIndex(p.RepositoryGarmID, p.JobID); i >= 0 {
+		original := h.jobs[i]
+		if !original.end.IsZero() || original.params.GitHubID != p.GitHubID || original.params.RunID != p.RunID || original.params.Attempt != p.Attempt || original.params.WorkflowID != p.WorkflowID {
+			h.mu.Unlock()
+			t.Fatalf("completed job differs from queued parent: queued %+v completed %+v", original.params, p)
+		}
+		row.labels = original.labels
+		h.jobs[i] = row
+	} else {
+		h.jobs = append(h.jobs, row)
+	}
 	h.mu.Unlock()
 	s, repo := h.exact, demandrepair.Repository{GarmID: p.RepositoryGarmID, Host: "github.example", Owner: p.Owner, Name: p.Name}
 	target, err := store.ReadGuardedDirJobTarget(t.Context(), pin, generation)

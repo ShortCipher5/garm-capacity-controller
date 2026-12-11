@@ -21,15 +21,29 @@ func SelectStockLane(view tier1writer.PlanningStateResponse, obs garmapi.DemandO
 	if err != nil {
 		return capacitybroker.JobPlan{}, time.Time{}, err
 	}
-	occupied := map[string]bool{}
+	occupiedHosts := map[string]bool{}
 	claimed := map[string]bool{}
 	for _, hold := range view.LaneWork {
-		occupied[hold.Pool] = true
-		claimed[state.PoolProfiles[hold.Pool].Repository+":"+strconv.FormatInt(hold.WorkflowJobID, 10)] = true
+		occupiedHosts[hold.Host] = true
+		claimed[snap.Pools[hold.Pool].Repository+":"+strconv.FormatInt(hold.WorkflowJobID, 10)] = true
+	}
+	// All pool templates on a physical host share one live lane. Apply the
+	// limit only to this new-lane plan; ordinary grant and group budgets
+	// still count every retained runner on each host.
+	for name, host := range snap.Hosts {
+		if occupiedHosts[name] {
+			host.AcceptNew = false
+		} else if charged := state.Allocated.Hosts[name].Runners; charged < host.Budget[3] {
+			host.Budget[3] = charged + 1
+		}
+		snap.Hosts[name] = host
 	}
 	for pool, p := range snap.Pools {
 		route, ok := view.LaneRoutes[pool]
-		if ok && !occupied[pool] && slices.Contains(p.Hosts, route.Host) {
+		if birth, pending := state.PendingBirthPools[pool]; pending && birth.Host == route.Host {
+			p.Hosts = []string{birth.Host}
+		}
+		if ok && slices.Contains(p.Hosts, route.Host) {
 			p.Hosts = []string{route.Host}
 		} else {
 			p.Hosts = nil

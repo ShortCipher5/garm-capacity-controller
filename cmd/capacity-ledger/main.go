@@ -23,6 +23,7 @@ const usage = `Usage:
   capacity-ledger assess-dir-headroom --source EXISTING_OFFLINE_LEDGER --config PRIVATE_DIR_JSON [--witness SIGNED_HEADROOM]
   capacity-ledger assess-recovery --source EXISTING_LEDGER [--after REQUEST_KEY] [--limit 100]
   capacity-ledger refresh-overhead --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_OWNERS_JSON
+  capacity-ledger prepare-dir-birth-scope --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_BIRTH_REGISTRATION_JSON
   capacity-ledger register-pool-profile --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_REGISTRATION_JSON
   capacity-ledger enroll-native --source EXISTING_LEDGER --identity-file PRIVATE_IDENTITY --config PRIVATE_OWNERS_JSON [--bind-initial-hosts]
   capacity-ledger prepare-tier1-journal --source EXISTING_OFFLINE_LEDGER
@@ -60,6 +61,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	if len(args) > 0 && args[0] == "enroll-native" {
 		return enrollNative(ctx, args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "prepare-dir-birth-scope" {
+		return prepareDirBirthScope(ctx, args[1:], stdout, stderr)
 	}
 	if len(args) > 0 && args[0] == "register-pool-profile" {
 		return registerProfile(ctx, args[1:], stdout, stderr)

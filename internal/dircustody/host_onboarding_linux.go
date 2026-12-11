@@ -103,6 +103,7 @@ type OnboardingCheck struct {
 type OnboardingReport struct {
 	Host                     string                           `json:"host"`
 	HostMode                 string                           `json:"host_mode"`
+	BirthOnlyReady           bool                             `json:"birth_only_ready,omitempty"`
 	EligibleForSharedScaling bool                             `json:"eligible_for_shared_scaling"`
 	CoexistenceStatus        string                           `json:"coexistence_status"`
 	DedicatedHostRecommended bool                             `json:"dedicated_host_recommended,omitempty"`
@@ -566,6 +567,15 @@ func RunRepeatableSetup(ctx context.Context, cfg OnboardingConfig, apply bool) (
 }
 
 func runRepeatableSetup(ctx context.Context, cfg OnboardingConfig, apply bool, probe OnboardingProbe) (SetupResult, error) {
+	return runHostSetup(ctx, cfg, apply, probe, false)
+}
+
+// RunBirthOnlySetup performs reviewed physical host setup without claiming a
+// fenced allocation, custody receipt, or runnable native owner already exists.
+func RunBirthOnlySetup(ctx context.Context, cfg OnboardingConfig, apply bool) (SetupResult, error) {
+	return runHostSetup(ctx, cfg, apply, defaultOnboardingProbe(), true)
+}
+func runHostSetup(ctx context.Context, cfg OnboardingConfig, apply bool, probe OnboardingProbe, birthOnly bool) (SetupResult, error) {
 	out := SetupResult{DryRun: !apply}
 	if ctx == nil || ctx.Err() != nil || cfg.Host == "" || cfg.SetupStateFile == "" ||
 		(cfg.HostMode != HostModeCoexistenceScoped && cfg.HostMode != HostModeDedicated) {
@@ -698,7 +708,7 @@ func runRepeatableSetup(ctx context.Context, cfg OnboardingConfig, apply bool, p
 	checkCfg.RequireCleanSetupRecord = false
 	checkCfg.SetupStateFile = ""
 	preReport := checkHostOnboarding(ctx, checkCfg, probe)
-	if !preReport.EligibleForSharedScaling {
+	if !preReport.EligibleForSharedScaling && !(birthOnly && eligibleForHostBirth(preReport)) {
 		state.Status = "failed"
 		state.FailureReason = "missing_prerequisites:" + strings.Join(preReport.MissingItems, ",")
 		_ = writeState(state)
@@ -710,7 +720,12 @@ func runRepeatableSetup(ctx context.Context, cfg OnboardingConfig, apply bool, p
 	now := time.Now().UTC()
 	state.Status = "completed"
 	state.CompletedAt = &now
-	state.CompletedSteps = append(state.CompletedSteps, "all_onboarding_checks_passed")
+	if birthOnly {
+		state.Status = "commissioned_for_birth"
+		state.CompletedSteps = append(state.CompletedSteps, "non_runnable_host_prerequisites_verified")
+	} else {
+		state.CompletedSteps = append(state.CompletedSteps, "all_onboarding_checks_passed")
+	}
 	if err := writeState(state); err != nil {
 		out.Rejected = "setup_state_commit_failed"
 		return out, ErrHeld
@@ -718,8 +733,9 @@ func runRepeatableSetup(ctx context.Context, cfg OnboardingConfig, apply bool, p
 	out.Applied = true
 	out.State = state
 	out.Report = checkHostOnboarding(ctx, cfg, probe)
-	if !out.Report.EligibleForSharedScaling {
+	if !out.Report.EligibleForSharedScaling && !(birthOnly && birthHostReady(ctx, cfg, probe) == nil) {
 		return out, ErrHeld
 	}
+	out.Report.BirthOnlyReady = birthOnly && birthHostReady(ctx, cfg, probe) == nil
 	return out, nil
 }

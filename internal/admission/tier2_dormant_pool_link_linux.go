@@ -82,13 +82,19 @@ func tier2LinkDigest(v string) bool {
 }
 
 func validTier2LinkRequest(in Tier2DormantPoolLinkRequest) bool {
-	e, p := in.Enrollment, in.Stock
+	e := in.Enrollment
 	if !ValidOnboardingRequestID(in.RequestID) || !validAdminText(in.Actor, 128) || strings.TrimSpace(in.Actor) != in.Actor ||
 		!routeUUID(in.GroupID) || in.GroupPolicyRevision < 0 ||
 		!tier2LinkDigest(e.ID) || !validHostID(e.HostID) || !ValidOnboardingRequestID(e.ReviewID) ||
 		!tier2LinkDigest(e.ReviewRevision) || !ValidOnboardingProfileID(e.ConnectionID) || e.ConnectionRevision <= 0 ||
-		!tier2LinkDigest(e.OriginSHA256) || !tier2LinkDigest(e.ScopeSHA256) || !tier2LinkDigest(e.DaemonSPKISHA256) ||
-		!routeUUID(p.RegistrationID) || !routeUUID(p.StageID) || !routeUUID(p.RepositoryID) || !routeUUID(p.PoolID) ||
+		!tier2LinkDigest(e.OriginSHA256) || !tier2LinkDigest(e.ScopeSHA256) || !tier2LinkDigest(e.DaemonSPKISHA256) {
+		return false
+	}
+	return validTier2StockPins(in.Stock)
+}
+
+func validTier2StockPins(p Tier2LinkStockPins) bool {
+	if !routeUUID(p.RegistrationID) || !routeUUID(p.StageID) || !routeUUID(p.RepositoryID) || !routeUUID(p.PoolID) ||
 		p.RegistrationID == p.StageID || p.PoolID == p.RepositoryID ||
 		!bindingName(p.ProviderName) || !validAdminText(p.ForgeEndpoint, 128) ||
 		!tier2LinkDigest(p.ManagementIdentity) || !tier2LinkDigest(p.JournalLineage) || !tier2LinkDigest(p.GitHubSource) ||

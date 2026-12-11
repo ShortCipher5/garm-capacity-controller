@@ -79,7 +79,11 @@ func ledgerSnapshot(state admission.BrokerGrantState, charges []admission.Broker
 			return fail()
 		}
 		budget := resources(p.Budget)
-		s.Pools[id] = capacitybroker.Pool{SizeProfile: state.PoolProfiles[id].SizeProfile, Budget: &budget, Repository: profile.Repository, Size: resources(profile.Size), Hosts: append([]string(nil), p.Hosts...)}
+		class := state.PoolProfiles[id].SizeProfile
+		if birth, ok := state.PendingBirthPools[id]; ok {
+			class = birth.SizeProfile
+		}
+		s.Pools[id] = capacitybroker.Pool{SizeProfile: class, Budget: &budget, Repository: profile.Repository, Size: resources(profile.Size), Hosts: append([]string(nil), p.Hosts...)}
 		s.Repositories[profile.Repository] = capacitybroker.Repository{}
 	}
 	for _, r := range state.Policy.Repositories {

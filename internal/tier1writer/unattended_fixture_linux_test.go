@@ -59,6 +59,7 @@ type UnattendedHost struct {
 	signer            ed25519.PrivateKey
 	Template          GuardedDirWriterEnrollment
 	Client            *Client
+	ownerClient       *Client
 	Spec              dircustody.AllocateSpec
 	Numeric, Workflow int64
 	trust             *tls.Config
@@ -98,20 +99,27 @@ func (h *UnattendedHost) VerifyClosed(ctx context.Context, target admission.Guar
 }
 
 func NewUnattendedFixture(t *testing.T, size ...admission.Profile) *UnattendedFixture {
-	return newUnattendedFixture(t, false, size...)
+	return newUnattendedFixture(t, fixtureLayout{}, size...)
 }
+func NewBirthUnattendedFixture(t *testing.T, firstKey func(controller, group, host string) string) *UnattendedFixture {
+	t.Helper()
+	return newUnattendedFixture(t, fixtureLayout{firstKey: firstKey})
+}
+
 func NewSharedHostUnattendedFixture(t *testing.T, size admission.Profile) *UnattendedFixture {
-	return newUnattendedFixture(t, true, size)
+	return newUnattendedFixture(t, fixtureLayout{shared: true}, size)
 }
-func newUnattendedFixture(t *testing.T, shared bool, size ...admission.Profile) *UnattendedFixture {
+func newUnattendedFixture(t *testing.T, layout fixtureLayout, size ...admission.Profile) *UnattendedFixture {
+	shared := layout.shared
 	t.Helper()
 	var poolBSize *admission.Profile
 	if len(size) > 0 {
 		poolBSize = &size[0]
 	}
-	f := setupTier1PoolSizes(t, nativeidentity.DirStorageBackend, "bridge", true, false, poolBSize, shared)
+	f := setupTier1PoolSizes(t, nativeidentity.DirStorageBackend, "bridge", true, false, poolBSize, layout)
 	x := &UnattendedFixture{t: t, f: f, Controller: f.controllerID, Group: f.groupID}
 	rollout := &GuardedDirRolloutPolicy{Mode: GuardedDirModeCommissionedLive, AllowedRepositoryIDs: []int64{30, 31}, AllowedWorkflowIDs: []int64{40, 41}, AdmittedHosts: map[string]GuardedDirHostAdmission{}}
+	var repos []demandrepair.CIRepository
 	for idx, host := range []string{"host-a", "host-b"} {
 		if shared {
 			host = "host-a"
@@ -125,11 +133,16 @@ func newUnattendedFixture(t *testing.T, shared bool, size ...admission.Profile) 
 			}
 		}
 		cfg.StorageBackend = nativeidentity.DirStorageBackend
-		obs, err := nativeidentity.ObserveOwnerEpoch(t.Context(), cfg)
-		if err != nil {
-			t.Fatal(err)
+		var e nativeidentity.OwnerEpochRecord
+		if first := f.birthHosts[host]; first != nil {
+			e = nativeidentity.OwnerEpochRecord{NativeServerKey: first.nativeSPKI, NativeOrigin: first.original.NativeOrigin, NativeScope: first.original.NativeScope, DomainID: cfg.DomainID, PolicyDigest: cfg.PolicyDigest, Incarnation: cfg.ExpectedOwnerEpoch, ScopeSHA256: cfg.ExpectedOwnerScope}
+		} else {
+			obs, err := nativeidentity.ObserveOwnerEpoch(t.Context(), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e = obs.Record()
 		}
-		e := obs.Record()
 		h := &UnattendedHost{PoolScoped: shared, config: cfg, trust: trust, fx: x, Numeric: int64(30 + idx), Workflow: int64(40 + idx)}
 		h.Spec = dircustody.AllocateSpec{Host: host, Controller: f.controllerID, GroupID: f.groupID, RepositoryID: repo, GARMPoolID: pool,
 			AllocationID: strings.Repeat("1", 64), NativeServerKey: e.NativeServerKey, NativeOrigin: e.NativeOrigin, NativeScope: e.NativeScope, DomainID: e.DomainID,
@@ -220,7 +233,11 @@ func newUnattendedFixture(t *testing.T, shared bool, size ...admission.Profile) 
 				return stockidentity.Observe(ctx, stock)
 			},
 			Provider: &GuardedDirProviderEnrollment{Policy: policy, Metadata: metadata, Stock: stock, Owner: dispatch, RepositoryNumericID: h.Numeric, AllowedWorkflowIDs: []int64{h.Workflow}, RequireBrokerCommission: true, BrokerPublicKey: h.signer.Public().(ed25519.PublicKey), BrokerCommission: h}}
+		if first := f.birthHosts[host]; first != nil {
+			h.Template.ObserveInitialCommission = first.observe
+		}
 		x.Hosts = append(x.Hosts, h)
+		repos = append(repos, demandrepair.CIRepository{Repository: demandrepair.Repository{GarmID: repo, Host: "github.example", Owner: "example", Name: git}, GitHubID: h.Numeric})
 	}
 	source := f.dirStockSource
 	var err error
@@ -229,6 +246,7 @@ func newUnattendedFixture(t *testing.T, shared bool, size ...admission.Profile) 
 		t.Fatal(err)
 	}
 	t.Cleanup(x.Demand.Close)
+	x.history = newTurnoverHistorySource(t, repos)
 	x.Restart()
 	return x
 }
@@ -239,7 +257,13 @@ func (x *UnattendedFixture) Restart() {
 		x.http.Close()
 		_ = x.Server.Close()
 	}
-	x.Server, x.http = startTestWriterServer(t, t.Context(), f, f.writer1TLS, f.lifecycleOwner.Connection.OwnerClientLeaf, f.dirOwnerB.Connection.OwnerClientLeaf)
+	provisioners := []string{f.lifecycleOwner.Connection.OwnerClientLeaf, f.dirOwnerB.Connection.OwnerClientLeaf}
+	for i, h := range x.Hosts {
+		if p := f.birthHosts[h.Spec.Host]; p != nil {
+			provisioners[i] = p.birthLeaf
+		}
+	}
+	x.Server, x.http = startTestWriterServer(t, t.Context(), f, f.writer1TLS, provisioners...)
 	client := func(cfg *tls.Config) *Client {
 		c, err := NewClient(ClientConfig{Endpoint: x.http.URL, ServerLeafFingerprint: f.writer1FP}, cfg)
 		if err != nil {
@@ -250,9 +274,13 @@ func (x *UnattendedFixture) Restart() {
 	}
 	x.Allocator, x.Gateway = client(f.allocatorTLS), client(f.gatewayTLS)
 	for _, h := range x.Hosts {
-		h.Client = client(h.trust)
+		h.ownerClient = client(h.trust)
+		h.Client = h.ownerClient
+		if first := f.birthHosts[h.Spec.Host]; first != nil {
+			h.Client = client(first.birthTLS)
+		}
 		if o := h.current.Load(); o != nil {
-			o.writer.Store(h.Client)
+			o.writer.Store(h.ownerClient)
 		}
 		if err := x.Server.RegisterDirLaneTemplate(h.Spec.Host, h.Template); err != nil {
 			t.Fatal("restore lane template", err)
@@ -268,6 +296,11 @@ func (h *UnattendedHost) Allocate(ctx context.Context, spec dircustody.AllocateS
 	row, err := h.Client.ReadDirLaneStatus(ctx, GuardedDirLaneStatusRequest{Generation: 1, RequestKey: spec.AllocationID})
 	if err != nil || row.State != "reserved" || row.Host != spec.Host || row.RepositoryNumericID != h.Numeric {
 		return dircustody.AllocationResult{}, fmt.Errorf("allocation without durable own reservation: %w", err)
+	}
+	// The native endpoint does not exist until this host performs the first
+	// allocation against its exact, committed reservation.
+	if first := f.birthHosts[spec.Host]; first != nil {
+		first.running.Store(true)
 	}
 	cfg := h.config
 	prev := h.active.Load()
@@ -307,7 +340,7 @@ func (h *UnattendedHost) Allocate(ctx context.Context, spec dircustody.AllocateS
 		}
 	}
 	o := &turnoverDirOwner{private: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))}
-	o.writer.Store(h.Client)
+	o.writer.Store(h.ownerClient)
 	h.current.Store(o)
 	leaf := nativeidentity.Fingerprint(cfg.TLS.Certificates[0].Certificate[0])
 	dispatch := GuardedDirOwnerHandler(nil, o, leaf)
@@ -411,7 +444,10 @@ func (x *UnattendedFixture) QueueBoth(jobA, jobB int64) {
 	now := time.Now().UTC().Add(-time.Minute)
 	for repo, id := range []int64{jobA, jobB} {
 		if id > 0 {
-			items = append(items, map[string]any{"workflow_job_id": id, "repo_id": x.Hosts[repo].Spec.RepositoryID, "status": "queued", "labels": []string{"self-hosted", "linux", "x64", []string{"repo-a", "repo-b"}[repo]}, "created_at": now.Add(time.Duration(repo) * time.Second)})
+			labels := []string{"self-hosted", "linux", "x64", []string{"repo-a", "repo-b"}[repo]}
+			host := x.Hosts[repo]
+			x.history.publishQueued(fixtureJobParams{RepositoryGarmID: host.Spec.RepositoryID, GitHubID: host.Numeric, WorkflowID: host.Workflow, RunID: id + 100, Attempt: 2, JobID: id}, labels, now)
+			items = append(items, map[string]any{"workflow_job_id": id, "repo_id": x.Hosts[repo].Spec.RepositoryID, "status": "queued", "labels": labels, "created_at": now.Add(time.Duration(repo) * time.Second)})
 		}
 	}
 	x.f.laneJobs.Store(&items)
@@ -479,14 +515,7 @@ func (x *UnattendedFixture) StartJob(repo int, jobID int64, name string, runnerI
 	if err != nil || len(commission) == 0 {
 		t.Fatalf("missing durable protected broker receipt for %s: %v", name, err)
 	}
-	if x.history == nil {
-		var repos []demandrepair.CIRepository
-		for idx, host := range x.Hosts {
-			repoName := []string{"repo", "repo-b"}[idx]
-			repos = append(repos, demandrepair.CIRepository{Repository: demandrepair.Repository{GarmID: host.Spec.RepositoryID, Host: "github.example", Owner: "example", Name: repoName}, GitHubID: host.Numeric})
-		}
-		x.history = newTurnoverHistorySource(t, repos)
-	}
+
 	readHistory := x.history.observe(t, x.Server.Store(), pin, params, 1, x.Server)
 	return result.Handle, func(proof bool) GatewayDeleteResponse {
 		o.closed.Store(true)

@@ -14,6 +14,7 @@ import (
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircapsule"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirintake"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
@@ -37,25 +38,26 @@ const (
 )
 
 type GuardedDirWriterEnrollment struct {
-	GenerationContinuity *dircapsule.GenerationContinuity
-	GenerationIntake     *dirintake.AuthorityClient
-	Provider             *GuardedDirProviderEnrollment
-	Rollout              *GuardedDirRolloutPolicy
-	RepositoryNumericID  int64
-	AllowedWorkflowIDs   []int64
-	RetainedOnly         bool
-	OriginalOwner        GuardedDirProviderOwner
-	Intake               GuardedDirIntakeReader
-	RequireContinuity    bool
-	RequirePolicyPins    bool
-	ContinuityPin        dirintake.ContinuityPin
-	Continuity           *dirintake.ContinuityClient
-	Fence                GuardedDirGenerationFence
-	Route                admission.GuardedDirRoute
-	Lease                *dircustody.Client
-	Reader               *dircustody.Client
-	OwnerEndpoint        string
-	OwnerTLS             *tls.Config
+	ObserveInitialCommission func(context.Context) (dircommission.Observation, error)
+	GenerationContinuity     *dircapsule.GenerationContinuity
+	GenerationIntake         *dirintake.AuthorityClient
+	Provider                 *GuardedDirProviderEnrollment
+	Rollout                  *GuardedDirRolloutPolicy
+	RepositoryNumericID      int64
+	AllowedWorkflowIDs       []int64
+	RetainedOnly             bool
+	OriginalOwner            GuardedDirProviderOwner
+	Intake                   GuardedDirIntakeReader
+	RequireContinuity        bool
+	RequirePolicyPins        bool
+	ContinuityPin            dirintake.ContinuityPin
+	Continuity               *dirintake.ContinuityClient
+	Fence                    GuardedDirGenerationFence
+	Route                    admission.GuardedDirRoute
+	Lease                    *dircustody.Client
+	Reader                   *dircustody.Client
+	OwnerEndpoint            string
+	OwnerTLS                 *tls.Config
 	// LaneTLS is the writer-side mTLS identity used to reach a host's
 	// custodian lease/reader APIs at runtime. Onboarding templates set it;
 	// the lane-attach RPC pairs it with the provisioner's pinned endpoints.
@@ -347,6 +349,9 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 	case RouteGuardedDirRecord, RouteGuardedDirRelease, RouteGuardedDirRetained, RouteGuardedDirCreateClaim, RouteGuardedDirBootstrapClaim, RouteGuardedDirPreStart:
 	case RouteGuardedDirBootstrapRecord, RouteGuardedDirBootstrapRetained, RouteGuardedDirStartClaim, RouteGuardedDirDrainTarget, RouteGuardedDirRetirementClaim:
 	case RouteGuardedDirLaneAttach, RouteGuardedDirLaneReserve, RouteGuardedDirLaneRelease, RouteGuardedDirLaneStatus, RouteGuardedDirLaneTerminal:
+		if role == admission.Tier1RoleBirth {
+			expected = role
+		}
 		// Runtime replenishment is an owner-domain lifecycle operation with
 		// its own provisioner-pin check inside the handler.
 	case RouteGuardedDirGrant:
@@ -371,10 +376,10 @@ func (s *Server) serveGuardedDir(w http.ResponseWriter, r *http.Request, role ad
 		s.serveDirLaneAttach(w, r, peer)
 		return true
 	case RouteGuardedDirLaneReserve:
-		s.serveDirLaneReserve(w, r, peer)
+		s.serveDirLaneReserve(w, r, peer, role)
 		return true
 	case RouteGuardedDirLaneRelease:
-		s.serveDirLaneRelease(w, r, peer)
+		s.serveDirLaneRelease(w, r, peer, role)
 		return true
 	}
 	env := func(h MutationHeader, body any) admission.Tier1WriterEnvelope {

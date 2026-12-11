@@ -1,0 +1,111 @@
+//go:build linux
+
+package dircustody
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircommission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
+)
+
+// Only the three allocation-specific live preflights may be outstanding
+// during *birth-only* commissioning. Their links must still be installed in
+// the reviewed configuration, and attachment verifies all three authorities.
+func eligibleForHostBirth(report OnboardingReport) bool {
+	for _, reason := range report.MissingItems {
+		switch reason {
+		case "custodian_preflight_not_ready", "exclusion_authority_preflight_not_ready", "generation_fence_preflight_not_ready":
+		default:
+			return false
+		}
+	}
+	return len(report.Checks) > 0 && report.CoexistenceStatus == "verified"
+}
+func birthHostReady(ctx context.Context, cfg OnboardingConfig, probe OnboardingProbe) error {
+	if ctx == nil || ctx.Err() != nil || cfg.SetupStateFile == "" || !cfg.RequireCleanSetupRecord {
+		return ErrHeld
+	}
+	raw, err := probe.ReadFile(cfg.SetupStateFile)
+	var st SetupState
+	if err != nil || json.Unmarshal(raw, &st) != nil || (st.Status != "commissioned_for_birth" && st.Status != "completed") || st.FailureReason != "" || st.ConfigSHA256 != cfg.Digest() || st.Host != cfg.Host || st.HostMode != cfg.HostMode || st.BootID == "" || probe.CheckHostBootID == nil || st.BootID != probe.CheckHostBootID() {
+		return ErrHeld
+	}
+	cfg.RequireCleanSetupRecord = false
+	cfg.SetupStateFile = ""
+	report := checkHostOnboarding(ctx, cfg, probe)
+	if !eligibleForHostBirth(report) {
+		return ErrHeld
+	}
+	for path, snapshot := range report.PreservedExistingPools {
+		if st.PreservedPoolsSnapshot[path] != snapshot {
+			return ErrHeld
+		}
+	}
+	for path, snapshot := range report.PreservedBootMounts {
+		if st.PreservedMountsSnapshot[path] != snapshot {
+			return ErrHeld
+		}
+	}
+	return nil
+}
+
+type InitialHostCommission struct {
+	Scope        dircommission.Scope `json:"scope"`
+	BootID       string              `json:"boot_id"`
+	ServerSPKI   string              `json:"commission_server_spki"`
+	ObserverLeaf string              `json:"observer_leaf"`
+}
+
+// VerifyHostCommission retains the immutable first scope under the root-owned
+// ext4 host journal. The resulting proof cannot create a runnable route.
+func VerifyHostCommission(ctx context.Context, root string, cfg OnboardingConfig, claim InitialHostCommission) error {
+	if os.Geteuid() != 0 || !claim.Scope.Valid() || !validHash(claim.ObserverLeaf) || !validHash(claim.ServerSPKI) || claim.Scope.Host != cfg.Host || claim.Scope.OnboardingSHA256 != cfg.Digest() {
+		return ErrHeld
+	}
+	if managedgarm.ValidateSupervisorFilePath(cfg.SetupStateFile) != nil || managedgarm.ValidateSupervisorFilePath(root) != nil {
+		return ErrHeld
+	}
+	probe := defaultOnboardingProbe()
+	probe.ReadFile = func(path string) ([]byte, error) {
+		if path == cfg.SetupStateFile {
+			return securefiles.Read(path, 65536)
+		}
+		return os.ReadFile(path)
+	}
+	if birthHostReady(ctx, cfg, probe) != nil || claim.BootID != probe.CheckHostBootID() {
+		return ErrHeld
+	}
+	dir, err := lockDirectory(root)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return retainHostCommission(dir, claim)
+}
+
+func retainHostCommission(dir *os.File, claim InitialHostCommission) error {
+	const name = "prospective-host.json"
+	want := canonical(claim)
+	raw, err := readRecord(dir, name)
+	if err == nil {
+		if !bytes.Equal(raw, want) {
+			return ErrHeld
+		}
+		return nil
+	}
+	if !errors.Is(err, errRecordAbsent) {
+		return ErrHeld
+	}
+	// A missing seal can only initialize a pristine host generation journal.
+	entries, err := dir.Readdirnames(-1)
+	if err != nil || len(entries) != 0 {
+		return ErrHeld
+	}
+	return writeRecord(dir, name, want)
+}
