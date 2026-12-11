@@ -29,21 +29,28 @@ type ServerConfig struct {
 	Database     string
 	IdentityFile string
 	ServerTLS    *tls.Config
+	// DirLaneProvisioners pins the SPKI SHA-256 fingerprints of lane
+	// provisioner identities allowed to use the runtime lane-attach
+	// replenishment route. Nil or empty keeps the route refused (default
+	// off until installed qualification authorizes it).
+	DirLaneProvisioners []string
 }
 
 // Server serves typed, mTLS 1.3 role-separated RPC over the canonical active
 // v33 Tier 1 ledger. Every mutation passes through one BEGIN IMMEDIATE
 // transaction enforcing generation, role, scope, operation ID, digest, and CAS.
 type Server struct {
-	mu                sync.Mutex
-	store             *admission.SQLiteStore
-	nativeStock       *gateway.NativeStock
-	siteAssignments   *garmapi.DemandClient
-	placementPressure PlacementPressureReader
-	guardedDir        map[string]GuardedDirWriterEnrollment
-	serverLeafFP      string
-	tlsConfig         *tls.Config
-	expectedLineageID string
+	mu                  sync.Mutex
+	store               *admission.SQLiteStore
+	nativeStock         *gateway.NativeStock
+	siteAssignments     *garmapi.DemandClient
+	placementPressure   PlacementPressureReader
+	guardedDir          map[string]GuardedDirWriterEnrollment
+	dirLaneTemplates    map[string]GuardedDirWriterEnrollment
+	dirLaneProvisioners map[string]struct{}
+	serverLeafFP        string
+	tlsConfig           *tls.Config
+	expectedLineageID   string
 }
 
 // LeafFingerprint returns the lowercase SHA-256 fingerprint of a leaf certificate.
@@ -113,12 +120,35 @@ func NewServer(ctx context.Context, cfg ServerConfig) (*Server, error) {
 		MaxVersion:             tls.VersionTLS13,
 		SessionTicketsDisabled: true,
 	}
+	provisioners := make(map[string]struct{}, len(cfg.DirLaneProvisioners))
+	for _, fp := range cfg.DirLaneProvisioners {
+		if !validProvisionerPin(fp) {
+			_ = store.Close()
+			return nil, ErrUnavailable
+		}
+		provisioners[fp] = struct{}{}
+	}
 	return &Server{
-		store:             store,
-		serverLeafFP:      serverFP,
-		tlsConfig:         tlsCfg,
-		expectedLineageID: act.Spec.LineageID,
+		store:               store,
+		serverLeafFP:        serverFP,
+		tlsConfig:           tlsCfg,
+		expectedLineageID:   act.Spec.LineageID,
+		dirLaneProvisioners: provisioners,
 	}, nil
+}
+
+// validProvisionerPin reports whether fp is a lowercase 64-char hex SPKI
+// SHA-256 fingerprint suitable for pinning a lane provisioner identity.
+func validProvisionerPin(fp string) bool {
+	if len(fp) != 64 {
+		return false
+	}
+	for _, c := range fp {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // Close closes the canonical active ledger connection owned by this writer.

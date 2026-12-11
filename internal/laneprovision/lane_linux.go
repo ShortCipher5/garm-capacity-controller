@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"golang.org/x/sys/unix"
 )
 
@@ -319,6 +320,123 @@ func (p *Provisioner) HoldReason(key LaneKey) (string, error) {
 		return "", err
 	}
 	return st.HoldReason, nil
+}
+
+// LaneStatus returns the durable state of a host's current lane (zero state
+// when none exists). DriveDemand uses it to distinguish a fresh host, a
+// sealed epoch and a live/held lane that must resume its own operation.
+func (p *Provisioner) LaneStatus(key LaneKey) (LaneState, error) {
+	lk, err := lockLane(p.laneDir(key))
+	if err != nil {
+		return LaneState{}, err
+	}
+	defer lk.Close()
+	return readLane(lk)
+}
+
+// SealedAllocationDigest returns the allocation digest of the archived sealed
+// epoch immediately before key.Epoch, reading without flocking:
+// sealed-<n>.json is immutable once written, so this is safe to call from
+// inside an effect that runs while Drive holds the lane lock. "" when the
+// archive does not exist (no prior epoch yet).
+func (p *Provisioner) SealedAllocationDigest(key LaneKey) (string, error) {
+	if key.Epoch < 2 {
+		return "", nil
+	}
+	fd, err := unix.Openat2(unix.AT_FDCWD, p.laneDir(key), &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		return "", ErrHeld
+	}
+	dir := os.NewFile(uintptr(fd), "lane-read")
+	defer dir.Close()
+	raw, err := readLaneRecord(dir, fmt.Sprintf("sealed-%d.json", key.Epoch-1))
+	if errors.Is(err, errRecordAbsent) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return allocationDigestFromLane(raw)
+}
+
+// PriorAllocationDigest returns the allocation digest of the sealed epoch
+// immediately before key.Epoch ("" when there is none). The lane-attach
+// supersede rule names this exact original; a fresh lane never supersedes by
+// name, index or pathname. Both archive layouts are accepted: the sealed
+// journal may still be the live lane.json (not yet renamed) or the archived
+// sealed-<epoch>.json.
+func (p *Provisioner) PriorAllocationDigest(key LaneKey) (string, error) {
+	if key.Epoch < 2 {
+		return "", nil
+	}
+	lk, err := lockLane(p.laneDir(key))
+	if err != nil {
+		return "", err
+	}
+	defer lk.Close()
+	if raw, err := readLaneRecord(lk, fmt.Sprintf("sealed-%d.json", key.Epoch-1)); err == nil {
+		return allocationDigestFromLane(raw)
+	} else if !errors.Is(err, errRecordAbsent) {
+		return "", err
+	}
+	st, err := readLane(lk)
+	if err != nil {
+		return "", err
+	}
+	if st.Key.Epoch != key.Epoch-1 || !st.Sealed {
+		return "", nil
+	}
+	return allocationDigestFromLane(mustMarshalLane(st))
+}
+
+func allocationDigestFromLane(raw []byte) (string, error) {
+	var st LaneState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return "", ErrHeld
+	}
+	alloc, ok := st.Records["allocating"]
+	if !ok || len(alloc) == 0 {
+		return "", nil
+	}
+	var out dircustody.AllocationResult
+	if err := json.Unmarshal(alloc, &out); err != nil || !out.Allocation.Valid() {
+		return "", ErrHeld
+	}
+	return out.Allocation.Digest(), nil
+}
+
+var errRecordAbsent = errors.New("lane journal record absent")
+
+// readLaneRecord reads one strictly-shaped record from a locked lane dir.
+func readLaneRecord(dir *os.File, name string) ([]byte, error) {
+	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil, errRecordAbsent
+	}
+	if err != nil {
+		return nil, ErrHeld
+	}
+	defer unix.Close(fd)
+	var sb unix.Stat_t
+	if unix.Fstat(fd, &sb) != nil || sb.Mode != unix.S_IFREG|0o600 || sb.Size <= 0 || sb.Size > 1<<20 {
+		return nil, ErrHeld
+	}
+	raw := make([]byte, sb.Size)
+	if n, err := unix.Pread(fd, raw, 0); err != nil || n != len(raw) {
+		return nil, ErrHeld
+	}
+	return raw, nil
+}
+
+func mustMarshalLane(st LaneState) []byte {
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return nil
+	}
+	return raw
 }
 
 func (p *Provisioner) hold(lk *os.File, st LaneState, reason string) (LaneState, error) {

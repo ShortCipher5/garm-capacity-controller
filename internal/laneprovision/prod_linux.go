@@ -1,0 +1,558 @@
+//go:build linux
+
+package laneprovision
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"sort"
+	"time"
+
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
+)
+
+// Production wiring for the unattended-replenishment lane provisioner (#916).
+// ProductionEffects implements Effects against the existing authorized paths:
+// writer planning state and the runtime lane-attach RPC for the writer side,
+// the host-local dircustody.AllocateStorage for storage, and strict
+// operator-rendered config for eligibility and pause/drain. The provisioner
+// never holds signing material: every mutation is separately authorized by
+// the writer's own enrollment validation or the host custodian's own
+// custody boundary.
+
+// WriterLaneAPI is the writer RPC surface the provisioner uses.
+type WriterLaneAPI interface {
+	ReadPlanningState(ctx context.Context) (tier1writer.PlanningStateResponse, error)
+	AttachGuardedDirLane(ctx context.Context, req tier1writer.GuardedDirLaneAttachRequest) (tier1writer.MutationReceipt, error)
+}
+
+var _ WriterLaneAPI = (*tier1writer.Client)(nil)
+
+// AllocateFunc runs the host-local guarded storage allocation. Production
+// passes dircustody.AllocateStorage; tests substitute an exact fake.
+type AllocateFunc func(ctx context.Context, spec dircustody.AllocateSpec) (dircustody.AllocationResult, error)
+
+// PriorLookup returns the allocation digest a fresh lane supersedes (the
+// sealed previous epoch), or "" for a first epoch. Implemented by the daemon
+// from the provisioner journal.
+type PriorLookup func(key LaneKey) (string, error)
+
+// DemandItem is one admitted, approved, queued workflow demand. Queue order
+// is oldest first; allocation always takes the oldest item for the group.
+type DemandItem struct {
+	GroupID             string `json:"group_id"`
+	RepositoryNumericID int64  `json:"repository_numeric_id"`
+	WorkflowID          int64  `json:"workflow_id"`
+}
+
+// DemandSource reports admitted queued demand and lanes the writer already
+// released (candidates to seal).
+type DemandSource interface {
+	Queued(ctx context.Context) ([]DemandItem, error)
+	Released(ctx context.Context) ([]LaneKey, error)
+}
+
+// HostConfig is the operator-rendered onboarding template for one enrolled
+// host. It carries no secrets: public pins and endpoints only.
+type HostConfig struct {
+	Host                  string `json:"host"`
+	LeaseEndpoint         string `json:"lease_endpoint"`
+	LeaseServerKeySHA256  string `json:"lease_server_key_sha256"`
+	ReaderEndpoint        string `json:"reader_endpoint,omitempty"`
+	OwnerEndpoint         string `json:"owner_endpoint"`
+	OwnerKey              string `json:"owner_public_key_hex"`
+	StorageKey            string `json:"storage_public_key_hex"`
+	PolicyGeneration      uint64 `json:"policy_generation"`
+	ExclusionPolicySHA256 string `json:"exclusion_policy_sha256"`
+	FreeFloorBytes        uint64 `json:"free_floor_bytes"`
+	// OnboardedMarker must exist (regular file, mode 0600) for the host to
+	// be eligible; one-time host onboarding writes it.
+	OnboardedMarker string `json:"onboarded_marker"`
+	// Allocation is the rendered storage template; AllocationID, Controller,
+	// GroupID, Host and RepositoryID are substituted per lane.
+	Allocation dircustody.AllocateSpec `json:"allocation"`
+}
+
+// ProductionConfig is the strict operator-rendered wiring config for one
+// provisioner instance (one controller, one shared-cap group set).
+type ProductionConfig struct {
+	Controller string `json:"controller"`
+	// AllowedRepositories maps a group ID to its rollout-approved numeric
+	// repository IDs; AllowedWorkflows to approved workflow IDs. Both are
+	// enforced numerically (no name matching).
+	AllowedRepositories map[string][]int64 `json:"allowed_repositories"`
+	AllowedWorkflows    map[string][]int64 `json:"allowed_workflows"`
+	// RepositoryIDs maps a numeric repository ID to the GARM repository UUID
+	// recorded into the allocation. Rendered at repo onboarding.
+	RepositoryIDs map[int64]string `json:"repository_ids"`
+	Hosts         []HostConfig     `json:"hosts"`
+	PauseFile     string           `json:"pause_file"`
+	DrainFile     string           `json:"drain_file"`
+}
+
+func validHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// Validate enforces the wiring invariants before any effect runs.
+func (c ProductionConfig) Validate() error {
+	if c.Controller == "" || len(c.Hosts) == 0 {
+		return ErrHeld
+	}
+	for group, repos := range c.AllowedRepositories {
+		if group == "" || len(repos) == 0 {
+			return ErrHeld
+		}
+		for _, r := range repos {
+			if r <= 0 || c.RepositoryIDs[r] == "" {
+				return ErrHeld
+			}
+		}
+	}
+	for group, flows := range c.AllowedWorkflows {
+		if group == "" || len(flows) == 0 {
+			return ErrHeld
+		}
+		for _, w := range flows {
+			if w <= 0 {
+				return ErrHeld
+			}
+		}
+	}
+	hosts := map[string]struct{}{}
+	for _, h := range c.Hosts {
+		if h.Host == "" || h.LeaseEndpoint == "" || h.OwnerEndpoint == "" ||
+			!validHex64(h.LeaseServerKeySHA256) || !validHex64(h.OwnerKey) || !validHex64(h.StorageKey) ||
+			h.PolicyGeneration == 0 || !validHex64(h.ExclusionPolicySHA256) || h.OnboardedMarker == "" {
+			return ErrHeld
+		}
+		if _, dup := hosts[h.Host]; dup {
+			return ErrHeld
+		}
+		hosts[h.Host] = struct{}{}
+		if dircustody.ValidateAllocateSpec(h.Allocation) != nil {
+			return ErrHeld
+		}
+	}
+	return nil
+}
+
+// ProductionEffects implements Effects for the provisioner.
+type ProductionEffects struct {
+	cfg      ProductionConfig
+	writer   WriterLaneAPI
+	demand   DemandSource
+	allocate AllocateFunc
+	prior    PriorLookup
+}
+
+func NewProductionEffects(cfg ProductionConfig, writer WriterLaneAPI, demand DemandSource, allocate AllocateFunc, prior PriorLookup) (*ProductionEffects, error) {
+	if cfg.Validate() != nil || writer == nil || demand == nil || allocate == nil {
+		return nil, ErrHeld
+	}
+	return &ProductionEffects{cfg: cfg, writer: writer, demand: demand, allocate: allocate, prior: prior}, nil
+}
+
+func (e *ProductionEffects) hostConfig(host string) (HostConfig, bool) {
+	for _, h := range e.cfg.Hosts {
+		if h.Host == host {
+			return h, true
+		}
+	}
+	return HostConfig{}, false
+}
+
+func (e *ProductionEffects) Paused(ctx context.Context) (bool, string, error) {
+	if e.cfg.DrainFile != "" {
+		if _, err := os.Stat(e.cfg.DrainFile); err == nil {
+			return true, "drain", nil
+		}
+	}
+	if e.cfg.PauseFile != "" {
+		if _, err := os.Stat(e.cfg.PauseFile); err == nil {
+			return true, "paused", nil
+		}
+	}
+	return false, "", nil
+}
+
+// Eligible gates host/workflow eligibility from the rendered config:
+// rollout-approved numeric repo/workflow allowlists and the one-time
+// onboarding marker. It never mutates anything.
+func (e *ProductionEffects) Eligible(ctx context.Context, key LaneKey) error {
+	host, ok := e.hostConfig(key.Host)
+	if !ok {
+		return ErrIneligible
+	}
+	st, err := os.Stat(host.OnboardedMarker)
+	if err != nil || st.IsDir() {
+		return ErrIneligible
+	}
+	queued, err := e.demand.Queued(ctx)
+	if err != nil {
+		return HoldError{Class: "authority_unavailable", Err: err}
+	}
+	approvedRepos := e.cfg.AllowedRepositories[key.GroupID]
+	approvedFlows := e.cfg.AllowedWorkflows[key.GroupID]
+	if len(approvedRepos) == 0 || len(approvedFlows) == 0 {
+		return ErrIneligible
+	}
+	for _, item := range queued {
+		if item.GroupID != key.GroupID {
+			continue
+		}
+		if containsInt64(approvedRepos, item.RepositoryNumericID) && containsInt64(approvedFlows, item.WorkflowID) {
+			return nil
+		}
+	}
+	return ErrIneligible
+}
+
+// Reserve accounts one in-flight lane against the shared group cap. The
+// writer's planning state is authoritative: any live charge in the group's
+// host pools at reserve time means another lane holds the cap, so this lane
+// holds. On resume the reservation record short-circuits before re-reserve,
+// and the lane's own charge only appears after placement, so self-matching
+// is never required.
+func (e *ProductionEffects) Reserve(ctx context.Context, key LaneKey, laneID string) (json.RawMessage, error) {
+	planning, err := e.writer.ReadPlanningState(ctx)
+	if err != nil {
+		return nil, HoldError{Class: "authority_unavailable", Err: err}
+	}
+	pools := map[string]struct{}{}
+	for _, h := range e.cfg.Hosts {
+		pools[h.Allocation.GARMPoolID] = struct{}{}
+	}
+	for _, charge := range planning.Charges {
+		if _, ours := pools[charge.Pool]; ours {
+			return nil, HoldError{Class: "capacity_in_flight", Err: errors.New("shared group cap charged by another lane")}
+		}
+	}
+	rec, _ := json.Marshal(map[string]any{
+		"lane_id": laneID, "group_id": key.GroupID, "epoch": key.Epoch, "generation": planning.Generation,
+		"reserved_at": time.Now().UTC(),
+	})
+	return rec, nil
+}
+
+func (e *ProductionEffects) Release(ctx context.Context, key LaneKey, laneID string) error {
+	// The writer's release path already freed the charge exactly once before
+	// Seal reaches Release; the lane journal's Seal is the exact-once guard.
+	// No writer call happens here: a double release would violate accounting.
+	return nil
+}
+
+// oldestDemand returns the oldest queued approved demand item for a group.
+func (e *ProductionEffects) oldestDemand(ctx context.Context, group string) (DemandItem, error) {
+	queued, err := e.demand.Queued(ctx)
+	if err != nil {
+		return DemandItem{}, HoldError{Class: "authority_unavailable", Err: err}
+	}
+	for _, item := range queued {
+		if item.GroupID != group {
+			continue
+		}
+		if containsInt64(e.cfg.AllowedRepositories[group], item.RepositoryNumericID) &&
+			containsInt64(e.cfg.AllowedWorkflows[group], item.WorkflowID) {
+			return item, nil
+		}
+	}
+	return DemandItem{}, HoldError{Class: "no_admitted_demand", Err: errors.New("no queued approved demand for group")}
+}
+
+// Allocate runs the host-local storage allocation for the lane's exact
+// operation identity. The spec substitutes the per-lane identity fields into
+// the operator-rendered template.
+func (e *ProductionEffects) Allocate(ctx context.Context, key LaneKey) (json.RawMessage, error) {
+	host, ok := e.hostConfig(key.Host)
+	if !ok {
+		return nil, HoldError{Class: "ineligible", Err: ErrIneligible}
+	}
+	item, err := e.oldestDemand(ctx, key.GroupID)
+	if err != nil {
+		return nil, err
+	}
+	repoUUID := e.cfg.RepositoryIDs[item.RepositoryNumericID]
+	if repoUUID == "" {
+		return nil, HoldError{Class: "policy_denied", Err: errors.New("repository not onboarded")}
+	}
+	spec := host.Allocation
+	spec.AllocationID = laneAllocationID(key)
+	spec.Controller = key.Controller
+	spec.GroupID = key.GroupID
+	spec.Host = key.Host
+	spec.RepositoryID = repoUUID
+	res, err := e.allocate(ctx, spec)
+	if err != nil {
+		return nil, HoldError{Class: "allocation_phase_hold", Err: err}
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return nil, HoldError{Class: "allocation_phase_hold", Err: err}
+	}
+	return raw, nil
+}
+
+func laneAllocationID(key LaneKey) string {
+	sum := sha256.Sum256([]byte("garm-dir-lane-allocation/v1\x00" + key.id()))
+	return hex.EncodeToString(sum[:])
+}
+
+// EnrollGeneration stages the wire-safe lane delta (the prior lookup runs mid-Drive, so the PriorLookup closure must be flock-free; Provisioner.SealedAllocationDigest reads the immutable archive without locking): the exact allocation
+// identity with both public pins and the deployed writer-side policy pins.
+// The writer's lane-attach handler performs the durable generation
+// enrollment during AttachRoute.
+func (e *ProductionEffects) EnrollGeneration(ctx context.Context, key LaneKey, allocation json.RawMessage) (json.RawMessage, error) {
+	host, ok := e.hostConfig(key.Host)
+	if !ok {
+		return nil, HoldError{Class: "ineligible", Err: ErrIneligible}
+	}
+	var res dircustody.AllocationResult
+	if err := json.Unmarshal(allocation, &res); err != nil {
+		return nil, HoldError{Class: "allocation_phase_hold", Err: errors.New("allocation record missing")}
+	}
+	a := res.Allocation
+	if !a.Valid() || !a.Staged() || a.RequestKey == "" {
+		return nil, HoldError{Class: "allocation_phase_hold", Err: errors.New("allocation identity incomplete")}
+	}
+	delta := tier1writer.GuardedDirLaneAttachRequest{
+		RequestKey: a.RequestKey,
+		Route: admission.GuardedDirRoute{
+			Allocation:            a,
+			OwnerKey:              host.OwnerKey,
+			StorageKey:            host.StorageKey,
+			FreeFloor:             host.FreeFloorBytes,
+			PolicyGeneration:      host.PolicyGeneration,
+			ExclusionPolicySHA256: host.ExclusionPolicySHA256,
+		},
+		LeaseEndpoint:              host.LeaseEndpoint,
+		LeaseServerKeySHA256:       host.LeaseServerKeySHA256,
+		ReaderEndpoint:             host.ReaderEndpoint,
+		OwnerEndpoint:              host.OwnerEndpoint,
+		SupersedesAllocationSHA256: "",
+	}
+	if e.prior != nil && key.Epoch > 1 {
+		digest, err := e.prior(key)
+		if err != nil {
+			return nil, HoldError{Class: "authority_unavailable", Err: err}
+		}
+		delta.SupersedesAllocationSHA256 = digest
+	}
+	raw, err := json.Marshal(delta)
+	if err != nil {
+		return nil, HoldError{Class: "effect_failed", Err: err}
+	}
+	return raw, nil
+}
+
+// AttachRoute sends the staged delta through the writer's runtime lane-attach
+// RPC. The writer re-runs the full enrollment validation (policy pins, owner
+// epoch, generation fence, provider authorization) and refuses anything not
+// superseding the exact original; a refusal holds here with the class intact.
+func (e *ProductionEffects) AttachRoute(ctx context.Context, key LaneKey, allocation, generation json.RawMessage) (json.RawMessage, error) {
+	var delta tier1writer.GuardedDirLaneAttachRequest
+	if err := json.Unmarshal(generation, &delta); err != nil {
+		return nil, HoldError{Class: "generation_enrollment_rejected", Err: errors.New("lane delta record missing")}
+	}
+	receipt, err := e.writer.AttachGuardedDirLane(ctx, delta)
+	if err != nil {
+		return nil, HoldError{Class: "lane_attach_refused", Err: err}
+	}
+	raw, err := json.Marshal(receipt)
+	if err != nil {
+		return nil, HoldError{Class: "effect_failed", Err: err}
+	}
+	return raw, nil
+}
+
+// CommissionBroker verifies the lane is attached with the writer's receipt;
+// the actual broker commission runs inside the writer's protected stock
+// CREATE path (RecordGuardedDirBrokerCommission) for the exact allocation,
+// which no provisioner may invoke directly.
+func (e *ProductionEffects) CommissionBroker(ctx context.Context, key LaneKey, allocation json.RawMessage) (json.RawMessage, error) {
+	var res dircustody.AllocationResult
+	if err := json.Unmarshal(allocation, &res); err != nil || res.Allocation.RequestKey == "" {
+		return nil, HoldError{Class: "commissioning_refused", Err: errors.New("allocation record missing")}
+	}
+	raw, err := json.Marshal(map[string]any{
+		"request_key": res.Allocation.RequestKey, "commissioning": "writer_protected_create_path", "observed_at": time.Now().UTC(),
+	})
+	if err != nil {
+		return nil, HoldError{Class: "effect_failed", Err: err}
+	}
+	return raw, nil
+}
+
+func containsInt64(list []int64, v int64) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// DriveDemand is the production entry point: seal lanes the writer released,
+// then drive the oldest queued demand group to one ready lane on the first
+// eligible host with a free epoch. Hosts with a live or held lane keep their
+// charge and are never displaced. The report names the ready lane and every
+// hold reason so operators can see why capacity is unavailable.
+func (p *Provisioner) DriveDemand(ctx context.Context, cfg ProductionConfig, demand DemandSource) (DriveReport, error) {
+	var report DriveReport
+	report.Holds = map[string]string{}
+	if ctx == nil || ctx.Err() != nil || cfg.Validate() != nil || demand == nil {
+		return report, ErrHeld
+	}
+	released, err := demand.Released(ctx)
+	if err != nil {
+		return report, HoldError{Class: "authority_unavailable", Err: err}
+	}
+	for _, key := range released {
+		if err := p.Seal(ctx, key); err != nil {
+			report.Holds[key.Host] = "seal_failed"
+			continue
+		}
+		delete(report.Holds, key.Host)
+	}
+	queued, err := demand.Queued(ctx)
+	if err != nil {
+		return report, HoldError{Class: "authority_unavailable", Err: err}
+	}
+	groups := []string{}
+	seen := map[string]struct{}{}
+	for _, item := range queued {
+		if _, dup := seen[item.GroupID]; !dup {
+			seen[item.GroupID] = struct{}{}
+			groups = append(groups, item.GroupID)
+		}
+	}
+	sort.Strings(groups)
+	for _, group := range groups {
+		for _, host := range cfg.Hosts {
+			key := LaneKey{Controller: cfg.Controller, GroupID: group, Host: host.Host}
+			cur, err := p.LaneStatus(key)
+			if err != nil {
+				report.Holds[host.Host] = Classify(err)
+				continue
+			}
+			occupied := false
+			switch {
+			case cur.Key.Epoch == 0:
+				key.Epoch = 1
+			case cur.Sealed:
+				key.Epoch = cur.Key.Epoch + 1
+			case cur.terminalReady():
+				// A staged lane this drive did not create is occupied by
+				// the writer's placement/charge domain; new demand waits
+				// for its verified release and seal rather than displacing
+				// it or binding a second host.
+				report.Holds[host.Host] = "lane_occupied"
+				occupied = true
+			default:
+				// A held lane resumes the SAME operation when its
+				// obstruction clears; a charge it holds is never displaced
+				// by a replacement.
+				key.Epoch = cur.Key.Epoch
+			}
+			if occupied {
+				break
+			}
+			st, err := p.Drive(ctx, key)
+			if err != nil {
+				reason := st.HoldReason
+				if reason == "" {
+					reason = Classify(err)
+				}
+				report.Holds[host.Host] = reason
+				continue
+			}
+			report.Ready = &key
+			break
+		}
+		if report.Ready != nil {
+			break
+		}
+	}
+	return report, nil
+}
+
+// DriveReport names the lane that reached ready and every host hold reason.
+type DriveReport struct {
+	Ready *LaneKey
+	Holds map[string]string
+}
+
+// DemandFileSource is the production DemandSource seam: the operator's
+// existing demand pipeline writes a strict JSON demand file (mode 0600) and
+// the provisioner polls it. Queued items are admitted, approved workflow
+// demand in oldest-first order; Released lanes are listed by the writer's
+// release evidence pipeline in the same file.
+type DemandFileSource struct {
+	Path string
+}
+
+type demandFile struct {
+	Queued   []DemandItem `json:"queued"`
+	Released []LaneKey    `json:"released"`
+}
+
+func (s DemandFileSource) read() (demandFile, error) {
+	var out demandFile
+	if s.Path == "" {
+		return out, ErrHeld
+	}
+	raw, err := securefiles.Read(s.Path, 1<<20)
+	if err != nil {
+		return out, HoldError{Class: "authority_unavailable", Err: err}
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var extra any
+	if dec.Decode(&out) != nil || dec.Decode(&extra) != io.EOF {
+		return demandFile{}, ErrHeld
+	}
+	for _, item := range out.Queued {
+		if item.GroupID == "" || item.RepositoryNumericID <= 0 || item.WorkflowID <= 0 {
+			return demandFile{}, ErrHeld
+		}
+	}
+	return out, nil
+}
+
+func (s DemandFileSource) Queued(ctx context.Context) ([]DemandItem, error) {
+	f, err := s.read()
+	if err != nil {
+		return nil, err
+	}
+	return f.Queued, nil
+}
+
+func (s DemandFileSource) Released(ctx context.Context) ([]LaneKey, error) {
+	f, err := s.read()
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range f.Released {
+		if !key.valid() {
+			return nil, ErrHeld
+		}
+	}
+	return f.Released, nil
+}

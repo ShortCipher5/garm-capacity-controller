@@ -1,10 +1,18 @@
 # Unattended replenishment: allocation-lane state machine and failure/recovery contract (#916)
 
-Status: design contract for the separate #916 workstream. Nothing in this
-document is implemented in #915; #915's pre-enrolled one-shot lanes remain
-manual. Production success means: one-time host and stock repo/pool
-onboarding, then repeated demand-driven turnover with no operator preparing
-each replacement runner.
+Status: design contract for the separate #916 workstream, now partially
+implemented on the #917 draft lane: the lane state machine
+(`internal/laneprovision`), the writer runtime lane-attach RPC
+(`RouteGuardedDirLaneAttach`, config-pinned provisioner callers only,
+exact-original supersede rule, full reuse of the config-time enrollment
+validation), the production effects (`ProductionEffects` against writer
+planning state + lane-attach + host-local `dircustody.AllocateStorage`),
+the `DriveDemand` production entry point, and the default-off
+`capacity-dir-lane-provisioner` daemon. #915's pre-enrolled one-shot lanes
+remain the only qualified live path; nothing here is installed-approved.
+Production success means: one-time host and stock repo/pool onboarding,
+then repeated demand-driven turnover with no operator preparing each
+replacement runner.
 
 ## Scope boundaries (from #916)
 
