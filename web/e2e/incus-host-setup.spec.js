@@ -836,6 +836,45 @@ test("Add Server preflight distinguishes clean, preserved, and partial hosts wit
   expect(calls).toEqual(Array.from({length:3},()=>({target_id:"testhost",action:"inspect"})));
 });
 
+test("Add Server preflight shows independent existing-host monitor adoption and withheld states without modifying the host",async({page})=>{
+  let monitor={
+    state:"ready",category:"configured",reason_code:"ready",next_action:"preserve",
+    activation:"fixed_ssh_command",adopted:true,lineage:"existing_host",
+  };
+  const calls=[];
+  await page.route("**/admin/api/v1/incus-setup",route=>{
+    const request=route.request();
+    expect(request.headers().authorization).toBe("Bearer "+token);
+    if(request.method()==="GET")return route.fulfill({json:{targets:[target]}});
+    calls.push(request.postDataJSON());
+    return route.fulfill({json:{target_id:"testhost",
+      report:{state:"configured",outcome:"observed",placement_eligible:false},
+      host_preflight:{
+        incus:{state:"configured",category:"configured",reason_code:"configured_root",next_action:"preserve"},
+        zfs:{state:"stock_dir_existing",category:"configured",reason_code:"stock_dir_existing",next_action:"preserve"},
+        monitor,
+      }}});
+  });
+  const panel=await open(page);
+  const monitorRow=panel.getByRole("region",{name:"Host preflight"}).getByRole("group",{name:"Host monitor",exact:true});
+  await inspect(panel);
+  await expect(monitorRow).toContainText("Adopted (existing host)");
+  await expect(monitorRow).toContainText("Independently commissioned existing-host monitor adopted and bound to this exact machine, boot, Incus daemon, and disabled enrollment without prepared-image lineage");
+  await expect(monitorRow).toContainText("Existing configuration, active jobs and services are preserved");
+  await expect(panel.getByRole("button",{name:"Apply reviewed Incus setup"})).toHaveCount(0);
+
+  monitor={state:"observation_unavailable",category:"unknown",reason_code:"monitor_observation_unavailable",next_action:"verify_evidence",lineage:"existing_host"};
+  await inspect(panel);
+  await expect(monitorRow).toContainText("Existing-host monitor adoption is withheld: verify the independently signed existing-host commissioning receipt");
+  await expect(monitorRow).toContainText("Existing host configuration and services remain untouched");
+
+  monitor={state:"ownership_mismatch",category:"foreign_conflicting",reason_code:"ownership_mismatch",next_action:"review_ownership",activation:"fixed_ssh_command",lineage:"existing_host"};
+  await inspect(panel);
+  await expect(monitorRow).toContainText("Identity mismatch");
+  await expect(monitorRow).toContainText("adoption was not recorded and the existing monitor was left unchanged");
+  expect(calls).toEqual(Array.from({length:3},()=>({target_id:"testhost",action:"inspect"})));
+});
+
 test("Add Server preflight stays honest for legacy and malformed inspect responses",async({page})=>{
   let legacy=true;
   await page.route("**/admin/api/v1/incus-setup",route=>{

@@ -139,6 +139,19 @@ function preflightRow(preflight, key, states, incusState) {
   if(!signal || typeof signal!=="object" || Array.isArray(signal) || typeof signal.state!=="string")return unfamiliarPreflight;
   if(key==="monitor" && observedMonitorArtifact(signal))return ["Unverified",
     "A collector executable was observed. Its identity, enrollment and health were not verified. Review its wiring separately."];
+  if(key==="monitor" && signal.lineage==="existing_host") {
+    const existingRow=Object.hasOwn(states,signal.state)?states[signal.state]:unfamiliarPreflight;
+    if(signal.state==="ready" && signal.adopted===true) {
+      return ["Adopted (existing host)", existingRow[1]+" Independently commissioned existing-host monitor adopted and bound to this exact machine, boot, Incus daemon, and disabled enrollment without prepared-image lineage. Existing configuration, active jobs and services are preserved; host revocation or re-enrollment revokes adoption automatically."];
+    }
+    if(signal.state==="observation_unavailable" || signal.state==="unknown") {
+      return [existingRow[0], "Existing-host monitor adoption is withheld: verify the independently signed existing-host commissioning receipt, active disabled enrollment, dedicated observer timestamp role, and restricted inventory probe. Existing host configuration and services remain untouched."];
+    }
+    if(signal.state==="ownership_mismatch") {
+      return [existingRow[0], existingRow[1]+" The existing-host commissioning contract, machine/boot identity, artifact or enrollment does not match; adoption was not recorded and the existing monitor was left unchanged."];
+    }
+    return [existingRow[0], existingRow[1]+" Existing-host diagnostic only: no monitor adoption is recorded until live enrollment and observer checks pass."];
+  }
   if(Object.hasOwn(preflightCommon,signal.state))return preflightCommon[signal.state];
   if(key==="incus" && signal.state!==incusState)return unfamiliarPreflight;
   const row=Object.hasOwn(states,signal.state)?states[signal.state]:unfamiliarPreflight;

@@ -42,6 +42,52 @@ test("HostPreflight renders independent Incus, ZFS witness, stock OpenZFS limita
     assert.match(verifiedHTML, /Compatible monitor adopted and bound to this exact host, boot, and enrollment/);
     assert.doesNotMatch(verifiedHTML, /Stock OpenZFS limitation/);
 
+    // 1b. Existing-host monitor adopted via independent commissioning (no prepared-image lineage).
+    const existingAdoptedHTML = renderToStaticMarkup(React.createElement(HostPreflight, {
+      incusState: "configured",
+      rootDriver: "dir",
+      preflight: {
+        incus: { state: "configured", category: "configured", reason_code: "configured_root", next_action: "preserve" },
+        zfs: { state: "stock_dir_existing", category: "configured", reason_code: "stock_dir_existing", next_action: "preserve" },
+        monitor: {
+          state: "ready", category: "configured", reason_code: "ready", next_action: "preserve",
+          activation: "fixed_ssh_command", adopted: true, lineage: "existing_host",
+        },
+      },
+    }));
+    assert.match(existingAdoptedHTML, /Adopted \(existing host\)/);
+    assert.match(existingAdoptedHTML, /Independently commissioned existing-host monitor adopted and bound to this exact machine, boot, Incus daemon, and disabled enrollment without prepared-image lineage/);
+    assert.match(existingAdoptedHTML, /Existing configuration, active jobs and services are preserved/);
+
+    // 1c. Existing-host monitor withheld: diagnostic only, exact external input explained.
+    const existingWithheldHTML = renderToStaticMarkup(React.createElement(HostPreflight, {
+      incusState: "manual_review",
+      rootDriver: "dir",
+      preflight: {
+        incus: { state: "manual_review", category: "partial", reason_code: "retained_or_partial", next_action: "operator_review_no_setup_changes" },
+        zfs: { state: "stock_dir_existing", category: "configured", reason_code: "stock_dir_existing", next_action: "preserve" },
+        monitor: {
+          state: "observation_unavailable", category: "unknown", reason_code: "monitor_observation_unavailable", next_action: "verify_evidence",
+          lineage: "existing_host",
+        },
+      },
+    }));
+    assert.match(existingWithheldHTML, /Existing-host monitor adoption is withheld: verify the independently signed existing-host commissioning receipt/);
+    assert.match(existingWithheldHTML, /Existing host configuration and services remain untouched/);
+
+    const existingMismatchHTML = renderToStaticMarkup(React.createElement(HostPreflight, {
+      incusState: "configured",
+      rootDriver: "dir",
+      preflight: {
+        incus: { state: "configured", category: "configured", reason_code: "configured_root", next_action: "preserve" },
+        monitor: {
+          state: "ownership_mismatch", category: "foreign_conflicting", reason_code: "ownership_mismatch", next_action: "review_ownership",
+          activation: "fixed_ssh_command", lineage: "existing_host",
+        },
+      },
+    }));
+    assert.match(existingMismatchHTML, /adoption was not recorded and the existing monitor was left unchanged/);
+
     // 2. Stock OpenZFS without witness: reports explicit limitation and withholds dir fallback.
     const stockLimitHTML = renderToStaticMarkup(React.createElement(HostPreflight, {
       incusState: "missing",

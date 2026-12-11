@@ -83,6 +83,56 @@ copy cannot prove a remote request did not commit. A lost or uncertain response
 requires checking the original receipt, never sending a second create.
 Unavailable receipts stay held. See [stock repository origination](tier2-repository-origination.md).
 
+## Existing and partially configured host monitor adoption
+
+For an existing or partially configured host without a prepared-image receipt,
+set `incus_setup.targets.<id>.monitor_commissioning.allow_existing_host: true`
+(default `false`). This selects the separate
+`garm-tier2-existing-host-monitor-commissioning/v1` signed receipt domain; a
+prepared-image receipt cannot be replayed as an existing-host contract, nor
+vice versa.
+
+Before recording an adoption, the gateway independently verifies:
+- the canonical Ed25519 receipt pinned by `receipt_sha256`, `publisher_file`,
+  `pressure_envelope_sha256`, `roster_sha256`, `observer_config_sha256`, and
+  `site_epoch`, within its bounded validity window (at most 24 hours);
+- the exact Add Server target ID, target scope digest, SSH host SPKI digest,
+  current `machine_id_sha256`, and current kernel `boot_id`;
+- the active `disabled` connected enrollment and approved connection revision
+  in the ledger (origin, scope, project, endpoint, storage pool, and daemon
+  SPKI), with no setup-anchor or host-provision receipt required;
+- a fresh mTLS `/1.0` read in which the configured Incus client certificate is
+  actually selected and the verified daemon leaf, server SPKI, origin, and
+  project scope match the signed contract;
+- the restricted zero-argument SSH monitor inventory and a fresh held
+  timestamp read on the existing observer TLS listener using the dedicated
+  timestamp client role.
+
+Adoption never starts, stops, replaces, or reconfigures the host's monitor or
+Incus services and never enables placement. Host revocation or re-enrollment
+revokes the adoption atomically in SQLite. When live enrollment or observer
+checks are unavailable, restricted inventory remains diagnostic-only
+(`absent`, `installed_inactive`, `installed_not_enrolled`,
+`installed_health_unknown`, `stale`, `ownership_mismatch`) and adoption is
+withheld. The Add Server preflight reports `lineage: "existing_host"` and
+whether adoption was recorded or withheld.
+
+Exact external inputs still required from the site trust owner (never
+fabricated by the controller):
+1. The signed existing-host commissioning receipt (issued offline with the
+   independently held publisher key) binding the exact machine, boot, Incus
+   daemon/client SPKIs, active disabled enrollment ID, observer SPKIs, and
+   dedicated timestamp TLS role.
+2. Protected root-owned (`0444`) receipt and publisher files, the dedicated
+   timestamp client key/certificate and CA, and the restricted SSH probe key
+   and unexpired `garm-tier2-monitor-inspect/v1` probe receipt on the target.
+3. For prerequisite package changes on existing/partial Debian 13 hosts, the
+   reviewed `dnsmasq-base` archive closure, pinned `man-db` trigger/confined
+   effect manifest, static worker/witness artifacts, and approval/witness keys.
+   Retained `config-files` package state, systemd/init service mutations, and
+   unpinned maintainer scripts or triggers remain outside the bounded worker
+   and require native host administration followed by re-inspection.
+
 No live action was used to validate source fixtures. Independently commission
 keys, scope, controller identity, backups and isolated acceptance before any
 deployment. Omit this optional configuration to use existing administration.
