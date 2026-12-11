@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,6 +20,9 @@ func openDirLaneReservationStore(t *testing.T) (*SQLiteStore, Tier1WriterEnvelop
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	const pool = "11111111-1111-4111-8111-111111111111"
 	ledger, identity := filepath.Join(dir, "lane.db"), filepath.Join(dir, "lane.id")
 	if err := InitializeActiveTier1SQLite(ctx, ledger, identity, tier1ActiveTestConfig(pool, pool)); err != nil {
