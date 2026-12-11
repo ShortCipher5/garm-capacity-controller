@@ -1,0 +1,38 @@
+name: production-entry-child
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  # The exact production allocation entry child only executes on a pinned
+  # 6.12.x kernel. GitHub-hosted images ship newer kernels, so this gate
+  # reports the environment and FAILS CLOSED there; run
+  # deploy/guarded-dir/verify_production_entry_child.sh on the disposable
+  # Debian 13 / 6.12.x VM (or point this job at a suitable self-hosted
+  # runner) to produce passing evidence. A parent pass or a skipped child
+  # never satisfies this gate.
+  production-entry-child:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version: 'stable'
+          cache: false
+      - name: Probe the environment and run the exact production entry child
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "uname: $(uname -sr)"
+          echo "filesystem: $(stat -f -c %T "$PWD")"
+          if ! uname -sr | grep -q ' 6\.12\.'; then
+            echo "BLOCKED: the production allocator pins Linux 6.12.x; this runner reports: $(uname -sr)" >&2
+            echo "Run deploy/guarded-dir/verify_production_entry_child.sh on the disposable Debian 13 VM with the pinned 6.12.x kernel to produce passing evidence." >&2
+            exit 1
+          fi
+          sudo ./deploy/guarded-dir/verify_production_entry_child.sh

@@ -68,35 +68,6 @@ jobs:
         if: matrix.go-version == 'stable'
         timeout-minutes: 10
         run: python3 -B -m unittest discover -s deploy/guarded-dir -p 'test_*.py' -v
-      - name: Require the real production allocation entry regression (root, ext4, exact child pass)
-        if: matrix.go-version == 'stable'
-        timeout-minutes: 4
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The unprivileged runner cannot execute the production AllocateStorage
-          # path, so the race suite only sees the subtest skip rolled into a
-          # parent pass. Compile the test binary and run it as root from a
-          # disposable directory on the runner's ext4 root filesystem, and
-          # require the exact fresh_and_resume child's terminal pass. A missing,
-          # skipped or failed child fails the gate with the verbose log printed.
-          work="$(mktemp -d /tmp/garm-dir-custody-root.XXXXXX)"
-          chmod 0755 "$work"
-          trap 'sudo rm -rf "$work"' EXIT
-          go test -c -o "$work/dircustody.test" ./internal/dircustody
-          cd "$work"
-          set +e
-          sudo ./dircustody.test -test.run '^TestAllocateStorageProductionEntryFreshAndResume$' -test.v > "$work/entry.log" 2>&1
-          status=$?
-          set -e
-          cat "$work/entry.log"
-          child_pass="$(grep -cF -- '--- PASS: TestAllocateStorageProductionEntryFreshAndResume/fresh_and_resume' "$work/entry.log" || true)"
-          child_bad="$(grep -cE -- '--- (SKIP|FAIL): TestAllocateStorageProductionEntryFreshAndResume/fresh_and_resume' "$work/entry.log" || true)"
-          if [ "$status" -ne 0 ] || [ "$child_pass" != "1" ] || [ "$child_bad" != "0" ]; then
-            echo "fresh_and_resume must pass exactly once as root on ext4 (exit=$status pass_lines=$child_pass skip_or_fail_lines=$child_bad)" >&2
-            exit 1
-          fi
-          echo "verified the real production allocation entry regression (fresh hold + resume, exported entry point)"
       - run: go vet ./...
       - name: Run Go race suite and require guarded stock recovery, custody, rollout, and turnover
         shell: bash
