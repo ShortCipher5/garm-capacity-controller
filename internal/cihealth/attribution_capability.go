@@ -202,6 +202,33 @@ func ProviderCustodyMatrix() AttributionCapabilityMatrix {
 	return m
 }
 
+// ProviderDiskCustodyMatrix extends ProviderCustodyMatrix for an owner that
+// has additionally bound the exact workload incarnation to its own block
+// device and occupied-filesystem reader. It is selected only for a concrete
+// counter source that positively reports that disk binding; without one, the
+// collector keeps ProviderCustodyMatrix and disk stays unavailable.
+func ProviderDiskCustodyMatrix() AttributionCapabilityMatrix {
+	m := ProviderCustodyMatrix()
+	for i := range m.Sources {
+		if m.Sources[i].Class != EvidenceProviderJobCustody {
+			continue
+		}
+		m.Sources[i].Proves = append(m.Sources[i].Proves,
+			FactDiskCounters, FactDiskReadBytes, FactDiskWriteBytes, FactDiskUsedBytes)
+		kept := m.Sources[i].NeverProves[:0]
+		for _, fact := range m.Sources[i].NeverProves {
+			switch fact {
+			case FactDiskCounters, FactDiskReadBytes, FactDiskWriteBytes, FactDiskUsedBytes:
+				continue
+			default:
+				kept = append(kept, fact)
+			}
+		}
+		m.Sources[i].NeverProves = kept
+	}
+	return m
+}
+
 // Supports reports whether any documented source positively proves the fact.
 func (m AttributionCapabilityMatrix) Supports(fact AttributionFact) bool {
 	for _, source := range m.Sources {

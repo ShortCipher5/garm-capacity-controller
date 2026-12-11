@@ -25,7 +25,7 @@ const (
 	counterWindowVersion    = "native-counter-window/v1"
 	counterWindowBudget     = 5 * time.Second
 	counterWindowReqBound   = 4096
-	counterWindowReplyBound = 512 << 10
+	counterWindowReplyBound = 1 << 20
 	counterWindowMaxPoints  = cihealth.NativeOwnerCounterPointLimit
 )
 
@@ -47,12 +47,17 @@ type CounterWindowRequest struct {
 
 // CounterWindowPoint is one bounded cgroup v2 sample read by the host-domain
 // owner while holding the original workload descriptor. Nil pointers mean
-// unavailable; measured zero remains &0. Disk counters are never transported.
+// unavailable; measured zero remains &0. Disk counters appear only when the
+// owner bound the exact original allocation to its own block device; the used
+// gauge is that runner's occupied filesystem bytes, never host free space.
 type CounterWindowPoint struct {
-	Before      time.Time `json:"before"`
-	After       time.Time `json:"after"`
-	CPUNanos    *uint64   `json:"cpu_ns,omitempty"`
-	MemoryBytes *uint64   `json:"ram_bytes,omitempty"`
+	Before         time.Time `json:"before"`
+	After          time.Time `json:"after"`
+	CPUNanos       *uint64   `json:"cpu_ns,omitempty"`
+	MemoryBytes    *uint64   `json:"ram_bytes,omitempty"`
+	DiskReadBytes  *uint64   `json:"disk_read_bytes,omitempty"`
+	DiskWriteBytes *uint64   `json:"disk_write_bytes,omitempty"`
+	DiskUsedBytes  *uint64   `json:"disk_used_bytes,omitempty"`
 }
 
 // CounterWindowResponse is the owner's authenticated, nonce-bound counter
@@ -68,6 +73,7 @@ type CounterWindowResponse struct {
 	AllocationObservedAt time.Time                       `json:"allocation_observed_at"`
 	OpeningObservedAt    time.Time                       `json:"opening_observed_at"`
 	ClosingObservedAt    time.Time                       `json:"closing_observed_at"`
+	DiskDevice           string                          `json:"disk_device,omitempty"`
 	Points               []CounterWindowPoint            `json:"points"`
 }
 
@@ -138,11 +144,18 @@ func (b *ownerCounterBridge) serveCounterWindow(w http.ResponseWriter, r *http.R
 
 	points := make([]CounterWindowPoint, 0, len(window.Points))
 	for _, pt := range window.Points {
+		if window.DiskDevice == "" && (pt.DiskReadBytes != nil || pt.DiskWriteBytes != nil || pt.DiskUsedBytes != nil) {
+			fail()
+			return true
+		}
 		points = append(points, CounterWindowPoint{
-			Before:      pt.Before.UTC(),
-			After:       pt.After.UTC(),
-			CPUNanos:    pt.CPUNanos,
-			MemoryBytes: pt.MemoryBytes,
+			Before:         pt.Before.UTC(),
+			After:          pt.After.UTC(),
+			CPUNanos:       pt.CPUNanos,
+			MemoryBytes:    pt.MemoryBytes,
+			DiskReadBytes:  pt.DiskReadBytes,
+			DiskWriteBytes: pt.DiskWriteBytes,
+			DiskUsedBytes:  pt.DiskUsedBytes,
 		})
 	}
 	reply := CounterWindowResponse{
@@ -153,6 +166,7 @@ func (b *ownerCounterBridge) serveCounterWindow(w http.ResponseWriter, r *http.R
 		AllocationObservedAt: window.AllocationObservedAt.UTC(),
 		OpeningObservedAt:    window.OpeningObservedAt.UTC(),
 		ClosingObservedAt:    window.ClosingObservedAt.UTC(),
+		DiskDevice:           window.DiskDevice,
 		Points:               points,
 	}
 	encoded, err := json.Marshal(reply)
@@ -345,14 +359,24 @@ func validCounterWindowResponse(reply CounterWindowResponse, want CounterWindowR
 		reply.ClosingObservedAt.After(now) {
 		return false
 	}
+	if reply.DiskDevice != "" && !validCounterDiskDevice(reply.DiskDevice) {
+		return false
+	}
 	var lastAfter time.Time
-	var lastCPU uint64
-	hasCPU := false
+	var lastCPU, lastRead, lastWrite uint64
+	hasCPU, hasRead, hasWrite := false, false, false
 	for _, pt := range reply.Points {
 		if pt.Before.IsZero() || pt.After.IsZero() || pt.After.Before(pt.Before) ||
 			pt.Before.Before(want.StartedAt) || pt.After.After(want.EndedAt) ||
 			pt.After.Sub(pt.Before) > cihealth.MaxJobResourceGap ||
-			(pt.CPUNanos == nil && pt.MemoryBytes == nil) {
+			(pt.CPUNanos == nil && pt.MemoryBytes == nil && pt.DiskReadBytes == nil && pt.DiskWriteBytes == nil && pt.DiskUsedBytes == nil) {
+			return false
+		}
+		if reply.DiskDevice == "" {
+			if pt.DiskReadBytes != nil || pt.DiskWriteBytes != nil || pt.DiskUsedBytes != nil {
+				return false
+			}
+		} else if pt.DiskUsedBytes == nil {
 			return false
 		}
 		if !lastAfter.IsZero() && !pt.After.After(lastAfter) {
@@ -364,7 +388,35 @@ func validCounterWindowResponse(reply CounterWindowResponse, want CounterWindowR
 			}
 			lastCPU, hasCPU = *pt.CPUNanos, true
 		}
+		if pt.DiskReadBytes != nil {
+			if hasRead && *pt.DiskReadBytes < lastRead {
+				return false
+			}
+			lastRead, hasRead = *pt.DiskReadBytes, true
+		}
+		if pt.DiskWriteBytes != nil {
+			if hasWrite && *pt.DiskWriteBytes < lastWrite {
+				return false
+			}
+			lastWrite, hasWrite = *pt.DiskWriteBytes, true
+		}
 		lastAfter = pt.After
+	}
+	return true
+}
+
+func validCounterDiskDevice(s string) bool {
+	major, minor, ok := strings.Cut(s, ":")
+	if !ok || major == "" || minor == "" || len(major) > 10 || len(minor) > 10 ||
+		(len(major) > 1 && major[0] == '0') || (len(minor) > 1 && minor[0] == '0') {
+		return false
+	}
+	for _, part := range []string{major, minor} {
+		for i := range len(part) {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
 	}
 	return true
 }

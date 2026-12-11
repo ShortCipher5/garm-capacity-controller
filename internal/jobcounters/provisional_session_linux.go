@@ -29,6 +29,7 @@ type ProvisionalSession struct {
 	mu       sync.Mutex
 	custody  *OriginalCustody
 	key      provisionalKernelKey
+	disk     DiskCustody
 	ring     provisionalPointRing
 	promoted bool
 	revoked  bool
@@ -47,6 +48,7 @@ func OpenProvisional(ctx context.Context, custody *OriginalCustody) (*Provisiona
 		return nil, fmt.Errorf("%w: provisional session custody lost", ErrProducer)
 	}
 	key := custody.kernelKeyLocked()
+	disk := custody.disk
 	bootID := custody.runtime.BootID
 	initPID := custody.initPID
 	startTick := custody.runtime.ProcessStartTicks
@@ -63,7 +65,7 @@ func OpenProvisional(ctx context.Context, custody *OriginalCustody) (*Provisiona
 	if !custody.Current() || !freshProbeActive(ctx, time.Now()) {
 		return nil, fmt.Errorf("%w: provisional session custody lost", ErrProducer)
 	}
-	return &ProvisionalSession{custody: custody, key: key}, nil
+	return &ProvisionalSession{custody: custody, key: key, disk: disk}, nil
 }
 
 // Sample captures one bounded pre-assignment cgroup observation into the
@@ -89,7 +91,7 @@ func (s *ProvisionalSession) Sample(ctx context.Context) error {
 	}
 
 	localBefore := time.Now()
-	pt, err := pointCapturer(ctx, cgroup, "")
+	pt, err := captureDisk(ctx, cgroup, s.disk)
 	localAfter := time.Now()
 
 	if err != nil || !freshProbeActive(ctx, localAfter) {

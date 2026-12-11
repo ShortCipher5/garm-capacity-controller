@@ -77,7 +77,10 @@ func (s *SQLiteStore) RecordDirCounter(ctx context.Context, route GuardedDirRout
 		now := s.now()
 		if err != nil || current != target || p.Before.IsZero() || p.Before.After(p.After) ||
 			p.After.After(now) || now.Sub(p.Before) > cihealth.MaxJobResourceGap || p.Inode == 0 || p.Inode != target.Original.CgroupInode ||
-			!p.CPUTimeNanos.Known && !p.MemoryBytes.Known || !p.CPUTimeNanos.Known && p.CPUTimeNanos.Value != 0 || !p.MemoryBytes.Known && p.MemoryBytes.Value != 0 {
+			!p.CPUTimeNanos.Known && !p.MemoryBytes.Known && !p.DiskReadBytes.Known && !p.DiskWriteBytes.Known && !p.DiskUsedBytes.Known ||
+			!validDirCounterValue(p.CPUTimeNanos) || !validDirCounterValue(p.MemoryBytes) ||
+			!validDirCounterValue(p.DiskReadBytes) || !validDirCounterValue(p.DiskWriteBytes) || !validDirCounterValue(p.DiskUsedBytes) ||
+			!validDirCounterValue(p.DiskAvailableBytes) || !validDirCounterValue(p.ThrottledNanos) || !validDirCounterValue(p.OOMKills) {
 			return ErrGuardedDirLifecycle
 		}
 		startClaim, err := guardedDirJobStartClaimAt(tx, target.RequestKey)
@@ -105,7 +108,9 @@ func (s *SQLiteStore) RecordDirCounter(ctx context.Context, route GuardedDirRout
 			if prevRaw == string(body) {
 				return nil
 			}
-			if p.Before.Before(prev.After) || !p.After.After(prev.After) || p.CPUTimeNanos.Known && prev.CPUTimeNanos.Known && p.CPUTimeNanos.Value < prev.CPUTimeNanos.Value {
+			if p.Before.Before(prev.After) || !p.After.After(prev.After) || dirCounterDecreased(prev.CPUTimeNanos, p.CPUTimeNanos) ||
+				dirCounterDecreased(prev.DiskReadBytes, p.DiskReadBytes) || dirCounterDecreased(prev.DiskWriteBytes, p.DiskWriteBytes) ||
+				dirCounterDecreased(prev.ThrottledNanos, p.ThrottledNanos) || dirCounterDecreased(prev.OOMKills, p.OOMKills) {
 				return ErrGuardedDirLifecycle
 			}
 		}
@@ -116,6 +121,12 @@ func (s *SQLiteStore) RecordDirCounter(ctx context.Context, route GuardedDirRout
 (SELECT sequence FROM guarded_dir_counter_points WHERE request_key=? ORDER BY sequence DESC LIMIT 1 OFFSET ?)`, key, key, contract.MaxAllocationWindowPoints)
 		return err
 	})
+}
+
+func validDirCounterValue(v cihealth.ResourceValue) bool { return v.Known || v.Value == 0 }
+
+func dirCounterDecreased(previous, latest cihealth.ResourceValue) bool {
+	return previous.Known && latest.Known && latest.Value < previous.Value
 }
 
 func dirAllocationUsage(ctx context.Context, tx *sql.Tx, key string, original nativeidentity.DirIncarnation, fact guardedDirJobFact) (*cihealth.ObservedAllocationUsage, error) {

@@ -10,7 +10,10 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/jobcounters"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/remotedisktelemetry"
 )
+
+var guardedDirUsageProbe = remotedisktelemetry.ProbeGuardedDirUsage
 
 const dirOwnerCountersPath = "/v1/native/dir/allocation-counters"
 
@@ -36,13 +39,21 @@ func (o *GuardedDirNativeOwner) AllocationCounters(ctx context.Context, original
 		o.config.Keeper.VerifyRetainedCurrent(ctx, o.config.Head) != nil {
 		return none, ErrUnavailable
 	}
+	usage, err := guardedDirUsageProbe(ctx, o.config.Allocation, o.config.Paths)
+	if err != nil || usage.AllocationSHA256 != o.config.Allocation.Digest() {
+		return none, ErrUnavailable
+	}
 	group, err := o.config.Native.OpenCounterGroup(ctx, o.prepared, o.guest)
 	if err != nil {
 		return none, err
 	}
 	defer group.Close()
-	point, err := jobcounters.Capture(ctx, group, "")
-	if err != nil || point.CgroupIno != original.CgroupInode || o.config.Native.VerifyGuardedDirRunning(ctx, o.prepared, o.guest) != nil {
+	point, err := jobcounters.Capture(ctx, group, usage.Device)
+	if err != nil || point.CgroupIno != original.CgroupInode || point.Device != usage.Device {
+		return none, ErrUnavailable
+	}
+	risk, err := jobcounters.ReadRisk(ctx, group)
+	if err != nil || o.config.Native.VerifyGuardedDirRunning(ctx, o.prepared, o.guest) != nil {
 		return none, ErrUnavailable
 	}
 	out := cihealth.AllocationCounterPoint{Before: point.Before, After: point.After, Device: point.CgroupDev, Inode: point.CgroupIno}
@@ -51,6 +62,22 @@ func (o *GuardedDirNativeOwner) AllocationCounters(ctx context.Context, original
 	}
 	if point.MemoryBytes != nil {
 		out.MemoryBytes = cihealth.ResourceValue{Known: true, Value: *point.MemoryBytes}
+	}
+	if point.DiskReadBytes != nil {
+		out.DiskReadBytes = cihealth.ResourceValue{Known: true, Value: *point.DiskReadBytes}
+	}
+	if point.DiskWriteBytes != nil {
+		out.DiskWriteBytes = cihealth.ResourceValue{Known: true, Value: *point.DiskWriteBytes}
+	}
+	out.DiskUsedBytes = cihealth.ResourceValue{Known: true, Value: usage.UsedBytes}
+	if usage.TotalBytes >= usage.UsedBytes {
+		out.DiskAvailableBytes = cihealth.ResourceValue{Known: true, Value: usage.TotalBytes - usage.UsedBytes}
+	}
+	if risk.ThrottledNanos != nil {
+		out.ThrottledNanos = cihealth.ResourceValue{Known: true, Value: *risk.ThrottledNanos}
+	}
+	if risk.OOMKills != nil {
+		out.OOMKills = cihealth.ResourceValue{Known: true, Value: *risk.OOMKills}
 	}
 	return out, nil
 }

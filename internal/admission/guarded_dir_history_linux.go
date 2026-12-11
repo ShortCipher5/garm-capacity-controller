@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
@@ -21,8 +22,57 @@ type DirJobHistoryRow struct {
 	RunnerID                           int64
 	Host, Profile                      string
 	Revision                           int64
+	Conclusion                         string
 	Resources                          Resources
 	Usage                              *cihealth.ObservedAllocationUsage
+}
+
+// GuardedDirHistoricalScopes lists distinct enrolled source/repository/workflow
+// scopes with an original guarded-dir assignment in [since, through]. It lets
+// advisory readers include workflows that were idle during the latest poll.
+func (s *SQLiteStore) GuardedDirHistoricalScopes(ctx context.Context, sourceID string, githubRepoIDs []int64, since, through time.Time, limit int) ([]cihealth.TrendScope, error) {
+	if s == nil || sourceID == "" || len(githubRepoIDs) == 0 || len(githubRepoIDs) > 256 || since.IsZero() || through.IsZero() || since.After(through) || limit <= 0 || limit > 256 {
+		return nil, ErrGuardedDirLifecycle
+	}
+	out := []cihealth.TrendScope{}
+	err := s.readTransaction(ctx, func(tx *sql.Tx) error {
+		var installed bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='guarded_dir_job_events')").Scan(&installed); err != nil || !installed {
+			return err
+		}
+		query := `SELECT DISTINCT json_extract(e.payload,'$.job.Attempt.RepositoryID'), json_extract(e.payload,'$.job.Attempt.WorkflowID')
+FROM guarded_dir_job_events e WHERE e.kind='assigned' AND json_extract(e.payload,'$.job.Attempt.Source')=?
+  AND json_extract(e.payload,'$.observed_at')>=? AND json_extract(e.payload,'$.observed_at')<=?
+  AND json_extract(e.payload,'$.job.Attempt.RepositoryID') IN (` + strings.TrimSuffix(strings.Repeat("?,", len(githubRepoIDs)), ",") + `)
+ORDER BY 1,2 LIMIT ?`
+		args := make([]any, 0, len(githubRepoIDs)+4)
+		args = append(args, sourceID, since.UTC().Format(time.RFC3339Nano), through.UTC().Format(time.RFC3339Nano))
+		for _, id := range githubRepoIDs {
+			if id <= 0 {
+				return ErrGuardedDirLifecycle
+			}
+			args = append(args, id)
+		}
+		args = append(args, limit)
+		rows, err := tx.QueryContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var scope cihealth.TrendScope
+			if err := rows.Scan(&scope.RepositoryID, &scope.WorkflowID); err != nil || scope.RepositoryID <= 0 || scope.WorkflowID <= 0 {
+				return ErrGuardedDirLifecycle
+			}
+			scope.Source = sourceID
+			out = append(out, scope)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // GuardedDirJobHistory reads only the original job, stock registration,
@@ -118,7 +168,7 @@ WHERE json_extract(c.payload,'$.repository_id')=? AND NOT EXISTS (
 			if err != nil || plan.Request.Host != a.Host || plan.Request.Pool != a.GARMPoolID {
 				return ErrGuardedDirLifecycle
 			}
-			row := DirJobHistoryRow{Job: fact.Job, ObservedAt: fact.ObservedAt, StartedAt: fact.StartedAt, CompletedAt: fact.CompletedAt, RunnerID: fact.RunnerID, Host: a.Host, Resources: plan.Request.Resources}
+			row := DirJobHistoryRow{Job: fact.Job, ObservedAt: fact.ObservedAt, StartedAt: fact.StartedAt, CompletedAt: fact.CompletedAt, RunnerID: fact.RunnerID, Host: a.Host, Conclusion: fact.Conclusion, Resources: plan.Request.Resources}
 			// A profile may since have been edited or retired. Select the immutable
 			// revision in force when this exact consumed grant was issued.
 			var raw, hash string

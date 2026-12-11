@@ -31,7 +31,12 @@ function snapshot(overrides = {}) {
     uncertainty: "sampled_peak_bound",
     host: {known: true, host: "host-a", cpu_budget_milli: "64000", cpu_allocated_milli: "4000", cpu_headroom_milli: "60000", ram_budget_bytes: "68719476736", ram_allocated_bytes: "4294967296", ram_headroom_bytes: "64424509440", fit: "fits"},
     warnings: ["sustained_cpu_pressure"],
-    disk: {state: "unavailable", peak_bytes: null, samples: 0, qualified: 20},
+    disk: {state: "unavailable", peak_bytes: null, suggested_bytes: null, samples: 0, qualified: 20},
+    confidence: "low",
+    confidence_reason: "minimum_samples_span_and_coverage",
+    percentiles: {cpu_p50_milli: "880", cpu_p95_milli: "900", ram_p50_bytes: "90", ram_p95_bytes: "96", disk_p95_bytes: null},
+    runner_size: {state: "tier_advised", current: "small", recommended: "medium", cpu_milli: "2000", ram_bytes: "2048", disk_bytes: "4096", reason: "smallest_configured_tier_meets_observed_target"},
+    right_sizing_review: {state: "not_candidate", reason: "increase_advised_or_blocked"},
     rejected: [{source: "registry_1", repository_id: "9007199254740993", workflow_id: "17", run_id: "7", attempt: "1", job_id: "100", reason: "stale"}],
     incomparable: 2,
     unverifiable: 0,
@@ -75,7 +80,10 @@ test("missing facts are null, unknown states and relaxed counts reject", () => {
   bad({coverage: "total"});
   bad({uncertainty: "exact_bound"});
   bad({uncertainty: ""});
-  const noPeaks = validateCISizingSnapshot(snapshot({observed: {cpu_peak_milli: null, ram_peak_bytes: null, cpu_saturated: 0, ram_saturated: 0}, uncertainty: ""}));
+  const noPeaks = validateCISizingSnapshot(snapshot({
+    observed: {cpu_peak_milli: null, ram_peak_bytes: null, cpu_saturated: 0, ram_saturated: 0}, uncertainty: "",
+    percentiles: {cpu_p50_milli: null, cpu_p95_milli: null, ram_p50_bytes: null, ram_p95_bytes: null, disk_p95_bytes: null},
+  }));
   assert.equal(noPeaks.sizing.observed.cpu_peak_milli, null);
   bad({freshness: {latest_primary_completion: null, age_ns: "0", fresh: true}});
   bad({freshness: {latest_primary_completion: "2026-01-02T00:00:00Z", age_ns: "1", fresh: true}});
@@ -84,8 +92,13 @@ test("missing facts are null, unknown states and relaxed counts reject", () => {
   bad({host: {known: false, host: "", cpu_budget_milli: "1", cpu_allocated_milli: null, cpu_headroom_milli: null, ram_budget_bytes: null, ram_allocated_bytes: null, ram_headroom_bytes: null, fit: "unknown"}});
   bad({host: {known: true, host: "host-a", cpu_budget_milli: "64000", cpu_allocated_milli: "4000", cpu_headroom_milli: "60000", ram_budget_bytes: "68719476736", ram_allocated_bytes: "4294967296", ram_headroom_bytes: "64424509440", fit: "unknown"}});
   bad({warnings: ["sustained_cpu_pressure", "sustained_cpu_pressure"]});
-  bad({disk: {state: "observed", peak_bytes: null, samples: 1, qualified: 20}});
-  bad({disk: {state: "unavailable", peak_bytes: "10", samples: 0, qualified: 20}});
+  bad({disk: {state: "observed", peak_bytes: null, suggested_bytes: null, samples: 1, qualified: 20}});
+  bad({disk: {state: "unavailable", peak_bytes: "10", suggested_bytes: null, samples: 0, qualified: 20}});
+  bad({disk: {state: "observed", peak_bytes: "100", suggested_bytes: "90", samples: 20, qualified: 20}});
+  bad({confidence: "high", outcome: "insufficient_history"});
+  bad({percentiles: {cpu_p50_milli: "950", cpu_p95_milli: "900", ram_p50_bytes: "90", ram_p95_bytes: "96", disk_p95_bytes: null}});
+  bad({runner_size: {state: "current_sufficient", current: "small", recommended: "", cpu_milli: null, ram_bytes: null, disk_bytes: null, reason: "installed_tier_meets_observed_target"}});
+  bad({right_sizing_review: {state: "review_candidate", reason: "sustained_low_p95_requires_manual_multi_window_review"}});
   bad({rejected: [{source: "registry_1", repository_id: "9007199254740993", workflow_id: "17", run_id: "7", attempt: "1", job_id: "100", reason: "joined_anyway"}]});
   // Out-of-scope identifiers are never retained: these reasons only count,
   // and a rejection record outside the advisory scope is refused.
@@ -96,6 +109,26 @@ test("missing facts are null, unknown states and relaxed counts reject", () => {
   assert.equal(validateCISizingSnapshot(unknownHost).sizing.host.known, false);
   const omitted = snapshot({unverifiable: 1, foreign: 3});
   assert.equal(validateCISizingSnapshot(omitted).sizing.foreign, 3);
+});
+
+test("multi-cohort sizing snapshots validate distinct cohorts and reject mismatched first entries", () => {
+  const first = snapshot().sizing;
+  const second = snapshot({
+    scope: {source: "registry_1", repository_id: "9007199254740993", workflow_id: "18"},
+    identity: {matrix: "", profile: "medium", revision: "rev-2"},
+    outcome: "unchanged",
+    cpu: {state: "unchanged", suggested: null, reason: ""},
+    confidence: "high",
+    confidence_reason: "forty_samples_fourteen_days_full_coverage",
+    runner_size: {state: "current_sufficient", current: "medium", recommended: "medium", cpu_milli: null, ram_bytes: null, disk_bytes: null, reason: "installed_tier_meets_observed_target"},
+    right_sizing_review: {state: "review_candidate", reason: "sustained_low_p95_requires_manual_multi_window_review"},
+    rejected: [],
+  }).sizing;
+  const multi = {state: "observed", observed_at: at, sizing: first, cohorts: [first, second]};
+  assert.equal(validateCISizingSnapshot(multi).cohorts.length, 2);
+  assert.throws(() => validateCISizingSnapshot({...multi, sizing: second}), /CI sizing response unavailable/);
+  assert.throws(() => validateCISizingSnapshot({...multi, cohorts: [first, first]}), /CI sizing response unavailable/);
+  assert.throws(() => validateCISizingSnapshot({...noData, cohorts: [first]}), /CI sizing response unavailable/);
 });
 
 test("sizing read is authorized, optional and fails closed", async () => {

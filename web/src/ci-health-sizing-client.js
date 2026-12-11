@@ -7,6 +7,9 @@ const outcomes = ["unreviewed", "increase_advised", "unchanged", "needs_manual_r
 const reasons = ["not_reviewed", "incomplete_cohort_coverage", "risk_evidence_present", "unsuccessful_jobs_present", "outcome_or_risk_unknown", "insufficient_primary_attempts", "insufficient_history_span", "missing_metric_coverage", "no_fresh_primary_completion", "change_exceeds_reviewed_bound", "within_oscillation_suppression_band"];
 const warnings = ["sustained_cpu_pressure", "sustained_ram_pressure", "insufficient_spare_capacity"];
 const rejectionReasons = ["incomparable_identity", "profile_changed", "stale", "duplicate"];
+const confidenceLevels = ["insufficient", "low", "moderate", "high"];
+const tierStates = ["unavailable", "current_sufficient", "tier_advised", "no_matching_tier"];
+const rightSizingStates = ["not_candidate", "review_candidate"];
 
 const object = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 function exactKeys(value, required, optional = []) {
@@ -36,17 +39,8 @@ const nullableDecimal = (value) => value === null || decimal(value, true);
 // validateCISizingSnapshot accepts only the exact reviewed-advisory wire.
 // Missing facts are null, never zero; unknown fields and relaxed enums reject
 // the whole response so a degraded server cannot show a confident advice.
-export function validateCISizingSnapshot(value) {
-  const fail = () => { throw new Error("CI sizing response unavailable."); };
-  if (!exactKeys(value, ["state", "sizing"], ["observed_at"])) fail();
-  if (value.state === "unavailable") {
-    if (Object.hasOwn(value, "observed_at") || value.sizing !== null) fail();
-    return value;
-  }
-  const observed = timestamp(value.observed_at);
-  if (value.state !== "observed" || !observed || !object(value.sizing)) fail();
-  const s = value.sizing;
-  if (!exactKeys(s, ["policy_version", "advisory_version", "outcome", "scope", "identity", "window", "freshness", "coverage", "samples", "observed", "installed", "cpu", "ram", "uncertainty", "host", "warnings", "disk", "rejected", "incomparable", "unverifiable", "foreign"]) ||
+function validateSizingCohort(s, fail) {
+  if (!exactKeys(s, ["policy_version", "advisory_version", "outcome", "scope", "identity", "window", "freshness", "coverage", "samples", "observed", "installed", "cpu", "ram", "uncertainty", "host", "warnings", "disk", "confidence", "confidence_reason", "percentiles", "runner_size", "right_sizing_review", "rejected", "incomparable", "unverifiable", "foreign"]) ||
       typeof s.policy_version !== "string" || !s.policy_version ||
       typeof s.advisory_version !== "string" || !s.advisory_version ||
       !outcomes.includes(s.outcome) ||
@@ -101,11 +95,35 @@ export function validateCISizingSnapshot(value) {
   } else if (s.host.host !== "" || !hostNumbers.every((n) => n === null)) fail();
   if (!Array.isArray(s.warnings) || s.warnings.length > warnings.length ||
       !s.warnings.every((w) => warnings.includes(w)) || new Set(s.warnings).size !== s.warnings.length) fail();
-  if (!exactKeys(s.disk, ["state", "peak_bytes", "samples", "qualified"]) ||
+  if (!exactKeys(s.disk, ["state", "peak_bytes", "suggested_bytes", "samples", "qualified"]) ||
       !["unavailable", "observed"].includes(s.disk.state) ||
       (s.disk.state === "observed") !== (s.disk.peak_bytes !== null) ||
       (s.disk.peak_bytes !== null && !decimal(s.disk.peak_bytes, true)) ||
+      !nullableDecimal(s.disk.suggested_bytes) ||
+      (s.disk.suggested_bytes !== null && (s.disk.state !== "observed" || BigInt(s.disk.suggested_bytes) <= BigInt(s.disk.peak_bytes))) ||
       !count(s.disk.samples, 1000) || !count(s.disk.qualified, 1000)) fail();
+  if (!confidenceLevels.includes(s.confidence) || typeof s.confidence_reason !== "string" || s.confidence_reason.length > 128 ||
+      (s.confidence === "insufficient") !== (s.outcome !== "increase_advised" && s.outcome !== "unchanged")) fail();
+  if (!exactKeys(s.percentiles, ["cpu_p50_milli", "cpu_p95_milli", "ram_p50_bytes", "ram_p95_bytes", "disk_p95_bytes"]) ||
+      ![s.percentiles.cpu_p50_milli, s.percentiles.cpu_p95_milli, s.percentiles.ram_p50_bytes, s.percentiles.ram_p95_bytes, s.percentiles.disk_p95_bytes].every((n) => nullableDecimal(n)) ||
+      (s.percentiles.cpu_p50_milli === null) !== (s.percentiles.cpu_p95_milli === null) ||
+      (s.percentiles.ram_p50_bytes === null) !== (s.percentiles.ram_p95_bytes === null) ||
+      (s.percentiles.cpu_p50_milli !== null && BigInt(s.percentiles.cpu_p50_milli) > BigInt(s.percentiles.cpu_p95_milli)) ||
+      (s.percentiles.ram_p50_bytes !== null && BigInt(s.percentiles.ram_p50_bytes) > BigInt(s.percentiles.ram_p95_bytes)) ||
+      (s.observed.cpu_peak_milli === null) !== (s.percentiles.cpu_p95_milli === null) ||
+      (s.observed.ram_peak_bytes === null) !== (s.percentiles.ram_p95_bytes === null)) fail();
+  const tier = s.runner_size;
+  if (!exactKeys(tier, ["state", "current", "recommended", "cpu_milli", "ram_bytes", "disk_bytes", "reason"]) ||
+      !tierStates.includes(tier.state) || typeof tier.current !== "string" || tier.current.length > 128 ||
+      typeof tier.recommended !== "string" || tier.recommended.length > 128 || typeof tier.reason !== "string" || tier.reason.length > 128 ||
+      ![tier.cpu_milli, tier.ram_bytes, tier.disk_bytes].every((n) => nullableDecimal(n)) ||
+      (tier.state === "tier_advised") !== (tier.recommended !== "" && tier.state !== "current_sufficient") ||
+      (tier.state === "current_sufficient" && (tier.recommended === "" || tier.cpu_milli !== null || tier.ram_bytes !== null || tier.disk_bytes !== null)) ||
+      (tier.state === "tier_advised" && (tier.cpu_milli === null || tier.ram_bytes === null)) ||
+      (tier.state === "unavailable" && tier.recommended !== "")) fail();
+  if (!exactKeys(s.right_sizing_review, ["state", "reason"]) ||
+      !rightSizingStates.includes(s.right_sizing_review.state) || typeof s.right_sizing_review.reason !== "string" || s.right_sizing_review.reason.length > 128 ||
+      (s.right_sizing_review.state === "review_candidate" && (s.confidence !== "high" || s.outcome !== "unchanged"))) fail();
   if (!Array.isArray(s.rejected) || s.rejected.length > 1000) fail();
   for (const r of s.rejected) {
     if (!exactKeys(r, ["source", "repository_id", "workflow_id", "run_id", "attempt", "job_id", "reason"]) ||
@@ -116,6 +134,31 @@ export function validateCISizingSnapshot(value) {
         r.source !== s.scope.source || r.repository_id !== s.scope.repository_id || r.workflow_id !== s.scope.workflow_id) fail();
   }
   if (!count(s.incomparable, 1000) || !count(s.unverifiable, 1000) || !count(s.foreign, 1000)) fail();
+}
+
+export function validateCISizingSnapshot(value) {
+  const fail = () => { throw new Error("CI sizing response unavailable."); };
+  if (!exactKeys(value, ["state", "sizing"], ["observed_at", "cohorts"])) fail();
+  if (value.state === "unavailable") {
+    if (Object.hasOwn(value, "observed_at") || Object.hasOwn(value, "cohorts") || value.sizing !== null) fail();
+    return value;
+  }
+  const observed = timestamp(value.observed_at);
+  if (value.state !== "observed" || !observed || !object(value.sizing)) fail();
+  validateSizingCohort(value.sizing, fail);
+  if (Object.hasOwn(value, "cohorts")) {
+    if (!Array.isArray(value.cohorts) || value.cohorts.length < 1 || value.cohorts.length > 16) fail();
+    const seen = new Set();
+    for (const cohort of value.cohorts) {
+      validateSizingCohort(cohort, fail);
+      if (cohort.window.as_of !== value.sizing.window.as_of) fail();
+      const key = [cohort.scope.source, cohort.scope.repository_id, cohort.scope.workflow_id, cohort.identity.matrix, cohort.identity.profile, cohort.identity.revision].join(":");
+      if (seen.has(key)) fail();
+      seen.add(key);
+    }
+    const first = value.cohorts[0];
+    if (JSON.stringify(first) !== JSON.stringify(value.sizing)) fail();
+  }
   return value;
 }
 
