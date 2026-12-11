@@ -12,7 +12,7 @@ func validateCommissioningMode(c configuration, provision, monitoring bool) erro
 		return nil
 	}
 	if c.Admin == nil || !c.Admin.EnableExperimentalManagement || c.Admin.IncusOnboarding == nil || !c.Admin.IncusOnboarding.GuidedEnrollment ||
-		(len(c.Admin.NativeRepositoryScopes) == 0 && (c.Admin.Tier2StockStage == nil || c.Admin.Tier2StockStage.ManualHandoff == nil)) ||
+		(c.Admin.Tier2StockStage != nil && c.Admin.Tier2StockStage.ManualHandoff == nil) ||
 		provision || monitoring || len(c.Pools) > 0 || len(c.Hosts) > 0 || len(c.PreparationPools) > 0 || len(c.StockProviderScopes) > 0 || len(c.NativeStock) > 0 ||
 		c.EnableGuardedNativeStock || c.EnableStockProvider || c.ActiveTier1Writer != nil || c.EnableActiveTier1Writer || c.NativeClaims != nil ||
 		c.AllocatorLoop != nil || c.EnableRemoteRunnerDisk || c.RemoteRunnerDisk != nil || c.Retirement != nil || c.NativeRetirement != nil || c.JobObserver != nil ||

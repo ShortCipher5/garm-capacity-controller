@@ -39,10 +39,13 @@ type Operation struct {
 	Instances []string `json:"instances"`
 }
 type Generation struct {
-	Allocation nativeidentity.DirAllocation `json:"allocation"`
-	State      string                       `json:"state"`
-	Instances  []Instance                   `json:"instances"`
-	Operations []Operation                  `json:"operations"`
+	OriginalSHA256 string                       `json:"original_sha256,omitempty"`
+	DeleteClaim    string                       `json:"delete_claim,omitempty"`
+	DeleteID       string                       `json:"delete_id,omitempty"`
+	Allocation     nativeidentity.DirAllocation `json:"allocation"`
+	State          string                       `json:"state"`
+	Instances      []Instance                   `json:"instances"`
+	Operations     []Operation                  `json:"operations"`
 }
 type Observation struct {
 	Host               string       `json:"host"`
@@ -75,7 +78,15 @@ func (o Observation) Complete() bool {
 			return false
 		}
 		seen[a.ID] = true
+		if g.State != "withdrawn" && (g.OriginalSHA256 != "" || g.DeleteClaim != "" || g.DeleteID != "") {
+			return false
+		}
 		switch g.State {
+		case "withdrawn":
+			if !digest(g.OriginalSHA256) || !digest(g.DeleteClaim) || !uuid(g.DeleteID) {
+				return false
+			}
+			fallthrough
 		case "retired":
 			if len(g.Instances) != 0 || len(g.Operations) != 0 {
 				return false

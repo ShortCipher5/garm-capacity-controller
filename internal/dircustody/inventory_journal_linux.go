@@ -5,6 +5,7 @@ package dircustody
 import (
 	"bytes"
 	"encoding/json"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/managedgarm"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"io"
 	"os"
@@ -29,6 +30,11 @@ func (j *InventoryJournal) Close() {
 	}
 }
 func OpenInventoryJournal(root, storage, handoff string, expected InitialHostCommission) (*InventoryJournal, error) {
+	for _, dir := range []string{root, storage, handoff} {
+		if managedgarm.ValidateSupervisorFilePath(filepath.Join(dir, "inventory-record")) != nil {
+			return nil, ErrHeld
+		}
+	}
 	r, err := lockDirectory(root)
 	if err != nil {
 		return nil, err

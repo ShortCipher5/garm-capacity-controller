@@ -27,9 +27,12 @@ import (
 )
 
 type inventoryRoute struct {
-	BirthConfig string                      `json:"birth_config"`
-	Source      dircustody.GenerationSource `json:"generation_source"`
-	LXCVersion  string                      `json:"lxc_version"`
+	OwnerJournal string                      `json:"owner_journal"`
+	OwnerPublic  string                      `json:"owner_public_key"`
+	Custody      fenceConfig                 `json:"custody_status"`
+	BirthConfig  string                      `json:"birth_config"`
+	Source       dircustody.GenerationSource `json:"generation_source"`
+	LXCVersion   string                      `json:"lxc_version"`
 }
 type inventoryConfig struct {
 	Enabled    bool                                 `json:"enable_inventory"`
@@ -122,6 +125,26 @@ func runInventory(ctx context.Context, mode, path string) error {
 			return dirinventory.ErrIncomplete
 		}
 		h := dirphysicalinventory.Route{Commission: dircustody.InitialHostCommission{Scope: scope, ServerSPKI: hex.EncodeToString(pin[:]), ObserverLeaf: c.Commissioning.ObserverLeaf}, Onboard: onboard, Root: c.StateDirectory, Storage: c.Storage.ReservationDir, Backing: c.Storage.BackingDirectory, Mount: c.Storage.SourceDirectory, Slice: slice, NativeSHA: c.Policy.NativeSHA256, LXCVersion: route.LXCVersion, Source: s, WriterKey: key}
+		h.OwnerPublic, err = hex.DecodeString(route.OwnerPublic)
+		if err != nil || len(h.OwnerPublic) != ed25519.PublicKeySize || !filepath.IsAbs(route.OwnerJournal) || filepath.Clean(route.OwnerJournal) != route.OwnerJournal {
+			return dirinventory.ErrIncomplete
+		}
+		h.OwnerJournal = route.OwnerJournal
+		for _, p := range []string{route.Custody.TLS.Key, route.Custody.TLS.Certificate, route.Custody.TLS.CA} {
+			if live && managedgarm.ValidateSupervisorFilePath(p) != nil {
+				return dirinventory.ErrIncomplete
+			}
+		}
+		ct, err := securefiles.LoadTLS(route.Custody.TLS)
+		if err != nil {
+			return err
+		}
+		custodian, err := dircustody.NewClient(route.Custody.Endpoint, route.Custody.Pin, ct)
+		if err != nil {
+			return err
+		}
+		h.CustodyStatus = custodian.Status
+
 		host.Routes = append(host.Routes, h)
 	}
 	handler, err := dirinventory.Handler(cfg.ReaderLeaf, host.Inventory)

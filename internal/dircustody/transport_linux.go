@@ -52,7 +52,13 @@ func exactJSON(r io.Reader, target any) bool {
 }
 
 func NewServer(address string, conf *tls.Config, c *Custodian, owner, reader string, leaseOnly ...string) (*http.Server, error) {
+	return NewInventoryAwareServer(address, conf, c, owner, reader, "", leaseOnly...)
+}
+func NewInventoryAwareServer(address string, conf *tls.Config, c *Custodian, owner, reader, inventory string, leaseOnly ...string) (*http.Server, error) {
 	pinned, own := exactTLS(conf)
+	if inventory != "" && (!validHash(inventory) || inventory == own || inventory == owner || inventory == reader) {
+		return nil, ErrHeld
+	}
 	if !addressOK(address) || pinned == nil || c == nil || !validHash(owner) || !validHash(reader) || own == owner || own == reader || owner == reader {
 		return nil, ErrHeld
 	}
@@ -62,13 +68,13 @@ func NewServer(address string, conf *tls.Config, c *Custodian, owner, reader str
 	}
 	if len(leaseOnly) == 1 {
 		lease = leaseOnly[0]
-		if lease != "" && (!validHash(lease) || lease == own || lease == owner || lease == reader) {
+		if lease != "" && (!validHash(lease) || lease == own || lease == owner || lease == reader || lease == inventory) {
 			return nil, ErrHeld
 		}
 	}
 	pinned.ClientCAs, pinned.ClientAuth = pinned.RootCAs, tls.RequireAndVerifyClientCert
 	pinned.VerifyConnection = func(state tls.ConnectionState) error {
-		if key := verifiedKey(&state); key == owner || key == reader || lease != "" && key == lease {
+		if key := verifiedKey(&state); key == owner || key == reader || inventory != "" && key == inventory || lease != "" && key == lease {
 			return nil
 		}
 		return ErrHeld
@@ -86,6 +92,10 @@ func NewServer(address string, conf *tls.Config, c *Custodian, owner, reader str
 		ctx, cancel := context.WithTimeout(r.Context(), 9*time.Second)
 		defer cancel()
 		key := verifiedKey(r.TLS)
+		if inventory != "" && key == inventory && r.URL.Path != "/v1/status" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		var response any
 		var err error
 		switch r.URL.Path {
@@ -106,7 +116,7 @@ func NewServer(address string, conf *tls.Config, c *Custodian, owner, reader str
 			}
 		case "/v1/status":
 			var req struct{}
-			if key == reader && exactJSON(r.Body, &req) {
+			if (key == reader || inventory != "" && key == inventory) && exactJSON(r.Body, &req) {
 				response, err = c.Status(ctx)
 			}
 		case "/v1/receipt", "/v1/recover", "/v1/checkpoint":

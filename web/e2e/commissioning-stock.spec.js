@@ -28,6 +28,8 @@ test("prepares two returned disabled pools and signed first-generation activatio
         browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||undefined,args:["--ignore-certificate-errors-spki-list="+spki]});
         page=await browser.newPage();
         page.setDefaultTimeout(12000);
+      }
+      if(page.url()==="about:blank" || new URL(page.url()).origin!==url) {
         await page.goto(url);
         await page.getByLabel("Admin read token").fill("a".repeat(64));
         await page.getByRole("button",{name:"Connect read-only"}).click();
@@ -45,7 +47,9 @@ test("prepares two returned disabled pools and signed first-generation activatio
         await form.getByLabel("Audit reason").fill("Review original for separate fixture writer activation");
         await form.getByLabel("Management write token").fill("b".repeat(64));
         await form.getByRole("button",{name:"Apply reviewed action"}).click();
-        await expect(panel.getByText(/Writer activation receipt \d+ for pool/)).toContainText(pool);
+        const prepared=panel.getByText(/Writer activation receipt \d+ for pool/);
+        await expect(prepared).toContainText(pool);
+        await expect(prepared).toContainText("Keep this native GARM pool disabled");
       } else if (phase==="group") {
         const panel=page.locator("#broker-policy");
         await panel.getByRole("button",{name:"Reload policy (discard edits)"}).click();
@@ -76,13 +80,22 @@ test("prepares two returned disabled pools and signed first-generation activatio
         const original=JSON.parse(await receipt.locator("pre").innerText());
         expect(original.scope).toMatchObject({host,repository_id:repo,pool_id:pool});
         expect(original.receipt_sha256).toMatch(/^[a-f0-9]{64}$/);
+      } else if (phase==="pending") {
+        const panel=page.getByRole("region",{name:"Commissioned pools"});
+        await panel.getByRole("button",{name:"Load commissioned pools"}).click();
+        const row=panel.getByRole("row").filter({hasText:pool});
+        await expect(row).toContainText(host);
+        const handoff=row.getByText(/the GARM administrator enables native pool/);
+        await expect(handoff).toContainText(pool);
+        await expect(handoff).toContainText(repo);
+        await expect(handoff).toContainText("minimum idle runners set to 0");
       } else {throw Error("Unexpected stage "+phase);}
       checked.push([phase,pool]);
       fixture.stdin.write("applied "+phase+" "+pool+"\n");
     }
     const [code]=await done;
     expect(code,log).toBe(0);
-    expect(checked.map(([stage])=>stage)).toEqual(["route","route","group","birth","birth"]);
+    expect(checked.map(([stage])=>stage)).toEqual(["route","route","group","birth","birth","pending"]);
     expect(new Set(checked.map(([,pool])=>pool)).size).toBe(2);
   } catch (error) { if(page) console.error((await page.locator("body").innerText()).slice(0,7500));throw error;
   } finally {fixture.stdin.end();fixture.kill();await browser?.close();await rm(dir,{recursive:true,force:true});}

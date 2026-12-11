@@ -61,6 +61,16 @@ python3 qualification/guardeddir/run_acceptance.py \
 
 `verify-outcome` rejects mock/local-test evidence classes, unfilled templates, stale readiness or fence proofs, unsupported host/Incus/GARM versions, missing `lost_ack` or `restart_restore` evidence, out-of-order timestamps (e.g. B starting before A releases, job assigned before START, retirement before intake closure), mismatched IDs/checkpoints, double releases, or any unauthorized physical write. It also rejects missing, skipped, failed, ineligible, stale, or wrong-host host-onboarding evidence and missing, failed, or observation-only independent storage-exclusion evidence for either host, including an exclusion authority binding that does not match that host's turnover allocation.
 
+## Source-side kernel readback
+
+On a dedicated disposable Linux 6.12 guest with cgroup v2 and a clean loop-device inventory, run the source-side inventory regression as root. It reads the actual process namespaces, executable identities, file descriptors, mounts and block devices. It also checks rejection of a different service digest and an unexpected backing file. Save the full test output and the exact source revision.
+
+```sh
+GARM_TEST_PHYSICAL_INVENTORY_KERNEL=1 go test -race -count=1 -v ./internal/dirphysicalinventory -run '^TestLinuxInventoryKernelReadback$'
+```
+
+Record this result with repository validation. Installed acceptance additionally requires the two actual commissioned hosts, independently retained custody evidence and completed stock workflow jobs described in the [operator runbook](../../deploy/guarded-dir/OPERATOR_RUNBOOK.md#fleet-console-and-disposable-upgrade).
+
 ## Operator Rollback
 
 Use `deploy/guarded-dir/rollback-dir-scaling.sh` to pause new placements first without erasing charges or journals.

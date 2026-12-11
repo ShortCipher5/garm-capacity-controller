@@ -513,7 +513,7 @@ func TestCustodianBusyStorageRebootAndRestartDuringRetirementDiagnostics(t *test
 			t.Fatalf("receipt failed after recovery: %v", err)
 		}
 		st, err := reopened.Status(t.Context())
-		if err != nil || st.State != "retired_published" || st.TerminalCheckpoint == nil {
+		if err != nil || st.State != "retired_published" || st.TerminalCheckpoint == nil || st.WithdrawnOriginal != original.Digest() || st.WithdrawnDeleteClaim != req.DeleteClaim || st.WithdrawnDeleteID != req.DeleteID || !validHash(st.WithdrawnProcessRecord) {
 			t.Fatalf("expected retired_published status, got %+v err=%v", st, err)
 		}
 	})
@@ -698,6 +698,35 @@ func TestCustodianStatusOverMTLS(t *testing.T) {
 	if err != nil || st.State != "read_only_recovery" || st.AllocationSHA256 != e.Allocation.Digest() {
 		t.Fatalf("unexpected mTLS custodian status: %+v err=%v", st, err)
 	}
+	inventoryLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inventory, err := NewInventoryAwareServer(inventoryLn.Addr().String(), serverTLS, c, ownerSPKI, strings.Repeat("8", 64), readerSPKI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = inventory.ServeTLS(inventoryLn, "", "") }()
+	t.Cleanup(func() { _ = inventory.Close() })
+	observer, err := NewClient("https://"+inventoryLn.Addr().String(), serverSPKI, readerTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual, err := observer.Status(t.Context())
+	if err != nil || actual.AllocationSHA256 != st.AllocationSHA256 {
+		t.Fatal(actual, err)
+	}
+	for _, path := range []string{"/v1/lease", "/v1/retire", "/v1/recover", "/v1/receipt", "/v1/checkpoint"} {
+		res, err := observer.http.Post("https://"+inventoryLn.Addr().String()+path, "application/json", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusForbidden {
+			t.Fatalf("inventory role %s returned %d", path, res.StatusCode)
+		}
+	}
+
 	// Ensure unexpected method fails closed.
 	resp, err := readerClient.http.Get("https://" + ln.Addr().String() + "/v1/status")
 	if err != nil {

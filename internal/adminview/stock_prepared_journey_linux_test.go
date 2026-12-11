@@ -341,6 +341,17 @@ func activateNewStockFixture(t *testing.T, h *Handler, read, write, ledger, iden
 	if _, ok := disabledCheck(first, job, time.Now()); ok {
 		t.Fatal("disabled native stock pool eligible for first job")
 	}
+	if browser != nil {
+		active, err := New(store, read, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = active.SetFleetConsole(browser.url); err != nil {
+			t.Fatal(err)
+		}
+		pending := startCommissioningBrowser(t, active)
+		pending.step(t, "pending", sc.Host, sc.RepositoryID, sc.PoolID)
+	}
 	enableStock()
 	wrongWorkflow := job
 	wrongWorkflow.WorkflowDefinitionID++

@@ -766,7 +766,7 @@ func TestGuardedDirInstalledStockCreateBrokerCommissionToRelease(t *testing.T) {
 	verifyInstalledStockOriginalRelease(t, env, recA.Handle, deliveredMed)
 }
 
-func verifyInstalledStockOriginalRelease(t *testing.T, env *installedPathFixtureEnv, handle string, deliveredMed *protectedboot.ControlPlaneMediation) {
+func verifyInstalledStockOriginalRelease(t *testing.T, env *installedPathFixtureEnv, handle string, deliveredMed *protectedboot.ControlPlaneMediation, beforeRelease ...func(string)) {
 	t.Helper()
 	ctx := t.Context()
 	// 2. Drive real v2.338.2 runner traffic over TLS CONNECT using ONLY the delivered CA PEM & ProxyURL!
@@ -801,11 +801,14 @@ func verifyInstalledStockOriginalRelease(t *testing.T, env *installedPathFixture
 	if err != nil || held.Allocated.Global.Runners != 1 {
 		t.Fatalf("intake readback credited capacity before physical retirement: %+v %v", held.Allocated, err)
 	}
-	env.allowStorage.Store(true)
 	delOpA, err := gatewayDeleteOperationID(env.f.authA, handle)
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, observe := range beforeRelease {
+		observe(delOpA)
+	}
+	env.allowStorage.Store(true)
 	rel1, err := env.provider.DeleteStockProviderWithReason(ctx, delOpA, 1, handle, env.f.authA)
 	if err != nil || rel1.Receipt.Outcome != gateway.DeletionReleased || env.owner.retireWrites.Load() != 1 {
 		t.Fatalf("expected atomic single release, got %+v %v writes=%d", rel1, err, env.owner.retireWrites.Load())

@@ -40,6 +40,7 @@ type configuration struct {
 	Anchor              writeranchor.ClientConfig    `json:"anchor"`
 	AnchorOwner         string                       `json:"anchor_client_spki_sha256"`
 	OwnerClient         string                       `json:"owner_client_spki_sha256"`
+	InventoryReader     string                       `json:"inventory_reader_spki_sha256,omitempty"`
 	ReaderClient        string                       `json:"reader_client_spki_sha256"`
 	OwnerPublic         string                       `json:"owner_receipt_public_key_hex"`
 	Enforcer            string                       `json:"enforcer_public_key_hex"`
@@ -185,7 +186,7 @@ func serve(ctx context.Context, c configuration, allowPlatformCustody bool) erro
 			return err
 		}
 	}
-	server, err := dircustody.NewServer(c.Listen, trust, custodian, c.OwnerClient, c.ReaderClient, c.LeaseOnly)
+	server, err := dircustody.NewInventoryAwareServer(c.Listen, trust, custodian, c.OwnerClient, c.ReaderClient, c.InventoryReader, c.LeaseOnly)
 	if err != nil {
 		return err
 	}

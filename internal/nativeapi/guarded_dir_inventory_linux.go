@@ -154,5 +154,6 @@ func ReadDirCapsuleInventory(ctx context.Context, a nativeidentity.DirAllocation
 	if !verify() || !live() {
 		return zero, ErrNative
 	}
+	slices.SortFunc(out.Operations, func(a, b dirinventory.Operation) int { return strings.Compare(a.ID, b.ID) })
 	return out, nil
 }

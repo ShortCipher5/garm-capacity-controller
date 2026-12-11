@@ -831,7 +831,7 @@ func main() {
 		config.Admin.EnableBootstrap = true
 	}
 	if *checkConfig {
-		if checkStaticConfig(config, *provision) != nil {
+		if validateCommissioningMode(config, *provision, *monitoring) != nil || checkStaticConfig(config, *provision) != nil {
 			fmt.Fprintln(os.Stderr, "gateway static configuration check failed")
 			os.Exit(1)
 		}

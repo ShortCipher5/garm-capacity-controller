@@ -151,3 +151,73 @@ func TestGuardedDirInventoryExpiryAndColdRecovery(t *testing.T) {
 		t.Fatal("recovery did not cross a newly completed barrier")
 	}
 }
+
+func TestInstalledGuardedDirInventoryFollowsOriginalWithdrawal(t *testing.T) {
+	ctx := t.Context()
+	env := setupInstalledPathEnv(t, nil, false, true)
+	if _, err := env.provider.CreateStockProvider(ctx, env.opA, 1, env.bootA, env.f.authA); err == nil {
+		t.Fatal("fixture did not lose original CREATE acknowledgment")
+	}
+	original, err := env.provider.RecoverStockProviderCreate(ctx, 1, env.bootA, env.f.authA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := env.owner.original.Load()
+	if i == nil || i.PreStart.Allocation != env.a {
+		t.Fatal("writer fixture has no exact running original")
+	}
+	src := env.f.dirStockSource
+	stock, err := garmapi.NewManagedControllerInventory(src.Endpoint, src.ManagedServerKeyPin, src.ManagedControllerID, src.TLS, []string{"stock"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stock.Close()
+	observed := dirinventory.Observation{Host: env.a.Host, HostIdentitySHA256: nativeidentity.Fingerprint([]byte("dedicated fixture host")),
+		BootID: env.a.BootID, Generations: []dirinventory.Generation{{Allocation: env.a, State: "allocated",
+			Instances:  []dirinventory.Instance{{Name: i.PreStart.NativeName, ResourceID: i.PreStart.ResourceID, Running: true}},
+			Operations: []dirinventory.Operation{{ID: i.StartOperation, Status: 200, Instances: []string{i.PreStart.NativeName}}}}}}
+	reconciler := GuardedDirInventoryReconciler{Store: env.store, Stock: stock, Hosts: map[string]GuardedDirHostInventory{
+		env.a.Host: func(context.Context) (admission.GuardedDirInventoryHost, error) {
+			got := observed
+			got.ObservedAt = time.Now().UTC()
+			return got, nil
+		},
+	}}
+	refresh := func(want int64) {
+		t.Helper()
+		if err := reconciler.Refresh(ctx); err != nil {
+			s, _ := env.store.ReadSnapshot(ctx)
+			t.Fatalf("inventory phase: %v, hold=%s", err, s.GuardedInventoryHold)
+		}
+		state, err := env.store.ReadSnapshot(ctx)
+		if err != nil || !state.Ready || state.Allocated.Global.Runners != want || len(state.Inventory) != 0 {
+			t.Fatalf("readiness=%t runners=%d inventory=%+v error=%v", state.Ready, state.Allocated.Global.Runners, state.Inventory, err)
+		}
+	}
+	refresh(1)
+	env.owner.mu.Lock()
+	mediation := env.owner.capturedPayload.Mediation
+	env.owner.mu.Unlock()
+	verifyInstalledStockOriginalRelease(t, env, original.Handle, mediation, func(operation string) {
+		receipt, err := env.provider.DeleteStockProviderWithReason(ctx, operation, 1, original.Handle, env.f.authA)
+		if err == nil || receipt.Receipt.Outcome != "" {
+			t.Fatalf("original released before positive storage completion: %+v %v", receipt, err)
+		}
+		leaf := nativeidentity.Fingerprint(env.f.dirOwnerTLS.Certificates[0].Certificate[0])
+		deleted, err := env.store.ReadActiveGuardedDirDelete(ctx, env.pinA, 1, leaf)
+		if err != nil || deleted.Original != *i {
+			t.Fatalf("retained original delete needed before physical withdrawal: %+v %v", deleted, err)
+		}
+		env.allowStorage.Store(true)
+		// The isolated storage fixture now has a positive withdrawal, but the
+		// actual writer has yet to issue its canonical release.
+		observed.Generations = []dirinventory.Generation{{Allocation: env.a, State: "withdrawn", OriginalSHA256: i.Digest(),
+			DeleteClaim: deleted.Claim, DeleteID: deleted.Operation, Instances: []dirinventory.Instance{}, Operations: []dirinventory.Operation{}}}
+		refresh(1)
+	})
+	observed.Generations = []dirinventory.Generation{{Allocation: env.a, State: "retired",
+		Instances: []dirinventory.Instance{}, Operations: []dirinventory.Operation{}}}
+	refresh(0)
+	observed.Generations = []dirinventory.Generation{}
+	refresh(0)
+}

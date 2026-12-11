@@ -141,6 +141,28 @@ authenticated API responses in access-controlled storage. Post the commit,
 CI links, case outcomes and a restricted evidence reference to #919. Preserve
 the original bytes when producing a redacted copy for review.
 
+### Choose the guarded fleet topology
+
+Each guarded server can run one live allocation at a time. Size the shared
+runner limit using the number of eligible physical servers and the available
+CPU, RAM and disk after headroom. Each additional pool on the same server
+competes for that server’s slot. It keeps its own native identity, credentials
+and retirement journal.
+
+For two repositories with failover to either of two servers, commission four
+stock pools, one for each repository and server pairing. Give each pair for
+the same repository compatible job labels and a supported image. The
+disposable renderer’s `--four-routes` example exercises this mapping.
+The default two-pool example assigns each repository to its own server. Both
+examples use a shared group budget.
+
+Set minimum idle to zero for guarded pools. A guarded allocation needs a
+verified queued job from an approved workflow. Ordinary stock pools support
+warm idle subject to their configured capacity. Enabling a pool on the
+active writer requires a previously commissioned scope. Adding a new
+server or native trust scope requires a separate commissioning and activation
+procedure. An existing active ledger retains its original trust scope.
+
 ### Pin the installation
 
 Obtain the full 40-character SHA and exact-head CI run URLs from the reviewed
@@ -239,6 +261,10 @@ Use this sequence for a new v32 runtime ledger. The manual pilot in §3–4 uses
 pre-enrolled physical allocations. For unattended operation, the host, stock
 and writer roles establish their identities before any backing file exists.
 
+Initialize the v32 ledger with `capacity-ledger initialize --destination "$LEDGER" --identity-file "$IDENTITY" --policy "$INITIAL_POLICY"`. For a new site the reviewed initial policy supplies the global budget, `max_observation_age_ns`, and explicit empty JSON objects for `hosts` and `pools`. Set `commissioning_only: true` in the protected gateway configuration and start `capacity-gateway` with `--allow-experimental-management` and `--allow-experimental-onboarding-probes`. Configure the guided enrollment targets and their protected transports. Add the independently scoped stock registration and host setup configuration and required role flags when those operations are used. Leave the provisioning and monitoring flags off and omit provider host and pool routes.
+
+Restart the commissioning gateway with the same database, independent identity, management journal and pinned connections. Read the authenticated overview and reopen the original registration and prepared-route receipts. Repeat discovery for any unconsumed host review. Hosts and prepared routes keep their recorded limits through restart. Stop the commissioning process before step 4. The activated ledger then belongs to the new writer.
+
 1. **Prepare each host.** Install the reviewed system binaries, the host's
    machine-identity digest, original native certificate and protected key,
    pinned read-only commissioning credentials, restricted birth client and
@@ -325,6 +351,54 @@ and writer roles establish their identities before any backing file exists.
    original's positive retirement evidence and ledger release appear. Check
    the second host's first birth after that release. Continue with the
    installed three-job acceptance below.
+
+### Qualify the dedicated physical inventory reader
+
+Use `hosts/<physical-host>/dir-onboard-lanes.json` for the unattended
+host setup. The physical reader covers the whole dedicated machine across
+all commissioned pools. An existing host-wide Incus daemon, VM manager,
+unrelated attached loop device or unknown workload keeps the host held.
+The coexistence pilot retains its separate onboarding file.
+
+1. Install the per-physical-host `roles/inventory/inventory-lanes.json` as
+   `/etc/garm-dir-inventory/config.json` and the supplied
+   `garm-dir-physical-inventory.service` unit. Keep all enrolled pool routes
+   together in that file. Install the writer's dedicated inventory reader
+   leaf and server SPKI, and the host reader's separate current-fence and
+   custody-status leaves. Install the original native owner's public receipt
+   key. The inventory service reads host procfs, sysfs and original journals
+   in PID 1's PID and mount namespaces. Place each route's empty root-owned
+   birth, storage reservation and public handoff directories before first
+   commissioning. Create the commissioned capsule slices through systemd and
+   retain them when empty so `cgroup.events` positively reports zero.
+2. Discover the fixed service baseline on the clean dedicated host after
+   installing and starting its reviewed background services. Temporarily
+   override the inventory unit's `ExecStartPre=` and `ExecStart=` with empty
+   assignments and set its start command to
+   `/usr/libexec/garm-capacity/capacity-dir-lane-birth inventory-discover /etc/garm-dir-inventory/config.json`.
+   Use `Type=oneshot`, `Restart=no` and
+   `StandardOutput=file:/etc/garm-dir-inventory/discovered-services.json`
+   for this run. Start the unit in its own cgroup using the approved
+   commissioning marker. Review the returned executable, SHA-256 and exact
+   cgroup against installed package manifests and the effective service
+   units. Exercise the qualified host service lifecycle and include measured
+   entries for intermittently active reviewed services. Copy the reviewed
+   array into `system_services`. Discovery never changes capacity or approves
+   its own output. The fixture contains only an example PID 1 digest.
+3. Remove the discovery override, reload systemd, set `enable_inventory`
+   after commissioning, and run `capacity-dir-lane-birth inventory-check
+   /etc/garm-dir-inventory/config.json`. Start the physical reader and verify
+   that the writer's reconciliation lists the correct boot and every host.
+   A service restart with its reviewed executable and cgroup may change PID.
+   A new executable or scope, kernel read error, foreign backing or partial
+   generation keeps admission held pending a fresh complete sample.
+4. Capture the empty host inventory, the original charged Incus instance and
+   the physical withdrawal before ledger release. A withdrawn original
+   requires the retained native PID exit, the storage keeper's terminal
+   checkpoint and the original delete identifiers. The writer continues
+   accounting for that charge until it verifies its ordinary release chain.
+   Save a separate sample after the signed writer terminal reaches the
+   immutable handoff, including a restart without subsequent queued work.
 
 ### Commission and capture baseline
 

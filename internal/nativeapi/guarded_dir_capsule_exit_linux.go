@@ -136,6 +136,8 @@ func readCapsuleRecord(directory *os.File, name string, uid uint32) ([]byte, err
 	return raw, nil
 }
 
+func (p RetainedCapsuleExit) ProcessRecord() string { return p.statement.ProcessRecord }
+
 func (p RetainedCapsuleExit) KeeperHead() writeranchor.Head { return p.statement.KeeperHead }
 
 // ReconnectRetainedCapsuleTerminal requires the writer's independently

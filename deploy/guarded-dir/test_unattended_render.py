@@ -48,6 +48,25 @@ class UnattendedConfiguration(unittest.TestCase):
             self.assertEqual(len(allowed), count)
             self.assertEqual(len(set(w["dir_lane_provisioners"])), count)
             self.assertEqual(len(w["guarded_dir"]), count)
+            jobs = w["guarded_dir_jobs"]
+            writer_reader = json.loads(Path(jobs["github_config"]).read_text())
+            expected_repositories = {
+                (s["repository_id"], s["repository_numeric_id"])
+                for s in (entry["initial_commissioning"]["scope"] for entry in w["guarded_dir"])
+            }
+            self.assertEqual(len(expected_repositories), 2)
+            self.assertEqual({(p["garm_id"], p["github_id"]) for p in jobs["repositories"]}, expected_repositories)
+            self.assertEqual(len(jobs["repositories"]), 2)
+            self.assertEqual(Path(writer_reader["github_token_file"]).stat().st_mode & 0o777, 0o600)
+            altered = json.loads(writer.read_text())
+            altered["guarded_dir_jobs"]["repositories"][0]["github_id"] += 1
+            wrong_pin = rendered / "wrong-repository-pin.json"
+            wrong_pin.write_text(json.dumps(altered))
+            wrong_pin.chmod(0o600)
+            result = subprocess.run([bins / "capacity-tier1-writer", "serve", "--allow-experimental-tier1-writer",
+                                     "--allow-experimental-guarded-dir-writer", "--check-config", "--config", wrong_pin],
+                                    cwd=REPO, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
             route_paths = {}
             if count == 4:
                 routes = json.loads((rendered / "four-pool-routes.json").read_text())
@@ -75,6 +94,12 @@ class UnattendedConfiguration(unittest.TestCase):
                 path = route_paths.get(a["garm_pool_id"], rendered / "hosts" / a["host"] / "lane-provisioner.json")
                 invoke(bins / "capacity-dir-lane-provisioner", "check", path)
                 c = json.loads(path.read_text())
+                lane_reader = c["demand_garm"]["github"]
+                self.assertEqual(writer_reader["github_endpoint"], lane_reader["endpoint"])
+                self.assertEqual(writer_reader["github_authority"], lane_reader["authority"])
+                self.assertEqual(Path(writer_reader["github_ca_file"]).read_bytes(), Path(lane_reader["tls"]["ca"]).read_bytes())
+                self.assertEqual({(r["GarmID"], r["Owner"], r["Name"]) for r in writer_reader["repositories"]},
+                                 {(r["garm_id"], r["owner"], r["name"]) for r in lane_reader["repositories"]})
                 self.assertFalse(c["enable_lane_provisioner"])
                 self.assertFalse(Path(c["lane_root"]).exists())
                 self.assertFalse(Path(c["commissioned_marker"]).exists())

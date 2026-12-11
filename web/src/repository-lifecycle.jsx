@@ -165,7 +165,7 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
             <button type="button" className="quiet" disabled={busy} onClick={()=>setConfirmAction("withdraw-stage")}>Withdraw inactive pool link</button>
           )}
           {canWrite && view.stock_handoff?.new_route && !view.in_broker_policy && <button type="button" disabled={busy} onClick={()=>setConfirmAction("prepare-route")}>Prepare new pool for writer activation</button>}
-          {view.stock_handoff?.prepared_route && <p>Writer activation receipt {view.stock_handoff.prepared_route.sequence} for pool <code>{view.stock_handoff.prepared_route.pool_id}</code>.</p>}
+          {view.stock_handoff?.prepared_route && <p>Writer activation receipt {view.stock_handoff.prepared_route.sequence} for pool <code>{view.stock_handoff.prepared_route.pool_id}</code>. Keep this native GARM pool disabled until the active writer authorizes first-generation capacity.</p>}
           {canWrite && view.stock_handoff?.policy_link_ready && !view.in_broker_policy && (
             <button type="button" className="quiet" disabled={busy} onClick={()=>setConfirmAction("link-policy")}>Link verified pool to capacity policy</button>
           )}

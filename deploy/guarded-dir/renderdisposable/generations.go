@@ -208,6 +208,8 @@ func (r *renderer) renderLaneGenerationServices() {
 		custody["listen"] = addr(9444)
 		custody["server_tls"] = files("storage", "server", peers["custody-ca"], peers["custody-server"])
 		custody["owner_client_spki_sha256"] = spkiPin(peers["custody-owner"])
+		inventoryCustody := makeLeaf("custody-ca", "inventory-custody-status", false)
+		custody["inventory_reader_spki_sha256"] = spkiPin(inventoryCustody)
 		custody["reader_client_spki_sha256"] = spkiPin(peers["custody-reader"])
 		custody["lease_client_spki_sha256"] = spkiPin(peers["custody-lease"])
 		custody["storage_receipt_seed_file"] = filepath.Join(roleDir("storage-receipt"), "signer.seed")
@@ -275,7 +277,7 @@ func (r *renderer) renderLaneGenerationServices() {
 			inventoryServers[a.Host] = inventory
 			inventoryClients[a.Host] = dirinventory.ClientConfig{Endpoint: url(9457), ServerSPKI: spkiPin(server), Host: a.Host, HostIdentitySHA256: machine, TLS: files("writer-inventory", "reader", ca, client)}
 		}
-		inventory["routes"] = append(inventory["routes"].([]any), map[string]any{"birth_config": birthPath, "generation_source": sources["inventory"], "lxc_version": capsule["lxc_version"]})
+		inventory["routes"] = append(inventory["routes"].([]any), map[string]any{"owner_journal": owner["domain_dir"], "owner_public_key": custody["owner_receipt_public_key_hex"], "custody_status": map[string]any{"endpoint": url(9444), "server_spki_sha256": spkiPin(peers["custody-server"]), "tls": files("inventory", "custody-status", peers["custody-ca"], inventoryCustody)}, "birth_config": birthPath, "generation_source": sources["inventory"], "lxc_version": capsule["lxc_version"]})
 
 		platform := birth["storage_platform"].(map[string]any)
 		platform["daemon_device_pin"] = map[string]any{"cgroup_path": "/sys/fs/cgroup/" + slice}

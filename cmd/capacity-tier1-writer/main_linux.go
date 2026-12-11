@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -177,6 +178,12 @@ func validateServeConfig(cfg writerServeConfig) error {
 		return errWriterJobLifecycle
 	}
 	for _, dir := range cfg.GuardedDir {
+		if first := dir.InitialCommissioning; first != nil {
+			pin := demandobserver.CIHealthRepositoryPin{GarmID: first.Scope.RepositoryID, GitHubID: first.Scope.RepositoryNumericID}
+			if !dir.LaneTemplateOnly || cfg.GuardedDirJobs == nil || !slices.Contains(cfg.GuardedDirJobs.Repositories, pin) {
+				return errWriterJobLifecycle
+			}
+		}
 		if !dir.Route.PolicyPinned() {
 			return errGuardedDirPolicyPins
 		}
@@ -629,6 +636,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		if *checkOnly {
+			if cfg.GuardedDirJobs != nil {
+				source, err := openWriterLifecycleSource(*cfg.GuardedDirJobs)
+				if err != nil {
+					return err
+				}
+				source.Close()
+			}
 			return nil
 		}
 		listener, err := net.Listen("tcp", cfg.Listen)

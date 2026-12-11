@@ -35,6 +35,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandrepair"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/laneprovision"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
@@ -878,9 +880,9 @@ func (r *renderer) render() {
 		h.files["acceptance"] = r.renderAcceptance(h)
 	}
 
-	r.renderLaneProvisioner()
+	writerJobs := r.renderLaneProvisioner()
 	r.renderLaneGateway()
-	r.renderWriter()
+	r.renderWriter(writerJobs)
 	r.renderWriterOperator()
 	r.renderManifest(onboardingPaths)
 	r.renderEgressManifestDigests()
@@ -947,7 +949,7 @@ func (r *renderer) renderAcceptance(h *hostFixture) string {
 // demand source with the GitHub workflow-definition lookup wired. Values
 // are synthetic fixtures; installed deployments replace endpoints, token
 // files and TLS material through the same rendering boundary.
-func (r *renderer) renderLaneProvisioner() {
+func (r *renderer) renderLaneProvisioner() map[string]any {
 	// Material for a disposable loopback observer. These credentials never
 	// authenticate to an external GitHub or GARM deployment.
 	ghCA := issueCA("disposable-workflow-observer")
@@ -958,9 +960,21 @@ func (r *renderer) renderLaneProvisioner() {
 	repos := []map[string]string{}
 	ids := []string{}
 	flows := []int64{}
+	const githubOrigin, githubAuthority = "https://127.0.0.1:9460", "github.example"
+	const githubToken = "disposable-loopback-workflow-fixture\n"
+	writerDir := r.mapPath("/etc/garm-tier1-writer", "writer")
+	writerReader := demandobserver.Config{
+		Enabled: true, IntervalSeconds: 60, MaxBackoffSeconds: 60,
+		InitialFrom: time.Now().UTC().Add(-time.Hour), CheckpointPath: filepath.Join(r.out, "var/lib/garm-tier1-writer/github.checkpoint"),
+		GitHubEndpoint: githubOrigin, GitHubAuthority: githubAuthority,
+		GitHubCAFile: filepath.Join(writerDir, "github-ca.pem"), GitHubTokenFile: filepath.Join(writerDir, "github-reader-token"),
+	}
+	var writerRepos []demandobserver.CIHealthRepositoryPin
 	for _, name := range r.order[:2] {
 		h := r.hosts[name]
 		repos = append(repos, map[string]string{"garm_id": h.repoUUID, "owner": h.values["<OWNER>"], "name": h.values["<TEST-REPO-A>"]})
+		writerReader.Repositories = append(writerReader.Repositories, demandrepair.Repository{GarmID: h.repoUUID, Host: githubAuthority, Owner: h.values["<OWNER>"], Name: h.values["<TEST-REPO-A>"]})
+		writerRepos = append(writerRepos, demandobserver.CIHealthRepositoryPin{GarmID: h.repoUUID, GitHubID: h.repoNumericID})
 		ids = append(ids, h.repoUUID)
 		flows = append(flows, h.workflowID)
 	}
@@ -999,7 +1013,7 @@ func (r *renderer) renderLaneProvisioner() {
 			host.Allocation.BackingFileName = h.poolUUID + ".img"
 			host.Allocation.LoopReservationDir = filepath.Join(r.out, "hosts", a.Host, "loop-locks")
 		}
-		writePrivateFile(filepath.Join(dir, "github-token"), []byte("disposable-loopback-workflow-fixture\n"))
+		writePrivateFile(filepath.Join(dir, "github-token"), []byte(githubToken))
 		local := func(p string) string { return r.mapPath(p, "lane") }
 		tls := func(ca, cert, key string) map[string]string {
 			return map[string]string{"ca": local(ca), "certificate": local(cert), "key": local(key)}
@@ -1028,7 +1042,7 @@ func (r *renderer) renderLaneProvisioner() {
 				"tls": tls("/etc/garm-tier1-writer/writer-ca.pem", "/etc/garm-dir-lane/"+name+"-owner.pem", "/etc/garm-dir-lane/"+name+"-owner.key")},
 			"demand_garm": map[string]any{"endpoint": "https://127.0.0.1:9430", "managed_proxy": true, "proxy_server_key_pin": r.hosts[r.hostA].values["<64-HEX-GARM-PROXY-SPKI>"], "group_id": r.groupUUID,
 				"providers": []string{"disposable-guarded-dir"}, "repository_ids": ids, "tls": tls("/etc/garm-tier1-writer/garm-ca.pem", "/etc/garm-tier1-writer/garm-client.pem", "/etc/garm-tier1-writer/garm-client.key"),
-				"github": map[string]any{"endpoint": "https://127.0.0.1:9460", "authority": "github.example", "reference": "disposable", "token_file": filepath.Join(dir, "github-token"),
+				"github": map[string]any{"endpoint": githubOrigin, "authority": githubAuthority, "reference": "disposable", "token_file": filepath.Join(dir, "github-token"),
 					"tls": tls("/etc/garm-dir-lane/github-ca.pem", "/etc/garm-dir-lane/github-client.pem", "/etc/garm-dir-lane/github-client.key"), "repositories": repos}}}
 		raw, err := json.MarshalIndent(doc, "", "  ")
 		if err != nil {
@@ -1039,6 +1053,11 @@ func (r *renderer) renderLaneProvisioner() {
 			writePrivateFile(filepath.Join(r.out, "lane-provisioner.json"), append(raw, '\n'))
 		}
 	}
+	ghCA.writeCA(writerReader.GitHubCAFile)
+	writePrivateFile(writerReader.GitHubTokenFile, []byte(githubToken))
+	writerGitHubPath := filepath.Join(writerDir, "github-reader.json")
+	writeGenerationDoc(writerGitHubPath, writerReader)
+	return map[string]any{"github_config": writerGitHubPath, "repositories": writerRepos}
 }
 
 func repoNumerics(r *renderer) []any {
@@ -1058,7 +1077,7 @@ func repoIDMap(r *renderer) map[string]any {
 	return out
 }
 
-func (r *renderer) renderWriter() {
+func (r *renderer) renderWriter(writerJobs map[string]any) {
 	var merged map[string]any
 	var guardedDir []any
 	admitted := map[string]any{}
@@ -1153,6 +1172,7 @@ func (r *renderer) renderWriter() {
 		entry["route"].(map[string]any)["allocation"] = map[string]string{"controller": r.controller, "host": h.allocation.Host, "group_id": r.groupUUID, "repository_id": h.repoUUID, "garm_pool_id": h.poolUUID}
 	}
 	merged["dir_lane_provisioners"] = pins
+	merged["guarded_dir_jobs"] = writerJobs
 	template, err := json.MarshalIndent(merged, "", "  ")
 	if err != nil {
 		fatal(err)

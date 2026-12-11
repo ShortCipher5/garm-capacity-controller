@@ -5,7 +5,7 @@ package dirphysicalinventory
 import (
 	"context"
 	"crypto/ed25519"
-	"fmt"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -27,6 +27,9 @@ type Route struct {
 	NativeSHA, LXCVersion                string
 	Source                               dircustody.GenerationSource
 	WriterKey                            ed25519.PublicKey
+	OwnerJournal                         string
+	OwnerPublic                          ed25519.PublicKey
+	CustodyStatus                        func(context.Context) (dircustody.StatusReport, error)
 }
 type Host struct {
 	Name, Machine string
@@ -86,7 +89,10 @@ func originalDaemon(slice string, all map[int]process) (process, bool, error) {
 func (r Route) terminal(e dircustody.HostGenerationEvidence) error {
 	a := e.Result.Allocation
 	t, err := writeranchor.ReadGenerationTerminal(r.Source.HandoffDirectory, e.Epoch, a, r.WriterKey)
-	if err != nil || !t.Verify(e.Epoch, a, r.WriterKey) {
+	if err != nil {
+		return err
+	}
+	if !t.Verify(e.Epoch, a, r.WriterKey) {
 		return held
 	}
 	return nil
@@ -194,10 +200,26 @@ func (h Host) Inventory(ctx context.Context) (dirinventory.Observation, error) {
 			active[paths.BackingFile] = true
 			mounts[r.Mount] = true
 		} else {
-			if err := r.terminal(e); err != nil {
-				return zero, fmt.Errorf("retirement for original %s: %w", a.ID, err)
-			}
 			g = dirinventory.Generation{Allocation: a, State: "retired", Instances: []dirinventory.Instance{}, Operations: []dirinventory.Operation{}}
+			if err := r.terminal(e); errors.Is(err, os.ErrNotExist) {
+				if r.CustodyStatus == nil {
+					return zero, held
+				}
+				exit, err := nativeapi.ReadRetainedCapsuleExit(filepath.Join(r.OwnerJournal, a.ID, "native"), a, r.OwnerPublic)
+				if err != nil {
+					return zero, err
+				}
+				st, err := r.CustodyStatus(ctx)
+				if err != nil {
+					return zero, err
+				}
+				g, err = withdrawnOriginal(e, exit.ProcessRecord(), st)
+				if err != nil {
+					return zero, err
+				}
+			} else if err != nil {
+				return zero, err
+			}
 		}
 		obs.Generations = append(obs.Generations, g)
 	}
@@ -209,4 +231,12 @@ func (h Host) Inventory(ctx context.Context) (dirinventory.Observation, error) {
 		return zero, held
 	}
 	return obs, nil
+}
+
+func withdrawnOriginal(e dircustody.HostGenerationEvidence, process string, st dircustody.StatusReport) (dirinventory.Generation, error) {
+	a := e.Result.Allocation
+	if st.State != "retired_published" || st.HoldReason != "" || st.AllocationSHA256 != a.Digest() || st.BootID != a.BootID || st.Host != a.Host || st.OwnerIncarnation != a.OwnerIncarnation || st.LoopIndex != a.LoopIndex || st.DiskSequence != a.DiskSequence || st.PolicySHA256 != e.Result.ExclusionPolicySHA256 || st.TerminalCheckpoint == nil || st.TerminalCheckpoint.Epoch == 0 || !validDigest(st.TerminalCheckpoint.CheckpointSHA256) || !validDigest(process) || st.WithdrawnProcessRecord != process || !validDigest(st.WithdrawnOriginal) || !validDigest(st.WithdrawnDeleteClaim) || st.LastOperation != "retire:"+st.WithdrawnDeleteID {
+		return dirinventory.Generation{}, held
+	}
+	return dirinventory.Generation{Allocation: a, State: "withdrawn", OriginalSHA256: st.WithdrawnOriginal, DeleteClaim: st.WithdrawnDeleteClaim, DeleteID: st.WithdrawnDeleteID, Instances: []dirinventory.Instance{}, Operations: []dirinventory.Operation{}}, nil
 }

@@ -151,16 +151,14 @@ func joinGuardedDirInventory(tx *sql.Tx, config Config, now time.Time, act Tier1
 				return out, ErrReconciliation
 			}
 			generated[a.Digest()] = true
-			resource, err := joinGuardedDirGeneration(tx, a, generation)
-			if err != nil {
+			if err := verifyGuardedDirGeneration(tx, a, generation); err != nil {
 				return out, err
 			}
-			if resource.ID != "" {
-				if seenNames[resource.ID] {
+			for _, instance := range generation.Instances {
+				if seenNames[instance.Name] {
 					return out, ErrReconciliation
 				}
-				seenNames[resource.ID] = true
-				out.Resources = append(out.Resources, resource)
+				seenNames[instance.Name] = true
 			}
 		}
 		out.Hosts = append(out.Hosts, HostObservation{Host: host.Host, ObservedAt: minInventoryOccurrence(host.ObservedAt, in.StockObservedAt),
@@ -223,9 +221,11 @@ func minInventoryOccurrence(a, b time.Time) time.Time {
 }
 
 func completeGuardedDirGeneration(g GuardedDirInventoryGeneration) bool {
-	if (g.State != "allocated" && g.State != "retired") || g.Instances == nil || g.Operations == nil ||
-		len(g.Instances) > 1 || len(g.Operations) > guardedInventoryLimit || g.State == "retired" && (len(g.Instances) != 0 || len(g.Operations) != 0) {
+	if g.Instances == nil || g.Operations == nil || len(g.Instances) > 1 || len(g.Operations) > guardedInventoryLimit {
 		return false
+	}
+	if g.State != "allocated" {
+		return (g.State == "retired" || g.State == "withdrawn") && len(g.Instances) == 0 && len(g.Operations) == 0
 	}
 	seen := map[string]bool{}
 	for _, op := range g.Operations {
@@ -249,15 +249,17 @@ func guardedInventoryCatalog(tx *sql.Tx) (bool, error) {
 	return installed, err
 }
 
-func joinGuardedDirGeneration(tx *sql.Tx, a nativeidentity.DirAllocation, g GuardedDirInventoryGeneration) (InventoryResource, error) {
-	var out InventoryResource
+// The canonical guarded charge already accounts for the exact original. Do
+// not import it into generic inventory, which represents independent physical
+// charges and is never cleared by the guarded retirement proof.
+func verifyGuardedDirGeneration(tx *sql.Tx, a nativeidentity.DirAllocation, g GuardedDirInventoryGeneration) error {
 	var referencesGuest bool
 	for _, op := range g.Operations {
 		referencesGuest = referencesGuest || len(op.Instances) != 0
 	}
 	installed, err := guardedInventoryCatalog(tx)
 	if err != nil {
-		return out, err
+		return err
 	}
 	if installed {
 		var key, stored, raw string
@@ -269,52 +271,62 @@ func joinGuardedDirGeneration(tx *sql.Tx, a nativeidentity.DirAllocation, g Guar
 		if err == nil {
 			var original nativeidentity.DirAllocation
 			if stored != a.Digest() || json.Unmarshal([]byte(raw), &original) != nil || original != a ||
-				g.State == "retired" && !deleted || g.State == "allocated" && released || len(g.Instances) > 0 && (deleted || released) {
-				return out, ErrReconciliation
+				g.State == "retired" && (!deleted || !released) || g.State == "allocated" && released || len(g.Instances) > 0 && (deleted || released) {
+				return ErrReconciliation
+			}
+			if g.State == "withdrawn" {
+				var started nativeidentity.DirIncarnation
+				var retained DirDeleteRecord
+				if !deleted || readDirEvent(tx, key, "started", &started) != nil || !started.Valid() || started.PreStart.Allocation != a ||
+					readDirEvent(tx, key, "delete", &retained) != nil || !nonZeroDigest(retained.ProcessRecord) ||
+					started.Digest() != g.OriginalSHA256 || retained.Claim != g.DeleteClaim || retained.Operation != g.DeleteID {
+					return ErrReconciliation
+				}
+				return nil
 			}
 			if len(g.Instances) == 0 && !referencesGuest {
-				return out, nil
+				return nil
 			}
 			var pre nativeidentity.DirPreStart
 			if readDirEvent(tx, key, "pre_start", &pre) != nil || !pre.Valid() || pre.Allocation != a {
-				return out, ErrReconciliation
+				return ErrReconciliation
 			}
 			for _, op := range g.Operations {
 				if len(op.Instances) != 0 && op.Instances[0] != pre.NativeName {
-					return out, ErrReconciliation
+					return ErrReconciliation
 				}
 			}
 			if len(g.Instances) == 0 {
-				return out, nil
+				return nil
 			}
 			i := g.Instances[0]
 			if pre.NativeName != i.Name || pre.ResourceID != i.ResourceID {
-				return out, ErrReconciliation
+				return ErrReconciliation
 			}
 			plan, err := executionPlanRecord(tx, key)
 			if err != nil || plan.Request.Host != a.Host || plan.Request.Pool != a.GARMPoolID || plan.Execution.Name != i.Name {
-				return out, ErrReconciliation
+				return ErrReconciliation
 			}
-			return InventoryResource{ID: i.Name, Host: a.Host, Pool: a.GARMPoolID, ReservationKey: key, Resources: plan.Request.Resources, State: "unknown"}, nil
+			return nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
-			return out, err
+			return err
 		}
 	}
 	// Birth may create the isolated pool after the lane reservation and
 	// before attach/promotion. A guest or a guest operation in that gap holds.
 	exists, err := dirLaneTableExists(tx)
 	if err != nil || !exists || g.State != "allocated" || len(g.Instances) != 0 || referencesGuest {
-		return out, ErrReconciliation
+		return ErrReconciliation
 	}
 	var found bool
 	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM guarded_dir_lane_reservations
  WHERE request_key=? AND controller=? AND host=? AND pool=? AND group_id=? AND state='reserved')`,
 		a.RequestKey, a.Controller, a.Host, a.GARMPoolID, a.GroupID).Scan(&found)
 	if err != nil || !found {
-		return out, ErrReconciliation
+		return ErrReconciliation
 	}
-	return out, nil
+	return nil
 }
 
 func verifyObservedGuardedDirCharges(tx *sql.Tx, generated map[string]bool) error {

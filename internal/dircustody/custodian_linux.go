@@ -144,23 +144,27 @@ type HoldRecord struct {
 // StatusReport gives operators and preflight checks an inspectable view of
 // one allocation's storage custody state and exact hold reason when held.
 type StatusReport struct {
-	GenerationEvidence *HostGenerationEvidence `json:"generation_evidence,omitempty"`
-	State              string                  `json:"state"`
-	HoldReason         string                  `json:"hold_reason,omitempty"`
-	LastOperation      string                  `json:"last_operation,omitempty"`
-	Host               string                  `json:"host"`
-	BootID             string                  `json:"boot_id"`
-	PolicyGeneration   uint64                  `json:"policy_generation,omitempty"`
-	PolicySHA256       string                  `json:"policy_sha256"`
-	AllocationSHA256   string                  `json:"allocation_sha256"`
-	OwnerIncarnation   string                  `json:"owner_incarnation"`
-	LoopIndex          uint32                  `json:"loop_index"`
-	DiskSequence       uint64                  `json:"disk_sequence"`
-	DMName             string                  `json:"dm_name,omitempty"`
-	DMUUID             string                  `json:"dm_uuid,omitempty"`
-	DMDiskSequence     uint64                  `json:"dm_disk_sequence,omitempty"`
-	CompletedAt        *time.Time              `json:"completed_at,omitempty"`
-	TerminalCheckpoint *writeranchor.Head      `json:"terminal_checkpoint,omitempty"`
+	WithdrawnOriginal      string                  `json:"withdrawn_original,omitempty"`
+	WithdrawnDeleteClaim   string                  `json:"withdrawn_delete_claim,omitempty"`
+	WithdrawnDeleteID      string                  `json:"withdrawn_delete_id,omitempty"`
+	WithdrawnProcessRecord string                  `json:"withdrawn_process_record,omitempty"`
+	GenerationEvidence     *HostGenerationEvidence `json:"generation_evidence,omitempty"`
+	State                  string                  `json:"state"`
+	HoldReason             string                  `json:"hold_reason,omitempty"`
+	LastOperation          string                  `json:"last_operation,omitempty"`
+	Host                   string                  `json:"host"`
+	BootID                 string                  `json:"boot_id"`
+	PolicyGeneration       uint64                  `json:"policy_generation,omitempty"`
+	PolicySHA256           string                  `json:"policy_sha256"`
+	AllocationSHA256       string                  `json:"allocation_sha256"`
+	OwnerIncarnation       string                  `json:"owner_incarnation"`
+	LoopIndex              uint32                  `json:"loop_index"`
+	DiskSequence           uint64                  `json:"disk_sequence"`
+	DMName                 string                  `json:"dm_name,omitempty"`
+	DMUUID                 string                  `json:"dm_uuid,omitempty"`
+	DMDiskSequence         uint64                  `json:"dm_disk_sequence,omitempty"`
+	CompletedAt            *time.Time              `json:"completed_at,omitempty"`
+	TerminalCheckpoint     *writeranchor.Head      `json:"terminal_checkpoint,omitempty"`
 }
 
 func readHostBootID() string {
@@ -686,6 +690,12 @@ func (c *Custodian) Status(ctx context.Context) (StatusReport, error) {
 			out.LastOperation = "retire:" + r.DeleteID
 			h := c.anchor.PredictSpend(c.spend("terminal", commitment("garm-dir-storage-terminal/v1", r), r.PhysicalHead))
 			if c.anchor.VerifyRetainedCurrent(ctx, h) == nil {
+				if r.Original.Valid() && r.Original.PreStart.Allocation == a && validHash(r.ProcessRecord) && validHash(r.DeleteClaim) && r.PathDigest == c.enrollment.Paths.Digest() {
+					out.WithdrawnOriginal = r.Original.Digest()
+					out.WithdrawnDeleteClaim = r.DeleteClaim
+					out.WithdrawnDeleteID = r.DeleteID
+					out.WithdrawnProcessRecord = r.ProcessRecord
+				}
 				out.State = "retired_published"
 				out.HoldReason = ""
 				out.TerminalCheckpoint = &h

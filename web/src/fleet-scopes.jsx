@@ -5,6 +5,10 @@ import {newFleetOperationID, pendingPolicyRequest, PolicyReceipt, rememberPolicy
 
 const receiptScope = "fleet-enable-pool";
 
+function NativeStockHandoff({scope}) {
+  return <p>After the writer enables first-generation capacity, the GARM administrator enables native pool <code>{scope.pool_id}</code> in repository <code>{scope.repository_id}</code> with minimum idle runners set to 0. The writer verifies the enabled pool and queued job before reserving capacity.</p>;
+}
+
 export function FleetScopes({read, generation}) {
   const [view,setView] = useState(null), [review,setReview] = useState(null);
   const [limit,setLimit] = useState("1"), [busy,setBusy] = useState(false), [message,setMessage] = useState("");
@@ -64,11 +68,12 @@ export function FleetScopes({read, generation}) {
       <thead><tr><th>Server / group</th><th>Repository / pool</th><th>Profile</th><th>Pool limit</th><th>Status</th></tr></thead>
       <tbody>{view.scopes.map(s=><tr key={JSON.stringify([s.host,s.group_id,s.repository_id,s.pool_id])}>
         <td>{s.host}<br/>{s.group_id}</td><td>{s.repository_id}<br/>{s.pool_id}</td><td>{s.size_profile || "Unavailable"}</td><td>{s.pool_limit}</td>
-        <td>{scopeStatus[s.status]} {generation && !pending && ["ready_to_enable","ready_to_enable_first_birth"].includes(s.status) && <button type="button" className="quiet" onClick={()=>{setReview(s);setLimit("1");setMessage("");}}>{s.birth_receipt_sha256?"Review first-generation capacity":"Review pool capacity"}</button>}</td>
+        <td>{scopeStatus[s.status]} {generation && !pending && ["ready_to_enable","ready_to_enable_first_birth"].includes(s.status) && <button type="button" className="quiet" onClick={()=>{setReview(s);setLimit("1");setMessage("");}}>{s.birth_receipt_sha256?"Review first-generation capacity":"Review pool capacity"}</button>}{s.status==="first_birth_enabled" && <NativeStockHandoff scope={s}/>}</td>
       </tr>)}</tbody>
     </table></div> : <p>No commissioned pools.</p>)}
     {review && <form aria-label="Enable commissioned pool" onSubmit={apply}>
       <p>{review.birth_receipt_sha256?"Reserve a first generation for pool":"Enable placements for pool"} <code>{review.pool_id}</code> in repository <code>{review.repository_id}</code> on {review.host}, group <code>{review.group_id}</code>, using profile {review.size_profile}.</p>
+      {review.birth_receipt_sha256 && <NativeStockHandoff scope={review}/>}
       <p>Current pool limit {review.pool_limit}. Policy ceiling for this change {review.max_runners}.
         {" "}Repository runner limit after this change: {review.repository_limit || Number(limit) || 0} (currently {review.repository_limit}).</p>
       <details><summary>Enrollment receipts</summary><p>Writer activation {review.activation_sequence}</p>{review.birth_receipt_sha256 ? <p>Prospective host receipt <code>{review.birth_receipt_sha256}</code>. Physical owner and profile registration follow measured first-generation creation.</p> : <p>Host binding {review.host_binding_sequence} · Owner binding {review.owner_binding_sequence} · Profile {review.profile_sequence}.</p>}</details>
