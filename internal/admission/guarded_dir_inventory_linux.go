@@ -97,10 +97,16 @@ type guardedInventoryScope struct {
 func guardedInventoryScopes(spec Tier1ActivationSpec) map[string]guardedInventoryScope {
 	scopes := make(map[string]guardedInventoryScope, len(spec.Scopes)+len(spec.BirthScopes))
 	for _, s := range spec.Scopes {
+		if spec.IsPoolDetached(s.PoolID) {
+			continue
+		}
 		scopes[s.PoolID] = guardedInventoryScope{Tier1ScopePin: s}
 	}
 	for _, b := range spec.BirthScopes {
 		s := b.Scope
+		if spec.IsPoolDetached(s.PoolID) {
+			continue
+		}
 		scopes[s.PoolID] = guardedInventoryScope{
 			Tier1ScopePin: Tier1ScopePin{Host: s.Host, PoolID: s.PoolID, RepositoryID: s.RepositoryID, GroupID: s.GroupID,
 				Authority: b.Authority, StorageBackend: nativeidentity.DirStorageBackend},

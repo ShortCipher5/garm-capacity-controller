@@ -235,6 +235,14 @@ func (x *groupIndex) allowsSubdivision(host, pool string, a Allocations, delta R
 // and admission. Membership never moves a retained charge, including grants
 // and unresolved inventory. Cap reductions do not drain or change old charges.
 func checkGroupEdit(tx *sql.Tx, old, new BrokerPolicy, now time.Time) error {
+	c, ready, _, _, e := sqliteMetadata(tx)
+	if e != nil {
+		return e
+	}
+	return checkGroupEditForConfig(tx, old, new, c, ready, now)
+}
+
+func checkGroupEditForConfig(tx *sql.Tx, old, new BrokerPolicy, c Config, ready bool, now time.Time) error {
 	if len(old.Groups)+len(new.Groups) == 0 {
 		return nil
 	}
@@ -243,10 +251,6 @@ func checkGroupEdit(tx *sql.Tx, old, new BrokerPolicy, now time.Time) error {
 		return e
 	}
 	b, e := indexGroups(new)
-	if e != nil {
-		return e
-	}
-	c, ready, _, _, e := sqliteMetadata(tx)
 	if e != nil {
 		return e
 	}

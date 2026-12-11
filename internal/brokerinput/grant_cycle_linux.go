@@ -107,7 +107,13 @@ func enrolledPlanningSnapshotWithReadiness(state admission.BrokerGrantState, cha
 	fail := func() (capacitybroker.Snapshot, map[string]map[string]admission.BrokerProfileDomain, error) {
 		return capacitybroker.Snapshot{}, nil, capacitybroker.ErrSnapshot
 	}
-	if source == "" || observation.SourceIdentity() != source || len(state.PoolProfiles)+len(state.PendingBirthPools) != len(state.Config.Pools) {
+	activeProfiles := 0
+	for id := range state.PoolProfiles {
+		if _, ok := state.Config.Pools[id]; ok {
+			activeProfiles++
+		}
+	}
+	if source == "" || observation.SourceIdentity() != source || activeProfiles+len(state.PendingBirthPools) != len(state.Config.Pools) {
 		return fail()
 	}
 	observed := map[string]garmapi.DiscoveredPool{}

@@ -22,7 +22,7 @@ export function ServerGroups({view,savedPolicy,stale,change,commissioned=false})
     return <label key={id}><input type="checkbox" disabled={invalid || (commissioned && !g.parent_id)} checked={g[field].includes(id)} onChange={()=>set(i,{[field]:toggle(g[field],id)})}/>{label}</label>;
   }
   return <section aria-label="Server groups"><h3>Shared server groups</h3>
-    <p>Groups can share a server. Each pool belongs to one group and every placement draws from the same physical server budget. {commissioned ? "An operator-managed scaling group can limit a subset of a commissioned group. Runners in a scaling group count toward both limits." : "Selecting a repository includes all its policy pools, including pools added later. Alternatively, select individual pools."} Zero CPU, RAM or runner slots pauses growth. A zero disk ceiling uses the existing server and pool disk budgets.</p>
+    <p>Groups can share a server. Each pool belongs to one group and every placement draws from the same physical server budget. {commissioned ? "An operator-managed scaling group can limit a subset of a commissioned group, and can be created, edited or removed here. Runners in a scaling group count toward both limits. Commissioned outer groups pin their enrolled pools; create a new outer group while enrolling a new scope, and drain affected hosts or pools to zero charges with fresh inventory before changing membership." : "Selecting a repository includes all its policy pools, including pools added later. Alternatively, select individual pools."} Zero CPU, RAM or runner slots pauses growth. A zero disk ceiling uses the existing server and pool disk budgets.</p>
     <p>These caps apply inside the SQLite admission ledger. They do not prove that a deployed GARM provider routes every creation through this controller.</p>
     <h4>Saved group limits and charges {stale?'(stale, reload required)':''}</h4>
     {!(savedPolicy.groups||[]).length && <p>No saved groups.</p>}
@@ -43,7 +43,7 @@ export function ServerGroups({view,savedPolicy,stale,change,commissioned=false})
       </fieldset>}
       <p>Eligible servers</p>{(g.parent_id ? groups.find(row=>row.id===g.parent_id).hosts : view.eligible_hosts).map(h=>pick(i,g,'hosts',h,'Server '+h))}
       <p>Member repositories or pools</p>{eligibleRows(g).filter(r=>r.id).map(r=><div key={r.id}>{pick(i,g,'repositories',r.id,'All pools of '+r.id,r.pools.length!==repos.find(row=>row.id===r.id).pools.length)}{r.pools.filter(p=>p.id).map(p=>pick(i,g,'pools',p.id,'Pool '+p.id))}</div>)}
-      <button type="button" disabled={(commissioned && !g.parent_id) || groups.some(row=>row.parent_id===g.id)} onClick={()=>change(groups.filter(x=>x.id!==g.id))}>Remove group from draft</button>
+      <button type="button" disabled={(commissioned && !g.parent_id && (g.repositories.length>0 || g.pools.length>0)) || groups.some(row=>row.parent_id===g.id)} onClick={()=>change(groups.filter(x=>x.id!==g.id))}>Remove group from draft</button>
       {commissioned && !g.parent_id && <button type="button" onClick={()=>addGroup(g)}>Add scaling group</button>}
     </fieldset>)}
     <button type="button" disabled={commissioned} onClick={()=>addGroup(null)}>Add server group</button>

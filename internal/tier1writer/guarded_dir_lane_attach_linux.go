@@ -134,6 +134,18 @@ func (s *Server) RegisterDirLaneTemplate(host string, tpl GuardedDirWriterEnroll
 	return nil
 }
 
+// RemoveDirLaneTemplate withdraws a detached pool's onboarding template from
+// runtime planning. Already attached running lanes remain untouched so their
+// original retirement and release can finish safely.
+func (s *Server) RemoveDirLaneTemplate(host, pool string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.dirLaneTemplates, laneTemplateKey{host, pool})
+}
+
 func (tpl GuardedDirWriterEnrollment) matchesBirthTemplate(b admission.Tier1BirthScope) bool {
 	a, scope := tpl.Route.Allocation, b.Scope
 	return scope.Controller == a.Controller && scope.Host == a.Host && scope.GroupID == a.GroupID && scope.PoolID == a.GARMPoolID && scope.RepositoryID == a.RepositoryID &&
@@ -317,7 +329,7 @@ func (s *Server) serveDirLaneAttach(w http.ResponseWriter, r *http.Request, peer
 	failed := func() {
 		writeError(w, http.StatusConflict, "dir_held", "lane attach refused; retain any existing charge")
 	}
-	if _, ok := s.dirLaneProvisioners[peer]; !ok {
+	if !s.isDirLaneProvisioner(peer) {
 		failed()
 		return
 	}

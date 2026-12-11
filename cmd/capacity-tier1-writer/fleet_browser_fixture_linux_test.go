@@ -80,7 +80,7 @@ func TestServeFleetBrowserFixture(t *testing.T) {
 		CommissioningConsoleOrigin: commissioning.URL,
 		HostObservations:           startBrowserMetricsFixture(t, binding.Sequence),
 	}}
-	stop, err := startWriterFleetDashboard(ctx, srv, cfg, nil)
+	stop, err := startWriterFleetDashboard(ctx, srv, cfg, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

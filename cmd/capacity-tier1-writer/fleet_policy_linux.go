@@ -35,6 +35,12 @@ type fleetPolicyHandler struct {
 	generation   uint64
 	operatorLeaf string
 	tokenHash    [32]byte
+
+	reviewEnroll func(context.Context, adminview.ActiveScopeEnrollmentDraft) (admission.ActiveScopeReview, error)
+	enroll       func(context.Context, admission.Tier1WriterEnvelope, adminview.ActiveScopeEnrollmentDraft, string) (admission.ActiveScopeReceipt, bool, int64, error)
+	reviewDetach func(context.Context, admission.ActiveScopeDetachment) (admission.ActiveScopeReview, error)
+	detach       func(context.Context, admission.Tier1WriterEnvelope, admission.ActiveScopeDetachment) (admission.ActiveScopeReceipt, bool, int64, error)
+	reload       func(context.Context) error
 }
 
 func (h *fleetPolicyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -103,13 +109,23 @@ func (h *fleetPolicyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Repository  *admission.ActiveRepositoryChange  `json:"repository_change,omitempty"`
 		Mapping     *adminview.BrokerProfileSelection  `json:"pool_mapping,omitempty"`
 		Profile     *admission.ActiveSizeProfileChange `json:"profile,omitempty"`
+		Enrollment  *struct {
+			Draft   adminview.ActiveScopeEnrollmentDraft `json:"draft"`
+			Review  string                               `json:"review_sha256"`
+			Confirm bool                                 `json:"confirm"`
+		} `json:"scope_enrollment,omitempty"`
+		Detachment *struct {
+			Change  admission.ActiveScopeDetachment `json:"change"`
+			Confirm bool                            `json:"confirm"`
+		} `json:"scope_detachment,omitempty"`
+		Reload bool `json:"reload_enrollments,omitempty"`
 	}
 	if gatewayrpc.Decode(http.MaxBytesReader(w, r.Body, 262144), &req) != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 	var count int
-	for _, present := range []bool{req.Scope != nil, req.Profile != nil, req.Policy != nil, req.Host != nil, req.Repository != nil, req.Mapping != nil} {
+	for _, present := range []bool{req.Scope != nil, req.Profile != nil, req.Policy != nil, req.Host != nil, req.Repository != nil, req.Mapping != nil, req.Enrollment != nil, req.Detachment != nil, req.Reload} {
 		if present {
 			count++
 		}
@@ -122,10 +138,66 @@ func (h *fleetPolicyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusConflict)
 		return
 	}
+	fail := func(err error) {
+		switch {
+		case errors.Is(err, admission.ErrPolicyConflict), errors.Is(err, admission.ErrBrokerConflict), errors.Is(err, admission.ErrTier1WriterAuthority), errors.Is(err, admission.ErrTier1OperationConflict), errors.Is(err, admission.ErrActiveScopeConflict):
+			w.WriteHeader(http.StatusConflict)
+		case errors.Is(err, admission.ErrActiveScopeBlocked), errors.Is(err, admission.ErrTier1NotActivated), errors.Is(err, admission.ErrBrokerProfile), errors.Is(err, admission.ErrHostActivation), errors.Is(err, admission.ErrRepositoryResumeUnavailable), errors.Is(err, admission.ErrRepositoryNotLinked), errors.Is(err, admission.ErrRepositoryUnlinkBlocked), errors.Is(err, admission.ErrGroupMembership), errors.Is(err, admission.ErrDenied), errors.Is(err, admission.ErrProfile), errors.Is(err, admission.ErrProfileRetired):
+			w.WriteHeader(http.StatusUnprocessableEntity)
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if req.Reload {
+		if h.reload == nil {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+		if err := h.reload(r.Context()); err != nil {
+			fail(err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]bool{"reloaded": true})
+		return
+	}
+	if req.Enrollment != nil && !req.Enrollment.Confirm {
+		if h.reviewEnroll == nil {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+		review, err := h.reviewEnroll(r.Context(), req.Enrollment.Draft)
+		if err != nil {
+			fail(err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"preview": review})
+		return
+	}
+	if req.Detachment != nil && !req.Detachment.Confirm {
+		if h.reviewDetach == nil {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+		change := req.Detachment.Change
+		change.Review = ""
+		review, err := h.reviewDetach(r.Context(), change)
+		if err != nil {
+			fail(err)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"preview": review})
+		return
+	}
+	if !isHex32(req.OperationID) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	env := admission.Tier1WriterEnvelope{Generation: req.Generation, OperationID: req.OperationID, Role: admission.Tier1RoleOperator, CallerFingerprint: h.operatorLeaf}
 	var seq int64
 	var replay bool
 	var err error
+	var scopeReceipt *admission.ActiveScopeReceipt
 	switch {
 	case req.Scope != nil:
 		seq, replay, err = h.store.EnableCommissionedPool(r.Context(), env, *req.Scope)
@@ -141,20 +213,32 @@ func (h *fleetPolicyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		seq, replay, err = h.store.MutateActiveRepository(r.Context(), env, *req.Repository)
 	case req.Policy != nil:
 		seq, replay, err = h.store.ReplaceActiveBrokerPolicy(r.Context(), env, *req.Policy)
+	case req.Enrollment != nil:
+		if h.enroll == nil {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+		var receipt admission.ActiveScopeReceipt
+		receipt, replay, seq, err = h.enroll(r.Context(), env, req.Enrollment.Draft, req.Enrollment.Review)
+		scopeReceipt = &receipt
+	case req.Detachment != nil:
+		if h.detach == nil {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+		var receipt admission.ActiveScopeReceipt
+		receipt, replay, seq, err = h.detach(r.Context(), env, req.Detachment.Change)
+		scopeReceipt = &receipt
 	default:
 		seq, replay, err = h.store.MutateActiveSizeProfile(r.Context(), env, *req.Profile)
 	}
 	if err != nil {
-		switch {
-		case errors.Is(err, admission.ErrPolicyConflict), errors.Is(err, admission.ErrBrokerConflict), errors.Is(err, admission.ErrTier1WriterAuthority), errors.Is(err, admission.ErrTier1OperationConflict):
-			w.WriteHeader(http.StatusConflict)
-		case errors.Is(err, admission.ErrBrokerProfile), errors.Is(err, admission.ErrHostActivation), errors.Is(err, admission.ErrRepositoryResumeUnavailable), errors.Is(err, admission.ErrRepositoryNotLinked), errors.Is(err, admission.ErrRepositoryUnlinkBlocked), errors.Is(err, admission.ErrGroupMembership), errors.Is(err, admission.ErrDenied), errors.Is(err, admission.ErrProfile), errors.Is(err, admission.ErrProfileRetired):
-			w.WriteHeader(http.StatusUnprocessableEntity)
-		default:
-			w.WriteHeader(http.StatusServiceUnavailable)
-		}
+		fail(err)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(tier1writer.MutationReceipt{OperationID: req.OperationID, Generation: req.Generation, Replayed: replay, AuditSequence: seq})
+	out := struct {
+		tier1writer.MutationReceipt
+		Scope *admission.ActiveScopeReceipt `json:"scope_receipt,omitempty"`
+	}{MutationReceipt: tier1writer.MutationReceipt{OperationID: req.OperationID, Generation: req.Generation, Replayed: replay, AuditSequence: seq}, Scope: scopeReceipt}
+	_ = json.NewEncoder(w).Encode(out)
 }

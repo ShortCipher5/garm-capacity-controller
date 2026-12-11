@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -137,6 +138,7 @@ type activeWriterFixture struct {
 	lifecycleOwner             jobobserver.Owner
 	ownerClaimsReplacement     atomic.Bool
 	dirSuccessorEpoch          atomic.Pointer[nativeidentity.OwnerEpochRecord]
+	dirSuccessorEpochB         atomic.Pointer[nativeidentity.OwnerEpochRecord]
 	poolAClaimsSiblingRepo     atomic.Bool
 	dirStockSource             stockidentity.Configuration
 	dirImage                   protectedboot.ImageDescriptor
@@ -159,6 +161,9 @@ type activeWriterFixture struct {
 	dirOwnerC                  jobobserver.Owner
 	dirHostBindingSeqB         int64
 	dirHostBindingSeqC         int64
+	dirPolicySpec              nativeapi.PolicySpec
+	dirPoolSpec                nativeapi.Pool
+	extraStockPools            sync.Map
 }
 
 func setupActiveTier1Fixture(t *testing.T) *activeWriterFixture {
@@ -412,6 +417,15 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 				(*route).ServeHTTP(w, r)
 				return
 			}
+			if successor := f.dirSuccessorEpochB.Load(); successor != nil &&
+				r.Header.Get(nativeidentity.OwnerEpochHeader) == successor.Incarnation {
+				record := *successor
+				record.Challenge = r.Header.Get(nativeidentity.OwnerEpochChallengeHeader)
+				w.Header().Set(nativeidentity.OwnerEpochHeader, record.Incarnation)
+				w.Header().Set(nativeidentity.OwnerEpochScopeHeader, record.ScopeSHA256)
+				_ = json.NewEncoder(w).Encode(record)
+				return
+			}
 			w.Header().Set(nativeidentity.OwnerEpochHeader, incarnation)
 			w.Header().Set(nativeidentity.OwnerEpochScopeHeader, scope)
 			switch r.URL.Path {
@@ -625,6 +639,10 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 			_ = json.NewEncoder(w).Encode(row)
 			return
 		}
+		if row, ok := f.extraStockPools.Load(strings.TrimPrefix(r.URL.Path, "/api/v1/pools/")); ok {
+			_ = json.NewEncoder(w).Encode(row)
+			return
+		}
 		switch r.URL.Path {
 		case "/api/v1/pools":
 			if !twoDir {
@@ -633,7 +651,11 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 			}
 			poolsJSON := []map[string]any{poolAJSON, poolBJSON}
 			for _, route := range f.extraRoutes {
-				poolsJSON = append(poolsJSON, matrixStock[route.pool])
+				if row := matrixStock[route.pool]; row != nil {
+					poolsJSON = append(poolsJSON, row)
+				} else if row, ok := f.extraStockPools.Load(route.pool); ok {
+					poolsJSON = append(poolsJSON, row.(map[string]any))
+				}
 			}
 			if threeDir {
 				poolsJSON = append(poolsJSON, poolCJSON)
@@ -702,6 +724,10 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 		case "/api/v1/pools/" + f.poolB:
 			_ = json.NewEncoder(w).Encode(poolBJSON)
 		case "/api/v1/pools/" + f.poolC:
+			if row, ok := f.extraStockPools.Load(f.poolC); ok {
+				_ = json.NewEncoder(w).Encode(row)
+				return
+			}
 			if !threeDir {
 				w.WriteHeader(http.StatusNotFound)
 				return
@@ -717,6 +743,8 @@ func setupTier1PoolSizes(t *testing.T, backend, bridge string, twoDir, thirdDir 
 		f.dirStockSource = stockidentity.Configuration{Endpoint: stockSrv.URL, Provider: "stock", Pool: f.poolA,
 			TLS: stockTrust, ManagedServerKeyPin: sourcePin, ManagedControllerID: f.controllerID}
 		f.dirImage = img
+		f.dirPolicySpec = policySpec
+		f.dirPoolSpec = poolSpec
 	}
 	obsA, err := stockidentity.Observe(ctx, stockidentity.Configuration{
 		Endpoint: stockSrv.URL, Provider: "stock", Pool: f.poolA, TLS: stockTrust,

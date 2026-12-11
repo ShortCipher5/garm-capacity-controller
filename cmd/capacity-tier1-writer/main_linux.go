@@ -453,14 +453,16 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 		}
 		defer guardedDirSource.Close()
 	}
+	var dirReconciler *tier1writer.GuardedDirInventoryReconciler
 	if cfg.guardedDirEnabled {
 		if err := installGuardedDirWriter(ctx, srv, cfg.GuardedDir, cfg.GuardedDirRollout, cfg.Garm, cfg.Controller, len(cfg.DirLaneProvisioners) > 0, guardedDirSource); err != nil {
 			return err
 		}
-		stopInventory, err := startWriterGuardedDirInventory(ctx, srv.Store(), cfg)
+		reconciler, stopInventory, err := startWriterGuardedDirInventory(ctx, srv.Store(), cfg)
 		if err != nil {
 			return err
 		}
+		dirReconciler = reconciler
 		defer stopInventory()
 	}
 	if cfg.GuardedDirJobs != nil {
@@ -518,7 +520,7 @@ func serveWriterWithListener(ctx context.Context, cfg writerServeConfig, listene
 	}
 
 	if cfg.FleetDashboard != nil {
-		stopFleet, err := startWriterFleetDashboard(ctx, srv, cfg, usageForFleet)
+		stopFleet, err := startWriterFleetDashboard(ctx, srv, cfg, usageForFleet, dirReconciler, guardedDirSource)
 		if err != nil {
 			return err
 		}

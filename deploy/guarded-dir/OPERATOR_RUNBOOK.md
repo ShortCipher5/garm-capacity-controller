@@ -160,9 +160,15 @@ examples use a shared group budget.
 Set minimum idle to zero for guarded pools. A guarded allocation needs a
 verified queued job from an approved workflow. Ordinary stock pools support
 warm idle subject to their configured capacity. Enabling a pool on the
-active writer requires a previously commissioned scope. Adding a new
-server or native trust scope requires a separate commissioning and activation
-procedure. An existing active ledger retains its original trust scope.
+active writer requires a previously commissioned scope. To add a server,
+repository or pool after activation without restarting the writer, stage a
+bundle in `fleet_dashboard.enrollment_dir` and use **Repositories →
+Commissioned pools → Add server, repository & pool after activation**. The new
+host joins paused and its pool starts at zero runners; admission readiness
+resets until a fresh complete inventory covers every host. To retire a scope,
+pause its repository, drain and retire its runners, wait for zero retained
+charges and released lanes, then use **Review drain & detach**. Historical
+profiles, domain bindings, job records and audit events are preserved.
 
 ### Pin the installation
 
@@ -244,8 +250,9 @@ test window, job URLs and approvals for these disposable resources.
    Set optional `fleet_dashboard.commissioning_console_origin` to the HTTPS
    origin of your protected setup gateway. The fleet console links to its
    Add Server workflow. Authenticate afresh on that gateway. Complete original
-   host/pool commissioning before initial writer activation. An existing
-   active writer can edit policy within its fixed scopes.
+   host/pool commissioning before initial writer activation. An active writer
+   can edit policy within its commissioned scopes and enroll additional staged
+   scopes from `fleet_dashboard.enrollment_dir` (see [Ledger management UI](../../../docs/admin-ui.md#expanding-and-contracting-an-active-fleet)).
 
    Use secure owner-only credential files. Each bearer token contains 32 random
    bytes encoded as 64 lowercase hexadecimal characters. Use distinct fleet

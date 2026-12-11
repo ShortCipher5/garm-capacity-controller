@@ -105,6 +105,9 @@ func fleetScopesTx(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthor
 	}
 	var capacity []capacityScope
 	for _, sc := range act.Spec.Scopes {
+		if act.Spec.IsPoolDetached(sc.PoolID) {
+			continue
+		}
 		profile := profiles[sc.PoolID]
 		host, err := birthRouteHostBindingTx(tx, sc.PoolID, sc.Host)
 		if err != nil {

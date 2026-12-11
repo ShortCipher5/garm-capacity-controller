@@ -381,7 +381,9 @@ func (s *SQLiteStore) ActiveIssueBrokerGrants(ctx context.Context, env Tier1Writ
 		// an additional consistency assertion, not proof.
 		scopeByPool := make(map[string]Tier1ScopePin, len(act.Spec.Scopes))
 		for _, sc := range act.Spec.Scopes {
-			scopeByPool[sc.PoolID] = sc
+			if !act.Spec.IsPoolDetached(sc.PoolID) {
+				scopeByPool[sc.PoolID] = sc
+			}
 		}
 		ownerByHost := make(map[string]Tier1OwnerIdentityPin, len(act.Spec.Owners))
 		for _, ow := range act.Spec.Owners {
@@ -527,7 +529,7 @@ func (s *SQLiteStore) ActiveAdmitStockProviderPlacement(ctx context.Context, env
 	respBytes, replayed, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, auth Tier1WriterAuthorityState) ([]byte, error) {
 		matchedScope := false
 		for _, sc := range act.Spec.Scopes {
-			if sc.PoolID == request.Pool && sc.Authority == authority {
+			if sc.PoolID == request.Pool && sc.Authority == authority && !act.Spec.IsPoolDetached(sc.PoolID) {
 				matchedScope = true
 				break
 			}

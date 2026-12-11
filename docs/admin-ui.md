@@ -61,17 +61,70 @@ origin (scheme, host and optional port). **Prepare a server** and **Prepare a
 repository** open that gateway's Add Server workflow in a separate browser
 session/tab requiring its own credentials. When the address is omitted, the
 fleet view identifies the required gateway workflow. The stateless active
-gateway has no admin listener. Host/pool commissioning precedes the initial
-writer activation. Handover changes the writer authority and generation while
-retaining the enrolled scopes. The ledger has no in-place scope expansion
-command. On the fleet listener, open **Repositories → Commissioned pools**,
-load the writer's current view and select **Review pool capacity** on an
-enrolled zero-limit pool. Review the original host, group, pool, size, receipt
-sequences and resulting repository limit, then authorize the change with the
-enrolled operator certificate and separate token. Reload to verify the saved
-limit. A paused repository uses its saved-limit resume workflow. [Prepared stock onboarding](production-handoff/tier2-prepared-stock-onboarding.md)
+gateway has no admin listener. Initial host/pool commissioning precedes the
+first writer activation. Handover changes the writer authority and generation
+while retaining the enrolled scopes. On the fleet listener, open
+**Repositories → Commissioned pools**, load the writer's current view and
+select **Review pool capacity** on an enrolled zero-limit pool. Review the
+original host, group, pool, size, receipt sequences and resulting repository
+limit, then authorize the change with the enrolled operator certificate and
+separate token. Reload to verify the saved limit. A paused repository uses its
+saved-limit resume workflow. [Prepared stock onboarding](production-handoff/tier2-prepared-stock-onboarding.md)
 
-The active writer smoke uses the same production assets with a disposable activated ledger. It verifies that a browser must present the enrolled operator TLS certificate and the separate write token to save a profile, remap an existing pool to a commissioned size, or change commissioned group limits. To run it from the repository root after building the web assets and installing Chromium, use `GARM_ACTIVE_FLEET_BROWSER_ASSETS="$PWD/web/dist" go test ./cmd/capacity-tier1-writer -run '^TestActiveFleetBrowser$' -count=1`.
+## Expanding and contracting an active fleet
+
+An already activated writer can enroll additional guarded-dir hosts,
+repositories and pools without restarting the writer process or interrupting
+running jobs. Set `fleet_dashboard.enrollment_dir` to an absolute, owner-only
+(`0700`) directory containing one `<name>.json` bundle per staged scope:
+
+- `id`: unique bundle identifier.
+- `inventory`: the host's `dirinventory` client configuration (endpoint, pinned
+  server SPKI, mTLS files, host alias and host identity digest). Pre-staged
+  readers for hosts not yet enrolled in the ledger are ignored by
+  reconciliation until enrollment commits.
+- `profile_recipe`: the same deployment-owned first-birth recipe object used by
+  `broker_profile_recipes_file` (managed stock endpoint and client TLS, pool
+  authority, execution image, `first_birth` commissioning witness and native
+  policy, and `allowed_sizes`).
+- `lane_template` (optional): a `lane_template_only` guarded-dir writer entry
+  with pinned custody/fence/owner TLS references, initial commissioning reader,
+  numeric repository ID and approved workflow IDs.
+
+The writer loads bundles at startup, after each committed enrollment, or when
+the operator selects **Reload staged enrollment bundles**. Loading a bundle
+registers only its inventory reader and profile recipe while its pool is
+unenrolled; its lane template and provisioner identity activate only after the
+ledger holds the exact scope.
+
+In **Repositories → Commissioned pools → Add server, repository & pool after
+activation**, select a staged host/pool recipe, a compatible saved runner size,
+commissioned host and pool budgets, an existing outer group (or create a new
+outer group with CPU/RAM/disk/runner ceilings), and repository weight/priority.
+**Review scope enrollment** observes the live commissioning witness and stock
+pool, then returns a digest-bound impact preview. Confirming with an audit
+reason, the enrolled operator certificate and the management token commits in
+one `BEGIN IMMEDIATE` writer transaction (`enroll_active_scope`): the host is
+added paused, the repository/pool caps start at zero, group membership is
+validated against fresh uncharged state, and readiness closes until a fresh
+complete post-barrier inventory covers every host. Enable the host under
+**Servers → Ledger policy management**, enable first-generation pool capacity,
+and complete the native GARM pool-enable handoff before queued jobs can
+reserve capacity.
+
+**Review drain & detach** on a commissioned scope lists every blocker to safe
+removal: non-zero repository/pool caps or warm idle, active or unknown
+reservations, live inventory, unused grants, unreleased guarded-dir lanes, or
+a stale inventory barrier. Once drained and paused, **Confirm detach drained
+scope** (`detach_active_scope`) removes the pool from active placement, removes
+the repository if it was its last pool, drops emptied groups, and removes the
+host while revoking its controller enrollment and monitor adoption. Immutable
+pool profiles, native domain bindings, historical job records and audit events
+are preserved; native GARM unregistration remains operator-owned and GitHub
+repositories are never deleted. Both mutations are journaled by original
+`operation_id` and recoverable through **Recover a reviewed policy change**.
+
+The active writer smoke uses the same production assets with a disposable activated ledger. It verifies that a browser must present the enrolled operator TLS certificate and the separate write token to save a profile, remap an existing pool to a commissioned size, or change commissioned group limits. To run it from the repository root after building the web assets and installing Chromium, use `GARM_ACTIVE_FLEET_BROWSER_ASSETS="$PWD/web/dist" go test ./cmd/capacity-tier1-writer -run '^TestActiveFleetBrowser$' -count=1`. To run the active expansion and drained-detachment journey in Chromium against a two-host/two-repository activated ledger, use `GARM_EXPANSION_BROWSER_ASSETS="$PWD/web/dist" go test ./cmd/capacity-tier1-writer -run '^TestActiveFleetExpansionBrowser$' -count=1`.
 
 Browser checks cover real authentication and ledger values, repeated refresh, failed authentication and reconnect, interrupted login cancellation, logout and late-response fencing, failed refresh, page exit, reload and back/forward behavior, empty browser storage, mobile overflow, and desktop/mobile screenshots. The client unit suite separately verifies exact read-only fetch options, malformed payload rejection, disconnect fencing and stale-failure isolation.
 

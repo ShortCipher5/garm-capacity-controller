@@ -224,6 +224,9 @@ type Tier1ScopePin struct {
 
 // GuardsDirPool reports the backend sealed in the canonical activation.
 func (a Tier1ActivationSpec) GuardsDirPool(pool string) bool {
+	if a.IsPoolDetached(pool) {
+		return false
+	}
 	if slices.ContainsFunc(a.BirthScopes, func(b Tier1BirthScope) bool { return b.Scope.PoolID == pool }) {
 		return true
 	}
@@ -249,6 +252,17 @@ type Tier1ActivationSpec struct {
 	Scopes              []Tier1ScopePin           `json:"scopes"`
 	BirthScopes         []Tier1BirthScope         `json:"birth_scopes,omitempty"`
 	QualificationID     string                    `json:"qualification_id"`
+	// Detached records post-activation scope withdrawals. It is derived from
+	// the append-only expansion log and never serialized into the immutable
+	// initial activation document.
+	Detached      []FleetScopeIdentity `json:"-"`
+	detachedPools map[string]bool      `json:"-"`
+}
+
+// IsPoolDetached reports whether an enrolled scope was safely withdrawn by a
+// later operator detachment. Historical rows and charges remain readable.
+func (a Tier1ActivationSpec) IsPoolDetached(pool string) bool {
+	return a.detachedPools[pool]
 }
 
 // Tier1ActivationRecord is the persisted immutable activation record.
@@ -1004,6 +1018,9 @@ func (s *SQLiteStore) loadActiveTier1ActivationAndAuthorityTx(tx *sql.Tx, requir
 	}
 	if requireActiveStatus && auth.Status != "active" {
 		return Tier1ActivationRecord{}, Tier1WriterAuthorityState{}, ErrTier1NotActivated
+	}
+	if err := applyActiveScopeExpansions(tx, &spec); err != nil {
+		return Tier1ActivationRecord{}, Tier1WriterAuthorityState{}, err
 	}
 	if err := applyBirthPromotions(tx, &spec); err != nil {
 		return Tier1ActivationRecord{}, Tier1WriterAuthorityState{}, err

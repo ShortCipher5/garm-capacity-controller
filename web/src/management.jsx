@@ -153,7 +153,7 @@ export function Management({ data, refresh, hostRequest, readHostLifecycle }) {
   if (!enabled) return null;
   return <section id="management" className="card management">
     <h2>Ledger policy management</h2>
-    {generation && <p>The active writer permits changes to commissioned servers with the enrolled operator certificate and management token. Host budgets must fit within the commissioned limits.</p>}
+    {generation && <p>The active writer permits changes to commissioned servers with the enrolled operator certificate and management token. Host budgets must fit within the commissioned limits. To safely detach and remove a drained server and its pools while preserving historical bindings, use <a href="#garm-management">Repositories → Commissioned pools → Review drain &amp; detach</a>.</p>}
     <p>Separate write authorization required. These controls change declared admission policy, not Garm pool registration, labels, idle counts or actual runner placement.</p>
     {action === "host_mode" && selected?.backend_binding_status === "legacy_scope_import_required" && <p className="error">This host has a legacy scope exclusion. A mode change cannot import, reset or clear it. Qualified scope import is not implemented.</p>}
     <p className="drain-warning">Pause and request drain close new ledger claims. Already admitted work can finish and existing idle runners may still receive jobs. Drain confirmation and removal of placed servers require authoritative retirement evidence.</p>

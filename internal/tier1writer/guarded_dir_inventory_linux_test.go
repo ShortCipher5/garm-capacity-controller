@@ -130,7 +130,7 @@ func TestGuardedDirInventoryExpiryAndColdRecovery(t *testing.T) {
 		{name: "foreign stock pool", reason: admission.GuardedInventoryIdentityHeld, stock: mismatchedGuardedStockInventory{stock}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			damaged := reconciler
+			damaged := GuardedDirInventoryReconciler{Store: reconciler.Store, Stock: reconciler.Stock, Hosts: reconciler.hostReaders()}
 			if tc.stock != nil {
 				damaged.Stock = tc.stock
 			}

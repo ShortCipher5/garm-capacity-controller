@@ -115,7 +115,15 @@ func sqliteHostBindings(tx *sql.Tx, config Config) (map[string]HostBinding, erro
 			return nil, err
 		}
 		if _, ok := config.Hosts[binding.Host]; !ok {
-			return nil, ErrHostBinding
+			// Formally decommissioned hosts keep their immutable binding row so
+			// historical profiles and audits remain verifiable and physical
+			// daemon identities cannot be reused under a new alias.
+			var tombstoned bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_decommissions')
+ AND EXISTS(SELECT 1 FROM host_decommissions WHERE host_id=?)`, binding.Host).Scan(&tombstoned); err != nil || !tombstoned {
+				return nil, ErrHostBinding
+			}
+			continue
 		}
 		result[binding.Host] = binding
 	}

@@ -3,7 +3,7 @@ package admission
 // AuthorizesLanePeer restricts a birth credential to the exact commissioned
 // host and pool, including successors. Native owner authority is independent.
 func (a Tier1ActivationSpec) AuthorizesLanePeer(host, pool, peer string) bool {
-	if !nonZeroDigest(peer) {
+	if !nonZeroDigest(peer) || a.IsPoolDetached(pool) {
 		return false
 	}
 	for _, b := range a.BirthScopes {

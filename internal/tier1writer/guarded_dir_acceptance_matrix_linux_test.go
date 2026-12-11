@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -165,7 +166,7 @@ func startFixtureDirFence(t *testing.T, f *activeWriterFixture, initial nativeid
 		ReaderSPKI:   spkiOf(t, readerTLS),
 		PromoterSPKI: spkiOf(t, promoterTLS),
 	}
-	if f.birthHosts[initial.Host] != nil {
+	if f.birthHosts[initial.Host] != nil || slices.ContainsFunc(f.extraRoutes, func(r fixturePoolRoute) bool { return r.host == initial.Host && r.first != nil }) {
 		roles.WriterEnrollmentRequestKey = initial.RequestKey
 	}
 	httpSrv, err := dirfence.NewServer(ln.Addr().String(), srvTLS, svc, roles)

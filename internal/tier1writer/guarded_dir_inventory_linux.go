@@ -4,6 +4,7 @@ package tier1writer
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
@@ -19,14 +20,52 @@ type GuardedDirHostInventory func(context.Context) (admission.GuardedDirInventor
 
 // GuardedDirInventoryReconciler is used only inside the activated writer. Its
 // bounded observations are never accepted from provider, job or operator RPCs.
+// Host readers may be registered as new scopes are enrolled without replacing
+// readers already serving running allocations.
 type GuardedDirInventoryReconciler struct {
-	Store *admission.SQLiteStore
-	Stock GuardedDirStockInventory
+	Store       *admission.SQLiteStore
+	Stock       GuardedDirStockInventory
+	StockSource func(context.Context) (GuardedDirStockInventory, error)
+
+	mu    sync.RWMutex
 	Hosts map[string]GuardedDirHostInventory
 }
 
-func (c GuardedDirInventoryReconciler) Refresh(ctx context.Context) error {
-	if c.Store == nil || !c.Store.ActiveTier1WriterBound() {
+func (c *GuardedDirInventoryReconciler) RegisterHost(host string, source GuardedDirHostInventory) error {
+	if c == nil || c.Store == nil || !c.Store.ActiveTier1WriterBound() || host == "" || source == nil {
+		return ErrUnavailable
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.Hosts == nil {
+		c.Hosts = make(map[string]GuardedDirHostInventory)
+	}
+	if existing, ok := c.Hosts[host]; ok && existing != nil {
+		return ErrConflict
+	}
+	c.Hosts[host] = source
+	return nil
+}
+
+func (c *GuardedDirInventoryReconciler) hostReaders() map[string]GuardedDirHostInventory {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make(map[string]GuardedDirHostInventory, len(c.Hosts))
+	for host, source := range c.Hosts {
+		out[host] = source
+	}
+	return out
+}
+
+func (c *GuardedDirInventoryReconciler) stockReader(ctx context.Context) (GuardedDirStockInventory, error) {
+	if c.StockSource != nil {
+		return c.StockSource(ctx)
+	}
+	return c.Stock, nil
+}
+
+func (c *GuardedDirInventoryReconciler) Refresh(ctx context.Context) error {
+	if c == nil || c.Store == nil || !c.Store.ActiveTier1WriterBound() {
 		return ErrUnavailable
 	}
 	fence, err := c.Store.BeginReconciliation(ctx)
@@ -36,7 +75,7 @@ func (c GuardedDirInventoryReconciler) Refresh(ctx context.Context) error {
 	return c.refresh(ctx, fence)
 }
 
-func (c GuardedDirInventoryReconciler) refresh(ctx context.Context, fence admission.Fence) error {
+func (c *GuardedDirInventoryReconciler) refresh(ctx context.Context, fence admission.Fence) error {
 	hold := func(reason string) error {
 		if ctx.Err() == nil {
 			_ = c.Store.RecordGuardedInventoryHold(ctx, fence, reason)
@@ -47,7 +86,17 @@ func (c GuardedDirInventoryReconciler) refresh(ctx context.Context, fence admiss
 	if err != nil {
 		return err
 	}
-	if c.Stock == nil || len(c.Hosts) != len(state.Config.Hosts) || len(c.Hosts) == 0 {
+	readers := c.hostReaders()
+	if len(state.Config.Hosts) == 0 {
+		return hold(admission.GuardedInventorySourceMissing)
+	}
+	for host := range state.Config.Hosts {
+		if readers[host] == nil {
+			return hold(admission.GuardedInventorySourceMissing)
+		}
+	}
+	stock, err := c.stockReader(ctx)
+	if err != nil || stock == nil {
 		return hold(admission.GuardedInventorySourceMissing)
 	}
 	collect, cancel := context.WithTimeout(ctx, min(state.Config.MaxObservationAge, 30*time.Second))
@@ -57,21 +106,19 @@ func (c GuardedDirInventoryReconciler) refresh(ctx context.Context, fence admiss
 	started := time.Now().UTC()
 	in := admission.GuardedDirInventory{
 		StockObservedAt: started, Stock: make([]admission.GuardedDirInventoryStock, 0),
-		Hosts: make([]admission.GuardedDirInventoryHost, 0, len(c.Hosts)),
+		Hosts: make([]admission.GuardedDirInventoryHost, 0, len(state.Config.Hosts)),
 	}
 	stockResult := make(chan []gateway.GarmInstance, 1)
 	go func() {
-		rows, err := c.Stock.Instances(collect)
+		rows, err := stock.Instances(collect)
 		if err != nil {
 			rows = nil
 		}
 		stockResult <- rows
 	}()
-	physicalResult := make(chan admission.GuardedDirInventoryHost, len(c.Hosts))
-	for host, source := range c.Hosts {
-		if _, ok := state.Config.Hosts[host]; !ok || source == nil {
-			return hold(admission.GuardedInventorySourceMissing)
-		}
+	physicalResult := make(chan admission.GuardedDirInventoryHost, len(state.Config.Hosts))
+	for host := range state.Config.Hosts {
+		source := readers[host]
 		go func() {
 			seen, err := source(collect)
 			if err != nil || seen.Host != host {
@@ -82,10 +129,10 @@ func (c GuardedDirInventoryReconciler) refresh(ctx context.Context, fence admiss
 	}
 	select {
 	case rows := <-stockResult:
-		if rows == nil || len(rows) > 10000 || c.Stock.InventoryIdentity() == "" {
+		if rows == nil || len(rows) > 10000 || stock.InventoryIdentity() == "" {
 			return hold(admission.GuardedInventoryStockHeld)
 		}
-		in.StockSource = c.Stock.InventoryIdentity()
+		in.StockSource = stock.InventoryIdentity()
 		for _, row := range rows {
 			in.Stock = append(in.Stock, admission.GuardedDirInventoryStock{
 				Pool: row.PoolID, Provider: row.ProviderName, Name: row.Name, RowID: row.RowID, Handle: row.ProviderID,
@@ -95,7 +142,7 @@ func (c GuardedDirInventoryReconciler) refresh(ctx context.Context, fence admiss
 	case <-collect.Done():
 		return hold(admission.GuardedInventoryStockHeld)
 	}
-	for range len(c.Hosts) {
+	for range state.Config.Hosts {
 		select {
 		case host := <-physicalResult:
 			if host.Host == "" {
@@ -117,8 +164,8 @@ func (c GuardedDirInventoryReconciler) refresh(ctx context.Context, fence admiss
 
 // Start closes any old readiness before exposing active admission on startup.
 // The writer keeps serving diagnostics while waiting for its first bounded read.
-func (c GuardedDirInventoryReconciler) Start(ctx context.Context) (func(), error) {
-	if c.Store == nil || !c.Store.ActiveTier1WriterBound() {
+func (c *GuardedDirInventoryReconciler) Start(ctx context.Context) (func(), error) {
+	if c == nil || c.Store == nil || !c.Store.ActiveTier1WriterBound() {
 		return nil, ErrUnavailable
 	}
 	fence, err := c.Store.BeginReconciliation(ctx)

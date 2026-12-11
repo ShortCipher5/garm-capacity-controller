@@ -20,10 +20,11 @@ import (
 )
 
 type fixtureLayout struct {
-	inventoryAge time.Duration
-	poolKey      func(controller, group, host, pool string) string
-	shared       bool
-	firstKey     func(controller, group, host string) string
+	inventoryAge  time.Duration
+	poolKey       func(controller, group, host, pool string) string
+	shared        bool
+	firstKey      func(controller, group, host string) string
+	withThirdRepo bool
 }
 
 type prospectiveHostFixture struct {

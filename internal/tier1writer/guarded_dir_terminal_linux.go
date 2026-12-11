@@ -18,7 +18,7 @@ type GuardedDirLaneTerminalRequest struct {
 func (r GuardedDirLaneTerminalRequest) writerGeneration() uint64 { return r.Generation }
 func (s *Server) serveDirLaneTerminal(w http.ResponseWriter, r *http.Request, peer string) {
 	var in GuardedDirLaneTerminalRequest
-	_, pinned := s.dirLaneProvisioners[peer]
+	pinned := s.isDirLaneProvisioner(peer)
 	if _, err := decodeStrictJSON(w, r, &in); err != nil || !pinned || !validHexDigest(in.Allocation) {
 		writeError(w, 403, "denied", "enrolled provisioner required")
 		return

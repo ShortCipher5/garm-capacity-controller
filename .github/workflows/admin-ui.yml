@@ -73,6 +73,11 @@ jobs:
         env:
           GARM_ACTIVE_FLEET_BROWSER_ASSETS: ${{ github.workspace }}/web/dist
         run: go test ./cmd/capacity-tier1-writer -run '^TestActiveFleetBrowser$' -count=1
+      - name: Expand and contract an active fleet in Chromium
+        working-directory: .
+        env:
+          GARM_EXPANSION_BROWSER_ASSETS: ${{ github.workspace }}/web/dist
+        run: go test ./cmd/capacity-tier1-writer -run '^TestActiveFleetExpansionBrowser$' -count=1
       - name: Verify retired unattended jobs and receipts in Chromium
         working-directory: .
         env:

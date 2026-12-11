@@ -282,7 +282,11 @@ func (s *SQLiteStore) ReadHostLifecycle(ctx context.Context, hostID string, prov
 			if err != nil {
 				return err
 			}
-			if slices.ContainsFunc(act.Spec.Scopes, func(sc Tier1ScopePin) bool { return sc.Host == hostID }) {
+			commissioned := slices.ContainsFunc(act.Spec.Scopes, func(sc Tier1ScopePin) bool { return sc.Host == hostID && !act.Spec.IsPoolDetached(sc.PoolID) }) ||
+				slices.ContainsFunc(act.Spec.BirthScopes, func(b Tier1BirthScope) bool {
+					return b.Scope.Host == hostID && !act.Spec.IsPoolDetached(b.Scope.PoolID)
+				})
+			if commissioned {
 				ceiling, err := fleetHostBudget(tx, hostID, host.Budget)
 				if err != nil {
 					return err
@@ -413,6 +417,13 @@ func (s *SQLiteStore) decommissionHostTx(ctx context.Context, tx *sql.Tx, config
 		}
 	}
 
+	return s.revokeAndTombstoneHostTx(ctx, tx, hostID, reason, true)
+}
+
+// revokeAndTombstoneHostTx revokes live connected enrollment and monitor
+// adoption and records a durable host tombstone. Active Tier 1 withdrawals keep
+// immutable host/domain binding rows so historical profiles remain verifiable.
+func (s *SQLiteStore) revokeAndTombstoneHostTx(ctx context.Context, tx *sql.Tx, hostID, reason string, clearBinding bool) error {
 	now := s.now().UTC()
 	var revokedEnrollmentID string
 	enrolledSchema, err := connectedEnrollmentSchema(tx)
@@ -459,15 +470,15 @@ WHERE (host_id=? OR (connected_enrollment_id=? AND ?!='' )) AND revoked_at IS NU
 		}
 	}
 
-	// Clear active daemon binding row if present so stale bindings cannot linger
-	// after decommission; audit and historical tables remain preserved.
-	var hasHostBindings int
-	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='host_bindings'").Scan(&hasHostBindings); err != nil {
-		return err
-	}
-	if hasHostBindings == 1 {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM host_bindings WHERE host=?", hostID); err != nil {
+	if clearBinding {
+		var hasHostBindings int
+		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='host_bindings'").Scan(&hasHostBindings); err != nil {
 			return err
+		}
+		if hasHostBindings == 1 {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM host_bindings WHERE host=?", hostID); err != nil {
+				return err
+			}
 		}
 	}
 

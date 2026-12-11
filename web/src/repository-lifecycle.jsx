@@ -186,7 +186,7 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
               {canChangeClaims && view.claims_paused && view.resume_limits && <button type="button" className="quiet" disabled={busy} onClick={() => setConfirmAction("resume")}>Resume repository placements</button>}
               {canChangeClaims && view.claims_paused && !view.resume_limits && <p>To start placements, review the repository and pool limits in <a href="#broker-policy">scaling policy</a>.</p>}
               {view.claims_paused && <p>Drain existing runners through the authorized native GARM workflow. Watch active jobs and reconcile charged resources before unlinking.</p>}
-              {fleetMode ? <p>Retiring this commissioned scope requires a separately verified native handoff.</p> : <p>{view.unlink_notice}</p>}
+              {fleetMode ? <p>To retire this commissioned scope from controller placement, pause claims, drain and retire its runners in native GARM, wait for zero retained charges and released lanes, then use <a href="#garm-management">Commissioned pools → Review drain &amp; detach</a>. Native GARM unregistration remains operator-owned.</p> : <p>{view.unlink_notice}</p>}
               {view.unlink_blockers?.length > 0 ? (
                 <div>
                   <p>Controller unlink is blocked:</p>

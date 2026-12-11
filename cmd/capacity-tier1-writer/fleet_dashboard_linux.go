@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/demandobserver"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/hostmetrics"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/securefiles"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
@@ -21,6 +23,7 @@ import (
 type writerFleetDashboardConfig struct {
 	CommissioningConsoleOrigin string                         `json:"commissioning_console_origin,omitempty"`
 	BrokerProfileRecipesFile   string                         `json:"broker_profile_recipes_file,omitempty"`
+	EnrollmentDir              string                         `json:"enrollment_dir,omitempty"`
 	Listener                   writerJobUsageDashboardConfig  `json:"listener"`
 	WriteToken                 string                         `json:"write_token_file,omitempty"`
 	HostObservations           hostmetrics.FleetConfiguration `json:"host_observations,omitempty"`
@@ -28,7 +31,7 @@ type writerFleetDashboardConfig struct {
 
 // The fleet credential is separately commissioned. A narrowly scoped job-usage
 // credential may never acquire fleet inventory or ledger access by enabling this view.
-func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg writerServeConfig, usage *writerJobUsage) (func(), error) {
+func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg writerServeConfig, usage *writerJobUsage, reconciler *tier1writer.GuardedDirInventoryReconciler, jobs *demandobserver.CIHealthSource) (func(), error) {
 	store := srv.Store()
 	activation, authority, err := store.LookupTier1Activation(ctx)
 	if err != nil || authority.Status != "active" || authority.AuthorityID != srv.AuthorityID() {
@@ -43,6 +46,7 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 	var operatorRoots *x509.CertPool
 	var writeSecret string
 	var stopHistory = func() {}
+	var stopEnrollment = func() {}
 	var jobToken []byte
 	if usage != nil {
 		jobToken, err = securefiles.Read(cfg.JobUsage.Dashboard.Token, 256)
@@ -102,6 +106,35 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 			}
 		}
 		writer := &fleetPolicyHandler{remap: handler.RemapActivePoolProfile, store: store, generation: authority.Generation, operatorLeaf: activation.Spec.OperatorClientLeaf, tokenHash: sha256.Sum256([]byte("Bearer " + writeSecret))}
+		if cfg.FleetDashboard.EnrollmentDir != "" {
+			if !filepath.IsAbs(cfg.FleetDashboard.EnrollmentDir) {
+				return nil, errConfig
+			}
+			manager := newFleetEnrollmentManager(srv, cfg, reconciler, jobs, handler)
+			if err := manager.Load(ctx); err != nil {
+				return nil, err
+			}
+			writer.reviewEnroll = handler.ReviewActiveScopeEnrollment
+			writer.enroll = func(call context.Context, env admission.Tier1WriterEnvelope, draft adminview.ActiveScopeEnrollmentDraft, review string) (admission.ActiveScopeReceipt, bool, int64, error) {
+				receipt, replay, seq, err := handler.EnrollActiveScope(call, env, draft, review)
+				if err == nil && !replay {
+					if loadErr := manager.Load(call); loadErr != nil {
+						return receipt, replay, seq, loadErr
+					}
+				}
+				return receipt, replay, seq, err
+			}
+			writer.reviewDetach = handler.ReviewActiveScopeDetachment
+			writer.detach = func(call context.Context, env admission.Tier1WriterEnvelope, change admission.ActiveScopeDetachment) (admission.ActiveScopeReceipt, bool, int64, error) {
+				receipt, replay, seq, err := handler.DetachActiveScope(call, env, change)
+				if err == nil && !replay {
+					srv.RemoveDirLaneTemplate(change.Host, change.PoolID)
+				}
+				return receipt, replay, seq, err
+			}
+			writer.reload = manager.Load
+			stopEnrollment = manager.Close
+		}
 		mux := http.NewServeMux()
 		mux.Handle("/admin/api/v1/fleet-policy", writer)
 		mux.Handle("/admin/api/v1/fleet-policy/receipts/", writer)
@@ -124,9 +157,10 @@ func startWriterFleetDashboard(ctx context.Context, srv *tier1writer.Server, cfg
 	if err != nil {
 		stop()
 		stopHistory()
+		stopEnrollment()
 		return nil, err
 	}
-	return func() { stop(); stopFleetHistory(); stopHistory() }, nil
+	return func() { stop(); stopFleetHistory(); stopHistory(); stopEnrollment() }, nil
 }
 
 func readOnlyFleetDashboard(handler http.Handler, token string, current func(context.Context) bool) http.Handler {

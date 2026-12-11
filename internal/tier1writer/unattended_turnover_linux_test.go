@@ -39,8 +39,12 @@ func openUnattendedDaemon(t *testing.T, x *tier1writer.UnattendedFixture, h *tie
 		numericByRepo[host.Spec.RepositoryID] = host.Numeric
 		repos[host.Numeric] = host.Spec.RepositoryID
 	}
-	cfg.AllowedRepositories[x.Group] = []int64{x.Hosts[0].Numeric, x.Hosts[1].Numeric}
-	cfg.AllowedWorkflows[x.Group] = []int64{x.Hosts[0].Workflow, x.Hosts[1].Workflow}
+	cfg.AllowedRepositories[x.Group] = nil
+	cfg.AllowedWorkflows[x.Group] = nil
+	for _, host := range x.Hosts {
+		cfg.AllowedRepositories[x.Group] = append(cfg.AllowedRepositories[x.Group], host.Numeric)
+		cfg.AllowedWorkflows[x.Group] = append(cfg.AllowedWorkflows[x.Group], host.Workflow)
+	}
 	cfg.RepositoryIDs = repos
 	source := &laneprovision.GarmDemandSource{Demand: x.Demand, Select: brokerinput.SelectStockLane, Planning: h.Client, Status: h.Client, GroupID: x.Group, NumericByGarmRepo: numericByRepo,
 		Definitions: func(ctx context.Context, repo string, job int64) (int64, error) {

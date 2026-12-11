@@ -130,6 +130,7 @@ type Handler struct {
 	nativePreparationHash       [32]byte
 	nativeEnrollments           map[string]frozenNativeRecipe
 	overheadRefresh             *overheadrefresh.Service
+	brokerProfilesMu            sync.RWMutex
 	brokerProfiles              map[string]BrokerProfileRecipe
 	allocatorStatus             AllocatorStatusSource
 	allocatorPlan               allocatorPlanSource

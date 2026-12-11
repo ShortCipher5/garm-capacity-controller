@@ -32,7 +32,12 @@ func (s *SQLiteStore) MutateActiveRepository(ctx context.Context, env Tier1Write
 	env.OpKind = "mutate_repository_claims"
 	env.RequestDigest = evidenceDigest(raw)
 	_, replayed, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, _ Tier1WriterAuthorityState) ([]byte, error) {
-		if !slices.ContainsFunc(act.Spec.Scopes, func(sc Tier1ScopePin) bool { return sc.RepositoryID == c.RepositoryID }) {
+		if !slices.ContainsFunc(act.Spec.Scopes, func(sc Tier1ScopePin) bool {
+			return sc.RepositoryID == c.RepositoryID && !act.Spec.IsPoolDetached(sc.PoolID)
+		}) &&
+			!slices.ContainsFunc(act.Spec.BirthScopes, func(b Tier1BirthScope) bool {
+				return b.Scope.RepositoryID == c.RepositoryID && !act.Spec.IsPoolDetached(b.Scope.PoolID)
+			}) {
 			return nil, ErrDenied
 		}
 		return nil, s.changeRepositoryClaimsTx(ctx, tx, c.Revision, c.RepositoryID, c.Reason, c.Action == "resume")
@@ -58,7 +63,9 @@ func (s *SQLiteStore) MutateActiveHost(ctx context.Context, env Tier1WriterEnvel
 	env.OpKind = "mutate_host_policy"
 	env.RequestDigest = evidenceDigest(raw)
 	_, replayed, seq, err := s.ExecuteActiveTier1Mutation(ctx, env, false, func(tx *sql.Tx, act Tier1ActivationRecord, _ Tier1WriterAuthorityState) ([]byte, error) {
-		if !slices.ContainsFunc(act.Spec.Scopes, func(sc Tier1ScopePin) bool { return sc.Host == frozen.Target }) && !slices.ContainsFunc(act.Spec.BirthScopes, func(b Tier1BirthScope) bool { return b.Scope.Host == frozen.Target }) {
+		if !slices.ContainsFunc(act.Spec.Scopes, func(sc Tier1ScopePin) bool { return sc.Host == frozen.Target && !act.Spec.IsPoolDetached(sc.PoolID) }) && !slices.ContainsFunc(act.Spec.BirthScopes, func(b Tier1BirthScope) bool {
+			return b.Scope.Host == frozen.Target && !act.Spec.IsPoolDetached(b.Scope.PoolID)
+		}) {
 			return nil, ErrDenied
 		}
 		if frozen.Action == "host_budget" {

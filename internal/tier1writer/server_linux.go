@@ -188,6 +188,54 @@ func (s *Server) AuthorityID() string {
 	return s.serverLeafFP
 }
 
+func (s *Server) isDirLaneProvisioner(peer string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.dirLaneProvisioners[peer]
+	return ok
+}
+
+// RegisterDirLaneProvisioner authorizes an already enrolled birth or owner
+// leaf for runtime lane reservation and attachment after an active scope
+// expansion. Unknown or detached leaves are refused.
+func (s *Server) RegisterDirLaneProvisioner(peer string) error {
+	if s == nil || !validProvisionerPin(peer) {
+		return ErrUnavailable
+	}
+	act, _, err := s.store.LookupTier1Activation(context.Background())
+	if err != nil {
+		return err
+	}
+	enrolled := false
+	for _, b := range act.Spec.BirthScopes {
+		if equalDigest(b.BirthClientLeaf, peer) && !act.Spec.IsPoolDetached(b.Scope.PoolID) {
+			enrolled = true
+			break
+		}
+	}
+	if !enrolled {
+		for _, sc := range act.Spec.Scopes {
+			if act.Spec.IsPoolDetached(sc.PoolID) {
+				continue
+			}
+			if owner, ok := act.Spec.OwnerForPool(sc.Host, sc.PoolID); ok && equalDigest(owner.OwnerClientLeaf, peer) {
+				enrolled = true
+				break
+			}
+		}
+	}
+	if !enrolled {
+		return ErrUnavailable
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dirLaneProvisioners == nil {
+		s.dirLaneProvisioners = make(map[string]struct{})
+	}
+	s.dirLaneProvisioners[peer] = struct{}{}
+	return nil
+}
+
 // Store returns the writer's sole canonical active store for internal status
 // inspection or in-process wiring tests. Callers outside the writer binary must
 // use the authenticated RPC client instead.
@@ -375,7 +423,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET required")
 			return
 		}
-		_, pinnedLaneOwner := s.dirLaneProvisioners[peerFP]
+		pinnedLaneOwner := s.isDirLaneProvisioner(peerFP)
 		if role != admission.Tier1RoleAllocator && !((role == admission.Tier1RoleOwner || role == admission.Tier1RoleBirth) && pinnedLaneOwner) {
 			writeError(w, http.StatusForbidden, "role_forbidden", "allocator role required")
 			return
@@ -390,6 +438,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			routes = map[string]LanePlanningRoute{}
 			s.mu.Lock()
 			for k, t := range s.dirLaneTemplates {
+				if act.Spec.IsPoolDetached(k.pool) {
+					continue
+				}
 				routes[k.pool] = LanePlanningRoute{Host: k.host, Group: t.Route.Allocation.GroupID, Workflows: append([]int64(nil), t.AllowedWorkflowIDs...)}
 			}
 			s.mu.Unlock()
@@ -402,10 +453,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		workflowBound := make(map[string]bool, len(act.Spec.Scopes))
 		for _, scope := range act.Spec.Scopes {
-			workflowBound[scope.PoolID] = act.Spec.GuardsDirPool(scope.PoolID)
+			if !act.Spec.IsPoolDetached(scope.PoolID) {
+				workflowBound[scope.PoolID] = act.Spec.GuardsDirPool(scope.PoolID)
+			}
 		}
 		for _, b := range act.Spec.BirthScopes {
-			workflowBound[b.Scope.PoolID] = true
+			if !act.Spec.IsPoolDetached(b.Scope.PoolID) {
+				workflowBound[b.Scope.PoolID] = true
+			}
 		}
 		writeJSON(w, http.StatusOK, PlanningStateResponse{Generation: auth.Generation, State: state, Charges: charges, LaneWork: work, LaneRoutes: routes, WorkflowBoundPools: workflowBound})
 

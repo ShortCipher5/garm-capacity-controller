@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"time"
@@ -40,6 +41,9 @@ func (b Tier1BirthScope) digest(lineage string) string {
 }
 
 func (spec Tier1ActivationSpec) PendingBirthScope(pool string) (Tier1BirthScope, bool) {
+	if spec.IsPoolDetached(pool) {
+		return Tier1BirthScope{}, false
+	}
 	for _, sc := range spec.Scopes {
 		if sc.PoolID == pool {
 			return Tier1BirthScope{}, false
@@ -219,63 +223,89 @@ func (s *SQLiteStore) PrepareDirBirthScope(ctx context.Context, host dircommissi
 	if s == nil || s.ActiveTier1WriterBound() || !nonZeroDigest(s.runtimeID) || !host.Valid() || !stock.Valid() || r.ExpectedProfileSequence != 0 {
 		return Tier1BirthScope{}, ErrTier1NotActivated
 	}
-	b := Tier1BirthScope{Scope: host.Scope(), Authority: r.Authority, BirthClientLeaf: birthClientLeaf, CommissionerSPKI: host.ServerSPKI(), SourceIdentity: r.SourceIdentity, PoolFingerprint: stock.Facts().Fingerprint(), SizeProfile: r.SizeProfile, Execution: r.Execution, BootID: host.BootID(), Resources: Resources{Runners: 1}}
-	b.Execution.Profiles = slices.Clone(r.Execution.Profiles)
+	var b Tier1BirthScope
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		now := s.now().UTC()
-		config, _, _, _, err := sqliteMetadata(tx)
-		if err != nil || !slices.Contains(config.Pools[b.Scope.PoolID].Hosts, b.Scope.Host) || !freshBirth(now, host.ObservedAt()) || !freshBirth(now, stock.ObservedAt()) || !b.matchesStock(stock) {
-			return ErrTier1NotActivated
-		}
-		if err := tx.QueryRow("SELECT cpu,ram,disk FROM profiles WHERE name=?", r.SizeProfile).Scan(&b.Resources.CPU, &b.Resources.RAM, &b.Resources.Disk); err != nil {
-			return ErrBrokerProfile
-		}
-		if retired, err := profileRetiredTx(tx, r.SizeProfile); err != nil || retired || r.ExpectedResources != (Resources{}) && r.ExpectedResources != b.Resources {
-			return ErrBrokerProfile
-		}
-		b.ReceiptSHA256 = b.digest(s.runtimeID)
-		if !b.valid(s.runtimeID) || !b.matchesPolicy(policy) {
-			return ErrTier1NotActivated
-		}
-		if err := checkBirthCatalog(tx, true); err != nil {
-			return err
-		}
-		var receipt string
-		err = tx.QueryRow("SELECT receipt FROM tier1_dir_birth_enrollments WHERE pool=?", b.Scope.PoolID).Scan(&receipt)
-		if err == nil {
-			return verifyPreparedBirth(tx, s.runtimeID, b)
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		// Reject inconsistent siblings before publishing an unusable permanent
-		// receipt. The same check runs again on the complete activation document.
-		prepared, err := readPreparedBirthRows(tx, s.runtimeID)
-		if err != nil {
-			return err
-		}
-		if len(prepared) >= 128 || validateBirthRoles(Tier1ActivationSpec{ControllerID: b.Scope.Controller, LineageID: s.runtimeID, BirthScopes: append(prepared, b)}, map[string]string{}, map[string]bool{}, map[string]bool{}) != nil {
-			return ErrTier1NotActivated
-		}
-		var occupied bool
-		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM broker_pool_profiles WHERE pool=? UNION ALL SELECT 1 FROM native_domain_bindings WHERE host=? OR domain_id=? UNION ALL SELECT 1 FROM host_bindings WHERE host=? UNION ALL SELECT 1 FROM reservations WHERE host=? UNION ALL SELECT 1 FROM inventory WHERE host=? UNION ALL SELECT 1 FROM host_binding_history_exclusions WHERE host=?)", b.Scope.PoolID, b.Scope.Host, b.Scope.DomainID, b.Scope.Host, b.Scope.Host, b.Scope.Host, b.Scope.Host).Scan(&occupied); err != nil || occupied {
-			return ErrTier1NotActivated
-		}
-		seq, err := nativeAuditSequence(tx, "dir_birth_prepared", b.ReceiptSHA256, now)
-		if err != nil {
-			return err
-		}
-		raw, err := json.Marshal(b)
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec("INSERT INTO tier1_dir_birth_enrollments(pool,payload,receipt,sequence)VALUES(?,?,?,?)", b.Scope.PoolID, string(raw), b.ReceiptSHA256, seq)
+		var err error
+		b, err = prepareDirBirthScopeTx(tx, s.runtimeID, s.now().UTC(), host, stock, r, policy, birthClientLeaf, nil)
 		return err
 	})
 	if err != nil {
 		return Tier1BirthScope{}, err
 	}
 	return b, nil
+}
+
+// NewProspectiveBirthScope derives the exact canonical birth receipt candidate
+// from fresh host and stock observations. It confers no authority until the
+// store verifies and persists it inside a transaction.
+func NewProspectiveBirthScope(lineage string, host dircommission.Observation, stock stockidentity.Observation, r BrokerPoolProfileRequest, resources Resources) Tier1BirthScope {
+	b := Tier1BirthScope{Scope: host.Scope(), Authority: r.Authority, BirthClientLeaf: host.Scope().BirthClientLeaf, CommissionerSPKI: host.ServerSPKI(), SourceIdentity: r.SourceIdentity, PoolFingerprint: stock.Facts().Fingerprint(), SizeProfile: r.SizeProfile, Execution: r.Execution, BootID: host.BootID(), Resources: resources}
+	b.Execution.Profiles = slices.Clone(r.Execution.Profiles)
+	b.Resources.Runners = 1
+	b.ReceiptSHA256 = b.digest(lineage)
+	return b
+}
+
+func prepareDirBirthScopeTx(tx *sql.Tx, lineage string, now time.Time, host dircommission.Observation, stock stockidentity.Observation, r BrokerPoolProfileRequest, policy nativeapi.Policy, birthClientLeaf string, active *Tier1ActivationSpec) (Tier1BirthScope, error) {
+	b := NewProspectiveBirthScope(lineage, host, stock, r, Resources{Runners: 1})
+	config, _, _, _, err := sqliteMetadata(tx)
+	if err != nil {
+		return Tier1BirthScope{}, err
+	}
+	if !slices.Contains(config.Pools[b.Scope.PoolID].Hosts, b.Scope.Host) || !freshBirth(now, host.ObservedAt()) || !freshBirth(now, stock.ObservedAt()) || !b.matchesStock(stock) {
+		return Tier1BirthScope{}, fmt.Errorf("birth pool assignment, freshness, or stock identity: %w", ErrTier1NotActivated)
+	}
+	if err := tx.QueryRow("SELECT cpu,ram,disk FROM profiles WHERE name=?", r.SizeProfile).Scan(&b.Resources.CPU, &b.Resources.RAM, &b.Resources.Disk); err != nil {
+		return Tier1BirthScope{}, ErrBrokerProfile
+	}
+	if retired, err := profileRetiredTx(tx, r.SizeProfile); err != nil || retired || r.ExpectedResources != (Resources{}) && r.ExpectedResources != b.Resources {
+		return Tier1BirthScope{}, ErrBrokerProfile
+	}
+	b.ReceiptSHA256 = b.digest(lineage)
+	if !b.valid(lineage) || !b.matchesPolicy(policy) {
+		return Tier1BirthScope{}, fmt.Errorf("birth receipt validity or native policy: %w", ErrTier1NotActivated)
+	}
+	if err := checkBirthCatalog(tx, true); err != nil {
+		return Tier1BirthScope{}, err
+	}
+	var receipt string
+	err = tx.QueryRow("SELECT receipt FROM tier1_dir_birth_enrollments WHERE pool=?", b.Scope.PoolID).Scan(&receipt)
+	if err == nil {
+		return Tier1BirthScope{}, verifyPreparedBirth(tx, lineage, b)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Tier1BirthScope{}, err
+	}
+	prepared, err := readPreparedBirthRows(tx, lineage)
+	if err != nil {
+		return Tier1BirthScope{}, err
+	}
+	if len(prepared) >= 128 {
+		return Tier1BirthScope{}, ErrTier1NotActivated
+	}
+	if active == nil {
+		if validateBirthRoles(Tier1ActivationSpec{ControllerID: b.Scope.Controller, LineageID: lineage, BirthScopes: append(prepared, b)}, map[string]string{}, map[string]bool{}, map[string]bool{}) != nil {
+			return Tier1BirthScope{}, ErrTier1NotActivated
+		}
+		var occupied bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM broker_pool_profiles WHERE pool=? UNION ALL SELECT 1 FROM native_domain_bindings WHERE host=? OR domain_id=? UNION ALL SELECT 1 FROM host_bindings WHERE host=? UNION ALL SELECT 1 FROM reservations WHERE host=? UNION ALL SELECT 1 FROM inventory WHERE host=? UNION ALL SELECT 1 FROM host_binding_history_exclusions WHERE host=?)", b.Scope.PoolID, b.Scope.Host, b.Scope.DomainID, b.Scope.Host, b.Scope.Host, b.Scope.Host, b.Scope.Host).Scan(&occupied); err != nil || occupied {
+			return Tier1BirthScope{}, ErrTier1NotActivated
+		}
+	} else {
+		if err := validateActiveBirthCandidate(tx, lineage, *active, b); err != nil {
+			return Tier1BirthScope{}, err
+		}
+	}
+	seq, err := nativeAuditSequence(tx, "dir_birth_prepared", b.ReceiptSHA256, now)
+	if err != nil {
+		return Tier1BirthScope{}, err
+	}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return Tier1BirthScope{}, err
+	}
+	_, err = tx.Exec("INSERT INTO tier1_dir_birth_enrollments(pool,payload,receipt,sequence)VALUES(?,?,?,?)", b.Scope.PoolID, string(raw), b.ReceiptSHA256, seq)
+	return b, err
 }
 
 // Each promotion attaches a physically observed original to one prospective

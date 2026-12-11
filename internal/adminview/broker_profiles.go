@@ -45,57 +45,121 @@ var recipeID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 // SetBrokerProfileRecipes must be called before serving requests. Policies are
 // already immutable compiler values; all caller-owned collections are copied.
 func (h *Handler) SetBrokerProfileRecipes(recipes []BrokerProfileRecipe) error {
+	h.brokerProfilesMu.Lock()
+	defer h.brokerProfilesMu.Unlock()
 	if (!h.management && h.fleetPolicyGeneration == 0) || len(recipes) == 0 || len(recipes) > 1000 || h.brokerProfiles != nil {
 		return ErrConfiguration
 	}
 	next := map[string]BrokerProfileRecipe{}
 	pools := map[string]bool{}
 	for _, r := range recipes {
-		if !recipeID.MatchString(r.ID) || len(r.TrustIdentity) != 64 || next[r.ID].ID != "" || pools[r.Request.Authority.PoolID] || r.Transport.Pool != r.Request.Authority.PoolID || r.Transport.Provider != r.Request.Authority.ProviderName || r.Request.Execution.Name != "" || (len(r.Policies) == 0) != (r.FirstBirth != nil) || len(r.Policies) > 1000 || stockidentity.ValidateConfiguration(r.Transport) != nil {
-			return ErrConfiguration
+		validated, err := h.validateBrokerProfileRecipe(r, next, pools)
+		if err != nil {
+			return err
 		}
-		if r.FirstBirth != nil {
-			b := *r.FirstBirth
-			sc := b.Host.Scope
-			if !h.management || h.fleetPolicyGeneration != 0 || !sc.Valid() || b.Trust == nil || !b.Policy.GuardedDir() ||
-				b.Policy.DomainID() != sc.DomainID || b.Policy.Digest() != sc.PolicyDigest || b.Policy.Host() != sc.Host || b.Policy.Controller() != sc.Controller ||
-				sc.PoolID != r.Transport.Pool || sc.Controller != r.Transport.ManagedControllerID || r.Transport.ManagedServerKeyPin == "" ||
-				b.Host.ServerSPKI == r.Transport.ManagedServerKeyPin || len(r.AllowedSizes) == 0 {
-				return ErrConfiguration
-			}
-			b.Trust = b.Trust.Clone()
-			r.FirstBirth = &b
-		}
-		if h.fleetPolicyGeneration > 0 && (r.Transport.ManagedServerKeyPin == "" || r.Transport.ManagedControllerID != r.Request.Authority.Controller || len(r.AllowedSizes) == 0) {
-			return ErrConfiguration
-		}
-		if len(r.AllowedSizes) > 1000 {
-			return ErrConfiguration
-		}
-		for name, resources := range r.AllowedSizes {
-			if !(BrokerProfileSelection{Size: name, Resources: resources}).valid() {
-				return ErrConfiguration
-			}
-		}
-		r.AllowedSizes = maps.Clone(r.AllowedSizes)
-		r.Transport.TLS = r.Transport.TLS.Clone()
-		if r.Transport.TLS.RootCAs != nil {
-			r.Transport.TLS.RootCAs = r.Transport.TLS.RootCAs.Clone()
-		}
-		r.Request.Execution.Profiles = append([]string(nil), r.Request.Execution.Profiles...)
-		policies := map[int64]nativeapi.Policy{}
-		for seq, p := range r.Policies {
-			if seq <= 0 || p.Digest() == "" {
-				return ErrConfiguration
-			}
-			policies[seq] = p
-		}
-		r.Policies = policies
-		next[r.ID] = r
+		next[r.ID] = validated
 		pools[r.Request.Authority.PoolID] = true
 	}
 	h.brokerProfiles = next
 	return nil
+}
+
+// AddFleetProfileRecipes merges newly commissioned deployment-owned recipes
+// into a running active writer without replacing existing pool bindings.
+func (h *Handler) AddFleetProfileRecipes(recipes []BrokerProfileRecipe) error {
+	h.brokerProfilesMu.Lock()
+	defer h.brokerProfilesMu.Unlock()
+	if h.fleetPolicyGeneration == 0 || len(recipes) == 0 {
+		return ErrConfiguration
+	}
+	next := maps.Clone(h.brokerProfiles)
+	if next == nil {
+		next = map[string]BrokerProfileRecipe{}
+	}
+	pools := map[string]bool{}
+	for _, existing := range next {
+		pools[existing.Request.Authority.PoolID] = true
+	}
+	added := false
+	for _, r := range recipes {
+		if existing, ok := next[r.ID]; ok {
+			if brokerRecipeRevision(existing) != brokerRecipeRevision(r) || existing.Request.Authority.PoolID != r.Request.Authority.PoolID {
+				return ErrConfiguration
+			}
+			continue
+		}
+		if pools[r.Request.Authority.PoolID] || len(next) >= 1000 {
+			return ErrConfiguration
+		}
+		validated, err := h.validateBrokerProfileRecipe(r, next, pools)
+		if err != nil {
+			return err
+		}
+		next[r.ID] = validated
+		pools[r.Request.Authority.PoolID] = true
+		added = true
+	}
+	if added {
+		h.brokerProfiles = next
+	}
+	return nil
+}
+
+func (h *Handler) validateBrokerProfileRecipe(r BrokerProfileRecipe, next map[string]BrokerProfileRecipe, pools map[string]bool) (BrokerProfileRecipe, error) {
+	if !recipeID.MatchString(r.ID) || len(r.TrustIdentity) != 64 || next[r.ID].ID != "" || pools[r.Request.Authority.PoolID] || r.Transport.Pool != r.Request.Authority.PoolID || r.Transport.Provider != r.Request.Authority.ProviderName || r.Request.Execution.Name != "" || (len(r.Policies) == 0) != (r.FirstBirth != nil) || len(r.Policies) > 1000 || stockidentity.ValidateConfiguration(r.Transport) != nil {
+		return BrokerProfileRecipe{}, ErrConfiguration
+	}
+	if r.FirstBirth != nil {
+		b := *r.FirstBirth
+		sc := b.Host.Scope
+		if (!h.management && h.fleetPolicyGeneration == 0) || !sc.Valid() || b.Trust == nil || !b.Policy.GuardedDir() ||
+			b.Policy.DomainID() != sc.DomainID || b.Policy.Digest() != sc.PolicyDigest || b.Policy.Host() != sc.Host || b.Policy.Controller() != sc.Controller ||
+			sc.PoolID != r.Transport.Pool || sc.Controller != r.Transport.ManagedControllerID || r.Transport.ManagedServerKeyPin == "" ||
+			b.Host.ServerSPKI == r.Transport.ManagedServerKeyPin || len(r.AllowedSizes) == 0 {
+			return BrokerProfileRecipe{}, ErrConfiguration
+		}
+		b.Trust = b.Trust.Clone()
+		r.FirstBirth = &b
+	}
+	if h.fleetPolicyGeneration > 0 && (r.Transport.ManagedServerKeyPin == "" || r.Transport.ManagedControllerID != r.Request.Authority.Controller || len(r.AllowedSizes) == 0) {
+		return BrokerProfileRecipe{}, ErrConfiguration
+	}
+	if len(r.AllowedSizes) > 1000 {
+		return BrokerProfileRecipe{}, ErrConfiguration
+	}
+	for name, resources := range r.AllowedSizes {
+		if !(BrokerProfileSelection{Size: name, Resources: resources}).valid() {
+			return BrokerProfileRecipe{}, ErrConfiguration
+		}
+	}
+	r.AllowedSizes = maps.Clone(r.AllowedSizes)
+	r.Transport.TLS = r.Transport.TLS.Clone()
+	if r.Transport.TLS.RootCAs != nil {
+		r.Transport.TLS.RootCAs = r.Transport.TLS.RootCAs.Clone()
+	}
+	r.Request.Execution.Profiles = append([]string(nil), r.Request.Execution.Profiles...)
+	policies := map[int64]nativeapi.Policy{}
+	for seq, p := range r.Policies {
+		if seq <= 0 || p.Digest() == "" {
+			return BrokerProfileRecipe{}, ErrConfiguration
+		}
+		policies[seq] = p
+	}
+	r.Policies = policies
+	return r, nil
+}
+
+func (h *Handler) recipeSnapshot() map[string]BrokerProfileRecipe {
+	h.brokerProfilesMu.RLock()
+	defer h.brokerProfilesMu.RUnlock()
+	return maps.Clone(h.brokerProfiles)
+}
+
+func (h *Handler) lookupRecipe(id string) (BrokerProfileRecipe, bool) {
+	h.brokerProfilesMu.RLock()
+	defer h.brokerProfilesMu.RUnlock()
+	r, ok := h.brokerProfiles[id]
+	return r, ok
 }
 
 // A reviewed recipe cannot silently change across an admin restart. Credentials
@@ -174,7 +238,8 @@ func (h *Handler) serveBrokerProfiles(w http.ResponseWriter, r *http.Request) {
 			AllowedSizes map[string]admission.Resources `json:"allowed_sizes,omitempty"`
 		}
 		choices := []choice{}
-		for id, p := range h.brokerProfiles {
+		recipes := h.recipeSnapshot()
+		for id, p := range recipes {
 			c := choice{Revision: brokerRecipeRevision(p), ID: id, Pool: p.Request.Authority.PoolID}
 			if b := p.FirstBirth; b != nil {
 				c.Purpose = "prepare_first_birth"
@@ -193,7 +258,7 @@ func (h *Handler) serveBrokerProfiles(w http.ResponseWriter, r *http.Request) {
 		if !h.profileWriteAuthenticated(w, r) {
 			return
 		}
-		if len(h.brokerProfiles) == 0 {
+		if len(h.recipeSnapshot()) == 0 {
 			fail(404, "registration recipes unavailable")
 			return
 		}
@@ -214,7 +279,7 @@ func (h *Handler) serveBrokerProfiles(w http.ResponseWriter, r *http.Request) {
 			fail(400, "invalid registration")
 			return
 		}
-		recipe, ok := h.brokerProfiles[input.Recipe]
+		recipe, ok := h.lookupRecipe(input.Recipe)
 		if !ok {
 			fail(400, "unknown registration recipe")
 			return
@@ -304,7 +369,7 @@ func (h *Handler) RemapActivePoolProfile(ctx context.Context, env admission.Tier
 	if h.fleetPolicyGeneration == 0 || h.fleetPolicyGeneration != env.Generation || !input.valid() || input.Previous == 0 {
 		return 0, false, admission.ErrBrokerProfile
 	}
-	recipe, ok := h.brokerProfiles[input.Recipe]
+	recipe, ok := h.lookupRecipe(input.Recipe)
 	if !ok || brokerRecipeRevision(recipe) != input.RecipeRevision {
 		return 0, false, admission.ErrBrokerConflict
 	}

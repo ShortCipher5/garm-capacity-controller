@@ -48,7 +48,7 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 	failed := func(code string) {
 		writeError(w, http.StatusConflict, code, "lane reserve refused; retain any existing charge")
 	}
-	if _, ok := s.dirLaneProvisioners[peer]; !ok {
+	if !s.isDirLaneProvisioner(peer) {
 		failed("dir_held")
 		return
 	}
@@ -130,7 +130,7 @@ func (s *Server) serveDirLaneRelease(w http.ResponseWriter, r *http.Request, pee
 	failed := func() {
 		writeError(w, http.StatusConflict, "dir_held", "lane release refused; retain any existing charge")
 	}
-	if _, ok := s.dirLaneProvisioners[peer]; !ok {
+	if !s.isDirLaneProvisioner(peer) {
 		failed()
 		return
 	}
@@ -182,7 +182,7 @@ func (c *Client) ReadDirLaneStatus(ctx context.Context, request GuardedDirLaneSt
 }
 func (s *Server) serveDirLaneStatus(w http.ResponseWriter, r *http.Request, peer string) {
 	var in GuardedDirLaneStatusRequest
-	_, pinned := s.dirLaneProvisioners[peer]
+	pinned := s.isDirLaneProvisioner(peer)
 	if _, err := decodeStrictJSON(w, r, &in); err != nil || !pinned || !isHexLen(in.RequestKey, 32) {
 		writeError(w, http.StatusForbidden, "role_forbidden", "enrolled lane owner required")
 		return

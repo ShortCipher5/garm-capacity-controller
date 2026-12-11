@@ -78,6 +78,9 @@ func recordScopedBirthDomain(tx *sql.Tx, b Tier1BirthScope, o nativeidentity.Obs
 // A legacy unscoped owner is eligible only when the activation names its host
 // and pool. New owner identities are always qualified by pool.
 func (spec Tier1ActivationSpec) OwnerForPool(host, pool string) (Tier1OwnerIdentityPin, bool) {
+	if spec.IsPoolDetached(pool) {
+		return Tier1OwnerIdentityPin{}, false
+	}
 	valid := false
 	for _, sc := range spec.Scopes {
 		if sc.Host == host && sc.PoolID == pool {

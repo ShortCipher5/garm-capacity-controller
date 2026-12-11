@@ -27,7 +27,7 @@ func checkActivatedPolicy(tx *sql.Tx, policy BrokerPolicy, activation Tier1Activ
 	// their captured resources have no live owner/profile mapping.
 	for _, b := range activation.BirthScopes {
 		sc := b.Scope
-		if _, pending := activation.PendingBirthScope(sc.PoolID); !pending {
+		if _, pending := activation.PendingBirthScope(sc.PoolID); !pending || activation.IsPoolDetached(sc.PoolID) {
 			continue
 		}
 		if groups.byPool[sc.PoolID] != sc.GroupID || !groups.hasHost(sc.GroupID, sc.Host) {
@@ -43,6 +43,9 @@ func checkActivatedPolicy(tx *sql.Tx, policy BrokerPolicy, activation Tier1Activ
 		hosts[sc.GroupID][sc.Host] = true
 	}
 	for _, sc := range activation.Scopes {
+		if activation.IsPoolDetached(sc.PoolID) {
+			continue
+		}
 		p := profiles[sc.PoolID]
 		if p.Authority != sc.Authority || p.Repository != sc.RepositoryID || groups.byPool[sc.PoolID] != sc.GroupID || !groups.hasHost(sc.GroupID, sc.Host) {
 			return ErrDenied
@@ -76,7 +79,15 @@ func checkActivatedPolicy(tx *sql.Tx, policy BrokerPolicy, activation Tier1Activ
 		}
 	}
 	for _, scope := range activation.Scopes {
+		if activation.IsPoolDetached(scope.PoolID) {
+			continue
+		}
 		if id := groups.subdivision[scope.PoolID]; id != "" && !slices.Contains(groups.groups[id].Hosts, scope.Host) {
+			return ErrDenied
+		}
+	}
+	for _, d := range activation.Detached {
+		if groups.byPool[d.PoolID] != "" || groups.subdivision[d.PoolID] != "" {
 			return ErrDenied
 		}
 	}

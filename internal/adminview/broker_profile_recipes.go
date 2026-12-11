@@ -24,6 +24,12 @@ func LoadBrokerProfileRecipes(path string) ([]BrokerProfileRecipe, error) {
 	if err != nil {
 		return nil, ErrConfiguration
 	}
+	return ParseBrokerProfileRecipes(raw)
+}
+
+// ParseBrokerProfileRecipes validates the same deployment-owned recipe
+// document from bytes so active-fleet enrollment bundles reuse one format.
+func ParseBrokerProfileRecipes(raw []byte) ([]BrokerProfileRecipe, error) {
 	var config []struct {
 		ManagedServerKeyPin   string                             `json:"managed_server_key_pin"`
 		ManagedControllerID   string                             `json:"managed_controller_id"`
