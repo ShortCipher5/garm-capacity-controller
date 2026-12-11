@@ -83,19 +83,36 @@ func enrollStockHost(t *testing.T, s *admission.SQLiteStore, host, requestID str
 }
 
 func TestCommissionedNativeRepositoriesDoNotShareReviewsOrReceipts(t *testing.T) {
-	stockCommissioningJourney(t, false)
+	stockCommissioningJourney(t, false, false)
 }
 func TestTwoNewHostsAndReturnedStockPoolsReachOriginalWriterActivation(t *testing.T) {
-	stockCommissioningJourney(t, true)
+	stockCommissioningJourney(t, true, false)
 }
-func stockCommissioningJourney(t *testing.T, fresh bool) {
+func TestFourFreshStockPoolsReachOriginalWriterActivation(t *testing.T) {
+	stockCommissioningJourney(t, true, true)
+}
+
+func stockCommissioningJourney(t *testing.T, fresh, four bool) {
 	type repo struct {
 		id, pool, name string
 		github         int64
+		host, scope    string
+		template       int
 	}
 	scopes := []repo{
-		{"61cc3744-4060-4959-9e2d-62e93485471c", "3c5d53b7-1d90-4025-9289-f4719eabe32b", "alpha", 101},
-		{"2d36b32e-9775-4a8d-b583-8aae70817cd8", "67f3f68b-5cbf-467a-b940-b76cabb2e225", "beta", 102},
+		{"61cc3744-4060-4959-9e2d-62e93485471c", "3c5d53b7-1d90-4025-9289-f4719eabe32b", "alpha", 101, "fixture-alpha", "", 12},
+		{"2d36b32e-9775-4a8d-b583-8aae70817cd8", "67f3f68b-5cbf-467a-b940-b76cabb2e225", "beta", 102, "fixture-beta", "", 12},
+	}
+	if four {
+		scopes = append(scopes, repo{scopes[0].id, "6f167a7f-adf1-49bc-a5e5-71e788bca79b", "alpha", 101, "fixture-beta", "dcb17ff1-a7d2-4cc4-b3dc-e04bf16d8c55", 13},
+			repo{scopes[1].id, "a81a56f7-d581-4f4b-9220-5b264509eeff", "beta", 102, "fixture-alpha", "40e1ae94-9788-4998-a916-a390cbe600c2", 13})
+	}
+	lifecyclePath := func(s repo) string {
+		path := "/admin/api/v1/garm/repository-lifecycle/" + s.id
+		if s.scope != "" {
+			path += "?pool_recipe_id=" + s.scope
+		}
+		return path
 	}
 	github := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "GET" && r.Header.Get("Authorization") == "Bearer fixture-github-read" {
@@ -123,7 +140,7 @@ func stockCommissioningJourney(t *testing.T, fresh bool) {
 	posts := map[string]*atomic.Int64{}
 	nativeEnabled := map[string]*atomic.Bool{}
 	for _, s := range scopes {
-		posts[s.id] = new(atomic.Int64)
+		posts[s.pool] = new(atomic.Int64)
 		nativeEnabled[s.pool] = new(atomic.Bool)
 	}
 	var wrongReadback atomic.Bool
@@ -132,7 +149,7 @@ func stockCommissioningJourney(t *testing.T, fresh bool) {
 		if nativeEnabled[s.pool].Load() {
 			generation++
 		}
-		return map[string]any{"id": s.pool, "repo_id": s.id, "provider_name": "capacity", "max_runners": 2, "min_idle_runners": 0, "enabled": nativeEnabled[s.pool].Load(), "generation": generation, "image": "linux", "flavor": "small", "os_type": "linux", "os_arch": "amd64", "enable_shell": false, "extra_specs": map[string]any{}, "tags": []any{map[string]string{"name": "linux"}}, "endpoint": map[string]string{"name": forge}, "template_id": 12}
+		return map[string]any{"id": s.pool, "repo_id": s.id, "provider_name": "capacity", "max_runners": 2, "min_idle_runners": 0, "enabled": nativeEnabled[s.pool].Load(), "generation": generation, "image": "linux", "flavor": "small", "os_type": "linux", "os_arch": "amd64", "enable_shell": false, "extra_specs": map[string]any{}, "tags": []any{map[string]string{"name": "linux"}}, "endpoint": map[string]string{"name": forge}, "template_id": s.template}
 	}
 	stock := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
@@ -144,7 +161,7 @@ func stockCommissioningJourney(t *testing.T, fresh bool) {
 				http.Error(w, "invalid", 400)
 				return
 			}
-			if p := scopes[0]; r.URL.Path == "/api/v1/pools/"+p.pool && posts[p.id].Load() == 1 {
+			if p := scopes[0]; r.URL.Path == "/api/v1/pools/"+p.pool && posts[p.pool].Load() == 1 {
 				nativeEnabled[p.pool].Store(true)
 				_ = json.NewEncoder(w).Encode(poolReadback(p))
 				return
@@ -179,18 +196,29 @@ func stockCommissioningJourney(t *testing.T, fresh bool) {
 				return
 			}
 			if r.Method == "POST" && r.URL.Path == base+"/pools" && auth == "Bearer fixture-stage" {
-				var body struct {
+				var v struct {
 					Enabled  bool
 					MinIdle  int `json:"min_idle_runners"`
 					Template int `json:"template_id"`
 				}
-				if json.NewDecoder(r.Body).Decode(&body) != nil || body.Enabled || body.MinIdle != 0 || body.Template != 12 {
-					t.Error("pool stage changed its scope")
-					w.WriteHeader(400)
+				if json.NewDecoder(r.Body).Decode(&v) != nil || v.Enabled || v.MinIdle != 0 {
+					http.Error(w, "invalid native stage", 400)
 					return
 				}
-				posts[s.id].Add(1)
-			} else if r.Method != "GET" || r.URL.Path != base+"/pools/"+s.pool || posts[s.id].Load() != 1 {
+				for _, candidate := range scopes {
+					if candidate.id == s.id && candidate.template == v.Template {
+						if posts[candidate.pool].Add(1) != 1 {
+							t.Error("repeated GARM POST", candidate.pool)
+						}
+						enc.Encode(poolReadback(candidate))
+						return
+					}
+				}
+				t.Error("unapproved native pool recipe", s.id, v.Template)
+				w.WriteHeader(400)
+				return
+			}
+			if r.Method != "GET" || r.URL.Path != base+"/pools/"+s.pool || posts[s.pool].Load() != 1 {
 				continue
 			}
 			enc.Encode(poolReadback(s))
@@ -211,7 +239,7 @@ func stockCommissioningJourney(t *testing.T, fresh bool) {
 	if err := os.WriteFile(gc.GitHubTokenFile, []byte("fixture-github-read"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range scopes {
+	for _, s := range scopes[:2] {
 		gc.Repositories = append(gc.Repositories, demandrepair.Repository{GarmID: s.id, Host: "github.com", Owner: "team", Name: s.name})
 	}
 	journalPath := filepath.Join(dir, "management.db")
@@ -244,23 +272,20 @@ func stockCommissioningJourney(t *testing.T, fresh bool) {
 		if err = h.EnableManagement(write); err != nil {
 			t.Fatal(err)
 		}
-		for i, s := range scopes {
-			pins[s.id] = enrollStockHost(t, store, "fixture-"+s.name, fmt.Sprintf("116a24d9-2c28-4efd-a1a1-d05065ec7dc%d", i))
+		for i, s := range scopes[:2] {
+			pins[s.host] = enrollStockHost(t, store, s.host, fmt.Sprintf("116a24d9-2c28-4efd-a1a1-d05065ec7dc%d", i))
 		}
 	} else {
 		h, read, write = managementFixture(t)
 		pin := enrolledStockTarget(t, h.store)
 		for _, s := range scopes {
-			pins[s.id] = pin
+			pins[s.host] = pin
 		}
 	}
 	h.guidedOnboarding = true
-	target := func(id string) string {
+	target := func(s repo) string {
 		if fresh {
-			if p, ok := pins[id]; ok {
-				return p.HostID
-			}
-			return "fixture-alpha"
+			return s.host
 		}
 		return "shared"
 	}
@@ -283,7 +308,7 @@ func stockCommissioningJourney(t *testing.T, fresh bool) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			spec := garmapi.DisabledPoolSpec{ProviderName: "capacity", MaxRunners: 2, Image: "linux", Flavor: "small", Arch: "amd64", Tags: []string{"linux"}, TemplateID: 12}
+			spec := garmapi.DisabledPoolSpec{ProviderName: "capacity", MaxRunners: 2, Image: "linux", Flavor: "small", Arch: "amd64", Tags: []string{"linux"}, TemplateID: uint64(s.template)}
 			c.Token = "fixture-stage"
 			rw, err := garmapi.NewStockPoolStageClient(c, spec)
 			if err != nil {
@@ -298,12 +323,16 @@ func stockCommissioningJourney(t *testing.T, fresh bool) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			stage, err := garmmanagement.NewReviewedTier2StockStager(reader, writer, gr, garmmanagement.Tier2StockStageScope{OriginRequestID: handoff.LinkID(), RepositoryID: s.id, ForgeEndpoint: forge, Spec: spec, ManualHandoff: handoff})
+			scope := garmmanagement.Tier2StockStageScope{OriginRequestID: handoff.LinkID(), RepositoryID: s.id, ForgeEndpoint: forge, Spec: spec, ManualHandoff: handoff}
+			if s.scope != "" {
+				scope.PoolRecipeID, scope.HostID = s.scope, s.host
+			}
+			stage, err := garmmanagement.NewReviewedTier2StockStager(reader, writer, gr, scope)
 			if err != nil {
 				t.Fatal(err)
 			}
-			pin := pins[s.id]
-			if err := h.ConfigureCommissionedStockScope(target(s.id), pin, handoff, stage, func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, error) {
+			pin := pins[s.host]
+			if err := h.ConfigureCommissionedStockScope(target(s), pin, handoff, stage, func(ctx context.Context) (admission.Tier2LinkEnrollmentRef, error) {
 				return h.store.Tier2StockStageEnrollment(ctx, pin)
 			}); err != nil {
 				t.Fatal(err)
@@ -329,12 +358,14 @@ func stockCommissioningJourney(t *testing.T, fresh bool) {
 		}
 		return out
 	}
-	body := func(id string) map[string]any { return map[string]any{"target": target(id), "repository_id": id} }
-	confirm := func(id string, token any) map[string]any {
-		return map[string]any{"target": target(id), "repository_id": id, "review_token": token, "confirm": true}
+	body := func(s repo) map[string]any { return map[string]any{"target": target(s), "repository_id": s.id} }
+	confirm := func(s repo, token any) map[string]any {
+		return map[string]any{"target": target(s), "repository_id": s.id, "review_token": token, "confirm": true}
 	}
-	send(stockRepositoryHandoffPath+"review", map[string]any{"target": target(scopes[0].id)}, 400)
-	send(stockRepositoryHandoffPath+"review", body("020b7751-f826-4e6b-9e18-4a85bdf32d27"), 404)
+	send(stockRepositoryHandoffPath+"review", map[string]any{"target": target(scopes[0])}, 400)
+	unknown := scopes[0]
+	unknown.id = "020b7751-f826-4e6b-9e18-4a85bdf32d27"
+	send(stockRepositoryHandoffPath+"review", body(unknown), 404)
 	for _, id := range []string{scopes[0].id, scopes[1].id, "020b7751-f826-4e6b-9e18-4a85bdf32d27"} {
 		policy, err := h.store.BrokerPolicy(t.Context())
 		if err != nil {
@@ -350,59 +381,126 @@ func stockCommissioningJourney(t *testing.T, fresh bool) {
 	receipts := map[string]any{}
 	revisions := map[string]any{}
 	for i, s := range scopes {
-		pin := pins[s.id]
-		other := scopes[1-i]
-		review := send(stockRepositoryHandoffPath+"review", body(s.id), 200)
-		send(stockRepositoryHandoffPath+"confirm", confirm(other.id, review["review_token"]), 409)
-		added := send(stockRepositoryHandoffPath+"confirm", confirm(s.id, review["review_token"]), 200)
-		if added["repository_id"] != s.id || added["name"] != s.name {
-			t.Fatal(added)
+		pin := pins[s.host]
+		other := scopes[(i+1)%2]
+		if s.scope == "" {
+			review := send(stockRepositoryHandoffPath+"review", body(s), 200)
+			send(stockRepositoryHandoffPath+"confirm", confirm(other, review["review_token"]), 409)
+			added := send(stockRepositoryHandoffPath+"confirm", confirm(s, review["review_token"]), 200)
+			if added["repository_id"] != s.id || added["name"] != s.name {
+				t.Fatal(added)
+			}
+		} else {
+			native := send(stockRepositoryHandoffPath+"status", body(s), 200)
+			if native["repository_id"] != s.id {
+				t.Fatal("sibling did not use original registered repo", native)
+			}
 		}
-		stage := send(tier2StockStageReviewPath, body(s.id), 200)
-		send(tier2StockStageConfirmPath, confirm(other.id, stage["review_token"]), 409)
-		got := send(tier2StockStageConfirmPath, confirm(s.id, stage["review_token"]), 200)
+		stage := send(tier2StockStageReviewPath, body(s), 200)
+		send(tier2StockStageConfirmPath, confirm(other, stage["review_token"]), 409)
+		if s.scope != "" {
+			send(tier2StockStageConfirmPath, confirm(scopes[i%2], stage["review_token"]), 409)
+		}
+		got := send(tier2StockStageConfirmPath, confirm(s, stage["review_token"]), 200)
+		if s.scope != "" {
+			// Lose the browser response after the native ACK was persisted.
+			// A new console and journal handle must recover the exact original.
+			reopened, err := garmmanagement.OpenJournal(journalPath, journal.Lineage())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { reopened.Close() })
+			h, err = New(h.store, read, nil, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = h.EnableManagement(write); err != nil {
+				t.Fatal(err)
+			}
+			h.guidedOnboarding = true
+			mount(h, reopened)
+			send(tier2StockStageReviewPath, body(s), 503)
+			send(tier2StockStageConfirmPath, confirm(s, stage["review_token"]), 409)
+			got = send(tier2StockStageStatusPath, body(s), 200)
+			if posts[s.pool].Load() != 1 {
+				t.Fatal("stage recovery reposted pool", s.pool)
+			}
+		}
 		if got["repository"] != s.id || got["pool"] != s.pool {
 			t.Fatal(got)
 		}
-		receipts[s.id] = got["stage_id"]
+		receipts[s.pool] = got["stage_id"]
 		if i == 0 {
-			send(tier2StockStageStatusPath, body(other.id), 409)
+			send(tier2StockStageStatusPath, body(other), 409)
 		}
 		form := map[string]any{"repository_id": s.id, "pool_id": other.pool, "stage_only": true, "host_id": pin.HostID, "reason": "fixture reviewed scope"}
+		if s.scope != "" {
+			form["pool_recipe_id"] = s.scope
+		}
 		send("/admin/api/v1/garm/repository-link-policy", form, 422)
 		form["pool_id"] = s.pool
 		link := send("/admin/api/v1/garm/repository-link-policy", form, 200)
 		revisions[s.id] = link["revision"]
-		response := request(t, h, "GET", "/admin/api/v1/garm/repository-lifecycle/"+s.id, read)
+		response := request(t, h, "GET", lifecyclePath(s), read)
 		var view RepositoryLifecycleView
 		if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &view) != nil || view.StockHandoff == nil || view.StockHandoff.PoolID != s.pool || view.StockHandoff.RepositoryID != s.id {
 			t.Fatalf("lifecycle: %d %s", response.Code, response.Body)
 		}
 	}
 	wrongReadback.Store(true)
-	send(stockRepositoryHandoffPath+"status", body(scopes[1].id), 409)
-	send(stockRepositoryHandoffPath+"status", body(scopes[0].id), 200)
-	if got := send(tier2StockStageStatusPath, body(scopes[1].id), 200); got["stage_id"] != receipts[scopes[1].id] {
+	send(stockRepositoryHandoffPath+"status", body(scopes[1]), 409)
+	send(stockRepositoryHandoffPath+"status", body(scopes[0]), 200)
+	if got := send(tier2StockStageStatusPath, body(scopes[1]), 200); got["stage_id"] != receipts[scopes[1].pool] {
 		t.Fatal("current drift changed historical receipt", got)
 	}
 	wrongReadback.Store(false)
-	if receipts[scopes[0].id] == receipts[scopes[1].id] {
-		t.Fatal("shared stage identity")
+	stageIDs := map[string]bool{}
+	for _, r := range scopes {
+		id, ok := receipts[r.pool].(string)
+		if !ok || !admission.ValidOnboardingRequestID(id) || stageIDs[id] || posts[r.pool].Load() != 1 || nativeEnabled[r.pool].Load() {
+			t.Fatalf("pool %s did not retain one unique disabled stock acknowledgement", r.pool)
+		}
+		stageIDs[id] = true
 	}
 	if fresh {
 		browser := startCommissioningBrowser(t, h)
 		prepare := func(s repo) admission.StockRouteActivationPin {
-			req := request(t, h, "GET", "/admin/api/v1/garm/repository-lifecycle/"+s.id, read)
+			req := request(t, h, "GET", lifecyclePath(s), read)
 			var v RepositoryLifecycleView
-			if req.Code != 200 || json.Unmarshal(req.Body.Bytes(), &v) != nil || v.StockHandoff.NewRoute == nil || v.StockHandoff.NewRoute.StageID != receipts[s.id] {
+			if req.Code != 200 || json.Unmarshal(req.Body.Bytes(), &v) != nil || v.StockHandoff.NewRoute == nil || v.StockHandoff.NewRoute.StageID != receipts[s.pool] {
 				t.Fatalf("missing original stock route review %d %s", req.Code, req.Body)
 			}
-			form := map[string]any{"repository_id": s.id, "pool_id": s.pool, "host_id": pins[s.id].HostID, "revision": v.PolicyRevision, "dormant_revision": v.StockHandoff.DormantRevision, "reason": "fixture activate with zero initial limits", "new_route_review_sha256": strings.Repeat("0", 64)}
+			form := map[string]any{"repository_id": s.id, "pool_id": s.pool, "host_id": pins[s.host].HostID, "revision": v.PolicyRevision, "dormant_revision": v.StockHandoff.DormantRevision, "reason": "fixture activate with zero initial limits", "new_route_review_sha256": strings.Repeat("0", 64)}
+			if s.scope != "" {
+				form["pool_recipe_id"] = s.scope
+			}
 			send("/admin/api/v1/garm/repository-link-policy", form, 422)
+			if four && s.pool == scopes[0].pool {
+				// The other pool belongs to this same GARM repository. Its live
+				// review cannot authorize a different machine or original ACK.
+				for _, sibling := range scopes {
+					if sibling.id != s.id || sibling.scope == "" {
+						continue
+					}
+					res := request(t, h, "GET", lifecyclePath(sibling), read)
+					var wrong RepositoryLifecycleView
+					if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &wrong) != nil || wrong.StockHandoff == nil || wrong.StockHandoff.NewRoute == nil {
+						t.Fatal("sibling lacks fresh review", res.Body)
+					}
+					form["new_route_review_sha256"] = wrong.StockHandoff.NewRoute.ReviewSHA256
+					send("/admin/api/v1/garm/repository-link-policy", form, 409)
+				}
+			}
 			form["new_route_review_sha256"] = v.StockHandoff.NewRoute.ReviewSHA256
 			if browser != nil {
-				browser.step(t, "route", pins[s.id].HostID, s.id, s.pool)
-				p, err := h.store.PreparedStockRoute(t.Context(), s.id)
+				browser.step(t, "route", pins[s.host].HostID, s.id, s.pool, s.scope)
+				var p admission.StockRouteActivationPin
+				var err error
+				if s.scope != "" {
+					p, err = h.store.PreparedStockPoolRoute(t.Context(), s.id, s.pool, s.scope)
+				} else {
+					p, err = h.store.PreparedStockRoute(t.Context(), s.id)
+				}
 				if err != nil || p.PoolID != s.pool || p.Sequence <= 0 {
 					t.Fatalf("browser stock receipt %+v %v", p, err)
 				}
@@ -417,10 +515,16 @@ func stockCommissioningJourney(t *testing.T, fresh bool) {
 		}
 		var prepared []admission.StockRouteActivationPin
 		var jobs []stockScopeFixture
-		for _, s := range scopes {
+		order := scopes
+		if four {
+			// A prepares its original recipe first. B prepares its alternative
+			// host first, then adds its original as the final independent route.
+			order = []repo{scopes[0], scopes[3], scopes[2], scopes[1]}
+		}
+		for _, s := range order {
 			prepared = append(prepared, prepare(s))
-			jobs = append(jobs, stockScopeFixture{s.id, s.pool, s.github, pins[s.id], func() map[string]any {
-				if posts[s.id].Load() != 1 {
+			jobs = append(jobs, stockScopeFixture{s.id, s.pool, s.github, pins[s.host], func() map[string]any {
+				if posts[s.pool].Load() != 1 {
 					t.Fatal("missing original pool")
 				}
 				return poolReadback(s)
@@ -434,8 +538,13 @@ func stockCommissioningJourney(t *testing.T, fresh bool) {
 			t.Fatalf("incorrect policy: %+v", policy)
 		}
 		for _, r := range policy.Repositories {
-			if r.MaxRunners != 0 || len(r.Pools) != 1 || r.Pools[0].MaxRunners != 0 {
-				t.Fatalf("prepared route escaped its hold: %+v", r)
+			if r.MaxRunners != 0 || len(r.Pools) != len(scopes)/2 {
+				t.Fatalf("wrong number of held pools: %+v", r)
+			}
+			for _, pool := range r.Pools {
+				if pool.MaxRunners != 0 {
+					t.Fatalf("prepared route escaped its hold: %+v", r)
+				}
 			}
 		}
 		policy.Repositories[0].MaxRunners = 1
@@ -492,11 +601,11 @@ func stockCommissioningJourney(t *testing.T, fresh bool) {
 	h.guidedOnboarding = true
 	mount(h, reopened)
 	for _, s := range scopes {
-		got := send(tier2StockStageStatusPath, body(s.id), 200)
-		if got["stage_id"] != receipts[s.id] || got["repository"] != s.id || got["pool"] != s.pool || posts[s.id].Load() != 1 {
+		got := send(tier2StockStageStatusPath, body(s), 200)
+		if got["stage_id"] != receipts[s.pool] || got["repository"] != s.id || got["pool"] != s.pool || posts[s.pool].Load() != 1 {
 			t.Fatal(got)
 		}
-		native := send(stockRepositoryHandoffPath+"status", body(s.id), 200)
+		native := send(stockRepositoryHandoffPath+"status", body(s), 200)
 		if native["repository_id"] != s.id || native["credential_name"] != "reviewed-app" {
 			t.Fatal(native)
 		}

@@ -6,6 +6,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -13,14 +15,33 @@ import (
 	"time"
 )
 
-func tier2LinkTestFixture(t *testing.T) (*SQLiteStore, Tier2DormantPoolLinkRequest, Tier2LinkEnrollmentLookup) {
+func tier2LinkTestFixture(t *testing.T, runtime ...bool) (*SQLiteStore, Tier2DormantPoolLinkRequest, Tier2LinkEnrollmentLookup) {
 	t.Helper()
 	ctx := t.Context()
 	cfg := fixture(time.Now())
 	host := cfg.Hosts["a"]
 	host.Mode = "disabled"
 	cfg.Hosts["a"] = host
-	s := sqliteFixtureStore(t, cfg, true)
+	var s *SQLiteStore
+	if len(runtime) > 0 && runtime[0] {
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path, id := filepath.Join(dir, "ledger"), filepath.Join(dir, "identity")
+		if err := InitializeSQLite(path, id, cfg); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		s, err = OpenRuntimeSQLite(path, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		reconcileSQLite(t, s, nil)
+	} else {
+		s = sqliteFixtureStore(t, cfg, true)
+	}
 	if _, err := s.db.Exec(Tier2DormantPoolLinkSchema); err != nil {
 		t.Fatal(err)
 	}

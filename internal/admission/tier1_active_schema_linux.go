@@ -463,6 +463,16 @@ func snapshotPreservedTables(tx *sql.Tx) (map[string]tier1PreservedTableDigest, 
 	} else if exists {
 		tables = append(tables, "stock_prepared_routes", "stock_prepared_activations", "stock_repository_dormant_links", "stock_repository_policy_links")
 	}
+	if exists, err := stockRouteCatalogFor(tx, false, true); err != nil {
+		return nil, err
+	} else if exists {
+		tables = append(tables, "stock_scoped_prepared_routes", "stock_scoped_prepared_activations")
+	}
+	if exists, err := stockPoolHolds(tx, false); err != nil {
+		return nil, err
+	} else if exists {
+		tables = append(tables, "stock_pool_holds", "stock_pool_hold_outcomes")
+	}
 	out := make(map[string]tier1PreservedTableDigest, len(tables))
 	for _, table := range tables {
 		rows, err := tx.Query("SELECT * FROM " + table + " ORDER BY rowid")

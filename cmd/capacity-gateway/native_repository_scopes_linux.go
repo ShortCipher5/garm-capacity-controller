@@ -27,24 +27,47 @@ func (s *nativeRepositoryScopeConfiguration) admin(a *adminConfiguration) *admin
 
 func validNativeRepositoryScopes(a *adminConfiguration) bool {
 	if a == nil || len(a.NativeRepositoryScopes) == 0 {
-		return true
+		return a == nil || a.Tier2StockStage == nil || a.Tier2StockStage.PoolRecipeID == ""
 	}
 	if len(a.NativeRepositoryScopes) > 32 || a.Tier2StockStage != nil || a.Tier2RepoOrigin != nil {
 		return false
 	}
-	ids, slugs, githubIDs := map[string]bool{}, map[string]bool{}, map[int64]bool{}
+
+	originals := map[string]*nativeRepositoryScopeConfiguration{}
+	slugs, githubIDs := map[string]bool{}, map[int64]bool{}
+	targets, hosts := map[[2]string]bool{}, map[[2]string]bool{}
+	recipes := map[string]bool{}
 	for i := range a.NativeRepositoryScopes {
-		s := &a.NativeRepositoryScopes[i]
-		id, slug, githubID := s.Repository.GarmID, strings.ToLower(s.Repository.Slug), s.Repository.GitHubID
-		// The legacy dormant-group and broad settings capabilities have one
-		// commissioning identity. Collection entries use the per-repo lifecycle.
-		if ids[id] || slugs[slug] || githubIDs[githubID] || s.Stage.ManualHandoff == nil || s.Stage.DormantGroup != nil || s.Stage.SettingsWriter != nil {
+		scope := &a.NativeRepositoryScopes[i]
+		stage := scope.Stage
+		repo := scope.Repository
+		target, host := [2]string{repo.GarmID, stage.TargetID}, [2]string{repo.GarmID, stage.HostID}
+		if stage.ManualHandoff == nil || stage.DormantGroup != nil || stage.SettingsWriter != nil || targets[target] || hosts[host] {
 			return false
 		}
-		if _, ok := tier2StockStagePin(s.admin(a)); !ok {
+		if _, ok := tier2StockStagePin(scope.admin(a)); !ok {
 			return false
 		}
-		ids[id], slugs[slug], githubIDs[githubID] = true, true, true
+		targets[target], hosts[host] = true, true
+		if stage.PoolRecipeID != "" {
+			if !admission.ValidOnboardingRequestID(stage.PoolRecipeID) || recipes[stage.PoolRecipeID] {
+				return false
+			}
+			recipes[stage.PoolRecipeID] = true
+			continue
+		}
+		slug := strings.ToLower(repo.Slug)
+		if originals[repo.GarmID] != nil || slugs[slug] || githubIDs[repo.GitHubID] {
+			return false
+		}
+		originals[repo.GarmID], slugs[slug], githubIDs[repo.GitHubID] = scope, true, true
+	}
+	for _, scope := range a.NativeRepositoryScopes {
+		original := originals[scope.Repository.GarmID]
+		if original == nil || original.Repository != scope.Repository || original.Stage.ForgeEndpoint != scope.Stage.ForgeEndpoint ||
+			*original.Stage.ManualHandoff != *scope.Stage.ManualHandoff || original.Stage.ServerLeafSHA256 != scope.Stage.ServerLeafSHA256 {
+			return false
+		}
 	}
 	return true
 }

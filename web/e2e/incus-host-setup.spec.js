@@ -661,7 +661,7 @@ test("Add Server refuses stale, foreign or incompatible package reviews and neve
   expect(writes).toBe(1);
 });
 
-test("Add Server stages only reviewed disabled Stock pool and recovers without confirming again",async({page})=>{
+for (const outcome of ["confirmed","unconfirmed"]) test("Add Server stages only reviewed disabled Stock pool and recovers without confirming again ("+outcome+")",async({page})=>{
   const exact={repository:"11111111-1111-4111-8111-111111111111",provider:"stock-incus",stage_id:"22222222-2222-4222-8222-222222222222"};
   const pool="33333333-3333-4333-8333-333333333333";
   const stageToken="e".repeat(64), management="c".repeat(64), spec="f".repeat(64), calls=[];
@@ -682,6 +682,7 @@ test("Add Server stages only reviewed disabled Stock pool and recovers without c
     if(action==="confirm")return route.abort();
     if(++statusChecks===1)return route.fulfill({status:409,json:{status:"no_verified_receipt_hold"}});
     if(statusChecks===2)return route.fulfill({json:{target:"testhost",status:"historical_disabled_stage",...exact,provider:"foreign",pool}});
+    if(outcome==="unconfirmed")return route.fulfill({status:409,json:{target:"testhost",status:"unconfirmed_disabled_pool_observed",...exact,pool,observed_at:new Date().toISOString()}});
     return route.fulfill({json:{target:"testhost",status:"historical_disabled_stage",...exact,pool}});
   });
   const panel=await open(page);
@@ -711,8 +712,15 @@ test("Add Server stages only reviewed disabled Stock pool and recovers without c
     await expect(create).toHaveCount(0);
   }
   await use("Check historical Stock pool stage without creating");
-  await expect(stage.getByText(pool,{exact:true})).toBeVisible();
-  await expect(stage.getByText(/This is not current qualification, activation or group membership/)).toBeVisible();
+  if(outcome==="unconfirmed") {
+    await expect(stage.getByText(/Native GARM reported disabled pool/)).toContainText(pool);
+    await expect(stage.getByText(/remains unconfirmed/)).toContainText(exact.stage_id);
+    await expect(stage.getByText(/Historical disabled Stock pool stage recorded/)).toHaveCount(0);
+  } else {
+    await expect(stage.getByText(pool,{exact:true})).toBeVisible();
+    await expect(stage.getByText(/This is not current qualification, activation or group membership/)).toBeVisible();
+  }
+  await expect(create).toHaveCount(0);
   expect(calls).toEqual([["review",{target:"testhost"}],
     ["confirm",{target:"testhost",review_token:stageToken,confirm:true}],
     ...Array.from({length:3},()=>["status",{target:"testhost"}])]);

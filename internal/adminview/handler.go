@@ -214,9 +214,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	usagePath := strings.HasPrefix(r.URL.Path, "/admin/api/v1/usage/")
 	fleetHistoryPath := strings.HasPrefix(r.URL.Path, fleetObservationPath)
-	// History GET handlers accept strict allowlists of query parameters.
+	// History and selected stock-pool GET handlers validate their exact query parameters.
 	// Credentials are never accepted in URLs.
-	if r.URL.RawQuery != "" && !((usagePath || fleetHistoryPath) && r.Method == http.MethodGet) {
+	stockPoolRecipe := strings.HasPrefix(r.URL.Path, "/admin/api/v1/garm/repository-lifecycle/") && strings.HasPrefix(r.URL.RawQuery, "pool_recipe_id=")
+	if r.URL.RawQuery != "" && !((usagePath || fleetHistoryPath || stockPoolRecipe) && r.Method == http.MethodGet) {
 		fail(http.StatusBadRequest)
 		return
 	}

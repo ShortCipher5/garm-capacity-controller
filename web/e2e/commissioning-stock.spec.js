@@ -8,13 +8,17 @@ import {mkdtemp,rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {promisify} from "node:util";
 
-test("prepares two returned disabled pools and signed first-generation activations on the original ledger", async () => {
+for (const [scopeCount, title, goTest] of [
+  [2, "prepares two returned disabled pools and signed first-generation activations on the original ledger", "TestTwoNewHostsAndReturnedStockPoolsReachOriginalWriterActivation"],
+  [4, "commissions both repositories on each of two hosts and restores the four original pool receipts", "TestFourFreshStockPoolsReachOriginalWriterActivation"]
+]) {
+test(title, async () => {
   test.setTimeout(240000);
   const cwd=fileURLToPath(new URL("../../",import.meta.url));
   const dir=await mkdtemp(join(tmpdir(),"commissioning-browser-"));
   const binary=join(dir,"fixture");
   await promisify(execFile)(process.env.GO_BINARY||"go",["test","-c","-o",binary,"./internal/adminview"],{cwd});
-  const fixture=spawn(binary,["-test.v","-test.timeout","180s","-test.run","^TestTwoNewHostsAndReturnedStockPoolsReachOriginalWriterActivation$"],{
+  const fixture=spawn(binary,["-test.v","-test.timeout","180s","-test.run","^"+goTest+"$"],{
     cwd,stdio:["pipe","pipe","inherit"], env:{...process.env,GARM_COMMISSIONING_BROWSER_ASSETS:process.env.GARM_E2E_ASSET_DIR||join(cwd,"web","dist")}
   });
   const done=once(fixture,"exit");
@@ -23,7 +27,7 @@ test("prepares two returned disabled pools and signed first-generation activatio
   try {
     for await(const line of createInterface({input:fixture.stdout})) {
       if(!line.startsWith("Commissioning browser ")) {log+=line+"\n";continue;}
-      const {phase,url,spki,host,repo,pool}=JSON.parse(line.slice("Commissioning browser ".length));
+      const {phase,url,spki,host,repo,pool,selection}=JSON.parse(line.slice("Commissioning browser ".length));
       if (!browser) {
         browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||undefined,args:["--ignore-certificate-errors-spki-list="+spki]});
         page=await browser.newPage();
@@ -37,13 +41,14 @@ test("prepares two returned disabled pools and signed first-generation activatio
       if(phase==="route") {
         scopes.push({repo,host});
         const panel=page.getByRole("region",{name:"Manage repositories"});
-        await panel.getByRole("combobox").selectOption(repo);
+        await panel.getByRole("combobox").first().selectOption(repo);
         await panel.getByRole("button",{name:"Inspect repository lifecycle"}).click();
+        if (selection) await panel.getByLabel("Commissioned pool on server").selectOption(selection);
         await panel.getByRole("button",{name:"Prepare new pool for writer activation"}).click();
         const form=panel.getByRole("form",{name:"Confirm repository lifecycle action"});
         await expect(form).toContainText(host);
         await expect(form).toContainText(pool);
-        await expect(form).toContainText("stock template 12");
+        await expect(form).toContainText("stock template "+(selection?13:12));
         await form.getByLabel("Audit reason").fill("Review original for separate fixture writer activation");
         await form.getByLabel("Management write token").fill("b".repeat(64));
         await form.getByRole("button",{name:"Apply reviewed action"}).click();
@@ -65,7 +70,7 @@ test("prepares two returned disabled pools and signed first-generation activatio
         await expect(panel.getByRole("status")).toContainText("saved");
       } else if (phase==="birth") {
         await page.getByRole("button",{name:"Load mappings and saved sizes"}).click();
-        await page.getByLabel("Configured pool template").selectOption(host);
+        await page.getByLabel("Configured pool template").selectOption(selection||host);
         await page.getByLabel("Saved runner size").selectOption("small");
         await page.getByRole("button",{name:"Review first-birth scope"}).click();
         const form=page.locator("form").filter({has:page.getByRole("button",{name:"Prepare first-birth scope",exact:true})});
@@ -95,8 +100,9 @@ test("prepares two returned disabled pools and signed first-generation activatio
     }
     const [code]=await done;
     expect(code,log).toBe(0);
-    expect(checked.map(([stage])=>stage)).toEqual(["route","route","group","birth","birth","pending"]);
-    expect(new Set(checked.map(([,pool])=>pool)).size).toBe(2);
+    expect(checked.map(([stage])=>stage)).toEqual([...Array(scopeCount).fill("route"),"group",...Array(scopeCount).fill("birth"),"pending"]);
+    expect(new Set(checked.map(([,pool])=>pool)).size).toBe(scopeCount);
   } catch (error) { if(page) console.error((await page.locator("body").innerText()).slice(0,7500));throw error;
   } finally {fixture.stdin.end();fixture.kill();await browser?.close();await rm(dir,{recursive:true,force:true});}
 });
+}

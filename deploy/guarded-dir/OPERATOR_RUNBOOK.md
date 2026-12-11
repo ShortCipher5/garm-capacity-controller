@@ -146,8 +146,9 @@ the original bytes when producing a redacted copy for review.
 Each guarded server can run one live allocation at a time. Size the shared
 runner limit using the number of eligible physical servers and the available
 CPU, RAM and disk after headroom. Each additional pool on the same server
-competes for that server’s slot. It keeps its own native identity, credentials
-and retirement journal.
+competes for that server’s slot. Routes on the same host use its commissioned
+native domain policy. Each pool has its own birth scope, inventory of original
+generations and retirement journal.
 
 For two repositories with failover to either of two servers, commission four
 stock pools, one for each repository and server pairing. Give each pair for
@@ -292,20 +293,45 @@ Restart the commissioning gateway with the same database, independent identity, 
    dedicated certificate for `reader_spki_sha256`. The fence serializes this
    hold with native generation changes and binds each hold to its caller.
 
-2. **Prepare the stock pool and policy on v32.** In Add Server, complete
-   the guided host readback and inactive enrollment. Prepare each approved
-   numeric repository and workflow. Stage the disabled repository-owned
-   stock GARM pool using a reviewed, positive pool template. In Repository
-   lifecycle choose **Record inactive pool link**, then **Prepare new pool
-   for writer activation**. Confirm the exact returned pool UUID, registration,
-   template and budget. Save the returned `stock_handoff.prepared_route`
-   object, including its positive sequence, for each newly prepared route.
-   Use the shared-group and size-profile editors to register the actual
-   host, repository, pool and positive runner size under the shared limit.
-   For a one-slot gate, both routes belong to the same one-runner group.
+2. **Prepare each stock pool on v32.** In Add Server, complete the
+   guided readback and inactive enrollment for each physical host. For each
+   repository, use its original host's protected recipe to review and confirm
+   native registration once. Save its returned repository UUID and original
+   registration ID. Stage its disabled stock GARM pool using the reviewed
+   positive pool template.
 
-3. **Record each first-birth scope.** The renderer supplies
-   `hosts/<host>/prepare-dir-birth.json`. It combines the host's read-only
+   For failover, configure the repository's second host in the protected
+   `admin.native_repository_scopes`. Leave
+   `guided_stock_pool_stage.pool_recipe_id` empty on the original recipe.
+   Give the second recipe its own stable UUID in that field. Bind it to the
+   same registered repository, forge, controller and native registration
+   authority, with the second host's enrolled target ID, host ID, credential
+   reference and reviewed pool template. In Add Server select that target and
+   repository. Read the original native registration, review and confirm the
+   disabled stock pool stage, and retain the second returned pool UUID and
+   stage ID. After an interrupted confirmation, read the original stage
+   status before proceeding. A legacy repository with an original pool preparation
+   receipt can add a second pool. An older association that records only the
+   repository and pool lacks the original registration evidence required for
+   a second host. Keep its existing route and use a separately approved
+   commissioning window for the additional capability.
+
+   In **Manage repositories → Inspect repository lifecycle**, select each
+   **Commissioned pool on server** in turn. Choose **Record inactive pool
+   link**, then **Prepare new pool for writer activation**. Check the host,
+   returned pool UUID, original registration ID, stage ID, template and
+   resource budget before confirming. Save each `stock_handoff.prepared_route`
+   object with its pool UUID and positive audit sequence. Repository and pool
+   runner limits start at zero. Use the shared-group and size-profile editors
+   to bind each real repository, pool and host to its reviewed runner size.
+   The two-host failover example has two original repository registrations,
+   four independent pool stages and four pool receipts. For a one-slot gate,
+   all four routes belong to the same one-runner group.
+
+3. **Record each first-birth scope.** Use the per-route
+   `prepare-dir-birth.json`. In the four-route rendering, look up
+   `prepare_config` in `four-pool-routes.json` by physical host, repository
+   and pool UUID. Each file combines the host's read-only commissioning
    observer configuration, the independently authenticated managed stock
    reader, the existing size profile, protected native policy, and matching
    stock-provider authority. Verify its provider, real pool UUID, host,
@@ -343,11 +369,16 @@ Restart the commissioning gateway with the same database, independent identity, 
 
 5. **Observe the first demand.** Start the one canonical writer, its approved
    gateway and the enrolled host provisioners. Complete the reviewed active
-   policy controls. Have the site-authorized GARM administrator enable the exact returned stock pool through the native GARM API with `min_idle=0`. Verify its enabled state, UUID and repository with the enrolled stock reader before queuing a disposable approved job. Check
-   the charged pool, profile, job and host. The original host must verify the
-   reserved key, create the protected native generation, and present real
-   owner, fence, custody, intake and stock evidence before receiving a grant.
-   Confirm the competing pool remains held at cap one until the first
+   policy controls. Have the site-authorized GARM administrator enable each
+   approved returned stock pool through the native GARM API with `min_idle=0`.
+   Verify each enabled state, UUID and repository with the enrolled stock
+   reader. Check the canonical inventory from both pinned host readers and
+   authenticate the current boot against each host's commissioning receipt.
+   Queue a disposable approved job and capture its first reservation with the
+   selected pool, host, workflow job ID and frozen size. The selected host
+   must verify the reserved key, create the protected native generation and
+   present real owner, fence, custody, intake and stock evidence before a
+   grant. Confirm competing pools remain held at cap one until the first
    original's positive retirement evidence and ledger release appear. Check
    the second host's first birth after that release. Continue with the
    installed three-job acceptance below.

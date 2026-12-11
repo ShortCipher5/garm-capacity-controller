@@ -60,17 +60,31 @@ func (m *Manager) InspectPendingDisabledPoolCreate(ctx context.Context, requestI
 		return refused
 	}
 	defer tx.Rollback()
+	trace := m.inspectPendingPoolTx(ctx, tx, requestID, repositoryID, nil)
+	if trace == refused || tx.Commit() != nil || !current() {
+		return refused
+	}
+	return trace
+}
+
+type originalPoolPost struct {
+	stage                                     StagedPool
+	state, hash, reason, poolRecipeID, hostID string
+}
+
+func (m *Manager) inspectPendingPoolTx(ctx context.Context, tx *sql.Tx, requestID, repositoryID string, original *originalPoolPost) DisabledPoolCreateTrace {
+	refused := DisabledPoolCreateTraceUnverified
 	// audit.request_id is unindexed. Bound the whole snapshot before making a
 	// complete-history claim. A recent LIMIT could hide contradictory evidence.
 	var oversized bool
 	if tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT sequence FROM audit ORDER BY sequence LIMIT 1 OFFSET ?)",
-		disabledPoolCreateTraceAuditLimit).Scan(&oversized) != nil || oversized || !current() {
+		disabledPoolCreateTraceAuditLimit).Scan(&oversized) != nil || oversized || ctx.Err() != nil {
 		return refused
 	}
 	var identity, lineage, state, expected, reason, actualHash string
 	var before, desired, result []byte
 	var resultNull bool
-	err = tx.QueryRowContext(ctx, `SELECT b.identity,j.lineage,i.state,i.expected,i.reason,i.request_hash,
+	err := tx.QueryRowContext(ctx, `SELECT b.identity,j.lineage,i.state,i.expected,i.reason,i.request_hash,
  CASE WHEN length(i.before_json)<=4096 THEN i.before_json END,
  CASE WHEN length(i.desired_json)<=65536 THEN i.desired_json END,
  CASE WHEN length(i.result_json)<=8192 THEN i.result_json END,i.result_json IS NULL
@@ -98,12 +112,12 @@ func (m *Manager) InspectPendingDisabledPoolCreate(ctx context.Context, requestI
 		return refused
 	}
 	captured := false
+	var got StagedPool
 	if resultNull {
 		if state != "pending" {
 			return refused
 		}
 	} else {
-		var got StagedPool
 		if json.Unmarshal(result, &got) != nil {
 			return refused
 		}
@@ -120,10 +134,13 @@ func (m *Manager) InspectPendingDisabledPoolCreate(ctx context.Context, requestI
 		}
 	}
 	validated, complete := disabledPoolCreateTraceEvents(ctx, tx, requestID, result, captured, state == "unknown")
-	if !complete || tx.Commit() != nil || !current() {
+	if !complete || ctx.Err() != nil {
 		return refused
 	}
 	if validated {
+		if original != nil {
+			*original = originalPoolPost{stage: got, state: state, hash: hash, reason: reason, poolRecipeID: plan.PoolRecipeID, hostID: plan.HostID}
+		}
 		return DisabledPoolCreateTracePostValidated
 	}
 	if captured {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"sort"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/garmmanagement"
@@ -22,25 +23,67 @@ func (h *Handler) ConfigureCommissionedStockScope(target string, pin admission.T
 		return ErrConfiguration
 	}
 	id := handoff.RepositoryID()
-	if _, exists := h.stockScopes[id]; exists {
+	recipe := stager.PoolRecipeID()
+	if recipe != "" && (!admission.ValidOnboardingRequestID(recipe) || stager.HostID() != pin.HostID) {
 		return ErrConfiguration
+	}
+	for _, sc := range h.stockScopes {
+		c := sc.handoff
+		if recipe != "" && recipe == c.stager.PoolRecipeID() {
+			return ErrConfiguration
+		}
+		if c.handoff.RepositoryID() == id && (c.handoff.LinkID() != handoff.LinkID() || c.pin.HostID == pin.HostID || c.target == target || c.stager.PoolRecipeID() == recipe) {
+			return ErrConfiguration
+		}
 	}
 	if h.stockScopes == nil {
 		h.stockScopes = map[string]commissionedStockScope{}
 	}
-	h.stockScopes[id] = commissionedStockScope{&stockRepositoryHandoffControl{target: target, pin: pin, handoff: handoff, stager: stager}, newStockStageControl(target, stager, checkEnrollment)}
+	h.stockScopes[stockRecipeKey(id, recipe)] = commissionedStockScope{&stockRepositoryHandoffControl{target: target, pin: pin, handoff: handoff, stager: stager}, newStockStageControl(target, stager, checkEnrollment)}
 	return nil
 }
 
 func (h *Handler) commissionedRepositoryIDs(target string) []string {
 	var ids []string
-	for id, scope := range h.stockScopes {
+	for _, scope := range h.stockScopes {
+		id := scope.handoff.handoff.RepositoryID()
 		if target == "" || scope.handoff.target == target {
 			ids = append(ids, id)
 		}
 	}
 	slices.Sort(ids)
-	return ids
+	return slices.Compact(ids)
+}
+
+func stockRecipeKey(repo, recipe string) string { return repo + "\x00" + recipe }
+
+func (h *Handler) stockScopeForTarget(repo, target string) commissionedStockScope {
+	for _, sc := range h.stockScopes {
+		if sc.handoff.handoff.RepositoryID() == repo && sc.handoff.target == target {
+			return sc
+		}
+	}
+	return commissionedStockScope{}
+}
+
+type stockPoolRecipeChoice struct {
+	ID   string `json:"id"`
+	Host string `json:"host"`
+}
+
+func (h *Handler) stockPoolRecipeChoices(repo string) []stockPoolRecipeChoice {
+	var choices []stockPoolRecipeChoice
+	for _, sc := range h.stockScopes {
+		c := sc.handoff
+		if c.handoff.RepositoryID() == repo {
+			choices = append(choices, stockPoolRecipeChoice{c.stager.PoolRecipeID(), c.pin.HostID})
+		}
+	}
+	if len(choices) < 2 {
+		return nil
+	}
+	sort.Slice(choices, func(i, j int) bool { return choices[i].ID < choices[j].ID })
+	return choices
 }
 
 type scopedStockInput struct {

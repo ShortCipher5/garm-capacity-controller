@@ -105,3 +105,54 @@ func TestNativeRepositoryScopesRequireIndependentCommissioning(t *testing.T) {
 		})
 	}
 }
+
+func TestSiblingPoolRecipeKeepsOriginalRegistrationAndDistinctHost(t *testing.T) {
+	config := func() *adminConfiguration {
+		c := stockStageFixtureConfig()
+		stage := *c.Tier2StockStage
+		stage.OriginRequestID = ""
+		stage.ManualHandoff = &garmmanagement.StockRepositoryHandoffPin{Controller: "11111111-1111-4111-8111-111111111111", GitHubSource: strings.Repeat("a", 64), GitHubOwnerID: 42, CredentialName: "native-app", CredentialID: 99, CredentialUpdatedAt: time.Now()}
+		primary := nativeRepositoryScopeConfiguration{Repository: *c.RepositoryIdentityReview, Stage: stage}
+		sibling := primary
+		sibling.Stage.PoolRecipeID = "83333333-3333-4333-8333-333333333333"
+		sibling.Stage.HostID = "host-two"
+		sibling.Stage.TargetID = "target-two"
+		sibling.Stage.CredentialRef = "second-alias"
+		profile := c.IncusOnboarding.Profiles["setup-profile"]
+		profile.Endpoint = "https://192.0.2.11:8443"
+		target := c.IncusOnboarding.Targets["reviewed-alias"]
+		target.Endpoint = profile.Endpoint
+		c.IncusOnboarding.Profiles["setup-two"] = profile
+		c.IncusOnboarding.Targets["second-alias"] = target
+		c.IncusSetup.Targets["target-two"] = incusSetupEntry{Profile: "setup-two"}
+		c.NativeRepositoryScopes = []nativeRepositoryScopeConfiguration{sibling, primary}
+		c.RepositoryIdentityReview, c.Tier2StockStage = nil, nil
+		return c
+	}
+	if !validNativeRepositoryScopes(config()) {
+		t.Fatal("independent sibling on original registration rejected")
+	}
+	for name, alter := range map[string]func(*adminConfiguration){
+		"missing original": func(c *adminConfiguration) { c.NativeRepositoryScopes = c.NativeRepositoryScopes[:1] },
+		"changed provider registration": func(c *adminConfiguration) {
+			p := *c.NativeRepositoryScopes[0].Stage.ManualHandoff
+			p.CredentialID++
+			c.NativeRepositoryScopes[0].Stage.ManualHandoff = &p
+		},
+		"aliased host": func(c *adminConfiguration) {
+			c.NativeRepositoryScopes[0].Stage.HostID = c.NativeRepositoryScopes[1].Stage.HostID
+		},
+		"different github identity": func(c *adminConfiguration) { c.NativeRepositoryScopes[0].Repository.GitHubID++ },
+		"duplicate recipe": func(c *adminConfiguration) {
+			c.NativeRepositoryScopes = append(c.NativeRepositoryScopes, c.NativeRepositoryScopes[0])
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := config()
+			alter(c)
+			if validNativeRepositoryScopes(c) {
+				t.Fatal("ambiguous recipe accepted")
+			}
+		})
+	}
+}

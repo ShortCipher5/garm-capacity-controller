@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -156,32 +157,85 @@ func checkStockRepositoryPolicyEdit(ctx context.Context, tx *sql.Tx, old, next B
 	if err := checkStockDormantPolicyEdit(tx, next); err != nil {
 		return err
 	}
-	var installed bool
-	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_repository_policy_links')").Scan(&installed); err != nil || !installed {
+	var legacy bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='stock_repository_policy_links' AND type='table')").Scan(&legacy); err != nil {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT repository_id,pool_id FROM stock_repository_policy_links LIMIT 1001")
+	scoped, err := stockRouteCatalogFor(tx, false, true)
+	if err != nil {
+		return err
+	}
+	queries := []string{}
+	if legacy {
+		queries = append(queries, "SELECT repository_id,pool_id FROM stock_repository_policy_links")
+	}
+	if scoped {
+		queries = append(queries, "SELECT repository_id,pool_id FROM stock_scoped_prepared_routes")
+	}
+	locked := map[string]map[string]bool{}
+	if len(queries) > 0 {
+		rows, err := tx.QueryContext(ctx, strings.Join(queries, " UNION ALL ")+" LIMIT 1001")
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		count := 0
+		for rows.Next() {
+			var repo, pool string
+			count++
+			if rows.Scan(&repo, &pool) != nil || count > 1000 {
+				return ErrDenied
+			}
+			if locked[repo] == nil {
+				locked[repo] = map[string]bool{}
+			}
+			if locked[repo][pool] {
+				return ErrDenied
+			}
+			locked[repo][pool] = true
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	for repo, authorized := range locked {
+		_, wasLinked := find(old, repo)
+		pools, willLink := find(next, repo)
+		if wasLinked != willLink || willLink && len(pools) != len(authorized) {
+			return ErrDenied
+		}
+		for _, p := range pools {
+			if !authorized[p.ID] {
+				return ErrDenied
+			}
+		}
+		for _, r := range next.Repositories {
+			if r.ID != repo {
+				for _, p := range r.Pools {
+					if authorized[p.ID] {
+						return ErrDenied
+					}
+				}
+			}
+		}
+	}
+	hasHolds, err := stockPoolHolds(tx, false)
+	if err != nil || !hasHolds {
+		return err
+	}
+	rows, err := tx.Query("SELECT pool_id FROM stock_pool_holds WHERE pool_id NOT IN (SELECT pool_id FROM stock_pool_hold_outcomes)")
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	count := 0
 	for rows.Next() {
-		count++
-		var repoID, poolID string
-		if err := rows.Scan(&repoID, &poolID); err != nil || count > 1000 {
-			return ErrDenied
+		var pool string
+		if err := rows.Scan(&pool); err != nil {
+			return err
 		}
-		_, wasLinked := find(old, repoID)
-		pools, willLink := find(next, repoID)
-		if wasLinked != willLink || (willLink && (len(pools) != 1 || pools[0].ID != poolID)) {
-			return ErrDenied
-		}
-		for _, repo := range next.Repositories {
-			for _, p := range repo.Pools {
-				if p.ID == poolID && repo.ID != repoID {
-					return ErrDenied
-				}
+		for _, r := range next.Repositories {
+			if includesStockPool(r, pool) {
+				return ErrDenied
 			}
 		}
 	}
@@ -192,17 +246,26 @@ func checkStockRepositoryPolicyEdit(ctx context.Context, tx *sql.Tx, old, next B
 // membership in one read. Audit history alone cannot authorize settings.
 func (s *SQLiteStore) StockRepositoryPolicyLinked(ctx context.Context, repoID, poolID, provider string) bool {
 	return s.readTransaction(ctx, func(tx *sql.Tx) error {
-		var linked bool
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM stock_repository_policy_links WHERE repository_id=? AND pool_id=? AND provider=?)",
-			repoID, poolID, provider).Scan(&linked); err != nil || !linked {
-			return ErrDenied
+		rec, seq, _, _, err := resolvePreparedRoute(tx, poolID)
+		if err != nil {
+			return err
+		}
+		if seq != 0 {
+			if rec.Source.Stock.RepositoryID != repoID || rec.Source.Stock.ProviderName != provider {
+				return ErrDenied
+			}
+		} else {
+			var linked bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM stock_repository_policy_links WHERE repository_id=? AND pool_id=? AND provider=?)", repoID, poolID, provider).Scan(&linked); err != nil || !linked {
+				return ErrDenied
+			}
 		}
 		policy, err := sqliteBrokerPolicy(tx)
 		if err != nil {
 			return err
 		}
 		for _, repo := range policy.Repositories {
-			if repo.ID == repoID && len(repo.Pools) == 1 && repo.Pools[0].ID == poolID {
+			if repo.ID == repoID && includesStockPool(repo, poolID) {
 				return nil
 			}
 		}

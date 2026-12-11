@@ -895,6 +895,14 @@ function ReviewedDisabledStage({target,blocked,attempt,onAttempt,group=false}) {
         if(!next)throw Error("No verified stock stage review.");
         setReview(next);return;
       }
+      if (action==="status" && !group && response.status===409 && data?.status==="unconfirmed_disabled_pool_observed" &&
+          data.target===target.target_id && (!target.commissionedRepository || data.repository===target.commissionedRepository) &&
+          [data.repository,data.stage_id,data.pool].every(linkUUID) && stockStageLabel(data.provider) && Number.isFinite(linkUTC(data.observed_at)) &&
+          (!expected || (data.repository===expected.repository && data.provider===expected.provider && data.stage_id===expected.stageID))) {
+        onAttempt(target.target_id,{stage:"unknown",expected:{repository:data.repository,provider:data.provider,stageID:data.stage_id},
+          pool:data.pool, observedAt:data.observed_at});
+        return;
+      }
       const receipt=response.status===200 && (group?readGroupStageReceipt:readStockStageReceipt)(data,target,expected);
       if(!receipt)throw Error("No verified stock stage receipt.");
       onAttempt(target.target_id,receipt);
@@ -926,6 +934,7 @@ function ReviewedDisabledStage({target,blocked,attempt,onAttempt,group=false}) {
       <button type="button" disabled={busy||!approved} onClick={()=>send("confirm")}>{confirmLabel}</button>
     </>}
     <button type="button" disabled={busy} onClick={()=>send("status")}>{group?"Check historical group intent without recording":"Check historical Stock pool stage without creating"}</button>
+    {!group && attempt?.stage==="unknown" && attempt.observedAt && <p>Native GARM reported disabled pool <code>{attempt.pool}</code> in repository <code>{attempt.expected.repository}</code> at <time dateTime={attempt.observedAt}>{new Date(attempt.observedAt).toLocaleString()}</time>. Original stage <code>{attempt.expected.stageID}</code> remains unconfirmed. Keep the pool disabled and have the GARM administrator reconcile this stage against the original journal.</p>}
     {attempt?.stage==="recorded"?(group?<><GroupStageScope scope={attempt.expected}/>
       <p role="status">Historical inactive group intent recorded. This is not active membership, qualification or authorization for placement.</p></>:<>
       <dl><dt>Repository ID</dt><dd><code>{attempt.repository}</code></dd><dt>Stock provider</dt><dd><code>{attempt.provider}</code></dd>

@@ -30,16 +30,17 @@ type tier2StockStageAttempt struct {
 }
 
 type tier2StockStageControl struct {
-	target          string
-	checkEnrollment func(context.Context) (admission.Tier2LinkEnrollmentRef, error)
-	review          func(context.Context) (tier2StockStageAttempt, error)
-	receipt         func(context.Context) (garmmanagement.StagedPool, error)
-	now             func() time.Time
-	mu              sync.Mutex
-	token           string
-	expires         time.Time
-	pending         tier2StockStageAttempt
-	attempted       bool
+	target             string
+	checkEnrollment    func(context.Context) (admission.Tier2LinkEnrollmentRef, error)
+	review             func(context.Context) (tier2StockStageAttempt, error)
+	receipt            func(context.Context) (garmmanagement.StagedPool, error)
+	observeUnconfirmed func(context.Context) (garmmanagement.StockStageHeldObservation, error)
+	now                func() time.Time
+	mu                 sync.Mutex
+	token              string
+	expires            time.Time
+	pending            tier2StockStageAttempt
+	attempted          bool
 }
 
 // ConfigureReviewedTier2StockStaging mounts an independent, one-target
@@ -56,7 +57,7 @@ func (h *Handler) ConfigureReviewedTier2StockStaging(target string, stager *garm
 
 func newStockStageControl(target string, stager *garmmanagement.ReviewedTier2StockStager, checkEnrollment func(context.Context) (admission.Tier2LinkEnrollmentRef, error)) *tier2StockStageControl {
 	return &tier2StockStageControl{
-		target: target, checkEnrollment: checkEnrollment, now: time.Now, receipt: stager.Receipt,
+		target: target, checkEnrollment: checkEnrollment, now: time.Now, receipt: stager.Receipt, observeUnconfirmed: stager.ObserveUnconfirmed,
 		review: func(ctx context.Context) (tier2StockStageAttempt, error) {
 			review, err := stager.Review(ctx)
 			if err != nil {
@@ -120,7 +121,7 @@ func (h *Handler) serveReviewedTier2StockStage(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if len(h.stockScopes) > 0 {
-		s = h.stockScopes[in.RepositoryID].stage
+		s = h.stockScopeForTarget(in.RepositoryID, in.Target).stage
 	}
 	if s == nil || in.Target != s.target {
 		tier2LinkError(w, 404, "unavailable")
@@ -139,6 +140,17 @@ func (h *Handler) serveReviewedTier2StockStage(w http.ResponseWriter, r *http.Re
 		// that no remote side effect occurred, including after restart.
 		p, err := s.receipt(ctx)
 		if err != nil || ctx.Err() != nil || !tier2StageReceiptValid(p) || (in.RepositoryID != "" && p.RepositoryID != in.RepositoryID) {
+			if s.observeUnconfirmed != nil && ctx.Err() == nil {
+				observed, e := s.observeUnconfirmed(ctx)
+				now := s.now()
+				if e == nil && ctx.Err() == nil && admission.ValidOnboardingRequestID(observed.RequestID) && admission.ValidOnboardingRequestID(observed.PoolID) &&
+					admission.ValidOnboardingRequestID(observed.RepositoryID) && (in.RepositoryID == "" || observed.RepositoryID == in.RepositoryID) && tier2LinkLabel(observed.ProviderName) &&
+					!now.Before(observed.ObservedAt) && now.Sub(observed.ObservedAt) <= 5*time.Second {
+					tier2LinkRespond(w, http.StatusConflict, map[string]any{"target": s.target, "status": "unconfirmed_disabled_pool_observed", "repository": observed.RepositoryID,
+						"pool": observed.PoolID, "provider": observed.ProviderName, "stage_id": observed.RequestID, "observed_at": observed.ObservedAt.UTC()})
+					return
+				}
+			}
 			tier2LinkError(w, 409, "no_verified_receipt_hold")
 			return
 		}

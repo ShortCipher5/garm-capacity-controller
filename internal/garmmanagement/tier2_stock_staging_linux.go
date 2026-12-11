@@ -22,8 +22,11 @@ var ErrTier2StockStageUnavailable = errors.New("reviewed stock staging unavailab
 // scope, but may not supply these pins, credentials, IDs or the spec.
 type Tier2StockStageScope struct {
 	OriginRequestID, RepositoryID, ForgeEndpoint string
-	Spec                                         garmapi.DisabledPoolSpec
-	ManualHandoff                                *StockRepositoryHandoff
+	// Additional host routes on this repository have a protected recipe UUID.
+	// The primary route retains its original unqualified stage identity.
+	PoolRecipeID, HostID string
+	Spec                 garmapi.DisabledPoolSpec
+	ManualHandoff        *StockRepositoryHandoff
 }
 
 // ReviewedTier2StockStager holds a dedicated, commissioned manager. It can
@@ -57,6 +60,7 @@ func (r Tier2StockStageReview) Summary() Tier2StockStageSummary { return r.summa
 func NewReviewedTier2StockStager(reader, m *Manager, github *demandobserver.RepositoryIdentityReader, scope Tier2StockStageScope) (*ReviewedTier2StockStager, error) {
 	if reader == nil || m == nil || reader == m || m.journal == nil || reader.journal != m.journal || github == nil || !originUUID(scope.OriginRequestID) ||
 		!originUUID(scope.RepositoryID) || !originText(scope.ForgeEndpoint, 128) ||
+		(scope.PoolRecipeID != "" || scope.HostID != "") && (!originUUID(scope.PoolRecipeID) || !originText(scope.HostID, 256)) ||
 		!github.MatchesGARMRepositoryLocator(scope.RepositoryID) {
 		return nil, ErrTier2StockStageUnavailable
 	}
@@ -77,12 +81,28 @@ func NewReviewedTier2StockStager(reader, m *Manager, github *demandobserver.Repo
 		h.plan.RepositoryID != scope.RepositoryID || h.plan.Scope.ForgeEndpoint != scope.ForgeEndpoint) {
 		return nil, ErrTier2StockStageUnavailable
 	}
-	// One guided stage per original controller repository. Changing the
-	// spec, fingerprint, or origin cannot generate a fresh POST identifier.
-	sum := sha256.Sum256([]byte("garm/guided-tier2-stock-stage/v1\x00" + remote.ManagementIdentity() + "\x00" + scope.RepositoryID))
-	sum[6], sum[8] = (sum[6]&0xf)|0x80, (sum[8]&0x3f)|0x80
-	id := fmt.Sprintf("%x-%x-%x-%x-%x", sum[:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
+	id := stockStageID(remote.ManagementIdentity(), scope.RepositoryID, scope.HostID)
 	return &ReviewedTier2StockStager{reader: reader, manager: m, github: github, scope: scope, stageID: id}, nil
+}
+
+// The first stage keeps its historical key. A sibling has one operation
+// per physical host, regardless of mutable recipe, template or registration.
+func stockStageID(management, repository, host string) string {
+	subject := management + "\x00" + repository
+	key := "garm/guided-tier2-stock-stage/v1\x00" + subject
+	if host != "" {
+		key = "garm/guided-tier2-stock-host-stage/v1\x00" + subject + "\x00" + host
+	}
+	sum := sha256.Sum256([]byte(key))
+	sum[6], sum[8] = (sum[6]&0xf)|0x80, (sum[8]&0x3f)|0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
+}
+
+func (s *ReviewedTier2StockStager) PoolRecipeID() string { return s.scope.PoolRecipeID }
+func (s *ReviewedTier2StockStager) HostID() string       { return s.scope.HostID }
+
+func (s *ReviewedTier2StockStager) stageReason() string {
+	return "stage reviewed disabled stock pool for original " + s.scope.OriginRequestID
 }
 
 func (s *ReviewedTier2StockStager) BoundToHandoff(h *StockRepositoryHandoff) bool {
@@ -114,6 +134,15 @@ func (s *ReviewedTier2StockStager) exactOrigin(ctx context.Context, newOnly bool
 	if newOnly {
 		var held bool
 		if tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM intents WHERE request_id=? OR state IN ('pending','unknown'))", s.stageID).Scan(&held) != nil || held {
+			return none, ErrTier2StockStageUnavailable
+		}
+	}
+	if s.scope.PoolRecipeID != "" {
+		// Recheck after taking the journal's dispatch slot as well. Moving a
+		// spent recipe to another host must not mint another native POST.
+		var moved bool
+		if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM intents WHERE kind='repository' AND target=? AND request_id<>?
+ AND json_extract(CAST(desired_json AS TEXT),'$.pool_recipe_id')=?)`, s.scope.RepositoryID, s.stageID, s.scope.PoolRecipeID).Scan(&moved) != nil || moved {
 			return none, ErrTier2StockStageUnavailable
 		}
 	}
@@ -204,7 +233,8 @@ func (s *ReviewedTier2StockStager) stage(ctx context.Context, review Tier2StockS
 		return nil
 	}
 	pool, err := s.manager.createDisabledPool(ctx, s.stageID, s.scope.RepositoryID, review.summary.RepositoryFingerprint, s.scope.Spec,
-		"stage reviewed disabled stock pool for original "+s.scope.OriginRequestID, disabledPoolDispatchChecks{reprove: reprove, local: local})
+		s.stageReason(), disabledPoolDispatchChecks{
+			reprove: reprove, local: local, poolRecipeID: s.scope.PoolRecipeID, hostID: s.scope.HostID})
 	if err != nil {
 		return StagedPool{}, err
 	}
@@ -248,7 +278,7 @@ func (s *ReviewedTier2StockStager) Receipt(ctx context.Context) (StagedPool, err
 	}
 	defer tx.Rollback()
 	stage, err := s.reader.confirmedStageRead(ctx, tx, s.stageID)
-	if err != nil || stage.stage.RepositoryID != s.scope.RepositoryID ||
+	if err != nil || stage.stage.RepositoryID != s.scope.RepositoryID || stage.poolRecipeID != s.scope.PoolRecipeID || stage.hostID != s.scope.HostID || stage.reason != s.stageReason() ||
 		stage.stage.SpecFingerprint != garmapi.DisabledPoolSpecFingerprint(s.scope.Spec) || tx.Commit() != nil {
 		return StagedPool{}, ErrTier2StockStageUnavailable
 	}
@@ -306,7 +336,7 @@ func (s *ReviewedTier2StockStager) ReviewVerifiedPolicyLink(ctx context.Context)
 	if p.Protocol != garmapi.StockDisabledPoolProtocol || p.TemplateID == 0 || p.TemplateID != s.scope.Spec.TemplateID || p.ShellEnabled || !p.ExtraSpecsEmpty {
 		return VerifiedPolicyLink{}, ErrTier2StockStageUnavailable
 	}
-	route := admission.StockRouteSource{Stock: proof.stockPins(), Controller: reviewer.manual.Scope.Controller,
+	route := admission.StockRouteSource{Stock: proof.stockPins(), StockRouteScope: s.scope.PoolRecipeID, Controller: reviewer.manual.Scope.Controller,
 		Protocol: p.Protocol, TemplateID: p.TemplateID, MaxRunners: int64(p.MaxRunners),
 		PoolIdentity: (stockidentity.Facts{Pool: p.PoolID, Repository: p.RepositoryID, Provider: p.ProviderName,
 			Flavor: p.Flavor, Image: p.Image, OSType: p.OSType, OSArch: p.OSArch}).Fingerprint()}

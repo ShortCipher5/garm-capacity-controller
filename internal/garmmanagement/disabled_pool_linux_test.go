@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +24,8 @@ func nativeStageSpec() garmapi.DisabledPoolSpec {
 }
 
 type stageFixture struct {
+	returnedPoolIDs       []string
+	poolGets              []string
 	observationEdit       func(map[string]any)
 	delayPost             <-chan struct{}
 	entered               chan<- struct{}
@@ -112,8 +116,18 @@ func stageSetup(t *testing.T, enabled ...bool) (*Manager, *Journal, *garmapi.Man
 			}
 			return
 		}
-		if r.Method == "POST" && r.URL.Path == "/api/v1/repositories/"+repoID+"/pools" {
+		returnedID := poolID
+		poolPath := "/api/v1/repositories/" + repoID + "/pools"
+		if r.Method == "POST" && r.URL.Path == poolPath {
 			f.posts++
+			if len(f.returnedPoolIDs) > 0 {
+				if f.posts > len(f.returnedPoolIDs) {
+					t.Error("unexpected additional stock pool POST")
+					w.WriteHeader(500)
+					return
+				}
+				returnedID = f.returnedPoolIDs[f.posts-1]
+			}
 			if f.stockRegistration {
 				var request struct {
 					Enabled  bool
@@ -145,7 +159,14 @@ func stageSetup(t *testing.T, enabled ...bool) (*Manager, *Journal, *garmapi.Man
 				w.WriteHeader(f.postStatus)
 				return
 			}
-		} else if r.Method == "GET" && r.URL.Path == "/api/v1/repositories/"+repoID+"/pools/"+poolID {
+		} else if r.Method == "GET" && strings.HasPrefix(r.URL.Path, poolPath+"/") {
+			returnedID = strings.TrimPrefix(r.URL.Path, poolPath+"/")
+			if returnedID != poolID && !slices.Contains(f.returnedPoolIDs[:min(f.posts, len(f.returnedPoolIDs))], returnedID) {
+				t.Error("unexpected exact pool GET", returnedID)
+				w.WriteHeader(404)
+				return
+			}
+			f.poolGets = append(f.poolGets, returnedID)
 			f.gets++
 			if f.beforeGet != nil {
 				f.beforeGet()
@@ -159,7 +180,7 @@ func stageSetup(t *testing.T, enabled ...bool) (*Manager, *Journal, *garmapi.Man
 			w.WriteHeader(404)
 			return
 		}
-		pool := map[string]any{"id": poolID, "repo_id": repoID, "provider_name": "capacity", "max_runners": 2, "generation": 1, "image": "linux", "flavor": "small", "os_type": "linux", "os_arch": "amd64", "enable_shell": false, "extra_specs": map[string]any{}, "tags": []any{map[string]any{"name": "linux"}}, "endpoint": map[string]any{"name": "disposable-forge"}}
+		pool := map[string]any{"id": returnedID, "repo_id": repoID, "provider_name": "capacity", "max_runners": 2, "generation": 1, "image": "linux", "flavor": "small", "os_type": "linux", "os_arch": "amd64", "enable_shell": false, "extra_specs": map[string]any{}, "tags": []any{map[string]any{"name": "linux"}}, "endpoint": map[string]any{"name": "disposable-forge"}}
 		if f.templateID > 0 {
 			pool["template_id"] = f.templateID
 		}

@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 
 	"testing"
@@ -64,9 +65,13 @@ func startCommissioningBrowser(t *testing.T, h *Handler) *commissioningBrowser {
 	return &commissioningBrowser{srv.URL, base64.StdEncoding.EncodeToString(sum[:]), bufio.NewScanner(os.Stdin)}
 }
 
-func (b *commissioningBrowser) step(t *testing.T, phase, host, repo, pool string) {
+func (b *commissioningBrowser) step(t *testing.T, phase, host, repo, pool string, selected ...string) {
 	t.Helper()
-	message, _ := json.Marshal(map[string]string{"phase": phase, "url": b.url, "spki": b.spki, "host": host, "repo": repo, "pool": pool})
+	input := map[string]string{"phase": phase, "url": b.url, "spki": b.spki, "host": host, "repo": repo, "pool": pool}
+	if len(selected) > 0 {
+		input["selection"] = selected[0]
+	}
+	message, _ := json.Marshal(input)
 	fmt.Println("Commissioning browser " + string(message))
 	if !b.input.Scan() || b.input.Text() != "applied "+phase+" "+pool {
 		t.Fatal("browser did not finish original action", phase)
@@ -83,7 +88,9 @@ func activateNewStockFixture(t *testing.T, h *Handler, read, write, ledger, iden
 	}
 	g := admission.ServerGroup{ID: group, Name: "shared-new-hosts", Repositories: []string{}, ProfileLimits: map[string]int64{}, Limit: admission.Resources{CPU: 2000, RAM: 4096, Disk: 8192, Runners: 2}}
 	for _, s := range scopes {
-		g.Hosts = append(g.Hosts, s.pin.HostID)
+		if !slices.Contains(g.Hosts, s.pin.HostID) {
+			g.Hosts = append(g.Hosts, s.pin.HostID)
+		}
 		g.Pools = append(g.Pools, s.pool)
 
 	}
@@ -141,6 +148,14 @@ func activateNewStockFixture(t *testing.T, h *Handler, read, write, ledger, iden
 	resources := admission.Resources{CPU: 1000, RAM: 1024, Disk: 2048, Runners: 1}
 	for _, s := range scopes {
 		host := s.pin.HostID
+		key := host
+		if len(scopes) > 2 {
+			key = s.pool
+		}
+		boot := scopes[0].repo
+		if host != scopes[0].pin.HostID {
+			boot = scopes[1].repo
+		}
 		transport := stockidentity.Configuration{Endpoint: stock.URL, TLS: stockTLS, ManagedServerKeyPin: stockKey, ManagedControllerID: controller, Pool: s.pool, Provider: "capacity"}
 		ownership, err := stockidentity.Observe(ctx, transport)
 		if err != nil {
@@ -150,7 +165,7 @@ func activateNewStockFixture(t *testing.T, h *Handler, read, write, ledger, iden
 		raw, _ := json.Marshal(files)
 		desc := protectedboot.ImageDescriptor{InitSHA256: priv("init"), LauncherSHA256: priv("launch"), BundleDigest: protectedboot.Hash(raw), RunnerRelease: protectedboot.PinnedRunnerRelease, UID: 1001, GID: 1001, Files: files}
 		pool := nativeapi.Pool{Flavor: "small", Image: "linux", Fingerprint: priv("image"), Type: "container", Arch: "amd64", ExpectedProfiles: labels, StoragePool: "runner-pool", Bridge: "runnerbr", ProtectedImage: &desc}
-		native, err := nativeapi.NewGuardedDirPolicy(nativeapi.PolicySpec{Version: nativeapi.GuardedDirPolicyVersion, ServerVersion: nativeapi.GuardedDirNativeVersion, Controller: controller, Host: host, DomainID: priv(host + "domain"), EgressDigest: priv("egress"), LauncherSHA256: priv("launcher"), NativeSHA256: priv("native"), Pools: map[string]nativeapi.Pool{s.pool: pool}})
+		native, err := nativeapi.NewGuardedDirPolicy(nativeapi.PolicySpec{Version: nativeapi.GuardedDirPolicyVersion, ServerVersion: nativeapi.GuardedDirNativeVersion, Controller: controller, Host: host, DomainID: priv(key + "domain"), EgressDigest: priv("egress"), LauncherSHA256: priv("launcher"), NativeSHA256: priv("native"), Pools: map[string]nativeapi.Pool{s.pool: pool}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -168,37 +183,39 @@ func activateNewStockFixture(t *testing.T, h *Handler, read, write, ledger, iden
 			t.Fatal(err)
 		}
 		sc := dircommission.Scope{Controller: controller, GroupID: group, Host: host, RepositoryID: s.repo, RepositoryNumericID: s.github, PoolID: s.pool,
-			DomainID: native.DomainID(), PolicyDigest: native.Digest(), OwnerIncarnation: priv(host + "incarnation"), OwnerScopeSHA256: priv(host + "owner scope"),
-			OwnerClientLeaf: priv(host + "owner client"), OwnerServerLeaf: priv(host + "owner server"), NativeServerKey: stockFixtureDigest(leaf.RawSubjectPublicKeyInfo),
-			HostIdentitySHA256: priv(host + "hardware"), OnboardingSHA256: enrolled.OriginSHA256, RequestKey: priv(host + "first request"), BirthClientLeaf: priv(host + "birth")}
-		handle, err := dircommission.Handler(sc, stockFixtureDigest(observer.Certificates[0].Certificate[0]), spki, signing, func(context.Context) (string, error) { return s.repo, nil })
+			DomainID: native.DomainID(), PolicyDigest: native.Digest(), OwnerIncarnation: priv(key + "incarnation"), OwnerScopeSHA256: priv(key + "owner scope"),
+			OwnerClientLeaf: priv(key + "owner client"), OwnerServerLeaf: priv(key + "owner server"), NativeServerKey: stockFixtureDigest(leaf.RawSubjectPublicKeyInfo),
+			HostIdentitySHA256: priv(host + "hardware"), OnboardingSHA256: enrolled.OriginSHA256, RequestKey: priv(key + "first request"), BirthClientLeaf: priv(key + "birth")}
+		handle, err := dircommission.Handler(sc, stockFixtureDigest(observer.Certificates[0].Certificate[0]), spki, signing, func(context.Context) (string, error) { return boot, nil })
 		if err != nil {
 			t.Fatal(err)
 		}
 		mux.Handle(dircommission.Path, handle)
-		invMux := http.NewServeMux()
-		invServer, invClient, _ := testsupport.NativeTLS(t, invMux)
-		reader, err := dirinventory.NewClient(dirinventory.ClientConfig{Host: host, HostIdentitySHA256: sc.HostIdentitySHA256, Endpoint: invServer.URL, ServerSPKI: stockFixtureDigest(invServer.Certificate().RawSubjectPublicKeyInfo)}, invClient)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(reader.Close)
-		invHandler, err := dirinventory.Handler(stockFixtureDigest(invClient.Certificates[0].Certificate[0]), func(context.Context) (dirinventory.Observation, error) {
-			return dirinventory.Observation{Host: host, HostIdentitySHA256: sc.HostIdentitySHA256, BootID: s.repo, Generations: []dirinventory.Generation{}}, nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		invMux.Handle(dirinventory.Path, invHandler)
-		hostInventory[host] = func(ctx context.Context) (admission.GuardedDirInventoryHost, error) {
-			o, err := reader.Inventory(ctx)
-			if err != nil || o.Generations == nil || len(o.Generations) != 0 {
-				return admission.GuardedDirInventoryHost{}, dirinventory.ErrIncomplete
+		if _, exists := hostInventory[host]; !exists {
+			invMux := http.NewServeMux()
+			invServer, invClient, _ := testsupport.NativeTLS(t, invMux)
+			reader, err := dirinventory.NewClient(dirinventory.ClientConfig{Host: host, HostIdentitySHA256: sc.HostIdentitySHA256, Endpoint: invServer.URL, ServerSPKI: stockFixtureDigest(invServer.Certificate().RawSubjectPublicKeyInfo)}, invClient)
+			if err != nil {
+				t.Fatal(err)
 			}
-			return admission.GuardedDirInventoryHost{Host: o.Host, HostIdentitySHA256: o.HostIdentitySHA256, BootID: o.BootID, ObservedAt: o.ObservedAt, Generations: []admission.GuardedDirInventoryGeneration{}}, nil
+			t.Cleanup(reader.Close)
+			invHandler, err := dirinventory.Handler(stockFixtureDigest(invClient.Certificates[0].Certificate[0]), func(context.Context) (dirinventory.Observation, error) {
+				return dirinventory.Observation{Host: host, HostIdentitySHA256: sc.HostIdentitySHA256, BootID: boot, Generations: []dirinventory.Generation{}}, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			invMux.Handle(dirinventory.Path, invHandler)
+			hostInventory[host] = func(ctx context.Context) (admission.GuardedDirInventoryHost, error) {
+				o, err := reader.Inventory(ctx)
+				if err != nil || o.Generations == nil || len(o.Generations) != 0 {
+					return admission.GuardedDirInventoryHost{}, dirinventory.ErrIncomplete
+				}
+				return admission.GuardedDirInventoryHost{Host: o.Host, HostIdentitySHA256: o.HostIdentitySHA256, BootID: o.BootID, ObservedAt: o.ObservedAt, Generations: []admission.GuardedDirInventoryGeneration{}}, nil
+			}
 		}
-		recipes = append(recipes, BrokerProfileRecipe{ID: host, TrustIdentity: priv(host + "trust"), Transport: transport,
-			Request:      admission.BrokerPoolProfileRequest{SourceIdentity: ownership.SourceIdentity(), Authority: admission.StockProviderAuthority{PoolID: s.pool, Controller: controller, ProviderName: "capacity", ClientFingerprint: priv(host + "provider")}, Execution: admission.ExecutionImage{Controller: controller, Image: "linux", Flavor: "small", Fingerprint: pool.Fingerprint, Arch: "amd64", Type: "container", Profiles: labels}},
+		recipes = append(recipes, BrokerProfileRecipe{ID: key, TrustIdentity: priv(key + "trust"), Transport: transport,
+			Request:      admission.BrokerPoolProfileRequest{SourceIdentity: ownership.SourceIdentity(), Authority: admission.StockProviderAuthority{PoolID: s.pool, Controller: controller, ProviderName: "capacity", ClientFingerprint: priv(key + "provider")}, Execution: admission.ExecutionImage{Controller: controller, Image: "linux", Flavor: "small", Fingerprint: pool.Fingerprint, Arch: "amd64", Type: "container", Profiles: labels}},
 			AllowedSizes: map[string]admission.Resources{"small": resources}, FirstBirth: &BrokerBirthRecipe{Host: dircommission.ReaderConfig{Endpoint: commission.URL, ServerSPKI: spki, Scope: sc}, Policy: native, Trust: observer}})
 	}
 	if err = h.SetBrokerProfileRecipes(recipes); err != nil {
@@ -221,7 +238,7 @@ func activateNewStockFixture(t *testing.T, h *Handler, read, write, ledger, iden
 		}
 		revision := ""
 		for _, c := range view.Recipes {
-			if c.ID == r.ID && c.Host == r.ID && c.Purpose == "prepare_first_birth" && c.Pool == r.Transport.Pool {
+			if c.ID == r.ID && c.Host == r.FirstBirth.Host.Scope.Host && c.Purpose == "prepare_first_birth" && c.Pool == r.Transport.Pool {
 				revision = c.Revision
 			}
 		}
@@ -230,7 +247,7 @@ func activateNewStockFixture(t *testing.T, h *Handler, read, write, ledger, iden
 		}
 		body := fmt.Sprintf(`{"recipe":%q,"recipe_revision":%q,"size_profile":"small","expected_sequence":0,"resources":{"cpu_millis":1000,"ram_mib":1024,"disk_mib":2048,"runners":1}}`, r.ID, revision)
 		if browser != nil {
-			browser.step(t, "birth", r.ID, r.FirstBirth.Host.Scope.RepositoryID, r.Transport.Pool)
+			browser.step(t, "birth", r.FirstBirth.Host.Scope.Host, r.FirstBirth.Host.Scope.RepositoryID, r.Transport.Pool, r.ID)
 			arr, err := h.store.PreparedDirBirthScopes(ctx)
 			if err != nil {
 				t.Fatal(err)
@@ -261,6 +278,16 @@ func activateNewStockFixture(t *testing.T, h *Handler, read, write, ledger, iden
 	if err != nil || len(profiles) != 0 {
 		t.Fatal("preparation minted a physical profile", profiles, err)
 	}
+	if len(spec.BirthScopes) != len(scopes) || len(pins) != len(scopes) {
+		t.Fatal("incomplete commissioning")
+	}
+	seenReceipts := map[string]bool{}
+	for _, receipt := range spec.BirthScopes {
+		if receipt.Scope.GroupID != group || seenReceipts[receipt.ReceiptSHA256] {
+			t.Fatal("unexpected first-birth receipt", receipt.Scope)
+		}
+		seenReceipts[receipt.ReceiptSHA256] = true
+	}
 	if err = h.store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +309,7 @@ func activateNewStockFixture(t *testing.T, h *Handler, read, write, ledger, iden
 	if err != nil {
 		t.Fatal(err)
 	}
-	if activation.RecordSequence <= pins[1].Sequence || len(activation.Spec.BirthScopes) != 2 || len(activation.Spec.Owners) != 0 {
+	if activation.RecordSequence <= pins[1].Sequence || len(activation.Spec.BirthScopes) != len(scopes) || len(activation.Spec.Owners) != 0 {
 		t.Fatal("unexpected activation", activation)
 	}
 	store, err := admission.OpenActiveTier1WriterSQLite(ctx, ledger, identity, spec.WriterAuthorityID)

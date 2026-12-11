@@ -34,9 +34,11 @@ type guardedDisabledPoolObserver interface {
 }
 
 type confirmedStage struct {
-	stage     StagedPool
-	spec      garmapi.DisabledPoolSpec
-	signature string
+	poolRecipeID, hostID string
+	reason               string
+	stage                StagedPool
+	spec                 garmapi.DisabledPoolSpec
+	signature            string
 }
 
 // confirmedStage reads and validates the LIVE bound journal and global stop
@@ -101,7 +103,7 @@ func (m *Manager) confirmedStageRead(ctx context.Context, q registrationOriginRe
 		if err != nil || !bytes.Equal(encoded(stage), recorded) {
 			return ErrJournal
 		}
-		result = confirmedStage{stage: stage, spec: canonical, signature: hash + string(recorded)}
+		result = confirmedStage{stage: stage, spec: canonical, signature: hash + string(recorded), poolRecipeID: intent.PoolRecipeID, hostID: intent.HostID, reason: reason}
 		return nil
 	}
 	err := read()

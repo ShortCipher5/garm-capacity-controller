@@ -35,6 +35,7 @@ type tier2StockSettingsWriter struct {
 }
 
 type tier2StockStageConfiguration struct {
+	PoolRecipeID     string                                    `json:"pool_recipe_id,omitempty"`
 	TargetID         string                                    `json:"target_id"`
 	HostID           string                                    `json:"host_id"`
 	CredentialRef    string                                    `json:"credential_ref"`
@@ -276,8 +277,12 @@ func buildTier2StockStageRuntime(a *adminConfiguration, store *admission.SQLiteS
 		}
 		registrationID = handoff.LinkID()
 	}
+	var stageHost string
+	if c.PoolRecipeID != "" {
+		stageHost = pin.HostID
+	}
 	stager, err := garmmanagement.NewReviewedTier2StockStager(reader, writer, github, garmmanagement.Tier2StockStageScope{
-		OriginRequestID: registrationID, RepositoryID: c.RepositoryID, ForgeEndpoint: c.ForgeEndpoint, Spec: c.Spec, ManualHandoff: handoff,
+		PoolRecipeID: c.PoolRecipeID, HostID: stageHost, OriginRequestID: registrationID, RepositoryID: c.RepositoryID, ForgeEndpoint: c.ForgeEndpoint, Spec: c.Spec, ManualHandoff: handoff,
 	})
 	if err != nil {
 		close()

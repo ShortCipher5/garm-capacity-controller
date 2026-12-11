@@ -4,10 +4,13 @@ package dirphysicalinventory
 
 import (
 	"context"
+	"errors"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeidentity"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -121,5 +124,59 @@ func TestWithdrawnInventoryRequiresSameNativeAndPhysicalOriginal(t *testing.T) {
 		if _, err := withdrawnOriginal(e, h("1"), bad); err == nil {
 			t.Fatal("accepted conflicting native/physical state")
 		}
+	}
+}
+
+// Exercise the actual proc dirfd/pidfd join at the previously failing
+// boundary, with a child that exits after enumeration and before its read.
+func TestInventoryProcessExitDuringRead(t *testing.T) {
+	if os.Getenv("GARM_CENSUS_EXIT_HELPER") == "1" {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		return
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(executable, "-test.run=^TestInventoryProcessExitDuringRead$")
+	child.Env = append(os.Environ(), "GARM_CENSUS_EXIT_HELPER=1")
+	pipe, err := child.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		pipe.Close()
+		if child.ProcessState == nil {
+			_ = child.Process.Kill()
+			_ = child.Wait()
+		}
+	})
+	info, err := inspectOriginalPID(child.Process.Pid, func(base string) error {
+		pipe.Close()
+		if err := child.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		_, err := os.Stat(base + "/status")
+		if err == nil {
+			t.Fatal("proc fd rebound after original exit")
+		}
+		return err
+	})
+	if err != nil || info == nil {
+		t.Fatal("positively exited original held", info, err)
+	}
+	_, err = inspectOriginalPID(os.Getpid(), func(base string) error { _, err := os.Stat(base + "/absent-field"); return err })
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("incomplete read of still-live original was not held: %v", err)
+	}
+	self, err := os.Stat("/proc/self")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sameInspectedPID(info, self) || sameInspectedPID(nil, self) {
+		t.Fatal("unseen or different original accepted")
 	}
 }

@@ -286,3 +286,18 @@ test("repository lifecycle requires the exact repository and current read sessio
   finishBody(details);
   await assert.rejects(old, SessionEnded);
 });
+
+test("sibling pool lifecycle reads and verifies only the selected recipe", async () => {
+  const repo="11111111-2222-4333-8444-555555555555", poolRecipeID="22222222-2222-4333-8444-555555555555";
+  const details={repository_id:repo,policy_revision:2,pools:[],groups:[],unlink_blockers:[],pool_recipes:[{id:"",host:"a"},{id:poolRecipeID,host:"b"}]};
+  let selected="";
+  const session=new ReadSession(url=>{
+    if(url===endpoint) return response();
+    assert.equal(url,`/admin/api/v1/garm/repository-lifecycle/${repo}?pool_recipe_id=${poolRecipeID}`);
+    return {ok:true,status:200,json:async()=>({...details,stock_handoff:{pool_recipe_id:selected}})};
+  });
+  await session.connect(token);
+  await assert.rejects(session.repositoryLifecycle(repo,{poolRecipeID}), /identity or policy/);
+  selected=poolRecipeID;
+  assert.equal((await session.repositoryLifecycle(repo,{poolRecipeID})).stock_handoff.pool_recipe_id,poolRecipeID);
+});

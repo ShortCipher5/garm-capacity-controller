@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -21,6 +22,7 @@ import (
 	"syscall"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirinventory"
+	"golang.org/x/sys/unix"
 )
 
 var held = dirinventory.ErrIncomplete
@@ -104,6 +106,78 @@ func DiscoverServices(ctx context.Context) ([]ProcessPolicy, error) {
 	return result, CheckServices(result)
 }
 func scanHostProcesses(ctx context.Context, slices []string, allowed, candidate map[[2]string]string) (map[int]process, error) {
+
+	for attempt := 0; attempt < 3; attempt++ {
+		sampled := maps.Clone(candidate)
+		out, err := scanOriginalProcesses(ctx, slices, allowed, sampled)
+		if errors.Is(err, errProcessSetChanged) {
+			continue
+		}
+		if err == nil && candidate != nil {
+			maps.Copy(candidate, sampled)
+		}
+		return out, err
+	}
+	return nil, held
+}
+
+var errProcessSetChanged = errors.New("process set changed during inventory")
+
+func sameInspectedPID(seen, current os.FileInfo) bool {
+	return seen != nil && current != nil && os.SameFile(seen, current)
+}
+
+// The proc directory and pidfd together bind the pathname reads and the
+// positive exit check to the same kernel task. Only that task's exit can
+// excuse an incomplete read. A permission error on a live task holds.
+func inspectOriginalPID(id int, inspect func(string) error) (os.FileInfo, error) {
+	path := filepath.Join("/proc", strconv.Itoa(id))
+	dir, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	info, err := dir.Stat()
+	if err != nil {
+		return nil, err
+	}
+	fd, err := unix.PidfdOpen(id, 0)
+	if errors.Is(err, unix.ESRCH) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(fd)
+	current, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !sameInspectedPID(info, current) {
+		return nil, errProcessSetChanged
+	}
+	err = inspect(fmt.Sprintf("/proc/self/fd/%d", dir.Fd()))
+	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	_, pollErr := unix.Poll(fds, 0)
+	if pollErr != nil {
+		return nil, pollErr
+	}
+	if fds[0].Revents&unix.POLLIN != 0 {
+		return info, nil
+	}
+	if fds[0].Revents != 0 {
+		return nil, held
+	}
+	return info, err
+}
+
+func scanOriginalProcesses(ctx context.Context, slices []string, allowed, candidate map[[2]string]string) (map[int]process, error) {
 	entries, e := items("/proc", 32768)
 	if e != nil {
 		return nil, e
@@ -113,6 +187,7 @@ func scanHostProcesses(ctx context.Context, slices []string, allowed, candidate 
 		return nil, e
 	}
 	out := map[int]process{}
+	inspected := map[int]os.FileInfo{}
 	cached := map[[2]uint64]string{}
 	for _, d := range entries {
 		id, e := strconv.Atoi(d.Name())
@@ -122,118 +197,37 @@ func scanHostProcesses(ctx context.Context, slices []string, allowed, candidate 
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		base := filepath.Join("/proc", d.Name())
-		status, e := bounded(base+"/status", 1<<16)
-		if e != nil {
-			return nil, e
+		// A dirfd pins the kernel proc inode even if its numeric PID is reused.
+		info, err := inspectOriginalPID(id, func(base string) error {
+			return inspectProcess(base, id, slices, allowed, candidate, cached, out)
+		})
+		if err != nil {
+			return nil, err
 		}
-		if fieldLine(status, "Kthread") == "1" {
+		if info != nil {
+			inspected[id] = info
+		}
+	}
+	// Detect new and replacement PIDs after the walk. A disappearing entry
+	// cannot excuse a live, uninspected replacement at the closing sample.
+	current, e := items("/proc", 32768)
+	if e != nil {
+		return nil, e
+	}
+	for _, d := range current {
+		id, err := strconv.Atoi(d.Name())
+		if err != nil || id <= 0 {
 			continue
 		}
-		if fieldLine(status, "Kthread") != "0" {
-			return nil, held
-		}
-		cg, e := bounded(base+"/cgroup", 4096)
-		if e != nil {
-			return nil, e
-		}
-		s := strings.TrimSuffix(string(cg), "\n")
-		if !strings.HasPrefix(s, "0::/") || strings.Count(s, "\n") != 0 {
-			return nil, held
-		}
-		group := strings.TrimPrefix(s, "0::")
-		if filepath.Clean(group) != group {
-			return nil, held
-		}
-		ns, e := os.Readlink(base + "/ns/pid")
-		if e != nil {
-			return nil, e
-		}
-		path, e := os.Readlink(base + "/exe")
-		if e != nil {
-			return nil, e
-		}
-		stat, e := bounded(base+"/stat", 8192)
-		if e != nil {
-			return nil, e
-		}
-		idx := bytes.LastIndexByte(stat, ')')
-		if idx < 1 {
-			return nil, held
-		}
-		fields := strings.Fields(string(stat[idx+1:]))
-		if len(fields) < 20 {
-			return nil, held
-		}
-		uids := strings.Fields(fieldLine(status, "Uid"))
-		if len(uids) != 4 {
-			return nil, held
-		}
-		uid, e := strconv.ParseUint(uids[1], 10, 32)
-		if e != nil {
-			return nil, held
-		}
-
-		managed := false
-		for _, slice := range slices {
-			if inGroup(group, slice) {
-				managed = true
-				break
-			}
-		}
-		if e := noVirtualMachineFD(base + "/fd"); e != nil {
-			return nil, e
-		}
-		if managed {
-			out[id] = process{id, uint32(uid), group, path, ns, fields[19]}
+		fi, err := os.Stat(filepath.Join("/proc", d.Name()))
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		// The host's initial PID namespace and any site-enrolled isolated
-		// service use the same positive executable+unit binding. General
-		// container/VM managers cannot be allowlisted as outside services.
-		exe := strings.ToLower(filepath.Base(path))
-		if strings.Contains(exe, "incusd") || strings.Contains(exe, "qemu") || strings.HasPrefix(exe, "lxc-") || strings.Contains(exe, "libvirt") || strings.Contains(exe, "firecracker") || strings.Contains(exe, "cloud-hypervisor") {
-			return nil, held
+		if err != nil {
+			return nil, err
 		}
-		k := [2]string{group, path}
-		want, ok := allowed[k]
-		if candidate == nil && !ok {
-			return nil, fmt.Errorf("%w: unreviewed service %s executable %s", held, group, path)
-		}
-		fd, e := os.Open(base + "/exe")
-		if e != nil {
-			return nil, e
-		}
-		fi, e := fd.Stat()
-		if e != nil {
-			fd.Close()
-			return nil, e
-		}
-		st, ok := fi.Sys().(*syscall.Stat_t)
-		if !ok || st.Uid != 0 || !fi.Mode().IsRegular() || fi.Mode().Perm()&0022 != 0 || fi.Size() <= 0 || fi.Size() > 256<<20 {
-			fd.Close()
-			return nil, held
-		}
-		key := [2]uint64{uint64(st.Dev), st.Ino}
-		got, ok := cached[key]
-		if !ok {
-			h := sha256.New()
-			n, e := io.CopyN(h, fd, fi.Size())
-			if e != nil || n != fi.Size() {
-				fd.Close()
-				return nil, held
-			}
-			got = hex.EncodeToString(h.Sum(nil))
-			cached[key] = got
-		}
-		fd.Close()
-		if candidate != nil {
-			if old, ok := candidate[k]; ok && old != got {
-				return nil, held
-			}
-			candidate[k] = got
-		} else if got != want {
-			return nil, held
+		if !sameInspectedPID(inspected[id], fi) {
+			return nil, errProcessSetChanged
 		}
 	}
 	self, e := os.Readlink("/proc/self/ns/pid")
@@ -243,6 +237,122 @@ func scanHostProcesses(ctx context.Context, slices []string, allowed, candidate 
 		return nil, held
 	}
 	return out, nil
+}
+
+func inspectProcess(base string, id int, slices []string, allowed, candidate map[[2]string]string, cached map[[2]uint64]string, out map[int]process) error {
+	status, e := bounded(base+"/status", 1<<16)
+	if e != nil {
+		return e
+	}
+	if fieldLine(status, "Kthread") == "1" {
+		return nil
+	}
+	if fieldLine(status, "Kthread") != "0" {
+		return held
+	}
+	cg, e := bounded(base+"/cgroup", 4096)
+	if e != nil {
+		return e
+	}
+	s := strings.TrimSuffix(string(cg), "\n")
+	if !strings.HasPrefix(s, "0::/") || strings.Count(s, "\n") != 0 {
+		return held
+	}
+	group := strings.TrimPrefix(s, "0::")
+	if filepath.Clean(group) != group {
+		return held
+	}
+	ns, e := os.Readlink(base + "/ns/pid")
+	if e != nil {
+		return e
+	}
+	path, e := os.Readlink(base + "/exe")
+	if e != nil {
+		return e
+	}
+	stat, e := bounded(base+"/stat", 8192)
+	if e != nil {
+		return e
+	}
+	idx := bytes.LastIndexByte(stat, ')')
+	if idx < 1 {
+		return held
+	}
+	fields := strings.Fields(string(stat[idx+1:]))
+	if len(fields) < 20 {
+		return held
+	}
+	uids := strings.Fields(fieldLine(status, "Uid"))
+	if len(uids) != 4 {
+		return held
+	}
+	uid, e := strconv.ParseUint(uids[1], 10, 32)
+	if e != nil {
+		return held
+	}
+
+	managed := false
+	for _, slice := range slices {
+		if inGroup(group, slice) {
+			managed = true
+			break
+		}
+	}
+	if e := noVirtualMachineFD(base + "/fd"); e != nil {
+		return e
+	}
+	if managed {
+		out[id] = process{id, uint32(uid), group, path, ns, fields[19]}
+		return nil
+	}
+	// The host's initial PID namespace and any site-enrolled isolated
+	// service use the same positive executable+unit binding. General
+	// container/VM managers cannot be allowlisted as outside services.
+	exe := strings.ToLower(filepath.Base(path))
+	if strings.Contains(exe, "incusd") || strings.Contains(exe, "qemu") || strings.HasPrefix(exe, "lxc-") || strings.Contains(exe, "libvirt") || strings.Contains(exe, "firecracker") || strings.Contains(exe, "cloud-hypervisor") {
+		return held
+	}
+	k := [2]string{group, path}
+	want, ok := allowed[k]
+	if candidate == nil && !ok {
+		return fmt.Errorf("%w: unreviewed service %s executable %s", held, group, path)
+	}
+	fd, e := os.Open(base + "/exe")
+	if e != nil {
+		return e
+	}
+	fi, e := fd.Stat()
+	if e != nil {
+		fd.Close()
+		return e
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != 0 || !fi.Mode().IsRegular() || fi.Mode().Perm()&0022 != 0 || fi.Size() <= 0 || fi.Size() > 256<<20 {
+		fd.Close()
+		return held
+	}
+	key := [2]uint64{uint64(st.Dev), st.Ino}
+	got, ok := cached[key]
+	if !ok {
+		h := sha256.New()
+		n, e := io.CopyN(h, fd, fi.Size())
+		if e != nil || n != fi.Size() {
+			fd.Close()
+			return held
+		}
+		got = hex.EncodeToString(h.Sum(nil))
+		cached[key] = got
+	}
+	fd.Close()
+	if candidate != nil {
+		if old, ok := candidate[k]; ok && old != got {
+			return held
+		}
+		candidate[k] = got
+	} else if got != want {
+		return held
+	}
+	return nil
 }
 
 func noVirtualMachineFD(path string) error {

@@ -576,11 +576,11 @@ export class ReadSession {
       throw error;
     }
   }
-  async repositoryLifecycle(repositoryID, { signal } = {}) {
+  async repositoryLifecycle(repositoryID, { signal, poolRecipeID } = {}) {
     if (!this.#token || signal?.aborted) throw new SessionEnded();
     const generation = this.#generation;
     try {
-      const view = await fetchRepositoryLifecycle(this.#token, repositoryID, { signal, fetcher: this.fetcher });
+      const view = await fetchRepositoryLifecycle(this.#token, repositoryID, { signal, poolRecipeID, fetcher: this.fetcher });
       if (generation !== this.#generation || signal?.aborted) throw new SessionEnded();
       if (view?.repository_id !== repositoryID || !Number.isSafeInteger(view.policy_revision) ||
           !Array.isArray(view.unlink_blockers)) {

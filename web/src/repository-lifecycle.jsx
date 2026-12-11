@@ -22,14 +22,14 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
   const canWrite = current?.management_enabled===true;
   const canChangeClaims = canWrite || !!fleetGeneration;
 
-  async function inspect(id = repoID) {
+  async function inspect(id = repoID,poolRecipeID = "") {
     if (!id || typeof readLifecycle !== "function") return;
     setBusy(true);
     setMessage("");
     setConfirmAction(null);
     setView(null);
     try {
-      const next = await readLifecycle(id);
+      const next = await readLifecycle(id,{poolRecipeID});
       if (next?.repository_id!==id) throw new Error("Unexpected repository lifecycle response.");
       setView(next);
     } catch (err) {
@@ -53,7 +53,8 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
     setMessage("");
     const controller = new AbortController();
     const deadline = setTimeout(()=>controller.abort(),15000);
-    const options = {signal:controller.signal};
+    const poolRecipeID=view.stock_handoff?.pool_recipe_id;
+    const options = {signal:controller.signal,poolRecipeID};
     try {
       if (fleetGeneration && ["pause","resume"].includes(confirmAction)) {
         const operationId = newFleetOperationID();
@@ -75,15 +76,15 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
         setMessage("Repository unlinked from controller policy. Audit history preserved; GARM registration and GitHub repository were not touched.");
       } else if (confirmAction === "withdraw-stage") {
         await unlinkRepository(token, {revision:view.policy_revision,repository_id:view.repository_id,reason:trimmed,
-          dormant_revision:view.stock_handoff.dormant_revision},options);
+          dormant_revision:view.stock_handoff.dormant_revision,...(poolRecipeID ? {pool_id:view.stock_handoff.pool_id,pool_recipe_id:poolRecipeID}: {})},options);
         setMessage("Inactive pool link withdrawn. Native GARM registration remains available for manual removal.");
       } else if (confirmAction === "stage-link") {
         await applyStockRepositoryLifecycle(token,"link-policy",{revision:view.policy_revision,repository_id:view.repository_id,
-          pool_id:view.stock_handoff.pool_id,host_id:view.stock_handoff.host_id,reason:trimmed,stage_only:true},options);
+          pool_id:view.stock_handoff.pool_id,host_id:view.stock_handoff.host_id,pool_recipe_id:poolRecipeID,reason:trimmed,stage_only:true},options);
         setMessage("The disabled pool and host are linked as inactive intent.");
       } else if (confirmAction === "prepare-route") {
         await applyStockRepositoryLifecycle(token,"link-policy",{revision:view.policy_revision,repository_id:view.repository_id,
-          pool_id:view.stock_handoff.pool_id,host_id:view.stock_handoff.host_id,reason:trimmed,dormant_revision:view.stock_handoff.dormant_revision,
+          pool_id:view.stock_handoff.pool_id,host_id:view.stock_handoff.host_id,pool_recipe_id:poolRecipeID,reason:trimmed,dormant_revision:view.stock_handoff.dormant_revision,
           new_route_review_sha256:view.stock_handoff.new_route.review_sha256},options);
         setMessage("Pool registered with zero runner limits. Separate writer activation requires its preparation receipt.");
       } else if (confirmAction === "link-policy") {
@@ -140,6 +141,11 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
 
       {current && (
         <div className="repository-lifecycle-details">
+          {view.pool_recipes?.length>1 && <label>Commissioned pool on server
+            <select disabled={busy} value={view.stock_handoff?.pool_recipe_id || ""} onChange={event=>inspect(repoID,event.target.value)}>
+              {view.pool_recipes.map(r=><option key={r.id} value={r.id}>{r.host}</option>)}
+            </select>
+          </label>}
           <dl>
             <dt>Repository UUID</dt><dd><code>{view.repository_id}</code></dd>
             <dt>Upstream GARM settings</dt><dd>{view.upstream_owner ? <><code>{view.upstream_owner}/{view.upstream_name}</code> ({view.upstream_enabled_pool_count} enabled pool(s))</> : "Unavailable for this registration"}</dd>
@@ -154,7 +160,7 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
               view.stock_handoff.status==="linked_verified_native_registration" ? "The manual link and native registration are verified." :
               "Current native registration is unverified. Review the handoff in Add Server."}
           </p>}
-          {view.stock_handoff?.pool_id && !view.in_broker_policy && <p>{view.stock_handoff.dormant_revision ? "Recorded inactive pool" : "Verified disabled pool"} <code>{view.stock_handoff.pool_id}</code> using {view.stock_handoff.provider}.
+          {view.stock_handoff?.pool_id && !view.pools.includes(view.stock_handoff.pool_id) && !view.stock_handoff.prepared_route && <p>{view.stock_handoff.dormant_revision ? "Recorded inactive pool" : "Verified disabled pool"} <code>{view.stock_handoff.pool_id}</code> using {view.stock_handoff.provider}.
             {view.stock_handoff.host_id && <> Assigned host <code>{view.stock_handoff.host_id}</code>.</>}
             {!view.stock_handoff.policy_link_ready && <> Capacity policy requires a reviewed ledger assignment and immutable runner-size mapping.</>}
           </p>}
@@ -164,7 +170,7 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
           {canWrite && view.stock_handoff?.dormant_revision > 0 && (
             <button type="button" className="quiet" disabled={busy} onClick={()=>setConfirmAction("withdraw-stage")}>Withdraw inactive pool link</button>
           )}
-          {canWrite && view.stock_handoff?.new_route && !view.in_broker_policy && <button type="button" disabled={busy} onClick={()=>setConfirmAction("prepare-route")}>Prepare new pool for writer activation</button>}
+          {canWrite && view.stock_handoff?.new_route && <button type="button" disabled={busy} onClick={()=>setConfirmAction("prepare-route")}>Prepare new pool for writer activation</button>}
           {view.stock_handoff?.prepared_route && <p>Writer activation receipt {view.stock_handoff.prepared_route.sequence} for pool <code>{view.stock_handoff.prepared_route.pool_id}</code>. Keep this native GARM pool disabled until the active writer authorizes first-generation capacity.</p>}
           {canWrite && view.stock_handoff?.policy_link_ready && !view.in_broker_policy && (
             <button type="button" className="quiet" disabled={busy} onClick={()=>setConfirmAction("link-policy")}>Link verified pool to capacity policy</button>
@@ -203,7 +209,7 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
               </button>
             ) : <>
               <p>Stock GARM v0.2.2 manual administration required. After pausing and draining, unlink in the controller and remove the exact registration in native GARM. Native GARM requires removal of its pools and scalesets before unregistering.</p>
-              {canWrite && view.stock_handoff && !view.in_broker_policy && !view.stock_handoff.dormant_revision && <button type="button" disabled={busy}
+              {canWrite && view.stock_handoff && !view.stock_handoff.pool_recipe_id && !view.in_broker_policy && !view.stock_handoff.dormant_revision && <button type="button" disabled={busy}
                 onClick={()=>setConfirmAction("verify-removal")}>Verify native GARM removal</button>}
             </>}
           </div>}
@@ -223,6 +229,7 @@ export function RepositoryLifecyclePanel({ repositories = [], readLifecycle, ini
                     : confirmAction === "link-policy" ? "Confirm verified policy link with zero caps"
                     : "Confirm upstream GARM registration removal (GitHub repository untouched)"}
               </h4>
+              {["stage-link","withdraw-stage"].includes(confirmAction) && <p>Host <code>{view.stock_handoff.host_id}</code> · pool <code>{view.stock_handoff.pool_id}</code> · repository <code>{view.repository_id}</code>.</p>}
               {confirmAction==="prepare-route" && <div>
                 <p>Host <code>{view.stock_handoff.host_id}</code> · pool <code>{view.stock_handoff.pool_id}</code> · stock template {view.stock_handoff.new_route.template_id}.</p>
                 <p>Original stage <code>{view.stock_handoff.new_route.stage_id}</code> · registration <code>{view.stock_handoff.new_route.registration_id}</code>.</p>

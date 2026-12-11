@@ -73,7 +73,7 @@ func (h *Handler) serveStockRepositoryHandoff(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if len(h.stockScopes) > 0 {
-		c = h.stockScopes[in.RepositoryID].handoff
+		c = h.stockScopeForTarget(in.RepositoryID, in.Target).handoff
 	}
 	if c == nil || in.Target != c.target {
 		tier2LinkError(w, 404, "unavailable")

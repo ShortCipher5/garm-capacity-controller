@@ -37,6 +37,7 @@ func (h *Handler) SetRepositoryRemovalBackend(backend RepositoryRemovalBackend) 
 // with explicit capability boundaries for controller unlink vs upstream GARM
 // registration removal.
 type repositoryPolicyRequest struct {
+	PoolRecipeID         string `json:"pool_recipe_id,omitempty"`
 	NewRouteReviewSHA256 string `json:"new_route_review_sha256,omitempty"`
 	Revision             int64  `json:"revision"`
 	DormantRevision      int64  `json:"dormant_revision,omitempty"`
@@ -48,6 +49,7 @@ type repositoryPolicyRequest struct {
 }
 
 type RepositoryLifecycleView struct {
+	PoolRecipes []stockPoolRecipeChoice `json:"pool_recipes,omitempty"`
 	admission.RepositoryLifecycleSummary
 	UpstreamGarmFound             bool                          `json:"upstream_garm_found"`
 	UpstreamOwner                 string                        `json:"upstream_owner,omitempty"`
@@ -84,6 +86,11 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 		repoID := strings.TrimPrefix(r.URL.Path, "/admin/api/v1/garm/repository-lifecycle/")
 		if repoID == "" || strings.Contains(repoID, "/") {
 			fail(http.StatusBadRequest, "invalid repository identifier")
+			return
+		}
+		recipe := r.URL.Query().Get("pool_recipe_id")
+		if r.URL.RawQuery != "" && (r.URL.RawQuery != "pool_recipe_id="+recipe || !admission.ValidOnboardingRequestID(recipe) || h.matchStockPoolRecipe(repoID, recipe) == nil) {
+			fail(http.StatusBadRequest, "unknown commissioned pool recipe")
 			return
 		}
 		summary, err := h.store.ReadRepositoryLifecycle(r.Context(), repoID)
@@ -133,7 +140,8 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		view.StockHandoff = h.stockRepositoryLifecycle(ctx, summary)
+		view.PoolRecipes = h.stockPoolRecipeChoices(repoID)
+		view.StockHandoff = h.stockRepositoryLifecycle(ctx, summary, recipe)
 		_ = json.NewEncoder(w).Encode(view)
 		return
 	}
@@ -271,6 +279,8 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 
 	case "/admin/api/v1/garm/repository-unlink":
 		var req struct {
+			PoolRecipeID    string `json:"pool_recipe_id,omitempty"`
+			PoolID          string `json:"pool_id,omitempty"`
 			Revision        int64  `json:"revision"`
 			DormantRevision int64  `json:"dormant_revision,omitempty"`
 			RepositoryID    string `json:"repository_id"`
@@ -282,7 +292,12 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 			fail(http.StatusBadRequest, "invalid repository unlink request")
 			return
 		}
-		if c := h.matchStockRepository(req.RepositoryID); c != nil {
+		c := h.matchStockPoolRecipe(req.RepositoryID, req.PoolRecipeID)
+		if (req.PoolRecipeID != "" && (c == nil || req.DormantRevision <= 0 || !admission.ValidOnboardingRequestID(req.PoolID))) || (req.PoolRecipeID == "" && req.PoolID != "") {
+			fail(http.StatusBadRequest, "invalid dormant pool selection")
+			return
+		}
+		if c != nil {
 			if !c.mu.TryLock() {
 				fail(http.StatusConflict, "repository lifecycle operation in progress")
 				return
@@ -290,12 +305,22 @@ func (h *Handler) serveRepositoryLifecycle(w http.ResponseWriter, r *http.Reques
 			defer c.mu.Unlock()
 		}
 		if req.DormantRevision != 0 {
-			if err := h.store.WithdrawStockRepositoryDormantLink(r.Context(), req.RepositoryID, req.DormantRevision, req.Reason); err != nil {
+			var err error
+			if req.PoolRecipeID == "" {
+				err = h.store.WithdrawStockRepositoryDormantLink(r.Context(), req.RepositoryID, req.DormantRevision, req.Reason)
+			} else {
+				err = h.store.WithdrawStockPoolDormantLink(r.Context(), req.RepositoryID, req.PoolID, req.PoolRecipeID, req.DormantRevision, req.Reason)
+			}
+			if err != nil {
 				code, message := repositoryPolicyError(err)
 				fail(code, message)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"unlinked": true, "repository_id": req.RepositoryID, "dormant_revision": req.DormantRevision})
+			receipt := map[string]any{"unlinked": true, "repository_id": req.RepositoryID, "dormant_revision": req.DormantRevision}
+			if req.PoolRecipeID != "" {
+				receipt["pool_id"], receipt["pool_recipe_id"] = req.PoolID, req.PoolRecipeID
+			}
+			_ = json.NewEncoder(w).Encode(receipt)
 			return
 		}
 		nextRev, err := h.store.UnlinkRepository(r.Context(), req.Revision, req.RepositoryID, req.Reason)

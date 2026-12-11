@@ -153,9 +153,11 @@ export async function resolveGarmPending(token, requestID, { signal, fetcher = g
 
 const repoUUIDRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-export async function fetchRepositoryLifecycle(token, repositoryID, { signal, fetcher = globalThis.fetch } = {}) {
+export async function fetchRepositoryLifecycle(token, repositoryID, { signal, poolRecipeID = "", fetcher = globalThis.fetch } = {}) {
   if (!repoUUIDRe.test(repositoryID)) throw new Error("Invalid repository UUID.");
-  const response = await fetcher.call(globalThis, `/admin/api/v1/garm/repository-lifecycle/${repositoryID}`, {
+  if (poolRecipeID && !repoUUIDRe.test(poolRecipeID)) throw new Error("Invalid pool recipe.");
+  const query = poolRecipeID ? "?pool_recipe_id="+poolRecipeID : "";
+  const response = await fetcher.call(globalThis, `/admin/api/v1/garm/repository-lifecycle/${repositoryID}${query}`, {
     method: "GET",
     headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
     credentials: "omit",
@@ -166,7 +168,9 @@ export async function fetchRepositoryLifecycle(token, repositoryID, { signal, fe
   if (response.status === 401) throw new Error("Read token rejected.");
   if (!response.ok) throw new Error("Repository lifecycle details are unavailable.");
   const view = await response.json();
-  if (view?.repository_id !== repositoryID || !Number.isSafeInteger(view.policy_revision) ||
+  if ((view?.stock_handoff?.pool_recipe_id || "")!==poolRecipeID || (view?.pool_recipes!==undefined &&
+      (!Array.isArray(view.pool_recipes) || view.pool_recipes.length>32 || view.pool_recipes.some(r=>!r || (r.id!=="" && !repoUUIDRe.test(r.id)) || typeof r.host!=="string" || !r.host))) ||
+      view?.repository_id !== repositoryID || !Number.isSafeInteger(view.policy_revision) ||
       !Array.isArray(view.pools) || !Array.isArray(view.groups) || !Array.isArray(view.unlink_blockers)) {
     throw new Error("Repository lifecycle identity or policy details could not be verified.");
   }
@@ -203,12 +207,12 @@ async function changeRepositoryClaims(action, token, { revision, repository_id, 
   return receipt;
 }
 
-export async function unlinkRepository(token, { revision, repository_id, reason, dormant_revision }, { signal, fetcher = globalThis.fetch } = {}) {
+export async function unlinkRepository(token, { revision, repository_id, reason, dormant_revision,pool_id,pool_recipe_id }, { signal, fetcher = globalThis.fetch } = {}) {
   if (!/^[0-9a-f]{64}$/.test(token)) throw new Error("Enter the separate 64-character management token.");
   const response = await fetcher.call(globalThis, "/admin/api/v1/garm/repository-unlink", {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify({ revision, repository_id, reason, dormant_revision }),
+    body: JSON.stringify({ revision, repository_id, reason, dormant_revision,pool_id,pool_recipe_id }),
     credentials: "omit",
     cache: "no-store",
     redirect: "error",
@@ -219,7 +223,7 @@ export async function unlinkRepository(token, { revision, repository_id, reason,
   if (response.status === 422) throw new Error("Repository unlink blocked: pause claims and clear active charges, live inventory, and server group links first.");
   if (!response.ok) throw new Error("Repository unlink failed.");
   const view = await response.json();
-  if (dormant_revision && (view?.unlinked !== true || view.repository_id !== repository_id || view.dormant_revision !== dormant_revision)) {
+  if (dormant_revision && (view?.unlinked !== true || view.repository_id !== repository_id || view.dormant_revision !== dormant_revision || (pool_recipe_id && (view.pool_recipe_id!==pool_recipe_id || view.pool_id!==pool_id)))) {
     throw new Error("The inactive link withdrawal could not be verified. Refresh status.");
   }
   if (!dormant_revision && (view?.unlinked !== true || view.repository_id !== repository_id ||
