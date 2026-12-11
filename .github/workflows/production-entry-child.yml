@@ -1,0 +1,82 @@
+name: production-entry-child
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'Exact immutable candidate commit SHA (64 lowercase hex) to verify'
+        required: true
+        type: string
+permissions:
+  contents: read
+  statuses: write
+jobs:
+  # Trusted, exact-SHA dispatch ONLY — never triggered by PR code, so no
+  # untrusted code reaches the privileged disposable runner. CJ's operator
+  # steps: register the isolated Debian 13 full VM (pinned 6.12.x kernel,
+  # ext4) with labels [self-hosted, disposable, debian13, linux-6.12]; merge
+  # this workflow to the default branch; dispatch it with the candidate SHA.
+  # Wrong kernel, missing/skipped/failed child, a SHA mismatch, or a commit
+  # outside this repository fails the job and posts a failure commit status
+  # bound to the exact SHA.
+  disposable-vm:
+    runs-on: [self-hosted, disposable, debian13, linux-6.12]
+    timeout-minutes: 12
+    env:
+      EXPECTED_SHA: ${{ inputs.sha }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Validate the candidate SHA as data
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$EXPECTED_SHA" | grep -qE '^[0-9a-f]{64}$'; then
+            echo "REFUSED: sha must be the full 64-char lowercase hex commit id" >&2
+            exit 1
+          fi
+          resolved="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${EXPECTED_SHA}" --jq .sha)"
+          if [ "$resolved" != "$EXPECTED_SHA" ]; then
+            echo "REFUSED: commit ${EXPECTED_SHA} is not an immutable commit of ${GITHUB_REPOSITORY}" >&2
+            exit 1
+          fi
+          echo "validated candidate sha: $EXPECTED_SHA"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.sha }}
+      - name: Prove the checkout matches the candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          echo "checkout HEAD: $actual"
+          echo "candidate sha: $EXPECTED_SHA"
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "REFUSED: checked out HEAD does not match the validated candidate SHA" >&2
+            exit 1
+          fi
+      - name: Record and verify the guest environment
+        run: |
+          set -euo pipefail
+          echo "uname: $(uname -sr)"
+          echo "filesystem: $(stat -f -c %T "$PWD")"
+          uname -sr | grep -q ' 6\.12\.' || { echo "REFUSED: kernel is not 6.12.x" >&2; exit 1; }
+          [ "$(stat -f -c %T "$PWD")" = "ext2/ext3" ] || { echo "REFUSED: working tree is not ext4" >&2; exit 1; }
+          [ "$(id -u)" = "0" ] || { echo "REFUSED: not root" >&2; exit 1; }
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - name: Run the exact production allocation entry child
+        run: ./deploy/guarded-dir/verify_production_entry_child.sh
+      - name: Publish the gate status bound to the candidate SHA
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ job.status }}" = "success" ]; then state=success; else state=failure; fi
+          gh api "repos/${GITHUB_REPOSITORY}/statuses/${EXPECTED_SHA}" \
+            -f state="$state" \
+            -f context="production-entry-child/vm" \
+            -f description="exact production allocation entry child on Debian 13 / 6.12.x / ext4" \
+            -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          echo "published ${state} status for ${EXPECTED_SHA}"
