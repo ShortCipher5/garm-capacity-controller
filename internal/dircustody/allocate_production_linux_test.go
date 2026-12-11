@@ -167,6 +167,16 @@ with open(target, "r+b") as f:
 // reserved, records an explicit hold, and that a second call resumes the same
 // operation from the durable backing record instead of re-creating it.
 func TestAllocateStorageProductionEntryFreshAndResume(t *testing.T) {
+	// The body runs as a subtest so environment skips (non-root or non-ext4
+	// hosts) roll up to a parent pass exactly like the other pinned
+	// allocation recovery fixtures; on root + ext4 hosts the subtest drives
+	// the real production entry end to end.
+	t.Run("fresh_and_resume", func(t *testing.T) {
+		entryTestBody(t)
+	})
+}
+
+func entryTestBody(t *testing.T) {
 	root := allocTempRoot(t)
 	// Prefer a superblock-stamping fake mkfs so the resume leg re-verifies
 	// positively; without python3 the resume leg asserts the fail-closed
