@@ -95,7 +95,7 @@ func TestFirstBirthWriterChecksActualParentWorkflowAndReplays(t *testing.T) {
 	x.SetQueuedRunMetadata(0, 91, other.Numeric, other.Workflow)
 	x.Restart()
 	replayed, err := h.Client.ReserveDirLane(ctx, req)
-	if err != nil || !replayed.Replayed || replayed.Reservation != first.Reservation || replayed.Sequence != first.Sequence {
+	if err != nil || !replayed.Replayed || replayed.Reservation != first.Reservation || replayed.AuditSequence != first.AuditSequence {
 		t.Fatalf("lost original receipt after workflow change %+v %v", replayed, err)
 	}
 }

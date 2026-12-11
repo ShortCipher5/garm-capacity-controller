@@ -90,7 +90,7 @@ func runInventory(ctx context.Context, mode, path string) error {
 			return err
 		}
 		scope := firstScope(c)
-		if !scope.Valid() || scope.Host != onboard.Host || scope.OnboardingSHA256 != onboard.Digest() {
+		if onboard.HostMode != dircustody.HostModeDedicated || !scope.Valid() || scope.Host != onboard.Host || scope.OnboardingSHA256 != onboard.Digest() {
 			return dirinventory.ErrIncomplete
 		}
 		public, err := securefiles.Read(c.Commissioning.TLS.Certificate, 1<<18)

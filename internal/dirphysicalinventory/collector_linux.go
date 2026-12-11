@@ -5,7 +5,6 @@ package dirphysicalinventory
 import (
 	"context"
 	"crypto/ed25519"
-
 	"fmt"
 	"maps"
 	"os"
@@ -17,7 +16,6 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dirinventory"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativeapi"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/nativecapsule"
-
 	"github.com/ShortCipher5/garm-capacity-controller/internal/remotedisktelemetry"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/writeranchor"
 )

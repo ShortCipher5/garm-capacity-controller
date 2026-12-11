@@ -245,6 +245,10 @@ func (r *renderer) renderLaneGenerationServices() {
 			writeGenerationDoc(filepath.Join(r.out, "lane-provisioner.json"), lane)
 		}
 
+		originalRollout := writer["guarded_dir_rollout"].(map[string]any)["admitted_hosts"].(map[string]any)[a.Host].(map[string]any)
+		originalRollout["host_mode"] = dircustody.HostModeDedicated
+		originalRollout["onboarding_config_sha256"] = birth["onboarding_sha256"]
+
 		commissionCA := issueCA("birth-commission-" + name)
 		commissionServer := issueLeaf(commissionCA, "commission-"+name, true)
 		observer := issueLeaf(commissionCA, "commission-observer-"+name, false)

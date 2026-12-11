@@ -56,6 +56,16 @@ class UnattendedConfiguration(unittest.TestCase):
                 self.assertEqual(len({(r["physical_host"], r["repository_id"]) for r in routes}), 4)
                 self.assertEqual(len({r["physical_host"] for r in routes}), 2)
                 self.assertEqual(len({r["repository_id"] for r in routes}), 2)
+            self.assertEqual(len(w["guarded_dir_inventory"]), 2)
+            for name, reader in w["guarded_dir_inventory"].items():
+                material = rendered / "hosts" / name / "roles" / "inventory" / "inventory-lanes.json"
+                invoke(bins / "capacity-dir-lane-birth", "inventory-check", material)
+                physical = json.loads(material.read_text())
+                self.assertFalse(physical["enable_inventory"])
+                self.assertEqual(physical["host_identity_sha256"], reader["host_identity_sha256"])
+                self.assertEqual(physical["host"], reader["host"])
+                self.assertEqual(len(physical["routes"]), count // 2)
+                self.assertNotEqual(reader["tls"]["key"], physical["server_tls"]["key"])
             fingerprints, devices, states = {}, {}, {}
             for template in w["guarded_dir"]:
                 a = template["route"]["allocation"]

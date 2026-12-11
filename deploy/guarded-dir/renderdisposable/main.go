@@ -968,6 +968,15 @@ func (r *renderer) renderLaneProvisioner() {
 		h := r.hosts[name]
 		a := h.allocation
 		dir := filepath.Join(r.out, "hosts", name)
+		// Unattended inventory accounts for every process and loop device on a
+		// dedicated runner host. The separate pilot retains its coexistence enrollment.
+		onbPath := filepath.Join(r.out, "hosts", a.Host, "dir-onboard-lanes.json")
+		var dedicated dircustody.OnboardingConfig
+		strictDecodeJSON(filepath.Join(r.out, "hosts", a.Host, "dir-onboard.json"), &dedicated)
+		dedicated.HostMode = dircustody.HostModeDedicated
+		dedicated.ExistingIncusPools = nil
+		writeGenerationDoc(onbPath, dedicated)
+
 		// AllocateStorage performs local syscalls. Each installation can
 		// drive only its own host and has its own durable lane journal.
 		host := laneprovision.HostConfig{
@@ -975,7 +984,7 @@ func (r *renderer) renderLaneProvisioner() {
 			LeaseServerKeySHA256: h.values["<64-HEX-CUSTODIAN-A-SPKI>"],
 			OwnerKey:             h.values["<64-HEX-HOST-A-OWNER-ED25519-PUB>"], StorageKey: h.values["<64-HEX-HOST-A-STORAGE-ED25519-PUB>"],
 			ExclusionPolicySHA256: h.platformPolicy, PolicyGeneration: 1, FreeFloorBytes: 1 << 30,
-			OnboardingConfig: filepath.Join(dir, "dir-onboard.json"), OnboardingSHA256: h.values["<64-HEX-HOST-A-ONBOARDING-CONFIG-DIGEST>"],
+			OnboardingConfig: onbPath, OnboardingSHA256: dedicated.Digest(),
 			Allocation: dircustody.AllocateSpec{AllocationID: a.ID, Controller: a.Controller, GroupID: a.GroupID, RepositoryID: a.RepositoryID,
 				Host: a.Host, GARMPoolID: a.GARMPoolID, NativeProject: a.NativeProject, NativePool: a.NativePool,
 				NativeServerKey: a.NativeServerKey, NativeScope: a.NativeScope, NativeOrigin: a.NativeOrigin, DomainID: a.DomainID,

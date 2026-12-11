@@ -1,0 +1,18 @@
+[Unit]
+Description=GARM commissioned native host inventory
+After=local-fs.target network-online.target
+ConditionPathExists=/etc/garm-dir-inventory/commissioned
+
+[Service]
+Type=exec
+User=root
+UMask=0077
+ExecStartPre=/usr/libexec/garm-capacity/capacity-dir-lane-birth inventory-check /etc/garm-dir-inventory/config.json
+ExecStart=/usr/libexec/garm-capacity/capacity-dir-lane-birth inventory /etc/garm-dir-inventory/config.json
+Restart=on-failure
+NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -114,7 +114,8 @@ func validatePoolCapacityJoin(s profilesnapshot.Snapshot, pool string, observed 
 		enrollment, exists := s.Payload.NativeDomains[ref.Sequence]
 		d, found := records[ref.DomainID]
 		hostBudget, hasHost := s.Accounting.Budgets.Hosts[ref.Host]
-		if !exists || !found || !hasHost || seenHosts[ref.Host] || enrollment.Sequence != ref.Sequence || enrollment.Spec.Controller != s.Controller || enrollment.Spec.Host != ref.Host || enrollment.Spec.HostBindingSequence != ref.HostBindingSequence || s.Payload.HostBindings[ref.Host] != ref.HostBindingSequence || enrollment.Spec.DomainID != ref.DomainID || enrollment.Spec.PolicyDigest != ref.PolicyDigest || d.Owner.DomainID != ref.DomainID || d.Owner.PolicyDigest != ref.PolicyDigest || d.Owner.OwnerClientLeaf != enrollment.Spec.OwnerClientLeaf || d.Owner.OwnerServerLeaf != enrollment.Spec.OwnerServerLeaf || d.CapsuleBirthID != ref.DomainID {
+		bindingSeq, bound := s.Payload.BindingSequence(pool, ref.Host)
+		if !bound || !exists || !found || !hasHost || seenHosts[ref.Host] || enrollment.Sequence != ref.Sequence || enrollment.Spec.Controller != s.Controller || enrollment.Spec.Host != ref.Host || enrollment.Spec.HostBindingSequence != ref.HostBindingSequence || bindingSeq != ref.HostBindingSequence || enrollment.Spec.DomainID != ref.DomainID || enrollment.Spec.PolicyDigest != ref.PolicyDigest || d.Owner.DomainID != ref.DomainID || d.Owner.PolicyDigest != ref.PolicyDigest || d.Owner.OwnerClientLeaf != enrollment.Spec.OwnerClientLeaf || d.Owner.OwnerServerLeaf != enrollment.Spec.OwnerServerLeaf || d.CapsuleBirthID != ref.DomainID {
 			return ErrBoundary
 		}
 		overhead, retained := overheads[ref.Sequence]

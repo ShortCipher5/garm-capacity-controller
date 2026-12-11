@@ -80,11 +80,14 @@ func load(path string, target any) error {
 }
 
 func run(ctx context.Context, mode, path string) error {
+	if mode == "inventory-discover" {
+		return discoverInventory(ctx, path)
+	}
 	if mode == "inventory" || mode == "inventory-check" {
 		return runInventory(ctx, mode, path)
 	}
 	if mode != "check" && mode != "serve" && mode != "commission" {
-		return errors.New("usage: capacity-dir-lane-birth check|serve|commission|inventory-check|inventory CONFIG")
+		return errors.New("usage: capacity-dir-lane-birth check|serve|commission|inventory-discover|inventory-check|inventory CONFIG")
 	}
 	live := mode != "check"
 	if live && (os.Geteuid() != 0 || managedgarm.ValidateSupervisorFilePath(path) != nil) {
@@ -223,7 +226,7 @@ func run(ctx context.Context, mode, path string) error {
 
 func main() {
 	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: capacity-dir-lane-birth check|serve|commission|inventory-check|inventory CONFIG")
+		fmt.Fprintln(os.Stderr, "usage: capacity-dir-lane-birth check|serve|commission|inventory-discover|inventory-check|inventory CONFIG")
 		os.Exit(2)
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
