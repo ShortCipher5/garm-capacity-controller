@@ -1,4 +1,5 @@
 import React from "react";
+import {ResourceUsage} from "./ci-health-resource-usage.jsx";
 import {ciJobKey} from "./ci-health-client.js";
 import {matchesWorkflow} from "./ci-health-filters.js";
 
@@ -29,17 +30,20 @@ export function RecordedJobs({view, filter, durationText, openJob, openRun}) {
   return <section aria-label="Recorded runner assignments"><h3>Recorded runner assignments</h3>
     <p className="muted">Includes assignments observed by this writer in the past 30 days for workflows confirmed in the current read.
       The server, runner registration and resource reservation belong to the original job.
-      Per-job CPU, memory and disk measurements are unavailable for this source.</p>
+      CPU and memory readings include runner overhead. Disk measurements are unavailable for this source.</p>
     {view.selection_limited && <p className="muted">Additional assignments exceeded the display limit.</p>}
     {!rows.length ? <p role="status">No recorded assignments match these filters.</p> :
       <div className="table-wrap"><table><thead><tr>{["Workflow and repository", "Run and attempt", "Job", "Last observed (UTC)", "Last recorded status",
-        "Server and runner", "Runner size", "Reserved resources", "Execution", "GitHub"].map(s => <th key={s} scope="col">{s}</th>)}</tr></thead>
+        "Server and runner", "Runner size", "Reserved resources", "Measured resources", "Execution", "GitHub"].map(s => <th key={s} scope="col">{s}</th>)}</tr></thead>
         <tbody>{rows.map(j => <tr key={ciJobKey(j,j.job_id)}>
           <td>{j.workflow_id} · repository {j.repository_id} · {j.source}</td><td>{j.run_id} · attempt {j.attempt}</td><th scope="row">{j.job_id}</th>
           <td><time dateTime={j.observed_at}>{j.observed_at.replace("T"," ").replace("Z"," UTC")}</time></td>
           <td>{j.completed_at ? "Completed" : "Assigned when observed"}</td><td>{j.server} · runner {j.runner_id}</td>
           <td>{j.profile ? j.profile+" · revision "+j.revision : "Unavailable"}</td>
           <td>{j.allocated_millicpu} mCPU · {j.allocated_ram_mib} MiB RAM · {j.allocated_disk_mib} MiB disk</td>
+          <td>{j.measured_runner_allocation ? <details><summary>CPU and memory</summary><dl><ResourceUsage retained allocation usage={{
+            state: "partial", as_of:j.observed_at, measured:j.measured_runner_allocation
+          }}/></dl></details> : "Unavailable"}</td>
           <td>{j.execution ? durationText(j.execution.nanoseconds) : "Unavailable"}</td>
           <td>{j.job_link_handle && openJob ? <button type="button" onClick={() => openJob(j,{id:j.job_id,job_link_handle:j.job_link_handle})}>Open job</button> : "Unavailable"}
           {j.run_link_handle && openRun && <button type="button" onClick={() => openRun(j,true)}>Open attempt</button>}</td>

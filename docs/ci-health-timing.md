@@ -339,7 +339,16 @@ retained START, execution plan and exact GitHub job sighting. A recorded
 assignment can outlive the runner. It retains its last observed phase.
 The size name and revision appear only when the original consumed grant and
 immutable broker profile agree. CPU, RAM and disk reservations come from
-the executed plan. The directory collector supplies no per-job measurement.
+the executed plan. The fleet listener polls the authenticated original directory owner every
+30 seconds. The owner verifies the running instance around a read through
+the payload cgroup descriptor it retained at START. After an exact job
+completion, the writer reduces readings wholly inside that job's window.
+The dashboard labels CPU average/interval peak and memory mean/sampled peak
+as **measured runner allocation**. The payload includes runner overhead.
+At most 241 recent points per original are retained. Missing readings, windows
+with fewer than two interior readings, inconsistent counters, a gap over two
+minutes, or a conflicting assignment cannot produce measured usage. Directory
+disk usage remains unavailable. Stopping the fleet dashboard stops sampling.
 
 The qualified native counter path can separately display measured CPU and
 RAM, the enrolled server, numeric runner registration and immutable broker

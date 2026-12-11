@@ -22,21 +22,6 @@ import (
 	"github.com/ShortCipher5/garm-capacity-controller/internal/tier1writer"
 )
 
-type reportingFleetBrowserStore struct {
-	*admission.SQLiteStore
-	t *testing.T
-}
-
-func (s reportingFleetBrowserStore) ReplaceActiveBrokerPolicy(ctx context.Context, change admission.Tier1WriterEnvelope, policy admission.BrokerPolicy) (int64, bool, error) {
-	sequence, replayed, err := s.SQLiteStore.ReplaceActiveBrokerPolicy(ctx, change, policy)
-	if err != nil {
-		state, readErr := s.SQLiteStore.ReadBrokerGrantState(ctx)
-		s.t.Logf("writer policy outcome: %v; initial validation: %v; readiness: %t; charged: %+v; current read: %v; draft: %+v",
-			err, admission.ValidateBrokerPolicy(policy), state.Ready, state.Allocated.Global, readErr, policy)
-	}
-	return sequence, replayed, err
-}
-
 // Browser CI builds the production assets and opts in to the subprocess. The
 // listener, activated writer, original roles and ledger are all disposable.
 func TestActiveFleetBrowser(t *testing.T) {
@@ -86,7 +71,7 @@ func TestActiveFleetBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 	admin.SetFleetPolicyGeneration(authority.Generation)
-	policy := &fleetPolicyHandler{store: reportingFleetBrowserStore{store, t}, generation: authority.Generation, operatorLeaf: activation.Spec.OperatorClientLeaf, tokenHash: sha256.Sum256([]byte("Bearer " + write))}
+	policy := &fleetPolicyHandler{store: store, generation: authority.Generation, operatorLeaf: activation.Spec.OperatorClientLeaf, tokenHash: sha256.Sum256([]byte("Bearer " + write))}
 	mux := http.NewServeMux()
 	mux.Handle("/admin/api/v1/fleet-policy", policy)
 	mux.Handle("/admin/api/v1/fleet-policy/receipts/", policy)
@@ -126,10 +111,8 @@ func TestActiveFleetBrowser(t *testing.T) {
 		t.Fatalf("unexpected persisted size catalog: %+v (%v)", profiles, err)
 	}
 	state, err := store.ReadBrokerGrantState(ctx)
-	if err != nil || !slices.ContainsFunc(state.Policy.Groups, func(group admission.ServerGroup) bool {
+	if err != nil || len(state.Policy.Groups) != 1 || !slices.ContainsFunc(state.Policy.Groups, func(group admission.ServerGroup) bool {
 		return group.ID == activation.Spec.Scopes[0].GroupID && group.Limit.CPU == 1500 && group.Limit.Disk == 8192
-	}) || !slices.ContainsFunc(state.Policy.Groups, func(group admission.ServerGroup) bool {
-		return group.Name == "Browser standby group" && slices.Equal(group.Hosts, []string{"host-a"}) && len(group.Repositories)+len(group.Pools) == 0
 	}) {
 		t.Fatalf("unexpected persisted group policy: %+v (%v)", state.Policy, err)
 	}

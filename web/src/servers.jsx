@@ -68,7 +68,8 @@ export function UsagePanel({ host, readUsage, follow, onFollow, activeFollow }) 
     return () => { cancelled = true; controller.abort(); };
   }, [host, readUsage, historyDay, historyHour]);
 
-  const newestAt = Date.parse(samples?.at(-1)?.sampled_at);
+  const latestSelected = samples?.findLast(sample => sample.source === source) ?? samples?.at(-1);
+  const newestAt = Date.parse(latestSelected?.sampled_at);
   const currentSample = !historyDay && !error && !["failed", "unavailable"].includes(followState) &&
     newestAt <= Date.now() && Date.now() < newestAt + recentGuestSampleMillis;
   useEffect(() => {

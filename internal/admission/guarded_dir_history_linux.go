@@ -22,6 +22,7 @@ type DirJobHistoryRow struct {
 	Host, Profile                      string
 	Revision                           int64
 	Resources                          Resources
+	Usage                              *cihealth.ObservedAllocationUsage
 }
 
 // GuardedDirJobHistory reads only the original job, stock registration,
@@ -74,6 +75,10 @@ WHERE json_extract(c.payload,'$.repository_id')=? AND NOT EXISTS (
 		if len(keys) > limit {
 			limited = true
 			keys = keys[:limit]
+		}
+		var countersInstalled bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='guarded_dir_counter_points')").Scan(&countersInstalled); err != nil {
+			return err
 		}
 		for _, key := range keys {
 			if err := ctx.Err(); err != nil {
@@ -137,6 +142,12 @@ WHERE json_extract(c.payload,'$.repository_id')=? AND NOT EXISTS (
 				execution.Name = ""
 				if profile.Pool == a.GARMPoolID && profile.Repository == repo.GarmID && profile.Authority == stock.Authority && profile.Resources == plan.Request.Resources && reflect.DeepEqual(profile.Execution, execution) {
 					row.Profile, row.Revision = profile.SizeProfile, profile.Sequence
+				}
+			}
+			if countersInstalled {
+				row.Usage, err = dirAllocationUsage(ctx, tx, key, original, fact)
+				if err != nil {
+					return err
 				}
 			}
 			out = append(out, row)

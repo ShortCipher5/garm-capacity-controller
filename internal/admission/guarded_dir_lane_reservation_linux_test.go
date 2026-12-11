@@ -295,3 +295,43 @@ func TestDirLaneUpgradePreservesJobsAndReplacesCapOneIndex(t *testing.T) {
 		t.Fatalf("upgrade changed history %+v %v", rows, err)
 	}
 }
+
+func TestActiveLegacyLanePreservesFenceAndRequiresReconciliation(t *testing.T) {
+	for _, state := range []string{"reserved", "consumed"} {
+		t.Run(state, func(t *testing.T) {
+			store, env := openDirLaneReservationStore(t)
+			old := laneReservationFixture(strings.Repeat("a", 64), 1, 101, 9001)
+			err := store.transaction(t.Context(), func(tx *sql.Tx) error {
+				if _, e := tx.Exec(dirLaneReservationTable); e != nil {
+					return e
+				}
+				if _, e := tx.Exec(legacyDirLaneGroupIndex); e != nil {
+					return e
+				}
+				_, e := tx.Exec("INSERT INTO guarded_dir_lane_reservations VALUES(?,?,?,?,?,?,?,?,?, ?, ?,1,0)", old.LaneID, old.Controller, old.GroupID, old.Host, old.Epoch, old.RepositoryNumericID, old.WorkflowDefinitionID, old.WorkflowJobID, "", "", state)
+				return e
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			next := old
+			next.LaneID = strings.Repeat("c", 64)
+			next.RequestKey = strings.Repeat("d", 64)
+			next.WorkflowJobID++
+			if _, _, _, err := store.ReserveDirLane(t.Context(), env, next); !errors.Is(err, ErrDirLaneUpgradeRequired) {
+				t.Fatalf("reserve %v", err)
+			}
+			if _, _, err := store.ReadBrokerPlanningState(t.Context()); !errors.Is(err, ErrDirLaneUpgradeRequired) {
+				t.Fatalf("planning %v", err)
+			}
+			rows, err := store.ReadDirLaneReservations(t.Context(), old.GroupID)
+			if err != nil || len(rows) != 1 || rows[0].State != state || rows[0].Pool != "" || rows[0].RequestKey != "" {
+				t.Fatalf("legacy ownership changed: %+v %v", rows, err)
+			}
+			var idx int
+			if err := store.db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE name='dir_lane_one_active_per_group'").Scan(&idx); err != nil || idx != 1 {
+				t.Fatalf("legacy fence %d %v", idx, err)
+			}
+		})
+	}
+}

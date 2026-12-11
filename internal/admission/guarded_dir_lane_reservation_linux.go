@@ -17,6 +17,8 @@ import (
 // ErrDirLaneCapacityHeld reports that another lane already holds the shared
 // group slot. The writer maps it to a distinct refusal so provisioners
 // surface capacity_in_flight instead of a generic failure.
+var ErrDirLaneUpgradeRequired = errors.New("active legacy lane lacks its original pool, request key or immutable size; reconcile before replenishment")
+
 var ErrDirLaneCapacityHeld = errors.New("guarded dir lane capacity held by another lane")
 
 // DirLaneReservation is the writer-owned durable claim of one shared group
@@ -75,6 +77,33 @@ const dirLaneResourceTable = `CREATE TABLE guarded_dir_lane_resources (
  disk INTEGER NOT NULL CHECK(disk>0), runners INTEGER NOT NULL CHECK(runners=1)
 ) STRICT`
 
+// An old live row cannot be assigned the current profile size or a request
+// key inferred from the journal. Detect it before changing any old index or
+// claiming capacity. Historical released rows remain readable.
+func verifyDirLaneUpgrade(tx *sql.Tx) error {
+	var active, sizes bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM guarded_dir_lane_reservations WHERE state!='released')").Scan(&active); err != nil || !active {
+		return err
+	}
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='guarded_dir_lane_resources' AND type='table')").Scan(&sizes); err != nil {
+		return err
+	}
+	if !sizes {
+		return ErrDirLaneUpgradeRequired
+	}
+	var unbound bool
+	err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM guarded_dir_lane_reservations r
+		LEFT JOIN guarded_dir_lane_resources s ON s.lane_id=r.lane_id
+		WHERE r.state!='released' AND (r.pool='' OR r.request_key='' OR s.lane_id IS NULL))`).Scan(&unbound)
+	if err != nil {
+		return err
+	}
+	if unbound {
+		return ErrDirLaneUpgradeRequired
+	}
+	return nil
+}
+
 func initDirLaneReservations(tx *sql.Tx) error {
 	var count int
 	if err := tx.QueryRow("SELECT count(*) FROM main.sqlite_schema WHERE name='guarded_dir_lane_reservations' AND type='table'").Scan(&count); err != nil {
@@ -89,6 +118,9 @@ func initDirLaneReservations(tx *sql.Tx) error {
 		if tx.QueryRow("SELECT sql FROM main.sqlite_schema WHERE name='guarded_dir_lane_reservations' AND type='table'").Scan(&exact) != nil || exact != dirLaneReservationTable {
 			return ErrGuardedDirLifecycle
 		}
+	}
+	if err := verifyDirLaneUpgrade(tx); err != nil {
+		return err
 	}
 	var ddl string
 	err := tx.QueryRow("SELECT sql FROM sqlite_schema WHERE name='dir_lane_one_active_per_group'").Scan(&ddl)
@@ -392,6 +424,9 @@ func (s *SQLiteStore) DirLaneForGrant(ctx context.Context, batchID, host, pool s
 func addReservedDirLaneCharges(tx *sql.Tx, a *Allocations) error {
 	exists, err := dirLaneTableExists(tx)
 	if err != nil || !exists {
+		return err
+	}
+	if err := verifyDirLaneUpgrade(tx); err != nil {
 		return err
 	}
 	var pending bool

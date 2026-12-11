@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
+	"github.com/ShortCipher5/garm-capacity-controller/internal/cihealth"
+	"sync"
 	"time"
 
 	"github.com/ShortCipher5/garm-capacity-controller/internal/adminview"
@@ -13,6 +16,10 @@ import (
 // never provision runners or advance a retirement and share no writer token.
 func startDirFleetHistory(ctx context.Context, srv *tier1writer.Server, cfg writerServeConfig) (*adminview.CIHealthSnapshot, func(), error) {
 	if cfg.GuardedDirJobs == nil || srv == nil {
+		return nil, nil, errConfig
+	}
+	_, authority, err := srv.Store().LookupTier1Activation(ctx)
+	if err != nil || authority.Status != "active" || authority.AuthorityID != srv.AuthorityID() {
 		return nil, nil, errConfig
 	}
 	source, err := openWriterLifecycleSource(*cfg.GuardedDirJobs)
@@ -32,6 +39,8 @@ func startDirFleetHistory(ctx context.Context, srv *tier1writer.Server, cfg writ
 	}
 	life, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
+	sampled := make(chan struct{})
+	go func() { defer close(sampled); sampleDirFleet(life, srv, authority.Generation) }()
 	go func() {
 		defer close(done)
 		defer source.Close()
@@ -65,5 +74,39 @@ func startDirFleetHistory(ctx context.Context, srv *tier1writer.Server, cfg writ
 			}
 		}
 	}()
-	return snapshot, func() { cancel(); <-done }, nil
+	return snapshot, func() { cancel(); <-done; <-sampled }, nil
+}
+
+// Sampling uses the existing writer-to-owner mTLS path. Independent deadline
+// and concurrency bounds keep an unreachable server off the lifecycle path.
+func sampleDirFleet(ctx context.Context, srv *tier1writer.Server, generation uint64) {
+	ticker := time.NewTicker(cihealth.NativeOwnerCounterCadence)
+	defer ticker.Stop()
+	for {
+		routes := srv.GuardedDirRoutes()
+		var workers sync.WaitGroup
+		input := make(chan admission.GuardedDirRoute)
+		for range min(8, len(routes)) {
+			workers.Go(func() {
+				for route := range input {
+					probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+					_ = srv.SampleGuardedDirCounters(probe, route, generation)
+					cancel()
+				}
+			})
+		}
+		for _, route := range routes {
+			if ctx.Err() != nil {
+				break
+			}
+			input <- route
+		}
+		close(input)
+		workers.Wait()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }

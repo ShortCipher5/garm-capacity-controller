@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ShortCipher5/garm-capacity-controller/internal/admission"
 	"github.com/ShortCipher5/garm-capacity-controller/internal/dircustody"
 	"golang.org/x/sys/unix"
 )
@@ -102,6 +103,9 @@ func (e HoldError) Error() string { return fmt.Sprintf("%s: %v", e.Class, e.Err)
 func (e HoldError) Unwrap() error { return e.Err }
 
 func Classify(err error) string {
+	if errors.Is(err, admission.ErrDirLaneUpgradeRequired) {
+		return "legacy_lane_reconciliation_required"
+	}
 	var h HoldError
 	if errors.As(err, &h) {
 		return h.Class

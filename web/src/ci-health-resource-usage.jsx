@@ -26,15 +26,15 @@ function DiskUsage({disk, windowNs}) {
     </dd></div>}
   </>;
 }
-export function ResourceUsage({usage, retained = false}) {
+export function ResourceUsage({usage, retained = false, allocation = false}) {
   const measured = usage.measured;
   return <div>
-    <dt>Resource usage</dt>
+    <dt>{allocation ? "Measured runner allocation" : "Resource usage"}</dt>
     <dd>
       <span className="pill">{retained && usage.reason === "attribution_evidence_mismatch" ? "Unverified" : ciUsageStateLabel(usage.state)}</span>
       {" "}
       <span className="muted">
-        {usage.state === "verified" || usage.state === "partial"
+        {allocation ? "Includes runner overhead during the recorded job window." : usage.state === "verified" || usage.state === "partial"
           ? "Independently attributed to this exact attempt and job."
           : retained && usage.state === "stale" ? "The retained evidence has expired." : ciUsageReasonText(usage.reason)}
       </span>

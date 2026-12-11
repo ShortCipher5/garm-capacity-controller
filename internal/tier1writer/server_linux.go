@@ -239,6 +239,8 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 
 func mapAdmissionError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, admission.ErrDirLaneUpgradeRequired):
+		writeError(w, http.StatusConflict, "legacy_lane_reconciliation_required", "unbound legacy lane retained; reconcile its original host and ledger")
 	case errors.Is(err, admission.ErrTier1OperationConflict):
 		writeError(w, http.StatusConflict, "operation_conflict", "operation id reused with conflicting payload")
 	case errors.Is(err, admission.ErrTier1WriterAuthority):

@@ -200,7 +200,7 @@ function validRecordedJobs(view, observed, scopes, handles) {
   for (const j of view.jobs) {
     const ids = ["repository_id", "workflow_id", "run_id", "attempt", "job_id", "runner_id"];
     if (!exactKeys(j, ["source", ...ids, "observed_at", "started_at", "server", "allocated_millicpu", "allocated_ram_mib", "allocated_disk_mib"],
-        ["completed_at", "execution", "profile", "revision", "run_link_handle", "job_link_handle"]) ||
+        ["completed_at", "execution", "profile", "revision", "run_link_handle", "job_link_handle", "measured_runner_allocation"]) ||
         !ids.every(k => decimal(j[k])) || !scopes.has([j.source, j.repository_id, j.workflow_id].join(":")) ||
         typeof j.server !== "string" || !j.server.length || j.server.length > 256 || /[\u0000-\u001f\u007f]/.test(j.server) ||
         !["allocated_millicpu", "allocated_ram_mib", "allocated_disk_mib"].every(k => decimal(j[k], true)) ||
@@ -214,6 +214,12 @@ function validRecordedJobs(view, observed, scopes, handles) {
       const end = timestamp(j.completed_at);
       if (!end || end.exact > at.exact || end.exact < start.exact || !validSpan(j, "execution", true) ||
           BigInt(j.execution.nanoseconds) !== ns(end) - ns(start)) return false;
+    }
+    if (Object.hasOwn(j, "measured_runner_allocation")) {
+      const m = j.measured_runner_allocation;
+      if (!j.execution || !m || m.window_ns !== j.execution.nanoseconds || m.samples > 241 || m.samples < 2 ||
+          Object.hasOwn(m,"placement") || m.disk?.state !== "unavailable" ||
+          !validateCIJobResourceUsage({state:"partial", as_of:j.observed_at, measured:m})) return false;
     }
     for (const k of ["run_link_handle", "job_link_handle"]) {
       if (!Object.hasOwn(j, k)) continue;

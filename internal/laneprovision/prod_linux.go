@@ -299,7 +299,7 @@ func (e *ProductionEffects) Reserve(ctx context.Context, key LaneKey, laneID str
 	}
 	rec, _ := json.Marshal(map[string]any{
 		"lane_id": laneID, "group_id": key.GroupID, "epoch": key.Epoch, "generation": res.Reservation.Generation,
-		"state": res.Reservation.State, "reserved_at": time.Now().UTC(),
+		"state": res.Reservation.State, "reserved_at": time.Now().UTC(), "pool": row.Pool, "request_key": row.RequestKey,
 		// The durable reserved identity: later phases and restart resume
 		// this exact work even if the queue changes.
 		"repository_numeric_id": item.RepositoryNumericID, "workflow_definition_id": item.WorkflowDefinitionID,
@@ -377,13 +377,39 @@ func (e *ProductionEffects) Allocate(ctx context.Context, key LaneKey, reservati
 		return nil, HoldError{Class: "ineligible", Err: ErrIneligible}
 	}
 	var reserved struct {
-		RepositoryNumericID  int64 `json:"repository_numeric_id"`
-		WorkflowDefinitionID int64 `json:"workflow_definition_id"`
-		WorkflowJobID        int64 `json:"workflow_job_id"`
+		Pool                 string `json:"pool"`
+		RequestKey           string `json:"request_key"`
+		RepositoryNumericID  int64  `json:"repository_numeric_id"`
+		WorkflowDefinitionID int64  `json:"workflow_definition_id"`
+		WorkflowJobID        int64  `json:"workflow_job_id"`
 	}
 	if err := json.Unmarshal(reservation, &reserved); err != nil ||
 		reserved.RepositoryNumericID <= 0 || reserved.WorkflowDefinitionID <= 0 || reserved.WorkflowJobID <= 0 {
 		return nil, HoldError{Class: "reservation_identity_missing", Err: errors.New("durable reservation identity missing or incomplete")}
+	}
+	// Original #917 journals lack the pool/request binding. A current
+	// authenticated row can confirm it; a local job id or historical path
+	// can never authorize new storage on its own.
+	if reserved.Pool == "" && reserved.RequestKey == "" {
+		reader, ok := e.writer.(LaneStatusReader)
+		if !ok {
+			return nil, admission.ErrDirLaneUpgradeRequired
+		}
+		planning, err := e.writer.ReadPlanningState(ctx)
+		if err != nil {
+			return nil, err
+		}
+		row, err := reader.ReadDirLaneStatus(ctx, tier1writer.GuardedDirLaneStatusRequest{Generation: planning.Generation, RequestKey: laneAllocationID(key)})
+		if err != nil || row.State != "reserved" || row.LaneID != key.id() || row.Host != key.Host || row.Controller != key.Controller ||
+			row.GroupID != key.GroupID || row.Epoch != key.Epoch || row.RepositoryNumericID != reserved.RepositoryNumericID ||
+			row.WorkflowDefinitionID != reserved.WorkflowDefinitionID || row.WorkflowJobID != reserved.WorkflowJobID {
+			return nil, admission.ErrDirLaneUpgradeRequired
+		}
+		reserved.Pool = row.Pool
+		reserved.RequestKey = row.RequestKey
+	}
+	if reserved.Pool != host.Allocation.GARMPoolID || reserved.RequestKey != laneAllocationID(key) {
+		return nil, admission.ErrDirLaneUpgradeRequired
 	}
 	if !containsInt64(e.cfg.AllowedRepositories[key.GroupID], reserved.RepositoryNumericID) ||
 		!containsInt64(e.cfg.AllowedWorkflows[key.GroupID], reserved.WorkflowDefinitionID) {

@@ -64,18 +64,35 @@ try {
 
   const policy = operator.locator("#broker-policy");
   const commissioned = policy.getByRole("group", { name: "Group 1", exact: true });
+  await expect(policy.getByRole("button", { name: "Add server group", exact: true })).toBeDisabled();
+  await expect(commissioned.getByLabel("Server host-a", { exact: true })).toBeDisabled();
   await commissioned.getByLabel("CPU ceiling (millicores)").fill("1500");
   await commissioned.getByLabel("Disk ceiling (MiB)").fill("8192");
-  await policy.getByRole("button", { name: "Add server group", exact: true }).click();
-  const staged = policy.getByRole("group", { name: "Group 2", exact: true });
-  await staged.getByLabel("Group name", { exact: true }).fill("Browser standby group");
-  await staged.getByLabel("Server host-a", { exact: true }).check();
   await policy.getByLabel("Separate management token").fill(fixture.write);
   await submit(operator, policy.getByRole("button", { name: "Save capacity policy", exact: true }), 200);
   await expect(policy.getByLabel("Separate management token")).toHaveValue("");
+  const reload = operator.waitForResponse(response => new URL(response.url()).pathname === "/admin/api/v1/broker-policy" && response.request().method() === "GET");
   await policy.getByRole("button", { name: "Reload policy (discard edits)", exact: true }).click();
+  expect((await (await reload).json()).policy.groups[0].limit.disk_mib).toBe(8192);
   await expect(commissioned.getByLabel("Disk ceiling (MiB)")).toHaveValue("8192");
-  await expect(staged.getByLabel("Group name", { exact: true })).toHaveValue("Browser standby group");
+
+  // A browser with both credentials still cannot commission a new group by
+  // submitting a draft to the policy endpoint.
+  const uncommissioned = await operator.evaluate(async ({ read, write }) => {
+    const headers = { Authorization: `Bearer ${read}` };
+    const [overview, saved] = await Promise.all(["overview", "broker-policy"].map(path =>
+      fetch(`/admin/api/v1/${path}`, { headers, credentials: "omit", redirect: "error" }).then(res => res.json())));
+    saved.policy.groups.push({ id: crypto.randomUUID(), name: "Browser standby group", hosts: ["host-a"], repositories: [], pools: [],
+      limit: { cpu_millis: 0, ram_mib: 0, disk_mib: 0, runners: 0 } });
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("");
+    const response = await fetch("/admin/api/v1/fleet-policy", {
+      method: "POST", mode: "same-origin", credentials: "same-origin", redirect: "error",
+      headers: { Authorization: `Bearer ${write}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ generation: overview.fleet_policy_generation, operation_id: id, policy: saved.policy }),
+    });
+    return response.status;
+  }, { read: fixture.read, write: fixture.write });
+  expect(uncommissioned).toBe(422);
   await operatorContext.close();
 } finally {
   await browser.close();

@@ -444,7 +444,7 @@ func TestProductionEffectsHoldClasses(t *testing.T) {
 	// Allocation phase hold propagates classified.
 	fx = newFx(&fakeLaneWriter{charges: map[string]string{}, superseded: map[string]string{}, reserved: map[string]admission.DirLaneReservation{}}, &fakeAllocator{err: dircustody.ErrHeld})
 	reserved, err := json.Marshal(map[string]any{
-		"repository_numeric_id": 101, "workflow_definition_id": 9001, "workflow_job_id": 7001,
+		"repository_numeric_id": 101, "workflow_definition_id": 9001, "workflow_job_id": 7001, "request_key": laneAllocationID(key), "pool": cfg.Hosts[0].Allocation.GARMPoolID,
 	})
 	if err != nil {
 		t.Fatal(err)

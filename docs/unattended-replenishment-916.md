@@ -189,3 +189,23 @@ Automated collection/authentication of installed binary measurements,
 signed receipts and GitHub job evidence is a distinct milestone and does not
 block the independently verified disposable pilot (#907's manual gate
 remains until then).
+
+### Upgrading an existing #917 journal
+
+Keep the complete per-host journal and writer database with their original
+operation IDs. A released historical row can remain in place. A live legacy
+row without its authenticated pool, request-key binding or resource snapshot
+blocks new reservations and planning with `legacy_lane_reconciliation_required`.
+The writer preserves the old row and index. A provisioner with an old allocation
+phase record must verify the exact durable writer reservation before performing
+any new storage effect.
+
+Before upgrading an active pilot, pause admissions and finish retirement and
+release under its original writer and independent authorities. Verify the exact
+release for each live operation, then take a consistent writer snapshot and
+preserve each host journal. If already interrupted on the new binary, stop new
+placements and use the original binary and its matching closed snapshot and
+journals for reconciliation. Keep external fences current under the existing
+rollback procedure. An unresolved legacy operation requires original physical
+evidence; changing a row to released or guessing its current profile would
+invalidate the budget.

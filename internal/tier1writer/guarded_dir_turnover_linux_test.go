@@ -240,6 +240,26 @@ func (m *muxTurnoverDirOwner) Create(ctx context.Context, generation uint64, a n
 	return nativeidentity.DirIncarnation{}, ErrConflict
 }
 
+// The owner fixture supplies kernel readings. The writer still verifies the
+// mTLS peer, held original, active generation, stock registration and GitHub
+// job window and performs all durable accounting and projection itself.
+func (o *turnoverDirOwner) AllocationCounters(ctx context.Context, i nativeidentity.DirIncarnation) (cihealth.AllocationCounterPoint, error) {
+	if err := o.Observe(ctx, i); err != nil {
+		return cihealth.AllocationCounterPoint{}, err
+	}
+	now := time.Now().UTC()
+	return cihealth.AllocationCounterPoint{Before: now, After: now, Device: 4, Inode: i.CgroupInode,
+		CPUTimeNanos: cihealth.ResourceValue{Known: true, Value: uint64(now.UnixNano())},
+		MemoryBytes:  cihealth.ResourceValue{Known: true, Value: 256}}, nil
+}
+
+func (m *muxTurnoverDirOwner) AllocationCounters(ctx context.Context, i nativeidentity.DirIncarnation) (cihealth.AllocationCounterPoint, error) {
+	if o := m.lookup(i.PreStart.Allocation); o != nil {
+		return o.AllocationCounters(ctx, i)
+	}
+	return cihealth.AllocationCounterPoint{}, ErrConflict
+}
+
 func (m *muxTurnoverDirOwner) Observe(ctx context.Context, i nativeidentity.DirIncarnation) error {
 	if o := m.lookup(i.PreStart.Allocation); o != nil {
 		return o.Observe(ctx, i)
@@ -258,9 +278,16 @@ func defaultFixtureJob(f *activeWriterFixture) fixtureJobParams {
 	return fixtureJobParams{RepositoryGarmID: f.repoA, GitHubID: 30, WorkflowID: 40, RunID: 50, Attempt: 2, JobID: 60, RunnerID: 123, RunnerName: "runner-original", Owner: "example", Name: "repo"}
 }
 
-func observeFixtureDirJob(t *testing.T, store *admission.SQLiteStore, pin admission.GuardedDirRoute, p fixtureJobParams, generation uint64) func(*admission.SQLiteStore) {
+func observeFixtureDirJob(t *testing.T, store *admission.SQLiteStore, pin admission.GuardedDirRoute, p fixtureJobParams, generation uint64, sampler ...*Server) func(*admission.SQLiteStore) {
 	t.Helper()
 	begin := time.Now().UTC()
+	if len(sampler) == 1 {
+		for range 2 {
+			if err := sampler[0].SampleGuardedDirCounters(t.Context(), pin, generation); err != nil {
+				t.Fatalf("original mTLS sampler: %v", err)
+			}
+		}
+	}
 	end := time.Now().UTC()
 	attempt := fmt.Sprintf("/repos/%s/%s/actions/runs/%d/attempts/%d", p.Owner, p.Name, p.RunID, p.Attempt)
 	jobPath := fmt.Sprintf("/repos/%s/%s/actions/jobs/%d", p.Owner, p.Name, p.JobID)
@@ -323,6 +350,13 @@ func observeFixtureDirJob(t *testing.T, store *admission.SQLiteStore, pin admiss
 		if err != nil || len(rows) != 1 || rows[0].Job.JobID != p.JobID || rows[0].Job.Attempt.Attempt != p.Attempt || rows[0].Job.Attempt.RunID != p.RunID ||
 			rows[0].Host != pin.Allocation.Host || rows[0].RunnerID != p.RunnerID || rows[0].CompletedAt.IsZero() {
 			t.Fatalf("retired original job attribution lost: %+v, %v", rows, err)
+		}
+		if len(sampler) == 1 {
+			m := rows[0].Usage
+			if m == nil || m.Job != rows[0].Job || m.Semantics != cihealth.DedicatedAllocationMetric || m.Samples != 2 ||
+				m.CPU == nil || m.CPU.AverageMilliCPU == 0 || m.CPU.PeakIntervalMilliCPU != m.CPU.AverageMilliCPU || m.RAMMean == nil || m.RAMMean.Bytes != 256 || m.RAM == nil || m.RAM.SampleMax != 256 || !m.Partial {
+				t.Fatalf("retired exact allocation metrics: %+v", m)
+			}
 		}
 	}
 }
@@ -613,7 +647,7 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	if resp, err := remove(); err == nil || resp.BlockedReason != gateway.NativeStockBlockedDirIntake || owner.retireWrites.Load() != 0 {
 		t.Fatalf("unassigned original was allowed to drain: %+v %v", resp, err)
 	}
-	historyA := observeFixtureDirJob(t, store, pinA, defaultFixtureJob(f), 1)
+	historyA := observeFixtureDirJob(t, store, pinA, defaultFixtureJob(f), 1, srv)
 	var held *gatewayrpc.NativeStockDeleteHold
 	deleteRequest := gatewayrpc.NativeStockDeletionRequest{Controller: f.controllerID, PoolID: f.poolA, Handle: recovered.Handle}
 	if _, err := stockA.DeleteNativeStockProvider(ctx, deleteRequest); !errors.As(err, &held) || held.Reason != gateway.NativeStockBlockedDirIntake {
@@ -717,7 +751,7 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	// unattended shared lane.
 	bJob := fixtureJobParams{RepositoryGarmID: f.repoB, GitHubID: 31, WorkflowID: 41, RunID: 51, Attempt: 2, JobID: 61, RunnerID: 456, RunnerName: "runner-successor", Owner: "example", Name: "repo-b"}
 	ownerB.wantRunnerID, ownerB.wantJobID, ownerB.wantAttempt = 456, 61, 2
-	historyB := observeFixtureDirJob(t, store, pinB, bJob, 1)
+	historyB := observeFixtureDirJob(t, store, pinB, bJob, 1, srv)
 	bDeleteOp, err := gatewayDeleteOperationID(f.authB, bInstance.ProviderID)
 	if err != nil {
 		t.Fatal(err)
@@ -786,7 +820,7 @@ func RunStockDirProviderTwoRepositoryTurnover(t *testing.T, runAllocator func(*t
 	}
 	cJob := fixtureJobParams{RepositoryGarmID: f.repoC, GitHubID: 33, WorkflowID: 43, RunID: 53, Attempt: 2, JobID: 63, RunnerID: 789, RunnerName: "runner-third", Owner: "example", Name: "repo-c"}
 	ownerC.wantRunnerID, ownerC.wantJobID, ownerC.wantAttempt = 789, 63, 2
-	historyC := observeFixtureDirJob(t, store, pinC, cJob, 1)
+	historyC := observeFixtureDirJob(t, store, pinC, cJob, 1, srv)
 	cDeleteOp, err := gatewayDeleteOperationID(f.authC, instC.ProviderID)
 	if err != nil {
 		t.Fatal(err)

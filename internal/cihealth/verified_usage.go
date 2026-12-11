@@ -540,28 +540,7 @@ func (r VerifiedJobUsageRecord) Wire(matrix AttributionCapabilityMatrix) Wire {
 	if !matrix.Supports(FactRAMCounters) {
 		summary.RAM, summary.RAMMean = nil, nil
 	}
-	measured := &MeasuredWire{Samples: summary.Samples, Window: strconv.FormatUint(uint64(summary.Window), 10)}
-	if summary.CPU != nil {
-		measured.CPU = &MetricWire{
-			CoveredNanoseconds: strconv.FormatUint(uint64(summary.CPU.Coverage.Duration), 10),
-			Complete:           summary.CPU.Coverage.Complete,
-			AverageMilliCPU:    strconv.FormatUint(summary.CPU.AverageMilliCPU, 10),
-			PeakMilliCPU:       strconv.FormatUint(summary.CPU.PeakIntervalMilliCPU, 10),
-		}
-	}
-	if summary.RAM != nil || summary.RAMMean != nil {
-		ram := &MetricWire{}
-		if summary.RAMMean != nil {
-			ram.CoveredNanoseconds = strconv.FormatUint(uint64(summary.RAMMean.Coverage.Duration), 10)
-			ram.Complete = summary.RAMMean.Coverage.Complete
-			ram.MeanBytes = strconv.FormatUint(summary.RAMMean.Bytes, 10)
-		}
-		if summary.RAM != nil {
-			ram.SamplePeakBytes = strconv.FormatUint(summary.RAM.SampleMax, 10)
-			ram.GaugeSamples = summary.RAM.Samples
-		}
-		measured.RAM = ram
-	}
+	measured := wireMeasuredCPURAM(&summary)
 	measured.Disk = DiskWire{State: VerifiedUsageUnavailable, Reason: UsageOmissionDiskUnmeasured}
 	if summary.DiskRead != nil || summary.DiskWrite != nil || summary.DiskUsed != nil {
 		if !matrix.Supports(FactDiskCounters) {
@@ -613,6 +592,32 @@ func (r VerifiedJobUsageRecord) Wire(matrix AttributionCapabilityMatrix) Wire {
 	}
 	out.Measured = measured
 	return out
+}
+
+func wireMeasuredCPURAM(summary *JobResourceSummary) *MeasuredWire {
+	measured := &MeasuredWire{Samples: summary.Samples, Window: strconv.FormatUint(uint64(summary.Window), 10)}
+	if summary.CPU != nil {
+		measured.CPU = &MetricWire{
+			CoveredNanoseconds: strconv.FormatUint(uint64(summary.CPU.Coverage.Duration), 10),
+			Complete:           summary.CPU.Coverage.Complete,
+			AverageMilliCPU:    strconv.FormatUint(summary.CPU.AverageMilliCPU, 10),
+			PeakMilliCPU:       strconv.FormatUint(summary.CPU.PeakIntervalMilliCPU, 10),
+		}
+	}
+	if summary.RAM != nil || summary.RAMMean != nil {
+		ram := &MetricWire{}
+		if summary.RAMMean != nil {
+			ram.CoveredNanoseconds = strconv.FormatUint(uint64(summary.RAMMean.Coverage.Duration), 10)
+			ram.Complete = summary.RAMMean.Coverage.Complete
+			ram.MeanBytes = strconv.FormatUint(summary.RAMMean.Bytes, 10)
+		}
+		if summary.RAM != nil {
+			ram.SamplePeakBytes = strconv.FormatUint(summary.RAM.SampleMax, 10)
+			ram.GaugeSamples = summary.RAM.Samples
+		}
+		measured.RAM = ram
+	}
+	return measured
 }
 
 func diskCounterWire(counter *JobResourceCounterDelta, window time.Duration, samples int) *DiskCounterWire {

@@ -68,6 +68,11 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - run: npx playwright install --with-deps chromium
       - run: npm run test:ui
+      - name: Check the active fleet console with the operator certificate
+        working-directory: .
+        env:
+          GARM_ACTIVE_FLEET_BROWSER_ASSETS: ${{ github.workspace }}/web/dist
+        run: go test ./cmd/capacity-tier1-writer -run '^TestActiveFleetBrowser$' -count=1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

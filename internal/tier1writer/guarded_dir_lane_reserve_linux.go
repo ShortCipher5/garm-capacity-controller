@@ -67,6 +67,10 @@ func (s *Server) serveDirLaneReserve(w http.ResponseWriter, r *http.Request, pee
 		Role: admission.Tier1RoleOwner, CallerFingerprint: peer, RequestDigest: digest}
 	res, replay, seq, err := s.store.ReserveDirLane(r.Context(), env, in.Reservation)
 	if err != nil {
+		if errors.Is(err, admission.ErrDirLaneUpgradeRequired) {
+			failed("legacy_lane_reconciliation_required")
+			return
+		}
 		if errors.Is(err, admission.ErrDirLaneCapacityHeld) {
 			failed("capacity_held")
 			return

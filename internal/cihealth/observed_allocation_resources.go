@@ -52,7 +52,7 @@ type ObservedAllocationUsage struct {
 // It cannot authenticate its arguments or establish job exclusivity. Before
 // use the owner must positively join the exact source/runner/guest identity,
 // single-use protected launch, retained capture and exact job start/end.
-// No production caller supplies that join today; never use this function as
+// Directory runner history supplies that join from its retained START and exact assignment. Never use this function as
 // a fallback publisher, autoscaling input, or source of authority to write or
 // retire an allocation.
 func SummarizeObservedAllocationWindow(scope JobResourceScope, series AllocationCounterSeries) (ObservedAllocationUsage, error) {
@@ -122,4 +122,15 @@ func SummarizeObservedAllocationWindow(scope JobResourceScope, series Allocation
 		Sampling: reduced.Sampling, MaxReadBracket: maxBracket,
 		CPU: reduced.CPU, RAM: reduced.RAM, RAMMean: reduced.RAMMean,
 	}, nil
+}
+
+// MeasuredAllocationWire keeps the dedicated runner cgroup semantics distinct
+// from isolated job-process usage. Disk is not sampled by this counter reader.
+func (u ObservedAllocationUsage) MeasuredAllocationWire() *MeasuredWire {
+	if u.Semantics != DedicatedAllocationMetric || u.CPU == nil && u.RAM == nil {
+		return nil
+	}
+	m := wireMeasuredCPURAM(&JobResourceSummary{Samples: u.Samples, Window: u.Window, CPU: u.CPU, RAM: u.RAM, RAMMean: u.RAMMean})
+	m.Disk = DiskWire{State: VerifiedUsageUnavailable, Reason: UsageOmissionDiskUnmeasured}
+	return m
 }

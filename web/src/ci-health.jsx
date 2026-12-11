@@ -325,6 +325,7 @@ export function CIHealthTiming({snapshot, now = Date.now(), canNavigate, showHis
         (usageVisible && attempts.some((a) => a.jobs.some((job) => job.resource_usage))
           ? <p className="muted">Per-job resource usage below is exact attempt/job attribution with explicit unavailable, stale and partial states. It is read-only advisory evidence, never a sizing or scaling input. Missing coverage is unknown, not zero.</p>
           : usageDeadline !== null ? <p role="status" className="muted">The resource usage display period has ended. Job timing remains available.</p>
+          : snapshot.recorded_jobs ? <p className="muted">Recorded runner assignments include CPU and memory where the writer measured the original runner during the completed job.</p>
           : retainedUsage ? <p className="muted">Current timing has no resource attachments. Retained job readings appear within each workflow’s history.</p>
           : <p className="muted">Per-job CPU, memory, and disk usage are unavailable: no documented source proves the runner's original provider allocation. Timing alone cannot show resource use.</p>)}
       {(live.length > 0 || archived.length > 0) && <WorkflowFilters recorded={snapshot.recorded_jobs?.jobs} attempts={[...safeLive, ...archived]} filter={filter} setFilter={setFilter} />}

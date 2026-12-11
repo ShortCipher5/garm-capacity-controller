@@ -295,7 +295,12 @@ test("writer assignment history requires scoped exact identity, valid endpoints 
   s.recorded_jobs = {jobs:[row],expires_at:"2026-01-21T00:00:20Z"};
   assert.equal(validateCIHealthSnapshot(s),s);
   assert.equal(ciHealthLease(s,Date.parse(at),50).wallDeadline,Date.parse(s.recorded_jobs.expires_at));
-  for(const mutate of [r=>r.workflow_id="54",r=>r.completed_at=r.started_at,r=>delete r.revision,r=>r.execution.nanoseconds="0",r=>r.runner_id=22]) {
+  row.measured_runner_allocation={samples:2,window_ns:row.execution.nanoseconds,
+    cpu:{average_millicpu:"24",peak_interval_millicpu:"24",covered_ns:"100000",complete:false},
+    ram:{mean_bytes:"20",sample_peak_bytes:"30",gauge_samples:2,covered_ns:"100000",complete:false},
+    disk:{state:"unavailable",reason:"disk_not_independently_measured"}};
+  assert.equal(validateCIHealthSnapshot(s),s);
+  for(const mutate of [r=>r.measured_runner_allocation.window_ns="1", r=>r.measured_runner_allocation.samples=242, r=>r.workflow_id="54",r=>r.completed_at=r.started_at,r=>delete r.revision,r=>r.execution.nanoseconds="0",r=>r.runner_id=22]) {
     const bad=structuredClone(s);mutate(bad.recorded_jobs.jobs[0]);assert.throws(()=>validateCIHealthSnapshot(bad));
   }
 });
